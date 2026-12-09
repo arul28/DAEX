@@ -120,7 +120,7 @@ import {
 } from "../../../shared/automationLimits";
 import { SessionTurnAbandonedError } from "../chat/sessionTurnLimits";
 import { PENDING_INPUT_SEND_BLOCKED_MESSAGE } from "../../../shared/pendingInputAnswers";
-import { isMovedAwayChatError } from "../../../shared/crossMachineMoveLock";
+import { isChatMoveInFlightError, isMovedAwayChatError } from "../../../shared/crossMachineMoveLock";
 import { markFeatureFound } from "../onboarding/featureFound";
 import { CROSS_MACHINE_CALLER_FIELDS } from "../../../shared/crossMachineHandoff";
 import { BRAND } from "../../../shared/brand";
@@ -473,7 +473,10 @@ export type AutomationActionOutcome = {
   handoffSessionId?: string;
   /** False for a failure a retry cannot fix, such as a turn someone stopped. */
   retryable?: false;
-  /** The step's chat continues on another machine, so the step was held, not done. */
+  /**
+   * The step's chat continues on another machine, or is moving there, and the
+   * step did not run (a run limit gets the attempt back).
+   */
   heldForMovedChat?: true;
 };
 
@@ -684,6 +687,8 @@ const TOOL_FAMILY_ALLOWED_TOOLS: Record<AutomationToolFamily, string[]> = {
  */
 /** ADE actions that start an agent CLI's turn: an automation step running one waits for it to end. */
 const CLI_TURN_ADE_ACTIONS: ReadonlySet<string> = new Set(["chat.launchCli", "pty.create", "pty.sendToSession"]);
+/** `chat` actions whose `text` can go on to a chat that moved to another machine. */
+const MOVED_CHAT_MESSAGE_ACTIONS: ReadonlySet<string> = new Set(["messageSession", "sendMessage", "steer"]);
 
 /** The terminal session an action started or prompted, from its result or its arguments. */
 function cliSessionIdOfActionResult(result: unknown, args: unknown): string | null {
@@ -3718,6 +3723,57 @@ export function createAutomationService({
       ? "This automation requires a lane when triggered manually. Pass laneId / --lane."
       : "This automation requires the trigger payload to include a laneId.";
 
+  /**
+   * An `ade-action` step whose chat continues on another machine, or is being
+   * moved there. A message goes on to the chat there. Anything else did not
+   * run, and the step fails saying so: one that read as skipped left the run
+   * "succeeded" with nothing done, and nothing ran it again.
+   */
+  const movedChatStepOutcome = (
+    error: unknown,
+    domain: string,
+    actionName: string,
+    resolvedArgs: unknown,
+    runId: string | undefined,
+  ): Pick<AutomationActionOutcome, "status" | "output" | "heldForMovedChat" | "retryable"> => {
+    const refusal = error instanceof Error ? error.message : String(error);
+    const args = isRecord(resolvedArgs) ? resolvedArgs : null;
+    const sessionId = typeof args?.sessionId === "string" ? args.sessionId.trim() : "";
+    const text = typeof args?.text === "string" ? args.text.trim() : "";
+    const passOn = agentChatServiceRef?.passMessageToMovedChat;
+    if (isMovedAwayChatError(error) && domain === "chat" && MOVED_CHAT_MESSAGE_ACTIONS.has(actionName) && sessionId && text && passOn) {
+      // The same for this step's every try in this run, so it lands once.
+      const digest = createHash("sha256").update(`${actionName}\0${sessionId}\0${text}`).digest("hex").slice(0, 32);
+      const passed = passOn({ sessionId, text, forwardId: `${runId ?? "run"}.${digest}` });
+      if (passed === "forwarded") {
+        return { status: "succeeded", output: `This chat continues on another machine. ${BRAND.NAME} passed the message on to it there.` };
+      }
+      if (passed === "unsaved") {
+        return {
+          status: "failed",
+          output: `This chat continues on another machine, and ${BRAND.NAME} couldn't save the message for it there.`,
+          heldForMovedChat: true,
+        };
+      }
+      if (passed === "not_moved") {
+        return { status: "failed", output: "This chat came back to this computer while the step ran.", heldForMovedChat: true };
+      }
+      return {
+        status: "failed",
+        output: `${refusal} ${BRAND.NAME} couldn't pass the message on there, so it is left on the chat here.`,
+        retryable: false,
+        heldForMovedChat: true,
+      };
+    }
+    // A move being sent ends soon: a step with retries tries again.
+    return {
+      status: "failed",
+      output: `${refusal} This step did not run.`,
+      heldForMovedChat: true,
+      ...(isChatMoveInFlightError(error) ? {} : { retryable: false as const }),
+    };
+  };
+
   const dispatchAdeAction = async (
     config: RunAdeActionConfig,
     trigger: TriggerContext,
@@ -3726,7 +3782,9 @@ export function createAutomationService({
     ruleId: string,
     /** The step's stop-after limit, for a step that waits on a CLI's turn. */
     limits?: AutomationAgentLimits | null,
-  ): Promise<Pick<AutomationActionOutcome, "status" | "output" | "heldForMovedChat">> => {
+    /** The run, so a message passed on to a moved chat lands once however often the step is tried. */
+    runId?: string,
+  ): Promise<Pick<AutomationActionOutcome, "status" | "output" | "heldForMovedChat" | "retryable">> => {
     if (!adeActionRegistryRef) {
       return { status: "failed", output: `${BRAND.NAME} action registry is not available in this process.` };
     }
@@ -3810,9 +3868,9 @@ export function createAutomationService({
       }
       return { status: "succeeded", output };
     } catch (error) {
-      // The chat continues on another machine: the step is held, and the run
-      // history says why. It never counts as the one job a one-shot rule did.
-      if (isMovedAwayChatError(error)) return { status: "skipped", output: error.message, heldForMovedChat: true };
+      if (isMovedAwayChatError(error) || isChatMoveInFlightError(error)) {
+        return movedChatStepOutcome(error, domain, actionName, resolvedArgs, runId);
+      }
       return {
         status: "failed",
         output: error instanceof Error ? error.message : String(error),
@@ -3941,7 +3999,7 @@ export function createAutomationService({
       if (!config) {
         return { status: "failed", output: "ade-action action is missing adeAction config." };
       }
-      return await dispatchAdeAction(config, trigger, rule.id, action);
+      return await dispatchAdeAction(config, trigger, rule.id, action, runId);
     }
     if (action.type === "handoff") {
       // Same call the ADE action registry allowlists as `chat.handoffSession`;
@@ -4223,6 +4281,7 @@ export function createAutomationService({
     let handoffSessionId: string | null = null;
     let heldForMovedChat = false;
     let completedActionBeforeOrAfterHold = false;
+    let failedOtherThanMovedChat = false;
     try {
       recordEventRunSlot(rule, trigger);
       // On ADE Cloud the run's lane comes first, alone on its own computer;
@@ -4244,6 +4303,7 @@ export function createAutomationService({
         if (aborting && action.alwaysRun !== true) continue;
         const actionId = insertAction(run.id, index, action.type);
         let lastOutput: string | null = null;
+        let stepHeldForMovedChat = false;
         try {
           const maxRetry = Number.isFinite(action.retry) ? Math.max(0, Math.min(5, Math.floor(action.retry ?? 0))) : 0;
           for (let attempt = 0; attempt <= maxRetry; attempt += 1) {
@@ -4251,6 +4311,7 @@ export function createAutomationService({
               const result = await runLegacyAction(rule, action, trigger, run.id);
               lastOutput = result.output ?? null;
               if (result.handoffSessionId) handoffSessionId = result.handoffSessionId;
+              stepHeldForMovedChat = result.heldForMovedChat === true;
               if (result.heldForMovedChat) heldForMovedChat = true;
               if (result.status === "succeeded") completedActionBeforeOrAfterHold = true;
               if (result.status === "failed") {
@@ -4273,6 +4334,7 @@ export function createAutomationService({
           updateRun(run.id, { actions_completed: completed });
           runStatus = "failed";
           runError = runError ?? message;
+          if (!stepHeldForMovedChat) failedOtherThanMovedChat = true;
           if (!action.continueOnFailure) aborting = true;
         }
       }
@@ -4297,10 +4359,10 @@ export function createAutomationService({
         ...(handoffSessionId ? { handoffSessionId } : {}),
       });
       if (budget) {
-        if (heldForMovedChat && runStatus === "succeeded" && !completedActionBeforeOrAfterHold) {
-          // A step was held (moved chat) before any step ran: return the
-          // attempt to `maxRuns` so a one-shot rule is not retired without
-          // having executed.
+        if (heldForMovedChat && !failedOtherThanMovedChat && !completedActionBeforeOrAfterHold) {
+          // No step ran, only because a chat moved to another machine: the
+          // run reads failed, and the attempt goes back to `maxRuns` so a
+          // one-shot rule is not retired without having executed.
           logger.info("automations.rule_budget.released_for_moved_chat", { automationId: rule.id, runId: run.id });
           budget.release();
         } else {

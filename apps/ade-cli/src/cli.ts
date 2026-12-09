@@ -36256,13 +36256,19 @@ async function runServe(
                 const timeLeft = deadline - Date.now();
                 if (timeLeft <= 0) return "failed";
                 try {
-                  await api.sendChatWakeMessage(
+                  const answer = await api.sendChatWakeMessage(
                     target.machineKey,
                     target.parentChatSessionId,
                     { messageId: target.messageId, remoteWake: target.payload },
                     { timeoutMs: timeLeft },
                   );
-                  return "queued";
+                  // A message id the account already keeps is answered with that
+                  // stored message, and nothing is queued or woken: how a later rest
+                  // learns what became of a wake. An answer without a state: as before.
+                  const state = answer?.message?.state;
+                  if (state === "delivered") return "delivered";
+                  if (state === "failed" || state === "cancelled") return { undelivered: answer.message.error ?? "" };
+                  return state === "queued" || state === "sending" || state === "waiting_for_sign_in" ? "held" : "queued";
                 } catch (error) {
                   if (error instanceof CloudApiError && (error.status === 404 || error.status === 409)) {
                     return "not_cloud";

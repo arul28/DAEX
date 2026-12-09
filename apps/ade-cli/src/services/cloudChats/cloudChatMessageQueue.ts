@@ -24,6 +24,7 @@
 
 import path from "node:path";
 import {
+  CLOUD_CHAT_MESSAGE_TTL_MS,
   type CloudChatMessageAttachment,
   type CloudComputerQueuedMessage,
 } from "../../../../account-directory/src/cloud/contract";
@@ -33,6 +34,7 @@ import {
   deliverInOrder,
   readMessageJournal,
   writeMessageJournal,
+  type MessageChannel,
 } from "../account/cloudLaunchMessages";
 import { SIGN_IN_WAIT_MS, waitForSignIn, type SignInWaitDeps } from "../account/cloudLaunchSignInWait";
 import { saveCloudFiles, withAttachmentPaths, type SavedCloudFile } from "./cloudAttachmentFiles";
@@ -99,6 +101,8 @@ export type CloudChatQueueDeps = {
   /** Holds the computer awake for one named step, up to `ttlMs`. */
   holdFor?: <T>(reason: string, ttlMs: number, run: () => Promise<T>) => Promise<T>;
   sleep?: (ms: number) => Promise<void>;
+  /** The clock a queued wake's give-up time is read against. */
+  now?: () => number;
 };
 
 export type CloudChatQueueDrainResult = {
@@ -126,6 +130,22 @@ const CLI_ENDED_SENTENCE = `This CLI isn't running on its computer any more (the
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
+const REMOTE_WAKE_GAVE_UP = "This report waited past its give-up time and never reached the chat.";
+
+/**
+ * When a queued wake is given up unsent: its sender's own give-up time
+ * (`giveUpAt`, inside the wake), and never later than a day after the account
+ * took it, as the account fails any message that waits a day. A wake held for
+ * its child's handshake is claimed again at every drain, which keeps its row
+ * fresh on the account, so only this ends it.
+ */
+function remoteWakeGiveUpAt(message: CloudComputerQueuedMessage): number {
+  const giveUpAt = message.remoteWake?.wake.giveUpAt;
+  const fromSender = typeof giveUpAt === "number" && Number.isFinite(giveUpAt) ? giveUpAt : Number.POSITIVE_INFINITY;
+  const fromAccount = message.createdAt > 0 ? message.createdAt + CLOUD_CHAT_MESSAGE_TTL_MS : Number.POSITIVE_INFINITY;
+  return Math.min(fromSender, fromAccount);
+}
+
 async function downloadAttachments(
   api: CloudApiClient,
   rootPath: string,
@@ -144,6 +164,7 @@ async function downloadAttachments(
 
 export function createCloudChatMessageQueue(deps: CloudChatQueueDeps): CloudChatMessageQueue {
   const { logger, instanceId } = deps;
+  const now = deps.now ?? Date.now;
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => {
     const timer = setTimeout(resolve, ms);
     timer.unref?.();
@@ -233,12 +254,14 @@ export function createCloudChatMessageQueue(deps: CloudChatQueueDeps): CloudChat
      * Queued remote child/scout completion wakes (`origin: "wake"`): each goes
      * through `acceptRemoteWake` (which verifies `wakeToken` and dedupes by
      * child turn id). Transient outcomes (`pending`, `failed`) leave the row
-     * claimed for retry instead of settling it as failed.
+     * claimed for retry instead of settling it as failed, until the wake's
+     * give-up time (`remoteWakeGiveUpAt`): then it is failed, never delivered
+     * late, and its sender learns so when it next asks the account.
      */
     const deliverRemoteWakes = async (list: CloudComputerQueuedMessage[]): Promise<boolean> => {
       const sessionId = list[0]!.chatId;
       const logMeta = { chatId: sessionId, reason, remoteWake: true };
-      return await deliverInOrder(list, {
+      const channel: MessageChannel<CloudComputerQueuedMessage> = {
         journal,
         saveJournal: () => writeMessageJournal(journalFile, journal),
         claim: async (messageId, claimId) => {
@@ -247,24 +270,38 @@ export function createCloudChatMessageQueue(deps: CloudChatQueueDeps): CloudChat
         report: async (messageId, claimId, state, error) => {
           await api.reportComputerMessage(instanceId, messageId, { claimId, state, sessionId, ...(error ? { error } : {}) });
         },
-        beforeSend: async () => (deps.acceptRemoteWake
-          ? { kind: "go" }
-          : { kind: "failed", error: `This computer's ${BRAND.NAME} can't accept queued child wakes.` }),
+        beforeSend: async (message) => {
+          if (!deps.acceptRemoteWake) return { kind: "failed", error: `This computer's ${BRAND.NAME} can't accept queued child wakes.` };
+          // Past its give-up time it is given up unsent, as its sender's own outbox would.
+          if (now() >= remoteWakeGiveUpAt(message)) return { kind: "failed", error: REMOTE_WAKE_GAVE_UP };
+          return { kind: "go" };
+        },
         waitIdle: async () => true,
-        // A completion dedupes by child turn id, so one a restart cut short is sent
-        // again. An "awaiting you" notice has no such dedupe: never replayed.
-        replayAttempted: (message) => (message.remoteWake as { wake?: { notice?: unknown } } | undefined)?.wake?.notice !== "awaiting_user",
+        // A completion dedupes by child turn id, and an "awaiting you" notice by
+        // the same ids where it lands, so one a restart cut short is sent again.
+        replayAttempted: () => true,
         send: async (message) => {
           const outcome = await deps.acceptRemoteWake!(message.remoteWake);
           if (outcome === "delivered") return;
           if (outcome === "pending" || outcome === "failed") {
+            if (now() >= remoteWakeGiveUpAt(message)) throw new Error(`${REMOTE_WAKE_GAVE_UP} (${outcome})`);
             throw Object.assign(new Error(`Remote wake delivery deferred (${outcome}).`), { code: "turn_in_flight" });
           }
+          // The sender reads the outcome back out of this reason (`undeliveredReason`).
           throw new Error(`Remote wake rejected (${outcome}).`);
         },
         logger,
         logMeta,
-      });
+      };
+      // Each wake goes on its own: they are independent, and deduped by the
+      // child's turn id where they land, so one held for its child's handshake
+      // must not hold up the ones queued after it. A person's messages stay
+      // strictly in order (`deliverChat`).
+      let finished = true;
+      for (const message of [...list].sort((a, b) => a.seq - b.seq)) {
+        if (!(await deliverInOrder([message], channel))) finished = false;
+      }
+      return finished;
     };
     const deliverChat = async (list: CloudComputerQueuedMessage[]): Promise<boolean> => {
       if (list.every((message) => message.origin === "wake" && message.remoteWake)) return await deliverRemoteWakes(list);

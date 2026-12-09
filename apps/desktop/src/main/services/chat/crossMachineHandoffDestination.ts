@@ -65,6 +65,11 @@ export type CrossMachineHandoffRecord = {
    * fork the provider thread and append the transported transcript twice.
    */
   forkMaterializedAt?: string | null;
+  /**
+   * Set once `capsule.heldMessages` joined the chat's queue. A retry answers
+   * with their ids and does not queue them again (they may have sent).
+   */
+  heldMessagesQueuedAt?: string | null;
 };
 
 const RETURN_STEPS = ["lane_ready", "provider_replaced", "transcript_appended", "unlocked", "complete"] as const;
@@ -293,6 +298,7 @@ export function createCrossMachineHandoffDestination<TManaged extends { session:
       updatedAt: typeof record.updatedAt === "string" ? record.updatedAt : new Date(0).toISOString(),
       lastError: typeof record.lastError === "string" ? record.lastError : null,
       forkMaterializedAt: typeof record.forkMaterializedAt === "string" ? record.forkMaterializedAt : null,
+      heldMessagesQueuedAt: typeof record.heldMessagesQueuedAt === "string" ? record.heldMessagesQueuedAt : null,
     };
   };
 

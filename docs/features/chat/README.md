@@ -2123,6 +2123,18 @@ written after, since the notice is the dedupe anchor.
   peer with one `spawn_parent_gone` notice.
 - **Delivery failure:** the outbox retries for 24 h before noting it on the
   child; every completion logs `agent_chat.spawn_completion_routed`.
+- **Through the account queue:** before a DAEX Cloud computer rests, reports
+  for another cloud computer go to the account's queue
+  (`handoffRemoteToCloudQueue`) carrying their give-up time (`wake.giveUpAt`).
+  The receiver takes each wake on its own, so one held for its child's
+  handshake never holds up the rest, and fails it unsent past that time (at
+  most a day after the account took it). The sender keeps it and asks again at
+  each later rest (the same message id queues nothing new), up to a day past
+  its give-up time; one that never arrived is noted on the child and the
+  forwarding copy.
+- **Shared records:** `remote-children.json` and `moved-parent-grants.json`
+  are shared by every brain on the home. Each write merges the file first, and
+  a wake no record here accepts reads them again.
 - **Changing the parent:** `chat.setParent` (`daex chat set-parent <session>
   --parent <chat> [--no-report]`, `--no-parent`), refusing self-parents and
   loops. An agent may move only its own chat, adopt an orphan, or release its
@@ -2136,7 +2148,27 @@ written after, since the notice is the dedupe anchor.
   grant). A forward counts only once the outbox saved it (`route` with
   `durable`). The old copy's own notice (`spawnCompletionMovedAway`) never
   counts as delivered. Deliveries wait while the move is `sending`. A forward
-  that never arrives leaves a warning with the report on the old copy.
+  that never arrives leaves a warning with the report on the old copy. A
+  queued forward keeps the move's token on its outbox entry. A moved chat's own
+  remote child on its old machine tries its own token when the move's is
+  refused or held.
+  A moved tracked CLI forwards the same way: its capsule carries the token,
+  the destination records the grant, and the report is typed at the CLI's
+  prompt there. Deleting the old copy keeps its forwarding
+  (`rememberDeletedMovedCopy`): its children relink to the moved chat
+  (`remote:<machine>:<chat>`), and the brain passes on reports still headed
+  for the copy. On arrival, chats that reported to any earlier copy (source,
+  `origin`, `priorSessionIds`) relink straight to the arrived chat.
+- **Waits and automation steps follow a moved chat:** waits stay on the old
+  machine. One whose chat moved still fires and times out there, and its wake
+  goes on to the moved chat (`forwardHostMessageToMovedChat`). It travels as a
+  notice under `host.<reason>.<id>` with `hostReason` (`chat_wait`,
+  `automation_message`), so the destination labels it and delivers it once.
+  Every notice dedupes on arrival by the ids on its `hostContinuation`, so a
+  cloud queue replays notices after a restart. A wait target that moved never
+  reads as idle. Waits hold while a move is `sending`. An automation's
+  message step to a moved chat goes on the same way; any other step on a moved
+  chat fails and says so. A message that can't go on is left on the old copy.
 
 #### Mission ownership decides the wake
 

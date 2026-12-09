@@ -26,7 +26,7 @@ import type { ChatThreadComment, ChatThreadCommentSelection } from "../threadCom
 import type { ClaudePromptCache } from "../claudePromptCache";
 import type { ClaudePluginUiSnapshot } from "../claudePluginUi";
 import type { CopilotShellAuthPrompt } from "../copilotShellAuth";
-import type { SessionActivePrWatch } from "../prWatch";
+import type { PrWatchArmedBy, PrWatchMode, PrWatchState, SessionActivePrWatch } from "../prWatch";
 import type { SessionWorkGroup } from "../workGroups";
 import type { AgentChatFallbackChain, AgentChatFallbackChainState, AgentChatPortableFallbackPlace } from "../chatFallbackChain";
 import type { ModelId, UpdateChatContinueHold } from "./core";
@@ -818,7 +818,12 @@ export type AgentChatHostContinuationMetadata = {
     /** Autonomous scout turn triggered by the person's 👍 approval or 👎 stop reaction. */
     | "cto_reaction_action"
     /** Silent background wake triggered after the person reacts to a scout message. */
-    | "cto_reaction_wake";
+    | "cto_reaction_wake"
+    /**
+     * An automation step's message for a chat that moved to another machine,
+     * passed on to it there by the copy it left (`passMessageToMovedChat`).
+     */
+    | "automation_message";
   /**
    * The ADE row's one line for `reason` (`HOST_CONTINUATION_REASON_LABEL`),
    * stamped by the host so clients need no table of their own. Older hosts
@@ -826,9 +831,9 @@ export type AgentChatHostContinuationMetadata = {
    */
   label?: string;
   /**
-   * `cto_child_report` only: the child turn the wake reports, so a retried
-   * delivery finds the wake it already sent (the host's dedupe; clients
-   * ignore it).
+   * The child turn the wake reports, so a retried delivery finds the wake it
+   * already sent (the host's dedupe; clients ignore it): a `cto_child_report`,
+   * or a notice another machine passed on (`deliverExternalChildCompletion`).
    */
   childSessionId?: string;
   childTurnId?: string;
@@ -857,6 +862,7 @@ export const HOST_CONTINUATION_REASON_LABEL: Readonly<Record<AgentChatHostContin
   cto_child_report: "A chat it started reported back",
   cto_review: "Reviewed a correction",
   card_answer: "Told the agent the answer to its request",
+  automation_message: "An automation sent this",
 };
 
 /** The line for a reason, or null for a reason this build does not know. */
@@ -5789,6 +5795,19 @@ export type AgentChatCrossMachineHandoffCapsule = {
     expiresAt?: string;
     paused?: boolean;
   }>;
+  /**
+   * The chat's live PR watches. The destination starts the ones it can and
+   * answers `prWatchIds`; older destinations ignore this, and the source then
+   * keeps its watches and says so.
+   */
+  prWatches?: AgentChatCrossMachinePrWatch[];
+  /**
+   * The person's own messages a usage limit held in this chat's queue, in
+   * order. The destination queues them behind the arrival turn and answers
+   * `heldMessageIds`. Sent only to destinations whose preflight answered
+   * `heldMessageSupport: 1`, since an older one would drop them.
+   */
+  heldMessages?: AgentChatCrossMachineHeldMessage[];
   /** The first destination chat in the chain owns the return address. */
   origin?: AgentChatCrossMachineHandoffOrigin;
   /** Present when this move returns an arrived chat to its original chat. */
@@ -5865,6 +5884,12 @@ export type AgentChatCrossMachineHandoffCapsule = {
    * the moved parent on the destination machine. Never exposed on UI records.
    */
   childReportWakeToken?: string;
+  /**
+   * The chat's ids on machines it moved through before the source, newest
+   * first (bounded). Chats on the destination that report to one of those
+   * copies report to the arrived chat instead. Older builds ignore it.
+   */
+  priorSessionIds?: string[];
 };
 
 /**
@@ -5986,6 +6011,8 @@ export type AgentChatCrossMachineArrival = {
   originSessionId: string;
   /** Local sequence before destination work starts, used to package only its transcript suffix. */
   localSequenceAtArrival: number;
+  /** The chat's ids before `originSessionId`, from the arriving capsule's `priorSessionIds`. */
+  priorSessionIds?: string[];
 };
 
 /** How the agent that asked for a move is related to the chat being moved. */
@@ -6269,6 +6296,12 @@ export type AgentChatCrossMachineDestinationPreflightResult = {
    * source refuses a CLI move unless this is 1.
    */
   cliMoveSupport?: 1;
+  /**
+   * This destination queues `capsule.heldMessages` on the moved chat. Absent
+   * on older destinations, which would drop them, so the source refuses a
+   * move that carries any unless this is 1.
+   */
+  heldMessageSupport?: 1;
 };
 
 export type AgentChatAcceptCrossMachineHandoffArgs = {
@@ -6293,6 +6326,40 @@ export type AgentChatAcceptCrossMachineHandoffResult = {
   cli?: AgentChatCrossMachineCliArrival;
   /** True when the destination stored `capsule.childReportWakeToken` and will accept forwarded child completions. */
   childReportForwardingSupported?: boolean;
+  /**
+   * The source's PR watch ids now running on the chat here. The source stops
+   * exactly these. Absent on older destinations, which start none.
+   */
+  prWatchIds?: string[];
+  /** The `capsule.heldMessages` ids queued on the chat here. The source drops exactly these from its queue. */
+  heldMessageIds?: string[];
+};
+
+/** One live PR watch a moved chat carries (`capsule.prWatches`). */
+export type AgentChatCrossMachinePrWatch = {
+  /** The watch id on the source; the destination answers with it. */
+  id: string;
+  /** The PR by its GitHub coordinates: PR row ids belong to one machine. */
+  repoOwner: string;
+  repoName: string;
+  githubPrNumber: number;
+  mode: PrWatchMode;
+  armedBy: PrWatchArmedBy;
+  startedAt: string;
+  lastToldAt?: string | null;
+  lastToldSummary?: string | null;
+  /** What the watch already told, so the destination does not tell it again. */
+  state?: PrWatchState;
+};
+
+/** One queued message a usage limit held (`capsule.heldMessages`). */
+export type AgentChatCrossMachineHeldMessage = {
+  /** Kept on the destination, so a fork's imported queued row is the one that reads as sent. */
+  steerId: string;
+  text: string;
+  displayText?: string;
+  /** The message was a plain prompt (`isPlainPromptMessage`); it stays one. */
+  plainPrompt?: true;
 };
 
 export type AgentChatMarkCrossMachineHandoffArgs = {

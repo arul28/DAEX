@@ -2,7 +2,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createCrossScopeChats, type CrossScopeChatsDeps } from "./crossScopeChats";
+import {
+  createCrossScopeChats,
+  type CloudQueueWakeHandoffTarget,
+  type CrossScopeChatsDeps,
+  type RemoteWakePayload,
+} from "./crossScopeChats";
 import { MachineNotFoundError } from "../account/machineBridge";
 import {
   configureExternalChatStore,
@@ -712,10 +717,152 @@ describe("cross-scope chat wakes", () => {
       waitForChatIdle: async () => true,
       sendChatMessage: async () => { throw new Error("must not send remote wake as plain chat text"); },
       acceptRemoteWake,
+      // The sender's clock: the wake's give-up time is a day after it.
+      now: () => 1_000_000,
     });
     const drained = await queue.drain("test");
     expect(drained).toEqual({ listed: 1, done: true });
     expect(acceptRemoteWake).toHaveBeenCalledWith(handedToQueue[0]!.payload);
     expect(reported).toEqual([{ messageId: handedToQueue[0]!.messageId, state: "delivered" }]);
+  });
+
+  it("gives up a wake the account's queue holds at its give-up time, never lets a held one block the wakes behind it, and tells its child", async () => {
+    const DAY_MS = 24 * 60 * 60_000;
+    const childProject = fakeRuntime(["child-a", "child-b"]);
+    const deliverRemote = vi.fn(async () => "failed" as const);
+    const sender = setup({ project: childProject, deliverRemote });
+    rememberExternalChat("remote:cloud-parent:parent-c", { scope: null, machineKey: "cloud-parent", machineName: "Cloud Parent", permissionLevel: "full-auto" });
+    rememberChildWakeToken("child-a", "tok-a");
+    rememberChildWakeToken("child-b", "tok-b");
+    sender.service.router.route(wake("remote:cloud-parent:parent-c", "turn-a", "child-a"));
+    sender.service.router.route(wake("remote:cloud-parent:parent-c", "turn-b", "child-b"));
+    await sender.service.pump();
+    const triedDirectly = deliverRemote.mock.calls.length;
+
+    const handed: CloudQueueWakeHandoffTarget[] = [];
+    await expect(sender.service.handoffRemoteToCloudQueue(async (target) => {
+      handed.push(target);
+      return "held";
+    })).resolves.toEqual({ queued: 2, remaining: 0 });
+    expect(handed.map((target) => target.payload.wake.giveUpAt)).toEqual([1_000_000 + DAY_MS, 1_000_000 + DAY_MS]);
+    // The queue delivers them from here on: no rest wake for them, never tried from here.
+    expect(sender.service.nextRemoteRetryAt()).toBeNull();
+    sender.advance(10 * 60_000);
+    await sender.service.pump();
+    expect(deliverRemote).toHaveBeenCalledTimes(triedDirectly);
+
+    // The receiving computer: child-a's wake is held (its child unknown there), child-b's lands.
+    const queueHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-wake-queue-"));
+    dirs.push(queueHome);
+    let receiverNow = 1_000_000;
+    const states = new Map(handed.map((target) => [target.messageId, "queued"]));
+    const reported: Array<{ messageId: string; state: string; error?: string }> = [];
+    const acceptRemoteWake = vi.fn(async (payload: unknown) =>
+      ((payload as RemoteWakePayload).wake.childSessionId === "child-a" ? "pending" as const : "delivered" as const));
+    const queue = createCloudChatMessageQueue({
+      instanceId: "inst-receiver",
+      adeHome: queueHome,
+      logger: { info: () => {}, warn: () => {} },
+      api: async () => ({
+        computerMessages: async () => handed
+          .map((target, index) => ({
+            messageId: target.messageId,
+            machineKey: "cloud-parent",
+            chatId: "parent-c",
+            seq: index + 1,
+            state: states.get(target.messageId)!,
+            text: "",
+            attachments: [],
+            provider: null,
+            modelId: null,
+            signIn: null,
+            error: null,
+            launchId: null,
+            createdAt: 1_000_000,
+            updatedAt: 1_000_000,
+            projectId: null,
+            laneId: null,
+            clientSendId: target.messageId,
+            targetKind: "chat",
+            origin: "wake",
+            remoteWake: target.payload as never,
+          }))
+          .filter((message) => message.state === "queued" || message.state === "sending"),
+        claimComputerMessage: async (_inst: string, messageId: string) => {
+          states.set(messageId, "sending");
+          return {} as never;
+        },
+        reportComputerMessage: async (_inst: string, messageId: string, body: { state: string; error?: string }) => {
+          states.set(messageId, body.state);
+          reported.push({ messageId, state: body.state, ...(body.error ? { error: body.error } : {}) });
+          return {} as never;
+        },
+      }) as never,
+      locateChat: async () => null,
+      chatProvider: async () => null,
+      waitForChatIdle: async () => true,
+      sendChatMessage: async () => { throw new Error("must not send remote wake as plain chat text"); },
+      acceptRemoteWake,
+      now: () => receiverNow,
+    });
+    const [wakeA, wakeB] = handed.map((target) => target.messageId);
+    await expect(queue.drain("test")).resolves.toEqual({ listed: 2, done: false });
+    expect(reported).toEqual([{ messageId: wakeB, state: "delivered" }]);
+
+    // At its give-up time the held one is failed, never delivered late.
+    receiverNow = 1_000_000 + DAY_MS;
+    await expect(queue.drain("test")).resolves.toEqual({ listed: 1, done: true });
+    expect(acceptRemoteWake).toHaveBeenCalledTimes(2);
+    expect(reported).toEqual([
+      { messageId: wakeB, state: "delivered" },
+      { messageId: wakeA, state: "failed", error: expect.stringContaining("give-up time") },
+    ]);
+
+    // The sender's next rest asks again (the same ids) and learns what became of each.
+    sender.advance(DAY_MS);
+    await expect(sender.service.handoffRemoteToCloudQueue(async (target) => {
+      const settled = reported.find((entry) => entry.messageId === target.messageId);
+      return settled?.state === "failed" ? { undelivered: settled.error ?? "" } : settled?.state === "delivered" ? "delivered" : "held";
+    })).resolves.toEqual({ queued: 0, remaining: 0 });
+    expect(childProject.chats.noteExternalParentUnreachable).toHaveBeenCalledTimes(1);
+    expect(childProject.chats.noteExternalParentUnreachable).toHaveBeenCalledWith(expect.objectContaining({
+      childSessionId: "child-a",
+      childTurnId: "turn-a",
+      reason: "gave_up",
+    }));
+    const askedAgain = vi.fn(async () => "held" as const);
+    await sender.service.handoffRemoteToCloudQueue(askedAgain);
+    expect(askedAgain).not.toHaveBeenCalled();
+  });
+
+  it("honors a moved chat's grant another brain on the same home recorded, and no brain's write drops another's", async () => {
+    const destProject = fakeRuntime(["moved-a", "moved-b"]);
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cross-scope-"));
+    dirs.push(stateDir);
+    // Both brains read the home before either grant is recorded.
+    const brainA = setup({ project: destProject, stateDir, ownerId: "brain-a" });
+    const brainB = setup({ project: destProject, stateDir, ownerId: "brain-b" });
+    const grant = (parentChatSessionId: string, wakeToken: string) => ({
+      parentChatSessionId,
+      parentProjectRoot: "/projects/b",
+      sourceMachineKey: "cloud-source",
+      sourceMachineName: "Cloud Box",
+      wakeToken,
+    });
+    const forwarded = (parentChatSessionId: string, wakeToken: string, childTurnId: string) => ({
+      parentChatSessionId,
+      wakeToken,
+      wake: (({ parentSessionId: _p, childProjectRoot: _r, ...rest }) => rest)(wake(`remote:dest-box:${parentChatSessionId}`, childTurnId, "child-elsewhere")),
+    });
+    expect(brainB.service.router.recordMovedParentGrant?.(grant("moved-b", "tok-b"))).toBe(true);
+    expect(brainA.service.router.recordMovedParentGrant?.(grant("moved-a", "tok-a"))).toBe(true);
+
+    // B never saw A's grant, yet takes the report it vouches for.
+    await expect(brainB.service.acceptRemoteWake(forwarded("moved-a", "tok-a", "turn-1"))).resolves.toBe("delivered");
+    // A's write kept B's grant: a brain starting now honors both.
+    const brainC = setup({ project: destProject, stateDir, ownerId: "brain-c" });
+    await expect(brainC.service.acceptRemoteWake(forwarded("moved-b", "tok-b", "turn-2"))).resolves.toBe("delivered");
+    await expect(brainC.service.acceptRemoteWake(forwarded("moved-a", "tok-a", "turn-3"))).resolves.toBe("delivered");
+    expect(destProject.chats.deliverExternalChildCompletion).toHaveBeenCalledTimes(3);
   });
 });

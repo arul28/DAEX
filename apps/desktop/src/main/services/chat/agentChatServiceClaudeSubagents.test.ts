@@ -1,6 +1,8 @@
 import {
   configureExternalChatStore,
   forwardedParentWakeToken,
+  hostForwardChildSessionId,
+  readExternalParentWake,
   rememberExternalChat,
   rememberMovedParentWakeToken,
   setExternalParentRouter,
@@ -1416,6 +1418,64 @@ describe("createAgentChatService", () => {
       expect(takeover.spawnKind).toBe("peer");
       expect(takeover.subagentTakeoverPromptShownAt).toBeTruthy();
       expect((await service.getSessionSummary(child.id))?.spawnKind).toBe("peer");
+    });
+
+    it("keeps a moved chat's children here reporting to it after the copy it left is deleted", async () => {
+      configureExternalChatStore(null);
+      const routed: ExternalParentWake[] = [];
+      const clearRouter = setExternalParentRouter({
+        route: (wake) => {
+          routed.push(wake);
+          return true;
+        },
+      });
+      try {
+        const kv = new Map<string, unknown>();
+        const db = {
+          getJson: <T>(key: string): T | null => (kv.has(key) ? (kv.get(key) as T) : null),
+          setJson: (key: string, value: unknown) => { kv.set(key, value); },
+          all: () => [],
+        };
+        const { service } = createService({ db });
+        const parent = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
+        const child = await service.createSession({
+          laneId: "lane-1",
+          provider: "claude",
+          model: "sonnet",
+          orchestrationParentSessionId: parent.id,
+          spawnKind: "subagent",
+        });
+        kv.set(`agent-chat-cross-machine-move:v1:${parent.id}`, {
+          request: { sourceSessionId: parent.id, targetMachineKey: "mac-target", targetMachineName: "Mac Studio", mode: "move" },
+          record: {
+            handoffId: "move-1",
+            state: "continued",
+            targetMachineKey: "mac-target",
+            targetMachineName: "Mac Studio",
+            targetSessionId: "dest-parent-1",
+            updatedAt: new Date().toISOString(),
+          },
+        });
+        rememberMovedParentWakeToken(parent.id, "dest-parent-1", "tok-move");
+
+        // The person deletes the copy the chat left here.
+        await service.deleteSession({ sessionId: parent.id });
+
+        // The child still reports to the chat, on the machine it moved to, not
+        // to a CTO or nobody.
+        const summary = await service.getSessionSummary(child.id);
+        expect(summary?.orchestrationParentSessionId).toBe("remote:mac-target:dest-parent-1");
+        expect(summary?.spawnKind).toBe("subagent");
+        await service.deleteSession({ sessionId: child.id });
+        await vi.waitFor(() => expect(routed).toEqual([
+          expect.objectContaining({ parentSessionId: "remote:mac-target:dest-parent-1", childSessionId: child.id }),
+        ]));
+        // Accepted there through the move's forwarding grant.
+        expect(forwardedParentWakeToken("remote:mac-target:dest-parent-1")).toBe("tok-move");
+      } finally {
+        clearRouter();
+        configureExternalChatStore(null);
+      }
     });
 
     it("sets parent links for users while limiting agent adoption and release", async () => {
@@ -5805,6 +5865,49 @@ describe("createAgentChatService", () => {
       } finally {
         clearRouter();
       }
+    });
+
+    it("writes a notice from another machine once when it is sent again, with the reason it was passed on with", async () => {
+      vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue({
+        send: vi.fn().mockResolvedValue(undefined),
+        stream: vi.fn(() => (async function* () {
+          yield { type: "system", subtype: "init", session_id: "parent-sdk-1", slash_commands: [] };
+          yield { type: "assistant", message: { id: "m-1", content: [{ type: "text", text: "Seen." }], usage: { input_tokens: 1, output_tokens: 1 } } };
+          yield { type: "result", usage: { input_tokens: 1, output_tokens: 1 } };
+        })()),
+        close: vi.fn(),
+        sessionId: "parent-sdk-1",
+        setPermissionMode: vi.fn().mockResolvedValue(undefined),
+      } as any);
+      const events: AgentChatEventEnvelope[] = [];
+      const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+      const parent = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
+      // A chat wait's wake, passed on by the copy this chat moved away from, as it reads off the wire.
+      const childSessionId = hostForwardChildSessionId("chat_wait", "waiter-1.matched");
+      const wake = readExternalParentWake({
+        childSessionId,
+        childTitle: "DAEX",
+        childProvider: "host",
+        spawnKind: "subagent",
+        resultStatus: "completed",
+        summary: "A chat you were waiting on reached \"idle\".",
+        spawnCompletion: { childSessionId, childTitle: "DAEX", spawnKind: "subagent", childTurnId: "message", status: "completed" },
+        wakeText: "A chat you were waiting on reached \"idle\".",
+        notice: "awaiting_user",
+        hostReason: "chat_wait",
+      });
+      expect(wake).not.toBeNull();
+      const written = () => events.filter((entry) =>
+        entry.sessionId === parent.id
+        && entry.event.type === "user_message"
+        && entry.event.metadata?.hostContinuation?.childSessionId === childSessionId);
+
+      await expect(service.deliverExternalChildCompletion({ ...wake!, parentSessionId: parent.id })).resolves.toBe("delivered");
+      // The sender never heard back (a lost answer, a restart mid-send), so it sends it again.
+      await expect(service.deliverExternalChildCompletion({ ...wake!, parentSessionId: parent.id })).resolves.toBe("delivered");
+
+      expect(written()).toHaveLength(1);
+      expect(written()[0]!.event).toMatchObject({ metadata: { hostContinuation: { reason: "chat_wait", childTurnId: "message" } } });
     });
   });
 });

@@ -32,6 +32,8 @@ import {
   childWakeToken,
   externalChatContext,
   forwardedParentWakeToken,
+  isHostForwardChildSessionId,
+  movedChatOfDeletedCopy,
   readExternalChatScope,
   readExternalParentWake,
   rememberExternalChat,
@@ -58,7 +60,13 @@ export type RemoteWakePayload = {
   parentChatSessionId: string;
   /** The token the receiving machine handed over when it started the child. */
   wakeToken: string;
-  wake: ExternalParentWakePayload;
+  /**
+   * `giveUpAt` (ms), on a wake handed to the account's queue: past it the
+   * receiver settles it failed instead of holding it. Inside `wake` because the
+   * account server keeps only these three fields and stores `wake` as it is;
+   * a receiver that predates it reads past it.
+   */
+  wake: ExternalParentWakePayload & { giveUpAt?: number };
 };
 
 type ProjectRecordLike = { projectId: string; rootPath: string };
@@ -120,6 +128,18 @@ type OutboxEntry = {
   nextAttemptAt: number;
   /** The copy here a moved chat left, which passed this report on: told if it never arrives. */
   forwardedFrom?: string;
+  /**
+   * The move's forwarding token, as it was when the report was queued: the
+   * external chat store saves best effort, and a restart after a failed save
+   * must not leave a queued forward with no token to carry.
+   */
+  forwardToken?: string;
+  /**
+   * When the account's queue took it (`handoffRemoteToCloudQueue`). The queue
+   * delivers it from then on; it stays here only so a later rest can ask the
+   * account what became of it, and is never tried or given up here.
+   */
+  handedOffAt?: number;
 };
 
 type RemoteChildRecord = {
@@ -149,11 +169,34 @@ export type CloudQueueWakeHandoffTarget = {
   payload: RemoteWakePayload;
 };
 
-export type CloudQueueWakeHandoffResult = "queued" | "not_cloud" | "failed";
+/**
+ * What the account said about a wake handed to its queue. Sending the same
+ * message id again stores nothing new and wakes nothing: the account answers
+ * with the message it keeps, which is how a later rest learns its fate.
+ */
+export type CloudQueueWakeHandoffResult =
+  /** Taken, and the answer said no more (no message state): forgotten here, as before. */
+  | "queued"
+  /** Taken and not delivered yet: kept here, and asked about again at the next rest. */
+  | "held"
+  /** The account's copy reached the parent. */
+  | "delivered"
+  /** The account's copy will never arrive (refused, the chat gone, or it waited too long): the receiver's reason. */
+  | { undelivered: string }
+  | "not_cloud"
+  | "failed";
 
 const FIRST_RETRY_MS = 30_000;
 const MAX_RETRY_MS = 5 * 60_000;
 const GIVE_UP_AFTER_MS = 24 * 60 * 60_000;
+/**
+ * How long past its give-up time a wake the account's queue holds is still
+ * asked about. The receiver settles it failed at that time, so only a later
+ * ask can learn it. Well inside the 7 days the account keeps a settled
+ * message, so asking again always finds the stored one and never queues a
+ * second copy.
+ */
+const CLOUD_QUEUE_ASK_AFTER_GIVE_UP_MS = 24 * 60 * 60_000;
 /** How long a queued same-machine delivery may keep a cloud computer awake. */
 const LOCAL_DELIVERY_HOLD_MS = 10 * 60_000;
 const PUMP_INTERVAL_MS = 30_000;
@@ -208,6 +251,8 @@ function readOutboxEntry(value: unknown): OutboxEntry | null {
     firstQueuedAt: number("firstQueuedAt"),
     nextAttemptAt: number("nextAttemptAt"),
     ...(typeof record.forwardedFrom === "string" && record.forwardedFrom ? { forwardedFrom: record.forwardedFrom } : {}),
+    ...(typeof record.forwardToken === "string" && record.forwardToken ? { forwardToken: record.forwardToken } : {}),
+    ...(typeof record.handedOffAt === "number" ? { handedOffAt: record.handedOffAt } : {}),
   };
 }
 
@@ -254,6 +299,38 @@ function tokensMatch(left: string, right: string): boolean {
   const a = Buffer.from(left, "utf8");
   const b = Buffer.from(right, "utf8");
   return a.length === b.length && timingSafeEqual(a, b);
+}
+
+/**
+ * One record per key from this brain's copy and the file's, the latest use
+ * winning (this brain's on a tie), none unused past the age limit. Records
+ * are only ever replaced by a newer one or aged out, never deleted, so the
+ * merge drops nothing another brain on the home still counts on.
+ */
+function mergeUsedRecords<T extends { usedAt: number }>(
+  mine: readonly T[],
+  onDisk: readonly T[],
+  keyOf: (record: T) => string,
+  at: number,
+): T[] {
+  const merged = new Map<string, T>();
+  for (const record of [...onDisk, ...mine]) {
+    if (at - record.usedAt >= REMOTE_CHILD_UNUSED_MS) continue;
+    const kept = merged.get(keyOf(record));
+    if (!kept || record.usedAt >= kept.usedAt) merged.set(keyOf(record), record);
+  }
+  return [...merged.values()];
+}
+
+/**
+ * Why a wake the account's queue settled failed never arrived, from the reason
+ * its receiver reported (`cloudChatMessageQueue`: "Remote wake rejected
+ * (refused)."). Anything else (it waited past its give-up time, an older
+ * receiver's wording) reads as given up.
+ */
+function undeliveredReason(error: string): "parent_gone" | "refused" | "gave_up" {
+  if (error.includes("(parent_gone)")) return "parent_gone";
+  return error.includes("(refused)") ? "refused" : "gave_up";
 }
 
 export type CrossScopeChats = ReturnType<typeof createCrossScopeChats>;
@@ -360,11 +437,26 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
   const trimOutbox = (): void => {
     if (outbox.length > MAX_OUTBOX) outbox = outbox.slice(-MAX_OUTBOX);
   };
+  // Unlike the outbox, every brain on this home reads and writes these two
+  // files: a write merges the file in first, so it never drops a child or a
+  // grant another brain recorded since this one read it.
+  const childKey = (record: RemoteChildRecord): string => record.childSessionId;
+  const grantKey = (record: MovedParentGrantRecord): string => `${record.parentChatSessionId}\0${record.sourceMachineKey}`;
+  const mergeChildrenFromDisk = (): void => {
+    remoteChildren = mergeUsedRecords(remoteChildren, readJsonArray(childrenPath).flatMap((entry) => readRemoteChild(entry) ?? []), childKey, now());
+  };
+  const mergeGrantsFromDisk = (): void => {
+    movedParentGrants = mergeUsedRecords(movedParentGrants, readJsonArray(movedParentsPath).flatMap((entry) => readMovedParentGrant(entry) ?? []), grantKey, now());
+  };
   const saveChildren = (): void => {
+    mergeChildrenFromDisk();
     persist(childrenPath, remoteChildren, "children");
   };
   /** False when the file write failed (logged by `persist`). */
-  const saveMovedParentGrants = (): boolean => persist(movedParentsPath, movedParentGrants, "moved_parents");
+  const saveMovedParentGrants = (): boolean => {
+    mergeGrantsFromDisk();
+    return persist(movedParentsPath, movedParentGrants, "moved_parents");
+  };
 
   const hasChat = (runtime: AdeRuntime, sessionId: string): boolean =>
     runtime.agentChatService?.permissionLevelOf(sessionId) != null;
@@ -509,14 +601,56 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     return saveMovedParentGrants();
   };
 
+  /**
+   * The parent is the old copy of a chat that moved to another machine, and
+   * that copy was deleted here: the report goes on to the moved chat
+   * (`rememberDeletedMovedCopy`), as the copy would have passed it on. Null
+   * when the parent is no such copy, and the caller calls it gone.
+   */
+  const forwardPastDeletedCopy = (
+    parentSessionId: string,
+    wake: ExternalParentWakePayload,
+    childProjectRoot: string | undefined,
+  ): ExternalWakeDeliveryResult | null => {
+    const moved = movedChatOfDeletedCopy(parentSessionId);
+    if (!moved || moved.movedChatId === parentSessionId) return null;
+    const routed = router.route(
+      { ...wake, parentSessionId: moved.movedChatId, childProjectRoot: childProjectRoot || moved.projectRoot },
+      { durable: true },
+    );
+    logger?.info("cross_scope_chats.forwarded_past_deleted_copy", {
+      parentSessionId,
+      movedChatId: moved.movedChatId,
+      childSessionId: wake.childSessionId,
+      routed,
+    });
+    // Not on disk: tried again, rather than acknowledged and lost on a restart.
+    return routed ? "delivered" : "failed";
+  };
+
   const deliverLocally = async (
     parentSessionId: string,
     wake: ExternalParentWakePayload,
     hint: ExternalChatScope | null,
+    childProjectRoot?: string,
   ): Promise<ExternalWakeDeliveryResult> => {
     const located = await locateChat(parentSessionId, { boot: true, hint });
-    if (!located?.runtime.agentChatService) return "parent_gone";
+    if (!located?.runtime.agentChatService) {
+      return forwardPastDeletedCopy(parentSessionId, wake, childProjectRoot) ?? "parent_gone";
+    }
     return await located.runtime.agentChatService.deliverExternalChildCompletion({ ...wake, parentSessionId });
+  };
+
+  /**
+   * The wake text with a `daex chat read` hint for the child that ran on
+   * another machine. None for a scout's answer (no chat to read) or a message
+   * passed on to a moved chat (no child at all). Added once: a report passed
+   * along a chain of moves already carries it from the first hop.
+   */
+  const withReadHint = (wakeText: string, childSessionId: string, machineName: string): string => {
+    if (isBotAskChildSessionId(childSessionId) || isHostForwardChildSessionId(childSessionId)) return wakeText;
+    if (wakeText.includes(`Read it with: daex chat read ${childSessionId} `)) return wakeText;
+    return `${wakeText}\n(It ran on ${machineName}. Read it with: daex chat read ${childSessionId} --machine ${JSON.stringify(machineName)})`;
   };
 
   /**
@@ -531,6 +665,16 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     const wake = readExternalParentWake(record?.wake);
     const parentChatSessionId = typeof record?.parentChatSessionId === "string" ? record.parentChatSessionId : "";
     const wakeToken = typeof record?.wakeToken === "string" ? record.wakeToken : "";
+    // No child or grant here takes this token: another brain on this home may
+    // have recorded one since this brain read the files, so look there before
+    // the wake is held or refused.
+    if (wake && wakeToken
+      && !remoteChildren.some((entry) => entry.childSessionId === wake.childSessionId
+        && entry.parentChatSessionId === parentChatSessionId && tokensMatch(entry.wakeToken, wakeToken))
+      && !movedParentGrants.some((entry) => entry.parentChatSessionId === parentChatSessionId && tokensMatch(entry.wakeToken, wakeToken))) {
+      mergeChildrenFromDisk();
+      mergeGrantsFromDisk();
+    }
     const known = wake ? remoteChildren.filter((entry) => entry.childSessionId === wake.childSessionId) : [];
     const child = known.find((entry) => entry.parentChatSessionId === parentChatSessionId);
     if (wake && known.length === 0) {
@@ -555,12 +699,9 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
         // The child may have run on a third machine (the source only forwarded
         // it): the completion's own machine wins over the grant's.
         const childMachineName = wake.spawnCompletion.childMachineName?.trim() || grant.sourceMachineName;
-        const readHint = isBotAskChildSessionId(wake.childSessionId)
-          ? null
-          : `daex chat read ${wake.childSessionId} --machine ${JSON.stringify(childMachineName)}`;
         return await deliverLocally(parentChatSessionId, {
           ...wake,
-          wakeText: readHint ? `${wake.wakeText}\n(It ran on ${childMachineName}. Read it with: ${readHint})` : wake.wakeText,
+          wakeText: withReadHint(wake.wakeText, wake.childSessionId, childMachineName),
           spawnCompletion: { ...wake.spawnCompletion, childMachineName },
         }, grant.parentScope);
       }
@@ -595,13 +736,9 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       child.usedAt = now();
       saveChildren();
     }
-    // A scout's answer is not a chat to read: no `daex chat read` hint for it.
-    const readHint = isBotAskChildSessionId(child.childSessionId)
-      ? null
-      : `daex chat read ${child.childSessionId} --machine ${JSON.stringify(child.machineName)}`;
     return await deliverLocally(parentChatSessionId, {
       ...wake,
-      wakeText: readHint ? `${wake.wakeText}\n(It ran on ${child.machineName}. Read it with: ${readHint})` : wake.wakeText,
+      wakeText: withReadHint(wake.wakeText, child.childSessionId, child.machineName),
       spawnCompletion: { ...wake.spawnCompletion, childMachineName: child.machineName },
     }, child.parentScope);
   };
@@ -611,6 +748,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     scope: ExternalChatScope,
     parentSessionId: string,
     wake: ExternalParentWakePayload,
+    childProjectRoot?: string,
   ): Promise<ExternalWakeDeliveryResult> => {
     let runtime: AdeRuntime | null = null;
     try {
@@ -634,7 +772,9 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     // path); look in every open scope before calling the parent gone, or a
     // live parent would lose its child to an ancestor.
     const located = await locateChat(parentSessionId, { boot: false, hint: scope });
-    if (!located?.runtime.agentChatService) return "parent_gone";
+    if (!located?.runtime.agentChatService) {
+      return forwardPastDeletedCopy(parentSessionId, wake, childProjectRoot) ?? "parent_gone";
+    }
     return await located.runtime.agentChatService.deliverExternalChildCompletion({ ...wake, parentSessionId });
   };
 
@@ -680,29 +820,52 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     }
   };
 
+  /**
+   * The tokens a wake to another machine may carry, the move's forwarding one
+   * first. A moved chat's own remote child here holds its own token too, which
+   * the chat's machine accepts by the child's record even once the move's
+   * grant there has aged out.
+   */
+  const wakeTokensOf = (entry: OutboxEntry): string[] => {
+    const forwarded = forwardedParentWakeToken(entry.wake.parentSessionId) ?? entry.forwardToken ?? null;
+    const own = childWakeToken(entry.wake.childSessionId);
+    return [...new Set([forwarded, own].filter((token): token is string => Boolean(token)))];
+  };
+
   const deliver = async (entry: OutboxEntry): Promise<ExternalWakeDeliveryResult> => {
     const { childProjectRoot: _root, parentSessionId: _parent, ...wake } = entry.wake;
     if (entry.target.kind === "local" && entry.target.scope) {
-      return await deliverInScope(entry.target.scope, entry.wake.parentSessionId, wake);
+      return await deliverInScope(entry.target.scope, entry.wake.parentSessionId, wake, entry.wake.childProjectRoot);
     }
     if (entry.target.kind === "local") {
       return await deliverLocally(
         entry.wake.parentSessionId,
         wake,
         externalChatContext(entry.wake.parentSessionId)?.scope ?? null,
+        entry.wake.childProjectRoot,
       );
     }
     // No bridge on this brain: it can never reach another machine.
     if (!deps.deliverRemote) return "failed";
     // No token yet: the create that brings it may not have returned here, while
     // the child's first turn already ended. Try again later.
-    const token = forwardedParentWakeToken(entry.wake.parentSessionId) ?? childWakeToken(entry.wake.childSessionId);
-    if (!token) return "pending";
-    return await deps.deliverRemote(entry.target.machineKey, {
-      parentChatSessionId: entry.target.parentChatSessionId,
-      wakeToken: token,
-      wake,
-    });
+    const tokens = wakeTokensOf(entry);
+    if (!tokens.length) return "pending";
+    let result: ExternalWakeDeliveryResult = "pending";
+    let held = false;
+    for (const wakeToken of tokens) {
+      result = await deps.deliverRemote(entry.target.machineKey, {
+        parentChatSessionId: entry.target.parentChatSessionId,
+        wakeToken,
+        wake,
+      });
+      // Refused or held under one token: the other may pass, by the child's
+      // own record there or by the move's grant.
+      if (result === "pending") held = true;
+      else if (result !== "refused") return result;
+    }
+    // Held under one and refused under the other: still worth the retries.
+    return held ? "pending" : result;
   };
 
   /** Entries a delivery is running for right now: never tried twice at once. */
@@ -769,6 +932,8 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
         && !tried.has(candidate.key)
         // Being tried right now (a fresh local report).
         && !inFlight.has(candidate.key)
+        // The account's queue delivers it.
+        && candidate.handedOffAt == null
         && targetKeyOf(candidate) === targetKey);
       if (!entry) return;
       tried.add(entry.key);
@@ -797,6 +962,23 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     }
   };
 
+  /** Until when a wake the account's queue holds is still asked about at a rest. */
+  const askHandoffUntil = (entry: OutboxEntry): number => entry.firstQueuedAt + GIVE_UP_AFTER_MS + CLOUD_QUEUE_ASK_AFTER_GIVE_UP_MS;
+  /**
+   * Wakes the account's queue held past their last ask: no rest asked in time,
+   * so nothing more will be learned of them here. Dropped without a notice,
+   * since the queue may well have delivered them.
+   */
+  const forgetUnansweredHandoffs = (): void => {
+    const stale = outbox.filter((entry) => entry.handedOffAt != null && !inFlight.has(entry.key) && now() >= askHandoffUntil(entry));
+    if (!stale.length) return;
+    for (const entry of stale) {
+      forgetEntry(entry.key);
+      logger?.info("cross_scope_chats.cloud_queue_handoff_unanswered", { key: entry.key });
+    }
+    saveOutbox();
+  };
+
   /** The pass running for each target: `local`, or `machine:<machineKey>`. */
   const pumping = new Map<string, Promise<void>>();
   /**
@@ -806,8 +988,9 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
    * has ended.
    */
   const pump = (): Promise<void> => {
+    forgetUnansweredHandoffs();
     for (const entry of outbox) {
-      if (entry.nextAttemptAt > now()) continue;
+      if (entry.handedOffAt != null || entry.nextAttemptAt > now()) continue;
       const targetKey = targetKeyOf(entry);
       if (pumping.has(targetKey)) continue;
       pumping.set(targetKey, pumpTarget(targetKey).finally(() => { pumping.delete(targetKey); }));
@@ -835,6 +1018,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
         target = { kind: "local" };
       }
       const forwardedFrom = options?.forwardedFrom?.trim();
+      const forwardToken = foreign ? forwardedParentWakeToken(wake.parentSessionId) : null;
       outbox.push({
         key,
         wake,
@@ -843,6 +1027,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
         firstQueuedAt: now(),
         nextAttemptAt: now(),
         ...(forwardedFrom ? { forwardedFrom } : {}),
+        ...(forwardToken ? { forwardToken } : {}),
       });
       trimOutbox();
       if (!saveOutbox() && durable) {
@@ -893,6 +1078,11 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
    * computer schedules a rest wake (`nextRemoteRetryAt`) to retry them.
    * Quiet peer notices (`spawnKind === "peer"` or `routeQuietly`) never wake
    * a sleeping computer through the account queue.
+   *
+   * One the queue holds stays here, never tried or given up here; each later
+   * rest asks the account about it again (the same message id, so nothing new
+   * is queued), until a day past its give-up time. Delivered, it goes; never
+   * delivered, its child and the copy that passed it on are told.
    */
   const handoffRemoteToCloudQueue = async (
     enqueue: (target: CloudQueueWakeHandoffTarget) => Promise<CloudQueueWakeHandoffResult>,
@@ -903,59 +1093,77 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       && !inFlight.has(entry.key)
       && entry.wake.spawnKind !== "peer"
       && entry.wake.routeQuietly !== true
-      && now() - entry.firstQueuedAt < GIVE_UP_AFTER_MS);
+      && (entry.handedOffAt != null ? now() < askHandoffUntil(entry) : now() - entry.firstQueuedAt < GIVE_UP_AFTER_MS));
     let queued = 0;
     let remaining = 0;
     for (const entry of candidates) {
+      // Asking about one the queue already holds: never counted as left here.
+      const asking = entry.handedOffAt != null;
       if (options?.shouldContinue && !options.shouldContinue()) {
-        remaining += 1;
+        if (!asking) remaining += 1;
         continue;
       }
       if (!outbox.some((candidate) => candidate.key === entry.key)) continue;
       if (entry.target.kind !== "remote" || inFlight.has(entry.key)) {
-        remaining += 1;
+        if (!asking) remaining += 1;
         continue;
       }
-      const token = forwardedParentWakeToken(entry.wake.parentSessionId) ?? childWakeToken(entry.wake.childSessionId);
+      // One token, with no second try once the queue has it: the child's own
+      // when it has one (it is held, never refused, while its record there is
+      // missing), else the move's forwarding one.
+      const token = childWakeToken(entry.wake.childSessionId) ?? wakeTokensOf(entry)[0];
       if (!token) {
-        remaining += 1;
+        if (!asking) remaining += 1;
         continue;
       }
       const { childProjectRoot: _root, parentSessionId: _parent, ...wake } = entry.wake;
       const messageId = `wake_${createHash("sha256").update(entry.key).digest("hex").slice(0, 40)}`;
+      const logMeta = { key: entry.key, machineKey: entry.target.machineKey };
       inFlight.add(entry.key);
-      let outcome: CloudQueueWakeHandoffResult = "failed";
       try {
-        outcome = await enqueue({
-          machineKey: entry.target.machineKey,
-          parentChatSessionId: entry.target.parentChatSessionId,
-          messageId,
-          payload: {
+        let outcome: CloudQueueWakeHandoffResult = "failed";
+        try {
+          outcome = await enqueue({
+            machineKey: entry.target.machineKey,
             parentChatSessionId: entry.target.parentChatSessionId,
-            wakeToken: token,
-            wake,
-          },
-        });
-      } catch (error) {
-        logger?.warn("cross_scope_chats.cloud_queue_handoff_failed", {
-          key: entry.key,
-          machineKey: entry.target.machineKey,
-          error: errorMessage(error),
-        });
-        outcome = "failed";
+            messageId,
+            payload: {
+              parentChatSessionId: entry.target.parentChatSessionId,
+              wakeToken: token,
+              // The receiver gives it up when this outbox would have.
+              wake: { ...wake, giveUpAt: entry.firstQueuedAt + GIVE_UP_AFTER_MS },
+            },
+          });
+        } catch (error) {
+          logger?.warn("cross_scope_chats.cloud_queue_handoff_failed", { ...logMeta, error: errorMessage(error) });
+          outcome = "failed";
+        }
+        if (typeof outcome === "object") {
+          // The queue settled it and it never arrived: said where a failed
+          // delivery from here would say it.
+          const reason = undeliveredReason(outcome.undelivered);
+          await noteOnChild(entry, reason);
+          await noteOnForwardingCopy(entry, reason);
+          forgetEntry(entry.key);
+          saveOutbox();
+          logger?.info("cross_scope_chats.cloud_queue_undelivered", { ...logMeta, reason });
+        } else if (outcome === "delivered" || outcome === "queued") {
+          forgetEntry(entry.key);
+          saveOutbox();
+          if (!asking) queued += 1;
+          logger?.info(asking ? "cross_scope_chats.cloud_queue_delivered" : "cross_scope_chats.handed_off_to_cloud_queue", logMeta);
+        } else if (outcome === "held") {
+          if (!asking) {
+            entry.handedOffAt = now();
+            saveOutbox();
+            queued += 1;
+            logger?.info("cross_scope_chats.handed_off_to_cloud_queue", logMeta);
+          }
+        } else if (!asking) {
+          remaining += 1;
+        }
       } finally {
         inFlight.delete(entry.key);
-      }
-      if (outcome === "queued") {
-        forgetEntry(entry.key);
-        saveOutbox();
-        queued += 1;
-        logger?.info("cross_scope_chats.handed_off_to_cloud_queue", {
-          key: entry.key,
-          machineKey: entry.target.machineKey,
-        });
-      } else {
-        remaining += 1;
       }
     }
     return { queued, remaining };
@@ -973,6 +1181,8 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     for (const entry of outbox) {
       if (entry.wake.spawnKind === "peer" || entry.wake.routeQuietly === true) continue;
       if (now() - entry.firstQueuedAt >= GIVE_UP_AFTER_MS) continue;
+      // The account's queue delivers it: nothing here to wake for.
+      if (entry.handedOffAt != null) continue;
       if (earliest == null || entry.nextAttemptAt < earliest) earliest = entry.nextAttemptAt;
     }
     return earliest;

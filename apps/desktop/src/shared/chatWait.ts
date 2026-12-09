@@ -3,6 +3,8 @@
  * `ade chat wait` CLI and the brain's event-driven waits, so both agree on
  * what "idle" or "terminal" means.
  */
+import { crossMachineMoveLock } from "./crossMachineMoveLock";
+import type { AgentChatCrossMachineHandoffRecord } from "./types/chat";
 
 export type ChatWaitTarget = "idle" | "active" | "awaiting-input" | "terminal";
 
@@ -27,6 +29,17 @@ function str(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
 }
 
+/**
+ * The chat continues on another machine, or is being moved there: this copy's
+ * status stopped at the move and says nothing about where the chat is now.
+ */
+function movingOrMovedAway(summary: SummaryLike): boolean {
+  const record = summary.crossMachineHandoff;
+  if (!record || typeof record !== "object") return false;
+  return (record as { state?: unknown }).state === "sending"
+    || crossMachineMoveLock(record as AgentChatCrossMachineHandoffRecord) != null;
+}
+
 export function chatWaitTargetMatches(summary: SummaryLike, waitFor: ChatWaitTarget): boolean {
   const status = str(summary.status);
   const phase = str(summary.phase);
@@ -37,8 +50,10 @@ export function chatWaitTargetMatches(summary: SummaryLike, waitFor: ChatWaitTar
   const cliStatus = str(cliSession?.status);
   // Another live brain runs this chat, and the answering brain cannot see its
   // turn: its "idle" is a guess, and acting on it is how a caller sent into a
-  // running chat. Only the shared row's end is a fact here.
-  if (summary.runtimeOwnedElsewhere != null || summary.ownedElsewhere != null) {
+  // running chat. Only the shared row's end is a fact here. A chat moved to
+  // another machine is the same: its frozen copy here read as "idle" while
+  // the chat kept working there.
+  if (summary.runtimeOwnedElsewhere != null || summary.ownedElsewhere != null || movingOrMovedAway(summary)) {
     return waitFor === "terminal" && summary.endedAt != null;
   }
   if (waitFor === "idle") return status === "idle" || phase === "idle";
@@ -58,7 +73,8 @@ export function chatWaitTargetMatches(summary: SummaryLike, waitFor: ChatWaitTar
  * a durable waiter tells its caller once while it stays armed.
  */
 export function chatWaitsOnUser(summary: SummaryLike, waitFor: ChatWaitTarget): boolean {
-  return waitFor !== "awaiting-input" && summary.pendingInputUserOnly === true;
+  // A card on a moved chat's old copy is not the chat's card any more.
+  return waitFor !== "awaiting-input" && summary.pendingInputUserOnly === true && !movingOrMovedAway(summary);
 }
 
 /** A durable wait one chat armed on others. */

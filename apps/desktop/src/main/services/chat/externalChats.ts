@@ -18,11 +18,12 @@
  * Both are process-wide: one brain, many project chat services. A host with no
  * router installed (a desktop-local runtime, tests) keeps the old behavior.
  */
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { readPermissionLevel, type PermissionLevel } from "../../../shared/permissionLadder";
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
-import type { AgentChatSpawnCompletion } from "../../../shared/types/chat";
+import type { AgentChatHostContinuationReason, AgentChatSpawnCompletion } from "../../../shared/types/chat";
 import { writeFileAtomic } from "../state/durableFile";
 import { cutTextAtCodePoint } from "../../../shared/codePointText";
 
@@ -89,6 +90,23 @@ const childWakeTokens = new Map<string, { token: string; usedAt: number }>();
  * moved can forward their completion to the parent's new machine/session.
  */
 const movedParentWakeTokens = new Map<string, { token: string; usedAt: number }>();
+/**
+ * The old copy of a chat (or CLI) that moved to another machine, deleted here
+ * after the move → where the chat continues, so its children and the reports
+ * still on their way to it reach the moved chat (`rememberDeletedMovedCopy`).
+ */
+export type DeletedMovedCopy = {
+  /** The moved chat as this machine names it: `remote:<machine>:<chat>`. */
+  movedChatId: string;
+  machineKey: string;
+  machineName: string | null;
+  /** The move's forwarding token, which the moved chat's machine accepts reports with. */
+  wakeToken: string;
+  /** The deleted copy's project root, for a report whose child is not here. */
+  projectRoot: string;
+  usedAt: number;
+};
+const deletedMovedCopies = new Map<string, DeletedMovedCopy>();
 let storePath: string | null = null;
 let loaded = false;
 
@@ -99,6 +117,7 @@ export function configureExternalChatStore(filePath: string | null): void {
   externalChats.clear();
   childWakeTokens.clear();
   movedParentWakeTokens.clear();
+  deletedMovedCopies.clear();
 }
 
 function readContext(value: unknown): ExternalChatContext | null {
@@ -120,7 +139,7 @@ function load(): void {
   try {
     const raw = JSON.parse(fs.readFileSync(storePath, "utf8")) as unknown;
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
-    const stored = raw as { chats?: unknown; childWakeTokens?: unknown; movedParentWakeTokens?: unknown };
+    const stored = raw as { chats?: unknown; childWakeTokens?: unknown; movedParentWakeTokens?: unknown; deletedMovedCopies?: unknown };
     for (const [id, value] of Object.entries(stored.chats && typeof stored.chats === "object" ? stored.chats : {})) {
       const context = readContext(value);
       if (context) externalChats.set(id, context);
@@ -148,23 +167,49 @@ function load(): void {
         });
       }
     }
+    for (const [sessionId, value] of Object.entries(
+      stored.deletedMovedCopies && typeof stored.deletedMovedCopies === "object" ? stored.deletedMovedCopies : {},
+    )) {
+      const record = value as Partial<DeletedMovedCopy> | null;
+      if (
+        typeof record?.movedChatId === "string" && parseForeignCallerSessionId(record.movedChatId)
+        && typeof record.machineKey === "string" && record.machineKey
+        && typeof record.wakeToken === "string" && record.wakeToken
+      ) {
+        deletedMovedCopies.set(sessionId, {
+          movedChatId: record.movedChatId,
+          machineKey: record.machineKey,
+          machineName: typeof record.machineName === "string" ? record.machineName : null,
+          wakeToken: record.wakeToken,
+          projectRoot: typeof record.projectRoot === "string" ? record.projectRoot : "",
+          usedAt: typeof record.usedAt === "number" ? record.usedAt : Date.now(),
+        });
+      }
+    }
   } catch {
     // Missing or unreadable: start empty. Losing it costs a ceiling (the child
     // falls back to `ask`) or a wake route, never a wrong grant.
   }
 }
 
-function save(): void {
-  if (!storePath) return;
+/**
+ * False when the write failed. The in-memory copy still serves this process,
+ * and every later save writes all of it again; until one lands, a restart
+ * loses what changed.
+ */
+function save(): boolean {
+  if (!storePath) return true;
   try {
     fs.mkdirSync(path.dirname(storePath), { recursive: true, mode: 0o700 });
     writeFileAtomic(storePath, JSON.stringify({
       chats: Object.fromEntries(externalChats),
       childWakeTokens: Object.fromEntries(childWakeTokens),
       ...(movedParentWakeTokens.size ? { movedParentWakeTokens: Object.fromEntries(movedParentWakeTokens) } : {}),
+      ...(deletedMovedCopies.size ? { deletedMovedCopies: Object.fromEntries(deletedMovedCopies) } : {}),
     }), { mode: 0o600 });
+    return true;
   } catch {
-    // Best effort; the in-memory copy still serves this process.
+    return false;
   }
 }
 
@@ -269,22 +314,24 @@ const movedParentTokenKey = (sourceParentSessionId: string, targetSessionId: str
  * Records the wake token the destination confirmed for a moved parent, keyed
  * by `(sourceParentSessionId, targetSessionId)`. Used when in-flight children
  * finish after the parent moved to forward their reports to the new session.
+ * False when it was not stored or not saved: a restart before the next save
+ * that lands would leave the old copy unable to pass reports on.
  */
 export function rememberMovedParentWakeToken(
   sourceParentSessionId: string,
   targetSessionId: string,
   token: string,
-): void {
+): boolean {
   const source = sourceParentSessionId.trim();
   const target = targetSessionId.trim();
-  if (!source || !target || !token) return;
+  if (!source || !target || !token) return false;
   load();
   const at = Date.now();
   movedParentWakeTokens.set(movedParentTokenKey(source, target), { token, usedAt: at });
   for (const [key, entry] of movedParentWakeTokens) {
     if (at - entry.usedAt > CHILD_WAKE_TOKEN_UNUSED_MS) movedParentWakeTokens.delete(key);
   }
-  save();
+  return save();
 }
 
 export function movedParentWakeToken(sourceParentSessionId: string, targetSessionId: string): string | null {
@@ -303,16 +350,17 @@ export function movedParentWakeToken(sourceParentSessionId: string, targetSessio
  * Binds a forwarded remote target (`remote:<targetMachine>:<targetSession>`)
  * to the wake token that authorizes reports forwarded from this machine.
  */
-export function rememberForwardedParentWakeToken(foreignTargetParentId: string, token: string): void {
+/** False when it was not stored or not saved; a queued forward keeps its own copy of the token either way. */
+export function rememberForwardedParentWakeToken(foreignTargetParentId: string, token: string): boolean {
   const id = foreignTargetParentId.trim();
-  if (!id || !token) return;
+  if (!id || !token) return false;
   load();
   const at = Date.now();
   movedParentWakeTokens.set(`target:${id}`, { token, usedAt: at });
   for (const [key, entry] of movedParentWakeTokens) {
     if (at - entry.usedAt > CHILD_WAKE_TOKEN_UNUSED_MS) movedParentWakeTokens.delete(key);
   }
-  save();
+  return save();
 }
 
 export function forwardedParentWakeToken(foreignTargetParentId: string): string | null {
@@ -325,6 +373,49 @@ export function forwardedParentWakeToken(foreignTargetParentId: string): string 
     save();
   }
   return entry.token;
+}
+
+/**
+ * The old copy of a moved chat is being deleted here: keep where the chat
+ * continues, so its children here and reports still on their way to it go on
+ * to the moved chat instead of finding it gone. Dropped after a month unused.
+ */
+export function rememberDeletedMovedCopy(sessionId: string, copy: Omit<DeletedMovedCopy, "usedAt">): void {
+  const id = sessionId.trim();
+  if (!id || !parseForeignCallerSessionId(copy.movedChatId) || !copy.machineKey || !copy.wakeToken) return;
+  load();
+  const at = Date.now();
+  deletedMovedCopies.set(id, { ...copy, usedAt: at });
+  for (const [key, entry] of deletedMovedCopies) {
+    if (at - entry.usedAt > CHILD_WAKE_TOKEN_UNUSED_MS) deletedMovedCopies.delete(key);
+  }
+  save();
+}
+
+/**
+ * Where a report for a moved chat's deleted old copy goes now: the moved chat
+ * (`remote:<machine>:<chat>`), made routable with the move's forwarding token.
+ * Null when `sessionId` is no such copy.
+ */
+export function movedChatOfDeletedCopy(sessionId: string): { movedChatId: string; machineName: string | null; projectRoot: string } | null {
+  load();
+  const entry = deletedMovedCopies.get(sessionId.trim());
+  if (!entry) return null;
+  const at = Date.now();
+  if (at - entry.usedAt > CHILD_WAKE_TOKEN_TOUCH_MS) {
+    entry.usedAt = at;
+    save();
+  }
+  rememberExternalChat(entry.movedChatId, {
+    scope: null,
+    machineKey: entry.machineKey,
+    machineName: entry.machineName,
+    permissionLevel: null,
+  });
+  if (forwardedParentWakeToken(entry.movedChatId) !== entry.wakeToken) {
+    rememberForwardedParentWakeToken(entry.movedChatId, entry.wakeToken);
+  }
+  return { movedChatId: entry.movedChatId, machineName: entry.machineName, projectRoot: entry.projectRoot };
 }
 
 export type MovedParentGrant = {
@@ -367,6 +458,14 @@ export type ExternalParentWake = {
    * which is why `summary` and `wakeText` say plainly that the child waits.
    */
   notice?: "awaiting_user";
+  /**
+   * With `notice`: not a child's at all, but a message DAEX wrote for a chat
+   * that moved to another machine (a chat wait's wake, an automation step's
+   * message), passed on by the copy it left (`hostForwardChildSessionId`).
+   * Delivered with this reason's label. An older build ignores it and labels
+   * the message as a subagent waiting on the person.
+   */
+  hostReason?: HostForwardReason;
   /** Stopped as part of the parent's own Stop: close the card, do not wake it. */
   routeQuietly?: boolean;
   /** The PR the child's report names, for the CTO's one line. */
@@ -375,6 +474,30 @@ export type ExternalParentWake = {
 
 /** A wake without its routing: what travels to the scope or machine that holds the parent. */
 export type ExternalParentWakePayload = Omit<ExternalParentWake, "childProjectRoot" | "parentSessionId">;
+
+/** The reasons a message passed on to a moved chat may carry (`ExternalParentWake.hostReason`). */
+export type HostForwardReason = Extract<AgentChatHostContinuationReason, "chat_wait" | "automation_message">;
+
+const HOST_FORWARD_REASONS: ReadonlySet<string> = new Set<string>(["chat_wait", "automation_message"] satisfies HostForwardReason[]);
+const HOST_FORWARD_PREFIX = "host.";
+const HOST_FORWARD_SEGMENT = /^[A-Za-z0-9._:-]{1,150}$/;
+
+/**
+ * The child id a message passed on to a moved chat travels under:
+ * `host.<reason>.<id>`, stable for one message so a repeat is deduped where
+ * it lands. Never a real chat: no `daex chat read` hint is added for it.
+ */
+export function hostForwardChildSessionId(reason: HostForwardReason, forwardId: string): string {
+  const trimmed = forwardId.trim();
+  const segment = HOST_FORWARD_SEGMENT.test(trimmed)
+    ? trimmed
+    : `h${createHash("sha256").update(trimmed).digest("hex").slice(0, 40)}`;
+  return `${HOST_FORWARD_PREFIX}${reason}.${segment}`;
+}
+
+export function isHostForwardChildSessionId(childSessionId: string): boolean {
+  return childSessionId.startsWith(HOST_FORWARD_PREFIX);
+}
 
 /** The key one child turn's delivery to one parent is deduped under. */
 export function spawnDeliveryKey(parentSessionId: string, childSessionId: string, childTurnId: string | null | undefined): string {
@@ -433,6 +556,11 @@ export function readExternalParentWake(
         : {}),
     },
     ...(record.notice === "awaiting_user" ? { notice: "awaiting_user" as const } : {}),
+    // Only a reason this build knows for a passed-on message: another
+    // machine's word never picks a reason a client hides or acts on.
+    ...(record.notice === "awaiting_user" && typeof record.hostReason === "string" && HOST_FORWARD_REASONS.has(record.hostReason)
+      ? { hostReason: record.hostReason as HostForwardReason }
+      : {}),
     ...(record.routeQuietly === true ? { routeQuietly: true } : {}),
     ...(typeof record.ctoPrNumber === "number" && Number.isSafeInteger(record.ctoPrNumber) && record.ctoPrNumber > 0
       ? { ctoPrNumber: record.ctoPrNumber }

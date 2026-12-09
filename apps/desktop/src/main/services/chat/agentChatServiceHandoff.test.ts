@@ -4180,6 +4180,185 @@ describe("createAgentChatService", () => {
       }
     });
 
+    it("carries live PR watches on a move, stops only the ones the destination started, and says which stay", async () => {
+      installCleanCrossMachineGitFixture();
+      const prService = {
+        claimLanePrChatOrigin: vi.fn(() => ({ status: "skipped" })),
+        getForLane: vi.fn(() => null),
+        listMovableChatWatches: vi.fn(() => [
+          {
+            id: "watch-ship", repoOwner: "example", repoName: "ade", githubPrNumber: 7, mode: "ship", armedBy: "agent",
+            startedAt: "2026-07-10T12:00:00.000Z", lastToldAt: null, lastToldSummary: null, state: { headSha: HANDOFF_TEST_SHA, held: [] },
+          },
+          {
+            id: "watch-other", repoOwner: "example", repoName: "ade", githubPrNumber: 9, mode: "watch", armedBy: "user",
+            startedAt: "2026-07-10T12:00:00.000Z", lastToldAt: null, lastToldSummary: null,
+          },
+        ]),
+        stopMovedChatWatches: vi.fn((_sessionId: string, _watchIds: readonly string[]) => ({ keptPrNumbers: [9] })),
+      };
+      const accepted: AgentChatCrossMachineHandoffCapsule[] = [];
+      const values = new Map<string, unknown>();
+      const db = {
+        getJson: vi.fn((key: string) => values.get(key) ?? null),
+        setJson: vi.fn((key: string, value: unknown) => values.set(key, structuredClone(value))),
+        all: vi.fn(() => []),
+      };
+      const machine = { machineKey: "machine-b", name: "Mac mini" };
+      const transport = {
+        listMachines: async () => [{ ...machine, online: true, isThisMachine: false }],
+        callAction: async (input: { action: string; args: Record<string, unknown> }) => {
+          if (input.action === "preflightCrossMachineDestination") {
+            return {
+              machine,
+              result: {
+                providerAuthorized: true,
+                modelAvailable: true,
+                remoteBranchHeadSha: HANDOFF_TEST_SHA,
+                existingLaneId: null,
+                blockingErrors: [],
+                warnings: [],
+              },
+            };
+          }
+          const { capsule } = input.args as { capsule: AgentChatCrossMachineHandoffCapsule };
+          accepted.push(capsule);
+          return {
+            machine,
+            result: {
+              handoffId: capsule.handoffId,
+              laneId: "lane-destination",
+              session: { id: "chat-destination", laneId: "lane-destination", provider: "droid", model: "droid/custom" },
+              reusedLane: false,
+              reusedSession: false,
+              // This destination could watch only PR #7.
+              prWatchIds: ["watch-ship"],
+            },
+          };
+        },
+      };
+      const events: AgentChatEventEnvelope[] = [];
+      const { service } = createService({
+        db,
+        getLocalMachineKey: () => "machine-a",
+        crossMachineHandoffTransport: () => transport as any,
+        prService: prService as any,
+        onEvent: (event: AgentChatEventEnvelope) => events.push(event),
+      });
+      let sourceSessionId: string | null = null;
+      try {
+        const source = await service.createSession({
+          laneId: "lane-1",
+          provider: "droid",
+          model: "custom:claude-sonnet-5-thinking-32000",
+          modelId: "droid/custom:claude-sonnet-5-thinking-32000",
+        });
+        sourceSessionId = source.id;
+        await service.startCrossMachineHandoff({
+          sourceSessionId: source.id,
+          machine: "Mac mini",
+          targetModelId: "droid/custom:claude-sonnet-5-thinking-32000",
+          mode: "brief",
+          requestedBy: "user",
+        });
+        const moveKey = `agent-chat-cross-machine-move:v1:${source.id}`;
+        await vi.waitFor(() => {
+          const current = values.get(moveKey) as { record?: { state?: string } } | undefined;
+          expect(["continued", "failed", "unknown"]).toContain(current?.record?.state);
+        });
+        const finalMove = values.get(moveKey) as { record?: { state?: string; reason?: string | null } } | undefined;
+        expect(finalMove?.record, finalMove?.record?.reason ?? "move did not reach a terminal state")
+          .toMatchObject({ state: "continued" });
+
+        expect(accepted[0]?.prWatches?.map((watch) => [watch.id, watch.githubPrNumber, watch.mode])).toEqual([
+          ["watch-ship", 7, "ship"],
+          ["watch-other", 9, "watch"],
+        ]);
+        expect(accepted[0]?.prWatches?.[0]?.state).toEqual({ headSha: HANDOFF_TEST_SHA, held: [] });
+        expect(prService.stopMovedChatWatches.mock.calls).toEqual([[source.id, ["watch-ship"]]]);
+        expect(events.map((event) => event.event).filter((event) => event.type === "system_notice" && event.noticeKind === "warning"))
+          .toContainEqual(expect.objectContaining({
+            message: "PR Watch on #9 stays on this machine because Mac mini couldn't watch it. It picks up again if this chat comes back here.",
+          }));
+      } finally {
+        if (sourceSessionId) await service.dispose({ sessionId: sourceSessionId });
+      }
+    });
+
+    it("brings held messages and PR watches home once, after the return turn", async () => {
+      installCleanCrossMachineGitFixture();
+      vi.mocked(detectAllAuth).mockResolvedValue([
+        { type: "cli-subscription", cli: "droid", path: "/usr/local/bin/droid", authenticated: true, verified: true },
+      ] as any);
+      const values = new Map<string, unknown>();
+      const db = {
+        getJson: vi.fn((key: string) => values.get(key) ?? null),
+        setJson: vi.fn((key: string, value: unknown) => values.set(key, structuredClone(value))),
+      };
+      const promptsSentWhenWatchStarted: number[] = [];
+      const prService = {
+        claimLanePrChatOrigin: vi.fn(() => ({ status: "skipped" })),
+        getForLane: vi.fn(() => null),
+        startMovedChatWatch: vi.fn(async (_sessionId: string, watch: { id: string }) => {
+          promptsSentWhenWatchStarted.push(mockState.droidPromptCalls.length);
+          return watch.id === "watch-readable";
+        }),
+      };
+      const events: AgentChatEventEnvelope[] = [];
+      const { service } = createService({
+        db,
+        getLocalMachineKey: () => "machine-a",
+        prService: prService as any,
+        onEvent: (event: AgentChatEventEnvelope) => events.push(event),
+      });
+      const original = await service.createSession({
+        laneId: "lane-1",
+        provider: "droid",
+        model: "custom:claude-sonnet-5-thinking-32000",
+        modelId: "droid/custom:claude-sonnet-5-thinking-32000",
+      });
+      seedContinuedCrossMachineMove(values, original.id);
+      const capsule = makeReturnBriefCapsule({
+        handoffId: "return-carries-1",
+        originalSessionId: original.id,
+        arrivalHandoffId: "original-handoff",
+      });
+      const watch = {
+        repoOwner: "example", repoName: "ade", mode: "watch" as const, armedBy: "agent" as const, startedAt: "2026-07-10T12:00:00.000Z",
+      };
+      capsule.prWatches = [
+        { ...watch, id: "watch-readable", githubPrNumber: 7 },
+        { ...watch, id: "watch-unreadable", githubPrNumber: 9 },
+      ];
+      capsule.heldMessages = [{ steerId: "held-steer-1", text: "Also rename the flag once CI is green." }];
+      const fingerprint = createHash("sha256").update(stableStringify(capsule), "utf8").digest("hex");
+      const deliveries = () => events.filter((event) =>
+        event.event.type === "system_notice"
+        && event.event.steerId === "held-steer-1"
+        && event.event.message === "Delivering your queued message...");
+
+      const first = await service.acceptCrossMachineHandoff({ capsule, capsuleFingerprint: fingerprint });
+
+      expect(first.session.id).toBe(original.id);
+      expect(first.heldMessageIds).toEqual(["held-steer-1"]);
+      expect(first.prWatchIds).toEqual(["watch-readable"]);
+      // Started on the original chat only once the return turn was handed over.
+      expect(prService.startMovedChatWatch.mock.calls.map(([sessionId]) => sessionId)).toEqual([original.id, original.id]);
+      expect(promptsSentWhenWatchStarted).toEqual([1, 1]);
+      // The held message goes as the next turn, after the return prompt.
+      await vi.waitFor(() => expect(mockState.droidPromptCalls).toHaveLength(2));
+      expect(JSON.stringify(mockState.droidPromptCalls[1])).toContain("Also rename the flag once CI is green.");
+      await vi.waitFor(async () => expect((await service.getSessionSummary(original.id))?.status).toBe("idle"));
+
+      // A resend answers the same ids and queues nothing again: a message
+      // queued on this idle chat would start sending before the call returns.
+      const deliveriesBefore = deliveries().length;
+      const second = await service.acceptCrossMachineHandoff({ capsule, capsuleFingerprint: fingerprint });
+      expect(second.heldMessageIds).toEqual(["held-steer-1"]);
+      expect(deliveries()).toHaveLength(deliveriesBefore);
+      expect(mockState.droidPromptCalls).toHaveLength(2);
+    });
+
     it("runs lane setup only for lanes this import created and reclaims it after a crash", async () => {
       installCleanCrossMachineGitFixture("feature/imported");
       const values = new Map<string, unknown>();

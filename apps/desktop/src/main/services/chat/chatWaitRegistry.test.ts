@@ -11,7 +11,8 @@ function harness(
   ownedByAnotherBrain: Set<string> = new Set(),
   overrides: Partial<Pick<
     Parameters<typeof createChatWaitRegistry>[0],
-    "callerToldOfUserWait" | "callerIsLiveHere" | "wakeDeferred" | "isAgentCliSession" | "messageSession"
+    | "callerToldOfUserWait" | "callerIsLiveHere" | "wakeDeferred" | "isAgentCliSession" | "messageSession"
+    | "getMovedAwayTarget" | "forwardToMovedChat"
   >> = {},
 ) {
   const summaries = new Map<string, Summary>(Object.entries(initial));
@@ -96,6 +97,34 @@ describe("chatWaitRegistry", () => {
     expect(sent[0]).toMatchObject({ sessionId: "caller", kind: "wake" });
     expect(String(sent[0]!.text)).toContain("timed out");
     expect(registry.nextExpiryAt()).toBeNull();
+  });
+
+  it("times out a wait whose chat moved to another machine on time, and passes it on to the chat there", async () => {
+    const forwarded: Array<{ sessionId: string; forwardId: string; text: string }> = [];
+    const moved = { handoffId: "move-1", targetMachineKey: "mac-studio", targetMachineName: "Mac Studio", targetSessionId: "caller-there" };
+    const { registry, arm, sent } = harness(
+      { caller: { status: "idle" }, worker: { status: "active" } },
+      new Set(),
+      {
+        getMovedAwayTarget: (sessionId) => (sessionId === "caller" ? moved : null),
+        forwardToMovedChat: (input) => {
+          forwarded.push(input);
+          return "forwarded";
+        },
+      },
+    );
+    const waiter = await arm({ callerSessionId: "caller", targetSessionIds: ["worker"], waitFor: "idle", timeoutMinutes: 30 });
+    await vi.advanceTimersByTimeAsync(400);
+    // Its deadline still counts here, so a sleeping computer wakes for it.
+    expect(registry.nextExpiryAt()).toBe(Date.parse(waiter.expiresAt));
+
+    vi.setSystemTime(Date.parse(waiter.expiresAt) + 60_000);
+    registry.rearmAfterFreeze();
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect(sent).toHaveLength(0);
+    expect(forwarded).toEqual([{ sessionId: "caller", forwardId: `${waiter.id}.expired`, text: expect.stringContaining("timed out") }]);
+    expect(await registry.list()).toEqual([]);
   });
 
   it("keeps a match seen while the caller cannot take a wake, and wakes it once it can", async () => {

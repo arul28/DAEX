@@ -8,7 +8,7 @@ import {
   type ChatWaitForResult,
 } from "../../../shared/chatWait";
 import type { AgentChatMessageSessionArgs } from "../../../shared/types";
-import { isMovedAwayChatError, type CrossMachineMoveLock } from "../../../shared/crossMachineMoveLock";
+import { isChatMoveInFlightError, isMovedAwayChatError, type CrossMachineMoveLock } from "../../../shared/crossMachineMoveLock";
 import type { Logger } from "../logging/logger";
 
 /**
@@ -44,6 +44,14 @@ export class ChatWakeDeferredError extends Error {
 
 export function isChatWakeDeferredError(error: unknown): error is ChatWakeDeferredError {
   return error instanceof ChatWakeDeferredError;
+}
+
+/** A forward to a moved chat that could not be saved: nothing was written, so it is tried again. */
+class ForwardNotSavedError extends Error {
+  constructor(sessionId: string) {
+    super(`The message for moved chat '${sessionId}' could not be saved.`);
+    this.name = "ForwardNotSavedError";
+  }
 }
 
 /** Whether a wake held for a session that cannot take it is past saving (see `CHAT_WAIT_UNDELIVERED_GRACE_MS`). */
@@ -92,8 +100,24 @@ export type ChatWaitRegistryDeps = {
    * runs the chat to be woken may fire one.
    */
   ownedByAnotherBrain: (sessionId: string) => boolean;
-  /** Locked destinations keep their waiter pending for the return or resume-here choice. */
+  /** Where a chat continues after it moved to another machine; null while it is here. */
   getMovedAwayTarget?: (sessionId: string) => CrossMachineMoveLock | null;
+  /**
+   * Pass a wake or a queued prompt on to a chat that moved to another machine
+   * (`getMovedAwayTarget`), so a wait whose chat moved still fires, and times
+   * out, on time. `forwardId` is stable for one message, so a retry lands
+   * once. `not_forwardable`: a notice with the message was left on the copy
+   * here instead. `unsaved`: nothing was written, try again. Without it, a
+   * waiter whose chat moved is held until the chat is back here.
+   */
+  forwardToMovedChat?: (input: { sessionId: string; forwardId: string; text: string }) =>
+    "forwarded" | "not_forwardable" | "unsaved";
+  /**
+   * Whether the chat's move to another machine is being sent right now. Its
+   * waiters are held, neither fired nor timed out, until the move ends: they
+   * then go on to the moved chat, or, if the move failed, are delivered here.
+   */
+  moveSending?: (sessionId: string) => boolean;
   /**
    * Throws when another live brain runs the chat a new waiter would deliver
    * to. Only that brain can deliver it, and it reads waiters at startup only,
@@ -177,18 +201,32 @@ export function createChatWaitRegistry(deps: ChatWaitRegistryDeps) {
     backstop.unref?.();
   };
 
+  /**
+   * Deliver a wake or a queued prompt here, or, when its chat continues on
+   * another machine, pass it on to the chat there. `forwardId` names this one
+   * message, so a forward tried again lands once.
+   */
+  const deliver = async (args: AgentChatMessageSessionArgs, forwardId: string): Promise<void> => {
+    if (deps.forwardToMovedChat && deps.getMovedAwayTarget?.(args.sessionId)) {
+      const forwarded = deps.forwardToMovedChat({ sessionId: args.sessionId, forwardId, text: args.text });
+      if (forwarded === "unsaved") throw new ForwardNotSavedError(args.sessionId);
+      return;
+    }
+    await deps.messageSession(args);
+  };
+
   const fire = async (waiter: ChatWaiter, outcome: "matched" | "expired"): Promise<void> => {
     if (waiter.action.kind === "send") {
       if (outcome === "expired") {
         logger.info("agent_chat.wait_send_expired", { waiterId: waiter.id, sessionId: waiter.action.sessionId });
         return;
       }
-      await deps.messageSession({
+      await deliver({
         sessionId: waiter.action.sessionId,
         kind: "wake",
         text: waiter.action.text,
         ...(waiter.action.metadata ? { metadata: waiter.action.metadata } : {}),
-      });
+      }, `${waiter.id}.send`);
       return;
     }
     if (!waiter.callerSessionId) return;
@@ -197,13 +235,13 @@ export function createChatWaitRegistry(deps: ChatWaitRegistryDeps) {
     const header = outcome === "matched"
       ? `${verb} reached "${waiter.waitFor}":`
       : `Your wait (for ${waiter.mode} to reach "${waiter.waitFor}") timed out. Where they are now:`;
-    await deps.messageSession({
+    await deliver({
       sessionId: waiter.callerSessionId,
       kind: "wake",
       text: [header, ...lines, "", "Read a chat with `ade chat read <id>` before acting on it."].join("\n"),
       // ADE wrote this, not the user: it must not clear the chat's "Needs you".
       metadata: { hostContinuation: { reason: "chat_wait" } },
-    });
+    }, `${waiter.id}.${outcome}`);
   };
 
   /**
@@ -236,11 +274,19 @@ export function createChatWaitRegistry(deps: ChatWaitRegistryDeps) {
     }
   };
 
-  type UserWaitNotice = { waiter: ChatWaiter; untold: Array<{ target: string; itemId: string }> };
+  /** `fresh`: every card key this notice covers, recorded as told once it is said. */
+  type UserWaitNotice = { waiter: ChatWaiter; fresh: string[]; untold: Array<{ target: string; itemId: string }> };
+
+  const recordUserWaitsNoticed = (waiter: ChatWaiter, keys: readonly string[]): void => {
+    const noticed = new Set(Array.isArray(waiter.userWaitsNoticed) ? waiter.userWaitsNoticed : []);
+    for (const key of keys) noticed.add(key);
+    waiter.userWaitsNoticed = [...noticed].slice(-64);
+    persist();
+  };
 
   /**
-   * A target of a waiter waits on the user: remember the card so it is reported
-   * once, and return what still has to be said. Without this a coordinator
+   * A target of a waiter waits on the user: return what still has to be said,
+   * so each card is reported once. Without this a coordinator
    * slept on a peer until the wait's own deadline, a day later, and a peer
    * never wakes its parent itself.
    *
@@ -254,30 +300,43 @@ export function createChatWaitRegistry(deps: ChatWaitRegistryDeps) {
   ): UserWaitNotice | null => {
     const callerSessionId = waiter.callerSessionId;
     if (!callerSessionId) return null;
-    if (waiter.action.kind === "send" && deps.callerIsLiveHere && !deps.callerIsLiveHere(callerSessionId)) {
+    if (
+      waiter.action.kind === "send"
+      && deps.callerIsLiveHere
+      && !deps.callerIsLiveHere(callerSessionId)
+      // A caller that moved to another machine is told there (`deliver`).
+      && !(deps.forwardToMovedChat && deps.getMovedAwayTarget?.(callerSessionId))
+    ) {
       // Not recorded: if the caller ever runs here, the next check tells it.
       return null;
     }
     const noticed = new Set(Array.isArray(waiter.userWaitsNoticed) ? waiter.userWaitsNoticed : []);
     const fresh = userWaits.filter(({ target, itemId }) => !noticed.has(`${target}:${itemId}`));
     if (fresh.length === 0) return null;
-    for (const { target, itemId } of fresh) noticed.add(`${target}:${itemId}`);
-    // Recorded before delivery, as a fire is: a failed message is not retried
-    // every check.
-    waiter.userWaitsNoticed = [...noticed].slice(-64);
-    persist();
+    const freshKeys = fresh.map(({ target, itemId }) => `${target}:${itemId}`);
     const untold = fresh.filter(({ target }) => !deps.callerToldOfUserWait?.(target, callerSessionId));
-    return untold.length === 0 ? null : { waiter, untold };
+    // Cards the chat service tells of itself need no message: recorded now.
+    // The rest only once the caller was told (`deliverUserWaitNotice`).
+    if (untold.length === 0) {
+      recordUserWaitsNoticed(waiter, freshKeys);
+      return null;
+    }
+    return { waiter, fresh: freshKeys, untold };
   };
 
-  /** Tell the caller of `notice` once per card. The waiter stays armed. */
-  const deliverUserWaitNotice = async ({ waiter, untold }: UserWaitNotice): Promise<void> => {
+  /**
+   * Tell the caller of `notice` once per card. The waiter stays armed. Cards
+   * count as told only once the message went out (or was passed on to the
+   * caller's moved copy): a message that failed (the caller mid-turn, or
+   * moving to another machine) is said again at a later check.
+   */
+  const deliverUserWaitNotice = async ({ waiter, fresh, untold }: UserWaitNotice): Promise<void> => {
     const callerSessionId = waiter.callerSessionId;
     if (!callerSessionId) return;
     try {
       const lines = await Promise.all(untold.map(({ target }) => deps.describeTarget(target)));
       const queuedSend = waiter.action.kind === "send";
-      await deps.messageSession({
+      await deliver({
         sessionId: callerSessionId,
         kind: "wake",
         text: [
@@ -292,15 +351,13 @@ export function createChatWaitRegistry(deps: ChatWaitRegistryDeps) {
         ].join("\n"),
         // ADE wrote this, not the user: it must not clear the chat's "Needs you".
         metadata: { hostContinuation: { reason: "chat_wait" } },
-      });
+      }, `${waiter.id}.notice.${fresh.join(",")}`);
+      recordUserWaitsNoticed(waiter, fresh);
     } catch (error: unknown) {
-      if (isChatWakeDeferredError(error)) {
-        // Nothing reached the caller: forget these cards so a later check tells it.
-        const untoldKeys = new Set(untold.map(({ target, itemId }) => `${target}:${itemId}`));
-        waiter.userWaitsNoticed = (waiter.userWaitsNoticed ?? []).filter((key) => !untoldKeys.has(key));
-        persist();
-        return;
-      }
+      // A caller that is gone is never told: recorded, so it is not tried at every check.
+      if (!deps.sessionExists(callerSessionId)) recordUserWaitsNoticed(waiter, fresh);
+      // Not taken yet (mid-turn): a later check tells it.
+      if (isChatWakeDeferredError(error)) return;
       logger.warn("agent_chat.wait_user_notice_failed", {
         waiterId: waiter.id,
         error: error instanceof Error ? error.message : String(error),
@@ -311,10 +368,17 @@ export function createChatWaitRegistry(deps: ChatWaitRegistryDeps) {
   /** The chat a waiter's result goes to: the send's target, else the chat that waits. */
   const deliverToOf = (waiter: ChatWaiter): string | null | undefined =>
     waiter.action.kind === "send" ? waiter.action.sessionId : waiter.callerSessionId;
-  /** This brain fires the waiter: its chat neither moved to another machine nor runs on another brain. */
+  /**
+   * This brain fires the waiter: its chat does not run on another brain. A
+   * chat that moved to another machine took no waits along, so they fire here
+   * and go on to it there (`forwardToMovedChat`); held here, a wait never
+   * timed out and fired days later, once the chat came back.
+   */
   const firesHere = (waiter: ChatWaiter): boolean => {
     const deliverTo = deliverToOf(waiter);
-    return !deliverTo || (!deps.getMovedAwayTarget?.(deliverTo) && !deps.ownedByAnotherBrain(deliverTo));
+    if (!deliverTo) return true;
+    if (!deps.forwardToMovedChat && deps.getMovedAwayTarget?.(deliverTo)) return false;
+    return !deps.ownedByAnotherBrain(deliverTo);
   };
 
   const checkOnce = async (): Promise<void> => {
@@ -325,6 +389,9 @@ export function createChatWaitRegistry(deps: ChatWaitRegistryDeps) {
     for (const waiter of [...waiters]) {
       if (!firesHere(waiter)) continue;
       const deliverTo = deliverToOf(waiter);
+      // Its chat is being moved: held, even past its deadline, until the move
+      // ends and it can go to the chat wherever it then is.
+      if (deliverTo && deps.moveSending?.(deliverTo)) continue;
       // A text queued for a tracked agent CLI is always due (see
       // `isAgentCliSession`): only `wakeDeferred` below holds it.
       const cliText = isQueuedCliTextWaiter(waiter) && deps.isAgentCliSession?.(waiter.action.sessionId) === true;
@@ -389,7 +456,7 @@ export function createChatWaitRegistry(deps: ChatWaitRegistryDeps) {
       }
       /** CLIs that refused a queued text in this pass: their later texts wait too, in order. */
       const heldCliTexts = new Set<string>();
-      const requeue = (waiter: ChatWaiter): void => {
+      const requeue = (waiter: ChatWaiter, options: { soon?: boolean } = {}): void => {
         if (waiters.some((candidate) => candidate.id === waiter.id)) return;
         // In the order it was armed, so a held text stays ahead of a later one.
         const at = waiters.findIndex((candidate) => candidate.createdAt > waiter.createdAt);
@@ -397,7 +464,7 @@ export function createChatWaitRegistry(deps: ChatWaitRegistryDeps) {
         else waiters.splice(at, 0, waiter);
         persist();
         syncBackstop();
-        scheduleCheck();
+        if (options.soon !== false) scheduleCheck();
       };
       for (const { waiter, outcome } of firing) {
         const cli = cliTextTo(waiter);
@@ -409,17 +476,28 @@ export function createChatWaitRegistry(deps: ChatWaitRegistryDeps) {
           await fire(waiter, outcome);
           logger.info("agent_chat.wait_fired", { waiterId: waiter.id, outcome, action: waiter.action.kind });
         } catch (error) {
-          if (isMovedAwayChatError(error) || isChatWakeDeferredError(error)) {
+          // Tried again: a move that started or finished while this ran, a
+          // forward not saved, a session that cannot take a wake yet.
+          const unsaved = error instanceof ForwardNotSavedError;
+          if (
+            isMovedAwayChatError(error)
+            || isChatMoveInFlightError(error)
+            || unsaved
+            || isChatWakeDeferredError(error)
+          ) {
+            if ((isChatWakeDeferredError(error) || unsaved) && pastUndeliveredGrace(waiter.expiresAt, Date.now())) {
+              logger.warn("agent_chat.wait_undeliverable_dropped", { waiterId: waiter.id, outcome });
+              continue;
+            }
             if (isChatWakeDeferredError(error)) {
-              if (pastUndeliveredGrace(waiter.expiresAt, Date.now())) {
-                logger.warn("agent_chat.wait_undeliverable_dropped", { waiterId: waiter.id, outcome });
-                continue;
-              }
               logger.info("agent_chat.wait_fire_deferred", { waiterId: waiter.id, outcome });
-              if (outcome === "matched") waiter.matchedWhileDeferred = true;
               if (cli) heldCliTexts.add(cli);
             }
-            requeue(waiter);
+            // Fires as matched once it can, even if a target moved on since.
+            if (outcome === "matched") waiter.matchedWhileDeferred = true;
+            // A forward a full disk could not save is tried at the backstop,
+            // not at once in a loop.
+            requeue(waiter, { soon: !unsaved });
             continue;
           }
           logger.warn("agent_chat.wait_fire_failed", {

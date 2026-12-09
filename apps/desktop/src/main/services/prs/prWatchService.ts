@@ -13,7 +13,7 @@ import {
   type PrWatchState,
 } from "../../../shared/prWatch";
 import type { AgentChatMessageSessionArgs } from "../../../shared/types/chat";
-import { isMovedAwayChatError } from "../../../shared/crossMachineMoveLock";
+import { isHeldForChatMove } from "../../../shared/crossMachineMoveLock";
 import { parseSyntheticGithubPrId, type PrActionRun, type PrCheck, type PrComment, type PrEventPayload, type PrReview, type PrSummary } from "../../../shared/types/prs";
 import { isChatToolType } from "../../../shared/sessionSpawnNesting";
 import { githubAuthFailureKindOf } from "../github/githubRateLimit";
@@ -508,7 +508,8 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
         mem.deliveryFailures = 0;
         told = { summary, at: deliveredAt };
       } catch (error) {
-        if (isMovedAwayChatError(error)) return;
+        // Moved away, or moving right now: offered again next pass, not a failure.
+        if (isHeldForChatMove(error)) return;
         mem.deliveryFailures += 1;
         if (mem.deliveryFailures === 1 || mem.deliveryFailures % PR_WATCH_DELIVERY_FAILURE_LOG_EVERY === 0) {
           logger.warn("prs.watch_wake_delivery_failed", {

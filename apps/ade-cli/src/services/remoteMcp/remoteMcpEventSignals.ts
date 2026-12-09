@@ -43,6 +43,8 @@ export function mcpTurnTriggerOf(metadata: AgentChatEventMetadata | null | undef
   if (has(metadata.automationRun)) return "schedule";
   const reason = metadata.hostContinuation?.reason;
   if (reason) {
+    // An automation's message passed on to a chat that moved to another machine.
+    if (reason === "automation_message") return "schedule";
     if (CHAT_CONTINUATIONS.has(reason)) return "chat";
     if (PERSON_CONTINUATIONS.has(reason)) return "person";
     return "daex";
