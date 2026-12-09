@@ -157,7 +157,15 @@ export function createImportedSessionStore(args: {
           const stamp = stampFor();
           cached = stamp ? records : null;
           cachedStamp = stamp;
-        }, { logger: args.logger, event: "external_sessions.imported_store_lock_timeout" });
+        }, {
+          logger: args.logger,
+          event: "external_sessions.imported_store_lock_timeout",
+          // Best effort on purpose, unlike the chat-routing stores: this
+          // receipt only marks a session "imported before" in the import
+          // browser, so a record a lost race drops lists it unmarked, and no
+          // work or route is lost; failing the import over it would be worse.
+          strict: false,
+        });
       } catch (error) {
         // An import that succeeded must not fail because its receipt did not.
         args.logger?.warn("external_sessions.imported_store_write_failed", {

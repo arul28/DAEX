@@ -526,6 +526,7 @@ import {
 } from "../../../shared/fastModePolicy";
 import type { ChatLaunchArgs } from "../../../shared/types/chatLaunch";
 import { applySteerOrder, moveSteerId, STEER_NO_LONGER_QUEUED_MESSAGE, steerNoticeResolvesSteer } from "../../../shared/steerOrder";
+import { foldsCase } from "../../../shared/pathCase";
 import { createParentWakeBatcher } from "./parentWakeBatcher";
 import { checkAgentSpawn, createAgentSpawnBurstTracker, isLiveSpawnChild } from "./agentSpawnGuard";
 import { boundChildReport, composeChildWakeText } from "./childReportText";
@@ -1342,7 +1343,7 @@ import {
   isSameHandoffRepository,
   type CrossMachineHandoffRecord,
 } from "./crossMachineHandoffDestination";
-import { createCrossMachineCarriedWork, validateCrossMachineCarriedWork } from "./crossMachineCarriedWork";
+import { createCrossMachineCarriedWork, createSettledMovedSteers, validateCrossMachineCarriedWork } from "./crossMachineCarriedWork";
 import type { QueuedSteer, ResolvedAgentChatFileRef } from "./queuedSteer";
 import {
   buildChatContextAttachmentPrompt,
@@ -10325,6 +10326,44 @@ void everyProviderHasDefaultTitle;
 
 function handoffProviderLabel(provider: AgentChatProvider): string {
   return providerDisplayLabel(provider, String(provider));
+}
+
+/**
+ * `text` with every spelling of the folder `root` this platform reads as that
+ * folder replaced: on Windows either separator (doubled too, as JSON writes
+ * it), and any case where the platform folds case (`foldsCase`). Elsewhere
+ * the root matches as written.
+ */
+function replacePathRootInText(
+  text: string,
+  root: string | null | undefined,
+  replacement: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (!root) return text;
+  const win32 = platform === "win32";
+  if (!win32 && !foldsCase(platform)) return text.split(root).join(replacement);
+  const escape = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const trimmed = win32 ? root.replace(/(?<=.)[\\/]+$/, "") : root;
+  const pattern = win32 ? trimmed.split(/[\\/]+/).map(escape).join("[\\\\/]+") : escape(trimmed);
+  return text.replace(new RegExp(pattern, foldsCase(platform) ? "gi" : "g"), () => replacement);
+}
+
+/**
+ * Text that leaves this machine with a move (a brief, a carried message, a
+ * title): secrets out, the lane's and the project's folders as `<repo>`, and
+ * home as `~`, in any spelling this machine reads as those folders.
+ */
+function portableHandoffText(value: string, roots: { worktreePath: string | null | undefined; projectRoot: string }): string {
+  let next = redactSecrets(value);
+  for (const [root, replacement] of [
+    [roots.worktreePath, "<repo>"],
+    [roots.projectRoot, "<repo>"],
+    [os.homedir(), "~"],
+  ] as const) {
+    next = replacePathRootInText(next, root, replacement);
+  }
+  return next;
 }
 
 // "Cursor cloud agent" is the placeholder ADE stamps on a freshly created cloud agent before
@@ -29188,6 +29227,11 @@ export function createAgentChatService(args: {
       });
     }
   };
+
+  // Held messages a move settled away from a chat whose emptied queue may not
+  // be saved yet (`settleMovedHeldMessages`): a saved queue read back drops
+  // them (`hydratePersistedPendingSteers`). Made before any chat can load.
+  const settledMovedSteers = createSettledMovedSteers({ db: db ?? null, logger });
 
   /**
    * A loaded chat's saved queue (`pendingSteers`) on any provider but Claude,
@@ -52451,15 +52495,15 @@ export function createAgentChatService(args: {
         if (options.changesOnly && previous.has(processId)) continue;
         emitCodexBackgroundTaskUpdate(managed, processId, "running", terminal);
       }
-      const endedHeld: Array<{ processId: string; command: string }> = [];
+      const endedHeld: HeldCodexCompletion[] = [];
       for (const [processId, terminal] of previous) {
         if (next.has(processId)) continue;
         emitCodexBackgroundTaskUpdate(managed, processId, "stopped", terminal);
         if (heldCodexTerminals.get(managed.session.id)?.delete(processId)) {
-          endedHeld.push({ processId, command: terminal.command });
+          endedHeld.push({ id: processId, line: heldCompletionLine(terminal.command) });
         }
       }
-      if (endedHeld.length > 0) wakeForEndedHeldWork(managed.session.id, endedHeld.map((entry) => entry.command));
+      if (endedHeld.length > 0) wakeForEndedHeldWork(managed.session.id, endedHeld);
     } catch (error) {
       logger.warn("codex.background_terminals.list_failed", {
         sessionId: managed.session.id,
@@ -52475,7 +52519,10 @@ export function createAgentChatService(args: {
   // agent themselves when such a job finishes; Codex does not, so for Codex ADE
   // watches the terminals the agent holds and wakes it when one is gone.
   const heldCodexTerminals = new Map<string, Set<string>>();
-  const pendingHeldCodexTerminalCompletions = new Map<string, Set<string>>();
+  /** One finished command a wake owes: `id` is its terminal's process id, `line` what the wake shows (`heldCompletionLine`). */
+  type HeldCodexCompletion = { id: string; line: string };
+  /** Per chat, the finished commands a wake owes: process id to line, oldest first. */
+  const pendingHeldCodexTerminalCompletions = new Map<string, Map<string, string>>();
   let heldCodexTerminalTimer: ReturnType<typeof setInterval> | null = null;
   /** Starts the 15 s poll of held terminals and held completions, once. */
   const ensureHeldCodexPoll = (): void => {
@@ -52486,14 +52533,20 @@ export function createAgentChatService(args: {
 
   // Completions held for a chat that continues on another machine are kept in
   // the project's kv store: after a restart, "Work here instead" still tells
-  // the agent its commands finished.
+  // the agent its commands finished. Each is saved by its process id, so two
+  // commands whose lines read the same stay two.
   const HELD_CODEX_COMPLETIONS_KV_KEY = "agent-chat:held-codex-completions:v1";
+  /** The most finished commands one chat keeps for its wake: the newest, in memory, on disk and after a restart alike. */
+  const HELD_CODEX_COMPLETIONS_PER_CHAT_MAX = 50;
   const saveHeldCodexCompletions = (): void => {
     if (!db?.setJson) return;
     try {
       db.setJson(
         HELD_CODEX_COMPLETIONS_KV_KEY,
-        Object.fromEntries([...pendingHeldCodexTerminalCompletions].map(([id, commands]) => [id, [...commands]])),
+        Object.fromEntries([...pendingHeldCodexTerminalCompletions].map(([sessionId, completions]) => [
+          sessionId,
+          [...completions].map(([id, line]): HeldCodexCompletion => ({ id, line })),
+        ])),
       );
     } catch (error) {
       logger.warn("agent_chat.held_background_save_failed", { error: getErrorMessage(error) });
@@ -52508,13 +52561,15 @@ export function createAgentChatService(args: {
    */
   const heldCompletionLine = (command: string): string => oneLineRedacted(command, 200);
   /**
-   * Keeps finished commands' lines (`heldCompletionLine`) for a wake the chat
-   * can't take yet: only what the wake shows, since it is saved to disk. They
-   * stay saved until a wake that names them is accepted.
+   * Keeps finished commands for a wake the chat can't take yet: each by its
+   * process id, with only the line the wake shows, since it is saved to disk.
+   * They stay saved until a wake that names them is accepted. Past the limit
+   * the oldest go.
    */
-  const retainHeldCodexCompletion = (sessionId: string, lines: readonly string[]): void => {
-    const pending = pendingHeldCodexTerminalCompletions.get(sessionId) ?? new Set<string>();
-    for (const line of lines) pending.add(line);
+  const retainHeldCodexCompletion = (sessionId: string, completions: readonly HeldCodexCompletion[]): void => {
+    const pending = pendingHeldCodexTerminalCompletions.get(sessionId) ?? new Map<string, string>();
+    for (const { id, line } of completions) pending.set(id, line);
+    evictOldestEntries(pending, HELD_CODEX_COMPLETIONS_PER_CHAT_MAX);
     pendingHeldCodexTerminalCompletions.set(sessionId, pending);
     saveHeldCodexCompletions();
     // The poll delivers it once the chat can take it. A refusal can come back
@@ -52523,21 +52578,21 @@ export function createAgentChatService(args: {
   };
   /** Held-completion wakes being sent now, per chat: the poll does not send one twice. */
   const heldCodexWakesInFlight = new Map<string, number>();
-  const forgetHeldCodexLines = (sessionId: string, lines: readonly string[]): void => {
+  /** Only the ids a wake named: a command that ended while it was sent stays owed. */
+  const forgetHeldCodexCompletions = (sessionId: string, completions: readonly HeldCodexCompletion[]): void => {
     const pending = pendingHeldCodexTerminalCompletions.get(sessionId);
     if (!pending) return;
-    for (const line of lines) pending.delete(line);
+    for (const { id } of completions) pending.delete(id);
     if (!pending.size) pendingHeldCodexTerminalCompletions.delete(sessionId);
     saveHeldCodexCompletions();
   };
 
-  /** `kept`: the commands are kept lines, already formatted (`heldCompletionLine`). */
-  function wakeForEndedHeldWork(sessionId: string, commands: readonly string[], options: { kept?: boolean } = {}): void {
-    const lines = options.kept ? [...commands] : commands.map(heldCompletionLine);
+  function wakeForEndedHeldWork(sessionId: string, completions: readonly HeldCodexCompletion[]): void {
     if (chatMoveHoldsDeliveryLogged(sessionId, "held_completion")) {
-      retainHeldCodexCompletion(sessionId, lines);
+      retainHeldCodexCompletion(sessionId, completions);
       return;
     }
+    const lines = completions.map((completion) => completion.line);
     heldCodexWakesInFlight.set(sessionId, (heldCodexWakesInFlight.get(sessionId) ?? 0) + 1);
     void messageSession({
       sessionId,
@@ -52547,10 +52602,10 @@ export function createAgentChatService(args: {
     }).then(() => {
       // Accepted: what it named is no longer owed. A restart before this
       // point sends the wake again rather than losing it.
-      forgetHeldCodexLines(sessionId, lines);
+      forgetHeldCodexCompletions(sessionId, completions);
     }, (error: unknown) => {
       if (isHeldForChatMove(error)) {
-        retainHeldCodexCompletion(sessionId, lines);
+        retainHeldCodexCompletion(sessionId, completions);
         return;
       }
       logger.warn("agent_chat.held_background_wake_failed", {
@@ -52559,7 +52614,7 @@ export function createAgentChatService(args: {
       });
       // Not a move: the chat can't take it at all (deleted, closed). Dropped,
       // as before it was saved.
-      forgetHeldCodexLines(sessionId, lines);
+      forgetHeldCodexCompletions(sessionId, completions);
     }).finally(() => {
       const left = (heldCodexWakesInFlight.get(sessionId) ?? 1) - 1;
       if (left > 0) heldCodexWakesInFlight.set(sessionId, left);
@@ -52581,7 +52636,7 @@ export function createAgentChatService(args: {
       }
       // Kept saved until the wake is accepted (`wakeForEndedHeldWork`).
       if (pending?.size && !heldCodexWakesInFlight.has(sessionId) && !chatMoveHoldsDeliveryLogged(sessionId, "held_completion")) {
-        wakeForEndedHeldWork(sessionId, [...pending], { kept: true });
+        wakeForEndedHeldWork(sessionId, [...pending].map(([id, line]) => ({ id, line })));
       }
     }
     if (heldCodexTerminals.size === 0 && pendingHeldCodexTerminalCompletions.size === 0 && heldCodexTerminalTimer) {
@@ -52592,9 +52647,19 @@ export function createAgentChatService(args: {
   if (db?.getJson) {
     try {
       const stored = db.getJson<Record<string, unknown>>(HELD_CODEX_COMPLETIONS_KV_KEY);
-      for (const [sessionId, commands] of Object.entries(stored && typeof stored === "object" ? stored : {})) {
-        const list = Array.isArray(commands) ? commands.filter((command): command is string => typeof command === "string") : [];
-        if (list.length) pendingHeldCodexTerminalCompletions.set(sessionId, new Set(list.slice(-50)));
+      for (const [sessionId, entries] of Object.entries(stored && typeof stored === "object" ? stored : {})) {
+        const list = (Array.isArray(entries) ? entries : []).flatMap((entry: unknown): HeldCodexCompletion[] => {
+          // An older save kept bare lines: each line stands as its own id.
+          if (typeof entry === "string") return [{ id: entry, line: entry }];
+          const record = entry && typeof entry === "object" ? entry as Partial<Record<keyof HeldCodexCompletion, unknown>> : null;
+          return typeof record?.id === "string" && typeof record.line === "string" ? [{ id: record.id, line: record.line }] : [];
+        });
+        if (list.length) {
+          pendingHeldCodexTerminalCompletions.set(
+            sessionId,
+            new Map(list.slice(-HELD_CODEX_COMPLETIONS_PER_CHAT_MAX).map(({ id, line }): [string, string] => [id, line])),
+          );
+        }
       }
       if (pendingHeldCodexTerminalCompletions.size) ensureHeldCodexPoll();
     } catch (error) {
@@ -59444,8 +59509,11 @@ export function createAgentChatService(args: {
     managed: ManagedChatSession,
   ): QueuedSteer[] => {
     if (!rows?.length) return [];
+    // Moved to another machine already, though the save that dropped them failed.
+    const movedAway = settledMovedSteers.read(managed.session.id);
     const out: QueuedSteer[] = [];
     for (const entry of rows) {
+      if (movedAway.has(entry.steerId)) continue;
       const text = entry.text;
       const attachments: AgentChatFileRef[] = Array.isArray(entry.attachments)
         ? entry.attachments.filter((a): a is AgentChatFileRef =>
@@ -60640,6 +60708,10 @@ export function createAgentChatService(args: {
     messageSession: (wakeArgs, options) => messageSession(wakeArgs, options),
     notifyParentOfCliChildSpawn: (terminalSessionId, options) => {
       notifyParentOfCliChildSpawn(terminalSessionId, options);
+    },
+    assertNotHeldForMove: (sessionId) => {
+      assertChatNotMovedAway(sessionId, "subagent_report");
+      assertChatNotMovingAway(sessionId, "subagent_report");
     },
     isDisposed: () => serviceDisposed,
   });
@@ -62210,9 +62282,11 @@ export function createAgentChatService(args: {
    * it after locating the parent. Resolves with what happened so the router's
    * outbox can retry or give up; the parent transcript dedupes a repeat by
    * `spawnCompletion.childTurnId`, and a notice by the ids on its message.
+   * `giveUpAt` (ms), when the sender set one: a notice still waiting to be
+   * typed at a CLI's prompt then is given up, never typed late.
    */
   const deliverExternalChildCompletion = (
-    wake: Omit<ExternalParentWake, "childProjectRoot">,
+    wake: Omit<ExternalParentWake, "childProjectRoot"> & { giveUpAt?: number | null },
   ): Promise<ExternalWakeDeliveryResult> => {
     if (serviceDisposed) return Promise.resolve("failed");
     // A tracked agent CLI on this machine can be a parent too: it started the
@@ -62259,12 +62333,18 @@ export function createAgentChatService(args: {
       // sender's call: a repeat meanwhile must not start a second typing.
       if (externalNoticesInFlight.has(noticeKey)) return Promise.resolve("pending");
       externalNoticesInFlight.add(noticeKey);
-      return wakeAgentCliParent(wake.parentSessionId, wake.wakeText)
+      // The sender's deadline bounds the wait too: one that passes it while
+      // the CLI is mid-turn is given up untyped, as the sender gives it up.
+      const giveUpAt = typeof wake.giveUpAt === "number" && Number.isFinite(wake.giveUpAt) ? wake.giveUpAt : null;
+      return wakeAgentCliParent(wake.parentSessionId, wake.wakeText, { giveUpAt })
         .then((): ExternalWakeDeliveryResult => {
           recordCliNoticeTyped(noticeKey);
           return "delivered";
         })
         .catch((error): ExternalWakeDeliveryResult => {
+          // The CLI's move began while the notice waited: nothing was typed.
+          // Held like the check above; once moved it goes on there.
+          if (isHeldForChatMove(error)) return "pending";
           logger.warn("agent_chat.external_awaiting_user_delivery_failed", {
             parentSessionId: wake.parentSessionId,
             childSessionId: wake.childSessionId,
@@ -65570,17 +65650,8 @@ export function createAgentChatService(args: {
     // transcript replay onto a fresh destination thread -- the same primitive
     // local model rotations already use when a provider has no native fork. So
     // no provider (or provider change) is refused here.
-    const portableText = (value: string): string => {
-      let next = redactSecrets(value);
-      for (const [needle, replacement] of [
-        [lane.worktreePath, "<repo>"],
-        [projectRoot, "<repo>"],
-        [os.homedir(), "~"],
-      ] as const) {
-        if (needle) next = next.split(needle).join(replacement);
-      }
-      return next;
-    };
+    const portableText = (value: string): string =>
+      portableHandoffText(value, { worktreePath: lane.worktreePath, projectRoot });
     // Checked before the brief is written: a queue that can't travel refuses.
     const held = historyOnly ? null : crossMachineCarriedWork.crossMachineHeldMessages(managed, portableText);
     const snapshotCreatedAt = nowIso();
@@ -66211,17 +66282,8 @@ export function createAgentChatService(args: {
       }
     }
 
-    const portableText = (value: string): string => {
-      let next = redactSecrets(value);
-      for (const [needle, replacement] of [
-        [lane.worktreePath, "<repo>"],
-        [projectRoot, "<repo>"],
-        [os.homedir(), "~"],
-      ] as const) {
-        if (needle) next = next.split(needle).join(replacement);
-      }
-      return next;
-    };
+    const portableText = (value: string): string =>
+      portableHandoffText(value, { worktreePath: lane.worktreePath, projectRoot });
     const rawContinuationPrompt = typeof args.continuationPrompt === "string" ? args.continuationPrompt.trim() : "";
     if (rawContinuationPrompt.length > 4_000) throw new Error("Keep the continuation note under 4,000 characters.");
     const continuationPrompt = portableText(rawContinuationPrompt);
@@ -68420,6 +68482,7 @@ export function createAgentChatService(args: {
     persistChatState,
     persistHandoffRecord: (record) => crossMachineDestination.persistHandoffRecord(record),
     movedToMachineName,
+    settledMovedSteers,
   });
 
   crossMachineHandoff = createCrossMachineHandoffOrchestrator({

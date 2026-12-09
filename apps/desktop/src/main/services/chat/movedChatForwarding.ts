@@ -13,6 +13,7 @@
  * (`keepForwardingForDeletedMovedCopy`), so reports still find it.
  */
 import { BRAND } from "../../../shared/brand";
+import { cutTextAtCodePoint } from "../../../shared/codePointText";
 import type { CrossMachineMoveLock } from "../../../shared/crossMachineMoveLock";
 import { foreignCallerSessionId } from "../../../shared/runtimeClientNames";
 import type { AgentChatEventMetadata, AgentChatNoticeDetail } from "../../../shared/types/chat";
@@ -20,6 +21,8 @@ import type { Logger } from "../logging/logger";
 import { messageSourceNote } from "./agentRelayNote";
 import { foreignMachineSegment, parseBotAskChildSessionId } from "./botAskRelay";
 import {
+  EXTERNAL_WAKE_TEXT_MAX,
+  LOCAL_HOST_MESSAGE_TURN_ID,
   externalChatContext,
   getExternalParentRouter,
   hostMessageWake,
@@ -55,6 +58,31 @@ export function notPassedOnNoun(wake: Pick<ExternalParentWake, "childSessionId" 
   if (wake.hostReason) return "message";
   if (parseBotAskChildSessionId(wake.childSessionId)) return "answer";
   return wake.notice ? "notice" : "report";
+}
+
+/**
+ * `hostMessageWake` for the brain's outbox here alone, with no wire limit: a
+ * message longer than the wire keeps, queued whole while its chat's move is
+ * being sent. Its turn id marks it (`isLocalOnlyHostMessage`), so it is
+ * delivered here if the move fails and never passed on, where it would
+ * arrive cut.
+ */
+function localHostMessageWake(input: Parameters<typeof hostMessageWake>[0]): Omit<ExternalParentWake, "parentSessionId"> | null {
+  const wake = hostMessageWake({ ...input, text: "" });
+  if (!wake) return null;
+  const summary = cutTextAtCodePoint(input.text, 1_000);
+  return {
+    ...wake,
+    summary,
+    spawnCompletion: { ...wake.spawnCompletion, childTurnId: LOCAL_HOST_MESSAGE_TURN_ID, summary },
+    wakeText: input.text,
+  };
+}
+
+/** A host message that must not travel: queued here alone, or longer than the wire keeps. */
+function isLocalOnlyHostMessage(wake: Pick<ExternalParentWake, "hostReason" | "wakeText" | "spawnCompletion">): boolean {
+  return Boolean(wake.hostReason)
+    && (wake.spawnCompletion.childTurnId === LOCAL_HOST_MESSAGE_TURN_ID || wake.wakeText.length > EXTERNAL_WAKE_TEXT_MAX);
 }
 
 /** The moved chat as this machine names it (`remote:<machine>:<chat>`), with the move's forwarding token; null when the move could never forward. */
@@ -102,6 +130,12 @@ export function createMovedChatForwarding(deps: {
       childTurnId: wake.spawnCompletion.childTurnId ?? null,
       ...(wake.notice ? { notice: wake.notice } : {}),
     };
+    // A message DAEX wrote that is longer than the wire keeps (queued here
+    // whole while the move was sent): left whole on this copy, never cut there.
+    if (isLocalOnlyHostMessage(wake)) {
+      logger.info("agent_chat.moved_parent_forward_skipped", { ...logMeta, reason: "too_long" });
+      return "not_forwardable";
+    }
     const target = movedChatForwardTarget(parentSessionId, lock);
     if (!target) {
       logger.info("agent_chat.moved_parent_forward_skipped", { ...logMeta, reason: "missing_target" });
@@ -165,7 +199,9 @@ export function createMovedChatForwarding(deps: {
    * including one longer than the wire keeps, is left whole on this copy.
    * While the move is being sent it is `queued` in the brain's outbox, which
    * holds it until the move ends, then passes it on, or delivers it here if
-   * the move failed. `not_moved`: the chat is here; send it as usual.
+   * the move failed; one longer than the wire keeps is queued whole and,
+   * once moved, left on this copy. `not_moved`: the chat is here; send it as
+   * usual.
    */
   const passMessageToMovedChat = (input: {
     sessionId: string;
@@ -180,11 +216,14 @@ export function createMovedChatForwarding(deps: {
     // No "read that chat" pointer: the sender's chat is not on that machine.
     const sourceNote = messageSourceNote(input.metadata, (id) => externalChatContext(id)?.machineName, { readHint: false });
     const text = sourceNote ? `${sourceNote}\n\n${input.text}` : input.text;
-    const wake = hostMessageWake({ reason: input.reason, forwardId: input.forwardId, text, title: BRAND.NAME, projectRoot: deps.projectRoot });
+    const wakeInput = { reason: input.reason, forwardId: input.forwardId, text, title: BRAND.NAME, projectRoot: deps.projectRoot };
+    const wake = hostMessageWake(wakeInput);
     if (!lock) {
-      // Too long for the wire, or no outbox: the caller's own retry runs.
-      if (!wake) return "unsaved";
-      return getExternalParentRouter()?.queueLocal?.({ ...wake, parentSessionId: input.sessionId }) === true ? "queued" : "unsaved";
+      // Only for the outbox here: one too long for the wire goes in whole.
+      const queued = wake ?? localHostMessageWake(wakeInput);
+      // No outbox: the caller's own retry runs.
+      if (!queued) return "unsaved";
+      return getExternalParentRouter()?.queueLocal?.({ ...queued, parentSessionId: input.sessionId }) === true ? "queued" : "unsaved";
     }
     const forwarded = wake ? forwardToMovedParent(input.sessionId, lock, wake) : "not_forwardable";
     if (forwarded === "not_forwardable") {

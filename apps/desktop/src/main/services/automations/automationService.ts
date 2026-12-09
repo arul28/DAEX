@@ -3745,6 +3745,16 @@ export function createAutomationService({
     const text = typeof args?.text === "string" ? args.text.trim() : "";
     const passOn = agentChatServiceRef?.passMessageToMovedChat;
     if (domain === "chat" && MOVED_CHAT_MESSAGE_ACTIONS.has(actionName) && sessionId && text && passOn) {
+      // A passed-on message lands after the chat's turn there: one meant to
+      // stop that turn and take its place can't be honored, so it says so.
+      if (args?.kind === "interrupt-replace") {
+        return {
+          status: "failed",
+          output: `${refusal} A message that stops the chat's turn can't be passed on to that machine, so this step did not run.`,
+          retryable: false,
+          heldForMovedChat: true,
+        };
+      }
       // Files stay on this computer: a message that names them is not passed
       // on without them.
       const files = [args?.attachments, args?.contextAttachments].some((value) => Array.isArray(value) && value.length > 0);

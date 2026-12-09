@@ -2861,6 +2861,10 @@ func derivePendingWorkSteers(from transcript: [WorkChatEnvelope]) -> [WorkPendin
         // "Delivering…" is followed by the turn's own user row with no steer
         // id: that row is this steer's echo, not a twin's delivery.
         queuedSteerIdsByText.settleSteerId(steerId, message: message, awaitingEcho: &awaitingEchoByText)
+      } else if let steerId, workSystemNoticeMovesQueuedSteer(message) {
+        // Moved off this chat (to another machine or a new chat), not sent:
+        // its chip goes, and a later queued row (it came back) shows it again.
+        queue.removeValue(forKey: steerId)
       }
     case .queueReordered(let steerIds):
       // The host's order after a reorder. Ids it does not name (queued after
@@ -2965,6 +2969,12 @@ func workDeliveredQueueNoticeIds(_ transcript: [WorkChatEnvelope]) -> Set<String
 /// Mirrors `isSteerDeliveringNotice` in apps/desktop/src/shared/chatTranscript.ts.
 func workIsQueuedDeliveryNotice(_ message: String) -> Bool {
   message.range(of: #"\bdelivering\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+}
+
+/// A steer's notice says it moved off this chat ("Queued message moved to …"),
+/// as desktop's `steerNoticeMovesSteer` reads it.
+func workSystemNoticeMovesQueuedSteer(_ message: String) -> Bool {
+  message.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("queued message moved to")
 }
 
 func workSystemNoticeResolvesQueuedSteer(_ message: String) -> Bool {

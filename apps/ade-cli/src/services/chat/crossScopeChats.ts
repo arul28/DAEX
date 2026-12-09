@@ -27,12 +27,15 @@ import { isBotAskChildSessionId } from "../../../../desktop/src/main/services/ch
 import fs from "node:fs";
 import path from "node:path";
 import { createHash, timingSafeEqual } from "node:crypto";
+import { CLOUD_CHAT_MESSAGE_PRUNE_MS } from "../../../../account-directory/src/cloud/contract";
 import type { AdeRuntime } from "../../bootstrap";
 import {
   childWakeToken,
   externalChatContext,
   forwardedParentWakeToken,
   isHostForwardChildSessionId,
+  LOCAL_HOST_MESSAGE_TEXT_MAX,
+  LOCAL_HOST_MESSAGE_TURN_ID,
   readExternalChatScope,
   readExternalParentWake,
   rememberExternalChat,
@@ -47,6 +50,7 @@ import {
   type ExternalWakeUndeliveredReason,
   type MovedParentGrant,
 } from "../../../../desktop/src/main/services/chat/externalChats";
+import { cutTextAtCodePoint } from "../../../../desktop/src/shared/codePointText";
 import { writeFileAtomic } from "../../../../desktop/src/main/services/state/durableFile";
 import { withSyncFileLock } from "../../../../desktop/src/main/services/state/syncFileLock";
 import { resolveReadableHistoryPath } from "../../../../desktop/src/main/services/storage/historyCompression";
@@ -68,7 +72,7 @@ export type RemoteWakePayload = {
    * account server keeps only these three fields and stores `wake` as it is;
    * a receiver that predates it reads past it.
    */
-  wake: ExternalParentWakePayload & { giveUpAt?: number };
+  wake: ExternalParentWakePayload;
 };
 
 type ProjectRecordLike = { projectId: string; rootPath: string };
@@ -201,13 +205,24 @@ const FIRST_RETRY_MS = 30_000;
 const MAX_RETRY_MS = 5 * 60_000;
 const GIVE_UP_AFTER_MS = 24 * 60 * 60_000;
 /**
- * How long past its give-up time a wake the account's queue holds is still
- * asked about. The receiver settles it failed at that time, so only a later
- * ask can learn it. Well inside the 7 days the account keeps a settled
- * message, so asking again always finds the stored one and never queues a
- * second copy.
+ * How long after it was first queued a wake the account's queue holds is
+ * still asked about. The account settles an open message within about a day
+ * (the receiver fails it at its give-up time, and the account expires one
+ * left open), then keeps the settled one this long after it settled
+ * (`CLOUD_CHAT_MESSAGE_PRUNE_MS`). The account's copy was made at hand-off,
+ * after the wake was first queued here, so within this window it is always
+ * still there: asking again (the same message id) is answered with it, and
+ * never queues or wakes a second copy. A sender back after days still learns
+ * what became of it.
  */
-const CLOUD_QUEUE_ASK_AFTER_GIVE_UP_MS = 24 * 60 * 60_000;
+const CLOUD_QUEUE_ASK_WINDOW_MS = CLOUD_CHAT_MESSAGE_PRUNE_MS;
+/**
+ * The longest one request to the account's queue may hold up a pass. A pass
+ * has a budget (a rest's deadline, a minute while awake), and one stalled
+ * request must not spend it all: the wakes behind it would never be asked.
+ * One cut short is asked again (the same message id) on a later pass.
+ */
+const CLOUD_QUEUE_REQUEST_MAX_MS = 15_000;
 /** How long a queued same-machine delivery may keep a cloud computer awake. */
 const LOCAL_DELIVERY_HOLD_MS = 10 * 60_000;
 const PUMP_INTERVAL_MS = 30_000;
@@ -231,6 +246,39 @@ function readJsonArray(filePath: string): unknown[] {
   }
 }
 
+/**
+ * A file every brain on the home writes, read to merge in: none when it does
+ * not exist yet; null when it exists but could not be read or parsed, so the
+ * caller leaves it as it is rather than replace another brain's records with
+ * its own alone.
+ */
+function readSharedJsonArray(filePath: string): unknown[] | null {
+  let text: string;
+  try {
+    text = fs.readFileSync(filePath, "utf8");
+  } catch (error) {
+    return (error as NodeJS.ErrnoException | null)?.code === "ENOENT" ? [] : null;
+  }
+  try {
+    const raw = JSON.parse(text) as unknown;
+    return Array.isArray(raw) ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+/** `work`'s answer, or `fallback()`'s once `ms` pass without one; `work` is not stopped. */
+function answerWithin<T>(work: Promise<T>, ms: number, fallback: () => T): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    work,
+    new Promise<T>((resolve) => {
+      timer = setTimeout(() => resolve(fallback()), ms);
+      timer.unref?.();
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
 function asRecord(value: unknown): Record<string, unknown> | null {
   return isRecord(value) ? value : null;
 }
@@ -240,7 +288,12 @@ function readOutboxEntry(value: unknown): OutboxEntry | null {
   const wakeRecord = asRecord(record?.wake);
   const target = asRecord(record?.target);
   if (!record || !wakeRecord || !target || typeof record.key !== "string") return null;
-  const wake = readExternalParentWake(wakeRecord);
+  const read = readExternalParentWake(wakeRecord);
+  // A host message queued here alone (held while its chat's move was sent)
+  // was never cut to the wire's limit: this file is ours, so it reads back whole.
+  const wake = read && read.spawnCompletion.childTurnId === LOCAL_HOST_MESSAGE_TURN_ID && typeof wakeRecord.wakeText === "string"
+    ? { ...read, wakeText: cutTextAtCodePoint(wakeRecord.wakeText, LOCAL_HOST_MESSAGE_TEXT_MAX) }
+    : read;
   const parentSessionId = typeof wakeRecord.parentSessionId === "string" ? wakeRecord.parentSessionId : "";
   const childProjectRoot = typeof wakeRecord.childProjectRoot === "string" ? wakeRecord.childProjectRoot : "";
   if (!wake || !parentSessionId) return null;
@@ -461,32 +514,50 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
   // grant another brain recorded since this one read it.
   const childKey = (record: RemoteChildRecord): string => record.childSessionId;
   const grantKey = (record: MovedParentGrantRecord): string => `${record.parentChatSessionId}\0${record.sourceMachineKey}`;
-  const mergeChildrenFromDisk = (): void => {
-    remoteChildren = mergeUsedRecords(remoteChildren, readJsonArray(childrenPath).flatMap((entry) => readRemoteChild(entry) ?? []), childKey, now());
+  /** False, merging nothing, when the file is there but could not be read. */
+  const mergeChildrenFromDisk = (): boolean => {
+    const onDisk = readSharedJsonArray(childrenPath);
+    if (!onDisk) return false;
+    remoteChildren = mergeUsedRecords(remoteChildren, onDisk.flatMap((entry) => readRemoteChild(entry) ?? []), childKey, now());
+    return true;
   };
-  const mergeGrantsFromDisk = (): void => {
-    movedParentGrants = mergeUsedRecords(movedParentGrants, readJsonArray(movedParentsPath).flatMap((entry) => readMovedParentGrant(entry) ?? []), grantKey, now());
+  const mergeGrantsFromDisk = (): boolean => {
+    const onDisk = readSharedJsonArray(movedParentsPath);
+    if (!onDisk) return false;
+    movedParentGrants = mergeUsedRecords(movedParentGrants, onDisk.flatMap((entry) => readMovedParentGrant(entry) ?? []), grantKey, now());
+    return true;
   };
   /**
    * The merge and the write under one lock (`<file>.lock`): two brains
    * recording at once would otherwise each write their own merge, and the
-   * later one drop the record the earlier one added. Timed out, it writes anyway.
+   * later one drop the record the earlier one added. False (logged), with the
+   * file left as it is, when the lock was not taken in time or the file could
+   * not be read: writing then would erase what another brain recorded. The
+   * in-memory copy still serves, and the next save tries again.
    */
-  const lockedSave = (filePath: string, merge: () => void, value: () => unknown, label: string): boolean => {
+  const lockedSave = (filePath: string, merge: () => boolean, value: () => unknown, label: string): boolean => {
     try {
       fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
     } catch {
-      // `persist` reports it.
+      // The lock or the write reports it.
     }
-    return withSyncFileLock(`${filePath}.lock`, () => {
-      merge();
-      return persist(filePath, value(), label);
-    }, { logger, event: `cross_scope_chats.${label}_lock_timeout` });
+    try {
+      return withSyncFileLock(`${filePath}.lock`, () => {
+        if (!merge()) {
+          logger?.warn(`cross_scope_chats.${label}_save_failed`, { error: "the file could not be read, so it was left as it is" });
+          return false;
+        }
+        return persist(filePath, value(), label);
+      }, { logger, event: `cross_scope_chats.${label}_lock_timeout`, strict: true });
+    } catch (error) {
+      logger?.warn(`cross_scope_chats.${label}_save_failed`, { error: errorMessage(error) });
+      return false;
+    }
   };
   const saveChildren = (): void => {
     lockedSave(childrenPath, mergeChildrenFromDisk, () => remoteChildren, "children");
   };
-  /** False when the file write failed (logged by `persist`). */
+  /** False when it was not saved (logged; `lockedSave`). */
   const saveMovedParentGrants = (): boolean =>
     lockedSave(movedParentsPath, mergeGrantsFromDisk, () => movedParentGrants, "moved_parents");
 
@@ -861,7 +932,10 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
   };
 
   const deliver = async (entry: OutboxEntry): Promise<ExternalWakeDeliveryResult> => {
-    const { childProjectRoot: _root, parentSessionId: _parent, ...wake } = entry.wake;
+    const { childProjectRoot: _root, parentSessionId: _parent, ...rest } = entry.wake;
+    // When this outbox gives it up: a delivery that has to wait where it lands
+    // (a CLI's turn boundary) stops then, never arriving after its notice.
+    const wake = { ...rest, giveUpAt: entry.firstQueuedAt + GIVE_UP_AFTER_MS };
     if (entry.target.kind === "local" && entry.target.scope) {
       return await deliverInScope(entry.target.scope, entry.wake.parentSessionId, wake, entry.wake.childProjectRoot);
     }
@@ -991,7 +1065,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
   };
 
   /** Until when a wake the account's queue holds is still asked about. */
-  const askHandoffUntil = (entry: OutboxEntry): number => entry.firstQueuedAt + GIVE_UP_AFTER_MS + CLOUD_QUEUE_ASK_AFTER_GIVE_UP_MS;
+  const askHandoffUntil = (entry: OutboxEntry): number => entry.firstQueuedAt + CLOUD_QUEUE_ASK_WINDOW_MS;
   /**
    * Wakes the account's queue held past their last ask: none was answered in time,
    * so nothing more will be learned of them here. Dropped without a notice,
@@ -1045,9 +1119,16 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       } else {
         target = { kind: "local" };
       }
+      // Full: a durable report is handed back rather than make room by
+      // dropping a report this outbox already accepted.
+      if (durable && outbox.length >= MAX_OUTBOX) {
+        logger?.warn("cross_scope_chats.outbox_full", { key });
+        return false;
+      }
       const forwardedFrom = options?.forwardedFrom?.trim();
       const forwardToken = foreign ? forwardedParentWakeToken(wake.parentSessionId) : null;
-      outbox.push({
+      const before = outbox;
+      outbox = [...outbox, {
         key,
         wake,
         target,
@@ -1056,12 +1137,13 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
         nextAttemptAt: now(),
         ...(forwardedFrom ? { forwardedFrom } : {}),
         ...(forwardToken ? { forwardToken } : {}),
-      });
+      }];
       trimOutbox();
       if (!saveOutbox() && durable) {
         // Not on disk: handed back, so the caller's own durable copy (a
-        // forwarding chat's queued report) stays and is tried again.
-        forgetEntry(key);
+        // forwarding chat's queued report) stays and is tried again. The
+        // outbox is exactly as it was.
+        outbox = before;
         return false;
       }
       void pump();
@@ -1070,6 +1152,11 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     queueLocal(wake) {
       const key = spawnDeliveryKey(wake.parentSessionId, wake.childSessionId, wake.spawnCompletion.childTurnId);
       if (outbox.some((entry) => entry.key === key)) return true;
+      // Full: delivered directly by the caller, never by dropping an accepted report.
+      if (outbox.length >= MAX_OUTBOX) {
+        logger?.warn("cross_scope_chats.outbox_full", { key });
+        return false;
+      }
       const entry: OutboxEntry = {
         key,
         wake,
@@ -1081,12 +1168,12 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
         firstQueuedAt: now(),
         nextAttemptAt: now(),
       };
-      outbox.push(entry);
-      trimOutbox();
+      const before = outbox;
+      outbox = [...outbox, entry];
       if (!saveOutbox()) {
         // Not on disk, so not durable: hand it back and let the caller
         // deliver it directly, as it does with no router.
-        forgetEntry(key);
+        outbox = before;
         return false;
       }
       // Saved first, then tried at once on its own: a report to a chat here
@@ -1132,7 +1219,9 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     try {
       let outcome: CloudQueueWakeHandoffResult;
       try {
-        outcome = await enqueue({
+        // Cut short, it is left to finish on its own; its answer is learned
+        // by asking again with the same message id.
+        outcome = await answerWithin<CloudQueueWakeHandoffResult>(enqueue({
           machineKey: entry.target.machineKey,
           parentChatSessionId: entry.target.parentChatSessionId,
           messageId: `wake_${createHash("sha256").update(entry.key).digest("hex").slice(0, 40)}`,
@@ -1142,6 +1231,9 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
             // The receiver gives it up when this outbox would have.
             wake: { ...wake, giveUpAt: entry.firstQueuedAt + GIVE_UP_AFTER_MS },
           },
+        }), CLOUD_QUEUE_REQUEST_MAX_MS, () => {
+          logger?.warn("cross_scope_chats.cloud_queue_request_cut_short", logMeta);
+          return "failed";
         });
       } catch (error) {
         logger?.warn("cross_scope_chats.cloud_queue_handoff_failed", { ...logMeta, error: errorMessage(error) });
@@ -1172,9 +1264,21 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
   const handedOffToAsk = (): RemoteOutboxEntry[] => outbox.filter((entry): entry is RemoteOutboxEntry =>
     entry.target.kind === "remote" && entry.handedOffAt != null && !inFlight.has(entry.key) && now() < askHandoffUntil(entry));
 
+  /**
+   * When each held wake was last asked about (a running count, in memory): a
+   * pass asks the longest-unasked first, so a pass whose budget runs out
+   * partway leaves the next pass to start where it stopped.
+   */
+  const lastAsked = new Map<string, number>();
+  let askCount = 0;
+
   const askAbout = async (entries: readonly RemoteOutboxEntry[], enqueue: CloudQueueEnqueue, stillGoing: () => boolean): Promise<void> => {
-    for (const entry of entries) {
+    const inOutbox = new Set(outbox.map((entry) => entry.key));
+    for (const key of lastAsked.keys()) if (!inOutbox.has(key)) lastAsked.delete(key);
+    const ordered = [...entries].sort((left, right) => (lastAsked.get(left.key) ?? 0) - (lastAsked.get(right.key) ?? 0));
+    for (const entry of ordered) {
       if (!stillGoing()) return;
+      lastAsked.set(entry.key, ++askCount);
       const outcome = await sendToCloudQueue(entry, enqueue);
       if (outcome === "delivered" || outcome === "queued") {
         logger?.info("cross_scope_chats.cloud_queue_delivered", { key: entry.key, machineKey: entry.target.machineKey });
@@ -1209,8 +1313,9 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
    *
    * One the queue holds stays here, never tried or given up here; each later
    * rest asks the account about it again (the same message id, so nothing new
-   * is queued), until a day past its give-up time. Delivered, it goes; never
-   * delivered, its child and the copy that passed it on are told.
+   * is queued), until a week after it was first queued
+   * (`CLOUD_QUEUE_ASK_WINDOW_MS`). Delivered, it goes; never delivered, its
+   * child and the copy that passed it on are told.
    */
   const handoffRemoteToCloudQueue = async (
     enqueue: CloudQueueEnqueue,

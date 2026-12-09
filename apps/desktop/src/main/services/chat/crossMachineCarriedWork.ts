@@ -11,7 +11,7 @@ import { BRAND } from "../../../shared/brand";
 import { cutTextAtCodePoint } from "../../../shared/codePointText";
 import { isPlainPromptMessage, parseMessageAuthor } from "../../../shared/messageAuthor";
 import { steerLeftQueueDeliveryState } from "../../../shared/chatTranscript";
-import { steerNoticeResolvesSteer } from "../../../shared/steerOrder";
+import { steerNoticeMovesSteer, steerNoticeResolvesSteer } from "../../../shared/steerOrder";
 import type {
   AgentChatCrossMachineHandoffCapsule,
   AgentChatCrossMachineHeldMessage,
@@ -21,7 +21,8 @@ import type {
 } from "../../../shared/types";
 import type { Logger } from "../logging/logger";
 import type { createPrService } from "../prs/prService";
-import { getErrorMessage, nowIso } from "../shared/utils";
+import { evictOldestEntries, getErrorMessage, nowIso } from "../shared/utils";
+import type { AdeDb } from "../state/kvDb";
 import type { CrossMachineHandoffRecord } from "./crossMachineHandoffDestination";
 import type { QueuedSteer } from "./queuedSteer";
 import { messageClearsAttentionMarkers } from "./spawnMissionOwnership";
@@ -127,6 +128,66 @@ export function validateCrossMachineCarriedWork(
   }
 }
 
+const SETTLED_MOVED_STEERS_KV_KEY = "agent-chat:settled-moved-held-steers:v1";
+const SETTLED_MOVED_STEERS_PER_CHAT_MAX = 200;
+const SETTLED_MOVED_STEERS_CHATS_MAX = 200;
+
+/**
+ * Held messages this source settled as moved to another machine
+ * (`settleMovedHeldMessages`), per chat, noted in the project's kv store
+ * before the chat's emptied queue is saved: a save that fails, or a crash
+ * before it, leaves them in the saved queue, and loading the chat drops them
+ * rather than run them here too. A durable save of the chat clears its note.
+ */
+export type SettledMovedSteers = {
+  read: (sessionId: string) => ReadonlySet<string>;
+  add: (sessionId: string, steerIds: readonly string[]) => void;
+  clear: (sessionId: string) => void;
+};
+
+export function createSettledMovedSteers(deps: {
+  db: Pick<AdeDb, "getJson" | "setJson"> | null;
+  logger: Pick<Logger, "warn">;
+}): SettledMovedSteers {
+  const readAll = (): Map<string, string[]> => {
+    const all = new Map<string, string[]>();
+    try {
+      const stored = deps.db?.getJson<Record<string, unknown>>(SETTLED_MOVED_STEERS_KV_KEY);
+      for (const [sessionId, ids] of Object.entries(stored && typeof stored === "object" ? stored : {})) {
+        const list = Array.isArray(ids) ? ids.filter((id): id is string => typeof id === "string") : [];
+        if (list.length) all.set(sessionId, list);
+      }
+    } catch (error) {
+      deps.logger.warn("agent_chat.settled_moved_steers_read_failed", { error: getErrorMessage(error) });
+    }
+    return all;
+  };
+  const writeAll = (all: Map<string, string[]>): void => {
+    try {
+      deps.db?.setJson(SETTLED_MOVED_STEERS_KV_KEY, Object.fromEntries(all));
+    } catch (error) {
+      deps.logger.warn("agent_chat.settled_moved_steers_save_failed", { error: getErrorMessage(error) });
+    }
+  };
+  return {
+    read: (sessionId) => new Set(readAll().get(sessionId) ?? []),
+    add: (sessionId, steerIds) => {
+      if (!steerIds.length || !deps.db) return;
+      const all = readAll();
+      const ids = [...new Set([...(all.get(sessionId) ?? []), ...steerIds])].slice(-SETTLED_MOVED_STEERS_PER_CHAT_MAX);
+      all.delete(sessionId);
+      all.set(sessionId, ids);
+      evictOldestEntries(all, SETTLED_MOVED_STEERS_CHATS_MAX);
+      writeAll(all);
+    },
+    clear: (sessionId) => {
+      if (!deps.db) return;
+      const all = readAll();
+      if (all.delete(sessionId)) writeAll(all);
+    },
+  };
+}
+
 /** What this module reads on a chat; agentChatService passes its own session record. */
 export type CarriedWorkSession = {
   /** The messages a usage limit holds in the chat's queue. */
@@ -159,6 +220,8 @@ export type CrossMachineCarriedWorkDeps<TManaged extends CarriedWorkSession> = {
   persistHandoffRecord: (record: CrossMachineHandoffRecord) => void;
   /** The machine a chat continues on, for a notice on the copy it left. */
   movedToMachineName: (sessionId: string) => string;
+  /** Held messages settled as moved whose removal may not be saved yet; the chat's load drops them. */
+  settledMovedSteers: SettledMovedSteers;
 };
 
 export function createCrossMachineCarriedWork<TManaged extends CarriedWorkSession>(deps: CrossMachineCarriedWorkDeps<TManaged>) {
@@ -234,9 +297,11 @@ export function createCrossMachineCarriedWork<TManaged extends CarriedWorkSessio
    * as a local handoff moves them. Each keeps its id, so a fork's imported
    * queued row is the one that reads as sent, and a retry skips one this
    * chat still queues or already let go of (sent, or cancelled here: its
-   * latest row with that id says so), whatever came first in a crash. False
-   * when the queue could not be saved durably: nothing starts, the source
-   * keeps them, and the retry saves the ones staged here.
+   * latest row with that id says so), whatever came first in a crash. One
+   * that moved away from here and came back is queued again, its chip with
+   * it. Nothing starts here (`releaseCarriedHeldMessages`). False when the
+   * queue could not be saved durably: the source keeps them, and the retry
+   * saves the ones staged here.
    */
   const queueCarriedHeldMessages = (
     managed: TManaged,
@@ -252,13 +317,20 @@ export function createCrossMachineCarriedWork<TManaged extends CarriedWorkSessio
     const shown = new Set<string>();
     // Per id, whether its latest queued, delivering or delivered row says it went.
     const sent = new Map<string, boolean>();
+    // Ids whose latest word here is that they moved to another machine: not
+    // sent, but their queued row no longer shows, so it is written again.
+    const movedAway = new Set<string>();
     for (const { event } of deps.readTranscriptEnvelopes(managed)) {
       if (event.type === "user_message" && event.steerId) {
         shown.add(event.steerId);
+        movedAway.delete(event.steerId);
         if (event.deliveryState === "queued") sent.set(event.steerId, false);
         else if (steerLeftQueueDeliveryState(event.deliveryState)) sent.set(event.steerId, true);
       } else if (event.type === "system_notice" && event.steerId && steerNoticeResolvesSteer(event.message)) {
         sent.set(event.steerId, true);
+        movedAway.delete(event.steerId);
+      } else if (event.type === "system_notice" && event.steerId && steerNoticeMovesSteer(event.message)) {
+        movedAway.add(event.steerId);
       }
     }
     const steers = messages.filter((message) => !queued.has(message.steerId) && !sent.get(message.steerId)).map((message): QueuedSteer => ({
@@ -272,15 +344,18 @@ export function createCrossMachineCarriedWork<TManaged extends CarriedWorkSessio
       ...(message.plainPrompt ? { metadata: { plainPrompt: true as const } } : {}),
     }));
     for (const steer of steers) {
-      if (!shown.has(steer.steerId)) deps.emitQueuedSteerRow(managed, steer);
+      if (!shown.has(steer.steerId) || movedAway.has(steer.steerId)) deps.emitQueuedSteerRow(managed, steer);
     }
     if (steers.length) managed.usageLimitHeldSteers = [...(managed.usageLimitHeldSteers ?? []), ...steers];
     // On disk before the source drops them: a write that failed, or waits
     // for later, would lose them in a restart here.
-    if (!deps.persistChatState(managed, { fsync: true })) return false;
+    return deps.persistChatState(managed, { fsync: true });
+  };
+
+  /** Starts the carried held messages still queued here: behind the chat's running turn, or now. */
+  const releaseCarriedHeldMessages = (managed: TManaged, messages: readonly AgentChatCrossMachineHeldMessage[]): void => {
     const held = new Set((managed.usageLimitHeldSteers ?? []).map((steer) => steer.steerId));
     if (messages.some((message) => held.has(message.steerId))) deps.sendArrivedHeldSteers(managed, "cross_machine_handoff");
-    return true;
   };
 
   /**
@@ -292,7 +367,8 @@ export function createCrossMachineCarriedWork<TManaged extends CarriedWorkSessio
    * record's receipts (`heldMessagesQueuedAt`, `startedPrWatchIds`) answer
    * for what an earlier try started, so a retry neither queues a message
    * twice nor restarts a watch the person stopped or changed since. Throws
-   * when the held messages could not be saved; the accept is retried.
+   * when the held messages or their receipt could not be saved, before any
+   * of them starts; the accept is retried.
    */
   const startCarriedArrivalWork = async (
     capsule: AgentChatCrossMachineHandoffCapsule,
@@ -301,14 +377,25 @@ export function createCrossMachineCarriedWork<TManaged extends CarriedWorkSessio
   ): Promise<{ prWatchIds: string[]; heldMessageIds: string[]; record: CrossMachineHandoffRecord | null }> => {
     // First, so a queue that can't be saved fails the accept before any watch starts.
     const heldMessages = capsule.heldMessages ?? [];
-    if (heldMessages.length && !record?.heldMessagesQueuedAt) {
-      if (!queueCarriedHeldMessages(deps.ensureManagedSession(sessionId), heldMessages)) {
-        throw new Error("Couldn't save the queued messages that moved with this chat. Retry when storage is available.");
+    if (heldMessages.length) {
+      const managed = deps.ensureManagedSession(sessionId);
+      if (!record?.heldMessagesQueuedAt) {
+        if (!queueCarriedHeldMessages(managed, heldMessages)) {
+          throw new Error("Couldn't save the queued messages that moved with this chat. Retry when storage is available.");
+        }
+        // Saved with them: an earlier move's note of messages settled away
+        // from this chat (`settledMovedSteers`) must not drop them at a load.
+        deps.settledMovedSteers.clear(sessionId);
+        // The receipt before any of them starts: one that can't be saved
+        // fails the accept with nothing sent here (the source keeps them and
+        // may still run them), and the retry finds them queued.
+        if (record) {
+          record = { ...record, heldMessagesQueuedAt: nowIso(), updatedAt: nowIso() };
+          deps.persistHandoffRecord(record);
+        }
       }
-      if (record) {
-        record = { ...record, heldMessagesQueuedAt: nowIso(), updatedAt: nowIso() };
-        deps.persistHandoffRecord(record);
-      }
+      // A retry too: a restart between the receipt and here left them queued.
+      releaseCarriedHeldMessages(managed, heldMessages);
     }
     const started = new Set(record?.startedPrWatchIds ?? []);
     const prWatchIds: string[] = [];
@@ -356,7 +443,10 @@ export function createCrossMachineCarriedWork<TManaged extends CarriedWorkSessio
 
   /**
    * A move continued: the held messages the destination queued leave this
-   * chat's queue, each queued row saying where it went.
+   * chat's queue, each queued row saying where it went. Saved durably: a
+   * queue restored with them after a restart could run them here too. They
+   * are noted first (`settledMovedSteers`), so a save that fails, or a crash
+   * before it, still drops them at the chat's next load.
    */
   const settleMovedHeldMessages = (sessionId: string, steerIds: readonly string[]): void => {
     if (!steerIds.length) return;
@@ -367,6 +457,7 @@ export function createCrossMachineCarriedWork<TManaged extends CarriedWorkSessio
     const moved = new Set(steerIds);
     if (!held.some((steer) => moved.has(steer.steerId))) return;
     const machine = deps.movedToMachineName(sessionId);
+    deps.settledMovedSteers.add(sessionId, held.filter((steer) => moved.has(steer.steerId)).map((steer) => steer.steerId));
     const kept: QueuedSteer[] = [];
     for (const steer of held) {
       if (!moved.has(steer.steerId)) {
@@ -384,7 +475,11 @@ export function createCrossMachineCarriedWork<TManaged extends CarriedWorkSessio
     }
     if (kept.length) managed.usageLimitHeldSteers = kept;
     else delete managed.usageLimitHeldSteers;
-    deps.persistChatState(managed);
+    if (deps.persistChatState(managed, { fsync: true })) {
+      deps.settledMovedSteers.clear(sessionId);
+    } else {
+      logger.warn("agent_chat.cross_machine_held_settle_unsaved", { sessionId, count: held.length - kept.length });
+    }
   };
 
   return {

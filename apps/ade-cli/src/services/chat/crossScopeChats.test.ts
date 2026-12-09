@@ -870,6 +870,35 @@ describe("cross-scope chat wakes", () => {
     expect(destProject.chats.deliverExternalChildCompletion).toHaveBeenCalledTimes(3);
   });
 
+  it("never replaces a shared file it could not read with its own records: the save fails, and the next one keeps both brains'", () => {
+    const { service, stateDir } = setup({});
+    const grantsFile = path.join(stateDir, "moved-parent-grants.json");
+    const storeFile = path.join(stateDir, "external-chats.json");
+    // Files on the home that do not parse.
+    const unreadableGrants = '[{"parentChatSessionId":"moved-other"';
+    const unreadableStore = '{"childWakeTokens":{"child-other"';
+    fs.writeFileSync(grantsFile, unreadableGrants);
+    fs.writeFileSync(storeFile, unreadableStore);
+    const grant = (parentChatSessionId: string) => ({
+      parentChatSessionId,
+      parentProjectRoot: "/projects/b",
+      sourceMachineKey: "cloud-source",
+      sourceMachineName: "Cloud Box",
+      wakeToken: `tok-${parentChatSessionId}`,
+    });
+
+    expect(service.router.recordMovedParentGrant?.(grant("moved-here"))).toBe(false);
+    expect(rememberForwardedParentWakeToken("remote:box:moved", "tok-move")).toBe(false);
+    expect(fs.readFileSync(grantsFile, "utf8")).toBe(unreadableGrants);
+    expect(fs.readFileSync(storeFile, "utf8")).toBe(unreadableStore);
+
+    // Readable again (another brain wrote it whole): the next save merges it in and keeps this brain's earlier grant too.
+    fs.writeFileSync(grantsFile, JSON.stringify([{ ...grant("moved-other"), parentScope: null, recordedAt: 1_000_000, usedAt: 1_000_000 }]));
+    expect(service.router.recordMovedParentGrant?.(grant("moved-later"))).toBe(true);
+    const saved = (JSON.parse(fs.readFileSync(grantsFile, "utf8")) as Array<{ parentChatSessionId: string }>).map((entry) => entry.parentChatSessionId);
+    expect(saved.sort()).toEqual(["moved-here", "moved-later", "moved-other"]);
+  });
+
   it("finds a deleted copy's route and a token another brain on the home saved, and never erases them with its own save", () => {
     const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-external-chats-"));
     dirs.push(stateDir);
@@ -903,5 +932,10 @@ describe("cross-scope chat wakes", () => {
     });
     expect(childWakeToken("child-new")).toBe("tok-new");
     expect(movedChatOfDeletedCopy("old-copy")).toMatchObject({ movedChatId: "remote:box:moved", projectRoot: "/projects/b" });
+    // A route saved right after that miss: found at once, not after the miss throttle, or its report is dropped as parent_gone.
+    otherBrainSaves((stored) => {
+      stored.deletedMovedCopies!["old-copy-2"] = { movedChatId: "remote:box:moved-2", machineKey: "box", machineName: "Box", wakeToken: "tok-move-2", projectRoot: "/projects/b", usedAt: Date.now() };
+    });
+    expect(movedChatOfDeletedCopy("old-copy-2")).toMatchObject({ movedChatId: "remote:box:moved-2" });
   });
 });

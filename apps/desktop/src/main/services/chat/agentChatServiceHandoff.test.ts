@@ -4364,7 +4364,7 @@ describe("createAgentChatService", () => {
         .toEqual(["watch-readable", "watch-unreadable", "watch-unreadable"]);
     });
 
-    it("a retry after the held messages' receipt was lost does not send them again", async () => {
+    it("sends held messages only once their receipt is saved, and once across retries", async () => {
       installCleanCrossMachineGitFixture();
       vi.mocked(detectAllAuth).mockResolvedValue([
         { type: "cli-subscription", cli: "droid", path: "/usr/local/bin/droid", authenticated: true, verified: true },
@@ -4374,7 +4374,7 @@ describe("createAgentChatService", () => {
       const db = {
         getJson: vi.fn((key: string) => values.get(key) ?? null),
         setJson: vi.fn((key: string, value: unknown) => {
-          // The first receipt write fails after the queue was saved and the message started.
+          // The first receipt write fails after the queue was saved.
           if ((value as { heldMessagesQueuedAt?: string | null } | null)?.heldMessagesQueuedAt && receiptWrites++ === 0) {
             throw new Error("The disk is full.");
           }
@@ -4407,14 +4407,23 @@ describe("createAgentChatService", () => {
         && event.event.message === "Delivering your queued message...");
 
       await expect(service.acceptCrossMachineHandoff({ capsule, capsuleFingerprint: fingerprint })).rejects.toThrow("The disk is full.");
+      await vi.waitFor(async () => expect((await service.getSessionSummary(original.id))?.status).toBe("idle"));
+      // The accept failed, so the source keeps the message and may run it:
+      // nothing ran here, only the return turn.
+      expect(deliveries()).toHaveLength(0);
+      expect(mockState.droidPromptCalls).toHaveLength(1);
+
+      // The retry finds it queued, saves the receipt, and only then sends it.
+      const retried = await service.acceptCrossMachineHandoff({ capsule, capsuleFingerprint: fingerprint });
+      expect(retried.heldMessageIds).toEqual(["held-steer-1"]);
       await vi.waitFor(() => expect(mockState.droidPromptCalls).toHaveLength(2));
+      expect(JSON.stringify(mockState.droidPromptCalls[1])).toContain("Also rename the flag once CI is green.");
       await vi.waitFor(async () => expect((await service.getSessionSummary(original.id))?.status).toBe("idle"));
       expect(deliveries()).toHaveLength(1);
 
-      // The retry finds it already sent: queued again on this idle chat, it
-      // would start sending before the call returns.
-      const retried = await service.acceptCrossMachineHandoff({ capsule, capsuleFingerprint: fingerprint });
-      expect(retried.heldMessageIds).toEqual(["held-steer-1"]);
+      // A later retry finds it sent: queued again on this idle chat, it would
+      // start sending before the call returns.
+      await service.acceptCrossMachineHandoff({ capsule, capsuleFingerprint: fingerprint });
       expect(deliveries()).toHaveLength(1);
       expect(mockState.droidPromptCalls).toHaveLength(2);
     });

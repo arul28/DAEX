@@ -87,9 +87,9 @@ const CHILD_WAKE_TOKEN_TOUCH_MS = 60 * 60_000;
 /**
  * A remembered token. `setAt` is when it was stored: two brains' copies of a
  * key merge by it, so a later read (which only refreshes `usedAt`) never
- * brings back a token another brain replaced since.
+ * brings back a token another brain replaced since. Never changed by a read.
  */
-type RememberedToken = { token: string; usedAt: number; setAt?: number };
+type RememberedToken = { token: string; usedAt: number; setAt: number };
 const childWakeTokens = new Map<string, RememberedToken>();
 /**
  * Moved-parent wake tokens persisted on the SOURCE machine (`sourceParent:targetSession`
@@ -113,7 +113,7 @@ export type DeletedMovedCopy = {
   projectRoot: string;
   usedAt: number;
   /** When it was stored (`RememberedToken.setAt`). */
-  setAt?: number;
+  setAt: number;
 };
 const deletedMovedCopies = new Map<string, DeletedMovedCopy>();
 let storePath: string | null = null;
@@ -122,7 +122,8 @@ let loaded = false;
  * Brains that share one home share this file. A lookup that misses reads it
  * again, since another brain may have saved the entry since, but at most this
  * often, so a lookup that keeps missing (a chat that is simply not external)
- * never reads the disk in a loop.
+ * never reads the disk in a loop. A deleted copy's lookup is the exception
+ * (`movedChatOfDeletedCopy`): its miss drops a report as `parent_gone`.
  */
 const MISS_REREAD_MS = 5_000;
 let missRereadAt = 0;
@@ -171,17 +172,27 @@ function stampOf(filePath: string): string {
   }
 }
 
-/** The file's entries; none when it is missing or unreadable. */
-function readStore(filePath: string): StoredExternalChats {
+/**
+ * The file's entries; none when it does not exist. Null when it exists but
+ * could not be read or parsed: a save then leaves it as it is rather than
+ * replace another brain's entries with this one's alone.
+ */
+function readStore(filePath: string): StoredExternalChats | null {
   const store: StoredExternalChats = {
     chats: new Map(),
     childWakeTokens: new Map(),
     movedParentWakeTokens: new Map(),
     deletedMovedCopies: new Map(),
   };
+  let text: string;
   try {
-    const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return store;
+    text = fs.readFileSync(filePath, "utf8");
+  } catch (error) {
+    return (error as NodeJS.ErrnoException | null)?.code === "ENOENT" ? store : null;
+  }
+  try {
+    const raw = JSON.parse(text) as unknown;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
     const stored = raw as { chats?: unknown; childWakeTokens?: unknown; movedParentWakeTokens?: unknown; deletedMovedCopies?: unknown };
     for (const [id, value] of Object.entries(stored.chats && typeof stored.chats === "object" ? stored.chats : {})) {
       const context = readContext(value);
@@ -190,8 +201,9 @@ function readStore(filePath: string): StoredExternalChats {
     for (const [childId, token] of Object.entries(
       stored.childWakeTokens && typeof stored.childWakeTokens === "object" ? stored.childWakeTokens : {},
     )) {
-      // Older stores kept the bare token; it counts as used now.
-      const record = typeof token === "string" ? { token, usedAt: Date.now() } : token as { token?: unknown; usedAt?: unknown; setAt?: unknown };
+      // Older stores kept the bare token: it counts as used now, and as stored
+      // before any token with a time (`storedSetAt`).
+      const record = typeof token === "string" ? { token, usedAt: Date.now(), setAt: 0 } : token as { token?: unknown; usedAt?: unknown; setAt?: unknown };
       if (typeof record?.token === "string" && record.token) {
         store.childWakeTokens.set(childId, readRememberedToken(record.token, record));
       }
@@ -220,15 +232,26 @@ function readStore(filePath: string): StoredExternalChats {
           wakeToken: record.wakeToken,
           projectRoot: typeof record.projectRoot === "string" ? record.projectRoot : "",
           usedAt: typeof record.usedAt === "number" ? record.usedAt : Date.now(),
-          ...(typeof record.setAt === "number" ? { setAt: record.setAt } : {}),
+          setAt: storedSetAt(record),
         });
       }
     }
   } catch {
-    // Missing or unreadable: start empty. Losing it costs a ceiling (the child
-    // falls back to `ask`) or a wake route, never a wrong grant.
+    // Unparsable: nothing is taken from it, and no save overwrites it. Going
+    // without it costs a ceiling (the child falls back to `ask`) or a wake
+    // route, never a wrong grant.
+    return null;
   }
   return store;
+}
+
+/**
+ * When a stored entry was set: its own `setAt`, else (an older store's) its
+ * last use as written, fixed here so a later read refreshing `usedAt` never
+ * makes it newer; else 0, stored before any entry with a time.
+ */
+function storedSetAt(record: { usedAt?: unknown; setAt?: unknown }): number {
+  return typeof record.setAt === "number" ? record.setAt : typeof record.usedAt === "number" ? record.usedAt : 0;
 }
 
 /** Each key's newer entry of the two (this process's on a tie). */
@@ -246,15 +269,14 @@ function mergeNewer<T>(mine: Map<string, T>, theirs: Map<string, T>, timeOf: (en
 
 function readRememberedToken(token: string, record: { usedAt?: unknown; setAt?: unknown }): RememberedToken {
   const usedAt = typeof record.usedAt === "number" ? record.usedAt : Date.now();
-  return { token, usedAt, ...(typeof record.setAt === "number" ? { setAt: record.setAt } : {}) };
+  return { token, usedAt, setAt: storedSetAt(record) };
 }
 
 /**
  * Each key's entry from the two brains' copies: the same value keeps the later
- * use; different values go to the one stored last (an older store's entry,
- * with no `setAt`, counts as stored when last used). This process's on a tie.
+ * use; different values go to the one stored last. This process's on a tie.
  */
-function mergeRecorded<T extends { usedAt: number; setAt?: number }>(
+function mergeRecorded<T extends { usedAt: number; setAt: number }>(
   mine: Map<string, T>,
   theirs: Map<string, T>,
   sameValue: (left: T, right: T) => boolean,
@@ -265,7 +287,7 @@ function mergeRecorded<T extends { usedAt: number; setAt?: number }>(
       mine.set(key, entry);
     } else if (sameValue(kept, entry)) {
       if (entry.usedAt > kept.usedAt) kept.usedAt = entry.usedAt;
-    } else if ((entry.setAt ?? entry.usedAt) > (kept.setAt ?? kept.usedAt)) {
+    } else if (entry.setAt > kept.setAt) {
       mine.set(key, entry);
     }
   }
@@ -302,26 +324,36 @@ function load(): void {
   if (loaded) return;
   loaded = true;
   if (!storePath) return;
-  storeStamp = stampOf(storePath);
-  mergeStore(readStore(storePath));
+  const stamp = stampOf(storePath);
+  const stored = readStore(storePath);
+  // Unreadable: a later miss reads it again.
+  if (!stored) return;
+  storeStamp = stamp;
+  mergeStore(stored);
 }
 
 /**
- * `map`'s entry for `key`. On a miss the file is read again, at most every
- * `MISS_REREAD_MS` and only when it changed: another brain on this home may
- * have saved the entry (a deleted copy's route, a token) since this one read.
+ * `map`'s entry for `key`. On a miss the file is read again, only when it
+ * changed: another brain on this home may have saved the entry (a deleted
+ * copy's route, a token) since this one read. At most every `MISS_REREAD_MS`,
+ * unless `everyMiss` (a cheap stat tells whether it changed).
  */
-function lookup<T>(map: Map<string, T>, key: string): T | undefined {
+function lookup<T>(map: Map<string, T>, key: string, options?: { everyMiss?: boolean }): T | undefined {
   load();
   const found = map.get(key);
   if (found !== undefined || !storePath) return found;
-  const at = Date.now();
-  if (at - missRereadAt < MISS_REREAD_MS) return undefined;
-  missRereadAt = at;
+  if (!options?.everyMiss) {
+    const at = Date.now();
+    if (at - missRereadAt < MISS_REREAD_MS) return undefined;
+    missRereadAt = at;
+  }
   const stamp = stampOf(storePath);
   if (stamp === storeStamp) return undefined;
+  const stored = readStore(storePath);
+  // Unreadable: the stamp is kept, so a later miss reads it again.
+  if (!stored) return undefined;
   storeStamp = stamp;
-  mergeStore(readStore(storePath));
+  mergeStore(stored);
   evictAfterMerge();
   return map.get(key);
 }
@@ -334,6 +366,9 @@ function lookup<T>(map: Map<string, T>, key: string): T | undefined {
  * Brains that share one home share this file: under its lock, the file is
  * read again and merged in (newer entry per key) before the write, so one
  * brain's save never erases a route or token another saved since it read.
+ * Not saved (false) when the lock could not be taken, or the file is there
+ * but could not be read: either way, writing would replace another brain's
+ * entries with this one's alone.
  */
 function save(): boolean {
   // The count and age limits apply on every save, kept in memory or on disk.
@@ -345,7 +380,9 @@ function save(): boolean {
   try {
     fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
     return withSyncFileLock(`${filePath}.lock`, () => {
-      mergeStore(readStore(filePath));
+      const stored = readStore(filePath);
+      if (!stored) return false;
+      mergeStore(stored);
       evictAfterMerge();
       writeFileAtomic(filePath, JSON.stringify({
         chats: Object.fromEntries(externalChats),
@@ -356,8 +393,9 @@ function save(): boolean {
       // Still under the lock: no other brain's version of the file gets this stamp.
       storeStamp = stampOf(filePath);
       return true;
-    });
+    }, { strict: true });
   } catch {
+    // Not written, or the lock not taken (`SyncFileLockError`).
     return false;
   }
 }
@@ -533,7 +571,9 @@ export function rememberDeletedMovedCopy(sessionId: string, copy: Omit<DeletedMo
  * Null when `sessionId` is no such copy.
  */
 export function movedChatOfDeletedCopy(sessionId: string): { movedChatId: string; machineName: string | null; projectRoot: string } | null {
-  const entry = lookup(deletedMovedCopies, sessionId.trim());
+  // Every miss looks at the file: a null here drops the report as
+  // `parent_gone`, while another brain may have just saved the route.
+  const entry = lookup(deletedMovedCopies, sessionId.trim(), { everyMiss: true });
   if (!entry) return null;
   const at = Date.now();
   if (at - entry.usedAt > CHILD_WAKE_TOKEN_TOUCH_MS) {
@@ -603,6 +643,12 @@ export type ExternalParentWake = {
    * the message as a subagent waiting on the person.
    */
   hostReason?: HostForwardReason;
+  /**
+   * When the sender gives this report up (ms): a delivery still waiting here
+   * (a CLI's turn boundary) stops then instead of arriving after the sender
+   * already noted it as never arrived. An older build ignores it.
+   */
+  giveUpAt?: number;
   /** Stopped as part of the parent's own Stop: close the card, do not wake it. */
   routeQuietly?: boolean;
   /** The PR the child's report names, for the CTO's one line. */
@@ -638,6 +684,15 @@ export function isHostForwardChildSessionId(childSessionId: string): boolean {
 
 /** The most a wake's text keeps where it lands (`readExternalParentWake`); it also keeps a cloud queue's row in size. */
 export const EXTERNAL_WAKE_TEXT_MAX = 6_000;
+
+/**
+ * The turn id that marks a host message queued in this machine's outbox alone
+ * (a message longer than the wire keeps, held while its chat's move is sent):
+ * never passed on, and read back from the outbox whole.
+ */
+export const LOCAL_HOST_MESSAGE_TURN_ID = "message.local";
+/** The most a local-only host message keeps when read back from the outbox file. */
+export const LOCAL_HOST_MESSAGE_TEXT_MAX = 200_000;
 
 /**
  * A message DAEX wrote, passed on to a chat that moved to another machine, in
@@ -736,6 +791,7 @@ export function readExternalParentWake(
       ? { hostReason: record.hostReason as HostForwardReason }
       : {}),
     ...(record.routeQuietly === true ? { routeQuietly: true } : {}),
+    ...(typeof record.giveUpAt === "number" && Number.isFinite(record.giveUpAt) ? { giveUpAt: record.giveUpAt } : {}),
     ...(typeof record.ctoPrNumber === "number" && Number.isSafeInteger(record.ctoPrNumber) && record.ctoPrNumber > 0
       ? { ctoPrNumber: record.ctoPrNumber }
       : {}),
