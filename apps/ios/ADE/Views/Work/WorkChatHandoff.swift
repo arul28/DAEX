@@ -37,19 +37,7 @@ func workWithoutMessageSourceNote(_ text: String) -> String {
   return rest
 }
 
-/// `remote:<device id>:<chat id | "terminal">`, the id a target records for a
-/// caller on another computer (desktop `parseForeignCallerSessionId`).
-func workParseForeignCallerSessionId(_ value: String?) -> (peerDeviceId: String, chatSessionId: String?)? {
-  let raw = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-  guard raw.hasPrefix("remote:") else { return nil }
-  let parts = raw.dropFirst("remote:".count).split(separator: ":", omittingEmptySubsequences: false).map(String.init)
-  let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
-  func valid(_ segment: String) -> Bool {
-    !segment.isEmpty && segment.count <= 128 && segment.unicodeScalars.allSatisfy { allowed.contains($0) }
-  }
-  guard parts.count == 2, valid(parts[0]), valid(parts[1]) else { return nil }
-  return (parts[0], parts[1] == "terminal" ? nil : parts[1])
-}
+// `workParseForeignCallerSessionId` (WorkSpawnNesting.swift) reads relay ids.
 
 /// Who sent a `user_message` the person in this chat did not write (desktop `ChatProvenance`).
 struct WorkChatProvenance: Equatable, Hashable {
