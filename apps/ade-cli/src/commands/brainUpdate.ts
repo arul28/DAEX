@@ -1735,7 +1735,7 @@ async function applyStagedBrainUpdate(
     // backups once retention succeeds; on failure keep them and report paths.
     let retentionWarning: string | null = null;
     try {
-      await retainPreviousGoodPayload({
+      const retained = await retainPreviousGoodPayload({
         runtimeDir,
         manifest,
         binaryBackupPath,
@@ -1743,8 +1743,14 @@ async function applyStagedBrainUpdate(
         nativeBackupPath,
         recordedAt: verifiedAt,
       });
+      if (!retained) {
+        await fsp.rm(rollbackDirPath(runtimeDir), { recursive: true, force: true }).catch(() => undefined);
+      }
       await discardPromotedBackups();
     } catch (error) {
+      // Invalidate any older rollback snapshot so `--go-back` cannot later
+      // restore an unrelated build after this update already succeeded.
+      await fsp.rm(rollbackDirPath(runtimeDir), { recursive: true, force: true }).catch(() => undefined);
       captureError(error, {
         handled: true,
         level: "warning",
@@ -1867,6 +1873,17 @@ async function runBrainUpdateGoBack(
     throw new Error(
       `The retained ${BRAND.NAME} rollback backup is missing its files. Pass --version <tag> to install a specific release.`,
     );
+  }
+  if (deps.currentVersion) {
+    const versionCmp = compareUpdateVersions(deps.currentVersion, rollback.replacedByVersion);
+    const matchesRunningBuild = versionCmp !== null
+      ? versionCmp === 0
+      : normalizePolicyVersion(deps.currentVersion) === normalizePolicyVersion(rollback.replacedByVersion);
+    if (!matchesRunningBuild) {
+      throw new Error(
+        `The retained ${BRAND.NAME} rollback backup is for ${rollback.replacedByVersion}, not the currently running ${deps.currentVersion}. Pass --version <tag> to install a specific release.`,
+      );
+    }
   }
   const policyEnv: NodeJS.ProcessEnv = { ...env, ADE_HOME: rollback.adeHome };
   const targetVersion = rollback.previousVersion;

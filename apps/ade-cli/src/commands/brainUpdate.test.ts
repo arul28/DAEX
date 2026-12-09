@@ -1239,6 +1239,19 @@ describe("brain update safety contracts", () => {
     expect(failedGoBack).toMatchObject({ ok: false, action: "go-back", applied: false, rolledBack: true, healthCheckFailed: true });
     expect(fs.readFileSync(installedNativeMarker, "utf8")).toBe("v1.2.14-native");
 
+    // 4b) A mismatched running build refuses to apply an older rollback snapshot.
+    await expect(
+      runBrainUpdateCommand(["update", "--go-back"], {
+        env,
+        platform: "linux",
+        arch: "x64",
+        currentVersion: "1.2.15",
+        fetchReleaseManifest: async () => ({ version: "1.2.12", dbCompat: 1 }),
+        runCommand: () => ({ status: 0, stdout: "", stderr: "" }),
+        verifyHealth: healthyBrain,
+      }),
+    ).rejects.toThrow(/rollback backup is for 1\.2\.14, not the currently running 1\.2\.15/i);
+
     // 5) Retrying `daex brain update --go-back` succeeds because the rollback backup was preserved.
     const wentBack = await runBrainUpdateCommand(["update", "--go-back"], {
       env,
