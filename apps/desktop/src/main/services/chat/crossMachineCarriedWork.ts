@@ -189,11 +189,12 @@ export function createCrossMachineCarriedWork<TManaged extends CarriedWorkSessio
   };
 
   /**
-   * The messages a usage limit holds in this chat's queue, as a move to
-   * another machine carries them, in order (null when none). Only the
-   * person's own text travels: files stay on this machine, and an agent's, a
-   * scout's or a guest's message would read as the person's own there, so a
-   * queue holding one refuses the move. `sanitized`: `portable` changed a text.
+   * The messages held in this chat's queue (a usage limit's, or a queue
+   * restored after a restart), as a move to another machine carries them,
+   * in order (null when none). Only the person's own text travels: files
+   * stay on this machine, and an agent's, a scout's or a guest's message
+   * would read as the person's own there, so a queue holding one refuses the
+   * move. `sanitized`: `portable` changed a text.
    */
   const crossMachineHeldMessages = (
     managed: TManaged,
@@ -205,7 +206,7 @@ export function createCrossMachineCarriedWork<TManaged extends CarriedWorkSessio
     if (!held.length) return null;
     if (!held.every(isPersonsOwnHeldMessage)) {
       throw new Error(
-        "Some of this chat's queued messages can't move to another machine: they have files, or came from an agent, a scout or a guest. Remove them, or switch this chat's model or account so they send here, then move it.",
+        "Some of this chat's queued messages can't move to another machine: they have files, or came from an agent, a scout or a guest. Remove them, or wait until they're sent, then move the chat.",
       );
     }
     const bytes = held.reduce((total, steer) => total + Buffer.byteLength(steer.text) + Buffer.byteLength(steer.displayText ?? ""), 0);

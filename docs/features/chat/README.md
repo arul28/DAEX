@@ -142,7 +142,10 @@ files are listed in the provider docs; renderer chat files in
   within the lane root. Claude's runtime reads them back when it is made; any
   other chat moves them to its held queue at load, which the next turn start
   puts back ahead of later messages. A brain shutdown (`forceDisposeAll`)
-  keeps every such queue; closing the chat cancels it.
+  keeps every such queue; closing the chat cancels it. A cancelled message
+  leaves the saved queue too (a teardown that cancels saves once its runtime is
+  gone), and a load skips any entry the transcript already shows as sent or
+  cancelled.
 - **Auto-resume after a brain restart** retries only when its wake message is
   definitely absent and no turn started (60 s settling window).
 
