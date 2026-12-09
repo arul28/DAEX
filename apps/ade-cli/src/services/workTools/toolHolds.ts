@@ -345,9 +345,9 @@ export function createToolHolds(deps: {
       const open = holdsBlocking(chatSessionId, laneId, kind);
       if (!open.length) {
         pruneRecent();
-        const recent = [...recentEnds.entries()]
-          .filter(([key]) => key.startsWith(`${chatSessionId}\u0000`) && (!kind || key.endsWith(`\u0000${kind}`)))
-          .map(([, value]) => value)
+        // Matched as open holds are: a lane-mate's hold on the lane's screen or device counts too.
+        const recent = [...recentEnds.values()]
+          .filter((value) => (!kind || value.ended.hold.kind === kind) && holdAppliesToChat(value.ended.hold, chatSessionId, laneId))
           .sort((a, b) => b.atMs - a.atMs)[0]?.ended ?? null;
         return waitResult(recent, null);
       }

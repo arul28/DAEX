@@ -19,12 +19,15 @@ let holdsByChat: Snapshot = new Map();
 const listeners = new Set<() => void>();
 /** Hold ids already ended, so a late card or a stale read cannot bring one back. */
 const endedHoldIds = new Set<string>();
+/** Bumped on every change to a chat's holds, so a read that started earlier can tell it is older. */
+const chatVersions = new Map<string, number>();
 
 function emit(): void {
   for (const listener of [...listeners]) listener();
 }
 
 function setChat(chatSessionId: string, next: Map<ToolHoldKind, ToolHold>): void {
+  chatVersions.set(chatSessionId, (chatVersions.get(chatSessionId) ?? 0) + 1);
   const copy = new Map(holdsByChat);
   if (next.size) copy.set(chatSessionId, next);
   else copy.delete(chatSessionId);
@@ -74,8 +77,18 @@ function applyToolHoldEvent(event: ToolHoldChangedEvent): void {
   else noteToolHoldEnded(event.chatSessionId, event.kind, event.ended?.hold.holdId ?? null);
 }
 
-/** A whole read of one chat's holds replaces what this copy had for it. */
-function replaceChatToolHolds(chatSessionId: string, holds: readonly ToolHold[]): void {
+/**
+ * A whole read of one chat's holds replaces what this copy had for it, unless
+ * an event or an answer changed the chat while the read was out (`readVersion`):
+ * then the read only adds what it has, and what came later stands.
+ */
+function replaceChatToolHolds(chatSessionId: string, holds: readonly ToolHold[], readVersion: number): void {
+  if ((chatVersions.get(chatSessionId) ?? 0) !== readVersion) {
+    for (const hold of holds) {
+      if (hold.chatSessionId === chatSessionId && !holdsByChat.get(chatSessionId)?.has(hold.kind)) noteToolHold(hold);
+    }
+    return;
+  }
   const next = new Map<ToolHoldKind, ToolHold>();
   for (const hold of holds) {
     if (hold.chatSessionId !== chatSessionId || endedHoldIds.has(hold.holdId)) continue;
@@ -160,11 +173,12 @@ export function useToolHoldFeed(
     const api = window.ade?.workTools;
     if (!api?.listHolds) return undefined;
     let cancelled = false;
+    const readVersion = chatVersions.get(chatSessionId) ?? 0;
     void api.listHolds({ chatSessionId, ...(laneId ? { laneId } : {}) }, pin)
       .then((result) => {
         if (cancelled) return;
         const holds = result?.holds ?? [];
-        replaceChatToolHolds(chatSessionId, holds);
+        replaceChatToolHolds(chatSessionId, holds, readVersion);
         for (const hold of holds) if (hold.chatSessionId !== chatSessionId) noteToolHold(hold);
       })
       .catch(() => {});

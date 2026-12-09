@@ -173,6 +173,8 @@ export function useToolHandoff(args: {
   /** `released`: nobody pressed Done, the tool or chat went away from this window. */
   const handBackKind = useCallback((kind: ToolHoldKind, note?: string | null, released = false) => {
     const taken = takenHereRef.current.get(kind);
+    // Letting go is of this window's own take-over: with none recorded there is nothing of its to end.
+    if (released && !taken) return undefined;
     takenHereRef.current.delete(kind);
     // A lane-mate's hold on the lane's screen or device is handed back as that chat's.
     const chatId = taken?.sessionId ?? holdsRef.current.get(kind)?.chatSessionId ?? sessionId;
@@ -235,6 +237,9 @@ export function useToolHandoff(args: {
       if (kind) handBackKind(kind, null, true);
     }, TOUCH_HOLD_MS);
   }, [endTouchHold, handBackKind, takeOver]);
+  // A touch's countdown belongs to the chat it was made in: moving on stops it
+  // (that chat's take-over is let go below), so it never ends a later one.
+  useEffect(() => endTouchHold, [endTouchHold, sessionId]);
 
   /** Hand back the tool on screen (or the one held), with the person's optional note. */
   const handBack = useCallback((note?: string | null) => {
