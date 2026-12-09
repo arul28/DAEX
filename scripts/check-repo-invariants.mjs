@@ -266,18 +266,50 @@ export function checkIosMinimumConsistency(root = DEFAULT_ROOT) {
 
 const DESTRUCTIVE_DDL_PATTERNS = [
   { label: "DROP TABLE", re: /\bDROP\s+TABLE\b/i },
-  { label: "ALTER TABLE ... DROP COLUMN", re: /\bALTER\s+TABLE\b[^;"'`]*\bDROP\s+COLUMN\b/i },
-  { label: "ALTER TABLE ... RENAME", re: /\bALTER\s+TABLE\b[^;"'`]*\bRENAME\s+(?:TO|COLUMN)\b/i },
+  { label: "ALTER TABLE ... DROP COLUMN", re: /\bALTER\s+TABLE\b[^;]*\bDROP\s+COLUMN\b/i },
+  { label: "ALTER TABLE ... RENAME", re: /\bALTER\s+TABLE\b[^;]*\bRENAME\s+(?:TO|COLUMN)\b/i },
 ];
-const ADD_NOT_NULL_RE = /\bALTER\s+TABLE\b[^;"'`]*\bADD\s+COLUMN\b[^;"'`]*\bNOT\s+NULL\b[^;"'`]*/gi;
+const ADD_NOT_NULL_RE = /\bALTER\s+TABLE\b[^;]*\bADD\s+COLUMN\b[^;]*\bNOT\s+NULL\b[^;]*/gi;
 const HAS_DEFAULT_RE = /\bDEFAULT\b/i;
 
 /**
+ * Extracts individual JS string/template literal contents from a joined diff
+ * hunk so separate SQL calls never bleed together while SQL quoted identifiers
+ * (e.g. `ALTER TABLE "lanes" DROP COLUMN "old_col"`) stay intact. Falls back
+ * to the raw hunk when no complete literal appears (partial multiline edit).
+ */
+function extractSqlCandidatesFromHunk(hunk) {
+  const literals = [];
+  for (let i = 0; i < hunk.length; i += 1) {
+    const quote = hunk[i];
+    if (quote !== '"' && quote !== "'" && quote !== "`") continue;
+    let body = "";
+    let closed = false;
+    for (let j = i + 1; j < hunk.length; j += 1) {
+      const ch = hunk[j];
+      if (ch === "\\" && j + 1 < hunk.length) {
+        body += hunk[j + 1];
+        j += 1;
+        continue;
+      }
+      if (ch === quote) {
+        closed = true;
+        i = j;
+        break;
+      }
+      body += ch;
+    }
+    if (closed && body.trim()) literals.push(body);
+  }
+  return literals.length > 0 ? literals : [hunk];
+}
+
+/**
  * Pure check for destructive schema DDL added to `kvDb.ts`: scans contiguous
- * added diff hunks (supporting multiline SQL statements) for `DROP TABLE`,
- * `DROP COLUMN`, `RENAME TO/COLUMN`, or `ADD COLUMN ... NOT NULL` without
- * `DEFAULT` (unless marked `// db-compat-exempt:`), requiring `DB_COMPAT_LEVEL`
- * in `releaseCompat.ts` to strictly increase.
+ * added diff hunks (supporting multiline SQL and quoted SQL identifiers) for
+ * `DROP TABLE`, `DROP COLUMN`, `RENAME TO/COLUMN`, or `ADD COLUMN ... NOT NULL`
+ * without `DEFAULT` (unless marked `// db-compat-exempt:`), requiring
+ * `DB_COMPAT_LEVEL` in `releaseCompat.ts` to strictly increase.
  */
 export function checkDestructiveKvDbMigrationsDiff({
   kvDbDiff,
@@ -312,23 +344,23 @@ export function checkDestructiveKvDbMigrationsDiff({
 
   const findings = [];
   for (const hunk of addedHunks) {
-    // Split on statement terminators / quotes so separate SQL strings in one hunk
-    // are inspected independently while multiline SQL stays joined.
-    for (const segment of hunk.split(/[;]/)) {
-      const normalized = segment.replace(/\s+/g, " ").trim();
-      if (!normalized) continue;
-      for (const pattern of DESTRUCTIVE_DDL_PATTERNS) {
-        const match = pattern.re.exec(normalized);
-        if (match) {
-          findings.push({ label: pattern.label, snippet: match[0].slice(0, 120) });
+    for (const candidate of extractSqlCandidatesFromHunk(hunk)) {
+      for (const segment of candidate.split(";")) {
+        const normalized = segment.replace(/\s+/g, " ").trim();
+        if (!normalized) continue;
+        for (const pattern of DESTRUCTIVE_DDL_PATTERNS) {
+          const match = pattern.re.exec(normalized);
+          if (match) {
+            findings.push({ label: pattern.label, snippet: match[0].slice(0, 120) });
+          }
         }
-      }
-      for (const match of normalized.matchAll(ADD_NOT_NULL_RE)) {
-        if (!HAS_DEFAULT_RE.test(match[0])) {
-          findings.push({
-            label: "ALTER TABLE ... ADD COLUMN ... NOT NULL (without DEFAULT)",
-            snippet: match[0].slice(0, 120),
-          });
+        for (const match of normalized.matchAll(ADD_NOT_NULL_RE)) {
+          if (!HAS_DEFAULT_RE.test(match[0])) {
+            findings.push({
+              label: "ALTER TABLE ... ADD COLUMN ... NOT NULL (without DEFAULT)",
+              snippet: match[0].slice(0, 120),
+            });
+          }
         }
       }
     }

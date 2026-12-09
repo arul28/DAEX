@@ -182,6 +182,19 @@ describe("check-repo-invariants", () => {
     assert.equal(multilineFlagged.length, 1);
     assert.match(multilineFlagged[0], /DROP COLUMN/);
 
+    // Quoted SQL table/column identifiers must also be caught.
+    const quotedDiff = [
+      '+  db.run(\'ALTER TABLE "lanes" DROP COLUMN "old_col"\');',
+      '+  db.run(\'ALTER TABLE "lanes" RENAME TO "lanes_v2"\');',
+      '+  db.run(\'ALTER TABLE "lanes" ADD COLUMN "req" text NOT NULL\');',
+    ].join("\n");
+    const quotedFlagged = checkDestructiveKvDbMigrationsDiff({
+      kvDbDiff: quotedDiff,
+      releaseCompatBefore: compat1,
+      releaseCompatAfter: compat1,
+    });
+    assert.equal(quotedFlagged.length, 3);
+
     // Raising DB_COMPAT_LEVEL in the same diff satisfies the check.
     assert.deepEqual(
       checkDestructiveKvDbMigrationsDiff({ kvDbDiff: destructiveDiff, releaseCompatBefore: compat1, releaseCompatAfter: compat2 }),
