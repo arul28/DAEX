@@ -17359,15 +17359,35 @@ export function createAgentChatService(args: {
     exhaustedLongWindow: (sessionId) => {
       const managed = managedSessions.get(sessionId);
       if (!managed) return null;
-      // Custom-provider / stored-key chats do not draw from native subscription weekly windows.
-      if (managed.session.presetId?.trim() || managed.session.credentialId?.trim()) return null;
+      // Only key-backed and OpenCode-internal presets bypass native subscription
+      // quotas; account-backed and subscription-backed presets still spend their
+      // source account's weekly/monthly quota.
+      let provider: string = managed.session.provider;
+      let instanceId: string | null = managed.session.instanceId?.trim() || null;
+      const presetId = managed.session.presetId?.trim() || null;
+      if (presetId) {
+        const presetTarget = readPresetLaunchTarget(presetId, resolveMachineAdeDir());
+        if (presetTarget) {
+          if (presetTarget.source.kind === "key" || presetTarget.source.kind === "opencode") return null;
+          if (presetTarget.source.kind === "account") {
+            provider = presetTarget.source.provider;
+            instanceId = presetTarget.source.instanceId.trim() || null;
+          } else if (presetTarget.source.kind === "subscription") {
+            provider = presetTarget.source.provider;
+            instanceId = null;
+          }
+        } else if (managed.session.credentialId?.trim()) {
+          return null;
+        }
+      } else if (managed.session.credentialId?.trim()) {
+        return null;
+      }
       const usage = getAccountUsage();
       if (!usage) return null;
       const snapshot = usage.getUsageSnapshot();
-      const provider = managed.session.provider;
-      const instanceId = managed.session.instanceId?.trim() || currentDefaultInstanceId(provider) || null;
-      const accountId = instanceId
-        ? usageAccountIdForInstance({ provider, instanceId, accounts: snapshot.accounts })
+      const effectiveInstanceId = instanceId || currentDefaultInstanceId(provider) || null;
+      const accountId = effectiveInstanceId
+        ? usageAccountIdForInstance({ provider, instanceId: effectiveInstanceId, accounts: snapshot.accounts })
         : null;
       const providerWindows = snapshot.windows.filter((window) => window.provider === provider);
       const providerAccounts = (snapshot.accounts ?? []).filter((account) => account.provider === provider);
@@ -62276,6 +62296,14 @@ export function createAgentChatService(args: {
       throw new AdeExpectedError(ADE_FREE_MODELS_REPORTING_CREATE_MESSAGE, "user");
     }
 
+    // Resolve and validate any explicitly named account BEFORE writing the
+    // backing session row, so an unknown email rejects cleanly without leaving
+    // a phantom chat row behind. Only the smart-balance reservation waits until
+    // after `sessionService.create` succeeds.
+    const explicitInstanceId = requestedInstanceId?.trim()
+      ? newChatAccountId(effectiveProvider, requestedInstanceId)
+      : undefined;
+
     /* A Custom provider's thinking level is part of the preset, and the preset
        is what the user picked — so a chat created on one adopts that level
        unless the caller named a level of its own. The composer writes the
@@ -62659,7 +62687,7 @@ export function createAgentChatService(args: {
       ? reserveNewSessionAccount(effectiveProvider, normalizedModel, "chat.account_balance_pick")
       : null;
     const selectedInstanceId = requestedInstanceId?.trim()
-      ? newChatAccountId(effectiveProvider, requestedInstanceId)
+      ? explicitInstanceId
       : draftWarmupAccount?.provider === effectiveProvider && draftWarmupAccount.instanceId
         ? draftWarmupAccount.instanceId
         : accountReservation?.instanceId;
