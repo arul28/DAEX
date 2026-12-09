@@ -195,7 +195,7 @@ export function requestOpenTeamBoard(sessionId: string | null | undefined): void
  * Claude's `TeamCreate`, or a Claude `Agent`/`Task` call that names a
  * `team_name`. The iPhone has the same rule (`workTeamStartProvider`).
  */
-export function teamStartProvider(
+export function readTeamStart(
   tool: string,
   args: unknown,
 ): { provider: TeamBoardProvider; teamName: string | null } | null {

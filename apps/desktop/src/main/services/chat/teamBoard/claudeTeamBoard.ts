@@ -102,18 +102,19 @@ type TeammateList = Array<Teammate & { teamName: string }>;
  * a new teammate adds files there, which moves it. A chat polled every 2 s
  * then costs one stat, not a read of every subagent's meta file.
  */
-const teammateCache = createFileCache<TeammateList>({ limit: 32 });
+const teammateCache = createFileCache<TeammateList | null>({ limit: 32 });
 
-function readTeammates(subagentsDir: string): Promise<TeammateList> {
-  return teammateCache(subagentsDir, () => scanTeammates(subagentsDir), []);
+async function readTeammates(subagentsDir: string): Promise<TeammateList> {
+  return (await teammateCache(subagentsDir, () => scanTeammates(subagentsDir), null)) ?? [];
 }
 
-async function scanTeammates(subagentsDir: string): Promise<TeammateList> {
+/** The folder's teammates; null when it could not be listed, so the next poll lists it again. */
+async function scanTeammates(subagentsDir: string): Promise<TeammateList | null> {
   let entries: string[];
   try {
     entries = (await fs.promises.readdir(subagentsDir)).filter((name) => name.endsWith(META_SUFFIX));
   } catch {
-    return [];
+    return null;
   }
   const out: TeammateList = [];
   for (const entry of entries.slice(0, MAX_TEAMMATES * 4)) {

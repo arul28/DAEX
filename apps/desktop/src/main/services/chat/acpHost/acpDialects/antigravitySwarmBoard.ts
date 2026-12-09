@@ -182,14 +182,7 @@ type RunState = { state: "working" | "waiting"; atMs: number | null };
  * Each member's run state by log and WAL (`antigravityLogSignature`), so a
  * 2 s poll opens a member's log only after agy wrote to it.
  */
-const runStateCache = createFileCache<RunState | null>({
-  limit: 256,
-  signature: async (file) => {
-    const signature = antigravityLogSignature(file);
-    // Neither the log nor its WAL is there: no state to read.
-    return signature === "-|-" ? null : signature;
-  },
-});
+const runStateCache = createFileCache<RunState | null>({ limit: 256, signature: antigravityLogSignature });
 
 function runState(conversationId: string, cliDir: string): Promise<RunState | null> {
   const file = antigravityConversationFile(conversationId, cliDir);

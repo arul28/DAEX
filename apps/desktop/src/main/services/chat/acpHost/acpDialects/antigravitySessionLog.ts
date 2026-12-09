@@ -111,18 +111,15 @@ export function antigravityConversationFile(conversationId: string, cliDir?: str
   return path.join(antigravityConversationsDir(cliDir), `${conversationId}.db`);
 }
 
-/** Size and mtime of a log and its WAL: a cheap "did agy write to it" key. "" for no file. */
-export function antigravityLogSignature(file: string | null): string {
-  if (!file) return "";
-  const part = (target: string) => {
-    try {
-      const stat = fs.statSync(target);
-      return `${stat.size}:${stat.mtimeMs}`;
-    } catch {
-      return "-";
-    }
-  };
-  return `${part(file)}|${part(`${file}-wal`)}`;
+/**
+ * Size and mtime of a log and its WAL: a cheap "did agy write to it" key,
+ * read without blocking (the team board asks every 2 s). Null when neither
+ * file is there.
+ */
+export async function antigravityLogSignature(file: string): Promise<string | null> {
+  const part = (target: string) => fs.promises.stat(target).then((stat) => `${stat.size}:${stat.mtimeMs}`, () => null);
+  const [log, wal] = await Promise.all([part(file), part(`${file}-wal`)]);
+  return log == null && wal == null ? null : `${log ?? "-"}|${wal ?? "-"}`;
 }
 
 // ── protobuf: length-delimited fields only ──────────────────────────────────

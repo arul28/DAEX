@@ -8,7 +8,7 @@ import {
 } from "../../../shared/chatActivityPhase";
 import type { AgentChatEvent, AgentChatEventEnvelope, AgentChatScheduledWorkStatus, AgentChatSpawnKind, AgentChatStopSource, AgentChatWorkflowProgress, CodexWebSearchResult } from "../../../shared/types";
 import type { TeamBoardProvider } from "../../../shared/types/teamBoard";
-import { teamStartProvider } from "./teamBoard/teamBoardModel";
+import { readTeamStart } from "./teamBoard/teamBoardModel";
 import {
   deriveSubagentCardName,
   isAgentChatWorkflowProgress,
@@ -2246,13 +2246,6 @@ function toolResultWebResults(
   };
 }
 
-/** A call that starts or joins a team (`teamStartProvider`), with the team's name when the call gives one. */
-function readTeamStartCall(
-  event: Extract<AgentChatEvent, { type: "tool_call" }>,
-): Omit<TeamStartRenderEvent, "type" | "itemId"> | null {
-  return teamStartProvider(event.tool ?? "", event.args);
-}
-
 /**
  * The script a `Workflow` tool call carries, or null for any other call. The
  * tool name is Claude's; the args hold one `script` string whose `meta` block
@@ -4487,7 +4480,7 @@ export function appendCollapsedChatTranscriptEvent(
       return;
     }
     // The call that starts a team gets the team card once, above its own row.
-    const teamStart = event.type === "tool_call" ? readTeamStartCall(event) : null;
+    const teamStart = event.type === "tool_call" ? readTeamStart(event.tool ?? "", event.args) : null;
     if (teamStart && !(context ? context.teamStartShown : rows.some((row) => row.event.type === "team_start"))) {
       if (context) context.teamStartShown = true;
       rows.push({

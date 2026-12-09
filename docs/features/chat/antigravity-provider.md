@@ -388,7 +388,7 @@ chat's swarm roster is served without the subagent check. The coordinator's
 on desktop, web and iPhone. The call that starts the team (agy's
 `manage_swarm`, Claude's `TeamCreate`, or a Claude `Agent` call with a
 `team_name`) gets one "Open team board" card in the transcript
-(`teamBoardModel.teamStartProvider`); on iPhone, the first such call's tool
+(`teamBoardModel.readTeamStart`); on iPhone, the first such call's tool
 card has the button (`workTeamStartProvider`). Every way in is hidden where no
 board can be read: a chat whose API has no `getTeamBoard` (personal, scout and
 shared-lane chats; `TeamBoardAvailableContext` on desktop) and, on iPhone, a

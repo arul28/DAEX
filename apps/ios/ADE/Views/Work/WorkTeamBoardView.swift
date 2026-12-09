@@ -682,7 +682,7 @@ private struct WorkTeamBoardPlan: View {
 // MARK: - Team start (transcript)
 
 /// The agent that a tool card's call starts a team for, the same rule as the
-/// desktop's `teamBoardModel.teamStartProvider`: agy's `swarm`/`manage_swarm`
+/// desktop's `teamBoardModel.readTeamStart`: agy's `swarm`/`manage_swarm`
 /// (also `…__manage_swarm`), Claude's `TeamCreate`, or a Claude `Agent`/`Task`
 /// call that names a `team_name`.
 func workTeamStartProvider(_ card: WorkToolCardModel) -> String? {
