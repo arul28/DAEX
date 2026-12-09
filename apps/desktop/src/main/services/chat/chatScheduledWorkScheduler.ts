@@ -950,6 +950,15 @@ export function createChatScheduledWorkScheduler(
           inFlight.delete(scheduleId);
           return;
         }
+        // Another routine for this chat may have taken the delivery slot or
+        // started a turn while `loadState()` awaited; re-check before taking it.
+        if (deliveryHeld(schedule.sessionId) || isDeferred(options.shouldDefer?.(cloneSchedule(schedule)))) {
+          setCheckState(schedule, previousCheck);
+          options.releaseFire?.(cloneSchedule(schedule));
+          inFlight.delete(scheduleId);
+          armBusyDeferRetry(schedule);
+          return;
+        }
       }
       // Re-evaluate both quota and the rapid unattended cap right before
       // committing the wake (synchronously after `runCheck` and delivery guards)

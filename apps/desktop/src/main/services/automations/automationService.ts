@@ -4147,6 +4147,9 @@ export function createAutomationService({
           automationId: rule.id,
           automationRunId: runId,
         });
+        if (legacyInstanceId) {
+          agentChatServiceRef.recordCommittedSessionAccount?.(resolvedChat.provider, legacyInstanceId, modelId);
+        }
         updateRun(runId, { chat_session_id: session.id });
         recordRunOrigin(rule.id, { sessionId: session.id });
         noteRunFootprint(trigger, { sessionId: session.id, laneId });
@@ -5121,6 +5124,9 @@ export function createAutomationService({
         automationId: args.rule.id,
         automationRunId: run.id,
       });
+      if (resolvedLaunchInstanceId) {
+        agentChatServiceRef.recordCommittedSessionAccount?.(resolvedChat.provider, resolvedLaunchInstanceId, modelId);
+      }
       sessionId = session.id;
       // The rule never hears this chat again (its turn end, its settle).
       recordRunOrigin(args.rule.id, { sessionId: session.id });

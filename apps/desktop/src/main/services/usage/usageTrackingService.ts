@@ -5809,8 +5809,27 @@ export function createUsageTrackingService({
   }
 
   /** Preview the next account without placing a chat on it. */
-  function peekBalancedInstance(provider: ProviderInstanceProvider): AccountBalanceResult | null {
-    return balancedPick(provider, quotaForPicking(lastSnapshot));
+  function peekBalancedInstance(
+    provider: ProviderInstanceProvider,
+    modelId?: string | null,
+  ): AccountBalanceResult | null {
+    return balancedPick(provider, quotaForPicking(lastSnapshot), firstTurnFiveHourBurnForModel(modelId));
+  }
+
+  /** Records a smart-balance assignment once a preflight-peeked launch is accepted. */
+  function commitBalancedAssignment(
+    provider: ProviderInstanceProvider,
+    instanceId: string,
+    modelId?: string | null,
+  ): void {
+    try {
+      const instances = providerInstanceStore.list(provider);
+      if (instances.length <= 1 || !instances.some((entry) => entry.id === instanceId)) return;
+      recordBalanceAssignment(instanceId, accountBalanceModelWeight(modelId));
+      publishBalanceIndicators();
+    } catch {
+      // ignore balance recording errors
+    }
   }
 
   /**
@@ -7493,6 +7512,7 @@ export function createUsageTrackingService({
       getUsageRollup,
       resolveBalancedInstance,
       peekBalancedInstance,
+      commitBalancedAssignment,
       getAccountBalanceLoad,
       getAutoStartState: autoStartScheduler.getAutoStartState,
       setAccountRollupFetcher,
@@ -7538,6 +7558,7 @@ export function createUsageTrackingService({
     getUsageRollup,
     resolveBalancedInstance,
     peekBalancedInstance,
+    commitBalancedAssignment,
     getAccountBalanceLoad,
     getAutoStartState: autoStartScheduler.getAutoStartState,
     setAccountRollupFetcher,

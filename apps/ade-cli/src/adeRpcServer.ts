@@ -6393,6 +6393,8 @@ async function callerLaneCreator(runtime: AdeRuntime, session: SessionState): Pr
  * Never applies to the person (`person`) or an unbound human terminal (`cli`).
  */
 const agentLaneCreateGuard = createAgentLaneCreateGuard();
+/** Launch ids that already hold an active lane-create reservation until checkout settles. */
+const pendingLaunchLaneAdmissions = new Set<string>();
 
 async function reserveAgentLaneCreate(
   runtime: AdeRuntime,
@@ -8283,6 +8285,7 @@ async function runTool(args: {
     let dispatchArgsList = argsList;
     let dispatchScalarArg: unknown = toolArgs.arg;
     let laneCreateAdmission: AgentLaneCreateReservation | null = null;
+    let claimedPendingLaunchId: string | null = null;
     if (
       (domain === "lane" && (action === "create" || action === "importBranch"))
       || (domain === "chat" && (action === "startLaunch" || action === "retryLaunch"))
@@ -8292,7 +8295,7 @@ async function runTool(args: {
       const launchIdArg = domain === "chat" && isRecord(firstArg) && typeof firstArg.launchId === "string"
         ? firstArg.launchId.trim()
         : "";
-      let existingLaunch: { laneCreated?: boolean } | null = null;
+      let existingLaunch: { laneCreated?: boolean; phase?: string } | null = null;
       if (launchIdArg && runtime.chatLaunchService?.get) {
         try {
           existingLaunch = runtime.chatLaunchService.get({ launchId: launchIdArg });
@@ -8300,14 +8303,36 @@ async function runTool(args: {
           existingLaunch = null;
         }
       }
-      // Re-using an existing startLaunch id creates no new lane; retrying a
-      // failed launch that never created its lane DOES create one and must
-      // re-acquire admission capacity first.
+      // Re-using an existing startLaunch id creates no new lane; retrying only
+      // creates a lane when the launch is currently `failed` before lane creation
+      // and no overlapping admission is already tracking that same launch id.
       const needsLaneAdmission = domain !== "chat"
-        || (action === "startLaunch" && !existingLaunch)
-        || (action === "retryLaunch" && Boolean(existingLaunch) && existingLaunch?.laneCreated !== true);
+        || (action === "startLaunch" && !existingLaunch && (!launchIdArg || !pendingLaunchLaneAdmissions.has(launchIdArg)))
+        || (
+          action === "retryLaunch"
+          && existingLaunch?.phase === "failed"
+          && existingLaunch.laneCreated !== true
+          && Boolean(launchIdArg)
+          && !pendingLaunchLaneAdmissions.has(launchIdArg)
+        );
       if (needsLaneAdmission) {
-        laneCreateAdmission = await reserveAgentLaneCreate(runtime, creator);
+        if (domain === "chat" && launchIdArg) {
+          pendingLaunchLaneAdmissions.add(launchIdArg);
+          claimedPendingLaunchId = launchIdArg;
+        }
+        try {
+          laneCreateAdmission = await reserveAgentLaneCreate(runtime, creator);
+          if (!laneCreateAdmission && claimedPendingLaunchId) {
+            pendingLaunchLaneAdmissions.delete(claimedPendingLaunchId);
+            claimedPendingLaunchId = null;
+          }
+        } catch (error) {
+          if (claimedPendingLaunchId) {
+            pendingLaunchLaneAdmissions.delete(claimedPendingLaunchId);
+            claimedPendingLaunchId = null;
+          }
+          throw error;
+        }
       }
       if (domain !== "chat" || action === "startLaunch") {
         if (dispatchArgsList) {
@@ -8367,6 +8392,10 @@ async function runTool(args: {
       if (prepareBeforeCall) await prepareBeforeCall();
     } catch (error) {
       laneCreateAdmission?.release();
+      if (claimedPendingLaunchId) {
+        pendingLaunchLaneAdmissions.delete(claimedPendingLaunchId);
+        claimedPendingLaunchId = null;
+      }
       settleToolUse?.(false);
       throw error;
     }
@@ -8394,10 +8423,16 @@ async function runTool(args: {
         && runtime.chatLaunchService?.whenLaneSettled
       ) {
         // Hold the project-wide lane slot until the background launch pipeline
-        // either creates its lane (commit) or ends/cancels without one (release).
+        // either creates its lane (commit) or fails/ends without one (release).
         const pendingAdmission = laneCreateAdmission;
+        const settledLaunchId = result.launchId;
         laneCreateAdmission = null;
-        void runtime.chatLaunchService.whenLaneSettled(result.launchId).then(
+        pendingLaunchLaneAdmissions.add(settledLaunchId);
+        if (claimedPendingLaunchId && claimedPendingLaunchId !== settledLaunchId) {
+          pendingLaunchLaneAdmissions.delete(claimedPendingLaunchId);
+        }
+        claimedPendingLaunchId = null;
+        void runtime.chatLaunchService.whenLaneSettled(settledLaunchId).then(
           (laneCreated) => {
             if (laneCreated) pendingAdmission.commit();
             else pendingAdmission.release();
@@ -8405,7 +8440,9 @@ async function runTool(args: {
           () => {
             pendingAdmission.release();
           },
-        );
+        ).finally(() => {
+          pendingLaunchLaneAdmissions.delete(settledLaunchId);
+        });
       } else {
         laneCreateAdmission?.commit();
       }
@@ -8417,6 +8454,10 @@ async function runTool(args: {
       throw error;
     } finally {
       laneCreateAdmission?.release();
+      if (claimedPendingLaunchId) {
+        pendingLaunchLaneAdmissions.delete(claimedPendingLaunchId);
+        claimedPendingLaunchId = null;
+      }
       afterScopedCall?.();
       // A lease taken or let go, or the cloud iPhone's holder moved: the rows
       // whose marks that changes are pushed (`sessionToolUseRecord.ts`).
@@ -8824,6 +8865,9 @@ async function runTool(args: {
         // Names the session from the person's prompt, wherever the launch put it.
         ...(isCliProvider(provider) && typeof initialInput === "string" && initialInput.trim() ? { firstPrompt: initialInput } : {}),
       });
+      if (preflightNativeInstanceId) {
+        runtime.agentChatService?.recordCommittedSessionAccount?.(provider, preflightNativeInstanceId, model ?? null);
+      }
       cliSpawnReservation?.commit();
     } finally {
       cliSpawnReservation?.release();

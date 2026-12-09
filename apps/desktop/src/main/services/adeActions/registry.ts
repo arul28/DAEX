@@ -1280,6 +1280,9 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
           ),
           pickAccount: (provider, modelId) => agentChatService.pickNewCliSessionAccount(provider, modelId),
         });
+        if (!args.instanceId?.trim() && quotaTarget?.pinNativeInstanceId) {
+          agentChatService.recordCommittedSessionAccount(args.provider, quotaTarget.pinNativeInstanceId, args.model ?? null);
+        }
         reservation?.commit();
         return result;
       } finally {
