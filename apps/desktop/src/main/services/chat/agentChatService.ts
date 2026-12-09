@@ -650,7 +650,6 @@ import { liveContextUsageEvent } from "./liveContextUsageEvent";
 import { isServedRouteMismatch } from "./servedModelMismatch";
 import { createPiWorkerExitTracker } from "./piWorkerExits";
 import {
-  previewHarnessLaunchPlan,
   resolveLaunchBrain,
   type HarnessPresetLaunchPlan,
 } from "./harnessPresetLaunch";
@@ -15300,6 +15299,37 @@ export function createAgentChatService(args: {
     }
   };
 
+  /**
+   * Whether a stored-key launch (direct `credentialId` or `key` preset) has a
+   * readable secret and supported harness without writing config files.
+   * `proxy-not-ready` only means `prepareHarnessLaunch` has not started the
+   * translation proxy yet (the key and secret already passed validation), so
+   * independently-billed key workers are not blocked by native weekly quota
+   * while the proxy is stopped; if preparation later drops the preset,
+   * `assertResolvedCliLaunchQuota` enforces native quota before PTY creation.
+   */
+  const isKeyLaunchPlanUsable = (args: {
+    provider: string;
+    presetId?: string | null;
+    credentialId?: string | null;
+    mode: "chat" | "cli";
+  }): boolean => {
+    if (args.mode === "cli" && cliPresetGateReason(args.provider)) return false;
+    try {
+      const dry = resolveLaunchBrain(
+        {
+          provider: args.provider,
+          ...(args.presetId ? { presetId: args.presetId } : {}),
+          ...(args.credentialId ? { credentialId: args.credentialId } : {}),
+        },
+        { writeConfig: false },
+      );
+      return dry?.status === "ready" || (dry?.status === "unsupported" && dry.reasonCode === "proxy-not-ready");
+    } catch {
+      return false;
+    }
+  };
+
   /** Whether a caller-supplied API credential id resolves to a usable launch plan (readable secret + supported harness) without writing config files. */
   const hasUsableApiCredential = (
     provider: string,
@@ -15308,11 +15338,7 @@ export function createAgentChatService(args: {
   ): boolean => {
     const trimmed = credentialId.trim();
     if (!trimmed) return false;
-    try {
-      return previewHarnessLaunchPlan({ provider, credentialId: trimmed, mode }).status === "ready";
-    } catch {
-      return false;
-    }
+    return isKeyLaunchPlanUsable({ provider, credentialId: trimmed, mode });
   };
 
   /**
@@ -15416,13 +15442,7 @@ export function createAgentChatService(args: {
             };
           }
           if (target.source.kind === "key") {
-            let keyPlanReady = false;
-            try {
-              keyPlanReady = previewHarnessLaunchPlan({ provider: args.provider, presetId, mode }).status === "ready";
-            } catch {
-              keyPlanReady = false;
-            }
-            if (keyPlanReady) {
+            if (isKeyLaunchPlanUsable({ provider: args.provider, presetId, mode })) {
               return {
                 checkQuota: false,
                 provider: args.provider,
