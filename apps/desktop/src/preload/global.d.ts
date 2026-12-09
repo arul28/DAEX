@@ -673,6 +673,8 @@ import type {
   CtoSkillFile,
   CtoUndoLearnedArgs,
   CtoUndoLearnedResult,
+  CtoTidyMemoryArgs,
+  CtoTidyMemoryResult,
   CtoArchiveQuery,
   CtoArchivePage,
   CtoRecallArchivedArgs,
@@ -1333,6 +1335,14 @@ import type {
   WorkToolsObservationPreview,
 } from "../shared/types/workTools";
 import type { WorkToolShowAck, WorkToolShowRequest } from "../shared/types/workToolShow";
+import type {
+  ToolHold,
+  ToolHoldChangedEvent,
+  ToolHoldEnded,
+  ToolHoldHandBackArgs,
+  ToolHoldListResult,
+  ToolHoldTakeOverArgs,
+} from "../shared/types/toolHolds";
 import type {
   DiagnosticReportRequestPayload,
   DiagnosticsAutoSentPayload,
@@ -6188,6 +6198,17 @@ declare global {
           ack: WorkToolShowAck,
           pin: OpenProjectBinding,
         ) => Promise<{ ok: boolean }>;
+        /** The holds on a chat's tools, on the brain that runs it (`shared/types/toolHolds.ts`). */
+        listHolds: (args: { chatSessionId: string; laneId?: string | null }, pin?: OpenProjectBinding | null) => Promise<ToolHoldListResult>;
+        /** The person takes a chat's tool: the brain refuses the agent's actions on it until the hand back. Null with no brain. */
+        takeOver: (args: ToolHoldTakeOverArgs, pin?: OpenProjectBinding | null) => Promise<{ hold: ToolHold } | null>;
+        /** The person hands it back, with an optional one-line note for the agent. */
+        handBack: (args: ToolHoldHandBackArgs, pin?: OpenProjectBinding | null) => Promise<{ ended: ToolHoldEnded | null } | null>;
+        /** Holds starting, taken and ending on that brain. */
+        onHoldChanged: (
+          cb: (event: ToolHoldChangedEvent) => void,
+          pin?: OpenProjectBinding | null,
+        ) => () => void;
       };
       tests: {
         listSuites: (pin: OpenProjectBinding) => Promise<TestSuiteDefinition[]>;
@@ -6251,6 +6272,8 @@ declare global {
         deleteSkill: (args: CtoDeleteSkillArgs, pin: OpenProjectBinding) => Promise<CtoMemorySnapshot>;
         /** Undo one change of a CTO "Learned" row; the row redraws with it marked undone. */
         undoLearned: (args: CtoUndoLearnedArgs, pin: OpenProjectBinding) => Promise<CtoUndoLearnedResult>;
+        /** Tidy the scout's injected memory (only smaller; no model unless `consolidate`); its row lands in the chat. */
+        tidyMemory: (args: CtoTidyMemoryArgs, pin: OpenProjectBinding) => Promise<CtoTidyMemoryResult>;
         /** The archive on the CTO's home machine: notes that left the notes, facts, discoveries, story versions. */
         searchMemoryArchive: (args: CtoArchiveQuery, pin: OpenProjectBinding) => Promise<CtoArchivePage>;
         /** Pins an archived entry as a note again; answers the new snapshot. */

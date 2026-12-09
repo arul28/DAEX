@@ -378,6 +378,9 @@ export const CLOUD_FREE_MODELS_CHAT_HEADER = "X-ADE-Chat-Id";
 /** `/cloud/chats/:machine/:chat/messages[/:msg]`: the person's queue for an existing cloud chat. */
 export const cloudChatMessagesPath = (machineKey: string, chatId: string, messageId?: string): string =>
   `${CLOUD_PATHS.chats}/${encodeURIComponent(machineKey)}/${encodeURIComponent(chatId)}/messages${messageId ? `/${encodeURIComponent(messageId)}` : ""}`;
+/** `/cloud/chats/:machine/:chat/messages/wake`: hands an undelivered remote child wake to the chat's cloud queue. */
+export const cloudChatWakeMessagePath = (machineKey: string, chatId: string): string =>
+  `${cloudChatMessagesPath(machineKey, chatId)}/wake`;
 /** `/cloud/chats/:machine/:chat/move`: from the new computer after a fork restore. */
 export const cloudChatMovePath = (machineKey: string, chatId: string): string =>
   `${CLOUD_PATHS.chats}/${encodeURIComponent(machineKey)}/${encodeURIComponent(chatId)}/move`;
@@ -848,12 +851,70 @@ export type CloudComputerActivityReport = {
    * an older brain leave it out; one with no session keeps nothing.
    */
   drive?: CloudMacDriveReport & { session: string };
+  /**
+   * Lightweight CPU and memory snapshot reported by the computer's brain
+   * (piggybacked on the keep-awake check). Primary live source on DAEX Cloud
+   * Macs (which have no provider metrics API) and fallback on Linux. An older
+   * brain leaves it out.
+   */
+  resources?: CloudComputerResourcesReport;
 };
 
 export type CloudMacDriveReport = { usedBytes: number; totalBytes: number };
 
+/** Lightweight CPU and memory snapshot sent by the computer's brain. */
+export type CloudComputerResourcesReport = {
+  /** Whole-machine or container CPU usage 0..100%. */
+  cpuPercent: number;
+  /** Memory currently used, in bytes. */
+  memoryUsedBytes: number;
+  /** Total memory visible to the computer, in bytes. */
+  memoryTotalBytes: number;
+  /** Timestamp (ms) when the snapshot was taken. */
+  at: number;
+};
+
+/** One time-series point for a live sparkline (timestamp ms + numeric value). */
+export type CloudMetricSample = { at: number; value: number };
+
 /** How hard a computer pushes one of its limits, as the provider reads it. */
 export type CloudResourcePressure = "healthy" | "pressure" | "critical";
+
+/** Provider resource verdicts across CPU, memory, disk, and overall. */
+export type CloudComputerVerdicts = {
+  cpu: CloudResourcePressure | null;
+  memory: CloudResourcePressure | null;
+  disk: CloudResourcePressure | null;
+  overall: CloudResourcePressure | null;
+};
+
+/** Live CPU utilization with optional downsampled 1-hour history (max 24 points). */
+export type CloudComputerCpuStatus = {
+  percent: number;
+  cores: number | null;
+  at: number;
+  history?: CloudMetricSample[];
+};
+
+/** Live memory utilization in bytes with optional downsampled 1-hour history (max 24 points). */
+export type CloudComputerMemoryStatus = {
+  usedBytes: number;
+  limitBytes: number | null;
+  at: number;
+  history?: CloudMetricSample[];
+};
+
+/**
+ * Server-computed estimated cost of the current awake run so far (milli-credits),
+ * accounting for free-wake windows and mid-run rate changes. Clients may tick
+ * forward from `computedAt` at `rateMilliPerHour` while the status card is open.
+ */
+export type CloudComputerRunCost = {
+  accruedMilli: number;
+  rateMilliPerHour: number;
+  computedAt: number;
+  estimated: boolean;
+};
 
 /**
  * One lane computer's live facts for its status menu (`GET .../status`),
@@ -885,6 +946,14 @@ export type CloudComputerStatus = {
    * drive's size), null when it isn't running or this run sent none yet.
    */
   disk: { usedBytes: number; limitBytes: number | null; at: number } | null;
+  /** Provider resource verdicts across CPU, memory, disk, and overall. Absent on older servers. */
+  verdicts?: CloudComputerVerdicts | null;
+  /** Live CPU utilization + downsampled 1h sparkline while running. Absent on older servers. */
+  cpu?: CloudComputerCpuStatus | null;
+  /** Live RAM utilization + downsampled 1h sparkline while running. Absent on older servers. */
+  memoryUsage?: CloudComputerMemoryStatus | null;
+  /** Server-computed cost accrued during this awake run so far. Absent on older servers. */
+  runCost?: CloudComputerRunCost | null;
   readAt: number;
 };
 
@@ -2541,6 +2610,24 @@ export type CloudBotAskEnvelope = {
 /** Bot asks one account may queue in a day, every bot together. */
 export const CLOUD_BOT_QUEUE_ASKS_PER_ACCOUNT_DAY = 2_000;
 
+/**
+ * A remote child/scout completion wake handed off to the account's queue
+ * before the child's cloud computer rests (`POST /cloud/chats/:m/:c/messages/wake`).
+ * Kept sealed with the user's key and verified on the receiving computer via
+ * `acceptRemoteWake` (constant-time `wakeToken` check).
+ */
+export type CloudRemoteWakeEnvelope = {
+  parentChatSessionId: string;
+  wakeToken: string;
+  wake: Record<string, unknown>;
+};
+
+/** `POST /cloud/chats/:m/:c/messages/wake`. */
+export type CloudChatWakeMessageRequest = {
+  messageId: string;
+  remoteWake: CloudRemoteWakeEnvelope;
+};
+
 export type CloudChatQueuedMessage = {
   messageId: string;
   machineKey: string;
@@ -2583,9 +2670,10 @@ export type CloudComputerQueuedMessage = CloudChatQueuedMessage & {
   targetKind?: "chat" | "cli";
   /** The chat settings picked with the message, applied before it is sent. Older servers leave it out. */
   settings?: CloudChatMessageSettings | null;
-  /** `bot`: a bot ask (`botAsk` names who asked and where the answer goes). Left out: a person's message, or an older server. */
-  origin?: "bot";
+  /** `bot`: a bot ask (`botAsk` names who asked and where the answer goes). `wake`: a remote child completion wake (`remoteWake`). Left out: a person's message, or an older server. */
+  origin?: "bot" | "wake";
   botAsk?: CloudBotAskEnvelope | null;
+  remoteWake?: CloudRemoteWakeEnvelope | null;
 };
 
 /** `PUT /cloud/instances/:id/messages/:msg`, from the computer that claimed it. */
@@ -2635,7 +2723,7 @@ export const CLOUD_COMPUTER_COMMANDS = {
  * image. The computer also names them on each queue read
  * (`CLOUD_COMPUTER_FEATURES_HEADER`), which is what decides that read.
  */
-export const CLOUD_COMPUTER_FEATURES = ["chat_queue", "chat_controls"] as const;
+export const CLOUD_COMPUTER_FEATURES = ["chat_queue", "chat_controls", "remote_wake"] as const;
 export type CloudComputerFeature = typeof CLOUD_COMPUTER_FEATURES[number];
 /** The header a computer names its features in on its queue reads (`GET /cloud/instances/:id/messages`): a comma list. */
 export const CLOUD_COMPUTER_FEATURES_HEADER = "x-ade-computer-features";
@@ -4931,6 +5019,14 @@ export type CloudPhoneSummary = {
   stopNotice: string | null;
   /** Who runs it. Absent from a server before Revyl: NoMac. */
   provider?: CloudPhoneProvider;
+  /**
+   * When a person last opened its controls (ms), from any computer or the
+   * phone app; null while only agents used it. An agent's brain never stops
+   * a phone a person opened after the agent's turn. Absent from an older server.
+   */
+  personAt?: number | null;
+  /** Its idle stop in seconds (NoMac 120, Revyl 300). Absent from an older server: NoMac's. */
+  idleSeconds?: number;
 };
 
 /** `GET /cloud/phone`. */

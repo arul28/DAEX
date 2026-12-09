@@ -88,7 +88,7 @@ import { forgetRevylAccount } from "./phoneRevyl";
 import { isRevylBuildAction, routeRevylBuild, type RevylBuildEnd } from "./phoneRevylBuild";
 import { PHONE_PROVIDERS, abilitiesByRequest, abilityWords, buildGaps, clientDrives, heldToUnsureStart, nextAbilities, pickedProviderOf, recordBuildGap, revylLimitEndsAt, revylLimitMicros, revylMinutesLeft, revylSpentMicros, routeForBuilds, routeForNeeds, routeOf, startOnRoute, type PhoneRoute } from "./phoneRoute";
 import { phoneViewerPage } from "./phoneViewerPage";
-import { CLOUD_PHONE_MAX_MINUTES } from "../../../desktop/src/shared/cloudPhone";
+import { CLOUD_PHONE_MAX_MINUTES, CLOUD_PHONE_PROVIDER_IDLE_SECONDS } from "../../../desktop/src/shared/cloudPhone";
 import { warnHours } from "./hoursWarnings";
 import { fail, json, readJson } from "./http";
 import {
@@ -137,6 +137,8 @@ export type PhoneRow = {
   updated_at: number;
   /** Who runs it (migration 0057): `nomac` for every phone before then. Text in D1: read it through `whereOfRow`. */
   provider: string;
+  /** When a person last opened its controls (ms, migration 0110), or null while only agents used it. */
+  person_at?: number | null;
   /** Revyl's workflow run for the phone, which its device calls name; null for NoMac. */
   provider_ref: string | null;
   /** 1: it counts in credits (`credits.ts`, migration 0059) and goes into `used_milli`. 0: a phone from before credits, history only (it charges and counts nothing). */
@@ -552,11 +554,14 @@ export async function phoneAccountState(env: CloudEnv, account: AccountRow, now:
 
 /* ---- The phone as ADE shows it ---- */
 
-function summaryOfSession(session: PhoneSession, stopNotice: unknown): CloudPhoneSummary {
+function summaryOfSession(session: PhoneSession, stopNotice: unknown, personAt: number | null = null): CloudPhoneSummary {
   const live = LIVE_STATES.has(session.state);
   const notice = stopNotice as { message?: unknown } | null | undefined;
+  const provider = session.provider ?? "nomac";
   return {
-    provider: session.provider ?? "nomac",
+    provider,
+    personAt,
+    idleSeconds: CLOUD_PHONE_PROVIDER_IDLE_SECONDS[provider] ?? CLOUD_PHONE_PROVIDER_IDLE_SECONDS.nomac,
     id: session.id,
     state: session.state === "ready" ? "ready" : live ? "starting" : "ended",
     device: session.device ?? "iphone",
@@ -572,7 +577,7 @@ type PhoneContext = {
   label: string;
   usage: PhoneUsage;
   /** The account's live phone as its provider answers it now, or null. */
-  live: { session: PhoneSession; stopNotice: unknown; createdAt: number; where: PhoneWhere } | null;
+  live: { session: PhoneSession; stopNotice: unknown; createdAt: number; where: PhoneWhere; personAt: number | null } | null;
   /** The account's newest phone, live or not: a new start's idempotency key names it. */
   lastPhoneId: string | null;
   /** The live row's phone when NoMac couldn't be read now: a stop still reaches it. */
@@ -627,7 +632,7 @@ async function phoneContext(
       // A stop saved `ended` while this read was in flight: the row's state wins over the older answer.
       const saved = rows.find((row) => row.phone_id === liveRow.phone_id)
         ?? await env.DB.prepare("select state from cloud_phones where phone_id = ?").bind(liveRow.phone_id).first<Pick<PhoneRow, "state">>();
-      if (LIVE_STATES.has(read.session.state) && saved?.state === "live") live = { ...read, createdAt: liveRow.created_at, where: { ...where, ref: read.session.ref ?? where.ref } };
+      if (LIVE_STATES.has(read.session.state) && saved?.state === "live") live = { ...read, createdAt: liveRow.created_at, where: { ...where, ref: read.session.ref ?? where.ref }, personAt: liveRow.person_at ?? null };
     }
   }
   const newestId = rows[0]?.phone_id ?? (newestRes?.results?.[0] as { phone_id: string } | undefined)?.phone_id ?? null;
@@ -805,7 +810,7 @@ export async function routePhone(request: Request, path: string, env: CloudEnv, 
     return json({
       access,
       minutes: minutesOf(context.usage),
-      phone: context.live ? summaryOfSession(context.live.session, context.live.stopNotice) : null,
+      phone: context.live ? summaryOfSession(context.live.session, context.live.stopNotice, context.live.personAt) : null,
       recent: recentPhonesOf(context.rows, now, choice !== null),
       abilities: context.live ? [...CLOUD_PHONE_PROVIDER_ABILITIES[context.live.where.provider]] : nextAbilities(env, picked),
       ...(context.live ? {} : abilitiesByRequest(env, picked, routesAsFree(context.account))),
@@ -868,7 +873,14 @@ export async function routePhone(request: Request, path: string, env: CloudEnv, 
     origin: new URL(request.url).origin,
     now,
   });
-  return view instanceof Response ? view : json(view satisfies CloudPhoneView);
+  if (view instanceof Response) return view;
+  // A person at its controls, through whichever computer: every brain's after-turn stop leaves this phone alone.
+  if (body?.control !== false) {
+    await env.DB.prepare("update cloud_phones set person_at = ? where user_id = ? and phone_id = ?")
+      .bind(now, userId, live.session.id).run()
+      .catch((error: unknown) => logCloud("cloud.phone_person_mark_failed", { userId, error: error instanceof Error ? error.message : String(error) }));
+  }
+  return json(view satisfies CloudPhoneView);
 }
 
 /** A refusal's `error.code` (logs, PostHog). */

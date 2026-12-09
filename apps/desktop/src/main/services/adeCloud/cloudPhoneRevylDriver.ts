@@ -39,8 +39,8 @@ const command = (): Command => ({ first: true });
 const SLOW_CALL_MS = 150_000;
 /** While a build runs with a phone up, the phone is touched this often so its idle stop doesn't come first. */
 const BUILD_KEEP_AWAKE_MS = 60_000;
-/** A build is followed this long, read this often. */
-const BUILD_WAIT_MS = 15 * 60_000;
+/** A build is followed this long (a cold Release build of a large app runs past 15 minutes, seen 2026-12-08; as NoMac's `JOB_WAIT_MS`), read this often. */
+const BUILD_WAIT_MS = 35 * 60_000;
 const BUILD_POLL_MS = 2_000;
 /**
  * A build's log is read in pages this big (Revyl's largest), back from its
@@ -576,7 +576,7 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
         told = true;
         nearlyDone?.();
       }
-      if (Date.now() - started > BUILD_WAIT_MS) throw new CloudPhoneError(`${doing} is still running after 15 minutes.`, "tool_timeout");
+      if (Date.now() - started > BUILD_WAIT_MS) throw new CloudPhoneError(`${doing} is still running after ${Math.round(BUILD_WAIT_MS / 60_000)} minutes.`, "tool_timeout");
       await sleep(BUILD_POLL_MS);
     }
   }
@@ -800,6 +800,10 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
 
     async control(phone, input) {
       const { action, value, app } = input;
+      // Saved states are NoMac's: this phone keeps nothing for the next one.
+      if (action === "save_state" || action === "restore_state" || action === "list_states" || action === "delete_state") {
+        return textAnswer(`Saved states are on the other kind of ${BRAND.CLOUD_NAME} iPhone; this one can't keep its apps for the next phone. Install and sign in again instead.`, true);
+      }
       const needApp = (): string | null => app ?? null;
       const done = (failure: string | null, words: string): CloudPhoneToolAnswer => textAnswer(failure ? `${words} failed: ${failure}.` : `${words}.`, failure != null);
       switch (action) {

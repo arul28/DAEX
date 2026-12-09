@@ -5,6 +5,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CloudPhoneCallRequest, CloudPhoneStart, CloudPhoneState } from "../../../../../account-directory/src/cloud/contract";
 import type { CloudProvider } from "./cloudProvider";
 import { createCloudPhoneService } from "./cloudPhoneService";
+import type { CloudPhoneHeld } from "./cloudPhoneDriver";
+import { createNomacDriver } from "./cloudPhoneNomacDriver";
 
 const JOB = "33333333-3333-4333-8333-333333333333";
 
@@ -430,5 +432,227 @@ describe("ADE Cloud iPhone: the phone keeps its cloud computer awake", () => {
     expect(launched.text).toContain("Launched app");
     expect(controlCalls).toBe(2);
     expect(jobCalls).toBe(2);
+  });
+
+  it("never starts a phone again behind a stop that cut a command short, and answers phone_stopped", async () => {
+    let starts = 0;
+    let live = false;
+    const phone: CloudPhoneStart["phone"] = { id: "phone-1", state: "ready", device: "iphone", readyAt: Date.now(), queueUntil: null, endReason: null, stopNotice: null, provider: "revyl" };
+    let service!: ReturnType<typeof createCloudPhoneService>;
+    const client = {
+      account: "account-1",
+      async phoneState(): Promise<CloudPhoneState> {
+        return { access: "on", minutes: { included: 100, used: 0, left: 100 }, phone: live ? phone : null, toolchains: [] };
+      },
+      async phoneStart(): Promise<CloudPhoneStart> {
+        starts += 1;
+        live = true;
+        return { phone: { ...phone, id: `phone-${starts}` }, reused: false, token: { token: "", expiresAt: Date.now() + 3_600_000 }, minutes: { included: 100, used: 0, left: 100 }, apiBase: "", provider: "revyl" };
+      },
+      async phoneStop() {
+        live = false;
+        return { stopped: true };
+      },
+      async phoneCall(): Promise<{ status: number; type: string; body: Buffer }> {
+        // The person presses Stop while the command runs; the phone's call then fails as gone.
+        await service.stop({});
+        return { status: 409, type: "application/json", body: Buffer.from(JSON.stringify({ code: "phone_not_running" })) };
+      },
+    } as unknown as CloudProvider;
+    service = createCloudPhoneService({
+      provider: async () => client,
+      whyNoProvider: async () => null,
+      fetch: (async () => new Response(null, { status: 204 })) as unknown as typeof fetch,
+    });
+    await service.start({});
+    const gate = vi.fn(async () => null);
+    await expect(service.withStartApproval(gate, () => service.look({}))).rejects.toMatchObject({ code: "phone_stopped" });
+    expect(gate).not.toHaveBeenCalled();
+    expect(starts).toBe(1);
+  });
+});
+
+describe("ADE Cloud iPhone: an agent's phone stops after its turn", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** A phone the chat `chat-1` started, with the provider's stop and view counted. */
+  async function agentPhone(options: { personAt?: number } = {}) {
+    let live = false;
+    const stops: number[] = [];
+    const phone: CloudPhoneStart["phone"] = { id: "phone-1", state: "ready", device: "iphone", readyAt: Date.now(), queueUntil: null, endReason: null, stopNotice: null, provider: "revyl" };
+    // What the account's phone says once a person opened it through another computer.
+    const statePhone = options.personAt === undefined ? phone : { ...phone, personAt: options.personAt };
+    const client = {
+      account: "account-1",
+      async phoneState(): Promise<CloudPhoneState> {
+        return { access: "on", minutes: { included: 100, used: 0, left: 100 }, phone: live ? statePhone : null, toolchains: [] };
+      },
+      async phoneStart(): Promise<CloudPhoneStart> {
+        live = true;
+        return { phone, reused: false, token: { token: "", expiresAt: Date.now() + 3_600_000 }, minutes: { included: 100, used: 0, left: 100 }, apiBase: "", provider: "revyl" };
+      },
+      async phoneStop(input?: { phoneId?: string }) {
+        if (input?.phoneId && input.phoneId !== phone.id) return { stopped: false };
+        stops.push(Date.now());
+        live = false;
+        return { stopped: true };
+      },
+      async phoneView() {
+        return { url: "https://example.invalid/view", expiresAt: Date.now() + 3_600_000 };
+      },
+    } as unknown as CloudProvider;
+    const service = createCloudPhoneService({
+      provider: async () => client,
+      whyNoProvider: async () => null,
+      fetch: (async () => new Response(null, { status: 204 })) as unknown as typeof fetch,
+    });
+    await service.start({ approval: { by: "agent", chatSessionId: "chat-1" } } as unknown as Parameters<typeof service.start>[0]);
+    return { service, stops };
+  }
+
+  it("stops it shortly after the turn ends when nobody opened its controls", async () => {
+    const { service, stops } = await agentPhone();
+    vi.useFakeTimers();
+    service.agentTurnEnded("chat-1");
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(stops).toHaveLength(1);
+  });
+
+  it("keeps it for a turn that starts within the grace, for another chat's turn, and for a person at its controls", async () => {
+    const chained = await agentPhone();
+    vi.useFakeTimers();
+    chained.service.agentTurnEnded("chat-1");
+    await vi.advanceTimersByTimeAsync(10_000);
+    chained.service.agentTurnStarted("chat-1");
+    chained.service.agentTurnEnded("chat-2");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(chained.stops).toHaveLength(0);
+    vi.useRealTimers();
+
+    const watched = await agentPhone();
+    await watched.service.view({ control: true });
+    vi.useFakeTimers();
+    watched.service.agentTurnEnded("chat-1");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(watched.stops).toHaveLength(0);
+    vi.useRealTimers();
+
+    // A person opened it through another computer: this brain never saw the
+    // view, but the account's phone names a person, so it stays up.
+    const elsewhere = await agentPhone({ personAt: Date.now() });
+    vi.useFakeTimers();
+    elsewhere.service.agentTurnEnded("chat-1");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(elsewhere.stops).toHaveLength(0);
+    // And once known, a later turn's end does not even ask again.
+    elsewhere.service.agentTurnEnded("chat-1");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(elsewhere.stops).toHaveLength(0);
+  });
+});
+
+/**
+ * Two chats share the account's phone, so two builds can reach it at the same
+ * moment. A build left running untracked held the phone and the account's
+ * build folder, and nothing could cancel it. At most one build runs per phone,
+ * and every running build stays cancellable by a newer build or a stop.
+ * NoMac is faked at its network boundary; each call answers when the test says.
+ */
+describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
+  const dirs: string[] = [];
+  afterEach(() => {
+    for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("a second build waits for the first's job, cancels it, and only then runs; a stop cancels the second", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-nomac-driver-test-"));
+    dirs.push(dir);
+    const file = path.join(dir, "project.tar.gz");
+    fs.writeFileSync(file, "packed");
+
+    const events: string[] = [];
+    // A build request that went out while an earlier build's job still ran.
+    let overlaps = 0;
+    const runAnswers: Array<(job: string) => void> = [];
+    const cancelledJobs = new Set<string>();
+    const statusWaiters = new Map<string, () => void>();
+    const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+    const toolText = (text: string) => json({ result: { content: [{ type: "text", text }] } });
+
+    const fetcher = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (init?.method === "PUT") return new Response(null, { status: 200 });
+      const route = url.split("/sessions/phone-1")[1] ?? "";
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+      if (route === "/sync/upload") return json({ upload_url: "https://upload.example/put" });
+      if (route === "/sync/fetch") return json({ state: "done", root: "/work/demo" });
+      if (route === "/tools/app_run") {
+        if (runAnswers.length > cancelledJobs.size) overlaps += 1;
+        events.push("app_run");
+        const job = await new Promise<string>((resolve) => runAnswers.push(resolve));
+        return toolText(`Building.\nNext: job_status {job_id: "${job}"}`);
+      }
+      if (route === "/tools/job_status") {
+        const job = String(body.job_id);
+        // A running job's status waits (NoMac holds it up to 40 s) until the job is cancelled.
+        if (!cancelledJobs.has(job)) await new Promise<void>((resolve) => statusWaiters.set(job, resolve));
+        return toolText(`Job ${job} cancelled.`);
+      }
+      if (route === "/tools/job_cancel") {
+        const job = String(body.job_id);
+        events.push(`cancel ${job}`);
+        cancelledJobs.add(job);
+        statusWaiters.get(job)?.();
+        return toolText("Cancelled.");
+      }
+      throw new Error(`unexpected call ${init?.method ?? "GET"} ${route}`);
+    }) as typeof fetch;
+
+    const driver = createNomacDriver({ fetcher, touched: () => undefined, client: async () => { throw new Error("unused"); } });
+    const phone: CloudPhoneHeld = {
+      phoneId: "phone-1",
+      provider: "nomac",
+      token: "token",
+      apiBase: "https://nomac.example/api/v1/simulator",
+      renewBy: Date.now() + 3_600_000,
+      device: "iphone",
+      minutes: { included: 100, used: 0, left: 100 },
+      checkedAt: Date.now(),
+      account: "account-1",
+      points: null,
+    };
+    const input = { project: { file, size: 6, sha256: "a".repeat(64) }, name: "demo" };
+    const until = async (done: () => boolean) => {
+      for (let turn = 0; turn < 1_000 && !done(); turn += 1) await new Promise((resolve) => setImmediate(resolve));
+      expect(done()).toBe(true);
+    };
+
+    const settle = async () => {
+      for (let turn = 0; turn < 200; turn += 1) await new Promise((resolve) => setImmediate(resolve));
+    };
+
+    // The first build's request is out (no job id yet) when a second build starts: the second waits.
+    const first = driver.run(phone, input);
+    const firstSettled = first.then(() => "answered", (error: { code?: string }) => error.code ?? "failed");
+    await until(() => runAnswers.length === 1);
+    const second = driver.run(phone, input);
+    await settle();
+    expect(events).toEqual(["app_run"]);
+
+    // The first names its job: the second cancels it before its own request goes out.
+    runAnswers[0]!("job-1");
+    await until(() => runAnswers.length === 2);
+    expect(events).toEqual(["app_run", "cancel job-1", "app_run"]);
+    expect(await firstSettled).toBe("job_cancelled");
+
+    // The second, the one build now running, is what a stop cancels.
+    runAnswers[1]!("job-2");
+    await until(() => statusWaiters.has("job-2"));
+    expect(await driver.cancelRunningJob!(phone)).toBe(true);
+    await expect(second).rejects.toMatchObject({ code: "job_cancelled" });
+    expect(events).toEqual(["app_run", "cancel job-1", "app_run", "cancel job-2"]);
+    expect(overlaps).toBe(0);
   });
 });

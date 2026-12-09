@@ -444,6 +444,12 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // its name, project or model, the question, the asker, or the machine.
   "scout_hosted",
   "scout_ask",
+  // Take over and hand back of a chat's browser, screen or device: an agent
+  // asked (`started`, automatic), a person took one on their own (`opened`) or
+  // took the agent's ask (`approved`), and the end: handed back (`completed`),
+  // `timeout`, or let go (`cancelled`). One per outcome every four hours.
+  // Never the tool, the chat, the reason, the note, or the machine.
+  "tool_hold",
   // What became of a handoff's transcript replay. Cross-provider handoffs carry
   // the conversation as text, and the only product question is whether it
   // arrives: whole, in part, not at all, or only after ADE re-sent the message

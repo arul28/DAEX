@@ -58,4 +58,6 @@ version: `daex automations webhook create --service github --filter
 body.action=opened --in-this-chat --text` makes the URL and the rule;
 `daex secrets request <NAME> --reason "…"` collects the signing secret without
 it ever entering chat; `daex automations webhook deliveries <wh-id> --text`
-shows what arrived and why it ran or was skipped.
+shows what arrived and why it ran or was skipped. `--service email` gives a
+private email address instead of a URL, and `--cooldown <minutes>` skips the
+rest of a burst after a run (each skip starts no agent).

@@ -556,7 +556,31 @@ struct WorkChatMessageBubble: View, Equatable {
   var body: some View {
     if message.role == "assistant" {
       assistantRow
-    } else if let bot = message.botAuthor {
+    } else if let provenance = message.provenance, provenance.source != .cto {
+      // Another scout, chat, agent or terminal sent it: one row naming them,
+      // opening to the text (never split, `workUserMessageSegments`). A send
+      // that was not read keeps its receipt and its Run next / Dismiss.
+      VStack(alignment: .trailing, spacing: 6) {
+        WorkProvenanceMessageRow(provenance: provenance, text: message.markdown)
+        if let deliveryBadge, deliveryBadge == .stoppedUnread || deliveryBadge == .sendFailed || deliveryBadge == .steerFailed {
+          WorkDeliveryBadge(state: deliveryBadge)
+        }
+        if message.deliveryState == "unprocessed" {
+          WorkUnprocessedMessageActions(
+            message: message,
+            onRun: onRunUnprocessed,
+            onEdit: onEditUnprocessed,
+            onDismiss: onDismissUnprocessed
+          )
+        }
+      }
+    } else {
+      userSideRow
+    }
+  }
+
+  @ViewBuilder private var userSideRow: some View {
+    if let bot = message.botAuthor {
       WorkBotMessageRow(author: bot, text: message.markdown)
     } else if let adeReason = message.adeReason {
       WorkAdeMessageRow(
@@ -754,6 +778,10 @@ struct WorkChatMessageBubble: View, Equatable {
 
     return HStack(alignment: .top, spacing: 8) {
       Spacer(minLength: 0)
+      if message.provenance?.source == .cto, segment?.isFirst ?? true {
+        // The CTO sent it for the person: their bubble, with a crown beside it.
+        WorkCtoSentBadge().padding(.top, 10)
+      }
       VStack(alignment: .trailing, spacing: 6) {
         if message.fromSideChat, segment?.isFirst ?? true {
           WorkSideChatFromLabel()
@@ -887,7 +915,8 @@ struct WorkChatMessageBubble: View, Equatable {
   }
 
   private var userMessageAccessibilityLabel: String {
-    var parts = ["Your message."]
+    // The CTO sent it for the person: the crown beside the bubble says so.
+    var parts = [message.provenance?.source == .cto ? "Sent by your CTO." : "Your message."]
     // Comment cards and quotes read as words, not as their raw tags.
     let preview = workChatAccessibilityPreview(workUserMessageAccessibilityText(message.markdown) ?? message.markdown)
     if !preview.isEmpty {
@@ -3152,8 +3181,7 @@ struct WorkChatAccountPinButton: View {
   }
 }
 
-/// A message a scout wrote into this chat: its answer to an ask this chat
-/// made, or (on a scout's own page) a scout asking. Drawn as that scout, with
+/// A scout's answer to an ask this chat made (`botReply`). Drawn as that scout, with
 /// its still face and name, never as the reader's bubble (desktop
 /// `FoldedMessageRow`, source `bot`).
 struct WorkBotMessageRow: View {
@@ -3169,6 +3197,15 @@ struct WorkBotMessageRow: View {
     return bots.bot(author.botId)?.look ?? defaultBotLookFor(author.botId)
   }
 
+  /// The reply's outcome, as the host stamped it (`botReply.outcome`).
+  private var outcomeWords: String {
+    switch author.outcome {
+    case "failed": return "couldn't answer"
+    case "no_reply": return "finished without a reply"
+    default: return "answered"
+    }
+  }
+
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
       HStack(spacing: 8) {
@@ -3178,7 +3215,7 @@ struct WorkBotMessageRow: View {
           .font(.subheadline.weight(.semibold))
           .foregroundStyle(ADEColor.textPrimary)
           .lineLimit(1)
-        Text(author.reply ? "answered" : "asked")
+        Text(outcomeWords)
           .font(.caption)
           .foregroundStyle(ADEColor.textMuted)
         Spacer(minLength: 0)
@@ -3197,7 +3234,7 @@ struct WorkBotMessageRow: View {
     )
     .frame(maxWidth: .infinity, alignment: .leading)
     .accessibilityElement(children: .combine)
-    .accessibilityLabel("\(author.displayName) \(author.reply ? "answered" : "asked"): \(text)")
+    .accessibilityLabel("\(author.displayName) \(outcomeWords): \(text)")
     .adeInspectable("Work.Chat.BotMessageRow", metadata: ["botId": author.botId])
   }
 }

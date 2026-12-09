@@ -105,6 +105,25 @@ export function useThisMachineKey(enabled: boolean): string | null {
   return machineKey;
 }
 
+/**
+ * `useThisMachineKey`, and whether the read is done: `settled` with a null
+ * key means this computer has none (or the read failed), not "not read yet".
+ */
+export function useThisMachineKeyRead(enabled: boolean): { machineKey: string | null; settled: boolean } {
+  const [state, setState] = useState(() => ({ machineKey: thisMachineKeyCache, settled: thisMachineKeyCache !== null }));
+  useEffect(() => {
+    if (!enabled || state.settled) return undefined;
+    let cancelled = false;
+    void readThisMachineKey().then((machineKey) => {
+      if (!cancelled) setState({ machineKey, settled: true });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [enabled, state.settled]);
+  return state;
+}
+
 /** This computer's account machine key if a read already found it, else null. */
 export function thisMachineKeyNow(): string | null {
   return thisMachineKeyCache;

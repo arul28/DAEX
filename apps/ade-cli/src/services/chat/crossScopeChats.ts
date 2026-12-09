@@ -31,6 +31,7 @@ import type { AdeRuntime } from "../../bootstrap";
 import {
   childWakeToken,
   externalChatContext,
+  forwardedParentWakeToken,
   readExternalChatScope,
   readExternalParentWake,
   rememberExternalChat,
@@ -41,6 +42,7 @@ import {
   type ExternalParentWake,
   type ExternalParentWakePayload,
   type ExternalWakeDeliveryResult,
+  type MovedParentGrant,
 } from "../../../../desktop/src/main/services/chat/externalChats";
 import { writeFileAtomic } from "../../../../desktop/src/main/services/state/durableFile";
 import { resolveReadableHistoryPath } from "../../../../desktop/src/main/services/storage/historyCompression";
@@ -129,9 +131,29 @@ type RemoteChildRecord = {
   usedAt: number;
 };
 
+type MovedParentGrantRecord = {
+  parentChatSessionId: string;
+  parentScope: ExternalChatScope | null;
+  sourceMachineKey: string;
+  sourceMachineName: string;
+  wakeToken: string;
+  usedAt: number;
+};
+
+export type CloudQueueWakeHandoffTarget = {
+  machineKey: string;
+  parentChatSessionId: string;
+  messageId: string;
+  payload: RemoteWakePayload;
+};
+
+export type CloudQueueWakeHandoffResult = "queued" | "not_cloud" | "failed";
+
 const FIRST_RETRY_MS = 30_000;
 const MAX_RETRY_MS = 5 * 60_000;
 const GIVE_UP_AFTER_MS = 24 * 60 * 60_000;
+/** How long a queued same-machine delivery may keep a cloud computer awake. */
+const LOCAL_DELIVERY_HOLD_MS = 10 * 60_000;
 const PUMP_INTERVAL_MS = 30_000;
 const MAX_OUTBOX = 1_000;
 const OUTBOX_PREFIX = "external-parent-wakes";
@@ -207,6 +229,24 @@ function readRemoteChild(value: unknown): RemoteChildRecord | null {
   };
 }
 
+function readMovedParentGrant(value: unknown): MovedParentGrantRecord | null {
+  const record = asRecord(value);
+  if (!record) return null;
+  const text = (key: string): string | null => (typeof record[key] === "string" && record[key] ? record[key] as string : null);
+  const parentChatSessionId = text("parentChatSessionId");
+  const sourceMachineKey = text("sourceMachineKey");
+  const wakeToken = text("wakeToken");
+  if (!parentChatSessionId || !sourceMachineKey || !wakeToken) return null;
+  return {
+    parentChatSessionId,
+    parentScope: readExternalChatScope(record.parentScope),
+    sourceMachineKey,
+    sourceMachineName: text("sourceMachineName") ?? sourceMachineKey,
+    wakeToken,
+    usedAt: typeof record.usedAt === "number" ? record.usedAt : 0,
+  };
+}
+
 function tokensMatch(left: string, right: string): boolean {
   const a = Buffer.from(left, "utf8");
   const b = Buffer.from(right, "utf8");
@@ -227,6 +267,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     ownerId ? `${OUTBOX_PREFIX}-${createHash("sha256").update(ownerId).digest("hex").slice(0, 16)}.json` : `${OUTBOX_PREFIX}.json`,
   );
   const childrenPath = path.join(deps.stateDir, "remote-children.json");
+  const movedParentsPath = path.join(deps.stateDir, "moved-parent-grants.json");
   const readOutboxFile = (filePath: string): OutboxEntry[] =>
     readJsonArray(filePath).flatMap((entry) => readOutboxEntry(entry) ?? []);
   let outbox: OutboxEntry[] = readOutboxFile(outboxPath);
@@ -272,6 +313,9 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
   let remoteChildren: RemoteChildRecord[] = readJsonArray(childrenPath)
     .flatMap((entry) => readRemoteChild(entry) ?? [])
     .filter((record) => now() - record.usedAt < REMOTE_CHILD_UNUSED_MS);
+  let movedParentGrants: MovedParentGrantRecord[] = readJsonArray(movedParentsPath)
+    .flatMap((entry) => readMovedParentGrant(entry) ?? [])
+    .filter((record) => now() - record.usedAt < REMOTE_CHILD_UNUSED_MS);
   /** False when the write failed (logged): the caller must not count on it being on disk. */
   const persist = (filePath: string, value: unknown, label: string): boolean => {
     try {
@@ -316,6 +360,8 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
   const saveChildren = (): void => {
     persist(childrenPath, remoteChildren, "children");
   };
+  /** False when the file write failed (logged by `persist`). */
+  const saveMovedParentGrants = (): boolean => persist(movedParentsPath, movedParentGrants, "moved_parents");
 
   const hasChat = (runtime: AdeRuntime, sessionId: string): boolean =>
     runtime.agentChatService?.permissionLevelOf(sessionId) != null;
@@ -435,6 +481,31 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     saveChildren();
   };
 
+  const recordMovedParentGrant = (grant: MovedParentGrant): boolean => {
+    const parentChatSessionId = grant.parentChatSessionId.trim();
+    const sourceMachineKey = grant.sourceMachineKey.trim();
+    const wakeToken = grant.wakeToken.trim();
+    if (!parentChatSessionId || !sourceMachineKey || !wakeToken) return false;
+    const at = now();
+    const parentScope = grant.parentProjectRoot.trim()
+      ? scopeOfProjectRoot(grant.parentProjectRoot)
+      : null;
+    movedParentGrants = movedParentGrants.filter((entry) =>
+      !(entry.parentChatSessionId === parentChatSessionId && entry.sourceMachineKey === sourceMachineKey)
+      && at - entry.usedAt < REMOTE_CHILD_UNUSED_MS);
+    movedParentGrants.push({
+      parentChatSessionId,
+      parentScope,
+      sourceMachineKey,
+      sourceMachineName: grant.sourceMachineName.trim() || sourceMachineKey,
+      wakeToken,
+      usedAt: at,
+    });
+    // Forwarding is confirmed only once the grant is on disk: a destination that
+    // restarts without it would hold every forwarded report as pending.
+    return saveMovedParentGrants();
+  };
+
   const deliverLocally = async (
     parentSessionId: string,
     wake: ExternalParentWakePayload,
@@ -446,9 +517,11 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
   };
 
   /**
-   * A wake another machine sent for a parent here. Refused unless this brain
-   * started that child on that machine for that parent, and the wake carries
-   * the token handed over then.
+   * A wake another machine sent for a parent here. Refused unless either:
+   * - this brain started that child on that machine for that parent and the
+   *   wake carries the token handed over then (`recordRemoteChild`), or
+   * - the parent moved here from that machine and the wake carries the
+   *   forwarding token confirmed during that move (`recordMovedParentGrant`).
    */
   const acceptRemoteWake = async (payload: unknown): Promise<ExternalWakeDeliveryResult> => {
     const record = asRecord(payload);
@@ -457,13 +530,58 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     const wakeToken = typeof record?.wakeToken === "string" ? record.wakeToken : "";
     const known = wake ? remoteChildren.filter((entry) => entry.childSessionId === wake.childSessionId) : [];
     const child = known.find((entry) => entry.parentChatSessionId === parentChatSessionId);
-    // A child this brain does not know YET is not refused: its create may
-    // still be on its way back here while its first, fast turn already
-    // reported. The sender retries; a wake for a child that never appears
-    // runs out with the sender's 24 h limit. A known child named with
-    // another parent is refused.
-    if (wake && known.length === 0) return "pending";
-    if (!wake || !child || !wakeToken || !tokensMatch(child.wakeToken, wakeToken)) {
+    if (wake && known.length === 0) {
+      const grants = movedParentGrants.filter((entry) => entry.parentChatSessionId === parentChatSessionId);
+      if (grants.length > 0) {
+        const grant = wakeToken ? grants.find((entry) => tokensMatch(entry.wakeToken, wakeToken)) : undefined;
+        if (!grant) {
+          // Not a forwarded report: maybe the moved parent's own new remote
+          // child, whose create has not returned here yet. Held like any
+          // unknown child below; a token that never matches runs out at 24 h.
+          logger?.info("cross_scope_chats.remote_wake_unmatched", {
+            parentChatSessionId,
+            childSessionId: wake.childSessionId,
+            movedParent: true,
+          });
+          return "pending";
+        }
+        if (now() - grant.usedAt > REMOTE_CHILD_TOUCH_MS) {
+          grant.usedAt = now();
+          saveMovedParentGrants();
+        }
+        // The child may have run on a third machine (the source only forwarded
+        // it): the completion's own machine wins over the grant's.
+        const childMachineName = wake.spawnCompletion.childMachineName?.trim() || grant.sourceMachineName;
+        const readHint = isBotAskChildSessionId(wake.childSessionId)
+          ? null
+          : `daex chat read ${wake.childSessionId} --machine ${JSON.stringify(childMachineName)}`;
+        return await deliverLocally(parentChatSessionId, {
+          ...wake,
+          wakeText: readHint ? `${wake.wakeText}\n(It ran on ${childMachineName}. Read it with: ${readHint})` : wake.wakeText,
+          spawnCompletion: { ...wake.spawnCompletion, childMachineName },
+        }, grant.parentScope);
+      }
+      // A child this brain does not know YET is not refused: its create may
+      // still be on its way back here while its first, fast turn already
+      // reported. The sender retries; a wake for a child that never appears
+      // runs out with the sender's 24 h limit.
+      return "pending";
+    }
+    // A child of a parent that moved here may report with the move's forwarding
+    // token instead of its own (its machine names the moved parent that way):
+    // a grant from that same machine vouches for it.
+    const vouching = child && wakeToken && !tokensMatch(child.wakeToken, wakeToken)
+      ? movedParentGrants.find((grant) => grant.parentChatSessionId === parentChatSessionId
+        && grant.sourceMachineKey === child.machineKey
+        && tokensMatch(grant.wakeToken, wakeToken))
+      : undefined;
+    const tokenOk = Boolean(child && wakeToken && (vouching || tokensMatch(child.wakeToken, wakeToken)));
+    // A grant still in use stays fresh, like a child record: it must not age out under live reports.
+    if (vouching && now() - vouching.usedAt > REMOTE_CHILD_TOUCH_MS) {
+      vouching.usedAt = now();
+      saveMovedParentGrants();
+    }
+    if (!wake || !child || !wakeToken || !tokenOk) {
       logger?.warn("cross_scope_chats.remote_wake_refused", {
         parentChatSessionId,
         childSessionId: wake?.childSessionId ?? null,
@@ -554,7 +672,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     if (!deps.deliverRemote) return "failed";
     // No token yet: the create that brings it may not have returned here, while
     // the child's first turn already ended. Try again later.
-    const token = childWakeToken(entry.wake.childSessionId);
+    const token = forwardedParentWakeToken(entry.wake.parentSessionId) ?? childWakeToken(entry.wake.childSessionId);
     if (!token) return "pending";
     return await deps.deliverRemote(entry.target.machineKey, {
       parentChatSessionId: entry.target.parentChatSessionId,
@@ -720,6 +838,101 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       void attempt(entry);
       return true;
     },
+    recordMovedParentGrant,
+  };
+
+  /**
+   * Before a DAEX Cloud computer rests (`saveForRest`), hand undelivered
+   * waking remote outbox entries to the account's message queue so they wake
+   * and arrive on their target cloud computer without this computer staying
+   * awake or dropping them after 24 h asleep. Entries for non-cloud targets
+   * (`not_cloud`) or transient failures stay in the local outbox so the
+   * computer schedules a rest wake (`nextRemoteRetryAt`) to retry them.
+   * Quiet peer notices (`spawnKind === "peer"` or `routeQuietly`) never wake
+   * a sleeping computer through the account queue.
+   */
+  const handoffRemoteToCloudQueue = async (
+    enqueue: (target: CloudQueueWakeHandoffTarget) => Promise<CloudQueueWakeHandoffResult>,
+    options?: { shouldContinue?: () => boolean },
+  ): Promise<{ queued: number; remaining: number }> => {
+    const candidates = outbox.filter((entry) =>
+      entry.target.kind === "remote"
+      && !inFlight.has(entry.key)
+      && entry.wake.spawnKind !== "peer"
+      && entry.wake.routeQuietly !== true
+      && now() - entry.firstQueuedAt < GIVE_UP_AFTER_MS);
+    let queued = 0;
+    let remaining = 0;
+    for (const entry of candidates) {
+      if (options?.shouldContinue && !options.shouldContinue()) {
+        remaining += 1;
+        continue;
+      }
+      if (!outbox.some((candidate) => candidate.key === entry.key)) continue;
+      if (entry.target.kind !== "remote" || inFlight.has(entry.key)) {
+        remaining += 1;
+        continue;
+      }
+      const token = forwardedParentWakeToken(entry.wake.parentSessionId) ?? childWakeToken(entry.wake.childSessionId);
+      if (!token) {
+        remaining += 1;
+        continue;
+      }
+      const { childProjectRoot: _root, parentSessionId: _parent, ...wake } = entry.wake;
+      const messageId = `wake_${createHash("sha256").update(entry.key).digest("hex").slice(0, 40)}`;
+      inFlight.add(entry.key);
+      let outcome: CloudQueueWakeHandoffResult = "failed";
+      try {
+        outcome = await enqueue({
+          machineKey: entry.target.machineKey,
+          parentChatSessionId: entry.target.parentChatSessionId,
+          messageId,
+          payload: {
+            parentChatSessionId: entry.target.parentChatSessionId,
+            wakeToken: token,
+            wake,
+          },
+        });
+      } catch (error) {
+        logger?.warn("cross_scope_chats.cloud_queue_handoff_failed", {
+          key: entry.key,
+          machineKey: entry.target.machineKey,
+          error: errorMessage(error),
+        });
+        outcome = "failed";
+      } finally {
+        inFlight.delete(entry.key);
+      }
+      if (outcome === "queued") {
+        forgetEntry(entry.key);
+        saveOutbox();
+        queued += 1;
+        logger?.info("cross_scope_chats.handed_off_to_cloud_queue", {
+          key: entry.key,
+          machineKey: entry.target.machineKey,
+        });
+      } else {
+        remaining += 1;
+      }
+    }
+    return { queued, remaining };
+  };
+
+  /**
+   * Earliest retry timestamp among undelivered waking outbox entries: remote
+   * ones (non-cloud targets like an offline laptop, or entries that could not
+   * yet be handed off to the account queue) and local ones past the awake hold
+   * (`LOCAL_DELIVERY_HOLD_MS`), so a computer that sleeps still wakes to retry
+   * them. Null when none remain.
+   */
+  const nextRemoteRetryAt = (): number | null => {
+    let earliest: number | null = null;
+    for (const entry of outbox) {
+      if (entry.wake.spawnKind === "peer" || entry.wake.routeQuietly === true) continue;
+      if (now() - entry.firstQueuedAt >= GIVE_UP_AFTER_MS) continue;
+      if (earliest == null || entry.nextAttemptAt < earliest) earliest = entry.nextAttemptAt;
+    }
+    return earliest;
   };
 
   let timer: ReturnType<typeof setInterval> | null = null;
@@ -729,8 +942,23 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     findChat,
     rememberLocalCaller,
     recordRemoteChild,
+    recordMovedParentGrant,
     acceptRemoteWake,
+    handoffRemoteToCloudQueue,
+    nextRemoteRetryAt,
     pump,
+    /**
+     * True while an outbox delivery is actively running (including waking a
+     * remote parent) or a local same-machine delivery queued in the last
+     * `LOCAL_DELIVERY_HOLD_MS`. Older entries keep retrying while awake (and
+     * after a wake, from disk) but no longer hold a DAEX Cloud computer awake:
+     * one that keeps failing must not bill all day.
+     */
+    hasActiveDeliveries(): boolean {
+      const at = now();
+      return inFlight.size > 0 || outbox.some((entry) =>
+        entry.target.kind === "local" && at - entry.firstQueuedAt < LOCAL_DELIVERY_HOLD_MS);
+    },
     start(): void {
       if (timer) return;
       timer = setInterval(() => { void pump(); }, PUMP_INTERVAL_MS);

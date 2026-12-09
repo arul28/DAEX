@@ -3,7 +3,7 @@ import { runBetaTimer, type BetaTimerEnv } from "./betaTimer";
 import { RepoEventsDurableObject as RepoEventsDurableObjectClass } from "./repoEventsDurableObject";
 import { cloudflareTransientKind, logCloudflareTransient, retryD1Reads, transientUnavailableResponse } from "./cloudflareTransient";
 import { handleRequest, type RelayEnv } from "./relay";
-import { retryHookForwards } from "./customHooks";
+import { handleCustomHookEmail, InboundMailboxFullError, retryHookForwards } from "./customHooks";
 import { purgeDeletedAccounts } from "./accountPurge";
 import { scrubString } from "./sentryScrub";
 import { reportJobFailure, reportRequest, routeTemplate, type PostHogLogsEnv } from "./posthogLogs";
@@ -54,6 +54,19 @@ export default Sentry.withSentry(sentryOptions, {
         status: 500,
         headers: { "content-type": "application/json" },
       });
+    }
+  },
+
+  // Inbound-email doorbells (customHooks.ts, `handleCustomHookEmail`). Only
+  // reached once Email Routing's catch-all sends a domain's mail here.
+  async email(message: ForwardableEmailMessage, env: RelayEnv & SentryEnv & PostHogLogsEnv, ctx: ExecutionContext): Promise<void> {
+    try {
+      await handleCustomHookEmail(message, { ...env, DB: retryD1Reads(env.DB) }, ctx);
+    } catch (error) {
+      // A thrown handler bounces the mail as a temporary failure, so the sender retries.
+      // A full inbox is expected under a burst, not a failure to report.
+      if (!(error instanceof InboundMailboxFullError)) reportJobFailure(env, ctx, WORKER_NAME, "inbound_email", error);
+      throw error;
     }
   },
 

@@ -4814,6 +4814,10 @@ function migrate(baseDb: MigrationDb, rawDb: DatabaseSyncType) {
     )
   `);
   db.run("create index if not exists idx_automation_webhook_hooks_project on automation_webhook_hooks(project_id, created_at)");
+  // Lifetime counts: runs started, and deliveries skipped before any agent (0 tokens).
+  safeAddColumn(db, "alter table automation_webhook_hooks add column ran_count integer not null default 0");
+  safeAddColumn(db, "alter table automation_webhook_hooks add column quiet_count integer not null default 0");
+  safeAddColumn(db, "alter table automation_webhook_hooks add column last_ran_at text");
 
   // The last 50 requests per webhook URL, with headers and body, so the user
   // can see what arrived and why it ran or not. Local-only: bodies can hold

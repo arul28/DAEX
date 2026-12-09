@@ -38,6 +38,9 @@ export type CloudSavedChatsReader = {
   savedSessionInstanceId(machineKey: string): Promise<string | null>;
 };
 
+/** A saved-chat read's limit, under the IPC deadline. */
+const SAVED_CHATS_READ_LIMIT_MS = 20_000;
+
 export function registerCloudSavedChatsIpc(args: { logger: Logger }): CloudSavedChatsReader {
   const { logger } = args;
   const credentials = cloudAccessDepsFor({
@@ -48,15 +51,33 @@ export function registerCloudSavedChatsIpc(args: { logger: Logger }): CloudSaved
     tokenWaitMs: DESKTOP_CLOUD_TOKEN_WAIT_MS,
   });
 
-  /** Runs one saved-chat read; null when it couldn't be asked. */
+  /**
+   * Runs one saved-chat read; null when it couldn't be asked. Bounded below
+   * the IPC deadline (30 s, the cloud client's own limit too): a slow account
+   * server answers "couldn't ask" here, which callers keep what they have on,
+   * instead of tripping the deadline as an error (ADE-DESKTOP-GY).
+   */
   const read = async <T>(run: (server: NonNullable<ReturnType<typeof cloudServerFor>>) => Promise<T>): Promise<T | null> => {
     const server = cloudServerFor(credentials);
     if (!server) return null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const outOfTime = new Promise<"timeout">((resolve) => {
+      timer = setTimeout(() => resolve("timeout"), SAVED_CHATS_READ_LIMIT_MS);
+    });
     try {
-      return await run(server);
+      const pending = run(server);
+      pending.catch(() => undefined);
+      const answer = await Promise.race([pending, outOfTime]);
+      if (answer === "timeout") {
+        logger.warn("cloud.saved_chats_request_failed", { error: "timeout" });
+        return null;
+      }
+      return answer as T;
     } catch (error) {
       logger.warn("cloud.saved_chats_request_failed", { error: error instanceof Error ? error.name : "unknown" });
       return null;
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   };
 

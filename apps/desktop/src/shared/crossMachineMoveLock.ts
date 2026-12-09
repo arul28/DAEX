@@ -6,6 +6,7 @@ export const CHAT_MOVED_AWAY_CODE = "chat_moved_away";
 
 export type CrossMachineMoveLock = {
   handoffId: string;
+  targetMachineKey: string | null;
   targetMachineName: string;
   targetSessionId: string;
 };
@@ -16,9 +17,10 @@ export function crossMachineMoveLock(
 ): CrossMachineMoveLock | null {
   if (!record || record.state !== "continued" || record.resumedHere) return null;
   const handoffId = record.handoffId?.trim() || record.continuedOn?.handoffId?.trim() || "unknown";
+  const targetMachineKey = record.targetMachineKey?.trim() || record.continuedOn?.targetMachineKey?.trim() || null;
   const targetMachineName = record.targetMachineName?.trim() || record.continuedOn?.targetMachineName?.trim() || "another machine";
   const targetSessionId = record.targetSessionId?.trim() || record.continuedOn?.targetSessionId?.trim() || "unknown";
-  return { handoffId, targetMachineName, targetSessionId };
+  return { handoffId, targetMachineKey, targetMachineName, targetSessionId };
 }
 
 /** Stable typed refusal shared by explicit turns and automatic delivery paths. */

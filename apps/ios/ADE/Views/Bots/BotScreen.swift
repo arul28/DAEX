@@ -283,6 +283,7 @@ struct BotScreen: View {
       }
     }
     .adeScreenBackground()
+    .environment(\.workPageBotId, botId)
   }
 
   private func close() {

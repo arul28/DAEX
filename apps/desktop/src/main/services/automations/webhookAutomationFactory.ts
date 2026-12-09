@@ -13,9 +13,10 @@ import type {
   AutomationWebhookFilterOp,
   AutomationWebhookListEntry,
   AutomationWebhookPreset,
+  AutomationWebhookStats,
   AutomationWebhookTriggerConfig,
 } from "../../../shared/types";
-import { WEBHOOK_FILTER_OPS, WEBHOOK_PRESETS, describeWebhookFilter, webhookPresetDef } from "../../../shared/automationWebhooks";
+import { WEBHOOK_FILTER_OPS, WEBHOOK_PRESETS, describeWebhookFilter, normalizeWebhookCooldownMinutes, webhookPresetDef } from "../../../shared/automationWebhooks";
 
 export type WebhookAutomationCreateArgs = {
   name?: string | null;
@@ -37,6 +38,8 @@ export type WebhookAutomationCreateArgs = {
   reasoningEffort?: string | null;
   /** Run every delivery as a new turn in this chat instead of a new chat each time. */
   chatSessionId?: string | null;
+  /** After a run, skip further deliveries for this many minutes (0 tokens each). */
+  cooldownMinutes?: number | null;
   /** The chat creating the rule; recorded as its origin. */
   originChatSessionId?: string | null;
   originChatTitle?: string | null;
@@ -73,18 +76,20 @@ export function parseWebhookFilter(raw: string | AutomationWebhookFilter): Autom
 export function buildWebhookAutomationDraft(args: WebhookAutomationCreateArgs & { hookId: string; defaultModelId: string }): AutomationRuleDraft {
   const preset = webhookPresetDef(args.preset ?? "generic");
   const filters = args.filters == null ? preset.suggestedFilters.map((filter) => ({ ...filter })) : args.filters.map(parseWebhookFilter);
-  const requireSignature = args.requireSignature ?? preset.value !== "generic";
+  const requireSignature = args.requireSignature ?? preset.signedByDefault;
+  const cooldownMinutes = normalizeWebhookCooldownMinutes(args.cooldownMinutes);
   const webhook: AutomationWebhookTriggerConfig = {
     hookId: args.hookId,
     preset: preset.value,
     ...(requireSignature ? { signature: { ...preset.signature, secretName: args.secretName?.trim() || preset.secretName } } : {}),
     ...(filters.length ? { filters } : {}),
+    ...(cooldownMinutes != null ? { cooldownMinutes } : {}),
   };
   const trigger = { type: "webhook" as const, webhook };
   const chatSessionId = args.chatSessionId?.trim() || null;
   const originChat = args.originChatSessionId?.trim() || null;
   return {
-    name: args.name?.trim() || `${preset.value === "generic" ? "Webhook" : preset.label} automation`,
+    name: args.name?.trim() || (preset.value === "email" ? "Email trigger" : `${preset.value === "generic" ? "Webhook" : preset.label} automation`),
     enabled: args.enabled ?? true,
     mode: "review",
     ...(originChat
@@ -135,10 +140,19 @@ export function webhookSetupGuide(args: {
   secretSaved: boolean;
 }): WebhookSetupGuide {
   const preset = webhookPresetDef(args.trigger.preset);
+  // An email trigger is rung at its address once the relay takes mail; its URL works meanwhile.
+  const email = preset.value === "email";
+  const emailWarning = args.endpoint.emailAddress
+    ? null
+    : args.endpoint.route !== "relay"
+      ? args.endpoint.setupError ?? "The address needs this computer signed in to its account."
+      : "Inbound email isn't switched on for this relay yet (a one-time Cloudflare Email Routing setup). The URL works meanwhile.";
   return {
-    url: args.endpoint.url,
+    url: email ? args.endpoint.emailAddress ?? args.endpoint.url : args.endpoint.url,
     route: args.endpoint.route,
-    urlWarning: args.endpoint.route === "relay" || args.endpoint.route === "gateway" ? null : args.endpoint.setupError,
+    urlWarning: email
+      ? emailWarning
+      : args.endpoint.route === "relay" || args.endpoint.route === "gateway" ? null : args.endpoint.setupError,
     service: preset.value === "generic" ? "the service" : preset.label,
     pasteSteps: preset.steps,
     signature: {
@@ -160,6 +174,7 @@ export type WebhookReads = {
   getEndpoint(args: { hookId: string }): Promise<AutomationWebhookEndpoint>;
   listDeliveries(args: { hookId: string; limit?: number }): AutomationWebhookDeliverySummary[];
   getDelivery(args: { id: string }): AutomationWebhookDelivery | null;
+  getStats(args: { hookId: string }): AutomationWebhookStats;
 };
 
 type ProjectSecretLister = { list(): { secrets: Array<{ name: string }> } };
@@ -221,6 +236,7 @@ export async function listWebhookAutomations(deps: {
         hookId: trigger.hookId,
         preset: trigger.preset ?? "generic",
         url: endpoint.url,
+        emailAddress: trigger.preset === "email" ? endpoint.emailAddress ?? null : null,
         route: endpoint.route,
         ownedHere: endpoint.ownedHere,
         signatureRequired: Boolean(trigger.signature),
@@ -228,6 +244,8 @@ export async function listWebhookAutomations(deps: {
         secretSaved: Boolean(secretName && secretNames.has(secretName)),
         filters: (trigger.filters ?? []).map(describeWebhookFilter),
         chatSessionId: rule.execution?.session?.chatSessionId ?? null,
+        cooldownMinutes: trigger.cooldownMinutes ?? null,
+        stats: deps.webhooks.getStats({ hookId: trigger.hookId }),
         lastDelivery: last
           ? { id: last.id, outcome: last.outcome, receivedAt: last.receivedAt, eventLabel: last.eventLabel, detail: last.detail }
           : null,

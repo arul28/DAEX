@@ -271,10 +271,11 @@ private func combineWorkChatEventSignature(_ event: WorkChatEvent, into hasher: 
     hasher.combine(targetKey)
     hasher.combine(emoji)
     combineOptional(turnId, into: &hasher)
-  case .ctoLearned(let learnId, let changes, let turnId):
+  case .ctoLearned(let learnId, let changes, let turnId, let tidy):
     hasher.combine(learnId)
     hasher.combine(changes)
     combineOptional(turnId, into: &hasher)
+    hasher.combine(tidy)
   case .assistantMessageReaction(let targetKey, let emoji, let removed, let part):
     hasher.combine(targetKey)
     combineOptional(emoji, into: &hasher)
@@ -2555,6 +2556,9 @@ private func workTurnFoldRow(for entry: WorkTimelineEntry) -> WorkTurnFoldFacts 
     return WorkTurnFoldFacts(role: .text, turnId: messageTurnId, trivial: empty)
   case .turnEndMarker:
     return WorkTurnFoldFacts(role: .turnEnd, turnId: turnId, trivial: true)
+  case .toolGroup(let group) where !group.scoutAsks.isEmpty:
+    // A scout's answer lands after its turn: the handoff card stays (desktop `keepVisible`).
+    return WorkTurnFoldFacts(role: .keep, turnId: turnId, trivial: false)
   case .toolCard, .commandCard, .fileChangeCard, .toolGroup, .changedFiles:
     return WorkTurnFoldFacts(role: .history, turnId: turnId, trivial: false)
   case .eventCard(let card):
@@ -2997,24 +3001,26 @@ func workPresentedTimelineEntries(
   let index = toolActivity ?? workTurnToolActivityIndex(from: timeline)
   let claimedInlineGroupIds = index.claimedInlineGroupIds
   let liveGroupIds = isStreaming ? index.activeInlineGroupIds : []
+  // A scout's answer comes back later as its own message; its ask's card reads it.
+  let scoutReplies = workScoutAskReplies(timeline)
   let drawn = timeline.compactMap { entry -> WorkTimelineEntry? in
     switch entry.payload {
     case .toolGroup(let group):
+      var shown = group
+      shown.scoutAsks = workScoutAskItems(group.members, replies: scoutReplies)
       if claimedInlineGroupIds.contains(entry.id) || liveGroupIds.contains(entry.id) {
-        // A cluster holding computer-use actions (`ade screen click …`) stays
-        // in the thread as those actions (desktop keeps the same
-        // `work_log_group` rows); the rest of its tools live on the turn line.
-        let actions = workComputerUseActions(from: group.members)
-        guard !actions.isEmpty else { return nil }
-        var actionGroup = group
-        actionGroup.computerUseActions = actions
-        return WorkTimelineEntry(
-          id: entry.id,
-          timestamp: entry.timestamp,
-          rank: entry.rank,
-          payload: .toolGroup(actionGroup),
-          turnId: entry.turnId
-        )
+        // A cluster holding computer-use actions (`ade screen click …`) or a
+        // scout ask stays in the thread as those actions and handoff rows
+        // (desktop keeps the same `work_log_group` rows); the rest of its
+        // tools live on the turn line.
+        shown.computerUseActions = workComputerUseActions(from: group.members)
+        guard !shown.computerUseActions.isEmpty || !shown.scoutAsks.isEmpty else { return nil }
+        shown.toolsOnTurnLine = true
+        return WorkTimelineEntry(id: entry.id, timestamp: entry.timestamp, rank: entry.rank, payload: .toolGroup(shown), turnId: entry.turnId)
+      }
+      // No turn line holds it (a turn cut short): its asks above its own tools panel.
+      if !shown.scoutAsks.isEmpty {
+        return WorkTimelineEntry(id: entry.id, timestamp: entry.timestamp, rank: entry.rank, payload: .toolGroup(shown), turnId: entry.turnId)
       }
     case .changedFiles:
       if claimedInlineGroupIds.contains(entry.id) || liveGroupIds.contains(entry.id) {
@@ -5009,13 +5015,13 @@ func eventCard(
     case .userMessageResolution, .userMessageReaction, .assistantMessageReaction:
       // Folded into the message it names by `buildWorkChatMessages`.
       return nil
-    case .ctoLearned(let learnId, let changes, let turnId):
+    case .ctoLearned(let learnId, let changes, let turnId, let tidy):
       // One card per `learnId`; a later copy (an Undo) replaces it in place
       // through `mergedWorkEventCard`.
       return WorkEventCardModel(
         id: "cto-learned:\(learnId)",
         kind: "ctoLearned",
-        title: "Learned",
+        title: tidy == nil ? "Learned" : "Tidied memory",
         icon: "lightbulb",
         tint: .secondary,
         timestamp: envelope.timestamp,
@@ -5023,7 +5029,7 @@ func eventCard(
         body: nil,
         bullets: changes.map(\.text),
         metadata: [],
-        ctoLearned: WorkCtoLearnedModel(learnId: learnId, changes: changes)
+        ctoLearned: WorkCtoLearnedModel(learnId: learnId, changes: changes, tidy: tidy)
       )
     case .plan:
       // Non-proposal plan events feed the chat's single task-list card below.
@@ -6005,7 +6011,7 @@ func workTurnId(for event: WorkChatEvent) -> String? {
   case .userMessage(_, _, let turnId, _, _, _),
        .userMessageResolution(_, _, _, _, _, let turnId),
        .userMessageReaction(_, _, let turnId),
-       .ctoLearned(_, _, let turnId),
+       .ctoLearned(_, _, let turnId, _),
        .assistantText(_, let turnId, _),
        .toolCall(_, _, _, _, let turnId),
        .toolResult(_, _, _, _, let turnId, _, _, _),

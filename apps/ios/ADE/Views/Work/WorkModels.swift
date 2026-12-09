@@ -208,6 +208,9 @@ struct WorkChatMessage: Identifiable, Equatable {
   /// Set for a message a scout wrote (its answer, or its ask): drawn with
   /// that scout's face and name.
   var botAuthor: WorkBotAuthor? = nil
+  /// Who sent it, when another scout, chat, agent or the CTO did, named on
+  /// its own row (`WorkProvenanceMessageRow`).
+  var provenance: WorkChatProvenance? = nil
   var attachments: [AgentChatFileRef]? = nil
   var unprocessedResolution: WorkUserMessageResolution? = nil
   /// The CTO's newest reaction on this user message (one of `ctoReactionMeanings`).
@@ -1417,6 +1420,7 @@ struct WorkAdeCardModel: Identifiable, Hashable {
     "pr_watch_wake",
     "cloud_disk_grow",
     "cloud_disk_limit",
+    "tool_handoff",
   ]
 
   let id: String
@@ -1447,6 +1451,9 @@ struct WorkAdeCardModel: Identifiable, Hashable {
   /// `user_message` the user did not write, so it renders as this card with the
   /// text folded underneath. Nil for every ordinary card.
   var wakeText: String? = nil
+  /// A person's hold on one of the chat's tools (`tool_handoff`,
+  /// `browser_login_handoff`); nil for every other card.
+  var toolHold: WorkToolHoldFacts? = nil
 
   var isKnownVariant: Bool {
     Self.knownVariants.contains(variant.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -1495,7 +1502,8 @@ struct WorkAdeCardModel: Identifiable, Hashable {
       fallbackText: incoming.fallbackText.isEmpty ? fallbackText : incoming.fallbackText,
       turnId: incoming.turnId ?? turnId,
       timestamp: timestamp,
-      wakeText: incoming.wakeText ?? wakeText
+      wakeText: incoming.wakeText ?? wakeText,
+      toolHold: incoming.toolHold ?? toolHold
     )
   }
 }
@@ -1806,6 +1814,12 @@ struct WorkToolGroupModel: Identifiable, Hashable {
   /// Not the turn's newest computer-use run, so its newest action draws
   /// compact too (desktop `computerUseCompact`, `arrangeComputerUseRuns`).
   var computerUseCompact = false
+  /// The cluster's scout asks (`askBot`, `bots_ask`) with the reply each got,
+  /// set by `workPresentedTimelineEntries`: each draws a handoff row.
+  var scoutAsks: [WorkScoutAskItem] = []
+  /// A turn line holds the cluster's other tools (its turn ended or is live),
+  /// so the thread draws only its actions and asks; else it keeps its tools panel.
+  var toolsOnTurnLine = false
 
   var count: Int { members.count }
 }
@@ -2536,6 +2550,8 @@ struct WorkAutoApprovalReview: Hashable {
 struct WorkCtoLearnedModel: Hashable {
   let learnId: String
   let changes: [CtoLearnedChange]
+  /// A memory tidy: one "Tidied memory" line with Undo all.
+  var tidy: CtoTidySummary? = nil
 }
 
 enum ColorToken: Equatable {
@@ -2763,6 +2779,8 @@ struct WorkChatEnvelope: Identifiable, Equatable {
   /// The other person on a shared lane who wrote this user message (`metadata.author`).
   var userMessageGuestAuthorName: String? = nil
   var userMessageBotAuthor: WorkBotAuthor? = nil
+  var userMessageProvenance: WorkChatProvenance? = nil
+  var userMessageSentThroughMcp = false
   var userMessageIsRecoveryHandOff = false
   /// True for the message that continues a chat after ADE restarted
   /// (`workIsRestartResumeScheduleId`). Never a bubble.
@@ -2905,7 +2923,7 @@ enum WorkChatEvent: Equatable {
   case userMessageReaction(targetKey: String, emoji: String, turnId: String?)
   /// CTO only: what one turn changed in its rules, skills or notes
   /// (`AgentChatEvent.ctoLearned`). Draws one "Learned" card per `learnId`.
-  case ctoLearned(learnId: String, changes: [CtoLearnedChange], turnId: String?)
+  case ctoLearned(learnId: String, changes: [CtoLearnedChange], turnId: String?, tidy: CtoTidySummary? = nil)
   /// CTO only: the person's emoji on a CTO message
   /// (`AgentChatEvent.assistantMessageReaction`). Folded onto that message by
   /// `buildWorkChatMessages`; draws no row and belongs to no turn.

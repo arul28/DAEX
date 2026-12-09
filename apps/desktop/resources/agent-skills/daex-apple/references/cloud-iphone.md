@@ -109,7 +109,8 @@ phone.
 
 - One phone per account, shared by every chat and machine.
 - Credits count from start to stop, idle minutes included; it stops by itself
-  after 5 minutes with no input, at 2 hours, or when the credits run out.
+  after 2 minutes with no input, about 30 seconds after an agent's turn ends
+  (when no person opened its controls), at 2 hours, or when the credits run out.
 - `record`: Kind B ends a recording by itself after 3 minutes (sooner, about
   a minute, on a busy screen: about 160 MB); `record stop` then saves what it
   has. Keep takes short.

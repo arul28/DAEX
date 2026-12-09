@@ -35,7 +35,7 @@ access, credits and limits; clients only show the answer.
   `REVYL_PARTNER_API_KEY` never reach a brain, CLI or renderer.
 - **One phone per account.** Every chat that picked `ios@cloud` drives the same
   phone. Every command but `status`, `build` and `build-log` starts a phone
-  (reads too), idle minutes count, and a phone stops after 5 idle minutes (`CLOUD_PHONE_IDLE_SECONDS`) or 2 hours
+  (reads too), idle minutes count, and a phone stops after 2 idle minutes (`CLOUD_PHONE_IDLE_SECONDS`; Revyl's minimum is 5) or 2 hours
   (`CLOUD_PHONE_MAX_MINUTES`). Batch work.
 - **Not on a DAEX Cloud Mac.** That Mac runs its own simulator, so on it
   `daex devices use ios@cloud` and `daex apple --machine cloud` refuse
@@ -242,6 +242,14 @@ credits when that switch is on. Out of credits with extra off, a start answers
   is driven.
 - **NoMac.** The brain holds a per-phone token (`nmp_…`, 2 hours, cannot start,
   list or stop phones, never logged) and calls NoMac's tools directly.
+  One build (`app_run`/`tests_run`) runs per phone at a time (`buildSlots` in
+  the driver): a build takes the phone's slot before its request goes out, a
+  newer one (another chat's too) waits for the older's job id and cancels it
+  first, and `stop` cancels it; a build whose cancel failed keeps its slot and
+  the newer answers `build_busy`. NoMac builds Debug or Release only:
+  `launch` refuses another configuration before a phone starts unless the
+  build's tools (a recorded Metal need NoMac's hosts lack) send it to another
+  provider (`nextPhoneBuildsOnItself`).
 - **Revyl.** Each account gets its own Revyl workspace (`ade-<userId>`, a
   synthetic `revyl+<hash>@ade-app.dev` address, never the person's email). No
   per-phone token: the brain calls `POST /cloud/phone/call {action, body?,
@@ -369,7 +377,7 @@ tools pane (CloudIphonePanel)   CLI (daex apple …)   any provider's agent
   on the chat's machine, with a sandboxed web view of the player (only the
   provider's origin loads). No Record. It asks for a control link; NoMac's
   page opens in watch mode and a tap on the phone takes control, and those taps
-  count as use. The sheet says "Stops after 5 minutes with no taps or agent
+  count as use. The sheet says "Stops after 2 minutes with no taps or agent
   use." while the phone runs and under Start phone (no countdown or Keep on, unlike
   the desktop pane). A phone that ends while the sheet shows it leaves a line
   in the off state: its end reason when the status names one, else "The phone
@@ -482,6 +490,21 @@ in points.
 
 - Three models: iPhone 17 Pro (default), iPhone 17 Pro Max, iPad Pro 11-inch
   (M5), iOS 27, US hosts. iOS only.
+- A phone stops after 2 minutes with no tool call or person's input
+  (`CLOUD_PHONE_IDLE_SECONDS`, passed to the provider at start; Revyl's
+  minimum is 5, so its phones idle 5). The server names each phone's limit
+  (`idleSeconds`), and every countdown and sentence reads it
+  (`cloudPhoneIdleSecondsOf`). An agent's phone stops 30 seconds after its
+  turn ends (`agentTurnEnded`, fed from the brain's chat events) unless a
+  person opened its controls, whose input the provider's idle clock counts.
+  A control view on any computer or the phone app marks the phone
+  (`cloud_phones.person_at`, migration 0110, `personAt` in its state), and the
+  holder's brain reads that mark before it stops the phone, so a person
+  driving it through another computer is never stopped. A launch still sends the whole repository
+  (DAEX's own: 226 MB packed). Sending only a self-contained app folder (29
+  MB) was tried on 2026-12-09 and reverted: NoMac unpacked the narrowed archive
+  without one of its files (`Scripts/validate-posthog-project-token.sh`, in the
+  archive but missing on the phone), so its build failed.
 - Upload at most 2 GB packed. NoMac keeps the account's workspace 48 hours after
   last use; a stop removes the phone's apps but keeps the project and build
   cache.

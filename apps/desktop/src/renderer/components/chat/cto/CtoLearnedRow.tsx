@@ -1,13 +1,16 @@
 import React, { useCallback, useId, useState } from "react";
-import { Lightbulb } from "@phosphor-icons/react";
+import { Broom, Lightbulb } from "@phosphor-icons/react";
 import {
   CTO_LEARNED_AREA_LABEL,
   type CtoLearnedArea,
   type CtoLearnedChange,
 } from "../../../../shared/types/chat";
+import { CTO_UNDO_ALL_CHANGES, type CtoTidySummary } from "../../../../shared/types/cto";
 import { showToast } from "../../app/toast/toastStore";
 import { useChatRuntimeScope } from "../ChatRuntimeScope";
 import { useCtoHomeBridge } from "../../cto/ctoHomeBridge";
+import { describeTidy } from "../../cto/ctoTidyWords";
+import { formatBytes } from "../../../../shared/formatting";
 import "./ctoChat.css";
 
 /** The verb a change reads as, by what it changed and how. */
@@ -40,7 +43,16 @@ function changeTitle(change: CtoLearnedChange): string {
  * with the change marked undone, so this row keeps no undone state of its own
  * beyond the call in flight.
  */
-export function CtoLearnedRow({ learnId, changes }: { learnId: string; changes: readonly CtoLearnedChange[] }) {
+export function CtoLearnedRow({
+  learnId,
+  changes,
+  tidy,
+}: {
+  learnId: string;
+  changes: readonly CtoLearnedChange[];
+  /** A memory tidy: one "Tidied memory" line with the bytes saved and Undo all. */
+  tidy?: CtoTidySummary;
+}) {
   const { pin } = useChatRuntimeScope();
   const [pending, setPending] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
@@ -67,15 +79,6 @@ export function CtoLearnedRow({ learnId, changes }: { learnId: string; changes: 
     }
   }, [home, learnId]);
 
-  const first = changes[0];
-  if (!first) return null;
-  const single = changes.length === 1;
-  const allUndone = changes.every((change) => change.undone);
-  const more = changes.length - 1;
-  const isProjectNotesOnly = changes.every((change) => change.area === "project_notes");
-  const primary = changes.find((change) => change.area !== "project_notes") ?? first;
-  const showInlineUndo = single && !isProjectNotesOnly;
-
   const undoControl = (change: CtoLearnedChange) => (change.undone ? (
     <span className="ade-cto-learned-undone">Undone</span>
   ) : canUndo ? (
@@ -89,6 +92,81 @@ export function CtoLearnedRow({ learnId, changes }: { learnId: string; changes: 
       {pending === change.id ? "Undoing…" : "Undo"}
     </button>
   ) : null);
+
+  if (tidy) {
+    const allUndoneTidy = changes.length > 0 && changes.every((change) => change.undone);
+    const detail = describeTidy(tidy);
+    return (
+      <div className="ade-cto-learned" data-testid="cto-tidied-row" data-open={open ? "true" : undefined}>
+        <div className="ade-cto-learned-line" data-undone={allUndoneTidy ? "true" : undefined}>
+          <button
+            type="button"
+            className="ade-cto-learned-toggle"
+            aria-expanded={open}
+            aria-controls={detailId}
+            title={[detail, ...changes.map(changeTitle)].filter(Boolean).join("\n\n")}
+            onClick={() => setOpen((value) => !value)}
+          >
+            <Broom size={12} weight="regular" className="ade-cto-learned-icon" aria-hidden />
+            <span className="ade-cto-learned-verb">Tidied memory</span>
+            <span className="ade-cto-learned-text">
+              {formatBytes(tidy.beforeBytes)} → {formatBytes(tidy.afterBytes)}
+            </span>
+            {detail ? <span className="ade-cto-learned-more">{detail}</span> : null}
+          </button>
+          {allUndoneTidy ? (
+            <span className="ade-cto-learned-undone">Undone</span>
+          ) : canUndo ? (
+            <button
+              type="button"
+              className="ade-cto-learned-undo"
+              disabled={pending != null}
+              onClick={() => { void runUndo(CTO_UNDO_ALL_CHANGES); }}
+              aria-label="Undo the whole tidy"
+            >
+              {pending === CTO_UNDO_ALL_CHANGES ? "Undoing…" : "Undo"}
+            </button>
+          ) : null}
+        </div>
+        {open ? (
+          <ul id={detailId} className="ade-cto-learned-list">
+            {tidy.model ? (
+              <li className="ade-cto-learned-item">
+                <span className="ade-cto-learned-body">
+                  <span className="ade-cto-learned-aside">Merged by {tidy.model} in one pass; refused unless it came out smaller.</span>
+                </span>
+              </li>
+            ) : null}
+            {changes.map((change) => (
+              <li
+                key={change.id}
+                className="ade-cto-learned-item"
+                data-undone={change.undone ? "true" : undefined}
+                data-op={change.op}
+              >
+                <span className="ade-cto-learned-body">
+                  <span className="ade-cto-learned-area">{VERB[change.area][change.op]}</span>
+                  <span className="ade-cto-learned-full">{change.text}</span>
+                  {change.previous ? <span className="ade-cto-learned-aside">Was: {change.previous}</span> : null}
+                </span>
+                {undoControl(change)}
+              </li>
+            ))}
+          </ul>
+        ) : null}
+      </div>
+    );
+  }
+
+  const first = changes[0];
+  if (!first) return null;
+  const single = changes.length === 1;
+  const allUndone = changes.every((change) => change.undone);
+  const more = changes.length - 1;
+  const isProjectNotesOnly = changes.every((change) => change.area === "project_notes");
+  const primary = changes.find((change) => change.area !== "project_notes") ?? first;
+  const showInlineUndo = single && !isProjectNotesOnly;
+
 
   return (
     <div className="ade-cto-learned" data-testid="cto-learned-row" data-open={open ? "true" : undefined}>

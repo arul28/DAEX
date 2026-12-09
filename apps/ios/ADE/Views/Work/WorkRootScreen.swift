@@ -3139,8 +3139,12 @@ struct WorkRootListScreen: View, Equatable {
       onWake: wakeSession,
       onDemoteToPeer: demoteSessionToPeer,
       onPromoteToSubagent: promoteSessionToSubagent,
-      parentChatTitle: chatSummaries[session.id]?.orchestrationParentSessionId.flatMap { parentId in
-        chatSummaries[parentId]?.title ?? syncService.chatSummaryCache[parentId]?.title
+      parentChatTitle: workParentChatRowId(
+        chatSummaries[session.id]?.orchestrationParentSessionId ?? session.orchestrationParentSessionId
+      ).flatMap { parentId in
+        chatSummaries[parentId]?.title
+          ?? syncService.chatSummaryCache[parentId]?.title
+          ?? syncService.remoteMachineRosterChat(sessionId: parentId)?.title
       },
       spawnKindUpdateAvailable: inputs.spawnKindUpdateAvailable,
       deleteSessionAvailable: inputs.deleteSessionAvailable,

@@ -6310,6 +6310,55 @@ describe("ADE Cloud without a computer", () => {
     ]);
   });
 
+  it("remote child wake handoff (/messages/wake) requires remote_wake support, stays hidden from UI message lists, and drains only on computers advertising remote_wake", async () => {
+    seedAccount(harness, OWNER);
+    seedComputer(harness, { machine_key: "key-a", status: "sleeping", awake_since: null });
+    provide(harness, INSTANCE, "sleeping");
+    expect((await savePart(INSTANCE, "key-a", 1, "{}\n")).status).toBe(200);
+    const wakeUrl = "/cloud/chats/key-a/c1/messages/wake";
+    const remoteWake = {
+      parentChatSessionId: "c1",
+      wakeToken: "tok-wake-123",
+      wake: {
+        childSessionId: "child-9",
+        childTitle: "Worker",
+        childProvider: "claude",
+        spawnKind: "subagent",
+        resultStatus: "completed",
+        summary: "done",
+        wakeText: "Worker finished",
+        spawnCompletion: { childSessionId: "child-9", childTitle: "Worker", spawnKind: "subagent", status: "completed", childTurnId: "t1" },
+      },
+    };
+
+    // An older image without `remote_wake` is refused before storing or waking.
+    expect((await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/booted`, { adeVersion: "1.2.140", features: ["chat_queue", "chat_controls"] })).status).toBe(200);
+    const refused = await harness.send(OWNER, "POST", wakeUrl, { messageId: "wake_1", remoteWake });
+    expect([refused.status, ((await refused.json()) as { error?: { code?: string } }).error?.code]).toEqual([409, "update_needed"]);
+    expect(harness.rows("select message_id from cloud_chat_messages")).toEqual([]);
+    expect(providerCalls(harness, /POST .*\/start$/)).toHaveLength(0);
+
+    // An updated image advertising `remote_wake` accepts the wake, hides it from the chat's UI message list,
+    // and exposes `origin: "wake"` + `remoteWake` to computers advertising `remote_wake`.
+    expect((await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/booted`, { adeVersion: "1.2.150", features: ["chat_queue", "chat_controls", "remote_wake"] })).status).toBe(200);
+    const queued = await harness.send(OWNER, "POST", wakeUrl, { messageId: "wake_1", remoteWake });
+    expect(queued.status).toBe(201);
+    expect(((await (await harness.send(OWNER, "GET", "/cloud/chats/key-a/c1/messages")).json()) as { messages: unknown[] }).messages).toEqual([]);
+    const forComputer = (await (await harness.send(OWNER, "GET", `/cloud/instances/${INSTANCE}/messages`, undefined, { "x-ade-computer-features": "chat_queue,chat_controls,remote_wake" })).json()) as {
+      messages: Array<{ messageId: string; origin?: string; remoteWake?: { parentChatSessionId: string; wakeToken: string } }>;
+    };
+    expect(forComputer.messages).toHaveLength(1);
+    expect(forComputer.messages[0]).toMatchObject({
+      messageId: "wake_1",
+      origin: "wake",
+      remoteWake: { parentChatSessionId: "c1", wakeToken: "tok-wake-123" },
+    });
+
+    // A computer reading without `remote_wake` never receives the wake as plain chat text.
+    expect((await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/messages/wake_1/claim`, { claimId: "claim-bbbbbbbbbbbbbbbb" })).status).toBe(409);
+    expect(((await (await harness.send(OWNER, "GET", `/cloud/instances/${INSTANCE}/messages`)).json()) as { messages: unknown[] }).messages).toEqual([]);
+  });
+
   it("a fork restore moves a saved chat to the new computer with its full history, settings and lane color: it lists once, old names still read it, nothing is uploaded again", async () => {
     seedAccount(harness, OWNER);
     seedComputer(harness, { machine_key: "key-old" });
@@ -9554,6 +9603,145 @@ describe("ADE Cloud computer status (the provider's webhook and the brain's acti
     // A report from before the computer woke says nothing about now.
     harness.exec("update cloud_computer_activity set reported_at = ? where instance_id = ?", NOW - 20 * MIN, INSTANCE);
     expect((await status()).activity).toBeNull();
+  });
+
+  it("forwards live CPU/RAM metrics, downsampled 1h history, verdicts, and accurate runCost", async () => {
+    const startSec = Math.floor((NOW - 60 * MIN) / 1000);
+    // 60 minute points should be evenly downsampled to 24 points keeping first and last.
+    const cpuSeries = Array.from({ length: 60 }, (_, i) => [startSec + i * 60, 10 + i]);
+    const memSeries = Array.from({ length: 60 }, (_, i) => [startSec + i * 60, (2 + i * 0.05) * 1024 ** 3]);
+    harness.net.once.push(
+      { match: new RegExp(`GET ${SANDBOX}/instances/${INSTANCE}/logs`), reply: health(1, "pressure") },
+      {
+        match: new RegExp(`GET .*/instances/${INSTANCE}/metrics`),
+        reply: harness.net.reply({
+          series: {
+            cpu_percent: cpuSeries,
+            memory_bytes: memSeries,
+            disk_bytes: [[startSec + 59 * 60, 12 * 1024 ** 3]],
+          },
+          limits: {
+            cpu_cores: 4,
+            memory_bytes: 16 * 1024 ** 3,
+            disk_bytes: 20 * 1024 ** 3,
+          },
+        }),
+      },
+    );
+    harness.exec(
+      "update cloud_computers set cpu = 4, memory_gb = 16, multiplier_milli = 32000, status_changed_at = ?, awake_since = ? where instance_id = ?",
+      NOW - 30 * MIN,
+      NOW - 30 * MIN,
+      INSTANCE,
+    );
+    const body = await status();
+    expect(body.verdicts).toEqual({ cpu: "healthy", memory: "pressure", disk: "healthy", overall: "pressure" });
+    expect(body.cpu).toMatchObject({ percent: 69, cores: 4 });
+    expect((body.cpu as { history: unknown[] }).history).toHaveLength(24);
+    expect((body.cpu as { history: Array<{ value: number }> }).history[0]!.value).toBe(10);
+    expect((body.cpu as { history: Array<{ value: number }> }).history[23]!.value).toBe(69);
+    expect(body.memoryUsage).toMatchObject({
+      usedBytes: Math.round((2 + 59 * 0.05) * 1024 ** 3),
+      limitBytes: 16 * 1024 ** 3,
+    });
+    expect((body.memoryUsage as { history: unknown[] }).history).toHaveLength(24);
+    // 30 min at 32,000 milli/hr = 16,000 milli exact.
+    expect(body.runCost).toEqual({
+      accruedMilli: 16_000,
+      rateMilliPerHour: 32_000,
+      computedAt: NOW,
+      estimated: false,
+    });
+
+    // Mid-run rate flip restarted `awake_since` 2 min after wake (even within TICK_LAG_MS) -> restores prior slice with estimated: true.
+    harness.exec("update cloud_computers set awake_since = ? where instance_id = ?", NOW - 28 * MIN, INSTANCE);
+    expect((await status()).runCost).toEqual({
+      accruedMilli: 16_000,
+      rateMilliPerHour: 32_000,
+      computedAt: NOW,
+      estimated: true,
+    });
+
+    // Active free-wake window from wake bills 0.
+    harness.exec(
+      "update cloud_computers set free_wake_started_at = ?, free_wake_until = ?, awake_since = ? where instance_id = ?",
+      NOW - 30 * MIN,
+      NOW + 5 * MIN,
+      NOW + 5 * MIN,
+      INSTANCE,
+    );
+    expect((await status()).runCost).toEqual({
+      accruedMilli: 0,
+      rateMilliPerHour: 0,
+      computedAt: NOW,
+      estimated: false,
+    });
+
+    // Free window opened AFTER 15 min of paid time (e.g. delete-owed) preserves earlier paid cost while rate now is 0.
+    harness.exec(
+      "update cloud_computers set free_wake_started_at = ?, free_wake_until = ?, awake_since = ? where instance_id = ?",
+      NOW - 15 * MIN,
+      NOW + 5 * MIN,
+      NOW + 5 * MIN,
+      INSTANCE,
+    );
+    expect((await status()).runCost).toEqual({
+      accruedMilli: 8_000,
+      rateMilliPerHour: 0,
+      computedAt: NOW,
+      estimated: true,
+    });
+
+    // Asleep computer omits live cpu, memoryUsage, and runCost.
+    harness.exec("update cloud_computers set status = 'sleeping', awake_since = null, free_wake_started_at = null, free_wake_until = null where instance_id = ?", INSTANCE);
+    const resting = await status();
+    expect(resting.cpu).toBeNull();
+    expect(resting.memoryUsage).toBeNull();
+    expect(resting.runCost).toBeNull();
+  });
+
+  it("persists brain resources and openTerminals for Mac/fallback status without failing on malformed resources", async () => {
+    const report = (body: Row) => harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/activity`, body);
+    // Malformed resources should be ignored while still keeping the valid activity report.
+    expect((await report({
+      busy: true,
+      idleSince: null,
+      sleepsAt: null,
+      runningAgents: 1,
+      openTerminals: 2,
+      reportedAt: NOW - 2 * MIN,
+      resources: { cpuPercent: 999, memoryUsedBytes: -1, memoryTotalBytes: 0, at: NOW },
+    })).status).toBe(200);
+    let body = await status();
+    expect(body.activity).toMatchObject({ busy: true, runningAgents: 1, openTerminals: 2 });
+    expect(body.cpu).toBeNull();
+
+    // Valid brain resources populate cpu & memoryUsage when provider metrics has none (e.g. Mac or empty Linux metrics).
+    expect((await report({
+      busy: true,
+      idleSince: null,
+      sleepsAt: null,
+      runningAgents: 1,
+      openTerminals: 3,
+      reportedAt: NOW - MIN,
+      resources: { cpuPercent: 42.34, memoryUsedBytes: 4 * 1024 ** 3, memoryTotalBytes: 8 * 1024 ** 3, at: NOW - MIN },
+    })).status).toBe(200);
+    body = await status();
+    expect(body.activity).toMatchObject({ openTerminals: 3 });
+    expect(body.cpu).toEqual({ percent: 42.3, cores: 2, at: NOW - MIN });
+    expect(body.memoryUsage).toEqual({ usedBytes: 4 * 1024 ** 3, limitBytes: 8 * 1024 ** 3, at: NOW - MIN });
+
+    // Newer report omitting openTerminals/resources clears prior values instead of bleeding stale data via coalesce.
+    expect((await report({
+      busy: true,
+      idleSince: null,
+      sleepsAt: null,
+      runningAgents: 1,
+      reportedAt: NOW,
+    })).status).toBe(200);
+    body = await status();
+    expect((body.activity as { openTerminals?: number }).openTerminals).toBeUndefined();
+    expect(body.cpu).toBeNull();
   });
 });
 

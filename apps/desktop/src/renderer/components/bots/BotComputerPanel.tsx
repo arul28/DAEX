@@ -28,12 +28,17 @@ import { botWhereIdOf, useBotWhereOptions } from "./botWhereOptions";
 import { useBotHomeProjectPin, useBotScreenPin } from "./useBotHomeProjectPin";
 import { useAdeCloudAccountRead } from "../../lib/adeCloudAccountRead";
 import { isWebClientMode } from "../../lib/webClientMode";
+import { isWindowsPlatform } from "../../lib/platform";
 import { BotScreenWebView } from "./BotScreenWebView";
 import { BotReadFailed } from "./BotReadFailed";
 import { BotAvatar } from "./avatar/BotAvatar";
 import { botAnimalLabel } from "./avatar/BotLookPicker";
 import { botLookTintVar } from "./botTheme";
 import { RemoteOrLaneTool } from "../terminals/remoteWorkToolPanels";
+import { ChatToolHoldStrip } from "../terminals/ToolHoldBar";
+import { useChatToolHolds, useToolHoldFeed } from "../../state/toolHoldStore";
+import { holdKindForWorkTool } from "../../lib/toolHoldActions";
+import { toolHoldNoun, type ToolHoldKind } from "../../../shared/types/toolHolds";
 import "./botPill.css";
 
 /** What `bots.call({ method: "computerView" })` answers (`screen` from homes that know it). */
@@ -103,15 +108,39 @@ export function BotComputerPanel({ bot, home, turnsFinished }: { bot: BotSummary
   // A home that names its screen shows it in its own section, so its desktop use is not listed twice.
   const knowsScreen = view != null && "screen" in view;
   const screen = knowsScreen ? view!.screen ?? null : null;
-  const uses = useMemo(
-    () => [...(Array.isArray(view?.toolUse) ? view!.toolUse : [])]
-      .filter((use) => !(knowsScreen && use.tool === "desktop" && !use.machineKey?.trim()))
-      .sort(compareSessionToolUse),
-    [knowsScreen, view],
-  );
-  const pickedUse = uses.find((use) => sessionToolUseKey(use) === picked) ?? null;
   const homePin = useBotHomeProjectPin(bot, home);
   const screenPin = useBotScreenPin(home, screen, homePin);
+  const chatSessionId = view?.sessionId ?? null;
+  // Holds on its tools: one read of a live home's brain, then its events. A
+  // resting or offline home is never asked; its chat's card still says.
+  useToolHoldFeed(chatSessionId, homePin, home.live && !home.offline);
+  const holds = useChatToolHolds(chatSessionId);
+  const uses = useMemo(() => {
+    const listed = [...(Array.isArray(view?.toolUse) ? view!.toolUse : [])]
+      .filter((use) => !(knowsScreen && use.tool === "desktop" && !use.machineKey?.trim()));
+    // A browser or device in the person's hands is shown even when this turn's
+    // marks don't list it (handed over between turns): it is what they hand back.
+    for (const [kind, hold] of holds) {
+      const tool = HELD_USE_TOOL[kind];
+      if (!tool || listed.some((use) => use.tool === tool && !use.machineKey?.trim())) continue;
+      const since = hold.takenAt ?? hold.startedAt;
+      listed.push({ tool, since, lastUsedAt: since, held: true });
+    }
+    return listed.sort(compareSessionToolUse);
+  }, [holds, knowsScreen, view]);
+  const pickedUse = uses.find((use) => sessionToolUseKey(use) === picked) ?? null;
+  // A tool the scout hands over (or the person takes from a card) is opened here.
+  const heldUseKey = useMemo(() => {
+    for (const use of uses) {
+      const mapped = workToolFor(use);
+      const kind = mapped ? holdKindForWorkTool(mapped.tool) : null;
+      if (kind && kind !== "screen" && holds.has(kind)) return sessionToolUseKey(use);
+    }
+    return null;
+  }, [holds, uses]);
+  useEffect(() => {
+    if (heldUseKey) setPicked(heldUseKey);
+  }, [heldUseKey]);
 
   const livesOn = (
     <div className="ade-bot-lives" data-testid="bot-lives-on">
@@ -157,9 +186,24 @@ export function BotComputerPanel({ bot, home, turnsFinished }: { bot: BotSummary
         </section>
       );
     }
-    if (error) return <BotReadFailed what="what it has open" message={error} onRetry={() => setAttempt((value) => value + 1)} testId="bot-computer-read-failed" />;
+    // A failed re-read keeps the view it had, so a take-over shown in it stays put.
+    if (error && !view) return <BotReadFailed what="what it has open" message={error} onRetry={() => setAttempt((value) => value + 1)} testId="bot-computer-read-failed" />;
     if (uses.length === 0 && !screen) {
-      return <CtoEmptyLine icon={<Monitor size={14} />}>{target && !view ? "Loading…" : "Nothing open"}</CtoEmptyLine>;
+      const empty = <CtoEmptyLine icon={<Monitor size={14} />}>{target && !view ? "Loading…" : "Nothing open"}</CtoEmptyLine>;
+      // A tool the person holds with nothing of it open here still hands back from here.
+      const heldKind = holds.keys().next().value ?? null;
+      if (!heldKind) return empty;
+      const heldTool: WorkSidebarTab = heldKind === "screen"
+        ? (isWindowsPlatform() ? "windows-desktop" : "mac-desktop")
+        : heldKind;
+      // The tool closed while the person held it: say so, and they hand it back here.
+      return (
+        <ChatToolHoldStrip chatSessionId={chatSessionId} tool={heldTool} pin={homePin} laneId={view?.laneId ?? null} testIdPrefix="bot-held">
+          <CtoEmptyLine icon={<Monitor size={14} />} hint="Hand it back so the agent can open it again.">
+            {`Its ${toolHoldNoun(heldKind)} closed`}
+          </CtoEmptyLine>
+        </ChatToolHoldStrip>
+      );
     }
     return (
       <>
@@ -170,6 +214,8 @@ export function BotComputerPanel({ bot, home, turnsFinished }: { bot: BotSummary
             pin={screenPin}
             home={home}
             sessionId={view?.sessionId ?? null}
+            laneId={view?.laneId ?? null}
+            homePin={homePin}
             remoteWork={remoteWork}
             onDisplayChange={() => setAttempt((value) => value + 1)}
           />
@@ -240,6 +286,8 @@ function BotScreenSection({
   pin,
   home,
   sessionId,
+  laneId,
+  homePin,
   remoteWork,
   onDisplayChange,
 }: {
@@ -247,11 +295,19 @@ function BotScreenSection({
   pin: OpenProjectBinding | null;
   home: BotHomeView;
   sessionId: string | null;
+  laneId: string | null;
+  /** The brain that runs the chat: where its screen hold lives. */
+  homePin: OpenProjectBinding | null;
   remoteWork: AgentChatRemoteWorkUse[];
   /** The live pane saw the display come or go (a Stop there): the windows above are read again. */
   onDisplayChange: () => void;
 }) {
   const [watching, setWatching] = useState(false);
+  // The scout handing its screen over (or the person taking it from a card) opens the live view.
+  const screenHoldId = useChatToolHolds(sessionId).get("screen")?.holdId ?? null;
+  useEffect(() => {
+    if (screenHoldId) setWatching(true);
+  }, [screenHoldId]);
   // A stop from elsewhere (`daex scouts screen stop`, the web client, the
   // iPhone, the end of a turn) or a window opening or closing reads the screen
   // again, so a stopped screen never lingers with its old windows. The screen's
@@ -308,15 +364,17 @@ function BotScreenSection({
       {!canWatch ? <div className="ade-bot-story">{cannotWatch}</div> : null}
       {canWatch && watching ? (
         <div className="ade-bot-viewer" data-testid="bot-screen-viewer" data-tool={tool}>
-          {/* The web client watches a scout's own screen through its home's `bots.screen*` (BotScreenWebView). */}
-          {isWebClientMode() && screen.ownerKind === "bot"
-            ? <BotScreenWebView botId={screen.ownerId} pin={pin!} />
-            : (
-              <Panel
-                {...viewerProps({ laneId: screen.ownerId, runtimePin: pin, sessionId, remoteWork, deviceMachines: {} })}
-                desktopOwner={{ kind: screen.ownerKind, onDisplayChange }}
-              />
-            )}
+          <ChatToolHoldStrip chatSessionId={sessionId} tool={tool} pin={homePin} laneId={laneId} testIdPrefix="bot-screen">
+            {/* The web client watches a scout's own screen through its home's `bots.screen*` (BotScreenWebView). */}
+            {isWebClientMode() && screen.ownerKind === "bot"
+              ? <BotScreenWebView botId={screen.ownerId} pin={pin!} />
+              : (
+                <Panel
+                  {...viewerProps({ laneId: screen.ownerId, runtimePin: pin, sessionId, remoteWork, deviceMachines: {} })}
+                  desktopOwner={{ kind: screen.ownerKind, onDisplayChange }}
+                />
+              )}
+          </ChatToolHoldStrip>
         </div>
       ) : null}
     </section>
@@ -324,6 +382,13 @@ function BotScreenSection({
 }
 
 /* ── The live pane ── */
+
+/** The tool mark of a held browser or device; the screen has its own section. */
+const HELD_USE_TOOL: Partial<Record<ToolHoldKind, SessionToolUse["tool"]>> = {
+  browser: "browser",
+  ios: "ios-simulator",
+  android: "android-emulator",
+};
 
 /** The Work tool that shows a tool use, and the device kind a work copy on another machine is chosen by. */
 function workToolFor(use: SessionToolUse): { tool: WorkSidebarTab; kind: DeviceKind | null } | null {
@@ -421,6 +486,7 @@ function BotToolViewer({
       const Browser = WORK_TOOL_COMPONENTS.browser;
       return (
         <div className="ade-bot-viewer" data-testid="bot-tool-viewer" data-tool="browser">
+          <ChatToolHoldStrip chatSessionId={sessionId} tool="browser" pin={homePin} laneId={laneId} agentActivity={sessionToolUseLabel(use)} testIdPrefix="bot-tool">
           <RemoteOrLaneTool
             use={workCopy}
             testId="bot-browser-remote"
@@ -432,6 +498,7 @@ function BotToolViewer({
               />
             )}
           />
+          </ChatToolHoldStrip>
         </div>
       );
     }
@@ -463,7 +530,9 @@ function BotToolViewer({
   const Panel = WORK_TOOL_COMPONENTS[mapped.tool];
   return (
     <div className="ade-bot-viewer" data-testid="bot-tool-viewer" data-tool={mapped.tool}>
-      <Panel {...props} />
+      <ChatToolHoldStrip chatSessionId={sessionId} tool={mapped.tool} pin={homePin} laneId={laneId} agentActivity={sessionToolUseLabel(use)} testIdPrefix="bot-tool">
+        <Panel {...props} />
+      </ChatToolHoldStrip>
     </div>
   );
 }

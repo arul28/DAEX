@@ -3,6 +3,7 @@ import { BRAND } from "../../../shared/brand";
 import { cloudMacOfferOf } from "../../../shared/cloudMac";
 import { cloudAccountNow } from "../../state/cloudAccountStore";
 import { musicTabAvailable } from "../music/musicTab";
+import { isMacRuntimeTarget } from "../../lib/platform";
 
 /**
  * The "What's new" catalogue: one entry per feature page. Add an entry when a
@@ -60,12 +61,89 @@ function lazyPage(importPage: () => Promise<PageModule>): Pick<AnnouncementPageD
 }
 
 /**
+ * Whether this Mac's screen has a notch, as main last said (`notch.onStatus`
+ * hands a new listener the last push at once). Main says so when a window
+ * loads, if it knows, and when the helper measures the screen. Unknown on a
+ * Mac until then (a MacBook whose helper has not run): the page shows there.
+ */
+let notchSupported: boolean | null = null;
+let notchWatched = false;
+function notchPageAvailable(): boolean {
+  if (!notchWatched) {
+    notchWatched = true;
+    window.ade?.notch?.onStatus((status) => {
+      notchSupported = status.support.supported;
+    });
+  }
+  if (!window.ade?.notch) return false;
+  return notchSupported ?? isMacRuntimeTarget();
+}
+
+/**
  * Retired ids, never to be reused: a stored "seen" mark for one stays in the
  * account's seen map and matches no page, so it does nothing.
  * - `daex-rename` (the rename page, removed 2026-12-02).
  * - `cto-v2`, `chats-every-machine`, `phone-pull-requests` (replaced 2026-12-03).
+ * - `ade-cloud` (now `daex-cloud`), `integrations-page` (now `agent-tools`),
+ *   `manage-provider-accounts`, `custom-harnesses` and `backup-models` (now
+ *   `bring-your-own`), `wallpapers` (removed) (all 2026-12-09).
  */
 export const ANNOUNCEMENT_PAGES: readonly AnnouncementPageDef[] = [
+  {
+    id: "faster-everywhere",
+    added: "2026-12-09",
+    title: "Faster everywhere",
+    ...lazyPage(() => import("./pages/FasterAnnouncement")),
+  },
+  {
+    id: "agent-cards",
+    added: "2026-12-09",
+    title: "One card for every ask",
+    ...lazyPage(() => import("./pages/AgentCardsAnnouncement")),
+  },
+  {
+    id: "daex-cloud",
+    added: "2026-12-09",
+    title: "Unlimited Linux for your agents",
+    ...lazyPage(() => import("./pages/DaexCloudAnnouncement")),
+  },
+  {
+    id: "ready-lanes",
+    added: "2026-12-09",
+    title: "Lanes ready in a blink",
+    ...lazyPage(() => import("./pages/ReadyLanesAnnouncement")),
+  },
+  {
+    id: "agent-tools",
+    added: "2026-12-09",
+    title: "Even more tools",
+    ...lazyPage(() => import("./pages/AgentToolsAnnouncement")),
+  },
+  {
+    id: "bring-your-own",
+    added: "2026-12-09",
+    title: "Bring your own subscriptions",
+    ...lazyPage(() => import("./pages/BringYourOwnAnnouncement")),
+  },
+  {
+    id: "project-page",
+    added: "2026-12-09",
+    title: "Your project on one page",
+    ...lazyPage(() => import("./pages/ProjectPageAnnouncement")),
+  },
+  {
+    id: "usage-at-a-glance",
+    added: "2026-12-09",
+    title: "Every limit at a glance",
+    ...lazyPage(() => import("./pages/UsageCockpitAnnouncement")),
+  },
+  {
+    id: "notch",
+    added: "2026-12-09",
+    title: "Agents in the notch",
+    available: notchPageAvailable,
+    ...lazyPage(() => import("./pages/NotchAnnouncement")),
+  },
   {
     id: "cloud-mac",
     added: "2026-12-03",
@@ -94,18 +172,6 @@ export const ANNOUNCEMENT_PAGES: readonly AnnouncementPageDef[] = [
     ...lazyPage(() => import("./pages/FreeModelsAnnouncement")),
   },
   {
-    id: "ade-cloud",
-    added: "2026-12-03",
-    title: "Free Linux in the cloud",
-    ...lazyPage(() => import("./pages/AdeCloudAnnouncement")),
-  },
-  {
-    id: "backup-models",
-    added: "2026-12-03",
-    title: "Backup models",
-    ...lazyPage(() => import("./pages/BackupModelsAnnouncement")),
-  },
-  {
     id: "across-computers",
     added: "2026-12-03",
     title: "One chat, every computer",
@@ -116,24 +182,6 @@ export const ANNOUNCEMENT_PAGES: readonly AnnouncementPageDef[] = [
     added: "2026-12-03",
     title: "Subagents on every provider",
     ...lazyPage(() => import("./pages/SubagentsAnnouncement")),
-  },
-  {
-    id: "integrations-page",
-    added: "2026-12-03",
-    title: "200+ apps for your agents",
-    ...lazyPage(() => import("./pages/IntegrationsAnnouncement")),
-  },
-  {
-    id: "custom-harnesses",
-    added: "2026-12-03",
-    title: "Custom harnesses",
-    ...lazyPage(() => import("./pages/CustomHarnessAnnouncement")),
-  },
-  {
-    id: "manage-provider-accounts",
-    added: "2026-12-03",
-    title: "All your AI accounts",
-    ...lazyPage(() => import("./pages/ProviderAccountsAnnouncement")),
   },
   {
     id: "passwords",
@@ -195,12 +243,6 @@ export const ANNOUNCEMENT_PAGES: readonly AnnouncementPageDef[] = [
     added: "2026-10-27",
     title: "Open any file",
     ...lazyPage(() => import("./pages/OpenAnyFileAnnouncement")),
-  },
-  {
-    id: "wallpapers",
-    added: "2026-10-27",
-    title: "Wallpapers for your screen",
-    ...lazyPage(() => import("./pages/WallpapersAnnouncement")),
   },
   {
     id: "iphone-duo",

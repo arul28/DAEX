@@ -1631,6 +1631,7 @@ export const IPC = {
   ctoWriteSkill: "ade.cto.writeSkill",
   ctoDeleteSkill: "ade.cto.deleteSkill",
   ctoUndoLearned: "ade.cto.undoLearned",
+  ctoTidyMemory: "ade.cto.tidyMemory",
   ctoSearchMemoryArchive: "ade.cto.searchMemoryArchive",
   ctoRecallArchivedNote: "ade.cto.recallArchivedNote",
   ctoGetLinearConnectionStatus: "ade.cto.getLinearConnectionStatus",

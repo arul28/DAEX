@@ -1881,6 +1881,7 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
       rotateEndpoint: (input: { hookId: string }) => requireWebhooks().rotateEndpoint(input.hookId),
       listDeliveries: (input: { hookId: string; limit?: number }) => requireWebhooks().listDeliveries(input),
       getDelivery: (input: { id: string }) => requireWebhooks().getDelivery(input),
+      getStats: (input: { hookId: string }) => requireWebhooks().getStats(input),
       replayDelivery: (input: { id: string }) => requireWebhooks().replayDelivery(input),
       sendTest: (input: Parameters<CustomWebhookService["sendTest"]>[0]) => requireWebhooks().sendTest(input),
       pollNow: () => requireWebhooks().pollNow(),

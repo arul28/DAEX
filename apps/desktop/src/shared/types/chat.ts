@@ -30,7 +30,7 @@ import type { SessionActivePrWatch } from "../prWatch";
 import type { SessionWorkGroup } from "../workGroups";
 import type { AgentChatFallbackChain, AgentChatFallbackChainState, AgentChatPortableFallbackPlace } from "../chatFallbackChain";
 import type { ModelId, UpdateChatContinueHold } from "./core";
-import type { CtoCapabilityMode } from "./cto";
+import type { CtoCapabilityMode, CtoTidySummary } from "./cto";
 import type { FileDiff } from "./git";
 import type { LaneGitHubIssue, LaneLinearIssue, SessionLinearIssueLink } from "./lanes";
 import type { LaneJiraIssue } from "./jira";
@@ -1971,6 +1971,8 @@ export type AgentChatEvent =
       type: "cto_learned";
       learnId: string;
       changes: CtoLearnedChange[];
+      /** A memory tidy, not a turn: the row reads "Tidied memory" with the bytes saved and an Undo all. */
+      tidy?: CtoTidySummary;
       turnId?: string;
     }
   | {
@@ -2432,6 +2434,8 @@ export type AgentChatEvent =
       background?: boolean;
       taskType?: "subagent" | "background" | "local_workflow" | "cron" | "other";
       spawnKind?: AgentChatSpawnKind;
+      /** Spawned on another machine: display name of the machine running this child. */
+      childMachineName?: string;
       /**
        * A spawned ADE chat that started read-only (`permissionMode "plan"`):
        * a background helper, not a task of its own. The CTO thread groups it
@@ -5851,6 +5855,12 @@ export type AgentChatCrossMachineHandoffCapsule = {
    * destinations whose preflight answered `cliMoveSupport: 1`.
    */
   cli?: AgentChatCrossMachineCliMove;
+  /**
+   * Secret token minted by the source brain for this move so in-flight children
+   * still running on the source machine can forward their completion wakes to
+   * the moved parent on the destination machine. Never exposed on UI records.
+   */
+  childReportWakeToken?: string;
 };
 
 /**
@@ -6277,6 +6287,8 @@ export type AgentChatAcceptCrossMachineHandoffResult = {
   scheduledWorkIds?: string[];
   /** A moved agent CLI: how it started there. `session` then names the CLI row. */
   cli?: AgentChatCrossMachineCliArrival;
+  /** True when the destination stored `capsule.childReportWakeToken` and will accept forwarded child completions. */
+  childReportForwardingSupported?: boolean;
 };
 
 export type AgentChatMarkCrossMachineHandoffArgs = {
@@ -7365,6 +7377,8 @@ export type AgentChatScheduledWorkItem = {
   check?: string;
   /** When the check last ran (a quiet run included). */
   lastCheckedAt?: string;
+  /** Checks that saw nothing new, so no turn ran (0 tokens). Older hosts omit it. */
+  quietChecks?: number;
   /** The check's last run failed; it wakes the chat again once it passes with new output. */
   checkFailing?: boolean;
 };

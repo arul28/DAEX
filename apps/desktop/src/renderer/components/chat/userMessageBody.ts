@@ -14,6 +14,7 @@ import {
 } from "../../../shared/chatOutputContext";
 import { parseThreadReviewBlock, type ParsedThreadReviewComment } from "../../../shared/threadComments";
 import { BRAND } from "../../../shared/brand";
+import { hasMessageSource, withoutMessageSourceNote } from "../../../shared/messageSourceNote";
 
 type UserMessageEvent = Extract<AgentChatEvent, { type: "user_message" }>;
 type BoardMove = NonNullable<NonNullable<UserMessageEvent["metadata"]>["boardMove"]>;
@@ -55,8 +56,6 @@ export type FoldedMessage = {
   /** Everything the agent received, for the open row. */
   text: string;
   markdown: boolean;
-  /** The chat that sent it, when it is a chat this one can open. */
-  fromSessionId: string | null;
   /**
    * A DAEX scout wrote it (`sentBy.kind === "bot"`): its id and the look the
    * host saved with the row, so the row draws the scout's face and name.
@@ -91,14 +90,14 @@ export function stripCtoStallNudgeInstructions(text: string): string {
 function foldedMessage(event: UserMessageEvent): FoldedMessage | null {
   const metadata = event.metadata;
   if (!metadata) return null;
-  const text = event.text;
+  // The sender note is for the agent; the row names the sender to a person.
+  const text = hasMessageSource(metadata) ? withoutMessageSourceNote(event.text) : event.text;
   const shown = event.displayText?.trim() || "";
   // The preview is the display line, unless it only repeats the sender; then
   // the prompt itself. A schedule's own title is kept even when it does.
   const make = (
     source: FoldedMessageSource,
     sender: string,
-    fromSessionId: string | null,
     line = shown,
     keepLine = false,
   ): FoldedMessage => ({
@@ -107,7 +106,6 @@ function foldedMessage(event: UserMessageEvent): FoldedMessage | null {
     preview: firstLine(((keepLine || line !== sender) && line) || text),
     text,
     markdown: userTextLooksLikeMarkdown(text),
-    fromSessionId,
   });
   // A scout's answer to this chat's ask, or a scout asking (on a scout's own
   // page): drawn as that scout, never as the reader.
@@ -115,16 +113,22 @@ function foldedMessage(event: UserMessageEvent): FoldedMessage | null {
   const sentBy = metadata.sentBy;
   if (botReply && typeof botReply.botId === "string") {
     const name = typeof botReply.name === "string" && botReply.name.trim() ? botReply.name.trim() : botReply.botId;
-    return { ...make("bot", name, null), bot: { botId: botReply.botId, look: botReply.look ?? null, reply: true } };
+    return { ...make("bot", name), bot: { botId: botReply.botId, look: botReply.look ?? null, reply: true } };
   }
   if (sentBy?.kind === "bot" && typeof sentBy.botId === "string") {
     const name = typeof sentBy.name === "string" && sentBy.name.trim() ? sentBy.name.trim() : sentBy.botId;
-    return { ...make("bot", name, null), bot: { botId: sentBy.botId, look: null, reply: false } };
+    return { ...make("bot", name), bot: { botId: sentBy.botId, look: null, reply: false } };
   }
   const relay = metadata.agentRelay;
   if (relay && typeof relay.fromSessionId === "string") {
     const title = typeof relay.fromTitle === "string" ? relay.fromTitle.trim() : "";
-    return make("agent", title || "Another agent", relay.fromSessionId);
+    return make("agent", title || "Another agent");
+  }
+  // A chat (or a terminal) asking this scout (`acceptBotAsk`): another
+  // agent's words, never the reader's bubble. Its row names it and links back.
+  if (sentBy?.kind === "chat") {
+    const title = typeof sentBy.title === "string" ? sentBy.title.trim() : "";
+    return make("agent", title || (sentBy.sessionId ? "Another chat" : "A terminal"));
   }
   const automation = metadata.automationRun;
   if (automation && typeof automation.name === "string") {
@@ -132,14 +136,14 @@ function foldedMessage(event: UserMessageEvent): FoldedMessage | null {
     // already the sender, so the preview keeps only what set it off.
     const name = automation.name.trim() || "Automation";
     const trigger = shown.startsWith(`${name} · `) ? shown.slice(name.length + 3) : shown;
-    return make("automation", name, null, trigger);
+    return make("automation", name, trigger);
   }
   const wake = metadata.scheduledWake;
   if (wake && typeof wake.kind === "string") {
     // The schedule's title, not its prompt: a CTO's check prompt is often a
     // raw shell command. The prompt opens below the row.
     const title = typeof wake.reason === "string" ? wake.reason.trim() : "";
-    return make("schedule", SCHEDULE_SENDER[wake.kind] ?? "Scheduled wake-up", null, title || shown, Boolean(title));
+    return make("schedule", SCHEDULE_SENDER[wake.kind] ?? "Scheduled wake-up", title || shown, Boolean(title));
   }
   // ADE wrote it (a recovery resume, a status check, a wake): never the
   // reader's bubble. The row says why; the words the agent read open below.
@@ -150,7 +154,7 @@ function foldedMessage(event: UserMessageEvent): FoldedMessage | null {
     const displayBody = continuation.reason === "cto_stall_nudge"
       ? stripCtoStallNudgeInstructions(text)
       : text;
-    const fold = make("ade", BRAND.NAME, null);
+    const fold = make("ade", BRAND.NAME);
     return {
       ...fold,
       text: displayBody,
@@ -230,7 +234,9 @@ export function resolveUserMessageBody(event: UserMessageEvent): UserMessageBody
   const fold = event.metadata?.hideFullPrompt === true ? null : foldedMessage(event);
   if (fold) return { kind: "folded", fold };
   const displayText = event.displayText?.trim() ? unwrapCtoMidTaskText(event.displayText.trim()) : "";
-  const unwrappedText = unwrapCtoMidTaskText(event.text);
+  // A message another sender sent (the CTO's, an MCP app's) carries the note
+  // for the agent, not the person; a person's own text is left whole (iOS strips it the same way).
+  const unwrappedText = unwrapCtoMidTaskText(hasMessageSource(event.metadata) ? withoutMessageSourceNote(event.text) : event.text);
   if (event.metadata?.hideFullPrompt === true) return { kind: "brief", text: displayText };
   const pastedPrompt = userMessageHasPastedPrompt(event);
   const review = parseThreadReviewBlock(unwrappedText) ?? (displayText ? parseThreadReviewBlock(displayText) : null);

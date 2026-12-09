@@ -8,8 +8,11 @@ import {
   configureExternalChatStore,
   rememberChildWakeToken,
   rememberExternalChat,
+  rememberForwardedParentWakeToken,
   type ExternalParentWake,
 } from "../../../../desktop/src/main/services/chat/externalChats";
+import { createCloudChatMessageQueue } from "../cloudChats/cloudChatMessageQueue";
+import { outboxRestWakeAfterMs } from "../power/cloudRestWake";
 import { botAskChildSessionId, createBotAskRelay } from "../../../../desktop/src/main/services/chat/botAskRelay";
 import { BOT_ASKS_PER_BOT_PER_DAY, BOT_ASK_MAX_HOPS, type BotAskArgs } from "../../../../desktop/src/shared/types/bots";
 
@@ -475,5 +478,205 @@ describe("cross-scope chat wakes", () => {
     advance(10 * 60_000);
     await service.pump();
     expect(deliverRemote).toHaveBeenCalledTimes(1);
+  });
+
+  it("tracks active deliveries for cloud sleep holds without holding on remote backoff, and preserves failureKind across restart", async () => {
+    const project = fakeRuntime(["child-1"]);
+    let releaseRemote: ((result: "failed" | "delivered") => void) | null = null;
+    const deliverRemote = vi.fn(() => new Promise<"failed" | "delivered">((resolve) => {
+      releaseRemote = resolve;
+    }));
+    const first = setup({ project, deliverRemote });
+    rememberExternalChat("remote:dev-a:parent-1", { machineKey: "machine-a", machineName: "Mac", permissionLevel: "full-auto" });
+    rememberChildWakeToken("child-1", "tok-1");
+
+    const failedWake = wake("remote:dev-a:parent-1");
+    failedWake.resultStatus = "failed";
+    failedWake.spawnCompletion = { ...failedWake.spawnCompletion, status: "failed", failureKind: "usage_limit" };
+    first.service.router.route(failedWake);
+    // In flight: cloud computer must not sleep mid-delivery.
+    expect(first.service.hasActiveDeliveries()).toBe(true);
+    releaseRemote!("failed");
+    await first.service.pump();
+    // Parked in retry backoff for an unreachable remote machine: must NOT hold
+    // a cloud computer awake for 24 h.
+    expect(first.service.hasActiveDeliveries()).toBe(false);
+
+    // Restart from the same state dir and deliver: `failureKind` must survive.
+    const deliveredPayloads: unknown[] = [];
+    const second = setup({
+      project,
+      stateDir: first.stateDir,
+      deliverRemote: async (_machineKey, payload) => {
+        deliveredPayloads.push(payload);
+        return "delivered";
+      },
+    });
+    second.advance(60_000);
+    await second.service.pump();
+    expect(deliveredPayloads).toHaveLength(1);
+    expect((deliveredPayloads[0] as { wake?: { spawnCompletion?: { failureKind?: string } } }).wake?.spawnCompletion?.failureKind)
+      .toBe("usage_limit");
+  });
+
+  it("forwards a moved parent's child completion with its move wake token, verifies it on the destination across restart, and refuses forged tokens", async () => {
+    const destProject = fakeRuntime(["moved-parent-dest"]);
+    const destBefore = setup({ project: destProject });
+    destBefore.service.router.recordMovedParentGrant?.({
+      parentChatSessionId: "moved-parent-dest",
+      parentProjectRoot: "/projects/b",
+      sourceMachineKey: "cloud-source",
+      sourceMachineName: "Cloud Box",
+      wakeToken: "move-tok-123",
+    });
+
+    // Destination restarts: the moved-parent grant must survive on disk.
+    const destAfter = setup({ project: destProject, stateDir: destBefore.stateDir });
+    const sourceDelivered: Array<{ machineKey: string; payload: unknown }> = [];
+    const source = setup({
+      deliverRemote: async (machineKey, payload) => {
+        sourceDelivered.push({ machineKey, payload });
+        return await destAfter.service.acceptRemoteWake(payload);
+      },
+    });
+
+    const foreignTarget = "remote:dest-box:moved-parent-dest";
+    rememberExternalChat(foreignTarget, {
+      scope: null,
+      machineKey: "dest-box",
+      machineName: "Mac Studio",
+      permissionLevel: "full-auto",
+    });
+    rememberForwardedParentWakeToken(foreignTarget, "move-tok-123");
+
+    expect(source.service.router.route(wake(foreignTarget, "turn-move-1", "child-after-move"))).toBe(true);
+    await source.service.pump();
+
+    expect(sourceDelivered).toHaveLength(1);
+    expect(destProject.chats.deliverExternalChildCompletion).toHaveBeenCalledTimes(1);
+    expect(destProject.chats.deliverExternalChildCompletion).toHaveBeenCalledWith(expect.objectContaining({
+      parentSessionId: "moved-parent-dest",
+      childSessionId: "child-after-move",
+      wakeText: expect.stringContaining('daex chat read child-after-move --machine "Cloud Box"'),
+      spawnCompletion: expect.objectContaining({ childMachineName: "Cloud Box" }),
+    }));
+
+    // A child the moved parent started on the source machine after the move (a
+    // scout ask) has its own token there, but the source names the moved parent
+    // by the move and sends the move's token: the destination, which knows that
+    // child by its own token, accepts the move token from the grant's machine
+    // instead of refusing and dropping the answer.
+    destAfter.service.recordRemoteChild({
+      parentChatSessionId: "moved-parent-dest",
+      parentScope: null,
+      childSessionId: "child-own-token",
+      machineKey: "cloud-source",
+      machineName: "Cloud Box",
+      wakeToken: "ask-tok-9",
+    });
+    rememberChildWakeToken("child-own-token", "ask-tok-9");
+    expect(source.service.router.route(wake(foreignTarget, "turn-ask-1", "child-own-token"))).toBe(true);
+    await source.service.pump();
+    expect(sourceDelivered).toHaveLength(2);
+    expect((sourceDelivered[1]?.payload as { wakeToken?: string }).wakeToken).toBe("move-tok-123");
+    expect(destProject.chats.deliverExternalChildCompletion).toHaveBeenCalledTimes(2);
+    expect(destProject.chats.deliverExternalChildCompletion).toHaveBeenLastCalledWith(expect.objectContaining({
+      parentSessionId: "moved-parent-dest",
+      childSessionId: "child-own-token",
+    }));
+
+    // A token matching no grant is held, not delivered: it may be the moved
+    // parent's own new remote child whose create has not returned yet.
+    const forgedPayload = {
+      parentChatSessionId: "moved-parent-dest",
+      wakeToken: "wrong-token",
+      wake: (({ parentSessionId: _p, childProjectRoot: _r, ...rest }) => rest)(wake(foreignTarget, "turn-forged", "child-other")),
+    };
+    await expect(destAfter.service.acceptRemoteWake(forgedPayload)).resolves.toBe("pending");
+    expect(destProject.chats.deliverExternalChildCompletion).toHaveBeenCalledTimes(2);
+  });
+
+  it("hands undelivered waking remote outbox entries to the account queue before rest, keeps non-cloud targets for rest-wake retry, and drains origin:wake on the receiver", async () => {
+    const deliverRemote = vi.fn(async () => "failed" as const);
+    const { service } = setup({ deliverRemote });
+    rememberExternalChat("remote:cloud-parent:parent-c", { scope: null, machineKey: "cloud-parent", machineName: "Cloud Parent", permissionLevel: "full-auto" });
+    rememberExternalChat("remote:laptop-parent:parent-l", { scope: null, machineKey: "laptop-parent", machineName: "MacBook", permissionLevel: "full-auto" });
+    rememberChildWakeToken("child-cloud", "tok-cloud");
+    rememberChildWakeToken("child-peer", "tok-peer");
+    rememberChildWakeToken("child-laptop", "tok-laptop");
+
+    const peerWake = wake("remote:cloud-parent:parent-c", "turn-peer", "child-peer");
+    peerWake.spawnKind = "peer";
+    peerWake.spawnCompletion = { ...peerWake.spawnCompletion, spawnKind: "peer" };
+
+    service.router.route(wake("remote:cloud-parent:parent-c", "turn-c", "child-cloud"));
+    service.router.route(peerWake);
+    service.router.route(wake("remote:laptop-parent:parent-l", "turn-l", "child-laptop"));
+    await service.pump();
+
+    const handedToQueue: Array<{ machineKey: string; parentChatSessionId: string; messageId: string; payload: unknown }> = [];
+    const handed = await service.handoffRemoteToCloudQueue(async (target) => {
+      if (target.machineKey === "cloud-parent") {
+        handedToQueue.push(target);
+        return "queued";
+      }
+      return "not_cloud";
+    });
+    expect(handed).toEqual({ queued: 1, remaining: 1 });
+    expect(handedToQueue).toHaveLength(1);
+    expect(handedToQueue[0]!.parentChatSessionId).toBe("parent-c");
+    // Peer notices are never handed to the waking cloud queue.
+    expect(handedToQueue.some((entry) => (entry.payload as { wake?: { childSessionId?: string } }).wake?.childSessionId === "child-peer")).toBe(false);
+    // Remaining non-cloud target still schedules a rest wake so it doesn't silently drop after 24 h asleep.
+    expect(outboxRestWakeAfterMs({ nextRetryAt: service.nextRemoteRetryAt(), onMac: false, now: 1_000_000 })).toBe(5 * 60_000);
+
+    // Receiving cloud computer drains `origin: "wake"` via `cloudChatMessageQueue` into `acceptRemoteWake`.
+    const queueHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-wake-queue-"));
+    dirs.push(queueHome);
+    const acceptRemoteWake = vi.fn(async () => "delivered" as const);
+    const reported: Array<{ messageId: string; state: string }> = [];
+    const queue = createCloudChatMessageQueue({
+      instanceId: "inst-receiver",
+      adeHome: queueHome,
+      logger: { info: () => {}, warn: () => {} },
+      api: async () => ({
+        computerMessages: async () => [{
+          messageId: handedToQueue[0]!.messageId,
+          machineKey: "cloud-parent",
+          chatId: "parent-c",
+          seq: 1,
+          state: "queued",
+          text: "",
+          attachments: [],
+          provider: null,
+          modelId: null,
+          signIn: null,
+          error: null,
+          launchId: null,
+          createdAt: 1,
+          updatedAt: 1,
+          projectId: null,
+          laneId: null,
+          clientSendId: handedToQueue[0]!.messageId,
+          targetKind: "chat",
+          origin: "wake",
+          remoteWake: handedToQueue[0]!.payload as never,
+        }],
+        claimComputerMessage: async () => ({}) as never,
+        reportComputerMessage: async (_inst: string, messageId: string, body: { state: string }) => {
+          reported.push({ messageId, state: body.state });
+          return {} as never;
+        },
+      }) as never,
+      locateChat: async () => null,
+      chatProvider: async () => null,
+      waitForChatIdle: async () => true,
+      sendChatMessage: async () => { throw new Error("must not send remote wake as plain chat text"); },
+      acceptRemoteWake,
+    });
+    const drained = await queue.drain("test");
+    expect(drained).toEqual({ listed: 1, done: true });
+    expect(acceptRemoteWake).toHaveBeenCalledWith(handedToQueue[0]!.payload);
+    expect(reported).toEqual([{ messageId: handedToQueue[0]!.messageId, state: "delivered" }]);
   });
 });
