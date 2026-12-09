@@ -1040,6 +1040,10 @@ export type CloudBootReportResult = {
    * an older server): the brain's own 3.
    */
   idleMinutes?: number;
+  /** Present and `false` when the brain reported database open failure on boot. */
+  dbHealthy?: boolean;
+  /** Rollback action taken when `dbHealthy` was `false` during an in-flight update. */
+  rollbackOutcome?: "none" | "rolled_back" | "blocked_db_compat" | "rollback_failed" | "no_earlier_version" | "settled_unreported";
 };
 
 /** What `POST /cloud/billing/checkout` answers. */

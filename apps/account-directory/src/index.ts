@@ -61,6 +61,7 @@ import { handleGithubAppRequest, isGithubAppRequest, type GithubAppEnv } from ".
 import { handleComposioRequest, isComposioRequest, type ComposioEnv } from "./composio/routes";
 import { runComposioCronCleanup } from "./composio/store";
 import { handleLatestReleasesRequest, isLatestReleasesRequest, type LatestReleasesEnv } from "./latestReleases";
+import { handleUpdatesRequest, isUpdatesRequest, type UpdatesEnv } from "./updates/manifestEndpoint";
 import { handleClientMinimumRequest, isClientMinimumRequest } from "./clientMinimum";
 import { handleAccountSelfDeleteRequest, isAccountSelfDeleteRequest } from "./accountSelfDelete";
 import { runGithubAppCron } from "./githubApp/grants";
@@ -76,7 +77,7 @@ import {
 
 type WorkerEnv = DiagnosticsEnv & UsageResearchEnv & ModelRegistryEnv & MusicDeveloperTokenEnv & JevBonusEnv
   & SignupAnalyticsEnv & SentryEnv & PostHogLogsEnv & CloudEnv & LaneShareEnv & AccountProjectEnv & GithubAppEnv
-  & ComposioEnv & LatestReleasesEnv & WelcomeEmailEnv & MachineGrantEnv & LifecycleEmailEnv;
+  & ComposioEnv & LatestReleasesEnv & UpdatesEnv & WelcomeEmailEnv & MachineGrantEnv & LifecycleEmailEnv;
 
 const WORKER_NAME = "ade-account-directory";
 
@@ -117,6 +118,9 @@ function route(request: Request, env: WorkerEnv, ctx?: ExecutionContext): Promis
   // "Update & restart" on other machines: account bearer, GET only, the
   // directory's exact-origin CORS for the web client.
   if (isLatestReleasesRequest(url)) return handleLatestReleasesRequest(request, env);
+  // App-agnostic Traffic Cop update manifests, rollout rings, account-wide
+  // track switch, instant kill switch, and owner admin routes (src/updates/).
+  if (isUpdatesRequest(url)) return handleUpdatesRequest(request, env);
   // DAEX Cloud's prices for the website (Pricing v3): public, no auth, CORS `*`.
   if (isPublicPricingRequest(url)) return handlePublicPricing(request, env);
   // Hosted PR proof media (`prProof.ts`): public unguessable read for GitHub camo and browsers.

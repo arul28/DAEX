@@ -2437,19 +2437,40 @@ const instanceRoutes: Record<string, (request: Request, env: CloudEnv, computer:
     await followAccountTrack(env, computer, now);
     return json(updateCheckOf(computer, await readUpdateTargets(env), now));
   },
-  "POST booted": async (request, env, computer, _provider, { now }) => {
+  "POST booted": async (request, env, computer, provider, { now }) => {
     const body = await readJson(request);
     if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
     const adeVersion = shortText(body.adeVersion, 64);
-    const { sleepWhenIdle, closedFreeWindow } = await recordBootReport(env, computer, adeVersion, now);
+    const dbHealthy = typeof body.dbHealthy === "boolean" ? body.dbHealthy : undefined;
+    const dbCompatLevel = typeof body.dbCompatLevel === "number" && Number.isInteger(body.dbCompatLevel) && body.dbCompatLevel > 0
+      ? body.dbCompatLevel
+      : undefined;
+    const dbHealthError = shortText(body.dbHealthError, 500);
+    const bootResult = await recordBootReport(env, computer, adeVersion, now, {
+      health: dbHealthy !== undefined || dbCompatLevel !== undefined || dbHealthError !== null
+        ? { dbHealthy, dbCompatLevel, dbHealthError }
+        : undefined,
+      provider,
+    });
+    const { sleepWhenIdle, closedFreeWindow } = bootResult;
+    if (!bootResult.dbHealthy) {
+      return json({
+        ok: true,
+        sleepWhenIdle: false,
+        dbHealthy: false,
+        rollbackOutcome: bootResult.rollbackOutcome,
+      });
+    }
     // Pricing v3: when an automatic update's free window just closed, metering begins now on the current price.
     if (closedFreeWindow) await syncComputerPrice(env as GravityEnv, computer, now);
-    // A DAEX Cloud Mac asks for no update: its next session starts on the channel written here.
-    await followAccountTrack(env, computer, now);
     // The message queue reads the features (`chatWakeFor`). Every report replaces them: an older image sends none.
     const features = featuresOf(body.features);
     await env.DB.prepare("update cloud_computers set ade_version = coalesce(?, ade_version), ade_version_at = ?, ade_features = ? where instance_id = ?")
       .bind(adeVersion, now, features, computer.instance_id).run();
+    if (adeVersion) computer.ade_version = adeVersion;
+    // A DAEX Cloud Mac asks for no update: its next session starts on the channel written here.
+    // Run after updating `computer.ade_version` so safe return-to-Stable sees the freshly reported version.
+    await followAccountTrack(env, computer, now);
     // A message queued before its first report (not known yet) that this DAEX can't drain fails now, with the update's words.
     if (!features?.split(",").includes("chat_queue")) {
       await env.DB.prepare("update cloud_chat_messages set state = 'failed', error = ?, updated_at = ? where instance_id = ? and via_launch = 0 and state = 'queued'")

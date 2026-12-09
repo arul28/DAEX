@@ -80,6 +80,7 @@ type MachineRow = {
   update_state_at: number | null;
   channel: string | null;
   ade_home: string | null;
+  running_version: string | null;
   last_seen_at: number | null;
   created_at: number | null;
 };
@@ -95,7 +96,7 @@ type MachineRow = {
 const MACHINE_ROW_COLUMNS = `user_id, machine_key, device_id, name, custom_name, platform, device_type,
            pubkey, reachable_endpoints, power, sleep_state, sleep_state_at,
            update_state, update_target_version, update_state_at,
-           channel, ade_home, last_seen_at, created_at`;
+           channel, ade_home, running_version, last_seen_at, created_at`;
 
 type ReachableEndpoint = {
   kind: "lan" | "tailnet" | "relay";
@@ -173,6 +174,8 @@ type RegisterInput = {
   adeHome: string | null;
   /** The update track it follows (`accountOnBeta`). Null from older hosts and cloud computers. */
   updateTrack: CloudUpdateChannel | null;
+  /** The running DAEX version reported on heartbeat (e.g. "1.2.142-beta.8"). Null from older hosts. */
+  runningVersion: string | null;
   retainRelayEndpoints: boolean;
   /**
    * Set only for a deliberate, user-initiated link — never on the periodic
@@ -238,6 +241,7 @@ type MachineRecord = {
   updateStateAt: number | null;
   channel: MachineInstallChannel | null;
   adeHome: string | null;
+  runningVersion: string | null;
   lastSeenAt: number | null;
   createdAt: number | null;
 };
@@ -512,6 +516,7 @@ function parseRegisterInput(value: unknown): RegisterInput | null {
   const channel = parseInstallChannel(value.channel);
   const adeHome = parseAdeHome(value.adeHome);
   const updateTrack = value.updateTrack === "stable" || value.updateTrack === "beta" ? value.updateTrack : null;
+  const runningVersion = boundedDisplayText(value.runningVersion, MAX_UPDATE_TARGET_VERSION_CHARS);
   const retainRelayEndpoints = value.retainRelayEndpoints ?? false;
   const pairing = value.pairing ?? false;
   const pairingGrant = optionalString(value, "pairingGrant");
@@ -553,6 +558,7 @@ function parseRegisterInput(value: unknown): RegisterInput | null {
     channel,
     adeHome,
     updateTrack,
+    runningVersion,
     retainRelayEndpoints,
     pairing,
     pairingGrant,
@@ -618,6 +624,7 @@ function machineRecord(row: MachineRow, now: number): MachineRecord {
     ...machineUpdateRecord(row, now),
     channel: parseInstallChannel(row.channel),
     adeHome: parseAdeHome(row.ade_home),
+    runningVersion: boundedDisplayText(row.running_version, MAX_UPDATE_TARGET_VERSION_CHARS),
     lastSeenAt: row.last_seen_at,
     createdAt: row.created_at,
   };
@@ -948,6 +955,7 @@ async function touchUnchangedMachine(
        and (? is null or sleep_state_at is ?)
        and (? is null or channel is ?)
        and (? is null or ade_home is ?)
+       and (? is null or running_version is ?)
        and update_track is ?
        -- The upsert always writes the update fields: an install beat stamps
        -- them, any other beat clears them. Only a beat with nothing to clear
@@ -969,6 +977,7 @@ async function touchUnchangedMachine(
     input.sleepStateAt, input.sleepStateAt,
     input.channel, input.channel,
     input.adeHome, input.adeHome,
+    input.runningVersion, input.runningVersion,
     input.updateTrack,
     input.updateState,
   ).run();
@@ -1041,7 +1050,7 @@ function upsertMachineStatement(
       user_id, machine_key, device_id, name, platform, device_type, pubkey,
       reachable_endpoints, power, sleep_state, sleep_state_at,
       last_seen_at, created_at, hardware_id, channel, ade_home,
-      update_state, update_target_version, update_state_at, custom_name, update_track
+      update_state, update_target_version, update_state_at, custom_name, update_track, running_version
     )
     -- A new row for an ADE Cloud computer lists under the computer's name
     -- (its lane), not its host name. The computer's metadata names the row
@@ -1051,7 +1060,7 @@ function upsertMachineStatement(
       (select nullif(trim(c.name), '') from cloud_computers c
         where c.user_id = ? and c.machine_key = ? and c.deleted_at is null
         order by c.created_at desc limit 1),
-      ?
+      ?, ?
      where (exists (select 1 from machines where user_id = ? and machine_key = ?)
         or (select count(*) from machines where user_id = ?) < ?)
        ${unlessForgotten ? "and not exists (select 1 from forgotten_machines where user_id = ? and machine_key = ?)" : ""}
@@ -1083,6 +1092,8 @@ function upsertMachineStatement(
       update_state_at = excluded.update_state_at,
       -- Not coalesced: the running build's word, and an older build has none.
       update_track = excluded.update_track,
+      -- Coalesced like channel/ade_home: older hosts omit it; newer beats update it.
+      running_version = coalesce(excluded.running_version, machines.running_version),
       reachable_endpoints = case
         when ? = 1
           and json_valid(machines.reachable_endpoints)
@@ -1133,6 +1144,7 @@ function upsertMachineStatement(
     args.userId,
     input.machineKey,
     input.updateTrack,
+    input.runningVersion,
     args.userId,
     input.machineKey,
     args.userId,
@@ -1290,6 +1302,7 @@ function registerInputRow(userId: string, input: RegisterInput, nowMs: number): 
     update_state_at: null,
     channel: input.channel,
     ade_home: input.adeHome,
+    running_version: input.runningVersion,
     last_seen_at: nowMs,
     created_at: null,
   };
