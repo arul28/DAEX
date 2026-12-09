@@ -81,11 +81,16 @@ describe("ADE Cloud iPhone on NoMac: one build at a time per phone", () => {
       expect(done()).toBe(true);
     };
 
-    // Both builds start at once: only the first build's request goes out.
+    const settle = async () => {
+      for (let turn = 0; turn < 200; turn += 1) await new Promise((resolve) => setImmediate(resolve));
+    };
+
+    // The first build's request is out (no job id yet) when a second build starts: the second waits.
     const first = driver.run(phone, input);
-    const second = driver.run(phone, input);
     const firstSettled = first.then(() => "answered", (error: { code?: string }) => error.code ?? "failed");
     await until(() => runAnswers.length === 1);
+    const second = driver.run(phone, input);
+    await settle();
     expect(events).toEqual(["app_run"]);
 
     // The first names its job: the second cancels it before its own request goes out.

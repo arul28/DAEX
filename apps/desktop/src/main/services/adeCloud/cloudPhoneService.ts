@@ -831,17 +831,19 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
    * so neither counts as building on NoMac (its driver still refuses there).
    */
   async function nextPhoneBuildsOnItself(builds: readonly CloudPhoneBuildNeed[]): Promise<boolean> {
-    if (held && (held.provider !== "nomac" || !builds.length)) return held.provider === "nomac";
+    // Read once: a stop or another chat may change the held phone while the state is read.
+    const heldNow = held;
+    if (heldNow && (heldNow.provider !== "nomac" || !builds.length)) return heldNow.provider === "nomac";
     const state = await (await provider()).phoneState!().catch((error: unknown) => {
       deps.logger?.warn?.("cloud_phone.builds_on_itself_read_failed", { error: error instanceof Error ? error.message : String(error) });
       return null;
     });
     // Past the line above, a held phone is NoMac's.
-    if (!state) return !!held;
+    if (!state) return !!heldNow;
     const lacking = (toolchain: CloudPhoneToolchain | undefined) => builds.some((need) => toolchain?.lacks?.includes(need));
     // A server from before Revyl names no provider: NoMac. A live phone's toolchain is its own.
     const livePhone = state.phone && state.phone.state !== "ended" ? state.phone : null;
-    const live = held?.provider ?? (livePhone ? livePhone.provider ?? "nomac" : null);
+    const live = heldNow?.provider ?? (livePhone ? livePhone.provider ?? "nomac" : null);
     if (live) return live === "nomac" && !lacking(state.toolchains?.[0]);
     const first = state.toolchains?.find((toolchain) => !lacking(toolchain)) ?? state.toolchains?.[0];
     return first?.buildsBeforePhone !== true;

@@ -98,7 +98,6 @@ export type RemoteWorkPrepareWithinResult = { prepared: RemoteWorkPrepareResult 
  */
 export type RemoteWorkPrepareOptions = { replacingApp?: boolean; describeCopy?: boolean };
 
-
 export type RemoteWorkPrepareResult = {
   path: string;
   created: boolean;

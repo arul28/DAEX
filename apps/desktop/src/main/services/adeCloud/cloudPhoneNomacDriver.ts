@@ -259,7 +259,16 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
    * of them untracked: the newer waits for the older's job id, cancels it,
    * then goes.
    */
-  type BuildSlot = { job: string | null; jobKnown: Promise<void>; known: () => void; cancelling: Promise<boolean> | null };
+  type BuildSlot = {
+    job: string | null;
+    jobKnown: Promise<void>;
+    known: () => void;
+    cancelling: Promise<boolean> | null;
+    /** Still uploading: no request has gone out yet. */
+    uploading: boolean;
+    /** A stop or a newer build came during the upload: the build never sends its request. */
+    stopped: boolean;
+  };
   const buildSlots = new Map<string, BuildSlot>();
   /** Each phone's slot is claimed one build at a time. */
   const buildClaims = new Map<string, Promise<void>>();
@@ -288,8 +297,10 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     try {
       await before;
       for (let current = buildSlots.get(id); current; current = buildSlots.get(id)) {
-        // Its upload or request is out: its job id (or its end) comes first.
+        // Its upload or request is out: its job id (or its end) comes first. One
+        // still uploading never sends its request, so it ends right after.
         if (!current.job) {
+          if (current.uploading) current.stopped = true;
           await current.jobKnown;
           continue;
         }
@@ -310,7 +321,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       }
       let known!: () => void;
       const jobKnown = new Promise<void>((resolve) => { known = resolve; });
-      const slot: BuildSlot = { job: null, jobKnown, known, cancelling: null };
+      const slot: BuildSlot = { job: null, jobKnown, known, cancelling: null, uploading: false, stopped: false };
       buildSlots.set(id, slot);
       return slot;
     } finally {
@@ -383,7 +394,10 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     let job: string | null = null;
     let reported = false;
     try {
+      if (slot) slot.uploading = true;
       const body = typeof args === "function" ? await args() : args;
+      if (slot) slot.uploading = false;
+      if (slot?.stopped) throw new CloudPhoneError(`${doing} was stopped before it started: a newer build or a stop replaced it.`, "job_cancelled");
       // Its limits run from its own request: waiting for an older build to stop doesn't count.
       const by = Date.now() + TOOL_WAIT_MS;
       let answer = await nomac(phone, "POST", `/tools/${name}`, body, newKey());
@@ -559,7 +573,12 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     async cancelRunningJob(phone) {
       const slot = buildSlots.get(phone.phoneId);
       if (!slot) return false;
-      // A build still uploading or waiting on its request names its job first (the service waits a few seconds at most).
+      // Still uploading: it never sends its request, so nothing runs yet to cancel.
+      if (slot.uploading) {
+        slot.stopped = true;
+        return false;
+      }
+      // Its request is out: it names its job first (the service waits a few seconds at most).
       if (!slot.job) await slot.jobKnown;
       if (!slot.job || buildSlots.get(phone.phoneId) !== slot) return false;
       // Still followed (and cancelled when its follower gives up) unless the cancel went through.

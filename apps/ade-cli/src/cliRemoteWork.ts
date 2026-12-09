@@ -192,6 +192,9 @@ export function asIsCodeReport(workCopy: unknown, local: RemoteWorkCopyHead | nu
       + `${remote.uncommitted ? ", on whatever uncommitted changes that copy has (an earlier sync's, or made there)" : ""}.`;
   } else if (remote.uncommitted) {
     warning = `Warning: ${where}'s copy is at your local HEAD ${yours} but has uncommitted changes of its own (an earlier sync's, or made there); --code as-is ran with them.`;
+  } else if (local.uncommitted === null || remote.uncommitted === null) {
+    // Unknown is never read as clean: that was the false success this warns against.
+    warning = `Warning: ${where}'s copy is at your local HEAD ${yours}, but couldn't check ${local.uncommitted === null ? "your checkout" : "that copy"} for uncommitted changes; --code as-is may not have run on exactly your files.`;
   }
   return {
     asIs: { remoteHead: remote, localHead: local, sameCommit, warning: warning && `${warning} ${AS_IS_SYNC_HINT}` },
@@ -203,7 +206,7 @@ const AS_IS_SYNC_HINT = "Drop --code as-is to sync your code first.";
 
 /** For an as-is call that failed: its answer carries no commit, and the failure may come from code that isn't yours. */
 export function asIsFailureWarning(where: string): string {
-  return `Warning: --code as-is ran on whatever commit ${where}'s copy is on, which may not be your local HEAD, so this failure may come from other code. ${AS_IS_SYNC_HINT}`;
+  return `Warning: if this ran on ${where}, --code as-is ran on whatever commit its copy is on, which may not be your local HEAD, so the failure may come from other code. ${AS_IS_SYNC_HINT}`;
 }
 
 /**

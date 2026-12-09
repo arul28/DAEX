@@ -773,12 +773,12 @@ export async function createMachineRemoteConnection(
     }
     const where = answered.machineName ?? machine;
     const { result } = answered;
-    if (isRecord(result) && (result.isError === true || result.ok === false)) {
-      printAsIsOnce(asIsFailureWarning(where));
+    const record = appleActionResult(result);
+    // A failed answer that still names its copy (a failed build) is reported like any other.
+    if (!record || !isRecord(record.workCopy)) {
+      if (isRecord(result) && (result.isError === true || result.ok === false)) printAsIsOnce(asIsFailureWarning(where));
       return result;
     }
-    const record = appleActionResult(result);
-    if (!record || !isRecord(record.workCopy)) return result;
     const { asIs, note } = asIsCodeReport(record.workCopy, readLocalCodeAtHead(roots.workspaceRoot), where);
     const line = asIs.warning ?? (options.json === true ? null : note);
     if (line) printAsIsOnce(line);
