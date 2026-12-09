@@ -666,7 +666,7 @@ used or warning/urgent disk pressure in `cloudDiskGrow.ts`), from the Android pa
 (a first emulator needs ~7.2 GB; `androidDiskGuard.ts`), by an agent
 (`daex cloud resize --free <GB>`, `cloud.grow_disk`, fit by `cloudDiskGrowFit`),
 or manually via same-size disk growth (`CloudTierChangeDialog` / `CloudTierChangeCard`
-with `focusDisk`, iOS `CloudServerClient.growDisk`). Before triggering a disruptive
+with `initialMode="disk"`, iOS `CloudServerClient.growDisk`). Before triggering a disruptive
 restart-grow, `cloudDiskGrow.ts` proactively prunes safe package/build caches
 (`.npm/_cacache`, `.cache`, pnpm/bun/yarn/gradle/cargo caches, Docker
 build cache; skipped during active setups/installs, 30-minute cooldown) and skips

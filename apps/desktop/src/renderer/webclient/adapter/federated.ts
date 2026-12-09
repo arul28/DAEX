@@ -497,15 +497,20 @@ export function createFederatedWebAdapter({
   });
 
   /** One adapter per binding the account answers, over a stand-in client that never dials. */
-  const accountAnsweredAdapterFor = (binding: RemoteBinding): AdeWebAdapter => {
+  const accountAnsweredAdapterFor = (
+    binding: RemoteBinding,
+    options?: { inheritActiveOrigin?: boolean },
+  ): AdeWebAdapter => {
     const existing = adaptersByBinding.get(binding.key);
     if (existing?.accountAnswered) return existing.adapter;
+    const inheritActiveOrigin = options?.inheritActiveOrigin !== false;
     const client = createAdeCloudSyncClient({
       binding,
       reader: adeCloudReader,
       scope: {
-        // A lane pin with no repository address reads for the tab's repository (as the desktop preload does).
-        origin: binding.gitOriginUrl ?? activeBinding?.gitOriginUrl ?? null,
+        // A lane pin with no repository address reads for the tab's repository (as the desktop preload does);
+        // a top-level resting tab uses only its own origin so it never leaks the previous tab's files.
+        origin: binding.gitOriginUrl ?? (inheritActiveOrigin ? activeBinding?.gitOriginUrl ?? null : null),
         machineKey: isAdeCloudBinding(binding) ? null : savedChatsMachineKey(binding.targetId),
       },
     });
@@ -722,7 +727,7 @@ export function createFederatedWebAdapter({
   /** Commits an account-answered resting binding (repository tab or machine-scoped resting folder) with no dial or wake. */
   const commitRestingBinding = (binding: RemoteBinding): RemoteBinding => {
     ++openSeq;
-    setCurrentAdapter(accountAnsweredAdapterFor(binding));
+    setCurrentAdapter(accountAnsweredAdapterFor(binding, { inheritActiveOrigin: false }));
     rememberBinding(binding);
     for (const listener of bindingListeners) listener(binding);
     for (const listener of projectListeners) listener(projectInfo(binding));
