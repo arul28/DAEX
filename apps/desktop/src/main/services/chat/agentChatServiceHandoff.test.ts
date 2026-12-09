@@ -4357,6 +4357,66 @@ describe("createAgentChatService", () => {
       expect(second.heldMessageIds).toEqual(["held-steer-1"]);
       expect(deliveries()).toHaveLength(deliveriesBefore);
       expect(mockState.droidPromptCalls).toHaveLength(2);
+      // The watch that started is answered from the record, never restarted
+      // (the person may have stopped it since); only the other is tried again.
+      expect(second.prWatchIds).toEqual(["watch-readable"]);
+      expect(prService.startMovedChatWatch.mock.calls.map(([, started]) => started.id))
+        .toEqual(["watch-readable", "watch-unreadable", "watch-unreadable"]);
+    });
+
+    it("a retry after the held messages' receipt was lost does not send them again", async () => {
+      installCleanCrossMachineGitFixture();
+      vi.mocked(detectAllAuth).mockResolvedValue([
+        { type: "cli-subscription", cli: "droid", path: "/usr/local/bin/droid", authenticated: true, verified: true },
+      ] as any);
+      const values = new Map<string, unknown>();
+      let receiptWrites = 0;
+      const db = {
+        getJson: vi.fn((key: string) => values.get(key) ?? null),
+        setJson: vi.fn((key: string, value: unknown) => {
+          // The first receipt write fails after the queue was saved and the message started.
+          if ((value as { heldMessagesQueuedAt?: string | null } | null)?.heldMessagesQueuedAt && receiptWrites++ === 0) {
+            throw new Error("The disk is full.");
+          }
+          values.set(key, structuredClone(value));
+        }),
+      };
+      const events: AgentChatEventEnvelope[] = [];
+      const { service } = createService({
+        db,
+        getLocalMachineKey: () => "machine-a",
+        onEvent: (event: AgentChatEventEnvelope) => events.push(event),
+      });
+      const original = await service.createSession({
+        laneId: "lane-1",
+        provider: "droid",
+        model: "custom:claude-sonnet-5-thinking-32000",
+        modelId: "droid/custom:claude-sonnet-5-thinking-32000",
+      });
+      seedContinuedCrossMachineMove(values, original.id);
+      const capsule = makeReturnBriefCapsule({
+        handoffId: "return-receipt-lost-1",
+        originalSessionId: original.id,
+        arrivalHandoffId: "original-handoff",
+      });
+      capsule.heldMessages = [{ steerId: "held-steer-1", text: "Also rename the flag once CI is green." }];
+      const fingerprint = createHash("sha256").update(stableStringify(capsule), "utf8").digest("hex");
+      const deliveries = () => events.filter((event) =>
+        event.event.type === "system_notice"
+        && event.event.steerId === "held-steer-1"
+        && event.event.message === "Delivering your queued message...");
+
+      await expect(service.acceptCrossMachineHandoff({ capsule, capsuleFingerprint: fingerprint })).rejects.toThrow("The disk is full.");
+      await vi.waitFor(() => expect(mockState.droidPromptCalls).toHaveLength(2));
+      await vi.waitFor(async () => expect((await service.getSessionSummary(original.id))?.status).toBe("idle"));
+      expect(deliveries()).toHaveLength(1);
+
+      // The retry finds it already sent: queued again on this idle chat, it
+      // would start sending before the call returns.
+      const retried = await service.acceptCrossMachineHandoff({ capsule, capsuleFingerprint: fingerprint });
+      expect(retried.heldMessageIds).toEqual(["held-steer-1"]);
+      expect(deliveries()).toHaveLength(1);
+      expect(mockState.droidPromptCalls).toHaveLength(2);
     });
 
     it("runs lane setup only for lanes this import created and reclaims it after a crash", async () => {

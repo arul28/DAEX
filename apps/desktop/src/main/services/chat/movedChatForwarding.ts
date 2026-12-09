@@ -41,6 +41,13 @@ import {
  */
 export type MovedChatForwardResult = "forwarded" | "not_forwardable" | "unsaved";
 
+/**
+ * What passing DAEX's own message to a chat came to (`passMessageToMovedChat`):
+ * a forward's result, `queued` while its move is being sent, or `not_moved`
+ * when the chat is here and the caller sends it as usual.
+ */
+export type PassMessageToMovedChatResult = MovedChatForwardResult | "queued" | "not_moved";
+
 /** What a warning on a moved chat's old copy calls the thing it holds. */
 export type NotPassedOnNoun = "report" | "answer" | "message" | "notice";
 
@@ -71,6 +78,8 @@ export function createMovedChatForwarding(deps: {
   moveLock: (sessionId: string, path: "chat_wait" | "message_session") => CrossMachineMoveLock | null;
   /** The chat's move lock, read quietly (a chat being deleted). */
   readMoveLock: (sessionId: string) => CrossMachineMoveLock | null;
+  /** The chat's move to another machine is being sent right now. */
+  moveSending: (sessionId: string) => boolean;
   /** A warning on a chat here; nothing for one that is gone. */
   emitWarning: (sessionId: string, message: string, detail?: AgentChatNoticeDetail) => void;
 }) {
@@ -154,7 +163,9 @@ export function createMovedChatForwarding(deps: {
    * per `forwardId`. Who queued it (`messageSourceNote`) travels in the text,
    * since the metadata that says so stays here. One that can't be passed on,
    * including one longer than the wire keeps, is left whole on this copy.
-   * `not_moved`: the chat is here; send it as usual.
+   * While the move is being sent it is `queued` in the brain's outbox, which
+   * holds it until the move ends, then passes it on, or delivers it here if
+   * the move failed. `not_moved`: the chat is here; send it as usual.
    */
   const passMessageToMovedChat = (input: {
     sessionId: string;
@@ -162,13 +173,19 @@ export function createMovedChatForwarding(deps: {
     forwardId: string;
     text: string;
     metadata?: AgentChatEventMetadata | null;
-  }): MovedChatForwardResult | "not_moved" => {
+  }): PassMessageToMovedChatResult => {
     const lock = deps.moveLock(input.sessionId, input.reason === "chat_wait" ? "chat_wait" : "message_session");
-    if (!lock) return "not_moved";
+    const sending = !lock && deps.moveSending(input.sessionId);
+    if (!lock && !sending) return "not_moved";
     // No "read that chat" pointer: the sender's chat is not on that machine.
     const sourceNote = messageSourceNote(input.metadata, (id) => externalChatContext(id)?.machineName, { readHint: false });
     const text = sourceNote ? `${sourceNote}\n\n${input.text}` : input.text;
     const wake = hostMessageWake({ reason: input.reason, forwardId: input.forwardId, text, title: BRAND.NAME, projectRoot: deps.projectRoot });
+    if (!lock) {
+      // Too long for the wire, or no outbox: the caller's own retry runs.
+      if (!wake) return "unsaved";
+      return getExternalParentRouter()?.queueLocal?.({ ...wake, parentSessionId: input.sessionId }) === true ? "queued" : "unsaved";
+    }
     const forwarded = wake ? forwardToMovedParent(input.sessionId, lock, wake) : "not_forwardable";
     if (forwarded === "not_forwardable") {
       noteNotPassedOn(input.sessionId, { text, noun: "message", machineName: lock.targetMachineName, reason: "not_forwardable" });

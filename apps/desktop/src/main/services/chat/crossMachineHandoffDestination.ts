@@ -66,10 +66,17 @@ export type CrossMachineHandoffRecord = {
    */
   forkMaterializedAt?: string | null;
   /**
-   * Set once `capsule.heldMessages` joined the chat's queue. A retry answers
-   * with their ids and does not queue them again (they may have sent).
+   * Set once `capsule.heldMessages` joined the chat's queue, saved to disk. A
+   * retry answers with their ids and does not queue them again (they may
+   * have sent).
    */
   heldMessagesQueuedAt?: string | null;
+  /**
+   * The ids of `capsule.prWatches` this machine started, each added as it
+   * starts. A retry answers with them and leaves those watches alone: the
+   * person may have stopped one or changed its mode since.
+   */
+  startedPrWatchIds?: string[] | null;
 };
 
 const RETURN_STEPS = ["lane_ready", "provider_replaced", "transcript_appended", "unlocked", "complete"] as const;
@@ -299,6 +306,9 @@ export function createCrossMachineHandoffDestination<TManaged extends { session:
       lastError: typeof record.lastError === "string" ? record.lastError : null,
       forkMaterializedAt: typeof record.forkMaterializedAt === "string" ? record.forkMaterializedAt : null,
       heldMessagesQueuedAt: typeof record.heldMessagesQueuedAt === "string" ? record.heldMessagesQueuedAt : null,
+      startedPrWatchIds: Array.isArray(record.startedPrWatchIds)
+        ? record.startedPrWatchIds.filter((id): id is string => typeof id === "string")
+        : null,
     };
   };
 

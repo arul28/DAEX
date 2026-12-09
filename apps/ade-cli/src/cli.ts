@@ -36222,6 +36222,40 @@ async function runServe(
         return null;
       }
     };
+    // One wake to the account's queue, or a question about one it holds: a rest's
+    // hand-off and the awake asks below send the same thing.
+    const enqueueCloudQueueWake = (
+      api: import("../../desktop/src/shared/cloudApiClient").CloudApiClient,
+      deadline: number,
+    ) => async (
+      target: import("./services/chat/crossScopeChats").CloudQueueWakeHandoffTarget,
+    ): Promise<import("./services/chat/crossScopeChats").CloudQueueWakeHandoffResult> => {
+      const timeLeft = deadline - Date.now();
+      if (timeLeft <= 0) return "failed";
+      try {
+        const answer = await api.sendChatWakeMessage(
+          target.machineKey,
+          target.parentChatSessionId,
+          { messageId: target.messageId, remoteWake: target.payload },
+          { timeoutMs: timeLeft },
+        );
+        // A message id the account already keeps is answered with that
+        // stored message, and nothing is queued or woken: how a later ask
+        // learns what became of a wake. An answer without a state: as before.
+        const state = answer?.message?.state;
+        if (state === "delivered") return "delivered";
+        if (state === "failed" || state === "cancelled") {
+          return { undelivered: readRemoteWakeUndeliveredReason(answer.message.error) };
+        }
+        return state === "queued" || state === "sending" || state === "waiting_for_sign_in" ? "held" : "queued";
+      } catch (error) {
+        const { CloudApiError } = await import("../../desktop/src/shared/cloudApiClient");
+        if (error instanceof CloudApiError && (error.status === 404 || error.status === 409)) {
+          return "not_cloud";
+        }
+        return "failed";
+      }
+    };
     const restSave = createCloudRestSave({
       adeHome: layout.adeDir,
       instanceId: cloudInstanceId,
@@ -36250,35 +36284,11 @@ async function runServe(
       },
       ...(crossScopeChats
         ? {
-            handoffRemoteWakes: async (api, { deadline, stillIdle }) => {
-              const { CloudApiError } = await import("../../desktop/src/shared/cloudApiClient");
-              return await crossScopeChats.handoffRemoteToCloudQueue(async (target) => {
-                const timeLeft = deadline - Date.now();
-                if (timeLeft <= 0) return "failed";
-                try {
-                  const answer = await api.sendChatWakeMessage(
-                    target.machineKey,
-                    target.parentChatSessionId,
-                    { messageId: target.messageId, remoteWake: target.payload },
-                    { timeoutMs: timeLeft },
-                  );
-                  // A message id the account already keeps is answered with that
-                  // stored message, and nothing is queued or woken: how a later rest
-                  // learns what became of a wake. An answer without a state: as before.
-                  const state = answer?.message?.state;
-                  if (state === "delivered") return "delivered";
-                  if (state === "failed" || state === "cancelled") {
-                    return { undelivered: readRemoteWakeUndeliveredReason(answer.message.error) };
-                  }
-                  return state === "queued" || state === "sending" || state === "waiting_for_sign_in" ? "held" : "queued";
-                } catch (error) {
-                  if (error instanceof CloudApiError && (error.status === 404 || error.status === 409)) {
-                    return "not_cloud";
-                  }
-                  return "failed";
-                }
-              }, { shouldContinue: () => stillIdle() && Date.now() < deadline });
-            },
+            handoffRemoteWakes: async (api, { deadline, stillIdle }) =>
+              await crossScopeChats.handoffRemoteToCloudQueue(
+                enqueueCloudQueueWake(api, deadline),
+                { shouldContinue: () => stillIdle() && Date.now() < deadline },
+              ),
           }
         : {}),
       backupLanes: laneBackup.createBackupLaneLister({
@@ -36373,6 +36383,32 @@ async function runServe(
     const drainTimer = setTimeout(drainAtStart, 15_000);
     drainTimer.unref?.();
     brainAccountAuthService.onSignedIn(drainAtStart);
+    // Wakes an earlier rest handed to the account's queue: asked about at start
+    // and hourly while awake, as each rest asks, so a computer that woke and
+    // stays up past the ask window still learns of a report that never arrived.
+    // Only while one is held and the account is signed in: otherwise nothing is sent.
+    if (crossScopeChats) {
+      const scoped = crossScopeChats;
+      let asking = false;
+      const askHandedOffWakes = async (): Promise<void> => {
+        if (asking || !scoped.hasHandedOffWakes()) return;
+        asking = true;
+        try {
+          const api = await accountCloudApi();
+          if (!api) return;
+          const deadline = Date.now() + 60_000;
+          await scoped.askAboutHandedOffWakes(enqueueCloudQueueWake(api, deadline), { shouldContinue: () => Date.now() < deadline });
+        } catch (error) {
+          headlessProjectLogger.warn("cross_scope_chats.cloud_queue_ask_failed", { error: error instanceof Error ? error.message : String(error) });
+        } finally {
+          asking = false;
+        }
+      };
+      const askAtStart = setTimeout(() => { void askHandedOffWakes(); }, 15_000);
+      askAtStart.unref?.();
+      brainAccountAuthService.onSignedIn(() => { void askHandedOffWakes(); });
+      setInterval(() => { void askHandedOffWakes(); }, 60 * 60_000).unref?.();
+    }
   }
 
   // Every brain: the account lane index (accountLaneIndexPublisher.ts). Each

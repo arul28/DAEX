@@ -12,7 +12,7 @@ function harness(
   overrides: Partial<Pick<
     Parameters<typeof createChatWaitRegistry>[0],
     | "callerToldOfUserWait" | "callerIsLiveHere" | "wakeDeferred" | "isAgentCliSession" | "messageSession"
-    | "getMovedAwayTarget" | "forwardToMovedChat"
+    | "getMovedAwayTarget" | "passMessageToMovedChat"
   >> = {},
 ) {
   const summaries = new Map<string, Summary>(Object.entries(initial));
@@ -32,7 +32,9 @@ function harness(
     describeTarget: async (sessionId) => `- ${sessionId}`,
     sessionExists: (sessionId) => summaries.has(sessionId),
     messageSession: async (args) => { sent.push(args); },
-    forwardToMovedChat: () => "not_moved",
+    passMessageToMovedChat: () => "not_moved",
+    getMovedAwayTarget: () => null,
+    moveSending: () => false,
     ownedByAnotherBrain: (sessionId) => ownedByAnotherBrain.has(sessionId),
     assertDeliverableHere: (sessionId) => {
       if (ownedByAnotherBrain.has(sessionId)) throw new Error(`${sessionId} runs under another brain`);
@@ -108,7 +110,7 @@ describe("chatWaitRegistry", () => {
       new Set(),
       {
         getMovedAwayTarget: (sessionId) => (sessionId === "caller" ? moved : null),
-        forwardToMovedChat: (input) => {
+        passMessageToMovedChat: (input) => {
           if (input.sessionId !== "caller") return "not_moved";
           forwarded.push(input);
           return "forwarded";

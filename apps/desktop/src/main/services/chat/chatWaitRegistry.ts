@@ -10,6 +10,7 @@ import {
 import type { AgentChatMessageSessionArgs } from "../../../shared/types";
 import { isHeldForChatMove, type CrossMachineMoveLock } from "../../../shared/crossMachineMoveLock";
 import type { Logger } from "../logging/logger";
+import type { PassMessageToMovedChatResult } from "./movedChatForwarding";
 
 /**
  * Event-driven chat waits.
@@ -101,27 +102,29 @@ export type ChatWaitRegistryDeps = {
    */
   ownedByAnotherBrain: (sessionId: string) => boolean;
   /** Where a chat continues after it moved to another machine; null while it is here. */
-  getMovedAwayTarget?: (sessionId: string) => CrossMachineMoveLock | null;
+  getMovedAwayTarget: (sessionId: string) => CrossMachineMoveLock | null;
   /**
    * Pass a wake or a queued prompt on to its chat when that chat moved to
    * another machine, so a wait whose chat moved still fires, and times out,
    * on time. `forwardId` is stable for one message, so a retry lands once;
-   * `metadata` says who queued it. `not_forwardable`: a notice with the
-   * message was left on the copy here instead. `unsaved`: nothing was
-   * written, try again. `not_moved`: the chat is here; deliver it here.
+   * `metadata` says who queued it. `queued`: its move is being sent, and the
+   * brain's outbox delivers it wherever the chat ends up. `not_forwardable`:
+   * a notice with the message was left on the copy here instead. `unsaved`:
+   * nothing was written, try again. `not_moved`: the chat is here; deliver
+   * it here.
    */
-  forwardToMovedChat: (input: {
+  passMessageToMovedChat: (input: {
     sessionId: string;
     forwardId: string;
     text: string;
     metadata?: AgentChatMessageSessionArgs["metadata"];
-  }) => "forwarded" | "not_forwardable" | "unsaved" | "not_moved";
+  }) => PassMessageToMovedChatResult;
   /**
    * Whether the chat's move to another machine is being sent right now. Its
    * waiters are held, neither fired nor timed out, until the move ends: they
    * then go on to the moved chat, or, if the move failed, are delivered here.
    */
-  moveSending?: (sessionId: string) => boolean;
+  moveSending: (sessionId: string) => boolean;
   /**
    * Throws when another live brain runs the chat a new waiter would deliver
    * to. Only that brain can deliver it, and it reads waiters at startup only,
@@ -211,7 +214,7 @@ export function createChatWaitRegistry(deps: ChatWaitRegistryDeps) {
    * message, so a forward tried again lands once.
    */
   const deliver = async (args: AgentChatMessageSessionArgs, forwardId: string): Promise<void> => {
-    const forwarded = deps.forwardToMovedChat({
+    const forwarded = deps.passMessageToMovedChat({
       sessionId: args.sessionId,
       forwardId,
       text: args.text,
@@ -311,7 +314,7 @@ export function createChatWaitRegistry(deps: ChatWaitRegistryDeps) {
       && deps.callerIsLiveHere
       && !deps.callerIsLiveHere(callerSessionId)
       // A caller that moved to another machine is told there (`deliver`).
-      && !deps.getMovedAwayTarget?.(callerSessionId)
+      && !deps.getMovedAwayTarget(callerSessionId)
     ) {
       // Not recorded: if the caller ever runs here, the next check tells it.
       return null;
@@ -377,7 +380,7 @@ export function createChatWaitRegistry(deps: ChatWaitRegistryDeps) {
   /**
    * This brain fires the waiter: its chat does not run on another brain. A
    * chat that moved to another machine took no waits along, so they fire here
-   * and go on to it there (`forwardToMovedChat`); held here, a wait never
+   * and go on to it there (`passMessageToMovedChat`); held here, a wait never
    * timed out and fired days later, once the chat came back.
    */
   const firesHere = (waiter: ChatWaiter): boolean => {
@@ -396,7 +399,7 @@ export function createChatWaitRegistry(deps: ChatWaitRegistryDeps) {
       const deliverTo = deliverToOf(waiter);
       // Its chat is being moved: held, even past its deadline, until the move
       // ends and it can go to the chat wherever it then is.
-      if (deliverTo && deps.moveSending?.(deliverTo)) continue;
+      if (deliverTo && deps.moveSending(deliverTo)) continue;
       // A text queued for a tracked agent CLI is always due (see
       // `isAgentCliSession`): only `wakeDeferred` below holds it.
       const cliText = isQueuedCliTextWaiter(waiter) && deps.isAgentCliSession?.(waiter.action.sessionId) === true;

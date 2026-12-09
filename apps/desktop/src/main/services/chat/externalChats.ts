@@ -25,6 +25,7 @@ import { readPermissionLevel, type PermissionLevel } from "../../../shared/permi
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
 import type { AgentChatHostContinuationReason, AgentChatSpawnCompletion } from "../../../shared/types/chat";
 import { writeFileAtomic } from "../state/durableFile";
+import { withSyncFileLock } from "../state/syncFileLock";
 import { cutTextAtCodePoint } from "../../../shared/codePointText";
 
 /**
@@ -109,11 +110,23 @@ export type DeletedMovedCopy = {
 const deletedMovedCopies = new Map<string, DeletedMovedCopy>();
 let storePath: string | null = null;
 let loaded = false;
+/**
+ * Brains that share one home share this file. A lookup that misses reads it
+ * again, since another brain may have saved the entry since, but at most this
+ * often, so a lookup that keeps missing (a chat that is simply not external)
+ * never reads the disk in a loop.
+ */
+const MISS_REREAD_MS = 5_000;
+let missRereadAt = 0;
+/** The file as this process last read or wrote it, so a miss never parses an unchanged one again. */
+let storeStamp = "";
 
 /** Persist the registry at `filePath` (the brain's machine state dir). */
 export function configureExternalChatStore(filePath: string | null): void {
   storePath = filePath;
   loaded = false;
+  missRereadAt = 0;
+  storeStamp = "";
   externalChats.clear();
   childWakeTokens.clear();
   movedParentWakeTokens.clear();
@@ -132,17 +145,40 @@ function readContext(value: unknown): ExternalChatContext | null {
   };
 }
 
-function load(): void {
-  if (loaded) return;
-  loaded = true;
-  if (!storePath) return;
+type TokenUse = { token: string; usedAt: number };
+
+type StoredExternalChats = {
+  chats: Map<string, ExternalChatContext>;
+  childWakeTokens: Map<string, TokenUse>;
+  movedParentWakeTokens: Map<string, TokenUse>;
+  deletedMovedCopies: Map<string, DeletedMovedCopy>;
+};
+
+/** Changes with every write: the atomic rename gives the file a new identity each time. */
+function stampOf(filePath: string): string {
   try {
-    const raw = JSON.parse(fs.readFileSync(storePath, "utf8")) as unknown;
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+    const stat = fs.statSync(filePath);
+    return `${stat.ino}:${stat.mtimeMs}:${stat.size}`;
+  } catch {
+    return "";
+  }
+}
+
+/** The file's entries; none when it is missing or unreadable. */
+function readStore(filePath: string): StoredExternalChats {
+  const store: StoredExternalChats = {
+    chats: new Map(),
+    childWakeTokens: new Map(),
+    movedParentWakeTokens: new Map(),
+    deletedMovedCopies: new Map(),
+  };
+  try {
+    const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return store;
     const stored = raw as { chats?: unknown; childWakeTokens?: unknown; movedParentWakeTokens?: unknown; deletedMovedCopies?: unknown };
     for (const [id, value] of Object.entries(stored.chats && typeof stored.chats === "object" ? stored.chats : {})) {
       const context = readContext(value);
-      if (context) externalChats.set(id, context);
+      if (context) store.chats.set(id, context);
     }
     for (const [childId, token] of Object.entries(
       stored.childWakeTokens && typeof stored.childWakeTokens === "object" ? stored.childWakeTokens : {},
@@ -150,7 +186,7 @@ function load(): void {
       // Older stores kept the bare token; it counts as used now.
       const record = typeof token === "string" ? { token, usedAt: Date.now() } : token as { token?: unknown; usedAt?: unknown };
       if (typeof record?.token === "string" && record.token) {
-        childWakeTokens.set(childId, {
+        store.childWakeTokens.set(childId, {
           token: record.token,
           usedAt: typeof record.usedAt === "number" ? record.usedAt : Date.now(),
         });
@@ -161,7 +197,7 @@ function load(): void {
     )) {
       const record = token as { token?: unknown; usedAt?: unknown } | null;
       if (typeof record?.token === "string" && record.token) {
-        movedParentWakeTokens.set(key, {
+        store.movedParentWakeTokens.set(key, {
           token: record.token,
           usedAt: typeof record.usedAt === "number" ? record.usedAt : Date.now(),
         });
@@ -176,7 +212,7 @@ function load(): void {
         && typeof record.machineKey === "string" && record.machineKey
         && typeof record.wakeToken === "string" && record.wakeToken
       ) {
-        deletedMovedCopies.set(sessionId, {
+        store.deletedMovedCopies.set(sessionId, {
           movedChatId: record.movedChatId,
           machineKey: record.machineKey,
           machineName: typeof record.machineName === "string" ? record.machineName : null,
@@ -190,24 +226,102 @@ function load(): void {
     // Missing or unreadable: start empty. Losing it costs a ceiling (the child
     // falls back to `ask`) or a wake route, never a wrong grant.
   }
+  return store;
+}
+
+/** Each key's newer entry of the two (this process's on a tie). */
+function mergeNewer<T>(mine: Map<string, T>, theirs: Map<string, T>, timeOf: (entry: T) => number): boolean {
+  let changed = false;
+  for (const [key, entry] of theirs) {
+    const kept = mine.get(key);
+    if (!kept || timeOf(entry) > timeOf(kept)) {
+      mine.set(key, entry);
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+/** Another brain's entries merged into this process's, newer entry per key. */
+function mergeStore(stored: StoredExternalChats): void {
+  if (mergeNewer(externalChats, stored.chats, (context) => context.updatedAt)) {
+    // Oldest first again, as `evictOldest` reads it: a merged entry lands at
+    // the end, or keeps an older one's place.
+    const ordered = [...externalChats].sort((left, right) => left[1].updatedAt - right[1].updatedAt);
+    externalChats.clear();
+    for (const [id, context] of ordered) externalChats.set(id, context);
+  }
+  mergeNewer(childWakeTokens, stored.childWakeTokens, (entry) => entry.usedAt);
+  mergeNewer(movedParentWakeTokens, stored.movedParentWakeTokens, (entry) => entry.usedAt);
+  mergeNewer(deletedMovedCopies, stored.deletedMovedCopies, (entry) => entry.usedAt);
+}
+
+/** The count and age limits, applied again once another brain's entries are merged in. */
+function evictAfterMerge(): void {
+  evictOldest();
+  const at = Date.now();
+  for (const entries of [childWakeTokens, movedParentWakeTokens, deletedMovedCopies] as Array<Map<string, { usedAt: number }>>) {
+    for (const [key, entry] of entries) {
+      if (at - entry.usedAt > CHILD_WAKE_TOKEN_UNUSED_MS) entries.delete(key);
+    }
+  }
+}
+
+function load(): void {
+  if (loaded) return;
+  loaded = true;
+  if (!storePath) return;
+  storeStamp = stampOf(storePath);
+  mergeStore(readStore(storePath));
+}
+
+/**
+ * `map`'s entry for `key`. On a miss the file is read again, at most every
+ * `MISS_REREAD_MS` and only when it changed: another brain on this home may
+ * have saved the entry (a deleted copy's route, a token) since this one read.
+ */
+function lookup<T>(map: Map<string, T>, key: string): T | undefined {
+  load();
+  const found = map.get(key);
+  if (found !== undefined || !storePath) return found;
+  const at = Date.now();
+  if (at - missRereadAt < MISS_REREAD_MS) return undefined;
+  missRereadAt = at;
+  const stamp = stampOf(storePath);
+  if (stamp === storeStamp) return undefined;
+  storeStamp = stamp;
+  mergeStore(readStore(storePath));
+  evictAfterMerge();
+  return map.get(key);
 }
 
 /**
  * False when the write failed. The in-memory copy still serves this process,
  * and every later save writes all of it again; until one lands, a restart
  * loses what changed.
+ *
+ * Brains that share one home share this file: under its lock, the file is
+ * read again and merged in (newer entry per key) before the write, so one
+ * brain's save never erases a route or token another saved since it read.
  */
 function save(): boolean {
   if (!storePath) return true;
+  const filePath = storePath;
   try {
-    fs.mkdirSync(path.dirname(storePath), { recursive: true, mode: 0o700 });
-    writeFileAtomic(storePath, JSON.stringify({
-      chats: Object.fromEntries(externalChats),
-      childWakeTokens: Object.fromEntries(childWakeTokens),
-      ...(movedParentWakeTokens.size ? { movedParentWakeTokens: Object.fromEntries(movedParentWakeTokens) } : {}),
-      ...(deletedMovedCopies.size ? { deletedMovedCopies: Object.fromEntries(deletedMovedCopies) } : {}),
-    }), { mode: 0o600 });
-    return true;
+    fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+    return withSyncFileLock(`${filePath}.lock`, () => {
+      mergeStore(readStore(filePath));
+      evictAfterMerge();
+      writeFileAtomic(filePath, JSON.stringify({
+        chats: Object.fromEntries(externalChats),
+        childWakeTokens: Object.fromEntries(childWakeTokens),
+        ...(movedParentWakeTokens.size ? { movedParentWakeTokens: Object.fromEntries(movedParentWakeTokens) } : {}),
+        ...(deletedMovedCopies.size ? { deletedMovedCopies: Object.fromEntries(deletedMovedCopies) } : {}),
+      }), { mode: 0o600 });
+      // Still under the lock: no other brain's version of the file gets this stamp.
+      storeStamp = stampOf(filePath);
+      return true;
+    });
   } catch {
     return false;
   }
@@ -244,8 +358,7 @@ export function rememberExternalChat(
 }
 
 export function externalChatContext(sessionId: string): ExternalChatContext | null {
-  load();
-  return externalChats.get(sessionId.trim()) ?? null;
+  return lookup(externalChats, sessionId.trim()) ?? null;
 }
 
 /**
@@ -296,8 +409,7 @@ export function rememberChildWakeToken(childSessionId: string, token: string): v
 }
 
 export function childWakeToken(childSessionId: string): string | null {
-  load();
-  const entry = childWakeTokens.get(childSessionId.trim());
+  const entry = lookup(childWakeTokens, childSessionId.trim());
   if (!entry) return null;
   const at = Date.now();
   if (at - entry.usedAt > CHILD_WAKE_TOKEN_TOUCH_MS) {
@@ -335,8 +447,7 @@ export function rememberMovedParentWakeToken(
 }
 
 export function movedParentWakeToken(sourceParentSessionId: string, targetSessionId: string): string | null {
-  load();
-  const entry = movedParentWakeTokens.get(movedParentTokenKey(sourceParentSessionId, targetSessionId));
+  const entry = lookup(movedParentWakeTokens, movedParentTokenKey(sourceParentSessionId, targetSessionId));
   if (!entry) return null;
   const at = Date.now();
   if (at - entry.usedAt > CHILD_WAKE_TOKEN_TOUCH_MS) {
@@ -364,8 +475,7 @@ export function rememberForwardedParentWakeToken(foreignTargetParentId: string, 
 }
 
 export function forwardedParentWakeToken(foreignTargetParentId: string): string | null {
-  load();
-  const entry = movedParentWakeTokens.get(`target:${foreignTargetParentId.trim()}`);
+  const entry = lookup(movedParentWakeTokens, `target:${foreignTargetParentId.trim()}`);
   if (!entry) return null;
   const at = Date.now();
   if (at - entry.usedAt > CHILD_WAKE_TOKEN_TOUCH_MS) {
@@ -400,8 +510,7 @@ export function rememberDeletedMovedCopy(sessionId: string, copy: Omit<DeletedMo
  * Null when `sessionId` is no such copy.
  */
 export function movedChatOfDeletedCopy(sessionId: string): { movedChatId: string; machineName: string | null; projectRoot: string } | null {
-  load();
-  const entry = deletedMovedCopies.get(sessionId.trim());
+  const entry = lookup(deletedMovedCopies, sessionId.trim());
   if (!entry) return null;
   const at = Date.now();
   if (at - entry.usedAt > CHILD_WAKE_TOKEN_TOUCH_MS) {
@@ -644,7 +753,9 @@ export type ExternalParentRouter = {
  * disk; `failed` when it is not, so it is tried again rather than acknowledged
  * and lost on a restart. Null when the parent is no such copy: the caller
  * calls it gone. `childProjectRoot` is the child's own root when the caller
- * knows it (a failure notice finds the child there); else the copy's.
+ * knows it (a failure notice finds the child there); else the copy's. Queued
+ * as passed on by the copy (`forwardedFrom`), so it carries the move's
+ * forwarding token; the copy is gone, so no failure is noted on it.
  */
 export function routePastDeletedCopy(
   outboxRouter: ExternalParentRouter,
@@ -656,7 +767,7 @@ export function routePastDeletedCopy(
   if (!moved || moved.movedChatId === parentSessionId) return null;
   const routed = outboxRouter.route(
     { ...wake, parentSessionId: moved.movedChatId, childProjectRoot: childProjectRoot?.trim() || moved.projectRoot },
-    { durable: true },
+    { durable: true, forwardedFrom: parentSessionId },
   );
   return { movedChatId: moved.movedChatId, result: routed ? "delivered" : "failed" };
 }

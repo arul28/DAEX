@@ -10,7 +10,9 @@ import {
 } from "./crossScopeChats";
 import { MachineNotFoundError } from "../account/machineBridge";
 import {
+  childWakeToken,
   configureExternalChatStore,
+  movedChatOfDeletedCopy,
   rememberChildWakeToken,
   rememberExternalChat,
   rememberForwardedParentWakeToken,
@@ -866,5 +868,40 @@ describe("cross-scope chat wakes", () => {
     await expect(brainC.service.acceptRemoteWake(forwarded("moved-b", "tok-b", "turn-2"))).resolves.toBe("delivered");
     await expect(brainC.service.acceptRemoteWake(forwarded("moved-a", "tok-a", "turn-3"))).resolves.toBe("delivered");
     expect(destProject.chats.deliverExternalChildCompletion).toHaveBeenCalledTimes(3);
+  });
+
+  it("finds a deleted copy's route and a token another brain on the home saved, and never erases them with its own save", () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-external-chats-"));
+    dirs.push(stateDir);
+    const storeFile = path.join(stateDir, "external-chats.json");
+    // Another brain's save: a read-merge-write of its own, with an atomic rename.
+    const otherBrainSaves = (change: (stored: Record<string, Record<string, unknown>>) => void) => {
+      const stored = JSON.parse(fs.readFileSync(storeFile, "utf8")) as Record<string, Record<string, unknown>>;
+      change(stored);
+      fs.writeFileSync(`${storeFile}.other`, JSON.stringify(stored));
+      fs.renameSync(`${storeFile}.other`, storeFile);
+    };
+    configureExternalChatStore(storeFile);
+    rememberChildWakeToken("child-here", "tok-here");
+    otherBrainSaves((stored) => {
+      stored.childWakeTokens!["child-there"] = { token: "tok-there", usedAt: Date.now() };
+      stored.deletedMovedCopies = {
+        "old-copy": { movedChatId: "remote:box:moved", machineKey: "box", machineName: "Box", wakeToken: "tok-move", projectRoot: "/projects/b", usedAt: Date.now() },
+      };
+    });
+    // This brain read the file before that save, and saves again.
+    rememberChildWakeToken("child-later", "tok-later");
+
+    // A brain starting now finds all of it.
+    configureExternalChatStore(storeFile);
+    expect(childWakeToken("child-there")).toBe("tok-there");
+    expect(childWakeToken("child-here")).toBe("tok-here");
+    expect(childWakeToken("child-later")).toBe("tok-later");
+    // One saved after this brain read the file: its miss reads the file again.
+    otherBrainSaves((stored) => {
+      stored.childWakeTokens!["child-new"] = { token: "tok-new", usedAt: Date.now() };
+    });
+    expect(childWakeToken("child-new")).toBe("tok-new");
+    expect(movedChatOfDeletedCopy("old-copy")).toMatchObject({ movedChatId: "remote:box:moved", projectRoot: "/projects/b" });
   });
 });

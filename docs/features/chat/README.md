@@ -2129,12 +2129,16 @@ written after, since the notice is the dedupe anchor.
   The receiver takes each wake on its own, so one held for its child's
   handshake never holds up the rest, and fails it unsent past that time (at
   most a day after the account took it). The sender keeps it and asks again at
-  each later rest (the same message id queues nothing new), up to a day past
-  its give-up time; one that never arrived is noted on the child and the
-  forwarding copy.
-- **Shared records:** `remote-children.json` and `moved-parent-grants.json`
-  are shared by every brain on the home. Each write merges the file first, and
-  a wake no record here accepts reads them again.
+  each later rest, and while awake at start and hourly
+  (`askAboutHandedOffWakes`; the same message id queues nothing new), up to a
+  day past its give-up time; one that never arrived is noted on the child and
+  the forwarding copy.
+- **Shared records:** `remote-children.json`, `moved-parent-grants.json` and
+  `external-chats.json` are shared by every brain on the home. Each write
+  merges the file first under a `<file>.lock` (`withSyncFileLock`), so no
+  brain's write drops another's record. A wake no record here accepts reads the
+  first two again; an `external-chats.json` lookup that misses reads it again
+  at most every 5 s.
 - **Changing the parent:** `chat.setParent` (`daex chat set-parent <session>
   --parent <chat> [--no-report]`, `--no-parent`), refusing self-parents and
   loops. An agent may move only its own chat, adopt an orphan, or release its
@@ -2163,9 +2167,11 @@ written after, since the notice is the dedupe anchor.
   not, its forwarding passes their reports on.
 - **Waits and automation steps follow a moved chat:** waits stay on the old
   machine. One whose chat moved still fires and times out there, and its wake
-  goes on to the moved chat (`forwardHostMessageToMovedChat`). It travels as a
-  notice under `host.<reason>.<id>` with `hostReason` (`chat_wait`,
-  `automation_message`), so the destination labels it and delivers it once.
+  goes on to the moved chat (`passMessageToMovedChat` in
+  `movedChatForwarding.ts`). It travels as a notice (`hostMessageWake`) under
+  `host.<reason>.<id>` with `hostReason` (`chat_wait`, `automation_message`),
+  so the destination labels it and delivers it once. Text longer than the wire
+  keeps is never cut: it stays whole on the old copy with a warning.
   Every notice dedupes on arrival by the ids on its `hostContinuation`, so a
   cloud queue replays notices after a restart. A wait target that moved never
   reads as idle. Waits hold while a move is `sending`. An automation's

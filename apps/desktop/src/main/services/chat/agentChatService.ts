@@ -1342,12 +1342,8 @@ import {
   isSameHandoffRepository,
   type CrossMachineHandoffRecord,
 } from "./crossMachineHandoffDestination";
-import {
-  CROSS_MACHINE_PR_WATCH_LIMIT,
-  CROSS_MACHINE_PR_WATCH_STATE_MAX_CHARS,
-  createCrossMachineCarriedWork,
-  validateCrossMachineCarriedWork,
-} from "./crossMachineCarriedWork";
+import { createCrossMachineCarriedWork, validateCrossMachineCarriedWork } from "./crossMachineCarriedWork";
+import type { QueuedSteer, ResolvedAgentChatFileRef } from "./queuedSteer";
 import {
   buildChatContextAttachmentPrompt,
   normalizeChatContextAttachments,
@@ -3954,22 +3950,6 @@ type CodexRuntime = {
   goalBudgetClearRetryAfterByThreadId: Map<string, number>;
   dynamicTools: Map<string, ExecutableTool>;
   dynamicToolSpecs: CodexDynamicToolSpec[];
-};
-
-export type QueuedSteer = {
-  steerId: string;
-  uuid: string;
-  text: string;
-  displayText?: string;
-  attachments: AgentChatFileRef[];
-  contextAttachments: AgentChatContextAttachment[];
-  resolvedAttachments: ResolvedAgentChatFileRef[];
-  metadata?: AgentChatEventMetadata | null | undefined;
-  reasoningEffort?: string | null;
-  executionMode?: AgentChatExecutionMode | null;
-  interactionMode?: AgentChatInteractionMode | null;
-  /** `AgentChatSteerArgs.sentByUser`; Claude stamps a person's interrupt with it. */
-  sentByUser?: boolean;
 };
 
 /** The fields a steer's transcript row is built from (`emitSteerUserRow`). */
@@ -6645,7 +6625,7 @@ const CTO_TURN_START_WAIT_MS = 350;
 const CTO_MID_TASK_REPLY_MAX = 3;
 const CTO_INTERIM_REPLY_MAX_CHARS = 600;
 
-export type ManagedChatSession = {
+type ManagedChatSession = {
   /**
    * The model the chat's open copies were last told (`sessionModelKey`). Set
    * when the chat is registered; a save with another model announces it
@@ -7117,6 +7097,13 @@ export type ManagedChatSession = {
    * queued since, so that turn's end sends them.
    */
   usageLimitHeldSteers?: QueuedSteer[];
+  /**
+   * Held messages taken off `usageLimitHeldSteers` to send on their own whose
+   * send the chat has not taken yet (`sendUsageLimitHeldSteer`). Saved with
+   * the held queue, ahead of it, until it does: a restart in between finds
+   * them queued again instead of losing them.
+   */
+  usageLimitHeldSteersSending?: QueuedSteer[];
   /**
    * One-shot: the next Cursor send may expire a still-active persisted run
    * (SDK `local.force`). Session-scoped rather than runtime-scoped, because the
@@ -7628,11 +7615,6 @@ function effectiveCursorRuntime(
 ): AgentChatRuntime {
   return runtime ?? managed.session.cursorRuntime ?? "local";
 }
-
-type ResolvedAgentChatFileRef = AgentChatFileRef & {
-  _resolvedPath: string;
-  _rootPath: string;
-};
 
 /**
  * Name every attachment in the prompt text, including any that could not be sent
@@ -25642,8 +25624,11 @@ export function createAgentChatService(args: {
         : {}),
       ...(managed.usageLimitParkedUntil ? { usageLimitParkedUntil: managed.usageLimitParkedUntil } : {}),
       ...(managed.usageLimitResume ? { usageLimitResume: managed.usageLimitResume } : {}),
-      ...(managed.usageLimitHeldSteers?.length
-        ? { usageLimitHeldSteers: managed.usageLimitHeldSteers.map(toPersistedPendingSteer) }
+      ...(managed.usageLimitHeldSteers?.length || managed.usageLimitHeldSteersSending?.length
+        ? {
+          usageLimitHeldSteers: [...(managed.usageLimitHeldSteersSending ?? []), ...(managed.usageLimitHeldSteers ?? [])]
+            .map(toPersistedPendingSteer),
+        }
         : {}),
       ...(managed.claudeRetainedMedia ? { claudeRetainedMedia: managed.claudeRetainedMedia } : {}),
       ...(managed.claudeEnvelopeSpliceClean ? { claudeEnvelopeSpliceClean: true } : {}),
@@ -29014,8 +28999,24 @@ export function createAgentChatService(args: {
   };
 
   /**
-   * A message the limit held goes out as a send of its own. Its queued row
-   * reads as delivered, the way a turn boundary's delivery marks it.
+   * A held message leaves the held queue to be sent on its own; it stays
+   * saved with that queue (`usageLimitHeldSteersSending`) until the chat took
+   * the send, so saving its removal before the send starts loses nothing.
+   */
+  const beginHeldSteerSend = (managed: ManagedChatSession, steer: QueuedSteer): void => {
+    (managed.usageLimitHeldSteersSending ??= []).push(steer);
+  };
+
+  const endHeldSteerSend = (managed: ManagedChatSession, steer: QueuedSteer): void => {
+    const sending = managed.usageLimitHeldSteersSending?.filter((entry) => entry !== steer);
+    if (sending?.length) managed.usageLimitHeldSteersSending = sending;
+    else delete managed.usageLimitHeldSteersSending;
+  };
+
+  /**
+   * A message the limit held goes out as a send of its own (the caller began
+   * it with `beginHeldSteerSend` before saving it off the held queue). Its
+   * queued row reads as delivered, the way a turn boundary's delivery marks it.
    */
   const sendUsageLimitHeldSteer = async (
     managed: ManagedChatSession,
@@ -29052,6 +29053,7 @@ export function createAgentChatService(args: {
       // Never lost: this one and the rest not yet sent are queued again, in
       // order. Behind a turn that already took the held queue, that turn's
       // queue sends them; otherwise they wait on the session for the next one.
+      endHeldSteerSend(managed, steer);
       reopenSteerSettlement(managed, steer.steerId);
       const runtime = managed.runtime;
       if (runtime && runtimeMidTurn(managed) && !usageLimitHoldsQueue(managed) && drainsOwnQueue(runtime)) {
@@ -29064,6 +29066,9 @@ export function createAgentChatService(args: {
       persistChatState(managed);
       throw error;
     }
+    // The chat took it: it leaves the saved held queue only now.
+    endHeldSteerSend(managed, steer);
+    persistChatState(managed);
   };
 
   /**
@@ -29116,8 +29121,10 @@ export function createAgentChatService(args: {
       while (!managed.closed && managed.runtime === runtime && !usageLimitHoldsQueue(managed)) {
         const steer = managed.usageLimitHeldSteers?.shift();
         if (!steer) return;
+        beginHeldSteerSend(managed, steer);
         persistChatState(managed);
         if (!queuedSteerMayStart(managed, steer)) {
+          endHeldSteerSend(managed, steer);
           finalizeCancelledSteer(managed, steer.steerId, null, { removedSteer: steer });
           continue;
         }
@@ -29223,6 +29230,7 @@ export function createAgentChatService(args: {
     // A new limit came in first: the queue waits for that one.
     if (usageLimitHoldsQueue(managed)) return;
     const first = takeFirstStartableHeldSteer(managed);
+    if (first) beginHeldSteerSend(managed, first);
     persistChatState(managed);
     if (first) {
       // Its turn start puts the rest on the new runtime's queue.
@@ -29544,7 +29552,7 @@ export function createAgentChatService(args: {
     if (!pending) return;
     // Moved away, or the move is being sent (its "Continue" would start a turn
     // in this copy): checked again after the wait, and a failed move runs it.
-    if (heldForChatMove(sessionId, "usage_limit_resume")) {
+    if (chatMoveHoldsDeliveryLogged(sessionId, "usage_limit_resume")) {
       if (pending.fallbackTimer) clearTimeout(pending.fallbackTimer);
       pending.fallbackTimer = setTimeout(() => runPendingUsageLimitMove(managed), USAGE_LIMIT_MOVE_WAIT_MS);
       pending.fallbackTimer.unref?.();
@@ -52401,28 +52409,47 @@ export function createAgentChatService(args: {
     }
   };
 
+  /**
+   * Keeps a finished command for a wake the chat can't take yet: only the
+   * line the wake shows, with secrets taken out, since it is saved to disk.
+   * It stays saved until a wake that names it is accepted.
+   */
   const retainHeldCodexCompletion = (sessionId: string, commands: string[]): void => {
     const pending = pendingHeldCodexTerminalCompletions.get(sessionId) ?? new Set<string>();
-    for (const command of commands) pending.add(command);
+    for (const command of commands) pending.add(redactCommandLine(command).replace(/\s+/g, " ").slice(0, 200));
     pendingHeldCodexTerminalCompletions.set(sessionId, pending);
     saveHeldCodexCompletions();
     // The poll delivers it once the chat can take it. A refusal can come back
     // after the poll that sent it stopped its timer, so start it again.
     ensureHeldCodexPoll();
   };
+  /** Chats whose held-completion wake is being sent now: the poll does not send it twice. */
+  const heldCodexWakesInFlight = new Set<string>();
+  const forgetHeldCodexLines = (sessionId: string, lines: readonly string[]): void => {
+    const pending = pendingHeldCodexTerminalCompletions.get(sessionId);
+    if (!pending) return;
+    for (const line of lines) pending.delete(line);
+    if (!pending.size) pendingHeldCodexTerminalCompletions.delete(sessionId);
+    saveHeldCodexCompletions();
+  };
 
   function wakeForEndedHeldWork(sessionId: string, commands: string[]): void {
-    if (heldForChatMove(sessionId, "held_completion")) {
+    if (chatMoveHoldsDeliveryLogged(sessionId, "held_completion")) {
       retainHeldCodexCompletion(sessionId, commands);
       return;
     }
-    const list = commands.map((command) => `- ${command.replace(/\s+/g, " ").slice(0, 200)}`).join("\n");
+    const lines = commands.map((command) => redactCommandLine(command).replace(/\s+/g, " ").slice(0, 200));
+    heldCodexWakesInFlight.add(sessionId);
     void messageSession({
       sessionId,
       kind: "wake",
-      text: `${commands.length === 1 ? "A background command you were waiting on has finished" : "Background commands you were waiting on have finished"}:\n${list}\nCheck its output and carry on.`,
+      text: `${lines.length === 1 ? "A background command you were waiting on has finished" : "Background commands you were waiting on have finished"}:\n${lines.map((line) => `- ${line}`).join("\n")}\nCheck its output and carry on.`,
       metadata: { hostContinuation: { reason: "background_work_ended" } },
-    }).catch((error) => {
+    }).then(() => {
+      // Accepted: what it named is no longer owed. A restart before this
+      // point sends the wake again rather than losing it.
+      forgetHeldCodexLines(sessionId, lines);
+    }, (error: unknown) => {
       if (isHeldForChatMove(error)) {
         retainHeldCodexCompletion(sessionId, commands);
         return;
@@ -52431,6 +52458,11 @@ export function createAgentChatService(args: {
         sessionId,
         error: error instanceof Error ? error.message : String(error),
       });
+      // Not a move: the chat can't take it at all (deleted, closed). Dropped,
+      // as before it was saved.
+      forgetHeldCodexLines(sessionId, lines);
+    }).finally(() => {
+      heldCodexWakesInFlight.delete(sessionId);
     });
   }
 
@@ -52446,9 +52478,8 @@ export function createAgentChatService(args: {
       } else {
         void refreshCodexBackgroundTerminals(managed, runtime, { changesOnly: true });
       }
-      if (pending?.size && !heldForChatMove(sessionId, "held_completion")) {
-        pendingHeldCodexTerminalCompletions.delete(sessionId);
-        saveHeldCodexCompletions();
+      // Kept saved until the wake is accepted (`wakeForEndedHeldWork`).
+      if (pending?.size && !heldCodexWakesInFlight.has(sessionId) && !chatMoveHoldsDeliveryLogged(sessionId, "held_completion")) {
         wakeForEndedHeldWork(sessionId, [...pending]);
       }
     }
@@ -61063,7 +61094,8 @@ export function createAgentChatService(args: {
     projectRoot,
     logger,
     moveLock: (sessionId, path) => getCrossMachineMoveLock(sessionId, path),
-    readMoveLock: (sessionId) => readCrossMachineMoveLock(readCrossMachineMove(sessionId)?.record),
+    readMoveLock: (sessionId) => chatMoveLock(sessionId),
+    moveSending: (sessionId) => chatMoveSending(sessionId),
     emitWarning: (sessionId, message, detail) => {
       const managed = tryManagedSession(sessionId);
       if (!managed || managed.deleted) return;
@@ -61292,7 +61324,7 @@ export function createAgentChatService(args: {
         if (forwarded === "not_forwardable" && !noted) {
           noteNotPassedOn(parent.session.id, {
             text: delivery.wakeText,
-            noun: "answer",
+            noun: notPassedOnNoun(parentWake),
             machineName: lock.targetMachineName,
             reason: "not_forwardable",
             detail: { spawnCompletion, spawnCompletionMovedAway: true },
@@ -61714,8 +61746,19 @@ export function createAgentChatService(args: {
     if (parentChatStillExists(parentSessionId)) {
       // A parent moving, or moved, to another machine: through the outbox,
       // which holds it while the move runs and passes it on after
-      // (`deliverExternalChildCompletion`). Sent here, it would be refused.
-      if (chatMoveHoldsDelivery(parentSessionId) && router?.queueLocal?.(notice)) return true;
+      // (`deliverExternalChildCompletion`). Sent here, it would be refused, so
+      // it counts as told only once the outbox saved it.
+      if (chatMoveHoldsDelivery(parentSessionId)) {
+        const queued = router?.queueLocal?.(notice) === true;
+        if (!queued) {
+          logger.warn("agent_chat.subagent_awaiting_user_relay_unsaved", {
+            childSessionId: child.session.id,
+            parentSessionId,
+            itemId,
+          });
+        }
+        return queued;
+      }
       void messageSession({
         sessionId: parentSessionId,
         kind: "wake",
@@ -62106,6 +62149,10 @@ export function createAgentChatService(args: {
       }
       const noticeKey = spawnDeliveryKey(wake.parentSessionId, wake.childSessionId, wake.spawnCompletion.childTurnId);
       if (readCliNoticesTyped().includes(noticeKey)) return Promise.resolve("delivered");
+      // Typing waits for the CLI's next turn boundary, which can outlast the
+      // sender's call: a repeat meanwhile must not start a second typing.
+      if (externalNoticesInFlight.has(noticeKey)) return Promise.resolve("pending");
+      externalNoticesInFlight.add(noticeKey);
       return wakeAgentCliParent(wake.parentSessionId, wake.wakeText)
         .then((): ExternalWakeDeliveryResult => {
           recordCliNoticeTyped(noticeKey);
@@ -62118,7 +62165,8 @@ export function createAgentChatService(args: {
             error: error instanceof Error ? error.message : String(error),
           });
           return "failed";
-        });
+        })
+        .finally(() => externalNoticesInFlight.delete(noticeKey));
     }
     // Not a finished turn: a child elsewhere waits on its user. A message, no
     // completion, so the parent's card for the child stays open. A chat that
@@ -62134,7 +62182,7 @@ export function createAgentChatService(args: {
         if (forwarded === "not_forwardable") {
           noteNotPassedOn(wake.parentSessionId, {
             text: wake.wakeText,
-            noun: "notice",
+            noun: notPassedOnNoun(wake),
             machineName: moveLock.targetMachineName,
             reason: "not_forwardable",
           });
@@ -65596,18 +65644,7 @@ export function createAgentChatService(args: {
     // Its live PR watches travel too, each PR by its GitHub coordinates. The
     // destination starts the ones it can; the source stops exactly those and
     // says which stay here. What a watch told rides along while it is small.
-    let prWatches: NonNullable<AgentChatCrossMachineHandoffCapsule["prWatches"]> = [];
-    if (!historyOnly && prService) {
-      try {
-        prWatches = prService.listMovableChatWatches(sourceSessionId).slice(0, CROSS_MACHINE_PR_WATCH_LIMIT).map(({ state, ...watch }) => ({
-          ...watch,
-          lastToldSummary: watch.lastToldSummary != null ? cutTextAtCodePoint(portableText(watch.lastToldSummary), 500) : null,
-          ...(state && JSON.stringify(state).length <= CROSS_MACHINE_PR_WATCH_STATE_MAX_CHARS ? { state } : {}),
-        }));
-      } catch (error) {
-        logger.warn("agent_chat.cross_machine_pr_watches_unreadable", { sessionId: sourceSessionId, error: getErrorMessage(error) });
-      }
-    }
+    const prWatches = historyOnly ? [] : crossMachineCarriedWork.crossMachinePrWatches(sourceSessionId, portableText);
     // A new-chat move after a refused return makes this chat the return
     // address; the refused original is no longer one.
     const currentOrigin: AgentChatCrossMachineHandoffOrigin | undefined = (returnRefused ? undefined : storedOrigin)
@@ -67183,8 +67220,8 @@ export function createAgentChatService(args: {
    * only then does what it carried start, so a PR watch links into the chat's
    * tree here and a held message's turn reports to its parent here. A CLI
    * carries no PR watches or held messages. Safe to repeat. `result` goes
-   * into the accept's answer; `record` comes back marked once the held
-   * messages were queued.
+   * into the accept's answer; `record` comes back with the receipts of what
+   * started (`startCarriedArrivalWork`).
    */
   const finishCrossMachineArrival = async (
     capsule: AgentChatCrossMachineHandoffCapsule,
@@ -67209,8 +67246,11 @@ export function createAgentChatService(args: {
     };
   };
 
-  /** What a moved CLI's accept answers: its row stands in for the chat a chat move returns. */
-  const cliArrivalResult = (args: {
+  /**
+   * A moved CLI's arrival ends (`finishCrossMachineArrival`), then its accept
+   * answers: its row stands in for the chat a chat move returns.
+   */
+  const cliArrivalResult = async (args: {
     handoffId: string;
     laneId: string;
     sessionId: string;
@@ -67218,29 +67258,30 @@ export function createAgentChatService(args: {
     reusedLane: boolean;
     reusedSession: boolean;
     arrival: AgentChatCrossMachineCliArrival;
-    /** From `finishCrossMachineArrival`. */
-    childReportForwardingSupported?: true;
-  }): AgentChatAcceptCrossMachineHandoffResult => ({
-    handoffId: args.handoffId,
-    laneId: args.laneId,
-    session: {
-      id: args.sessionId,
+  }): Promise<AgentChatAcceptCrossMachineHandoffResult> => {
+    const finished = await finishCrossMachineArrival(args.capsule, args.sessionId, null);
+    return {
+      handoffId: args.handoffId,
       laneId: args.laneId,
-      provider: args.capsule.source.provider,
-      model: args.capsule.cli?.launch.model?.trim() || args.capsule.source.model,
-      modelId: args.capsule.target.targetModelId,
-      status: "idle",
-      surface: "work",
-      createdAt: nowIso(),
-      lastActivityAt: nowIso(),
-    } as unknown as AgentChatSession,
-    reusedLane: args.reusedLane,
-    reusedSession: args.reusedSession,
-    // A CLI's scheduled work stays on the source machine.
-    scheduledWorkIds: [],
-    cli: args.arrival,
-    ...(args.childReportForwardingSupported ? { childReportForwardingSupported: true } : {}),
-  });
+      session: {
+        id: args.sessionId,
+        laneId: args.laneId,
+        provider: args.capsule.source.provider,
+        model: args.capsule.cli?.launch.model?.trim() || args.capsule.source.model,
+        modelId: args.capsule.target.targetModelId,
+        status: "idle",
+        surface: "work",
+        createdAt: nowIso(),
+        lastActivityAt: nowIso(),
+      } as unknown as AgentChatSession,
+      reusedLane: args.reusedLane,
+      reusedSession: args.reusedSession,
+      // A CLI's scheduled work stays on the source machine.
+      scheduledWorkIds: [],
+      cli: args.arrival,
+      ...(finished.result.childReportForwardingSupported ? { childReportForwardingSupported: true } : {}),
+    };
+  };
 
   /**
    * The destination half of a CLI move, once its lane is ready here: the
@@ -67270,8 +67311,7 @@ export function createAgentChatService(args: {
         updatedAt: nowIso(),
         lastError: null,
       });
-      const finished = await finishCrossMachineArrival(capsule, sessionId, null);
-      return cliArrivalResult({
+      return await cliArrivalResult({
         handoffId,
         laneId: existing.laneId,
         sessionId,
@@ -67279,7 +67319,6 @@ export function createAgentChatService(args: {
         reusedLane: args.reusedLane,
         reusedSession: true,
         arrival: { continuation: existing.resumeMetadata?.targetId ? "resume" : "fresh", notice: cli.freshReason ?? null },
-        childReportForwardingSupported: finished.result.childReportForwardingSupported,
       });
     }
     const notices: string[] = [];
@@ -67361,8 +67400,7 @@ export function createAgentChatService(args: {
       provider: cli.provider,
       continuation: launched.mode,
     });
-    const finished = await finishCrossMachineArrival(capsule, sessionId, null);
-    return cliArrivalResult({
+    return await cliArrivalResult({
       handoffId,
       laneId: destinationLane.id,
       sessionId,
@@ -67370,7 +67408,6 @@ export function createAgentChatService(args: {
       reusedLane: args.reusedLane,
       reusedSession: false,
       arrival: { continuation: launched.mode, notice: notices.join(" ") || null },
-      childReportForwardingSupported: finished.result.childReportForwardingSupported,
     });
   };
 
@@ -67442,8 +67479,7 @@ export function createAgentChatService(args: {
       && sessionService.get(priorRecord.sessionId)
     ) {
       const row = sessionService.get(priorRecord.sessionId)!;
-      const finished = await finishCrossMachineArrival(capsule, priorRecord.sessionId, null);
-      return cliArrivalResult({
+      return await cliArrivalResult({
         handoffId,
         laneId: priorRecord.laneId,
         sessionId: priorRecord.sessionId,
@@ -67451,7 +67487,6 @@ export function createAgentChatService(args: {
         reusedLane: true,
         reusedSession: true,
         arrival: { continuation: row.resumeMetadata?.targetId ? "resume" : "fresh", notice: capsule.cli.freshReason ?? null },
-        childReportForwardingSupported: finished.result.childReportForwardingSupported,
       });
     }
     if (
@@ -68178,8 +68213,11 @@ export function createAgentChatService(args: {
     }
     log();
   };
+  /** Where the chat continues after a move, read quietly; null while it is here. */
+  const chatMoveLock = (sessionId: string): CrossMachineMoveLock | null =>
+    readCrossMachineMoveLock(readCrossMachineMove(sessionId)?.record);
   const getCrossMachineMoveLock = (sessionId: string, path: MovedAwayPath): CrossMachineMoveLock | null => {
-    const lock = readCrossMachineMoveLock(readCrossMachineMove(sessionId)?.record);
+    const lock = chatMoveLock(sessionId);
     if (!lock) return null;
     logMoveHoldOnce(`${sessionId}\0${path}\0${lock.handoffId}`, () => logger.info("agent_chat.moved_away_skip", {
       sessionId,
@@ -68204,7 +68242,7 @@ export function createAgentChatService(args: {
     crossMachineMoveHoldsDelivery(readCrossMachineMove(sessionId)?.record);
 
   /** Like `chatMoveHoldsDelivery`, noting a moved-away hold once per path. */
-  const heldForChatMove = (sessionId: string, path: MovedAwayPath): boolean =>
+  const chatMoveHoldsDeliveryLogged = (sessionId: string, path: MovedAwayPath): boolean =>
     getCrossMachineMoveLock(sessionId, path) != null || chatMoveSending(sessionId);
 
   /**
@@ -68256,7 +68294,7 @@ export function createAgentChatService(args: {
 
   /** The machine a chat continues on, for a notice on the copy it left. */
   const movedToMachineName = (sessionId: string): string =>
-    readCrossMachineMoveLock(readCrossMachineMove(sessionId)?.record)?.targetMachineName ?? "the other machine";
+    chatMoveLock(sessionId)?.targetMachineName ?? "the other machine";
 
   // A moved chat's PR watches and usage-limit-held messages: packed and
   // settled on the source, started on the destination.
@@ -68266,7 +68304,8 @@ export function createAgentChatService(args: {
     ensureManagedSession,
     tryManagedSession,
     liftUsageLimitHeldSteers,
-    readTranscriptEnvelopes,
+    // With rows not yet on disk: what this process already sent or showed counts.
+    readTranscriptEnvelopes: (managed) => readTranscriptEnvelopes(managed, { includeBuffered: true }),
     emitQueuedSteerRow: (managed, steer) => emitSteerUserRow(managed, steer, "queued", undefined),
     sendArrivedHeldSteers,
     claimSteerSettlement,
@@ -82281,6 +82320,19 @@ export function createAgentChatService(args: {
     return new Error(notice.message);
   };
 
+  /**
+   * A message a usage limit holds travels with the chat's move: while that
+   * move is being sent it stays as it is. A change here would miss the copy
+   * on the other machine; after a failed move it can change here, and after
+   * a landed one it is the other machine's.
+   */
+  const assertHeldSteerNotMoving = (sessionId: string): void => {
+    const record = readCrossMachineMove(sessionId)?.record;
+    if (!crossMachineMoveSending(record)) return;
+    const machine = record?.targetMachineName?.trim() || "another machine";
+    throw new AdeExpectedError(`This message is moving with the chat to ${machine}. Try again once the move ends.`, "user");
+  };
+
   const cancelSteer = async (args: AgentChatCancelSteerArgs): Promise<void> => {
     assertChatRuntimeOwnedHere(args.sessionId, "cancel a queued message in");
     const removed = await cancelSteerWithoutReview(args);
@@ -82302,6 +82354,7 @@ export function createAgentChatService(args: {
     const heldIndex = managed.usageLimitHeldSteers?.findIndex((steer) => steer.steerId === steerId) ?? -1;
     if (heldIndex !== -1) {
       // Held by a usage limit, on the session: no runtime has it.
+      assertHeldSteerNotMoving(sessionId);
       [removedSteer] = managed.usageLimitHeldSteers!.splice(heldIndex, 1);
       if (!managed.usageLimitHeldSteers!.length) delete managed.usageLimitHeldSteers;
       removed = true;
@@ -82437,6 +82490,7 @@ export function createAgentChatService(args: {
     const held = managed.usageLimitHeldSteers?.find((steer) => steer.steerId === steerId);
     if (held) {
       // Held by a usage limit, on the session. An empty edit removes it.
+      assertHeldSteerNotMoving(sessionId);
       if (!trimmed.length) {
         await cancelSteerWithoutReview({ sessionId, steerId, requireQueued: true });
         return;
@@ -82997,6 +83051,7 @@ export function createAgentChatService(args: {
     const held = managed.usageLimitHeldSteers;
     if (held?.some((steer) => steer.steerId === steerId)) {
       // Held by a usage limit, on the session, whatever the provider.
+      assertHeldSteerNotMoving(sessionId);
       const reordered = reorderedSteers(held, steerId, toIndex);
       if (!reordered) throw steerNoLongerQueued(managed, steerId);
       managed.usageLimitHeldSteers = reordered;
@@ -86945,7 +87000,10 @@ export function createAgentChatService(args: {
       const summary = await getSessionSummary(sessionId);
       if (summary) return { ...summary };
       const cli = await getCliTurnStatus(sessionId);
-      return cli ? { ...cli } : null;
+      if (!cli) return null;
+      // A moved CLI stops here and reads idle: its move says it runs elsewhere.
+      const move = readCrossMachineMove(sessionId)?.record;
+      return { ...cli, ...(move ? { crossMachineHandoff: move } : {}) };
     },
     describeTarget: async (sessionId) => {
       const summary = await getSessionSummary(sessionId).catch(() => null);
@@ -86987,7 +87045,7 @@ export function createAgentChatService(args: {
     getMovedAwayTarget: (sessionId) => getCrossMachineMoveLock(sessionId, "chat_wait"),
     // A wait's chat that moved away took no waits along: what they say goes
     // on to it there, or is left on this copy when it can't be.
-    forwardToMovedChat: ({ sessionId, forwardId, text, metadata }) =>
+    passMessageToMovedChat: ({ sessionId, forwardId, text, metadata }) =>
       passMessageToMovedChat({ sessionId, reason: "chat_wait", forwardId, text, metadata }),
     moveSending: chatMoveSending,
     assertDeliverableHere: (sessionId) => {
@@ -90768,7 +90826,7 @@ export function createAgentChatService(args: {
       return true;
     }
     try {
-      return readCrossMachineMoveLock(readCrossMachineMove(sessionId)?.record) != null;
+      return chatMoveLock(sessionId) != null;
     } catch {
       return false;
     }
@@ -101611,7 +101669,7 @@ export function createAgentChatService(args: {
         && (firedAt == null || envelope.event.metadata.scheduledWake.firedAt === firedAt));
     },
     fire: async (schedule, context) => {
-      if (heldForChatMove(schedule.sessionId, "scheduled_work")) {
+      if (chatMoveHoldsDeliveryLogged(schedule.sessionId, "scheduled_work")) {
         return { retry: true };
       }
       // Armed while the parent still wanted it; it may have been put away since.
@@ -103555,7 +103613,7 @@ ${schedule.prompt}`
       /** The parent's machine, when it is another one; named in the notice. */
       parentMachineName?: string | null;
       childTurnId: string | null;
-      reason: "parent_gone" | "gave_up" | "refused";
+      reason: ExternalWakeUndeliveredReason;
       /** The undelivered report, when the parent was a chat here: it goes up to a live ancestor. */
       wake?: ExternalParentWake;
     }): void => {

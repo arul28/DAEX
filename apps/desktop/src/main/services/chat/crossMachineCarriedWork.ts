@@ -1,31 +1,37 @@
 /**
  * What a chat moving to another machine carries beyond its history, kept out
  * of agentChatService: its live PR watches and the person's messages a usage
- * limit held in its queue. The source packs the held messages (and refuses a
- * queue that can't travel), the capsule check bounds both, the destination
+ * limit held in its queue. The source packs both (and refuses a held queue
+ * that can't travel), the capsule check bounds both, the destination
  * starts them once the arrival turn was handed over, and the source then
  * settles exactly what the destination took.
  */
 import { randomUUID } from "node:crypto";
 import { BRAND } from "../../../shared/brand";
+import { cutTextAtCodePoint } from "../../../shared/codePointText";
 import { isPlainPromptMessage, parseMessageAuthor } from "../../../shared/messageAuthor";
+import { steerNoticeResolvesSteer } from "../../../shared/steerOrder";
 import type {
   AgentChatCrossMachineHandoffCapsule,
   AgentChatCrossMachineHeldMessage,
+  AgentChatCrossMachinePrWatch,
   AgentChatEvent,
   AgentChatEventEnvelope,
+  AgentChatUserMessageDeliveryState,
 } from "../../../shared/types";
 import type { Logger } from "../logging/logger";
 import type { createPrService } from "../prs/prService";
 import { getErrorMessage, nowIso } from "../shared/utils";
-import type { ManagedChatSession, QueuedSteer } from "./agentChatService";
 import type { CrossMachineHandoffRecord } from "./crossMachineHandoffDestination";
+import type { QueuedSteer } from "./queuedSteer";
 import { messageClearsAttentionMarkers } from "./spawnMissionOwnership";
 
 /** How many live PR watches one move carries; any past it stay here, with a notice. */
-export const CROSS_MACHINE_PR_WATCH_LIMIT = 20;
+const CROSS_MACHINE_PR_WATCH_LIMIT = 20;
 /** A watch's told state travels up to this size; past it the destination starts the watch fresh. */
-export const CROSS_MACHINE_PR_WATCH_STATE_MAX_CHARS = 64 * 1024;
+const CROSS_MACHINE_PR_WATCH_STATE_MAX_CHARS = 64 * 1024;
+/** What a watch last told travels cut to this length. */
+const CROSS_MACHINE_PR_WATCH_SUMMARY_MAX_CHARS = 500;
 const CROSS_MACHINE_HELD_MESSAGES_MAX = 50;
 const CROSS_MACHINE_HELD_MESSAGES_MAX_BYTES = 256 * 1024;
 
@@ -88,7 +94,9 @@ export function validateCrossMachineCarriedWork(
       ) {
         throw new Error("The handoff capsule has an invalid PR watch.");
       }
-      if (watch.lastToldSummary != null) assertPortableText(watch.lastToldSummary, 500, "PR watch summary", { allowEmpty: true });
+      if (watch.lastToldSummary != null) {
+        assertPortableText(watch.lastToldSummary, CROSS_MACHINE_PR_WATCH_SUMMARY_MAX_CHARS, "PR watch summary", { allowEmpty: true });
+      }
       // What the watch told is what GitHub already shows on the PR, which
       // the destination reads itself; only its shape and size are checked.
       if (
@@ -119,29 +127,71 @@ export function validateCrossMachineCarriedWork(
   }
 }
 
-export type CrossMachineCarriedWorkDeps = {
-  prService: Pick<ReturnType<typeof createPrService>, "startMovedChatWatch" | "stopMovedChatWatches"> | null;
+/** What this module reads on a chat; agentChatService passes its own session record. */
+export type CarriedWorkSession = {
+  /** The messages a usage limit holds in the chat's queue. */
+  usageLimitHeldSteers?: QueuedSteer[];
+  /** Held messages being sent on their own right now, off that queue. */
+  usageLimitHeldSteersSending?: QueuedSteer[];
+  runtime?: { pendingSteers: readonly { steerId: string }[] } | null;
+};
+
+export type CrossMachineCarriedWorkDeps<TManaged extends CarriedWorkSession> = {
+  prService: Pick<
+    ReturnType<typeof createPrService>,
+    "listMovableChatWatches" | "startMovedChatWatch" | "stopMovedChatWatches"
+  > | null;
   logger: Pick<Logger, "warn">;
-  ensureManagedSession: (sessionId: string) => ManagedChatSession;
-  tryManagedSession: (sessionId: string) => ManagedChatSession | null;
+  ensureManagedSession: (sessionId: string) => TManaged;
+  tryManagedSession: (sessionId: string) => TManaged | null;
   /** Messages still on the runtime's queue under a usage limit join the held ones. */
-  liftUsageLimitHeldSteers: (managed: ManagedChatSession) => void;
-  readTranscriptEnvelopes: (managed: ManagedChatSession) => AgentChatEventEnvelope[];
+  liftUsageLimitHeldSteers: (managed: TManaged) => void;
+  readTranscriptEnvelopes: (managed: TManaged) => AgentChatEventEnvelope[];
   /** Writes a held message's `queued` row. */
-  emitQueuedSteerRow: (managed: ManagedChatSession, steer: QueuedSteer) => void;
+  emitQueuedSteerRow: (managed: TManaged, steer: QueuedSteer) => void;
   /** Sends held messages that just joined a chat: behind its running turn, or now. */
-  sendArrivedHeldSteers: (managed: ManagedChatSession, reason: string) => void;
-  claimSteerSettlement: (managed: ManagedChatSession, steerId: string) => unknown;
-  settleCancelledSteerRow: (managed: ManagedChatSession, steer: QueuedSteer) => void;
-  emitChatEvent: (managed: ManagedChatSession, event: AgentChatEvent) => void;
-  persistChatState: (managed: ManagedChatSession) => unknown;
+  sendArrivedHeldSteers: (managed: TManaged, reason: string) => void;
+  claimSteerSettlement: (managed: TManaged, steerId: string) => unknown;
+  settleCancelledSteerRow: (managed: TManaged, steer: QueuedSteer) => void;
+  emitChatEvent: (managed: TManaged, event: AgentChatEvent) => void;
+  /** Saves the chat's state; `fsync` writes it now and durably. False when it was not saved. */
+  persistChatState: (managed: TManaged, options?: { fsync?: boolean }) => boolean;
   persistHandoffRecord: (record: CrossMachineHandoffRecord) => void;
   /** The machine a chat continues on, for a notice on the copy it left. */
   movedToMachineName: (sessionId: string) => string;
 };
 
-export function createCrossMachineCarriedWork(deps: CrossMachineCarriedWorkDeps) {
+/** A row with these says its message went to the agent: it left the queue. */
+const SENT_DELIVERY_STATES: ReadonlySet<AgentChatUserMessageDeliveryState> = new Set<AgentChatUserMessageDeliveryState>([
+  "accepted", "inline", "delivered", "processed", "unprocessed",
+]);
+
+export function createCrossMachineCarriedWork<TManaged extends CarriedWorkSession>(deps: CrossMachineCarriedWorkDeps<TManaged>) {
   const { prService, logger } = deps;
+
+  /**
+   * The chat's live PR watches, as a move to another machine carries them:
+   * each PR by its GitHub coordinates, at most `CROSS_MACHINE_PR_WATCH_LIMIT`.
+   * What a watch told rides along while it is small. Empty when they can't be read.
+   */
+  const crossMachinePrWatches = (
+    sourceSessionId: string,
+    portable: (text: string) => string,
+  ): AgentChatCrossMachinePrWatch[] => {
+    if (!prService) return [];
+    try {
+      return prService.listMovableChatWatches(sourceSessionId).slice(0, CROSS_MACHINE_PR_WATCH_LIMIT).map(({ state, ...watch }) => ({
+        ...watch,
+        lastToldSummary: watch.lastToldSummary != null
+          ? cutTextAtCodePoint(portable(watch.lastToldSummary), CROSS_MACHINE_PR_WATCH_SUMMARY_MAX_CHARS)
+          : null,
+        ...(state && JSON.stringify(state).length <= CROSS_MACHINE_PR_WATCH_STATE_MAX_CHARS ? { state } : {}),
+      }));
+    } catch (error) {
+      logger.warn("agent_chat.cross_machine_pr_watches_unreadable", { sessionId: sourceSessionId, error: getErrorMessage(error) });
+      return [];
+    }
+  };
 
   /**
    * The messages a usage limit holds in this chat's queue, as a move to
@@ -151,7 +201,7 @@ export function createCrossMachineCarriedWork(deps: CrossMachineCarriedWorkDeps)
    * queue holding one refuses the move. `sanitized`: `portable` changed a text.
    */
   const crossMachineHeldMessages = (
-    managed: ManagedChatSession,
+    managed: TManaged,
     portable: (text: string) => string,
   ): { messages: AgentChatCrossMachineHeldMessage[]; sanitized: boolean } | null => {
     // Messages still on the runtime's queue under the limit join the held ones.
@@ -186,18 +236,36 @@ export function createCrossMachineCarriedWork(deps: CrossMachineCarriedWorkDeps)
    * The person's messages a usage limit held on the chat this one moved from
    * (`capsule.heldMessages`), queued here behind the arrival turn, in order,
    * as a local handoff moves them. Each keeps its id, so a fork's imported
-   * queued row is the one that reads as sent.
+   * queued row is the one that reads as sent, and a retry skips one this
+   * chat still queues or already let go of (sent, or cancelled here: its
+   * latest row with that id says so), whatever came first in a crash. False
+   * when the queue could not be saved durably: nothing starts, the source
+   * keeps them, and the retry saves the ones staged here.
    */
   const queueCarriedHeldMessages = (
-    managed: ManagedChatSession,
+    managed: TManaged,
     messages: readonly AgentChatCrossMachineHeldMessage[],
-  ): void => {
+  ): boolean => {
     const queued = new Set(
-      [...(managed.usageLimitHeldSteers ?? []), ...(managed.runtime?.pendingSteers ?? [])].map((steer) => steer.steerId),
+      [
+        ...(managed.usageLimitHeldSteers ?? []),
+        ...(managed.usageLimitHeldSteersSending ?? []),
+        ...(managed.runtime?.pendingSteers ?? []),
+      ].map((steer) => steer.steerId),
     );
-    const shown = new Set(deps.readTranscriptEnvelopes(managed).flatMap(({ event }) =>
-      event.type === "user_message" && event.steerId ? [event.steerId] : []));
-    const steers = messages.filter((message) => !queued.has(message.steerId)).map((message): QueuedSteer => ({
+    const shown = new Set<string>();
+    // Per id, whether its latest queued, delivering or delivered row says it went.
+    const sent = new Map<string, boolean>();
+    for (const { event } of deps.readTranscriptEnvelopes(managed)) {
+      if (event.type === "user_message" && event.steerId) {
+        shown.add(event.steerId);
+        if (event.deliveryState === "queued") sent.set(event.steerId, false);
+        else if (event.deliveryState && SENT_DELIVERY_STATES.has(event.deliveryState)) sent.set(event.steerId, true);
+      } else if (event.type === "system_notice" && event.steerId && steerNoticeResolvesSteer(event.message)) {
+        sent.set(event.steerId, true);
+      }
+    }
+    const steers = messages.filter((message) => !queued.has(message.steerId) && !sent.get(message.steerId)).map((message): QueuedSteer => ({
       steerId: message.steerId,
       uuid: randomUUID(),
       text: message.text,
@@ -207,13 +275,16 @@ export function createCrossMachineCarriedWork(deps: CrossMachineCarriedWorkDeps)
       resolvedAttachments: [],
       ...(message.plainPrompt ? { metadata: { plainPrompt: true as const } } : {}),
     }));
-    if (!steers.length) return;
     for (const steer of steers) {
       if (!shown.has(steer.steerId)) deps.emitQueuedSteerRow(managed, steer);
     }
-    managed.usageLimitHeldSteers = [...(managed.usageLimitHeldSteers ?? []), ...steers];
-    deps.persistChatState(managed);
-    deps.sendArrivedHeldSteers(managed, "cross_machine_handoff");
+    if (steers.length) managed.usageLimitHeldSteers = [...(managed.usageLimitHeldSteers ?? []), ...steers];
+    // On disk before the source drops them: a write that failed, or waits
+    // for later, would lose them in a restart here.
+    if (!deps.persistChatState(managed, { fsync: true })) return false;
+    const held = new Set((managed.usageLimitHeldSteers ?? []).map((steer) => steer.steerId));
+    if (messages.some((message) => held.has(message.steerId))) deps.sendArrivedHeldSteers(managed, "cross_machine_handoff");
+    return true;
   };
 
   /**
@@ -221,26 +292,40 @@ export function createCrossMachineCarriedWork(deps: CrossMachineCarriedWorkDeps)
    * once its arrival turn was handed over (a wake or a queued message ahead
    * of it would reach the chat before its history or brief): its PR watches,
    * and the person's messages a usage limit held. Answers the source's ids of
-   * what runs here now; the source drops exactly those. Safe to repeat: a
-   * watch already running is only counted, and `heldMessagesQueuedAt` keeps
-   * the messages from being queued twice.
+   * what runs here now; the source drops exactly those. Safe to repeat: the
+   * record's receipts (`heldMessagesQueuedAt`, `startedPrWatchIds`) answer
+   * for what an earlier try started, so a retry neither queues a message
+   * twice nor restarts a watch the person stopped or changed since. Throws
+   * when the held messages could not be saved; the accept is retried.
    */
   const startCarriedArrivalWork = async (
     capsule: AgentChatCrossMachineHandoffCapsule,
     sessionId: string,
     record: CrossMachineHandoffRecord | null,
   ): Promise<{ prWatchIds: string[]; heldMessageIds: string[]; record: CrossMachineHandoffRecord | null }> => {
-    const prWatchIds: string[] = [];
-    for (const watch of capsule.prWatches ?? []) {
-      if (prService && await prService.startMovedChatWatch(sessionId, watch)) prWatchIds.push(watch.id);
-    }
+    // First, so a queue that can't be saved fails the accept before any watch starts.
     const heldMessages = capsule.heldMessages ?? [];
     if (heldMessages.length && !record?.heldMessagesQueuedAt) {
-      queueCarriedHeldMessages(deps.ensureManagedSession(sessionId), heldMessages);
+      if (!queueCarriedHeldMessages(deps.ensureManagedSession(sessionId), heldMessages)) {
+        throw new Error("Couldn't save the queued messages that moved with this chat. Retry when storage is available.");
+      }
       if (record) {
         record = { ...record, heldMessagesQueuedAt: nowIso(), updatedAt: nowIso() };
         deps.persistHandoffRecord(record);
       }
+    }
+    const started = new Set(record?.startedPrWatchIds ?? []);
+    const prWatchIds: string[] = [];
+    for (const watch of capsule.prWatches ?? []) {
+      if (!started.has(watch.id)) {
+        if (!prService || !await prService.startMovedChatWatch(sessionId, watch)) continue;
+        started.add(watch.id);
+        if (record) {
+          record = { ...record, startedPrWatchIds: [...started], updatedAt: nowIso() };
+          deps.persistHandoffRecord(record);
+        }
+      }
+      prWatchIds.push(watch.id);
     }
     return { prWatchIds, heldMessageIds: heldMessages.map((message) => message.steerId), record };
   };
@@ -307,6 +392,7 @@ export function createCrossMachineCarriedWork(deps: CrossMachineCarriedWorkDeps)
   };
 
   return {
+    crossMachinePrWatches,
     crossMachineHeldMessages,
     startCarriedArrivalWork,
     settleMovedPrWatches,

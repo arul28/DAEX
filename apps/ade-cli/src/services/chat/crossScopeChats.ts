@@ -48,6 +48,7 @@ import {
   type MovedParentGrant,
 } from "../../../../desktop/src/main/services/chat/externalChats";
 import { writeFileAtomic } from "../../../../desktop/src/main/services/state/durableFile";
+import { withSyncFileLock } from "../../../../desktop/src/main/services/state/syncFileLock";
 import { resolveReadableHistoryPath } from "../../../../desktop/src/main/services/storage/historyCompression";
 import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
 import { samePathOnPlatform } from "../../../../desktop/src/shared/pathContainment";
@@ -137,8 +138,9 @@ type OutboxEntry = {
   forwardToken?: string;
   /**
    * When the account's queue took it (`handoffRemoteToCloudQueue`). The queue
-   * delivers it from then on; it stays here only so a later rest can ask the
-   * account what became of it, and is never tried or given up here.
+   * delivers it from then on; it stays here only so a later rest, or an awake
+   * computer's hourly ask (`askAboutHandedOffWakes`), can ask the account what
+   * became of it, and is never tried or given up here.
    */
   handedOffAt?: number;
 };
@@ -179,12 +181,12 @@ export type CloudQueueWakeHandoffTarget = {
 /**
  * What the account said about a wake handed to its queue. Sending the same
  * message id again stores nothing new and wakes nothing: the account answers
- * with the message it keeps, which is how a later rest learns its fate.
+ * with the message it keeps, which is how a later ask learns its fate.
  */
 export type CloudQueueWakeHandoffResult =
   /** Taken, and the answer said no more (no message state): forgotten here, as before. */
   | "queued"
-  /** Taken and not delivered yet: kept here, and asked about again at the next rest. */
+  /** Taken and not delivered yet: kept here, and asked about again (the next rest, or hourly while awake). */
   | "held"
   /** The account's copy reached the parent. */
   | "delivered"
@@ -465,15 +467,28 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
   const mergeGrantsFromDisk = (): void => {
     movedParentGrants = mergeUsedRecords(movedParentGrants, readJsonArray(movedParentsPath).flatMap((entry) => readMovedParentGrant(entry) ?? []), grantKey, now());
   };
+  /**
+   * The merge and the write under one lock (`<file>.lock`): two brains
+   * recording at once would otherwise each write their own merge, and the
+   * later one drop the record the earlier one added. Timed out, it writes anyway.
+   */
+  const lockedSave = (filePath: string, merge: () => void, value: () => unknown, label: string): boolean => {
+    try {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+    } catch {
+      // `persist` reports it.
+    }
+    return withSyncFileLock(`${filePath}.lock`, () => {
+      merge();
+      return persist(filePath, value(), label);
+    }, { logger, event: `cross_scope_chats.${label}_lock_timeout` });
+  };
   const saveChildren = (): void => {
-    mergeChildrenFromDisk();
-    persist(childrenPath, remoteChildren, "children");
+    lockedSave(childrenPath, mergeChildrenFromDisk, () => remoteChildren, "children");
   };
   /** False when the file write failed (logged by `persist`). */
-  const saveMovedParentGrants = (): boolean => {
-    mergeGrantsFromDisk();
-    return persist(movedParentsPath, movedParentGrants, "moved_parents");
-  };
+  const saveMovedParentGrants = (): boolean =>
+    lockedSave(movedParentsPath, mergeGrantsFromDisk, () => movedParentGrants, "moved_parents");
 
   const hasChat = (runtime: AdeRuntime, sessionId: string): boolean =>
     runtime.agentChatService?.permissionLevelOf(sessionId) != null;
@@ -975,10 +990,10 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     }
   };
 
-  /** Until when a wake the account's queue holds is still asked about at a rest. */
+  /** Until when a wake the account's queue holds is still asked about. */
   const askHandoffUntil = (entry: OutboxEntry): number => entry.firstQueuedAt + GIVE_UP_AFTER_MS + CLOUD_QUEUE_ASK_AFTER_GIVE_UP_MS;
   /**
-   * Wakes the account's queue held past their last ask: no rest asked in time,
+   * Wakes the account's queue held past their last ask: none was answered in time,
    * so nothing more will be learned of them here. Dropped without a notice,
    * since the queue may well have delivered them.
    */
@@ -1085,16 +1100,18 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
   /**
    * The one token a wake handed to the account's queue carries, with no
    * second try once the queue has it. A report passed on to a moved chat (by
-   * the copy it left, or past that copy deleted) carries the move's
-   * forwarding token: the child's own was issued for its first parent, often
-   * by another machine, and the chat's machine now does not know it. Any
-   * other carries the child's own when it has one: the parent's machine knows
-   * the child by it (held, never refused, while its record there is missing),
-   * even once a move's grant there has aged out.
+   * the copy it left, or past that copy deleted: both queue it with
+   * `forwardedFrom`) carries the move's forwarding token: the child's own was
+   * issued for its first parent, often by another machine, and the chat's
+   * machine now does not know it. Any other carries the child's own when it
+   * has one, even with a forwarding token remembered for its parent (a moved
+   * chat's own remote child here): the parent's machine knows the child by it
+   * (held, never refused, while its record there is missing), even once a
+   * move's grant there has aged out.
    */
   const cloudQueueTokenOf = (entry: OutboxEntry): string | undefined => {
     const [first] = wakeTokensOf(entry);
-    return entry.forwardedFrom || entry.forwardToken ? first : childWakeToken(entry.wake.childSessionId) ?? first;
+    return entry.forwardedFrom ? first : childWakeToken(entry.wake.childSessionId) ?? first;
   };
 
   /**
@@ -1151,6 +1168,35 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     }
   };
 
+  /** Wakes the account's queue holds that are still worth asking about (`askHandoffUntil`). */
+  const handedOffToAsk = (): RemoteOutboxEntry[] => outbox.filter((entry): entry is RemoteOutboxEntry =>
+    entry.target.kind === "remote" && entry.handedOffAt != null && !inFlight.has(entry.key) && now() < askHandoffUntil(entry));
+
+  const askAbout = async (entries: readonly RemoteOutboxEntry[], enqueue: CloudQueueEnqueue, stillGoing: () => boolean): Promise<void> => {
+    for (const entry of entries) {
+      if (!stillGoing()) return;
+      const outcome = await sendToCloudQueue(entry, enqueue);
+      if (outcome === "delivered" || outcome === "queued") {
+        logger?.info("cross_scope_chats.cloud_queue_delivered", { key: entry.key, machineKey: entry.target.machineKey });
+      }
+    }
+  };
+
+  /**
+   * Ask the account what became of the wakes its queue holds, and hand none
+   * off. Each rest asks (`handoffRemoteToCloudQueue`); an awake computer asks
+   * too, at start and then hourly, or one that woke and stayed up past its
+   * last rest's ask would forget them unanswered and never note a report that
+   * failed. Sends nothing when none is held, so a computer whose account
+   * server never answered "held" (an older one) is never asked.
+   */
+  const askAboutHandedOffWakes = async (
+    enqueue: CloudQueueEnqueue,
+    options?: { shouldContinue?: () => boolean },
+  ): Promise<void> => {
+    await askAbout(handedOffToAsk(), enqueue, () => !options?.shouldContinue || options.shouldContinue());
+  };
+
   /**
    * Before a DAEX Cloud computer rests (`saveForRest`), hand undelivered
    * waking remote outbox entries to the account's message queue so they wake
@@ -1177,7 +1223,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       && entry.wake.spawnKind !== "peer"
       && entry.wake.routeQuietly !== true);
     const toHandOff = waking.filter((entry) => entry.handedOffAt == null && now() - entry.firstQueuedAt < GIVE_UP_AFTER_MS);
-    const toAskAbout = waking.filter((entry) => entry.handedOffAt != null && now() < askHandoffUntil(entry));
+    const toAskAbout = handedOffToAsk();
     let queued = 0;
     let remaining = 0;
     // Wakes still here first: one not taken stays for this computer's own
@@ -1197,15 +1243,9 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
         remaining += 1;
       }
     }
-    // Then the ones the queue already holds, asked what became of them: never
-    // counted as left here, whatever the answer.
-    for (const entry of toAskAbout) {
-      if (!stillGoing()) continue;
-      const outcome = await sendToCloudQueue(entry, enqueue);
-      if (outcome === "delivered" || outcome === "queued") {
-        logger?.info("cross_scope_chats.cloud_queue_delivered", { key: entry.key, machineKey: entry.target.machineKey });
-      }
-    }
+    // Then the ones the queue already held before this rest, asked what became
+    // of them: never counted as left here, whatever the answer.
+    await askAbout(toAskAbout, enqueue, stillGoing);
     return { queued, remaining };
   };
 
@@ -1238,6 +1278,9 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     recordMovedParentGrant,
     acceptRemoteWake,
     handoffRemoteToCloudQueue,
+    askAboutHandedOffWakes,
+    /** True while the account's queue holds a wake still worth asking about. */
+    hasHandedOffWakes: (): boolean => handedOffToAsk().length > 0,
     nextRemoteRetryAt,
     pump,
     /**
