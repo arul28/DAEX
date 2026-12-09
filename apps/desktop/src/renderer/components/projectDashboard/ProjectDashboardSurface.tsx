@@ -182,9 +182,10 @@ export function ProjectDashboardSurface({
 
   const actions = useMemo<ProjectDashboardActions>(
     () => ({
+      // Opens that pull request in the PRs tab: by DAEX's id when a lane tracks
+      // it, else by its number in this project's repository.
       openPr: (pr: DashboardPr) => {
-        if (pr.tracked || !pr.url) navigate("/prs");
-        else openExternalUrl(pr.url);
+        navigate(pr.tracked ? `/prs?prId=${encodeURIComponent(pr.tracked.id)}` : `/prs?pr=${pr.number}`);
       },
       // A lane on another machine opens on that machine's slot; the Work page's
       // handler opens a lane here; with neither, the Lanes tab itself.

@@ -7986,7 +7986,8 @@ export function createPrService({
     } catch {
       return { branch, runs: [], unavailableReason: "This project has no GitHub repository." };
     }
-    const key = `${repo.owner}/${repo.name}|${branch}|${limit}`.toLowerCase();
+    // The repository is case-insensitive on GitHub; a branch name is not.
+    const key = `${repo.owner.toLowerCase()}/${repo.name.toLowerCase()}|${branch}|${limit}`;
     const cached = branchRunsCache.get(key);
     if (cached && Date.now() - cached.at < BRANCH_RUNS_TTL_MS) return cached.value;
     try {
