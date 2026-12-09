@@ -624,6 +624,8 @@ import {
   type ProviderInstanceProvider,
 } from "../../../shared/types/providerInstances";
 import { cliPresetGateReason } from "../../../shared/harnessPresetCliGate";
+import { credentialStoreProviderForHarness } from "../../../shared/harnessCredentialProviders";
+import { decodeOpenCodeCustomCredentialId } from "./harnessPresetCredentialCatalog";
 import { getApiCredentialSummary } from "../ai/apiKeyStore";
 import {
   buildOpenCodeDoneUsage,
@@ -15309,7 +15311,10 @@ export function createAgentChatService(args: {
     if (credentialId && !presetGated) {
       let hasCredential = false;
       try {
-        hasCredential = Boolean(getApiCredentialSummary(credentialId));
+        const custom = args.provider === "opencode" ? decodeOpenCodeCustomCredentialId(credentialId) : null;
+        const storeProvider = custom?.providerId ?? credentialStoreProviderForHarness(args.provider);
+        const lookupId = custom?.credentialId ?? credentialId;
+        hasCredential = Boolean(getApiCredentialSummary(storeProvider, lookupId));
       } catch {
         hasCredential = false;
       }
@@ -15350,7 +15355,8 @@ export function createAgentChatService(args: {
         if (target.source.kind === "key") {
           let keyExists = false;
           try {
-            keyExists = Boolean(getApiCredentialSummary(target.source.credentialId));
+            const storeProvider = target.source.provider?.trim() || credentialStoreProviderForHarness(target.harness);
+            keyExists = Boolean(getApiCredentialSummary(storeProvider, target.source.credentialId));
           } catch {
             keyExists = false;
           }
