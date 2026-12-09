@@ -268,6 +268,17 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   "plugins_ignored",
   "metadata_regenerated",
   "transaction_failed",
+  // Feature "updates": an automatic update or install-on-quit was deferred by
+  // TrueIdleGate, a critical unsaved-work safety blocker, or a sleep/wake reset.
+  // Closed `defer_*` outcome only; deduped to once per outcome every four hours.
+  "auto_apply_deferred",
+  "install_on_quit_deferred",
+  // Feature "updates": Chapter 2B rollout, crash-referee, and closed-app quiet
+  // update outcomes. Closed allowlisted outcomes only; never versions or paths.
+  "crash_referee",
+  "update_blocked",
+  "account_track_switch",
+  "brain_quiet_auto_update",
   "scope_selected",
   // A peer settle-tuple write that had to be reconciled through the chokepoint.
   "settle_remote_write_reconciled",
@@ -444,6 +455,12 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // its name, project or model, the question, the asker, or the machine.
   "scout_hosted",
   "scout_ask",
+  // Take over and hand back of a chat's browser, screen or device: an agent
+  // asked (`started`, automatic), a person took one on their own (`opened`) or
+  // took the agent's ask (`approved`), and the end: handed back (`completed`),
+  // `timeout`, or let go (`cancelled`). One per outcome every four hours.
+  // Never the tool, the chat, the reason, the note, or the machine.
+  "tool_hold",
   // What became of a handoff's transcript replay. Cross-provider handoffs carry
   // the conversation as text, and the only product question is whether it
   // arrives: whole, in part, not at all, or only after ADE re-sent the message
@@ -876,6 +893,18 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     // deliberately absent: the app half is already reported by
     // `ade_update_install_did_not_land`, so only the brain half is new signal.
     "service", "restart", "health",
+    // Why an automatic update or install-on-quit was deferred (`auto_apply_deferred`,
+    // `install_on_quit_deferred`, feature "updates"). Prefixed and closed so no
+    // arbitrary blocker name or free text can cross the boundary.
+    "defer_os_active", "defer_runtime_busy", "defer_unsaved_editors",
+    "defer_voice_dictation", "defer_recording", "defer_remote_interaction",
+    "defer_scheduled_work", "defer_power_event", "defer_safety_check",
+    "defer_agents_running", "defer_work_unknown",
+    // Crash referee (`crash_referee`), server kill switch (`update_blocked`),
+    // and closed-app always-on Brain quiet auto-updates (`brain_quiet_auto_update`).
+    "crash_strike", "quarantined", "rolled_back", "rollback_failed",
+    "revoked", "halted",
+    "skipped_compat", "skipped_halted", "skipped_revoked",
     // Repair ran and the credential store is readable, but nothing on this
     // computer can open what was set aside — the user has to sign in again.
     // Distinct from `failed`, which means the repair itself did not run: the

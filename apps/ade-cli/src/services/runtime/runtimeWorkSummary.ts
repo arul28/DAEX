@@ -7,6 +7,7 @@ import { isChatToolType } from "../../../../desktop/src/shared/sessionSpawnNesti
 import type { AdeRuntime } from "../../bootstrap";
 import type { CloudBusyFacts } from "../power/cloudKeepAwake";
 import type { PrWatchRestSnapshot } from "../../../../desktop/src/main/services/prs/prWatchService";
+import { captureError } from "../../../../desktop/src/shared/sentry/capture";
 
 // What one ADE runtime is doing right now, read from memory: the activity a
 // keep-awake or idle check needs, and what a restart for an update would stop.
@@ -26,37 +27,80 @@ function listRunningWorkSessions(runtime: AdeRuntime) {
     );
 }
 
+function countRunningLaneSetups(runtime: AdeRuntime, logEvent: string): number {
+  try {
+    // A launch's fetch, checkout and setup run outside any turn or terminal.
+    return runtime.chatLaunchService?.list().filter((launch) => launch.phase === "running").length ?? 0;
+  } catch (error) {
+    // Unknown is busy, as for every other busy fact: never treat a failing read as idle.
+    runtime.logger?.warn(logEvent, { error: error instanceof Error ? error.message : String(error) });
+    captureError(error, {
+      level: "warning",
+      tags: { area: "runtime_work_summary", step: logEvent },
+      fingerprint: ["runtime_work_summary", logEvent],
+    });
+    return 1;
+  }
+}
+
+function countWatchedTerminals(runtime: AdeRuntime, logEvent: string, fallbackOnError: number): number {
+  try {
+    // A chat waiting on a terminal's output (`daex terminal watch`), however quiet it is.
+    return runtime.terminalWatchService?.listActiveWatchedTerminalIds?.().length ?? 0;
+  } catch (error) {
+    runtime.logger?.warn(logEvent, { error: error instanceof Error ? error.message : String(error) });
+    captureError(error, {
+      level: "warning",
+      tags: { area: "runtime_work_summary", step: logEvent },
+      fingerprint: ["runtime_work_summary", logEvent],
+    });
+    return fallbackOnError;
+  }
+}
+
+function countActiveAppControlRecordings(runtime: AdeRuntime): number {
+  try {
+    return runtime.appControlService?.hasActiveRecording?.() ? 1 : 0;
+  } catch (error) {
+    // Unknown is busy: never kill a live App Control recording on a read error.
+    runtime.logger?.warn("runtime.app_control_recording_read_failed", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    captureError(error, {
+      level: "warning",
+      tags: { area: "runtime_work_summary", step: "runtime.app_control_recording_read_failed" },
+      fingerprint: ["runtime_work_summary", "runtime.app_control_recording_read_failed"],
+    });
+    return 1;
+  }
+}
+
 export function summarizeRuntimeActivity(runtime: AdeRuntime): RuntimeActivityCounts {
   const activeWorkSessions = listRunningWorkSessions(runtime);
   const activeAgentCliSessions = activeWorkSessions.filter(
     (session) => isTrackedAgentCliToolType(session.toolType) && session.runtimeState === "running",
   ).length;
+  const laneSetups = countRunningLaneSetups(runtime, "runtime.lane_setups_read_failed");
+  const watchedTerminals = countWatchedTerminals(runtime, "runtime.terminal_watches_read_failed", 1);
+  const prWatchRead = readRuntimePrWatchSnapshots(runtime);
+  const activePrWatches = prWatchRead.failed ? 1 : prWatchRead.watches.length;
+  const activeRecordings = countActiveAppControlRecordings(runtime);
   return {
     activeAgentTurns: runtime.agentChatService?.hasActiveWorkloads() ? 1 : 0,
     activeWorkSessions: activeWorkSessions.length,
     ...(activeAgentCliSessions > 0 ? { activeAgentCliSessions } : {}),
+    ...(laneSetups > 0 ? { laneSetups } : {}),
+    ...(watchedTerminals > 0 ? { watchedTerminals } : {}),
+    ...(activePrWatches > 0 ? { activePrWatches } : {}),
+    ...(activeRecordings > 0 ? { activeRecordings } : {}),
   };
 }
 
 /** What the cloud busy list reads from this runtime (`decideCloudBusy`). */
 export function readRuntimeBusyFacts(runtime: AdeRuntime): Pick<CloudBusyFacts, "chats" | "terminals" | "laneSetups" | "watchedTerminals"> {
-  let laneSetups = 0;
-  try {
-    // A launch's fetch, checkout and setup run outside any turn or terminal.
-    laneSetups = runtime.chatLaunchService?.list().filter((launch) => launch.phase === "running").length ?? 0;
-  } catch (error) {
-    // Unknown is busy, as for every other busy fact: never sleep under a setup.
-    laneSetups = 1;
-    runtime.logger?.warn("cloud.lane_setups_read_failed", { error: error instanceof Error ? error.message : String(error) });
-  }
-  let watchedTerminals = 0;
-  try {
-    // A chat waiting on a terminal's output (`daex terminal watch`), however quiet it is.
-    watchedTerminals = runtime.terminalWatchService?.listActiveWatchedTerminalIds?.().length ?? 0;
-  } catch (error) {
-    // The watches are in memory; a failed read leaves the terminals' own facts to decide.
-    runtime.logger?.warn("cloud.terminal_watches_read_failed", { error: error instanceof Error ? error.message : String(error) });
-  }
+  const laneSetups = countRunningLaneSetups(runtime, "cloud.lane_setups_read_failed");
+  // The watches are in memory; a failed read leaves the terminals' own facts to decide.
+  const watchedTerminals = countWatchedTerminals(runtime, "cloud.terminal_watches_read_failed", 0);
   return {
     chats: runtime.agentChatService?.listBusyFacts?.() ?? [],
     terminals: runtime.ptyService.listBusyFacts?.() ?? [],

@@ -1,6 +1,14 @@
 import { base64ToBytes } from "../../../lib/base64";
 import type { PinnedFilesApi } from "./pinnedFilesApi";
 
+/** The file is larger than the caller would read; `totalSize` is its size. */
+export class FileTooLargeToStreamError extends Error {
+  constructor(readonly totalSize: number) {
+    super(`File is too large to read (${totalSize} bytes).`);
+    this.name = "FileTooLargeToStreamError";
+  }
+}
+
 /**
  * Stream a whole file's bytes via readFileRange. Each range comes back as base64
  * of an INDEPENDENT byte slice, so chunks must be decoded individually and their
@@ -12,7 +20,13 @@ export async function streamFileBytes(
   files: PinnedFilesApi,
   workspaceId: string,
   path: string,
-  opts: { chunkLength?: number; isCancelled?: () => boolean; maxBytes?: number } = {},
+  opts: {
+    chunkLength?: number;
+    isCancelled?: () => boolean;
+    maxBytes?: number;
+    /** Refuse from the first range's `totalSize`, before the rest is read. */
+    refuseOverBytes?: number;
+  } = {},
 ): Promise<Uint8Array<ArrayBuffer>> {
   const chunkLength = opts.chunkLength ?? 512 * 1024;
   const parts: Uint8Array[] = [];
@@ -22,6 +36,9 @@ export async function streamFileBytes(
   while (next != null) {
     const page = await files.readFileRange({ workspaceId, path, offset: next, length: chunkLength });
     if (opts.isCancelled?.()) return new Uint8Array();
+    if (opts.refuseOverBytes != null && page.totalSize != null && page.totalSize > opts.refuseOverBytes) {
+      throw new FileTooLargeToStreamError(page.totalSize);
+    }
     if (page.content) {
       const bytes = page.encoding === "base64" ? base64ToBytes(page.content) : new TextEncoder().encode(page.content);
       if (opts.maxBytes != null && total + bytes.length > opts.maxBytes) {

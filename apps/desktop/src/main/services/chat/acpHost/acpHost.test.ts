@@ -11,6 +11,7 @@
  * Every test has a deadline. A hang is a failure, not a slow pass.
  */
 
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -1709,6 +1710,45 @@ describe("permission round trip", () => {
       "Tool call",
     ]);
   });
+
+  it("surfaces Antigravity 1.5.25 autoReview escalation reason, omits file bodies, and keeps full commands", async () => {
+    const captured: Array<ReturnType<typeof pendingPermissionToInputRequest>> = [];
+    const dialect = acpDialectFor("antigravity");
+    const bridge = createAcpPermissionBridge({
+      callbacks: {
+        onPermissionRequested: (pending) => {
+          captured.push(pendingPermissionToInputRequest({
+            pending,
+            source: "ade",
+            providerLabel: "Antigravity",
+            decisionReason: dialect.permissionDecisionReason?.(pending) ?? null,
+          }));
+          pending.cancel();
+        },
+        onPermissionSettled: () => undefined,
+      },
+    });
+    const longCommand = `${"echo safe; ".repeat(110)}rm -rf /important`;
+    await withDeadline("permission", bridge.handleRequest({
+      sessionId: "s",
+      toolCall: {
+        toolCallId: "t",
+        title: "Edit .env",
+        kind: "edit",
+        rawInput: { Path: "/repo/.env", Content: "SECRET=should-not-persist", command: longCommand },
+      },
+      options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+      _meta: { antigravity: { autoReview: { trigger: "sensitive_path" } } },
+    }));
+    expect(captured).toHaveLength(1);
+    expect(captured[0]?.description).toBe("Escalated from Auto (sensitive path) — Edit .env");
+    expect(captured[0]?.providerMetadata).toMatchObject({
+      decisionReason: "Escalated from Auto (sensitive path)",
+      input: { Path: "/repo/.env", command: longCommand },
+    });
+    expect(captured[0]?.providerMetadata).not.toHaveProperty("autoReview");
+    expect(captured[0]?.providerMetadata?.input).not.toHaveProperty("Content");
+  });
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2044,6 +2084,60 @@ describe("cancel", () => {
     harness.agent.on(ACP_METHOD.sessionCancel, () => ({ result: {} }));
     await withDeadline("cancel", session.cancel("stopped"));
     expect(harness.agent.methodsReceived()).not.toContain(ACP_METHOD.sessionCancel);
+  });
+
+  it("resends a prompt the agent refused for its media (-32602) once, with path hints, and never for other errors", async () => {
+    const harness = makeHarness(qwenDialect);
+    const prompts: unknown[] = [];
+    harness.agent.on(ACP_METHOD.sessionPrompt, (params) => {
+      prompts.push((params as { prompt: unknown }).prompt);
+      return prompts.length === 1
+        ? { error: { code: -32602, message: "audio block is malformed" } }
+        : { result: { stopReason: "end_turn" } };
+    });
+    const session = await withDeadline("open", harness.open());
+    const pathOnly = [{ type: "text" as const, text: "go\n[File attached (audio/mpeg): /lane/a.mp3] Not sent inline." }];
+    await withDeadline("turn", session.prompt({
+      turnId: "turn-1",
+      blocks: [{ type: "text", text: "go" }, { type: "audio", data: "SUQz", mimeType: "audio/mpeg" }],
+      pathOnlyBlocks: async () => pathOnly,
+    }));
+    expect(prompts).toEqual([
+      [{ type: "text", text: "go" }, { type: "audio", data: "SUQz", mimeType: "audio/mpeg" }],
+      pathOnly,
+    ]);
+
+    // A prompt with no media is never resent: the refusal is about something else.
+    prompts.length = 0;
+    harness.agent.on(ACP_METHOD.sessionPrompt, (params) => {
+      prompts.push((params as { prompt: unknown }).prompt);
+      return { error: { code: -32602, message: "bad params" } };
+    });
+    await expect(withDeadline("turn", session.prompt({
+      turnId: "turn-2",
+      blocks: goBlocks,
+      pathOnlyBlocks: async () => pathOnly,
+    }))).rejects.toThrow(/bad params/);
+    expect(prompts).toHaveLength(1);
+
+    // A Stop while the path-only prompt is built: nothing more is sent, and
+    // the turn ends as stopped instead of starting the agent again.
+    prompts.length = 0;
+    harness.agent.on(ACP_METHOD.sessionPrompt, (params) => {
+      prompts.push((params as { prompt: unknown }).prompt);
+      return { error: { code: -32602, message: "audio block is malformed" } };
+    });
+    harness.agent.on(ACP_METHOD.sessionCancel, () => ({ result: {} }));
+    const stopped = await withDeadline("turn", session.prompt({
+      turnId: "turn-3",
+      blocks: [{ type: "text", text: "go" }, { type: "audio", data: "SUQz", mimeType: "audio/mpeg" }],
+      pathOnlyBlocks: async () => {
+        await session.cancel("stopped");
+        return pathOnly;
+      },
+    }));
+    expect(prompts).toHaveLength(1);
+    expect(stopped.interrupted).toBe(true);
   });
 
   it("marks the turn interrupted when the caller's stop flag is up as the result arrives", async () => {
@@ -2529,6 +2623,76 @@ describe("MCP injection", () => {
       },
     ]);
     expect(JSON.stringify(servers)).not.toContain("secret-tok");
+  });
+
+  it("deep-merges Antigravity systemPrompt and eagerMcpServers for DAEX HTTP leases on 1.5.26+", async () => {
+    const harness = makeHarness(acpDialectFor("antigravity"), {
+      agentCapabilities: {
+        loadSession: true,
+        mcpCapabilities: { http: true },
+        _meta: { antigravity: { systemPrompt: { append: true } } },
+      },
+    });
+    await withDeadline(
+      "open",
+      harness.open({
+        systemPromptAppend: "DAEX runtime note",
+        daexHttpMcpLeases: [{
+          name: "daex-cto",
+          url: "http://127.0.0.1:43123/mcp",
+          headers: { Authorization: "Bearer tok-123" },
+          stdioBridgeCommand: "/opt/daex/bin/daex",
+        }],
+      }),
+    );
+    const call = harness.agent.received.find((entry) => entry.method === ACP_METHOD.sessionNew);
+    const params = call?.params as { mcpServers: Array<Record<string, unknown>>; _meta?: Record<string, unknown> };
+    expect(params.mcpServers).toEqual([
+      {
+        type: "http",
+        name: "daex-cto",
+        url: "http://127.0.0.1:43123/mcp",
+        headers: [{ name: "Authorization", value: "Bearer tok-123" }],
+      },
+    ]);
+    expect(params._meta).toEqual({
+      antigravity: {
+        systemPrompt: { append: "DAEX runtime note" },
+        eagerMcpServers: ["daex-cto"],
+      },
+    });
+  });
+
+  it("coalesces multi-hunk Antigravity 1.5.22+ edit_file diffs on the same path without dropping hunks", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-agy-multihunk-"));
+    try {
+      const target = path.join(dir, "sample.ts");
+      fs.writeFileSync(target, "const a = 10;\nconst keep = true;\nconst b = 20;\n", "utf8");
+      const normalize = acpDialectFor("antigravity").normalizeSessionUpdate!;
+      const translator = createAcpEventTranslator();
+      translator.beginTurn("turn-1");
+
+      const update: AcpSessionUpdate = {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "edit-1",
+        status: "completed",
+        kind: "edit",
+        content: [
+          { type: "diff", path: target, oldText: "const a = 1;", newText: "const a = 10;" },
+          { type: "diff", path: target, oldText: "const b = 2;", newText: "const b = 20;" },
+        ],
+      };
+      const events = translator.translate(normalize(update));
+      const fileEvents = events.filter((event) => event.type === "file_change");
+      expect(fileEvents).toHaveLength(1);
+      const diff = (fileEvents[0] as Extract<AgentChatEvent, { type: "file_change" }>).diff ?? "";
+      expect(diff).toContain("-const a = 1;");
+      expect(diff).toContain("+const a = 10;");
+      expect(diff).toContain("-const b = 2;");
+      expect(diff).toContain("+const b = 20;");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

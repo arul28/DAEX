@@ -153,7 +153,11 @@ export type CloudProvider = {
   /** The computer asks whether it should update itself now. */
   checkForUpdate(id: string): Promise<CloudUpdateCheck>;
   /** The computer's brain started: settles a waiting update. `sleepWhenIdle`: it woke only for that update. */
-  reportBooted(id: string, adeVersion: string | null): Promise<{ sleepWhenIdle: boolean; idleMinutes?: number }>;
+  reportBooted(
+    id: string,
+    adeVersion: string | null,
+    health?: { dbHealthy?: boolean; dbCompatLevel?: number; dbHealthError?: string | null },
+  ): Promise<{ sleepWhenIdle: boolean; idleMinutes?: number }>;
   /** The computer's own report at its idle step: its last work and, now and then, what uses its disk. */
   reportDiskUsage?(id: string, report: CloudDiskUsageReport): Promise<void>;
   /** The computer's own report of hours near full CPU with no chat turn or agent working (the owner's daily report). */

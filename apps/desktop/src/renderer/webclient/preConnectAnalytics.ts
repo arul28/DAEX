@@ -24,7 +24,10 @@
  * It also keeps the marketing site's first-touch source (`?daex_src=`, a slug)
  * and the site button that opened the web app (`?daex_entry=`, a slug) for the
  * account sign-up, which passes them to Clerk as suggestions the account
- * server checks against its own lists.
+ * server checks against its own lists. An ad campaign's slug (`?daex_campaign=`,
+ * or a `?daex_src=` that is a campaign rather than a source, else
+ * `utm_campaign`) and the first touch's `utm_source` / `utm_medium` /
+ * `utm_campaign` are kept the same way, first one wins, as slugs only.
  */
 import { resolveReleaseChannel } from "../../shared/packageChannel";
 import { webClientVersion } from "../lib/webClientMode";
@@ -38,6 +41,9 @@ const SIGNUP_SOURCE_KEY = "ade:web-signup-source";
 const SIGNUP_SOURCE_PARAM = "daex_src";
 const SIGNUP_ENTRY_KEY = "ade:web-signup-entry";
 const SIGNUP_ENTRY_PARAM = "daex_entry";
+const SIGNUP_ATTRIBUTION_KEY = "ade:web-signup-attribution";
+const SIGNUP_CAMPAIGN_PARAM = "daex_campaign";
+const UTM_PARAMS = ["utm_source", "utm_medium", "utm_campaign"] as const;
 /** A site button counts for a sign-up within this long of the click. */
 const SIGNUP_ENTRY_TTL_MS = 7 * 24 * 60 * 60_000;
 const FIRST_PARTY_HOSTS = new Set(["app.ade-app.dev", "app.daex.dev"]);
@@ -424,6 +430,11 @@ export function captureWebPreConnectStep(step: WebPreConnectStep, userId: string
 }
 
 const SIGNUP_SOURCE = /^[a-z]{1,24}$/;
+/** The site's first-touch slugs (`SIGNUP_SOURCES` in apps/account-directory/src/signupAnalytics.ts). */
+const KNOWN_SIGNUP_SOURCES = new Set([
+  "google", "bing", "chatgpt", "perplexity", "claude", "producthunt", "github", "x", "reddit", "hn",
+  "youtube", "linkedin", "direct", "other",
+]);
 
 /**
  * Keeps the marketing site's first-touch slug (`?daex_src=`, the first one this
@@ -441,9 +452,9 @@ export function rememberSignupSourceFromUrl(): void {
   }
   const source = url.searchParams.get(SIGNUP_SOURCE_PARAM);
   const entry = url.searchParams.get(SIGNUP_ENTRY_PARAM);
-  if (source === null && entry === null) return;
-  url.searchParams.delete(SIGNUP_SOURCE_PARAM);
-  url.searchParams.delete(SIGNUP_ENTRY_PARAM);
+  const attribution = signupAttributionFromParams(url.searchParams, source);
+  if (source === null && entry === null && !url.searchParams.has(SIGNUP_CAMPAIGN_PARAM) && !UTM_PARAMS.some((key) => url.searchParams.has(key))) return;
+  for (const key of [SIGNUP_SOURCE_PARAM, SIGNUP_ENTRY_PARAM, SIGNUP_CAMPAIGN_PARAM, ...UTM_PARAMS]) url.searchParams.delete(key);
   try {
     window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
   } catch {
@@ -452,11 +463,14 @@ export function rememberSignupSourceFromUrl(): void {
   if (!allowed()) return;
   try {
     const store = storage();
-    if (store && source && SIGNUP_SOURCE.test(source) && !store.getItem(SIGNUP_SOURCE_KEY)) {
+    if (store && source && KNOWN_SIGNUP_SOURCES.has(source) && !store.getItem(SIGNUP_SOURCE_KEY)) {
       store.setItem(SIGNUP_SOURCE_KEY, source);
     }
     if (store && entry && SIGNUP_ENTRY.test(entry)) {
       store.setItem(SIGNUP_ENTRY_KEY, JSON.stringify({ entry, at: Date.now() }));
+    }
+    if (store && Object.keys(attribution).length > 0 && !store.getItem(SIGNUP_ATTRIBUTION_KEY)) {
+      store.setItem(SIGNUP_ATTRIBUTION_KEY, JSON.stringify(attribution));
     }
   } catch {
     // Without storage the sign-up carries neither.
@@ -464,6 +478,55 @@ export function rememberSignupSourceFromUrl(): void {
 }
 
 const SIGNUP_ENTRY = /^[a-z_]{1,32}$/;
+
+/**
+ * A campaign slug: lowercase, runs of anything outside `[a-z0-9]` become one
+ * hyphen, at most 64 characters; null when nothing is left. The account server
+ * keeps only values already in this shape (`signupCampaignSlug`).
+ */
+export function signupCampaignSlug(value: string | null | undefined): string | null {
+  const slug = (value ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+/, "").slice(0, 64).replace(/-+$/, "");
+  return slug || null;
+}
+
+/** The sign-up's campaign and first-touch utm values in this page's address, as slugs. */
+function signupAttributionFromParams(params: URLSearchParams, source: string | null): Record<string, string> {
+  const out: Record<string, string> = {};
+  // `?daex_src=` is a first-touch source (`x`, `google`) from the site's links;
+  // anything else there, such as an ad's `free-machines-ad` or `summer`, is a campaign.
+  const srcCampaign = source !== null && !KNOWN_SIGNUP_SOURCES.has(source) ? source : null;
+  const campaign = signupCampaignSlug(params.get(SIGNUP_CAMPAIGN_PARAM))
+    ?? signupCampaignSlug(srcCampaign)
+    ?? signupCampaignSlug(params.get("utm_campaign"));
+  if (campaign) out.campaign = campaign;
+  for (const key of UTM_PARAMS) {
+    const value = signupCampaignSlug(params.get(key));
+    if (value) out[key] = value;
+  }
+  return out;
+}
+
+/** The kept campaign and first-touch utm values, for the sign-up's metadata (`daex_signup_campaign`, `daex_signup_utm_*`). */
+export function webSignupAttribution(): Record<string, string> | null {
+  if (!allowed()) return null;
+  try {
+    const parsed = JSON.parse(storage()?.getItem(SIGNUP_ATTRIBUTION_KEY) ?? "null") as Record<string, unknown> | null;
+    if (!parsed || typeof parsed !== "object") return null;
+    const out: Record<string, string> = {};
+    for (const key of ["campaign", ...UTM_PARAMS]) {
+      const value = parsed[key];
+      if (typeof value === "string" && signupCampaignSlug(value) === value) out[key] = value;
+    }
+    return Object.keys(out).length > 0 ? out : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Whether this browser may send analytics (and ad conversions): no opt-out, no Do Not Track, not automated. */
+export function webAnalyticsAllowed(): boolean {
+  return allowed();
+}
 
 /** The site button that opened the web app in the last week, for the sign-up's metadata. */
 export function webSignupEntry(): string | null {

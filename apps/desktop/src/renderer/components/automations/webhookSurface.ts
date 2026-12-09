@@ -83,6 +83,7 @@ export const OUTCOME_STYLES: Record<AutomationWebhookDeliveryOutcome, OutcomeSty
   missing_signature: { label: "No signature", tone: "crit" },
   rate_limited: { label: "Rate limited", tone: "warn" },
   too_large: { label: "Too large", tone: "warn" },
+  cooldown: { label: "Cooldown", tone: "neutral" },
   error: { label: "Run failed", tone: "crit" },
 };
 

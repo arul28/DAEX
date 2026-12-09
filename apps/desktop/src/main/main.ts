@@ -16,7 +16,7 @@ import { createLocalPasswordsAccess, registerBrowserTabPasswordsIpc } from "./se
 import { createMessagesIntegrationService } from "./services/messagesIntegration/messagesIntegrationService";
 import { readMessagesInWorker, sendMessage, terminateMessagesReadWorkers } from "./services/messages";
 import { startMachineWipeWatch } from "./services/account/machineWipeDesktop";
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Notification, powerSaveBlocker, protocol, safeStorage, screen, session, type WebContents, type WebPreferences } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Notification, powerMonitor, powerSaveBlocker, protocol, safeStorage, screen, session, type WebContents, type WebPreferences } from "electron";
 import { initMainSentry, isMainSentryStarted } from "./sentry/initMain";
 import { reportsAsPackagedRelease } from "./sentry/releaseBuild";
 import {
@@ -28,7 +28,7 @@ import {
 import { SENTRY_ENABLED_ARGV } from "../shared/sentry/config";
 import { BRAND } from "../shared/brand";
 import { coerceSavedWindowRepositoryTabs, type SavedWindowRepositoryTabs } from "../shared/windowRepositoryTabs";
-import { captureProblem, flushSentry } from "../shared/sentry/capture";
+import { captureError, captureProblem, flushSentry } from "../shared/sentry/capture";
 import { scrubFreeTextThenCut } from "../shared/sentry/scrub";
 import { registerSentryDiagnosticAttachment, registerSentryDiagnosticContext } from "../shared/sentry/diagnostics";
 import { setSentryEventMirror, setSentryMachineIdResolver, setSentryUserResolver } from "../shared/sentry/eventFilter";
@@ -425,6 +425,7 @@ import {
   getSharedAccountAuthService,
   getSharedAccountDirectoryBaseUrl,
   registerAccountConfigProjectRoot,
+  resolveSharedTrafficCopContext,
 } from "../../../ade-cli/src/services/account/sharedAccountAuthService";
 import { registerAppImageDesktopEntry } from "./services/native/appImageDesktopEntry";
 import { runningAppImagePath } from "./services/native/runningAppImage";
@@ -548,8 +549,23 @@ import {
   blockPackagedLaunchForCrossChannelSyncConflict,
   startCrossChannelSyncHostConflictCheck,
 } from "./services/sync/packagedSyncHostLaunchGate";
+import {
+  createDesktopCrashReferee,
+  type CrashRefereeTelemetryEvent,
+  type DesktopCrashReferee,
+} from "./services/updates/desktopCrashReferee";
 import { createAutoUpdateService, shouldShowInstalledNotice, WINDOWS_PREPARE_WATCHDOG_MS } from "./services/updates/autoUpdateService";
-import { createLatestByTrackReader } from "../shared/latestByTrack";
+import {
+  createRecentInteractionBlocker,
+  type PowerSuspendResumeSource,
+} from "./services/updates/trueIdleGate";
+import { createUserActivityProbe } from "./services/attention/userActivityProbe";
+import { createRingAwareLatestByTrackReader } from "../shared/latestByTrack";
+import {
+  normalizeTrafficCopBaseUrl,
+  type TrafficCopAuthContext,
+  type TrafficCopUpdatePolicy,
+} from "../shared/trafficCopClient";
 import { fetchAdeLatestRelease } from "./services/github/adeReleaseFeed";
 import { fetchReleaseManifestJson } from "../../../ade-cli/src/lib/releaseAssets";
 import { resolveContinueAfterRestart } from "../../../ade-cli/src/services/runtime/continueAfterRestartStore";
@@ -561,11 +577,22 @@ import {
 } from "./services/updates/nativeUpdateInstall";
 import { createRemoteUpdateInstaller, type RemoteUpdateInstaller } from "./services/updates/remoteUpdateInstall";
 import { checkTrackSwitch } from "./services/updates/trackSwitchGuard";
+import { syncAccountTrackPolicy } from "./services/updates/accountTrackSync";
 import { createKeepAwakeService } from "./services/power/keepAwakeService";
 import { getPowerStateService } from "./services/power/powerStateService";
 import { createMachinePowerBrainBridge } from "./services/power/machinePowerBrainBridge";
-import { runUpdateTransaction, scrubbedTransactionSteps } from "./services/updates/updateTransaction";
-import { createInstallOnQuitController, type InstallOnQuitDecision } from "./services/updates/installOnQuit";
+import {
+  probeLocalDatabaseHealth,
+  runUpdateTransaction,
+  scrubbedTransactionSteps,
+  verifyRegisteredDatabasesHealth,
+} from "./services/updates/updateTransaction";
+import { readMachineSkippedVersions } from "./services/startupRecovery/updatePolicyFile";
+import {
+  createInstallOnQuitController,
+  InstallOnQuitDeferredError,
+  type InstallOnQuitDecision,
+} from "./services/updates/installOnQuit";
 import { recordInstalledDesktopApp } from "./services/native/nativeHelperPaths";
 import { isSecureStorageAvailable, isSecureStorageCheckPending, onSecureStorageAnswered, startSecureStorageCheck } from "./services/shared/secureStorage";
 import { resolveSafeStorageKeyName } from "./safeStorageKeyName";
@@ -2162,6 +2189,72 @@ app.whenReady().then(async () => {
       });
     }
   });
+  // Pre-window crash referee (PR #3166): evaluates evidenced pre-window crashes
+  // before creating any BrowserWindow. Rolls back cleanly to the verified external
+  // rescue fallback payload on 2 consecutive evidenced crashes of the same build.
+  const pendingCrashRefereeTelemetry: CrashRefereeTelemetryEvent[] = [];
+  let desktopCrashReferee: DesktopCrashReferee | null = null;
+  if (app.isPackaged && !normalizeAdePackageChannel(process.env.ADE_PACKAGE_CHANNEL)) {
+    const bootLogger = getMachineMainLogger();
+    const earlyGlobalStatePath = path.join(app.getPath("userData"), "ade-state.json");
+    let previousVersionForReferee: string | null = null;
+    try {
+      const earlyState = readGlobalState(earlyGlobalStatePath);
+      const fromVer = earlyState.recentlyInstalledUpdate?.fromVersion
+        ?? earlyState.pendingInstallUpdate?.fromVersion;
+      if (typeof fromVer === "string" && fromVer.trim()) {
+        previousVersionForReferee = fromVer.trim();
+      }
+    } catch {
+      // Best effort; referee falls back to launch marker / rescue manifest.
+    }
+    let crashDumpsDir: string | null = null;
+    try {
+      crashDumpsDir = app.getPath("crashDumps");
+    } catch {
+      crashDumpsDir = null;
+    }
+    try {
+      desktopCrashReferee = createDesktopCrashReferee({
+        version: app.getVersion(),
+        previousVersion: previousVersionForReferee,
+        adeHome: resolveMachineAdeDir(),
+        channel: normalizeAdePackageChannel(process.env.ADE_PACKAGE_CHANNEL),
+        execPath: process.execPath,
+        crashDumpsDir,
+        logger: bootLogger,
+        stopService: async () => {
+          const stopped = await uninstallRuntimeService();
+          return { ok: stopped.ok, message: stopped.message };
+        },
+        onTelemetry: (event) => {
+          pendingCrashRefereeTelemetry.push(event);
+        },
+      });
+      if (desktopCrashReferee) {
+        const bootDecision = await desktopCrashReferee.beginBoot(process.pid);
+        if (bootDecision.action === "rolled_back") {
+          bootLogger.warn("crashReferee.exiting_after_rollback", {
+            brokenVersion: app.getVersion(),
+            restoredVersion: bootDecision.rollbackResult?.restoredVersion ?? null,
+          });
+          await flushSentry(1_500).catch(() => undefined);
+          bootLogger.flushSync?.();
+          app.exit(0);
+          return;
+        }
+      }
+    } catch (error) {
+      bootLogger.warn("crashReferee.begin_boot_failed", {
+        error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 300),
+      });
+      captureError(error, {
+        level: "warning",
+        tags: { area: "auto_update", step: "crash_referee_begin_boot" },
+        fingerprint: ["auto_update", "crash_referee_begin_boot_failed"],
+      });
+    }
+  }
   /**
    * Launch work the first window does not need: sweeps and cleanups that
    * spawn processes or scan folders. They run a short while after the first
@@ -2937,6 +3030,49 @@ app.whenReady().then(async () => {
     const reveal = pendingWindowRevealByWebContentsId.get(event.sender.id);
     if (reveal) reveal();
   });
+  // Unsaved Monaco editor counts & live voice dictation reported by each
+  // renderer window so `TrueIdleGate`, `quitPrompt`, and `updateImpactProbe`
+  // never silently discard unsaved files or drop an active recording.
+  const dirtyBufferCountByWebContents = new Map<number, number>();
+  const voiceDictationActiveByWebContents = new Map<number, boolean>();
+  const watchedActivityWebContents = new Set<number>();
+  // Passive in-app input timestamp (keyDown + window focus) so TrueIdleGate
+  // still detects active DAEX interaction when OS-wide idle time is unavailable
+  // (e.g. Linux/Wayland where getSystemIdleTime() stays 0, or right after boot
+  // before the OS idle clock ticks past 0).
+  let lastAppInputAtMs: number | null = null;
+  const forgetRendererActivityState = (webContentsId: number): void => {
+    dirtyBufferCountByWebContents.delete(webContentsId);
+    voiceDictationActiveByWebContents.delete(webContentsId);
+  };
+  const watchRendererActivitySender = (sender: WebContents): void => {
+    const wcId = sender.id;
+    if (watchedActivityWebContents.has(wcId) || sender.isDestroyed()) return;
+    watchedActivityWebContents.add(wcId);
+    sender.once("destroyed", () => {
+      watchedActivityWebContents.delete(wcId);
+      forgetRendererActivityState(wcId);
+    });
+  };
+  const getTotalDirtyBufferCount = (): number => {
+    let total = 0;
+    for (const count of dirtyBufferCountByWebContents.values()) total += count;
+    return total;
+  };
+  const hasActiveVoiceDictation = (): boolean => voiceDictationActiveByWebContents.size > 0;
+  ipcMain.on(IPC.appReportDirtyBufferCount, (event, rawCount: unknown) => {
+    if (!isTrustedAdeRendererSender(event)) return;
+    watchRendererActivitySender(event.sender);
+    const count = typeof rawCount === "number" && Number.isFinite(rawCount) ? Math.max(0, Math.floor(rawCount)) : 0;
+    if (count > 0) dirtyBufferCountByWebContents.set(event.sender.id, count);
+    else dirtyBufferCountByWebContents.delete(event.sender.id);
+  });
+  ipcMain.on(IPC.appReportVoiceDictationActive, (event, rawActive: unknown) => {
+    if (!isTrustedAdeRendererSender(event)) return;
+    watchRendererActivitySender(event.sender);
+    if (rawActive === true) voiceDictationActiveByWebContents.set(event.sender.id, true);
+    else voiceDictationActiveByWebContents.delete(event.sender.id);
+  });
   const windowProjectTabRoots = new Map<number, Set<string>>();
   /**
    * Every local project root this window has actually opened during this
@@ -3140,6 +3276,46 @@ app.whenReady().then(async () => {
     }));
   setSentryUserResolver(() => productAnalyticsService.getDistinctId());
   setSentryEventMirror(createExceptionAnalyticsMirror({ analytics: productAnalyticsService, surface: "desktop" }));
+  // Flush any pre-window crash referee telemetry recorded during early boot
+  // (plus the most recent durable rollback audit so an immediate-exit rollback
+  // reports on the very next launch without losing its PostHog event).
+  const flushCrashRefereeTelemetry = (): void => {
+    for (const event of pendingCrashRefereeTelemetry.splice(0)) {
+      const outcome = event.kind === "rollback_triggered" ? "rolled_back" : event.kind;
+      productAnalyticsService.captureInternal({
+        event: "ade_feature_used",
+        surface: "desktop",
+        properties: {
+          feature: "updates",
+          action: "crash_referee",
+          outcome,
+          mode: "automatic",
+        },
+        dedupeKey: `updates:crash_referee:${outcome}:${event.version}`,
+        minimumIntervalMs: 60 * 60_000,
+      });
+    }
+    try {
+      const lastRollback = desktopCrashReferee?.crashReferee.readState().lastRollback ?? null;
+      if (lastRollback?.ok && Date.now() - lastRollback.attemptedAtMs <= 7 * 24 * 60 * 60_000) {
+        productAnalyticsService.captureInternal({
+          event: "ade_feature_used",
+          surface: "desktop",
+          properties: {
+            feature: "updates",
+            action: "crash_referee",
+            outcome: "rolled_back",
+            mode: "automatic",
+          },
+          dedupeKey: `updates:crash_referee:rolled_back:${lastRollback.attemptedAtMs}`,
+          minimumIntervalMs: 7 * 24 * 60 * 60_000,
+        });
+      }
+    } catch {
+      // Best-effort durable rollback telemetry read.
+    }
+  };
+  flushCrashRefereeTelemetry();
   // In-app surveys: this computer's own usage days, kept only while analytics
   // is on. A launch is counted a moment after startup, and a window focus
   // records the day once (no I/O for any later focus that day).
@@ -4193,13 +4369,32 @@ app.whenReady().then(async () => {
   };
   const prepareAutoUpdateInstall = async (
     resumeRequested: boolean,
-    { closeAfterInstall }: { closeAfterInstall: boolean },
+    { closeAfterInstall, automaticInstall }: { closeAfterInstall: boolean; automaticInstall?: boolean },
   ): Promise<UpdateInterruptedChat[]> => {
     updateLogger.info("autoUpdate.prepare_quit_and_install_start", {
       serviceManaged: shouldRepairRuntimeServiceOnFallback,
       resumeRequested,
       closeAfterInstall,
+      automaticInstall: automaticInstall === true,
     });
+    // Flush debounced composer drafts before native updater teardown destroys windows.
+    await saveWindowDraftsBeforeQuit(
+      [...adeWindows(), ...BrowserWindow.getAllWindows().filter(isQuickPromptWindow)],
+      (event, meta) => logMachineEvent("warn", event, meta),
+    );
+    try {
+      session.defaultSession.flushStorageData();
+    } catch (error) {
+      updateLogger.warn("autoUpdate.storage_flush_failed", {
+        phase: "prepare_quit_and_install",
+        error: error instanceof Error ? error.message : String(error),
+      });
+      captureError(error, {
+        level: "warning",
+        tags: { area: "auto_update", step: "storage_flush", phase: "prepare_quit_and_install" },
+        fingerprint: ["auto_update", "storage_flush_failed", "prepare_quit_and_install"],
+      });
+    }
     // Windows are still open here. The quit that follows closes them, and each
     // closed handler would otherwise save an empty tab list over this snapshot.
     persistUpdateWorkspace();
@@ -4224,6 +4419,17 @@ app.whenReady().then(async () => {
     if (closeAfterInstall) {
       const version = autoUpdateService.getSnapshot().version;
       if (version) await installOnQuit.confirmBeforeServiceStop(version);
+    }
+    if (automaticInstall && (getTotalDirtyBufferCount() > 0 || hasActiveVoiceDictation())) {
+      updateLogger.info("autoUpdate.prepare_auto_apply_deferred_for_unsaved_work", {
+        unsavedEditors: getTotalDirtyBufferCount(),
+        voiceDictationActive: hasActiveVoiceDictation(),
+      });
+      throw new InstallOnQuitDeferredError({
+        action: "defer",
+        version: autoUpdateService.getSnapshot().version ?? "",
+        reason: "unsaved_editors",
+      });
     }
     if (!shouldRepairRuntimeServiceOnFallback) {
       updateLogger.info("autoUpdate.prepare_quit_and_install_done", {
@@ -4277,8 +4483,44 @@ app.whenReady().then(async () => {
     });
     return interruptedChats;
   };
+  const readDesktopSkippedVersions = (): string[] => readMachineSkippedVersions({
+    globalStatePath,
+    logger: updateLogger,
+    onPolicyReadError: (error) => {
+      captureError(error, {
+        level: "warning",
+        tags: { area: "auto_update", step: "read_update_policy" },
+        fingerprint: ["auto_update", "read_update_policy_failed"],
+      });
+    },
+  });
   const rollbackAutoUpdateInstall = async (reason: string): Promise<void> => {
     autoUpdateInstallRollbackReason = reason;
+    // Revert any database / update-policy / track swaps made by startupRecovery.beforeInstall()
+    // BEFORE restarting the background service so the brain never opens older swapped DBs
+    // under the still-installed newer binary (and never locks files on Windows).
+    try {
+      const rolledBack = startupRecovery?.rollbackBeforeInstall(reason);
+      if (rolledBack === false) {
+        const rollbackError = new Error(`startupRecovery.rollbackBeforeInstall returned false (${reason})`);
+        updateLogger.error("autoUpdate.startup_recovery_rollback_incomplete", { reason });
+        captureError(rollbackError, {
+          level: "error",
+          tags: { area: "auto_update", step: "rollback_before_install" },
+          fingerprint: ["auto_update", "rollback_before_install_incomplete"],
+        });
+      }
+    } catch (error) {
+      updateLogger.error("autoUpdate.startup_recovery_rollback_threw", {
+        reason,
+        error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 300),
+      });
+      captureError(error, {
+        level: "error",
+        tags: { area: "auto_update", step: "rollback_before_install" },
+        fingerprint: ["auto_update", "rollback_before_install_threw"],
+      });
+    }
     await reinstallRuntimeServiceAfterUpdateAbort(reason);
   };
   // Channel builds do not check for updates. There is no per-channel publish
@@ -4290,6 +4532,57 @@ app.whenReady().then(async () => {
   // The "ADE could not start" window. Built right after the update service,
   // which its "Go back" drives; the install hook below reads it then.
   let startupRecovery: StartupRecovery | null = null;
+  const updaterPowerSuspendResumeSource: PowerSuspendResumeSource = {
+    onSuspend: (listener) => {
+      powerMonitor.on("suspend", listener);
+      return () => {
+        powerMonitor.removeListener("suspend", listener);
+      };
+    },
+    onResume: (listener) => {
+      powerMonitor.on("resume", listener);
+      return () => {
+        powerMonitor.removeListener("resume", listener);
+      };
+    },
+  };
+  const updaterUserActivityProbe = createUserActivityProbe({
+    powerMonitor,
+    onError: (what, error) => {
+      updateLogger.warn("autoUpdate.user_activity_probe_failed", {
+        what,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      captureError(error, {
+        level: "warning",
+        tags: { area: "auto_update", step: "user_activity_probe", what },
+        fingerprint: ["auto_update", "user_activity_probe_failed", what],
+      });
+    },
+  });
+  const hasActiveAppControlRecording = (): boolean => {
+    for (const ctx of projectContexts.values()) {
+      if (ctx.appControlService?.hasActiveRecording?.()) return true;
+    }
+    return false;
+  };
+  const resolveTrafficCopDirectoryBaseUrl = (): string | null => {
+    try {
+      return normalizeTrafficCopBaseUrl(
+        getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }),
+      );
+    } catch {
+      return null;
+    }
+  };
+  const getTrafficCopAuthContext = async (): Promise<TrafficCopAuthContext | null> => {
+    const ctx = await resolveSharedTrafficCopContext({
+      secretsDir: machineAdeLayout.secretsDir,
+      readMachineKey: () => readNotificationMachineKey(),
+    });
+    return ctx.auth;
+  };
+  const crashRefereeForHooks = desktopCrashReferee;
   const autoUpdateService = createAutoUpdateService({
     prepareWatchdogMs: process.platform === "win32" ? WINDOWS_PREPARE_WATCHDOG_MS : undefined,
     logger: updateLogger,
@@ -4331,9 +4624,26 @@ app.whenReady().then(async () => {
           writeSelectedTrack: (track: UpdateTrack) => {
             writeSavedUpdateTrack(track);
           },
-          // The newest build of both tracks, so a machine on the other track
-          // is offered the newest build on its own (Settings › Update other machines).
-          latestByTrack: createLatestByTrackReader({
+          readSkippedVersions: readDesktopSkippedVersions,
+          trafficCopBaseUrl: resolveTrafficCopDirectoryBaseUrl,
+          getTrafficCopAuthContext,
+          onAccountTrackPolicy: (policy: TrafficCopUpdatePolicy, auth: TrafficCopAuthContext | null) =>
+            syncAccountTrackPolicy({
+              policy,
+              auth,
+              runningVersion: app.getVersion(),
+              trafficCopBaseUrl: resolveTrafficCopDirectoryBaseUrl(),
+              readSavedTrack: () => readSavedUpdateTrack(),
+              writeSavedTrack: (track) => writeSavedUpdateTrack(track),
+              autoUpdateService,
+              logger: updateLogger,
+            }),
+          // The newest build of both tracks, ring-aware when signed in so a
+          // machine on the other track is offered the newest build on its ring
+          // without leaking platform-revoked builds across OSes.
+          latestByTrack: createRingAwareLatestByTrackReader({
+            directoryBaseUrl: resolveTrafficCopDirectoryBaseUrl,
+            getAuthContext: getTrafficCopAuthContext,
             fetchJson: fetchReleaseManifestJson,
             fetchStableFallback: async () => (await fetchAdeLatestRelease())?.version ?? null,
             logger: updateLogger,
@@ -4349,6 +4659,9 @@ app.whenReady().then(async () => {
     },
     stopOwnedRuntimeCooperatively: (options) => localRuntimePool.stopOwnedRuntimeCooperatively(options),
     rollbackQuitAndInstall: rollbackAutoUpdateInstall,
+    onBeforeInstallHandoff: crashRefereeForHooks
+      ? (handoff) => crashRefereeForHooks.prepareFallbackBeforeUpdate(handoff)
+      : undefined,
     onInstallHandoff: process.platform === "win32" && app.isPackaged
       ? ({ version, installerPath, closeAfterInstall }) => startWindowsInstallProgress({
           channel: normalizeAdePackageChannel(process.env.ADE_PACKAGE_CHANNEL),
@@ -4367,9 +4680,54 @@ app.whenReady().then(async () => {
     // so running agents are never ended without the user seeing them.
     relaunchApp: () => requestQuitAfterWarnings(null, "relaunch"),
     getRuntimeActivitySummary: () => localRuntimePool.activitySummary(),
+    osUserActiveProvider: () => updaterUserActivityProbe.read(),
+    suspendResumeSource: updaterPowerSuspendResumeSource,
+    criticalAutoApplyBlockers: [
+      {
+        id: "unsaved_editors",
+        check: () => {
+          const count = getTotalDirtyBufferCount();
+          return count > 0 ? { blocked: true, reason: "unsaved_files" } : { blocked: false };
+        },
+      },
+      {
+        id: "voice_dictation",
+        check: () =>
+          hasActiveVoiceDictation()
+            ? { blocked: true, reason: "voice_dictation_active" }
+            : { blocked: false },
+      },
+    ],
+    idleBlockers: [
+      createRecentInteractionBlocker({
+        id: "recent_app_input",
+        windowMs: 2 * 60_000,
+        getLastInteractionAtMs: () => lastAppInputAtMs,
+      }),
+      {
+        id: "active_recordings",
+        check: () => {
+          const active = builtInBrowserService.hasActiveRecording() || hasActiveAppControlRecording();
+          return active ? { blocked: true, reason: "recording_active" } : { blocked: false };
+        },
+      },
+    ],
     productAnalyticsService,
     releaseRepository: packagedReleaseRepository,
     forceQuit: () => {
+      try {
+        session.defaultSession.flushStorageData();
+      } catch (error) {
+        updateLogger.warn("autoUpdate.storage_flush_failed", {
+          phase: "force_quit",
+          error: error instanceof Error ? error.message : String(error),
+        });
+        captureError(error, {
+          level: "warning",
+          tags: { area: "auto_update", step: "storage_flush", phase: "force_quit" },
+          fingerprint: ["auto_update", "storage_flush_failed", "force_quit"],
+        });
+      }
       for (const win of BrowserWindow.getAllWindows()) {
         try {
           win.destroy();
@@ -4425,6 +4783,7 @@ app.whenReady().then(async () => {
   const installOnQuit = createInstallOnQuitController({
     logger: updateLogger,
     updates: autoUpdateService,
+    productAnalyticsService,
     readRuntimeMode: () => localRuntimePool.getStatus().runtimeMode,
     collectImpact: (timeoutMs) => updateImpactProbe.collect(timeoutMs),
     hideWindows: () => {
@@ -4462,7 +4821,16 @@ app.whenReady().then(async () => {
     // Only a service-managed app uninstalls its service before installing.
     preflightInstall: shouldRepairRuntimeServiceOnFallback ? checkRuntimeServiceRemovable : undefined,
     // "Stable / Beta" pressed on another machine runs the same guard as Settings › About.
-    checkTrackSwitch: (target) => checkTrackSwitch({ target, runningVersion: app.getVersion(), logger: updateLogger }),
+    checkTrackSwitch: async (target) => checkTrackSwitch({
+      target,
+      runningVersion: app.getVersion(),
+      deps: {
+        trafficCopBaseUrl: resolveTrafficCopDirectoryBaseUrl(),
+        trafficCopAuth: await getTrafficCopAuthContext(),
+      },
+      logger: updateLogger,
+    }),
+    readSkippedVersions: readDesktopSkippedVersions,
     logger: updateLogger,
   });
   // The brain owns the turn-following lock so it survives this app quitting.
@@ -4843,6 +5211,12 @@ app.whenReady().then(async () => {
           detail: verdict.detail,
         };
       },
+      checkDatabases: () => verifyRegisteredDatabasesHealth({
+        probeDatabase: async (database) => {
+          const probed = probeLocalDatabaseHealth(database.dbPath);
+          return probed.ok ? { ok: true } : { ok: false, error: probed.error ?? "Database health check failed." };
+        },
+      }),
     })
       .then((result) => {
         autoUpdateService.setUpdateTransaction(result);
@@ -10672,6 +11046,7 @@ app.whenReady().then(async () => {
     listOpenProjectChats,
     listConnectedPhones: collectConnectedPhones,
     readContinueAfterRestart: () => resolveContinueAfterRestart(),
+    getUnsavedEditorCount: getTotalDirtyBufferCount,
   });
 
   const confirmNoRunningLaneDeleteForQuit = async (ownerWindow?: BrowserWindow | null): Promise<boolean> => {
@@ -10715,6 +11090,7 @@ app.whenReady().then(async () => {
     collectLiveChats: () => collectLiveChatsOrNull(),
     restartService: () => restartBrainForRepair(machineRecoveryService, productAnalyticsService),
     armResume: (chats) => armResumeForChats(chats),
+    getUnsavedEditorCount: getTotalDirtyBufferCount,
   });
   appHeldSettings.quit = quitPrompt;
   appHeldSettings.updates = autoUpdateService;
@@ -10740,7 +11116,11 @@ app.whenReady().then(async () => {
   ): Promise<boolean> => {
     if (shutdownRequested || quitWarningAcknowledged) return true;
     const updateOnQuit = plannedInstall
-      ? { version: plannedInstall.version, installs: plannedInstall.action === "install" }
+      ? {
+          version: plannedInstall.version,
+          installs: plannedInstall.action === "install",
+          deferReason: plannedInstall.action === "defer" ? plannedInstall.reason : undefined,
+        }
       : null;
     if (!(await quitPrompt.confirm(ownerWindow, relaunch, { updateOnQuit }))) return false;
     quitWarningAcknowledged = true;
@@ -10944,12 +11324,34 @@ app.whenReady().then(async () => {
     platform: process.platform,
     arch: process.arch,
     autoUpdate: autoUpdateService,
-    directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
+    directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }),
+    getAuthContext: getTrafficCopAuthContext,
     logger: updateLogger,
   });
+  const sharedAccountAuth = getSharedAccountAuthService({
+    secretsDir: machineAdeLayout.secretsDir,
+  });
+  const refreshUpdatePolicyOnAuthChange = (event: "signed_in" | "signed_out") => {
+    void autoUpdateService.refreshPolicy().catch((error) => {
+      updateLogger.warn("autoUpdate.auth_change_policy_refresh_failed", {
+        event,
+        error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 200),
+      });
+    });
+    void clientUpdateGate.refresh().catch((error) => {
+      updateLogger.warn("client_update.auth_change_refresh_failed", {
+        event,
+        error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 200),
+      });
+    });
+  };
+  const stopAccountUpdatePolicySignIn = sharedAccountAuth.onSignedIn(() => refreshUpdatePolicyOnAuthChange("signed_in"));
+  const stopAccountUpdatePolicySignOut = sharedAccountAuth.onSignedOut?.(() => refreshUpdatePolicyOnAuthChange("signed_out")) ?? (() => undefined);
   const stopClientUpdateGateEvents = registerClientUpdateGateIpc(clientUpdateGate, updateLogger);
   app.on("browser-window-focus", () => clientUpdateGate.noteWindowFocus());
   app.on("will-quit", () => {
+    stopAccountUpdatePolicySignIn();
+    stopAccountUpdatePolicySignOut();
     stopClientUpdateGateEvents();
     clientUpdateGate.dispose();
   });
@@ -11028,6 +11430,7 @@ app.whenReady().then(async () => {
         // project is the foreground one, and the window is bound to it next.
         setForegroundProject(firstOpenWindowProjectRoot());
       }
+      lastAppInputAtMs = Date.now();
       builtInBrowserService.attachToWindow(win);
     });
     /*
@@ -11036,13 +11439,39 @@ app.whenReady().then(async () => {
       at a different entry point. Forgetting the ack here is what keeps ⌘W from
       going dead for the second it takes React to come back.
     */
+    const windowWebContentsId = win.webContents.id;
+    win.webContents.on("before-input-event", (_event, input) => {
+      if (input.type === "keyDown") lastAppInputAtMs = Date.now();
+    });
+    win.webContents.on("will-prevent-unload", (event) => {
+      if (shutdownRequested || quitWarningAcknowledged || autoUpdateService.isInstallQuitArmed() || win.isDestroyed()) {
+        event.preventDefault();
+        return;
+      }
+      const choice = dialog.showMessageBoxSync(win, {
+        type: "warning",
+        buttons: ["Stay", "Discard changes"],
+        defaultId: 0,
+        cancelId: 0,
+        noLink: true,
+        title: "Unsaved changes",
+        message: "Leave with unsaved changes?",
+        detail: "You have unsaved file edits in this window. Leaving or reloading will discard them.",
+      });
+      if (choice === 1) {
+        event.preventDefault();
+      }
+    });
     win.webContents.on("did-navigate", () => {
       windowCommandSubscribers.delete(win.id);
+      forgetRendererActivityState(windowWebContentsId);
     });
     win.webContents.on("render-process-gone", () => {
       windowCommandSubscribers.delete(win.id);
+      forgetRendererActivityState(windowWebContentsId);
     });
     win.on("closed", () => {
+      forgetRendererActivityState(windowWebContentsId);
       const previousRoot = windowProjectRoots.get(win.id) ?? null;
       windowCommandSubscribers.delete(win.id);
       windowProjectRoots.delete(win.id);
@@ -12792,6 +13221,19 @@ app.whenReady().then(async () => {
   });
   const initialWindow = await initialWindowLoad;
   markMainBoot("firstPageLoadedMs");
+  // First BrowserWindow rendered cleanly: mark boot healthy immediately so
+  // subsequent exits/force-quits never count as pre-window crashes, then run
+  // external rescue probation & GC asynchronously off the cold-boot path.
+  desktopCrashReferee?.markBootHealthy(process.pid);
+  if (desktopCrashReferee) {
+    const refereeForGc = desktopCrashReferee;
+    afterFirstLoadStarts.push({
+      name: "external_crash_rescue_healthy_gc",
+      run: () => {
+        void refereeForGc.recordHealthyLaunchAndGc();
+      },
+    });
+  }
   getMachineMainLogger().info("startup.main_boot", { ...mainBootMarks });
   setTimeout(() => {
     const startedAt = Date.now();

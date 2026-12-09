@@ -1,0 +1,49 @@
+---
+title: "v1.2.142"
+description: "Release notes for DAEX v1.2.142, December 9, 2026"
+---
+
+DAEX 1.2.142 adds Workstream Groups and a redesigned board, a project page you can arrange on the new chat screen, real take over and hand back for screens, devices and the browser, steadier DAEX Cloud chats and cloud iPhones, and a new look for What's New.
+
+## New
+
+- Workstream Groups, a redesigned Kanban board, and `daex` CLI commands to manage them (#3143).
+- The new chat screen shows a project page you can arrange to suit you (#3142).
+- You can take over a screen, device or browser from an agent and hand it back when you are done (#3150).
+- What's New has new pages for this release and a new look (#3151).
+- Remove login hides someone else's provider login from DAEX without signing it out (#3137).
+- MCP servers can run through a stdio bridge that keeps secrets out of their config, vault secrets can be limited to where they apply, and desktop and iPhone share one MCP screen (#3133).
+- `daex update` can update this computer or another one, and `daex update status` shows the open app's updater (#3120, #3124).
+- DAEX Cloud Linux and Mac computers update themselves when they wake up behind the current release (#3131).
+- Usage shows which sessions used the most (#3128).
+
+## Improved
+
+- Scout Settings now follow the rest of Settings, and the sidebar no longer takes over the screen (#3136).
+- Closing a project tab explains once that closing it stops nothing (#3140).
+- The turn health card is one compact row, shows one quiet warning, and clears when the agent is back (#3115, #3129).
+- Removed the hard-coded weekly quota brake and loosened the runaway circuit breakers (#3138).
+- iOS builds get 20 minutes and say so when that limit stops one (#3123).
+- Updates run their after-update steps once per install, and the quit deadline counts only awake time (#3135, #3139).
+
+## Fixed
+
+- DAEX Cloud chats keep their saved copies, wake reliably, build correctly and stop billing when idle (#3146).
+- Stopped unattended chats from using up your quota (#3128).
+- Fixed a storm of database writes when GitHub webhooks woke a DAEX Cloud computer (#3141).
+- Migrated Linux DAEX Cloud computers stay awake and recover after waking, and sends during sleep are shown (#3125).
+- Fixed brain socket takeovers, right-click and @-mentions in DAEX Cloud chats, and the awake and waking states (#3121).
+- Fixed the free unlock checkout, a DAEX Cloud timeout recovery, and a chat home folder check (#3127).
+- GitHub Copilot no longer reports "Compaction failed" by mistake, and its context window can change during a turn (#3130).
+- Device sign-in cleanup now follows the account session (#3126).
+- The clouds in What's New, the DAEX Cloud card and on daex.dev are no longer cut off flat in wide windows (#3144, #3154).
+
+## Windows
+
+- Fixed browser saves across drives, SSH setup errors on Windows hosts, and folder junction lookups (#3132).
+
+## iOS
+
+- The iPhone app switches to another computer when one goes offline, recovers pending sync, runs Duo more smoothly, and matches desktop Settings (#3145).
+- Cloud iPhones keep saved copies, wake reliably and build correctly (#3146).
+- Scout Settings, the MCP screen and the turn health card match desktop (#3115, #3133, #3136).

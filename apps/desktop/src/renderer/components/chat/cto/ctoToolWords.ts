@@ -1,6 +1,7 @@
 import type { ChatTranscriptGroupedEnvelope, ChatWorkLogEntry } from "../chatTranscriptRows";
 import { humanizeProvider } from "../../usage/usageProviderNames";
 import { BRAND } from "../../../../shared/brand";
+import { toolResultRecord } from "../../../../shared/toolResultRecord";
 
 /**
  * Plain words for what the CTO is doing, read off its tool calls.
@@ -32,34 +33,10 @@ function record(value: unknown): Record<string, unknown> | null {
   return value as Record<string, unknown>;
 }
 
-/** Tool results arrive as objects or as JSON text, depending on the provider. */
-export function ctoToolResultRecord(value: unknown): Record<string, unknown> | null {
-  if (typeof value === "string") {
-    const trimmed = value.trim();
-    if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return null;
-    try {
-      return ctoToolResultRecord(JSON.parse(trimmed));
-    } catch {
-      return null;
-    }
-  }
-  // MCP content blocks, bare (`[{ type: "text", text }]`) or wrapped in
-  // `{ content: [...] }`: the JSON result is the first text block.
-  if (Array.isArray(value)) return mcpTextRecord(value);
-  const direct = record(value);
-  if (!direct) return null;
-  return (Array.isArray(direct.content) ? mcpTextRecord(direct.content) : null) ?? direct;
-}
-
-function mcpTextRecord(blocks: readonly unknown[]): Record<string, unknown> | null {
-  const text = record(blocks.find((part) => record(part)?.type === "text"))?.text;
-  return typeof text === "string" ? ctoToolResultRecord(text) : null;
-}
-
 /** A finished call that did not do what it was asked: it errored, was stopped, or said `success: false`. */
 function isFailedToolEntry(entry: ChatWorkLogEntry): boolean {
   if (entry.status === "failed" || entry.status === "interrupted") return true;
-  const result = ctoToolResultRecord(entry.result);
+  const result = toolResultRecord(entry.result);
   return result?.success === false || (typeof result?.error === "string" && result.error.trim().length > 0);
 }
 
@@ -141,7 +118,7 @@ export type CtoRemoteSpawn = {
  */
 export function ctoRemoteSpawnForEntry(entry: ChatWorkLogEntry): { remote: CtoRemoteSpawn; title: string | null } | null {
   if (entry.entryKind !== "tool" || entryToolName(entry) !== "spawnChat" || entry.status !== "completed") return null;
-  const result = ctoToolResultRecord(entry.result);
+  const result = toolResultRecord(entry.result);
   if (!result || result.success === false) return null;
   const cloud = result.adeCloud === true;
   // Every ADE Cloud lane has its own computer, but the person sees one machine: ADE Cloud.
@@ -196,7 +173,7 @@ export function hasCtoChipEntries(entries: readonly ChatWorkLogEntry[]): boolean
 export function ctoTrackedChatForEntry(entry: ChatWorkLogEntry): CtoTrackedChatInfo | null {
   if (entry.entryKind !== "tool" || entryToolName(entry) !== "trackWork" || entry.status === "running") return null;
   if (isFailedToolEntry(entry)) return null;
-  const result = ctoToolResultRecord(entry.result);
+  const result = toolResultRecord(entry.result);
   if (result?.declined === true || result?.cancelled === true) return null;
   const args = record(entry.args) ?? {};
   const payload = record(result?.result) ?? record(result?.item) ?? result;
@@ -443,7 +420,7 @@ export function ctoChipForEntry(
     // A local spawn that started draws its row from its subagent card. One
     // that failed, on any machine, says so in the thread.
     if (!isFailedToolEntry(entry)) return null;
-    const title = spawnTitle(record(entry.args) ?? {}, ctoToolResultRecord(entry.result));
+    const title = spawnTitle(record(entry.args) ?? {}, toolResultRecord(entry.result));
     return { id: entry.id, kind: "started", verb: FAILED_VERB.started, text: title ? clipWords(title) : null, failed: true };
   }
   if (name === "trackWork" && suppressedTrackedSessionIds?.size) {
@@ -451,7 +428,7 @@ export function ctoChipForEntry(
     if (tracked && suppressedTrackedSessionIds.has(tracked.sessionId)) return null;
   }
   const args = record(entry.args) ?? {};
-  const result = ctoToolResultRecord(entry.result);
+  const result = toolResultRecord(entry.result);
   const payload = record(result?.result) ?? record(result?.item) ?? result;
   const failed = isFailedToolEntry(entry);
   // A declined confirm is not a failure of the call, but nothing changed.
@@ -625,6 +602,8 @@ export function ctoStepWords(toolName: string, rawArgs: unknown): string | null 
       return "Searching my archive";
     case "recallNote":
       return "Pinning a note again";
+    case "tidyMemory":
+      return "Tidying my memory";
     case "trackWork":
       return "Noting open work";
     case "finishWork":

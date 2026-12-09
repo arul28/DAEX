@@ -1,5 +1,11 @@
 import React, { createContext, useContext, useMemo } from "react";
-import type { AgentChatEventEnvelope, OpenProjectBinding } from "../../../shared/types";
+import { isWebClientMode } from "../../lib/webClientMode";
+import type {
+  AgentChatEventEnvelope,
+  AutomationWebhookListEntry,
+  AutomationWebhookTestResult,
+  OpenProjectBinding,
+} from "../../../shared/types";
 
 /**
  * Where the CTO's memory, skills, routines and live state are read and
@@ -33,6 +39,7 @@ export type CtoHomeBridge = {
   writeSkill(args: Arg<CtoIpc["writeSkill"]>): Ret<CtoIpc["writeSkill"]>;
   deleteSkill(args: Arg<CtoIpc["deleteSkill"]>): Ret<CtoIpc["deleteSkill"]>;
   undoLearned(args: Arg<CtoIpc["undoLearned"]>): Ret<CtoIpc["undoLearned"]>;
+  tidyMemory(args: Arg<CtoIpc["tidyMemory"]>): Ret<CtoIpc["tidyMemory"]>;
   previewSystemPrompt(): Ret<CtoIpc["previewSystemPrompt"]>;
   refreshContext(): Ret<CtoIpc["refreshContext"]>;
   getSummary(args: Arg<ChatIpc["getSummary"]>): Ret<ChatIpc["getSummary"]>;
@@ -41,6 +48,26 @@ export type CtoHomeBridge = {
   runScheduledWorkNow(args: Arg<ChatIpc["runScheduledWorkNow"]>): Ret<ChatIpc["runScheduledWorkNow"]>;
   cancelScheduledWork(args: Arg<ChatIpc["cancelScheduledWork"]>): Ret<ChatIpc["cancelScheduledWork"]>;
   setScheduledWorkPaused(args: Arg<ChatIpc["setScheduledWorkPaused"]>): Ret<ChatIpc["setScheduledWorkPaused"]>;
+  /**
+   * Event triggers (webhook automations) on the home. A scout's home answers
+   * only the ones that ring its chat; a project's answers all, and the reader
+   * keeps the ones bound to its chat.
+   */
+  listEventTriggers(): Promise<AutomationWebhookListEntry[]>;
+  /**
+   * Pause/Resume, Send test and Delete. Absent where this client can't change
+   * the home's triggers (the project CTO from the web client): the rows then
+   * only show them.
+   */
+  setEventTriggerEnabled?(args: { ruleId: string; enabled: boolean }): Promise<unknown>;
+  testEventTrigger?(args: { ruleId: string; hookId: string }): Promise<AutomationWebhookTestResult>;
+  deleteEventTrigger?(args: { ruleId: string }): Promise<unknown>;
+  /**
+   * A delivery reached one of the home's webhooks, even one that started no
+   * turn (filtered, paused, cooldown); returns the unsubscribe. Absent where
+   * the home sends no such event: the rows then refresh when a turn ends.
+   */
+  onEventTriggerDelivery?(listener: (hookId: string) => void): () => void;
   /** The home chat's events; returns the unsubscribe. */
   onEvent(listener: (envelope: AgentChatEventEnvelope) => void): () => void;
 };
@@ -75,6 +102,7 @@ function projectCtoBridge(pin: OpenProjectBinding): CtoHomeBridge {
     writeSkill: (args) => cto().writeSkill(args, pin),
     deleteSkill: (args) => cto().deleteSkill(args, pin),
     undoLearned: (args) => cto().undoLearned(args, pin),
+    tidyMemory: (args) => cto().tidyMemory(args, pin),
     previewSystemPrompt: () => cto().previewSystemPrompt(undefined, pin),
     refreshContext: () => cto().refreshContext(pin),
     getSummary: (args) => chat().getSummary(args, pin),
@@ -83,6 +111,16 @@ function projectCtoBridge(pin: OpenProjectBinding): CtoHomeBridge {
     runScheduledWorkNow: (args) => chat().runScheduledWorkNow(args, pin),
     cancelScheduledWork: (args) => chat().cancelScheduledWork(args, pin),
     setScheduledWorkPaused: (args) => chat().setScheduledWorkPaused(args, pin),
+    listEventTriggers: () => window.ade.automations.webhooks.list(pin),
+    // The host takes no rule toggles, tests or deletes from the web client.
+    ...(isWebClientMode() ? {} : {
+      setEventTriggerEnabled: ({ ruleId, enabled }: { ruleId: string; enabled: boolean }) => window.ade.automations.toggle({ id: ruleId, enabled }, pin),
+      testEventTrigger: ({ hookId }: { ruleId: string; hookId: string }) => window.ade.automations.webhooks.sendTest({ hookId }, pin),
+      deleteEventTrigger: ({ ruleId }: { ruleId: string }) => window.ade.automations.deleteRule({ id: ruleId }, pin),
+    }),
+    onEventTriggerDelivery: (listener) => window.ade.automations.onEvent((event) => {
+      if (event.type === "webhook-deliveries-updated" && event.hookId) listener(event.hookId);
+    }, pin),
     onEvent: (listener) => chat().onEvent(listener, pin),
   };
 }

@@ -304,6 +304,17 @@ and `manual` from a terminal, one an hour per mode. Never the scout, its name,
 project or model, the question, the asker or the machine. At most 49 a day per
 installation, under the existing `ade_feature_used` budget.
 
+**Take over and hand back.** The brain records one content-free fact per
+change to its machine-wide hold table as `ade_feature_used` with `feature:
+"work"`, `action: "tool_hold"` (`toolHoldProductAnalytics.ts`, fed by
+`joinMachineToolHolds`, one project runtime per machine): an agent's hand-off
+(`started`, `mode: "automatic"`), a person taking a tool on their own
+(`opened`) or the agent's hand-off (`approved`), and the end: handed back
+(`completed`), `timeout`, or let go (`cancelled`, automatic: the tool, the chat
+or the window went away, or the agent withdrew it). Never the tool, the chat,
+the reason, the note or the machine. One per outcome every four hours: at most
+36 a day per installation, under the existing `ade_feature_used` budget.
+
 **Side chats.** `ade_feature_used` with `feature: "chat"`, `action:
 "side_chat"` (`captureChatSideChatAnalytics`, from `sideChatService.ts`):
 `outcome` `started` (opened), `delivered` or `failed` (a message it sent to its
@@ -364,6 +375,33 @@ daily budget. `connections` / `cloud_lane_launch` and server-side
 `ade_cloud_action` (`action: "create"`) carry `cloud_snapshot` (`warm` |
 `cold_queued` | `cold` | `none`) to measure warm per-repo snapshot hit rates and
 snapshot queue rates without paths, repo names, or IDs.
+
+**Automatic update deferrals.** `ade_feature_used` with `feature: "updates"`,
+`mode: "automatic"` (`interactive: false`), and `action` `auto_apply_deferred`
+(`autoUpdateService.ts`) or `install_on_quit_deferred` (`installOnQuit.ts`)
+records why a ready automatic update waited: closed `defer_*` outcomes only
+(`defer_os_active`, `defer_runtime_busy`, `defer_unsaved_editors`,
+`defer_voice_dictation`, `defer_recording`, `defer_remote_interaction`,
+`defer_scheduled_work`, `defer_power_event`, `defer_safety_check`,
+`defer_agents_running`, `defer_work_unknown`). Never file paths, project names,
+versions, or error strings. A four-hour dedupe key per action and outcome bounds
+volume cleanly under the existing `ade_feature_used` daily budget.
+
+**Rollout, kill-switch, crash-referee and closed-app quiet updates.** Four
+closed `ade_feature_used` actions under `feature: "updates"`:
+- `crash_referee` (`mode: "automatic"`, `desktop`): `crash_strike`,
+  `quarantined`, `rolled_back` or `rollback_failed` (emitted from `main.ts`
+  after boot / next launch from durable rollback audit, one-hour / seven-day
+  dedupe).
+- `update_blocked` (`mode: "automatic"`, `desktop`): `revoked` (HTTP `410` or
+  policy revocation) or `halted` (HTTP `503` or policy halt), four-hour dedupe.
+- `account_track_switch` (`mode: "manual"`, `desktop`): `to_stable` or
+  `to_beta` when a signed-in user switches the canonical account-wide track
+  (`PUT /updates/track`), 60-second dedupe.
+- `brain_quiet_auto_update` (`mode: "automatic"`, `cli`): `completed`,
+  `failed`, `skipped_compat`, `skipped_halted` or `skipped_revoked` from
+  `brainQuietAutoUpdater.ts` on always-on closed-app machines, four-hour dedupe.
+Never versions, URLs, ring notes, paths or raw errors.
 
 **Budgets.** Capture is lazy and batched, with a hard installation-wide budget
 of 200 events per UTC day (`DEFAULT_DAILY_BUDGET`), tighter per-event budgets

@@ -43,7 +43,7 @@ reads use it as it is.
 | Flag | Means |
 |---|---|
 | (none) | `--code synced`: before a build, the copy matches your checkout |
-| `--code as-is` | use the copy as it is now |
+| `--code as-is` | send nothing: run on whatever commit the copy is on (often older), not your files; stderr warns when it is not your HEAD |
 | `--code fresh` | throw away changes made there first |
 | `--clone` | the repository is missing there: clone it first |
 | `--no-code` | `daex shell` only: an empty folder for a command that needs no code |

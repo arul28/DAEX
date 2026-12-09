@@ -28,17 +28,29 @@ import type {
   AcpCreateElicitationResponse,
   AcpInitializeResponse,
   AcpMcpServer,
+  AcpPromptCapabilities,
   AcpPromptResponse,
   AcpPromptUsage,
   AcpSessionConfigOption,
   AcpSessionId,
   AcpSessionUpdate,
+  AcpToolCallUpdate,
   AcpUsageUpdate,
 } from "./acpProtocolTypes";
 import type { AcpProviderId } from "../../../../shared/acpProviderMetadata";
-import type { AgentChatPlanUsage, AgentChatSubagentTranscriptMessage, AgentChatUsageAccount } from "../../../../shared/types";
+import type { AttachmentMediaKind } from "../../../../shared/attachmentMedia";
+import type {
+  AgentChatPlanUsage,
+  AgentChatSubagentTranscriptMessage,
+  AgentChatSubagentUsage,
+  AgentChatUsageAccount,
+  AgentChatWorkflowProgress,
+} from "../../../../shared/types";
 import type { SkillDeliveryMechanism } from "../../skills/skillDelivery";
 export { ACP_PROVIDER_IDS, type AcpProviderId } from "../../../../shared/acpProviderMetadata";
+
+/** Media kinds an ACP agent reads from an embedded `resource` blob. Audio has its own block. */
+export type AcpResourceMediaKind = Exclude<AttachmentMediaKind, "audio">;
 
 /** Settings shows a preview label. Pickers show every provider the same way. */
 export type AcpProviderTier = "first_class" | "preview";
@@ -408,18 +420,53 @@ export type AcpTurnFailure = {
   resumeWith?: string;
 };
 
+export type AcpBackgroundTaskType = "subagent" | "background" | "local_workflow" | "cron" | "other";
+
 /** What background work reports. `agent_reply` is a reply written outside any turn. */
 export type AcpBackgroundEvent =
   | {
     kind: "subagent_started";
     taskId: string;
+    agentId?: string;
+    resumed?: boolean;
     label: string;
     description: string;
     agentType: string | null;
+    model?: string | null;
     parentToolUseId: string | null;
+    taskType?: AcpBackgroundTaskType;
+    workflowName?: string;
+    workflowProgress?: AgentChatWorkflowProgress;
   }
-  | { kind: "subagent_progress"; taskId: string; summary: string; lastToolName: string | null }
-  | { kind: "subagent_result"; taskId: string; status: "completed" | "stopped"; summary: string }
+  | {
+    kind: "subagent_progress";
+    taskId: string;
+    agentId?: string;
+    label?: string;
+    description?: string;
+    agentType?: string | null;
+    model?: string | null;
+    summary: string;
+    lastToolName: string | null;
+    usage?: AgentChatSubagentUsage;
+    taskType?: AcpBackgroundTaskType;
+    workflowName?: string;
+    workflowProgress?: AgentChatWorkflowProgress;
+  }
+  | {
+    kind: "subagent_result";
+    taskId: string;
+    agentId?: string;
+    label?: string;
+    agentType?: string | null;
+    model?: string | null;
+    status: "completed" | "failed" | "stopped";
+    summary: string;
+    usage?: AgentChatSubagentUsage;
+    taskType?: AcpBackgroundTaskType;
+    workflowName?: string;
+    workflowProgress?: AgentChatWorkflowProgress;
+  }
   /** What the agent did outside any turn, oldest first. */
   | { kind: "agent_activity"; items: AcpBackgroundItem[] };
 
@@ -442,6 +489,12 @@ export type AcpBackgroundWork = {
   turnStarting(): void;
   /** The prompt answered: report the turn's launches, then watch them. */
   turnEnded(): void;
+  /**
+   * Optional signal that a tool call arrived during an open turn (for example
+   * Antigravity's `run_workflow`), so dialects that watch on-disk progress can
+   * start polling while the turn is still running.
+   */
+  onToolCall?(toolName: string): void;
   /** True while something it watches is still running, or a held tool still waits. */
   hasOpenWork(): boolean;
   /** Work still running in the background: open subagents and tools (a held tool is not running). */
@@ -693,6 +746,8 @@ export type AcpSubagentTranscript = (args: {
  */
 export type AcpStoredSubagentTranscript = (args: {
   subagentId: string;
+  /** Parent ACP session id when known (lets Antigravity verify swarm workers via `members.json`). */
+  parentSessionId?: string | null;
   signal?: AbortSignal;
 }) => Promise<AgentChatSubagentTranscriptMessage[]>;
 
@@ -823,6 +878,24 @@ export type AcpDialectBase = {
   readonly systemPromptMeta?: (append: string) => Record<string, unknown>;
 
   /**
+   * The `_meta` that opts specific client MCP servers into eager tool loading
+   * (e.g. Antigravity 1.5.26+ `_meta.antigravity.eagerMcpServers`, where client
+   * MCP servers default to lazy `call_mcp_tool` loading). Merged with
+   * `systemPromptMeta` on `session/new`, `session/resume`, and `session/load`.
+   */
+  readonly eagerMcpServersMeta?: (serverNames: readonly string[]) => Record<string, unknown>;
+
+  /**
+   * Optional dialect hook to extract a human-readable escalation/reviewer
+   * reason from a permission request's vendor `_meta` (e.g. Antigravity
+   * 1.5.25+ `_meta.antigravity.autoReview`).
+   */
+  readonly permissionDecisionReason?: (pending: {
+    meta?: Readonly<Record<string, unknown>>;
+    toolCall: AcpToolCallUpdate;
+  }) => { reason: string; metadata?: Record<string, unknown> } | null;
+
+  /**
    * How this agent loads extra skill folders for one session, for DAEX's
    * bundled skills (`nativeSkillDirs` on the session). `meta` rides every
    * entry call's `_meta` (merged with `systemPromptMeta`); `params` are
@@ -870,8 +943,13 @@ export type AcpDialectBase = {
     emit: (events: AcpBackgroundEvent[]) => void;
   }) => AcpBackgroundWork;
 
-  /** The agent's read tool opens binary files (PDF, video) from a path. */
-  readonly readsBinaryAttachments?: boolean;
+  /**
+   * Media kinds this agent reads from an embedded `resource` blob, given what
+   * it advertised at `initialize`. ACP has a capability flag for audio only,
+   * so video and PDF go inline only for a dialect that lists them here; any
+   * other media file goes as a path hint.
+   */
+  readonly embeddedMediaKinds?: (capabilities: AcpPromptCapabilities) => readonly AcpResourceMediaKind[];
 
   /**
    * A message sent while a turn runs that joins the running turn, when this
@@ -1120,12 +1198,6 @@ export type AcpDialectBase = {
    * read at each send, so a switch onto that model shows it then.
    */
   readonly degradationNoteForModel?: (modelToken: string | null) => string | null;
-
-  /**
-   * Optional note for a send that carries an audio file the agent cannot
-   * take, shown only on such a send (never as a first-use note).
-   */
-  readonly audioAttachmentNote?: string;
 
   /** Optional capabilities. Present ones carry their behavior. */
   readonly sessionConfig: AcpCapability<AcpSessionConfigBehavior>;

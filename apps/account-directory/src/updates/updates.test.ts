@@ -1,0 +1,852 @@
+import { describe, expect, it } from "vitest";
+import { eraseAccountData } from "../accountErasure";
+import { handleClientMinimumRequest } from "../clientMinimum";
+import { handleRequest as handleDirectoryRequest, type Env as DirectoryEnv } from "../directory";
+import { handleLatestReleasesRequest } from "../latestReleases";
+import {
+  ROLLBACK_BLOCKED_DB_COMPAT,
+  accountOnBeta,
+  evaluateSafeReturnToStable,
+  followAccountTrack,
+  readUpdateTargets,
+  recordBootReport,
+  runCloudAutoUpdates,
+  startCloudUpdate,
+  UPDATE_BOOT_REPORT_MS,
+} from "../cloud/updates";
+import { closedComputerStatements, type CloudEnv, type ComputerRow } from "../cloud/store";
+import { ISSUER, jwksEndpoint, mintToken, OAUTH_CLIENT_ID } from "../../test/jwks";
+import { registerBody, request as directoryRequest } from "../../test/helpers";
+import { sqliteD1 } from "../../test/sqliteD1";
+import { daexUpdatesOptions } from "../daexUpdatesHost";
+import { handleUpdatesRequest, type UpdatesEnv, type UpstreamFetchResult } from "./manifestEndpoint";
+import { setAccountUpdateTrack } from "./rolloutRings";
+
+const NOW = Date.UTC(2026, 11, 9, 14, 0, 0);
+const OWNER_TOKEN = "owner_secret_rollout_rings_test_token";
+const FOUNDER = "user_founder";
+const FRIEND = "user_friend";
+const REGULAR = "user_regular";
+
+function makeHarness() {
+  const d1 = sqliteD1();
+  const env: UpdatesEnv = {
+    DB: d1.DB,
+    CLERK_JWKS_URL: jwksEndpoint(),
+    CLERK_ISSUER: ISSUER,
+    CLERK_OAUTH_CLIENT_ID: OAUTH_CLIENT_ID,
+    CLOUD_OWNER_TOKEN: OWNER_TOKEN,
+    WEB_CLIENT_ORIGIN: "https://app.daex.dev",
+  };
+
+  async function admin(method: "GET" | "POST", path: string, body?: unknown, token = OWNER_TOKEN) {
+    const headers: Record<string, string> = {};
+    if (token) headers.authorization = `Bearer ${token}`;
+    if (body !== undefined) headers["content-type"] = "application/json";
+    return handleUpdatesRequest(
+      new Request(`https://account.ade-app.dev${path}`, {
+        method,
+        headers,
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      }),
+      env,
+      daexUpdatesOptions(env, { now: NOW }),
+    );
+  }
+
+  async function authed(
+    userId: string,
+    method: "GET" | "PUT",
+    path: string,
+    options: { body?: unknown; origin?: string; fetchUpstream?: (url: string) => Promise<UpstreamFetchResult | null> } = {},
+  ) {
+    const token = await mintToken({ sub: userId, audience: OAUTH_CLIENT_ID, azp: OAUTH_CLIENT_ID });
+    const headers: Record<string, string> = { authorization: `Bearer ${token}` };
+    if (options.origin) headers.origin = options.origin;
+    if (options.body !== undefined) headers["content-type"] = "application/json";
+    return handleUpdatesRequest(
+      new Request(`https://account.ade-app.dev${path}`, {
+        method,
+        headers,
+        ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
+      }),
+      env,
+      daexUpdatesOptions(env, { now: NOW, fetchUpstream: options.fetchUpstream }),
+    );
+  }
+
+  async function anon(
+    method: "GET",
+    path: string,
+    options: { fetchUpstream?: (url: string) => Promise<UpstreamFetchResult | null> } = {},
+  ) {
+    return handleUpdatesRequest(
+      new Request(`https://account.ade-app.dev${path}`, { method }),
+      env,
+      daexUpdatesOptions(env, { now: NOW, fetchUpstream: options.fetchUpstream }),
+    );
+  }
+
+  return { ...d1, env, admin, authed, anon };
+}
+
+function seedCloudComputer(
+  d1: ReturnType<typeof sqliteD1>,
+  overrides: Partial<ComputerRow> & { instance_id: string; user_id: string },
+): ComputerRow {
+  const row: ComputerRow = {
+    instance_id: overrides.instance_id,
+    user_id: overrides.user_id,
+    type: overrides.type ?? "medium",
+    cpu: 4,
+    memory_gb: 8,
+    disk_gb: 30,
+    multiplier_milli: 1000,
+    status: overrides.status ?? "running",
+    status_changed_at: overrides.status_changed_at ?? NOW,
+    awake_since: overrides.awake_since ?? NOW,
+    last_awake_at: overrides.last_awake_at ?? NOW,
+    free_wake_started_at: overrides.free_wake_started_at ?? null,
+    free_wake_until: overrides.free_wake_until ?? null,
+    delete_warned_7d_at: null,
+    delete_warned_1d_at: null,
+    cold_storage: 0,
+    channel: overrides.channel ?? "beta",
+    template_version: overrides.template_version ?? "ade@60",
+    previous_template: overrides.previous_template ?? "ade@58",
+    update_state: overrides.update_state ?? null,
+    update_started_at: overrides.update_started_at ?? null,
+    update_reason: overrides.update_reason ?? null,
+    update_failed_template: overrides.update_failed_template ?? null,
+    update_error: overrides.update_error ?? null,
+    update_expects_report: overrides.update_expects_report ?? 1,
+    updated_at: overrides.updated_at ?? NOW,
+    ade_version: overrides.ade_version ?? "1.2.143-beta.5",
+    provider: overrides.provider ?? null,
+    os: overrides.os ?? null,
+    created_at: NOW - 3600_000,
+    deleted_at: null,
+    name: "lane-1",
+    machine_key: "mk-cloud-1",
+    idle_claimed_at: null,
+    network_denied_at: null,
+    network_deny_tried_at: null,
+  } as unknown as ComputerRow;
+
+  d1.exec(`
+    insert into cloud_computers (
+      instance_id, user_id, type, cpu, memory_gb, disk_gb, multiplier_milli,
+      status, status_changed_at, awake_since, last_awake_at,
+      cold_storage, channel, template_version, previous_template, update_state, update_started_at,
+      update_reason, update_failed_template, update_error, update_expects_report, updated_at,
+      ade_version, provider, os, created_at, deleted_at, name, machine_key
+    ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `,
+    row.instance_id, row.user_id, row.type, row.cpu, row.memory_gb, row.disk_gb, row.multiplier_milli,
+    row.status, row.status_changed_at, row.awake_since, row.last_awake_at,
+    row.cold_storage, row.channel, row.template_version, row.previous_template, row.update_state, row.update_started_at,
+    row.update_reason, row.update_failed_template, row.update_error, row.update_expects_report ?? 1, row.updated_at,
+    row.ade_version ?? null, row.provider ?? null, row.os ?? null, NOW - 3600_000, null, "lane-1", "mk-cloud-1",
+  );
+  return row;
+}
+
+describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => {
+  it("isolates founder, friends, default, and signed-out clients with zero isolate-cache bleed", async () => {
+    const h = makeHarness();
+
+    expect((await h.admin("POST", "/updates/admin/assign-account", { userId: FOUNDER, ringName: "founder", note: "Arul" })).status).toBe(200);
+    expect((await h.admin("POST", "/updates/admin/assign-account", { userId: FRIEND, ringName: "friends" })).status).toBe(200);
+
+    const pin = (track: "stable" | "beta", ringName: string, version: string) =>
+      h.admin("POST", "/updates/admin/pin-release", {
+        track,
+        ringName,
+        targetVersion: version,
+        platforms: [
+          { platform: "*", manifestJson: { version, tag: `v${version}`, track, dbCompat: 1 } },
+          {
+            platform: "darwin",
+            manifestYml: `version: ${version}\npath: https://github.com/arul28/DAEX/releases/download/v${version}/DAEX-${version}-arm64-mac.zip\n`,
+            manifestJson: { version, tag: `v${version}`, track, dbCompat: 1 },
+          },
+          {
+            platform: "win32",
+            manifestYml: `version: ${version}\npath: https://github.com/arul28/DAEX/releases/download/v${version}/DAEX-Setup-${version}.exe\n`,
+            manifestJson: { version, tag: `v${version}`, track, dbCompat: 1 },
+          },
+        ],
+      });
+
+    // Rejects invalid pins: empty manifest body, relative YAML path, or version mismatch.
+    expect((await h.admin("POST", "/updates/admin/pin-release", {
+      track: "beta", ringName: "founder", targetVersion: "1.2.150-beta.1", platform: "*",
+    })).status).toBe(400);
+    expect((await h.admin("POST", "/updates/admin/pin-release", {
+      track: "beta", ringName: "founder", targetVersion: "1.2.150-beta.1", platform: "win32",
+      manifestYml: "version: 1.2.150-beta.1\npath: DAEX-Setup-1.2.150-beta.1.exe\n",
+    })).status).toBe(400);
+    expect((await h.admin("POST", "/updates/admin/pin-release", {
+      track: "beta", ringName: "founder", targetVersion: "1.2.150-beta.1", platform: "darwin",
+      manifestYml: "version: 1.2.149-beta.1\npath: https://github.com/arul28/DAEX/releases/download/v1.2.149-beta.1/DAEX.zip\n",
+    })).status).toBe(400);
+
+    expect((await pin("beta", "founder", "1.2.150-beta.1")).status).toBe(200);
+    expect((await pin("beta", "friends", "1.2.149-beta.4")).status).toBe(200);
+    expect((await pin("beta", "default", "1.2.148-beta.2")).status).toBe(200);
+    expect((await pin("stable", "founder", "1.2.149")).status).toBe(200);
+    expect((await pin("stable", "default", "1.2.147")).status).toBe(200);
+
+    // Interleaved feed reads across rings + signed-out must never bleed.
+    const founderMac = await h.authed(FOUNDER, "GET", "/updates/feed/beta/latest-mac.yml");
+    const regularMac = await h.authed(REGULAR, "GET", "/updates/feed/beta/latest-mac.yml");
+    const friendMac = await h.authed(FRIEND, "GET", "/updates/feed/beta/latest-mac.yml");
+    const anonMac = await h.anon("GET", "/updates/feed/beta/latest-mac.yml");
+
+    expect(founderMac.status).toBe(200);
+    expect(await founderMac.text()).toContain("version: 1.2.150-beta.1");
+    expect(founderMac.headers.get("cache-control")).toBe("private, no-store");
+    expect(founderMac.headers.get("vary")).toContain("Authorization");
+    expect(founderMac.headers.get("x-daex-update-resolved-ring")).toBe("founder");
+
+    expect(await friendMac.text()).toContain("version: 1.2.149-beta.4");
+    expect(friendMac.headers.get("cache-control")).toBe("private, no-store");
+
+    expect(await regularMac.text()).toContain("version: 1.2.148-beta.2");
+    expect(regularMac.headers.get("cache-control")).toBe("private, no-store");
+
+    expect(await anonMac.text()).toContain("version: 1.2.148-beta.2");
+    expect(anonMac.headers.get("cache-control")).toBe("no-store");
+    expect(anonMac.headers.get("vary")).toContain("Authorization");
+
+    // Friend has no stable override, so it falls back cleanly to default ring's stable pin.
+    const friendStable = await h.authed(FRIEND, "GET", "/updates/feed/stable/latest-mac.yml");
+    expect(friendStable.status).toBe(200);
+    expect(await friendStable.text()).toContain("version: 1.2.147");
+    expect(friendStable.headers.get("x-daex-update-ring")).toBe("friends");
+    expect(friendStable.headers.get("x-daex-update-resolved-ring")).toBe("default");
+
+    // Ring-aware /releases/latest never bleeds between founder and regular.
+    const founderToken = await mintToken({ sub: FOUNDER, audience: OAUTH_CLIENT_ID, azp: OAUTH_CLIENT_ID });
+    const regularToken = await mintToken({ sub: REGULAR, audience: OAUTH_CLIENT_ID, azp: OAUTH_CLIENT_ID });
+    const latestFounder = await handleLatestReleasesRequest(
+      new Request("https://account.ade-app.dev/releases/latest", { headers: { authorization: `Bearer ${founderToken}` } }),
+      h.env,
+    );
+    const latestRegular = await handleLatestReleasesRequest(
+      new Request("https://account.ade-app.dev/releases/latest", { headers: { authorization: `Bearer ${regularToken}` } }),
+      h.env,
+    );
+    expect(await latestFounder.json()).toEqual({ stable: "1.2.149", beta: "1.2.150-beta.1" });
+    expect(latestFounder.headers.get("cache-control")).toBe("private, no-store");
+    expect(latestFounder.headers.get("vary")).toContain("Authorization");
+    expect(await latestRegular.json()).toEqual({ stable: "1.2.147", beta: "1.2.148-beta.2" });
+    expect(latestRegular.headers.get("cache-control")).toBe("private, no-store");
+
+    // Ring-aware /client/minimum clamps global minimum so regular users are never blocked behind founder's version.
+    h.exec(
+      "insert into client_minimums (id, body, updated_at) values (1, ?, ?)",
+      JSON.stringify({ desktop: { stable: "1.2.149", beta: "1.2.150-beta.1" }, ios: { appStore: null, testFlight: null, betaApp: null } }),
+      new Date(NOW).toISOString(),
+    );
+    const minFounder = await handleClientMinimumRequest(
+      new Request("https://account.ade-app.dev/client/minimum", { headers: { authorization: `Bearer ${founderToken}` } }),
+      h.env,
+      NOW,
+    );
+    const minRegular = await handleClientMinimumRequest(
+      new Request("https://account.ade-app.dev/client/minimum", { headers: { authorization: `Bearer ${regularToken}` } }),
+      h.env,
+      NOW,
+    );
+    const minAnon = await handleClientMinimumRequest(
+      new Request("https://account.ade-app.dev/client/minimum"),
+      h.env,
+      NOW,
+    );
+    expect((await minFounder.json() as { desktop: unknown }).desktop).toEqual({ stable: "1.2.149", beta: "1.2.150-beta.1" });
+    expect(minFounder.headers.get("cache-control")).toBe("private, no-store");
+    expect(minFounder.headers.get("vary")).toContain("Authorization");
+
+    expect((await minRegular.json() as { desktop: unknown }).desktop).toEqual({ stable: "1.2.147", beta: "1.2.148-beta.2" });
+    expect(minRegular.headers.get("cache-control")).toBe("private, no-store");
+
+    expect((await minAnon.json() as { desktop: unknown }).desktop).toEqual({ stable: "1.2.147", beta: "1.2.148-beta.2" });
+    expect(minAnon.headers.get("cache-control")).toBe("no-store");
+    expect(minAnon.headers.get("vary")).toContain("Authorization");
+
+    // Signed-out machine (revoked with sign_out = 1) must NOT see founder's private ring on /client/minimum or /updates/feed.
+    h.exec(
+      "insert into revoked_machines (user_id, machine_key, revoked_at, reason, sign_out) values (?, ?, ?, 'removed', 1)",
+      FOUNDER,
+      "mk-signed-out",
+      NOW,
+    );
+    const minSignedOut = await handleClientMinimumRequest(
+      new Request("https://account.ade-app.dev/client/minimum", {
+        headers: { authorization: `Bearer ${founderToken}`, "x-ade-machine-key": "mk-signed-out" },
+      }),
+      h.env,
+      NOW,
+    );
+    expect((await minSignedOut.json() as { desktop: unknown }).desktop).toEqual({ stable: "1.2.147", beta: "1.2.148-beta.2" });
+    const feedSignedOut = await handleUpdatesRequest(
+      new Request("https://account.ade-app.dev/updates/feed/beta/latest-mac.yml", {
+        headers: { authorization: `Bearer ${founderToken}`, "x-ade-machine-key": "mk-signed-out" },
+      }),
+      h.env,
+      daexUpdatesOptions(h.env, { now: NOW }),
+    );
+    expect(feedSignedOut.status).toBe(403);
+
+    // Wildcard '*' pin on a ring resolves before falling back to default ring's platform row.
+    expect((await h.admin("POST", "/updates/admin/pin-release", {
+      track: "stable",
+      ringName: "friends",
+      targetVersion: "1.2.148",
+      platform: "*",
+      manifestYml: "version: 1.2.148\npath: https://github.com/arul28/DAEX/releases/download/v1.2.148/DAEX-1.2.148.zip\n",
+    })).status).toBe(200);
+    const friendWildcardStable = await h.authed(FRIEND, "GET", "/updates/feed/stable/latest-mac.yml");
+    expect(friendWildcardStable.status).toBe(200);
+    expect(await friendWildcardStable.text()).toContain("version: 1.2.148");
+    expect(friendWildcardStable.headers.get("x-daex-update-resolved-ring")).toBe("friends");
+    expect((await h.admin("POST", "/updates/admin/unpin-release", { track: "stable", ringName: "friends" })).status).toBe(200);
+
+    // Promote founder -> friends atomically.
+    const promoted = await h.admin("POST", "/updates/admin/promote-ring", {
+      track: "beta",
+      fromRing: "founder",
+      toRing: "friends",
+    });
+    expect(promoted.status).toBe(200);
+    const friendAfter = await h.authed(FRIEND, "GET", "/updates/feed/beta/latest-mac.yml");
+    expect(await friendAfter.text()).toContain("version: 1.2.150-beta.1");
+
+    // Pinned tags lists every distinct version/tag currently referenced by any ring.
+    const tagsRes = await h.admin("GET", "/updates/admin/pinned-tags");
+    expect(tagsRes.status).toBe(200);
+    const tagsBody = await tagsRes.json() as { versions: string[]; tags: string[] };
+    expect(tagsBody.versions).toEqual(["1.2.147", "1.2.148-beta.2", "1.2.149", "1.2.150-beta.1"]);
+    expect(tagsBody.tags).toEqual(["v1.2.147", "v1.2.148-beta.2", "v1.2.149", "v1.2.150-beta.1"]);
+  });
+
+  it("falls back cleanly to GitHub when no ring row is pinned and still enforces instant revocation", async () => {
+    const h = makeHarness();
+    const fetchUpstream = async (url: string): Promise<UpstreamFetchResult | null> => {
+      if (url.endsWith("/beta-feed/latest-mac.yml")) {
+        return { status: 200, body: "version: 1.2.142-beta.8\npath: DAEX-1.2.142-beta.8.zip # installer\n" };
+      }
+      if (url.endsWith("/beta-feed/beta.json")) {
+        return { status: 200, body: JSON.stringify({ version: "1.2.142-beta.8", tag: "v1.2.142-beta.8", track: "beta" }) };
+      }
+      return { status: 404, body: "not found" };
+    };
+
+    const anonFeed = await h.anon("GET", "/updates/feed/beta/latest-mac.yml", { fetchUpstream });
+    expect(anonFeed.status).toBe(200);
+    expect(anonFeed.headers.get("x-daex-update-source")).toBe("github");
+    expect(anonFeed.headers.get("x-daex-update-version")).toBe("1.2.142-beta.8");
+    const anonFeedText = await anonFeed.text();
+    expect(anonFeedText).toContain("1.2.142-beta.8");
+    // Relative asset paths in upstream YAML are rewritten to absolute GitHub release URLs, preserving inline comments.
+    expect(anonFeedText).toContain("path: https://github.com/arul28/DAEX/releases/download/v1.2.142-beta.8/DAEX-1.2.142-beta.8.zip # installer");
+
+    // Instant kill switch revokes the GitHub-served build with zero CDN wait.
+    expect((await h.admin("POST", "/updates/admin/revoke", { version: "1.2.142-beta.8", reason: "crash on startup" })).status).toBe(200);
+
+    const blockedFeed = await h.anon("GET", "/updates/feed/beta/latest-mac.yml", { fetchUpstream });
+    expect(blockedFeed.status).toBe(410);
+    expect(blockedFeed.headers.get("x-daex-update-revoked")).toBe("1");
+
+    const blockedManifest = await h.anon("GET", "/updates/manifest?track=beta&platform=darwin", { fetchUpstream });
+    expect(blockedManifest.status).toBe(200);
+    expect(await blockedManifest.json()).toMatchObject({
+      revoked: true,
+      revokedReason: "crash on startup",
+      targetVersion: null,
+      manifestYml: null,
+    });
+  });
+
+  it("enforces instant platform-scoped revocation, ring-scoped halts, and blocks promoting revoked versions", async () => {
+    const h = makeHarness();
+    await h.admin("POST", "/updates/admin/assign-account", { userId: FOUNDER, ringName: "founder" });
+    await h.admin("POST", "/updates/admin/pin-release", {
+      track: "beta",
+      ringName: "founder",
+      targetVersion: "1.2.151-beta.1",
+      platforms: [
+        { platform: "*", manifestJson: { version: "1.2.151-beta.1", track: "beta" } },
+        { platform: "darwin", manifestYml: "version: 1.2.151-beta.1\n" },
+        { platform: "win32", manifestYml: "version: 1.2.151-beta.1\n" },
+      ],
+    });
+    await h.admin("POST", "/updates/admin/pin-release", {
+      track: "beta",
+      ringName: "default",
+      targetVersion: "1.2.150-beta.2",
+      platforms: [{ platform: "darwin", manifestYml: "version: 1.2.150-beta.2\n" }],
+    });
+
+    // Platform-specific revocation blocks only win32, not darwin.
+    await h.admin("POST", "/updates/admin/revoke", { version: "1.2.151-beta.1", platform: "win32", reason: "nsis installer bug" });
+    expect((await h.authed(FOUNDER, "GET", "/updates/feed/beta/latest.yml")).status).toBe(410);
+    expect((await h.authed(FOUNDER, "GET", "/updates/feed/beta/latest-mac.yml")).status).toBe(200);
+
+    // /releases/latest without ?platform= resolves the '*' pin and conservatively flags it blocked
+    // when win32 is revoked (explicit stop signal), while ?platform=darwin still offers macOS.
+    const founderToken = await mintToken({ sub: FOUNDER, audience: OAUTH_CLIENT_ID, azp: OAUTH_CLIENT_ID });
+    const latestAny = await handleLatestReleasesRequest(
+      new Request("https://account.ade-app.dev/releases/latest", { headers: { authorization: `Bearer ${founderToken}` } }),
+      h.env,
+      { readGithubFallback: async () => ({ stable: null, beta: null }) },
+    );
+    expect(await latestAny.json()).toEqual({ stable: null, beta: null, blocked: { stable: false, beta: true } });
+    const latestMac = await handleLatestReleasesRequest(
+      new Request("https://account.ade-app.dev/releases/latest?platform=darwin", { headers: { authorization: `Bearer ${founderToken}` } }),
+      h.env,
+      { readGithubFallback: async () => ({ stable: null, beta: null }) },
+    );
+    expect(await latestMac.json()).toEqual({ stable: null, beta: "1.2.151-beta.1" });
+
+    // Platform-only pin without '*' clamps conservatively against GitHub so neither
+    // the pinned platform nor unpinned platforms are offered a build they cannot install.
+    expect((await h.admin("POST", "/updates/admin/pin-release", {
+      track: "stable",
+      ringName: "founder",
+      targetVersion: "1.2.150",
+      platform: "win32",
+      manifestYml: "version: 1.2.150\npath: https://github.com/arul28/DAEX/releases/download/v1.2.150/DAEX-Setup-1.2.150.exe\n",
+    })).status).toBe(200);
+    const clampedDown = await handleLatestReleasesRequest(
+      new Request("https://account.ade-app.dev/releases/latest", { headers: { authorization: `Bearer ${founderToken}` } }),
+      h.env,
+      { readGithubFallback: async () => ({ stable: "1.2.152", beta: null }) },
+    );
+    expect((await clampedDown.json() as { stable: string | null }).stable).toBe("1.2.150");
+    const clampedToGithub = await handleLatestReleasesRequest(
+      new Request("https://account.ade-app.dev/releases/latest", { headers: { authorization: `Bearer ${founderToken}` } }),
+      h.env,
+      { readGithubFallback: async () => ({ stable: "1.2.148", beta: null }) },
+    );
+    expect((await clampedToGithub.json() as { stable: string | null }).stable).toBe("1.2.148");
+    const unknownFallback = await handleLatestReleasesRequest(
+      new Request("https://account.ade-app.dev/releases/latest", { headers: { authorization: `Bearer ${founderToken}` } }),
+      h.env,
+      { readGithubFallback: async () => ({ stable: null, beta: null }) },
+    );
+    expect((await unknownFallback.json() as { stable: string | null }).stable).toBeNull();
+
+    // Promoting a ring containing a revoked platform build is refused (409).
+    const refusedPromote = await h.admin("POST", "/updates/admin/promote-ring", {
+      track: "beta",
+      fromRing: "founder",
+      toRing: "friends",
+    });
+    expect(refusedPromote.status).toBe(409);
+
+    // Ring-scoped halt stops default without stopping founder.
+    await h.admin("POST", "/updates/admin/halt", { track: "beta", ringName: "default", reason: "pausing general beta" });
+    expect((await h.authed(REGULAR, "GET", "/updates/feed/beta/latest-mac.yml")).status).toBe(503);
+    expect((await h.authed(FOUNDER, "GET", "/updates/feed/beta/latest-mac.yml")).status).toBe(200);
+
+    // Wildcard track halt stops founder too; resume re-opens immediately.
+    await h.admin("POST", "/updates/admin/halt", { track: "beta", ringName: "*", reason: "global beta stop" });
+    expect((await h.authed(FOUNDER, "GET", "/updates/feed/beta/latest-mac.yml")).status).toBe(503);
+    await h.admin("POST", "/updates/admin/resume", { track: "beta", ringName: "*" });
+    expect((await h.authed(FOUNDER, "GET", "/updates/feed/beta/latest-mac.yml")).status).toBe(200);
+
+    // Admin routes reject missing/wrong owner tokens and normal Clerk account tokens.
+    const accountToken = await mintToken({ sub: FOUNDER, audience: OAUTH_CLIENT_ID, azp: OAUTH_CLIENT_ID });
+    expect((await h.admin("GET", "/updates/admin/status", undefined, accountToken)).status).toBe(401);
+    expect((await h.admin("GET", "/updates/admin/status", undefined, "")).status).toBe(401);
+  });
+
+  it("supports multi-app isolation via appId without cross-app bleed", async () => {
+    const h = makeHarness();
+    await h.admin("POST", "/updates/admin/assign-account", { appId: "other-app", userId: FOUNDER, ringName: "canary" });
+    await h.admin("POST", "/updates/admin/pin-release", {
+      appId: "other-app",
+      track: "stable",
+      ringName: "canary",
+      targetVersion: "2.0.0",
+      platform: "darwin",
+      manifestYml: "version: 2.0.0\n",
+    });
+    await h.admin("POST", "/updates/admin/pin-release", {
+      appId: "daex",
+      track: "stable",
+      ringName: "default",
+      targetVersion: "1.2.148",
+      platform: "darwin",
+      manifestYml: "version: 1.2.148\n",
+    });
+
+    const otherApp = await h.authed(FOUNDER, "GET", "/updates/feed/stable/latest-mac.yml?appId=other-app");
+    const daexApp = await h.authed(FOUNDER, "GET", "/updates/feed/stable/latest-mac.yml");
+    expect(await otherApp.text()).toContain("version: 2.0.0");
+    expect(await daexApp.text()).toContain("version: 1.2.148");
+  });
+});
+
+describe("Account-wide track switch and DAEX Cloud safe return to Stable", () => {
+  it("resolves canonical account_update_tracks over legacy heartbeat fallback and flips via PUT /updates/track", async () => {
+    const h = makeHarness();
+    // Legacy desktop on beta with no account_update_tracks row yet -> accountOnBeta stays true.
+    h.exec("insert into machines (user_id, machine_key, update_track, last_seen_at) values (?, ?, ?, ?)", FOUNDER, "mk-1", "beta", NOW);
+    expect(await accountOnBeta({ DB: h.DB }, FOUNDER, NOW)).toBe(true);
+
+    const policyBefore = await (await h.authed(FOUNDER, "GET", "/updates/policy")).json() as {
+      track: string;
+      trackSource: string;
+    };
+    expect(policyBefore.track).toBe("beta");
+    expect(policyBefore.trackSource).toBe("heartbeat_fallback");
+
+    // Account explicitly switches to stable via PUT /updates/track -> canonical track overrides stale machine heartbeat.
+    const switched = await h.authed(FOUNDER, "PUT", "/updates/track", { body: { track: "stable" } });
+    expect(switched.status).toBe(200);
+    expect(switched.headers.get("cache-control")).toBe("private, no-store");
+    expect(await accountOnBeta({ DB: h.DB }, FOUNDER, NOW)).toBe(false);
+
+    const policyAfter = await (await h.authed(FOUNDER, "GET", "/updates/policy")).json() as {
+      track: string;
+      trackSource: string;
+    };
+    expect(policyAfter.track).toBe("stable");
+    expect(policyAfter.trackSource).toBe("account");
+  });
+
+  it("holds Beta Cloud computer when Stable is behind on version or dbCompat, and returns to Stable once Stable catches up", async () => {
+    const h = makeHarness();
+    const cloudEnv = { DB: h.DB } as unknown as CloudEnv;
+    const computer = seedCloudComputer(h, {
+      instance_id: "inst-safe-return",
+      user_id: FOUNDER,
+      channel: "beta",
+      template_version: "ade@60",
+      ade_version: "1.2.143-beta.5",
+    });
+    await setAccountUpdateTrack(h.DB, FOUNDER, "stable", NOW);
+
+    // Stable is behind (1.2.142 < 1.2.143-beta.5): MUST stay on beta.
+    h.exec("insert into cloud_settings (key, value, updated_at) values ('template_version_stable', 'ade@55', ?)", NOW);
+    h.exec("insert into cloud_settings (key, value, updated_at) values ('template_ade_version_stable', '1.2.142', ?)", NOW);
+    h.exec("insert into cloud_settings (key, value, updated_at) values ('template_db_compat_stable', '1', ?)", NOW);
+    await followAccountTrack(cloudEnv, computer, NOW);
+    expect(computer.channel).toBe("beta");
+
+    // Stable semver catches up to 1.2.143, BUT disk has db_compat_level = 2 while Stable is at 1: MUST still hold on beta.
+    h.exec("update cloud_settings set value = '1.2.143' where key = 'template_ade_version_stable'");
+    h.exec("update cloud_settings set value = 'ade@62' where key = 'template_version_stable'");
+    h.exec(
+      "insert into cloud_computer_update_meta (instance_id, db_compat_level, updated_at) values (?, 2, ?)",
+      computer.instance_id,
+      NOW,
+    );
+    const evalBehindCompat = await evaluateSafeReturnToStable(cloudEnv, computer, await readUpdateTargets(cloudEnv));
+    expect(evalBehindCompat).toMatchObject({ safe: false, reason: "db_compat_behind" });
+    await followAccountTrack(cloudEnv, computer, NOW);
+    expect(computer.channel).toBe("beta");
+
+    // Once Stable's dbCompat reaches 2 as well: safely returns Cloud computer to stable!
+    h.exec("update cloud_settings set value = '2' where key = 'template_db_compat_stable'");
+    await followAccountTrack(cloudEnv, computer, NOW);
+    expect(computer.channel).toBe("stable");
+    expect(h.rows("select channel from cloud_computers where instance_id = ?", computer.instance_id)).toEqual([{ channel: "stable" }]);
+  });
+
+  it("supports safe return to Stable for DAEX Cloud Macs once mac_min_version_stable catches up", async () => {
+    const h = makeHarness();
+    const cloudEnv = { DB: h.DB } as unknown as CloudEnv;
+    const mac = seedCloudComputer(h, {
+      instance_id: "mac-safe-return",
+      user_id: FOUNDER,
+      provider: "nomac",
+      os: "macos",
+      channel: "beta",
+      template_version: "mac",
+      ade_version: "1.2.144-beta.2",
+    });
+    await setAccountUpdateTrack(h.DB, FOUNDER, "stable", NOW);
+
+    h.exec("insert into cloud_settings (key, value, updated_at) values ('mac_min_version_stable', '1.2.143', ?)", NOW);
+    await followAccountTrack(cloudEnv, mac, NOW);
+    expect(mac.channel).toBe("beta");
+
+    // Linux template_db_compat_stable = 2 must NOT authorize a Cloud Mac whose disk is at dbCompat = 2;
+    // only mac_db_compat_stable = 2 authorizes the Mac return.
+    h.exec("insert into cloud_computer_update_meta (instance_id, db_compat_level, updated_at) values (?, 2, ?)", mac.instance_id, NOW);
+    h.exec("insert into cloud_settings (key, value, updated_at) values ('template_db_compat_stable', '2', ?)", NOW);
+    h.exec("update cloud_settings set value = '1.2.144' where key = 'mac_min_version_stable'");
+    await followAccountTrack(cloudEnv, mac, NOW);
+    expect(mac.channel).toBe("beta");
+
+    h.exec("insert into cloud_settings (key, value, updated_at) values ('mac_db_compat_stable', '2', ?)", NOW);
+    await followAccountTrack(cloudEnv, mac, NOW);
+    expect(mac.channel).toBe("stable");
+  });
+});
+
+describe("Cloud /booted database health check and DB-compat rollback guard", () => {
+  it("rolls back immediately when /booted reports dbHealthy: false on a compatible disk", async () => {
+    const h = makeHarness();
+    const cloudEnv = { DB: h.DB } as unknown as CloudEnv;
+    const computer = seedCloudComputer(h, {
+      instance_id: "inst-boot-unhealthy",
+      user_id: FOUNDER,
+      status: "running",
+      channel: "beta",
+      template_version: "ade@60",
+      previous_template: "ade@58",
+    });
+    const providerCalls: Array<{ id: string; target: string }> = [];
+    const provider = {
+      updateInstance: async (id: string, target: string) => {
+        providerCalls.push({ id, target });
+        return "running";
+      },
+    };
+
+    await startCloudUpdate(cloudEnv, provider, computer, {
+      reason: "idle",
+      target: "ade@61",
+      expectsReport: true,
+      now: NOW,
+    });
+    expect(providerCalls).toEqual([{ id: "inst-boot-unhealthy", target: "ade@61" }]);
+
+    // New image boots, but DB open fails (dbCompat still 1 -> safe to roll back to ade@60).
+    const boot = await recordBootReport(cloudEnv, computer, "1.2.144-beta.1", NOW + 60_000, {
+      health: { dbHealthy: false, dbCompatLevel: 1, dbHealthError: "project_db_migration_failed" },
+      provider,
+    });
+    expect(boot.dbHealthy).toBe(false);
+    expect(boot.rollbackOutcome).toBe("rolled_back");
+    expect(providerCalls).toEqual([
+      { id: "inst-boot-unhealthy", target: "ade@61" },
+      { id: "inst-boot-unhealthy", target: "ade@60" },
+    ]);
+    expect(computer.template_version).toBe("ade@60");
+    expect(computer.update_state).toBe("failed");
+    expect(computer.update_reason).toBe("rollback");
+
+    // If the rollback itself boots with dbHealthy: false, it settles as rollback_failed immediately.
+    const failedRollbackBoot = await recordBootReport(cloudEnv, computer, "1.2.143-beta.5", NOW + 120_000, {
+      health: { dbHealthy: false, dbCompatLevel: 1, dbHealthError: "rollback_db_corrupt" },
+      provider,
+    });
+    expect(failedRollbackBoot.dbHealthy).toBe(false);
+    expect(failedRollbackBoot.rollbackOutcome).toBe("rollback_failed");
+    expect(computer.update_started_at).toBeNull();
+  });
+
+  it("defers unhealthy-boot rollback while provider.updateInstance is in flight and restores meta on provider refusal", async () => {
+    const h = makeHarness();
+    const cloudEnv = { DB: h.DB } as unknown as CloudEnv;
+
+    // 1. Provider refusal restores previous_db_compat_level and clears in_flight_started_at.
+    const computerRefused = seedCloudComputer(h, {
+      instance_id: "inst-refused",
+      user_id: FOUNDER,
+      status: "running",
+      channel: "beta",
+      template_version: "ade@60",
+      previous_template: "ade@58",
+    });
+    h.exec(
+      "insert into cloud_computer_update_meta (instance_id, db_compat_level, previous_db_compat_level, in_flight_started_at, updated_at) values (?, 2, 1, null, ?)",
+      computerRefused.instance_id,
+      NOW - 10_000,
+    );
+    await expect(startCloudUpdate(
+      cloudEnv,
+      { updateInstance: async () => { throw new Error("provider refused"); } },
+      computerRefused,
+      { reason: "manual", target: "ade@61", expectsReport: true, now: NOW },
+    )).rejects.toThrow("provider refused");
+    expect(h.rows("select previous_db_compat_level, in_flight_started_at from cloud_computer_update_meta where instance_id = ?", computerRefused.instance_id))
+      .toEqual([{ previous_db_compat_level: 1, in_flight_started_at: null }]);
+
+    // 2. Unhealthy /booted arriving mid-updateInstance runs rollback sequentially AFTER updateInstance resolves.
+    const computerRace = seedCloudComputer(h, {
+      instance_id: "inst-race",
+      user_id: FOUNDER,
+      status: "running",
+      channel: "beta",
+      template_version: "ade@60",
+      previous_template: "ade@58",
+    });
+    const events: string[] = [];
+    let midBootPromise: Promise<unknown> | null = null;
+    const raceProvider = {
+      updateInstance: async (_id: string, target: string) => {
+        events.push(`start:${target}`);
+        if (target === "ade@61") {
+          // Simulate /booted arriving while provider.updateInstance("ade@61") is still in flight.
+          const row = h.rows("select * from cloud_computers where instance_id = ?", computerRace.instance_id)[0] as unknown as ComputerRow;
+          midBootPromise = recordBootReport(cloudEnv, row, "1.2.144-beta.1", NOW + 1_000, {
+            health: { dbHealthy: false, dbCompatLevel: 1, dbHealthError: "early_boot_crash" },
+            provider: raceProvider,
+          });
+          await midBootPromise;
+        }
+        events.push(`end:${target}`);
+        return "running";
+      },
+    };
+    await startCloudUpdate(cloudEnv, raceProvider, computerRace, {
+      reason: "idle",
+      target: "ade@61",
+      expectsReport: true,
+      now: NOW,
+    });
+    expect(await midBootPromise).toMatchObject({ dbHealthy: false, rollbackOutcome: "none" });
+    // Rollback to ade@60 must start strictly AFTER ade@61 finished (no overlapping provider calls).
+    expect(events).toEqual(["start:ade@61", "end:ade@61", "start:ade@60", "end:ade@60"]);
+    expect(computerRace.template_version).toBe("ade@60");
+    expect(computerRace.update_reason).toBe("rollback");
+
+    // 3. A subsequent manual repair update clears prior unhealthy boot state and is NOT auto-rejected.
+    const repairCalls: string[] = [];
+    await startCloudUpdate(
+      cloudEnv,
+      { updateInstance: async (_id, target) => { repairCalls.push(target); return "running"; } },
+      computerRace,
+      { reason: "manual", target: "ade@62", expectsReport: true, now: NOW + 300_000 },
+    );
+    expect(repairCalls).toEqual(["ade@62"]);
+    expect(computerRace.template_version).toBe("ade@62");
+    expect(computerRace.update_state).toBe("updating");
+  });
+
+  it("refuses unsafe rollback when a failed update already raised persistent-disk dbCompatLevel", async () => {
+    const h = makeHarness();
+    const cloudEnv = { DB: h.DB } as unknown as CloudEnv;
+    const computer = seedCloudComputer(h, {
+      instance_id: "inst-compat-block",
+      user_id: FOUNDER,
+      status: "running",
+      channel: "beta",
+      template_version: "ade@60",
+      previous_template: "ade@58",
+    });
+    const providerCalls: Array<{ id: string; target: string }> = [];
+    const provider = {
+      updateInstance: async (id: string, target: string) => {
+        providerCalls.push({ id, target });
+        return "running";
+      },
+    };
+
+    await startCloudUpdate(cloudEnv, provider, computer, {
+      reason: "idle",
+      target: "ade@62",
+      expectsReport: true,
+      now: NOW,
+    });
+
+    // Disk was migrated to dbCompatLevel = 2, then a project DB failed to open.
+    const boot = await recordBootReport(cloudEnv, computer, "1.2.145-beta.1", NOW + 60_000, {
+      health: { dbHealthy: false, dbCompatLevel: 2, dbHealthError: "schema_v2_corrupt" },
+      provider,
+    });
+    expect(boot.dbHealthy).toBe(false);
+    expect(boot.rollbackOutcome).toBe("blocked_db_compat");
+    // Provider must NOT be called to downgrade back to ade@60!
+    expect(providerCalls).toEqual([{ id: "inst-compat-block", target: "ade@62" }]);
+    expect(computer.template_version).toBe("ade@62");
+    expect(computer.update_error).toBe(ROLLBACK_BLOCKED_DB_COMPAT);
+
+    // Timeout cron also respects the same DB-compat guard.
+    const computer2 = seedCloudComputer(h, {
+      instance_id: "inst-timeout-compat-block",
+      user_id: FOUNDER,
+      status: "running",
+      channel: "beta",
+      template_version: "ade@60",
+      previous_template: "ade@58",
+    });
+    await startCloudUpdate(cloudEnv, provider, computer2, {
+      reason: "idle",
+      target: "ade@63",
+      expectsReport: true,
+      now: NOW,
+    });
+    h.exec("update cloud_computer_update_meta set db_compat_level = 2 where instance_id = ?", computer2.instance_id);
+    await runCloudAutoUpdates(cloudEnv, provider, [computer2], NOW + UPDATE_BOOT_REPORT_MS + 1000);
+    expect(providerCalls).toEqual([
+      { id: "inst-compat-block", target: "ade@62" },
+      { id: "inst-timeout-compat-block", target: "ade@63" },
+    ]);
+    expect(computer2.update_error).toBe(ROLLBACK_BLOCKED_DB_COMPAT);
+  });
+});
+
+describe("Machine heartbeat runningVersion and account erasure", () => {
+  it("persists runningVersion on machine heartbeat, coalesces when omitted, and erases update tables on account delete", async () => {
+    const h = makeHarness();
+    const token = await mintToken({ sub: FOUNDER, audience: OAUTH_CLIENT_ID, azp: OAUTH_CLIENT_ID });
+    const dirEnv: DirectoryEnv = {
+      DB: h.DB,
+      CLERK_JWKS_URL: jwksEndpoint(),
+      CLERK_ISSUER: ISSUER,
+      CLERK_OAUTH_CLIENT_ID: OAUTH_CLIENT_ID,
+      ACTIVITY_RELAY: { fetch: async () => new Response("ok") } as unknown as DirectoryEnv["ACTIVITY_RELAY"],
+    };
+
+    const first = await handleDirectoryRequest(
+      directoryRequest("POST", "/account/machines/register", token, {
+        ...registerBody("mk-ver-1"),
+        runningVersion: "1.2.143-beta.4",
+      }),
+      dirEnv,
+    );
+    expect(first.status).toBe(200);
+    expect(await first.json()).toMatchObject({ runningVersion: "1.2.143-beta.4" });
+
+    // Omitting runningVersion on a subsequent heartbeat coalesces rather than erasing it.
+    const second = await handleDirectoryRequest(
+      directoryRequest("POST", "/account/machines/register", token, registerBody("mk-ver-1")),
+      dirEnv,
+    );
+    expect(second.status).toBe(200);
+    expect(await second.json()).toMatchObject({ runningVersion: "1.2.143-beta.4" });
+
+    // Updating runningVersion updates the row cleanly.
+    const third = await handleDirectoryRequest(
+      directoryRequest("POST", "/account/machines/register", token, {
+        ...registerBody("mk-ver-1"),
+        runningVersion: "1.2.143-beta.5",
+      }),
+      dirEnv,
+    );
+    expect(third.status).toBe(200);
+    expect(await third.json()).toMatchObject({ runningVersion: "1.2.143-beta.5" });
+
+    // Account erasure clears account_update_rings and account_update_tracks.
+    expect((await h.admin("POST", "/updates/admin/assign-account", { userId: FOUNDER, ringName: "founder" })).status).toBe(200);
+    await setAccountUpdateTrack(h.DB, FOUNDER, "beta", NOW);
+    expect(h.rows("select ring_name from account_update_rings where user_id = ?", FOUNDER)).toEqual([{ ring_name: "founder" }]);
+    expect(h.rows("select track from account_update_tracks where user_id = ?", FOUNDER)).toEqual([{ track: "beta" }]);
+    const erased = await eraseAccountData(
+      {
+        DB: h.DB,
+        DIRECTORY_AUTH_SECRET: "dir-secret",
+        PUSH_RELAY_URL: "https://relay.test",
+        ACTIVITY_RELAY: { fetch: async () => new Response(JSON.stringify({ ok: true }), { status: 200 }) } as unknown as Fetcher,
+      } as unknown as Parameters<typeof eraseAccountData>[0],
+      FOUNDER,
+    );
+    expect(erased).toBeNull();
+    expect(h.rows("select * from account_update_rings where user_id = ?", FOUNDER)).toEqual([]);
+    expect(h.rows("select * from account_update_tracks where user_id = ?", FOUNDER)).toEqual([]);
+
+    // Closing a DAEX Cloud computer cleans up its cloud_computer_update_meta row.
+    const cloudComp = seedCloudComputer(h, { instance_id: "inst-close-clean", user_id: REGULAR });
+    h.exec("insert into cloud_computer_update_meta (instance_id, db_compat_level, updated_at) values (?, 2, ?)", cloudComp.instance_id, NOW);
+    await h.DB.batch(closedComputerStatements({ DB: h.DB } as unknown as CloudEnv, cloudComp, { who: "user", reason: "deleted", events: null }, NOW + 1000));
+    expect(h.rows("select * from cloud_computer_update_meta where instance_id = ?", cloudComp.instance_id)).toEqual([]);
+  });
+});

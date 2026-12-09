@@ -12,10 +12,25 @@
  *      must stay within their byte budget.
  *   4. The Linux lane screen's browser list is the same in its Rust helper
  *      (`BROWSERS`) and in the desktop's own check (`LINUX_BROWSER_BINARIES`).
+ *   5. `apps/desktop/resources/ade-cli-help.txt` exists and is packaged in
+ *      `apps/desktop/package.json` `build.extraResources`.
+ *   6. `MIN_SUPPORTED_MOBILE_APP_VERSION` / `MIN_SUPPORTED_MOBILE_APP_BUILD`
+ *      do not exceed the Xcode project's `MARKETING_VERSION` /
+ *      `CURRENT_PROJECT_VERSION`.
+ *   7. Destructive schema DDL added to `kvDb.ts` raises `DB_COMPAT_LEVEL` in
+ *      `apps/desktop/src/shared/releaseCompat.ts`.
  */
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import {
+  COMPAT_RELATIVE_PATH,
+  compareMarketingVersions,
+  compareMobileVersionBuild,
+  parseMobileMinimum,
+} from "./release-tools/check-ios-minimum.mjs";
+import { readIntegerConstant } from "./release-tools/release-manifest.mjs";
 
 const DEFAULT_ROOT = process.cwd();
 
@@ -175,12 +190,280 @@ export function checkLinuxBrowserLists(root = DEFAULT_ROOT) {
   ];
 }
 
+const ADE_CLI_HELP_REL = "apps/desktop/resources/ade-cli-help.txt";
+const DESKTOP_PKG_REL = "apps/desktop/package.json";
+const IOS_PBXPROJ_REL = "apps/ios/ADE.xcodeproj/project.pbxproj";
+const KV_DB_REL = "apps/desktop/src/main/services/state/kvDb.ts";
+const RELEASE_COMPAT_REL = "apps/desktop/src/shared/releaseCompat.ts";
+
+/**
+ * Ensures `apps/desktop/resources/ade-cli-help.txt` exists and is packaged in
+ * `apps/desktop/package.json` `build.extraResources` at the path
+ * `findAdeCliHelpDigestFile` resolves in production builds.
+ */
+export function checkPackagedAdeCliHelp(root = DEFAULT_ROOT) {
+  const pkgPath = path.join(root, DESKTOP_PKG_REL);
+  const helpPath = path.join(root, ADE_CLI_HELP_REL);
+  if (!fs.existsSync(pkgPath)) return [];
+  const errors = [];
+  if (!fs.existsSync(helpPath) || fs.statSync(helpPath).size === 0) {
+    errors.push(`${ADE_CLI_HELP_REL}: file is missing or empty; run \`npm --prefix apps/desktop run regen-cli-help\`.`);
+  }
+  let pkg;
+  try {
+    pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+  } catch (err) {
+    return [`${DESKTOP_PKG_REL}: invalid JSON (${err.message})`];
+  }
+  const extraResources = Array.isArray(pkg?.build?.extraResources) ? pkg.build.extraResources : [];
+  const packaged = extraResources.some(
+    (entry) => entry && typeof entry === "object"
+      && entry.from === "resources/ade-cli-help.txt"
+      && entry.to === "resources/ade-cli-help.txt",
+  );
+  if (!packaged) {
+    errors.push(
+      `${DESKTOP_PKG_REL}: build.extraResources must include { "from": "resources/ade-cli-help.txt", "to": "resources/ade-cli-help.txt" } ` +
+        `so loadAdeCliHelpDigest finds the CLI help digest in production builds.`,
+    );
+  }
+  return errors;
+}
+
+/**
+ * Ensures `MIN_SUPPORTED_MOBILE_APP_VERSION` / `MIN_SUPPORTED_MOBILE_APP_BUILD`
+ * parse cleanly and never exceed the Xcode project's build settings (otherwise
+ * every local brain refuses simulator builds made from the same commit).
+ */
+export function checkIosMinimumConsistency(root = DEFAULT_ROOT) {
+  const compatPath = path.join(root, COMPAT_RELATIVE_PATH);
+  const pbxPath = path.join(root, IOS_PBXPROJ_REL);
+  if (!fs.existsSync(compatPath) || !fs.existsSync(pbxPath)) return [];
+  let minimum;
+  try {
+    minimum = parseMobileMinimum(fs.readFileSync(compatPath, "utf8"), COMPAT_RELATIVE_PATH);
+  } catch (err) {
+    return [err instanceof Error ? err.message : String(err)];
+  }
+  const pbx = fs.readFileSync(pbxPath, "utf8");
+  const marketingVersions = [...pbx.matchAll(/MARKETING_VERSION\s*=\s*(\d+(?:\.\d+)*)\s*;/g)].map((m) => m[1]);
+  const projectVersions = [...pbx.matchAll(/CURRENT_PROJECT_VERSION\s*=\s*(\d+)\s*;/g)].map((m) => Number.parseInt(m[1], 10));
+  if (marketingVersions.length === 0 || projectVersions.length === 0) {
+    return [`${IOS_PBXPROJ_REL}: could not parse MARKETING_VERSION / CURRENT_PROJECT_VERSION.`];
+  }
+  const lowestMarketing = marketingVersions.reduce((min, v) =>
+    compareMarketingVersions(v, min) < 0 ? v : min,
+  );
+  const lowestBuild = Math.min(...projectVersions);
+  if (compareMobileVersionBuild(minimum, { version: lowestMarketing, build: lowestBuild }) > 0) {
+    return [
+      `${COMPAT_RELATIVE_PATH}: MIN_SUPPORTED_MOBILE_APP_VERSION/BUILD (${minimum.version} build ${minimum.build}) ` +
+        `exceeds ${IOS_PBXPROJ_REL} (${lowestMarketing} build ${lowestBuild}).`,
+    ];
+  }
+  return [];
+}
+
+const DESTRUCTIVE_DDL_PATTERNS = [
+  { label: "DROP TABLE", re: /\bDROP\s+TABLE\b/i },
+  { label: "ALTER TABLE ... DROP COLUMN", re: /\bALTER\s+TABLE\b[^;]*\bDROP\s+COLUMN\b/i },
+  { label: "ALTER TABLE ... RENAME", re: /\bALTER\s+TABLE\b[^;]*\bRENAME\s+(?:TO|COLUMN)\b/i },
+];
+const ADD_NOT_NULL_RE = /\bALTER\s+TABLE\b[^;]*\bADD\s+COLUMN\b[^;]*\bNOT\s+NULL\b[^;]*/gi;
+const HAS_DEFAULT_RE = /\bDEFAULT\b/i;
+
+/**
+ * Extracts individual JS string/template literal contents from a joined diff
+ * hunk so separate SQL calls never bleed together while SQL quoted identifiers
+ * (e.g. `ALTER TABLE "lanes" DROP COLUMN "old_col"`) stay intact. If SQL DDL
+ * keywords appear outside any complete JS literal (for example, lines added
+ * inside an existing multiline template literal whose backticks sit outside
+ * the zero-context diff), falls back to the raw hunk so nothing is dropped.
+ */
+function extractSqlCandidatesFromHunk(hunk) {
+  const literals = [];
+  let outside = "";
+  for (let i = 0; i < hunk.length; i += 1) {
+    const quote = hunk[i];
+    if (quote !== '"' && quote !== "'" && quote !== "`") {
+      outside += quote;
+      continue;
+    }
+    let body = "";
+    let closed = false;
+    for (let j = i + 1; j < hunk.length; j += 1) {
+      const ch = hunk[j];
+      if (ch === "\\" && j + 1 < hunk.length) {
+        body += hunk[j + 1];
+        j += 1;
+        continue;
+      }
+      if (ch === quote) {
+        closed = true;
+        i = j;
+        break;
+      }
+      body += ch;
+    }
+    if (closed) {
+      if (body.trim()) literals.push(body);
+      outside += " ";
+    } else {
+      outside += hunk.slice(i);
+      break;
+    }
+  }
+  if (literals.length === 0 || /\b(?:DROP\s+TABLE|ALTER\s+TABLE)\b/i.test(outside)) {
+    return [hunk];
+  }
+  return literals;
+}
+
+/**
+ * Pure check for destructive schema DDL added to `kvDb.ts`: scans contiguous
+ * added diff hunks (supporting multiline SQL and quoted SQL identifiers) for
+ * `DROP TABLE`, `DROP COLUMN`, `RENAME TO/COLUMN`, or `ADD COLUMN ... NOT NULL`
+ * without `DEFAULT` (unless marked `// db-compat-exempt:`), requiring
+ * `DB_COMPAT_LEVEL` in `releaseCompat.ts` to strictly increase.
+ */
+export function checkDestructiveKvDbMigrationsDiff({
+  kvDbDiff,
+  releaseCompatBefore,
+  releaseCompatAfter,
+}) {
+  if (!kvDbDiff) return [];
+  const addedHunks = [];
+  let currentHunk = [];
+  const flushHunk = () => {
+    if (currentHunk.length > 0) {
+      addedHunks.push(currentHunk.join(" "));
+      currentHunk = [];
+    }
+  };
+  for (const rawLine of kvDbDiff.split(/\r?\n/)) {
+    if (!rawLine.startsWith("+") || rawLine.startsWith("+++")) {
+      flushHunk();
+      continue;
+    }
+    const line = rawLine.slice(1);
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("//") || trimmed.startsWith("*") || trimmed.startsWith("/*")) continue;
+    if (/db-compat-exempt\s*:/i.test(line)) {
+      flushHunk();
+      continue;
+    }
+    const withoutInlineComment = trimmed.replace(/\/\/.*$/, "").trim();
+    if (withoutInlineComment) currentHunk.push(withoutInlineComment);
+  }
+  flushHunk();
+
+  const findings = [];
+  for (const hunk of addedHunks) {
+    for (const candidate of extractSqlCandidatesFromHunk(hunk)) {
+      for (const segment of candidate.split(";")) {
+        const normalized = segment.replace(/\s+/g, " ").trim();
+        if (!normalized) continue;
+        for (const pattern of DESTRUCTIVE_DDL_PATTERNS) {
+          const match = pattern.re.exec(normalized);
+          if (match) {
+            findings.push({ label: pattern.label, snippet: match[0].slice(0, 120) });
+          }
+        }
+        for (const match of normalized.matchAll(ADD_NOT_NULL_RE)) {
+          if (!HAS_DEFAULT_RE.test(match[0])) {
+            findings.push({
+              label: "ALTER TABLE ... ADD COLUMN ... NOT NULL (without DEFAULT)",
+              snippet: match[0].slice(0, 120),
+            });
+          }
+        }
+      }
+    }
+  }
+  if (findings.length === 0) return [];
+  let beforeLevel = null;
+  let afterLevel = null;
+  try {
+    beforeLevel = releaseCompatBefore
+      ? readIntegerConstant(releaseCompatBefore, "DB_COMPAT_LEVEL", RELEASE_COMPAT_REL)
+      : null;
+    afterLevel = releaseCompatAfter
+      ? readIntegerConstant(releaseCompatAfter, "DB_COMPAT_LEVEL", RELEASE_COMPAT_REL)
+      : null;
+  } catch (err) {
+    return [err instanceof Error ? err.message : String(err)];
+  }
+  if (beforeLevel !== null && afterLevel !== null && afterLevel > beforeLevel) return [];
+  return findings.map(
+    ({ label, snippet }) =>
+      `${KV_DB_REL}: added destructive schema DDL (${label}: \`${snippet}\`) without raising DB_COMPAT_LEVEL ` +
+      `in ${RELEASE_COMPAT_REL}. Raise DB_COMPAT_LEVEL in the same PR (or add \`// db-compat-exempt: <reason>\` ` +
+      `on that line if it only touches temporary/staging tables).`,
+  );
+}
+
+function resolveBaseRef(root, explicitBaseRef) {
+  const candidates = explicitBaseRef
+    ? [explicitBaseRef]
+    : [
+        process.env.GITHUB_BASE_REF ? `origin/${process.env.GITHUB_BASE_REF}` : "",
+        "origin/main",
+        "main",
+      ].filter(Boolean);
+  for (const ref of candidates) {
+    try {
+      const mergeBase = execFileSync("git", ["merge-base", ref, "HEAD"], {
+        cwd: root,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      }).trim();
+      if (mergeBase) return mergeBase;
+    } catch {
+      // try next candidate
+    }
+  }
+  return null;
+}
+
+export function checkDestructiveKvDbMigrations(root = DEFAULT_ROOT, { baseRef = null } = {}) {
+  if (!fs.existsSync(path.join(root, KV_DB_REL)) || !fs.existsSync(path.join(root, RELEASE_COMPAT_REL))) return [];
+  const mergeBase = resolveBaseRef(root, baseRef);
+  if (!mergeBase) return [];
+  let kvDbDiff = "";
+  try {
+    kvDbDiff = execFileSync("git", ["diff", "--unified=0", mergeBase, "--", KV_DB_REL], {
+      cwd: root,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      maxBuffer: 16 * 1024 * 1024,
+    });
+  } catch {
+    return [];
+  }
+  if (!kvDbDiff.trim()) return [];
+  let releaseCompatBefore = "";
+  try {
+    releaseCompatBefore = execFileSync("git", ["show", `${mergeBase}:${RELEASE_COMPAT_REL}`], {
+      cwd: root,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+  } catch {
+    releaseCompatBefore = "";
+  }
+  const releaseCompatAfter = fs.readFileSync(path.join(root, RELEASE_COMPAT_REL), "utf8");
+  return checkDestructiveKvDbMigrationsDiff({ kvDbDiff, releaseCompatBefore, releaseCompatAfter });
+}
+
 export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
   return [
     ...checkNoSubAppSelfInstall(root),
     ...checkWorkArtifacts(root, options.trackedFiles ?? null),
     ...checkRootInstructions(root, options),
     ...checkLinuxBrowserLists(root),
+    ...checkPackagedAdeCliHelp(root),
+    ...checkIosMinimumConsistency(root),
+    ...checkDestructiveKvDbMigrations(root, { baseRef: options.baseRef ?? null }),
   ];
 }
 
@@ -191,7 +474,6 @@ if (isDirectRun) {
   // so local untracked scratch plans do not break local runs.
   let trackedFiles = null;
   try {
-    const { execFileSync } = await import("node:child_process");
     trackedFiles = execFileSync("git", ["ls-files", "docs", ".cursor/plans"], {
       cwd: DEFAULT_ROOT,
       encoding: "utf8",

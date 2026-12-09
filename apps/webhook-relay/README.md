@@ -64,6 +64,8 @@ and [D1](https://developers.cloudflare.com/d1/platform/pricing/) pricing before 
 | GET | `/hooks/events?hooks=<ids>` | account token | Held custom-webhook deliveries. |
 | POST | `/hooks/ack` | account token | Delete the deliveries ADE processed. |
 | WebSocket | `/hooks/subscribe` | account token | Wake-up frames for the account's custom webhooks. |
+| GET | `/hooks/email-domain` | none | The inbound-email domain, or `null` while it is off. |
+| email | `<hookId>.<token>@<INBOUND_EMAIL_DOMAIN>` | the address token | An inbound-email delivery (Worker `email` handler). |
 | POST | `/projects/:id/github/webhook`, GET `/projects/:id/github/events` | legacy project token | Self-hosted legacy routes. |
 
 "Account token" is the Clerk access token in `x-ade-account-token`.
@@ -237,6 +239,32 @@ Any service can call an automation's URL: `GET|POST|PUT|PATCH
   rotates a hook. A rotation replaces the hash, so the old URL stops at once.
   `DELETE` removes the hook and what it holds. `DELETE /account/integrations`
   removes all of the account's hooks.
+
+### Inbound email
+
+Mail to `<hookId>.<token>@<INBOUND_EMAIL_DOMAIN>` is held like a `POST` to
+the hook's URL (`handleCustomHookEmail`, `src/inboundEmail.ts`). The address
+is case-folded, so only a hex token (40 characters, what ADE makes now) fits
+one. The relay checks the token's hash as for the URL; an unknown address, a
+wrong token, another domain, or no domain set are all refused at SMTP
+(`setReject`), and nothing is stored. A message over 1 MiB is refused. The
+message becomes a JSON body `{from, to, subject, date, messageId, text}`
+(the first `text/plain` part, else the HTML without tags, at most 20,000
+characters) with `content-type: application/json`, `x-ade-email: 1` and
+`webhook-id: <Message-ID>`, which ADE dedupes on. Attachments are dropped.
+`From` is whatever the sender wrote: the address is the secret.
+
+**One-time setup (account level, not done by a deploy):**
+
+1. In the Cloudflare dashboard, enable **Email Routing** on a zone you own
+   (Cloudflare adds the MX and SPF records), for example `in.daex.dev`.
+2. **Routing rules → Catch-all address → Send to a Worker →**
+   `ade-github-webhook-relay`.
+3. Set the Worker var `INBOUND_EMAIL_DOMAIN` to that domain (`wrangler.jsonc`
+   `vars`, or the dashboard) and deploy.
+
+Until then `GET /hooks/email-domain` answers `{domain: null}`, ADE shows no
+address, and an email trigger's setup says so and gives its URL instead.
 
 ## ADE Cloud
 
@@ -425,7 +453,8 @@ The Worker writes single-line JSON to `npx wrangler tail`. ADE Cloud lines:
 | `src/linearEvents.ts` | Linear deliveries, organization registration and reads. |
 | `src/linearAgent.ts`, `linearAgentCore.ts` | The Linear agent. |
 | `src/cursorEvents.ts` | Cursor Cloud deliveries. |
-| `src/customHooks.ts` | Custom webhook URLs and ADE Cloud forwards. |
+| `src/customHooks.ts` | Custom webhook URLs, inbound email and ADE Cloud forwards. |
+| `src/inboundEmail.ts` | Email address parsing and the small MIME reader for inbound email. |
 | `src/cloudEventWakes.ts` | ADE Cloud event wakes. |
 | `src/accountPurge.ts` | Purges deleted accounts, listed by the account directories. |
 | `src/betaTimer.ts` | The Beta timer. |

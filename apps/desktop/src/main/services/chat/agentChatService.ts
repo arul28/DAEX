@@ -126,6 +126,8 @@ import {
   stripAttachmentTokens,
   type AttachmentLabel,
 } from "../../../shared/attachmentLabels";
+import { attachmentMedia, mediaNotSupportedHint } from "../../../shared/attachmentMedia";
+import { droidPdfDocuments, openCodeMediaFiles } from "./attachmentMediaRouting";
 import {
   claimScheduledDraft,
   createDraft,
@@ -542,7 +544,8 @@ import {
   type ExternalWakeUndeliveredReason,
 } from "./externalChats";
 import { createMovedChatForwarding, notPassedOnNoun } from "./movedChatForwarding";
-import { messageSourceNote, withoutAgentRelaySenderNote } from "./agentRelayNote";
+import { messageSourceNote } from "./agentRelayNote";
+import { withoutMessageSourceNote } from "../../../shared/messageSourceNote";
 import {
   capPermissionsForProviderSwitch,
   lowerPermissionCeiling,
@@ -761,6 +764,9 @@ import { createAwaitingOwnWorkTracker } from "./awaitingOwnWorkTracker";
 import type { JevService } from "../jev/jevService";
 import { createNextPromptSuggestion, sanitizePromptSuggestion } from "./nextPromptSuggestion";
 import {
+  attachmentTooLargeToInlineText,
+  attachmentUnavailableText,
+  binaryFileHint,
   exceedsInlineFileLimit,
   imageAttachmentReferenceText,
   imageNotInlinedHintPart,
@@ -1039,6 +1045,9 @@ import type {
   CtoAttentionState,
   CtoUndoLearnedArgs,
   CtoUndoLearnedResult,
+  CtoTidyMemoryArgs,
+  CtoTidyMemoryResult,
+  CtoTidyTrigger,
   CtoCapabilityMode,
   CtoRefreshContextResult,
   LaneLinearIssue,
@@ -1796,7 +1805,8 @@ import {
 import { gitRemoteIdentity, resolveGithubSshAliasUrl } from "../github/githubSshAlias";
 import { stripAnsi } from "../../../shared/ansiStrip";
 import type { createCtoStateService, CtoMemoryContextSectionId } from "../cto/ctoStateService";
-import type { CtoMemoryService } from "../cto/ctoMemoryService";
+import type { CtoMemoryService, CtoTidyMergeRunner } from "../cto/ctoMemoryService";
+import { TIDY_MERGE_JSON_SCHEMA } from "../cto/ctoMemoryTidy";
 import type { CtoLearnedPayload } from "../cto/ctoLearningService";
 import type { IssueTracker } from "../cto/issueTracker";
 import type { createPrService } from "../prs/prService";
@@ -1882,7 +1892,9 @@ import {
   acpInvocationKey,
   AcpModeUnsupportedError,
   AcpRuntimeSupersededError,
+  acpInlineMedia,
   buildAcpPromptBlocks,
+  type BuildAcpPromptBlocksArgs,
   acpSessionPool,
   createAcpRuntime,
   ensureQwenAdeSkillDefaultsFile,
@@ -2271,6 +2283,7 @@ import { resolveCursorCloudCreateCloudExtras } from "./cursorCloudCreateOptions"
 import type {
   DroidSdkAskUserRequest,
   DroidSdkAskUserResponse,
+  DroidSdkPdfDocument,
   DroidSdkPermissionDecision,
   DroidSdkPermissionRequest,
   DroidSdkReasoningEffort,
@@ -2321,8 +2334,7 @@ import {
 } from "../../../shared/callerMcpServers";
 import type { AcpCreateElicitationRequest, AcpCreateElicitationResponse, AcpMcpServer } from "./acpHost/acpProtocolTypes";
 import { acpMcpServersFromCaller } from "./acpHost/acpMcpServers";
-import { antigravityWorkspaceMcpNotice } from "../mcp/antigravityWorkspaceMcp";
-import { syncLaneMcpFile } from "../mcp/laneMcpConfigFile";
+import { daexOwnedLaneMcpNames } from "../mcp/laneMcpConfigFile";
 import { codexAutoReviewActionSummary, codexAutoReviewCompletion, isCodexAutoReviewVerdictEcho, parseCodexAutoReviewItemId } from "../../../shared/codexAutoReview";
 import {
   CLAUDE_SETTING_SOURCE_MAP,
@@ -5212,15 +5224,6 @@ function pickCodexTurnId(...values: unknown[]): string | undefined {
   return undefined;
 }
 
-const AUDIO_ATTACHMENT_EXTENSION = /\.(?:mp3|wav|m4a|aac|flac|ogg|oga|opus|weba|aiff?|wma)$/i;
-
-/** An attached audio file, by its MIME type or extension. */
-function isAudioAttachment(attachment: AgentChatFileRef): boolean {
-  if (attachment.type !== "file") return false;
-  if (attachment.mimeType?.toLowerCase().startsWith("audio/")) return true;
-  return AUDIO_ATTACHMENT_EXTENSION.test(attachment.path);
-}
-
 function extractCodexTurnId(value: unknown): string | undefined {
   const record = asRecord(value);
   if (!record) return undefined;
@@ -7201,6 +7204,8 @@ type ManagedChatSession = {
   ctoMidTaskReplies?: { granted: number; posted: number } | null;
   /** CTO only: `noReply` / `react` state, stepped by every committed event (`stepCtoQuietTurn`). */
   ctoTurn?: CtoQuietTurnState;
+  /** CTO only: the person typed into the turn now running; its end counts toward the activity-gated tidy. */
+  ctoTidyPersonTurn?: boolean;
   /**
    * CTO only: the person's reactions on CTO messages that no turn has been
    * told about yet. Each rides the next turn's context and clears once a send
@@ -14785,8 +14790,6 @@ export function createAgentChatService(args: {
    * Cleared when the host replaces the servers.
    */
   const callerMcpMissingHeadersNoticeBySession = new Map<string, string>();
-  /** The last Antigravity workspace-MCP notice each chat showed, so a respawn does not repeat it. */
-  const antigravityWorkspaceMcpNoticeBySession = new Map<string, string>();
 
   /** Which registry gaps each chat was last told about, so a notice is written once, not once per launch. */
   const mcpRegistryNoticeBySession = new Map<string, string>();
@@ -15208,6 +15211,24 @@ export function createAgentChatService(args: {
       return null;
     }
   };
+  /** What an ACP agent's prompt blocks are built from: its `initialize` answer and its dialect. */
+  const acpPromptBlockArgsFor = (
+    runtime: AcpRuntime,
+    promptText: string,
+    attachments: ResolvedAgentChatFileRef[],
+  ): BuildAcpPromptBlocksArgs => {
+    const promptCapabilities = runtime.session.connection.initializeResult?.agentCapabilities?.promptCapabilities;
+    return {
+      promptText,
+      attachments,
+      agentSupportsImages: promptCapabilities?.image === true,
+      imagePrompt: runtime.dialect.imagePrompts.declared ? runtime.dialect.imagePrompts.behavior : null,
+      readAttachmentBytes: readResolvedAttachmentBytes,
+      attachmentByteSize: resolvedAttachmentDiskSize,
+      inlineMedia: acpInlineMedia(promptCapabilities, runtime.dialect.embeddedMediaKinds),
+    };
+  };
+
   const resolvedAttachmentDiskSize = (attachment: ResolvedAgentChatFileRef): number | null => {
     try {
       const absPath = resolvePathWithinRoot(path.resolve(attachment._rootPath), attachment._resolvedPath, {
@@ -15219,6 +15240,20 @@ export function createAgentChatService(args: {
       return null;
     }
   };
+  /** Attachments OpenCode gets as file parts, and hints for the media it does not (`openCodeMediaFiles`). */
+  const openCodeFilesFor = (
+    managed: ManagedChatSession,
+    resolvedAttachments: readonly ResolvedAgentChatFileRef[],
+  ): { files: ReturnType<typeof openCodePromptFiles>; hints: string[] } => {
+    const routed = openCodeMediaFiles({
+      attachments: resolvedAttachments,
+      mediaInput: resolveSessionModelDescriptor(managed.session)?.openCodeMediaInput,
+      byteSize: resolvedAttachmentDiskSize,
+    });
+    return { files: openCodePromptFiles(routed.filePaths), hints: routed.hints };
+  };
+
+
   const claudeSubprocessReaper = injectedClaudeSubprocessReaper ?? createClaudeSubprocessReaper({ logger });
 
   // Materialize the session's attached Linear issues into a per-session context
@@ -27937,6 +27972,7 @@ export function createAgentChatService(args: {
     if (managed.session.identityKey === "cto") {
       const learned = emitCtoLearnedRow(managed);
       maybeStartCtoReview(managed, learned);
+      maybeAutoTidyCtoMemory(managed);
       // The next waiting ask starts once this turn has let go (`drainBotAsks`).
       if (managed.pendingBotAsks?.length || managed.botAskInFlight) setTimeout(() => drainBotAsks(managed), 0);
       scheduleBotStatus(managed);
@@ -27986,6 +28022,82 @@ export function createAgentChatService(args: {
       persistChatState(managed);
     }, 0);
     return true;
+  };
+
+  /**
+   * The activity gate for tidying a scout's memory. Counts only turns the
+   * person typed; a quiet chat (wakes, routines, webhooks) never counts and
+   * never tidies. When enough talk has piled up and memory is crowded, runs
+   * the deterministic tidy: no model, no tokens.
+   */
+  const maybeAutoTidyCtoMemory = (managed: ManagedChatSession): void => {
+    if (!managed.ctoTidyPersonTurn) return;
+    managed.ctoTidyPersonTurn = false;
+    const memory = scoutServicesForManaged(managed).memory;
+    if (!memory) return;
+    let due = false;
+    try {
+      due = memory.noteTidyActivity();
+    } catch (error) {
+      logger.warn("agent_chat.cto_tidy_gate_failed", { sessionId: managed.session.id, error: getErrorMessage(error) });
+    }
+    if (!due) return;
+    setTimeout(() => {
+      if (managed.deleted) return;
+      void tidyCtoMemoryFor(managed, { trigger: "activity", consolidate: false }).catch((error) => {
+        logger.warn("agent_chat.cto_tidy_failed", { sessionId: managed.session.id, error: getErrorMessage(error) });
+      });
+    }, 0);
+  };
+
+  /** The small helper model a tidy's merge pass runs on: the chat-naming helper, else the scout's own model. */
+  const ctoTidyMergeRunner = (managed: ManagedChatSession): CtoTidyMergeRunner => async (prompt) => {
+    const auth = await detectAuth();
+    const availableModels = await getAvailableRegistryModels(auth);
+    const [helperModelId] = sessionHelperModelIds({
+      helper: "continuity_summary",
+      sessionId: managed.session.id,
+      availableModels,
+      provider: managed.session.provider,
+      sessionModelId: managed.session.modelId,
+      sessionModel: managed.session.model,
+    });
+    const ownModelId = managed.session.modelId ?? null;
+    const modelId = helperModelId
+      ?? (isFreeOpenCodeHelperModel(managed.session.provider, ownModelId ?? managed.session.model) ? null : ownModelId);
+    if (!modelId) throw new Error("No helper model is available for the merge pass.");
+    const result = await runSessionIntelligencePrompt({
+      cwd: managed.laneWorktreePath,
+      modelId,
+      prompt,
+      timeoutMs: 90_000,
+      jsonSchema: TIDY_MERGE_JSON_SCHEMA,
+      taskType: "continuity_summary",
+      providerAccount: sessionProviderAccount(managed),
+    });
+    return { answer: result.structuredOutput ?? result.text, model: modelId };
+  };
+
+  /** Runs one tidy on a scout's memory and draws its "Tidied memory" row in the scout's chat. */
+  const tidyCtoMemoryFor = async (
+    managed: ManagedChatSession | null,
+    input: { trigger: CtoTidyTrigger; consolidate: boolean },
+    memoryOverride?: ScoutServices["memory"],
+  ): Promise<CtoTidyMemoryResult> => {
+    const memory = memoryOverride ?? (managed ? scoutServicesForManaged(managed).memory : null);
+    if (!memory) return { tidied: false, note: "This scout's memory is not available here." };
+    const outcome = await memory.tidy({
+      trigger: input.trigger,
+      sessionId: managed?.session.id ?? null,
+      merge: input.consolidate && managed ? ctoTidyMergeRunner(managed) : null,
+    });
+    if (!outcome.tidied) return { tidied: false, note: outcome.note };
+    reportCtoLearning(args.analytics, "cto_learned");
+    if (managed && !managed.deleted) {
+      emitChatEvent(managed, ctoLearnedEvent(outcome.payload));
+      persistChatState(managed);
+    }
+    return { tidied: true, summary: outcome.summary, learnId: outcome.payload.learnId, ...(outcome.note ? { note: outcome.note } : {}) };
   };
 
   const regenStaleStatusLine = createStatusLineStaleRegen({
@@ -30478,6 +30590,9 @@ export function createAgentChatService(args: {
       }
     }
     if (decoratedEvent.type === "done") {
+      // The person's ask ends with its turn. A queued message from someone
+      // else can open the next turn as a steer, and a steer never clears it.
+      managed.turnPersonTyped = false;
       // What the completion chime needs to stay silent, stamped where it is
       // known: a quiet CTO ending (read before the step below clears it) and
       // a subagent chat. Every client reads these off the event itself.
@@ -30504,6 +30619,7 @@ export function createAgentChatService(args: {
         decoratedEvent = { ...decoratedEvent, silentTurn: true };
       }
       if (stepCtoQuietTurn(managed.ctoTurn, decoratedEvent, managed.session.provider)) return;
+      if (decoratedEvent.type === "user_message" && managed.ctoTurn.personWroteInTurn) managed.ctoTidyPersonTurn = true;
       // Words to the person while the fallback notice is out: the reply that
       // carries it, so the turn's end records it (`settleCtoFallbackNotice`).
       if (
@@ -44210,12 +44326,7 @@ export function createAgentChatService(args: {
     managed: ManagedChatSession,
     dialect: AcpDialect,
     permissionMode?: string | null,
-    attachments: readonly AgentChatFileRef[] = [],
   ): void => {
-    // Only a send that really carries an audio file gets the audio note, each time.
-    if (dialect.audioAttachmentNote && attachments.some(isAudioAttachment)) {
-      emitChatEvent(managed, { type: "system_notice", noticeKind: "info", message: dialect.audioAttachmentNote });
-    }
     const modeNote = dialect.degradationNoteForMode?.(permissionMode);
     // The chat's model now, so a mid-chat switch onto a model with a hole shows it.
     const modelNote = dialect.degradationNoteForModel?.(acpModelTokenFor(managed.session));
@@ -44454,6 +44565,7 @@ export function createAgentChatService(args: {
       pending,
       source: "acp",
       providerLabel: runtime.dialect.displayName,
+      decisionReason: runtime.dialect.permissionDecisionReason?.(pending) ?? null,
     });
     // `emitPendingInputRequest` advertises `itemId ?? requestId` as the card's
     // id, and that is the id every answer path routes on. The waiter map must
@@ -44585,7 +44697,19 @@ export function createAgentChatService(args: {
       return { mcpServers: [], daexHttpMcpLeases: [], privateProcess: false };
     }
     const leases = await ensureHttpMcpLeases(managed);
-    const launchServers = callerMcpServersForLaunch(managed);
+    const rawLaunchServers = callerMcpServersForLaunch(managed);
+    // An Antigravity terminal in this lane may have written DAEX-owned entries
+    // into `.agents/mcp_config.json`, which `agy acp` loads from disk while
+    // `providerOwnMcpServerNames` deliberately excludes them from user-owned
+    // servers. Omit those already-loaded names from ACP `session/new` so they
+    // are not registered twice while leaving the terminal file intact.
+    const launchServers = (() => {
+      if (!rawLaunchServers || managed.session.provider !== "antigravity") return rawLaunchServers;
+      const onDisk = daexOwnedLaneMcpNames("antigravity", managed.laneWorktreePath);
+      if (!onDisk.size) return rawLaunchServers;
+      const filtered = Object.fromEntries(Object.entries(rawLaunchServers).filter(([name]) => !onDisk.has(name)));
+      return Object.keys(filtered).length ? filtered : null;
+    })();
     const callerServers = acpMcpServersFromCaller(launchServers);
     const registryRemoteNames = registryRemoteServerNamesFor(managed, launchServers);
     const cliCommand = resolveDaexCliCommand(
@@ -44764,28 +44888,13 @@ export function createAgentChatService(args: {
       }
       return [];
     })();
-    // Antigravity's web MCP servers: DAEX's MCP registry remote servers now
-    // travel directly over ACP `session/new` via `daex mcp stdio-bridge`
-    // (including OAuth-authenticated HTTP and SSE servers, with no secrets on
-    // disk). Sync only non-registry embedder HTTP servers into
-    // `.agents/mcp_config.json` (which also cleans up any stale DAEX-owned
-    // registry entries left there from earlier versions).
-    if (provider === "antigravity" && !managed.session.sideChatParentSessionId) {
-      try {
-        const synced = await syncLaneMcpFile({
-          provider: "antigravity",
-          folder: managed.laneWorktreePath,
-          servers: managed.session.mcpServers ?? null,
-        });
-        const notice = antigravityWorkspaceMcpNotice(synced);
-        if (notice && antigravityWorkspaceMcpNoticeBySession.get(managed.session.id) !== notice) {
-          antigravityWorkspaceMcpNoticeBySession.set(managed.session.id, notice);
-          emitChatEvent(managed, { type: "system_notice", noticeKind: "warning", severity: "warning", message: notice });
-        }
-      } catch (error) {
-        logger.warn("agent_chat.antigravity_workspace_mcp_failed", { sessionId: managed.session.id, error: getErrorMessage(error) });
-      }
-    }
+    // Antigravity 1.5.26+ advertises `mcpCapabilities.http` in default
+    // single-process mode, so all HTTP MCP servers (registry, DAEX leases, and
+    // non-registry caller servers) travel directly over ACP `session/new`
+    // (SSE servers bridge via `daex mcp stdio-bridge`). Leave
+    // `.agents/mcp_config.json` untouched here so Antigravity chats neither
+    // double-inject HTTP servers nor clobber Antigravity terminals in the same
+    // lane (`syncAntigravityTerminalMcp`).
     const permissionMode = resolveAcpPermissionMode(managed.session);
     const modelToken = devinCloud
       ? devinCloud.version ?? DEVIN_CLOUD_DEFAULT_VERSION
@@ -44901,6 +45010,7 @@ export function createAgentChatService(args: {
             // False: DAEX already settled the row (a task the user stopped).
             if (!noteAcpBackgroundTask(runtime, event)) continue;
             emitChatEvent(managed, event);
+            if (event.type === "tool_call") runtime.backgroundWork?.onToolCall?.(event.tool);
             const question = acpAsyncQuestionRequest(managed, runtime, event);
             if (question) raiseAsyncQuestion(managed, question);
           }
@@ -45376,25 +45486,41 @@ export function createAgentChatService(args: {
         : acpBackgroundTaskTurns.get(event.taskId);
       if (event.kind === "subagent_started" && launchTurn) acpBackgroundTaskTurns.set(event.taskId, launchTurn);
       const turn = launchTurn ? { turnId: launchTurn } : {};
+      const taskType = event.taskType ?? "subagent";
+      const workflowFields = {
+        ...(event.workflowName ? { workflowName: event.workflowName } : {}),
+        ...(event.workflowProgress ? { workflowProgress: event.workflowProgress } : {}),
+      };
       if (event.kind === "subagent_started") {
         emitChatEvent(managed, {
           type: "subagent_started",
           taskId: event.taskId,
+          ...(event.agentId ? { agentId: event.agentId } : {}),
+          ...(event.resumed ? { resumed: true } : {}),
           ...(event.agentType ? { agentType: event.agentType } : {}),
+          ...(event.model ? { model: event.model } : {}),
           label: event.label,
           parentToolUseId: event.parentToolUseId,
           description: event.description,
           background: true,
-          taskType: "subagent",
+          taskType,
+          ...workflowFields,
           ...turn,
         });
       } else if (event.kind === "subagent_progress") {
         emitChatEvent(managed, {
           type: "subagent_progress",
           taskId: event.taskId,
+          ...(event.agentId ? { agentId: event.agentId } : {}),
+          ...(event.agentType ? { agentType: event.agentType } : {}),
+          ...(event.model ? { model: event.model } : {}),
+          ...(event.label ? { label: event.label } : {}),
+          ...(event.description ? { description: event.description } : {}),
           summary: event.summary,
           ...(event.lastToolName ? { lastToolName: event.lastToolName } : {}),
-          taskType: "subagent",
+          ...(event.usage ? { usage: event.usage } : {}),
+          taskType,
+          ...workflowFields,
           ...turn,
         });
       } else {
@@ -45402,9 +45528,18 @@ export function createAgentChatService(args: {
         emitChatEvent(managed, {
           type: "subagent_result",
           taskId: event.taskId,
+          ...(event.agentId ? { agentId: event.agentId } : {}),
+          ...(event.agentType ? { agentType: event.agentType } : {}),
+          ...(event.model ? { model: event.model } : {}),
+          ...(event.label ? { label: event.label } : {}),
           status: event.status,
           summary: event.summary,
-          taskType: "subagent",
+          ...(event.summary ? { finalSummary: event.summary } : {}),
+          ...(event.usage ? { usage: event.usage } : {}),
+          ...(event.usage?.totalTokens !== undefined ? { totalTokens: event.usage.totalTokens } : {}),
+          ...(event.usage?.toolUses !== undefined ? { toolUseCount: event.usage.toolUses } : {}),
+          taskType,
+          ...workflowFields,
           ...turn,
         });
       }
@@ -45646,7 +45781,7 @@ export function createAgentChatService(args: {
       throw refusedBehindRunningTurn(QUEUE_FULL_BEHIND_ACTIVE_TURN);
     }
 
-    emitAcpDegradationNotes(managed, runtime.dialect, runtime.permissionMode, args.attachments ?? []);
+    emitAcpDegradationNotes(managed, runtime.dialect, runtime.permissionMode);
     const devinCloudTurn = isDevinCloudAcpSession(managed.session) ? managed.session.devinCloud ?? null : null;
     // The first turn of a fresh cloud session sets the VM up on the lane
     // branch; a rejoined session already stands on it.
@@ -45705,17 +45840,8 @@ export function createAgentChatService(args: {
         if (acpLaneGuidance) prompt = `${prompt}\n\n---\n\n${acpLaneGuidance}`;
       }
 
-      const imagePrompt = runtime.dialect.imagePrompts.declared
-        ? runtime.dialect.imagePrompts.behavior
-        : null;
-      const blocks = await buildAcpPromptBlocks({
-        promptText: prompt,
-        attachments: resolvedAttachments,
-        agentSupportsImages: runtime.session.connection.initializeResult?.agentCapabilities?.promptCapabilities?.image === true,
-        imagePrompt,
-        readAttachmentBytes: readResolvedAttachmentBytes,
-        agentReadsBinaryFiles: runtime.dialect.readsBinaryAttachments === true,
-      });
+      const promptBlockArgs = acpPromptBlockArgsFor(runtime, prompt, resolvedAttachments);
+      const blocks = await buildAcpPromptBlocks(promptBlockArgs);
       runtime.backgroundTurnId = turnId;
       runtime.backgroundWork?.turnStarting();
       backgroundTurnStarted = true;
@@ -45740,6 +45866,8 @@ export function createAgentChatService(args: {
         // That is the turn's verdict, as it was before the usage waits that
         // now follow the answer.
         isInterrupted: () => runtime.interrupted,
+        // Every media file as a path, for an agent that refused the media.
+        pathOnlyBlocks: () => buildAcpPromptBlocks({ ...promptBlockArgs, inlineMedia: undefined }),
       });
       args.onBackendDispatched?.();
       // Live usage, context, compaction and subagent events the dialect folded
@@ -48924,20 +49052,19 @@ export function createAgentChatService(args: {
       // attachment's `[Image #k]` / `[File #k: name]` label, so it matches the
       // token the user's prompt text uses.
       const attachmentLabels = labelAttachments(resolvedAttachments);
+      // OpenCode reads every file it is handed, so a reference-only
+      // attachment, and media the model cannot take, is left to the path hint.
+      const openCodeFiles = openCodeFilesFor(managed, resolvedAttachments);
       const attachmentHint = formatAttachedContextHint(
         resolvedAttachments.map((attachment, index) => ({
           type: attachment.type,
           path: attachmentAgentPath(attachment),
           label: attachmentLabels[index]?.token,
         })),
-      );
+      ) + (openCodeFiles.hints.length ? `\n${openCodeFiles.hints.join("\n")}` : "");
       consumedTurnContext = consumePendingTurnContextPrefix(managed, providerSlashCommand);
       const pendingContext = consumedTurnContext?.composed;
-      // OpenCode reads every file it is handed, so a reference-only attachment
-      // is left to the path hint above instead.
-      const files = openCodePromptFiles(resolvedAttachments
-        .filter((attachment) => !attachmentIsReferenceOnly(attachment))
-        .map((attachment) => attachment._resolvedPath));
+      const files = openCodeFiles.files;
       // Parsed from what the user sent, not from `promptText`: an ADE skill
       // of the same name has already been expanded into `promptText`, and
       // OpenCode's own command must still win over it. The cached list is
@@ -62836,6 +62963,31 @@ export function createAgentChatService(args: {
     return managed;
   };
 
+  const planAutoWorkGroupForParent = (
+    parentId: string,
+    opts: { allowCreateForCrossLane: boolean; childLaneId: string | null },
+  ): { group: import("../../../shared/workGroups").SessionWorkGroup; createdForParent: boolean } | null => {
+    const parentSession = managedSessions.get(parentId)?.session ?? readPersistedState(parentId);
+    if (parentSession?.identityKey || parentSession?.surface === "automation") {
+      return null;
+    }
+    const parentRow = sessionService.get(parentId);
+    if (!parentRow) return null;
+    if (parentRow.workGroup) return { group: parentRow.workGroup, createdForParent: false };
+    if (!opts.allowCreateForCrossLane) return null;
+    const isCrossLaneOrRemote = opts.childLaneId === null
+      ? true
+      : Boolean(parentRow.laneId && parentRow.laneId !== opts.childLaneId);
+    if (!isCrossLaneOrRemote || sessionService.isManuallyUngrouped?.(parentRow.id)) return null;
+    const groupName = (parentRow.title || parentRow.laneName || "Workstream").trim().slice(0, 80);
+    const autoGroup = normalizeSessionWorkGroup({
+      id: createSessionWorkGroupId(groupName),
+      name: groupName,
+      icon: "layers",
+    });
+    return autoGroup ? { group: autoGroup, createdForParent: true } : null;
+  };
+
   const createSessionInternal = async ({
     laneId,
     provider,
@@ -63580,32 +63732,15 @@ export function createAgentChatService(args: {
         const lineageParentId =
           requestedOrchestrationParentSessionId?.trim() || requestedLaunchedBySessionId?.trim() || "";
         if (lineageParentId) {
-          const parentManaged = managedSessions.get(lineageParentId);
-          const parentIsIdentityOrAutomation = Boolean(
-            parentManaged?.session.identityKey
-            || parentManaged?.session.surface === "automation",
-          );
-          const parentRow = !parentIsIdentityOrAutomation ? sessionService.get(lineageParentId) : null;
-          if (parentRow) {
-            if (parentRow.workGroup) {
-              sessionService.setWorkGroup(sessionId, parentRow.workGroup);
-            } else if (
-              parentRow.laneId
-              && parentRow.laneId !== laneId
-              && !sessionService.isManuallyUngrouped?.(parentRow.id)
-            ) {
-              // Auto-group cross-lane agent spawns under a shared workstream named after the parent.
-              const groupName = (parentRow.title || parentRow.laneName || "Workstream").trim().slice(0, 80);
-              const autoGroup = normalizeSessionWorkGroup({
-                id: createSessionWorkGroupId(groupName),
-                name: groupName,
-                icon: "layers",
-              });
-              if (autoGroup) {
-                sessionService.setWorkGroup(parentRow.id, autoGroup);
-                sessionService.setWorkGroup(sessionId, autoGroup);
-              }
+          const planned = planAutoWorkGroupForParent(lineageParentId, {
+            allowCreateForCrossLane: true,
+            childLaneId: laneId,
+          });
+          if (planned) {
+            if (planned.createdForParent) {
+              sessionService.setWorkGroup(lineageParentId, planned.group);
             }
+            sessionService.setWorkGroup(sessionId, planned.group);
           }
         }
       }
@@ -64256,7 +64391,7 @@ export function createAgentChatService(args: {
         ? managed.runtime
         : await startPiRuntime(managed)),
     },
-    kimi: { ensureRuntime: (managed) => ensureAcpSessionRuntime(managed) },
+    acp: { ensureRuntime: (managed) => ensureAcpSessionRuntime(managed) },
   });
 
   /** A handoff's own words for a provider fork the table refused. */
@@ -64697,7 +64832,10 @@ export function createAgentChatService(args: {
         prewarmClaudeQuery(createdManaged);
       }
       // A Claude fork keeps the whole history, documents included.
-      if (createdManaged.session.provider === "claude" && managed.claudeRetainedMedia) {
+      // Claude and Droid forks carry the parent's PDFs in their history, so
+      // they carry its retained-media budget too.
+      const forkKeepsRetainedMedia = createdManaged.session.provider === "claude" || createdManaged.session.provider === "droid";
+      if (forkKeepsRetainedMedia && managed.claudeRetainedMedia) {
         createdManaged.claudeRetainedMedia = { ...managed.claudeRetainedMedia };
       }
       await pointAtProviderFork?.(createdManaged);
@@ -70241,7 +70379,7 @@ export function createAgentChatService(args: {
         (fromSessionId) => externalChatContext(fromSessionId)?.machineName,
         { readHint: managed.session.agentLaunched !== true },
       );
-    const agentText = relayNote ? `${relayNote}\n\n${withoutAgentRelaySenderNote(trimmed)}` : trimmed;
+    const agentText = relayNote ? `${relayNote}\n\n${withoutMessageSourceNote(trimmed)}` : trimmed;
 
     if (hasLivePendingInput(managed) && !metadata?.scheduledWake && !allowPendingInput) {
       throw new Error(PENDING_INPUT_SEND_BLOCKED_MESSAGE);
@@ -71950,6 +72088,8 @@ export function createAgentChatService(args: {
     promptText: string,
     resolvedAttachments: ResolvedAgentChatFileRef[],
     labels: ReadonlyMap<ResolvedAgentChatFileRef, AttachmentLabel> = labelAttachmentsByRef(resolvedAttachments),
+    /** The text for a media file the worker routed itself: sent beside the prompt, or why not. */
+    mediaText?: ReadonlyMap<ResolvedAgentChatFileRef, string>,
   ): Promise<Array<{ type: "text"; text: string }>> => {
     const blocks: Array<{ type: "text"; text: string }> = [{ type: "text", text: promptText }];
     for (const attachment of resolvedAttachments) {
@@ -71961,6 +72101,26 @@ export function createAgentChatService(args: {
         blocks.push({ type: "text", text: `${labelPrefix}${attachmentPathHint(attachment)}` });
         continue;
       }
+      // Audio, video and PDF never go into the prompt text. A worker that
+      // routes a kind itself (`mediaText`: sent beside the prompt, or why
+      // not) names it; every other one gets the path with the reason.
+      const agentPath = attachmentAgentPath(attachment);
+      const media = attachmentMedia(attachment, agentPath);
+      if (media) {
+        const text = mediaText?.get(attachment) ?? mediaNotSupportedHint(agentPath, media);
+        blocks.push({ type: "text", text: `${labelPrefix}${text}` });
+        continue;
+      }
+      const unavailable = (error?: unknown) => {
+        logger.warn("agent_chat.worker_attachment_unreadable", {
+          path: attachment.path,
+          ...(error ? { error: getErrorMessage(error) } : {}),
+        });
+        blocks.push({ type: "text", text: `${labelPrefix}${attachmentUnavailableText(attachment.path)}` });
+      };
+      const tooLargeHint = (byteLength: number) => (
+        `${labelPrefix}${attachmentTooLargeToInlineText(agentPath, byteLength, MAX_INLINE_BYTES)}`
+      );
       try {
         let buf: Buffer;
         const dirtyBuf = await readDirtyResolvedAttachmentBytes(attachment);
@@ -71968,40 +72128,29 @@ export function createAgentChatService(args: {
           buf = dirtyBuf;
         } else {
           const fileSize = resolvedAttachmentDiskSize(attachment);
-          if (fileSize == null) continue;
+          if (fileSize == null) {
+            unavailable();
+            continue;
+          }
           if (fileSize > MAX_INLINE_BYTES) {
-            blocks.push({
-              type: "text",
-              text: `${labelPrefix}[File: ${attachment.path} omitted: size ${fileSize} bytes]`,
-            });
+            blocks.push({ type: "text", text: tooLargeHint(fileSize) });
             continue;
           }
           buf = readFileWithinRootSecure(attachment._rootPath, attachment._resolvedPath);
         }
 
-        if (buf.length <= MAX_INLINE_BYTES) {
-          // Non-image file attachment -- include content as text if not binary
-          if (hasNullByte(buf)) {
-            blocks.push({
-              type: "text",
-              text: `${labelPrefix}[File: ${attachment.path} omitted: binary or unsupported type]`,
-            });
-          } else {
-            const text = buf.toString("utf-8");
-            blocks.push({
-              type: "text",
-              text: `${labelPrefix}[File: ${attachment.path}]\n${text}`,
-            });
-          }
+        if (buf.length > MAX_INLINE_BYTES) {
+          blocks.push({ type: "text", text: tooLargeHint(buf.length) });
+        } else if (hasNullByte(buf)) {
+          blocks.push({ type: "text", text: `${labelPrefix}${binaryFileHint(attachmentPathHint(attachment))}` });
         } else {
-          // File is too large to inline -- push a placeholder with a truncated preview.
           blocks.push({
             type: "text",
-            text: `${labelPrefix}[File: ${attachment.path} omitted: size ${buf.length} bytes]`,
+            text: `${labelPrefix}[File: ${attachment.path}]\n${buf.toString("utf-8")}`,
           });
         }
-      } catch {
-        // skip unreadable attachment
+      } catch (error) {
+        unavailable(error);
       }
     }
     return blocks;
@@ -72010,6 +72159,7 @@ export function createAgentChatService(args: {
   const promptTextWithoutInlineImages = async (
     promptText: string,
     resolvedAttachments: ResolvedAgentChatFileRef[],
+    mediaText?: ReadonlyMap<ResolvedAgentChatFileRef, string>,
   ): Promise<string> => {
     const promptBlocks = await buildAgentPromptTextBlocks(
       promptText,
@@ -72019,6 +72169,7 @@ export function createAgentChatService(args: {
         && (attachment.type !== "image" || attachmentIsReferenceOnly(attachment))
       )),
       labelAttachmentsByRef(resolvedAttachments),
+      mediaText,
     );
     return promptBlocks.map((block) => block.text).join("\n\n");
   };
@@ -72084,8 +72235,9 @@ export function createAgentChatService(args: {
   const buildPathOnlyWorkerPrompt = async (
     promptText: string,
     resolvedAttachments: ResolvedAgentChatFileRef[],
+    mediaText?: ReadonlyMap<ResolvedAgentChatFileRef, string>,
   ): Promise<{ promptText: string; images: Array<{ path: string; mimeType: string; rootPath: string }> }> => {
-    const text = await promptTextWithoutInlineImages(promptText, resolvedAttachments);
+    const text = await promptTextWithoutInlineImages(promptText, resolvedAttachments, mediaText);
     const labels = labelAttachments(resolvedAttachments);
     // Path images travel beside the prompt, URL images as text. The legend
     // names the path images in the order they are sent; each URL hint carries
@@ -72108,7 +72260,41 @@ export function createAgentChatService(args: {
     };
   };
   const buildPiWorkerPrompt = buildPathOnlyWorkerPrompt;
-  const buildDroidWorkerPrompt = buildPathOnlyWorkerPrompt;
+
+  /**
+   * Droid's SDK takes base64 PDFs as `files` documents, which Factory sends to
+   * a Claude model as Anthropic `document` blocks. Each PDF must fit the chat's
+   * retained-media budget (`droidPdfDocuments`), which it spends; the caller
+   * keeps that spend once the prompt is sent. The worker reads the PDFs by
+   * path, like images. Every other PDF stays a path hint.
+   */
+  const buildDroidWorkerPrompt = async (
+    managed: ManagedChatSession,
+    promptText: string,
+    resolvedAttachments: ResolvedAgentChatFileRef[],
+    modelId: string | null | undefined,
+  ): Promise<{
+    promptText: string;
+    images: Array<{ path: string; mimeType: string; rootPath: string }>;
+    documents: DroidSdkPdfDocument[];
+    retainedSpend: ReturnType<typeof startClaudeRetainedMediaSpend>;
+  }> => {
+    const retainedSpend = startClaudeRetainedMediaSpend(managed);
+    const { documents, mediaText } = droidPdfDocuments({
+      attachments: resolvedAttachments,
+      modelId,
+      budget: retainedSpend.budget,
+      spent: retainedSpend.spent,
+      byteSize: resolvedAttachmentDiskSize,
+      onSkip: (attachment, skip) => logger.info("agent_chat.droid_pdf_sent_as_path", {
+        path: attachment.path,
+        reason: skip.reason,
+        ...skip.detail,
+      }),
+    });
+    const built = await buildPathOnlyWorkerPrompt(promptText, resolvedAttachments, mediaText);
+    return { ...built, documents, retainedSpend };
+  };
 
   const mapChatDecisionToDroidPermission = (
     decision: AgentChatApprovalDecision | undefined,
@@ -72352,6 +72538,8 @@ export function createAgentChatService(args: {
       });
       for (const ev of events) {
         if (ev.type === "error") noteDroidChatSignIn(managed, { failureText: ev.message });
+        // Droid compacted on its own: the summary replaced the PDFs it held.
+        if (ev.type === "context_compact" && ev.state === "completed") forgetClaudeRetainedMedia(managed);
         mirrorDroidLoopToolEvent(managed, runtime, ev);
         emitChatEvent(managed, ev);
       }
@@ -73424,16 +73612,10 @@ export function createAgentChatService(args: {
     const turnId = runtime.activeTurnId ?? undefined;
     emitSteerUserRow(managed, row, "accepted", turnId);
     persistChatState(managed);
-    const imagePrompt = runtime.dialect.imagePrompts.declared ? runtime.dialect.imagePrompts.behavior : null;
+    // A steer refused for its media (-32602) goes back on DAEX's queue, and
+    // the next turn's send has the path-only fallback.
     const blocks = midTurn?.style === "prompt" || midTurn?.style === "drain"
-      ? await buildAcpPromptBlocks({
-        promptText: prepared.promptText,
-        attachments: prepared.resolvedAttachments,
-        agentSupportsImages: runtime.session.connection.initializeResult?.agentCapabilities?.promptCapabilities?.image === true,
-        imagePrompt,
-        readAttachmentBytes: readResolvedAttachmentBytes,
-        agentReadsBinaryFiles: runtime.dialect.readsBinaryAttachments === true,
-      })
+      ? await buildAcpPromptBlocks(acpPromptBlockArgsFor(runtime, prepared.promptText, prepared.resolvedAttachments))
       : [];
     // A clearing Stop, user cancel, runtime teardown, or turn end may have
     // landed while reading attachments. Refuse before sending so a cancelled
@@ -77248,6 +77430,14 @@ export function createAgentChatService(args: {
     const notes: string[] = [];
     for (const attachment of resolved) {
       if (attachment.type !== "image") {
+        // Copilot's models take no audio or video, so those go as a path the
+        // agent can open. A PDF and any other file go as Copilot's own file
+        // attachment, which its runtime reads for a model that takes it.
+        const media = attachmentMedia(attachment, attachment._resolvedPath);
+        if (media && media.kind !== "pdf") {
+          notes.push(mediaNotSupportedHint(attachment._resolvedPath, media));
+          continue;
+        }
         attachments.push({ type: "file", path: attachment._resolvedPath });
         continue;
       }
@@ -78020,16 +78210,20 @@ export function createAgentChatService(args: {
       const sdkInput = droidLaneGuidance
         ? [droidLaneGuidance, "", "## User Request", composed].join("\n")
         : composed;
-      const { promptText: sdkPromptText, images } = await buildDroidWorkerPrompt(
+      const { promptText: sdkPromptText, images, documents, retainedSpend } = await buildDroidWorkerPrompt(
+        managed,
         sdkInput,
         args.resolvedAttachments,
+        runtime.modelId,
       );
       const result = await runtime.sdk.sendPrompt({
         promptText: sdkPromptText,
         ...(images.length ? { images } : {}),
+        ...(documents.length ? { documents } : {}),
         settings: buildDroidSdkSessionSettings(managed, runtime.modelId),
         turnId,
       });
+      keepClaudeRetainedMedia(managed, retainedSpend);
       if (runtime.pendingDispatchAck?.turnId === turnId) {
         const pendingDispatchAck = runtime.pendingDispatchAck;
         runtime.pendingDispatchAck = undefined;
@@ -78207,6 +78401,8 @@ export function createAgentChatService(args: {
         ...(customInstructions?.trim() ? { customInstructions: customInstructions.trim() } : {}),
       });
       adoptDroidReplacementSession(managed, runtime, replaced?.newSessionId ?? "");
+      // The summary replaced the history, and the PDFs in it.
+      forgetClaudeRetainedMedia(managed);
       hooks.onBackendDispatched?.();
       emitChatEvent(managed, {
         type: "context_compact", trigger: "manual", state: "completed", provider: "droid", detection: "provider", compactionId,
@@ -80678,9 +80874,7 @@ export function createAgentChatService(args: {
         emitSteerUserRow(managed, row, delivery === "steer" ? "accepted" : "queued", turnId);
         persistChatState(managed);
         try {
-          const files = openCodePromptFiles(preparedSteer.resolvedAttachments
-            .filter((attachment) => !attachmentIsReferenceOnly(attachment))
-            .map((attachment) => attachment._resolvedPath));
+          const { files, hints: mediaHints } = openCodeFilesFor(managed, preparedSteer.resolvedAttachments);
           // The `{uri}` file part has no slot for a per-file label, so every
           // attachment is named here with its `[Image #k]` / `[File #k: name]`
           // label — the v1 send names them all too — and a label in the steer
@@ -80700,6 +80894,7 @@ export function createAgentChatService(args: {
             buildChatContextAttachmentPrompt(preparedSteer.contextAttachments) || null,
             preparedSteer.providerSlashCommand ? preparedSteer.promptText : preparedSteer.submittedText,
             attachmentHints.length ? attachmentHints.join("\n") : null,
+            mediaHints.length ? mediaHints.join("\n") : null,
           ]
             .filter((section): section is string => Boolean(section))
             .join("\n\n");
@@ -88106,6 +88301,7 @@ export function createAgentChatService(args: {
     ...(schedule.check ? { check: schedule.check } : {}),
     ...(schedule.lastCheckedAt != null ? { lastCheckedAt: new Date(schedule.lastCheckedAt).toISOString() } : {}),
     ...(schedule.checkFailing ? { checkFailing: true } : {}),
+    ...(schedule.quietChecks ? { quietChecks: schedule.quietChecks } : {}),
   });
 
   /**
@@ -89991,6 +90187,31 @@ export function createAgentChatService(args: {
   };
 
   /**
+   * Tidy a scout's memory now: the person's Tidy now (Settings › Memory) or
+   * the scout's own `tidyMemory` when the person asked in chat. Deterministic
+   * unless `consolidate`, which adds one bounded small-model merge pass.
+   */
+  const tidyCtoMemory = async (
+    input: CtoTidyMemoryArgs & { trigger?: CtoTidyTrigger },
+    scope?: { botId?: string | null } | null,
+  ): Promise<CtoTidyMemoryResult> => {
+    const memory = scoutServicesFor(scope?.botId).memory;
+    if (!memory) return { tidied: false, note: `This ${BRAND.BOT_NOUN}'s memory is not available here.` };
+    const sessionId = (await listBotSessions(scope?.botId))[0]?.sessionId ?? null;
+    let managed: ManagedChatSession | null = null;
+    try {
+      managed = sessionId ? ensureManagedSession(sessionId) : null;
+    } catch (error) {
+      logger.warn("agent_chat.cto_tidy_session_failed", { sessionId, error: getErrorMessage(error) });
+    }
+    // The Undo lives on a row in the chat: no chat to draw it in, no tidy.
+    if (!managed) {
+      return { tidied: false, note: `Start a chat with this ${BRAND.BOT_NOUN} first: a tidy's Undo lives on a row in its chat.` };
+    }
+    return await tidyCtoMemoryFor(managed, { trigger: input.trigger ?? "person", consolidate: input.consolidate === true }, memory);
+  };
+
+  /**
    * The person's Undo on one change of a CTO "Learned" row. The row is drawn
    * again with the same `learnId` and that change marked undone, so every
    * client updates it in place.
@@ -90528,6 +90749,16 @@ export function createAgentChatService(args: {
     // Warm the registry so the first tool call of the turn reads a project note.
     if (readBotRegistry) botRegistryNow();
     return {
+      // The merge pass is a model call: only on a turn the person typed, so a
+      // webhook, a routine or a wake can't spend one on its own.
+      tidyMemory: async ({ consolidate }) => {
+        const managed = managedSessions.get(id) ?? null;
+        const personAsked = managed?.turnPersonTyped === true;
+        const result = await tidyCtoMemoryFor(managed, { trigger: "agent", consolidate: consolidate && personAsked }, scoutServicesFor(selfBotId()).memory);
+        if (!consolidate || personAsked) return result;
+        const held = "The merge pass runs only when the person asks for it in this turn.";
+        return { ...result, note: result.note ? `${result.note} ${held}` : held };
+      },
       // A machine-hosted scout runs in the bots scope, which serves no project.
       ...(ownSet?.host.kind === "machine" ? { hasRuntimeProject: false } : {}),
       runtimeProjectOrigin: () => (projectSet?.host.kind === "project" ? projectSet.host.origin : null),
@@ -94287,7 +94518,6 @@ export function createAgentChatService(args: {
     eventHistoryBySession.delete(trimmedSessionId);
     transcriptHistoryCacheBySession.delete(trimmedSessionId);
     resolvedTranscriptPathBySession.delete(trimmedSessionId);
-    antigravityWorkspaceMcpNoticeBySession.delete(trimmedSessionId);
     freeModelHelperDecisionsLogged.delete(trimmedSessionId);
     codexAutoReviewApprovals.delete(trimmedSessionId);
     lastTurnStartedAtBySession.delete(trimmedSessionId);
@@ -98447,11 +98677,18 @@ export function createAgentChatService(args: {
           if (subagent.agentId) ownIds.add(subagent.agentId);
         }
       }
+      const parentAcpSessionId = managed?.runtime?.kind === "acp"
+        ? managed.runtime.session.sessionId
+        : readPersistedState(normalizedSessionId)?.acpSessionId ?? null;
       for (const id of new Set(requestedIds.filter((value) => ownIds.has(value)))) {
         if (signal?.aborted) break;
         let transcript: AgentChatSubagentTranscriptMessage[];
         try {
-          transcript = await storedAcpTranscript({ subagentId: id, ...(signal ? { signal } : {}) });
+          transcript = await storedAcpTranscript({
+            subagentId: id,
+            ...(parentAcpSessionId ? { parentSessionId: parentAcpSessionId } : {}),
+            ...(signal ? { signal } : {}),
+          });
         } catch (error) {
           logger.warn("agent_chat.acp_subagent_transcript_failed", {
             sessionId: normalizedSessionId,
@@ -103559,6 +103796,7 @@ ${schedule.prompt}`
     getCtoNeeds,
     setCtoNeed,
     undoCtoLearned,
+    tidyCtoMemory,
     setCtoAccountCopyHooks,
     startFreshCtoThread,
     isCtoThreadBusy,
@@ -103903,6 +104141,16 @@ ${schedule.prompt}`
         return null;
       }
     },
+    /**
+     * Workstream Group to propagate when this chat spawns a child on another
+     * machine (`machines.call`). Returns `{ group, createdForParent }` so the
+     * caller can persist a newly minted group on the parent only once the
+     * remote spawn succeeds.
+     */
+    planWorkGroupForRemoteChild: (
+      sessionId: string,
+    ): { group: import("../../../shared/workGroups").SessionWorkGroup; createdForParent: boolean } | null =>
+      planAutoWorkGroupForParent(sessionId, { allowCreateForCrossLane: true, childLaneId: null }),
     getSessionCapabilities,
     reserveAgentSpawn,
     releaseAllDraftWarmups,

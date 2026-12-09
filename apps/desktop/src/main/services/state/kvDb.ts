@@ -2658,7 +2658,11 @@ function packedCrsqlPrimaryKey(value: SyncScalar): SyncScalar | null {
 }
 
 /**
- * Keep a change for a column this build lacks, for `replayDeferredColumnChanges`.
+ * Keep a change for a table or column this build lacks, for
+ * `replayDeferredColumnChanges`. Stored in `sync_deferred_column_changes`
+ * (which is already local-only excluded across all existing builds, so an
+ * older build never converts it into a CRR or syncs it back).
+ *
  * One row per cell per peer: a later write from the same peer replaces the
  * kept one (cr-sqlite's order, causal length then column version), so the
  * table cannot grow with every write while this device waits for an update.
@@ -2729,31 +2733,67 @@ function applyCrsqlChange(db: DatabaseSyncType, rawChange: CrsqlChangeRow): numb
 }
 
 /**
- * Apply the changes kept by `deferColumnChange` whose column now exists (this
- * build added it). Same insert as a live batch, so cr-sqlite's clocks decide:
- * a value written here since then wins over the older deferred one. A change
- * for a column still missing stays kept. Each row runs in its own savepoint: a
- * row that cannot be read or applied is dropped (logged), so one bad row never
- * blocks the rest. Never throws.
+ * Apply the changes kept by `deferColumnChange` whose table and column now
+ * exist (this build added them). Same insert as a live batch, so cr-sqlite's
+ * clocks decide: a value written here since then wins over the older deferred
+ * one. Row sentinels (`cid = "-1"`) replay as soon as the table exists as a
+ * CRR. Changes for a retired or local-only table are discarded, and changes
+ * for a table or column still missing stay kept. Each row runs in its own
+ * savepoint: a row that cannot be read or applied is dropped (logged), so one
+ * bad row never blocks the rest. Never throws.
  */
 function replayDeferredColumnChanges(db: DatabaseSyncType, logger: Logger): void {
   if (!rawHasTable(db, SYNC_DEFERRED_COLUMN_CHANGES_TABLE)) return;
   const rows = allRows<{ changeKey: string; tableName: string; cid: string; changeJson: string }>(
     db,
     `select change_key as changeKey, table_name as tableName, cid, change_json as changeJson
-     from ${SYNC_DEFERRED_COLUMN_CHANGES_TABLE}`,
+     from ${SYNC_DEFERRED_COLUMN_CHANGES_TABLE}
+     order by cl asc, case when cid = '-1' then 0 else 1 end, col_version asc`,
   );
   if (!rows.length) return;
+  const discardable: string[] = [];
+  const candidates: typeof rows = [];
+  for (const row of rows) {
+    if (isRetiredIncomingSyncTable(row.tableName) || LOCAL_ONLY_CRR_EXCLUDED_TABLES.has(row.tableName)) {
+      discardable.push(row.changeKey);
+    } else {
+      candidates.push(row);
+    }
+  }
+  if (discardable.length) {
+    try {
+      for (const changeKey of discardable) {
+        runStatement(db, `delete from ${SYNC_DEFERRED_COLUMN_CHANGES_TABLE} where change_key = ?`, [changeKey]);
+      }
+    } catch (error) {
+      logger.warn("sync.deferred_columns_replay_failed", { replayed: 0, err: String(error) });
+      return;
+    }
+  }
   const hasColumn = createTableColumnLookup(db);
-  const ready = rows.filter((row) => rawHasTable(db, row.tableName) && hasColumn(row.tableName, row.cid));
+  const crrReadyCache = new Map<string, boolean>();
+  const isCrrTableReady = (tableName: string): boolean => {
+    let ready = crrReadyCache.get(tableName);
+    if (ready === undefined) {
+      ready = rawHasTable(db, tableName) && rawHasTable(db, `${tableName}__crsql_clock`);
+      crrReadyCache.set(tableName, ready);
+    }
+    return ready;
+  };
+  const ready = candidates.filter(
+    (row) => isCrrTableReady(row.tableName) && (row.cid === "-1" || hasColumn(row.tableName, row.cid)),
+  );
   if (!ready.length) return;
   let replayed = 0;
   let dropped = 0;
   try {
     for (const row of ready) {
       runStatement(db, "savepoint ade_replay_deferred_column");
+      let parsed: CrsqlChangeRow | null = null;
+      let failedTombstone = false;
       try {
-        applyCrsqlChange(db, JSON.parse(row.changeJson) as CrsqlChangeRow);
+        parsed = JSON.parse(row.changeJson) as CrsqlChangeRow;
+        applyCrsqlChange(db, parsed);
         replayed += 1;
       } catch (error) {
         // A busy or read-only database is not this row's fault: stop, and
@@ -2761,9 +2801,43 @@ function replayDeferredColumnChanges(db: DatabaseSyncType, logger: Logger): void
         if (isTransientSqliteError(error)) throw error;
         runStatement(db, "rollback to ade_replay_deferred_column");
         dropped += 1;
+        failedTombstone = row.cid === "-1" && parsed != null && parsed.cl % 2 === 0;
         logger.warn("sync.deferred_column_replay_dropped", { table: row.tableName, column: row.cid, err: String(error) });
       }
       runStatement(db, `delete from ${SYNC_DEFERRED_COLUMN_CHANGES_TABLE} where change_key = ?`, [row.changeKey]);
+      // If a deferred tombstone delete (`cid = "-1"` with even `cl`) failed to
+      // apply and was dropped, also purge older deferred column changes for the
+      // same `(table, pk)` (`cl <= tombstone.cl`) so a future upgrade cannot
+      // resurrect a row the peer deleted.
+      if (failedTombstone && parsed) {
+        const pkJson = JSON.stringify(parsed.pk);
+        const siblingRows = allRows<{ changeKey: string; cl: number; changeJson: string }>(
+          db,
+          `select change_key as changeKey, cl, change_json as changeJson
+           from ${SYNC_DEFERRED_COLUMN_CHANGES_TABLE}
+           where table_name = ? and cl <= ?`,
+          [row.tableName, parsed.cl],
+        );
+        for (const sibling of siblingRows) {
+          try {
+            const siblingParsed = JSON.parse(sibling.changeJson) as CrsqlChangeRow;
+            if (JSON.stringify(siblingParsed.pk) === pkJson) {
+              runStatement(
+                db,
+                `delete from ${SYNC_DEFERRED_COLUMN_CHANGES_TABLE} where change_key = ?`,
+                [sibling.changeKey],
+              );
+            }
+          } catch (siblingError) {
+            // Corrupt sibling JSON will be dropped on its own replay turn; log
+            // loudly once rather than swallowing silently.
+            logger.warn("sync.deferred_tombstone_sibling_parse_failed", {
+              table: row.tableName,
+              err: String(siblingError),
+            });
+          }
+        }
+      }
       runStatement(db, "release ade_replay_deferred_column");
     }
   } catch (error) {
@@ -4814,6 +4888,10 @@ function migrate(baseDb: MigrationDb, rawDb: DatabaseSyncType) {
     )
   `);
   db.run("create index if not exists idx_automation_webhook_hooks_project on automation_webhook_hooks(project_id, created_at)");
+  // Lifetime counts: runs started, and deliveries skipped before any agent (0 tokens).
+  safeAddColumn(db, "alter table automation_webhook_hooks add column ran_count integer not null default 0");
+  safeAddColumn(db, "alter table automation_webhook_hooks add column quiet_count integer not null default 0");
+  safeAddColumn(db, "alter table automation_webhook_hooks add column last_ran_at text");
 
   // The last 50 requests per webhook URL, with headers and body, so the user
   // can see what arrived and why it ran or not. Local-only: bodies can hold
@@ -5965,7 +6043,8 @@ async function openKvDbOnce(
 
   // Registered by the session layer once the settle chokepoint exists.
   let remoteSettleTupleHandler: ((changes: RemoteSettleTupleChange[]) => void) | null = null;
-  /** Columns a newer peer sent that this build lacks; each is logged once per process. */
+  /** Tables/columns a newer peer sent that this build lacks; each is logged once per process. */
+  const deferredUnknownSyncTables = new Set<string>();
   const deferredUnknownSyncColumns = new Set<string>();
   // The export helper: a second connection, with cr-sqlite loaded, in a worker
   // thread. Started on first use (after this open has settled the site id, which
@@ -6071,27 +6150,56 @@ async function openKvDbOnce(
       // settle notice and abort.
       const candidateSettleTuple: RemoteSettleTupleChange[] = [];
       const settleTupleBefore = new Map<string, string | null>();
-      // One `pragma table_info` per table per batch, not per change.
+      const isDeferrableSyncTableName = (tableName: unknown): boolean =>
+        typeof tableName === "string"
+        && /^[A-Za-z_][A-Za-z0-9_]*$/.test(tableName)
+        && !tableName.startsWith("sqlite_")
+        && !tableName.startsWith("crsql_")
+        && !tableName.includes("__crsql_");
+      // One table existence check and `pragma table_info` per table per batch, not per change.
+      const tableExistsCache = new Map<string, boolean>();
+      const hasIncomingTable = (tableName: string): boolean => {
+        let present = tableExistsCache.get(tableName);
+        if (present === undefined) {
+          present = rawHasTable(db, tableName);
+          tableExistsCache.set(tableName, present);
+        }
+        return present;
+      };
       const hasIncomingColumn = createTableColumnLookup(db);
       runStatement(db, "BEGIN IMMEDIATE");
       try {
         for (const rawChange of changes) {
-          if (!rawHasTable(db, rawChange.table)) {
-            if (isRetiredIncomingSyncTable(rawChange.table)) continue;
-            throw new Error(`unknown_sync_table:${rawChange.table}`);
-          }
-          // A local-only table still exists as a plain table here, so the check
-          // above passes — but cr-sqlite has no schema record for it and
-          // `insert into crsql_changes` throws "could not find the schema
-          // information". That rolls back the whole BEGIN IMMEDIATE, and a
-          // batch is ordered by db_version, so one usage row would take a
-          // peer's chats, lanes, and commits down with it. The peer then
-          // re-exports the same poisoned range forever, because its outbound
-          // cursor only advances on an ok ack.
-          //
-          // Reachable whenever a table is moved local-only while a paired peer
-          // is still on a build that replicates it — i.e. during every rollout.
+          // A local-only table still exists as a plain table here (or may not
+          // exist yet on an older build), so cr-sqlite has no schema record for
+          // it and `insert into crsql_changes` would throw and roll back the
+          // whole batch. Skip it up front for both known and unknown tables.
           if (LOCAL_ONLY_CRR_EXCLUDED_TABLES.has(rawChange.table)) continue;
+          if (!hasIncomingTable(rawChange.table)) {
+            if (isRetiredIncomingSyncTable(rawChange.table)) continue;
+            if (!isDeferrableSyncTableName(rawChange.table)) {
+              const invalidKey = `invalid:${typeof rawChange.table === "string" ? rawChange.table.slice(0, 64) : typeof rawChange.table}`;
+              if (!deferredUnknownSyncTables.has(invalidKey) && deferredUnknownSyncTables.size < 64) {
+                deferredUnknownSyncTables.add(invalidKey);
+                logger.warn("sync.invalid_unknown_table_skipped", {
+                  table: typeof rawChange.table === "string" ? rawChange.table.slice(0, 64) : typeof rawChange.table,
+                });
+              }
+              continue;
+            }
+            // A table this build does not have yet (a newer peer added it, or
+            // this machine rolled back) is kept aside instead of throwing
+            // `unknown_sync_table` and halting all sync with that peer. Once a
+            // build that creates the table opens this DB,
+            // `replayDeferredColumnChanges` replays every deferred row and
+            // sentinel (`cid = "-1"`).
+            deferColumnChange(db, rawChange);
+            if (!deferredUnknownSyncTables.has(rawChange.table)) {
+              deferredUnknownSyncTables.add(rawChange.table);
+              logger.warn("sync.unknown_table_deferred", { table: rawChange.table });
+            }
+            continue;
+          }
           // A column this build does not have (a newer peer added it) is
           // kept aside, not applied. cr-sqlite rejects the insert with "SQL
           // logic error", which rolls back the whole batch; the peer's outbound

@@ -213,7 +213,20 @@ export function createComputerProvider(env: CloudEnv, fetcher: typeof fetch = fe
       return L().instanceHealth(id);
     },
     async instanceMetrics(id) {
-      if (await macOf(id)) return { diskBytes: null, memoryBytes: null, limits: { diskBytes: CLOUD_MAC_SHAPE.driveGb * CLOUD_MAC_DRIVE_GB_BYTES, memoryBytes: CLOUD_MAC_SHAPE.memoryGb * 1e9 } };
+      if (await macOf(id)) {
+        return {
+          diskBytes: null,
+          memoryBytes: null,
+          cpuPercent: null,
+          cpuHistory: [],
+          memoryHistory: [],
+          limits: {
+            diskBytes: CLOUD_MAC_SHAPE.driveGb * CLOUD_MAC_DRIVE_GB_BYTES,
+            memoryBytes: CLOUD_MAC_SHAPE.memoryGb * 1e9,
+            cpuCores: CLOUD_MAC_SHAPE.cpu,
+          },
+        };
+      }
       return L().instanceMetrics(id);
     },
     async exec(id, command, timeoutMs) {

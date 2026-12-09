@@ -3144,7 +3144,7 @@ describe("createAgentChatService", () => {
 
       expect(readFileCalls.some(([target]) => typeof target === "number")).toBe(false);
       const payloadText = String(mockState.cursorSdkSendCalls.at(-1)?.promptText ?? "");
-      expect(payloadText).toContain(`[File: ${largePath} omitted: size ${largeContent.length} bytes]`);
+      expect(payloadText).toMatch(/\[Attachment not inlined: \S*large-context\.txt is .* over the 512 KB inline limit/);
       expect(payloadText).not.toContain("large-tail-marker");
     });
   });

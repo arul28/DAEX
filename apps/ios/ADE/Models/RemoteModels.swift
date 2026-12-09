@@ -1290,6 +1290,81 @@ struct AgentChatScheduledWorkItem: Codable, Identifiable, Equatable {
   var check: String? = nil
   var lastCheckedAt: String? = nil
   var checkFailing: Bool? = nil
+  /// Checks that saw nothing new, so no turn ran (0 tokens). Older hosts omit it.
+  var quietChecks: Int? = nil
+}
+
+/// One event trigger that rings a scout's chat: a webhook or email automation
+/// bound to it (desktop `AutomationWebhookListEntry`, from `bots.call
+/// listEventTriggers`). Read-mostly: it is made by asking in chat.
+struct BotEventTrigger: Decodable, Hashable, Identifiable {
+  var ruleId: String
+  var ruleName: String
+  var enabled: Bool
+  var hookId: String
+  var preset: String
+  var url: String?
+  /// An email trigger's address, once the relay takes mail; its URL works meanwhile.
+  var emailAddress: String?
+  var ownedHere: Bool
+  var cooldownMinutes: Int?
+  var ran: Int
+  var quiet: Int
+  var lastOutcome: String?
+  var lastReceivedAt: String?
+  var lastDetail: String?
+
+  var id: String { ruleId }
+
+  private enum CodingKeys: String, CodingKey {
+    case ruleId, ruleName, enabled, hookId, preset, url, emailAddress, ownedHere, cooldownMinutes, stats, lastDelivery
+  }
+  private enum StatsKeys: String, CodingKey { case ran, quiet }
+  private enum LastKeys: String, CodingKey { case outcome, receivedAt, detail }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    ruleId = try c.decode(String.self, forKey: .ruleId)
+    hookId = try c.decode(String.self, forKey: .hookId)
+    ruleName = ((try? c.decodeIfPresent(String.self, forKey: .ruleName)) ?? nil) ?? "Event trigger"
+    enabled = ((try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? nil) ?? true
+    preset = ((try? c.decodeIfPresent(String.self, forKey: .preset)) ?? nil) ?? "generic"
+    url = (try? c.decodeIfPresent(String.self, forKey: .url)) ?? nil
+    emailAddress = (try? c.decodeIfPresent(String.self, forKey: .emailAddress)) ?? nil
+    ownedHere = ((try? c.decodeIfPresent(Bool.self, forKey: .ownedHere)) ?? nil) ?? false
+    cooldownMinutes = (try? c.decodeIfPresent(Int.self, forKey: .cooldownMinutes)) ?? nil
+    let stats = try? c.nestedContainer(keyedBy: StatsKeys.self, forKey: .stats)
+    ran = ((try? stats?.decodeIfPresent(Int.self, forKey: .ran)) ?? nil) ?? 0
+    quiet = ((try? stats?.decodeIfPresent(Int.self, forKey: .quiet)) ?? nil) ?? 0
+    let last = try? c.nestedContainer(keyedBy: LastKeys.self, forKey: .lastDelivery)
+    lastOutcome = (try? last?.decodeIfPresent(String.self, forKey: .outcome)) ?? nil
+    lastReceivedAt = (try? last?.decodeIfPresent(String.self, forKey: .receivedAt)) ?? nil
+    lastDetail = (try? last?.decodeIfPresent(String.self, forKey: .detail)) ?? nil
+  }
+
+  /// What rings it: the email address when there is one, else the URL.
+  var address: String? { emailAddress ?? url }
+
+  /// "Stripe · Ran 3 · skipped 41, 0 tokens" (desktop `describeEventTriggerCounts`).
+  var countsLine: String {
+    let source: String
+    switch preset {
+    case "github": source = "GitHub"
+    case "stripe": source = "Stripe"
+    case "linear": source = "Linear"
+    case "sentry": source = "Sentry"
+    case "email": source = "Email"
+    default: source = "Webhook"
+    }
+    if ran == 0 && quiet == 0 { return "\(source) · Waiting for its first event" }
+    return quiet > 0 ? "\(source) · Ran \(ran) · skipped \(quiet), 0 tokens" : "\(source) · Ran \(ran)"
+  }
+}
+
+/// Decodes one list row, or nil when this build can't read it.
+struct BotEventTriggerLossy: Decodable {
+  var value: BotEventTrigger?
+  init(from decoder: Decoder) throws { value = try? BotEventTrigger(from: decoder) }
 }
 
 struct AgentChatCancelScheduledWorkResult: Codable, Equatable {
@@ -2895,6 +2970,8 @@ struct CtoMemory: Codable, Hashable {
   /// archive instead of being refused. Nil from an older host: keep the block.
   var notesOverflowArchives: Bool?
   var updatedAt: String?
+  /// How full the memory is and what a tidy would free. Nil from an older host.
+  var health: CtoMemoryHealth? = nil
 
   init(
     memory: String = "",
@@ -2959,6 +3036,7 @@ struct CtoMemory: Codable, Hashable {
     openWork = (try? c.decodeIfPresent([CtoOpenWorkItem].self, forKey: .openWork)).flatMap { $0 }
     notesOverflowArchives = (try? c.decodeIfPresent(Bool.self, forKey: .notesOverflowArchives)).flatMap { $0 }
     updatedAt = str(.updatedAt)
+    health = (try? c.decodeIfPresent(CtoMemoryHealth.self, forKey: .health)).flatMap { $0 }
   }
 
   /// The project notes, one per line, without list markers.
@@ -2971,6 +3049,61 @@ struct CtoMemory: Codable, Hashable {
       && (rules ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
       && (skills ?? []).isEmpty
       && (openWork ?? []).isEmpty
+  }
+}
+
+/// Desktop `CtoMemoryHealth`: the hot memory's size against its cap, and a
+/// dry run of the next tidy.
+struct CtoMemoryHealth: Codable, Hashable {
+  var hotBytes: Int
+  var hotLimitBytes: Int
+  var personTurnsSinceTidy: Int
+  var lastTidyAt: String?
+  var previewSavedBytes: Int
+  var previewItems: Int
+  /// Finished open-work items a tidy would clear (0 from older hosts).
+  var previewFinishedWork: Int
+
+  private enum CodingKeys: String, CodingKey { case hotBytes, hotLimitBytes, personTurnsSinceTidy, lastTidyAt, preview }
+  private enum PreviewKeys: String, CodingKey { case savedBytes, items, finishedWork }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    func int(_ key: CodingKeys) -> Int { ((try? c.decodeIfPresent(Int.self, forKey: key)) ?? nil) ?? 0 }
+    hotBytes = int(.hotBytes)
+    hotLimitBytes = int(.hotLimitBytes)
+    personTurnsSinceTidy = int(.personTurnsSinceTidy)
+    lastTidyAt = ((try? c.decodeIfPresent(String.self, forKey: .lastTidyAt)) ?? nil).flatMap { $0.isEmpty ? nil : $0 }
+    let preview = try? c.nestedContainer(keyedBy: PreviewKeys.self, forKey: .preview)
+    previewSavedBytes = ((try? preview?.decodeIfPresent(Int.self, forKey: .savedBytes)) ?? nil) ?? 0
+    previewItems = ((try? preview?.decodeIfPresent(Int.self, forKey: .items)) ?? nil) ?? 0
+    previewFinishedWork = ((try? preview?.decodeIfPresent(Int.self, forKey: .finishedWork)) ?? nil) ?? 0
+  }
+
+  func encode(to encoder: Encoder) throws {
+    var c = encoder.container(keyedBy: CodingKeys.self)
+    try c.encode(hotBytes, forKey: .hotBytes)
+    try c.encode(hotLimitBytes, forKey: .hotLimitBytes)
+    try c.encode(personTurnsSinceTidy, forKey: .personTurnsSinceTidy)
+    try c.encodeIfPresent(lastTidyAt, forKey: .lastTidyAt)
+    var preview = c.nestedContainer(keyedBy: PreviewKeys.self, forKey: .preview)
+    try preview.encode(previewSavedBytes, forKey: .savedBytes)
+    try preview.encode(previewItems, forKey: .items)
+    try preview.encode(previewFinishedWork, forKey: .finishedWork)
+  }
+}
+
+/// What `cto_memory.tidy` / `bots.call tidyMemory` answers (desktop `CtoTidyMemoryResult`).
+struct CtoTidyMemoryResult: Decodable, Hashable {
+  var tidied: Bool
+  var note: String?
+
+  private enum CodingKeys: String, CodingKey { case tidied, note }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    tidied = ((try? c.decodeIfPresent(Bool.self, forKey: .tidied)) ?? nil) ?? false
+    note = ((try? c.decodeIfPresent(String.self, forKey: .note)) ?? nil).flatMap { $0.isEmpty ? nil : $0 }
   }
 }
 
@@ -3221,6 +3354,75 @@ struct CtoLearnedChange: Hashable, Identifiable {
     )
   }
 }
+
+/// A memory tidy's summary on a `cto_learned` row (desktop `CtoTidySummary`):
+/// the row reads "Tidied memory 9.1 KB → 6.2 KB" with one Undo for all of it.
+struct CtoTidySummary: Decodable, Hashable {
+  var beforeBytes: Int
+  var afterBytes: Int
+  var merged: Int = 0
+  var archived: Int = 0
+  var clearedWork: Int = 0
+  /// Set when a cheap model merged overlapping lines.
+  var model: String? = nil
+
+  init(beforeBytes: Int, afterBytes: Int, merged: Int = 0, archived: Int = 0, clearedWork: Int = 0, model: String? = nil) {
+    self.beforeBytes = beforeBytes
+    self.afterBytes = afterBytes
+    self.merged = merged
+    self.archived = archived
+    self.clearedWork = clearedWork
+    self.model = model
+  }
+
+  private enum CodingKeys: String, CodingKey { case beforeBytes, afterBytes, merged, archived, clearedWork, model }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    func count(_ key: CodingKeys) -> Int { ((try? c.decodeIfPresent(Int.self, forKey: key)) ?? nil) ?? 0 }
+    beforeBytes = count(.beforeBytes)
+    afterBytes = count(.afterBytes)
+    merged = count(.merged)
+    archived = count(.archived)
+    clearedWork = count(.clearedWork)
+    model = ((try? c.decodeIfPresent(String.self, forKey: .model)) ?? nil).flatMap { $0.isEmpty ? nil : $0 }
+  }
+
+  init?(json: [String: Any]) {
+    func count(_ key: String) -> Int { (json[key] as? NSNumber)?.intValue ?? 0 }
+    guard json["beforeBytes"] != nil, json["afterBytes"] != nil else { return nil }
+    self.init(
+      beforeBytes: count("beforeBytes"),
+      afterBytes: count("afterBytes"),
+      merged: count("merged"),
+      archived: count("archived"),
+      clearedWork: count("clearedWork"),
+      model: (json["model"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+    )
+  }
+
+  /// "9.1 KB → 6.2 KB".
+  var sizes: String { "\(Self.size(beforeBytes)) → \(Self.size(afterBytes))" }
+
+  /// "Merged 4 duplicates, archived 3 unused notes." (desktop `describeTidy`).
+  var detail: String {
+    func plural(_ n: Int, _ one: String, _ many: String) -> String { "\(n) \(n == 1 ? one : many)" }
+    var parts: [String] = []
+    if merged > 0 { parts.append("merged \(plural(merged, "duplicate", "duplicates"))") }
+    if archived > 0 { parts.append("archived \(plural(archived, "unused note", "unused notes"))") }
+    if clearedWork > 0 { parts.append("cleared \(plural(clearedWork, "finished to-do", "finished to-dos"))") }
+    guard !parts.isEmpty else { return "" }
+    let sentence = parts.joined(separator: ", ")
+    return String(sentence.prefix(1)).uppercased() + String(sentence.dropFirst()) + "."
+  }
+
+  private static func size(_ bytes: Int) -> String {
+    bytes >= 1024 ? String(format: "%.1f KB", Double(bytes) / 1024) : "\(bytes) bytes"
+  }
+}
+
+/// Undo every change of one `cto_learned` row at once (desktop `CTO_UNDO_ALL_CHANGES`).
+let ctoUndoAllChanges = "*"
 
 /// Decodes one `cto_learned` change, or nil when this build can't read it.
 struct CtoLearnedChangeLossy: Decodable {
@@ -4770,10 +4972,14 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
   /// guest's message never reads as the owner's own. Empty when the guest has
   /// no public name; nil for the owner's own messages.
   var userMessageGuestAuthorName: String?
-  /// The scout that wrote a `user_message` (`metadata.botReply`, its answer to
-  /// this chat's ask, or `metadata.sentBy.kind == "bot"`): drawn with that
-  /// scout's face and name, never as the reader's bubble.
+  /// The scout that answered this chat's ask (`metadata.botReply`): drawn with
+  /// that scout's face and name, never as the reader's bubble.
   var userMessageBotAuthor: WorkBotAuthor?
+  /// Who sent a `user_message` the person did not write (`metadata.sentBy`,
+  /// `metadata.agentRelay`): drawn as one row naming the sender (`WorkProvenanceMessageRow`).
+  var userMessageProvenance: WorkChatProvenance?
+  /// An app sent it through DAEX MCP (`metadata.remoteMcp`): its sender note is stripped too.
+  var userMessageSentThroughMcp = false
   /// True for the hand-off ADE sends a rebuilt provider thread
   /// (`metadata.kind == "continuity_recovery"`). Never a bubble: the user did
   /// not write it. Same rule as desktop `foldContinuityRecovery`.
@@ -4890,6 +5096,8 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     var metadataScheduledWakeLine: String?
     var metadataGuestAuthorName: String?
     var metadataBotAuthor: WorkBotAuthor?
+    var metadataProvenance: WorkChatProvenance?
+    var metadataSentThroughMcp = false
     var clientSendId: String?
     var messageId: String?
     var steerId: String?
@@ -4908,11 +5116,22 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
       var skin: String?
     }
 
+    /// `metadata.botReply` (a scout's answer) or `metadata.sentBy` (who sent it).
     private struct BotSender: Decodable {
       var kind: String?
       var botId: String?
       var name: String?
       var look: BotLookFields?
+      var requestId: String?
+      var outcome: String?
+      var title: String?
+      var sessionId: String?
+      var machineKey: String?
+    }
+
+    private struct AgentRelayFields: Decodable {
+      var fromSessionId: String?
+      var fromTitle: String?
     }
 
     private struct ScheduledWake: Decodable {
@@ -5009,10 +5228,21 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
         }
         if let reply = try? metadata.decodeIfPresent(BotSender.self, forKey: MetadataKey("botReply")),
            let botId = nonEmptyTrimmed(reply.botId) {
-          metadataBotAuthor = WorkBotAuthor(botId: botId, name: reply.name, animal: reply.look?.animal, color: reply.look?.color, skin: reply.look?.skin, reply: true)
-        } else if let sender = try? metadata.decodeIfPresent(BotSender.self, forKey: MetadataKey("sentBy")),
-                  sender.kind == "bot", let botId = nonEmptyTrimmed(sender.botId) {
-          metadataBotAuthor = WorkBotAuthor(botId: botId, name: sender.name, animal: nil, color: nil, reply: false)
+          metadataBotAuthor = WorkBotAuthor(botId: botId, name: reply.name, animal: reply.look?.animal, color: reply.look?.color, skin: reply.look?.skin, requestId: reply.requestId, outcome: reply.outcome)
+        }
+        metadataSentThroughMcp = metadata.contains(MetadataKey("remoteMcp"))
+        // Same order as `WorkChatProvenance(metadata:)`: a scout's answer has none.
+        let botReplyMissingOrNull = (try? metadata.decodeNil(forKey: MetadataKey("botReply"))) != false
+        if botReplyMissingOrNull {
+          if let relay = try? metadata.decodeIfPresent(AgentRelayFields.self, forKey: MetadataKey("agentRelay")),
+             let from = nonEmptyTrimmed(relay.fromSessionId) {
+            metadataProvenance = WorkChatProvenance(relayFrom: from, relayTitle: relay.fromTitle)
+          } else if let sender = try? metadata.decodeIfPresent(BotSender.self, forKey: MetadataKey("sentBy")) {
+            metadataProvenance = WorkChatProvenance(
+              sentByKind: sender.kind, botId: sender.botId, name: sender.name,
+              title: sender.title, sessionId: sender.sessionId, machineKey: sender.machineKey
+            )
+          }
         }
       }
     }
@@ -5089,6 +5319,8 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     doneQuiet = rawEvent?.type == "done" && rawEvent?.quiet == true
     userMessageGuestAuthorName = rawEvent?.type == "user_message" ? rawEvent?.metadataGuestAuthorName : nil
     userMessageBotAuthor = rawEvent?.type == "user_message" ? rawEvent?.metadataBotAuthor : nil
+    userMessageProvenance = rawEvent?.type == "user_message" ? rawEvent?.metadataProvenance : nil
+    userMessageSentThroughMcp = rawEvent?.type == "user_message" && rawEvent?.metadataSentThroughMcp == true
     userMessageIsRecoveryHandOff = rawEvent?.type == "user_message" && rawEvent?.metadataMarksRecoveryHandOff == true
     userMessageIsRestartResume = rawEvent?.type == "user_message" && rawEvent?.metadataMarksRestartResume == true
     userMessageScheduledWakeLine = rawEvent?.type == "user_message" ? rawEvent?.metadataScheduledWakeLine : nil
@@ -5740,7 +5972,7 @@ func workUserMessageReactionKey(steerId: String?, messageId: String?, turnId: St
   return nil
 }
 
-/// A scout that wrote a `user_message` (desktop `FoldedMessage.bot`): its id,
+/// A scout's answer to this chat's ask (`botReply`, desktop `FoldedMessage.bot`): its id,
 /// its name and the look the host saved with the row (nil: the registry's,
 /// or the one its id gives).
 struct WorkBotAuthor: Equatable, Hashable {
@@ -5749,32 +5981,28 @@ struct WorkBotAuthor: Equatable, Hashable {
   var animal: String?
   var color: String?
   var skin: String?
-  /// Its answer to an ask this chat made (`botReply`), not a scout asking.
-  var reply: Bool
+  /// `botReply.requestId`: the ask this answers (its handoff card, `WorkScoutAskCard`).
+  var requestId: String? = nil
+  /// `botReply.outcome`: `answered`, `no_reply` or `failed`.
+  var outcome: String? = nil
 
-  init(botId: String, name: String?, animal: String?, color: String?, skin: String? = nil, reply: Bool) {
+  init(botId: String, name: String?, animal: String?, color: String?, skin: String? = nil, requestId: String? = nil, outcome: String? = nil) {
+    self.requestId = nonEmptyTrimmed(requestId)
+    self.outcome = nonEmptyTrimmed(outcome)
     self.botId = botId
     let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     displayName = trimmed.isEmpty ? botId : trimmed
     self.animal = animal
     self.color = color
     self.skin = skin
-    self.reply = reply
   }
 
-  /// Parses `metadata.botReply`, else `metadata.sentBy` with `kind: "bot"`.
+  /// Parses `metadata.botReply`. A scout asking (`sentBy.kind == "bot"`) is
+  /// `WorkChatProvenance`, drawn by `WorkProvenanceMessageRow`.
   init?(metadata: [String: Any]) {
-    if let reply = metadata["botReply"] as? [String: Any], let botId = nonEmptyTrimmed(reply["botId"] as? String) {
-      let look = reply["look"] as? [String: Any]
-      self.init(botId: botId, name: reply["name"] as? String, animal: look?["animal"] as? String, color: look?["color"] as? String, skin: look?["skin"] as? String, reply: true)
-      return
-    }
-    if let sender = metadata["sentBy"] as? [String: Any], sender["kind"] as? String == "bot",
-       let botId = nonEmptyTrimmed(sender["botId"] as? String) {
-      self.init(botId: botId, name: sender["name"] as? String, animal: nil, color: nil, reply: false)
-      return
-    }
-    return nil
+    guard let reply = metadata["botReply"] as? [String: Any], let botId = nonEmptyTrimmed(reply["botId"] as? String) else { return nil }
+    let look = reply["look"] as? [String: Any]
+    self.init(botId: botId, name: reply["name"] as? String, animal: look?["animal"] as? String, color: look?["color"] as? String, skin: look?["skin"] as? String, requestId: reply["requestId"] as? String, outcome: reply["outcome"] as? String)
   }
 }
 
@@ -5785,7 +6013,13 @@ let agentChatAdeAuthoredMetadataKeys = [
 
 private struct AgentChatSpawnCompletionContainer: Decodable {
   var spawnCompletion: AgentChatSpawnCompletionPayload?
+  /// Present on a scout's answer to an ask, which also carries
+  /// `spawnCompletion`: it stays a message so its ask card reads the reply.
+  var botReply: AgentChatMetadataPresence?
 }
+
+/// Any JSON object: only whether the key is there matters.
+private struct AgentChatMetadataPresence: Decodable {}
 
 /// `metadata.prWatchWake` on a PR Watch / Ship wake, or
 /// `metadata.terminalWatchWake` on a terminal watch wake. Only the card matters
@@ -5815,7 +6049,7 @@ enum AgentChatEvent: Decodable, Equatable {
   /// CTO only: what one turn changed in its rules, skills or notes, one row
   /// with an Undo per change. An Undo re-sends the same `learnId` with that
   /// change marked undone; the newest copy draws in the first one's place.
-  case ctoLearned(learnId: String, changes: [CtoLearnedChange], turnId: String?)
+  case ctoLearned(learnId: String, changes: [CtoLearnedChange], turnId: String?, tidy: CtoTidySummary? = nil)
   /// CTO only: the person's emoji on one of the CTO's messages. `targetKey`
   /// is `workAssistantMessageReactionKey` of that message; the newest per key
   /// wins. Starts no turn, draws under the message, never as a row.
@@ -5976,6 +6210,8 @@ struct AgentChatAdeCardPayload: Decodable, Equatable {
   var degradedReason: String? = nil
   var stale: Bool? = nil
   var rowsTruncated: Int? = nil
+  /// `tool_handoff` / `browser_login_handoff`: the hold the card is about.
+  var toolHold: AgentChatAdeCardToolHold? = nil
 
   /// Last-resort body for a payload that could not be decoded at all.
   static let empty = AgentChatAdeCardPayload()
@@ -5983,7 +6219,7 @@ struct AgentChatAdeCardPayload: Decodable, Equatable {
   private enum CodingKeys: String, CodingKey {
     case cardId, variant, state, title, subtitle
     case metrics, rows, progress, navTarget, actions, fallbackText, turnId
-    case durationMs, degradedReason, stale, rowsTruncated
+    case durationMs, degradedReason, stale, rowsTruncated, toolHold
   }
 
   init() {}
@@ -6006,6 +6242,45 @@ struct AgentChatAdeCardPayload: Decodable, Equatable {
     degradedReason = try? container.decodeIfPresent(String.self, forKey: .degradedReason)
     stale = try? container.decodeIfPresent(Bool.self, forKey: .stale)
     rowsTruncated = try? container.decodeIfPresent(Int.self, forKey: .rowsTruncated)
+    toolHold = try? container.decodeIfPresent(AgentChatAdeCardToolHold.self, forKey: .toolHold)
+  }
+}
+
+/// A person's hold on one of the chat's tools (`AdeCardToolHold` in
+/// `shared/adeCard.ts`). Field by field, so a newer host's extra or retyped
+/// field drops that field, never the card.
+struct AgentChatAdeCardToolHold: Decodable, Equatable {
+  var holdId: String?
+  var kind: String?
+  var origin: String?
+  var phase: String?
+  var reason: String?
+  var laneId: String?
+  var startedAt: String?
+  var takenAt: String?
+  var expiresAt: String?
+  var endedBy: String?
+  var note: String?
+  var tabId: String?
+
+  private enum CodingKeys: String, CodingKey {
+    case holdId, kind, origin, phase, reason, laneId, startedAt, takenAt, expiresAt, endedBy, note, tabId
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    holdId = try? c.decodeIfPresent(String.self, forKey: .holdId)
+    kind = try? c.decodeIfPresent(String.self, forKey: .kind)
+    origin = try? c.decodeIfPresent(String.self, forKey: .origin)
+    phase = try? c.decodeIfPresent(String.self, forKey: .phase)
+    reason = try? c.decodeIfPresent(String.self, forKey: .reason)
+    laneId = try? c.decodeIfPresent(String.self, forKey: .laneId)
+    startedAt = try? c.decodeIfPresent(String.self, forKey: .startedAt)
+    takenAt = try? c.decodeIfPresent(String.self, forKey: .takenAt)
+    expiresAt = try? c.decodeIfPresent(String.self, forKey: .expiresAt)
+    endedBy = try? c.decodeIfPresent(String.self, forKey: .endedBy)
+    note = try? c.decodeIfPresent(String.self, forKey: .note)
+    tabId = try? c.decodeIfPresent(String.self, forKey: .tabId)
   }
 }
 
@@ -6096,6 +6371,7 @@ extension AgentChatEvent {
     case emoji
     case learnId
     case changes
+    case tidy
     case messageId
     case itemId
     case phase
@@ -6256,7 +6532,8 @@ extension AgentChatEvent {
     switch type {
     case "user_message":
       let eventTurnId = try container.decodeIfPresent(String.self, forKey: .turnId)
-      if let completion = try container.decodeIfPresent(AgentChatSpawnCompletionContainer.self, forKey: .metadata)?.spawnCompletion {
+      let spawnContainer = try container.decodeIfPresent(AgentChatSpawnCompletionContainer.self, forKey: .metadata)
+      if let completion = spawnContainer?.spawnCompletion, spawnContainer?.botReply == nil {
         self = completion.event(fallbackTurnId: eventTurnId)
         return
       }
@@ -6303,17 +6580,20 @@ extension AgentChatEvent {
         turnId: try container.decodeIfPresent(String.self, forKey: .turnId)
       )
     case "cto_learned":
-      // Changes this build can't read are dropped; a row with none draws nothing.
+      // Changes this build can't read are dropped; a row with none draws nothing,
+      // except a tidy, which may only have cleared finished open work.
       let changes = ((try? container.decodeIfPresent([CtoLearnedChangeLossy].self, forKey: .changes)) ?? nil)?
         .compactMap(\.value) ?? []
-      guard let learnId = (try? decodeNonEmptyString(forKey: .learnId)) ?? nil, !changes.isEmpty else {
+      let tidy = (try? container.decodeIfPresent(CtoTidySummary.self, forKey: .tidy)) ?? nil
+      guard let learnId = (try? decodeNonEmptyString(forKey: .learnId)) ?? nil, !changes.isEmpty || tidy != nil else {
         self = .unknown(type: type)
         return
       }
       self = .ctoLearned(
         learnId: learnId,
         changes: changes,
-        turnId: (try? container.decodeIfPresent(String.self, forKey: .turnId)) ?? nil
+        turnId: (try? container.decodeIfPresent(String.self, forKey: .turnId)) ?? nil,
+        tidy: tidy
       )
     case "assistant_message_reaction":
       // A missing key or an unrecognised non-removal emoji is dropped: nothing draws.

@@ -287,7 +287,20 @@ export type MarketingLanding = {
   referrer: string | null;
   referringDomain: string | null;
   utm: Partial<Record<(typeof UTM_KEYS)[number], string>>;
+  /** An ad's campaign slug from `?daex_src=` (e.g. `free-machines-ad`), as `campaignSlug` makes it. */
+  campaign?: string | null;
 };
+
+/**
+ * A campaign slug: lowercase, runs of anything outside `[a-z0-9]` become one
+ * hyphen, at most 64 characters; null when nothing is left. The account
+ * server keeps only values in this shape (`signupCampaignSlug` in
+ * apps/account-directory/src/signupAnalytics.ts).
+ */
+export function campaignSlug(value: string | null | undefined): string | null {
+  const slug = (value ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+/, "").slice(0, 64).replace(/-+$/, "");
+  return slug || null;
+}
 
 function boundedValue(value: string | null | undefined): string | null {
   const trimmed = value?.trim();
@@ -302,9 +315,11 @@ function boundedValue(value: string | null | undefined): string | null {
 export function readMarketingLanding(href: string, referrer: string): MarketingLanding {
   const utm: MarketingLanding["utm"] = {};
   let host = "";
+  let campaign: string | null = null;
   try {
     const url = new URL(href);
     host = url.hostname;
+    campaign = campaignSlug(url.searchParams.get("daex_src"));
     for (const key of UTM_KEYS) {
       const value = boundedValue(url.searchParams.get(key));
       if (value) utm[key] = value;
@@ -323,6 +338,7 @@ export function readMarketingLanding(href: string, referrer: string): MarketingL
     referrer: external ? boundedValue(`${external.origin}${withoutInviteCode(external.pathname)}`) : null,
     referringDomain: external ? boundedValue(external.hostname) : null,
     utm,
+    campaign,
   };
 }
 
@@ -357,6 +373,7 @@ export function marketingLandingProperties(landing: MarketingLanding): Record<st
     $referrer: landing.referrer ?? "$direct",
     $referring_domain: landing.referringDomain ?? "$direct",
     ...landing.utm,
+    ...(landing.campaign ? { daex_campaign: landing.campaign } : {}),
   };
 }
 
@@ -369,6 +386,7 @@ export function firstTouchProperties(landing: MarketingLanding): Record<string, 
     const value = landing.utm[key];
     if (value) properties[`first_${key}`] = value;
   }
+  if (landing.campaign) properties.first_daex_campaign = landing.campaign;
   return properties;
 }
 
@@ -438,6 +456,8 @@ const HELD_EVENT_LIMIT = 50;
 const STATE_STORAGE_KEY = "ade.analytics.marketing.budget.v1";
 const DISTINCT_ID_STORAGE_KEY = "ade.analytics.marketing.id.v1";
 export const FIRST_TOUCH_STORAGE_KEY = "ade.analytics.marketing.first-touch.v1";
+/** This tab's landing (`marketingLandingProperties`), kept in sessionStorage. */
+export const LANDING_STORAGE_KEY = "ade.analytics.marketing.landing.v1";
 const VALID_DISTINCT_ID = /^[A-Za-z0-9_-]{16,128}$/;
 
 function utcDay(date: Date): string {

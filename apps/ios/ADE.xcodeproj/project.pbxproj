@@ -45,6 +45,7 @@
 		C15C00000000000000B00006 /* WorkSponsoredWhySheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = C15C00000000000000A00006 /* WorkSponsoredWhySheet.swift */; };
 		C15C00000000000000B00003 /* WorkSponsoredPickCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = C15C00000000000000A00003 /* WorkSponsoredPickCard.swift */; };
 		C15C00000000000000B00099 /* WorkCloudTierRequestCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = C15C00000000000000A00099 /* WorkCloudTierRequestCard.swift */; };
+		C15C0000000000000DA0B001 /* WorkToolHandoffCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = C15C0000000000000DA0A001 /* WorkToolHandoffCard.swift */; };
 		C1AE00000000000000B00001 /* CloudServerClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1AE00000000000000A00001 /* CloudServerClient.swift */; };
 		C1AE00000000000000B0000A /* CloudPushWorkTally.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1AE00000000000000A0000A /* CloudPushWorkTally.swift */; };
 		C1AD000000000000000B0003 /* SettingsCloudAccountProviders.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1AD000000000000000A0003 /* SettingsCloudAccountProviders.swift */; };
@@ -255,6 +256,7 @@
 		E1000000000000000000002A /* WorkChatSessionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000002A /* WorkChatSessionView.swift */; };
 		E1000000000000000000002B /* WorkChatSessionView+Actions.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000002B /* WorkChatSessionView+Actions.swift */; };
 		E1000000000000000000002C /* WorkChatHeaderAndMessageViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000002C /* WorkChatHeaderAndMessageViews.swift */; };
+		E1000000000000000000C0DE /* WorkChatHandoff.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000C0DE /* WorkChatHandoff.swift */; };
 		E10000000000000000C0A7A1 /* WorkChatAccountNote.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000C0A7A1 /* WorkChatAccountNote.swift */; };
 		E10000000000000000C0A7B9 /* WorkProviderSignIn.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000C0A7B9 /* WorkProviderSignIn.swift */; };
 		E5C0000000000000000C5002 /* WorkProviderSignInSteps.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5C0000000000000000C5002 /* WorkProviderSignInSteps.swift */; };
@@ -267,6 +269,7 @@
 		E10000000000000000000050 /* WorkChatAttachmentTray.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000000050 /* WorkChatAttachmentTray.swift */; };
 		E1000000000000000000AA01 /* WorkComposerAttachmentStaging.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000AA01 /* WorkComposerAttachmentStaging.swift */; };
 		E1000000000000000000AA02 /* WorkChatAttachmentPreviewSheets.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000AA02 /* WorkChatAttachmentPreviewSheets.swift */; };
+		E1000000000000000000AA06 /* WorkChatMediaTile.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000AA06 /* WorkChatMediaTile.swift */; };
 		E1000000000000000000AA04 /* WorkImageAnnotatorSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000AA04 /* WorkImageAnnotatorSheet.swift */; };
 		E1000000000000000000AA05 /* WorkDraftAttachmentRestore.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000AA05 /* WorkDraftAttachmentRestore.swift */; };
 		E1000000000000000000AB01 /* AppleDeviceStream.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000AB01 /* AppleDeviceStream.swift */; };
@@ -712,6 +715,7 @@
 		C15C00000000000000A00006 /* WorkSponsoredWhySheet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkSponsoredWhySheet.swift; path = ADE/Views/Work/WorkSponsoredWhySheet.swift; sourceTree = "<group>"; };
 		C15C00000000000000A00003 /* WorkSponsoredPickCard.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkSponsoredPickCard.swift; path = ADE/Views/Work/WorkSponsoredPickCard.swift; sourceTree = "<group>"; };
 		C15C00000000000000A00099 /* WorkCloudTierRequestCard.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkCloudTierRequestCard.swift; path = ADE/Views/Work/WorkCloudTierRequestCard.swift; sourceTree = "<group>"; };
+		C15C0000000000000DA0A001 /* WorkToolHandoffCard.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkToolHandoffCard.swift; path = ADE/Views/Work/WorkToolHandoffCard.swift; sourceTree = "<group>"; };
 		C1AE00000000000000A00001 /* CloudServerClient.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudServerClient.swift; path = ADE/Services/CloudServerClient.swift; sourceTree = "<group>"; };
 		C1AE00000000000000A0000A /* CloudPushWorkTally.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudPushWorkTally.swift; path = ADE/Services/CloudPushWorkTally.swift; sourceTree = "<group>"; };
 		C1AD000000000000000A0003 /* SettingsCloudAccountProviders.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsCloudAccountProviders.swift; path = ADE/Views/Settings/SettingsCloudAccountProviders.swift; sourceTree = "<group>"; };
@@ -855,6 +859,7 @@
 		D1000000000000000000002A /* WorkChatSessionView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkChatSessionView.swift; path = ADE/Views/Work/WorkChatSessionView.swift; sourceTree = "<group>"; };
 		D1000000000000000000002B /* WorkChatSessionView+Actions.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = "WorkChatSessionView+Actions.swift"; path = "ADE/Views/Work/WorkChatSessionView+Actions.swift"; sourceTree = "<group>"; };
 		D1000000000000000000002C /* WorkChatHeaderAndMessageViews.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkChatHeaderAndMessageViews.swift; path = ADE/Views/Work/WorkChatHeaderAndMessageViews.swift; sourceTree = "<group>"; };
+		D1000000000000000000C0DE /* WorkChatHandoff.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkChatHandoff.swift; path = ADE/Views/Work/WorkChatHandoff.swift; sourceTree = "<group>"; };
 		D10000000000000000C0A7A1 /* WorkChatAccountNote.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkChatAccountNote.swift; path = ADE/Views/Work/WorkChatAccountNote.swift; sourceTree = "<group>"; };
 		D10000000000000000C0A7B9 /* WorkProviderSignIn.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkProviderSignIn.swift; path = ADE/Views/Work/WorkProviderSignIn.swift; sourceTree = "<group>"; };
 		D5C0000000000000000C5002 /* WorkProviderSignInSteps.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkProviderSignInSteps.swift; path = ADE/Views/Work/WorkProviderSignInSteps.swift; sourceTree = "<group>"; };
@@ -867,6 +872,7 @@
 		D10000000000000000000050 /* WorkChatAttachmentTray.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkChatAttachmentTray.swift; path = ADE/Views/Work/WorkChatAttachmentTray.swift; sourceTree = "<group>"; };
 		D1000000000000000000AA01 /* WorkComposerAttachmentStaging.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkComposerAttachmentStaging.swift; path = ADE/Views/Work/WorkComposerAttachmentStaging.swift; sourceTree = "<group>"; };
 		D1000000000000000000AA02 /* WorkChatAttachmentPreviewSheets.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkChatAttachmentPreviewSheets.swift; path = ADE/Views/Work/WorkChatAttachmentPreviewSheets.swift; sourceTree = "<group>"; };
+		D1000000000000000000AA06 /* WorkChatMediaTile.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkChatMediaTile.swift; path = ADE/Views/Work/WorkChatMediaTile.swift; sourceTree = "<group>"; };
 		D1000000000000000000AA04 /* WorkImageAnnotatorSheet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkImageAnnotatorSheet.swift; path = ADE/Views/Work/WorkImageAnnotatorSheet.swift; sourceTree = "<group>"; };
 		D1000000000000000000AA05 /* WorkDraftAttachmentRestore.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkDraftAttachmentRestore.swift; path = ADE/Views/Work/WorkDraftAttachmentRestore.swift; sourceTree = "<group>"; };
 		D1000000000000000000AB01 /* AppleDeviceStream.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = AppleDeviceStream.swift; path = ADE/Views/Work/AppleDeviceStream.swift; sourceTree = "<group>"; };
@@ -1749,6 +1755,7 @@
 				C15C00000000000000A00006 /* WorkSponsoredWhySheet.swift */,
 				C15C00000000000000A00003 /* WorkSponsoredPickCard.swift */,
 				C15C00000000000000A00099 /* WorkCloudTierRequestCard.swift */,
+				C15C0000000000000DA0A001 /* WorkToolHandoffCard.swift */,
 				C1AE00000000000000A00031 /* WorkCloudLaunchViews.swift */,
 				CB3C00000000000000000009 /* CloudComputerChoice.swift */,
 				D30000000000000000000041 /* WorkUsageActivityCarousel.swift */,
@@ -1794,6 +1801,7 @@
 				D1000000000000000000AF01 /* WorkLaneFocus.swift */,
 				D10000000000000000000F01 /* WorkLaneOrder.swift */,
 				D1000000000000000000002C /* WorkChatHeaderAndMessageViews.swift */,
+				D1000000000000000000C0DE /* WorkChatHandoff.swift */,
 				D10000000000000000C0A7A1 /* WorkChatAccountNote.swift */,
 				D10000000000000000C0A7B9 /* WorkProviderSignIn.swift */,
 				D5C0000000000000000C5002 /* WorkProviderSignInSteps.swift */,
@@ -1806,6 +1814,7 @@
 				D10000000000000000000050 /* WorkChatAttachmentTray.swift */,
 				D1000000000000000000AA01 /* WorkComposerAttachmentStaging.swift */,
 				D1000000000000000000AA02 /* WorkChatAttachmentPreviewSheets.swift */,
+				D1000000000000000000AA06 /* WorkChatMediaTile.swift */,
 				D1000000000000000000AA04 /* WorkImageAnnotatorSheet.swift */,
 				D1000000000000000000AA05 /* WorkDraftAttachmentRestore.swift */,
 				D1000000000000000000AB01 /* AppleDeviceStream.swift */,
@@ -2929,6 +2938,7 @@
 				C15C00000000000000B00006 /* WorkSponsoredWhySheet.swift in Sources */,
 				C15C00000000000000B00003 /* WorkSponsoredPickCard.swift in Sources */,
 				C15C00000000000000B00099 /* WorkCloudTierRequestCard.swift in Sources */,
+				C15C0000000000000DA0B001 /* WorkToolHandoffCard.swift in Sources */,
 				C1AE00000000000000B00031 /* WorkCloudLaunchViews.swift in Sources */,
 				CB3C0000000000000000000A /* CloudComputerChoice.swift in Sources */,
 				E30000000000000000000041 /* WorkUsageActivityCarousel.swift in Sources */,
@@ -2973,6 +2983,7 @@
 				E1000000000000000000AF01 /* WorkLaneFocus.swift in Sources */,
 				E10000000000000000000F01 /* WorkLaneOrder.swift in Sources */,
 				E1000000000000000000002C /* WorkChatHeaderAndMessageViews.swift in Sources */,
+				E1000000000000000000C0DE /* WorkChatHandoff.swift in Sources */,
 				E10000000000000000C0A7A1 /* WorkChatAccountNote.swift in Sources */,
 				E10000000000000000C0A7B9 /* WorkProviderSignIn.swift in Sources */,
 				E5C0000000000000000C5002 /* WorkProviderSignInSteps.swift in Sources */,
@@ -2985,6 +2996,7 @@
 				E10000000000000000000050 /* WorkChatAttachmentTray.swift in Sources */,
 				E1000000000000000000AA01 /* WorkComposerAttachmentStaging.swift in Sources */,
 				E1000000000000000000AA02 /* WorkChatAttachmentPreviewSheets.swift in Sources */,
+				E1000000000000000000AA06 /* WorkChatMediaTile.swift in Sources */,
 				E1000000000000000000AA04 /* WorkImageAnnotatorSheet.swift in Sources */,
 				E1000000000000000000AA05 /* WorkDraftAttachmentRestore.swift in Sources */,
 				E1000000000000000000AB01 /* AppleDeviceStream.swift in Sources */,
@@ -3345,7 +3357,7 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
-				MARKETING_VERSION = 1.1.12;
+				MARKETING_VERSION = 1.1.13;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_OPTIMIZATION_LEVEL = "-Owholemodule";
 				SWIFT_VERSION = 5.0;
@@ -3402,7 +3414,7 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
-				MARKETING_VERSION = 1.1.12;
+				MARKETING_VERSION = 1.1.13;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_COMPILATION_MODE = singlefile;
 				SWIFT_OPTIMIZATION_LEVEL = "-O";
@@ -3531,7 +3543,7 @@
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
-				MARKETING_VERSION = 1.1.12;
+				MARKETING_VERSION = 1.1.13;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
@@ -3628,7 +3640,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.1.12;
+				MARKETING_VERSION = 1.1.13;
 				PRODUCT_BUNDLE_IDENTIFIER = com.ade.ios.Clip;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
@@ -3661,7 +3673,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.1.12;
+				MARKETING_VERSION = 1.1.13;
 				PRODUCT_BUNDLE_IDENTIFIER = com.ade.ios.Clip;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
@@ -3695,7 +3707,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.1.12;
+				MARKETING_VERSION = 1.1.13;
 				PRODUCT_BUNDLE_IDENTIFIER = com.ade.ios.Clip;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;

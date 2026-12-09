@@ -21,6 +21,7 @@ import {
   antigravityConversationFile,
   readAntigravityConversationMeta,
   readAntigravityStepsBeforeAsync,
+  readAntigravitySwarmRoster,
   type AntigravityStep,
 } from "./antigravitySessionLog";
 
@@ -73,6 +74,24 @@ function row(
     ...(text ? { text } : {}),
     ...(atMs ? { timestamp: new Date(atMs).toISOString() } : {}),
   };
+}
+
+function finishResultText(args: string): string | null {
+  const parsed = parseToolArgs(args);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const record = parsed as Record<string, unknown>;
+  const value = "result" in record ? record.result : record;
+  if (typeof value === "string") return value.trim() || null;
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  if (value && typeof value === "object") {
+    try {
+      const json = JSON.stringify(value, null, 2);
+      return json && json !== "{}" ? `\`\`\`json\n${json}\n\`\`\`` : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
 }
 
 /** A child's log steps, oldest first, as transcript rows. */
@@ -134,6 +153,19 @@ function mapAntigravitySubagentSteps(
             itemId,
             status,
           }, step.atMs);
+          // Workflow child agents return their answer through `finish(result=...)`
+          // without a closing prose reply; surface it as assistant text so the
+          // transcript drawer shows what the agent returned.
+          if (step.toolCall.name === "finish" && status === "completed") {
+            const output = finishResultText(step.toolCall.args);
+            if (output) {
+              push("assistant", `${step.idx}:finish-text`, {
+                type: "text",
+                text: output,
+                messageId: `${childId}:${step.idx}:finish`,
+              }, step.atMs, output);
+            }
+          }
         }
         break;
       }
@@ -158,10 +190,16 @@ export async function readAntigravitySubagentTranscript(
   childId: string,
   cliDir?: string,
   signal?: AbortSignal,
+  parentSessionId?: string | null,
 ): Promise<AgentChatSubagentTranscriptMessage[]> {
   const file = antigravityConversationFile(childId, cliDir);
   if (!file) return [];
-  if (readAntigravityConversationMeta(file)?.isSubagent !== true) return [];
+  const isClassicSubagent = readAntigravityConversationMeta(file)?.isSubagent === true;
+  const trimmedParentId = parentSessionId?.trim() || "";
+  const isSwarmWorker = !isClassicSubagent
+    && trimmedParentId !== ""
+    && (readAntigravitySwarmRoster(trimmedParentId, cliDir)?.members.some((m) => m.conversationId === childId) ?? false);
+  if (!isClassicSubagent && !isSwarmWorker) return [];
   const read = await readAntigravityStepsBeforeAsync(file, null, TRANSCRIPT_STEP_LIMIT, TRANSCRIPT_MAX_BYTES, signal);
   if (!read || signal?.aborted) return [];
   const steps = read.rows.map((entry) => entry.step).reverse();
@@ -180,7 +218,7 @@ export async function readAntigravitySubagentTranscript(
   return rows;
 }
 
-export const antigravityStoredSubagentTranscript: AcpStoredSubagentTranscript = async ({ subagentId, signal }) => {
+export const antigravityStoredSubagentTranscript: AcpStoredSubagentTranscript = async ({ subagentId, parentSessionId, signal }) => {
   if (signal?.aborted) return [];
-  return readAntigravitySubagentTranscript(subagentId, undefined, signal);
+  return readAntigravitySubagentTranscript(subagentId, undefined, signal, parentSessionId);
 };

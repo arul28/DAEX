@@ -111,6 +111,97 @@ export function antigravityConversationFile(conversationId: string, cliDir?: str
   return path.join(antigravityConversationsDir(cliDir), `${conversationId}.db`);
 }
 
+/** Max bytes read from a swarm `members.json` roster file. */
+const MAX_SWARM_ROSTER_BYTES = 1024 * 1024;
+
+export type AntigravitySwarmMemberState = "working" | "parked" | "stopped" | "killed";
+
+export type AntigravitySwarmMember = {
+  name: string;
+  conversationId: string;
+  role: string;
+  state: AntigravitySwarmMemberState;
+};
+
+export type AntigravitySwarmRoster = {
+  title: string | null;
+  members: AntigravitySwarmMember[];
+};
+
+function plainRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+/**
+ * Where agy 1.5.x writes a native `/swarm`'s live roster:
+ * `<cliDir>/brain/<conversationId>/.system_generated/swarm/members.json`.
+ */
+export function antigravitySwarmMembersFile(sessionId: string, cliDir = antigravityCliDir()): string | null {
+  if (!CONVERSATION_ID.test(sessionId)) return null;
+  return path.join(cliDir, "brain", sessionId, ".system_generated", "swarm", "members.json");
+}
+
+function classifySwarmMemberState(member: Record<string, unknown>): AntigravitySwarmMemberState {
+  const desired = typeof member.desired_state === "string" ? member.desired_state.trim().toUpperCase() : "";
+  const phase = typeof member.phase === "string" ? member.phase.trim().toUpperCase() : "";
+  const wakeMode = typeof member.wake_mode === "string" ? member.wake_mode.trim().toLowerCase() : "";
+  if (member.killed === true || desired === "KILLED" || phase === "KILLED") return "killed";
+  if (desired === "STOPPED" || phase === "STOPPED") return "stopped";
+  // An explicit active phase overrides a persisted wake policy (a worker
+  // parked with `wake_mode: "mentions"` keeps that policy when woken).
+  if (phase === "WORKING" || phase === "RUNNING" || phase === "ACTIVE") return "working";
+  if (phase === "WAITING" || wakeMode === "mentions" || wakeMode === "anything") return "parked";
+  return "working";
+}
+
+/**
+ * Read-only, bounded snapshot of a conversation's native `/swarm` roster
+ * (`members.json`). Excludes the coordinator itself so callers see only worker
+ * conversations. Returns `null` when no swarm roster exists or cannot be read.
+ */
+export function readAntigravitySwarmRoster(sessionId: string, cliDir?: string): AntigravitySwarmRoster | null {
+  const file = antigravitySwarmMembersFile(sessionId, cliDir);
+  if (!file) return null;
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(file);
+  } catch (error) {
+    warnUnreadable(file, error);
+    return null;
+  }
+  if (!stat.isFile() || stat.size > MAX_SWARM_ROSTER_BYTES) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (error) {
+    // Transient mid-write JSON truncation retries on the next poll; log other I/O errors.
+    if (!(error instanceof SyntaxError)) warnUnreadable(file, error);
+    return null;
+  }
+  const record = plainRecord(parsed);
+  const rawMembers = plainRecord(record?.members);
+  if (!record || !rawMembers) return null;
+  const title = typeof record.title === "string" && record.title.trim() ? record.title.trim().slice(0, 200) : null;
+  const members: AntigravitySwarmMember[] = [];
+  for (const [name, entry] of Object.entries(rawMembers)) {
+    const item = plainRecord(entry);
+    if (!item) continue;
+    const conversationId = typeof item.conversation_id === "string" ? item.conversation_id.trim() : "";
+    if (!conversationId || !CONVERSATION_ID.test(conversationId) || conversationId === sessionId) continue;
+    const role = typeof item.role === "string" && item.role.trim() ? item.role.trim() : "worker";
+    if (role.toLowerCase() === "coordinator") continue;
+    members.push({
+      name: name.trim().replace(/^@/, "") || conversationId.slice(0, 8),
+      conversationId,
+      role,
+      state: classifySwarmMemberState(item),
+    });
+  }
+  return { title, members };
+}
+
 // ── protobuf: length-delimited fields only ──────────────────────────────────
 
 /** A length-delimited field's bytes, or a varint's value. */
@@ -194,7 +285,11 @@ function toolCall(bytes: Uint8Array | undefined): AntigravityToolCall | null {
   if (!bytes) return null;
   const name = text(bytes, 2);
   if (!name) return null;
-  return { id: text(bytes, 1), name, args: text(bytes, 3) };
+  // Workflow children return their full answer through `finish(result=...)`;
+  // keep the full decoded payload (still bounded by MAX_PAYLOAD_BYTES per step)
+  // so answers over TEXT_LIMIT stay valid JSON for transcript rendering.
+  const rawArgs = name === "finish" ? sub(bytes, 3) : undefined;
+  return { id: text(bytes, 1), name, args: rawArgs ? decoder.decode(rawArgs) : text(bytes, 3) };
 }
 
 /** A message from another conversation: a subagent's result, or a subagent's first step. */
@@ -503,20 +598,31 @@ function keyedText(bytes: Uint8Array, key: string, depth: number): string | null
 export function readAntigravityConversationMeta(file: string): AntigravityConversationMeta | undefined {
   return withLog(file, (db) => {
     const first = db.prepare("SELECT step_type AS type FROM steps ORDER BY idx LIMIT 1").get<{ type?: unknown }>();
-    const isSubagent = first?.type === STEP_TYPE_MESSAGE;
+    const isSubagentStep = first?.type === STEP_TYPE_MESSAGE;
     if (!hasTable(db, "trajectory_metadata_blob")) {
-      return { workspace: null, createdAtMs: null, systemPrompt: null, isSubagent };
+      return { workspace: null, createdAtMs: null, systemPrompt: null, isSubagent: isSubagentStep };
     }
     const row = db
       .prepare("SELECT substr(data, 1, ?) AS data FROM trajectory_metadata_blob LIMIT 1")
       .get<{ data?: unknown }>(MAX_PAYLOAD_BYTES);
     const blob = row?.data instanceof Uint8Array ? row.data : undefined;
     const seconds = varintAt(sub(blob, 2), 1);
+    // Workflow agents (`run_workflow`) open with a user step (14) rather than
+    // a parent message (101); agy links them via `source_metadata` (12: tool
+    // parent conversation 12.1.1, direct conversation_id 12.4, or
+    // hide_from_conversation_list 12.3 = 1) and, since 1.5.22,
+    // `parent_conversation_id` (5). Top-level conversations set none of those.
+    const hasParentLink = Boolean(
+      text(blob, 5)
+      || text(blob, 12, 1, 1)
+      || text(blob, 12, 4)
+      || varintAt(sub(blob, 12), 3) === 1,
+    );
     return {
       workspace: workspacePath(text(blob, 1, 1)) ?? workspacePath(text(blob, 7)),
       createdAtMs: seconds && seconds > 0 ? seconds * 1000 : null,
       systemPrompt: blob ? keyedText(blob, SYSTEM_PROMPT_KEY, META_SEARCH_DEPTH) : null,
-      isSubagent,
+      isSubagent: isSubagentStep || hasParentLink,
     };
   });
 }

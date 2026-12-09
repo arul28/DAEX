@@ -242,6 +242,14 @@ credits when that switch is on. Out of credits with extra off, a start answers
   is driven.
 - **NoMac.** The brain holds a per-phone token (`nmp_…`, 2 hours, cannot start,
   list or stop phones, never logged) and calls NoMac's tools directly.
+  One build (`app_run`/`tests_run`) runs per phone at a time (`buildSlots` in
+  the driver): a build takes the phone's slot before its request goes out, a
+  newer one (another chat's too) waits for the older's job id and cancels it
+  first, and `stop` cancels it; a build whose cancel failed keeps its slot and
+  the newer answers `build_busy`. NoMac builds Debug or Release only:
+  `launch` refuses another configuration before a phone starts unless the
+  build's tools (a recorded Metal need NoMac's hosts lack) send it to another
+  provider (`nextPhoneBuildsOnItself`).
 - **Revyl.** Each account gets its own Revyl workspace (`ade-<userId>`, a
   synthetic `revyl+<hash>@ade-app.dev` address, never the person's email). No
   per-phone token: the brain calls `POST /cloud/phone/call {action, body?,

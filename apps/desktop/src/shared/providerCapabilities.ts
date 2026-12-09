@@ -1295,13 +1295,15 @@ export const PROVIDER_PROFILES: Readonly<Record<ProviderId, ProviderSurfaceProfi
       subagents: {
         level: "partial",
         via:
-          "agy's conversation logs, read for `invoke_subagent` children (`antigravityChildWork.ts`); a child's "
+          "agy's conversation logs (direct and nested `invoke_subagent` children), `run_workflow` dynamic workflows "
+          + "(`antigravityWorkflowWork.ts`), and native `/swarm` rosters "
+          + "(`brain/<id>/.system_generated/swarm/members.json`) in `antigravityChildWork.ts`; each child's "
           + "thinking, replies and tools from its own log (`antigravitySubagentTranscript.ts`)",
-        gap: "Read from agy's log files, not a protocol event; no stop or message to a child.",
+        gap: "Read from agy's log and swarm roster files, not a protocol event; no stop or direct off-board message to a child.",
         canList: true,
         canViewFullTranscript: true,
-        statsFields: ["durationMs"],
-        kinds: ["subagent"],
+        statsFields: ["tokens", "toolUses", "durationMs"],
+        kinds: ["subagent", "local_workflow"],
         hasRichMetadata: false,
       },
       compaction: ACP_COMPACTION,
@@ -1313,12 +1315,11 @@ export const PROVIDER_PROFILES: Readonly<Record<ProviderId, ProviderSurfaceProfi
         mechanism: "none — ACP session/new adds servers but has no switch to drop Antigravity's own",
         residual:
           "The servers in Antigravity's own mcp_config.json also load, so strict mode cannot remove them. "
-          + "Registry HTTP and SSE servers (including signed-in and header-keyed ones) bridge over ACP via "
-          + "`daex mcp stdio-bridge registry <name>` with no secrets on disk; only non-registry caller web servers "
-          + "still use `.agents/mcp_config.json` without secrets.",
-        // `agy acp` advertises no `mcpCapabilities`, so native ACP `session/new`
-        // takes stdio only; registry remote servers bridge via `daex mcp stdio-bridge registry <name>`.
-        delivery: "ACP session/new `mcpServers` for stdio and bridged registry HTTP/SSE (`daex mcp stdio-bridge registry <name>`); non-registry HTTP caller servers in `.agents/mcp_config.json`",
+          + "Antigravity 1.5.26+ advertises native `mcpCapabilities.http` in default single-process mode (all HTTP "
+          + "servers and DAEX leases ride ACP `session/new` directly; SSE servers bridge via `daex mcp stdio-bridge "
+          + "registry <name>`). Client MCP servers load lazily via `call_mcp_tool` by default; DAEX keeps its own "
+          + "lease servers (`daex-cto`) eager via `_meta.antigravity.eagerMcpServers`.",
+        delivery: "ACP session/new `mcpServers` for stdio, native HTTP (1.5.26+), and bridged registry SSE (`daex mcp stdio-bridge registry <name>`)",
         unsupportedTransports: ["sse"],
       },
     },

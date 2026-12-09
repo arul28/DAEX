@@ -282,6 +282,15 @@ import {
   type WorkToolShowRequest,
 } from "../shared/types/workToolShow";
 import {
+  TOOL_HOLD_CHANGED_EVENT,
+  type ToolHold,
+  type ToolHoldChangedEvent,
+  type ToolHoldEnded,
+  type ToolHoldHandBackArgs,
+  type ToolHoldListResult,
+  type ToolHoldTakeOverArgs,
+} from "../shared/types/toolHolds";
+import {
   DEV_SERVER_EVENT,
   devServerKey,
   type DevServerEvent,
@@ -557,6 +566,8 @@ import type {
   CtoSkillFile,
   CtoUndoLearnedArgs,
   CtoUndoLearnedResult,
+  CtoTidyMemoryArgs,
+  CtoTidyMemoryResult,
   CtoArchiveQuery,
   CtoArchivePage,
   CtoRecallArchivedArgs,
@@ -4233,6 +4244,11 @@ const remoteWorkToolShowRequestFanout = createRemoteRuntimeFanout<WorkToolShowRe
   label: "work tool show request",
   onSubscribe: () => ensureRemoteRuntimeEventPump(),
 });
+const remoteToolHoldFanout = createRemoteRuntimeFanout<ToolHoldChangedEvent>({
+  eventType: TOOL_HOLD_CHANGED_EVENT,
+  label: "tool hold",
+  onSubscribe: () => ensureRemoteRuntimeEventPump(),
+});
 
 /**
  * The wiring itself. Exported so a test can assert every listed domain reaches
@@ -4275,6 +4291,7 @@ export const REMOTE_RUNTIME_FANOUTS: readonly RemoteRuntimeFanoutEntry[] = [
   remoteBuiltInBrowserRemoteRequestFanout,
   remoteBuiltInBrowserRemoteCallFanout,
   remoteWorkToolShowRequestFanout,
+  remoteToolHoldFanout,
   remoteDevServerEventFanout,
   remoteLaneShareEventFanout,
 ];
@@ -5083,6 +5100,21 @@ function subscribeWorkToolShowRequests(
     "work tool show request",
   );
   return removePinned ?? (() => {});
+}
+
+/** A chat's tool taken over, handed off or handed back. Same routing as show requests. */
+function subscribeToolHoldEvents(
+  cb: (payload: ToolHoldChangedEvent) => void,
+  pin?: OpenProjectBinding | null,
+): () => void {
+  if (!pin) return remoteToolHoldFanout.subscribe(cb);
+  const removePinned = subscribePinnedProjectRuntimeEvents(
+    pin,
+    (payload) => toWrappedEvent<ToolHoldChangedEvent>(payload, TOOL_HOLD_CHANGED_EVENT),
+    cb,
+    "tool hold",
+  );
+  return removePinned ?? remoteToolHoldFanout.subscribe(cb);
 }
 
 /**
@@ -6511,6 +6543,10 @@ const adeBridge = {
     // This window's own memory, for a crash report; no pin (it is about this window).
     reportRendererMemory: (snapshot: RendererMemorySnapshot): void =>
       ipcRenderer.send(IPC.appReportRendererMemory, snapshot),
+    reportDirtyBufferCount: (count: number): void =>
+      ipcRenderer.send(IPC.appReportDirtyBufferCount, count),
+    reportVoiceDictationActive: (active: boolean): void =>
+      ipcRenderer.send(IPC.appReportVoiceDictationActive, active),
   },
   storage: {
     getPressure: async (): Promise<DiskPressureSnapshot> =>
@@ -16774,6 +16810,47 @@ const adeBridge = {
       cb: (event: DevServerEvent) => void,
       pin?: OpenProjectBinding | null,
     ): (() => void) => subscribeDevServerEvents(cb, pin),
+    /**
+     * Take over and hand back (`shared/types/toolHolds.ts`), on the brain that
+     * runs the chat (its pin). There the hold stops the agent's actions on
+     * the tool, whichever provider runs it.
+     */
+    listHolds: async (
+      args: { chatSessionId: string; laneId?: string | null },
+      pin?: OpenProjectBinding | null,
+    ): Promise<ToolHoldListResult> => callPinnedOrBoundRuntimeActionOr<ToolHoldListResult>(
+      pin,
+      "work_tools",
+      "listHolds",
+      { args },
+      async () => ({ holds: [] }),
+    ),
+    takeOver: async (
+      args: ToolHoldTakeOverArgs,
+      pin?: OpenProjectBinding | null,
+    ): Promise<{ hold: ToolHold } | null> => {
+      const runtime = await callPinnedOrBoundRuntimeActionIfBound<{ hold: ToolHold }>(pin,
+        "work_tools",
+        "takeOver",
+        { args },
+      );
+      return runtime.handled ? runtime.result : null;
+    },
+    handBack: async (
+      args: ToolHoldHandBackArgs,
+      pin?: OpenProjectBinding | null,
+    ): Promise<{ ended: ToolHoldEnded | null } | null> => callPinnedOrBoundRuntimeActionOr<{ ended: ToolHoldEnded | null } | null>(
+      pin,
+      "work_tools",
+      "handBack",
+      { args },
+      // No brain bound: nothing was handed back (null), unlike a brain's `{ ended: null }`.
+      async () => null,
+    ),
+    onHoldChanged: (
+      cb: (event: ToolHoldChangedEvent) => void,
+      pin?: OpenProjectBinding | null,
+    ): (() => void) => subscribeToolHoldEvents(cb, pin),
     /** An agent asking this desktop to show a surface of its chat. */
     onShowRequest: (
       cb: (request: WorkToolShowRequest) => void,
@@ -17074,6 +17151,10 @@ const adeBridge = {
     undoLearned: async (args: CtoUndoLearnedArgs, pin?: OpenProjectBinding | null): Promise<CtoUndoLearnedResult> =>
       callPinnedOrBoundRuntimeActionOr(pin, "cto_memory", "undoLearned", { args }, () =>
         ipcRenderer.invoke(IPC.ctoUndoLearned, args),
+      ),
+    tidyMemory: async (args: CtoTidyMemoryArgs, pin?: OpenProjectBinding | null): Promise<CtoTidyMemoryResult> =>
+      callPinnedOrBoundRuntimeActionOr(pin, "cto_memory", "tidy", { args }, () =>
+        ipcRenderer.invoke(IPC.ctoTidyMemory, args),
       ),
     searchMemoryArchive: async (
       args: CtoArchiveQuery,

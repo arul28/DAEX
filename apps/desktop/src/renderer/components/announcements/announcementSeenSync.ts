@@ -3,8 +3,10 @@ import {
   ANNOUNCEMENTS_SEEN_SETTING_KEY,
   normalizeSeenAnnouncements,
   seenAnnouncementsCover,
+  type SeenAnnouncementsMap,
 } from "../../../shared/announcementsSeen";
 import { createAccountValueSync, useAccountValueSync } from "../../lib/accountValueSync";
+import { isWebClientMode } from "../../lib/webClientMode";
 import { createLocalStore, storedRecord } from "../../onboarding/localStore";
 import { setUnaskedAccountCreatedAt } from "../../onboarding/unaskedBudget";
 import {
@@ -15,16 +17,20 @@ import {
 } from "./announcementSeen";
 
 /**
- * Keeps the "What's new" seen pages on the account, so a page seen on the
+ * Keeps the "What's new" seen pages on the account, so a page seen on one
  * desktop does not show again in ADE Web or on another computer.
  *
  * One account setting (`announcements.seen`, account-wide) holds the union of
- * every computer's seen pages. A pass reads it, adds what it holds to this
- * computer's copy, and writes the union back when this computer knows a page
- * the account does not. So a local "seen" always wins, and nothing is ever
- * taken away. Two computers that write at once can drop one page from the
- * account copy; each one's next pass puts it back, and its own local copy
- * never forgets it.
+ * desktop computers' seen pages. On desktop, a pass reads it, adds what it
+ * holds to this computer's copy, and writes the union back when this computer
+ * knows a page the account does not.
+ *
+ * Non-desktop surfaces (ADE Web and browser-mock previews) are strictly
+ * read-only for account-wide `announcements.seen`: `deploy-web.yml` ships
+ * `main` to ADE Web before Desktop releases ship, and desktop-only pages must
+ * never be marked seen by a browser session. ADE Web still merges remote
+ * desktop seen marks into its own localStorage so features already seen on
+ * Desktop do not repeat in the browser.
  *
  * The local copy is per computer and an account is not: pages this computer
  * saw under another account stay seen here but are never written to this one
@@ -65,6 +71,38 @@ function accountMarkFor(userId: string): AccountMark {
   return next;
 }
 
+/** True when running on ADE Web or a browser-mock preview rather than the Electron desktop app. */
+function isNonDesktopAnnouncementSurface(): boolean {
+  if (isWebClientMode()) return true;
+  return typeof window !== "undefined" && window.__adeBrowserMock === true;
+}
+
+/**
+ * Computes what to write back to account-wide `announcements.seen`, or `null`
+ * when nothing should be written.
+ *
+ * Non-desktop surfaces (ADE Web / browser mock) never write account-wide seen
+ * marks back to the account so features deployed early on `main` to ADE Web
+ * (and desktop-only pages) are never hidden before Desktop ships them.
+ */
+export function computeSeenAnnouncementsAccountWrite({
+  remote,
+  merged,
+  foreign,
+  isWebSurface,
+}: {
+  remote: SeenAnnouncementsMap;
+  merged: SeenAnnouncementsMap;
+  foreign: ReadonlySet<string>;
+  isWebSurface: boolean;
+}): SeenAnnouncementsMap | null {
+  if (isWebSurface) return null;
+  const own = Object.fromEntries(
+    Object.entries(merged).filter(([id]) => !foreign.has(id) || id in remote),
+  );
+  return seenAnnouncementsCover(remote, own) ? null : own;
+}
+
 const seenSync = createAccountValueSync({
   key: ANNOUNCEMENTS_SEEN_SETTING_KEY,
   timeoutMs: PASS_TIMEOUT_MS,
@@ -80,8 +118,13 @@ const seenSync = createAccountValueSync({
     const remote = normalizeSeenAnnouncements(value);
     const merged = mergeSeenAnnouncementsFromAccount(remote);
     const foreign = new Set(accountMarkFor(userId).foreign);
-    const own = Object.fromEntries(Object.entries(merged).filter(([id]) => !foreign.has(id) || id in remote));
-    return { write: seenAnnouncementsCover(remote, own) ? null : own };
+    const write = computeSeenAnnouncementsAccountWrite({
+      remote,
+      merged,
+      foreign,
+      isWebSurface: isNonDesktopAnnouncementSurface(),
+    });
+    return { write };
   },
 });
 

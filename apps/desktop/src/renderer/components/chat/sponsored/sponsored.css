@@ -293,16 +293,18 @@
 .ade-sponsored-inline .ade-sponsored-why { display: inline-flex; width: 18px; height: 18px; margin-left: 6px; vertical-align: middle; }
 .ade-sponsored-inline .ade-sponsored-why + .ade-sponsored-hide { margin-left: 2px; }
 
-/* Bottom-left sidebar sponsored card (`SponsoredSidebarCard.tsx`): quiet, compact, native to the sidebar. */
+/* Bottom-left sidebar sponsored card (`SponsoredSidebarCard.tsx`): flush full-width rectangle anchored above the footer. */
 .ade-sponsored-sidebar-wrap {
-  padding: 6px 8px 4px;
+  padding: 0;
   flex-shrink: 0;
 }
 .ade-sponsored--sidebar {
   margin-top: 0;
-  padding: 8px 9px;
+  padding: 10px 12px;
   gap: 3px;
-  border-radius: 9px;
+  border: 0;
+  border-top: 1px solid var(--shell-sidebar-separator, var(--kit-rule));
+  border-radius: 0;
   font-size: 11.5px;
 }
 .ade-sponsored-sidebar-head {

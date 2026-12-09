@@ -29,6 +29,8 @@ import {
   type CtoSkillFile,
   type CtoUndoLearnedArgs,
   type CtoUndoLearnedResult,
+  type CtoTidyMemoryArgs,
+  type CtoTidyMemoryResult,
   type CtoArchiveQuery,
   type CtoArchivePage,
   type CtoRecallArchivedArgs,
@@ -1203,6 +1205,13 @@ function createWorkToolsNamespace(call: MiscCall): AdeNamespace<"workTools"> {
     readBrowserTabFrame: (args: unknown) => call("workTools.readBrowserTabFrame", args, null),
     sendBrowserTabInput: (args: unknown) => call("workTools.sendBrowserTabInput", args, { ok: false }),
     noteWatching: async (_pin: unknown, tool?: string) => { await call("workTools.noteWatching", { tool }, null); },
+    // Take over and hand back, through the same commands the phone uses. The
+    // web client hears a hold change through the chat's hand-off card, so it
+    // subscribes to no runtime stream here.
+    listHolds: (args: unknown) => call("workTools.listHolds", args, { holds: [] }),
+    takeOver: (args: unknown) => call("workTools.takeOver", args, null),
+    handBack: (args: unknown) => call("workTools.handBack", args, null),
+    onHoldChanged: () => () => {},
     // The web client has no browser to light up.
     listDevServers: async () => ({ servers: [] }),
     onDevServer: () => () => {},
@@ -1264,6 +1273,7 @@ const CTO_PINNED_MEMBER_ARG_INDEX: Record<string, number> = {
   writeSkill: 1,
   deleteSkill: 1,
   undoLearned: 1,
+  tidyMemory: 1,
   searchMemoryArchive: 1,
   recallArchivedNote: 1,
   getLinearConnectionStatus: 0,
@@ -1371,6 +1381,12 @@ function createCtoNamespace(
       "cto.undoLearned",
       args,
       unavailableOnHost(`Undo isn't available on the connected ${BRAND.NAME} host.`),
+      false,
+    ),
+    tidyMemory: (args: CtoTidyMemoryArgs) => call<CtoTidyMemoryResult>(
+      "cto.tidyMemory",
+      args,
+      unavailableOnHost(`Tidy needs a newer ${BRAND.NAME} on the connected host.`),
       false,
     ),
     // An older host has no archive: the section stays hidden rather than erroring.

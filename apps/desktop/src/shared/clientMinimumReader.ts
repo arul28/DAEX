@@ -3,6 +3,7 @@ import {
   CLIENT_MINIMUM_PATH,
   type ClientMinimumResponse,
 } from "../../../account-directory/src/clientMinimumContract";
+import { buildTrafficCopHeaders } from "./trafficCopClient";
 import { CLIENT_MINIMUM_FRESH_MS } from "./clientUpdateGate";
 
 /**
@@ -116,16 +117,32 @@ export function parseClientMinimumBody(body: unknown): ClientMinimumResponse | n
   };
 }
 
-/** One bounded, credential-free GET of `${baseUrl}/client/minimum`. Throws on anything but a 2xx JSON answer. */
+/**
+ * One bounded GET of `${baseUrl}/client/minimum` (with optional `?platform=...`
+ * and Bearer auth when signed in so the server clamps the minimum to the
+ * account's rollout ring). Throws on anything but a 2xx JSON answer.
+ */
 export async function fetchClientMinimumBody(
   baseUrl: string,
-  options: { fetchImpl?: typeof fetch; timeoutMs?: number } = {},
+  options: {
+    fetchImpl?: typeof fetch;
+    timeoutMs?: number;
+    platform?: string | null;
+    accessToken?: string | null;
+    machineKey?: string | null;
+  } = {},
 ): Promise<unknown> {
   const base = baseUrl.trim().replace(/\/+$/, "");
   if (!base) throw new Error("client_minimum_no_directory");
-  const response = await (options.fetchImpl ?? fetch)(`${base}${CLIENT_MINIMUM_PATH}`, {
+  const platform = options.platform?.trim();
+  const query = platform ? `?platform=${encodeURIComponent(platform)}` : "";
+  const headers = buildTrafficCopHeaders(
+    { accessToken: options.accessToken, machineKey: options.machineKey },
+    { accept: "application/json" },
+  );
+  const response = await (options.fetchImpl ?? fetch)(`${base}${CLIENT_MINIMUM_PATH}${query}`, {
     method: "GET",
-    headers: { accept: "application/json" },
+    headers,
     credentials: "omit",
     referrerPolicy: "no-referrer",
     cache: "no-store",

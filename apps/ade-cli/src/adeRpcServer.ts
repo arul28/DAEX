@@ -71,6 +71,11 @@ import { externalChatContext, externalChatLatestTurn } from "../../desktop/src/m
 import path from "node:path";
 import { EXTERNAL_SESSION_PROVIDERS } from "../../desktop/src/shared/types/externalSessions";
 import {
+  humanHoldActiveData,
+  humanHoldActiveMessage,
+  toolHoldKindForAction,
+} from "../../desktop/src/shared/types/toolHolds";
+import {
   desktopProductName,
   LINUX_DESKTOP_SETUP_USER_STEP,
   MAC_DESKTOP_LANE_FREE_ACTIONS,
@@ -179,6 +184,7 @@ import {
   type MergeMethod,
   type AppNavigationRequest,
   CTO_ARCHIVE_KINDS,
+  CTO_TIDY_STALE_DAYS,
 } from "../../desktop/src/shared/types";
 import type { PrCheck, PrChecksStatus, PrComment, PrReviewThread } from "../../desktop/src/shared/types/prs";
 import type { LaneEnvInitProgress } from "../../desktop/src/shared/types/config";
@@ -1620,6 +1626,17 @@ const CTO_OPERATOR_TOOL_SPECS: ToolSpec[] = [
       properties: {
         id: { type: "integer", minimum: 1 },
         scope: { type: "string", enum: ["project", "user"] }
+      }
+    }
+  },
+  {
+    name: "tidyMemory",
+    description: `Tidy the CTO's memory when the person asks: fold duplicate rules and notes, move notes unused for ${CTO_TIDY_STALE_DAYS} days to the archive, clear long-finished open work. Only ever smaller; the person gets a "Tidied memory" row with Undo all. consolidate: true adds one small helper-model merge pass on a turn the person typed, refused unless it shrinks.`,
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        consolidate: { type: "boolean" }
       }
     }
   },
@@ -3390,7 +3407,11 @@ async function prepareCallerWorkCopy(
       patchBase64: typeof remoteWork.patchBase64 === "string" ? remoteWork.patchBase64 : null,
       branch: asOptionalTrimmedString(remoteWork.branch),
       machineName,
-    }, isRemoteWorkSyncMode(remoteWork.sync) ? remoteWork.sync : "sync", prepareOptions);
+    }, isRemoteWorkSyncMode(remoteWork.sync) ? remoteWork.sync : "sync", {
+      ...prepareOptions,
+      // `--code as-is` (`reportHead`, cliRemoteWork.ts): the answer says which commit the copy is on.
+      ...(remoteWork.reportHead === true ? { describeCopy: true } : {}),
+    });
   } catch (error) {
     if (error instanceof RemoteWorkError) throw new JsonRpcError(JsonRpcErrorCode.invalidParams, error.message, { code: error.code });
     throw error;
@@ -3401,6 +3422,16 @@ async function prepareCallerWorkCopy(
 
 /** How many of the files a sync kept in place an answer names. */
 const REMOTE_WORK_KEPT_FILES_SHOWN = 20;
+
+/** What a prepared copy adds to an answer's `workCopy`: files its sync kept in place, and (`--code as-is`) its commit. */
+type RemoteWorkCopyExtras = { keptFiles?: string[]; copyHead?: RemoteWorkPrepareResult["copyHead"] };
+
+function remoteWorkCopyExtras(prepared: Pick<RemoteWorkPrepareResult, "keptFiles" | "copyHead">): RemoteWorkCopyExtras {
+  return {
+    ...(prepared.keptFiles.length ? { keptFiles: prepared.keptFiles.slice(0, REMOTE_WORK_KEPT_FILES_SHOWN) } : {}),
+    ...(prepared.copyHead !== undefined ? { copyHead: prepared.copyHead } : {}),
+  };
+}
 
 /**
  * A device action (`ios_simulator`, `android_emulator`) from a chat on another
@@ -3420,19 +3451,19 @@ function remoteWorkDeviceScope(
   const { remoteWork, laneId: _laneId, projectRoot: _projectRoot, ...rest } = deviceArgs;
   const laneId = remoteWorkLaneIdFor(workCopyOwner(session));
   const request = { ...(remoteWork as Record<string, unknown>), ...(sync ? { sync } : {}) };
-  // Files made in the copy that its sync kept in place, for the answer.
-  let keptFiles: string[] = [];
+  // What the prepared copy adds to the answer's `workCopy`.
+  let extras: RemoteWorkCopyExtras = {};
   return {
     rest,
     laneId,
     copyExists: (): boolean => findRemoteWorkCopyForLane(runtime.projectRoot, laneId) !== null,
     prepare: async (): Promise<() => void> => {
       const { prepared } = await prepareCallerWorkCopy(runtime, session, request, prepareOptions);
-      keptFiles = prepared.keptFiles;
+      extras = remoteWorkCopyExtras(prepared);
       return prepared.done;
     },
     withWorkCopy: (value: unknown): unknown => (isRecord(value)
-      ? { ...value, workCopy: { laneId, ...(keptFiles.length ? { keptFiles: keptFiles.slice(0, REMOTE_WORK_KEPT_FILES_SHOWN) } : {}) } }
+      ? { ...value, workCopy: { laneId, ...extras } }
       : value),
   };
 }
@@ -3571,7 +3602,7 @@ async function prepareRemoteWorkShell(
   ptyArgs: Record<string, unknown>,
 ): Promise<{
   args: Record<string, unknown>;
-  workCopy: { path: string; created: boolean; synced: boolean; laneId: string; keptFiles?: string[]; scratch?: true };
+  workCopy: { path: string; created: boolean; synced: boolean; laneId: string; scratch?: true } & RemoteWorkCopyExtras;
   done: () => void;
   /** A `--scratch` run's temporary folder, removed when its shell ends. */
   scratchDir: string | null;
@@ -3654,7 +3685,7 @@ async function prepareRemoteWorkShell(
       created: prepared.created,
       synced: prepared.synced,
       laneId,
-      ...(prepared.keptFiles.length ? { keptFiles: prepared.keptFiles.slice(0, REMOTE_WORK_KEPT_FILES_SHOWN) } : {}),
+      ...remoteWorkCopyExtras(prepared),
     },
     done: prepared.done,
     scratchDir: null,
@@ -5030,6 +5061,32 @@ function scopeWorkToolsAdeActionArgs(
   }
   // The desktop's once-a-minute "still watching" for a cloud computer; carries no lane.
   if (action === "noteWatching") return workToolsArgs;
+  if (action === "takeOver" || action === "handBack") {
+    // Taking a tool from the agent and giving it back are the person's moves:
+    // an agent ending a hold would be ending the hand-off it asked for.
+    if (!isUserClient) {
+      scopeAccessDenied(`work_tools.${action} is the person's: they press Take over and Hand back`, method);
+    }
+    return workToolsArgs;
+  }
+  if (action === "handoff" || action === "waitForHandBack" || action === "cancelHandoff" || action === "listHolds") {
+    // An agent hands over, waits on and reads only its OWN chat's tools. A
+    // human at a terminal is a user client and names the chat with --session.
+    if (isUserClient) return workToolsArgs;
+    const ownChatSessionId = asOptionalTrimmedString(session.identity.chatSessionId);
+    if (!ownChatSessionId) {
+      scopeAccessDenied(`work_tools.${action} needs the chat it runs in`, method);
+    }
+    const askedFor = asOptionalTrimmedString(workToolsArgs.chatSessionId);
+    if (askedFor && askedFor !== ownChatSessionId) {
+      scopeAccessDenied(`work_tools.${action} can only use this agent's own chat`, method);
+    }
+    return {
+      ...workToolsArgs,
+      chatSessionId: ownChatSessionId,
+      laneId: resolveChatSessionLaneId(runtime, session) ?? null,
+    };
+  }
   if (action === "readBrowserTabFrame" || action === "sendBrowserTabInput") {
     // A person watching (or driving) a tab from another machine. An agent
     // reads pages with `ade browser observe` and acts with its own commands,
@@ -5853,6 +5910,12 @@ export const APP_CONTROL_AGENT_DRIVING_ACTIONS = new Set<string>(
 // driving a tab carries none of the ownership or access checks agent browser
 // commands keep, so the CTO's cross-lane read carve-out must not reach them.
 const WORK_TOOLS_ALWAYS_SCOPED_ACTIONS = new Set([
+  "takeOver",
+  "handBack",
+  "handoff",
+  "waitForHandBack",
+  "cancelHandoff",
+  "listHolds",
   "setActiveTool",
   "show",
   "acknowledgeShow",
@@ -8393,6 +8456,31 @@ async function runTool(args: {
     }
     // Last, on the very object dispatched (positional args were refused above).
     if (personMarkedDraftAction) scopedObjectArgs = withDraftPersonMark(session, scopedObjectArgs);
+    // Take over / hand back: a tool in the person's hands is refused to every
+    // agent here, whichever provider runs it, because every agent command on a
+    // tool passes this line. Not the person's own desktop, which drives the tool
+    // it holds through these same actions.
+    if (!mayUseUserOnlyActions(session) && toolHoldKindForAction(domain, action)) {
+      const dispatched = dispatchArgsList ? dispatchArgsList[0] : hasScalarArg ? dispatchScalarArg : scopedObjectArgs;
+      const record = isRecord(dispatched) ? dispatched : {};
+      // The shell's own chat and lane first: an agent cannot name another
+      // chat to get past its own hold. The ones it names are checked too, so
+      // driving another lane's device runs into that lane's hold.
+      const ownChat = asOptionalTrimmedString(session.identity.chatSessionId);
+      const ownLane = ownChat ? resolveChatSessionLaneId(runtime, session) ?? null : null;
+      const namedChat = asOptionalTrimmedString(record.chatSessionId);
+      const namedLane = asOptionalTrimmedString(record.laneId);
+      const blocking = (chatSessionId: string | null, laneId: string | null) =>
+        runtime.workToolsStateService?.blockingToolHold({ domain, action, chatSessionId, laneId }) ?? null;
+      const hold = blocking(ownChat ?? namedChat, ownLane ?? namedLane)
+        ?? (namedChat || namedLane ? blocking(namedChat ?? ownChat, namedLane ?? ownLane) : null);
+      if (hold) throw new JsonRpcError(JsonRpcErrorCode.policyDenied, humanHoldActiveMessage(hold), humanHoldActiveData(hold));
+    }
+    if (domain === "work_tools" && (action === "handoff" || action === "waitForHandBack")) {
+      // Set here, never taken from the caller: a killed `daex ui wait` stops waiting.
+      const { connectionSignal: _callerSupplied, ...waitArgs } = scopedObjectArgs;
+      scopedObjectArgs = session.connectionSignal ? { ...waitArgs, connectionSignal: session.connectionSignal } : waitArgs;
+    }
     const drivenDevice = isUserClient
       ? null
       : domain === "ios_simulator" && APPLE_AGENT_DRIVING_ACTIONS.has(action)

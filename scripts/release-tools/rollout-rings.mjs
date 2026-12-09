@@ -1,0 +1,453 @@
+#!/usr/bin/env node
+// Owner CLI for DAEX (and app-agnostic) staged rollout rings and instant kill switch.
+// Talks to `/updates/admin/*` on apps/account-directory using CLOUD_OWNER_TOKEN.
+//
+// Run under DAEX secrets so the owner token is never printed:
+//   ade secrets exec --env CLOUD_OWNER_TOKEN -- node scripts/release-tools/rollout-rings.mjs status
+//
+// Examples:
+//   node scripts/release-tools/rollout-rings.mjs assign-account arul@example.com founder --note "Arul"
+//   node scripts/release-tools/rollout-rings.mjs pin-release beta founder 1.2.143-beta.1 --from-github
+//   node scripts/release-tools/rollout-rings.mjs promote-ring beta founder friends
+//   node scripts/release-tools/rollout-rings.mjs promote-ring beta friends default
+//   node scripts/release-tools/rollout-rings.mjs revoke 1.2.143-beta.1 --reason "boot crash"
+//   node scripts/release-tools/rollout-rings.mjs halt --track beta --ring default --reason "investigating"
+//   node scripts/release-tools/rollout-rings.mjs resume --track beta --ring default
+//   node scripts/release-tools/rollout-rings.mjs pinned-tags --json
+
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const DEFAULT_ORIGIN = "https://account.ade-app.dev";
+const DEFAULT_APP_ID = "daex";
+const DEFAULT_REPO = "arul28/DAEX";
+const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
+const GITHUB_FEED_FILES = [
+  { platform: "darwin", filename: "latest-mac.yml" },
+  { platform: "win32", filename: "latest.yml" },
+  { platform: "linux-x64", filename: "latest-linux.yml" },
+  { platform: "linux-arm64", filename: "latest-linux-arm64.yml" },
+];
+
+const USAGE = `Usage: node scripts/release-tools/rollout-rings.mjs <command> [args] [flags]
+
+Commands:
+  status [--app daex] [--json]
+      Show active ring pins, account assignments, halts, revocations, and pinned tags.
+
+  pinned-tags [--app daex|*] [--json]
+      Print every version/tag currently pinned in update_rings (for CI prune exemptions).
+
+  assign-account <email|user_id> <ring> [--note "..."] [--app daex]
+      Assign an account to a rollout ring (e.g. founder, friends).
+
+  remove-account <email|user_id> [--app daex]
+      Remove an account's ring assignment (returns it to default).
+
+  pin-release <stable|beta> <ring> <version> [options]
+      Pin a release version + manifest bodies to a ring:
+        --from-github                 Fetch & absolutize latest-*.yml & release-manifest.json from GitHub tag v<version>
+        --repo <owner/name>           GitHub repo for --from-github (default ${DEFAULT_REPO})
+        --platform <plat>             Single platform: darwin|win32|linux-x64|linux-arm64|* (default *)
+        --yml-file <path>             Path to electron-updater YAML file
+        --json-file <path>            Path to release-manifest.json / beta.json
+        --app <appId>                 App ID (default ${DEFAULT_APP_ID})
+
+  unpin-release <stable|beta> <ring> [--platform <plat>] [--app daex]
+      Remove a ring pin (one platform, or all platforms if --platform is omitted).
+
+  promote-ring <stable|beta> <fromRing> <toRing> [--platforms p1,p2] [--app daex]
+      Atomically copy all pinned platform manifests from <fromRing> to <toRing>.
+
+  revoke <version> [--platform *|darwin|win32|linux-x64|linux-arm64] [--reason "..."] [--app daex]
+      Instantly revoke a release version (blocks serving & pushes to clients on next poll).
+
+  unrevoke <version> [--platform *|darwin|win32|linux-x64|linux-arm64] [--app daex]
+      Lift a release revocation.
+
+  halt [--track stable|beta|*] [--ring *|founder|friends|default] [--reason "..."] [--app daex]
+      Instantly halt updates for the specified track/ring scope (defaults to * / *).
+
+  resume [--track stable|beta|*] [--ring *|founder|friends|default] [--app daex]
+      Resume updates for the specified track/ring scope.
+
+Environment:
+  CLOUD_OWNER_TOKEN    Required owner bearer token.
+  ADE_ACCOUNT_ORIGIN   Worker origin (default ${DEFAULT_ORIGIN}; HTTPS or localhost HTTP only).`;
+
+function resolveOrigin(raw) {
+  const origin = (raw || DEFAULT_ORIGIN).replace(/\/+$/, "");
+  let parsed;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    throw new Error(`ADE_ACCOUNT_ORIGIN is not a valid URL: ${origin}`);
+  }
+  const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(parsed.hostname);
+  if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && loopback)) {
+    throw new Error("ADE_ACCOUNT_ORIGIN must use https:// (or http:// to localhost) so CLOUD_OWNER_TOKEN is never sent in the clear.");
+  }
+  return origin;
+}
+
+export function validateGithubRepo(repo) {
+  const trimmed = String(repo ?? "").trim();
+  const [owner, name] = trimmed.split("/");
+  if (!REPO_PATTERN.test(trimmed) || !owner || !name || owner === "." || owner === ".." || name === "." || name === "..") {
+    throw new Error(`Invalid GitHub repo "${repo}": expected owner/name.`);
+  }
+  return trimmed;
+}
+
+/**
+ * Rewrites relative `url:` / `path:` asset references inside electron-builder
+ * YAML manifests to absolute GitHub release download URLs so `electron-updater`
+ * downloads binaries from GitHub rather than `/updates/feed/<track>/`.
+ */
+export function absolutizeYmlUrls(yml, releaseBaseUrl) {
+  const base = releaseBaseUrl.endsWith("/") ? releaseBaseUrl : `${releaseBaseUrl}/`;
+  const linePattern = /^(\s*(?:-\s*)?(?:url|path)\s*:\s*)(?:'([^'\r\n]*)'|"([^"\r\n]*)"|([^\r\n#]*?))(\s*(?:#.*)?)$/;
+  return yml
+    .split(/\r?\n/)
+    .map((line) => {
+      const match = linePattern.exec(line);
+      if (!match) return line;
+      const prefix = match[1] ?? "";
+      const quote = match[2] !== undefined ? "'" : match[3] !== undefined ? '"' : "";
+      const value = (match[2] ?? match[3] ?? match[4] ?? "").trim();
+      const suffix = match[5] ?? "";
+      if (!value || /^https?:\/\//i.test(value)) return line;
+      if (value.includes("/") || value.includes("\\") || value === "." || value === "..") {
+        throw new Error(`Refusing non-bare relative asset path in YAML: ${value}`);
+      }
+      return `${prefix}${quote}${base}${encodeURIComponent(value)}${quote}${suffix}`;
+    })
+    .join("\n");
+}
+
+const VALUE_FLAGS = new Set([
+  "app",
+  "note",
+  "platform",
+  "platforms",
+  "yml-file",
+  "json-file",
+  "repo",
+  "reason",
+  "track",
+  "ring",
+]);
+
+const BOOLEAN_FLAGS = new Set(["json", "from-github", "help"]);
+
+export function parseCliArgs(argv) {
+  const positionals = [];
+  const flags = {};
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "-h") {
+      flags.help = true;
+      continue;
+    }
+    if (!arg.startsWith("--")) {
+      positionals.push(arg);
+      continue;
+    }
+    const name = arg.slice(2);
+    if (BOOLEAN_FLAGS.has(name)) {
+      flags[name] = true;
+      continue;
+    }
+    if (!VALUE_FLAGS.has(name)) {
+      throw new Error(`Unknown flag: --${name}`);
+    }
+    const value = argv[i + 1];
+    if (value === undefined || value.startsWith("--")) {
+      throw new Error(`--${name} requires a value`);
+    }
+    flags[name] = value;
+    i += 1;
+  }
+  return { command: positionals[0] ?? "help", args: positionals.slice(1), flags };
+}
+
+function accountPayload(account) {
+  const trimmed = String(account ?? "").trim();
+  if (!trimmed) throw new Error("Account email or Clerk userId is required.");
+  return trimmed.includes("@") ? { email: trimmed.toLowerCase() } : { userId: trimmed };
+}
+
+async function apiCall(origin, token, method, routePath, body) {
+  const headers = {
+    authorization: `Bearer ${token}`,
+    accept: "application/json",
+  };
+  if (body !== undefined) headers["content-type"] = "application/json";
+  const response = await fetch(`${origin}${routePath}`, {
+    method,
+    headers,
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    signal: AbortSignal.timeout(20_000),
+  });
+  const text = await response.text();
+  let parsed = null;
+  try {
+    parsed = text ? JSON.parse(text) : null;
+  } catch {
+    parsed = null;
+  }
+  if (!response.ok) {
+    const detail = parsed?.error?.message ?? parsed?.error ?? text ?? `HTTP ${response.status}`;
+    throw new Error(`${method} ${routePath} failed (${response.status}): ${detail}`);
+  }
+  return parsed;
+}
+
+async function fetchGithubAssetText(repo, tag, filename) {
+  const url = `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(filename)}`;
+  const response = await fetch(url, {
+    redirect: "follow",
+    signal: AbortSignal.timeout(20_000),
+  });
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error(`GitHub download ${url} answered HTTP ${response.status}`);
+  return await response.text();
+}
+
+async function buildGithubPlatforms(rawRepo, version) {
+  const repo = validateGithubRepo(rawRepo);
+  const cleanVersion = version.trim().replace(/^v/i, "");
+  const tag = `v${cleanVersion}`;
+  const releaseBaseUrl = `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}/`;
+  const manifestJsonText = await fetchGithubAssetText(repo, tag, "release-manifest.json");
+  const manifestJson = manifestJsonText ? JSON.parse(manifestJsonText) : null;
+  const platforms = [];
+  if (manifestJson) {
+    platforms.push({ platform: "*", manifestYml: null, manifestJson });
+  }
+  for (const spec of GITHUB_FEED_FILES) {
+    const yml = await fetchGithubAssetText(repo, tag, spec.filename);
+    if (yml) {
+      platforms.push({
+        platform: spec.platform,
+        manifestYml: absolutizeYmlUrls(yml, releaseBaseUrl),
+        manifestJson,
+      });
+    }
+  }
+  if (platforms.length === 0) {
+    throw new Error(`No release assets (release-manifest.json or latest-*.yml) found on GitHub tag ${tag} in ${repo}.`);
+  }
+  return platforms;
+}
+
+function printStatus(data) {
+  console.log(`Rollout Rings Status (app: ${data.appId})`);
+  console.log("");
+  console.log("Pinned Rings:");
+  if (!data.rings?.length) {
+    console.log("  (none — serving GitHub fallback)");
+  } else {
+    for (const ring of data.rings) {
+      const assets = [ring.hasManifestYml ? "yml" : null, ring.hasManifestJson ? "json" : null].filter(Boolean).join("+") || "none";
+      console.log(`  [${ring.track}] ${ring.ringName.padEnd(10)} ${ring.platform.padEnd(12)} -> ${ring.targetVersion} (${assets})`);
+    }
+  }
+  console.log("");
+  console.log("Account Assignments:");
+  if (!data.assignments?.length) {
+    console.log("  (none)");
+  } else {
+    for (const row of data.assignments) {
+      console.log(`  ${row.ringName.padEnd(10)} ${row.userId}${row.note ? `  (${row.note})` : ""}`);
+    }
+  }
+  console.log("");
+  const activeHalts = (data.halts ?? []).filter((h) => h.halted);
+  console.log("Active Halts:");
+  if (!activeHalts.length) {
+    console.log("  (none)");
+  } else {
+    for (const halt of activeHalts) {
+      console.log(`  track=${halt.track} ring=${halt.ringName}${halt.reason ? ` — ${halt.reason}` : ""}`);
+    }
+  }
+  console.log("");
+  console.log("Revoked Releases:");
+  if (!data.revokedReleases?.length) {
+    console.log("  (none)");
+  } else {
+    for (const rev of data.revokedReleases) {
+      console.log(`  ${rev.version} (${rev.platform})${rev.reason ? ` — ${rev.reason}` : ""}`);
+    }
+  }
+  console.log("");
+  console.log(`Pinned Tags (${data.pinnedTags?.length ?? 0}): ${(data.pinnedTags ?? []).join(", ") || "(none)"}`);
+}
+
+const COMMANDS = {
+  status: async ({ call, appId }) => {
+    const data = await call("GET", `/updates/admin/status?appId=${encodeURIComponent(appId)}`);
+    return { data, print: () => printStatus(data) };
+  },
+  "pinned-tags": async ({ call, appId }) => {
+    const data = await call("GET", `/updates/admin/pinned-tags?appId=${encodeURIComponent(appId)}`);
+    return { data, print: () => { for (const tag of data.tags ?? []) console.log(tag); } };
+  },
+  "assign-account": async ({ call, appId, args, flags }) => {
+    const [account, ringName] = args;
+    if (!account || !ringName) throw new Error("Usage: assign-account <email|user_id> <ring> [--note \"...\"]");
+    const data = await call("POST", "/updates/admin/assign-account", {
+      appId,
+      ...accountPayload(account),
+      ringName,
+      ...(flags.note ? { note: flags.note } : {}),
+    });
+    return { data, print: () => console.log(`Assigned ${data.assigned.map((a) => a.userId).join(", ")} -> ring '${ringName}' (${appId}).`) };
+  },
+  "remove-account": async ({ call, appId, args }) => {
+    const [account] = args;
+    if (!account) throw new Error("Usage: remove-account <email|user_id>");
+    const data = await call("POST", "/updates/admin/remove-account", { appId, ...accountPayload(account) });
+    return { data, print: () => console.log(`Removed ${data.userIds.join(", ")} from custom ring (${data.removed} row(s) removed).`) };
+  },
+  "pin-release": async ({ call, appId, args, flags }) => {
+    const [track, ringName, version] = args;
+    if (!track || !ringName || !version) {
+      throw new Error("Usage: pin-release <stable|beta> <ring> <version> [--from-github | --platform <p> --yml-file <f> --json-file <f>]");
+    }
+    const repo = validateGithubRepo(flags.repo ?? DEFAULT_REPO);
+    const cleanVersion = version.trim().replace(/^v/i, "");
+    const releaseBaseUrl = `https://github.com/${repo}/releases/download/${encodeURIComponent(`v${cleanVersion}`)}/`;
+    const payload = flags["from-github"]
+      ? { appId, track, ringName, targetVersion: version, platforms: await buildGithubPlatforms(repo, version) }
+      : {
+          appId,
+          track,
+          ringName,
+          targetVersion: version,
+          platform: flags.platform ?? "*",
+          manifestYml: flags["yml-file"]
+            ? absolutizeYmlUrls(fs.readFileSync(flags["yml-file"], "utf8"), releaseBaseUrl)
+            : null,
+          manifestJson: flags["json-file"] ? JSON.parse(fs.readFileSync(flags["json-file"], "utf8")) : null,
+        };
+    const data = await call("POST", "/updates/admin/pin-release", payload);
+    return { data, print: () => console.log(`Pinned ${version} on [${track}] ring '${ringName}' (${data.pinned.map((p) => p.platform).join(", ")}).`) };
+  },
+  "unpin-release": async ({ call, appId, args, flags }) => {
+    const [track, ringName] = args;
+    if (!track || !ringName) throw new Error("Usage: unpin-release <stable|beta> <ring> [--platform <p>]");
+    const data = await call("POST", "/updates/admin/unpin-release", {
+      appId,
+      track,
+      ringName,
+      ...(flags.platform ? { platform: flags.platform } : {}),
+    });
+    return { data, print: () => console.log(`Unpinned [${track}] ring '${ringName}' (${data.removed} row(s) removed).`) };
+  },
+  "promote-ring": async ({ call, appId, args, flags }) => {
+    const [track, fromRing, toRing] = args;
+    if (!track || !fromRing || !toRing) throw new Error("Usage: promote-ring <stable|beta> <fromRing> <toRing>");
+    let platforms;
+    if (flags.platforms !== undefined) {
+      platforms = String(flags.platforms).split(",").map((p) => p.trim()).filter(Boolean);
+      if (platforms.length === 0) {
+        throw new Error("--platforms must list at least one platform name (or omit --platforms to promote all).");
+      }
+    }
+    const data = await call("POST", "/updates/admin/promote-ring", {
+      appId,
+      track,
+      fromRing,
+      toRing,
+      ...(platforms ? { platforms } : {}),
+    });
+    return { data, print: () => console.log(`Promoted [${track}] ${fromRing} -> ${toRing}: ${data.targetVersion} (${data.promoted.map((p) => p.platform).join(", ")}).`) };
+  },
+  revoke: async ({ call, appId, args, flags }) => {
+    const [version] = args;
+    if (!version) throw new Error("Usage: revoke <version> [--platform *] [--reason \"...\"]");
+    const data = await call("POST", "/updates/admin/revoke", {
+      appId,
+      version,
+      platform: flags.platform ?? "*",
+      ...(flags.reason ? { reason: flags.reason } : {}),
+    });
+    return { data, print: () => console.log(`REVOKED ${data.revoked.version} (${data.revoked.platform})${data.revoked.reason ? ` — ${data.revoked.reason}` : ""}.`) };
+  },
+  unrevoke: async ({ call, appId, args, flags }) => {
+    const [version] = args;
+    if (!version) throw new Error("Usage: unrevoke <version> [--platform *]");
+    const data = await call("POST", "/updates/admin/unrevoke", {
+      appId,
+      version,
+      platform: flags.platform ?? "*",
+    });
+    return { data, print: () => console.log(`Unrevoked ${version} (${flags.platform ?? "*"}): ${data.removed} row(s) removed.`) };
+  },
+  halt: async ({ call, appId, flags }) => {
+    const data = await call("POST", "/updates/admin/halt", {
+      appId,
+      track: flags.track ?? "*",
+      ringName: flags.ring ?? "*",
+      ...(flags.reason ? { reason: flags.reason } : {}),
+    });
+    return { data, print: () => console.log(`HALTED rollouts for app=${data.halt.appId} track=${data.halt.track} ring=${data.halt.ringName}${data.halt.reason ? ` — ${data.halt.reason}` : ""}.`) };
+  },
+  resume: async ({ call, appId, flags }) => {
+    const data = await call("POST", "/updates/admin/resume", {
+      appId,
+      track: flags.track ?? "*",
+      ringName: flags.ring ?? "*",
+    });
+    return {
+      data,
+      print: () => console.log(
+        `CLEARED halt scope for app=${data.halt.appId} track=${data.halt.track} ring=${data.halt.ringName} (broader '*' halts, if any, remain active; check 'status').`,
+      ),
+    };
+  },
+};
+
+async function main() {
+  const { command, args, flags } = parseCliArgs(process.argv.slice(2));
+  if (command === "help" || flags.help) {
+    console.log(USAGE);
+    return;
+  }
+  const handler = Object.hasOwn(COMMANDS, command) ? COMMANDS[command] : null;
+  if (!handler) throw new Error(`Unknown command: ${command}\n\n${USAGE}`);
+
+  const origin = resolveOrigin(process.env.ADE_ACCOUNT_ORIGIN);
+  const token = process.env.CLOUD_OWNER_TOKEN?.trim();
+  if (!token) {
+    throw new Error("CLOUD_OWNER_TOKEN is required. Run under: ade secrets exec --env CLOUD_OWNER_TOKEN -- node scripts/release-tools/rollout-rings.mjs ...");
+  }
+  const call = (method, routePath, body) => apiCall(origin, token, method, routePath, body);
+  const { data, print } = await handler({ call, appId: flags.app ?? DEFAULT_APP_ID, args, flags });
+  if (flags.json) console.log(JSON.stringify(data, null, 2));
+  else print();
+}
+
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  let entry = path.resolve(process.argv[1]);
+  let self = fileURLToPath(import.meta.url);
+  try {
+    entry = fs.realpathSync(entry);
+    self = fs.realpathSync(self);
+  } catch {
+    // Fall back to resolved paths if realpath fails.
+  }
+  return process.platform === "win32" ? entry.toLowerCase() === self.toLowerCase() : entry === self;
+}
+
+if (isMainModule()) {
+  main().catch((error) => {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exit(1);
+  });
+}

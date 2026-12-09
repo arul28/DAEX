@@ -152,7 +152,10 @@ A project that has only a `project.yml` (XcodeGen) is generated before the
 build when `xcodegen` is installed there; if it is not, the error says how.
 From Windows or Linux, `daex devices use "ios@<Mac>"` (or `--machine "<Mac>"`)
 reaches a Mac's simulator; see daex-computer-use `references/other-machines.md`.
-There `screenshot --out <path>` copies the shot back to this machine.
+There `screenshot --out <path>` copies the shot back to this machine. A build
+there syncs your code first; never add `--code as-is` to test your change: it
+builds whatever commit the Mac's copy is on (stderr warns when that is not
+your HEAD).
 
 Use `--no-build` when the app is already installed and you only want it in
 front. Use `relaunch` or `terminate` for an app that is already there.
@@ -300,9 +303,14 @@ For one command, `daex apple … --machine cloud`. What differs:
   answer gives the full log's link (2 hours) instead. While a build runs,
   `daex apple status` shows it (`build: … running N min`, its newest line and
   log link): a long build that is still printing is working, not stuck.
-  Builds wait up to 35 minutes; a new `launch`, or `stop`, cancels a build
-  still running, so it never holds up the next phone's build. On a phone that builds on itself, `--configuration`
-  is Debug or Release only (another is refused before a phone starts).
+  Builds wait up to 35 minutes; one build runs per phone at a time: a new
+  `launch` or `test` (also from another chat) cancels a build still running,
+  and `stop` cancels it, so it never holds up the next phone's build. If
+  that cancel fails while the old build still runs, the new one answers
+  `build_busy`: try again in a moment, or `stop` the phone. On a
+  phone that builds on itself, `--configuration` is Debug or Release only
+  (another is refused before a phone starts, unless the project's Metal
+  shaders move the build to a phone that takes any configuration).
   A project with Metal shaders (a
   `.metal` file, also in a Swift package such as SwiftTerm): `launch` builds
   it where Xcode has them, so its first build may move to another phone
@@ -403,6 +411,15 @@ This is worth saying plainly because the failure looks reasonable from the
 inside: you find a booted simulator, the guard tells you another chat owns it,
 and stopping to ask seems polite. It is not. It blocks the work for no reason
 and hands the human a decision they should never have been given.
+
+**A person's hold is the exception.** When the person presses **Take over** on
+the simulator (or the DAEX Cloud iPhone), every `daex apple` action that
+drives it fails with `human_hold_active`. That is not a busy device: do not
+make another one to get around it. Run `daex ui wait --text`, which prints
+their hand-back note, then observe again. When a step is truly theirs (an
+Apple ID password, a passkey), `daex apple handoff --reason "…" --text` hands
+the device over and waits; see `daex-computer-use` ("When the person takes
+over").
 
 ## Tests run on the lane's device
 

@@ -3,7 +3,7 @@ import { Alarm, ArrowsClockwise, Binoculars, CalendarBlank, CloudSlash, DotsThre
 import type { AgentChatScheduledWorkItem, OpenProjectBinding } from "../../../shared/types";
 import { isBareSessionMetaNudge } from "../../../shared/sessionMetaEvents";
 import { useMinuteClock } from "../../hooks/useMinuteClock";
-import { ipcErrorMessage } from "../../lib/format";
+import { formatShortAgo, ipcErrorMessage } from "../../lib/format";
 import { SettingsToggle } from "../settings/primitives";
 import { AnchoredMenu } from "../ui/AnchoredMenu";
 import { MENU_SURFACE_CLASS, MENU_WIDTH_CLASS } from "../ui/paneMenuTokens";
@@ -12,6 +12,7 @@ import { confirmDialog } from "../ui/dialog";
 import { cn } from "../ui/cn";
 import { CtoEmptyLine } from "./ctoSettingsUi";
 import { useCtoHomeBridge, type CtoHomeBridge } from "./ctoHomeBridge";
+import { CtoEventTriggerRows } from "./CtoEventTriggerRows";
 
 /**
  * The CTO's routines: everything it has scheduled on its own chat.
@@ -128,36 +129,27 @@ export function describeRoutineSchedule(item: AgentChatScheduledWorkItem, nowMs:
     return next ? `${cadence} · next ${next}` : cadence;
   }
   if (item.status === "fired" || item.status === "completed") {
-    const ago = describeAgo(item.lastRunAt, nowMs);
+    const ago = formatShortAgo(item.lastRunAt, nowMs);
     return ago ? `Ran ${ago}` : "Ran";
   }
   if (item.status === "cancelled") return "Cancelled";
   return describeWhen(item.nextRunAt, nowMs) ?? "Scheduled";
 }
 
-function describeAgo(iso: string | undefined, nowMs: number): string | null {
-  const at = iso ? Date.parse(iso) : Number.NaN;
-  if (!Number.isFinite(at)) return null;
-  const minutes = Math.round((nowMs - at) / 60_000);
-  if (minutes < 1) return "just now";
-  if (minutes < 60) return `${minutes} min ago`;
-  if (minutes < 60 * 24) return `${Math.round(minutes / 60)} h ago`;
-  return new Date(at).toLocaleDateString(undefined, { month: "short", day: "numeric" });
-}
-
 /**
- * How a routine's check last went: "failing", "no change 4 min ago" (the last
- * check woke nothing), or "checked 4 min ago" (it woke the routine's last run).
+ * How a routine's check last went: "failing", "checked 4 min ago · no changes
+ * (0 tokens)" (the last check woke nothing), or "checked 4 min ago" (it woke
+ * the routine's last run).
  */
 function describeRoutineCheck(item: AgentChatScheduledWorkItem, nowMs: number): string | null {
   if (item.checkFailing) return "failing";
   const checkedAt = item.lastCheckedAt ? Date.parse(item.lastCheckedAt) : Number.NaN;
-  const ago = describeAgo(item.lastCheckedAt, nowMs);
+  const ago = formatShortAgo(item.lastCheckedAt, nowMs);
   if (!Number.isFinite(checkedAt) || !ago) return null;
   const ranAt = item.lastRunAt ? Date.parse(item.lastRunAt) : Number.NaN;
   // A check that wakes carries its run's own time; a later one was quiet.
   const quiet = !Number.isFinite(ranAt) || checkedAt > ranAt;
-  return quiet ? `no change ${ago}` : `checked ${ago}`;
+  return quiet ? `checked ${ago} · no changes (0 tokens)` : `checked ${ago}`;
 }
 
 function routineTitle(item: AgentChatScheduledWorkItem): string {
@@ -182,7 +174,7 @@ function routineNote(item: AgentChatScheduledWorkItem, nowMs: number, running: b
   if (running) return { text: "Running now", tone: "accent" };
   const check = item.check?.trim();
   if (check && item.checkFailing) return { text: "Check failing · quiet until it passes", tone: "crit" };
-  const lastRun = describeAgo(item.lastRunAt, nowMs);
+  const lastRun = formatShortAgo(item.lastRunAt, nowMs);
   const outcome = item.outcomeSummary?.trim();
   if (outcome) return { text: lastRun ? `${outcome} · ${lastRun}` : outcome };
   if (check) return { text: lastRun ? `Quiet since it last woke ${lastRun}` : "Nothing new yet" };
@@ -243,7 +235,7 @@ function RoutineRow({
   ].filter(Boolean).join(" · ");
   const note = settings ? routineNote(item, nowMs, running) : running ? { text: "Running now", tone: "accent" as const } : null;
   const checkLine = check ? describeRoutineCheck(item, nowMs) : null;
-  const lastRun = describeAgo(item.lastRunAt, nowMs);
+  const lastRun = formatShortAgo(item.lastRunAt, nowMs);
   const state = running ? "running" : check && item.checkFailing ? "failing" : rowPaused || !pending ? "off" : "on";
   const detailsId = `routine-details-${item.id}`;
 
@@ -350,6 +342,11 @@ function RoutineRow({
                 {checkLine ? (
                   <span className="ade-cto-routine-check-state" data-tone={item.checkFailing ? "crit" : undefined}>
                     {item.checkFailing ? "Failing. It wakes again when it passes with new output." : `${checkLine.charAt(0).toUpperCase()}${checkLine.slice(1)}`}
+                  </span>
+                ) : null}
+                {item.quietChecks ? (
+                  <span className="ade-cto-routine-meta">
+                    {item.quietChecks} quiet {item.quietChecks === 1 ? "check" : "checks"} so far, none of them ran the model.
                   </span>
                 ) : null}
               </div>
@@ -582,6 +579,7 @@ export function CtoRoutineRows({ sessionId, pin, variant }: CtoRoutineRowsProps)
           {renderList(finished)}
         </>
       ) : null}
+      <CtoEventTriggerRows sessionId={sessionId} pin={pin} variant={variant} />
       {error ? <CtoEmptyLine tone="crit" hint={error}>{error}</CtoEmptyLine> : null}
     </div>
   );

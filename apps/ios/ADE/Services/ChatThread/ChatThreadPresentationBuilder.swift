@@ -290,6 +290,11 @@ func workUserMessageSegments(_ message: WorkChatMessage) -> [WorkUserBubbleSegme
   guard message.adeReason == nil else { return nil }
   // A scheduled prompt is one expandable row too; that row ignores segments.
   guard message.scheduledWakeLine == nil else { return nil }
+  // A scout's message, or one another chat or agent sent, is one row that
+  // opens to the whole text (`WorkProvenanceMessageRow`, `WorkBotMessageRow`):
+  // as pieces, each piece would draw the whole message again. The CTO's
+  // message for the person stays their bubble and may still split.
+  guard message.botAuthor == nil, message.provenance.map({ $0.source == .cto }) ?? true else { return nil }
   let text = message.markdown
   guard text.utf8.count >= workUserSplitCharacterThreshold else { return nil }
   // A comment card or a quote is drawn whole: cutting at a blank line would

@@ -205,8 +205,8 @@ func makeWorkChatEvent(from event: AgentChatEvent) -> WorkChatEvent {
     )
   case .userMessageReaction(let targetKey, let emoji, let turnId):
     return .userMessageReaction(targetKey: targetKey, emoji: emoji, turnId: turnId)
-  case .ctoLearned(let learnId, let changes, let turnId):
-    return .ctoLearned(learnId: learnId, changes: changes, turnId: turnId)
+  case .ctoLearned(let learnId, let changes, let turnId, let tidy):
+    return .ctoLearned(learnId: learnId, changes: changes, turnId: turnId, tidy: tidy)
   case .assistantMessageReaction(let targetKey, let emoji, let removed, let part):
     return .assistantMessageReaction(targetKey: targetKey, emoji: emoji, removed: removed, part: part)
   case .text(let text, let messageId, let turnId, let itemId, _, _):
@@ -820,7 +820,7 @@ func makeWorkAdeCardModel(from payload: AgentChatAdeCardPayload) -> WorkAdeCardM
   )
 
   let cardId = payload.cardId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-  return WorkAdeCardModel(
+  var model = WorkAdeCardModel(
     id: cardId.isEmpty
       ? "ade-card-\(workStableDigest([variant, title, fallbackText].joined(separator: "|")))"
       : cardId,
@@ -840,6 +840,8 @@ func makeWorkAdeCardModel(from payload: AgentChatAdeCardPayload) -> WorkAdeCardM
     fallbackText: fallbackText,
     turnId: payload.turnId
   )
+  model.toolHold = WorkToolHoldFacts(payload.toolHold)
+  return model
 }
 
 private func makeWorkAdeCardNavTarget(from target: AgentChatAdeCardNavTarget?) -> WorkAdeCardNavTarget? {

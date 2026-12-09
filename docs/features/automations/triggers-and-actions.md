@@ -40,9 +40,9 @@ rule can run. Rule structure and execution surfaces are in
 A custom `webhook` trigger carries `webhook: AutomationWebhookTriggerConfig`:
 
 - `hookId` (`wh-…`) is in config; the **token** that makes the URL secret lives only in the machine-local `automation_webhook_hooks` table, so a copied config cannot receive on it.
-- `preset` (`github`, `stripe`, `linear`, `sentry`, `generic`) drives paste instructions, signature defaults and the **Send test** sample (`shared/automationWebhooks.ts`).
+- `preset` (`github`, `stripe`, `linear`, `sentry`, `email`, `generic`) drives paste instructions, signature defaults and the **Send test** sample (`shared/automationWebhooks.ts`). `email` has no signature: its address is the secret, and the builder's preset picker leaves it out (email triggers are made by asking in chat).
 - `signature`: `hmac` (HMAC-SHA256 of the raw body, configurable header/prefix/encoding) or `stripe` (`t=…,v1=…`, 5-minute tolerance from arrival at DAEX). `secretName` names a project secret that never leaves the machine.
-- `filters` on `body.*`, `headers.*`, `query.*` (`equals`, `not_equals`, `contains`, `exists`, `matches`; regex over ≤ 10,000 chars), checked before anything starts. `maxAgeMinutes` skips old relay-held deliveries.
+- `filters` on `body.*`, `headers.*`, `query.*` (`equals`, `not_equals`, `contains`, `exists`, `matches`; regex over ≤ 10,000 chars), checked before anything starts. `maxAgeMinutes` skips old relay-held deliveries. `cooldownMinutes` (1 to 1440) is a burst guard: after a run, further deliveries within that window are logged `cooldown` and start nothing; a test or a replay is never held.
 - Placeholders `{{trigger.body.a.b}}`, `{{trigger.headers.x}}`, `{{trigger.query.x}}`, `{{trigger.method}}`, `{{trigger.body}}`. Every webhook-started prompt is prefixed with `WEBHOOK_UNTRUSTED_NOTICE` (request text is data, not instructions).
 - Deleting a rule retires its URLs (`retireForDeletedRule`): the relay drops the hook and the URL answers `404`. URLs no saved rule named for 7 days are retired at ingress start.
 
@@ -51,14 +51,16 @@ A custom `webhook` trigger carries `webhook: AutomationWebhookTriggerConfig`:
 `customWebhookService.ts` handles every request, direct or relay-drained.
 Checks run cheapest and least revealing first: token (direct only) → a saved
 rule uses this hook → 1 MiB cap → 60/minute per hook → max age → signature →
-rule enabled → filters → duplicate (sender delivery id, else relay id) → run.
+rule enabled → filters → duplicate (sender delivery id, else relay id) → cooldown → run.
 A wrong token and an unknown hook both answer `404` and are not logged. The
 reply is `202` before the run starts.
 
 - **Restart-safe.** The `automation_ingress_events` row is written before `202` and before the relay is acknowledged; its `run_claim` is set when the run's turn comes. `resumeInterruptedDeliveries` re-dispatches unclaimed `ran` deliveries once, with per-dispatch claim tokens so an original and its replay never both start. A run that started is never replayed.
 - Only a `ran` row keeps its duplicate key, so a resend of an event that never ran can run.
 - A relay request over the rate limit is neither logged nor acknowledged and is retried about a minute later.
-- **Delivery log:** `automation_webhook_deliveries` keeps the newest 50 per hook (plus any waiting), headers with secrets hidden, ≤ 64 KB of body, and one sentence per outcome (`ran`, `no_rule`, `disabled`, `filtered`, `bad_signature`, `missing_signature`, `duplicate`, `expired`, `rate_limited`, `too_large`, `error`).
+- **Delivery log:** `automation_webhook_deliveries` keeps the newest 50 per hook (plus any waiting), headers with secrets hidden, ≤ 64 KB of body, and one sentence per outcome (`ran`, `no_rule`, `disabled`, `filtered`, `bad_signature`, `missing_signature`, `duplicate`, `expired`, `rate_limited`, `too_large`, `cooldown`, `error`).
+- **Lifetime counts.** `automation_webhook_hooks.ran_count`, `quiet_count` and `last_ran_at` outlive the 50-row log. Every outcome that starts nothing on purpose counts as quiet (0 tokens); a `ran` that the automation then ignored moves to quiet, one that failed to start leaves both. `getStats` and the list entry's `stats` read them; `last_ran_at` is the cooldown's clock: a Send test does not start it, and a run that then failed or was turned away sets it back to the last run that started, so the sender's retry is not held.
+- **Inbound email.** New tokens are 40 hex characters, so a relay-registered hook also has an address `wh-<id>.<token>@<domain>` (`AutomationWebhookEndpoint.emailAddress`). The domain is the relay's `GET /hooks/email-domain` (cached 10 minutes; `ADE_INBOUND_EMAIL_DOMAIN` overrides); null while inbound email is off, and for a hook made before hex tokens until it is rotated. The relay turns a message into a JSON `POST` (`from`, `to`, `subject`, `date`, `messageId`, `text`) with `webhook-id: <Message-ID>`, so a resent message is a `duplicate`. See `apps/webhook-relay/README.md`, "Inbound email".
 - **Run it again** replays against the current rule, but never a delivery whose signature failed or was missing (it may be forged).
 - **Send test** signs a sample as the sender would and posts it to the real URL with a one-time `x-ade-test` nonce. Agents test the saved rule only (the RPC layer drops the draft `config` for non-user callers).
 

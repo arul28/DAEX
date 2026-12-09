@@ -1,0 +1,682 @@
+/**
+ * Authenticated Traffic Cop HTTP routes (`/updates/*`).
+ *
+ * Caching invariant (CRITICAL):
+ *   - Every authenticated response sets `Cache-Control: private, no-store`
+ *     and `Vary: Authorization` (preserving `Origin` when CORS applies).
+ *   - Per-account and ring-resolved responses NEVER touch any module-level
+ *     isolate cache.
+ *   - Unauthenticated / signed-out responses serve `ring_name = 'default'`
+ *     (falling back cleanly to the host's upstream release feed when no D1 row
+ *     exists) with `Cache-Control: no-store` and `Vary: Authorization` so
+ *     instant kill switches take effect immediately and signed-out clients
+ *     never break.
+ */
+
+import { authenticate, type CallerTokenEnv } from "../callerToken";
+import { fail, json, readJson, withNoStoreCorsHeaders } from "../cloud/http";
+import { refuseSignedOutMachine } from "../machineGrants";
+import { matchTrustedWebClientOrigin, type WebClientOriginEnv } from "../trustedOrigin";
+import { handleUpdatesAdminRequest, type UpdatesAdminOptions } from "./adminRoutes";
+import { findRevocation } from "./killSwitch";
+import {
+  getAccountRing,
+  resolveEffectiveAccountTrack,
+  resolveRingEntry,
+  resolveRingTracks,
+  setAccountUpdateTrack,
+  type RingResolution,
+} from "./rolloutRings";
+import {
+  ALL_PLATFORMS,
+  DEFAULT_RING_NAME,
+  absolutizeElectronBuilderYml,
+  defaultFeedFileSpecFor,
+  extractVersionFromJson,
+  extractVersionFromYml,
+  feedFileSpecFor,
+  normalizeAppId,
+  normalizePlatform,
+  normalizeTrack,
+  safeParseJson,
+  type EffectiveTrackTarget,
+  type UpdateManifestResponse,
+  type UpdatePolicyResponse,
+  type UpdateTrack,
+} from "./types";
+
+export const UPDATES_PATH_PREFIX = "/updates";
+
+export type UpdatesEnv = CallerTokenEnv & WebClientOriginEnv & {
+  DB: D1Database;
+  CLOUD_OWNER_TOKEN?: string;
+  CLERK_SECRET_KEY?: string;
+};
+
+export type UpstreamFetchResult = {
+  status: number;
+  body: string;
+  contentType?: string;
+};
+
+export type UpdatesRequestOptions = UpdatesAdminOptions & {
+  /** Optional upstream fetcher (injected in tests so unit tests never touch the network). */
+  fetchUpstream?: (url: string) => Promise<UpstreamFetchResult | null>;
+  /** Host callback resolving the upstream fallback URL for `(appId, track, filename)`. */
+  resolveUpstreamUrl?: (appId: string, track: UpdateTrack, filename: string) => string | null;
+  /** Host callback resolving the versioned release download base URL (for absolutizing relative `.yml` asset refs). */
+  resolveUpstreamReleaseBaseUrl?: (appId: string, version: string) => string | null;
+  /** Host callback resolving a legacy account's fallback track when `account_update_tracks` has no row. */
+  resolveFallbackTrack?: (userId: string, now: number) => Promise<UpdateTrack | null>;
+};
+
+const UPSTREAM_TIMEOUT_MS = 8_000;
+
+async function defaultFetchUpstream(
+  url: string,
+  onFailure?: UpdatesRequestOptions["onFailure"],
+): Promise<UpstreamFetchResult | null> {
+  try {
+    const response = await fetch(url, {
+      redirect: "follow",
+      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+    });
+    const body = await response.text();
+    return {
+      status: response.status,
+      body,
+      contentType: response.headers.get("content-type") ?? undefined,
+    };
+  } catch (error) {
+    const payload = {
+      code: error instanceof Error ? error.name : "fetch_failed",
+      message: error instanceof Error ? error.message : String(error),
+    };
+    if (onFailure) onFailure("updates.upstream_fetch_failed", payload);
+    else console.warn("updates.upstream_fetch_failed", JSON.stringify(payload));
+    return null;
+  }
+}
+
+export function isUpdatesRequest(url: URL): boolean {
+  const pathname = url.pathname.replace(/\/+$/, "");
+  return pathname === UPDATES_PATH_PREFIX || pathname.startsWith(`${UPDATES_PATH_PREFIX}/`);
+}
+
+type RequiredAuthResult = { ok: true; userId: string } | { ok: false; response: Response };
+type OptionalAuthResult =
+  | { ok: true; authenticated: true; userId: string }
+  | { ok: true; authenticated: false; userId: null }
+  | { ok: false; response: Response };
+
+async function authenticateRequired(request: Request, env: UpdatesEnv): Promise<RequiredAuthResult> {
+  const caller = await authenticate(request, env);
+  if (!caller.ok) {
+    return {
+      ok: false,
+      response: caller.reason === "authentication unavailable"
+        ? fail("unavailable", "Updates can't check your sign-in right now. Try again soon.", 503)
+        : fail("unauthorized", "Sign in to manage update settings.", 401),
+    };
+  }
+  const signedOut = await refuseSignedOutMachine(request, caller.userId, { DB: env.DB });
+  if (signedOut) return { ok: false, response: signedOut };
+  return { ok: true, userId: caller.userId };
+}
+
+async function authenticateOptional(request: Request, env: UpdatesEnv): Promise<OptionalAuthResult> {
+  if (!request.headers.get("authorization")) {
+    return { ok: true, authenticated: false, userId: null };
+  }
+  const required = await authenticateRequired(request, env);
+  if (!required.ok) return required;
+  return { ok: true, authenticated: true, userId: required.userId };
+}
+
+function feedBaseHeaders(args: {
+  ringName: string;
+  resolvedRing: string;
+  track: UpdateTrack;
+  source?: "ring" | "github";
+  version?: string | null;
+  extra?: Record<string, string>;
+}): Record<string, string> {
+  return {
+    "x-daex-update-ring": args.ringName,
+    "x-daex-update-resolved-ring": args.resolvedRing,
+    "x-daex-update-track": args.track,
+    ...(args.source ? { "x-daex-update-source": args.source } : {}),
+    ...(args.version ? { "x-daex-update-version": args.version } : {}),
+    ...(args.extra ?? {}),
+  };
+}
+
+function feedRevokedResponse(args: {
+  appId: string;
+  track: UpdateTrack;
+  ringName: string;
+  resolvedRing: string;
+  source?: "ring" | "github";
+  version: string;
+  reason: string | null;
+}): Response {
+  return new Response(JSON.stringify({
+    ok: false,
+    code: "release_revoked",
+    appId: args.appId,
+    track: args.track,
+    ring: args.resolvedRing,
+    version: args.version,
+    reason: args.reason,
+  }), {
+    status: 410,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      ...feedBaseHeaders({
+        ringName: args.ringName,
+        resolvedRing: args.resolvedRing,
+        track: args.track,
+        source: args.source,
+        version: args.version,
+        extra: { "x-daex-update-revoked": "1" },
+      }),
+    },
+  });
+}
+
+async function handleFeedRequest(
+  request: Request,
+  url: URL,
+  env: UpdatesEnv,
+  track: UpdateTrack,
+  filename: string,
+  corsOrigin: string | null,
+  options: UpdatesRequestOptions,
+): Promise<Response> {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return withNoStoreCorsHeaders(fail("bad_request", "That method isn't allowed here.", 405), false, corsOrigin);
+  }
+  const spec = feedFileSpecFor(filename);
+  if (!spec) {
+    return withNoStoreCorsHeaders(fail("not_found", "Unknown update feed file.", 404), false, corsOrigin);
+  }
+  const appId = normalizeAppId(url.searchParams.get("appId"));
+  if (!appId) {
+    return withNoStoreCorsHeaders(fail("bad_request", "Invalid appId.", 400), false, corsOrigin);
+  }
+
+  const auth = await authenticateOptional(request, env);
+  if (!auth.ok) return withNoStoreCorsHeaders(auth.response, true, corsOrigin);
+
+  const ringName = auth.authenticated
+    ? await getAccountRing(env.DB, auth.userId, appId)
+    : DEFAULT_RING_NAME;
+
+  const matchAnyPlatformRevocation = spec.platform === ALL_PLATFORMS;
+  const resolution = await resolveRingEntry(env.DB, {
+    appId,
+    track,
+    ringName,
+    platform: spec.platform,
+    matchAnyPlatformRevocation,
+  });
+
+  if (resolution.kind === "halted") {
+    const response = new Response(JSON.stringify({
+      ok: false,
+      code: "rollout_halted",
+      appId,
+      track,
+      ring: resolution.resolvedRing,
+      reason: resolution.halt.reason,
+    }), {
+      status: 503,
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        ...feedBaseHeaders({
+          ringName,
+          resolvedRing: resolution.resolvedRing,
+          track,
+          extra: { "x-daex-update-halted": "1" },
+        }),
+      },
+    });
+    return withNoStoreCorsHeaders(response, auth.authenticated, corsOrigin);
+  }
+
+  if (resolution.kind === "revoked") {
+    return withNoStoreCorsHeaders(feedRevokedResponse({
+      appId,
+      track,
+      ringName,
+      resolvedRing: resolution.resolvedRing,
+      version: resolution.row.target_version,
+      reason: resolution.revocation.reason,
+    }), auth.authenticated, corsOrigin);
+  }
+
+  if (resolution.kind === "ring") {
+    const bodyText = spec.format === "yml"
+      ? resolution.row.manifest_yml
+      : (resolution.row.manifest_json
+        ?? JSON.stringify({
+          version: resolution.row.target_version,
+          tag: `v${resolution.row.target_version}`,
+          track,
+        }));
+    if (bodyText === null) {
+      return withNoStoreCorsHeaders(
+        fail("manifest_not_available", `Pinned release ${resolution.row.target_version} has no ${filename} body.`, 404),
+        auth.authenticated,
+        corsOrigin,
+      );
+    }
+    const response = new Response(request.method === "HEAD" ? null : bodyText, {
+      status: 200,
+      headers: {
+        "content-type": spec.contentType,
+        ...feedBaseHeaders({
+          ringName,
+          resolvedRing: resolution.resolvedRing,
+          track,
+          source: "ring",
+          version: resolution.row.target_version,
+        }),
+      },
+    });
+    return withNoStoreCorsHeaders(response, auth.authenticated, corsOrigin);
+  }
+
+  // Fallback to the host's public release feed when `default` ring has no pinned D1 row yet.
+  const upstreamUrl = options.resolveUpstreamUrl?.(appId, track, filename) ?? null;
+  if (!upstreamUrl) {
+    return withNoStoreCorsHeaders(fail("not_found", "No release pinned for this app.", 404), auth.authenticated, corsOrigin);
+  }
+  const fetchUpstream = options.fetchUpstream ?? ((u) => defaultFetchUpstream(u, options.onFailure));
+  const upstream = await fetchUpstream(upstreamUrl);
+  if (!upstream) {
+    return withNoStoreCorsHeaders(fail("upstream_unavailable", "Release feed is temporarily unavailable.", 502), auth.authenticated, corsOrigin);
+  }
+  if (upstream.status === 404) {
+    return withNoStoreCorsHeaders(fail("not_found", "Release manifest not found.", 404), auth.authenticated, corsOrigin);
+  }
+  if (upstream.status < 200 || upstream.status >= 300) {
+    const payload = { appId, track, filename, code: `http_${upstream.status}` };
+    if (options.onFailure) options.onFailure("updates.upstream_feed_status", payload);
+    else console.warn("updates.upstream_feed_status", JSON.stringify(payload));
+    return withNoStoreCorsHeaders(fail("upstream_unavailable", `Release feed answered HTTP ${upstream.status}.`, 502), auth.authenticated, corsOrigin);
+  }
+
+  const upstreamVersion = spec.format === "yml"
+    ? extractVersionFromYml(upstream.body)
+    : extractVersionFromJson(upstream.body);
+  const upstreamRevocation = findRevocation(resolution.revokedList, upstreamVersion, spec.platform, {
+    matchAnyPlatform: matchAnyPlatformRevocation,
+  });
+  if (upstreamRevocation) {
+    return withNoStoreCorsHeaders(feedRevokedResponse({
+      appId,
+      track,
+      ringName,
+      resolvedRing: DEFAULT_RING_NAME,
+      source: "github",
+      version: upstreamRevocation.version,
+      reason: upstreamRevocation.reason,
+    }), auth.authenticated, corsOrigin);
+  }
+
+  let responseBody = upstream.body;
+  if (spec.format === "yml") {
+    const releaseBaseUrl = upstreamVersion
+      ? (options.resolveUpstreamReleaseBaseUrl?.(appId, upstreamVersion) ?? null)
+      : null;
+    const rewritten = absolutizeElectronBuilderYml(upstream.body, releaseBaseUrl);
+    if (!rewritten.ok) {
+      const payload = { appId, track, filename, reason: rewritten.reason };
+      if (options.onFailure) options.onFailure("updates.upstream_yml_absolutize_failed", payload);
+      else console.warn("updates.upstream_yml_absolutize_failed", JSON.stringify(payload));
+      return withNoStoreCorsHeaders(fail("upstream_unavailable", "Upstream update manifest could not be rewritten safely.", 502), auth.authenticated, corsOrigin);
+    }
+    responseBody = rewritten.yml;
+  }
+
+  const response = new Response(request.method === "HEAD" ? null : responseBody, {
+    status: 200,
+    headers: {
+      "content-type": spec.contentType,
+      ...feedBaseHeaders({
+        ringName,
+        resolvedRing: DEFAULT_RING_NAME,
+        track,
+        source: "github",
+        version: upstreamVersion,
+      }),
+    },
+  });
+  return withNoStoreCorsHeaders(response, auth.authenticated, corsOrigin);
+}
+
+async function handleManifestRequest(
+  request: Request,
+  url: URL,
+  env: UpdatesEnv,
+  corsOrigin: string | null,
+  options: UpdatesRequestOptions,
+): Promise<Response> {
+  if (request.method !== "GET") {
+    return withNoStoreCorsHeaders(fail("bad_request", "That method isn't allowed here.", 405), false, corsOrigin);
+  }
+  const appId = normalizeAppId(url.searchParams.get("appId"));
+  if (!appId) return withNoStoreCorsHeaders(fail("bad_request", "Invalid appId.", 400), false, corsOrigin);
+  const platform = normalizePlatform(url.searchParams.get("platform"), ALL_PLATFORMS);
+  if (!platform) return withNoStoreCorsHeaders(fail("bad_request", "Invalid platform.", 400), false, corsOrigin);
+  const trackParam = url.searchParams.get("track");
+  const explicitTrack = trackParam != null && trackParam !== "" ? normalizeTrack(trackParam) : null;
+  if (trackParam != null && trackParam !== "" && !explicitTrack) {
+    return withNoStoreCorsHeaders(fail("bad_request", "track must be 'stable' or 'beta'.", 400), false, corsOrigin);
+  }
+
+  const auth = await authenticateOptional(request, env);
+  if (!auth.ok) return withNoStoreCorsHeaders(auth.response, true, corsOrigin);
+
+  const now = options.now ?? Date.now();
+  const accountTrackInfo = auth.authenticated
+    ? await resolveEffectiveAccountTrack(env.DB, auth.userId, {
+      fallbackTrack: options.resolveFallbackTrack ? () => options.resolveFallbackTrack!(auth.userId, now) : undefined,
+    })
+    : null;
+  const track: UpdateTrack = explicitTrack ?? accountTrackInfo?.track ?? "stable";
+  const ringName = auth.authenticated
+    ? await getAccountRing(env.DB, auth.userId, appId)
+    : DEFAULT_RING_NAME;
+
+  const matchAnyPlatformRevocation = platform === ALL_PLATFORMS;
+  const resolution = await resolveRingEntry(env.DB, {
+    appId,
+    track,
+    ringName,
+    platform,
+    matchAnyPlatformRevocation,
+  });
+
+  const buildManifest = (overrides: Partial<UpdateManifestResponse>): Response =>
+    withNoStoreCorsHeaders(json({
+      appId,
+      authenticated: auth.authenticated,
+      track,
+      accountTrack: accountTrackInfo?.track ?? null,
+      ring: ringName,
+      resolvedRing: DEFAULT_RING_NAME,
+      platform,
+      source: "none",
+      halted: false,
+      haltReason: null,
+      revoked: false,
+      revokedReason: null,
+      revokedVersions: resolution.revokedList,
+      targetVersion: null,
+      manifestYml: null,
+      manifestJson: null,
+      updatedAt: null,
+      ...overrides,
+    } satisfies UpdateManifestResponse), auth.authenticated, corsOrigin);
+
+  if (resolution.kind === "halted") {
+    return buildManifest({
+      resolvedRing: resolution.resolvedRing,
+      halted: true,
+      haltReason: resolution.halt.reason,
+      updatedAt: resolution.halt.updatedAt,
+    });
+  }
+
+  if (resolution.kind === "revoked") {
+    return buildManifest({
+      resolvedRing: resolution.resolvedRing,
+      source: "ring",
+      revoked: true,
+      revokedReason: resolution.revocation.reason,
+      updatedAt: resolution.row.updated_at,
+    });
+  }
+
+  if (resolution.kind === "ring") {
+    return buildManifest({
+      resolvedRing: resolution.resolvedRing,
+      source: "ring",
+      targetVersion: resolution.row.target_version,
+      manifestYml: resolution.row.manifest_yml,
+      manifestJson: safeParseJson(resolution.row.manifest_json),
+      updatedAt: resolution.row.updated_at,
+    });
+  }
+
+  const spec = defaultFeedFileSpecFor(track, platform);
+  const upstreamUrl = options.resolveUpstreamUrl?.(appId, track, spec.filename) ?? null;
+  const fetchUpstream = options.fetchUpstream ?? ((u) => defaultFetchUpstream(u, options.onFailure));
+  const upstream = upstreamUrl ? await fetchUpstream(upstreamUrl) : null;
+  if (!upstream || upstream.status < 200 || upstream.status >= 300) {
+    if (upstream && upstream.status !== 404) {
+      const payload = { appId, track, filename: spec.filename, code: `http_${upstream.status}` };
+      if (options.onFailure) options.onFailure("updates.upstream_manifest_status", payload);
+      else console.warn("updates.upstream_manifest_status", JSON.stringify(payload));
+    }
+    return buildManifest({});
+  }
+
+  const isYml = spec.format === "yml";
+  const parsedJson = isYml ? null : safeParseJson(upstream.body);
+  const upstreamVersion = isYml ? extractVersionFromYml(upstream.body) : extractVersionFromJson(parsedJson);
+  const upstreamRevocation = findRevocation(resolution.revokedList, upstreamVersion, platform, {
+    matchAnyPlatform: matchAnyPlatformRevocation,
+  });
+  if (upstreamRevocation) {
+    return buildManifest({
+      source: "github",
+      revoked: true,
+      revokedReason: upstreamRevocation.reason,
+    });
+  }
+
+  let manifestYml: string | null = null;
+  if (isYml) {
+    const releaseBaseUrl = upstreamVersion
+      ? (options.resolveUpstreamReleaseBaseUrl?.(appId, upstreamVersion) ?? null)
+      : null;
+    const rewritten = absolutizeElectronBuilderYml(upstream.body, releaseBaseUrl);
+    if (!rewritten.ok) {
+      const payload = { appId, track, filename: spec.filename, reason: rewritten.reason };
+      if (options.onFailure) options.onFailure("updates.upstream_yml_absolutize_failed", payload);
+      else console.warn("updates.upstream_yml_absolutize_failed", JSON.stringify(payload));
+      return buildManifest({});
+    }
+    manifestYml = rewritten.yml;
+  }
+
+  return buildManifest({
+    source: "github",
+    targetVersion: upstreamVersion,
+    manifestYml,
+    manifestJson: parsedJson,
+  });
+}
+
+function summarizeTrackTarget(resolution: RingResolution): EffectiveTrackTarget {
+  if (resolution.kind === "halted") {
+    return {
+      version: null,
+      ring: resolution.resolvedRing,
+      source: "none",
+      halted: true,
+      haltReason: resolution.halt.reason,
+      revoked: false,
+      revokedReason: null,
+    };
+  }
+  if (resolution.kind === "revoked") {
+    return {
+      version: null,
+      ring: resolution.resolvedRing,
+      source: "ring",
+      halted: false,
+      haltReason: null,
+      revoked: true,
+      revokedReason: resolution.revocation.reason,
+    };
+  }
+  if (resolution.kind === "ring") {
+    return {
+      version: resolution.row.target_version,
+      ring: resolution.resolvedRing,
+      source: "ring",
+      halted: false,
+      haltReason: null,
+      revoked: false,
+      revokedReason: null,
+    };
+  }
+  return {
+    version: null,
+    ring: DEFAULT_RING_NAME,
+    source: "none",
+    halted: false,
+    haltReason: null,
+    revoked: false,
+    revokedReason: null,
+  };
+}
+
+async function handlePolicyRequest(
+  request: Request,
+  url: URL,
+  env: UpdatesEnv,
+  corsOrigin: string | null,
+  options: UpdatesRequestOptions,
+): Promise<Response> {
+  const inner = async (): Promise<Response> => {
+    if (request.method !== "GET") return fail("bad_request", "That method isn't allowed here.", 405);
+    const appId = normalizeAppId(url.searchParams.get("appId"));
+    if (!appId) return fail("bad_request", "Invalid appId.", 400);
+    const platform = normalizePlatform(url.searchParams.get("platform"), ALL_PLATFORMS);
+    if (!platform) return fail("bad_request", "Invalid platform.", 400);
+
+    const auth = await authenticateRequired(request, env);
+    if (!auth.ok) return auth.response;
+
+    const now = options.now ?? Date.now();
+    const [accountTrack, ringName] = await Promise.all([
+      resolveEffectiveAccountTrack(env.DB, auth.userId, {
+        fallbackTrack: options.resolveFallbackTrack ? () => options.resolveFallbackTrack!(auth.userId, now) : undefined,
+      }),
+      getAccountRing(env.DB, auth.userId, appId),
+    ]);
+    const { stable: stableResolution, beta: betaResolution, revokedList } = await resolveRingTracks(env.DB, {
+      appId,
+      ringName,
+      platform,
+      matchAnyPlatformRevocation: platform === ALL_PLATFORMS,
+    });
+
+    const stableTarget = summarizeTrackTarget(stableResolution);
+    const betaTarget = summarizeTrackTarget(betaResolution);
+    const activeTarget = accountTrack.track === "beta" ? betaTarget : stableTarget;
+
+    const response: UpdatePolicyResponse = {
+      appId,
+      userId: auth.userId,
+      track: accountTrack.track,
+      trackSource: accountTrack.source,
+      trackUpdatedAt: accountTrack.updatedAt,
+      ring: ringName,
+      halted: activeTarget.halted,
+      haltReason: activeTarget.haltReason,
+      halts: {
+        stable: { halted: stableTarget.halted, reason: stableTarget.haltReason },
+        beta: { halted: betaTarget.halted, reason: betaTarget.haltReason },
+      },
+      revokedVersions: revokedList,
+      effectiveTargets: {
+        stable: stableTarget,
+        beta: betaTarget,
+      },
+    };
+    return json(response);
+  };
+  return withNoStoreCorsHeaders(await inner(), true, corsOrigin);
+}
+
+async function handleSetTrackRequest(
+  request: Request,
+  env: UpdatesEnv,
+  corsOrigin: string | null,
+  options: UpdatesRequestOptions,
+): Promise<Response> {
+  const inner = async (): Promise<Response> => {
+    if (request.method !== "PUT") return fail("bad_request", "That method isn't allowed here.", 405);
+    const auth = await authenticateRequired(request, env);
+    if (!auth.ok) return auth.response;
+    const body = await readJson(request);
+    const track = normalizeTrack(body?.track);
+    if (!track) return fail("bad_request", "track must be 'stable' or 'beta'.", 400);
+    const now = options.now ?? Date.now();
+    const saved = await setAccountUpdateTrack(env.DB, auth.userId, track, now);
+    options.onControlEvent?.(auth.userId, { action: "track_changed", track: saved.track }, saved.track, now);
+    return json({ ok: true, track: saved.track, updatedAt: saved.updatedAt });
+  };
+  return withNoStoreCorsHeaders(await inner(), true, corsOrigin);
+}
+
+export async function handleUpdatesRequest(
+  request: Request,
+  env: UpdatesEnv,
+  options: UpdatesRequestOptions = {},
+): Promise<Response> {
+  const url = new URL(request.url);
+  const [root, section, third, fourth] = url.pathname.split("/").filter(Boolean);
+  if (root !== "updates") {
+    return fail("not_found", "Unknown update route.", 404);
+  }
+
+  // Admin routes: no CORS, CLOUD_OWNER_TOKEN only.
+  if (section === "admin" && third && fourth === undefined) {
+    return handleUpdatesAdminRequest(request, url, env, third, options);
+  }
+
+  const requestOrigin = request.headers.get("origin");
+  const corsOrigin = matchTrustedWebClientOrigin(requestOrigin, env);
+  if (request.method === "OPTIONS") {
+    if (!corsOrigin) return fail("origin_not_allowed", "This origin can't access updates.", 403);
+    return new Response(null, {
+      status: 204,
+      headers: {
+        "access-control-allow-origin": corsOrigin,
+        "access-control-allow-headers": "authorization, content-type, x-ade-machine-key",
+        "access-control-allow-methods": "GET, HEAD, PUT, OPTIONS",
+        "access-control-max-age": "600",
+        vary: "Origin",
+      },
+    });
+  }
+  if (requestOrigin && !corsOrigin) {
+    return fail("origin_not_allowed", "This origin can't access updates.", 403);
+  }
+
+  if (section === "manifest" && third === undefined) {
+    return handleManifestRequest(request, url, env, corsOrigin, options);
+  }
+  if (section === "policy" && third === undefined) {
+    return handlePolicyRequest(request, url, env, corsOrigin, options);
+  }
+  if (section === "track" && third === undefined) {
+    return handleSetTrackRequest(request, env, corsOrigin, options);
+  }
+  if (section === "feed" && third && fourth) {
+    const track = normalizeTrack(third);
+    if (!track) {
+      return withNoStoreCorsHeaders(fail("not_found", "Unknown update track.", 404), false, corsOrigin);
+    }
+    return handleFeedRequest(request, url, env, track, fourth, corsOrigin, options);
+  }
+
+  return withNoStoreCorsHeaders(fail("not_found", "Unknown update route.", 404), false, corsOrigin);
+}

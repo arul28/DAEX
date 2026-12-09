@@ -29,7 +29,10 @@ daex shell clean --machine "Windows PC"            # delete your code there when
 - A file made there that git does not track (generated code, a pushed
   fixture) stays through the next sync. Unpushed work there (edits to tracked
   files, commits) stops a sync until you pass `--code as-is` (use it as it
-  is) or `--code fresh` (throw that work away).
+  is) or `--code fresh` (throw that work away). `--code as-is` runs on
+  whatever commit the copy there is on, not your files: it prints that commit
+  and your HEAD and warns on stderr when they differ. Never use it to test
+  your change.
 - Devices work the same way: `daex devices --text`, then `daex devices use`, or
   `--machine <name>` on one command; see daex-computer-use
   `references/other-machines.md`.

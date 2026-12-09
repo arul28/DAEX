@@ -66,6 +66,8 @@ import {
 } from "../../../../desktop/src/main/services/adeActions/actionPolicy";
 import type { BotHostPort } from "../../../../desktop/src/main/services/chat/botHostPort";
 import { botAskChildSessionId } from "../../../../desktop/src/main/services/chat/botAskRelay";
+import { listWebhookAutomations } from "../../../../desktop/src/main/services/automations/webhookAutomationFactory";
+import type { AutomationWebhookListEntry } from "../../../../desktop/src/shared/types/automations";
 import type { ExternalChatScope } from "../../../../desktop/src/main/services/chat/externalChats";
 import type { AgentChatService } from "../../../../desktop/src/main/services/chat/agentChatService";
 import type { BotServiceSet } from "../../../../desktop/src/main/services/cto/botServices";
@@ -510,6 +512,35 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
     return id;
   };
 
+  /**
+   * The event triggers (webhook automations) that ring this scout's own chat,
+   * from its home's automations. Empty when the scout has no chat yet or the
+   * home runs no automations.
+   */
+  const scoutEventTriggers = async (botId: BotId, host: LocalHost): Promise<AutomationWebhookListEntry[]> => {
+    const sessionId = await scoutSessionId(botId, host, { create: false });
+    const automations = host.runtime.automationService;
+    const webhooks = host.runtime.automationIngressService?.webhooks;
+    if (!sessionId || !automations || !webhooks) return [];
+    const entries = await listWebhookAutomations({
+      rules: automations.list(),
+      webhooks,
+      projectSecrets: host.runtime.projectSecretService,
+    });
+    return entries.filter((entry) => entry.chatSessionId === sessionId);
+  };
+
+  /** One of this scout's own triggers, by rule id: the methods below never reach another chat's rules. */
+  /** One of the scout's own triggers, with the services that change it. */
+  const requireScoutTrigger = async (botId: BotId, host: LocalHost, ruleId: string) => {
+    const automations = host.runtime.automationService;
+    const webhooks = host.runtime.automationIngressService?.webhooks;
+    const entry = (await scoutEventTriggers(botId, host)).find((candidate) => candidate.ruleId === ruleId);
+    // No services means no triggers were listed, so this also covers them.
+    if (!entry || !automations || !webhooks) throw new BotCallError(`That trigger doesn't ring this ${BRAND.BOT_NOUN}'s chat.`, "refused", "policy");
+    return { entry, automations, webhooks };
+  };
+
   const memoryOf = (host: LocalHost) => {
     if (!host.set.memory) throw new BotCallError(`This ${BRAND.BOT_NOUN}'s memory isn't available here.`, "unavailable");
     return host.set.memory;
@@ -608,6 +639,26 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
       }
       case "undoLearned":
         return await host.chat.undoCtoLearned({ learnId: required("learnId"), changeId: required("changeId") }, { botId });
+      case "tidyMemory":
+        return await host.chat.tidyCtoMemory({ consolidate: args.consolidate === true, trigger: "person" }, { botId });
+      case "listEventTriggers":
+        return await scoutEventTriggers(botId, host);
+      case "setEventTriggerEnabled": {
+        const { entry, automations } = await requireScoutTrigger(botId, host, required("ruleId"));
+        if (typeof args.enabled !== "boolean") throw new BotCallError("bots.setEventTriggerEnabled needs enabled.", "invalid_params", "params");
+        automations.toggle({ id: entry.ruleId, enabled: args.enabled });
+        return await scoutEventTriggers(botId, host);
+      }
+      case "testEventTrigger": {
+        const { entry, webhooks } = await requireScoutTrigger(botId, host, required("ruleId"));
+        return await webhooks.sendTest({ hookId: entry.hookId });
+      }
+      case "deleteEventTrigger": {
+        // Person-only (`BOTS_CALL_PERSON_ONLY_METHODS`): deleting retires the URL.
+        const { entry, automations } = await requireScoutTrigger(botId, host, required("ruleId"));
+        automations.deleteRule({ id: entry.ruleId });
+        return await scoutEventTriggers(botId, host);
+      }
       case "searchMemoryArchive":
         return memoryOf(host).searchArchive(normalizeCtoArchiveQuery(args));
       case "recallArchivedNote":

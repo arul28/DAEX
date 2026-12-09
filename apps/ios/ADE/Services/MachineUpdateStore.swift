@@ -433,24 +433,44 @@ final class MachineUpdateStore: ObservableObject {
       guard let self else { return }
       // The account server's answer first, the one every client shares; the
       // manifests themselves when signed out or the server can't answer.
+      // When the server explicitly marks a track as blocked (halted/revoked),
+      // never fall back to GitHub and clear any stale version for that track.
       var stableVersion: String?
       var betaVersion: String?
+      var stableBlocked = false
+      var betaBlocked = false
       if let fromAccount = await self.readAccountLatestReleases() {
         stableVersion = fromAccount.stable
         betaVersion = fromAccount.beta
+        stableBlocked = fromAccount.stableBlocked
+        betaBlocked = fromAccount.betaBlocked
       }
-      if stableVersion == nil || betaVersion == nil {
-        async let stable = self.readManifestVersion(Self.stableManifestURL)
-        async let beta = self.readManifestVersion(Self.betaManifestURL)
+      if (!stableBlocked && stableVersion == nil) || (!betaBlocked && betaVersion == nil) {
+        async let stable: String? = (!stableBlocked && stableVersion == nil)
+          ? self.readManifestVersion(Self.stableManifestURL)
+          : nil
+        async let beta: String? = (!betaBlocked && betaVersion == nil)
+          ? self.readManifestVersion(Self.betaManifestURL)
+          : nil
         let (manifestStable, manifestBeta) = await (stable, beta)
-        stableVersion = stableVersion ?? manifestStable
-        betaVersion = betaVersion ?? manifestBeta
+        if !stableBlocked { stableVersion = stableVersion ?? manifestStable }
+        if !betaBlocked { betaVersion = betaVersion ?? manifestBeta }
       }
       // A track only takes a build of that track, as the desktop's reader does.
-      if let stableVersion, !adeVersionIsBetaTrack(stableVersion) { self.latestStable = stableVersion }
-      if let betaVersion, adeVersionIsBetaTrack(betaVersion) { self.latestBeta = betaVersion }
+      if stableBlocked {
+        self.latestStable = nil
+      } else if let stableVersion, !adeVersionIsBetaTrack(stableVersion) {
+        self.latestStable = stableVersion
+      }
+      if betaBlocked {
+        self.latestBeta = nil
+      } else if let betaVersion, adeVersionIsBetaTrack(betaVersion) {
+        self.latestBeta = betaVersion
+      }
       // Only an answer is reused; a read that got nothing tries again next time.
-      if stableVersion != nil || betaVersion != nil { self.lastManifestRead = Date() }
+      if stableVersion != nil || betaVersion != nil || stableBlocked || betaBlocked {
+        self.lastManifestRead = Date()
+      }
     }
     manifestRead = task
     await task.value
@@ -458,7 +478,7 @@ final class MachineUpdateStore: ObservableObject {
   }
 
   /// `GET /releases/latest` on the account server; nil when signed out or it fails.
-  private func readAccountLatestReleases() async -> (stable: String?, beta: String?)? {
+  private func readAccountLatestReleases() async -> (stable: String?, beta: String?, stableBlocked: Bool, betaBlocked: Bool)? {
     guard let baseURL = AccountConfig.directoryBaseURL,
           let token = await AccountService.shared.sessionToken() else { return nil }
     var request = URLRequest(url: baseURL.appendingPathComponent("releases/latest"))
@@ -468,9 +488,23 @@ final class MachineUpdateStore: ObservableObject {
     request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
     do {
       let (data, response) = try await session.data(for: request)
-      guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+      guard let http = response as? HTTPURLResponse else { return nil }
+      if http.statusCode == 410
+          || http.value(forHTTPHeaderField: "x-daex-update-revoked") == "1"
+          || (http.statusCode == 503 && http.value(forHTTPHeaderField: "x-daex-update-halted") == "1") {
+        return (nil, nil, true, true)
+      }
+      guard (200..<300).contains(http.statusCode),
             let record = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
-      return (Self.validVersion(record["stable"] as? String), Self.validVersion(record["beta"] as? String))
+      let blocked = record["blocked"] as? [String: Any]
+      let stableBlocked = (blocked?["stable"] as? Bool) == true
+      let betaBlocked = (blocked?["beta"] as? Bool) == true
+      return (
+        stableBlocked ? nil : Self.validVersion(record["stable"] as? String),
+        betaBlocked ? nil : Self.validVersion(record["beta"] as? String),
+        stableBlocked,
+        betaBlocked
+      )
     } catch {
       machineUpdateLog.notice("account latest releases read failed error=\(error.localizedDescription, privacy: .public)")
       return nil

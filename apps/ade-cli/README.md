@@ -138,6 +138,7 @@ ade brain status --text            # endpoint, service, sync, project-host readi
 ade brain status --scan-listeners  # plus a native port scan for an orphaned sync listener
 ade brain restart                  # re-exec after an app update
 ade update                         # update this machine: the open app installs its update, else the runtime; nothing newer = no restart
+ade update track [stable|beta]     # inspect or switch the update track (account-wide when signed in, local when signed out)
 ade brain update --text            # stage/apply the latest standalone brain and restart (macOS also moves the ADE app to that version)
 ade brain update status --text     # last headless update state
 ade brain repair-credentials       # fix a credential store the brain cannot read

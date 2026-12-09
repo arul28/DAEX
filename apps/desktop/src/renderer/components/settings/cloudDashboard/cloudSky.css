@@ -50,24 +50,26 @@
 .adecd-sky-drift { position: absolute; will-change: transform; animation: adecd-sky-drift 110s ease-in-out infinite alternate; }
 .adecd-sky-drift svg { display: block; width: 100%; height: auto; }
 @keyframes adecd-sky-drift { from { transform: translate3d(-5%, 0, 0); } to { transform: translate3d(5%, -6px, 0); } }
+/* The bank fills the sky because a mask hides everything outside its box, and
+   the clouds grow with the card's width: a box 34% tall cut the tallest ones
+   off flat. The fade, the glow and both rows sit where they did in that box. */
 .adecd-sky-bank {
   position: absolute;
-  inset: auto 0 0 0;
-  height: 34%;
-  -webkit-mask-image: linear-gradient(to bottom, black 55%, transparent 100%);
-  mask-image: linear-gradient(to bottom, black 55%, transparent 100%);
+  inset: 0;
+  -webkit-mask-image: linear-gradient(to top, transparent, black 15.3%);
+  mask-image: linear-gradient(to top, transparent, black 15.3%);
   opacity: 0.85;
 }
 .adecd-sky-bankglow {
   position: absolute;
-  inset: 20% 8% 20% 8%;
+  inset: 72.8% 8% 6.8% 8%;
   border-radius: 50%;
   background: radial-gradient(ellipse at center, rgba(244, 114, 182, 0.28), transparent 70%);
 }
 .adecd-sky-bankrow { position: absolute; inset: auto -6% 0 -6%; display: flex; align-items: flex-end; justify-content: center; }
 .adecd-sky-bankrow svg { display: block; flex: none; margin: 0 -2.5%; aspect-ratio: 30 / 13; height: auto; }
-.adecd-sky-bankrow-back { bottom: 22%; animation: adecd-sky-drift 150s ease-in-out infinite alternate; will-change: transform; }
-.adecd-sky-bankrow-front { bottom: -18%; }
+.adecd-sky-bankrow-back { bottom: 7.48%; animation: adecd-sky-drift 150s ease-in-out infinite alternate; will-change: transform; }
+.adecd-sky-bankrow-front { bottom: -6.12%; }
 [data-still="true"] .adecd-sky * { animation-play-state: paused !important; }
 @media (prefers-reduced-motion: reduce) {
   .adecd-sky * { animation: none !important; }

@@ -14,6 +14,7 @@ describe("decideInstallOnQuit", () => {
     { label: "a chat mid-turn", runtimeMode: "primary", impact: { ...idle, chats: [chat] }, expected: { action: "defer", reason: "agents_running" } },
     { label: "a CLI session", runtimeMode: "primary", impact: { ...idle, cliSessions: 1 }, expected: { action: "defer", reason: "agents_running" } },
     { label: "a terminal", runtimeMode: "primary", impact: { ...idle, terminals: 2 }, expected: { action: "defer", reason: "agents_running" } },
+    { label: "unsaved Monaco editors", runtimeMode: "primary", impact: { ...idle, unsavedEditors: 2 }, expected: { action: "defer", reason: "unsaved_editors" } },
     { label: "an older brain that is busy without detail", runtimeMode: "primary", impact: { ...idle, busyWithoutDetail: true }, expected: { action: "defer", reason: "agents_running" } },
     { label: "a probe that timed out", runtimeMode: "primary", impact: { ...idle, checked: false }, expected: { action: "defer", reason: "work_unknown" } },
     { label: "no probe at all", runtimeMode: "primary", impact: null, expected: { action: "defer", reason: "work_unknown" } },

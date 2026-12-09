@@ -335,8 +335,8 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
 
 - **Settings › DAEX Cloud** (`CloudDashboard.tsx`): credits and computers against
   the plan, disk, 80/95% and out-of-credits banners, computers due for deletion,
-  every lane (city or list) with What uses the disk / Change size / Keep the lane
-  and free its computer / Delete, plans and billing (Stripe portal), sizes,
+  every lane (city or list) with What uses the disk / Change size / Grow disk /
+  Keep the lane and free its computer / Delete, plans and billing (Stripe portal), sizes,
   invites, sign-ins, agent limits, Free up space, saved lane work. Disk and
   "work not on GitHub" come from each computer's idle report, so the dashboard
   wakes nothing.
@@ -354,7 +354,7 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
   at its computer limit, or the disk is full.
 - **A cloud lane's chat, CLI session or shell**: one cloud button in the
   header (`CloudLaneHeaderButton.tsx`) showing asleep/waking/awake, with the
-  status menu, Wake, Keep, Change size, Sleep and Delete lane. It is account
+  status menu, Wake, Keep, Change size, Grow disk, Sleep and Delete lane. It is account
   level, so it works from any machine. A CLI or shell header mounts it through
   `SessionCloudLaneButton`, scoped to the Work row's pin so Wake connects the
   session's machine. The phone's chat header and terminal screen show
@@ -656,6 +656,15 @@ last whole step (48): a `--disk` at or under the maximum stops there and says
 why, while a `--free` that needs more than it is refused. The grow restarts the
 computer at idle; chats continue after it (cause `disk_grow`). Chat cards come
 from `shared/cloudDiskGrowCard.ts`.
+
+A person grows one by hand with **Grow disk**: the chat header's menu, Manage
+lane's Computer tab, and the dashboard's lane menu and What uses the disk view.
+It opens the size dialog with `initialMode: "disk"` (`CloudTierChangeDialog`): the disk
+at the size it has, in the steps `tierChangeDiskChoices` allows, sent as
+`changeCloudLaneTier` with the same `sizeId` and `diskGb`. It shows only for a
+Linux computer the server lets grow (`disk_grow`; a Mac's drive can't), never
+while a change runs or the computer is failed, deleting or out of reach. At the
+size's maximum it points to a bigger size instead.
 
 ### Sponsored cards and the Index (Free, behind a switch)
 

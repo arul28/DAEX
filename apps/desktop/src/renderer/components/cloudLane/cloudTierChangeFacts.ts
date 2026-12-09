@@ -65,10 +65,11 @@ export function tierChangeDiskChoices(input: {
   if (currentGb == null) return { choices: [], why: null };
   const catalog = cloudCatalogOf(account);
   const step = catalog.diskStepGb > 0 ? catalog.diskStepGb : 4;
-  const capGb = to.diskMaxGb ?? Number.POSITIVE_INFINITY;
-  if (capGb <= currentGb) return { choices: [], why: null };
+  // An older server sends no maximum: nothing to offer (the steps would never end).
+  const capGb = to.diskMaxGb;
+  if (capGb == null || capGb <= currentGb) return { choices: [], why: null };
   const choices: number[] = [];
-  for (let gb = currentGb + step; gb <= capGb && Number.isFinite(gb); gb += step) choices.push(gb);
+  for (let gb = currentGb + step; gb <= capGb; gb += step) choices.push(gb);
   return { choices, why: null };
 }
 

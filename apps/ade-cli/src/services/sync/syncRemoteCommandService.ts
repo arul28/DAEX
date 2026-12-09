@@ -6762,6 +6762,36 @@ function registerWorkToolsRemoteCommands({ args, register }: RemoteCommandRegist
       event: payload.event,
     }),
   );
+  // Take over and hand back (`shared/types/toolHolds.ts`). Reading a chat's
+  // holds is a viewer's; taking its tool from the agent and handing it back are
+  // the owner's (a controller), never queued: a take-over replayed after the
+  // person moved on would freeze an agent nobody is watching.
+  register("workTools.listHolds", { viewerAllowed: true }, async (payload) =>
+    workToolsStateService.listHolds({
+      chatSessionId: requireString(payload.chatSessionId, "workTools.listHolds requires chatSessionId."),
+      laneId: typeof payload.laneId === "string" ? payload.laneId : null,
+    }));
+  register(
+    "workTools.takeOver",
+    { viewerAllowed: false, controllerAllowed: true, queueable: false },
+    async (payload) => workToolsStateService.takeOver({
+      chatSessionId: requireString(payload.chatSessionId, "workTools.takeOver requires chatSessionId."),
+      kind: requireString(payload.kind, "workTools.takeOver requires kind."),
+      laneId: typeof payload.laneId === "string" ? payload.laneId : null,
+    }),
+  );
+  register(
+    "workTools.handBack",
+    { viewerAllowed: false, controllerAllowed: true, queueable: false },
+    async (payload) => workToolsStateService.handBack({
+      chatSessionId: requireString(payload.chatSessionId, "workTools.handBack requires chatSessionId."),
+      kind: requireString(payload.kind, "workTools.handBack requires kind."),
+      note: typeof payload.note === "string" ? payload.note : null,
+      // The web client let go (it closed the tool or left the chat): not a hand-back.
+      released: payload.released === true,
+      ...(typeof payload.holdId === "string" ? { holdId: payload.holdId } : {}),
+    }),
+  );
   register(
     "workTools.closeBrowserTab",
     { viewerAllowed: false, controllerAllowed: true, queueable: false },
@@ -7879,6 +7909,12 @@ function registerCtoRemoteCommands({ args, register }: RemoteCommandRegistration
       learnId: requireString(payload.learnId, "cto.undoLearned requires learnId."),
       changeId: requireString(payload.changeId, "cto.undoLearned requires changeId."),
     });
+  });
+  // Tidy the CTO's injected memory (only smaller; no model unless `consolidate`).
+  // Not queueable: replayed later it would tidy what the person never saw.
+  register("cto.tidyMemory", ctoPersonWrite, async (payload) => {
+    const agentChatService = requireService(args.agentChatService, "Agent chat service not available.");
+    return agentChatService.tidyCtoMemory({ consolidate: payload.consolidate === true, trigger: "person" });
   });
   // The archive lives on the CTO's home machine; a phone or the web reads it here.
   register("cto.searchMemoryArchive", { viewerAllowed: true }, async (payload) => {

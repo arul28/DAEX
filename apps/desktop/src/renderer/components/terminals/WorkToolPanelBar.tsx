@@ -1,5 +1,5 @@
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
-import { CaretDown, Check, HandGrabbing, HandPalm } from "@phosphor-icons/react";
+import { CaretDown, Check } from "@phosphor-icons/react";
 import type { CSSProperties } from "react";
 import type { DeviceKind } from "../../../shared/types/deviceSources";
 import { sameMachineKey } from "../../../shared/machineAddress";
@@ -15,13 +15,17 @@ import { BRAND } from "../../../shared/brand";
 import { cloudAdsViewOf, cloudPriceNowPair, cloudPricingOf, cloudRateCompactCounted, cloudRateText, type CloudRatePair } from "../../../shared/cloudAdPriceWords";
 import { cloudUnitWords } from "../../../shared/cloudUnitWords";
 import { useCloudAccount } from "../../state/cloudAccountStore";
+import type { ToolHold } from "../../../shared/types/toolHolds";
+import { holdKindForWorkTool } from "../../lib/toolHoldActions";
+import { ToolHoldBar } from "./ToolHoldBar";
+import type { HandBackHandler } from "./toolHoldUi";
 
 /** The tool as a note to the agent names it. */
 export function toolNoun(tile: Pick<CatalogCardView, "kind" | "label">): string {
   return tile.kind ? DEVICE_KINDS[tile.kind].noun : tile.label;
 }
 
-export type PanelBarMode = "agent" | "held" | "free";
+export type PanelBarMode = "agent" | "free";
 
 /**
  * The rows above an open tool.
@@ -30,10 +34,10 @@ export type PanelBarMode = "agent" | "held" | "free";
  *   machine menu ASKS the agent: a pick sends it a note ("Please switch the
  *   Apple simulator to …") on the chat's own send path, and changes nothing
  *   itself. The agent keeps its turn.
- * - The person took it over (`held`): Return to agent, and the person's own
- *   options. An agent that takes input mid-turn was told to leave it alone
- *   and is told when it is free; one that cannot (`canTellAgent` false) is
- *   told nothing, and the row says so.
+ * - The agent handed it over or the person took it (`hold`): the hold row
+ *   (`ToolHoldBar`). A hold lives on the brain that runs the chat,
+ *   which refuses the agent's actions on the tool until the hand back,
+ *   whichever provider runs the agent.
  * - Nobody is (`free`): for a device, the machine it runs on, switched in
  *   place. A switch is this chat's device choice (`chat.setDeviceSource`, the
  *   setting `ade devices use` writes), so the tile, this row and the agent's
@@ -43,15 +47,13 @@ export type PanelBarMode = "agent" | "held" | "free";
 export function WorkToolPanelBar({
   tile,
   mode,
+  hold,
   machines,
   cloudIphone,
   canChoose,
   viewOnly,
   chooseUnavailableReason,
   pendingMachineKey,
-  canTellAgent,
-  told,
-  heldWhileWorking = false,
   onChooseMachine,
   onAskMachine,
   onTakeOver,
@@ -59,6 +61,8 @@ export function WorkToolPanelBar({
 }: {
   tile: CatalogCardView;
   mode: PanelBarMode;
+  /** The person holds the tool, or the agent handed it over: outranks `mode`. */
+  hold: ToolHold | null;
   machines: readonly ToolMachine[];
   /** The account's ADE Cloud iPhone (`useToolMachines`): listed only when it is on; "update" says to update the chat's machine. */
   cloudIphone: ToolMachines["cloudIphone"];
@@ -70,60 +74,31 @@ export function WorkToolPanelBar({
   chooseUnavailableReason: string | null;
   /** The machine a switch of this tool is going to now: the menu shows it busy and takes no other pick. */
   pendingMachineKey: string | null;
-  /** The chat's provider takes a note while it works (`inline`); a queue-only one does not. */
-  canTellAgent: boolean;
-  /** The agent was told about the take-over (`held` only). */
-  told: boolean;
-  /** Its turn was running when the hold began, untold (a quiet touch). */
-  heldWhileWorking?: boolean;
   onChooseMachine: (kind: DeviceKind, machine: ToolMachine) => void;
   onAskMachine: (kind: DeviceKind, machine: ToolMachine) => void;
   onTakeOver: (() => void) | null;
-  onHandBack: () => void;
+  onHandBack: HandBackHandler;
 }) {
-  const style = { ["--tool-color" as string]: tile.color } as CSSProperties;
   const noun = toolNoun(tile);
-  let head = null;
-  if (mode === "agent" && tile.activity) {
-    head = (
-      <div className={cn(WORK_TOOL_CHROME_ROW, "gap-2 px-3")} data-testid="work-tool-agent-bar">
-        <span aria-hidden="true" className="ade-tool-tile-dot ade-tool-agent-dot" style={{ background: "var(--tool-color)" }} />
-        <span className="min-w-0 flex-1 truncate font-sans text-[12.5px] text-fg/85" title={tile.activity.text}>
-          <span className="font-medium text-fg">Agent</span>
-          <span className="text-muted-fg">: </span>
-          {tile.activity.text}
-        </span>
-        {onTakeOver ? (
-          <button
-            type="button"
-            className={WORK_TOOL_CHROME_CHIP}
-            onClick={onTakeOver}
-            title={canTellAgent
-              ? `Use the ${noun} yourself. The agent keeps working and is asked to leave it alone until you hand it back.`
-              : `Use the ${noun} yourself. This agent can't be told while it works, so it may still use it.`}
-          >
-            <HandGrabbing size={13} weight="fill" />
-            <span>Take over</span>
-          </button>
-        ) : null}
-      </div>
-    );
-  } else if (mode === "held") {
-    head = (
-      <div className={cn(WORK_TOOL_CHROME_ROW, "gap-2 px-3")} data-testid="work-tool-held-bar">
-        <HandPalm size={14} weight="fill" className="shrink-0" style={{ color: "var(--tool-color)" }} aria-hidden="true" />
-        <span className="min-w-0 flex-1 truncate font-sans text-[12.5px] text-fg/85">
-          You have the {noun}. {heldLine(canTellAgent, told, heldWhileWorking)}
-        </span>
-        <button type="button" className={WORK_TOOL_CHROME_CHIP} onClick={onHandBack} title={`The agent can use the ${noun} again`}>
-          <span>Return to agent</span>
-        </button>
-      </div>
-    );
-  }
+  // A hands-on tool offers Take over while it is open, idle or not: the
+  // person may want it before the agent reaches for it.
+  const holdable = holdKindForWorkTool(tile.tool) != null && onTakeOver != null;
+  const idleLine = mode === "free" ? `not using the ${noun} now` : null;
+  const head = !hold && mode === "free" && !holdable ? null : (
+    <ToolHoldBar
+      noun={noun}
+      color={tile.color}
+      hold={hold}
+      agentActivity={hold ? null : mode === "agent" ? tile.activity?.text ?? null : idleLine}
+      agentIdle={!hold && mode === "free"}
+      onTakeOver={onTakeOver}
+      onHandBack={onHandBack}
+    />
+  );
+  const style = { ["--tool-color" as string]: tile.color } as CSSProperties;
 
   const kind = tile.kind;
-  const machineRow = kind ? (
+  const machineRow = kind && hold?.phase !== "held" ? (
     <MachineRow
       tile={tile}
       kind={kind}
@@ -144,14 +119,6 @@ export function WorkToolPanelBar({
       {machineRow}
     </div>
   );
-}
-
-/** What the held row says about the agent. */
-function heldLine(canTellAgent: boolean, told: boolean, heldWhileWorking: boolean): string {
-  if (told) return "The agent was asked to wait.";
-  if (heldWhileWorking) return "The agent is still working and may use it too.";
-  if (!canTellAgent) return "This agent can't be told while it works, so it may still use it.";
-  return "The agent isn't working now.";
 }
 
 function chatMachineName(machines: readonly ToolMachine[]): string {

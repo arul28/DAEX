@@ -292,7 +292,7 @@ quirks, cancel/close/usage behavior and the slash-command allowlist.
   `promptCapabilities.image: true` (1.0.46 said false), so DAEX sends inline
   images. Checked live on Windows: grok-4.6, grok-4.7 and grok-4.7-build-fast
   described a red PNG correctly, while grok-4.5 drops the image and answers as
-  if it saw something else. The audio note shows on every Grok chat; the image
+  if it saw something else. An audio file goes to Grok as a path hint; the image
   note (`degradationNoteForModel`) only on a chat that runs grok-4.5, from its
   first send on 4.5, also after a switch mid-chat. Never
   advertise client `fs` (Grok corrupts binary reads through it). Slash commands
