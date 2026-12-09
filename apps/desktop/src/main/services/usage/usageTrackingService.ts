@@ -6784,6 +6784,15 @@ export function createUsageTrackingService({
     return snapshot;
   }
 
+  function noteProviderTurnActivity(provider: string): void {
+    if (provider !== "antigravity") return;
+    const nowMs = Date.now();
+    antigravityQuota.noteActivity(nowMs);
+    if (!extraPollsDisabled() && antigravityQuota.wantsRead(nowMs)) {
+      void poll({ reason: "automatic" }).catch(() => {});
+    }
+  }
+
   /**
    * The cross-machine quota surface that both the machine-level service and
    * each project scope expose, as one object so the two can never route it
@@ -6795,6 +6804,7 @@ export function createUsageTrackingService({
    */
   const accountQuotaReads = {
     getUsageSnapshot,
+    noteProviderTurnActivity,
     async forceRefresh(options: { allowInteractiveAuth?: boolean } = {}): Promise<UsageSnapshot> {
       peerQuota.refresh({ force: true });
       return quotaForDisplay(await forceRefresh(options));

@@ -13866,6 +13866,8 @@ export type ChatAccountUsage = {
   ) => void;
   /** Measured burn and open-chat reservations, for the usage-limit rescue. */
   getAccountBalanceLoad: (provider: "claude" | "codex") => ReadonlyMap<string, AccountBalanceLoad>;
+  /** Notes live turn activity so on-demand quota pollers (e.g. Antigravity) stay fresh while active. */
+  noteProviderTurnActivity?: (provider: string) => void;
 };
 
 /** Claude could not resume the thread id it was given. */
@@ -17627,28 +17629,59 @@ export function createAgentChatService(args: {
       ?? meta?.instanceId
       ?? meta?.launch?.instanceId
     )?.trim() || "";
-    const defaultInstance = currentDefaultInstanceId(provider) ?? null;
-    let instanceExists: boolean | null = null;
-    if (pinnedInstance && isProviderInstanceProvider(provider)) {
-      try {
-        instanceExists = !getMachineProviderInstanceStore().resolve(provider, pinnedInstance).fellBack;
-      } catch {
-        instanceExists = true;
+    const sessionPresetId = (
+      live?.presetId
+      ?? persisted?.presetId
+      ?? meta?.presetId
+      ?? meta?.launch?.presetId
+    )?.trim() || "";
+    const sessionCredentialId = (
+      live?.credentialId
+      ?? persisted?.credentialId
+      ?? meta?.credentialId
+      ?? meta?.launch?.credentialId
+    )?.trim() || "";
+    let effectiveProvider = provider;
+    let effectiveInstance = pinnedInstance;
+    let effectiveAccountId: string | null = null;
+    if (sessionPresetId || sessionCredentialId) {
+      const target = resolveLaunchQuotaTarget({
+        provider,
+        model: live?.modelId ?? persisted?.modelId ?? live?.model ?? persisted?.model ?? meta?.launch?.model ?? null,
+        instanceId: pinnedInstance || null,
+        presetId: sessionPresetId || null,
+        credentialId: sessionCredentialId || null,
+        forCli: Boolean(meta && !live && !persisted),
+      });
+      if (!target.checkQuota) return null;
+      // When a stale/unusable preset or credential falls back to native auth
+      // (`useBalanceNext: true`), keep the existing session's pinned/default
+      // native account rather than peeking a smart-balanced new-session pick.
+      if (!target.useBalanceNext) {
+        effectiveProvider = target.provider;
+        effectiveAccountId = target.accountId ?? null;
+        effectiveInstance = target.instanceId?.trim() || "";
       }
     }
+    const defaultInstance = currentDefaultInstanceId(effectiveProvider) ?? null;
+    const instanceExists: boolean | null = effectiveInstance && isProviderInstanceProvider(effectiveProvider)
+      ? providerInstanceExists(effectiveProvider, effectiveInstance)
+      : null;
     try {
       return evaluateAccountWeeklyQuotaGuard(usage.getUsageSnapshot(), {
-        provider,
-        ...(pinnedInstance
-          ? { instanceId: pinnedInstance, defaultInstanceId: defaultInstance, instanceExists }
-          : defaultInstance
-            ? { instanceId: defaultInstance }
-            : { pick: "emptiest" }),
+        provider: effectiveProvider,
+        ...(effectiveAccountId
+          ? { accountId: effectiveAccountId }
+          : effectiveInstance
+            ? { instanceId: effectiveInstance, defaultInstanceId: defaultInstance, instanceExists }
+            : defaultInstance
+              ? { instanceId: defaultInstance }
+              : { pick: "emptiest" }),
       });
     } catch (error) {
       logger.warn("agent_chat.weekly_quota_guard_check_failed", {
         sessionId,
-        provider,
+        provider: effectiveProvider,
         error: getErrorMessage(error),
       });
       return null;
@@ -30783,6 +30816,7 @@ export function createAgentChatService(args: {
     event: Extract<AgentChatEvent, { type: "done" }>,
   ): void => {
     if (managed.session.provider === "copilot") noteCopilotCreditsSpent();
+    getAccountUsage()?.noteProviderTurnActivity?.(managed.session.provider);
     if (!turnUsageLedger) return;
     const record = turnUsageLedger.settle({ session: managed.session, event, projectRoot });
     if (!record) return;
@@ -64171,7 +64205,10 @@ export function createAgentChatService(args: {
 
     // A native fork resumes the source's provider thread, which lives in the
     // source account's config home, so the fork must run as that same account.
+    // Brief and cross-provider handoffs honor an explicit `targetInstanceId`
+    // when provided (e.g. an automation preflight-approved account).
     const forkInstanceId = nativeFork ? resolveSessionInstance(managed)?.id : undefined;
+    const handoffInstanceId = forkInstanceId ?? (args.targetInstanceId?.trim() || undefined);
     // A handoff starts a new chat, so it starts at Standard unless the caller
     // chose Fast for the new chat. Inheriting the source chat's Fast made a
     // one-off Fast turn follow the work into every handoff, fork and
@@ -64190,7 +64227,7 @@ export function createAgentChatService(args: {
       provider: targetProvider,
       model: targetModel,
       modelId: targetDescriptor.id,
-      ...(forkInstanceId ? { instanceId: forkInstanceId } : {}),
+      ...(handoffInstanceId ? { instanceId: handoffInstanceId } : {}),
       sessionProfile: managed.session.sessionProfile,
       reasoningEffort: targetReasoningEffort,
       fastMode: handoffFastMode,

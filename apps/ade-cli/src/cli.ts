@@ -38607,7 +38607,10 @@ export function formatUsageCostBreakdown(value: unknown): string {
 function turnUsageRoleText(row: Record<string, unknown>): string {
   const roles: string[] = [];
   if (row.identityKey === "cto") roles.push("cto");
-  if (row.isSubagent === true) roles.push("subagent");
+  if (row.isSubagent === true) {
+    const parent = asString(row.parentSessionTitle);
+    roles.push(parent ? `subagent (by ${parent})` : "subagent");
+  }
   const surface = asString(row.surface);
   if (surface && surface !== "work") roles.push(surface);
   return roles.join(", ") || surface || "chat";

@@ -37,7 +37,15 @@ export type TurnUsageSessionMark = { key: string; label: string; title: string; 
 export function turnUsageSessionMarks(row: AdeTurnUsageSummaryRow): TurnUsageSessionMark[] {
   const marks: TurnUsageSessionMark[] = [];
   if (row.identityKey === "cto") marks.push({ key: "cto", label: "CTO", title: "A scout's own chat" });
-  if (row.isSubagent) marks.push({ key: "subagent", label: "Subagent", title: "Started by another chat" });
+  if (row.isSubagent) {
+    const parent = row.parentSessionTitle?.trim() || null;
+    const shortParent = parent && parent.length > 22 ? `${parent.slice(0, 21)}…` : parent;
+    marks.push({
+      key: "subagent",
+      label: shortParent ? `by ${shortParent}` : "Subagent",
+      title: parent ? `Started by ${parent}` : "Started by another chat",
+    });
+  }
   if (row.surface === "automation") marks.push({ key: "automation", label: "Automation", title: "Run by an automation" });
   const longTurns = row.longContextTurns ?? 0;
   if (row.turns > 0 && longTurns / row.turns > LONG_CONTEXT_MARK_SHARE) {

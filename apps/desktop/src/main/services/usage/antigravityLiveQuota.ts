@@ -61,6 +61,8 @@ import type { UsageProviderPollContext, UsageProviderPollResult } from "./usageP
 
 const WEEK_MS = 7 * 24 * 60 * 60_000;
 const FIVE_HOURS_MS = 5 * 60 * 60_000;
+/** Keep refreshing Antigravity quota on the cache cadence while turns are actively running, so background weekly-quota brakes stay live even when no usage popup is open. */
+const ACTIVE_TURN_WINDOW_MS = 15 * 60_000;
 /** Each `agy -p` run is killed (its whole tree on Windows) after this. */
 const READ_TIMEOUT_MS = 20_000;
 /** A reading (or a failed read) is kept this long before a surface on screen reads again. */
@@ -243,6 +245,12 @@ export type AntigravityQuotaReader = {
    * last check did not find agy signed out. No I/O.
    */
   wantsRead(nowMs?: number): boolean;
+  /**
+   * Records that an Antigravity turn just ran, so background polls refresh
+   * `agy /usage` on the cache cadence while Antigravity is actively burning
+   * quota (and go back to zero I/O once idle).
+   */
+  noteActivity(nowMs?: number): void;
 };
 
 export function createAntigravityQuotaReader(): AntigravityQuotaReader {
@@ -254,6 +262,8 @@ export function createAntigravityQuotaReader(): AntigravityQuotaReader {
   let inFlight: Promise<void> | null = null;
   /** The reading the tracker last received; later polls keep the snapshot's copy and its age. */
   let publishedReadAtMs = 0;
+  /** Latest turn activity timestamp, so background weekly-quota brakes stay fresh while Antigravity is active. */
+  let lastActivityAtMs = 0;
 
   const lastAttemptAtMs = (): number => Math.max(latest?.readAtMs ?? 0, failedAtMs);
 
@@ -310,9 +320,15 @@ export function createAntigravityQuotaReader(): AntigravityQuotaReader {
     wantsRead(nowMs = Date.now()) {
       return !inFlight && signedIn !== false && due("automatic", nowMs);
     },
+    noteActivity(nowMs = Date.now()) {
+      lastActivityAtMs = Math.max(lastActivityAtMs, nowMs);
+      // A completed Antigravity turn proves agy is signed in now even if an earlier check saw it signed out.
+      if (signedIn === false) signedIn = null;
+    },
     async poll(context) {
       const now = Date.now();
-      const asked = context.reason === "user" || context.onScreen === true;
+      const recentlyActive = lastActivityAtMs > 0 && now - lastActivityAtMs < ACTIVE_TURN_WINDOW_MS;
+      const asked = context.reason === "user" || context.onScreen === true || recentlyActive;
       if (asked && !inFlight && due(context.reason, now)) {
         inFlight = read().finally(() => {
           inFlight = null;

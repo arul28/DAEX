@@ -152,6 +152,8 @@ export type AdeTurnUsageSummaryRow = {
   /** True when another chat spawned this one (a delegated worker). */
   isSubagent?: boolean;
   orchestrationParentSessionId?: string | null;
+  /** Title of the parent chat or scout that spawned this subagent, when in the calling project. */
+  parentSessionTitle?: string | null;
   /**
    * Turns whose context crossed the model's long-context price tier (272k for
    * OpenAI models, 200k for Claude and Gemini), where input costs about twice
@@ -267,4 +269,6 @@ export type AdeTurnUsageLedgerSummary = {
   machines?: AdeTurnUsageMachineShare[];
   /** Rows the `limit` left out. */
   omittedRows?: number;
+  /** Providers with at least one turn in the time window (before any `provider` filter), largest token share first. */
+  providers?: string[];
 };

@@ -669,15 +669,23 @@ function TopSessionsCard({
 }) {
   const machineName = useUsageMachineName();
   const [provider, setProvider] = React.useState<string>("all");
+  const [ledgerProviders, setLedgerProviders] = React.useState<string[]>([]);
 
   const providerOptions = React.useMemo(() => {
-    const used = [...providers]
+    const seen = new Set<string>();
+    const merged: Array<{ value: string; label: string }> = [];
+    const add = (id: string) => {
+      if (!id || seen.has(id) || merged.length >= 8) return;
+      seen.add(id);
+      merged.push({ value: id, label: humanizeProvider(id) });
+    };
+    for (const id of ledgerProviders) add(id);
+    const scanned = [...providers]
       .filter((entry) => entry.totalTokens > 0)
-      .sort((a, b) => b.totalTokens - a.totalTokens)
-      .slice(0, 5)
-      .map((entry) => ({ value: entry.provider, label: humanizeProvider(entry.provider) }));
-    return [{ value: "all", label: "All" }, ...used];
-  }, [providers]);
+      .sort((a, b) => b.totalTokens - a.totalTokens);
+    for (const entry of scanned) add(entry.provider);
+    return [{ value: "all", label: "All" }, ...merged];
+  }, [ledgerProviders, providers]);
   const activeProvider = providerOptions.some((option) => option.value === provider) ? provider : "all";
   const windowArgs = turnUsageWindow(preset);
   const { canRead, summary, loading, failed } = useTurnUsageSummary({
@@ -686,6 +694,12 @@ function TopSessionsCard({
     limit: TOP_SESSIONS_LIMIT,
     ...(activeProvider !== "all" ? { provider: activeProvider } : {}),
   }, reloadKey);
+
+  React.useEffect(() => {
+    if (summary?.available) {
+      setLedgerProviders(summary.providers ?? []);
+    }
+  }, [summary]);
 
   if (!canRead) return null;
   const rows = summary?.available ? summary.rows : [];

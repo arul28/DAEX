@@ -1018,11 +1018,20 @@ function withSessionInfo(
   } catch {
     info = null;
   }
+  let parentTitle: string | null = null;
+  if (row.orchestrationParentSessionId && sessionInfo) {
+    try {
+      parentTitle = sessionInfo(row.orchestrationParentSessionId)?.title?.trim() || null;
+    } catch {
+      parentTitle = null;
+    }
+  }
   return {
     ...row,
     sessionTitle: info?.title?.trim() || null,
     laneId: row.laneId ?? info?.laneId ?? null,
     inProject: Boolean(info),
+    ...(parentTitle ? { parentSessionTitle: parentTitle } : {}),
   };
 }
 
@@ -1072,6 +1081,18 @@ export async function buildTurnUsageLedgerSummary(
     : rowsRead.filter((row) => Date.parse(row.at) >= startMs));
   const turns = turnsSince(sinceMs);
   const burnTurns = turnsSince(burnSinceMs);
+  // Collect providers present in the window BEFORE filtering by `args.provider`
+  // so ledger-only providers (e.g. Antigravity) stay selectable in Settings → Usage.
+  const providerTotals = new Map<string, number>();
+  for (const row of allRowsRead) {
+    if (accountId && row.accountKey !== accountId) continue;
+    if (sinceMs > readSinceMs && Date.parse(row.at) < sinceMs) continue;
+    const rowTokens = (row.inputTokens ?? 0) + (row.outputTokens ?? 0) + (row.cacheReadTokens ?? 0) + (row.cacheWriteTokens ?? 0);
+    providerTotals.set(row.provider, (providerTotals.get(row.provider) ?? 0) + rowTokens);
+  }
+  const providersInWindow = [...providerTotals.entries()]
+    .sort((a, b) => (b[1] - a[1]) || a[0].localeCompare(b[0]))
+    .map(([name]) => name);
   const recentCount = clampWhole(args.recent, 0, ADE_TURN_USAGE_MAX_RECENT, 0);
   // A moved project keeps the turns it had at its earlier folders.
   const scopeKeys = options.projectRoot
@@ -1091,6 +1112,7 @@ export async function buildTurnUsageLedgerSummary(
     turns: turns.length,
     rows,
     ...(kept.length < grouped.length ? { omittedRows: grouped.length - kept.length } : {}),
+    ...(providersInWindow.length > 0 ? { providers: providersInWindow } : {}),
     burnRates: estimateQuotaBurnRates({
       samples,
       turns: burnTurns,

@@ -3857,11 +3857,11 @@ export function createAutomationService({
     action: AutomationAction,
     trigger: TriggerContext,
     cached?: AutomationAccountPick | null,
-  ): Promise<{ provider: string | null; pick: AutomationAccountPick }> => {
+  ): Promise<{ provider: string | null; pick: AutomationAccountPick; isNativeFork: boolean }> => {
     const targetModelId = trimToNull(action.targetModelId);
     const descriptor = targetModelId ? getModelById(targetModelId) : undefined;
     const provider = descriptor ? resolveProviderGroupForModel(descriptor) : null;
-    if (!provider) return { provider: null, pick: { instanceId: null } };
+    if (!provider) return { provider: null, pick: { instanceId: null }, isNativeFork: false };
     const mode = action.handoffMode === "fork" ? "fork" : "brief";
     const sourceSessionId = trimToNull(trigger.session?.sessionId) ?? trimToNull(trigger.sessionId);
     if (mode === "fork" && sourceSessionId && agentChatServiceRef) {
@@ -3872,14 +3872,15 @@ export function createAutomationService({
           return {
             provider,
             pick: { instanceId: source.instanceId?.trim() || null },
+            isNativeFork: true,
           };
         }
       } catch {
         // Fall through to cached or default new-chat account if summary lookup fails.
       }
     }
-    if (cached?.instanceId) return { provider, pick: cached };
-    return { provider, pick: pickAutomationLaunchAccount(provider, targetModelId) };
+    if (cached?.instanceId) return { provider, pick: cached, isNativeFork: false };
+    return { provider, pick: pickAutomationLaunchAccount(provider, targetModelId), isNativeFork: false };
   };
 
   const runLegacyAction = async (
@@ -4099,8 +4100,19 @@ export function createAutomationService({
           mode,
           ...(targetLaneId ? { targetLaneId } : {}),
           ...(handoffNote ? { handoffNote } : {}),
+          ...(handoffQuota.pick.instanceId
+            ? { targetInstanceId: handoffQuota.pick.instanceId }
+            : {}),
           ...(action.reasoningEffort !== undefined ? { reasoningEffort: action.reasoningEffort } : {}),
         });
+        if (!handoffQuota.isNativeFork && handoffQuota.provider && handoffQuota.pick.instanceId) {
+          agentChatServiceRef.recordCommittedSessionAccount?.(
+            handoffQuota.provider,
+            handoffQuota.pick.instanceId,
+            targetModelId,
+            handoffQuota.pick.balanceResult,
+          );
+        }
         const newSessionId = result.session.id;
         // Surface the new chat on the run itself so history links to it.
         updateRun(runId, { chat_session_id: newSessionId });
@@ -4325,6 +4337,9 @@ export function createAutomationService({
     const instanceByAction = new Map<number, AutomationAccountPick>();
     for (let index = 0; index < actions.length; index += 1) {
       const action = actions[index]!;
+      // Disabled or held-back steps will be skipped by `runLegacyAction` and
+      // must not hold the rest of the built-in rule on weekly quota.
+      if (isLegacyActionImmediatelySkipped(action, trigger)) continue;
       let provider: string | null = null;
       let picked: AutomationAccountPick = { instanceId: null };
       try {
