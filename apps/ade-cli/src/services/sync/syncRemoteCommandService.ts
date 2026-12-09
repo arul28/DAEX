@@ -5088,13 +5088,26 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
     });
     const remotePreset = trackedPreset?.preset;
     // A named account wins; otherwise a new CLI session starts where a new
-    // chat would. A preset or a stored key brings its own sign-in.
-    const namedInstanceId = parsed.instanceId?.trim() || null;
-    const pickedInstanceId = provider !== "shell" && !namedInstanceId && !parsed.presetId && !parsed.credentialId
-      ? args.agentChatService?.pickNewCliSessionAccount(provider, trackedPreset?.model || parsed.modelId || parsed.model || null) ?? null
-      : null;
-    const requestedInstanceId = namedInstanceId || pickedInstanceId;
-    let resolvedInstance = provider === "shell"
+    // chat would. A resolved preset or a stored key brings its own sign-in.
+    const namedInstanceId = remotePreset ? null : (parsed.instanceId?.trim() || null);
+    const pickModelId = trackedPreset?.model || parsed.modelId || parsed.model || null;
+    let accountReservation: { instanceId: string | undefined; release: () => void } | null = null;
+    let pickedInstanceId: string | null = null;
+    if (provider !== "shell" && !namedInstanceId && !remotePreset && !parsed.credentialId) {
+      if (args.agentChatService?.reserveNewCliSessionAccount) {
+        accountReservation = args.agentChatService.reserveNewCliSessionAccount(provider, pickModelId);
+        pickedInstanceId = accountReservation.instanceId ?? null;
+      } else {
+        pickedInstanceId = args.agentChatService?.pickNewCliSessionAccount(provider, pickModelId) ?? null;
+      }
+    }
+    const requestedInstanceId = remotePreset ? null : (namedInstanceId || pickedInstanceId);
+    let accountCommitted = false;
+    let result: Awaited<ReturnType<typeof args.ptyService.create>>;
+    let resolvedInstance: ReturnType<typeof resolveProviderInstanceForLaunch> = null;
+    let launch: Partial<TrackedCliLaunchCommand>;
+    try {
+    resolvedInstance = provider === "shell" || remotePreset
       ? null
       : resolveProviderInstanceForLaunch(provider, requestedInstanceId);
     if (resolvedInstance?.id && resolvedInstance.id !== provider) {
@@ -5175,8 +5188,8 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
       });
     }
 
-    const launch = resolveLaunch();
-    const result = await args.ptyService.create({
+    launch = resolveLaunch();
+    result = await args.ptyService.create({
       ...(preassignedSessionId ? { sessionId: preassignedSessionId } : {}),
       allowNewSessionId: Boolean(preassignedSessionId),
       laneId: parsed.laneId,
@@ -5196,6 +5209,10 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
       ...(parsed.linearIssues?.length ? { linearIssues: parsed.linearIssues } : {}),
       ...(resumeMetadata ? { resumeMetadata } : {}),
     });
+    accountCommitted = true;
+    } finally {
+      if (!accountCommitted) accountReservation?.release();
+    }
 
     // A title the caller named is the person's: no automatic title replaces it.
     const explicitTitle = Boolean(parsed.title?.trim())
@@ -5718,7 +5735,10 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
       sessionActivityReportingEnabled: args.sessionActivityReportingEnabled,
       logger: args.logger,
       ...(agentChatService
-        ? { pickAccount: (provider: string, modelId: string | null) => agentChatService.pickNewCliSessionAccount(provider, modelId) }
+        ? {
+            pickAccount: (provider: string, modelId: string | null) => agentChatService.pickNewCliSessionAccount(provider, modelId),
+            reserveAccount: (provider: string, modelId: string | null) => agentChatService.reserveNewCliSessionAccount(provider, modelId),
+          }
         : {}),
     });
   });

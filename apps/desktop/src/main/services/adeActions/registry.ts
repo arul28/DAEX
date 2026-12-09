@@ -1247,36 +1247,11 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
       const spawnCallerId = args?.runtimeActor?.kind === "agent"
         ? args.runtimeActor.chatSessionId?.trim() || null
         : null;
-      // Resolve the effective authentication source before admission so presets
-      // and stored keys check their own source (and never pick a native account
-      // that the preset or key overrides), while native launches check and pin
-      // the exact same account once without mutating smart-balance state early.
-      const quotaTarget = spawnCallerId
-        ? agentChatService.resolveCliLaunchQuotaTarget({
-            provider: args.provider,
-            model: args.model ?? null,
-            instanceId: args.instanceId ?? null,
-            presetId: args.presetId ?? null,
-            credentialId: args.credentialId ?? null,
-          })
-        : null;
-      const launchArgs = quotaTarget?.pinNativeInstanceId
-        ? { ...args, instanceId: quotaTarget.pinNativeInstanceId }
-        : args;
-      const reservation = spawnCallerId && quotaTarget
-        ? agentChatService.reserveAgentSpawn(spawnCallerId, {
-            checkQuota: quotaTarget.checkQuota,
-            target: {
-              provider: quotaTarget.provider,
-              modelId: quotaTarget.modelId,
-              instanceId: quotaTarget.instanceId,
-              ...(quotaTarget.accountId ? { accountId: quotaTarget.accountId } : {}),
-              ...(quotaTarget.useBalanceNext !== undefined ? { useBalanceNext: quotaTarget.useBalanceNext } : {}),
-            },
-          })
+      const reservation = spawnCallerId
+        ? agentChatService.reserveAgentSpawn(spawnCallerId)
         : null;
       try {
-        const result = await launchAgentChatCli(launchArgs, {
+        const result = await launchAgentChatCli(args, {
           laneService: requireService(
             runtime.laneService,
             "Lane service not available.",
@@ -1286,21 +1261,8 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
             "Terminal service not available.",
           ),
           pickAccount: (provider, modelId) => agentChatService.pickNewCliSessionAccount(provider, modelId),
-          ...(spawnCallerId
-            ? {
-                verifyResolvedLaunchQuota: (resolved) =>
-                  agentChatService.assertResolvedCliLaunchQuota(spawnCallerId, resolved),
-              }
-            : {}),
+          reserveAccount: (provider, modelId) => agentChatService.reserveNewCliSessionAccount(provider, modelId),
         });
-        if (!args.instanceId?.trim() && quotaTarget?.pinNativeInstanceId) {
-          agentChatService.recordCommittedSessionAccount(
-            args.provider,
-            quotaTarget.pinNativeInstanceId,
-            args.model ?? null,
-            quotaTarget.pinNativeBalanceResult,
-          );
-        }
         reservation?.commit();
         return result;
       } finally {

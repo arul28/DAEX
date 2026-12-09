@@ -30,9 +30,8 @@ import {
   claudeBackgroundUtilityFlags,
   codexStandardSpeedFlags,
 } from "../../../shared/backgroundUtilityModel";
-import { readAccountLongWindowQuota, usageAccountId } from "./usageAccountId";
+import { usageAccountId } from "./usageAccountId";
 import { codexDisableConfiguredMcpArgs } from "../mcp/codexMcpOff";
-import { WEEKLY_QUOTA_STOP_PERCENT_USED } from "../../../shared/chatAutoResume";
 import { extractClaudeCliUsage, extractCodexExecUsage, type CliTokenUsage } from "../ai/cliUsage";
 
 const AUTOSTART_DELAY_MS = 5_000;
@@ -317,25 +316,6 @@ export function createWindowAutoStartScheduler({
     const newWindowInUse = windowIsOpen && !isEndedWindow && (currentWindow?.percentUsed ?? 0) > 0;
     if (state.early ? newWindowInUse : windowIsOpen) {
       arm(state.provider, instance, currentWindow!);
-      return;
-    }
-    // A week that is almost spent gets no new five-hour window: the request
-    // itself costs tokens, and the open window only invites more spend.
-    const longWindow = latestSnapshot
-      ? readAccountLongWindowQuota(
-          latestSnapshot,
-          { provider: state.provider, instanceId: state.instanceId },
-          { nowMs: now },
-        )
-      : null;
-    if (longWindow && longWindow.usedPercent >= WEEKLY_QUOTA_STOP_PERCENT_USED) {
-      logger.info("usage.window_autostart_skipped", {
-        provider: state.provider,
-        instanceId: state.instanceId,
-        reason: "long_window_quota_low",
-        remainingPercent: Math.max(0, Math.round(100 - longWindow.usedPercent)),
-        early: state.early,
-      });
       return;
     }
     if (state.early) lastEarlyStartAtMs.set(key, now);

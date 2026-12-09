@@ -470,7 +470,6 @@ import {
 import { bootedUsageScopeRoot } from "./services/usage/bootedUsageScope";
 import { createMuseQuotaStore } from "./services/usage/museLiveQuota";
 import { createBudgetCapService } from "./services/usage/budgetCapService";
-import { createWeeklyQuotaReader } from "./services/usage/usageAccountId";
 import {
   markMachineStateMigrationComplete,
   readMachineRegistryRecentProjects,
@@ -6411,10 +6410,6 @@ app.whenReady().then(async () => {
         testService,
         agentChatService,
         prService,
-        readWeeklyQuota: createWeeklyQuotaReader(() => usageTrackingService?.getUsageSnapshot(), {
-          resolveDefaultInstanceId: (provider) => agentChatService.resolveDefaultProviderInstanceId(provider),
-          instanceExists: (provider, instanceId) => agentChatService.providerInstanceExists(provider, instanceId),
-        }),
         readOwnActorLogins: () => githubService.getCachedActorLogins(),
         onEvent: (event) =>
           emitProjectEvent(projectRoot, IPC.automationsEvent, event),
@@ -7362,6 +7357,7 @@ app.whenReady().then(async () => {
       projectConfigService,
       usageTrackingService,
     });
+    automationService?.bindRuntime({ budgetCapService });
 
     scheduleBackgroundProjectTask(
       "prs.polling_start",
