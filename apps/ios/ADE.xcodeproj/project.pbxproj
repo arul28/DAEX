@@ -225,6 +225,7 @@
 		C10D000000000000000B0101 /* CloudComputerLimitSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10D000000000000000A0101 /* CloudComputerLimitSheet.swift */; };
 		C10D000000000000000B0102 /* CloudPlansCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10D000000000000000A0102 /* CloudPlansCard.swift */; };
 		C80C000000000000000B0001 /* CloudBrand.swift in Sources */ = {isa = PBXBuildFile; fileRef = C80C000000000000000A0001 /* CloudBrand.swift */; };
+		C80C000000000000000B00D1 /* CloudMachineCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = C80C000000000000000A00D1 /* CloudMachineCard.swift */; };
 		C10D000000000000000B0006 /* ProviderLoginsPhoneStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = C10D000000000000000A0006 /* ProviderLoginsPhoneStatus.swift */; };
 		A37A0000000000000000B003 /* SyncService+CloudPhone.swift in Sources */ = {isa = PBXBuildFile; fileRef = A37A0000000000000000A003 /* SyncService+CloudPhone.swift */; };
 		A37A0000000000000000B004 /* CloudPhoneSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A37A0000000000000000A004 /* CloudPhoneSheet.swift */; };
@@ -1126,6 +1127,7 @@
 		C10D000000000000000A0101 /* CloudComputerLimitSheet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudComputerLimitSheet.swift; path = ADE/Views/Cloud/CloudComputerLimitSheet.swift; sourceTree = "<group>"; };
 		C10D000000000000000A0102 /* CloudPlansCard.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudPlansCard.swift; path = ADE/Views/Cloud/CloudPlansCard.swift; sourceTree = "<group>"; };
 		C80C000000000000000A0001 /* CloudBrand.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudBrand.swift; path = ADE/Views/Cloud/CloudBrand.swift; sourceTree = "<group>"; };
+		C80C000000000000000A00D1 /* CloudMachineCard.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudMachineCard.swift; path = ADE/Views/Cloud/CloudMachineCard.swift; sourceTree = "<group>"; };
 		C10D000000000000000A0006 /* ProviderLoginsPhoneStatus.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ProviderLoginsPhoneStatus.swift; path = ADE/Services/ProviderLoginsPhoneStatus.swift; sourceTree = "<group>"; };
 		A37A0000000000000000A003 /* SyncService+CloudPhone.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = "SyncService+CloudPhone.swift"; path = "ADE/Services/SyncService+CloudPhone.swift"; sourceTree = "<group>"; };
 		A37A0000000000000000A004 /* CloudPhoneSheet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudPhoneSheet.swift; path = ADE/Views/Cloud/CloudPhoneSheet.swift; sourceTree = "<group>"; };
@@ -1394,6 +1396,7 @@
 				C10D000000000000000A0101 /* CloudComputerLimitSheet.swift */,
 				C10D000000000000000A0102 /* CloudPlansCard.swift */,
 				C80C000000000000000A0001 /* CloudBrand.swift */,
+				C80C000000000000000A00D1 /* CloudMachineCard.swift */,
 				A37A0000000000000000A004 /* CloudPhoneSheet.swift */,
 				A37A0000000000000000C0D2 /* CloudMacScreenModel.swift */,
 				A37A0000000000000000C0D1 /* NoMacViewerWebView.swift */,
@@ -2691,6 +2694,7 @@
 				C10D000000000000000B0101 /* CloudComputerLimitSheet.swift in Sources */,
 				C10D000000000000000B0102 /* CloudPlansCard.swift in Sources */,
 				C80C000000000000000B0001 /* CloudBrand.swift in Sources */,
+				C80C000000000000000B00D1 /* CloudMachineCard.swift in Sources */,
 				C10D000000000000000B0006 /* ProviderLoginsPhoneStatus.swift in Sources */,
 				A37A0000000000000000B003 /* SyncService+CloudPhone.swift in Sources */,
 				A37A0000000000000000B004 /* CloudPhoneSheet.swift in Sources */,

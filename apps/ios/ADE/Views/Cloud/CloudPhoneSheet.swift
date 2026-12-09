@@ -222,6 +222,7 @@ struct CloudIphoneSheet: View {
           CloudPhoneProviderPicker(account: account, syncService: model.syncService)
             .adeKitCard()
         }
+        CloudIphoneInspector(status: status, words: words)
         Spacer(minLength: 0)
       }
       .padding(16)
@@ -270,6 +271,9 @@ struct CloudIphoneSheet: View {
         .fill(Color.black)
       if let link = model.link, let url = cloudIphoneViewURL(link.url), model.linkError == nil {
         NoMacViewerWebView(url: url, allowsNavigation: cloudIphoneAllowsNavigation, onLoadError: { model.pageFailed($0) })
+      } else if model.isPreview {
+        // A DEBUG preview has no live page: a clean stand-in screen, not a spinner.
+        CloudIphonePreviewScreen()
       } else if model.linkLoading {
         ProgressView().tint(.white)
       } else if let error = model.linkError {
@@ -371,44 +375,24 @@ struct CloudIphoneSheet: View {
 
   // MARK: - Shared pieces
 
+  /// The Midnight-glass hero: the device, what it can build, its state, the
+  /// run and the price now; while it runs, the session and idle bars under it.
   private func header(_ status: CloudIphoneStatus) -> some View {
-    VStack(alignment: .leading, spacing: 4) {
-      headerRow(status)
-      // Why the live phone has the full price, as desktop's sheet says it.
-      if status.phone != nil, let reason = phonePriceNow?.reason {
-        Text(reason)
-          .font(.system(size: 12))
-          .foregroundStyle(ADEColor.textMuted)
-          .fixedSize(horizontal: false, vertical: true)
+    VStack(alignment: .leading, spacing: 10) {
+      CloudMachineHeroCard(hero: cloudIphoneHero(status, price: status.phone != nil ? phonePriceNow : nil, minutesLeft: status.minutes.map { words.phoneLeft($0).text }))
+      if status.isReady, let phone = status.phone {
+        // A small clock for the bars only, while the phone runs and the sheet is up.
+        TimelineView(.periodic(from: .now, by: 15)) { context in
+          CloudIphoneRunBars(status: status, phone: phone, now: context.date, perMinuteMilli: phoneRateMilliPerMinute, words: words)
+        }
       }
     }
   }
 
-  private func headerRow(_ status: CloudIphoneStatus) -> some View {
-    HStack(spacing: 8) {
-      ADEKitDot(tone: status.isReady ? .ok : (status.isStarting ? .warn : .neutral), size: 7)
-      Text(cloudIphoneDeviceName(status.phone?.device))
-        .font(.system(size: 13, weight: .semibold))
-        .foregroundStyle(ADEColor.textPrimary)
-        .lineLimit(1)
-      if status.phone != nil, let price = phonePriceNow {
-        Text(price.short)
-          .font(.system(size: 12))
-          .foregroundStyle(ADEColor.textSecondary)
-          .lineLimit(1)
-          .fixedSize()
-      }
-      Spacer(minLength: 8)
-      if let minutes = status.minutes {
-        let left = words.phoneLeft(minutes)
-        Text(left.text)
-          .font(.adeMono(12.5))
-          .foregroundStyle(minutes.left > 0 ? ADEColor.textSecondary : ADEColor.danger)
-          .lineLimit(1)
-          .fixedSize()
-          .accessibilityLabel(left.spoken)
-      }
-    }
+  /// What the phone costs a minute now: the server's price, else the account's rate.
+  private var phoneRateMilliPerMinute: Double {
+    if let price = accountStore.account?.pricing?.phone { return Double(price.rateMilli) }
+    return Double(words.phoneMilliPerMinute)
   }
 
   private func failedContent(_ message: String) -> some View {
@@ -508,6 +492,15 @@ final class CloudIphoneModel: ObservableObject {
     if previewSeeded { return true }
     #endif
     return service.supportsCloudIphone(sessionId: sessionId)
+  }
+
+  /// A DEBUG preview's seeded model: no live page behind it.
+  var isPreview: Bool {
+    #if DEBUG
+    previewSeeded
+    #else
+    false
+    #endif
   }
 
   #if DEBUG
@@ -777,6 +770,266 @@ final class CloudIphoneModel: ObservableObject {
       ?? "The \(Brand.cloudName) iPhone couldn't do that."
   }
 }
+
+// MARK: - The phone's card
+
+/// The Cloud iPhone's hero: never a provider's name, only what it is and can do.
+func cloudIphoneHero(_ status: CloudIphoneStatus, price: (short: String, reason: String?)?, minutesLeft: String?, now: Date = Date()) -> CloudMachineHero {
+  let phone = status.phone
+  let stateText: String
+  let tone: ADEKitTone
+  if status.isReady {
+    stateText = "Running"
+    tone = .ok
+  } else if status.isStarting {
+    stateText = phone?.queueUntil.map { $0 > now.timeIntervalSince1970 * 1000 } == true ? "Waiting" : "Starting"
+    tone = .warn
+  } else {
+    stateText = "Off"
+    tone = .neutral
+  }
+  var run: [String] = []
+  if status.isReady, let readyAt = phone?.readyAt {
+    run.append("Up \(cloudUptimeText(now.timeIntervalSince1970 * 1000 - readyAt))")
+  }
+  if status.isReady, phone?.personAt != nil { run.append("You're driving") }
+  if let minutesLeft, !status.isReady { run.append(minutesLeft) }
+  return CloudMachineHero(
+    kind: .iphone,
+    device: phone?.device ?? "iphone",
+    title: cloudIphoneDeviceName(phone?.device),
+    subtitle: cloudIphoneToolchainLine(status.toolchains.first),
+    stateText: stateText,
+    stateTone: tone,
+    run: run.isEmpty ? nil : run.joined(separator: " · "),
+    agentsLit: status.isReady && phone?.personAt == nil && status.lastActivityAt != nil,
+    rate: price?.short ?? (status.isReady ? minutesLeft : nil),
+    rateOther: price != nil && status.isReady ? minutesLeft : nil,
+    rateWhy: price?.reason
+  )
+}
+
+/// "Xcode 27.2 · iOS 27.2 · Builds before the phone": what its builds use, in one line.
+func cloudIphoneToolchainLine(_ toolchain: CloudIphoneStatus.Toolchain?) -> String? {
+  guard let toolchain else { return nil }
+  let parts = [
+    toolchain.xcode.map { "Xcode \($0)" },
+    toolchain.sdk,
+    toolchain.buildsBeforePhone ? "Builds before the phone" : "Builds on the phone",
+  ].compactMap { $0 }
+  return parts.isEmpty ? nil : parts.joined(separator: " · ")
+}
+
+/// "Taps and screenshots", "Performance", for an ability's id.
+func cloudIphoneAbilityWord(_ ability: String) -> String {
+  switch ability {
+  case "tests": return "XCTest runs"
+  case "uninstall": return "Uninstall apps"
+  case "storekit": return "StoreKit testing"
+  case "locale": return "Language and region"
+  case "timezone": return "Time zone"
+  case "statusBar": return "Status bar overrides"
+  case "launchEnv": return "Launch settings"
+  case "foldBook": return "Fold to book"
+  case "perf": return "Performance traces"
+  case "shake": return "Shake"
+  case "orientation": return "Rotation"
+  case "pinch": return "Pinch"
+  case "metal": return "Metal shaders"
+  default: return ability
+  }
+}
+
+/// While the phone runs: how long of its 2 hours it has run, when it stops
+/// with nothing to do (paired with its idle time from the server, never a
+/// fixed number), and what this run cost so far.
+struct CloudIphoneRunBars: View {
+  let status: CloudIphoneStatus
+  let phone: CloudIphoneStatus.Phone
+  let now: Date
+  let perMinuteMilli: Double
+  let words: CloudBalanceWords
+
+  /// A phone's longest run.
+  static let maxSeconds: Double = 2 * 60 * 60
+
+  var body: some View {
+    let nowMs = now.timeIntervalSince1970 * 1000
+    let up = phone.readyAt.map { max(0, (nowMs - $0) / 1000) }
+    VStack(alignment: .leading, spacing: 10) {
+      if let up {
+        bar(
+          label: "Session",
+          value: "\(cloudUptimeText(up * 1000)) / 2h max",
+          fraction: up / Self.maxSeconds,
+          tint: CloudBrandColor.mark
+        )
+      }
+      if let idle = idleLeft(nowMs: nowMs) {
+        bar(
+          label: "Idle stop",
+          value: idle.seconds > 0 ? "in \(idle.text)" : "Stopping soon",
+          fraction: idle.fraction,
+          tint: idle.seconds < 90 ? ADEColor.warning : CloudBrandColor.lampText
+        )
+      }
+      let facts = runFacts(up: up)
+      if !facts.isEmpty {
+        Text(facts.joined(separator: " · "))
+          .font(.caption)
+          .monospacedDigit()
+          .foregroundStyle(ADEColor.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+    }
+    .padding(12)
+    .adeKitCard(padding: nil)
+  }
+
+  /// The idle stop: the server's idle time after the last use this phone or
+  /// a person made of it. Nil when no use is known (another machine may use it).
+  private func idleLeft(nowMs: Double) -> (text: String, seconds: Double, fraction: Double)? {
+    let last = [status.lastActivityAt, phone.personAt].compactMap { $0 }.max()
+    guard let last else { return nil }
+    let idleSeconds = Double(cloudIphoneIdleMinutes(phone) * 60)
+    let left = max(0, (last + idleSeconds * 1000 - nowMs) / 1000)
+    let text = left >= 90 ? "\(Int((left / 60).rounded(.up)))m" : left >= 60 ? "1m \(Int(left) - 60)s" : "\(Int(left))s"
+    return (text, left, idleSeconds > 0 ? left / idleSeconds : 0)
+  }
+
+  private func runFacts(up: Double?) -> [String] {
+    var facts: [String] = []
+    if let up, perMinuteMilli > 0 {
+      let milli = perMinuteMilli * up / 60
+      let number = cloudCreditsNumber(milli, words: words)
+      facts.append("~\(number) \(number == "1" ? "credit" : "credits") this run")
+    }
+    if let use = status.chatUse, use.phones > 0 {
+      let minutes = use.minutes.formatted(.number.precision(.fractionLength(0...1)))
+      facts.append("This chat: \(use.partial ? "at least " : "")\(minutes) min on \(use.phones == 1 ? "1 phone" : "\(use.phones) phones")")
+    }
+    return facts
+  }
+
+  private func bar(label: String, value: String, fraction: Double, tint: Color) -> some View {
+    VStack(alignment: .leading, spacing: 5) {
+      HStack(alignment: .firstTextBaseline) {
+        Text(label).font(.caption.weight(.semibold)).foregroundStyle(ADEColor.textMuted)
+        Spacer(minLength: 8)
+        Text(value).font(.caption.weight(.semibold)).monospacedDigit().foregroundStyle(ADEColor.textPrimary)
+      }
+      CloudSegmentBar(segments: [min(1, max(0, fraction))], tint: tint)
+    }
+    .accessibilityElement(children: .combine)
+  }
+}
+
+/// The phone's inspector: what it can and can't do, its builds, and this
+/// period's recent runs. Shown with no phone running.
+struct CloudIphoneInspector: View {
+  let status: CloudIphoneStatus
+  let words: CloudBalanceWords
+  @State private var open = false
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  var body: some View {
+    if !status.abilities.isEmpty || !status.recent.isEmpty || !status.toolchains.isEmpty {
+      VStack(alignment: .leading, spacing: 0) {
+        Button {
+          if reduceMotion { open.toggle() } else { withAnimation(.snappy(duration: 0.2)) { open.toggle() } }
+        } label: {
+          HStack(spacing: 10) {
+            Image(systemName: "list.bullet.rectangle").foregroundStyle(ADEColor.textSecondary).frame(width: 24).accessibilityHidden(true)
+            Text("Phone inspector").font(.body).foregroundStyle(ADEColor.textPrimary)
+            Spacer(minLength: 8)
+            Image(systemName: "chevron.right")
+              .font(.caption.weight(.bold))
+              .foregroundStyle(ADEColor.textMuted)
+              .rotationEffect(.degrees(open ? 90 : 0))
+              .accessibilityHidden(true)
+          }
+          .padding(.horizontal, ADEKit.inset)
+          .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(ADEKitRowButtonStyle())
+        .accessibilityValue(open ? "Open" : "Closed")
+        if open {
+          VStack(alignment: .leading, spacing: 12) {
+            CloudInspectorGrid(facts: facts)
+            if !status.recent.isEmpty {
+              Text("Recent runs").font(.footnote.weight(.semibold)).foregroundStyle(ADEColor.textPrimary)
+              VStack(alignment: .leading, spacing: 6) {
+                ForEach(Array(status.recent.prefix(6).enumerated()), id: \.offset) { _, use in
+                  HStack(spacing: 8) {
+                    Text(cloudIphoneDeviceName(use.device)).font(.footnote).foregroundStyle(ADEColor.textPrimary).lineLimit(1)
+                    Spacer(minLength: 6)
+                    Text("\(Date(timeIntervalSince1970: use.startedAt / 1000).formatted(date: .abbreviated, time: .shortened)) · \(use.endedAt == nil ? "running, " : "")\(use.minutes) min")
+                      .font(.caption)
+                      .monospacedDigit()
+                      .foregroundStyle(ADEColor.textSecondary)
+                      .lineLimit(1)
+                  }
+                  .accessibilityElement(children: .combine)
+                }
+              }
+            }
+          }
+          .padding(.horizontal, ADEKit.inset)
+          .padding(.bottom, 12)
+          .transition(.opacity)
+        }
+      }
+      .adeKitCard(padding: nil)
+    }
+  }
+
+  private var facts: [CloudInspectorFact] {
+    var facts: [CloudInspectorFact] = []
+    if let line = cloudIphoneToolchainLine(status.toolchains.first) { facts.append(.init(key: "builds", label: "Builds", value: line)) }
+    if !status.abilities.isEmpty { facts.append(.init(key: "can", label: "Can do", value: status.abilities.map(cloudIphoneAbilityWord).joined(separator: ", "))) }
+    let lacks = Array(Set(status.lacks + (status.toolchains.first?.lacks ?? []))).sorted()
+    if !lacks.isEmpty { facts.append(.init(key: "lacks", label: "Can't do", value: lacks.map(cloudIphoneAbilityWord).joined(separator: ", "))) }
+    if let minutes = status.minutes { facts.append(.init(key: "left", label: words.title, value: words.phoneLeft(minutes).text)) }
+    return facts
+  }
+}
+
+#if DEBUG
+/// A DEBUG preview's phone screen: a home screen in the dusk palette, so a
+/// preview screenshot shows a phone, not an empty black box.
+struct CloudIphonePreviewScreen: View {
+  private static let tiles: [Color] = [
+    CloudBrandColor.violet, CloudBrandColor.rose, CloudBrandColor.lamp, Color(red: 0.25, green: 0.62, blue: 0.95),
+    Color(red: 0.30, green: 0.78, blue: 0.55), CloudBrandColor.violetLight, CloudBrandColor.roseLight, Color(red: 0.95, green: 0.55, blue: 0.25),
+    Color(red: 0.45, green: 0.45, blue: 0.95), Color(red: 0.2, green: 0.7, blue: 0.7), CloudBrandColor.lampHot, Color(red: 0.85, green: 0.3, blue: 0.5),
+  ]
+
+  var body: some View {
+    GeometryReader { proxy in
+      let side = proxy.size.width / 6
+      ZStack {
+        LinearGradient(colors: [Color(red: 0.09, green: 0.08, blue: 0.26), Color(red: 0.42, green: 0.14, blue: 0.36)], startPoint: .top, endPoint: .bottom)
+        VStack(spacing: side * 0.45) {
+          Text("9:41").font(.system(size: side * 0.9, weight: .semibold)).foregroundStyle(.white.opacity(0.92))
+          LazyVGrid(columns: Array(repeating: GridItem(.fixed(side), spacing: side * 0.35), count: 4), spacing: side * 0.35) {
+            ForEach(Array(Self.tiles.enumerated()), id: \.offset) { _, color in
+              RoundedRectangle(cornerRadius: side * 0.24, style: .continuous).fill(color.gradient).frame(width: side, height: side)
+            }
+          }
+          Spacer()
+        }
+        .padding(.top, side)
+      }
+    }
+    .accessibilityHidden(true)
+  }
+}
+#else
+struct CloudIphonePreviewScreen: View {
+  var body: some View { Color.black }
+}
+#endif
 
 // MARK: - Words and sizes
 

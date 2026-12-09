@@ -513,6 +513,85 @@ struct CloudComputerLiveStatus: Decodable, Equatable {
     let usedBytes: Double?
     let limitBytes: Double?
   }
+  /// The server's verdict per resource (`healthy`, `pressure`, `critical`); any may be nil.
+  struct Verdicts: Decodable, Equatable {
+    let cpu: String?
+    let memory: String?
+    let disk: String?
+    let overall: String?
+
+    private enum CodingKeys: String, CodingKey { case cpu, memory, disk, overall }
+
+    init(from decoder: Decoder) throws {
+      let c = try decoder.container(keyedBy: CodingKeys.self)
+      cpu = c.lenient(String.self, forKey: .cpu)
+      memory = c.lenient(String.self, forKey: .memory)
+      disk = c.lenient(String.self, forKey: .disk)
+      overall = c.lenient(String.self, forKey: .overall)
+    }
+  }
+
+  /// One reading of a history: when (ms) and its value.
+  struct Sample: Decodable, Equatable {
+    let at: Double
+    let value: Double
+  }
+
+  /// CPU use now (percent of all cores), its cores and its recent history.
+  struct Cpu: Decodable, Equatable {
+    let percent: Double?
+    let cores: Int?
+    let at: Double?
+    let history: [Sample]
+
+    private enum CodingKeys: String, CodingKey { case percent, cores, at, history }
+
+    init(from decoder: Decoder) throws {
+      let c = try decoder.container(keyedBy: CodingKeys.self)
+      percent = c.lenient(Double.self, forKey: .percent).flatMap { $0.isFinite ? $0 : nil }
+      cores = c.lenient(Int.self, forKey: .cores)
+      at = c.lenient(Double.self, forKey: .at)
+      history = cloudLiveSamples(c, forKey: .history)
+    }
+  }
+
+  /// Memory in use now (bytes), its limit and its recent history (bytes).
+  struct MemoryUsage: Decodable, Equatable {
+    let usedBytes: Double?
+    let limitBytes: Double?
+    let at: Double?
+    let history: [Sample]
+
+    private enum CodingKeys: String, CodingKey { case usedBytes, limitBytes, at, history }
+
+    init(from decoder: Decoder) throws {
+      let c = try decoder.container(keyedBy: CodingKeys.self)
+      usedBytes = c.lenient(Double.self, forKey: .usedBytes)
+      limitBytes = c.lenient(Double.self, forKey: .limitBytes)
+      at = c.lenient(Double.self, forKey: .at)
+      history = cloudLiveSamples(c, forKey: .history)
+    }
+  }
+
+  /// What this run cost so far and its rate now, in thousandths of a credit.
+  struct RunCost: Decodable, Equatable {
+    let accruedMilli: Double?
+    let rateMilliPerHour: Double?
+    let computedAt: Double?
+    /// The server estimated it (the meter has not settled yet).
+    let estimated: Bool
+
+    private enum CodingKeys: String, CodingKey { case accruedMilli, rateMilliPerHour, computedAt, estimated }
+
+    init(from decoder: Decoder) throws {
+      let c = try decoder.container(keyedBy: CodingKeys.self)
+      accruedMilli = c.lenient(Double.self, forKey: .accruedMilli).flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+      rateMilliPerHour = c.lenient(Double.self, forKey: .rateMilliPerHour).flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+      computedAt = c.lenient(Double.self, forKey: .computedAt)
+      estimated = c.lenient(Bool.self, forKey: .estimated) ?? false
+    }
+  }
+
   let status: String?
   /// When this stretch awake began (ms); nil while it rests.
   let awakeSince: Double?
@@ -523,6 +602,45 @@ struct CloudComputerLiveStatus: Decodable, Equatable {
   let memory: String?
   let outOfMemory: Bool?
   let disk: Disk?
+  /// Newer servers only; each is nil from an older one.
+  let verdicts: Verdicts?
+  let cpu: Cpu?
+  let memoryUsage: MemoryUsage?
+  let runCost: RunCost?
+
+  private enum CodingKeys: String, CodingKey {
+    case status, awakeSince, activity, restarts, memory, outOfMemory, disk
+    case verdicts, cpu, memoryUsage, runCost
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    status = c.lenient(String.self, forKey: .status)
+    awakeSince = c.lenient(Double.self, forKey: .awakeSince)
+    activity = c.lenient(Activity.self, forKey: .activity)
+    restarts = c.lenient(Int.self, forKey: .restarts)
+    memory = c.lenient(String.self, forKey: .memory)
+    outOfMemory = c.lenient(Bool.self, forKey: .outOfMemory)
+    disk = c.lenient(Disk.self, forKey: .disk)
+    verdicts = c.lenient(Verdicts.self, forKey: .verdicts)
+    cpu = c.lenient(Cpu.self, forKey: .cpu)
+    memoryUsage = c.lenient(MemoryUsage.self, forKey: .memoryUsage)
+    runCost = c.lenient(RunCost.self, forKey: .runCost)
+  }
+}
+
+/// One history entry, nil when it is shaped differently.
+private struct CloudLiveLossySample: Decodable {
+  let sample: CloudComputerLiveStatus.Sample?
+  init(from decoder: Decoder) throws {
+    sample = try? CloudComputerLiveStatus.Sample(from: decoder)
+  }
+}
+
+/// A history's samples, oldest first; a bad entry is dropped, not the whole list.
+private func cloudLiveSamples<K: CodingKey>(_ c: KeyedDecodingContainer<K>, forKey key: K) -> [CloudComputerLiveStatus.Sample] {
+  let rows = c.lenient([CloudLiveLossySample].self, forKey: key) ?? []
+  return rows.compactMap(\.sample).filter { $0.at.isFinite && $0.value.isFinite }.sorted { $0.at < $1.at }
 }
 
 /// `POST /cloud/instances/:id/mac-view`'s answer (`CloudMacViewLink`): NoMac's page for the
@@ -1569,6 +1687,39 @@ extension CloudServerClient {
       return CloudComputerOutcome(ok: true, message: status == "running"
         ? "Resized to \(tier.label). \(Brand.name) on it is starting again."
         : "Resizing to \(tier.label). It is back in a few minutes.")
+    } catch {
+      return fail(cloudServerFailureMessage(error))
+    }
+  }
+
+  /// Grows a Linux computer's disk to `toGb` (`POST /cloud/instances/:id/resize`
+  /// with only `disk` and `computerIdle`). An awake one saves its chats first,
+  /// as a size change does. Either way it is started after the grow, as
+  /// desktop's grow job does. The disk never shrinks.
+  func growDisk(instanceId: String, toGb: Int) async -> CloudComputerOutcome {
+    func fail(_ message: String) -> CloudComputerOutcome { CloudComputerOutcome(ok: false, message: message) }
+    let box: CloudServerInstance
+    do {
+      box = try await instance(instanceId)
+    } catch Failure.noAccess {
+      return fail("\(Brand.cloudName) has no such computer.")
+    } catch {
+      return fail(cloudServerFailureMessage(error))
+    }
+    if let disk = box.resources?.disk, Double(toGb) <= disk { return fail("Its disk is already \(cloudGbText(disk)) GB.") }
+    let wasAwake = box.status == "running"
+    if wasAwake {
+      // Saves the chats and stops what runs, so they read the same through the restart.
+      _ = try? await exec(instanceId: instanceId, command: cloudPrepareStopCommand, timeoutMs: 90_000)
+    }
+    do {
+      var status = try await resize(instanceId: instanceId, cpu: nil, memoryGb: nil, diskGb: toGb, computerIdle: true)
+      if status == "sleeping" || status == "stopped" || status == "asleep" {
+        status = (try? await start(instanceId: instanceId)) ?? status
+      }
+      return CloudComputerOutcome(ok: true, message: status == "running"
+        ? "Its disk is \(toGb) GB now."
+        : "Growing its disk to \(toGb) GB. It is back in a few minutes.")
     } catch {
       return fail(cloudServerFailureMessage(error))
     }

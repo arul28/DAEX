@@ -170,117 +170,164 @@ struct CloudMoveCard: View {
 struct CloudMachineFacts: View {
   @ObservedObject var store: CloudPaneStore
   let machine: CloudPhoneMachine
-  /// Its live facts from the account server (`GET .../status`), read once
-  /// each time the page opens or its state changes; never wakes it. Nil
-  /// (no rows) on a server older than the route or any failed read.
+  /// Its live facts from the account server (`GET .../status`): read when the
+  /// page opens or its state changes, then every 12 s while the page shows,
+  /// the app is in front and the computer is awake. It never wakes it. Nil
+  /// (no meters) on a server older than the route or any failed read.
   @State private var live: CloudComputerLiveStatus?
   /// The phone's own read carries what this computer costs now (Pricing v3).
   @ObservedObject private var accountStore = AccountCloudStore.shared
+  @Environment(\.scenePhase) private var scenePhase
+  @State private var copied: String?
 
   var body: some View {
     let tier = cloudPhoneTier(of: machine, in: store.tiers)
-    VStack(alignment: .leading, spacing: 10) {
-      HStack(spacing: 8) {
-        ADEKitDot(tone: cloudStateTone(machine), size: 8)
-        Text(machine.stateLabel).font(.headline)
-        if let mark = cloudMachineMark(machine, idle: store.account?.dueForDeletion.first { $0.instanceId == machine.instanceId }, now: store.now) {
-          ADEKitTag(text: mark.text, tone: mark.tone)
+    let instance = store.serverInstance(machine.instanceId)
+    let meters = machine.isAwake ? cloudTelemetryMeters(live: live, instance: instance, isMac: machine.isMac) : []
+    VStack(alignment: .leading, spacing: 12) {
+      CloudMachineHeroCard(hero: hero(tier: tier))
+      if let mark = cloudMachineMark(machine, idle: store.account?.dueForDeletion.first { $0.instanceId == machine.instanceId }, now: store.now) {
+        ADEKitTag(text: mark.text, tone: mark.tone)
+      }
+      if machine.isMac, let phase = machine.macPhase, phase.isMoving, let step = cloudMacLifecycleStep(phase) {
+        CloudMacLifecycleRail(current: step).adeKitCard()
+      }
+      if !meters.isEmpty { CloudTelemetryStrip(meters: meters) }
+      VStack(alignment: .leading, spacing: 10) {
+        CloudInspectorGrid(facts: facts(tier: tier, instance: instance)) { fact in
+          copied = "\(fact.label) copied"
         }
-      }
-      Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
-        if let lane = machine.lane {
-          fact("Lane", lane.laneName)
-          if let origin = lane.projectOrigin { fact("Repository", origin) }
+        if let copied {
+          Text(copied).font(.caption).foregroundStyle(ADEColor.success)
         }
-        if machine.isMac {
-          fact("Size", cloudMachineLine(machine, tier: nil, now: store.now, words: store.words))
-          // Time left on it, as a Linux size says it; the rate's home is the Sizes card.
-          if let offer = store.account?.macOffer, let left = store.hoursLeftMilli {
-            fact(store.words.title, "Your \(store.words.unit) last \(CloudMacWords.timeAt(offer, leftMilli: left, ad: CloudAdPriceWords(accountStore.account))) on it")
-          }
-          if let drive = CloudMacWords.driveText(machine.mac) { fact("Drive", drive) }
-          if let hint = CloudMacWords.driveSlowWakeHint(machine.mac) { note(hint) }
-        } else if let tier {
-          fact("Size", "\(tier.label)\(tier.full ? ", full computer" : "") · \(tier.cpu) CPU · \(cloudGbText(tier.memoryGb)) GB")
-          // At the price this computer pays now (the ad price while ads are on).
-          // A size that uses credits, free now only for its ad window: free in its
-          // chats with ads, while a wake from here (no message) pays the full price.
-          let priceNow = tier.atComputerPriceNow(cloudPricing(), instanceId: machine.instanceId)
-          fact(store.words.title, tier.isFreeOnlyWithAds(now: priceNow)
-            ? "Free in chats with ads; a wake from here uses \(store.words.unit)"
-            : priceNow.hoursLine(leftMilli: store.hoursLeftMilli, words: store.words))
-        } else if let size = machine.size {
-          fact("Size", size)
-        }
-        // Pricing v3: what it costs now while awake, and why it has the full price while ads are on.
-        // A Mac's row comes an hour from the server and reads a minute.
-        if machine.isAwake, let adWords = CloudAdPriceWords(accountStore.account), let listed = adWords.pricing.computer(machine.instanceId) {
-          let price = CloudShownPrice(computer: listed, mac: machine.isMac)
-          fact("Price", adWords.priceNow(price))
-          if let reason = adWords.reasonLine(price) { note(reason) }
-        }
-        if let used = machine.usedMilli { fact("Used this period", store.words.amount(used)) }
-        let lastRun = cloudLastRun(machine, now: store.now)
-        if !lastRun.isEmpty { fact("Last run", lastRun) }
-        if machine.pastDue == true { fact("State", "Suspended") }
-        if let live, machine.isAwake {
-          if let since = live.awakeSince { fact("Awake for", cloudAwakeFor(since, now: store.now)) }
-          if let agents = cloudLiveAgentsLine(live.activity, now: store.now) { fact("Agents", agents) }
-          if let restarts = live.restarts, restarts > 0 {
-            fact("Restarts", "\(restarts) since it woke")
-          }
-        }
+        notes
       }
-      .font(.subheadline)
-      if let unavailable = machine.unavailable, !machine.isAwake {
-        ADESettingsNotice(message: unavailable, tone: .warn)
-      } else if let phase = machine.macPhase, let sentence = CloudMacWords.sentence(machine.mac, stoppedByYou: store.stoppedByYou.contains(machine.instanceId)) {
-        // The server's sentence for where the Mac is, or why its start failed.
-        ADESettingsNotice(message: sentence, tone: phase == .startFailed || phase == .driveLost ? .crit : .neutral)
-      }
-      if machine.isMac, let keeps = store.account?.macOffer?.keeps {
-        Text(keeps)
-          .font(.system(size: 12.5))
-          .foregroundStyle(ADEColor.textSecondary)
-          .fixedSize(horizontal: false, vertical: true)
-      }
-      if let live, machine.isAwake, let memory = cloudLiveMemoryWarning(live) {
-        ADESettingsNotice(message: memory, tone: .warn)
-      }
-      if machine.noLane {
-        Text("Made before each lane had its own computer. It still counts toward your cloud computers.")
-          .font(.system(size: 12.5))
-          .foregroundStyle(ADEColor.textSecondary)
-          .fixedSize(horizontal: false, vertical: true)
-      }
-      if let full = cloudPhoneWords(machine.diskFull) {
-        ADESettingsNotice(message: full, tone: .warn)
-      }
+      .adeKitCard()
     }
-    .adeKitCard()
-    .task(id: "\(machine.instanceId)#\(machine.state)") {
-      guard machine.isAwake else { live = nil; return }
+    .task(id: liveKey) {
+      guard machine.isAwake, scenePhase == .active else { if !machine.isAwake { live = nil }; return }
       guard let client = await SyncService.shared?.cloudServerClient() else { live = nil; return }
-      // A 404 (an older server) or any other failure: today's facts, no rows added.
-      let read = try? await client.computerStatus(instanceId: machine.instanceId)
-      guard !Task.isCancelled else { return }
-      live = read
+      while !Task.isCancelled {
+        // A 404 (an older server) or any other failure keeps the last answer: no meters added.
+        if let read = try? await client.computerStatus(instanceId: machine.instanceId), !Task.isCancelled, read != live {
+          live = read
+        }
+        do { try await Task.sleep(for: .seconds(CloudLaneStatusSheet.liveRefreshSeconds)) } catch { return }
+      }
     }
   }
 
-  private func fact(_ label: String, _ value: String) -> some View {
-    GridRow {
-      Text(label).foregroundStyle(ADEColor.textMuted)
-      Text(value).foregroundStyle(ADEColor.textPrimary).lineLimit(2).truncationMode(.middle)
+  private var liveKey: String { "\(machine.instanceId)#\(machine.state)#\(scenePhase == .active)" }
+
+  private func hero(tier: CloudPhoneTier?) -> CloudMachineHero {
+    let title: String
+    if machine.isMac {
+      title = cloudMachineLine(machine, tier: nil, now: store.now, words: store.words)
+    } else if let tier {
+      title = "\(tier.label)\(tier.full ? " full computer" : "") · \(tier.cpu) CPU · \(cloudGbText(tier.memoryGb)) GB"
+    } else {
+      title = machine.size ?? "Linux"
+    }
+    var run: [String] = []
+    var lit = false
+    if machine.isAwake, let live {
+      if let since = live.awakeSince { run.append("Up \(cloudUptimeText(store.now.timeIntervalSince1970 * 1000 - since))") }
+      if let agents = live.activity?.runningAgents, agents > 0 {
+        run.append(agents == 1 ? "1 agent running" : "\(agents) agents running")
+        lit = true
+      }
+    }
+    var rate: String?
+    var why: String?
+    var reduced = false
+    if machine.isAwake, let adWords = CloudAdPriceWords(accountStore.account), let listed = adWords.pricing.computer(machine.instanceId) {
+      let price = CloudShownPrice(computer: listed, mac: machine.isMac)
+      rate = adWords.priceNow(price)
+      why = adWords.reasonLine(price)
+      reduced = price.isAd
+    }
+    return CloudMachineHero(
+      kind: machine.isMac ? .mac : .linux,
+      tierId: tier?.id,
+      title: title,
+      subtitle: machine.lane?.laneName,
+      stateText: machine.stateLabel,
+      stateTone: cloudStateTone(machine),
+      run: run.isEmpty ? nil : run.joined(separator: " · "),
+      agentsLit: lit,
+      rate: rate,
+      rateReduced: reduced,
+      rateWhy: why
+    )
+  }
+
+  private func facts(tier: CloudPhoneTier?, instance: CloudServerInstance?) -> [CloudInspectorFact] {
+    var facts: [CloudInspectorFact] = []
+    if let origin = machine.lane?.projectOrigin { facts.append(.init(key: "repo", label: "Repository", value: origin)) }
+    if machine.isMac {
+      // Time left on it, as a Linux size says it; the rate's home is the Sizes card.
+      if let offer = store.account?.macOffer, let left = store.hoursLeftMilli {
+        facts.append(.init(key: "left", label: store.words.title, value: "Your \(store.words.unit) last \(CloudMacWords.timeAt(offer, leftMilli: left, ad: CloudAdPriceWords(accountStore.account))) on it"))
+      }
+      if let drive = CloudMacWords.driveText(machine.mac) { facts.append(.init(key: "drive", label: "Drive", value: drive)) }
+    } else if let tier {
+      // At the price this computer pays now (the ad price while ads are on).
+      // A size that uses credits, free now only for its ad window: free in its
+      // chats with ads, while a wake from here (no message) pays the full price.
+      let priceNow = tier.atComputerPriceNow(cloudPricing(), instanceId: machine.instanceId)
+      facts.append(.init(key: "left", label: store.words.title, value: tier.isFreeOnlyWithAds(now: priceNow)
+        ? "Free in chats with ads; a wake from here uses \(store.words.unit)"
+        : priceNow.hoursLine(leftMilli: store.hoursLeftMilli, words: store.words)))
+    }
+    if machine.isAwake, let cost = live?.runCost {
+      if let spent = cloudRunCostText(cost, words: store.words) { facts.append(.init(key: "cost", label: "This run", value: spent)) }
+      if let rate = cost.rateMilliPerHour, let left = store.hoursLeftMilli, let runway = cloudRunwayText(leftMilli: Double(left), rateMilliPerHour: rate) {
+        facts.append(.init(key: "runway", label: "At this rate", value: runway))
+      }
+    }
+    if let used = machine.usedMilli { facts.append(.init(key: "used", label: "Used this period", value: store.words.amount(used))) }
+    let lastRun = cloudLastRun(machine, now: store.now)
+    if !lastRun.isEmpty { facts.append(.init(key: "last", label: "Last run", value: lastRun)) }
+    if machine.pastDue == true { facts.append(.init(key: "state", label: "State", value: "Suspended", tone: .warn)) }
+    if machine.isAwake, let live {
+      if let agents = cloudLiveAgentsLine(live.activity, now: store.now) { facts.append(.init(key: "agents", label: "Agents", value: agents)) }
+      if let restarts = live.restarts, restarts > 0 { facts.append(.init(key: "restarts", label: "Restarts", value: "\(restarts) since it woke", tone: .warn)) }
+      if let word = cloudVerdictWord(live.verdicts?.overall) { facts.append(.init(key: "overall", label: "Health", value: word, tone: cloudVerdictTone(live.verdicts?.overall))) }
+    }
+    if let version = instance?.templateVersion { facts.append(.init(key: "image", label: "Image", value: version)) }
+    facts.append(.init(key: "instance", label: "Instance ID", value: machine.instanceId, copyable: true))
+    return facts
+  }
+
+  /// The quiet lines and notices under the facts.
+  @ViewBuilder
+  private var notes: some View {
+    // Pricing v3: why it has the full price while ads are on shows in the hero.
+    if machine.isMac, let hint = CloudMacWords.driveSlowWakeHint(machine.mac) { note(hint) }
+    if let unavailable = machine.unavailable, !machine.isAwake {
+      ADESettingsNotice(message: unavailable, tone: .warn)
+    } else if let phase = machine.macPhase, let sentence = CloudMacWords.sentence(machine.mac, stoppedByYou: store.stoppedByYou.contains(machine.instanceId)) {
+      // The server's sentence for where the Mac is, or why its start failed.
+      ADESettingsNotice(message: sentence, tone: phase == .startFailed || phase == .driveLost ? .crit : .neutral)
+    }
+    if machine.isMac, let keeps = store.account?.macOffer?.keeps { note(keeps) }
+    if let live, machine.isAwake, let memory = cloudLiveMemoryWarning(live) {
+      ADESettingsNotice(message: memory, tone: .warn)
+    }
+    if machine.noLane {
+      note("Made before each lane had its own computer. It still counts toward your cloud computers.")
+    }
+    if let full = cloudPhoneWords(machine.diskFull) {
+      ADESettingsNotice(message: full, tone: .warn)
     }
   }
 
-  /// A quiet line under the fact above it.
+  /// A quiet line under the facts.
   private func note(_ text: String) -> some View {
-    GridRow {
-      Color.clear.frame(width: 1, height: 1)
-      Text(text).foregroundStyle(ADEColor.textSecondary).fixedSize(horizontal: false, vertical: true)
-    }
+    Text(text)
+      .font(.footnote)
+      .foregroundStyle(ADEColor.textSecondary)
+      .fixedSize(horizontal: false, vertical: true)
   }
 }
 
@@ -323,6 +370,16 @@ struct CloudDiskParts: View {
   @ObservedObject var store: CloudPaneStore
   let machine: CloudPhoneMachine
   @State private var confirmClear = false
+  /// The size a Grow disk waits to confirm.
+  @State private var growTo: Int?
+
+  /// The bigger disks this computer can grow to, a step apart up to its size's maximum.
+  private var growSizes: [Int] {
+    guard store.canManage, !machine.isMac, machine.allows("disk_grow"),
+          let current = machine.resources?.diskGb,
+          let maxGb = cloudPhoneTier(of: machine, in: store.tiers)?.diskMaxGb else { return [] }
+    return cloudDiskGrowSizes(currentGb: current, maxGb: maxGb, stepGb: store.account?.catalog?.diskStepGb ?? 4)
+  }
 
   private var clearableGb: Double {
     (machine.diskUsage?.items ?? []).filter { $0.clearable == true }.reduce(0) { $0 + $1.gb }
@@ -354,22 +411,31 @@ struct CloudDiskParts: View {
                 ADEKitMeter(fraction: usage.totalGb > 0 ? part.gb / usage.totalGb : 0)
               }
             }
-            Text("\(cloudGb(usage.totalGb)) used of \(cloudGb(machine.resources?.diskGb ?? 0))\(machine.isAwake ? "" : machine.isMac ? ". Stopped: its last measure." : ". Asleep: its last measure.")")
+            // A Mac measures its whole system disk, which is bigger than its drive: no "of" then.
+            let limitGb = machine.resources?.diskGb ?? 0
+            let usedLine = limitGb > 0 && usage.totalGb <= limitGb ? "\(cloudGb(usage.totalGb)) used of \(cloudGb(limitGb))" : "\(cloudGb(usage.totalGb)) measured"
+            Text("\(usedLine)\(machine.isAwake ? "" : machine.isMac ? ". Stopped: its last measure." : ". Asleep: its last measure.")")
               .font(.system(size: 12))
               .foregroundStyle(ADEColor.textMuted)
-            if canClear {
-              Button { confirmClear = true } label: {
-                Label("Clear \(cloudGb(clearableGb)) of caches", systemImage: "sparkles")
+            CloudFlowRow {
+              if canClear {
+                Button { confirmClear = true } label: {
+                  Label("Clear \(cloudGb(clearableGb)) of caches", systemImage: "sparkles")
+                }
+                .buttonStyle(ADEKitButtonStyle())
+                .disabled(busy)
               }
-              .buttonStyle(ADEKitButtonStyle())
-              .disabled(busy)
+              growMenu(busy: busy)
             }
           }
         } else {
-          Text("The computer measures its disk while it's awake and idle, at most every few hours. Its first measure shows here then.")
-            .font(.system(size: 13))
-            .foregroundStyle(ADEColor.textSecondary)
-            .fixedSize(horizontal: false, vertical: true)
+          VStack(alignment: .leading, spacing: 9) {
+            Text("The computer measures its disk while it's awake and idle, at most every few hours. Its first measure shows here then.")
+              .font(.system(size: 13))
+              .foregroundStyle(ADEColor.textSecondary)
+              .fixedSize(horizontal: false, vertical: true)
+            growMenu(busy: busy)
+          }
         }
       }
       .confirmationDialog("Clear caches on \(machine.displayName)?", isPresented: $confirmClear, titleVisibility: .visible) {
@@ -378,8 +444,55 @@ struct CloudDiskParts: View {
       } message: {
         Text("\(machine.isAwake ? "\(Brand.name) deletes" : "\(Brand.name) wakes the computer, then deletes") package and build caches. Repositories, dependencies, images and emulators stay. It measures its disk again when it's next idle.")
       }
+      .confirmationDialog(
+        "Grow the disk of \(machine.displayName) to \(growTo ?? 0) GB?",
+        isPresented: Binding(get: { growTo != nil }, set: { if !$0 { growTo = nil } }),
+        titleVisibility: .visible,
+        presenting: growTo
+      ) { size in
+        Button("Grow to \(size) GB") { Task { await store.growDisk(machine, toGb: size) } }
+        Button("Cancel", role: .cancel) {}
+      } message: { _ in
+        // Desktop's words for the same grow (`CloudTierChangeCard`).
+        Text(machine.isAwake
+          ? "A few minutes: \(Brand.name) saves the chats, grows the disk and starts again. Chats and agent CLIs that were working continue after it; a command running in a terminal stops. A disk can't shrink later."
+          : "A few minutes: \(Brand.name) wakes the computer, grows the disk and starts it again, and it uses credits while it is on. A disk can't shrink later.")
+      }
     }
   }
+
+  /// "Grow disk": the sizes it can grow to, a step apart.
+  @ViewBuilder
+  private func growMenu(busy: Bool) -> some View {
+    let sizes = growSizes
+    if !sizes.isEmpty {
+      Menu {
+        ForEach(sizes, id: \.self) { size in
+          Button("\(size) GB") { growTo = size }
+        }
+      } label: {
+        Label("Grow disk", systemImage: "arrow.up.right.square")
+      }
+      .buttonStyle(ADEKitButtonStyle())
+      .disabled(busy)
+      .accessibilityHint("Picks a bigger disk. It can't shrink later.")
+    }
+  }
+}
+
+/// The disk sizes a computer can grow to: each step above `currentGb` up to
+/// `maxGb`. The server takes only whole steps (`DISK_STEP_GB`), so a maximum
+/// off the steps is left out.
+func cloudDiskGrowSizes(currentGb: Double, maxGb: Double, stepGb: Int) -> [Int] {
+  let step = max(1, stepGb)
+  let top = Int(maxGb.rounded(.down))
+  var next = (Int(currentGb.rounded(.down)) / step + 1) * step
+  var sizes: [Int] = []
+  while next <= top {
+    sizes.append(next)
+    next += step
+  }
+  return sizes
 }
 
 /// The computer's size: the sizes of its own kind, each with how fast it uses
@@ -530,6 +643,8 @@ struct CloudMachineControls: View {
   @State private var sleepAsk: CloudSleepQuestion?
   /// Sleep reads what runs on the computer before it asks: its button waits.
   @State private var checkingSleep = false
+  /// A running Mac's screen, over the page.
+  @State private var macScreenOpen = false
 
   private var working: Bool { store.busy.contains(machine.instanceId) }
   private var busy: Bool { working || machine.isMoving || store.isMoving(machine.instanceId) }
@@ -579,6 +694,10 @@ struct CloudMachineControls: View {
             }
             .buttonStyle(ADEKitButtonStyle(prominent: true))
           }
+        }
+        if machine.isMac, machine.isAwake {
+          Button { ADEHaptics.light(); macScreenOpen = true } label: { Label("View screen", systemImage: "display") }
+            .buttonStyle(ADEKitButtonStyle(prominent: !showsOpenWork))
         }
         if store.canManage {
           if idle != nil {
@@ -669,6 +788,9 @@ struct CloudMachineControls: View {
           .foregroundStyle(ADEColor.textMuted)
           .fixedSize(horizontal: false, vertical: true)
       }
+    }
+    .fullScreenCover(isPresented: $macScreenOpen) {
+      CloudMacScreenSheet(instanceId: machine.instanceId, name: machine.displayName)
     }
     .alert(sleepAsk?.title ?? "", isPresented: Binding(get: { sleepAsk != nil }, set: { if !$0 { sleepAsk = nil } }), presenting: sleepAsk) { ask in
       Button(ask.confirmLabel) { Task { await store.sleep(machine) } }

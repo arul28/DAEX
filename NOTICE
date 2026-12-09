@@ -290,3 +290,15 @@ Bundled as: apps/desktop/resources/android/scrcpy-server (release asset
 
 The Apache License, Version 2.0 is available at
 https://www.apache.org/licenses/LICENSE-2.0.
+
+================================================================================
+10. Tux, the Linux penguin
+================================================================================
+
+Upstream:   https://commons.wikimedia.org/wiki/File:Tux.svg
+Copyright:  Larry Ewing (lewing@isc.tamu.edu), made with The GIMP; SVG by
+            Simon Budig and Anja Gerwinski
+License:    Permission to use and/or modify this image is granted provided you
+            acknowledge Larry Ewing and The GIMP if someone asks.
+Bundled as: apps/ios/ADE/Assets.xcassets/LinuxTux.imageset (PNG renders of the
+            SVG, not modified), the DAEX Cloud Linux badge in the iPhone app.

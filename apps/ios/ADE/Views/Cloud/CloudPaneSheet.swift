@@ -611,6 +611,13 @@ final class CloudPaneStore: ObservableObject {
     }
   }
 
+  /// Grows the disk of a Linux computer; it restarts on the bigger disk.
+  func growDisk(_ machine: CloudPhoneMachine, toGb: Int) async {
+    await act(on: machine, title: "Growing \(machine.displayName)'s disk to \(toGb) GB") { client in
+      await client.growDisk(instanceId: machine.instanceId, toGb: toGb)
+    }
+  }
+
   func clearCaches(_ machine: CloudPhoneMachine) async {
     await act(on: machine, title: "Cleared caches on \(machine.displayName)") { client in
       await client.clearCaches(instanceId: machine.instanceId)

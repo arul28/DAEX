@@ -118,6 +118,12 @@ struct CloudLaneStatusModel: Equatable {
   var kindAndSize: String? = nil
   /// "4 CPU · 8 GB" ("now …" while a move runs and there is no size word).
   var specs: String? = nil
+  /// The Linux size's id, for the hero's size cloud.
+  var tierId: String? = nil
+  /// The run in one line for the hero: "Up 42m · 1 agent running".
+  var run: String? = nil
+  /// Agents work on it now.
+  var agentsLit = false
 }
 
 /// "42m", "3h 5m", "2d 4h": how long it has been awake (`formatUptime`).
@@ -313,7 +319,7 @@ func cloudLaneStatusModel(
     ]
     if let unpushed = alerts.firstIndex(where: { $0.key == "work" }) { restingLines.append(alerts.remove(at: unpushed)) }
     if let credits { details.insert(.init(key: "credits", text: "\(credits.label): \(credits.text)", tone: credits.tone), at: 0) }
-    return CloudLaneStatusModel(isMac: isMac, identity: identity, stateText: stateText, setup: nil, job: job, changing: changing, resting: true, price: nil, facts: [], restingLines: restingLines, alerts: alerts, details: details, kindAndSize: kindAndSize, specs: specs)
+    return CloudLaneStatusModel(isMac: isMac, identity: identity, stateText: stateText, setup: nil, job: job, changing: changing, resting: true, price: nil, facts: [], restingLines: restingLines, alerts: alerts, details: details, kindAndSize: kindAndSize, specs: specs, tierId: tier?.id)
   }
 
   // The price now. Pricing v3: the server's price for this computer and its reason. Before it: the size's rate.
@@ -340,16 +346,26 @@ func cloudLaneStatusModel(
   }
 
   var facts: [CloudLaneStatusFact] = []
+  var run: String?
+  var agentsLit = false
   if power == .awake {
     let activity = live?.activity
-    var run: [String] = []
-    if let since = live?.awakeSince, since <= now { run.append("On for \(cloudUptimeText(now - since))") }
+    var parts: [String] = []
+    if let since = live?.awakeSince, since <= now { parts.append("Up \(cloudUptimeText(now - since))") }
     if activity?.busy == true {
       let agents = activity?.runningAgents ?? 0
       // Busy with no agent: recent use, setup, a command or a timer due soon; the report names none.
-      run.append(agents > 0 ? (agents == 1 ? "1 agent running" : "\(agents) agents running") : "In use")
+      parts.append(agents > 0 ? (agents == 1 ? "1 agent running" : "\(agents) agents running") : "In use")
+      agentsLit = agents > 0
     }
-    if !run.isEmpty { facts.append(.init(key: "run", label: "This run", text: run.joined(separator: " · "))) }
+    if !parts.isEmpty { run = parts.joined(separator: " · ") }
+    // This run's cost so far and how long the credits last at its rate (newer servers).
+    if let cost = live?.runCost {
+      if let spent = cloudRunCostText(cost, words: words) { facts.append(.init(key: "cost", label: "This run", text: spent)) }
+      if let rate = cost.rateMilliPerHour, let left = account?.hoursLeftMilli, let runway = cloudRunwayText(leftMilli: Double(left), rateMilliPerHour: rate) {
+        facts.append(.init(key: "runway", label: "At this rate", text: runway, tone: credits?.tone))
+      }
+    }
     if let credits { facts.append(credits) }
     if !changing {
       let stops: String
@@ -371,5 +387,162 @@ func cloudLaneStatusModel(
     details.insert(.init(key: "credits", text: "\(credits.label): \(credits.text)", tone: credits.tone), at: 0)
   }
 
-  return CloudLaneStatusModel(isMac: isMac, identity: identity, stateText: stateText, setup: shownSetup, job: job, changing: changing, resting: false, price: price, facts: facts, restingLines: [], alerts: alerts, details: details, kindAndSize: kindAndSize, specs: specs)
+  return CloudLaneStatusModel(isMac: isMac, identity: identity, stateText: stateText, setup: shownSetup, job: job, changing: changing, resting: false, price: price, facts: facts, restingLines: [], alerts: alerts, details: details, kindAndSize: kindAndSize, specs: specs, tierId: tier?.id, run: run, agentsLit: agentsLit)
+}
+
+// MARK: - Live meters, run cost and runway
+
+/// Shown credits from thousandths at the account's scale: "9.6", "438", "1,240".
+func cloudCreditsNumber(_ milli: Double, words: CloudBalanceWords) -> String {
+  let credits = max(0, milli) * Double(max(1, words.scale)) / 1000
+  if credits < 10 {
+    return ((credits * 10).rounded() / 10).formatted(.number.precision(.fractionLength(0...1)).locale(Locale(identifier: "en_US")))
+  }
+  return Int(credits.rounded()).formatted(.number.locale(Locale(identifier: "en_US")))
+}
+
+/// "~9.6 credits this run": what this stretch awake used so far (`runCost`).
+func cloudRunCostText(_ cost: CloudComputerLiveStatus.RunCost, words: CloudBalanceWords) -> String? {
+  guard let accrued = cost.accruedMilli else { return nil }
+  let number = cloudCreditsNumber(accrued, words: words)
+  return "\(cost.estimated ? "~" : "")\(number) \(number == "1" ? "credit" : "credits") this run"
+}
+
+/// "32 credits/hr", "4 credits/min" (a Mac's rate reads by the minute).
+func cloudRateText(milliPerHour: Double, words: CloudBalanceWords, perMinute: Bool) -> String {
+  perMinute
+    ? "\(cloudCreditsNumber(milliPerHour / 60, words: words)) credits/min"
+    : "\(cloudCreditsNumber(milliPerHour, words: words)) credits/hr"
+}
+
+/// "~438h left at this rate", "~25m left at this rate": how long the credits
+/// left last at the rate now. Nil at no rate.
+func cloudRunwayText(leftMilli: Double, rateMilliPerHour: Double) -> String? {
+  guard rateMilliPerHour > 0, leftMilli.isFinite else { return nil }
+  let hours = max(0, leftMilli) / rateMilliPerHour
+  if hours < 1 {
+    return "~\(max(0, Int((hours * 60).rounded(.down))))m left at this rate"
+  }
+  return "~\(Int(hours.rounded(.down)).formatted(.number.locale(Locale(identifier: "en_US"))))h left at this rate"
+}
+
+/// A verdict's tone: `pressure` warns, `critical` is critical.
+func cloudVerdictTone(_ verdict: String?) -> ADEKitTone {
+  switch verdict {
+  case "critical": return .crit
+  case "pressure": return .warn
+  default: return .neutral
+  }
+}
+
+/// "Healthy", "Under pressure", "Critical" for the inspector.
+func cloudVerdictWord(_ verdict: String?) -> String? {
+  switch verdict {
+  case "healthy": return "Healthy"
+  case "pressure": return "Under pressure"
+  case "critical": return "Critical"
+  default: return nil
+  }
+}
+
+/// "6.4 GB", "18 GB": a meter's size.
+private func cloudMeterGb(_ gb: Double) -> String {
+  let shown = gb >= 10 ? gb.rounded() : (gb * 10).rounded() / 10
+  return "\(shown.formatted(.number.precision(.fractionLength(0...1)).grouping(.never))) GB"
+}
+
+/// The disk's parts as shares of the whole disk, largest first: the four
+/// largest, then the rest as one.
+func cloudDiskShares(_ usage: CloudPhoneMachine.DiskUsage?, limitGb: Double) -> [Double] {
+  guard let usage, limitGb > 0 else { return [] }
+  let parts = usage.items.map(\.gb).filter { $0 > 0 }.sorted(by: >)
+  guard !parts.isEmpty else { return [] }
+  var shares = parts.prefix(4).map { $0 / limitGb }
+  let rest = parts.dropFirst(4).reduce(0, +)
+  if rest > 0 { shares.append(rest / limitGb) }
+  return shares
+}
+
+/// The live meters of an awake computer, from its status read and the
+/// account's list (never a wake): CPU with its history, memory, and the disk
+/// (a Mac: its drive, with the slow-start line at 10 GB). A meter with no
+/// reading is left out, so an older server shows only what it sends.
+func cloudTelemetryMeters(live: CloudComputerLiveStatus?, instance: CloudServerInstance?, isMac: Bool) -> [CloudTelemetryMeter] {
+  var meters: [CloudTelemetryMeter] = []
+  let gib = 1024.0 * 1024 * 1024
+  let verdicts = live?.verdicts
+
+  if let cpu = live?.cpu, let percent = cpu.percent {
+    let shown = Int(min(100, max(0, percent)).rounded())
+    let cores = cpu.cores.map { $0 == 1 ? "1 core" : "\($0) cores" }
+    meters.append(CloudTelemetryMeter(
+      key: "cpu",
+      label: "CPU",
+      value: "\(shown)%",
+      detail: cores,
+      fraction: min(1, max(0, percent / 100)),
+      history: cpu.history.suffix(40).map { min(1, max(0, $0.value / 100)) },
+      tone: cloudVerdictTone(verdicts?.cpu),
+      spoken: "CPU \(shown) percent\(cores.map { ", \($0)" } ?? "")"
+    ))
+  }
+
+  if let memory = live?.memoryUsage, let used = memory.usedBytes, let limit = memory.limitBytes, limit > 0 {
+    let tone = cloudVerdictTone(verdicts?.memory ?? live?.memory)
+    meters.append(CloudTelemetryMeter(
+      key: "memory",
+      label: "Memory",
+      value: cloudMeterGb(min(used, limit) / gib),
+      detail: "of \(cloudMeterGb(limit / gib))",
+      fraction: min(1, used / limit),
+      history: memory.history.suffix(40).map { min(1, max(0, $0.value / limit)) },
+      tone: tone,
+      spoken: "Memory \(cloudMeterGb(min(used, limit) / gib)) of \(cloudMeterGb(limit / gib)) used"
+    ))
+  }
+
+  var usedGb: Double?
+  var limitGb: Double?
+  if let used = live?.disk?.usedBytes, let limit = live?.disk?.limitBytes, limit > 0 {
+    usedGb = used / gib
+    limitGb = limit / gib
+  } else if isMac, let report = instance?.mac?.drive?.live, report.totalBytes > 0 {
+    usedGb = report.usedBytes / gib
+    limitGb = report.totalBytes / gib
+  } else if !isMac, let total = instance?.diskUsage?.totalGb, let limit = instance?.resources?.disk, limit > 0 {
+    usedGb = total
+    limitGb = limit
+  }
+  if let usedGb, let limitGb {
+    let label = isMac ? "Drive" : "Disk"
+    let fraction = min(1, usedGb / limitGb)
+    let left = max(0, 100 - fraction * 100)
+    let tone: ADEKitTone = verdicts?.disk.map(cloudVerdictTone) ?? (left <= 5 ? .crit : left <= 20 ? .warn : .neutral)
+    let shares = isMac ? [] : cloudDiskShares(instance?.diskUsage, limitGb: limitGb)
+    meters.append(CloudTelemetryMeter(
+      key: "disk",
+      label: label,
+      value: cloudMeterGb(min(usedGb, limitGb)),
+      detail: "of \(cloudMeterGb(limitGb))",
+      fraction: fraction,
+      segments: shares.isEmpty ? [fraction] : shares,
+      tick: isMac && limitGb > 10 ? 10 / limitGb : nil,
+      tone: tone,
+      spoken: "\(label) \(cloudMeterGb(min(usedGb, limitGb))) of \(cloudMeterGb(limitGb)) used"
+    ))
+  }
+  return meters
+}
+
+/// A Mac's step on its lifecycle rail (`CloudMacLifecycleRail`): 0 waiting
+/// for a free Mac, 1 starting, 2 on, 3 its drive saved. Nil for a phase the
+/// rail doesn't show (a failed start, a lost drive).
+func cloudMacLifecycleStep(_ phase: CloudMacPhase?) -> Int? {
+  switch phase {
+  case .queued?: return 0
+  case .starting?: return 1
+  case .running?: return 2
+  case .stopping?, .stopped?: return 3
+  default: return nil
+  }
 }
