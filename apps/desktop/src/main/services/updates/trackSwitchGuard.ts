@@ -1,17 +1,16 @@
 import { fetchReleaseManifestJson } from "../../../../../ade-cli/src/lib/releaseAssets";
 import {
-  BETA_FEED_MANIFEST_URL,
-  LATEST_STABLE_MANIFEST_URL,
-  parseReleaseManifest,
   updateTrackLabel,
   updateTrackOfVersion,
   type ReleaseManifest,
   type UpdateTrack,
 } from "../../../shared/updateTrack";
 import {
-  fetchTrafficCopFeedManifestJson,
+  resolveTrackManifestWithTrafficCopFallback,
   type TrafficCopAuthContext,
 } from "../../../shared/trafficCopClient";
+import { captureError } from "../../../shared/sentry/capture";
+import { scrubFreeTextThenCut } from "../../../shared/sentry/scrub";
 import type { TrackSwitchCheckResult } from "../../../shared/types";
 import { DB_COMPAT_LEVEL, LEGACY_DB_COMPAT_LEVEL } from "../../../shared/releaseCompat";
 import type { Logger } from "../logging/logger";
@@ -55,62 +54,60 @@ export async function checkTrackSwitch(args: {
   // Back to the track this build is on: nothing installs, so nothing to check.
   if (target === runningTrack) return { allowed: true, target, targetVersion: null };
 
-  let raw: unknown | null = null;
-  let resolvedFromTrafficCop = false;
-  if (args.deps?.trafficCopBaseUrl && !args.deps?.fetchJson) {
-    try {
-      const feed = await fetchTrafficCopFeedManifestJson({
-        baseUrl: args.deps.trafficCopBaseUrl,
-        track: target,
-        auth: args.deps.trafficCopAuth,
-      });
-      if (feed.kind === "revoked") {
-        return {
-          allowed: false,
+  let manifest: ReleaseManifest | null = null;
+  try {
+    const resolved = await resolveTrackManifestWithTrafficCopFallback({
+      track: target,
+      trafficCopBaseUrl: args.deps?.fetchJson ? null : args.deps?.trafficCopBaseUrl,
+      trafficCopAuth: args.deps?.trafficCopAuth,
+      fetchGithubManifest: fetchJson,
+      onTrafficCopFallback: (error) => {
+        args.logger?.warn("autoUpdate.track_switch_traffic_cop_fallback", {
           target,
-          reason: `The newest ${targetLabel} build has been paused while an issue is investigated. Try again after a newer release.`,
-        };
-      }
-      if (feed.kind === "halted") {
-        return {
-          allowed: false,
-          target,
-          reason: `${targetLabel} rollouts are temporarily paused right now. Try again shortly.`,
-        };
-      }
-      raw = feed.kind === "ok" ? feed.body : null;
-      resolvedFromTrafficCop = true;
-    } catch (error) {
-      args.logger?.warn("autoUpdate.track_switch_traffic_cop_fallback", { target, error: String(error) });
-    }
-  }
-  if (!resolvedFromTrafficCop) {
-    try {
-      raw = await fetchJson(target === "beta" ? BETA_FEED_MANIFEST_URL : LATEST_STABLE_MANIFEST_URL);
-    } catch (error) {
-      args.logger?.warn("autoUpdate.track_switch_manifest_failed", { target, error: String(error) });
+          error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 300),
+        });
+        captureError(error, {
+          level: "warning",
+          tags: { area: "auto_update", step: "track_switch_traffic_cop_fallback" },
+          fingerprint: ["auto_update", "track_switch_traffic_cop_fallback"],
+        });
+      },
+    });
+    if (resolved.kind === "revoked") {
       return {
         allowed: false,
         target,
-        reason: `${BRAND.NAME} couldn't reach GitHub to check the newest ${targetLabel} build. Check your connection and try again.`,
+        reason: `The newest ${targetLabel} build has been paused while an issue is investigated. Try again after a newer release.`,
       };
     }
-  }
-  let manifest: ReleaseManifest | null;
-  if (raw === null) {
-    if (target === "beta") {
-      return { allowed: false, target, reason: "There is no Beta build to switch to right now. Try again later." };
+    if (resolved.kind === "halted") {
+      return {
+        allowed: false,
+        target,
+        reason: `${targetLabel} rollouts are temporarily paused right now. Try again shortly.`,
+      };
     }
-    manifest = null;
-  } else {
-    manifest = parseReleaseManifest(raw);
-    if (!manifest || manifest.track !== target) {
+    if (resolved.kind === "not_found") {
+      if (target === "beta") {
+        return { allowed: false, target, reason: "There is no Beta build to switch to right now. Try again later." };
+      }
+      manifest = null;
+    } else if (resolved.kind === "unreadable") {
       return {
         allowed: false,
         target,
         reason: `${BRAND.NAME} couldn't read the newest ${targetLabel} build's details, so it can't tell whether that build can open your projects. Try again later.`,
       };
+    } else {
+      manifest = resolved.manifest;
     }
+  } catch (error) {
+    args.logger?.warn("autoUpdate.track_switch_manifest_failed", { target, error: String(error) });
+    return {
+      allowed: false,
+      target,
+      reason: `${BRAND.NAME} couldn't reach GitHub to check the newest ${targetLabel} build. Check your connection and try again.`,
+    };
   }
 
   const targetDbCompat = manifest ? manifest.dbCompat : LEGACY_DB_COMPAT_LEVEL;

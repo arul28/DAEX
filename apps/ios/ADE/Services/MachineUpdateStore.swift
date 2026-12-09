@@ -488,7 +488,13 @@ final class MachineUpdateStore: ObservableObject {
     request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
     do {
       let (data, response) = try await session.data(for: request)
-      guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+      guard let http = response as? HTTPURLResponse else { return nil }
+      if http.statusCode == 410
+          || http.value(forHTTPHeaderField: "x-daex-update-revoked") == "1"
+          || (http.statusCode == 503 && http.value(forHTTPHeaderField: "x-daex-update-halted") == "1") {
+        return (nil, nil, true, true)
+      }
+      guard (200..<300).contains(http.statusCode),
             let record = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
       let blocked = record["blocked"] as? [String: Any]
       let stableBlocked = (blocked?["stable"] as? Bool) == true

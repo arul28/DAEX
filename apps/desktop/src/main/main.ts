@@ -425,6 +425,7 @@ import {
   getSharedAccountAuthService,
   getSharedAccountDirectoryBaseUrl,
   registerAccountConfigProjectRoot,
+  resolveSharedTrafficCopContext,
 } from "../../../ade-cli/src/services/account/sharedAccountAuthService";
 import { registerAppImageDesktopEntry } from "./services/native/appImageDesktopEntry";
 import { runningAppImagePath } from "./services/native/runningAppImage";
@@ -559,15 +560,12 @@ import {
   type PowerSuspendResumeSource,
 } from "./services/updates/trueIdleGate";
 import { createUserActivityProbe } from "./services/attention/userActivityProbe";
-import { createLatestByTrackReader, type LatestByTrackReader } from "../shared/latestByTrack";
+import { createRingAwareLatestByTrackReader } from "../shared/latestByTrack";
 import {
-  buildTrafficCopHeaders,
   normalizeTrafficCopBaseUrl,
-  trafficCopPlatformSlug,
   type TrafficCopAuthContext,
   type TrafficCopUpdatePolicy,
 } from "../shared/trafficCopClient";
-import { LATEST_RELEASES_PATH } from "../../../account-directory/src/latestReleasesContract";
 import { fetchAdeLatestRelease } from "./services/github/adeReleaseFeed";
 import { fetchReleaseManifestJson } from "../../../ade-cli/src/lib/releaseAssets";
 import { resolveContinueAfterRestart } from "../../../ade-cli/src/services/runtime/continueAfterRestartStore";
@@ -579,18 +577,17 @@ import {
 } from "./services/updates/nativeUpdateInstall";
 import { createRemoteUpdateInstaller, type RemoteUpdateInstaller } from "./services/updates/remoteUpdateInstall";
 import { checkTrackSwitch } from "./services/updates/trackSwitchGuard";
+import { syncAccountTrackPolicy } from "./services/updates/accountTrackSync";
 import { createKeepAwakeService } from "./services/power/keepAwakeService";
 import { getPowerStateService } from "./services/power/powerStateService";
 import { createMachinePowerBrainBridge } from "./services/power/machinePowerBrainBridge";
 import {
+  probeLocalDatabaseHealth,
   runUpdateTransaction,
   scrubbedTransactionSteps,
   verifyRegisteredDatabasesHealth,
 } from "./services/updates/updateTransaction";
-import { readUpdatePolicy } from "./services/startupRecovery/updatePolicyFile";
-import { dbCompatLevelOf } from "./services/state/dbCompatRecord";
-import { openReadonlyDatabase, runQuickCheck } from "./services/state/kvDb";
-import { DB_COMPAT_LEVEL } from "../shared/releaseCompat";
+import { readMachineSkippedVersions } from "./services/startupRecovery/updatePolicyFile";
 import {
   createInstallOnQuitController,
   InstallOnQuitDeferredError,
@@ -2241,6 +2238,7 @@ app.whenReady().then(async () => {
             brokenVersion: app.getVersion(),
             restoredVersion: bootDecision.rollbackResult?.restoredVersion ?? null,
           });
+          await flushSentry(1_500).catch(() => undefined);
           bootLogger.flushSync?.();
           app.exit(0);
           return;
@@ -4485,30 +4483,17 @@ app.whenReady().then(async () => {
     });
     return interruptedChats;
   };
-  const readMachineSkippedVersions = (): string[] => {
-    const skipped = new Set<string>();
-    try {
-      for (const entry of readUpdatePolicy(process.env, updateLogger).skippedVersions) {
-        if (entry.version) skipped.add(entry.version);
-      }
-    } catch (error) {
-      updateLogger.warn("autoUpdate.update_policy_read_failed", {
-        error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 300),
-      });
+  const readDesktopSkippedVersions = (): string[] => readMachineSkippedVersions({
+    globalStatePath,
+    logger: updateLogger,
+    onPolicyReadError: (error) => {
       captureError(error, {
         level: "warning",
         tags: { area: "auto_update", step: "read_update_policy" },
         fingerprint: ["auto_update", "read_update_policy_failed"],
       });
-    }
-    try {
-      const wentBack = readGlobalState(globalStatePath).wentBackFrom?.version;
-      if (typeof wentBack === "string" && wentBack.trim()) skipped.add(wentBack.trim());
-    } catch {
-      // Best effort: update-policy.json is the primary store.
-    }
-    return [...skipped];
-  };
+    },
+  });
   const rollbackAutoUpdateInstall = async (reason: string): Promise<void> => {
     autoUpdateInstallRollbackReason = reason;
     // Revert any database / update-policy / track swaps made by startupRecovery.beforeInstall()
@@ -4591,76 +4576,13 @@ app.whenReady().then(async () => {
     }
   };
   const getTrafficCopAuthContext = async (): Promise<TrafficCopAuthContext | null> => {
-    try {
-      const auth = getSharedAccountAuthService({ secretsDir: machineAdeLayout.secretsDir });
-      if (!auth.getStatus().signedIn) return null;
-      const accessToken = await getSignedInAccountAccessToken(auth);
-      if (!accessToken) return null;
-      let machineKey: string | null = null;
-      try {
-        machineKey = readNotificationMachineKey();
-      } catch {
-        machineKey = null;
-      }
-      return { accessToken, machineKey };
-    } catch {
-      return null;
-    }
-  };
-  const createRingAwareLatestByTrack = (): LatestByTrackReader => {
-    const githubFallback = createLatestByTrackReader({
-      fetchJson: fetchReleaseManifestJson,
-      fetchStableFallback: async () => (await fetchAdeLatestRelease())?.version ?? null,
-      logger: updateLogger,
+    const ctx = await resolveSharedTrafficCopContext({
+      secretsDir: machineAdeLayout.secretsDir,
+      readMachineKey: () => readNotificationMachineKey(),
     });
-    let latest = githubFallback.current();
-    const platformSlug = trafficCopPlatformSlug(process.platform, process.arch);
-    return {
-      current: () => ({ ...latest }),
-      refresh: async () => {
-        const base = resolveTrafficCopDirectoryBaseUrl();
-        const auth = base ? await getTrafficCopAuthContext() : null;
-        if (base && auth?.accessToken) {
-          try {
-            const response = await fetch(
-              `${base}${LATEST_RELEASES_PATH}?platform=${encodeURIComponent(platformSlug)}`,
-              {
-                method: "GET",
-                headers: buildTrafficCopHeaders(auth, { accept: "application/json" }),
-                cache: "no-store",
-                redirect: "error",
-                signal: AbortSignal.timeout(10_000),
-              },
-            );
-            if (response.ok) {
-              const body = await response.json().catch(() => null) as Record<string, unknown> | null;
-              if (body && typeof body === "object") {
-                const blockedRaw = body.blocked && typeof body.blocked === "object" && !Array.isArray(body.blocked)
-                  ? (body.blocked as Record<string, unknown>)
-                  : null;
-                const stableBlocked = blockedRaw?.stable === true;
-                const betaBlocked = blockedRaw?.beta === true;
-                const stable = stableBlocked
-                  ? null
-                  : (typeof body.stable === "string" && body.stable.trim() ? body.stable.trim() : latest.stable);
-                const beta = betaBlocked
-                  ? null
-                  : (typeof body.beta === "string" && body.beta.trim() ? body.beta.trim() : latest.beta);
-                latest = { stable, beta };
-                return { ...latest };
-              }
-            }
-          } catch (error) {
-            updateLogger.warn("autoUpdate.latest_releases_traffic_cop_fallback", {
-              error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 200),
-            });
-          }
-        }
-        latest = await githubFallback.refresh();
-        return { ...latest };
-      },
-    };
+    return ctx.auth;
   };
+  const crashRefereeForHooks = desktopCrashReferee;
   const autoUpdateService = createAutoUpdateService({
     prepareWatchdogMs: process.platform === "win32" ? WINDOWS_PREPARE_WATCHDOG_MS : undefined,
     logger: updateLogger,
@@ -4702,54 +4624,30 @@ app.whenReady().then(async () => {
           writeSelectedTrack: (track: UpdateTrack) => {
             writeSavedUpdateTrack(track);
           },
-          readSkippedVersions: readMachineSkippedVersions,
+          readSkippedVersions: readDesktopSkippedVersions,
           trafficCopBaseUrl: resolveTrafficCopDirectoryBaseUrl,
           getTrafficCopAuthContext,
-          onAccountTrackPolicy: async (policy: TrafficCopUpdatePolicy) => {
-            if (policy.trackSource !== "account") {
-              return { compatHold: null };
-            }
-            const runningTrack = updateTrackOfVersion(app.getVersion());
-            const saved = readSavedUpdateTrack();
-            if (policy.track === runningTrack) {
-              if (saved?.track !== policy.track || saved?.pendingSwitchFrom != null) {
-                writeSavedUpdateTrack(policy.track);
-                updateLogger.info("autoUpdate.account_track_synced_local", {
-                  track: policy.track,
-                  runningTrack,
-                });
-              }
-              return { compatHold: null };
-            }
-            // Account track differs from running track (e.g. Beta → Stable or Stable → Beta).
-            // Guard database compatibility first before writing local track or switching!
-            const auth = await getTrafficCopAuthContext();
-            const check = await checkTrackSwitch({
-              target: policy.track,
+          onAccountTrackPolicy: (policy: TrafficCopUpdatePolicy, auth: TrafficCopAuthContext | null) =>
+            syncAccountTrackPolicy({
+              policy,
+              auth,
               runningVersion: app.getVersion(),
-              deps: {
-                trafficCopBaseUrl: resolveTrafficCopDirectoryBaseUrl(),
-                trafficCopAuth: auth,
-              },
+              trafficCopBaseUrl: resolveTrafficCopDirectoryBaseUrl(),
+              readSavedTrack: () => readSavedUpdateTrack(),
+              writeSavedTrack: (track) => writeSavedUpdateTrack(track),
+              autoUpdateService,
               logger: updateLogger,
-            });
-            if (!check.allowed) {
-              // Hold safely on current build until target track catches up (e.g. DB_COMPAT_LEVEL).
-              updateLogger.info("autoUpdate.account_track_compat_hold", {
-                target: policy.track,
-                runningTrack,
-                reason: check.reason,
-              });
-              return { compatHold: { target: policy.track, reason: check.reason } };
-            }
-            if (autoUpdateService.getSnapshot().track?.switching !== policy.track) {
-              autoUpdateService.startTrackSwitch(policy.track, check.targetVersion ?? undefined);
-            }
-            return { compatHold: null };
-          },
+            }),
           // The newest build of both tracks, ring-aware when signed in so a
-          // machine on the other track is offered the newest build on its ring.
-          latestByTrack: createRingAwareLatestByTrack(),
+          // machine on the other track is offered the newest build on its ring
+          // without leaking platform-revoked builds across OSes.
+          latestByTrack: createRingAwareLatestByTrackReader({
+            directoryBaseUrl: resolveTrafficCopDirectoryBaseUrl,
+            getAuthContext: getTrafficCopAuthContext,
+            fetchJson: fetchReleaseManifestJson,
+            fetchStableFallback: async () => (await fetchAdeLatestRelease())?.version ?? null,
+            logger: updateLogger,
+          }),
         }
       : {}),
     beforeQuitAndInstall: async (resumeRequested, options) => {
@@ -4761,8 +4659,8 @@ app.whenReady().then(async () => {
     },
     stopOwnedRuntimeCooperatively: (options) => localRuntimePool.stopOwnedRuntimeCooperatively(options),
     rollbackQuitAndInstall: rollbackAutoUpdateInstall,
-    onBeforeInstallHandoff: desktopCrashReferee
-      ? (handoff) => desktopCrashReferee!.prepareFallbackBeforeUpdate(handoff)
+    onBeforeInstallHandoff: crashRefereeForHooks
+      ? (handoff) => crashRefereeForHooks.prepareFallbackBeforeUpdate(handoff)
       : undefined,
     onInstallHandoff: process.platform === "win32" && app.isPackaged
       ? ({ version, installerPath, closeAfterInstall }) => startWindowsInstallProgress({
@@ -4932,7 +4830,7 @@ app.whenReady().then(async () => {
       },
       logger: updateLogger,
     }),
-    readSkippedVersions: readMachineSkippedVersions,
+    readSkippedVersions: readDesktopSkippedVersions,
     logger: updateLogger,
   });
   // The brain owns the turn-following lock so it survives this app quitting.
@@ -5315,32 +5213,8 @@ app.whenReady().then(async () => {
       },
       checkDatabases: () => verifyRegisteredDatabasesHealth({
         probeDatabase: async (database) => {
-          const compat = dbCompatLevelOf(database.dbPath);
-          if (typeof compat === "number" && compat > DB_COMPAT_LEVEL) {
-            return {
-              ok: false,
-              error: `Database compatibility level ${compat} exceeds running build level ${DB_COMPAT_LEVEL}.`,
-            };
-          }
-          let db: ReturnType<typeof openReadonlyDatabase> | null = null;
-          try {
-            db = openReadonlyDatabase(database.dbPath);
-            const check = runQuickCheck(db);
-            return check.healthy
-              ? { ok: true }
-              : { ok: false, error: scrubFreeTextThenCut(check.detail, 200) };
-          } catch (error) {
-            return {
-              ok: false,
-              error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 200),
-            };
-          } finally {
-            try {
-              db?.close();
-            } catch {
-              // Read-only close is best effort.
-            }
-          }
+          const probed = probeLocalDatabaseHealth(database.dbPath);
+          return probed.ok ? { ok: true } : { ok: false, error: probed.error ?? "Database health check failed." };
         },
       }),
     })
@@ -11454,16 +11328,30 @@ app.whenReady().then(async () => {
     getAuthContext: getTrafficCopAuthContext,
     logger: updateLogger,
   });
-  const stopAccountUpdatePolicyRefresh = getSharedAccountAuthService({
+  const sharedAccountAuth = getSharedAccountAuthService({
     secretsDir: machineAdeLayout.secretsDir,
-  }).onSignedIn(() => {
-    void autoUpdateService.refreshPolicy().catch(() => undefined);
-    void clientUpdateGate.refresh().catch(() => undefined);
   });
+  const refreshUpdatePolicyOnAuthChange = (event: "signed_in" | "signed_out") => {
+    void autoUpdateService.refreshPolicy().catch((error) => {
+      updateLogger.warn("autoUpdate.auth_change_policy_refresh_failed", {
+        event,
+        error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 200),
+      });
+    });
+    void clientUpdateGate.refresh().catch((error) => {
+      updateLogger.warn("client_update.auth_change_refresh_failed", {
+        event,
+        error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 200),
+      });
+    });
+  };
+  const stopAccountUpdatePolicySignIn = sharedAccountAuth.onSignedIn(() => refreshUpdatePolicyOnAuthChange("signed_in"));
+  const stopAccountUpdatePolicySignOut = sharedAccountAuth.onSignedOut?.(() => refreshUpdatePolicyOnAuthChange("signed_out")) ?? (() => undefined);
   const stopClientUpdateGateEvents = registerClientUpdateGateIpc(clientUpdateGate, updateLogger);
   app.on("browser-window-focus", () => clientUpdateGate.noteWindowFocus());
   app.on("will-quit", () => {
-    stopAccountUpdatePolicyRefresh();
+    stopAccountUpdatePolicySignIn();
+    stopAccountUpdatePolicySignOut();
     stopClientUpdateGateEvents();
     clientUpdateGate.dispose();
   });
@@ -13338,10 +13226,11 @@ app.whenReady().then(async () => {
   // external rescue probation & GC asynchronously off the cold-boot path.
   desktopCrashReferee?.markBootHealthy(process.pid);
   if (desktopCrashReferee) {
+    const refereeForGc = desktopCrashReferee;
     afterFirstLoadStarts.push({
       name: "external_crash_rescue_healthy_gc",
       run: () => {
-        void desktopCrashReferee!.recordHealthyLaunchAndGc();
+        void refereeForGc.recordHealthyLaunchAndGc();
       },
     });
   }

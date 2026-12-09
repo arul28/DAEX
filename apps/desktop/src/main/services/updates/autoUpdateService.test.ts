@@ -1427,6 +1427,7 @@ describe("createAutoUpdateService", () => {
     });
     updater.downloadUpdate.mockImplementation(async () => {
       updater.emit("update-downloaded", updateInfo);
+      return undefined;
     });
     const service = createAutoUpdateService({
       logger: makeLogger(),
@@ -4284,4 +4285,145 @@ describe.skipIf(process.platform === "win32")("background .deb install", () => {
     }
   });
 });
+
+describe("Traffic Cop credential isolation & kill-switch contracts", () => {
+  it("attaches Bearer auth only during Traffic Cop checkForUpdates and clears requestHeaders before downloadUpdate", async () => {
+    const updater = Object.assign(new FakeAutoUpdater(), {
+      requestHeaders: null as Record<string, string> | null,
+      downloadUpdate: vi.fn(async () => undefined),
+    });
+    let headersDuringCheck: Record<string, string> | null | undefined;
+    let headersDuringDownload: Record<string, string> | null | undefined;
+    const updateInfo = {
+      version: "1.2.150",
+      files: [{ url: "DAEX-1.2.150-arm64-mac.zip", size: 100 * 1024 * 1024, sha512: "abc" }],
+    };
+    updater.checkForUpdates.mockImplementation(async () => {
+      headersDuringCheck = updater.requestHeaders ? { ...updater.requestHeaders } : updater.requestHeaders;
+      updater.emit("checking-for-update");
+      updater.emit("update-available", updateInfo);
+      return { updateInfo };
+    });
+    updater.downloadUpdate.mockImplementation(async () => {
+      headersDuringDownload = updater.requestHeaders ? { ...updater.requestHeaders } : updater.requestHeaders;
+      updater.emit("update-downloaded", updateInfo);
+      return undefined;
+    });
+    const service = createAutoUpdateService({
+      logger: makeLogger(),
+      currentVersion: "1.2.149",
+      globalStatePath: makeStatePath(),
+      updaterCacheDir: makeUpdaterCacheDir(),
+      getDiskSpace: () => ({ availableBytes: 8 * 1024 * 1024 * 1024, volumePath: "/Volumes/Test" }),
+      autoCheckEnabled: false,
+      readSelectedTrack: () => "stable",
+      writeSelectedTrack: () => undefined,
+      trafficCopBaseUrl: () => "https://account.ade-app.dev",
+      getTrafficCopAuthContext: async () => ({ accessToken: "secret-bearer-token", machineKey: "mk-1" }),
+      fetchTrafficCopPolicyImpl: async () => ({
+        appId: "daex",
+        userId: "user_1",
+        track: "stable",
+        trackSource: "account",
+        trackUpdatedAt: 1,
+        ring: "founder",
+        halted: false,
+        haltReason: null,
+        halts: { stable: { halted: false, reason: null }, beta: { halted: false, reason: null } },
+        revokedVersions: [],
+        effectiveTargets: {
+          stable: { version: "1.2.150", ring: "founder", source: "ring", halted: false, haltReason: null, revoked: false, revokedReason: null },
+          beta: { version: null, ring: "founder", source: "none", halted: false, haltReason: null, revoked: false, revokedReason: null },
+        },
+      }),
+      updater,
+    });
+
+    await service.checkForUpdates({ userInitiated: true });
+    expect(service.getSnapshot().status).toBe("ready");
+    expect(headersDuringCheck?.authorization).toBe("Bearer secret-bearer-token");
+    expect(headersDuringDownload).toBeNull();
+    expect(updater.requestHeaders).toBeNull();
+    service.dispose();
+  });
+
+  it("enforces 410 revocation and 503 rollout halts without GitHub fallback and clears halt on sign-out", async () => {
+    const updater = Object.assign(new FakeAutoUpdater(), {
+      requestHeaders: null as Record<string, string> | null,
+      downloadUpdate: vi.fn(async () => undefined),
+    });
+    let signedIn = true;
+    let halted = true;
+    const updateInfo = {
+      version: "1.2.150",
+      files: [{ url: "DAEX-1.2.150-arm64-mac.zip", size: 50 * 1024 * 1024, sha512: "abc" }],
+    };
+    updater.checkForUpdates.mockImplementation(async () => {
+      if (halted) {
+        const err = Object.assign(new Error("HTTP 503"), {
+          statusCode: 503,
+          headers: { "x-daex-update-halted": "1" },
+          description: JSON.stringify({ code: "rollout_halted", reason: "investigating crash" }),
+        });
+        updater.emit("error", err);
+        throw err;
+      }
+      updater.emit("checking-for-update");
+      updater.emit("update-available", updateInfo);
+      return { updateInfo };
+    });
+    updater.downloadUpdate.mockImplementation(async () => {
+      updater.emit("update-downloaded", updateInfo);
+      return undefined;
+    });
+
+    const service = createAutoUpdateService({
+      logger: makeLogger(),
+      currentVersion: "1.2.149",
+      globalStatePath: makeStatePath(),
+      updaterCacheDir: makeUpdaterCacheDir(),
+      getDiskSpace: () => ({ availableBytes: 8 * 1024 * 1024 * 1024, volumePath: "/Volumes/Test" }),
+      autoCheckEnabled: false,
+      readSelectedTrack: () => "stable",
+      writeSelectedTrack: () => undefined,
+      trafficCopBaseUrl: () => "https://account.ade-app.dev",
+      getTrafficCopAuthContext: async () => (signedIn ? { accessToken: "tok", machineKey: "mk-1" } : null),
+      fetchTrafficCopPolicyImpl: async () => ({
+        appId: "daex",
+        userId: "user_1",
+        track: "stable",
+        trackSource: "account",
+        trackUpdatedAt: 1,
+        ring: "default",
+        halted,
+        haltReason: halted ? "investigating crash" : null,
+        halts: {
+          stable: { halted, reason: halted ? "investigating crash" : null },
+          beta: { halted: false, reason: null },
+        },
+        revokedVersions: [],
+        effectiveTargets: {
+          stable: { version: null, ring: "default", source: "none", halted, haltReason: halted ? "investigating crash" : null, revoked: false, revokedReason: null },
+          beta: { version: null, ring: "default", source: "none", halted: false, haltReason: null, revoked: false, revokedReason: null },
+        },
+      }),
+      updater,
+    });
+
+    await service.checkForUpdates({ userInitiated: true });
+    // Policy halt pauses quietly with zero error banner and zero GitHub fallback.
+    expect(service.getSnapshot().status).toBe("idle");
+    expect(service.getSnapshot().error).toBeNull();
+    expect(service.getSnapshot().track?.rolloutHalted).toEqual({ reason: "investigating crash" });
+    expect(updater.checkForUpdates).not.toHaveBeenCalled();
+
+    // Signing out must clear rolloutHalted so local GitHub checks are not stuck.
+    signedIn = false;
+    halted = false;
+    await service.refreshPolicy();
+    expect(service.getSnapshot().track?.rolloutHalted).toBeUndefined();
+    service.dispose();
+  });
+});
+
 

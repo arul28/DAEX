@@ -105,6 +105,33 @@ function trackStatusModel(args: {
   return null;
 }
 
+function buildTrackSwitchConfirmMessage(args: {
+  accountWide: boolean;
+  target: UpdateTrack;
+  runningTrack: UpdateTrack;
+  allowed: boolean;
+  targetVersion: string | null;
+}): string {
+  const { accountWide, target, runningTrack, allowed, targetVersion } = args;
+  const label = updateTrackLabel(target);
+  const versionText = allowed && targetVersion ? ` ${targetVersion}` : "";
+  if (!accountWide) {
+    return target === "beta"
+      ? `${BRAND.NAME} downloads Beta${versionText}, then asks you to restart. Your projects and chats stay, and Beta can have bugs Stable doesn't.`
+      : `${BRAND.NAME} downloads Stable${versionText}, then asks you to restart. Your projects and chats stay.`;
+  }
+  if (target === runningTrack) {
+    return `Every computer signed into your account and ${BRAND.CLOUD_NAME} will follow ${label}. This computer already runs ${label}.`;
+  }
+  if (!allowed) {
+    return `Every computer signed into your account and ${BRAND.CLOUD_NAME} will follow ${label}. This computer will stay safely on ${updateTrackLabel(runningTrack)} until ${label} can open your local databases.`;
+  }
+  if (target === "beta") {
+    return `Every computer signed into your account and ${BRAND.CLOUD_NAME} will follow Beta. This computer downloads Beta${versionText}, then asks you to restart. Beta can have bugs Stable doesn't.`;
+  }
+  return `Every computer signed into your account and ${BRAND.CLOUD_NAME} will follow Stable. This computer downloads Stable${versionText}, then asks you to restart.`;
+}
+
 /**
  * Stable or Beta for this computer (docs/plans/beta-track.md).
  *
@@ -138,18 +165,15 @@ export function UpdateTrackControls({ snapshot }: { snapshot: AutoUpdateSnapshot
         return;
       }
       const label = updateTrackLabel(target);
-      const versionText = check.allowed && check.targetVersion ? ` ${check.targetVersion}` : "";
       const confirmed = await confirmDialog({
         title: accountWide ? `Switch your account to ${label}?` : `Switch this computer to ${label}?`,
-        message: accountWide
-          ? !check.allowed
-            ? `Every computer signed into your account and ${BRAND.CLOUD_NAME} will follow ${label}. This computer will stay safely on ${updateTrackLabel(track.running)} until ${label} can open your local databases.`
-            : target === "beta"
-              ? `Every computer signed into your account and ${BRAND.CLOUD_NAME} will follow Beta. This computer downloads Beta${versionText}, then asks you to restart. Beta can have bugs Stable doesn't.`
-              : `Every computer signed into your account and ${BRAND.CLOUD_NAME} will follow Stable. This computer downloads Stable${versionText}, then asks you to restart.`
-          : target === "beta"
-            ? `${BRAND.NAME} downloads Beta${versionText}, then asks you to restart. Your projects and chats stay, and Beta can have bugs Stable doesn't.`
-            : `${BRAND.NAME} downloads Stable${versionText}, then asks you to restart. Your projects and chats stay.`,
+        message: buildTrackSwitchConfirmMessage({
+          accountWide,
+          target,
+          runningTrack: track.running,
+          allowed: check.allowed,
+          targetVersion: check.allowed ? check.targetVersion : null,
+        }),
         confirmLabel: `Switch to ${label}`,
         tone: target === "beta" ? "warning" : "accent",
       });

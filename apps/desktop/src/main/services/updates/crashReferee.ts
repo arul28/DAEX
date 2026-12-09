@@ -117,8 +117,10 @@ export type CrashRefereeState = {
  * Policy document compatible with `~/.ade/update-policy.json` (`skippedVersions`).
  * Unknown top-level keys are preserved on read-modify-write.
  */
+export type UpdatePolicySkippedEntry = string | { version: string; [key: string]: unknown };
+
 export type UpdatePolicyDocument = {
-  skippedVersions?: string[];
+  skippedVersions?: UpdatePolicySkippedEntry[];
   quarantinedVersions?: Record<string, {
     quarantinedAt: string;
     reason: string;
@@ -737,19 +739,15 @@ export function createUpdatePolicyQuarantineWriter(options: {
         }
       }
 
-      const skipped: unknown[] = Array.isArray(existing.skippedVersions)
-        ? (existing.skippedVersions as unknown[]).filter((entry: unknown) => {
+      const skipped: UpdatePolicySkippedEntry[] = Array.isArray(existing.skippedVersions)
+        ? existing.skippedVersions.filter((entry): entry is UpdatePolicySkippedEntry => {
           if (typeof entry === "string") return entry.trim().length > 0;
           if (isPlainObject(entry) && typeof entry.version === "string") return entry.version.trim().length > 0;
           return false;
         })
         : [];
-      const alreadySkipped = skipped.some((entry: unknown) => {
-        const candidate = typeof entry === "string"
-          ? entry
-          : isPlainObject(entry) && typeof entry.version === "string"
-            ? entry.version
-            : "";
+      const alreadySkipped = skipped.some((entry) => {
+        const candidate = typeof entry === "string" ? entry : entry.version;
         return candidate ? versionsEqual(candidate, input.version) : false;
       });
       if (!alreadySkipped) {
@@ -768,7 +766,7 @@ export function createUpdatePolicyQuarantineWriter(options: {
 
       const next: UpdatePolicyDocument = {
         ...existing,
-        skippedVersions: skipped as UpdatePolicyDocument["skippedVersions"],
+        skippedVersions: skipped,
         quarantinedVersions: quarantinedMap,
       };
       fileSystem.writeTextAtomic(options.policyPath, `${JSON.stringify(next, null, 2)}\n`);

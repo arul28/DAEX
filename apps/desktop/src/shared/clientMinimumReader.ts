@@ -3,7 +3,7 @@ import {
   CLIENT_MINIMUM_PATH,
   type ClientMinimumResponse,
 } from "../../../account-directory/src/clientMinimumContract";
-import { ACCOUNT_MACHINE_KEY_HEADER } from "./accountDirectory";
+import { buildTrafficCopHeaders } from "./trafficCopClient";
 import { CLIENT_MINIMUM_FRESH_MS } from "./clientUpdateGate";
 
 /**
@@ -136,11 +136,10 @@ export async function fetchClientMinimumBody(
   if (!base) throw new Error("client_minimum_no_directory");
   const platform = options.platform?.trim();
   const query = platform ? `?platform=${encodeURIComponent(platform)}` : "";
-  const headers: Record<string, string> = { accept: "application/json" };
-  const token = options.accessToken?.trim();
-  if (token) headers.authorization = `Bearer ${token}`;
-  const machineKey = options.machineKey?.trim();
-  if (machineKey) headers[ACCOUNT_MACHINE_KEY_HEADER] = machineKey;
+  const headers = buildTrafficCopHeaders(
+    { accessToken: options.accessToken, machineKey: options.machineKey },
+    { accept: "application/json" },
+  );
   const response = await (options.fetchImpl ?? fetch)(`${base}${CLIENT_MINIMUM_PATH}${query}`, {
     method: "GET",
     headers,

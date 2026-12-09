@@ -19,8 +19,7 @@ import { isAdeCloudMac } from "../../../../desktop/src/main/services/adeCloud/cl
 import { compareUpdateVersions } from "../../../../desktop/src/shared/updateVersions";
 import { DB_COMPAT_LEVEL } from "../../../../desktop/src/shared/releaseCompat";
 import { scrubFreeTextThenCut } from "../../../../desktop/src/shared/sentry/scrub";
-import { dbCompatLevelOf } from "../../../../desktop/src/main/services/state/dbCompatRecord";
-import { openReadonlyDatabase, runQuickCheck } from "../../../../desktop/src/main/services/state/kvDb";
+import { probeLocalDatabaseHealth } from "../../../../desktop/src/main/services/updates/updateTransaction";
 import { listLocalDatabases } from "../../../../desktop/src/main/services/startupRecovery/databaseCopies";
 import { revealLeanPrimaryWork } from "../../../../desktop/src/main/services/projects/cloudPartialClone";
 
@@ -209,33 +208,12 @@ function probeCloudBootDatabaseHealth(
   }
   for (const database of databases) {
     if (!fs.existsSync(database.dbPath)) continue;
-    const compat = dbCompatLevelOf(database.dbPath);
-    if (compat === "unreadable") {
-      failures.push(`${database.label}: compat metadata unreadable`);
-      continue;
+    const probed = probeLocalDatabaseHealth(database.dbPath, DB_COMPAT_LEVEL);
+    if (probed.compat != null && probed.compat > dbCompatLevel) {
+      dbCompatLevel = probed.compat;
     }
-    if (compat > dbCompatLevel) {
-      dbCompatLevel = compat;
-    }
-    if (compat > DB_COMPAT_LEVEL) {
-      failures.push(`${database.label}: dbCompat ${compat} > running ${DB_COMPAT_LEVEL}`);
-      continue;
-    }
-    let db: ReturnType<typeof openReadonlyDatabase> | null = null;
-    try {
-      db = openReadonlyDatabase(database.dbPath);
-      const check = runQuickCheck(db);
-      if (!check.healthy) {
-        failures.push(`${database.label}: ${scrubFreeTextThenCut(check.detail, 120)}`);
-      }
-    } catch (error) {
-      failures.push(`${database.label}: ${scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 120)}`);
-    } finally {
-      try {
-        db?.close();
-      } catch {
-        // Best-effort read-only close.
-      }
+    if (!probed.ok) {
+      failures.push(`${database.label}: ${scrubFreeTextThenCut(probed.error ?? "unhealthy", 120)}`);
     }
   }
   if (failures.length > 0) {

@@ -192,6 +192,11 @@ export function createRemoteUpdateInstaller(args: {
         clearTimeout(timeout);
         unsubscribe?.();
         unsubscribe = null;
+        if (isSkippedVersion(snapshot.version)) {
+          args.logger.warn("autoUpdate.remote_install_skipped_version_refused", { version: snapshot.version });
+          fail();
+          return;
+        }
         if (covers(snapshot.version, targetVersion, track)) {
           const version = snapshot.version;
           void preflight().then((blocked) => {

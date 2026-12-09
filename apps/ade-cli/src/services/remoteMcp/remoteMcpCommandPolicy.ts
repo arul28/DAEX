@@ -156,7 +156,7 @@ const READ_ONLY_COMMANDS: ReadonlyMap<string, ReadonlySet<string> | true> = new 
   ["skills", new Set(["list", "show"])],
   ["work-tools", new Set(["state", "actions"])],
   ["sync", new Set(["status"])],
-  ["update", new Set(["status"])],
+  ["update", new Set(["status", "track"])],
   ["tools", new Set(["status"])],
   ["secrets", new Set(["list"])],
   ["providers", new Set(["actions", "status"])],
@@ -296,6 +296,15 @@ export function checkRemoteAdeCommand(
     return {
       ok: false,
       reason: `\`daex machines ${words[0]}\` is not available remotely. Change the machines on your DAEX account in DAEX on that machine.`,
+    };
+  }
+  // Changing the account-wide update track (`daex update track stable|beta`)
+  // affects every signed-in computer and DAEX Cloud and outlives revoking the
+  // connection; reading the current track (`daex update track`) is allowed.
+  if ((command === "update" || command === "updates" || command === "auto-update") && words[0] === "track" && words.length > 1) {
+    return {
+      ok: false,
+      reason: "`daex update track <stable|beta>` changes the update track for your whole DAEX account and is not available remotely. Change it in DAEX Settings or a local terminal.",
     };
   }
   if (command === "android") {

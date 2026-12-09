@@ -191,6 +191,20 @@ export function createTrackFeedPolicy(args: {
 
     configure,
 
+    /** Whether `version` is currently denied by skippedVersions / wentBackFrom (excluding revocation). */
+    isSkippedVersion(version: string): boolean {
+      if (skippedVersion && compareUpdateVersions(version, skippedVersion) === 0) return true;
+      if (!args.readSkippedVersions) return false;
+      try {
+        for (const denied of args.readSkippedVersions()) {
+          if (denied && compareUpdateVersions(version, denied) === 0) return true;
+        }
+      } catch (error) {
+        logger.warn("autoUpdate.policy_read_failed", { message: scrubFreeTextThenCut(errorText(error), 300) });
+      }
+      return false;
+    },
+
     /** Whether a build the feed answered with may be offered in this launch. */
     acceptsOffer(version: string): boolean {
       if (goingBack) return compareUpdateVersions(version, goingBack.version) === 0;

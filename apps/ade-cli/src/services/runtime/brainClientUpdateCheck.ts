@@ -12,8 +12,9 @@ import { updateTrackOfVersion } from "../../../../desktop/src/shared/updateTrack
 import { compareUpdateVersions } from "../../../../desktop/src/shared/updateVersions";
 import { isAdeCloudComputer } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { fetchReleaseManifestJson } from "../../lib/releaseAssets";
-import { getSignedInAccountAccessToken } from "../account/accountAuthService";
-import { getSharedAccountAuthService, getSharedAccountDirectoryBaseUrl } from "../account/sharedAccountAuthService";
+import { readLocalAccountMachineKey } from "../account/accountMachineSignOut";
+import { getSharedAccountDirectoryBaseUrl, resolveSharedTrafficCopContext } from "../account/sharedAccountAuthService";
+import { resolveMachineAdeLayout } from "../projects/machineLayout";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 
 const READ_INTERVAL_MS = 3 * 60 * 60_000;
@@ -41,18 +42,16 @@ export function startBrainClientUpdateCheck(args: {
   const writeStderr = args.writeStderr ?? ((line: string) => process.stderr.write(line));
   const minimum = createClientMinimumReader({
     fetchBody: async () => {
-      let accessToken: string | null = null;
-      try {
-        const auth = getSharedAccountAuthService();
-        if (auth.getStatus().signedIn) {
-          accessToken = await getSignedInAccountAccessToken(auth);
-        }
-      } catch {
-        accessToken = null;
-      }
-      return await fetchClientMinimumBody(getSharedAccountDirectoryBaseUrl({ env }), {
+      const secretsDir = resolveMachineAdeLayout(env).secretsDir;
+      const tc = await resolveSharedTrafficCopContext({
+        secretsDir,
+        env,
+        readMachineKey: (dir) => readLocalAccountMachineKey(dir),
+      });
+      return await fetchClientMinimumBody(tc.baseUrl ?? getSharedAccountDirectoryBaseUrl({ env, secretsDir }), {
         platform: trafficCopPlatformSlug(),
-        accessToken,
+        accessToken: tc.auth?.accessToken ?? null,
+        machineKey: tc.auth?.machineKey ?? null,
       });
     },
   });

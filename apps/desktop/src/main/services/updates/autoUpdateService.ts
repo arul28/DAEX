@@ -64,6 +64,7 @@ import {
   classifyTrafficCopFeedError,
   fetchTrafficCopPolicy,
   findRevokedReleaseInPolicy,
+  TRAFFIC_COP_APP_ID,
   trafficCopPlatformSlug,
   type TrafficCopAuthContext,
   type TrafficCopRevokedRelease,
@@ -500,6 +501,7 @@ type CreateAutoUpdateServiceArgs = {
    */
   onAccountTrackPolicy?: (
     policy: TrafficCopUpdatePolicy,
+    auth: TrafficCopAuthContext | null,
   ) => Promise<{ compatHold?: { target: UpdateTrack; reason: string } | null } | void>;
   /** Host CPU architecture (defaults to `process.arch`). */
   arch?: string;
@@ -653,6 +655,34 @@ function cloneSnapshot(snapshot: AutoUpdateSnapshot): AutoUpdateSnapshot {
 
 function formatErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error ?? "unknown");
+}
+
+function matchDownloadedFileSha512(info: UpdateDownloadedInfo, downloadedPath: string | null): string | null {
+  const downloadedBase = downloadedPath ? path.basename(downloadedPath).toLowerCase() : null;
+  if (downloadedBase && Array.isArray(info.files) && info.files.length > 0) {
+    for (const file of info.files) {
+      if (typeof file?.sha512 !== "string" || !file.sha512.trim()) continue;
+      const rawUrl = typeof file.url === "string" ? file.url.trim() : "";
+      if (!rawUrl) continue;
+      let candidateName = rawUrl;
+      try {
+        candidateName = decodeURIComponent(rawUrl.split("?")[0]?.split("#")[0] ?? rawUrl);
+      } catch {
+        candidateName = rawUrl;
+      }
+      if (path.posix.basename(candidateName.replace(/\\/g, "/")).toLowerCase() === downloadedBase) {
+        return file.sha512.trim();
+      }
+    }
+    // Multi-file manifests (e.g. latest-mac.yml containing both arm64 & x64 zips)
+    // put the arm64 hash in top-level `info.sha512`. If no `files[]` entry matched
+    // `downloadedPath`, return null so `desktopCrashReferee` computes the real SHA-512
+    // from disk instead of pairing an arm64 hash with an x64 archive!
+    if (info.files.length > 1) return null;
+  }
+  if (typeof info.sha512 === "string" && info.sha512.trim()) return info.sha512.trim();
+  const singleFile = Array.isArray(info.files) && info.files.length === 1 ? info.files[0] : null;
+  return typeof singleFile?.sha512 === "string" && singleFile.sha512.trim() ? singleFile.sha512.trim() : null;
 }
 
 function updateDownloadedFilePath(info: UpdateDownloadedInfo): string | null {
@@ -1124,7 +1154,7 @@ export function createAutoUpdateService({
     revokedReleases = [
       ...revokedReleases,
       {
-        appId: "daex",
+        appId: TRAFFIC_COP_APP_ID,
         version: trimmed,
         platform: trafficCopPlatform,
         reason,
@@ -1679,14 +1709,18 @@ export function createAutoUpdateService({
       ignoredDownloadVersion = null;
       return;
     }
+    if (!trackFeed.goingBackTo() && (isVersionRevoked(info.version) || trackFeed.isSkippedVersion(info.version))) {
+      const revoked = isVersionRevoked(info.version);
+      logger.warn(revoked ? "autoUpdate.downloaded_revoked_discarded" : "autoUpdate.downloaded_skipped_discarded", {
+        version: info.version,
+      });
+      clearRevokedStagedUpdate(revoked ? "downloaded_revoked" : "downloaded_skipped", info.version);
+      if (revoked) captureUpdateBlockedAnalytics("revoked");
+      return;
+    }
     rememberUpdateSize(info);
     downloadedFilePath = updateDownloadedFilePath(info);
-    const matchedFile = Array.isArray(info.files)
-      ? info.files.find((file) => typeof file?.sha512 === "string" && file.sha512.trim().length > 0)
-      : null;
-    downloadedFileSha512 = (typeof info.sha512 === "string" && info.sha512.trim())
-      || matchedFile?.sha512?.trim()
-      || null;
+    downloadedFileSha512 = matchDownloadedFileSha512(info, downloadedFilePath);
     patchSnapshot({
       status: "ready",
       parked: null,
@@ -2069,10 +2103,16 @@ export function createAutoUpdateService({
       }
     }
     if (!baseUrl || !auth?.accessToken) {
-      const wasAccountManaged = accountManagedTrack || currentRing !== null || compatHold !== null;
+      const wasAccountManaged = accountManagedTrack
+        || currentRing !== null
+        || compatHold !== null
+        || rolloutHalted !== null
+        || revokedReleases.length > 0;
       accountManagedTrack = false;
       currentRing = null;
       compatHold = null;
+      rolloutHalted = null;
+      revokedReleases = [];
       if (wasAccountManaged) patchSnapshot(trackPatch());
       return { policy: null, auth, halted: false };
     }
@@ -2089,7 +2129,7 @@ export function createAutoUpdateService({
       revokedReleases = policy.revokedVersions;
       if (onAccountTrackPolicy) {
         try {
-          const synced = await onAccountTrackPolicy(policy);
+          const synced = await onAccountTrackPolicy(policy, auth);
           compatHold = synced?.compatHold ?? null;
         } catch (error) {
           logger.warn("autoUpdate.account_track_sync_failed", {
@@ -2572,6 +2612,7 @@ export function createAutoUpdateService({
       || snapshot.status !== "ready"
       || quitAndInstallPromise != null
       || installQuitArmed
+      || rolloutHalted != null
     ) {
       return false;
     }
@@ -3035,6 +3076,7 @@ export function createAutoUpdateService({
     });
     patchSnapshot({
       ...readySnapshot,
+      ...trackPatch(),
       status: "ready",
       latestKnownVersion: snapshot.latestKnownVersion ?? readySnapshot.latestKnownVersion,
       progressPercent: 100,
@@ -3047,7 +3089,7 @@ export function createAutoUpdateService({
       autoApplyPending: null,
     });
     installReadySnapshot = null;
-    scheduleAutoApply(0);
+    if (!rolloutHalted) scheduleAutoApply(0);
     return false;
   }
 
@@ -3269,6 +3311,12 @@ export function createAutoUpdateService({
       currentPhase = "verification";
       const refreshSucceeded = await refreshReadyUpdateBeforeInstall();
       if (!refreshSucceeded) {
+        if (!trackFeed.goingBackTo() && (rolloutHalted || isVersionRevoked(originalReadySnapshot.version))) {
+          if (isVersionRevoked(originalReadySnapshot.version)) {
+            clearRevokedStagedUpdate("pre_install_refresh_revoked", originalReadySnapshot.version);
+          }
+          return false;
+        }
         return await abortInstall("refresh_failed", originalReadySnapshot);
       }
       const installVersion = snapshot.version;
@@ -3279,6 +3327,11 @@ export function createAutoUpdateService({
         logger.warn("autoUpdate.install_blocked_revoked", { version: installVersion });
         clearRevokedStagedUpdate("pre_install_revoked", installVersion);
         captureUpdateBlockedAnalytics("revoked");
+        return false;
+      }
+      if (!trackFeed.goingBackTo() && trackFeed.isSkippedVersion(installVersion)) {
+        logger.warn("autoUpdate.install_blocked_skipped", { version: installVersion });
+        clearRevokedStagedUpdate("pre_install_skipped", installVersion);
         return false;
       }
       if (!trackFeed.goingBackTo() && rolloutHalted) {
@@ -3529,7 +3582,9 @@ export function createAutoUpdateService({
     };
     quitAndInstallPromise = run().finally(() => {
       quitAndInstallPromise = null;
-      if (snapshot.status === "ready") scheduleAutoApply(autoApplyDeferred ? activityCheckMs : 0);
+      if (snapshot.status === "ready" && !rolloutHalted) {
+        scheduleAutoApply(autoApplyDeferred ? activityCheckMs : 0);
+      }
     });
     return quitAndInstallPromise;
   }

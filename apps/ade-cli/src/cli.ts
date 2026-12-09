@@ -38433,13 +38433,10 @@ async function runServe(
     const { createBrainQuietAutoUpdater } = await import(
       "./services/runtime/brainQuietAutoUpdater"
     );
-    const { getSignedInAccountAccessToken } = await import(
-      "./services/account/accountAuthService"
-    );
     const { readLocalAccountMachineKey } = await import(
       "./services/account/accountMachineSignOut"
     );
-    const { getSharedAccountDirectoryBaseUrl } = await import(
+    const { getSharedAccountDirectoryBaseUrl, resolveSharedTrafficCopContext } = await import(
       "./services/account/sharedAccountAuthService"
     );
     const brainQuietAutoUpdater = createBrainQuietAutoUpdater({
@@ -38455,6 +38452,7 @@ async function runServe(
           personalChatScope,
           botsScope: botsScopeForTimers,
           readLastRemoteInteractionAtMs: () => lastRemoteInteractionAtMs,
+          includeNextScheduledWake: true,
         });
         return {
           idle: summary.idle,
@@ -38464,13 +38462,12 @@ async function runServe(
       },
       trafficCopBaseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: layout.secretsDir }),
       getTrafficCopAuth: async () => {
-        if (!brainAccountAuthService.getStatus().signedIn) return null;
-        const accessToken = await getSignedInAccountAccessToken(brainAccountAuthService);
-        if (!accessToken) return null;
-        return {
-          accessToken,
-          machineKey: readLocalAccountMachineKey(layout.secretsDir),
-        };
+        const tc = await resolveSharedTrafficCopContext({
+          secretsDir: layout.secretsDir,
+          authService: brainAccountAuthService,
+          readMachineKey: (dir) => readLocalAccountMachineKey(dir),
+        });
+        return tc.auth;
       },
       logger: {
         info: (event, data) => headlessProjectLogger.info(event, data),

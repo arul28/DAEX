@@ -6,8 +6,11 @@ import type {
   UpdateTransactionStepId,
 } from "../../../shared/types";
 import { BRAND } from "../../../shared/brand";
+import { DB_COMPAT_LEVEL } from "../../../shared/releaseCompat";
 import { scrubFreeTextThenCut } from "../../../shared/sentry/scrub";
 import { listLocalDatabases, type LocalDatabase } from "../startupRecovery/databaseCopies";
+import { dbCompatLevelOf } from "../state/dbCompatRecord";
+import { openReadonlyDatabase, runQuickCheck } from "../state/kvDb";
 
 export type {
   UpdateTransactionResult,
@@ -118,6 +121,48 @@ export function summarizeDatabaseHealth(
     failed,
     detail: `Database health check failed (${failed.length}/${databases.length}): ${summary}`,
   };
+}
+
+/**
+ * Probes one local SQLite database read-only for compatibility level and
+ * `PRAGMA quick_check` health. Shared between Desktop's post-update
+ * `checkDatabases` hook and DAEX Cloud's `/booted` health report.
+ */
+export function probeLocalDatabaseHealth(
+  dbPath: string,
+  runningCompatLevel: number = DB_COMPAT_LEVEL,
+): { ok: boolean; compat: number | null; error?: string } {
+  const compat = dbCompatLevelOf(dbPath);
+  if (compat === "unreadable") {
+    return { ok: false, compat: null, error: "Database compatibility record is unreadable." };
+  }
+  if (compat > runningCompatLevel) {
+    return {
+      ok: false,
+      compat,
+      error: `Database compatibility level ${compat} exceeds running build level ${runningCompatLevel}.`,
+    };
+  }
+  let db: ReturnType<typeof openReadonlyDatabase> | null = null;
+  try {
+    db = openReadonlyDatabase(dbPath);
+    const check = runQuickCheck(db);
+    return check.healthy
+      ? { ok: true, compat }
+      : { ok: false, compat, error: scrubFreeTextThenCut(check.detail, 200) };
+  } catch (error) {
+    return {
+      ok: false,
+      compat,
+      error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 200),
+    };
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // Read-only close is best effort.
+    }
+  }
 }
 
 /**

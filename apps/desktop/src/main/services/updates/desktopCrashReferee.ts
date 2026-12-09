@@ -1,4 +1,3 @@
-import { spawn } from "node:child_process";
 import fs from "node:fs";
 import { promises as fsp } from "node:fs";
 import path from "node:path";
@@ -8,6 +7,7 @@ import { scrubFreeTextThenCut } from "../../../shared/sentry/scrub";
 import { compareUpdateVersions } from "../../../shared/updateVersions";
 import type { Logger } from "../logging/logger";
 import { readMacAppBundleInfo } from "../native/nativeHelperPaths";
+import { spawnAsync } from "../shared/utils";
 import { recordWentBackInUpdatePolicy, updatePolicyFilePath } from "../startupRecovery/updatePolicyFile";
 import { readDiskSpace } from "./autoUpdateErrors";
 import {
@@ -22,6 +22,8 @@ import {
   createExternalCrashRescue,
   DEFAULT_RESCUE_SPACE_HEADROOM_BYTES,
   resolveExternalRescueDir,
+  resolveTrustedSystem32Tool,
+  retryOnFileLock,
   type ExternalCrashRescue,
   type RescueSignaturePin,
 } from "./externalCrashRescue";
@@ -31,7 +33,8 @@ const DEFAULT_MAC_BUNDLE_ID = "com.ade.desktop";
 const INSTALLED_INSTALLER_DIR = "installed-installer";
 const INSTALLED_INSTALLER_META = "meta.json";
 const FALLBACK_ARCHIVE_TIMEOUT_MS = 90_000;
-const AUTHENTICODE_PROBE_TIMEOUT_MS = 15_000;
+const AUTHENTICODE_PROBE_TIMEOUT_MS = 60_000;
+const PROBE_MAX_OUTPUT_BYTES = 32_768;
 
 type StashedInstallerMeta = {
   version: string;
@@ -85,63 +88,21 @@ export function resolveDesktopInstallDir(
   return path.dirname(trimmed);
 }
 
-function runProcess(
-  command: string,
-  args: string[],
-  options: { timeoutMs: number; env?: NodeJS.ProcessEnv },
-): Promise<{ status: number | null; stdout: string; stderr: string }> {
-  return new Promise((resolve) => {
-    let stdout = "";
-    let stderr = "";
-    let settled = false;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const finish = (status: number | null, extraErr?: string) => {
-      if (settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      resolve({ status, stdout, stderr: extraErr ? `${stderr}\n${extraErr}`.trim() : stderr });
-    };
-    try {
-      const child = spawn(command, args, {
-        env: options.env ?? process.env,
-        stdio: ["ignore", "pipe", "pipe"],
-        windowsHide: true,
-      });
-      child.stdout?.on("data", (chunk: Buffer) => {
-        if (stdout.length < 32_768) stdout += chunk.toString("utf8");
-      });
-      child.stderr?.on("data", (chunk: Buffer) => {
-        if (stderr.length < 32_768) stderr += chunk.toString("utf8");
-      });
-      child.on("error", (error) => finish(null, error.message));
-      child.on("close", (code) => finish(code));
-      timer = setTimeout(() => {
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          // Process already exited.
-        }
-        finish(null, `Timed out after ${options.timeoutMs} ms`);
-      }, options.timeoutMs);
-      timer.unref?.();
-    } catch (error) {
-      finish(null, error instanceof Error ? error.message : String(error));
-    }
-  });
-}
-
 async function resolveSignaturePinForRunningApp(args: {
   platform: NodeJS.Platform;
   installDir: string;
   execPath: string;
+  env: NodeJS.ProcessEnv;
   logger: Pick<Logger, "warn">;
 }): Promise<RescueSignaturePin | null> {
   if (args.platform === "darwin") {
     const info = readMacAppBundleInfo(args.installDir);
     const bundleId = info?.id?.trim() || DEFAULT_MAC_BUNDLE_ID;
     let teamId = DEFAULT_MAC_TEAM_ID;
-    const probe = await runProcess("/usr/bin/codesign", ["-dv", "--verbose=2", args.installDir], {
-      timeoutMs: 10_000,
+    const probe = await spawnAsync("/usr/bin/codesign", ["-dv", "--verbose=2", args.installDir], {
+      timeout: 10_000,
+      maxOutputBytes: PROBE_MAX_OUTPUT_BYTES,
+      env: args.env,
     });
     const match = /^TeamIdentifier=([A-Z0-9]+)$/m.exec(probe.stderr);
     if (match?.[1] && match[1] !== "not set") {
@@ -155,9 +116,16 @@ async function resolveSignaturePinForRunningApp(args: {
     };
   }
   if (args.platform === "win32") {
-    const systemRoot = process.env.SystemRoot?.trim() || "C:\\Windows";
-    const powershell = path.win32.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-    const probe = await runProcess(
+    let powershell: string;
+    try {
+      powershell = resolveTrustedSystem32Tool("powershell", args.platform);
+    } catch (error) {
+      args.logger.warn("externalCrashRescue.windows_powershell_resolve_failed", {
+        error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 200),
+      });
+      return null;
+    }
+    const probe = await spawnAsync(
       powershell,
       [
         "-NoProfile",
@@ -168,14 +136,15 @@ async function resolveSignaturePinForRunningApp(args: {
         "$sig = Get-AuthenticodeSignature -LiteralPath $env:ADE_RESCUE_APP_EXE; [Console]::Out.Write((@{ status = [string]$sig.Status; subject = [string]$sig.SignerCertificate.Subject } | ConvertTo-Json -Compress))",
       ],
       {
-        timeoutMs: AUTHENTICODE_PROBE_TIMEOUT_MS,
-        env: { ...process.env, ADE_RESCUE_APP_EXE: args.execPath },
+        timeout: AUTHENTICODE_PROBE_TIMEOUT_MS,
+        maxOutputBytes: PROBE_MAX_OUTPUT_BYTES,
+        env: { ...args.env, ADE_RESCUE_APP_EXE: args.execPath },
       },
     );
     if (probe.status !== 0) {
       args.logger.warn("externalCrashRescue.windows_signer_probe_failed", {
         status: probe.status,
-        stderr: scrubFreeTextThenCut(probe.stderr, 200),
+        stderr: scrubFreeTextThenCut(probe.stderr || probe.error || "", 200),
       });
       return null;
     }
@@ -197,33 +166,47 @@ async function resolveSignaturePinForRunningApp(args: {
   return null;
 }
 
-function readStashedInstaller(rescueDir: string): { meta: StashedInstallerMeta; filePath: string } | null {
+function isSafeSingleFileName(fileName: string): boolean {
+  return (
+    fileName.length > 0
+    && fileName !== "."
+    && fileName !== ".."
+    && !fileName.includes("/")
+    && !fileName.includes("\\")
+    && !fileName.includes("\0")
+    && path.basename(fileName) === fileName
+  );
+}
+
+function normalizePlatformField(raw: unknown, fallback: NodeJS.Platform): NodeJS.Platform {
+  return raw === "darwin" || raw === "win32" || raw === "linux" ? raw : fallback;
+}
+
+function readStashedInstaller(
+  rescueDir: string,
+  platform: NodeJS.Platform,
+  arch: string,
+): { meta: StashedInstallerMeta; filePath: string } | null {
   const dir = path.join(rescueDir, INSTALLED_INSTALLER_DIR);
   const metaPath = path.join(dir, INSTALLED_INSTALLER_META);
   try {
     const raw = fs.readFileSync(metaPath, "utf8");
     const parsed = JSON.parse(raw) as Partial<StashedInstallerMeta>;
-    if (
-      typeof parsed.version !== "string"
-      || typeof parsed.fileName !== "string"
-      || typeof parsed.sha512Base64 !== "string"
-      || !parsed.version.trim()
-      || !parsed.fileName.trim()
-      || !parsed.sha512Base64.trim()
-      || parsed.fileName.includes("/")
-      || parsed.fileName.includes("\\")
-    ) {
+    const version = typeof parsed.version === "string" ? parsed.version.trim() : "";
+    const fileName = typeof parsed.fileName === "string" ? parsed.fileName.trim() : "";
+    const sha512Base64 = typeof parsed.sha512Base64 === "string" ? parsed.sha512Base64.trim() : "";
+    if (!version || !sha512Base64 || !isSafeSingleFileName(fileName)) {
       return null;
     }
-    const filePath = path.join(dir, parsed.fileName);
+    const filePath = path.join(dir, fileName);
     if (!fs.existsSync(filePath)) return null;
     return {
       meta: {
-        version: parsed.version.trim(),
-        fileName: parsed.fileName.trim(),
-        sha512Base64: parsed.sha512Base64.trim(),
-        platform: (parsed.platform ?? process.platform) as NodeJS.Platform,
-        arch: typeof parsed.arch === "string" ? parsed.arch : process.arch,
+        version,
+        fileName,
+        sha512Base64,
+        platform: normalizePlatformField(parsed.platform, platform),
+        arch: typeof parsed.arch === "string" && parsed.arch.trim() ? parsed.arch.trim() : arch,
         stashedAtMs: typeof parsed.stashedAtMs === "number" ? parsed.stashedAtMs : 0,
       },
       filePath,
@@ -238,6 +221,8 @@ async function stashIncomingInstaller(args: {
   version: string;
   sourcePath: string;
   sha512Base64: string | null;
+  platform: NodeJS.Platform;
+  arch: string;
   logger: Pick<Logger, "info" | "warn">;
 }): Promise<void> {
   const stat = await fsp.stat(args.sourcePath).catch(() => null);
@@ -257,29 +242,46 @@ async function stashIncomingInstaller(args: {
     // Best-effort disk check; copy below still fails safely on ENOSPC.
   }
 
-  const sha512Base64 = args.sha512Base64?.trim() || await computeFileSha512Base64(args.sourcePath);
+  // Always compute the true SHA-512 of the downloaded file on disk; if an
+  // expected SHA-512 was provided from the update manifest, verify it matches
+  // so we never persist a wrong-arch hash (e.g. Intel Mac vs arm64 latest-mac.yml).
+  const actualSha512 = await computeFileSha512Base64(args.sourcePath);
+  const expectedSha512 = args.sha512Base64?.trim() || null;
+  if (expectedSha512 && actualSha512 !== expectedSha512) {
+    args.logger.warn("externalCrashRescue.stash_incoming_sha512_mismatch", {
+      version: args.version,
+    });
+    return;
+  }
+
   const dir = path.join(args.rescueDir, INSTALLED_INSTALLER_DIR);
-  const ext = path.extname(args.sourcePath) || (process.platform === "win32" ? ".exe" : ".zip");
+  const ext = path.extname(args.sourcePath) || (args.platform === "win32" ? ".exe" : ".zip");
   const safeVersion = args.version.replace(/[^0-9A-Za-z._-]/g, "_");
   const fileName = `daex-${safeVersion}${ext}`;
   const destPath = path.join(dir, fileName);
   const tmpPath = path.join(dir, `.${fileName}.tmp-${process.pid}`);
-  await fsp.mkdir(dir, { recursive: true });
-  await fsp.copyFile(args.sourcePath, tmpPath);
-  await fsp.rename(tmpPath, destPath);
-
-  const meta: StashedInstallerMeta = {
-    version: args.version,
-    fileName,
-    sha512Base64,
-    platform: process.platform,
-    arch: process.arch,
-    stashedAtMs: Date.now(),
-  };
   const metaPath = path.join(dir, INSTALLED_INSTALLER_META);
   const metaTmp = `${metaPath}.tmp-${process.pid}`;
-  await fsp.writeFile(metaTmp, `${JSON.stringify(meta, null, 2)}\n`, "utf8");
-  await fsp.rename(metaTmp, metaPath);
+  await fsp.mkdir(dir, { recursive: true });
+  try {
+    await fsp.copyFile(args.sourcePath, tmpPath);
+    await retryOnFileLock(() => fsp.rename(tmpPath, destPath));
+
+    const meta: StashedInstallerMeta = {
+      version: args.version,
+      fileName,
+      sha512Base64: actualSha512,
+      platform: args.platform,
+      arch: args.arch,
+      stashedAtMs: Date.now(),
+    };
+    await fsp.writeFile(metaTmp, `${JSON.stringify(meta, null, 2)}\n`, "utf8");
+    await retryOnFileLock(() => fsp.rename(metaTmp, metaPath));
+  } catch (error) {
+    await fsp.rm(tmpPath, { force: true }).catch(() => undefined);
+    await fsp.rm(metaTmp, { force: true }).catch(() => undefined);
+    throw error;
+  }
 
   // Clean up any older stashed installer file so we keep at most one.
   const entries = await fsp.readdir(dir).catch(() => [] as string[]);
@@ -302,8 +304,10 @@ export function createDesktopCrashReferee(args: {
   onTelemetry?: (event: CrashRefereeTelemetryEvent) => void;
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
+  arch?: string;
 }): DesktopCrashReferee | null {
   const platform = args.platform ?? process.platform;
+  const arch = args.arch ?? process.arch;
   if (platform !== "darwin" && platform !== "win32") return null;
   const installDir = resolveDesktopInstallDir(args.execPath, platform);
   if (!installDir) return null;
@@ -482,10 +486,12 @@ export function createDesktopCrashReferee(args: {
             platform,
             installDir,
             execPath: args.execPath,
+            env,
             logger: args.logger,
           });
           if (pin) {
-            const stashed = readStashedInstaller(rescueDir);
+            let stagedOk = false;
+            const stashed = readStashedInstaller(rescueDir, platform, arch);
             if (stashed && compareUpdateVersions(stashed.meta.version, currentVersion) === 0) {
               const staged = await externalRescue.stageFallbackPayload({
                 version: currentVersion,
@@ -494,7 +500,9 @@ export function createDesktopCrashReferee(args: {
                 signaturePin: pin,
                 candidateVersion: targetVersion,
               });
-              if (!staged.ok) {
+              if (staged.ok) {
+                stagedOk = true;
+              } else {
                 args.logger.warn("externalCrashRescue.stage_from_stash_failed", {
                   currentVersion,
                   targetVersion,
@@ -502,7 +510,8 @@ export function createDesktopCrashReferee(args: {
                   detail: scrubFreeTextThenCut(staged.detail, 300),
                 });
               }
-            } else if (platform === "darwin") {
+            }
+            if (!stagedOk && platform === "darwin") {
               // Archive the verified running `.app` bundle via `ditto` into a temp ZIP,
               // check free space first, then stage into external rescue cache.
               let enoughSpace = true;
@@ -522,10 +531,10 @@ export function createDesktopCrashReferee(args: {
                 const tmpZip = path.join(rescueDir, `.fallback-${currentVersion.replace(/[^0-9A-Za-z._-]/g, "_")}-${process.pid}.zip`);
                 try {
                   await fsp.mkdir(rescueDir, { recursive: true });
-                  const archived = await runProcess(
+                  const archived = await spawnAsync(
                     "/usr/bin/ditto",
                     ["-c", "-k", "--sequesterRsrc", "--keepParent", installDir, tmpZip],
-                    { timeoutMs: FALLBACK_ARCHIVE_TIMEOUT_MS },
+                    { timeout: FALLBACK_ARCHIVE_TIMEOUT_MS, maxOutputBytes: PROBE_MAX_OUTPUT_BYTES, env },
                   );
                   if (archived.status === 0) {
                     const sha512 = await computeFileSha512Base64(tmpZip);
@@ -547,7 +556,7 @@ export function createDesktopCrashReferee(args: {
                   } else {
                     args.logger.warn("externalCrashRescue.mac_archive_failed", {
                       status: archived.status,
-                      stderr: scrubFreeTextThenCut(archived.stderr, 200),
+                      stderr: scrubFreeTextThenCut(archived.stderr || archived.error || "", 200),
                     });
                   }
                 } finally {
@@ -579,6 +588,8 @@ export function createDesktopCrashReferee(args: {
             version: targetVersion,
             sourcePath: downloadedFilePath,
             sha512Base64: downloadedSha512Base64,
+            platform,
+            arch,
             logger: args.logger,
           });
         } catch (error) {

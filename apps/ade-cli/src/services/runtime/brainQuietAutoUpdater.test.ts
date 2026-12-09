@@ -1,0 +1,196 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { DB_COMPAT_LEVEL } from "../../../../desktop/src/shared/releaseCompat";
+import { createBrainQuietAutoUpdater } from "./brainQuietAutoUpdater";
+import { readSavedUpdateTrack } from "./updateTrackStore";
+
+const tempRoots: string[] = [];
+
+function makeTempHome(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-brain-quiet-update-"));
+  tempRoots.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  for (const dir of tempRoots.splice(0)) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("createBrainQuietAutoUpdater", () => {
+  it("never silently installs across DB_COMPAT_LEVEL, skips desktop-open/manual_download, and honors 410/503 without GitHub fallback", async () => {
+    const adeHome = makeTempHome();
+    const env: NodeJS.ProcessEnv = { ADE_HOME: adeHome };
+    const fetchGithub = vi.fn(async () => ({
+      version: "1.2.200",
+      tag: "v1.2.200",
+      track: "stable",
+      dbCompat: DB_COMPAT_LEVEL,
+    }));
+    const applyUpdate = vi.fn(async () => ({ ok: true }));
+
+    // 1. Desktop open: returns immediately without polling policy or mutating update-track.json.
+    const fetchPolicy = vi.fn(async () => ({
+      appId: "daex",
+      userId: "u1",
+      track: "beta" as const,
+      trackSource: "account" as const,
+      trackUpdatedAt: 1,
+      ring: "default",
+      halted: false,
+      haltReason: null,
+      halts: { stable: { halted: false, reason: null }, beta: { halted: false, reason: null } },
+      revokedVersions: [],
+      effectiveTargets: {
+        stable: { version: null, ring: "default", source: "none" as const, halted: false, haltReason: null, revoked: false, revokedReason: null },
+        beta: { version: null, ring: "default", source: "none" as const, halted: false, haltReason: null, revoked: false, revokedReason: null },
+      },
+    }));
+    const openUpdater = createBrainQuietAutoUpdater({
+      currentVersion: "1.2.150",
+      env,
+      readAutomaticInstallEnabled: () => true,
+      readUpdateInstallMode: () => ({ updateInstallMode: "automatic" }),
+      isDesktopAppOpen: async () => true,
+      readActivity: async () => ({ idle: true }),
+      trafficCopBaseUrl: () => "https://account.ade-app.dev",
+      getTrafficCopAuth: async () => ({ accessToken: "tok", machineKey: "mk" }),
+      fetchTrafficCopPolicyImpl: fetchPolicy,
+      fetchGithubManifestImpl: fetchGithub,
+      applyUpdate,
+    });
+    expect(await openUpdater.checkNow()).toEqual({ status: "skipped", reason: "desktop_app_open" });
+    expect(fetchPolicy).not.toHaveBeenCalled();
+    expect(readSavedUpdateTrack(env)).toBeNull();
+
+    // 2. Linux .deb manual_download skips immediately.
+    const debUpdater = createBrainQuietAutoUpdater({
+      currentVersion: "1.2.150",
+      env,
+      readAutomaticInstallEnabled: () => true,
+      readUpdateInstallMode: () => ({ updateInstallMode: "manual_download" }),
+      isDesktopAppOpen: async () => false,
+      readActivity: async () => ({ idle: true }),
+      applyUpdate,
+    });
+    expect(await debUpdater.checkNow()).toEqual({ status: "skipped", reason: "manual_install_only" });
+
+    // 3. Explicit 410 revocation stops without falling back to GitHub.
+    const revokedUpdater = createBrainQuietAutoUpdater({
+      currentVersion: "1.2.150",
+      env,
+      readAutomaticInstallEnabled: () => true,
+      readUpdateInstallMode: () => ({ updateInstallMode: "automatic" }),
+      isDesktopAppOpen: async () => false,
+      readActivity: async () => ({ idle: true }),
+      trafficCopBaseUrl: () => "https://account.ade-app.dev",
+      fetchTrafficCopManifestImpl: async () => ({ kind: "revoked", version: "1.2.151", reason: "bad build" }),
+      fetchGithubManifestImpl: fetchGithub,
+      applyUpdate,
+    });
+    expect(await revokedUpdater.checkNow()).toEqual({ status: "skipped", reason: "revoked" });
+    expect(fetchGithub).not.toHaveBeenCalled();
+
+    // 4. DB_COMPAT_LEVEL bump is NEVER applied silently.
+    const compatUpdater = createBrainQuietAutoUpdater({
+      currentVersion: "1.2.150",
+      env,
+      readAutomaticInstallEnabled: () => true,
+      readUpdateInstallMode: () => ({ updateInstallMode: "automatic" }),
+      isDesktopAppOpen: async () => false,
+      readActivity: async () => ({ idle: true }),
+      fetchGithubManifestImpl: async () => ({
+        version: "1.3.0",
+        tag: "v1.3.0",
+        track: "stable",
+        dbCompat: DB_COMPAT_LEVEL + 1,
+      }),
+      applyUpdate,
+    });
+    expect(await compatUpdater.checkNow()).toEqual({ status: "skipped", reason: "db_compat_changed" });
+    expect(applyUpdate).not.toHaveBeenCalled();
+  });
+
+  it("requires two quiet observations, defers if work starts during download, and reports staged (not completed) for detached helpers", async () => {
+    const adeHome = makeTempHome();
+    const env: NodeJS.ProcessEnv = { ADE_HOME: adeHome };
+    let now = 1_000_000;
+    let idle = true;
+    const analyticsEvents: string[] = [];
+
+    const updater = createBrainQuietAutoUpdater({
+      currentVersion: "1.2.150",
+      env,
+      nowMs: () => now,
+      quietGraceMs: 120_000,
+      readAutomaticInstallEnabled: () => true,
+      readUpdateInstallMode: () => ({ updateInstallMode: "automatic" }),
+      isDesktopAppOpen: async () => false,
+      readActivity: async () => ({ idle }),
+      readUpdateStatus: () => null,
+      fetchGithubManifestImpl: async () => ({
+        version: "1.2.151",
+        tag: "v1.2.151",
+        track: "stable",
+        dbCompat: DB_COMPAT_LEVEL,
+      }),
+      applyUpdate: async (_tag, opts) => {
+        // Simulate a turn starting while downloading on the first apply attempt.
+        const gate = await opts?.canApplyStaged?.();
+        if (gate && !gate.allowed) {
+          return { ok: true, detached: false, deferred: true, reason: gate.reason };
+        }
+        return { ok: true, detached: true };
+      },
+      captureAnalytics: (input) => {
+        const outcome = input.properties?.outcome;
+        if (typeof outcome === "string") analyticsEvents.push(outcome);
+      },
+    });
+
+    // Observation 1: starts quiet grace window.
+    expect(await updater.checkNow()).toEqual({ status: "waiting_quiet", version: "1.2.151" });
+    // Before grace window elapses: still waiting.
+    now += 60_000;
+    expect(await updater.checkNow()).toEqual({ status: "waiting_quiet", version: "1.2.151" });
+    // After grace window: launches detached helper -> returns `staged`, does NOT prematurely emit `completed`.
+    now += 61_000;
+    expect(await updater.checkNow()).toEqual({ status: "staged", version: "1.2.151" });
+    expect(analyticsEvents).not.toContain("completed");
+
+    // Verify canApplyStaged defers if work starts mid-download.
+    now += 10_000;
+    expect(await updater.checkNow()).toEqual({ status: "waiting_quiet", version: "1.2.151" });
+    now += 121_000;
+    const deferredUpdater = createBrainQuietAutoUpdater({
+      currentVersion: "1.2.150",
+      env,
+      nowMs: () => now,
+      quietGraceMs: 0,
+      readAutomaticInstallEnabled: () => true,
+      readUpdateInstallMode: () => ({ updateInstallMode: "automatic" }),
+      isDesktopAppOpen: async () => false,
+      readActivity: async () => ({ idle }),
+      readUpdateStatus: () => null,
+      fetchGithubManifestImpl: async () => ({
+        version: "1.2.151",
+        tag: "v1.2.151",
+        track: "stable",
+        dbCompat: DB_COMPAT_LEVEL,
+      }),
+      applyUpdate: async (_tag, opts) => {
+        idle = false; // work began during download!
+        const gate = await opts?.canApplyStaged?.();
+        expect(gate).toEqual({ allowed: false, reason: "runtime_busy" });
+        return { ok: true, detached: false, deferred: true, reason: gate?.reason };
+      },
+    });
+    expect(await deferredUpdater.checkNow()).toEqual({ status: "waiting_quiet", version: "1.2.151" });
+    expect(await deferredUpdater.checkNow()).toEqual({ status: "skipped", reason: "runtime_busy" });
+    updater.stop();
+    deferredUpdater.stop();
+  });
+});

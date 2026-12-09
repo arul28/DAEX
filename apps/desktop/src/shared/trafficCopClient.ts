@@ -1,5 +1,12 @@
 import { ACCOUNT_MACHINE_KEY_HEADER } from "./accountDirectory";
-import { normalizeUpdateTrack, type UpdateTrack } from "./updateTrack";
+import {
+  BETA_FEED_MANIFEST_URL,
+  LATEST_STABLE_MANIFEST_URL,
+  normalizeUpdateTrack,
+  parseReleaseManifest,
+  type ReleaseManifest,
+  type UpdateTrack,
+} from "./updateTrack";
 import { compareUpdateVersions } from "./updateVersions";
 
 /**
@@ -243,7 +250,7 @@ export function classifyTrafficCopFeedError(error: unknown): TrafficCopFeedSigna
     statusCode === 410
     || headerRevoked
     || code === "release_revoked"
-    || /\b410\b/.test(message) && /release_revoked|revoked|gone/i.test(combined)
+    || (/\b410\b/.test(message) && /release_revoked|revoked|gone/i.test(combined))
   ) {
     return { kind: "revoked", version, reason };
   }
@@ -388,4 +395,66 @@ export async function fetchTrafficCopFeedManifestJson(args: {
     ring: stringOrNull(response.headers.get("x-daex-update-resolved-ring")),
     source: stringOrNull(response.headers.get("x-daex-update-source")),
   };
+}
+
+export type TrackManifestResolution =
+  | { kind: "ok"; manifest: ReleaseManifest; raw: unknown; source: "traffic_cop" | "github" }
+  | { kind: "revoked"; version: string | null; reason: string | null }
+  | { kind: "halted"; reason: string | null }
+  | { kind: "not_found"; source: "traffic_cop" | "github" }
+  | { kind: "unreadable"; raw: unknown; source: "github" };
+
+/**
+ * Resolves a track's release manifest from Traffic Cop first, falling back to
+ * direct GitHub only when Traffic Cop is unavailable, returns a non-manifest
+ * response, or returns `404` on `stable` (where a pre-manifest release or empty
+ * Traffic Cop stable cache still needs GitHub).
+ *
+ * Explicit server kill switches (`410` revoked / `503` halted) ALWAYS stop
+ * immediately and NEVER fall back to GitHub. A `404` on `beta` is also final
+ * ("no Beta build right now").
+ */
+export async function resolveTrackManifestWithTrafficCopFallback(args: {
+  track: UpdateTrack;
+  trafficCopBaseUrl?: string | null;
+  trafficCopAuth?: TrafficCopAuthContext | null;
+  fetchTrafficCopManifest?: typeof fetchTrafficCopFeedManifestJson;
+  fetchGithubManifest: (url: string) => Promise<unknown | null>;
+  onTrafficCopFallback?: (error: unknown) => void;
+}): Promise<TrackManifestResolution> {
+  const baseUrl = normalizeTrafficCopBaseUrl(args.trafficCopBaseUrl);
+  if (baseUrl) {
+    try {
+      const feed = await (args.fetchTrafficCopManifest ?? fetchTrafficCopFeedManifestJson)({
+        baseUrl,
+        track: args.track,
+        auth: args.trafficCopAuth,
+      });
+      if (feed.kind === "revoked") return feed;
+      if (feed.kind === "halted") return feed;
+      if (feed.kind === "not_found") {
+        // Beta 404 means "no Beta build right now"; Stable 404 falls back to GitHub
+        // so we never falsely treat a missing Traffic Cop stable manifest as legacy compat.
+        if (args.track === "beta") return { kind: "not_found", source: "traffic_cop" };
+      } else {
+        const parsed = parseReleaseManifest(feed.body);
+        if (parsed && parsed.track === args.track) {
+          return { kind: "ok", manifest: parsed, raw: feed.body, source: "traffic_cop" };
+        }
+        // Unreadable or mismatched Traffic Cop manifest body: fall back cleanly to GitHub.
+        args.onTrafficCopFallback?.(new Error(`traffic_cop_manifest_invalid_${args.track}`));
+      }
+    } catch (error) {
+      args.onTrafficCopFallback?.(error);
+    }
+  }
+
+  const githubUrl = args.track === "beta" ? BETA_FEED_MANIFEST_URL : LATEST_STABLE_MANIFEST_URL;
+  const raw = await args.fetchGithubManifest(githubUrl);
+  if (raw === null) return { kind: "not_found", source: "github" };
+  const parsed = parseReleaseManifest(raw);
+  if (!parsed || parsed.track !== args.track) {
+    return { kind: "unreadable", raw, source: "github" };
+  }
+  return { kind: "ok", manifest: parsed, raw, source: "github" };
 }

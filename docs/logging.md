@@ -398,7 +398,7 @@ closed `ade_feature_used` actions under `feature: "updates"`:
 - `account_track_switch` (`mode: "manual"`, `desktop`): `to_stable` or
   `to_beta` when a signed-in user switches the canonical account-wide track
   (`PUT /updates/track`), 60-second dedupe.
-- `brain_quiet_auto_update` (`mode: "automatic"`, `runtime`): `completed`,
+- `brain_quiet_auto_update` (`mode: "automatic"`, `cli`): `completed`,
   `failed`, `skipped_compat`, `skipped_halted` or `skipped_revoked` from
   `brainQuietAutoUpdater.ts` on always-on closed-app machines, four-hour dedupe.
 Never versions, URLs, ring notes, paths or raw errors.

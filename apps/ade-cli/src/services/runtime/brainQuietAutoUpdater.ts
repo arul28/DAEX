@@ -1,7 +1,7 @@
-import fs from "node:fs";
 import os from "node:os";
 
 import { isAdeCloudComputer } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
+import { readDesktopUpdateInstallMode } from "../../../../desktop/src/main/services/native/desktopUpdateInstallMode";
 import { checkTrackSwitch } from "../../../../desktop/src/main/services/updates/trackSwitchGuard";
 import { isGateExemptVersion } from "../../../../desktop/src/shared/clientUpdateGate";
 import { normalizeAppPackageChannel } from "../../../../desktop/src/shared/packageChannel";
@@ -13,20 +13,19 @@ import {
   fetchTrafficCopPolicy,
   findRevokedReleaseInPolicy,
   normalizeTrafficCopBaseUrl,
+  resolveTrackManifestWithTrafficCopFallback,
   trafficCopPlatformSlug,
   type TrafficCopAuthContext,
   type TrafficCopUpdatePolicy,
 } from "../../../../desktop/src/shared/trafficCopClient";
 import type { ProductAnalyticsCapture } from "../../../../desktop/src/shared/types/productAnalytics";
 import {
-  BETA_FEED_MANIFEST_URL,
-  LATEST_STABLE_MANIFEST_URL,
-  parseReleaseManifest,
   updateTrackOfVersion,
   type ReleaseManifest,
   type UpdateTrack,
 } from "../../../../desktop/src/shared/updateTrack";
 import { compareUpdateVersions } from "../../../../desktop/src/shared/updateVersions";
+import { fileStampAsync, readTextIfExists } from "../../lib/fileStampedMemo";
 import { fetchReleaseManifestJson } from "../../lib/releaseAssets";
 import { resolveReachableMachineDesktopBridgeSocketPath } from "../projects/machineLayout";
 import { readDesktopAppUpdateStatus } from "./desktopAppUpdateBridge";
@@ -40,17 +39,21 @@ import { readSavedUpdateTrack, resolveSelectedUpdateTrack, writeSavedUpdateTrack
  *
  * Safety invariants:
  * - Never runs on DAEX Cloud computers (Cloud manages its own image updates),
- *   dev/Alpha builds, or when `ADE_DISABLE_AUTO_UPDATE_APPLY=1`.
- * - Never runs while the local Desktop app is open (Desktop's `autoUpdateService`
- *   owns updates whenever a window is open, so two updaters never race).
+ *   dev/Alpha builds, Linux manual `.deb` installs, or when
+ *   `ADE_DISABLE_AUTO_UPDATE_APPLY=1`.
+ * - Never runs (and never touches `update-track.json` or polls `/updates/policy`)
+ *   while the local Desktop app is open: Desktop's `autoUpdateService` owns
+ *   updates and policy sync whenever a window is open, so two updaters never race.
  * - Only installs when `autoUpdatePreferences.automaticInstall === true`.
  * - Respects Traffic Cop `GET /updates/policy` (canonical account track, ring,
  *   `halted`, `revokedVersions`) and `~/.ade/update-policy.json` `skippedVersions`.
+ * - Never prematurely persists a cross-track switch to `update-track.json` when
+ *   the install is skipped; only writes when matching `runningTrack` or when
+ *   actually applying the quiet cross-track update.
  * - NEVER silently installs a `DB_COMPAT_LEVEL` change (Owner Decision #3).
- * - Requires genuine quietness across two consecutive observations: zero active
- *   turns/PTYs/lane setups/watched terminals/PR watches/recordings/remote MCP
- *   runs, no recent remote phone/web interaction within 5 min, and no imminent
- *   scheduled wake/Scout within 5 min.
+ * - Requires genuine quietness across two consecutive observations AND
+ *   re-verifies quietness inside `runBrainUpdateCommand` right before stopping
+ *   the Brain service after downloads complete.
  * - Strictly ONE Brain at a time: delegates to `runBrainUpdateCommand` which
  *   performs atomic swap + clean stop before starting the single replacement brain.
  */
@@ -71,6 +74,7 @@ export type BrainQuietActivityProbe = {
 export type BrainQuietAutoUpdateOutcome =
   | { status: "skipped"; reason: string }
   | { status: "waiting_quiet"; version: string }
+  | { status: "staged"; version: string }
   | { status: "applied"; version: string }
   | { status: "failed"; version: string | null; reason: string };
 
@@ -86,7 +90,9 @@ export type BrainQuietAutoUpdaterDeps = {
   remoteInteractionWindowMs?: number;
   scheduledWorkLeadMs?: number;
   /** True when the machine has `automaticInstall` enabled in desktop `ade-state.json`. */
-  readAutomaticInstallEnabled?: () => boolean;
+  readAutomaticInstallEnabled?: () => Promise<boolean> | boolean;
+  /** Checks whether this machine's desktop install is manual-only (e.g. Linux `.deb`). */
+  readUpdateInstallMode?: () => { updateInstallMode?: "automatic" | "manual_download" };
   /** True when the local Desktop app bridge is currently open/attached. */
   isDesktopAppOpen?: () => Promise<boolean>;
   /** Probes whether this brain has zero active work, remote interactions, or imminent wakes. */
@@ -101,7 +107,12 @@ export type BrainQuietAutoUpdaterDeps = {
   /** Checks whether switching tracks is DB-compat safe on this machine. */
   checkTrackSwitchImpl?: typeof checkTrackSwitch;
   /** Applies the verified target tag through the single-brain staged updater. */
-  applyUpdate?: (targetTag: string) => Promise<{ ok: boolean; message?: string }>;
+  applyUpdate?: (
+    targetTag: string,
+    options?: { canApplyStaged?: () => Promise<{ allowed: boolean; reason?: string }> },
+  ) => Promise<{ ok: boolean; detached?: boolean; deferred?: boolean; reason?: string; message?: string }>;
+  /** Reads persisted update status on startup so detached helper completion reports accurately. */
+  readUpdateStatus?: () => { state?: string; version?: string | null; error?: string | null } | null;
   logger?: {
     info: (event: string, data?: Record<string, unknown>) => void;
     warn: (event: string, data?: Record<string, unknown>) => void;
@@ -115,16 +126,36 @@ export type BrainQuietAutoUpdater = {
   checkNow: () => Promise<BrainQuietAutoUpdateOutcome>;
 };
 
-export function readDesktopAutomaticInstallEnabled(
+const automaticInstallStampCache = new Map<string, { stamp: string; enabled: boolean }>();
+
+/**
+ * Async, stat-stamped reader for `autoUpdatePreferences.automaticInstall` in
+ * desktop `ade-state.json`. Never blocks the Brain event loop with sync I/O
+ * and avoids re-parsing JSON when the file's inode/mtime/size has not changed.
+ */
+export async function readDesktopAutomaticInstallEnabled(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
-): boolean {
+): Promise<boolean> {
   const statePath = resolveDesktopGlobalStatePath(env, platform);
   if (!statePath) return false;
   try {
-    const raw = fs.readFileSync(statePath, "utf8");
+    const stamp = await fileStampAsync(statePath);
+    if (stamp === "missing") {
+      automaticInstallStampCache.delete(statePath);
+      return false;
+    }
+    const cached = automaticInstallStampCache.get(statePath);
+    if (cached && cached.stamp === stamp) return cached.enabled;
+    const raw = await readTextIfExists(statePath);
+    if (raw === null) {
+      automaticInstallStampCache.delete(statePath);
+      return false;
+    }
     const parsed = JSON.parse(raw) as { autoUpdatePreferences?: { automaticInstall?: unknown } };
-    return parsed?.autoUpdatePreferences?.automaticInstall === true;
+    const enabled = parsed?.autoUpdatePreferences?.automaticInstall === true;
+    automaticInstallStampCache.set(statePath, { stamp, enabled });
+    return enabled;
   } catch {
     return false;
   }
@@ -159,9 +190,11 @@ export function createBrainQuietAutoUpdater(deps: BrainQuietAutoUpdaterDeps): Br
   let periodicTimer: ReturnType<typeof setInterval> | null = null;
   let quietRetryTimer: ReturnType<typeof setTimeout> | null = null;
   let quietFirstSeen: { version: string; atMs: number } | null = null;
+  let reportedStartupStatus = false;
 
   const emitAnalytics = (
     outcome: "completed" | "failed" | "skipped_compat" | "skipped_halted" | "skipped_revoked",
+    dedupeSuffix?: string,
   ): void => {
     deps.captureAnalytics?.({
       event: "ade_feature_used",
@@ -172,7 +205,9 @@ export function createBrainQuietAutoUpdater(deps: BrainQuietAutoUpdaterDeps): Br
         outcome,
         mode: "automatic",
       },
-      dedupeKey: `updates:brain_quiet_auto_update:${outcome}`,
+      dedupeKey: dedupeSuffix
+        ? `updates:brain_quiet_auto_update:${outcome}:${dedupeSuffix}`
+        : `updates:brain_quiet_auto_update:${outcome}`,
       minimumIntervalMs: QUIET_UPDATE_ANALYTICS_DEDUPE_MS,
     });
   };
@@ -223,11 +258,31 @@ export function createBrainQuietAutoUpdater(deps: BrainQuietAutoUpdaterDeps): Br
     }
   };
 
-  const syncAccountTrackAndFetchPolicy = async (): Promise<{
+  const reconcileDetachedStatusOnce = async (): Promise<void> => {
+    if (reportedStartupStatus) return;
+    reportedStartupStatus = true;
+    try {
+      const status = deps.readUpdateStatus
+        ? deps.readUpdateStatus()
+        : (await import("../../commands/brainUpdate")).readBrainUpdateStatus(env);
+      if (!status || !status.version) return;
+      if (status.state === "completed" && compareUpdateVersions(status.version, deps.currentVersion) === 0) {
+        emitAnalytics("completed", deps.currentVersion);
+      }
+    } catch {
+      // Best-effort status read.
+    }
+  };
+
+  const fetchPolicyAndEffectiveTrack = async (): Promise<{
     policy: TrafficCopUpdatePolicy | null;
     auth: TrafficCopAuthContext | null;
     baseUrl: string | null;
+    effectiveTrack: UpdateTrack;
+    crossTrackPendingPersist: boolean;
   }> => {
+    const runningTrack = updateTrackOfVersion(deps.currentVersion);
+    const localSelected = resolveSelectedUpdateTrack(deps.currentVersion, env);
     let baseUrl: string | null = null;
     try {
       baseUrl = normalizeTrafficCopBaseUrl(deps.trafficCopBaseUrl?.());
@@ -239,7 +294,7 @@ export function createBrainQuietAutoUpdater(deps: BrainQuietAutoUpdaterDeps): Br
       auth = await deps.getTrafficCopAuth().catch(() => null);
     }
     if (!baseUrl || !auth?.accessToken) {
-      return { policy: null, auth, baseUrl };
+      return { policy: null, auth, baseUrl, effectiveTrack: localSelected, crossTrackPendingPersist: false };
     }
     try {
       const policy = await (deps.fetchTrafficCopPolicyImpl ?? fetchTrafficCopPolicy)({
@@ -248,37 +303,34 @@ export function createBrainQuietAutoUpdater(deps: BrainQuietAutoUpdaterDeps): Br
         machineKey: auth.machineKey,
         platform: platformSlug,
       });
-      if (policy.trackSource === "account") {
-        const runningTrack = updateTrackOfVersion(deps.currentVersion);
-        const saved = readSavedUpdateTrack(env);
-        if (policy.track === runningTrack) {
-          if (saved?.track !== policy.track || saved?.pendingSwitchFrom != null) {
-            writeSavedUpdateTrack(policy.track, env);
-          }
-        } else if (saved?.track !== policy.track) {
-          // Guard cross-track DB compatibility before saving local track.
-          const check = await (deps.checkTrackSwitchImpl ?? checkTrackSwitch)({
-            target: policy.track,
-            runningVersion: deps.currentVersion,
-            deps: { trafficCopBaseUrl: baseUrl, trafficCopAuth: auth },
-            logger: deps.logger,
-          });
-          if (check.allowed) {
-            writeSavedUpdateTrack(policy.track, env);
-            deps.logger?.info("brainQuietAutoUpdate.account_track_synced", {
-              track: policy.track,
-              runningTrack,
-            });
-          } else {
-            deps.logger?.info("brainQuietAutoUpdate.account_track_compat_hold", {
-              target: policy.track,
-              runningTrack,
-              reason: scrubFreeTextThenCut(check.reason, 200),
-            });
-          }
-        }
+      if (policy.trackSource !== "account") {
+        return { policy, auth, baseUrl, effectiveTrack: localSelected, crossTrackPendingPersist: false };
       }
-      return { policy, auth, baseUrl };
+      const saved = readSavedUpdateTrack(env);
+      if (policy.track === runningTrack) {
+        // Safe to clear any stale saved cross-track choice when account returns to runningTrack.
+        if (saved?.track !== policy.track || saved?.pendingSwitchFrom != null) {
+          writeSavedUpdateTrack(policy.track, env);
+        }
+        return { policy, auth, baseUrl, effectiveTrack: policy.track, crossTrackPendingPersist: false };
+      }
+      // Cross-track switch: keep in memory until we verify compat & actually apply
+      // so we never leave an unlanded cross-track choice in `update-track.json`.
+      const check = await (deps.checkTrackSwitchImpl ?? checkTrackSwitch)({
+        target: policy.track,
+        runningVersion: deps.currentVersion,
+        deps: { trafficCopBaseUrl: baseUrl, trafficCopAuth: auth },
+        logger: deps.logger,
+      });
+      if (!check.allowed) {
+        deps.logger?.info("brainQuietAutoUpdate.account_track_compat_hold", {
+          target: policy.track,
+          runningTrack,
+          reason: scrubFreeTextThenCut(check.reason, 200),
+        });
+        return { policy, auth, baseUrl, effectiveTrack: runningTrack, crossTrackPendingPersist: false };
+      }
+      return { policy, auth, baseUrl, effectiveTrack: policy.track, crossTrackPendingPersist: true };
     } catch (error) {
       deps.logger?.warn("brainQuietAutoUpdate.policy_fetch_failed", {
         error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 200),
@@ -289,7 +341,7 @@ export function createBrainQuietAutoUpdater(deps: BrainQuietAutoUpdaterDeps): Br
         tags: { area: "auto_update", step: "brain_quiet_policy_fetch" },
         fingerprint: ["auto_update", "brain_quiet_policy_fetch_failed"],
       });
-      return { policy: null, auth, baseUrl };
+      return { policy: null, auth, baseUrl, effectiveTrack: localSelected, crossTrackPendingPersist: false };
     }
   };
 
@@ -302,37 +354,30 @@ export function createBrainQuietAutoUpdater(deps: BrainQuietAutoUpdaterDeps): Br
     | { kind: "blocked"; reason: "halted" | "revoked" }
     | { kind: "none" }
   > => {
-    if (args.baseUrl) {
-      try {
-        const feed = await (deps.fetchTrafficCopManifestImpl ?? fetchTrafficCopFeedManifestJson)({
-          baseUrl: args.baseUrl,
-          track: args.track,
-          auth: args.auth,
-        });
-        if (feed.kind === "halted") return { kind: "blocked", reason: "halted" };
-        if (feed.kind === "revoked") return { kind: "blocked", reason: "revoked" };
-        if (feed.kind === "not_found") return { kind: "none" };
-        const parsed = parseReleaseManifest(feed.body);
-        return parsed && parsed.track === args.track ? { kind: "ok", manifest: parsed } : { kind: "none" };
-      } catch (error) {
-        deps.logger?.warn("brainQuietAutoUpdate.traffic_cop_fallback", {
-          track: args.track,
-          error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 200),
-        });
-        captureError(error, {
-          handled: true,
-          level: "warning",
-          tags: { area: "auto_update", step: "brain_quiet_traffic_cop_fallback" },
-          fingerprint: ["auto_update", "brain_quiet_traffic_cop_fallback"],
-        });
-      }
-    }
     try {
-      const url = args.track === "beta" ? BETA_FEED_MANIFEST_URL : LATEST_STABLE_MANIFEST_URL;
-      const raw = await (deps.fetchGithubManifestImpl ?? fetchReleaseManifestJson)(url);
-      if (!raw) return { kind: "none" };
-      const parsed = parseReleaseManifest(raw);
-      return parsed && parsed.track === args.track ? { kind: "ok", manifest: parsed } : { kind: "none" };
+      const resolved = await resolveTrackManifestWithTrafficCopFallback({
+        track: args.track,
+        trafficCopBaseUrl: args.baseUrl,
+        trafficCopAuth: args.auth,
+        fetchTrafficCopManifest: deps.fetchTrafficCopManifestImpl ?? fetchTrafficCopFeedManifestJson,
+        fetchGithubManifest: deps.fetchGithubManifestImpl ?? fetchReleaseManifestJson,
+        onTrafficCopFallback: (error) => {
+          deps.logger?.warn("brainQuietAutoUpdate.traffic_cop_fallback", {
+            track: args.track,
+            error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 200),
+          });
+          captureError(error, {
+            handled: true,
+            level: "warning",
+            tags: { area: "auto_update", step: "brain_quiet_traffic_cop_fallback" },
+            fingerprint: ["auto_update", "brain_quiet_traffic_cop_fallback"],
+          });
+        },
+      });
+      if (resolved.kind === "halted") return { kind: "blocked", reason: "halted" };
+      if (resolved.kind === "revoked") return { kind: "blocked", reason: "revoked" };
+      if (resolved.kind === "ok") return { kind: "ok", manifest: resolved.manifest };
+      return { kind: "none" };
     } catch {
       return { kind: "none" };
     }
@@ -344,24 +389,34 @@ export function createBrainQuietAutoUpdater(deps: BrainQuietAutoUpdaterDeps): Br
       return { status: "skipped", reason: "ineligible_build" };
     }
 
-    // Always sync canonical account track even if automaticInstall is off or desktop is open.
-    const { policy, auth, baseUrl } = await syncAccountTrackAndFetchPolicy();
-
-    const automaticInstall = deps.readAutomaticInstallEnabled
-      ? deps.readAutomaticInstallEnabled()
-      : readDesktopAutomaticInstallEnabled(env, platform);
-    if (!automaticInstall) {
+    // Linux `.deb` installs are manual-only and must never diverge via standalone update.
+    const installMode = (deps.readUpdateInstallMode ?? readDesktopUpdateInstallMode)();
+    if (installMode.updateInstallMode === "manual_download") {
       quietFirstSeen = null;
-      return { status: "skipped", reason: "automatic_install_disabled" };
+      return { status: "skipped", reason: "manual_install_only" };
     }
 
-    // When Desktop is open, Desktop's autoUpdateService owns updates exclusively.
+    // When Desktop is open, Desktop's autoUpdateService owns policy sync and
+    // updates exclusively — return before touching policy or `update-track.json`.
     if (await isDesktopOpen()) {
       quietFirstSeen = null;
       return { status: "skipped", reason: "desktop_app_open" };
     }
 
-    const selectedTrack = resolveSelectedUpdateTrack(deps.currentVersion, env);
+    await reconcileDetachedStatusOnce();
+
+    const { policy, auth, baseUrl, effectiveTrack, crossTrackPendingPersist } =
+      await fetchPolicyAndEffectiveTrack();
+
+    const automaticInstall = deps.readAutomaticInstallEnabled
+      ? await deps.readAutomaticInstallEnabled()
+      : await readDesktopAutomaticInstallEnabled(env, platform);
+    if (!automaticInstall) {
+      quietFirstSeen = null;
+      return { status: "skipped", reason: "automatic_install_disabled" };
+    }
+
+    const selectedTrack = effectiveTrack;
     const runningTrack = updateTrackOfVersion(deps.currentVersion);
     if (policy) {
       const activeHalt = policy.halts[selectedTrack] ?? { halted: policy.halted, reason: policy.haltReason };
@@ -427,6 +482,12 @@ export function createBrainQuietAutoUpdater(deps: BrainQuietAutoUpdaterDeps): Br
       return { status: "skipped", reason: "db_compat_changed" };
     }
 
+    // Re-verify Desktop is still closed before probing activity.
+    if (await isDesktopOpen()) {
+      quietFirstSeen = null;
+      return { status: "skipped", reason: "desktop_app_opened" };
+    }
+
     // Require genuine quietness across two consecutive observations separated by quietGraceMs.
     const quietCheck = await isMachineQuietNow();
     if (!quietCheck.quiet) {
@@ -451,16 +512,17 @@ export function createBrainQuietAutoUpdater(deps: BrainQuietAutoUpdaterDeps): Br
       return { status: "waiting_quiet", version: manifest.version };
     }
 
-    // Re-verify Desktop is still closed and machine is still quiet immediately before applying.
-    if (await isDesktopOpen()) {
-      quietFirstSeen = null;
-      return { status: "skipped", reason: "desktop_app_opened" };
-    }
-    const finalQuiet = await isMachineQuietNow();
-    if (!finalQuiet.quiet) {
-      quietFirstSeen = null;
-      return { status: "skipped", reason: finalQuiet.reason ?? "busy_before_apply" };
-    }
+    // Re-check quietness AND desktop-closed right before the detached helper
+    // stops the Brain service (downloads can take minutes, during which a user
+    // could open Desktop or start a remote turn).
+    const canApplyStaged = async (): Promise<{ allowed: boolean; reason?: string }> => {
+      if (stopped) return { allowed: false, reason: "stopped" };
+      if (await isDesktopOpen()) return { allowed: false, reason: "desktop_app_opened" };
+      const postDownloadQuiet = await isMachineQuietNow();
+      return postDownloadQuiet.quiet
+        ? { allowed: true }
+        : { allowed: false, reason: postDownloadQuiet.reason ?? "busy_after_download" };
+    };
 
     deps.logger?.info("brainQuietAutoUpdate.applying", {
       fromVersion: deps.currentVersion,
@@ -468,21 +530,32 @@ export function createBrainQuietAutoUpdater(deps: BrainQuietAutoUpdaterDeps): Br
       track: selectedTrack,
     });
     try {
-      const apply = deps.applyUpdate ?? (async (tag: string) => {
+      const apply = deps.applyUpdate ?? (async (tag: string, applyOpts?: { canApplyStaged?: typeof canApplyStaged }) => {
         const { runBrainUpdateCommand } = await import("../../commands/brainUpdate");
         const result = await runBrainUpdateCommand(["--version", tag], {
           currentVersion: deps.currentVersion,
           env,
           platform,
           arch,
+          canApplyStaged: applyOpts?.canApplyStaged,
         });
         return {
           ok: result.ok === true,
+          detached: result.detached === true,
+          deferred: result.deferred === true,
+          reason: typeof result.reason === "string" ? result.reason : undefined,
           message: typeof result.message === "string" ? result.message : undefined,
         };
       });
-      const result = await apply(manifest.tag);
+      const result = await apply(manifest.tag, { canApplyStaged });
       quietFirstSeen = null;
+      if (result.deferred) {
+        deps.logger?.info("brainQuietAutoUpdate.deferred_after_download", {
+          version: manifest.version,
+          reason: result.reason ?? "busy_after_download",
+        });
+        return { status: "skipped", reason: result.reason ?? "busy_after_download" };
+      }
       if (!result.ok) {
         const reason = scrubFreeTextThenCut(result.message ?? "apply_returned_false", 200);
         deps.logger?.warn("brainQuietAutoUpdate.apply_failed", { version: manifest.version, reason });
@@ -495,8 +568,26 @@ export function createBrainQuietAutoUpdater(deps: BrainQuietAutoUpdaterDeps): Br
         emitAnalytics("failed");
         return { status: "failed", version: manifest.version, reason };
       }
+      // Persist the cross-track account choice only once the switch update was
+      // actually staged/applied.
+      if (crossTrackPendingPersist) {
+        try {
+          writeSavedUpdateTrack(selectedTrack, env);
+        } catch (error) {
+          deps.logger?.warn("brainQuietAutoUpdate.track_save_failed", {
+            track: selectedTrack,
+            error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 200),
+          });
+        }
+      }
+      if (result.detached) {
+        // Detached helper has not finished installing or passed post-restart
+        // health checks yet; the restarted Brain emits `completed` once healthy.
+        deps.logger?.info("brainQuietAutoUpdate.staged_for_detached_apply", { version: manifest.version });
+        return { status: "staged", version: manifest.version };
+      }
       deps.logger?.info("brainQuietAutoUpdate.applied", { version: manifest.version });
-      emitAnalytics("completed");
+      emitAnalytics("completed", manifest.version);
       return { status: "applied", version: manifest.version };
     } catch (error) {
       quietFirstSeen = null;

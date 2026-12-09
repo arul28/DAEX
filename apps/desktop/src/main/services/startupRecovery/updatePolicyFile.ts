@@ -83,6 +83,39 @@ export function readUpdatePolicy(
   return parseUpdatePolicy(recovered.value);
 }
 
+/**
+ * Reads every version this machine refuses to re-install: `~/.ade/update-policy.json`
+ * `skippedVersions` merged with legacy desktop `ade-state.json` `wentBackFrom`.
+ */
+export function readMachineSkippedVersions(args: {
+  env?: NodeJS.ProcessEnv;
+  globalStatePath?: string;
+  logger?: Pick<Logger, "warn">;
+  onPolicyReadError?: (error: unknown) => void;
+} = {}): string[] {
+  const env = args.env ?? process.env;
+  const skipped = new Set<string>();
+  try {
+    for (const entry of readUpdatePolicy(env, args.logger).skippedVersions) {
+      if (entry.version) skipped.add(entry.version);
+    }
+  } catch (error) {
+    args.logger?.warn("autoUpdate.update_policy_read_failed", {
+      error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 300),
+    });
+    args.onPolicyReadError?.(error);
+  }
+  if (args.globalStatePath) {
+    try {
+      const wentBack = readGlobalStateForUpdate(args.globalStatePath).wentBackFrom?.version;
+      if (typeof wentBack === "string" && wentBack.trim()) skipped.add(wentBack.trim());
+    } catch {
+      // Best effort: update-policy.json is the primary store.
+    }
+  }
+  return [...skipped];
+}
+
 export function writeUpdatePolicy(
   policy: UpdatePolicyRecord,
   env: NodeJS.ProcessEnv = process.env,
