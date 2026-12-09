@@ -60,7 +60,7 @@ describe("droidPdfDocuments", () => {
       onSkip: (_entry, skip) => skipped.push(skip.reason),
     });
 
-    expect(routed.documents).toEqual([{ path: small, rootPath: root }]);
+    expect(routed.documents).toEqual([{ path: small, rootPath: root, pages: 3 }]);
     expect(budget.pages).toBe(98);
     expect(spent.pages).toBe(3);
     // The image stays in the history too, so its bytes count with the PDF's.
@@ -89,23 +89,28 @@ describe("materializeWorkerPdfDocuments", () => {
     const real = path.join(root, "spec.pdf");
     const renamed = path.join(root, "notes.pdf");
     const big = path.join(root, "big.pdf");
-    fs.writeFileSync(real, "%PDF-1.4\n1 0 obj\n<<>>\nendobj\n");
+    const changed = path.join(root, "changed.pdf");
+    writePdf(real, 1);
+    writePdf(changed, 5);
     fs.writeFileSync(renamed, "just text");
     fs.writeFileSync(big, Buffer.concat([Buffer.from("%PDF-1.4\n"), Buffer.alloc(10 * 1024 * 1024 + 1)]));
 
     const result = materializeWorkerPdfDocuments([
-      { path: real, rootPath: root },
-      { path: renamed, rootPath: root },
-      { path: big, rootPath: root },
+      { path: real, rootPath: root, pages: 1 },
+      { path: renamed, rootPath: root, pages: 1 },
+      { path: big, rootPath: root, pages: 1 },
+      // Checked at one page, then replaced by a longer file.
+      { path: changed, rootPath: root, pages: 1 },
     ]);
 
     expect(result.documents).toEqual([
       { data: fs.readFileSync(real).toString("base64"), mediaType: "application/pdf" },
     ]);
-    expect(result.omittedHints).toHaveLength(2);
+    expect(result.omittedHints).toHaveLength(3);
     expect(result.omittedHints[0]).toContain(`[File attached (application/pdf): ${renamed}] Not sent inline: its bytes are not a readable PDF file.`);
     expect(result.omittedHints[1]).toContain(`[File attached (application/pdf): ${big}]`);
     expect(result.omittedHints[1]).toContain("inline limit");
+    expect(result.omittedHints[2]).toContain(`[File attached (application/pdf): ${changed}] Not sent inline: it changed after it was checked.`);
     expect(result.failures).toEqual([]);
   });
 });

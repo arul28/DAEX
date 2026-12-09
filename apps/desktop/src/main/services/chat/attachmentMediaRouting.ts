@@ -176,7 +176,7 @@ export function droidPdfDocuments(args: {
       continue;
     }
     messageBudget.remainingBytes = afterThis.remainingBytes;
-    documents.push({ path: attachment._resolvedPath, rootPath: attachment._rootPath });
+    documents.push({ path: attachment._resolvedPath, rootPath: attachment._rootPath, pages: read.pages });
     mediaText.set(attachment, mediaAttachedText(agentPath, "application/pdf"));
   }
   return { documents, mediaText };

@@ -79,7 +79,7 @@ export function readRetainedPdf(args: {
   budget: ClaudeRetainedMedia;
   spent?: ClaudeRetainedMedia;
   maxFileBytes?: number;
-}): { ok: true; bytes: Buffer } | ({ ok: false } & RetainedPdfSkip) {
+}): { ok: true; bytes: Buffer; pages: number } | ({ ok: false } & RetainedPdfSkip) {
   const { budget } = args;
   const remainingPages = CLAUDE_RETAINED_PDF_MAX_PAGES - budget.pages;
   const maxBytes = Math.min(remainingInlinePdfFileBytes(budget), args.maxFileBytes ?? Infinity);
@@ -107,7 +107,7 @@ export function readRetainedPdf(args: {
     total.pages += pages;
     total.bytes += retainedBytes;
   }
-  return { ok: true, bytes };
+  return { ok: true, bytes, pages };
 }
 
 export function isPdfBytes(bytes: Buffer): boolean {

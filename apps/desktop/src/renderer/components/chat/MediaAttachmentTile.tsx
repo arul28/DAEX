@@ -31,6 +31,7 @@ const MEDIA_KIND_ICON = { audio: Waveform, video: FilmStrip, pdf: FilePdf } as c
 export function MediaAttachmentTile({
   attachment,
   media,
+  knownSizeBytes,
   toneClassName,
   machinePin,
   onRemove,
@@ -40,6 +41,8 @@ export function MediaAttachmentTile({
 }: {
   attachment: AgentChatFileRef;
   media: AttachmentMedia;
+  /** The size the tray already knows, for when no thumbnail can supply one. */
+  knownSizeBytes?: number;
   toneClassName: string;
   machinePin: OpenProjectBinding | null;
   onRemove: (path: string) => void;
@@ -67,7 +70,8 @@ export function MediaAttachmentTile({
   if (thumbnail.state === "pdf") corner = `${thumbnail.pages} pp`;
   else if (thumbnail.state === "audio" && thumbnail.durationSec != null) corner = formatMediaDuration(thumbnail.durationSec);
   else if (thumbnail.state === "video" && durationSec != null) corner = formatMediaDuration(durationSec);
-  const sizeLabel = "sizeBytes" in thumbnail && thumbnail.sizeBytes != null ? formatAttachmentSize(thumbnail.sizeBytes) : null;
+  const sizeBytes = ("sizeBytes" in thumbnail ? thumbnail.sizeBytes : null) ?? knownSizeBytes ?? null;
+  const sizeLabel = sizeBytes != null && Number.isFinite(sizeBytes) ? formatAttachmentSize(sizeBytes) : null;
   const kindLabel = MEDIA_KIND_LABEL[kind];
   const spoken = [kindLabel.charAt(0).toUpperCase() + kindLabel.slice(1), name, corner, sizeLabel].filter(Boolean).join(", ");
 

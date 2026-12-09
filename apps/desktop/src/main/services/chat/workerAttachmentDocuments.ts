@@ -2,6 +2,8 @@ import { MAX_PROVIDER_INLINE_FILE_BYTES } from "../../../shared/chatAttachmentLi
 import { FileTooLargeError, readFileWithinRootSecure } from "../shared/utils";
 import { attachmentUnavailableText, decideMediaInline, newInlineMediaBudget } from "./attachmentInlineGuard";
 import type { DroidSdkPdfDocument } from "./droidSdkProtocol";
+import { countPdfPages, isPdfBytes } from "./claudeInlineDocument";
+import { mediaAttachmentPathHint } from "../../../shared/attachmentMedia";
 
 const PDF = { type: "application/pdf", kind: "pdf" } as const;
 
@@ -36,6 +38,12 @@ export function materializeWorkerPdfDocuments(
         omittedHints.push(attachmentUnavailableText(document.path));
         failures.push({ path: document.path, error: error instanceof Error ? error.message : String(error) });
       }
+      continue;
+    }
+    // The file was counted when the main process checked it; one that changed
+    // since could carry pages the chat's budget never saw.
+    if (isPdfBytes(bytes) && countPdfPages(bytes) !== document.pages) {
+      omittedHints.push(mediaAttachmentPathHint(document.path, PDF.type, "it changed after it was checked"));
       continue;
     }
     const decision = decideMediaInline({ agentPath: document.path, media: PDF, byteLength: bytes.byteLength, bytes, budget });

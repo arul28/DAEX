@@ -301,8 +301,12 @@ export type DroidSdkWorkerInit = {
   systemPromptAppend?: string | null;
 };
 
-/** A PDF the Droid worker reads by path and sends as a native `files` document. */
-export type DroidSdkPdfDocument = { path: string; rootPath: string };
+/**
+ * A PDF the Droid worker reads by path and sends as a native `files` document.
+ * `pages` is what the main process counted against the chat's budget; the
+ * worker sends the file only when it still has that many.
+ */
+export type DroidSdkPdfDocument = { path: string; rootPath: string; pages: number };
 
 /**
  * Worker-IPC image reference. Prefer `path` — never put multi-megabyte

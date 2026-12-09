@@ -920,6 +920,7 @@ export const ChatAttachmentTray = forwardRef<HTMLDivElement, ChatAttachmentTrayP
               key={itemKey}
               attachment={attachment}
               media={media}
+              knownSizeBytes={attachmentSizes[attachment.path]}
               toneClassName={chipTone}
               machinePin={ownerPin}
               onRemove={onRemove}
