@@ -6,6 +6,7 @@ import {
   formatCloudDate,
   idleCleanupWhen,
   type CloudAccountState,
+  type CloudComputerStatus,
   type CloudIdleCleanupEntry,
 } from "../../../../shared/adeCloud";
 import type { CloudLaneMachine } from "../../../../shared/cloudLaneLaunch";
@@ -40,7 +41,6 @@ import {
   runCostText,
   runwayText,
   uptimeLine,
-  type CloudComputerLiveStatus,
   type TelemetryGauge,
 } from "./cloudMachineCardModel";
 import {
@@ -76,7 +76,7 @@ export type CloudMachineFacts = {
   macPhase: CloudMacPhase | null;
   laneName: string;
   box: CloudLaneMachine | null;
-  status: CloudComputerLiveStatus | null;
+  status: CloudComputerStatus | null;
   account: CloudAccountState | null;
   updating?: boolean;
   unavailable?: boolean;
@@ -191,7 +191,7 @@ function useCardClock(active: boolean, ms: number): number {
 }
 
 /** "~9.6 credits": this run, ticking gently (5s) while the card is open and the machine is on. */
-function TickingRunCost({ status, awakeSince, rateMilliPerHour, words }: { status: CloudComputerLiveStatus | null; awakeSince: number | null; rateMilliPerHour: number | null; words: CloudUnitWords }) {
+function TickingRunCost({ status, awakeSince, rateMilliPerHour, words }: { status: CloudComputerStatus | null; awakeSince: number | null; rateMilliPerHour: number | null; words: CloudUnitWords }) {
   const now = useCardClock(true, 5_000);
   const cost = cloudRunCostMilli({ status, awakeSince, rateMilliPerHour, now });
   if (!cost) return <>—</>;

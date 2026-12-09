@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { CloudComputerLiveStatus } from "./machineCard/cloudMachineCardModel";
+import type { CloudComputerStatus } from "../../../shared/adeCloud";
 
 /**
  * A lane computer's live status (`window.ade.cloud.computerStatus`), read
@@ -12,7 +12,7 @@ import type { CloudComputerLiveStatus } from "./machineCard/cloudMachineCardMode
  */
 
 const KEEP_MS = 20_000;
-const kept = new Map<string, { at: number; status: CloudComputerLiveStatus | null }>();
+const kept = new Map<string, { at: number; status: CloudComputerStatus | null }>();
 
 /** Drops the kept read after this window changed the computer (a sleep, a wake), so the next open reads again. */
 export function forgetCloudComputerStatus(instanceId: string): void {
@@ -20,7 +20,7 @@ export function forgetCloudComputerStatus(instanceId: string): void {
 }
 
 export type CloudComputerStatusRead = {
-  status: CloudComputerLiveStatus | null;
+  status: CloudComputerStatus | null;
   loading: boolean;
   /** A `refresh` is on its way (the last answer stays shown). */
   refreshing: boolean;
@@ -31,7 +31,7 @@ export type CloudComputerStatusRead = {
   refresh: () => void;
 };
 
-type StatusState = { id: string; status: CloudComputerLiveStatus | null; loading: boolean; refreshing: boolean; failed: boolean };
+type StatusState = { id: string; status: CloudComputerStatus | null; loading: boolean; refreshing: boolean; failed: boolean };
 
 export function useCloudComputerStatus(instanceId: string | null): CloudComputerStatusRead {
   const id = instanceId ?? "";
@@ -77,7 +77,7 @@ export function useCloudComputerStatus(instanceId: string | null): CloudComputer
     });
     void read(instanceId).then(
       (status) => {
-        const next = (status ?? null) as CloudComputerLiveStatus | null;
+        const next = status ?? null;
         kept.set(instanceId, { at: Date.now(), status: next });
         if (live) setState({ id: instanceId, status: next, loading: false, refreshing: false, failed: false });
       },

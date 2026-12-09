@@ -1,4 +1,4 @@
-import type { CloudAccountState, CloudComputerStatus, CloudDiskUsage, CloudDiskUsageKind } from "../../../../shared/adeCloud";
+import type { CloudAccountState, CloudComputerStatus, CloudDiskUsage, CloudDiskUsageKind, CloudComputerVerdicts } from "../../../../shared/adeCloud";
 import { cloudHoursLeftMilli, formatCloudDate } from "../../../../shared/adeCloud";
 import type { CloudLaneMachine } from "../../../../shared/cloudLaneLaunch";
 import { cloudRateNumber } from "../../../../shared/cloudAdPriceWords";
@@ -16,20 +16,9 @@ import { formatUptime, type CloudLanePower } from "../cloudLaneStatus";
  * reader here treats them as optional.
  */
 
-/** One point of a live metric's last hour (oldest first). */
-export type CloudMetricSample = { at: number; value: number };
-type Pressure = NonNullable<CloudComputerStatus["memory"]>;
+type Pressure = NonNullable<CloudComputerVerdicts["overall"]>;
 /** One of the Cloud iPhone's abilities beyond the basics. */
 export type CloudPhoneAbility = NonNullable<CloudPhoneStatusView["abilities"]>[number];
-
-/** The live telemetry a newer server adds to `CloudComputerStatus` (all optional: an older server leaves them out). */
-export type CloudComputerLiveFields = {
-  verdicts?: { cpu: Pressure | null; memory: Pressure | null; disk: Pressure | null; overall: Pressure | null } | null;
-  cpu?: { percent: number; cores: number | null; at: number; history?: CloudMetricSample[] } | null;
-  memoryUsage?: { usedBytes: number; limitBytes: number | null; at: number; history?: CloudMetricSample[] } | null;
-  runCost?: { accruedMilli: number; rateMilliPerHour: number; computedAt: number; estimated: boolean } | null;
-};
-export type CloudComputerLiveStatus = CloudComputerStatus & CloudComputerLiveFields;
 
 export type CardTone = "ok" | "warn" | "crit" | null;
 
@@ -78,7 +67,7 @@ export type TelemetryGauge = {
  * slow-wake mark (`CLOUD_MAC_DRIVE_FAST_WAKE_GB`).
  */
 export function cloudTelemetryGauges(input: {
-  status: CloudComputerLiveStatus | null;
+  status: CloudComputerStatus | null;
   box: CloudLaneMachine | null;
   mac: boolean;
   awake: boolean;
@@ -188,7 +177,7 @@ export function clearableGbOf(usage: CloudDiskUsage | null | undefined): number 
  * sends none: then an estimate from when it woke at the price now.
  */
 export function cloudRunCostMilli(input: {
-  status: CloudComputerLiveStatus | null;
+  status: CloudComputerStatus | null;
   awakeSince: number | null;
   rateMilliPerHour: number | null;
   now: number;
