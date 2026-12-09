@@ -24,6 +24,7 @@
  * only when its error changes.
  */
 
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import type {
@@ -107,9 +108,37 @@ function sumCpuTimes(cpus: readonly os.CpuInfo[]): CpuTotals {
   return { idle, total };
 }
 
-/** Read Linux `MemAvailable` from `/proc/meminfo` (zero spawn) when available, else `os.freemem()`. */
-function readAvailableMemoryBytes(totalBytes: number): number {
-  if (process.platform === "linux") {
+/**
+ * Read macOS available memory percentage from `kern.memorystatus_level`
+ * (matching `hostMemorySignals.ts`, including reclaimable page cache so a
+ * healthy Mac does not read 95% full). Returns 0..100 or null on failure.
+ */
+function readDarwinMemoryLevelPercent(): number | null {
+  const raw = execFileSync("/usr/sbin/sysctl", ["-n", "kern.memorystatus_level"], {
+    encoding: "utf8",
+    timeout: 500,
+    stdio: ["ignore", "pipe", "ignore"],
+  }).trim();
+  const level = Number(raw);
+  return Number.isFinite(level) && level >= 0 && level <= 100 ? level : null;
+}
+
+/**
+ * Available memory in bytes:
+ * - Linux: `/proc/meminfo` `MemAvailable` (zero spawn, includes reclaimable cache).
+ * - macOS: `kern.memorystatus_level` percent of `totalBytes` (matches `hostMemorySignals.ts`,
+ *   avoiding `os.freemem()`'s exclusion of inactive/purgeable cache), falling back to `os.freemem()`.
+ * - Windows / fallback: `os.freemem()` (zero spawn).
+ */
+function readAvailableMemoryBytes(
+  totalBytes: number,
+  deps: {
+    platform: NodeJS.Platform;
+    readDarwinLevel: () => number | null;
+    onFallbackError: (source: string, error: unknown) => void;
+  },
+): number {
+  if (deps.platform === "linux") {
     try {
       const meminfo = fs.readFileSync("/proc/meminfo", "utf8");
       const match = /^MemAvailable:\s+(\d+)\s+kB$/m.exec(meminfo);
@@ -117,20 +146,44 @@ function readAvailableMemoryBytes(totalBytes: number): number {
         const bytes = Number(match[1]) * 1024;
         if (Number.isFinite(bytes) && bytes >= 0) return Math.min(totalBytes, bytes);
       }
-    } catch {
-      // Fall through to os.freemem().
+    } catch (error) {
+      deps.onFallbackError("proc_meminfo", error);
+    }
+  } else if (deps.platform === "darwin") {
+    try {
+      const level = deps.readDarwinLevel();
+      if (level != null) return Math.min(totalBytes, Math.max(0, Math.round((level / 100) * totalBytes)));
+    } catch (error) {
+      deps.onFallbackError("darwin_memorystatus", error);
     }
   }
   return Math.min(totalBytes, Math.max(0, os.freemem()));
 }
 
 /**
- * Zero-spawn, cross-platform CPU and memory snapshot reader (`os.cpus()` delta
- * between checks + `os.totalmem()` / available memory). Safe to call on every
- * keep-awake tick (<0.1 ms, never spawns a child process).
+ * Lightweight, cross-platform CPU and memory snapshot reader (`os.cpus()` delta
+ * between checks + OS-accurate available memory). Safe on every 1-minute
+ * keep-awake tick; logs unexpected read errors once per distinct failure.
  */
-export function createSystemResourceReader(now: () => number = Date.now): () => CloudComputerResourcesReport | null {
+export function createSystemResourceReader(options: {
+  now?: () => number;
+  logger?: { warn(event: string, data?: unknown): void };
+  platform?: NodeJS.Platform;
+  readDarwinLevel?: () => number | null;
+} = {}): () => CloudComputerResourcesReport | null {
+  const now = options.now ?? Date.now;
+  const platform = options.platform ?? process.platform;
+  const readDarwinLevel = options.readDarwinLevel ?? readDarwinMemoryLevelPercent;
   let previous: CpuTotals | null = null;
+  let loggedError: string | null = null;
+  const warnOnce = (source: string, error: unknown): void => {
+    const message = error instanceof Error ? error.message : String(error);
+    const key = `${source}:${message}`;
+    if (key !== loggedError) {
+      loggedError = key;
+      options.logger?.warn("cloud.resource_read_failed", { source, error: message });
+    }
+  };
   return () => {
     try {
       const cpus = os.cpus();
@@ -148,7 +201,11 @@ export function createSystemResourceReader(now: () => number = Date.now): () => 
         cpuPercent = (load1m / cpus.length) * 100;
       }
       previous = current;
-      const availBytes = readAvailableMemoryBytes(totalBytes);
+      const availBytes = readAvailableMemoryBytes(totalBytes, {
+        platform,
+        readDarwinLevel,
+        onFallbackError: warnOnce,
+      });
       const usedBytes = Math.max(0, Math.min(totalBytes, Math.round(totalBytes - availBytes)));
       return {
         cpuPercent: Math.round(Math.max(0, Math.min(100, cpuPercent)) * 10) / 10,
@@ -156,7 +213,8 @@ export function createSystemResourceReader(now: () => number = Date.now): () => 
         memoryTotalBytes: totalBytes,
         at: now(),
       };
-    } catch {
+    } catch (error) {
+      warnOnce("system_resources", error);
       return null;
     }
   };
@@ -210,7 +268,7 @@ export function createCloudActivityReporter(deps: {
     const work = report.fullPriceWork ?? [];
     const refresh = work.length ? `|${Math.floor(report.reportedAt / WORK_REPORT_REFRESH_MS)}` : "";
     const res = deps.trackResourceChanges && resourceMark ? `|r:${resourceMark}` : "";
-    return `${awakeSince}|${report.busy}|${report.runningAgents}|${report.idleSince ?? ""}|${work.join(",")}${refresh}|${(report.openTerminals ?? 0) > 0 ? "t" : ""}|${driveMark ?? ""}${res}`;
+    return `${awakeSince}|${report.busy}|${report.runningAgents}|${report.idleSince ?? ""}|${work.join(",")}${refresh}|${report.openTerminals ?? 0}|${driveMark ?? ""}${res}`;
   };
 
   const flush = (report: CloudComputerActivityReport, key: string): void => {
@@ -265,17 +323,19 @@ export function createCloudActivityReporter(deps: {
         if (!drive) driveMark = null;
         else if (driveMark == null || Math.abs(drive.usedBytes - driveMark) >= drive.totalBytes * DRIVE_REPORT_STEP) driveMark = drive.usedBytes;
         const resources = deps.readResources?.() ?? null;
-        if (deps.trackResourceChanges && resources) {
-          const cpuBucket = Math.round(resources.cpuPercent / RESOURCE_CPU_STEP);
-          const memPct = resources.memoryTotalBytes > 0 ? (resources.memoryUsedBytes / resources.memoryTotalBytes) * 100 : 0;
-          const memBucket = Math.round(memPct / RESOURCE_MEM_STEP);
-          const nextMark = `${cpuBucket}:${memBucket}`;
-          if (resourceMark == null || (nextMark !== resourceMark && at - resourceMarkedAt >= RESOURCE_REPORT_MIN_MS)) {
-            resourceMark = nextMark;
-            resourceMarkedAt = at;
+        if (deps.trackResourceChanges) {
+          if (!resources) {
+            resourceMark = null;
+          } else {
+            const cpuBucket = Math.round(resources.cpuPercent / RESOURCE_CPU_STEP);
+            const memPct = resources.memoryTotalBytes > 0 ? (resources.memoryUsedBytes / resources.memoryTotalBytes) * 100 : 0;
+            const memBucket = Math.round(memPct / RESOURCE_MEM_STEP);
+            const nextMark = `${cpuBucket}:${memBucket}`;
+            if (resourceMark == null || (nextMark !== resourceMark && at - resourceMarkedAt >= RESOURCE_REPORT_MIN_MS)) {
+              resourceMark = nextMark;
+              resourceMarkedAt = at;
+            }
           }
-        } else if (!resources) {
-          resourceMark = null;
         }
         const report: CloudComputerActivityReport = {
           busy: idle.busy,

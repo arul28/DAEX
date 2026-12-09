@@ -1,10 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import type { CloudComputerActivityReport, CloudComputerResourcesReport } from "../../../../account-directory/src/cloud/contract";
-import { createCloudActivityReporter } from "./cloudActivityReporter";
+import { createCloudActivityReporter, createSystemResourceReader } from "./cloudActivityReporter";
 
 describe("createCloudActivityReporter resources telemetry", () => {
-  it("piggybacks resources on Linux without triggering extra requests when only CPU/RAM changes", async () => {
+  it("piggybacks resources on Linux without triggering extra requests when only CPU/RAM changes, and tracks numeric openTerminals", async () => {
     let clock = 1_700_000_000_000;
+    const awakeSince = clock - 60_000;
     let sample: CloudComputerResourcesReport = {
       cpuPercent: 12,
       memoryUsedBytes: 2 * 1024 ** 3,
@@ -20,20 +21,40 @@ describe("createCloudActivityReporter resources telemetry", () => {
       send: async (_id, report) => { sent.push(report); },
     });
 
-    reporter.noteIdle({ busy: true, idleSince: null, sleepsAt: null, awakeSince: clock - 60_000 });
-    await Promise.resolve();
+    const flush = async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    };
+
+    reporter.noteAgents({ chats: [], terminals: [{ kind: "shell", state: "running", lastOutputAt: clock, lastInputAt: clock, foreground: null, atPrompt: false }] });
+    reporter.noteIdle({ busy: true, idleSince: null, sleepsAt: null, awakeSince });
+    await flush();
     expect(sent).toHaveLength(1);
     expect(sent[0]?.resources).toEqual(sample);
+    expect(sent[0]?.openTerminals).toBe(1);
 
     // Big CPU/RAM jump 5 minutes later with no activity state change -> zero extra POST on Linux.
     clock += 5 * 60_000;
     sample = { cpuPercent: 85, memoryUsedBytes: 6 * 1024 ** 3, memoryTotalBytes: 8 * 1024 ** 3, at: clock };
-    reporter.noteIdle({ busy: true, idleSince: null, sleepsAt: null, awakeSince: clock - 6 * 60_000 });
-    await Promise.resolve();
+    reporter.noteIdle({ busy: true, idleSince: null, sleepsAt: null, awakeSince });
+    await flush();
     expect(sent).toHaveLength(1);
+
+    // Opening a 2nd terminal (1 -> 2) triggers a fresh report with the numeric count.
+    reporter.noteAgents({
+      chats: [],
+      terminals: [
+        { kind: "shell", state: "running", lastOutputAt: clock, lastInputAt: clock, foreground: null, atPrompt: false },
+        { kind: "shell", state: "running", lastOutputAt: clock, lastInputAt: clock, foreground: null, atPrompt: false },
+      ],
+    });
+    reporter.noteIdle({ busy: true, idleSince: null, sleepsAt: null, awakeSince });
+    await flush();
+    expect(sent).toHaveLength(2);
+    expect(sent[1]?.openTerminals).toBe(2);
   });
 
-  it("rate-limits quantized CPU/RAM updates on Cloud Mac", async () => {
+  it("rate-limits quantized CPU/RAM updates on Cloud Mac and uses darwin memorystatus level when available", async () => {
     let clock = 1_700_000_000_000;
     const awakeSince = clock - 60_000;
     let sample: CloudComputerResourcesReport = {
@@ -81,5 +102,15 @@ describe("createCloudActivityReporter resources telemetry", () => {
     reporter.noteIdle({ busy: true, idleSince: null, sleepsAt: null, awakeSince });
     await flushMicrotasks();
     expect(send).toHaveBeenCalledTimes(2);
+
+    // macOS reader computes used bytes from kern.memorystatus_level (60% available -> ~40% used).
+    const readMac = createSystemResourceReader({
+      now: () => clock,
+      platform: "darwin",
+      readDarwinLevel: () => 60,
+    });
+    const macSnap = readMac();
+    expect(macSnap).not.toBeNull();
+    expect(macSnap!.memoryUsedBytes).toBe(Math.round(macSnap!.memoryTotalBytes * 0.4));
   });
 });

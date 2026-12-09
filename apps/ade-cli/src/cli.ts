@@ -34120,7 +34120,7 @@ async function runServe(
     const macDrive = macSession ? path.join(os.homedir(), "drive") : null;
     cloudActivityReporter = createCloudActivityReporter({
       instanceId: cloudInstanceId,
-      readResources: createSystemResourceReader(),
+      readResources: createSystemResourceReader({ logger: headlessProjectLogger }),
       trackResourceChanges: isMac,
       ...(macDrive && macSession ? { readDrive: () => {
         const space = readDriveSpace(macDrive);

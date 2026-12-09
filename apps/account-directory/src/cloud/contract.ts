@@ -853,9 +853,9 @@ export type CloudComputerActivityReport = {
   drive?: CloudMacDriveReport & { session: string };
   /**
    * Lightweight CPU and memory snapshot reported by the computer's brain
-   * (zero-spawn `os` read piggybacked on the keep-awake check). Primary live
-   * source on DAEX Cloud Macs (which have no provider metrics API) and fallback
-   * on Linux. An older brain leaves it out.
+   * (piggybacked on the keep-awake check). Primary live source on DAEX Cloud
+   * Macs (which have no provider metrics API) and fallback on Linux. An older
+   * brain leaves it out.
    */
   resources?: CloudComputerResourcesReport;
 };

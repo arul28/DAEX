@@ -9653,8 +9653,8 @@ describe("ADE Cloud computer status (the provider's webhook and the brain's acti
       estimated: false,
     });
 
-    // Mid-run rate flip restarted `awake_since` 10 min ago while status_changed_at was 30 min ago -> estimated: true.
-    harness.exec("update cloud_computers set awake_since = ? where instance_id = ?", NOW - 10 * MIN, INSTANCE);
+    // Mid-run rate flip restarted `awake_since` 2 min after wake (even within TICK_LAG_MS) -> restores prior slice with estimated: true.
+    harness.exec("update cloud_computers set awake_since = ? where instance_id = ?", NOW - 28 * MIN, INSTANCE);
     expect((await status()).runCost).toEqual({
       accruedMilli: 16_000,
       rateMilliPerHour: 32_000,
@@ -9662,8 +9662,14 @@ describe("ADE Cloud computer status (the provider's webhook and the brain's acti
       estimated: true,
     });
 
-    // Active free-wake window bills 0.
-    harness.exec("update cloud_computers set free_wake_until = ? where instance_id = ?", NOW + 5 * MIN, INSTANCE);
+    // Active free-wake window from wake bills 0.
+    harness.exec(
+      "update cloud_computers set free_wake_started_at = ?, free_wake_until = ?, awake_since = ? where instance_id = ?",
+      NOW - 30 * MIN,
+      NOW + 5 * MIN,
+      NOW + 5 * MIN,
+      INSTANCE,
+    );
     expect((await status()).runCost).toEqual({
       accruedMilli: 0,
       rateMilliPerHour: 0,
@@ -9671,8 +9677,23 @@ describe("ADE Cloud computer status (the provider's webhook and the brain's acti
       estimated: false,
     });
 
+    // Free window opened AFTER 15 min of paid time (e.g. delete-owed) preserves earlier paid cost while rate now is 0.
+    harness.exec(
+      "update cloud_computers set free_wake_started_at = ?, free_wake_until = ?, awake_since = ? where instance_id = ?",
+      NOW - 15 * MIN,
+      NOW + 5 * MIN,
+      NOW + 5 * MIN,
+      INSTANCE,
+    );
+    expect((await status()).runCost).toEqual({
+      accruedMilli: 8_000,
+      rateMilliPerHour: 0,
+      computedAt: NOW,
+      estimated: true,
+    });
+
     // Asleep computer omits live cpu, memoryUsage, and runCost.
-    harness.exec("update cloud_computers set status = 'sleeping', awake_since = null, free_wake_until = null where instance_id = ?", INSTANCE);
+    harness.exec("update cloud_computers set status = 'sleeping', awake_since = null, free_wake_started_at = null, free_wake_until = null where instance_id = ?", INSTANCE);
     const resting = await status();
     expect(resting.cpu).toBeNull();
     expect(resting.memoryUsage).toBeNull();
@@ -9688,7 +9709,7 @@ describe("ADE Cloud computer status (the provider's webhook and the brain's acti
       sleepsAt: null,
       runningAgents: 1,
       openTerminals: 2,
-      reportedAt: NOW - MIN,
+      reportedAt: NOW - 2 * MIN,
       resources: { cpuPercent: 999, memoryUsedBytes: -1, memoryTotalBytes: 0, at: NOW },
     })).status).toBe(200);
     let body = await status();
@@ -9702,13 +9723,25 @@ describe("ADE Cloud computer status (the provider's webhook and the brain's acti
       sleepsAt: null,
       runningAgents: 1,
       openTerminals: 3,
-      reportedAt: NOW,
-      resources: { cpuPercent: 42.34, memoryUsedBytes: 4 * 1024 ** 3, memoryTotalBytes: 8 * 1024 ** 3, at: NOW },
+      reportedAt: NOW - MIN,
+      resources: { cpuPercent: 42.34, memoryUsedBytes: 4 * 1024 ** 3, memoryTotalBytes: 8 * 1024 ** 3, at: NOW - MIN },
     })).status).toBe(200);
     body = await status();
     expect(body.activity).toMatchObject({ openTerminals: 3 });
-    expect(body.cpu).toEqual({ percent: 42.3, cores: 2, at: NOW });
-    expect(body.memoryUsage).toEqual({ usedBytes: 4 * 1024 ** 3, limitBytes: 8 * 1024 ** 3, at: NOW });
+    expect(body.cpu).toEqual({ percent: 42.3, cores: 2, at: NOW - MIN });
+    expect(body.memoryUsage).toEqual({ usedBytes: 4 * 1024 ** 3, limitBytes: 8 * 1024 ** 3, at: NOW - MIN });
+
+    // Newer report omitting openTerminals/resources clears prior values instead of bleeding stale data via coalesce.
+    expect((await report({
+      busy: true,
+      idleSince: null,
+      sleepsAt: null,
+      runningAgents: 1,
+      reportedAt: NOW,
+    })).status).toBe(200);
+    body = await status();
+    expect((body.activity as { openTerminals?: number }).openTerminals).toBeUndefined();
+    expect(body.cpu).toBeNull();
   });
 });
 
