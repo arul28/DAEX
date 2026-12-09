@@ -1188,6 +1188,7 @@ export function closedComputerStatements(
     // Its status menu's facts (`computerStatus.ts`): the provider's status changes and its brain's last report.
     env.DB.prepare("delete from cloud_instance_events where instance_id = ?").bind(computer.instance_id),
     env.DB.prepare("delete from cloud_computer_activity where instance_id = ?").bind(computer.instance_id),
+    env.DB.prepare("delete from cloud_computer_update_meta where instance_id = ?").bind(computer.instance_id),
   ];
 }
 

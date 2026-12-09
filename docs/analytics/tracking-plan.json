@@ -981,6 +981,23 @@
       ]
     },
     {
+      "name": "ade_update_control",
+      "platforms": [
+        "server"
+      ],
+      "owner": "apps/account-directory/src/cloud/analytics.ts",
+      "source": "server",
+      "purpose": "A server-side update rollout, kill-switch, account-wide track switch, or DAEX Cloud safe-return / rollback lifecycle event (track_changed, ring_assigned, ring_removed, release_pinned, release_unpinned, ring_promoted, release_revoked, release_unrevoked, rollout_halted, rollout_resumed, cloud_returned_to_stable, cloud_return_held, cloud_boot_unhealthy, cloud_rollback_blocked, cloud_rolled_back, cloud_rollback_failed). Closed values only; never emails, notes, or free-form messages.",
+      "properties": [
+        "client",
+        "action",
+        "track",
+        "ring",
+        "platform",
+        "reason"
+      ]
+    },
+    {
       "name": "$identify",
       "platforms": [
         "desktop",
