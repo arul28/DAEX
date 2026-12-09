@@ -34,7 +34,12 @@ class ProjectWidgetErrorBoundary extends Component<{ item: ProjectWidgetProps["i
     return { error };
   }
   componentDidCatch(error: Error, info: ErrorInfo) {
-    captureError(error, { tags: { surface: "project-dashboard", widget: this.props.item.type }, extra: { componentStack: info.componentStack }, handled: true });
+    captureError(error, {
+      tags: { surface: "project-dashboard", widget: this.props.item.type },
+      fingerprint: ["project-dashboard", "widget-crashed", this.props.item.type],
+      extra: { componentStack: info.componentStack },
+      handled: true,
+    });
   }
   render() {
     if (!this.state.error) return this.props.children;

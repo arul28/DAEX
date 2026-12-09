@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { captureError } from "../../../shared/sentry/capture";
+import { captureProjectPageLayout, captureProjectWidgetAdded } from "./projectDashboardAnalytics";
 import { moveCell as moveHomeCell, nudgeCell as nudgeHomeCell, type HomeLayoutItem } from "../home/homeLayout";
 
 /**
@@ -212,7 +213,12 @@ export function readProjectDashboardConfig(scopeKey: string): ProjectDashboardCo
     return normalizeProjectDashboardConfig(JSON.parse(raw));
   } catch (error) {
     // A saved page that no longer parses: start from the default page.
-    captureError(error, { tags: { surface: "project-dashboard", read: "stored-layout" }, handled: true, level: "warning" });
+    captureError(error, {
+      tags: { surface: "project-dashboard", read: "stored-layout" },
+      fingerprint: ["project-dashboard", "stored-layout-unreadable"],
+      handled: true,
+      level: "warning",
+    });
     return defaultProjectDashboardConfig();
   }
 }
@@ -357,6 +363,7 @@ export const useProjectDashboardStore = create<ProjectDashboardStore>((set, get)
     setDraftContext: (draftContext) => set({ draftContext }),
 
     setLayout: (layout) => {
+      captureProjectPageLayout(layout);
       if (layout === "focus") {
         patch({ style: "focus" });
         return;
@@ -371,6 +378,7 @@ export const useProjectDashboardStore = create<ProjectDashboardStore>((set, get)
     addWidget: (type, size) => {
       const current = get().config;
       const id = nextWidgetId(type);
+      captureProjectWidgetAdded(type);
       patch({ style: "widgets", items: [...current.items, { id, type, size }] });
       return id;
     },

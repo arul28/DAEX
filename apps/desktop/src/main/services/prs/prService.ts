@@ -8018,7 +8018,11 @@ export function createPrService({
       return value;
     } catch (error) {
       logger.warn("prs.branch_runs_failed", { branch, error: error instanceof Error ? error.message : String(error) });
-      return { branch, runs: cached?.value.runs ?? [], unavailableReason: "GitHub did not return the runs. Check the GitHub sign-in." };
+      // Kept the same minute as an answer, so a repository this sign-in cannot
+      // read is not asked (and logged) again on every read of the card.
+      const value: BranchRunsResult = { branch, runs: cached?.value.runs ?? [], unavailableReason: "GitHub did not return the runs. Check the GitHub sign-in." };
+      branchRunsCache.set(key, { at: Date.now(), value });
+      return value;
     }
   };
 

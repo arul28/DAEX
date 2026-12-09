@@ -557,6 +557,12 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // Never a URL, a tab, a song, a layout, an account, or a widget's settings.
   "tab_opened",
   "widget_added",
+  // The Work tab's new-chat page (feature "work"): which layout a project's
+  // page uses (Focus, prompt on top, prompt at the bottom) and which widget
+  // was added to it. Never a project, machine, lane, layout detail, or a
+  // widget's settings; once a day per value.
+  "project_page_layout",
+  "project_widget_added",
   // The composer's model hint: what the user did with a chip, by the kind of
   // suggestion. Never the prompt, the models, or the efforts. `hint_newer_version`
   // is the "A newer version is out" strip (ADE-300): Switch or ×.
@@ -967,6 +973,14 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     "widget_projects", "widget_running", "widget_activity", "widget_limits", "widget_prs", "widget_clock",
     "widget_pomodoro", "widget_clipboard", "widget_machine", "widget_heatmap", "widget_shipped", "widget_feed",
     "widget_now_playing", "widget_tips",
+    // The new-chat page's layout and its widget types (actions
+    // "project_page_layout", "project_widget_added"), prefixed so they cannot
+    // be confused with the home widgets. Closed to `PROJECT_WIDGET_TYPES` in
+    // `renderer/components/projectDashboard/projectDashboardLayout.ts`.
+    "layout_focus", "layout_top", "layout_bottom",
+    "pw_working_now", "pw_lanes", "pw_issues", "pw_needs_review", "pw_pull_requests", "pw_ci_health", "pw_scouts",
+    "pw_running_here", "pw_machine_health", "pw_latest_proof", "pw_feed", "pw_activity_usage", "pw_shipped_week",
+    "pw_contributions",
     // Where find was opened: ⌘F in a chat, the ⌘K "Find … in this chat" row, a
     // chat opened from a ⌘K message hit with the words handed off, or ⌘F in a
     // diff. Prefixed like the other renderer surfaces so none can be confused

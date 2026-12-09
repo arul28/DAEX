@@ -305,6 +305,21 @@ function isExpectedReadFailure(error: unknown): boolean {
   return isOlderMachineReadError(error) || isRemoteMachineAwayError(error) || isRelayHostOfflineError(error);
 }
 
+/** Reads already reported this session: a read retries on focus, so only its first failure becomes an event. */
+const reportedReads = new Set<string>();
+
+/** Reports a widget read's failure once per read per session, grouped under one issue per read. */
+function reportReadFailure(read: string, error: unknown): void {
+  if (isExpectedReadFailure(error) || reportedReads.has(read)) return;
+  reportedReads.add(read);
+  captureError(error, {
+    tags: { surface: "project-dashboard", read },
+    fingerprint: ["project-dashboard", "read-failed", read],
+    handled: true,
+    level: "warning",
+  });
+}
+
 export type PinnedRead<T> = {
   /** Null while the first read runs, after a project switch, and after the account's copies are dropped. */
   data: T | null;
@@ -358,9 +373,7 @@ export function usePinnedActiveRead<T>(
       })
       .catch((error: unknown) => {
         if (requestRef.current !== request) return;
-        if (!isExpectedReadFailure(error)) {
-          captureError(error, { tags: { surface: "project-dashboard", read: label }, handled: true, level: "warning" });
-        }
+        reportReadFailure(label, error);
         setState((current) => ({ key, data: current.key === key ? current.data : null, failed: true }));
       });
   }, [key, copyKey, label, minIntervalMs]);
@@ -544,9 +557,7 @@ function useProjectUsageStats(enabled: boolean, live: boolean, projectRoot: stri
         })
         .catch((error: unknown) => {
           if (requestRef.current !== request) return;
-          if (!isExpectedReadFailure(error)) {
-            captureError(error, { tags: { surface: "project-dashboard", read: "usage" }, handled: true, level: "warning" });
-          }
+          reportReadFailure("usage", error);
           setState((current) => ({ stats: current.stats, failed: true }));
         });
     };
