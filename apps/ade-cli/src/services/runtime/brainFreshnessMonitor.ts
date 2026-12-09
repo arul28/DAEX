@@ -92,17 +92,37 @@ export function createBrainFreshnessMonitor(
   let probeInFlight: Promise<void> | null = null;
   let restartRequested = false;
 
+  const startTimer = (): void => {
+    if (!started || stopped || timer) return;
+    timer = setIntervalFn(() => {
+      void runProbe();
+    }, intervalMs);
+    timer.unref?.();
+  };
+
   const waitForIdleAndRestart = async (
     runningHash: string,
     diskHash: string,
+    previousStat: BrainFileStat,
   ): Promise<void> => {
     const waitStartedAt = now();
     let nextWarnAt = waitStartedAt + maxIdleWaitMs;
+    let idleReadFailed = false;
     const checkIdleSafely = async (): Promise<boolean> => {
       try {
-        return await options.isIdle();
-      } catch {
+        const result = await options.isIdle();
+        idleReadFailed = false;
+        return result;
+      } catch (error) {
         // Unknown is busy: never restart over active work on a transient read error.
+        if (!idleReadFailed) {
+          idleReadFailed = true;
+          options.logger.warn("brain.freshness_idle_check_failed", {
+            runningHash,
+            diskHash,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
         return false;
       }
     };
@@ -122,18 +142,24 @@ export function createBrainFreshnessMonitor(
       idle = await checkIdleSafely();
     }
     if (stopped) return;
-    // Re-check the file hash once idle: if a rollback restored the running build
-    // while work was active, skip the now-unnecessary restart.
+    // Re-check the file hash once idle: if the file is unreadable/mid-swap
+    // (null on ENOENT/EBUSY/EPERM, e.g. Windows NSIS) or a rollback restored
+    // the running build while work was active, never restart onto it.
     const latestDiskHash = await computeHash(options.filePath);
     if (stopped) return;
-    if (latestDiskHash && latestDiskHash === runningHash) {
+    if (!latestDiskHash) {
+      options.logger.warn("brain.freshness_rehash_unreadable", {
+        runningHash,
+        diskHash,
+      });
+      lastStat = previousStat;
       restartRequested = false;
-      if (started && !stopped && !timer) {
-        timer = setIntervalFn(() => {
-          void probe();
-        }, intervalMs);
-        timer.unref?.();
-      }
+      startTimer();
+      return;
+    }
+    if (latestDiskHash === runningHash) {
+      restartRequested = false;
+      startTimer();
       return;
     }
     await options.restart();
@@ -188,31 +214,32 @@ export function createBrainFreshnessMonitor(
       diskHash,
     });
     try {
-      await waitForIdleAndRestart(runningHash, diskHash);
+      await waitForIdleAndRestart(runningHash, diskHash, previousStat);
     } catch {
       // The service handover can fail transiently. Keep the old stat baseline
       // so the unchanged replacement file is re-hashed on the next scheduled
       // probe instead of disabling freshness checks for this brain forever.
       lastStat = previousStat;
       restartRequested = false;
-      if (started && !stopped && !timer) {
-        timer = setIntervalFn(() => {
-          void probe();
-        }, intervalMs);
-        timer.unref?.();
-      }
+      startTimer();
     }
+  };
+
+  const runProbe = (): Promise<void> => {
+    if (probeInFlight) return probeInFlight;
+    const current = probe().finally(() => {
+      if (probeInFlight === current) probeInFlight = null;
+    });
+    probeInFlight = current;
+    return current;
   };
 
   return {
     start(): void {
       if (stopped || timer || env.ADE_DISABLE_BRAIN_FRESHNESS === "1") return;
       started = true;
-      void this.probeNow();
-      timer = setIntervalFn(() => {
-        void this.probeNow();
-      }, intervalMs);
-      timer.unref?.();
+      void runProbe();
+      startTimer();
     },
 
     stop(): void {
@@ -221,13 +248,6 @@ export function createBrainFreshnessMonitor(
       timer = null;
     },
 
-    probeNow(): Promise<void> {
-      if (probeInFlight) return probeInFlight;
-      const current = probe().finally(() => {
-        if (probeInFlight === current) probeInFlight = null;
-      });
-      probeInFlight = current;
-      return current;
-    },
+    probeNow: runProbe,
   };
 }

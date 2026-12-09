@@ -2757,7 +2757,7 @@ describe("createAutoUpdateService", () => {
 
     expect(updater.quitAndInstall).toHaveBeenCalledWith(true, true);
     // Idle means nothing ran at the check; anything that started after it is continued.
-    expect(beforeQuitAndInstall).toHaveBeenCalledWith(true, { closeAfterInstall: false });
+    expect(beforeQuitAndInstall).toHaveBeenCalledWith(true, { closeAfterInstall: false, automaticInstall: true });
     expect(productAnalyticsService.captureInternal).toHaveBeenCalledWith({
       event: "ade_update_auto_applied",
       surface: "desktop",

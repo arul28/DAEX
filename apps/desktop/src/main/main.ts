@@ -549,11 +549,7 @@ import {
   startCrossChannelSyncHostConflictCheck,
 } from "./services/sync/packagedSyncHostLaunchGate";
 import { createAutoUpdateService, shouldShowInstalledNotice, WINDOWS_PREPARE_WATCHDOG_MS } from "./services/updates/autoUpdateService";
-import {
-  createRecentInteractionBlocker,
-  createUpcomingScheduleBlocker,
-  type PowerSuspendResumeSource,
-} from "./services/updates/trueIdleGate";
+import type { PowerSuspendResumeSource } from "./services/updates/trueIdleGate";
 import { createUserActivityProbe } from "./services/attention/userActivityProbe";
 import { createLatestByTrackReader } from "../shared/latestByTrack";
 import { fetchAdeLatestRelease } from "./services/github/adeReleaseFeed";
@@ -571,7 +567,11 @@ import { createKeepAwakeService } from "./services/power/keepAwakeService";
 import { getPowerStateService } from "./services/power/powerStateService";
 import { createMachinePowerBrainBridge } from "./services/power/machinePowerBrainBridge";
 import { runUpdateTransaction, scrubbedTransactionSteps } from "./services/updates/updateTransaction";
-import { createInstallOnQuitController, type InstallOnQuitDecision } from "./services/updates/installOnQuit";
+import {
+  createInstallOnQuitController,
+  InstallOnQuitDeferredError,
+  type InstallOnQuitDecision,
+} from "./services/updates/installOnQuit";
 import { recordInstalledDesktopApp } from "./services/native/nativeHelperPaths";
 import { isSecureStorageAvailable, isSecureStorageCheckPending, onSecureStorageAnswered, startSecureStorageCheck } from "./services/shared/secureStorage";
 import { resolveSafeStorageKeyName } from "./safeStorageKeyName";
@@ -2952,13 +2952,15 @@ app.whenReady().then(async () => {
   const forgetRendererActivityState = (webContentsId: number): void => {
     dirtyBufferCountByWebContents.delete(webContentsId);
     voiceDictationActiveByWebContents.delete(webContentsId);
-    watchedActivityWebContents.delete(webContentsId);
   };
   const watchRendererActivitySender = (sender: WebContents): void => {
     const wcId = sender.id;
     if (watchedActivityWebContents.has(wcId) || sender.isDestroyed()) return;
     watchedActivityWebContents.add(wcId);
-    sender.once("destroyed", () => forgetRendererActivityState(wcId));
+    sender.once("destroyed", () => {
+      watchedActivityWebContents.delete(wcId);
+      forgetRendererActivityState(wcId);
+    });
   };
   const getTotalDirtyBufferCount = (): number => {
     let total = 0;
@@ -4235,12 +4237,13 @@ app.whenReady().then(async () => {
   };
   const prepareAutoUpdateInstall = async (
     resumeRequested: boolean,
-    { closeAfterInstall }: { closeAfterInstall: boolean },
+    { closeAfterInstall, automaticInstall }: { closeAfterInstall: boolean; automaticInstall?: boolean },
   ): Promise<UpdateInterruptedChat[]> => {
     updateLogger.info("autoUpdate.prepare_quit_and_install_start", {
       serviceManaged: shouldRepairRuntimeServiceOnFallback,
       resumeRequested,
       closeAfterInstall,
+      automaticInstall: automaticInstall === true,
     });
     // Flush debounced composer drafts before native updater teardown destroys windows.
     await saveWindowDraftsBeforeQuit(
@@ -4249,8 +4252,11 @@ app.whenReady().then(async () => {
     );
     try {
       session.defaultSession.flushStorageData();
-    } catch {
-      // Best-effort flush before native update handoff.
+    } catch (error) {
+      updateLogger.warn("autoUpdate.storage_flush_failed", {
+        phase: "prepare_quit_and_install",
+        error: error instanceof Error ? error.message : String(error),
+      });
     }
     // Windows are still open here. The quit that follows closes them, and each
     // closed handler would otherwise save an empty tab list over this snapshot.
@@ -4276,6 +4282,17 @@ app.whenReady().then(async () => {
     if (closeAfterInstall) {
       const version = autoUpdateService.getSnapshot().version;
       if (version) await installOnQuit.confirmBeforeServiceStop(version);
+    }
+    if (automaticInstall && (getTotalDirtyBufferCount() > 0 || hasActiveVoiceDictation())) {
+      updateLogger.info("autoUpdate.prepare_auto_apply_deferred_for_unsaved_work", {
+        unsavedEditors: getTotalDirtyBufferCount(),
+        voiceDictationActive: hasActiveVoiceDictation(),
+      });
+      throw new InstallOnQuitDeferredError({
+        action: "defer",
+        version: autoUpdateService.getSnapshot().version ?? "",
+        reason: "unsaved_editors",
+      });
     }
     if (!shouldRepairRuntimeServiceOnFallback) {
       updateLogger.info("autoUpdate.prepare_quit_and_install_done", {
@@ -4356,18 +4373,15 @@ app.whenReady().then(async () => {
       };
     },
   };
-  const updaterUserActivityProbe = createUserActivityProbe({ powerMonitor });
-  let cachedAutoUpdateActivity: { fetchedAtMs: number; summary: Awaited<ReturnType<typeof localRuntimePool.activitySummary>> } | null = null;
-  const readActivitySummaryForAutoUpdate = async () => {
-    const now = Date.now();
-    if (cachedAutoUpdateActivity && now - cachedAutoUpdateActivity.fetchedAtMs < 1_000) {
-      return cachedAutoUpdateActivity.summary;
-    }
-    cachedAutoUpdateActivity = null;
-    const summary = await localRuntimePool.activitySummary();
-    cachedAutoUpdateActivity = { fetchedAtMs: Date.now(), summary };
-    return summary;
-  };
+  const updaterUserActivityProbe = createUserActivityProbe({
+    powerMonitor,
+    onError: (what, error) => {
+      updateLogger.warn("autoUpdate.user_activity_probe_failed", {
+        what,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    },
+  });
   const hasActiveAppControlRecording = (): boolean => {
     for (const ctx of projectContexts.values()) {
       if (ctx.appControlService?.hasActiveRecording?.()) return true;
@@ -4450,15 +4464,8 @@ app.whenReady().then(async () => {
     // The remedy for a wedged updater session. Same quit warnings as any quit,
     // so running agents are never ended without the user seeing them.
     relaunchApp: () => requestQuitAfterWarnings(null, "relaunch"),
-    getRuntimeActivitySummary: () => readActivitySummaryForAutoUpdate(),
+    getRuntimeActivitySummary: () => localRuntimePool.activitySummary(),
     osUserActiveProvider: () => updaterUserActivityProbe.read(),
-    osIdleSecondsProvider: () => {
-      try {
-        return powerMonitor.getSystemIdleTime();
-      } catch {
-        return null;
-      }
-    },
     suspendResumeSource: updaterPowerSuspendResumeSource,
     criticalAutoApplyBlockers: [
       {
@@ -4484,24 +4491,17 @@ app.whenReady().then(async () => {
           return active ? { blocked: true, reason: "recording_active" } : { blocked: false };
         },
       },
-      createRecentInteractionBlocker({
-        id: "recent_remote_interaction",
-        windowMs: 3 * 60_000,
-        getLastInteractionAtMs: async () => (await readActivitySummaryForAutoUpdate()).lastRemoteInteractionAtMs ?? null,
-      }),
-      createUpcomingScheduleBlocker({
-        id: "imminent_scheduled_work",
-        leadWindowMs: 3 * 60_000,
-        getNextScheduledAtMs: async () => (await readActivitySummaryForAutoUpdate()).nextScheduledWakeAtMs ?? null,
-      }),
     ],
     productAnalyticsService,
     releaseRepository: packagedReleaseRepository,
     forceQuit: () => {
       try {
         session.defaultSession.flushStorageData();
-      } catch {
-        // Best-effort flush before force exit.
+      } catch (error) {
+        updateLogger.warn("autoUpdate.storage_flush_failed", {
+          phase: "force_quit",
+          error: error instanceof Error ? error.message : String(error),
+        });
       }
       for (const win of BrowserWindow.getAllWindows()) {
         try {
@@ -10875,7 +10875,11 @@ app.whenReady().then(async () => {
   ): Promise<boolean> => {
     if (shutdownRequested || quitWarningAcknowledged) return true;
     const updateOnQuit = plannedInstall
-      ? { version: plannedInstall.version, installs: plannedInstall.action === "install" }
+      ? {
+          version: plannedInstall.version,
+          installs: plannedInstall.action === "install",
+          deferReason: plannedInstall.action === "defer" ? plannedInstall.reason : undefined,
+        }
       : null;
     if (!(await quitPrompt.confirm(ownerWindow, relaunch, { updateOnQuit }))) return false;
     quitWarningAcknowledged = true;

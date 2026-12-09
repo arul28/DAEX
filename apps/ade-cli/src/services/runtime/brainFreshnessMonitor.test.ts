@@ -89,4 +89,46 @@ describe("createBrainFreshnessMonitor", () => {
     expect(restart).not.toHaveBeenCalled();
     monitor.stop();
   });
+
+  it("aborts restart if the binary becomes unreadable before idle completes", async () => {
+    let nowMs = 0;
+    let fileVersion = 1;
+    let unreadable = false;
+    let polls = 0;
+    const warn = vi.fn();
+    const restart = vi.fn(async () => {});
+
+    const monitor = createBrainFreshnessMonitor({
+      filePath: "/fake/brain.cjs",
+      runningHash: "hash-v1",
+      isIdle: async () => {
+        polls += 1;
+        if (polls === 1) return false;
+        unreadable = true;
+        return true;
+      },
+      restart,
+      logger: { warn },
+      stat: async () => ({ mtimeMs: fileVersion * 1_000, size: 100 + fileVersion }),
+      computeHash: async () => (unreadable ? null : `hash-v${fileVersion}`),
+      now: () => nowMs,
+      sleep: async (ms) => {
+        nowMs += ms;
+      },
+      settleMs: 10,
+      idlePollMs: 5_000,
+      maxIdleWaitMs: 30 * 60_000,
+    });
+
+    await monitor.probeNow();
+    fileVersion = 2;
+    await monitor.probeNow();
+
+    expect(restart).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith(
+      "brain.freshness_rehash_unreadable",
+      expect.objectContaining({ runningHash: "hash-v1", diskHash: "hash-v2" }),
+    );
+    monitor.stop();
+  });
 });

@@ -133,7 +133,10 @@ export function createUpdateImpactProbe(deps: UpdateImpactProbeDeps): UpdateImpa
       let unsavedEditors = 0;
       try {
         unsavedEditors = Math.max(0, Math.floor(deps.getUnsavedEditorCount?.() ?? 0));
-      } catch {
+      } catch (error) {
+        deps.logger.warn("autoUpdate.unsaved_editors_read_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
         unsavedEditors = 0;
       }
       if (impact.checked) {

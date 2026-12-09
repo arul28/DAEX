@@ -63,16 +63,27 @@ function appOwnedFix(
 function updateOnQuitSentence(request: QuitPromptRequest): string {
   const update = request.relaunch ? null : request.updateOnQuit;
   if (!update) return "";
-  return update.installs
-    ? ` ${BRAND.NAME} ${update.version} installs as ${BRAND.NAME} quits, and the background service restarts on it.`
-    : ` ${BRAND.NAME} ${update.version} is downloaded. It installs later, when no agent is running, so quitting doesn't stop them.`;
+  if (update.installs) {
+    return `${BRAND.NAME} ${update.version} installs as ${BRAND.NAME} quits, and the background service restarts on it.`;
+  }
+  if (update.deferReason === "unsaved_editors") {
+    return `${BRAND.NAME} ${update.version} is downloaded and will install later, after your files are saved.`;
+  }
+  if (update.deferReason === "work_unknown") {
+    return `${BRAND.NAME} ${update.version} is downloaded and will install later, once ${BRAND.NAME} can confirm nothing is running.`;
+  }
+  return `${BRAND.NAME} ${update.version} is downloaded. It installs later, when no agent is running, so quitting doesn't stop them.`;
 }
 
 function unsavedEditorsSentence(request: QuitPromptRequest): string {
   const unsaved = request.unsavedEditors ?? 0;
   if (unsaved <= 0) return "";
   const action = request.relaunch ? "Restarting" : "Quitting";
-  return ` You have ${pluralCount(unsaved, "unsaved file")}. ${action} will discard unsaved edits.`;
+  return `You have ${pluralCount(unsaved, "unsaved file")}. ${action} will discard unsaved edits.`;
+}
+
+function joinSentences(...parts: readonly string[]): string {
+  return parts.filter(Boolean).join(" ");
 }
 
 /**
@@ -100,7 +111,12 @@ export function quitPromptModel(request: QuitPromptRequest, options: { canRepair
     return {
       title: `${BRAND.NAME}'s background service isn't running`,
       // Unknown is treated as "something is running": the fix that keeps agents is the safe advice.
-      description: `${stops} ${appOwnedFix(owned.repair, count ?? 1, options.canRepair)}${unsavedEditorsSentence(request)}${updateOnQuitSentence(request)}`,
+      description: joinSentences(
+        stops,
+        appOwnedFix(owned.repair, count ?? 1, options.canRepair),
+        unsavedEditorsSentence(request),
+        updateOnQuitSentence(request),
+      ),
       tone: "warning",
       dontAskAgainLabel: null,
       actions: [
@@ -116,7 +132,7 @@ export function quitPromptModel(request: QuitPromptRequest, options: { canRepair
   if (unsaved > 0) {
     return {
       title: `${verb} ${BRAND.NAME} with unsaved changes?`,
-      description: `${unsavedEditorsSentence(request).trimStart()} ${description}${updateOnQuitSentence(request)}`,
+      description: joinSentences(unsavedEditorsSentence(request), description, updateOnQuitSentence(request)),
       tone: "warning",
       dontAskAgainLabel: null,
       actions: [
@@ -127,7 +143,7 @@ export function quitPromptModel(request: QuitPromptRequest, options: { canRepair
   }
   return {
     title: `${verb} ${BRAND.NAME}?`,
-    description: `${description}${updateOnQuitSentence(request)}`,
+    description: joinSentences(description, updateOnQuitSentence(request)),
     tone: "accent",
     dontAskAgainLabel: "Don't ask again",
     actions: [

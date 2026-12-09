@@ -36736,26 +36736,29 @@ async function runServe(
   // that changes something: work on this computer for the freeze below, as `run_ade_action` writes are.
   const toolWriteName = (params: unknown): string | null =>
     isRecord(params) && typeof params.name === "string" && isAdeToolWrite(params.name) ? params.name : null;
+  const classifyRemoteRpcUse = (request: Parameters<JsonRpcHandler>[0]): "work" | "typing" | null => {
+    if (request.method === "ade/actions/call") return remoteUseKind(request.params);
+    if (!isRecord(request.params) || !cloudKeepAwakeModule) return null;
+    if (request.method === "personalChats.call") {
+      return cloudKeepAwakeModule.cloudRemoteUseKind("personalChats", asString(request.params.action), request.params.args);
+    }
+    if (request.method === "bots.call") {
+      return cloudKeepAwakeModule.cloudRemoteUseKind("bots", "call", request.params);
+    }
+    return null;
+  };
   const withRemoteUseNoted = <H extends JsonRpcHandler>(peerDeviceId: string | null, handler: H): H => {
     if (!peerDeviceId) return handler;
-    if (!cloudKeepAwake) {
-      return Object.assign(async (request: Parameters<JsonRpcHandler>[0]) => {
-        const useKind = request.method === "ade/actions/call"
-          ? remoteUseKind(request.params)
-          : request.method === "personalChats.call" && isRecord(request.params) && cloudKeepAwakeModule
-            ? cloudKeepAwakeModule.cloudRemoteUseKind("personalChats", asString(request.params.action), request.params.args)
-            : request.method === "bots.call" && isRecord(request.params) && cloudKeepAwakeModule
-              ? cloudKeepAwakeModule.cloudRemoteUseKind("bots", "call", request.params)
-              : null;
-        const toolWrite = !useKind && request.method === "ade/actions/call" ? toolWriteName(request.params) : null;
-        if (useKind === "work" || useKind === "typing" || (toolWrite && !CLEANUP_ADE_TOOLS.has(toolWrite))) {
+    return Object.assign(async (request: Parameters<JsonRpcHandler>[0]) => {
+      const directUseKind = classifyRemoteRpcUse(request);
+      if (!cloudKeepAwake) {
+        const toolWrite = !directUseKind && request.method === "ade/actions/call" ? toolWriteName(request.params) : null;
+        if (directUseKind === "work" || directUseKind === "typing" || (toolWrite && !CLEANUP_ADE_TOOLS.has(toolWrite))) {
           noteRemoteInteraction();
         }
         return await handler(request);
-      }, handler);
-    }
-    const keepAwake = cloudKeepAwake;
-    return Object.assign(async (request: Parameters<JsonRpcHandler>[0]) => {
+      }
+      const keepAwake = cloudKeepAwake;
       const deliverWakePayload = request.method === "machines.deliverWake" && isRecord(request.params) && isRecord(request.params.payload)
         ? request.params.payload
         : null;
@@ -36765,15 +36768,7 @@ async function runServe(
       // A personal chat's turn or terminal (`personalChats.call`), a scout write
       // (`bots.call`), or a waking child completion (`machines.deliverWake`) is
       // work by the same rule (`cloudRemoteUseKind`).
-      const useKind = request.method === "ade/actions/call"
-        ? remoteUseKind(request.params)
-        : request.method === "personalChats.call" && isRecord(request.params) && cloudKeepAwakeModule
-          ? cloudKeepAwakeModule.cloudRemoteUseKind("personalChats", asString(request.params.action), request.params.args)
-          : request.method === "bots.call" && isRecord(request.params) && cloudKeepAwakeModule
-            ? cloudKeepAwakeModule.cloudRemoteUseKind("bots", "call", request.params)
-            : deliverWakeWakesParent
-              ? "work"
-              : null;
+      const useKind = directUseKind ?? (deliverWakeWakesParent ? "work" : null);
       // Typing counts only within the keep-awake's guard (`noteTyping`); past
       // it, a keystroke is not work: no hold, no use reported to the server.
       // Under a freeze `noteTyping` counts nothing (refused work is not use), and the keystroke still meets the door.

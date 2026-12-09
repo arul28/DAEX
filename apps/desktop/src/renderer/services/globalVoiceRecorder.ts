@@ -96,13 +96,20 @@ class GlobalVoiceRecorder {
 
   private reportDictationActiveToMain(active: boolean): void {
     if (this.lastReportedActive === active) return;
-    this.lastReportedActive = active;
     if (typeof window === "undefined") return;
+    const report = window.ade?.app?.reportVoiceDictationActive;
+    if (!report) return;
+    this.lastReportedActive = active;
     try {
-      window.ade?.app?.reportVoiceDictationActive?.(active);
+      report(active);
     } catch {
       // Best-effort sync to main; tests or web renderer may lack the preload bridge.
     }
+  }
+
+  private resetSession(): void {
+    rootAppStoreApi.getState().resetDictationSession();
+    this.reportDictationActiveToMain(false);
   }
 
   /**
@@ -178,8 +185,7 @@ class GlobalVoiceRecorder {
         if (!this.isActiveStart(generation)) return;
         if (access.status !== "granted") {
           this.teardown();
-          rootAppStoreApi.getState().resetDictationSession();
-          this.reportDictationActiveToMain(false);
+          this.resetSession();
           this.emitError(
             access.status === "denied" || access.status === "restricted"
               ? "mic_denied"
@@ -242,8 +248,7 @@ class GlobalVoiceRecorder {
     } catch (error) {
       if (this.startGeneration !== generation) return;
       this.teardown();
-      rootAppStoreApi.getState().resetDictationSession();
-      this.reportDictationActiveToMain(false);
+      this.resetSession();
       const denied = error instanceof DOMException && error.name === "NotAllowedError";
       this.emitError(denied ? "mic_denied" : "mic_unavailable");
     } finally {
@@ -257,8 +262,7 @@ class GlobalVoiceRecorder {
     this.teardown();
     this.chunks = [];
     this.elapsed = 0;
-    rootAppStoreApi.getState().resetDictationSession();
-    this.reportDictationActiveToMain(false);
+    this.resetSession();
   }
 
   private isActiveStart(generation: number): boolean {
@@ -285,8 +289,7 @@ class GlobalVoiceRecorder {
     const totalLength = chunks.reduce((acc, chunk) => acc + chunk.length, 0);
     if (totalLength === 0) {
       this.chunks = [];
-      rootAppStoreApi.getState().resetDictationSession();
-      this.reportDictationActiveToMain(false);
+      this.resetSession();
       this.emitError("no_audio");
       return;
     }
@@ -348,8 +351,7 @@ class GlobalVoiceRecorder {
       const match = TRANSCRIPTION_ERROR_PREFIXES.find(([prefix]) => raw.includes(prefix));
       this.emitError(match ? match[1] : "transcribe_failed");
     } finally {
-      rootAppStoreApi.getState().resetDictationSession();
-      this.reportDictationActiveToMain(false);
+      this.resetSession();
     }
   }
 

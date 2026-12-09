@@ -106,6 +106,7 @@ export type TrueIdleGate = {
 
 export const OS_INPUT_ACTIVE_BLOCKER_ID = "os_input_active";
 export const SUSPENDED_BLOCKER_ID = "suspended";
+export const GATE_RESET_BLOCKER_ID = "gate_reset";
 
 const DEFAULT_OVERDUE_SCHEDULE_IGNORE_MS = 10 * 60_000;
 
@@ -246,6 +247,14 @@ export function createTrueIdleGate(options: TrueIdleGateOptions): TrueIdleGate {
     return { blocked: false };
   };
 
+  const abortedEvaluation = (): TrueIdleEvaluation => ({
+    ready: false,
+    idleNow: false,
+    continuousIdleMs: 0,
+    blockedBy: suspended ? SUSPENDED_BLOCKER_ID : GATE_RESET_BLOCKER_ID,
+    reason: suspended ? "system_suspended" : "reset_during_evaluation",
+  });
+
   return {
     async evaluate(): Promise<TrueIdleEvaluation> {
       if (suspended) {
@@ -292,13 +301,7 @@ export function createTrueIdleGate(options: TrueIdleGateOptions): TrueIdleGate {
         try {
           const result = await blocker.check();
           if (epoch !== evalEpoch || suspended) {
-            return {
-              ready: false,
-              idleNow: false,
-              continuousIdleMs: 0,
-              blockedBy: suspended ? SUSPENDED_BLOCKER_ID : "gate_reset",
-              reason: suspended ? "system_suspended" : "reset_during_evaluation",
-            };
+            return abortedEvaluation();
           }
           if (result.blocked) {
             idleSinceMs = null;
@@ -331,13 +334,7 @@ export function createTrueIdleGate(options: TrueIdleGateOptions): TrueIdleGate {
 
       const completedAt = nowMs();
       if (epoch !== evalEpoch || suspended) {
-        return {
-          ready: false,
-          idleNow: false,
-          continuousIdleMs: 0,
-          blockedBy: suspended ? SUSPENDED_BLOCKER_ID : "gate_reset",
-          reason: suspended ? "system_suspended" : "reset_during_evaluation",
-        };
+        return abortedEvaluation();
       }
 
       // Guard against a wall-clock jump that occurred while an async blocker was awaited.

@@ -9,13 +9,14 @@ function makeRuntime(overrides: Record<string, unknown> = {}) {
     chatLaunchService: { list: () => [] },
     terminalWatchService: { listActiveWatchedTerminalIds: () => [] },
     prWatchService: { listActiveWatchSnapshots: () => [] },
+    appControlService: { hasActiveRecording: () => false },
     logger: { warn: vi.fn() },
     ...overrides,
   } as never;
 }
 
 describe("summarizeRuntimeActivity", () => {
-  it("reports running lane setups, watched terminals, and active PR watches", () => {
+  it("reports running lane setups, watched terminals, active PR watches, and active recordings", () => {
     const runtime = makeRuntime({
       chatLaunchService: {
         list: () => [{ phase: "running" }, { phase: "completed" }],
@@ -26,6 +27,9 @@ describe("summarizeRuntimeActivity", () => {
       prWatchService: {
         listActiveWatchSnapshots: () => [{ repoOwner: "a", repoName: "b", githubPrNumber: 7 }],
       },
+      appControlService: {
+        hasActiveRecording: () => true,
+      },
     });
 
     expect(summarizeRuntimeActivity(runtime)).toEqual({
@@ -34,10 +38,11 @@ describe("summarizeRuntimeActivity", () => {
       laneSetups: 1,
       watchedTerminals: 2,
       activePrWatches: 1,
+      activeRecordings: 1,
     });
   });
 
-  it("fails closed as busy when lane setup, terminal watch, or PR watch reads throw", () => {
+  it("fails closed as busy when lane setup, terminal watch, PR watch, or recording reads throw", () => {
     const warn = vi.fn();
     const runtime = makeRuntime({
       chatLaunchService: {
@@ -55,6 +60,11 @@ describe("summarizeRuntimeActivity", () => {
           throw new Error("pr watch read failed");
         },
       },
+      appControlService: {
+        hasActiveRecording: () => {
+          throw new Error("recording read failed");
+        },
+      },
       logger: { warn },
     });
 
@@ -64,7 +74,8 @@ describe("summarizeRuntimeActivity", () => {
       laneSetups: 1,
       watchedTerminals: 1,
       activePrWatches: 1,
+      activeRecordings: 1,
     });
-    expect(warn).toHaveBeenCalledTimes(3);
+    expect(warn).toHaveBeenCalledTimes(4);
   });
 });

@@ -550,6 +550,8 @@ export type RuntimeActivityCounts = {
   watchedTerminals?: number;
   /** Active PR watches (`daex prs watch`, `daex prs ship`). */
   activePrWatches?: number;
+  /** Active recordings running in this runtime (e.g. App Control video capture). */
+  activeRecordings?: number;
 };
 
 export type RuntimeActivitySummary = RuntimeActivityCounts & {
