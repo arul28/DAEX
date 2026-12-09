@@ -4,6 +4,7 @@ import type { TeamBoardArgs, TeamBoardMember, TeamBoardSnapshot } from "../../..
 import { OPEN_TEAM_BOARD_EVENT } from "./teamBoardModel";
 import { openTeamInAntigravityCli } from "./openTeamInAntigravityCli";
 import { useTeamBoard, type TeamBoardState } from "./useTeamBoard";
+import { captureTeamBoardOpened } from "./teamBoardAnalytics";
 
 /** The subagent view a team member's transcript opens as (`AgentChatPane`'s drill-in). */
 export type TeamMemberTranscriptView = {
@@ -77,7 +78,8 @@ export function useChatTeamBoard({
   const openBoard = useCallback(() => {
     callbacks.current.onShow();
     setOpen(true);
-  }, []);
+    if (provider === "antigravity" || provider === "claude") captureTeamBoardOpened(provider);
+  }, [provider]);
   const closeBoard = useCallback(() => setOpen(false), []);
 
   useEffect(() => {

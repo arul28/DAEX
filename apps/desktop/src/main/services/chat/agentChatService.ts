@@ -98207,7 +98207,24 @@ export function createAgentChatService(args: {
    * null when the chat runs none. A cursor from an earlier read returns only
    * newer posts (`shared/types/teamBoard.ts`).
    */
-  const getTeamBoard = async ({ sessionId, cursor }: TeamBoardArgs): Promise<TeamBoardSnapshot | null> => {
+  /** Board read failures already logged, by chat and error, so a board polled every 2 s logs each once. */
+  const loggedTeamBoardFailures = new Set<string>();
+
+  const getTeamBoard = async (args: TeamBoardArgs): Promise<TeamBoardSnapshot | null> => {
+    try {
+      return await readTeamBoard(args);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const key = `${args.sessionId}\u0000${message}`;
+      if (!loggedTeamBoardFailures.has(key) && loggedTeamBoardFailures.size < 200) {
+        loggedTeamBoardFailures.add(key);
+        logger.warn("agent_chat.team_board_read_failed", { sessionId: args.sessionId, error: message });
+      }
+      throw error;
+    }
+  };
+
+  const readTeamBoard = async ({ sessionId, cursor }: TeamBoardArgs): Promise<TeamBoardSnapshot | null> => {
     const normalizedSessionId = sessionId.trim();
     if (!normalizedSessionId.length) throw new AdeExpectedError("sessionId is required.", "user");
     const managed = managedSessions.get(normalizedSessionId);
