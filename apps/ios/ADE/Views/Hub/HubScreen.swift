@@ -386,12 +386,19 @@ struct HubScreen: View {
     // An in-app request never replaces the open chat.
     guard openChatTarget == nil || request.origin == .external else { return }
     if request.origin == .external, let fleetTarget = syncService.fleetChatTarget(for: request) {
-      openChatTarget = HubChatTarget(
-        project: fleetTarget.project.asRemoteMachineProjectSummary,
-        lane: fleetTarget.lane,
-        chat: fleetTarget.chat,
-        machineKey: fleetTarget.machineKey
-      )
+      // A tap from outside the app has no screen behind it to slide off: the
+      // cover's own presentation animation is what showed the Hub for a beat
+      // and then lifted the chat over it. `adeWithoutAnimation` disables the
+      // presentation too (`Transaction.disablesAnimations`), so the chat is
+      // simply what the app comes up on.
+      adeWithoutAnimation {
+        openChatTarget = HubChatTarget(
+          project: fleetTarget.project.asRemoteMachineProjectSummary,
+          lane: fleetTarget.lane,
+          chat: fleetTarget.chat,
+          machineKey: fleetTarget.machineKey
+        )
+      }
       if request.attentionItemId != nil {
         Task { await AccountService.shared.acknowledgeAttentionNavigation(request.attentionItemId) }
       }
@@ -405,7 +412,7 @@ struct HubScreen: View {
       // Hub is also the cold-launch root. An active/legacy request may already
       // exist before ContentView installs its onChange observer, so hand it to
       // the newly mounted Work root instead of leaving both surfaces waiting.
-      syncService.closeProjectHub()
+      adeWithoutAnimation { syncService.closeProjectHub() }
       return
     }
     guard let target = syncService.rosterNavigationTarget(for: request) else {
@@ -422,11 +429,19 @@ struct HubScreen: View {
       return
     }
     requestedRosterLookupRequestId = nil
-    openChatTarget = HubChatTarget(
+    // An outside tap lands on the chat, not on the Hub with the chat arriving
+    // after it (see the fleet branch above). An in-app request keeps the
+    // cover's slide: there the Hub IS the screen the user is leaving.
+    let opensChat = { openChatTarget = HubChatTarget(
       project: target.project,
       lane: target.lane,
       chat: target.chat
-    )
+    ) }
+    if request.origin == .external {
+      adeWithoutAnimation(opensChat)
+    } else {
+      opensChat()
+    }
     if request.attentionItemId != nil {
       Task {
         await AccountService.shared.acknowledgeAttentionNavigation(
