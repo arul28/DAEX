@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AndroidLogo,
   ArrowSquareOut,
@@ -79,12 +79,34 @@ export function ToolHandoffCard({ card, sessionId }: { card: AdeCardPayload; ses
     noteToolHoldCard(chatSessionId, hold);
   }, [chatSessionId, hold, isBrowserSignIn]);
 
+  // One read of the brain for a card that says it is live: a hold the brain
+  // no longer has (it restarted, or the hold ended while nobody watched) is
+  // over, so the card never offers Take over on a hold that is gone.
+  const pinRef = useRef(pin);
+  pinRef.current = pin;
+  const [goneHoldId, setGoneHoldId] = useState<string | null>(null);
+  const openHoldId = hold && hold.phase !== "ended" && card.state === "live" && !isBrowserSignIn ? hold.holdId : null;
+  useEffect(() => {
+    const api = window.ade?.workTools;
+    if (!openHoldId || !chatSessionId || !api?.listHolds) return undefined;
+    let cancelled = false;
+    void api.listHolds({ chatSessionId }, pinRef.current)
+      .then((result) => {
+        const holds = result?.holds;
+        if (!cancelled && Array.isArray(holds) && !holds.some((entry) => entry.holdId === openHoldId)) setGoneHoldId(openHoldId);
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [chatSessionId, openHoldId]);
+
   // A live card whose hold the brain says has ended (a newer read) shows as ended, not stuck live.
   const brainHold = hold && !isBrowserSignIn ? liveHolds.get(hold.kind) : undefined;
   const effective: AdeCardToolHold | null = hold
-    ? hold.phase !== "ended" && brainHold && brainHold.holdId === hold.holdId
-      ? { ...hold, phase: brainHold.phase, takenAt: brainHold.takenAt, expiresAt: brainHold.expiresAt }
-      : hold
+    ? hold.phase !== "ended" && goneHoldId === hold.holdId
+      ? { ...hold, phase: "ended", endedBy: "released" }
+      : hold.phase !== "ended" && brainHold && brainHold.holdId === hold.holdId
+        ? { ...hold, phase: brainHold.phase, takenAt: brainHold.takenAt, expiresAt: brainHold.expiresAt }
+        : hold
     : null;
   const live = card.state === "live" && effective?.phase !== "ended";
   const nowMs = useTicker(1_000, live);
