@@ -274,9 +274,12 @@ the phone, and an agent can hand one to them (`daex ui handoff <tool>
   `shared/types/toolHolds.ts`). `adeRpcServer.ts` refuses an agent's acting
   call on a held tool's action domain with `human_hold_active` before it
   reaches the domain service, so Claude, Codex, Cursor and queue-only
-  providers (Droid, Qwen, Kimi, Antigravity) are stopped alike. Reads and
-  releases stay allowed (`toolHoldAllowsAgentAction`). A browser hold stops
+  providers (Droid, Qwen, Kimi, Antigravity) are stopped alike.
+  `toolHoldKindForAction` maps the call to a tool: a tool domain, a saved login
+  typed into the chat's tab (passwords sign-in/sign-up: browser), or App
+  Control input (screen). Reads and releases stay allowed. A browser hold stops
   one chat; a screen, simulator or emulator hold stops every chat in the lane.
+  `machines.call` (`multiProjectRpcServer.ts`) refuses the same way.
 - **Refusal, not replay.** A queued action replayed after the hand-back would
   land on a screen the person changed, so the agent gets a typed refusal and
   waits with `daex ui wait` (a blocking call: no turn, no tokens). It prints the
@@ -286,9 +289,16 @@ the phone, and an agent can hand one to them (`daex ui handoff <tool>
   providers that take notes mid-turn), else `queueAgentNote` for the chat's
   next turn. Nothing starts a turn (`toolHolds.test.ts`).
 - **Ends.** Hand back (person only), timeout (30 min for a take-over, 15 for an
-  agent's hand-off, 2 h at most), or released (the agent withdrew, the window
-  that took it closed the tool). An agent hand-off raises the chat's hand and a
-  phone alert; every end lowers it.
+  agent's hand-off, 2 h at most), or released: the agent withdrew a hand-off
+  nobody took yet, the window that took it let go (it names its hold, so a newer
+  take-over stays open), the tool went away (a lane screen closing tells the
+  agent to open it again), or the chat ended (released quietly: no card, no
+  note, so nothing writes into a deleted chat). An agent hand-off raises the
+  chat's hand and a phone alert; an end lowers it once no other hand-off of the
+  chat still waits. A take-over the person made on their own goes back when
+  they leave its pane; an agent's hand-off stays theirs until Done.
+- **Analytics.** `ade_feature_used` `work`/`tool_hold`
+  (`toolHoldProductAnalytics.ts`, `docs/logging.md`).
 - **Surfaces.** The chat gets a `tool_handoff` card (`ToolHandoffCard.tsx`,
   also drawn for `browser_login_handoff`). The tool's pane shows `ToolHoldBar`
   ("You're in control", elapsed time, note, Done — hand back) in Work

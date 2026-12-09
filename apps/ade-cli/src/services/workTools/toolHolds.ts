@@ -573,6 +573,8 @@ export type ToolHoldChatServices = {
   /** Whether a provider takes a note into its running turn (`steer.inline`). */
   takesNotesMidTurn(provider: string): boolean;
   publish(event: ToolHoldChangedEvent): void;
+  /** The product fact for one change (`toolHoldUsageFact`); one runtime records it for the machine. */
+  recordUsage?(fact: ToolHoldUsageFact): void;
 };
 
 function toolHoldCardId(hold: Pick<ToolHold, "holdId">): string {
@@ -816,38 +818,70 @@ const machineHolds: {
   runtimes: Set<() => ToolHoldChatServices>;
 } = { holds: null, runtimes: new Set() };
 
+/**
+ * What a hold change says about use, for product analytics: never the tool,
+ * chat, reason, note or machine. An agent asking is `started` (automatic); a
+ * person taking a tool on their own is `opened`, an agent's hand-off `approved`;
+ * the end is `completed` (handed back), `timeout`, or `cancelled` (let go: the
+ * tool, the chat or the window went away, or the agent withdrew it).
+ */
+export type ToolHoldUsageFact = {
+  outcome: "started" | "opened" | "approved" | "completed" | "timeout" | "cancelled";
+  mode: "manual" | "automatic";
+};
+
+export function toolHoldUsageFact(change: ToolHoldChange): ToolHoldUsageFact {
+  if (change.type === "started") {
+    return change.hold.origin === "agent" ? { outcome: "started", mode: "automatic" } : { outcome: "opened", mode: "manual" };
+  }
+  if (change.type === "taken") return { outcome: "approved", mode: "manual" };
+  const endedBy = change.ended.endedBy;
+  if (endedBy === "hand-back") return { outcome: "completed", mode: "manual" };
+  return { outcome: endedBy === "timeout" ? "timeout" : "cancelled", mode: "automatic" };
+}
+
 export function joinMachineToolHolds(
   services: () => ToolHoldChatServices,
   logger?: Logger | null,
 ): { holds: ToolHolds; leave: () => void } {
   machineHolds.runtimes.add(services);
   if (!machineHolds.holds) {
+    const effects = createRoutedToolHoldEffects({
+      logger,
+      publish: (event) => {
+        for (const runtime of machineHolds.runtimes) {
+          try {
+            runtime().publish(event);
+          } catch (error) {
+            // One runtime's stream closing does not stop the others'.
+            logger?.warn("tool_holds.publish_failed", { error: error instanceof Error ? error.message : String(error) });
+          }
+        }
+      },
+      ownerOf: async (sessionId) => {
+        for (const runtime of [...machineHolds.runtimes]) {
+          const svc = runtime();
+          try {
+            if (await svc.agentChat?.getSessionSummary(sessionId)) return svc;
+          } catch {
+            // Not this runtime's chat.
+          }
+        }
+        return null;
+      },
+    });
     machineHolds.holds = createToolHolds({
       logger,
-      onChange: createRoutedToolHoldEffects({
-        logger,
-        publish: (event) => {
-          for (const runtime of machineHolds.runtimes) {
-            try {
-              runtime().publish(event);
-            } catch (error) {
-              // One runtime's stream closing does not stop the others'.
-              logger?.warn("tool_holds.publish_failed", { error: error instanceof Error ? error.message : String(error) });
-            }
-          }
-        },
-        ownerOf: async (sessionId) => {
-          for (const runtime of [...machineHolds.runtimes]) {
-            const svc = runtime();
-            try {
-              if (await svc.agentChat?.getSessionSummary(sessionId)) return svc;
-            } catch {
-              // Not this runtime's chat.
-            }
-          }
-          return null;
-        },
-      }),
+      onChange: (change) => {
+        effects(change);
+        // One fact per change for the machine, not one per project runtime.
+        const first = machineHolds.runtimes.values().next().value;
+        try {
+          first?.().recordUsage?.(toolHoldUsageFact(change));
+        } catch (error) {
+          logger?.warn("tool_holds.usage_failed", { error: error instanceof Error ? error.message : String(error) });
+        }
+      },
     });
   }
   const holds = machineHolds.holds;

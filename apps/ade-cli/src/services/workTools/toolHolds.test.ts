@@ -112,6 +112,27 @@ describe("tool holds: hand back reaches the agent without starting a turn", () =
     expect(h.holds.list()).toHaveLength(1);
   });
 
+  it("never reaches back into a chat that ended, and a stale let-go never ends a newer hold", async () => {
+    const h = harness({ status: "idle", provider: "claude", turnId: null });
+    // A window let go of its take-over after the person took the tool again elsewhere.
+    const first = h.holds.takeOver({ chatSessionId: "chat-1", kind: "screen" });
+    h.holds.handBack({ chatSessionId: "chat-1", kind: "screen" });
+    const second = h.holds.takeOver({ chatSessionId: "chat-1", kind: "screen" });
+    expect(second.holdId).not.toBe(first.holdId);
+    expect(h.holds.handBack({ chatSessionId: "chat-1", kind: "screen", released: true, holdId: first.holdId })).toBeNull();
+    expect(h.holds.list().map((hold) => hold.holdId)).toEqual([second.holdId]);
+    await settle();
+    h.emitAdeCard.mockClear();
+    h.queueAgentNote.mockClear();
+    // The chat was deleted: its holds end, and nothing is written into it (a card or a
+    // note would bring the chat back).
+    expect(h.holds.release({ chatSessionId: "chat-1", cause: "chat-gone" })).toHaveLength(1);
+    await settle();
+    expect(h.holds.list()).toHaveLength(0);
+    expect(h.emitAdeCard).not.toHaveBeenCalled();
+    expect(h.queueAgentNote).not.toHaveBeenCalled();
+  });
+
   it("is one table for every runtime of the brain, and tells the chat on its own runtime", async () => {
     // A window bound to a project takes over a personal chat's browser; the
     // agent's call reaches the personal-chats runtime. Both read one table.

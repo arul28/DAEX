@@ -167,6 +167,7 @@ import { createCtoStateService } from "../../desktop/src/main/services/cto/ctoSt
 import { createCtoMemoryService } from "../../desktop/src/main/services/cto/ctoMemoryService";
 import { createCtoAccountCopyService, type CtoAccountCopyService } from "../../desktop/src/main/services/cto/ctoAccountCopyService";
 import { reportCtoHomeMove, reportCtoMessageReaction, reportScoutAsk } from "../../desktop/src/main/services/analytics/ctoHomeProductAnalytics";
+import { reportToolHold } from "../../desktop/src/main/services/analytics/toolHoldProductAnalytics";
 import { reportCtoWorkAutoClosed } from "../../desktop/src/main/services/analytics/ctoLearningProductAnalytics";
 import { accountRepoScopeKey } from "../../desktop/src/shared/accountSettingsScope";
 import type { RepositoryKeys } from "../../desktop/src/shared/repositoryAliases";
@@ -3267,6 +3268,7 @@ export async function createAdeRuntime(args: {
         },
         takesNotesMidTurn: (provider) => supportsActiveTurnDispatchMode(provider as AgentChatProvider, "inline"),
         publish: (event) => pushEvent("runtime", event),
+        recordUsage: (fact) => reportToolHold(productAnalyticsService, fact),
       }), logger);
     teardown.push(() => machineToolHolds.leave());
     const toolHolds = machineToolHolds.holds;

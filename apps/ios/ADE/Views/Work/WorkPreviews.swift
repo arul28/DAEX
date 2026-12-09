@@ -1873,6 +1873,10 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// Every in-chat handoff card state stacked, plus the send gate's prompt
   /// (where new messages go).
   case handoffCard = "handoff-card"
+  /// Take over and hand back: an agent's ask, the person holding a tool, and
+  /// the receipts (handed back with a note, timed out, the tool closed).
+  /// See `WorkToolHandoffCardsPreviewHost`.
+  case toolHandoffCard = "tool-handoff-card"
   /// The main chat with its Side chat chip and a message from its side chat,
   /// under the side-chat panel slid up over it. See `WorkSideChatPreviewHost`.
   case sideChat = "side-chat"
@@ -2358,6 +2362,8 @@ struct ADEPreviewScreenHost: View {
       .environmentObject(WorkPreviewData.syncService)
     case .handoffCard:
       WorkCrossMachineHandoffCardsPreviewHost()
+    case .toolHandoffCard:
+      WorkToolHandoffCardsPreviewHost()
     case .sideChat:
       WorkSideChatPreviewHost(panelPresented: true)
     case .sideChatMain:
@@ -5139,6 +5145,68 @@ private struct WorkTurnHealthPreviewGallery: View {
             enabled: true,
             modelLabel: Self.modelLabels[card.recoveryContext?.provider ?? ""]
           ) { _, _, _ in "" }
+        }
+      }
+      .padding(16)
+    }
+    .background(ADEColor.pageBackground.ignoresSafeArea())
+  }
+}
+#endif
+
+#if DEBUG
+/// `-adePreviewScreen tool-handoff-card`: the `tool_handoff` card in each
+/// state, decoded from the wire shape the brain sends (`buildToolHoldCard`).
+private struct WorkToolHandoffCardsPreviewHost: View {
+  private static func iso(minutesAgo: Double) -> String {
+    ISO8601DateFormatter().string(from: Date().addingTimeInterval(-minutesAgo * 60))
+  }
+
+  private static func card(_ id: String, state: String, title: String, hold: [String: Any]) -> WorkAdeCardModel? {
+    let payload: [String: Any] = [
+      "cardId": "tool-hold:\(id)",
+      "variant": "tool_handoff",
+      "state": state,
+      "title": title,
+      "fallbackText": title,
+      "toolHold": hold,
+    ]
+    guard let data = try? JSONSerialization.data(withJSONObject: payload),
+          let decoded = try? JSONDecoder().decode(AgentChatAdeCardPayload.self, from: data) else { return nil }
+    return makeWorkAdeCardModel(from: decoded)
+  }
+
+  private let cards: [WorkAdeCardModel] = [
+    Self.card("waiting", state: "live", title: "The agent handed you the screen", hold: [
+      "holdId": "hold-waiting", "kind": "screen", "origin": "agent", "phase": "waiting",
+      "reason": "Sign in to the App Store Connect account, then hand it back.",
+      "laneId": "preview-lane-glass", "startedAt": Self.iso(minutesAgo: 1), "expiresAt": Self.iso(minutesAgo: -14),
+    ]),
+    Self.card("held", state: "live", title: "You have the iOS Simulator", hold: [
+      "holdId": "hold-held", "kind": "ios", "origin": "person", "phase": "held",
+      "laneId": "preview-lane-glass", "startedAt": Self.iso(minutesAgo: 3), "takenAt": Self.iso(minutesAgo: 3),
+      "expiresAt": Self.iso(minutesAgo: -27),
+    ]),
+    Self.card("back", state: "terminal", title: "Browser handed back", hold: [
+      "holdId": "hold-back", "kind": "browser", "origin": "agent", "phase": "ended",
+      "reason": "Approve the OAuth consent screen.", "startedAt": Self.iso(minutesAgo: 9),
+      "takenAt": Self.iso(minutesAgo: 8), "endedBy": "hand-back", "note": "Approved, and I picked the work account.",
+    ]),
+    Self.card("timeout", state: "terminal", title: "Android emulator went back to the agent", hold: [
+      "holdId": "hold-timeout", "kind": "android", "origin": "agent", "phase": "ended",
+      "startedAt": Self.iso(minutesAgo: 20), "endedBy": "timeout",
+    ]),
+    Self.card("released", state: "terminal", title: "Screen is the agent's again", hold: [
+      "holdId": "hold-released", "kind": "screen", "origin": "person", "phase": "ended",
+      "startedAt": Self.iso(minutesAgo: 6), "takenAt": Self.iso(minutesAgo: 6), "endedBy": "released",
+    ]),
+  ].compactMap { $0 }
+
+  var body: some View {
+    ScrollView {
+      VStack(alignment: .leading, spacing: 14) {
+        ForEach(cards) { card in
+          WorkToolHandoffCard(card: card, sessionId: workPreviewChatSessionId)
         }
       }
       .padding(16)
