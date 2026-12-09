@@ -163,6 +163,12 @@ const DOMAIN_KINDS: Readonly<Record<string, ToolHoldKind>> = {
   android_emulator: "android",
 };
 
+/** The noun at the start of a line: "iOS Simulator" keeps its lowercase i. */
+export function toolHoldTitleNoun(kind: ToolHoldKind): string {
+  const noun = toolHoldNoun(kind);
+  return noun.startsWith("iOS") ? noun : noun.charAt(0).toUpperCase() + noun.slice(1);
+}
+
 export function toolHoldKindForDomain(domain: string): ToolHoldKind | null {
   return Object.hasOwn(DOMAIN_KINDS, domain) ? DOMAIN_KINDS[domain] ?? null : null;
 }

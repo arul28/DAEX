@@ -152,6 +152,24 @@ export function ToolHoldBar({
  * sidebar (a scout's Computer tab, a personal chat's browser): the same
  * presses, on the brain `pin` names.
  */
+type StripTakeOver = {
+  chatSessionId: string;
+  kind: ToolHoldKind;
+  holdId: string | null;
+  pin: OpenProjectBinding | null;
+  left: boolean;
+};
+
+function letGoStripTakeOver(taken: StripTakeOver): void {
+  void handBackChatTool({
+    chatSessionId: taken.chatSessionId,
+    kind: taken.kind,
+    pin: taken.pin,
+    released: true,
+    holdId: taken.holdId,
+  });
+}
+
 export function ChatToolHoldStrip({
   chatSessionId,
   tool,
@@ -179,13 +197,15 @@ export function ChatToolHoldStrip({
   // view, as the Work pane's does. An agent's hand-off stays theirs until Done.
   // Keyed on the chat and tool: moving to another one lets go too. The brain
   // ends only the hold named, so a newer take-over elsewhere stays open.
-  const takenHere = useRef<{ chatSessionId: string; kind: ToolHoldKind; holdId: string; pin: OpenProjectBinding | null } | null>(null);
+  // Recorded before the call: a take-over still in flight when the person
+  // leaves (`left`) is let go as soon as its answer names the hold.
+  const takenHere = useRef<StripTakeOver | null>(null);
   useEffect(() => () => {
     const taken = takenHere.current;
     takenHere.current = null;
-    if (taken) {
-      void handBackChatTool({ chatSessionId: taken.chatSessionId, kind: taken.kind, pin: taken.pin, released: true, holdId: taken.holdId });
-    }
+    if (!taken) return;
+    taken.left = true;
+    if (taken.holdId) letGoStripTakeOver(taken);
   }, [chatSessionId, kind]);
   if (!kind || !chatSessionId) return <>{children}</>;
   const noun = toolHoldNoun(kind);
@@ -200,8 +220,16 @@ export function ChatToolHoldStrip({
         agentActivity={agentActivity ?? `It can use the ${noun}. Take over to use it yourself.`}
         agentIdle={!agentActivity}
         onTakeOver={() => {
-          void takeOverChatTool({ chatSessionId: holdChat, kind, laneId, pin }).then((taken) => {
-            if (taken?.origin === "person") takenHere.current = { chatSessionId: holdChat, kind, holdId: taken.holdId, pin };
+          const taken: StripTakeOver = { chatSessionId: holdChat, kind, holdId: null, pin, left: false };
+          takenHere.current = taken;
+          void takeOverChatTool({ chatSessionId: holdChat, kind, laneId, pin }).then((hold) => {
+            // Not taken, or the agent's own hand-off: not this view's to let go of.
+            if (!hold || hold.origin !== "person") {
+              if (takenHere.current === taken) takenHere.current = null;
+              return;
+            }
+            taken.holdId = hold.holdId;
+            if (taken.left) letGoStripTakeOver(taken);
           });
         }}
         onHandBack={(note) => {

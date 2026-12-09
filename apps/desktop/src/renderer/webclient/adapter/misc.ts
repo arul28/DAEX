@@ -1208,7 +1208,7 @@ function createWorkToolsNamespace(call: MiscCall): AdeNamespace<"workTools"> {
     // subscribes to no runtime stream here.
     listHolds: (args: unknown) => call("workTools.listHolds", args, { holds: [] }),
     takeOver: (args: unknown) => call("workTools.takeOver", args, null),
-    handBack: (args: unknown) => call("workTools.handBack", args, { ended: null }),
+    handBack: (args: unknown) => call("workTools.handBack", args, null),
     onHoldChanged: () => () => {},
     // The web client has no browser to light up.
     listDevServers: async () => ({ servers: [] }),

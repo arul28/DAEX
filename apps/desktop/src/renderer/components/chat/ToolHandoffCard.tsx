@@ -11,11 +11,11 @@ import {
   type Icon as PhosphorIcon,
 } from "@phosphor-icons/react";
 import { adeCardFallbackText, type AdeCardPayload, type AdeCardToolHold } from "../../../shared/adeCard";
-import { toolHoldNoun, type ToolHoldKind } from "../../../shared/types/toolHolds";
+import { toolHoldNoun, toolHoldTitleNoun, type ToolHoldKind } from "../../../shared/types/toolHolds";
 import { useTicker } from "../../lib/ticker";
 import { handBackChatTool, openHeldTool, takeOverChatTool } from "../../lib/toolHoldActions";
 import { ipcErrorMessage } from "../../lib/format";
-import { noteToolHoldCard, noteToolHoldEnded, useChatToolHolds } from "../../state/toolHoldStore";
+import { noteToolHold, noteToolHoldCard, noteToolHoldEnded, useChatToolHolds } from "../../state/toolHoldStore";
 import { showToast } from "../app/toast/toastStore";
 import { HandBackNote, formatHoldDuration, holdElapsedText, useToolHoldPin } from "../terminals/toolHoldUi";
 import { cn } from "../ui/cn";
@@ -92,8 +92,10 @@ export function ToolHandoffCard({ card, sessionId }: { card: AdeCardPayload; ses
         // Only the brain's own answer says a hold is gone; a stand-in empty list says nothing.
         if (cancelled || typeof result?.checkedAt !== "string" || !Array.isArray(holds)) return;
         // A later read (another brain, after a reconnect) that has it again takes back an earlier "gone".
-        if (holds.some((entry) => entry.holdId === openHoldId)) {
+        const found = holds.find((entry) => entry.holdId === openHoldId);
+        if (found) {
           setGoneHoldId((gone) => (gone === openHoldId ? null : gone));
+          noteToolHold(found);
           return;
         }
         setGoneHoldId(openHoldId);
@@ -154,8 +156,7 @@ export function ToolHandoffCard({ card, sessionId }: { card: AdeCardPayload; ses
   const elapsedSince = effective.phase === "held" ? effective.takenAt ?? effective.startedAt : effective.startedAt;
   const endedNote = effective.note ?? null;
   const ended = card.state === "terminal" || effective.phase === "ended";
-  // "iOS Simulator" keeps its lowercase i at the start of a line.
-  const Noun = noun.startsWith("iOS") ? noun : noun.charAt(0).toUpperCase() + noun.slice(1);
+  const Noun = toolHoldTitleNoun(effective.kind);
 
   // Ended: a receipt in the transcript, one line — what came back, how long the person had it, their note.
   if (ended) {

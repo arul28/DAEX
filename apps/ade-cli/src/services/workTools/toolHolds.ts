@@ -15,6 +15,7 @@ import {
   isToolHoldKind,
   normalizeToolHoldMs,
   toolHoldNoun,
+  toolHoldTitleNoun,
   type ToolHold,
   type ToolHoldChangedEvent,
   type ToolHoldEnded,
@@ -585,7 +586,7 @@ function buildToolHoldCard(input: { hold: ToolHold; ended?: ToolHoldEnded | null
   const { hold } = input;
   const ended = input.ended ?? null;
   const noun = toolHoldNoun(hold.kind);
-  const Noun = noun.charAt(0).toUpperCase() + noun.slice(1);
+  const Noun = toolHoldTitleNoun(hold.kind);
   let title: string;
   let subtitle: string | null;
   let tone: "accent" | "success" | "warning" | "neutral" = "accent";

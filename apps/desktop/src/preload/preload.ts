@@ -16833,12 +16833,13 @@ const adeBridge = {
     handBack: async (
       args: ToolHoldHandBackArgs,
       pin?: OpenProjectBinding | null,
-    ): Promise<{ ended: ToolHoldEnded | null }> => callPinnedOrBoundRuntimeActionOr<{ ended: ToolHoldEnded | null }>(
+    ): Promise<{ ended: ToolHoldEnded | null } | null> => callPinnedOrBoundRuntimeActionOr<{ ended: ToolHoldEnded | null } | null>(
       pin,
       "work_tools",
       "handBack",
       { args },
-      async () => ({ ended: null }),
+      // No brain bound: nothing was handed back (null), unlike a brain's `{ ended: null }`.
+      async () => null,
     ),
     onHoldChanged: (
       cb: (event: ToolHoldChangedEvent) => void,

@@ -87,6 +87,10 @@ export async function handBackChatTool(args: {
       ...(args.released ? { released: true } : {}),
       ...(args.holdId ? { holdId: args.holdId } : {}),
     }, args.pin);
+    if (!result) {
+      showToast({ tone: "warning", title: "Couldn't hand it back", message: "The computer that runs this chat isn't connected.", report: false });
+      return false;
+    }
     // Only the hold that ended (or the one named, when the brain says it is gone): a newer one stays.
     noteToolHoldEnded(args.chatSessionId, args.kind, result?.ended?.hold.holdId ?? args.holdId ?? null);
     return true;

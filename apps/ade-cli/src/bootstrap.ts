@@ -2210,7 +2210,19 @@ export async function createAdeRuntime(args: {
     let toolHoldsForRelease: ToolHolds | null = null;
     const releaseChatBrowser = (chatSessionId: string): void => {
       chatBrowserLifecycleHolder.current?.(chatSessionId, "ended");
-      toolHoldsForRelease?.release({ chatSessionId, cause: "chat-gone" });
+      // Its tool holds end quietly (nothing writes into a chat that ended), but an
+      // agent's hand-off raised the chat's hand: lower it, a database write only.
+      const releasedHolds = toolHoldsForRelease?.release({ chatSessionId, cause: "chat-gone" }) ?? [];
+      if (releasedHolds.some((ended) => ended.hold.origin === "agent")) {
+        try {
+          sessionService.clearAttentionRequest(chatSessionId);
+        } catch (error) {
+          logger.warn("tool_holds.attention_clear_failed", {
+            chatSessionId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
       const attachService = userBrowserAttachServiceForRelease;
       if (!attachService) return;
       void Promise.resolve()

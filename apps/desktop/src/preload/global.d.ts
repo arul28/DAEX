@@ -6201,7 +6201,7 @@ declare global {
         /** The person takes a chat's tool: the brain refuses the agent's actions on it until the hand back. Null with no brain. */
         takeOver: (args: ToolHoldTakeOverArgs, pin?: OpenProjectBinding | null) => Promise<{ hold: ToolHold } | null>;
         /** The person hands it back, with an optional one-line note for the agent. */
-        handBack: (args: ToolHoldHandBackArgs, pin?: OpenProjectBinding | null) => Promise<{ ended: ToolHoldEnded | null }>;
+        handBack: (args: ToolHoldHandBackArgs, pin?: OpenProjectBinding | null) => Promise<{ ended: ToolHoldEnded | null } | null>;
         /** Holds starting, taken and ending on that brain. */
         onHoldChanged: (
           cb: (event: ToolHoldChangedEvent) => void,
