@@ -36,8 +36,12 @@ export function CloudTierChangeDialog({
   const [mode, setMode] = useState<CloudSizeDialogMode>(initialMode);
   const machines = useCloudMachines(true);
   const result = machines.result?.state === "ok" ? machines.result : null;
-  const account = result?.account ?? null;
-  const machine = result?.machines.find((entry) => entry.instanceId === instanceId) ?? null;
+  const read = result?.machines.find((entry) => entry.instanceId === instanceId) ?? null;
+  // The last answer that had this computer: a later failed or partial read (on focus) keeps the card's facts.
+  const [kept, setKept] = useState<{ machine: NonNullable<typeof read>; account: NonNullable<typeof result>["account"] } | null>(null);
+  if (read && result && (kept?.machine !== read || kept.account !== result.account)) setKept({ machine: read, account: result.account });
+  const machine = read ?? kept?.machine ?? null;
+  const account = result?.account ?? kept?.account ?? null;
   const fromSizeId = useMemo<CloudTierId | null>(
     () => (machine ? cloudTierOfMachine(machine, cloudTiers(cloudCatalogOf(account)))?.id ?? null : null),
     [account, machine],

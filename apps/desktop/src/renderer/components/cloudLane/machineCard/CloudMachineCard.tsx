@@ -564,7 +564,7 @@ function StatusAlert({ line, onResize, onClear, onGrowDisk }: { line: CloudLaneS
   );
 }
 
-/** The inspector's groups: health, activity, environment, storage (unless the surface shows its own) and ids. */
+/** The inspector's groups: health, activity, environment, storage (only its gitignored files where the surface shows its own disk) and ids. */
 function CloudMachineInspectorGroups({ facts, now, storage = true }: { facts: CloudMachineFacts; now: number; storage?: boolean }) {
   const { box, status } = facts;
   const mac = facts.os === "mac";
@@ -612,12 +612,13 @@ function CloudMachineInspectorGroups({ facts, now, storage = true }: { facts: Cl
           box?.lastActiveAtMs ? { label: "Last active", value: formatAgo(box.lastActiveAtMs, now) } : null,
         ]}
       />
-      {storage ? <InspectorGroup
+      {/* A surface with its own disk breakdown (What uses the disk) drops the disk rows, never the files that live only here. */}
+      {storage || ignored ? <InspectorGroup
         title="Storage"
         rows={[
-          ...(box?.diskUsage?.items ?? []).map((item) => ({ label: item.label, value: `${gbNumber(item.gb)} GB${item.clearable ? " · safe to clear" : ""}` })),
-          box?.diskUsage ? { label: "Measured", value: formatAgo(box.diskUsage.measuredAt, now) } : null,
-          mac && box?.mac?.drive ? { label: "Drive", value: box.mac.drive.usedGb != null ? `${gbNumber(box.mac.drive.usedGb)} / ${box.mac.drive.sizeGb} GB at last save` : `${box.mac.drive.sizeGb} GB` } : null,
+          ...(storage ? box?.diskUsage?.items ?? [] : []).map((item) => ({ label: item.label, value: `${gbNumber(item.gb)} GB${item.clearable ? " · safe to clear" : ""}` })),
+          storage && box?.diskUsage ? { label: "Measured", value: formatAgo(box.diskUsage.measuredAt, now) } : null,
+          storage && mac && box?.mac?.drive ? { label: "Drive", value: box.mac.drive.usedGb != null ? `${gbNumber(box.mac.drive.usedGb)} / ${box.mac.drive.sizeGb} GB at last save` : `${box.mac.drive.sizeGb} GB` } : null,
           ignored ? {
             label: "Gitignored files",
             value: ignored.paths.length || ignored.more
