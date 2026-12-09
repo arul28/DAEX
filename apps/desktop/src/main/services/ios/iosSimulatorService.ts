@@ -832,7 +832,7 @@ function runStreamedCommand(command: string, args: string[], options: { cwd?: st
         log = null;
       }
     }
-    const child = spawn(command, args, { cwd: options.cwd, env: options.env, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(command, args, { cwd: options.cwd, env: options.env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
     let stdout = "";
     let stderr = "";
     let lastOutputAt = Date.now();

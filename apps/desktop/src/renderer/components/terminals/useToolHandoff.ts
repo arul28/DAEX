@@ -20,7 +20,7 @@ import type { ToolMachine } from "./useToolMachines";
 const TOUCH_HOLD_MS = 60_000;
 
 /** A tool the person took over: which chat, which tool, that chat's machine, and whether the agent was told. */
-type HeldTool = { sessionId: string; tool: WorkSidebarTab; noun: string; pin: OpenProjectBinding | null; told: boolean };
+type HeldTool = { sessionId: string; tool: WorkSidebarTab; noun: string; pin: OpenProjectBinding | null; told: boolean; agentWorking: boolean };
 
 /**
  * Whether a person's note reaches this chat's agent while it works: its
@@ -174,7 +174,7 @@ export function useToolHandoff(args: {
     // A tap on the picture (`quiet`) holds the tool without a note: a look is
     // not a handoff, and its note and the "done" one after it read as noise.
     const tell = !options.quiet && canTellRef.current && turnRunningRef.current;
-    setHeld({ sessionId, tool: tile.tool, noun, pin: pinRef.current, told: tell });
+    setHeld({ sessionId, tool: tile.tool, noun, pin: pinRef.current, told: tell, agentWorking: turnRunningRef.current });
     if (!tell) return;
     void noteToAgent(
       sessionId,
@@ -233,6 +233,8 @@ export function useToolHandoff(args: {
     heldTool: heldHere?.tool ?? null,
     /** The agent was told about that hold. */
     told: heldHere?.told ?? false,
+    /** The agent's turn was running when the hold began (a quiet touch tells it nothing). */
+    heldWhileWorking: heldHere?.agentWorking ?? false,
     canTellAgent,
     askMachine,
     askAgent,

@@ -83,7 +83,6 @@ const CONTROLS_FEATURE = "chat_controls";
 const REMOTE_WAKE_FEATURE = "remote_wake";
 const REMOTE_WAKE_MAX_BYTES = 32_000;
 const REMOTE_WAKE_UPDATE_NEEDED_MESSAGE = "This computer runs an older DAEX that can't accept queued child wakes yet.";
-const REMOTE_WAKE_DRAIN_FAILED_MESSAGE = "This computer's DAEX is too old to accept queued child wakes.";
 const CONTROLS_NOT_CARRIED_MESSAGE = "DAEX Cloud can't carry the access level you picked with a queued message.";
 const CONTROLS_UPDATE_NEEDED_MESSAGE = "This computer runs an older DAEX that can't change a chat's access level while it sleeps.";
 const CONTROLS_DRAIN_FAILED_MESSAGE = "This computer's DAEX is too old to change the chat's access level, so the message wasn't sent. Send it again: it goes straight to the computer now.";
@@ -1267,14 +1266,6 @@ async function failForControls(env: CloudEnv, computer: ComputerRow, row: ChatMe
   logCloud("cloud.chat_message_controls_unsupported", { userId: computer.user_id, instanceId: computer.instance_id });
 }
 
-async function failForRemoteWake(env: CloudEnv, computer: ComputerRow, row: ChatMessageRow, now: number): Promise<void> {
-  await env.DB.prepare(`
-    update cloud_chat_messages set state = 'failed', error = ?, updated_at = ?
-    where user_id = ? and instance_id = ? and message_id = ? and via_launch = 0 and state = 'queued'
-  `).bind(REMOTE_WAKE_DRAIN_FAILED_MESSAGE, now, computer.user_id, computer.instance_id, row.message_id).run();
-  logCloud("cloud.chat_message_remote_wake_unsupported", { userId: computer.user_id, instanceId: computer.instance_id });
-}
-
 export async function routeComputerMessages(request: Request, env: CloudEnv, computer: ComputerRow, rest: string[], now: number): Promise<Response> {
   const keys = await userKeys(env, computer.user_id, now);
   if (!keys) return unavailable();
@@ -1302,7 +1293,9 @@ export async function routeComputerMessages(request: Request, env: CloudEnv, com
       if (needsControls(body)) {
         if (row.state === "queued") await failForControls(env, computer, row, now);
       } else if (needsRemoteWake(body)) {
-        if (row.state === "queued") await failForRemoteWake(env, computer, row, now);
+        // Left queued, never failed: the sender already handed it over, so a DAEX
+        // here that takes wakes (after an update) still delivers it, and the
+        // unsent-message cleanup ends it if none ever does. Not logged: every list read sees it.
       } else {
         sendable.push({ row, body });
       }
@@ -1326,9 +1319,8 @@ export async function routeComputerMessages(request: Request, env: CloudEnv, com
         return fail("message_taken", CONTROLS_DRAIN_FAILED_MESSAGE, 409, { state: "failed" });
       }
       if (needsRemoteWake(opened)) {
-        if (before.state !== "queued") return fail("message_taken", REMOTE_WAKE_UPDATE_NEEDED_MESSAGE, 409, { state: before.state });
-        await failForRemoteWake(env, computer, before, now);
-        return fail("message_taken", REMOTE_WAKE_DRAIN_FAILED_MESSAGE, 409, { state: "failed" });
+        // Refused but kept queued for a DAEX that takes wakes (see the list above).
+        return fail("message_taken", REMOTE_WAKE_UPDATE_NEEDED_MESSAGE, 409, { state: before.state });
       }
     }
     // One conditional write: a message is claimed once; the same claim again gets it back.

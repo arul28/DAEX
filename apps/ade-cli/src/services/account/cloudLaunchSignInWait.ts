@@ -268,6 +268,8 @@ export async function waitForSignIn(
     if (finished === null) {
       logger.warn("cloud_boot_launch.provider_login_sync_wait_timed_out", { ...meta, provider, limitMs: syncWaitMs });
     }
+    // The person may have cancelled during that wait: never start the launch then.
+    if (await hooks.isCancelled?.()) return { kind: "cancelled" };
     if (await readiness(true) !== "missing") return { kind: "ready", waited: false };
   }
   const row = cloudRemoteSignInOf(provider);

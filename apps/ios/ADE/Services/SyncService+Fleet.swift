@@ -71,7 +71,8 @@ extension SyncService {
        let found = find(in: machine) {
       return found
     }
-    for machine in fleet.machines where machine.machineKey != focusedMachineKey {
+    // Resting (unpaired) DAEX Cloud rosters too: a sleeping computer's chats live there.
+    for machine in fleet.machines + fleet.restingCloudMachines where machine.machineKey != focusedMachineKey {
       if let found = find(in: machine) { return found }
     }
     if let focusedKey = focusedMachineKey,

@@ -51,6 +51,7 @@ export function WorkToolPanelBar({
   pendingMachineKey,
   canTellAgent,
   told,
+  heldWhileWorking = false,
   onChooseMachine,
   onAskMachine,
   onTakeOver,
@@ -73,6 +74,8 @@ export function WorkToolPanelBar({
   canTellAgent: boolean;
   /** The agent was told about the take-over (`held` only). */
   told: boolean;
+  /** Its turn was running when the hold began, untold (a quiet touch). */
+  heldWhileWorking?: boolean;
   onChooseMachine: (kind: DeviceKind, machine: ToolMachine) => void;
   onAskMachine: (kind: DeviceKind, machine: ToolMachine) => void;
   onTakeOver: (() => void) | null;
@@ -110,7 +113,7 @@ export function WorkToolPanelBar({
       <div className={cn(WORK_TOOL_CHROME_ROW, "gap-2 px-3")} data-testid="work-tool-held-bar">
         <HandPalm size={14} weight="fill" className="shrink-0" style={{ color: "var(--tool-color)" }} aria-hidden="true" />
         <span className="min-w-0 flex-1 truncate font-sans text-[12.5px] text-fg/85">
-          You have the {noun}. {heldLine(canTellAgent, told)}
+          You have the {noun}. {heldLine(canTellAgent, told, heldWhileWorking)}
         </span>
         <button type="button" className={WORK_TOOL_CHROME_CHIP} onClick={onHandBack} title={`The agent can use the ${noun} again`}>
           <span>Return to agent</span>
@@ -144,8 +147,9 @@ export function WorkToolPanelBar({
 }
 
 /** What the held row says about the agent. */
-function heldLine(canTellAgent: boolean, told: boolean): string {
+function heldLine(canTellAgent: boolean, told: boolean, heldWhileWorking: boolean): string {
   if (told) return "The agent was asked to wait.";
+  if (heldWhileWorking) return "The agent is still working and may use it too.";
   if (!canTellAgent) return "This agent can't be told while it works, so it may still use it.";
   return "The agent isn't working now.";
 }

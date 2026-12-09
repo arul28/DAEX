@@ -76,6 +76,11 @@ export type MessageChannel<M extends OrderedMessage> = {
   /** Waits until the chat's running turn is over; false when it still runs at the wait's limit. */
   waitIdle?: () => Promise<boolean>;
   /**
+   * The send is idempotent (a child wake deduped by its turn id): a message a
+   * restart left attempted but unconfirmed is sent again instead of failed.
+   */
+  replayAttempted?: boolean;
+  /**
    * Runs after the claim and before the idle wait (a provider sign-in wait).
    * `stop` ends this round and keeps the claim; `failed` reports the message failed.
    */
@@ -113,7 +118,9 @@ export async function deliverInOrder<M extends OrderedMessage>(messages: readonl
         await finish(message.messageId, mine, "delivered");
         continue;
       }
-      if (journal.attempted.includes(message.messageId)) {
+      // Maybe sent: a chat message is never sent twice, but a channel whose send is
+      // idempotent (`replayAttempted`) sends it again under the same claim.
+      if (journal.attempted.includes(message.messageId) && !channel.replayAttempted) {
         await finish(message.messageId, mine, "failed", `${BRAND.NAME} couldn't confirm this message reached the chat. Send it again if it isn't there.`);
         continue;
       }
@@ -155,7 +162,7 @@ export async function deliverInOrder<M extends OrderedMessage>(messages: readonl
       done = false;
       break;
     }
-    journal.attempted.push(message.messageId);
+    if (!journal.attempted.includes(message.messageId)) journal.attempted.push(message.messageId);
     channel.saveJournal();
     try {
       await channel.send(message);

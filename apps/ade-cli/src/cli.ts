@@ -33308,6 +33308,7 @@ async function runServe(
             projectRegistry,
             scopeRegistry,
             personalChatScope,
+            botsScope: botsScopeForTimers,
           });
           return activity.activeAgentTurns + (activity.activeAgentCliSessions ?? 0);
         },
@@ -38114,6 +38115,7 @@ async function runServe(
           projectRegistry,
           scopeRegistry,
           personalChatScope,
+          botsScope: botsScopeForTimers,
         })
       ).idle;
     };
@@ -38217,7 +38219,7 @@ async function runServe(
       isOrphaned: () => unmanaged.isOrphanedProcess({ ppid: process.ppid, platform: process.platform, isPidAlive }),
       isBusy: async () => {
         if (hasActiveHeadlessConnections(states)) return true;
-        const activity = await readMachineRuntimeActivitySummary({ projectRegistry, scopeRegistry, personalChatScope });
+        const activity = await readMachineRuntimeActivitySummary({ projectRegistry, scopeRegistry, personalChatScope, botsScope: botsScopeForTimers });
         if (!activity.idle || (activity.activeAgentCliSessions ?? 0) > 0) return true;
         // A phone or a desktop syncing with this brain is using it too.
         const activeProjectId = scopeRegistry.getActiveSyncHostProjectId();

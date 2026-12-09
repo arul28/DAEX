@@ -360,9 +360,8 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
   const saveChildren = (): void => {
     persist(childrenPath, remoteChildren, "children");
   };
-  const saveMovedParentGrants = (): void => {
-    persist(movedParentsPath, movedParentGrants, "moved_parents");
-  };
+  /** False when the file write failed (logged by `persist`). */
+  const saveMovedParentGrants = (): boolean => persist(movedParentsPath, movedParentGrants, "moved_parents");
 
   const hasChat = (runtime: AdeRuntime, sessionId: string): boolean =>
     runtime.agentChatService?.permissionLevelOf(sessionId) != null;
@@ -502,8 +501,9 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       wakeToken,
       usedAt: at,
     });
-    saveMovedParentGrants();
-    return true;
+    // Forwarding is confirmed only once the grant is on disk: a destination that
+    // restarts without it would hold every forwarded report as pending.
+    return saveMovedParentGrants();
   };
 
   const deliverLocally = async (

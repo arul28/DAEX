@@ -268,9 +268,9 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     return (Array.isArray(listed.body?.states) ? listed.body.states : []) as Array<Record<string, unknown>>;
   }
 
-  /** When the saved state `name` was last saved (ms), or null when the list has none by that name. */
+  /** When the saved state `name` was last saved (ms), or null when the list has none by that name. Throws when the list fails. */
   async function stateSavedAt(phone: CloudPhoneHeld, name: string): Promise<number | null> {
-    const states = await listStates(phone).catch(() => []);
+    const states = await listStates(phone);
     const times = states.filter((state) => state.name === name).map((state) => {
       const raw = state.saved_at;
       return typeof raw === "number" ? (raw < 1e12 ? raw * 1000 : raw) : typeof raw === "string" ? Date.parse(raw) : NaN;
@@ -521,9 +521,24 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
         const by = startedAt + (action === "restore" ? STATE_RESTORE_WAIT_MS : STATE_SAVE_WAIT_MS);
         // A save under a name already saved is done only once its time changes: the old
         // one, saved within the clocks' minute of slack, must not pass for the new one.
-        const savedBefore = action === "save" ? await stateSavedAt(phone, name) : null;
+        // A list that fails is not "none saved": without the old time a re-save could pass for done.
+        let savedBefore: number | null = null;
+        if (action === "save") {
+          let lastError: unknown = null;
+          for (let attempt = 0; attempt < 3; attempt += 1) {
+            try {
+              savedBefore = await stateSavedAt(phone, name);
+              lastError = null;
+              break;
+            } catch (error) {
+              lastError = error;
+              await sleep(STATE_POLL_MS);
+            }
+          }
+          if (lastError) throw lastError;
+        }
         const savedNow = async (): Promise<boolean> => {
-          const at = await stateSavedAt(phone, name);
+          const at = await stateSavedAt(phone, name).catch(() => null);
           return at !== null && at !== savedBefore && at >= startedAt - 60_000;
         };
         for (;;) {

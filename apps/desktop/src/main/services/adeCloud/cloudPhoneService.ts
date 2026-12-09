@@ -303,6 +303,16 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
 
   /** The build or test job each phone runs now, as its driver last reported it (`getStatus`'s `build`). */
   const buildProgressByPhone = new Map<string, CloudPhoneBuildProgress>();
+  /** Launches and test runs under way here (packing and uploading come before a job reports progress). */
+  let projectWork = 0;
+  const withProjectWork = async <T,>(run: () => Promise<T>): Promise<T> => {
+    projectWork += 1;
+    try {
+      return await run();
+    } finally {
+      projectWork -= 1;
+    }
+  };
   const buildProgress = (phone: Held, progress: CloudPhoneBuildProgress | null): void => {
     if (progress) buildProgressByPhone.set(phone.phoneId, progress);
     else buildProgressByPhone.delete(phone.phoneId);
@@ -1304,6 +1314,8 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
      * build's errors.
      */
     async launch(args: { root?: unknown; path?: unknown; scheme?: unknown; configuration?: unknown; env?: unknown; clean?: unknown; xcode?: unknown } | null | undefined): Promise<CloudPhoneToolAnswer & { files: number; bytes: number }> {
+      // The whole build, upload included, keeps an agent's phone from its after-turn stop.
+      return withProjectWork(async () => {
       const chatSessionId = cloudPhoneCallerChat(args);
       const env = textArg(args?.env, "env", 8_000);
       const project = projectBuild(args, env);
@@ -1359,6 +1371,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       } finally {
         fs.rmSync(packed.file, { force: true });
       }
+      });
     },
 
     /**
@@ -1505,6 +1518,8 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     },
 
     async runTests(args: { root?: unknown; path?: unknown; scheme?: unknown; only?: unknown } | null | undefined): Promise<CloudPhoneToolAnswer> {
+      // The whole build, upload included, keeps an agent's phone from its after-turn stop.
+      return withProjectWork(async () => {
       const { root, sub } = projectArgs(args);
       const chatSessionId = cloudPhoneCallerChat(args);
       const scheme = textArg(args?.scheme, "scheme", 200);
@@ -1521,6 +1536,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       } finally {
         fs.rmSync(packed.file, { force: true });
       }
+      });
     },
 
     /** The app's CPU, memory and frame rate over the next `seconds` (default 5, at most 30). */
@@ -1593,7 +1609,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     agentTurnEnded(chatSessionId: string): void {
       const run = liveRun;
       if (!run || run.holderChatSessionId !== chatSessionId || personViewed.has(run.phoneId)) return;
-      if (buildProgressByPhone.has(run.phoneId)) return;
+      if (buildProgressByPhone.has(run.phoneId) || projectWork > 0) return;
       const pending = turnEndStops.get(chatSessionId);
       if (pending) clearTimeout(pending);
       const timer = setTimeout(() => {
@@ -1601,7 +1617,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         // Only the same run, still this chat's, still with nobody at its controls.
         // A build started during the grace (a CLI launch with no chat) keeps it too.
         if (liveRun !== run || run.holderChatSessionId !== chatSessionId || personViewed.has(run.phoneId)) return;
-        if (buildProgressByPhone.has(run.phoneId)) return;
+        if (buildProgressByPhone.has(run.phoneId) || projectWork > 0) return;
         deps.logger?.info?.("cloud_phone.stopped_after_agent_turn", { phoneId: run.phoneId });
         addBounded(stoppedHere, run.phoneId, RECENT_PHONES_LIMIT);
         // stopRun logs its own failure and answers false; the phone is still up then.

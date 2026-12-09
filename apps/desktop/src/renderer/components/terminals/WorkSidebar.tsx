@@ -740,6 +740,7 @@ export function WorkSidebar({
       pendingMachineKey={openTile.kind ? catalogState.pendingMachineKeys[openTile.kind] ?? null : null}
       canTellAgent={handoff.canTellAgent}
       told={handoff.told}
+      heldWhileWorking={handoff.heldWhileWorking}
       onChooseMachine={catalogState.chooseDeviceMachine}
       onAskMachine={handoff.askMachine}
       // A desktop's Take over is on its own picture: it also holds the agent's input.
