@@ -138,7 +138,7 @@ export function isStockFocusConfig(config: ProjectDashboardConfig): boolean {
 export const THIS_MACHINE_SCOPE = "this-mac";
 
 export function projectDashboardScopeKey(machineId: string | null | undefined, projectKey: string | null | undefined): string {
-  const machine = (machineId || "this-mac").trim() || "this-mac";
+  const machine = (machineId || THIS_MACHINE_SCOPE).trim() || THIS_MACHINE_SCOPE;
   const project = (projectKey || "default").trim() || "default";
   return `${machine}::${project}`;
 }
@@ -201,6 +201,11 @@ function normalizeProjectDashboardConfig(raw: unknown): ProjectDashboardConfig {
     items,
     look,
   };
+}
+
+/** One project's saved page on this computer, read straight from storage (a page that is not the one in view). */
+export function readProjectDashboardConfig(scopeKey: string): ProjectDashboardConfig {
+  return readStoredConfig(scopeKey);
 }
 
 function readStoredConfig(scopeKey: string): ProjectDashboardConfig {
@@ -317,8 +322,8 @@ export const useProjectDashboardStore = create<ProjectDashboardStore>((set, get)
   const patch = (next: Partial<ProjectDashboardConfig>) => commit({ ...get().config, ...next });
 
   return {
-    scopeKey: projectDashboardScopeKey("this-mac", "default"),
-    machineId: "this-mac",
+    scopeKey: projectDashboardScopeKey(THIS_MACHINE_SCOPE, "default"),
+    machineId: THIS_MACHINE_SCOPE,
     projectKey: "default",
     projectName: "Project",
     config: defaultProjectDashboardConfig(),

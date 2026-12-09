@@ -118,7 +118,6 @@ export function DiffStat({ additions, deletions, numbers = true }: { additions: 
   );
 }
 
-
 // ── people ──
 
 export type PersonRef = { login: string; avatarUrl?: string | null; isBot?: boolean };
@@ -156,7 +155,6 @@ export function AgeChip({ since, now = Date.now() }: { since: number; now?: numb
     </span>
   );
 }
-
 
 // ── machines ──
 

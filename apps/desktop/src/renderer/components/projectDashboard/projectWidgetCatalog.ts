@@ -193,7 +193,6 @@ export const PROJECT_WIDGET_CATALOG: Record<ProjectWidgetType, ProjectWidgetMeta
   }),
 };
 
-
 export function projectWidgetShape(type: ProjectWidgetType): WidgetShape {
   return PROJECT_WIDGET_CATALOG[type];
 }

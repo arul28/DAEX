@@ -14,6 +14,8 @@ import type { AgentChatPaneComposerHandle } from "../chat/AgentChatPane";
 import {
   PROJECT_WIDGET_TYPES,
   isStockFocusConfig,
+  projectDashboardScopeKey,
+  readProjectDashboardConfig,
   useProjectDashboardStore,
   type DraftContextAttachment,
   type ProjectWidgetItem,
@@ -97,8 +99,16 @@ export function ProjectDashboardSurface({
   const activateScope = useProjectDashboardStore((s) => s.activateScope);
   const consumeEditRequest = useProjectDashboardStore((s) => s.consumeEditRequest);
   const editRequested = useProjectDashboardStore((s) => s.editRequested);
-  const config = useProjectDashboardStore((s) => s.config);
-  const editing = useProjectDashboardStore((s) => s.editing);
+  // The store holds the page in view. A page for another project tab (parked,
+  // or not yet in view) reads its own saved layout, so it never shows, or
+  // loads data for, another project's widgets.
+  const myScope = projectDashboardScopeKey(machineId, projectKey);
+  const owns = useProjectDashboardStore((s) => s.scopeKey === myScope);
+  const storeConfig = useProjectDashboardStore((s) => s.config);
+  const savedConfig = useMemo(() => (owns ? null : readProjectDashboardConfig(myScope)), [owns, myScope]);
+  const config = savedConfig ?? storeConfig;
+  const storeEditing = useProjectDashboardStore((s) => s.editing);
+  const editing = owns && storeEditing;
   const setEditing = useProjectDashboardStore((s) => s.setEditing);
   const expandedWidgetId = useProjectDashboardStore((s) => s.expandedWidgetId);
   const setExpandedWidgetId = useProjectDashboardStore((s) => s.setExpandedWidgetId);
@@ -121,11 +131,13 @@ export function ProjectDashboardSurface({
   // Data stays loaded while widgets are on; live updates run only while the page is in view.
   const dataEnabled = widgetsOn || galleryOpen;
 
-  // The attached check belongs to this draft: once the page leaves view (the
+  // The attached check belongs to this draft: when this page leaves view (the
   // draft was sent, or another chat opened), it goes with it.
+  const wasActiveRef = useRef(pageActive);
   useEffect(() => {
-    if (!pageActive) setDraftContext(null);
-  }, [pageActive, setDraftContext]);
+    if (wasActiveRef.current && !pageActive && owns) setDraftContext(null);
+    wasActiveRef.current = pageActive;
+  }, [pageActive, owns, setDraftContext]);
 
   useEffect(() => {
     if (!editing) {
@@ -159,7 +171,6 @@ export function ProjectDashboardSurface({
       clearTypingQuiet();
     };
   }, [pageActive, widgetsOn, editing, clearTypingQuiet]);
-
 
   const fillPrompt = useCallback(
     (text: string, context?: DraftContextAttachment | null) => {
@@ -255,7 +266,7 @@ export function ProjectDashboardSurface({
     );
   }
 
-  const draftContextNode = draftContext ? (
+  const draftContextNode = draftContext && owns ? (
     <div className="pd-context">
       <span className="pd-context-chip">
         <XCircle size={12} weight="fill" className="pd-tone-danger" aria-hidden />

@@ -1,5 +1,5 @@
-import { createContext, useContext, type ReactNode } from "react";
-import type { Icon } from "@phosphor-icons/react";
+import { createContext, useContext, useLayoutEffect, useState, type ReactNode, type RefObject } from "react";
+import { ArrowRight, type Icon } from "@phosphor-icons/react";
 import { FitList } from "../../home/HomeFitList";
 import type { ProjectWidgetItem } from "../projectDashboardLayout";
 import { useProjectDashboardStore } from "../projectDashboardLayout";
@@ -49,7 +49,7 @@ export function WidgetFilterPills<T extends string>({
   label: string;
 }) {
   return (
-    <div className="kit-seg pd-seg" role="radiogroup" aria-label={label}>
+    <div className="kit-seg pd-seg" data-case="sentence" role="radiogroup" aria-label={label}>
       {options.map((opt) => (
         <button
           key={opt.id}
@@ -103,18 +103,49 @@ export function WidgetList({
 }
 
 /**
+ * A tile grid's "All N" line (Latest proof, Machine health): shown when the
+ * card holds more than it shows, or its tiles do not fit; opens the full view.
+ * `gridRef` is the tile grid, which hides its overflow.
+ */
+export function useTileOverflow(gridRef: RefObject<HTMLElement | null>, total: number, shown: number): boolean {
+  const [clipped, setClipped] = useState(false);
+  useLayoutEffect(() => {
+    const element = gridRef.current;
+    if (!element) return undefined;
+    const measure = () => setClipped(element.scrollHeight > element.clientHeight + 1);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [gridRef, shown]);
+  return clipped || total > shown;
+}
+
+export function WidgetMoreFooter({ item, total }: { item: ProjectWidgetItem; total: number }) {
+  const setExpandedWidgetId = useProjectDashboardStore((s) => s.setExpandedWidgetId);
+  if (useProjectWidgetPreview()) return null;
+  return (
+    <button type="button" className="ade-fit-more" onClick={() => setExpandedWidgetId(item.id)}>
+      All {total}
+      <ArrowRight size={11} aria-hidden />
+    </button>
+  );
+}
+
+/**
  * What a widget with a read of its own shows before it has rows: reading,
  * nothing there, or a failed read with Retry (the last good rows stay when
  * there are some, so this shows only with no rows).
  */
 export function WidgetReadState({
-  data,
+  loaded,
   failed,
   retry,
   loading,
   empty,
 }: {
-  data: unknown;
+  /** The read has answered (with rows or none). */
+  loaded: boolean;
   failed: boolean;
   retry: () => void;
   loading: string;
@@ -123,7 +154,7 @@ export function WidgetReadState({
   const inPreview = useProjectWidgetPreview();
   if (failed) {
     return (
-      <div className="pd-empty pd-empty-failed">
+      <div className="pd-empty">
         <span>Could not load this. </span>
         {inPreview ? null : (
           <button type="button" className="kit-btn kit-btn-ghost" data-size="xs" onClick={retry}>
@@ -133,7 +164,7 @@ export function WidgetReadState({
       </div>
     );
   }
-  return <div className="pd-empty">{data == null ? loading : empty}</div>;
+  return <div className="pd-empty">{loaded ? empty : loading}</div>;
 }
 
 /**

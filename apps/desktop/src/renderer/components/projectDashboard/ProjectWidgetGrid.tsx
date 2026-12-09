@@ -6,7 +6,7 @@ import { AnchoredMenu } from "../ui/AnchoredMenu";
 import { Z_LAYERS } from "../ui/zLayers";
 import { GRID_GAP, itemSizeClass, shapeClasses, storedSizeFor, type HomeSizeClass } from "../home/homeGridPack";
 import { dropLanding, type HomeDropTarget } from "../home/homeLayout";
-import { SizeGlyph } from "../home/HomeWidgetPicker";
+import { SizeGlyph } from "../home/SizeGlyph";
 import { asHomeItems, useProjectDashboardStore, type ProjectWidgetItem } from "./projectDashboardLayout";
 import { packForBox, packProjectWidgets } from "./projectDashboardPack";
 import { PROJECT_WIDGET_CATALOG, SIZE_LABEL } from "./projectWidgetCatalog";
@@ -50,7 +50,7 @@ function SizeMenu({ item, onClose, anchorRef }: { item: ProjectWidgetItem; onClo
             }}
           >
             <span>
-              <SizeGlyph className="pd-size-glyph" span={span} />
+              <SizeGlyph span={span} />
               {SIZE_LABEL[cls]}
             </span>
             {cls === current ? <Check size={13} weight="bold" aria-hidden /> : null}
@@ -156,17 +156,21 @@ export function ProjectWidgetGrid({
     setAnnouncement(`${titleOf(item)} moved to position ${next + 1} of ${items.length}.`);
   };
 
+  // The same MotionConfig > div shape as the grid below, so React keeps the
+  // measured host (and its ResizeObserver) when the last widget goes or the first comes.
   if (items.length === 0) {
     return (
-      <div ref={hostRef} className="pd-grid-host">
-        <div className="pd-grid-empty">
-          <span>No widgets on this page yet.</span>
-          <button type="button" className="pd-action" onClick={onRequestGallery}>
-            <Plus size={14} aria-hidden />
-            <span>Add widget</span>
-          </button>
+      <MotionConfig reducedMotion="user">
+        <div ref={hostRef} className="pd-grid-host">
+          <div className="pd-grid-empty">
+            <span>No widgets on this page yet.</span>
+            <button type="button" className="pd-action" onClick={onRequestGallery}>
+              <Plus size={14} aria-hidden />
+              <span>Add widget</span>
+            </button>
+          </div>
         </div>
-      </div>
+      </MotionConfig>
     );
   }
 

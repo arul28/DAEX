@@ -26907,7 +26907,7 @@ export function AgentChatPane({
                       "flex min-h-0 flex-1 justify-center",
                       // Optical lift: 100px keeps the stack slightly below the
                       // old 136px rest, so the prompt and usage sit a little lower.
-                      inlineDraftLayout ? null : popupDraftLayout ? "items-start overflow-hidden px-6 pt-4" : appPanelOpen ? "items-center overflow-hidden px-3" : "items-center overflow-hidden px-6 pb-[100px]",
+                      inlineDraftLayout ? null : cn("overflow-hidden", popupDraftLayout ? "items-start px-6 pt-4" : appPanelOpen ? "items-center px-3" : "items-center px-6 pb-[100px]"),
                     )}>
                       <div className={cn(
                         "flex max-h-full w-full flex-col items-center gap-3 text-center",

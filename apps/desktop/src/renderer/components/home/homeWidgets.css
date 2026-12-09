@@ -8,8 +8,7 @@
 
 .ade-home-edit-bar { display: flex; gap: 8px; align-items: center; }
 .ade-home-look-anchor { position: relative; }
-/* Placed by AnchoredMenu (position, offset and stacking). */
-/* The panel itself is `.kit-popover` (surfaceKit.css). */
+/* Placed by AnchoredMenu (position, offset and stacking); the panel itself is `.kit-popover` (surfaceKit.css). */
 .ade-home-look {
   width: 300px;
   display: flex;
@@ -189,8 +188,6 @@
 .ade-picker-size .kit-num { font-size: 10.5px; color: var(--kit-text-3); }
 .ade-picker-size:hover { background: var(--kit-hover); color: var(--color-fg); }
 .ade-picker-size[aria-checked="true"] { border-color: color-mix(in srgb, var(--color-accent) 70%, transparent); background: color-mix(in srgb, var(--color-accent) 12%, transparent); color: var(--color-fg); }
-.ade-picker-size-glyph rect { fill: color-mix(in srgb, var(--color-fg) 14%, transparent); }
-.ade-picker-size-glyph rect[data-on] { fill: var(--color-accent); }
 .ade-picker-detail-foot { display: flex; align-items: center; justify-content: space-between; gap: 14px; min-height: 34px; }
 .ade-picker-fit { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--kit-text-2); }
 .ade-picker-fit[data-tone="ok"] svg { color: var(--kit-ok); }

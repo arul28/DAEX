@@ -1,4 +1,5 @@
 import { useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { SizeGlyph } from "./SizeGlyph";
 import { ArrowLeft, CheckCircle, MagnifyingGlass, Plus, SquaresFour, Warning } from "@phosphor-icons/react";
 import { Dialog } from "../ui/dialog";
 import { HomeRenderWidgetContext } from "./homeData";
@@ -143,24 +144,6 @@ function LivePreview({ type, cls, metrics, stageWidth, stageHeight }: { type: Ho
   );
 }
 
-/** A class's shape as a tiny cell diagram, the way a widget gallery shows it. The project page's size menu uses it too. */
-export function SizeGlyph({ span, className = "ade-picker-size-glyph" }: { span: Span; className?: string }) {
-  return (
-    <svg viewBox="0 0 22 22" width="22" height="22" aria-hidden className={className}>
-      {[0, 1].map((row) => [0, 1].map((col) => (
-        <rect
-          key={`${row}-${col}`}
-          x={1 + col * 11}
-          y={1 + row * 11}
-          width="9"
-          height="9"
-          rx="2"
-          data-on={col < span.w && row < span.h ? "true" : undefined}
-        />
-      )))}
-    </svg>
-  );
-}
 
 type AddPlan =
   | { kind: "fits" }

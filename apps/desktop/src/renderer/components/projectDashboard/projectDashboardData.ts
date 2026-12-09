@@ -48,7 +48,7 @@ type ProjectHomeReport = {
   prs: readonly PrSummary[];
 };
 
-export type SourceIssue = {
+type SourceIssue = {
   key: string;
   label: string;
   title: string;
@@ -253,7 +253,6 @@ export type ProjectDashboardDataContextValue = {
 
 const ProjectDashboardDataContext = createContext<ProjectDashboardDataContextValue | null>(null);
 
-
 type SnapshotArgs = Parameters<typeof useProjectDashboardSnapshot>[0];
 
 /**
@@ -284,6 +283,16 @@ function useMinuteTick(running: boolean): number {
     };
   }, [running]);
   return minute;
+}
+
+/**
+ * A read that fails because the project's machine is offline, or runs an
+ * older DAEX without this read, is an expected state, not a bug: the widget
+ * shows it, and nothing is reported.
+ */
+export function isExpectedReadFailure(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /offline|not connected|unreachable|unknown action|not allowed|no handler|unsupported/i.test(message);
 }
 
 export type PinnedRead<T> = {
@@ -339,7 +348,9 @@ export function usePinnedActiveRead<T>(
       })
       .catch((error: unknown) => {
         if (requestRef.current !== request) return;
-        captureError(error, { tags: { surface: "project-dashboard", read: label }, handled: true, level: "warning" });
+        if (!isExpectedReadFailure(error)) {
+          captureError(error, { tags: { surface: "project-dashboard", read: label }, handled: true, level: "warning" });
+        }
         setState((current) => ({ key, data: current.key === key ? current.data : null, failed: true }));
       });
   }, [key, copyKey, label, minIntervalMs]);
@@ -496,7 +507,10 @@ function samePath(a: string | null | undefined, b: string | null | undefined): b
  * tokens. Reloads on usage updates while the page is in view; an update
  * while it is hidden waits until it is in view again.
  */
-function useProjectUsageStats(enabled: boolean, live: boolean, projectRoot: string | null): { stats: AdeUsageStats | null; failed: boolean } {
+function useProjectUsageStats(enabled: boolean, live: boolean, projectRoot: string | null, pin: OpenProjectBinding | null): { stats: AdeUsageStats | null; failed: boolean } {
+  const pinRef = useRef(pin);
+  pinRef.current = pin;
+  const pinKey = pin?.key ?? null;
   const [state, setState] = useState<{ stats: AdeUsageStats | null; failed: boolean }>({ stats: null, failed: false });
   const requestRef = useRef(0);
   const liveRef = useRef(live);
@@ -513,7 +527,8 @@ function useProjectUsageStats(enabled: boolean, live: boolean, projectRoot: stri
     }
     const load = () => {
       const request = ++requestRef.current;
-      getStats({ preset: "all", scope: "project" })
+      // The project's own machine answers for its usage.
+      getStats({ preset: "all", scope: "project" }, pinRef.current)
         .then((result) => {
           if (requestRef.current === request) setState({ stats: result ?? null, failed: false });
         })
@@ -533,7 +548,7 @@ function useProjectUsageStats(enabled: boolean, live: boolean, projectRoot: stri
       requestRef.current += 1;
       unsubscribe?.();
     };
-  }, [enabled, projectRoot]);
+  }, [enabled, projectRoot, pinKey]);
   useEffect(() => {
     if (!live || !staleRef.current) return;
     staleRef.current = false;
@@ -585,11 +600,11 @@ export function useProjectDashboardSnapshot(args: {
   const heldItems = useRef<ActivityItems>(NO_ITEMS);
   const activityItems = useActivityStore((s) => (live ? s.itemsById : heldItems.current));
   heldItems.current = activityItems;
-  const prs = usePullRequests(domains.has("prs") ? projectRoot : null);
   // Pull requests stay loaded while the page is hidden (the loader reloads on
   // PR events, debounced and shared with the PRs tab), so coming back shows
   // them at once instead of an empty card.
-  const usageRead = useProjectUsageStats(domains.has("usage"), live, projectRoot);
+  const prs = usePullRequests(domains.has("prs") ? projectRoot : null);
+  const usageRead = useProjectUsageStats(domains.has("usage"), live, projectRoot, projectBinding);
 
   const localKind: MachineKind = projectBinding?.kind === "remote" ? "remote" : "local";
   const localName = projectBinding?.kind === "remote" ? projectBinding.runtimeName || "Remote" : thisMachineName;

@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useMemo, useRef } from "react";
 import { Camera, Cpu, DeviceMobile, Globe, Play, Robot, TerminalWindow } from "@phosphor-icons/react";
 import type { ComputerUseArtifactView, DevServerRecord, OpenProjectBinding } from "../../../../shared/types";
 import { laneDisplayName } from "../../../../shared/laneDisplayName";
@@ -17,7 +17,7 @@ import { scoutRoute, useOpenProjectNote } from "../../bots/useMainScout";
 import { ChatRuntimeScopeProvider } from "../../chat/ChatRuntimeScope";
 import { isVideoArtifact, useArtifactPreview } from "../../chat/useArtifactPreview";
 import { usePinnedActiveRead, useProjectDashboardData } from "../projectDashboardData";
-import { ProjectWidgetCard, WidgetReadState, type ProjectWidgetProps, WidgetList, LIST_RENDER_CAP } from "./ProjectWidgetCard";
+import { ProjectWidgetCard, WidgetMoreFooter, WidgetReadState, useTileOverflow, type ProjectWidgetProps, WidgetList, LIST_RENDER_CAP } from "./ProjectWidgetCard";
 import { Gauge, MachineGlyph, Meter } from "./visuals";
 
 // ── Scouts: each scout's face, what it is doing, and whether it waits on you ──
@@ -136,7 +136,7 @@ export function RunningHereWidget({ item, expanded }: ProjectWidgetProps) {
   return (
     <ProjectWidgetCard icon={TerminalWindow} title="Running here" count={rows.length || null} expanded={expanded}>
       {shown.length === 0 ? (
-        <WidgetReadState data={data} failed={failed} retry={retry} loading="Looking for running servers…" empty="No dev server or simulator is running." />
+        <WidgetReadState loaded={data != null} failed={failed} retry={retry} loading="Looking for running servers…" empty="No dev server or simulator is running." />
       ) : (
         <WidgetList item={item} expanded={expanded} total={rows.length}>
           {shown.map((row) =>
@@ -209,13 +209,15 @@ async function readProof(pin: OpenProjectBinding | null): Promise<ComputerUseArt
   return rows.filter((row) => row.workflowState !== "dismissed" && (row.kind === "screenshot" || row.kind === "video_recording"));
 }
 
-export function LatestProofWidget({ expanded }: ProjectWidgetProps) {
+export function LatestProofWidget({ item, expanded }: ProjectWidgetProps) {
   const { actions, active } = useProjectDashboardData();
   const pin = useAppStore((s) => s.projectBinding);
   const { data: artifacts, failed, retry } = usePinnedActiveRead("latest-proof", readProof, active, "");
 
   const rows = artifacts ?? [];
   const shown = rows.slice(0, expanded ? 24 : 8);
+  const gridRef = useRef<HTMLDivElement | null>(null);
+  const more = useTileOverflow(gridRef, rows.length, shown.length) && !expanded;
   const openFor = (artifact: ComputerUseArtifactView) => {
     const chat = artifact.links.find((link) => link.ownerKind === "chat_session");
     if (chat) actions.openChat(chat.ownerId);
@@ -224,14 +226,15 @@ export function LatestProofWidget({ expanded }: ProjectWidgetProps) {
   return (
     <ProjectWidgetCard icon={Camera} title="Latest proof" count={rows.length || null} expanded={expanded}>
       {shown.length === 0 ? (
-        <WidgetReadState data={artifacts} failed={failed} retry={retry} loading="Reading proof…" empty="No screenshots or recordings yet." />
+        <WidgetReadState loaded={artifacts != null} failed={failed} retry={retry} loading="Reading proof…" empty="No screenshots or recordings yet." />
       ) : (
         <ChatRuntimeScopeProvider pin={pin} binding={pin} laneId={null} sessionId={null}>
-          <div className="pdw-proof-grid" data-expanded={expanded ? "true" : undefined}>
+          <div ref={gridRef} className="pdw-proof-grid" data-expanded={expanded ? "true" : undefined} data-more={more ? "true" : undefined}>
             {shown.map((artifact) => (
               <ProofTile key={artifact.id} artifact={artifact} onOpen={() => openFor(artifact)} />
             ))}
           </div>
+          {more ? <WidgetMoreFooter item={item} total={rows.length} /> : null}
         </ChatRuntimeScopeProvider>
       )}
     </ProjectWidgetCard>
@@ -247,27 +250,29 @@ function memoryPct(stats: MachineStats): number | null {
   return totalBytes > 0 ? ((totalBytes - availableBytes) / totalBytes) * 100 : null;
 }
 
-export function MachineHealthWidget({ expanded }: ProjectWidgetProps) {
+export function MachineHealthWidget({ item, expanded }: ProjectWidgetProps) {
   const { active } = useProjectDashboardData();
   const { machines } = useProjectMachines(active);
   const holders = useMemo(() => machines.filter((machine) => machine.hasRepo !== false), [machines]);
   const requests = useMemo(() => holders.filter((m) => m.online).map((m) => ({ id: m.machineId, pin: m.pin })), [holders]);
   const { stats } = useMachineStatsMap(requests, active);
   const shown = holders.slice(0, expanded ? holders.length : 6);
+  const gridRef = useRef<HTMLDivElement | null>(null);
+  const more = useTileOverflow(gridRef, holders.length, shown.length) && !expanded;
 
   return (
     <ProjectWidgetCard icon={Cpu} title="Machine health" count={holders.length || null} expanded={expanded}>
       {shown.length === 0 ? (
         <div className="pd-empty">No machine holds this project yet.</div>
       ) : (
-        <div className="pdw-machines">
+        <div ref={gridRef} className="pdw-machines" data-more={more ? "true" : undefined}>
           {shown.map((machine) => {
             const reading = stats.get(machine.machineId);
             const kind = machine.isAdeCloud ? "cloud" : machine.isThisMachine ? "local" : "remote";
             const mem = reading ? memoryPct(reading) : null;
             const diskPct = reading?.disk && reading.disk.totalBytes > 0 ? ((reading.disk.totalBytes - reading.disk.freeBytes) / reading.disk.totalBytes) * 100 : null;
             return (
-              <div key={machine.machineId} className="pdw-machine" data-online={machine.online ? "true" : "false"}>
+              <div key={machine.machineId} className="pdw-machine-tile" data-online={machine.online ? "true" : "false"}>
                 <div className="pdw-machine-head">
                   <MachineGlyph kind={kind} size={12} />
                   <span className="pdw-machine-name">{machine.machineName}</span>
@@ -297,6 +302,7 @@ export function MachineHealthWidget({ expanded }: ProjectWidgetProps) {
           })}
         </div>
       )}
+      {more ? <WidgetMoreFooter item={item} total={holders.length} /> : null}
     </ProjectWidgetCard>
   );
 }

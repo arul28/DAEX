@@ -244,6 +244,11 @@ button.kit-row:hover, a.kit-row:hover, label.kit-row:hover { background: var(--k
 .kit-dot[data-state="crit"] { background: var(--kit-crit); }
 .kit-dot[data-state="accent"] { background: var(--color-accent); }
 
+/* A widget size as a 2×2 cell diagram (home/SizeGlyph.tsx). */
+.kit-size-glyph { flex: none; }
+.kit-size-glyph rect { fill: color-mix(in srgb, var(--color-fg) 14%, transparent); }
+.kit-size-glyph rect[data-on] { fill: var(--color-accent); }
+
 /* A small floating panel (placed by AnchoredMenu): Home's edit popovers and
    the project page's settings and size menus. */
 .kit-popover {
