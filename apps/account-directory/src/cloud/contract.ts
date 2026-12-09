@@ -851,12 +851,70 @@ export type CloudComputerActivityReport = {
    * an older brain leave it out; one with no session keeps nothing.
    */
   drive?: CloudMacDriveReport & { session: string };
+  /**
+   * Lightweight CPU and memory snapshot reported by the computer's brain
+   * (piggybacked on the keep-awake check). Primary live source on DAEX Cloud
+   * Macs (which have no provider metrics API) and fallback on Linux. An older
+   * brain leaves it out.
+   */
+  resources?: CloudComputerResourcesReport;
 };
 
 export type CloudMacDriveReport = { usedBytes: number; totalBytes: number };
 
+/** Lightweight CPU and memory snapshot sent by the computer's brain. */
+export type CloudComputerResourcesReport = {
+  /** Whole-machine or container CPU usage 0..100%. */
+  cpuPercent: number;
+  /** Memory currently used, in bytes. */
+  memoryUsedBytes: number;
+  /** Total memory visible to the computer, in bytes. */
+  memoryTotalBytes: number;
+  /** Timestamp (ms) when the snapshot was taken. */
+  at: number;
+};
+
+/** One time-series point for a live sparkline (timestamp ms + numeric value). */
+export type CloudMetricSample = { at: number; value: number };
+
 /** How hard a computer pushes one of its limits, as the provider reads it. */
 export type CloudResourcePressure = "healthy" | "pressure" | "critical";
+
+/** Provider resource verdicts across CPU, memory, disk, and overall. */
+export type CloudComputerVerdicts = {
+  cpu: CloudResourcePressure | null;
+  memory: CloudResourcePressure | null;
+  disk: CloudResourcePressure | null;
+  overall: CloudResourcePressure | null;
+};
+
+/** Live CPU utilization with optional downsampled 1-hour history (max 24 points). */
+export type CloudComputerCpuStatus = {
+  percent: number;
+  cores: number | null;
+  at: number;
+  history?: CloudMetricSample[];
+};
+
+/** Live memory utilization in bytes with optional downsampled 1-hour history (max 24 points). */
+export type CloudComputerMemoryStatus = {
+  usedBytes: number;
+  limitBytes: number | null;
+  at: number;
+  history?: CloudMetricSample[];
+};
+
+/**
+ * Server-computed estimated cost of the current awake run so far (milli-credits),
+ * accounting for free-wake windows and mid-run rate changes. Clients may tick
+ * forward from `computedAt` at `rateMilliPerHour` while the status card is open.
+ */
+export type CloudComputerRunCost = {
+  accruedMilli: number;
+  rateMilliPerHour: number;
+  computedAt: number;
+  estimated: boolean;
+};
 
 /**
  * One lane computer's live facts for its status menu (`GET .../status`),
@@ -888,6 +946,14 @@ export type CloudComputerStatus = {
    * drive's size), null when it isn't running or this run sent none yet.
    */
   disk: { usedBytes: number; limitBytes: number | null; at: number } | null;
+  /** Provider resource verdicts across CPU, memory, disk, and overall. Absent on older servers. */
+  verdicts?: CloudComputerVerdicts | null;
+  /** Live CPU utilization + downsampled 1h sparkline while running. Absent on older servers. */
+  cpu?: CloudComputerCpuStatus | null;
+  /** Live RAM utilization + downsampled 1h sparkline while running. Absent on older servers. */
+  memoryUsage?: CloudComputerMemoryStatus | null;
+  /** Server-computed cost accrued during this awake run so far. Absent on older servers. */
+  runCost?: CloudComputerRunCost | null;
   readAt: number;
 };
 
