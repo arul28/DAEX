@@ -144,6 +144,7 @@ struct CloudSettingsPage: View {
 
   var body: some View {
     CloudDashboardScreen(store: store, onClose: nil, pushes: true)
+      .settingsPageClose()
       .task { await store.load() }
       .cloudLaneActionsHost()
   }

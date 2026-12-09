@@ -944,6 +944,13 @@ final class MachineFleet: ObservableObject {
       }
       machines = next
       if rostersChanged { scheduleProjectMachinesUpdate() }
+      // If the focused machine is already offline past its reconnect window
+      // and a fleet machine just came live (or published its matching roster),
+      // trigger automatic failover without any polling timer.
+      if let syncService, !syncService.focusedMachineListsWork,
+         next.contains(where: { $0.state == .live }) {
+        syncService.attemptOfflineFailoverIfNeeded(now: now)
+      }
     }
   }
 

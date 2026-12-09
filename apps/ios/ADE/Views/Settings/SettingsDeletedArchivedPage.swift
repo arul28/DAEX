@@ -62,11 +62,6 @@ struct SettingsDeletedArchivedPage: View {
   var body: some View {
     List {
       Section {
-        if let subtitle = SettingsRoute.deletedArchived.subtitle {
-          ADESettingsPageIntro(text: subtitle)
-            .padding(.bottom, 4)
-            .modifier(DeletedArchivedTopRow())
-        }
         ADEKitSegmented(selection: $tab, options: [
           (value: DeletedArchivedTab.recentlyDeleted, title: "Recently deleted"),
           (value: DeletedArchivedTab.archive, title: "Archive"),
@@ -149,7 +144,9 @@ private struct DeletedArchivedTopRow: ViewModifier {
   func body(content: Content) -> some View {
     content
       .listRowBackground(Color.clear)
-      .listRowInsets(EdgeInsets(top: 4, leading: 2, bottom: 4, trailing: 2))
+      // No side inset of its own: the list's 16pt content margin already
+      // lines these up with the panels below, as on every `ADESettingsPage`.
+      .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
       .listRowSeparator(.hidden)
   }
 }

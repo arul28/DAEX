@@ -225,7 +225,7 @@ extension LanesTabView {
           LaneMachineFilterChip(
             title: focusedMachineName,
             symbol: machineSymbol(machineKey: syncService.focusedMachineKey, name: focusedMachineName),
-            liveDot: true,
+            liveDot: syncService.connectionState == .connected,
             selected: machineFilter == .focused
           ) {
             machineFilter = machineFilter == .focused ? .all : .focused
@@ -440,6 +440,7 @@ extension LanesTabView {
   /// its tint instead.
   @ViewBuilder
   func archiveOrRestoreButton(_ snapshot: LaneListSnapshot, archiveRole: ButtonRole? = nil) -> some View {
+    let laneLive = canRunLiveActions(for: snapshot.lane.id)
     if snapshot.lane.laneType != "primary" {
       if snapshot.lane.archivedAt == nil {
         Button(role: archiveRole) {
@@ -447,14 +448,14 @@ extension LanesTabView {
         } label: {
           Label("Archive", systemImage: "archivebox")
         }
-        .disabled(!canRunLiveActions)
+        .disabled(!laneLive)
       } else {
         Button {
           Task { await restoreLane(snapshot) }
         } label: {
           Label("Restore", systemImage: "tray.and.arrow.up")
         }
-        .disabled(!canRunLiveActions)
+        .disabled(!laneLive)
       }
     }
   }
@@ -814,6 +815,7 @@ extension LanesTabView {
     // Color and archive run on the lane's computer.
     let resting = laneRestsOnCloud(snapshot.lane.id, sync: syncService)
     if !resting {
+      let laneLive = canRunLiveActions(for: snapshot.lane.id)
       ADEMenu {
         ForEach(LaneColorPalette.entries) { entry in
           let used = LaneColorPalette.colorsInUse(amongLanes: laneSnapshots.map(\.lane), excluding: snapshot.lane.id)
@@ -823,7 +825,7 @@ extension LanesTabView {
           } label: {
             Label(entry.name, systemImage: snapshot.lane.color?.lowercased() == entry.hex.lowercased() ? "checkmark.circle.fill" : "circle.fill")
           }
-          .disabled(isTaken || !canRunLiveActions)
+          .disabled(isTaken || !laneLive)
         }
       } label: {
         Label("Color", systemImage: "paintpalette")

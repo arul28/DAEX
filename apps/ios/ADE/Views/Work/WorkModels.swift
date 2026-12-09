@@ -2790,6 +2790,9 @@ struct WorkChatEnvelope: Identifiable, Equatable {
   /// byte offset (`AgentChatEventEnvelope.omittedRowOffset`). Part of `id` and
   /// of the merge key, so two stand-ins that read the same both stay.
   var omittedRowOffset: Int?
+  /// Display-only neighbor sequence anchor copied from `AgentChatEventEnvelope`
+  /// so omitted-history warnings stay beside their missing row in strict weak order.
+  var omittedRowAnchorSequence: Int? = nil
   /// Set on an `error` whose `errorInfo.agentCli` says the chat's agent is
   /// signed out (category `unauthenticated`): the agent id, e.g. `claude`.
   /// The event keeps only the presented text; the sign-in card reads this.

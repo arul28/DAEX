@@ -15,6 +15,7 @@ private let settingsLanesLog = Logger(subsystem: "com.ade.ios", category: "Setti
 struct SettingsLanesPage: View {
   let syncService: SyncService
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
+  @ObservedObject private var account = AccountService.shared
 
   @State private var defaults: NewLaneDefaultsSnapshot?
   @State private var defaultsError: String?
@@ -30,6 +31,27 @@ struct SettingsLanesPage: View {
   @State private var templatesError: String?
   @State private var defaultTemplateId: String?
   @State private var savingTemplate = false
+  @State private var templateDraft: LaneTemplateDraft?
+
+  // Account-synced PR settings (`prs.deeplinkFooter` on `all`; repo-scoped
+  // `prs.transcriptGists`, `prs.pollIntervalSeconds`, `prs.autoMapByBranch` on `repoKey`).
+  @State private var prSettingsLoaded = false
+  @State private var prSettingsError: String?
+  @State private var prDeeplinkFooter = true
+  @State private var prTranscriptGists = false
+  @State private var prAutoMapByBranch = true
+  @State private var prPollIntervalSeconds = 60
+  @State private var savingPrSetting = false
+  @State private var prScopeGeneration = 0
+
+  struct LaneTemplateDraft: Identifiable {
+    let id: String
+    var name: String
+    var description: String
+    var setupCommands: [String]
+    let existing: LaneTemplate?
+    var isNew: Bool { existing == nil }
+  }
 
   /// The primary lane's checkout lists the branches a lane can start from.
   @State private var branchListLaneId: String?
@@ -52,7 +74,18 @@ struct SettingsLanesPage: View {
       } else {
         newLanesSection
         templateSection
+        if account.isSignedIn {
+          pullRequestsSection
+        }
       }
+    }
+    .sheet(item: $templateDraft) { draft in
+      SettingsLaneTemplateEditorSheet(
+        draft: draft,
+        canDelete: !draft.isNew && syncService.supportsRemoteAction("lanes.deleteTemplate"),
+        onSave: { updated in await commitSaveTemplate(updated) },
+        onDelete: { id in await commitDeleteTemplate(id) }
+      )
     }
     .navigationDestination(isPresented: $branchPickerPresented) {
       SettingsLaneBranchPicker(
@@ -165,14 +198,14 @@ struct SettingsLanesPage: View {
     let current: String = {
       switch start.from {
       case .default: return "Default branch"
-      case .primary: return "Primary lane's branch"
+      case .primary: return "Main checkout's branch"
       case .branch: return "A specific branch"
       }
     }()
     return ADESettingsRow(
       title: "Start from",
       hint: source.isEmpty
-        ? "The primary lane has no branch checked out. New lanes can't start from it until it's on a branch."
+        ? "Main checkout has no branch checked out. New lanes can't start from it until it's on a branch."
         : laneStartSentence(start.on, sourceBranch: source, subject: "New lanes")
     ) {
       ADEMenu {
@@ -189,7 +222,7 @@ struct SettingsLanesPage: View {
         )) {
           Text(defaultBranch.isEmpty ? "Default branch" : "Default branch (\(defaultBranch))")
             .tag(LaneStart.From.default)
-          Text(primaryBranch.isEmpty ? "Primary lane's branch" : "Primary lane's branch (\(primaryBranch))")
+          Text(primaryBranch.isEmpty ? "Main checkout's branch" : "Main checkout's branch (\(primaryBranch))")
             .tag(LaneStart.From.primary)
           Text("A specific branch…")
             .tag(LaneStart.From.branch)
@@ -310,30 +343,67 @@ struct SettingsLanesPage: View {
 
   // MARK: - Template
 
+  private var canSaveTemplates: Bool { syncService.supportsRemoteAction("lanes.saveTemplate") }
+
+  private var newTemplateRow: some View {
+    ADESettingsActionRow(title: "New template", symbol: "plus") {
+      templateDraft = LaneTemplateDraft(
+        id: "tpl-\(UUID().uuidString.prefix(8).lowercased())",
+        name: "",
+        description: "",
+        setupCommands: [],
+        existing: nil
+      )
+    }
+  }
+
   private var templateSection: some View {
-    ADESettingsSection("Template", hint: "Set up new lanes the same way: copy files in, install packages, run a script.", symbol: "doc.on.doc", tint: .blue) {
+    ADESettingsSection("Templates", hint: "Set up new lanes the same way: copy files in, install packages, run a script.", symbol: "doc.on.doc", tint: .blue) {
       if !syncService.supportsRemoteAction("lanes.listTemplates") {
         ADESettingsNotice(message: SettingsPageCopy.updateADE(on: machine))
       } else if let templates {
-        if templates.isEmpty {
-          ADESettingsRows {
+        ADESettingsRows {
+          if templates.isEmpty {
             ADESettingsRow(
               "No templates yet",
-              hint: "A template says which files get copied in, what gets installed, and what script runs. Make one on your computer in Settings › Lanes."
+              hint: "A template says which files get copied in, what gets installed, and what script runs."
             )
-          }
-        } else {
-          ADESettingsRows {
+          } else {
+            // The picker and the templates it picks from, in one panel: two
+            // left a gap between a choice and the list it reads from.
             defaultTemplateRow(templates)
-          }
-          ADESettingsRows {
             ForEach(templates) { template in
-              ADESettingsRow(title: template.name, hint: template.description) {
-                if template.id == defaultTemplateId {
-                  ADEKitTag(text: "Default")
+              if canSaveTemplates {
+                Button {
+                  templateDraft = LaneTemplateDraft(
+                    id: template.id,
+                    name: template.name,
+                    description: template.description ?? "",
+                    setupCommands: template.setupScriptCommands,
+                    existing: template
+                  )
+                } label: {
+                  ADESettingsRow(title: template.name, hint: template.description, symbol: "doc.on.doc", tint: .blue) {
+                    HStack(spacing: 6) {
+                      if template.id == defaultTemplateId {
+                        ADEKitTag(text: "Default")
+                      }
+                      ADESettingsChevron()
+                    }
+                  }
+                }
+                .buttonStyle(ADEKitRowButtonStyle())
+              } else {
+                ADESettingsRow(title: template.name, hint: template.description, symbol: "doc.on.doc", tint: .blue) {
+                  if template.id == defaultTemplateId {
+                    ADEKitTag(text: "Default")
+                  }
                 }
               }
             }
+          }
+          if canSaveTemplates {
+            newTemplateRow
           }
         }
       } else if let templatesError {
@@ -346,6 +416,196 @@ struct SettingsLanesPage: View {
         ADESettingsRows {
           ADESettingsLoadingRow(title: "Loading templates…")
         }
+      }
+    }
+  }
+
+  private func commitSaveTemplate(_ draft: LaneTemplateDraft) async -> String? {
+    guard let projectId = syncService.activeProjectId else { return "No active project." }
+    do {
+      _ = try await syncService.saveLaneTemplate(
+        existing: draft.existing,
+        id: draft.id,
+        name: draft.name,
+        description: draft.description,
+        setupCommands: draft.setupCommands
+      )
+      await loadTemplates(projectId)
+      toast = ADEToastMessage(text: draft.isNew ? "Template created" : "Template saved")
+      return nil
+    } catch {
+      return SyncUserFacingError.message(for: error)
+    }
+  }
+
+  private func commitDeleteTemplate(_ templateId: String) async -> String? {
+    guard let projectId = syncService.activeProjectId else { return "No active project." }
+    do {
+      _ = try await syncService.deleteLaneTemplate(templateId)
+      await loadTemplates(projectId)
+      toast = ADEToastMessage(text: "Template deleted")
+      return nil
+    } catch {
+      return SyncUserFacingError.message(for: error)
+    }
+  }
+
+  // MARK: - Pull requests (account-synced `prs.*`)
+
+  private static let prIntervalChoices: [(seconds: Int, label: String)] = [
+    (30, "30 seconds"),
+    (60, "1 minute"),
+    (120, "2 minutes"),
+    (300, "5 minutes"),
+  ]
+
+  /// Repository scope for per-repo PR settings (`prs.transcriptGists`,
+  /// `prs.autoMapByBranch`, `prs.pollIntervalSeconds`), matching
+  /// `projectConfigAccountKeys.ts`. `prs.deeplinkFooter` lives on `"all"`.
+  private var prRepoScope: String? {
+    guard let project = syncService.activeProject else { return nil }
+    return AccountProjectIdentity(folder: project)?.repoKey
+  }
+
+  private var prLoadTaskKey: String {
+    "\(account.identity?.userId ?? "-"):\(syncService.activeProjectId ?? "-"):\(prRepoScope ?? "-")"
+  }
+
+  private func prBoolBinding(
+    scope: String,
+    key: String,
+    get: @escaping () -> Bool,
+    set: @escaping (Bool) -> Void
+  ) -> Binding<Bool> {
+    Binding(
+      get: get,
+      set: { value in
+        savePrSetting(scope: scope, key: key, value: value) { set(value) } revert: { set(!value) }
+      }
+    )
+  }
+
+  private var pullRequestsSection: some View {
+    ADESettingsSection(
+      "Pull requests",
+      hint: prRepoScope == nil
+        ? "Account default across your computers."
+        : "Synced across your account for this repository.",
+      symbol: "arrow.triangle.pull",
+      tint: .violet
+    ) {
+      if let prSettingsError {
+        ADESettingsNotice(
+          message: prSettingsError,
+          actionTitle: "Try again",
+          action: { Task { await loadPrSettings() } }
+        )
+      } else if !prSettingsLoaded {
+        ADESettingsRows {
+          ADESettingsLoadingRow(title: "Loading PR settings…")
+        }
+      } else {
+        ADESettingsRows {
+          ADESettingsToggleRow(
+            title: "Include \(Brand.name) link in PRs",
+            hint: "Adds a deep link back to the lane in PR descriptions",
+            isOn: prBoolBinding(scope: "all", key: "prs.deeplinkFooter", get: { prDeeplinkFooter }, set: { prDeeplinkFooter = $0 }),
+            disabled: savingPrSetting
+          )
+          if let repoScope = prRepoScope {
+            ADESettingsToggleRow(
+              title: "Attach chat transcripts",
+              hint: "Publish a secret gist linked in the PR body — anyone with the link can read it",
+              isOn: prBoolBinding(scope: repoScope, key: "prs.transcriptGists", get: { prTranscriptGists }, set: { prTranscriptGists = $0 }),
+              disabled: savingPrSetting
+            )
+            ADESettingsToggleRow(
+              title: "Auto-match PRs by branch",
+              hint: "Link lanes automatically when a PR opens on their branch",
+              isOn: prBoolBinding(scope: repoScope, key: "prs.autoMapByBranch", get: { prAutoMapByBranch }, set: { prAutoMapByBranch = $0 }),
+              disabled: savingPrSetting
+            )
+            ADESettingsRow(title: "Check for PR updates", hint: "How often computers poll GitHub checks") {
+              ADEMenu {
+                ForEach(Self.prIntervalChoices, id: \.seconds) { choice in
+                  Button {
+                    let previous = prPollIntervalSeconds
+                    savePrSetting(scope: repoScope, key: "prs.pollIntervalSeconds", value: choice.seconds) {
+                      prPollIntervalSeconds = choice.seconds
+                    } revert: {
+                      prPollIntervalSeconds = previous
+                    }
+                  } label: {
+                    if prPollIntervalSeconds == choice.seconds {
+                      Label(choice.label, systemImage: "checkmark")
+                    } else {
+                      Text(choice.label)
+                    }
+                  }
+                }
+              } label: {
+                ADESettingsMenuLabel(
+                  text: Self.prIntervalChoices.first(where: { $0.seconds == prPollIntervalSeconds })?.label ?? "\(prPollIntervalSeconds)s"
+                )
+              }
+              .disabled(savingPrSetting)
+            }
+          }
+        }
+      }
+    }
+    .task(id: prLoadTaskKey) {
+      await loadPrSettings()
+    }
+  }
+
+  private func loadPrSettings() async {
+    prScopeGeneration &+= 1
+    let gen = prScopeGeneration
+    savingPrSetting = false
+    guard account.isSignedIn, let userId = account.identity?.userId else { return }
+    let projectId = syncService.activeProjectId
+    let repoScope = prRepoScope
+    prSettingsLoaded = false
+    prSettingsError = nil
+    let client = AccountSettingsClient()
+    do {
+      async let allValues = client.readAll(scope: "all")
+      async let repoValues: [String: Any] = repoScope != nil ? client.readAll(scope: repoScope!) : [:]
+      let (all, repo) = try await (allValues, repoValues)
+      guard prScopeGeneration == gen, account.identity?.userId == userId, syncService.activeProjectId == projectId else { return }
+      prDeeplinkFooter = (all["prs.deeplinkFooter"] as? Bool) ?? true
+      prTranscriptGists = (repo["prs.transcriptGists"] as? Bool) ?? false
+      prAutoMapByBranch = (repo["prs.autoMapByBranch"] as? Bool) ?? true
+      if let seconds = repo["prs.pollIntervalSeconds"] as? Int, seconds > 0 {
+        prPollIntervalSeconds = seconds
+      } else {
+        prPollIntervalSeconds = 60
+      }
+      prSettingsLoaded = true
+    } catch {
+      guard prScopeGeneration == gen, account.identity?.userId == userId, syncService.activeProjectId == projectId else { return }
+      settingsLanesLog.notice("pr_settings.load_failed error=\(error.localizedDescription, privacy: .public)")
+      prSettingsError = error.localizedDescription
+    }
+  }
+
+  private func savePrSetting(scope: String, key: String, value: Any, apply: @escaping () -> Void, revert: @escaping () -> Void) {
+    guard !savingPrSetting else { return }
+    let gen = prScopeGeneration
+    apply()
+    savingPrSetting = true
+    Task {
+      defer {
+        if prScopeGeneration == gen { savingPrSetting = false }
+      }
+      do {
+        try await AccountSettingsClient().write(scope: scope, key: key, value: value)
+      } catch {
+        settingsLanesLog.notice("pr_settings.save_failed key=\(key, privacy: .public) error=\(error.localizedDescription, privacy: .public)")
+        guard prScopeGeneration == gen else { return }
+        revert()
+        toast = ADEToastMessage(text: "Couldn't save PR setting", kind: .failure)
       }
     }
   }
@@ -605,6 +865,146 @@ private struct SettingsLaneBranchPicker: View {
       branches = try await syncService.listBranches(laneId: laneId)
     } catch {
       loadError = "Couldn't list the branches. \(SyncUserFacingError.message(for: error))"
+    }
+  }
+}
+
+private struct SettingsLaneTemplateEditorSheet: View {
+  let initial: SettingsLanesPage.LaneTemplateDraft
+  let canDelete: Bool
+  let onSave: (SettingsLanesPage.LaneTemplateDraft) async -> String?
+  let onDelete: (String) async -> String?
+
+  private struct CommandRow: Identifiable {
+    let id = UUID()
+    var text: String
+  }
+
+  @Environment(\.dismiss) private var dismiss
+  @State private var name: String
+  @State private var description: String
+  @State private var commandRows: [CommandRow]
+  @State private var saving = false
+  @State private var confirmDelete = false
+  @State private var errorMessage: String?
+
+  init(
+    draft: SettingsLanesPage.LaneTemplateDraft,
+    canDelete: Bool,
+    onSave: @escaping (SettingsLanesPage.LaneTemplateDraft) async -> String?,
+    onDelete: @escaping (String) async -> String?
+  ) {
+    self.initial = draft
+    self.canDelete = canDelete
+    self.onSave = onSave
+    self.onDelete = onDelete
+    _name = State(initialValue: draft.name)
+    _description = State(initialValue: draft.description)
+    let initialCommands = draft.setupCommands.isEmpty ? [""] : draft.setupCommands
+    _commandRows = State(initialValue: initialCommands.map { CommandRow(text: $0) })
+  }
+
+  private var canSubmit: Bool {
+    !saving && !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+  }
+
+  var body: some View {
+    NavigationStack {
+      Form {
+        if let errorMessage {
+          Section {
+            Text(errorMessage)
+              .font(.system(size: 13))
+              .foregroundStyle(ADEColor.danger)
+          }
+        }
+        Section("Template") {
+          TextField("Name (e.g. Web + DB)", text: $name)
+          TextField("Description (optional)", text: $description)
+        }
+        Section {
+          ForEach($commandRows) { $row in
+            HStack(alignment: .top, spacing: 8) {
+              TextField("Shell command (e.g. npm ci)", text: $row.text, axis: .vertical)
+                .font(.adeMono(13))
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .lineLimit(1...5)
+              if commandRows.count > 1 {
+                Button {
+                  commandRows.removeAll { $0.id == row.id }
+                } label: {
+                  Image(systemName: "minus.circle.fill")
+                    .foregroundStyle(ADEColor.textMuted)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Remove command")
+              }
+            }
+          }
+          Button {
+            commandRows.append(CommandRow(text: ""))
+          } label: {
+            Label("Add command", systemImage: "plus")
+          }
+        } header: {
+          Text("Setup commands")
+        } footer: {
+          Text("Each command runs in order and stops setup if it fails.")
+        }
+        if canDelete {
+          Section {
+            Button("Delete template", role: .destructive) {
+              confirmDelete = true
+            }
+            .disabled(saving)
+          }
+        }
+      }
+      .navigationTitle(initial.isNew ? "New template" : "Edit template")
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) {
+          Button("Cancel") { dismiss() }
+            .disabled(saving)
+        }
+        ToolbarItem(placement: .confirmationAction) {
+          Button(saving ? "Saving…" : "Save") {
+            saving = true
+            errorMessage = nil
+            let updated = SettingsLanesPage.LaneTemplateDraft(
+              id: initial.id,
+              name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+              description: description,
+              setupCommands: commandRows.map(\.text),
+              existing: initial.existing
+            )
+            Task {
+              defer { saving = false }
+              if let err = await onSave(updated) {
+                errorMessage = err
+              } else {
+                dismiss()
+              }
+            }
+          }
+          .disabled(!canSubmit)
+        }
+      }
+      .confirmationDialog("Delete “\(initial.name)”?", isPresented: $confirmDelete, titleVisibility: .visible) {
+        Button("Delete", role: .destructive) {
+          saving = true
+          Task {
+            defer { saving = false }
+            if let err = await onDelete(initial.id) {
+              errorMessage = err
+            } else {
+              dismiss()
+            }
+          }
+        }
+        Button("Cancel", role: .cancel) {}
+      }
     }
   }
 }

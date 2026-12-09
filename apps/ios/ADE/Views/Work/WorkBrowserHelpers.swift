@@ -57,6 +57,7 @@ enum WorkBoardWaitingReason: Hashable {
   case review
   case scheduled
   case subagent
+  case pendingSync
 
   var chipText: String {
     switch self {
@@ -65,6 +66,14 @@ enum WorkBoardWaitingReason: Hashable {
     case .review: return "Waiting for review"
     case .scheduled: return "Wake scheduled"
     case .subagent: return "Subagent working"
+    case .pendingSync: return "Pending sync"
+    }
+  }
+
+  var symbolName: String {
+    switch self {
+    case .pendingSync: return "icloud.and.arrow.up"
+    default: return "clock"
     }
   }
 }

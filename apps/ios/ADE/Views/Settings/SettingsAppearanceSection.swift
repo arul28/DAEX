@@ -11,8 +11,16 @@ struct SettingsAppearanceSection: View {
   }
 
   var body: some View {
-    ADESettingsSection("Mode", hint: "System follows iOS, light by day and dark by night.") {
-      HStack(alignment: .top, spacing: 12) {
+    ADESettingsSection(
+      "Mode",
+      hint: "System follows iOS, light by day and dark by night.",
+      symbol: SettingsRoute.appearance.symbol,
+      tint: SettingsRoute.appearance.tint
+    ) {
+      // The selection ring is drawn 4pt outside each phone, so the row needs
+      // that much clearance on every side or the ring clips on the card's
+      // edge and the top one reads thinner than the sides.
+      HStack(alignment: .top, spacing: 14) {
         ForEach(ADEColorSchemeChoice.allCases) { option in
           SettingsThemeChoice(
             option: option,
@@ -23,9 +31,8 @@ struct SettingsAppearanceSection: View {
           )
         }
       }
-      .padding(.horizontal, 14)
-      .padding(.top, 18)
-      .padding(.bottom, 14)
+      .padding(.horizontal, 16)
+      .padding(.vertical, 18)
       .adeKitCard(padding: nil)
     }
   }
@@ -41,14 +48,25 @@ private struct SettingsThemeChoice: View {
     Button(action: onTap) {
       VStack(spacing: 10) {
         SettingsThemePhone(option: option)
+          // The phone's own hairline, flush with the corner it is clipped to.
           .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-              .strokeBorder(isSelected ? ADEColor.accent : ADEKit.edge, lineWidth: isSelected ? 2.5 : 0.75)
-              .padding(isSelected ? -4 : 0)
+              .strokeBorder(ADEKit.edge, lineWidth: 0.75)
+          )
+          // The selection ring 4pt outside it, at 14 + 4 so its corners stay
+          // concentric with the phone's instead of cutting across them. Always
+          // drawn, clear when not picked, so picking one moves nothing — the
+          // three cards used to shift as the ring grew out of the border.
+          .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+              .strokeBorder(isSelected ? ADEColor.accent : .clear, lineWidth: 2.5)
+              .padding(-4)
           )
         Text(option.label)
           .font(.system(size: 14, weight: isSelected ? .semibold : .regular))
           .foregroundStyle(ADEColor.textPrimary)
+          .lineLimit(1)
+          .minimumScaleFactor(0.85)
         Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
           .font(.system(size: 21, weight: .regular))
           .foregroundStyle(isSelected ? ADEColor.accent : ADEColor.textMuted.opacity(0.7))
