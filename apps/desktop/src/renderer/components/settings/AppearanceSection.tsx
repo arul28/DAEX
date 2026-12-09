@@ -57,6 +57,7 @@ import { backdropThemeFromScene } from "../../scene/scenePalette";
 import { MiniChrome, SANS_FONT_LABELS, UserSceneThumb, gradientSceneBackground } from "./appearanceArt";
 import { AppearanceScheduleSettings } from "./AppearanceScheduleSettings";
 import { SharedSettingsButton } from "./where/SharedSettingsButton";
+import { NewChatPageSettings } from "../projectDashboard/NewChatPageSettings";
 import "./AppearanceSection.css";
 import { AdeWordmark } from "../ui/AdeWordmark";
 import { BRAND } from "../../../shared/brand";
@@ -280,6 +281,10 @@ export function AppearanceSection() {
                 onChange={(reduceMotion) => setInterfacePreferences({ reduceMotion })}
               />
             </div>
+          </ModernSection>
+
+          <ModernSection group="Interface" anchor="new-chat-page" title="New chat page" hint="Where the prompt box goes, and widgets for this project.">
+            <NewChatPageSettings />
           </ModernSection>
 
           <ModernSection group="Interface" anchor="focus-grid-chats" title="Focus grid">

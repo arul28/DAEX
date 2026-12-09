@@ -13090,6 +13090,33 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       getFilesByGithub: async (args: any) => getAdeDbPrSnapshotByGithubCoordinates(args)?.files ?? [],
       getCommitsByGithub: async (args: any) => getAdeDbPrSnapshotByGithubCoordinates(args)?.commits ?? [],
       getActionRunsByGithub: async (args: any) => getAdeDbPrSnapshotByGithubCoordinates(args)?.actionRuns ?? [],
+      // The latest runs on main, for the project page's CI card: a made-up but steady history.
+      getBranchRuns: async (args?: { branch?: string | null; limit?: number }) => {
+        const branch = args?.branch?.trim() || "main";
+        const limit = Math.max(1, Math.min(100, args?.limit ?? 20));
+        const titles = ["Merge #188: automatic lane naming", "Fix flaky e2e on Windows", "Bump provider pins", "Polish Work header", "Merge #184: scout handoff images", "Speed up session list", "Release 1.2.141", "Merge #179: cloud chat cache"];
+        const pattern = "rssfsssssssfssssssss".split("");
+        const runs = Array.from({ length: limit }, (_, i) => {
+          const kind = pattern[i % pattern.length];
+          const at = Date.now() - (i * 3 + 1) * 46 * 60_000;
+          const name = i % 4 === 3 ? "Release checks" : "CI";
+          return {
+            id: 9000 - i,
+            name,
+            workflowPath: name === "CI" ? ".github/workflows/ci.yml" : ".github/workflows/release-checks.yml",
+            status: kind === "r" ? "in_progress" : "completed",
+            conclusion: kind === "r" ? null : kind === "f" ? "failure" : "success",
+            headSha: (0xabc1230 + i).toString(16),
+            commitTitle: titles[i % titles.length],
+            event: "push",
+            runNumber: 4200 - i,
+            htmlUrl: `https://github.com/acme-labs/daex-desktop/actions/runs/${9000 - i}`,
+            createdAt: new Date(at - 11 * 60_000).toISOString(),
+            updatedAt: new Date(at).toISOString(),
+          };
+        });
+        return { branch, runs, unavailableReason: null };
+      },
       getActivityByGithub: async (args: any) => getAdeDbPrSnapshotByGithubCoordinates(args)?.activity ?? [],
       getStatusByGithub: async (args: any) => getAdeDbPrSnapshotByGithubCoordinates(args)?.status ?? null,
       getChecksByGithub: async (args: any) => getAdeDbPrSnapshotByGithubCoordinates(args)?.checks ?? [],

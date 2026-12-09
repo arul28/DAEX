@@ -147,7 +147,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
   },
   pr: {
     read: [
-      "getActionRuns", "getActionRunsByGithub", "getActivity",
+      "getActionRuns", "getActionRunsByGithub", "getBranchRuns", "getActivity",
       "getActivityByGithub", "getWorkflowGraph", "getCheckLog", "getChecks", "getChecksByGithub",
       "getStatusByGithub", "getComments", "getCommentsByGithub", "getCommits",
       "getCommitsByGithub", "getConflictAnalysis", "getDetail", "getDetailBundle",

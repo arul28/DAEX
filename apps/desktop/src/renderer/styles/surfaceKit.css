@@ -244,6 +244,24 @@ button.kit-row:hover, a.kit-row:hover, label.kit-row:hover { background: var(--k
 .kit-dot[data-state="crit"] { background: var(--kit-crit); }
 .kit-dot[data-state="accent"] { background: var(--color-accent); }
 
+/* A widget size as a 2×2 cell diagram (home/SizeGlyph.tsx). */
+.kit-size-glyph { flex: none; }
+.kit-size-glyph rect { fill: color-mix(in srgb, var(--color-fg) 14%, transparent); }
+.kit-size-glyph rect[data-on] { fill: var(--color-accent); }
+
+/* A small floating panel (placed by AnchoredMenu): Home's edit popovers and
+   the project page's settings and size menus. */
+.kit-popover {
+  border-radius: var(--radius-lg);
+  border: 1px solid color-mix(in srgb, var(--color-fg) 12%, transparent);
+  background: color-mix(in srgb, var(--color-bg) 94%, transparent);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  box-shadow: 0 18px 44px -18px rgb(0 0 0 / 65%);
+  font-size: 12.5px;
+  color: var(--color-fg);
+}
+
 /* Segmented control (range toggles, tabs inside a card). */
 .kit-seg {
   display: inline-flex;

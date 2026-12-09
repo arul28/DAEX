@@ -11,9 +11,24 @@
  */
 
 let lastTypingActivityAtMs = -Infinity;
+const typingListeners = new Set<() => void>();
 
 export function noteComposerTypingActivity(): void {
   lastTypingActivityAtMs = performance.now();
+  for (const listener of typingListeners) {
+    listener();
+  }
+}
+
+/**
+ * Subscribes to keystroke notifications from any chat composer without causing
+ * React renders inside the composer itself.
+ */
+export function subscribeComposerTypingActivity(listener: () => void): () => void {
+  typingListeners.add(listener);
+  return () => {
+    typingListeners.delete(listener);
+  };
 }
 
 /**

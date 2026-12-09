@@ -578,7 +578,7 @@ export function isSameProject(left: BotProjectNote | undefined, right: BotProjec
 }
 
 /** The scouts whose project this is, a renamed repository's old addresses included. */
-function scoutsOfProject(registry: Pick<BotRegistryParse, "bots" | "deleted">, project: ProjectNote) {
+export function scoutsOfProject(registry: Pick<BotRegistryParse, "bots" | "deleted">, project: ProjectNote) {
   // Only a CTO's note lists the addresses, a deleted one's included.
   const ctos = [...registry.bots.filter((bot) => bot.kind === "cto"), ...registry.deleted.filter((bot) => bot.id.startsWith("cto_"))];
   const known = ctos.find((bot) => bot.project?.addresses && isSameProject(bot.project, project))?.project ?? project;

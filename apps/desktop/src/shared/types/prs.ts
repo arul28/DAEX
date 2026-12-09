@@ -1117,6 +1117,51 @@ export type PrActionRun = {
   jobs: PrActionJob[];
 };
 
+/** `prs.getBranchRuns`: the latest workflow runs on one branch of the project's repository (main, by default). */
+export type GetBranchRunsArgs = {
+  /** A branch name, without `refs/heads/`. Empty or absent reads the repository's default branch on GitHub. */
+  branch?: string | null;
+  /** How many runs, newest first. 1–100; defaults to 20. */
+  limit?: number;
+};
+
+/** Reads `prs.getBranchRuns` arguments from an untrusted payload (a remote command): unknown fields drop out. */
+export function readBranchRunsArgs(payload: unknown): GetBranchRunsArgs {
+  if (!payload || typeof payload !== "object") return {};
+  const raw = payload as Record<string, unknown>;
+  return {
+    ...(typeof raw.branch === "string" ? { branch: raw.branch } : {}),
+    ...(typeof raw.limit === "number" && Number.isFinite(raw.limit) ? { limit: raw.limit } : {}),
+  };
+}
+
+export type BranchWorkflowRun = {
+  id: number;
+  /** The workflow's name ("CI", "Release"). */
+  name: string;
+  workflowPath: string | null;
+  status: "queued" | "in_progress" | "completed" | "waiting";
+  conclusion: PrActionRun["conclusion"];
+  headSha: string;
+  /** First line of the commit message the run is for. */
+  commitTitle: string | null;
+  /** What started the run: "push", "schedule", "workflow_dispatch"… */
+  event: string | null;
+  runNumber: number | null;
+  htmlUrl: string;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type BranchRunsResult = {
+  /** The branch the runs are for (the default branch when none was asked for). */
+  branch: string;
+  /** Newest first. Empty when the repository has no runs on the branch, or when they could not be read. */
+  runs: BranchWorkflowRun[];
+  /** Set when the runs could not be read (no GitHub sign-in, no repository). The service never throws for these; a missing service or an older machine still rejects. */
+  unavailableReason: string | null;
+};
+
 export type PrActionJob = {
   id: number;
   /** Backing Checks API run id parsed from `check_run_url`, when GitHub provides it. */
