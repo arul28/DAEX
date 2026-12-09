@@ -16,7 +16,7 @@ export default function DaexMcpAnnouncement({ close }: AnnouncementPageProps) {
       scout={owl}
       callouts={[
         { spot: "top-left", icon: <ProviderLogo family="openai" />, tint: "#10a37f", title: "ChatGPT", detail: "Starts chats on your computers" },
-        { spot: "right", icon: <ProviderLogo family="anthropic" />, tint: "#d97757", title: "Claude", detail: "Follows the work as it runs" },
+        { spot: "right", icon: <ProviderLogo family="anthropic" size={17} />, tint: "#d97757", title: "Claude", detail: "Follows the work as it runs" },
       ]}
       action={{ tipId: "ade-mcp", label: "Connect an app" }}
       picture={{ src: picture, alt: `${BRAND.NAME} MCP in Settings, with claude.ai, ChatGPT and Claude Code connected` }}

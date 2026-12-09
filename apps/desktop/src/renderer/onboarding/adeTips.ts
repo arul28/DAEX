@@ -80,7 +80,7 @@ import { isSettingAvailable, settingsEntryById, settingsRouteFor } from "../comp
 import { musicActions } from "../components/music/musicStore";
 import { musicTabAvailable } from "../components/music/musicTab";
 import { onDraftPage } from "../components/onboarding/tour/onboardingTourSteps";
-import { isMachineRoute, type GoToDestination } from "../components/onboarding/spotlight/useGoTo";
+import { opensWithoutProject, type GoToDestination } from "../components/onboarding/spotlight/useGoTo";
 import {
   anchorSelector,
   settingsCardSelector,
@@ -984,7 +984,7 @@ export function runTipAction(action: AdeTipAction, goTo: (destination: GoToDesti
     }));
     return;
   }
-  if (place.to !== "home" && !hasProject && !isMachineRoute(place.to)) {
+  if (place.to !== "home" && !hasProject && !opensWithoutProject(place.to)) {
     goTo("home");
     showSpotlight({ spots: OPEN_PROJECT_SPOTS });
     return;

@@ -17,7 +17,7 @@ export default function AgentCardsAnnouncement({ close }: AnnouncementPageProps)
       scout={owl}
       callouts={[
         { spot: "top-left", icon: <ShieldCheck weight="fill" />, title: "Says what you allow", detail: "The exact command or file, in full" },
-        { spot: "right", icon: <ProviderLogo family="anthropic" />, tint: "#d97757", title: "Same card, every agent", detail: "Claude, Codex, Cursor and the rest" },
+        { spot: "right", icon: <ProviderLogo family="anthropic" size={17} />, tint: "#d97757", title: "Same card, every agent", detail: "Claude, Codex, Cursor and the rest" },
         { spot: "bottom-left", icon: <ArrowsClockwise weight="bold" />, tint: TINT.sky, title: "A stalled turn says so", detail: "Restart, keep waiting, or resume" },
       ]}
     />
