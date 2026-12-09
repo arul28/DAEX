@@ -160,20 +160,15 @@ jobs:
           # beta, and treats API errors fail-closed (retry on force, skip on normal).
           if [ -z "$PREVIEW_REF" ]; then
             # Check for other in-progress Beta runs whose desktop publisher jobs
-            # (resolve/build/publish/feed) are still running. In FORCE mode, only
-            # wait on strictly older runs (id < CURRENT_RUN_ID) so a newer forced
-            # run queued behind us in the `beta-forced` concurrency group can never
-            # cause a deadlock. Non-forced runs never wait (they skip immediately
-            # on any other in-progress publisher run).
+            # (resolve/build/publish/feed) are still running. Querying
+            # `status=in_progress` automatically excludes newer forced runs that
+            # are `queued` behind us in the `beta-forced` concurrency group
+            # (preventing self-deadlock), while still waiting on any active normal
+            # Beta publisher even if this forced run is a rerun of an older run_id.
             other_active() {
-              local id_filter run_ids run_id active_jobs
-              if [ -n "$FORCE" ]; then
-                id_filter="(.id < ($CURRENT_RUN_ID | tonumber))"
-              else
-                id_filter="(.id != ($CURRENT_RUN_ID | tonumber))"
-              fi
+              local run_ids run_id active_jobs
               if ! run_ids="$(gh api "repos/$GH_REPO/actions/workflows/beta.yml/runs?status=in_progress&per_page=20" \
-                --jq ".workflow_runs[] | select($id_filter and ((.display_title // \"\") | startswith(\"Beta preview\") | not)) | .id")"; then
+                --jq ".workflow_runs[] | select((.id != ($CURRENT_RUN_ID | tonumber)) and ((.display_title // \"\") | startswith(\"Beta preview\") | not)) | .id")"; then
                 return 2
               fi
               for run_id in $run_ids; do

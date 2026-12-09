@@ -275,14 +275,20 @@ const HAS_DEFAULT_RE = /\bDEFAULT\b/i;
 /**
  * Extracts individual JS string/template literal contents from a joined diff
  * hunk so separate SQL calls never bleed together while SQL quoted identifiers
- * (e.g. `ALTER TABLE "lanes" DROP COLUMN "old_col"`) stay intact. Falls back
- * to the raw hunk when no complete literal appears (partial multiline edit).
+ * (e.g. `ALTER TABLE "lanes" DROP COLUMN "old_col"`) stay intact. If SQL DDL
+ * keywords appear outside any complete JS literal (for example, lines added
+ * inside an existing multiline template literal whose backticks sit outside
+ * the zero-context diff), falls back to the raw hunk so nothing is dropped.
  */
 function extractSqlCandidatesFromHunk(hunk) {
   const literals = [];
+  let outside = "";
   for (let i = 0; i < hunk.length; i += 1) {
     const quote = hunk[i];
-    if (quote !== '"' && quote !== "'" && quote !== "`") continue;
+    if (quote !== '"' && quote !== "'" && quote !== "`") {
+      outside += quote;
+      continue;
+    }
     let body = "";
     let closed = false;
     for (let j = i + 1; j < hunk.length; j += 1) {
@@ -299,9 +305,18 @@ function extractSqlCandidatesFromHunk(hunk) {
       }
       body += ch;
     }
-    if (closed && body.trim()) literals.push(body);
+    if (closed) {
+      if (body.trim()) literals.push(body);
+      outside += " ";
+    } else {
+      outside += hunk.slice(i);
+      break;
+    }
   }
-  return literals.length > 0 ? literals : [hunk];
+  if (literals.length === 0 || /\b(?:DROP\s+TABLE|ALTER\s+TABLE)\b/i.test(outside)) {
+    return [hunk];
+  }
+  return literals;
 }
 
 /**

@@ -195,6 +195,19 @@ describe("check-repo-invariants", () => {
     });
     assert.equal(quotedFlagged.length, 3);
 
+    // Partial multiline template additions (backticks outside zero-context diff) must also be caught.
+    const partialTemplateDiff = [
+      '+  DROP TABLE IF EXISTS "old_table";',
+      '+  ALTER TABLE "lanes"',
+      '+    DROP COLUMN "old_col";',
+    ].join("\n");
+    const partialFlagged = checkDestructiveKvDbMigrationsDiff({
+      kvDbDiff: partialTemplateDiff,
+      releaseCompatBefore: compat1,
+      releaseCompatAfter: compat1,
+    });
+    assert.equal(partialFlagged.length, 2);
+
     // Raising DB_COMPAT_LEVEL in the same diff satisfies the check.
     assert.deepEqual(
       checkDestructiveKvDbMigrationsDiff({ kvDbDiff: destructiveDiff, releaseCompatBefore: compat1, releaseCompatAfter: compat2 }),
