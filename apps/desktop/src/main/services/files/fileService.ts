@@ -540,6 +540,19 @@ function ensureSafePath(
     if (error instanceof Error && error.message.startsWith("Path does not exist:")) {
       throw markExpected(error, "user");
     }
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    // A dangling symlink/junction or symlink loop inside the workspace.
+    if (error instanceof Error && (code === "ENOENT" || code === "ELOOP")) {
+      throw markExpected(error, "user");
+    }
+    // A Windows reparse point / junction / cloud-file placeholder that the OS
+    // itself refused to resolve (UV_UNKNOWN from realpath).
+    if (code === "UNKNOWN") {
+      throw markExpected(
+        new Error(`Cannot resolve path on this filesystem (${normalizedRel}): the link or folder could not be read by the OS.`, { cause: error }),
+        "environment",
+      );
+    }
     throw error;
   }
   if (containsDotGit(absPath)) {

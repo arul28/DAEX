@@ -82926,7 +82926,7 @@ export function createAgentChatService(args: {
       });
     }
     cancelClaudeWarmup(managed, runtime, "interrupt");
-    settleClaudeInitialInputDispatch(runtime, new Error("Claude turn was interrupted before its input was dispatched."));
+    settleClaudeInitialInputDispatch(runtime, markExpected(new Error("Claude turn was interrupted before its input was dispatched."), "user"));
     if (stopModeStopsBackground(mode)) {
       await stopActiveClaudeSubagents(managed, runtime, interruptedTurnId ?? undefined, "Interrupted by user");
     }

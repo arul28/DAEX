@@ -332,7 +332,51 @@ export function encodeWindowsPowerShellCommand(script: string): string {
 }
 
 export function windowsPowerShellCommand(script: string): string {
-  return `powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ${encodeWindowsPowerShellCommand(script)}`;
+  // PowerShell 5.1 emits `#< CLIXML` progress records ("Preparing modules for
+  // first use.") onto stderr when auto-loading modules under `-EncodedCommand`
+  // unless progress output is silenced.
+  const prepared = /\$ProgressPreference\b/i.test(script)
+    ? script
+    : `$ProgressPreference = 'SilentlyContinue'\n${script}`;
+  return `powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ${encodeWindowsPowerShellCommand(prepared)}`;
+}
+
+function decodePowerShellClixmlText(raw: string): string {
+  return raw
+    .replace(/_x([0-9A-Fa-f]{4})_/g, (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)))
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, "\"")
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, "&");
+}
+
+/**
+ * Strip PowerShell `#< CLIXML` wrappers and `<Obj S="progress">` records from
+ * stderr so error reports surface the real failure text instead of module-load
+ * progress XML.
+ */
+export function cleanWindowsPowerShellStderr(raw: string): string {
+  if (!raw.includes("#< CLIXML") && !/<Objs\b/i.test(raw)) return raw.trim();
+  const cleaned = raw
+    .replace(/(?:^|\r?\n)#<\s*CLIXML\r?\n?/g, "\n")
+    .replace(/<Objs\b[^>]*>[\s\S]*?<\/Objs>/gi, (block) => {
+      const withoutProgress = block.replace(/<Obj\b[^>]*\bS="progress"[^>]*>[\s\S]*?<\/Obj>/gi, "");
+      const streams: string[] = [];
+      for (const match of withoutProgress.matchAll(/<S\b[^>]*\bS="(?:Error|warning)"[^>]*>([\s\S]*?)<\/S>/gi)) {
+        streams.push(decodePowerShellClixmlText(match[1] ?? ""));
+      }
+      if (streams.length > 0) return streams.join("");
+      const fallbackStreams: string[] = [];
+      for (const match of withoutProgress.matchAll(/<S\b[^>]*>([\s\S]*?)<\/S>/gi)) {
+        fallbackStreams.push(decodePowerShellClixmlText(match[1] ?? ""));
+      }
+      return fallbackStreams.join("");
+    });
+  return cleaned
+    .replace(/\r\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
 }
 
 export function parseWindowsRemoteDetection(raw: string): WindowsRemotePlatform {
@@ -432,7 +476,7 @@ async function detectRemotePlatform(client: Client): Promise<DetectedRemotePlatf
   const windows = await execSsh(client, windowsPowerShellCommand(WINDOWS_REMOTE_DETECTION_SCRIPT));
   if (windows.code !== 0) {
     throw new Error(
-      windows.stderr.trim()
+      cleanWindowsPowerShellStderr(windows.stderr)
       || "Unable to detect the remote platform. On Windows, install and start OpenSSH Server and ensure Windows PowerShell 5.1 is available to the SSH account.",
     );
   }
@@ -1940,7 +1984,7 @@ async function upgradeSshTargetToPairedCredentials(args: {
     { timeoutMs: 30_000 },
   );
   if (result.code !== 0) {
-    throw new Error(result.stderr.trim() || result.stdout.trim() || "SSH pairing command failed.");
+    throw new Error(cleanWindowsPowerShellStderr(result.stderr) || result.stdout.trim() || "SSH pairing command failed.");
   }
   let response: unknown;
   try {
@@ -2219,7 +2263,7 @@ async function execWindowsPowerShellJson<T>(
     { timeoutMs },
   );
   if (result.code !== 0) {
-    throw new Error(result.stderr.trim() || result.stdout.trim() || fallback);
+    throw new Error(cleanWindowsPowerShellStderr(result.stderr) || result.stdout.trim() || fallback);
   }
   const output = result.stdout.trim();
   if (!output) return undefined as T;
@@ -2270,8 +2314,24 @@ $file = Get-Item -LiteralPath $p.temp -ErrorAction Stop
 if ($file.Length -ne [int64]$p.size) { throw "Uploaded file size mismatch." }
 $hash = (Get-FileHash -LiteralPath $p.temp -Algorithm SHA256).Hash.ToLowerInvariant()
 if ($hash -ne ([string]$p.sha256).ToLowerInvariant()) { throw "Uploaded file checksum mismatch." }
-[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName([string]$p.destination)) | Out-Null
-Move-Item -LiteralPath $p.temp -Destination $p.destination -Force
+$dest = [string]$p.destination
+$destDir = [IO.Path]::GetDirectoryName($dest)
+[IO.Directory]::CreateDirectory($destDir) | Out-Null
+try {
+  Move-Item -LiteralPath $p.temp -Destination $dest -Force
+} catch {
+  if (-not (Test-Path -LiteralPath $dest -PathType Leaf)) { throw }
+  $old = "$dest.old-$([Guid]::NewGuid().ToString('N').Substring(0, 8))"
+  Move-Item -LiteralPath $dest -Destination $old -Force
+  try {
+    Move-Item -LiteralPath $p.temp -Destination $dest -Force
+  } catch {
+    Move-Item -LiteralPath $old -Destination $dest -Force -ErrorAction SilentlyContinue
+    throw
+  }
+  Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
+}
+Get-ChildItem -LiteralPath $destDir -Filter "$([IO.Path]::GetFileName($dest)).old-*" -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 if ($p.markerPath) { [IO.File]::WriteAllText([string]$p.markerPath, [string]$p.markerValue + [Environment]::NewLine) }
 @{ ok = $true; sha256 = $hash } | ConvertTo-Json -Compress
 `;

@@ -12,6 +12,7 @@ import {
   createStampedJsonCache,
   readJsonWithRecovery,
   writeFileAtomic,
+  writeFileAtomicAsync,
   writeJsonWithPrevious,
 } from "./durableFile";
 
@@ -74,6 +75,15 @@ describe("durableFile", () => {
         expect(tempLeftovers()).toEqual([]);
       },
     );
+
+    it("writeFileAtomicAsync falls back to copy when every rename fails with EXDEV", async () => {
+      fs.writeFileSync(filePath, "before");
+      vi.spyOn(fs.promises, "rename").mockRejectedValue(renameError("EXDEV"));
+
+      await writeFileAtomicAsync(filePath, "after", { mode: 0o600 });
+      expect(fs.readFileSync(filePath, "utf8")).toBe("after");
+      expect(tempLeftovers()).toEqual([]);
+    });
 
     it("leaves the destination untouched when rename fails on a full disk", () => {
       // ENOSPC is NOT retried as a copy: the filesystem just proved it cannot

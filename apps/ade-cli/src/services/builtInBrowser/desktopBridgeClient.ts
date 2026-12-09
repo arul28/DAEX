@@ -11,6 +11,7 @@ import {
 } from "./desktopBridgeMethods";
 import { desktopBridgeSocketMissing } from "./desktopBridgeConnection";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import { markExpected } from "../../../../desktop/src/shared/expectedError";
 
 /**
  * Proxy `built_in_browser` service used by the runtime daemon.
@@ -67,6 +68,7 @@ export class DesktopBridgeUnavailableError extends Error {
     super(message);
     this.name = "DesktopBridgeUnavailableError";
     this.socketPath = socketPath;
+    markExpected(this, "environment");
   }
 }
 

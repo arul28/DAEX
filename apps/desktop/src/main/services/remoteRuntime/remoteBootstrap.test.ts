@@ -16,6 +16,7 @@ import {
   resolveRemoteRuntimeLayout,
   resolveWindowsRemoteRuntimeLayout,
   validateRemoteRuntimeInitializeResult,
+  cleanWindowsPowerShellStderr,
   windowsPowerShellCommand,
   windowsRuntimeRpcCommand,
   windowsSftpPath,
@@ -160,7 +161,17 @@ describe("Windows remote runtime bootstrap contracts", () => {
     const command = windowsPowerShellCommand("Write-Output 'ok'");
     expect(command).toMatch(/^powershell.exe .* -EncodedCommand [A-Za-z0-9+/=]+$/);
     expect(Buffer.from(command.split(" ").at(-1) ?? "", "base64").toString("utf16le"))
-      .toBe("Write-Output 'ok'");
+      .toBe("$ProgressPreference = 'SilentlyContinue'\nWrite-Output 'ok'");
+  });
+
+  it("strips PowerShell CLIXML progress records and decodes real stderr errors", () => {
+    const progressOnly = `#< CLIXML\r\n<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><Obj S="progress" RefId="0"><MS><PR N="Record"><AV>Preparing modules for first use.</AV></PR></MS></Obj></Objs>`;
+    expect(cleanWindowsPowerShellStderr(progressOnly)).toBe("");
+
+    const withError = `#< CLIXML\r\n<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><Obj S="progress" RefId="0"><MS><PR N="Record"><AV>Preparing modules for first use.</AV></PR></MS></Obj><S S="Error">Move-Item : Cannot create a file when that file already exists._x000D__x000A_</S><S S="Error">Path &lt;C:\\ade.exe&gt;_x000D__x000A_</S></Objs>`;
+    expect(cleanWindowsPowerShellStderr(withError)).toBe(
+      "Move-Item : Cannot create a file when that file already exists.\nPath <C:\\ade.exe>",
+    );
   });
 });
 
