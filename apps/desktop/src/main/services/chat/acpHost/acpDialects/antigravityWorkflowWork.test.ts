@@ -267,6 +267,11 @@ describe("antigravityWorkflowWork", () => {
     const transcriptA = await readAntigravitySubagentTranscript(childA, dir);
     expect(transcriptA.map((row) => (row.message as { type?: string }).type)).toEqual(["user_message", "tool_call", "tool_result"]);
 
+    // A quiet poll tick with no DB changes must not spam `subagent_progress` for running children.
+    const eventsBeforeQuietPoll = events.length;
+    vi.advanceTimersByTime(2_000);
+    expect(events.length).toBe(eventsBeforeQuietPoll);
+
     // Turn ends while workflow continues running as a background task -> idle protection stays active.
     parent.update(1, DONE, workflowStepPayload({
       callId: "wf-call-1",
@@ -371,14 +376,20 @@ describe("antigravityWorkflowWork", () => {
       summary: "all-clean",
     });
 
-    // Inline Python `run_workflow` scripts populate phase plans; ScriptPath-only calls do not.
+    // Inline Python `run_workflow` scripts populate phase plans (ignoring strings/comments, supporting apostrophes and multiline calls); ScriptPath-only calls do not.
     expect(readWorkflowToolCallPlan("run_workflow", {
       Description: "Scan and review",
-      Script: ["# phase('CommentedOut')", "phase('Discover')", "phase(\"Review\")"].join("\n"),
+      Script: [
+        "# phase('CommentedOut')",
+        "x = \"phase('Ghost')\"",
+        "phase('Discover')",
+        "phase(\"Review user's changes\")",
+        "phase(\n  'Ship',\n)",
+      ].join("\n"),
     })).toEqual({
       name: "Scan and review",
-      phases: ["Discover", "Review"],
-      lines: 3,
+      phases: ["Discover", "Review user's changes", "Ship"],
+      lines: 7,
       script: expect.stringContaining("phase('Discover')"),
     });
     expect(readWorkflowToolCallPlan("run_workflow", { ScriptPath: "/abs/flow.py", Description: "From file" })).toBeNull();

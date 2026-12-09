@@ -45314,6 +45314,7 @@ export function createAgentChatService(args: {
           type: "subagent_started",
           taskId: event.taskId,
           ...(event.agentId ? { agentId: event.agentId } : {}),
+          ...(event.resumed ? { resumed: true } : {}),
           ...(event.agentType ? { agentType: event.agentType } : {}),
           ...(event.model ? { model: event.model } : {}),
           label: event.label,

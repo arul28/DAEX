@@ -54,8 +54,11 @@ import {
 export { parseAntigravityWorkflowStep, type ParsedAntigravityWorkflowStep } from "./antigravityWorkflowParser";
 
 const CHILD_READ_BATCH = 200;
+const CHILD_PAGES_PER_POLL = 5;
+const CHILD_PAGES_ON_FINAL_DRAIN = 25;
 const PARENT_SCAN_BATCH = 100;
 const WORKFLOW_STALE_MS = SESSION_STALE_AFTER_MS;
+const FINAL_CHILD_DRAIN_GRACE_MS = 10_000;
 const REFUSAL = /\bdenied permission\b/i;
 
 type ChildTrack = {
@@ -66,8 +69,9 @@ type ChildTrack = {
   phaseTitle?: string;
   file: string | null;
   signature: string;
+  caughtUp: boolean;
   cursor: number;
-  unsettledIdx: number | null;
+  pendingStepIds: Set<number>;
   startedAtMs: number | null;
   lastActivityAtMs: number | null;
   tokensByStep: Map<number, number>;
@@ -81,6 +85,7 @@ type ChildTrack = {
   logResultPreview?: string;
   emittedStarted: boolean;
   emittedTerminal: boolean;
+  needsResumeStart: boolean;
   emittedSignature: string;
 };
 
@@ -96,6 +101,7 @@ type WorkflowRun = {
   status: WorkflowStatus;
   startedAtMs: number;
   completedAtMs: number | null;
+  terminalObservedAtMs: number | null;
   lastActivityAtMs: number;
   children: Map<string, ChildTrack>;
   emittedStarted: boolean;
@@ -104,35 +110,77 @@ type WorkflowRun = {
 
 // ── child conversation log polling ───────────────────────────────────────────
 
-function pollChildLog(child: ChildTrack, nowMs: number): boolean {
+type ChildPollResult = {
+  changed: boolean;
+  caughtUp: boolean;
+  readOk: boolean;
+};
+
+function pollChildLog(child: ChildTrack, nowMs: number, maxPages: number): ChildPollResult {
   const sig = logSignature(child.file);
-  if (!sig || sig === child.signature) return false;
+  // Missing file (`-|-` or null path): nothing to read or retry.
+  if (!sig || sig === "-|-") return { changed: false, caughtUp: true, readOk: true };
+  if (sig === child.signature && child.caughtUp) return { changed: false, caughtUp: true, readOk: true };
 
-  const fromIdx = child.unsettledIdx !== null ? child.unsettledIdx - 1 : child.cursor;
   type RawRow = { idx?: unknown; type?: unknown; status?: unknown; payload?: unknown; error?: unknown };
-  const rows = withReadOnlyStepsDb(child.file, (db, errorCol) =>
-    db
-      .prepare(
-        `SELECT idx, step_type AS type, status, substr(step_payload, 1, ?) AS payload, ${errorCol} AS error FROM steps WHERE idx > ? ORDER BY idx LIMIT ?`,
-      )
-      .all<RawRow>(MAX_CHILD_PAYLOAD_BYTES, fromIdx, CHILD_READ_BATCH),
-  );
-  if (!rows) return false;
+  const readBatch = withReadOnlyStepsDb(child.file, (db, errorCol) => {
+    const collected: RawRow[] = [];
+    const seen = new Set<number>();
 
-  const caughtUp = rows.length < CHILD_READ_BATCH;
-  if (caughtUp) child.signature = sig;
-  child.unsettledIdx = null;
+    if (child.pendingStepIds.size > 0) {
+      const ids = [...child.pendingStepIds];
+      const placeholders = ids.map(() => "?").join(", ");
+      const pendingRows = db
+        .prepare(
+          `SELECT idx, step_type AS type, status, substr(step_payload, 1, ?) AS payload, ${errorCol} AS error FROM steps WHERE idx IN (${placeholders}) ORDER BY idx`,
+        )
+        .all<RawRow>(MAX_CHILD_PAYLOAD_BYTES, ...ids);
+      for (const row of pendingRows) {
+        if (typeof row.idx === "number") seen.add(row.idx);
+        collected.push(row);
+      }
+    }
+
+    const pageStmt = db.prepare(
+      `SELECT idx, step_type AS type, status, substr(step_payload, 1, ?) AS payload, ${errorCol} AS error FROM steps WHERE idx > ? ORDER BY idx LIMIT ?`,
+    );
+    let cursor = child.cursor;
+    let caughtUp = false;
+    for (let page = 0; page < maxPages; page += 1) {
+      const pageRows = pageStmt.all<RawRow>(MAX_CHILD_PAYLOAD_BYTES, cursor, CHILD_READ_BATCH);
+      for (const row of pageRows) {
+        if (typeof row.idx === "number") {
+          cursor = Math.max(cursor, row.idx);
+          if (seen.has(row.idx)) continue;
+          seen.add(row.idx);
+        }
+        collected.push(row);
+      }
+      if (pageRows.length < CHILD_READ_BATCH) {
+        caughtUp = true;
+        break;
+      }
+    }
+
+    return { rows: collected, caughtUp };
+  });
+  if (!readBatch) return { changed: false, caughtUp: false, readOk: false };
+
+  child.caughtUp = readBatch.caughtUp;
+  if (readBatch.caughtUp) child.signature = sig;
 
   let changed = false;
-  for (const row of rows) {
+  for (const row of readBatch.rows) {
     if (typeof row.idx !== "number" || typeof row.type !== "number") continue;
     const payload = row.payload instanceof Uint8Array ? row.payload : null;
     const state = stepStatus(row.status);
     child.cursor = Math.max(child.cursor, row.idx);
     changed = true;
 
-    if (child.unsettledIdx === null && (state === "running" || state === "waiting")) {
-      child.unsettledIdx = row.idx;
+    if (state === "running" || state === "waiting") {
+      child.pendingStepIds.add(row.idx);
+    } else {
+      child.pendingStepIds.delete(row.idx);
     }
 
     const atMs = payload ? stepTimestampMs(payload, 8, 6, 32, 1) : null;
@@ -147,7 +195,14 @@ function pollChildLog(child: ChildTrack, nowMs: number): boolean {
       // A multi-use workflow agent starting a follow-up turn is running again.
       child.finishedViaFinish = false;
       child.stoppedTail = null;
-      if (row.idx > 0 && child.statusHint === "completed") child.statusHint = undefined;
+      if (row.idx > 0) {
+        child.errorText = null;
+        child.statusHint = undefined;
+        if (child.emittedTerminal) {
+          child.emittedTerminal = false;
+          child.needsResumeStart = true;
+        }
+      }
       continue;
     }
 
@@ -206,8 +261,7 @@ function pollChildLog(child: ChildTrack, nowMs: number): boolean {
     }
   }
 
-  if (!caughtUp) child.unsettledIdx = null;
-  return changed;
+  return { changed, caughtUp: readBatch.caughtUp, readOk: true };
 }
 
 // ── progress projection ──────────────────────────────────────────────────────
@@ -336,13 +390,15 @@ function childUsage(agent: AgentChatWorkflowAgent): AgentChatSubagentUsage | und
 }
 
 function childEmitSignature(agent: AgentChatWorkflowAgent): string {
+  // Omit `durationMs`: for running agents it advances every tick and would
+  // persist redundant `subagent_progress` rows; the UI renders live elapsed time.
   return [
+    agent.name,
     agent.status,
     agent.summary,
     agent.lastToolName ?? "",
     agent.tokens ?? "",
     agent.toolCalls ?? "",
-    agent.durationMs ?? "",
     agent.phaseTitle ?? "",
   ].join("|");
 }
@@ -354,6 +410,7 @@ function workflowEmitSignature(run: WorkflowRun, progress: AgentChatWorkflowProg
     phases: progress.phases,
     agents: progress.agents.map((agent) => ({
       key: agent.key,
+      name: agent.name,
       status: agent.status,
       summary: agent.summary,
       phaseTitle: agent.phaseTitle,
@@ -362,6 +419,36 @@ function workflowEmitSignature(run: WorkflowRun, progress: AgentChatWorkflowProg
       toolCalls: agent.toolCalls,
     })),
   });
+}
+
+function parseTaskNotificationHeader(content: string): {
+  status: WorkflowStatus | null;
+  errorLine?: string;
+} {
+  const lines = content.split(/\r?\n/);
+  const headerIdx = lines.findIndex((line) => line.trim().length > 0);
+  if (headerIdx === -1) return { status: null };
+  const headerLine = lines[headerIdx]!.trim();
+
+  if (/\bfailed with result:/i.test(headerLine)) {
+    let errorLine: string | undefined;
+    for (let i = headerIdx + 1; i < lines.length; i += 1) {
+      const trimmed = lines[i]!.trim();
+      if (!trimmed) continue;
+      if (/^(?:Logs?|Output):/i.test(trimmed)) break;
+      if (trimmed.startsWith("- ")) continue;
+      errorLine = trimmed;
+      break;
+    }
+    return { status: "failed", ...(errorLine ? { errorLine } : {}) };
+  }
+  if (/\bfinished with result:/i.test(headerLine)) {
+    return { status: "completed" };
+  }
+  if (/\b(?:cancell?ed|stopped)\b/i.test(headerLine)) {
+    return { status: "stopped" };
+  }
+  return { status: null };
 }
 
 // ── tracker ──────────────────────────────────────────────────────────────────
@@ -393,6 +480,7 @@ export function createAntigravityWorkflowTracker(args: {
 }): AntigravityWorkflowTracker {
   const now = args.now ?? Date.now;
   const activeRuns = new Map<number, WorkflowRun>();
+  const pendingStepIndices = new Map<number, number>();
   const settledStepIndices = new Set<number>();
   let scanCursor = args.parentFile ? antigravityLastStepIndex(args.parentFile) ?? -1 : -1;
   let lastParentSignature = logSignature(args.parentFile);
@@ -427,8 +515,9 @@ export function createAntigravityWorkflowTracker(args: {
       ...(ref.phaseTitle ? { phaseTitle: ref.phaseTitle } : {}),
       file: antigravityConversationFile(ref.conversationId, args.cliDir),
       signature: "",
+      caughtUp: true,
       cursor: -1,
-      unsettledIdx: null,
+      pendingStepIds: new Set(),
       startedAtMs: null,
       lastActivityAtMs: null,
       tokensByStep: new Map(),
@@ -442,6 +531,7 @@ export function createAntigravityWorkflowTracker(args: {
       ...(ref.resultPreview ? { logResultPreview: ref.resultPreview } : {}),
       emittedStarted: false,
       emittedTerminal: false,
+      needsResumeStart: false,
       emittedSignature: "",
     });
     run.lastActivityAtMs = at;
@@ -461,6 +551,7 @@ export function createAntigravityWorkflowTracker(args: {
       status: parsed.status,
       startedAtMs: parsed.startedAtMs ?? at,
       completedAtMs: parsed.completedAtMs,
+      terminalObservedAtMs: parsed.status === "running" ? null : at,
       lastActivityAtMs: at,
       children: new Map(),
       emittedStarted: false,
@@ -478,21 +569,44 @@ export function createAntigravityWorkflowTracker(args: {
     if (parsed.outputPreview) run.outputPreview = parsed.outputPreview;
     if (parsed.errorText) run.errorText = parsed.errorText;
     run.status = parsed.status;
+    if (parsed.status !== "running" && run.terminalObservedAtMs === null) {
+      run.terminalObservedAtMs = at;
+    }
     if (parsed.startedAtMs !== null) run.startedAtMs = parsed.startedAtMs;
     if (parsed.completedAtMs !== null) run.completedAtMs = parsed.completedAtMs;
     for (const ref of parsed.agents) upsertChildTrack(run, ref, at);
   };
 
-  const syncRun = (run: WorkflowRun, events: AcpBackgroundEvent[]): void => {
+  const syncRun = (
+    run: WorkflowRun,
+    events: AcpBackgroundEvent[],
+    opts: { allowStaleCheck?: boolean; forceSettle?: boolean } = {},
+  ): void => {
     const at = now();
+    const maxPages = run.status === "running" ? CHILD_PAGES_PER_POLL : CHILD_PAGES_ON_FINAL_DRAIN;
     let anyChildChanged = false;
+    let allChildrenDrained = true;
     for (const child of run.children.values()) {
-      if (pollChildLog(child, at)) anyChildChanged = true;
+      const polled = pollChildLog(child, at, maxPages);
+      if (polled.changed) anyChildChanged = true;
+      if (!polled.caughtUp || !polled.readOk) allChildrenDrained = false;
     }
     if (anyChildChanged) run.lastActivityAtMs = at;
 
-    const terminal = run.status !== "running";
-    const progress = buildWorkflowProgress(run, at, terminal);
+    if (opts.allowStaleCheck && run.status === "running" && at - run.lastActivityAtMs > WORKFLOW_STALE_MS) {
+      run.status = "stopped";
+      run.errorText = "No workflow update arrived before the stale window elapsed.";
+    }
+    if (run.status !== "running" && run.terminalObservedAtMs === null) {
+      run.terminalObservedAtMs = at;
+    }
+
+    const drainTimedOut = run.terminalObservedAtMs !== null
+      && at - run.terminalObservedAtMs >= FINAL_CHILD_DRAIN_GRACE_MS;
+    const readyToSettle = run.status !== "running"
+      && (opts.forceSettle === true || allChildrenDrained || drainTimedOut);
+
+    const progress = buildWorkflowProgress(run, at, readyToSettle);
     const workflowSummary = summarizeWorkflowRun(run, progress);
     const workflowName = clipWorkflowText(run.name) ?? "Dynamic workflow";
     const progressSig = workflowEmitSignature(run, progress, workflowSummary);
@@ -513,7 +627,7 @@ export function createAntigravityWorkflowTracker(args: {
         workflowName,
         workflowProgress: progress,
       });
-    } else if (!terminal && progressSig !== run.emittedProgressSignature) {
+    } else if (!readyToSettle && progressSig !== run.emittedProgressSignature) {
       run.emittedProgressSignature = progressSig;
       events.push({
         kind: "subagent_progress",
@@ -538,8 +652,10 @@ export function createAntigravityWorkflowTracker(args: {
       const usage = childUsage(agent);
       const sig = childEmitSignature(agent);
 
-      if (!child.emittedStarted) {
+      if (!child.emittedStarted || child.needsResumeStart) {
+        const resumed = child.emittedStarted && child.needsResumeStart;
         child.emittedStarted = true;
+        child.needsResumeStart = false;
         child.emittedSignature = sig;
         // Omit `workflowName` on child rows: `SubagentActivityCards` treats a
         // row carrying `workflowName` as the parent workflow card and replaces
@@ -549,6 +665,7 @@ export function createAntigravityWorkflowTracker(args: {
           kind: "subagent_started",
           taskId: childTaskId,
           agentId: child.conversationId,
+          ...(resumed ? { resumed: true } : {}),
           label: agent.name,
           description: agent.name,
           agentType: agent.agentType ?? "self",
@@ -608,7 +725,7 @@ export function createAntigravityWorkflowTracker(args: {
       }
     }
 
-    if (run.status !== "running") {
+    if (readyToSettle && run.status !== "running") {
       activeRuns.delete(run.stepIdx);
       settledStepIndices.add(run.stepIdx);
       const totalTokens = progress.agents.reduce((sum, agent) => sum + (agent.tokens ?? 0), 0);
@@ -647,7 +764,10 @@ export function createAntigravityWorkflowTracker(args: {
   };
 
   const upsertFromStepIdx = (stepIdx: number, events: AcpBackgroundEvent[]): boolean => {
-    if (settledStepIndices.has(stepIdx)) return true;
+    if (settledStepIndices.has(stepIdx)) {
+      pendingStepIndices.delete(stepIdx);
+      return true;
+    }
     const row = withReadOnlyStepsDb(args.parentFile, (db, errorCol) =>
       db
         .prepare(
@@ -656,6 +776,7 @@ export function createAntigravityWorkflowTracker(args: {
         .get<RawParentRow>(MAX_WORKFLOW_PAYLOAD_BYTES, stepIdx) ?? null,
     );
     if (row === undefined) return false;
+    pendingStepIndices.delete(stepIdx);
     if (!row) return true;
     const parsed = parseParentRow(row);
     if (!parsed) return true;
@@ -667,27 +788,31 @@ export function createAntigravityWorkflowTracker(args: {
   };
 
   /**
-   * Opens the parent DB once per changed tick to read both any newly spawned
-   * `run_workflow` steps (while watching a live turn) and updates for already
-   * active runs, without re-reading the same step twice in one tick.
+   * Opens the parent DB once per tick to read active runs, any failed point
+   * lookups waiting for retry, and (while watching a live turn) newly spawned
+   * `run_workflow` steps.
    */
-  const refreshParentRuns = (scanNew: boolean): { ok: boolean } => {
-    const activeIds = [...activeRuns.keys()];
-    if (!scanNew && !activeIds.length) return { ok: true };
+  const refreshParentRuns = (scanNew: boolean, includeActive: boolean): { ok: boolean } => {
+    const queryIds = new Set<number>(pendingStepIndices.keys());
+    if (includeActive) {
+      for (const stepIdx of activeRuns.keys()) queryIds.add(stepIdx);
+    }
+    if (!scanNew && !queryIds.size) return { ok: true };
 
+    const idsToQuery = [...queryIds];
     const result = withReadOnlyStepsDb(args.parentFile, (db, errorCol) => {
       const updates: RawParentRow[] = [];
       let caughtUp = true;
       const seenIdx = new Set<number>();
 
-      if (activeIds.length) {
-        const placeholders = activeIds.map(() => "?").join(", ");
-        const activeRows = db
+      if (idsToQuery.length) {
+        const placeholders = idsToQuery.map(() => "?").join(", ");
+        const rows = db
           .prepare(
             `SELECT idx, status, substr(step_payload, 1, ?) AS payload, ${errorCol} AS error FROM steps WHERE idx IN (${placeholders})`,
           )
-          .all<RawParentRow>(MAX_WORKFLOW_PAYLOAD_BYTES, ...activeIds);
-        for (const row of activeRows) {
+          .all<RawParentRow>(MAX_WORKFLOW_PAYLOAD_BYTES, ...idsToQuery);
+        for (const row of rows) {
           if (typeof row.idx === "number") seenIdx.add(row.idx);
           updates.push(row);
         }
@@ -714,6 +839,8 @@ export function createAntigravityWorkflowTracker(args: {
     });
 
     if (!result) return { ok: false };
+    // Every pending step index was either returned or confirmed absent.
+    for (const stepIdx of idsToQuery) pendingStepIndices.delete(stepIdx);
     for (const row of result.updates) {
       if (typeof row.idx !== "number" || settledStepIndices.has(row.idx)) continue;
       const parsed = parseParentRow(row);
@@ -733,12 +860,14 @@ export function createAntigravityWorkflowTracker(args: {
     },
 
     isWatching() {
-      return watchingInTurn || activeRuns.size > 0;
+      return watchingInTurn || activeRuns.size > 0 || pendingStepIndices.size > 0;
     },
 
     observeStep(step, events) {
       if (step.toolCall.name !== "run_workflow") return;
-      upsertFromStepIdx(step.idx, events);
+      if (!upsertFromStepIdx(step.idx, events) && !pendingStepIndices.has(step.idx)) {
+        pendingStepIndices.set(step.idx, now());
+      }
     },
 
     observeMessage(step, events) {
@@ -749,52 +878,48 @@ export function createAntigravityWorkflowTracker(args: {
       if (!Number.isSafeInteger(stepIdx) || settledStepIndices.has(stepIdx)) return;
 
       // Refresh from the parent step first so `StepRenderInfo` and final status land.
-      upsertFromStepIdx(stepIdx, events);
+      if (!upsertFromStepIdx(stepIdx, events) && !pendingStepIndices.has(stepIdx)) {
+        pendingStepIndices.set(stepIdx, now());
+      }
       const run = activeRuns.get(stepIdx);
       if (!run) return;
 
-      // If the parent step has not flipped in place yet, settle from the task notification.
+      // If the parent step has not flipped in place yet, settle from the task notification header.
       const at = now();
       const fromLogs = parseWorkflowLogLines(step.content);
       mergePhases(run, fromLogs.phases);
       for (const fromLog of fromLogs.agents.values()) upsertChildTrack(run, fromLog, at);
-      if (/failed with result:/i.test(step.content)) {
-        run.status = "failed";
-        const errLine = step.content
-          .split(/\r?\n/)
-          .map((line) => line.trim())
-          .find((line) => line && !/^Task id /i.test(line) && !/^Log:/i.test(line));
-        if (errLine) run.errorText = errLine;
-      } else if (/cancell?ed/i.test(step.content)) {
-        run.status = "stopped";
-      } else if (/finished with result:/i.test(step.content)) {
-        run.status = "completed";
+      const header = parseTaskNotificationHeader(step.content);
+      if (header.status) {
+        run.status = header.status;
+        if (header.errorLine) run.errorText = header.errorLine;
       }
       syncRun(run, events);
     },
 
     poll(events, { inTurn }) {
       if (!inTurn) watchingInTurn = false;
-      const sig = logSignature(args.parentFile);
-      if (sig && sig !== lastParentSignature) {
-        const { ok } = refreshParentRuns(inTurn && watchingInTurn);
-        if (ok) lastParentSignature = sig;
+      const at = now();
+      for (const [stepIdx, queuedAt] of [...pendingStepIndices]) {
+        if (at - queuedAt > WORKFLOW_STALE_MS) pendingStepIndices.delete(stepIdx);
       }
 
-      const at = now();
+      const sig = logSignature(args.parentFile);
+      const parentChanged = Boolean(sig && sig !== lastParentSignature);
+      if (parentChanged || pendingStepIndices.size > 0) {
+        const { ok } = refreshParentRuns(parentChanged && inTurn && watchingInTurn, parentChanged);
+        if (parentChanged && ok) lastParentSignature = sig;
+      }
+
       for (const run of [...activeRuns.values()]) {
-        if (run.status === "running" && at - run.lastActivityAtMs > WORKFLOW_STALE_MS) {
-          run.status = "stopped";
-          run.errorText = "No workflow update arrived before the stale window elapsed.";
-        }
-        syncRun(run, events);
+        syncRun(run, events, { allowStaleCheck: true });
       }
     },
 
-    hasOpenWork: () => activeRuns.size > 0,
+    hasOpenWork: () => activeRuns.size > 0 || pendingStepIndices.size > 0,
 
     runningCount: () => {
-      let count = 0;
+      let count = pendingStepIndices.size;
       for (const run of activeRuns.values()) {
         let runningAgents = 0;
         for (const child of run.children.values()) {
@@ -807,10 +932,11 @@ export function createAntigravityWorkflowTracker(args: {
 
     dispose(events) {
       watchingInTurn = false;
+      pendingStepIndices.clear();
       for (const run of [...activeRuns.values()]) {
         run.status = "stopped";
         run.errorText = "The chat's Antigravity process closed before the workflow finished.";
-        syncRun(run, events);
+        syncRun(run, events, { forceSettle: true });
       }
       activeRuns.clear();
     },

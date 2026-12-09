@@ -423,6 +423,7 @@ export type AcpBackgroundEvent =
     kind: "subagent_started";
     taskId: string;
     agentId?: string;
+    resumed?: boolean;
     label: string;
     description: string;
     agentType: string | null;

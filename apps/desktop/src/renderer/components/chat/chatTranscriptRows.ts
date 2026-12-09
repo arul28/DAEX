@@ -916,6 +916,8 @@ type SubagentAnchorState = {
   worktreePath: string | null;
   /** Parent agent id carried on any lifecycle event; resolves the parent label. */
   parentAgentId: string | null;
+  /** Tool call item id that spawned this subagent/workflow, when known. */
+  parentToolUseId: string | null;
   /**
    * Claude dynamic-workflow snapshot carried on the workflow task's own
    * lifecycle events (`meta.name` lands in `workflowName`). Null for every
@@ -3146,6 +3148,8 @@ function enrichSubagentStateFromEvent(
   if (event.type === "subagent_started" && event.readOnly === true) state.readOnly = true;
   const parentAgentId = subagentText((event as { parentAgentId?: unknown }).parentAgentId);
   if (parentAgentId) state.parentAgentId = parentAgentId;
+  const parentToolUseId = subagentText((event as { parentToolUseId?: unknown }).parentToolUseId);
+  if (parentToolUseId) state.parentToolUseId = parentToolUseId;
   const childMachineName = subagentText((event as { childMachineName?: unknown }).childMachineName);
   if (childMachineName) state.childMachineName = childMachineName;
   const workflowName = subagentText((event as { workflowName?: unknown }).workflowName);
@@ -3259,6 +3263,7 @@ function handleSubagentLifecycleEvent(
       worktreeBranch: null,
       worktreePath: null,
       parentAgentId: null,
+      parentToolUseId: null,
       workflowProgress: null,
       workflowName: null,
     };
@@ -4470,7 +4475,26 @@ export function appendCollapsedChatTranscriptEvent(
         : rows.some((row) => (
             row.event.type === "workflow_script" && row.event.itemId === event.itemId
           ));
-      if (scriptRowExists) return;
+      if (scriptRowExists) {
+        if (event.status === "failed" || event.status === "interrupted") {
+          // If workflow tracking could not create a failed/stopped card for
+          // this call (for example when the session DB was unreadable), keep
+          // the failed tool result visible so the error is never swallowed.
+          const hasFailureCard = context
+            ? [...context.subagentAnchors.values()].some(
+                (anchor) => (anchor.parentToolUseId === event.itemId || anchor.taskId === `wf:${event.itemId}`)
+                  && (anchor.status === "failed" || anchor.status === "stopped"),
+              )
+            : rows.some(
+                (row) => row.event.type === "subagent_result_card"
+                  && row.event.taskId === `wf:${event.itemId}`
+                  && (row.event.status === "failed" || row.event.status === "stopped"),
+              );
+          if (hasFailureCard) return;
+        } else {
+          return;
+        }
+      }
     }
     appendWorkLogRow(rows, envelope, rowKey, buildToolWorkLogEvent(event, envelope.timestamp), context);
     return;

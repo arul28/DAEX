@@ -285,7 +285,11 @@ function toolCall(bytes: Uint8Array | undefined): AntigravityToolCall | null {
   if (!bytes) return null;
   const name = text(bytes, 2);
   if (!name) return null;
-  return { id: text(bytes, 1), name, args: text(bytes, 3) };
+  // Workflow children return their full answer through `finish(result=...)`;
+  // keep the full decoded payload (still bounded by MAX_PAYLOAD_BYTES per step)
+  // so answers over TEXT_LIMIT stay valid JSON for transcript rendering.
+  const rawArgs = name === "finish" ? sub(bytes, 3) : undefined;
+  return { id: text(bytes, 1), name, args: rawArgs ? decoder.decode(rawArgs) : text(bytes, 3) };
 }
 
 /** A message from another conversation: a subagent's result, or a subagent's first step. */
