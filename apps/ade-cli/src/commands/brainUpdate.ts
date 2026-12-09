@@ -33,7 +33,10 @@ import {
 import { compareUpdateVersions } from "../../../desktop/src/shared/updateVersions";
 import { DB_COMPAT_LEVEL, LEGACY_DB_COMPAT_LEVEL } from "../../../desktop/src/shared/releaseCompat";
 import { resolveAdeLayout } from "../../../desktop/src/shared/adeLayout";
+import { pathComparisonKey } from "../../../desktop/src/main/services/shared/pathCompare";
+import { writeFileAtomicAsync } from "../../../desktop/src/main/services/state/durableFile";
 import { readDbCompatRecord, type DbCompatRecord } from "../../../desktop/src/main/services/state/dbCompatRecord";
+import { captureError } from "../../../desktop/src/shared/sentry/capture";
 import { readLastFailure, lastFailurePathForMachine } from "../../../desktop/src/main/services/runtime/lastFailureStore";
 import {
   resolveSelectedUpdateTrack,
@@ -260,8 +263,34 @@ export async function verifyPostRestartBrainHealth(
     const callTimeoutMs = Math.min(HEALTH_PROBE_CALL_TIMEOUT_MS, remainingMs);
     const socketPath = args.socketPath ?? resolveReachableMachineRuntimeSocketPath(targetEnv, platform);
     let client: BrainHealthProbeClient | null = null;
+    let connectTimedOut = false;
+    let connectTimer: ReturnType<typeof setTimeout> | null = null;
     try {
-      client = await connect(socketPath);
+      const connectPromise = connect(socketPath).then((connected) => {
+        if (connectTimedOut) {
+          try {
+            connected.close();
+          } catch {
+            // Already closed.
+          }
+          throw new Error("Timed out connecting to background service.");
+        }
+        return connected;
+      });
+      // Prevent unhandledRejection if connect settles after timeoutPromise wins the race.
+      void connectPromise.catch(() => undefined);
+      const timeoutPromise = new Promise<never>((_resolve, reject) => {
+        connectTimer = setTimeout(() => {
+          connectTimedOut = true;
+          reject(new Error("Timed out connecting to background service."));
+        }, callTimeoutMs);
+        connectTimer.unref?.();
+      });
+      client = await Promise.race([connectPromise, timeoutPromise]);
+      if (connectTimer) {
+        clearTimeout(connectTimer);
+        connectTimer = null;
+      }
       const initResult = await client.request<Record<string, unknown>>(
         "ade/initialize",
         {
@@ -301,6 +330,7 @@ export async function verifyPostRestartBrainHealth(
       lastReason = lastReason === "version_mismatch" ? "version_mismatch" : "timeout";
       lastDetail = `Background service did not pass health check: ${errorMessage}`;
     } finally {
+      if (connectTimer) clearTimeout(connectTimer);
       try {
         client?.close();
       } catch {
@@ -323,9 +353,7 @@ function uniqueDatabaseCandidates(
   const seen = new Set<string>();
   const result: Array<{ label: string; dbPath: string }> = [];
   for (const entry of entries) {
-    const key = process.platform === "win32"
-      ? path.resolve(entry.dbPath).toLowerCase()
-      : path.resolve(entry.dbPath);
+    const key = pathComparisonKey(entry.dbPath);
     if (seen.has(key)) continue;
     seen.add(key);
     result.push(entry);
@@ -535,8 +563,14 @@ async function resolveRequestedBrainVersion(
   if (deps.currentVersion) {
     try {
       settlePendingTrackSwitch(deps.currentVersion, readBrainUpdateStatus(env), env);
-    } catch {
+    } catch (error) {
       // Best effort: unreadable status/track must not block a manual update.
+      captureError(error, {
+        handled: true,
+        level: "warning",
+        fingerprint: ["updater", "settle_pending_track_switch_failed"],
+        tags: { surface: "updater" },
+      });
     }
   }
 
@@ -564,8 +598,14 @@ async function resolveRequestedBrainVersion(
       if (!options.dryRun) {
         try {
           writeSavedUpdateTrack(runningTrack, env, deps.now);
-        } catch {
+        } catch (error) {
           // Best effort: proceed on the running track even if track file write fails.
+          captureError(error, {
+            handled: true,
+            level: "warning",
+            fingerprint: ["updater", "reconcile_track_write_failed"],
+            tags: { surface: "updater" },
+          });
         }
       }
     } else {
@@ -850,9 +890,7 @@ async function retainPreviousGoodPayload(args: {
     recordedAt: args.recordedAt,
   };
   const targetPath = rollbackManifestPath(args.runtimeDir);
-  const tmpPath = `${targetPath}.${process.pid}.tmp`;
-  await fsp.writeFile(tmpPath, `${JSON.stringify(record, null, 2)}\n`, "utf8");
-  await fsp.rename(tmpPath, targetPath);
+  await writeFileAtomicAsync(targetPath, `${JSON.stringify(record, null, 2)}\n`, { fsync: true });
   return record;
 }
 
@@ -1625,13 +1663,22 @@ async function applyStagedBrainUpdate(
           }
         }
       }
-      recordSkippedUpdateVersion({
-        version: manifest.version,
-        reason: "health_check_failed",
-        toVersion: manifest.previousVersion ?? null,
-        env: policyEnv,
-        now: deps.now,
-      });
+      try {
+        recordSkippedUpdateVersion({
+          version: manifest.version,
+          reason: "health_check_failed",
+          toVersion: manifest.previousVersion ?? null,
+          env: policyEnv,
+          now: deps.now,
+        });
+      } catch (error) {
+        captureError(error, {
+          handled: true,
+          level: "warning",
+          fingerprint: ["updater", "brain_update", "record_skipped_failed"],
+          tags: { surface: "updater", platform },
+        });
+      }
       const failureMessage = withAppNote(
         `${BRAND.NAME} ${manifest.version} failed post-restart health verification (${health.detail}). ${rollbackMessage}${
           rollbackRestartError ? ` Previous service restart also failed: ${rollbackRestartError}` : ""
@@ -1654,25 +1701,41 @@ async function applyStagedBrainUpdate(
       binaryBackedUp,
       nativeBackupPath,
       recordedAt: verifiedAt,
-    }).catch(() => undefined);
+    }).catch((error: unknown) => {
+      captureError(error, {
+        handled: true,
+        level: "warning",
+        fingerprint: ["updater", "brain_update", "retain_rollback_failed"],
+        tags: { surface: "updater", platform },
+      });
+    });
     await discardPromotedBackups();
 
-    recordRecentlyInstalledUpdate({
-      update: {
-        version: manifest.version,
-        fromVersion: manifest.previousVersion ?? null,
-        installedAt: verifiedAt,
-        source: "brain_update",
-        verified: true,
-        verifiedAt,
-      },
-      minCompatLevel: DB_COMPAT_LEVEL,
-      env: policyEnv,
-      platform,
-      now: deps.now,
-      syncDesktopState: false,
-      repo: manifest.repo,
-    });
+    try {
+      recordRecentlyInstalledUpdate({
+        update: {
+          version: manifest.version,
+          fromVersion: manifest.previousVersion ?? null,
+          installedAt: verifiedAt,
+          source: "brain_update",
+          verified: true,
+          verifiedAt,
+        },
+        minCompatLevel: DB_COMPAT_LEVEL,
+        env: policyEnv,
+        platform,
+        now: deps.now,
+        syncDesktopState: false,
+        repo: manifest.repo,
+      });
+    } catch (error) {
+      captureError(error, {
+        handled: true,
+        level: "warning",
+        fingerprint: ["updater", "brain_update", "record_installed_failed"],
+        tags: { surface: "updater", platform },
+      });
+    }
 
     const successMessage = withAppNote(`${BRAND.NAME} brain updated and verified healthy on ${manifest.version}.`);
     await writeStatus("succeeded", successMessage);
@@ -1802,7 +1865,20 @@ async function runBrainUpdateGoBack(
     ADE_HOME: rollback.adeHome,
   });
 
+  let windowsServiceWasInstalled = false;
+  let windowsServiceStopped = false;
   if (platform === "win32" && await pathExists(rollback.binaryPath)) {
+    const statusResult = requestBrainServiceStatus(
+      { command: rollback.binaryPath, commandArgs: ["serve"], env: serviceEnv() },
+      deps.runCommand ?? runCommand,
+    );
+    if (statusResult.status !== 0 || statusResult.installed === null) {
+      const errorMessage = statusResult.stderr || statusResult.stdout
+        || `${BRAND.NAME} brain service state could not be read before rolling back the Windows runtime.`;
+      await writeStatus("failed", errorMessage, errorMessage);
+      return { ok: false, action: "go-back", applied: false, restarted: false, version: targetVersion, message: errorMessage };
+    }
+    windowsServiceWasInstalled = statusResult.installed;
     await announceUpdateTransition(intentTarget.socketPath, {
       kind: "installing",
       targetVersion: targetVersion ?? null,
@@ -1823,6 +1899,7 @@ async function runBrainUpdateGoBack(
       await writeStatus("failed", errorMessage, errorMessage);
       return { ok: false, action: "go-back", applied: false, restarted: false, version: targetVersion, message: errorMessage };
     }
+    windowsServiceStopped = true;
   }
 
   const tempBinaryBackup = path.join(
@@ -1835,13 +1912,27 @@ async function runBrainUpdateGoBack(
   );
   let movedCurrentBinary = false;
   let movedCurrentRuntime = false;
+  let movedBackupBinary = false;
+  let movedBackupRuntime = false;
 
   const undoGoBack = async () => {
+    if (movedBackupBinary && rollback.backupBinaryPath && await pathExists(rollback.binaryPath)) {
+      await movePathReplacing(rollback.binaryPath, rollback.backupBinaryPath).catch(() => undefined);
+    }
     if (movedCurrentBinary && await pathExists(tempBinaryBackup)) {
       await movePathReplacing(tempBinaryBackup, rollback.binaryPath).catch(() => undefined);
     }
+    if (movedBackupRuntime && rollback.backupRuntimeDir && await pathExists(rollback.runtimeTargetDir)) {
+      await movePathReplacing(rollback.runtimeTargetDir, rollback.backupRuntimeDir).catch(() => undefined);
+    }
     if (movedCurrentRuntime && await pathExists(tempRuntimeBackup)) {
       await movePathReplacing(tempRuntimeBackup, rollback.runtimeTargetDir).catch(() => undefined);
+    }
+    if (platform === "win32" && windowsServiceStopped && windowsServiceWasInstalled) {
+      requestBrainServiceRestart(
+        { command: rollback.binaryPath, commandArgs: ["serve"], env: serviceEnv() },
+        deps.runCommand ?? runCommand,
+      );
     }
   };
 
@@ -1852,6 +1943,7 @@ async function runBrainUpdateGoBack(
         movedCurrentRuntime = true;
       }
       await movePathReplacing(rollback.backupRuntimeDir, rollback.runtimeTargetDir);
+      movedBackupRuntime = true;
     }
     if (hasBinaryBackup && rollback.backupBinaryPath) {
       if (await pathExists(rollback.binaryPath)) {
@@ -1859,6 +1951,7 @@ async function runBrainUpdateGoBack(
         movedCurrentBinary = true;
       }
       await movePathReplacing(rollback.backupBinaryPath, rollback.binaryPath);
+      movedBackupBinary = true;
       await fsp.chmod(rollback.binaryPath, 0o755).catch(() => undefined);
     }
   } catch (error) {
@@ -1902,6 +1995,13 @@ async function runBrainUpdateGoBack(
         restartStartedAt,
       });
       if (!health.ok) {
+        clearBrainStopIntent(intentTarget);
+        await announceUpdateTransition(intentTarget.socketPath, {
+          kind: "cleared",
+          budgetMs: UPDATE_ANNOUNCE_BUDGET_MS,
+        }).catch(() => undefined);
+        await fsp.rm(tempBinaryBackup, { force: true }).catch(() => undefined);
+        await fsp.rm(tempRuntimeBackup, { recursive: true, force: true }).catch(() => undefined);
         const message = `${BRAND.NAME} rolled back to ${targetVersion}, but health verification failed (${health.detail}).`;
         await writeStatus("failed", message, message);
         return { ok: false, action: "go-back", applied: true, restarted: false, version: targetVersion, message };
@@ -1914,37 +2014,42 @@ async function runBrainUpdateGoBack(
   await fsp.rm(rollbackDirPath(layout.runtimeDir), { recursive: true, force: true }).catch(() => undefined);
 
   const recordedAt = nowIso(deps);
-  recordSkippedUpdateVersion({
-    version: rollback.replacedByVersion,
-    reason: "went_back",
-    toVersion: targetVersion,
-    env: policyEnv,
-    now: deps.now,
-  });
-  if (targetVersion) {
-    recordRecentlyInstalledUpdate({
-      update: {
-        version: targetVersion,
-        fromVersion: rollback.replacedByVersion,
-        installedAt: recordedAt,
-        source: "brain_update",
-        verified: options.restartService,
-        ...(options.restartService ? { verifiedAt: recordedAt } : {}),
-      },
+  try {
+    recordSkippedUpdateVersion({
+      version: rollback.replacedByVersion,
+      reason: "went_back",
+      toVersion: targetVersion,
       env: policyEnv,
-      platform,
       now: deps.now,
-      syncDesktopState: false,
-      repo: options.repo,
     });
-    const targetTrack = updateTrackOfVersion(targetVersion);
-    if (resolveSelectedUpdateTrack(targetVersion, policyEnv) !== targetTrack) {
-      try {
+    if (targetVersion) {
+      recordRecentlyInstalledUpdate({
+        update: {
+          version: targetVersion,
+          fromVersion: rollback.replacedByVersion,
+          installedAt: recordedAt,
+          source: "brain_update",
+          verified: options.restartService,
+          ...(options.restartService ? { verifiedAt: recordedAt } : {}),
+        },
+        env: policyEnv,
+        platform,
+        now: deps.now,
+        syncDesktopState: false,
+        repo: options.repo,
+      });
+      const targetTrack = updateTrackOfVersion(targetVersion);
+      if (resolveSelectedUpdateTrack(targetVersion, policyEnv) !== targetTrack) {
         writeSavedUpdateTrack(targetTrack, policyEnv, deps.now);
-      } catch {
-        // Best effort.
       }
     }
+  } catch (error) {
+    captureError(error, {
+      handled: true,
+      level: "warning",
+      fingerprint: ["updater", "go_back", "record_policy_failed"],
+      tags: { surface: "updater", platform },
+    });
   }
 
   const message = `Rolled back ${BRAND.NAME} brain from ${rollback.replacedByVersion} to ${targetVersion ?? "previous runtime"}.`;

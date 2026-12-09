@@ -12,7 +12,6 @@ import {
   recordRecentlyInstalledUpdate,
   recordSkippedUpdateVersion,
   updatePolicyFilePath,
-  writeUpdatePolicy,
 } from "./updatePolicyStore";
 
 const tempRoots: string[] = [];
@@ -70,15 +69,17 @@ describe("updatePolicyStore", () => {
     const root = tempRoot();
     const env: NodeJS.ProcessEnv = { ADE_HOME: root };
 
-    // Accepts plain string skippedVersions entries written by minimal callers.
-    writeUpdatePolicy(
-      {
-        skippedVersions: ["v1.2.140-beta.2" as unknown as { version: string; reason: string; recordedAt: string }],
+    // Accepts plain string skippedVersions entries written by minimal callers on disk.
+    fs.writeFileSync(
+      updatePolicyFilePath(env),
+      JSON.stringify({
+        schema: 1,
+        skippedVersions: ["v1.2.140-beta.2"],
         lastKnownGoodVersion: "1.2.139",
         minCompatLevel: 3,
-      },
-      env,
-      () => new Date("2026-12-01T12:00:00.000Z"),
+        updatedAt: "2026-12-01T12:00:00.000Z",
+      }),
+      "utf8",
     );
 
     expect(findDeniedUpdateVersion("1.2.140-beta.2", env)).toMatchObject({

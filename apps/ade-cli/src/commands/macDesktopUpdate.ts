@@ -18,6 +18,7 @@ import { parseDesktopManifest } from "./setupDesktop";
 import { withoutHelperEnv } from "./windowsDesktopRescue";
 import { BRAND } from "../../../desktop/src/shared/brand";
 import { DB_COMPAT_LEVEL } from "../../../desktop/src/shared/releaseCompat";
+import { captureError } from "../../../desktop/src/shared/sentry/capture";
 import { resolveMachineAdeDir } from "../services/projects/machineLayout";
 import {
   findDeniedUpdateVersion,
@@ -403,17 +404,32 @@ async function installOverClosedApp(args: {
     return { ok: false, applied: false, message: `Installing ${BRAND.NAME} ${targetVersion} failed (${error instanceof Error ? error.message : String(error)}). ${restored}` };
   }
 
+  const safePolicyWrite = (fingerprintKey: string, action: () => void): void => {
+    try {
+      action();
+    } catch (error) {
+      captureError(error, {
+        handled: true,
+        level: "warning",
+        fingerprint: ["updater", "mac_closed_app", fingerprintKey],
+        tags: { surface: "updater", platform: "darwin" },
+      });
+    }
+  };
+
   await step(`Starting the background service on ${BRAND.NAME} ${targetVersion}.`);
   const installed: MacDesktopApp = { ...app, version: targetVersion };
   const restartStartedAt = Date.now();
   const started = startMacAppService(installed, args.env, run);
   if (!started.ok) {
     const restored = await restoreOldApp();
-    recordSkippedUpdateVersion({
-      version: targetVersion,
-      reason: "health_check_failed",
-      toVersion: app.version,
-      env: args.env,
+    safePolicyWrite("record_skipped_failed", () => {
+      recordSkippedUpdateVersion({
+        version: targetVersion,
+        reason: "health_check_failed",
+        toVersion: app.version,
+        env: args.env,
+      });
     });
     return { ok: false, applied: false, message: `${BRAND.NAME} ${targetVersion} installed, but its background service did not start (${started.detail}). ${restored}` };
   }
@@ -429,11 +445,13 @@ async function installOverClosedApp(args: {
   });
   if (!health.ok) {
     const restored = await restoreOldApp();
-    recordSkippedUpdateVersion({
-      version: targetVersion,
-      reason: "health_check_failed",
-      toVersion: app.version,
-      env: args.env,
+    safePolicyWrite("record_skipped_failed", () => {
+      recordSkippedUpdateVersion({
+        version: targetVersion,
+        reason: "health_check_failed",
+        toVersion: app.version,
+        env: args.env,
+      });
     });
     return {
       ok: false,
@@ -443,19 +461,21 @@ async function installOverClosedApp(args: {
   }
 
   const verifiedAt = new Date().toISOString();
-  recordRecentlyInstalledUpdate({
-    update: {
-      version: targetVersion,
-      fromVersion: app.version,
-      installedAt: verifiedAt,
-      source: "mac_closed_app",
-      verified: true,
-      verifiedAt,
-    },
-    minCompatLevel: DB_COMPAT_LEVEL,
-    env: args.env,
-    platform: "darwin",
-    repo: args.repo,
+  safePolicyWrite("record_installed_failed", () => {
+    recordRecentlyInstalledUpdate({
+      update: {
+        version: targetVersion,
+        fromVersion: app.version,
+        installedAt: verifiedAt,
+        source: "mac_closed_app",
+        verified: true,
+        verifiedAt,
+      },
+      minCompatLevel: DB_COMPAT_LEVEL,
+      env: args.env,
+      platform: "darwin",
+      repo: args.repo,
+    });
   });
 
   // Only remove the previous app bundle once post-restart health has passed.

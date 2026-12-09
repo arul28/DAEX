@@ -10,6 +10,7 @@ import {
   writeFileAtomic,
   writeJsonWithPrevious,
 } from "../../../../desktop/src/main/services/state/durableFile";
+import { captureError } from "../../../../desktop/src/shared/sentry/capture";
 import { DEFAULT_ADE_RELEASE_REPO, releaseTagForVersion } from "../../lib/releaseAssets";
 import { isMachineAdeHome, resolveMachineAdeDir } from "../projects/machineLayout";
 
@@ -451,8 +452,14 @@ function syncRecentlyInstalledToDesktopState(args: {
     writeFileAtomic(statePath, `${JSON.stringify({ ...state, recentlyInstalledUpdate: desktopRecord }, null, 2)}\n`, {
       fsync: true,
     });
-  } catch {
+  } catch (error) {
     // Best effort: the machine-level update-policy.json already holds the record.
+    captureError(error, {
+      handled: true,
+      level: "warning",
+      fingerprint: ["updater", "desktop_state_mirror_failed"],
+      tags: { surface: "updater" },
+    });
   }
 }
 

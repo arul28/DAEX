@@ -10,6 +10,7 @@ import { resolveTrustedWindowsTool } from "../lib/trustedWindowsTools";
 import { readInstalledDesktopApp } from "../../../desktop/src/main/services/native/nativeHelperPaths";
 import { BRAND } from "../../../desktop/src/shared/brand";
 import { DB_COMPAT_LEVEL } from "../../../desktop/src/shared/releaseCompat";
+import { captureError } from "../../../desktop/src/shared/sentry/capture";
 import { resolveMachineAdeDir } from "../services/projects/machineLayout";
 import {
   findDeniedUpdateVersion,
@@ -278,42 +279,56 @@ export async function runWindowsDesktopRescue(
       return { ok: false, message: behind };
     }
     const installedAt = new Date().toISOString();
-    if (reopen) {
-      recordRecentlyInstalledUpdate({
-        update: {
-          version: plan.targetVersion,
-          fromVersion: plan.installedVersion,
-          installedAt,
-          source: "windows_rescue",
-          verified: false,
-        },
-        env: args.env,
-        platform: "win32",
-        repo: args.repo,
+    const safePolicyWrite = (fingerprintKey: string, action: () => void): void => {
+      try {
+        action();
+      } catch (error) {
+        captureError(error, {
+          handled: true,
+          level: "warning",
+          fingerprint: ["updater", "windows_rescue", fingerprintKey],
+          tags: { surface: "updater", platform: "win32" },
+        });
+      }
+    };
+    const saveInstalledRecord = (verified: boolean, verifiedAt?: string): void => {
+      safePolicyWrite("record_installed_failed", () => {
+        recordRecentlyInstalledUpdate({
+          update: {
+            version: plan.targetVersion,
+            fromVersion: plan.installedVersion,
+            installedAt,
+            source: "windows_rescue",
+            verified,
+            ...(verifiedAt ? { verifiedAt } : {}),
+          },
+          ...(verified ? { minCompatLevel: DB_COMPAT_LEVEL } : {}),
+          env: args.env,
+          platform: "win32",
+          repo: args.repo,
+        });
       });
+    };
+    const saveFailedHealthSkip = (): void => {
+      safePolicyWrite("record_skipped_failed", () => {
+        recordSkippedUpdateVersion({
+          version: plan.targetVersion,
+          reason: "health_check_failed",
+          toVersion: plan.installedVersion,
+          env: args.env,
+        });
+      });
+    };
+
+    if (reopen) {
+      saveInstalledRecord(false);
       return { ok: true, message: `Installed ${BRAND.NAME} ${plan.targetVersion}; it is reopening and starts its background service.` };
     }
     const restartStartedAt = Date.now();
     const started = startAppService(plan, args.env);
     if (!started.ok) {
-      recordRecentlyInstalledUpdate({
-        update: {
-          version: plan.targetVersion,
-          fromVersion: plan.installedVersion,
-          installedAt,
-          source: "windows_rescue",
-          verified: false,
-        },
-        env: args.env,
-        platform: "win32",
-        repo: args.repo,
-      });
-      recordSkippedUpdateVersion({
-        version: plan.targetVersion,
-        reason: "health_check_failed",
-        toVersion: plan.installedVersion,
-        env: args.env,
-      });
+      saveInstalledRecord(false);
+      saveFailedHealthSkip();
       return {
         ok: false,
         message: `Installed ${BRAND.NAME} ${plan.targetVersion}, but its background service did not start (${started.detail}). Open ${BRAND.NAME} on this PC to start it.`,
@@ -329,44 +344,14 @@ export async function runWindowsDesktopRescue(
       restartStartedAt,
     });
     if (!health.ok) {
-      recordRecentlyInstalledUpdate({
-        update: {
-          version: plan.targetVersion,
-          fromVersion: plan.installedVersion,
-          installedAt,
-          source: "windows_rescue",
-          verified: false,
-        },
-        env: args.env,
-        platform: "win32",
-        repo: args.repo,
-      });
-      recordSkippedUpdateVersion({
-        version: plan.targetVersion,
-        reason: "health_check_failed",
-        toVersion: plan.installedVersion,
-        env: args.env,
-      });
+      saveInstalledRecord(false);
+      saveFailedHealthSkip();
       return {
         ok: false,
         message: `Installed ${BRAND.NAME} ${plan.targetVersion}, but its background service failed health verification (${health.detail}). Open ${BRAND.NAME} on this PC to inspect or recover.`,
       };
     }
-    const verifiedAt = new Date().toISOString();
-    recordRecentlyInstalledUpdate({
-      update: {
-        version: plan.targetVersion,
-        fromVersion: plan.installedVersion,
-        installedAt,
-        source: "windows_rescue",
-        verified: true,
-        verifiedAt,
-      },
-      minCompatLevel: DB_COMPAT_LEVEL,
-      env: args.env,
-      platform: "win32",
-      repo: args.repo,
-    });
+    saveInstalledRecord(true, new Date().toISOString());
     return {
       ok: true,
       message: `Installed ${BRAND.NAME} ${plan.targetVersion}, started its background service, and verified health.`,
