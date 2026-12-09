@@ -184,5 +184,9 @@ describe("updatePolicyStore", () => {
       githubReleaseUrl: "https://github.com/arul28/DAEX/releases/tag/v1.2.142",
       serviceUpdatedAt: "2026-12-02T09:00:05.000Z",
     });
+
+    clearSkippedUpdateVersion("1.2.141-beta.1", env, undefined, { syncDesktopState: true, platform: "darwin" });
+    expect(findDeniedUpdateVersion("1.2.141-beta.1", env)).toBeNull();
+    expect((JSON.parse(fs.readFileSync(statePath, "utf8")) as Record<string, unknown>).wentBackFrom).toBeUndefined();
   });
 });

@@ -550,7 +550,10 @@ export async function applyWindowsDesktopUpdate(args: {
             platform: "win32",
             repo: args.repo,
           });
-          clearSkippedUpdateVersion(args.targetVersion, args.env);
+          clearSkippedUpdateVersion(args.targetVersion, args.env, undefined, {
+            syncDesktopState: true,
+            platform: "win32",
+          });
         } catch (error) {
           captureError(error, {
             handled: true,

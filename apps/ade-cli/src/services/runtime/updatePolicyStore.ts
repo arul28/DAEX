@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -222,7 +223,7 @@ export class UpdatePolicyUnrecoverableError extends Error {
   readonly filePath: string;
   constructor(filePath: string) {
     super(
-      `Both ${filePath} and ${filePath}.lkg are unreadable or corrupt, so ${BRAND.NAME} cannot verify this machine's update skip list or compatibility floor. Repair or remove those files, or pass --force to override.`,
+      `Both ${filePath} and ${filePath}.lkg are unreadable or corrupt, so ${BRAND.NAME} cannot verify this machine's update skip list or compatibility floor. Repair or remove those files to continue.`,
     );
     this.name = "UpdatePolicyUnrecoverableError";
     this.filePath = filePath;
@@ -239,7 +240,7 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
-function tryBreakStalePolicyLock(lockPath: string): boolean {
+function isLockStale(lockPath: string): { stale: boolean; missing: boolean } {
   try {
     const stat = fs.statSync(lockPath);
     const ageMs = Date.now() - stat.mtimeMs;
@@ -252,11 +253,61 @@ function tryBreakStalePolicyLock(lockPath: string): boolean {
     } catch {
       // Lock file may be mid-write or corrupt; fall back to mtime age.
     }
-    if (ageMs < POLICY_LOCK_STALE_MS && !ownerDead) return false;
-    fs.unlinkSync(lockPath);
-    return true;
+    return { stale: ageMs >= POLICY_LOCK_STALE_MS || ownerDead, missing: false };
   } catch (error) {
-    return (error as NodeJS.ErrnoException)?.code === "ENOENT";
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return { stale: false, missing: true };
+    }
+    return { stale: false, missing: false };
+  }
+}
+
+/**
+ * Reclaims an abandoned lock without deleting a fresh replacement lock created
+ * by another writer: reclamation itself is serialized by `<lockPath>.reclaim`,
+ * and `lockPath` is re-verified as stale after acquiring `.reclaim`.
+ */
+function tryBreakStalePolicyLock(lockPath: string): boolean {
+  const initial = isLockStale(lockPath);
+  if (initial.missing) return true;
+  if (!initial.stale) return false;
+
+  const reclaimPath = `${lockPath}.reclaim`;
+  let reclaimFd: number | null = null;
+  try {
+    reclaimFd = fs.openSync(reclaimPath, "wx", 0o600);
+    fs.closeSync(reclaimFd);
+    reclaimFd = null;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "EEXIST") {
+      try {
+        const stat = fs.statSync(reclaimPath);
+        if (Date.now() - stat.mtimeMs >= POLICY_LOCK_STALE_MS) {
+          fs.unlinkSync(reclaimPath);
+        }
+      } catch {
+        // Reclaimer already finished.
+      }
+    }
+    return false;
+  }
+
+  try {
+    const recheck = isLockStale(lockPath);
+    if (recheck.missing) return true;
+    if (!recheck.stale) return false;
+    try {
+      fs.unlinkSync(lockPath);
+      return true;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException)?.code === "ENOENT";
+    }
+  } finally {
+    try {
+      fs.unlinkSync(reclaimPath);
+    } catch {
+      // Best-effort cleanup.
+    }
   }
 }
 
@@ -269,12 +320,13 @@ function withUpdatePolicyLock<T>(env: NodeJS.ProcessEnv | undefined, fn: () => T
   const lockPath = `${filePath}.lock`;
   fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
   const deadline = Date.now() + POLICY_LOCK_TIMEOUT_MS;
+  const token = `${process.pid}-${crypto.randomUUID()}`;
   let acquired = false;
   while (true) {
     try {
       const fd = fs.openSync(lockPath, "wx", 0o600);
       try {
-        fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }), "utf8");
+        fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, token, at: new Date().toISOString() }), "utf8");
       } finally {
         fs.closeSync(fd);
       }
@@ -294,9 +346,12 @@ function withUpdatePolicyLock<T>(env: NodeJS.ProcessEnv | undefined, fn: () => T
   } finally {
     if (acquired) {
       try {
-        fs.unlinkSync(lockPath);
+        const parsed = JSON.parse(fs.readFileSync(lockPath, "utf8")) as { token?: unknown };
+        if (parsed.token === token) {
+          fs.unlinkSync(lockPath);
+        }
       } catch {
-        // Best-effort unlock.
+        // Lock was already released or replaced.
       }
     }
   }
@@ -442,10 +497,11 @@ export function clearSkippedUpdateVersion(
   version: string,
   env: NodeJS.ProcessEnv = process.env,
   now: () => Date = () => new Date(),
+  options: { syncDesktopState?: boolean; platform?: NodeJS.Platform } = {},
 ): UpdatePolicy {
   const normalizedVersion = normalizePolicyVersion(version);
   if (!normalizedVersion) return readUpdatePolicy(env);
-  return withUpdatePolicyLock(env, () => {
+  const saved = withUpdatePolicyLock(env, () => {
     const current = assertUpdatePolicyReadable(env);
     const skippedVersions = current.skippedVersions.filter(
       (entry) => compareUpdateVersions(entry.version, normalizedVersion) !== 0,
@@ -460,6 +516,14 @@ export function clearSkippedUpdateVersion(
       now,
     );
   });
+  if (options.syncDesktopState === true) {
+    clearMatchingDesktopWentBackFrom({
+      version: normalizedVersion,
+      env,
+      platform: options.platform,
+    });
+  }
+  return saved;
 }
 
 export function recordLastKnownGoodVersion(args: {
@@ -608,6 +672,44 @@ function syncSkippedVersionToDesktopState(args: {
       handled: true,
       level: "warning",
       fingerprint: ["updater", "desktop_state_went_back_mirror_failed"],
+      tags: { surface: "updater" },
+    });
+  }
+}
+
+function clearMatchingDesktopWentBackFrom(args: {
+  version: string;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+}): void {
+  const statePath = resolveDesktopGlobalStatePath(args.env, args.platform);
+  if (!statePath) return;
+  let state: Record<string, unknown>;
+  let wentBack: Record<string, unknown>;
+  try {
+    const raw = fs.readFileSync(statePath, "utf8");
+    const parsed = JSON.parse(raw) as unknown;
+    if (!isRecord(parsed) || !isRecord(parsed.wentBackFrom)) return;
+    state = parsed;
+    wentBack = parsed.wentBackFrom;
+  } catch {
+    return;
+  }
+  const wentBackVersion = typeof wentBack.version === "string"
+    ? normalizePolicyVersion(wentBack.version)
+    : null;
+  if (!wentBackVersion || compareUpdateVersions(wentBackVersion, args.version) !== 0) {
+    return;
+  }
+  const nextState = { ...state };
+  delete nextState.wentBackFrom;
+  try {
+    writeFileAtomic(statePath, `${JSON.stringify(nextState, null, 2)}\n`, { fsync: true });
+  } catch (error) {
+    captureError(error, {
+      handled: true,
+      level: "warning",
+      fingerprint: ["updater", "desktop_state_went_back_clear_failed"],
       tags: { surface: "updater" },
     });
   }
