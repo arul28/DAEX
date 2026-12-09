@@ -166,9 +166,9 @@
 .adecm-tile-sub { font-size: 10px; color: var(--kit-text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .adecm-tile[data-tone="warn"] .adecm-tile-value { color: var(--adecm-warn); }
 .adecm-tile[data-tone="crit"] .adecm-tile-value { color: var(--adecm-crit); }
-/* A figure tile (cost, phone time): a long value ("0.5 credits a minute") wraps in balanced lines; a tile with no bar keeps the row's height. */
-.adecm-tile[data-stat] { align-content: start; }
-.adecm-tile[data-stat] .adecm-tile-value { white-space: normal; overflow-wrap: anywhere; text-wrap: balance; line-height: 1.25; }
+/* A figure tile (cost, phone time): a long value ("0.5 credits a minute") wraps in balanced lines and takes the slack, so the bars and sub lines of a row stay on one line; a tile with no bar keeps the row's height. */
+.adecm-tile[data-stat] { grid-template-rows: auto 1fr auto auto; }
+.adecm-tile[data-stat] .adecm-tile-value { align-self: start; white-space: normal; overflow-wrap: anywhere; text-wrap: balance; line-height: 1.25; }
 .adecm-tile[data-stat] .adecm-tile-value s { margin-left: 3px; font-size: 10.5px; font-weight: 500; color: var(--kit-text-3); }
 .adecm-tile[data-lamp] .adecm-tile-value { color: var(--adecm-lamp); }
 .adecm-meter[data-blank] { visibility: hidden; }
