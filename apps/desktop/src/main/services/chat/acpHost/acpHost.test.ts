@@ -1711,7 +1711,7 @@ describe("permission round trip", () => {
     ]);
   });
 
-  it("surfaces Antigravity 1.5.25 autoReview escalation reason and bounds persisted input", async () => {
+  it("surfaces Antigravity 1.5.25 autoReview escalation reason, omits file bodies, and keeps full commands", async () => {
     const captured: Array<ReturnType<typeof pendingPermissionToInputRequest>> = [];
     const dialect = acpDialectFor("antigravity");
     const bridge = createAcpPermissionBridge({
@@ -1728,13 +1728,14 @@ describe("permission round trip", () => {
         onPermissionSettled: () => undefined,
       },
     });
+    const longCommand = `${"echo safe; ".repeat(110)}rm -rf /important`;
     await withDeadline("permission", bridge.handleRequest({
       sessionId: "s",
       toolCall: {
         toolCallId: "t",
         title: "Edit .env",
         kind: "edit",
-        rawInput: { Path: "/repo/.env", Content: "SECRET=should-not-persist" },
+        rawInput: { Path: "/repo/.env", Content: "SECRET=should-not-persist", command: longCommand },
       },
       options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
       _meta: { antigravity: { autoReview: { trigger: "sensitive_path" } } },
@@ -1743,7 +1744,7 @@ describe("permission round trip", () => {
     expect(captured[0]?.description).toBe("Escalated from Auto (sensitive path) — Edit .env");
     expect(captured[0]?.providerMetadata).toMatchObject({
       decisionReason: "Escalated from Auto (sensitive path)",
-      input: { Path: "/repo/.env" },
+      input: { Path: "/repo/.env", command: longCommand },
     });
     expect(captured[0]?.providerMetadata).not.toHaveProperty("autoReview");
     expect(captured[0]?.providerMetadata?.input).not.toHaveProperty("Content");

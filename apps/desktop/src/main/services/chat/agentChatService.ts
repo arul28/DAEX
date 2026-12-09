@@ -2316,6 +2316,7 @@ import {
 } from "../../../shared/callerMcpServers";
 import type { AcpCreateElicitationRequest, AcpCreateElicitationResponse, AcpMcpServer } from "./acpHost/acpProtocolTypes";
 import { acpMcpServersFromCaller } from "./acpHost/acpMcpServers";
+import { daexOwnedLaneMcpNames } from "../mcp/laneMcpConfigFile";
 import { codexAutoReviewActionSummary, codexAutoReviewCompletion, isCodexAutoReviewVerdictEcho, parseCodexAutoReviewItemId } from "../../../shared/codexAutoReview";
 import {
   CLAUDE_SETTING_SOURCE_MAP,
@@ -44514,7 +44515,19 @@ export function createAgentChatService(args: {
       return { mcpServers: [], daexHttpMcpLeases: [], privateProcess: false };
     }
     const leases = await ensureHttpMcpLeases(managed);
-    const launchServers = callerMcpServersForLaunch(managed);
+    const rawLaunchServers = callerMcpServersForLaunch(managed);
+    // An Antigravity terminal in this lane may have written DAEX-owned entries
+    // into `.agents/mcp_config.json`, which `agy acp` loads from disk while
+    // `providerOwnMcpServerNames` deliberately excludes them from user-owned
+    // servers. Omit those already-loaded names from ACP `session/new` so they
+    // are not registered twice while leaving the terminal file intact.
+    const launchServers = (() => {
+      if (!rawLaunchServers || managed.session.provider !== "antigravity") return rawLaunchServers;
+      const onDisk = daexOwnedLaneMcpNames("antigravity", managed.laneWorktreePath);
+      if (!onDisk.size) return rawLaunchServers;
+      const filtered = Object.fromEntries(Object.entries(rawLaunchServers).filter(([name]) => !onDisk.has(name)));
+      return Object.keys(filtered).length ? filtered : null;
+    })();
     const callerServers = acpMcpServersFromCaller(launchServers);
     const registryRemoteNames = registryRemoteServerNamesFor(managed, launchServers);
     const cliCommand = resolveDaexCliCommand(

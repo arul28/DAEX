@@ -205,14 +205,13 @@ const APPROVAL_INPUT_KEYS = [
   "Cwd",
 ] as const;
 
-const APPROVAL_INPUT_VALUE_CAP = 1_000;
-
 /**
- * Pick only the small command/path fields that approval cards read, bounded per
- * value so full file contents from `write_file`/`edit_file` never bloat
- * persisted transcripts or WebSocket sync payloads.
+ * Pick only the command/path fields that approval cards read so large file
+ * bodies from `write_file`/`edit_file` never bloat transcripts or WebSocket
+ * sync payloads. Values are kept verbatim — never silently truncated — so a
+ * long shell command cannot hide trailing operations from the approver.
  */
-function boundedApprovalInput(rawInput: unknown): Record<string, string> | null {
+function pickApprovalInput(rawInput: unknown): Record<string, string> | null {
   const input = asMetaRecord(rawInput);
   if (!input) return null;
   let picked: Record<string, string> | null = null;
@@ -220,7 +219,7 @@ function boundedApprovalInput(rawInput: unknown): Record<string, string> | null 
     const value = input[key];
     if (typeof value !== "string" || !value.length) continue;
     picked ??= {};
-    picked[key] = value.length > APPROVAL_INPUT_VALUE_CAP ? value.slice(0, APPROVAL_INPUT_VALUE_CAP) : value;
+    picked[key] = value;
   }
   return picked;
 }
@@ -344,7 +343,7 @@ export function pendingPermissionToInputRequest(args: {
   const title = decisionReason && !baseTitle.includes(decisionReason.reason)
     ? `${decisionReason.reason} — ${baseTitle}`
     : baseTitle;
-  const safeInput = boundedApprovalInput(pending.toolCall.rawInput);
+  const safeInput = pickApprovalInput(pending.toolCall.rawInput);
   const options: PendingInputOption[] = pending.options.map((option) => ({
     label: option.name,
     value: option.optionId,
