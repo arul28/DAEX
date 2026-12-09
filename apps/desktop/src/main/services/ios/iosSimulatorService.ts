@@ -837,7 +837,25 @@ function runStreamedCommand(command: string, args: string[], options: { cwd?: st
         logFailed = true;
       }
     }
-    const child = spawn(command, args, { cwd: options.cwd, env: options.env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    // Its own process group on macOS/Linux, so a stop reaches every tool the
+    // build started (a compiler or script can outlive xcodebuild). Not
+    // detached in effect: nothing here unrefs it, and the brain still waits on it.
+    const ownGroup = process.platform !== "win32";
+    const child = spawn(command, args, { cwd: options.cwd, env: options.env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, detached: ownGroup });
+    const stopAll = (signal: NodeJS.Signals): void => {
+      if (ownGroup && typeof child.pid === "number") {
+        try {
+          process.kill(-child.pid, signal);
+          return;
+        } catch {
+          // The group is gone already, or the platform refused: the child alone.
+        }
+      }
+      terminateProcessTree(child, signal);
+    };
+    // UTF-8 decoded across chunks: a character split between two reads stays whole.
+    child.stdout?.setEncoding("utf8");
+    child.stderr?.setEncoding("utf8");
     let stdout = "";
     let stderr = "";
     let lastOutputAt = Date.now();
@@ -847,15 +865,16 @@ function runStreamedCommand(command: string, args: string[], options: { cwd?: st
       const next = text + chunk;
       return next.length > STREAMED_OUTPUT_KEEP_CHARS * 2 ? next.slice(-STREAMED_OUTPUT_KEEP_CHARS) : next;
     };
-    child.stdout?.on("data", (chunk: Buffer) => { lastOutputAt = Date.now(); stdout = keep(stdout, chunk.toString()); log?.write(chunk); });
-    child.stderr?.on("data", (chunk: Buffer) => { lastOutputAt = Date.now(); stderr = keep(stderr, chunk.toString()); log?.write(chunk); });
+    child.stdout?.on("data", (chunk: string) => { lastOutputAt = Date.now(); stdout = keep(stdout, chunk); log?.write(chunk); });
+    child.stderr?.on("data", (chunk: string) => { lastOutputAt = Date.now(); stderr = keep(stderr, chunk); log?.write(chunk); });
     const stallTimer = options.stallTimeoutMs
       ? setInterval(() => {
         if (Date.now() - lastOutputAt < options.stallTimeoutMs!) return;
         if (stalled) return;
         stalled = true;
-        terminateProcessTree(child, "SIGTERM");
-        setTimeout(() => { if (child.exitCode === null) terminateProcessTree(child, "SIGKILL"); }, 10_000).unref?.();
+        stopAll("SIGTERM");
+        // The whole group again, even when xcodebuild itself is gone: a leftover tool must not keep running.
+        setTimeout(() => stopAll("SIGKILL"), 10_000).unref?.();
         // A tool xcodebuild left behind can hold its output pipes open, so
         // `close` never comes: end the command anyway, or its launch lock and
         // DerivedData claim stay held.

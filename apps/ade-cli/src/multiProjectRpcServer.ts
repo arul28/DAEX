@@ -18,6 +18,7 @@ import { MACHINE_SCOPE_DOMAINS, MACHINE_SCOPE_PROJECT_ID, machineScopeActionAllo
 import { readDeletedChatOnDisk } from "../../desktop/src/main/services/chat/deletedChats";
 import { resolveCurrentCliEntry } from "./lib/cliDelegation";
 import { isInsideTempFolder } from "../../desktop/src/main/services/shared/pathCompare";
+import { withTimeout } from "../../desktop/src/main/services/shared/withTimeout";
 import { checkHostReachability } from "./services/sync/hostReachabilityCheck";
 import { ACTION_NOT_CALLABLE_CODE, encodeCodedErrorMessage } from "../../desktop/src/shared/codedError";
 import { captureError } from "../../desktop/src/shared/sentry/capture";
@@ -663,11 +664,16 @@ async function mapBootedProjectRuntimes<T>(
   return answers.flat();
 }
 
+/** How long an activity read waits on the scouts scope before counting it idle (it is still starting). */
+const SCOUTS_ACTIVITY_READ_MS = 1_000;
+
 export async function readMachineRuntimeActivitySummary(args: BootedRuntimeSources & {
   personalChatScope: Partial<Pick<PersonalChatScope, "activitySummary">>;
   botsScope?: { bootedRuntime(): Promise<AdeRuntime | null> } | null;
 }): Promise<RuntimeActivitySummary> {
-  const botsRuntime = args.botsScope ? await args.botsScope.bootedRuntime().catch(() => null) : null;
+  // A scouts scope still starting has no turns yet: never wait on its startup
+  // (it can queue behind a Git read), or the project reads below wait with it.
+  const botsRuntime = args.botsScope ? await withTimeout(args.botsScope.bootedRuntime(), SCOUTS_ACTIVITY_READ_MS) : null;
   const parts: RuntimeActivityCounts[] = [
     ...await mapBootedProjectRuntimes(args, (runtime) => summarizeRuntimeActivity(runtime)),
     typeof args.personalChatScope.activitySummary === "function"

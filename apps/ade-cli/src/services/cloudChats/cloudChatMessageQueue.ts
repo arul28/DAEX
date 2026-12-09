@@ -251,8 +251,9 @@ export function createCloudChatMessageQueue(deps: CloudChatQueueDeps): CloudChat
           ? { kind: "go" }
           : { kind: "failed", error: `This computer's ${BRAND.NAME} can't accept queued child wakes.` }),
         waitIdle: async () => true,
-        // Delivery dedupes by child turn id, so a wake a restart cut short is sent again.
-        replayAttempted: true,
+        // A completion dedupes by child turn id, so one a restart cut short is sent
+        // again. An "awaiting you" notice has no such dedupe: never replayed.
+        replayAttempted: (message) => (message.remoteWake as { wake?: { notice?: unknown } } | undefined)?.wake?.notice !== "awaiting_user",
         send: async (message) => {
           const outcome = await deps.acceptRemoteWake!(message.remoteWake);
           if (outcome === "delivered") return;

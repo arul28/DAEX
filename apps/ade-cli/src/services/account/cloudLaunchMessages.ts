@@ -79,7 +79,7 @@ export type MessageChannel<M extends OrderedMessage> = {
    * The send is idempotent (a child wake deduped by its turn id): a message a
    * restart left attempted but unconfirmed is sent again instead of failed.
    */
-  replayAttempted?: boolean;
+  replayAttempted?: (message: M) => boolean;
   /**
    * Runs after the claim and before the idle wait (a provider sign-in wait).
    * `stop` ends this round and keeps the claim; `failed` reports the message failed.
@@ -120,7 +120,7 @@ export async function deliverInOrder<M extends OrderedMessage>(messages: readonl
       }
       // Maybe sent: a chat message is never sent twice, but a channel whose send is
       // idempotent (`replayAttempted`) sends it again under the same claim.
-      if (journal.attempted.includes(message.messageId) && !channel.replayAttempted) {
+      if (journal.attempted.includes(message.messageId) && !channel.replayAttempted?.(message)) {
         await finish(message.messageId, mine, "failed", `${BRAND.NAME} couldn't confirm this message reached the chat. Send it again if it isn't there.`);
         continue;
       }

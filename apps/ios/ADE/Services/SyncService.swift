@@ -11542,6 +11542,10 @@ final class SyncService: ObservableObject {
         pullRequestRefresh,
         foreignLaunchRefresh
       )
+      // Again after the round trips: the probe may have retired a stale socket
+      // meanwhile, and a chat skipped above (its link still read connected)
+      // now reads its saved copy. A read still running makes this a no-op.
+      refreshOpenSavedCloudChatTranscripts()
       flushPendingOperationsAndScheduleRetry()
       return
     }

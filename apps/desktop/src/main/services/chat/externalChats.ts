@@ -427,6 +427,10 @@ export function readExternalParentWake(
       ...(failureKind ? { failureKind } : {}),
       ...(typeof completion.humanMessageCount === "number" ? { humanMessageCount: completion.humanMessageCount } : {}),
       ...(completion.ctoQuiet === "orphan" ? { ctoQuiet: "orphan" as const } : {}),
+      // Where the child ran, when a forwarding machine names a third one.
+      ...(typeof completion.childMachineName === "string" && completion.childMachineName.trim()
+        ? { childMachineName: completion.childMachineName.trim().slice(0, 120) }
+        : {}),
     },
     ...(record.notice === "awaiting_user" ? { notice: "awaiting_user" as const } : {}),
     ...(record.routeQuietly === true ? { routeQuietly: true } : {}),

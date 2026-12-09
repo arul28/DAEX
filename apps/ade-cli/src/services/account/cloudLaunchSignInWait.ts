@@ -177,8 +177,8 @@ export type SignInWaitHooks = {
   waitMs?: number;
   /** Upper bound on waiting for the initial provider-login sync before showing a sign-in card. */
   initialSyncWaitMs?: number;
-  /** Read at each refresh: true ends the wait (a cancelled launch). */
-  isCancelled?: () => Promise<boolean>;
+  /** Read at each refresh: true ends the wait (a cancelled launch); null when the launch could not be read. */
+  isCancelled?: () => Promise<boolean | null>;
   /** Read right after `isCancelled`: the person moved the chat to a DAEX Free Model, so the wait ends with it. */
   switchedTo?: () => { provider: string; model: string } | null;
   /** Names the wait in log lines (a launch id or a message id). Never chat text. */
@@ -219,8 +219,9 @@ export async function waitForProviderSignIn(
         logger.warn("cloud_boot_launch.sign_in_launch_read_failed", { launchId, error: errorText(error) });
         return null;
       });
-      if (record) latest = record;
-      return record?.state === "cancelled";
+      if (!record) return null;
+      latest = record;
+      return record.state === "cancelled";
     },
     switchedTo: () => {
       const chat = latest?.request?.chat;
@@ -269,7 +270,14 @@ export async function waitForSignIn(
       logger.warn("cloud_boot_launch.provider_login_sync_wait_timed_out", { ...meta, provider, limitMs: syncWaitMs });
     }
     // The person may have cancelled during that wait: never start the launch then.
-    if (await hooks.isCancelled?.()) return { kind: "cancelled" };
+    // A read that fails is not "not cancelled": it is tried again first.
+    let cancelled = await hooks.isCancelled?.() ?? false;
+    for (let attempt = 0; cancelled === null && attempt < 3; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+      cancelled = await hooks.isCancelled?.() ?? false;
+    }
+    if (cancelled === null) logger.warn("cloud_boot_launch.cancel_read_unavailable", { ...meta, provider });
+    if (cancelled) return { kind: "cancelled" };
     if (await readiness(true) !== "missing") return { kind: "ready", waited: false };
   }
   const row = cloudRemoteSignInOf(provider);
