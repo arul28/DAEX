@@ -36,7 +36,7 @@ const PIXEL_SCRIPT_SRC = "https://code.trygravity.com/gr-pix.js";
 /** This site's forwarding path to Gravity (`/gr/:path*` in vercel.json). */
 const PIXEL_PROXY_PATH = "/gr/";
 /** Read by the sign-in hop in index.html too: keep the name and the `{ v, at }` shape in step. */
-export const GRAVITY_ATTRIBUTION_STORAGE_KEY = "daex.gravity.attribution.v1";
+export const GRAVITY_ATTRIBUTION_STORAGE_NAME = "daex.gravity.attribution.v1";
 
 type GravityQueue = ((...args: unknown[]) => void) & { q?: unknown[][]; l?: number };
 type GravityCapiData = {
@@ -68,10 +68,10 @@ type StoredAttribution = { v: string; at: number };
 
 function readStored(nowMs: number): GravityAttribution | null {
   try {
-    const parsed = JSON.parse(window.localStorage.getItem(GRAVITY_ATTRIBUTION_STORAGE_KEY) ?? "null") as Partial<StoredAttribution> | null;
+    const parsed = JSON.parse(window.localStorage.getItem(GRAVITY_ATTRIBUTION_STORAGE_NAME) ?? "null") as Partial<StoredAttribution> | null;
     if (!parsed || typeof parsed.v !== "string") return null;
     const attribution = decodeGravityAttribution(parsed.v, nowMs);
-    if (!attribution) window.localStorage.removeItem(GRAVITY_ATTRIBUTION_STORAGE_KEY);
+    if (!attribution) window.localStorage.removeItem(GRAVITY_ATTRIBUTION_STORAGE_NAME);
     return attribution;
   } catch {
     return null;
@@ -81,7 +81,7 @@ function readStored(nowMs: number): GravityAttribution | null {
 function writeStored(attribution: GravityAttribution): void {
   try {
     const stored: StoredAttribution = { v: encodeGravityAttribution(attribution), at: attribution.capturedAt };
-    window.localStorage.setItem(GRAVITY_ATTRIBUTION_STORAGE_KEY, JSON.stringify(stored));
+    window.localStorage.setItem(GRAVITY_ATTRIBUTION_STORAGE_NAME, JSON.stringify(stored));
   } catch {
     // Without storage the click lives only as long as this page's links carry it.
   }
@@ -90,7 +90,7 @@ function writeStored(attribution: GravityAttribution): void {
 /** Deletes the kept click (analytics turned off). */
 export function forgetGravityAttribution(): void {
   try {
-    window.localStorage.removeItem(GRAVITY_ATTRIBUTION_STORAGE_KEY);
+    window.localStorage.removeItem(GRAVITY_ATTRIBUTION_STORAGE_NAME);
   } catch {
     // Nothing kept.
   }
