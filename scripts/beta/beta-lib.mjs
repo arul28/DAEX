@@ -17,7 +17,9 @@ export const BETA_FEED_TAG = "beta-feed";
 
 /** Minimum gap between two scheduled betas, so a busy day yields a few builds, not dozens. */
 export const BETA_MIN_GAP_MS = 3 * 60 * 60 * 1000;
-export const BETA_KEEP = 10;
+/** Keep at least this many published betas AND anything published within BETA_MIN_AGE_MS. */
+export const BETA_KEEP = 25;
+export const BETA_MIN_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 export const PREVIEW_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 /**
@@ -251,31 +253,96 @@ export function releaseNotes({ commits, previousTag, sha, preview }) {
 }
 
 /**
+ * Rolled-up beta notes across every beta of the current cycle since `stableTag`.
+ * `slices` are `{ tag, commits }` newest first, where each `commits` array holds
+ * first-parent `{ subject, body }` records for that beta step. Emits one
+ * `## <beta tag>` section per non-empty step so `write-beta-changelog.mjs` and
+ * the app's `releaseNotesDigest` can slice the exact range for users who skip
+ * intermediate betas (e.g. beta.1 -> beta.4) or jump from stable -> beta.4.
+ */
+export function betaRollupNotes({ tag, sha, stableTag = null, slices = [] }) {
+  const seen = new Set();
+  const sections = [];
+  for (const slice of slices) {
+    const lines = [];
+    for (const commit of slice.commits ?? []) {
+      const pr = mergedPullRequest(commit);
+      if (!pr || /^docs\(release\)/i.test(pr.title) || seen.has(pr.number)) continue;
+      seen.add(pr.number);
+      lines.push(`- ${pr.line}`);
+    }
+    if (lines.length > 0) {
+      sections.push(`## ${slice.tag}\n\n${lines.join("\n")}`);
+    }
+  }
+  const header = `Beta build of main at ${sha}.`;
+  const since = stableTag ? `Changes since ${stableTag}:` : `Changes in ${tag}:`;
+  const body = sections.length > 0 ? sections.join("\n\n") : "- No pull requests merged in this range.";
+  return `${header}\n\n${since}\n\n${body}\n`;
+}
+
+/**
+ * Normalizes a list of pinned release tags or bare versions into a Set of
+ * `v`-prefixed tag names.
+ */
+export function normalizePinnedTags(pinnedTags) {
+  const out = new Set();
+  if (!pinnedTags) return out;
+  for (const raw of pinnedTags) {
+    const trimmed = String(raw ?? "").trim();
+    if (!trimmed) continue;
+    out.add(trimmed.startsWith("v") ? trimmed : `v${trimmed}`);
+  }
+  return out;
+}
+
+/**
  * Which beta and preview releases (and bare tags) to delete. Never returns a
  * stable tag or beta-feed: only BETA_TAG / PREVIEW_TAG names are eligible.
  *
- * Kept: the newest BETA_KEEP published betas, any beta whose commit is also a
- * stable release's commit (that stable was promoted from it), the tag this run
- * just published, and previews younger than seven days.
+ * Kept: the newest BETA_KEEP (25) published betas, every published beta
+ * younger than BETA_MIN_AGE_MS (7 days), every tag in `pinnedTags` (active
+ * rollout ring pins), any beta whose commit is also a stable release's commit
+ * (that stable was promoted from it), the tag this run just published, and
+ * previews younger than seven days.
  */
-export function prunePlan({ releases, tagCommits, now, currentTag, keep = BETA_KEEP }) {
+export function prunePlan({
+  releases,
+  tagCommits,
+  now,
+  currentTag,
+  keep = BETA_KEEP,
+  minAgeMs = BETA_MIN_AGE_MS,
+  pinnedTags = [],
+}) {
   const byTag = new Map(releases.map((release) => [release.tag, release]));
   const allTags = new Set([...Object.keys(tagCommits), ...byTag.keys()]);
   const stableCommits = new Set(
     Object.entries(tagCommits).filter(([tag]) => isStableTag(tag)).map(([, commit]) => commit),
   );
+  const pinnedSet = normalizePinnedTags(pinnedTags);
   const publishedBetas = sortBetaTagsDescending(
     [...allTags].filter((tag) => byTag.has(tag) && !byTag.get(tag).draft),
   );
   const kept = new Set(publishedBetas.slice(0, keep));
+  const minAgeDays = Math.round(minAgeMs / (24 * 60 * 60 * 1000));
   const plan = [];
   for (const tag of [...allTags].sort()) {
     if (tag === currentTag) continue;
+    if (pinnedSet.has(tag)) continue;
     const release = byTag.get(tag) ?? null;
     if (isBetaTag(tag)) {
       if (kept.has(tag)) continue;
+      if (release && !release.draft) {
+        const published = Date.parse(release.publishedAt ?? release.createdAt ?? "");
+        if (Number.isFinite(published) && now - published < minAgeMs) continue;
+      }
       if (tagCommits[tag] && stableCommits.has(tagCommits[tag])) continue;
-      const reason = !release ? "orphan beta tag" : release.draft ? "unpublished beta draft" : `older than the newest ${keep} betas`;
+      const reason = !release
+        ? "orphan beta tag"
+        : release.draft
+          ? "unpublished beta draft"
+          : `older than the newest ${keep} betas and ${minAgeDays} days`;
       plan.push({ tag, hasRelease: Boolean(release), reason });
     } else if (isPreviewTag(tag)) {
       // A bare preview tag has no date to judge it by; leave it.

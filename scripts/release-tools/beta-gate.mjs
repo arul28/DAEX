@@ -6,13 +6,18 @@
 // Read-only. Asks Sentry (org ade-app, projects ade-desktop and ade-brain)
 // three questions about the build `ade@<version>` since it was published:
 //
-//   1. Was Sentry receiving errors the whole time? An organization over its
-//      error quota drops every error ("rate_limited"); then "no errors" means
-//      nothing, so the gate fails.
+//   1. Was Sentry receiving errors the whole time for ade-desktop and
+//      ade-brain? A project over its error quota drops errors ("rate_limited");
+//      then "no errors" means nothing, so the gate fails. (Scoped strictly to
+//      ade-desktop and ade-brain so quota drops on ade-web or ade-ios do not
+//      falsely fail desktop betas.)
 //   2. Did the build run? At least one Sentry Log from it. Builds from
 //      1.2.128 on send `app.started` and `brain.started` once per launch;
 //      older builds count by any log line.
-//   3. Did it bring new errors? No issue first seen in this build, and no
+//   3. Did it bring new or carried-over errors? No unresolved issue occurring
+//      in this beta that is absent from the current stable baseline (catches
+//      both brand-new issues and regressions first seen in an earlier beta of
+//      the same cycle that are still unresolved in this beta), and no
 //      error-level log line whose event name the current stable build does
 //      not also log. (`window.console` is renderer console noise, never
 //      counted.)
@@ -25,28 +30,326 @@
 // SENTRY_AUTH_TOKEN (`ade secrets get`). It needs org:read, project:read and
 // event:read.
 import { execFileSync } from "node:child_process";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 
-const ORG = "ade-app";
-const API = "https://us.sentry.io/api/0";
-const PROJECTS = ["ade-desktop", "ade-brain"];
-const REPO = process.env.GH_REPO || "arul28/DAEX";
-const NOISE_EVENTS = new Set(["window.console"]);
+export const ORG = "ade-app";
+export const API = "https://us.sentry.io/api/0";
+export const PROJECTS = ["ade-desktop", "ade-brain"];
+export const NOISE_EVENTS = new Set(["window.console"]);
+export const MAX_PAGES = 20;
+const STABLE_ISSUE_LOOKBACK_MS = 30 * 24 * 3_600_000;
+const STABLE_LOG_LOOKBACK_MS = 14 * 24 * 3_600_000;
 
-const args = process.argv.slice(2);
-const asJson = args.includes("--json");
-const tagArg = args.find((arg) => !arg.startsWith("--"));
-if (!tagArg) {
-  console.error("usage: beta-gate.mjs <vX.Y.Z-beta.N> [--json]");
-  process.exit(2);
+export class BetaGateUnavailableError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "BetaGateUnavailableError";
+  }
 }
-const version = tagArg.replace(/^v/, "");
-const tag = `v${version}`;
-const release = `ade@${version}`;
 
-function cannotRun(message) {
-  if (asJson) console.log(JSON.stringify({ tag, result: "unavailable", reason: message }));
-  else console.error(`beta-gate: cannot check ${tag}: ${message}`);
-  process.exit(2);
+/**
+ * Parses Sentry's RFC 5988 `Link` header and returns the next cursor when
+ * `rel="next"` is present with `results="true"`.
+ */
+export function parseNextCursor(linkHeader) {
+  if (!linkHeader || typeof linkHeader !== "string") return null;
+  for (const part of linkHeader.split(",")) {
+    const trimmed = part.trim();
+    if (!/;\s*rel="next"/i.test(trimmed)) continue;
+    if (!/;\s*results="true"/i.test(trimmed)) return null;
+    const cursorAttr = /;\s*cursor="([^"]+)"/i.exec(trimmed);
+    if (cursorAttr?.[1]) return cursorAttr[1];
+    const urlMatch = /^<([^>]+)>/.exec(trimmed);
+    if (urlMatch?.[1]) {
+      try {
+        const cursor = new URL(urlMatch[1]).searchParams.get("cursor");
+        if (cursor) return cursor;
+      } catch {
+        // fall through
+      }
+    }
+    return null;
+  }
+  return null;
+}
+
+function issueKey(issue) {
+  if (issue?.id != null && String(issue.id).length > 0) return `id:${issue.id}`;
+  if (issue?.shortId) return `short:${issue.shortId}`;
+  return "";
+}
+
+function formatIssue(issue) {
+  const firstVersion = typeof issue?.firstRelease === "string"
+    ? issue.firstRelease
+    : issue?.firstRelease?.version;
+  const firstNote = firstVersion ? `, first seen ${firstVersion}` : "";
+  return `${issue.shortId} ${issue.title} (${issue.count} events${firstNote})`;
+}
+
+function aggregateMessageCounts(rows) {
+  const byMessage = new Map();
+  for (const row of rows) {
+    const message = row?.message;
+    if (!message || NOISE_EVENTS.has(message)) continue;
+    byMessage.set(message, (byMessage.get(message) ?? 0) + Number(row["count()"] ?? 0));
+  }
+  return [...byMessage.entries()].map(([message, count]) => ({ message, count }));
+}
+
+/**
+ * Evaluates the Sentry beta gate for a single beta tag.
+ * Pure with respect to I/O via injected `fetchImpl`, `since`, `stable`, `now`.
+ */
+export async function evaluateBetaGate({
+  tag,
+  token,
+  since,
+  stable = "",
+  now = Date.now(),
+  apiBase = API,
+  org = ORG,
+  projects = PROJECTS,
+  maxPages = MAX_PAGES,
+  fetchImpl = fetch,
+}) {
+  if (!token) {
+    throw new BetaGateUnavailableError("no Sentry token (set SENTRY_AUTH_TOKEN or the ADE secret SENTRY_AUTH_TOKEN)");
+  }
+  if (!since) {
+    throw new BetaGateUnavailableError(`no published release timestamp for ${tag}`);
+  }
+  const version = tag.replace(/^v/, "");
+  const normalizedTag = `v${version}`;
+  const release = `ade@${version}`;
+  const endIso = new Date(now).toISOString();
+  const period = { start: since, end: endIso };
+
+  async function getPage(apiPath, params = {}) {
+    const url = new URL(`${apiBase}${apiPath}`);
+    for (const [key, value] of Object.entries(params)) {
+      if (value === undefined || value === null) continue;
+      for (const item of [value].flat()) url.searchParams.append(key, String(item));
+    }
+    let response;
+    try {
+      response = await fetchImpl(url, { headers: { Authorization: `Bearer ${token}` } });
+    } catch (error) {
+      throw new BetaGateUnavailableError(
+        `Sentry is unreachable (${error instanceof Error ? error.message : String(error)})`,
+      );
+    }
+    if (!response.ok) {
+      throw new BetaGateUnavailableError(`Sentry answered ${response.status} for ${apiPath}`);
+    }
+    const body = await response.json();
+    const linkHeader = typeof response.headers?.get === "function" ? response.headers.get("link") : null;
+    return { body, nextCursor: parseNextCursor(linkHeader) };
+  }
+
+  async function get(apiPath, params = {}) {
+    const { body } = await getPage(apiPath, params);
+    return body;
+  }
+
+  async function getPaginated(apiPath, params, extractItems = (body) => body) {
+    const items = [];
+    const seenCursors = new Set();
+    let cursor = null;
+    for (let page = 0; page < maxPages; page += 1) {
+      const pageParams = cursor ? { ...params, cursor } : params;
+      const { body, nextCursor } = await getPage(apiPath, pageParams);
+      const pageItems = extractItems(body);
+      if (!Array.isArray(pageItems)) {
+        throw new BetaGateUnavailableError(`Sentry returned unexpected response shape for ${apiPath}`);
+      }
+      items.push(...pageItems);
+      if (!nextCursor || pageItems.length === 0 || seenCursors.has(nextCursor)) {
+        return { items, truncated: false };
+      }
+      seenCursors.add(nextCursor);
+      cursor = nextCursor;
+    }
+    return { items, truncated: true };
+  }
+
+  async function projectIds() {
+    const allProjects = await get(`/organizations/${org}/projects/`, {});
+    const ids = {};
+    for (const project of allProjects) {
+      if (projects.includes(project.slug)) ids[project.slug] = String(project.id);
+    }
+    const missing = projects.filter((slug) => !ids[slug]);
+    if (missing.length > 0) {
+      throw new BetaGateUnavailableError(`Sentry has no project ${missing.join(", ")}`);
+    }
+    return ids;
+  }
+
+  /** Errors Sentry dropped for quota on desktop/brain projects since the beta was published. */
+  async function droppedErrors(ids) {
+    const targetIds = projects.map((slug) => ids[slug]);
+    const allowedIdSet = new Set(targetIds);
+    const stats = await get(`/organizations/${org}/stats_v2/`, {
+      field: "sum(quantity)",
+      groupBy: ["outcome", "reason", "project"],
+      category: "error",
+      outcome: "rate_limited",
+      project: targetIds,
+      interval: "1h",
+      ...period,
+    });
+    let dropped = 0;
+    const reasons = new Set();
+    for (const group of stats.groups ?? []) {
+      const groupProject = group.by?.project;
+      if (groupProject !== undefined && groupProject !== null && !allowedIdSet.has(String(groupProject))) {
+        continue;
+      }
+      const total = group.totals?.["sum(quantity)"] ?? 0;
+      if (total > 0) {
+        dropped += total;
+        reasons.add(group.by?.reason ?? "unknown");
+      }
+    }
+    return { dropped, reasons: [...reasons] };
+  }
+
+  async function logs(query, fields, extra = {}) {
+    const { items, truncated } = await getPaginated(
+      `/organizations/${org}/events/`,
+      {
+        dataset: "ourlogs",
+        field: fields,
+        query,
+        per_page: 100,
+        ...period,
+        ...extra,
+      },
+      (body) => body?.data ?? [],
+    );
+    return { rows: items, truncated };
+  }
+
+  async function projectIssues(projectId, query, windowPeriod) {
+    const { items, truncated } = await getPaginated(
+      `/organizations/${org}/issues/`,
+      {
+        project: projectId,
+        query,
+        ...windowPeriod,
+        limit: 100,
+      },
+      (body) => body,
+    );
+    return { issues: items, truncated };
+  }
+
+  const ids = await projectIds();
+  const failures = [];
+  const notes = [];
+
+  const { dropped, reasons } = await droppedErrors(ids);
+  if (dropped > 0) {
+    failures.push(
+      `Sentry dropped ${dropped} errors for ${projects.join(", ")} since ${normalizedTag} was published (${reasons.join(", ")}), so its error count can't be trusted`,
+    );
+  }
+
+  const { rows: ran } = await logs(`release:${release}`, ["project", "os.name", "count()"]);
+  const { rows: launches } = await logs(`release:${release} message:[app.started,brain.started]`, ["message", "os.name", "count()"]);
+  const logLines = ran.reduce((sum, row) => sum + Number(row["count()"] ?? 0), 0);
+  const launchCount = launches.reduce((sum, row) => sum + Number(row["count()"] ?? 0), 0);
+  const systems = [...new Set([...ran, ...launches].map((row) => row["os.name"]).filter(Boolean))];
+  if (logLines === 0) failures.push(`no machine has run ${normalizedTag} yet (no Sentry logs from it)`);
+  else notes.push(`ran: ${launchCount} launch${launchCount === 1 ? "" : "es"} logged, ${logLines} log lines, on ${systems.join(", ") || "unknown systems"}`);
+
+  const regressionIssues = [];
+  const knownStableIssues = [];
+  const stableIssueWindow = { start: new Date(now - STABLE_ISSUE_LOOKBACK_MS).toISOString(), end: endIso };
+
+  for (const slug of projects) {
+    const { issues: betaIssues, truncated: betaIssuesTruncated } = await projectIssues(
+      ids[slug],
+      `release:${release} is:unresolved`,
+      period,
+    );
+    if (betaIssuesTruncated) {
+      notes.push(`warning: Sentry issue query for ${slug} in ${normalizedTag} hit the ${maxPages}-page cap`);
+    }
+    if (betaIssues.length === 0) continue;
+
+    const stableIssueKeys = new Set();
+    if (stable) {
+      const { issues: stableIssues, truncated: stableIssuesTruncated } = await projectIssues(
+        ids[slug],
+        `release:ade@${stable} is:unresolved`,
+        stableIssueWindow,
+      );
+      if (stableIssuesTruncated) {
+        notes.push(`warning: Sentry stable baseline issue query for ${slug} (v${stable}) hit the ${maxPages}-page cap`);
+      }
+      for (const issue of stableIssues) {
+        const key = issueKey(issue);
+        if (key) stableIssueKeys.add(key);
+      }
+    }
+
+    for (const issue of betaIssues) {
+      const key = issueKey(issue);
+      const isKnownInStable = Boolean(key && stableIssueKeys.has(key));
+      if (isKnownInStable) knownStableIssues.push(formatIssue(issue));
+      else regressionIssues.push(formatIssue(issue));
+    }
+  }
+
+  if (regressionIssues.length > 0) {
+    failures.push(
+      `${regressionIssues.length} unresolved Sentry issue(s) occurring in ${normalizedTag} (not in ${stable ? `v${stable}` : "stable"}):\n    ${regressionIssues.join("\n    ")}`,
+    );
+  }
+  if (knownStableIssues.length > 0) {
+    notes.push(`unresolved issues ${stable ? `v${stable}` : "stable"} also has (not counted): ${knownStableIssues.join(", ")}`);
+  }
+
+  const { rows: rawErrorLines, truncated: betaErrorsTruncated } = await logs(
+    `release:${release} severity:[error,fatal]`,
+    ["message", "count()"],
+  );
+  if (betaErrorsTruncated) {
+    notes.push(`warning: Sentry error log query for ${normalizedTag} hit the ${maxPages}-page cap`);
+  }
+  const errorLines = aggregateMessageCounts(rawErrorLines);
+
+  const stableErrorEvents = new Set();
+  if (stable && errorLines.length > 0) {
+    const fortnight = { start: new Date(now - STABLE_LOG_LOOKBACK_MS).toISOString(), end: endIso };
+    const { rows: stableRows, truncated: stableErrorsTruncated } = await logs(
+      `release:ade@${stable} severity:[error,fatal]`,
+      ["message", "count()"],
+      fortnight,
+    );
+    if (stableErrorsTruncated) {
+      notes.push(`warning: Sentry error log baseline query for v${stable} hit the ${maxPages}-page cap`);
+    }
+    for (const row of stableRows) {
+      if (row?.message) stableErrorEvents.add(row.message);
+    }
+  }
+  const newErrorLines = errorLines.filter((row) => !stableErrorEvents.has(row.message));
+  const knownErrorLines = errorLines.filter((row) => stableErrorEvents.has(row.message));
+  if (newErrorLines.length > 0) {
+    failures.push(
+      `error log lines that ${stable ? `v${stable}` : "stable"} does not have:\n    ${newErrorLines.map((row) => `${row.message} ×${row.count}`).join("\n    ")}`,
+    );
+  }
+  if (knownErrorLines.length > 0) {
+    notes.push(`errors stable also has (not counted): ${knownErrorLines.map((row) => `${row.message} ×${row.count}`).join(", ")}`);
+  }
+
+  const result = failures.length === 0 ? "pass" : "fail";
+  return { tag: normalizedTag, result, since, failures, notes };
 }
 
 function readToken() {
@@ -62,9 +365,9 @@ function readToken() {
   }
 }
 
-function publishedAt() {
+function publishedAt(tag, repo) {
   try {
-    return execFileSync("gh", ["release", "view", tag, "--repo", REPO, "--json", "publishedAt", "--jq", ".publishedAt"], {
+    return execFileSync("gh", ["release", "view", tag, "--repo", repo, "--json", "publishedAt", "--jq", ".publishedAt"], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
     }).trim();
@@ -73,73 +376,9 @@ function publishedAt() {
   }
 }
 
-const token = readToken();
-if (!token) cannotRun("no Sentry token (set SENTRY_AUTH_TOKEN or the ADE secret SENTRY_AUTH_TOKEN)");
-const since = publishedAt();
-if (!since) cannotRun(`no published release ${tag} on ${REPO}`);
-// Since the beta was published, until now.
-const period = { start: since, end: new Date().toISOString() };
-
-async function get(path, params) {
-  const url = new URL(`${API}${path}`);
-  for (const [key, value] of Object.entries(params)) {
-    for (const item of [value].flat()) url.searchParams.append(key, String(item));
-  }
-  let response;
+function latestStableRelease(repo) {
   try {
-    response = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
-  } catch (error) {
-    cannotRun(`Sentry is unreachable (${error instanceof Error ? error.message : String(error)})`);
-  }
-  if (!response.ok) cannotRun(`Sentry answered ${response.status} for ${path}`);
-  return await response.json();
-}
-
-async function projectIds() {
-  const projects = await get(`/organizations/${ORG}/projects/`, {});
-  const ids = {};
-  for (const project of projects) if (PROJECTS.includes(project.slug)) ids[project.slug] = project.id;
-  if (PROJECTS.some((slug) => !ids[slug])) cannotRun(`Sentry has no project ${PROJECTS.filter((slug) => !ids[slug]).join(", ")}`);
-  return ids;
-}
-
-/** Errors Sentry dropped for quota since the beta was published. */
-async function droppedErrors() {
-  const stats = await get(`/organizations/${ORG}/stats_v2/`, {
-    field: "sum(quantity)",
-    groupBy: ["outcome", "reason"],
-    category: "error",
-    outcome: "rate_limited",
-    interval: "1h",
-    ...period,
-  });
-  let dropped = 0;
-  const reasons = new Set();
-  for (const group of stats.groups ?? []) {
-    const total = group.totals?.["sum(quantity)"] ?? 0;
-    if (total > 0) {
-      dropped += total;
-      reasons.add(group.by?.reason ?? "unknown");
-    }
-  }
-  return { dropped, reasons: [...reasons] };
-}
-
-async function logs(query, fields, extra = {}) {
-  const result = await get(`/organizations/${ORG}/events/`, {
-    dataset: "ourlogs",
-    field: fields,
-    query,
-    per_page: 100,
-    ...period,
-    ...extra,
-  });
-  return result.data ?? [];
-}
-
-async function latestStableRelease() {
-  try {
-    return execFileSync("gh", ["release", "view", "--repo", REPO, "--json", "tagName", "--jq", ".tagName"], {
+    return execFileSync("gh", ["release", "view", "--repo", repo, "--json", "tagName", "--jq", ".tagName"], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
     }).trim().replace(/^v/, "");
@@ -148,70 +387,50 @@ async function latestStableRelease() {
   }
 }
 
-async function main() {
-  const ids = await projectIds();
-  const failures = [];
-  const notes = [];
-
-  const { dropped, reasons } = await droppedErrors();
-  if (dropped > 0) {
-    failures.push(`Sentry dropped ${dropped} errors since ${tag} was published (${reasons.join(", ")}), so its error count can't be trusted`);
+async function runCli() {
+  const repo = process.env.GH_REPO || "arul28/DAEX";
+  const args = process.argv.slice(2);
+  const asJson = args.includes("--json");
+  const tagArg = args.find((arg) => !arg.startsWith("--"));
+  if (!tagArg) {
+    console.error("usage: beta-gate.mjs <vX.Y.Z-beta.N> [--json]");
+    process.exit(2);
   }
+  const version = tagArg.replace(/^v/, "");
+  const tag = `v${version}`;
 
-  const ran = await logs(`release:${release}`, ["project", "os.name", "count()"]);
-  const launches = await logs(`release:${release} message:[app.started,brain.started]`, ["message", "os.name", "count()"]);
-  const logLines = ran.reduce((sum, row) => sum + Number(row["count()"] ?? 0), 0);
-  const launchCount = launches.reduce((sum, row) => sum + Number(row["count()"] ?? 0), 0);
-  const systems = [...new Set([...ran, ...launches].map((row) => row["os.name"]).filter(Boolean))];
-  if (logLines === 0) failures.push(`no machine has run ${tag} yet (no Sentry logs from it)`);
-  else notes.push(`ran: ${launchCount} launch${launchCount === 1 ? "" : "es"} logged, ${logLines} log lines, on ${systems.join(", ") || "unknown systems"}`);
+  const cannotRun = (message) => {
+    if (asJson) console.log(JSON.stringify({ tag, result: "unavailable", reason: message }));
+    else console.error(`beta-gate: cannot check ${tag}: ${message}`);
+    process.exit(2);
+  };
 
-  const newIssues = [];
-  for (const slug of PROJECTS) {
-    const issues = await get(`/organizations/${ORG}/issues/`, {
-      project: ids[slug],
-      query: `firstRelease:${release} is:unresolved`,
-      ...period,
-      limit: 25,
-    });
-    for (const issue of issues) newIssues.push(`${issue.shortId} ${issue.title} (${issue.count} events)`);
-  }
-  if (newIssues.length > 0) failures.push(`${newIssues.length} new Sentry issue(s) first seen in ${tag}:\n    ${newIssues.join("\n    ")}`);
+  const token = readToken();
+  if (!token) cannotRun("no Sentry token (set SENTRY_AUTH_TOKEN or the ADE secret SENTRY_AUTH_TOKEN)");
+  const since = publishedAt(tag, repo);
+  if (!since) cannotRun(`no published release ${tag} on ${repo}`);
+  const stable = latestStableRelease(repo);
 
-  const errorLines = (await logs(`release:${release} severity:[error,fatal]`, ["message", "count()"]))
-    .filter((row) => !NOISE_EVENTS.has(row.message));
-  const stable = await latestStableRelease();
-  const stableErrorEvents = new Set();
-  if (stable && errorLines.length > 0) {
-    const fortnight = { start: new Date(Date.now() - 14 * 24 * 3_600_000).toISOString(), end: period.end };
-    for (const row of await logs(`release:ade@${stable} severity:[error,fatal]`, ["message", "count()"], fortnight)) {
-      stableErrorEvents.add(row.message);
+  try {
+    const outcome = await evaluateBetaGate({ tag, token, since, stable });
+    if (asJson) {
+      console.log(JSON.stringify(outcome, null, 2));
+    } else {
+      console.log(`${outcome.tag}: ${outcome.result.toUpperCase()} (published ${outcome.since})`);
+      for (const note of outcome.notes) console.log(`  ${note}`);
+      for (const failure of outcome.failures) console.log(`  FAIL: ${failure}`);
     }
+    process.exit(outcome.result === "pass" ? 0 : 1);
+  } catch (error) {
+    // Anything unexpected (a reply that is not JSON, a changed response shape)
+    // means the gate did not run: exit 2, never the 1 that reads as a real FAIL.
+    const message = error instanceof BetaGateUnavailableError
+      ? error.message
+      : `unexpected error (${error instanceof Error ? error.message : String(error)})`;
+    cannotRun(message);
   }
-  const newErrorLines = errorLines.filter((row) => !stableErrorEvents.has(row.message));
-  const knownErrorLines = errorLines.filter((row) => stableErrorEvents.has(row.message));
-  if (newErrorLines.length > 0) {
-    failures.push(`error log lines that ${stable ? `v${stable}` : "stable"} does not have:\n    ${newErrorLines.map((row) => `${row.message} ×${row["count()"]}`).join("\n    ")}`);
-  }
-  if (knownErrorLines.length > 0) {
-    notes.push(`errors stable also has (not counted): ${knownErrorLines.map((row) => `${row.message} ×${row["count()"]}`).join(", ")}`);
-  }
-
-  const result = failures.length === 0 ? "pass" : "fail";
-  if (asJson) {
-    console.log(JSON.stringify({ tag, result, since, failures, notes }, null, 2));
-  } else {
-    console.log(`${tag}: ${result.toUpperCase()} (published ${since})`);
-    for (const note of notes) console.log(`  ${note}`);
-    for (const failure of failures) console.log(`  FAIL: ${failure}`);
-  }
-  process.exit(result === "pass" ? 0 : 1);
 }
 
-// Anything unexpected (a reply that is not JSON, a changed response shape)
-// means the gate did not run: exit 2, never the 1 that reads as a real FAIL.
-try {
-  await main();
-} catch (error) {
-  cannotRun(`unexpected error (${error instanceof Error ? error.message : String(error)})`);
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  await runCli();
 }

@@ -12,10 +12,15 @@ import { editingTextNow, floatingLayerBusy, launchGateOpen, terminalFocused } fr
 import type { AnnouncementPageDef } from "./announcementPages";
 import {
   allAnnouncements,
+  decideAfterUpdateAnnouncement,
   dueAnnouncements,
   inProjectShowingAllowed,
+  markAfterUpdateAnnounced,
   markAnnouncementSeen,
   markShowing,
+  reconcileAnnouncedVersionForRunningBuild,
+  recordAvailableAnnouncementPages,
+  useFirstAvailableAnnouncements,
   useSeenAnnouncements,
 } from "./announcementSeen";
 import { reconcileSeenAnnouncements, useAnnouncementSeenSync } from "./announcementSeenSync";
@@ -91,6 +96,8 @@ const INPUT_QUIET_MS = 8_000;
 const TERMINAL_DRAFT_MS = 60_000;
 /** How long a showing waits to learn what the account has. */
 const ACCOUNT_WAIT_MS = 5_000;
+/** A silent/automatic update may only show What's New during cold launch (within this window of renderer boot). */
+const COLD_LAUNCH_WINDOW_MS = 60_000;
 
 type NotesPage = {
   digest: ReleaseNotesDigest | null;
@@ -115,12 +122,23 @@ type Showing = {
 export function AnnouncementsHost() {
   useAnnouncementSeenSync();
   const seen = useSeenAnnouncements();
+  const firstAvailable = useFirstAvailableAnnouncements();
   // Some pages are only for accounts that have the feature: what is due changes when the account is read.
   useCloudAccount();
-  const anyDue = dueAnnouncements(seen).length > 0;
+  const anyDue = dueAnnouncements(seen, undefined, undefined, firstAvailable).length > 0;
   const inProject = useAppStore((state) => Boolean(state.project) && !state.showWelcome);
   const [showing, setShowing] = useState<Showing | null>(null);
   const [shownThisLaunch, setShownThisLaunch] = useState(false);
+
+  useEffect(() => {
+    // Anchor newly shipped catalogue pages' freshness to when this machine
+    // first ran a build containing them, and keep lastAnnouncedVersion safe
+    // against rollbacks. Also watch keys from boot so silent updates know if
+    // the person already started typing before an update event arrived.
+    watchKeysOnce();
+    recordAvailableAnnouncementPages();
+    reconcileAnnouncedVersionForRunningBuild(bundledReleaseNotes.version);
+  }, []);
 
   useEffect(() => {
     const openAll = () => {
@@ -137,6 +155,18 @@ export function AnnouncementsHost() {
     const openAfterUpdate = (event: Event) => {
       const detail = (event as CustomEvent<AfterUpdateDetail>).detail;
       if (!detail) return;
+      // Enforce rollback guard, deduplication, and the Beta 24 h rate limit.
+      // When skipped (e.g. rollback or Beta rate-limit), stay quiet and dismiss
+      // the notice without advancing lastAnnouncedVersion so skipped notes roll up.
+      const decision = decideAfterUpdateAnnouncement({
+        version: detail.version,
+        fromVersion: detail.fromVersion,
+      });
+      if (!decision.show) {
+        detail.onClose();
+        return;
+      }
+      const effectiveFromVersion = decision.effectiveFromVersion;
       // The release notes always come after an update; the feature pages only within the unasked budget,
       // with the account's quiet days once known. Only a showing with pages spends it, when it opens: the
       // first pick that finds pages holds it, so nothing else unasked takes the day while the showing waits,
@@ -171,13 +201,14 @@ export function AnnouncementsHost() {
       const show = (pages: readonly AnnouncementPageDef[], fromSplash: boolean) => {
         inputWatch.stop();
         if (pages.length > 0) markShowing();
+        markAfterUpdateAnnounced(detail.version);
         release?.();
         // Read now, not when the splash went: after a long wait the box is stale, and the logo rises in the middle.
         const from = fromSplash ? bootSplashLogoBox() : null;
         setShowing({
           pages,
           notes: {
-            digest: releaseNotesDigest(detail.version, detail.fromVersion),
+            digest: releaseNotesDigest(detail.version, effectiveFromVersion),
             resumedChats: detail.resumedChats,
             changelogUrl: detail.changelogUrl,
             githubReleaseUrl: detail.githubReleaseUrl,
@@ -196,6 +227,21 @@ export function AnnouncementsHost() {
           await loader.prepare(pages);
           if (cancelled) return;
           // Straight from the splash only when nobody has touched ADE yet.
+          const isColdLaunchQuiet =
+            inputWatch.lastInputAt() === null
+            && lastKeyAt === null
+            && performance.now() <= COLD_LAUNCH_WINDOW_MS
+            && quietNow(inputWatch, null);
+          if (detail.silent) {
+            if (isColdLaunchQuiet) return show(pages, true);
+            // A silent/automatic update never pops What's New mid-work: if the
+            // person already started working past cold launch, stay quiet and
+            // leave lastAnnouncedVersion untouched so the next launch/update rolls it up.
+            inputWatch.stop();
+            release?.();
+            detail.onClose();
+            return;
+          }
           if (inputWatch.lastInputAt() === null && quietNow(inputWatch, null)) return show(pages, true);
           // Otherwise wait for a quiet moment, then rise in the middle. The pages are picked again
           // then (Help may have shown some meanwhile), and a new first page loads before it opens.
