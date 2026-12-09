@@ -63,6 +63,14 @@ import { createTrackFeedPolicy } from "./updateTrackFeed";
 import type { LatestByTrackReader } from "../../../shared/latestByTrack";
 import type { UpdateTrackSwitchResult } from "../../../shared/types";
 import { InstallOnQuitDeferredError } from "./installOnQuit";
+import { captureError } from "../../../shared/sentry/capture";
+import {
+  createRecentInteractionBlocker,
+  createTrueIdleGate,
+  createUpcomingScheduleBlocker,
+  type IdleBlocker,
+  type PowerSuspendResumeSource,
+} from "./trueIdleGate";
 import { updateBlockCause } from "../../../shared/updateBlock";
 import { RUNTIME_SERVICE_INSTALL_LOCK_WAIT_MS } from "../../../../../ade-cli/src/serviceManager/runtimeServiceBudgets";
 import { BRAND } from "../../../shared/brand";
@@ -112,8 +120,41 @@ const DEFAULT_AUTO_APPLY_IDLE_MS = 2 * 60_000;
 const DEFAULT_AUTO_APPLY_COUNTDOWN_MS = 10_000;
 const DEFAULT_AUTO_APPLY_SUPPRESSION_MS = 4 * 60 * 60_000;
 const DEFAULT_ACTIVITY_CHECK_MS = 5_000;
+const DEFAULT_REMOTE_INTERACTION_WINDOW_MS = 3 * 60_000;
+const DEFAULT_SCHEDULED_WORK_LEAD_MS = 3 * 60_000;
 const AUTO_UPDATE_PREFERENCE_ANALYTICS_DEDUPE_MS = 24 * 60 * 60_000;
 const UPDATE_TRANSACTION_ANALYTICS_DEDUPE_MS = 60 * 60_000;
+const AUTO_APPLY_DEFERRED_ANALYTICS_DEDUPE_MS = 4 * 60 * 60_000;
+
+type AutoApplyDeferOutcome =
+  | "defer_os_active"
+  | "defer_runtime_busy"
+  | "defer_unsaved_editors"
+  | "defer_voice_dictation"
+  | "defer_recording"
+  | "defer_remote_interaction"
+  | "defer_scheduled_work"
+  | "defer_power_event"
+  | "defer_safety_check";
+
+function mapIdleBlockerToDeferOutcome(
+  blockedBy: string | null | undefined,
+  reason?: string,
+): AutoApplyDeferOutcome {
+  if (blockedBy === "os_input_active" || blockedBy === "recent_app_input") return "defer_os_active";
+  if (blockedBy === "suspended") return "defer_power_event";
+  if (blockedBy === "unsaved_editors") return "defer_unsaved_editors";
+  if (blockedBy === "voice_dictation") return "defer_voice_dictation";
+  if (blockedBy === "active_recordings") return "defer_recording";
+  if (blockedBy === "recent_remote_interaction" || reason === "recent_remote_interaction") {
+    return "defer_remote_interaction";
+  }
+  if (blockedBy === "imminent_scheduled_work" || reason === "scheduled_work_imminent") {
+    return "defer_scheduled_work";
+  }
+  if (blockedBy === "runtime_activity") return "defer_runtime_busy";
+  return "defer_safety_check";
+}
 /**
  * Steps whose failure is a NEW product-level failure category: the app updated
  * but the background service did not follow. `swap` is excluded because the app
@@ -316,7 +357,7 @@ type CreateAutoUpdateServiceArgs = {
    */
   beforeQuitAndInstall?: (
     resumeChats: boolean,
-    options: { closeAfterInstall: boolean },
+    options: { closeAfterInstall: boolean; automaticInstall?: boolean },
   ) => void | Promise<UpdateInterruptedChat[] | void>;
   /** Asks this desktop's owned runtime child to shut down before the app quits. */
   stopOwnedRuntimeCooperatively?: (options?: { closeAdmission?: boolean }) => Promise<void>;
@@ -336,7 +377,32 @@ type CreateAutoUpdateServiceArgs = {
   /** Resolves true once the person agreed to restart; false when they kept ADE open. */
   relaunchApp?: () => Promise<boolean>;
   forceQuit?: (args: { blockedPhase: string; blockedMs: number }) => void;
-  getRuntimeActivitySummary?: () => Promise<{ idle: boolean }>;
+  getRuntimeActivitySummary?: () => Promise<{
+    idle: boolean;
+    lastRemoteInteractionAtMs?: number | null;
+    nextScheduledWakeAtMs?: number | null;
+  }>;
+  /** Quiet window required after a remote phone/web interaction before auto-installing. */
+  remoteInteractionWindowMs?: number;
+  /** Lead window before an imminent scheduled job/Scout wake during which auto-install waits. */
+  scheduledWorkLeadMs?: number;
+  /** Pluggable blockers evaluated by `TrueIdleGate` when `onlyWhenIdle` is on. */
+  idleBlockers?: readonly IdleBlocker[];
+  /**
+   * Safety blockers (e.g. unsaved editors, active voice dictation) that prevent
+   * automatic installation even when `onlyWhenIdle` is off so unsaved work is
+   * never silently wiped.
+   */
+  criticalAutoApplyBlockers?: readonly IdleBlocker[];
+  /** OS keyboard/mouse user-activity probe (`true` = active, `false` = idle/locked, `null` = unknown). */
+  osUserActiveProvider?: () => boolean | null;
+  /** OS keyboard/mouse idle seconds provider (e.g. `powerMonitor.getSystemIdleTime`). */
+  osIdleSecondsProvider?: () => number | null;
+  minOsIdleSeconds?: number;
+  /** System suspend/resume source (`powerMonitor`) that resets idle tracking on sleep/wake. */
+  suspendResumeSource?: PowerSuspendResumeSource | null;
+  /** Override for sleep-gap detection between polls (`null` disables). */
+  maxIdleTickGapMs?: number | null;
   productAnalyticsService?: Pick<ProductAnalyticsService, "captureInternal">;
   /**
    * The Windows installer's report of what held the install folder's files
@@ -778,6 +844,15 @@ export function createAutoUpdateService({
   relaunchApp,
   forceQuit,
   getRuntimeActivitySummary,
+  remoteInteractionWindowMs = DEFAULT_REMOTE_INTERACTION_WINDOW_MS,
+  scheduledWorkLeadMs = DEFAULT_SCHEDULED_WORK_LEAD_MS,
+  idleBlockers,
+  criticalAutoApplyBlockers,
+  osUserActiveProvider,
+  osIdleSecondsProvider,
+  minOsIdleSeconds,
+  suspendResumeSource,
+  maxIdleTickGapMs,
   productAnalyticsService,
   now = () => new Date().toISOString(),
   nowMs = () => Date.now(),
@@ -1065,13 +1140,14 @@ export function createAutoUpdateService({
   let detachNativeStagingListener: (() => void) | null = null;
   let autoApplyScheduleTimer: ReturnType<typeof setTimeout> | null = null;
   let autoApplyDeadlineTimer: ReturnType<typeof setTimeout> | null = null;
-  let idleSinceMs: number | null = null;
   let installQuitArmed = false;
   let backgroundInstallInProgress = false;
   /** Cancels whatever `onInstallHandoff` put on screen for the armed install. */
   let cancelInstallHandoff: (() => void) | null = null;
   let activityCheckFailed = false;
+  let criticalBlockerFailed = false;
   let activityCheckInProgress = false;
+  let disposed = false;
   let downloadedFilePath: string | null = null;
   let restorePromise: Promise<boolean> | null = null;
   let archiveRestoreInProgress = false;
@@ -1087,6 +1163,7 @@ export function createAutoUpdateService({
     resumeChats: boolean;
     requestedRemotely: boolean;
     closeAfterInstall: boolean;
+    automaticInstall: boolean;
     resumedChats: UpdateInterruptedChat[];
   } | null = null;
   /** Chats a stale-handoff retry carries into its own install record. */
@@ -2054,27 +2131,135 @@ export function createAutoUpdateService({
     }
   }
 
+  const runtimeActivityBlocker: IdleBlocker | null = getRuntimeActivitySummary
+    ? {
+        id: "runtime_activity",
+        async check() {
+          const activity = await getRuntimeActivitySummary();
+          if (!activity.idle) return { blocked: true, reason: "runtime_busy" };
+          const remoteCheck = await createRecentInteractionBlocker({
+            id: "recent_remote_interaction",
+            windowMs: remoteInteractionWindowMs,
+            nowMs,
+            getLastInteractionAtMs: () => activity.lastRemoteInteractionAtMs ?? null,
+          }).check();
+          if (remoteCheck.blocked) return remoteCheck;
+          return createUpcomingScheduleBlocker({
+            id: "imminent_scheduled_work",
+            leadWindowMs: scheduledWorkLeadMs,
+            nowMs,
+            getNextScheduledAtMs: () => activity.nextScheduledWakeAtMs ?? null,
+          }).check();
+        },
+      }
+    : null;
+  const criticalBlockersList: readonly IdleBlocker[] = criticalAutoApplyBlockers ?? [];
+  const allIdleBlockers: IdleBlocker[] = [
+    ...criticalBlockersList,
+    ...(idleBlockers ?? []),
+    ...(runtimeActivityBlocker ? [runtimeActivityBlocker] : []),
+  ];
+  const hasIdleGateSignal = Boolean(
+    allIdleBlockers.length > 0
+    || osUserActiveProvider
+    || osIdleSecondsProvider,
+  );
+  const trueIdleGate = createTrueIdleGate({
+    idleThresholdMs: autoApplyIdleMs,
+    nowMs,
+    osUserActiveProvider,
+    osIdleSecondsProvider,
+    minOsIdleSeconds,
+    suspendResumeSource,
+    maxTickGapMs: maxIdleTickGapMs === undefined
+      ? Math.max(60_000, activityCheckMs * 6, autoApplyCountdownMs * 2)
+      : maxIdleTickGapMs,
+    blockers: allIdleBlockers,
+    onSuspendOrResume: (event) => {
+      if (disposed) return;
+      const hadPendingOrReady = autoApplyEnabled
+        && autoUpdatePreferences.automaticInstall
+        && snapshot.status === "ready";
+      clearAutoApplySchedule();
+      clearPendingAutoApply();
+      logger.info("autoUpdate.auto_apply_reset_on_power_event", { event });
+      if (hadPendingOrReady) {
+        captureAutoApplyDeferred("defer_power_event");
+      }
+      if (event === "resume") {
+        scheduleAutoApply(activityCheckMs);
+      }
+    },
+  });
+
+  function captureAutoApplyDeferred(outcome: AutoApplyDeferOutcome): void {
+    productAnalyticsService?.captureInternal({
+      event: "ade_feature_used",
+      surface: "desktop",
+      properties: {
+        feature: "updates",
+        action: "auto_apply_deferred",
+        mode: "automatic",
+        outcome,
+      },
+      dedupeKey: `auto_apply_deferred:${outcome}`,
+      minimumIntervalMs: AUTO_APPLY_DEFERRED_ANALYTICS_DEDUPE_MS,
+    });
+  }
+
+  function canAutoApply(mode: "idle" | "immediate"): boolean {
+    if (
+      disposed
+      || !autoApplyEnabled
+      || !autoUpdatePreferences.automaticInstall
+      || snapshot.status !== "ready"
+      || quitAndInstallPromise != null
+      || installQuitArmed
+    ) {
+      return false;
+    }
+    return mode === "idle"
+      ? autoUpdatePreferences.onlyWhenIdle && hasIdleGateSignal
+      : !autoUpdatePreferences.onlyWhenIdle;
+  }
+
+  async function findBlockingCriticalSafety(): Promise<AutoApplyDeferOutcome | null> {
+    if (criticalBlockersList.length === 0) return null;
+    for (const blocker of criticalBlockersList) {
+      try {
+        const result = await blocker.check();
+        if (result.blocked) return mapIdleBlockerToDeferOutcome(blocker.id, result.reason);
+      } catch (error) {
+        if (!criticalBlockerFailed) {
+          criticalBlockerFailed = true;
+          logger.warn("autoUpdate.critical_blocker_failed", {
+            blocker: blocker.id,
+            message: formatErrorMessage(error),
+          });
+          captureError(error, {
+            level: "warning",
+            tags: { area: "auto_update", step: "critical_blocker", blocker: blocker.id },
+            fingerprint: ["auto_update", "critical_blocker_failed", blocker.id],
+          });
+        }
+        return "defer_safety_check";
+      }
+    }
+    criticalBlockerFailed = false;
+    return null;
+  }
+
   function resetAutoApplyTracking(clearPending: boolean): void {
     clearAutoApplySchedule();
     clearAutoApplyDeadline();
-    idleSinceMs = null;
+    trueIdleGate.reset();
     if (clearPending && snapshot.autoApplyPending) {
       patchSnapshot({ autoApplyPending: null });
     }
   }
 
   function scheduleActivityCheck(delayMs: number): void {
-    if (
-      !autoApplyEnabled
-      || !autoUpdatePreferences.automaticInstall
-      || !autoUpdatePreferences.onlyWhenIdle
-      || !getRuntimeActivitySummary
-      || snapshot.status !== "ready"
-      || quitAndInstallPromise != null
-      || installQuitArmed
-      || activityCheckInProgress
-      || autoApplyScheduleTimer
-    ) {
+    if (!canAutoApply("idle") || activityCheckInProgress || autoApplyScheduleTimer) {
       return;
     }
     autoApplyScheduleTimer = setTimeout(() => {
@@ -2085,7 +2270,7 @@ export function createAutoUpdateService({
   }
 
   function armAutoApplyCountdown(deadlineAt = nowMs() + autoApplyCountdownMs): void {
-    if (snapshot.autoApplyPending || autoApplyDeadlineTimer) return;
+    if (disposed || snapshot.autoApplyPending || autoApplyDeadlineTimer) return;
     patchSnapshot({ autoApplyPending: { deadlineAt } });
     autoApplyDeadlineTimer = setTimeout(() => {
       autoApplyDeadlineTimer = null;
@@ -2095,45 +2280,38 @@ export function createAutoUpdateService({
   }
 
   function scheduleAutomaticInstallCountdown(delayMs: number): void {
-    if (
-      !autoApplyEnabled
-      || !autoUpdatePreferences.automaticInstall
-      || autoUpdatePreferences.onlyWhenIdle
-      || snapshot.status !== "ready"
-      || quitAndInstallPromise != null
-      || installQuitArmed
-      || autoApplyScheduleTimer
-      || snapshot.autoApplyPending
-    ) {
+    if (!canAutoApply("immediate") || autoApplyScheduleTimer || snapshot.autoApplyPending) {
       return;
     }
     autoApplyScheduleTimer = setTimeout(() => {
       autoApplyScheduleTimer = null;
-      if (
-        !autoApplyEnabled
-        || !autoUpdatePreferences.automaticInstall
-        || autoUpdatePreferences.onlyWhenIdle
-        || snapshot.status !== "ready"
-        || quitAndInstallPromise != null
-        || installQuitArmed
-      ) {
-        return;
-      }
-      const suppressedUntil = snapshot.autoApplySuppressedUntil;
-      const currentMs = nowMs();
-      if (suppressedUntil != null && suppressedUntil > currentMs) {
-        scheduleAutoApply(suppressedUntil - currentMs);
-        return;
-      }
-      if (suppressedUntil != null) {
-        patchSnapshot({ autoApplySuppressedUntil: null });
-      }
-      armAutoApplyCountdown();
+      const run = async (): Promise<void> => {
+        if (!canAutoApply("immediate")) return;
+        const suppressedUntil = snapshot.autoApplySuppressedUntil;
+        const currentMs = nowMs();
+        if (suppressedUntil != null && suppressedUntil > currentMs) {
+          scheduleAutoApply(suppressedUntil - currentMs);
+          return;
+        }
+        if (suppressedUntil != null) {
+          patchSnapshot({ autoApplySuppressedUntil: null });
+        }
+        const criticalBlocker = await findBlockingCriticalSafety();
+        if (criticalBlocker) {
+          captureAutoApplyDeferred(criticalBlocker);
+          if (!disposed) scheduleAutoApply(activityCheckMs);
+          return;
+        }
+        if (!canAutoApply("immediate")) return;
+        armAutoApplyCountdown();
+      };
+      void run();
     }, Math.max(0, delayMs));
     autoApplyScheduleTimer.unref?.();
   }
 
   function scheduleAutoApply(delayMs: number): void {
+    if (disposed) return;
     if (autoUpdatePreferences.onlyWhenIdle) {
       scheduleActivityCheck(delayMs);
       return;
@@ -2149,7 +2327,8 @@ export function createAutoUpdateService({
 
   async function applyAutoUpdateAtDeadline(deadlineAt: number): Promise<void> {
     if (
-      !autoApplyEnabled
+      disposed
+      || !autoApplyEnabled
       || !autoUpdatePreferences.automaticInstall
       || snapshot.status !== "ready"
       || snapshot.autoApplyPending?.deadlineAt !== deadlineAt
@@ -2158,11 +2337,34 @@ export function createAutoUpdateService({
       return;
     }
     try {
-      const activity = autoUpdatePreferences.onlyWhenIdle
-        ? await getRuntimeActivitySummary?.()
-        : { idle: true };
+      let canInstall: boolean;
+      let deferOutcome: AutoApplyDeferOutcome | null = null;
+      if (autoUpdatePreferences.onlyWhenIdle) {
+        const evaluation = await trueIdleGate.evaluate();
+        if (evaluation.error !== undefined) {
+          logger.warn("autoUpdate.deadline_activity_check_failed", {
+            blocker: evaluation.blockedBy,
+            message: formatErrorMessage(evaluation.error),
+          });
+          captureError(evaluation.error, {
+            level: "warning",
+            tags: { area: "auto_update", step: "deadline_idle_gate", blocker: evaluation.blockedBy ?? "unknown" },
+            fingerprint: ["auto_update", "deadline_idle_gate_failed", evaluation.blockedBy ?? "unknown"],
+          });
+          deferOutcome = "defer_safety_check";
+        } else if (!evaluation.ready) {
+          deferOutcome = evaluation.sleepGapDetected
+            ? "defer_power_event"
+            : mapIdleBlockerToDeferOutcome(evaluation.blockedBy, evaluation.reason);
+        }
+        canInstall = evaluation.ready;
+      } else {
+        deferOutcome = await findBlockingCriticalSafety();
+        canInstall = deferOutcome === null;
+      }
       if (
-        !autoApplyEnabled
+        disposed
+        || !autoApplyEnabled
         || !autoUpdatePreferences.automaticInstall
         || snapshot.status !== "ready"
         || snapshot.autoApplyPending?.deadlineAt !== deadlineAt
@@ -2170,8 +2372,9 @@ export function createAutoUpdateService({
       ) {
         return;
       }
-      if (!activity?.idle) {
-        idleSinceMs = null;
+      if (!canInstall) {
+        if (deferOutcome) captureAutoApplyDeferred(deferOutcome);
+        trueIdleGate.reset();
         clearPendingAutoApply();
         scheduleAutoApply(activityCheckMs);
         return;
@@ -2180,39 +2383,37 @@ export function createAutoUpdateService({
       // Resume on: the feed refresh inside the install takes seconds after the
       // idle check, and a turn that starts meanwhile must still be continued
       // after the update. With nothing running the list is empty.
-      const started = await quitAndInstall(true);
+      const started = await quitAndInstall(true, { automaticInstall: true });
       if (!started) return;
       productAnalyticsService?.captureInternal({
         event: "ade_update_auto_applied",
         surface: "desktop",
       });
     } catch (error) {
-      idleSinceMs = null;
+      if (disposed) return;
+      trueIdleGate.reset();
       clearPendingAutoApply();
       logger.warn("autoUpdate.deadline_activity_check_failed", {
         message: formatErrorMessage(error),
       });
+      captureError(error, {
+        level: "warning",
+        tags: { area: "auto_update", step: "deadline_idle_gate" },
+        fingerprint: ["auto_update", "deadline_idle_gate_unexpected_error"],
+      });
+      captureAutoApplyDeferred("defer_safety_check");
       scheduleAutoApply(activityCheckMs);
     }
   }
 
   async function checkAutoApplyActivity(): Promise<void> {
-    if (
-      activityCheckInProgress
-      || !autoApplyEnabled
-      || !autoUpdatePreferences.automaticInstall
-      || !autoUpdatePreferences.onlyWhenIdle
-      || !getRuntimeActivitySummary
-      || snapshot.status !== "ready"
-      || quitAndInstallPromise != null
-      || installQuitArmed
-    ) {
+    if (activityCheckInProgress || !canAutoApply("idle")) {
       return;
     }
     const currentMs = nowMs();
     const suppressedUntil = snapshot.autoApplySuppressedUntil;
     if (suppressedUntil != null && suppressedUntil > currentMs) {
-      idleSinceMs = null;
+      trueIdleGate.reset();
       clearPendingAutoApply();
       scheduleAutoApply(suppressedUntil - currentMs);
       return;
@@ -2223,42 +2424,60 @@ export function createAutoUpdateService({
 
     activityCheckInProgress = true;
     try {
-      const activity = await getRuntimeActivitySummary();
-      if (
-        !autoApplyEnabled
-        || !autoUpdatePreferences.automaticInstall
-        || !autoUpdatePreferences.onlyWhenIdle
-        || snapshot.status !== "ready"
-        || quitAndInstallPromise != null
-        || installQuitArmed
-      ) {
+      const evaluation = await trueIdleGate.evaluate();
+      if (!canAutoApply("idle")) {
+        return;
+      }
+      if (evaluation.error !== undefined) {
+        clearPendingAutoApply();
+        captureAutoApplyDeferred("defer_safety_check");
+        if (!activityCheckFailed) {
+          activityCheckFailed = true;
+          logger.warn("autoUpdate.activity_check_failed", {
+            blocker: evaluation.blockedBy,
+            message: formatErrorMessage(evaluation.error),
+          });
+          captureError(evaluation.error, {
+            level: "warning",
+            tags: { area: "auto_update", step: "idle_gate", blocker: evaluation.blockedBy ?? "unknown" },
+            fingerprint: ["auto_update", "idle_gate_failed", evaluation.blockedBy ?? "unknown"],
+          });
+        }
         return;
       }
       if (activityCheckFailed) {
         activityCheckFailed = false;
         logger.info("autoUpdate.activity_check_recovered");
       }
-      if (!activity.idle) {
-        idleSinceMs = null;
+      if (evaluation.sleepGapDetected) {
+        captureAutoApplyDeferred("defer_power_event");
+      }
+      if (!evaluation.idleNow) {
         clearPendingAutoApply();
+        captureAutoApplyDeferred(mapIdleBlockerToDeferOutcome(evaluation.blockedBy, evaluation.reason));
         return;
       }
-      const checkedAt = nowMs();
-      idleSinceMs ??= checkedAt;
-      if (snapshot.autoApplyPending || checkedAt - idleSinceMs < autoApplyIdleMs) return;
-      armAutoApplyCountdown(checkedAt + autoApplyCountdownMs);
+      if (snapshot.autoApplyPending || !evaluation.ready) return;
+      armAutoApplyCountdown(nowMs() + autoApplyCountdownMs);
     } catch (error) {
-      idleSinceMs = null;
+      if (disposed) return;
+      trueIdleGate.reset();
       clearPendingAutoApply();
+      captureAutoApplyDeferred("defer_safety_check");
       if (!activityCheckFailed) {
         activityCheckFailed = true;
         logger.warn("autoUpdate.activity_check_failed", {
           message: formatErrorMessage(error),
         });
+        captureError(error, {
+          level: "warning",
+          tags: { area: "auto_update", step: "idle_gate" },
+          fingerprint: ["auto_update", "idle_gate_unexpected_error"],
+        });
       }
     } finally {
       activityCheckInProgress = false;
-      scheduleAutoApply(activityCheckMs);
+      if (!disposed) scheduleAutoApply(activityCheckMs);
     }
   }
 
@@ -2436,6 +2655,7 @@ export function createAutoUpdateService({
       await quitAndInstall(request?.resumeChats ?? false, {
         ...(request?.requestedRemotely ? { requestedRemotely: true } : {}),
         ...(request?.closeAfterInstall ? { closeAfterInstall: true } : {}),
+        ...(request?.automaticInstall ? { automaticInstall: true } : {}),
       });
     } finally {
       carriedResumedChats = [];
@@ -2649,6 +2869,12 @@ export function createAutoUpdateService({
        * install restarts the service on the new build and closes again.
        */
       closeAfterInstall?: boolean;
+      /**
+       * Triggered automatically (no explicit user click). Re-checks safety
+       * blockers after the slow feed refresh and before any destructive step so
+       * newly opened unsaved edits or dictation are never silently wiped.
+       */
+      automaticInstall?: boolean;
     } = {},
   ): Promise<boolean> {
     if (manualInstallOnly || cancellingTrackSwitch) return false;
@@ -2671,6 +2897,7 @@ export function createAutoUpdateService({
         });
     if (!originalReadySnapshot.version) return false;
     resetAutoApplyTracking(true);
+    let autoApplyDeferred = false;
     const run = async (): Promise<boolean> => {
       if (!staleHandoffRecoveryInProgress) {
         staleHandoffRecoveriesThisInstall = 0;
@@ -2706,10 +2933,46 @@ export function createAutoUpdateService({
       if (!preflightSpace("install", installTargetPath)) {
         return await abortInstall("install_preflight_failed", installReadySnapshot);
       }
+      if (options.automaticInstall) {
+        // The feed refresh and archive restore above can take several seconds;
+        // re-check before any destructive prepare step so work or edits started
+        // in the meantime are never silently discarded.
+        let deferOutcome: AutoApplyDeferOutcome | null = null;
+        if (autoUpdatePreferences.onlyWhenIdle) {
+          const evaluation = await trueIdleGate.evaluate();
+          if (evaluation.error !== undefined) {
+            logger.warn("autoUpdate.prepare_activity_check_failed", {
+              blocker: evaluation.blockedBy,
+              message: formatErrorMessage(evaluation.error),
+            });
+            captureError(evaluation.error, {
+              level: "warning",
+              tags: { area: "auto_update", step: "pre_prepare_idle_gate", blocker: evaluation.blockedBy ?? "unknown" },
+              fingerprint: ["auto_update", "pre_prepare_idle_gate_failed", evaluation.blockedBy ?? "unknown"],
+            });
+            deferOutcome = "defer_safety_check";
+          } else if (!evaluation.idleNow) {
+            deferOutcome = mapIdleBlockerToDeferOutcome(evaluation.blockedBy, evaluation.reason);
+          }
+        } else {
+          deferOutcome = await findBlockingCriticalSafety();
+        }
+        if (deferOutcome) {
+          autoApplyDeferred = true;
+          logger.info("autoUpdate.auto_apply_deferred_before_prepare", { version: installVersion, outcome: deferOutcome });
+          captureAutoApplyDeferred(deferOutcome);
+          trueIdleGate.reset();
+          installReadySnapshot = null;
+          return false;
+        }
+      }
       let resumedChats: UpdateInterruptedChat[] = [];
       try {
         const prepareResult = await waitForInstallStep(
-          Promise.resolve(beforeQuitAndInstall?.(resumeChats, { closeAfterInstall: options.closeAfterInstall === true })),
+          Promise.resolve(beforeQuitAndInstall?.(resumeChats, {
+            closeAfterInstall: options.closeAfterInstall === true,
+            ...(options.automaticInstall ? { automaticInstall: true } : {}),
+          })),
           "install",
           `${BRAND.NAME} could not prepare to quit for the update. Try again.`,
           prepareWatchdogMs,
@@ -2725,10 +2988,10 @@ export function createAutoUpdateService({
         }
       } catch (error) {
         if (error instanceof InstallOnQuitDeferredError) {
-          // Work started on the brain while the quit-install got ready. Not a
-          // failed install: the update stays ready, untouched, and the quit
-          // goes ahead as a plain one.
-          await unwindArmedInstall("quit_install_deferred");
+          // Work or unsaved edits started while preparing. Not a failed install:
+          // leave the update ready and let the caller/idle scheduler retry later.
+          autoApplyDeferred = options.automaticInstall === true;
+          await unwindArmedInstall(options.automaticInstall ? "auto_apply_safety_blocked" : "quit_install_deferred");
           installReadySnapshot = null;
           return false;
         }
@@ -2740,6 +3003,17 @@ export function createAutoUpdateService({
         return await abortInstall("prepare_failed", installReadySnapshot);
       }
       if (!matchesApprovedVersion()) return await abortInstall("refresh_failed", cloneSnapshot(snapshot));
+      if (options.automaticInstall) {
+        const postPrepareBlocker = await findBlockingCriticalSafety();
+        if (postPrepareBlocker) {
+          autoApplyDeferred = true;
+          logger.info("autoUpdate.auto_apply_deferred_after_prepare", { version: installVersion, outcome: postPrepareBlocker });
+          captureAutoApplyDeferred(postPrepareBlocker);
+          await unwindArmedInstall("auto_apply_safety_blocked");
+          installReadySnapshot = null;
+          return false;
+        }
+      }
       const stateBeforeInstall = readGlobalState(globalStatePath);
       // This install supersedes the record of the last one, and with it any
       // continue row that record still owed a chat no project would claim. A
@@ -2772,6 +3046,7 @@ export function createAutoUpdateService({
         resumeChats,
         requestedRemotely: options.requestedRemotely === true,
         closeAfterInstall: options.closeAfterInstall === true,
+        automaticInstall: options.automaticInstall === true,
         resumedChats,
       };
       logger.info("autoUpdate.quit_and_install", { version: snapshot.version ?? installVersion });
@@ -2873,7 +3148,7 @@ export function createAutoUpdateService({
     };
     quitAndInstallPromise = run().finally(() => {
       quitAndInstallPromise = null;
-      if (snapshot.status === "ready") scheduleAutoApply(0);
+      if (snapshot.status === "ready") scheduleAutoApply(autoApplyDeferred ? activityCheckMs : 0);
     });
     return quitAndInstallPromise;
   }
@@ -2893,7 +3168,6 @@ export function createAutoUpdateService({
 
   const startupTimer = autoCheckEnabled ? setTimeout(checkForUpdates, startupDelayMs) : null;
   const periodicTimer = autoCheckEnabled ? setInterval(checkForUpdates, periodicCheckMs) : null;
-  let disposed = false;
 
   function discardUpdateForOtherTrack(target: UpdateTrack): void {
     if (!snapshot.version || updateTrackOfVersion(snapshot.version) === target) return;
@@ -3180,6 +3454,7 @@ export function createAutoUpdateService({
       clearQuitDeadline();
       clearAutoApplySchedule();
       clearAutoApplyDeadline();
+      trueIdleGate.dispose();
       downloadWatchdog?.stop();
       downloadWatchdog = null;
       listeners.clear();

@@ -268,6 +268,11 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   "plugins_ignored",
   "metadata_regenerated",
   "transaction_failed",
+  // Feature "updates": an automatic update or install-on-quit was deferred by
+  // TrueIdleGate, a critical unsaved-work safety blocker, or a sleep/wake reset.
+  // Closed `defer_*` outcome only; deduped to once per outcome every four hours.
+  "auto_apply_deferred",
+  "install_on_quit_deferred",
   "scope_selected",
   // A peer settle-tuple write that had to be reconciled through the chokepoint.
   "settle_remote_write_reconciled",
@@ -882,6 +887,13 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     // deliberately absent: the app half is already reported by
     // `ade_update_install_did_not_land`, so only the brain half is new signal.
     "service", "restart", "health",
+    // Why an automatic update or install-on-quit was deferred (`auto_apply_deferred`,
+    // `install_on_quit_deferred`, feature "updates"). Prefixed and closed so no
+    // arbitrary blocker name or free text can cross the boundary.
+    "defer_os_active", "defer_runtime_busy", "defer_unsaved_editors",
+    "defer_voice_dictation", "defer_recording", "defer_remote_interaction",
+    "defer_scheduled_work", "defer_power_event", "defer_safety_check",
+    "defer_agents_running", "defer_work_unknown",
     // Repair ran and the credential store is readable, but nothing on this
     // computer can open what was set aside — the user has to sign in again.
     // Distinct from `failed`, which means the repair itself did not run: the

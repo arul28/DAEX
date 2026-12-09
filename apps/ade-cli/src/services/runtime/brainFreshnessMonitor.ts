@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { captureError, captureProblem } from "../../../../desktop/src/shared/sentry/capture";
 import { computeRuntimeBuildHashAsync } from "./runtimeBuildIdentity";
 
 const DEFAULT_FRESHNESS_INTERVAL_MS = 300_000;
@@ -92,23 +93,85 @@ export function createBrainFreshnessMonitor(
   let probeInFlight: Promise<void> | null = null;
   let restartRequested = false;
 
+  const startTimer = (): void => {
+    if (!started || stopped || timer) return;
+    timer = setIntervalFn(() => {
+      void runProbe();
+    }, intervalMs);
+    timer.unref?.();
+  };
+
   const waitForIdleAndRestart = async (
     runningHash: string,
     diskHash: string,
+    previousStat: BrainFileStat,
   ): Promise<void> => {
-    const deadline = now() + maxIdleWaitMs;
-    let idle = await options.isIdle();
-    while (!stopped && !idle && now() < deadline) {
-      await sleep(Math.min(idlePollMs, Math.max(1, deadline - now())));
-      idle = await options.isIdle();
+    const waitStartedAt = now();
+    let nextWarnAt = waitStartedAt + maxIdleWaitMs;
+    let idleReadFailed = false;
+    const checkIdleSafely = async (): Promise<boolean> => {
+      try {
+        const result = await options.isIdle();
+        idleReadFailed = false;
+        return result;
+      } catch (error) {
+        // Unknown is busy: never restart over active work on a transient read error.
+        if (!idleReadFailed) {
+          idleReadFailed = true;
+          options.logger.warn("brain.freshness_idle_check_failed", {
+            runningHash,
+            diskHash,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          captureError(error, {
+            level: "warning",
+            tags: { area: "brain_freshness", step: "idle_check" },
+            fingerprint: ["brain_freshness", "idle_check_failed"],
+          });
+        }
+        return false;
+      }
+    };
+    let idle = await checkIdleSafely();
+    while (!stopped && !idle) {
+      const currentMs = now();
+      if (maxIdleWaitMs > 0 && currentMs >= nextWarnAt) {
+        options.logger.warn("brain.freshness_restart_deferred", {
+          runningHash,
+          diskHash,
+          waitedMs: Math.max(0, currentMs - waitStartedAt),
+        });
+        nextWarnAt = currentMs + maxIdleWaitMs;
+      }
+      await sleep(idlePollMs);
+      if (stopped) return;
+      idle = await checkIdleSafely();
     }
     if (stopped) return;
-    if (!idle) {
-      options.logger.warn("brain.freshness_restart_forced", {
+    // Re-check the file hash once idle: if the file is unreadable/mid-swap
+    // (null on ENOENT/EBUSY/EPERM, e.g. Windows NSIS) or a rollback restored
+    // the running build while work was active, never restart onto it.
+    const latestDiskHash = await computeHash(options.filePath);
+    if (stopped) return;
+    if (!latestDiskHash) {
+      options.logger.warn("brain.freshness_rehash_unreadable", {
         runningHash,
         diskHash,
-        maxWaitMs: maxIdleWaitMs,
       });
+      captureProblem("brain.freshness_rehash_unreadable", {
+        level: "warning",
+        tags: { area: "brain_freshness", step: "rehash" },
+        fingerprint: ["brain_freshness", "rehash_unreadable"],
+      });
+      lastStat = previousStat;
+      restartRequested = false;
+      startTimer();
+      return;
+    }
+    if (latestDiskHash === runningHash) {
+      restartRequested = false;
+      startTimer();
+      return;
     }
     await options.restart();
   };
@@ -162,31 +225,42 @@ export function createBrainFreshnessMonitor(
       diskHash,
     });
     try {
-      await waitForIdleAndRestart(runningHash, diskHash);
-    } catch {
+      await waitForIdleAndRestart(runningHash, diskHash, previousStat);
+    } catch (error) {
       // The service handover can fail transiently. Keep the old stat baseline
       // so the unchanged replacement file is re-hashed on the next scheduled
       // probe instead of disabling freshness checks for this brain forever.
+      options.logger.warn("brain.freshness_restart_failed", {
+        runningHash,
+        diskHash,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      captureError(error, {
+        level: "warning",
+        tags: { area: "brain_freshness", step: "restart" },
+        fingerprint: ["brain_freshness", "restart_failed"],
+      });
       lastStat = previousStat;
       restartRequested = false;
-      if (started && !stopped && !timer) {
-        timer = setIntervalFn(() => {
-          void probe();
-        }, intervalMs);
-        timer.unref?.();
-      }
+      startTimer();
     }
+  };
+
+  const runProbe = (): Promise<void> => {
+    if (probeInFlight) return probeInFlight;
+    const current = probe().finally(() => {
+      if (probeInFlight === current) probeInFlight = null;
+    });
+    probeInFlight = current;
+    return current;
   };
 
   return {
     start(): void {
       if (stopped || timer || env.ADE_DISABLE_BRAIN_FRESHNESS === "1") return;
       started = true;
-      void this.probeNow();
-      timer = setIntervalFn(() => {
-        void this.probeNow();
-      }, intervalMs);
-      timer.unref?.();
+      void runProbe();
+      startTimer();
     },
 
     stop(): void {
@@ -195,13 +269,6 @@ export function createBrainFreshnessMonitor(
       timer = null;
     },
 
-    probeNow(): Promise<void> {
-      if (probeInFlight) return probeInFlight;
-      const current = probe().finally(() => {
-        if (probeInFlight === current) probeInFlight = null;
-      });
-      probeInFlight = current;
-      return current;
-    },
+    probeNow: runProbe,
   };
 }

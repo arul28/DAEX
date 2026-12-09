@@ -227,6 +227,26 @@ describe("quit prompt", () => {
     if (armed) expect(armResume).toHaveBeenCalledWith(armed);
     else expect(armResume).not.toHaveBeenCalled();
   });
+
+  it("prompts about unsaved Monaco editors even when askBeforeQuit is disabled and nothing else is running", async () => {
+    const { prompt } = setup({
+      getUnsavedEditorCount: () => 2,
+      collectImpact: async () => ({
+        checked: true,
+        chats: [],
+        cliSessions: 0,
+        terminals: 0,
+        unsavedEditors: 2,
+        connectedPhones: [],
+      }),
+    });
+    prompt.setAskBeforeQuit(false);
+
+    const { confirming, request, answer } = await ask(prompt);
+    expect(request.unsavedEditors).toBe(2);
+    await answer("keep", false);
+    expect(await confirming).toBe(false);
+  });
 });
 
 describe("Settings → Stop and quit ADE", () => {
