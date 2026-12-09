@@ -284,7 +284,8 @@ replacing the lane's one:
 machines; `daex devices use "android@<machine>"` picks one, then the plain
 `android` commands act on it (`--machine <name>` for one command). It runs
 your code there: `install`/`launch` with `--gradle` or `--apk`, `preview` and
-`test` send your uncommitted changes first. An APK that git ignores does not
+`test` send your uncommitted changes first (`--code as-is` sends nothing and
+runs whatever commit the copy there is on). An APK that git ignores does not
 travel: use `--gradle`. Proof lands in this chat's drawer. Flags, long builds,
 turn end and cleanup: daex-computer-use `references/other-machines.md`.
 

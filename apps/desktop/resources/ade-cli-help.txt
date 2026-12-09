@@ -575,7 +575,7 @@ Shell sessions
   on that machine, at your commit, which must be pushed, with your uncommitted
   changes applied):
     $ daex shell start --machine <name> --wait -- npm test  Stream the output, exit with its code
-    $ daex shell start --machine <name> --code as-is -- git status  Use your code there as it is now
+    $ daex shell start --machine <name> --code as-is -- git status  Run on the copy there as it is (not your files)
     $ daex shell start --machine <name> --code fresh --wait -- npm test  Throw away changes made there first
     $ daex shell clean --machine <name>              Delete your code there and everything it held
     $ daex shell start --machine <name> --clone --wait -- npm test  Clone this repo there first if it is missing (GitHub)
@@ -583,6 +583,9 @@ Shell sessions
   --code synced (the default) makes your code there match this checkout before
   the command runs. Each call opens a new shell there and syncs again, so put
   all the steps in one call: --wait -- sh -c "npm ci && npm test", or one script.
+  --code as-is sends nothing: it runs on whatever commit the copy there is on
+  (often an older one), not your local files. It prints the copy's commit and
+  your HEAD, and warns on stderr when they differ.
   Files made there that git does not track (a generated .xcodeproj, a pushed
   file) stay through a sync; edits there to the repo's files refuse it.
   --no-code needs no commit or push, only a project open in DAEX there.
@@ -1958,8 +1961,9 @@ Android Emulator
   instead. Files are written there; a screenshot, a recording or a proof
   bundle is also filed in this chat's proof drawer. install and launch with
   --gradle or --apk, test and preview make your code there match this
-  checkout first, uncommitted changes included (--code as-is uses it as it
-  is, --code fresh throws away changes made there; an APK that git ignores
+  checkout first, uncommitted changes included (--code as-is runs on
+  whatever commit the copy there is on, not your files, and warns when it is
+  not your HEAD; --code fresh throws away changes made there; an APK that git ignores
   does not travel: use --gradle). A Gradle build or a boot there waits as
   long as it would here and prints "still running" lines to stderr
   meanwhile. --clone sets this repo up there first. The emulator's lease is
@@ -2102,8 +2106,9 @@ App Control
   there. The app runs from your code there (at your commit; the commit must
   be pushed), and this chat owns the session, as for a lane. launch makes
   your code there match this checkout first, uncommitted changes included
-  (--code as-is uses it as it is, --code fresh throws away changes made
-  there) and runs in a terminal there; --cwd must be inside this checkout and
+  (--code as-is runs on whatever commit the copy there is on, not your
+  files, and warns when it is not your HEAD; --code fresh throws away
+  changes made there) and runs in a terminal there; --cwd must be inside this checkout and
   is the same folder there. status and drivers put nothing there. --lane is
   refused. proof and a captioned recording are filed in this chat's proof
   drawer. daex devices use app@<name> sends every app-control command there

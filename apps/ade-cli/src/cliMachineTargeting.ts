@@ -11,8 +11,12 @@ import { buildDeeplink, isAccountProjectId } from "../../desktop/src/shared/deep
 import { parseLaneLinearIssueValue } from "../../desktop/src/shared/laneLinearIssue";
 import { quoteShellArg } from "../../desktop/src/shared/shell";
 import {
+  asIsCodeReport,
+  asIsFailureWarning,
+  asksForCopyHead,
   pullFileFromWorkCopy,
   pushFileToWorkCopy,
+  readLocalCodeAtHead,
   withRemoteAndroidArgs,
   withRemoteAppControlArgs,
   withRemoteAppleArgs,
@@ -744,6 +748,48 @@ export async function createMachineRemoteConnection(
   const callRemote = async (method: string, params?: JsonObject): Promise<unknown> =>
     (await callRemoteAnswer(method, params)).result;
 
+  /** Each `--code as-is` line once, however many calls of this command report it. */
+  const asIsLinesPrinted = new Set<string>();
+  const printAsIsOnce = (line: string): void => {
+    if (asIsLinesPrinted.has(line)) return;
+    asIsLinesPrinted.add(line);
+    process.stderr.write(`${line}\n`);
+  };
+
+  /**
+   * A call run with `--code as-is`: the answer says which commit the copy
+   * there is on, and this end says on stderr (and in `workCopy.asIs`) when
+   * that is not this checkout's code. A failed call names no commit, so its
+   * warning says the failure may come from other code. `call`: the call to
+   * make when it is not a plain one (a verb whose proof is filed here).
+   */
+  const callRemoteCheckingAsIs = async (
+    method: string,
+    params: JsonObject,
+    call: () => Promise<{ result: unknown; machineName: string | null }> = () => callRemoteAnswer(method, params),
+  ): Promise<unknown> => {
+    if (!asksForCopyHead(params)) return (await call()).result;
+    let answered: Awaited<ReturnType<typeof call>>;
+    try {
+      answered = await call();
+    } catch (error) {
+      printAsIsOnce(asIsFailureWarning(machine));
+      throw error;
+    }
+    const where = answered.machineName ?? machine;
+    const { result } = answered;
+    const record = appleActionResult(result);
+    // A failed answer that still names its copy (a failed build) is reported like any other.
+    if (!record || !isRecord(record.workCopy)) {
+      if (isRecord(result) && (result.isError === true || result.ok === false)) printAsIsOnce(asIsFailureWarning(where));
+      return result;
+    }
+    const { asIs, note } = asIsCodeReport(record.workCopy, readLocalCodeAtHead(roots.workspaceRoot), where);
+    const line = asIs.warning ?? (options.json === true ? null : note);
+    if (line) printAsIsOnce(line);
+    return withAppleActionResult(result, { ...record, workCopy: { ...record.workCopy, asIs } });
+  };
+
   /** The primary lane of the project there (cloned first under --clone, like any call). */
   const remotePrimaryLaneId = async (): Promise<string> => {
     const listed = unwrapToolResult(await callRemote("ade/actions/call", { name: "list_lanes", arguments: {} }));
@@ -1231,7 +1277,7 @@ export async function createMachineRemoteConnection(
         // --project-root names (whose remote picked the project there).
         const shellParams = withRemoteShellArgs(params, roots.workspaceRoot, options.machineWorkCopy ?? null);
         try {
-          return await callRemote(method, shellParams);
+          return await callRemoteCheckingAsIs(method, shellParams);
         } catch (error) {
           // The other machine said no (busy copy, unpushed work there, low
           // disk): its sentence is the whole answer, not a connection problem.
@@ -1242,14 +1288,17 @@ export async function createMachineRemoteConnection(
         const { params: appleCall, copyTo } = takeScreenshotCopyTarget(params);
         const appleParams = withRemoteAppleArgs(appleCall, roots.workspaceRoot, options.machineWorkCopy ?? null);
         const proofAction = appleActionFiledAsProof(appleParams);
-        const answer = proofAction ? await fileRemoteAppleProofHere(appleParams, proofAction) : await callRemote(method, appleParams);
+        const answer = await callRemoteCheckingAsIs(method, appleParams, proofAction
+          ? async () => ({ result: await fileRemoteAppleProofHere(appleParams, proofAction), machineName: null })
+          : undefined);
         return copyTo ? await bringRemoteScreenshotHere(answer, copyTo) : answer;
       }
       if (method === "ade/actions/call" && params?.name === "run_ade_action" && isRecord(params.arguments) && params.arguments.domain === "android_emulator") {
         const androidParams = withRemoteAndroidArgs(params, roots.workspaceRoot, options.machineWorkCopy ?? null);
         const proofAction = androidActionFiledAsProof(androidParams);
-        if (proofAction) return await fileRemoteAndroidProofHere(androidParams, proofAction);
-        return await callRemote(method, androidParams);
+        return await callRemoteCheckingAsIs(method, androidParams, proofAction
+          ? async () => ({ result: await fileRemoteAndroidProofHere(androidParams, proofAction), machineName: null })
+          : undefined);
       }
       if (method === "ade/actions/call" && params?.name === "run_ade_action" && isRecord(params.arguments) && params.arguments.domain === "mac_desktop") {
         // The screen there is this chat's work copy's (Mac, Windows or Linux Desktop).
@@ -1266,7 +1315,7 @@ export async function createMachineRemoteConnection(
         if (recordingStopFiledAsProof(method, appControlParams)) {
           return await fileRemoteRecordingHere(appControlParams, { backendName: APP_CONTROL_PROOF_BACKEND_NAME, toolName: "app-control record", label: "App Control" });
         }
-        return await callRemote(method, appControlParams);
+        return await callRemoteCheckingAsIs(method, appControlParams);
       }
       if (method === "ade/actions/call" && (params?.name === "list_computer_use_artifacts" || params?.name === "review_computer_use_artifact")) {
         // A proof command's verify step checks the drawer it filed into, and a

@@ -118,6 +118,47 @@ describe("remote work copy", () => {
       fs.rmSync(root, { recursive: true, force: true });
     }
   });
+
+  // `--code as-is` ran on an old commit and reported success, so a caller
+  // believed it built its change: the answer must name the commit it ran on.
+  it("answers an as-is call with the commit the copy is on, not the caller's", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-remote-work-head-"));
+    const origin = path.join(root, "origin.git");
+    const projectRoot = path.join(root, "project");
+    try {
+      git(root, "init", "--bare", "-b", "main", origin);
+      git(root, "clone", origin, projectRoot);
+      fs.writeFileSync(path.join(projectRoot, "app.txt"), "v1\n");
+      git(projectRoot, "add", "-A");
+      git(projectRoot, "commit", "-m", "old one");
+      git(projectRoot, "push", "origin", "HEAD:main");
+      const oldHead = git(projectRoot, "rev-parse", "HEAD");
+      const service = createRemoteWorkCopyService({ projectRoot, adeHome: path.join(root, "ade-home"), freeBytes: () => null });
+      const owner = "remote:machine-a:chat-1";
+      const made = await service.prepare(owner, { head: oldHead, fetchRef: "main", branch: "main" });
+      made.done();
+
+      fs.writeFileSync(path.join(projectRoot, "app.txt"), "v2\n");
+      git(projectRoot, "add", "-A");
+      git(projectRoot, "commit", "-m", "the change");
+      git(projectRoot, "push", "origin", "HEAD:main");
+      const newSource = { head: git(projectRoot, "rev-parse", "HEAD"), fetchRef: "main", branch: "main" };
+
+      const asIs = await service.prepare(owner, newSource, "none", { describeCopy: true });
+      asIs.done();
+      expect(asIs.copyHead).toEqual({ head: oldHead, subject: "old one", uncommitted: false });
+      fs.writeFileSync(path.join(made.path, "app.txt"), "edited there\n");
+      const edited = await service.prepare(owner, newSource, "none", { describeCopy: true });
+      edited.done();
+      expect(edited.copyHead).toMatchObject({ head: oldHead, uncommitted: true });
+      // A tap or screenshot does not ask, so it runs no git for it.
+      const tap = await service.prepare(owner, newSource, "none");
+      tap.done();
+      expect(tap.copyHead).toBeUndefined();
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 /**

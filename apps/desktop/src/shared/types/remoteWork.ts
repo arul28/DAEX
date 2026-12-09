@@ -67,3 +67,23 @@ export type RemoteWorkCopyListing = {
    */
   keepsUnsynced?: boolean;
 };
+
+/**
+ * A commit and the state of the files on it: the copy's (`workCopy.copyHead`
+ * on a `--code as-is` answer) or the caller's own checkout. `uncommitted`:
+ * tracked or untracked (not ignored) files differ from the commit, or null
+ * when git could not say.
+ */
+export type RemoteWorkCopyHead = { head: string; subject: string | null; uncommitted: boolean | null };
+
+/** The git arguments whose output {@link parseRemoteWorkHead} reads: the commit and its subject. */
+export const REMOTE_WORK_HEAD_GIT_ARGS = ["log", "-1", "--no-color", "--format=%H%n%s", "HEAD"] as const;
+/** The git arguments whose output says whether files differ from the commit (empty: they don't). */
+export const REMOTE_WORK_STATUS_GIT_ARGS = ["status", "--porcelain"] as const;
+
+/** The commit and subject from {@link REMOTE_WORK_HEAD_GIT_ARGS}'s output, or null when it names no commit. */
+export function parseRemoteWorkHead(stdout: string): { head: string; subject: string | null } | null {
+  const [sha = "", subject = ""] = stdout.split("\n");
+  const head = sha.trim().toLowerCase();
+  return /^[0-9a-f]{40}$/.test(head) ? { head, subject: subject.trim() || null } : null;
+}
