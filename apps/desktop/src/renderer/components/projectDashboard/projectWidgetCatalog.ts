@@ -130,7 +130,7 @@ export const PROJECT_WIDGET_CATALOG: Record<ProjectWidgetType, ProjectWidgetMeta
   }),
   "ci-health": widget("ci-health", WIDE, {
     title: "CI health",
-    description: "Recent runs on main, the workflows failing now, and your pull requests with failing checks.",
+    description: "Recent runs on the default branch, the workflows failing now, and your pull requests with failing checks.",
     category: "reviews",
     icon: CheckCircle,
     dataDomains: ["prs"],

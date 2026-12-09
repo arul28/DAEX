@@ -7,9 +7,9 @@ import { arePathsEqual } from "../../../lib/pathUtils";
 import { relativeTimeShort } from "../../home/widgets/widgetHooks";
 import type { MachineStats } from "../../../../shared/types/machineStats";
 import { PROOF_LISTING_ARTIFACT_FILTER } from "../../../../shared/types/computerUseArtifacts";
-import { isSameProject } from "../../../../shared/botRegistry";
+import { scoutsOfProject } from "../../../../shared/botRegistry";
 import { useAppStore } from "../../../state/appStore";
-import { botActivityLine, useBotsById } from "../../../state/botsStore";
+import { botActivityLine, botsSnapshot, useBotsById } from "../../../state/botsStore";
 import { useProjectMachines } from "../../../state/projectMachines";
 import { useMachineStatsMap } from "../../../state/machineStats";
 import { BotAvatar } from "../../bots/avatar/BotAvatar";
@@ -27,7 +27,8 @@ export function ScoutsWidget({ item, expanded }: ProjectWidgetProps) {
   const note = useOpenProjectNote();
   const byId = useBotsById();
   const scouts = useMemo(() => {
-    const list = [...byId.values()].filter((bot) => isSameProject(bot.project, note ?? undefined));
+    // The registry's own lookup, so a scout still under a renamed repository's old address is included.
+    const list = note ? scoutsOfProject({ bots: [...byId.values()], deleted: botsSnapshot().deleted }, note).scouts : [];
     // Waiting on you, then working, then the most recent reply.
     return list.sort((a, b) =>
       Number(b.status?.needsYou === true) - Number(a.status?.needsYou === true)
@@ -89,7 +90,10 @@ async function readRunning(pin: OpenProjectBinding | null): Promise<RunningRead>
     servers ? servers({}, pin) : Promise.resolve(null),
     devices ? devices({ installed: true }, pin) : Promise.resolve(null),
   ]);
-  if (serverResult.status === "rejected" && deviceResult.status === "rejected") throw serverResult.reason;
+  // Dev servers are the card's main fact: a failed server read fails the card
+  // (with Retry) rather than saying nothing runs. Simulators are a bonus that
+  // can be missing (Windows, Linux) without failing it.
+  if (serverResult.status === "rejected") throw serverResult.reason;
   const owners = new Map((deviceResult.status === "fulfilled" ? deviceResult.value?.owners ?? [] : []).map((owner) => [owner.udid, owner]));
   return {
     servers: serverResult.status === "fulfilled" ? serverResult.value?.servers ?? [] : [],

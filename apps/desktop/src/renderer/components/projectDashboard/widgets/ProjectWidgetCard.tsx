@@ -49,13 +49,30 @@ export function WidgetFilterPills<T extends string>({
   label: string;
 }) {
   return (
-    <div className="kit-seg pd-seg" data-case="sentence" role="radiogroup" aria-label={label}>
+    <div
+      className="kit-seg pd-seg"
+      data-case="sentence"
+      role="radiogroup"
+      aria-label={label}
+      // A radio group: the checked option is the one Tab stop, arrows move and select.
+      onKeyDown={(event) => {
+        const step = event.key === "ArrowRight" || event.key === "ArrowDown" ? 1 : event.key === "ArrowLeft" || event.key === "ArrowUp" ? -1 : 0;
+        if (!step) return;
+        event.preventDefault();
+        const index = Math.max(0, options.findIndex((opt) => opt.id === value));
+        const next = options[(index + step + options.length) % options.length]!;
+        onChange(next.id);
+        const buttons = event.currentTarget.querySelectorAll<HTMLButtonElement>("button[role=radio]");
+        buttons[options.indexOf(next)]?.focus();
+      }}
+    >
       {options.map((opt) => (
         <button
           key={opt.id}
           type="button"
           role="radio"
           aria-checked={value === opt.id}
+          tabIndex={value === opt.id ? 0 : -1}
           onClick={(event) => {
             event.stopPropagation();
             onChange(opt.id);

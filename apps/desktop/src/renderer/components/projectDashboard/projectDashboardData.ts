@@ -16,12 +16,12 @@ import { isMachineNeedsUpdateError, isUnavailableOnConnectedHostMessage, isUnkno
 import { isRelayHostOfflineError, isRemoteMachineAwayError } from "../../../shared/runtimeErrors";
 import { captureError } from "../../../shared/sentry/capture";
 import { isWindowFocused, subscribeWindowFocus } from "../../lib/windowFocus";
-import { isReadStillOwned, useAccountOwnedReadEpoch } from "../../state/accountOwnedCaches";
+import { isReadStillOwned, registerAccountOwnedCache, useAccountOwnedReadEpoch } from "../../state/accountOwnedCaches";
 import { accountReadStamp } from "../../state/accountScopedStorage";
 import { useActivityStore } from "../../state/activityStore";
 import { useAppStore, useRootAppStore, type CrossMachineMachineLanes } from "../../state/appStore";
 import { feedFromAttention, feedFromProjectPrs, mergeFeed, type HomeFeedEvent } from "../home/homeFeed";
-import { usePullRequests, type HomePr } from "../projects/ProjectWelcomeHome";
+import { usePullRequests, type HomePr, type HomePullRequests } from "../projects/ProjectWelcomeHome";
 import type { DraftContextAttachment, ProjectWidgetItem } from "./projectDashboardLayout";
 import { PROJECT_WIDGET_CATALOG, type DataDomain } from "./projectWidgetCatalog";
 import type { ChecksSummary, MachineKind, PrVisualState } from "./widgets/visuals";
@@ -253,7 +253,19 @@ export type ProjectDashboardDataContextValue = {
   minute: number;
 };
 
-const ProjectDashboardDataContext = createContext<ProjectDashboardDataContextValue | null>(null);
+const NO_ACTIONS: ProjectDashboardActions = {
+  openPr: () => undefined,
+  openLane: () => undefined,
+  openChat: () => undefined,
+  openIssue: () => undefined,
+  openRoute: () => undefined,
+  openUrl: () => undefined,
+  fillPrompt: () => undefined,
+};
+/** What widgets read when the data scope is not there (it failed): no data, nothing to open. */
+const NO_DATA: ProjectDashboardDataContextValue = { snapshot: null, actions: NO_ACTIONS, active: false, minute: 0 };
+
+const ProjectDashboardDataContext = createContext<ProjectDashboardDataContextValue>(NO_DATA);
 
 type SnapshotArgs = Parameters<typeof useProjectDashboardSnapshot>[0];
 
@@ -341,6 +353,17 @@ export type PinnedRead<T> = {
  * - A failure is reported once per read (`captureError`) and keeps the last
  *   good answer; the widget shows a short "could not load" line with Retry.
  */
+/**
+ * Widget reads shared by every place a widget shows on one page: the card,
+ * its full view, and its preview in Add widget. One answer and one request in
+ * flight per read, project copy and account; a fresh answer is reused for
+ * `minIntervalMs`. Another machine's answers are account data: dropped with
+ * the account's copies (sign-out, switch).
+ */
+const sharedReads = new Map<string, { at: number; data?: unknown; promise?: Promise<unknown> }>();
+const SHARED_READS_MAX = 32;
+registerAccountOwnedCache("projectDashboard: widget reads", () => sharedReads.clear());
+
 export function usePinnedActiveRead<T>(
   label: string,
   read: (pin: OpenProjectBinding | null) => Promise<T>,
@@ -355,25 +378,46 @@ export function usePinnedActiveRead<T>(
   readRef.current = read;
   const copyKey = pin?.key ?? null;
   const epoch = useAccountOwnedReadEpoch(copyKey);
-  const key = `${copyKey ?? ""}|${scopeKey}|${epoch}`;
-  const [state, setState] = useState<{ key: string; data: T | null; failed: boolean }>({ key, data: null, failed: false });
+  const key = `${label}|${copyKey ?? ""}|${scopeKey}|${epoch}`;
+  const [state, setState] = useState<{ key: string; data: T | null; failed: boolean }>(() => ({
+    key,
+    data: (sharedReads.get(key)?.data as T | undefined) ?? null,
+    failed: false,
+  }));
   const requestRef = useRef(0);
-  const lastRef = useRef<{ at: number; key: string } | null>(null);
 
   const run = useCallback((force: boolean) => {
-    const last = lastRef.current;
-    if (!force && last && last.key === key && Date.now() - last.at < minIntervalMs) return;
-    lastRef.current = { at: Date.now(), key };
+    const entry = sharedReads.get(key);
+    if (!force && entry?.data !== undefined && Date.now() - entry.at < minIntervalMs) {
+      setState({ key, data: entry.data as T, failed: false });
+      return;
+    }
     const request = ++requestRef.current;
     const stamp = accountReadStamp();
-    readRef.current(pinRef.current)
+    let promise = !force ? entry?.promise : undefined;
+    if (!promise) {
+      promise = readRef.current(pinRef.current);
+      sharedReads.set(key, { at: entry?.at ?? 0, data: entry?.data, promise });
+      if (sharedReads.size > SHARED_READS_MAX) sharedReads.delete(sharedReads.keys().next().value as string);
+      const started = promise;
+      started.then(
+        (data) => {
+          if (sharedReads.get(key)?.promise === started && isReadStillOwned(copyKey, stamp)) sharedReads.set(key, { at: Date.now(), data });
+        },
+        (error: unknown) => {
+          const current = sharedReads.get(key);
+          if (current?.promise === started) sharedReads.set(key, { at: current.at, data: current.data });
+          reportReadFailure(label, error);
+        },
+      );
+    }
+    promise
       .then((data) => {
         if (requestRef.current !== request || !isReadStillOwned(copyKey, stamp)) return;
-        setState({ key, data, failed: false });
+        setState({ key, data: data as T, failed: false });
       })
-      .catch((error: unknown) => {
+      .catch(() => {
         if (requestRef.current !== request) return;
-        reportReadFailure(label, error);
         setState((current) => ({ key, data: current.key === key ? current.data : null, failed: true }));
       });
   }, [key, copyKey, label, minIntervalMs]);
@@ -392,14 +436,12 @@ export function usePinnedActiveRead<T>(
   }, [key]);
 
   const retry = useCallback(() => run(true), [run]);
-  const current = state.key === key ? state : { data: null, failed: false };
+  const current = state.key === key ? state : { data: (sharedReads.get(key)?.data as T | undefined) ?? null, failed: false };
   return { data: current.data, failed: current.failed, retry };
 }
 
 export function useProjectDashboardData(): ProjectDashboardDataContextValue {
-  const ctx = useContext(ProjectDashboardDataContext);
-  if (!ctx) throw new Error("useProjectDashboardData must be used inside ProjectDashboardDataScope");
-  return ctx;
+  return useContext(ProjectDashboardDataContext);
 }
 
 // ── Builders (pure) ─────────────────────────────────────────────────
@@ -465,9 +507,10 @@ function laneFromSummary(lane: LaneSummary, machine: LaneMachineRef): DashboardL
 }
 
 function checksFrom(status: PrSummary["checksStatus"] | undefined): { summary: ChecksSummary | null; status: DashboardPr["checksStatus"] } {
-  if (status === "passing") return { summary: { passed: 1, failed: 0, pending: 0 }, status: "passing" };
-  if (status === "failing") return { summary: { passed: 0, failed: 1, pending: 0 }, status: "failing" };
-  if (status === "pending") return { summary: { passed: 0, failed: 0, pending: 1 }, status: "pending" };
+  // A rollup only: the ring shows the state, and its label names it with no invented counts.
+  if (status === "passing") return { summary: { passed: 1, failed: 0, pending: 0, label: "Checks passing" }, status: "passing" };
+  if (status === "failing") return { summary: { passed: 0, failed: 1, pending: 0, label: "Checks failing" }, status: "failing" };
+  if (status === "pending") return { summary: { passed: 0, failed: 0, pending: 1, label: "Checks running" }, status: "pending" };
   return { summary: null, status: "none" };
 }
 
@@ -562,7 +605,9 @@ function useProjectUsageStats(enabled: boolean, live: boolean, projectRoot: stri
         });
     };
     loadRef.current = load;
-    load();
+    // Set up while the page is hidden: the first read waits until it is in view.
+    if (liveRef.current) load();
+    else staleRef.current = true;
     const unsubscribe = window.ade?.usage?.onUpdate?.(() => {
       if (liveRef.current) load();
       else staleRef.current = true;
@@ -578,6 +623,29 @@ function useProjectUsageStats(enabled: boolean, live: boolean, projectRoot: stri
     loadRef.current();
   }, [live]);
   return state;
+}
+
+/**
+ * Home's pull request loader, paused while the page is hidden: no PR-event
+ * or focus reloads for a page nobody sees. The last answer is held, and on
+ * return it stays on screen until the loader's next answer replaces it, so
+ * the card never flashes empty.
+ */
+function useHeldPullRequests(projectRoot: string | null, live: boolean): HomePullRequests {
+  const prs = usePullRequests(live ? projectRoot : null);
+  const heldRef = useRef<{ root: string | null; value: HomePullRequests } | null>(null);
+  // The loader's answer when the page came back into view (its empty, paused one).
+  const resumedFromRef = useRef<HomePullRequests | null>(null);
+  const wasLiveRef = useRef(live);
+  if (live && !wasLiveRef.current) resumedFromRef.current = prs;
+  wasLiveRef.current = live;
+  if (live && prs !== resumedFromRef.current) {
+    resumedFromRef.current = null;
+    heldRef.current = { root: projectRoot, value: prs };
+    return prs;
+  }
+  const held = heldRef.current;
+  return held && held.root === projectRoot ? held.value : prs;
 }
 
 const NO_SESSIONS: readonly TerminalSessionSummary[] = [];
@@ -618,7 +686,13 @@ export function useProjectDashboardSnapshot(args: {
   const localSessions = useAppStore((s) => (live ? s.sessionsCacheByProject[projectKey] ?? NO_SESSIONS : heldSessions.current));
   heldSessions.current = localSessions;
   const heldMachines = useRef<AppStateMachines>(NO_MACHINES);
-  const crossMachine = useRootAppStore((s) => (live ? s.crossMachineLanesByMachineId ?? NO_MACHINES : heldMachines.current));
+  // The union read only while it belongs to this project: during a project
+  // switch the root store can still hold the previous project's machines.
+  const crossMachine = useRootAppStore((s) => {
+    if (!live) return heldMachines.current;
+    if (s.crossMachineLaneScopeKey != null && s.crossMachineLaneScopeKey !== projectKey) return NO_MACHINES;
+    return s.crossMachineLanesByMachineId ?? NO_MACHINES;
+  });
   heldMachines.current = crossMachine;
   const heldItems = useRef<ActivityItems>(NO_ITEMS);
   const activityItems = useActivityStore((s) => (live ? s.itemsById : heldItems.current));
@@ -626,7 +700,7 @@ export function useProjectDashboardSnapshot(args: {
   // Pull requests stay loaded while the page is hidden (the loader reloads on
   // PR events, debounced and shared with the PRs tab), so coming back shows
   // them at once instead of an empty card.
-  const prs = usePullRequests(domains.has("prs") ? projectRoot : null);
+  const prs = useHeldPullRequests(domains.has("prs") ? projectRoot : null, live);
   const usageRead = useProjectUsageStats(domains.has("usage"), live, projectRoot, projectBinding);
 
   const localKind: MachineKind = projectBinding?.kind === "remote" ? "remote" : "local";
@@ -682,13 +756,15 @@ export function useProjectDashboardSnapshot(args: {
   const issues = useMemo(() => {
     if (!enabled || !domains.has("issues")) return [];
     const reports: ProjectHomeReport[] = [];
-    if (projectBinding) reports.push({ pin: projectBinding, lanes, prs: [] });
+    // The tab's own copy: the PRs its lanes track, from the PR read when it has run.
+    const trackedHere = [...prs.open, ...prs.recent].flatMap((pr) => (pr.tracked ? [pr.tracked] : []));
+    if (projectBinding) reports.push({ pin: projectBinding, lanes, prs: trackedHere });
     for (const entry of others) {
       if (!entry.binding || !entry.lanes?.length) continue;
       reports.push({ pin: entry.binding, lanes: entry.lanes, prs: entry.prs ?? [] });
     }
     return mergeProjectHomeIssues(reports).filter((issue) => !issue.completed);
-  }, [enabled, domains, projectBinding, lanes, others]);
+  }, [enabled, domains, projectBinding, lanes, others, prs.open, prs.recent]);
 
   const prRows = useMemo(() => {
     const viewer = prs.viewer;
@@ -702,11 +778,19 @@ export function useProjectDashboardSnapshot(args: {
 
   const projectItems = useMemo(() => {
     if (!enabled) return [];
-    return Object.values(activityItems).filter((item) => !item.dismissedAt && (
+    // The same folder AND the same project name: two machines can use one
+    // path (C:\work) for different repositories.
+    // An item that names no project (an older publisher) falls back to the folder alone.
+    const ours = projectName.trim().toLowerCase();
+    const sameProject = (item: AttentionItem) => {
+      const name = typeof item.project?.name === "string" ? item.project.name.trim().toLowerCase() : "";
+      return !name || name === ours;
+    };
+    return Object.values(activityItems).filter((item) => !item.dismissedAt && item.project != null && sameProject(item) && (
       samePath(item.project.rootPath, projectRoot)
       || (projectBinding?.kind === "remote" && samePath(item.project.rootPath, projectBinding.rootPath))
     ));
-  }, [enabled, activityItems, projectRoot, projectBinding]);
+  }, [enabled, activityItems, projectRoot, projectBinding, projectName]);
 
   const reviewQueue = useMemo(() => {
     if (!domains.has("prs")) return [];

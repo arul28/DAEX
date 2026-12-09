@@ -459,7 +459,18 @@ export function createPrsNamespace(infra: AdapterInfra): AdeNamespace<"prs"> {
     getFilesByGithub: batchedGithubRead("files", "prs.getFilesByGithub", (s) => s.snapshot.files, []),
     getCommitsByGithub: batchedGithubRead("commits", "prs.getCommitsByGithub", (s) => s.snapshot.commits, []),
     getActionRunsByGithub: batchedGithubRead("action_runs", "prs.getActionRunsByGithub", (s) => s.actionRuns, []),
-    getBranchRuns: (args: unknown) => read("prs.getBranchRuns", args ?? {}, { branch: "main", runs: [], unavailableReason: "Runs are unavailable here." }),
+    // A host without this read is an older DAEX: the card says to update it.
+    // A failed read throws (no cached answer passed off as fresh), so the card
+    // shows "could not load" with Retry.
+    getBranchRuns: async (args: unknown) => {
+      if (!commands.hasAction("prs.getBranchRuns")) {
+        return { branch: "main", runs: [], unavailableReason: "Update DAEX on this project's machine to see its runs." };
+      }
+      return await commands.call("prs.getBranchRuns", asRecord(args ?? {}), {
+        fallback: unavailableOnHost("The runs on the default branch are temporarily unavailable."),
+        idempotent: true,
+      });
+    },
     getActivityByGithub: batchedGithubRead("activity", "prs.getActivityByGithub", (s) => s.activity, []),
     getStatusByGithub: batchedGithubRead(
       "status",

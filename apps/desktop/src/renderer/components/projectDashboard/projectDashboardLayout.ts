@@ -124,17 +124,6 @@ export function starterWidgets(): ProjectWidgetItem[] {
   ];
 }
 
-/** True for the untouched default: the shipped new-chat page with no widgets and no look. */
-export function isStockFocusConfig(config: ProjectDashboardConfig): boolean {
-  return (
-    config.style === "focus"
-    && config.look.wallpaperId == null
-    && config.look.accentColor == null
-    && config.switchPlacement === "prompt"
-    && !config.showTitle
-  );
-}
-
 /** The scope's machine for a project on this computer (`useActiveDashboardScope`). */
 export const THIS_MACHINE_SCOPE = "this-mac";
 
@@ -252,7 +241,8 @@ function writeStoredConfig(
       projectKey: meta.projectKey,
       machineId: meta.machineId,
       projectName: meta.projectName,
-      widgetCount: config.items.length,
+      // A Focus page has no widget layout to copy, whatever it kept.
+      widgetCount: config.style === "widgets" ? config.items.length : 0,
     };
     const next = [nextEntry, ...current].slice(0, 40);
     window.localStorage.setItem(INDEX_KEY, JSON.stringify(next));
@@ -369,7 +359,10 @@ export const useProjectDashboardStore = create<ProjectDashboardStore>((set, get)
         return;
       }
       const current = get().config;
-      patch({ style: "widgets", promptPlacement: layout, items: current.items.length === 0 ? starterWidgets() : current.items });
+      // Starter widgets only when widgets are first turned on: an empty grid
+      // the person made stays empty when the prompt box moves.
+      const firstTime = current.style === "focus" && current.items.length === 0;
+      patch({ style: "widgets", promptPlacement: layout, items: firstTime ? starterWidgets() : current.items });
     },
     setSwitchPlacement: (switchPlacement) => patch({ switchPlacement }),
     setShowTitle: (showTitle) => patch({ showTitle }),
@@ -399,7 +392,7 @@ export const useProjectDashboardStore = create<ProjectDashboardStore>((set, get)
 
     copyLayoutFromScope: (sourceScopeKey) => {
       const source = readProjectDashboardConfig(sourceScopeKey);
-      if (source.items.length === 0) return false;
+      if (source.style !== "widgets" || source.items.length === 0) return false;
       // The layout only: each project keeps its own accent and wallpaper.
       commit({ ...source, look: get().config.look });
       return true;

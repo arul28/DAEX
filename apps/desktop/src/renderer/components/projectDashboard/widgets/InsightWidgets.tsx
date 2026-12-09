@@ -5,15 +5,16 @@ import { formatCompact } from "../../../lib/format";
 import { localDayKey } from "../../../lib/localDay";
 import ContributionSkyline, { type ContributionDay } from "../../ui/ContributionSkyline";
 import { openAttentionItem } from "../../projects/ProjectWelcomeSidePanels";
+import { showToast } from "../../app/toast/toastStore";
 import type { HomeFeedEvent, HomeFeedKind } from "../../home/homeFeed";
 import { useProjectDashboardData, type DashboardUsageDay } from "../projectDashboardData";
 import { ProjectWidgetCard, useProjectWidgetPreview, type ProjectWidgetProps, WidgetList, LIST_RENDER_CAP } from "./ProjectWidgetCard";
 
-/** The last `count` calendar days, oldest first, with empty days filled in. */
-function lastDays(days: readonly DashboardUsageDay[], count: number): DashboardUsageDay[] {
+/** The last `count` calendar days up to `todayMs`, oldest first, with empty days filled in. */
+function lastDays(days: readonly DashboardUsageDay[], count: number, todayMs: number): DashboardUsageDay[] {
   const byDate = new Map(days.map((day) => [day.date, day]));
   const out: DashboardUsageDay[] = [];
-  const today = new Date();
+  const today = new Date(todayMs);
   for (let i = count - 1; i >= 0; i--) {
     const date = new Date(today.getFullYear(), today.getMonth(), today.getDate() - i);
     const key = localDayKey(date);
@@ -35,9 +36,11 @@ function UsageLoad({ usage, failed }: { usage: DashboardUsageDay[] | null; faile
 // ── Activity and usage: two weeks of tokens as bars, with the totals above ──
 
 export function ActivityUsageWidget({ expanded }: ProjectWidgetProps) {
-  const { snapshot } = useProjectDashboardData();
+  const { snapshot, minute } = useProjectDashboardData();
   const usage = snapshot?.usage ?? null;
-  const days = useMemo(() => lastDays(usage ?? [], 14), [usage]);
+  // The window moves at midnight with the page's minute clock, not only on a usage update.
+  const dayKey = localDayKey(new Date(minute * 60_000));
+  const days = useMemo(() => lastDays(usage ?? [], 14, Date.parse(`${dayKey}T12:00:00`)), [usage, dayKey]);
   const totals = days.reduce((sum, day) => ({ tokens: sum.tokens + day.tokens, cost: sum.cost + day.cost, sessions: sum.sessions + day.sessions }), { tokens: 0, cost: 0, sessions: 0 });
   const max = Math.max(1, ...days.map((day) => day.tokens));
   const any = totals.tokens > 0 || totals.sessions > 0;
@@ -100,7 +103,8 @@ export function ShippedWeekWidget({ item, expanded }: ProjectWidgetProps) {
   );
   const perDay = useMemo(() => {
     const counts = Array.from({ length: 7 }, () => 0);
-    for (const pr of merges) counts[Math.min(6, Math.floor(((pr.mergedAt ?? weekStart) - weekStart) / 86_400_000))] += 1;
+    // By the merge's local weekday (Monday first), so a clock change never moves it to the day before.
+    for (const pr of merges) counts[(new Date(pr.mergedAt ?? weekStart).getDay() + 6) % 7] += 1;
     return counts;
   }, [merges, weekStart]);
   const lines = merges.reduce((sum, pr) => ({ add: sum.add + (pr.additions ?? 0), del: sum.del + (pr.deletions ?? 0) }), { add: 0, del: 0 });
@@ -167,7 +171,12 @@ export function FeedWidget({ item, expanded }: ProjectWidgetProps) {
   const now = Date.now();
   const open = (event: HomeFeedEvent) => {
     if (inPreview) return;
-    if (event.target.kind === "attention") void openAttentionItem(event.target.item);
+    // The Activity bridge answers with a message when it cannot open the chat.
+    if (event.target.kind === "attention") {
+      void openAttentionItem(event.target.item).then((error) => {
+        if (error) showToast({ tone: "error", title: "Couldn't open that", message: error });
+      });
+    }
     else if (event.target.kind === "prs") actions.openRoute("/prs");
   };
 

@@ -3181,9 +3181,12 @@ export function createPrService({
 
   /** `prs.getBranchRuns` answers by repository and branch; cleared with the snapshot (a sign-in change, a refresh). */
   const branchRunsCache = new Map<string, { at: number; value: BranchRunsResult }>();
+  /** Each repository's default branch on GitHub, read once per ten minutes for `getBranchRuns` with no branch. */
+  const defaultBranchByRepo = new Map<string, { at: number; branch: string }>();
 
   const invalidateGithubSnapshotCache = (): void => {
     branchRunsCache.clear();
+    defaultBranchByRepo.clear();
     prListFilterOps?.invalidateSearchCache();
     cachedGithubSnapshot = null;
     cachedGithubSnapshotAt = 0;
@@ -7977,15 +7980,36 @@ export function createPrService({
    * `unavailableReason`.
    */
   const BRANCH_RUNS_TTL_MS = 60_000;
+  const resolveDefaultBranch = async (repo: GitHubRepoRef): Promise<string> => {
+    const key = `${repo.owner}/${repo.name}`.toLowerCase();
+    const known = defaultBranchByRepo.get(key);
+    if (known && Date.now() - known.at < 10 * 60_000) return known.branch;
+    try {
+      const { data } = await githubService.apiRequest<any>({ method: "GET", path: `/repos/${repo.owner}/${repo.name}` });
+      const branch = asString(data?.default_branch).trim() || "main";
+      defaultBranchByRepo.set(key, { at: Date.now(), branch });
+      return branch;
+    } catch {
+      // The runs read below reports the failure; "main" only names the branch it asked for.
+      return "main";
+    }
+  };
+
   const getBranchRuns = async (args?: GetBranchRunsArgs): Promise<BranchRunsResult> => {
-    const branch = asString(args?.branch).trim().replace(/^refs\/heads\//, "") || "main";
+    const asked = asString(args?.branch).trim().replace(/^refs\/heads\//, "");
     const limit = Math.max(1, Math.min(100, Math.floor(Number(args?.limit) || 20)));
     let repo: GitHubRepoRef;
     try {
       repo = await githubService.getRepoOrThrow();
     } catch {
-      return { branch, runs: [], unavailableReason: "This project has no GitHub repository." };
+      return { branch: asked || "main", runs: [], unavailableReason: "This project has no GitHub repository." };
     }
+    // No branch named: the repository's default branch on GitHub (a remote
+    // project's copy does not know it, and GitHub's is the one CI runs on).
+    const branch = asked || await resolveDefaultBranch(repo);
+    // A read that started before the GitHub caches were cleared (a sign-in
+    // change) must not refill the cache with what it saw.
+    const epoch = githubSnapshotCacheEpoch;
     // The repository is case-insensitive on GitHub; a branch name is not.
     const key = `${repo.owner.toLowerCase()}/${repo.name.toLowerCase()}|${branch}|${limit}`;
     const cached = branchRunsCache.get(key);
@@ -8003,7 +8027,8 @@ export function createPrService({
         id: Number(run?.id) || 0,
         name: asString(run?.name) || asString(run?.display_title) || "Workflow",
         workflowPath: asString(run?.path) || null,
-        status: toRunStatus(run?.status),
+        // GitHub's "pending" and "requested" are not finished yet.
+        status: /^(pending|requested)$/i.test(asString(run?.status)) ? "queued" : toRunStatus(run?.status),
         conclusion: toJobConclusion(run?.conclusion),
         headSha: asString(run?.head_sha),
         commitTitle: asString(run?.head_commit?.message).split("\n")[0]?.trim() || asString(run?.display_title) || null,
@@ -8014,7 +8039,7 @@ export function createPrService({
         updatedAt: asString(run?.updated_at),
       })).filter((run) => run.id > 0);
       const value: BranchRunsResult = { branch, runs, unavailableReason: null };
-      branchRunsCache.set(key, { at: Date.now(), value });
+      if (epoch === githubSnapshotCacheEpoch) branchRunsCache.set(key, { at: Date.now(), value });
       if (branchRunsCache.size > 16) branchRunsCache.delete(branchRunsCache.keys().next().value as string);
       return value;
     } catch (error) {
@@ -8022,7 +8047,7 @@ export function createPrService({
       // Kept the same minute as an answer, so a repository this sign-in cannot
       // read is not asked (and logged) again on every read of the card.
       const value: BranchRunsResult = { branch, runs: cached?.value.runs ?? [], unavailableReason: "GitHub did not return the runs. Check the GitHub sign-in." };
-      branchRunsCache.set(key, { at: Date.now(), value });
+      if (epoch === githubSnapshotCacheEpoch) branchRunsCache.set(key, { at: Date.now(), value });
       return value;
     }
   };

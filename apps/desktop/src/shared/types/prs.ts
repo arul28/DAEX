@@ -1119,7 +1119,7 @@ export type PrActionRun = {
 
 /** `prs.getBranchRuns`: the latest workflow runs on one branch of the project's repository (main, by default). */
 export type GetBranchRunsArgs = {
-  /** A branch name, without `refs/heads/`. Empty or absent reads `main`. */
+  /** A branch name, without `refs/heads/`. Empty or absent reads the repository's default branch on GitHub. */
   branch?: string | null;
   /** How many runs, newest first. 1–100; defaults to 20. */
   limit?: number;
@@ -1154,10 +1154,11 @@ export type BranchWorkflowRun = {
 };
 
 export type BranchRunsResult = {
+  /** The branch the runs are for (the default branch when none was asked for). */
   branch: string;
   /** Newest first. Empty when the repository has no runs on the branch, or when they could not be read. */
   runs: BranchWorkflowRun[];
-  /** Set when the runs could not be read (no GitHub sign-in, no repository). Never thrown. */
+  /** Set when the runs could not be read (no GitHub sign-in, no repository). The service never throws for these; a missing service or an older machine still rejects. */
   unavailableReason: string | null;
 };
 

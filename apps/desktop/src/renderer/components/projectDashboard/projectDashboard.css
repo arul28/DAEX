@@ -139,11 +139,13 @@ html[data-scene="image"][data-theme="light"] .pd-head-text { text-shadow: 0 1px 
 .pd-switch-row { flex: none; display: flex; justify-content: center; padding: 22px 28px 0; }
 .pd-surface[data-style="focus"] .pd-switch-row { padding: 24px 28px 32px; }
 
-.pd-layout-focus { position: relative; flex: 1 1 auto; min-height: 0; }
-
-.pd-layout-top,
-.pd-layout-bottom { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 22px; padding: 20px 28px 24px; }
-.pd-layout-bottom { gap: 18px; padding-bottom: 20px; }
+.pd-layout { position: relative; flex: 1 1 auto; min-height: 0; }
+.pd-layout[data-layout="top"],
+.pd-layout[data-layout="bottom"] { display: flex; flex-direction: column; gap: 22px; padding: 20px 28px 24px; }
+.pd-layout[data-layout="bottom"] { gap: 18px; padding-bottom: 20px; }
+/* Focus: the stock composer fills the page, exactly as the plain new-chat page. */
+.pd-layout[data-layout="focus"] > .pd-prompt,
+.pd-layout[data-layout="focus"] .pd-prompt-box { position: relative; display: block; width: 100%; max-width: none; height: 100%; }
 .pd-widgets { position: relative; flex: 1 1 auto; min-height: 0; display: flex; transition: opacity 220ms ease; }
 .pd-surface[data-typing-quiet="true"] .pd-widgets { opacity: 0.55; }
 @media (prefers-reduced-motion: reduce) { .pd-widgets { transition: none; } }
@@ -163,8 +165,8 @@ html[data-scene="image"][data-theme="light"] .pd-head-text { text-shadow: 0 1px 
 /* ── widget grid (the Home engine's placements) ────────────────── */
 
 .pd-grid-host { position: relative; flex: 1 1 auto; min-height: 0; min-width: 0; display: flex; flex-direction: column; align-items: center; }
-.pd-surface[data-prompt="bottom"] .pd-grid-host { justify-content: flex-end; }
-.pd-surface[data-prompt="bottom"] .pd-hidden-note { top: 2px; bottom: auto; }
+.pd-layout[data-layout="bottom"] .pd-grid-host { justify-content: flex-end; }
+.pd-layout[data-layout="bottom"] .pd-hidden-note { top: 2px; bottom: auto; }
 .pd-grid { display: grid; max-width: 100%; flex: none; }
 .pd-grid-empty { flex: 1 1 auto; align-self: stretch; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; border-radius: var(--radius-lg); border: 1px dashed var(--kit-card-edge); color: var(--kit-text-2); font-size: 12.5px; }
 

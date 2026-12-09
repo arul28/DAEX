@@ -26,23 +26,29 @@ export function useProjectLogo(rootPath: string | null, binding: OpenProjectBind
       setLocalIcon(null);
       return undefined;
     }
-    const read = () => setLocalIcon(getProjectIconFromCache(rootPath)?.dataUrl ?? null);
+    let cancelled = false;
+    // A logo published while the first read is out (a person chose one) wins
+    // over that read's late answer.
+    let published = false;
+    const read = () => {
+      published = true;
+      setLocalIcon(getProjectIconFromCache(rootPath)?.dataUrl ?? null);
+    };
     const unsubscribe = subscribeProjectIcon(rootPath, read);
     const cached = getProjectIconFromCache(rootPath);
     if (cached) {
       setLocalIcon(cached.dataUrl);
       return unsubscribe;
     }
-    let cancelled = false;
     window.ade.project
       .resolveIcon(rootPath)
       .then((icon) => {
-        if (cancelled) return;
+        if (cancelled || published) return;
         setProjectIconCache(rootPath, icon);
         setLocalIcon(icon.dataUrl);
       })
       .catch(() => {
-        if (!cancelled) setLocalIcon(null);
+        if (!cancelled && !published) setLocalIcon(null);
       });
     return () => {
       cancelled = true;

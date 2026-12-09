@@ -1,4 +1,4 @@
-import { useCallback, useMemo } from "react";
+import { useMemo } from "react";
 import type { BranchRunsResult, BranchWorkflowRun, OpenProjectBinding } from "../../../../shared/types";
 import { CheckCircle, Eye, GitPullRequest, XCircle } from "@phosphor-icons/react";
 import { relativeTimeShort } from "../../home/widgets/widgetHooks";
@@ -147,6 +147,19 @@ function commitsOf(runs: readonly BranchWorkflowRun[]): CommitRuns[] {
 const BRANCH_RUNS_LIMIT = 60;
 const COMMITS_SHOWN = 20;
 
+/** The latest runs on the repository's default branch (the service resolves it on GitHub). */
+function readDefaultBranchRuns(pin: OpenProjectBinding | null): Promise<BranchRunsResult> {
+  const getRuns = window.ade?.prs?.getBranchRuns;
+  if (!getRuns) return Promise.resolve({ branch: "main", runs: [], unavailableReason: "Runs are unavailable here." });
+  return getRuns({ limit: BRANCH_RUNS_LIMIT }, pin).catch((error: unknown) => {
+    // A machine on an older DAEX has no such read yet: say what fixes it.
+    if (isOlderMachineReadError(error)) {
+      return { branch: "main", runs: [], unavailableReason: "Update DAEX on this project's machine to see its runs." };
+    }
+    throw error;
+  });
+}
+
 /** "Fix": fills the prompt box with a fix request and attaches the failing check. */
 function FixButton({ prompt, context }: { prompt: string; context: DraftContextAttachment }) {
   const { actions } = useProjectDashboardData();
@@ -222,22 +235,9 @@ type CiRow =
 
 export function CiHealthWidget({ item, expanded }: ProjectWidgetProps) {
   const { snapshot, actions, active } = useProjectDashboardData();
-  const branch = snapshot?.defaultBranch ?? "main";
-  const read = useCallback(
-    (pin: OpenProjectBinding | null): Promise<BranchRunsResult> => {
-      const getRuns = window.ade?.prs?.getBranchRuns;
-      if (!getRuns) return Promise.resolve({ branch, runs: [], unavailableReason: "Runs are unavailable here." });
-      return getRuns({ branch, limit: BRANCH_RUNS_LIMIT }, pin).catch((error: unknown) => {
-        // A machine on an older DAEX has no such read yet: say what fixes it.
-        if (isOlderMachineReadError(error)) {
-          return { branch, runs: [], unavailableReason: "Update DAEX on this project's machine to see its runs." };
-        }
-        throw error;
-      });
-    },
-    [branch],
-  );
-  const { data: result, failed, retry } = usePinnedActiveRead("ci-health", read, active, branch);
+  const { data: result, failed, retry } = usePinnedActiveRead("ci-health", readDefaultBranchRuns, active, "");
+  // The repository's default branch on GitHub, as the read reports it.
+  const branch = result?.branch ?? snapshot?.defaultBranch ?? "main";
   const runs = useMemo(() => result?.runs ?? [], [result]);
   const commits = useMemo(() => commitsOf(runs).slice(0, COMMITS_SHOWN), [runs]);
   const now = Date.now();

@@ -24,8 +24,8 @@ export function useActiveDashboardScope(): ActiveDashboardScope {
     machineId: projectBinding?.kind === "remote" ? projectBinding.targetId : THIS_MACHINE_SCOPE,
     projectKey: stateKey ?? project?.rootPath ?? "default",
     projectName: project?.displayName || "Project",
-    // GitHub reads take a bare branch name: "origin/main" and "refs/heads/main" are "main".
-    defaultBranch: (project?.baseRef || "main").replace(/^refs\/heads\//, "").replace(/^(?:refs\/remotes\/)?origin\//, "") || "main",
+    // A bare branch name; only a full ref is shortened ("origin/release" may be a real branch name).
+    defaultBranch: (project?.baseRef || "main").replace(/^refs\/(?:heads|remotes\/origin)\//, "") || "main",
     rootPath: project?.rootPath ?? null,
     hasProject: project != null,
   };

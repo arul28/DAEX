@@ -133,7 +133,10 @@ export function LanesWidget({ item, expanded }: ProjectWidgetProps) {
   );
   const filtered = useMemo(() => {
     if (filter === "active") return rows.filter((row) => !row.idle);
-    if (filter === "attention") return rows.filter((row) => row.rank === 0 || row.rank === 2 || row.lane.behind > 0 || row.lane.rebasing);
+    // From the facts, not the sort rank: a lane with failing checks stays here while a chat runs in it.
+    if (filter === "attention") {
+      return rows.filter((row) => row.chat?.state === "needs_you" || row.pr?.checksStatus === "failing" || row.lane.behind > 0 || row.lane.rebasing);
+    }
     return rows;
   }, [rows, filter]);
   const shown = filtered.slice(0, expanded ? filtered.length : LIST_RENDER_CAP);

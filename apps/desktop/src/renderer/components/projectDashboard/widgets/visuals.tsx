@@ -43,7 +43,11 @@ export function PrStateTile({ state, size = 26 }: { state: PrVisualState; size?:
   );
 }
 
-export type ChecksSummary = { passed: number; failed: number; pending: number };
+/**
+ * A pull request's checks. The counts draw the ring; `label` names it when
+ * the source has only a rollup (passing, failing, running) and no real counts.
+ */
+export type ChecksSummary = { passed: number; failed: number; pending: number; label?: string };
 
 /** Check results as a ring: green passed, red failed, amber running. Empty ring: no checks. */
 export const ChecksRing = memo(function ChecksRing({ checks, size = 16 }: { checks: ChecksSummary | null; size?: number }) {
@@ -53,7 +57,7 @@ export const ChecksRing = memo(function ChecksRing({ checks, size = 16 }: { chec
   const c = 2 * Math.PI * r;
   const label = !checks || total === 0
     ? "No checks"
-    : `${checks.passed} passed, ${checks.failed} failed, ${checks.pending} running`;
+    : checks.label ?? `${checks.passed} passed, ${checks.failed} failed, ${checks.pending} running`;
   let offset = 0;
   const segments = checks && total > 0
     ? (["failed", "pending", "passed"] as const).map((key) => {

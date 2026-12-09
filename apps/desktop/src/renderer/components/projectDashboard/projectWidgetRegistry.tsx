@@ -44,12 +44,20 @@ class ProjectWidgetErrorBoundary extends Component<{ item: ProjectWidgetProps["i
   render() {
     if (!this.state.error) return this.props.children;
     const meta = PROJECT_WIDGET_CATALOG[this.props.item.type];
+    // A widget's code that failed to load stays failed in React's lazy cache:
+    // only reloading the window fetches it again.
+    const chunkFailed = /dynamically imported module|Importing a module script failed|ChunkLoadError|Failed to fetch/i.test(this.state.error.message);
     return (
       <ProjectWidgetCard icon={meta.icon} title={meta.title}>
         <div className="pd-empty">
           <span>This widget stopped working. </span>
-          <button type="button" className="kit-btn kit-btn-ghost" data-size="xs" onClick={() => this.setState({ error: null })}>
-            Try again
+          <button
+            type="button"
+            className="kit-btn kit-btn-ghost"
+            data-size="xs"
+            onClick={() => (chunkFailed ? window.location.reload() : this.setState({ error: null }))}
+          >
+            {chunkFailed ? "Reload" : "Try again"}
           </button>
         </div>
       </ProjectWidgetCard>

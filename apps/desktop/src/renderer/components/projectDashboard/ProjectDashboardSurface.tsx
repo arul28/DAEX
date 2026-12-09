@@ -1,4 +1,5 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
+import { Component, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ErrorInfo, type ReactNode, type RefObject } from "react";
+import { captureError } from "../../../shared/sentry/capture";
 import { useNavigate } from "react-router-dom";
 import { GitBranch, SlidersHorizontal, X, XCircle } from "@phosphor-icons/react";
 import type { LaneSummary } from "../../../shared/types";
@@ -13,7 +14,6 @@ import { Dialog } from "../ui/dialog";
 import type { AgentChatPaneComposerHandle } from "../chat/AgentChatPane";
 import {
   PROJECT_WIDGET_TYPES,
-  isStockFocusConfig,
   projectDashboardScopeKey,
   readProjectDashboardConfig,
   useProjectDashboardStore,
@@ -53,6 +53,29 @@ function buildProjectStatusLine(snapshot: ProjectDashboardSnapshot | null): stri
   if (parts.length === 0) return null;
   const sentence = parts.join(", ");
   return `${sentence.charAt(0).toUpperCase()}${sentence.slice(1)}.`;
+}
+
+/**
+ * If the page's data fails (a bug in a widget's data), the page keeps
+ * working: it renders without the data scope, so the prompt box stays and
+ * widgets show their empty states. Reported once per mount.
+ */
+class DataScopeBoundary extends Component<{ children: ReactNode; fallback: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    captureError(error, {
+      tags: { surface: "project-dashboard" },
+      fingerprint: ["project-dashboard", "data-scope-crashed"],
+      extra: { componentStack: info.componentStack },
+      handled: true,
+    });
+  }
+  render() {
+    return this.state.failed ? this.props.fallback : this.props.children;
+  }
 }
 
 /** The header's one-line summary; reads the page data, so only it re-renders when the data changes. */
@@ -127,7 +150,6 @@ export function ProjectDashboardSurface({
   const quietTimerRef = useRef<number | null>(null);
 
   const widgetsOn = config.style === "widgets";
-  const stockFocus = isStockFocusConfig(config) && !editing;
   // Data stays loaded while widgets are on; live updates run only while the page is in view.
   const dataEnabled = widgetsOn || galleryOpen;
 
@@ -249,24 +271,6 @@ export function ProjectDashboardSurface({
     </button>
   );
 
-  // ── The shipped page, untouched, plus the hover "Edit page" ──
-  if (stockFocus) {
-    return (
-      <div ref={surfaceRef} className="pd-surface" data-style="focus">
-        {backdrop}
-        {editHint}
-        <div className="relative z-10 flex shrink-0 items-center justify-center pb-8 pt-6">
-          <div className="min-w-0 max-w-full" data-draft-depart="rise">
-            {startSwitch}
-          </div>
-        </div>
-        <div className="relative z-10 min-h-0 flex-1" data-start-content="">
-          {renderStartSurface({})}
-        </div>
-      </div>
-    );
-  }
-
   const draftContextNode = draftContext && owns ? (
     <div className="pd-context">
       <span className="pd-context-chip">
@@ -293,19 +297,6 @@ export function ProjectDashboardSurface({
   const switchAtPage = config.switchPlacement === "page";
   const switchAtPrompt = config.switchPlacement === "prompt";
 
-  const promptBlock = (
-    <div
-      className="pd-prompt"
-      data-project-dashboard-prompt=""
-      onBlurCapture={clearTypingQuiet}
-    >
-      {switchAtPrompt ? switchNode : null}
-      <div className="pd-prompt-box" data-start-content="">
-        {renderStartSurface({ aboveComposer: draftContextNode ?? undefined, inline: widgetsOn })}
-      </div>
-    </div>
-  );
-
   const grid = (
     <div className="pd-widgets">
       <Suspense fallback={null}>
@@ -315,94 +306,97 @@ export function ProjectDashboardSurface({
   );
 
   const showHead = config.showTitle || editing;
+  const layout: "focus" | "top" | "bottom" = widgetsOn ? config.promptPlacement : "focus";
   // Work keeps more than one new-chat page mounted; only the one in view opens the full view.
   const expandedItem = pageActive && expandedWidgetId ? config.items.find((item) => item.id === expandedWidgetId) ?? null : null;
 
-  return (
-    <ProjectDashboardDataScope args={dataArgs} actions={actions}>
-      <div
-        ref={surfaceRef}
-        className="pd-surface"
-        data-style={config.style}
-        data-prompt={widgetsOn ? config.promptPlacement : "middle"}
-        data-editing={editing ? "true" : undefined}
-        style={accentStyle}
-      >
-        {customWallpaper ?? backdrop}
+  const page = (
+    <div
+      ref={surfaceRef}
+      className="pd-surface"
+      data-style={config.style}
+      data-editing={editing ? "true" : undefined}
+      style={accentStyle}
+    >
+      {customWallpaper ?? backdrop}
 
-        {showHead ? (
-          <header className="pd-head">
-            {config.showTitle ? (
-              <div className="pd-head-id">
-                {projectLogo ? <img className="pd-logo" src={projectLogo} alt="" draggable={false} /> : null}
-                <div className="pd-head-text">
-                  <h1 className="pd-title">
-                    {config.look.accentColor && !projectLogo ? <span className="pd-title-mark" aria-hidden /> : null}
-                    {projectName}
-                  </h1>
-                  {widgetsOn ? <ProjectStatusLine /> : null}
-                </div>
+      {showHead ? (
+        <header className="pd-head">
+          {config.showTitle ? (
+            <div className="pd-head-id">
+              {projectLogo ? <img className="pd-logo" src={projectLogo} alt="" draggable={false} /> : null}
+              <div className="pd-head-text">
+                <h1 className="pd-title">
+                  {config.look.accentColor && !projectLogo ? <span className="pd-title-mark" aria-hidden /> : null}
+                  {projectName}
+                </h1>
+                {widgetsOn ? <ProjectStatusLine /> : null}
               </div>
-            ) : (
-              <span />
-            )}
-            {editing ? (
-              <Suspense fallback={null}>
-                <ProjectEditBar
-                  settingsOpen={settingsOpen}
-                  onSettingsOpenChange={setSettingsOpen}
-                  onOpenGallery={() => {
-                    setSettingsOpen(false);
-                    setGalleryOpen(true);
-                  }}
-                />
-              </Suspense>
-            ) : null}
-          </header>
-        ) : null}
-        {editing ? null : editHint}
-
-        <div className="pd-body">
-          {switchAtPage || (!widgetsOn && switchAtPrompt) ? <div className="pd-switch-row">{switchNode}</div> : null}
-          {!widgetsOn ? (
-            <div className="pd-layout-focus" data-start-content="">
-              {renderStartSurface({ aboveComposer: draftContextNode ?? undefined })}
-            </div>
-          ) : config.promptPlacement === "top" ? (
-            <div className="pd-layout-top">
-              {promptBlock}
-              {grid}
             </div>
           ) : (
-            <div className="pd-layout-bottom">
-              {grid}
-              {promptBlock}
-            </div>
+            <span />
           )}
-        </div>
-
-        {galleryOpen ? (
-          <Suspense fallback={null}>
-            <ProjectWidgetGallery open={galleryOpen} onOpenChange={setGalleryOpen} />
-          </Suspense>
-        ) : null}
-
-        {expandedItem ? (
-          <Dialog
-            open
-            onOpenChange={(open) => {
-              if (!open) setExpandedWidgetId(null);
-            }}
-            title={PROJECT_WIDGET_CATALOG[expandedItem.type].title}
-            width={760}
-          >
+          {editing ? (
             <Suspense fallback={null}>
-              <ProjectWidgetRenderer item={expandedItem} expanded />
+              <ProjectEditBar
+                settingsOpen={settingsOpen}
+                onSettingsOpenChange={setSettingsOpen}
+                onOpenGallery={() => {
+                  setSettingsOpen(false);
+                  setGalleryOpen(true);
+                }}
+              />
             </Suspense>
-          </Dialog>
-        ) : null}
+          ) : null}
+        </header>
+      ) : null}
+      {editing ? null : editHint}
 
+      {/* One tree for every layout: the prompt box keeps its place (the
+          middle child of .pd-layout), so changing the layout or opening
+          edit mode never remounts the composer or loses its draft setup. */}
+      <div className="pd-body">
+        {switchAtPage || (!widgetsOn && switchAtPrompt) ? <div className="pd-switch-row">{switchNode}</div> : null}
+        <div className="pd-layout" data-layout={layout}>
+          {layout === "bottom" ? grid : null}
+          <div className="pd-prompt" data-project-dashboard-prompt="" onBlurCapture={clearTypingQuiet}>
+            {widgetsOn && switchAtPrompt ? switchNode : null}
+            <div className="pd-prompt-box" data-start-content="">
+              {renderStartSurface({ aboveComposer: draftContextNode ?? undefined, inline: widgetsOn })}
+            </div>
+          </div>
+          {layout === "top" ? grid : null}
+        </div>
       </div>
-    </ProjectDashboardDataScope>
+
+      {galleryOpen ? (
+        <Suspense fallback={null}>
+          <ProjectWidgetGallery open={galleryOpen} onOpenChange={setGalleryOpen} />
+        </Suspense>
+      ) : null}
+
+      {expandedItem ? (
+        <Dialog
+          open
+          onOpenChange={(open) => {
+            if (!open) setExpandedWidgetId(null);
+          }}
+          title={PROJECT_WIDGET_CATALOG[expandedItem.type].title}
+          width={760}
+        >
+          <Suspense fallback={null}>
+            <ProjectWidgetRenderer item={expandedItem} expanded />
+          </Suspense>
+        </Dialog>
+      ) : null}
+    </div>
+  );
+
+  return (
+    <DataScopeBoundary fallback={page}>
+      <ProjectDashboardDataScope args={dataArgs} actions={actions}>
+        {page}
+      </ProjectDashboardDataScope>
+    </DataScopeBoundary>
   );
 }

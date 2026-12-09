@@ -47,7 +47,9 @@ All real data for the open project; no demo data.
   Each reads only while the page is in view, at most every 30 s (and on window
   focus), drops late answers after a project or account switch, and reports
   only its first unexpected failure (an away machine or an older DAEX is
-  expected and shows a short line instead).
+  expected and shows a short line instead). The card, its full view and its
+  Add widget preview share one answer and one request in flight; a preview of
+  a widget that is not on the page reads once.
 - Scouts come from the scouts store; machine load from `useMachineStatsMap`.
 
 Performance rules: Focus loads nothing; the data lives in its own scope
@@ -61,8 +63,11 @@ jump while a chat prints.
 
 The latest workflow runs on a branch of the project's repository
 (`GET /repos/:owner/:repo/actions/runs?branch=…`, up to 100), for the CI card.
-Main keeps each answer a minute and clears it with the GitHub snapshot cache
-(a sign-in change, a refresh). It never throws: no repository or a failed read
+With no branch it reads the repository's default branch on GitHub (kept ten
+minutes), since a remote project's copy does not know it.
+Main keeps each answer (also a failed one) a minute and clears it with the
+GitHub snapshot cache (a sign-in change, a refresh); a read that started before
+that clear does not refill it. It never throws: no repository or a failed read
 comes back as `unavailableReason`. Wired like the other PR reads: IPC, preload
 (`callPrReadRuntimeActionOr`, so a remote project asks its own machine), the
 runtime action allowlist (a read), the remote command for paired clients
