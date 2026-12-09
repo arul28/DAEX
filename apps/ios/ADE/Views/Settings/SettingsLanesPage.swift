@@ -323,12 +323,12 @@ struct SettingsLanesPage: View {
             )
           }
         } else {
+          // The picker and the templates it picks from, in one panel: two
+          // left a gap between a choice and the list it reads from.
           ADESettingsRows {
             defaultTemplateRow(templates)
-          }
-          ADESettingsRows {
             ForEach(templates) { template in
-              ADESettingsRow(title: template.name, hint: template.description) {
+              ADESettingsRow(title: template.name, hint: template.description, symbol: "doc.on.doc", tint: .blue) {
                 if template.id == defaultTemplateId {
                   ADEKitTag(text: "Default")
                 }

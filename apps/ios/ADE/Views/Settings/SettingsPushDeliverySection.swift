@@ -88,6 +88,18 @@ struct SettingsPushDeliverySection: View {
             )
         }
 
+        // Delivery paused for the whole account turns every switch below into
+        // a promise ADE is not keeping. It said so in 12pt hint text under one
+        // row; said here it reads before the switches do.
+        if pushService.accountDeliveryPaused {
+            ADESettingsCallout(
+                symbol: "pause.circle",
+                tone: .warn,
+                title: "Notifications are paused for your account",
+                detail: "Nothing is delivered to any of your devices until you resume them in \(Brand.name) on a computer."
+            )
+        }
+
         ADESettingsSection("Push delivery", hint: "Alerts and Live Activities from your computers.", symbol: "bell.badge", tint: .red) {
             ADESettingsRows {
                 toggleRow(
@@ -99,6 +111,8 @@ struct SettingsPushDeliverySection: View {
                 toggleRow("Hide details", hint: "Private Lock Screen previews", isOn: hideDetailsBinding)
             }
         }
+
+        mutedChatsSection
 
         ADESettingsSection("Quiet hours", symbol: "moon", tint: .violet) {
             ADESettingsRows {
@@ -122,11 +136,95 @@ struct SettingsPushDeliverySection: View {
         }
     }
 
-    private var notificationDeliveryHint: String {
-        if pushService.accountDeliveryPaused {
-            return "Delivery is paused in your \(Brand.name) account settings"
+    // MARK: - Muted chats
+
+    /// A muted chat, and its name where this phone already knows it.
+    /// `PushNotificationService` reads the list on `.task`; naming the chats
+    /// costs nothing more, because the sessions are already loaded.
+    private struct MutedChat: Identifiable {
+        let id: String
+        let title: String?
+    }
+
+    private var mutedChats: [MutedChat] {
+        let sync = SyncService.shared
+        var titles: [String: String] = [:]
+        for session in sync?.activeSessions ?? [] {
+            if let title = session.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+                titles[session.sessionId] = title
+            }
         }
-        return snapshot.accountDeliveryAvailable
+        for chat in sync?.personalChatSessions ?? [] {
+            if let title = chat.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+                titles[chat.sessionId] = title
+            }
+        }
+        // `mutedSessionIdsSnapshot`, not the account set on its own: it is the
+        // set `isSessionMuted` answers from, so it is owner-checked and takes
+        // in the per-device mutes older builds wrote.
+        return pushService.mutedSessionIdsSnapshot
+            .map { MutedChat(id: $0, title: titles[$0]) }
+            // Named chats first, then by name, so the list is stable between
+            // passes (a Set has no order of its own).
+            .sorted { lhs, rhs in
+                switch (lhs.title, rhs.title) {
+                case (let left?, let right?): return left.localizedCaseInsensitiveCompare(right) == .orderedAscending
+                case (.some, .none): return true
+                case (.none, .some): return false
+                case (.none, .none): return lhs.id < rhs.id
+                }
+            }
+    }
+
+    /// Muting a chat is a per-chat setting with nowhere on the phone to undo
+    /// it: the chat has to be found again first. Listed here, every mute is
+    /// visible and reversible from the page that owns notifications.
+    @ViewBuilder
+    private var mutedChatsSection: some View {
+        let chats = mutedChats
+        if !chats.isEmpty {
+            ADESettingsSection(
+                "Muted chats",
+                hint: chats.count == 1
+                    ? "One chat sends you nothing. It stays muted on every device."
+                    : "\(chats.count) chats send you nothing. They stay muted on every device.",
+                symbol: "bell.slash",
+                tint: .amber
+            ) {
+                ADESettingsRows {
+                    ForEach(chats) { chat in
+                        ADESettingsRow(
+                            title: chat.title ?? "Muted chat",
+                            hint: chat.title == nil
+                                ? "This \(UIDevice.current.model) hasn't loaded its name · \(Self.shortId(chat.id))"
+                                : nil,
+                            symbol: "bubble.left",
+                            tint: .slate
+                        ) {
+                            Button("Unmute") { pushService.setMuted(false, sessionId: chat.id) }
+                                .buttonStyle(ADEKitButtonStyle())
+                        }
+                    }
+                    if chats.count > 1 {
+                        ADESettingsActionRow(title: "Unmute all") {
+                            for chat in chats { pushService.setMuted(false, sessionId: chat.id) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A chat this phone has no name for, by the head and tail of its id.
+    private static func shortId(_ raw: String) -> String {
+        guard raw.count > 12 else { return raw }
+        return "\(raw.prefix(6))…\(raw.suffix(4))"
+    }
+
+    private var notificationDeliveryHint: String {
+        // Paused delivery is the callout above the switches, not 12pt under
+        // one of them: it decides whether any of them do anything.
+        snapshot.accountDeliveryAvailable
             ? "Account notification settings also apply"
             : "Approvals, replies and failures"
     }

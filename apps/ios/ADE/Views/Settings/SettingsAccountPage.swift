@@ -68,10 +68,12 @@ struct SettingsAccountPage: View {
         heroSection(identity)
         githubAccountSection
         computersSection
-        SettingsPasswordsSection()
+        // Passwords & Secrets has its own top-level page under Agents, where
+        // the desktop keeps it. A second way in from here offered the same
+        // page twice in one Settings.
         detailsSection(identity)
         inviteSection
-        deleteAccountSection
+        leavingSection
       } else {
         signedOutPanel
       }
@@ -159,18 +161,19 @@ struct SettingsAccountPage: View {
           }
         }
         ForEach(machines) { machine in
-          NavigationLink {
+          // `SettingsMachineListRow`, not a row inside one `NavigationLink`:
+          // SwiftUI gives a button nested in another button's label no taps
+          // of its own, so Connect and Retry needed a long press here while
+          // one tap worked on Machines.
+          SettingsMachineListRow(
+            machine: machine,
+            busy: machineController.busyMachineIds.contains(machine.id),
+            error: machineController.errors[machine.id],
+            onConnect: { machineController.connect(machine) },
+            onRetry: { machineController.retry(machine) }
+          ) {
             SettingsMachinePage(syncService: syncService, controller: machineController, machineId: machine.id)
-          } label: {
-            SettingsMachineRow(
-              machine: machine,
-              busy: machineController.busyMachineIds.contains(machine.id),
-              error: machineController.errors[machine.id],
-              onConnect: { machineController.connect(machine) },
-              onRetry: { machineController.retry(machine) }
-            )
           }
-          .buttonStyle(ADEKitRowButtonStyle())
         }
         // ADE Cloud is one machine: one row here, never a row per lane computer.
         SettingsCloudMachineRow(inSection: false)
@@ -188,7 +191,8 @@ struct SettingsAccountPage: View {
   // MARK: Account
 
   private func detailsSection(_ identity: AccountIdentity) -> some View {
-    ADESettingsSection("Account", symbol: SettingsRoute.account.symbol, tint: .violet) {
+    // The route's own glyph and tone, so the section reads as the page it is on.
+    ADESettingsSection("Account", symbol: SettingsRoute.account.symbol, tint: SettingsRoute.account.tint) {
       ADESettingsRows {
         ADESettingsRow(
           title: "Email",
@@ -227,22 +231,39 @@ struct SettingsAccountPage: View {
           }
         }
         if githubNotConnected && !repoBridgeDismissed && github.state == .unsupported {
-          // The phone cannot connect GitHub; Integrations says where to.
-          ADESettingsNotice(
+          // The phone cannot connect GitHub; Integrations says where to. One
+          // more row of this panel, not a notice card drawn inside it.
+          SettingsInlineNotice(
             message: "GitHub is not connected on \(syncService.machineDisplayName). Lanes, pull requests and checks need it.",
             tone: .neutral,
             actionTitle: "Open Integrations",
             action: { showIntegrations = true },
             dismiss: { repoBridgeDismissed = true }
           )
-          .padding(ADEKit.inset)
         }
+      }
+    }
+  }
+
+  // MARK: Leaving
+
+  /// The two ways out, together and last: one takes this phone off the
+  /// account, the other ends the account. Kept out of the facts panel above
+  /// so a red row never sits between two things to read.
+  private var leavingSection: some View {
+    ADESettingsSection(
+      "Leaving",
+      hint: "Signing out frees this \(UIDevice.current.model) alone. Deleting the account cannot be undone.",
+      symbol: "rectangle.portrait.and.arrow.right",
+      tint: .red
+    ) {
+      ADESettingsRows {
         Button {
           confirmSignOut = true
         } label: {
           ADESettingsRow(
             title: "Sign out of this \(UIDevice.current.model)",
-            hint: "Signing out only affects this \(UIDevice.current.model). Your computers and other devices stay signed in.",
+            hint: "Your computers and other devices stay signed in.",
             symbol: "rectangle.portrait.and.arrow.right",
             titleColor: ADEColor.danger,
             tint: .red
@@ -252,30 +273,22 @@ struct SettingsAccountPage: View {
         }
         .buttonStyle(ADEKitRowButtonStyle())
         .disabled(signingOut)
-      }
-    }
-  }
-
-  // MARK: Delete account
-
-  /// Last on the page, apart from Sign out: deleting the account is for good.
-  private var deleteAccountSection: some View {
-    ADESettingsRows {
-      Button {
-        showDeleteAccount = true
-      } label: {
-        ADESettingsRow(
-          title: "Delete account",
-          hint: "Deletes your \(Brand.name) account, its \(Brand.cloudName) computers, saved chats, passwords and project list. Projects on your computers stay.",
-          symbol: "trash",
-          titleColor: ADEColor.danger,
-          tint: .red
-        ) {
-          EmptyView()
+        Button {
+          showDeleteAccount = true
+        } label: {
+          ADESettingsRow(
+            title: "Delete account",
+            hint: "Deletes your \(Brand.name) account, its \(Brand.cloudName) computers, saved chats, passwords and project list. Projects on your computers stay.",
+            symbol: "trash",
+            titleColor: ADEColor.danger,
+            tint: .red
+          ) {
+            EmptyView()
+          }
         }
+        .buttonStyle(ADEKitRowButtonStyle())
+        .accessibilityIdentifier("settings-account-delete")
       }
-      .buttonStyle(ADEKitRowButtonStyle())
-      .accessibilityIdentifier("settings-account-delete")
     }
   }
 
@@ -299,18 +312,16 @@ struct SettingsAccountPage: View {
         ADESettingsRows {
           githubAccountRow
           if let githubRevokeURL, github.state == .notConnected {
-            ADESettingsNotice(
+            SettingsInlineNotice(
               message: "GitHub is disconnected from \(Brand.name). To also remove \(Brand.name)'s access on GitHub, revoke it there.",
               tone: .neutral,
               actionTitle: "Revoke on GitHub",
               action: { openURL(githubRevokeURL) },
               dismiss: { self.githubRevokeURL = nil }
             )
-            .padding(ADEKit.inset)
           }
           if let problem = github.problem {
-            ADESettingsNotice(message: problem, tone: .crit)
-              .padding(ADEKit.inset)
+            SettingsInlineNotice(message: problem, tone: .crit)
           }
         }
       }

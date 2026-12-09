@@ -224,8 +224,8 @@ struct SettingsChatPage: View {
             hint: "Picks an emoji for a new lane from its name.",
             key: .smartLaneEmojiEnabled
           )
-        }
-        ADESettingsRows {
+          // Who pays for Jev, as the last row of what Jev does. It had a
+          // panel of its own, which read as a third unrelated block.
           if zen == "signed_in" {
             toggleRow(
               "Use my OpenCode Zen credit",

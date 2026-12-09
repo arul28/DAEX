@@ -30,9 +30,13 @@ struct SettingsGeneralPage: View {
   @ObservedObject private var account = AccountService.shared
   @ObservedObject private var machineUpdates = MachineUpdateStore.shared
   @EnvironmentObject private var appUpdateAdvisor: AppUpdateAdvisor
+  @Environment(\.openURL) private var openURL
   @State private var aiStatus: SettingsAiStatus?
   @State private var aiLoading = false
   @State private var weekTotals: [Int]?
+  /// The page an attention row opened. Set only for the rows that lead to a
+  /// page; an app update opens the store instead.
+  @State private var attentionTarget: SettingsAttentionTarget?
 
   private var connected: Bool { syncService.connectionState == .connected }
   private var primary: SettingsMachine? { machines.first(where: \.isPrimary) }
@@ -40,7 +44,7 @@ struct SettingsGeneralPage: View {
   var body: some View {
     ADESettingsPage(route: .general) {
       if !attentionItems.isEmpty {
-        SettingsAttentionStrip(items: attentionItems)
+        SettingsAttentionStrip(items: attentionItems, onOpen: open)
       }
       ViewThatFits(in: .horizontal) {
         HStack(alignment: .top, spacing: 18) {
@@ -60,15 +64,31 @@ struct SettingsGeneralPage: View {
     }
     .task { await machineUpdates.refreshLatestBuilds() }
     .machineUpdateConfirmation(origin: SettingsAdeHeroCard.updateOrigin)
+    .navigationDestination(item: $attentionTarget) { target in
+      switch target {
+      case .providers: providersPage()
+      case .machines: machinesPage()
+      // Never set: an app update opens the store, it pushes nothing.
+      case .appUpdate: EmptyView()
+      }
+    }
     .task(id: "\(syncService.connectionState.rawValue):\(primary?.id ?? "-")") {
       await load()
+    }
+  }
+
+  /// What an attention row leads to: the page that fixes it, or the store.
+  private func open(_ target: SettingsAttentionTarget) {
+    switch target {
+    case .appUpdate(let url): openURL(url)
+    case .providers, .machines: attentionTarget = target
     }
   }
 
   // MARK: You
 
   private var youSection: some View {
-    ADESettingsSection("You") {
+    ADESettingsSection("You", symbol: "person.crop.circle", tint: .accent) {
       ADESettingsRows {
         accountRow
         ADESettingsPageLink(title: SettingsRoute.providers.title, destination: providersPage) { _, pushes in
@@ -159,7 +179,7 @@ struct SettingsGeneralPage: View {
 
   private var machineSection: some View {
     let several = connectedMachines.count > 1
-    return ADESettingsSection("Machines") {
+    return ADESettingsSection("Machines", symbol: "desktopcomputer", tint: .pink) {
       ADESettingsRows {
         ADESettingsPageLink(title: SettingsRoute.machines.title, destination: machinesPage) { _, pushes in
           SettingsGeneralLeadRow(
@@ -208,28 +228,64 @@ struct SettingsGeneralPage: View {
 
   // MARK: Needs attention
 
+  /// Every machine but the focused one that the phone is live on right now.
+  /// The phone keeps several, so "not connected" to one is not "cut off".
+  private var liveOtherMachines: [SettingsMachine] {
+    machines.filter { $0.isLive && !$0.isPrimary }
+  }
+
   private var attentionItems: [SettingsAttentionItem] {
     var items: [SettingsAttentionItem] = []
     if let version = appUpdateAdvisor.availableVersion {
-      items.append(.init(text: "\(Brand.name) \(version) is out for this \(UIDevice.current.model)", tone: .warn))
+      items.append(.init(
+        text: "\(Brand.name) \(version) is out for this \(UIDevice.current.model)",
+        tone: .warn,
+        target: appUpdateAdvisor.storeURL.map(SettingsAttentionTarget.appUpdate)
+      ))
     }
     if !connected, let primary {
-      items.append(.init(text: "Not connected to \(primary.name)", tone: .crit))
+      // The phone can be off this computer and still working, on another of
+      // the account's. Saying only "Not connected" there reads as cut off.
+      let live = liveOtherMachines
+      let others: String? = {
+        guard !live.isEmpty else { return nil }
+        if live.count == 1 { return "\(live[0].title) is still live" }
+        return "\(live.count) other computers are still live"
+      }()
+      items.append(.init(
+        text: others.map { "Not connected to \(primary.name) · \($0)" } ?? "Not connected to \(primary.name)",
+        tone: others == nil ? .crit : .warn,
+        target: .machines
+      ))
     }
     if connected, syncService.hostCompatibilityMode == .limited, let name = primary?.name {
-      items.append(.init(text: "\(name) runs an older \(Brand.name)", tone: .warn))
+      items.append(.init(text: "\(name) runs an older \(Brand.name)", tone: .warn, target: .machines))
     }
     if let counts = providerCounts, counts.detected > counts.signedIn {
       let count = counts.detected - counts.signedIn
-      items.append(.init(text: "\(count) \(count == 1 ? "provider needs" : "providers need") sign-in", tone: .warn))
+      items.append(.init(
+        text: "\(count) \(count == 1 ? "provider needs" : "providers need") sign-in",
+        tone: .warn,
+        target: .providers
+      ))
     }
     for machine in machines where !machineUpdates.isBusy(machine) {
       guard let target = machineUpdates.target(for: machine) else { continue }
-      items.append(.init(id: "machine-update:\(machine.id)", text: "\(machine.title) can update to \(target.targetVersion)", tone: .warn))
+      items.append(.init(
+        id: "machine-update:\(machine.id)",
+        text: "\(machine.title) can update to \(target.targetVersion)",
+        tone: .warn,
+        target: .machines
+      ))
     }
     for machine in machines where !machine.isPrimary && machine.isConnectedSet && machine.subtitleIsProblem {
       // Two machines can share a name, so the machine's id keeps each row its own.
-      items.append(.init(id: "machine:\(machine.id)", text: "\(machine.name): \(machine.subtitle)", tone: .warn))
+      items.append(.init(
+        id: "machine:\(machine.id)",
+        text: "\(machine.title): \(machine.subtitle)",
+        tone: .warn,
+        target: .machines
+      ))
     }
     return items
   }
@@ -386,23 +442,45 @@ struct SettingsSparkline: View {
 
 // MARK: - Needs attention
 
+/// Where an attention row leads: the page that fixes what it says, or this
+/// phone's own listing in the App Store.
+enum SettingsAttentionTarget: Hashable, Identifiable {
+  case providers
+  case machines
+  case appUpdate(URL)
+
+  var id: String {
+    switch self {
+    case .providers: return "providers"
+    case .machines: return "machines"
+    case .appUpdate(let url): return "app-update:\(url.absoluteString)"
+    }
+  }
+}
+
 struct SettingsAttentionItem: Identifiable, Equatable {
   let id: String
   let text: String
   let tone: ADEKitTone
+  /// What tapping the row opens. Nil leaves the row a statement.
+  let target: SettingsAttentionTarget?
 
   /// `id` defaults to the text, which is unique for every reason but a machine's.
-  init(id: String? = nil, text: String, tone: ADEKitTone) {
+  init(id: String? = nil, text: String, tone: ADEKitTone, target: SettingsAttentionTarget? = nil) {
     self.id = id ?? text
     self.text = text
     self.tone = tone
+    self.target = target
   }
 }
 
 /// The desktop's "N things need attention" strip: one line with the reasons,
-/// opening to the full list.
+/// opening to the full list. Each reason that has somewhere to go is a row
+/// that goes there, so the strip is the fix and not only the news.
 struct SettingsAttentionStrip: View {
   let items: [SettingsAttentionItem]
+  /// Opens what a row is about. Nil leaves every row a statement.
+  var onOpen: ((SettingsAttentionTarget) -> Void)?
   @State private var expanded = false
 
   private var tone: ADEKitTone { items.contains { $0.tone == .crit } ? .crit : .warn }
@@ -438,24 +516,48 @@ struct SettingsAttentionStrip: View {
       .buttonStyle(.plain)
       .accessibilityHint(expanded ? "Hides the list." : "Shows the list.")
       if expanded {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 2) {
           ForEach(items) { item in
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-              ADEKitDot(tone: item.tone, size: 6)
-              Text(item.text)
-                .font(.system(size: 13))
-                .foregroundStyle(ADEColor.textSecondary)
-                .fixedSize(horizontal: false, vertical: true)
+            if let target = item.target, let onOpen {
+              Button { onOpen(target) } label: { reason(item, opens: true) }
+                .buttonStyle(.plain)
+                .accessibilityHint("Opens what fixes this.")
+            } else {
+              reason(item, opens: false)
             }
           }
         }
-        .padding(.horizontal, ADEKit.inset)
-        .padding(.bottom, 12)
+        .padding(.horizontal, ADEKit.inset - 6)
+        .padding(.bottom, 10)
       }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
     .background(tone.color.opacity(0.07), in: RoundedRectangle(cornerRadius: ADEKit.radius, style: .continuous))
     .overlay(RoundedRectangle(cornerRadius: ADEKit.radius, style: .continuous).strokeBorder(tone.color.opacity(0.35), lineWidth: 0.75))
+  }
+
+  /// One reason. A reason that opens something carries the chevron that says
+  /// so and a full-width tap target.
+  private func reason(_ item: SettingsAttentionItem, opens: Bool) -> some View {
+    HStack(spacing: 8) {
+      // The dot sits on the first line's baseline; the chevron centres on the
+      // whole row, as iOS centres a row's accessory over wrapped text.
+      HStack(alignment: .firstTextBaseline, spacing: 8) {
+        ADEKitDot(tone: item.tone, size: 6)
+        Text(item.text)
+          .font(.system(size: 13))
+          .foregroundStyle(ADEColor.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      Spacer(minLength: 6)
+      if opens {
+        ADESettingsChevron()
+      }
+    }
+    .padding(.horizontal, 6)
+    .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
+    .contentShape(Rectangle())
+    .accessibilityElement(children: .combine)
   }
 }
 
@@ -500,9 +602,10 @@ struct SettingsAdeHeroCard: View {
         }
         Rectangle().fill(ADEKit.rule).frame(height: 0.75)
       }
-      if compatibility == .limited, let name = machines.first(where: \.isPrimary)?.name {
-        ADESettingsNotice(message: "\(name) runs an older \(Brand.name), so some things here stay read-only. Update \(Brand.name) on it to use everything.")
-          .padding(ADEKit.inset)
+      if compatibility == .limited, let name = machines.first(where: \.isPrimary)?.title {
+        // A row of this card, not a notice card inside it: a second rounded
+        // plane inside the first reads as a box that slipped in.
+        SettingsInlineNotice(message: "\(name) runs an older \(Brand.name), so some things here stay read-only. Update \(Brand.name) on it to use everything.")
         Rectangle().fill(ADEKit.rule).frame(height: 0.75)
       }
       Button { whatsNewPresented = true } label: {
@@ -527,10 +630,19 @@ struct SettingsAdeHeroCard: View {
           Image(systemName: SettingsRoute.advanced.symbol)
             .font(.system(size: 14))
             .foregroundStyle(ADEColor.textSecondary)
-          (Text("Advanced").foregroundStyle(ADEColor.textPrimary)
-            + Text("  connection, delivery, this build").foregroundStyle(ADEColor.textMuted))
+          // Two Texts, not one joined with `+`: that operator is deprecated
+          // on iOS 26, and the title then keeps its width while only the
+          // quiet half shortens on a narrow phone.
+          Text("Advanced")
             .font(.system(size: 14))
+            .foregroundStyle(ADEColor.textPrimary)
             .lineLimit(1)
+            .fixedSize()
+          Text("connection, delivery, this build")
+            .font(.system(size: 14))
+            .foregroundStyle(ADEColor.textMuted)
+            .lineLimit(1)
+            .truncationMode(.tail)
           Spacer(minLength: 8)
           ADESettingsChevron()
         }
@@ -594,12 +706,16 @@ struct SettingsAdeHeroCard: View {
   private func machineRow(_ machine: SettingsMachine) -> some View {
     HStack(spacing: 10) {
       ADESettingsIconTile(symbol: machine.symbol, tint: machine.isLive ? .accent : .slate, size: 28)
-      Text(machine.name)
+      // `title`, as every machine row shows it (`SettingsMachines.swift`), so
+      // two installs on one computer line up under the computer's own name.
+      Text(machine.title)
         .font(.system(size: 14.5, weight: .medium))
         .foregroundStyle(ADEColor.textPrimary)
         .lineLimit(1)
-      // Stable is the default and needs no tag; Beta does.
-      if machine.runsBeta {
+        .truncationMode(.tail)
+      // Stable is the default and needs no tag; Beta does, unless the
+      // install line beside the name already says it.
+      if machine.showsBetaTag {
         ADEKitTag(text: "Beta", tone: .warn)
       }
       Spacer(minLength: 8)
@@ -607,13 +723,16 @@ struct SettingsAdeHeroCard: View {
         .font(.adeMono(12))
         .foregroundStyle(ADEColor.textSecondary)
         .lineLimit(1)
+        .fixedSize()
       if machineUpdates.isBusy(machine) || machineUpdates.target(for: machine) != nil {
         SettingsMachineUpdateControl(machine: machine, origin: Self.updateOrigin)
+          .fixedSize()
       } else if let status = status(machine) {
         ADESettingsStatus(text: status.text, tone: status.tone)
       }
     }
     .padding(.horizontal, ADEKit.inset)
+    .padding(.vertical, 6)
     .frame(minHeight: 46)
     .accessibilityElement(children: .contain)
   }

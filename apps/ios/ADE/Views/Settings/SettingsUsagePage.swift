@@ -220,6 +220,7 @@ struct SettingsUsagePage: View {
         costBand
         chartBand
         limitsBand
+        spendCapsBand
         metricStrip
         breakdownBand
         if let error = store.statsErrorMessage ?? store.errorMessage {
@@ -429,6 +430,44 @@ struct SettingsUsagePage: View {
       ordered.append(window.provider)
     }
     return ordered
+  }
+
+  // MARK: Spend caps
+
+  /// The other half of what the desktop says this page is: "what you use and
+  /// spend, and the most agents may spend". The cap itself follows the
+  /// account, so it is reachable from here whether or not a project is open —
+  /// the sidebar's Project group is not, and used to be the only way in.
+  private var spendCapsBand: some View {
+    // One row, flush, so the card's own surface is the row's: an
+    // `ADESettingsRows` panel in here would draw a second card inside this one.
+    ADEKitCard(title: "Spend caps", symbol: SettingsRoute.agents.symbol, flush: true) {
+      NavigationLink {
+        SettingsAgentsPage(syncService: syncService)
+      } label: {
+        HStack(spacing: 12) {
+          ADESettingsIconTile(symbol: "dollarsign.circle", tint: .green, size: 28)
+          VStack(alignment: .leading, spacing: 2) {
+            Text("Spend caps")
+              .font(.system(size: 15))
+              .foregroundStyle(ADEColor.textPrimary)
+            Text("Warn or stop agents at a daily, weekly, or window limit.")
+              .font(.system(size: 12.5))
+              .foregroundStyle(ADEColor.textSecondary)
+              .fixedSize(horizontal: false, vertical: true)
+          }
+          .layoutPriority(1)
+          Spacer(minLength: 8)
+          ADESettingsChevron()
+        }
+        .padding(.horizontal, ADEKit.inset)
+        .padding(.bottom, 12)
+        .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(ADEKitRowButtonStyle())
+      .accessibilityElement(children: .combine)
+    }
   }
 
   // MARK: Metric strip

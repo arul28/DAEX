@@ -387,9 +387,20 @@ struct SettingsSpendCapEditor: View {
     Group {
       switch phase {
       case .loading:
-        ADESettingsNotice(message: "Loading the spend cap…", tone: .neutral)
+        // A spinner, not an info notice: nothing is wrong, it is reading.
+        ADESettingsSection(
+          "Spend cap",
+          symbol: SettingsRoute.agents.symbol,
+          tint: SettingsRoute.agents.tint
+        ) {
+          ADESettingsRows {
+            ADESettingsLoadingRow(title: "Reading your spend cap…")
+          }
+        }
       case .failed(let message):
-        ADESettingsNotice(message: message, actionTitle: "Try again") { Task { await load() } }
+        // Labelled: an unlabelled trailing closure matches `dismiss` backwards
+        // here, which Swift warns about and is not what this means.
+        ADESettingsNotice(message: message, actionTitle: "Try again", action: { Task { await load() } })
       case .ready:
         content
       }
@@ -402,7 +413,9 @@ struct SettingsSpendCapEditor: View {
   private var content: some View {
     ADESettingsSection(
       "Spend cap",
-      hint: "Warn or block agents once this project spends what you set: dollars for pay-per-use turns, or a percent of a plan's window."
+      hint: "Warn or block agents once this project spends what you set: dollars for pay-per-use turns, or a percent of a plan's window.",
+      symbol: SettingsRoute.agents.symbol,
+      tint: SettingsRoute.agents.tint
     ) {
       VStack(alignment: .leading, spacing: 12) {
         if let note { ADESettingsNotice(message: note, tone: .neutral) }
@@ -505,28 +518,34 @@ struct SettingsSpendCapEditor: View {
           }
           .labelsHidden()
         }
+        // The cap's own footer, as the panel's last row: spent so far, what
+        // this shape does not count, and the one way to drop it. It used to
+        // float under the card, which read as a stray button on the page.
+        VStack(alignment: .leading, spacing: 6) {
+          if let spent = spentLine(value) {
+            Text(spent).font(.system(size: 12.5, weight: .medium)).foregroundStyle(ADEColor.textSecondary)
+          }
+          if value.kind == .usdPerRun {
+            Text("Per-run caps aren't counted yet, so this cap never stops a run.").font(.system(size: 12)).foregroundStyle(ADEColor.textMuted)
+          }
+          if value.counts == .allProjects && value.kind.isDollars {
+            Text("Counts projects on GitHub only.").font(.system(size: 12)).foregroundStyle(ADEColor.textMuted)
+          }
+          if let notCounted = SpendCapProviders.notCounted(value.kind) {
+            Text(notCounted).font(.system(size: 12)).foregroundStyle(ADEColor.textMuted).fixedSize(horizontal: false, vertical: true)
+          }
+          Button(role: .destructive) {
+            rules.removeAll { $0.rowKey == value.rowKey }
+          } label: {
+            Text("Remove")
+          }
+          .buttonStyle(ADEKitButtonStyle(tone: .crit))
+          .padding(.top, 2)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, ADEKit.inset)
+        .padding(.vertical, 11)
       }
-      VStack(alignment: .leading, spacing: 4) {
-        if let spent = spentLine(value) {
-          Text(spent).font(.system(size: 12.5, weight: .medium)).foregroundStyle(ADEColor.textSecondary)
-        }
-        if value.kind == .usdPerRun {
-          Text("Per-run caps aren't counted yet, so this cap never stops a run.").font(.system(size: 12)).foregroundStyle(ADEColor.textMuted)
-        }
-        if value.counts == .allProjects && value.kind.isDollars {
-          Text("Counts projects on GitHub only.").font(.system(size: 12)).foregroundStyle(ADEColor.textMuted)
-        }
-        if let notCounted = SpendCapProviders.notCounted(value.kind) {
-          Text(notCounted).font(.system(size: 12)).foregroundStyle(ADEColor.textMuted).fixedSize(horizontal: false, vertical: true)
-        }
-        Button(role: .destructive) {
-          rules.removeAll { $0.rowKey == value.rowKey }
-        } label: {
-          Text("Remove")
-        }
-        .buttonStyle(ADEKitButtonStyle(tone: .crit))
-      }
-      .padding(.top, 8)
     }
   }
 

@@ -16,6 +16,11 @@ struct ConnectionSettingsView: View {
   @EnvironmentObject private var machineFleet: MachineFleet
   @ObservedObject private var account = AccountService.shared
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
+  // Observed only so the root rows' trailing values stay live. Each one is
+  // state these services already publish; the list asks for nothing new.
+  @ObservedObject private var push = PushNotificationService.shared
+  @ObservedObject private var vault = PasswordsVault.shared
+  @ObservedObject private var cloudStore = AccountCloudStore.shared
   @State private var signInPresented = false
   /// The root row whose page is open (nil: the list), when the caller does
   /// not keep it (`openPageStore`).
@@ -215,36 +220,90 @@ struct ConnectionSettingsView: View {
   }
 
   /// The root list, as the desktop's settings sidebar lays it out: who you
-  /// are, then each group in turn. On the Duo's
-  /// inner display held landscape this is the left column and each row's page
-  /// fills the right one (`DuoSettingsSplit`).
+  /// are, then each group in turn.
+  ///
+  /// Two shapes for two windows. Beside a page column (the Duo's inner
+  /// display held landscape) this is a split view's list column, so it wears
+  /// the flat sidebar rows iPadOS and macOS give one and the picked row keeps
+  /// its accent plane. Alone on the screen — every iPhone, the Duo's outer
+  /// display, its inner display held upright — it wears Apple Settings' own
+  /// shape: each group's rows in one inset-grouped card under a quiet
+  /// heading.
   private var settingsList: some View {
     // Grouped once per pass, not once per group: the filter reads the account
-    // and the connection, and the list has six groups.
+    // and the connection, and the list has five groups.
     let grouped = Dictionary(grouping: visibleRoutes, by: \.group)
     return ScrollView {
-      VStack(alignment: .leading, spacing: 2) {
-        accountHeader
-          .padding(.bottom, 8)
-        ForEach(SettingsRouteGroup.allCases, id: \.self) { group in
-          let routes = grouped[group] ?? []
-          if !routes.isEmpty {
-            if let title = groupTitle(group) {
-              ADESettingsSidebarGroupLabel(text: title)
+      SettingsRootShape(
+        sidebar: { sidebarColumnList(grouped) },
+        grouped: { groupedCardList(grouped) }
+      )
+    }
+    .background(ADEColor.pageBackground.ignoresSafeArea())
+  }
+
+  /// The split view's list column: flat rows, no cards.
+  private func sidebarColumnList(_ grouped: [SettingsRouteGroup: [SettingsRoute]]) -> some View {
+    VStack(alignment: .leading, spacing: 2) {
+      accountHeader
+        .padding(.bottom, 8)
+      ForEach(SettingsRouteGroup.allCases, id: \.self) { group in
+        let routes = grouped[group] ?? []
+        if !routes.isEmpty {
+          if let title = groupTitle(group) {
+            ADESettingsSidebarGroupLabel(text: title)
+          }
+          ForEach(routes) { route in
+            ADESettingsSidebarLink(title: route.title, symbol: route.symbol, tint: route.tint, value: rowValue(route)) {
+              page(route)
             }
-            ForEach(routes) { route in
-              ADESettingsSidebarLink(title: route.title, symbol: route.symbol, tint: route.tint, value: rowValue(route)) {
-                page(route)
+          }
+        }
+      }
+    }
+    .padding(.horizontal, 10)
+    .padding(.top, 4)
+    .padding(.bottom, 36)
+  }
+
+  /// The phone's own Settings root: the profile header on its own card, then
+  /// one inset-grouped card per group, each under its heading.
+  private func groupedCardList(_ grouped: [SettingsRouteGroup: [SettingsRoute]]) -> some View {
+    VStack(alignment: .leading, spacing: ADEKit.sectionGap) {
+      // A build with no account directory draws no header at all, so the
+      // card would be an empty box.
+      if account.isConfigured {
+        accountHeader
+          // Apple's own profile row stands taller than the rows under it.
+          .padding(.vertical, 3)
+          .adeKitCard(padding: nil)
+      }
+      ForEach(SettingsRouteGroup.allCases, id: \.self) { group in
+        let routes = grouped[group] ?? []
+        if !routes.isEmpty {
+          VStack(alignment: .leading, spacing: 8) {
+            if let title = groupTitle(group) {
+              Text(title)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(ADEColor.textMuted)
+                .lineLimit(1)
+                .padding(.horizontal, 4)
+                .accessibilityAddTraits(.isHeader)
+            }
+            ADESettingsRows {
+              ForEach(routes) { route in
+                SettingsRootRowLink(title: route.title, symbol: route.symbol, tint: route.tint, value: rowValue(route)) {
+                  page(route)
+                }
               }
             }
           }
         }
       }
-      .padding(.horizontal, 10)
-      .padding(.top, 4)
-      .padding(.bottom, 36)
     }
-    .background(ADEColor.pageBackground.ignoresSafeArea())
+    .padding(.horizontal, 16)
+    .padding(.top, 12)
+    .padding(.bottom, 36)
   }
 
   /// The project pages act on the open project, so they show only while the
@@ -252,13 +311,18 @@ struct ConnectionSettingsView: View {
   /// ADE Cloud shows only for an account with access, on a machine that can
   /// run the page: unknown or no is hidden. Account shows as a row only where
   /// the profile header cannot draw itself, so the list never offers the same
-  /// page twice.
+  /// page twice. Spend cap is reached from Usage, which is where the desktop's
+  /// own description puts it, so it takes no line of its own; it stays a real
+  /// route so every link ever made to it still lands.
+  /// Passwords & Secrets needs the account's vault, so it needs a sign-in.
   private var visibleRoutes: [SettingsRoute] {
     let headerShows = accountHeaderShows
     return SettingsRoute.allCases.filter { route in
       switch route {
       case .adeCloud: return syncService.cloudSettingsOffered
       case .account: return !headerShows
+      case .agents: return false
+      case .passwords: return account.isSignedIn
       default: return route.group != .projects || syncService.activeProject != nil
       }
     }
@@ -280,12 +344,30 @@ struct ConnectionSettingsView: View {
     return "Project: \(project.displayName)"
   }
 
+  /// The quiet value on a root row's right. Every one of these is state the
+  /// list already holds or a service already publishes, so the root costs no
+  /// request to draw: a row with nothing to say shows nothing.
   private func rowValue(_ route: SettingsRoute) -> String? {
     switch route {
     case .appearance: return colorSchemeChoice.label
     case .machines:
-      let live = machineController.liveCount(machines)
-      return live > 0 ? "\(live) live" : nil
+      // Folded once: `machines` rebuilds the whole list on each read.
+      let list = machines
+      let live = machineController.liveCount(list)
+      if live > 0 { return "\(live) live" }
+      // "Offline" only where there is a computer to be offline from.
+      guard !list.isEmpty, syncService.connectionState != .connected else { return nil }
+      return "Offline"
+    case .notifications:
+      if push.accountDeliveryPaused { return "Paused" }
+      return push.permissionStatus == .denied ? "Off" : nil
+    case .passwords:
+      let count = vault.items.count
+      return count > 0 ? "\(count)" : nil
+    case .adeCloud:
+      // The plan only once the account has been read; the row never waits on it.
+      guard let cloudAccount = cloudStore.account else { return nil }
+      return cloudPlanLabel(cloudAccount.currentPlanId)
     default: return nil
     }
   }
@@ -299,6 +381,10 @@ struct ConnectionSettingsView: View {
     case .chat: SettingsChatPage(syncService: syncService)
     case .providers: SettingsProvidersPage(syncService: syncService)
     case .integrations: SettingsIntegrationsPage(syncService: syncService)
+    case .passwords:
+      // A stale link from before a sign-out still lands on the page, which
+      // says it needs an account rather than showing an empty vault.
+      PasswordsListPage()
     case .adeCloud:
       // A stale link from before access changed still lands on nothing.
       if syncService.cloudSettingsOffered {
@@ -515,6 +601,28 @@ struct ConnectionSettingsView: View {
       } else {
         pinPreset = .qr(payload)
       }
+    }
+  }
+}
+
+/// Picks the root list's shape from the window it is actually in.
+///
+/// Not from `duoLayout.isWide`: the Duo's inner display is wide held either
+/// way, and held upright Settings is one pushed stack there, where a flat
+/// sidebar would be a list column with no page column beside it. The one
+/// signal that says "this list is a sidebar" is the split view handing it a
+/// way to show a page beside itself (`duoSettingsShow`), and only a view
+/// inside the list can read the environment the split sets on it.
+private struct SettingsRootShape<Sidebar: View, Grouped: View>: View {
+  @ViewBuilder let sidebar: () -> Sidebar
+  @ViewBuilder let grouped: () -> Grouped
+  @Environment(\.duoSettingsShow) private var splitShow
+
+  var body: some View {
+    if splitShow != nil {
+      sidebar()
+    } else {
+      grouped()
     }
   }
 }

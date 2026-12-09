@@ -126,6 +126,9 @@ func providerCloudTile(_ provider: String, status: ProviderLoginsPhoneStatus) ->
   if let inUse = cards.first(where: \.inUseOnCloud) {
     return tile(.signedIn, inUse.email, "From \(inUse.origin.label)", inUse)
   }
+  if provider == "copilot", status.provider(provider)?.gitHubLogin == true {
+    return tile(.signedIn, nil, "Uses your GitHub login")
+  }
   if status.provider(provider)?.carry == "fallback" {
     return tile(.notSignedIn, nil, "Sign in on the cloud computer, or use a key")
   }
@@ -406,11 +409,25 @@ struct ProviderCloudProviderPage: View {
     }
   }
 
-  /// The account's Claude passes, by name and state. A pass is made on the
-  /// desktop, so these are facts to read, not controls: without them the page
-  /// said only what it could not do.
   @ViewBuilder
   private func claudePassSection(_ status: ProviderLoginsPhoneStatus) -> some View {
+    ProviderClaudePassesSection(status: status)
+  }
+}
+
+// MARK: - Claude passes
+
+/// The account's Claude passes, by name and state. A pass is made on the
+/// desktop, so these are facts to read, not controls: without them a page
+/// said only what it could not do.
+///
+/// Its own view, so the cloud place and Claude's own provider page both show
+/// the passes. A person who opens Claude should not look in a second place for
+/// the pass that runs Claude on a cloud computer.
+struct ProviderClaudePassesSection: View {
+  let status: ProviderLoginsPhoneStatus
+
+  var body: some View {
     let passes = status.claudePasses ?? []
     if !passes.isEmpty {
       ADESettingsSection(
@@ -423,10 +440,10 @@ struct ProviderCloudProviderPage: View {
           ForEach(passes, id: \.key) { pass in
             ADESettingsRow(
               title: pass.email ?? pass.label ?? "Claude pass",
-              hint: passLine(pass),
+              hint: Self.passLine(pass),
               symbol: "ticket"
             ) {
-              ADESettingsStatus(text: passWord(pass), tone: passTone(pass))
+              ADESettingsStatus(text: Self.passWord(pass), tone: Self.passTone(pass))
             }
           }
         }
@@ -435,7 +452,7 @@ struct ProviderCloudProviderPage: View {
   }
 
   /// What a pass's second line says: where new chats go, and when it runs out.
-  private func passLine(_ pass: ProviderLoginsPhoneStatus.Pass) -> String? {
+  static func passLine(_ pass: ProviderLoginsPhoneStatus.Pass) -> String? {
     var parts: [String] = []
     if pass.newChats == true { parts.append("New chats use it") }
     if pass.on == false { parts.append("Off for \(Brand.cloudName)") }
@@ -446,7 +463,7 @@ struct ProviderCloudProviderPage: View {
     return parts.isEmpty ? nil : parts.joined(separator: " · ")
   }
 
-  private func passWord(_ pass: ProviderLoginsPhoneStatus.Pass) -> String {
+  static func passWord(_ pass: ProviderLoginsPhoneStatus.Pass) -> String {
     if pass.unreadable == true { return "Unknown" }
     switch pass.state {
     case "ended": return "Ended"
@@ -457,7 +474,7 @@ struct ProviderCloudProviderPage: View {
     }
   }
 
-  private func passTone(_ pass: ProviderLoginsPhoneStatus.Pass) -> ADEKitTone {
+  static func passTone(_ pass: ProviderLoginsPhoneStatus.Pass) -> ADEKitTone {
     if pass.unreadable == true || pass.on == false { return .neutral }
     switch pass.state {
     case "ended": return .crit

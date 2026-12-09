@@ -1258,7 +1258,10 @@ struct SettingsMachinePage: View {
     .onAppear {
       controller.bind(syncService: syncService, fleet: fleet)
     }
-    .navigationTitle("")
+    // The computer's own name, so scrolling past the header still says which
+    // one this page is about. Inline, because the page's own header is the
+    // large title; an empty string left the bar blank on the way down.
+    .navigationTitle(machine?.title ?? "")
     .navigationBarTitleDisplayMode(.inline)
     .settingsPageClose()
     .adeToast($controller.toast)
@@ -1343,9 +1346,10 @@ struct SettingsMachinePageContent: View {
           header
           actionBar
           // The explanation only: the action bar above holds the one way to
-          // try again, so the card never offers two.
+          // try again, so the card never offers two. A line of this card, not
+          // a notice card inside it: the card already pads its contents.
           if let error {
-            ADESettingsNotice(message: error.message, tone: .crit)
+            SettingsInlineNotice(message: error.message, tone: .crit, inset: false)
           }
         }
         .adeKitCard()
@@ -1478,22 +1482,27 @@ struct SettingsMachinePageContent: View {
     return "\(state) · \(detail)"
   }
 
+  /// The page's one or two actions, side by side and the same size, each a
+  /// full 46pt target: on a phone a 30pt capsule hugging its own word was
+  /// both hard to hit and hard to read as the page's action.
   @ViewBuilder
   private var actionBar: some View {
-    HStack(spacing: 8) {
+    HStack(spacing: 10) {
       if busy {
         ProgressView().controlSize(.small)
+          .frame(maxWidth: .infinity, minHeight: 46)
       } else if machine.isConnectedSet {
         if machine.gaveUp || machine.subtitleIsProblem || error != nil {
-          Button("Retry", action: actions.retry).buttonStyle(ADEKitButtonStyle(prominent: true))
+          Button("Retry", action: actions.retry)
+            .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true))
         }
-        Button("Disconnect", action: actions.disconnect).buttonStyle(ADEKitButtonStyle())
+        Button("Disconnect", action: actions.disconnect)
+          .buttonStyle(ADEKitButtonStyle(wide: true))
       } else {
         // Connecting again is the retry for a machine outside the connected set.
         Button(error == nil ? "Connect" : "Try again", action: actions.connect)
-          .buttonStyle(ADEKitButtonStyle(prominent: true))
+          .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true))
       }
-      Spacer(minLength: 0)
     }
   }
 

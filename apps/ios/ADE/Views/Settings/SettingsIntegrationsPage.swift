@@ -124,16 +124,17 @@ struct SettingsIntegrationsPage: View {
   }
 
   private var composioAppsSection: some View {
-    VStack(alignment: .leading, spacing: 12) {
-      HStack(spacing: 8) {
-        Text("Connect apps")
-          .font(.system(size: 20, weight: .semibold))
-          .foregroundStyle(ADEColor.textPrimary)
-          .lineLimit(1)
-          .accessibilityAddTraits(.isHeader)
-        Spacer(minLength: 8)
-        connectedAppsButton
-      }
+    // `ADESettingsSection`, not a 20pt headline of its own: GitHub, Linear,
+    // Jira and Webhooks below all wear the section heading, and this one used
+    // to set its own type size and leading, so the page started out of step
+    // with itself.
+    ADESettingsSection(
+      "Connect apps",
+      hint: "Apps your chats, scouts and devices can use.",
+      symbol: "square.grid.2x2",
+      tint: .orange,
+      trailing: { connectedAppsButton }
+    ) {
       appSearchField
       if searchNeedle.isEmpty {
         ConnectAppsFilterBar(filter: $appFilter)
@@ -366,9 +367,7 @@ struct SettingsIntegrationsPage: View {
         }
       }
       if let githubSharingError {
-        ADESettingsNotice(message: githubSharingError)
-          .padding(.horizontal, ADEKit.inset)
-          .padding(.bottom, 8)
+        SettingsInlineNotice(message: githubSharingError)
       }
     }
   }
@@ -590,12 +589,12 @@ struct SettingsIntegrationsPage: View {
     return hasProject ? summary : IntegrationSummary(label: "No project open", tone: .neutral)
   }
 
-  /// "Update ADE" on a card whose status the machine is too old to read.
+  /// "Update ADE" on a card whose status the machine is too old to read. A
+  /// row of that card, not a notice card drawn inside it.
   @ViewBuilder
   private func updateNotice(readBy action: String) -> some View {
     if !syncService.supportsRemoteAction(action) {
-      ADESettingsNotice(message: SettingsPageCopy.updateADE(on: machine))
-        .padding(ADEKit.inset)
+      SettingsInlineNotice(message: SettingsPageCopy.updateADE(on: machine))
     }
   }
 
@@ -737,7 +736,6 @@ private struct ConnectAppsFilterBar: View {
         }
       }
     }
-    .scrollClipDisabled()
     .padding(.vertical, -5)
   }
 }
@@ -1353,6 +1351,9 @@ private struct SettingsComposioAppDetailPage: View {
         .buttonStyle(ADEKitButtonStyle(prominent: accounts.isEmpty, wide: true))
         .disabled(store.connecting || !store.configured)
       }
+      // On a surface of its own, like every other block on the page: it used
+      // to float on the page background above two carded sections.
+      .adeKitCard()
 
       if let error = store.errorMessage {
         ADESettingsNotice(message: error)

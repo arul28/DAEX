@@ -35,7 +35,11 @@ struct SettingsSharingPage: View {
         if let subtitle = SettingsRoute.sharing.subtitle {
           ADESettingsPageIntro(text: subtitle)
             .listRowBackground(Color.clear)
-            .listRowInsets(EdgeInsets(top: 4, leading: 4, bottom: 4, trailing: 4))
+            // No side inset of its own: the list's own 16pt content margin
+            // already lines it up with the cards below, as it does on every
+            // `ADESettingsPage`. A 4pt row inset put it 4pt further in than
+            // the panels it introduces.
+            .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
             .listRowSeparator(.hidden)
         }
       }
@@ -124,7 +128,16 @@ struct SettingsSharingPage: View {
           ADESettingsActionRow(title: "Manage sharing", symbol: "person.2") { open(group) }
             .adeSettingsListRow(insets: EdgeInsets())
         } header: {
-          ADESettingsHeader(group.laneName, hint: group.hint)
+          // The lane's own glyph on the heading, so this page's sections
+          // scan like every other Settings section's.
+          ADESettingsHeader(
+            title: group.laneName,
+            hint: group.hint,
+            symbol: SettingsRoute.lanes.symbol,
+            tint: SettingsRoute.lanes.tint,
+            inList: true,
+            trailing: { EmptyView() }
+          )
         }
       }
     }

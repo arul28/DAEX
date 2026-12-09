@@ -3,29 +3,11 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-// Settings › Account › Passwords & Secrets: the account's saved logins and secrets,
-// to view and copy. Read only on the phone; they are added and changed in
-// ADE on a computer.
-
-// MARK: - Account page entry
-
-/// The Account page's Passwords & Secrets row. The page shows it only while signed in.
-struct SettingsPasswordsSection: View {
-  var body: some View {
-    ADESettingsSection(
-      "Passwords & Secrets",
-      hint: "Your saved logins and API secrets. View and copy them here; add or change them in \(Brand.name) on a computer.",
-      symbol: "key",
-      tint: .amber
-    ) {
-      ADESettingsRows {
-        ADESettingsLink(title: "Passwords & Secrets", symbol: "key.fill", tint: .amber) {
-          PasswordsListPage()
-        }
-      }
-    }
-  }
-}
+// Settings › Agents › Passwords & Secrets: the account's saved logins and
+// secrets, to view and copy. Read only on the phone; they are added and
+// changed in ADE on a computer. It is a page of Settings' own list (the
+// desktop keeps it under Agents too), so it wears the route's title and
+// description rather than a heading of its own.
 
 // MARK: - List
 
@@ -35,7 +17,9 @@ struct PasswordsListPage: View {
   @State private var query = ""
 
   var body: some View {
-    ADESettingsPage(title: "Passwords & Secrets") {
+    // The route, so the page opens under the same title and line as its row
+    // in Settings ("Agents use these but never see them.").
+    ADESettingsPage(route: .passwords) {
       content
     }
     .searchable(text: $query, prompt: "Search logins and secrets")
@@ -45,22 +29,40 @@ struct PasswordsListPage: View {
     }
   }
 
+  /// With no account there is nothing to open — the vault is the account's —
+  /// so the page says so instead of spinning on a read that never starts. A
+  /// fixture screen's seeded vault is exempt: it has items and no sign-in.
+  private var needsSignIn: Bool {
+    if account.phase == .signedIn { return false }
+#if DEBUG
+    if vault.isPreviewSeeded { return false }
+#endif
+    return true
+  }
+
   @ViewBuilder
   private var content: some View {
-    switch vault.phase {
-    case .inactive:
-      ADESettingsRows { ADESettingsLoadingRow(title: "Opening Passwords & Secrets…") }
-    case .loading where vault.items.isEmpty:
-      ADESettingsRows { ADESettingsLoadingRow(title: "Opening Passwords & Secrets…") }
-    case .notSetUp:
+    if needsSignIn {
       PasswordsEmptyState(
-        title: "Nothing here yet",
-        message: "Open \(Brand.name) on a computer you're signed in to. It sets up your vault, and the logins and secrets you save there show here."
+        title: "Sign in to see them",
+        message: "Your logins and secrets live on your \(Brand.name) account. Sign in on this \(UIDevice.current.model) to read them here."
       )
-    case .failed(let message) where vault.items.isEmpty:
-      PasswordsEmptyState(title: "Couldn't open Passwords & Secrets", message: message, retry: { Task { await vault.refresh() } })
-    default:
-      lists
+    } else {
+      switch vault.phase {
+      case .inactive:
+        ADESettingsRows { ADESettingsLoadingRow(title: "Opening Passwords & Secrets…") }
+      case .loading where vault.items.isEmpty:
+        ADESettingsRows { ADESettingsLoadingRow(title: "Opening Passwords & Secrets…") }
+      case .notSetUp:
+        PasswordsEmptyState(
+          title: "Nothing here yet",
+          message: "Open \(Brand.name) on a computer you're signed in to. It sets up your vault, and the logins and secrets you save there show here."
+        )
+      case .failed(let message) where vault.items.isEmpty:
+        PasswordsEmptyState(title: "Couldn't open Passwords & Secrets", message: message, retry: { Task { await vault.refresh() } })
+      default:
+        lists
+      }
     }
   }
 
@@ -75,7 +77,7 @@ struct PasswordsListPage: View {
       PasswordsEmptyState(title: "No results", message: "Nothing saved matches “\(query)”.")
     }
     if !logins.isEmpty {
-      ADESettingsSection("Logins") {
+      ADESettingsSection("Logins", symbol: "person.badge.key", tint: .blue) {
         ADESettingsRows {
           ForEach(logins, id: \.id) { entry in
             NavigationLink {
@@ -104,7 +106,7 @@ struct PasswordsListPage: View {
       }
     }
     if !secrets.isEmpty {
-      ADESettingsSection("Secrets") {
+      ADESettingsSection("Secrets", symbol: "curlybraces", tint: .violet) {
         ADESettingsRows {
           ForEach(secrets, id: \.id) { entry in
             NavigationLink {
