@@ -98,6 +98,9 @@ import type {
   PrGithubCoords,
   PrReviewSnapshot,
   PrActionRun,
+  BranchRunsResult,
+  BranchWorkflowRun,
+  GetBranchRunsArgs,
   PrActionJob,
   PrActionStep,
   PrWorkflowGraph,
@@ -3176,7 +3179,14 @@ export function createPrService({
   /** GitHub tab filter search; assigned once the row builders below exist. */
   let prListFilterOps: ReturnType<typeof createPrListFilterOps> | null = null;
 
+  /** `prs.getBranchRuns` answers by repository and branch; cleared with the snapshot (a sign-in change, a refresh). */
+  const branchRunsCache = new Map<string, { at: number; value: BranchRunsResult }>();
+  /** Each repository's default branch on GitHub, read once per ten minutes for `getBranchRuns` with no branch. */
+  const defaultBranchByRepo = new Map<string, { at: number; branch: string }>();
+
   const invalidateGithubSnapshotCache = (): void => {
+    branchRunsCache.clear();
+    defaultBranchByRepo.clear();
     prListFilterOps?.invalidateSearchCache();
     cachedGithubSnapshot = null;
     cachedGithubSnapshotAt = 0;
@@ -7960,6 +7970,91 @@ export function createPrService({
   const getCommitsSnapshot = async (prId: string): Promise<PrCommit[]> => {
     const row = requireRow(prId);
     return await getCommitsSnapshotByCoords(coordsFromRow(row));
+  };
+
+  /**
+   * The latest workflow runs on one branch (`prs.getBranchRuns`), for the
+   * project page's CI card. One REST read of up to 100 runs, kept a minute per
+   * repository and branch so the card never spends the shared GitHub budget
+   * on a re-render. Never throws: a failed read comes back as
+   * `unavailableReason`.
+   */
+  const BRANCH_RUNS_TTL_MS = 60_000;
+  const resolveDefaultBranch = async (repo: GitHubRepoRef, epoch: number): Promise<string | null> => {
+    const key = `${repo.owner}/${repo.name}`.toLowerCase();
+    const known = defaultBranchByRepo.get(key);
+    if (known && Date.now() - known.at < 10 * 60_000) return known.branch;
+    try {
+      const { data } = await githubService.apiRequest<any>({ method: "GET", path: `/repos/${repo.owner}/${repo.name}` });
+      const branch = asString(data?.default_branch).trim() || "main";
+      // Not kept when the caches were cleared while it was asked (a sign-in change).
+      if (epoch === githubSnapshotCacheEpoch) defaultBranchByRepo.set(key, { at: Date.now(), branch });
+      return branch;
+    } catch (error) {
+      // Unknown, not guessed: another branch's runs must never pass for the default branch's.
+      logger.warn("prs.default_branch_failed", { error: error instanceof Error ? error.message : String(error) });
+      return null;
+    }
+  };
+
+  const getBranchRuns = async (args?: GetBranchRunsArgs): Promise<BranchRunsResult> => {
+    const asked = asString(args?.branch).trim().replace(/^refs\/heads\//, "");
+    const limit = Math.max(1, Math.min(100, Math.floor(Number(args?.limit) || 20)));
+    // Taken before the first await: a read that started before the GitHub
+    // caches were cleared (a sign-in change) must not refill them.
+    const epoch = githubSnapshotCacheEpoch;
+    let repo: GitHubRepoRef;
+    try {
+      repo = await githubService.getRepoOrThrow();
+    } catch {
+      return { branch: asked || "main", runs: [], unavailableReason: "This project has no GitHub repository." };
+    }
+    // No branch named: the repository's default branch on GitHub (a remote
+    // project's copy does not know it, and GitHub's is the one CI runs on).
+    const branch = asked || await resolveDefaultBranch(repo, epoch);
+    if (!branch) {
+      return { branch: "main", runs: [], unavailableReason: "GitHub did not say which branch is the default. Check the GitHub sign-in." };
+    }
+    // The repository is case-insensitive on GitHub; a branch name is not.
+    const key = `${repo.owner.toLowerCase()}/${repo.name.toLowerCase()}|${branch}|${limit}`;
+    const cached = branchRunsCache.get(key);
+    if (cached && Date.now() - cached.at < BRANCH_RUNS_TTL_MS) return cached.value;
+    try {
+      const raw = await readCache.shared(repo, `branchRuns:${branch}:${limit}`, async (): Promise<any[]> => {
+        const { data } = await githubService.apiRequest<any>({
+          method: "GET",
+          path: `/repos/${repo.owner}/${repo.name}/actions/runs`,
+          query: { branch, per_page: limit, exclude_pull_requests: true },
+        });
+        return Array.isArray(data?.workflow_runs) ? data.workflow_runs.slice(0, limit) : [];
+      });
+      const runs = raw.map((run: any): BranchWorkflowRun => ({
+        id: Number(run?.id) || 0,
+        name: asString(run?.name) || asString(run?.display_title) || "Workflow",
+        workflowPath: asString(run?.path) || null,
+        // GitHub's "pending" and "requested" are not finished yet.
+        status: /^(pending|requested)$/i.test(asString(run?.status)) ? "queued" : toRunStatus(run?.status),
+        conclusion: toJobConclusion(run?.conclusion),
+        headSha: asString(run?.head_sha),
+        commitTitle: asString(run?.head_commit?.message).split("\n")[0]?.trim() || asString(run?.display_title) || null,
+        event: asString(run?.event) || null,
+        runNumber: Number(run?.run_number) || null,
+        htmlUrl: asString(run?.html_url),
+        createdAt: asString(run?.created_at),
+        updatedAt: asString(run?.updated_at),
+      })).filter((run) => run.id > 0);
+      const value: BranchRunsResult = { branch, runs, unavailableReason: null };
+      if (epoch === githubSnapshotCacheEpoch) branchRunsCache.set(key, { at: Date.now(), value });
+      if (branchRunsCache.size > 16) branchRunsCache.delete(branchRunsCache.keys().next().value as string);
+      return value;
+    } catch (error) {
+      logger.warn("prs.branch_runs_failed", { branch, error: error instanceof Error ? error.message : String(error) });
+      // Kept the same minute as an answer, so a repository this sign-in cannot
+      // read is not asked (and logged) again on every read of the card.
+      const value: BranchRunsResult = { branch, runs: cached?.value.runs ?? [], unavailableReason: "GitHub did not return the runs. Check the GitHub sign-in." };
+      if (epoch === githubSnapshotCacheEpoch) branchRunsCache.set(key, { at: Date.now(), value });
+      return value;
+    }
   };
 
   // Runs and checks move while the pull's record does not, so they are only
@@ -12771,6 +12866,8 @@ export function createPrService({
       const coords = requirePrGithubCoords(input, "prs.getActionRunsByGithub");
       return await getActionRunsByCoords(coords);
     },
+
+    getBranchRuns,
 
     /**
      * Reconstructed CI pipeline graph for a PR's head SHA. Never throws on a

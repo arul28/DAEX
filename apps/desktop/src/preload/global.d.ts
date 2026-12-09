@@ -831,6 +831,8 @@ import type {
   LinkPrToLaneArgs,
   ListGitHubPrStacksArgs,
   PrActionRun,
+  BranchRunsResult,
+  GetBranchRunsArgs,
   PrActivityEvent,
   PrWorkflowGraph,
   GetPrWorkflowGraphArgs,
@@ -6046,6 +6048,11 @@ declare global {
           coords: PrGithubCoords,
           pin: OpenProjectBinding,
         ) => Promise<PrActionRun[]>;
+        /** The latest workflow runs on one branch of the project's repository (its default branch when none is named). GitHub failures come back as `unavailableReason`; a missing PR service or an older machine rejects. */
+        getBranchRuns: (
+          args: GetBranchRunsArgs | undefined,
+          pin: OpenProjectBinding | null,
+        ) => Promise<BranchRunsResult>;
         getActivityByGithub: (
           coords: PrGithubCoords,
           pin: OpenProjectBinding,

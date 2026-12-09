@@ -3656,6 +3656,7 @@ export type SyncRemoteCommandAction =
   | "prs.getFilesByGithub"
   | "prs.getCommitsByGithub"
   | "prs.getActionRunsByGithub"
+  | "prs.getBranchRuns"
   | "prs.getActivityByGithub"
   | "prs.getStatusByGithub"
   | "prs.getChecksByGithub"
