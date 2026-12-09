@@ -427,7 +427,7 @@ export type CtoSpawnReservation =
   | {
       allowed: true;
       unattended: boolean;
-      commit: (outcome: { laneId?: string | null; sessionId?: string | null; remote?: boolean }) => void;
+      commit: (outcome: { laneId?: string | null; sessionId?: string | null; remote?: boolean; createdNewLane?: boolean }) => void;
       release: () => void;
     }
   | Extract<CtoSpawnDecision, { allowed: false }>;
@@ -444,6 +444,7 @@ export type CtoSpawnGuard = {
     unattended: boolean;
     laneId?: string | null;
     sessionId?: string | null;
+    createdNewLane?: boolean;
   }) => void;
   noteHumanMessage: (ctoSessionId: string, atMs?: number) => void;
 };
@@ -486,7 +487,7 @@ export function createCtoSpawnGuard(deps: {
     return state;
   };
 
-  const recordSpawn: CtoSpawnGuard["recordSpawn"] = ({ ctoSessionId, request, unattended, laneId, sessionId }) => {
+  const recordSpawn: CtoSpawnGuard["recordSpawn"] = ({ ctoSessionId, request, unattended, laneId, sessionId, createdNewLane }) => {
     const nowMs = now();
     if (!db) return;
     try {
@@ -500,7 +501,7 @@ export function createCtoSpawnGuard(deps: {
         sessionId: sessionId ?? null,
         remote: request.remote,
       });
-      if (request.tool === "createLane" && !request.remote && laneId) {
+      if ((request.tool === "createLane" || createdNewLane === true) && !request.remote && laneId) {
         state.ownedLaneIds = [...(state.ownedLaneIds ?? []), laneId];
       }
       writeState(db, ctoSessionId, state, nowMs);
@@ -565,7 +566,7 @@ export function createCtoSpawnGuard(deps: {
     return {
       allowed: true,
       unattended: decision.unattended,
-      commit: ({ laneId, sessionId, remote }) => {
+      commit: ({ laneId, sessionId, remote, createdNewLane }) => {
         if (settled) return;
         const commitNowMs = now();
         const committedRemote = remote ?? request.remote;
@@ -590,6 +591,7 @@ export function createCtoSpawnGuard(deps: {
           unattended: decision.unattended,
           laneId: laneId ?? null,
           sessionId: sessionId ?? null,
+          ...(createdNewLane ? { createdNewLane: true } : {}),
         });
       },
       release: removePending,

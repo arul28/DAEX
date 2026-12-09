@@ -1281,6 +1281,12 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
             "Terminal service not available.",
           ),
           pickAccount: (provider, modelId) => agentChatService.pickNewCliSessionAccount(provider, modelId),
+          ...(spawnCallerId
+            ? {
+                verifyResolvedLaunchQuota: (resolved) =>
+                  agentChatService.assertResolvedCliLaunchQuota(spawnCallerId, resolved),
+              }
+            : {}),
         });
         if (!args.instanceId?.trim() && quotaTarget?.pinNativeInstanceId) {
           agentChatService.recordCommittedSessionAccount(

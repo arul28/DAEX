@@ -220,7 +220,7 @@ export function defaultReadProxyConnection(
 }
 
 export type ProxySubscriptionLoginSelection =
-  | { kind: "borrowed"; instanceId: string }
+  | { kind: "borrowed"; instanceId: string; proxyRunning: boolean }
   | { kind: "proxy-signed-in"; email: string | null }
   | { kind: "unprepared" };
 
@@ -229,7 +229,8 @@ export type ProxySubscriptionLoginSelection =
  * preset (no explicit `instanceId`), using the exact same priority order as
  * `defaultReadProxyConnection`: a login signed in directly to the proxy first,
  * then the default lent login (`ade_default`), then any other usable lent
- * login. Does not start or probe the proxy process.
+ * login. Reports `proxyRunning` on borrowed hits because a stopped proxy will
+ * refresh `ade_default` flags on startup. Does not start the proxy process.
  */
 export function readProxySubscriptionLoginSelection(
   adeHome: string,
@@ -237,15 +238,19 @@ export function readProxySubscriptionLoginSelection(
   options: { now?: () => number } = {},
 ): ProxySubscriptionLoginSelection {
   const now = options.now ?? Date.now;
+  const endpoint = defaultReadProxyEndpoint(adeHome)();
+  const proxyRunning = Boolean(endpoint && !("reason" in endpoint));
   const proxyDir = path.join(adeHome, "proxy");
-  let authDir = path.join(proxyDir, "auth");
-  try {
-    const config = parseYaml(fs.readFileSync(path.join(proxyDir, "config.yaml"), "utf8")) as {
-      "auth-dir"?: unknown;
-    };
-    authDir = ownedAuthDir(config?.["auth-dir"], proxyDir, authDir);
-  } catch {
-    // Fall back to the default proxy auth directory when config.yaml is absent.
+  let authDir = endpoint && !("reason" in endpoint) ? endpoint.authDir : path.join(proxyDir, "auth");
+  if (!proxyRunning) {
+    try {
+      const config = parseYaml(fs.readFileSync(path.join(proxyDir, "config.yaml"), "utf8")) as {
+        "auth-dir"?: unknown;
+      };
+      authDir = ownedAuthDir(config?.["auth-dir"], proxyDir, authDir);
+    } catch {
+      // Fall back to the default proxy auth directory when config.yaml is absent.
+    }
   }
   let names: string[];
   try {
@@ -281,6 +286,6 @@ export function readProxySubscriptionLoginSelection(
     .sort((a, b) => Number(b.body.ade_default === true) - Number(a.body.ade_default === true));
   const chosen = lent[0];
   const instanceId = typeof chosen?.body.ade_instance_id === "string" ? chosen.body.ade_instance_id.trim() : "";
-  if (instanceId) return { kind: "borrowed", instanceId };
+  if (instanceId) return { kind: "borrowed", instanceId, proxyRunning };
   return { kind: "unprepared" };
 }

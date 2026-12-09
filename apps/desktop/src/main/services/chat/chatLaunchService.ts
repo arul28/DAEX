@@ -535,6 +535,14 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     laneSettledWaiters.delete(launchId);
     for (const resolve of waiters) resolve(laneCreated);
   };
+  const hasRetainedLane = (record: LaunchRecord): boolean => {
+    if (record.snapshot.laneCreated) return true;
+    try {
+      return Boolean(findInterruptedLane(record));
+    } catch {
+      return false;
+    }
+  };
 
   /** Publish the record's current state. Every mutation funnels through here. */
   const publish = (record: LaunchRecord, options: { persist?: boolean } = {}): void => {
@@ -551,7 +559,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
       snapshot.phase === "failed"
       || (isChatLaunchTerminal(snapshot.phase) && !runtimes.get(snapshot.launchId)?.pipeline)
     ) {
-      settleLaneWaiters(snapshot.launchId, false);
+      settleLaneWaiters(snapshot.launchId, hasRetainedLane(record));
     }
     reportOutcome(record);
     if (isChatLaunchTerminal(snapshot.phase)) scheduleExpiry(record);
@@ -1571,13 +1579,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
       if (record.snapshot.laneCreated) {
         settleLaneWaiters(record.snapshot.launchId, true);
       } else if (record.snapshot.phase === "failed" || isChatLaunchTerminal(record.snapshot.phase)) {
-        let interruptedLane = false;
-        try {
-          interruptedLane = Boolean(findInterruptedLane(record));
-        } catch {
-          interruptedLane = false;
-        }
-        settleLaneWaiters(record.snapshot.launchId, interruptedLane);
+        settleLaneWaiters(record.snapshot.launchId, hasRetainedLane(record));
       }
     });
     return run;
@@ -2038,7 +2040,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     if (disposed) return Promise.resolve(false);
     const pipelineActive = Boolean(runtimes.get(trimmed)?.pipeline);
     if (record.snapshot.phase === "failed" || (isChatLaunchTerminal(record.snapshot.phase) && !pipelineActive)) {
-      return Promise.resolve(false);
+      return Promise.resolve(hasRetainedLane(record));
     }
     return new Promise<boolean>((resolve) => {
       const existing = laneSettledWaiters.get(trimmed);

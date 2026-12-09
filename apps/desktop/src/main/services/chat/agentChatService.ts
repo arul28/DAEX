@@ -624,9 +624,6 @@ import {
   type ProviderInstanceProvider,
 } from "../../../shared/types/providerInstances";
 import { cliPresetGateReason } from "../../../shared/harnessPresetCliGate";
-import { credentialStoreProviderForHarness } from "../../../shared/harnessCredentialProviders";
-import { decodeOpenCodeCustomCredentialId } from "./harnessPresetCredentialCatalog";
-import { getApiCredentialSummary } from "../ai/apiKeyStore";
 import {
   buildOpenCodeDoneUsage,
   openCodeTurnCostUsd,
@@ -653,6 +650,7 @@ import { liveContextUsageEvent } from "./liveContextUsageEvent";
 import { isServedRouteMismatch } from "./servedModelMismatch";
 import { createPiWorkerExitTracker } from "./piWorkerExits";
 import {
+  previewHarnessLaunchPlan,
   resolveLaunchBrain,
   type HarnessPresetLaunchPlan,
 } from "./harnessPresetLaunch";
@@ -15302,15 +15300,16 @@ export function createAgentChatService(args: {
     }
   };
 
-  /** Whether a caller-supplied API credential id resolves to a usable stored key on this machine. */
-  const hasUsableApiCredential = (provider: string, credentialId: string): boolean => {
+  /** Whether a caller-supplied API credential id resolves to a usable launch plan (readable secret + supported harness) without writing config files. */
+  const hasUsableApiCredential = (
+    provider: string,
+    credentialId: string,
+    mode: "chat" | "cli" = "chat",
+  ): boolean => {
     const trimmed = credentialId.trim();
     if (!trimmed) return false;
     try {
-      const custom = provider === "opencode" ? decodeOpenCodeCustomCredentialId(trimmed) : null;
-      const storeProvider = custom?.providerId ?? credentialStoreProviderForHarness(provider);
-      const lookupId = custom?.credentialId ?? trimmed;
-      return Boolean(getApiCredentialSummary(storeProvider, lookupId));
+      return previewHarnessLaunchPlan({ provider, credentialId: trimmed, mode }).status === "ready";
     } catch {
       return false;
     }
@@ -15320,8 +15319,9 @@ export function createAgentChatService(args: {
    * Resolves the subscription login the proxy will actually route through for
    * a `subscription` preset: a proxy-signed-in login first, then the default
    * lent login (`ade_default`), then any usable lent login, falling back to
-   * the provider's default local account before the proxy lends it. Never uses
-   * smart-balance's `balanceNext` because the proxy ignores smart balance.
+   * the provider's default local account before the proxy lends it (or when
+   * the proxy is stopped and its cached `ade_default` flags are stale). Never
+   * uses smart-balance's `balanceNext` because the proxy ignores smart balance.
    */
   const resolveSubscriptionPresetQuotaTarget = (
     provider: Parameters<typeof readProxySubscriptionLoginSelection>[1],
@@ -15333,7 +15333,13 @@ export function createAgentChatService(args: {
   } => {
     const selection = readProxySubscriptionLoginSelection(resolveMachineAdeDir(), provider);
     if (selection.kind === "borrowed") {
-      return { checkQuota: true, instanceId: selection.instanceId, useBalanceNext: false };
+      // When the proxy is stopped, `ade_default` on cached auth files can lag
+      // behind a recent default-account change until `prepareHarnessLaunch`
+      // restarts the proxy and re-lends logins.
+      const resolvedInstanceId = selection.proxyRunning
+        ? selection.instanceId
+        : currentDefaultInstanceId(provider) ?? selection.instanceId;
+      return { checkQuota: true, instanceId: resolvedInstanceId, useBalanceNext: false };
     }
     if (selection.kind === "proxy-signed-in") {
       const email = selection.email?.toLowerCase() ?? null;
@@ -15370,8 +15376,8 @@ export function createAgentChatService(args: {
    * Resolves the effective authentication source for a chat or tracked CLI
    * launch before quota admission. Follows `resolveLaunchBrain` precedence:
    * `presetId` wins over `credentialId`; active presets and stored keys check
-   * their own source, while stale, deleted, or gated presets fall through to
-   * native auth matching `agentChatCliLaunch.ts`.
+   * their own source, while stale, deleted, unreadable-secret, or gated
+   * presets/keys fall through to native auth matching `agentChatCliLaunch.ts`.
    */
   const resolveLaunchQuotaTarget = (args: {
     provider: string;
@@ -15381,6 +15387,7 @@ export function createAgentChatService(args: {
     credentialId?: string | null;
     forCli: boolean;
   }): LaunchQuotaTarget => {
+    const mode = args.forCli ? "cli" : "chat";
     const presetGated = args.forCli && Boolean(cliPresetGateReason(args.provider));
     const presetId = args.presetId?.trim() || "";
     if (presetId) {
@@ -15409,14 +15416,13 @@ export function createAgentChatService(args: {
             };
           }
           if (target.source.kind === "key") {
-            let keyExists = false;
+            let keyPlanReady = false;
             try {
-              const storeProvider = target.source.provider?.trim() || credentialStoreProviderForHarness(target.harness);
-              keyExists = Boolean(getApiCredentialSummary(storeProvider, target.source.credentialId));
+              keyPlanReady = previewHarnessLaunchPlan({ provider: args.provider, presetId, mode }).status === "ready";
             } catch {
-              keyExists = false;
+              keyPlanReady = false;
             }
-            if (keyExists) {
+            if (keyPlanReady) {
               return {
                 checkQuota: false,
                 provider: args.provider,
@@ -15424,7 +15430,7 @@ export function createAgentChatService(args: {
                 instanceId: null,
               };
             }
-            // Missing stored key: launcher drops the preset and falls back to native auth below.
+            // Missing or unreadable stored key: launcher drops the preset and falls back to native auth below.
           } else {
             // OpenCode external source does not draw from native subscription weekly quota.
             return {
@@ -15439,7 +15445,7 @@ export function createAgentChatService(args: {
       // `resolveLaunchBrain` never falls through from a supplied `presetId` to `credentialId`.
     } else {
       const credentialId = args.credentialId?.trim() || "";
-      if (credentialId && !presetGated && hasUsableApiCredential(args.provider, credentialId)) {
+      if (credentialId && !presetGated && hasUsableApiCredential(args.provider, credentialId, mode)) {
         return {
           checkQuota: false,
           provider: args.provider,
@@ -15470,6 +15476,43 @@ export function createAgentChatService(args: {
     presetId?: string | null;
     credentialId?: string | null;
   }): LaunchQuotaTarget => resolveLaunchQuotaTarget({ ...args, forCli: true });
+
+  /**
+   * Post-prepare launch-boundary quota gate for unattended CLI launches:
+   * runs AFTER proxy startup/login-lending and provider login resolution have
+   * settled the actual routed login, right before any PTY starts.
+   */
+  const assertResolvedCliLaunchQuota = (
+    callerSessionId: string,
+    resolved: {
+      provider: string;
+      modelId?: string | null;
+      presetId?: string | null;
+      credentialId?: string | null;
+      instanceId?: string | null;
+      presetActive: boolean;
+    },
+  ): void => {
+    const quotaTarget = resolved.presetActive
+      ? resolveLaunchQuotaTarget({
+          provider: resolved.provider,
+          model: resolved.modelId ?? null,
+          instanceId: resolved.instanceId ?? null,
+          presetId: resolved.presetId ?? null,
+          credentialId: resolved.credentialId ?? null,
+          forCli: true,
+        })
+      : {
+          checkQuota: true,
+          provider: resolved.provider,
+          modelId: resolved.modelId ?? null,
+          instanceId: resolved.instanceId ?? null,
+          useBalanceNext: false,
+        };
+    if (quotaTarget.checkQuota) {
+      assertAgentSpawnQuota(callerSessionId, quotaTarget);
+    }
+  };
 
   /**
    * The account a new session runs on when its caller names none: smart
@@ -60600,7 +60643,6 @@ export function createAgentChatService(args: {
           ...snapshot.map((item, idx) => `--- Held report ${idx + 1}/${snapshot.length} ---\n${item.wakeText}`),
         ].join("\n\n");
     ctoHeldChildReportFlushing.add(ctoSessionId);
-    const startsTurn = !isChatBusyForWake(ctoSessionId);
     try {
       await messageSession({
         sessionId: ctoSessionId,
@@ -60616,6 +60658,16 @@ export function createAgentChatService(args: {
       }, { trustedSpawnCompletion: true });
     } catch (error) {
       ctoHeldChildReportFlushing.delete(ctoSessionId);
+      if (error instanceof CtoChildReportDeferredError) {
+        const delayMs = error.reason === "quota"
+          ? 15 * 60_000
+          : (() => {
+              const oldest = ctoChildReportWakesInWindow(ctoSessionId)[0];
+              return oldest ? Math.max(1_000, oldest + CTO_CHILD_REPORT_WAKE_WINDOW_MS - Date.now() + 250) : 60_000;
+            })();
+        scheduleHeldCtoChildReportFlush(ctoSessionId, delayMs);
+        return;
+      }
       if (!isChatBusyForWake(ctoSessionId) && checkSessionWeeklyQuotaGuard(ctoSessionId)?.block) {
         // Weekly quota blocked a fallback new turn; keep the reports held
         // without spending a failure retry and check again later.
@@ -60659,9 +60711,6 @@ export function createAgentChatService(args: {
       ctoHeldChildReports.delete(ctoSessionId);
     }
     saveHeldCtoChildReports();
-    if (startsTurn) {
-      ctoChildReportWakeTimes.set(ctoSessionId, [...ctoChildReportWakesInWindow(ctoSessionId), Date.now()]);
-    }
     try {
       const kit = ctoKitFor(ctoKitKeyOfCtoSession(ctoSessionId));
       for (const item of snapshot) {
@@ -60679,7 +60728,32 @@ export function createAgentChatService(args: {
       });
     }
   };
-  const enqueueHeldCtoChildReport = (ctoSessionId: string, item: HeldCtoChildReport): void => {
+  class CtoChildReportDeferredError extends Error {
+    readonly reason: "quota" | "hourly_cap";
+    constructor(reason: "quota" | "hourly_cap", message: string) {
+      super(message);
+      this.name = "CtoChildReportDeferredError";
+      this.reason = reason;
+    }
+  }
+  const assertCtoChildReportFreshTurnAllowed = (sessionId: string): void => {
+    if (checkSessionWeeklyQuotaGuard(sessionId)?.block) {
+      throw new CtoChildReportDeferredError(
+        "quota",
+        "Deferred CTO child report because this chat's provider account is at the weekly quota floor.",
+      );
+    }
+    if (ctoChildReportWakeCapped(sessionId)) {
+      throw new CtoChildReportDeferredError(
+        "hourly_cap",
+        `Deferred CTO child report because ${MAX_CTO_CHILD_REPORT_WAKES_PER_HOUR} child-report wakes already ran in the last hour.`,
+      );
+    }
+  };
+  const recordCtoChildReportFreshTurn = (sessionId: string): void => {
+    ctoChildReportWakeTimes.set(sessionId, [...ctoChildReportWakesInWindow(sessionId), Date.now()]);
+  };
+  const enqueueHeldCtoChildReport = (ctoSessionId: string, item: HeldCtoChildReport, overrideDelayMs?: number): void => {
     const existing = (ctoHeldChildReports.get(ctoSessionId) ?? [])
       .filter((entry) => entry.childSessionId !== item.childSessionId);
     existing.push(item);
@@ -60687,7 +60761,8 @@ export function createAgentChatService(args: {
     saveHeldCtoChildReports();
     if (!ctoHeldChildReportTimers.has(ctoSessionId)) {
       const oldest = ctoChildReportWakesInWindow(ctoSessionId)[0];
-      const delayMs = oldest ? Math.max(1_000, oldest + CTO_CHILD_REPORT_WAKE_WINDOW_MS - Date.now() + 250) : CTO_CHILD_REPORT_WAKE_WINDOW_MS;
+      const delayMs = overrideDelayMs
+        ?? (oldest ? Math.max(1_000, oldest + CTO_CHILD_REPORT_WAKE_WINDOW_MS - Date.now() + 250) : CTO_CHILD_REPORT_WAKE_WINDOW_MS);
       scheduleHeldCtoChildReportFlush(ctoSessionId, delayMs);
     }
   };
@@ -60766,7 +60841,6 @@ export function createAgentChatService(args: {
       return false;
     },
     deliverWake: async (parentSessionId, text, lead) => {
-      const startsTurn = !isChatBusyForWake(parentSessionId);
       await messageSession({
         sessionId: parentSessionId,
         kind: "wake",
@@ -60779,9 +60853,6 @@ export function createAgentChatService(args: {
           },
         },
       }, { trustedSpawnCompletion: true });
-      if (startsTurn) {
-        ctoChildReportWakeTimes.set(parentSessionId, [...ctoChildReportWakesInWindow(parentSessionId), Date.now()]);
-      }
       ctoKitFor(ctoKitKeyOfCtoSession(parentSessionId))?.host.noteChildReportDelivered({
         ctoSessionId: parentSessionId,
         childSessionId: lead.childSessionId,
@@ -61100,23 +61171,30 @@ export function createAgentChatService(args: {
             // did not is found by its own ids, and only the notice is added.
             // Past the hour's cap an idle CTO is not woken: the report is
             // recorded quietly and waits for the next hour or the person.
-            const ctoWakeCapped = parentShouldWake && ctoChildReportWakeCapped(parentSessionId);
-            if (ctoWakeCapped) {
-              noteCtoChildReportWakeCapped(parent);
-              enqueueHeldCtoChildReport(parentSessionId, {
-                childSessionId,
-                childTurnId: childTurnId ?? null,
-                ctoReportLine,
-                wakeText: [
+            const ctoQuotaDeferred = parentShouldWake
+              && !isChatBusyForWake(parentSessionId)
+              && Boolean(checkSessionWeeklyQuotaGuard(parentSessionId)?.block);
+            const ctoWakeCapped = parentShouldWake && !ctoQuotaDeferred && ctoChildReportWakeCapped(parentSessionId);
+            if (ctoQuotaDeferred || ctoWakeCapped) {
+              if (ctoWakeCapped) noteCtoChildReportWakeCapped(parent);
+              enqueueHeldCtoChildReport(
+                parentSessionId,
+                {
+                  childSessionId,
+                  childTurnId: childTurnId ?? null,
                   ctoReportLine,
-                  ...(resultStatus === "failed"
-                    ? ["It failed. Before this turn ends, fix the cause — the brief, a rule or a skill — then decide what to do about the work."]
-                    : []),
-                  delivery.wakeText,
-                ].join("\n\n"),
-              });
+                  wakeText: [
+                    ctoReportLine,
+                    ...(resultStatus === "failed"
+                      ? ["It failed. Before this turn ends, fix the cause — the brief, a rule or a skill — then decide what to do about the work."]
+                      : []),
+                    delivery.wakeText,
+                  ].join("\n\n"),
+                },
+                ctoQuotaDeferred ? 15 * 60_000 : undefined,
+              );
             }
-            if (parentShouldWake && !ctoWakeCapped && !parentDeliveryState(parent).ctoWake) {
+            if (parentShouldWake && !ctoQuotaDeferred && !ctoWakeCapped && !parentDeliveryState(parent).ctoWake) {
               // The notice is the one line the person sees; the CTO itself
               // reads the child's report (its final message, kept to a
               // bounded tail with its lines, and the notes about human
@@ -61148,7 +61226,25 @@ export function createAgentChatService(args: {
               // ADE wrote it, so it is never the person's message: `react`
               // must not land on it, and it must not clear "Needs you".
               // Batched with sibling reports (`ctoChildReportWakes`).
-              await ctoChildReportWakes.wake(parentSessionId, childSessionId, wakeText, spawnCompletion);
+              try {
+                await ctoChildReportWakes.wake(parentSessionId, childSessionId, wakeText, spawnCompletion);
+              } catch (wakeError) {
+                if (wakeError instanceof CtoChildReportDeferredError) {
+                  if (wakeError.reason === "hourly_cap") noteCtoChildReportWakeCapped(parent);
+                  enqueueHeldCtoChildReport(
+                    parentSessionId,
+                    {
+                      childSessionId,
+                      childTurnId: childTurnId ?? null,
+                      ctoReportLine,
+                      wakeText,
+                    },
+                    wakeError.reason === "quota" ? 15 * 60_000 : undefined,
+                  );
+                } else {
+                  throw wakeError;
+                }
+              }
             }
             emitChatEvent(parent, {
               type: "system_notice",
@@ -62506,14 +62602,36 @@ export function createAgentChatService(args: {
     // config home that does not hold its thread.
     // A draft warmup for this id already picked the account; picking again
     // could pick another one and waste the warm runtime.
+    // Unpinned unattended creates use the non-committing picker before quota
+    // admission so a refused create never mutates smart-balance load counters.
     const draftWarmupAccount = !draftWarmSink && requestedSessionIdTrimmed
       ? draftWarmups.get(requestedSessionIdTrimmed)?.managed.session
       : undefined;
-    const selectedInstanceId = requestedInstanceId?.trim()
-      ? newChatAccountId(effectiveProvider, requestedInstanceId)
-      : draftWarmupAccount?.provider === effectiveProvider && draftWarmupAccount.instanceId
-        ? draftWarmupAccount.instanceId
-        : pickNewSessionAccount(effectiveProvider, normalizedModel, "chat.account_balance_pick");
+    let deferredBalanceCommit: {
+      provider: string;
+      instanceId: string;
+      modelId: string | null;
+      balanceResult: AccountBalanceResult | null;
+    } | null = null;
+    let selectedInstanceId: string | undefined;
+    if (requestedInstanceId?.trim()) {
+      selectedInstanceId = newChatAccountId(effectiveProvider, requestedInstanceId);
+    } else if (draftWarmupAccount?.provider === effectiveProvider && draftWarmupAccount.instanceId) {
+      selectedInstanceId = draftWarmupAccount.instanceId;
+    } else if (spawnQuotaCallerId || enforceUnattendedQuota) {
+      const peeked = peekNewSessionAccountPick(effectiveProvider, normalizedModel);
+      selectedInstanceId = peeked.instanceId;
+      if (peeked.instanceId) {
+        deferredBalanceCommit = {
+          provider: effectiveProvider,
+          instanceId: peeked.instanceId,
+          modelId: normalizedModel,
+          balanceResult: peeked.balanceResult,
+        };
+      }
+    } else {
+      selectedInstanceId = pickNewSessionAccount(effectiveProvider, normalizedModel, "chat.account_balance_pick");
+    }
     if (spawnQuotaCallerId || enforceUnattendedQuota) {
       const createQuotaTarget = (trimmedPresetId || requestedCredentialId?.trim())
         ? resolveLaunchQuotaTarget({
@@ -63215,6 +63333,14 @@ export function createAgentChatService(args: {
     // person did not configure (the onboarding tour's first chat on a cheap
     // model) opts out.
     if (!runtimeActor && rememberAsLaunchDefaults !== false) rememberLaunchDefaults(managed.session);
+    if (deferredBalanceCommit) {
+      recordCommittedSessionAccount(
+        deferredBalanceCommit.provider,
+        deferredBalanceCommit.instanceId,
+        deferredBalanceCommit.modelId,
+        deferredBalanceCommit.balanceResult,
+      );
+    }
     onNewSessionCommitted?.();
     return managed.session;
   };
@@ -77472,6 +77598,9 @@ export function createAgentChatService(args: {
     prepared.managed,
     () => {
       assertChatNotMovedAway(prepared.sessionId, movedAwayPathForMessage(prepared.metadata));
+      if (prepared.metadata?.hostContinuation?.reason === "cto_child_report") {
+        recordCtoChildReportFreshTurn(prepared.sessionId);
+      }
       return executePreparedSendMessageInner(prepared);
     },
   );
@@ -78929,6 +79058,9 @@ export function createAgentChatService(args: {
     }
     assertUsageLimitReleased(managed, options?.releasingHeldSteer);
     if (options?.releasingHeldSteer) assertExpectedTurn(managed, args.expectedTurnId);
+    if (args.metadata?.hostContinuation?.reason === "cto_child_report") {
+      assertCtoChildReportFreshTurnAllowed(managed.session.id);
+    }
     const prepared = options?.preparedMessage
       ?? prepareSendMessage({ ...args, ...(options?.rerunToken ? { rerunToken: options.rerunToken } : {}) });
     if (!prepared) return;
@@ -80645,14 +80777,13 @@ export function createAgentChatService(args: {
         return { steerId, queued: false };
       }
       if (!managed.session.threadId || !runtime.activeTurnId) {
-        if (
-          metadata?.hostContinuation?.reason === "cto_child_report"
-          && checkSessionWeeklyQuotaGuard(sessionId)?.block
-        ) {
-          settleAfterDeadDrop();
-          throw new ScheduledWakeRetryableRefusalError(
-            "Deferred CTO child report because this chat's provider account is at the weekly quota floor.",
-          );
+        if (metadata?.hostContinuation?.reason === "cto_child_report") {
+          try {
+            assertCtoChildReportFreshTurnAllowed(sessionId);
+          } catch (error) {
+            settleAfterDeadDrop();
+            throw error;
+          }
         }
         await sendAsNewTurn(preparedSteer);
         return { steerId, queued: false };
@@ -102190,6 +102321,8 @@ ${schedule.prompt}`
     hasUsableApiCredential,
     /** Resolves the effective auth/quota target for a tracked CLI launch without mutating smart balance. */
     resolveCliLaunchQuotaTarget,
+    /** Re-checks weekly quota against the post-prepare settled login right before PTY creation. */
+    assertResolvedCliLaunchQuota,
     suggestLaneNameFromPrompt,
     generateAutoLaneIdentity,
     resolveBranchVars,

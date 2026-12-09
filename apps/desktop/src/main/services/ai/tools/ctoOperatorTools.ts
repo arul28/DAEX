@@ -1079,10 +1079,15 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
    */
   const guardedSpawn = async (
     request: CtoSpawnRequest,
-    spawn: (admission: { unattended: boolean }) => Promise<Record<string, unknown>>,
+    spawn: (admission: { unattended: boolean; noteCreatedLane: (laneId: string) => void }) => Promise<Record<string, unknown>>,
   ): Promise<Record<string, unknown> | CtoSpawnRefusal> => {
     const guard = deps.spawnGuard;
-    if (!guard) return await spawn({ unattended: false });
+    let newlyCreatedLaneId: string | null = null;
+    const noteCreatedLane = (id: string): void => {
+      const trimmed = id.trim();
+      if (trimmed) newlyCreatedLaneId = trimmed;
+    };
+    if (!guard) return await spawn({ unattended: false, noteCreatedLane });
     const facts = await spawnGuardFacts(request.tool === "spawnChat" && !request.remote && !request.skipQuotaCheck);
     const reservation = guard.reserve
       ? guard.reserve({ ctoSessionId: deps.currentSessionId, request, facts })
@@ -1090,15 +1095,16 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
     const decision = reservation ?? guard.check({ ctoSessionId: deps.currentSessionId, request, facts });
     if (!decision.allowed) return ctoSpawnRefusal(decision);
     try {
-      const result = await spawn({ unattended: decision.unattended });
+      const result = await spawn({ unattended: decision.unattended, noteCreatedLane });
       const lane = result.lane && typeof result.lane === "object" ? result.lane as { id?: unknown } : null;
       const laneId = typeof result.laneId === "string" ? result.laneId : typeof lane?.id === "string" ? lane.id : null;
       const sessionId = typeof result.sessionId === "string" ? result.sessionId : null;
       const createdResource = result.success === true || Boolean(sessionId) || Boolean(laneId);
+      const createdNewLane = Boolean(newlyCreatedLaneId && laneId === newlyCreatedLaneId);
       if (createdResource) {
         const remote = request.remote || result.adeCloud === true || typeof result.machineId === "string";
         if (reservation?.allowed) {
-          reservation.commit({ laneId, sessionId, remote });
+          reservation.commit({ laneId, sessionId, remote, ...(createdNewLane ? { createdNewLane: true } : {}) });
         } else {
           guard.recordSpawn({
             ctoSessionId: deps.currentSessionId,
@@ -1106,6 +1112,7 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
             unattended: decision.unattended,
             laneId,
             sessionId,
+            ...(createdNewLane ? { createdNewLane: true } : {}),
           });
         }
       }
@@ -1517,7 +1524,7 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
         // A read-only helper in the CTO's own workspace: no new worktree.
         readOnlyHelper: isPrimaryHelperTarget,
         remote: isRemote,
-      }, async ({ unattended }) => {
+      }, async ({ unattended, noteCreatedLane }) => {
         let createdLaneId: string | null = null;
         let createdSessionId: string | null = null;
         let createdSessionLaneId: string | null = null;
@@ -1598,6 +1605,7 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
                 });
             if (!trimmedLaneId && !reusesLocalPrimaryForPlan) {
               createdLaneId = executionLaneId;
+              noteCreatedLane(executionLaneId);
             }
             // The main checkout takes only a read-only helper; work that may edit goes to a lane of its own.
             // Without a laneId the resolver made a new lane, so only a named one needs the check.

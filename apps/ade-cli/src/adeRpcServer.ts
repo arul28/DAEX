@@ -8813,22 +8813,11 @@ async function runTool(args: {
     let created: Awaited<ReturnType<typeof ptyService.create>>;
     let launchFields: Partial<TrackedCliLaunchCommand>;
     try {
-      const pickedInstanceId = preflightNativeInstanceId
-        || (!instanceId && !presetId && !credentialId && provider !== "shell"
-          ? runtime.agentChatService?.pickNewCliSessionAccount(provider, model ?? null) ?? null
-          : null);
-      const launchInstance = resolveProviderInstanceForLaunch(provider, instanceId || pickedInstanceId);
       const codexComputerUse = provider === "codex"
         ? await resolveCodexComputerUseMcpConfig()
         : null;
       await prepareHarnessLaunch({ provider, presetId, credentialId });
       const trackedPreset = resolveTrackedCliPreset(provider, { presetId, credentialId });
-      const userMcp = await resolveTrackedCliUserMcp({
-        provider,
-        cwd: laneWorktreePath,
-        instance: launchInstance,
-        presetEnv: trackedPreset?.preset?.env ?? null,
-      });
       const launchPreset = trackedPreset?.preset;
       if (trackedPreset?.gateReason) {
         runtime.logger?.info?.("start_cli_session.preset_gated", {
@@ -8836,6 +8825,40 @@ async function runTool(args: {
           reason: trackedPreset.gateReason,
         });
       }
+      // When a resolved harness preset controls authentication, discard any
+      // conflicting caller-supplied `instanceId` so launch env matches admission.
+      const pickedInstanceId = launchPreset
+        ? null
+        : (preflightNativeInstanceId
+          || (!instanceId && !presetId && !credentialId && provider !== "shell"
+            ? runtime.agentChatService?.pickNewCliSessionAccount(provider, model ?? null) ?? null
+            : null));
+      const launchInstance = launchPreset
+        ? null
+        : resolveProviderInstanceForLaunch(provider, instanceId || pickedInstanceId);
+      if (cliSpawnCallerId && typeof runtime.agentChatService?.assertResolvedCliLaunchQuota === "function") {
+        try {
+          runtime.agentChatService.assertResolvedCliLaunchQuota(cliSpawnCallerId, {
+            provider,
+            modelId: trackedPreset?.model || model || null,
+            presetId: presetId ?? null,
+            credentialId: credentialId ?? null,
+            instanceId: launchInstance?.id ?? null,
+            presetActive: Boolean(launchPreset),
+          });
+        } catch (error) {
+          throw new JsonRpcError(
+            JsonRpcErrorCode.policyDenied,
+            error instanceof Error ? error.message : String(error),
+          );
+        }
+      }
+      const userMcp = await resolveTrackedCliUserMcp({
+        provider,
+        cwd: laneWorktreePath,
+        instance: launchInstance,
+        presetEnv: trackedPreset?.preset?.env ?? null,
+      });
       // Exported to the CLI process and named in its guidance, so it knows to
       // report back to the chat that started it.
       const spawnLineage: AgentSpawnLineage | null = isCliProvider(provider) && orchestrationParentSessionId

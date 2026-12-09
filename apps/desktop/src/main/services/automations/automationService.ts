@@ -3835,6 +3835,53 @@ export function createAutomationService({
     }
   };
 
+  const isLegacyActionImmediatelySkipped = (action: AutomationAction, trigger: TriggerContext): boolean => {
+    const raw = (action.condition ?? "").trim();
+    if (raw === "false") return true;
+    if (raw === "provider-enabled" && (projectConfigService.get().effective.providerMode ?? "guest") === "guest") {
+      return true;
+    }
+    if (trigger.test?.mode === "safe" && Boolean(safeTestHoldsBack(action))) {
+      return true;
+    }
+    return false;
+  };
+
+  /**
+   * Resolves the provider and account that a built-in `handoff` step will
+   * actually charge: same-provider native forks (non-Cursor) pin to the source
+   * chat's account, while brief handoffs and cross-provider/Cursor forks pick a
+   * new-chat account.
+   */
+  const resolveLegacyHandoffQuotaAccount = async (
+    action: AutomationAction,
+    trigger: TriggerContext,
+    cached?: AutomationAccountPick | null,
+  ): Promise<{ provider: string | null; pick: AutomationAccountPick }> => {
+    const targetModelId = trimToNull(action.targetModelId);
+    const descriptor = targetModelId ? getModelById(targetModelId) : undefined;
+    const provider = descriptor ? resolveProviderGroupForModel(descriptor) : null;
+    if (!provider) return { provider: null, pick: { instanceId: null } };
+    const mode = action.handoffMode === "fork" ? "fork" : "brief";
+    const sourceSessionId = trimToNull(trigger.session?.sessionId) ?? trimToNull(trigger.sessionId);
+    if (mode === "fork" && sourceSessionId && agentChatServiceRef) {
+      try {
+        const source = await agentChatServiceRef.getSessionSummary(sourceSessionId);
+        // Same-provider non-Cursor forks clone the source thread on its account.
+        if (source && source.provider === provider && source.provider !== "cursor") {
+          return {
+            provider,
+            pick: { instanceId: source.instanceId?.trim() || null },
+          };
+        }
+      } catch {
+        // Fall through to cached or default new-chat account if summary lookup fails.
+      }
+    }
+    if (cached?.instanceId) return { provider, pick: cached };
+    return { provider, pick: pickAutomationLaunchAccount(provider, targetModelId) };
+  };
+
   const runLegacyAction = async (
     rule: AutomationRule,
     action: AutomationAction,
@@ -3983,6 +4030,15 @@ export function createAutomationService({
       const laneTargetError = validateHandoffLaneTarget(action);
       if (laneTargetError) {
         return { status: "failed", output: laneTargetError };
+      }
+      // Re-read weekly quota at the launch boundary (including on retries) so
+      // long earlier steps cannot slip a handoff past the 85% weekly brake.
+      const handoffQuota = await resolveLegacyHandoffQuotaAccount(action, trigger, preResolvedInstance);
+      const handoffQuotaRefusal = handoffQuota.provider
+        ? weeklyQuotaRefusal(handoffQuota.provider, trigger, handoffQuota.pick.instanceId)
+        : null;
+      if (handoffQuotaRefusal) {
+        return { status: "failed", retryable: false, output: handoffQuotaRefusal };
       }
       const rendered = resolvePlaceholders(action.promptTemplate ?? "", trigger);
       const handoffNote = typeof rendered === "string" ? rendered.trim() : "";
@@ -4133,6 +4189,16 @@ export function createAutomationService({
       const pickedLegacy = preResolvedInstance
         ?? pickAutomationLaunchAccount(resolvedChat.provider, modelId);
       const legacyInstanceId = pickedLegacy.instanceId;
+      // Re-read weekly quota at the launch boundary (including on retries) so a
+      // long earlier step such as `run-tests` cannot let an agent step start
+      // after the account crossed the weekly brake.
+      const isLocalModel = Boolean(modelDescriptor?.authTypes.length && modelDescriptor.authTypes.every((type) => type === "local"));
+      const stepQuotaRefusal = !isLocalModel
+        ? weeklyQuotaRefusal(resolvedChat.provider, trigger, legacyInstanceId)
+        : null;
+      if (stepQuotaRefusal) {
+        return { status: "failed", retryable: false, output: stepQuotaRefusal };
+      }
       try {
         const session = await agentChatServiceRef.createSession({
           laneId,
@@ -4250,33 +4316,31 @@ export function createAutomationService({
     }
   };
 
-  /** The weekly brake's refusal for a built-in rule's agent steps (`handoff`, `agent-session`), plus the peeked account per action index. */
-  const legacyRuleQuotaRefusal = (
+  /** The weekly brake's refusal for a built-in rule's agent steps (`handoff`, `agent-session`), plus the resolved account per action index. */
+  const legacyRuleQuotaRefusal = async (
     rule: AutomationRule,
     actions: AutomationAction[],
     trigger: TriggerContext,
-  ): { refusal: string | null; instanceByAction: Map<number, AutomationAccountPick> } => {
+  ): Promise<{ refusal: string | null; instanceByAction: Map<number, AutomationAccountPick> }> => {
     const instanceByAction = new Map<number, AutomationAccountPick>();
     for (let index = 0; index < actions.length; index += 1) {
       const action = actions[index]!;
       let provider: string | null = null;
-      let targetModelId: string | null = null;
+      let picked: AutomationAccountPick = { instanceId: null };
       try {
         if (action.type === "handoff") {
-          const target = trimToNull(action.targetModelId);
-          const descriptor = target ? getModelById(target) : undefined;
-          provider = descriptor ? resolveProviderGroupForModel(descriptor) : null;
-          targetModelId = target;
+          const resolved = await resolveLegacyHandoffQuotaAccount(action, trigger);
+          provider = resolved.provider;
+          picked = resolved.pick;
         } else if (action.type === "agent-session") {
           const resolved = resolveAutomationModelDescriptor(rule, action);
           provider = resolved.providerGroup;
-          targetModelId = resolved.modelId;
+          picked = provider ? pickAutomationLaunchAccount(provider, resolved.modelId) : { instanceId: null };
         }
       } catch {
         // An unknown model fails in its own step with its own message.
         provider = null;
       }
-      const picked = provider ? pickAutomationLaunchAccount(provider, targetModelId) : { instanceId: null };
       if (picked.instanceId) instanceByAction.set(index, picked);
       const refusal = provider ? weeklyQuotaRefusal(provider, trigger, picked.instanceId) : null;
       if (refusal) return { refusal, instanceByAction };
@@ -4327,7 +4391,7 @@ export function createAutomationService({
         ? options.preFlightQuotaRefusal
         : options?.quotaChecked
           ? null
-          : legacyRuleQuotaRefusal(rule, actions, trigger).refusal;
+          : (await legacyRuleQuotaRefusal(rule, actions, trigger)).refusal;
       if (quotaRefusal) {
         runStatus = "failed";
         runError = quotaRefusal;
@@ -4358,13 +4422,17 @@ export function createAutomationService({
         // Quota holds must never execute agent steps even when marked `alwaysRun`,
         // while keeping non-agent `alwaysRun` cleanup/notification steps eligible.
         if (aborting && (action.alwaysRun !== true || (heldByQuota && isAgentStep))) continue;
-        // If a quota-held rule runs non-agent `alwaysRun` cleanup work, charge
-        // the event-run slot and run budget just like any executed run.
-        if (!recordedEventSlot) {
-          recordEventRunSlot(rule, trigger);
-          recordedEventSlot = true;
+        // Only charge event-slot accounting and run budget when cleanup work is
+        // actually eligible to execute (never for a step skipped by condition or
+        // safe-test holdback).
+        const skippedBeforeStart = isLegacyActionImmediatelySkipped(action, trigger);
+        if (!skippedBeforeStart) {
+          if (!recordedEventSlot) {
+            recordEventRunSlot(rule, trigger);
+            recordedEventSlot = true;
+          }
+          executedAction = true;
         }
-        executedAction = true;
         const actionId = insertAction(run.id, index, action.type);
         let lastOutput: string | null = null;
         try {
@@ -5522,19 +5590,22 @@ export function createAutomationService({
       const actions = rule.execution?.kind === "built-in"
         ? rule.execution.builtIn?.actions ?? []
         : rule.legacy?.actions ?? [];
-      const legacyQuota = legacyRuleQuotaRefusal(rule, actions, trigger);
+      const legacyQuota = await legacyRuleQuotaRefusal(rule, actions, trigger);
       preResolvedLegacyInstances = legacyQuota.instanceByAction;
       if (legacyQuota.refusal) {
-        const hasNonAgentAlwaysRun = actions.some(
-          (action) => action.alwaysRun === true && action.type !== "agent-session" && action.type !== "handoff",
+        const hasExecutableNonAgentAlwaysRun = actions.some(
+          (action) => action.alwaysRun === true
+            && action.type !== "agent-session"
+            && action.type !== "handoff"
+            && !isLegacyActionImmediatelySkipped(action, trigger),
         );
-        if (!hasNonAgentAlwaysRun) {
-          // Pure quota hold with no cleanup work to run: keep holds uncharged so
-          // account-homed maxRuns rules never publish a spent attempt.
+        if (!hasExecutableNonAgentAlwaysRun) {
+          // Pure quota hold with no executable cleanup work to run: keep holds
+          // uncharged so account-homed maxRuns rules never publish a spent attempt.
           return await runLegacyRule(rule, trigger, null, { preFlightQuotaRefusal: legacyQuota.refusal });
         }
-        // Non-agent `alwaysRun` cleanup work will execute: proceed through normal
-        // budget admission, run-footprint creation, and event-slot accounting.
+        // Executable non-agent `alwaysRun` cleanup work will run: proceed through
+        // normal budget admission, run-footprint creation, and event-slot accounting.
         preFlightLegacyQuotaRefusal = legacyQuota.refusal;
       }
     }
