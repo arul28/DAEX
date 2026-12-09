@@ -1706,6 +1706,9 @@ export function TopBar({
     };
   }, [openConnections, webMode]);
 
+  // The hosted web client's close tears the project's context down on the
+  // computer; the desktop's only unbinds a window, so `closeTabGroups` asks
+  // this only in web-client mode.
   const checkForActiveWorkloads = useCallback(
     async (projectRootPath: string): Promise<boolean> => {
       if (project?.rootPath !== projectRootPath) return true;
@@ -1741,14 +1744,14 @@ export function TopBar({
         if (warnings.length === 0) return true;
 
         const message = [
-          "The following active work items will be terminated:",
+          "This project's work on this computer stops:",
           ...warnings.map((line) => `- ${line}`),
           "",
           "Do you want to continue?",
         ].join("\n");
 
         return await confirmDialog({
-          title: "You are about to close this project.",
+          title: "Closing this project stops its work here.",
           message,
           confirmLabel: "Continue",
           destructive: true,
@@ -2654,8 +2657,8 @@ export function TopBar({
     );
     const otherIds = tabGroups.filter((entry) => entry.id !== group.id).map((entry) => entry.id);
     const rightIds = tabGroups.slice(index + 1).map((entry) => entry.id);
-    // Closing a tab on this machine asks first and checks for running work;
-    // a project on another machine keeps running there, so it closes at once.
+    // Closing a tab asks once per install (the close notice); a project on
+    // another machine keeps running there, so that tab closes at once.
     const closeOptions = machine.isLocal
       ? { confirm: true, checkWorkloads: true, forgetState: true }
       : { confirm: false, checkWorkloads: false, forgetState: true };

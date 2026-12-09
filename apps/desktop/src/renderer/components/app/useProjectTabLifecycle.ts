@@ -10,7 +10,7 @@ import {
 import type { RemoteOpenProjectBinding } from "../../../shared/types";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { useAppStore } from "../../state/appStore";
-import { confirmDialog } from "../ui/dialog/confirm";
+import { confirmProjectTabClose } from "./projectTabCloseNotice";
 import { removeStoredProjectRoute } from "./projectRouteStorage";
 import { activeMachineForGroup, tabOrderKey, type ProjectTabGroup } from "./projectTabGrouping";
 import {
@@ -20,23 +20,6 @@ import {
   type ScreenPoint,
   type TearOffStart,
 } from "./useProjectTabDrag";
-
-function confirmProjectTabRemoval(projectName: string): Promise<boolean> {
-  const label = projectName.trim() || "this project";
-  return confirmDialog({
-    title: `Close "${label}" project tab?`,
-    message: "This does not remove it from Recent Projects or delete any files on disk.",
-    confirmLabel: "Close",
-  });
-}
-
-function confirmProjectTabsRemoval(count: number): Promise<boolean> {
-  return confirmDialog({
-    title: `Close ${count} project tabs?`,
-    message: "This does not remove them from Recent Projects or delete any files on disk.",
-    confirmLabel: "Close",
-  });
-}
 
 /**
  * Everything that changes which tabs a window holds and in what order:
@@ -58,6 +41,7 @@ export function useProjectTabLifecycle({
   openProjectTabRootsRef: MutableRefObject<string[]>;
   openRemoteProjectTabsRef: MutableRefObject<RemoteOpenProjectBinding[]>;
   setTabOrder: Dispatch<SetStateAction<string[]>>;
+  /** Asks before a close would stop work. The hosted web client is the only surface whose close does. */
   checkForActiveWorkloads: (rootPath: string) => Promise<boolean>;
   isProjectBusy: boolean;
   /**
@@ -94,8 +78,8 @@ export function useProjectTabLifecycle({
       if (closing.length === 0) return false;
       if (opts.confirm) {
         const confirmed = closing.length === 1
-          ? await confirmProjectTabRemoval(closing[0]!.displayName)
-          : await confirmProjectTabsRemoval(closing.length);
+          ? await confirmProjectTabClose({ projectName: closing[0]!.displayName })
+          : await confirmProjectTabClose({ count: closing.length });
         if (!confirmed) return false;
       }
 
@@ -109,7 +93,13 @@ export function useProjectTabLifecycle({
           else if (openRemoteKeys.has(machine.bindingKey)) remoteKeys.add(machine.bindingKey);
         }
       }
-      if (opts.checkWorkloads) {
+      // A tab is this window's view of the project. Closing it on the desktop
+      // only unbinds the window: chats, terminals and dev servers keep running
+      // in the background, so there is nothing to warn about and the close is
+      // the one-time notice and nothing else. The hosted web client's close
+      // really does tear the project's context down, and only there is this
+      // check true (see `checkForActiveWorkloads`).
+      if (opts.checkWorkloads && isWebClientMode()) {
         for (const rootPath of localRoots) {
           if (!(await checkForActiveWorkloads(rootPath))) return false;
         }
