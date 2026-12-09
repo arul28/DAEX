@@ -16,7 +16,7 @@
   --adecm-ok: var(--kit-ok, #22c55e);
   --adecm-lamp: var(--adec-lamp-text);
   display: grid;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
   font-size: 11.5px;
   color: var(--kit-text-2);
@@ -30,11 +30,11 @@
 /* The header pill's popover: wider than a menu, never a modal. */
 .adecm-popover { width: 392px; max-width: calc(100vw - 24px); max-height: calc(100vh - 64px); padding: 0 !important; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; }
 .adecm-popover .adecm-card { padding: 0 0 8px; }
-.adecm-popover .adecm-body { padding: 0 10px; display: grid; gap: 8px; min-width: 0; }
+.adecm-popover .adecm-body { padding: 0 10px; display: grid; gap: 6px; min-width: 0; }
 
 /* The hero's strip sits beside the header, inside the card's side padding. */
-.adecm-card > .adecm-body-block,
-.adecm-card > .adecm-pad { margin: 0 10px; }
+.adecm-card > .adecm-body-block { margin: 0 10px; }
+.adecm-strip-block { display: grid; gap: 4px; }
 /* Embedded (Manage lane, Settings): a framed card in the page. */
 .adecm-embed {
   padding-bottom: 10px;
@@ -43,14 +43,15 @@
   background: var(--adecm-tile);
   box-shadow: inset 0 0 0 1px var(--adecm-hair);
 }
-.adecm-embed .adecm-body { padding: 0 10px; display: grid; gap: 8px; min-width: 0; }
+.adecm-embed .adecm-body { padding: 0 10px; display: grid; gap: 6px; min-width: 0; }
 
 /* ── Header ───────────────────────────────────────────────────────────── */
 .adecm-head {
   position: relative;
-  display: grid;
-  gap: 6px;
-  padding: 12px 12px 10px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 10px 10px 12px;
   color: #ece8ff;
   background: linear-gradient(135deg, #161036 0%, #25154e 100%);
   box-shadow: inset 0 -1px 0 rgba(244, 114, 182, 0.32);
@@ -95,29 +96,35 @@
 }
 [data-theme="light"] .adecm-head { box-shadow: inset 0 -1px 0 rgba(219, 39, 119, 0.3), 0 1px 0 rgba(26, 22, 48, 0.08); }
 
-.adecm-head-row { position: relative; z-index: 1; display: flex; align-items: center; gap: 10px; min-width: 0; }
 .adecm-badge {
+  position: relative;
+  z-index: 1;
   flex: none;
   display: grid;
   place-items: center;
-  width: 36px;
-  height: 36px;
-  border-radius: 9px;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
   color: #f3efff;
   background: linear-gradient(160deg, rgba(255, 255, 255, 0.12), rgba(255, 255, 255, 0.03));
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12);
 }
 .adecm-head[data-variant="mac"] .adecm-badge { background: linear-gradient(160deg, #3a3946, #1f1e28); }
-.adecm-head-who { flex: 1 1 auto; display: grid; min-width: 0; line-height: 1.3; }
-.adecm-head-who > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.adecm-head-who b { font-size: 13px; font-weight: 600; color: #fff; letter-spacing: -0.005em; }
-.adecm-head-specs { font-size: 11px; color: rgba(236, 232, 255, 0.78); }
-.adecm-head-who small { font-size: 11px; color: rgba(236, 232, 255, 0.56); }
-.adecm-head-side { flex: none; display: inline-flex; align-items: center; gap: 4px; align-self: flex-start; }
+.adecm-head-main { position: relative; z-index: 1; flex: 1 1 auto; display: grid; gap: 2px; min-width: 0; }
+.adecm-head-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.adecm-head-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 600; line-height: 20px; color: #fff; letter-spacing: -0.005em; }
+.adecm-head-sub { font-size: 11px; line-height: 16px; }
+.adecm-head-meta { flex: 1 1 auto; display: flex; align-items: center; gap: 5px; min-width: 0; overflow: hidden; white-space: nowrap; color: rgba(236, 232, 255, 0.74); }
+.adecm-head-spec { flex: none; display: inline-flex; align-items: center; gap: 5px; }
+.adecm-head-sep { flex: none; opacity: 0.5; }
+.adecm-head-lane { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: rgba(236, 232, 255, 0.56); }
+.adecm-head-run { flex: none; display: inline-flex; align-items: center; gap: 6px; max-width: 52%; min-width: 0; color: rgba(236, 232, 255, 0.8); }
+.adecm-head-run-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .adecm-state {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  flex: none;
   height: 20px;
   padding: 0 8px;
   border-radius: 999px;
@@ -135,7 +142,6 @@
 .adecm-state[data-power="stopping"] i { background: var(--adec-400); }
 .adecm-state[data-power="trouble"] i { background: #f87171; }
 .adecm-state[data-power="warn"] i { background: #fbbf24; }
-.adecm-head-run { position: relative; z-index: 1; display: flex; align-items: center; gap: 7px; padding-left: 46px; font-size: 11px; color: rgba(236, 232, 255, 0.78); }
 .adecm-lamps { display: inline-flex; gap: 3px; }
 .adecm-lamps i { width: 6px; height: 7px; border-radius: 1.5px; background: var(--adec-lamp); box-shadow: 0 0 6px rgba(255, 210, 122, 0.45); }
 .adecm-refresh { width: 20px; height: 20px; padding: 0 !important; border-radius: 6px; color: rgba(236, 232, 255, 0.7) !important; }
@@ -148,12 +154,12 @@
   display: grid;
   gap: 3px;
   min-width: 0;
-  padding: 7px 8px 6px;
+  padding: 6px 8px;
   border-radius: 8px;
   background: var(--adecm-tile);
   box-shadow: inset 0 0 0 1px var(--adecm-hair);
 }
-.adecm-tile-label { font-size: 9.5px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--kit-text-3); }
+.adecm-tile-label { font-size: 10.5px; font-weight: 500; color: var(--kit-text-3); }
 .adecm-tile-value { font-size: 13px; font-weight: 600; color: var(--color-fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .adecm-tile-sub { font-size: 10px; color: var(--kit-text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .adecm-tile[data-tone="warn"] .adecm-tile-value { color: var(--adecm-warn); }
@@ -197,23 +203,26 @@
   color: var(--kit-text-3);
 }
 .adecm-hairline-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.adecm-hairline-actions { flex: none; display: inline-flex; gap: 4px; margin-left: auto; }
+/* What uses the disk, then its actions: they drop under it, at the right, when the card is too narrow for one line. */
+.adecm-strip-block > .adecm-hairline { flex-wrap: wrap; row-gap: 4px; border-top: 0; padding-top: 0; }
+.adecm-strip-block > .adecm-hairline > .adecm-hairline-text { flex: 0 1 auto; }
 
-/* ── Rate strip ───────────────────────────────────────────────────────── */
-.adecm-rate { display: grid; gap: 2px; padding: 7px 9px; border-radius: 8px; background: var(--adecm-tile); box-shadow: inset 0 0 0 1px var(--adecm-hair); }
-.adecm-rate-top { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
-.adecm-rate-top b { font-size: 14px; font-weight: 650; color: var(--color-fg); white-space: nowrap; }
-.adecm-rate[data-reduced] .adecm-rate-top b { color: var(--adecm-lamp); }
-.adecm-rate-top s { font-size: 11px; color: var(--kit-text-3); white-space: nowrap; }
-.adecm-rate p { margin: 0; font-size: 11px; line-height: 1.4; color: var(--kit-text-3); }
-
-/* ── Bento ────────────────────────────────────────────────────────────── */
-.adecm-bento { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
-.adecm-bento-tile { display: grid; align-content: start; gap: 3px; min-width: 0; padding: 7px 9px; border-radius: 8px; background: var(--adecm-tile); box-shadow: inset 0 0 0 1px var(--adecm-hair); }
-.adecm-bento-tile b { font-size: 13px; font-weight: 600; color: var(--color-fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.adecm-bento-tile[data-lamp] b { color: var(--adecm-lamp); }
-.adecm-bento-tile[data-tone="warn"] b { color: var(--adecm-warn); }
-.adecm-bento-tile[data-tone="crit"] b { color: var(--adecm-crit); }
-.adecm-bento-tile small { font-size: 10.5px; color: var(--kit-text-3); line-height: 1.35; }
+/* ── Cost row: two or three figures side by side, one quiet note ──────── */
+.adecm-cost { display: grid; gap: 4px; padding: 7px 9px; border-radius: 8px; background: var(--adecm-tile); box-shadow: inset 0 0 0 1px var(--adecm-hair); }
+.adecm-cost-cells { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 10px; }
+.adecm-cost-cell { display: grid; align-content: start; gap: 1px; min-width: 0; }
+.adecm-cost-cell + .adecm-cost-cell { padding-left: 10px; box-shadow: inset 1px 0 0 var(--adecm-hair); }
+/* A long value ("0.5 credits a minute", "Starting. No credits until it is on.") wraps in balanced lines, never clipped. */
+.adecm-cost-cell b { display: block; min-width: 0; overflow-wrap: anywhere; text-wrap: balance; line-height: 1.25; font-size: 13px; font-weight: 600; color: var(--color-fg); }
+.adecm-cost-cell b s { margin-left: 5px; font-size: 10.5px; font-weight: 500; color: var(--kit-text-3); }
+.adecm-cost-cell > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10.5px; color: var(--kit-text-3); }
+.adecm-cost-cell > .adecm-meter { margin-top: 3px; height: 3px; }
+.adecm-cost-cell[data-lamp] b { color: var(--adecm-lamp); }
+.adecm-cost-cell[data-tone="warn"] b { color: var(--adecm-warn); }
+.adecm-cost-cell[data-tone="crit"] b { color: var(--adecm-crit); }
+.adecm-cost-note { display: flex; align-items: baseline; gap: 8px; min-width: 0; padding-top: 4px; border-top: 1px solid var(--adecm-hair); font-size: 10.5px; color: var(--kit-text-3); }
+.adecm-cost-note > span { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* GitHub safety when all is well: one quiet line. */
 .adecm-safe { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 11px; color: var(--kit-text-2); }
@@ -240,11 +249,11 @@
 .adecm-bar small { font-size: 10.5px; color: var(--kit-text-3); }
 
 /* ── Inspector ────────────────────────────────────────────────────────── */
-.adecm-inspector { display: grid; gap: 6px; border-top: 1px solid var(--adecm-hair); padding-top: 4px; }
+.adecm-inspector { display: grid; gap: 6px; border-top: 1px solid var(--adecm-hair); padding-top: 2px; }
 .adecm-inspector-toggle { justify-self: start; font-size: 11px !important; color: var(--kit-text-3) !important; }
 .adecm-inspector-toggle svg[data-open] { transform: rotate(90deg); }
 .adecm-inspector-body { display: grid; gap: 8px; }
-.adecm-group h4 { margin: 0 0 3px; font-size: 9.5px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--kit-text-3); }
+.adecm-group h4 { margin: 0 0 3px; font-size: 10.5px; font-weight: 600; color: var(--kit-text-2); }
 .adecm-group dl { display: grid; gap: 2px; margin: 0; }
 .adecm-group dl > div { display: grid; grid-template-columns: 118px minmax(0, 1fr); gap: 8px; font-size: 11px; line-height: 1.45; }
 .adecm-group dt { color: var(--kit-text-3); }

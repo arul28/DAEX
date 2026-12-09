@@ -227,19 +227,9 @@ export function cloudLaneStatusModel(input: {
     const bad = macPhase === "start_failed" || macPhase === "drive_lost";
     if (sentence) alerts.push({ key: "mac", text: sentence, tone: bad ? "warn" : null });
   }
-  if (power === "awake" && status) {
-    if (status.restarts != null && status.restarts > 0) {
-      alerts.push({
-        key: "restarts",
-        text: status.restarts === 1 ? `Restarted once since it ${isMac ? "started" : "woke"}` : `Restarted ${status.restarts} times since it ${isMac ? "started" : "woke"}`,
-        tone: "warn",
-      });
-    }
-    if (status.outOfMemory || status.memory === "critical") {
-      alerts.push({ key: "memory", text: "It ran out of memory", tone: "crit", hint: isMac ? undefined : "A bigger size has more memory." });
-    } else if (status.memory === "pressure") {
-      alerts.push({ key: "memory", text: "Memory is running low", tone: "warn", hint: isMac ? undefined : "A bigger size has more memory." });
-    }
+  // Only what needs a person: running out of memory (a restart count and memory pressure show in the card's tiles and inspector).
+  if (power === "awake" && (status?.outOfMemory || status?.memory === "critical")) {
+    alerts.push({ key: "memory", text: "It ran out of memory", tone: "crit", hint: isMac ? undefined : "A bigger size has more memory." });
   }
 
   // Its disk, only when it runs low (the card's gauge shows it otherwise). A running Mac's drive as this run's brain reported it (the

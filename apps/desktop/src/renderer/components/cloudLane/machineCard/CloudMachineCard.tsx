@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { ArrowSquareOut, Broom, CheckCircle, Clock, Cloud, Cpu, Desktop, Moon, Package, SunHorizon, Trash, Warning, WarningOctagon } from "@phosphor-icons/react";
+import { useEffect, useState, type ReactNode } from "react";
+import { ArrowSquareOut, ArrowsOutLineVertical, Broom, CheckCircle, Clock, Cloud, Cpu, Desktop, Moon, Package, SunHorizon, Trash, Warning, WarningOctagon } from "@phosphor-icons/react";
 import {
   cloudCatalogOf,
   describeCloudSleepPolicy,
@@ -29,7 +29,7 @@ import {
   cloudPillStateWord,
   cloudRunCostMilli,
   cloudTelemetryGauges,
-  creditsBentoOf,
+  cloudCreditsOf,
   FULL_PRICE_WORK_WORDS,
   gbNumber,
   idleStopText,
@@ -37,30 +37,30 @@ import {
   machineDiagnosticsText,
   macRailIndex,
   pressureText,
-  rateStripOf,
+  cloudRateOf,
   runCostWords,
   runwayText,
   toneOfPressure,
   uptimeLine,
-  type RateStripModel,
+  type DiskSegment,
+  type CloudRateModel,
   type TelemetryGauge,
 } from "./cloudMachineCardModel";
 import {
   ActionDock,
   AlertBanner,
-  Bento,
   CardButton,
   CardFooter,
   CopyValue,
+  CostRow,
   DuskHeader,
   HairlineRow,
   Inspector,
   InspectorGroup,
-  RateStrip,
   TelemetryStrip,
-  type BentoTile,
+  type CostCell,
 } from "./CloudMachineCardParts";
-import { AppleGlyph, PenguinBadge } from "./CloudOsBadge";
+import { AppleGlyph, LinuxGlyph } from "./CloudOsBadge";
 
 /**
  * The Dusk Cloud Machine card for a DAEX Cloud Linux computer or Mac: the
@@ -117,12 +117,15 @@ function CloudMachineHero({
   onRefresh,
   refreshing,
   diskParts = true,
+  storageActions = null,
 }: {
   facts: CloudMachineFacts;
   now: number;
   onRefresh?: () => void;
   refreshing?: boolean;
   diskParts?: boolean;
+  /** Clear caches and Grow disk, at the end of the disk's line. */
+  storageActions?: ReactNode;
 }) {
   const identity = cloudMachineIdentity(facts);
   const awake = facts.power === "awake";
@@ -138,11 +141,11 @@ function CloudMachineHero({
       <DuskHeader
         variant={facts.os}
         resting={facts.power === "asleep"}
-        badge={facts.os === "mac" ? <AppleGlyph size={20} /> : <PenguinBadge size={30} />}
+        badge={facts.os === "mac" ? <AppleGlyph size={17} /> : <LinuxGlyph size={19} />}
         title={identity.title}
         specs={identity.tier ? (
-          <span className="inline-flex items-center gap-1.5">
-            <CloudSizeIcon tier={identity.tier.id} size={13} />
+          <span className="adecm-head-spec">
+            <CloudSizeIcon tier={identity.tier.id} size={12} />
             {identity.specs}
           </span>
         ) : identity.specs || null}
@@ -154,22 +157,27 @@ function CloudMachineHero({
         onRefresh={onRefresh}
         refreshing={refreshing}
       />
-      <CloudMachineStrip facts={facts} gauges={gauges} now={now} diskParts={diskParts} />
+      <CloudMachineStrip facts={facts} gauges={gauges} now={now} diskParts={diskParts} storageActions={storageActions} />
     </>
   );
 }
 
-/** The 3-up strip, and under it what uses the disk on one hairline line. */
-function CloudMachineStrip({ facts, gauges, now, diskParts }: { facts: CloudMachineFacts; gauges: TelemetryGauge[]; now: number; diskParts: boolean }) {
+/** A disk part's short name, so the parts and the disk's actions share one line. */
+const DISK_PART_SHORT: Partial<Record<DiskSegment["kind"], string>> = { repository: "Repo", dependencies: "Deps", caches: "Caches" };
+
+/** The 3-up strip, and under it what uses the disk on one line, with Clear caches and Grow disk at its end. */
+function CloudMachineStrip({ facts, gauges, now, diskParts, storageActions }: { facts: CloudMachineFacts; gauges: TelemetryGauge[]; now: number; diskParts: boolean; storageActions: ReactNode }) {
   const disk = gauges.find((gauge) => gauge.key === "disk");
   const parts = diskParts ? disk?.segments ?? [] : [];
+  const shown = parts.slice(0, 4).map((part) => `${DISK_PART_SHORT[part.kind] ?? part.label} ${gbNumber(part.gb)}`);
   return (
-    <div className="adecm-body-block" style={{ display: "grid", gap: 6 }}>
+    <div className="adecm-body-block adecm-strip-block">
       <TelemetryStrip gauges={gauges} />
-      {parts.length ? (
+      {shown.length || storageActions ? (
         <HairlineRow
-          parts={parts.slice(0, 4).map((part) => `${part.kind === "caches" ? "Caches" : part.label} ${gbNumber(part.gb)} GB`)}
-          title={parts.map((part) => `${part.label}: ${gbNumber(part.gb)} GB${part.clearable ? " (safe to clear)" : ""}`).join("\n")}
+          parts={shown.length ? [`${shown.join(" · ")} GB`] : []}
+          title={parts.map((part) => `${part.label}: ${gbNumber(part.gb)} GB${part.clearable ? " (safe to clear)" : ""}`).join("\n") || undefined}
+          aside={storageActions ? <span className="adecm-hairline-actions">{storageActions}</span> : null}
         />
       ) : null}
       {facts.os === "mac" && facts.power === "asleep" && facts.box?.mac?.drive ? (
@@ -238,6 +246,8 @@ export type CloudMachineCardActions = {
   onViewScreen?: () => void;
   onShowJob?: () => void;
   onClearCaches?: () => void;
+  /** A Linux computer whose disk can grow (`cloudMachineAllows(machine, "disk_grow")`): the size dialog on the disk. */
+  onGrowDisk?: () => void;
   onRetryStatus?: () => void;
 };
 
@@ -282,57 +292,76 @@ export function CloudMachineCard({
   const listed = cloudComputerPriceOf(account, facts.instanceId);
   const rateMilliPerHour = status?.runCost?.rateMilliPerHour ?? (awake && listed ? listed.rateMilli : null);
   const held = heldIdleEntry(idle);
-  const credits = creditsBentoOf(account, words);
+  const credits = cloudCreditsOf(account, words);
   const awakeSince = awake ? status?.awakeSince ?? box?.awakeSinceMs ?? null : null;
   const rail = mac ? macRailIndex(facts.macPhase, facts.power) : null;
   const clearable = clearableGbOf(box?.diskUsage);
 
-  // The price strip: the rate now with its label, the other price struck, why; resting, what it costs now (nothing).
-  const rate = ((): RateStripModel | null => {
+  // The rate now: the price with its unit, the other price struck, and why. Resting, nothing (and what it costs when on).
+  const rate = ((): CloudRateModel | null => {
     // A Mac's price comes an hour from the server; it reads a minute.
-    if (awake && listed) return rateStripOf(mac ? cloudMacPricePerMinute(listed) : listed, view, words, mac ? "min" : "hr", model.price?.why ?? null);
+    if (awake && listed) return cloudRateOf(mac ? cloudMacPricePerMinute(listed) : listed, view, words, mac ? "min" : "hr", model.price?.why ?? null);
     if (awake && model.price) return { rate: model.price.text, struck: null, note: model.price.why, reduced: model.price.reduced === true };
     if (facts.power === "asleep") {
       const whenOn = model.restingLines.find((line) => line.key === "start")?.detail ?? null;
-      return { rate: mac ? "0 credits/min while stopped" : "0 credits/hr while asleep", struck: null, note: whenOn, reduced: false };
+      return { rate: mac ? "0 credits/min" : "0 credits/hr", struck: null, note: whenOn, reduced: false };
     }
     if (model.price) return { rate: model.price.text, struck: null, note: model.price.why, reduced: false };
     return null;
   })();
+  const runway = awake && credits ? runwayText(credits.leftMilli, rateMilliPerHour) : null;
 
-  // The bento: this run and this period, then the account's credits and the runway at this rate.
-  const tiles: BentoTile[] = [];
+  // The cost row: the rate, this run (or this period while it rests), the credits left.
+  const cells: CostCell[] = [];
+  if (rate) {
+    cells.push({
+      key: "rate",
+      // Waking, queued or stopping, the value is the phase's price sentence, not a rate.
+      label: facts.power === "asleep" ? (mac ? "While stopped" : "While asleep") : awake ? "Rate now" : "Now",
+      value: rate.rate,
+      struck: rate.struck,
+      lamp: rate.reduced,
+    });
+  }
   if (awake) {
-    tiles.push({
+    cells.push({
       key: "run",
-      label: "Cost of this run",
+      label: status?.runCost?.estimated || !status?.runCost ? "This run (estimate)" : "This run",
       value: <TickingRunCost status={status} awakeSince={awakeSince} rateMilliPerHour={rateMilliPerHour} words={words} />,
-      sub: [
-        status?.runCost?.estimated || !status?.runCost ? "estimate" : null,
-        box?.usedMilli != null ? `${words.milli(box.usedMilli)} this period` : null,
-      ].filter(Boolean).join(" · ") || null,
+      title: box?.usedMilli != null ? `${words.milli(box.usedMilli)} used by this computer this period` : undefined,
       lamp: rate?.reduced === true,
     });
   } else if (box?.usedMilli != null) {
-    tiles.push({ key: "period", label: "This period", value: words.milli(box.usedMilli), sub: "Used by this computer" });
+    cells.push({ key: "period", label: "This period", value: words.milli(box.usedMilli), title: "Used by this computer this period" });
   }
   if (credits) {
-    tiles.push({
+    cells.push({
       key: "credits",
-      label: "Credits left",
-      value: credits.left,
+      label: runway ? `${runway} at this rate` : credits.periodText,
+      value: `${credits.left} left`,
+      title: [credits.periodText, runway ? `${runway} left at this rate` : null].filter(Boolean).join(" · "),
       ratio: credits.ratio,
       tone: credits.tone,
-      sub: [credits.periodText, awake ? runwayText(credits.leftMilli, rateMilliPerHour) : null].filter(Boolean).join(" · "),
     });
   }
 
-  // Alerts: the model's (trouble and the server's sentences), promoted under the header with their actions.
-  // Resting, the model moves "not on GitHub yet" into its short lines: it stays a promoted alert here.
-  const alerts = [...model.alerts, ...model.restingLines.filter((line) => line.key === "work")].filter((line) => line.key !== "work" || !idle);
+  // Banners only for what needs a person (warn or crit): the rest of the model's lines are one quiet line each.
+  // Resting, the model moves "not on GitHub yet" into its short lines: it stays a banner here.
+  const lines = [...model.alerts, ...model.restingLines.filter((line) => line.key === "work")].filter((line) => line.key !== "work" || !idle);
+  const alerts = lines.filter((line) => line.tone === "warn" || line.tone === "crit");
+  const notes = lines.filter((line) => line.tone !== "warn" && line.tone !== "crit");
+  const diskAlert = alerts.some((line) => line.key === "disk");
   const restingSummary = model.resting
     ? model.restingLines.filter((line) => line.key === "kept" || line.key === "start").map((line) => line.text.replace(/\.$/, ""))
     : [];
+  // The disk's own actions sit at the end of its line, unless the disk banner already offers them.
+  const clearOffer = !mac && clearable > 0 && actions.onClearCaches ? actions.onClearCaches : undefined;
+  const storageActions = diskAlert || (!clearOffer && !actions.onGrowDisk) ? null : (
+    <>
+      {clearOffer ? <CardButton data-size="sm" onClick={clearOffer} title="Deletes package and build caches"><Broom size={12} aria-hidden="true" />Clear {gbNumber(clearable)} GB</CardButton> : null}
+      {actions.onGrowDisk ? <CardButton data-size="sm" onClick={actions.onGrowDisk}><ArrowsOutLineVertical size={12} aria-hidden="true" />Grow disk</CardButton> : null}
+    </>
+  );
   const work = box?.laneWork ?? null;
   const ignored = box?.ignoredFiles ?? null;
   // Built on the click, with the clock of that moment.
@@ -357,7 +386,7 @@ export function CloudMachineCard({
 
   return (
     <div className="adecm-card" data-os={facts.os}>
-      <CloudMachineHero facts={facts} now={now} onRefresh={onRefresh} refreshing={refreshing} />
+      <CloudMachineHero facts={facts} now={now} onRefresh={onRefresh} refreshing={refreshing} storageActions={storageActions} />
       <div className="adecm-body">
         {model.setup ? <AlertBanner id="setup" tone="info" icon={<Cloud size={13} weight="bold" />} title="Setting up the lane" detail={model.setup} /> : null}
         {model.job ? (
@@ -384,8 +413,15 @@ export function CloudMachineCard({
           />
         ) : null}
         {alerts.map((line) => (
-          <StatusAlert key={line.key} line={line} onResize={line.key === "memory" ? actions.onResize : undefined} onClear={line.key === "disk" && clearable > 0 ? actions.onClearCaches : undefined} />
+          <StatusAlert
+            key={line.key}
+            line={line}
+            onResize={line.key === "memory" ? actions.onResize : undefined}
+            onClear={line.key === "disk" ? clearOffer : undefined}
+            onGrowDisk={line.key === "disk" ? actions.onGrowDisk : undefined}
+          />
         ))}
+        {statusFailed && !loading ? <StatusReadFailed onRetry={actions.onRetryStatus} /> : null}
         {rail ? (
           <div className="adecm-rail" aria-label="Where the Mac is">
             <ol>
@@ -393,21 +429,14 @@ export function CloudMachineCard({
                 <li key={step} data-step={index < rail.index ? "done" : index === rail.index ? "now" : undefined}>{step}</li>
               ))}
             </ol>
-            <p>{rail.index === 3 ? "Saving its drive · the lane and its build caches are kept" : `0 credits while starting · ready ${CLOUD_MAC_START_WORDS}`}</p>
+            <p>{notes[0]?.text ?? (rail.index === 3 ? "Saving its drive · the lane and its build caches are kept" : `0 credits while starting · ready ${CLOUD_MAC_START_WORDS}`)}</p>
           </div>
         ) : null}
         {loading && !box ? <p className="adecm-muted" role="status">Reading its status…</p> : null}
-        {statusFailed && !loading ? <StatusReadFailed onRetry={actions.onRetryStatus} /> : null}
+        {(rail ? notes.slice(1) : notes).map((line) => <HairlineRow key={line.key} parts={[line.text]} />)}
         {awake && model.stops ? <HairlineRow parts={[model.stops]} /> : null}
         {restingSummary.length ? <HairlineRow parts={restingSummary} /> : null}
-        {rate ? <RateStrip rate={rate.rate} struck={rate.struck} note={rate.note} reduced={rate.reduced} onManageAds={view?.available ? actions.onManageAds ?? null : null} /> : null}
-        <Bento tiles={tiles} />
-        {!mac && clearable > 0 && actions.onClearCaches && !alerts.some((line) => line.key === "disk") ? (
-          <HairlineRow
-            parts={[`${gbNumber(clearable)} GB of package and build caches can go`]}
-            aside={<CardButton data-size="sm" onClick={actions.onClearCaches}><Broom size={12} aria-hidden="true" />Clear {gbNumber(clearable)} GB caches</CardButton>}
-          />
-        ) : null}
+        <CostRow cells={cells} note={rate?.note ?? null} onManageAds={view?.available ? actions.onManageAds ?? null : null} />
         {work && !work.unpushed ? (
           <div className="adecm-safe" title={`Checked ${formatAgo(work.checkedAt, now)}`}>
             <CheckCircle size={13} weight="fill" aria-hidden="true" />
@@ -512,10 +541,13 @@ function StatusReadFailed({ onRetry }: { onRetry?: () => void }) {
 }
 
 /** One of the model's alert lines, promoted to a banner with its action. */
-function StatusAlert({ line, onResize, onClear }: { line: CloudLaneStatusLine; onResize?: () => void; onClear?: () => void }) {
-  const tone = line.tone === "crit" ? "crit" : line.tone === "warn" ? "warn" : "info";
-  const title = line.key === "memory" && line.tone === "crit" ? "Out of memory" : line.text;
-  const detail = line.key === "memory" && line.tone === "crit" ? line.hint ?? null : line.detail ?? line.hint ?? null;
+/** A warn or crit status line as a banner (the card shows only these as banners). */
+function StatusAlert({ line, onResize, onClear, onGrowDisk }: { line: CloudLaneStatusLine; onResize?: () => void; onClear?: () => void; onGrowDisk?: () => void }) {
+  const tone = line.tone === "crit" ? "crit" : "warn";
+  // Memory is only ever an alert when it ran out (`cloudLaneStatusModel`).
+  const memory = line.key === "memory";
+  const title = memory ? "Out of memory" : line.text;
+  const detail = memory ? line.hint ?? null : line.detail ?? line.hint ?? null;
   return (
     <AlertBanner
       id={line.key}
@@ -526,6 +558,7 @@ function StatusAlert({ line, onResize, onClear }: { line: CloudLaneStatusLine; o
       actions={[
         ...(onResize ? [{ label: "Resize", onClick: onResize }] : []),
         ...(onClear ? [{ label: "Clear caches", onClick: onClear, icon: <Broom size={12} aria-hidden="true" /> }] : []),
+        ...(onGrowDisk ? [{ label: "Grow disk", onClick: onGrowDisk, icon: <ArrowsOutLineVertical size={12} aria-hidden="true" /> }] : []),
       ]}
     />
   );

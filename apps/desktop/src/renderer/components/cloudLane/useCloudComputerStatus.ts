@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { CloudComputerStatus } from "../../../shared/adeCloud";
+import { reportCloudPollFailure } from "./cloudPollFailures";
 
 /**
  * A lane computer's live status (`window.ade.cloud.computerStatus`), read
@@ -84,7 +85,7 @@ export function useCloudComputerStatus(instanceId: string): CloudComputerStatusR
       },
       (error: unknown) => {
         // The card still shows what the list and the account say, with "Try again".
-        console.warn("[cloud] reading a lane computer's status failed", error);
+        reportCloudPollFailure("computer_status", error);
         if (live) setState((current) => ({ id: instanceId, status: current.id === instanceId ? current.status : null, loading: false, refreshing: false, failed: true }));
       },
     );

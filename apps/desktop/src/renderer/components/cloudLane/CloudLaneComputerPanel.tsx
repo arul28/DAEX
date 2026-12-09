@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from "react";
-import { ArrowSquareOut, Clock, Cpu, Moon, Package, Trash } from "@phosphor-icons/react";
+import { ArrowSquareOut, ArrowsOutLineVertical, Clock, Cpu, Moon, Package, Trash } from "@phosphor-icons/react";
 import { idleCleanupWhen } from "../../../shared/adeCloud";
+import { cloudLaneJobIsLive } from "../../../shared/cloudLaneLife";
 import type { TerminalSessionSummary } from "../../../shared/types";
 import type { OpenProjectBinding } from "../../../shared/types/core";
 import { navigateToAppTarget } from "../../lib/openExternal";
@@ -8,12 +9,13 @@ import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import { rootAppStoreApi, useRootAppStore } from "../../state/appStore";
 import { useCloudAccount } from "../../state/cloudAccountStore";
 import { refreshCloudMachines } from "../remoteTargets/useCloudMachines";
-import { CloudTierChangeDialog } from "./CloudTierChangeDialog";
+import { CloudTierChangeDialog, type CloudSizeDialogMode } from "./CloudTierChangeDialog";
 import { keepLaneComputer, sleepLaneComputer } from "./CloudLaneHeaderButton";
-import { cloudLaneChangesAvailable, cloudLaneComputerOfLane, cloudLaneMovesAvailable } from "./cloudLaneActions";
+import { cloudLaneChangesAvailable, cloudLaneComputerOfLane, cloudLaneGrowDiskOffered, cloudLaneMovesAvailable } from "./cloudLaneActions";
 import { cloudLanePower } from "./cloudLaneStatus";
 import { CloudMachineHeroLive } from "./machineCard/CloudMachineCard";
 import { useCloudLanePendingPower } from "./cloudLanePendingPower";
+import { cloudLaneJobFor, useCloudLaneJobs } from "./cloudLaneStores";
 import { cloudMachineAllows, cloudMacOfferOf } from "../../../shared/cloudMac";
 import { freeCloudLaneWithConfirm } from "./deleteCloudLane";
 import { canDeleteIdleComputerAnyway, deleteIdleComputerAnyway, heldIdleEntry, heldIdleSentences } from "./cloudIdleHeld";
@@ -52,11 +54,15 @@ export function CloudLaneComputerPanel({
     ...Object.values(state.sessionsCacheByProject).flat(),
     ...Object.values(state.crossMachineLanesByMachineId).flatMap((entry) => entry.sessions),
   ], laneId)).split(" ").filter(Boolean).length;
-  const [sizing, setSizing] = useState(false);
+  // The size dialog: every size, or the disk at the size it has (Grow disk).
+  const [sizing, setSizing] = useState<CloudSizeDialogMode | null>(null);
   const [freeing, setFreeing] = useState(false);
   const [deletingAnyway, setDeletingAnyway] = useState(false);
   // A stop asked for here or in the chat header: no second one while it runs.
   const pendingPower = useCloudLanePendingPower(computer?.instanceId);
+  // A size change or move running for this lane: no Grow disk beside it (the server runs one change at a time).
+  const jobs = useCloudLaneJobs(computer != null);
+  const job = computer ? cloudLaneJobFor(jobs, { instanceId: computer.instanceId, laneId }) : null;
   if (!computer) {
     return <p className="adecl-muted">{BRAND.NAME} can&apos;t find this lane&apos;s computer right now. Open the {BRAND.CLOUD_NAME} page to see it.</p>;
   }
@@ -121,7 +127,13 @@ export function CloudLaneComputerPanel({
         ) : null}
         {(life || cloudLaneMovesAvailable()) && cloudMachineAllows(computer, "resize") ? (
           <ManageRow icon={<Cpu size={14} />} title="Size" hint="More CPU and memory use credits faster.">
-            <button type="button" className="kit-btn" data-size="sm" onClick={() => setSizing(true)}>Change size</button>
+            <button type="button" className="kit-btn" data-size="sm" onClick={() => setSizing("size")}>Change size</button>
+          </ManageRow>
+        ) : null}
+        {/* A Linux computer's disk grows at the size it has; a Mac's drive can't (the server refuses `disk_grow`). */}
+        {cloudLaneGrowDiskOffered({ machine: computer, mac, ready: power !== "trouble" && computer.state !== "deleting", changing: job != null && cloudLaneJobIsLive(job) }) ? (
+          <ManageRow icon={<ArrowsOutLineVertical size={14} />} title="Disk" hint="More room for its repo, dependencies and caches. A disk can't shrink.">
+            <button type="button" className="kit-btn" data-size="sm" onClick={() => setSizing("disk")}>Grow disk</button>
           </ManageRow>
         ) : null}
         {mac ? (
@@ -166,7 +178,7 @@ export function CloudLaneComputerPanel({
           </ManageRow>
         ) : null}
       </ul>
-      {sizing ? <CloudTierChangeDialog instanceId={computer.instanceId} laneName={laneName} onClose={() => setSizing(false)} /> : null}
+      {sizing ? <CloudTierChangeDialog instanceId={computer.instanceId} laneName={laneName} initialMode={sizing} onClose={() => setSizing(null)} /> : null}
     </div>
   );
 }

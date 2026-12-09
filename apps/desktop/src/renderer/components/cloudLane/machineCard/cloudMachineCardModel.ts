@@ -77,7 +77,7 @@ function cpuGauge({ status, box, mac, awake }: GaugeInput): TelemetryGauge {
     const state = awake ? "not reported yet" : "asleep";
     return {
       key: "cpu", label: "CPU", value: null, ratio: null, tone: null, history: null, tick: null, segments: null,
-      sub: coreText ? `${coreText} · ${state}` : state[0]!.toUpperCase() + state.slice(1),
+      sub: state[0]!.toUpperCase() + state.slice(1),
       title: "CPU: no reading from this run yet",
     };
   }
@@ -85,7 +85,7 @@ function cpuGauge({ status, box, mac, awake }: GaugeInput): TelemetryGauge {
     key: "cpu",
     label: "CPU",
     value: `${Math.round(percent)}%`,
-    sub: [coreText, history ? "last hour" : null].filter(Boolean).join(" · ") || "now",
+    sub: history ? "Last hour" : "Now",
     ratio: percent / 100,
     tone: worse(toneOfPressure(status?.verdicts?.cpu), toneOfRatio(percent / 100)),
     history,
@@ -149,7 +149,7 @@ function linuxDiskGauge({ status, box, awake }: GaugeInput): TelemetryGauge {
     usedGb,
     limitGb,
     verdict: awake ? toneOfPressure(status?.verdicts?.disk) : null,
-    sub: (tone) => (tone === "crit" ? "Almost full" : segments ? "Hover for parts" : "Used"),
+    sub: (tone) => (tone === "crit" ? "Almost full" : usedGb != null && limitGb ? `${gbNumber(Math.max(0, limitGb - usedGb))} GB free` : "Used"),
     segments,
     tick: null,
   });
@@ -232,15 +232,15 @@ export function ratePerText(milliPerUnit: number, words: CloudUnitWords, unit: "
   return milliPerUnit <= 0 ? "Free right now" : `${words.count(milliPerUnit / 1000)}/${unit}`;
 }
 
-/** The rate strip: the price now in its unit, the other price struck when ads make two, why, and whether the lower one applies. */
-export type RateStripModel = { rate: string; struck: string | null; note: string | null; reduced: boolean };
-export function rateStripOf(
+/** The cost row's rate: the price now in its unit, the other price struck when ads make two, why, and whether the lower one applies. */
+export type CloudRateModel = { rate: string; struck: string | null; note: string | null; reduced: boolean };
+export function cloudRateOf(
   price: Pick<CloudPrice, "now" | "rateMilli" | "otherRateMilli">,
   view: CloudAdsView | null,
   words: CloudUnitWords,
   unit: "hr" | "min",
   note: string | null,
-): RateStripModel {
+): CloudRateModel {
   const two = view?.available === true && price.rateMilli !== price.otherRateMilli;
   return {
     rate: ratePerText(price.rateMilli, words, unit),
@@ -250,17 +250,17 @@ export function rateStripOf(
   };
 }
 
-/** "~438h left at this rate", "~40 min left at this rate", or null with nothing to burn. */
+/** How long the credits last at this rate: "~438h", "~40 min", "10,000+ h", or null with nothing to burn. */
 export function runwayText(leftMilli: number, rateMilliPerHour: number | null): string | null {
   if (rateMilliPerHour == null || rateMilliPerHour <= 0) return null;
   const hours = Math.max(0, leftMilli) / rateMilliPerHour;
-  if (hours < 1) return `~${Math.max(1, Math.round(hours * 60))} min left at this rate`;
-  if (hours >= 10_000) return "10,000+ h left at this rate";
-  return `~${Math.round(hours).toLocaleString()}h left at this rate`;
+  if (hours < 1) return `~${Math.max(1, Math.round(hours * 60))} min`;
+  if (hours >= 10_000) return "10,000+ h";
+  return `~${Math.round(hours).toLocaleString()}h`;
 }
 
-/** The account's credits as the bento shows them: the balance, its share left, and when it renews. */
-export function creditsBentoOf(account: CloudAccountState | null, words: CloudUnitWords): {
+/** The account's credits for the cost row: the balance, its share left, and when it renews. */
+export function cloudCreditsOf(account: CloudAccountState | null, words: CloudUnitWords): {
   left: string;
   ratio: number;
   tone: CardTone;

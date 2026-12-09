@@ -37,10 +37,11 @@ export function CardButton({ tone, variant = "plain", className, ...props }: But
 type DuskVariant = "linux" | "mac" | "iphone";
 
 /**
- * The card's header: an OS-specific Dusk backdrop (twilight violet for
- * Linux, anodized titanium with a rose-violet rim for a Mac, midnight glass
- * for the iPhone), the badge, what it is, the lane, the run line, its state,
- * and a quiet ↻. `resting` turns it to moonlight.
+ * The card's header, two lines beside the OS mark: what it is and its state,
+ * then its shape and lane on the left and the run on the right. An
+ * OS-specific Dusk band (twilight violet for Linux, titanium with a
+ * rose-violet rim for a Mac, midnight glass for the iPhone); `resting`
+ * turns it to moonlight.
  */
 export function DuskHeader({
   variant,
@@ -77,14 +78,10 @@ export function DuskHeader({
   const lamps = Math.max(0, Math.min(4, runLamps ?? 0));
   return (
     <div className="adecm-head" data-variant={variant} data-resting={resting || undefined} role="presentation">
-      <div className="adecm-head-row">
-        <span className="adecm-badge" aria-hidden="true">{badge}</span>
-        <span className="adecm-head-who">
-          <b title={title}>{title}</b>
-          {specs ? <span className="adecm-head-specs" title={typeof specs === "string" ? specs : undefined}>{specs}</span> : null}
-          {lane ? <small title={lane}>{lane}</small> : null}
-        </span>
-        <span className="adecm-head-side">
+      <span className="adecm-badge" aria-hidden="true">{badge}</span>
+      <div className="adecm-head-main">
+        <div className="adecm-head-line">
+          <b className="adecm-head-title" title={title}>{title}</b>
           <span className="adecm-state" data-power={stateTone}>
             <i aria-hidden="true" />
             {stateWord}
@@ -100,18 +97,27 @@ export function DuskHeader({
               <X size={11} weight="bold" aria-hidden="true" />
             </CardButton>
           ) : null}
-        </span>
-      </div>
-      {run || lamps ? (
-        <div className="adecm-head-run">
-          {lamps ? (
-            <span className="adecm-lamps" aria-hidden="true">
-              {Array.from({ length: lamps }, (_, index) => <i key={index} />)}
-            </span>
-          ) : null}
-          {run ? <span>{run}</span> : null}
         </div>
-      ) : null}
+        {specs || lane || run || lamps ? (
+          <div className="adecm-head-line adecm-head-sub">
+            <span className="adecm-head-meta" title={[typeof specs === "string" ? specs : null, lane].filter(Boolean).join(" · ") || undefined}>
+              {specs}
+              {specs && lane ? <span className="adecm-head-sep" aria-hidden="true">·</span> : null}
+              {lane ? <span className="adecm-head-lane">{lane}</span> : null}
+            </span>
+            {run || lamps ? (
+              <span className="adecm-head-run" title={run ?? undefined}>
+                {lamps ? (
+                  <span className="adecm-lamps" aria-hidden="true">
+                    {Array.from({ length: lamps }, (_, index) => <i key={index} />)}
+                  </span>
+                ) : null}
+                {run ? <span className="adecm-head-run-text">{run}</span> : null}
+              </span>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
     </div>
   );
 }
@@ -176,7 +182,7 @@ export function TelemetryStrip({ gauges }: { gauges: readonly TelemetryGauge[] }
   );
 }
 
-/** One hairline line of facts, never wrapping into pills: "Repository 2.1 · Dependencies 4.8 · Caches 2.5 GB". */
+/** One hairline line of facts, not pills: "Repo 2.1 · Deps 4.8 · Caches 2.5 GB", with an aside (the disk's actions) that drops under it in a narrow strip. */
 export function HairlineRow({ parts, aside, title }: { parts: readonly (string | null | undefined | false)[]; aside?: ReactNode; title?: string }) {
   const text = parts.filter(Boolean).join(" · ");
   if (!text && !aside) return null;
@@ -188,51 +194,54 @@ export function HairlineRow({ parts, aside, title }: { parts: readonly (string |
   );
 }
 
-/** The price now: the rate (lamp gold at the ad price), the other price struck, why, and "Manage ads ↗". */
-export function RateStrip({
-  rate,
-  struck,
-  note,
-  reduced,
-  onManageAds,
-}: {
-  rate: string;
-  struck: string | null;
-  note: string | null;
-  reduced: boolean;
-  onManageAds: (() => void) | null;
-}) {
-  return (
-    <div className="adecm-rate" data-reduced={reduced || undefined}>
-      <div className="adecm-rate-top">
-        <b className="kit-num" data-face="ui">{rate}</b>
-        {struck ? <s className="kit-num" data-face="ui" title="The other price">{struck}</s> : null}
-        <span className="adecm-grow" />
-        {onManageAds ? (
-          <CardButton variant="link" onClick={onManageAds} aria-label={`Manage ads in Settings, ${BRAND.CLOUD_NAME}`}>
-            Manage ads <ArrowSquareOut size={10} weight="bold" aria-hidden="true" />
-          </CardButton>
-        ) : null}
-      </div>
-      {note ? <p>{note}</p> : null}
-    </div>
-  );
-}
+/** One figure of the cost row: the value over its label, an optional bar under them. */
+export type CostCell = {
+  key: string;
+  label: string;
+  value: ReactNode;
+  /** The other price, struck beside the value. */
+  struck?: string | null;
+  /** Tooltip with what the short label leaves out. */
+  title?: string;
+  ratio?: number | null;
+  tone?: CardTone;
+  /** Lamp gold: the price with ads applies. */
+  lamp?: boolean;
+};
 
-/** A 2-up bento of labeled figures. */
-export type BentoTile = { key: string; label: string; value: ReactNode; sub?: string | null; ratio?: number | null; tone?: CardTone; lamp?: boolean };
-export function Bento({ tiles }: { tiles: readonly BentoTile[] }) {
-  if (!tiles.length) return null;
+/**
+ * What it costs, on one row: the rate now, this run and the credits left
+ * side by side (two or three figures, never tall boxes), then one quiet line
+ * with why the price is what it is and "Manage ads".
+ */
+export function CostRow({ cells, note, onManageAds }: { cells: readonly CostCell[]; note?: string | null; onManageAds?: (() => void) | null }) {
+  if (!cells.length && !note) return null;
   return (
-    <div className="adecm-bento">
-      {tiles.map((tile) => (
-        <div key={tile.key} className="adecm-bento-tile" data-tone={tile.tone ?? undefined} data-lamp={tile.lamp || undefined}>
-          <span className="adecm-tile-label">{tile.label}</span>
-          <b className="kit-num" data-face="ui">{tile.value}</b>
-          {tile.ratio != null ? <Meter ratio={tile.ratio} tone={tile.tone ?? null} /> : null}
-          {tile.sub ? <small>{tile.sub}</small> : null}
+    <div className="adecm-cost">
+      {cells.length ? (
+        <div className="adecm-cost-cells" role="group" aria-label="Cost">
+          {cells.map((cell) => (
+            <div key={cell.key} className="adecm-cost-cell" data-tone={cell.tone ?? undefined} data-lamp={cell.lamp || undefined} title={cell.title}>
+              <b className="kit-num" data-face="ui">
+                {cell.value}
+                {cell.struck ? <s title="The other price">{cell.struck}</s> : null}
+              </b>
+              <span>{cell.label}</span>
+              {cell.ratio != null ? <Meter ratio={cell.ratio} tone={cell.tone ?? null} /> : null}
+            </div>
+          ))}
         </div>
-      ))}
+      ) : null}
+      {note || onManageAds ? (
+        <div className="adecm-cost-note">
+          {note ? <span title={note}>{note}</span> : <span />}
+          {onManageAds ? (
+            <CardButton variant="link" onClick={onManageAds} aria-label={`Manage ads in Settings, ${BRAND.CLOUD_NAME}`}>
+              Manage ads <ArrowSquareOut size={10} weight="bold" aria-hidden="true" />
+            </CardButton>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   );
 }

@@ -47,6 +47,7 @@ import {
 import { EncryptedFileCredentialStore } from "../../../../../ade-cli/src/services/credentials/credentialStore";
 import { resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import { isTrustedAdeRendererSenderOrWarn } from "../ipc/trustedRendererSender";
+import { captureError } from "../../../shared/sentry/capture";
 import {
   cloudAccessDepsFor,
   cloudAccessEnabled,
@@ -958,6 +959,7 @@ export function registerCloudIpc(args: {
    * Account level, by the computer's ADE Cloud id, like the list. Null when it
    * can't be read (an older server, no ADE Cloud access).
    */
+  let statusReadFailures = 0;
   ipcMain.handle(IPC.cloudComputerStatus, async (event, arg: { instanceId?: unknown }): Promise<CloudComputerStatus | null> => {
     if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudComputerStatus)) return null;
     const instanceId = typeof arg?.instanceId === "string" ? arg.instanceId.trim() : "";
@@ -967,6 +969,17 @@ export function registerCloudIpc(args: {
       return (await provider.computerStatus?.(instanceId)) ?? null;
     } catch (error) {
       logger.warn("cloud.computer_status_read_failed", { error: getErrorMessage(error) });
+      // An open card reads every 12 s: Sentry gets the 1st, 10th, 100th… failure of this run, with the count.
+      statusReadFailures += 1;
+      if (statusReadFailures === 10 ** Math.round(Math.log10(statusReadFailures))) {
+        captureError(error, {
+          tags: { area: "ade-cloud", step: "computer_status" },
+          extra: { failuresThisRun: statusReadFailures },
+          fingerprint: ["ade-cloud", "computer-status-read"],
+          level: "warning",
+          handled: true,
+        });
+      }
       return null;
     }
   });

@@ -18,8 +18,8 @@ import { refreshCloudMachines, useCloudMachines } from "../remoteTargets/useClou
 import { requestWorkTool } from "../terminals/workToolRequests";
 import { AnchoredMenu } from "../ui/AnchoredMenu";
 import { Z_LAYERS } from "../ui/zLayers";
-import { CloudTierChangeDialog } from "./CloudTierChangeDialog";
-import { clearCloudLaneCaches, cloudLaneChangesAvailable, cloudLaneMovesAvailable } from "./cloudLaneActions";
+import { CloudTierChangeDialog, type CloudSizeDialogMode } from "./CloudTierChangeDialog";
+import { clearCloudLaneCaches, cloudLaneChangesAvailable, cloudLaneGrowDiskOffered, cloudLaneMovesAvailable } from "./cloudLaneActions";
 import { cloudLaneJobFor, openCloudLaneJobBar, useCloudLaneJobs } from "./cloudLaneStores";
 import { cloudLanePower, cloudLaneStatusModel, type CloudLanePower } from "./cloudLaneStatus";
 import { useLaneSetupStatusLine } from "../../state/chatLaunchStore";
@@ -67,7 +67,8 @@ export function CloudLaneHeaderButton({ laneId, turnRunning, runningKind = "chat
   const machine = useChatMachineWake();
   const scope = useChatRuntimeScope();
   const menu = useAnchoredActionMenu();
-  const [sizing, setSizing] = useState(false);
+  // The size dialog: a size change, or (Grow disk) the disk at the size it has.
+  const [sizing, setSizing] = useState<CloudSizeDialogMode | null>(null);
   // A stop or start asked for here (or in the lane's panel) shows from the click.
   const pendingPower = useCloudLanePendingPower(computer?.instanceId);
   if (!computer) return null;
@@ -142,10 +143,11 @@ export function CloudLaneHeaderButton({ laneId, turnRunning, runningKind = "chat
           turnRunning={turnRunning}
           runningKind={runningKind}
           onWake={() => void wakeNow()}
-          onSize={() => setSizing(true)}
+          onSize={() => setSizing("size")}
+          onGrowDisk={() => setSizing("disk")}
         />
       ) : null}
-      {sizing ? <CloudTierChangeDialog instanceId={computer.instanceId} laneName={name} onClose={() => setSizing(false)} /> : null}
+      {sizing ? <CloudTierChangeDialog instanceId={computer.instanceId} laneName={name} initialMode={sizing} onClose={() => setSizing(null)} /> : null}
       {settling ? <CloudLaneSettleWatch /> : null}
       <CloudLaneAwakeWatch awake={power === "awake"} online={scope.isRemote && scope.online} />
     </>
@@ -235,6 +237,7 @@ function CloudLaneStatusMenu({
   runningKind,
   onWake,
   onSize,
+  onGrowDisk,
 }: {
   menu: AnchoredActionMenu;
   computer: AdeCloudLaneComputer;
@@ -245,6 +248,7 @@ function CloudLaneStatusMenu({
   runningKind: CloudSleepRunning;
   onWake: () => void;
   onSize: () => void;
+  onGrowDisk: () => void;
 }) {
   const account = useCloudAccount();
   // The account's list once on open (no settle polling): the size, disk, work and up-since. ↻ reads it again.
@@ -288,6 +292,8 @@ function CloudLaneStatusMenu({
     onWake: startable ? run(onWake) : undefined,
     onSleep: power === "awake" && !model.changing ? run(sleepNow) : undefined,
     onResize: (life || cloudLaneMovesAvailable()) && !model.changing && allows("resize") ? run(onSize) : undefined,
+    // A Linux computer's disk at the size it has (the size change's job, `disk` with `computerIdle`). Never a Mac (the server refuses it).
+    onGrowDisk: cloudLaneGrowDiskOffered({ machine: box, mac, ready: power !== "trouble" && box?.state !== "deleting", changing: model.changing }) ? run(onGrowDisk) : undefined,
     onKeep: idle && window.ade.cloud?.keepIdleComputer ? run(() => void keepLaneComputer(computer.instanceId, name)) : undefined,
     onDeleteAnyway: held && canDeleteIdleComputerAnyway() ? run(() => void deleteIdleComputerAnyway(held)) : undefined,
     onDeleteLane: life ? run(() => void deleteCloudLaneWithCheck({ instanceId: computer.instanceId, laneName: name, askFirst: true })) : undefined,

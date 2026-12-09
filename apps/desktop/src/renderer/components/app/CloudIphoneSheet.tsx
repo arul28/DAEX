@@ -27,11 +27,11 @@ import { cloudAdsViewOf, cloudPhonePriceWords, cloudPricingOf } from "../../../s
 import { cloudUnitWords } from "../../../shared/cloudUnitWords";
 import { InlineErrorNotice } from "../ui/notice/InlineErrorNotice";
 import { useOpenOnlyLivePoll } from "../cloudLane/useCloudComputerStatus";
+import { reportCloudPollFailure } from "../cloudLane/cloudPollFailures";
 import { formatUptime } from "../cloudLane/cloudLaneStatus";
 import {
   ActionDock,
   AlertBanner,
-  Bento,
   CardButton,
   CardFooter,
   CopyValue,
@@ -40,8 +40,8 @@ import {
   Inspector,
   InspectorGroup,
   Meter,
-  RateStrip,
-  type BentoTile,
+  CostRow,
+  type CostCell,
 } from "../cloudLane/machineCard/CloudMachineCardParts";
 import { PhoneDeviceGlyph } from "../cloudLane/machineCard/CloudOsBadge";
 import {
@@ -50,8 +50,8 @@ import {
   PHONE_ABILITY_ORDER,
   phoneAbilityLine,
   ratePerText,
-  rateStripOf,
-  type RateStripModel,
+  cloudRateOf,
+  type CloudRateModel,
 } from "../cloudLane/machineCard/cloudMachineCardModel";
 import { HeaderSheet } from "./HeaderSheet";
 import { BRAND } from "../../../shared/brand";
@@ -158,12 +158,15 @@ export function CloudIphoneSheet({
     setReading({ state: "loading" });
     readCloudPhoneStatus(pinRef.current).then(
       () => { if (current) setReading({ state: "done" }); },
-      (caught: unknown) => { if (current) setReading({ state: "failed", error: caught instanceof Error ? ipcErrorMessage(caught) : String(caught) }); },
+      (caught: unknown) => {
+        reportCloudPollFailure("phone_status", caught);
+        if (current) setReading({ state: "failed", error: caught instanceof Error ? ipcErrorMessage(caught) : String(caught) });
+      },
     );
     return () => { current = false; };
   }, [pinKey]);
   const refresh = useCallback(() => {
-    void readCloudPhoneStatus(pinRef.current).catch((caught: unknown) => console.warn("[cloud] reading the cloud iPhone failed", caught));
+    void readCloudPhoneStatus(pinRef.current).catch((caught: unknown) => reportCloudPollFailure("phone_status", caught));
   }, []);
   // Open-only live: only while the phone runs or starts. A read never starts a phone.
   useOpenOnlyLivePoll(refresh, up);
@@ -297,25 +300,26 @@ function CloudIphoneCard({
       .finally(() => setBusy(null));
   };
 
-  const rate: RateStripModel | null = livePrice
-    ? rateStripOf(livePrice, view, words, "min", priceWords?.reason ?? null)
+  const rate: CloudRateModel | null = livePrice
+    ? cloudRateOf(livePrice, view, words, "min", priceWords?.reason ?? null)
     : priceWords ? { rate: priceWords.text, struck: null, note: starting ? "Charged once the phone is ready." : priceWords.reason, reduced: false } : null;
 
-  const tiles: BentoTile[] = [];
+  // The cost row: the rate now, the phone time left, and this chat's (or this period's) use.
+  const cells: CostCell[] = [];
+  if (rate) cells.push({ key: "rate", label: starting ? "Once it's ready" : "Rate now", value: rate.rate, struck: rate.struck, lamp: rate.reduced, title: rate.rate });
   if (left != null && minutes) {
-    tiles.push({
+    cells.push({
       key: "left",
-      label: "Phone time left",
+      label: `${words.milli(left * words.phoneMilliPerMinute)} at ${ratePerText(words.phoneMilliPerMinute, words, "min")}`,
       value: `~${left} min left`,
       ratio: minutes.included > 0 ? Math.max(0, Math.min(1, left / Math.max(1, minutes.included))) : null,
       tone: left <= 10 ? "crit" : left <= 30 ? "warn" : null,
-      sub: `${words.milli(left * words.phoneMilliPerMinute)} left · ${ratePerText(words.phoneMilliPerMinute, words, "min")}`,
     });
   }
   if (status?.chatUse) {
-    tiles.push({ key: "chat", label: "This chat", value: `${formatUptime(status.chatUse.seconds * 1_000)} in this chat`, sub: status.chatUse.phones === 1 ? "1 phone" : `${status.chatUse.phones} phones` });
+    cells.push({ key: "chat", label: status.chatUse.phones === 1 ? "In this chat, 1 phone" : `In this chat, ${status.chatUse.phones} phones`, value: formatUptime(status.chatUse.seconds * 1_000) });
   } else if (minutes) {
-    tiles.push({ key: "period", label: "This period", value: `${minutes.used} min used`, sub: `${minutes.included} min with your credits` });
+    cells.push({ key: "period", label: `This period, of ${minutes.included} min`, value: `${minutes.used} min used` });
   }
 
   return (
@@ -365,8 +369,7 @@ function CloudIphoneCard({
             </div>
           </div>
         ) : null}
-        {rate ? <RateStrip rate={rate.rate} struck={rate.struck} note={rate.note} reduced={rate.reduced} onManageAds={view?.available ? () => { onDone(); navigateToAppTarget({ kind: "settings", tab: "ade-cloud", anchor: "cloud-ads" }); } : null} /> : null}
-        <Bento tiles={tiles} />
+        <CostRow cells={cells} note={rate?.note ?? null} onManageAds={view?.available ? () => { onDone(); navigateToAppTarget({ kind: "settings", tab: "ade-cloud", anchor: "cloud-ads" }); } : null} />
         {readFailed}
         {error ? (
           <InlineErrorNotice id="cloud_iphone.top_bar" message={error} report={error === ALREADY_STOPPED ? false : undefined} onDismiss={() => setError(null)} />
