@@ -45,7 +45,9 @@ export type ChildCompletionDelivery = {
   onDelivered?: () => void;
   /**
    * The parent's move to another machine is being sent: nothing was written,
-   * and the caller tries again later. Without it, a failed delivery.
+   * and the caller tries again later. Without it, the report goes to the
+   * brain's outbox, which holds it through the move; with no outbox either,
+   * the delivery fails.
    */
   onHeldForMove?: () => void;
 };

@@ -36207,7 +36207,7 @@ async function runServe(
 
   // ADE Cloud computer: the rest save and the queue of messages for its chats.
   if (!embedded && cloudInstanceId && cloudRest && cloudKeepAwake) {
-    const [{ createCloudRestSave }, { createCloudChatMessageQueue }, { uploadPendingCloudChats, uploadSubagentCloudCopy, savedCloudChats, onCloudChatCitedProof }, laneBackup, { normalizeGitRemoteIdentity }, { readGitOriginUrl }] = await Promise.all([
+    const [{ createCloudRestSave }, { createCloudChatMessageQueue, readRemoteWakeUndeliveredReason }, { uploadPendingCloudChats, uploadSubagentCloudCopy, savedCloudChats, onCloudChatCitedProof }, laneBackup, { normalizeGitRemoteIdentity }, { readGitOriginUrl }] = await Promise.all([
       import("./services/cloudChats/cloudRestSave"),
       import("./services/cloudChats/cloudChatMessageQueue"),
       import("./services/cloudChats/cloudChatUploader"),
@@ -36267,7 +36267,9 @@ async function runServe(
                   // learns what became of a wake. An answer without a state: as before.
                   const state = answer?.message?.state;
                   if (state === "delivered") return "delivered";
-                  if (state === "failed" || state === "cancelled") return { undelivered: answer.message.error ?? "" };
+                  if (state === "failed" || state === "cancelled") {
+                    return { undelivered: readRemoteWakeUndeliveredReason(answer.message.error) };
+                  }
                   return state === "queued" || state === "sending" || state === "waiting_for_sign_in" ? "held" : "queued";
                 } catch (error) {
                   if (error instanceof CloudApiError && (error.status === 404 || error.status === 409)) {

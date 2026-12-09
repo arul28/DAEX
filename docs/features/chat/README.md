@@ -2157,8 +2157,10 @@ written after, since the notice is the dedupe anchor.
   prompt there. Deleting the old copy keeps its forwarding
   (`rememberDeletedMovedCopy`): its children relink to the moved chat
   (`remote:<machine>:<chat>`), and the brain passes on reports still headed
-  for the copy. On arrival, chats that reported to any earlier copy (source,
-  `origin`, `priorSessionIds`) relink straight to the arrived chat.
+  for the copy. On arrival, chats that reported to the copy the move left
+  relink to the arrived chat. Chats that reported to an earlier copy keep
+  that link: the copy may be live again ("Work here instead"), and when it is
+  not, its forwarding passes their reports on.
 - **Waits and automation steps follow a moved chat:** waits stay on the old
   machine. One whose chat moved still fires and times out there, and its wake
   goes on to the moved chat (`forwardHostMessageToMovedChat`). It travels as a

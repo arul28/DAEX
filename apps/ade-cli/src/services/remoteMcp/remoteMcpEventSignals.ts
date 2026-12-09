@@ -26,6 +26,8 @@ const CHAT_CONTINUATIONS: ReadonlySet<AgentChatHostContinuationReason> = new Set
 ]);
 /** Host continuations that carry the person's own click (Nudge, a plan decision, a card answer). */
 const PERSON_CONTINUATIONS: ReadonlySet<AgentChatHostContinuationReason> = new Set<AgentChatHostContinuationReason>(["stall_nudge", "plan_followup", "card_answer"]);
+/** An automation's message passed on to a chat that moved to another machine. */
+const SCHEDULE_CONTINUATIONS: ReadonlySet<AgentChatHostContinuationReason> = new Set<AgentChatHostContinuationReason>(["automation_message"]);
 
 const has = (value: unknown): boolean => Boolean(value) && typeof value === "object";
 
@@ -43,8 +45,7 @@ export function mcpTurnTriggerOf(metadata: AgentChatEventMetadata | null | undef
   if (has(metadata.automationRun)) return "schedule";
   const reason = metadata.hostContinuation?.reason;
   if (reason) {
-    // An automation's message passed on to a chat that moved to another machine.
-    if (reason === "automation_message") return "schedule";
+    if (SCHEDULE_CONTINUATIONS.has(reason)) return "schedule";
     if (CHAT_CONTINUATIONS.has(reason)) return "chat";
     if (PERSON_CONTINUATIONS.has(reason)) return "person";
     return "daex";

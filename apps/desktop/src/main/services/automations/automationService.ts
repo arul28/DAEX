@@ -120,7 +120,7 @@ import {
 } from "../../../shared/automationLimits";
 import { SessionTurnAbandonedError } from "../chat/sessionTurnLimits";
 import { PENDING_INPUT_SEND_BLOCKED_MESSAGE } from "../../../shared/pendingInputAnswers";
-import { isChatMoveInFlightError, isMovedAwayChatError } from "../../../shared/crossMachineMoveLock";
+import { isChatMoveInFlightError, isHeldForChatMove, isMovedAwayChatError } from "../../../shared/crossMachineMoveLock";
 import { markFeatureFound } from "../onboarding/featureFound";
 import { CROSS_MACHINE_CALLER_FIELDS } from "../../../shared/crossMachineHandoff";
 import { BRAND } from "../../../shared/brand";
@@ -3735,6 +3735,7 @@ export function createAutomationService({
     actionName: string,
     resolvedArgs: unknown,
     runId: string | undefined,
+    stepIndex: number | undefined,
   ): Pick<AutomationActionOutcome, "status" | "output" | "heldForMovedChat" | "retryable"> => {
     const refusal = error instanceof Error ? error.message : String(error);
     const args = isRecord(resolvedArgs) ? resolvedArgs : null;
@@ -3742,9 +3743,21 @@ export function createAutomationService({
     const text = typeof args?.text === "string" ? args.text.trim() : "";
     const passOn = agentChatServiceRef?.passMessageToMovedChat;
     if (isMovedAwayChatError(error) && domain === "chat" && MOVED_CHAT_MESSAGE_ACTIONS.has(actionName) && sessionId && text && passOn) {
-      // The same for this step's every try in this run, so it lands once.
-      const digest = createHash("sha256").update(`${actionName}\0${sessionId}\0${text}`).digest("hex").slice(0, 32);
-      const passed = passOn({ sessionId, text, forwardId: `${runId ?? "run"}.${digest}` });
+      // Files stay on this computer: a message that names them is not passed
+      // on without them.
+      const files = [args?.attachments, args?.contextAttachments].some((value) => Array.isArray(value) && value.length > 0);
+      if (files) {
+        return {
+          status: "failed",
+          output: `${refusal} Its files can't travel to that machine, so ${BRAND.NAME} didn't pass the message on.`,
+          retryable: false,
+          heldForMovedChat: true,
+        };
+      }
+      // Named by the run and the step, so this step's every try lands once
+      // and two steps that send the same words both land.
+      const step = stepIndex ?? createHash("sha256").update(`${actionName}\0${sessionId}\0${text}`).digest("hex").slice(0, 16);
+      const passed = passOn({ sessionId, reason: "automation_message", text, forwardId: `${runId ?? "run"}.${step}` });
       if (passed === "forwarded") {
         return { status: "succeeded", output: `This chat continues on another machine. ${BRAND.NAME} passed the message on to it there.` };
       }
@@ -3782,8 +3795,9 @@ export function createAutomationService({
     ruleId: string,
     /** The step's stop-after limit, for a step that waits on a CLI's turn. */
     limits?: AutomationAgentLimits | null,
-    /** The run, so a message passed on to a moved chat lands once however often the step is tried. */
+    /** The run and step, so a message passed on to a moved chat lands once however often the step is tried. */
     runId?: string,
+    stepIndex?: number,
   ): Promise<Pick<AutomationActionOutcome, "status" | "output" | "heldForMovedChat" | "retryable">> => {
     if (!adeActionRegistryRef) {
       return { status: "failed", output: `${BRAND.NAME} action registry is not available in this process.` };
@@ -3868,8 +3882,8 @@ export function createAutomationService({
       }
       return { status: "succeeded", output };
     } catch (error) {
-      if (isMovedAwayChatError(error) || isChatMoveInFlightError(error)) {
-        return movedChatStepOutcome(error, domain, actionName, resolvedArgs, runId);
+      if (isHeldForChatMove(error)) {
+        return movedChatStepOutcome(error, domain, actionName, resolvedArgs, runId, stepIndex);
       }
       return {
         status: "failed",
@@ -3883,6 +3897,8 @@ export function createAutomationService({
     action: AutomationAction,
     trigger: TriggerContext,
     runId: string,
+    /** The step's place in the run: with the run, it names the step's every try. */
+    stepIndex?: number,
   ): Promise<AutomationActionOutcome> => {
     const raw = (action.condition ?? "").trim();
     if (raw === "false") return { status: "skipped", output: "Condition evaluated false." };
@@ -3999,7 +4015,7 @@ export function createAutomationService({
       if (!config) {
         return { status: "failed", output: "ade-action action is missing adeAction config." };
       }
-      return await dispatchAdeAction(config, trigger, rule.id, action, runId);
+      return await dispatchAdeAction(config, trigger, rule.id, action, runId, stepIndex);
     }
     if (action.type === "handoff") {
       // Same call the ADE action registry allowlists as `chat.handoffSession`;
@@ -4308,7 +4324,7 @@ export function createAutomationService({
           const maxRetry = Number.isFinite(action.retry) ? Math.max(0, Math.min(5, Math.floor(action.retry ?? 0))) : 0;
           for (let attempt = 0; attempt <= maxRetry; attempt += 1) {
             try {
-              const result = await runLegacyAction(rule, action, trigger, run.id);
+              const result = await runLegacyAction(rule, action, trigger, run.id, index);
               lastOutput = result.output ?? null;
               if (result.handoffSessionId) handoffSessionId = result.handoffSessionId;
               stepHeldForMovedChat = result.heldForMovedChat === true;

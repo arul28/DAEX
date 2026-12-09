@@ -379,17 +379,19 @@ export function forwardedParentWakeToken(foreignTargetParentId: string): string 
  * The old copy of a moved chat is being deleted here: keep where the chat
  * continues, so its children here and reports still on their way to it go on
  * to the moved chat instead of finding it gone. Dropped after a month unused.
+ * False when nothing was kept, or it is not on disk (this process still
+ * forwards; a restart before the next save that lands forgets it).
  */
-export function rememberDeletedMovedCopy(sessionId: string, copy: Omit<DeletedMovedCopy, "usedAt">): void {
+export function rememberDeletedMovedCopy(sessionId: string, copy: Omit<DeletedMovedCopy, "usedAt">): boolean {
   const id = sessionId.trim();
-  if (!id || !parseForeignCallerSessionId(copy.movedChatId) || !copy.machineKey || !copy.wakeToken) return;
+  if (!id || !parseForeignCallerSessionId(copy.movedChatId) || !copy.machineKey || !copy.wakeToken) return false;
   load();
   const at = Date.now();
   deletedMovedCopies.set(id, { ...copy, usedAt: at });
   for (const [key, entry] of deletedMovedCopies) {
     if (at - entry.usedAt > CHILD_WAKE_TOKEN_UNUSED_MS) deletedMovedCopies.delete(key);
   }
-  save();
+  return save();
 }
 
 /**
@@ -437,6 +439,9 @@ export type ExternalWakeDeliveryResult =
   | "pending"
   /** Not now (offline, busy, transport); try again later. */
   | "failed";
+
+/** Why a report never reached its parent: the parent is gone, its machine refused it, or it waited past its give-up time. */
+export type ExternalWakeUndeliveredReason = "parent_gone" | "gave_up" | "refused";
 
 /** One finished child turn whose parent lives outside the reporting service. */
 export type ExternalParentWake = {
@@ -499,6 +504,43 @@ export function isHostForwardChildSessionId(childSessionId: string): boolean {
   return childSessionId.startsWith(HOST_FORWARD_PREFIX);
 }
 
+/** The most a wake's text keeps where it lands (`readExternalParentWake`); it also keeps a cloud queue's row in size. */
+export const EXTERNAL_WAKE_TEXT_MAX = 6_000;
+
+/**
+ * A message DAEX wrote, passed on to a chat that moved to another machine, in
+ * the shape the wire already carries: a child's notice (`notice:
+ * "awaiting_user"`, "a message, not a completion") under a child id stable
+ * for this message, so the machine there delivers a repeat once. `hostReason`
+ * gives it its label there; `spawnKind: "subagent"` because a peer's notice is
+ * dropped where it lands. Null when the text is longer than the wire keeps: a
+ * cut message is never passed on as if whole.
+ */
+export function hostMessageWake(input: {
+  reason: HostForwardReason;
+  forwardId: string;
+  text: string;
+  title: string;
+  projectRoot: string;
+}): Omit<ExternalParentWake, "parentSessionId"> | null {
+  if (input.text.length > EXTERNAL_WAKE_TEXT_MAX) return null;
+  const childSessionId = hostForwardChildSessionId(input.reason, input.forwardId);
+  const summary = cutTextAtCodePoint(input.text, 1_000);
+  return {
+    childSessionId,
+    childTitle: input.title,
+    childProvider: "host",
+    spawnKind: "subagent",
+    resultStatus: "completed",
+    summary,
+    spawnCompletion: { childSessionId, childTitle: input.title, spawnKind: "subagent", childTurnId: "message", status: "completed", summary },
+    wakeText: input.text,
+    childProjectRoot: input.projectRoot,
+    notice: "awaiting_user",
+    hostReason: input.reason,
+  };
+}
+
 /** The key one child turn's delivery to one parent is deduped under. */
 export function spawnDeliveryKey(parentSessionId: string, childSessionId: string, childTurnId: string | null | undefined): string {
   return `${parentSessionId}:${childSessionId}:${childTurnId ?? ""}`;
@@ -539,7 +581,7 @@ export function readExternalParentWake(
     spawnKind,
     resultStatus: status,
     summary,
-    wakeText: text("wakeText", 6_000) ?? `Your subagent "${childTitle}" finished a turn — ${summary}`,
+    wakeText: text("wakeText", EXTERNAL_WAKE_TEXT_MAX) ?? `Your subagent "${childTitle}" finished a turn — ${summary}`,
     spawnCompletion: {
       childSessionId,
       childTitle,
@@ -594,6 +636,30 @@ export type ExternalParentRouter = {
    */
   recordMovedParentGrant?(grant: MovedParentGrant): boolean;
 };
+
+/**
+ * A report for the old copy of a chat that moved to another machine, deleted
+ * here since (`rememberDeletedMovedCopy`): it goes on to the moved chat, as
+ * the copy would have passed it on, queued durably. `delivered` once it is on
+ * disk; `failed` when it is not, so it is tried again rather than acknowledged
+ * and lost on a restart. Null when the parent is no such copy: the caller
+ * calls it gone. `childProjectRoot` is the child's own root when the caller
+ * knows it (a failure notice finds the child there); else the copy's.
+ */
+export function routePastDeletedCopy(
+  outboxRouter: ExternalParentRouter,
+  parentSessionId: string,
+  wake: ExternalParentWakePayload,
+  childProjectRoot: string | null | undefined,
+): { movedChatId: string; result: "delivered" | "failed" } | null {
+  const moved = movedChatOfDeletedCopy(parentSessionId);
+  if (!moved || moved.movedChatId === parentSessionId) return null;
+  const routed = outboxRouter.route(
+    { ...wake, parentSessionId: moved.movedChatId, childProjectRoot: childProjectRoot?.trim() || moved.projectRoot },
+    { durable: true },
+  );
+  return { movedChatId: moved.movedChatId, result: routed ? "delivered" : "failed" };
+}
 
 let router: ExternalParentRouter | null = null;
 

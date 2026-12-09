@@ -3,7 +3,7 @@
  * `ade chat wait` CLI and the brain's event-driven waits, so both agree on
  * what "idle" or "terminal" means.
  */
-import { crossMachineMoveLock } from "./crossMachineMoveLock";
+import { crossMachineMoveHoldsDelivery } from "./crossMachineMoveLock";
 import type { AgentChatCrossMachineHandoffRecord } from "./types/chat";
 
 export type ChatWaitTarget = "idle" | "active" | "awaiting-input" | "terminal";
@@ -36,8 +36,7 @@ function str(value: unknown): string | null {
 function movingOrMovedAway(summary: SummaryLike): boolean {
   const record = summary.crossMachineHandoff;
   if (!record || typeof record !== "object") return false;
-  return (record as { state?: unknown }).state === "sending"
-    || crossMachineMoveLock(record as AgentChatCrossMachineHandoffRecord) != null;
+  return crossMachineMoveHoldsDelivery(record as AgentChatCrossMachineHandoffRecord);
 }
 
 export function chatWaitTargetMatches(summary: SummaryLike, waitFor: ChatWaitTarget): boolean {

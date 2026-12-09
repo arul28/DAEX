@@ -8,7 +8,7 @@ import {
   type ChatWaitForResult,
 } from "../../../shared/chatWait";
 import type { AgentChatMessageSessionArgs } from "../../../shared/types";
-import { isChatMoveInFlightError, isMovedAwayChatError, type CrossMachineMoveLock } from "../../../shared/crossMachineMoveLock";
+import { isHeldForChatMove, type CrossMachineMoveLock } from "../../../shared/crossMachineMoveLock";
 import type { Logger } from "../logging/logger";
 
 /**
@@ -103,15 +103,19 @@ export type ChatWaitRegistryDeps = {
   /** Where a chat continues after it moved to another machine; null while it is here. */
   getMovedAwayTarget?: (sessionId: string) => CrossMachineMoveLock | null;
   /**
-   * Pass a wake or a queued prompt on to a chat that moved to another machine
-   * (`getMovedAwayTarget`), so a wait whose chat moved still fires, and times
-   * out, on time. `forwardId` is stable for one message, so a retry lands
-   * once. `not_forwardable`: a notice with the message was left on the copy
-   * here instead. `unsaved`: nothing was written, try again. Without it, a
-   * waiter whose chat moved is held until the chat is back here.
+   * Pass a wake or a queued prompt on to its chat when that chat moved to
+   * another machine, so a wait whose chat moved still fires, and times out,
+   * on time. `forwardId` is stable for one message, so a retry lands once;
+   * `metadata` says who queued it. `not_forwardable`: a notice with the
+   * message was left on the copy here instead. `unsaved`: nothing was
+   * written, try again. `not_moved`: the chat is here; deliver it here.
    */
-  forwardToMovedChat?: (input: { sessionId: string; forwardId: string; text: string }) =>
-    "forwarded" | "not_forwardable" | "unsaved";
+  forwardToMovedChat: (input: {
+    sessionId: string;
+    forwardId: string;
+    text: string;
+    metadata?: AgentChatMessageSessionArgs["metadata"];
+  }) => "forwarded" | "not_forwardable" | "unsaved" | "not_moved";
   /**
    * Whether the chat's move to another machine is being sent right now. Its
    * waiters are held, neither fired nor timed out, until the move ends: they
@@ -207,12 +211,14 @@ export function createChatWaitRegistry(deps: ChatWaitRegistryDeps) {
    * message, so a forward tried again lands once.
    */
   const deliver = async (args: AgentChatMessageSessionArgs, forwardId: string): Promise<void> => {
-    if (deps.forwardToMovedChat && deps.getMovedAwayTarget?.(args.sessionId)) {
-      const forwarded = deps.forwardToMovedChat({ sessionId: args.sessionId, forwardId, text: args.text });
-      if (forwarded === "unsaved") throw new ForwardNotSavedError(args.sessionId);
-      return;
-    }
-    await deps.messageSession(args);
+    const forwarded = deps.forwardToMovedChat({
+      sessionId: args.sessionId,
+      forwardId,
+      text: args.text,
+      ...(args.metadata ? { metadata: args.metadata } : {}),
+    });
+    if (forwarded === "unsaved") throw new ForwardNotSavedError(args.sessionId);
+    if (forwarded === "not_moved") await deps.messageSession(args);
   };
 
   const fire = async (waiter: ChatWaiter, outcome: "matched" | "expired"): Promise<void> => {
@@ -305,7 +311,7 @@ export function createChatWaitRegistry(deps: ChatWaitRegistryDeps) {
       && deps.callerIsLiveHere
       && !deps.callerIsLiveHere(callerSessionId)
       // A caller that moved to another machine is told there (`deliver`).
-      && !(deps.forwardToMovedChat && deps.getMovedAwayTarget?.(callerSessionId))
+      && !deps.getMovedAwayTarget?.(callerSessionId)
     ) {
       // Not recorded: if the caller ever runs here, the next check tells it.
       return null;
@@ -377,7 +383,6 @@ export function createChatWaitRegistry(deps: ChatWaitRegistryDeps) {
   const firesHere = (waiter: ChatWaiter): boolean => {
     const deliverTo = deliverToOf(waiter);
     if (!deliverTo) return true;
-    if (!deps.forwardToMovedChat && deps.getMovedAwayTarget?.(deliverTo)) return false;
     return !deps.ownedByAnotherBrain(deliverTo);
   };
 
@@ -479,12 +484,7 @@ export function createChatWaitRegistry(deps: ChatWaitRegistryDeps) {
           // Tried again: a move that started or finished while this ran, a
           // forward not saved, a session that cannot take a wake yet.
           const unsaved = error instanceof ForwardNotSavedError;
-          if (
-            isMovedAwayChatError(error)
-            || isChatMoveInFlightError(error)
-            || unsaved
-            || isChatWakeDeferredError(error)
-          ) {
+          if (isHeldForChatMove(error) || unsaved || isChatWakeDeferredError(error)) {
             if ((isChatWakeDeferredError(error) || unsaved) && pastUndeliveredGrace(waiter.expiresAt, Date.now())) {
               logger.warn("agent_chat.wait_undeliverable_dropped", { waiterId: waiter.id, outcome });
               continue;

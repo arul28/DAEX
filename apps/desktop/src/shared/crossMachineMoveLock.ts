@@ -24,6 +24,19 @@ export function crossMachineMoveLock(
   return { handoffId, targetMachineKey, targetMachineName, targetSessionId };
 }
 
+/** The chat's move to another machine is being sent right now: no chat there yet, and it may still fail. */
+export function crossMachineMoveSending(record: AgentChatCrossMachineHandoffRecord | null | undefined): boolean {
+  return record?.state === "sending";
+}
+
+/**
+ * What DAEX delivers to this chat must not land in this copy: the chat is
+ * moving to another machine right now, or already continues there.
+ */
+export function crossMachineMoveHoldsDelivery(record: AgentChatCrossMachineHandoffRecord | null | undefined): boolean {
+  return crossMachineMoveSending(record) || crossMachineMoveLock(record) != null;
+}
+
 /** Stable typed refusal shared by explicit turns and automatic delivery paths. */
 export class MovedAwayChatError extends Error {
   readonly code = CHAT_MOVED_AWAY_CODE;

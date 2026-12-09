@@ -40,7 +40,7 @@ import { SIGN_IN_WAIT_MS, waitForSignIn, type SignInWaitDeps } from "../account/
 import { saveCloudFiles, withAttachmentPaths, type SavedCloudFile } from "./cloudAttachmentFiles";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import type { BotAskArgs, BotAskResult } from "../../../../desktop/src/shared/types/bots";
-import type { ExternalWakeDeliveryResult } from "../../../../desktop/src/main/services/chat/externalChats";
+import type { ExternalWakeDeliveryResult, ExternalWakeUndeliveredReason } from "../../../../desktop/src/main/services/chat/externalChats";
 import { resolveProjectAdeDir } from "../../../../desktop/src/shared/adeDirNames";
 import { applyPickedChatSettings, type ApplyChatSettings } from "./queuedChatSettings";
 
@@ -131,6 +131,27 @@ const CLI_ENDED_SENTENCE = `This CLI isn't running on its computer any more (the
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
 const REMOTE_WAKE_GAVE_UP = "This report waited past its give-up time and never reached the chat.";
+
+/**
+ * The reason a queued remote wake its receiver will never take is settled
+ * failed with. The account keeps only this string (the message's `error`) and
+ * hands it back to the wake's sender when it next asks, which reads it with
+ * `readRemoteWakeUndeliveredReason`: the two keep one format.
+ */
+export function remoteWakeRejectedError(outcome: Extract<ExternalWakeUndeliveredReason, "parent_gone" | "refused">): string {
+  return `Remote wake rejected (${outcome}).`;
+}
+
+/**
+ * Why a wake the account's queue settled failed never arrived, from the error
+ * its receiver reported (`remoteWakeRejectedError`). Anything else (it waited
+ * past its give-up time, `REMOTE_WAKE_GAVE_UP`, or no error) reads as given up.
+ */
+export function readRemoteWakeUndeliveredReason(error: string | null | undefined): ExternalWakeUndeliveredReason {
+  const text = error ?? "";
+  if (text.includes(remoteWakeRejectedError("parent_gone"))) return "parent_gone";
+  return text.includes(remoteWakeRejectedError("refused")) ? "refused" : "gave_up";
+}
 
 /**
  * When a queued wake is given up unsent: its sender's own give-up time
@@ -278,7 +299,8 @@ export function createCloudChatMessageQueue(deps: CloudChatQueueDeps): CloudChat
         },
         waitIdle: async () => true,
         // A completion dedupes by child turn id, and an "awaiting you" notice by
-        // the same ids where it lands, so one a restart cut short is sent again.
+        // the same ids where it lands (a chat's transcript, or the record of
+        // notices typed at a CLI's prompt), so one a restart cut short is sent again.
         replayAttempted: () => true,
         send: async (message) => {
           const outcome = await deps.acceptRemoteWake!(message.remoteWake);
@@ -287,8 +309,8 @@ export function createCloudChatMessageQueue(deps: CloudChatQueueDeps): CloudChat
             if (now() >= remoteWakeGiveUpAt(message)) throw new Error(`${REMOTE_WAKE_GAVE_UP} (${outcome})`);
             throw Object.assign(new Error(`Remote wake delivery deferred (${outcome}).`), { code: "turn_in_flight" });
           }
-          // The sender reads the outcome back out of this reason (`undeliveredReason`).
-          throw new Error(`Remote wake rejected (${outcome}).`);
+          // The sender reads the outcome back out of this reason (`readRemoteWakeUndeliveredReason`).
+          throw new Error(remoteWakeRejectedError(outcome));
         },
         logger,
         logMeta,

@@ -5884,12 +5884,6 @@ export type AgentChatCrossMachineHandoffCapsule = {
    * the moved parent on the destination machine. Never exposed on UI records.
    */
   childReportWakeToken?: string;
-  /**
-   * The chat's ids on machines it moved through before the source, newest
-   * first (bounded). Chats on the destination that report to one of those
-   * copies report to the arrived chat instead. Older builds ignore it.
-   */
-  priorSessionIds?: string[];
 };
 
 /**
@@ -6011,8 +6005,6 @@ export type AgentChatCrossMachineArrival = {
   originSessionId: string;
   /** Local sequence before destination work starts, used to package only its transcript suffix. */
   localSequenceAtArrival: number;
-  /** The chat's ids before `originSessionId`, from the arriving capsule's `priorSessionIds`. */
-  priorSessionIds?: string[];
 };
 
 /** How the agent that asked for a move is related to the chat being moved. */

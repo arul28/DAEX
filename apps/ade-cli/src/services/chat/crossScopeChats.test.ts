@@ -16,7 +16,7 @@ import {
   rememberForwardedParentWakeToken,
   type ExternalParentWake,
 } from "../../../../desktop/src/main/services/chat/externalChats";
-import { createCloudChatMessageQueue } from "../cloudChats/cloudChatMessageQueue";
+import { createCloudChatMessageQueue, readRemoteWakeUndeliveredReason } from "../cloudChats/cloudChatMessageQueue";
 import { outboxRestWakeAfterMs } from "../power/cloudRestWake";
 import { botAskChildSessionId, createBotAskRelay } from "../../../../desktop/src/main/services/chat/botAskRelay";
 import { BOT_ASKS_PER_BOT_PER_DAY, BOT_ASK_MAX_HOPS, type BotAskArgs } from "../../../../desktop/src/shared/types/bots";
@@ -25,7 +25,7 @@ function fakeRuntime(ids: string[], deliver: () => Promise<string> = async () =>
   const chats = {
     deliverExternalChildCompletion: vi.fn(deliver),
     noteExternalParentUnreachable: vi.fn(),
-    noteForwardedReportUndelivered: vi.fn(),
+    noteForwardUndelivered: vi.fn(),
   };
   const runtime = {
     agentChatService: {
@@ -632,10 +632,10 @@ describe("cross-scope chat wakes", () => {
 
     expect(service.router.route(wake(target, "turn-1", "child-elsewhere"), { durable: true, forwardedFrom: "old-copy" })).toBe(true);
     await service.pump();
-    expect(oldCopy.chats.noteForwardedReportUndelivered).toHaveBeenCalledWith({
+    expect(oldCopy.chats.noteForwardUndelivered).toHaveBeenCalledWith({
       sessionId: "old-copy",
       machineName: "Mac Studio",
-      wakeText: "Your subagent finished",
+      wake: expect.objectContaining({ childSessionId: "child-elsewhere", wakeText: "Your subagent finished" }),
       reason: "refused",
     });
   });
@@ -822,7 +822,9 @@ describe("cross-scope chat wakes", () => {
     sender.advance(DAY_MS);
     await expect(sender.service.handoffRemoteToCloudQueue(async (target) => {
       const settled = reported.find((entry) => entry.messageId === target.messageId);
-      return settled?.state === "failed" ? { undelivered: settled.error ?? "" } : settled?.state === "delivered" ? "delivered" : "held";
+      return settled?.state === "failed"
+        ? { undelivered: readRemoteWakeUndeliveredReason(settled.error) }
+        : settled?.state === "delivered" ? "delivered" : "held";
     })).resolves.toEqual({ queued: 0, remaining: 0 });
     expect(childProject.chats.noteExternalParentUnreachable).toHaveBeenCalledTimes(1);
     expect(childProject.chats.noteExternalParentUnreachable).toHaveBeenCalledWith(expect.objectContaining({

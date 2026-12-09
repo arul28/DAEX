@@ -12035,17 +12035,7 @@ export function createPrService({
         headSha: (pr ? pr.head_sha : unmapped!.headSha) ?? null,
         // What the `gh:` watch, or the watch a moved chat brought, already
         // told is not news here.
-        carry: endEarlierGhWatch() ?? (carried ? {
-          ...carried,
-          id: "",
-          prId,
-          sessionId: canonicalSessionId,
-          mode,
-          armedBy,
-          stoppedAt: null,
-          stopReason: null,
-          updatedAt: carried.startedAt,
-        } : null),
+        carry: endEarlierGhWatch() ?? (carried ? { ...carried, prId, sessionId: canonicalSessionId } : null),
       });
       if (pr) markHotRefresh([pr.id]);
       markFeatureFound("pr-watch");

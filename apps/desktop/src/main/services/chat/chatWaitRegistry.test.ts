@@ -32,6 +32,7 @@ function harness(
     describeTarget: async (sessionId) => `- ${sessionId}`,
     sessionExists: (sessionId) => summaries.has(sessionId),
     messageSession: async (args) => { sent.push(args); },
+    forwardToMovedChat: () => "not_moved",
     ownedByAnotherBrain: (sessionId) => ownedByAnotherBrain.has(sessionId),
     assertDeliverableHere: (sessionId) => {
       if (ownedByAnotherBrain.has(sessionId)) throw new Error(`${sessionId} runs under another brain`);
@@ -100,7 +101,7 @@ describe("chatWaitRegistry", () => {
   });
 
   it("times out a wait whose chat moved to another machine on time, and passes it on to the chat there", async () => {
-    const forwarded: Array<{ sessionId: string; forwardId: string; text: string }> = [];
+    const forwarded: Array<{ sessionId: string; forwardId: string; text: string; metadata?: unknown }> = [];
     const moved = { handoffId: "move-1", targetMachineKey: "mac-studio", targetMachineName: "Mac Studio", targetSessionId: "caller-there" };
     const { registry, arm, sent } = harness(
       { caller: { status: "idle" }, worker: { status: "active" } },
@@ -108,6 +109,7 @@ describe("chatWaitRegistry", () => {
       {
         getMovedAwayTarget: (sessionId) => (sessionId === "caller" ? moved : null),
         forwardToMovedChat: (input) => {
+          if (input.sessionId !== "caller") return "not_moved";
           forwarded.push(input);
           return "forwarded";
         },
@@ -123,7 +125,7 @@ describe("chatWaitRegistry", () => {
     await vi.advanceTimersByTimeAsync(500);
 
     expect(sent).toHaveLength(0);
-    expect(forwarded).toEqual([{ sessionId: "caller", forwardId: `${waiter.id}.expired`, text: expect.stringContaining("timed out") }]);
+    expect(forwarded).toEqual([expect.objectContaining({ sessionId: "caller", forwardId: `${waiter.id}.expired`, text: expect.stringContaining("timed out") })]);
     expect(await registry.list()).toEqual([]);
   });
 
