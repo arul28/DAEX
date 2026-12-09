@@ -1,37 +1,69 @@
 import SwiftUI
 
 /// Settings' pages, in the desktop sidebar's order and under its group names
-/// (`SETTINGS_TABS` in `apps/desktop/src/shared/settingsManifest.ts`), so a
-/// person who learns one finds the other in the same place. One exception:
-/// Machines comes first, above General, because on the phone the machines it
-/// works on matter most. A desktop page the
-/// phone cannot reach (Keyboard, the desktop's own Appearance, ADE MCP,
-/// Secrets, Location, Storage) is left out rather than shown empty: the
-/// machine has no command a phone may call for it.
+/// (`SETTINGS_TABS` / `SETTINGS_GROUPS` in
+/// `apps/desktop/src/shared/settingsManifest.ts`), so a person who learns one
+/// finds the other in the same place. Three differences, all because a phone
+/// reaches its work through a computer:
+///
+/// - Machines and DAEX Cloud come first, in the unnamed group with General,
+///   where Apple Settings puts the thing the rest depends on. The desktop's
+///   unnamed group opens on General for the same reason.
+/// - Account has no row of its own: the profile header at the top of the list
+///   opens it, as Apple Settings' own header does. The group keeps the row
+///   only where the header cannot draw itself.
+/// - Spend cap has no row either. The desktop keeps it on Project › Providers;
+///   on the phone it lives inside Usage, which the desktop describes as "what
+///   you use and spend, and the most agents may spend", so it is reachable
+///   with no project open and does not take a line of the list.
+///
+/// A desktop page the phone cannot reach (Keyboard, the desktop's own
+/// Browser, ADE MCP, Projects, Location, Storage) is left out rather than
+/// shown empty: the machine has no command a phone may call for it.
+///
+/// The cases are in the order the list draws them, group by group, so adding
+/// one puts it where it reads rather than where the enum happened to end.
 enum SettingsRoute: String, CaseIterable, Identifiable, Hashable {
+  // The unnamed first group: what every other page works through.
   case machines
-  case general
   /// The account's ADE Cloud (the desktop's own sidebar tab). Listed only
   /// with access (`cloudAvailable && cloudSupported`).
   case adeCloud
+  /// The account's synced projects and where their checkouts live across machines.
+  case projects
+  case general
+
+  // You. The profile header opens Account, so its row shows only where the
+  // header cannot draw itself.
   case account
   case usage
   case notifications
   case appearance
+
+  // Agents.
   case chat
   case providers
   case integrations
+  /// The account's vault: its logins, codes and secrets, read on this phone
+  /// (the desktop's Agents › Passwords & Secrets).
+  case passwords
+
+  // Project.
   case lanes
   /// The lanes of the open project this account shares with other people,
   /// from every live computer with the project (the desktop's Sharing page,
   /// for the open project: each computer answers for its own lanes).
   case sharing
   /// What agents may spend on the open project (the desktop's Project ›
-  /// Agents page; the spend cap follows the account, so the phone edits it).
+  /// Providers spend cap; the cap follows the account, so the phone edits it).
+  /// Not a row of the list — Usage opens it — but a real route, so every
+  /// `ade://settings/agents.budget` ever shipped still lands on it.
   case agents
   /// Recently deleted and the archive, from every live computer with the
   /// project (the desktop's Deleted & Archived page).
   case deletedArchived
+
+  // Diagnostics.
   case advanced
 
   var id: String { rawValue }
@@ -44,7 +76,9 @@ enum SettingsRoute: String, CaseIterable, Identifiable, Hashable {
     case .chat: return "Chat"
     case .providers: return "Providers"
     case .integrations: return "Integrations"
+    case .passwords: return "Passwords & Secrets"
     case .adeCloud: return Brand.cloudName
+    case .projects: return "Projects"
     case .notifications: return "Notifications"
     case .appearance: return "Appearance"
     case .lanes: return "Lanes"
@@ -56,25 +90,6 @@ enum SettingsRoute: String, CaseIterable, Identifiable, Hashable {
     }
   }
 
-  /// The line under the page title, the desktop page's description where the
-  /// phone's page covers the same ground. Nil where the desktop has none.
-  var subtitle: String? {
-    switch self {
-    case .general, .account, .providers, .machines: return nil
-    case .usage: return "Spend and pacing across your providers and machines."
-    case .chat: return "How agents behave in chat, and what they may spend."
-    case .integrations: return "GitHub, Linear, Jira and webhooks: the services \(Brand.name) and your agents use."
-    case .adeCloud: return nil
-    case .notifications: return "What \(Brand.name) tells you about running work, and where."
-    case .appearance: return "How \(Brand.name) looks on this \(UIDevice.current.model)."
-    case .lanes: return "How new lanes start in this project."
-    case .sharing: return "Lanes of this project you share with other people, on every computer."
-    case .agents: return "What agents may spend on this project, on every computer."
-    case .deletedArchived: return "Lanes and chats you deleted or archived, on every computer."
-    case .advanced: return "How this phone reaches its machine, delivery checks, and this build."
-    }
-  }
-
   var symbol: String {
     switch self {
     case .general: return "gearshape"
@@ -83,7 +98,9 @@ enum SettingsRoute: String, CaseIterable, Identifiable, Hashable {
     case .chat: return "bubble.left"
     case .providers: return "cpu"
     case .integrations: return "square.grid.2x2"
+    case .passwords: return "key.fill"
     case .adeCloud: return "cloud"
+    case .projects: return "folder"
     case .notifications: return "bell"
     case .appearance: return "circle.lefthalf.filled"
     case .lanes: return "arrow.triangle.branch"
@@ -104,7 +121,9 @@ enum SettingsRoute: String, CaseIterable, Identifiable, Hashable {
     case .chat: return .blue
     case .providers: return .violet
     case .integrations: return .orange
+    case .passwords: return .amber
     case .adeCloud: return .blue
+    case .projects: return .teal
     case .notifications: return .red
     case .appearance: return .teal
     case .lanes: return .amber
@@ -118,27 +137,146 @@ enum SettingsRoute: String, CaseIterable, Identifiable, Hashable {
 
   var group: SettingsRouteGroup {
     switch self {
-    case .machines, .general, .adeCloud: return .overview
+    case .machines, .adeCloud, .projects, .general: return .connections
     case .account, .usage, .notifications, .appearance: return .you
-    case .chat, .providers, .integrations: return .agents
+    case .chat, .providers, .integrations, .passwords: return .agents
     case .lanes, .sharing, .agents, .deletedArchived: return .projects
-    case .advanced: return .computers
+    case .advanced: return .diagnostics
     }
   }
 }
 
-/// The desktop sidebar's groups (`SETTINGS_GROUPS`). The first has no heading.
+/// The settings list's groups, after the desktop sidebar's (`SETTINGS_GROUPS`).
+/// The first has no heading: its rows are what every other page works
+/// through, so they sit right under the profile header — the desktop opens its
+/// unnamed group on General for the same reason.
 enum SettingsRouteGroup: CaseIterable {
-  case overview, you, agents, projects, computers
+  case connections, you, agents, projects, diagnostics
 
   var title: String? {
     switch self {
-    case .overview: return nil
+    case .connections: return nil
     case .you: return "You"
     case .agents: return "Agents"
     case .projects: return "Projects"
-    case .computers: return "Computers"
+    case .diagnostics: return "Diagnostics"
     }
+  }
+}
+
+// MARK: - Shared page pieces
+
+/// A notice that is already inside a panel (`ADESettingsRows`, a
+/// `.adeKitCard()`): the tone's glyph and the message as one more row of that
+/// panel, with no second rounded surface drawn inside the first. A notice
+/// standing on the page background keeps `ADESettingsNotice`, whose tinted
+/// plane is what makes it read as a notice there.
+struct SettingsInlineNotice: View {
+  let message: String
+  var tone: ADEKitTone = .warn
+  var actionTitle: String?
+  var action: (() -> Void)?
+  /// An × that puts the notice away.
+  var dismiss: (() -> Void)?
+  /// False inside a panel that already pads its own contents (a
+  /// `.adeKitCard()` with padding), so the line is not inset twice.
+  var inset = true
+
+  var body: some View {
+    HStack(alignment: .firstTextBaseline, spacing: 9) {
+      Image(systemName: Self.symbol(for: tone))
+        .font(.system(size: 12, weight: .semibold))
+        .foregroundStyle(tone.color)
+        .accessibilityHidden(true)
+      VStack(alignment: .leading, spacing: 8) {
+        Text(message)
+          .font(.system(size: 13))
+          .foregroundStyle(ADEColor.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+        if let actionTitle, let action {
+          Button(actionTitle, action: action)
+            .buttonStyle(ADEKitButtonStyle())
+        }
+      }
+      Spacer(minLength: 0)
+      if let dismiss {
+        Button(action: dismiss) {
+          Image(systemName: "xmark")
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(ADEColor.textMuted)
+            .frame(width: 28, height: 28)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Dismiss")
+      }
+    }
+    .padding(.horizontal, inset ? ADEKit.inset : 0)
+    .padding(.vertical, inset ? 11 : 0)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .accessibilityElement(children: .combine)
+  }
+
+  /// A neutral notice is information, not a warning, so it gets no triangle.
+  private static func symbol(for tone: ADEKitTone) -> String {
+    switch tone {
+    case .crit: return "exclamationmark.octagon.fill"
+    case .neutral: return "info.circle.fill"
+    default: return "exclamationmark.triangle.fill"
+    }
+  }
+}
+
+/// One row of the settings root on a phone: the same page
+/// `ADESettingsSidebarLink` opens, drawn as a row of an inset-grouped card
+/// (Apple Settings' own shape) instead of a flat sidebar line.
+///
+/// It opens the page the way the root list does — through `settingsRootPush`,
+/// so the stack that owns the path keeps owning it and a deep link and a tap
+/// land in the same place — and pushes on its own anywhere else.
+struct SettingsRootRowLink<Destination: View>: View {
+  let title: String
+  var symbol: String?
+  var tint: ADESettingsTint = .slate
+  /// A quiet value on the right, before the chevron.
+  var value: String?
+  @ViewBuilder var destination: () -> Destination
+  @Environment(\.settingsRootPush) private var rootPush
+
+  var body: some View {
+    Group {
+      if let rootPush {
+        Button { rootPush(title) } label: { row }
+      } else {
+        NavigationLink { destination() } label: { row }
+      }
+    }
+    .buttonStyle(ADEKitRowButtonStyle())
+  }
+
+  private var row: some View {
+    HStack(spacing: 12) {
+      if let symbol {
+        ADESettingsIconTile(symbol: symbol, tint: tint, size: 29, solid: true)
+      }
+      Text(title)
+        .font(.system(size: 16))
+        .foregroundStyle(ADEColor.textPrimary)
+        .lineLimit(1)
+      Spacer(minLength: 8)
+      if let value, !value.isEmpty {
+        Text(value)
+          .font(.system(size: 14))
+          .foregroundStyle(ADEColor.textMuted)
+          .lineLimit(1)
+      }
+      ADESettingsChevron()
+    }
+    .padding(.horizontal, ADEKit.inset)
+    .padding(.vertical, 10)
+    .frame(maxWidth: .infinity, minHeight: 50, alignment: .leading)
+    .accessibilityElement(children: .combine)
+    .accessibilityAddTraits(.isButton)
   }
 }
 

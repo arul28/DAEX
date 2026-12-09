@@ -135,9 +135,11 @@ extension WorkRootListScreen {
     let githubPrsSnapshot = localProjectionIsCurrent ? syncService.laneGithubPrItems : []
     // Fold offline "Pending sync" chat-creation rows into the optimistic set so
     // they render through the same machinery; committed rows win on id collision.
-    let optimisticSessionsSnapshot = localProjectionIsCurrent && focusedListed
-      ? optimisticSessions.merging(pendingChatCreationOptimisticSessions) { current, _ in current }
-      : [:]
+    // Keep pending creations visible even when the focused machine is offline so
+    // the user can always view, copy, or discard queued prompts.
+    let pendingCreationsSnapshot = pendingChatCreationOptimisticSessions
+    let baseOptimistic = localProjectionIsCurrent && focusedListed ? optimisticSessions : [:]
+    let optimisticSessionsSnapshot = baseOptimistic.merging(pendingCreationsSnapshot) { current, _ in current }
     let archivedSessionIdsSnapshot = resolvedWorkArchivedSessionIds(
       localStorage: archivedSessionIdsStorage,
       chatSummaries: chatSummariesSnapshot,
@@ -841,8 +843,12 @@ extension WorkRootListScreen {
   func openSession(_ session: TerminalSessionSummary) {
     // A chat replaces a pushed launch page: the list pauses again under it.
     cloudLaunchPageOpen = false
-    // A pending-sync row has no synced session to open yet.
-    guard !workIsPendingChatCreationSession(session) else { return }
+    // A pending-sync row has no synced session yet: open the prompt recovery
+    // sheet so the user can read, copy, or discard their saved prompt.
+    if workIsPendingChatCreationSession(session) {
+      pendingSyncPromptTarget = session
+      return
+    }
     // The saved copy of an ADE Cloud CLI or shell: read-only, never a terminal.
     if let copy = CloudAtRestStore.shared.session(rowId: session.id) {
       cloudSessionCopyRow = copy
@@ -900,6 +906,13 @@ extension WorkRootListScreen {
   @MainActor
   func handleRequestedWorkSessionNavigation() async {
     guard let request = syncService.requestedWorkSessionNavigation else { return }
+    // Before the awaits below: start folding the chat's transcript in from
+    // disk, so it is warm by the time the destination mounts rather than
+    // starting its load there. Idempotent — the engine is created once, and
+    // ContentView has usually asked for the same chat already.
+    if let key = syncService.chatThreadKey(for: request.sessionId) {
+      syncService.chatThreadRegistry.model(for: key)
+    }
     // Same recovery ContentView does: an EXTERNAL link with no machine key
     // still has a session id, and the session id knows which machine owns it.
     // The request decides whether its session id may be used that way — this
@@ -912,7 +925,7 @@ extension WorkRootListScreen {
     // and hand it to Hub's roster resolver, including on a cold app launch
     // where ContentView's onChange may not observe the initial value.
     if syncService.navigationDestination(request) == .hub {
-      syncService.showProjectHub()
+      adeWithoutAnimation { syncService.showProjectHub() }
       return
     }
     // A CLI or shell session on another machine (a Lanes dashboard row) opens
@@ -934,15 +947,17 @@ extension WorkRootListScreen {
         ) else { return }
         selectedSessionTransitionId = request.sessionId
         let route = WorkSessionRoute(sessionId: request.sessionId, remoteTerminal: remote)
-        if duoLayout.isWide {
-          duoComposeRoute = nil
-          duoSelectedRoute = route
-          path = NavigationPath()
-          cloudLaunchPageOpen = false
-        } else {
-          var fresh = NavigationPath()
-          fresh.append(route)
-          path = fresh
+        // One non-animated update, as below: a link lands ON its destination.
+        adeWithoutAnimation {
+          if duoLayout.isWide {
+            duoComposeRoute = nil
+            duoSelectedRoute = route
+            path = NavigationPath()
+          } else {
+            var fresh = NavigationPath()
+            fresh.append(route)
+            path = fresh
+          }
           cloudLaunchPageOpen = false
         }
         return
@@ -964,14 +979,21 @@ extension WorkRootListScreen {
       }
       : nil
     let route = WorkSessionRoute(sessionId: request.sessionId, remoteChat: remoteChat)
-    if duoLayout.isWide {
-      duoComposeRoute = nil
-      duoSelectedRoute = route
-    } else {
-      fresh.append(route)
+    // A deep link is not a push the user made from the list: it IS the arrival,
+    // and there is no screen behind it to slide off. Animated, a notification
+    // tap showed the Work list and then slid the chat over it a frame or two
+    // later, which is the hop that read as "flashing through screens". The
+    // selection, the stack and the launch flag all go in one update.
+    adeWithoutAnimation {
+      if duoLayout.isWide {
+        duoComposeRoute = nil
+        duoSelectedRoute = route
+      } else {
+        fresh.append(route)
+      }
+      path = fresh
+      cloudLaunchPageOpen = false
     }
-    path = fresh
-    cloudLaunchPageOpen = false
     if remoteChat == nil {
       syncService.persistOpenWorkSessionRoute(sessionId: request.sessionId)
     }

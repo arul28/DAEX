@@ -204,47 +204,31 @@ struct SpendCapTotals: Equatable {
   var allWeek: SpendCapSums
 }
 
-/// The two account calls the page makes: the settings rows (push relay) and the totals (directory).
+/// The two account calls the page makes: the settings rows (push relay, via
+/// canonical `AccountSettingsClient`) and the totals (directory).
 struct SpendCapAccountClient {
-  enum ClientError: Error { case signedOut, unsupported, refused(String), transport }
+  typealias ClientError = AccountSettingsClient.ClientError
 
   static let settingKey = "usage.spendCap"
   var session: URLSession = .adeAccount
 
+  private var settingsClient: AccountSettingsClient {
+    AccountSettingsClient(session: session)
+  }
+
   /// The stored value of `usage.spendCap` under `scope`, or nil when none.
   @MainActor
   func read(scope: String) async throws -> [String: Any]? {
-    guard let base = AccountConfig.attentionRelayBaseURL else { throw ClientError.signedOut }
-    var components = URLComponents(url: settingsURL(base), resolvingAgainstBaseURL: false)
-    components?.queryItems = [URLQueryItem(name: "scope", value: scope)]
-    guard let url = components?.url else { throw ClientError.transport }
-    let data = try await send(url: url, method: "GET", body: nil)
-    let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-    let rows = (object?["settings"] as? [[String: Any]]) ?? []
-    let row = rows.first { ($0["key"] as? String) == Self.settingKey && ($0["deleted"] as? Bool) != true }
-    return row?["value"] as? [String: Any]
+    try await settingsClient.read(scope: scope, key: Self.settingKey) as? [String: Any]
   }
 
   /// Writes (or, with nil, removes) the value under `scope`.
   @MainActor
   func write(scope: String, value: [String: Any]?) async throws {
-    guard let base = AccountConfig.attentionRelayBaseURL else { throw ClientError.signedOut }
     if let value {
-      let body = try JSONSerialization.data(withJSONObject: [
-        "deviceId": AccountService.shared.attentionDeviceId,
-        "settings": [["scope": scope, "key": Self.settingKey, "value": value, "changedAt": ISO8601DateFormatter().string(from: Date())]],
-      ])
-      _ = try await send(url: settingsURL(base), method: "PUT", body: body)
+      try await settingsClient.write(scope: scope, key: Self.settingKey, value: value)
     } else {
-      // A repository scope holds slashes (`repo:github.com/owner/name`); the
-      // relay takes it as one path segment, so they are percent-encoded.
-      var segment = CharacterSet.urlPathAllowed
-      segment.remove("/")
-      guard let scopeSegment = scope.addingPercentEncoding(withAllowedCharacters: segment),
-            let keySegment = Self.settingKey.addingPercentEncoding(withAllowedCharacters: segment),
-            let url = URL(string: "\(settingsURL(base).absoluteString)/\(scopeSegment)/\(keySegment)")
-      else { throw ClientError.transport }
-      _ = try await send(url: url, method: "DELETE", body: nil)
+      try await settingsClient.delete(scope: scope, key: Self.settingKey)
     }
   }
 
@@ -259,7 +243,7 @@ struct SpendCapAccountClient {
       URLQueryItem(name: "week", value: String(Int64(week))),
     ]
     guard let url = components?.url else { throw ClientError.transport }
-    let data = try await send(url: url, method: "GET", body: nil)
+    let data = try await settingsClient.send(url: url, method: "GET", body: nil)
     guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { throw ClientError.transport }
     let project = object["project"] as? [String: Any]
     let all = object["allProjects"] as? [String: Any]
@@ -269,54 +253,6 @@ struct SpendCapAccountClient {
       allDay: SpendCapSums(json: all?["day"] as? [String: Any]),
       allWeek: SpendCapSums(json: all?["week"] as? [String: Any])
     )
-  }
-
-  private func settingsURL(_ base: URL) -> URL {
-    base.appendingPathComponent("attention").appendingPathComponent("account").appendingPathComponent("settings")
-  }
-
-  /// One request with the account bearer, retried once with a fresh token after a 401.
-  @MainActor
-  private func send(url: URL, method: String, body: Data?) async throws -> Data {
-    let account = AccountService.shared
-    guard account.phase == .signedIn, let pairing = await account.pairingSession() else { throw ClientError.signedOut }
-    let urlSession = session
-    func request(_ token: String) async throws -> (Data, HTTPURLResponse) {
-      var request = URLRequest(url: url)
-      request.httpMethod = method
-      request.httpBody = body
-      request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-      request.setValue("application/json", forHTTPHeaderField: "Accept")
-      if body != nil { request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
-      request.setValue(UUID().uuidString.lowercased(), forHTTPHeaderField: "X-ADE-Correlation-ID")
-      request.timeoutInterval = 12
-      request.cachePolicy = .reloadIgnoringLocalCacheData
-      do {
-        let (data, response) = try await urlSession.data(for: request)
-        guard let http = response as? HTTPURLResponse else { throw ClientError.transport }
-        return (data, http)
-      } catch let error as ClientError {
-        throw error
-      } catch {
-        throw ClientError.transport
-      }
-    }
-    var (data, http) = try await request(pairing.token)
-    if http.statusCode == 401,
-       account.isPairingCommitAuthorized(pairing.authorization),
-       let refreshed = try? await account.freshRelaySession(expectedAuthorization: pairing.authorization).token {
-      (data, http) = try await request(refreshed)
-    }
-    guard account.isPairingCommitAuthorized(pairing.authorization) else { throw ClientError.signedOut }
-    switch http.statusCode {
-    case 200..<300: return data
-    case 404: throw ClientError.unsupported
-    case 400, 409, 413, 507:
-      let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-      let message = ((object?["error"] as? [String: Any])?["message"] as? String) ?? (object?["error"] as? String)
-      throw ClientError.refused(message ?? "\(Brand.name) couldn't save the spend cap.")
-    default: throw ClientError.transport
-    }
   }
 }
 
@@ -387,9 +323,20 @@ struct SettingsSpendCapEditor: View {
     Group {
       switch phase {
       case .loading:
-        ADESettingsNotice(message: "Loading the spend cap…", tone: .neutral)
+        // A spinner, not an info notice: nothing is wrong, it is reading.
+        ADESettingsSection(
+          "Spend cap",
+          symbol: SettingsRoute.agents.symbol,
+          tint: SettingsRoute.agents.tint
+        ) {
+          ADESettingsRows {
+            ADESettingsLoadingRow(title: "Reading your spend cap…")
+          }
+        }
       case .failed(let message):
-        ADESettingsNotice(message: message, actionTitle: "Try again") { Task { await load() } }
+        // Labelled: an unlabelled trailing closure matches `dismiss` backwards
+        // here, which Swift warns about and is not what this means.
+        ADESettingsNotice(message: message, actionTitle: "Try again", action: { Task { await load() } })
       case .ready:
         content
       }
@@ -402,7 +349,9 @@ struct SettingsSpendCapEditor: View {
   private var content: some View {
     ADESettingsSection(
       "Spend cap",
-      hint: "Warn or block agents once this project spends what you set: dollars for pay-per-use turns, or a percent of a plan's window."
+      hint: "Warn or block agents once this project spends what you set: dollars for pay-per-use turns, or a percent of a plan's window.",
+      symbol: SettingsRoute.agents.symbol,
+      tint: SettingsRoute.agents.tint
     ) {
       VStack(alignment: .leading, spacing: 12) {
         if let note { ADESettingsNotice(message: note, tone: .neutral) }
@@ -505,28 +454,34 @@ struct SettingsSpendCapEditor: View {
           }
           .labelsHidden()
         }
+        // The cap's own footer, as the panel's last row: spent so far, what
+        // this shape does not count, and the one way to drop it. It used to
+        // float under the card, which read as a stray button on the page.
+        VStack(alignment: .leading, spacing: 6) {
+          if let spent = spentLine(value) {
+            Text(spent).font(.system(size: 12.5, weight: .medium)).foregroundStyle(ADEColor.textSecondary)
+          }
+          if value.kind == .usdPerRun {
+            Text("Per-run caps aren't counted yet, so this cap never stops a run.").font(.system(size: 12)).foregroundStyle(ADEColor.textMuted)
+          }
+          if value.counts == .allProjects && value.kind.isDollars {
+            Text("Counts projects on GitHub only.").font(.system(size: 12)).foregroundStyle(ADEColor.textMuted)
+          }
+          if let notCounted = SpendCapProviders.notCounted(value.kind) {
+            Text(notCounted).font(.system(size: 12)).foregroundStyle(ADEColor.textMuted).fixedSize(horizontal: false, vertical: true)
+          }
+          Button(role: .destructive) {
+            rules.removeAll { $0.rowKey == value.rowKey }
+          } label: {
+            Text("Remove")
+          }
+          .buttonStyle(ADEKitButtonStyle(tone: .crit))
+          .padding(.top, 2)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, ADEKit.inset)
+        .padding(.vertical, 11)
       }
-      VStack(alignment: .leading, spacing: 4) {
-        if let spent = spentLine(value) {
-          Text(spent).font(.system(size: 12.5, weight: .medium)).foregroundStyle(ADEColor.textSecondary)
-        }
-        if value.kind == .usdPerRun {
-          Text("Per-run caps aren't counted yet, so this cap never stops a run.").font(.system(size: 12)).foregroundStyle(ADEColor.textMuted)
-        }
-        if value.counts == .allProjects && value.kind.isDollars {
-          Text("Counts projects on GitHub only.").font(.system(size: 12)).foregroundStyle(ADEColor.textMuted)
-        }
-        if let notCounted = SpendCapProviders.notCounted(value.kind) {
-          Text(notCounted).font(.system(size: 12)).foregroundStyle(ADEColor.textMuted).fixedSize(horizontal: false, vertical: true)
-        }
-        Button(role: .destructive) {
-          rules.removeAll { $0.rowKey == value.rowKey }
-        } label: {
-          Text("Remove")
-        }
-        .buttonStyle(ADEKitButtonStyle(tone: .crit))
-      }
-      .padding(.top, 8)
     }
   }
 

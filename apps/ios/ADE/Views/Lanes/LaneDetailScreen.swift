@@ -632,11 +632,27 @@ struct LaneDetailScreen: View {
     .adeKitCard(padding: 12)
   }
 
+  var isLiveRemoteFleetLane: Bool {
+    guard let remote = workParseRemoteLaneId(laneId),
+          remote.machineKey != syncService.focusedMachineKey
+    else { return false }
+    return syncService.machineFleet?.isLive(remote.machineKey) == true
+  }
+
   var canRunLiveActions: Bool {
-    laneAllowsLiveActions(connectionState: syncService.connectionState, laneStatus: syncService.status(for: .lanes))
+    laneAllowsLiveActions(
+      laneId: laneId,
+      focusedConnectionState: syncService.connectionState,
+      focusedLaneStatus: syncService.status(for: .lanes),
+      focusedMachineKey: syncService.focusedMachineKey,
+      isFleetMachineLive: { syncService.machineFleet?.isLive($0) == true }
+    )
   }
 
   var liveActionDisabledSubtitle: String {
+    if isWorkRemoteLaneId(laneId) {
+      return "Reconnect to \(syncService.laneMachineName(laneId: laneId)) to run git actions."
+    }
     let laneStatus = syncService.status(for: .lanes)
     if syncService.connectionState == .connected {
       return laneStatus.phase == .ready ? "Waiting for live lane actions." : "Waiting for lane sync."
@@ -648,7 +664,8 @@ struct LaneDetailScreen: View {
     laneDetailEmptyState(
       connectionState: syncService.connectionState,
       laneStatus: syncService.status(for: .lanes),
-      hasHostProfile: syncService.activeHostProfile != nil
+      hasHostProfile: syncService.activeHostProfile != nil,
+      hasLiveFleetMachine: isLiveRemoteFleetLane
     )
   }
 

@@ -587,7 +587,14 @@ final class WorkChatTranscriptController: UIViewController {
     // A cell drawn without its row's content must not teach the cache a
     // height for that row: the key would outlive the placeholder. Nor may a
     // row measured live (`measuresLive`).
-    cell.cacheKey = resolved == nil || row.measuresLive ? nil : WorkChatTranscriptHeightKey(
+    //
+    // Nor one measured before there is a width. SwiftUI runs the first
+    // `updateUIViewController` — and so the first apply — before it lays the
+    // representable out, so the first rows a thread opens with configure at a
+    // bounds width of zero. Keyed at zero those heights are a measurement of
+    // nothing, and the first real layout pass then has to throw every one of
+    // them away: the first frame of an opening thread settled twice.
+    cell.cacheKey = resolved == nil || row.measuresLive || width <= 0 ? nil : WorkChatTranscriptHeightKey(
       rowId: rowId,
       width: width,
       rowRevision: row.revision,

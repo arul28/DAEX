@@ -35,13 +35,23 @@ func providerSignInRenewsNowLine(_ signIn: ProviderLoginsPhoneStatus.SignIn) -> 
   return "\(renews.label) renews it while \(signIn.origin.thisComputer ? "this computer" : signIn.origin.label) is off."
 }
 
-private func providerSignInDate(_ iso: String?) -> Date? {
-  guard let iso else { return nil }
+private let providerSignInDateLock = NSLock()
+private let providerSignInFractionalISO: ISO8601DateFormatter = {
   let formatter = ISO8601DateFormatter()
   formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-  if let date = formatter.date(from: iso) { return date }
+  return formatter
+}()
+private let providerSignInStandardISO: ISO8601DateFormatter = {
+  let formatter = ISO8601DateFormatter()
   formatter.formatOptions = [.withInternetDateTime]
-  return formatter.date(from: iso)
+  return formatter
+}()
+
+private func providerSignInDate(_ iso: String?) -> Date? {
+  guard let iso else { return nil }
+  providerSignInDateLock.lock()
+  defer { providerSignInDateLock.unlock() }
+  return providerSignInFractionalISO.date(from: iso) ?? providerSignInStandardISO.date(from: iso)
 }
 
 private func providerSignInDay(_ date: Date) -> String {
@@ -126,6 +136,9 @@ func providerCloudTile(_ provider: String, status: ProviderLoginsPhoneStatus) ->
   if let inUse = cards.first(where: \.inUseOnCloud) {
     return tile(.signedIn, inUse.email, "From \(inUse.origin.label)", inUse)
   }
+  if provider == "copilot", status.provider(provider)?.gitHubLogin == true {
+    return tile(.signedIn, nil, "Uses your GitHub login")
+  }
   if status.provider(provider)?.carry == "fallback" {
     return tile(.notSignedIn, nil, "Sign in on the cloud computer, or use a key")
   }
@@ -188,22 +201,26 @@ func providerCloudPassEndedDetail(_ endedAt: Date?) -> String {
   return "Claude chats and automations on your \(Brand.cloudName) computers \(stopped). \(Brand.name) can't renew a pass on its own: renew it in the \(Brand.name) desktop app, in Settings › Providers › \(Brand.cloudName) › Claude, and they work again."
 }
 
-/// Settings › Providers › ADE Cloud: the same tiles as each computer, the
-/// one switch for all, and each provider's page with its cards.
+/// Settings › Providers › ADE Cloud: the one switch for all, then the same
+/// grouped list every computer gets — what works, then what needs you — and
+/// each provider's page with its cards.
 struct ProviderCloudPlace: View {
   let syncService: SyncService
   @ObservedObject var model: ProviderLoginsModel
 
-  private let columns = [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
-
   var body: some View {
     VStack(alignment: .leading, spacing: ADEKit.sectionGap) {
       if let status = model.status {
-        ADESettingsSection("\(Brand.cloudName)", hint: "Your cloud computers sign in with these. A sign-in on any of your computers reaches them in about a minute.") {
+        ADESettingsSection(
+          "\(Brand.cloudName)",
+          hint: "Your cloud computers sign in with these. A sign-in on any of your computers reaches them in about a minute.",
+          symbol: ADECloudMachine.symbol,
+          tint: .blue
+        ) {
           ADESettingsRows {
             ADESettingsRow(
               title: "Share my sign-ins with \(Brand.cloudName)",
-              hint: status.cloud.enabled ? "Cloud computers use the accounts you're signed in to on your computers." : "Off: you sign in on each cloud computer yourself."
+              hint: status.cloud.enabled ? "Cloud computers use the accounts you're signed in to." : "Off: you sign in on each cloud computer yourself."
             ) {
               Toggle("", isOn: Binding(
                 get: { model.pendingAll ?? status.cloud.enabled },
@@ -215,14 +232,32 @@ struct ProviderCloudPlace: View {
             }
           }
         }
-        LazyVGrid(columns: columns, spacing: 10) {
-          ForEach(providerCloudTiles(status)) { tile in
-            NavigationLink {
-              ProviderCloudProviderPage(model: model, provider: tile.provider)
-            } label: {
-              ProviderCloudTileView(tile: tile)
+        let tiles = providerCloudTiles(status)
+        let ready = tiles.filter { $0.state == .signedIn }
+        let rest = tiles.filter { $0.state != .signedIn }
+        if !rest.isEmpty {
+          ADESettingsSection(
+            status.cloud.enabled ? "Needs you" : "Not shared",
+            hint: status.cloud.enabled
+              ? "Sign these in on any of your computers and \(Brand.cloudName) can use them."
+              : "Sharing is off, so cloud chats sign in on the cloud computer instead.",
+            symbol: "exclamationmark.circle",
+            tint: .amber
+          ) {
+            ADESettingsRows {
+              ForEach(rest) { tile in row(tile) }
             }
-            .buttonStyle(.plain)
+          }
+        }
+        if !ready.isEmpty {
+          ADESettingsSection(
+            ready.count == 1 ? "Ready · 1" : "Ready · \(ready.count)",
+            symbol: "checkmark.circle",
+            tint: .green
+          ) {
+            ADESettingsRows {
+              ForEach(ready) { tile in row(tile) }
+            }
           }
         }
         if let error = model.error {
@@ -237,42 +272,45 @@ struct ProviderCloudPlace: View {
       }
     }
   }
+
+  private func row(_ tile: ProviderCloudTile) -> some View {
+    NavigationLink {
+      ProviderCloudProviderPage(model: model, provider: tile.provider)
+    } label: {
+      ProviderCloudProviderRow(tile: tile)
+    }
+    .buttonStyle(ADEKitRowButtonStyle())
+  }
 }
 
-struct ProviderCloudTileView: View {
+/// One provider on ADE Cloud as a native settings row: logo, name, the
+/// account or where the sign-in came from, and its state. Replaces the
+/// two-column card grid, which cut both the email and the source line.
+struct ProviderCloudProviderRow: View {
   let tile: ProviderCloudTile
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 8) {
-      HStack(spacing: 8) {
-        ADEBrandTile(brand: .provider(tile.provider), size: 28, dimmed: tile.state != .signedIn)
+    HStack(spacing: 12) {
+      ADEBrandTile(brand: .provider(tile.provider), size: 30, dimmed: tile.state != .signedIn)
+      VStack(alignment: .leading, spacing: 2) {
         Text(tile.label)
-          .font(.system(size: 14, weight: .semibold))
+          .font(.system(size: 15, weight: .medium))
           .foregroundStyle(ADEColor.textPrimary)
           .lineLimit(1)
-          .minimumScaleFactor(0.85)
-      }
-      ADESettingsStatus(text: tile.word, tone: tile.tone)
-      VStack(alignment: .leading, spacing: 2) {
-        if let account = tile.account {
-          Text(account)
-            .font(.system(size: 12.5))
-            .foregroundStyle(ADEColor.textPrimary)
-            .lineLimit(1)
-            .truncationMode(.middle)
-        }
-        Text(tile.source)
-          .font(.system(size: 12))
+        Text(tile.account.map { "\($0) · \(tile.source)" } ?? tile.source)
+          .font(.system(size: 12.5))
           .foregroundStyle(ADEColor.textSecondary)
-          .lineLimit(2)
-          .fixedSize(horizontal: false, vertical: true)
+          .lineLimit(1)
+          .truncationMode(.middle)
       }
-      Spacer(minLength: 0)
+      .layoutPriority(1)
+      Spacer(minLength: 8)
+      ADESettingsStatus(text: tile.word, tone: tile.tone)
+      ADESettingsChevron()
     }
-    .padding(12)
-    .frame(maxWidth: .infinity, minHeight: 128, alignment: .topLeading)
-    .adeKitCard(padding: nil)
-    .contentShape(Rectangle())
+    .padding(.horizontal, ADEKit.inset)
+    .padding(.vertical, 11)
+    .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
     .accessibilityElement(children: .combine)
     .accessibilityLabel("\(tile.label), \(tile.word)\(tile.account.map { ", \($0)" } ?? ""). \(tile.source)")
   }
@@ -286,22 +324,39 @@ struct ProviderCloudProviderPage: View {
   @State private var confirming: ProviderLoginsPhoneStatus.SignIn?
 
   var body: some View {
-    ADESettingsPage(title: workProviderSignInLabel(provider)) {
+    // Once the banner shows, it carries the name: the bar shows no second,
+    // plain copy of it. While the sign-ins load, the bar names the page.
+    ADESettingsPage(title: workProviderSignInLabel(provider), showsBarTitle: model.status == nil) {
       if let status = model.status {
         let tile = providerCloudTile(provider, status: status)
-        HStack(spacing: 12) {
-          ADEBrandTile(brand: .provider(provider), size: 40)
-          VStack(alignment: .leading, spacing: 3) {
-            Text("\(tile.label) on \(Brand.cloudName)")
-              .font(.system(size: 16, weight: .semibold))
-              .foregroundStyle(ADEColor.textPrimary)
-            ADESettingsStatus(text: tile.word, tone: tile.tone)
+        SettingsProviderHeroBanner(
+          providerId: provider,
+          title: tile.label,
+          subtitle: "On \(Brand.cloudName)",
+          preview: SettingsEverywhereProvider.previewProviders.contains(provider),
+          status: (text: tile.word, tone: tile.tone, checking: false),
+          chips: [tile.account].compactMap { $0 },
+          dimmed: tile.state != .signedIn
+        )
+        // The facts first, so the page says something even where there is no
+        // card and no action: what it uses, where that came from, and whether
+        // sharing is on at all.
+        ADESettingsSection("Status", symbol: "waveform.path.ecg", tint: .green) {
+          ADESettingsRows {
+            if let account = tile.account {
+              ADESettingsValueRow(title: "Account", value: account)
+            }
+            ADESettingsValueRow(title: "Sign-in", value: tile.source)
+            ADESettingsValueRow(
+              title: "Sharing",
+              value: status.cloud.enabled ? "On" : "Off",
+              tone: status.cloud.enabled ? .ok : .neutral
+            )
           }
-          Spacer(minLength: 0)
         }
-        .adeKitCard()
         let cards = status.cards(for: provider)
         if provider == "claude" {
+          claudePassSection(status)
           switch status.cloud.enabled ? providerCloudClaudePassNeed(status) : nil {
           case .ended(let at):
             ADESettingsNotice(message: "Claude ended your pass for \(Brand.cloudName). \(providerCloudPassEndedDetail(at))", tone: .crit)
@@ -344,6 +399,7 @@ struct ProviderCloudProviderPage: View {
         ADESettingsRows { ADESettingsLoadingRow(title: "Reading your sign-ins…") }
       }
     }
+    .tint(SettingsProviderBrand.of(provider).accent)
     .confirmationDialog(
       confirming.map { "Use \($0.name) on \(Brand.cloudName)?" } ?? "",
       isPresented: Binding(get: { confirming != nil }, set: { if !$0 { confirming = nil } }),
@@ -354,6 +410,80 @@ struct ProviderCloudProviderPage: View {
       Button("Cancel", role: .cancel) {}
     } message: { _ in
       Text("A turn that runs now finishes on the sign-in it started with. The next message on \(Brand.cloudName) uses this one.")
+    }
+  }
+
+  @ViewBuilder
+  private func claudePassSection(_ status: ProviderLoginsPhoneStatus) -> some View {
+    ProviderClaudePassesSection(status: status)
+  }
+}
+
+// MARK: - Claude passes
+
+/// The account's Claude passes, by name and state. A pass is made on the
+/// desktop, so these are facts to read, not controls: without them a page
+/// said only what it could not do.
+///
+/// Its own view, so the cloud place and Claude's own provider page both show
+/// the passes. A person who opens Claude should not look in a second place for
+/// the pass that runs Claude on a cloud computer.
+struct ProviderClaudePassesSection: View {
+  let status: ProviderLoginsPhoneStatus
+
+  var body: some View {
+    let passes = status.claudePasses ?? []
+    if !passes.isEmpty {
+      ADESettingsSection(
+        passes.count == 1 ? "Claude pass" : "Claude passes · \(passes.count)",
+        hint: "One approve on the desktop, good for a year, for \(Brand.cloudName) only.",
+        symbol: "ticket",
+        tint: .violet
+      ) {
+        ADESettingsRows {
+          ForEach(passes, id: \.key) { pass in
+            ADESettingsRow(
+              title: pass.email ?? pass.label ?? "Claude pass",
+              hint: Self.passLine(pass),
+              symbol: "ticket"
+            ) {
+              ADESettingsStatus(text: Self.passWord(pass), tone: Self.passTone(pass))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /// What a pass's second line says: where new chats go, and when it runs out.
+  static func passLine(_ pass: ProviderLoginsPhoneStatus.Pass) -> String? {
+    var parts: [String] = []
+    if pass.newChats == true { parts.append("New chats use it") }
+    if pass.on == false { parts.append("Off for \(Brand.cloudName)") }
+    if let days = pass.endsInDays, days <= 30 {
+      parts.append(days <= 0 ? "Out of days" : "Ends in \(max(0, Int(days))) days")
+    }
+    if pass.unreadable == true { parts.append("\(Brand.name) can't read this one") }
+    return parts.isEmpty ? nil : parts.joined(separator: " · ")
+  }
+
+  static func passWord(_ pass: ProviderLoginsPhoneStatus.Pass) -> String {
+    if pass.unreadable == true { return "Unknown" }
+    switch pass.state {
+    case "ended": return "Ended"
+    case "ending_soon": return "Ending soon"
+    case "estimate_passed": return "Past estimate"
+    case "active": return pass.on == false ? "Off" : "Active"
+    default: return pass.on == false ? "Off" : "Saved"
+    }
+  }
+
+  static func passTone(_ pass: ProviderLoginsPhoneStatus.Pass) -> ADEKitTone {
+    if pass.unreadable == true || pass.on == false { return .neutral }
+    switch pass.state {
+    case "ended": return .crit
+    case "ending_soon", "estimate_passed": return .warn
+    default: return .ok
     }
   }
 }

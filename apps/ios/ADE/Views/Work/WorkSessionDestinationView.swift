@@ -3258,7 +3258,6 @@ struct WorkSessionDestinationView: View {
     defer { openingLoadInFlight = false }
 
     async let summaryLoad: Void = refreshChatSummaryFromHost()
-    async let artifactLoad: Void = refreshOpeningArtifacts()
     do {
       // Deep links and programmatic navigation do not always carry the Work
       // list's ephemeral roster projection. Seed from the active-project
@@ -3285,6 +3284,9 @@ struct WorkSessionDestinationView: View {
     } catch {
       errorMessage = error.localizedDescription
     }
+    // Load proof after `session` is hydrated so deep-linked / notification
+    // opens don't bail early on `session == nil` before proof citations render.
+    async let artifactLoad: Void = refreshOpeningArtifacts()
     _ = await (summaryLoad, artifactLoad)
   }
 
@@ -3292,7 +3294,6 @@ struct WorkSessionDestinationView: View {
   /// (`refreshArtifacts`).
   @MainActor
   private func refreshOpeningArtifacts() async {
-    guard !syncService.prefersReducedSyncLoad else { return }
     await refreshArtifacts(force: true)
   }
 
@@ -3589,17 +3590,26 @@ struct WorkSessionDestinationView: View {
   var readsProofFromScoutHome: Bool { syncService.botChatId(for: sessionId) != nil }
 
   /// A citation names proof this chat's list does not hold. Asked once per id:
-  /// a chat of another project or machine asks its host by id (the phone's
-  /// replica cannot know), any other chat re-reads its list (throttled).
+  /// refreshes local proof first for active-project chats, then falls back to
+  /// asking the chat's host by id when the replica hasn't synced the artifact
+  /// yet (or when the chat lives on a remote fleet machine / another project).
   @MainActor
   func resolveMissingProof(_ artifactId: String) async {
     // Held while the ask runs, kept once the host finds the proof. A failed
     // or empty ask (a phone offline, a timeout, a row scrolled away, proof not
     // filed yet) is forgotten, so the citation asks again when it next shows.
+    guard !personalChat else { return }
     guard askedMissingProofIds.insert(artifactId).inserted else { return }
-    guard readsProofFromScoutHome || isRemoteOnlyChat, !personalChat else {
-      await refreshArtifacts(force: false)
-      return
+    let readsRemotely = readsProofFromScoutHome || isRemoteOnlyChat || isRemoteMachineChat || registeredRemoteMachineKey != nil
+    if !readsRemotely {
+      await refreshArtifacts(force: true)
+      if artifacts.contains(where: { $0.id == artifactId }) {
+        return
+      }
+      if let local = syncService.fetchComputerUseArtifact(id: artifactId) {
+        citedProofArtifacts[artifactId] = local
+        return
+      }
     }
     do {
       if let found = try await syncService.fetchRemoteChatComputerUseArtifact(
@@ -3625,9 +3635,10 @@ struct WorkSessionDestinationView: View {
           isChatSession(currentSession)
     else { return }
 
+    let readsRemotely = readsProofFromScoutHome || isRemoteOnlyChat || isRemoteMachineChat || registeredRemoteMachineKey != nil
     let now = Date()
     // A remote list is a round trip to the chat's host, not a replica read.
-    let minimumRefreshInterval = syncService.prefersReducedSyncLoad ? 15.0 : readsProofFromScoutHome || isRemoteOnlyChat ? 4.0 : 0.8
+    let minimumRefreshInterval = syncService.prefersReducedSyncLoad ? 15.0 : readsRemotely ? 4.0 : 0.8
     guard force || now.timeIntervalSince(lastArtifactRefreshAt) >= minimumRefreshInterval else { return }
     guard !artifactRefreshInFlight else { return }
 
@@ -3640,7 +3651,7 @@ struct WorkSessionDestinationView: View {
       // The phone's replica holds the active project only; a chat of another
       // project or machine asks the host that holds its proof.
       let refreshed: [ComputerUseArtifactSummary]
-      if readsProofFromScoutHome || isRemoteOnlyChat {
+      if readsRemotely {
         guard let remote = try await syncService.fetchRemoteChatComputerUseArtifacts(sessionId: sessionId) else { return }
         refreshed = remote
       } else {

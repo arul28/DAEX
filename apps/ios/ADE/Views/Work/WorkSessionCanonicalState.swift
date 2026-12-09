@@ -494,6 +494,21 @@ func workSessionRowPresentation(
   waitingOnSubagent: Bool = false,
   now: Date = Date()
 ) -> WorkSessionRowPresentation {
+  if workIsPendingChatCreationSession(session) {
+    return WorkSessionRowPresentation(
+      phase: .ready,
+      badge: nil,
+      tone: .neutral,
+      status: WorkSessionStatusPresentation(
+        label: "Pending sync",
+        tone: .neutral,
+        glyph: .parked,
+        showsElapsed: false,
+        prominent: true,
+        kind: nil
+      )
+    )
+  }
   let state = workCanonicalSessionState(session: session, summary: summary, now: now)
   let phase = state.phase
   let resolved = workSessionPhasePresentation(

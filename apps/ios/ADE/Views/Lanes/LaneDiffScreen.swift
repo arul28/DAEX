@@ -22,7 +22,13 @@ struct LaneDiffScreen: View {
 
   private var canEditDiff: Bool {
     request.mode == "unstaged"
-      && laneAllowsLiveActions(connectionState: syncService.connectionState, laneStatus: syncService.status(for: .lanes))
+      && laneAllowsLiveActions(
+        laneId: request.laneId,
+        focusedConnectionState: syncService.connectionState,
+        focusedLaneStatus: syncService.status(for: .lanes),
+        focusedMachineKey: syncService.focusedMachineKey,
+        isFleetMachineLive: { syncService.machineFleet?.isLive($0) == true }
+      )
   }
 
   var body: some View {

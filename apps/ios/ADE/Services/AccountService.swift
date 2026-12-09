@@ -2208,6 +2208,23 @@ final class AccountService: ObservableObject {
     }
   }
 
+  /// Updates account-scope notification preferences (event policies, pause,
+  /// desktop-first delay) via read-modify-write on `/attention/account/preferences`.
+  func updateAttentionAccountPreferences(
+    _ patch: AccountAttentionAccountPatch
+  ) async -> AccountAttentionDeliveryPreferences? {
+    let deviceId = attentionDeviceId
+    return await performAttentionPreferenceRequest { client, baseURL, token, refreshToken in
+      try await client.updateAccountPreferences(
+        baseURL: baseURL,
+        token: token,
+        deviceId: deviceId,
+        patch: patch,
+        refreshToken: refreshToken
+      )
+    }
+  }
+
   /// Mute or unmute one chat on every device signed in to this account.
   /// Returns the account list after the change, or nil when the change did not
   /// land for the account that is signed in now.

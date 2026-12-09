@@ -201,7 +201,10 @@ extension WorkRootListScreen {
   /// Selecting in the column replaces the thread in place instead of pushing:
   /// the list stays where the user left it.
   func duoSelectSession(_ session: TerminalSessionSummary) {
-    guard !workIsPendingChatCreationSession(session) else { return }
+    if workIsPendingChatCreationSession(session) {
+      pendingSyncPromptTarget = session
+      return
+    }
     // The saved copy of an ADE Cloud CLI or shell opens read-only, as on the phone.
     if let copy = CloudAtRestStore.shared.session(rowId: session.id) {
       cloudSessionCopyRow = copy
@@ -341,6 +344,11 @@ func duoWorkBoardColumns(
   var buckets: [WorkSessionStatusFilter: [TerminalSessionSummary]] = [:]
   var reasons: [String: WorkBoardWaitingReason] = [:]
   for session in sessions where !archivedSessionIds.contains(session.id) {
+    if workIsPendingChatCreationSession(session) {
+      buckets[.waiting, default: []].append(session)
+      reasons[session.id] = .pendingSync
+      continue
+    }
     let phase = workCanonicalSessionState(
       session: session,
       summary: chatSummaries[session.id],
@@ -507,7 +515,7 @@ struct DuoWorkBoard<Card: View>: View {
   private func boardCard(_ session: TerminalSessionSummary, reason: WorkBoardWaitingReason?) -> some View {
     VStack(alignment: .leading, spacing: 2) {
       if let reason {
-        Label(reason.chipText, systemImage: "clock")
+        Label(reason.chipText, systemImage: reason.symbolName)
           .font(.caption2.weight(.semibold))
           .foregroundStyle(ADEColor.textSecondary)
           .padding(.top, 8)

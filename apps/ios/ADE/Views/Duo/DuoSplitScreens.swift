@@ -147,20 +147,27 @@ struct DuoSplitScaffold<ListColumn: View, DetailColumn: View>: View {
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
       .background(ADEColor.pageBackground)
+      // The posture decided this, so none of it animates: a spring sliding the
+      // list in while the window is still resizing through the rotation is
+      // what stuttered. The sidebar button's own toggle still animates.
       .onChange(of: arrangement, initial: true) { _, next in
-        model.family = next.family
-        if model.listCollapsible != next.collapsible {
-          model.listCollapsible = next.collapsible
-          // Held portrait with nothing open, the list is the screen.
-          model.listShown = next.collapsible && next.family != .wide && selection == nil
-        }
-        if adaptive {
-          DuoShellChrome.shared.setSidebarPreferredHidden(next.hidesShellSidebar)
+        adeWithoutAnimation {
+          model.family = next.family
+          if model.listCollapsible != next.collapsible {
+            model.listCollapsible = next.collapsible
+            // Held portrait with nothing open, the list is the screen.
+            model.listShown = next.collapsible && next.family != .wide && selection == nil
+          }
+          if adaptive {
+            DuoShellChrome.shared.setSidebarPreferredHidden(next.hidesShellSidebar)
+          }
         }
       }
     }
     .environment(\.duoSplit, model)
-    .animation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.86), value: model.listShown)
+    // No `.animation(_:value: model.listShown)`: it animated every write,
+    // including the posture's. The two writes that are the user's — `toggleList`
+    // from the toolbar button, and `hideList` below — carry their own.
     .animation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.86), value: model.detailWantsFullWidth)
     .onChange(of: selection) { _, _ in hideList() }
     .onDisappear {
@@ -170,7 +177,9 @@ struct DuoSplitScaffold<ListColumn: View, DetailColumn: View>: View {
 
   private func hideList() {
     guard model.listShown else { return }
-    model.listShown = false
+    withAnimation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.86)) {
+      model.listShown = false
+    }
   }
 }
 

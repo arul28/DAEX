@@ -47,23 +47,16 @@ struct SettingsMcpServersSection: View {
             showingAdd = true
           } label: {
             Label("Add", systemImage: "plus")
-              .font(.system(size: 13.5, weight: .semibold))
-              .foregroundStyle(ADEColor.accent)
-              .padding(.horizontal, 12)
-              .frame(minHeight: 32)
-              .background(ADEColor.accent.opacity(0.14), in: Capsule(style: .continuous))
-              .frame(minHeight: 44)
-              .contentShape(Rectangle())
           }
-          .buttonStyle(.plain)
+          .buttonStyle(ADEKitButtonStyle())
           .accessibilityLabel("Add MCP server")
         }
       }
     ) {
       if let error = store.errorMessage {
-        ADESettingsNotice(message: error, actionTitle: "Retry") {
+        ADESettingsNotice(message: error, actionTitle: "Retry", action: {
           Task { await store.load() }
-        }
+        })
       }
 
       switch store.phase {
@@ -77,9 +70,9 @@ struct SettingsMcpServersSection: View {
           tone: .neutral
         )
       case .failed(let message):
-        ADESettingsNotice(message: message, actionTitle: "Retry") {
+        ADESettingsNotice(message: message, actionTitle: "Retry", action: {
           Task { await store.load() }
-        }
+        })
       case .ready:
         if store.servers.isEmpty {
           emptyCard
@@ -191,11 +184,14 @@ private struct McpServerCompactRow<Destination: View>: View {
               .foregroundStyle(server.enabled ? ADEColor.textPrimary : ADEColor.textSecondary)
               .lineLimit(1)
             Text(server.transport.label)
-              .font(.system(size: 10.5, weight: .semibold))
-              .foregroundStyle(ADEColor.textSecondary)
+              .font(.system(size: 10.5, weight: .medium))
+              .foregroundStyle(ADEColor.textMuted)
               .padding(.horizontal, 6)
-              .padding(.vertical, 2)
-              .background(ADEKit.track, in: Capsule(style: .continuous))
+              .padding(.vertical, 1.5)
+              .overlay(
+                Capsule(style: .continuous)
+                  .strokeBorder(ADEColor.textMuted.opacity(0.45), lineWidth: 0.5)
+              )
               .fixedSize()
           }
           Text(server.targetSummary)

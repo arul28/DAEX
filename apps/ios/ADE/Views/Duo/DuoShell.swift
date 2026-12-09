@@ -101,11 +101,33 @@ where Content.TabValue == SelectionValue {
     // user leaves, so they never collapse.
     .tabBarMinimizeBehavior(.never)
     .onChange(of: selection) { old, _ in previousSelection = old }
-    // A fold, the inner display turning between landscape (edge bar) and
-    // upright, or a phone turning (compact height) all swap the items a
-    // screen puts on its bars: one re-bind per change.
-    .onChange(of: "\(duo.isWide)|\(duo.hasEdgeBar)|\(verticalSizeClass == .compact)") { _, _ in rebindBars() }
+    // A fold, or the inner display turning between landscape (edge bar) and
+    // upright, swaps the items a screen puts on its bars: one re-bind per
+    // change. A display with no fold never puts Duo items on a bar
+    // (`DuoAppTabsToolbar` draws nothing in compact), so an ordinary iPhone
+    // turning needs no re-bind — and must not get one: the step below shows
+    // another tab for a frame, which is a visible flash on every rotation.
+    .onChange(of: barBinding) { _, _ in rebindBars() }
     .onChange(of: chrome.barRebindToken) { _, _ in rebindBars(after: .milliseconds(400)) }
+  }
+
+  /// What a screen's bars are bound to right now. Only a foldable display can
+  /// change it (see the re-bind above).
+  private struct BarBinding: Equatable {
+    let isWide: Bool
+    let hasEdgeBar: Bool
+    let compactHeight: Bool
+  }
+
+  private var barBinding: BarBinding {
+    guard duo.hasFold || duo.isWide else {
+      return BarBinding(isWide: false, hasEdgeBar: false, compactHeight: false)
+    }
+    return BarBinding(
+      isWide: duo.isWide,
+      hasEdgeBar: duo.hasEdgeBar,
+      compactHeight: verticalSizeClass == .compact
+    )
   }
 
   /// Opening or closing the Duo swaps the current tab's toolbars (the inner
@@ -124,9 +146,14 @@ where Content.TabValue == SelectionValue {
     Task { @MainActor in
       try? await Task.sleep(for: delay)
       guard selection == current else { return }
-      steppedSelection = other
+      // Both halves of the step, with no motion: animated, the tab view slid
+      // the other tab's content in and back out, which is the flash this is
+      // supposed to be invisible enough to avoid.
+      adeWithoutAnimation { steppedSelection = other }
       try? await Task.sleep(for: .milliseconds(50))
-      if steppedSelection == other { steppedSelection = nil }
+      if steppedSelection == other {
+        adeWithoutAnimation { steppedSelection = nil }
+      }
     }
   }
 }

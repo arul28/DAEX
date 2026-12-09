@@ -56,6 +56,10 @@ struct WorkProofCitationView: View {
   @State private var saved: CloudSavedChatProof?
   @State private var waking = false
   @State private var retrying = false
+  /// True once `resolveMissing` has run to completion for the current id
+  /// without turning up the artifact, preventing a warning flash while the
+  /// host fetch is still in flight.
+  @State private var resolvedMissingAttempt = false
 
   private var mediaMaxHeight: CGFloat { compact ? 220 : 360 }
 
@@ -120,6 +124,18 @@ struct WorkProofCitationView: View {
             }
           }
           .frame(maxWidth: .infinity, alignment: .leading)
+        } else if citations?.resolveMissing != nil && !resolvedMissingAttempt {
+          HStack(spacing: 8) {
+            ProgressView()
+              .controlSize(.small)
+            Text(caption.isEmpty ? "Loading proof…" : "Loading \"\(caption)\"…")
+              .font(.footnote)
+              .foregroundStyle(ADEColor.textSecondary)
+              .lineLimit(2)
+          }
+          .padding(10)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .background(ADEColor.recessedBackground.opacity(0.6), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         } else {
           HStack(alignment: .firstTextBaseline, spacing: 8) {
             Image(systemName: "exclamationmark.triangle")
@@ -149,11 +165,13 @@ struct WorkProofCitationView: View {
         }
       }
       .task(id: "\(artifactId)|\(citations?.linkLive ?? false)") {
+        resolvedMissingAttempt = false
         await askSaved(fresh: citations?.linkLive == false)
         // A saved picture needs nothing more; a video plays only from an awake computer.
         if saved == nil || (saved?.source == .video && citations?.linkLive == true) {
           await citations?.resolveMissing?(artifactId)
         }
+        resolvedMissingAttempt = true
       }
     }
   }

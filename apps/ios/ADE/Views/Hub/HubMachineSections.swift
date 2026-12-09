@@ -49,6 +49,27 @@ func hubCardOpenAvoidingGoneComputers(
   return .unavailable
 }
 
+/// When a Hub card lives on the focused machine and that machine is not
+/// connected, prefer an already-live fleet copy of the same project rather
+/// than opening into the offline focused machine. Prefers a non-cloud live
+/// computer over a cloud computer and never wakes a sleeping cloud computer.
+func hubFocusedCardLiveFailoverCopy(
+  focusedConnected: Bool,
+  focusedMachineKey: String?,
+  locations: [HubRemoteOwner],
+  isLive: (String) -> Bool,
+  isCloud: (String) -> Bool = { _ in false }
+) -> HubRemoteOwner? {
+  guard !focusedConnected else { return nil }
+  var fallbackCloud: HubRemoteOwner?
+  for location in locations {
+    guard location.machineKey != focusedMachineKey, isLive(location.machineKey) else { continue }
+    if !isCloud(location.machineKey) { return location }
+    if fallbackCloud == nil { fallbackCloud = location }
+  }
+  return fallbackCloud
+}
+
 struct HubFleetMerge: Equatable {
   /// Focused-machine project id -> its roster with the other machines' lanes
   /// and chats of the same repository added.

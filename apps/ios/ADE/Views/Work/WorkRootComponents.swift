@@ -600,6 +600,11 @@ struct WorkSidebarSectionHeader: View {
         .strokeBorder(ADEColor.textMuted.opacity(0.7), lineWidth: 1)
         .frame(width: 8, height: 8)
         .frame(width: 12, height: 12)
+    case .pendingSync:
+      Image(systemName: "clock.arrow.circlepath")
+        .font(.system(size: 10, weight: .semibold))
+        .foregroundStyle(ADEColor.textMuted)
+        .frame(width: 12, height: 12)
     case .none:
       Color.clear.frame(width: 0, height: 0)
     }
@@ -1010,59 +1015,66 @@ struct WorkSessionListRow: View {
     // coin toss and the menu felt broken. The menu's own "Select" item is the
     // single way into multi-select now.
     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-      if isStoppableRuntimeStatus(session, status: rowStatus) {
-        Button("Stop runtime", role: .destructive) {
-          onStopRuntime(session)
-        }
-        .tint(ADEColor.danger)
-      } else if shouldShowDeleteAction {
-        Button("Delete chat", role: .destructive) {
+      if workIsPendingChatCreationSession(session) {
+        Button("Discard", role: .destructive) {
           onDelete(session)
         }
         .tint(ADEColor.danger)
-      } else if canDeleteStoppedSession(status: rowStatus) {
-        // A stopped CLI or shell row. Until `work.deleteSession` was wired there
-        // was no way at all to delete one of these from a phone.
-        Button("Delete session", role: .destructive) {
-          onDeleteSession(session)
-        }
-        .tint(ADEColor.danger)
-      }
-      // The two lifecycle moves people make constantly get a swipe; everything
-      // else lives in the long-press menu. iOS has no hover, so there is no
-      // desktop-style always-visible moon button.
-      if canSettle {
-        Button {
-          settle()
-        } label: {
-          Label(settleLabel, systemImage: "checkmark.circle")
-        }
-        .tint(ADEColor.accent)
-      } else if canUnsettle {
-        Button {
-          onUnsettle(session)
-        } label: {
-          Label("Unsettle", systemImage: "arrow.uturn.backward.circle")
-        }
-        .tint(ADEColor.accent)
-      }
-      if snoozeAvailable {
-        if isSnoozed {
-          Button {
-            onWake(session)
-          } label: {
-            Label("Wake", systemImage: "sun.max")
+      } else {
+        if isStoppableRuntimeStatus(session, status: rowStatus) {
+          Button("Stop runtime", role: .destructive) {
+            onStopRuntime(session)
           }
-          .tint(ADEColor.warning)
-        } else {
-          // The swipe is the fast path — one hour. Every other window is a
-          // long-press away, so the swipe never opens a picker mid-gesture.
-          Button {
-            onSnooze(session, .oneHour)
-          } label: {
-            Label("Snooze 1h", systemImage: "moon.zzz")
+          .tint(ADEColor.danger)
+        } else if shouldShowDeleteAction {
+          Button("Delete chat", role: .destructive) {
+            onDelete(session)
           }
-          .tint(ADEColor.info)
+          .tint(ADEColor.danger)
+        } else if canDeleteStoppedSession(status: rowStatus) {
+          // A stopped CLI or shell row. Until `work.deleteSession` was wired there
+          // was no way at all to delete one of these from a phone.
+          Button("Delete session", role: .destructive) {
+            onDeleteSession(session)
+          }
+          .tint(ADEColor.danger)
+        }
+        // The two lifecycle moves people make constantly get a swipe; everything
+        // else lives in the long-press menu. iOS has no hover, so there is no
+        // desktop-style always-visible moon button.
+        if canSettle {
+          Button {
+            settle()
+          } label: {
+            Label(settleLabel, systemImage: "checkmark.circle")
+          }
+          .tint(ADEColor.accent)
+        } else if canUnsettle {
+          Button {
+            onUnsettle(session)
+          } label: {
+            Label("Unsettle", systemImage: "arrow.uturn.backward.circle")
+          }
+          .tint(ADEColor.accent)
+        }
+        if snoozeAvailable {
+          if isSnoozed {
+            Button {
+              onWake(session)
+            } label: {
+              Label("Wake", systemImage: "sun.max")
+            }
+            .tint(ADEColor.warning)
+          } else {
+            // The swipe is the fast path — one hour. Every other window is a
+            // long-press away, so the swipe never opens a picker mid-gesture.
+            Button {
+              onSnooze(session, .oneHour)
+            } label: {
+              Label("Snooze 1h", systemImage: "moon.zzz")
+            }
+            .tint(ADEColor.info)
+          }
         }
       }
     }
@@ -1458,22 +1470,134 @@ struct WorkSessionActionsMenuContent: View {
   var includesSelect: Bool
 
   var body: some View {
-    let status = normalizedWorkChatSessionStatus(session: row.session, summary: row.chatSummary)
-    if let machineName = row.machineName {
-      // Not an action: where the session runs, at the top of its menu.
+    if workIsPendingChatCreationSession(row.session) {
       Section {
-        Label("On \(machineName)", systemImage: "desktopcomputer")
-          .accessibilityLabel("Runs on \(machineName)")
+        Button {
+          row.onOpen(row.session)
+        } label: {
+          Label("View prompt", systemImage: "doc.text")
+        }
+        Button {
+          UIPasteboard.general.string = row.session.title
+          ADEHaptics.success()
+        } label: {
+          Label("Copy prompt", systemImage: "doc.on.doc")
+        }
+      }
+      Section {
+        Button(role: .destructive) {
+          row.onDelete(row.session)
+        } label: {
+          Label("Discard", systemImage: "trash")
+        }
+      }
+    } else {
+      let status = normalizedWorkChatSessionStatus(session: row.session, summary: row.chatSummary)
+      if let machineName = row.machineName {
+        // Not an action: where the session runs, at the top of its menu.
+        Section {
+          Label("On \(machineName)", systemImage: "desktopcomputer")
+            .accessibilityLabel("Runs on \(machineName)")
+        }
+      }
+      row.nameMenuSection
+      row.fileMenuSection(includesSelect: includesSelect)
+      row.lifecycleMenuSection(status: status)
+      row.handoffMenuSection
+      row.agentMenuSection
+      row.laneMenuSection
+      row.copyMenuSection
+      row.destructiveMenuSection(status: status)
+    }
+  }
+}
+
+/// Prompt recovery sheet for an offline-queued `PendingChatCreation` row:
+/// shows the full saved prompt with Copy and Discard actions.
+struct WorkPendingSyncPromptSheet: View {
+  @Environment(\.dismiss) private var dismiss
+  let promptText: String
+  let laneName: String
+  let provider: String
+  let model: String?
+  let queuedAt: String
+  let onDiscard: () -> Void
+  @State private var copied = false
+
+  var body: some View {
+    NavigationStack {
+      ScrollView {
+        VStack(alignment: .leading, spacing: 14) {
+          HStack(spacing: 8) {
+            Image(systemName: "clock.arrow.circlepath")
+              .font(.subheadline.weight(.semibold))
+              .foregroundStyle(ADEColor.textMuted)
+            Text("Queued offline — waiting to sync")
+              .font(.subheadline.weight(.medium))
+              .foregroundStyle(ADEColor.textSecondary)
+            Spacer(minLength: 0)
+          }
+
+          VStack(alignment: .leading, spacing: 8) {
+            Text(promptText)
+              .font(.body)
+              .foregroundStyle(ADEColor.textPrimary)
+              .textSelection(.enabled)
+              .frame(maxWidth: .infinity, alignment: .leading)
+          }
+          .padding(14)
+          .background(ADEColor.surfaceBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+          VStack(alignment: .leading, spacing: 4) {
+            if !laneName.isEmpty {
+              Text("Lane: \(laneName)")
+            }
+            let modelDetail = model?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !modelDetail.isEmpty {
+              Text("Agent: \(provider) · \(modelDetail)")
+            } else if !provider.isEmpty {
+              Text("Agent: \(provider)")
+            }
+            Text("Queued \(relativeTimestampCompact(queuedAt))")
+          }
+          .font(.caption)
+          .foregroundStyle(ADEColor.textMuted)
+
+          HStack(spacing: 10) {
+            Button {
+              UIPasteboard.general.string = promptText
+              ADEHaptics.success()
+              copied = true
+            } label: {
+              Label(copied ? "Copied" : "Copy prompt", systemImage: copied ? "checkmark" : "doc.on.doc")
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(ADEKitButtonStyle(prominent: true))
+            .tint(ADEColor.accent)
+
+            Button(role: .destructive) {
+              ADEHaptics.success()
+              onDiscard()
+            } label: {
+              Label("Discard", systemImage: "trash")
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(ADEKitButtonStyle(prominent: false))
+            .tint(ADEColor.danger)
+          }
+        }
+        .padding(16)
+      }
+      .adeScreenBackground()
+      .navigationTitle("Pending sync")
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) {
+          Button("Done") { dismiss() }
+        }
       }
     }
-    row.nameMenuSection
-    row.fileMenuSection(includesSelect: includesSelect)
-    row.lifecycleMenuSection(status: status)
-    row.handoffMenuSection
-    row.agentMenuSection
-    row.laneMenuSection
-    row.copyMenuSection
-    row.destructiveMenuSection(status: status)
+    .presentationDetents([.medium, .large])
   }
 }
 

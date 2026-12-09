@@ -12,6 +12,7 @@ private let settingsAccountLog = Logger(subsystem: "com.ade.ios", category: "Set
 /// block have no phone counterpart and are left out.
 struct SettingsAccountPage: View {
   let syncService: SyncService
+  @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @ObservedObject var machineController: SettingsMachineController
   let onSignIn: () -> Void
   let machinesPage: () -> AnyView
@@ -37,6 +38,10 @@ struct SettingsAccountPage: View {
   @State private var showDeleteAccount = false
   /// The account's invite summary, read only with ADE Cloud (`cloud.read referral`).
   @State private var referral: CloudPhoneReferral?
+  /// The connected computer's live connection routes (`account.getConnectionRoutes`).
+  @State private var connectionRoutes: SettingsConnectionRoutes?
+  @State private var refreshingRoutes = false
+  @State private var routesError: String?
 
   /// "Were you invited?" (desktop `AccountInviteFact`): for 30 days after the
   /// account was made, while it has no referrer, and only with ADE Cloud.
@@ -46,7 +51,9 @@ struct SettingsAccountPage: View {
       let words = CloudBalanceWords(cloudStore.account)
       ADESettingsSection(
         "Invite",
-        hint: "Were you invited? You both get \(words.number(referral.rewardMilli)) \(words.freeCloud).\(referral.enterCodeUntil.map { " Add it by \(cloudDate($0))." } ?? "")"
+        hint: "Were you invited? You both get \(words.number(referral.rewardMilli)) \(words.freeCloud).\(referral.enterCodeUntil.map { " Add it by \(cloudDate($0))." } ?? "")",
+        symbol: "gift",
+        tint: .pink
       ) {
         // The box keeps its "Invite added" line; the section is gone on the next visit.
         CloudInviteCodeBox(syncService: syncService, rewardMilli: referral.rewardMilli, words: words, onDone: { _ in })
@@ -66,10 +73,13 @@ struct SettingsAccountPage: View {
         heroSection(identity)
         githubAccountSection
         computersSection
-        SettingsPasswordsSection()
+        connectionRoutesSection
+        // Passwords & Secrets has its own top-level page under Agents, where
+        // the desktop keeps it. A second way in from here offered the same
+        // page twice in one Settings.
         detailsSection(identity)
         inviteSection
-        deleteAccountSection
+        leavingSection
       } else {
         signedOutPanel
       }
@@ -94,6 +104,23 @@ struct SettingsAccountPage: View {
     // The invite box is part of ADE Cloud: no read, and no box, without access.
     .task(id: syncService.cloudAvailable && syncService.cloudSupported) {
       referral = await syncService.readCloudReferral()
+    }
+    .task(id: "\(syncService.connectionState == .connected):\(syncService.focusedMachineKey ?? "-")") {
+      let machineKey = syncService.focusedMachineKey
+      guard syncService.connectionState == .connected,
+            syncService.supportsRemoteAction("account.getConnectionRoutes") else {
+        connectionRoutes = nil
+        routesError = nil
+        return
+      }
+      do {
+        let fetched = try await syncService.fetchConnectionRoutes()
+        guard syncService.focusedMachineKey == machineKey else { return }
+        connectionRoutes = fetched
+        routesError = nil
+      } catch {
+        settingsAccountLog.notice("connection_routes.load_failed error=\(error.localizedDescription, privacy: .public)")
+      }
     }
     .sheet(isPresented: $showDeleteAccount) {
       AccountDeleteSheet()
@@ -157,18 +184,19 @@ struct SettingsAccountPage: View {
           }
         }
         ForEach(machines) { machine in
-          NavigationLink {
+          // `SettingsMachineListRow`, not a row inside one `NavigationLink`:
+          // SwiftUI gives a button nested in another button's label no taps
+          // of its own, so Connect and Retry needed a long press here while
+          // one tap worked on Machines.
+          SettingsMachineListRow(
+            machine: machine,
+            busy: machineController.busyMachineIds.contains(machine.id),
+            error: machineController.errors[machine.id],
+            onConnect: { machineController.connect(machine) },
+            onRetry: { machineController.retry(machine) }
+          ) {
             SettingsMachinePage(syncService: syncService, controller: machineController, machineId: machine.id)
-          } label: {
-            SettingsMachineRow(
-              machine: machine,
-              busy: machineController.busyMachineIds.contains(machine.id),
-              error: machineController.errors[machine.id],
-              onConnect: { machineController.connect(machine) },
-              onRetry: { machineController.retry(machine) }
-            )
           }
-          .buttonStyle(ADEKitRowButtonStyle())
         }
         // ADE Cloud is one machine: one row here, never a row per lane computer.
         SettingsCloudMachineRow(inSection: false)
@@ -183,10 +211,76 @@ struct SettingsAccountPage: View {
     .task { await account.loadMachines() }
   }
 
+  // MARK: Connection routes
+
+  @ViewBuilder
+  private var connectionRoutesSection: some View {
+    if let routes = connectionRoutes, syncService.connectionState == .connected {
+      ADESettingsSection(
+        "Connections",
+        hint: "How \(syncService.machineDisplayName) accepts connections from your devices.",
+        symbol: "antenna.radiowaves.left.and.right",
+        tint: .blue
+      ) {
+        ADESettingsRows {
+          let tailscaleStatus: String = {
+            if routes.tailnet?.published == true { return "Published" }
+            switch routes.tailscale?.state {
+            case "running": return "Running"
+            case "needs_login": return "Sign in needed"
+            case "starting": return "Starting"
+            case "stopped": return "Stopped"
+            case "not_installed": return "Not installed"
+            default: return "Unknown"
+            }
+          }()
+          ADESettingsValueRow(
+            title: "Tailscale",
+            value: tailscaleStatus,
+            hint: routes.tailscale?.dnsName ?? routes.tailscale?.readError
+          )
+          let relayStatus: String = {
+            if routes.relay?.enabled == false { return "Off" }
+            if routes.relay?.connected == true { return "Connected" }
+            return routes.relay?.observed == true ? "Disconnected" : "Enabled"
+          }()
+          ADESettingsValueRow(
+            title: "Cloud relay",
+            value: relayStatus,
+            hint: routes.relay?.error
+          )
+          if let routesError {
+            SettingsInlineNotice(message: routesError, tone: .warn)
+          }
+          ADESettingsActionRow(title: refreshingRoutes ? "Refreshing…" : "Refresh routes", symbol: "arrow.clockwise") {
+            guard !refreshingRoutes else { return }
+            let machineKey = syncService.focusedMachineKey
+            refreshingRoutes = true
+            routesError = nil
+            Task {
+              defer { refreshingRoutes = false }
+              do {
+                let next = try await syncService.fetchConnectionRoutes(refresh: true)
+                guard syncService.focusedMachineKey == machineKey else { return }
+                connectionRoutes = next
+              } catch {
+                guard syncService.focusedMachineKey == machineKey else { return }
+                settingsAccountLog.notice("connection_routes.refresh_failed error=\(error.localizedDescription, privacy: .public)")
+                routesError = SyncUserFacingError.message(for: error)
+              }
+            }
+          }
+          .disabled(refreshingRoutes)
+        }
+      }
+    }
+  }
+
   // MARK: Account
 
   private func detailsSection(_ identity: AccountIdentity) -> some View {
-    ADESettingsSection("Account", symbol: SettingsRoute.account.symbol, tint: .violet) {
+    // The route's own glyph and tone, so the section reads as the page it is on.
+    ADESettingsSection("Account", symbol: SettingsRoute.account.symbol, tint: SettingsRoute.account.tint) {
       ADESettingsRows {
         ADESettingsRow(
           title: "Email",
@@ -225,22 +319,39 @@ struct SettingsAccountPage: View {
           }
         }
         if githubNotConnected && !repoBridgeDismissed && github.state == .unsupported {
-          // The phone cannot connect GitHub; Integrations says where to.
-          ADESettingsNotice(
+          // The phone cannot connect GitHub; Integrations says where to. One
+          // more row of this panel, not a notice card drawn inside it.
+          SettingsInlineNotice(
             message: "GitHub is not connected on \(syncService.machineDisplayName). Lanes, pull requests and checks need it.",
             tone: .neutral,
             actionTitle: "Open Integrations",
             action: { showIntegrations = true },
             dismiss: { repoBridgeDismissed = true }
           )
-          .padding(ADEKit.inset)
         }
+      }
+    }
+  }
+
+  // MARK: Leaving
+
+  /// The two ways out, together and last: one takes this phone off the
+  /// account, the other ends the account. Kept out of the facts panel above
+  /// so a red row never sits between two things to read.
+  private var leavingSection: some View {
+    ADESettingsSection(
+      "Leaving",
+      hint: "Signing out frees this \(UIDevice.current.model) alone. Deleting the account cannot be undone.",
+      symbol: "rectangle.portrait.and.arrow.right",
+      tint: .red
+    ) {
+      ADESettingsRows {
         Button {
           confirmSignOut = true
         } label: {
           ADESettingsRow(
             title: "Sign out of this \(UIDevice.current.model)",
-            hint: "Signing out only affects this \(UIDevice.current.model). Your computers and other devices stay signed in.",
+            hint: "Your computers and other devices stay signed in.",
             symbol: "rectangle.portrait.and.arrow.right",
             titleColor: ADEColor.danger,
             tint: .red
@@ -250,30 +361,22 @@ struct SettingsAccountPage: View {
         }
         .buttonStyle(ADEKitRowButtonStyle())
         .disabled(signingOut)
-      }
-    }
-  }
-
-  // MARK: Delete account
-
-  /// Last on the page, apart from Sign out: deleting the account is for good.
-  private var deleteAccountSection: some View {
-    ADESettingsRows {
-      Button {
-        showDeleteAccount = true
-      } label: {
-        ADESettingsRow(
-          title: "Delete account",
-          hint: "Deletes your \(Brand.name) account, its \(Brand.cloudName) computers, saved chats, passwords and project list. Projects on your computers stay.",
-          symbol: "trash",
-          titleColor: ADEColor.danger,
-          tint: .red
-        ) {
-          EmptyView()
+        Button {
+          showDeleteAccount = true
+        } label: {
+          ADESettingsRow(
+            title: "Delete account",
+            hint: "Deletes your \(Brand.name) account, its \(Brand.cloudName) computers, saved chats, passwords and project list. Projects on your computers stay.",
+            symbol: "trash",
+            titleColor: ADEColor.danger,
+            tint: .red
+          ) {
+            EmptyView()
+          }
         }
+        .buttonStyle(ADEKitRowButtonStyle())
+        .accessibilityIdentifier("settings-account-delete")
       }
-      .buttonStyle(ADEKitRowButtonStyle())
-      .accessibilityIdentifier("settings-account-delete")
     }
   }
 
@@ -297,18 +400,16 @@ struct SettingsAccountPage: View {
         ADESettingsRows {
           githubAccountRow
           if let githubRevokeURL, github.state == .notConnected {
-            ADESettingsNotice(
+            SettingsInlineNotice(
               message: "GitHub is disconnected from \(Brand.name). To also remove \(Brand.name)'s access on GitHub, revoke it there.",
               tone: .neutral,
               actionTitle: "Revoke on GitHub",
               action: { openURL(githubRevokeURL) },
               dismiss: { self.githubRevokeURL = nil }
             )
-            .padding(ADEKit.inset)
           }
           if let problem = github.problem {
-            ADESettingsNotice(message: problem, tone: .crit)
-              .padding(ADEKit.inset)
+            SettingsInlineNotice(message: problem, tone: .crit)
           }
         }
       }

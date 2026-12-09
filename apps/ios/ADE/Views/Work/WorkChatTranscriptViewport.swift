@@ -378,8 +378,9 @@ extension WorkChatTranscriptController: UICollectionViewDelegate {
       let previous = lastBoundsSize
       lastBoundsSize = bounds
       if abs(bounds.width - previous.width) > 0.5 {
-        // Every cached height was measured at the old width.
-        heightCache.removeAll()
+        // Keep cached heights across width changes: `WorkChatTranscriptHeightKey`
+        // already includes the width bucket, so rotating or unfolding back to a
+        // previous width hits the cache with zero re-measurement.
         schedulePremeasure()
       }
       let size = bounds
