@@ -73,6 +73,7 @@ import type { FilesQuickOpenItem } from "../../../../desktop/src/shared/types/fi
 import { isChatToolType } from "../../../../desktop/src/shared/sessionSpawnNesting";
 import { isTrackedAgentCliToolType, type TerminalSessionSummary } from "../../../../desktop/src/shared/types/sessions";
 import { readGitOriginUrl } from "../../../../desktop/src/main/services/projects/recentProjectSummary";
+import { LINEAR_AGENT_SESSIONS_KV_KEY } from "../../../../desktop/src/main/services/cto/linearAgentService";
 import { redactSecrets } from "../../../../desktop/src/main/services/shared/utils";
 import type { AdeRuntime } from "../../bootstrap";
 import { restPrWakeWatches } from "../power/cloudRestWake";
@@ -593,13 +594,19 @@ export function eventWakeSubscriptions(
           const orgTopic = `linear-org:${organizationId}`;
           topics.add(orgTopic);
           recordFilters(orgTopic, linearTriggers);
-          const hasAgentRule = linearTriggers.some((trigger) => trigger.type.startsWith("linear.agent_"));
-          if (ownUser && runtime.linearAgentRuntime && hasAgentRule) {
-            // `linear-account:` carries no facts from the relay (it is already routed
-            // to this user's delegated agent session), so it stays unfiltered.
-            topics.add(`linear-account:${ownUser}`);
-            topicFilters.set(`linear-account:${ownUser}`, "unfiltered");
-          }
+        }
+        const hasAgentRule = linearTriggers.some((trigger) => trigger.type.startsWith("linear.agent_"));
+        const savedAgentSessions = typeof runtime.db?.getJson === "function"
+          ? runtime.db.getJson<Array<{ chatSessionId?: string | null }>>(LINEAR_AGENT_SESSIONS_KV_KEY)
+          : null;
+        const hasExistingAgentSession = Array.isArray(savedAgentSessions)
+          && savedAgentSessions.some((entry) => typeof entry?.chatSessionId === "string" && entry.chatSessionId.trim().length > 0);
+        if (ownUser && runtime.linearAgentRuntime && (hasAgentRule || hasExistingAgentSession)) {
+          // `linear-account:` carries no facts from the relay (it is already routed
+          // to this user's delegated agent sessions), so it stays unfiltered both for
+          // enabled `linear.agent_*` rules and for existing sessions accepting replies.
+          topics.add(`linear-account:${ownUser}`);
+          topicFilters.set(`linear-account:${ownUser}`, "unfiltered");
         }
       }
     } catch {

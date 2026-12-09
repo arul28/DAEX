@@ -6,7 +6,7 @@
 
 import { ADE_CLOUD_NAME } from "../../shared/adeCloudMachine";
 import { findMachineProject, remoteProjectBindingKey } from "../../shared/projectIdentity";
-import type { CloudSavedChatRow } from "../../shared/cloudSavedChats";
+import type { CloudSavedChatRow, CloudSavedChatsListArgs } from "../../shared/cloudSavedChats";
 import type { CloudProjectOverview } from "../../../../account-directory/src/cloud/contract";
 import type { OpenProjectBinding } from "../../shared/types/core";
 import type { LaneSummary } from "../../shared/types/lanes";
@@ -256,7 +256,7 @@ async function paginateSavedChats(
   };
   for (const row of initialChats) recordRow(row);
   for (let page = 0; cursor && page < maxContinuationPages && context.isActive(); page += 1) {
-    const query = context.projectKey
+    const query: CloudSavedChatsListArgs = context.projectKey
       ? { projectKey: context.projectKey, limit: SAVED_CHATS_PAGE, cursor }
       : { machineKey: context.machineKey ?? null, limit: SAVED_CHATS_PAGE, cursor };
     const next: { chats: CloudSavedChatRow[]; nextCursor: string | null } | null = await bridge.list(query).catch((error: unknown) => {
@@ -296,7 +296,7 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
       // `SAVED_CHATS_MAX_PAGES` continuation budget to preserve 5,000+ chat coverage.
       list = await paginateSavedChats(bridge, context, overview.chats as CloudSavedChatRow[], overview.nextChatCursor ?? null, SAVED_CHATS_MAX_PAGES);
     } else {
-      const firstQuery = context.projectKey
+      const firstQuery: CloudSavedChatsListArgs = context.projectKey
         ? { projectKey: context.projectKey, limit: SAVED_CHATS_PAGE }
         : { machineKey: context.machineKey ?? null, limit: SAVED_CHATS_PAGE };
       const first = await bridge.list(firstQuery);

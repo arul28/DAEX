@@ -480,6 +480,7 @@ describe("createCloudRestSave PR wakes", () => {
   // foreign-homed rules never subscribe and never wake this cloud computer).
   it("registers event wakes only for enabled local Linear/webhook routines with filters, never linked lanes or foreign-homed rules", async () => {
     const sent: Array<{ topics: string[]; filters?: Record<string, unknown> }> = [];
+    let savedAgentSessions: Array<{ chatSessionId?: string | null }> = [];
     let rules: Array<Record<string, unknown>> = [
       // Foreign-homed rule (runsHere: false): must be ignored.
       { id: "r-foreign", enabled: true, runsHere: false, triggers: [{ type: "linear.issue_assigned", team: "ENG" }] },
@@ -496,7 +497,10 @@ describe("createCloudRestSave PR wakes", () => {
       },
       linearIngressService: { getStatus: () => ({ organizationId: "org-1" }) },
       linearAgentRuntime: {},
-      db: { all: () => [{ hook_id: "hook-1" }] },
+      db: {
+        all: () => [{ hook_id: "hook-1" }],
+        getJson: (key: string) => (key === "linear.agent.sessions.v1" ? savedAgentSessions : null),
+      },
       automationService: {
         listRules: () => rules,
       },
@@ -541,5 +545,14 @@ describe("createCloudRestSave PR wakes", () => {
       expect.arrayContaining([expect.objectContaining({ type: "webhook", webhook: expect.objectContaining({ hookId: "hook-1" }) })]),
     );
     expect(sent[1]!.filters?.["linear-account:user-1"]).toBeUndefined();
+
+    // Disabling all linear.agent_* rules still keeps linear-account subscribed while
+    // existing Linear agent sessions remain able to receive prompted replies/approvals.
+    rules = [{ id: "r-lin", enabled: true, runsHere: true, triggers: [{ type: "linear.issue_assigned", team: "ENG" }] }];
+    savedAgentSessions = [{ chatSessionId: "chat-linear-1" }];
+    await saver.save({ budgetMs: 60_000, reason: "idle", stillIdle: () => true });
+    expect(sent).toHaveLength(3);
+    expect(sent[2]!.topics).toEqual(["linear-account:user-1", "linear-org:org-1"]);
+    expect(sent[2]!.filters?.["linear-account:user-1"]).toBeUndefined();
   });
 });
