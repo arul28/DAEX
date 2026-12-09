@@ -40464,13 +40464,13 @@ function formatWebhookList(value: unknown): string {
       const last = isRecord(entry.lastDelivery) ? entry.lastDelivery : null;
       const stats = isRecord(entry.stats) ? entry.stats : null;
       const cooldown = typeof entry.cooldownMinutes === "number" ? `, ${entry.cooldownMinutes}m cooldown` : "";
+      const url = entry.url ? `${entry.route === "relay" || entry.route === "gateway" ? "" : "[this computer] "}${String(entry.url)}` : "(other machine)";
       return [
         `${textOr(entry.ruleName)}${entry.enabled === false ? " (off)" : ""}`,
         entry.hookId,
         entry.preset,
-        entry.emailAddress
-          ? String(entry.emailAddress)
-          : entry.url ? `${entry.route === "relay" || entry.route === "gateway" ? "" : "[this computer] "}${String(entry.url)}` : "(other machine)",
+        // An email trigger takes mail and POSTs alike: show both.
+        entry.emailAddress ? `${String(entry.emailAddress)}, ${url}` : url,
         entry.signatureRequired === true ? (entry.secretSaved === true ? "ok" : `missing ${textOr(entry.secretName)}`) : "none",
         stats ? `${Number(stats.ran ?? 0)} / ${Number(stats.quiet ?? 0)}${cooldown}` : `-${cooldown}`,
         last ? `${textOr(last.outcome)} ${textOr(last.eventLabel)} ${textOr(last.receivedAt)}`.trim() : "never",

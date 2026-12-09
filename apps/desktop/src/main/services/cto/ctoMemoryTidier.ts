@@ -85,6 +85,8 @@ export function createCtoMemoryTidier(deps: {
     project_notes: learning.readLineArea("project_notes"),
     user_notes: learning.readLineArea("user_notes"),
   });
+  /** Note heat, as text: a note repeated (used) while the model ran changes it. */
+  const heatSignature = (): string => (archive?.available() ? JSON.stringify([...archive.noteHeat("project")]) : "");
   const removalUndone = (area: TidyLineArea, text: string): boolean => learning.undoneRefusal(area, "remove", text) != null;
   const writeUndone = (area: TidyLineArea, text: string): boolean => learning.undoneRefusal(area, "write", text) != null;
 
@@ -174,18 +176,25 @@ export function createCtoMemoryTidier(deps: {
   }): Promise<CtoTidyOutcome> => {
     const now = input.now ?? Date.now();
     const before = hotText();
+    const heatBefore = input.merge ? heatSignature() : "";
     const plan = planNow(before, now);
     const merged = input.merge
       ? await runMerge(input.merge, plan.next)
       : { next: plan.next, mergedLines: 0 } as { next: TidyAreaText; mergedLines: number; model?: string; note?: string };
-    if (input.merge && TIDY_AREAS.some((area) => hotText()[area] !== before[area])) {
-      // The model can take a minute: a note or rule written meanwhile must not
-      // be overwritten by a plan made before it. Plan again on what is there now.
+    if (input.merge && (TIDY_AREAS.some((area) => hotText()[area] !== before[area]) || heatSignature() !== heatBefore)) {
+      // The model can take a minute: a note or rule written (or a note used)
+      // meanwhile must not lose to a plan made before it. Plan again on what is there now.
       const again = await runTidy({ ...input, merge: null });
       const left = "The merge pass was left out: memory changed while it ran.";
       return { ...again, note: again.note ? `${left} ${again.note}` : left } as CtoTidyOutcome;
     }
-    const { next, model, note: mergeNote } = merged;
+    const { model, note: mergeNote } = merged;
+    // An area whose lines are all the same (a merge that only dropped a
+    // heading or blank line) is not rewritten: no line changed, so no Undo row.
+    const next: TidyAreaText = { ...merged.next };
+    for (const area of TIDY_AREAS) {
+      if (next[area] !== before[area] && diffLineItems(area, before[area], next[area]).length === 0) next[area] = before[area];
+    }
     // From here on nothing awaits, so the files read above are the files written over.
     const violation = subtractiveViolation(before, next);
     if (violation) {
@@ -217,8 +226,10 @@ export function createCtoMemoryTidier(deps: {
     const afterFiles: Partial<TidyAreaText> = {};
     for (const area of TIDY_AREAS) {
       if (next[area] === before[area]) continue;
-      // Only removals and merges: a line the tidy kept but rewrote is a merge.
-      changes.push(...diffLineItems(area, before[area], next[area]).filter((change) => change.op !== "added"));
+      // Removals and merges. A rewrite too different to pair with its old line
+      // shows as a removal plus an addition: both are kept, so Undo takes the
+      // new line out as well as putting the old one back.
+      changes.push(...diffLineItems(area, before[area], next[area]));
       beforeFiles[area] = before[area];
       afterFiles[area] = next[area];
     }

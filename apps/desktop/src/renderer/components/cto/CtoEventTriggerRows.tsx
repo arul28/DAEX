@@ -294,8 +294,17 @@ export function CtoEventTriggerRows({ sessionId, pin, variant }: CtoEventTrigger
               nowMs={nowMs}
               busy={busyId === entry.ruleId}
               onToggle={setEnabled ? (enabled) => {
-                setEntries((current) => current.map((row) => (row.ruleId === entry.ruleId ? { ...row, enabled } : row)));
-                void act(entry, () => setEnabled({ ruleId: entry.ruleId, enabled }), enabled ? "Couldn't resume it." : "Couldn't pause it.");
+                const flip = (value: boolean) => setEntries((current) => current.map((row) => (row.ruleId === entry.ruleId ? { ...row, enabled: value } : row)));
+                flip(enabled);
+                void act(entry, async () => {
+                  try {
+                    await setEnabled({ ruleId: entry.ruleId, enabled });
+                  } catch (err) {
+                    // The host kept the old state: so does the switch.
+                    flip(!enabled);
+                    throw err;
+                  }
+                }, enabled ? "Couldn't resume it." : "Couldn't pause it.");
               } : undefined}
               onTest={sendTest ? () => void act(entry, async () => {
                 const result = await sendTest({ ruleId: entry.ruleId, hookId: entry.hookId });

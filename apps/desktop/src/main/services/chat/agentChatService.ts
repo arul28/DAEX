@@ -30432,6 +30432,9 @@ export function createAgentChatService(args: {
       }
     }
     if (decoratedEvent.type === "done") {
+      // The person's ask ends with its turn. A queued message from someone
+      // else can open the next turn as a steer, and a steer never clears it.
+      managed.turnPersonTyped = false;
       // What the completion chime needs to stay silent, stamped where it is
       // known: a quiet CTO ending (read before the step below clears it) and
       // a subagent chat. Every client reads these off the event itself.

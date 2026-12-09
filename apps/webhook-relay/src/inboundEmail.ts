@@ -58,6 +58,14 @@ function binaryToBytes(text: string): Uint8Array {
   return out;
 }
 
+/**
+ * Space and tab only: on a byte string `.trim()` also strips 0xA0, which is
+ * the last byte of many UTF-8 characters (`だ` is E3 81 A0).
+ */
+function trimAscii(text: string): string {
+  return text.replace(/^[ \t]+|[ \t]+$/g, "");
+}
+
 function splitHeaders(raw: string): MimePart {
   const normalized = raw.replace(/\r\n/g, "\n");
   const end = normalized.indexOf("\n\n");
@@ -67,14 +75,14 @@ function splitHeaders(raw: string): MimePart {
   let current: string | null = null;
   for (const line of head.split("\n")) {
     if (/^[ \t]/.test(line) && current) {
-      headers.set(current, `${headers.get(current) ?? ""} ${line.trim()}`);
+      headers.set(current, `${headers.get(current) ?? ""} ${trimAscii(line)}`);
       continue;
     }
     const colon = line.indexOf(":");
     if (colon <= 0) continue;
     current = line.slice(0, colon).trim().toLowerCase();
     // The first of a repeated header wins (Received: lines are not read).
-    if (!headers.has(current)) headers.set(current, line.slice(colon + 1).trim());
+    if (!headers.has(current)) headers.set(current, trimAscii(line.slice(colon + 1)));
   }
   return { headers, body };
 }

@@ -195,8 +195,15 @@ struct BotRoutinesPage: View {
     error = nil
     defer { busyId = nil }
     do {
-      _ = try await syncService.botsCall(bot, method: "testEventTrigger", args: ["ruleId": trigger.ruleId])
-      ADEHaptics.success()
+      let raw = try await syncService.botsCall(bot, method: "testEventTrigger", args: ["ruleId": trigger.ruleId])
+      // A URL that answered the test with an error comes back as `ok: false`, not a throw.
+      if let result = raw as? [String: Any], (result["ok"] as? Bool) == false {
+        let response = (result["response"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let status = (result["status"] as? Int).map { "HTTP \($0)" } ?? "an error"
+        error = "The test didn't go through: \(response.isEmpty ? status : response)"
+      } else {
+        ADEHaptics.success()
+      }
       await loadEventTriggers()
     } catch let failure {
       error = failure.localizedDescription
