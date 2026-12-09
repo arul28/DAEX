@@ -22,17 +22,45 @@ import { resolveTrustedWindowsTool } from "../lib/trustedWindowsTools";
 import {
   BETA_FEED_MANIFEST_URL,
   LATEST_STABLE_MANIFEST_URL,
+  RELEASE_MANIFEST_ASSET,
   parseReleaseManifest,
+  shippedVersionOrNull,
   updateTrackLabel,
   updateTrackOfVersion,
+  type ReleaseManifest,
   type UpdateTrack,
 } from "../../../desktop/src/shared/updateTrack";
-import { resolveSelectedUpdateTrack } from "../services/runtime/updateTrackStore";
+import { compareUpdateVersions } from "../../../desktop/src/shared/updateVersions";
+import { DB_COMPAT_LEVEL, LEGACY_DB_COMPAT_LEVEL } from "../../../desktop/src/shared/releaseCompat";
+import { resolveAdeLayout } from "../../../desktop/src/shared/adeLayout";
+import { readDbCompatRecord, type DbCompatRecord } from "../../../desktop/src/main/services/state/dbCompatRecord";
+import { readLastFailure, lastFailurePathForMachine } from "../../../desktop/src/main/services/runtime/lastFailureStore";
+import {
+  resolveSelectedUpdateTrack,
+  settlePendingTrackSwitch,
+  writeSavedUpdateTrack,
+} from "../services/runtime/updateTrackStore";
+import {
+  findCrossTrackRollback,
+  findDeniedUpdateVersion,
+  formatSkippedVersionRefusal,
+  normalizePolicyVersion,
+  readUpdatePolicy,
+  recordRecentlyInstalledUpdate,
+  recordSkippedUpdateVersion,
+} from "../services/runtime/updatePolicyStore";
 import { ensureDaexCommandBesideBinary, keepDaexLinkOnlyIfItAnswers } from "../services/runtime/daexCommand";
 import { applyWindowsDesktopUpdate } from "./windowsDesktopRescue";
 import { readDesktopAppUpdateStatus, type DesktopAppUpdateStatusRead } from "../services/runtime/desktopAppUpdateBridge";
-import { resolveMachineAdeLayout, resolveReachableMachineDesktopBridgeSocketPath } from "../services/projects/machineLayout";
-import { lastFailurePathForMachine } from "../../../desktop/src/main/services/runtime/lastFailureStore";
+import {
+  resolveBotsStateRoot,
+  resolveMachineAdeLayout,
+  resolvePersonalChatsStateRoot,
+  resolveReachableMachineDesktopBridgeSocketPath,
+  resolveReachableMachineRuntimeSocketPath,
+} from "../services/projects/machineLayout";
+import { ProjectRegistry } from "../services/projects/projectRegistry";
+import { JsonRpcClient } from "../lib/jsonRpcClient";
 import { clearBrainStopIntent, noteBrainStopIntent } from "../../../desktop/src/main/services/runtime/liveTurnProjects";
 import { BRAND } from "../../../desktop/src/shared/brand";
 import {
@@ -52,11 +80,41 @@ const execFileAsync = promisify(execFile) as BrainUpdateExecFile;
 const DEFAULT_RELEASE_REPO = DEFAULT_ADE_RELEASE_REPO;
 const CHECKSUMS_ASSET = RELEASE_CHECKSUMS_ASSET;
 const UPDATE_STATUS_FILE = "update-status.json";
+const ROLLBACK_DIR_NAME = "rollback";
+const ROLLBACK_MANIFEST_FILE = "rollback.json";
 const UPDATE_USER_AGENT = `${BRAND.NAME} brain updater`;
 /** How long an install waits for the brain to tell everyone it is updating. */
 const UPDATE_ANNOUNCE_BUDGET_MS = 1_500;
+/** How long post-restart health verification waits for the new brain to answer cleanly. */
+const DEFAULT_HEALTH_VERIFY_TIMEOUT_MS = 30_000;
+const DEFAULT_HEALTH_VERIFY_POLL_MS = 500;
+const HEALTH_PROBE_CALL_TIMEOUT_MS = 3_000;
 
 export class BrainUpdateUsageError extends Error {}
+
+export type BrainHealthCheckResult =
+  | { ok: true; version: string | null; detail: string }
+  | { ok: false; reason: "timeout" | "version_mismatch" | "startup_failure" | "unhealthy"; detail: string };
+
+export type BrainHealthProbeClient = Pick<JsonRpcClient, "request" | "close">;
+
+export type VerifyPostRestartBrainHealthArgs = {
+  expectedVersion: string;
+  adeHome: string;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  socketPath?: string;
+  restartStartedAt: number;
+  timeoutMs?: number;
+  pollIntervalMs?: number;
+  connect?: (socketPath: string) => Promise<BrainHealthProbeClient>;
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
+};
+
+export type BrainHealthVerifier = (
+  args: Pick<VerifyPostRestartBrainHealthArgs, "expectedVersion" | "adeHome" | "env" | "platform" | "restartStartedAt">,
+) => Promise<BrainHealthCheckResult>;
 
 export type BrainUpdateState =
   | "idle"
@@ -82,6 +140,7 @@ export type BrainUpdateStatus = {
 
 type BrainUpdateManifest = {
   version: string;
+  previousVersion?: string | null;
   repo: string;
   target: string;
   adeHome: string;
@@ -91,17 +150,31 @@ type BrainUpdateManifest = {
   stagedBinaryPath: string;
   nativeArchivePath: string;
   restartService: boolean;
+  force?: boolean;
   createdAt: string;
 };
 
+type BrainRollbackRecord = {
+  previousVersion: string | null;
+  replacedByVersion: string;
+  target: string;
+  adeHome: string;
+  binaryPath: string;
+  runtimeTargetDir: string;
+  backupBinaryPath: string | null;
+  backupRuntimeDir: string | null;
+  recordedAt: string;
+};
+
 type BrainUpdateOptions = {
-  action: "run" | "status" | "check" | "apply-staged";
+  action: "run" | "status" | "check" | "apply-staged" | "go-back";
   repo: string;
   version: string;
   installDir: string | null;
   dryRun: boolean;
   foreground: boolean;
   restartService: boolean;
+  force: boolean;
   manifestPath: string | null;
 };
 
@@ -123,6 +196,12 @@ export type BrainUpdateDeps = {
   fetchBetaManifest?: () => Promise<unknown | null>;
   /** Reads the newest Stable release's `release-manifest.json` (null for a 404). Injected in tests. */
   fetchStableManifest?: () => Promise<unknown | null>;
+  /** Reads a specific release's `release-manifest.json` (null for a 404). Injected in tests. */
+  fetchReleaseManifest?: (url: string) => Promise<unknown | null>;
+  /** Lists local database files for `dbCompat` downgrade safety checks. Injected in tests. */
+  listDatabasePaths?: () => Array<{ label: string; dbPath: string }>;
+  /** Verifies post-restart brain health on the expected version. Injected in tests. */
+  verifyHealth?: BrainHealthVerifier;
   /** What the open app says about its updater (`none` with no app). Injected in tests. */
   readDesktopAppUpdateStatus?: () => Promise<DesktopAppUpdateStatusRead>;
   /**
@@ -136,41 +215,391 @@ export type BrainUpdateDeps = {
 };
 
 /**
+ * Verifies that the restarted brain actually comes up on `expectedVersion`,
+ * answers `ade/initialize` and `ping`, responds on `projects.list` when
+ * supported (confirming its database/registry layer opened cleanly), and has
+ * not recorded a post-restart startup or DB open failure.
+ */
+export async function verifyPostRestartBrainHealth(
+  args: VerifyPostRestartBrainHealthArgs,
+): Promise<BrainHealthCheckResult> {
+  const expected = normalizePolicyVersion(args.expectedVersion);
+  const timeoutMs = Math.max(100, args.timeoutMs ?? DEFAULT_HEALTH_VERIFY_TIMEOUT_MS);
+  const pollIntervalMs = Math.max(10, args.pollIntervalMs ?? DEFAULT_HEALTH_VERIFY_POLL_MS);
+  const now = args.now ?? (() => Date.now());
+  const sleep = args.sleep ?? ((ms: number) => new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref?.();
+  }));
+  const connect = args.connect ?? JsonRpcClient.connect;
+  const platform = args.platform ?? process.platform;
+  const targetEnv: NodeJS.ProcessEnv = { ...(args.env ?? process.env), ADE_HOME: args.adeHome };
+  const deadline = now() + timeoutMs;
+
+  const checkStartupFailure = (): BrainHealthCheckResult | null => {
+    const failure = readLastFailure({ kind: "machine", env: targetEnv });
+    if (!failure) return null;
+    if (failure.component !== "brain_startup" && failure.component !== "project_db_open") return null;
+    const failureAtMs = Date.parse(failure.at);
+    if (!Number.isFinite(failureAtMs) || failureAtMs < args.restartStartedAt) return null;
+    return {
+      ok: false,
+      reason: "startup_failure",
+      detail: `Brain recorded a ${failure.component} failure (${failure.code}): ${failure.message}`,
+    };
+  };
+
+  let lastReason: "timeout" | "version_mismatch" | "unhealthy" = "timeout";
+  let lastDetail = `Timed out waiting for ${BRAND.NAME} brain ${expected ?? args.expectedVersion} to become healthy.`;
+
+  for (;;) {
+    const startupFailure = checkStartupFailure();
+    if (startupFailure) return startupFailure;
+
+    const remainingMs = Math.max(1, deadline - now());
+    const callTimeoutMs = Math.min(HEALTH_PROBE_CALL_TIMEOUT_MS, remainingMs);
+    const socketPath = args.socketPath ?? resolveReachableMachineRuntimeSocketPath(targetEnv, platform);
+    let client: BrainHealthProbeClient | null = null;
+    try {
+      client = await connect(socketPath);
+      const initResult = await client.request<Record<string, unknown>>(
+        "ade/initialize",
+        {
+          protocolVersion: "2025-06-18",
+          clientInfo: { name: "daex-brain-update-health", version: "1" },
+          identity: { callerId: "daex-brain-update-health", role: "cto" },
+        },
+        { timeoutMs: callTimeoutMs },
+      );
+      const runtimeInfo = isRecord(initResult) && isRecord(initResult.runtimeInfo)
+        ? initResult.runtimeInfo
+        : null;
+      const capabilities = isRecord(initResult) && isRecord(initResult.capabilities)
+        ? initResult.capabilities
+        : null;
+      const actualVersion = typeof runtimeInfo?.version === "string"
+        ? normalizePolicyVersion(runtimeInfo.version)
+        : null;
+      if (expected && (!actualVersion || compareUpdateVersions(actualVersion, expected) !== 0)) {
+        lastReason = "version_mismatch";
+        lastDetail = `Background service answered on ${actualVersion ?? "an unknown version"}, expected ${expected}.`;
+      } else {
+        await client.request("ping", {}, { timeoutMs: callTimeoutMs });
+        if (capabilities?.projects === true) {
+          await client.request("projects.list", {}, { timeoutMs: callTimeoutMs });
+        }
+        const postProbeFailure = checkStartupFailure();
+        if (postProbeFailure) return postProbeFailure;
+        return {
+          ok: true,
+          version: actualVersion,
+          detail: `Background service is healthy on ${actualVersion ?? expected ?? "the updated build"}.`,
+        };
+      }
+    } catch (error) {
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      lastReason = lastReason === "version_mismatch" ? "version_mismatch" : "timeout";
+      lastDetail = `Background service did not pass health check: ${errorMessage}`;
+    } finally {
+      try {
+        client?.close();
+      } catch {
+        // Already closed.
+      }
+    }
+
+    if (now() >= deadline) {
+      const finalStartupFailure = checkStartupFailure();
+      if (finalStartupFailure) return finalStartupFailure;
+      return { ok: false, reason: lastReason, detail: lastDetail };
+    }
+    await sleep(Math.min(pollIntervalMs, Math.max(1, deadline - now())));
+  }
+}
+
+function uniqueDatabaseCandidates(
+  entries: Array<{ label: string; dbPath: string }>,
+): Array<{ label: string; dbPath: string }> {
+  const seen = new Set<string>();
+  const result: Array<{ label: string; dbPath: string }> = [];
+  for (const entry of entries) {
+    const key = process.platform === "win32"
+      ? path.resolve(entry.dbPath).toLowerCase()
+      : path.resolve(entry.dbPath);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(entry);
+  }
+  return result;
+}
+
+/**
+ * Every database on this machine that a brain downgrade could open:
+ * - the machine database (`~/.ade/ade.db`),
+ * - personal chats (`~/.ade/personal-chats/state`),
+ * - scouts/bots (`~/.ade/bots/state`, checking `.daex/ade.db`, `.ade/ade.db`,
+ *   and direct `ade.db`), and
+ * - every registered project's database.
+ */
+export function listLocalDatabasesForCompatCheck(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): Array<{ label: string; dbPath: string }> {
+  const layout = resolveMachineAdeLayout(env, platform);
+  const personalRoot = resolvePersonalChatsStateRoot(layout);
+  const botsRoot = resolveBotsStateRoot(layout);
+  const candidates: Array<{ label: string; dbPath: string }> = [
+    { label: `this computer's ${BRAND.NAME} data`, dbPath: path.join(layout.adeDir, "ade.db") },
+    { label: "your personal chats", dbPath: resolveAdeLayout(personalRoot).dbPath },
+    { label: "your personal chats", dbPath: path.join(personalRoot, ".daex", "ade.db") },
+    { label: "your personal chats", dbPath: path.join(personalRoot, ".ade", "ade.db") },
+    { label: `${BRAND.BOTS_NAME} state`, dbPath: resolveAdeLayout(botsRoot).dbPath },
+    { label: `${BRAND.BOTS_NAME} state`, dbPath: path.join(botsRoot, ".daex", "ade.db") },
+    { label: `${BRAND.BOTS_NAME} state`, dbPath: path.join(botsRoot, ".ade", "ade.db") },
+    { label: `${BRAND.BOTS_NAME} state`, dbPath: path.join(botsRoot, "ade.db") },
+  ];
+  for (const project of new ProjectRegistry(layout).list()) {
+    const label = project.displayName || path.basename(project.rootPath);
+    candidates.push(
+      { label, dbPath: resolveAdeLayout(project.rootPath).dbPath },
+      { label, dbPath: path.join(project.rootPath, ".daex", "ade.db") },
+      { label, dbPath: path.join(project.rootPath, ".ade", "ade.db") },
+    );
+  }
+  return uniqueDatabaseCandidates(candidates);
+}
+
+function readLocalDbCompatInfo(dbPath: string): { level: number | "unreadable"; record: DbCompatRecord | null } {
+  const record = readDbCompatRecord(dbPath);
+  if (record === "unreadable") return { level: "unreadable", record: null };
+  if (record !== null) return { level: record.level, record };
+  if (!fs.existsSync(dbPath)) return { level: 0, record: null };
+  return { level: LEGACY_DB_COMPAT_LEVEL, record: null };
+}
+
+function isBetaVersionTag(version: string): boolean {
+  return updateTrackOfVersion(version) === "beta" || /-beta\./i.test(version);
+}
+
+/**
+ * Guards headless/CLI downgrades and cross-track installs against database
+ * schema incompatibilities (`dbCompat` in `release-manifest.json` vs every
+ * local `<db>.compat.json`, including `~/.ade/bots/state`, plus
+ * `update-policy.json`'s `minCompatLevel`).
+ *
+ * A 404 on a `-beta.` release manifest is NEVER treated as safe level 1.
+ */
+async function assertTargetDbCompatSafe(args: {
+  targetVersion: string;
+  currentVersion: string | null;
+  repo: string;
+  env: NodeJS.ProcessEnv;
+  platform: NodeJS.Platform;
+  crossedTrack: boolean;
+  preloadedManifest?: ReleaseManifest | null;
+  deps: BrainUpdateDeps;
+}): Promise<void> {
+  const normalizedTarget = normalizePolicyVersion(args.targetVersion);
+  if (!normalizedTarget) {
+    if (args.crossedTrack) {
+      throw new Error(
+        `Could not determine the target release version for this track switch, so ${BRAND.NAME} cannot verify database compatibility.`,
+      );
+    }
+    return;
+  }
+
+  const shippedCurrent = shippedVersionOrNull(args.currentVersion);
+  const isDowngrade = Boolean(shippedCurrent && compareUpdateVersions(normalizedTarget, shippedCurrent) < 0);
+  const policy = readUpdatePolicy(args.env);
+  const policyElevated = (policy.minCompatLevel ?? 0) > LEGACY_DB_COMPAT_LEVEL;
+  const policyNewerLkg = Boolean(
+    policy.lastKnownGoodVersion && compareUpdateVersions(normalizedTarget, policy.lastKnownGoodVersion) < 0,
+  );
+
+  let databases: Array<{ label: string; dbPath: string }>;
+  try {
+    databases = (args.deps.listDatabasePaths ?? (() => listLocalDatabasesForCompatCheck(args.env, args.platform)))();
+  } catch (error) {
+    if (isDowngrade || args.crossedTrack || policyElevated || policyNewerLkg) {
+      throw new Error(
+        `${BRAND.NAME} could not inspect local databases before installing ${normalizedTarget} (${error instanceof Error ? error.message : String(error)}). Refusing unsafe downgrade.`,
+      );
+    }
+    return;
+  }
+
+  const dbLevels = databases.map((db) => ({ ...db, ...readLocalDbCompatInfo(db.dbPath) }));
+  const hasUnreadableDb = dbLevels.some((db) => db.level === "unreadable");
+  const hasElevatedDb = dbLevels.some((db) => typeof db.level === "number" && db.level > LEGACY_DB_COMPAT_LEVEL);
+  const hasNewerOpenedDb = dbLevels.some((db) =>
+    Boolean(db.record?.lastOpenedVersion && compareUpdateVersions(normalizedTarget, db.record.lastOpenedVersion) < 0),
+  );
+
+  const needsCompatCheck = isDowngrade
+    || args.crossedTrack
+    || hasUnreadableDb
+    || hasElevatedDb
+    || hasNewerOpenedDb
+    || policyElevated
+    || policyNewerLkg;
+  if (!needsCompatCheck) return;
+
+  for (const db of dbLevels) {
+    if (db.level === "unreadable") {
+      throw new Error(
+        `${BRAND.NAME} could not read the database compatibility record for ${db.label}, so it refuses to install ${normalizedTarget}.`,
+      );
+    }
+  }
+
+  let manifest: ReleaseManifest | null = null;
+  if (
+    args.preloadedManifest
+    && compareUpdateVersions(args.preloadedManifest.version, normalizedTarget) === 0
+  ) {
+    manifest = args.preloadedManifest;
+  } else {
+    const manifestUrl = brainUpdateAssetUrl(args.repo, normalizedTarget, RELEASE_MANIFEST_ASSET);
+    const fetcher = args.deps.fetchReleaseManifest ?? fetchReleaseManifestJson;
+    let raw: unknown | null;
+    try {
+      raw = await fetcher(manifestUrl);
+    } catch (error) {
+      throw new Error(
+        `Could not read ${RELEASE_MANIFEST_ASSET} for ${normalizedTarget} (${error instanceof Error ? error.message : String(error)}), so ${BRAND.NAME} cannot verify database compatibility for this downgrade.`,
+      );
+    }
+    if (raw === null) {
+      if (isBetaVersionTag(normalizedTarget)) {
+        throw new Error(
+          `Release manifest for Beta build ${normalizedTarget} was not found (404). ${BRAND.NAME} never treats a missing Beta manifest as dbCompat level ${LEGACY_DB_COMPAT_LEVEL}, so this downgrade was refused.`,
+        );
+      }
+      manifest = null;
+    } else {
+      manifest = parseReleaseManifest(raw);
+      if (!manifest) {
+        throw new Error(
+          `Release manifest for ${normalizedTarget} could not be parsed, so ${BRAND.NAME} cannot verify database compatibility for this downgrade.`,
+        );
+      }
+    }
+  }
+
+  const targetDbCompat = manifest ? manifest.dbCompat : LEGACY_DB_COMPAT_LEVEL;
+  if (targetDbCompat == null) {
+    throw new Error(
+      `Release manifest for ${normalizedTarget} does not declare dbCompat, so ${BRAND.NAME} cannot verify database compatibility for this downgrade.`,
+    );
+  }
+
+  if ((isDowngrade || args.crossedTrack) && targetDbCompat < DB_COMPAT_LEVEL) {
+    throw new Error(
+      `Refusing to install ${BRAND.NAME} ${normalizedTarget} (dbCompat ${targetDbCompat}): this build requires dbCompat ${DB_COMPAT_LEVEL}.`,
+    );
+  }
+  if (policy.minCompatLevel != null && policy.minCompatLevel > targetDbCompat) {
+    throw new Error(
+      `Refusing to install ${BRAND.NAME} ${normalizedTarget} (dbCompat ${targetDbCompat}): this machine's update policy requires dbCompat ${policy.minCompatLevel}.`,
+    );
+  }
+  for (const db of dbLevels) {
+    if (typeof db.level === "number" && db.level > targetDbCompat) {
+      throw new Error(
+        `Refusing to downgrade to ${BRAND.NAME} ${normalizedTarget} (dbCompat ${targetDbCompat}): ${db.label} requires dbCompat ${db.level}.`,
+      );
+    }
+  }
+}
+
+/**
  * "latest" on the Beta track is the build the Beta feed names. It never falls
  * back to the stable release: a machine that chose Beta must not be moved to
  * Stable because a feed read failed, and the reverse holds too. A pinned
  * `--version` is used as given.
+ *
+ * When a machine rolled back across tracks (e.g. Go Back from Beta to Stable
+ * while `update-track.json` still named Beta), this reconciles onto the
+ * running build's track instead of wedging in "switch didn't finish". When
+ * `update-track.json` was intentionally updated to the other track, this
+ * resolves that track's target and marks `crossedTrack: true` so the `dbCompat`
+ * guard validates every local database before installing.
  */
 async function resolveRequestedBrainVersion(
   options: BrainUpdateOptions,
   deps: BrainUpdateDeps,
   env: NodeJS.ProcessEnv,
-): Promise<{ version: string; track: UpdateTrack }> {
-  const track = resolveSelectedUpdateTrack(deps.currentVersion ?? null, env);
-  if (options.version !== "latest" || options.repo !== DEFAULT_RELEASE_REPO) {
-    return { version: options.version, track };
+): Promise<{ version: string; track: UpdateTrack; crossedTrack: boolean; manifest: ReleaseManifest | null }> {
+  const platform = deps.platform ?? process.platform;
+  if (deps.currentVersion) {
+    try {
+      settlePendingTrackSwitch(deps.currentVersion, readBrainUpdateStatus(env), env);
+    } catch {
+      // Best effort: unreadable status/track must not block a manual update.
+    }
   }
-  // A switch whose install did not land leaves the choice on one track and
-  // the running build on the other. "latest" there would cross tracks without
-  // the database check the desktop runs, so it is refused.
+
+  let track = resolveSelectedUpdateTrack(deps.currentVersion ?? null, env);
   const runningTrack = deps.currentVersion ? updateTrackOfVersion(deps.currentVersion) : track;
-  if (runningTrack !== track) {
-    throw new Error(
-      `This machine's switch to ${updateTrackLabel(track)} didn't finish. Finish it in ${BRAND.NAME} › Settings › General, or pass --version.`,
+
+  if (options.version !== "latest" || options.repo !== DEFAULT_RELEASE_REPO) {
+    const normalizedPin = normalizePolicyVersion(options.version);
+    const crossedTrack = Boolean(
+      deps.currentVersion && normalizedPin && updateTrackOfVersion(normalizedPin) !== runningTrack,
     );
+    return { version: options.version, track, crossedTrack, manifest: null };
   }
+
+  let crossedTrack = false;
+  if (runningTrack !== track) {
+    const crossTrackRollback = findCrossTrackRollback({
+      runningTrack,
+      savedTrack: track,
+      env,
+      platform,
+    });
+    if (crossTrackRollback) {
+      track = runningTrack;
+      if (!options.dryRun) {
+        try {
+          writeSavedUpdateTrack(runningTrack, env, deps.now);
+        } catch {
+          // Best effort: proceed on the running track even if track file write fails.
+        }
+      }
+    } else {
+      crossedTrack = true;
+    }
+  }
+
   if (track !== "beta") {
     // The real tag, so a check can say "already current" instead of offering
     // "latest" as an update (`daex update` would then reinstall and restart).
-    // An unreadable manifest keeps "latest": the install still works.
+    // An unreadable manifest keeps "latest" on same-track updates; a cross-track
+    // move requires a readable manifest so `dbCompat` can be verified.
     try {
       const raw = await (deps.fetchStableManifest ?? (() => fetchReleaseManifestJson(LATEST_STABLE_MANIFEST_URL)))();
       const manifest = raw === null ? null : parseReleaseManifest(raw);
-      if (manifest?.track === "stable") return { version: manifest.tag, track };
-    } catch {
-      // Offline or GitHub down: the download below reports it.
+      if (manifest?.track === "stable") {
+        return { version: manifest.tag, track, crossedTrack, manifest };
+      }
+      if (crossedTrack) {
+        throw new Error(
+          `Could not read the newest ${updateTrackLabel(track)} release manifest, so ${BRAND.NAME} cannot verify database compatibility for this track switch.`,
+        );
+      }
+    } catch (error) {
+      if (crossedTrack) {
+        throw error instanceof Error
+          ? error
+          : new Error(
+            `Could not read the newest ${updateTrackLabel(track)} release manifest (${String(error)}), so ${BRAND.NAME} cannot verify database compatibility for this track switch.`,
+          );
+      }
+      // Offline or GitHub down on same-track update: the download below reports it.
     }
-    return { version: options.version, track };
+    return { version: options.version, track, crossedTrack, manifest: null };
   }
   let raw: unknown | null;
   try {
@@ -187,7 +616,7 @@ async function resolveRequestedBrainVersion(
   if (!manifest || manifest.track !== "beta") {
     throw new Error("The Beta feed has no usable build right now. This machine follows Beta, so nothing was changed.");
   }
-  return { version: manifest.tag, track };
+  return { version: manifest.tag, track, crossedTrack, manifest };
 }
 
 function nowIso(deps: BrainUpdateDeps): string {
@@ -239,6 +668,7 @@ function parseBrainUpdateArgs(rest: string[], env: NodeJS.ProcessEnv): BrainUpda
   let dryRun = false;
   let foreground = false;
   let restartService = true;
+  let force = false;
   let manifestPath: string | null = null;
 
   for (let i = 0; i < args.length; i += 1) {
@@ -292,6 +722,14 @@ function parseBrainUpdateArgs(rest: string[], env: NodeJS.ProcessEnv): BrainUpda
       restartService = false;
       continue;
     }
+    if (arg === "--force") {
+      force = true;
+      continue;
+    }
+    if (arg === "--go-back") {
+      action = "go-back";
+      continue;
+    }
     if (arg === "--apply-staged") {
       action = "apply-staged";
       manifestPath = readValue(args, i, arg);
@@ -314,6 +752,7 @@ function parseBrainUpdateArgs(rest: string[], env: NodeJS.ProcessEnv): BrainUpda
     dryRun,
     foreground,
     restartService,
+    force,
     manifestPath,
   };
 }
@@ -339,6 +778,9 @@ function readManifest(manifestPath: string): BrainUpdateManifest {
     // A manifest written from `--version` output may carry the command name
     // (`ade 1.2.3`, or `daex 1.2.3` from a build that printed it).
     version: stripCliNamePrefix(stringField("version")),
+    previousVersion: typeof manifest.previousVersion === "string" && manifest.previousVersion.trim()
+      ? stripCliNamePrefix(manifest.previousVersion.trim())
+      : null,
     repo: stringField("repo"),
     target: stringField("target"),
     adeHome: stringField("adeHome"),
@@ -348,8 +790,101 @@ function readManifest(manifestPath: string): BrainUpdateManifest {
     stagedBinaryPath: stringField("stagedBinaryPath"),
     nativeArchivePath: stringField("nativeArchivePath"),
     restartService: manifest.restartService !== false,
+    force: manifest.force === true,
     createdAt: stringField("createdAt"),
   };
+}
+
+function rollbackDirPath(runtimeDir: string): string {
+  return path.join(runtimeDir, ROLLBACK_DIR_NAME);
+}
+
+function rollbackManifestPath(runtimeDir: string): string {
+  return path.join(rollbackDirPath(runtimeDir), ROLLBACK_MANIFEST_FILE);
+}
+
+async function movePathReplacing(source: string, destination: string): Promise<void> {
+  await fsp.mkdir(path.dirname(destination), { recursive: true });
+  await fsp.rm(destination, { recursive: true, force: true });
+  try {
+    await fsp.rename(source, destination);
+  } catch (error) {
+    if (!isNodeErrnoException(error) || error.code !== "EXDEV") throw error;
+    await fsp.cp(source, destination, { recursive: true });
+    await fsp.rm(source, { recursive: true, force: true });
+  }
+}
+
+async function retainPreviousGoodPayload(args: {
+  runtimeDir: string;
+  manifest: BrainUpdateManifest;
+  binaryBackupPath: string;
+  binaryBackedUp: boolean;
+  nativeBackupPath: string | null;
+  recordedAt: string;
+}): Promise<BrainRollbackRecord | null> {
+  if (!args.binaryBackedUp && !args.nativeBackupPath) return null;
+  const dir = rollbackDirPath(args.runtimeDir);
+  await fsp.rm(dir, { recursive: true, force: true });
+  await fsp.mkdir(dir, { recursive: true });
+  let backupBinaryPath: string | null = null;
+  let backupRuntimeDir: string | null = null;
+  if (args.binaryBackedUp && await pathExists(args.binaryBackupPath)) {
+    backupBinaryPath = path.join(dir, path.basename(args.manifest.binaryPath));
+    await movePathReplacing(args.binaryBackupPath, backupBinaryPath);
+  }
+  if (args.nativeBackupPath && await pathExists(args.nativeBackupPath)) {
+    backupRuntimeDir = path.join(dir, path.basename(args.manifest.runtimeTargetDir));
+    await movePathReplacing(args.nativeBackupPath, backupRuntimeDir);
+  }
+  if (!backupBinaryPath && !backupRuntimeDir) return null;
+  const record: BrainRollbackRecord = {
+    previousVersion: args.manifest.previousVersion ?? null,
+    replacedByVersion: args.manifest.version,
+    target: args.manifest.target,
+    adeHome: args.manifest.adeHome,
+    binaryPath: args.manifest.binaryPath,
+    runtimeTargetDir: args.manifest.runtimeTargetDir,
+    backupBinaryPath,
+    backupRuntimeDir,
+    recordedAt: args.recordedAt,
+  };
+  const targetPath = rollbackManifestPath(args.runtimeDir);
+  const tmpPath = `${targetPath}.${process.pid}.tmp`;
+  await fsp.writeFile(tmpPath, `${JSON.stringify(record, null, 2)}\n`, "utf8");
+  await fsp.rename(tmpPath, targetPath);
+  return record;
+}
+
+function readRetainedRollbackRecord(runtimeDir: string): BrainRollbackRecord | null {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(rollbackManifestPath(runtimeDir), "utf8")) as unknown;
+    if (!isRecord(parsed)) return null;
+    if (
+      typeof parsed.replacedByVersion !== "string"
+      || typeof parsed.target !== "string"
+      || typeof parsed.adeHome !== "string"
+      || typeof parsed.binaryPath !== "string"
+      || typeof parsed.runtimeTargetDir !== "string"
+    ) {
+      return null;
+    }
+    return {
+      previousVersion: typeof parsed.previousVersion === "string" && parsed.previousVersion.trim()
+        ? parsed.previousVersion.trim()
+        : null,
+      replacedByVersion: parsed.replacedByVersion.trim(),
+      target: parsed.target,
+      adeHome: parsed.adeHome,
+      binaryPath: parsed.binaryPath,
+      runtimeTargetDir: parsed.runtimeTargetDir,
+      backupBinaryPath: typeof parsed.backupBinaryPath === "string" ? parsed.backupBinaryPath : null,
+      backupRuntimeDir: typeof parsed.backupRuntimeDir === "string" ? parsed.backupRuntimeDir : null,
+      recordedAt: typeof parsed.recordedAt === "string" ? parsed.recordedAt : new Date(0).toISOString(),
+    };
+  } catch {
+    return null;
+  }
 }
 
 function updateStatusPath(runtimeDir: string): string {
@@ -729,6 +1264,15 @@ async function applyStagedBrainUpdate(
   };
   const platform = deps.platform ?? process.platform;
   const baseEnv = deps.env ?? process.env;
+  const policyEnv: NodeJS.ProcessEnv = { ...baseEnv, ADE_HOME: manifest.adeHome };
+  if (!manifest.force) {
+    const denied = findDeniedUpdateVersion(manifest.version, policyEnv, platform);
+    if (denied) {
+      const refusal = formatSkippedVersionRefusal(manifest.version, denied);
+      await writeStatus("failed", refusal, refusal);
+      return result(false, false, false, refusal, { skipped: true });
+    }
+  }
   let windowsServiceStopped = false;
   let windowsServiceWasInstalled = false;
   const serviceEnv = () => ({
@@ -834,6 +1378,8 @@ async function applyStagedBrainUpdate(
           return { ok: stop.status === 0, message: stop.stderr || stop.stdout || `exit ${stop.status}` };
         },
         writeStatus,
+        force: manifest.force,
+        verifyHealth: deps.verifyHealth,
       });
       if ("runtimeOnly" in mac) {
         desktopAppSkipped = mac.runtimeOnly;
@@ -865,6 +1411,8 @@ async function applyStagedBrainUpdate(
           return { ok: stop.status === 0, message: stop.stderr || stop.stdout || `exit ${stop.status}` };
         },
         writeStatus,
+        force: manifest.force,
+        verifyHealth: deps.verifyHealth,
       });
       if ("runtimeOnly" in windows) {
         desktopAppSkipped = windows.runtimeOnly;
@@ -1005,6 +1553,7 @@ async function applyStagedBrainUpdate(
     const env = serviceEnv();
     await announceInstall();
     noteAcceptedUpdateStop();
+    const restartStartedAt = (deps.now?.() ?? new Date()).getTime();
     const restart = requestBrainServiceRestart(
       {
         command: manifest.binaryPath,
@@ -1033,9 +1582,100 @@ async function applyStagedBrainUpdate(
       return result(false, false, false, failureMessage);
     }
 
-    const successMessage = withAppNote(`${BRAND.NAME} brain updated and service restart requested.`);
-    await writeStatus("succeeded", successMessage);
+    // Keep previous binary + native runtime backups intact until the restarted
+    // brain proves it answers on `manifest.version` cleanly.
+    await writeStatus("restarting", `Verifying ${BRAND.NAME} ${manifest.version} brain service health.`);
+    const verifyHealth = deps.verifyHealth ?? verifyPostRestartBrainHealth;
+    const health = await verifyHealth({
+      expectedVersion: manifest.version,
+      adeHome: manifest.adeHome,
+      env: baseEnv,
+      platform,
+      restartStartedAt,
+    });
+    if (!health.ok) {
+      clearAcceptedUpdateStop();
+      await announceInstallCalledOff();
+      let rollbackMessage = "Update was rolled back.";
+      let assetsRestored = false;
+      try {
+        await rollbackPromotedAssets();
+        assetsRestored = true;
+      } catch (error) {
+        rollbackMessage = `Rollback failed: ${error instanceof Error ? error.message : String(error)}`;
+      }
+      let rollbackRestartError: string | null = null;
+      if (assetsRestored) {
+        if (platform === "win32") {
+          rollbackRestartError = restartRolledBackWindowsService();
+        } else if (binaryBackedUp || nativeBackupPath) {
+          const rollbackRestart = requestBrainServiceRestart(
+            {
+              command: manifest.binaryPath,
+              commandArgs: ["serve"],
+              env: serviceEnv(),
+            },
+            deps.runCommand ?? runCommand,
+          );
+          if (rollbackRestart.status !== 0) {
+            rollbackRestartError = serviceCommandFailure(
+              rollbackRestart,
+              `${BRAND.NAME} brain service rollback restart failed.`,
+            );
+          }
+        }
+      }
+      recordSkippedUpdateVersion({
+        version: manifest.version,
+        reason: "health_check_failed",
+        toVersion: manifest.previousVersion ?? null,
+        env: policyEnv,
+        now: deps.now,
+      });
+      const failureMessage = withAppNote(
+        `${BRAND.NAME} ${manifest.version} failed post-restart health verification (${health.detail}). ${rollbackMessage}${
+          rollbackRestartError ? ` Previous service restart also failed: ${rollbackRestartError}` : ""
+        }`,
+      );
+      await writeStatus("failed", failureMessage, failureMessage);
+      return result(false, false, false, failureMessage, {
+        rolledBack: assetsRestored,
+        healthCheckFailed: true,
+      });
+    }
+
+    const verifiedAt = nowIso(deps);
+    // Retain the previous known-good payload in `<runtimeDir>/rollback/` for
+    // `daex brain update --go-back`, then discard any transient backup files.
+    await retainPreviousGoodPayload({
+      runtimeDir,
+      manifest,
+      binaryBackupPath,
+      binaryBackedUp,
+      nativeBackupPath,
+      recordedAt: verifiedAt,
+    }).catch(() => undefined);
     await discardPromotedBackups();
+
+    recordRecentlyInstalledUpdate({
+      update: {
+        version: manifest.version,
+        fromVersion: manifest.previousVersion ?? null,
+        installedAt: verifiedAt,
+        source: "brain_update",
+        verified: true,
+        verifiedAt,
+      },
+      minCompatLevel: DB_COMPAT_LEVEL,
+      env: policyEnv,
+      platform,
+      now: deps.now,
+      syncDesktopState: false,
+      repo: manifest.repo,
+    });
+
+    const successMessage = withAppNote(`${BRAND.NAME} brain updated and verified healthy on ${manifest.version}.`);
+    await writeStatus("succeeded", successMessage);
     const message = await cleanupStagingAfterSuccess(successMessage);
     return result(true, true, true, message);
   } catch (error) {
@@ -1090,16 +1730,248 @@ function spawnDetached(command: string, args: string[], options: SpawnOptions): 
   child.unref();
 }
 
+async function runBrainUpdateGoBack(
+  options: BrainUpdateOptions,
+  deps: BrainUpdateDeps,
+  env: NodeJS.ProcessEnv,
+): Promise<Record<string, unknown>> {
+  const platform = deps.platform ?? process.platform;
+  const layout = resolveMachineAdeLayout(env, platform);
+  const target = detectRuntimeTarget(platform, deps.arch ?? os.arch());
+  if (target === "win32-x64" && !options.restartService) {
+    throw new BrainUpdateUsageError(
+      `${BRAND.NAME} brain update --no-restart is not supported on Windows because replacing the running executable requires re-registering its per-user startup service.`,
+    );
+  }
+  const rollback = readRetainedRollbackRecord(layout.runtimeDir);
+  if (!rollback) {
+    throw new Error(
+      `No previous known-good ${BRAND.NAME} runtime backup is available on this machine. Pass --version <tag> to install a specific release.`,
+    );
+  }
+  const hasBinaryBackup = Boolean(rollback.backupBinaryPath && await pathExists(rollback.backupBinaryPath));
+  const hasRuntimeBackup = Boolean(rollback.backupRuntimeDir && await pathExists(rollback.backupRuntimeDir));
+  if (!hasBinaryBackup && !hasRuntimeBackup) {
+    throw new Error(
+      `The retained ${BRAND.NAME} rollback backup is missing its files. Pass --version <tag> to install a specific release.`,
+    );
+  }
+  const policyEnv: NodeJS.ProcessEnv = { ...env, ADE_HOME: rollback.adeHome };
+  const targetVersion = rollback.previousVersion;
+  if (targetVersion) {
+    const runningVersion = deps.currentVersion ?? rollback.replacedByVersion;
+    const crossedTrack = updateTrackOfVersion(targetVersion) !== updateTrackOfVersion(runningVersion);
+    await assertTargetDbCompatSafe({
+      targetVersion,
+      currentVersion: runningVersion,
+      repo: options.repo,
+      env: policyEnv,
+      platform,
+      crossedTrack,
+      deps,
+    });
+  }
+
+  const runtimeDir = path.dirname(rollback.runtimeTargetDir);
+  const writeStatus = (state: BrainUpdateState, message: string, error?: string) =>
+    writeBrainUpdateStatus(runtimeDir, {
+      state,
+      updatedAt: nowIso(deps),
+      message,
+      version: targetVersion,
+      currentVersion: deps.currentVersion ?? rollback.replacedByVersion,
+      target: rollback.target,
+      binaryPath: rollback.binaryPath,
+      runtimePath: rollback.runtimeTargetDir,
+      pid: process.pid,
+      error,
+    });
+
+  await writeStatus(
+    "applying",
+    `Rolling back ${BRAND.NAME} brain runtime${targetVersion ? ` to ${targetVersion}` : ""}.`,
+  );
+
+  const intentTarget = {
+    runtimeDir: path.dirname(lastFailurePathForMachine({ ADE_HOME: rollback.adeHome })),
+    socketPath: resolveMachineAdeLayout(policyEnv, platform).socketPath,
+  };
+  const announceUpdateTransition = deps.announceUpdateTransition ?? announceUpdateTransitionToLocalBrain;
+  const serviceEnv = () => ({
+    ...runtimeSidecarEnv(env, rollback.runtimeTargetDir),
+    ADE_HOME: rollback.adeHome,
+  });
+
+  if (platform === "win32" && await pathExists(rollback.binaryPath)) {
+    await announceUpdateTransition(intentTarget.socketPath, {
+      kind: "installing",
+      targetVersion: targetVersion ?? null,
+      budgetMs: UPDATE_ANNOUNCE_BUDGET_MS,
+    }).catch(() => undefined);
+    noteBrainStopIntent("accepted_update", intentTarget);
+    const stopResult = requestBrainServiceStop(
+      { command: rollback.binaryPath, commandArgs: ["serve"], env: serviceEnv() },
+      deps.runCommand ?? runCommand,
+    );
+    if (stopResult.status !== 0) {
+      clearBrainStopIntent(intentTarget);
+      await announceUpdateTransition(intentTarget.socketPath, {
+        kind: "cleared",
+        budgetMs: UPDATE_ANNOUNCE_BUDGET_MS,
+      }).catch(() => undefined);
+      const errorMessage = stopResult.stderr || stopResult.stdout || `${BRAND.NAME} brain service could not be stopped for rollback.`;
+      await writeStatus("failed", errorMessage, errorMessage);
+      return { ok: false, action: "go-back", applied: false, restarted: false, version: targetVersion, message: errorMessage };
+    }
+  }
+
+  const tempBinaryBackup = path.join(
+    path.dirname(rollback.binaryPath),
+    `.${path.basename(rollback.binaryPath)}.goback-${process.pid}`,
+  );
+  const tempRuntimeBackup = path.join(
+    path.dirname(rollback.runtimeTargetDir),
+    `.${path.basename(rollback.runtimeTargetDir)}.goback-${process.pid}`,
+  );
+  let movedCurrentBinary = false;
+  let movedCurrentRuntime = false;
+
+  const undoGoBack = async () => {
+    if (movedCurrentBinary && await pathExists(tempBinaryBackup)) {
+      await movePathReplacing(tempBinaryBackup, rollback.binaryPath).catch(() => undefined);
+    }
+    if (movedCurrentRuntime && await pathExists(tempRuntimeBackup)) {
+      await movePathReplacing(tempRuntimeBackup, rollback.runtimeTargetDir).catch(() => undefined);
+    }
+  };
+
+  try {
+    if (hasRuntimeBackup && rollback.backupRuntimeDir) {
+      if (await pathExists(rollback.runtimeTargetDir)) {
+        await movePathReplacing(rollback.runtimeTargetDir, tempRuntimeBackup);
+        movedCurrentRuntime = true;
+      }
+      await movePathReplacing(rollback.backupRuntimeDir, rollback.runtimeTargetDir);
+    }
+    if (hasBinaryBackup && rollback.backupBinaryPath) {
+      if (await pathExists(rollback.binaryPath)) {
+        await movePathReplacing(rollback.binaryPath, tempBinaryBackup);
+        movedCurrentBinary = true;
+      }
+      await movePathReplacing(rollback.backupBinaryPath, rollback.binaryPath);
+      await fsp.chmod(rollback.binaryPath, 0o755).catch(() => undefined);
+    }
+  } catch (error) {
+    await undoGoBack();
+    const message = `Rolling back ${BRAND.NAME} runtime failed: ${error instanceof Error ? error.message : String(error)}`;
+    await writeStatus("failed", message, message);
+    return { ok: false, action: "go-back", applied: false, restarted: false, version: targetVersion, message };
+  }
+
+  if (options.restartService) {
+    await writeStatus("restarting", `Restarting ${BRAND.NAME} brain service on previous runtime.`);
+    await announceUpdateTransition(intentTarget.socketPath, {
+      kind: "installing",
+      targetVersion: targetVersion ?? null,
+      budgetMs: UPDATE_ANNOUNCE_BUDGET_MS,
+    }).catch(() => undefined);
+    noteBrainStopIntent("accepted_update", intentTarget);
+    const restartStartedAt = (deps.now?.() ?? new Date()).getTime();
+    const restart = requestBrainServiceRestart(
+      { command: rollback.binaryPath, commandArgs: ["serve"], env: serviceEnv() },
+      deps.runCommand ?? runCommand,
+    );
+    if (restart.status !== 0) {
+      clearBrainStopIntent(intentTarget);
+      await announceUpdateTransition(intentTarget.socketPath, {
+        kind: "cleared",
+        budgetMs: UPDATE_ANNOUNCE_BUDGET_MS,
+      }).catch(() => undefined);
+      await undoGoBack();
+      const message = serviceCommandFailure(restart, `${BRAND.NAME} brain service restart failed during --go-back.`);
+      await writeStatus("failed", message, message);
+      return { ok: false, action: "go-back", applied: false, restarted: false, version: targetVersion, message };
+    }
+    if (targetVersion) {
+      const verifyHealth = deps.verifyHealth ?? verifyPostRestartBrainHealth;
+      const health = await verifyHealth({
+        expectedVersion: targetVersion,
+        adeHome: rollback.adeHome,
+        env,
+        platform,
+        restartStartedAt,
+      });
+      if (!health.ok) {
+        const message = `${BRAND.NAME} rolled back to ${targetVersion}, but health verification failed (${health.detail}).`;
+        await writeStatus("failed", message, message);
+        return { ok: false, action: "go-back", applied: true, restarted: false, version: targetVersion, message };
+      }
+    }
+  }
+
+  await fsp.rm(tempBinaryBackup, { force: true }).catch(() => undefined);
+  await fsp.rm(tempRuntimeBackup, { recursive: true, force: true }).catch(() => undefined);
+  await fsp.rm(rollbackDirPath(layout.runtimeDir), { recursive: true, force: true }).catch(() => undefined);
+
+  const recordedAt = nowIso(deps);
+  recordSkippedUpdateVersion({
+    version: rollback.replacedByVersion,
+    reason: "went_back",
+    toVersion: targetVersion,
+    env: policyEnv,
+    now: deps.now,
+  });
+  if (targetVersion) {
+    recordRecentlyInstalledUpdate({
+      update: {
+        version: targetVersion,
+        fromVersion: rollback.replacedByVersion,
+        installedAt: recordedAt,
+        source: "brain_update",
+        verified: options.restartService,
+        ...(options.restartService ? { verifiedAt: recordedAt } : {}),
+      },
+      env: policyEnv,
+      platform,
+      now: deps.now,
+      syncDesktopState: false,
+      repo: options.repo,
+    });
+    const targetTrack = updateTrackOfVersion(targetVersion);
+    if (resolveSelectedUpdateTrack(targetVersion, policyEnv) !== targetTrack) {
+      try {
+        writeSavedUpdateTrack(targetTrack, policyEnv, deps.now);
+      } catch {
+        // Best effort.
+      }
+    }
+  }
+
+  const message = `Rolled back ${BRAND.NAME} brain from ${rollback.replacedByVersion} to ${targetVersion ?? "previous runtime"}.`;
+  await writeStatus("succeeded", message);
+  return {
+    ok: true,
+    action: "go-back",
+    applied: true,
+    restarted: options.restartService,
+    version: targetVersion,
+    wentBackFrom: rollback.replacedByVersion,
+    binaryPath: rollback.binaryPath,
+    runtimePath: rollback.runtimeTargetDir,
+    message,
+  };
+}
+
 export async function runBrainUpdateCommand(
   rest: string[],
   deps: BrainUpdateDeps = {},
 ): Promise<Record<string, unknown>> {
   const env = deps.env ?? process.env;
+  const platform = deps.platform ?? process.platform;
   const options = parseBrainUpdateArgs(rest, env);
   if (options.action === "status") {
     // The open app's updater too (downloading, ready, an install that did not
     // land): on a machine with the app, that is where an update lives.
-    const platform = deps.platform ?? process.platform;
     const app = await (deps.readDesktopAppUpdateStatus
       ?? (() => readDesktopAppUpdateStatus({
         // The dev launcher points its app at its own bridge (as the install path honors).
@@ -1111,6 +1983,7 @@ export async function runBrainUpdateCommand(
       version: deps.currentVersion ?? null,
       track: resolveSelectedUpdateTrack(deps.currentVersion ?? null, env),
       status: readBrainUpdateStatus(env),
+      policy: readUpdatePolicy(env),
       desktopAppState: app.state,
       ...(app.state === "ok" ? { desktopApp: app.snapshot } : {}),
     };
@@ -1121,12 +1994,33 @@ export async function runBrainUpdateCommand(
     }
     return applyStagedBrainUpdate(options.manifestPath, deps);
   }
+  if (options.action === "go-back") {
+    return await runBrainUpdateGoBack(options, deps, env);
+  }
 
   const resolvedVersion = await resolveRequestedBrainVersion(options, deps, env);
   options.version = resolvedVersion.version;
 
-  const layout = resolveMachineAdeLayout(env, deps.platform ?? process.platform);
-  const target = detectRuntimeTarget(deps.platform ?? process.platform, deps.arch ?? os.arch());
+  if (!options.force) {
+    const denied = findDeniedUpdateVersion(options.version, env, platform);
+    if (denied) {
+      throw new Error(formatSkippedVersionRefusal(options.version, denied));
+    }
+  }
+
+  await assertTargetDbCompatSafe({
+    targetVersion: options.version,
+    currentVersion: deps.currentVersion ?? null,
+    repo: options.repo,
+    env,
+    platform,
+    crossedTrack: resolvedVersion.crossedTrack,
+    preloadedManifest: resolvedVersion.manifest,
+    deps,
+  });
+
+  const layout = resolveMachineAdeLayout(env, platform);
+  const target = detectRuntimeTarget(platform, deps.arch ?? os.arch());
   if (target === "win32-x64" && !options.restartService) {
     throw new BrainUpdateUsageError(
       `${BRAND.NAME} brain update --no-restart is not supported on Windows because replacing the running executable requires re-registering its per-user startup service.`,
@@ -1212,8 +2106,28 @@ export async function runBrainUpdateCommand(
       timeout: 30_000,
     });
     const stagedVersion = stripCliNamePrefix(String(versionResult.stdout ?? "").trim()) || options.version;
+    // Re-check policy deny-list & dbCompat once the concrete staged version is
+    // known (covers the `"latest"` fallback when the manifest could not be read).
+    if (!options.force) {
+      const denied = findDeniedUpdateVersion(stagedVersion, env, platform);
+      if (denied) {
+        throw new Error(formatSkippedVersionRefusal(stagedVersion, denied));
+      }
+    }
+    if (options.version === "latest") {
+      await assertTargetDbCompatSafe({
+        targetVersion: stagedVersion,
+        currentVersion,
+        repo: options.repo,
+        env,
+        platform,
+        crossedTrack: resolvedVersion.crossedTrack,
+        deps,
+      });
+    }
     const manifest: BrainUpdateManifest = {
       version: stagedVersion,
+      previousVersion: currentVersion,
       repo: options.repo,
       target,
       adeHome: layout.adeDir,
@@ -1223,6 +2137,7 @@ export async function runBrainUpdateCommand(
       stagedBinaryPath,
       nativeArchivePath,
       restartService: options.restartService,
+      force: options.force,
       createdAt: nowIso(deps),
     };
     const manifestPath = path.join(tmpDir, "manifest.json");

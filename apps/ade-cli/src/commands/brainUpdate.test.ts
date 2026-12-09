@@ -9,8 +9,21 @@ import {
   detectRuntimeTarget,
   readBrainUpdateStatus,
   runBrainUpdateCommand,
+  verifyPostRestartBrainHealth,
 } from "./brainUpdate";
 import { releaseTagForVersion } from "../lib/releaseAssets";
+import {
+  readUpdatePolicy,
+  recordSkippedUpdateVersion,
+} from "../services/runtime/updatePolicyStore";
+import { writeSavedUpdateTrack } from "../services/runtime/updateTrackStore";
+import { recordLastFailure } from "../../../desktop/src/main/services/runtime/lastFailureStore";
+
+const healthyBrain = async ({ expectedVersion }: { expectedVersion: string }) => ({
+  ok: true as const,
+  version: expectedVersion,
+  detail: "healthy",
+});
 
 const tempRoots: string[] = [];
 
@@ -335,6 +348,7 @@ describe("brain update command", () => {
         platform: "win32",
         arch: "x64",
         tmpDir: async () => tmp,
+        verifyHealth: healthyBrain,
         downloadFile: async (url, outPath) => {
           if (url.endsWith("/SHA256SUMS")) {
             fs.writeFileSync(
@@ -417,6 +431,7 @@ describe("brain update command", () => {
         arch: "x64",
         execPath: path.join(tmp, "ade.exe"),
         tmpDir: async () => tmp,
+        verifyHealth: healthyBrain,
         downloadFile: downloadRuntimeFixture("win32-x64"),
         execFile: async () => ({ stdout: "ade 1.2.13\n", stderr: "" }),
         runCommand: extractRuntimeFixture,
@@ -466,6 +481,7 @@ describe("brain update command", () => {
         arch: "x64",
         execPath: path.join(tmp, "ade.exe"),
         tmpDir: async () => tmp,
+        verifyHealth: healthyBrain,
         downloadFile: downloadRuntimeFixture("win32-x64"),
         execFile: async () => ({ stdout: "ade 1.2.13\n", stderr: "" }),
         runCommand: extractRuntimeFixture,
@@ -844,6 +860,7 @@ describe("brain update on a Mac with the ADE app installed", () => {
       arch: "arm64",
       tmpDir: async () => tmp,
       applicationsDirs: [appsDir],
+      verifyHealth: healthyBrain,
       downloadFile: async (url, outPath) => {
         if (url.endsWith("/SHA256SUMS")) {
           fs.writeFileSync(outPath, checksumFileFor("darwin-arm64", "https://github.com/arul28/DAEX/releases/download/v1.2.13/ade-darwin-arm64"));
@@ -905,6 +922,422 @@ describe("brain update on a Mac with the ADE app installed", () => {
     expect(fs.readFileSync(standalone, "utf8") !== "old-standalone").toBe(scenario.standalonePromoted);
     // No staging leftovers beside the app, whatever happened.
     expect(fs.readdirSync(appsDir)).toEqual(["ADE.app"]);
+  });
+
+  it("restores the old macOS app and skips the version when post-restart health fails, and records LKG + recentlyInstalledUpdate when healthy", async () => {
+    const runMacCase = async (healthy: boolean) => {
+      const root = tempRoot();
+      const tmp = path.join(root, "tmp");
+      const appsDir = path.join(root, "Applications");
+      const userData = path.join(root, "desktop-user-data");
+      const appPath = path.join(appsDir, "ADE.app");
+      const appExe = path.join(appPath, "Contents", "MacOS", "ADE");
+      const appCli = path.join(appPath, "Contents", "Resources", "ade-cli", "cli.cjs");
+      fs.mkdirSync(tmp, { recursive: true });
+      fs.mkdirSync(userData, { recursive: true });
+      const makeBundle = (bundlePath: string, marker: "old" | "new") => {
+        fs.mkdirSync(path.join(bundlePath, "Contents", "MacOS"), { recursive: true });
+        fs.mkdirSync(path.join(bundlePath, "Contents", "Resources", "ade-cli"), { recursive: true });
+        const version = marker === "new" ? "1.2.13" : "1.2.12";
+        fs.writeFileSync(path.join(bundlePath, "Contents", "Info.plist"), [
+          "<plist><dict>",
+          "<key>CFBundleExecutable</key><string>ADE</string>",
+          "<key>CFBundleIdentifier</key><string>com.ade.desktop</string>",
+          `<key>CFBundleShortVersionString</key><string>${version}</string>`,
+          "</dict></plist>",
+        ].join(""));
+        fs.writeFileSync(path.join(bundlePath, "marker"), marker);
+      };
+      makeBundle(appPath, "old");
+
+      const zipBytes = "app-archive-bytes";
+      const zipSha512 = createHash("sha512").update(zipBytes).digest("base64");
+      const markerOf = (bundlePath: string) => fs.readFileSync(path.join(bundlePath, "marker"), "utf8");
+      let backupPresentDuringHealthCheck = false;
+
+      const result = await runBrainUpdateCommand(["update", "--version", "v1.2.13", "--foreground"], {
+        env: { ADE_HOME: root, ADE_DESKTOP_USER_DATA_PATH: userData },
+        platform: "darwin",
+        arch: "arm64",
+        tmpDir: async () => tmp,
+        applicationsDirs: [appsDir],
+        verifyHealth: async () => {
+          // The previous bundle backup MUST still exist until health passes.
+          backupPresentDuringHealthCheck = fs.readdirSync(appsDir).some((name) => name.startsWith(".ADE.app.previous-"));
+          return healthy
+            ? { ok: true, version: "1.2.13", detail: "healthy" }
+            : { ok: false, reason: "timeout", detail: "new brain did not answer" };
+        },
+        downloadFile: async (url, outPath) => {
+          if (url.endsWith("/SHA256SUMS")) {
+            fs.writeFileSync(outPath, checksumFileFor("darwin-arm64", "https://github.com/arul28/DAEX/releases/download/v1.2.13/ade-darwin-arm64"));
+          } else if (url.endsWith("/latest-mac.yml")) {
+            fs.writeFileSync(outPath, [
+              "version: 1.2.13",
+              "files:",
+              "  - url: ADE-1.2.13-arm64.zip",
+              `    sha512: ${zipSha512}`,
+              "path: ADE-1.2.13-arm64.zip",
+              `sha512: ${zipSha512}`,
+              "",
+            ].join("\n"));
+          } else if (url.endsWith(".zip")) {
+            fs.writeFileSync(outPath, zipBytes);
+          } else {
+            fs.writeFileSync(outPath, url.endsWith(".tar.gz") ? "archive" : url);
+          }
+        },
+        execFile: async () => ({ stdout: "ade 1.2.13\n", stderr: "" }),
+        runCommand: (command, args) => {
+          const ok = (stdout = "", stderr = "") => ({ status: 0, stdout, stderr });
+          if (isTarCommand(command)) return extractRuntimeFixture(command, args);
+          if (command === "/bin/ps") return ok(`${appExe} ${appCli} serve\n`);
+          if (command === "/usr/bin/ditto") {
+            makeBundle(path.join(args[args.length - 1] ?? "", "ADE.app"), "new");
+            return ok();
+          }
+          if (command === "/usr/bin/codesign") {
+            if (args[0] === "--verify") return ok();
+            return ok("", "Identifier=com.ade.desktop\nTeamIdentifier=TEAM1\n");
+          }
+          return ok(JSON.stringify({ ok: true }));
+        },
+      });
+      return { root, appsDir, userData, appPath, markerOf, backupPresentDuringHealthCheck, result };
+    };
+
+    const failed = await runMacCase(false);
+    expect(failed.backupPresentDuringHealthCheck).toBe(true);
+    expect(failed.result).toMatchObject({ ok: false });
+    expect(failed.markerOf(failed.appPath)).toBe("old");
+    expect(fs.readdirSync(failed.appsDir)).toEqual(["ADE.app"]);
+    expect(readUpdatePolicy({ ADE_HOME: failed.root }).skippedVersions).toMatchObject([
+      { version: "1.2.13", reason: "health_check_failed", toVersion: "1.2.12" },
+    ]);
+
+    const passed = await runMacCase(true);
+    expect(passed.backupPresentDuringHealthCheck).toBe(true);
+    expect(passed.result).toMatchObject({ ok: true });
+    expect(passed.markerOf(passed.appPath)).toBe("new");
+    expect(fs.readdirSync(passed.appsDir)).toEqual(["ADE.app"]);
+    expect(readUpdatePolicy({ ADE_HOME: passed.root })).toMatchObject({
+      lastKnownGoodVersion: "1.2.13",
+      recentlyInstalledUpdate: {
+        version: "1.2.13",
+        fromVersion: "1.2.12",
+        source: "mac_closed_app",
+        verified: true,
+      },
+    });
+    const desktopState = JSON.parse(fs.readFileSync(path.join(passed.userData, "ade-state.json"), "utf8")) as {
+      recentlyInstalledUpdate?: Record<string, unknown>;
+    };
+    expect(desktopState.recentlyInstalledUpdate).toMatchObject({
+      version: "1.2.13",
+      fromVersion: "1.2.12",
+    });
+  });
+});
+
+describe("brain update safety contracts", () => {
+  it("refuses versions on the machine skip list until --force is passed", async () => {
+    const root = tempRoot();
+    const env: NodeJS.ProcessEnv = { ADE_HOME: root };
+    recordSkippedUpdateVersion({ version: "1.2.13", reason: "went_back", toVersion: "1.2.12", env });
+    const downloadFile = vi.fn(async () => undefined);
+
+    await expect(
+      runBrainUpdateCommand(["update", "--version", "v1.2.13"], {
+        env,
+        platform: "linux",
+        arch: "x64",
+        currentVersion: "1.2.12",
+        downloadFile,
+      }),
+    ).rejects.toThrow(/rolled back from it.*--force/i);
+    expect(downloadFile).not.toHaveBeenCalled();
+
+    const forced = await runBrainUpdateCommand(["update", "check", "--version", "v1.2.13", "--force"], {
+      env,
+      platform: "linux",
+      arch: "x64",
+      currentVersion: "1.2.12",
+    });
+    expect(forced).toMatchObject({ ok: true, requestedVersion: "v1.2.13" });
+  });
+
+  it("refuses unsafe headless downgrades against local dbCompat (including bots/state) and never treats 404 on -beta. as level 1", async () => {
+    const root = tempRoot();
+    const env: NodeJS.ProcessEnv = { ADE_HOME: root };
+    // Seed a level-2 database under ~/.ade/bots/state/.daex/ade.db.
+    const botsDb = path.join(root, "bots", "state", ".daex", "ade.db");
+    fs.mkdirSync(path.dirname(botsDb), { recursive: true });
+    fs.writeFileSync(botsDb, "");
+    fs.writeFileSync(`${botsDb}.compat.json`, JSON.stringify({ level: 2, lastOpenedVersion: "1.2.140" }));
+    const downloadFile = vi.fn(async () => undefined);
+
+    await expect(
+      runBrainUpdateCommand(["update", "--version", "v1.2.139"], {
+        env,
+        platform: "linux",
+        arch: "x64",
+        currentVersion: "1.2.140",
+        fetchReleaseManifest: async () => ({ version: "1.2.139", dbCompat: 1 }),
+        downloadFile,
+      }),
+    ).rejects.toThrow(/Refusing to downgrade.*dbCompat 1.*requires dbCompat 2/i);
+    expect(downloadFile).not.toHaveBeenCalled();
+
+    // Even on a clean machine with no level-2 DBs, a 404 on a -beta. manifest must be refused.
+    const cleanRoot = tempRoot();
+    await expect(
+      runBrainUpdateCommand(["update", "--version", "v1.2.139-beta.1"], {
+        env: { ADE_HOME: cleanRoot },
+        platform: "linux",
+        arch: "x64",
+        currentVersion: "1.2.140",
+        fetchReleaseManifest: async () => null,
+        downloadFile,
+      }),
+    ).rejects.toThrow(/404.*never treats a missing Beta manifest as dbCompat level 1/i);
+    expect(downloadFile).not.toHaveBeenCalled();
+
+    // A pre-manifest stable (404) is allowed when all local databases are level 1.
+    const allowed = await runBrainUpdateCommand(["update", "check", "--version", "v1.2.120"], {
+      env: { ADE_HOME: cleanRoot },
+      platform: "linux",
+      arch: "x64",
+      currentVersion: "1.2.140",
+      fetchReleaseManifest: async () => null,
+    });
+    expect(allowed).toMatchObject({ ok: true, requestedVersion: "v1.2.120" });
+
+    // Unreadable compat record refuses downgrade.
+    fs.writeFileSync(path.join(cleanRoot, "ade.db"), "");
+    fs.writeFileSync(path.join(cleanRoot, "ade.db.compat.json"), "{corrupt");
+    await expect(
+      runBrainUpdateCommand(["update", "check", "--version", "v1.2.120"], {
+        env: { ADE_HOME: cleanRoot },
+        platform: "linux",
+        arch: "x64",
+        currentVersion: "1.2.140",
+        fetchReleaseManifest: async () => ({ version: "1.2.120", dbCompat: 1 }),
+      }),
+    ).rejects.toThrow(/could not read the database compatibility record/i);
+  });
+
+  it("retains backups until health passes, auto-rolls back on failed health, and supports --go-back after a healthy update", async () => {
+    const root = tempRoot();
+    const env: NodeJS.ProcessEnv = { ADE_HOME: root };
+    const installedBinary = path.join(root, "bin", "ade");
+    const installedNativeMarker = path.join(root, "runtime", "linux-x64", "node_modules", ".keep");
+    fs.mkdirSync(path.dirname(installedBinary), { recursive: true });
+    fs.mkdirSync(path.dirname(installedNativeMarker), { recursive: true });
+    fs.writeFileSync(installedBinary, "v1.2.12-binary");
+    fs.writeFileSync(installedNativeMarker, "v1.2.12-native");
+
+    const tmpBad = path.join(root, "tmp-bad");
+    fs.mkdirSync(tmpBad, { recursive: true });
+    let backupPresentDuringProbe = false;
+    const serviceRestarts: string[] = [];
+
+    // 1) Failed post-restart health check automatically rolls back and skips v1.2.13.
+    const failed = await runBrainUpdateCommand(["update", "--version", "v1.2.13", "--foreground"], {
+      env,
+      platform: "linux",
+      arch: "x64",
+      currentVersion: "1.2.12",
+      tmpDir: async () => tmpBad,
+      downloadFile: downloadRuntimeFixture("linux-x64", "v1.2.13"),
+      execFile: async () => ({ stdout: "ade 1.2.13\n", stderr: "" }),
+      runCommand: (command, args) => {
+        if (isTarCommand(command)) {
+          const targetDir = args[args.indexOf("-C") + 1];
+          fs.mkdirSync(path.join(targetDir, "node_modules"), { recursive: true });
+          fs.writeFileSync(path.join(targetDir, "node_modules", ".keep"), "v1.2.13-native");
+          return { status: 0, stdout: "", stderr: "" };
+        }
+        if (args.includes("--install-service")) {
+          serviceRestarts.push(fs.readFileSync(installedBinary, "utf8"));
+        }
+        return { status: 0, stdout: "", stderr: "" };
+      },
+      verifyHealth: async () => {
+        backupPresentDuringProbe = fs.readdirSync(path.dirname(installedBinary)).some((n) => n.startsWith(".ade.previous-"));
+        return { ok: false, reason: "timeout", detail: "brain crashed on startup" };
+      },
+    });
+
+    expect(backupPresentDuringProbe).toBe(true);
+    expect(failed).toMatchObject({ ok: false, applied: false, rolledBack: true, healthCheckFailed: true });
+    expect(fs.readFileSync(installedBinary, "utf8")).toBe("v1.2.12-binary");
+    expect(fs.readFileSync(installedNativeMarker, "utf8")).toBe("v1.2.12-native");
+    // Service restarted once on the new binary, then once again on the restored v1.2.12 binary.
+    expect(serviceRestarts).toHaveLength(2);
+    expect(serviceRestarts[1]).toBe("v1.2.12-binary");
+    expect(readUpdatePolicy(env)).toMatchObject({
+      lastKnownGoodVersion: null,
+      skippedVersions: [{ version: "1.2.13", reason: "health_check_failed", toVersion: "1.2.12" }],
+    });
+
+    // 2) Healthy update to v1.2.14 records LKG and retains rollback payload for --go-back.
+    const tmpGood = path.join(root, "tmp-good");
+    fs.mkdirSync(tmpGood, { recursive: true });
+    const succeeded = await runBrainUpdateCommand(["update", "--version", "v1.2.14", "--foreground"], {
+      env,
+      platform: "linux",
+      arch: "x64",
+      currentVersion: "1.2.12",
+      tmpDir: async () => tmpGood,
+      downloadFile: downloadRuntimeFixture("linux-x64", "v1.2.14"),
+      execFile: async () => ({ stdout: "ade 1.2.14\n", stderr: "" }),
+      runCommand: (command, args) => {
+        if (isTarCommand(command)) {
+          const targetDir = args[args.indexOf("-C") + 1];
+          fs.mkdirSync(path.join(targetDir, "node_modules"), { recursive: true });
+          fs.writeFileSync(path.join(targetDir, "node_modules", ".keep"), "v1.2.14-native");
+        }
+        return { status: 0, stdout: "", stderr: "" };
+      },
+      verifyHealth: healthyBrain,
+    });
+
+    expect(succeeded).toMatchObject({ ok: true, applied: true, restarted: true, version: "1.2.14" });
+    expect(fs.readFileSync(installedNativeMarker, "utf8")).toBe("v1.2.14-native");
+    expect(readUpdatePolicy(env)).toMatchObject({
+      lastKnownGoodVersion: "1.2.14",
+      recentlyInstalledUpdate: { version: "1.2.14", fromVersion: "1.2.12", source: "brain_update", verified: true },
+    });
+
+    // 3) `daex brain update --go-back` restores v1.2.12, records v1.2.14 in skippedVersions, and verifies health.
+    const wentBack = await runBrainUpdateCommand(["update", "--go-back"], {
+      env,
+      platform: "linux",
+      arch: "x64",
+      currentVersion: "1.2.14",
+      fetchReleaseManifest: async () => ({ version: "1.2.12", dbCompat: 1 }),
+      runCommand: () => ({ status: 0, stdout: "", stderr: "" }),
+      verifyHealth: healthyBrain,
+    });
+    expect(wentBack).toMatchObject({ ok: true, action: "go-back", version: "1.2.12", wentBackFrom: "1.2.14" });
+    expect(fs.readFileSync(installedBinary, "utf8")).toBe("v1.2.12-binary");
+    expect(fs.readFileSync(installedNativeMarker, "utf8")).toBe("v1.2.12-native");
+    expect(readUpdatePolicy(env).skippedVersions).toEqual(
+      expect.arrayContaining([expect.objectContaining({ version: "1.2.14", reason: "went_back", toVersion: "1.2.12" })]),
+    );
+    expect(readUpdatePolicy(env).lastKnownGoodVersion).toBe("1.2.12");
+  });
+
+  it("verifies post-restart brain health against version, RPC liveness, and startup failure records", async () => {
+    const root = tempRoot();
+    const env: NodeJS.ProcessEnv = { ADE_HOME: root };
+    const startedAt = Date.parse("2026-12-09T12:00:00.000Z");
+
+    // 1) Matching version + ping + projects.list passes.
+    const ok = await verifyPostRestartBrainHealth({
+      expectedVersion: "v1.2.14",
+      adeHome: root,
+      env,
+      restartStartedAt: startedAt,
+      timeoutMs: 200,
+      pollIntervalMs: 10,
+      sleep: async () => undefined,
+      connect: async () => ({
+        request: async <T>(method: string) => {
+          if (method === "ade/initialize") {
+            return { runtimeInfo: { version: "1.2.14" }, capabilities: { projects: true } } as T;
+          }
+          if (method === "ping") return { ok: true } as T;
+          if (method === "projects.list") return { projects: [] } as T;
+          throw new Error(`unexpected ${method}`);
+        },
+        close: () => undefined,
+      }),
+    });
+    expect(ok).toMatchObject({ ok: true, version: "1.2.14" });
+
+    // 2) Wrong version (stale old brain) fails after deadline.
+    let tick = startedAt;
+    const wrongVersion = await verifyPostRestartBrainHealth({
+      expectedVersion: "1.2.14",
+      adeHome: root,
+      env,
+      restartStartedAt: startedAt,
+      timeoutMs: 100,
+      pollIntervalMs: 50,
+      now: () => tick,
+      sleep: async (ms) => { tick += ms; },
+      connect: async () => ({
+        request: async <T>() => ({ runtimeInfo: { version: "1.2.12" }, capabilities: {} }) as T,
+        close: () => undefined,
+      }),
+    });
+    expect(wrongVersion).toMatchObject({ ok: false, reason: "version_mismatch" });
+
+    // 3) Post-restart brain_startup failure fails immediately without waiting for timeout.
+    recordLastFailure(
+      { kind: "machine", env },
+      {
+        code: "db_integrity",
+        message: "database disk image is malformed",
+        component: "brain_startup",
+        at: new Date(startedAt + 1_000).toISOString(),
+      },
+    );
+    const startupFailed = await verifyPostRestartBrainHealth({
+      expectedVersion: "1.2.14",
+      adeHome: root,
+      env,
+      restartStartedAt: startedAt,
+      timeoutMs: 5_000,
+      sleep: async () => { throw new Error("should fail immediately on startup failure"); },
+      connect: async () => { throw new Error("should not connect after startup failure"); },
+    });
+    expect(startupFailed).toMatchObject({ ok: false, reason: "startup_failure" });
+  });
+
+  it("reconciles cross-track Go Back cleanly instead of wedging in 'switch didn't finish'", async () => {
+    const root = tempRoot();
+    const env: NodeJS.ProcessEnv = { ADE_HOME: root };
+
+    // Case 1: Rolled back from Beta 1.2.141-beta.1 to Stable 1.2.140 while update-track.json still says Beta.
+    writeSavedUpdateTrack("beta", env);
+    recordSkippedUpdateVersion({ version: "1.2.141-beta.1", reason: "went_back", toVersion: "1.2.140", env });
+
+    const reconciled = await runBrainUpdateCommand(["update", "check"], {
+      env,
+      platform: "linux",
+      arch: "x64",
+      currentVersion: "1.2.140",
+      fetchStableManifest: async () => ({ version: "1.2.142", dbCompat: 1 }),
+    });
+    expect(reconciled).toMatchObject({ ok: true, track: "stable", requestedVersion: "v1.2.142" });
+
+    // Case 2: Intentional track change in update-track.json (Beta 1.2.141-beta.2 -> Stable) checks dbCompat instead of wedging.
+    const switchRoot = tempRoot();
+    const switchEnv: NodeJS.ProcessEnv = { ADE_HOME: switchRoot };
+    writeSavedUpdateTrack("stable", switchEnv);
+    const switched = await runBrainUpdateCommand(["update", "check"], {
+      env: switchEnv,
+      platform: "linux",
+      arch: "x64",
+      currentVersion: "1.2.141-beta.2",
+      fetchStableManifest: async () => ({ version: "1.2.140", dbCompat: 1 }),
+    });
+    expect(switched).toMatchObject({ ok: true, track: "stable", requestedVersion: "v1.2.140" });
+
+    // Same cross-track switch refuses when a local database requires higher dbCompat.
+    fs.writeFileSync(path.join(switchRoot, "ade.db"), "");
+    fs.writeFileSync(path.join(switchRoot, "ade.db.compat.json"), JSON.stringify({ level: 2, lastOpenedVersion: "1.2.141-beta.2" }));
+    await expect(
+      runBrainUpdateCommand(["update", "check"], {
+        env: switchEnv,
+        platform: "linux",
+        arch: "x64",
+        currentVersion: "1.2.141-beta.2",
+        fetchStableManifest: async () => ({ version: "1.2.140", dbCompat: 1 }),
+      }),
+    ).rejects.toThrow(/Refusing to downgrade.*dbCompat 1.*requires dbCompat 2/i);
   });
 });
 
