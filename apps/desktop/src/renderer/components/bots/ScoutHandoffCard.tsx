@@ -142,12 +142,17 @@ const ANSWER_PREVIEW_LINES = 6;
 function handoffNote(handoff: ScoutHandoff, name: string, gone: boolean): string | null {
   if (gone) return `This ${BRAND.BOT_NOUN} is no longer on your account.`;
   switch (handoff.state) {
-    case "needs_you":
-      return `${name} is waiting on you; it answers once you reply in its thread.`;
+    case "needs_you": {
+      const waiting = `${name} is waiting on you; it answers once you reply in its thread.`;
+      return handoff.reason ? `${waiting} ${handoff.reason}` : waiting;
+    }
     case "waking":
       return `Its ${BRAND.NAME} Cloud computer is waking; the answer comes back here.`;
-    case "working":
-      return handoff.activity ? `Now: ${handoff.activity}` : handoff.reason ?? "The answer comes back into this chat.";
+    case "working": {
+      // A wait that stopped keeps saying so beside what the scout is doing.
+      const parts = [handoff.activity ? `Now: ${handoff.activity}` : null, handoff.reason].filter(Boolean);
+      return parts.length ? parts.join(" ") : "The answer comes back into this chat.";
+    }
     case "sending":
       return handoff.reason ?? "The answer comes back into this chat.";
     case "no_reply":

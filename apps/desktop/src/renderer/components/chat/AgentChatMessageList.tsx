@@ -8325,6 +8325,8 @@ function AgentChatMessageListMain({
       wakeChains,
       openTurnFolds,
       previousWakeChainRowsRef.current,
+      // An ask's handoff card stays out of a closed chain too: it is where its answer lands.
+      (row) => row.event.type === "work_log_group" && hasScoutAskEntries(row.event.entries),
     );
     const chainRows = new Map<string, TranscriptGroupedEnvelope>();
     if (wakeChains.length) {

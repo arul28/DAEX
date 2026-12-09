@@ -573,8 +573,14 @@ struct WorkScoutAskCard: View {
     switch handoff.state {
     case .sending: return handoff.reason ?? "The answer comes back into this chat."
     case .waking: return "Its \(Brand.cloudName) computer is waking; the answer comes back here."
-    case .working: return handoff.activity.map { "Now: \($0)" } ?? handoff.reason ?? "The answer comes back into this chat."
-    case .needsYou: return "\(name) is waiting on you; it answers once you reply in its thread."
+    case .working:
+      // A wait that stopped keeps saying so beside what the scout is doing.
+      let now = handoff.activity.map { "Now: \($0)" }
+      let parts = [now, handoff.reason].compactMap { $0 }
+      return parts.isEmpty ? "The answer comes back into this chat." : parts.joined(separator: " ")
+    case .needsYou:
+      let waiting = "\(name) is waiting on you; it answers once you reply in its thread."
+      return handoff.reason.map { "\(waiting) \($0)" } ?? waiting
     case .noReply: return handoff.reason ?? "It finished its turn without a reply."
     case .failed, .notSent: return handoff.reason
     case .replied: return nil

@@ -167,15 +167,17 @@ func toolResultJSONObject(_ text: String?) -> [String: Any]? {
   return object
 }
 
-/// A result of one of DAEX's own MCP tools (`bots_ask`): a `[project: …]`
-/// line above one line of JSON (and maybe a `Next:` line), or the full result
+/// A result of one of DAEX's own MCP tools (`bots_ask`): `[machine: …]` and/or
+/// `[project: …]` lines above one line of JSON (and maybe a `Next:` line), or the full result
 /// with the value in `structuredContent.result`. Anything else reads as
 /// `toolResultJSONObject` does (desktop `daexToolResultRecord`).
 func daexToolResultJSONObject(_ text: String?) -> [String: Any]? {
   guard let text = text?.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
-  if text.hasPrefix("[project:") {
-    let lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
-    return lines.count > 1 ? toolResultJSONObject(String(lines[1])) : nil
+  // A call forwarded to another computer has a `[machine: …]` line above the project line.
+  func isHead(_ line: String) -> Bool { line.hasPrefix("[machine:") || line.hasPrefix("[project:") }
+  if isHead(text) {
+    let lines = text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+    return lines.first { !$0.isEmpty && !isHead($0) }.flatMap { toolResultJSONObject($0) }
   }
   guard text.hasPrefix("{") || text.hasPrefix("["),
         let data = text.data(using: .utf8),

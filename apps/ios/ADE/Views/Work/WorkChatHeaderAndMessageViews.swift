@@ -558,8 +558,22 @@ struct WorkChatMessageBubble: View, Equatable {
       assistantRow
     } else if let provenance = message.provenance, provenance.source != .cto {
       // Another scout, chat, agent or terminal sent it: one row naming them,
-      // opening to the text (never split, `workUserMessageSegments`).
-      WorkProvenanceMessageRow(provenance: provenance, text: message.markdown)
+      // opening to the text (never split, `workUserMessageSegments`). A send
+      // that was not read keeps its receipt and its Run next / Dismiss.
+      VStack(alignment: .trailing, spacing: 6) {
+        WorkProvenanceMessageRow(provenance: provenance, text: message.markdown)
+        if let deliveryBadge, deliveryBadge == .stoppedUnread || deliveryBadge == .sendFailed || deliveryBadge == .steerFailed {
+          WorkDeliveryBadge(state: deliveryBadge)
+        }
+        if message.deliveryState == "unprocessed" {
+          WorkUnprocessedMessageActions(
+            message: message,
+            onRun: onRunUnprocessed,
+            onEdit: onEditUnprocessed,
+            onDismiss: onDismissUnprocessed
+          )
+        }
+      }
     } else {
       userSideRow
     }
@@ -3183,6 +3197,15 @@ struct WorkBotMessageRow: View {
     return bots.bot(author.botId)?.look ?? defaultBotLookFor(author.botId)
   }
 
+  /// The reply's outcome, as the host stamped it (`botReply.outcome`).
+  private var outcomeWords: String {
+    switch author.outcome {
+    case "failed": return "couldn't answer"
+    case "no_reply": return "finished without a reply"
+    default: return "answered"
+    }
+  }
+
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
       HStack(spacing: 8) {
@@ -3192,7 +3215,7 @@ struct WorkBotMessageRow: View {
           .font(.subheadline.weight(.semibold))
           .foregroundStyle(ADEColor.textPrimary)
           .lineLimit(1)
-        Text("answered")
+        Text(outcomeWords)
           .font(.caption)
           .foregroundStyle(ADEColor.textMuted)
         Spacer(minLength: 0)
@@ -3211,7 +3234,7 @@ struct WorkBotMessageRow: View {
     )
     .frame(maxWidth: .infinity, alignment: .leading)
     .accessibilityElement(children: .combine)
-    .accessibilityLabel("\(author.displayName) answered: \(text)")
+    .accessibilityLabel("\(author.displayName) \(outcomeWords): \(text)")
     .adeInspectable("Work.Chat.BotMessageRow", metadata: ["botId": author.botId])
   }
 }

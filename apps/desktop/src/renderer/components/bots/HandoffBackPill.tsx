@@ -1,4 +1,4 @@
-import React, { useEffect } from "react";
+import React, { useEffect, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { ArrowLeft, X } from "@phosphor-icons/react";
 import { navigateToAppTarget } from "../../lib/openExternal";
@@ -27,21 +27,29 @@ function HandoffBackPillShown({ pending }: { pending: HandoffReturn }) {
   const here = `${location.pathname}${location.search}`;
   const tab = routeTab(location.pathname);
   const originTab = routeTab(pending.path.split("?", 1)[0] ?? "");
+  // Bumped once when the landing window closes, so an open that never landed is judged then.
+  const [landingClosed, setLandingClosed] = useState(0);
 
   useEffect(() => {
     if (pending.openedPath === null) {
-      // An open whose route the app picked (a chat link): where it landed,
-      // with that chat on screen, is its tab. One that stayed on the origin's
-      // route has the origin's tab; one that never landed settles nowhere.
-      const landed = here !== pending.path
-        && focusedSessionId === pending.openedSessionId
-        && Date.now() - pending.at < HANDOFF_LANDING_MS;
-      if (landed) settleHandoffReturn(location.pathname);
-      else if (tab !== originTab) forgetHandoffReturn();
+      // An open whose route the app picked (a chat link): the route changes
+      // first and the chat is focused a moment later. Where it landed, with
+      // that chat on screen, is its tab. Until the window closes it may still
+      // be landing; after it, an open that never landed settles nowhere.
+      const left = pending.at + HANDOFF_LANDING_MS - Date.now();
+      if (left > 0) {
+        if (here !== pending.path && focusedSessionId === pending.openedSessionId) {
+          settleHandoffReturn(location.pathname);
+          return;
+        }
+        const timer = window.setTimeout(() => setLandingClosed((count) => count + 1), left);
+        return () => window.clearTimeout(timer);
+      }
+      if (tab !== originTab) forgetHandoffReturn();
       return;
     }
     if (tab !== originTab && tab !== routeTab(pending.openedPath)) forgetHandoffReturn();
-  }, [focusedSessionId, here, location.pathname, originTab, pending, tab]);
+  }, [focusedSessionId, here, landingClosed, location.pathname, originTab, pending, tab]);
 
   const stillThere = pending.sessionId
     ? tab === originTab && focusedSessionId === pending.sessionId

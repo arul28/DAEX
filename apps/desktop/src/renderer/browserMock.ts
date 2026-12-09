@@ -4444,7 +4444,8 @@ const BROWSER_MOCK_HANDOFFS = browserMockParam("mockHandoffs");
 // events, as the host does, so a second read dedupes instead of doubling them.
 const BROWSER_MOCK_HANDOFFS_AT = Date.now() - 14 * 60_000;
 function browserMockHandoffEvents(sessionId: string): any[] {
-  if (!BROWSER_MOCK_HANDOFFS || !sessionId) return [];
+  // `?mockHandoffs` alone reads as "": on.
+  if (BROWSER_MOCK_HANDOFFS === null || !sessionId) return [];
   const start = BROWSER_MOCK_HANDOFFS_AT;
   const at = (offsetMs: number) => new Date(start + offsetMs).toISOString();
   const { cto, release, inbox, research } = BROWSER_MOCK_BOT_IDS;

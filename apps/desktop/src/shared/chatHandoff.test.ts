@@ -36,7 +36,10 @@ describe("scout ask replies", () => {
     // `shapedToolResult` (ade-cli remoteMcpTools): a project line, the value as one JSON line, a Next line.
     const value = { botId: BOT, name: "Release Scout", state: "answered", answer: "812" };
     const text = `[project: demo]\n${JSON.stringify(value)}\nNext: bots_show`;
-    for (const result of [text, [{ type: "text", text }], { content: [{ type: "text", text }] }, { content: [], structuredContent: { result: value } }]) {
+    // A call forwarded to another computer gains a `[machine: …]` line above it (remoteMcpForward `withMachineLabel`).
+    const forwarded = `[machine: Mac mini]
+${text}`;
+    for (const result of [text, forwarded, [{ type: "text", text }], { content: [{ type: "text", text: forwarded }] }, { content: [], structuredContent: { result: value } }]) {
       const answered = readScoutAskCall("bots_ask", { bot: "Release Scout", text: "Build?" }, result, false);
       expect(answered?.botId).toBe(BOT);
       expect(scoutAskHandoff(answered!, false, null, null)).toMatchObject({ state: "replied", answer: "812" });
