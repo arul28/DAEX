@@ -396,25 +396,35 @@ struct WorkLaneToolsIsolatedPoller: View {
 
   private var syncService: SyncService { syncPublishes.service }
 
+  private var toolsPresenterModifier: WorkLaneToolsPresenter {
+    #if DEBUG
+    WorkLaneToolsPresenter(
+      model: model,
+      laneId: laneId,
+      chatSessionId: chatSessionId,
+      enabled: enabled,
+      remoteDevices: remoteDevices,
+      duoPane: duoPane,
+      relay: relay,
+      preview: preview
+    )
+    #else
+    WorkLaneToolsPresenter(
+      model: model,
+      laneId: laneId,
+      chatSessionId: chatSessionId,
+      enabled: enabled,
+      remoteDevices: remoteDevices,
+      duoPane: duoPane,
+      relay: relay
+    )
+    #endif
+  }
+
   var body: some View {
     Color.clear
       .frame(width: 0, height: 0)
-      .modifier(WorkLaneToolsPresenter(
-        model: model,
-        laneId: laneId,
-        chatSessionId: chatSessionId,
-        enabled: enabled,
-        remoteDevices: remoteDevices,
-        duoPane: duoPane,
-        relay: relay,
-        preview: {
-          #if DEBUG
-          return preview
-          #else
-          return nil
-          #endif
-        }()
-      ))
+      .modifier(toolsPresenterModifier)
       .onChange(of: chatSessionId) { _, _ in
         livePillStore.update(.empty)
       }

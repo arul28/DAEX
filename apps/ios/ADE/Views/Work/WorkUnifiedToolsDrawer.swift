@@ -310,6 +310,7 @@ struct WorkIosDeviceToolTabView: View {
   @Environment(\.scenePhase) private var scenePhase
 
   @State private var appleStatus: AppleDeviceStatus?
+  @State private var appleStatusLaneId: String = ""
   @State private var cloudStatus: CloudIphoneStatus?
   @State private var loading = true
   @State private var startingCloud = false
@@ -404,8 +405,6 @@ struct WorkIosDeviceToolTabView: View {
           }
         },
         onSwitchSource: { _ in
-          appleStatus = nil
-          loading = true
           actionError = nil
         },
         onAskAgent: onAskAgent
@@ -425,6 +424,16 @@ struct WorkIosDeviceToolTabView: View {
     }
     .task(id: pollKey) {
       guard scenePhase == .active else { return }
+      let nextLane: String = {
+        if isCloudSelected { return "cloud" }
+        if case .lane(let targetLane) = targetResolution { return targetLane }
+        return ""
+      }()
+      if nextLane != appleStatusLaneId {
+        appleStatus = nil
+        appleStatusLaneId = nextLane
+        loading = true
+      }
       await refresh()
       while !Task.isCancelled {
         try? await Task.sleep(for: .seconds(isCloudSelected ? 10 : 5))
@@ -624,6 +633,7 @@ struct WorkAndroidDeviceToolTabView: View {
   @ObservedObject private var sourcesStore = WorkChatDeviceSourcesStore.shared
   @Environment(\.scenePhase) private var scenePhase
   @State private var androidStatus: AndroidDeviceStatus?
+  @State private var androidStatusLaneId: String = ""
   @State private var loading = true
 
   private var syncService: SyncService { syncPublishes.service }
@@ -694,10 +704,7 @@ struct WorkAndroidDeviceToolTabView: View {
             onOpenLiveStage(.android(androidStatus), expandLane)
           }
         },
-        onSwitchSource: { _ in
-          androidStatus = nil
-          loading = true
-        },
+        onSwitchSource: { _ in },
         onAskAgent: onAskAgent
       )
 
@@ -754,9 +761,17 @@ struct WorkAndroidDeviceToolTabView: View {
       }
     }
     .task(id: pollTaskId) {
-      guard scenePhase == .active, case .lane(let targetLane) = targetResolution, !targetLane.isEmpty else {
+      guard scenePhase == .active else { return }
+      guard case .lane(let targetLane) = targetResolution, !targetLane.isEmpty else {
+        androidStatus = nil
+        androidStatusLaneId = ""
         loading = false
         return
+      }
+      if targetLane != androidStatusLaneId {
+        androidStatus = nil
+        androidStatusLaneId = targetLane
+        loading = true
       }
       while !Task.isCancelled {
         do {
