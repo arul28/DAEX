@@ -710,9 +710,10 @@ function finalizeRingLookup(
   }
   const rowsToCheck = lookup.checkRows ?? [lookup.row];
   for (const candidate of rowsToCheck) {
-    const checkPlatform = candidate.platform === ALL_PLATFORMS ? platform : candidate.platform;
+    const isWildcardRow = candidate.platform === ALL_PLATFORMS;
+    const checkPlatform = isWildcardRow ? platform : candidate.platform;
     const revocation = findRevocation(revokedList, candidate.target_version, checkPlatform, {
-      matchAnyPlatform: matchAnyPlatformRevocation || candidate.platform === ALL_PLATFORMS,
+      matchAnyPlatform: isWildcardRow && (Boolean(matchAnyPlatformRevocation) || platform === ALL_PLATFORMS),
     });
     if (revocation) {
       return {

@@ -134,7 +134,8 @@ export async function handleLatestReleasesRequest(
       // row covering every OS), clamp conservatively with the upstream GitHub
       // version so neither the pinned OS nor unpinned OSes are offered a
       // version higher than their ring can install.
-      if (resolution.partialCoverage && fallbackVersion) {
+      if (resolution.partialCoverage) {
+        if (!fallbackVersion) return { version: null, blocked: false };
         if (findRevocation(resolution.revokedList, fallbackVersion, platform, {
           matchAnyPlatform: matchAnyPlatformRevocation,
         })) {

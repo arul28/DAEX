@@ -431,6 +431,12 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
       { readGithubFallback: async () => ({ stable: "1.2.148", beta: null }) },
     );
     expect((await clampedToGithub.json() as { stable: string | null }).stable).toBe("1.2.148");
+    const unknownFallback = await handleLatestReleasesRequest(
+      new Request("https://account.ade-app.dev/releases/latest", { headers: { authorization: `Bearer ${founderToken}` } }),
+      h.env,
+      { readGithubFallback: async () => ({ stable: null, beta: null }) },
+    );
+    expect((await unknownFallback.json() as { stable: string | null }).stable).toBeNull();
 
     // Promoting a ring containing a revoked platform build is refused (409).
     const refusedPromote = await h.admin("POST", "/updates/admin/promote-ring", {
