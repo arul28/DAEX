@@ -300,12 +300,21 @@ export function checkRemoteAdeCommand(
   }
   // Changing the account-wide update track (`daex update track stable|beta`)
   // affects every signed-in computer and DAEX Cloud and outlives revoking the
-  // connection; reading the current track (`daex update track`) is allowed.
-  if ((command === "update" || command === "updates" || command === "auto-update") && words[0] === "track" && words.length > 1) {
-    return {
-      ok: false,
-      reason: "`daex update track <stable|beta>` changes the update track for your whole DAEX account and is not available remotely. Change it in DAEX Settings or a local terminal.",
-    };
+  // connection; only bare read-only `daex update track [--text|--json|--help]`
+  // is allowed (refuses flag-value bypasses like `--version v1 track beta`).
+  if (command === "update" || command === "updates" || command === "auto-update") {
+    const subArgs = args.slice(1);
+    if (subArgs.some((token) => token.toLowerCase() === "track")) {
+      const onlyReadTrack = subArgs.every(
+        (token) => token === "track" || token === "--text" || token === "--json" || token === "--help" || token === "-h",
+      );
+      if (!onlyReadTrack) {
+        return {
+          ok: false,
+          reason: "`daex update track <stable|beta>` changes the update track for your whole DAEX account and is not available remotely. Change it in DAEX Settings or a local terminal.",
+        };
+      }
+    }
   }
   if (command === "android") {
     const sdkAt = words.indexOf("sdk");

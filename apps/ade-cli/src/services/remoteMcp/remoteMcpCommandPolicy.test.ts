@@ -114,6 +114,7 @@ describe("checkRemoteAdeCommand", () => {
     ["write", "pinning a scout", ["scouts", "pin", "Research"]],
     ["read", "asking a scout", ["scouts", "ask", "Research", "--text=hi"]],
     ["write", "changing the account-wide update track", ["update", "track", "beta"]],
+    ["write", "changing the account-wide update track behind --version", ["update", "--version", "v1.2.150", "track", "beta"]],
     ["read", "changing the account-wide update track from read scope", ["update", "track", "stable"]],
   ] as const)("%s access refuses %s", (scope, _label, args) => {
     const verdict = checkRemoteAdeCommand([...args], scope);
