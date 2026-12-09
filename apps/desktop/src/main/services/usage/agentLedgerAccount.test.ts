@@ -202,7 +202,7 @@ describe("createAgentLedgerAccount", () => {
     });
     const auto2 = ledger.record({
       sessionId: "s-auto",
-      summary: "daex prs create failed inside secret-repo with unknown flag B",
+      summary: "secret repo failed with unknown flag B",
       scrubContext: { repoName: "secret-repo" },
     });
     expect(auto1.ok && auto1Dup.ok && auto2.ok).toBe(true);
@@ -211,6 +211,20 @@ describe("createAgentLedgerAccount", () => {
       expect(auto1Dup.key).toBe(auto1.key);
       expect(auto1Dup.hitCount).toBe(2);
       expect(auto2.key).not.toBe(auto1.key);
+      expect(auto2.key).not.toContain("secret-repo");
+      // Reusing a generated key as explicit --key under the same scrubContext updates in place
+      const auto2Update = ledger.record({
+        sessionId: "s-auto",
+        key: auto2.key,
+        status: "resolved",
+        summary: "Resolved flag B",
+        scrubContext: { repoName: "secret-repo" },
+      });
+      expect(auto2Update.ok).toBe(true);
+      if (auto2Update.ok) {
+        expect(auto2Update.key).toBe(auto2.key);
+        expect(auto2Update.hitCount).toBe(2);
+      }
     }
     const autoEntry = ledger.listSession("s-auto").find((e) => auto1.ok && e.key === auto1.key);
     expect(autoEntry?.category).toBe("other");

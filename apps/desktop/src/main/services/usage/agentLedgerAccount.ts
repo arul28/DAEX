@@ -529,19 +529,15 @@ export function createAgentLedgerAccount(deps: AgentLedgerAccountDeps): AgentLed
       return { ok: false, code: "invalid", message: "Summary must be non-empty after scrubbing." };
     }
 
-    // Scrub local repo/branch/user/host identifiers out of explicit `--key`
-    // before slug normalization; when `--key` is omitted, derive a deterministic
-    // collision-resistant slug strictly from the already-scrubbed text.
+    // Scrub local repo/branch/user/host identifiers out of both explicit and
+    // auto-derived keys through the same canonicalization path so generated keys
+    // never leak hyphenated local names and stay identical when reused as `--key`.
     const rawKey = typeof input.key === "string" ? input.key.trim() : "";
-    let key: string;
-    if (rawKey) {
-      const scrubbedKeyRaw = scrubAgentLedgerText(rawKey, AGENT_LEDGER_SUMMARY_MAX, scrubCtx) ?? "";
-      key = normalizeAgentLedgerKey(scrubbedKeyRaw.replace(/<(?:repo|branch|user|host|path|email|ip|url)>/g, "redacted"));
-      if (!key) {
-        return { ok: false, code: "invalid", message: "Invalid --key slug." };
-      }
-    } else {
-      key = deriveScrubbedLedgerKey(explicitSurface ?? "daex", summary);
+    const candidateKey = rawKey || deriveScrubbedLedgerKey(explicitSurface ?? "daex", summary);
+    const scrubbedKeyRaw = scrubAgentLedgerText(candidateKey, AGENT_LEDGER_SUMMARY_MAX, scrubCtx) ?? "";
+    const key = normalizeAgentLedgerKey(scrubbedKeyRaw.replace(/<(?:repo|branch|user|host|path|email|ip|url)>/g, "redacted"));
+    if (!key) {
+      return { ok: false, code: "invalid", message: "Invalid --key slug." };
     }
 
     const wish = scrubAgentLedgerText(input.wish, AGENT_LEDGER_WISH_MAX, scrubCtx);
