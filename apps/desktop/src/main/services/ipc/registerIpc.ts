@@ -13,6 +13,7 @@ import { buildHistoryExport } from "../../../shared/historyExport";
 import { sameMachineKey } from "../../../shared/machineAddress";
 import { execFile } from "node:child_process";
 import type { MachineResetOptions, MachineResetPlan } from "../../../shared/types/machineReset";
+import type { SessionWorkGroup, WorkGroupSummary } from "../../../shared/workGroups";
 import { planMachineResetFromDesktop, startMachineResetFromDesktop } from "../runtime/machineResetLauncher";
 import type { IpcMainInvokeEvent } from "electron";
 import { isUnsupportedAdeActionError, stripElectronErrorWrapper } from "../../../shared/codedError";
@@ -9596,7 +9597,7 @@ export function registerIpc({
       const ctx = ensureSessionContext();
       const sessionId = typeof arg?.sessionId === "string" ? arg.sessionId.trim() : "";
       if (!sessionId) throw new Error("Session id is required.");
-      const group = arg?.group === null || arg?.group === undefined ? null : (arg.group as import("../../../shared/workGroups").SessionWorkGroup);
+      const group = arg?.group === null || arg?.group === undefined ? null : (arg.group as SessionWorkGroup);
       return ctx.sessionService.setWorkGroup(sessionId, group);
     },
   );
@@ -9606,7 +9607,7 @@ export function registerIpc({
     async (
       _event,
       arg: { groupId?: unknown; name?: unknown; icon?: unknown; color?: unknown },
-    ): Promise<{ updated: number; group: import("../../../shared/workGroups").SessionWorkGroup | null }> => {
+    ): Promise<{ updated: number; group: SessionWorkGroup | null }> => {
       const ctx = ensureSessionContext();
       const groupId = typeof arg?.groupId === "string" ? arg.groupId.trim() : "";
       if (!groupId) throw new Error("Group id is required.");
@@ -9630,7 +9631,7 @@ export function registerIpc({
 
   handle(
     IPC.sessionsListWorkGroups,
-    async (): Promise<import("../../../shared/workGroups").WorkGroupSummary[]> => {
+    async (): Promise<WorkGroupSummary[]> => {
       const ctx = ensureSessionContext();
       return ctx.sessionService.listWorkGroups();
     },

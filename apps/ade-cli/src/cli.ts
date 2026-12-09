@@ -20,6 +20,7 @@ import { DELETED_LANE_KEEP_DAYS } from "../../desktop/src/shared/laneCleanup";
 import { normalizeLaneCreator } from "../../desktop/src/shared/laneCreator";
 import { sideChatBehindLabel } from "../../desktop/src/shared/sideChat";
 import {
+  normalizeWorkGroupColor,
   WORK_GROUP_COLOR_KEYS,
   WORK_GROUP_ICON_KEYS,
 } from "../../desktop/src/shared/workGroups";
@@ -13804,7 +13805,7 @@ function buildChatPlan(args: string[]): CliPlan {
   // the caller's own $ADE_CHAT_SESSION_ID and accept --session <id>.
   // `generate-names` takes no text, so a bare id names the session to rename
   // (otherwise it renamed the caller's own chat and lane by surprise).
-  const selfLifecycleSub = sub === "ask" || sub === "unask" || sub === "note" || sub === "activity";
+  const selfLifecycleSub = sub === "ask" || sub === "unask" || sub === "note" || sub === "activity" || sub === "group";
   // New-lane launches take a prompt (`launch`) or a launch id (`launch-status`,
   // `launch-cancel`), never a session positional; they read their own.
   const launchSub = sub === "launch" || sub === "launches"
@@ -13868,15 +13869,19 @@ function buildChatPlan(args: string[]): CliPlan {
   if (sub === "group") {
     const clear = readFlag(args, ["--clear", "--remove", "--ungroup"]);
     const id = readValue(args, ["--id", "--group-id"]);
-    const icon = readValue(args, ["--icon"]);
-    const color = readValue(args, ["--color"]);
+    const icon = validateWorkGroupIconCli(readValue(args, ["--icon"]));
+    const color = validateWorkGroupColorCli(readValue(args, ["--color"]));
     const nameArg = readValue(args, ["--name"]) ?? args.join(" ").trim();
+    const targetSessionId = sessionId ?? ((process.env.DAEX_CHAT_SESSION_ID ?? process.env.ADE_CHAT_SESSION_ID)?.trim() || null);
+    if (!targetSessionId) {
+      throw new CliUsageError("daex chat group requires --session <id> (or DAEX_CHAT_SESSION_ID in env).");
+    }
     if (clear || nameArg === "clear" || nameArg === "none" || nameArg === "remove") {
       return {
         kind: "execute",
         label: "chat group clear",
         steps: [
-          actionStep("result", "session", "setWorkGroup", withSession({ group: null })),
+          actionStep("result", "session", "setWorkGroup", { sessionId: targetSessionId, group: null }),
         ],
       };
     }
@@ -13893,14 +13898,15 @@ function buildChatPlan(args: string[]): CliPlan {
           "result",
           "session",
           "setWorkGroup",
-          withSession({
+          {
+            sessionId: targetSessionId,
             group: {
               ...(isExplicitId ? { id: targetRef } : {}),
               ...(nameArg && (!isExplicitId || nameArg !== targetRef) ? { name: nameArg } : {}),
               ...(icon !== null ? { icon } : {}),
               ...(color !== null ? { color } : {}),
             },
-          }),
+          },
         ),
       ],
     };
@@ -16090,6 +16096,179 @@ function buildDraftsShowPlan(args: string[]): CliPlan {
     formatter: "drafts-show",
     tableText: (result) => formatDraftDetail(result, { fullPrompt: true }),
   };
+}
+
+function validateWorkGroupColorCli(raw: string | null): string | null {
+  if (raw === null) return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return "";
+  const normalized = normalizeWorkGroupColor(trimmed);
+  if (normalized) return normalized;
+  throw new CliUsageError(
+    `Unknown workstream group color '${raw}'. Valid colors: ${WORK_GROUP_COLOR_KEYS.join(", ")} (or #rrggbb).`,
+  );
+}
+
+function validateWorkGroupIconCli(raw: string | null): string | null {
+  if (raw === null) return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return "";
+  if ((WORK_GROUP_ICON_KEYS as readonly string[]).includes(trimmed)) {
+    return trimmed;
+  }
+  throw new CliUsageError(
+    `Unknown workstream group icon '${raw}'. Valid icons: ${WORK_GROUP_ICON_KEYS.join(", ")}.`,
+  );
+}
+
+function collectWorkGroupTargets(args: string[]): {
+  laneId: string | null;
+  sessionIds: string[];
+  payload: Record<string, unknown>;
+} {
+  const envChatSessionId = (process.env.DAEX_CHAT_SESSION_ID ?? process.env.ADE_CHAT_SESSION_ID)?.trim() || null;
+  const laneId = readValue(args, ["--lane"]);
+  const explicitSession = readValue(args, ["--session"]);
+  const positionalSessions: string[] = [];
+  let nextPos = firstStandalonePositional(args);
+  while (nextPos) {
+    positionalSessions.push(nextPos);
+    nextPos = firstStandalonePositional(args);
+  }
+  const sessionIds = Array.from(new Set([
+    ...(explicitSession ? [explicitSession] : []),
+    ...positionalSessions,
+    ...(!explicitSession && positionalSessions.length === 0 && !laneId && envChatSessionId ? [envChatSessionId] : []),
+  ]));
+  const payload: Record<string, unknown> = {
+    ...(sessionIds.length === 1 && !laneId ? { sessionId: sessionIds[0] } : {}),
+    ...(sessionIds.length > 0 ? { sessionIds } : {}),
+    ...(laneId ? { laneId } : {}),
+  };
+  return { laneId, sessionIds, payload };
+}
+
+function buildGroupsPlan(args: string[]): CliPlan {
+  if (hasHelpFlag(args)) return { kind: "help", text: HELP_BY_COMMAND.groups ?? topLevelHelpText() };
+  const sub = firstStandalonePositional(args)?.toLowerCase() ?? "list";
+  if (sub === "help" || hasHelpFlag(args)) {
+    return { kind: "help", text: HELP_BY_COMMAND.groups ?? topLevelHelpText() };
+  }
+  if (sub === "list" || sub === "ls") {
+    return {
+      kind: "execute",
+      label: "groups list",
+      steps: [actionStep("result", "session", "listWorkGroups", {})],
+    };
+  }
+  if (sub === "show") {
+    const targetGroup = firstStandalonePositional(args);
+    if (!targetGroup) {
+      throw new CliUsageError("daex groups show <group-id-or-name>");
+    }
+    return {
+      kind: "execute",
+      label: "groups show",
+      steps: [actionStep("result", "session", "listWorkGroups", { groupId: targetGroup })],
+    };
+  }
+  if (sub === "add" || sub === "create") {
+    const trimmedId = readValue(args, ["--id", "--group-id"])?.trim() || null;
+    const trimmedName = readValue(args, ["--name"])?.trim() || null;
+    const icon = validateWorkGroupIconCli(readValue(args, ["--icon"]));
+    const color = validateWorkGroupColorCli(readValue(args, ["--color"]));
+    let explicitId = trimmedId;
+    let positionalTarget: string | null = null;
+    if (!explicitId && !trimmedName) {
+      positionalTarget = firstStandalonePositional(args)?.trim() || null;
+      if (positionalTarget?.startsWith("grp_")) {
+        explicitId = positionalTarget;
+        positionalTarget = null;
+      }
+    }
+    const resolvedName = trimmedName ?? positionalTarget;
+    const { laneId, sessionIds } = collectWorkGroupTargets(args);
+    if (!explicitId && trimmedName && sessionIds[0]?.startsWith("grp_") && (sessionIds.length > 1 || Boolean(laneId))) {
+      explicitId = sessionIds.shift()!;
+    }
+    if ((!explicitId && !resolvedName) || (sessionIds.length === 0 && !laneId)) {
+      throw new CliUsageError(
+        "daex groups add <group-name-or-id> [<session-id...>] [--lane <lane-id>] [--id <id>] [--name <name>] [--icon <icon>] [--color <color>]",
+      );
+    }
+    const targetPayload: Record<string, unknown> = {
+      ...(laneId ? { laneId } : {}),
+      ...(sessionIds.length === 1 && !laneId
+        ? { sessionId: sessionIds[0] }
+        : sessionIds.length > 0
+          ? { sessionIds }
+          : {}),
+    };
+    const groupPayload: Record<string, unknown> = {
+      ...(explicitId ? { id: explicitId } : {}),
+      ...(resolvedName ? { name: resolvedName } : {}),
+      ...(icon !== null ? { icon } : {}),
+      ...(color !== null ? { color } : {}),
+    };
+    return {
+      kind: "execute",
+      label: "groups add",
+      steps: [
+        actionStep("result", "session", "setWorkGroup", {
+          ...targetPayload,
+          group: groupPayload,
+        }),
+      ],
+    };
+  }
+  if (sub === "remove" || sub === "clear") {
+    const { laneId, sessionIds, payload } = collectWorkGroupTargets(args);
+    if (sessionIds.length === 0 && !laneId) {
+      throw new CliUsageError("daex groups remove [<session-id...>] [--lane <lane-id>]");
+    }
+    return {
+      kind: "execute",
+      label: "groups remove",
+      steps: [
+        actionStep("result", "session", "setWorkGroup", {
+          ...payload,
+          group: null,
+        }),
+      ],
+    };
+  }
+  if (sub === "rename" || sub === "update") {
+    const groupId = firstStandalonePositional(args);
+    const icon = validateWorkGroupIconCli(readValue(args, ["--icon"]));
+    const color = validateWorkGroupColorCli(readValue(args, ["--color"]));
+    const explicitName = readValue(args, ["--name"]);
+    const name = explicitName ?? (sub === "rename" ? args.join(" ").trim() : undefined);
+    if (!groupId || (!name && icon === null && color === null)) {
+      throw new CliUsageError("daex groups update <group-id-or-name> [--name <name>] [--icon <icon>] [--color <color>]");
+    }
+    return {
+      kind: "execute",
+      label: `groups ${sub}`,
+      steps: [
+        actionStep("result", "session", "updateWorkGroup", {
+          groupId,
+          ...(name ? { name } : {}),
+          ...(icon !== null ? { icon: icon || null } : {}),
+          ...(color !== null ? { color: color || null } : {}),
+        }),
+      ],
+    };
+  }
+  if (sub === "dissolve") {
+    const groupId = firstStandalonePositional(args);
+    if (!groupId) throw new CliUsageError("daex groups dissolve <group-id-or-name>");
+    return {
+      kind: "execute",
+      label: "groups dissolve",
+      steps: [actionStep("result", "session", "dissolveWorkGroup", { groupId })],
+    };
+  }
+  throw new CliUsageError(`Unknown groups command '${sub}'. Use: list | show | add | create | remove | rename | update | dissolve.`);
 }
 
 function buildDraftsPlan(args: string[]): CliPlan {
@@ -27000,157 +27179,7 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
   if (primary === "drafts")
     return buildDraftsPlan(args);
   if (primary === "groups" || primary === "group") {
-    if (hasHelpFlag(args)) return { kind: "help", text: HELP_BY_COMMAND.groups ?? topLevelHelpText() };
-    const sub = args.shift()?.toLowerCase() ?? "list";
-    if (sub === "help" || hasHelpFlag(args)) {
-      return { kind: "help", text: HELP_BY_COMMAND.groups ?? topLevelHelpText() };
-    }
-    const validateColor = (raw: string | null): string | null => {
-      if (raw === null) return null;
-      const trimmed = raw.trim().toLowerCase();
-      if (!trimmed) return "";
-      if ((WORK_GROUP_COLOR_KEYS as readonly string[]).includes(trimmed) || /^#[0-9a-f]{3}([0-9a-f]{3})?$/.test(trimmed)) {
-        return trimmed;
-      }
-      throw new CliUsageError(
-        `Unknown workstream group color '${raw}'. Valid colors: ${WORK_GROUP_COLOR_KEYS.join(", ")} (or #rrggbb).`,
-      );
-    };
-    const validateIcon = (raw: string | null): string | null => {
-      if (raw === null) return null;
-      const trimmed = raw.trim().toLowerCase();
-      if (!trimmed) return "";
-      if ((WORK_GROUP_ICON_KEYS as readonly string[]).includes(trimmed)) {
-        return trimmed;
-      }
-      throw new CliUsageError(
-        `Unknown workstream group icon '${raw}'. Valid icons: ${WORK_GROUP_ICON_KEYS.join(", ")}.`,
-      );
-    };
-    const envChatSessionId = (process.env.DAEX_CHAT_SESSION_ID ?? process.env.ADE_CHAT_SESSION_ID)?.trim() || null;
-    if (sub === "list" || sub === "ls") {
-      return {
-        kind: "execute",
-        label: "groups list",
-        steps: [actionStep("result", "session", "listWorkGroups", {})],
-      };
-    }
-    if (sub === "show") {
-      const targetGroup = firstStandalonePositional(args);
-      if (!targetGroup) {
-        throw new CliUsageError("daex groups show <group-id-or-name>");
-      }
-      return {
-        kind: "execute",
-        label: "groups show",
-        steps: [actionStep("result", "session", "listWorkGroups", { groupId: targetGroup })],
-      };
-    }
-    if (sub === "add" || sub === "create") {
-      const id = readValue(args, ["--id", "--group-id"]);
-      const name = readValue(args, ["--name"]);
-      const icon = validateIcon(readValue(args, ["--icon"]));
-      const color = validateColor(readValue(args, ["--color"]));
-      const laneId = readValue(args, ["--lane"]);
-      const explicitSession = readValue(args, ["--session"]);
-      const targetGroup = id || firstStandalonePositional(args);
-      const positionalSessions: string[] = [];
-      let nextPos = firstStandalonePositional(args);
-      while (nextPos) {
-        positionalSessions.push(nextPos);
-        nextPos = firstStandalonePositional(args);
-      }
-      const sessionIds = Array.from(new Set([
-        ...(explicitSession ? [explicitSession] : []),
-        ...positionalSessions,
-        ...(!explicitSession && positionalSessions.length === 0 && !laneId && envChatSessionId ? [envChatSessionId] : []),
-      ]));
-      if (!targetGroup || (sessionIds.length === 0 && !laneId)) {
-        throw new CliUsageError(
-          "daex groups add <group-name-or-id> [<session-id...>] [--lane <lane-id>] [--name <name>] [--icon <icon>] [--color <color>]",
-        );
-      }
-      const isExplicitId = Boolean(id?.trim()) || targetGroup.startsWith("grp_");
-      const groupPayload: Record<string, unknown> = {
-        ...(isExplicitId ? { id: targetGroup } : {}),
-        ...(name?.trim() ? { name: name.trim() } : (!isExplicitId ? { name: targetGroup } : {})),
-        ...(icon !== null ? { icon } : {}),
-        ...(color !== null ? { color } : {}),
-      };
-      return {
-        kind: "execute",
-        label: "groups add",
-        steps: [
-          actionStep("result", "session", "setWorkGroup", {
-            ...(sessionIds.length === 1 && !laneId ? { sessionId: sessionIds[0] } : {}),
-            ...(sessionIds.length > 0 ? { sessionIds } : {}),
-            ...(laneId ? { laneId } : {}),
-            group: groupPayload,
-          }),
-        ],
-      };
-    }
-    if (sub === "remove" || sub === "clear") {
-      const laneId = readValue(args, ["--lane"]);
-      const explicitSession = readValue(args, ["--session"]);
-      const positionalSessions: string[] = [];
-      let nextPos = firstStandalonePositional(args);
-      while (nextPos) {
-        positionalSessions.push(nextPos);
-        nextPos = firstStandalonePositional(args);
-      }
-      const sessionIds = Array.from(new Set([
-        ...(explicitSession ? [explicitSession] : []),
-        ...positionalSessions,
-        ...(!explicitSession && positionalSessions.length === 0 && !laneId && envChatSessionId ? [envChatSessionId] : []),
-      ]));
-      if (sessionIds.length === 0 && !laneId) {
-        throw new CliUsageError("daex groups remove [<session-id...>] [--lane <lane-id>]");
-      }
-      return {
-        kind: "execute",
-        label: "groups remove",
-        steps: [
-          actionStep("result", "session", "setWorkGroup", {
-            ...(sessionIds.length === 1 && !laneId ? { sessionId: sessionIds[0] } : {}),
-            ...(sessionIds.length > 0 ? { sessionIds } : {}),
-            ...(laneId ? { laneId } : {}),
-            group: null,
-          }),
-        ],
-      };
-    }
-    if (sub === "rename" || sub === "update") {
-      const groupId = firstStandalonePositional(args);
-      const name = readValue(args, ["--name"]) ?? (sub === "rename" ? args.join(" ").trim() : undefined);
-      const icon = validateIcon(readValue(args, ["--icon"]));
-      const color = validateColor(readValue(args, ["--color"]));
-      if (!groupId || (!name && icon === null && color === null)) {
-        throw new CliUsageError("daex groups update <group-id-or-name> [--name <name>] [--icon <icon>] [--color <color>]");
-      }
-      return {
-        kind: "execute",
-        label: `groups ${sub}`,
-        steps: [
-          actionStep("result", "session", "updateWorkGroup", {
-            groupId,
-            ...(name ? { name } : {}),
-            ...(icon !== null ? { icon: icon || null } : {}),
-            ...(color !== null ? { color: color || null } : {}),
-          }),
-        ],
-      };
-    }
-    if (sub === "dissolve") {
-      const groupId = firstStandalonePositional(args);
-      if (!groupId) throw new CliUsageError("daex groups dissolve <group-id-or-name>");
-      return {
-        kind: "execute",
-        label: "groups dissolve",
-        steps: [actionStep("result", "session", "dissolveWorkGroup", { groupId })],
-      };
-    }
-    throw new CliUsageError(`Unknown groups command '${sub}'. Use: list | add | create | remove | rename | update | dissolve.`);
+    return buildGroupsPlan(args);
   }
   // DAEX Scouts (\`bot\` in code); \`daex bots\` is the same family.
   if (primary === "scouts" || primary === "scout" || primary === "bots" || primary === "bot")

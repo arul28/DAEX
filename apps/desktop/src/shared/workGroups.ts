@@ -16,6 +16,44 @@ export type SessionWorkGroup = {
   color?: string | null;
 };
 
+export const UNGROUPED_WORK_GROUP_KEY = "__ungrouped__";
+
+export function isLaneStatusDirty(
+  lane?: Pick<LaneSummary, "status"> | null,
+): boolean {
+  const status = lane?.status;
+  if (!status) return false;
+  return Boolean(
+    status.dirty
+    || (status.changedFileCount ?? 0) > 0
+    || (status.staged ?? 0) > 0
+    || (status.unstaged ?? 0) > 0
+    || (status.untracked ?? 0) > 0,
+  );
+}
+
+export function collectWorkGroups(
+  sessions: ReadonlyArray<Pick<TerminalSessionSummary, "workGroup">>,
+): SessionWorkGroup[] {
+  const byId = new Map<string, SessionWorkGroup>();
+  for (const session of sessions) {
+    const g = session.workGroup;
+    if (!g) continue;
+    const existing = byId.get(g.id);
+    if (!existing) {
+      byId.set(g.id, g);
+    } else {
+      byId.set(g.id, {
+        id: existing.id,
+        name: existing.name,
+        icon: existing.icon ?? g.icon ?? null,
+        color: existing.color ?? g.color ?? null,
+      });
+    }
+  }
+  return [...byId.values()].sort((a, b) => a.name.localeCompare(b.name));
+}
+
 export type WorkGroupSummary = {
   group: SessionWorkGroup;
   sessionIds: string[];
@@ -278,18 +316,18 @@ export function classifyMergedPrFollowUp(args: {
   }
 
   const combined = `${args.statusNote ?? ""}\n${args.lastOutputPreview ?? ""}`.trim();
-  if (combined && CLEAN_DONE_CUE.test(combined)) {
-    return {
-      kind: "clean_done",
-      label: `${prTag} merged · ready to settle`,
-      reason: "clean_confirmation",
-    };
-  }
   if (combined && REQUIRED_POST_MERGE_CUE.test(combined)) {
     return {
       kind: "required_followup",
       label: extractFollowUpSnippet(args.statusNote, args.lastOutputPreview, `${prTag} merged · post-merge step pending`),
       reason: "post_merge_step",
+    };
+  }
+  if (combined && CLEAN_DONE_CUE.test(combined)) {
+    return {
+      kind: "clean_done",
+      label: `${prTag} merged · ready to settle`,
+      reason: "clean_confirmation",
     };
   }
   const previewTrimmed = (args.lastOutputPreview ?? "").trim();
@@ -357,15 +395,7 @@ export function buildSessionLivingBrief(args: {
   hasActiveWork?: boolean;
 }): SessionLivingBrief {
   const { session, lane, primaryPr, nestedSubagents = [], hasActiveWork = false } = args;
-  const laneIsDirty = Boolean(
-    lane?.status && (
-      lane.status.dirty
-      || (lane.status.changedFileCount ?? 0) > 0
-      || (lane.status.staged ?? 0) > 0
-      || (lane.status.unstaged ?? 0) > 0
-      || (lane.status.untracked ?? 0) > 0
-    ),
-  );
+  const laneIsDirty = isLaneStatusDirty(lane);
 
   const followUp = classifyMergedPrFollowUp({
     prState: primaryPr?.state ?? null,
@@ -489,24 +519,19 @@ export function buildSessionLivingBrief(args: {
  */
 export type WorkGroupDifferences = {
   diffMachine: boolean;
-  diffLane: boolean;
   singleMachineLabel: string | null;
-  singleLaneId: string | null;
 };
 
-export function computeWorkGroupDifferences<T extends { machineKey: string; machineLabel: string | null; laneKey: string }>(
+export function computeWorkGroupDifferences<T extends { machineKey: string; machineLabel: string | null }>(
   members: readonly T[],
 ): WorkGroupDifferences {
   if (members.length === 0) {
-    return { diffMachine: false, diffLane: false, singleMachineLabel: null, singleLaneId: null };
+    return { diffMachine: false, singleMachineLabel: null };
   }
   const first = members[0]!;
   const diffMachine = members.some((m) => m.machineKey !== first.machineKey);
-  const diffLane = members.some((m) => m.laneKey !== first.laneKey);
   return {
     diffMachine,
-    diffLane,
     singleMachineLabel: diffMachine ? null : first.machineLabel,
-    singleLaneId: diffLane ? null : first.laneKey,
   };
 }

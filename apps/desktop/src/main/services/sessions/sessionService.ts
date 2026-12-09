@@ -36,6 +36,8 @@ import { normalizeSessionStatusNote } from "../../../shared/sessionStatusNote";
 import {
   createSessionWorkGroupId,
   normalizeSessionWorkGroup,
+  normalizeWorkGroupId,
+  normalizeWorkGroupName,
   parseSessionWorkGroupJson,
   serializeSessionWorkGroup,
   type SessionPrFollowUpVerdict,
@@ -600,6 +602,37 @@ export function createSessionService({
     run(trimmed);
     emitChanged({ sessionId: trimmed, reason: "meta-updated" });
     return true;
+  };
+
+  type ParsedWorkGroupRow = {
+    id: string;
+    group: SessionWorkGroup;
+    settledAt: string | null;
+  };
+
+  const readWorkGroupRows = (includeArchived: boolean): ParsedWorkGroupRow[] => {
+    const sql = includeArchived
+      ? "select id, work_group_json as workGroupJson, settled_at as settledAt from terminal_sessions where work_group_json is not null"
+      : "select id, work_group_json as workGroupJson, settled_at as settledAt from terminal_sessions where work_group_json is not null and archived_at is null";
+    const rows = db.all<{ id: string; workGroupJson: string | null; settledAt: string | null }>(sql);
+    const parsed: ParsedWorkGroupRow[] = [];
+    for (const row of rows) {
+      const group = parseSessionWorkGroupJson(row.workGroupJson);
+      if (group) parsed.push({ id: row.id, group, settledAt: row.settledAt });
+    }
+    return parsed;
+  };
+
+  const resolveWorkGroupTargetId = (rows: readonly ParsedWorkGroupRow[], needle: string): string => {
+    const lowerNeedle = needle.toLowerCase();
+    let nameMatchId: string | null = null;
+    for (const row of rows) {
+      if (row.group.id === needle) return needle;
+      if (!nameMatchId && row.group.name.trim().toLowerCase() === lowerNeedle) {
+        nameMatchId = row.group.id;
+      }
+    }
+    return nameMatchId ?? needle;
   };
 
   /**
@@ -3031,8 +3064,8 @@ export function createSessionService({
       const trimmed = sessionId.trim();
       if (!trimmed) return false;
       const resolvedRow = db.get<{ id: string }>(
-        "select id from terminal_sessions where id = ? or chat_session_id = ? limit 1",
-        [trimmed, trimmed],
+        "select id from terminal_sessions where id = ? or chat_session_id = ? order by case when id = ? then 0 else 1 end, started_at desc limit 1",
+        [trimmed, trimmed, trimmed],
       );
       if (!resolvedRow) return false;
       const targetId = resolvedRow.id;
@@ -3086,25 +3119,6 @@ export function createSessionService({
       return updatedIds;
     },
 
-    findWorkGroup(idOrName: string): SessionWorkGroup | null {
-      const needle = idOrName.trim();
-      if (!needle) return null;
-      const lower = needle.toLowerCase();
-      const rows = db.all<{ workGroupJson: string | null }>(
-        "select work_group_json as workGroupJson from terminal_sessions where work_group_json is not null and archived_at is null",
-      );
-      let nameMatch: SessionWorkGroup | null = null;
-      for (const row of rows) {
-        const current = parseSessionWorkGroupJson(row.workGroupJson);
-        if (!current) continue;
-        if (current.id === needle) return current;
-        if (!nameMatch && current.name.trim().toLowerCase() === lower) {
-          nameMatch = current;
-        }
-      }
-      return nameMatch;
-    },
-
     resolveOrCreateWorkGroup(input: {
       id?: string | null;
       name?: string | null;
@@ -3112,44 +3126,35 @@ export function createSessionService({
       color?: string | null;
     }): SessionWorkGroup | null {
       const rawId = typeof input.id === "string" ? input.id.trim() : "";
-      const rawName = typeof input.name === "string" ? input.name.trim() : "";
-      const existingById = rawId
-        ? (() => {
-            const rows = db.all<{ workGroupJson: string | null }>(
-              "select work_group_json as workGroupJson from terminal_sessions where work_group_json is not null and archived_at is null",
-            );
-            for (const row of rows) {
-              const current = parseSessionWorkGroupJson(row.workGroupJson);
-              if (current && current.id === rawId) return current;
-            }
-            return null;
-          })()
-        : null;
-      const existingByName = !existingById && rawName
-        ? (() => {
-            const lower = rawName.toLowerCase();
-            const rows = db.all<{ workGroupJson: string | null }>(
-              "select work_group_json as workGroupJson from terminal_sessions where work_group_json is not null and archived_at is null",
-            );
-            for (const row of rows) {
-              const current = parseSessionWorkGroupJson(row.workGroupJson);
-              if (current && current.name.trim().toLowerCase() === lower) return current;
-            }
-            return null;
-          })()
-        : null;
-      const existing = existingById ?? existingByName;
+      const explicitValidId = rawId ? normalizeWorkGroupId(rawId) : null;
+      const normalizedName = normalizeWorkGroupName(input.name) ?? "";
+      const rows = readWorkGroupRows(false);
+      let existingById: SessionWorkGroup | null = null;
+      let existingByName: SessionWorkGroup | null = null;
+      const lowerName = normalizedName.toLowerCase();
+      for (const row of rows) {
+        if (explicitValidId && row.group.id === explicitValidId) {
+          existingById = row.group;
+          break;
+        }
+        if (!explicitValidId && normalizedName && !existingByName && row.group.name.trim().toLowerCase() === lowerName) {
+          existingByName = row.group;
+        }
+      }
+      // Preserve an explicit valid cross-machine group id even if a different
+      // local group happens to share the same name.
+      const existing = existingById ?? (!explicitValidId ? existingByName : null);
       if (existing) {
         return normalizeSessionWorkGroup({
           id: existing.id,
-          name: rawName || existing.name,
+          name: normalizedName || existing.name,
           icon: input.icon !== undefined ? input.icon : (existing.icon ?? null),
           color: input.color !== undefined ? input.color : (existing.color ?? null),
         });
       }
-      const nextName = rawName || rawId;
+      const nextName = normalizedName || rawId;
       if (!nextName) return null;
-      const nextId = rawId && rawId.startsWith("grp_") ? rawId : createSessionWorkGroupId(nextName);
+      const nextId = explicitValidId ?? createSessionWorkGroupId(nextName);
       return normalizeSessionWorkGroup({
         id: nextId,
         name: nextName,
@@ -3163,10 +3168,18 @@ export function createSessionService({
     },
 
     setPrFollowUpVerdict(sessionId: string, verdict: SessionPrFollowUpVerdict | null): void {
+      const prev = prFollowUpVerdicts.get(sessionId) ?? null;
       if (verdict) {
         prFollowUpVerdicts.set(sessionId, verdict);
       } else {
+        if (!prev) return;
         prFollowUpVerdicts.delete(sessionId);
+      }
+      mappedRows.delete(sessionId);
+      for (const [id, entry] of mappedRows) {
+        if (entry.row.chatSessionId === sessionId) {
+          mappedRows.delete(id);
+        }
       }
       emitChanged({ sessionId, reason: "meta-updated" });
     },
@@ -3177,28 +3190,17 @@ export function createSessionService({
     ): { updated: number; group: SessionWorkGroup | null } {
       const needle = groupId.trim();
       if (!needle) return { updated: 0, group: null };
-      const rows = db.all<{ id: string; workGroupJson: string | null }>(
-        "select id, work_group_json as workGroupJson from terminal_sessions where work_group_json is not null",
-      );
-      const lowerNeedle = needle.toLowerCase();
-      let targetId = needle;
-      const hasExactId = rows.some((row) => parseSessionWorkGroupJson(row.workGroupJson)?.id === needle);
-      if (!hasExactId) {
-        const byName = rows
-          .map((row) => parseSessionWorkGroupJson(row.workGroupJson))
-          .find((g) => g && g.name.trim().toLowerCase() === lowerNeedle);
-        if (byName) targetId = byName.id;
-      }
+      const rows = readWorkGroupRows(true);
+      const targetId = resolveWorkGroupTargetId(rows, needle);
       let updated = 0;
       let latestGroup: SessionWorkGroup | null = null;
       for (const row of rows) {
-        const current = parseSessionWorkGroupJson(row.workGroupJson);
-        if (!current || current.id !== targetId) continue;
+        if (row.group.id !== targetId) continue;
         const nextCandidate: SessionWorkGroup = {
-          id: current.id,
-          name: patch.name !== undefined && patch.name !== null ? patch.name : current.name,
-          icon: patch.icon !== undefined ? patch.icon : (current.icon ?? null),
-          color: patch.color !== undefined ? patch.color : (current.color ?? null),
+          id: row.group.id,
+          name: patch.name !== undefined && patch.name !== null ? patch.name : row.group.name,
+          icon: patch.icon !== undefined ? patch.icon : (row.group.icon ?? null),
+          color: patch.color !== undefined ? patch.color : (row.group.color ?? null),
         };
         const normalized = normalizeSessionWorkGroup(nextCandidate);
         if (!normalized) {
@@ -3218,23 +3220,13 @@ export function createSessionService({
     dissolveWorkGroup(groupId: string): number {
       const needle = groupId.trim();
       if (!needle) return 0;
-      const rows = db.all<{ id: string; workGroupJson: string | null }>(
-        "select id, work_group_json as workGroupJson from terminal_sessions where work_group_json is not null",
-      );
-      const lowerNeedle = needle.toLowerCase();
-      let targetId = needle;
-      const hasExactId = rows.some((row) => parseSessionWorkGroupJson(row.workGroupJson)?.id === needle);
-      if (!hasExactId) {
-        const byName = rows
-          .map((row) => parseSessionWorkGroupJson(row.workGroupJson))
-          .find((g) => g && g.name.trim().toLowerCase() === lowerNeedle);
-        if (byName) targetId = byName.id;
-      }
+      const rows = readWorkGroupRows(true);
+      const targetId = resolveWorkGroupTargetId(rows, needle);
       let updated = 0;
       for (const row of rows) {
-        const current = parseSessionWorkGroupJson(row.workGroupJson);
-        if (!current || current.id !== targetId) continue;
+        if (row.group.id !== targetId) continue;
         db.run("update terminal_sessions set work_group_json = null where id = ?", [row.id]);
+        manuallyUngroupedSessionIds.add(row.id);
         updated += 1;
         emitChanged({ sessionId: row.id, reason: "meta-updated" });
       }
@@ -3242,18 +3234,10 @@ export function createSessionService({
     },
 
     listWorkGroups(): WorkGroupSummary[] {
-      const rows = db.all<{
-        id: string;
-        workGroupJson: string | null;
-        archivedAt: string | null;
-        settledAt: string | null;
-      }>(
-        "select id, work_group_json as workGroupJson, archived_at as archivedAt, settled_at as settledAt from terminal_sessions where work_group_json is not null and archived_at is null",
-      );
+      const rows = readWorkGroupRows(false);
       const byId = new Map<string, WorkGroupSummary>();
       for (const row of rows) {
-        const group = parseSessionWorkGroupJson(row.workGroupJson);
-        if (!group) continue;
+        const group = row.group;
         let entry = byId.get(group.id);
         if (!entry) {
           entry = { group, sessionIds: [], activeCount: 0, totalCount: 0 };

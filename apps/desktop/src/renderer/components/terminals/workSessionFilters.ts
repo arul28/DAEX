@@ -103,7 +103,8 @@ export function workToolFamilyLabel(family: WorkToolFamily): string {
   return TOOL_FAMILY_LABELS[family];
 }
 
-export const UNGROUPED_WORK_GROUP_FILTER_KEY = "__ungrouped__";
+import { UNGROUPED_WORK_GROUP_KEY } from "../../../shared/workGroups";
+export const UNGROUPED_WORK_GROUP_FILTER_KEY = UNGROUPED_WORK_GROUP_KEY;
 
 export type WorkSessionFilters = {
   status: SessionFilingBucket[];
@@ -208,6 +209,7 @@ export function matchesWorkSessionFilters(
 export function activeWorkSessionFilterLabels(
   filters: WorkSessionFilters,
   machineName: (machineId: string) => string = (machineId) => machineId,
+  groupName: (groupId: string) => string = (groupId) => groupId,
 ): string[] {
   const labels: string[] = [];
   for (const bucket of WORK_STATUS_FILTERS) {
@@ -220,7 +222,7 @@ export function activeWorkSessionFilterLabels(
   if (filters.dirtyLane) labels.push("Dirty");
   for (const machineId of filters.machine) labels.push(machineName(machineId));
   for (const groupId of filters.group ?? []) {
-    labels.push(groupId === UNGROUPED_WORK_GROUP_FILTER_KEY ? "Ungrouped" : groupId);
+    labels.push(groupId === UNGROUPED_WORK_GROUP_FILTER_KEY ? "Ungrouped" : groupName(groupId));
   }
   return labels;
 }

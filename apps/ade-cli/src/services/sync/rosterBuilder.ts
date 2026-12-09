@@ -1234,6 +1234,7 @@ async function buildRosterProject(
       ?? sidecar?.orchestrationParentSessionId
       ?? cliLineage?.orchestrationParentSessionId
       ?? null;
+    const workGroup = parseSessionWorkGroupJson(row.work_group_json);
     chats.push(withoutNullFields({
       id: row.id,
       laneId: row.lane_id,
@@ -1257,9 +1258,7 @@ async function buildRosterProject(
       preview: truncatePreview(row.last_output_preview),
       settledAt: row.settled_at,
       statusNote: normalizeSessionStatusNote(row.status_note),
-      ...(parseSessionWorkGroupJson(row.work_group_json)
-        ? { workGroup: parseSessionWorkGroupJson(row.work_group_json) }
-        : {}),
+      ...(workGroup ? { workGroup } : {}),
       activityStatus,
       attentionRequestedAt: row.attention_requested_at,
       attentionMessage: row.attention_message,

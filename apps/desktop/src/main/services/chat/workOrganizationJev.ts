@@ -196,10 +196,11 @@ export function createWorkGroupAutoMatcher(deps: WorkGroupAutoMatchDeps) {
       .slice(0, WORK_GROUP_MAX_CANDIDATES);
     if (groups.length === 0) return;
 
-    const signature = `${session.title.trim()}|${groups.map((g) => `${g.group.id}:${g.group.name}`).join(",")}`;
+    const { userMessage, reply } = args.readContext();
+    const contextDigest = `${clipHead(session.statusNote ?? "", 80)}|${clipTail(reply, 160)}`;
+    const signature = `${session.title.trim()}|${contextDigest}|${groups.map((g) => `${g.group.id}:${g.group.name}`).join(",")}`;
     if (lastSignatureBySession.get(sessionId) === signature) return;
 
-    const { userMessage, reply } = args.readContext();
     const keyToGroup = new Map<string, SessionWorkGroup>();
     const criteria: Record<string, string> = {
       none: "Does not clearly belong to any existing workstream group (keep ungrouped).",
@@ -219,8 +220,6 @@ export function createWorkGroupAutoMatcher(deps: WorkGroupAutoMatchDeps) {
     ].join("\n");
 
     inFlight.add(sessionId);
-    lastSignatureBySession.set(sessionId, signature);
-    pruneMapOldest(lastSignatureBySession, MAX_TRACKED_SESSIONS);
 
     void decide({
       feature: "work_group_match",
@@ -237,6 +236,8 @@ export function createWorkGroupAutoMatcher(deps: WorkGroupAutoMatchDeps) {
     })
       .then((answers) => {
         if (!answers) return;
+        lastSignatureBySession.set(sessionId, signature);
+        pruneMapOldest(lastSignatureBySession, MAX_TRACKED_SESSIONS);
         const { choice, confidence } = answers.group;
         if (choice === "none" || confidence < WORK_GROUP_MATCH_CONFIDENCE) return;
         const matched = keyToGroup.get(choice);
@@ -245,10 +246,15 @@ export function createWorkGroupAutoMatcher(deps: WorkGroupAutoMatchDeps) {
         // Re-check right before writing so a manual group assignment always wins.
         const latest = deps.readSession(sessionId);
         if (!latest || latest.workGroup || latest.archivedAt || latest.settledAt) return;
-        if (deps.assignWorkGroup(sessionId, matched)) {
+        // Re-verify the group still exists and pick up any rename/recolor made while Jev ran.
+        const currentGroup = deps
+          .listWorkGroups()
+          .find((entry) => entry.activeCount > 0 && entry.group.id === matched.id)?.group;
+        if (!currentGroup) return;
+        if (deps.assignWorkGroup(sessionId, currentGroup)) {
           logger.info("agent_chat.work_group_auto_matched", {
             sessionId,
-            groupId: matched.id,
+            groupId: currentGroup.id,
             confidence: Number(confidence.toFixed(3)),
           });
         }

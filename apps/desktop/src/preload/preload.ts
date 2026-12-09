@@ -23,6 +23,7 @@ import type { BuiltInBrowserSaveLoginOffer } from "../shared/types/builtInBrowse
 import type { AccountProjectChangeResult, AccountProjectListResult } from "../shared/accountProject";
 import type { SavedWindowRepositoryTabs } from "../shared/windowRepositoryTabs";
 import type { ProjectDisplayNames, ProjectDisplayNameSetArgs, ProjectDisplayNameSetResult } from "../shared/types/projectDisplayName";
+import type { SessionWorkGroup, WorkGroupSummary } from "../shared/workGroups";
 import type { RemoteWorkCopyListing } from "../shared/types/remoteWork";
 import type { MachineAddress, MachineConnectOptions, MachineConnectResult } from "../shared/machineAddress";
 import type { LaneComputer, LaneFollowResult, LaneMovedEvent } from "../shared/laneComputer";
@@ -9871,7 +9872,7 @@ const adeBridge = {
     },
     setWorkGroup: async (
       sessionId: string,
-      group: import("../shared/workGroups").SessionWorkGroup | null,
+      group: SessionWorkGroup | null,
       pin?: OpenProjectBinding | null,
     ): Promise<boolean> => {
       const args = { sessionId, group };
@@ -9888,9 +9889,9 @@ const adeBridge = {
       groupId: string,
       patch: { name?: string | null; icon?: string | null; color?: string | null },
       pin?: OpenProjectBinding | null,
-    ): Promise<{ updated: number; group: import("../shared/workGroups").SessionWorkGroup | null }> => {
+    ): Promise<{ updated: number; group: SessionWorkGroup | null }> => {
       const args = { groupId, ...patch };
-      return callPinnedOrBoundRuntimeActionOr<{ updated: number; group: import("../shared/workGroups").SessionWorkGroup | null }>(
+      return callPinnedOrBoundRuntimeActionOr<{ updated: number; group: SessionWorkGroup | null }>(
         pin,
         "session",
         "updateWorkGroup",
@@ -9914,8 +9915,8 @@ const adeBridge = {
     },
     listWorkGroups: async (
       pin?: OpenProjectBinding | null,
-    ): Promise<import("../shared/workGroups").WorkGroupSummary[]> => {
-      return callPinnedOrBoundRuntimeActionOr<import("../shared/workGroups").WorkGroupSummary[]>(
+    ): Promise<WorkGroupSummary[]> => {
+      return callPinnedOrBoundRuntimeActionOr<WorkGroupSummary[]>(
         pin,
         "session",
         "listWorkGroups",

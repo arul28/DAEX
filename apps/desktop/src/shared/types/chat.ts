@@ -4053,6 +4053,7 @@ export type AgentChatSessionSummary = PersonalAttachmentRootsField & {
   crossMachineBatchApproval?: AgentChatCrossMachineBatchMoveApproval | null;
   sessionProfile?: AgentChatSessionProfile;
   title?: string | null;
+  workGroup?: SessionWorkGroup | null;
   /**
    * Pinned to the top of the personal Chats rail. Set only on rows returned by
    * `personalChats.list` / `setPinned`; Work pins live on the terminal session.

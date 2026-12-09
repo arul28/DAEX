@@ -4,7 +4,7 @@ import {
   createTitleDriftRegen,
   createWorkGroupAutoMatcher,
 } from "./workOrganizationJev";
-import { classifyMergedPrFollowUp } from "../../../shared/workGroups";
+import { classifyMergedPrFollowUp, type WorkGroupSummary } from "../../../shared/workGroups";
 import type { JevService } from "../jev/jevService";
 import type { Logger } from "../logging/logger";
 
@@ -18,9 +18,9 @@ function makeLogger(): Logger {
 }
 
 async function flushMicrotasks(): Promise<void> {
-  await Promise.resolve();
-  await Promise.resolve();
-  await Promise.resolve();
+  for (let i = 0; i < 6; i += 1) {
+    await Promise.resolve();
+  }
 }
 
 describe("workOrganizationJev contracts", () => {
@@ -119,15 +119,12 @@ describe("workOrganizationJev contracts", () => {
   it("work_group_match never overrides manual ungroup or existing group and enforces 0.80 bar", async () => {
     const logger = makeLogger();
     const assignWorkGroup = vi.fn().mockReturnValue(true);
-    const groups = [
+    const groups: WorkGroupSummary[] = [
       {
         group: { id: "wg-sentry", name: "Sentry Triage", color: "amber", icon: "bug" },
         sessionIds: ["s-a", "s-b", "s-c"],
         totalCount: 3,
         activeCount: 3,
-        needsYouCount: 1,
-        runningCount: 0,
-        mergedPrCount: 1,
       },
     ];
     let manuallyUngrouped = false;
@@ -196,6 +193,35 @@ describe("workOrganizationJev contracts", () => {
       isUnchanged: () => true,
     });
     expect(decide).toHaveBeenCalledTimes(1);
+
+    // Retries after a null (offline/disabled) Jev response instead of poisoning the signature cache
+    const flakyDecide = vi.fn()
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ group: { choice: "g_0", confidence: 0.92 } }) as unknown as JevService["decide"];
+    const retryAssign = vi.fn().mockReturnValue(true);
+    const matchRetry = createWorkGroupAutoMatcher({
+      decide: flakyDecide,
+      logger,
+      readSession: () => ({ title: "Fix brain crash", workGroup: null }),
+      isManuallyUngrouped: () => false,
+      listWorkGroups: () => groups,
+      assignWorkGroup: retryAssign,
+    });
+    matchRetry({
+      sessionId: "s-5",
+      readContext: () => ({ userMessage: "fix sentry", reply: "fixed" }),
+      isUnchanged: () => true,
+    });
+    await flushMicrotasks();
+    expect(retryAssign).not.toHaveBeenCalled();
+    matchRetry({
+      sessionId: "s-5",
+      readContext: () => ({ userMessage: "fix sentry", reply: "fixed" }),
+      isUnchanged: () => true,
+    });
+    await flushMicrotasks();
+    expect(flakyDecide).toHaveBeenCalledTimes(2);
+    expect(retryAssign).toHaveBeenCalledWith("s-5", groups[0].group);
   });
 
   it("pr_followup verdict honors deterministic blockers and falls back cleanly when Jev returns null", async () => {
@@ -259,5 +285,14 @@ describe("workOrganizationJev contracts", () => {
         jevVerdict: verdict,
       }).kind,
     ).toBe("optional_followup");
+
+    // Required post-merge cues must win even when completion text also appears
+    expect(
+      classifyMergedPrFollowUp({
+        prState: "merged",
+        prNumber: 3127,
+        lastOutputPreview: "Cleanup done. Run the migration after merge.",
+      }).kind,
+    ).toBe("required_followup");
   });
 });

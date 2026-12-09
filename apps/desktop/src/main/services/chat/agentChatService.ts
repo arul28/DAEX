@@ -22634,10 +22634,11 @@ export function createAgentChatService(args: {
   const setUserChosenGeneratedSessionTitle = async (
     managed: ManagedChatSession,
     rawTitle: string,
+    options?: { manuallyNamed?: boolean },
   ): Promise<string | null> => {
     const title = sanitizeAutoTitle(rawTitle, 72);
     if (!title) return null;
-    const appliedTitle = persistSessionTitleMetadata(managed, title, true);
+    const appliedTitle = persistSessionTitleMetadata(managed, title, options?.manuallyNamed ?? true);
     if (!appliedTitle) return null;
     const titleRevision = managed.sessionMetadataTitleRevision;
     syncCodexSessionTitle(managed, appliedTitle);
@@ -23223,8 +23224,10 @@ export function createAgentChatService(args: {
       normalizeTitle: normalizeSuggestedLaneTitle,
       // A shrug ("Insufficient context for status") keeps the row's last line.
       normalizeStatusLine: (value) => (isStatusLineNonAnswer(value) ? null : normalizeSessionStatusNote(value)),
-      applyTitle: (managed, title) =>
-        setUserChosenGeneratedSessionTitle(managed, title),
+      applyTitle: (managed, title, runOptions) =>
+        setUserChosenGeneratedSessionTitle(managed, title, {
+          manuallyNamed: !runOptions?.automatic,
+        }),
       setStatusNote: (sessionId, note) => sessionService.setStatusNote(sessionId, note),
       renameLane: (renameArgs) => laneService.rename(renameArgs),
       persistChatState: (managed) => {
@@ -27638,8 +27641,12 @@ export function createAgentChatService(args: {
     const reply = extractLatestAssistantParagraphs(entries);
     const sessionId = managed.session.id;
 
-    // 1. Title-drift gate (only when the provider isn't self-hosted and >= 2 user turns).
-    if (!sessionRunsOnSelfHostedModel(managed)) {
+    // 1. Title-drift gate (only when the provider isn't self-hosted, not Cursor Cloud, not an identity/CTO chat, and >= 2 user turns).
+    if (
+      !sessionRunsOnSelfHostedModel(managed)
+      && !cursorOwnsSessionName(managed.session.cursorCloudAgentId)
+      && !managed.session.identityKey
+    ) {
       checkTitleDrift({
         sessionId,
         userTurnCount: userEntries.length,
@@ -27752,9 +27759,25 @@ export function createAgentChatService(args: {
 
   const markSessionIdleWithFreshCache = (managed: ManagedChatSession): void => {
     const turnStartedAt = managed.session.currentTurnStartedAt;
-    setSessionIdle(managed, { idleSinceAt: nowIso() });
+    const idleAt = nowIso();
+    setSessionIdle(managed, { idleSinceAt: idleAt });
     maybeRefreshIdleStatusLine(managed, turnStartedAt);
-    runWorkOrganizationJevChecks(managed, turnStartedAt);
+    if (turnStartedAt && !lastTurnWasStopped(managed)) {
+      // Defer a tick (matching maybeRefreshIdleStatusLine) because Codex marks
+      // the chat idle just before emitting the `done` event that sets
+      // `lastTurnInterrupted`.
+      setTimeout(() => {
+        if (
+          managed.deleted
+          || lastTurnWasStopped(managed)
+          || managed.session.status !== "idle"
+          || managed.session.idleSinceAt !== idleAt
+        ) {
+          return;
+        }
+        runWorkOrganizationJevChecks(managed, turnStartedAt);
+      }, 0);
+    }
     // Auto-recording on an Apple device is owned by the turn that started it
     // (`docs/plans/apple-device-env.md` §5). This is the provider-agnostic
     // place every turn settles, so it is the only place the hook belongs.
@@ -31139,6 +31162,7 @@ export function createAgentChatService(args: {
    */
   const resetSessionActivity = (sessionId: string): void => {
     sessionService.clearSessionActivity(sessionId);
+    sessionService.setPrFollowUpVerdict?.(sessionId, null);
     managedSessions.get(sessionId)?.activityDetector?.reset();
   };
 
@@ -62101,11 +62125,20 @@ export function createAgentChatService(args: {
         const lineageParentId =
           requestedOrchestrationParentSessionId?.trim() || requestedLaunchedBySessionId?.trim() || "";
         if (lineageParentId) {
-          const parentRow = sessionService.get(lineageParentId);
+          const parentManaged = managedSessions.get(lineageParentId);
+          const parentIsIdentityOrAutomation = Boolean(
+            parentManaged?.session.identityKey
+            || parentManaged?.session.surface === "automation",
+          );
+          const parentRow = !parentIsIdentityOrAutomation ? sessionService.get(lineageParentId) : null;
           if (parentRow) {
             if (parentRow.workGroup) {
               sessionService.setWorkGroup(sessionId, parentRow.workGroup);
-            } else if (parentRow.laneId && parentRow.laneId !== laneId) {
+            } else if (
+              parentRow.laneId
+              && parentRow.laneId !== laneId
+              && !sessionService.isManuallyUngrouped?.(parentRow.id)
+            ) {
               // Auto-group cross-lane agent spawns under a shared workstream named after the parent.
               const groupName = (parentRow.title || parentRow.laneName || "Workstream").trim().slice(0, 80);
               const autoGroup = normalizeSessionWorkGroup({
@@ -84760,6 +84793,7 @@ export function createAgentChatService(args: {
       title: row.title ?? null,
       // The agent's own glanceable status line (`ade chat note`), already on the row.
       ...(row.statusNote?.trim() ? { statusNote: row.statusNote.trim() } : {}),
+      ...(row.workGroup ? { workGroup: row.workGroup } : {}),
       goal: row.goal ?? null,
       reasoningEffort: liveSession?.reasoningEffort ?? persisted?.reasoningEffort ?? null,
       // Effective, not stored: an account that forbids Fast reports Standard

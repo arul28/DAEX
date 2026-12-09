@@ -1268,43 +1268,10 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
         ...(typeof record.includeIdentity === "boolean" ? { includeIdentity: record.includeIdentity } : {}),
         ...(sessionIds ? { sessionIds } : {}),
       };
-      const sessions = agentChatService.listSessions(
+      return agentChatService.listSessions(
         laneId,
         Object.keys(options).length ? options : undefined,
       );
-      const attachWorkGroup = (payload: unknown) => {
-        if (!runtime.sessionService) return payload;
-        const enrichList = (list: unknown[]) => list.map((item) => {
-          if (!item || typeof item !== "object") return item;
-          const rec = item as Record<string, unknown>;
-          const sid = typeof rec.id === "string"
-            ? rec.id
-            : typeof rec.sessionId === "string"
-              ? rec.sessionId
-              : null;
-          if (!sid) return item;
-          const row = runtime.sessionService?.getByChatSessionId?.(sid) ?? runtime.sessionService?.get(sid) ?? null;
-          return {
-            ...rec,
-            workGroup: row?.workGroup ?? null,
-          };
-        });
-        if (Array.isArray(payload)) {
-          return enrichList(payload);
-        }
-        if (payload && typeof payload === "object" && Array.isArray((payload as { sessions?: unknown }).sessions)) {
-          const obj = payload as Record<string, unknown> & { sessions: unknown[] };
-          return {
-            ...obj,
-            sessions: enrichList(obj.sessions),
-          };
-        }
-        return payload;
-      };
-      if (sessions && typeof (sessions as Promise<unknown>).then === "function") {
-        return (sessions as Promise<unknown>).then(attachWorkGroup);
-      }
-      return attachWorkGroup(sessions);
     },
     readTranscript: async (args?: unknown) => {
       const record = readObjectActionArg(args, "chat.readTranscript");

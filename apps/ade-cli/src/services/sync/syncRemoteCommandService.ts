@@ -15,6 +15,7 @@ import { PROVIDER_LOGIN_ACCOUNT_WRITES } from "../../../../desktop/src/shared/ty
 import { parseGitHubIssueCreateInput, parseGitHubIssueUpdate } from "../../../../desktop/src/shared/laneGitHubIssue";
 import { parseLaneLinearIssueValue } from "../../../../desktop/src/shared/laneLinearIssue";
 import { isSideChatReuse } from "../../../../desktop/src/shared/sideChat";
+import { normalizeSessionWorkGroup } from "../../../../desktop/src/shared/workGroups";
 import { COPILOT_AUTO_TIER_INPUT_VALUES, normalizeCopilotAutoTier } from "../../../../desktop/src/shared/copilotAutoTier";
 import { pickKeptLaneRestoreArgs } from "../../../../desktop/src/shared/cloudKeptLaneRestore";
 import { cloudDomainEnabled } from "../../../../desktop/src/shared/adeCloud";
@@ -4994,15 +4995,64 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
     return { ok, sessionId, settleOverride: override };
   });
   register("session.setWorkGroup", { viewerAllowed: true, queueable: true }, async (payload) => {
-    const sessionId = requireString(payload.sessionId, "session.setWorkGroup requires sessionId.");
+    const singleId = typeof payload.sessionId === "string" && payload.sessionId.trim()
+      ? payload.sessionId.trim()
+      : null;
+    const multiIds = Array.isArray(payload.sessionIds)
+      ? payload.sessionIds
+        .filter((value): value is string => typeof value === "string" && value.trim().length > 0)
+        .map((value) => value.trim())
+      : [];
+    const laneId = typeof payload.laneId === "string" && payload.laneId.trim()
+      ? payload.laneId.trim()
+      : null;
+    const targetSessionIds = Array.from(new Set([...(singleId ? [singleId] : []), ...multiIds]));
+    if (targetSessionIds.length === 0 && !laneId) {
+      throw new Error("session.setWorkGroup requires sessionId, sessionIds, or laneId.");
+    }
     const rawGroup = payload.group ?? null;
-    const group = rawGroup === null
-      ? null
-      : (await import("../../../../desktop/src/shared/workGroups")).normalizeSessionWorkGroup(rawGroup);
-    if (rawGroup !== null && !group) throw new Error("session.setWorkGroup requires a valid group or null.");
-    const ok = args.sessionService.setWorkGroup(sessionId, group);
-    if (!ok) throw new Error(`Session '${sessionId}' was not found.`);
-    return { ok, sessionId, workGroup: group };
+    let group: ReturnType<typeof normalizeSessionWorkGroup> = null;
+    if (rawGroup !== null) {
+      if (typeof rawGroup === "string" && rawGroup.trim()) {
+        const trimmed = rawGroup.trim();
+        group = args.sessionService.resolveOrCreateWorkGroup({
+          ...(trimmed.startsWith("grp_") ? { id: trimmed } : { name: trimmed }),
+        });
+      } else if (typeof rawGroup === "object" && !Array.isArray(rawGroup)) {
+        const g = rawGroup as Record<string, unknown>;
+        group = args.sessionService.resolveOrCreateWorkGroup({
+          id: typeof g.id === "string" ? g.id : null,
+          name: typeof g.name === "string" ? g.name : null,
+          icon: g.icon === null ? null : (typeof g.icon === "string" ? g.icon : undefined),
+          color: g.color === null ? null : (typeof g.color === "string" ? g.color : undefined),
+        });
+      }
+      if (!group) {
+        throw new Error("session.setWorkGroup requires a valid group ({ id?, name, icon?, color? }), group name/id string, or null.");
+      }
+    }
+    const updatedSessionIds: string[] = [];
+    if (laneId) {
+      const laneUpdated = args.sessionService.setLaneWorkGroup(laneId, group);
+      if (laneUpdated.length === 0 && targetSessionIds.length === 0) {
+        throw new Error(`No active sessions found in lane '${laneId}'.`);
+      }
+      updatedSessionIds.push(...laneUpdated);
+    }
+    for (const sid of targetSessionIds) {
+      if (!args.sessionService.setWorkGroup(sid, group)) {
+        throw new Error(`Session '${sid}' was not found.`);
+      }
+      updatedSessionIds.push(sid);
+    }
+    return {
+      ok: true,
+      ...(targetSessionIds.length === 1 && !laneId ? { sessionId: targetSessionIds[0] } : {}),
+      ...(laneId ? { laneId } : {}),
+      sessionIds: Array.from(new Set(updatedSessionIds)),
+      updated: new Set(updatedSessionIds).size,
+      workGroup: group,
+    };
   });
   register("session.updateWorkGroup", { viewerAllowed: true, queueable: true }, async (payload) => {
     const groupId = requireString(payload.groupId, "session.updateWorkGroup requires groupId.");
@@ -5017,8 +5067,19 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
     const updated = args.sessionService.dissolveWorkGroup(groupId);
     return { ok: true, groupId, updated };
   });
-  register("session.listWorkGroups", { viewerAllowed: true, queueable: false }, async () =>
-    args.sessionService.listWorkGroups());
+  register("session.listWorkGroups", { viewerAllowed: true, queueable: false }, async (payload) => {
+    const list = args.sessionService.listWorkGroups();
+    const target = typeof payload?.groupId === "string" && payload.groupId.trim()
+      ? payload.groupId.trim()
+      : null;
+    if (!target) return list;
+    const lower = target.toLowerCase();
+    const match = list.find(
+      (entry) => entry.group.id === target || entry.group.name.trim().toLowerCase() === lower,
+    );
+    if (!match) throw new Error(`Workstream group '${target}' was not found.`);
+    return match;
+  });
   register("session.clearWokeMarker", { viewerAllowed: true, queueable: true }, async (payload) => {
     const sessionId = requireString(payload.sessionId, "session.clearWokeMarker requires sessionId.");
     return { ok: args.sessionService.clearWokeMarker(sessionId), sessionId };

@@ -18,7 +18,7 @@ import { useWorkSessions } from "./useWorkSessions";
 import { useChatLaunchCliDriver } from "./useChatLaunchCliDriver";
 import { SessionListPane } from "./SessionListPane";
 import { WorkGroupEditDialog, assignSessionWorkGroup } from "./WorkGroupUi";
-import type { SessionWorkGroup } from "../../../shared/workGroups";
+import { collectWorkGroups, type SessionWorkGroup } from "../../../shared/workGroups";
 import type { PressUndo } from "../../lib/pressActivation";
 import { SessionSurface, WorkViewArea } from "./WorkViewArea";
 import { WorkGridView } from "./WorkGridView";
@@ -641,7 +641,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     (
       session: TerminalSessionSummary,
       binding: OpenProjectBinding,
-      event: React.MouseEvent,
+      event: React.MouseEvent | undefined,
       visibleSessionIds: string[],
     ) => {
       // Session clicks never rebind the tab. The row already carries a complete
@@ -2411,17 +2411,11 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
    * mode, and the pane's cross-machine subscription must not run twice.
    */
   const allContextMenuWorkGroups = useMemo<SessionWorkGroup[]>(() => {
-    const byId = new Map<string, SessionWorkGroup>();
-    const absorb = (session: TerminalSessionSummary) => {
-      const g = session.workGroup;
-      if (!g) return;
-      if (!byId.has(g.id)) byId.set(g.id, g);
-    };
-    for (const s of work.sessions) absorb(s);
+    const combined: TerminalSessionSummary[] = [...work.sessions];
     for (const slice of Object.values(liveCrossMachineLanes ?? {})) {
-      for (const s of slice.sessions ?? []) absorb(s);
+      if (slice.sessions?.length) combined.push(...slice.sessions);
     }
-    return [...byId.values()].sort((a, b) => a.name.localeCompare(b.name));
+    return collectWorkGroups(combined);
   }, [liveCrossMachineLanes, work.sessions]);
 
   // A lane shared with this account, opened from the "Shared with me" group.

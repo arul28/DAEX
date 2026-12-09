@@ -1,5 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Bug,
   Check,
@@ -32,12 +31,9 @@ import {
   type WorkGroupIconKey,
 } from "../../../shared/workGroups";
 import type { OpenProjectBinding } from "../../../shared/types";
-import { useClampedFixedPosition } from "../../hooks/useClampedFixedPosition";
 import { cn } from "../ui/cn";
-import { ContextMenuSurface } from "../ui/ContextMenu";
+import { ContextMenu, type ContextMenuEntry } from "../ui/ContextMenu";
 import { Dialog } from "../ui/dialog";
-import { DESTRUCTIVE_ITEM_CLASS, MENU_ITEM_CLASS, MenuRowIcon, MenuSeparator } from "../ui/MenuSubmenu";
-import { ViewportOverlayHost } from "../ui/ViewportOverlayHost";
 import { showToast } from "../app/toast/toastStore";
 import { extractError } from "../../lib/format";
 
@@ -48,7 +44,6 @@ export const WORK_GROUP_LANE_DND_MIME = "application/x-ade-work-group-lane";
 
 export type WorkGroupDragPayload = {
   sessionId: string;
-  machineId?: string | null;
   currentGroupId?: string | null;
 };
 
@@ -116,6 +111,37 @@ export async function assignSessionWorkGroup(
   }
 }
 
+async function runAcrossUniqueBindings(
+  bindings: ReadonlyArray<OpenProjectBinding | null>,
+  actionLabel: string,
+  run: (pin: OpenProjectBinding | null) => Promise<number>,
+): Promise<number> {
+  const seen = new Set<string>();
+  let total = 0;
+  let firstError: unknown = null;
+  let failed = 0;
+  for (const pin of bindings) {
+    const key = pin?.key ?? "__local__";
+    if (seen.has(key)) continue;
+    seen.add(key);
+    try {
+      total += await run(pin ?? null);
+    } catch (error) {
+      failed += 1;
+      if (!firstError) firstError = error;
+      console.warn(`[WorkGroupUi] ${actionLabel} failed on target ${key}:`, error);
+    }
+  }
+  if (failed > 0 && firstError) {
+    showToast({
+      tone: "error",
+      title: `Could not ${actionLabel}`,
+      message: extractError(firstError),
+    });
+  }
+  return total;
+}
+
 export async function updateWorkGroupAcrossTargets(
   groupId: string,
   patch: { name?: string | null; icon?: string | null; color?: string | null },
@@ -123,20 +149,10 @@ export async function updateWorkGroupAcrossTargets(
 ): Promise<number> {
   const api = window.ade?.sessions;
   if (!api?.updateWorkGroup) return 0;
-  const seen = new Set<string>();
-  let total = 0;
-  for (const pin of bindings) {
-    const key = pin?.key ?? "__local__";
-    if (seen.has(key)) continue;
-    seen.add(key);
-    try {
-      const res = await api.updateWorkGroup(groupId, patch, pin ?? null);
-      total += res?.updated ?? 0;
-    } catch {
-      // Best-effort across remote machines; offline peers are skipped cleanly.
-    }
-  }
-  return total;
+  return runAcrossUniqueBindings(bindings, "update workstream group", async (pin) => {
+    const res = await api.updateWorkGroup(groupId, patch, pin);
+    return res?.updated ?? 0;
+  });
 }
 
 export async function dissolveWorkGroupAcrossTargets(
@@ -145,19 +161,9 @@ export async function dissolveWorkGroupAcrossTargets(
 ): Promise<number> {
   const api = window.ade?.sessions;
   if (!api?.dissolveWorkGroup) return 0;
-  const seen = new Set<string>();
-  let total = 0;
-  for (const pin of bindings) {
-    const key = pin?.key ?? "__local__";
-    if (seen.has(key)) continue;
-    seen.add(key);
-    try {
-      total += await api.dissolveWorkGroup(groupId, pin ?? null);
-    } catch {
-      // Best-effort across remote machines.
-    }
-  }
-  return total;
+  return runAcrossUniqueBindings(bindings, "ungroup threads", async (pin) => (
+    await api.dissolveWorkGroup(groupId, pin)
+  ));
 }
 
 export function WorkGroupEditDialog({
@@ -312,77 +318,47 @@ export function WorkGroupHeaderContextMenu({
   onSettleGroup: (group: SessionWorkGroup) => void;
   onDissolve: (group: SessionWorkGroup) => void;
 }) {
-  const anchor = menu ? { x: menu.x, y: menu.y } : null;
-  const { ref, position } = useClampedFixedPosition(anchor, menu?.group.id ?? "");
+  const entries = useMemo<ContextMenuEntry[]>(() => {
+    if (!menu) return [];
+    const list: ContextMenuEntry[] = [
+      {
+        kind: "item",
+        key: "edit",
+        label: "Rename / icon & color…",
+        icon: PencilSimple,
+        onSelect: () => onEdit(menu.group),
+      },
+    ];
+    if (menu.activeCount > 0) {
+      list.push({
+        kind: "item",
+        key: "settle-group",
+        label: `Settle group (${menu.activeCount})`,
+        icon: CheckCircle,
+        onSelect: () => onSettleGroup(menu.group),
+      });
+    }
+    list.push(
+      { kind: "separator", key: "sep-dissolve" },
+      {
+        kind: "item",
+        key: "dissolve",
+        label: "Ungroup all threads",
+        icon: Trash,
+        danger: true,
+        onSelect: () => onDissolve(menu.group),
+      },
+    );
+    return list;
+  }, [menu, onDissolve, onEdit, onSettleGroup]);
 
-  useEffect(() => {
-    if (!menu) return;
-    const onPointerDown = (event: PointerEvent) => {
-      if (ref.current?.contains(event.target as Node)) return;
-      onClose();
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
-    };
-    window.addEventListener("pointerdown", onPointerDown, true);
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => {
-      window.removeEventListener("pointerdown", onPointerDown, true);
-      window.removeEventListener("keydown", onKeyDown, true);
-    };
-  }, [menu, onClose, ref]);
-
-  if (!menu) return null;
-
-  const content = (
-    <ContextMenuSurface
-      menuRef={ref}
-      left={position?.left ?? menu.x}
-      top={position?.top ?? menu.y}
-      positioned={Boolean(position)}
+  return (
+    <ContextMenu
+      portal
+      menu={menu ? { x: menu.x, y: menu.y } : null}
+      entries={entries}
       onClose={onClose}
-      className="min-w-[190px]"
-    >
-      <button
-        type="button"
-        className={MENU_ITEM_CLASS}
-        onClick={() => {
-          onEdit(menu.group);
-          onClose();
-        }}
-      >
-        <MenuRowIcon icon={PencilSimple} />
-        Rename / icon &amp; color…
-      </button>
-      {menu.activeCount > 0 ? (
-        <button
-          type="button"
-          className={MENU_ITEM_CLASS}
-          onClick={() => {
-            onSettleGroup(menu.group);
-            onClose();
-          }}
-        >
-          <MenuRowIcon icon={CheckCircle} />
-          Settle group ({menu.activeCount})
-        </button>
-      ) : null}
-      <MenuSeparator />
-      <button
-        type="button"
-        className={DESTRUCTIVE_ITEM_CLASS}
-        onClick={() => {
-          onDissolve(menu.group);
-          onClose();
-        }}
-      >
-        <MenuRowIcon icon={Trash} />
-        Ungroup all threads
-      </button>
-    </ContextMenuSurface>
+      label="Workstream group actions"
+    />
   );
-
-  return typeof document !== "undefined" && document.body
-    ? createPortal(<ViewportOverlayHost layer="contextMenu">{content}</ViewportOverlayHost>, document.body)
-    : content;
 }

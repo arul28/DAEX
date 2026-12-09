@@ -85,6 +85,7 @@ import {
 import {
   buildSessionLivingBrief,
   classifyMergedPrFollowUp,
+  isLaneStatusDirty,
 } from "../../../shared/workGroups";
 import { WORK_GROUP_SESSION_DND_MIME } from "./WorkGroupUi";
 import { ToolLogo } from "./ToolLogos";
@@ -636,9 +637,8 @@ type SessionCardProps = {
     tone: "running" | "needs_you" | "done" | "muted";
     note?: string | null;
   }>;
-  /** Quick triage callbacks offered inside the Living Brief hover card on merged PR follow-ups. */
+  /** Quick triage callback offered inside the Living Brief hover card on clean merged PRs. */
   onQuickSettle?: () => void;
-  onQuickStartFollowUp?: (followUpLabel: string | null) => void;
   /**
    * Drop the status WORD from the row face, keeping the slot's hover actions.
    *
@@ -735,7 +735,6 @@ function SessionCardInner({
   laneNoteTitle = null,
   nestedSubagents,
   onQuickSettle,
-  onQuickStartFollowUp,
   activeProjectRoot,
   projectBinding,
 }: SessionCardInnerProps) {
@@ -1877,6 +1876,7 @@ function SessionCardInner({
               const fu = classifyMergedPrFollowUp({
                 prState: lanePr.state,
                 prNumber: lanePr.githubPrNumber,
+                laneIsDirty: isLaneStatusDirty(lane),
                 hasActiveWork: canonicalPhase === "running" || subagentBusy || Boolean(session.activePrWatch),
                 attentionRequestedAt: session.attentionRequestedAt ?? null,
                 attentionMessage: session.attentionMessage ?? null,
@@ -2034,18 +2034,12 @@ function SessionCardInner({
           statusDotClass: presentation ? SESSION_TONE_DOT_CLASS[presentation.tone] : null,
           workGroup: session.workGroup ?? null,
           delta: delta
-            ? { additions: delta.insertions, deletions: delta.deletions, filesChanged: delta.filesChanged }
+            ? { additions: delta.insertions, deletions: delta.deletions }
             : null,
           onSettle: onQuickSettle
             ? () => {
                 hoverCard.close();
                 onQuickSettle();
-              }
-            : null,
-          onStartFollowUp: onQuickStartFollowUp
-            ? () => {
-                hoverCard.close();
-                onQuickStartFollowUp(livingBrief.followUp.label);
               }
             : null,
         };

@@ -6,7 +6,6 @@ import {
   GitPullRequest,
   Moon,
   PencilSimple,
-  Plus,
 } from "@phosphor-icons/react";
 import type { LaneSummary, PrSummary, TerminalSessionSummary } from "../../../shared/types";
 import { cn } from "../ui/cn";
@@ -25,6 +24,7 @@ import {
   sessionActivityInstant,
 } from "../../lib/sessions";
 import {
+  UNGROUPED_WORK_GROUP_KEY,
   buildSessionLivingBrief,
   resolveWorkGroupAccentColor,
   type SessionLivingBrief,
@@ -34,6 +34,7 @@ import { laneDisplayName } from "../../../shared/laneDisplayName";
 import { lanePrStateColor, lanePrStateLabel } from "../../lib/lanePrBadge";
 import { LaneIcon } from "../ui/vcsIcons";
 import { ToolLogo } from "./ToolLogos";
+import { GRID_SESSION_DND_MIME } from "../../lib/workGrid";
 import {
   WORK_GROUP_SESSION_DND_MIME,
   WorkGroupGlyph,
@@ -59,7 +60,7 @@ export const WORK_BOARD_DND_MIME = "application/x-ade-work-board-session";
 
 export type WorkBoardMode = "status" | "groups";
 
-const UNGROUPED_COLUMN_KEY = "__ungrouped__";
+const UNGROUPED_COLUMN_KEY = UNGROUPED_WORK_GROUP_KEY;
 
 type BoardColumnSpec = {
   key: WorkBoardColumn;
@@ -121,16 +122,15 @@ export type WorkKanbanBoardCardContext = {
 export type WorkKanbanBoardProps = {
   buckets: Record<WorkBoardColumn, TerminalSessionSummary[]>;
   waitingReasons: ReadonlyMap<string, WorkBoardWaitingReason>;
-  renderCard?: (session: TerminalSessionSummary) => React.ReactNode;
-  laneAccentFor?: (session: TerminalSessionSummary) => string | null;
   onMoveSession: (session: TerminalSessionSummary, column: WorkBoardColumn) => void;
   pulsingSessionIds?: ReadonlyMap<string, string>;
+  selectedSessionId?: string | null;
+  selectedSessionIds?: ReadonlySet<string>;
   workGroups?: readonly SessionWorkGroup[];
   cardContextFor?: (session: TerminalSessionSummary) => WorkKanbanBoardCardContext;
-  onSelectSession?: (session: TerminalSessionSummary, event: React.MouseEvent) => void;
+  onSelectSession?: (session: TerminalSessionSummary, event: React.MouseEvent | React.KeyboardEvent) => void;
   onContextMenuSession?: (session: TerminalSessionSummary, event: React.MouseEvent) => void;
   onAssignWorkGroup?: (session: TerminalSessionSummary, group: SessionWorkGroup | null) => void;
-  onCreateWorkGroup?: () => void;
   onEditWorkGroup?: (group: SessionWorkGroup) => void;
   onSettleSessions?: (sessions: readonly TerminalSessionSummary[]) => void;
 };
@@ -150,12 +150,13 @@ export function WorkKanbanBoard({
   waitingReasons,
   onMoveSession,
   pulsingSessionIds,
+  selectedSessionId = null,
+  selectedSessionIds,
   workGroups = [],
   cardContextFor,
   onSelectSession,
   onContextMenuSession,
   onAssignWorkGroup,
-  onCreateWorkGroup,
   onEditWorkGroup,
   onSettleSessions,
 }: WorkKanbanBoardProps) {
@@ -296,10 +297,11 @@ export function WorkKanbanBoard({
   }, []);
 
   const canAcceptGroupDrop = useCallback(
-    (targetKey: string): boolean => {
+    (targetKey: string, externalSidebarDrag = false): boolean => {
       if (!onAssignWorkGroup) return false;
       const dragging = draggingRef.current;
-      return Boolean(dragging) && dragging?.fromGroupKey !== targetKey;
+      if (dragging) return dragging.fromGroupKey !== targetKey;
+      return externalSidebarDrag;
     },
     [onAssignWorkGroup],
   );
@@ -410,17 +412,6 @@ export function WorkKanbanBoard({
               <span>Settle {cleanMergedSessions.length} merged</span>
             </button>
           ) : null}
-          {onCreateWorkGroup ? (
-            <button
-              type="button"
-              onClick={onCreateWorkGroup}
-              data-testid="work-kanban-new-group"
-              className="inline-flex items-center gap-1 rounded-md border border-fg/[0.09] bg-fg/[0.03] px-2 py-1 text-[11px] font-medium text-muted-fg transition-colors hover:bg-fg/[0.07] hover:text-fg"
-            >
-              <Plus size={11} weight="bold" aria-hidden />
-              <span>New group</span>
-            </button>
-          ) : null}
         </div>
       </div>
 
@@ -515,6 +506,8 @@ export function WorkKanbanBoard({
                             brief={data?.brief ?? null}
                             waitingReason={waitingReasons.get(session.id) ?? null}
                             pulsing={pulsingSessionIds?.has(session.id) ?? false}
+                            selected={selectedSessionId === session.id}
+                            multiSelected={selectedSessionIds?.has(session.id) ?? false}
                             showGroupInCard
                             showStatusInCard={false}
                             onSelect={onSelectSession ? (e) => onSelectSession(session, e) : undefined}
@@ -577,10 +570,10 @@ export function WorkKanbanBoard({
                     : "color-mix(in srgb, var(--color-border) 48%, transparent)",
                 }}
                 onDragOver={(event) => {
-                  const hasMime = event.dataTransfer.types.includes(WORK_BOARD_DND_MIME)
-                    || event.dataTransfer.types.includes(WORK_GROUP_SESSION_DND_MIME);
-                  if (!hasMime) return;
-                  if (!canAcceptGroupDrop(col.key)) return;
+                  const hasBoardMime = event.dataTransfer.types.includes(WORK_BOARD_DND_MIME);
+                  const hasSidebarMime = event.dataTransfer.types.includes(WORK_GROUP_SESSION_DND_MIME);
+                  if (!hasBoardMime && !hasSidebarMime) return;
+                  if (!canAcceptGroupDrop(col.key, hasSidebarMime)) return;
                   event.preventDefault();
                   event.dataTransfer.dropEffect = "move";
                   setDragOverGroupKey((previous) => (previous === col.key ? previous : col.key));
@@ -590,11 +583,29 @@ export function WorkKanbanBoard({
                   setDragOverGroupKey((previous) => (previous === col.key ? null : previous));
                 }}
                 onDrop={(event) => {
-                  const sessionId = draggingRef.current?.sessionId
+                  let sessionId = draggingRef.current?.sessionId
                     ?? event.dataTransfer.getData(WORK_BOARD_DND_MIME);
-                  const accepted = canAcceptGroupDrop(col.key);
+                  let fromExternalSidebar = false;
+                  let externalCurrentGroupId: string | null | undefined;
+                  if (!sessionId) {
+                    const groupRaw = event.dataTransfer.getData(WORK_GROUP_SESSION_DND_MIME);
+                    if (groupRaw) {
+                      try {
+                        const parsed = JSON.parse(groupRaw) as { sessionId?: string; currentGroupId?: string | null };
+                        if (parsed?.sessionId) {
+                          sessionId = parsed.sessionId;
+                          fromExternalSidebar = true;
+                          externalCurrentGroupId = parsed.currentGroupId ?? null;
+                        }
+                      } catch {
+                        // Ignore malformed drop payloads.
+                      }
+                    }
+                  }
+                  const accepted = canAcceptGroupDrop(col.key, fromExternalSidebar);
                   endDrag();
                   if (!accepted || !sessionId || !onAssignWorkGroup) return;
+                  if (fromExternalSidebar && (externalCurrentGroupId ?? null) === (col.group?.id ?? null)) return;
                   const session = sessionById.get(sessionId);
                   if (!session) return;
                   event.preventDefault();
@@ -648,6 +659,8 @@ export function WorkKanbanBoard({
                             brief={data?.brief ?? null}
                             waitingReason={waitingReasons.get(session.id) ?? null}
                             pulsing={pulsingSessionIds?.has(session.id) ?? false}
+                            selected={selectedSessionId === session.id}
+                            multiSelected={selectedSessionIds?.has(session.id) ?? false}
                             showGroupInCard={false}
                             showStatusInCard
                             onSelect={onSelectSession ? (e) => onSelectSession(session, e) : undefined}
@@ -693,6 +706,8 @@ function BoardSessionCard({
   brief,
   waitingReason,
   pulsing,
+  selected,
+  multiSelected,
   showGroupInCard,
   showStatusInCard,
   onSelect,
@@ -707,9 +722,11 @@ function BoardSessionCard({
   brief: SessionLivingBrief | null;
   waitingReason: WorkBoardWaitingReason | null;
   pulsing: boolean;
+  selected: boolean;
+  multiSelected: boolean;
   showGroupInCard: boolean;
   showStatusInCard: boolean;
-  onSelect?: (event: React.MouseEvent) => void;
+  onSelect?: (event: React.MouseEvent | React.KeyboardEvent) => void;
   onContextMenu?: (event: React.MouseEvent) => void;
   onQuickSettle?: () => void;
   onDragStart: (sessionId: string) => void;
@@ -777,18 +794,21 @@ function BoardSessionCard({
       draggable
       data-testid={`work-board-card-${session.id}`}
       data-board-column={column}
+      data-selected={selected || multiSelected ? "true" : undefined}
+      aria-pressed={selected || multiSelected}
       data-dragging={dragging ? "true" : undefined}
       data-board-move-pending={pulsing ? "true" : undefined}
       onClick={(event) => onSelect?.(event)}
       onKeyDown={(event) => {
         if (event.key === "Enter" || event.key === " ") {
           event.preventDefault();
-          onSelect?.(event as unknown as React.MouseEvent);
+          onSelect?.(event);
         }
       }}
       onContextMenu={(event) => onContextMenu?.(event)}
       onDragStart={(event) => {
         event.dataTransfer.setData(WORK_BOARD_DND_MIME, session.id);
+        event.dataTransfer.setData(GRID_SESSION_DND_MIME, session.id);
         event.dataTransfer.setData(
           WORK_GROUP_SESSION_DND_MIME,
           JSON.stringify({
@@ -806,8 +826,9 @@ function BoardSessionCard({
       }}
       className={cn(
         "group/board-card relative flex cursor-pointer flex-col gap-2 rounded-xl border p-3 text-left transition-colors duration-100",
-        "border-fg/[0.08] bg-[color-mix(in_srgb,var(--color-fg)_2.5%,transparent)]",
-        "hover:border-fg/[0.16] hover:bg-[color-mix(in_srgb,var(--color-fg)_4.5%,transparent)]",
+        selected || multiSelected
+          ? "border-[color-mix(in_srgb,var(--color-accent)_55%,transparent)] bg-[color-mix(in_srgb,var(--color-accent)_8%,transparent)]"
+          : "border-fg/[0.08] bg-[color-mix(in_srgb,var(--color-fg)_2.5%,transparent)] hover:border-fg/[0.16] hover:bg-[color-mix(in_srgb,var(--color-fg)_4.5%,transparent)]",
         "outline-none focus-visible:border-[var(--color-accent)]",
         dragging && "opacity-45",
         pulsing && "animate-pulse",

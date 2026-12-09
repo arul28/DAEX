@@ -11,6 +11,7 @@ import type {
   TerminalSessionSummary,
 } from "../../../shared/types";
 import type { WorkBoardMoveTarget } from "../../../shared/types/chat";
+import type { SessionWorkGroup, WorkGroupSummary } from "../../../shared/workGroups";
 import type {
   SyncTerminalHistoryResponsePayload,
   SyncTerminalSnapshotPayload,
@@ -137,13 +138,17 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
     lifecycle.clear();
   }));
 
+  function invalidateSessionLists(): void {
+    // Drop any retained or in-flight listing so the refresh this triggers
+    // reads the host, not a request that started before the change.
+    commands.invalidateCache(["work.listSessions", "session.listWorkGroups"]);
+    sessionRefreshInFlight.clear();
+    sessionListGeneration += 1;
+  }
+
   infra.addDispose(
     events.on("sessionsInvalidated", () => {
-      // Drop any retained or in-flight listing so the refresh this triggers
-      // reads the host, not a request that started before the change.
-      commands.invalidateCache(["work.listSessions"]);
-      sessionRefreshInFlight.clear();
-      sessionListGeneration += 1;
+      invalidateSessionLists();
       events.emit("sessionsChanged", {
         sessionId: "__ade_web_invalidation__",
         reason: "meta-updated",
@@ -493,15 +498,17 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
     },
     setWorkGroup: async (
       sessionId: string,
-      group: import("../../../shared/workGroups").SessionWorkGroup | null,
+      group: SessionWorkGroup | null,
       pin?: RuntimePinArg,
     ) => {
       assertWebRuntimePinRoutable("sessions.setWorkGroup", pin, infra);
+      assertLifecycleAvailable("session.setWorkGroup");
       const result = await commands.call<unknown>(
         "session.setWorkGroup",
         { sessionId, group },
         mutation,
       );
+      invalidateSessionLists();
       notifySessionsChanged([sessionId]);
       return sessionLifecycleApplied(result);
     },
@@ -511,12 +518,17 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
       pin?: RuntimePinArg,
     ) => {
       assertWebRuntimePinRoutable("sessions.updateWorkGroup", pin, infra);
-      const result = await commands.call<{ updated: number; group: import("../../../shared/workGroups").SessionWorkGroup | null }>(
+      assertLifecycleAvailable("session.updateWorkGroup");
+      const result = await commands.call<{ updated: number; group: SessionWorkGroup | null }>(
         "session.updateWorkGroup",
         { groupId, ...patch },
         mutation,
       );
-      notifySessionsChanged([]);
+      invalidateSessionLists();
+      events.emit("sessionsChanged", {
+        sessionId: "__ade_web_invalidation__",
+        reason: "meta-updated",
+      });
       return result;
     },
     dissolveWorkGroup: async (
@@ -524,17 +536,22 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
       pin?: RuntimePinArg,
     ) => {
       assertWebRuntimePinRoutable("sessions.dissolveWorkGroup", pin, infra);
+      assertLifecycleAvailable("session.dissolveWorkGroup");
       const result = await commands.call<{ updated?: number } | number>(
         "session.dissolveWorkGroup",
         { groupId },
         mutation,
       );
-      notifySessionsChanged([]);
+      invalidateSessionLists();
+      events.emit("sessionsChanged", {
+        sessionId: "__ade_web_invalidation__",
+        reason: "meta-updated",
+      });
       return typeof result === "number" ? result : (result?.updated ?? 0);
     },
     listWorkGroups: async (pin?: RuntimePinArg) => {
       assertWebRuntimePinRoutable("sessions.listWorkGroups", pin, infra);
-      return commands.call<import("../../../shared/workGroups").WorkGroupSummary[]>(
+      return commands.call<WorkGroupSummary[]>(
         "session.listWorkGroups",
         {},
         { fallback: [], idempotent: true },

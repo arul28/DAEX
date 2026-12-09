@@ -398,9 +398,8 @@ export type SessionHoverCardBrief = {
   statusToneClass?: string | null;
   statusDotClass?: string | null;
   workGroup?: SessionWorkGroup | null;
-  delta?: { additions: number; deletions: number; filesChanged: number } | null;
+  delta?: { additions: number; deletions: number } | null;
   onSettle?: (() => void) | null;
-  onStartFollowUp?: (() => void) | null;
 };
 
 export function SessionHoverCard({
