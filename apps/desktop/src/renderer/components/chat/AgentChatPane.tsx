@@ -8028,8 +8028,10 @@ export function AgentChatPane({
     let tickInFlight = false;
     // A team member's transcript keeps reading while it is open: a member
     // standing by can wake at any time, and nothing else tells this view. The
-    // backoff below slows the reads while nothing changes.
-    const isRunning = subagentViewSnapshot?.status === "running" || subagentView.teamMember != null;
+    // backoff below slows the reads while nothing changes. A retired member
+    // cannot write again, so its transcript is read once.
+    const isRunning = subagentViewSnapshot?.status === "running"
+      || (subagentView.teamMember != null && subagentView.status !== "stopped");
     // The transcript is append-only, so its last message plus its length says
     // whether a re-read brought anything new. Unchanged reads back the poll off.
     let lastSignature: string | null = null;

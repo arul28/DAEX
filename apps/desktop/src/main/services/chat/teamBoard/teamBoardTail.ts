@@ -147,10 +147,10 @@ export function readSmallJsonObjectCached(file: string, maxBytes: number): Promi
   return jsonCache(file, () => readSmallJsonObject(file, maxBytes), null);
 }
 
-/** The per-file offsets a Team Board cursor carries. Unknown shapes read as no cursor. */
 /** A decoded board cursor: the team it was read for, and each feed's byte offset. */
 export type TeamBoardCursor = { team: string; files: Record<string, number> };
 
+/** A v2 cursor; any other shape, a v1 cursor included, reads as no cursor (a fresh read). */
 export function decodeTeamBoardCursor(cursor: string | null | undefined): TeamBoardCursor | null {
   if (!cursor) return null;
   try {

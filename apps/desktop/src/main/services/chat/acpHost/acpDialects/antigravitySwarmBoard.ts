@@ -291,7 +291,7 @@ async function doneAuthors(boardFile: string): Promise<Set<string>> {
           if (author) tracker.authors.add(author);
         }
       } catch {
-        // A torn line is read again after the writer finishes it.
+        // A malformed line, or the leftover piece of a skipped over-long line, is ignored.
       }
     }
     const caughtUp = delta.nextOffset === tracker.offset;
