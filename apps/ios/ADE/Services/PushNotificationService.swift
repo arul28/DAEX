@@ -101,6 +101,34 @@ final class PushNotificationService: ObservableObject {
         return AccountService.shared.isSignedIn && AccountService.shared.identity?.userId == ownerId
     }
 
+    /// A Resume from this phone is out.
+    @Published private(set) var isResumingDelivery = false
+    /// An account-scope preference write (pause, event policy, delay) is in flight.
+    @Published private(set) var isUpdatingAccountPreferences = false
+    /// Whether `/attention/account/preferences` has been read for the signed-in account.
+    @Published private(set) var accountPreferencesLoaded = false
+    /// Account-wide delivery switch (`account.notificationsEnabled`).
+    @Published private(set) var accountNotificationsEnabled = true
+    /// Per-event delivery rules (`off` / `ambient` / `notify`) for the signed-in account.
+    @Published private(set) var accountEventPolicies: [String: String] = [:]
+    /// Seconds to wait while active on a computer before escalating to the phone.
+    @Published private(set) var accountDesktopFirstDelaySeconds = 120
+    /// The owner whose pause outlived a Resume from this phone.
+    @Published private var accountWidePauseOwnerId: String?
+    /// Per-device delivery pause flag (`devices[thisPhone].deliveryEnabled`).
+    private var accountDeviceDeliveryEnabled = true
+    /// Coalesced account-scope preference changes queued while a write is in flight.
+    private var pendingAccountPreferencePatch: AccountAttentionAccountPatch?
+    private var accountPreferenceEpoch = 0
+    private var lastCompletedAccountPreferenceEpoch = 0
+    private var lastAccountPreferenceBatchSucceeded = true
+    private var accountPreferenceFlushTask: Task<Void, Never>?
+
+    /// Delivery stays paused at the account scope (not just this phone).
+    var accountDeliveryPausedAccountWide: Bool {
+        accountDeliveryPaused && (accountWidePauseOwnerId == accountDeliveryPausedOwnerId || !accountNotificationsEnabled)
+    }
+
     // MARK: - Internal state
 
     /// Latest APNs device token (hex). Held so a prefs change or Live Activity
@@ -258,6 +286,19 @@ final class PushNotificationService: ObservableObject {
         sessionMuteRetrier.cancel()
         pendingSessionMutes = [:]
         accountDeliveryPausedOwnerId = nil
+        accountWidePauseOwnerId = nil
+        accountPreferencesLoaded = false
+        accountNotificationsEnabled = true
+        accountEventPolicies = [:]
+        accountDesktopFirstDelaySeconds = 120
+        accountDeviceDeliveryEnabled = true
+        pendingAccountPreferencePatch = nil
+        accountPreferenceEpoch &+= 1
+        lastCompletedAccountPreferenceEpoch = accountPreferenceEpoch
+        lastAccountPreferenceBatchSucceeded = false
+        accountPreferenceFlushTask?.cancel()
+        accountPreferenceFlushTask = nil
+        isUpdatingAccountPreferences = false
         setAccountMutedSessions([], ownerId: nil)
         // Delivered notifications name the account's chats and quote them:
         // they leave Notification Center with the account.
@@ -539,18 +580,170 @@ final class PushNotificationService: ObservableObject {
         startSessionMuteSync()
     }
 
-    /// Re-read the account mute list, then move any per-device mutes into it
-    /// (once: each per-device entry is dropped after the account holds it).
+    /// Resumes delivery on this phone AND account-wide if paused at the account scope.
+    @discardableResult
+    func resumeDeliveryOnThisPhone() async -> Bool {
+        guard !isResumingDelivery,
+              AccountService.shared.isSignedIn,
+              let ownerId = AccountService.shared.identity?.userId else { return false }
+        isResumingDelivery = true
+        defer { isResumingDelivery = false }
+        let deviceSaved = await AccountService.shared.updateAttentionDevicePreferences(
+            deviceId: AccountService.shared.attentionDeviceId,
+            devicePreferences: ["deviceDeliveryEnabled": true]
+        )
+        guard AccountService.shared.identity?.userId == ownerId else { return false }
+        var accountSaved = true
+        if !accountNotificationsEnabled || accountWidePauseOwnerId == ownerId {
+            accountSaved = await updateAccountPreference(AccountAttentionAccountPatch(notificationsEnabled: true))
+        }
+        guard AccountService.shared.identity?.userId == ownerId else { return false }
+        await refreshAccountMutedSessions()
+        guard AccountService.shared.identity?.userId == ownerId else { return false }
+        return deviceSaved && accountSaved && !accountDeliveryPaused
+    }
+
+    @discardableResult
+    func setAccountNotificationsEnabled(_ enabled: Bool) async -> Bool {
+        await updateAccountPreference(AccountAttentionAccountPatch(notificationsEnabled: enabled))
+    }
+
+    @discardableResult
+    func setAccountEventPolicy(kind: String, policy: String) async -> Bool {
+        await updateAccountPreference(AccountAttentionAccountPatch(eventPolicies: [kind: policy]))
+    }
+
+    @discardableResult
+    func setAccountDesktopFirstDelay(_ seconds: Int) async -> Bool {
+        await updateAccountPreference(AccountAttentionAccountPatch(desktopFirstDelaySeconds: seconds))
+    }
+
+    private func updateAccountPreference(_ patch: AccountAttentionAccountPatch) async -> Bool {
+        guard AccountService.shared.isSignedIn,
+              let ownerId = AccountService.shared.identity?.userId else { return false }
+        applyOptimisticAccountPatch(patch, ownerId: ownerId)
+        accountPreferenceEpoch &+= 1
+        let targetEpoch = accountPreferenceEpoch
+        pendingAccountPreferencePatch = Self.mergeAccountPatch(pendingAccountPreferencePatch, with: patch)
+        if accountPreferenceFlushTask == nil {
+            accountPreferenceFlushTask = Task { @MainActor [weak self] in
+                await self?.drainPendingAccountPreferences(ownerId: ownerId)
+            }
+        }
+        // Always await the actual flush covering `targetEpoch` so callers like
+        // Resume observe the real server outcome rather than queue acceptance.
+        while lastCompletedAccountPreferenceEpoch < targetEpoch,
+              let task = accountPreferenceFlushTask {
+            await task.value
+        }
+        return lastCompletedAccountPreferenceEpoch >= targetEpoch && lastAccountPreferenceBatchSucceeded
+    }
+
+    private func drainPendingAccountPreferences(ownerId: String) async {
+        isUpdatingAccountPreferences = true
+        defer {
+            isUpdatingAccountPreferences = false
+            accountPreferenceFlushTask = nil
+        }
+        while let nextPatch = pendingAccountPreferencePatch {
+            let drainedEpoch = accountPreferenceEpoch
+            pendingAccountPreferencePatch = nil
+            guard !Task.isCancelled,
+                  AccountService.shared.isSignedIn,
+                  AccountService.shared.identity?.userId == ownerId else {
+                lastAccountPreferenceBatchSucceeded = false
+                lastCompletedAccountPreferenceEpoch = max(lastCompletedAccountPreferenceEpoch, drainedEpoch)
+                return
+            }
+            guard let updated = await AccountService.shared.updateAttentionAccountPreferences(nextPatch),
+                  AccountService.shared.identity?.userId == ownerId else {
+                lastAccountPreferenceBatchSucceeded = false
+                lastCompletedAccountPreferenceEpoch = max(lastCompletedAccountPreferenceEpoch, drainedEpoch)
+                if AccountService.shared.identity?.userId == ownerId {
+                    // Reconcile against the relay so partial failures never leave stale UI.
+                    await refreshAccountMutedSessions()
+                    if let remaining = pendingAccountPreferencePatch {
+                        applyOptimisticAccountPatch(remaining, ownerId: ownerId)
+                    }
+                }
+                continue
+            }
+            applyAccountDeliveryPreferences(updated, ownerId: ownerId)
+            lastAccountPreferenceBatchSucceeded = true
+            lastCompletedAccountPreferenceEpoch = max(lastCompletedAccountPreferenceEpoch, drainedEpoch)
+            if let queued = pendingAccountPreferencePatch {
+                applyOptimisticAccountPatch(queued, ownerId: ownerId)
+            }
+        }
+    }
+
+    private func applyOptimisticAccountPatch(_ patch: AccountAttentionAccountPatch, ownerId: String) {
+        if let enabled = patch.notificationsEnabled {
+            accountNotificationsEnabled = enabled
+            recomputeAccountDeliveryPaused(ownerId: ownerId)
+        }
+        if let updates = patch.eventPolicies {
+            for (k, v) in updates { accountEventPolicies[k] = v }
+        }
+        if let delay = patch.desktopFirstDelaySeconds {
+            accountDesktopFirstDelaySeconds = delay
+        }
+    }
+
+    private func recomputeAccountDeliveryPaused(ownerId: String) {
+        let paused = !accountNotificationsEnabled || !accountDeviceDeliveryEnabled
+        accountDeliveryPausedOwnerId = paused ? ownerId : nil
+        accountWidePauseOwnerId = accountNotificationsEnabled ? nil : ownerId
+    }
+
+    private static func mergeAccountPatch(
+        _ existing: AccountAttentionAccountPatch?,
+        with incoming: AccountAttentionAccountPatch
+    ) -> AccountAttentionAccountPatch {
+        guard var merged = existing else { return incoming }
+        if let enabled = incoming.notificationsEnabled {
+            merged.notificationsEnabled = enabled
+        }
+        if let delay = incoming.desktopFirstDelaySeconds {
+            merged.desktopFirstDelaySeconds = delay
+        }
+        if let policies = incoming.eventPolicies {
+            var combined = merged.eventPolicies ?? [:]
+            for (k, v) in policies { combined[k] = v }
+            merged.eventPolicies = combined
+        }
+        return merged
+    }
+
+    private func applyAccountDeliveryPreferences(
+        _ delivery: AccountAttentionDeliveryPreferences,
+        ownerId: String
+    ) {
+        accountPreferencesLoaded = true
+        accountNotificationsEnabled = delivery.accountNotificationsEnabled
+        accountDeviceDeliveryEnabled = delivery.deviceDeliveryEnabled
+        accountEventPolicies = delivery.eventPolicies
+        accountDesktopFirstDelaySeconds = delivery.desktopFirstDelaySeconds
+        accountDeliveryPausedOwnerId = delivery.notificationsPaused ? ownerId : nil
+        accountWidePauseOwnerId = delivery.accountNotificationsEnabled ? nil : ownerId
+    }
+
+    /// Re-read the account mute list and notification policies, then move any
+    /// legacy per-device mutes into the account list.
     func refreshAccountMutedSessions() async {
         guard AccountService.shared.isSignedIn,
               let ownerId = AccountService.shared.identity?.userId else { return }
         if accountMutedOwnerId != ownerId {
             pendingSessionMutes = [:]
             sessionMuteRetrier.cancel()
+            accountPreferencesLoaded = false
+            accountEventPolicies = [:]
+            accountNotificationsEnabled = true
+            accountDesktopFirstDelaySeconds = 120
         }
         guard let delivery = await AccountService.shared.fetchAttentionDeliveryPreferences(),
               AccountService.shared.identity?.userId == ownerId else { return }
-        accountDeliveryPausedOwnerId = delivery.notificationsPaused ? ownerId : nil
+        applyAccountDeliveryPreferences(delivery, ownerId: ownerId)
         applyAccountMutedSessions(delivery.mutedSessionIds, ownerId: ownerId)
         let legacy = Set(prefs.mutedSessionIds).subtracting(accountMutedSessionIds)
         for sessionId in legacy where pendingSessionMutes[sessionId] == nil {

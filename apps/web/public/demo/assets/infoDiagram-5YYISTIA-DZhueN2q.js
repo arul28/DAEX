@@ -1,0 +1,2 @@
+import{$Pt as e,HFt as t,LIt as n,RIt as r,tPt as i}from"./demo-shared-BiFPCTjW.js";var a={parse:n(async e=>{let t=await i(`info`,e);r.debug(t)},`parse`)},o={version:`11.15.0`},s={parser:a,db:{getVersion:n(()=>o.version,`getVersion`)},renderer:{draw:n((n,i,a)=>{r.debug(`rendering info diagram
+`+n);let o=e(i);t(o,100,400,!0),o.append(`g`).append(`text`).attr(`x`,100).attr(`y`,40).attr(`class`,`version`).attr(`font-size`,32).style(`text-anchor`,`middle`).text(`v${a}`)},`draw`)}};export{s as diagram};

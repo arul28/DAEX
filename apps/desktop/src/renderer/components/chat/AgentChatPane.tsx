@@ -5146,6 +5146,7 @@ export function AgentChatPane({
   emptyStateHero = null,
   emptyTranscript = null,
   aboveComposer = null,
+  inlineDraftLayout = false,
   ambientTurnContext,
 }: {
   laneId: string | null;
@@ -5291,6 +5292,12 @@ export function AgentChatPane({
   emptyTranscript?: React.ReactNode;
   /** A host's card above the composer, under ADE's own (the CTO's "Waiting on you"). */
   aboveComposer?: React.ReactNode;
+  /**
+   * The draft sits in its host's flow (the project page's widgets layout):
+   * sized to its content, with no logo, usage strip or import hint and no
+   * centring box of its own.
+   */
+  inlineDraftLayout?: boolean;
   ambientTurnContext?: () => string | null;
 }) {
   const onDraftLaunched = popupHost?.onDraftLaunched;
@@ -26890,23 +26897,23 @@ export function AgentChatPane({
                   data-chat-empty-state=""
                   initial={{ opacity: 1, scale: 1 }}
                   exit={{ opacity: 0, scale: 0.95, transition: { duration: 0.2, ease: "easeIn" } }}
-                  className="absolute inset-0 flex min-h-0 overflow-hidden"
+                  className={inlineDraftLayout ? "relative flex min-h-0" : "absolute inset-0 flex min-h-0 overflow-hidden"}
                 >
                   <div
                     style={splitChatColStyle}
-                    className="flex min-w-0 min-h-0 flex-1 basis-0 flex-col overflow-hidden"
+                    className={cn("flex min-w-0 min-h-0 flex-1 basis-0 flex-col", inlineDraftLayout ? null : "overflow-hidden")}
                   >
                     <div className={cn(
-                      "flex min-h-0 flex-1 justify-center overflow-hidden",
+                      "flex min-h-0 flex-1 justify-center",
                       // Optical lift: 100px keeps the stack slightly below the
                       // old 136px rest, so the prompt and usage sit a little lower.
-                      popupDraftLayout ? "items-start px-6 pt-4" : appPanelOpen ? "items-center px-3" : "items-center px-6 pb-[100px]",
+                      inlineDraftLayout ? null : cn("overflow-hidden", popupDraftLayout ? "items-start px-6 pt-4" : appPanelOpen ? "items-center px-3" : "items-center px-6 pb-[100px]"),
                     )}>
                       <div className={cn(
                         "flex max-h-full w-full flex-col items-center gap-3 text-center",
-                        appPanelOpen ? null : "max-w-[680px]",
+                        appPanelOpen || inlineDraftLayout ? null : "max-w-[680px]",
                       )}>
-                        {popupDraftLayout ? null : <motion.div
+                        {popupDraftLayout || inlineDraftLayout ? null : <motion.div
                           data-draft-depart="fade"
                           className={cn(
                             // The logo is the only flexible row: in a short window it absorbs the
@@ -27121,7 +27128,7 @@ export function AgentChatPane({
                           </motion.div>
                         ) : null}
 
-                        {isWorkDraftComposer && !appPanelOpen && !popupDraftLayout ? (
+                        {isWorkDraftComposer && !appPanelOpen && !popupDraftLayout && !inlineDraftLayout ? (
                           <motion.div
                             className="flex w-full shrink-0 justify-center"
                             initial={{ opacity: 0, y: 8 }}
@@ -27140,7 +27147,7 @@ export function AgentChatPane({
                             the shelf's row and overlapped it in a narrow window;
                             at the bottom it is a hint below everything it can
                             act on rather than a band cutting the stack in two. */}
-                        {onImportedSession && !appPanelOpen ? (
+                        {onImportedSession && !appPanelOpen && !inlineDraftLayout ? (
                           <ImportFloatingBadge
                             projectRoot={projectRoot}
                             disabled={!importTargetLane}

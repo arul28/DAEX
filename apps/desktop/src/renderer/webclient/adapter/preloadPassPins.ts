@@ -215,6 +215,7 @@ export const PRELOAD_PASS_PINNED_MEMBERS: Record<string, Record<string, number>>
     createFromLane: 1,
     createGitHubStack: 1,
     getActionRunsByGithub: 1,
+    getBranchRuns: 1,
     getActivityByGithub: 1,
     getCheckLog: 1,
     getChecksByGithub: 1,

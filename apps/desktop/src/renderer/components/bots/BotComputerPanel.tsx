@@ -39,6 +39,7 @@ import { ChatToolHoldStrip } from "../terminals/ToolHoldBar";
 import { useChatToolHolds, useToolHoldFeed } from "../../state/toolHoldStore";
 import { holdKindForWorkTool } from "../../lib/toolHoldActions";
 import { toolHoldNoun, type ToolHoldKind } from "../../../shared/types/toolHolds";
+import "./botPill.css";
 
 /** What `bots.call({ method: "computerView" })` answers (`screen` from homes that know it). */
 type BotComputerView = { botId: string; sessionId: string | null; laneId: string | null; toolUse: SessionToolUse[]; screen?: BotComputerScreen | null };

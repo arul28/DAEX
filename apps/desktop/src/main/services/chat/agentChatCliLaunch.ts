@@ -47,18 +47,13 @@ export type AgentChatCliLaunchDeps = {
    */
   pickAccount?: (provider: string, modelId: string | null) => string | null | undefined;
   /**
-   * Optional launch-boundary quota gate invoked after proxy preparation and
-   * provider login resolution settle the final account, right before the PTY
-   * is created, so unattended launches never run on an unchecked fallback login.
+   * Like `pickAccount`, with a rollback handle so failed launches (e.g. disk
+   * pressure refusing `ptyService.create`) release their pending balance load.
    */
-  verifyResolvedLaunchQuota?: (resolved: {
-    provider: string;
-    modelId: string | null;
-    presetId: string | null;
-    credentialId: string | null;
-    instanceId: string | null;
-    presetActive: boolean;
-  }) => void;
+  reserveAccount?: (
+    provider: string,
+    modelId: string | null,
+  ) => { instanceId: string | null | undefined; release: () => void } | null | undefined;
 };
 
 function resolveLaneWorktreePath(
@@ -148,10 +143,18 @@ export async function launchAgentChatCli(
   // caller-supplied `instanceId` is discarded when a preset plan controls the
   // launch; otherwise a named account wins, or a new-chat pick runs.
   const namedInstanceId = presetPlan ? "" : (typeof arg.instanceId === "string" ? arg.instanceId.trim() : "");
-  const pickedInstanceId = !namedInstanceId && !presetPlan && !arg.credentialId
-    ? deps.pickAccount?.(providerKey, trackedPreset?.model || arg.model || null) ?? null
+  const accountModelId = trackedPreset?.model || arg.model || null;
+  const accountReservation = !namedInstanceId && !presetPlan && !arg.credentialId
+    ? deps.reserveAccount?.(providerKey, accountModelId) ?? null
     : null;
+  const pickedInstanceId = accountReservation
+    ? (accountReservation.instanceId ?? null)
+    : (!namedInstanceId && !presetPlan && !arg.credentialId
+        ? deps.pickAccount?.(providerKey, accountModelId) ?? null
+        : null);
   const requestedInstanceId = presetPlan ? null : (namedInstanceId || pickedInstanceId);
+  let accountCommitted = false;
+  try {
   let instance = presetPlan ? null : resolveProviderInstanceForLaunch(providerKey, requestedInstanceId);
   if (instance?.id && instance.id !== providerKey && !isAdeCloudComputer()) {
     await awaitCliProviderLogin(providerKey, {
@@ -164,14 +167,6 @@ export async function launchAgentChatCli(
     // balance never double-counts this launch.
     instance = resolveProviderInstanceForLaunch(providerKey, requestedInstanceId);
   }
-  deps.verifyResolvedLaunchQuota?.({
-    provider: providerKey,
-    modelId: trackedPreset?.model || arg.model || null,
-    presetId: arg.presetId ?? null,
-    credentialId: arg.credentialId ?? null,
-    instanceId: instance?.id ?? null,
-    presetActive: Boolean(presetPlan),
-  });
   const presetTarget = arg.presetId
     ? readPresetLaunchTarget(arg.presetId, resolveMachineAdeDir())
     : null;
@@ -273,6 +268,7 @@ export async function launchAgentChatCli(
     ...(launch.droidSettings ? { droidSettings: launch.droidSettings } : {}),
     ...(resumeMetadata ? { resumeMetadata } : {}),
   });
+  accountCommitted = true;
 
   deps.logger?.info("agentChat.launchCli.created", {
     laneId,
@@ -288,4 +284,7 @@ export async function launchAgentChatCli(
     pid: result.pid,
     attachedLinearIssueIds,
   };
+  } finally {
+    if (!accountCommitted) accountReservation?.release();
+  }
 }

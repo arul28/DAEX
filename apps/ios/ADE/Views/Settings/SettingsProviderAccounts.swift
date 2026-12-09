@@ -40,6 +40,14 @@ func providerAccountRemoveMessage(hostName: String?) -> String {
   "\(Brand.name) signs this account out on \(hostName ?? "the machine") and stops using it. Adding it back starts with a fresh sign-in."
 }
 
+/// What "Remove login" does, in one line (desktop `removeOwnLogin.tsx`).
+func providerAccountRemoveLoginMessage(_ account: ProviderAccount, hostName: String?) -> String {
+  let there = hostName ?? "the machine"
+  return account.provider == "codex"
+    ? "Stays signed in on \(there). Its copies elsewhere are removed."
+    : "Stays signed in on \(there). \(Brand.name) stops using it."
+}
+
 /// What signing an account out does. The machine's own login is the one the
 /// terminal's CLI uses, so that is said (desktop `onAction` "signOut").
 func providerAccountSignOutMessage(_ account: ProviderAccount, hostName: String?) -> String {
@@ -88,12 +96,24 @@ struct SettingsProviderAccountsPage: View {
   @State private var selectedMachineId: String?
   @StateObject private var directory = ProviderAccountsMachineDirectory()
 
+  /// False leaves the machine picker off: the caller already stands on one
+  /// machine's page, so a second picker for the same thing only confuses.
+  private let showsMachinePicker: Bool
+
   /// `machineKey` opens on that machine (from its machine page); nil opens on
   /// the primary machine.
-  init(syncService: SyncService, provider: ProviderAccountProvider = .claude, machineKey: String? = nil) {
+  init(
+    syncService: SyncService,
+    provider: ProviderAccountProvider = .claude,
+    machineKey: String? = nil,
+    showsMachinePicker: Bool = true
+  ) {
     self.syncService = syncService
+    self.showsMachinePicker = showsMachinePicker
     _provider = State(initialValue: provider)
-    _selectedMachineId = State(initialValue: machineKey)
+    // Pin the machine chosen when the page opened so automatic failover cannot
+    // silently retarget an open AI accounts screen onto a different computer.
+    _selectedMachineId = State(initialValue: machineKey ?? syncService.focusedMachineKey)
   }
 
   private var primaryId: String { syncService.focusedMachineKey ?? "primary" }
@@ -137,8 +157,10 @@ struct SettingsProviderAccountsPage: View {
           machine: machine,
           store: machine.store(for: provider),
           canChange: selected.host.canChangeProviderAccounts,
-          machines: choices.map(\.option),
-          selectedMachineId: Binding(get: { selected.option.id }, set: { selectedMachineId = $0 })
+          machines: showsMachinePicker ? choices.map(\.option) : [],
+          selectedMachineId: showsMachinePicker
+            ? Binding(get: { selected.option.id }, set: { selectedMachineId = $0 })
+            : nil
         )
         .id(machine.id)
       }
@@ -213,6 +235,7 @@ struct ProviderAccountsScreen: View {
   @State private var signIn: ProviderAccountSignInRoute?
   @State private var removing: ProviderAccount?
   @State private var signingOut: ProviderAccount?
+  @State private var removingLogin: ProviderAccount?
   @State private var toast: ADEToastMessage?
 
   var body: some View {
@@ -230,7 +253,7 @@ struct ProviderAccountsScreen: View {
         }
         if showsSmartBalance {
           routingRow(
-            "Smart balance",
+            "Smart switching",
             symbol: "arrow.triangle.branch",
             tint: .teal,
             detail: balanceDetail(enabled: store.settings?.smartBalance ?? false),
@@ -243,7 +266,7 @@ struct ProviderAccountsScreen: View {
             "Auto-start 5-hour windows",
             symbol: "timer",
             tint: .amber,
-            detail: ProviderAccountRoutingCopy.autoStart,
+            detail: ProviderAccountRoutingCopy.autoStartShort,
             isOn: store.settings?.autoStartWindows ?? false
           ) { value in Task { await store.setAutoStartWindows(value) } }
           .adeSettingsListRow()
@@ -291,15 +314,34 @@ struct ProviderAccountsScreen: View {
             }
           }
           .swipeActions(edge: .trailing) {
-            if canChange, !account.isDefault, !account.isMachineLogin {
+            if canChange, account.canRemove {
               Button(role: .destructive) { removing = account } label: { Label("Remove", systemImage: "trash") }
             }
-            if canChange, !account.isDefault, account.hasLogin {
+            if canChange, account.canRemoveLogin, store.canRemoveOwnLogin {
+              Button(role: .destructive) { removingLogin = account } label: { Label("Remove login", systemImage: "eye.slash") }
+            }
+            if canChange, account.canSignOut {
               Button { signingOut = account } label: { Label("Sign out", systemImage: "rectangle.portrait.and.arrow.right") }
                 .tint(ADEColor.warning)
             }
           }
           .adeContextMenu { contextMenu(account) }
+        }
+        if store.settings?.ownLoginRemoved == true {
+          HStack(spacing: 6) {
+            Image(systemName: "eye.slash")
+            Text("A removed login is hidden")
+              .lineLimit(1)
+            Spacer(minLength: 8)
+            if canChange {
+              Button("Use again") { useOwnLoginAgain() }
+                .buttonStyle(.plain)
+                .foregroundStyle(ADEColor.accent)
+            }
+          }
+          .font(.system(size: 13))
+          .foregroundStyle(ADEColor.textSecondary)
+          .adeSettingsListRow()
         }
         if canChange, store.loaded {
           // No name to type: the account shows as the email it signs in with.
@@ -377,6 +419,30 @@ struct ProviderAccountsScreen: View {
     } message: {
       Text(signingOut.map { providerAccountSignOutMessage($0, hostName: machine.name) } ?? "")
     }
+    .confirmationDialog(
+      "Remove \(removingLogin?.displayName ?? "login")?",
+      isPresented: Binding(get: { removingLogin != nil }, set: { if !$0 { removingLogin = nil } }),
+      titleVisibility: .visible
+    ) {
+      Button("Remove", role: .destructive) {
+        guard let account = removingLogin else { return }
+        removingLogin = nil
+        Task {
+          if await store.removeOwnLogin(account) {
+            toast = ADEToastMessage(text: "Removed \(account.displayName)")
+          }
+        }
+      }
+      Button("Cancel", role: .cancel) { removingLogin = nil }
+    } message: {
+      Text(removingLogin.map { providerAccountRemoveLoginMessage($0, hostName: machine.name) } ?? "")
+    }
+  }
+
+  private func useOwnLoginAgain() {
+    Task {
+      if await store.restoreOwnLogin() { ADEHaptics.success() }
+    }
   }
 
   /// Smart balance means something with two logins to spread chats over. It
@@ -401,31 +467,35 @@ struct ProviderAccountsScreen: View {
         Text(title)
           .font(.system(size: 15))
           .foregroundStyle(ADEColor.textPrimary)
+          .fixedSize(horizontal: false, vertical: true)
         Text(detail)
           .font(.system(size: 12.5))
           .foregroundStyle(ADEColor.textSecondary)
           .fixedSize(horizontal: false, vertical: true)
       }
+      // The text takes the row's width before the switch does, and wraps as
+      // far as it needs: nothing here is ever cut to "…".
       .layoutPriority(1)
-      Spacer(minLength: 8)
+      .frame(maxWidth: .infinity, alignment: .leading)
       Toggle(title, isOn: Binding(get: { isOn }, set: set))
         .labelsHidden()
         .tint(ADEColor.accent)
         .disabled(!canChange || store.settings == nil)
     }
     .accessibilityElement(children: .combine)
+    .accessibilityLabel(title)
   }
 
   private func balanceDetail(enabled: Bool) -> String {
     if enabled {
       if store.accounts.filter(\.canTakeChats).count < 2 {
-        return "Add a second signed-in account to spread chats across them."
+        return "Sign in a second account to spread chats across them."
       }
       let next = store.accounts.first(where: isBalanceNext).map { " Next: \($0.displayName)." } ?? ""
-      return ProviderAccountRoutingCopy.smartBalanceOn + next
+      return ProviderAccountRoutingCopy.smartBalanceOnShort + next
     }
     let fallback = store.accounts.first(where: \.isDefault)?.displayName ?? "the account marked New chats"
-    return "New chats use \(fallback). Swipe right on an account to use it instead."
+    return "New chats use \(fallback). Swipe right on another to use it."
   }
 
   private var footerText: String {
@@ -441,16 +511,19 @@ struct ProviderAccountsScreen: View {
       Button { signIn = ProviderAccountSignInRoute(account: account) } label: {
         Label(account.hasLogin ? "Sign in again" : "Sign in", systemImage: "person.badge.key")
       }
-      // The host refuses both on the default, and Remove on the machine's own login.
-      if !account.isDefault {
+      let removesLogin = account.canRemoveLogin && store.canRemoveOwnLogin
+      if account.canSignOut || account.canRemove || removesLogin {
         Divider()
-        if account.hasLogin {
+        if account.canSignOut {
           Button(role: .destructive) { signingOut = account } label: {
             Label("Sign out", systemImage: "rectangle.portrait.and.arrow.right")
           }
         }
-        if !account.isMachineLogin {
+        if account.canRemove {
           Button(role: .destructive) { removing = account } label: { Label("Remove", systemImage: "trash") }
+        }
+        if removesLogin {
+          Button(role: .destructive) { removingLogin = account } label: { Label("Remove login…", systemImage: "eye.slash") }
         }
       }
     }
@@ -620,6 +693,7 @@ struct ProviderAccountDetailPage: View {
   @Environment(\.dismiss) private var dismiss
   @State private var confirmRemove = false
   @State private var confirmSignOut = false
+  @State private var confirmRemoveLogin = false
 
   var body: some View {
     Group {
@@ -714,14 +788,17 @@ struct ProviderAccountDetailPage: View {
           }
         }
 
-        // The host refuses both on the default, and Remove on the machine's own login.
-        if canChange, !account.isDefault, account.hasLogin || !account.isMachineLogin {
+        let removesLogin = account.canRemoveLogin && store.canRemoveOwnLogin
+        if canChange, account.canSignOut || account.canRemove || removesLogin {
           ADESettingsRows {
-            if account.hasLogin {
+            if account.canSignOut {
               ADESettingsActionRow(title: "Sign out", destructive: true) { confirmSignOut = true }
             }
-            if !account.isMachineLogin {
+            if account.canRemove {
               ADESettingsActionRow(title: "Remove account", destructive: true) { confirmRemove = true }
+            }
+            if removesLogin {
+              ADESettingsActionRow(title: "Remove login", destructive: true) { confirmRemoveLogin = true }
             }
           }
         }
@@ -748,6 +825,16 @@ struct ProviderAccountDetailPage: View {
       Button("Cancel", role: .cancel) {}
     } message: {
       Text(providerAccountSignOutMessage(account, hostName: machine.name))
+    }
+    .confirmationDialog("Remove \(account.displayName)?", isPresented: $confirmRemoveLogin, titleVisibility: .visible) {
+      Button("Remove", role: .destructive) {
+        Task {
+          if await store.removeOwnLogin(account) { dismiss() }
+        }
+      }
+      Button("Cancel", role: .cancel) {}
+    } message: {
+      Text(providerAccountRemoveLoginMessage(account, hostName: machine.name))
     }
   }
 

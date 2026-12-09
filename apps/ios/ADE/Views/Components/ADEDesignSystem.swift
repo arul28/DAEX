@@ -527,6 +527,8 @@ enum ADEColor {
     "moonshot": 0x1F1F1F,
     "copilot": 0x8B5CF6,
     "github-copilot": 0x8B5CF6,
+    "devin": 0x181C25,
+    "antigravity": 0x3186FF,
   ]
 
   /// Resolve the chat-surface accent for a session. Precedence: explicit hex

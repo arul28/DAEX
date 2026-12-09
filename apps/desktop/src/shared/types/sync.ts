@@ -1,4 +1,5 @@
 import type { SessionToolUse } from "../sessionToolUse";
+import type { SessionWorkGroup } from "../workGroups";
 import type {
   AgentChatCodexApprovalPolicy,
   AgentChatCodexConfigSource,
@@ -1444,6 +1445,7 @@ export type SyncRosterChat = {
    */
   settledAt?: string | null;
   statusNote?: string | null;
+  workGroup?: SessionWorkGroup | null;
   activityStatus?: SessionActivityReport | null;
   attentionRequestedAt?: string | null;
   attentionMessage?: string | null;
@@ -3120,6 +3122,8 @@ export const PROVIDER_ACCOUNT_REMOTE_COMMANDS = {
   rename: "controller",
   setDefault: "controller",
   dismissReplaced: "controller",
+  removeOwnLogin: "controller",
+  restoreOwnLogin: "controller",
   setSettings: "controller",
   loginStart: "controller",
   loginSubmitCode: "controller",
@@ -3247,6 +3251,10 @@ export type SyncRemoteCommandAction =
   | "session.wakeSession"
   | "session.wakeSessions"
   | "session.setSettleOverride"
+  | "session.setWorkGroup"
+  | "session.updateWorkGroup"
+  | "session.dissolveWorkGroup"
+  | "session.listWorkGroups"
   | "session.moveOnBoard"
   | "session.undoBoardMove"
   | "session.clearWokeMarker"
@@ -3648,6 +3656,7 @@ export type SyncRemoteCommandAction =
   | "prs.getFilesByGithub"
   | "prs.getCommitsByGithub"
   | "prs.getActionRunsByGithub"
+  | "prs.getBranchRuns"
   | "prs.getActivityByGithub"
   | "prs.getStatusByGithub"
   | "prs.getChecksByGithub"

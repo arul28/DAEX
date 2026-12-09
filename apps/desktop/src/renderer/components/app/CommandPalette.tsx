@@ -131,6 +131,7 @@ import {
 } from "../../state/appStore";
 import { useStore } from "zustand";
 import { openStartChatDraft } from "../../lib/workDraft";
+import { openNewChatPageEditor } from "../projectDashboard/openPageEditor";
 import { cn } from "../ui/cn";
 import { Z_LAYERS } from "../ui/zLayers";
 import { DIALOG_SCRIM_STYLE } from "../ui/dialog/Dialog";
@@ -965,6 +966,16 @@ export function CommandPalette({
             null,
           );
           navigate("/work");
+        },
+      },
+      {
+        id: "action-edit-new-chat-page",
+        title: "Edit the new chat page",
+        hint: "Widgets, layout and look for this project's new chat page",
+        keywords: ["customize", "dashboard", "widgets", "project page", "layout"],
+        group: "Actions",
+        run: () => {
+          openNewChatPageEditor();
         },
       },
       {

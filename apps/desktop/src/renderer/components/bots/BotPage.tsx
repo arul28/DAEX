@@ -523,6 +523,7 @@ function BotPageBody({
                   bot={bot}
                   home={home}
                   bridge={bridge}
+                  projectPin={bot.kind === "cto" && home.live ? projectPin : null}
                   sessionId={home.live ? sessionId : null}
                   liveSummary={liveSummary}
                   section={section}

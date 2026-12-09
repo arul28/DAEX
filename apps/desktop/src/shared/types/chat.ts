@@ -27,6 +27,7 @@ import type { ClaudePromptCache } from "../claudePromptCache";
 import type { ClaudePluginUiSnapshot } from "../claudePluginUi";
 import type { CopilotShellAuthPrompt } from "../copilotShellAuth";
 import type { SessionActivePrWatch } from "../prWatch";
+import type { SessionWorkGroup } from "../workGroups";
 import type { AgentChatFallbackChain, AgentChatFallbackChainState, AgentChatPortableFallbackPlace } from "../chatFallbackChain";
 import type { ModelId, UpdateChatContinueHold } from "./core";
 import type { CtoCapabilityMode } from "./cto";
@@ -4052,6 +4053,7 @@ export type AgentChatSessionSummary = PersonalAttachmentRootsField & {
   crossMachineBatchApproval?: AgentChatCrossMachineBatchMoveApproval | null;
   sessionProfile?: AgentChatSessionProfile;
   title?: string | null;
+  workGroup?: SessionWorkGroup | null;
   /**
    * Pinned to the top of the personal Chats rail. Set only on rows returned by
    * `personalChats.list` / `setPinned`; Work pins live on the terminal session.
@@ -4369,6 +4371,7 @@ export type AgentChatSessionSummary = PersonalAttachmentRootsField & {
 export type AdeChatSessionSummaryActionResult = AgentChatSessionSummary & {
   timeZone: string;
   activityStatus?: SessionActivityReport | null;
+  workGroup?: SessionWorkGroup | null;
 };
 
 export type AgentChatTranscriptEntry = {
@@ -5247,8 +5250,6 @@ export type AgentChatCreateArgs = PersonalAttachmentRootsField & {
   personalProfile?: AgentChatPersonalProfile;
   automationId?: string | null;
   automationRunId?: string | null;
-  /** Set by a cross-machine unattended CTO spawn so the destination machine enforces its own weekly-quota brake. */
-  unattendedRemoteSpawn?: boolean;
   openInUi?: boolean;
   requestedCwd?: string;
   runtimeMode?: AgentChatRuntimeMode;
@@ -5262,6 +5263,8 @@ export type AgentChatCreateArgs = PersonalAttachmentRootsField & {
   // Spawn lineage — set when one chat spawns another.
   orchestrationParentSessionId?: string;
   spawnKind?: AgentChatSpawnKind;
+  /** Optional workstream group to join on creation. */
+  workGroup?: SessionWorkGroup | null;
   /**
    * `--no-parent`: the calling agent asked for a separate top-level chat, so
    * its chat is not recorded as the launcher. Only removes a link; the link
@@ -5577,8 +5580,6 @@ export type AgentChatHandoffArgs = {
   targetLaneId?: string | null;
   /** Optional user-authored note appended to the handoff prompt. Blank notes are ignored. */
   handoffNote?: string | null;
-  /** Optional provider instance to pin for brief or cross-provider handoffs (native forks always stay on the source account). */
-  targetInstanceId?: string | null;
   /**
    * Fork only: keep the conversation through this finished turn and drop the
    * later ones ("Fork from here"). Omitted, or the latest turn, forks the

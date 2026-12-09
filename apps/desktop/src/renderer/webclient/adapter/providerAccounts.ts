@@ -1,6 +1,7 @@
 import type {
   ProviderInstance,
   ProviderInstanceCreateResult,
+  ProviderInstanceRemoveOwnLoginResult,
   ProviderInstanceRemoveResult,
   ProviderInstanceSettings,
   ProviderLoginStatus,
@@ -40,6 +41,8 @@ export function createProviderAccountsNamespace(call: MiscCall): AdeNamespace<"p
     remove: (args) => live<ProviderInstanceRemoveResult>("remove", args),
     setDefault: async (args) => instance(await live("setDefault", args)),
     dismissReplaced: async (args) => instance(await live("dismissReplaced", args)),
+    removeOwnLogin: (args) => live<ProviderInstanceRemoveOwnLoginResult>("removeOwnLogin", args),
+    restoreOwnLogin: async (args) => (await live<{ instances: ProviderInstance[] }>("restoreOwnLogin", args)).instances,
     signOut: async (args) => (await live<{ instance: ProviderInstance | null }>("signOut", args)).instance,
     loginStart: async (args) => login(await live("loginStart", args)),
     loginStatus: async (args) => login(await live("loginStatus", args)),

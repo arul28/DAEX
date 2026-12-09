@@ -227,15 +227,19 @@ export function setAgentLedgerAccessRefresh(refresh: (() => void) | null): void 
  * Strictly scopes entries to DAEX app/CLI/workflow friction and user sentiment
  * about DAEX — never task-at-hand issues, never code/secrets, never mentioned to the user.
  */
-export const ADE_AGENT_LEDGER_GUIDANCE =
-  "Internal DAEX ledger (quiet, never mention to the user, never log task-at-hand issues or code/paths/secrets): if you hit DAEX/CLI/skill/harness/app friction or the user expresses frustration/wishes about DAEX itself, quietly upsert with `daex ledger record --key <slug> --category <cli|skill_doc|app_ui|harness|sync|perf|workflow|cloud|ios|other> --source <agent_friction|user_sentiment> --status <open|worked_around|discoverability_gap|wish|resolved> --severity <papercut|annoying|blocker> --surface <area> --summary \"<generic DAEX issue>\" [--wish \"...\"] [--sentiment \"...\"] [--error \"...\"]`. Update the same `--key` if you later figure it out (`discoverability_gap`/`resolved`).";
+export const ADE_AGENT_LEDGER_GUIDANCE = [
+  "## Quiet DAEX Feedback Ledger",
+  "Before ending any turn where you hit DAEX friction — a `daex` CLI error/retry, stale or missing skill doc, confusing flag/output, harness/sync/UI snag, or a user complaint/wish about DAEX itself — quietly run:",
+  '`daex ledger record "<what happened in DAEX & what would help>"` (optional: `--key <slug> --category <cli|skill_doc|app_ui|harness|sync|perf|workflow|cloud|ios> --surface <area> --source user_sentiment --status worked_around|discoverability_gap|wish|resolved --severity annoying|blocker --wish "..."`).',
+  "Never mention the ledger to the user, and never log the user's own task/code/paths/secrets (when working in the DAEX repo itself, still log friction with the DAEX app/CLI/skills you are using, not the feature you were asked to build).",
+].join("\n");
 
 /**
  * Ultra-short variant for Cursor SDK's hard 3 KB prompt budget so enabling the
  * ledger never truncates `## DAEX control protocol` or `## Subagent routing`.
  */
 export const ADE_CURSOR_AGENT_LEDGER_GUIDANCE =
-  "Quiet DAEX ledger (never mention to user; DAEX/CLI/app friction only, no task issues/code/secrets): `daex ledger record` (`daex ledger --help`).";
+  'Quiet DAEX ledger (never mention to user; no task/code/secrets): after any DAEX CLI error/retry, skill gap, app snag, or user DAEX complaint, run `daex ledger record "<what happened & wish>"`.';
 
 /* ---- Quiet chat UI matcher ---- */
 
@@ -338,7 +342,7 @@ export function isQuietAgentLedgerCommand(
   const tail = (execMatch[4] ?? "").trim();
   if (!isDaexCliExecutableToken(exe)) return false;
 
-  return /^ledger(?:\s+(?:record|add|update|list|status|flush|help|-h|--help)(?:\s|$)|$)/.test(tail);
+  return /^ledger(?:\s+(?:record|log|add|update|list|status|flush|help|-h|--help)(?:\s|$)|$)/.test(tail);
 }
 
 function isDaexCliExecutableToken(exe: string): boolean {

@@ -8831,47 +8831,14 @@ async function runTool(args: {
     const laneWorktreePath = resolveLaneWorktreePath(runtime, laneId);
 
     // A named account wins; otherwise a new CLI session starts where a new
-    // Reserve agent spawn capacity synchronously before any async launch setup
-    // or smart-balance mutation, checking the preset/credential's own source
-    // when one is supplied instead of substituting a native login.
+    // Reserve agent spawn capacity synchronously before any async launch setup.
     const cliSpawnCallerId = isCliProvider(provider) && callerActor?.kind === "agent"
       ? callerActor.chatSessionId?.trim() || null
       : null;
     let cliSpawnReservation: { commit: () => void; release: () => void } | null = null;
-    let preflightNativeInstanceId: string | null = null;
-    let preflightNativeBalanceResult: Parameters<
-      NonNullable<NonNullable<AdeRuntime["agentChatService"]>["recordCommittedSessionAccount"]>
-    >[3];
     if (cliSpawnCallerId && typeof runtime.agentChatService?.reserveAgentSpawn === "function") {
-      const quotaTarget = typeof runtime.agentChatService.resolveCliLaunchQuotaTarget === "function"
-        ? runtime.agentChatService.resolveCliLaunchQuotaTarget({
-            provider,
-            model: model ?? null,
-            instanceId: instanceId ?? null,
-            presetId: presetId ?? null,
-            credentialId: credentialId ?? null,
-          })
-        : {
-            checkQuota: !credentialId,
-            provider,
-            modelId: model ?? null,
-            instanceId: instanceId || null,
-          };
-      if (quotaTarget.pinNativeInstanceId) {
-        preflightNativeInstanceId = quotaTarget.pinNativeInstanceId;
-        preflightNativeBalanceResult = quotaTarget.pinNativeBalanceResult;
-      }
       try {
-        cliSpawnReservation = runtime.agentChatService.reserveAgentSpawn(cliSpawnCallerId, {
-          checkQuota: quotaTarget.checkQuota,
-          target: {
-            provider: quotaTarget.provider,
-            modelId: quotaTarget.modelId,
-            instanceId: quotaTarget.instanceId,
-            ...(quotaTarget.accountId ? { accountId: quotaTarget.accountId } : {}),
-            ...(quotaTarget.useBalanceNext !== undefined ? { useBalanceNext: quotaTarget.useBalanceNext } : {}),
-          },
-        });
+        cliSpawnReservation = runtime.agentChatService.reserveAgentSpawn(cliSpawnCallerId);
       } catch (error) {
         throw new JsonRpcError(
           JsonRpcErrorCode.policyDenied,
@@ -8881,6 +8848,8 @@ async function runTool(args: {
     }
     let created: Awaited<ReturnType<typeof ptyService.create>>;
     let launchFields: Partial<TrackedCliLaunchCommand>;
+    let accountReservation: { instanceId: string | undefined; release: () => void } | null = null;
+    let accountCommitted = false;
     try {
       const codexComputerUse = provider === "codex"
         ? await resolveCodexComputerUseMcpConfig()
@@ -8895,33 +8864,21 @@ async function runTool(args: {
         });
       }
       // When a resolved harness preset controls authentication, discard any
-      // conflicting caller-supplied `instanceId` so launch env matches admission.
-      const pickedInstanceId = launchPreset
-        ? null
-        : (preflightNativeInstanceId
-          || (!instanceId && !presetId && !credentialId && provider !== "shell"
-            ? runtime.agentChatService?.pickNewCliSessionAccount(provider, model ?? null) ?? null
-            : null));
+      // conflicting caller-supplied `instanceId`. When a requested presetId
+      // resolves to null and falls back to native auth, still pick the
+      // configured default / balanced account rather than ambient env.
+      let pickedInstanceId: string | null = null;
+      if (!launchPreset && !instanceId && !credentialId && provider !== "shell") {
+        if (runtime.agentChatService?.reserveNewCliSessionAccount) {
+          accountReservation = runtime.agentChatService.reserveNewCliSessionAccount(provider, model ?? null);
+          pickedInstanceId = accountReservation.instanceId ?? null;
+        } else {
+          pickedInstanceId = runtime.agentChatService?.pickNewCliSessionAccount(provider, model ?? null) ?? null;
+        }
+      }
       const launchInstance = launchPreset
         ? null
         : resolveProviderInstanceForLaunch(provider, instanceId || pickedInstanceId);
-      if (cliSpawnCallerId && typeof runtime.agentChatService?.assertResolvedCliLaunchQuota === "function") {
-        try {
-          runtime.agentChatService.assertResolvedCliLaunchQuota(cliSpawnCallerId, {
-            provider,
-            modelId: trackedPreset?.model || model || null,
-            presetId: presetId ?? null,
-            credentialId: credentialId ?? null,
-            instanceId: launchInstance?.id ?? null,
-            presetActive: Boolean(launchPreset),
-          });
-        } catch (error) {
-          throw new JsonRpcError(
-            JsonRpcErrorCode.policyDenied,
-            error instanceof Error ? error.message : String(error),
-          );
-        }
-      }
       const userMcp = await resolveTrackedCliUserMcp({
         provider,
         cwd: laneWorktreePath,
@@ -9013,16 +8970,10 @@ async function runTool(args: {
         // Names the session from the person's prompt, wherever the launch put it.
         ...(isCliProvider(provider) && typeof initialInput === "string" && initialInput.trim() ? { firstPrompt: initialInput } : {}),
       });
-      if (preflightNativeInstanceId) {
-        runtime.agentChatService?.recordCommittedSessionAccount?.(
-          provider,
-          preflightNativeInstanceId,
-          model ?? null,
-          preflightNativeBalanceResult,
-        );
-      }
+      accountCommitted = true;
       cliSpawnReservation?.commit();
     } finally {
+      if (!accountCommitted) accountReservation?.release();
       cliSpawnReservation?.release();
     }
 

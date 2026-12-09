@@ -42,7 +42,6 @@ import {
   type CtoProofBroker,
 } from "../../cto/ctoProofShare";
 import { CLOUD_TIER_IDS, type CloudTierId } from "../../../../shared/cloudTiers";
-import { defaultProviderInstanceId, isProviderInstanceProvider } from "../../../../shared/types/providerInstances";
 import type { ArmChatWaitArgs, ChatWaiter } from "../../../../shared/chatWait";
 import { z } from "zod";
 import { getModelById, resolveModelDescriptor, resolveChatProviderForDescriptor } from "../../../../shared/modelRegistry";
@@ -439,19 +438,13 @@ export interface CtoOperatorToolDeps {
   /** DAEX Scouts: `listBots`, `askBot`, `createBot`. Absent: those tools answer that scouts are not available here. */
   bots?: CtoBotToolDeps | null;
   /**
-   * The circuit breaker in front of `spawnChat` and `createLane`: live-spawn
-   * caps, duplicate titles, unattended burst and daily caps, and the
-   * weekly-quota gate (`cto/ctoSpawnGuard.ts`). Absent: no guard (preview).
+   * Emergency runaway circuit breaker in front of `spawnChat` and `createLane`:
+   * live-spawn caps, duplicate titles, and unattended burst/daily caps
+   * (`cto/ctoSpawnGuard.ts`). Absent: no guard (preview).
    */
   spawnGuard?: CtoSpawnGuard | null;
   /** True only while this turn answers a message the person typed. Falls back to `bots.personAskedThisTurn`. */
   personAskedThisTurn?: (() => boolean) | null;
-  /** Resolves this machine's configured default provider instance id, when available. */
-  resolveDefaultProviderInstanceId?: ((provider: string) => string | null) | null;
-  /** Checks whether an explicit provider instance id still exists on this machine. */
-  providerInstanceExists?: ((provider: string, instanceId: string) => boolean) | null;
-  /** Checks whether a caller-supplied API credential id resolves to a usable stored key on this machine. */
-  hasUsableApiCredential?: ((provider: string, credentialId: string) => boolean) | null;
 }
 
 /**
@@ -468,9 +461,6 @@ export type CtoScoutToolDeps = Pick<
   | "bots"
   | "spawnGuard"
   | "personAskedThisTurn"
-  | "resolveDefaultProviderInstanceId"
-  | "providerInstanceExists"
-  | "hasUsableApiCredential"
 >;
 
 /** What the scout tools need from the host (the chat service and the scouts registry). */
@@ -1040,7 +1030,7 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
    * and the usage snapshot. A read that fails counts as nothing found, so a
    * broken read never blocks work; the kv counts still hold.
    */
-  const spawnGuardFacts = async (withUsage: boolean): Promise<CtoSpawnFacts> => {
+  const spawnGuardFacts = async (): Promise<CtoSpawnFacts> => {
     const read = async <T>(what: string, fn: () => Promise<T> | T, fallback: T): Promise<T> => {
       try {
         return await fn();
@@ -1049,12 +1039,9 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
         return fallback;
       }
     };
-    const [chats, lanes, usage] = await Promise.all([
+    const [chats, lanes] = await Promise.all([
       read("chats", () => deps.listChats(undefined, { includeIdentity: false, includeArchived: false }), [] as AgentChatSessionSummary[]),
       read("lanes", async () => await deps.laneService.list({ includeArchived: false, includeStatus: false }), null),
-      withUsage && deps.usageService
-        ? read("usage", async () => await deps.usageService!.getUsageSnapshot(), null)
-        : Promise.resolve(null),
     ]);
     const primaryLaneIds = new Set<string>([deps.defaultLaneId, ...(lanes ?? []).filter((lane) => lane.laneType === "primary").map((lane) => lane.id)]);
     const personAsked = deps.personAskedThisTurn ?? deps.bots?.personAskedThisTurn ?? null;
@@ -1068,7 +1055,6 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
       }),
       liveLanes: lanes?.map((lane) => ({ id: lane.id, name: lane.name, createdAtMs: Date.parse(lane.createdAt) })) ?? null,
       personAskedThisTurn: personAsked ? personAsked() : null,
-      usage,
     };
   };
 
@@ -1079,7 +1065,7 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
    */
   const guardedSpawn = async (
     request: CtoSpawnRequest,
-    spawn: (admission: { unattended: boolean; noteCreatedLane: (laneId: string) => void }) => Promise<Record<string, unknown>>,
+    spawn: (admission: { noteCreatedLane: (laneId: string) => void }) => Promise<Record<string, unknown>>,
   ): Promise<Record<string, unknown> | CtoSpawnRefusal> => {
     const guard = deps.spawnGuard;
     let newlyCreatedLaneId: string | null = null;
@@ -1087,15 +1073,15 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
       const trimmed = id.trim();
       if (trimmed) newlyCreatedLaneId = trimmed;
     };
-    if (!guard) return await spawn({ unattended: false, noteCreatedLane });
-    const facts = await spawnGuardFacts(request.tool === "spawnChat" && !request.remote && !request.skipQuotaCheck);
+    if (!guard) return await spawn({ noteCreatedLane });
+    const facts = await spawnGuardFacts();
     const reservation = guard.reserve
       ? guard.reserve({ ctoSessionId: deps.currentSessionId, request, facts })
       : null;
     const decision = reservation ?? guard.check({ ctoSessionId: deps.currentSessionId, request, facts });
     if (!decision.allowed) return ctoSpawnRefusal(decision);
     try {
-      const result = await spawn({ unattended: decision.unattended, noteCreatedLane });
+      const result = await spawn({ noteCreatedLane });
       const lane = result.lane && typeof result.lane === "object" ? result.lane as { id?: unknown } : null;
       const laneId = typeof result.laneId === "string" ? result.laneId : typeof lane?.id === "string" ? lane.id : null;
       const sessionId = typeof result.sessionId === "string" ? result.sessionId : null;
@@ -1482,9 +1468,6 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
       }
       const isRemote = isCloud || Boolean(resolvedRemoteTarget);
       const trimmedLaneId = laneId?.trim() || "";
-      const trimmedCredentialId = credentialId?.trim() || "";
-      const usesApiCredential = !isRemote && Boolean(trimmedCredentialId)
-        && Boolean(deps.hasUsableApiCredential?.(resolved.provider, trimmedCredentialId));
       // Classify local read-only helpers from the resolved destination and
       // execution lane — naming the current machine still routes locally and
       // reuses the primary lane, so it must hit the helper cap too.
@@ -1502,29 +1485,15 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
           // Best-effort primary lookup; defaultLaneId check already ran above.
         }
       }
-      let resolvedDefaultInstanceId: string | null = null;
-      let resolvedInstanceExists: boolean | null = null;
-      if (!isRemote && !usesApiCredential && isProviderInstanceProvider(resolved.provider)) {
-        resolvedDefaultInstanceId = deps.resolveDefaultProviderInstanceId?.(resolved.provider)
-          ?? defaultProviderInstanceId(resolved.provider);
-        if (instanceId?.trim() && deps.providerInstanceExists) {
-          resolvedInstanceExists = deps.providerInstanceExists(resolved.provider, instanceId.trim());
-        }
-      }
       return await guardedSpawn({
         tool: "spawnChat",
         title: title?.trim() || null,
         modelId: selectedModelId,
-        provider: resolved.provider,
-        instanceId: instanceId ?? null,
-        defaultInstanceId: resolvedDefaultInstanceId,
-        instanceExists: resolvedInstanceExists,
-        skipQuotaCheck: usesApiCredential,
         targetLaneId: !isRemote ? (trimmedLaneId || null) : null,
         // A read-only helper in the CTO's own workspace: no new worktree.
         readOnlyHelper: isPrimaryHelperTarget,
         remote: isRemote,
-      }, async ({ unattended, noteCreatedLane }) => {
+      }, async ({ noteCreatedLane }) => {
         let createdLaneId: string | null = null;
         let createdSessionId: string | null = null;
         let createdSessionLaneId: string | null = null;
@@ -1591,7 +1560,6 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
                 droidPermissionMode,
                 ...(instanceId ? { instanceId } : {}),
                 ...(credentialId ? { credentialId } : {}),
-                unattended,
                 checkBackMinutes,
               });
             }

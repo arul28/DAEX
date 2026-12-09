@@ -46,7 +46,7 @@ export const CTO_STALL_MAX_AGE_MS = 24 * 60 * 60_000;
 /** The least time between two nudges to the same CTO. */
 export const CTO_STALL_NUDGE_GAP_MS = 5 * 60_000;
 /** Nudges in a row with no message from the person before the judge stops waking the CTO. */
-export const MAX_CONSECUTIVE_UNATTENDED_NUDGES = 5;
+export const MAX_CONSECUTIVE_UNATTENDED_NUDGES = 15;
 /** The gap after `count` nudges in a row with no message from the person: 5, 10, 20, 40, 80 min. */
 export function ctoStallNudgeGapMs(count: number): number {
   return CTO_STALL_NUDGE_GAP_MS * 2 ** Math.min(Math.max(0, count), 4);

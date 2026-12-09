@@ -147,7 +147,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
   },
   pr: {
     read: [
-      "getActionRuns", "getActionRunsByGithub", "getActivity",
+      "getActionRuns", "getActionRunsByGithub", "getBranchRuns", "getActivity",
       "getActivityByGithub", "getWorkflowGraph", "getCheckLog", "getChecks", "getChecksByGithub",
       "getStatusByGithub", "getComments", "getCommentsByGithub", "getCommits",
       "getCommitsByGithub", "getConflictAnalysis", "getDetail", "getDetailBundle",
@@ -313,13 +313,13 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
     live: "all",
     read: [
       "get", "getDelta", "getLifecycleSettings", "list",
-      "readTranscriptTail",
+      "listWorkGroups", "readTranscriptTail",
     ],
     write: [
-      "backfillDeltas", "clearWokeMarker", "deleteSession", "moveOnBoard",
+      "backfillDeltas", "clearWokeMarker", "deleteSession", "dissolveWorkGroup", "moveOnBoard",
       "reportCliTurnSignal", "requestSessionAttention", "setSessionActivity", "setSessionStatusNote",
-      "setSettleOverride", "undoBoardMove", "snoozeSession", "snoozeSessions", "settleSession",
-      "settleSessions", "updateLifecycleSettings", "unsettleSession", "unsettleSessions",
+      "setSettleOverride", "setWorkGroup", "undoBoardMove", "snoozeSession", "snoozeSessions", "settleSession",
+      "settleSessions", "updateLifecycleSettings", "updateWorkGroup", "unsettleSession", "unsettleSessions",
       "updateMeta", "wakeSession", "wakeSessions",
     ],
   },
@@ -817,8 +817,8 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "list", "loginStatus", "getSettings",
     ],
     write: [
-      "create", "remove", "signOut", "rename", "setDefault", "setAccent", "dismissReplaced", "loginStart",
-      "loginSubmitCode", "loginCancel", "setSettings", "loginCommand", "refresh",
+      "create", "remove", "signOut", "rename", "setDefault", "setAccent", "dismissReplaced", "removeOwnLogin",
+      "restoreOwnLogin", "loginStart", "loginSubmitCode", "loginCancel", "setSettings", "loginCommand", "refresh",
     ],
   },
   provider_logins: {

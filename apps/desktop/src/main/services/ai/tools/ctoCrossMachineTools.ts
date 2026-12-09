@@ -231,8 +231,6 @@ export type CtoRemoteChatSpawn = {
   instanceId?: string;
   credentialId?: string;
   checkBackMinutes?: number;
-  /** True when the home CTO spawned this remote chat unattended so the destination enforces its own weekly quota brake. */
-  unattended?: boolean;
 };
 
 const NOT_REACHABLE = "Other machines are not reachable from this runtime.";
@@ -381,7 +379,6 @@ export function createCtoCrossMachineToolKit(deps: CtoCrossMachineToolDeps) {
         ...(args.droidPermissionMode !== undefined ? { droidPermissionMode: args.droidPermissionMode } : {}),
         ...(args.instanceId ? { instanceId: args.instanceId } : {}),
         ...(args.credentialId ? { credentialId: args.credentialId } : {}),
-        ...(args.unattended ? { unattendedRemoteSpawn: true } : {}),
         surface: "work",
         sessionProfile: "workflow",
       },

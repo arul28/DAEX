@@ -38,30 +38,23 @@
  *   crossMachineAvailable?  the home's runtime can reach other machines.
  *   home?                   `{ machineName, onChange }` when the account has
  *                           more than one machine; omitted otherwise.
- *   initialSection?         open on this topic (e.g. "memory" for "See all").
+ *   section, onSectionChange the open topic (e.g. "memory" for "See all");
+ *                           the caller owns it.
  *   onBack                  close settings.
  *   active?                 the CTO tab is on screen (gates the sidebar portal).
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowLeft,
   ArrowsClockwise,
   Brain,
   Notebook,
+  Palette,
   Scroll,
 } from "@phosphor-icons/react";
 import {
   type AgentChatCopilotAutoTier,
   type AgentChatCopilotContextTier,
-  CTO_AVATAR_EYES,
-  CTO_AVATAR_SHAPES,
-  CTO_PERSONALITIES,
-  type CtoAvatarEyes,
-  type CtoAvatarLook,
-  type CtoAvatarShape,
-  type CtoAvatarState,
   type CtoIdentity,
-  type CtoPersonality,
   type OpenProjectBinding,
 } from "../../../shared/types";
 import type {
@@ -78,23 +71,22 @@ import {
   ModernRow,
   ModernRows,
   ModernSection,
-  SavedFlash,
-  SettingsSegmented,
   SettingsToggle,
-  useSavedFlash,
+  type SettingsTone,
 } from "../settings/primitives";
 import { ModelPicker } from "../shared/ModelPicker/ModelPicker";
 import { ReasoningEffortPicker } from "../shared/ModelPicker/ReasoningEffortPicker";
 import { CtoAccountPicker } from "./CtoAccountPicker";
-import { ProjectSidebarSlot, useHasProjectSidebar } from "../app/projectSidebar/ProjectSidebarSlot";
+import { ProjectSidebarSlot, useCloseSidebarDrawer, useHasProjectSidebar } from "../app/projectSidebar/ProjectSidebarSlot";
 import { useFastModeEnabled } from "../../lib/fastModePolicy";
 import { ipcErrorMessage } from "../../lib/format";
-import { cn } from "../ui/cn";
-import { CtoAvatar, CTO_AVATAR_BLIP_MS } from "./avatar/CtoAvatar";
-import { CTO_AVATAR_SWATCHES, normalizeHexColor, resolveCtoAvatarLook } from "./avatar/ctoAvatarLook";
+import { resolveCtoAvatarLook } from "./avatar/ctoAvatarLook";
 import { CtoMemoryPanel } from "./CtoMemoryPanel";
 import { CtoPromptPreview } from "./CtoPromptPreview";
 import { CtoRoutineRows } from "./CtoRoutineRows";
+import { ScoutSettingsRail, type ScoutSettingsNavEntry } from "./ScoutSettingsRail";
+import { LookPane } from "./CtoLookPane";
+import type { BotHomeBadge } from "../bots/botSettingsSections";
 import { AutosaveTextArea, CTO_SETTINGS_GROUP } from "./ctoSettingsUi";
 import {
   CTO_ELIGIBLE_PROVIDERS_COPY,
@@ -103,22 +95,24 @@ import {
 } from "./useCtoModelOptions";
 import { CtoContextWindowRow, CtoFusionProfileRow } from "./CtoCopilotRows";
 import { BRAND } from "../../../shared/brand";
-import type { BotLook, BotSummary } from "../../../shared/types/bots";
-import { botLookToLegacyAvatar } from "../../../shared/botRegistry";
-import { BotAvatar } from "../bots/avatar/BotAvatar";
-import { botAnimalLabel, BotLookEditor } from "../bots/avatar/BotLookPicker";
-import { writeBotLook } from "../bots/avatar/botLookRegistry";
-import { botAnimalTrait, botLookTintVar } from "../bots/botTheme";
+import type { BotSummary } from "../../../shared/types/bots";
+import { botLookTintVar } from "../bots/botTheme";
 import { ctoLookAccent, type CtoDrawnLook } from "./ctoLook";
 import { useCtoHomeBridge } from "./ctoHomeBridge";
+import "../settings/settingsSidebar.css";
+import "../bots/avatar/botLookPicker.css";
+import "./scoutSettings.css";
 
 export type CtoSettingsSection = "look" | "brain" | "memory" | "routines" | "instructions";
 
-/** A section a scout's settings add after the CTO's own (Project, Notifications, Delete). */
+/** A section a scout's settings add after the core sections (Computer, Project, Notifications, Delete). */
 export type CtoSettingsExtraSection = {
   id: string;
   label: string;
+  description?: string;
   icon: React.ReactNode;
+  tone?: SettingsTone;
+  group?: "workspace" | "danger";
   render: () => React.ReactNode;
   /** Drawn in the danger colour (Delete). */
   danger?: boolean;
@@ -138,7 +132,7 @@ export type CtoSettingsPageProps = {
    */
   bot?: BotSummary | null;
   /** Compact home badge rendered on the scout identity card in the settings rail. */
-  botHomeBadge?: { label: string; tone: "live" | "cloud" | "warn" } | null;
+  botHomeBadge?: BotHomeBadge | null;
   pin: OpenProjectBinding | null;
   identity: CtoIdentity | null;
   sessionId: string | null;
@@ -175,7 +169,10 @@ export type CtoSettingsPageProps = {
   onIdentityChange: (patch: CtoIdentityPatch) => Promise<void>;
   crossMachineAvailable?: boolean;
   home?: { machineName: string; onChange: () => void } | null;
-  initialSection?: CtoSettingsSection | string;
+  /** The open section; the caller owns it (CTO state, a scout's route). */
+  section: CtoSettingsSection | string;
+  /** Called when the person picks another section. */
+  onSectionChange: (section: string) => void;
   onBack: () => void;
   /**
    * The name to show and edit (a scout's registry name). Absent: the
@@ -191,408 +188,7 @@ export type CtoSettingsPageProps = {
   paneOverride?: (section: CtoSettingsSection) => React.ReactNode | undefined;
   /** No fallback chain editor (a scout's chat is not reached by a pin). */
   hideFallbackChain?: boolean;
-  /** Called when the section changes (a scout's settings route follows it). */
-  onSectionChange?: (section: string) => void;
 };
-
-const SHAPE_LABELS: Record<CtoAvatarShape, string> = {
-  pebble: "Pebble", bean: "Bean", spark: "Spark", chip: "Chip", drop: "Drop", cloud: "Cloud", hex: "Hex",
-};
-const EYE_LABELS: Record<CtoAvatarEyes, string> = {
-  caret: "Caret", round: "Round", visor: "Visor", pixel: "Pixel",
-};
-const PERSONALITY_COPY: Record<CtoPersonality, { title: string; example: string }> = {
-  focused: {
-    title: "Focused",
-    example: "Fixed. A race in the login test; fix is on auth-fix.",
-  },
-  friendly: {
-    title: "Friendly",
-    example: "Good news: the login flake was a race. The fix is ready.",
-  },
-  playful: {
-    title: "Playful",
-    example: "Caught it! A sneaky race in the login test. Fix is up.",
-  },
-};
-const PREVIEW_STATES: ReadonlyArray<{ state: CtoAvatarState; label: string }> = [
-  { state: "idle", label: "Idle" },
-  { state: "working", label: "Working" },
-  { state: "thinking", label: "Thinking" },
-  { state: "waiting", label: "Waiting" },
-  { state: "asleep", label: "Asleep" },
-  { state: "happy", label: "Happy" },
-  { state: "error", label: "Error" },
-];
-const LOOK_SAVE_DELAY_MS = 450;
-
-/* ── Look ── */
-
-/**
- * Patches queued from several controls, sent together once the person stops
- * for a moment. `pending` is true while anything is queued or in flight, so
- * an identity echo cannot overwrite a choice that has not landed yet.
- */
-function useQueuedIdentitySave(onIdentityChange: CtoSettingsPageProps["onIdentityChange"]) {
-  const queuedRef = useRef<CtoIdentityPatch>({});
-  const timerRef = useRef<number | null>(null);
-  const inFlightRef = useRef(false);
-  const { state, flash, fail } = useSavedFlash();
-
-  const flush = useCallback(async () => {
-    timerRef.current = null;
-    if (inFlightRef.current) {
-      timerRef.current = window.setTimeout(() => void flush(), LOOK_SAVE_DELAY_MS);
-      return;
-    }
-    const patch = queuedRef.current;
-    queuedRef.current = {};
-    if (Object.keys(patch).length === 0) return;
-    inFlightRef.current = true;
-    try {
-      await onIdentityChange(patch);
-      flash();
-    } catch (err) {
-      fail(ipcErrorMessage(err) || "Couldn't save.");
-    } finally {
-      inFlightRef.current = false;
-    }
-  }, [fail, flash, onIdentityChange]);
-
-  const queue = useCallback((patch: CtoIdentityPatch) => {
-    queuedRef.current = { ...queuedRef.current, ...patch };
-    if (timerRef.current != null) window.clearTimeout(timerRef.current);
-    timerRef.current = window.setTimeout(() => void flush(), LOOK_SAVE_DELAY_MS);
-  }, [flush]);
-
-  useEffect(() => () => {
-    // Leaving the pane sends what is queued rather than dropping it.
-    if (timerRef.current != null) {
-      window.clearTimeout(timerRef.current);
-      void flush();
-    }
-  }, [flush]);
-
-  const isPending = () => timerRef.current != null || inFlightRef.current;
-  return { queue, state, isPending };
-}
-
-function LookTile({
-  active,
-  label,
-  onSelect,
-  children,
-}: {
-  active: boolean;
-  label: string;
-  onSelect: () => void;
-  children: React.ReactNode;
-}) {
-  return (
-    <button
-      type="button"
-      className="ade-ap-choice"
-      data-active={active ? "true" : undefined}
-      aria-pressed={active}
-      onClick={onSelect}
-    >
-      <span className="flex items-center justify-center pb-1 pt-3">{children}</span>
-      <span className="pb-2.5 text-center text-[11.5px] font-medium text-[var(--kit-text-2)]">{label}</span>
-    </button>
-  );
-}
-
-const TILE_GRID: React.CSSProperties = {
-  display: "grid",
-  gridTemplateColumns: "repeat(auto-fill, minmax(78px, 1fr))",
-  gap: 8,
-  marginTop: 10,
-};
-
-/**
- * An animal look's save: the scout's registry record first (what every
- * client draws), then the old avatar mapped from it, so an older client that
- * draws only shapes shows the nearest shape and colour, and the page accent
- * follows. Queued like the other Look changes.
- */
-function useQueuedBotLookSave(bot: BotSummary | null | undefined, queueIdentity: (patch: CtoIdentityPatch) => void, baseAvatar: CtoAvatarLook | null | undefined) {
-  const timerRef = useRef<number | null>(null);
-  const pendingRef = useRef<BotLook | null>(null);
-  const botRef = useRef(bot);
-  botRef.current = bot;
-  const { state, flash, fail } = useSavedFlash();
-  const flush = useCallback(async () => {
-    timerRef.current = null;
-    const look = pendingRef.current;
-    const current = botRef.current;
-    pendingRef.current = null;
-    if (!look || !current) return;
-    try {
-      await writeBotLook(current, look);
-      flash();
-    } catch (err) {
-      fail(ipcErrorMessage(err) || "Couldn't save.");
-    }
-  }, [fail, flash]);
-  const save = useCallback((look: BotLook) => {
-    pendingRef.current = look;
-    queueIdentity({ avatar: botLookToLegacyAvatar(look, baseAvatar) });
-    if (timerRef.current != null) window.clearTimeout(timerRef.current);
-    timerRef.current = window.setTimeout(() => void flush(), LOOK_SAVE_DELAY_MS);
-  }, [baseAvatar, flush, queueIdentity]);
-  useEffect(() => () => {
-    if (timerRef.current != null) {
-      window.clearTimeout(timerRef.current);
-      void flush();
-    }
-  }, [flush]);
-  return { save, state };
-}
-
-function LookPane({
-  identity,
-  bot,
-  nameOverride,
-  onIdentityChange,
-}: {
-  identity: CtoIdentity | null;
-  bot?: BotSummary | null;
-  /** A scout's registry name: shown and followed instead of the identity's. */
-  nameOverride?: string | null;
-  onIdentityChange: CtoSettingsPageProps["onIdentityChange"];
-}) {
-  const storedName = nameOverride ?? identity?.name ?? "";
-  const { queue, state: saveState, isPending } = useQueuedIdentitySave(onIdentityChange);
-  const botSave = useQueuedBotLookSave(bot, queue, identity?.avatar);
-  const [botLook, setBotLook] = useState<BotLook | null>(bot?.look ?? null);
-  const botLookKey = bot ? `${bot.look.animal}:${bot.look.color}:${bot.look.skin ?? "natural"}` : "";
-  useEffect(() => {
-    setBotLook(bot?.look ?? null);
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on the look's values
-  }, [botLookKey]);
-  const [look, setLook] = useState<CtoAvatarLook>(() => resolveCtoAvatarLook(identity?.avatar));
-  const [name, setName] = useState(storedName);
-  const [personality, setPersonality] = useState<CtoPersonality>(identity?.personality ?? "focused");
-  const isSwatch = CTO_AVATAR_SWATCHES.some((swatch) => swatch.color === look.color);
-  const [hexDraft, setHexDraft] = useState(isSwatch ? "" : look.color);
-  const [preview, setPreview] = useState<{ state: CtoAvatarState; key: number }>({ state: "idle", key: 0 });
-
-  // Follow the stored identity (another device, the CTO itself) unless a
-  // change made here has not landed yet.
-  const avatarKey = JSON.stringify(identity?.avatar ?? null);
-  useEffect(() => {
-    if (isPending()) return;
-    const next = resolveCtoAvatarLook(identity?.avatar);
-    setLook(next);
-    setPersonality(identity?.personality ?? "focused");
-    setName((current) => (document.activeElement?.id === "cto-name" ? current : storedName));
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on the identity's values
-  }, [avatarKey, identity?.personality, storedName]);
-
-  // The two once-only states hand back to idle after they play.
-  useEffect(() => {
-    if (preview.state !== "happy" && preview.state !== "error") return undefined;
-    const timer = window.setTimeout(() => setPreview((current) => ({ ...current, state: "idle" })), CTO_AVATAR_BLIP_MS);
-    return () => window.clearTimeout(timer);
-  }, [preview]);
-
-  const changeLook = (patch: Partial<CtoAvatarLook>) => {
-    const next = { ...look, ...patch };
-    setLook(next);
-    queue({ avatar: next });
-  };
-
-  const displayName = name.trim() || (nameOverride != null ? BRAND.BOT_NOUN : "CTO");
-
-  return (
-    <ModernPage>
-      <ModernSection
-        group={CTO_SETTINGS_GROUP}
-        anchor="cto.look"
-        title="Look"
-        actions={<SavedFlash state={botLook && botSave.state.kind !== "idle" ? botSave.state : saveState} />}
-      >
-        {botLook ? (
-          <BotLookEditor
-            look={botLook}
-            onChange={(next) => {
-              setBotLook(next);
-              botSave.save(next);
-            }}
-            name={name}
-            onNameChange={(next) => {
-              setName(next);
-              const trimmed = next.trim();
-              if (trimmed) queue({ name: trimmed });
-            }}
-            namePlaceholder={nameOverride != null ? BRAND.BOT_NOUN : "CTO"}
-            nameMaxLength={40}
-            nameInputId="cto-name"
-          />
-        ) : (
-        <>
-        <div
-          className="flex flex-col items-center gap-4 rounded-[var(--radius-lg)] border border-[var(--kit-panel-edge)] px-4 pb-4 pt-8"
-          style={{
-            background: `radial-gradient(ellipse 60% 70% at 50% 62%, color-mix(in srgb, ${look.color} 13%, transparent), transparent 70%), var(--kit-panel-bg)`,
-          }}
-        >
-          <CtoAvatar
-            key={preview.key}
-            look={look}
-            state={preview.state}
-            size={132}
-            motion="live"
-            title={`${displayName}, ${preview.state}`}
-          />
-          <div className="max-w-full truncate text-[15px] font-semibold text-fg">{displayName}</div>
-          <div className="kit-seg max-w-full overflow-x-auto" data-case="sentence" role="group" aria-label="Play a state">
-            {PREVIEW_STATES.map((entry) => (
-              <button
-                key={entry.state}
-                type="button"
-                aria-pressed={preview.state === entry.state}
-                onClick={() => setPreview((current) => ({ state: entry.state, key: current.key + 1 }))}
-              >
-                {entry.label}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <ModernRows>
-          <ModernRow
-            title="Name"
-            control={
-              <input
-                id="cto-name"
-                className="kit-input"
-                style={{ width: 200 }}
-                value={name}
-                placeholder="CTO"
-                aria-label="Name"
-                maxLength={40}
-                onChange={(event) => {
-                  setName(event.target.value);
-                  const trimmed = event.target.value.trim();
-                  if (trimmed) queue({ name: trimmed });
-                }}
-              />
-            }
-          />
-          <ModernRow title="Shape">
-            <div style={TILE_GRID} role="group" aria-label="Shape">
-              {CTO_AVATAR_SHAPES.map((shape) => (
-                <LookTile key={shape} active={look.shape === shape} label={SHAPE_LABELS[shape]} onSelect={() => changeLook({ shape })}>
-                  <CtoAvatar look={{ ...look, shape }} state="idle" size={44} motion="static" />
-                </LookTile>
-              ))}
-            </div>
-          </ModernRow>
-          <ModernRow title="Colour">
-            <div className="mt-2.5 flex flex-wrap items-center gap-2.5" role="group" aria-label="Colour">
-              {CTO_AVATAR_SWATCHES.map((swatch) => {
-                const selected = swatch.color === look.color;
-                return (
-                  <button
-                    key={swatch.color}
-                    type="button"
-                    title={swatch.name}
-                    aria-label={swatch.name}
-                    aria-pressed={selected}
-                    onClick={() => {
-                      setHexDraft("");
-                      changeLook({ color: swatch.color });
-                    }}
-                    className="h-[26px] w-[26px] rounded-full transition-transform hover:scale-110 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-fg/60 motion-reduce:transition-none motion-reduce:hover:scale-100"
-                    style={{
-                      background: swatch.color,
-                      boxShadow: selected ? `0 0 0 2px var(--color-bg), 0 0 0 4px ${swatch.color}` : undefined,
-                    }}
-                  />
-                );
-              })}
-              <input
-                className="kit-input kit-num ml-1"
-                data-size="sm"
-                style={{ width: 92 }}
-                value={hexDraft}
-                placeholder="#hex"
-                aria-label="Custom colour (hex)"
-                aria-invalid={hexDraft.trim() && !normalizeHexColor(hexDraft) ? true : undefined}
-                spellCheck={false}
-                onChange={(event) => {
-                  setHexDraft(event.target.value);
-                  const color = normalizeHexColor(event.target.value);
-                  if (color) changeLook({ color });
-                }}
-              />
-            </div>
-          </ModernRow>
-          <ModernRow title="Eyes">
-            <div style={TILE_GRID} role="group" aria-label="Eyes">
-              {CTO_AVATAR_EYES.map((eyes) => (
-                <LookTile key={eyes} active={look.eyes === eyes} label={EYE_LABELS[eyes]} onSelect={() => changeLook({ eyes })}>
-                  <CtoAvatar look={{ ...look, eyes }} state="idle" size={44} motion="static" />
-                </LookTile>
-              ))}
-            </div>
-          </ModernRow>
-          <ModernRow
-            title="Energy"
-            hint="How much it moves"
-            control={
-              <SettingsSegmented
-                ariaLabel="Energy"
-                value={look.energy}
-                options={[{ value: "calm", label: "Calm" }, { value: "lively", label: "Lively" }]}
-                onChange={(energy) => {
-                  changeLook({ energy });
-                  setPreview((current) => ({ state: "working", key: current.key + 1 }));
-                }}
-              />
-            }
-          />
-        </ModernRows>
-        </>
-        )}
-      </ModernSection>
-
-      <ModernSection
-        group={CTO_SETTINGS_GROUP}
-        anchor="cto.personality"
-        title="Personality"
-        hint={`How ${displayName} talks`}
-      >
-        <div className="ade-modern-choices" role="radiogroup" aria-label="Personality">
-          {CTO_PERSONALITIES.map((value) => {
-            const copy = PERSONALITY_COPY[value];
-            const selected = personality === value;
-            return (
-              <button
-                key={value}
-                type="button"
-                role="radio"
-                aria-checked={selected}
-                className="ade-ap-choice"
-                data-active={selected ? "true" : undefined}
-                onClick={() => {
-                  setPersonality(value);
-                  queue({ personality: value });
-                }}
-              >
-                <span className="ade-modern-choice-body">
-                  <span className="ade-modern-choice-title">{copy.title}</span>
-                  <span className="ade-modern-choice-hint">“{copy.example}”</span>
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      </ModernSection>
-    </ModernPage>
-  );
-}
 
 /* ── Brain ── */
 
@@ -632,6 +228,7 @@ function BrainPane(props: CtoSettingsPageProps & { name: string }) {
   const fastModeAllowed = useFastModeEnabled();
   const [refresh, setRefresh] = useState<{ kind: "idle" | "busy" | "done" | "error"; message?: string }>({ kind: "idle" });
   const [chainEditorOpen, setChainEditorOpen] = useState(false);
+  const [crossMachineError, setCrossMachineError] = useState<string | null>(null);
 
   // The main model is the person's pick (the identity preference), not the
   // thread's: after a limit the thread can be on a backup for now.
@@ -904,12 +501,18 @@ function BrainPane(props: CtoSettingsPageProps & { name: string }) {
           {crossMachineAvailable ? (
             <ModernRow
               title="Reach my other machines"
-              hint={<span title={`${name} can list, inspect and start work on your other signed-in machines`}>Their permissions still apply</span>}
+              hint={crossMachineError
+                ? <span className="block truncate" style={{ color: "var(--kit-crit)" }} title={crossMachineError}>{crossMachineError}</span>
+                : <span title={`${name} can list, inspect and start work on your other signed-in machines`}>Their permissions still apply</span>}
               control={
                 <SettingsToggle
                   label={`Let ${name} reach my other machines`}
                   checked={crossMachineEnabled}
-                  onChange={(next) => void onIdentityChange({ crossMachineEnabled: next }).catch(() => {})}
+                  onChange={(next) => {
+                    setCrossMachineError(null);
+                    void onIdentityChange({ crossMachineEnabled: next })
+                      .catch((error) => setCrossMachineError(ipcErrorMessage(error) || "Couldn't save."));
+                  }}
                 />
               }
             />
@@ -982,95 +585,98 @@ function InstructionsPane({
 /* ── Page ── */
 
 export function CtoSettingsPage(props: CtoSettingsPageProps) {
-  const { active = true, pin, identity, sessionId, initialSection = "look", onBack, onIdentityChange, extraSections, paneOverride, onSectionChange } = props;
-  const [section, setSectionState] = useState<string>(initialSection);
+  const { active = true, pin, identity, sessionId, section, onBack, onIdentityChange, extraSections, paneOverride, onSectionChange } = props;
+  const closeSidebarDrawer = useCloseSidebarDrawer();
+  const scrollRef = useRef<HTMLDivElement | null>(null);
   const setSection = useCallback((next: string) => {
-    setSectionState(next);
-    onSectionChange?.(next);
-  }, [onSectionChange]);
+    onSectionChange(next);
+    closeSidebarDrawer?.();
+  }, [closeSidebarDrawer, onSectionChange]);
   const hasProjectSidebar = useHasProjectSidebar();
   const legacyLook = useMemo(() => resolveCtoAvatarLook(identity?.avatar), [identity?.avatar]);
   const look: CtoDrawnLook = props.bot?.look ?? legacyLook;
   const accent = props.bot ? botLookTintVar(props.bot.look) : ctoLookAccent(look);
   const name = props.name?.trim() || identity?.name?.trim() || "CTO";
 
-  useEffect(() => { setSectionState(initialSection); }, [initialSection]);
+  useEffect(() => { scrollRef.current?.scrollTo({ top: 0 }); }, [section]);
 
-  const entries: ReadonlyArray<{ id: string; label: string; icon: React.ReactNode; danger?: boolean }> = [
-    { id: "look", label: "Look", icon: <CtoAvatar look={look} state="idle" size={16} motion="static" /> },
-    { id: "brain", label: "Brain", icon: <Brain size={15} /> },
-    { id: "memory", label: "Memory", icon: <Notebook size={15} /> },
-    { id: "routines", label: "Routines", icon: <ArrowsClockwise size={15} /> },
-    { id: "instructions", label: "Instructions", icon: <Scroll size={15} /> },
-    ...(extraSections ?? []).map((extra) => ({ id: extra.id, label: extra.label, icon: extra.icon, danger: extra.danger })),
+  const entries: ReadonlyArray<ScoutSettingsNavEntry> = [
+    {
+      id: "look",
+      label: "Look",
+      description: "Name, face, colour and how it talks.",
+      icon: <Palette size={14} weight="bold" />,
+      tone: "pink",
+      group: "identity",
+    },
+    {
+      id: "instructions",
+      label: "Instructions",
+      description: "Standing guidance read on every turn.",
+      icon: <Scroll size={14} weight="bold" />,
+      tone: "violet",
+      group: "identity",
+    },
+    {
+      id: "brain",
+      label: "Brain",
+      description: "Model, reasoning, backups and context.",
+      icon: <Brain size={14} weight="bold" />,
+      tone: "blue",
+      group: "intelligence",
+    },
+    {
+      id: "memory",
+      label: "Memory",
+      description: "Rules, skills, notes, open work and archive.",
+      icon: <Notebook size={14} weight="bold" />,
+      tone: "amber",
+      group: "intelligence",
+    },
+    {
+      id: "routines",
+      label: "Routines",
+      description: "Scheduled check-ins and recurring work.",
+      icon: <ArrowsClockwise size={14} weight="bold" />,
+      tone: "green",
+      group: "intelligence",
+    },
+    ...(extraSections ?? []).map((extra): ScoutSettingsNavEntry => ({
+      id: extra.id,
+      label: extra.label,
+      description: extra.description ?? "",
+      icon: extra.icon,
+      tone: extra.tone ?? (extra.danger ? "red" : "slate"),
+      group: extra.group ?? (extra.danger ? "danger" : "workspace"),
+      danger: extra.danger,
+    })),
   ];
 
+  const activeEntry = entries.find((entry) => entry.id === section) ?? entries[0]!;
+
   const rail = (
-    <nav aria-label={`${name} settings`} className="ade-bot-settings-nav flex min-h-0 flex-1 flex-col overflow-y-auto">
-      <button
-        type="button"
-        onClick={onBack}
-        className="ade-bot-settings-back mx-2 mt-2 flex items-center gap-2 rounded-lg px-2.5 py-2 text-[12px] font-medium text-[var(--kit-text-2)] outline-none transition-colors hover:bg-[var(--kit-hover)] hover:text-fg focus-visible:ring-1 focus-visible:ring-[var(--cto-accent-line)]"
-      >
-        <ArrowLeft size={13} weight="bold" />
-        Back to chat
-      </button>
-      {props.bot ? (
-        <div className="ade-bot-settings-card" data-testid="bot-settings-identity-card">
-          <div className="ade-bot-settings-card-av">
-            <span className="ade-bot-settings-card-halo" aria-hidden />
-            <BotAvatar look={props.bot.look} size={42} hoverPlays title={`${name}, ${botAnimalLabel(props.bot.look.animal)}`} />
-          </div>
-          <div className="min-w-0 flex-1">
-            <div className="truncate text-[13px] font-semibold text-fg">{name}</div>
-            <div className="truncate text-[11px] text-[var(--kit-text-3)]">
-              {botAnimalLabel(props.bot.look.animal)} · {botAnimalTrait(props.bot.look.animal)}
-            </div>
-            {props.botHomeBadge ? (
-              <span className="ade-bot-settings-home-pill" data-tone={props.botHomeBadge.tone}>
-                {props.botHomeBadge.label}
-              </span>
-            ) : null}
-          </div>
-        </div>
-      ) : (
-        <div className="kit-rule mx-3 my-2" />
-      )}
-      <div className="ade-bot-settings-items flex flex-col gap-0.5 px-2 pb-3">
-        {entries.map((entry) => {
-          const selected = entry.id === section;
-          return (
-            <button
-              key={entry.id}
-              type="button"
-              aria-current={selected ? "page" : undefined}
-              onClick={() => setSection(entry.id)}
-              className={cn(
-                "ade-bot-settings-item flex items-center gap-2.5 rounded-lg px-2.5 py-[7px] text-left text-[12.5px] outline-none transition-colors focus-visible:ring-1 focus-visible:ring-[var(--cto-accent-line)]",
-                selected ? "is-selected font-semibold text-fg" : "font-medium text-[var(--kit-text-2)] hover:bg-[var(--kit-hover)] hover:text-fg",
-              )}
-              style={entry.danger ? { color: "var(--kit-crit)" } : undefined}
-            >
-              <span
-                className="flex h-4 w-4 shrink-0 items-center justify-center"
-                style={{ color: entry.danger ? "var(--kit-crit)" : selected ? accent : "var(--kit-text-3)" }}
-              >
-                {entry.icon}
-              </span>
-              {entry.label}
-            </button>
-          );
-        })}
-      </div>
-    </nav>
+    <ScoutSettingsRail
+      entries={entries}
+      activeId={activeEntry.id}
+      onSelect={setSection}
+      onBack={() => {
+        closeSidebarDrawer?.();
+        onBack();
+      }}
+      name={name}
+      bot={props.bot ?? null}
+      look={look}
+      accent={accent}
+      homeBadge={props.botHomeBadge ?? null}
+    />
   );
 
   const pane = (() => {
-    const extra = extraSections?.find((entry) => entry.id === section);
+    const extra = extraSections?.find((entry) => entry.id === activeEntry.id);
     if (extra) return <ModernPage>{extra.render()}</ModernPage>;
-    const override = paneOverride?.(section as CtoSettingsSection);
+    const override = paneOverride?.(activeEntry.id as CtoSettingsSection);
     if (override !== undefined) return <ModernPage>{override}</ModernPage>;
-    switch (section) {
+    switch (activeEntry.id) {
       case "look":
         return <LookPane identity={identity} bot={props.bot} nameOverride={props.name} onIdentityChange={onIdentityChange} />;
       case "brain":
@@ -1083,7 +689,7 @@ export function CtoSettingsPage(props: CtoSettingsPageProps) {
             <ModernSection
               group={CTO_SETTINGS_GROUP}
               anchor="cto.routines"
-              title="Routines"
+              title="Scheduled routines"
               hint="Ask in chat to add one"
             >
               <CtoRoutineRows sessionId={sessionId} pin={pin} variant="settings" />
@@ -1099,7 +705,7 @@ export function CtoSettingsPage(props: CtoSettingsPageProps) {
 
   return (
     <div
-      className={cn("ade-bot-settings-shell flex min-h-0 flex-1", props.bot && "ade-bot-settings-shell--scout")}
+      className="ade-scout-settings-shell"
       data-testid="cto-settings-page"
       style={{
         ["--cto-accent" as string]: accent,
@@ -1108,12 +714,16 @@ export function CtoSettingsPage(props: CtoSettingsPageProps) {
       }}
     >
       {hasProjectSidebar ? (
-        <ProjectSidebarSlot active={active}>{rail}</ProjectSidebarSlot>
+        <ProjectSidebarSlot active={active} overlay>{rail}</ProjectSidebarSlot>
       ) : (
-        <div className="ade-bot-settings-rail flex w-[224px] shrink-0 flex-col border-r border-[var(--kit-rule)]">{rail}</div>
+        <div className="ade-scout-settings-fallback-rail">{rail}</div>
       )}
-      <div className="min-w-0 flex-1 overflow-auto">
-        <div className="ade-bot-settings-body px-8 py-7" style={{ maxWidth: 780 }}>
+      <div ref={scrollRef} className="ade-scout-settings-scroll">
+        <div className="ade-scout-settings-column">
+          <header className="ade-scout-settings-header" data-ph-unmask="">
+            <h1 className="ade-settings-page-title">{activeEntry.label}</h1>
+            {activeEntry.description ? <p>{activeEntry.description}</p> : null}
+          </header>
           {pane}
         </div>
       </div>

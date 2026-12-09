@@ -479,6 +479,10 @@ export const IPC = {
   sessionsSnoozeMany: "ade.sessions.snoozeMany",
   sessionsWakeMany: "ade.sessions.wakeMany",
   sessionsSetSettleOverride: "ade.sessions.setSettleOverride",
+  sessionsSetWorkGroup: "ade.sessions.setWorkGroup",
+  sessionsUpdateWorkGroup: "ade.sessions.updateWorkGroup",
+  sessionsDissolveWorkGroup: "ade.sessions.dissolveWorkGroup",
+  sessionsListWorkGroups: "ade.sessions.listWorkGroups",
   // A Work-board drag: the lifecycle write plus the host-authored message the
   // agent reacts to, and the 5s reversal for both.
   sessionsMoveOnBoard: "ade.sessions.moveOnBoard",
@@ -971,6 +975,8 @@ export const IPC = {
   providerInstancesSetDefault: "ade.providerInstances.setDefault",
   providerInstancesSetAccent: "ade.providerInstances.setAccent",
   providerInstancesDismissReplaced: "ade.providerInstances.dismissReplaced",
+  providerInstancesRemoveOwnLogin: "ade.providerInstances.removeOwnLogin",
+  providerInstancesRestoreOwnLogin: "ade.providerInstances.restoreOwnLogin",
   providerInstancesSignOut: "ade.providerInstances.signOut",
   providerInstancesLoginStart: "ade.providerInstances.loginStart",
   providerInstancesLoginStatus: "ade.providerInstances.loginStatus",
@@ -1545,6 +1551,7 @@ export const IPC = {
   prsGetFilesByGithub: "ade.prs.getFilesByGithub",
   prsGetCommitsByGithub: "ade.prs.getCommitsByGithub",
   prsGetActionRunsByGithub: "ade.prs.getActionRunsByGithub",
+  prsGetBranchRuns: "ade.prs.getBranchRuns",
   prsGetActivityByGithub: "ade.prs.getActivityByGithub",
   prsGetStatusByGithub: "ade.prs.getStatusByGithub",
   prsGetChecksByGithub: "ade.prs.getChecksByGithub",

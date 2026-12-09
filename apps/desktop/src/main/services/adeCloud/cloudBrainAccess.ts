@@ -7,7 +7,7 @@
 import { AdeExpectedError } from "../../../shared/expectedError";
 import type { AdeAccountMachine } from "../../../shared/types/account";
 import type { CloudProvider } from "./cloudProvider";
-import { getCloudProvider, watchCloudAccessForSkills, type CloudAccessDeps } from "./cloudAccess";
+import { cloudServerFor, getCloudProvider, watchCloudAccessForSkills, type CloudAccessDeps } from "./cloudAccess";
 import { cloudInstanceForMachine, wakeCloudMachineForUse } from "./cloudSleep";
 
 /** How long a call waits on the account's computers to tell "asleep" from "offline". */
@@ -17,9 +17,12 @@ export function createCloudBrainAccess(credentials: CloudAccessDeps) {
   // The brain owns this account here, so its chats' skill listings follow it.
   watchCloudAccessForSkills(credentials);
   const client = (): Promise<CloudProvider | null> => getCloudProvider(credentials);
+  /** Direct server client (no `/cloud/access` gate) for cloud-instance-owned endpoints like `/booted`. */
+  const server = (): CloudProvider | null => cloudServerFor(credentials);
   return {
     credentials,
     client,
+    server,
     /**
      * Wakes the cloud box behind an account machine a call names. False for
      * any other machine, or with no access to ADE Cloud; throws when out of hours.

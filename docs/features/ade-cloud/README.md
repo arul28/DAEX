@@ -1709,7 +1709,10 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   or when a turn or CLI launch targets an opted-in Claude pass account.
 - Sign-ins also come down to the person's own computers that have none for that
   provider, never replacing a local one; Claude OAuth tokens never come down
-  (only an opted-in verified Claude pass). Copilot has no copy
+  (only an opted-in verified Claude pass). A login the person removed
+  from DAEX ("Remove login", account setting `providerLogins.removedOwn`,
+  one-way codes) is never captured from any computer, and a copy of it the
+  sync down wrote is taken away (`removedOwnLogins.ts`). Copilot has no copy
   of its own: on DAEX Cloud it uses the account's GitHub login
   (`integration/github-cli`), which Settings › Integrations manages.
 - **OpenCode** (`providerLoginCarry.ts`, `openCodeCarryWriter.ts`): only the
@@ -2214,8 +2217,10 @@ While one of the person's own computers is on Beta (`machines.update_track`, its
 heartbeat), every cloud computer is made on Beta, whatever started it, and a
 Stable one moves to Beta on its next wake or idle check (`accountOnBeta`,
 `followAccountTrack`); it never moves back.
-Each brain start posts `POST /cloud/instances/:id/booted`; no report in 15
-minutes rolls back once to `previous_template`. Automatic updates ride a free
+Each brain start posts `POST /cloud/instances/:id/booted` directly via
+`cloudServerFor` (bypassing `/cloud/access` failure backoff) and retries
+failures on a dedicated exponential backoff timer starting at 5 s (capped at
+30 min); no report in 15 minutes rolls back once to `previous_template`. Automatic updates ride a free
 window until `/booted` closes it (syncing Pricing v3 rates when metering
 begins), never billing credits for the update itself; wake-updates count as
 real use and stay awake after boot (`sleepWhenIdle: false`). Clients show

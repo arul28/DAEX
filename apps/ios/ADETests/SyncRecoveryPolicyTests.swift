@@ -2646,4 +2646,281 @@ extension SyncRecoveryPolicyTests {
     XCTAssertEqual(service.lastLateWriteOutcome?.succeeded, true)
     XCTAssertGreaterThan(service.lanesProjectionRevision, lanesRevisionBefore)
   }
+
+  // MARK: - Fleet-aware live command routing & offline failover
+
+  func testFleetAwareCanSendLiveCommandRoutesByTargetNotFocusedSocket() {
+    let focusedKey = "machine:macbook"
+    let studioKey = "machine:studio"
+    let offlinePeerKey = "machine:windows"
+    let liveMachines: Set<String> = [studioKey]
+
+    let studioMarkedProject = syncFleetMarkedProjectId(machineKey: studioKey, projectId: "proj-ade")
+    let offlineMarkedProject = syncFleetMarkedProjectId(machineKey: offlinePeerKey, projectId: "proj-ade")
+    let focusedMarkedProject = syncFleetMarkedProjectId(machineKey: focusedKey, projectId: "proj-ade")
+    let studioRemoteLane = workRemoteLaneId(machineKey: studioKey, laneId: "lane-1")
+    let offlineRemoteLane = workRemoteLaneId(machineKey: offlinePeerKey, laneId: "lane-2")
+
+    // Focused offline, live fleet target via project marker or remote lane -> live.
+    XCTAssertTrue(syncCanSendLiveCommand(
+      targetProjectId: studioMarkedProject,
+      laneId: "lane-1",
+      focusedMachineKey: focusedKey,
+      focusedCanSendLive: false,
+      isFleetMachineLive: { liveMachines.contains($0) }
+    ))
+    XCTAssertTrue(syncCanSendLiveCommand(
+      targetProjectId: nil,
+      laneId: studioRemoteLane,
+      focusedMachineKey: focusedKey,
+      focusedCanSendLive: false,
+      isFleetMachineLive: { liveMachines.contains($0) }
+    ))
+
+    // Focused offline, offline fleet target -> false.
+    XCTAssertFalse(syncCanSendLiveCommand(
+      targetProjectId: offlineMarkedProject,
+      laneId: "lane-2",
+      focusedMachineKey: focusedKey,
+      focusedCanSendLive: false,
+      isFleetMachineLive: { liveMachines.contains($0) }
+    ))
+
+    // Focused online, offline fleet lane -> false (must not gate on focused socket).
+    XCTAssertFalse(syncCanSendLiveCommand(
+      targetProjectId: nil,
+      laneId: offlineRemoteLane,
+      focusedMachineKey: focusedKey,
+      focusedCanSendLive: true,
+      isFleetMachineLive: { liveMachines.contains($0) }
+    ))
+
+    // Target marked for the focused machine itself delegates to focused socket.
+    XCTAssertFalse(syncCanSendLiveCommand(
+      targetProjectId: focusedMarkedProject,
+      laneId: "lane-1",
+      focusedMachineKey: focusedKey,
+      focusedCanSendLive: false,
+      isFleetMachineLive: { _ in true }
+    ))
+    XCTAssertTrue(syncCanSendLiveCommand(
+      targetProjectId: focusedMarkedProject,
+      laneId: "lane-1",
+      focusedMachineKey: focusedKey,
+      focusedCanSendLive: true,
+      isFleetMachineLive: { _ in false }
+    ))
+
+    // Remote lane takes precedence over marked project when both are present.
+    XCTAssertTrue(syncCanSendLiveCommand(
+      targetProjectId: offlineMarkedProject,
+      laneId: studioRemoteLane,
+      focusedMachineKey: focusedKey,
+      focusedCanSendLive: false,
+      isFleetMachineLive: { liveMachines.contains($0) }
+    ))
+  }
+
+  func testHubFocusedCardLiveFailoverCopyPrefersNonCloudLiveMachine() {
+    let cloudOwner = HubRemoteOwner(
+      machineKey: "machine:cloud-1",
+      project: MobileProjectSummary(
+        id: "p-cloud",
+        displayName: "DAEX",
+        rootPath: "/cloud/DAEX",
+        lastOpenedAt: nil,
+        laneCount: 0,
+        isAvailable: true,
+        isCached: false
+      ),
+      lane: nil
+    )
+    let studioOwner = HubRemoteOwner(
+      machineKey: "machine:studio",
+      project: MobileProjectSummary(
+        id: "p-studio",
+        displayName: "DAEX",
+        rootPath: "/studio/DAEX",
+        lastOpenedAt: nil,
+        laneCount: 0,
+        isAvailable: true,
+        isCached: false
+      ),
+      lane: nil
+    )
+
+    // Connected focused machine never fails over.
+    XCTAssertNil(hubFocusedCardLiveFailoverCopy(
+      focusedConnected: true,
+      focusedMachineKey: "machine:macbook",
+      locations: [cloudOwner, studioOwner],
+      isLive: { _ in true },
+      isCloud: { $0 == cloudOwner.machineKey }
+    ))
+
+    // Offline focused machine prefers non-cloud live machine over cloud live machine.
+    XCTAssertEqual(
+      hubFocusedCardLiveFailoverCopy(
+        focusedConnected: false,
+        focusedMachineKey: "machine:macbook",
+        locations: [cloudOwner, studioOwner],
+        isLive: { _ in true },
+        isCloud: { $0 == cloudOwner.machineKey }
+      )?.machineKey,
+      studioOwner.machineKey
+    )
+
+    // Falls back to live cloud copy when no non-cloud machine is live.
+    XCTAssertEqual(
+      hubFocusedCardLiveFailoverCopy(
+        focusedConnected: false,
+        focusedMachineKey: "machine:macbook",
+        locations: [cloudOwner, studioOwner],
+        isLive: { $0 == cloudOwner.machineKey },
+        isCloud: { $0 == cloudOwner.machineKey }
+      )?.machineKey,
+      cloudOwner.machineKey
+    )
+
+    // Returns nil when no other copy is live.
+    XCTAssertNil(hubFocusedCardLiveFailoverCopy(
+      focusedConnected: false,
+      focusedMachineKey: "machine:macbook",
+      locations: [cloudOwner, studioOwner],
+      isLive: { _ in false },
+      isCloud: { $0 == cloudOwner.machineKey }
+    ))
+  }
+
+  func testSyncOfflineFailoverPolicyAndAntiThrashCooldown() {
+    let now = Date(timeIntervalSince1970: 1_780_000_000)
+    let cloudRepo = WorkRemoteMachineRepo(
+      machineKey: "machine:cloud-1",
+      machineName: "DAEX Cloud",
+      projectId: "p-cloud",
+      rootPath: "/cloud/DAEX",
+      lanes: [],
+      chats: []
+    )
+    let studioRepo = WorkRemoteMachineRepo(
+      machineKey: "machine:studio",
+      machineName: "Mac Studio",
+      projectId: "p-studio",
+      rootPath: "/studio/DAEX",
+      lanes: [],
+      chats: []
+    )
+
+    let target = syncOfflineFailoverTarget(
+      inActiveProject: true,
+      isAccountProjectScope: false,
+      isProjectSwitching: false,
+      focusedMachineListsWork: false,
+      focusedMachineKey: "machine:macbook",
+      candidateRepos: [cloudRepo, studioRepo],
+      isLive: { _ in true },
+      isCloud: { $0 == cloudRepo.machineKey },
+      displayName: { _ in "DAEX" },
+      lastFailoverAt: nil,
+      now: now
+    )
+    XCTAssertEqual(target?.machineKey, studioRepo.machineKey)
+    XCTAssertEqual(target?.projectId, studioRepo.projectId)
+
+    // Suppressed on Hub, during switches, or while focused still lists work.
+    XCTAssertNil(syncOfflineFailoverTarget(
+      inActiveProject: false,
+      isAccountProjectScope: false,
+      isProjectSwitching: false,
+      focusedMachineListsWork: false,
+      focusedMachineKey: "machine:macbook",
+      candidateRepos: [studioRepo],
+      isLive: { _ in true },
+      isCloud: { _ in false },
+      displayName: { _ in "DAEX" },
+      lastFailoverAt: nil,
+      now: now
+    ))
+    XCTAssertNil(syncOfflineFailoverTarget(
+      inActiveProject: true,
+      isAccountProjectScope: false,
+      isProjectSwitching: false,
+      focusedMachineListsWork: true,
+      focusedMachineKey: "machine:macbook",
+      candidateRepos: [studioRepo],
+      isLive: { _ in true },
+      isCloud: { _ in false },
+      displayName: { _ in "DAEX" },
+      lastFailoverAt: nil,
+      now: now
+    ))
+
+    // Suppressed inside cooldown window to prevent thrashing; allowed after cooldown.
+    XCTAssertNil(syncOfflineFailoverTarget(
+      inActiveProject: true,
+      isAccountProjectScope: false,
+      isProjectSwitching: false,
+      focusedMachineListsWork: false,
+      focusedMachineKey: "machine:macbook",
+      candidateRepos: [studioRepo],
+      isLive: { _ in true },
+      isCloud: { _ in false },
+      displayName: { _ in "DAEX" },
+      lastFailoverAt: now.addingTimeInterval(-5),
+      now: now,
+      cooldown: 15
+    ))
+    XCTAssertNotNil(syncOfflineFailoverTarget(
+      inActiveProject: true,
+      isAccountProjectScope: false,
+      isProjectSwitching: false,
+      focusedMachineListsWork: false,
+      focusedMachineKey: "machine:macbook",
+      candidateRepos: [studioRepo],
+      isLive: { _ in true },
+      isCloud: { _ in false },
+      displayName: { _ in "DAEX" },
+      lastFailoverAt: now.addingTimeInterval(-20),
+      now: now,
+      cooldown: 15
+    ))
+  }
+
+  func testLanesFleetAwarenessSuppressesCachedBannerAndAllowsRemoteLaneActions() {
+    let disconnected = SyncDomainStatus.disconnected
+    XCTAssertNotNil(laneLiveActionNotice(
+      connectionState: .disconnected,
+      laneStatus: disconnected,
+      hasHostProfile: true,
+      hasLiveFleetMachines: false
+    ))
+    XCTAssertNil(laneLiveActionNotice(
+      connectionState: .disconnected,
+      laneStatus: disconnected,
+      hasHostProfile: true,
+      hasLiveFleetMachines: true
+    ))
+    XCTAssertNil(laneRootEmptyState(
+      connectionState: .disconnected,
+      laneStatus: disconnected,
+      hasHostProfile: true,
+      hasLiveFleetMachines: true
+    ))
+
+    let studioLane = workRemoteLaneId(machineKey: "machine:studio", laneId: "lane-1")
+    XCTAssertTrue(laneAllowsLiveActions(
+      laneId: studioLane,
+      focusedConnectionState: .disconnected,
+      focusedLaneStatus: disconnected,
+      focusedMachineKey: "machine:macbook",
+      isFleetMachineLive: { $0 == "machine:studio" }
+    ))
+    XCTAssertFalse(laneAllowsLiveActions(
+      laneId: "lane-local",
+      focusedConnectionState: .disconnected,
+      focusedLaneStatus: disconnected,
+      focusedMachineKey: "machine:macbook",
+      isFleetMachineLive: { $0 == "machine:studio" }
+    ))
+  }
 }

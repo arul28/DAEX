@@ -265,6 +265,8 @@ struct WorkChatConnectingFrame: View {
 struct CloudComputerWakeBanner: View {
   let machineName: String
   var updating: Bool = false
+  /// False inside a list that already insets its cards (the Hub).
+  var insetsFromEdges = true
 
   var body: some View {
     HStack(spacing: 10) {
@@ -285,8 +287,8 @@ struct CloudComputerWakeBanner: View {
     .padding(.horizontal, 14)
     .padding(.vertical, 10)
     .workChatGlass(in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-    .padding(.horizontal, 12)
-    .padding(.top, 6)
+    .padding(.horizontal, insetsFromEdges ? 12 : 0)
+    .padding(.top, insetsFromEdges ? 6 : 0)
     .accessibilityElement(children: .combine)
     .accessibilityAddTraits(.updatesFrequently)
     .adeInspectable("CloudComputer.Waking")

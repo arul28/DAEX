@@ -73,6 +73,24 @@ extension EnvironmentValues {
   }
 }
 
+/// Runs `body` with every implicit animation off, including the one a sheet or
+/// a cover would run for its own presentation (`disablesAnimations`).
+///
+/// A rotation, a fold and a tap on a notification are all states the app has to
+/// simply *be* in. Animating towards one is what reads as a flash or a stutter:
+/// the next geometry frame arrives mid-spring and the layout chases two targets
+/// at once, and a deep link that animates each of its steps shows the user
+/// every screen it passes through instead of the one they asked for.
+///
+/// Use it for posture-driven and deep-link writes only. A write the user made
+/// (a sidebar button, a tap on a row) still animates.
+@MainActor
+func adeWithoutAnimation<Result>(_ body: () throws -> Result) rethrows -> Result {
+  var transaction = Transaction(animation: nil)
+  transaction.disablesAnimations = true
+  return try withTransaction(transaction, body)
+}
+
 extension View {
   /// Publishes `\.duoLayout` to everything below. Apply once, at the root of a
   /// window, so the fold frame is in full-window coordinates.
@@ -84,17 +102,33 @@ extension View {
 private struct DuoLayoutRootModifier: ViewModifier {
   @Environment(\.horizontalSizeClass) private var horizontalSizeClass
   @State private var hingeAngle: Double?
+  /// The fold, held rather than read straight out of the geometry, for two
+  /// reasons. Its rect moves continuously while the hinge bends and while the
+  /// window resizes through a rotation, and every one of those frames rewrote
+  /// `\.duoLayout` and re-rendered every screen that reads it. And the write
+  /// has to leave whatever animation is running alone: taken inside the
+  /// rotation's own transaction, a structural swap (one column to two) was
+  /// dragged into that spring, which is the mid-rotation stutter.
+  @State private var fold: DuoFold = .none
 
   func body(content: Content) -> some View {
     GeometryReader { proxy in
       content
         .environment(\.duoLayout, DuoLayout(
           isWide: horizontalSizeClass == .regular,
-          fold: DuoFoldReading.fold(in: proxy),
+          fold: fold,
           hingeAngle: hingeAngle,
+          // Read live: both are stable (a display either has a fold or does
+          // not; landscape flips once), and the edge bar depends on them, so
+          // holding them would cost a frame of the wrong chrome at launch.
           hasFold: DuoFoldReading.hasFold(in: proxy),
           isLandscape: proxy.isLandscapeIgnoringKeyboard
         ))
+        .onGeometryChange(for: DuoFold.self) { proxy in
+          DuoFoldReading.fold(in: proxy)
+        } action: { next in
+          adeWithoutAnimation { fold = next }
+        }
     }
     .modifier(DuoHingeObserver(angle: $hingeAngle))
   }
@@ -128,7 +162,11 @@ enum DuoFoldReading {
     guard #available(iOS 27.1, *) else { return .none }
     let regions = proxy.reservedRegions(kind: .division)
     guard let region = regions.first(where: { $0.isActive }) else { return .none }
-    let frame = region.frame
+    // Whole points, enclosing: the sensor reports the region's rect to a
+    // fraction of a point and it never holds still in the hand, so the raw
+    // rect changed `\.duoLayout` on every frame of a bend. Enclosing rather
+    // than nearest so the rounding never shrinks the area controls must clear.
+    let frame = region.frame.integral
     return frame.width >= frame.height ? .stacked(frame) : .sideBySide(frame)
     #else
     return .none

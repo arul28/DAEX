@@ -1,0 +1,94 @@
+/*
+ * Settings › Appearance › New chat page: three layout pictures in the
+ * Appearance choice cards (`.ade-ap-choice`), then the project and the way
+ * into edit mode. Theme tokens only.
+ */
+
+.ncp { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+
+.ncp-art {
+  position: relative;
+  display: flex;
+  height: 104px;
+  border-bottom: 1px solid color-mix(in srgb, var(--color-fg) 7%, transparent);
+  background: color-mix(in srgb, var(--color-fg) 2.5%, transparent);
+  overflow: hidden;
+}
+
+.ncp-art-side {
+  flex: none;
+  width: 24%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 8px;
+  border-right: 1px solid color-mix(in srgb, var(--color-fg) 8%, transparent);
+}
+.ncp-art-side > span { height: 4px; border-radius: 2px; background: color-mix(in srgb, var(--color-fg) 14%, transparent); }
+.ncp-art-side > span:nth-child(2) { width: 80%; }
+.ncp-art-side > span:nth-child(3) { width: 58%; }
+
+.ncp-art-page {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+}
+.ncp-art-page[data-layout="focus"] { align-items: center; justify-content: center; gap: 7px; }
+
+.ncp-art-prompt {
+  flex: none;
+  height: 15px;
+  width: 100%;
+  border-radius: 5px;
+  border: 1px solid color-mix(in srgb, var(--color-fg) 22%, transparent);
+  background: color-mix(in srgb, var(--color-fg) 6%, transparent);
+}
+.ncp-art-page[data-layout="focus"] .ncp-art-prompt { width: 78%; height: 22px; }
+
+.ncp-art-switch {
+  width: 30%;
+  height: 6px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--color-fg) 16%, transparent);
+}
+
+.ncp-art-cards {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  grid-template-rows: 1fr 1fr;
+  gap: 5px;
+}
+.ncp-art-card {
+  border-radius: 4px;
+  border: 1px solid color-mix(in srgb, var(--color-fg) 10%, transparent);
+  background: var(--kit-panel-bg, color-mix(in srgb, var(--color-fg) 5%, transparent));
+}
+.ncp-art-card[data-tall] { grid-row: span 2; }
+
+.ade-ap-choice[data-active="true"] .ncp-art-prompt { border-color: color-mix(in srgb, var(--color-accent) 70%, transparent); }
+.ade-ap-choice:not([data-active="true"]) .ncp-art > * { opacity: 0.8; }
+
+.ncp-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+.ncp-scope {
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--kit-text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ncp-scope strong { font-weight: 500; color: var(--kit-text-2); }
+.ncp-foot .kit-btn { flex: none; gap: 6px; }
+
+.ncp-empty { margin: 0; font-size: 12.5px; color: var(--kit-text-3); }

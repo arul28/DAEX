@@ -15,6 +15,7 @@ import { PROVIDER_LOGIN_ACCOUNT_WRITES } from "../../../../desktop/src/shared/ty
 import { parseGitHubIssueCreateInput, parseGitHubIssueUpdate } from "../../../../desktop/src/shared/laneGitHubIssue";
 import { parseLaneLinearIssueValue } from "../../../../desktop/src/shared/laneLinearIssue";
 import { isSideChatReuse } from "../../../../desktop/src/shared/sideChat";
+import { normalizeSessionWorkGroup } from "../../../../desktop/src/shared/workGroups";
 import { COPILOT_AUTO_TIER_INPUT_VALUES, normalizeCopilotAutoTier } from "../../../../desktop/src/shared/copilotAutoTier";
 import { pickKeptLaneRestoreArgs } from "../../../../desktop/src/shared/cloudKeptLaneRestore";
 import { cloudDomainEnabled } from "../../../../desktop/src/shared/adeCloud";
@@ -316,7 +317,7 @@ import { isAdeUsageCostBreakdownBy, isAdeUsageRangePreset, isAdeUsageScope, norm
 import { isAdeTurnUsageGroupBy } from "../../../../desktop/src/shared/types/turnUsage";
 import type { UsageResetCreditKind } from "../../../../desktop/src/shared/types";
 import { SHELL_BLOCK_RUN_ENV } from "../../../../desktop/src/shared/types/sync";
-import { requirePrGithubCoords } from "../../../../desktop/src/shared/types/prs";
+import { readBranchRunsArgs, requirePrGithubCoords } from "../../../../desktop/src/shared/types/prs";
 import { isLinearIssueOrdering, isLinearIssueViewType } from "../../../../desktop/src/shared/types";
 import {
   defaultLinearDisplayPreferences,
@@ -4994,6 +4995,92 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
     if (!ok) throw new Error(`Session '${sessionId}' was not found.`);
     return { ok, sessionId, settleOverride: override };
   });
+  register("session.setWorkGroup", { viewerAllowed: true, queueable: true }, async (payload) => {
+    const singleId = typeof payload.sessionId === "string" && payload.sessionId.trim()
+      ? payload.sessionId.trim()
+      : null;
+    const multiIds = Array.isArray(payload.sessionIds)
+      ? payload.sessionIds
+        .filter((value): value is string => typeof value === "string" && value.trim().length > 0)
+        .map((value) => value.trim())
+      : [];
+    const laneId = typeof payload.laneId === "string" && payload.laneId.trim()
+      ? payload.laneId.trim()
+      : null;
+    const targetSessionIds = Array.from(new Set([...(singleId ? [singleId] : []), ...multiIds]));
+    if (targetSessionIds.length === 0 && !laneId) {
+      throw new Error("session.setWorkGroup requires sessionId, sessionIds, or laneId.");
+    }
+    const rawGroup = payload.group ?? null;
+    let group: ReturnType<typeof normalizeSessionWorkGroup> = null;
+    if (rawGroup !== null) {
+      if (typeof rawGroup === "string" && rawGroup.trim()) {
+        const trimmed = rawGroup.trim();
+        group = args.sessionService.resolveOrCreateWorkGroup({
+          ...(trimmed.startsWith("grp_") ? { id: trimmed } : { name: trimmed }),
+        });
+      } else if (typeof rawGroup === "object" && !Array.isArray(rawGroup)) {
+        const g = rawGroup as Record<string, unknown>;
+        group = args.sessionService.resolveOrCreateWorkGroup({
+          id: typeof g.id === "string" ? g.id : null,
+          name: typeof g.name === "string" ? g.name : null,
+          icon: g.icon === null ? null : (typeof g.icon === "string" ? g.icon : undefined),
+          color: g.color === null ? null : (typeof g.color === "string" ? g.color : undefined),
+        });
+      }
+      if (!group) {
+        throw new Error("session.setWorkGroup requires a valid group ({ id?, name, icon?, color? }), group name/id string, or null.");
+      }
+    }
+    const updatedSessionIds: string[] = [];
+    if (laneId) {
+      const laneUpdated = args.sessionService.setLaneWorkGroup(laneId, group);
+      if (laneUpdated.length === 0 && targetSessionIds.length === 0) {
+        throw new Error(`No active sessions found in lane '${laneId}'.`);
+      }
+      updatedSessionIds.push(...laneUpdated);
+    }
+    for (const sid of targetSessionIds) {
+      if (!args.sessionService.setWorkGroup(sid, group)) {
+        throw new Error(`Session '${sid}' was not found.`);
+      }
+      updatedSessionIds.push(sid);
+    }
+    return {
+      ok: true,
+      ...(targetSessionIds.length === 1 && !laneId ? { sessionId: targetSessionIds[0] } : {}),
+      ...(laneId ? { laneId } : {}),
+      sessionIds: Array.from(new Set(updatedSessionIds)),
+      updated: new Set(updatedSessionIds).size,
+      workGroup: group,
+    };
+  });
+  register("session.updateWorkGroup", { viewerAllowed: true, queueable: true }, async (payload) => {
+    const groupId = requireString(payload.groupId, "session.updateWorkGroup requires groupId.");
+    return args.sessionService.updateWorkGroup(groupId, {
+      ...(payload.name !== undefined ? { name: typeof payload.name === "string" ? payload.name : null } : {}),
+      ...(payload.icon !== undefined ? { icon: typeof payload.icon === "string" ? payload.icon : null } : {}),
+      ...(payload.color !== undefined ? { color: typeof payload.color === "string" ? payload.color : null } : {}),
+    });
+  });
+  register("session.dissolveWorkGroup", { viewerAllowed: true, queueable: true }, async (payload) => {
+    const groupId = requireString(payload.groupId, "session.dissolveWorkGroup requires groupId.");
+    const updated = args.sessionService.dissolveWorkGroup(groupId);
+    return { ok: true, groupId, updated };
+  });
+  register("session.listWorkGroups", { viewerAllowed: true, queueable: false }, async (payload) => {
+    const list = args.sessionService.listWorkGroups();
+    const target = typeof payload?.groupId === "string" && payload.groupId.trim()
+      ? payload.groupId.trim()
+      : null;
+    if (!target) return list;
+    const lower = target.toLowerCase();
+    const match = list.find(
+      (entry) => entry.group.id === target || entry.group.name.trim().toLowerCase() === lower,
+    );
+    if (!match) throw new Error(`Workstream group '${target}' was not found.`);
+    return match;
+  });
   register("session.clearWokeMarker", { viewerAllowed: true, queueable: true }, async (payload) => {
     const sessionId = requireString(payload.sessionId, "session.clearWokeMarker requires sessionId.");
     return { ok: args.sessionService.clearWokeMarker(sessionId), sessionId };
@@ -5088,13 +5175,26 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
     });
     const remotePreset = trackedPreset?.preset;
     // A named account wins; otherwise a new CLI session starts where a new
-    // chat would. A preset or a stored key brings its own sign-in.
-    const namedInstanceId = parsed.instanceId?.trim() || null;
-    const pickedInstanceId = provider !== "shell" && !namedInstanceId && !parsed.presetId && !parsed.credentialId
-      ? args.agentChatService?.pickNewCliSessionAccount(provider, trackedPreset?.model || parsed.modelId || parsed.model || null) ?? null
-      : null;
-    const requestedInstanceId = namedInstanceId || pickedInstanceId;
-    let resolvedInstance = provider === "shell"
+    // chat would. A resolved preset or a stored key brings its own sign-in.
+    const namedInstanceId = remotePreset ? null : (parsed.instanceId?.trim() || null);
+    const pickModelId = trackedPreset?.model || parsed.modelId || parsed.model || null;
+    let accountReservation: { instanceId: string | undefined; release: () => void } | null = null;
+    let pickedInstanceId: string | null = null;
+    if (provider !== "shell" && !namedInstanceId && !remotePreset && !parsed.credentialId) {
+      if (args.agentChatService?.reserveNewCliSessionAccount) {
+        accountReservation = args.agentChatService.reserveNewCliSessionAccount(provider, pickModelId);
+        pickedInstanceId = accountReservation.instanceId ?? null;
+      } else {
+        pickedInstanceId = args.agentChatService?.pickNewCliSessionAccount(provider, pickModelId) ?? null;
+      }
+    }
+    const requestedInstanceId = remotePreset ? null : (namedInstanceId || pickedInstanceId);
+    let accountCommitted = false;
+    let result: Awaited<ReturnType<typeof args.ptyService.create>>;
+    let resolvedInstance: ReturnType<typeof resolveProviderInstanceForLaunch> = null;
+    let launch: Partial<TrackedCliLaunchCommand>;
+    try {
+    resolvedInstance = provider === "shell" || remotePreset
       ? null
       : resolveProviderInstanceForLaunch(provider, requestedInstanceId);
     if (resolvedInstance?.id && resolvedInstance.id !== provider) {
@@ -5175,8 +5275,8 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
       });
     }
 
-    const launch = resolveLaunch();
-    const result = await args.ptyService.create({
+    launch = resolveLaunch();
+    result = await args.ptyService.create({
       ...(preassignedSessionId ? { sessionId: preassignedSessionId } : {}),
       allowNewSessionId: Boolean(preassignedSessionId),
       laneId: parsed.laneId,
@@ -5196,6 +5296,10 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
       ...(parsed.linearIssues?.length ? { linearIssues: parsed.linearIssues } : {}),
       ...(resumeMetadata ? { resumeMetadata } : {}),
     });
+    accountCommitted = true;
+    } finally {
+      if (!accountCommitted) accountReservation?.release();
+    }
 
     // A title the caller named is the person's: no automatic title replaces it.
     const explicitTitle = Boolean(parsed.title?.trim())
@@ -5718,7 +5822,10 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
       sessionActivityReportingEnabled: args.sessionActivityReportingEnabled,
       logger: args.logger,
       ...(agentChatService
-        ? { pickAccount: (provider: string, modelId: string | null) => agentChatService.pickNewCliSessionAccount(provider, modelId) }
+        ? {
+            pickAccount: (provider: string, modelId: string | null) => agentChatService.pickNewCliSessionAccount(provider, modelId),
+            reserveAccount: (provider: string, modelId: string | null) => agentChatService.reserveNewCliSessionAccount(provider, modelId),
+          }
         : {}),
     });
   });
@@ -9109,6 +9216,8 @@ function registerPrAndDeeplinkRemoteCommands({ args, register }: RemoteCommandRe
   register("prs.getFilesByGithub", { viewerAllowed: true, observesAbort: true }, async (payload) => args.prService.getFilesByGithub(requirePrGithubCoords(payload, "prs.getFilesByGithub")));
   register("prs.getCommitsByGithub", { viewerAllowed: true, observesAbort: true }, async (payload) => args.prService.getCommitsByGithub(requirePrGithubCoords(payload, "prs.getCommitsByGithub")));
   register("prs.getActionRunsByGithub", { viewerAllowed: true, observesAbort: true }, async (payload) => args.prService.getActionRunsByGithub(requirePrGithubCoords(payload, "prs.getActionRunsByGithub")));
+  // The project page's CI card: the latest runs on a branch (main). Read-only.
+  register("prs.getBranchRuns", { viewerAllowed: true, observesAbort: true }, async (payload) => args.prService.getBranchRuns(readBranchRunsArgs(payload)));
   register("prs.getActivityByGithub", { viewerAllowed: true, observesAbort: true }, async (payload) => args.prService.getActivityByGithub(requirePrGithubCoords(payload, "prs.getActivityByGithub")));
   register("prs.getStatusByGithub", { viewerAllowed: true, observesAbort: true }, async (payload) => args.prService.getStatusByGithub(requirePrGithubCoords(payload, "prs.getStatusByGithub")));
   register("prs.getChecksByGithub", { viewerAllowed: true, observesAbort: true }, async (payload) => args.prService.getChecksByGithub(requirePrGithubCoords(payload, "prs.getChecksByGithub")));

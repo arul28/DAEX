@@ -268,6 +268,9 @@ import type {
   ProviderInstanceRemoveResult,
   ProviderInstanceSetAccentArgs,
   ProviderInstanceDismissReplacedArgs,
+  ProviderInstanceRemoveOwnLoginArgs,
+  ProviderInstanceRemoveOwnLoginResult,
+  ProviderInstanceRestoreOwnLoginArgs,
   ProviderLoginRefArgs,
   ProviderLoginStartArgs,
   ProviderLoginStatus,
@@ -828,6 +831,8 @@ import type {
   LinkPrToLaneArgs,
   ListGitHubPrStacksArgs,
   PrActionRun,
+  BranchRunsResult,
+  GetBranchRunsArgs,
   PrActivityEvent,
   PrWorkflowGraph,
   GetPrWorkflowGraphArgs,
@@ -2995,8 +3000,25 @@ declare global {
         setSettleOverride: (
           sessionId: string,
           override: SessionSettleOverride | null,
-          pin: OpenProjectBinding,
+          pin?: OpenProjectBinding | null,
         ) => Promise<boolean>;
+        setWorkGroup: (
+          sessionId: string,
+          group: import("../shared/workGroups").SessionWorkGroup | null,
+          pin?: OpenProjectBinding | null,
+        ) => Promise<boolean>;
+        updateWorkGroup: (
+          groupId: string,
+          patch: { name?: string | null; icon?: string | null; color?: string | null },
+          pin?: OpenProjectBinding | null,
+        ) => Promise<{ updated: number; group: import("../shared/workGroups").SessionWorkGroup | null }>;
+        dissolveWorkGroup: (
+          groupId: string,
+          pin?: OpenProjectBinding | null,
+        ) => Promise<number>;
+        listWorkGroups: (
+          pin?: OpenProjectBinding | null,
+        ) => Promise<import("../shared/workGroups").WorkGroupSummary[]>;
         moveOnBoard: (
           sessionId: string,
           to: WorkBoardMoveTarget,
@@ -4902,6 +4924,19 @@ declare global {
           args: ProviderInstanceDismissReplacedArgs,
           pin?: OpenProjectBinding | null,
         ) => Promise<ProviderInstance>;
+        /**
+         * "Remove login" for that computer's own login: DAEX stops listing
+         * and using it there; its files and its sign-in stay.
+         */
+        removeOwnLogin: (
+          args: ProviderInstanceRemoveOwnLoginArgs,
+          pin?: OpenProjectBinding | null,
+        ) => Promise<ProviderInstanceRemoveOwnLoginResult>;
+        /** "Use again": undo every "Remove login" of the provider there. */
+        restoreOwnLogin: (
+          args: ProviderInstanceRestoreOwnLoginArgs,
+          pin?: OpenProjectBinding | null,
+        ) => Promise<ProviderInstance[]>;
         /** Signs the account out with the provider CLI; refused for the default. */
         signOut: (
           args: ProviderInstanceDismissReplacedArgs,
@@ -6021,6 +6056,11 @@ declare global {
           coords: PrGithubCoords,
           pin: OpenProjectBinding,
         ) => Promise<PrActionRun[]>;
+        /** The latest workflow runs on one branch of the project's repository (its default branch when none is named). GitHub failures come back as `unavailableReason`; a missing PR service or an older machine rejects. */
+        getBranchRuns: (
+          args: GetBranchRunsArgs | undefined,
+          pin: OpenProjectBinding | null,
+        ) => Promise<BranchRunsResult>;
         getActivityByGithub: (
           coords: PrGithubCoords,
           pin: OpenProjectBinding,

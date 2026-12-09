@@ -99,3 +99,91 @@ struct SettingsAppUpdateRow: View {
     .accessibilityElement(children: .contain)
   }
 }
+
+// MARK: - Advanced › Live host diagnostics
+
+struct SettingsHostDiagnosticsSection: View {
+  let syncService: SyncService
+  @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
+  @State private var budget: SettingsGitHubBudget?
+  @State private var searchIndex: SettingsSearchIndexStatus?
+  @State private var proxyStatus: SettingsProxyStatus?
+  @State private var loaded = false
+
+  private var connected: Bool { syncService.connectionState == .connected }
+
+  var body: some View {
+    if connected {
+      ADESettingsSection("Host diagnostics", symbol: "waveform.path.ecg", tint: .violet) {
+        ADESettingsRows {
+          if let budget {
+            ADESettingsValueRow(
+              title: "GitHub API budget",
+              value: budgetLabel(budget)
+            )
+          }
+          if let searchIndex {
+            ADESettingsValueRow(
+              title: "Search index",
+              value: searchLabel(searchIndex)
+            )
+          }
+          if let proxyStatus {
+            ADESettingsValueRow(
+              title: "Subscription proxy",
+              value: proxyLabel(proxyStatus)
+            )
+          }
+          if !loaded {
+            ADESettingsLoadingRow(title: "Checking \(syncService.machineDisplayName)…")
+          } else if budget == nil && searchIndex == nil && proxyStatus == nil {
+            ADESettingsRow("No diagnostics reported", hint: "\(syncService.machineDisplayName) did not report extra runtime diagnostics.")
+          }
+        }
+      }
+      .task(id: "\(connected):\(syncService.activeProjectId ?? "-")") {
+        await loadDiagnostics()
+      }
+    }
+  }
+
+  private func loadDiagnostics() async {
+    loaded = false
+    let hasProject = syncService.activeProjectId != nil
+    async let b: SettingsGitHubBudget? = (hasProject && syncService.supportsRemoteAction("github.getRequestBudget"))
+      ? (try? await syncService.fetchGitHubRequestBudget()) : nil
+    async let s: SettingsSearchIndexStatus? = (hasProject && syncService.supportsRemoteAction("search.indexStatus"))
+      ? (try? await syncService.fetchSearchIndexStatus()) : nil
+    async let p: SettingsProxyStatus? = syncService.supportsRemoteAction("proxy.status")
+      ? (try? await syncService.fetchProxyStatus()) : nil
+    budget = await b
+    searchIndex = await s
+    proxyStatus = await p
+    loaded = true
+  }
+
+  private func budgetLabel(_ b: SettingsGitHubBudget) -> String {
+    if let failure = b.failureKind, !failure.isEmpty {
+      return failure.replacingOccurrences(of: "_", with: " ").capitalized
+    }
+    if b.pausedUntil != nil { return "Cooling down" }
+    return "Healthy"
+  }
+
+  private func searchLabel(_ s: SettingsSearchIndexStatus) -> String {
+    let docs = s.docCount ?? 0
+    if s.ready != true { return "Indexing" }
+    if let pending = s.pendingSources, pending > 0 {
+      return "\(docs) docs · \(pending) queued"
+    }
+    return "\(docs) docs · Ready"
+  }
+
+  private func proxyLabel(_ p: SettingsProxyStatus) -> String {
+    if p.running == true {
+      if let port = p.port { return "Running (:\(port))" }
+      return "Running"
+    }
+    return p.installed == true ? "Stopped" : "Not installed"
+  }
+}

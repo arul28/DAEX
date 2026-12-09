@@ -38,7 +38,8 @@ services are in [pty-and-sessions.md](./pty-and-sessions.md).
 | File | Owns |
 |---|---|
 | `WorkViewArea.tsx`, `WorkGridView.tsx` | Single session, grid, or draft; `SessionSurface`; `ClosedCliSessionSurface` for ended CLIs. |
-| `WorkStartSurface.tsx` | The empty draft surface (`AgentChatPane` in draft mode). |
+| `WorkStartSurface.tsx` | The empty draft surface (`AgentChatPane` in draft mode); `inline` sizes it to its content for the new-chat page's widgets layouts. |
+| `components/projectDashboard/` | The new-chat page around it: Focus or widgets ([new-chat-page.md](./new-chat-page.md)). |
 | `components/work/WorkSurfaceHeader.tsx`, `CliSessionWorkSurfaceHeader.tsx`, `components/work/ClaudeLoginPromptButton.tsx` | Work headers; Claude login button. |
 | `WorkCliInputBox.tsx`, `cliInputBoxState.ts` | Input box and send queue for a running agent CLI. |
 | `workSessionTiling.ts`, `renderer/lib/workGrid.ts`, `ui/PaneTilingLayout.tsx`, `ui/paneTreeOps.ts` | Grid seed tree, grid sets, the shared pane tree. |
@@ -348,6 +349,9 @@ xterm.js with `FitAddon`.
 - `terminalTranscriptNormalize.ts` replays a transcript at its inferred width so a different-size viewer shows no staircase; it recovers DEC modes but never alt-screen.
 
 ## Empty state: `WorkStartSurface.tsx`
+
+The page around it (Focus by default, or project widgets) is described in
+[new-chat-page.md](./new-chat-page.md).
 
 An `AgentChatPane` in draft mode. `ModeSwitcherPills` picks
 `WorkDraftKind = "chat" | "cli" | "shell"`. The draft machine and lane come

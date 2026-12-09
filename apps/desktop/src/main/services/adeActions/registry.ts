@@ -1247,36 +1247,11 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
       const spawnCallerId = args?.runtimeActor?.kind === "agent"
         ? args.runtimeActor.chatSessionId?.trim() || null
         : null;
-      // Resolve the effective authentication source before admission so presets
-      // and stored keys check their own source (and never pick a native account
-      // that the preset or key overrides), while native launches check and pin
-      // the exact same account once without mutating smart-balance state early.
-      const quotaTarget = spawnCallerId
-        ? agentChatService.resolveCliLaunchQuotaTarget({
-            provider: args.provider,
-            model: args.model ?? null,
-            instanceId: args.instanceId ?? null,
-            presetId: args.presetId ?? null,
-            credentialId: args.credentialId ?? null,
-          })
-        : null;
-      const launchArgs = quotaTarget?.pinNativeInstanceId
-        ? { ...args, instanceId: quotaTarget.pinNativeInstanceId }
-        : args;
-      const reservation = spawnCallerId && quotaTarget
-        ? agentChatService.reserveAgentSpawn(spawnCallerId, {
-            checkQuota: quotaTarget.checkQuota,
-            target: {
-              provider: quotaTarget.provider,
-              modelId: quotaTarget.modelId,
-              instanceId: quotaTarget.instanceId,
-              ...(quotaTarget.accountId ? { accountId: quotaTarget.accountId } : {}),
-              ...(quotaTarget.useBalanceNext !== undefined ? { useBalanceNext: quotaTarget.useBalanceNext } : {}),
-            },
-          })
+      const reservation = spawnCallerId
+        ? agentChatService.reserveAgentSpawn(spawnCallerId)
         : null;
       try {
-        const result = await launchAgentChatCli(launchArgs, {
+        const result = await launchAgentChatCli(args, {
           laneService: requireService(
             runtime.laneService,
             "Lane service not available.",
@@ -1286,21 +1261,8 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
             "Terminal service not available.",
           ),
           pickAccount: (provider, modelId) => agentChatService.pickNewCliSessionAccount(provider, modelId),
-          ...(spawnCallerId
-            ? {
-                verifyResolvedLaunchQuota: (resolved) =>
-                  agentChatService.assertResolvedCliLaunchQuota(spawnCallerId, resolved),
-              }
-            : {}),
+          reserveAccount: (provider, modelId) => agentChatService.reserveNewCliSessionAccount(provider, modelId),
         });
-        if (!args.instanceId?.trim() && quotaTarget?.pinNativeInstanceId) {
-          agentChatService.recordCommittedSessionAccount(
-            args.provider,
-            quotaTarget.pinNativeInstanceId,
-            args.model ?? null,
-            quotaTarget.pinNativeBalanceResult,
-          );
-        }
         reservation?.commit();
         return result;
       } finally {
@@ -1760,7 +1722,9 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
         readStringActionArg(args, "sessionId"),
       );
       if (!summary) return null;
-      const sessionActivity = runtime.sessionService?.getByChatSessionId?.(summary.sessionId);
+      const sessionActivity = runtime.sessionService?.getByChatSessionId?.(summary.sessionId)
+        ?? runtime.sessionService?.get(summary.sessionId)
+        ?? null;
       // The host zone is added here rather than on `AgentChatSessionSummary`
       // itself so the per-row list payload does not carry the same constant N
       // times; `chat.createScheduledWork` reports the same value the same way.
@@ -1769,6 +1733,7 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
         ...summary,
         timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
         ...(sessionActivity ? { activityStatus: sessionActivity.activityStatus ?? null } : {}),
+        workGroup: sessionActivity?.workGroup ?? null,
       };
     };
   }
@@ -2731,6 +2696,112 @@ function buildSessionDomainService(runtime: AdeRuntime): OpaqueService | null {
         throw new AdeExpectedError(`Session '${sessionId}' was not found.`, "user");
       }
       return { ok: true, sessionId, settleOverride: override };
+    },
+    setWorkGroup: (args?: unknown) => {
+      const record = readObjectActionArg(args, "session.setWorkGroup");
+      const rawSessionId = typeof record.sessionId === "string" && record.sessionId.trim()
+        ? record.sessionId.trim()
+        : null;
+      const rawSessionIds = Array.isArray(record.sessionIds)
+        ? record.sessionIds
+          .filter((value): value is string => typeof value === "string" && value.trim().length > 0)
+          .map((value) => value.trim())
+        : [];
+      const laneId = typeof record.laneId === "string" && record.laneId.trim()
+        ? record.laneId.trim()
+        : null;
+      const targetSessionIds = Array.from(new Set([
+        ...(rawSessionId ? [rawSessionId] : []),
+        ...rawSessionIds,
+      ]));
+      if (targetSessionIds.length === 0 && !laneId) {
+        throw new AdeExpectedError("session.setWorkGroup requires sessionId, sessionIds, or laneId.", "user");
+      }
+      const rawGroup = record.group ?? null;
+      let group = null;
+      if (rawGroup !== null) {
+        if (typeof rawGroup === "string") {
+          const trimmed = rawGroup.trim();
+          group = sessionService.resolveOrCreateWorkGroup({
+            ...(trimmed.startsWith("grp_") ? { id: trimmed } : { name: trimmed }),
+          });
+        } else if (typeof rawGroup === "object" && !Array.isArray(rawGroup)) {
+          const g = rawGroup as Record<string, unknown>;
+          group = sessionService.resolveOrCreateWorkGroup({
+            id: typeof g.id === "string" ? g.id : null,
+            name: typeof g.name === "string" ? g.name : null,
+            icon: g.icon === null ? null : (typeof g.icon === "string" ? g.icon : undefined),
+            color: g.color === null ? null : (typeof g.color === "string" ? g.color : undefined),
+          });
+        }
+        if (!group) {
+          throw new AdeExpectedError(
+            "session.setWorkGroup requires a valid group ({ id?, name, icon?, color? }), group name/id string, or null.",
+            "user",
+          );
+        }
+      }
+
+      const updatedSessionIds: string[] = [];
+      if (laneId) {
+        const laneUpdated = sessionService.setLaneWorkGroup(laneId, group);
+        if (laneUpdated.length === 0 && targetSessionIds.length === 0) {
+          throw new AdeExpectedError(`No active sessions found in lane '${laneId}'.`, "user");
+        }
+        updatedSessionIds.push(...laneUpdated);
+      }
+      for (const sid of targetSessionIds) {
+        if (!sessionService.setWorkGroup(sid, group)) {
+          throw new AdeExpectedError(`Session '${sid}' was not found.`, "user");
+        }
+        updatedSessionIds.push(sid);
+      }
+      return {
+        ok: true,
+        ...(targetSessionIds.length === 1 && !laneId ? { sessionId: targetSessionIds[0] } : {}),
+        ...(laneId ? { laneId } : {}),
+        sessionIds: Array.from(new Set(updatedSessionIds)),
+        updated: new Set(updatedSessionIds).size,
+        workGroup: group,
+      };
+    },
+    updateWorkGroup: (args?: unknown) => {
+      const record = readObjectActionArg(args, "session.updateWorkGroup");
+      const groupId = requireNonEmptyString(record.groupId, "groupId");
+      const result = sessionService.updateWorkGroup(groupId, {
+        ...(record.name !== undefined ? { name: typeof record.name === "string" ? record.name : null } : {}),
+        ...(record.icon !== undefined ? { icon: typeof record.icon === "string" ? record.icon : null } : {}),
+        ...(record.color !== undefined ? { color: typeof record.color === "string" ? record.color : null } : {}),
+      });
+      if (result.updated === 0) {
+        throw new AdeExpectedError(`Workstream group '${groupId}' was not found.`, "user");
+      }
+      return result;
+    },
+    dissolveWorkGroup: (args?: unknown) => {
+      const record = readObjectActionArg(args, "session.dissolveWorkGroup");
+      const groupId = requireNonEmptyString(record.groupId, "groupId");
+      const updated = sessionService.dissolveWorkGroup(groupId);
+      if (updated === 0) {
+        throw new AdeExpectedError(`Workstream group '${groupId}' was not found.`, "user");
+      }
+      return { ok: true, groupId, updated };
+    },
+    listWorkGroups: (args?: unknown) => {
+      const list = sessionService.listWorkGroups();
+      const record = asActionRecord(args);
+      const target = typeof record.groupId === "string" && record.groupId.trim()
+        ? record.groupId.trim()
+        : null;
+      if (!target) return list;
+      const lower = target.toLowerCase();
+      const match = list.find(
+        (entry) => entry.group.id === target || entry.group.name.trim().toLowerCase() === lower,
+      );
+      if (!match) {
+        throw new AdeExpectedError(`Workstream group '${target}' was not found.`, "user");
+      }
+      return match;
     },
     ...createSessionBoardMoveActions({
       sessionService,
@@ -4903,6 +4974,18 @@ export function buildProviderInstancesDomainService(
     },
     dismissReplaced(args: unknown) {
       return { instance: store.dismissReplaced(String((isRecord(args) ? args.id : "") ?? "")) };
+    },
+    async removeOwnLogin(args: unknown) {
+      const input = isRecord(args) ? args : {};
+      const result = await store.removeOwnLogin({ provider: input.provider, email: input.email });
+      capture("own_login_removed", "completed", input.provider);
+      return result;
+    },
+    async restoreOwnLogin(args: unknown) {
+      const provider = isRecord(args) ? args.provider : undefined;
+      const instances = await store.restoreOwnLogin({ provider });
+      capture("own_login_restored", "completed", provider);
+      return { instances };
     },
     setAccent(args: unknown) {
       const input = isRecord(args) ? args : {};

@@ -286,6 +286,15 @@ is `ade_feature_used` with `feature: "issues"`, `action:
 `renderer/components/app/linear/linearDisplayPreferences.ts`. No value, view,
 team, project or issue crosses; a per-control one-hour dedupe key bounds it.
 
+**New-chat page.** The Work tab's per-project new-chat page records two
+renderer facts as `ade_feature_used` with `feature: "work"`
+(`renderer/components/projectDashboard/projectDashboardAnalytics.ts`, at the
+layout store's one writer): `project_page_layout` with `outcome`
+`layout_focus`, `layout_top` or `layout_bottom`, and `project_widget_added`
+with `pw_<widget type>` (closed to `PROJECT_WIDGET_TYPES`). Never a project,
+machine, lane or widget setting. A per-value 24-hour dedupe holds it to at most
+17 a day per installation, under the existing `ade_feature_used` budget.
+
 **Scouts.** The brain records two content-free facts as `ade_feature_used`
 with `feature: "cto"` (`ctoHomeProductAnalytics.ts`): `scout_hosted`
 (`started`, `mode: "automatic"`) when its bots scope makes a scout's chat ready

@@ -1638,46 +1638,6 @@ describe("automation runaway guards", () => {
     }
   });
 
-  it("stops unattended runs when the provider's weekly window is nearly used, and runs again with headroom", async () => {
-    const rule = guardRule({
-      id: "agent-on-pr",
-      name: "Agent on PR",
-      triggers: [{ type: "github.pr_opened" }],
-      trigger: { type: "github.pr_opened" },
-      execution: { kind: "agent-session", session: {} },
-      prompt: "Review it.",
-    });
-    let usedPercent = 90;
-    const agentChatService = {
-      createSession: vi.fn(async () => ({ id: "agent-chat" })),
-      runSessionTurn: vi.fn(async () => ({ outputText: "Reviewed." })),
-    };
-    const { service, runs } = createGuardService(rule, {
-      agentChatService,
-      readWeeklyQuota: () => ({ usedPercent }),
-    });
-    const opened = (eventKey: string, prNumber: number) => service.dispatchIngressTrigger({
-      source: "github-polling",
-      eventKey,
-      triggerType: "github.pr_opened",
-      repo: "acme/app",
-      pr: { number: prNumber, title: "New", repo: "acme/app" },
-    });
-    try {
-      await opened("open-1", 1);
-      await vi.waitFor(() => expect(runs()).toHaveLength(1));
-      expect(runs()[0]).toMatchObject({ status: "failed" });
-      expect(runs()[0]?.error_message).toMatch(/85%/);
-      expect(agentChatService.createSession).not.toHaveBeenCalled();
-
-      usedPercent = 40;
-      await opened("open-2", 2);
-      await vi.waitFor(() => expect(agentChatService.createSession).toHaveBeenCalledTimes(1));
-    } finally {
-      service.dispose();
-    }
-  });
-
   it("caps an event rule with no retry limit per hour, and leaves the reason in run history", async () => {
     const rule = guardRule({
       id: "every-pr",

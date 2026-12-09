@@ -55,6 +55,7 @@ struct SettingsPushDeliverySection: View {
     /// Observed for instant toggle / prefs feedback (the snapshot is throttled).
     @ObservedObject var pushService: PushNotificationService
     var content: Content = .controls
+    @State private var resumeFailed = false
 
     var body: some View {
         Group {
@@ -88,6 +89,13 @@ struct SettingsPushDeliverySection: View {
             )
         }
 
+        // Delivery paused for the whole account turns every switch below into
+        // a promise ADE is not keeping. It said so in 12pt hint text under one
+        // row; said here it reads before the switches do.
+        if pushService.accountDeliveryPaused {
+            pausedCallout
+        }
+
         ADESettingsSection("Push delivery", hint: "Alerts and Live Activities from your computers.", symbol: "bell.badge", tint: .red) {
             ADESettingsRows {
                 toggleRow(
@@ -97,8 +105,50 @@ struct SettingsPushDeliverySection: View {
                 )
                 toggleRow("Live Activities", hint: "Agent runs on the Lock Screen", isOn: liveActivitiesBinding)
                 toggleRow("Hide details", hint: "Private Lock Screen previews", isOn: hideDetailsBinding)
+                if snapshot.accountDeliveryAvailable && pushService.accountPreferencesLoaded {
+                    toggleRow(
+                        "Pause all notifications",
+                        hint: "Applies to every computer and phone on your account",
+                        isOn: Binding(
+                            get: { !pushService.accountNotificationsEnabled },
+                            set: { paused in
+                                Task { _ = await pushService.setAccountNotificationsEnabled(!paused) }
+                            }
+                        )
+                    )
+                    ADESettingsRow(
+                        title: "Wait while at a computer",
+                        hint: "Delay phone push while active on a Mac or PC"
+                    ) {
+                        ADEMenu {
+                            ForEach(Self.escalationChoices, id: \.seconds) { choice in
+                                Button {
+                                    Task { _ = await pushService.setAccountDesktopFirstDelay(choice.seconds) }
+                                } label: {
+                                    if pushService.accountDesktopFirstDelaySeconds == choice.seconds {
+                                        Label(choice.label, systemImage: "checkmark")
+                                    } else {
+                                        Text(choice.label)
+                                    }
+                                }
+                            }
+                        } label: {
+                            ADESettingsMenuLabel(
+                                text: Self.escalationLabel(for: pushService.accountDesktopFirstDelaySeconds)
+                            )
+                            .padding(.vertical, 4)
+                        }
+                        .accessibilityLabel("Wait while at a computer")
+                    }
+                }
             }
         }
+
+        if snapshot.accountDeliveryAvailable && pushService.accountPreferencesLoaded {
+            eventsSection
+        }
+
+        mutedChatsSection
 
         ADESettingsSection("Quiet hours", symbol: "moon", tint: .violet) {
             ADESettingsRows {
@@ -122,11 +172,231 @@ struct SettingsPushDeliverySection: View {
         }
     }
 
-    private var notificationDeliveryHint: String {
-        if pushService.accountDeliveryPaused {
-            return "Delivery is paused in your \(Brand.name) account settings"
+    // MARK: - Muted chats
+
+    /// A muted chat, and its name where this phone already knows it.
+    /// `PushNotificationService` reads the list on `.task`; naming the chats
+    /// costs nothing more, because the sessions are already loaded.
+    private struct MutedChat: Identifiable {
+        let id: String
+        let title: String?
+    }
+
+    private var mutedChats: [MutedChat] {
+        let sync = SyncService.shared
+        var titles: [String: String] = [:]
+        for session in sync?.activeSessions ?? [] {
+            if let title = session.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+                titles[session.sessionId] = title
+            }
         }
-        return snapshot.accountDeliveryAvailable
+        for chat in sync?.personalChatSessions ?? [] {
+            if let title = chat.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+                titles[chat.sessionId] = title
+            }
+        }
+        // `mutedSessionIdsSnapshot`, not the account set on its own: it is the
+        // set `isSessionMuted` answers from, so it is owner-checked and takes
+        // in the per-device mutes older builds wrote.
+        return pushService.mutedSessionIdsSnapshot
+            .map { MutedChat(id: $0, title: titles[$0]) }
+            // Named chats first, then by name, so the list is stable between
+            // passes (a Set has no order of its own).
+            .sorted { lhs, rhs in
+                switch (lhs.title, rhs.title) {
+                case (let left?, let right?): return left.localizedCaseInsensitiveCompare(right) == .orderedAscending
+                case (.some, .none): return true
+                case (.none, .some): return false
+                case (.none, .none): return lhs.id < rhs.id
+                }
+            }
+    }
+
+    /// Muting a chat is a per-chat setting with nowhere on the phone to undo
+    /// it: the chat has to be found again first. Listed here, every mute is
+    /// visible and reversible from the page that owns notifications.
+    @ViewBuilder
+    private var mutedChatsSection: some View {
+        let chats = mutedChats
+        if !chats.isEmpty {
+            ADESettingsSection(
+                "Muted chats",
+                hint: chats.count == 1
+                    ? "One chat sends you nothing. It stays muted on every device."
+                    : "\(chats.count) chats send you nothing. They stay muted on every device.",
+                symbol: "bell.slash",
+                tint: .amber
+            ) {
+                ADESettingsRows {
+                    ForEach(chats) { chat in
+                        ADESettingsRow(
+                            title: chat.title ?? "Muted chat",
+                            hint: chat.title == nil
+                                ? "This \(UIDevice.current.model) hasn't loaded its name · \(Self.shortId(chat.id))"
+                                : nil,
+                            symbol: "bubble.left",
+                            tint: .slate
+                        ) {
+                            Button("Unmute") { pushService.setMuted(false, sessionId: chat.id) }
+                                .buttonStyle(ADEKitButtonStyle())
+                        }
+                    }
+                    if chats.count > 1 {
+                        ADESettingsActionRow(title: "Unmute all") {
+                            for chat in chats { pushService.setMuted(false, sessionId: chat.id) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The pause callout: resumes both this phone and account-wide delivery right from iOS.
+    @ViewBuilder
+    private var pausedCallout: some View {
+        ADESettingsCallout(
+            symbol: "pause.circle",
+            tone: .warn,
+            title: pushService.accountDeliveryPausedAccountWide
+                ? "Notifications are paused for your account"
+                : "Notifications are paused",
+            detail: resumeFailed
+                ? "Couldn't resume them. Check your connection and try again."
+                : (pushService.accountDeliveryPausedAccountWide
+                    ? "Nothing is delivered to any device until you resume them."
+                    : "Nothing is delivered to this phone until you resume them."),
+            actionTitle: pushService.isResumingDelivery ? "Resuming…" : "Resume",
+            action: resume
+        )
+    }
+
+    private func resume() {
+        guard !pushService.isResumingDelivery else { return }
+        resumeFailed = false
+        Task {
+            let resumed = await pushService.resumeDeliveryOnThisPhone()
+            resumeFailed = !resumed && pushService.accountDeliveryPaused
+        }
+    }
+
+    // MARK: - Account event policies (desktop ACTIVITY_EVENT_CATALOG)
+
+    private struct EventRowSpec: Identifiable {
+        let id: String
+        let label: String
+        let defaultPolicy: String
+    }
+
+    private static let agentEvents: [EventRowSpec] = [
+        .init(id: "agent_needs_you", label: "Agent asks a question", defaultPolicy: "notify"),
+        .init(id: "agent_failed", label: "Agent fails", defaultPolicy: "notify"),
+        .init(id: "agent_completed", label: "Agent finishes", defaultPolicy: "ambient"),
+        .init(id: "agent_running", label: "Agent starts working", defaultPolicy: "ambient"),
+        .init(id: "agent_message", label: "Agent message", defaultPolicy: "notify"),
+    ]
+
+    private static let prEvents: [EventRowSpec] = [
+        .init(id: "pr_checks_failing", label: "CI fails", defaultPolicy: "notify"),
+        .init(id: "pr_review_requested", label: "Review requested", defaultPolicy: "ambient"),
+        .init(id: "pr_changes_requested", label: "Changes requested", defaultPolicy: "ambient"),
+        .init(id: "pr_merge_ready", label: "PR ready to merge", defaultPolicy: "ambient"),
+        .init(id: "pr_merged", label: "PR merged", defaultPolicy: "ambient"),
+        .init(id: "pr_opened", label: "PR opened", defaultPolicy: "ambient"),
+        .init(id: "pr_closed", label: "PR closed", defaultPolicy: "ambient"),
+    ]
+
+    private static let policyChoices: [(value: String, label: String)] = [
+        ("notify", "Notify"),
+        ("ambient", "Activity"),
+        ("off", "Off"),
+    ]
+
+    private static let escalationChoices: [(seconds: Int, label: String)] = [
+        (0, "Immediately"),
+        (30, "30 seconds"),
+        (120, "2 minutes"),
+        (300, "5 minutes"),
+    ]
+
+    private static func escalationLabel(for seconds: Int) -> String {
+        if let exact = escalationChoices.first(where: { $0.seconds == seconds }) {
+            return exact.label
+        }
+        return seconds <= 0 ? "Immediately" : "\(seconds)s"
+    }
+
+    private static func policyLabel(for value: String) -> String {
+        switch value {
+        case "notify": return "Notify"
+        case "ambient": return "Activity"
+        case "off": return "Off"
+        default: return "Activity"
+        }
+    }
+
+    @ViewBuilder
+    private var eventsSection: some View {
+        ADESettingsSection(
+            "Events",
+            hint: "Choose which events push an alert, stay quietly in Activity, or stay off across your account.",
+            symbol: "slider.horizontal.3",
+            tint: .violet
+        ) {
+            ADESettingsRows {
+                ForEach(Self.agentEvents) { spec in
+                    eventPolicyRow(spec)
+                }
+            }
+            ADESettingsRows {
+                ForEach(Self.prEvents) { spec in
+                    eventPolicyRow(spec)
+                }
+            }
+        }
+    }
+
+    private func eventPolicyRow(_ spec: EventRowSpec) -> some View {
+        let current = pushService.accountEventPolicies[spec.id] ?? spec.defaultPolicy
+        return ADESettingsRow(title: spec.label) {
+            ADEMenu {
+                ForEach(Self.policyChoices, id: \.value) { choice in
+                    Button {
+                        Task { _ = await pushService.setAccountEventPolicy(kind: spec.id, policy: choice.value) }
+                    } label: {
+                        if current == choice.value {
+                            Label(choice.label, systemImage: "checkmark")
+                        } else {
+                            Text(choice.label)
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Text(Self.policyLabel(for: current))
+                        .font(.system(size: 14, weight: current == "notify" ? .medium : .regular))
+                        .foregroundStyle(current == "notify" ? ADEColor.accent : ADEColor.textSecondary)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(ADEColor.textMuted)
+                }
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
+            }
+            .accessibilityLabel("\(spec.label), \(Self.policyLabel(for: current))")
+        }
+    }
+
+    /// A chat this phone has no name for, by the head and tail of its id.
+    private static func shortId(_ raw: String) -> String {
+        guard raw.count > 12 else { return raw }
+        return "\(raw.prefix(6))…\(raw.suffix(4))"
+    }
+
+    private var notificationDeliveryHint: String {
+        // Paused delivery is the callout above the switches, not 12pt under
+        // one of them: it decides whether any of them do anything.
+        snapshot.accountDeliveryAvailable
             ? "Account notification settings also apply"
             : "Approvals, replies and failures"
     }
@@ -168,9 +438,9 @@ struct SettingsPushDeliverySection: View {
                 }
                 ADESettingsValueRow(title: "Live Activity", value: liveActivityDiagnosticValue)
                 if let lastPush = snapshot.lastPushReceivedAt {
-                    ADESettingsValueRow(title: "Last push", value: Self.relativeDescription(lastPush))
+                    ADESettingsValueRow(title: "Last push", value: adeShortRelativeTime(lastPush))
                 } else if let registered = snapshot.lastRegisteredAt {
-                    ADESettingsValueRow(title: "Registered", value: Self.relativeDescription(registered))
+                    ADESettingsValueRow(title: "Registered", value: adeShortRelativeTime(registered))
                 }
             }
         }
@@ -196,7 +466,7 @@ struct SettingsPushDeliverySection: View {
                         ADESettingsValueRow(title: "Registered devices", value: "\(snapshot.registeredDeviceCount)", mono: true)
                     }
                     if let lastPublish = snapshot.lastPublishAt {
-                        ADESettingsValueRow(title: "Last delivery", value: Self.relativeDescription(lastPublish))
+                        ADESettingsValueRow(title: "Last delivery", value: adeShortRelativeTime(lastPublish))
                     }
                     if let publishError = snapshot.lastPublishError {
                         ADESettingsRow("Delivery error", hint: publishError)
@@ -309,21 +579,6 @@ struct SettingsPushDeliverySection: View {
     }
 
     // MARK: - Formatting helpers
-
-    private static let relativeDateFormatterLock = NSLock()
-    private static let relativeDateFormatter: RelativeDateTimeFormatter = {
-        let formatter = RelativeDateTimeFormatter()
-        formatter.unitsStyle = .short
-        return formatter
-    }()
-
-    private static func relativeDescription(_ date: Date) -> String {
-        let age = abs(Date().timeIntervalSince(date))
-        guard age >= 5 else { return "just now" }
-        relativeDateFormatterLock.lock()
-        defer { relativeDateFormatterLock.unlock() }
-        return relativeDateFormatter.localizedString(for: date, relativeTo: Date())
-    }
 
     private static func shortTimezone(_ identifier: String) -> String {
         (TimeZone(identifier: identifier) ?? .current).abbreviation() ?? identifier

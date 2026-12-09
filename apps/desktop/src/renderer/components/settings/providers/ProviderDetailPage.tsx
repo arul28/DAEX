@@ -518,6 +518,7 @@ export function ProviderDetailPage({
           provider={multiAccountProvider}
           providerLabel={descriptor.label}
           signIn={ownSignInCard ? null : signIn}
+          signInAnchorRef={ownSignInCard ? null : signInRef}
           where={where}
           onAddOpened={onAddOpened}
           focusInstanceId={focusAccount?.instanceId ?? null}

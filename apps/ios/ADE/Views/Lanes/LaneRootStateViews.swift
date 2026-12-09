@@ -1,11 +1,20 @@
 import SwiftUI
 
 extension LanesTabView {
+  /// True when at least one paired fleet machine for this project is currently
+  /// live in `remoteLanes.machines`. Live fleet lanes remain actionable even
+  /// when the focused machine is offline, so we never show the misleading
+  /// "Cached lanes shown" banner over them.
+  var hasLiveFleetLaneMachines: Bool {
+    remoteLanes.machines.contains(where: \.isLive)
+  }
+
   var emptyStatePresentation: LaneEmptyStatePresentation? {
     laneRootEmptyState(
       connectionState: syncService.connectionState,
       laneStatus: laneStatus,
-      hasHostProfile: syncService.activeHostProfile != nil
+      hasHostProfile: syncService.activeHostProfile != nil,
+      hasLiveFleetMachines: hasLiveFleetLaneMachines
     )
   }
 
@@ -14,7 +23,8 @@ extension LanesTabView {
     guard let notice = laneLiveActionNotice(
       connectionState: syncService.connectionState,
       laneStatus: laneStatus,
-      hasHostProfile: syncService.activeHostProfile != nil
+      hasHostProfile: syncService.activeHostProfile != nil,
+      hasLiveFleetMachines: hasLiveFleetLaneMachines
     ) else { return nil }
     // Every visit re-syncs the lanes for a moment, and the cached list is
     // already on screen: "Waiting for live lane actions" only once the wait
@@ -28,6 +38,7 @@ extension LanesTabView {
   /// or the lane sync: the state the delayed notice above times.
   var laneLiveActionsWaiting: Bool {
     !laneSnapshots.isEmpty
+      && !hasLiveFleetLaneMachines
       && !laneAllowsLiveActions(connectionState: syncService.connectionState, laneStatus: laneStatus)
   }
 

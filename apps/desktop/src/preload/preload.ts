@@ -23,6 +23,7 @@ import type { BuiltInBrowserSaveLoginOffer } from "../shared/types/builtInBrowse
 import type { AccountProjectChangeResult, AccountProjectListResult } from "../shared/accountProject";
 import type { SavedWindowRepositoryTabs } from "../shared/windowRepositoryTabs";
 import type { ProjectDisplayNames, ProjectDisplayNameSetArgs, ProjectDisplayNameSetResult } from "../shared/types/projectDisplayName";
+import type { SessionWorkGroup, WorkGroupSummary } from "../shared/workGroups";
 import type { RemoteWorkCopyListing } from "../shared/types/remoteWork";
 import type { MachineAddress, MachineConnectOptions, MachineConnectResult } from "../shared/machineAddress";
 import type { LaneComputer, LaneFollowResult, LaneMovedEvent } from "../shared/laneComputer";
@@ -372,6 +373,9 @@ import type {
   ProviderInstanceRemoveResult,
   ProviderInstanceSetAccentArgs,
   ProviderInstanceDismissReplacedArgs,
+  ProviderInstanceRemoveOwnLoginArgs,
+  ProviderInstanceRemoveOwnLoginResult,
+  ProviderInstanceRestoreOwnLoginArgs,
   ProviderLoginRefArgs,
   ProviderLoginStartArgs,
   ProviderLoginStatus,
@@ -777,6 +781,8 @@ import type {
   PrFile,
   PrCommit,
   PrActionRun,
+  BranchRunsResult,
+  GetBranchRunsArgs,
   PrActivityEvent,
   PrWorkflowGraph,
   GetPrWorkflowGraphArgs,
@@ -9911,6 +9917,60 @@ const adeBridge = {
       );
       return sessionLifecycleApplied(result);
     },
+    setWorkGroup: async (
+      sessionId: string,
+      group: SessionWorkGroup | null,
+      pin?: OpenProjectBinding | null,
+    ): Promise<boolean> => {
+      const args = { sessionId, group };
+      const result = await callPinnedOrBoundRuntimeActionOr<unknown>(
+        pin,
+        "session",
+        "setWorkGroup",
+        { args },
+        () => ipcRenderer.invoke(IPC.sessionsSetWorkGroup, args),
+      );
+      return sessionLifecycleApplied(result);
+    },
+    updateWorkGroup: async (
+      groupId: string,
+      patch: { name?: string | null; icon?: string | null; color?: string | null },
+      pin?: OpenProjectBinding | null,
+    ): Promise<{ updated: number; group: SessionWorkGroup | null }> => {
+      const args = { groupId, ...patch };
+      return callPinnedOrBoundRuntimeActionOr<{ updated: number; group: SessionWorkGroup | null }>(
+        pin,
+        "session",
+        "updateWorkGroup",
+        { args },
+        () => ipcRenderer.invoke(IPC.sessionsUpdateWorkGroup, args),
+      );
+    },
+    dissolveWorkGroup: async (
+      groupId: string,
+      pin?: OpenProjectBinding | null,
+    ): Promise<number> => {
+      const args = { groupId };
+      const result = await callPinnedOrBoundRuntimeActionOr<number | { updated?: number }>(
+        pin,
+        "session",
+        "dissolveWorkGroup",
+        { args },
+        () => ipcRenderer.invoke(IPC.sessionsDissolveWorkGroup, args),
+      );
+      return typeof result === "number" ? result : (result?.updated ?? 0);
+    },
+    listWorkGroups: async (
+      pin?: OpenProjectBinding | null,
+    ): Promise<WorkGroupSummary[]> => {
+      return callPinnedOrBoundRuntimeActionOr<WorkGroupSummary[]>(
+        pin,
+        "session",
+        "listWorkGroups",
+        { args: {} },
+        () => ipcRenderer.invoke(IPC.sessionsListWorkGroups),
+      );
+    },
     /**
      * Move a chat between Work-board columns. Resolves with the move id and the
      * instant the undo window closes, or `changed: false` when the card was
@@ -13986,6 +14046,28 @@ const adeBridge = {
         { args: { ...args } },
         () => ipcRenderer.invoke(IPC.providerInstancesDismissReplaced, args),
       ).then(normalizeProviderInstanceResult),
+    removeOwnLogin: async (
+      args: ProviderInstanceRemoveOwnLoginArgs,
+      pin?: OpenProjectBinding | null,
+    ): Promise<ProviderInstanceRemoveOwnLoginResult> =>
+      callPinnedOrBoundRuntimeActionOr<ProviderInstanceRemoveOwnLoginResult>(
+        pin,
+        "provider_instances",
+        "removeOwnLogin",
+        { args: { ...args } },
+        () => ipcRenderer.invoke(IPC.providerInstancesRemoveOwnLogin, args),
+      ),
+    restoreOwnLogin: async (
+      args: ProviderInstanceRestoreOwnLoginArgs,
+      pin?: OpenProjectBinding | null,
+    ): Promise<ProviderInstance[]> =>
+      callPinnedOrBoundRuntimeActionOr<ProviderInstance[] | { instances: ProviderInstance[] }>(
+        pin,
+        "provider_instances",
+        "restoreOwnLogin",
+        { args: { ...args } },
+        () => ipcRenderer.invoke(IPC.providerInstancesRestoreOwnLogin, args),
+      ).then((result) => (Array.isArray(result) ? result : result.instances)),
     getSettings: async (
       args: ProviderInstanceGetSettingsArgs,
       pin?: OpenProjectBinding | null,
@@ -16359,6 +16441,10 @@ const adeBridge = {
     getActionRunsByGithub: async (coords: PrGithubCoords, pin?: OpenProjectBinding | null): Promise<PrActionRun[]> =>
       callPrReadRuntimeActionOr(pin, "getActionRunsByGithub", { arg: coords }, () =>
         ipcRenderer.invoke(IPC.prsGetActionRunsByGithub, coords),
+      ),
+    getBranchRuns: async (args: GetBranchRunsArgs | undefined, pin?: OpenProjectBinding | null): Promise<BranchRunsResult> =>
+      callPrReadRuntimeActionOr(pin, "getBranchRuns", { arg: args ?? {} }, () =>
+        ipcRenderer.invoke(IPC.prsGetBranchRuns, args ?? {}),
       ),
     getActivityByGithub: async (coords: PrGithubCoords, pin?: OpenProjectBinding | null): Promise<PrActivityEvent[]> =>
       callPrReadRuntimeActionOr(pin, "getActivityByGithub", { arg: coords }, () =>

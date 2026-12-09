@@ -16,10 +16,10 @@
  *    rolling hour since the person last wrote in the caller's chat.
  */
 
-export const MAX_AGENT_SPAWN_DEPTH = 3;
-export const MAX_LIVE_CHILDREN_PER_PARENT = 10;
-export const MAX_LIVE_CHILDREN_PER_ROOT = 15;
-export const MAX_AGENT_SPAWNS_PER_HOUR = 15;
+export const MAX_AGENT_SPAWN_DEPTH = 5;
+export const MAX_LIVE_CHILDREN_PER_PARENT = 25;
+export const MAX_LIVE_CHILDREN_PER_ROOT = 40;
+export const MAX_AGENT_SPAWNS_PER_HOUR = 60;
 export const AGENT_SPAWN_WINDOW_MS = 60 * 60_000;
 /** An idle child that moved this recently still counts as live work. */
 export const LIVE_CHILD_RECENT_MS = 10 * 60_000;
@@ -115,8 +115,8 @@ export function createAgentSpawnBurstTracker(): AgentSpawnBurstTracker {
  * (`lane.create`, `lane.importBranch`, `chat.startLaunch`). Never applies to
  * human callers.
  */
-export const MAX_AGENT_LANES_PER_HOUR = 12;
-export const MAX_AGENT_ACTIVE_FEATURE_LANES = 25;
+export const MAX_AGENT_LANES_PER_HOUR = 40;
+export const MAX_AGENT_ACTIVE_FEATURE_LANES = 50;
 export const AGENT_LANE_BURST_WINDOW_MS = 60 * 60_000;
 
 export type AgentLaneCreateCheck =

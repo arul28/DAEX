@@ -34,14 +34,13 @@ import { suffixedKv } from "./ctoStallJudgeHost";
  *   deletion and PR changes still come.
  * - Calm: events wait and go to the CTO as one wake with a short list. The
  *   wait grows with how often follows woke this CTO in the last hour (15 s,
- *   then 1, 5 and 10 minutes), wakes are spaced at least that far apart, and
+ *   then 1, 2 and 5 minutes), wakes are spaced at least that far apart, and
  *   at most `CTO_FOLLOW_WAKES_PER_HOUR` go per hour: past that, events wait
  *   for the hour to clear. Every wake is a full CTO turn, so a busy project
  *   must not turn into a turn every few seconds. While the CTO is mid-turn or
  *   waits on the person they keep waiting, and go after its turn ends or its
  *   card is answered (the hub's events for the CTO's own thread), like the
- *   stall judge holds a nudge while the CTO is busy. A weekly-quota hold
- *   (`shouldSuppressForQuota`) keeps them waiting too.
+ *   stall judge holds a nudge while the CTO is busy.
  * - A project-wide follow leaves out the CTO's own children: their reports
  *   and the stall judge already tell it about them. Follow the child's chat
  *   itself to hear more.
@@ -56,21 +55,19 @@ import { suffixedKv } from "./ctoStallJudgeHost";
 const FOLLOWS_STATE_KEY = "cto:follows:v1";
 export const CTO_FOLLOWS_CAP = 50;
 /** Most follow wakes one CTO gets in a rolling hour. */
-export const CTO_FOLLOW_WAKES_PER_HOUR = 12;
+export const CTO_FOLLOW_WAKES_PER_HOUR = 40;
 const HOUR_MS = 60 * 60_000;
 /**
  * How long events wait (and the least time between two wakes), by how many
  * follow wakes this CTO had in the last hour: a burst from one chat is one
- * wake, and a busy project wakes the CTO less and less often.
+ * wake, and a busy project spaces wakes gently without blocking active work.
  */
 export function ctoFollowBatchWaitMs(wakesInLastHour: number): number {
-  if (wakesInLastHour < 3) return 15_000;
-  if (wakesInLastHour < 6) return 60_000;
-  if (wakesInLastHour < 9) return 5 * 60_000;
-  return 10 * 60_000;
+  if (wakesInLastHour < 8) return 15_000;
+  if (wakesInLastHour < 16) return 60_000;
+  if (wakesInLastHour < 28) return 2 * 60_000;
+  return 5 * 60_000;
 }
-/** While the weekly-quota hold is on, check again this often. */
-const QUOTA_RECHECK_MS = 10 * 60_000;
 /** After the CTO's own turn ends, a held batch goes this soon. */
 const AFTER_CTO_TURN_MS = 2_000;
 /** Events held per CTO while it is busy; older ones beyond this are counted, not kept. */
@@ -147,11 +144,6 @@ export type CtoChatFollowsDeps = {
   /** Another live brain runs this CTO: that brain tells it. */
   ownedByAnotherBrain: (sessionId: string) => boolean;
   wakeCto: (ctoSessionId: string, text: string) => Promise<void>;
-  /**
-   * True while this CTO's provider is too close to its weekly limit for
-   * unattended wakes: follow events wait (bounded) instead of waking it.
-   */
-  shouldSuppressForQuota?: (ctoSessionId: string) => boolean;
   now?: () => number;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
@@ -317,10 +309,6 @@ export function createCtoChatFollows(deps: CtoChatFollowsDeps): CtoChatFollows {
     const youngest = queue.entries.reduce((at, entry) => (entry.quietIfNoReply ? Math.max(at, entry.at) : at), 0);
     if (youngest && now() - youngest < QUIET_SETTLE_MS) {
       arm(ctoSessionId, QUIET_SETTLE_MS - (now() - youngest));
-      return;
-    }
-    if (deps.shouldSuppressForQuota?.(ctoSessionId)) {
-      hold(ctoSessionId, queue, "quota", QUOTA_RECHECK_MS);
       return;
     }
     const wakes = recentWakes(ctoSessionId);

@@ -31,6 +31,9 @@ enum SettingsChatKey: String, CaseIterable {
   case jevZenCreditEnabled
   case claudePluginUiEnabled
   case scheduledWorkPaused
+  case autoAllowAskUser
+  case piExtensionsEnabled
+  case sendOnEnter
 
   /// On unless saved as false (true), or off unless saved as true (false).
   var defaultOn: Bool {
@@ -61,14 +64,50 @@ enum SettingsModelHintMode: String, CaseIterable {
   }
 }
 
+/// Per-project auto-compaction preferences for one provider (`ProviderCompactionSettings`).
+/// Preserves every raw JSON field (`atTokens`, `subagentAtTokens`, `reserveTokens`,
+/// `keepRecentTokens`, explicit `null`s, and future keys) so changing `idleMode`
+/// on iOS never wipes desktop-configured compaction fields.
+struct SettingsProjectCompaction: Equatable {
+  var rawFields: [String: RemoteJSONValue]
+
+  var idleMode: String? {
+    get {
+      if case .string(let value) = rawFields["idleMode"] { return value }
+      return nil
+    }
+    set {
+      if let newValue {
+        rawFields["idleMode"] = .string(newValue)
+      } else {
+        rawFields.removeValue(forKey: "idleMode")
+      }
+    }
+  }
+
+  init(rawFields: [String: RemoteJSONValue] = [:]) {
+    self.rawFields = rawFields
+  }
+
+  init?(raw: Any) {
+    guard case .object(let fields) = RemoteJSONValue.fromJSONObject(raw) else { return nil }
+    self.rawFields = fields
+  }
+
+  var commandPayload: [String: Any] {
+    rawFields.mapValues(\.jsonObjectValue)
+  }
+}
+
 /// The parts of `projectConfig.get` the Settings pages show: `ai.chat` as the
 /// brain sees it (shared, then local) and as this machine's local file has it,
-/// plus the providers switched off for this project.
+/// plus the providers switched off for this project and per-project compaction.
 struct SettingsProjectChatConfig: Equatable {
   var effective: [String: Bool] = [:]
   var local: [String: Bool] = [:]
   var modelHintMode: SettingsModelHintMode = .modelAndEffort
   var disabledProviders: Set<String> = []
+  var compaction: [String: SettingsProjectCompaction] = [:]
 
   func isOn(_ key: SettingsChatKey) -> Bool {
     let saved = (key.localOnly ? local : effective)[key.rawValue]
@@ -101,6 +140,15 @@ struct SettingsProjectChatConfig: Equatable {
     modelHintMode = (effectiveChat["modelHintMode"] as? String).flatMap(SettingsModelHintMode.init(rawValue:)) ?? .modelAndEffort
     let ai = (root?["effective"] as? [String: Any])?["ai"] as? [String: Any]
     disabledProviders = Set(((ai?["disabledProviders"] as? [Any]) ?? []).compactMap { ($0 as? String)?.lowercased() })
+    if let rawCompaction = ai?["compaction"] as? [String: Any] {
+      var parsed: [String: SettingsProjectCompaction] = [:]
+      for (key, value) in rawCompaction {
+        if let entry = SettingsProjectCompaction(raw: value) {
+          parsed[key.lowercased()] = entry
+        }
+      }
+      compaction = parsed
+    }
   }
 }
 
@@ -132,6 +180,18 @@ struct SettingsAiStatus: Decodable, Equatable {
     var accountEmail: String?
     /// The host's sign-in word (`signed-in`, `signed-out`, `unknown`); an older host sends none.
     var signInState: String?
+    var runtimeVersion: String?
+  }
+
+  struct ModelDescriptor: Decodable, Equatable, Identifiable {
+    var id: String
+    var label: String
+    var description: String?
+    var isDefault: Bool?
+
+    private enum CodingKeys: String, CodingKey {
+      case id, label, description, isDefault = "default"
+    }
   }
 
   struct PiInstallation: Decodable, Equatable {
@@ -141,6 +201,7 @@ struct SettingsAiStatus: Decodable, Equatable {
 
   var availableProviders: AvailableProviders?
   var providerConnections: [String: Connection]?
+  var models: [String: [ModelDescriptor]]?
   var opencodeBinaryInstalled: Bool?
   var opencodeInventoryError: String?
   var piInstallation: PiInstallation?
@@ -193,6 +254,35 @@ struct SettingsJiraStatus: Decodable, Equatable {
   var siteUrl: String?
   /// Present when the saved connection failed its last check.
   var error: RemoteJSONValue?
+}
+
+/// `machine_stats.get`, the fast system readings for Settings › Machines.
+struct SettingsMachineStats: Decodable, Equatable {
+  struct Cpu: Decodable, Equatable {
+    var busyPercent: Double?
+    var cores: Int?
+    var model: String?
+  }
+  struct Memory: Decodable, Equatable {
+    var totalBytes: Double?
+    var availableBytes: Double?
+  }
+  struct Disk: Decodable, Equatable {
+    var freeBytes: Double?
+    var totalBytes: Double?
+  }
+  struct Xcode: Decodable, Equatable {
+    var version: String?
+    var simulators: Int?
+    var bootedSimulators: Int?
+  }
+
+  var osName: String?
+  var arch: String?
+  var cpu: Cpu?
+  var memory: Memory?
+  var disk: Disk?
+  var xcode: Xcode?
 }
 
 // MARK: - SyncService
@@ -249,17 +339,69 @@ extension SyncService {
   /// little longer so the host's own timeout message arrives first.
   ///
   /// The machine files `ai.getStatus` under a project, but the providers it
-  /// reports are the machine's own (`machineWideTarget`).
-  func fetchAiSettingsStatus() async throws -> SettingsAiStatus {
+  /// reports are the machine's own (`machineWideTarget`). Passing `force: true`
+  /// asks the host to re-probe providers instead of returning cached status.
+  func fetchAiSettingsStatus(force: Bool = false) async throws -> SettingsAiStatus {
     let fallback = machineWideTarget
     return try await sendDecodableCommand(
       action: "ai.getStatus",
-      args: [:],
+      args: force ? ["force": true] : [:],
       disconnectOnTimeout: false,
       timeoutNanoseconds: settingsStatusTimeout,
       targetProjectId: fallback?.id,
       targetProjectRootPath: fallback?.rootPath,
       as: SettingsAiStatus.self
+    )
+  }
+
+  /// Turns a provider off or on for the active project (`ai.updateConfig({ disabledProviders })`).
+  func setProjectProviderDisabled(
+    _ providerId: String,
+    disabled: Bool,
+    currentDisabled: Set<String>
+  ) async throws -> SettingsWriteOutcome {
+    var next = currentDisabled
+    let key = providerId.lowercased()
+    if disabled {
+      next.insert(key)
+    } else {
+      next.remove(key)
+    }
+    return try await sendSettingsWrite(
+      action: "ai.updateConfig",
+      args: ["disabledProviders": Array(next).sorted()]
+    )
+  }
+
+  // Machine stats (`machine_stats.get`)
+
+  func fetchMachineStats(fleetKey: String? = nil) async throws -> SettingsMachineStats {
+    if let fleetKey, fleetKey != focusedMachineKey {
+      guard let connection = machineFleet?.connection(for: fleetKey) else {
+        throw NSError(domain: "ADE", code: 15, userInfo: [NSLocalizedDescriptionKey: "Machine is not connected."])
+      }
+      guard connection.supportsAction("machine_stats.get") else {
+        throw NSError(domain: "ADE", code: 16, userInfo: [NSLocalizedDescriptionKey: "Machine does not report system stats."])
+      }
+      let raw = try await connection.sendCommand(
+        action: "machine_stats.get",
+        args: [:],
+        projectId: nil,
+        projectRootPath: nil,
+        timeoutNanoseconds: 10_000_000_000
+      )
+      let data = try adeJSONData(withJSONObject: raw)
+      return try JSONDecoder().decode(SettingsMachineStats.self, from: data)
+    }
+    guard supportsRemoteAction("machine_stats.get") else {
+      throw NSError(domain: "ADE", code: 16, userInfo: [NSLocalizedDescriptionKey: "Machine does not report system stats."])
+    }
+    return try await sendDecodableCommand(
+      action: "machine_stats.get",
+      args: [:],
+      disconnectOnTimeout: false,
+      timeoutNanoseconds: 10_000_000_000,
+      as: SettingsMachineStats.self
     )
   }
 
@@ -321,5 +463,314 @@ extension SyncService {
       action: "lanes.setDefaultTemplate",
       args: ["templateId": templateId.map { $0 as Any } ?? NSNull()]
     )
+  }
+
+  /// Creates or updates a lane template (`lanes.saveTemplate`), preserving all
+  /// existing desktop-configured fields (`envFiles`, `docker`, `dependencies`,
+  /// `mountPoints`, `copyPaths`, `portRange`, `envVars`, etc.) on edits.
+  func saveLaneTemplate(
+    existing: LaneTemplate?,
+    id: String,
+    name: String,
+    description: String?,
+    setupCommands: [String]
+  ) async throws -> SettingsWriteOutcome {
+    var template: [String: Any] = (existing?.rawFields ?? [:]).mapValues(\.jsonObjectValue)
+    template["id"] = id
+    template["name"] = name
+    if let description = description?.trimmingCharacters(in: .whitespacesAndNewlines), !description.isEmpty {
+      template["description"] = description
+    } else {
+      template.removeValue(forKey: "description")
+    }
+    let cleanedCommands = setupCommands
+      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+      .filter { !$0.isEmpty }
+    let existingCommands = existing?.setupScriptCommands ?? []
+    if existing == nil || cleanedCommands != existingCommands {
+      var scriptObj = template["setupScript"] as? [String: Any] ?? [:]
+      scriptObj.removeValue(forKey: "command")
+      if !cleanedCommands.isEmpty {
+        // Each array element runs as an individual fail-fast shell invocation
+        // while keeping multiline shell blocks intact inside their own element.
+        scriptObj["commands"] = cleanedCommands
+        template["setupScript"] = scriptObj
+      } else {
+        scriptObj.removeValue(forKey: "commands")
+        if scriptObj.isEmpty {
+          template.removeValue(forKey: "setupScript")
+        } else {
+          template["setupScript"] = scriptObj
+        }
+      }
+    }
+    return try await sendSettingsWrite(
+      action: "lanes.saveTemplate",
+      args: ["template": template]
+    )
+  }
+
+  /// Removes a lane template (`lanes.deleteTemplate`).
+  func deleteLaneTemplate(_ templateId: String) async throws -> SettingsWriteOutcome {
+    try await sendSettingsWrite(
+      action: "lanes.deleteTemplate",
+      args: ["templateId": templateId]
+    )
+  }
+
+  /// Updates per-project auto-compaction settings for a single provider
+  /// (`ai.updateConfig({ compaction: { [providerId]: ... } })`). Sends only the
+  /// changed provider key so sibling providers' compaction config is never overwritten.
+  func setProjectProviderCompaction(
+    _ providerId: String,
+    settings: SettingsProjectCompaction
+  ) async throws -> SettingsWriteOutcome {
+    try await sendSettingsWrite(
+      action: "ai.updateConfig",
+      args: ["compaction": [providerId.lowercased(): settings.commandPayload]]
+    )
+  }
+
+  // Account & Host Diagnostics
+
+  func fetchConnectionRoutes(refresh: Bool = false) async throws -> SettingsConnectionRoutes {
+    try await sendDecodableCommand(
+      action: "account.getConnectionRoutes",
+      args: refresh ? ["refresh": true] : [:],
+      disconnectOnTimeout: false,
+      timeoutNanoseconds: 10_000_000_000,
+      as: SettingsConnectionRoutes.self
+    )
+  }
+
+  func fetchGitHubRequestBudget() async throws -> SettingsGitHubBudget {
+    try await sendDecodableCommand(
+      action: "github.getRequestBudget",
+      args: [:],
+      disconnectOnTimeout: false,
+      timeoutNanoseconds: 10_000_000_000,
+      as: SettingsGitHubBudget.self
+    )
+  }
+
+  func fetchSearchIndexStatus() async throws -> SettingsSearchIndexStatus? {
+    let raw = try await sendCommand(
+      action: "search.indexStatus",
+      args: [:],
+      disconnectOnTimeout: false,
+      timeoutNanoseconds: 10_000_000_000
+    )
+    if raw is NSNull { return nil }
+    let data = try adeJSONData(withJSONObject: raw)
+    return try JSONDecoder().decode(SettingsSearchIndexStatus.self, from: data)
+  }
+
+  func fetchProxyStatus() async throws -> SettingsProxyStatus {
+    try await sendDecodableCommand(
+      action: "proxy.status",
+      args: [:],
+      disconnectOnTimeout: false,
+      timeoutNanoseconds: 10_000_000_000,
+      as: SettingsProxyStatus.self
+    )
+  }
+}
+
+// MARK: - Host connection routes & diagnostics models
+
+struct SettingsConnectionRoutes: Decodable, Equatable {
+  /// Mirrors `MachineTailscaleStatus` in `apps/desktop/src/shared/types/account.ts`.
+  struct Tailscale: Decodable, Equatable {
+    var state: String?
+    var dnsName: String?
+    var readError: String?
+  }
+  struct Tailnet: Decodable, Equatable {
+    var observed: Bool?
+    var published: Bool?
+    var error: String?
+  }
+  struct Relay: Decodable, Equatable {
+    var enabled: Bool?
+    var observed: Bool?
+    var connected: Bool?
+    var error: String?
+  }
+
+  var machineKey: String?
+  var checkedAt: String?
+  var tailscale: Tailscale?
+  var tailnet: Tailnet?
+  var relay: Relay?
+}
+
+struct SettingsGitHubBudget: Decodable, Equatable {
+  var pausedUntil: String?
+  var failureKind: String?
+  var retryAt: String?
+}
+
+struct SettingsSearchIndexStatus: Decodable, Equatable {
+  var ready: Bool?
+  var docCount: Int?
+  var pendingSources: Int?
+  var backfillComplete: Bool?
+  var lastUpdatedAt: String?
+}
+
+struct SettingsProxyStatus: Decodable, Equatable {
+  var installed: Bool?
+  var running: Bool?
+  var port: Int?
+  var version: String?
+}
+
+// MARK: - Canonical Account Settings Client (`/attention/account/settings`)
+
+/// Single canonical client for `/attention/account/settings` (used by SpendCap,
+/// PR settings, and other account-synced preferences). Handles pagination,
+/// bearer auth + 401 refresh, post-await `isPairingCommitAuthorized`, and typed errors.
+struct AccountSettingsClient {
+  enum ClientError: LocalizedError, Equatable {
+    case signedOut
+    case unsupported
+    case refused(String)
+    case transport
+
+    var errorDescription: String? {
+      switch self {
+      case .signedOut: return "Sign in to change account settings."
+      case .unsupported: return "Account settings aren't available on this build."
+      case .refused(let message): return message
+      case .transport: return "Couldn't reach \(Brand.name). Check your connection and try again."
+      }
+    }
+  }
+
+  private static let isoFormatter: ISO8601DateFormatter = {
+    let f = ISO8601DateFormatter()
+    f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return f
+  }()
+
+  var session: URLSession = .adeAccount
+
+  /// Reads every non-deleted setting under `scope`, paging until complete.
+  @MainActor
+  func readAll(scope: String = "all") async throws -> [String: Any] {
+    guard let base = AccountConfig.attentionRelayBaseURL else { throw ClientError.unsupported }
+    var out: [String: Any] = [:]
+    var cursor: String?
+    for _ in 0..<20 {
+      var components = URLComponents(url: settingsURL(base), resolvingAgainstBaseURL: false)
+      var items = [URLQueryItem(name: "scope", value: scope)]
+      if let cursor { items.append(URLQueryItem(name: "since", value: cursor)) }
+      components?.queryItems = items
+      guard let url = components?.url else { throw ClientError.transport }
+      let data = try await send(url: url, method: "GET", body: nil)
+      let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+      let rows = (object?["settings"] as? [[String: Any]]) ?? []
+      for row in rows {
+        guard let key = row["key"] as? String else { continue }
+        if (row["deleted"] as? Bool) == true {
+          out.removeValue(forKey: key)
+        } else if let value = row["value"] {
+          out[key] = value
+        }
+      }
+      let truncated = (object?["truncated"] as? Bool) == true
+      let next = object?["cursor"] as? String
+      guard truncated, let next, !next.isEmpty, next != cursor else { break }
+      cursor = next
+    }
+    return out
+  }
+
+  /// Reads one key under `scope`.
+  @MainActor
+  func read(scope: String, key: String) async throws -> Any? {
+    try await readAll(scope: scope)[key]
+  }
+
+  /// Writes one setting under `scope`.
+  @MainActor
+  func write(scope: String = "all", key: String, value: Any) async throws {
+    guard let base = AccountConfig.attentionRelayBaseURL else { throw ClientError.unsupported }
+    let body = try adeJSONData(withJSONObject: [
+      "deviceId": AccountService.shared.attentionDeviceId,
+      "settings": [[
+        "scope": scope,
+        "key": key,
+        "value": value,
+        "changedAt": Self.isoFormatter.string(from: Date()),
+      ]],
+    ])
+    _ = try await send(url: settingsURL(base), method: "PUT", body: body)
+  }
+
+  /// Deletes one setting under `scope`.
+  @MainActor
+  func delete(scope: String, key: String) async throws {
+    guard let base = AccountConfig.attentionRelayBaseURL else { throw ClientError.unsupported }
+    var segment = CharacterSet.urlPathAllowed
+    segment.remove("/")
+    guard let scopeSegment = scope.addingPercentEncoding(withAllowedCharacters: segment),
+          let keySegment = key.addingPercentEncoding(withAllowedCharacters: segment),
+          let url = URL(string: "\(settingsURL(base).absoluteString)/\(scopeSegment)/\(keySegment)")
+    else { throw ClientError.transport }
+    _ = try await send(url: url, method: "DELETE", body: nil)
+  }
+
+  private func settingsURL(_ base: URL) -> URL {
+    base.appendingPathComponent("attention").appendingPathComponent("account").appendingPathComponent("settings")
+  }
+
+  /// Authenticated account request with 401 refresh and post-await owner check.
+  @MainActor
+  func send(url: URL, method: String, body: Data?) async throws -> Data {
+    let account = AccountService.shared
+    guard account.phase == .signedIn, let pairing = await account.pairingSession() else {
+      throw ClientError.signedOut
+    }
+    let urlSession = session
+    func request(_ token: String) async throws -> (Data, HTTPURLResponse) {
+      var req = URLRequest(url: url)
+      req.httpMethod = method
+      req.httpBody = body
+      req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+      req.setValue("application/json", forHTTPHeaderField: "Accept")
+      if body != nil { req.setValue("application/json", forHTTPHeaderField: "Content-Type") }
+      req.setValue(UUID().uuidString.lowercased(), forHTTPHeaderField: "X-ADE-Correlation-ID")
+      req.timeoutInterval = 12
+      req.cachePolicy = .reloadIgnoringLocalCacheData
+      do {
+        let (data, response) = try await urlSession.data(for: req)
+        guard let http = response as? HTTPURLResponse else { throw ClientError.transport }
+        return (data, http)
+      } catch let error as ClientError {
+        throw error
+      } catch {
+        throw ClientError.transport
+      }
+    }
+    var (data, http) = try await request(pairing.token)
+    if http.statusCode == 401,
+       account.isPairingCommitAuthorized(pairing.authorization),
+       let fresh = try? await account.freshRelaySession(expectedAuthorization: pairing.authorization).token,
+       !fresh.isEmpty {
+      (data, http) = try await request(fresh)
+    }
+    guard account.isPairingCommitAuthorized(pairing.authorization) else {
+      throw ClientError.signedOut
+    }
+    if (200..<300).contains(http.statusCode) { return data }
+    if http.statusCode == 401 || http.statusCode == 403 { throw ClientError.signedOut }
+    if http.statusCode == 404 { throw ClientError.unsupported }
+    if let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+       let msg = (obj["message"] as? String) ?? (obj["error"] as? String),
+       !msg.isEmpty {
+      throw ClientError.refused(msg)
+    }
+    throw ClientError.transport
   }
 }

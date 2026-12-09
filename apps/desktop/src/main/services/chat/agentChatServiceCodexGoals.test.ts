@@ -848,31 +848,19 @@ describe("createAgentChatService", () => {
       ]));
     });
 
-    // Lifting the stop restarts the goal: on a chat nobody watches, or an
-    // account nearly out of its week, that is how a weekly quota was drained.
-    it.each([
-      { label: "an automation chat", surface: "automation" as const, percentUsed: 10, notice: "does not restart goals on chats that run unattended" },
-      { label: "an account at 90% of its week", surface: undefined, percentUsed: 90, notice: "little of its weekly usage left" },
-    ])("keeps Codex's goal budget stop on $label", async ({ surface, percentUsed, notice }) => {
+    // Lifting the stop restarts the goal: on an unattended chat nobody is watching.
+    it("keeps Codex's goal budget stop on an automation chat", async () => {
       const events: AgentChatEventEnvelope[] = [];
       const { service } = createService({
         onEvent: (event: AgentChatEventEnvelope) => events.push(event),
-        getAccountUsage: () => ({
-          getUsageSnapshot: () => ({
-            accounts: [],
-            windows: [{ provider: "codex", windowType: "weekly", percentUsed, resetsAt: "2026-12-10T00:00:00.000Z" }],
-          }),
-          resolveBalancedInstance: () => null,
-          peekBalancedInstance: () => null,
-          getAccountBalanceLoad: () => new Map(),
-        }),
       });
       const session = await service.createSession({
         laneId: "lane-1",
         provider: "codex",
         model: "gpt-5.5",
-        ...(surface ? { surface } : {}),
+        surface: "automation",
       });
+      const notice = "does not restart goals on chats that run unattended";
       await service.sendMessage({ sessionId: session.id, text: "Start working." }, { awaitDispatch: true });
       await waitForEvent(
         events,

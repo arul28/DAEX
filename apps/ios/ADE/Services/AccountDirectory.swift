@@ -1157,6 +1157,21 @@ struct AccountAttentionAcknowledgmentResult: Equatable, Sendable {
 struct AccountAttentionDeliveryPreferences: Sendable {
   let mutedSessionIds: [String]
   let notificationsPaused: Bool
+  var accountNotificationsEnabled: Bool = true
+  var deviceDeliveryEnabled: Bool = true
+  var desktopFirstDelaySeconds: Int = 120
+  var eventPolicies: [String: String] = [:]
+}
+
+/// Partial mutation applied to the account scope of `/attention/account/preferences`.
+/// Read-modify-write preserves every untouched account field, while omitting
+/// `devices`, `machines`, `projects`, and `mutedSessionIds` lets the relay keep
+/// those independent scopes intact (matching `putAttentionPreferences` in
+/// `pushRelayClient.ts`).
+struct AccountAttentionAccountPatch: Sendable {
+  var notificationsEnabled: Bool?
+  var eventPolicies: [String: String]?
+  var desktopFirstDelaySeconds: Int?
 }
 
 struct AccountAttentionRelayClient {
@@ -1359,13 +1374,119 @@ struct AccountAttentionRelayClient {
       refreshToken: refreshToken
     )
     let preferences = try Self.parsePreferencesResponse(data)
+    return Self.decodeDeliveryPreferences(preferences, deviceId: deviceId)
+  }
+
+  /// Safe read-modify-write of account-scope notification preferences (pause,
+  /// event delivery policies, desktop-first phone delay). Preserves all unknown
+  /// keys and leaves `devices`, `machines`, `projects`, and `mutedSessionIds`
+  /// untouched on the relay.
+  func updateAccountPreferences(
+    baseURL: URL,
+    token: String,
+    deviceId: String,
+    patch: AccountAttentionAccountPatch,
+    refreshToken: (() async -> String?)? = nil
+  ) async throws -> AccountAttentionDeliveryPreferences {
+    let currentData = try await perform(
+      url: endpoint(baseURL, "preferences"),
+      method: "GET",
+      token: token,
+      body: nil,
+      refreshToken: refreshToken
+    )
+    var preferences = try Self.parsePreferencesResponse(currentData)
+    var account = preferences["account"] as? [String: Any] ?? [:]
+
+    // Bring v1/v2 defaults onto v3 before writing, matching `upgradeAttentionEventPolicies`.
+    let version = (account["eventPolicyDefaultsVersion"] as? Int) ?? 1
+    var policies = account["eventPolicies"] as? [String: String] ?? [:]
+    if version < 2 {
+      for kind in ["pr_review_requested", "pr_changes_requested", "pr_merge_ready"] {
+        if policies[kind] == "notify" { policies[kind] = "ambient" }
+      }
+    }
+    if version < 3, (account["desktopFirstDelaySeconds"] as? Int) == 30 {
+      account["desktopFirstDelaySeconds"] = 120
+    }
+    account["eventPolicyDefaultsVersion"] = 3
+
+    if let enabled = patch.notificationsEnabled {
+      account["notificationsEnabled"] = enabled
+    }
+    if let delay = patch.desktopFirstDelaySeconds {
+      account["desktopFirstDelaySeconds"] = delay
+      account["desktopFirstEnabled"] = delay > 0
+    }
+    if let policyUpdates = patch.eventPolicies {
+      for (kind, value) in policyUpdates {
+        policies[kind] = value
+      }
+      account["eventPolicies"] = policies
+    } else if !policies.isEmpty {
+      account["eventPolicies"] = policies
+    }
+
+    // Strip scoped overrides so the relay merges only the account scope.
+    for key in ["devices", "machines", "projects", "relayFeatures", "relayUpdatedAt"] {
+      preferences.removeValue(forKey: key)
+    }
+    preferences["account"] = account
+    if preferences["version"] == nil {
+      preferences["version"] = 1
+    }
+
+    guard JSONSerialization.isValidJSONObject(preferences) else {
+      throw RelayError.transport
+    }
+    let body = try JSONSerialization.data(withJSONObject: preferences)
+    let savedData = try await perform(
+      url: endpoint(baseURL, "preferences"),
+      method: "PUT",
+      token: token,
+      body: body,
+      refreshToken: refreshToken
+    )
+    let savedPreferences = try Self.parsePreferencesResponse(savedData)
+    return Self.decodeDeliveryPreferences(savedPreferences, deviceId: deviceId)
+  }
+
+  private static func decodeDeliveryPreferences(
+    _ preferences: [String: Any],
+    deviceId: String
+  ) -> AccountAttentionDeliveryPreferences {
     let account = preferences["account"] as? [String: Any]
     let devices = preferences["devices"] as? [String: Any]
     let device = devices?[deviceId] as? [String: Any]
+    let accountEnabled = (account?["notificationsEnabled"] as? Bool) ?? true
+    let deviceEnabled = (device?["deviceDeliveryEnabled"] as? Bool) ?? true
+    let version = (account?["eventPolicyDefaultsVersion"] as? Int) ?? 1
+    var rawDelay = (account?["desktopFirstDelaySeconds"] as? Int) ?? 120
+    if (account?["desktopFirstEnabled"] as? Bool) == false {
+      rawDelay = 0
+    } else if version < 3, rawDelay == 30 {
+      rawDelay = 120
+    }
+    var policies: [String: String] = [:]
+    if let rawPolicies = account?["eventPolicies"] as? [String: Any] {
+      for (key, value) in rawPolicies {
+        if let str = value as? String {
+          policies[key] = str
+        }
+      }
+    }
+    if version < 2 {
+      for kind in ["pr_review_requested", "pr_changes_requested", "pr_merge_ready"] {
+        if policies[kind] == "notify" { policies[kind] = "ambient" }
+      }
+    }
     return AccountAttentionDeliveryPreferences(
       mutedSessionIds: Self.mutedSessionIds(from: preferences),
-      notificationsPaused: (account?["notificationsEnabled"] as? Bool) == false
-        || (device?["deviceDeliveryEnabled"] as? Bool) == false
+      notificationsPaused: !accountEnabled || !deviceEnabled,
+      accountNotificationsEnabled: accountEnabled,
+      deviceDeliveryEnabled: deviceEnabled,
+      desktopFirstDelaySeconds: rawDelay,
+      eventPolicies: policies
     )
   }
 

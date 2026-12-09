@@ -232,7 +232,6 @@ import {
 } from "../../desktop/src/main/services/usage/usageTrackingService";
 import { linkAccountPriceOverrides, syncAccountPriceOverrides } from "../../desktop/src/main/services/usage/usagePriceOverrides";
 import { createBudgetCapService } from "../../desktop/src/main/services/usage/budgetCapService";
-import { createWeeklyQuotaReader } from "../../desktop/src/main/services/usage/usageAccountId";
 import { isProviderInstanceProvider } from "../../desktop/src/shared/types/providerInstances";
 import { getMachineProviderInstanceStore } from "./services/providerInstances/providerInstanceStore";
 import { installedSpendCapAccount } from "../../desktop/src/main/services/usage/spendCapAccount";
@@ -4567,24 +4566,6 @@ export async function createAdeRuntime(args: {
         testService,
         agentChatService: agentChatService ?? undefined,
         prService: headlessLinearServices.prService,
-        readWeeklyQuota: createWeeklyQuotaReader(() => usageTrackingServiceRef?.getUsageSnapshot(), {
-          resolveDefaultInstanceId: (provider) => {
-            if (!isProviderInstanceProvider(provider)) return null;
-            try {
-              return getMachineProviderInstanceStore().resolve(provider, undefined).instance.id;
-            } catch {
-              return null;
-            }
-          },
-          instanceExists: (provider, instanceId) => {
-            if (!isProviderInstanceProvider(provider)) return true;
-            try {
-              return !getMachineProviderInstanceStore().resolve(provider, instanceId).fellBack;
-            } catch {
-              return true;
-            }
-          },
-        }),
         readOwnActorLogins: () => githubServiceRef?.getCachedActorLogins() ?? [],
         onEvent: (event) => pushEvent("runtime", { ...event, source: "automations" }),
         onRunOnChanged: () => captureAutomationRunOnChangedAnalytics({ analytics: productAnalyticsService, surface: "api" }),
@@ -5464,6 +5445,7 @@ export async function createAdeRuntime(args: {
       ledger: getSharedTurnUsageLedger(resolveMachineAdeLayout().adeDir, logger).store,
     });
     spendCapServiceRef = budgetCapService;
+    automationService?.bindRuntime({ budgetCapService });
     // The rules' sync above moves the old cap once the account answered; it
     // may have answered before this service existed, so ask once more here.
     if (accountSettingsStore) {

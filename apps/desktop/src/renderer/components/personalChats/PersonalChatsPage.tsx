@@ -11,7 +11,6 @@ import {
   PencilSimple,
   PushPin,
   PushPinSlash,
-  SidebarSimple,
   SpinnerGap,
   Stop,
   TerminalWindow,
@@ -39,6 +38,7 @@ const PersonalTerminalPanel = React.lazy(() =>
   import("./PersonalTerminalPanel").then((m) => ({ default: m.PersonalTerminalPanel })),
 );
 import { ProjectlessSidebar, type RailTop } from "./ProjectlessSidebar";
+import { ProjectSidebarSlotProvider } from "../app/projectSidebar/ProjectSidebarSlot";
 import { CHAT_HEADER_BUTTON, sessionPreview, sessionTitle } from "./sessionHelpers";
 import { SuggestionChips } from "./SuggestionChips";
 import { resolvePersonalChatsCatalogTargetKey, usePersonalChatPaneScope } from "./usePersonalChatPaneScope";
@@ -61,7 +61,7 @@ import { useAppStore } from "../../state/appStore";
 import { readLastOpenChat, rememberLastOpenChat } from "../../state/lastOpenChat";
 import { openChatInBrowserTab, openUrlInBrowserTab } from "../browser/browserTab";
 import { useAgentBrowserPresenceSince } from "../terminals/agentBrowserPresence";
-import { ChatSceneBackdrop } from "./ChatSceneBackdrop";
+import { PersonalChatsShell } from "./PersonalChatsShell";
 import { machineScopedId, parseMachineScopedId } from "../../state/foreignMachineReads";
 import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
 import { ChatToolHoldStrip } from "../terminals/ToolHoldBar";
@@ -901,61 +901,56 @@ export function PersonalChatsPage({
   }, [handleRowClick, onChatOpened]);
   const cancelRename = useCallback(() => setRenamingId(null), []);
 
-  return (
-    <div className="ade-chat-scene relative flex h-full min-h-0 text-fg" data-testid="personal-chats-page" data-target={paneTargetKey}>
-      <ChatSceneBackdrop />
-      <ProjectlessSidebar
-        standalone={standalone}
-        unreadMachines={unreadMachines}
-        onRetryMachines={() => { for (const machine of unreadMachines) void refreshMachine(machine.id); }}
-        rows={railRows}
-        pinnedIds={pinOrder}
-        loading={loading}
-        query={query}
-        onQueryChange={setQuery}
-        selectedId={content ? null : selectedId}
-        multiSelectedIds={multiSelectedIds}
-        onRowClick={onRailRowClick}
-        onRowContextMenu={openRowMenu}
-        menuOpenId={rowMenu?.anchorId ?? null}
-        renamingId={renamingId}
-        onRenameCommit={renameSession}
-        onRenameCancel={cancelRename}
-        showArchived={showArchived}
-        onToggleArchived={() => setShowArchived((current) => !current)}
-        selectionToolbar={selectionToolbar}
-        onListKeyDown={handleListKeyDown}
-        onNewChat={() => { clearSelection(); selectSession(null); onChatOpened?.(); }}
-        onNewBot={onNewBot}
-        railTop={railTop?.(query)}
-        onBack={() => navigate("/work")}
-        mobileListOpen={mobileListOpen}
-      />
-      {/* Portaled: the rail's frosted plane is a containing block for fixed
-          children, which would pin the menu to the rail instead of the pointer. */}
-      <ContextMenu
-        menu={rowMenu && rowMenuEntries.length ? rowMenu : null}
-        entries={rowMenuEntries}
-        onClose={() => setRowMenu(null)}
-        label={rowMenu && rowMenu.targetIds.length > 1 ? `${rowMenu.targetIds.length} selected chats` : "Chat actions"}
-        testId="personal-chats-row-menu"
-        portal
-      />
+  const closeMobileList = useCallback(() => setMobileListOpen(false), []);
 
-      {content ? (
-        <main className="ade-chat-scene-plane relative flex min-w-0 flex-1 flex-col" data-testid="bots-content">
-          <button
-            type="button"
-            className="ade-bots-content-list-btn hidden max-md:flex"
-            onClick={() => setMobileListOpen(true)}
-            aria-label={`Show ${BRAND.BOTS_TAB_LABEL.toLowerCase()} and chats`}
-            title={`Show ${BRAND.BOTS_TAB_LABEL.toLowerCase()} and chats`}
-          >
-            <SidebarSimple size={15} />
-          </button>
-          {content}
-        </main>
-      ) : (
+  return (
+    <ProjectSidebarSlotProvider onCloseDrawer={closeMobileList}>
+      <PersonalChatsShell
+        paneTargetKey={paneTargetKey}
+        mobileListOpen={mobileListOpen}
+        onOpenMobileList={() => setMobileListOpen(true)}
+        onCloseMobileList={closeMobileList}
+        sidebar={(
+          <ProjectlessSidebar
+            standalone={standalone}
+            unreadMachines={unreadMachines}
+            onRetryMachines={() => { for (const machine of unreadMachines) void refreshMachine(machine.id); }}
+            rows={railRows}
+            pinnedIds={pinOrder}
+            loading={loading}
+            query={query}
+            onQueryChange={setQuery}
+            selectedId={content ? null : selectedId}
+            multiSelectedIds={multiSelectedIds}
+            onRowClick={onRailRowClick}
+            onRowContextMenu={openRowMenu}
+            menuOpenId={rowMenu?.anchorId ?? null}
+            renamingId={renamingId}
+            onRenameCommit={renameSession}
+            onRenameCancel={cancelRename}
+            showArchived={showArchived}
+            onToggleArchived={() => setShowArchived((current) => !current)}
+            selectionToolbar={selectionToolbar}
+            onListKeyDown={handleListKeyDown}
+            onNewChat={() => { clearSelection(); selectSession(null); onChatOpened?.(); }}
+            onNewBot={onNewBot}
+            railTop={railTop?.(query)}
+            onBack={() => navigate("/work")}
+            mobileListOpen={mobileListOpen}
+          />
+        )}
+        contextMenu={(
+          <ContextMenu
+            menu={rowMenu && rowMenuEntries.length ? rowMenu : null}
+            entries={rowMenuEntries}
+            onClose={() => setRowMenu(null)}
+            label={rowMenu && rowMenu.targetIds.length > 1 ? `${rowMenu.targetIds.length} selected chats` : "Chat actions"}
+            testId="personal-chats-row-menu"
+            portal
+          />
+        )}
+        content={content}
+        fallbackMain={(
       <main className="ade-chat-scene-plane relative flex min-w-0 flex-1 flex-col">
         <div className="flex h-11 shrink-0 items-center gap-2 border-b border-fg/[0.055] px-3">
           <button type="button" className="hidden h-7 w-7 items-center justify-center rounded-md text-muted-fg/55 hover:bg-fg/[0.06] max-md:flex" onClick={() => setMobileListOpen(true)} aria-label="Show chats"><ArrowLeft size={15} /></button>
@@ -1092,7 +1087,8 @@ export function PersonalChatsPage({
           </AgentChatApiProvider>
         </div>
       </main>
-      )}
-    </div>
+        )}
+      />
+    </ProjectSidebarSlotProvider>
   );
 }

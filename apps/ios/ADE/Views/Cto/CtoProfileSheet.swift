@@ -86,12 +86,29 @@ struct CtoRowDivider: View {
 
 // MARK: - Routines
 
+/// What a routine row may do and how, from whoever owns the routines: the
+/// project CTO's store or a scout's page.
+struct CtoRoutineActions {
+  /// Just run by the person: shows as running for a moment.
+  var justRan = false
+  var busy = false
+  var canPause = false
+  var canRunNow = false
+  var canCancel = false
+  var setPaused: (Bool) -> Void = { _ in }
+  var runNow: () -> Void = {}
+  var cancel: () -> Void = {}
+}
+
 struct CtoRoutineRow: View {
   let item: AgentChatScheduledWorkItem
-  @ObservedObject var store: CtoStore
   var accent: Color
   /// Settings rows open in place to show the prompt, the check and the last run.
   var detailed = false
+  var actions: CtoRoutineActions
+  /// An open row also shows Run now and Cancel as buttons, not only in the
+  /// context menu.
+  var showsActionButtons = false
 
   @State private var confirmingCancel = false
   @State private var open = false
@@ -99,14 +116,14 @@ struct CtoRoutineRow: View {
 
   private var pending: Bool { ctoRoutineIsPending(item) }
   private var title: String { ctoRoutineTitle(item) }
-  private var canRunNow: Bool { item.source == nil && item.cancellable && store.canRunRoutines }
-  private var canCancel: Bool { item.cancellable && store.canCancelRoutines }
+  private var canRunNow: Bool { (item.source ?? "").isEmpty && item.cancellable && actions.canRunNow }
+  private var canCancel: Bool { item.cancellable && actions.canCancel }
   private var check: String? {
     let value = item.check?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     return value.isEmpty ? nil : value
   }
   // A one-shot that never reported done stays "fired"; only a cron's fired is a run in progress.
-  private var running: Bool { store.runningIds.contains(item.id) || (item.status == "fired" && item.kind == "cron") }
+  private var running: Bool { actions.justRan || (item.status == "fired" && item.kind == "cron") }
   private var failing: Bool { check != nil && item.checkFailing == true }
   private var off: Bool { !pending || ctoRoutineRowPaused(item) }
 
@@ -129,14 +146,14 @@ struct CtoRoutineRow: View {
         .buttonStyle(.plain)
         .allowsHitTesting(detailed)
         .accessibilityHint(detailed ? (open ? "Hides details" : "Shows details") : "")
-        if pending, store.canPauseRoutines {
+        if pending, actions.canPause {
           Toggle("", isOn: Binding(
             get: { !ctoRoutineRowPaused(item) },
-            set: { on in Task { await store.setPaused(item, paused: !on) } }
+            set: { on in actions.setPaused(!on) }
           ))
           .labelsHidden()
           .tint(accent)
-          .disabled(store.busyIds.contains(item.id))
+          .disabled(actions.busy)
           .accessibilityLabel(ctoRoutineRowPaused(item) ? "Turn on \(title)" : "Turn off \(title)")
         }
       }
@@ -156,14 +173,14 @@ struct CtoRoutineRow: View {
     .contentShape(Rectangle())
     .adeContextMenu {
       if pending, canRunNow {
-        Button { Task { await store.runNow(item) } } label: { Label("Run now", systemImage: "bolt") }
+        Button { actions.runNow() } label: { Label("Run now", systemImage: "bolt") }
       }
       if pending, canCancel {
         Button(role: .destructive) { confirmingCancel = true } label: { Label("Cancel routine", systemImage: "trash") }
       }
     }
     .confirmationDialog("Cancel “\(title)”?", isPresented: $confirmingCancel, titleVisibility: .visible) {
-      Button("Cancel routine", role: .destructive) { Task { await store.cancel(item) } }
+      Button("Cancel routine", role: .destructive) { actions.cancel() }
       Button("Keep it", role: .cancel) {}
     } message: {
       Text("It won't run again.")
@@ -261,6 +278,23 @@ struct CtoRoutineRow: View {
             .font(.caption)
             .foregroundStyle(ADEColor.textMuted)
         }
+        if showsActionButtons && pending && (canRunNow || canCancel) {
+          HStack(spacing: 10) {
+            if canRunNow {
+              Button { actions.runNow() } label: { Label("Run now", systemImage: "bolt.fill") }
+                .buttonStyle(ADEKitButtonStyle())
+                .frame(minHeight: 44)
+                .disabled(actions.busy)
+            }
+            if canCancel {
+              Button(role: .destructive) { confirmingCancel = true } label: {
+                Label("Cancel", systemImage: "trash").font(.footnote.weight(.medium))
+              }
+              .frame(minHeight: 44)
+              .disabled(actions.busy)
+            }
+          }
+        }
       }
     }
   }
@@ -271,6 +305,22 @@ struct CtoRoutineRow: View {
     case .danger: return ADEColor.danger
     case .plain: return ADEColor.textSecondary
     }
+  }
+}
+
+extension CtoRoutineRow {
+  /// A project CTO routine: the store runs every action.
+  init(item: AgentChatScheduledWorkItem, store: CtoStore, accent: Color, detailed: Bool = false) {
+    self.init(item: item, accent: accent, detailed: detailed, actions: CtoRoutineActions(
+      justRan: store.runningIds.contains(item.id),
+      busy: store.busyIds.contains(item.id),
+      canPause: store.canPauseRoutines,
+      canRunNow: store.canRunRoutines,
+      canCancel: store.canCancelRoutines,
+      setPaused: { paused in Task { await store.setPaused(item, paused: paused) } },
+      runNow: { Task { await store.runNow(item) } },
+      cancel: { Task { await store.cancel(item) } }
+    ))
   }
 }
 

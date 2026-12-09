@@ -5570,7 +5570,8 @@ export function createUsageTrackingService({
    * Without this, ten chats created in one minute all see the same idle
    * snapshot and all choose the same account.
    */
-  const pendingAssignments = new Map<string, Array<{ atMs: number; weight: number }>>();
+  let nextPendingAssignmentToken = 1;
+  const pendingAssignments = new Map<string, Array<{ token: number; atMs: number; weight: number }>>();
   let chatLoadCache: { atMs: number; byInstanceId: ReadonlyMap<string, ProviderAccountChatLoad> } | null = null;
 
   function providerTitle(provider: ProviderInstanceProvider): string {
@@ -5662,13 +5663,15 @@ export function createUsageTrackingService({
     return { weekly, fiveHour };
   }
 
-  /** Remember a chat this process just placed, so the next one sees it. */
-  function recordBalanceAssignment(instanceId: string, modelWeight: number): void {
+  /** Remember a chat this process just placed, so the next one sees it. Returns a rollback token. */
+  function recordBalanceAssignment(instanceId: string, modelWeight: number): number {
     const nowMs = Date.now();
+    const token = nextPendingAssignmentToken++;
     const assignments = (pendingAssignments.get(instanceId) ?? [])
       .filter((assignment) => nowMs - assignment.atMs <= PENDING_ASSIGNMENT_TTL_MS);
-    assignments.push({ atMs: nowMs, weight: Math.max(0, modelWeight) });
+    assignments.push({ token, atMs: nowMs, weight: Math.max(0, modelWeight) });
     pendingAssignments.set(instanceId, assignments);
+    return token;
   }
 
   function readChatLoad(): ReadonlyMap<string, ProviderAccountChatLoad> {
@@ -5833,39 +5836,6 @@ export function createUsageTrackingService({
     }
     if (result?.skip) logger.info("usage.account_balance_skipped", { provider, ...result });
     setBalancePickIssue(provider, null);
-  }
-
-  /** Records a smart-balance assignment once a preflight-peeked launch is accepted. */
-  function commitBalancedAssignment(
-    provider: ProviderInstanceProvider,
-    instanceId: string,
-    modelId?: string | null,
-    pickResult?: AccountBalanceResult | null,
-  ): void {
-    try {
-      if (!providerInstanceStore.getProviderSettings(provider).smartBalance) return;
-      const effectivePick = pickResult !== undefined
-        ? pickResult
-        : balancedPick(provider, quotaForPicking(lastSnapshot), firstTurnFiveHourBurnForModel(modelId));
-      if (!effectivePick) return;
-      if (effectivePick.skip === "one_account") {
-        setBalancePickIssue(provider, null);
-        publishBalanceIndicators();
-        return;
-      }
-      const instances = providerInstanceStore.list(provider);
-      if (instances.length <= 1) {
-        setBalancePickIssue(provider, null);
-        publishBalanceIndicators();
-        return;
-      }
-      if (!instances.some((entry) => entry.id === instanceId)) return;
-      recordBalanceAssignment(instanceId, accountBalanceModelWeight(modelId));
-      applyBalancedPickDiagnostics(provider, effectivePick);
-      publishBalanceIndicators();
-    } catch {
-      // ignore balance recording errors
-    }
   }
 
   /**
@@ -7382,7 +7352,7 @@ export function createUsageTrackingService({
   function resolveBalancedInstance(
     provider: ProviderInstanceProvider,
     modelId?: string | null,
-  ): AccountBalanceResult | null {
+  ): (AccountBalanceResult & { assignmentToken?: number }) | null {
     try {
       const result = balancedPick(provider, quotaForPicking(lastSnapshot), firstTurnFiveHourBurnForModel(modelId));
       if (!result) return null;
@@ -7396,10 +7366,10 @@ export function createUsageTrackingService({
       // sees that commitment before the poll does; without it, ten chats created
       // in one minute all read the same idle snapshot and choose one account.
       // Record before publishing so the preview it emits already includes it.
-      recordBalanceAssignment(result.instanceId, accountBalanceModelWeight(modelId));
+      const assignmentToken = recordBalanceAssignment(result.instanceId, accountBalanceModelWeight(modelId));
       applyBalancedPickDiagnostics(provider, result);
       publishBalanceIndicators();
-      return result;
+      return { ...result, assignmentToken };
     } catch (error) {
       const message = getErrorMessage(error);
       // The Error itself, so `logBridge` lifts it into the Sentry event and the
@@ -7416,6 +7386,30 @@ export function createUsageTrackingService({
       publishBalanceIndicators();
       return null;
     }
+  }
+
+  /** Undo the specific pending smart-balance assignment identified by `assignmentToken` when a launch fails. */
+  function releaseBalancedInstance(
+    provider: ProviderInstanceProvider,
+    instanceId: string,
+    assignmentToken: number,
+  ): void {
+    const trimmed = instanceId.trim();
+    if (!trimmed || !Number.isFinite(assignmentToken)) return;
+    const nowMs = Date.now();
+    const assignments = (pendingAssignments.get(trimmed) ?? [])
+      .filter((assignment) => nowMs - assignment.atMs <= PENDING_ASSIGNMENT_TTL_MS);
+    const removeIdx = assignments.findIndex((assignment) => assignment.token === assignmentToken);
+    if (removeIdx < 0) {
+      if (assignments.length > 0) pendingAssignments.set(trimmed, assignments);
+      else pendingAssignments.delete(trimmed);
+      return;
+    }
+    assignments.splice(removeIdx, 1);
+    if (assignments.length > 0) pendingAssignments.set(trimmed, assignments);
+    else pendingAssignments.delete(trimmed);
+    publishBalanceIndicators();
+    logger.debug("usage.account_balance_released", { provider, instanceId: trimmed });
   }
 
   function refreshStatsInBackground(
@@ -7545,8 +7539,8 @@ export function createUsageTrackingService({
       refreshModelRegistry,
       getUsageRollup,
       resolveBalancedInstance,
+      releaseBalancedInstance,
       peekBalancedInstance,
-      commitBalancedAssignment,
       getAccountBalanceLoad,
       getAutoStartState: autoStartScheduler.getAutoStartState,
       setAccountRollupFetcher,
@@ -7591,8 +7585,8 @@ export function createUsageTrackingService({
     refreshModelRegistry,
     getUsageRollup,
     resolveBalancedInstance,
+    releaseBalancedInstance,
     peekBalancedInstance,
-    commitBalancedAssignment,
     getAccountBalanceLoad,
     getAutoStartState: autoStartScheduler.getAutoStartState,
     setAccountRollupFetcher,
