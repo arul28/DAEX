@@ -23,7 +23,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { trackOfTag } from "../beta/beta-lib.mjs";
+import { isDirectExecution, trackOfTag } from "../beta/beta-lib.mjs";
 
 const RELEASE_TAG = /^v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/;
 
@@ -48,7 +48,10 @@ export const LAYER_INPUT_PATHS = {
     "apps/desktop/postcss.config.cjs",
     "apps/desktop/tailwind.config.cjs",
     "apps/desktop/tsconfig.json",
+    "apps/desktop/package.json",
+    "apps/desktop/package-lock.json",
     "packages/chat-ui/src",
+    "packages/chat-ui/package.json",
   ],
   brainJs: [
     "apps/ade-cli/src",
@@ -214,7 +217,7 @@ export function buildReleaseManifest({ root, tag, commit, publishedAt = new Date
   };
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isDirectExecution(import.meta.url)) {
   const options = parseArgs(process.argv.slice(2));
   if (!options.out) throw new Error("--out is required.");
   const root = path.resolve(options.root ?? path.join(path.dirname(fileURLToPath(import.meta.url)), "..", ".."));

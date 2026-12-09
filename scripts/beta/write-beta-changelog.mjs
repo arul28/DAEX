@@ -24,7 +24,14 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { BETA_TAG, betaRollupNotes, isBetaTag, latestStableTag } from "./beta-lib.mjs";
+import {
+  BETA_TAG,
+  betaRollupNotes,
+  isBetaTag,
+  isDirectExecution,
+  latestStableTag,
+  readFirstParentCommits,
+} from "./beta-lib.mjs";
 
 const PR_BULLET = /^- .*\(#\d+\)$/;
 const BETA_SECTION_HEADING = /^##\s+(v\d+\.\d+\.\d+-beta\.\d+)\s*$/;
@@ -91,19 +98,6 @@ function runGit(cwd, args) {
   return execFileSync("git", args, { cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }).trim();
 }
 
-function readFirstParentCommits(cwd, fromCommit, toCommit) {
-  const range = fromCommit ? `${fromCommit}..${toCommit}` : toCommit;
-  const out = runGit(cwd, ["log", "--first-parent", "--format=%s%x1f%b%x1e", "-n", "500", range]);
-  return out
-    .split("\x1e")
-    .map((record) => record.replace(/^\s+/, ""))
-    .filter(Boolean)
-    .map((record) => {
-      const [subject, body = ""] = record.split("\x1f");
-      return { subject, body };
-    });
-}
-
 function isAncestor(cwd, maybeAncestor, descendant) {
   try {
     execFileSync("git", ["merge-base", "--is-ancestor", maybeAncestor, descendant], {
@@ -152,13 +146,13 @@ export function computeGitBetaRollupNotes({ tag, sha, cwd }) {
   }
   priorBetas.sort((a, b) => a.num - b.num);
 
-  // Deduplicate adjacent identical commits while keeping chronological steps.
+  // Deduplicate adjacent identical or out-of-order commits while keeping chronological steps.
   const steps = [...priorBetas.map(({ tag: t, commit }) => ({ tag: t, commit })), { tag, commit: sha }];
   const slices = [];
   let prevCommit = effectiveStable?.commit ?? null;
   for (const step of steps) {
-    if (prevCommit && step.commit === prevCommit) continue;
-    const commits = readFirstParentCommits(cwd, prevCommit, step.commit);
+    if (prevCommit && (step.commit === prevCommit || !isAncestor(cwd, prevCommit, step.commit))) continue;
+    const commits = readFirstParentCommits((args) => runGit(cwd, args), prevCommit, step.commit);
     slices.push({ tag: step.tag, commits });
     prevCommit = step.commit;
   }
@@ -172,11 +166,10 @@ export function computeGitBetaRollupNotes({ tag, sha, cwd }) {
 }
 
 function parseCliArgs(argv) {
-  const options = { writeGithubOutput: false, printRollup: false, tag: "", sha: "" };
+  const options = { writeGithubOutput: false, tag: "", sha: "" };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === "--write-github-output") options.writeGithubOutput = true;
-    else if (arg === "--print-rollup") options.printRollup = true;
     else if (arg === "--tag") options.tag = argv[++index] ?? "";
     else if (arg === "--sha") options.sha = argv[++index] ?? "";
     else throw new Error(`Unknown argument ${arg}`);
@@ -184,21 +177,18 @@ function parseCliArgs(argv) {
   return options;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isDirectExecution(import.meta.url)) {
   const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
   const options = parseCliArgs(process.argv.slice(2));
 
-  if (options.writeGithubOutput || options.printRollup) {
+  if (options.writeGithubOutput) {
     const rollup = computeGitBetaRollupNotes({ tag: options.tag, sha: options.sha, cwd: repoRoot });
-    if (options.writeGithubOutput && process.env.GITHUB_OUTPUT) {
+    if (process.env.GITHUB_OUTPUT) {
       const delimiter = `BETA_CHANGELOG_NOTES_${randomUUID()}`;
       fs.appendFileSync(
         process.env.GITHUB_OUTPUT,
         `changelog_notes<<${delimiter}\n${rollup}\n${delimiter}\n`,
       );
-    }
-    if (options.printRollup) {
-      process.stdout.write(rollup);
     }
     process.exit(0);
   }

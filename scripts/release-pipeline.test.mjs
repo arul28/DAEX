@@ -4,6 +4,7 @@
 // boundary; everything else runs for real.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -14,10 +15,12 @@ import { isAppleNetworkError, retryTransient } from "../apps/desktop/scripts/rel
 import { BETA_KEEP, BETA_MIN_AGE_MS, betaRollupNotes, prunePlan, releaseNotes } from "./beta/beta-lib.mjs";
 import { resolvePinnedTags } from "./beta/prune.mjs";
 import { buildBetaChangelogMdx, computeGitBetaRollupNotes } from "./beta/write-beta-changelog.mjs";
-import { evaluateBetaGate, parseNextCursor } from "./release-tools/beta-gate.mjs";
+import { BetaGateUnavailableError, evaluateBetaGate, parseNextCursor } from "./release-tools/beta-gate.mjs";
 import {
   evaluateIosMinimum,
+  fetchHighestValidIosBuildFromAsc,
   highestIosBuildFromGitTags,
+  highestLiveAppStoreIosBuildFromPages,
   highestValidIosBuildFromAscPages,
   parseMobileMinimum,
 } from "./release-tools/check-ios-minimum.mjs";
@@ -294,6 +297,7 @@ test("beta-gate filters stats_v2 quota checks to desktop/brain projects, paginat
   // pagination spans 2 pages for beta error logs and stable baseline logs, and an issue carried
   // over from beta.2 (not present in stable) causes FAIL.
   const capturedStatsUrls = [];
+  const capturedLogUrls = [];
   const fetchScenario1 = async (urlObj) => {
     const url = new URL(urlObj.toString());
     if (url.pathname.endsWith("/projects/")) {
@@ -332,6 +336,7 @@ test("beta-gate filters stats_v2 quota checks to desktop/brain projects, paginat
       return jsonResponse([]);
     }
     if (url.pathname.endsWith("/events/")) {
+      capturedLogUrls.push(url);
       const q = url.searchParams.get("query") ?? "";
       const cursor = url.searchParams.get("cursor");
       if (q === "release:ade@1.2.142-beta.4") {
@@ -368,11 +373,28 @@ test("beta-gate filters stats_v2 quota checks to desktop/brain projects, paginat
 
   assert.equal(capturedStatsUrls.length, 1);
   assert.deepEqual(capturedStatsUrls[0].searchParams.getAll("project"), ["101", "102"]);
+  assert.ok(capturedLogUrls.length > 0);
+  for (const logUrl of capturedLogUrls) {
+    assert.deepEqual(logUrl.searchParams.getAll("project"), ["101", "102"]);
+  }
   assert.equal(outcome.result, "fail");
   assert.ok(!outcome.failures.some((f) => f.includes("dropped")), "ade-web quota drops must not fail desktop beta gate");
   assert.ok(outcome.failures.some((f) => f.includes("ADE-2") && f.includes("ade@1.2.142-beta.2")), "carried-over beta.2 regression must fail");
   assert.ok(!outcome.failures.some((f) => f.includes("ADE-1")), "known stable issue must not fail");
   assert.ok(outcome.failures.some((f) => f.includes("page2.new.err ×4")), "paginated page-2 error must be caught");
+
+  // Truncated issue/log query (hitting maxPages) must throw BetaGateUnavailableError, never pass.
+  await assert.rejects(
+    () => evaluateBetaGate({
+      tag: "v1.2.142-beta.4",
+      token: "test-token",
+      since: "2026-12-09T10:00:00.000Z",
+      stable: "1.2.141",
+      maxPages: 1,
+      fetchImpl: fetchScenario1,
+    }),
+    BetaGateUnavailableError,
+  );
 });
 
 test("prunePlan keeps max(25 betas, 7 days) plus ring-pinned tags, and resolvePinnedTags fails closed", async () => {
@@ -406,7 +428,7 @@ test("prunePlan keeps max(25 betas, 7 days) plus ring-pinned tags, and resolvePi
   // Betas 3..30 are all < 7 days old (more than 25), beta 2 is ring-pinned -> ONLY beta.1 is pruned!
   assert.deepEqual(plan.map((item) => item.tag), ["v1.2.142-beta.1"]);
 
-  // Fail-closed: unreachable remote ring-pins endpoint must return ok: false.
+  // Fail-closed: unreachable remote ring-pins endpoint OR malformed pin items must return ok: false.
   const unreachable = await resolvePinnedTags({
     ringPinsUrl: "https://account-directory.example/pins",
     fetchImpl: async () => {
@@ -415,6 +437,21 @@ test("prunePlan keeps max(25 betas, 7 days) plus ring-pinned tags, and resolvePi
   });
   assert.equal(unreachable.ok, false);
   assert.match(unreachable.reason, /skipping prune/);
+
+  const malformed = await resolvePinnedTags({
+    ringPinsUrl: "https://account-directory.example/pins",
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ pins: [{}] }),
+    }),
+  });
+  assert.equal(malformed.ok, false);
+
+  const invalidTag = await resolvePinnedTags({
+    envText: "not-a-valid-tag",
+  });
+  assert.equal(invalidTag.ok, false);
 
   // Healthy remote ring-pins endpoint merges with env pins.
   const healthy = await resolvePinnedTags({
@@ -470,7 +507,7 @@ test("write-beta-changelog rolls up intermediate betas since stable into per-bet
   }
 });
 
-test("check-ios-minimum rejects raising minimum above highest valid unexpired normal App Store build", () => {
+test("check-ios-minimum rejects raising minimum above highest valid unexpired normal App Store build", async () => {
   const minimum = parseMobileMinimum(
     'export const MIN_SUPPORTED_MOBILE_APP_VERSION = "1.1.13";\nexport const MIN_SUPPORTED_MOBILE_APP_BUILD = 10172;\n',
   );
@@ -507,6 +544,43 @@ test("check-ios-minimum rejects raising minimum above highest valid unexpired no
     highestIosBuildFromGitTags(["ios-v1.1.12-build10163", "ios-beta-v1.1.99-build99999"]),
     { version: "1.1.12", build: 10163 },
   );
+
+  // Live READY_FOR_SALE App Store builds still count even after TestFlight's 90-day expiry.
+  assert.deepEqual(
+    highestLiveAppStoreIosBuildFromPages([
+      {
+        data: [
+          {
+            attributes: { versionString: "1.1.13", appStoreState: "READY_FOR_SALE", platform: "IOS" },
+            relationships: { build: { data: { id: "b-10171" } } },
+          },
+        ],
+        included: [
+          { type: "builds", id: "b-10171", attributes: { version: "10171", processingState: "VALID" } },
+        ],
+      },
+    ]),
+    { version: "1.1.13", build: 10171 },
+  );
+
+  // Non-retryable 401 fails immediately on attempt 1 without retrying.
+  const { privateKey } = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  let attempts = 0;
+  await assert.rejects(
+    () => fetchHighestValidIosBuildFromAsc({
+      keyId: "KEY123",
+      issuerId: "ISS123",
+      privateKeyPem: privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
+      retries: 3,
+      retryDelayMs: 0,
+      fetchImpl: async () => {
+        attempts += 1;
+        return { ok: false, status: 401, json: async () => ({}) };
+      },
+    }),
+    /HTTP 401/,
+  );
+  assert.equal(attempts, 1);
 });
 
 test("release-manifest emits deterministic layer-input hashes from git trees unaffected by tests or unrelated layers", () => {

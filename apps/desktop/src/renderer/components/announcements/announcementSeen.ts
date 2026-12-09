@@ -244,11 +244,16 @@ export function evaluateAfterUpdateAnnouncement({
   now?: number;
 }): AfterUpdateAnnouncementDecision {
   if (fromVersion && compareUpdateVersions(version, fromVersion) <= 0) {
+    // Only rewind lastAnnouncedVersion downward if it sits above the rollback
+    // target; never move it forward over earlier unannounced (rate-limited) versions.
+    const shouldRewind = Boolean(
+      lastAnnouncedVersion && compareUpdateVersions(lastAnnouncedVersion, version) > 0,
+    );
     return {
       show: false,
       reason: "rollback_or_same",
       effectiveFromVersion: null,
-      rewindLastAnnouncedTo: version,
+      ...(shouldRewind ? { rewindLastAnnouncedTo: version } : {}),
     };
   }
 

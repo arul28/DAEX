@@ -77,55 +77,47 @@ export function releaseNotesDigest(
   if (entries.length === 0) return null;
 
   const sections = new Map<string, ReleaseNotesDigestSection>();
+  const appendSection = (title: string, items: readonly string[]) => {
+    const key = title.toLowerCase();
+    const merged = sections.get(key) ?? { title, items: [] };
+    // A release can carry an earlier one's notes again: list each bullet once.
+    for (const item of items) {
+      if (!merged.items.includes(item)) merged.items.push(item);
+    }
+    sections.set(key, merged);
+  };
+
   let summary = "";
   let versionCount = 0;
 
   for (const entry of entries) {
     const doc = parseReleaseNotesMdx(entry.markdown, { keepInline: true });
     if (!doc) continue;
-    if (!summary) summary = doc.summary;
-    const betaSliceSections = doc.sections.filter((section) => BETA_SECTION_VERSION.test(section.title.trim()));
-    if (betaSliceSections.length > 0) {
-      let matchedSlices = 0;
-      for (const section of doc.sections) {
-        const betaMatch = BETA_SECTION_VERSION.exec(section.title.trim());
-        if (betaMatch) {
-          const sliceVersion = betaMatch[1]!;
-          if (compareUpdateVersions(sliceVersion, version) > 0) continue;
-          if (fromVersion && compareUpdateVersions(sliceVersion, fromVersion) <= 0) continue;
-          matchedSlices += 1;
-          const key = "changes";
-          const merged = sections.get(key) ?? { title: "Changes", items: [] };
-          for (const item of section.items) {
-            if (!merged.items.includes(item)) merged.items.push(item);
-          }
-          sections.set(key, merged);
-        } else {
-          const title = canonicalTitle(section.title);
-          const key = title.toLowerCase();
-          const merged = sections.get(key) ?? { title, items: [] };
-          for (const item of section.items) {
-            if (!merged.items.includes(item)) merged.items.push(item);
-          }
-          sections.set(key, merged);
-        }
+
+    let hasBetaSlices = false;
+    let matchedBetaSlices = 0;
+    let addedRegularSection = false;
+
+    for (const section of doc.sections) {
+      const sliceVersion = BETA_SECTION_VERSION.exec(section.title.trim())?.[1];
+      if (sliceVersion) {
+        hasBetaSlices = true;
+        if (compareUpdateVersions(sliceVersion, version) > 0) continue;
+        if (fromVersion && compareUpdateVersions(sliceVersion, fromVersion) <= 0) continue;
+        matchedBetaSlices += 1;
+        appendSection("Changes", section.items);
+      } else {
+        addedRegularSection = true;
+        appendSection(canonicalTitle(section.title), section.items);
       }
-      versionCount += Math.max(matchedSlices, 1);
-      continue;
     }
 
-    versionCount += 1;
-    for (const section of doc.sections) {
-      const title = canonicalTitle(section.title);
-      const key = title.toLowerCase();
-      const merged = sections.get(key) ?? { title, items: [] };
-      // A release can carry an earlier one's notes again (v1.2.125 repeats
-      // v1.2.124's, which most computers never got to see): list each once.
-      for (const item of section.items) {
-        if (!merged.items.includes(item)) merged.items.push(item);
-      }
-      sections.set(key, merged);
-    }
+    // If a rolled-up beta entry has slices and every slice is <= fromVersion
+    // (e.g. a 0-PR rebuild), do not emit an empty digest with a stale summary.
+    if (hasBetaSlices && matchedBetaSlices === 0 && !addedRegularSection) continue;
+
+    if (!summary) summary = doc.summary;
+    versionCount += hasBetaSlices ? Math.max(matchedBetaSlices, 1) : 1;
   }
 
   const ordered = [...sections.values()]

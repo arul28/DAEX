@@ -155,20 +155,49 @@ jobs:
           # Serialize `beta-forced` against any active non-preview `beta` run so
           # a manual forced dispatch is never cancelled by scheduled ticks AND
           # never collides with an active build on the same vX.Y.Z-beta.N tag.
+          # Only checks desktop publisher jobs (resolve/build/publish/feed), so a
+          # trailing 150-min `ios` or `cloud-template` job never stalls a forced
+          # beta, and treats API errors fail-closed (retry on force, skip on normal).
           if [ -z "$PREVIEW_REF" ]; then
             other_active() {
-              gh api "repos/$GH_REPO/actions/workflows/beta.yml/runs?status=in_progress&per_page=20" \
-                --jq "[.workflow_runs[] | select((.id | tostring) != \"$CURRENT_RUN_ID\" and ((.display_title // \"\") | startswith(\"Beta preview\") | not))][0].id // empty" \
-                2>/dev/null || true
+              local run_ids run_id active_jobs
+              if ! run_ids="$(gh api "repos/$GH_REPO/actions/workflows/beta.yml/runs?per_page=20" \
+                --jq ".workflow_runs[] | select(.status != \"completed\" and (.id | tostring) != \"$CURRENT_RUN_ID\" and ((.display_title // \"\") | startswith(\"Beta preview\") | not)) | .id")"; then
+                return 2
+              fi
+              for run_id in $run_ids; do
+                if ! active_jobs="$(gh api "repos/$GH_REPO/actions/runs/$run_id/jobs?per_page=100" \
+                  --jq 'if (.jobs | length) == 0 then 1 else [.jobs[] | select(.status != "completed" and (.name == "resolve" or .name == "publish" or .name == "feed" or (.name | startswith("build /"))))] | length end')"; then
+                  return 2
+                fi
+                if [ "${active_jobs:-0}" -gt 0 ]; then
+                  echo "$run_id"
+                  return 0
+                fi
+              done
+              return 0
             }
             if [ -n "$FORCE" ]; then
               waited=0
-              while active_id="$(other_active)" && [ -n "$active_id" ]; do
-                if [ "$waited" -ge 2700 ]; then
-                  echo "::error::Timed out waiting for active Beta run $active_id to finish before forced dispatch."
+              while true; do
+                rc=0
+                active_id="$(other_active)" || rc=$?
+                if [ "$rc" -eq 0 ] && [ -z "$active_id" ]; then
+                  break
+                fi
+                if [ "$waited" -ge 5400 ]; then
+                  if [ "$rc" -ne 0 ]; then
+                    echo "::error::Could not verify active Beta runs via GitHub API before forced dispatch."
+                  else
+                    echo "::error::Timed out waiting for active Beta run $active_id to finish before forced dispatch."
+                  fi
                   exit 1
                 fi
-                echo "Waiting for active Beta run $active_id to finish before resolving forced beta..."
+                if [ "$rc" -ne 0 ]; then
+                  echo "GitHub API lookup for active Beta runs failed; retrying in 30s..."
+                else
+                  echo "Waiting for active Beta run $active_id to finish desktop publish/feed before resolving forced beta..."
+                fi
                 sleep 30
                 waited=$((waited + 30))
               done
@@ -176,17 +205,20 @@ jobs:
                 git fetch --tags --force origin
               fi
             else
-              active_id="$(other_active)"
-              if [ -n "$active_id" ]; then
+              rc=0
+              active_id="$(other_active)" || rc=$?
+              if [ "$rc" -ne 0 ] || [ -n "$active_id" ]; then
+                skip_reason="another Beta run ($active_id) is already in progress"
+                [ "$rc" -ne 0 ] && skip_reason="could not verify whether another Beta run is in progress (GitHub API error)"
                 echo "skip=true" >> "$GITHUB_OUTPUT"
-                echo "reason=another Beta run ($active_id) is already in progress" >> "$GITHUB_OUTPUT"
+                echo "reason=$skip_reason" >> "$GITHUB_OUTPUT"
                 echo "tag=" >> "$GITHUB_OUTPUT"
                 echo "sha=" >> "$GITHUB_OUTPUT"
                 echo "preview=false" >> "$GITHUB_OUTPUT"
                 echo "notes=" >> "$GITHUB_OUTPUT"
                 echo "### Beta: skipped" >> "$GITHUB_STEP_SUMMARY"
                 echo "" >> "$GITHUB_STEP_SUMMARY"
-                echo "Another Beta run ($active_id) is already in progress." >> "$GITHUB_STEP_SUMMARY"
+                echo "$skip_reason" >> "$GITHUB_STEP_SUMMARY"
                 exit 0
               fi
             fi
@@ -447,7 +479,7 @@ jobs:
         run: node scripts/beta/prune.mjs --current "$TAG_NAME"
 
   report:
-    if: ${{ always() }}
+    if: ${{ always() && needs.resolve.result != 'skipped' }}
     needs:
       - resolve
       - build

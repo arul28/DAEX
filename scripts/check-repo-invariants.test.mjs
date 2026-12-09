@@ -167,6 +167,21 @@ describe("check-repo-invariants", () => {
     assert.match(flagged[0], /DROP COLUMN/);
     assert.match(flagged[1], /NOT NULL/);
 
+    // Multiline SQL destructive DDL must also be caught when DB_COMPAT_LEVEL is unchanged.
+    const multilineDiff = [
+      "+  db.run(`",
+      "+    ALTER TABLE lanes",
+      "+      DROP COLUMN old_col",
+      "+  `);",
+    ].join("\n");
+    const multilineFlagged = checkDestructiveKvDbMigrationsDiff({
+      kvDbDiff: multilineDiff,
+      releaseCompatBefore: compat1,
+      releaseCompatAfter: compat1,
+    });
+    assert.equal(multilineFlagged.length, 1);
+    assert.match(multilineFlagged[0], /DROP COLUMN/);
+
     // Raising DB_COMPAT_LEVEL in the same diff satisfies the check.
     assert.deepEqual(
       checkDestructiveKvDbMigrationsDiff({ kvDbDiff: destructiveDiff, releaseCompatBefore: compat1, releaseCompatAfter: compat2 }),

@@ -10,6 +10,10 @@
 // the same base and still read as Beta (updateTrack.ts looks only at the first
 // prerelease identifier).
 
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
 export const STABLE_TAG = /^v(\d+)\.(\d+)\.(\d+)$/;
 export const BETA_TAG = /^v(\d+)\.(\d+)\.(\d+)-beta\.(\d+)$/;
 export const PREVIEW_TAG = /^v(\d+)\.(\d+)\.(\d+)-beta\.0\.preview\.(\d+)$/;
@@ -228,6 +232,17 @@ function mergedPullRequest({ subject, body }) {
   return squash ? { number: squash[1], title: line, line } : null;
 }
 
+function collectPullRequestLines(commits, seen = new Set()) {
+  const lines = [];
+  for (const commit of commits ?? []) {
+    const pr = mergedPullRequest(commit);
+    if (!pr || /^docs\(release\)/i.test(pr.title) || seen.has(pr.number)) continue;
+    seen.add(pr.number);
+    lines.push(`- ${pr.line}`);
+  }
+  return lines;
+}
+
 /**
  * Release notes: one "- <PR title> (#N)" line per merged PR, from squash
  * subjects and merge commits (see mergedPullRequest). `commits` are
@@ -238,14 +253,7 @@ export function releaseNotes({ commits, previousTag, sha, preview }) {
   if (preview) {
     return `Preview build of ${preview} (${sha}) for one-time tests. It is never offered as an update.\n`;
   }
-  const lines = [];
-  const seen = new Set();
-  for (const commit of commits) {
-    const pr = mergedPullRequest(commit);
-    if (!pr || /^docs\(release\)/i.test(pr.title) || seen.has(pr.number)) continue;
-    seen.add(pr.number);
-    lines.push(`- ${pr.line}`);
-  }
+  const lines = collectPullRequestLines(commits);
   const header = `Beta build of main at ${sha}.`;
   const since = previousTag ? `Changes since ${previousTag}:` : "Changes:";
   const body = lines.length > 0 ? lines.join("\n") : "- No pull requests merged in this range.";
@@ -264,13 +272,7 @@ export function betaRollupNotes({ tag, sha, stableTag = null, slices = [] }) {
   const seen = new Set();
   const sections = [];
   for (const slice of slices) {
-    const lines = [];
-    for (const commit of slice.commits ?? []) {
-      const pr = mergedPullRequest(commit);
-      if (!pr || /^docs\(release\)/i.test(pr.title) || seen.has(pr.number)) continue;
-      seen.add(pr.number);
-      lines.push(`- ${pr.line}`);
-    }
+    const lines = collectPullRequestLines(slice.commits, seen);
     if (lines.length > 0) {
       sections.push(`## ${slice.tag}\n\n${lines.join("\n")}`);
     }
@@ -409,4 +411,38 @@ export function readReleases(runGh, repo) {
     "api", `repos/${repo}/releases?per_page=100`, "--paginate",
     "--jq", ".[] | {tag: .tag_name, draft, prerelease, publishedAt: .published_at, createdAt: .created_at}",
   ]).split("\n").filter(Boolean).map((line) => JSON.parse(line));
+}
+
+/** First-parent `{ subject, body }` commits between `fromCommit` and `toCommit`. */
+export function readFirstParentCommits(runGit, fromCommit, toCommit) {
+  const range = fromCommit ? `${fromCommit}..${toCommit}` : toCommit;
+  return runGit(["log", "--first-parent", "--format=%s%x1f%b%x1e", "-n", "500", range])
+    .split("\x1e")
+    .map((record) => record.replace(/^\s+/, ""))
+    .filter(Boolean)
+    .map((record) => {
+      const [subject, body = ""] = record.split("\x1f");
+      return { subject, body };
+    });
+}
+
+function canonicalScriptPath(filePath) {
+  const resolved = path.resolve(filePath);
+  let canonical = resolved;
+  try {
+    canonical = fs.realpathSync.native(resolved);
+  } catch {
+    // Fall back to resolved path when target is synthetic or missing.
+  }
+  return process.platform === "win32" ? canonical.toLowerCase() : canonical;
+}
+
+/**
+ * Windows- and symlink-safe direct-execution check (`argv[1] === import.meta.url`).
+ * Normalizes symlinks/junctions and folds case on Windows so drive-letter casing
+ * differences never cause a CLI script to silently no-op.
+ */
+export function isDirectExecution(importMetaUrl) {
+  if (!process.argv[1]) return false;
+  return canonicalScriptPath(process.argv[1]) === canonicalScriptPath(fileURLToPath(importMetaUrl));
 }

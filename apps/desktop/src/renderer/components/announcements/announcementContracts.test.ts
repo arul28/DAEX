@@ -95,6 +95,21 @@ describe("What's New contracts", () => {
       rewindLastAnnouncedTo: "1.2.143-beta.3",
     });
 
+    // Rollback when lastAnnouncedVersion is already older than the rollback target
+    // must NOT move lastAnnouncedVersion forward over unannounced skipped betas.
+    const rollbackPreservesOlder = evaluateAfterUpdateAnnouncement({
+      version: "1.2.143-beta.2",
+      fromVersion: "1.2.143-beta.3",
+      lastAnnouncedVersion: "1.2.143-beta.1",
+      lastAfterUpdateAt: t0,
+      now: t0 + BETA_AFTER_UPDATE_GAP_MS * 2,
+    });
+    expect(rollbackPreservesOlder).toEqual({
+      show: false,
+      reason: "rollback_or_same",
+      effectiveFromVersion: null,
+    });
+
     // If a prior rollback left a stale higher lastAnnouncedVersion, a forward update still shows.
     const forwardAfterStaleHigher = evaluateAfterUpdateAnnouncement({
       version: "1.2.143-beta.3",
@@ -185,5 +200,21 @@ DAEX 1.2.143-beta.4 is a Beta build. It has the pull requests merged since v1.2.
       "fix: two (#102)",
       "feat: one (#101)",
     ]);
+
+    // A 0-PR rebuild whose rolled-up slices are all <= fromVersion returns null (no empty digest).
+    const emptyRebuildMdx = `---
+title: "v1.2.143-beta.4"
+description: "Beta build notes for DAEX v1.2.143-beta.4"
+---
+
+DAEX 1.2.143-beta.4 is a Beta build. It has the pull requests merged since v1.2.142.
+
+## v1.2.143-beta.3
+
+- feat: three (#103)
+`;
+    expect(
+      releaseNotesDigest("1.2.143-beta.4", "1.2.143-beta.3", [{ version: "1.2.143-beta.4", markdown: emptyRebuildMdx }]),
+    ).toBeNull();
   });
 });

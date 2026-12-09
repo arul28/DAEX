@@ -22,25 +22,24 @@
 //   "releases": [{ "tag", "draft", "prerelease", "publishedAt", "createdAt" }] }
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { isBetaTag, isPreviewTag, normalizePinnedTags, prunePlan, readReleases, readTagCommits } from "./beta-lib.mjs";
+import { isBetaTag, isDirectExecution, isPreviewTag, normalizePinnedTags, prunePlan, readReleases, readTagCommits } from "./beta-lib.mjs";
 
 const PIN_FETCH_TIMEOUT_MS = 15_000;
+const PIN_OBJECT_KEYS = ["tag", "targetTag", "targetVersion", "target_version", "version"];
+const VALID_PIN_TAG = /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 
 function run(args) {
   return execFileSync("gh", args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }).trim();
 }
 
 function parseArgs(argv) {
-  const options = { dryRun: false, current: "", fixture: "", pinnedTags: "", pinnedTagsFile: "" };
+  const options = { dryRun: false, current: "", fixture: "", pinnedTags: "" };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === "--dry-run") options.dryRun = true;
     else if (arg === "--current") options.current = argv[++index] ?? "";
     else if (arg === "--fixture") options.fixture = argv[++index] ?? "";
     else if (arg === "--pinned-tags") options.pinnedTags = argv[++index] ?? "";
-    else if (arg === "--pinned-tags-file") options.pinnedTagsFile = argv[++index] ?? "";
     else throw new Error(`Unknown argument ${arg}`);
   }
   return options;
@@ -50,11 +49,21 @@ function extractTagsFromValue(value) {
   if (Array.isArray(value)) {
     const out = [];
     for (const item of value) {
-      if (typeof item === "string") out.push(item);
-      else if (item && typeof item === "object") {
-        const candidate = item.tag ?? item.targetTag ?? item.targetVersion ?? item.target_version ?? item.version;
-        if (typeof candidate === "string") out.push(candidate);
+      if (typeof item === "string") {
+        const trimmed = item.trim();
+        if (!VALID_PIN_TAG.test(trimmed)) return null;
+        out.push(trimmed);
+        continue;
       }
+      if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+      const matchedKey = PIN_OBJECT_KEYS.find((key) => Object.prototype.hasOwnProperty.call(item, key));
+      if (!matchedKey) return null;
+      const candidate = item[matchedKey];
+      if (candidate === null || candidate === undefined) continue;
+      if (typeof candidate !== "string") return null;
+      const trimmed = candidate.trim();
+      if (!VALID_PIN_TAG.test(trimmed)) return null;
+      out.push(trimmed);
     }
     return out;
   }
@@ -68,7 +77,7 @@ function extractTagsFromValue(value) {
 
 /**
  * Parses pinned tags from JSON (array or `{ pinnedTags / tags / pins }`) or a
- * comma/whitespace-separated list. Throws on invalid JSON starting with `[` or `{`.
+ * comma/whitespace-separated list. Throws on invalid JSON or malformed tag strings.
  */
 export function parsePinnedTagsText(raw) {
   const text = String(raw ?? "").trim();
@@ -76,10 +85,14 @@ export function parsePinnedTagsText(raw) {
   if (text.startsWith("[") || text.startsWith("{")) {
     const parsed = JSON.parse(text);
     const tags = extractTagsFromValue(parsed);
-    if (!tags) throw new Error("Pinned tags JSON must be an array or an object with pinnedTags/tags/pins.");
+    if (!tags) throw new Error("Pinned tags JSON must be an array or object with valid version/tag strings.");
     return [...normalizePinnedTags(tags)];
   }
-  return [...normalizePinnedTags(text.split(/[\s,]+/))];
+  const parts = text.split(/[\s,]+/).filter(Boolean);
+  for (const part of parts) {
+    if (!VALID_PIN_TAG.test(part)) throw new Error(`Invalid pinned release tag: ${part}`);
+  }
+  return [...normalizePinnedTags(parts)];
 }
 
 /**
@@ -161,7 +174,7 @@ function liveInputs(repo) {
   return { tags: readTagCommits(git), releases: readReleases(run, repo), pinnedTags: [], now: Date.now() };
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isDirectExecution(import.meta.url)) {
   const options = parseArgs(process.argv.slice(2));
   const repo = process.env.GH_REPO || process.env.GITHUB_REPOSITORY || "arul28/DAEX";
   const inputs = options.fixture
@@ -172,9 +185,6 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
 
   const explicitPinned = [...(inputs.pinnedTags ?? [])];
   if (options.pinnedTags) explicitPinned.push(...parsePinnedTagsText(options.pinnedTags));
-  if (options.pinnedTagsFile) {
-    explicitPinned.push(...parsePinnedTagsText(fs.readFileSync(options.pinnedTagsFile, "utf8")));
-  }
 
   const resolvedPins = await resolvePinnedTags({
     explicit: explicitPinned,

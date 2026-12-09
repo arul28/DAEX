@@ -4,27 +4,31 @@
 //
 //   MIN_SUPPORTED_MOBILE_APP_VERSION / MIN_SUPPORTED_MOBILE_APP_BUILD in
 //   apps/desktop/src/shared/syncMobileCompatibility.ts MUST NEVER exceed the
-//   highest valid, unexpired build of the normal App Store DAEX app
-//   (App Store Connect app 6762759870). Raising it above the normal app locks
-//   out App Store iPhone users as soon as Beta machines pick up the build.
+//   highest valid normal App Store DAEX iOS build (App Store Connect app
+//   6762759870 — either an unexpired TestFlight build or the live READY_FOR_SALE
+//   App Store release build). Raising it above the normal app locks out App
+//   Store iPhone users as soon as Beta machines pick up the build.
 //
 // Usage:
 //   node scripts/release-tools/check-ios-minimum.mjs [--sha <commit>] [--root <dir>] [--require-asc] [--git-tags-only]
 //
 // When APPLE_API_KEY_P8, APPLE_API_KEY_ID and APPLE_API_ISSUER are set (and
 // --git-tags-only is not passed), queries the App Store Connect API directly
-// for app 6762759870's valid, unexpired iOS builds. Otherwise (unless
-// --require-asc is set) falls back to the newest `ios-v<mv>-build<n>` git tag.
+// for app 6762759870. Otherwise (unless --require-asc is set) falls back to
+// the newest `ios-v<mv>-build<n>` git tag.
 import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDirectExecution } from "../beta/beta-lib.mjs";
+import { readIntegerConstant } from "./release-manifest.mjs";
 
 export const STABLE_IOS_APP_ID = "6762759870";
 export const COMPAT_RELATIVE_PATH = "apps/desktop/src/shared/syncMobileCompatibility.ts";
 export const ASC_API_BASE = "https://api.appstoreconnect.apple.com/v1";
 const NORMAL_IOS_TAG = /^ios-v(\d+(?:\.\d+)*)-build(\d+)$/;
+const ASC_FETCH_TIMEOUT_MS = 15_000;
 
 /** Parses MIN_SUPPORTED_MOBILE_APP_VERSION and MIN_SUPPORTED_MOBILE_APP_BUILD. */
 export function parseMobileMinimum(source, fileLabel = COMPAT_RELATIVE_PATH) {
@@ -36,18 +40,7 @@ export function parseMobileMinimum(source, fileLabel = COMPAT_RELATIVE_PATH) {
       `${fileLabel}: expected exactly one export const MIN_SUPPORTED_MOBILE_APP_VERSION = "<version>";, found ${versionMatches.length}.`,
     );
   }
-  const buildMatches = [
-    ...source.matchAll(/^export const MIN_SUPPORTED_MOBILE_APP_BUILD(?:\s*:\s*number)?\s*=\s*(\d+)\s*;/gm),
-  ];
-  if (buildMatches.length !== 1) {
-    throw new Error(
-      `${fileLabel}: expected exactly one export const MIN_SUPPORTED_MOBILE_APP_BUILD = <integer>;, found ${buildMatches.length}.`,
-    );
-  }
-  const build = Number(buildMatches[0][1]);
-  if (!Number.isSafeInteger(build) || build < 1) {
-    throw new Error(`${fileLabel}: MIN_SUPPORTED_MOBILE_APP_BUILD must be a positive integer.`);
-  }
+  const build = readIntegerConstant(source, "MIN_SUPPORTED_MOBILE_APP_BUILD", fileLabel);
   return { version: versionMatches[0][1], build };
 }
 
@@ -105,6 +98,44 @@ export function highestValidIosBuildFromAscPages(pages) {
 }
 
 /**
+ * Extracts the highest live App Store (`READY_FOR_SALE`) iOS `(version, build)`
+ * pair from `/v1/apps/{id}/appStoreVersions?include=build` pages.
+ * TestFlight marks builds `expired: true` after 90 days even while a release is
+ * still live on the App Store; checking live App Store versions prevents a
+ * 90-day quiet period on `apps/ios/` from falsely blocking desktop betas.
+ */
+export function highestLiveAppStoreIosBuildFromPages(pages) {
+  const buildById = new Map();
+  for (const page of pages) {
+    for (const item of page?.included ?? []) {
+      if (item?.type !== "builds" || !item?.id) continue;
+      const attrs = item.attributes;
+      if (!attrs || attrs.processingState !== "VALID") continue;
+      const buildText = String(attrs.version ?? "").trim();
+      if (/^\d+$/.test(buildText)) {
+        buildById.set(item.id, Number.parseInt(buildText, 10));
+      }
+    }
+  }
+  let best = null;
+  for (const page of pages) {
+    for (const ver of page?.data ?? []) {
+      const attrs = ver?.attributes;
+      if (!attrs || attrs.appStoreState !== "READY_FOR_SALE") continue;
+      if (attrs.platform && attrs.platform !== "IOS") continue;
+      const version = String(attrs.versionString ?? "").trim();
+      if (!/^\d+(?:\.\d+)*$/.test(version)) continue;
+      const buildId = ver?.relationships?.build?.data?.id;
+      const build = buildId ? buildById.get(buildId) : undefined;
+      if (build === undefined) continue;
+      const candidate = { version, build };
+      if (!best || compareMobileVersionBuild(candidate, best) > 0) best = candidate;
+    }
+  }
+  return best;
+}
+
+/**
  * Finds the highest `(version, build)` across normal App Store iOS release tags
  * (`ios-v<mv>-build<n>`). Beta tags (`ios-beta-v*`) are ignored.
  */
@@ -144,6 +175,62 @@ export function createAscJwt({ keyId, issuerId, privateKeyPem, nowSec = Math.flo
   return `${signingInput}.${base64Url(signature)}`;
 }
 
+async function fetchAscPages({
+  initialUrl,
+  token,
+  fetchImpl,
+  maxPages,
+  retries,
+  retryDelayMs,
+  timeoutMs,
+}) {
+  const pages = [];
+  let nextUrl = initialUrl;
+  for (let pageIndex = 0; pageIndex < maxPages && nextUrl; pageIndex += 1) {
+    let body = null;
+    for (let attempt = 1; attempt <= retries; attempt += 1) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      let response;
+      try {
+        response = await fetchImpl(nextUrl, {
+          headers: {
+            authorization: `Bearer ${token}`,
+            accept: "application/json",
+          },
+          signal: controller.signal,
+        });
+      } catch (error) {
+        clearTimeout(timer);
+        if (attempt === retries) throw error instanceof Error ? error : new Error(String(error));
+        if (retryDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, retryDelayMs * attempt));
+        continue;
+      }
+
+      if (response.ok) {
+        try {
+          body = await response.json();
+        } finally {
+          clearTimeout(timer);
+        }
+        break;
+      }
+
+      clearTimeout(timer);
+      const retryable = response.status >= 500 || response.status === 429;
+      const httpError = new Error(`App Store Connect API answered HTTP ${response.status}`);
+      if (!retryable || attempt === retries) throw httpError;
+      if (retryDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, retryDelayMs * attempt));
+    }
+    pages.push(body);
+    nextUrl = typeof body?.links?.next === "string" ? body.links.next : "";
+  }
+  if (nextUrl) {
+    throw new Error(`App Store Connect pagination exceeded ${maxPages}-page cap; refusing to trust partial build list.`);
+  }
+  return pages;
+}
+
 export async function fetchHighestValidIosBuildFromAsc({
   appId = STABLE_IOS_APP_ID,
   keyId,
@@ -154,65 +241,69 @@ export async function fetchHighestValidIosBuildFromAsc({
   maxPages = 10,
   retries = 3,
   retryDelayMs = 2_000,
+  timeoutMs = ASC_FETCH_TIMEOUT_MS,
 }) {
   const token = createAscJwt({ keyId, issuerId, privateKeyPem });
-  const initialUrl = new URL(`${apiBase}/builds`);
-  initialUrl.searchParams.set("filter[app]", appId);
-  initialUrl.searchParams.set("filter[processingState]", "VALID");
-  initialUrl.searchParams.set("filter[expired]", "false");
-  initialUrl.searchParams.set("include", "preReleaseVersion");
-  initialUrl.searchParams.set("fields[builds]", "version,processingState,expired,preReleaseVersion");
-  initialUrl.searchParams.set("fields[preReleaseVersions]", "version,platform");
-  initialUrl.searchParams.set("limit", "200");
 
-  const pages = [];
-  let nextUrl = initialUrl.toString();
-  for (let pageIndex = 0; pageIndex < maxPages && nextUrl; pageIndex += 1) {
-    let lastError = null;
-    let body = null;
-    for (let attempt = 1; attempt <= retries; attempt += 1) {
-      try {
-        const response = await fetchImpl(nextUrl, {
-          headers: {
-            authorization: `Bearer ${token}`,
-            accept: "application/json",
-          },
-        });
-        if (response.ok) {
-          body = await response.json();
-          lastError = null;
-          break;
-        }
-        const retryable = response.status >= 500 || response.status === 429;
-        lastError = new Error(`App Store Connect API answered HTTP ${response.status}`);
-        if (!retryable || attempt === retries) throw lastError;
-      } catch (error) {
-        lastError = error instanceof Error ? error : new Error(String(error));
-        if (attempt === retries) throw lastError;
-      }
-      if (retryDelayMs > 0) {
-        await new Promise((resolve) => setTimeout(resolve, retryDelayMs * attempt));
-      }
-    }
-    if (lastError) throw lastError;
-    pages.push(body);
-    nextUrl = typeof body?.links?.next === "string" ? body.links.next : "";
+  const buildsUrl = new URL(`${apiBase}/builds`);
+  buildsUrl.searchParams.set("filter[app]", appId);
+  buildsUrl.searchParams.set("filter[processingState]", "VALID");
+  buildsUrl.searchParams.set("filter[expired]", "false");
+  buildsUrl.searchParams.set("sort", "-uploadedDate");
+  buildsUrl.searchParams.set("include", "preReleaseVersion");
+  buildsUrl.searchParams.set("fields[builds]", "version,processingState,expired,preReleaseVersion");
+  buildsUrl.searchParams.set("fields[preReleaseVersions]", "version,platform");
+  buildsUrl.searchParams.set("limit", "200");
+
+  const buildsPages = await fetchAscPages({
+    initialUrl: buildsUrl.toString(),
+    token,
+    fetchImpl,
+    maxPages,
+    retries,
+    retryDelayMs,
+    timeoutMs,
+  });
+  let best = highestValidIosBuildFromAscPages(buildsPages);
+
+  // Also check the live READY_FOR_SALE App Store version so a normal release
+  // older than TestFlight's 90-day build expiry window still counts as published.
+  const storeUrl = new URL(`${apiBase}/apps/${appId}/appStoreVersions`);
+  storeUrl.searchParams.set("filter[platform]", "IOS");
+  storeUrl.searchParams.set("filter[appStoreState]", "READY_FOR_SALE");
+  storeUrl.searchParams.set("include", "build");
+  storeUrl.searchParams.set("fields[appStoreVersions]", "versionString,appStoreState,platform,build");
+  storeUrl.searchParams.set("fields[builds]", "version,processingState");
+  storeUrl.searchParams.set("limit", "50");
+
+  const storePages = await fetchAscPages({
+    initialUrl: storeUrl.toString(),
+    token,
+    fetchImpl,
+    maxPages: 3,
+    retries,
+    retryDelayMs,
+    timeoutMs,
+  });
+  const liveStoreBest = highestLiveAppStoreIosBuildFromPages(storePages);
+  if (liveStoreBest && (!best || compareMobileVersionBuild(liveStoreBest, best) > 0)) {
+    best = liveStoreBest;
   }
-  return highestValidIosBuildFromAscPages(pages);
+  return best;
 }
 
 export function evaluateIosMinimum({ minimum, highestPublished, sourceLabel }) {
   if (!highestPublished) {
     return {
       ok: false,
-      reason: `no valid unexpired normal App Store DAEX iOS build found from ${sourceLabel}`,
+      reason: `no valid normal App Store DAEX iOS build found from ${sourceLabel}`,
     };
   }
   if (compareMobileVersionBuild(minimum, highestPublished) > 0) {
     return {
       ok: false,
       reason:
-        `MIN_SUPPORTED_MOBILE_APP_VERSION/BUILD (${minimum.version} build ${minimum.build}) exceeds the newest valid unexpired normal App Store DAEX iOS build ` +
+        `MIN_SUPPORTED_MOBILE_APP_VERSION/BUILD (${minimum.version} build ${minimum.build}) exceeds the newest valid normal App Store DAEX iOS build ` +
         `(${highestPublished.version} build ${highestPublished.build} from ${sourceLabel}). ` +
         `Publishing this beta would lock out App Store iPhone users until a newer normal iOS build is released.`,
     };
@@ -247,6 +338,7 @@ function readCompatSource({ root, sha }) {
     return execFileSync("git", ["show", `${sha}:${COMPAT_RELATIVE_PATH}`], {
       cwd: root,
       encoding: "utf8",
+      windowsHide: true,
     });
   }
   return fs.readFileSync(path.join(root, COMPAT_RELATIVE_PATH), "utf8");
@@ -256,12 +348,13 @@ function listGitTags(root) {
   return execFileSync("git", ["tag", "--list", "ios-v*-build*"], {
     cwd: root,
     encoding: "utf8",
+    windowsHide: true,
   })
     .split(/\r?\n/)
     .filter(Boolean);
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isDirectExecution(import.meta.url)) {
   const options = parseArgs(process.argv.slice(2));
   const minimum = parseMobileMinimum(readCompatSource(options));
 

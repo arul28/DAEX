@@ -5,6 +5,7 @@ import { useAppStore } from "../../state/appStore";
 import { useAppearanceStore } from "../../state/appearanceStore";
 import { cloudAccountReady, useCloudAccount } from "../../state/cloudAccountStore";
 import { bundledReleaseNotes } from "../../../shared/bundledReleaseNotes";
+import { shippedVersionOrNull } from "../../../shared/updateTrack";
 import type { UpdateInterruptedChat } from "../../../shared/types";
 import { onboardingSettledBeforeThisLaunch } from "../../onboarding/onboardingProgress";
 import { holdUnasked, lastUnaskedAt, unaskedAllowed } from "../../onboarding/unaskedBudget";
@@ -133,11 +134,13 @@ export function AnnouncementsHost() {
   useEffect(() => {
     // Anchor newly shipped catalogue pages' freshness to when this machine
     // first ran a build containing them, and keep lastAnnouncedVersion safe
-    // against rollbacks. Also watch keys from boot so silent updates know if
-    // the person already started typing before an update event arrived.
+    // against rollbacks (using preload's live appVersion so builds without
+    // bundled MDX still rewind after a rollback). Also watch keys from boot so
+    // silent updates know if the person already started typing.
     watchKeysOnce();
     recordAvailableAnnouncementPages();
-    reconcileAnnouncedVersionForRunningBuild(bundledReleaseNotes.version);
+    const runningVersion = shippedVersionOrNull(window.ade?.app?.appVersion) ?? bundledReleaseNotes.version;
+    reconcileAnnouncedVersionForRunningBuild(runningVersion);
   }, []);
 
   useEffect(() => {
@@ -227,19 +230,20 @@ export function AnnouncementsHost() {
           await loader.prepare(pages);
           if (cancelled) return;
           // Straight from the splash only when nobody has touched ADE yet.
-          const isColdLaunchQuiet =
-            inputWatch.lastInputAt() === null
-            && lastKeyAt === null
-            && performance.now() <= COLD_LAUNCH_WINDOW_MS
-            && quietNow(inputWatch, null);
           if (detail.silent) {
+            const isColdLaunchQuiet =
+              inputWatch.lastInputAt() === null
+              && lastKeyAt === null
+              && performance.now() <= COLD_LAUNCH_WINDOW_MS
+              && quietNow(inputWatch, null);
             if (isColdLaunchQuiet) return show(pages, true);
-            // A silent/automatic update never pops What's New mid-work: if the
-            // person already started working past cold launch, stay quiet and
-            // leave lastAnnouncedVersion untouched so the next launch/update rolls it up.
+            // A silent/automatic update never pops What's New mid-work: stay quiet,
+            // keep the installed notice undismissed (do not call detail.onClose) so
+            // the next quiet cold launch can show it, leave lastAnnouncedVersion
+            // untouched, and do not consume this launch's in-project showing budget.
             inputWatch.stop();
             release?.();
-            detail.onClose();
+            setShownThisLaunch(false);
             return;
           }
           if (inputWatch.lastInputAt() === null && quietNow(inputWatch, null)) return show(pages, true);

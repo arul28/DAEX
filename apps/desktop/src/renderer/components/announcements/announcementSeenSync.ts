@@ -9,7 +9,6 @@ import { createAccountValueSync, useAccountValueSync } from "../../lib/accountVa
 import { isWebClientMode } from "../../lib/webClientMode";
 import { createLocalStore, storedRecord } from "../../onboarding/localStore";
 import { setUnaskedAccountCreatedAt } from "../../onboarding/unaskedBudget";
-import { DESKTOP_ONLY_ANNOUNCEMENT_IDS } from "./announcementPages";
 import {
   mergeSeenAnnouncementsFromAccount,
   readSeenAnnouncements,
@@ -73,7 +72,7 @@ function accountMarkFor(userId: string): AccountMark {
 }
 
 /** True when running on ADE Web or a browser-mock preview rather than the Electron desktop app. */
-export function isNonDesktopAnnouncementSurface(): boolean {
+function isNonDesktopAnnouncementSurface(): boolean {
   if (isWebClientMode()) return true;
   return typeof window !== "undefined" && window.__adeBrowserMock === true;
 }
@@ -91,20 +90,13 @@ export function computeSeenAnnouncementsAccountWrite({
   merged,
   foreign,
   isWebSurface,
-  desktopOnlyIds = DESKTOP_ONLY_ANNOUNCEMENT_IDS,
 }: {
   remote: SeenAnnouncementsMap;
   merged: SeenAnnouncementsMap;
   foreign: ReadonlySet<string>;
   isWebSurface: boolean;
-  desktopOnlyIds?: ReadonlySet<string>;
 }): SeenAnnouncementsMap | null {
-  if (isWebSurface) {
-    // ADE Web / browser previews read remote marks into localStorage so desktop-seen
-    // pages don't repeat on web, but never write seen marks back account-wide.
-    void desktopOnlyIds;
-    return null;
-  }
+  if (isWebSurface) return null;
   const own = Object.fromEntries(
     Object.entries(merged).filter(([id]) => !foreign.has(id) || id in remote),
   );

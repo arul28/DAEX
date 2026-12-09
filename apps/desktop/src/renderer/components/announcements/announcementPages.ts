@@ -267,8 +267,3 @@ export const ANNOUNCEMENT_PAGES: readonly AnnouncementPageDef[] = [
     ...lazyPage(() => import("./pages/PhoneSimulatorAnnouncement")),
   },
 ];
-
-/** Page ids that belong exclusively to the desktop app. */
-export const DESKTOP_ONLY_ANNOUNCEMENT_IDS: ReadonlySet<string> = new Set(
-  ANNOUNCEMENT_PAGES.filter((page) => page.desktopOnly).map((page) => page.id),
-);

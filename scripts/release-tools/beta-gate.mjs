@@ -30,8 +30,7 @@
 // SENTRY_AUTH_TOKEN (`ade secrets get`). It needs org:read, project:read and
 // event:read.
 import { execFileSync } from "node:child_process";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { isDirectExecution } from "../beta/beta-lib.mjs";
 
 export const ORG = "ade-app";
 export const API = "https://us.sentry.io/api/0";
@@ -216,12 +215,14 @@ export async function evaluateBetaGate({
     return { dropped, reasons: [...reasons] };
   }
 
-  async function logs(query, fields, extra = {}) {
+  async function logs(ids, query, fields, extra = {}) {
+    const targetIds = projects.map((slug) => ids[slug]);
     const { items, truncated } = await getPaginated(
       `/organizations/${org}/events/`,
       {
         dataset: "ourlogs",
         field: fields,
+        project: targetIds,
         query,
         per_page: 100,
         ...period,
@@ -257,8 +258,8 @@ export async function evaluateBetaGate({
     );
   }
 
-  const { rows: ran } = await logs(`release:${release}`, ["project", "os.name", "count()"]);
-  const { rows: launches } = await logs(`release:${release} message:[app.started,brain.started]`, ["message", "os.name", "count()"]);
+  const { rows: ran } = await logs(ids, `release:${release}`, ["project", "os.name", "count()"]);
+  const { rows: launches } = await logs(ids, `release:${release} message:[app.started,brain.started]`, ["message", "os.name", "count()"]);
   const logLines = ran.reduce((sum, row) => sum + Number(row["count()"] ?? 0), 0);
   const launchCount = launches.reduce((sum, row) => sum + Number(row["count()"] ?? 0), 0);
   const systems = [...new Set([...ran, ...launches].map((row) => row["os.name"]).filter(Boolean))];
@@ -276,7 +277,9 @@ export async function evaluateBetaGate({
       period,
     );
     if (betaIssuesTruncated) {
-      notes.push(`warning: Sentry issue query for ${slug} in ${normalizedTag} hit the ${maxPages}-page cap`);
+      throw new BetaGateUnavailableError(
+        `Sentry issue query for ${slug} in ${normalizedTag} exceeded ${maxPages}-page cap; refusing incomplete check`,
+      );
     }
     if (betaIssues.length === 0) continue;
 
@@ -288,7 +291,9 @@ export async function evaluateBetaGate({
         stableIssueWindow,
       );
       if (stableIssuesTruncated) {
-        notes.push(`warning: Sentry stable baseline issue query for ${slug} (v${stable}) hit the ${maxPages}-page cap`);
+        throw new BetaGateUnavailableError(
+          `Sentry stable baseline issue query for ${slug} (v${stable}) exceeded ${maxPages}-page cap; refusing incomplete check`,
+        );
       }
       for (const issue of stableIssues) {
         const key = issueKey(issue);
@@ -314,11 +319,14 @@ export async function evaluateBetaGate({
   }
 
   const { rows: rawErrorLines, truncated: betaErrorsTruncated } = await logs(
+    ids,
     `release:${release} severity:[error,fatal]`,
     ["message", "count()"],
   );
   if (betaErrorsTruncated) {
-    notes.push(`warning: Sentry error log query for ${normalizedTag} hit the ${maxPages}-page cap`);
+    throw new BetaGateUnavailableError(
+      `Sentry error log query for ${normalizedTag} exceeded ${maxPages}-page cap; refusing incomplete check`,
+    );
   }
   const errorLines = aggregateMessageCounts(rawErrorLines);
 
@@ -326,12 +334,15 @@ export async function evaluateBetaGate({
   if (stable && errorLines.length > 0) {
     const fortnight = { start: new Date(now - STABLE_LOG_LOOKBACK_MS).toISOString(), end: endIso };
     const { rows: stableRows, truncated: stableErrorsTruncated } = await logs(
+      ids,
       `release:ade@${stable} severity:[error,fatal]`,
       ["message", "count()"],
       fortnight,
     );
     if (stableErrorsTruncated) {
-      notes.push(`warning: Sentry error log baseline query for v${stable} hit the ${maxPages}-page cap`);
+      throw new BetaGateUnavailableError(
+        `Sentry error log baseline query for v${stable} exceeded ${maxPages}-page cap; refusing incomplete check`,
+      );
     }
     for (const row of stableRows) {
       if (row?.message) stableErrorEvents.add(row.message);
@@ -356,9 +367,12 @@ function readToken() {
   const fromEnv = process.env.SENTRY_AUTH_TOKEN?.trim();
   if (fromEnv) return fromEnv;
   try {
-    return execFileSync("ade", ["secrets", "get", "SENTRY_AUTH_TOKEN", "--text"], {
+    const bin = process.platform === "win32" ? "ade.cmd" : "ade";
+    return execFileSync(bin, ["secrets", "get", "SENTRY_AUTH_TOKEN", "--text"], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
+      windowsHide: true,
+      shell: process.platform === "win32",
     }).trim();
   } catch {
     return "";
@@ -370,6 +384,7 @@ function publishedAt(tag, repo) {
     return execFileSync("gh", ["release", "view", tag, "--repo", repo, "--json", "publishedAt", "--jq", ".publishedAt"], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
+      windowsHide: true,
     }).trim();
   } catch {
     return "";
@@ -377,14 +392,11 @@ function publishedAt(tag, repo) {
 }
 
 function latestStableRelease(repo) {
-  try {
-    return execFileSync("gh", ["release", "view", "--repo", repo, "--json", "tagName", "--jq", ".tagName"], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    }).trim().replace(/^v/, "");
-  } catch {
-    return "";
-  }
+  return execFileSync("gh", ["release", "view", "--repo", repo, "--json", "tagName", "--jq", ".tagName"], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
+  }).trim().replace(/^v/, "");
 }
 
 async function runCli() {
@@ -409,7 +421,15 @@ async function runCli() {
   if (!token) cannotRun("no Sentry token (set SENTRY_AUTH_TOKEN or the ADE secret SENTRY_AUTH_TOKEN)");
   const since = publishedAt(tag, repo);
   if (!since) cannotRun(`no published release ${tag} on ${repo}`);
-  const stable = latestStableRelease(repo);
+  let stable = "";
+  try {
+    stable = latestStableRelease(repo);
+  } catch (error) {
+    cannotRun(
+      `could not read latest stable release on ${repo} (${error instanceof Error ? error.message : String(error)})`,
+    );
+  }
+  if (!stable) cannotRun(`latest stable release on ${repo} has an empty tag name`);
 
   try {
     const outcome = await evaluateBetaGate({ tag, token, since, stable });
@@ -431,6 +451,6 @@ async function runCli() {
   }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isDirectExecution(import.meta.url)) {
   await runCli();
 }
