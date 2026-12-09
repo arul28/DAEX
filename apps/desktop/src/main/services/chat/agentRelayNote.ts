@@ -1,20 +1,10 @@
 import type { AgentChatAgentRelayMetadata, AgentChatEventMetadata } from "../../../shared/types";
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
 import { BRAND } from "../../../shared/brand";
+import { MESSAGE_SOURCE_NOTE_PREFIXES, withoutMessageSourceNote } from "../../../shared/chatHandoff";
 
-const NOTE_PREFIXES = [
-  "DAEX note: another agent sent this message, not the person in this chat.",
-  "DAEX note: this message came through DAEX from a terminal",
-  "DAEX note: sent through DAEX MCP by",
-  "DAEX note: the CTO chat sent this message",
-  "DAEX note: a question from",
-] as const;
-
-/** What older builds wrote; stored texts keep it, so a rerun still strips it. */
-const LEGACY_NOTE_PREFIXES = [
-  "ADE note: another agent sent this message, not the person in this chat.",
-  "ADE note: this message came through ADE from a terminal",
-] as const;
+/** The note's first words, by kind; `withoutMessageSourceNote` (shared) strips any of them. */
+const NOTE_PREFIXES = MESSAGE_SOURCE_NOTE_PREFIXES;
 
 /**
  * The line that tells a chat's agent who sent a message, when another agent
@@ -120,14 +110,5 @@ function botAskSenderNote(sentBy: AgentChatEventMetadata["sentBy"]): string | nu
  * stored text again, which carries the note the first send added.
  */
 export function withoutAgentRelaySenderNote(text: string): string {
-  let rest = text;
-  // A note is one paragraph. More than one at the start is never written, but
-  // a text that has one is never given a second.
-  for (let count = 0; count < 3; count += 1) {
-    if (![...NOTE_PREFIXES, ...LEGACY_NOTE_PREFIXES].some((prefix) => rest.startsWith(prefix))) return rest;
-    const end = rest.indexOf("\n\n");
-    if (end === -1) return rest;
-    rest = rest.slice(end + 2).trimStart();
-  }
-  return rest;
+  return withoutMessageSourceNote(text);
 }

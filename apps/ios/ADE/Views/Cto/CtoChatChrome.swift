@@ -741,8 +741,10 @@ func ctoThreadEntries(
       continue
     }
     let chips = chips(source)
+    // A scout ask draws its handoff card even with no chip.
+    let asksScout: Bool = { if case .toolGroup(let group) = source.payload { return !group.scoutAsks.isEmpty }; return false }()
     if let chips {
-      if chips.isEmpty { continue }
+      if chips.isEmpty && !asksScout { continue }
       for chip in chips where !chip.failed { if let text = chip.text { said.insert("\(chip.verb) \(text)") } }
     } else if ctoThreadHidesEntry(source) {
       continue
@@ -773,7 +775,9 @@ func ctoThreadEntries(
       notes.chips = chips ?? []
     }
     // A chat started on another machine is a task row, so its group stays a row.
-    guard let source, !notes.chips.isEmpty || !notes.learned.isEmpty, !notes.chips.contains(where: { $0.remote != nil }) else {
+    // A group with a scout ask stays its own row, so its handoff card draws.
+    let asksScout: Bool = { if case .toolGroup(let group)? = source?.payload { return !group.scoutAsks.isEmpty }; return false }()
+    guard let source, !asksScout, !notes.chips.isEmpty || !notes.learned.isEmpty, !notes.chips.contains(where: { $0.remote != nil }) else {
       flush()
       rows.append(entry)
       continue

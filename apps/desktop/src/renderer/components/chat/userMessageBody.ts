@@ -14,6 +14,8 @@ import {
 } from "../../../shared/chatOutputContext";
 import { parseThreadReviewBlock, type ParsedThreadReviewComment } from "../../../shared/threadComments";
 import { BRAND } from "../../../shared/brand";
+import { withoutMessageSourceNote } from "../../../shared/chatHandoff";
+import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
 
 type UserMessageEvent = Extract<AgentChatEvent, { type: "user_message" }>;
 type BoardMove = NonNullable<NonNullable<UserMessageEvent["metadata"]>["boardMove"]>;
@@ -91,7 +93,8 @@ export function stripCtoStallNudgeInstructions(text: string): string {
 function foldedMessage(event: UserMessageEvent): FoldedMessage | null {
   const metadata = event.metadata;
   if (!metadata) return null;
-  const text = event.text;
+  // The sender note is for the agent; the "Asked by" line says it to a person.
+  const text = withoutMessageSourceNote(event.text);
   const shown = event.displayText?.trim() || "";
   // The preview is the display line, unless it only repeats the sender; then
   // the prompt itself. A schedule's own title is kept even when it does.
@@ -124,7 +127,15 @@ function foldedMessage(event: UserMessageEvent): FoldedMessage | null {
   const relay = metadata.agentRelay;
   if (relay && typeof relay.fromSessionId === "string") {
     const title = typeof relay.fromTitle === "string" ? relay.fromTitle.trim() : "";
-    return make("agent", title || "Another agent", relay.fromSessionId);
+    // A sender on another computer (`remote:<device>:<chat>`) has no chat here to open.
+    const local = parseForeignCallerSessionId(relay.fromSessionId) ? null : relay.fromSessionId;
+    return make("agent", title || "Another agent", local);
+  }
+  // A chat (or a terminal) asking this scout (`acceptBotAsk`): another
+  // agent's words, never the reader's bubble. Its "Asked by" line links back.
+  if (sentBy?.kind === "chat") {
+    const title = typeof sentBy.title === "string" ? sentBy.title.trim() : "";
+    return make("agent", title || (sentBy.sessionId ? "Another chat" : "A terminal"), null);
   }
   const automation = metadata.automationRun;
   if (automation && typeof automation.name === "string") {

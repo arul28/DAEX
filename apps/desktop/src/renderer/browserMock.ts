@@ -4340,6 +4340,7 @@ function getMockChatTranscriptEvents(sessionId: string): any[] {
     ...browserMockScoutStallEvents(sessionId, BROWSER_MOCK_SCOUT_STALL),
     ...browserMockScoutNotesEvents(sessionId, BROWSER_MOCK_SCOUT_NOTES),
     ...browserMockScoutReplyEvents(sessionId),
+    ...browserMockHandoffEvents(sessionId),
     ...browserMockScoutPrLinkEvents(sessionId),
     ...browserMockScoutChildEvents(sessionId),
     ...(browserMockSentEvents.get(sessionId) ?? []),
@@ -4429,6 +4430,92 @@ function browserMockScoutReplyEvents(sessionId: string): any[] {
       },
     },
   ];
+}
+
+/**
+ * `?mockHandoffs`: every chat holds one of each handoff card state (asks of
+ * scouts: needs you, waking, working, replied, no reply, failed, not sent,
+ * and a DAEX MCP `bots_ask`), then messages other threads sent it, each with
+ * its "Asked by" line (a scout, a chat here, a chat on another computer, a
+ * deleted scout, the CTO). `=live` keeps only the asks still waiting.
+ */
+const BROWSER_MOCK_HANDOFFS = browserMockParam("mockHandoffs");
+// One base time per page load: every read of a transcript returns the same
+// events, as the host does, so a second read dedupes instead of doubling them.
+const BROWSER_MOCK_HANDOFFS_AT = Date.now() - 14 * 60_000;
+function browserMockHandoffEvents(sessionId: string): any[] {
+  if (!BROWSER_MOCK_HANDOFFS || !sessionId) return [];
+  const start = BROWSER_MOCK_HANDOFFS_AT;
+  const at = (offsetMs: number) => new Date(start + offsetMs).toISOString();
+  const { cto, release, inbox, research } = BROWSER_MOCK_BOT_IDS;
+  const turnId = "mock-handoff-turn";
+  const events: any[] = [];
+  const push = (offsetMs: number, event: any) => events.push({ sessionId, timestamp: at(offsetMs), event });
+  let item = 0;
+  const ask = (offsetMs: number, tool: "askBot" | "bots_ask", args: any, result: any, status: "completed" | "failed" | null = "completed") => {
+    const itemId = `mock-handoff-item-${item += 1}`;
+    const mcp = tool === "bots_ask" ? { server: "daex", tool: "bots_ask" } : undefined;
+    const name = tool === "bots_ask" ? "mcp__daex__bots_ask" : "askBot";
+    push(offsetMs, { type: "tool_call", tool: name, args, itemId, turnId, ...(mcp ? { mcp } : {}) });
+    if (status) push(offsetMs + 400, { type: "tool_result", tool: name, result, itemId, turnId, status, ...(mcp ? { mcp } : {}) });
+  };
+  const live = BROWSER_MOCK_HANDOFFS === "live";
+  push(0, { type: "user_message", text: "Check with the scouts before we ship 1.4: release readiness, open bugs, and the changelog.", turnId });
+  ask(2_000, "askBot", { botId: release, text: "Is the 1.4 build ready to send to TestFlight? Which testers group should get it?" }, { success: true, requestId: "mock-handoff-needs", delivery: "live" });
+  ask(3_000, "askBot", { botId: research, text: "Summarise what changed in the payments SDK between 3.2 and 3.4, and anything that breaks us." }, { success: true, requestId: "mock-handoff-waking", delivery: "queued_cloud" });
+  ask(4_000, "askBot", { botId: cto, text: "Which open PRs still block the 1.4 release branch?" }, { success: true, requestId: "mock-handoff-working", delivery: "live" });
+  if (!live) {
+    ask(5_000, "askBot", { botId: release, text: "Draft the 1.4 changelog from the merged PRs since 1.3.2, grouped by area." }, { success: true, requestId: "mock-handoff-replied", delivery: "live" });
+    ask(6_000, "askBot", { botId: research, text: "Did the nightly crash rate move after Tuesday's deploy?" }, { success: true, requestId: "mock-handoff-noreply", delivery: "live" });
+    ask(7_000, "askBot", { botId: research, text: "Re-run the flaky checkout e2e suite three times and tell me which specs fail." }, { success: true, requestId: "mock-handoff-failed", delivery: "live" });
+    ask(8_000, "askBot", { botId: inbox, text: "Anything urgent from the beta testers this week?" }, { success: false, code: "home_offline", error: "Inbox Scout lives on Garage Mac, which is off. Ask again when it is back, or ask another scout." }, "completed");
+    ask(9_000, "bots_ask", { bot: "Release Scout", text: "What's the current build number on the release lane?" }, { content: [{ type: "text", text: JSON.stringify({ botId: release, name: "Release Scout", state: "answered", answer: "Build 1.4 (812), cut from release/1.4 at 09:12 today." }) }] });
+  }
+  push(10_000, { type: "text", turnId, itemId: "mock-handoff-text", text: "I asked the scouts; their answers come back here as they finish." });
+  push(10_500, { type: "done", turnId, status: "completed", model: "opus" });
+  if (live) return events;
+  const reply = (offsetMs: number, botId: string, name: string, requestId: string, outcome: "answered" | "no_reply" | "failed", text: string) => push(offsetMs, {
+    type: "user_message",
+    text,
+    metadata: {
+      spawnCompletion: { childSessionId: `botask.${botId}.${requestId}`, childTitle: name, spawnKind: "subagent", status: outcome === "failed" ? "failed" : "completed", childTurnId: requestId },
+      sentBy: { kind: "bot", botId, name, requestId },
+      botReply: { botId, name, requestId, outcome, sessionId: null, look: null },
+    },
+  });
+  reply(120_000, release, "Release Scout", "mock-handoff-replied", "answered", [
+    "Release Scout answered your ask:",
+    "",
+    "## 1.4 changelog (draft)",
+    "",
+    "**Checkout**",
+    "- Apple Pay sheet no longer double-charges when the network drops mid-confirm (#2871).",
+    "- Saved cards load 40% faster on cold start (#2890).",
+    "",
+    "**Accounts**",
+    "- Passkeys on iPad, with a fallback to email codes for older devices (#2902).",
+    "- The sign-out button now clears the offline cache too, so a shared device never shows the previous person's orders (#2911).",
+    "",
+    "**Fixes**",
+    "- The order list kept its scroll position after a refresh but lost the selected filter; both are kept now (#2915).",
+    "- A very long store name no longer pushes the cart total off screen on small phones (#2920).",
+    "",
+    "Two PRs merged after the cut (#2925, #2927) are not in this build; I left them out.",
+  ].join("\n"));
+  reply(150_000, research, "Research Scout", "mock-handoff-noreply", "no_reply", "Research Scout finished its turn on your ask without a reply.");
+  reply(170_000, research, "Research Scout", "mock-handoff-failed", "failed", "Research Scout could not answer your ask: its turn failed.");
+  // The receiving side: other threads that set this chat off.
+  push(240_000, { type: "user_message", text: "Can you double-check the TestFlight group before I send build 812?", metadata: { sentBy: { kind: "bot", botId: release, name: "Release Scout", requestId: "mock-incoming-1", hops: 1 } } });
+  // A chat on this computer that exists in the preview, so its link opens.
+  const asker = MOCK_SESSIONS.find((row) => row?.id && row.id !== sessionId) ?? null;
+  const askerId = String(asker?.id ?? "mock-session-codex-1");
+  // A fixed demo title: the snapshot's own chat titles are real project names.
+  const askerTitle = "Fix login race";
+  push(260_000, { type: "user_message", text: `DAEX note: a question from the DAEX chat "${askerTitle}" (${askerId}), not the person in this chat.\n\nDoes the login race fix need a migration, or is it code only?`, metadata: { sentBy: { kind: "chat", sessionId: askerId, machineKey: "mk_studio", title: askerTitle, requestId: "mock-incoming-2", hops: 0 } } });
+  push(280_000, { type: "user_message", text: "The staging deploy finished; the smoke tests passed on the Mac mini. You can pick up the release notes now.", metadata: { agentRelay: { fromSessionId: "remote:mk_mini:chat-staging-deploy", fromTitle: "Deploy staging and run the full smoke suite against the new payments SDK before the 1.4 release branch is cut" } } });
+  push(300_000, { type: "user_message", text: "Please re-check the iOS signing step before the release.", metadata: { sentBy: { kind: "bot", botId: "bot_gonegonegonegonegonegoneaa", name: "Old Build Scout", requestId: "mock-incoming-3", hops: 1 } } });
+  push(320_000, { type: "user_message", text: "Start on the release notes for 1.4 once the changelog is in.", metadata: { sentBy: { kind: "cto", sessionId: "mock-cto-thread" } } });
+  return events;
 }
 
 /**
@@ -7474,6 +7561,10 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
     browserMockPersonalChatStream.push({ id: browserMockPersonalChatStream.length + 1, payload: envelope });
     return envelope;
   };
+  // `?mockHandoffs&mockPins`: a personal chat that asked scouts and was asked, like the Work chat.
+  if (browserMockPersonalChats.some((chat) => chat.sessionId === "personal-mock-plan")) {
+    browserMockPersonalChatEvents.set("personal-mock-plan", browserMockHandoffEvents("personal-mock-plan"));
+  }
 
   seedBrowserMockSuggestions();
   seedBrowserMockTour();

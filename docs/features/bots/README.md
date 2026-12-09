@@ -429,6 +429,39 @@ reply address, its final reply goes back to the asker:
 An ask passed from scout to scout more than 3 times is refused, and one scout
 takes at most 200 asks a day.
 
+### Handoff cards and "Asked by" lines
+
+Both sides of an ask are drawn from what the host already stamped on the
+transcript (`apps/desktop/src/shared/chatHandoff.ts`; iOS mirrors it in
+`apps/ios/ADE/Views/Work/WorkChatHandoff.swift`). Nothing is stored on the
+side and nothing polls, so a reload, reconnect or replay draws the same rows.
+
+- **The asker's side.** Each `askBot` / `bots_ask` call draws one line
+  (`ScoutHandoffCard`) in any chat: Work, personal, or a scout's own thread:
+  the scout's face and name, the question, a state badge and a way to its
+  thread. A click opens the whole question, the answer and the reason.
+  Its state comes from the call, the `botReply` message with the same
+  `requestId` (newest wins, so a second delivery never adds a row) and the
+  asked scout's live status: Sending, Waking (its DAEX Cloud computer was
+  resting), Working (with elapsed time and the scout's activity), Needs you
+  (amber, "Answer"), Replied (the answer, collapsible), No reply, Couldn't
+  answer, Not sent. While it waits on the person the amber "Answer" stands in
+  for the badge. The ask's group stays in the thread after its turn folds.
+  The ↗ (or "Answer") opens the scout; desktop then shows "Back
+  to <chat>" in the top bar (`HandoffBackPill`, memory only), and iOS pushes
+  the scout screen so Back pops to the chat.
+- **The receiver's side.** A message another scout, chat, agent or the CTO sent
+  (`metadata.sentBy`, `metadata.agentRelay`) is one folded row that names
+  the sender, then the first line of the text, then ↗ to the sender's thread
+  (`useChatProvenanceView` on `FoldedMessageRow`): "Release Scout  Can you
+  double-check…", ""Fix login race" (Mac mini)  …". A sender on another
+  computer names that computer and has no link; a deleted scout keeps its
+  name with "(deleted)"; on a scout's own page its own rows have no link. A
+  message the CTO sent for the person stays their bubble, with a small crown
+  beside it. iOS draws the same rows (`WorkProvenanceMessageRow`) and never
+  splits them into pieces. The host's sender note stays in what the model reads
+  and is stripped from what the person reads (`withoutMessageSourceNote`).
+
 ## Agents and scouts
 
 - An agent may list, show and ask scouts.

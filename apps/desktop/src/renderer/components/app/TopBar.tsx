@@ -5,6 +5,7 @@ import React, {
   useRef,
   useState,
 } from "react";
+import { HandoffBackPill } from "../bots/HandoffBackPill";
 import { announceHostStall, announceHostStorageWait } from "../../lib/hostStallToast";
 import { markBoot } from "../../lib/debugLog";
 import {
@@ -3369,6 +3370,9 @@ export function TopBar({
           ) : null}
         </div>
       ) : null}
+
+      {/* "Back to …" after a handoff card or an "Asked by" line opened another thread. */}
+      <HandoffBackPill />
 
       {showPublishPill ? (
         <HeaderActionPill

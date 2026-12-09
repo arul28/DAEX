@@ -26765,6 +26765,7 @@ export function AgentChatPane({
                         surfaceMode={surfaceMode}
                         surfaceProfile={surfaceProfile}
                         assistantLabel={assistantLabel}
+                        threadTitle={subagentView ? null : resolvedTitle}
                         scrollMemoryKey={subagentViewCacheKey ?? renderedSessionId}
                         hasOlderHistory={Boolean(
                           !subagentView

@@ -556,7 +556,17 @@ struct WorkChatMessageBubble: View, Equatable {
   var body: some View {
     if message.role == "assistant" {
       assistantRow
-    } else if let bot = message.botAuthor {
+    } else if let provenance = message.provenance, provenance.source != .cto {
+      // Another scout, chat, agent or terminal sent it: one row naming them,
+      // opening to the text (never split, `workUserMessageSegments`).
+      WorkProvenanceMessageRow(provenance: provenance, text: message.markdown)
+    } else {
+      userSideRow
+    }
+  }
+
+  @ViewBuilder private var userSideRow: some View {
+    if let bot = message.botAuthor {
       WorkBotMessageRow(author: bot, text: message.markdown)
     } else if let adeReason = message.adeReason {
       WorkAdeMessageRow(
@@ -754,6 +764,10 @@ struct WorkChatMessageBubble: View, Equatable {
 
     return HStack(alignment: .top, spacing: 8) {
       Spacer(minLength: 0)
+      if message.provenance?.source == .cto, segment?.isFirst ?? true {
+        // The CTO sent it for the person: their bubble, with a crown beside it.
+        WorkCtoSentBadge().padding(.top, 10)
+      }
       VStack(alignment: .trailing, spacing: 6) {
         if message.fromSideChat, segment?.isFirst ?? true {
           WorkSideChatFromLabel()
