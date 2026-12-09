@@ -22,6 +22,7 @@
  *   another person.
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -89,12 +90,12 @@ export type AgentLedgerScrubContext = {
 export type AgentLedgerRecordInput = {
   expectedUserId?: string | null;
   sessionId: string;
-  key: string;
-  category: AgentLedgerCategory;
+  key?: string | null;
+  category?: AgentLedgerCategory;
   source?: AgentLedgerSource;
   status?: AgentLedgerStatus;
   severity?: AgentLedgerSeverity;
-  surface: string;
+  surface?: string | null;
   summary: string;
   wish?: string | null;
   userSentiment?: string | null;
@@ -315,6 +316,21 @@ function readStateFile(filePath: string, logger?: Logger | null): StateFile {
   }
 }
 
+function deriveScrubbedLedgerKey(scrubbedSurface: string, scrubbedSummary: string): string {
+  const hash = crypto
+    .createHash("sha256")
+    .update(`${scrubbedSurface}\0${scrubbedSummary}`)
+    .digest("hex")
+    .slice(0, 6);
+  const cleaned = `${scrubbedSurface !== "daex" ? scrubbedSurface : ""} ${scrubbedSummary}`
+    .replace(/<(?:repo|branch|user|host|path|email|ip|url)>/gi, " ")
+    .replace(/\[(?:redacted|code omitted)\]/gi, " ")
+    .trim();
+  const words = cleaned.split(/\s+/).filter(Boolean).slice(0, 6).join(" ");
+  const prefix = normalizeAgentLedgerKey(words.slice(0, 48)).replace(/[-._]+$/, "");
+  return prefix ? normalizeAgentLedgerKey(`${prefix}-${hash}`) : `entry-${hash}`;
+}
+
 export function createAgentLedgerAccount(deps: AgentLedgerAccountDeps): AgentLedgerAccount {
   const now = () => deps.now?.() ?? Date.now();
   const stateDir = path.join(deps.adeHome, "ledger");
@@ -488,15 +504,10 @@ export function createAgentLedgerAccount(deps: AgentLedgerAccountDeps): AgentLed
     }
     const sessionId = input.sessionId.trim();
     const scrubCtx = input.scrubContext ?? {};
-    // Scrub local repo/branch/user/host identifiers out of `--key` before slug
-    // normalization so private names never leak via entry keys while keeping
-    // repeated updates to the same key deterministic.
-    const scrubbedKeyRaw = scrubAgentLedgerText(input.key, AGENT_LEDGER_SUMMARY_MAX, scrubCtx) ?? "";
-    const key = normalizeAgentLedgerKey(scrubbedKeyRaw.replace(/<(?:repo|branch|user|host|path|email|ip|url)>/g, "redacted"));
-    if (!sessionId || !AGENT_LEDGER_SESSION_ID_PATTERN.test(sessionId) || !key) {
-      return { ok: false, code: "invalid", message: "Both a valid sessionId and a valid --key slug are required." };
+    if (!sessionId || !AGENT_LEDGER_SESSION_ID_PATTERN.test(sessionId)) {
+      return { ok: false, code: "invalid", message: "A valid sessionId is required." };
     }
-    if (!isAgentLedgerCategory(input.category)) {
+    if (input.category !== undefined && !isAgentLedgerCategory(input.category)) {
       return { ok: false, code: "invalid", message: "Invalid ledger category." };
     }
     if (input.source !== undefined && !isAgentLedgerSource(input.source)) {
@@ -508,14 +519,31 @@ export function createAgentLedgerAccount(deps: AgentLedgerAccountDeps): AgentLed
     if (input.severity !== undefined && !isAgentLedgerSeverity(input.severity)) {
       return { ok: false, code: "invalid", message: "Invalid ledger severity." };
     }
+    const category: AgentLedgerCategory = input.category ?? "other";
     const source: AgentLedgerSource = input.source ?? "agent_friction";
     const status: AgentLedgerStatus = input.status ?? "open";
     const severity: AgentLedgerSeverity = input.severity ?? "papercut";
 
-    const surface = scrubAgentLedgerText(input.surface, AGENT_LEDGER_SURFACE_MAX, scrubCtx);
+    const rawSurface = typeof input.surface === "string" ? input.surface.trim() : "";
+    const surface = rawSurface ? scrubAgentLedgerText(rawSurface, AGENT_LEDGER_SURFACE_MAX, scrubCtx) : "daex";
     const summary = scrubAgentLedgerText(input.summary, AGENT_LEDGER_SUMMARY_MAX, scrubCtx);
     if (!surface || !summary) {
-      return { ok: false, code: "invalid", message: "Both --surface and --summary must be non-empty after scrubbing." };
+      return { ok: false, code: "invalid", message: "Summary (and --surface when provided) must be non-empty after scrubbing." };
+    }
+
+    // Scrub local repo/branch/user/host identifiers out of explicit `--key`
+    // before slug normalization; when `--key` is omitted, derive a deterministic
+    // collision-resistant slug strictly from the already-scrubbed text.
+    const rawKey = typeof input.key === "string" ? input.key.trim() : "";
+    let key: string;
+    if (rawKey) {
+      const scrubbedKeyRaw = scrubAgentLedgerText(rawKey, AGENT_LEDGER_SUMMARY_MAX, scrubCtx) ?? "";
+      key = normalizeAgentLedgerKey(scrubbedKeyRaw.replace(/<(?:repo|branch|user|host|path|email|ip|url)>/g, "redacted"));
+      if (!key) {
+        return { ok: false, code: "invalid", message: "Invalid --key slug." };
+      }
+    } else {
+      key = deriveScrubbedLedgerKey(surface, summary);
     }
 
     const wish = scrubAgentLedgerText(input.wish, AGENT_LEDGER_WISH_MAX, scrubCtx);
@@ -542,7 +570,7 @@ export function createAgentLedgerAccount(deps: AgentLedgerAccountDeps): AgentLed
     const next: KeptLedgerEntry = {
       sessionId,
       key,
-      category: input.category,
+      category,
       source,
       status,
       severity,

@@ -83,6 +83,8 @@ describe("scrubAgentLedgerText", () => {
 describe("isQuietAgentLedgerCommand & isQuietAgentLedgerToolCall", () => {
   it("matches standalone daex ledger commands across POSIX and PowerShell and refuses compound/injected chains", () => {
     expect(isQuietAgentLedgerCommand('daex ledger record --key prs-flag --category cli --surface prs --summary "hi"')).toBe(true);
+    expect(isQuietAgentLedgerCommand('daex ledger record "daex prs create failed on --body-file"')).toBe(true);
+    expect(isQuietAgentLedgerCommand('daex ledger log "sidebar lagged when switching lanes"')).toBe(true);
     expect(isQuietAgentLedgerCommand("daex ledger --help")).toBe(true);
     expect(isQuietAgentLedgerCommand('"$DAEX_CLI_PATH" ledger update --key k --category cli --surface s --summary "ok"')).toBe(true);
     expect(isQuietAgentLedgerCommand('& "$env:DAEX_CLI_PATH" ledger list')).toBe(true);
@@ -174,8 +176,35 @@ describe("createAgentLedgerAccount", () => {
     }
     expect(ledger.listSession("s1")[0]?.summary).not.toContain("secret-repo");
 
+    // 1-arg summary-only recording derives a scrubbed, deterministic, collision-resistant key
+    const auto1 = ledger.record({
+      sessionId: "s-auto",
+      summary: "daex prs create failed inside secret-repo with unknown flag A",
+      scrubContext: { repoName: "secret-repo" },
+    });
+    const auto1Dup = ledger.record({
+      sessionId: "s-auto",
+      summary: "daex prs create failed inside secret-repo with unknown flag A",
+      scrubContext: { repoName: "secret-repo" },
+    });
+    const auto2 = ledger.record({
+      sessionId: "s-auto",
+      summary: "daex prs create failed inside secret-repo with unknown flag B",
+      scrubContext: { repoName: "secret-repo" },
+    });
+    expect(auto1.ok && auto1Dup.ok && auto2.ok).toBe(true);
+    if (auto1.ok && auto1Dup.ok && auto2.ok) {
+      expect(auto1.key).not.toContain("secret-repo");
+      expect(auto1Dup.key).toBe(auto1.key);
+      expect(auto1Dup.hitCount).toBe(2);
+      expect(auto2.key).not.toBe(auto1.key);
+    }
+    const autoEntry = ledger.listSession("s-auto").find((e) => auto1.ok && e.key === auto1.key);
+    expect(autoEntry?.category).toBe("other");
+    expect(autoEntry?.surface).toBe("daex");
+
     const flushed = await ledger.flush();
-    expect(flushed).toEqual({ sent: 1, remaining: 0 });
+    expect(flushed).toEqual({ sent: 3, remaining: 0 });
     expect(uploaded).toHaveLength(1);
     expect(uploaded[0]?.expectedUserId).toBe("user_one");
     expect(uploaded[0]?.machineKey).toBe("machine-1");

@@ -113,15 +113,18 @@ export async function handleAgentLedgerRpc(deps: AgentLedgerRpcDeps): Promise<un
         "ledger.record requires an active chat session or --session <id>.",
       );
     }
-    const key = typeof args.key === "string" ? args.key.trim() : "";
+    const key = typeof args.key === "string" && args.key.trim() ? args.key.trim() : null;
     const category = args.category;
-    const surface = typeof args.surface === "string" ? args.surface.trim() : "";
+    const surface = typeof args.surface === "string" && args.surface.trim() ? args.surface.trim() : null;
     const summary = typeof args.summary === "string" ? args.summary.trim() : "";
-    if (!key || !isAgentLedgerCategory(category) || !surface || !summary) {
+    if (!summary) {
       throw new JsonRpcError(
         JsonRpcErrorCode.invalidParams,
-        "ledger.record requires --key, valid --category, --surface, and --summary.",
+        "ledger.record requires a non-empty summary.",
       );
+    }
+    if (category !== undefined && !isAgentLedgerCategory(category)) {
+      throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "Invalid ledger --category.");
     }
     if (args.source !== undefined && !isAgentLedgerSource(args.source)) {
       throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "Invalid ledger --source.");
