@@ -4,6 +4,7 @@ import path from "node:path";
 import type { DatabaseSync as DatabaseSyncType } from "node:sqlite";
 
 import { DB_COMPAT_LEVEL, LEGACY_DB_COMPAT_LEVEL } from "../../../shared/releaseCompat";
+import { scrubFreeTextThenCut } from "../../../shared/sentry/scrub";
 import { compareUpdateVersions } from "../../../shared/updateVersions";
 import type { Logger } from "../logging/logger";
 import { canonicalizePosixPath, pathKey } from "../shared/pathCompare";
@@ -69,13 +70,21 @@ export function dbCompatRecordPath(dbPath: string): string {
 }
 
 /** Captures `<db>.compat.json` before a restore swap without aborting on an unreadable existing file. */
-export function readRawDbCompatRecord(dbPath: string): RawDbCompatSnapshot {
+export function readRawDbCompatRecord(
+  dbPath: string,
+  logger?: Pick<Logger, "warn">,
+): RawDbCompatSnapshot {
   try {
     return { kind: "present", raw: fs.readFileSync(dbCompatRecordPath(dbPath), "utf8") };
   } catch (error) {
-    return (error as NodeJS.ErrnoException)?.code === "ENOENT"
-      ? { kind: "absent" }
-      : { kind: "unreadable" };
+    const code = (error as NodeJS.ErrnoException)?.code ?? null;
+    if (code === "ENOENT") return { kind: "absent" };
+    logger?.warn("db.compat_record_unreadable", {
+      dbPath: scrubFreeTextThenCut(dbPath, 300),
+      code,
+      error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 300),
+    });
+    return { kind: "unreadable" };
   }
 }
 
@@ -94,8 +103,9 @@ export function restoreRawDbCompatRecord(
       return true;
     } catch (error) {
       logger.error("db.compat_record_restore_failed", {
-        dbPath,
-        error: error instanceof Error ? error.message : String(error),
+        dbPath: scrubFreeTextThenCut(dbPath, 300),
+        code: (error as NodeJS.ErrnoException)?.code ?? null,
+        error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 300),
       });
       return false;
     }
@@ -236,12 +246,12 @@ function writeRawRecordFile(
     writeFileAtomic(target, payload, { fsync: true, mode: 0o600, renameOnly: true });
   } catch (error) {
     logger.error(meta.event, {
-      dbPath,
+      dbPath: scrubFreeTextThenCut(dbPath, 300),
       ...(meta.appVersion !== undefined ? { appVersion: meta.appVersion } : {}),
       ...(meta.cleanOpen !== undefined ? { cleanOpen: meta.cleanOpen } : {}),
       ...(meta.level !== undefined ? { level: meta.level } : {}),
       code: (error as NodeJS.ErrnoException)?.code ?? null,
-      error: error instanceof Error ? error.message : String(error),
+      error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 300),
     });
     return { ok: false, error };
   }

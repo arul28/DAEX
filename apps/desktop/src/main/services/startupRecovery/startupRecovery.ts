@@ -23,6 +23,7 @@ import {
 } from "./databaseCopies";
 import { chooseGoBackPlan, type GoBackPlan } from "./goBackPlan";
 import { BRAND } from "../../../shared/brand";
+import { scrubFreeTextThenCut } from "../../../shared/sentry/scrub";
 
 /**
  * The "ADE could not start" window: what makes it appear, and "Go back to the
@@ -350,7 +351,7 @@ export function createStartupRecovery(deps: StartupRecoveryDeps) {
         reason,
         fromVersion: runningVersion,
         toVersion: pending.target.targetVersion,
-        error: errorText(error),
+        error: scrubFreeTextThenCut(errorText(error), 300),
       });
     }
     if (ok && pending.undoWentBack) {
@@ -362,13 +363,15 @@ export function createStartupRecovery(deps: StartupRecoveryDeps) {
           reason,
           fromVersion: runningVersion,
           toVersion: pending.target.targetVersion,
-          error: errorText(error),
+          error: scrubFreeTextThenCut(errorText(error), 300),
         });
       }
     }
     lastBeforeInstallRollbackOk = ok;
     if (ok) {
-      logger.info("startupRecovery.before_install_rolled_back", {
+      // Warn-level so Sentry Logs + breadcrumbs record every handoff abort that
+      // forced a beforeInstall rollback in the field.
+      logger.warn("startupRecovery.before_install_rolled_back", {
         reason,
         fromVersion: runningVersion,
         toVersion: pending.target.targetVersion,

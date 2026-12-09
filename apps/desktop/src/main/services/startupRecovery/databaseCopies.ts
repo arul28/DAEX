@@ -23,6 +23,7 @@ import {
 } from "../state/dbCompatRecord";
 import { parseDatabaseCopyName, versionLabel, type GoBackPlan } from "./goBackPlan";
 import { BRAND } from "../../../shared/brand";
+import { scrubFreeTextThenCut } from "../../../shared/sentry/scrub";
 
 /**
  * The database copies on this computer, and the two things done with them:
@@ -249,11 +250,17 @@ function canonicalPath(filePath: string): string {
   }
 }
 
-function findLinuxProcHolders(targetPaths: readonly string[]): number[] | null {
+function findLinuxProcHolders(
+  targetPaths: readonly string[],
+  logger: Pick<Logger, "warn">,
+): number[] | null {
   let entries: string[];
   try {
     entries = fs.readdirSync("/proc");
-  } catch {
+  } catch (error) {
+    logger.warn("startupRecovery.proc_fd_scan_failed", {
+      error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 300),
+    });
     return null;
   }
   const targets = new Set<string>();
@@ -313,7 +320,7 @@ export function findOpenDatabaseHolders(
   if (existing.length === 0) return [];
   let procChecked = false;
   if (platform === "linux") {
-    const procHolders = findLinuxProcHolders(existing);
+    const procHolders = findLinuxProcHolders(existing, logger);
     if (procHolders !== null) {
       procChecked = true;
       if (procHolders.length > 0) return procHolders;
@@ -339,7 +346,7 @@ export function findOpenDatabaseHolders(
     if (!procChecked || errObj?.code !== "ENOENT") {
       logger.warn("startupRecovery.database_holder_check_unavailable", {
         platform,
-        error: error instanceof Error ? error.message : String(error),
+        error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 300),
       });
     }
     return [];
@@ -394,7 +401,7 @@ export function restoreDatabaseCopies(args: {
   if (holderCheck.holders.length > 0) {
     logger.warn("startupRecovery.database_held_open", {
       pids: holderCheck.holders,
-      paths: holderCheck.paths,
+      pathCount: holderCheck.paths.length,
     });
     throw new DatabaseRestoreError(
       `${BRAND.NAME} couldn't put your data back because another process (PID ${holderCheck.holders.join(", ")}) still has a database open.`,
@@ -408,7 +415,7 @@ export function restoreDatabaseCopies(args: {
     const copyParts = existingParts(entry.copy.path);
     const keptAs = liveParts.length > 0 ? keepPathFor(dbPath, plan.targetVersion, runningVersion) : null;
     try {
-      const previousCompatRaw = readRawDbCompatRecord(dbPath);
+      const previousCompatRaw = readRawDbCompatRecord(dbPath, logger);
       if (keptAs) moveDatabaseFiles(dbPath, keptAs, liveParts);
       try {
         moveDatabaseFiles(entry.copy.path, dbPath, copyParts);
@@ -466,7 +473,7 @@ export function restoreDatabaseCopies(args: {
     const rolledBack = compatRestored && movesRolledBack;
     logger.error("startupRecovery.database_compat_write_failed", {
       rolledBack,
-      error: message,
+      error: scrubFreeTextThenCut(message, 300),
     });
     throw new DatabaseRestoreError(
       `${BRAND.NAME} couldn't record the restored database version: ${message}`,
@@ -497,7 +504,7 @@ export function undoDatabaseRestore(args: {
   if (holderCheck.holders.length > 0) {
     logger.error("startupRecovery.database_undo_held_open", {
       pids: holderCheck.holders,
-      paths: holderCheck.paths,
+      pathCount: holderCheck.paths.length,
     });
     return false;
   }
@@ -517,8 +524,11 @@ export function undoDatabaseRestore(args: {
             if (restoredParts.length > 0) {
               try {
                 moveDatabaseFiles(entry.restoredFrom, entry.dbPath, restoredParts);
-              } catch {
-                // Best-effort compensation; outer catch records failure.
+              } catch (compError) {
+                logger.error("startupRecovery.database_undo_compensation_failed", {
+                  dbPath: scrubFreeTextThenCut(entry.dbPath, 300),
+                  error: scrubFreeTextThenCut(compError instanceof Error ? compError.message : String(compError), 300),
+                });
               }
             }
             throw moveBackError;
@@ -536,9 +546,8 @@ export function undoDatabaseRestore(args: {
     } catch (error) {
       ok = false;
       logger.error("startupRecovery.database_restore_roll_forward_failed", {
-        dbPath: entry.dbPath,
-        keptAs: entry.keptAs,
-        error: error instanceof Error ? error.message : String(error),
+        dbPath: scrubFreeTextThenCut(entry.dbPath, 300),
+        error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 300),
       });
     }
   }

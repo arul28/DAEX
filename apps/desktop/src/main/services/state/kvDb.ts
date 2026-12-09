@@ -2828,8 +2828,13 @@ function replayDeferredColumnChanges(db: DatabaseSyncType, logger: Logger): void
                 [sibling.changeKey],
               );
             }
-          } catch {
-            // Corrupt sibling JSON will be dropped on its own replay turn.
+          } catch (siblingError) {
+            // Corrupt sibling JSON will be dropped on its own replay turn; log
+            // loudly once rather than swallowing silently.
+            logger.warn("sync.deferred_tombstone_sibling_parse_failed", {
+              table: row.tableName,
+              err: String(siblingError),
+            });
           }
         }
       }
@@ -6173,9 +6178,13 @@ async function openKvDbOnce(
           if (!hasIncomingTable(rawChange.table)) {
             if (isRetiredIncomingSyncTable(rawChange.table)) continue;
             if (!isDeferrableSyncTableName(rawChange.table)) {
-              logger.warn("sync.invalid_unknown_table_skipped", {
-                table: typeof rawChange.table === "string" ? rawChange.table.slice(0, 64) : typeof rawChange.table,
-              });
+              const invalidKey = `invalid:${typeof rawChange.table === "string" ? rawChange.table.slice(0, 64) : typeof rawChange.table}`;
+              if (!deferredUnknownSyncTables.has(invalidKey) && deferredUnknownSyncTables.size < 64) {
+                deferredUnknownSyncTables.add(invalidKey);
+                logger.warn("sync.invalid_unknown_table_skipped", {
+                  table: typeof rawChange.table === "string" ? rawChange.table.slice(0, 64) : typeof rawChange.table,
+                });
+              }
               continue;
             }
             // A table this build does not have yet (a newer peer added it, or

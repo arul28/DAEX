@@ -55,8 +55,12 @@ describe("dbCompatRecord write failure safety", () => {
     expect(written).toBeNull();
     expect(logger.error).toHaveBeenCalledWith(
       "db.compat_record_write_failed",
-      expect.objectContaining({ dbPath, appVersion: "1.2.142-beta.3", cleanOpen: true }),
+      expect.objectContaining({ appVersion: "1.2.142-beta.3", cleanOpen: true }),
     );
+    // Ensure paths in Sentry-mirrored error metadata are scrubbed of raw filesystem paths.
+    const loggedMeta = (logger.error as ReturnType<typeof vi.fn>).mock.calls[0]?.[1] as Record<string, unknown>;
+    expect(String(loggedMeta.dbPath)).not.toContain(dir);
+    expect(String(loggedMeta.error)).not.toContain(dir);
     // Must never appear "never opened on this version" (prevents cr-sqlite db_version rewind).
     expect(isDatabaseOpenedOnVersion(dbPath, "1.2.142-beta.3")).toBe(true);
     expect(isDatabaseOpenedOnVersion(dbPath, "1.2.141")).toBe(false);

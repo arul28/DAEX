@@ -8,6 +8,7 @@ import {
   resolveDefaultAdeHome,
 } from "../../../shared/adeDirNames";
 import { DEFAULT_AUTO_UPDATE_PREFERENCES } from "../../../shared/types/core";
+import { scrubFreeTextThenCut } from "../../../shared/sentry/scrub";
 import {
   bareSemverOrNull,
   normalizeUpdateTrack,
@@ -68,8 +69,16 @@ function isPolicyObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === "object" && !Array.isArray(value));
 }
 
-export function readUpdatePolicy(env: NodeJS.ProcessEnv = process.env): UpdatePolicyRecord {
+export function readUpdatePolicy(
+  env: NodeJS.ProcessEnv = process.env,
+  logger?: Pick<Logger, "warn">,
+): UpdatePolicyRecord {
   const recovered = readJsonWithRecovery(updatePolicyFilePath(env), isPolicyObject);
+  if (recovered.source === "previous") {
+    logger?.warn("startupRecovery.update_policy_recovered_from_lkg", {});
+  } else if (recovered.source === "unrecoverable") {
+    logger?.warn("startupRecovery.update_policy_unrecoverable", {});
+  }
   if (recovered.value === null) return { schema: 1, skippedVersions: [] };
   return parseUpdatePolicy(recovered.value);
 }
@@ -90,11 +99,12 @@ export function recordWentBackInUpdatePolicy(args: {
   minCompatLevel?: number;
   reason?: string;
   env?: NodeJS.ProcessEnv;
+  logger?: Pick<Logger, "warn">;
   now?: () => Date;
 }): UpdatePolicyRecord {
   const env = args.env ?? process.env;
   const nowIso = (args.now ?? (() => new Date()))().toISOString();
-  const current = readUpdatePolicy(env);
+  const current = readUpdatePolicy(env, args.logger);
   const next = upsertSkippedVersionInPolicy(
     current,
     {
@@ -127,8 +137,9 @@ function readTrackFile(
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
       logger.warn("startupRecovery.update_track_read_failed", {
-        filePath,
-        error: error instanceof Error ? error.message : String(error),
+        filePath: scrubFreeTextThenCut(filePath, 300),
+        code: (error as NodeJS.ErrnoException)?.code ?? null,
+        error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 300),
       });
     }
     return null;
@@ -146,8 +157,8 @@ function readTrackFile(
     };
   } catch (error) {
     logger.warn("startupRecovery.update_track_read_failed", {
-      filePath,
-      error: error instanceof Error ? error.message : String(error),
+      filePath: scrubFreeTextThenCut(filePath, 300),
+      error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 300),
     });
     return null;
   }
@@ -206,7 +217,7 @@ export function recordMachineWentBack(args: {
   fromVersion: string;
   toVersion: string;
   targetLevel?: number;
-  logger: Pick<Logger, "info" | "warn">;
+  logger: Pick<Logger, "info" | "warn" | "error">;
   env?: NodeJS.ProcessEnv;
   now?: () => Date;
 }): () => void {
@@ -243,10 +254,10 @@ export function recordMachineWentBack(args: {
     });
     logger.info("startupRecovery.automatic_install_paused", { fromVersion, toVersion, wasOn: automaticInstall });
   } catch (error) {
-    logger.warn("startupRecovery.went_back_state_write_failed", {
+    logger.error("startupRecovery.went_back_state_write_failed", {
       fromVersion,
       toVersion,
-      error: error instanceof Error ? error.message : String(error),
+      error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 300),
     });
   }
 
@@ -271,10 +282,10 @@ export function recordMachineWentBack(args: {
       });
     }
   } catch (error) {
-    logger.warn("startupRecovery.update_track_write_failed", {
+    logger.error("startupRecovery.update_track_write_failed", {
       fromVersion,
       toVersion,
-      error: error instanceof Error ? error.message : String(error),
+      error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 300),
     });
   }
 
@@ -287,13 +298,14 @@ export function recordMachineWentBack(args: {
       toVersion,
       minCompatLevel: targetLevel,
       env,
+      logger,
       now,
     });
   } catch (error) {
-    logger.warn("startupRecovery.update_policy_write_failed", {
+    logger.error("startupRecovery.update_policy_write_failed", {
       fromVersion,
       toVersion,
-      error: error instanceof Error ? error.message : String(error),
+      error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 300),
     });
   }
 
@@ -303,9 +315,9 @@ export function recordMachineWentBack(args: {
       try {
         restoreRawFile(entry.path, entry.snapshot);
       } catch (error) {
-        logger.warn("startupRecovery.went_back_file_restore_failed", {
-          filePath: entry.path,
-          error: error instanceof Error ? error.message : String(error),
+        logger.error("startupRecovery.went_back_file_restore_failed", {
+          filePath: scrubFreeTextThenCut(entry.path, 300),
+          error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 300),
         });
         if (!firstError) firstError = error;
       }

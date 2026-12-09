@@ -6,6 +6,7 @@ import {
   type UpdateTrack,
 } from "../../../shared/updateTrack";
 import { compareUpdateVersions } from "../../../shared/updateVersions";
+import { scrubFreeTextThenCut } from "../../../shared/sentry/scrub";
 import type { Logger } from "../logging/logger";
 
 /**
@@ -91,7 +92,7 @@ export function createTrackFeedPolicy(args: {
         if (denied && compareUpdateVersions(version, denied) === 0) return true;
       }
     } catch (error) {
-      logger.warn("autoUpdate.policy_read_failed", { message: errorText(error) });
+      logger.warn("autoUpdate.policy_read_failed", { message: scrubFreeTextThenCut(errorText(error), 300) });
     }
     return false;
   };
