@@ -11,6 +11,7 @@ import {
 } from "./clerkFrontendApi";
 import { runClerkCaptcha, signUpNeedsCaptcha } from "./clerkCaptcha";
 import { captureError } from "../../../shared/sentry/capture";
+import { forgetWebGravityAttribution } from "../preConnectAnalytics";
 
 /**
  * What ADE's own sign-in card needs to run a Clerk sign-in on its page.
@@ -47,7 +48,13 @@ export type ClerkSignInSetup = {
    * suggestion: the account server's Clerk webhook keeps a value only when it
    * is on its own closed list (`signupOrigin` in signupAnalytics.ts).
    */
-  signupOrigin?: { surface: "web_client" | "desktop" | "cli"; source?: string | null; entry?: string | null };
+  signupOrigin?: {
+    surface: "web_client" | "desktop" | "cli";
+    source?: string | null;
+    entry?: string | null;
+    /** The kept Gravity ad click (`?daex_gr=` form, `webGravityAttribution`); the account server checks it again. */
+    gravity?: string | null;
+  };
 };
 
 export type ClerkSignInStep =
@@ -117,6 +124,7 @@ function signupMetadataParam(origin: ClerkSignInSetup["signupOrigin"]): { unsafe
       daex_signup_surface: origin.surface,
       ...(origin.source ? { daex_signup_source: origin.source } : {}),
       ...(origin.entry ? { daex_signup_entry: origin.entry } : {}),
+      ...(origin.gravity ? { daex_gr: origin.gravity } : {}),
     }),
   };
 }
@@ -168,6 +176,8 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
     setStep({ kind: "finishing", message: "Signing you in…" });
     try {
       if (sessionId) await api.touchSession(sessionId);
+      // The kept ad click served this sign-up, or this person already had an account: it is not used again.
+      forgetWebGravityAttribution();
       await setupRef.current.finish((url) => api.decorateNavigationUrl(url));
     } catch (cause) {
       finishedRef.current = false;

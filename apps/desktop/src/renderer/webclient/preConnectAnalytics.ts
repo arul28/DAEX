@@ -24,8 +24,20 @@
  * It also keeps the marketing site's first-touch source (`?daex_src=`, a slug)
  * and the site button that opened the web app (`?daex_entry=`, a slug) for the
  * account sign-up, which passes them to Clerk as suggestions the account
- * server checks against its own lists.
+ * server checks against its own lists. Likewise the Gravity ad click that
+ * brought the person (`?daex_gr=` from the site, or Gravity's own click
+ * parameters when an ad lands here directly; `gravityAttribution.ts`), under the
+ * same consent plus Global Privacy Control, for the account server to report
+ * that sign-up to Gravity.
  */
+import {
+  decodeGravityAttribution,
+  encodeGravityAttribution,
+  GRAVITY_ATTRIBUTION_PARAM,
+  GRAVITY_CLICK_PARAMS,
+  gravityClickFromSearch,
+  sanitizeGravityAttribution,
+} from "../../shared/gravityAttribution";
 import { resolveReleaseChannel } from "../../shared/packageChannel";
 import { webClientVersion } from "../lib/webClientMode";
 
@@ -38,6 +50,7 @@ const SIGNUP_SOURCE_KEY = "ade:web-signup-source";
 const SIGNUP_SOURCE_PARAM = "daex_src";
 const SIGNUP_ENTRY_KEY = "ade:web-signup-entry";
 const SIGNUP_ENTRY_PARAM = "daex_entry";
+const GRAVITY_ATTRIBUTION_KEY = "ade:web-gravity-attribution";
 /** A site button counts for a sign-up within this long of the click. */
 const SIGNUP_ENTRY_TTL_MS = 7 * 24 * 60 * 60_000;
 const FIRST_PARTY_HOSTS = new Set(["app.ade-app.dev", "app.daex.dev"]);
@@ -441,9 +454,14 @@ export function rememberSignupSourceFromUrl(): void {
   }
   const source = url.searchParams.get(SIGNUP_SOURCE_PARAM);
   const entry = url.searchParams.get(SIGNUP_ENTRY_PARAM);
-  if (source === null && entry === null) return;
+  const gravity = rememberGravityAttributionFromUrl(url);
+  if (source === null && entry === null && !gravity) return;
   url.searchParams.delete(SIGNUP_SOURCE_PARAM);
   url.searchParams.delete(SIGNUP_ENTRY_PARAM);
+  if (gravity) {
+    url.searchParams.delete(GRAVITY_ATTRIBUTION_PARAM);
+    for (const key of GRAVITY_CLICK_PARAMS) url.searchParams.delete(key);
+  }
   try {
     window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
   } catch {
@@ -475,6 +493,63 @@ export function webSignupEntry(): string | null {
     return parsed.entry;
   } catch {
     return null;
+  }
+}
+
+/** Gravity measurement needs the same consent, and no Global Privacy Control signal. */
+function gravityAllowed(): boolean {
+  if (!allowed()) return false;
+  return !(typeof navigator !== "undefined" && (navigator as Navigator & { globalPrivacyControl?: boolean }).globalPrivacyControl === true);
+}
+
+/**
+ * Keeps the Gravity ad click on this address: `?daex_gr=` from the marketing
+ * site, else Gravity's own click parameters when an ad landed here directly.
+ * A newer click replaces an older one. Answers whether the address carried
+ * any (so the caller takes them off the address bar), kept or not.
+ */
+function rememberGravityAttributionFromUrl(url: URL): boolean {
+  const carried = url.searchParams.get(GRAVITY_ATTRIBUTION_PARAM);
+  const direct = GRAVITY_CLICK_PARAMS.some((key) => url.searchParams.has(key));
+  if (carried === null && !direct) return false;
+  if (!gravityAllowed()) return true;
+  const now = Date.now();
+  const attribution = carried !== null
+    ? decodeGravityAttribution(carried, now)
+    : sanitizeGravityAttribution({
+      click: gravityClickFromSearch(url.search),
+      capturedAt: now,
+      landingUrl: `${url.origin}${url.pathname}`,
+    }, now);
+  if (!attribution) return true;
+  try {
+    storage()?.setItem(GRAVITY_ATTRIBUTION_KEY, encodeGravityAttribution(attribution));
+  } catch {
+    // Without storage the sign-up carries no click.
+  }
+  return true;
+}
+
+/** The kept Gravity ad click (`?daex_gr=` form), for the sign-up's metadata; the account server checks it again. */
+export function webGravityAttribution(): string | null {
+  if (!gravityAllowed()) return null;
+  try {
+    const value = storage()?.getItem(GRAVITY_ATTRIBUTION_KEY) ?? null;
+    if (!value) return null;
+    if (decodeGravityAttribution(value, Date.now())) return value;
+    storage()?.removeItem(GRAVITY_ATTRIBUTION_KEY);
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/** A finished sign-in or sign-up used the kept click (or the person already had an account): it is not used again. */
+export function forgetWebGravityAttribution(): void {
+  try {
+    storage()?.removeItem(GRAVITY_ATTRIBUTION_KEY);
+  } catch {
+    // Nothing kept.
   }
 }
 

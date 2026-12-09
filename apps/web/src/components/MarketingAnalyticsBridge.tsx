@@ -21,6 +21,13 @@ import {
 import { markMarketingReplayRoute, syncMarketingReplay } from "../lib/marketingReplay";
 import { LINKS } from "../lib/links";
 import { decorateWebClientLink } from "../lib/signupSource";
+import {
+  captureGravityClickFromUrl,
+  decorateWebClientLinkWithGravity,
+  forgetGravityAttribution,
+  loadGravityPixel,
+  refreshGravityAttributionSoon,
+} from "../lib/gravityPixel";
 
 /** Session replay starts once the page is idle, so the SDK never competes with first paint. */
 function whenIdle(run: () => void): () => void {
@@ -38,9 +45,15 @@ export function MarketingAnalyticsBridge() {
 
   useEffect(() => {
     installMarketingAnalyticsPreferenceApi();
+    // Gravity ad measurement (`gravityPixel.ts`): the click on the landing URL first, then the Pixel.
+    captureGravityClickFromUrl();
+    loadGravityPixel();
+    const cancelGravityRefresh = refreshGravityAttributionSoon();
     const cancelReplayStart = whenIdle(syncMarketingReplay);
-    const offPreference = onMarketingAnalyticsPreferenceChange(() => {
+    const offPreference = onMarketingAnalyticsPreferenceChange((enabled) => {
       syncMarketingReplay();
+      if (enabled) loadGravityPixel();
+      else forgetGravityAttribution();
     });
     // Replay waits for a person (link scanners load pages too), then starts.
     const offVerified = onMarketingVisitorVerified(syncMarketingReplay);
@@ -49,6 +62,8 @@ export function MarketingAnalyticsBridge() {
       if (!(event.target instanceof Element)) return;
       // A link into the web app carries the first-touch slug, for a sign-up there.
       decorateWebClientLink(event.target, LINKS.webClient, isMarketingAnalyticsEnabled());
+      // …and the Gravity ad click that brought this visitor, for that sign-up.
+      decorateWebClientLinkWithGravity(event.target, LINKS.webClient);
       routeMarketingAnalyticsClick(event.target, window.location.pathname, {
         captureCta: captureMarketingCta,
         captureFeature: captureMarketingFeature,
@@ -64,6 +79,7 @@ export function MarketingAnalyticsBridge() {
     window.addEventListener("error", onError);
     window.addEventListener("unhandledrejection", onUnhandledRejection);
     return () => {
+      cancelGravityRefresh();
       cancelReplayStart();
       offPreference();
       offVerified();

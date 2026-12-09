@@ -44,6 +44,8 @@ import { accountDistinctId, uuidFromSeed } from "./sinkUtils";
 import { verifyWebhookSignature } from "./webhookSignature";
 import { handleClerkEmailCreated } from "./newDeviceEmail";
 import { scheduleWelcomeEmail } from "./welcomeEmail";
+import type { CloudWaitUntil } from "./cloud/analytics";
+import { recordGravitySignupAttribution, reportGravityConversion, type GravityAdvertiserEnv } from "./cloud/gravityAdvertiser";
 
 /** `RelayAccountPurgeEnv`: a `user.deleted` also removes the account's vault and settings on the push relay. */
 export type SignupAnalyticsEnv = RelayAccountPurgeEnv & Partial<Omit<GithubAppEnv, "DB">> & Partial<Omit<MachineGrantRevokeEnv, "DB">> & {
@@ -65,6 +67,11 @@ export type SignupAnalyticsEnv = RelayAccountPurgeEnv & Partial<Omit<GithubAppEn
   RESEND_API_KEY?: string;
   CLOUD_ALERT_EMAIL?: string;
   BILLING_RETURN_ORIGIN?: string;
+  /** A sign-up a Gravity ad brought is reported to Gravity (`cloud/gravityAdvertiser.ts`). */
+  GRAVITY_ADVERTISER_API_KEY?: string;
+  GRAVITY_ADVERTISER?: string;
+  GRAVITY_ADVERTISER_TEST_CODE?: string;
+  WEB_CLIENT_ORIGIN?: string;
 };
 
 const ROUTE = "/webhooks/clerk";
@@ -163,6 +170,33 @@ export function signupOrigin(data: ClerkUserData | undefined): { surface: string
   };
 }
 
+/**
+ * A sign-up that a Gravity ad brought (the web app passed the ad click as
+ * `unsafe_metadata.daex_gr`): the click is kept and the sign-up reported to
+ * Gravity (`cloud/gravityAdvertiser.ts`). Every other sign-up: nothing. Never
+ * fails the webhook; a retried delivery keeps the first click and the same event.
+ */
+async function reportGravitySignup(
+  env: GravityAdvertiserEnv,
+  waitUntil: CloudWaitUntil,
+  userId: string,
+  data: ClerkUserData | undefined,
+  signupIp: string | null,
+  createdAtMs: number,
+): Promise<void> {
+  const metadata = typeof data?.unsafe_metadata === "object" && data.unsafe_metadata !== null
+    ? data.unsafe_metadata as Record<string, unknown>
+    : {};
+  if (metadata.daex_gr === undefined) return;
+  try {
+    const kept = await recordGravitySignupAttribution(env, { userId, encoded: metadata.daex_gr, signupIp, signedUpAtMs: createdAtMs });
+    if (!kept) return;
+    await reportGravityConversion(env, waitUntil, { userId, eventName: "CompleteRegistration", eventKey: "signup", eventTimeMs: createdAtMs });
+  } catch (error) {
+    reportCloudFailure("cloud.gravity_advertiser.signup_failed", { message: error instanceof Error ? error.message : "unknown" }, "signup");
+  }
+}
+
 /** The body as text, or null past `MAX_BODY_BYTES`; stops reading once it is over. */
 async function readBoundedBody(request: Request): Promise<string | null> {
   const declared = Number(request.headers.get("content-length") ?? "");
@@ -197,6 +231,7 @@ function json(status: number, body: Record<string, unknown>): Response {
 export async function handleSignupAnalyticsRequest(
   request: Request,
   env: SignupAnalyticsEnv,
+  waitUntil?: CloudWaitUntil,
 ): Promise<Response> {
   if (request.method !== "POST") return json(405, { error: "method_not_allowed" });
   const secret = env.CLERK_WEBHOOK_SIGNING_SECRET?.trim();
@@ -322,6 +357,7 @@ export async function handleSignupAnalyticsRequest(
     const ipHash = await recordSignupIp({ DB: env.DB, CLOUD_CHAT_MASTER_KEY: env.CLOUD_CHAT_MASTER_KEY }, userId, signupClientIp(payload), createdAtMs);
     // The owner hears of a burst from one address at once (alert only, nobody is held).
     if (ipHash) await alertSignupBurst({ ...env, DB: env.DB }, userId, ipHash, Date.now());
+    await reportGravitySignup({ ...env, DB: env.DB }, waitUntil, userId, payload.data, signupClientIp(payload), createdAtMs);
   }
   if (!analyticsToken) return payload.type === "user.deleted" ? json(200, { deleted: true }) : json(503, { error: "not_configured" });
 

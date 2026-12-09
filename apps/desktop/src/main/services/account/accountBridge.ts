@@ -88,7 +88,7 @@ import {
   sendLaneShareDirectoryRequest,
 } from "../../../../../ade-cli/src/services/sync/laneShareGrantService";
 import { BRAND } from "../../../shared/brand";
-import { withWebSignInSurface } from "../../../shared/webClientUrl";
+import { withSiteAttributionHop, withWebSignInSurface } from "../../../shared/webClientUrl";
 
 type AccountBridgeOptions = {
   /** Resolves the active project root so CLERK_* project secrets win config. */
@@ -915,7 +915,8 @@ export function createAccountBridge(options: AccountBridgeOptions): AccountBridg
       // A sign-up on that page records this app as where it came from.
       return service().startLogin().then((started) => ({
         ...started,
-        authorizeUrl: withWebSignInSurface(started.authorizeUrl, "desktop"),
+        // Through daex.dev first, so a sign-up after a Gravity ad on the site is counted (`withSiteAttributionHop`).
+        authorizeUrl: withSiteAttributionHop(withWebSignInSurface(started.authorizeUrl, "desktop")),
       }));
     },
 

@@ -10,7 +10,8 @@ import { accountEmail, sendCloudEmail } from "./email";
 import { json } from "./http";
 import { cloudReturnPageHtml } from "./returnPage";
 import { checkPlanCleanupPick, planCleanupFor, planCleanupTargetOf, recordPlanCleanupPick, waitingPlanOf, warnPlanCleanupAhead } from "./planCleanup";
-import type { CloudPaidPlanId } from "./plans";
+import { CLOUD_PLANS, type CloudPaidPlanId } from "./plans";
+import { reportGravityConversion } from "./gravityAdvertiser";
 import {
   accountRules,
   applyCloudPlanChange,
@@ -1138,6 +1139,18 @@ async function applyAndAnnounce(env: CloudEnv, before: AccountRow, change: Cloud
   if (plan !== boughtPlanIdOf(before)) {
     logCloud("cloud.plan_changed", { userId: after.user_id, from: boughtPlanIdOf(before), to: plan });
     captureCloudAction(env, waitUntil, after.user_id, { action: "plan_change", plan, origin: options.origin ?? "person" }, `plan:${plan}`, now);
+    // A first paid plan bought by an account a Gravity ad brought (`gravityAdvertiser.ts`; nothing for any other).
+    if (boughtPlanIdOf(before) === "free" && plan !== "free") {
+      await reportGravityConversion(env, waitUntil, {
+        userId: after.user_id,
+        eventName: "Subscribe",
+        eventKey: "first-paid-plan",
+        eventTimeMs: now,
+        value: CLOUD_PLANS[plan].priceUsd,
+        currency: "USD",
+        contentName: `DAEX Cloud ${CLOUD_PLANS[plan].label}`,
+      }, now);
+    }
   }
 }
 

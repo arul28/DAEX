@@ -10,7 +10,7 @@ import {
 } from "../account/client";
 import type { ClerkSignInSetup } from "../account/useClerkSignIn";
 import { createAccountNamespace } from "../adapter/account";
-import { captureWebClientOpened, captureWebPreConnectStep, webSignupEntry, webSignupSource } from "../preConnectAnalytics";
+import { captureWebClientOpened, captureWebPreConnectStep, webGravityAttribution, webSignupEntry, webSignupSource } from "../preConnectAnalytics";
 import { cloudLinkFromSearch, peekCloudLink, stashCloudLink, stripCloudLinkParams } from "./cloudPlanLink";
 import { readPendingTarget, stashPendingTarget } from "./pendingTarget";
 import { ProgressScreen, ScreenShell } from "./ScreenShell";
@@ -52,7 +52,7 @@ function webClerkSignInSetup(accountClient: BrowserAccountClient, resumeOAuth: b
     oauthReturnUrl: `${window.location.origin}${WEB_CLIENT_SIGN_IN_RETURN_PATH}`,
     resumeOAuth,
     landingUrl,
-    signupOrigin: { surface: "web_client", source: webSignupSource(), entry: webSignupEntry() },
+    signupOrigin: { surface: "web_client", source: webSignupSource(), entry: webSignupEntry(), gravity: webGravityAttribution() },
     finish: async (decorate) => {
       await accountClient.startSignIn({ clerkSessionReady: true, decorateAuthorizeUrl: decorate });
     },
@@ -140,7 +140,7 @@ export function WebClientBoot() {
               fresh: handoff.fresh,
               oauthReturnUrl: `${window.location.origin}${WEB_CLIENT_SIGN_IN_RETURN_PATH}?continue=${encodeURIComponent(handoff.continueUrl)}${handoffSurface ? `&surface=${handoffSurface}` : ""}`,
               resumeOAuth: path === WEB_CLIENT_SIGN_IN_RETURN_PATH,
-              ...(handoffSurface ? { signupOrigin: { surface: handoffSurface, source: webSignupSource(), entry: webSignupEntry() } } : {}),
+              ...(handoffSurface ? { signupOrigin: { surface: handoffSurface, source: webSignupSource(), entry: webSignupEntry(), gravity: webGravityAttribution() } } : {}),
               finish: (decorate) => {
                 window.location.assign(decorate(handoff.continueUrl));
               },

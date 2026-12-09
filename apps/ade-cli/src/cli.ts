@@ -266,7 +266,7 @@ import {
 import { USER_BROWSER_TARGET_PREFIX } from "../../desktop/src/shared/userBrowserLabels";
 import { customNotificationProblem, describeCustomNotificationResult } from "../../desktop/src/shared/types/attention";
 import { buildPairingQrPayload } from "../../desktop/src/shared/pairingQr";
-import { buildWebClientPairUrl, withWebSignInSurface } from "../../desktop/src/shared/webClientUrl";
+import { buildWebClientPairUrl, withSiteAttributionHop, withWebSignInSurface } from "../../desktop/src/shared/webClientUrl";
 import { abbreviatePathTail } from "../../desktop/src/shared/pathDisplay";
 import { isUuid } from "../../desktop/src/shared/uuid";
 import { proofCitationMarkdown } from "../../desktop/src/shared/proofCitation";
@@ -46509,9 +46509,10 @@ async function runAccountLogin(
 
     const start = await runAccountAction("startLogin", { projectRoot });
     const sessionId = asString(start.sessionId);
-    // A sign-up on DAEX Web's sign-in page records the CLI as where it came from.
+    // A sign-up on DAEX Web's sign-in page records the CLI as where it came from, and goes through daex.dev
+    // first so a sign-up after a Gravity ad on the site is counted (`withSiteAttributionHop`).
     const startedUrl = asString(start.authorizeUrl);
-    const authorizeUrl = startedUrl ? withWebSignInSurface(startedUrl, "cli") : startedUrl;
+    const authorizeUrl = startedUrl ? withSiteAttributionHop(withWebSignInSurface(startedUrl, "cli")) : startedUrl;
     const expiresAt = asString(start.expiresAt);
     if (!sessionId || !authorizeUrl) {
       throw new CliExecutionError(`${BRAND.NAME} account login did not start.`, { start });

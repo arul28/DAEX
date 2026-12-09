@@ -141,6 +141,20 @@
   // `https://inference.trygravity.ai/v1`). Left unset in every environment
   // until the owner adds the key and turns it on.
   //
+  // SECRET — GRAVITY_ADVERTISER_API_KEY (DAEX as a Gravity advertiser,
+  // src/cloud/gravityAdvertiser.ts)
+  // The key of DAEX's Gravity *advertiser* account (Settings > Organization
+  // there), not the publisher key above. It sends conversions to Gravity's
+  // Conversions API for accounts a Gravity ad brought: the sign-up and the
+  // first paid plan. Gravity gives one unscoped key per account, which can also
+  // create campaigns and spend, so only this Worker holds it. Set out of band,
+  // here and with `--env production`; apply migrations/0110_gravity_advertiser.sql
+  // first. Vars: GRAVITY_ADVERTISER (`on` sends; unset or anything else keeps
+  // the ad clicks and sends nothing), GRAVITY_ADVERTISER_TEST_CODE (optional:
+  // the code Gravity's Events Manager shows on "Start test"; while set, every
+  // conversion goes as a test that Gravity checks and does not store, so set it
+  // only for the test and remove it after).
+  //
   // SECRET — OPENROUTER_FREE_MODELS_KEY (DAEX Free Models' paid fallback,
   // src/cloud/freeModelsFallback.ts)
   // OpenRouter's key: a call Gravity's capacity refused goes there instead,
@@ -446,6 +460,10 @@
         // the models (also the default).
         "GRAVITY_INFERENCE": "all",
         "GRAVITY_INFERENCE_COUNTRIES": "US,CA",
+        // DAEX as a Gravity advertiser (src/cloud/gravityAdvertiser.ts): `on`
+        // sends conversions of accounts a Gravity ad brought, once the secret
+        // GRAVITY_ADVERTISER_API_KEY is set (without it nothing is sent).
+        "GRAVITY_ADVERTISER": "on",
         // DAEX Free Models' paid fallback (src/cloud/freeModelsFallback.ts): the
         // ceiling of the instant `free_models_fallback` setting, which starts
         // off (no row reads off); the owner flips that setting.
