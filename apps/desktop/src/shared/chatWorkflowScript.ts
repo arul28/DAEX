@@ -74,3 +74,63 @@ export function readWorkflowScriptPlan(script: string | null | undefined): ChatW
     lines: script.split(/\r?\n/).length,
   };
 }
+
+/**
+ * Static `phase("…")` / `phase('…')` titles declared in an Antigravity Python
+ * `run_workflow` script, in source order (deduplicated, ignoring `#` comment lines).
+ */
+export function readPythonWorkflowPhases(script: string): string[] {
+  const titles: string[] = [];
+  const seen = new Set<string>();
+  const pattern = /\bphase\(\s*(['"])([^'"\r\n]+)\1\s*\)/g;
+  for (const rawLine of script.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    pattern.lastIndex = 0;
+    let match = pattern.exec(line);
+    while (match) {
+      const title = match[2]!.trim();
+      if (title && !seen.has(title) && titles.length < 50) {
+        seen.add(title);
+        titles.push(title);
+      }
+      match = pattern.exec(line);
+    }
+  }
+  return titles;
+}
+
+/**
+ * Plan + script text extracted from a dynamic workflow tool call — Claude's
+ * `Workflow` (`args.script`) or Antigravity's `run_workflow` (`args.Script`,
+ * `args.Description`). Null for other tools or a `ScriptPath`-only call with
+ * no inline script text.
+ */
+export function readWorkflowToolCallPlan(
+  toolName: string,
+  rawArgs: unknown,
+): (ChatWorkflowScriptPlan & { script: string }) | null {
+  const args = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)
+    ? (rawArgs as Record<string, unknown>)
+    : null;
+  if (!args) return null;
+  if (toolName === "Workflow") {
+    const script = typeof args.script === "string" ? args.script : null;
+    const plan = readWorkflowScriptPlan(script);
+    return plan && script ? { ...plan, script } : null;
+  }
+  if (toolName === "run_workflow") {
+    const script = typeof args.Script === "string" ? args.Script : null;
+    if (!script || !script.trim().length) return null;
+    const description = typeof args.Description === "string" && args.Description.trim().length > 0
+      ? args.Description.trim()
+      : null;
+    return {
+      name: description,
+      phases: readPythonWorkflowPhases(script),
+      lines: script.split(/\r?\n/).length,
+      script,
+    };
+  }
+  return null;
+}

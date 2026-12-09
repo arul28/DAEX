@@ -23,7 +23,7 @@ import {
   type NormalizedSubagentLifecycleEvent,
 } from "../../../shared/chatSubagents";
 import { backgroundCommandLabel } from "../../../shared/chatScheduledWork";
-import { readWorkflowScriptPlan } from "../../../shared/chatWorkflowScript";
+import { readWorkflowToolCallPlan } from "../../../shared/chatWorkflowScript";
 import { redactCommandLine } from "../../../shared/secretRedaction";
 import {
   assistantMessageReactionKey,
@@ -2227,19 +2227,13 @@ function toolResultWebResults(
 }
 
 /**
- * The script a `Workflow` tool call carries, or null for any other call. The
- * tool name is Claude's; the args hold one `script` string whose `meta` block
- * names the run and its phases.
+ * The script a dynamic workflow tool call carries (Claude's `Workflow` or
+ * Antigravity's `run_workflow`), or null for any other call.
  */
 function readWorkflowScriptCall(
   event: Extract<AgentChatEvent, { type: "tool_call" }>,
 ): Omit<WorkflowScriptRenderEvent, "type" | "itemId"> | null {
-  if (event.tool !== "Workflow") return null;
-  const args = readRecord(event.args);
-  const script = typeof args?.script === "string" ? args.script : null;
-  const plan = readWorkflowScriptPlan(script);
-  if (!plan || !script) return null;
-  return { name: plan.name, phases: plan.phases, lines: plan.lines, script };
+  return readWorkflowToolCallPlan(event.tool, event.args);
 }
 
 function buildToolWorkLogEvent(

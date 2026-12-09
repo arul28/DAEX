@@ -1295,14 +1295,15 @@ export const PROVIDER_PROFILES: Readonly<Record<ProviderId, ProviderSurfaceProfi
       subagents: {
         level: "partial",
         via:
-          "agy's conversation logs (direct and nested `invoke_subagent` children) plus native `/swarm` rosters "
+          "agy's conversation logs (direct and nested `invoke_subagent` children), `run_workflow` dynamic workflows "
+          + "(`antigravityWorkflowWork.ts`), and native `/swarm` rosters "
           + "(`brain/<id>/.system_generated/swarm/members.json`) in `antigravityChildWork.ts`; each child's "
           + "thinking, replies and tools from its own log (`antigravitySubagentTranscript.ts`)",
         gap: "Read from agy's log and swarm roster files, not a protocol event; no stop or direct off-board message to a child.",
         canList: true,
         canViewFullTranscript: true,
-        statsFields: ["durationMs"],
-        kinds: ["subagent"],
+        statsFields: ["tokens", "toolUses", "durationMs"],
+        kinds: ["subagent", "local_workflow"],
         hasRichMetadata: false,
       },
       compaction: ACP_COMPACTION,

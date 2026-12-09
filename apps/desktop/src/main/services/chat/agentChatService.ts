@@ -44828,6 +44828,7 @@ export function createAgentChatService(args: {
             // False: DAEX already settled the row (a task the user stopped).
             if (!noteAcpBackgroundTask(runtime, event)) continue;
             emitChatEvent(managed, event);
+            if (event.type === "tool_call") runtime.backgroundWork?.onToolCall?.(event.tool);
             const question = acpAsyncQuestionRequest(managed, runtime, event);
             if (question) raiseAsyncQuestion(managed, question);
           }
@@ -45303,25 +45304,40 @@ export function createAgentChatService(args: {
         : acpBackgroundTaskTurns.get(event.taskId);
       if (event.kind === "subagent_started" && launchTurn) acpBackgroundTaskTurns.set(event.taskId, launchTurn);
       const turn = launchTurn ? { turnId: launchTurn } : {};
+      const taskType = event.taskType ?? "subagent";
+      const workflowFields = {
+        ...(event.workflowName ? { workflowName: event.workflowName } : {}),
+        ...(event.workflowProgress ? { workflowProgress: event.workflowProgress } : {}),
+      };
       if (event.kind === "subagent_started") {
         emitChatEvent(managed, {
           type: "subagent_started",
           taskId: event.taskId,
+          ...(event.agentId ? { agentId: event.agentId } : {}),
           ...(event.agentType ? { agentType: event.agentType } : {}),
+          ...(event.model ? { model: event.model } : {}),
           label: event.label,
           parentToolUseId: event.parentToolUseId,
           description: event.description,
           background: true,
-          taskType: "subagent",
+          taskType,
+          ...workflowFields,
           ...turn,
         });
       } else if (event.kind === "subagent_progress") {
         emitChatEvent(managed, {
           type: "subagent_progress",
           taskId: event.taskId,
+          ...(event.agentId ? { agentId: event.agentId } : {}),
+          ...(event.agentType ? { agentType: event.agentType } : {}),
+          ...(event.model ? { model: event.model } : {}),
+          ...(event.label ? { label: event.label } : {}),
+          ...(event.description ? { description: event.description } : {}),
           summary: event.summary,
           ...(event.lastToolName ? { lastToolName: event.lastToolName } : {}),
-          taskType: "subagent",
+          ...(event.usage ? { usage: event.usage } : {}),
+          taskType,
+          ...workflowFields,
           ...turn,
         });
       } else {
@@ -45329,9 +45345,18 @@ export function createAgentChatService(args: {
         emitChatEvent(managed, {
           type: "subagent_result",
           taskId: event.taskId,
+          ...(event.agentId ? { agentId: event.agentId } : {}),
+          ...(event.agentType ? { agentType: event.agentType } : {}),
+          ...(event.model ? { model: event.model } : {}),
+          ...(event.label ? { label: event.label } : {}),
           status: event.status,
           summary: event.summary,
-          taskType: "subagent",
+          ...(event.summary ? { finalSummary: event.summary } : {}),
+          ...(event.usage ? { usage: event.usage } : {}),
+          ...(event.usage?.totalTokens !== undefined ? { totalTokens: event.usage.totalTokens } : {}),
+          ...(event.usage?.toolUses !== undefined ? { toolUseCount: event.usage.toolUses } : {}),
+          taskType,
+          ...workflowFields,
           ...turn,
         });
       }
