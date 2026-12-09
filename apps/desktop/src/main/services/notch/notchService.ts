@@ -136,10 +136,13 @@ export function registerNotch(args: {
         syncWatching();
       },
       onScreen: (notch) => {
+        const had = hasNotch;
         hasNotch = notch != null;
         if (notch) helper?.send({ type: "settings", peekSeconds: settings.seconds, sound: settings.sound });
         measured?.();
         syncHelper();
+        // Windows learn whether there is a notch ("What's new" offers its page only then).
+        if (had !== hasNotch) broadcast();
       },
       onPeek: (event) => peeks.peekEvent(event),
     });
@@ -200,6 +203,8 @@ export function registerNotch(args: {
     return available && hasNotch && hasBuiltInScreen() ? { supported: true } : { supported: false, reason: NOTCH_COPY.noNotch };
   };
   const status = (): NotchStatus => ({ support: support(), settings, watching });
+  /** Whether `support()` is an answer, not a guess before the helper measured the screen. */
+  const supportKnown = (): boolean => !available || !hasBuiltInScreen() || hasNotch !== null;
   const sendStatus = (win: BrowserWindow): void => {
     if (!win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(IPC.notchStatusChanged, status());
   };
@@ -222,18 +227,20 @@ export function registerNotch(args: {
     leaveTimer = setTimeout(onFocus, LEAVE_MS);
     leaveTimer.unref?.();
   };
+  /** A window that loads learns the status: whether to watch Focus, and whether this Mac has a notch once known. */
   const onWindowCreated = (_event: Electron.Event, win: BrowserWindow): void => {
     win.webContents.on("did-finish-load", () => {
-      if (watching && args.projectWindows().includes(win)) sendStatus(win);
+      if ((watching || supportKnown()) && args.projectWindows().includes(win)) sendStatus(win);
     });
   };
   const onBack = (): void => {
     caughtUpAt = Date.now() + CATCH_UP_MS;
   };
+  // Every Mac says whether it has a notch, also one the helper cannot run on.
+  if (mac) app.on("browser-window-created", onWindowCreated);
   if (available) {
     app.on("browser-window-focus", onFocus);
     app.on("browser-window-blur", onBlur);
-    app.on("browser-window-created", onWindowCreated);
     screen.on("display-added", onScreensChanged);
     screen.on("display-removed", onScreensChanged);
     powerMonitor.on("resume", onBack);

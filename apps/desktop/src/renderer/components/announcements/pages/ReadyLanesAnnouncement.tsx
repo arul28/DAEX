@@ -2,6 +2,7 @@ import { GitFork } from "@phosphor-icons/react";
 import type { AnnouncementPageProps } from "../announcementPages";
 import { WhatsNewFeature } from "./WhatsNewFeature";
 import { MeasureScene } from "./whatsNewScenes";
+import { BRAND } from "../../../../shared/brand";
 
 /**
  * Lanes start from a worktree DAEX keeps ready, and slow template steps run in
@@ -13,9 +14,9 @@ export default function ReadyLanesAnnouncement({ close }: AnnouncementPageProps)
   return (
     <WhatsNewFeature
       close={close}
-      place={{ icon: <GitFork size={17} weight="bold" />, name: "Lanes" }}
+      place={{ icon: <GitFork weight="bold" />, name: "Lanes" }}
       headline="New lanes, *ready in a blink*."
-      sentence="DAEX keeps a worktree ready, so a new lane opens in about a tenth of a second. Slow setup steps run in the background while your agent starts working."
+      sentence={`${BRAND.NAME} keeps a worktree ready, so a new lane opens in about a tenth of a second. Slow setup steps run in the background while your agent starts working.`}
       action={{ tipId: "lanes", label: "Make a lane" }}
       scene={(
         <MeasureScene

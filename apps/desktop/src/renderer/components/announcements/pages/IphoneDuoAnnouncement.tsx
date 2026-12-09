@@ -10,11 +10,11 @@ export default function IphoneDuoAnnouncement({ close }: AnnouncementPageProps) 
   return (
     <WhatsNewFeature
       close={close}
-      place={{ icon: <AppleLogo size={17} weight="fill" />, name: "iOS simulator" }}
+      place={{ icon: <AppleLogo weight="fill" />, name: "iOS simulator" }}
       headline="Test on *iPhone Duo*."
       sentence="Run your app on the foldable in the simulator, then drag the hinge."
       callouts={[
-        { spot: "top-left", icon: <HandSwipeRight size={17} weight="fill" />, title: "Drag the hinge", detail: "Watch your layout follow" },
+        { spot: "top-left", icon: <HandSwipeRight weight="fill" />, title: "Drag the hinge", detail: "Watch your layout follow" },
       ]}
       action={{ tipId: "ios-simulator", label: "Open the simulator" }}
       recording={{

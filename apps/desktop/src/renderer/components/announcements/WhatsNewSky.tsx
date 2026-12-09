@@ -55,7 +55,7 @@ function Bank({ widths, fill, rim, flipOdd, className }: { widths: number[]; fil
 export const WhatsNewSky = memo(function WhatsNewSky({ resting }: { resting: boolean }) {
   const id = useId().replace(/:/g, "");
   return (
-    <div className="ade-wn-sky" data-resting={resting ? "true" : undefined} aria-hidden>
+    <div className="ade-wn-sky" data-resting={resting ? "true" : undefined} data-loop-clock="off" aria-hidden>
       <svg className="ade-wn-sky-stars" viewBox="0 0 100 60" preserveAspectRatio="xMidYMin slice">
         {STARS.map((star, index) => (
           <circle key={index} cx={star.x} cy={star.y} r={star.r * 0.12} fill="#efeaff" opacity={star.o} />

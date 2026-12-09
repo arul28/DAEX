@@ -8,18 +8,23 @@ import "./whatsNewScenes.css";
  * measurements or the real copy, never a mock-up of the app.
  */
 
-/** One measured thing, before and after: `after` is drawn against `before`. */
-export type Measure = {
+/** One measured thing, before and after (lower is better): `after` is drawn against `before`. */
+type Measure = {
   label: string;
   before: number;
   after: number;
-  /** How the numbers read ("ms", "s", "%", " MB"). */
+  /** Appended to each number as written (" ms", " s", "%", " MB"). */
   unit: string;
-  /** Lower is better (time, CPU, memory). Every measure here is. */
 };
 
+/** Whole numbers and anything from 100 up: no decimals; from 10, one; below, two. */
+function fractionDigits(value: number): number {
+  if (value >= 100 || Number.isInteger(value)) return 0;
+  return value >= 10 ? 1 : 2;
+}
+
 function formatValue(value: number, unit: string): string {
-  const digits = value >= 100 || Number.isInteger(value) ? 0 : value >= 10 ? 1 : 2;
+  const digits = fractionDigits(value);
   return `${value.toLocaleString("en-US", { maximumFractionDigits: digits, minimumFractionDigits: 0 })}${unit}`;
 }
 
@@ -65,15 +70,15 @@ export function MeasureScene({
           );
         })}
       </ol>
-      <p className="wns-measure-foot">{footnote}</p>
+      <p className="wns-foot">{footnote}</p>
     </div>
   );
 }
 
 /** One number for the stat row: the value, what it measures, and its rank. */
-export type Stat = { value: string; unit: string; label: string; rank: string };
+type Stat = { value: string; unit: string; label: string; rank: string };
 /** One app on a leaderboard; `you` is DAEX's own row. */
-export type Entry = { name: string; value: number; tag?: string; you?: true };
+type Entry = { name: string; value: number; tag?: string; you?: true };
 
 /**
  * A benchmark result, set like a poster: three numbers across the top, then
@@ -126,15 +131,15 @@ export function LeaderboardScene({
           ))}
         </ol>
       </div>
-      <p className="wns-measure-foot">{footnote}</p>
+      <p className="wns-foot">{footnote}</p>
     </div>
   );
 }
 
 /** A peek dropping out of the notch: who, what, and where. */
-function Peek({ logo, title, detail, tone, order }: { logo: ReactNode; title: string; detail: string; tone: "needs" | "done"; order: number }) {
+function Peek({ logo, title, detail }: { logo: ReactNode; title: string; detail: string }) {
   return (
-    <div className="wns-peek" data-tone={tone} style={{ "--wns-order": order } as CSSProperties}>
+    <div className="wns-peek">
       <span className="wns-peek-logo">{logo}</span>
       <span className="wns-peek-words">
         <span className="wns-peek-title">{title}</span>
@@ -179,15 +184,11 @@ export function NotchScene() {
         </div>
         <div className="wns-notch-island">
           <span className="wns-notch-cam" aria-hidden />
-          <div className="wns-notch-peeks">
-            <Peek
-              order={0}
-              tone="needs"
-              logo={<ProviderLogo family="anthropic" size={18} />}
-              title="Fix checkout and write tests"
-              detail="Needs you · checkout-fix · Studio Mac"
-            />
-          </div>
+          <Peek
+            logo={<ProviderLogo family="anthropic" size={18} />}
+            title="Fix checkout and write tests"
+            detail="Needs you · checkout-fix · Studio Mac"
+          />
         </div>
         <div className="wns-notch-away">
           <span className="wns-notch-away-logos" aria-hidden>

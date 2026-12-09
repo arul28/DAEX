@@ -61,15 +61,16 @@ export function replaceLastUnaskedAt(at: number | undefined): void {
   lastShownStore.set(at ?? 0);
 }
 
-/** The earliest time something unasked may show (0: now); `last`: the last showing to count from. */
-export function nextUnaskedAt(last = lastShownStore.get()): number {
+/** The earliest time something unasked may show (0: now). */
+export function nextUnaskedAt(): number {
+  const last = lastShownStore.get();
   const afterGap = last ? last + UNASKED_GAP_MS : 0;
   const afterQuiet = accountCreatedAt != null ? accountCreatedAt + NEW_ACCOUNT_QUIET_MS : 0;
   return Math.max(afterGap, afterQuiet);
 }
 
-export function unaskedAllowed(now = Date.now(), last = lastShownStore.get()): boolean {
-  return now >= nextUnaskedAt(last);
+export function unaskedAllowed(now = Date.now()): boolean {
+  return now >= nextUnaskedAt();
 }
 
 /** Something unasked showed: nothing else unasked for a day. */

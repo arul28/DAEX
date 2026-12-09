@@ -1,9 +1,9 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, type CSSProperties, type ReactNode } from "react";
+import { Fragment, useCallback, useEffect, useRef, type CSSProperties, type ReactNode } from "react";
 import { useAppStore } from "../../../state/appStore";
 import { useAppearanceStore } from "../../../state/appearanceStore";
 import { usePrefersReducedMotion } from "../../../hooks/usePrefersReducedMotion";
 import { useWindowInFront } from "../../../hooks/useWindowInFront";
-import { ADE_TIPS, runTipAction, settingTipAction, tipActionAvailable } from "../../../onboarding/adeTips";
+import { ADE_TIPS, runTipAction, settingTipAction, tipActionAvailable, type AdeTipId } from "../../../onboarding/adeTips";
 import { markTipTried } from "../../../onboarding/situationalSuggestions";
 import { useGoTo } from "../../onboarding/spotlight/useGoTo";
 import "./whatsNewFeature.css";
@@ -28,9 +28,12 @@ const PICTURE_HEIGHT = 1120;
 type Recording = { video: string; still: string; width: number; height: number; alt: string };
 type Picture = { src: string; width?: number; height?: number; alt: string };
 
+/** Callout tile colours shared across pages; a brand's own colour is passed as its hex. */
+export const TINT = { sky: "#0ea5e9", amber: "#f59e0b", green: "#10b981" } as const;
+
 /** Where a callout sits on the window's edge. */
-export type CalloutSpot = "top-left" | "top-right" | "left" | "right" | "bottom-left" | "bottom-right";
-export type Callout = {
+type CalloutSpot = "top-left" | "top-right" | "left" | "right" | "bottom-left" | "bottom-right";
+type Callout = {
   spot: CalloutSpot;
   icon: ReactNode;
   title: string;
@@ -39,7 +42,14 @@ export type Callout = {
   tint?: string;
 };
 
-export type WhatsNewFeatureProps = {
+/** Callouts float over a picture's edges and a scout peeks over it; a drawn scene has neither. */
+type Framed = {
+  callouts?: readonly Callout[];
+  /** A scout's still (`assets/bots/stills-192`), peeking over the window's top edge. */
+  scout?: string;
+};
+
+type WhatsNewFeatureProps = {
   close: () => void;
   /** Where the feature lives: its mark and name. */
   place: { icon: ReactNode; name: string };
@@ -50,15 +60,12 @@ export type WhatsNewFeatureProps = {
    * The button: an ADE Tips entry whose action it runs, or a settings card
    * (`settingsManifest` id) it goes to and rings, with `hint` on the ring.
    */
-  action?: { tipId: string; label: string } | { setting: string; hint: string; label: string };
-  callouts?: readonly Callout[];
-  /** A scout's still (`assets/bots/stills-192`), peeking over the window's top edge. */
-  scout?: string;
+  action?: { tipId: AdeTipId; label: string } | { setting: string; hint: string; label: string };
 } & (
-  | { picture: Picture; recording?: never; scene?: never }
-  | { recording: Recording; picture?: never; scene?: never }
+  | ({ picture: Picture; recording?: never; scene?: never } & Framed)
+  | ({ recording: Recording; picture?: never; scene?: never } & Framed)
   /** A drawn scene in place of a picture; it fills the picture's half. */
-  | { scene: ReactNode; picture?: never; recording?: never }
+  | { scene: ReactNode; picture?: never; recording?: never; callouts?: never; scout?: never }
 );
 
 export function WhatsNewFeature({ close, place, headline, sentence, picture, recording, scene, action, callouts, scout }: WhatsNewFeatureProps) {
@@ -66,10 +73,7 @@ export function WhatsNewFeature({ close, place, headline, sentence, picture, rec
   const hasProject = useAppStore((state) => state.project != null);
   const tip = action && "tipId" in action ? ADE_TIPS.find((entry) => entry.id === action.tipId) : undefined;
   const setting = action && "setting" in action ? action : null;
-  const target = useMemo(
-    () => tip?.action ?? (setting ? settingTipAction(setting.setting, setting.hint) : undefined),
-    [setting, tip],
-  );
+  const target = tip?.action ?? (setting ? settingTipAction(setting.setting, setting.hint) : undefined);
   const canRun = tipActionAvailable(target);
   const run = useCallback(() => {
     if (!target) return;
@@ -78,8 +82,6 @@ export function WhatsNewFeature({ close, place, headline, sentence, picture, rec
     runTipAction(target, goTo, hasProject);
   }, [close, goTo, hasProject, target, tip]);
 
-  const size = recording ?? picture;
-  const ratio = size ? (size.width ?? PICTURE_WIDTH) / (size.height ?? PICTURE_HEIGHT) : null;
 
   return (
     <article className="ade-wnf">
@@ -100,7 +102,7 @@ export function WhatsNewFeature({ close, place, headline, sentence, picture, rec
         {scene ? (
           <div className="ade-wnf-scene">{scene}</div>
         ) : (
-          <div className="ade-wnf-stage" style={{ "--wnf-ratio": ratio } as CSSProperties}>
+          <div className="ade-wnf-stage" style={{ "--wnf-ratio": pictureRatio(recording ?? picture) } as CSSProperties}>
             {scout ? <img className="ade-wnf-scout" src={scout} alt="" aria-hidden draggable={false} /> : null}
             {recording ? <RecordingPlate recording={recording} /> : picture ? <PicturePlate {...picture} /> : null}
             {callouts?.map((callout, index) => (
@@ -111,6 +113,10 @@ export function WhatsNewFeature({ close, place, headline, sentence, picture, rec
       </figure>
     </article>
   );
+}
+
+function pictureRatio(size: { width?: number; height?: number } | undefined): number {
+  return (size?.width ?? PICTURE_WIDTH) / (size?.height ?? PICTURE_HEIGHT);
 }
 
 /** `"Give your agents a *free Mac*."` → the starred words lit. */
@@ -125,7 +131,7 @@ function CalloutCard({ callout, order }: { callout: Callout; order: number }) {
     <div
       className="ade-wnf-callout"
       data-spot={callout.spot}
-      style={{ "--wnf-order": order, "--wnf-tint": callout.tint ?? "#8b5cf6" } as CSSProperties}
+      style={{ "--wnf-order": order, "--wnf-tint": callout.tint } as CSSProperties}
     >
       <span className="ade-wnf-callout-icon" aria-hidden>{callout.icon}</span>
       <span className="ade-wnf-callout-words">

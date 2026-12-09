@@ -219,7 +219,7 @@ type AdeTipEntry = {
   offer?: () => boolean;
 } & ({ size: "screen"; shot: TipShot } | { size: Extract<TipTileSize, "wide">; shot?: TipShot } | { size: Extract<TipTileSize, "small">; shot?: undefined });
 
-type AdeTipId = (typeof TIP_LIST)[number]["id"];
+export type AdeTipId = (typeof TIP_LIST)[number]["id"];
 
 export type AdeTip = AdeTipEntry & { id: AdeTipId };
 

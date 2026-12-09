@@ -53,7 +53,6 @@
 }
 .ade-wn-sky-cloud {
   position: absolute;
-  opacity: 0.5;
 }
 .ade-wn-sky-cloud svg { display: block; width: 100%; }
 .ade-wn-sky-cloud[data-cloud="1"] { left: -9%; top: -3%; width: 300px; opacity: 0.32; }
@@ -98,10 +97,11 @@
   background: linear-gradient(to bottom, transparent, rgba(8, 6, 22, 0.55));
 }
 
-/* The drift moves in steps, 8 a second (the glow this replaced kept the same
-   beat): a smooth loop drew a frame on every refresh, and the dialog's blurred
-   scrim makes each frame redraw the whole window on macOS. A step moves a cloud
-   well under a pixel. It holds still after 10 s with no input (`caret-resting`)
+/* The drift moves in steps, 8 a second: a smooth loop drew a frame on every
+   refresh, and the dialog's blurred scrim makes each frame redraw the whole
+   window on macOS. A step moves a cloud well under a pixel. The drift moves
+   only transforms on its own layer, so it stays plain CSS
+   (`data-loop-clock="off"`, `steppedLoopClock.ts`). It holds still after 10 s with no input (`caret-resting`)
    and while the window is not in front (`data-resting`). */
 .ade-wn-sky-cloud,
 .ade-wn-sky-bank-row--back {
@@ -286,14 +286,10 @@ html[data-motion="reduced"] .ade-wn-sky * { animation: none !important; }
   from { opacity: 0; transform: translateY(14px) scale(0.9); }
   to { opacity: 1; transform: none; }
 }
-/* The first page waits for the logo to pass over it; `--intro` drops once a
-   page is turned. */
-.ade-whats-new--intro .ade-wnf-text,
-.ade-whats-new--intro .ade-rn { animation-delay: 980ms; }
-.ade-whats-new--intro .ade-wnf-stage,
-.ade-whats-new--intro .ade-wnf-scene { animation-delay: 1080ms; }
-.ade-whats-new--intro .ade-wnf-scout { animation-delay: 1820ms; }
-.ade-whats-new--intro .ade-wnf-callout { animation-delay: calc(1700ms + var(--wnf-order, 0) * 140ms); }
+/* The first page waits for the logo to pass over it: every entrance on a page
+   adds `--wn-intro` to its own delay. `--intro` drops once a page is turned. */
+.ade-whats-new--intro { --wn-intro: 1000ms; }
+.ade-whats-new--intro .ade-rn { animation-delay: var(--wn-intro); }
 /* The title waits for the logo to land beside it. */
 .ade-whats-new--arrive .ade-whats-new-title {
   animation: ade-whats-new-fade-up 460ms cubic-bezier(0.16, 1, 0.3, 1) 1120ms backwards;

@@ -62,8 +62,9 @@ function lazyPage(importPage: () => Promise<PageModule>): Pick<AnnouncementPageD
 
 /**
  * Whether this Mac's screen has a notch, as main last said (`notch.onStatus`
- * hands a new listener the last push at once). Unknown on a Mac until then:
- * the page shows on a Mac and stays away once main says there is no notch.
+ * hands a new listener the last push at once). Main says so when a window
+ * loads, if it knows, and when the helper measures the screen. Unknown on a
+ * Mac until then (a MacBook whose helper has not run): the page shows there.
  */
 let notchSupported: boolean | null = null;
 let notchWatched = false;

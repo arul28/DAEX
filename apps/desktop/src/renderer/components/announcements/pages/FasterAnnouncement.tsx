@@ -2,6 +2,7 @@ import { Gauge } from "@phosphor-icons/react";
 import type { AnnouncementPageProps } from "../announcementPages";
 import { WhatsNewFeature } from "./WhatsNewFeature";
 import { LeaderboardScene } from "./whatsNewScenes";
+import { BRAND } from "../../../../shared/brand";
 
 /**
  * ADEMark v2 (the open benchmark, ademark.dev), self-run on an Apple M5 Pro
@@ -14,9 +15,9 @@ export default function FasterAnnouncement({ close }: AnnouncementPageProps) {
   return (
     <WhatsNewFeature
       close={close}
-      place={{ icon: <Gauge size={17} weight="fill" />, name: "Everywhere" }}
+      place={{ icon: <Gauge weight="fill" />, name: "Everywhere" }}
       headline="Full of features, *never heavy*."
-      sentence="On the open ADEMark benchmark, DAEX puts a reply's first word on screen faster than any of the 14 apps tested and uses the least memory of any Electron app. Now it barely touches your computer while it waits."
+      sentence={`On the open ADEMark benchmark, ${BRAND.NAME} puts a reply's first word on screen faster than any of the 14 apps tested and uses the least memory of any Electron app. Now it barely touches your computer while it waits.`}
       scene={(
         <LeaderboardScene
           stats={[
@@ -29,7 +30,7 @@ export default function FasterAnnouncement({ close }: AnnouncementPageProps) {
             note: "Lower is faster",
             unit: " ms",
             entries: [
-              { name: "DAEX", value: 42, you: true },
+              { name: BRAND.NAME, value: 42, you: true },
               { name: "Zeron", tag: "Rust", value: 63 },
               { name: "Paseo", value: 68 },
               { name: "Synara", value: 73 },
@@ -37,7 +38,7 @@ export default function FasterAnnouncement({ close }: AnnouncementPageProps) {
               { name: "Diri", tag: "Rust", value: 146 },
             ],
           }}
-          footnote="ADEMark v2 on an Apple M5 Pro, run by us with DAEX 1.2.140. The other apps' scores are ADEMark's own."
+          footnote={`ADEMark v2 on an Apple M5 Pro, run by us with ${BRAND.NAME} 1.2.140. The other apps' scores are ADEMark's own.`}
         />
       )}
     />

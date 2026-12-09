@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import type { ScreenBox } from "../ui/LiquidGlassLogoReveal";
-import { ADE_WORDMARK_ASPECT, useAdeWordmarkSrc } from "../ui/AdeWordmark";
+import { ADE_WORDMARK_ASPECT, adeWordmarkSrc, useAdeWordmarkSrc } from "../ui/AdeWordmark";
 import { Z_LAYERS } from "../ui/zLayers";
 
 /**
@@ -19,9 +19,17 @@ import { Z_LAYERS } from "../ui/zLayers";
  * Mounting both at once made that one frame ~50ms. The flight measures where
  * it lands only once the window is there.
  *
- * One `<img>` and one veil on their own layers, moved with transform and
- * opacity: they run on the compositor and are gone after about a second.
+ * The header's mark is always the white one (the window is always the dark
+ * sky). A flight from a light theme's splash starts as that splash's mark and
+ * cross-fades to the white one on the way; a rise in the middle is white
+ * throughout.
+ *
+ * One or two `<img>`s and one veil on their own layers, moved with transform
+ * and opacity: they run on the compositor and are gone after about a second.
  */
+
+/** The header's mark. */
+const LANDING_SRC = adeWordmarkSrc("dark");
 
 /** How long the logo holds still before it flies, so the eye finds it first. */
 const HOLD_MS = 240;
@@ -65,8 +73,12 @@ export function WhatsNewLogoFlight({
   targetReady: boolean;
   onLanded: () => void;
 }) {
-  const src = useAdeWordmarkSrc();
+  const themeSrc = useAdeWordmarkSrc();
+  // From the splash it starts as the splash's mark; otherwise as the one it lands as.
+  const src = from ? themeSrc : LANDING_SRC;
+  const crossFade = src !== LANDING_SRC;
   const ref = useRef<HTMLImageElement>(null);
+  const landingRef = useRef<HTMLImageElement>(null);
   const veilRef = useRef<HTMLDivElement>(null);
   const landedRef = useRef(onLanded);
   landedRef.current = onLanded;
@@ -80,10 +92,13 @@ export function WhatsNewLogoFlight({
     const start = from ?? risingStart();
     startRef.current = start;
     mountedAtRef.current = performance.now();
-    img.style.left = `${start.left}px`;
-    img.style.top = `${start.top}px`;
-    img.style.width = `${start.width}px`;
-    img.style.height = `${start.height}px`;
+    for (const node of [img, landingRef.current]) {
+      if (!node) continue;
+      node.style.left = `${start.left}px`;
+      node.style.top = `${start.top}px`;
+      node.style.width = `${start.width}px`;
+      node.style.height = `${start.height}px`;
+    }
     const rise = from
       ? null
       : img.animate(
@@ -109,6 +124,7 @@ export function WhatsNewLogoFlight({
   useLayoutEffect(() => {
     if (!targetReady) return undefined;
     let flight: Animation | null = null;
+    let fadeOut: Animation | null = null;
     let frame = 0;
     let tries = 0;
     const fly = () => {
@@ -130,19 +146,23 @@ export function WhatsNewLogoFlight({
       if (end.width === 0) return landedRef.current();
       const scale = end.width / start.width;
       const hold = (from ? HOLD_MS : RISE_MS + HOLD_MS / 2) - (performance.now() - mountedAtRef.current);
-      flight = img.animate(
-        [
-          { transform: "none" },
-          { transform: `translate(${end.left - start.left}px, ${end.top - start.top}px) scale(${scale})` },
-        ],
-        { duration: FLY_MS, delay: Math.max(0, hold), easing: "cubic-bezier(0.7, 0, 0.18, 1)", fill: "forwards" },
-      );
+      const moved = `translate(${end.left - start.left}px, ${end.top - start.top}px) scale(${scale})`;
+      const timing: KeyframeAnimationOptions = { duration: FLY_MS, delay: Math.max(0, hold), easing: "cubic-bezier(0.7, 0, 0.18, 1)", fill: "forwards" };
+      const landing = landingRef.current;
+      if (landing) {
+        // The white mark fades in over the splash's as they fly together.
+        fadeOut = img.animate([{ transform: "none", opacity: 1 }, { transform: moved, opacity: 0 }], timing);
+        flight = landing.animate([{ transform: "none", opacity: 0 }, { transform: moved, opacity: 1 }], timing);
+      } else {
+        flight = img.animate([{ transform: "none" }, { transform: moved }], timing);
+      }
       flight.onfinish = () => landedRef.current();
     };
     fly();
     return () => {
       cancelAnimationFrame(frame);
       flight?.cancel();
+      fadeOut?.cancel();
     };
     // As above: one flight, to where the mark was when the window came up.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -162,6 +182,17 @@ export function WhatsNewLogoFlight({
         className="ade-whats-new-flight"
         style={{ zIndex: Z_LAYERS.nestedDialog }}
       />
+      {crossFade ? (
+        <img
+          ref={landingRef}
+          src={LANDING_SRC}
+          alt=""
+          aria-hidden
+          draggable={false}
+          className="ade-whats-new-flight"
+          style={{ zIndex: Z_LAYERS.nestedDialog, opacity: 0 }}
+        />
+      ) : null}
     </>,
     document.body,
   );

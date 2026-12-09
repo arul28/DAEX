@@ -138,7 +138,8 @@ export function AnnouncementsHost() {
       const detail = (event as CustomEvent<AfterUpdateDetail>).detail;
       if (!detail) return;
       // The release notes always come after an update; the feature pages only within the unasked budget,
-      // with the account's quiet days once known. Only a showing with pages spends it (in `show`).
+      // with the account's quiet days once known. Only a showing with pages spends it: the first pick
+      // that finds pages claims it, so nothing else unasked takes the day while the showing waits.
       setShownThisLaunch(true);
       cancelArrival();
       const inputWatch = watchInput();
@@ -148,12 +149,20 @@ export function AnnouncementsHost() {
       // The page likely to show first loads while the splash plays too.
       const loader = firstPageLoader();
       void loader.prepare(dueAnnouncements());
-      const pick = () => (unaskedAllowed() ? dueAnnouncements() : []);
+      let claimed = false;
+      const pick = () => {
+        if (!claimed && !unaskedAllowed()) return [];
+        const pages = dueAnnouncements();
+        if (pages.length > 0 && !claimed) {
+          claimed = true;
+          markShowing();
+        }
+        return pages;
+      };
       let cancelled = false;
       let quietTimer: number | null = null;
       const show = (pages: readonly AnnouncementPageDef[], fromSplash: boolean) => {
         inputWatch.stop();
-        if (pages.length > 0) markShowing();
         // Read now, not when the splash went: after a long wait the box is stale, and the logo rises in the middle.
         const from = fromSplash ? bootSplashLogoBox() : null;
         setShowing({
@@ -304,8 +313,6 @@ function firstPageLoader(): FirstPageLoader {
 type InputWatch = {
   /** The last key, click or IME event; null while there was none. */
   lastInputAt: () => number | null;
-  /** The last key or IME event (not a click); null while there was none. */
-  lastKeyAt: () => number | null;
   /** An IME composition is open (it can last longer than the quiet spell). */
   composing: () => boolean;
   stop: () => void;
@@ -314,27 +321,25 @@ type InputWatch = {
 /** Watches for the person's own input (a key, a click, an IME composition) until stopped. */
 function watchInput(): InputWatch {
   let lastInputAt: number | null = null;
-  let lastKeyAt: number | null = null;
   let composing = false;
+  watchKeysOnce();
   const noteInput = () => { lastInputAt = Date.now(); };
-  const noteKey = () => { lastKeyAt = lastInputAt = Date.now(); };
   // An IME composition counts as typing from its first key, before any keydown commits text.
-  const onCompositionStart = () => { composing = true; noteKey(); };
-  const onCompositionEnd = () => { composing = false; noteKey(); };
+  const onCompositionStart = () => { composing = true; noteInput(); };
+  const onCompositionEnd = () => { composing = false; noteInput(); };
   const options = { capture: true, passive: true } as const;
-  window.addEventListener("keydown", noteKey, options);
+  window.addEventListener("keydown", noteInput, options);
   window.addEventListener("pointerdown", noteInput, options);
   window.addEventListener("compositionstart", onCompositionStart, options);
   window.addEventListener("compositionend", onCompositionEnd, options);
   let stopped = false;
   return {
     lastInputAt: () => lastInputAt,
-    lastKeyAt: () => lastKeyAt,
     composing: () => composing,
     stop: () => {
       if (stopped) return;
       stopped = true;
-      window.removeEventListener("keydown", noteKey, { capture: true });
+      window.removeEventListener("keydown", noteInput, { capture: true });
       window.removeEventListener("pointerdown", noteInput, { capture: true });
       window.removeEventListener("compositionstart", onCompositionStart, { capture: true });
       window.removeEventListener("compositionend", onCompositionEnd, { capture: true });
@@ -351,14 +356,28 @@ function watchInput(): InputWatch {
  */
 function quietNow(input: InputWatch, since: number | null): boolean {
   if (document.hidden || floatingLayerBusy() || editingTextNow() || input.composing()) return false;
-  if (terminalFocused() && typedLately(input)) return false;
+  if (terminalFocused() && typedLately()) return false;
   return since === null || Date.now() - since >= INPUT_QUIET_MS;
 }
 
-/** The person typed within `TERMINAL_DRAFT_MS` (keys before the watch began are unknown). */
-function typedLately(input: InputWatch): boolean {
-  const at = input.lastKeyAt();
-  return at !== null && Date.now() - at < TERMINAL_DRAFT_MS;
+/**
+ * The last key or IME event anywhere in this window, for the terminal-draft
+ * rule. Kept for the window's life, not per showing's watch, so a draft typed
+ * just before a watch starts still counts. One passive listener.
+ */
+let lastKeyAt: number | null = null;
+let keysWatched = false;
+function watchKeysOnce(): void {
+  if (keysWatched) return;
+  keysWatched = true;
+  const noteKey = () => { lastKeyAt = Date.now(); };
+  window.addEventListener("keydown", noteKey, { capture: true, passive: true });
+  window.addEventListener("compositionstart", noteKey, { capture: true, passive: true });
+}
+
+/** The person typed within `TERMINAL_DRAFT_MS` (keys before the first watch began are unknown). */
+function typedLately(): boolean {
+  return lastKeyAt !== null && Date.now() - lastKeyAt < TERMINAL_DRAFT_MS;
 }
 
 /** The white mark: the modal is always on the dark sky. */
