@@ -456,13 +456,6 @@ struct WorkChatRailButtons: View {
   var onOpenSideChat: (() -> Void)? = nil
 
   var body: some View {
-    if let livePillStore, let onOpenToolsDrawer {
-      WorkToolsHeaderButton(livePillStore: livePillStore, inToolbar: true, onOpen: onOpenToolsDrawer)
-        .accessibilityIdentifier("Work.Chat.Rail.Tools")
-    } else if let onOpenToolsDrawer {
-      Button("Tools", systemImage: "sidebar.right", action: onOpenToolsDrawer)
-        .accessibilityIdentifier("Work.Chat.Rail.Tools")
-    }
     ADEMenu {
       Section {
         Button(action: onShowChatInfo) {
@@ -506,6 +499,13 @@ struct WorkChatRailButtons: View {
       Label("Chat actions", systemImage: DuoToolTab.chatInfo.symbolName)
     }
     .accessibilityIdentifier("Work.Chat.Rail.Actions")
+    if let livePillStore, let onOpenToolsDrawer {
+      WorkToolsHeaderButton(livePillStore: livePillStore, inToolbar: true, onOpen: onOpenToolsDrawer)
+        .accessibilityIdentifier("Work.Chat.Rail.Tools")
+    } else if let onOpenToolsDrawer {
+      Button("Tools", systemImage: "sidebar.right", action: onOpenToolsDrawer)
+        .accessibilityIdentifier("Work.Chat.Rail.Tools")
+    }
   }
 }
 

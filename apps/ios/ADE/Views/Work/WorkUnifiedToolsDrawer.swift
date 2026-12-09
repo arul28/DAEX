@@ -1013,17 +1013,13 @@ struct WorkIosDeviceToolTabView: View {
     }
   }
 
-  /// Embedded live simulator stream filling the drawer in a sleek dark cinema stage!
+  /// Embedded live simulator floating cleanly over the violet-indigo mesh backdrop (no black border!).
   @ViewBuilder
   private var simulatorStage: some View {
     if simulatorIsUp {
       embeddedSimulatorViewer
-        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay(
-          RoundedRectangle(cornerRadius: 20, style: .continuous)
-            .strokeBorder(WorkUnifiedToolTab.ios.accentColor.opacity(0.4), lineWidth: 1.2)
-        )
-        .shadow(color: .black.opacity(0.28), radius: 14, y: 6)
+        .environment(\.liveStageTransparentBackdrop, true)
+        .shadow(color: .black.opacity(0.22), radius: 18, y: 8)
         .padding(.horizontal, 12)
         .padding(.bottom, 12)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1106,11 +1102,8 @@ struct WorkIosDeviceToolTabView: View {
         )
         #endif
       }
-      .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-      .overlay(
-        RoundedRectangle(cornerRadius: 20, style: .continuous)
-          .strokeBorder(ADEColor.accent.opacity(0.45), lineWidth: 1.2)
-      )
+      .environment(\.liveStageTransparentBackdrop, true)
+      .shadow(color: .black.opacity(0.22), radius: 18, y: 8)
       .padding(.horizontal, 12)
       .padding(.bottom, 12)
       .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1232,6 +1225,7 @@ struct WorkAndroidDeviceToolTabView: View {
           chromeInsets: EdgeInsets(),
           preview: preview
         )
+        .environment(\.liveStageTransparentBackdrop, true)
         #else
         AndroidDeviceViewer(
           laneId: activeTargetLaneId,
@@ -1240,6 +1234,7 @@ struct WorkAndroidDeviceToolTabView: View {
           presentation: .pane(.beside),
           chromeInsets: EdgeInsets()
         )
+        .environment(\.liveStageTransparentBackdrop, true)
         #endif
       } else {
         WorkDrawerEmptyDeviceStage(
@@ -1318,6 +1313,7 @@ struct WorkDesktopDeviceToolTabView: View {
           chromeInsets: EdgeInsets(),
           preview: preview
         )
+        .environment(\.liveStageTransparentBackdrop, true)
         #else
         MacDesktopViewer(
           laneId: activeTargetLaneId,
@@ -1326,6 +1322,7 @@ struct WorkDesktopDeviceToolTabView: View {
           presentation: .pane(.beside),
           chromeInsets: EdgeInsets()
         )
+        .environment(\.liveStageTransparentBackdrop, true)
         #endif
       } else {
         WorkToolsSheet(laneId: activeTargetLaneId, tool: .macDesktop, embedded: true)

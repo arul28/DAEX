@@ -1077,12 +1077,12 @@ struct WorkSessionDestinationView: View {
         if currentSideChatSessionId != nil {
           WorkSideChatHeaderButton(answering: currentSideChatStatus.answering) { openSideChatFromActions() }
         }
+        sessionHeaderMenu(session, toolbarLabel: false)
         if !personalChat && sideChatParentSessionId == nil {
           WorkToolsHeaderButton(livePillStore: livePillStore) {
             openUnifiedToolsDrawer()
           }
         }
-        sessionHeaderMenu(session, toolbarLabel: false)
       }
     }
   }
