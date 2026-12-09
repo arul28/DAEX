@@ -253,9 +253,14 @@ as "Installed" once it is `ready` or `parked`.
 Replacing the app bundle does not restart the background service, so the
 relaunch after an update runs one transaction: `swap` → `service` → `restart`
 → `health` (`runUpdateTransaction`, `updateTransaction.ts`; pure, dependencies
-injected). `main.ts` runs it once when the snapshot has `recentlyInstalled` and
+injected). `main.ts` runs it when the snapshot has `recentlyInstalled` and
 shares one `ProjectRecoveryService` with `registerIpc`, so repair and this
-restart exclude each other.
+restart exclude each other. A transaction that succeeds sets
+`recentlyInstalled.serviceUpdatedAt` in global state, and later launches of the
+same version skip it. Without that mark, each launch until the person closed
+"What's new" ran the service install and the identity checks again, and waited
+for them before it opened projects. A failed transaction sets no mark, so the
+next launch runs it again.
 
 - **The restart step checks identity, not `ok`.** An old brain answers `ok`.
   `verifyRuntimeIdentity` returns `matches`, `unreachable`, `incompatible`,

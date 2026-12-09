@@ -4727,11 +4727,16 @@ app.whenReady().then(async () => {
       .catch(() => undefined);
   };
 
+  const installedUpdate = autoUpdateService.getSnapshot().recentlyInstalled;
   const shouldRefreshRuntimeServiceAfterUpdate =
     app.isPackaged
     && process.env.NODE_ENV !== "test"
     && process.env.ADE_DISABLE_RUNTIME_SERVICE_INSTALL !== "1"
-    && autoUpdateService.getSnapshot().recentlyInstalled != null;
+    && installedUpdate != null
+    // Once per install. Without this mark, every launch until "What's new" is
+    // closed ran the service install and checks again and waited for them.
+    // A failed run sets no mark, so the next launch retries it.
+    && installedUpdate.serviceUpdatedAt == null;
   // The person quit ADE and the quit installed this update. When this is the
   // updater's own relaunch, it only finishes the install: the transaction below
   // moves the background service to the new build with no window and no Dock
@@ -4764,18 +4769,15 @@ app.whenReady().then(async () => {
     // did. Platform-agnostic: both the install and the restart dispatch through
     // the ade-cli service manager, which picks launchd or the Windows
     // per-user service itself.
-    const recentlyInstalledVersion =
-      autoUpdateService.getSnapshot().recentlyInstalled?.version ?? null;
-    // What the service must be answering as once this transaction finishes. The
-    // installed version is the fallback for an update that did not name one.
-    const expectedRuntimeVersion = recentlyInstalledVersion ?? app.getVersion();
+    // What the service must be answering as once this transaction finishes.
+    const expectedRuntimeVersion = installedUpdate.version;
     // The post-relaunch half of the same update. The pool's own repair path
     // would otherwise race these steps: it reinstalls and restarts the service
     // this transaction is already reinstalling and restarting.
     localRuntimePool.beginUpdateWindow("post_update_transaction");
     postUpdateTransactionDone = runUpdateTransaction({
       installedVersion: app.getVersion(),
-      expectedVersion: recentlyInstalledVersion,
+      expectedVersion: expectedRuntimeVersion,
       reinstallService: async () => {
         // Read who is serving this machine BEFORE the service is replaced. A
         // pre-update brain that outlives the reinstall can only be recognised

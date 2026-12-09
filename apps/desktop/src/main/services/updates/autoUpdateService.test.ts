@@ -3396,6 +3396,35 @@ describe("the installed notice and the resume it still owes", () => {
     service.dispose();
   });
 
+  // main.ts runs the post-update transaction only while `serviceUpdatedAt` is
+  // absent, so a clean run is not repeated on every later launch.
+  it("marks the install once its update transaction succeeds, and the next launch still sees it", async () => {
+    const globalStatePath = seed({ recentlyInstalledUpdate: installedAt });
+    const service = startServiceOn(globalStatePath);
+    const transaction = (restartOk: boolean) => runUpdateTransaction({
+      installedVersion: "1.2.3",
+      expectedVersion: "1.2.3",
+      reinstallService: async () => ({ ok: true, detail: "" }),
+      restartService: async () => ({ ok: restartOk, detail: restartOk ? "" : "endpoint never rebound" }),
+      checkHealth: async () => ({ ok: true, version: "1.2.3", detail: "" }),
+    });
+
+    // A failed run is not marked, so the next launch tries again.
+    service.setUpdateTransaction(await transaction(false));
+    expect(readState(globalStatePath).recentlyInstalledUpdate).not.toHaveProperty("serviceUpdatedAt");
+
+    service.setUpdateTransaction(await transaction(true));
+    expect(service.getSnapshot().recentlyInstalled?.serviceUpdatedAt).toBe("2026-04-06T15:21:00.000Z");
+    service.dispose();
+
+    const nextLaunch = startServiceOn(globalStatePath);
+    expect(nextLaunch.getSnapshot().recentlyInstalled).toMatchObject({
+      version: "1.2.3",
+      serviceUpdatedAt: "2026-04-06T15:21:00.000Z",
+    });
+    nextLaunch.dispose();
+  });
+
   it("does not bring a dismissed notice back, and still owes its resume, on the next launch", () => {
     const globalStatePath = seed({
       recentlyInstalledUpdate: {
