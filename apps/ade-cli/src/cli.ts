@@ -26512,8 +26512,8 @@ function buildUpdatePlan(args: string[]): CliPlan {
   }
   // This machine's update state (and its open app's updater), with or without a brain.
   if (typed === "status" || typed === "show") return { kind: "brain", rest: ["update", "status"] };
-  if (typed === "check") return { kind: "brain", rest: ["update", ...args] };
-  throw new CliUsageError(`Unknown update command '${typed}'. Supported: daex update, daex update status, daex update check.`);
+  if (typed === "check" || typed === "track") return { kind: "brain", rest: ["update", ...args] };
+  throw new CliUsageError(`Unknown update command '${typed}'. Supported: daex update, daex update status, daex update check, daex update track [stable|beta].`);
 }
 
 /**
@@ -32863,6 +32863,7 @@ async function runServe(
   let brainStallProfiler: BrainStallProfiler | null = null;
   let stopBrainHeartbeat: (() => void) | null = null;
   let stopBrainFreshnessMonitor: (() => void) | null = null;
+  let stopBrainQuietAutoUpdater: (() => void) | null = null;
   // Built much later than the watchdog that feeds it: the memory mitigation may
   // only restart a brain the service manager owns, and whether this one is that
   // brain is not known until the service command has been resolved.
@@ -38429,6 +38430,53 @@ async function runServe(
     });
     freshnessMonitor.start();
     stopBrainFreshnessMonitor = () => freshnessMonitor.stop();
+    const { createBrainQuietAutoUpdater } = await import(
+      "./services/runtime/brainQuietAutoUpdater"
+    );
+    const { readLocalAccountMachineKey } = await import(
+      "./services/account/accountMachineSignOut"
+    );
+    const { getSharedAccountDirectoryBaseUrl, resolveSharedTrafficCopContext } = await import(
+      "./services/account/sharedAccountAuthService"
+    );
+    const brainQuietAutoUpdater = createBrainQuietAutoUpdater({
+      currentVersion: VERSION,
+      readActivity: async () => {
+        const { activeRemoteRunCount } = await import("./services/remoteMcp/remoteMcpRunner");
+        if (activeRemoteRunCount() > 0 || currentBrainLoopWatchdogCommand() !== "idle") {
+          return { idle: false };
+        }
+        const summary = await readMachineRuntimeActivitySummary({
+          projectRegistry,
+          scopeRegistry,
+          personalChatScope,
+          botsScope: botsScopeForTimers,
+          readLastRemoteInteractionAtMs: () => lastRemoteInteractionAtMs,
+          includeNextScheduledWake: true,
+        });
+        return {
+          idle: summary.idle,
+          lastRemoteInteractionAtMs: summary.lastRemoteInteractionAtMs ?? null,
+          nextScheduledWakeAtMs: summary.nextScheduledWakeAtMs ?? null,
+        };
+      },
+      trafficCopBaseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: layout.secretsDir }),
+      getTrafficCopAuth: async () => {
+        const tc = await resolveSharedTrafficCopContext({
+          secretsDir: layout.secretsDir,
+          authService: brainAccountAuthService,
+          readMachineKey: (dir) => readLocalAccountMachineKey(dir),
+        });
+        return tc.auth;
+      },
+      logger: {
+        info: (event, data) => headlessProjectLogger.info(event, data),
+        warn: (event, data) => headlessProjectLogger.warn(event, data),
+      },
+      captureAnalytics: (input) => brainProductAnalytics.captureInternal(input),
+    });
+    brainQuietAutoUpdater.start();
+    stopBrainQuietAutoUpdater = () => brainQuietAutoUpdater.stop();
     const { createBrainMemoryRestartGuard } = await import(
       "./services/runtime/brainMemoryRestart"
     );
@@ -38597,6 +38645,7 @@ async function runServe(
     throw error;
   } finally {
     stopBrainFreshnessMonitor?.();
+    stopBrainQuietAutoUpdater?.();
     brainMemoryRestartGuard?.stop();
     stopBrainHeartbeat?.();
     stopBrainLoopWatchdog?.();

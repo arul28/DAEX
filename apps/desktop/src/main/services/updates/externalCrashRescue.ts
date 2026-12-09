@@ -49,7 +49,7 @@ const RESCUE_WINDOWS_TOOL_REL: Record<RescueWindowsTool, string> = {
 };
 
 /** Resolve `cmd.exe` / `powershell.exe` through the kernel's `SystemRoot` alias (never PATH). */
-function resolveTrustedSystem32Tool(tool: RescueWindowsTool, platform: NodeJS.Platform): string {
+export function resolveTrustedSystem32Tool(tool: RescueWindowsTool, platform: NodeJS.Platform): string {
   const relPath = RESCUE_WINDOWS_TOOL_REL[tool];
   const kernelPath = path.win32.join(TRUSTED_WINDOWS_SYSTEM32_KERNEL_ROOT, relPath);
   if (platform !== "win32") return kernelPath;

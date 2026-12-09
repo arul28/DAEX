@@ -17,7 +17,12 @@ const FOCUS_REREAD_MS = 30 * 60_000;
  */
 export function createWebClientUpdateGate(accountClient: BrowserAccountClient) {
   const reader = createClientMinimumReader({
-    fetchBody: () => fetchClientMinimumBody(accountClient.getDirectoryBaseUrl() ?? ""),
+    fetchBody: async () => {
+      const accessToken = await accountClient.getAccessToken().catch(() => null);
+      return await fetchClientMinimumBody(accountClient.getDirectoryBaseUrl() ?? "", {
+        accessToken,
+      });
+    },
   });
   const listeners = new Set<(state: ClientUpdateGateState) => void>();
   let state: ClientUpdateGateState = EMPTY_CLIENT_UPDATE_GATE_STATE;

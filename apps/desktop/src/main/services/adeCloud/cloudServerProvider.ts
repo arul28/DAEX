@@ -472,9 +472,23 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       };
     },
 
-    async reportBooted(id: string, adeVersion: string | null): Promise<{ sleepWhenIdle: boolean; idleMinutes?: number }> {
+    async reportBooted(
+      id: string,
+      adeVersion: string | null,
+      health?: { dbHealthy?: boolean; dbCompatLevel?: number; dbHealthError?: string | null },
+    ): Promise<{ sleepWhenIdle: boolean; idleMinutes?: number }> {
       // Only the computer's own brain sends it, and that brain has every feature this build lists.
-      const body = record(await request("POST", instancePath(id, "booted"), { body: { adeVersion, features: CLOUD_COMPUTER_FEATURES } }));
+      const body = record(await request("POST", instancePath(id, "booted"), {
+        body: {
+          adeVersion,
+          features: CLOUD_COMPUTER_FEATURES,
+          ...(typeof health?.dbHealthy === "boolean" ? { dbHealthy: health.dbHealthy } : {}),
+          ...(typeof health?.dbCompatLevel === "number" && Number.isInteger(health.dbCompatLevel) && health.dbCompatLevel > 0
+            ? { dbCompatLevel: health.dbCompatLevel }
+            : {}),
+          ...(health?.dbHealthError ? { dbHealthError: health.dbHealthError } : {}),
+        },
+      }));
       // `idleMinutes`: a DAEX Cloud Mac's own idle wait (CloudBootReportResult); a Linux computer gets none.
       return { sleepWhenIdle: body?.sleepWhenIdle === true, ...(typeof body?.idleMinutes === "number" ? { idleMinutes: body.idleMinutes } : {}) };
     },

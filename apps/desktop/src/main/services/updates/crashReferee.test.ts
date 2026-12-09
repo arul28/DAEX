@@ -398,6 +398,33 @@ describe("createCrashReferee", () => {
       reason: "checksum_mismatch",
     });
   });
+
+  it("preserves existing structured skippedVersions objects in update-policy.json when quarantining", async () => {
+    const h = createHarness({ initialNowMs: 100_000, initialBootTimeMs: 10_000 });
+    h.mem.files.set(
+      h.updatePolicyPath,
+      JSON.stringify({
+        schema: 1,
+        skippedVersions: [{ version: "1.2.148", reason: "went_back", recordedAt: "2026-12-01T00:00:00.000Z" }],
+      }),
+    );
+
+    await h.referee.beginBoot({ version: "1.2.150", previousVersion: "1.2.149", pid: 8001 });
+    h.addEvidence({ id: "c1", kind: "crashpad_minidump", path: "/c1.dmp", timestampMs: 100_200 });
+    h.setNow(110_000);
+    await h.referee.beginBoot({ version: "1.2.150", previousVersion: "1.2.149", pid: 8002 });
+    h.addEvidence({ id: "c2", kind: "crashpad_minidump", path: "/c2.dmp", timestampMs: 110_200 });
+    h.setNow(120_000);
+    await h.referee.beginBoot({ version: "1.2.150", previousVersion: "1.2.149", pid: 8003 });
+
+    const policy = h.readPolicy();
+    expect(policy?.skippedVersions).toContainEqual({
+      version: "1.2.148",
+      reason: "went_back",
+      recordedAt: "2026-12-01T00:00:00.000Z",
+    });
+    expect(policy?.skippedVersions).toContain("1.2.150");
+  });
 });
 
 describe("OS boot time & crash evidence scanner contracts", () => {

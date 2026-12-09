@@ -1145,8 +1145,11 @@ import type { createDevToolsService } from "../devTools/devToolsService";
 import type { createOnboardingService } from "../onboarding/onboardingService";
 import {
   getSharedAccountAuthService,
+  getSharedAccountDirectoryBaseUrl,
+  resolveSharedTrafficCopContext,
   setSharedAccountRefreshBroker,
 } from "../../../../../ade-cli/src/services/account/sharedAccountAuthService";
+import { switchDesktopUpdateTrack } from "../updates/accountTrackSync";
 import { readLocalAccountMachineKey } from "../../../../../ade-cli/src/services/account/accountMachineSignOut";
 import { readMachinesForgottenAt, recordMachinesForgotten } from "../remoteRuntime/machinesForgottenMarker";
 import { setCloudApiMachineIdentity } from "../../../shared/cloudApiClient";
@@ -15803,29 +15806,48 @@ export function registerIpc({
     await getCtx().autoUpdateService?.checkForUpdates({ userInitiated: true });
   });
 
-  // Update tracks act on this computer's own app only: a track switch installs
-  // a build, and T3's lesson is that a machine switches on itself. Settings for
-  // another machine does not offer it.
+  // Update tracks: when signed in, one account-wide choice (`PUT /updates/track`)
+  // governs every signed-in computer and DAEX Cloud; when signed out, this
+  // computer manages its own local track in `~/.ade/update-track.json`.
   const requireUpdateTrack = (target: unknown): UpdateTrack => {
     const track = normalizeUpdateTrack(target);
     if (!track) throw new Error("Choose Stable or Beta.");
     return track;
   };
 
+  const resolveAccountTrackContext = async () => {
+    const resolved = await resolveSharedTrafficCopContext({
+      secretsDir: resolveMachineAdeLayout().secretsDir,
+      readMachineKey: (dir) => readLocalAccountMachineKey(dir),
+    });
+    return resolved.baseUrl && resolved.auth
+      ? { baseUrl: resolved.baseUrl, auth: resolved.auth }
+      : null;
+  };
+
   handle(IPC.updateCheckTrackSwitch, async (_event, target: unknown): Promise<TrackSwitchCheckResult> => {
     const track = requireUpdateTrack(target);
-    return await checkTrackSwitch({ target: track, runningVersion: app.getVersion(), logger: getCtx().logger });
+    const accountCtx = await resolveAccountTrackContext();
+    return await checkTrackSwitch({
+      target: track,
+      runningVersion: app.getVersion(),
+      deps: accountCtx
+        ? { trafficCopBaseUrl: accountCtx.baseUrl, trafficCopAuth: accountCtx.auth }
+        : undefined,
+      logger: getCtx().logger,
+    });
   });
 
   handle(IPC.updateSwitchTrack, async (_event, target: unknown): Promise<UpdateTrackSwitchResult> => {
     const track = requireUpdateTrack(target);
-    const service = getCtx().autoUpdateService;
-    if (!service) return { ok: false, target: track, reason: `This build of ${BRAND.NAME} can't change its update track.` };
-    // Checked again here, not trusted from the dialog: the databases may have
-    // changed since the dialog opened.
-    const check = await checkTrackSwitch({ target: track, runningVersion: app.getVersion(), logger: getCtx().logger });
-    if (!check.allowed) return { ok: false, target: track, reason: check.reason };
-    return service.startTrackSwitch(track);
+    return await switchDesktopUpdateTrack({
+      target: track,
+      runningVersion: app.getVersion(),
+      accountContext: await resolveAccountTrackContext(),
+      autoUpdateService: getCtx().autoUpdateService ?? null,
+      productAnalyticsService,
+      logger: getCtx().logger,
+    });
   });
 
   handle(IPC.updateGetState, () => {

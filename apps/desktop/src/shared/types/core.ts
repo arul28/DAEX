@@ -527,6 +527,18 @@ export type AutoUpdateTrackState = {
   selected: UpdateTrack;
   running: UpdateTrack;
   switching: UpdateTrack | null;
+  /** True when signed in and governed by the account-wide track (`PUT /updates/track`). */
+  accountManaged?: boolean;
+  /** Rollout ring reported by Traffic Cop (`founder`, `friends`, `default`, …). */
+  ring?: string | null;
+  /** Set when Traffic Cop paused rollouts for this track/ring (`503` / `policy.halted`). */
+  rolloutHalted?: { reason: string | null } | null;
+  /**
+   * Set when the account switched Beta → Stable while a local database's
+   * `DB_COMPAT_LEVEL` is still higher than Stable: holds safely on the current
+   * build until Stable catches up instead of erroring or downgrading unsafely.
+   */
+  compatHold?: { target: UpdateTrack; reason: string } | null;
 };
 
 /** Whether this computer may move to `target`, and if not, why (one sentence). */

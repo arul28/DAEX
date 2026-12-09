@@ -19,9 +19,19 @@ Paths are relative to `apps/desktop/src/` unless they start with `apps/`.
 - `downloadStallWatchdog.ts`, `updaterNetRecovery.ts`: stalled downloads and a
   wedged Chromium session.
 - `updateTrackFeed.ts`, `trackSwitchGuard.ts`, `shared/updateTrack.ts`,
-  `apps/ade-cli/src/services/runtime/updateTrackStore.ts`: Stable and Beta.
+  `shared/trafficCopClient.ts`,
+  `apps/ade-cli/src/services/runtime/updateTrackStore.ts`,
+  `apps/ade-cli/src/services/runtime/updatePolicyStore.ts`: Stable, Beta,
+  Traffic Cop rollout rings/kill switch, and the shared machine deny-list
+  (`~/.ade/update-policy.json`).
+- `crashReferee.ts`, `externalCrashRescue.ts`, `desktopCrashReferee.ts`:
+  evidenced pre-window crash referee and external fallback payload rescue cache
+  (stored outside the app bundle under `~/.ade/rescue/` /
+  `%LOCALAPPDATA%\ADE\rescue\`).
+- `trueIdleGate.ts`, `apps/ade-cli/src/services/runtime/brainQuietAutoUpdater.ts`:
+  awake true-idle gating and closed-app always-on Brain quiet auto-updates.
 - `updateTransaction.ts`, `runtimeRestartVerification.ts`: the post-update
-  transaction.
+  transaction (including `verifyRegisteredDatabasesHealth`).
 - `installOnQuit.ts`, `windowsInstallProgress.ts`, `remoteUpdateInstall.ts`,
   `updateWorkspace.ts`, `nativeUpdateInstall.ts`, `debBackgroundInstall.ts`.
 - `clientUpdateGate.ts`, `shared/clientUpdateGate.ts`: the minimum-build gate.
@@ -138,35 +148,56 @@ A root-owned `/Applications/ADE.app` makes every update ask for a password.
 `AppBundleOwnershipBanner.tsx` offers **Fix it** (an admin `chown -R` through
 `osascript`). The IPC is local-only and takes no pin.
 
-## Update tracks (Stable and Beta)
+## Update tracks, rollout rings and kill switch
 
 Beta is an update track of the normal install, not a separate app: same
 `ADE.app`, `~/.ade`, service and CLI.
 
 - **A build's track comes from its version**: `X.Y.Z-beta.N` is Beta
   (`shared/updateTrack.ts`).
-- **The choice** is `~/.ade/update-track.json`, read by app, brain and CLI. A
-  missing file means the running version's track.
-- **The Beta feed** is the fixed GitHub prerelease `beta-feed`
-  (`latest-mac.yml`, `latest.yml`, `beta.json`); a 404 means no Beta build and
-  shows no error. electron-updater's GitHub provider is not used for Beta.
+- **One account-wide choice when signed in**: Settings › General shows one
+  account-wide Beta / Stable switch backed by `PUT /updates/track` on the
+  account directory (`apps/account-directory/src/updates/`). Every signed-in
+  computer (Desktop, headless Brain, CLI) syncs the canonical track from
+  `GET /updates/policy` into `~/.ade/update-track.json`, and DAEX Cloud follows
+  it too (returning safely to Stable once Stable's version and `DB_COMPAT_LEVEL`
+  catch up to the persistent disk). When signed out, Settings and
+  `daex update track [stable|beta]` manage `~/.ade/update-track.json` locally.
+- **Traffic Cop feed and instant kill switch**: packaged builds and CLI
+  updaters query `/updates/feed/:track/:filename` (with Bearer auth when signed
+  in, omitted when signed out; `Authorization` is strictly cleared before
+  downloading GitHub release assets). An explicit `410` (`release_revoked`)
+  refuses the build and wipes any matching staged archive; a `503`
+  (`rollout_halted`) pauses updates quietly without showing a network-error
+  banner. When the account server is unreachable or unconfigured, clients fall
+  back seamlessly to direct GitHub feeds (`releases/latest` and `beta-feed`).
 - **Checks never cross tracks.** A build is offered only when it is on the
-  selected track and newer.
+  selected track, newer, not revoked, and not on `~/.ade/update-policy.json`'s
+  `skippedVersions` deny-list (shared by Desktop, Brain, CLI, and remote
+  "Update & restart").
 - **The guarded switch** (`trackSwitchGuard.ts`) reads the target's
   `release-manifest.json` and blocks when any local database's compat level
   (`dbCompatRecord.ts`, `DB_COMPAT_LEVEL` in `shared/releaseCompat.ts`) is
-  higher, or unreadable.
+  higher, or unreadable. When an account switches Beta → Stable while a local
+  database has a higher compat level, that computer holds safely on Beta with a
+  calm status note until Stable catches up.
 - **Database copies**: before a new version first opens a database, DAEX copies
-  it to `<db>.pre-<version>-from-<previous>.bak` (SQLite online backup; last 3
-  kept). Settings › Advanced › Database copies lists them.
+  it to `<db>.pre-<version>-from-<previous>.bak` (SQLite online backup; Scouts
+  database included). Settings › Advanced › Database copies lists them.
+- **Pre-window crash referee**: `desktopCrashReferee.ts` writes a launch marker
+  on boot and marks it healthy once the first BrowserWindow renders. After two
+  consecutive evidenced pre-window crashes (Crashpad `.dmp` or macOS `.ips`
+  newer than the marker and within the same OS boot, ignoring force-quits and
+  OS reboots), DAEX quarantines the version into `skippedVersions` and rolls
+  back atomically from the external rescue cache outside the app bundle.
 - **Other machines.** Remote "Update & restart"
   (`apps/ade-cli/src/services/runtime/machineUpdateAndRestart.ts`) never moves a
-  machine across tracks. Each update check reads the newest Stable and Beta
-  manifests (`latestByTrack.ts`), so another machine is offered the newest
-  build on its own track. The phone and DAEX Web learn it from the account
-  directory's `GET /releases/latest`. General's update rows offer a Stable/Beta
-  choice per eligible computer; the web has no `switchUpdateTrack`.
-- `daex brain update` with `latest` follows the machine's track.
+  machine across tracks and enforces `skippedVersions`. `GET /releases/latest`
+  and `GET /client/minimum` are ring-aware when signed in, and every machine
+  heartbeat reports `runningVersion`; DAEX Cloud `/booted` reports `dbHealthy`,
+  `dbCompatLevel` and `dbHealthError`.
+- `daex brain update` with `latest` follows the machine's track;
+  `daex update track [stable|beta]` inspects or updates the track.
 
 Beta builds come from `.github/workflows/beta.yml`.
 
@@ -334,3 +365,12 @@ downloaded update only when that stops nothing (`decideInstallOnQuit`,
 the app runs the brain itself. Work is re-read right before the service stops.
 The updater's own relaunch starts hidden, runs the transaction and closes
 (windows of 10 minutes, 3 on macOS where Squirrel leaves no marker).
+
+**Always-on closed-app quiet updates**: on always-on machines (e.g. a Mac Studio
+driven remotely while the Desktop window is closed) with `automaticInstall` on,
+the primary background Brain (`brainQuietAutoUpdater.ts`) checks Traffic Cop
+periodically, syncs canonical account track changes, skips `DB_COMPAT_LEVEL`
+changes, and applies quiet updates only after two consecutive truly-quiet
+observations (zero active turns/PTYs/lane setups/watched terminals/PR
+watches/recordings, no recent remote phone/web interaction, no imminent
+scheduled wake, and Desktop window closed), keeping strictly one Brain running.

@@ -113,6 +113,9 @@ describe("checkRemoteAdeCommand", () => {
     ["write", "stopping a scout's screen", ["scouts", "screen", "stop", "Research"]],
     ["write", "pinning a scout", ["scouts", "pin", "Research"]],
     ["read", "asking a scout", ["scouts", "ask", "Research", "--text=hi"]],
+    ["write", "changing the account-wide update track", ["update", "track", "beta"]],
+    ["write", "changing the account-wide update track behind --version", ["update", "--version", "v1.2.150", "track", "beta"]],
+    ["read", "changing the account-wide update track from read scope", ["update", "track", "stable"]],
   ] as const)("%s access refuses %s", (scope, _label, args) => {
     const verdict = checkRemoteAdeCommand([...args], scope);
     expect(verdict.ok).toBe(false);
@@ -128,6 +131,7 @@ describe("checkRemoteAdeCommand", () => {
     ["read", ["search", "login bug", "--text"], ["search", "login bug", "--text"]],
     ["read", ["github", "app-auth", "status"], ["github", "app-auth", "status"]],
     ["read", ["lanes", "create", "--help"], ["lanes", "create", "--help"]],
+    ["read", ["update", "track"], ["update", "track"]],
     ["read", ["chat", "wait", "x", "--for", "idle"], ["chat", "wait", "x", "--for", "idle"]],
     ["read", ["skills", "list"], ["skills", "list"]],
     ["read", ["usage", "prices", "list"], ["usage", "prices", "list"]],

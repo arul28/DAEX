@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { ArrowsClockwise } from "@phosphor-icons/react";
 import type { RemoteRuntimeConnectionSnapshot } from "../../../shared/types";
+import { useAccountStatus } from "../../lib/account";
 import { openExternalUrl } from "../../lib/openExternal";
 import { useAutoUpdateSnapshot } from "../app/useAutoUpdateSnapshot";
 import {
@@ -114,7 +115,10 @@ function OtherMachinesUpdates({ group, anchor, compact = false }: UpdatesProps) 
   const showTracks = updateSnapshot.track?.running === "beta"
     || updateSnapshot.track?.selected === "beta"
     || machines.some((machine) => machineUpdateTrack(machine) === "beta");
-  const canSwitchTracks = canSwitchMachineTracks();
+  const { status: accountStatus } = useAccountStatus();
+  // When signed in, one canonical account-wide switch governs every signed-in
+  // computer and DAEX Cloud, so hide redundant per-machine track toggles.
+  const canSwitchTracks = !accountStatus.signedIn && canSwitchMachineTracks();
   const cloudBox = adeCloudRowBox(cloud);
 
   if (compact && ownMachines.length === 0 && !cloudBox) return null;

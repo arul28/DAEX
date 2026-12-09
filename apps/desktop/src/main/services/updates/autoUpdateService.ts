@@ -59,6 +59,18 @@ import {
 } from "./updaterNetRecovery";
 import { startDownloadStallWatchdog, type DownloadStallWatchdog } from "./downloadStallWatchdog";
 import { updateTrackOfVersion, type UpdateTrack } from "../../../shared/updateTrack";
+import {
+  buildTrafficCopHeaders,
+  classifyTrafficCopFeedError,
+  fetchTrafficCopPolicy,
+  findRevokedReleaseInPolicy,
+  TRAFFIC_COP_APP_ID,
+  trafficCopPlatformSlug,
+  type TrafficCopAuthContext,
+  type TrafficCopRevokedRelease,
+  type TrafficCopUpdatePolicy,
+} from "../../../shared/trafficCopClient";
+import { scrubFreeTextThenCut } from "../../../shared/sentry/scrub";
 import { createTrackFeedPolicy } from "./updateTrackFeed";
 import type { LatestByTrackReader } from "../../../shared/latestByTrack";
 import type { UpdateTrackSwitchResult } from "../../../shared/types";
@@ -183,6 +195,8 @@ type AutoUpdaterLike = {
   allowPrerelease?: boolean;
   /** electron-updater: accept an older version from the feed. */
   allowDowngrade?: boolean;
+  /** electron-updater: extra HTTP headers (set ONLY around Traffic Cop check, cleared before download). */
+  requestHeaders?: Record<string, string> | null;
   setFeedURL?: (
     options:
       | { provider: "github"; owner: string; repo: string }
@@ -373,6 +387,17 @@ type CreateAutoUpdateServiceArgs = {
     installerPath: string | null;
     closeAfterInstall: boolean;
   }) => (() => void) | null;
+  /**
+   * Non-blocking, fail-open hook run right before the native installer handoff
+   * (e.g. staging the verified fallback payload and beginning external rescue
+   * probation). Any rejection is logged and ignored so updates are never wedged.
+   */
+  onBeforeInstallHandoff?: (args: {
+    currentVersion: string;
+    targetVersion: string;
+    downloadedFilePath: string | null;
+    downloadedSha512Base64: string | null;
+  }) => Promise<void> | void;
   /** Quits and reopens ADE, after the usual quit warnings. */
   /** Resolves true once the person agreed to restart; false when they kept ADE open. */
   relaunchApp?: () => Promise<boolean>;
@@ -453,6 +478,33 @@ type CreateAutoUpdateServiceArgs = {
   readSelectedTrack?: () => UpdateTrack | null;
   /** Saves the machine's chosen track. Absent: a switch cannot be started. */
   writeSelectedTrack?: (track: UpdateTrack) => void;
+  /**
+   * Optional machine-level deny-list reader (e.g. `~/.ade/update-policy.json`
+   * `skippedVersions`). Versions listed here are never offered by ordinary
+   * checks or track switches.
+   */
+  readSkippedVersions?: () => readonly string[];
+  /**
+   * Optional Traffic Cop (account directory) base URL. When configured, checks
+   * query `/updates/policy` (when signed in) and `/updates/feed/:track/` first,
+   * falling back seamlessly to direct GitHub feeds if the directory is unreachable.
+   */
+  trafficCopBaseUrl?: () => string | null | undefined;
+  /** Optional signed-in account credentials for Traffic Cop requests. */
+  getTrafficCopAuthContext?: () => Promise<TrafficCopAuthContext | null>;
+  /** Injectable Traffic Cop policy fetcher (for tests). */
+  fetchTrafficCopPolicyImpl?: typeof fetchTrafficCopPolicy;
+  /**
+   * Called after each successful `/updates/policy` read so the host can sync
+   * the account's canonical track into `~/.ade/update-track.json` (respecting
+   * `DB_COMPAT_LEVEL` / `trackSwitchGuard` when switching Beta → Stable).
+   */
+  onAccountTrackPolicy?: (
+    policy: TrafficCopUpdatePolicy,
+    auth: TrafficCopAuthContext | null,
+  ) => Promise<{ compatHold?: { target: UpdateTrack; reason: string } | null } | void>;
+  /** Host CPU architecture (defaults to `process.arch`). */
+  arch?: string;
   /**
    * Reads the newest build of both tracks beside each update check
    * (`latestByTrack.ts`). Absent: never read, and the snapshot carries no
@@ -582,6 +634,15 @@ function cloneSnapshot(snapshot: AutoUpdateSnapshot): AutoUpdateSnapshot {
     lastInstallFailed: snapshot.lastInstallFailed ? { ...snapshot.lastInstallFailed } : null,
     autoApplyPending: snapshot.autoApplyPending ? { ...snapshot.autoApplyPending } : null,
     checkFailure: snapshot.checkFailure ? { ...snapshot.checkFailure } : null,
+    ...(snapshot.track
+      ? {
+          track: {
+            ...snapshot.track,
+            ...(snapshot.track.rolloutHalted ? { rolloutHalted: { ...snapshot.track.rolloutHalted } } : {}),
+            ...(snapshot.track.compatHold ? { compatHold: { ...snapshot.track.compatHold } } : {}),
+          },
+        }
+      : {}),
     ...(snapshot.latestByTrack ? { latestByTrack: { ...snapshot.latestByTrack } } : {}),
     updateTransaction: snapshot.updateTransaction
       ? {
@@ -594,6 +655,34 @@ function cloneSnapshot(snapshot: AutoUpdateSnapshot): AutoUpdateSnapshot {
 
 function formatErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error ?? "unknown");
+}
+
+function matchDownloadedFileSha512(info: UpdateDownloadedInfo, downloadedPath: string | null): string | null {
+  const downloadedBase = downloadedPath ? path.basename(downloadedPath).toLowerCase() : null;
+  if (downloadedBase && Array.isArray(info.files) && info.files.length > 0) {
+    for (const file of info.files) {
+      if (typeof file?.sha512 !== "string" || !file.sha512.trim()) continue;
+      const rawUrl = typeof file.url === "string" ? file.url.trim() : "";
+      if (!rawUrl) continue;
+      let candidateName = rawUrl;
+      try {
+        candidateName = decodeURIComponent(rawUrl.split("?")[0]?.split("#")[0] ?? rawUrl);
+      } catch {
+        candidateName = rawUrl;
+      }
+      if (path.posix.basename(candidateName.replace(/\\/g, "/")).toLowerCase() === downloadedBase) {
+        return file.sha512.trim();
+      }
+    }
+    // Multi-file manifests (e.g. latest-mac.yml containing both arm64 & x64 zips)
+    // put the arm64 hash in top-level `info.sha512`. If no `files[]` entry matched
+    // `downloadedPath`, return null so `desktopCrashReferee` computes the real SHA-512
+    // from disk instead of pairing an arm64 hash with an x64 archive!
+    if (info.files.length > 1) return null;
+  }
+  if (typeof info.sha512 === "string" && info.sha512.trim()) return info.sha512.trim();
+  const singleFile = Array.isArray(info.files) && info.files.length === 1 ? info.files[0] : null;
+  return typeof singleFile?.sha512 === "string" && singleFile.sha512.trim() ? singleFile.sha512.trim() : null;
 }
 
 function updateDownloadedFilePath(info: UpdateDownloadedInfo): string | null {
@@ -889,6 +978,13 @@ export function createAutoUpdateService({
   writeSelectedTrack,
   latestByTrack,
   readUpdateBlockReport,
+  arch = process.arch,
+  readSkippedVersions,
+  trafficCopBaseUrl,
+  getTrafficCopAuthContext,
+  fetchTrafficCopPolicyImpl,
+  onAccountTrackPolicy,
+  onBeforeInstallHandoff,
 }: CreateAutoUpdateServiceArgs) {
   // The default updater attaches the .deb install itself when it loads.
   // Reading its fields here would load electron-updater on every launch.
@@ -1041,6 +1137,32 @@ export function createAutoUpdateService({
   let autoUpdatePreferences = normalizeAutoUpdatePreferences(
     initialState.state.autoUpdatePreferences,
   );
+  let accountManagedTrack = false;
+  let currentRing: string | null = null;
+  let rolloutHalted: { reason: string | null } | null = null;
+  let compatHold: { target: UpdateTrack; reason: string } | null = null;
+  let revokedReleases: TrafficCopRevokedRelease[] = [];
+  let trafficCopCheckInProgress = false;
+  const trafficCopPlatform = trafficCopPlatformSlug(platform, arch);
+
+  const isVersionRevoked = (version: string | null | undefined): boolean =>
+    findRevokedReleaseInPolicy(revokedReleases, version, trafficCopPlatform) !== null;
+
+  const rememberRevokedVersion = (version: string | null | undefined, reason: string | null): void => {
+    const trimmed = version?.trim();
+    if (!trimmed || isVersionRevoked(trimmed)) return;
+    revokedReleases = [
+      ...revokedReleases,
+      {
+        appId: TRAFFIC_COP_APP_ID,
+        version: trimmed,
+        platform: trafficCopPlatform,
+        reason,
+        revokedAt: nowMs(),
+      },
+    ];
+  };
+
   // Update tracks: docs/plans/beta-track.md and updateTrackFeed.ts. A build
   // that cannot save a choice (dev, Alpha) has no track, so its snapshot
   // carries none and Settings shows no Update track control.
@@ -1053,10 +1175,23 @@ export function createAutoUpdateService({
     skippedVersion: typeof initialState.state.wentBackFrom?.version === "string"
       ? initialState.state.wentBackFrom.version
       : null,
+    readSkippedVersions,
+    trafficCopBaseUrl,
+    isRevokedVersion: isVersionRevoked,
     logger,
   });
   const trackPatch = (): Pick<AutoUpdateSnapshot, "track"> =>
-    (writeSelectedTrack ? { track: trackFeed.state() } : {});
+    (writeSelectedTrack
+      ? {
+          track: {
+            ...trackFeed.state(),
+            ...(accountManagedTrack ? { accountManaged: true } : {}),
+            ...(currentRing ? { ring: currentRing } : {}),
+            ...(rolloutHalted ? { rolloutHalted } : {}),
+            ...(compatHold ? { compatHold } : {}),
+          },
+        }
+      : {});
 
   let snapshot: AutoUpdateSnapshot = {
     ...createEmptyAutoUpdateSnapshot(currentVersion),
@@ -1149,6 +1284,7 @@ export function createAutoUpdateService({
   let activityCheckInProgress = false;
   let disposed = false;
   let downloadedFilePath: string | null = null;
+  let downloadedFileSha512: string | null = null;
   let restorePromise: Promise<boolean> | null = null;
   let archiveRestoreInProgress = false;
   let staleHandoffRecoveriesThisInstall = 0;
@@ -1573,8 +1709,18 @@ export function createAutoUpdateService({
       ignoredDownloadVersion = null;
       return;
     }
+    if (!trackFeed.goingBackTo() && (isVersionRevoked(info.version) || trackFeed.isSkippedVersion(info.version))) {
+      const revoked = isVersionRevoked(info.version);
+      logger.warn(revoked ? "autoUpdate.downloaded_revoked_discarded" : "autoUpdate.downloaded_skipped_discarded", {
+        version: info.version,
+      });
+      clearRevokedStagedUpdate(revoked ? "downloaded_revoked" : "downloaded_skipped", info.version);
+      if (revoked) captureUpdateBlockedAnalytics("revoked");
+      return;
+    }
     rememberUpdateSize(info);
     downloadedFilePath = updateDownloadedFilePath(info);
+    downloadedFileSha512 = matchDownloadedFileSha512(info, downloadedFilePath);
     patchSnapshot({
       status: "ready",
       parked: null,
@@ -1647,6 +1793,17 @@ export function createAutoUpdateService({
 
   const onError = (err: unknown) => {
     const message = formatErrorMessage(err);
+    const trafficCopSignal = currentPhase === "check" ? classifyTrafficCopFeedError(err) : null;
+    if (trafficCopSignal) {
+      // Handled quietly in runUpdateCheck (410 release_revoked / 503 rollout_halted):
+      // never show a scary generic network-error banner.
+      return;
+    }
+    if (trafficCopCheckInProgress && currentPhase === "check") {
+      // Traffic Cop check failed and is about to fall back to GitHub; suppress
+      // intermediate error banners so the fallback runs cleanly.
+      return;
+    }
     const classified = classifyUpdateError(err, currentPhase);
     logger.warn("autoUpdate.error", {
       message,
@@ -1872,6 +2029,197 @@ export function createAutoUpdateService({
     }
   }
 
+  const captureUpdateBlockedAnalytics = (kind: "revoked" | "halted"): void => {
+    productAnalyticsService?.captureInternal({
+      event: "ade_feature_used",
+      surface: "desktop",
+      properties: {
+        feature: "updates",
+        action: "update_blocked",
+        outcome: kind,
+        mode: "automatic",
+      },
+      dedupeKey: `updates:update_blocked:${kind}`,
+      minimumIntervalMs: AUTO_APPLY_DEFERRED_ANALYTICS_DEDUPE_MS,
+    });
+  };
+
+  const clearRevokedStagedUpdate = (reason: string, revokedVersion?: string | null): void => {
+    const stagedVersion = snapshot.version;
+    const matchesStaged = Boolean(
+      stagedVersion
+      && (
+        (revokedVersion && compareUpdateVersions(stagedVersion, revokedVersion) === 0)
+        || isVersionRevoked(stagedVersion)
+      ),
+    );
+    if (!matchesStaged) return;
+    resetAutoApplyTracking(true);
+    downloadedFilePath = null;
+    downloadedFileSha512 = null;
+    compressedUpdateBytes = null;
+    compressedUpdateVersion = null;
+    ignoredDownloadVersion = null;
+    cleanupUpdaterCacheDir({
+      updaterCacheDir,
+      logger,
+      reason: `revoked:${reason}`,
+    });
+    logger.warn("autoUpdate.staged_update_revoked_cleared", {
+      version: stagedVersion,
+      reason,
+    });
+    patchSnapshot({
+      ...createEmptyAutoUpdateSnapshot(currentVersion),
+      installMode: snapshot.installMode,
+      downloadUrl: snapshot.downloadUrl,
+      recentlyInstalled: snapshot.recentlyInstalled,
+      lastInstallFailed: snapshot.lastInstallFailed,
+      autoApplySuppressedUntil: snapshot.autoApplySuppressedUntil,
+      updateTransaction: snapshot.updateTransaction ?? null,
+      lastCheckedAt: nowMs(),
+      ...trackPatch(),
+      ...(latestByTrack ? { latestByTrack: { ...latestByTrack.current() } } : {}),
+    });
+  };
+
+  const refreshTrafficCopPolicyInternal = async (): Promise<{
+    policy: TrafficCopUpdatePolicy | null;
+    auth: TrafficCopAuthContext | null;
+    halted: boolean;
+  }> => {
+    let baseUrl: string | null = null;
+    try {
+      baseUrl = trafficCopBaseUrl?.()?.trim() || null;
+    } catch {
+      baseUrl = null;
+    }
+    let auth: TrafficCopAuthContext | null = null;
+    if (getTrafficCopAuthContext) {
+      try {
+        auth = await getTrafficCopAuthContext();
+      } catch {
+        auth = null;
+      }
+    }
+    if (!baseUrl || !auth?.accessToken) {
+      const wasAccountManaged = accountManagedTrack
+        || currentRing !== null
+        || compatHold !== null
+        || rolloutHalted !== null
+        || revokedReleases.length > 0;
+      accountManagedTrack = false;
+      currentRing = null;
+      compatHold = null;
+      rolloutHalted = null;
+      revokedReleases = [];
+      if (wasAccountManaged) patchSnapshot(trackPatch());
+      return { policy: null, auth, halted: false };
+    }
+    try {
+      const fetcher = fetchTrafficCopPolicyImpl ?? fetchTrafficCopPolicy;
+      const policy = await fetcher({
+        baseUrl,
+        accessToken: auth.accessToken,
+        machineKey: auth.machineKey,
+        platform: trafficCopPlatform,
+      });
+      accountManagedTrack = true;
+      currentRing = policy.ring;
+      revokedReleases = policy.revokedVersions;
+      if (onAccountTrackPolicy) {
+        try {
+          const synced = await onAccountTrackPolicy(policy, auth);
+          compatHold = synced?.compatHold ?? null;
+        } catch (error) {
+          logger.warn("autoUpdate.account_track_sync_failed", {
+            track: policy.track,
+            error: scrubFreeTextThenCut(formatErrorMessage(error), 300),
+          });
+          captureError(error, {
+            level: "warning",
+            tags: { area: "auto_update", step: "account_track_sync" },
+            fingerprint: ["auto_update", "account_track_sync_failed"],
+          });
+        }
+      }
+      trackFeed.refreshSelected();
+      const activeTrack = trackFeed.state().switching ?? trackFeed.state().selected;
+      const activeHalt = policy.halts[activeTrack] ?? { halted: policy.halted, reason: policy.haltReason };
+      rolloutHalted = activeHalt.halted ? { reason: activeHalt.reason } : null;
+      if (snapshot.version && isVersionRevoked(snapshot.version)) {
+        clearRevokedStagedUpdate("policy_revoked", snapshot.version);
+        captureUpdateBlockedAnalytics("revoked");
+      }
+      if (rolloutHalted) {
+        resetAutoApplyTracking(true);
+        captureUpdateBlockedAnalytics("halted");
+      }
+      patchSnapshot(trackPatch());
+      return { policy, auth, halted: Boolean(rolloutHalted) };
+    } catch (error) {
+      logger.warn("autoUpdate.policy_fetch_failed", {
+        error: scrubFreeTextThenCut(formatErrorMessage(error), 300),
+      });
+      captureError(error, {
+        level: "warning",
+        tags: { area: "auto_update", step: "traffic_cop_policy" },
+        fingerprint: ["auto_update", "traffic_cop_policy_fetch_failed"],
+      });
+      return { policy: null, auth, halted: false };
+    }
+  };
+
+  async function checkFeedWithTrafficCopAndNetRecovery(
+    userInitiated: boolean,
+    auth: TrafficCopAuthContext | null,
+  ): Promise<unknown> {
+    if (!trackFeed.isUsingTrafficCop()) {
+      updater.requestHeaders = null;
+      return await checkFeedRecoveringNetSession(userInitiated);
+    }
+    trafficCopCheckInProgress = true;
+    updater.requestHeaders = auth?.accessToken ? buildTrafficCopHeaders(auth) : null;
+    try {
+      const result = await checkFeedRecoveringNetSession(userInitiated);
+      // Traffic Cop answered 200: clear any prior feed-level halt notice.
+      if (rolloutHalted) {
+        rolloutHalted = null;
+        patchSnapshot(trackPatch());
+      }
+      return result;
+    } catch (error) {
+      const signal = classifyTrafficCopFeedError(error);
+      if (signal) {
+        // Explicit server kill switch (410 revoked or 503 halted): NEVER bypass to GitHub.
+        throw error;
+      }
+      // Missing beta feed (404) is a valid Traffic Cop answer, not an outage.
+      if (trackFeed.isMissingFeed(error, currentPhase)) {
+        throw error;
+      }
+      // Traffic Cop unreachable / 5xx: fall back seamlessly to direct GitHub feeds.
+      logger.warn("autoUpdate.traffic_cop_fallback_to_github", {
+        track: trackFeed.state().switching ?? trackFeed.state().selected,
+        error: scrubFreeTextThenCut(formatErrorMessage(error), 300),
+      });
+      captureError(error, {
+        level: "warning",
+        tags: { area: "auto_update", step: "traffic_cop_feed_fallback" },
+        fingerprint: ["auto_update", "traffic_cop_fallback_to_github"],
+      });
+      trafficCopCheckInProgress = false;
+      updater.requestHeaders = null;
+      trackFeed.configure({ useGithubFallback: true });
+      return await checkFeedRecoveringNetSession(userInitiated);
+    } finally {
+      trafficCopCheckInProgress = false;
+      // CRITICAL: always clear requestHeaders before downloadUpdate() fetches GitHub assets
+      // so account bearer tokens NEVER leave the Traffic Cop origin.
+      updater.requestHeaders = null;
+    }
+  }
+
   async function runUpdateCheck(userInitiated = false): Promise<void> {
     if (checkPromise) {
       await checkPromise;
@@ -1914,64 +2262,113 @@ export function createAutoUpdateService({
       : null;
     readyCheckInProgress = isReadyCheck;
     checkFailureKind = null;
-    // The CLI can change the choice between checks.
-    if (trackFeed.refreshSelected()) patchSnapshot(trackPatch());
-    trackFeed.configure();
-    checkPromise = checkFeedRecoveringNetSession(userInitiated)
-      .then(async (result) => {
-        // The feed answered, so the updater's session works again and anything
-        // that fails from here on is download-side.
-        netRecoveryExhausted = false;
-        currentPhase = "download";
-        patchSnapshot({ lastCheckedAt: nowMs(), checkFailure: null });
-        const offeredInfo = isUpdateCheckResultLike(result) ? result.updateInfo : undefined;
-        const offerRejected = offeredInfo?.version != null && !trackFeed.acceptsOffer(offeredInfo.version);
-        // A turned-down offer is not this machine's latest version either.
-        const updateInfo = offerRejected ? undefined : offeredInfo;
-        const checkToken = isUpdateCheckResultLike(result) && isCancellationTokenLike(result.cancellationToken)
-          ? result.cancellationToken
-          : null;
-        if (checkToken) {
-          cancellationTokenClass = checkToken.constructor as new () => CancellationTokenLike;
-        }
-        if (
-          updateInfo
-          && (!snapshot.version || compareUpdateVersions(updateInfo.version, snapshot.version) >= 0)
-        ) {
-          rememberUpdateSize(updateInfo);
-        }
-        if (updateInfo?.version) {
-          patchSnapshot({ latestKnownVersion: updateInfo.version });
-        }
-        if (snapshot.status === "ready" || ignoredDownloadVersion) {
-          ignoredDownloadVersion = null;
+    checkPromise = (async () => {
+      let trafficCopAuth: TrafficCopAuthContext | null = null;
+      if (!trackFeed.goingBackTo()) {
+        const policyOutcome = await refreshTrafficCopPolicyInternal();
+        trafficCopAuth = policyOutcome.auth;
+        if (policyOutcome.halted) {
+          logger.info("autoUpdate.check_paused_rollout_halted", {
+            track: trackFeed.state().switching ?? trackFeed.state().selected,
+            reason: rolloutHalted?.reason ?? null,
+          });
+          patchSnapshot({ lastCheckedAt: nowMs(), checkFailure: null, ...trackPatch() });
           return;
         }
-        if (offerRejected) return;
-        if (snapshot.version) {
-          const downloadTarget = updaterCacheDir ?? path.dirname(globalStatePath);
-          const reusesPreservedDownload = reusableDownloadedVersion === snapshot.version;
-          if (!preflightArtifactSize()) return;
-          if (!reusesPreservedDownload && !preflightSpace("download", downloadTarget)) return;
-          currentPhase = "download";
-          patchSnapshot({
-            status: "downloading",
-            progressPercent: 0,
-            totalBytes: compressedUpdateBytes,
-            error: null,
-            errorDetails: null,
+      }
+      // The CLI or policy sync can change the choice between checks.
+      if (trackFeed.refreshSelected()) patchSnapshot(trackPatch());
+      trackFeed.configure();
+      const result = await checkFeedWithTrafficCopAndNetRecovery(userInitiated, trafficCopAuth);
+      // The feed answered, so the updater's session works again and anything
+      // that fails from here on is download-side.
+      netRecoveryExhausted = false;
+      currentPhase = "download";
+      patchSnapshot({ lastCheckedAt: nowMs(), checkFailure: null });
+      const offeredInfo = isUpdateCheckResultLike(result) ? result.updateInfo : undefined;
+      const offerRejected = offeredInfo?.version != null && !trackFeed.acceptsOffer(offeredInfo.version);
+      // A turned-down offer is not this machine's latest version either.
+      const updateInfo = offerRejected ? undefined : offeredInfo;
+      const checkToken = isUpdateCheckResultLike(result) && isCancellationTokenLike(result.cancellationToken)
+        ? result.cancellationToken
+        : null;
+      if (checkToken) {
+        cancellationTokenClass = checkToken.constructor as new () => CancellationTokenLike;
+      }
+      if (
+        updateInfo
+        && (!snapshot.version || compareUpdateVersions(updateInfo.version, snapshot.version) >= 0)
+      ) {
+        rememberUpdateSize(updateInfo);
+      }
+      if (updateInfo?.version) {
+        patchSnapshot({ latestKnownVersion: updateInfo.version });
+      }
+      if (snapshot.status === "ready" || ignoredDownloadVersion) {
+        ignoredDownloadVersion = null;
+        return;
+      }
+      if (offerRejected) return;
+      if (snapshot.version) {
+        const downloadTarget = updaterCacheDir ?? path.dirname(globalStatePath);
+        const reusesPreservedDownload = reusableDownloadedVersion === snapshot.version;
+        if (!preflightArtifactSize()) return;
+        if (!reusesPreservedDownload && !preflightSpace("download", downloadTarget)) return;
+        currentPhase = "download";
+        patchSnapshot({
+          status: "downloading",
+          progressPercent: 0,
+          totalBytes: compressedUpdateBytes,
+          error: null,
+          errorDetails: null,
+        });
+        if (updater.downloadUpdate) {
+          await downloadWatchingForStall(checkToken ?? newCancellationToken(), "check");
+          return;
+        }
+      }
+      const downloadPromise = extractDownloadPromise(result);
+      if (downloadPromise) {
+        await downloadPromise;
+      }
+    })()
+      .catch((error) => {
+        const trafficCopSignal = classifyTrafficCopFeedError(error);
+        if (trafficCopSignal?.kind === "revoked") {
+          rememberRevokedVersion(trafficCopSignal.version, trafficCopSignal.reason);
+          logger.warn("autoUpdate.release_revoked", {
+            version: trafficCopSignal.version,
+            reason: trafficCopSignal.reason,
           });
-          if (updater.downloadUpdate) {
-            await downloadWatchingForStall(checkToken ?? newCancellationToken(), "check");
+          clearRevokedStagedUpdate("feed_410_revoked", trafficCopSignal.version);
+          captureUpdateBlockedAnalytics("revoked");
+          if (readyRefreshInProgress) {
+            readyRefreshFailure.current = { error, phase: "verification" };
             return;
           }
+          if (snapshot.status === "checking") {
+            patchSnapshot({ ...preservedOrIdlePatch("idle"), lastCheckedAt: nowMs(), checkFailure: null });
+          } else {
+            patchSnapshot({ lastCheckedAt: nowMs(), checkFailure: null, ...trackPatch() });
+          }
+          return;
         }
-        const downloadPromise = extractDownloadPromise(result);
-        if (downloadPromise) {
-          await downloadPromise;
+        if (trafficCopSignal?.kind === "halted") {
+          rolloutHalted = { reason: trafficCopSignal.reason };
+          resetAutoApplyTracking(true);
+          logger.info("autoUpdate.rollout_halted", { reason: trafficCopSignal.reason });
+          captureUpdateBlockedAnalytics("halted");
+          if (readyRefreshInProgress) {
+            readyRefreshFailure.current = { error, phase: "verification" };
+            return;
+          }
+          if (snapshot.status === "checking") {
+            patchSnapshot({ ...preservedOrIdlePatch("idle"), lastCheckedAt: nowMs(), checkFailure: null, ...trackPatch() });
+          } else {
+            patchSnapshot({ lastCheckedAt: nowMs(), checkFailure: null, ...trackPatch() });
+          }
+          return;
         }
-      })
-      .catch((error) => {
         if (trackFeed.isMissingFeed(error, currentPhase)) {
           if (snapshot.status === "checking") patchSnapshot(preservedOrIdlePatch("idle"));
           return;
@@ -2215,6 +2612,7 @@ export function createAutoUpdateService({
       || snapshot.status !== "ready"
       || quitAndInstallPromise != null
       || installQuitArmed
+      || rolloutHalted != null
     ) {
       return false;
     }
@@ -2678,6 +3076,7 @@ export function createAutoUpdateService({
     });
     patchSnapshot({
       ...readySnapshot,
+      ...trackPatch(),
       status: "ready",
       latestKnownVersion: snapshot.latestKnownVersion ?? readySnapshot.latestKnownVersion,
       progressPercent: 100,
@@ -2690,7 +3089,7 @@ export function createAutoUpdateService({
       autoApplyPending: null,
     });
     installReadySnapshot = null;
-    scheduleAutoApply(0);
+    if (!rolloutHalted) scheduleAutoApply(0);
     return false;
   }
 
@@ -2912,11 +3311,33 @@ export function createAutoUpdateService({
       currentPhase = "verification";
       const refreshSucceeded = await refreshReadyUpdateBeforeInstall();
       if (!refreshSucceeded) {
+        if (!trackFeed.goingBackTo() && (rolloutHalted || isVersionRevoked(originalReadySnapshot.version))) {
+          if (isVersionRevoked(originalReadySnapshot.version)) {
+            clearRevokedStagedUpdate("pre_install_refresh_revoked", originalReadySnapshot.version);
+          }
+          return false;
+        }
         return await abortInstall("refresh_failed", originalReadySnapshot);
       }
       const installVersion = snapshot.version;
       if (!installVersion) {
         return await abortInstall("refresh_failed", originalReadySnapshot);
+      }
+      if (!trackFeed.goingBackTo() && isVersionRevoked(installVersion)) {
+        logger.warn("autoUpdate.install_blocked_revoked", { version: installVersion });
+        clearRevokedStagedUpdate("pre_install_revoked", installVersion);
+        captureUpdateBlockedAnalytics("revoked");
+        return false;
+      }
+      if (!trackFeed.goingBackTo() && trackFeed.isSkippedVersion(installVersion)) {
+        logger.warn("autoUpdate.install_blocked_skipped", { version: installVersion });
+        clearRevokedStagedUpdate("pre_install_skipped", installVersion);
+        return false;
+      }
+      if (!trackFeed.goingBackTo() && rolloutHalted) {
+        logger.info("autoUpdate.install_blocked_halted", { version: installVersion, reason: rolloutHalted.reason });
+        captureUpdateBlockedAnalytics("halted");
+        return false;
       }
       if (!stagedArchiveStillPresent()) {
         const restored = await restoreStagedArchiveIfMissing("install_preflight");
@@ -3066,6 +3487,19 @@ export function createAutoUpdateService({
         // costs is not counted as quitting.
         runInstallHandoffCancel();
         try {
+          await onBeforeInstallHandoff?.({
+            currentVersion,
+            targetVersion: snapshot.version ?? installVersion,
+            downloadedFilePath,
+            downloadedSha512Base64: downloadedFileSha512,
+          });
+        } catch (error) {
+          logger.warn("autoUpdate.before_install_handoff_failed", {
+            version: snapshot.version ?? installVersion,
+            message: formatErrorMessage(error),
+          });
+        }
+        try {
           // A quit-install gets it too: on Windows it is also what keeps a copy
           // of ADE opened by hand mid-install from starting and being killed.
           cancelInstallHandoff = onInstallHandoff?.({
@@ -3148,7 +3582,9 @@ export function createAutoUpdateService({
     };
     quitAndInstallPromise = run().finally(() => {
       quitAndInstallPromise = null;
-      if (snapshot.status === "ready") scheduleAutoApply(autoApplyDeferred ? activityCheckMs : 0);
+      if (snapshot.status === "ready" && !rolloutHalted) {
+        scheduleAutoApply(autoApplyDeferred ? activityCheckMs : 0);
+      }
     });
     return quitAndInstallPromise;
   }
@@ -3304,6 +3740,13 @@ export function createAutoUpdateService({
 
   return {
     checkForUpdates,
+    refreshPolicy: async (): Promise<void> => {
+      await refreshTrafficCopPolicyInternal();
+    },
+    setCompatHold: (next: { target: UpdateTrack; reason: string } | null): void => {
+      compatHold = next;
+      patchSnapshot(trackPatch());
+    },
     startTrackSwitch,
     cancelTrackSwitch,
     startGoBack,
