@@ -2283,8 +2283,18 @@ foreach ($directory in $p.directories) {
 @{ ok = $true } | ConvertTo-Json -Compress
 `;
 
+/**
+ * Streaming SHA-256 helper using .NET directly instead of `Get-FileHash`.
+ * `Get-FileHash` is a `.psm1` script function in Windows PowerShell 5.1 that
+ * triggers module-loading progress XML (`#< CLIXML`) and fails with
+ * `CommandNotFoundException` when a parent PowerShell 7 (`pwsh`) process puts
+ * PS7's module paths ahead of PS5.1 in `PSModulePath`.
+ */
+const WINDOWS_SHA256_HELPER = String.raw`function Get-Sha256Hex([string]$path) { $sha = [Security.Cryptography.SHA256]::Create(); try { $s = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)); try { [BitConverter]::ToString($sha.ComputeHash($s)).Replace('-', '').ToLowerInvariant() } finally { $s.Dispose() } } finally { $sha.Dispose() } }`;
+
 const WINDOWS_RUNTIME_IDENTITY_SCRIPT = String.raw`
 $ErrorActionPreference = 'Stop'
+${WINDOWS_SHA256_HELPER}
 $p = [Console]::In.ReadToEnd() | ConvertFrom-Json
 $binary = [string]$p.binary
 $pathBinary = $null
@@ -2303,16 +2313,17 @@ if ($selected) {
   executableVersion = $version
   markerVersion = if (Test-Path -LiteralPath $p.versionMarker) { [IO.File]::ReadAllText([string]$p.versionMarker).Trim() } else { $null }
   markerSha256 = if (Test-Path -LiteralPath $p.sha256Marker) { [IO.File]::ReadAllText([string]$p.sha256Marker).Trim().ToLowerInvariant() } else { $null }
-  actualSha256 = if ($selected) { (Get-FileHash -LiteralPath $selected -Algorithm SHA256).Hash.ToLowerInvariant() } else { $null }
+  actualSha256 = if ($selected) { Get-Sha256Hex $selected } else { $null }
 } | ConvertTo-Json -Compress
 `;
 
 export const WINDOWS_FINALIZE_FILE_SCRIPT = String.raw`
 $ErrorActionPreference = 'Stop'
+${WINDOWS_SHA256_HELPER}
 $p = [Console]::In.ReadToEnd() | ConvertFrom-Json
 $file = Get-Item -LiteralPath $p.temp -ErrorAction Stop
 if ($file.Length -ne [int64]$p.size) { throw "Uploaded file size mismatch." }
-$hash = (Get-FileHash -LiteralPath $p.temp -Algorithm SHA256).Hash.ToLowerInvariant()
+$hash = Get-Sha256Hex ([string]$p.temp)
 if ($hash -ne ([string]$p.sha256).ToLowerInvariant()) { throw "Uploaded file checksum mismatch." }
 $dest = [string]$p.destination
 $destDir = [IO.Path]::GetDirectoryName($dest)
@@ -2351,10 +2362,11 @@ $p = [Console]::In.ReadToEnd() | ConvertFrom-Json
 
 const WINDOWS_INSTALL_NATIVE_DEPS_SCRIPT = String.raw`
 $ErrorActionPreference = 'Stop'
+${WINDOWS_SHA256_HELPER}
 $p = [Console]::In.ReadToEnd() | ConvertFrom-Json
 $archive = Get-Item -LiteralPath $p.temp -ErrorAction Stop
 if ($archive.Length -ne [int64]$p.size) { throw "Native dependency archive size mismatch." }
-$hash = (Get-FileHash -LiteralPath $p.temp -Algorithm SHA256).Hash.ToLowerInvariant()
+$hash = Get-Sha256Hex ([string]$p.temp)
 if ($hash -ne ([string]$p.sha256).ToLowerInvariant()) { throw "Native dependency archive checksum mismatch." }
 $tar = Get-Command tar.exe -ErrorAction SilentlyContinue
 if (-not $tar) { throw "Windows tar.exe is unavailable. Install the Windows tar component before reconnecting." }
@@ -2593,8 +2605,9 @@ async function bootstrapWindowsRemoteRuntime(args: {
   if (localPtyHostWorker) {
     const workerSha256 = hashLocalFile(localPtyHostWorker);
     const status = await execWindowsPowerShellJson<{ ready: boolean }>(ssh, String.raw`
+      ${WINDOWS_SHA256_HELPER}
       $p = [Console]::In.ReadToEnd() | ConvertFrom-Json
-      $ready = (Test-Path -LiteralPath $p.path -PathType Leaf) -and ((Get-FileHash -LiteralPath $p.path -Algorithm SHA256).Hash.ToLowerInvariant() -eq ([string]$p.sha256).ToLowerInvariant())
+      $ready = (Test-Path -LiteralPath $p.path -PathType Leaf) -and ((Get-Sha256Hex ([string]$p.path)) -eq ([string]$p.sha256).ToLowerInvariant())
       @{ ready = $ready } | ConvertTo-Json -Compress
     `, { path: layout.ptyHostWorker, sha256: workerSha256 }, `Unable to inspect the Windows ${BRAND.NAME} PTY worker.`);
     if (!status.ready) {
