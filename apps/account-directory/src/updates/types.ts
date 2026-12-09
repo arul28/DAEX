@@ -1,5 +1,6 @@
 /**
- * App-agnostic Traffic Cop types, normalizers, and feed filename mappings.
+ * App-agnostic Traffic Cop types, normalizers, feed filename mappings, and
+ * electron-builder YAML URL absolutizer.
  *
  * Intentionally carries zero DAEX-only business logic (`cr-sqlite`, Scouts,
  * Cloud, iOS, What's New) so this module can be extracted cleanly into a
@@ -15,7 +16,6 @@ export const ALL_RINGS = "*";
 
 export type UpdateTrack = "stable" | "beta";
 export type HaltTrackScope = UpdateTrack | "*";
-
 export type CanonicalPlatform = "darwin" | "win32" | "linux-x64" | "linux-arm64" | "*";
 
 export type FeedFileSpec = {
@@ -29,44 +29,20 @@ export type FeedFileSpec = {
  * electron-updater & release-manifest feed filenames supported by
  * `GET /updates/feed/:track/:filename`.
  */
-export const FEED_FILE_SPECS: Readonly<Record<string, FeedFileSpec>> = {
-  "latest-mac.yml": {
-    filename: "latest-mac.yml",
-    platform: "darwin",
-    format: "yml",
-    contentType: "text/yaml; charset=utf-8",
-  },
-  "latest.yml": {
-    filename: "latest.yml",
-    platform: "win32",
-    format: "yml",
-    contentType: "text/yaml; charset=utf-8",
-  },
-  "latest-linux.yml": {
-    filename: "latest-linux.yml",
-    platform: "linux-x64",
-    format: "yml",
-    contentType: "text/yaml; charset=utf-8",
-  },
-  "latest-linux-arm64.yml": {
-    filename: "latest-linux-arm64.yml",
-    platform: "linux-arm64",
-    format: "yml",
-    contentType: "text/yaml; charset=utf-8",
-  },
-  "release-manifest.json": {
-    filename: "release-manifest.json",
-    platform: "*",
-    format: "json",
-    contentType: "application/json; charset=utf-8",
-  },
-  "beta.json": {
-    filename: "beta.json",
-    platform: "*",
-    format: "json",
-    contentType: "application/json; charset=utf-8",
-  },
-};
+export const FEED_FILE_SPECS: ReadonlyMap<string, FeedFileSpec> = new Map<string, FeedFileSpec>([
+  ["latest-mac.yml", { filename: "latest-mac.yml", platform: "darwin", format: "yml", contentType: "text/yaml; charset=utf-8" }],
+  ["latest.yml", { filename: "latest.yml", platform: "win32", format: "yml", contentType: "text/yaml; charset=utf-8" }],
+  ["latest-linux.yml", { filename: "latest-linux.yml", platform: "linux-x64", format: "yml", contentType: "text/yaml; charset=utf-8" }],
+  ["latest-linux-arm64.yml", { filename: "latest-linux-arm64.yml", platform: "linux-arm64", format: "yml", contentType: "text/yaml; charset=utf-8" }],
+  ["release-manifest.json", { filename: "release-manifest.json", platform: "*", format: "json", contentType: "application/json; charset=utf-8" }],
+  ["beta.json", { filename: "beta.json", platform: "*", format: "json", contentType: "application/json; charset=utf-8" }],
+]);
+
+const PLATFORM_TO_FEED_SPEC: ReadonlyMap<string, FeedFileSpec> = new Map(
+  [...FEED_FILE_SPECS.values()]
+    .filter((spec) => spec.platform !== "*")
+    .map((spec) => [spec.platform, spec]),
+);
 
 export type UpdateRingRow = {
   app_id: string;
@@ -178,6 +154,13 @@ export type UpdateManifestResponse = {
   updatedAt: number | null;
 };
 
+export class RingValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "RingValidationError";
+  }
+}
+
 const SLUG_PATTERN = /^[a-z0-9][a-z0-9._-]{0,47}$/;
 const RING_PATTERN = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
@@ -185,6 +168,10 @@ const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 export const MAX_REASON_CHARS = 500;
 export const MAX_NOTE_CHARS = 500;
 export const MAX_MANIFEST_BYTES = 256 * 1024;
+
+export function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
 
 export function normalizeAppId(value: unknown, fallback = DEFAULT_APP_ID): string | null {
   if (value === undefined || value === null || value === "") return fallback;
@@ -221,29 +208,30 @@ export function normalizeHaltRingScope(value: unknown, fallback = ALL_RINGS): st
   return RING_PATTERN.test(trimmed) ? trimmed : null;
 }
 
-const PLATFORM_ALIASES: Readonly<Record<string, string>> = {
-  "*": "*",
-  all: "*",
-  darwin: "darwin",
-  mac: "darwin",
-  macos: "darwin",
-  osx: "darwin",
-  "darwin-arm64": "darwin",
-  "darwin-x64": "darwin",
-  win32: "win32",
-  win: "win32",
-  windows: "win32",
-  "win32-x64": "win32",
-  linux: "linux-x64",
-  "linux-x64": "linux-x64",
-  "linux-arm64": "linux-arm64",
-};
+const PLATFORM_ALIASES: ReadonlyMap<string, string> = new Map([
+  ["*", "*"],
+  ["all", "*"],
+  ["darwin", "darwin"],
+  ["mac", "darwin"],
+  ["macos", "darwin"],
+  ["osx", "darwin"],
+  ["darwin-arm64", "darwin"],
+  ["darwin-x64", "darwin"],
+  ["win32", "win32"],
+  ["win", "win32"],
+  ["windows", "win32"],
+  ["win32-x64", "win32"],
+  ["linux", "linux-x64"],
+  ["linux-x64", "linux-x64"],
+  ["linux-arm64", "linux-arm64"],
+]);
 
 export function normalizePlatform(value: unknown, fallback = ALL_PLATFORMS): string | null {
   if (value === undefined || value === null || value === "") return fallback;
   if (typeof value !== "string") return null;
   const trimmed = value.trim().toLowerCase();
-  if (Object.hasOwn(PLATFORM_ALIASES, trimmed)) return PLATFORM_ALIASES[trimmed]!;
+  const aliased = PLATFORM_ALIASES.get(trimmed);
+  if (aliased !== undefined) return aliased;
   return SLUG_PATTERN.test(trimmed) ? trimmed : null;
 }
 
@@ -274,8 +262,8 @@ export function extractVersionFromJson(raw: unknown): string | null {
       return null;
     }
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-  return normalizeVersion((parsed as Record<string, unknown>).version);
+  if (!isPlainRecord(parsed)) return null;
+  return normalizeVersion(parsed.version);
 }
 
 export function safeParseJson(raw: string | null | undefined): unknown {
@@ -288,5 +276,55 @@ export function safeParseJson(raw: string | null | undefined): unknown {
 }
 
 export function feedFileSpecFor(filename: string): FeedFileSpec | null {
-  return Object.hasOwn(FEED_FILE_SPECS, filename) ? FEED_FILE_SPECS[filename]! : null;
+  return FEED_FILE_SPECS.get(filename) ?? null;
+}
+
+export function defaultFeedFileSpecFor(track: UpdateTrack, platform: string): FeedFileSpec {
+  const matched = PLATFORM_TO_FEED_SPEC.get(platform);
+  if (matched) return matched;
+  return FEED_FILE_SPECS.get(track === "beta" ? "beta.json" : "release-manifest.json")!;
+}
+
+/**
+ * Rewrites relative `url:` and `path:` asset entries inside an electron-builder
+ * YAML manifest (`latest-mac.yml`, `latest.yml`, `latest-linux*.yml`) to
+ * absolute URLs under `releaseBaseUrl` (e.g. `https://github.com/.../download/v1.2.150/`).
+ *
+ * `electron-updater` resolves relative asset names against the feed base URL
+ * (`/updates/feed/<track>/`), which does not serve binary artifacts. Keeping
+ * `sha512`, `size`, and every other field byte-for-byte intact ensures
+ * signature and integrity verification remain untouched.
+ */
+export function absolutizeElectronBuilderYml(
+  yml: string,
+  releaseBaseUrl: string | null,
+): { ok: true; yml: string } | { ok: false; reason: string } {
+  const normalizedBase = releaseBaseUrl ? (releaseBaseUrl.endsWith("/") ? releaseBaseUrl : `${releaseBaseUrl}/`) : null;
+  const lines = yml.split(/\r?\n/);
+  const out: string[] = [];
+  const linePattern = /^(\s*(?:-\s*)?(?:url|path)\s*:\s*)(['"]?)([^\r\n]+?)\2(\s*)$/;
+
+  for (const line of lines) {
+    const match = linePattern.exec(line);
+    if (!match) {
+      out.push(line);
+      continue;
+    }
+    const prefix = match[1] ?? "";
+    const quote = match[2] ?? "";
+    const rawValue = (match[3] ?? "").trim();
+    const suffix = match[4] ?? "";
+    if (!rawValue || /^https?:\/\//i.test(rawValue)) {
+      out.push(line);
+      continue;
+    }
+    if (rawValue.includes("/") || rawValue.includes("\\") || rawValue === "." || rawValue === "..") {
+      return { ok: false, reason: `Invalid relative asset reference in YAML: ${rawValue}` };
+    }
+    if (!normalizedBase) {
+      return { ok: false, reason: "Relative asset reference in YAML cannot be absolutized without a release base URL." };
+    }
+    out.push(`${prefix}${quote}${normalizedBase}${encodeURIComponent(rawValue)}${quote}${suffix}`);
+  }
+  return { ok: true, yml: out.join("\n") };
 }

@@ -1,8 +1,9 @@
 import { LEGACY_DB_COMPAT_LEVEL } from "../../../desktop/src/shared/releaseCompat";
 import { compareUpdateVersions } from "../../../desktop/src/shared/updateVersions";
-import { getAccountRing, resolveEffectiveAccountTrack, resolveRingEntry } from "../updates/rolloutRings";
-import { DEFAULT_APP_ID, safeParseJson } from "../updates/types";
-import type { CloudInstance, CloudUpdateChannel, CloudUpdateCheck, CloudUpdateReason, CloudUpdateState } from "./contract";
+import { daexLegacyHeartbeatTrack } from "../daexUpdatesHost";
+import { resolveEffectiveAccountTrack } from "../updates/rolloutRings";
+import type { CloudInstance, CloudRollbackOutcome, CloudUpdateChannel, CloudUpdateCheck, CloudUpdateReason, CloudUpdateState } from "./contract";
+export type { CloudRollbackOutcome };
 import { isCloudBlocked } from "./blocks";
 import { isMeteredStatus } from "./plans";
 import { CloudProviderError, type CloudProvider } from "./provider";
@@ -130,6 +131,7 @@ type CloudComputerUpdateMetaRow = {
   previous_db_compat_level: number | null;
   last_boot_db_healthy: number | null;
   last_boot_health_error: string | null;
+  provider_in_flight: number;
   updated_at: number;
 };
 
@@ -142,11 +144,13 @@ export type CloudBootHealthReport = {
   dbHealthError?: string | null;
 };
 
-export type CloudRollbackOutcome = "none" | "rolled_back" | "blocked_db_compat" | "rollback_failed" | "no_earlier_version" | "settled_unreported";
+function positiveInt(value: unknown): number | null {
+  return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : null;
+}
 
 async function readComputerUpdateMeta(env: Pick<CloudEnv, "DB">, instanceId: string): Promise<CloudComputerUpdateMetaRow | null> {
   return await env.DB.prepare(`
-    select instance_id, db_compat_level, previous_db_compat_level, last_boot_db_healthy, last_boot_health_error, updated_at
+    select instance_id, db_compat_level, previous_db_compat_level, last_boot_db_healthy, last_boot_health_error, provider_in_flight, updated_at
       from cloud_computer_update_meta
      where instance_id = ?
   `).bind(instanceId).first<CloudComputerUpdateMetaRow>();
@@ -159,26 +163,18 @@ async function readComputerUpdateMeta(env: Pick<CloudEnv, "DB">, instanceId: str
  * has no canonical row yet.
  */
 export async function accountOnBeta(env: Pick<CloudEnv, "DB">, userId: string, now: number): Promise<boolean> {
-  const effective = await resolveEffectiveAccountTrack(env.DB, userId, now);
+  const effective = await resolveEffectiveAccountTrack(env.DB, userId, {
+    fallbackTrack: () => daexLegacyHeartbeatTrack(env.DB, userId, now),
+  });
   return effective.track === "beta";
 }
 
-export type SafeReturnToStableEvaluation =
-  | { safe: true; reason: string; diskDbCompat: number; stableDbCompat: number }
-  | { safe: false; reason: string; diskDbCompat: number; stableDbCompat: number };
-
-async function readStableRingMetadata(
-  env: Pick<CloudEnv, "DB">,
-  userId: string,
-): Promise<{ version: string | null; dbCompat: number | null }> {
-  const ringName = await getAccountRing(env.DB, userId, DEFAULT_APP_ID);
-  const resolution = await resolveRingEntry(env.DB, { appId: DEFAULT_APP_ID, track: "stable", ringName });
-  if (resolution.kind !== "ring") return { version: null, dbCompat: null };
-  const parsed = safeParseJson(resolution.row.manifest_json) as Record<string, unknown> | null;
-  const rawCompat = parsed?.dbCompat;
-  const dbCompat = typeof rawCompat === "number" && Number.isInteger(rawCompat) && rawCompat > 0 ? rawCompat : null;
-  return { version: resolution.row.target_version, dbCompat };
-}
+export type SafeReturnToStableEvaluation = {
+  safe: boolean;
+  reason: string;
+  diskDbCompat: number;
+  stableDbCompat: number;
+};
 
 /**
  * Checks whether a Beta DAEX Cloud computer can safely return to Stable after
@@ -186,33 +182,38 @@ async function readStableRingMetadata(
  * `'stable'`.
  *
  * Never performs an unsafe backwards migration:
- *   1. Stable's `DB_COMPAT_LEVEL` must be >= the computer's persistent-disk
- *      `db_compat_level`.
- *   2. Stable's release version (or Linux template build number when semver
- *      metadata is not configured) must have caught up to or passed the Beta
- *      build on that computer's persistent disk.
+ *   1. No update or rollback may be in flight.
+ *   2. Stable's `DB_COMPAT_LEVEL` (`template_db_compat_stable`, default 1) must
+ *      be >= the computer's persistent-disk `db_compat_level`.
+ *   3. Stable's matching artifact version must have caught up to or passed the
+ *      Beta build on disk (`mac_min_version_stable` for Cloud Macs;
+ *      `template_ade_version_stable` for Linux templates, with template build
+ *      comparison only when neither semver is recorded).
  */
 export async function evaluateSafeReturnToStable(
   env: Pick<CloudEnv, "DB">,
-  computer: Pick<ComputerRow, "instance_id" | "user_id" | "provider" | "template_version" | "ade_version" | "update_state">,
+  computer: Pick<ComputerRow, "instance_id" | "user_id" | "provider" | "template_version" | "ade_version" | "update_state" | "update_reason" | "update_started_at">,
   targets: CloudUpdateTargets,
 ): Promise<SafeReturnToStableEvaluation> {
   const meta = await readComputerUpdateMeta(env, computer.instance_id);
   const diskDbCompat = meta?.db_compat_level ?? LEGACY_DB_COMPAT_LEVEL;
-  const ringMeta = targets.stableDbCompat == null || (hasNoImage(computer) && !targets.macStableVersion && !targets.stableAdeVersion)
-    ? await readStableRingMetadata(env, computer.user_id)
-    : { version: null, dbCompat: null };
-  const stableDbCompat = targets.stableDbCompat ?? ringMeta.dbCompat ?? LEGACY_DB_COMPAT_LEVEL;
+  const isMac = hasNoImage(computer);
+  const stableDbCompat = targets.stableDbCompat ?? LEGACY_DB_COMPAT_LEVEL;
 
-  if (computer.update_state === "updating") {
+  const rollbackInFlight = computer.update_state === "failed"
+    && computer.update_reason === "rollback"
+    && computer.update_started_at != null;
+  if (computer.update_state === "updating" || rollbackInFlight) {
     return { safe: false, reason: "update_in_progress", diskDbCompat, stableDbCompat };
   }
   if (stableDbCompat < diskDbCompat) {
     return { safe: false, reason: "db_compat_behind", diskDbCompat, stableDbCompat };
   }
 
-  if (hasNoImage(computer)) {
-    const stableVersion = targets.macStableVersion ?? targets.stableAdeVersion ?? ringMeta.version;
+  if (isMac) {
+    // Cloud Macs boot strictly from `mac_min_version_stable` — never trust
+    // Linux template settings or desktop rollout rings as proof for a Mac drive.
+    const stableVersion = targets.macStableVersion ?? null;
     if (!stableVersion || !computer.ade_version) {
       return { safe: false, reason: "mac_version_unknown", diskDbCompat, stableDbCompat };
     }
@@ -227,7 +228,10 @@ export async function evaluateSafeReturnToStable(
     return { safe: false, reason: "stable_template_unset", diskDbCompat, stableDbCompat };
   }
 
-  if (targets.stableAdeVersion && computer.ade_version) {
+  if (targets.stableAdeVersion || computer.ade_version) {
+    if (!targets.stableAdeVersion || !computer.ade_version) {
+      return { safe: false, reason: "stable_catchup_unproven", diskDbCompat, stableDbCompat };
+    }
     if (compareUpdateVersions(targets.stableAdeVersion, computer.ade_version) < 0) {
       return { safe: false, reason: "stable_version_behind", diskDbCompat, stableDbCompat };
     }
@@ -255,7 +259,9 @@ export async function evaluateSafeReturnToStable(
  *     and `dbCompat` have caught up to or passed the Beta build on disk.
  */
 export async function followAccountTrack(env: CloudEnv, computer: ComputerRow, now: number): Promise<void> {
-  const effective = await resolveEffectiveAccountTrack(env.DB, computer.user_id, now);
+  const effective = await resolveEffectiveAccountTrack(env.DB, computer.user_id, {
+    fallbackTrack: () => daexLegacyHeartbeatTrack(env.DB, computer.user_id, now),
+  });
   const current = channelOfComputer(computer);
   if (effective.track === "beta") {
     if (current === "beta") return;
@@ -537,21 +543,13 @@ export async function startCloudUpdate(
 ): Promise<{ status: string; templateVersion: string }> {
   const { reason, target, now } = args;
   const expects = args.expectsReport ? 1 : 0;
+  const beforeMeta = await readComputerUpdateMeta(env, computer.instance_id);
   const claimed = await env.DB.prepare(`
     update cloud_computers set previous_template = template_version, template_version = ?, update_state = 'updating',
       update_started_at = ?, update_reason = ?, update_error = null, update_expects_report = ?
     where instance_id = ? and deleted_at is null and (update_state is null or update_state <> 'updating')
   `).bind(target, now, reason, expects, computer.instance_id).run();
   if (claimed.meta.changes !== 1) throw new CloudUpdateInProgressError();
-  // Snapshot the disk's current DB_COMPAT_LEVEL as `previous_db_compat_level` so a
-  // failed update never rolls back to an image older than a newly migrated disk.
-  await env.DB.prepare(`
-    insert into cloud_computer_update_meta (instance_id, db_compat_level, previous_db_compat_level, updated_at)
-    values (?, ?, ?, ?)
-    on conflict(instance_id) do update set
-      previous_db_compat_level = coalesce(cloud_computer_update_meta.db_compat_level, ?),
-      updated_at = excluded.updated_at
-  `).bind(computer.instance_id, LEGACY_DB_COMPAT_LEVEL, LEGACY_DB_COMPAT_LEVEL, now, LEGACY_DB_COMPAT_LEVEL).run();
   const before = { ...computer };
   // An automatic update of an awake computer — or a wake-triggered update of a
   // resting computer — writes its status (`updating`), power log, and free
@@ -562,8 +560,22 @@ export async function startCloudUpdate(
   // takes them back.
   const early = AUTOMATIC_REASONS.has(reason) && (isMeteredStatus(computer.status) || reason === "wake");
   let earlyWritten = false;
+  let metaWritten = false;
   let status: string;
   try {
+    // Snapshot the disk's current DB_COMPAT_LEVEL as `previous_db_compat_level`
+    // and mark `provider_in_flight = 1` inside the rollback-guarded block so a
+    // transient D1 failure or provider refusal never strands `update_state = 'updating'`,
+    // disarms the DB-compat guard, or allows a concurrent rollback provider call.
+    await env.DB.prepare(`
+      insert into cloud_computer_update_meta (instance_id, db_compat_level, previous_db_compat_level, provider_in_flight, updated_at)
+      values (?, ?, ?, 1, ?)
+      on conflict(instance_id) do update set
+        previous_db_compat_level = coalesce(cloud_computer_update_meta.db_compat_level, ?),
+        provider_in_flight = 1,
+        updated_at = excluded.updated_at
+    `).bind(computer.instance_id, LEGACY_DB_COMPAT_LEVEL, LEGACY_DB_COMPAT_LEVEL, now, LEGACY_DB_COMPAT_LEVEL).run();
+    metaWritten = true;
     if (early) {
       await env.DB.batch([
         ...freeWindowStatements(env, computer, "updating", now, undefined, { countAsUse: reason === "wake" }),
@@ -591,8 +603,16 @@ export async function startCloudUpdate(
       // waits an hour (its start time), and a finished rollback's reason gives
       // way to this try's, so the time can't read as a rollback in flight.
       const automatic = reason !== "manual";
+      const restoreMetaStatements = metaWritten
+        ? [beforeMeta
+          ? env.DB.prepare("update cloud_computer_update_meta set previous_db_compat_level = ?, provider_in_flight = 0, updated_at = ? where instance_id = ?")
+            .bind(beforeMeta.previous_db_compat_level, beforeMeta.updated_at, computer.instance_id)
+          : env.DB.prepare("delete from cloud_computer_update_meta where instance_id = ? and updated_at = ?")
+            .bind(computer.instance_id, now)]
+        : [];
       await env.DB.batch([
         ...(earlyWritten ? undoEarlyStartStatements(env, before, computer, reason, now) : []),
+        ...restoreMetaStatements,
         env.DB.prepare(`
           update cloud_computers set template_version = ?, previous_template = ?, update_state = ?, update_started_at = ?,
             update_reason = ?, update_error = ?, update_expects_report = ?
@@ -619,15 +639,42 @@ export async function startCloudUpdate(
   computer.update_reason = reason;
   computer.update_error = null;
   computer.update_expects_report = expects;
-  const statements = !early ? startedStatements(env, computer, status, reason, now)
-    // Written early: only the provider's status is left. Awake, the status alone (the meter
-    // is the window's, and a boot report that came first may have closed it already);
-    // a computer it left asleep closes the window at once.
-    : isMeteredStatus(status)
-      ? status === computer.status ? [] : [env.DB.prepare("update cloud_computers set status = ? where instance_id = ? and status = ?").bind(status, computer.instance_id, computer.status)]
-      : statusChangeStatements(env, computer, status, now, "update");
-  if (early && isMeteredStatus(status)) computer.status = status;
-  if (statements.length) await env.DB.batch(statements);
+  // Clear `provider_in_flight` BEFORE reading `latestMeta` (Dekker ordering
+  // with `recordBootReport`, which writes `last_boot_db_healthy = 0` before
+  // reading `provider_in_flight`). That guarantees neither side can miss an
+  // unhealthy boot while also preventing two concurrent `provider.updateInstance` calls.
+  await env.DB.prepare("update cloud_computer_update_meta set provider_in_flight = 0 where instance_id = ?")
+    .bind(computer.instance_id).run();
+  // Re-check DB state after `provider.updateInstance`: `/booted` may already
+  // have settled this update (healthy) or reported `dbHealthy: false` while the
+  // provider call was in flight. Never clobber a settled/failed update or race
+  // two concurrent `provider.updateInstance` calls.
+  const currentRow = await env.DB.prepare(
+    "select update_state, update_started_at from cloud_computers where instance_id = ?",
+  ).bind(computer.instance_id).first<{ update_state: string | null; update_started_at: number | null }>();
+  const stillUpdating = currentRow?.update_state === "updating" && currentRow?.update_started_at === now;
+  if (stillUpdating) {
+    const statements = !early ? startedStatements(env, computer, status, reason, now)
+      // Written early: only the provider's status is left. Awake, the status alone (the meter
+      // is the window's, and a boot report that came first may have closed it already);
+      // a computer it left asleep closes the window at once.
+      : isMeteredStatus(status)
+        ? status === computer.status ? [] : [env.DB.prepare("update cloud_computers set status = ? where instance_id = ? and status = ?").bind(status, computer.instance_id, computer.status)]
+        : statusChangeStatements(env, computer, status, now, "update");
+    if (early && isMeteredStatus(status)) computer.status = status;
+    if (statements.length) await env.DB.batch(statements);
+    // If an unhealthy `/booted` landed while `provider.updateInstance` was still
+    // running, defer rollback until right here so the two provider calls run sequentially.
+    const latestMeta = await readComputerUpdateMeta(env, computer.instance_id);
+    if (latestMeta?.last_boot_db_healthy === 0 && latestMeta.updated_at >= now) {
+      const rollbackOutcome = await failUpdate(env, provider, computer, await readUpdateTargets(env), latestMeta.updated_at, {
+        forceRollbackAttempt: true,
+      });
+      if (AUTOMATIC_REASONS.has(reason) && rollbackOutcome !== "rolled_back") {
+        await closeAutomaticFreeWindowStatement(env, computer.instance_id, now, latestMeta.updated_at).run();
+      }
+    }
+  }
   logCloud("cloud.update_started", { instanceId: computer.instance_id, reason, target });
   return { status, templateVersion: target };
 }
@@ -687,10 +734,9 @@ async function recordBootHealthMeta(
   now: number,
 ): Promise<void> {
   if (!health) return;
-  const hasCompat = typeof health.dbCompatLevel === "number" && Number.isInteger(health.dbCompatLevel) && health.dbCompatLevel > 0;
+  const compatValue = positiveInt(health.dbCompatLevel);
   const hasHealthy = typeof health.dbHealthy === "boolean";
-  if (!hasCompat && !hasHealthy) return;
-  const compatValue = hasCompat ? health.dbCompatLevel! : null;
+  if (compatValue === null && !hasHealthy) return;
   const healthyValue = hasHealthy ? (health.dbHealthy ? 1 : 0) : null;
   const errorText = health.dbHealthy === false && typeof health.dbHealthError === "string" && health.dbHealthError.trim()
     ? health.dbHealthError.trim().slice(0, 500)
@@ -716,15 +762,30 @@ async function recordBootHealthMeta(
   `).bind(instanceId, compatValue, healthyValue, errorText, now).run();
 }
 
+function closeAutomaticFreeWindowStatement(
+  env: CloudEnv,
+  instanceId: string,
+  startedAt: number,
+  now: number,
+): D1PreparedStatement {
+  return env.DB.prepare(`
+    update cloud_computers set awake_since = ?, free_wake_until = ?
+    where instance_id = ? and awake_since > ? and free_wake_until = ?
+  `).bind(now, now, instanceId, now, startedAt + UPDATE_FREE_WINDOW_MS);
+}
+
 /**
  * The computer's brain started (every brain start reports). It verifies
  * database open health when reported (`health.dbHealthy`), records the disk's
  * monotonic `dbCompatLevel`, settles a healthy waiting update or rollback in
  * flight, and closes the free window of an automatic one.
  *
- * When `health.dbHealthy === false`, an in-flight update is NOT settled as
- * succeeded; instead it triggers a DB-compat-checked rollback immediately when
- * `provider` is available.
+ * When `health.dbHealthy === false`:
+ *   - An in-flight update is NOT settled as succeeded; it triggers a
+ *     DB-compat-checked rollback immediately when `provider` is available, and
+ *     closes any automatic free billing window if no rollback was launched.
+ *   - An in-flight rollback is marked `ROLLBACK_FAILED` with its free window
+ *     closed rather than staying stranded until timeout.
  */
 export async function recordBootReport(
   env: CloudEnv,
@@ -745,6 +806,7 @@ export async function recordBootReport(
   await recordBootHealthMeta(env, computer.instance_id, options?.health, now);
   const updating = computer.update_state === "updating";
   const rollingBack = computer.update_state === "failed" && computer.update_reason === "rollback" && computer.update_started_at != null;
+  const automatic = computer.update_reason != null && AUTOMATIC_REASONS.has(computer.update_reason as CloudUpdateReason);
 
   if (options?.health?.dbHealthy === false) {
     reportCloudFailure("cloud.update_boot_db_unhealthy", {
@@ -754,12 +816,40 @@ export async function recordBootReport(
       rollingBack,
       error: options.health.dbHealthError ?? "database_open_failed",
     });
+    if (rollingBack && computer.update_started_at != null) {
+      const startedAt = computer.update_started_at;
+      const statements: D1PreparedStatement[] = [
+        env.DB.prepare("update cloud_computers set update_started_at = null, update_error = ? where instance_id = ? and update_started_at = ?")
+          .bind(ROLLBACK_FAILED, computer.instance_id, startedAt),
+        ...(automatic ? [closeAutomaticFreeWindowStatement(env, computer.instance_id, startedAt, now)] : []),
+      ];
+      await env.DB.batch(statements);
+      computer.update_started_at = null;
+      computer.update_error = ROLLBACK_FAILED;
+      return { sleepWhenIdle: false, closedFreeWindow: automatic, dbHealthy: false, rollbackOutcome: "rollback_failed" };
+    }
     if (updating && options.provider && computer.update_started_at != null) {
+      // While `startCloudUpdate` still has `provider.updateInstance` in flight
+      // (`provider_in_flight === 1`), avoid issuing a competing provider call:
+      // `last_boot_db_healthy = 0` is already recorded above (Dekker ordering),
+      // and `startCloudUpdate` will trigger `failUpdate` immediately once its call returns.
+      const meta = await readComputerUpdateMeta(env, computer.instance_id);
+      if (meta?.provider_in_flight === 1) {
+        return { sleepWhenIdle: false, closedFreeWindow: false, dbHealthy: false, rollbackOutcome: "none" };
+      }
+      const startedAt = computer.update_started_at;
       const targets = options.targets ?? await readUpdateTargets(env);
       const rollbackOutcome = await failUpdate(env, options.provider, computer, targets, now, {
         forceRollbackAttempt: true,
       });
-      return { sleepWhenIdle: false, closedFreeWindow: false, dbHealthy: false, rollbackOutcome };
+      // If no rollback started (e.g. blocked_db_compat, no_earlier_version, rollback_failed),
+      // close the automatic update's free window now so the running machine resumes normal metering.
+      let closedFreeWindow = false;
+      if (automatic && rollbackOutcome !== "rolled_back") {
+        await closeAutomaticFreeWindowStatement(env, computer.instance_id, startedAt, now).run();
+        closedFreeWindow = true;
+      }
+      return { sleepWhenIdle: false, closedFreeWindow, dbHealthy: false, rollbackOutcome };
     }
     return { sleepWhenIdle: false, closedFreeWindow: false, dbHealthy: false, rollbackOutcome: "none" };
   }
@@ -767,7 +857,6 @@ export async function recordBootReport(
   if (!updating && !rollingBack) {
     return { sleepWhenIdle: false, closedFreeWindow: false, dbHealthy: true, rollbackOutcome: "none" };
   }
-  const automatic = computer.update_reason != null && AUTOMATIC_REASONS.has(computer.update_reason as CloudUpdateReason);
   const statements: D1PreparedStatement[] = [
     updating
       ? env.DB.prepare(`
@@ -778,13 +867,10 @@ export async function recordBootReport(
       : env.DB.prepare("update cloud_computers set update_started_at = null where instance_id = ? and update_started_at = ?")
         .bind(computer.instance_id, computer.update_started_at),
   ];
-  if (automatic) {
+  if (automatic && computer.update_started_at != null) {
     // The meter starts now. Only the window this update (or rollback) set,
     // which ends exactly `UPDATE_FREE_WINDOW_MS` after its start.
-    statements.push(env.DB.prepare(`
-      update cloud_computers set awake_since = ?, free_wake_until = ?
-      where instance_id = ? and awake_since > ? and free_wake_until = ?
-    `).bind(now, now, computer.instance_id, now, computer.update_started_at! + UPDATE_FREE_WINDOW_MS));
+    statements.push(closeAutomaticFreeWindowStatement(env, computer.instance_id, computer.update_started_at, now));
   }
   await env.DB.batch(statements);
   if (updating) {

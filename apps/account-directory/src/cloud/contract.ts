@@ -1030,6 +1030,14 @@ export type CloudUpdateCheck = {
   updateState: CloudUpdateState | null;
 };
 
+export type CloudRollbackOutcome =
+  | "none"
+  | "rolled_back"
+  | "blocked_db_compat"
+  | "rollback_failed"
+  | "no_earlier_version"
+  | "settled_unreported";
+
 /** `POST /cloud/instances/:id/booted`: it woke only for an update, so it may sleep at its first idle check. */
 export type CloudBootReportResult = {
   ok: true;
@@ -1043,7 +1051,7 @@ export type CloudBootReportResult = {
   /** Present and `false` when the brain reported database open failure on boot. */
   dbHealthy?: boolean;
   /** Rollback action taken when `dbHealthy` was `false` during an in-flight update. */
-  rollbackOutcome?: "none" | "rolled_back" | "blocked_db_compat" | "rollback_failed" | "no_earlier_version" | "settled_unreported";
+  rollbackOutcome?: CloudRollbackOutcome;
 };
 
 /** What `POST /cloud/billing/checkout` answers. */

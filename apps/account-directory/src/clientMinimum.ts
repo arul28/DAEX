@@ -6,24 +6,23 @@ import {
   CLIENT_MINIMUM_PATH,
   type ClientMinimumResponse,
 } from "./clientMinimumContract";
+import { refuseSignedOutMachine } from "./machineGrants";
 import { findRevocation } from "./updates/killSwitch";
-import { getAccountRing, resolveRingEntry } from "./updates/rolloutRings";
-import { ALL_PLATFORMS, DEFAULT_APP_ID, DEFAULT_RING_NAME, normalizePlatform, type UpdateTrack } from "./updates/types";
+import { getAccountRing, resolveRingTracks, type RingResolution } from "./updates/rolloutRings";
+import { ALL_PLATFORMS, DEFAULT_APP_ID, DEFAULT_RING_NAME, normalizePlatform } from "./updates/types";
 
 /**
  * `GET /client/minimum` (`clientMinimumContract.ts`).
  *
- * Public and read-only: the values are not secret, and a client that cannot
- * sign in (signed out, an expired token) must still learn that it has to
- * update. One D1 row (`client_minimums`, id 1) that only the owner's script
- * writes.
+ * Public and read-only: a client that cannot sign in (signed out, an expired
+ * token, or a removed machine) must still learn whether it has to update.
  *
- * Ring-aware: when called with an account bearer (or against a pinned/halted
- * `default` ring), clamps `desktop.stable` / `desktop.beta` so "Update
- * required" never demands a build higher than what the caller's rollout ring
- * is allowed to install, and never forces updates into a halted or revoked
- * release. Authenticated responses ALWAYS return `Cache-Control: private,
- * no-store` and `Vary: Authorization` and never mutate the shared cache.
+ * Ring-aware: when called with a valid, non-signed-out account bearer, clamps
+ * `desktop.stable` / `desktop.beta` against that account's rollout ring so
+ * "Update required" never demands a version higher than the ring's target and
+ * never forces updates into a halted or revoked release. Every response uses
+ * `no-store` (`private, no-store` when authenticated) + `Vary: Authorization`
+ * so instant kill switches take effect immediately with zero cross-ring bleed.
  */
 
 export type ClientMinimumEnv = { DB?: D1Database } & Partial<CallerTokenEnv>;
@@ -108,33 +107,20 @@ async function readRawMinimum(env: ClientMinimumEnv, now: number, bypassCache: b
   }
 }
 
-async function clampTrackMinimumForRing(
-  db: D1Database,
-  track: UpdateTrack,
+function clampMinimumWithResolution(
   minimum: string | null,
-  ringName: string,
+  resolution: RingResolution,
   platform: string,
-): Promise<string | null> {
+  matchAnyPlatform: boolean,
+): string | null {
   if (!minimum) return null;
-  try {
-    const resolution = await resolveRingEntry(db, {
-      appId: DEFAULT_APP_ID,
-      track,
-      ringName,
-      platform,
-    });
-    if (resolution.kind === "halted" || resolution.kind === "revoked") return null;
-    if (resolution.kind === "ring") {
-      return compareUpdateVersions(minimum, resolution.row.target_version) > 0
-        ? resolution.row.target_version
-        : minimum;
-    }
-    if (findRevocation(resolution.revokedList, minimum, platform)) return null;
-    return minimum;
-  } catch (error) {
-    console.warn("client_minimum.ring_clamp_failed", error instanceof Error ? error.message : String(error));
-    return minimum;
+  if (resolution.kind === "halted" || resolution.kind === "revoked") return null;
+  if (resolution.kind === "ring") {
+    return compareUpdateVersions(minimum, resolution.row.target_version) > 0
+      ? resolution.row.target_version
+      : minimum;
   }
+  return findRevocation(resolution.revokedList, minimum, platform, { matchAnyPlatform }) ? null : minimum;
 }
 
 export function isClientMinimumRequest(url: URL): boolean {
@@ -143,7 +129,7 @@ export function isClientMinimumRequest(url: URL): boolean {
 
 const CORS_HEADERS = {
   "access-control-allow-origin": "*",
-  "access-control-allow-headers": "authorization",
+  "access-control-allow-headers": "authorization, x-ade-machine-key",
   "access-control-allow-methods": "GET, HEAD, OPTIONS",
   "access-control-max-age": "600",
 };
@@ -163,11 +149,23 @@ export async function handleClientMinimumRequest(request: Request, env: ClientMi
     && env.CLERK_ISSUER
     && env.CLERK_OAUTH_CLIENT_ID
   ) {
-    // Expired or invalid tokens still fall back to `default` ring so a client
-    // that cannot sign in still learns whether it must update.
-    const caller = await authenticate(request, env as CallerTokenEnv);
+    // Expired/invalid tokens and signed-out machines fall back to `default` ring:
+    // they must still learn whether the public gate requires an update, without
+    // disclosing a private account rollout ring.
+    const caller = await authenticate(request, {
+      CLERK_JWKS_URL: env.CLERK_JWKS_URL,
+      CLERK_ISSUER: env.CLERK_ISSUER,
+      CLERK_OAUTH_CLIENT_ID: env.CLERK_OAUTH_CLIENT_ID,
+    });
     if (caller.ok) {
-      ringName = await getAccountRing(env.DB, caller.userId, DEFAULT_APP_ID);
+      try {
+        const signedOut = await refuseSignedOutMachine(request, caller.userId, { DB: env.DB });
+        if (!signedOut) {
+          ringName = await getAccountRing(env.DB, caller.userId, DEFAULT_APP_ID);
+        }
+      } catch (error) {
+        console.warn("client_minimum.ring_read_failed", error instanceof Error ? error.message : String(error));
+      }
     }
   }
 
@@ -175,13 +173,25 @@ export async function handleClientMinimumRequest(request: Request, env: ClientMi
   const value = await readRawMinimum(env, now, hasAuthHeader);
   if (env.DB && (value.desktop.stable || value.desktop.beta)) {
     const url = new URL(request.url);
-    const platform = normalizePlatform(url.searchParams.get("platform"), ALL_PLATFORMS) ?? ALL_PLATFORMS;
-    const [stableMin, betaMin] = await Promise.all([
-      clampTrackMinimumForRing(env.DB, "stable", value.desktop.stable, ringName, platform),
-      clampTrackMinimumForRing(env.DB, "beta", value.desktop.beta, ringName, platform),
-    ]);
-    value.desktop.stable = stableMin;
-    value.desktop.beta = betaMin;
+    const rawPlatform = url.searchParams.get("platform");
+    const platform = normalizePlatform(rawPlatform, ALL_PLATFORMS) ?? ALL_PLATFORMS;
+    const matchAnyPlatformRevocation = !rawPlatform || platform === ALL_PLATFORMS;
+    try {
+      const { stable, beta } = await resolveRingTracks(env.DB, {
+        appId: DEFAULT_APP_ID,
+        ringName,
+        platform,
+        matchAnyPlatformRevocation,
+      });
+      value.desktop.stable = clampMinimumWithResolution(value.desktop.stable, stable, platform, matchAnyPlatformRevocation);
+      value.desktop.beta = clampMinimumWithResolution(value.desktop.beta, beta, platform, matchAnyPlatformRevocation);
+    } catch (error) {
+      console.warn("client_minimum.ring_clamp_failed", error instanceof Error ? error.message : String(error));
+      // Fail open when ring resolution fails: never publish an unclamped global
+      // minimum that could block a client behind a version its ring cannot install.
+      value.desktop.stable = null;
+      value.desktop.beta = null;
+    }
   }
 
   return new Response(request.method === "HEAD" ? null : JSON.stringify(value), {
@@ -189,7 +199,7 @@ export async function handleClientMinimumRequest(request: Request, env: ClientMi
     headers: {
       ...CORS_HEADERS,
       "content-type": "application/json; charset=utf-8",
-      "cache-control": hasAuthHeader ? "private, no-store" : "public, max-age=60",
+      "cache-control": hasAuthHeader ? "private, no-store" : "no-store",
       vary: "Authorization",
     },
   });

@@ -22,12 +22,13 @@ import { fileURLToPath } from "node:url";
 const DEFAULT_ORIGIN = "https://account.ade-app.dev";
 const DEFAULT_APP_ID = "daex";
 const DEFAULT_REPO = "arul28/DAEX";
+const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
 const GITHUB_FEED_FILES = [
-  { platform: "darwin", filename: "latest-mac.yml", format: "yml" },
-  { platform: "win32", filename: "latest.yml", format: "yml" },
-  { platform: "linux-x64", filename: "latest-linux.yml", format: "yml" },
-  { platform: "linux-arm64", filename: "latest-linux-arm64.yml", format: "yml" },
+  { platform: "darwin", filename: "latest-mac.yml" },
+  { platform: "win32", filename: "latest.yml" },
+  { platform: "linux-x64", filename: "latest-linux.yml" },
+  { platform: "linux-arm64", filename: "latest-linux-arm64.yml" },
 ];
 
 const USAGE = `Usage: node scripts/release-tools/rollout-rings.mjs <command> [args] [flags]
@@ -47,7 +48,7 @@ Commands:
 
   pin-release <stable|beta> <ring> <version> [options]
       Pin a release version + manifest bodies to a ring:
-        --from-github                 Fetch latest-*.yml & release-manifest.json from GitHub tag v<version>
+        --from-github                 Fetch & absolutize latest-*.yml & release-manifest.json from GitHub tag v<version>
         --repo <owner/name>           GitHub repo for --from-github (default ${DEFAULT_REPO})
         --platform <plat>             Single platform: darwin|win32|linux-x64|linux-arm64|* (default *)
         --yml-file <path>             Path to electron-updater YAML file
@@ -89,6 +90,39 @@ function resolveOrigin(raw) {
     throw new Error("ADE_ACCOUNT_ORIGIN must use https:// (or http:// to localhost) so CLOUD_OWNER_TOKEN is never sent in the clear.");
   }
   return origin;
+}
+
+export function validateGithubRepo(repo) {
+  const trimmed = String(repo ?? "").trim();
+  const [owner, name] = trimmed.split("/");
+  if (!REPO_PATTERN.test(trimmed) || !owner || !name || owner === "." || owner === ".." || name === "." || name === "..") {
+    throw new Error(`Invalid GitHub repo "${repo}": expected owner/name.`);
+  }
+  return trimmed;
+}
+
+/**
+ * Rewrites relative `url:` / `path:` asset references inside electron-builder
+ * YAML manifests to absolute GitHub release download URLs so `electron-updater`
+ * downloads binaries from GitHub rather than `/updates/feed/<track>/`.
+ */
+export function absolutizeYmlUrls(yml, releaseBaseUrl) {
+  const base = releaseBaseUrl.endsWith("/") ? releaseBaseUrl : `${releaseBaseUrl}/`;
+  const linePattern = /^(\s*(?:-\s*)?(?:url|path)\s*:\s*)(['"]?)([^\r\n]+?)\2(\s*)$/;
+  return yml
+    .split(/\r?\n/)
+    .map((line) => {
+      const match = linePattern.exec(line);
+      if (!match) return line;
+      const [, prefix, quote, raw, suffix] = match;
+      const value = raw.trim();
+      if (!value || /^https?:\/\//i.test(value)) return line;
+      if (value.includes("/") || value.includes("\\") || value === "." || value === "..") {
+        throw new Error(`Refusing non-bare relative asset path in YAML: ${value}`);
+      }
+      return `${prefix}${quote}${base}${encodeURIComponent(value)}${quote}${suffix}`;
+    })
+    .join("\n");
 }
 
 const VALUE_FLAGS = new Set([
@@ -140,8 +174,7 @@ export function parseCliArgs(argv) {
 function accountPayload(account) {
   const trimmed = String(account ?? "").trim();
   if (!trimmed) throw new Error("Account email or Clerk userId is required.");
-  if (trimmed.includes("@")) return { email: trimmed.toLowerCase() };
-  return { userId: trimmed };
+  return trimmed.includes("@") ? { email: trimmed.toLowerCase() } : { userId: trimmed };
 }
 
 async function apiCall(origin, token, method, routePath, body) {
@@ -181,14 +214,13 @@ async function fetchGithubAssetText(repo, tag, filename) {
   return await response.text();
 }
 
-async function buildGithubPlatforms(repo, version) {
+async function buildGithubPlatforms(rawRepo, version) {
+  const repo = validateGithubRepo(rawRepo);
   const cleanVersion = version.trim().replace(/^v/i, "");
   const tag = `v${cleanVersion}`;
+  const releaseBaseUrl = `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}/`;
   const manifestJsonText = await fetchGithubAssetText(repo, tag, "release-manifest.json");
-  let manifestJson = null;
-  if (manifestJsonText) {
-    manifestJson = JSON.parse(manifestJsonText);
-  }
+  const manifestJson = manifestJsonText ? JSON.parse(manifestJsonText) : null;
   const platforms = [];
   if (manifestJson) {
     platforms.push({ platform: "*", manifestYml: null, manifestJson });
@@ -196,7 +228,11 @@ async function buildGithubPlatforms(repo, version) {
   for (const spec of GITHUB_FEED_FILES) {
     const yml = await fetchGithubAssetText(repo, tag, spec.filename);
     if (yml) {
-      platforms.push({ platform: spec.platform, manifestYml: yml, manifestJson });
+      platforms.push({
+        platform: spec.platform,
+        manifestYml: absolutizeYmlUrls(yml, releaseBaseUrl),
+        manifestJson,
+      });
     }
   }
   if (platforms.length === 0) {
@@ -249,173 +285,145 @@ function printStatus(data) {
   console.log(`Pinned Tags (${data.pinnedTags?.length ?? 0}): ${(data.pinnedTags ?? []).join(", ") || "(none)"}`);
 }
 
-async function main() {
-  const { command, args, flags } = parseCliArgs(process.argv.slice(2));
-  if (command === "help" || flags.help) {
-    console.log(USAGE);
-    return;
-  }
-
-  const origin = resolveOrigin(process.env.ADE_ACCOUNT_ORIGIN);
-  const token = process.env.CLOUD_OWNER_TOKEN?.trim();
-  if (!token) {
-    throw new Error("CLOUD_OWNER_TOKEN is required. Run under: ade secrets exec --env CLOUD_OWNER_TOKEN -- node scripts/release-tools/rollout-rings.mjs ...");
-  }
-  const appId = flags.app ?? DEFAULT_APP_ID;
-  const printJson = Boolean(flags.json);
-
-  if (command === "status") {
-    const data = await apiCall(origin, token, "GET", `/updates/admin/status?appId=${encodeURIComponent(appId)}`);
-    if (printJson) console.log(JSON.stringify(data, null, 2));
-    else printStatus(data);
-    return;
-  }
-
-  if (command === "pinned-tags") {
-    const data = await apiCall(origin, token, "GET", `/updates/admin/pinned-tags?appId=${encodeURIComponent(appId)}`);
-    if (printJson) {
-      console.log(JSON.stringify(data, null, 2));
-    } else {
-      for (const tag of data.tags ?? []) console.log(tag);
-    }
-    return;
-  }
-
-  if (command === "assign-account") {
+const COMMANDS = {
+  status: async ({ call, appId }) => {
+    const data = await call("GET", `/updates/admin/status?appId=${encodeURIComponent(appId)}`);
+    return { data, print: () => printStatus(data) };
+  },
+  "pinned-tags": async ({ call, appId }) => {
+    const data = await call("GET", `/updates/admin/pinned-tags?appId=${encodeURIComponent(appId)}`);
+    return { data, print: () => { for (const tag of data.tags ?? []) console.log(tag); } };
+  },
+  "assign-account": async ({ call, appId, args, flags }) => {
     const [account, ringName] = args;
     if (!account || !ringName) throw new Error("Usage: assign-account <email|user_id> <ring> [--note \"...\"]");
-    const data = await apiCall(origin, token, "POST", "/updates/admin/assign-account", {
+    const data = await call("POST", "/updates/admin/assign-account", {
       appId,
       ...accountPayload(account),
       ringName,
       ...(flags.note ? { note: flags.note } : {}),
     });
-    if (printJson) console.log(JSON.stringify(data, null, 2));
-    else console.log(`Assigned ${data.assigned.map((a) => a.userId).join(", ")} -> ring '${ringName}' (${appId}).`);
-    return;
-  }
-
-  if (command === "remove-account") {
+    return { data, print: () => console.log(`Assigned ${data.assigned.map((a) => a.userId).join(", ")} -> ring '${ringName}' (${appId}).`) };
+  },
+  "remove-account": async ({ call, appId, args }) => {
     const [account] = args;
     if (!account) throw new Error("Usage: remove-account <email|user_id>");
-    const data = await apiCall(origin, token, "POST", "/updates/admin/remove-account", {
-      appId,
-      ...accountPayload(account),
-    });
-    if (printJson) console.log(JSON.stringify(data, null, 2));
-    else console.log(`Removed ${data.userIds.join(", ")} from custom ring (${data.removed} row(s) removed).`);
-    return;
-  }
-
-  if (command === "pin-release") {
+    const data = await call("POST", "/updates/admin/remove-account", { appId, ...accountPayload(account) });
+    return { data, print: () => console.log(`Removed ${data.userIds.join(", ")} from custom ring (${data.removed} row(s) removed).`) };
+  },
+  "pin-release": async ({ call, appId, args, flags }) => {
     const [track, ringName, version] = args;
     if (!track || !ringName || !version) {
       throw new Error("Usage: pin-release <stable|beta> <ring> <version> [--from-github | --platform <p> --yml-file <f> --json-file <f>]");
     }
-    let payload;
-    if (flags["from-github"]) {
-      const repo = flags.repo ?? DEFAULT_REPO;
-      const platforms = await buildGithubPlatforms(repo, version);
-      payload = { appId, track, ringName, targetVersion: version, platforms };
-    } else {
-      const manifestYml = flags["yml-file"] ? fs.readFileSync(flags["yml-file"], "utf8") : null;
-      const manifestJson = flags["json-file"] ? JSON.parse(fs.readFileSync(flags["json-file"], "utf8")) : null;
-      payload = {
-        appId,
-        track,
-        ringName,
-        targetVersion: version,
-        platform: flags.platform ?? "*",
-        manifestYml,
-        manifestJson,
-      };
-    }
-    const data = await apiCall(origin, token, "POST", "/updates/admin/pin-release", payload);
-    if (printJson) console.log(JSON.stringify(data, null, 2));
-    else console.log(`Pinned ${version} on [${track}] ring '${ringName}' (${data.pinned.map((p) => p.platform).join(", ")}).`);
-    return;
-  }
-
-  if (command === "unpin-release") {
+    const payload = flags["from-github"]
+      ? { appId, track, ringName, targetVersion: version, platforms: await buildGithubPlatforms(flags.repo ?? DEFAULT_REPO, version) }
+      : {
+          appId,
+          track,
+          ringName,
+          targetVersion: version,
+          platform: flags.platform ?? "*",
+          manifestYml: flags["yml-file"] ? fs.readFileSync(flags["yml-file"], "utf8") : null,
+          manifestJson: flags["json-file"] ? JSON.parse(fs.readFileSync(flags["json-file"], "utf8")) : null,
+        };
+    const data = await call("POST", "/updates/admin/pin-release", payload);
+    return { data, print: () => console.log(`Pinned ${version} on [${track}] ring '${ringName}' (${data.pinned.map((p) => p.platform).join(", ")}).`) };
+  },
+  "unpin-release": async ({ call, appId, args, flags }) => {
     const [track, ringName] = args;
     if (!track || !ringName) throw new Error("Usage: unpin-release <stable|beta> <ring> [--platform <p>]");
-    const data = await apiCall(origin, token, "POST", "/updates/admin/unpin-release", {
+    const data = await call("POST", "/updates/admin/unpin-release", {
       appId,
       track,
       ringName,
       ...(flags.platform ? { platform: flags.platform } : {}),
     });
-    if (printJson) console.log(JSON.stringify(data, null, 2));
-    else console.log(`Unpinned [${track}] ring '${ringName}' (${data.removed} row(s) removed).`);
-    return;
-  }
-
-  if (command === "promote-ring") {
+    return { data, print: () => console.log(`Unpinned [${track}] ring '${ringName}' (${data.removed} row(s) removed).`) };
+  },
+  "promote-ring": async ({ call, appId, args, flags }) => {
     const [track, fromRing, toRing] = args;
     if (!track || !fromRing || !toRing) throw new Error("Usage: promote-ring <stable|beta> <fromRing> <toRing>");
     const platforms = flags.platforms
       ? flags.platforms.split(",").map((p) => p.trim()).filter(Boolean)
       : undefined;
-    const data = await apiCall(origin, token, "POST", "/updates/admin/promote-ring", {
+    const data = await call("POST", "/updates/admin/promote-ring", {
       appId,
       track,
       fromRing,
       toRing,
       ...(platforms?.length ? { platforms } : {}),
     });
-    if (printJson) console.log(JSON.stringify(data, null, 2));
-    else console.log(`Promoted [${track}] ${fromRing} -> ${toRing}: ${data.targetVersion} (${data.promoted.map((p) => p.platform).join(", ")}).`);
-    return;
-  }
-
-  if (command === "revoke") {
+    return { data, print: () => console.log(`Promoted [${track}] ${fromRing} -> ${toRing}: ${data.targetVersion} (${data.promoted.map((p) => p.platform).join(", ")}).`) };
+  },
+  revoke: async ({ call, appId, args, flags }) => {
     const [version] = args;
     if (!version) throw new Error("Usage: revoke <version> [--platform *] [--reason \"...\"]");
-    const data = await apiCall(origin, token, "POST", "/updates/admin/revoke", {
+    const data = await call("POST", "/updates/admin/revoke", {
       appId,
       version,
       platform: flags.platform ?? "*",
       ...(flags.reason ? { reason: flags.reason } : {}),
     });
-    if (printJson) console.log(JSON.stringify(data, null, 2));
-    else console.log(`REVOKED ${data.revoked.version} (${data.revoked.platform})${data.revoked.reason ? ` — ${data.revoked.reason}` : ""}.`);
-    return;
-  }
-
-  if (command === "unrevoke") {
+    return { data, print: () => console.log(`REVOKED ${data.revoked.version} (${data.revoked.platform})${data.revoked.reason ? ` — ${data.revoked.reason}` : ""}.`) };
+  },
+  unrevoke: async ({ call, appId, args, flags }) => {
     const [version] = args;
     if (!version) throw new Error("Usage: unrevoke <version> [--platform *]");
-    const data = await apiCall(origin, token, "POST", "/updates/admin/unrevoke", {
+    const data = await call("POST", "/updates/admin/unrevoke", {
       appId,
       version,
       platform: flags.platform ?? "*",
     });
-    if (printJson) console.log(JSON.stringify(data, null, 2));
-    else console.log(`Unrevoked ${version} (${flags.platform ?? "*"}): ${data.removed} row(s) removed.`);
-    return;
-  }
-
-  if (command === "halt" || command === "resume") {
-    const track = flags.track ?? "*";
-    const ringName = flags.ring ?? "*";
-    const data = await apiCall(origin, token, "POST", `/updates/admin/${command}`, {
+    return { data, print: () => console.log(`Unrevoked ${version} (${flags.platform ?? "*"}): ${data.removed} row(s) removed.`) };
+  },
+  halt: async ({ call, appId, flags }) => {
+    const data = await call("POST", "/updates/admin/halt", {
       appId,
-      track,
-      ringName,
-      ...(command === "halt" && flags.reason ? { reason: flags.reason } : {}),
+      track: flags.track ?? "*",
+      ringName: flags.ring ?? "*",
+      ...(flags.reason ? { reason: flags.reason } : {}),
     });
-    if (printJson) console.log(JSON.stringify(data, null, 2));
-    else {
-      const verb = command === "halt" ? "HALTED" : "RESUMED";
-      console.log(`${verb} rollouts for app=${data.halt.appId} track=${data.halt.track} ring=${data.halt.ringName}${data.halt.reason ? ` — ${data.halt.reason}` : ""}.`);
-    }
+    return { data, print: () => console.log(`HALTED rollouts for app=${data.halt.appId} track=${data.halt.track} ring=${data.halt.ringName}${data.halt.reason ? ` — ${data.halt.reason}` : ""}.`) };
+  },
+  resume: async ({ call, appId, flags }) => {
+    const data = await call("POST", "/updates/admin/resume", {
+      appId,
+      track: flags.track ?? "*",
+      ringName: flags.ring ?? "*",
+    });
+    return { data, print: () => console.log(`RESUMED rollouts for app=${data.halt.appId} track=${data.halt.track} ring=${data.halt.ringName}.`) };
+  },
+};
+
+async function main() {
+  const { command, args, flags } = parseCliArgs(process.argv.slice(2));
+  if (command === "help" || flags.help) {
+    console.log(USAGE);
     return;
   }
+  const handler = Object.hasOwn(COMMANDS, command) ? COMMANDS[command] : null;
+  if (!handler) throw new Error(`Unknown command: ${command}\n\n${USAGE}`);
 
-  throw new Error(`Unknown command: ${command}\n\n${USAGE}`);
+  const origin = resolveOrigin(process.env.ADE_ACCOUNT_ORIGIN);
+  const token = process.env.CLOUD_OWNER_TOKEN?.trim();
+  if (!token) {
+    throw new Error("CLOUD_OWNER_TOKEN is required. Run under: ade secrets exec --env CLOUD_OWNER_TOKEN -- node scripts/release-tools/rollout-rings.mjs ...");
+  }
+  const call = (method, routePath, body) => apiCall(origin, token, method, routePath, body);
+  const { data, print } = await handler({ call, appId: flags.app ?? DEFAULT_APP_ID, args, flags });
+  if (flags.json) console.log(JSON.stringify(data, null, 2));
+  else print();
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  const entry = path.resolve(process.argv[1]);
+  const self = fileURLToPath(import.meta.url);
+  return process.platform === "win32" ? entry.toLowerCase() === self.toLowerCase() : entry === self;
+}
+
+if (isMainModule()) {
   main().catch((error) => {
     console.error(error instanceof Error ? error.message : String(error));
     process.exit(1);

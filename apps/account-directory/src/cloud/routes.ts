@@ -2453,6 +2453,8 @@ const instanceRoutes: Record<string, (request: Request, env: CloudEnv, computer:
       provider,
     });
     const { sleepWhenIdle, closedFreeWindow } = bootResult;
+    // Pricing v3: whenever an automatic update/rollback free window just closed, sync metering immediately.
+    if (closedFreeWindow) await syncComputerPrice(env as GravityEnv, computer, now);
     if (!bootResult.dbHealthy) {
       return json({
         ok: true,
@@ -2461,8 +2463,6 @@ const instanceRoutes: Record<string, (request: Request, env: CloudEnv, computer:
         rollbackOutcome: bootResult.rollbackOutcome,
       });
     }
-    // Pricing v3: when an automatic update's free window just closed, metering begins now on the current price.
-    if (closedFreeWindow) await syncComputerPrice(env as GravityEnv, computer, now);
     // The message queue reads the features (`chatWakeFor`). Every report replaces them: an older image sends none.
     const features = featuresOf(body.features);
     await env.DB.prepare("update cloud_computers set ade_version = coalesce(?, ade_version), ade_version_at = ?, ade_features = ? where instance_id = ?")

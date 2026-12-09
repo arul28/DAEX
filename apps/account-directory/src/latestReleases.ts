@@ -1,26 +1,22 @@
 import { fetchAdeLatestRelease } from "../../desktop/src/main/services/github/adeReleaseFeed";
 import { createLatestByTrackReader } from "../../desktop/src/shared/latestByTrack";
 import { authenticate, type CallerTokenEnv } from "./callerToken";
-import { fail, json } from "./cloud/http";
+import { fail, json, withNoStoreCorsHeaders } from "./cloud/http";
 import { LATEST_RELEASES_PATH, type LatestReleasesResponse } from "./latestReleasesContract";
 import { refuseSignedOutMachine } from "./machineGrants";
 import { matchTrustedWebClientOrigin, type WebClientOriginEnv } from "./trustedOrigin";
 import { findRevocation } from "./updates/killSwitch";
-import { getAccountRing, resolveRingEntry } from "./updates/rolloutRings";
+import { getAccountRing, resolveRingTracks } from "./updates/rolloutRings";
 import { ALL_PLATFORMS, DEFAULT_APP_ID, normalizePlatform } from "./updates/types";
 
 /**
  * `GET /releases/latest` (`latestReleasesContract.ts`).
  *
  * "Update & restart" for another machine needs the newest build on that
- * machine's own track. A desktop reads both tracks' release manifests itself;
- * the phone and ADE Web ask here, so every client gets the desktop's answer
- * and a browser never reads GitHub's release downloads, which send no CORS
- * headers.
- *
- * Ring-aware: resolves the signed-in account's rollout ring (`update_rings`,
- * `rollout_halts`, `revoked_releases`) directly from D1 so remote "Update &
- * restart" never offers a version the account's ring is not allowed to install.
+ * machine's own track. Ring-aware: resolves the signed-in account's rollout
+ * ring (`update_rings`, `rollout_halts`, `revoked_releases`) directly from D1
+ * so remote "Update & restart" never offers a version the account's ring is
+ * not allowed to install.
  *
  * Caching invariant:
  *   - The module-level `reader` ONLY caches the public GitHub fallback when a
@@ -53,8 +49,6 @@ async function fetchManifestJson(url: string): Promise<unknown | null> {
 
 const reader = createLatestByTrackReader({
   fetchJson: fetchManifestJson,
-  // Bounded like the manifests: a hung fallback must not hold every later
-  // request on this isolate's one in-flight read.
   fetchStableFallback: async () => (await fetchAdeLatestRelease({
     fetchImpl: (input, init) => fetch(input, { ...init, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) }),
   }))?.version ?? null,
@@ -66,19 +60,6 @@ export function isLatestReleasesRequest(url: URL): boolean {
   return url.pathname.replace(/\/+$/, "") === LATEST_RELEASES_PATH;
 }
 
-function appendVary(headers: Headers, token: string): void {
-  const existing = headers.get("vary");
-  if (!existing) {
-    headers.set("vary", token);
-    return;
-  }
-  const parts = existing.split(",").map((part) => part.trim()).filter(Boolean);
-  if (!parts.some((part) => part.toLowerCase() === token.toLowerCase())) {
-    parts.push(token);
-    headers.set("vary", parts.join(", "));
-  }
-}
-
 export async function handleLatestReleasesRequest(
   request: Request,
   env: LatestReleasesEnv,
@@ -86,17 +67,7 @@ export async function handleLatestReleasesRequest(
 ): Promise<Response> {
   const requestOrigin = request.headers.get("origin");
   const corsOrigin = matchTrustedWebClientOrigin(requestOrigin, env);
-
-  const finalize = (response: Response): Response => {
-    const headers = new Headers(response.headers);
-    headers.set("cache-control", "private, no-store");
-    appendVary(headers, "Authorization");
-    if (corsOrigin) {
-      headers.set("access-control-allow-origin", corsOrigin);
-      appendVary(headers, "Origin");
-    }
-    return new Response(response.body, { status: response.status, headers });
-  };
+  const finalize = (response: Response) => withNoStoreCorsHeaders(response, true, corsOrigin);
 
   if (request.method === "OPTIONS") {
     if (!corsOrigin) return fail("origin_not_allowed", "This origin can't read DAEX releases.", 403);
@@ -104,7 +75,7 @@ export async function handleLatestReleasesRequest(
       status: 204,
       headers: {
         "access-control-allow-origin": corsOrigin,
-        "access-control-allow-headers": "authorization",
+        "access-control-allow-headers": "authorization, x-ade-machine-key",
         "access-control-allow-methods": "GET, OPTIONS",
         "access-control-max-age": "600",
         vary: "Origin",
@@ -127,22 +98,24 @@ export async function handleLatestReleasesRequest(
 
   const readFallback = options.readGithubFallback ?? (() => reader.refresh());
   if (!env.DB) {
-    const latest: LatestReleasesResponse = await readFallback();
-    return finalize(json(latest));
+    return finalize(json(await readFallback()));
   }
 
   const url = new URL(request.url);
-  const platform = normalizePlatform(url.searchParams.get("platform"), ALL_PLATFORMS) ?? ALL_PLATFORMS;
+  const rawPlatform = url.searchParams.get("platform");
+  const platform = normalizePlatform(rawPlatform, ALL_PLATFORMS) ?? ALL_PLATFORMS;
+  const matchAnyPlatformRevocation = !rawPlatform || platform === ALL_PLATFORMS;
   const ringName = await getAccountRing(env.DB, caller.userId, DEFAULT_APP_ID);
-  const [stableResolution, betaResolution] = await Promise.all([
-    resolveRingEntry(env.DB, { appId: DEFAULT_APP_ID, track: "stable", ringName, platform }),
-    resolveRingEntry(env.DB, { appId: DEFAULT_APP_ID, track: "beta", ringName, platform }),
-  ]);
+  const { stable: stableResolution, beta: betaResolution } = await resolveRingTracks(env.DB, {
+    appId: DEFAULT_APP_ID,
+    ringName,
+    platform,
+    matchAnyPlatformRevocation,
+  });
 
-  let githubFallback: LatestReleasesResponse | null = null;
-  if (stableResolution.kind === "fallback_upstream" || betaResolution.kind === "fallback_upstream") {
-    githubFallback = await readFallback();
-  }
+  const githubFallback = stableResolution.kind === "fallback_upstream" || betaResolution.kind === "fallback_upstream"
+    ? await readFallback()
+    : null;
 
   const pickTrack = (
     resolution: typeof stableResolution,
@@ -151,7 +124,9 @@ export async function handleLatestReleasesRequest(
     if (resolution.kind === "halted" || resolution.kind === "revoked") return null;
     if (resolution.kind === "ring") return resolution.row.target_version;
     if (!fallbackVersion) return null;
-    return findRevocation(resolution.revokedList, fallbackVersion, platform) ? null : fallbackVersion;
+    return findRevocation(resolution.revokedList, fallbackVersion, platform, {
+      matchAnyPlatform: matchAnyPlatformRevocation,
+    }) ? null : fallbackVersion;
   };
 
   const latest: LatestReleasesResponse = {

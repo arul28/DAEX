@@ -5,6 +5,9 @@
  * All per-account queries read directly from D1 without isolate-level caching
  * so ring assignments, promotions, track switches, and kill switches take
  * effect immediately and never bleed across accounts.
+ *
+ * Carries zero DAEX-specific tables (`machines` fallback is injected by the
+ * host via `fallbackTrack`).
  */
 
 import { findRevocation, getActiveHalt, listRevokedReleases } from "./killSwitch";
@@ -14,6 +17,7 @@ import {
   DEFAULT_RING_NAME,
   MAX_MANIFEST_BYTES,
   MAX_NOTE_CHARS,
+  RingValidationError,
   boundedText,
   normalizeAppId,
   normalizePlatform,
@@ -30,12 +34,6 @@ import {
   type UpdateRingRow,
   type UpdateTrack,
 } from "./types";
-
-/**
- * Fallback window for legacy accounts that have never written a row in
- * `account_update_tracks` yet: matches `TRACK_SEEN_MS` in `cloud/updates.ts`.
- */
-export const LEGACY_HEARTBEAT_TRACK_WINDOW_MS = 30 * 24 * 60 * 60_000;
 
 export type PinPlatformInput = {
   platform: string;
@@ -108,9 +106,9 @@ export async function assignAccountToRing(
 ): Promise<AccountRingAssignment> {
   const appId = normalizeAppId(args.appId) ?? DEFAULT_APP_ID;
   const ringName = normalizeRingName(args.ringName);
-  if (!ringName) throw new Error(`Invalid ring name: ${args.ringName}`);
+  if (!ringName) throw new RingValidationError(`Invalid ring name: ${args.ringName}`);
   const userId = args.userId.trim();
-  if (!userId) throw new Error("userId is required");
+  if (!userId) throw new RingValidationError("userId is required");
   const note = boundedText(args.note, MAX_NOTE_CHARS);
   const now = args.now ?? Date.now();
   await db.prepare(`
@@ -138,24 +136,14 @@ export async function removeAccountFromRing(
 export async function listAccountRingAssignments(
   db: D1Database,
   appId = DEFAULT_APP_ID,
-  ringName?: string,
 ): Promise<AccountRingAssignment[]> {
   const normalizedApp = normalizeAppId(appId) ?? DEFAULT_APP_ID;
-  const normalizedRing = ringName ? normalizeRingName(ringName) : null;
-  const query = normalizedRing
-    ? db.prepare(`
-        select app_id, user_id, ring_name, assigned_at, note
-          from account_update_rings
-         where app_id = ? and ring_name = ?
-         order by assigned_at desc, user_id asc
-      `).bind(normalizedApp, normalizedRing)
-    : db.prepare(`
-        select app_id, user_id, ring_name, assigned_at, note
-          from account_update_rings
-         where app_id = ?
-         order by ring_name asc, assigned_at desc, user_id asc
-      `).bind(normalizedApp);
-  const rows = await query.all<{
+  const rows = await db.prepare(`
+    select app_id, user_id, ring_name, assigned_at, note
+      from account_update_rings
+     where app_id = ?
+     order by ring_name asc, assigned_at desc, user_id asc
+  `).bind(normalizedApp).all<{
     app_id: string;
     user_id: string;
     ring_name: string;
@@ -190,7 +178,7 @@ export async function setAccountUpdateTrack(
   now = Date.now(),
 ): Promise<AccountTrackRecord> {
   const normalized = normalizeTrack(track);
-  if (!normalized) throw new Error(`Invalid update track: ${String(track)}`);
+  if (!normalized) throw new RingValidationError(`Invalid update track: ${String(track)}`);
   await db.prepare(`
     insert into account_update_tracks (user_id, track, updated_at)
     values (?, ?, ?)
@@ -205,23 +193,22 @@ export async function setAccountUpdateTrack(
  * Resolves the canonical account-wide update track (`'stable' | 'beta'`).
  *
  * 1. Reads `account_update_tracks` first (authoritative once ever written).
- * 2. Falls back to the 30-day `machines.update_track = 'beta'` heartbeat check
- *    so existing Beta accounts stay on Beta seamlessly during migration.
+ * 2. If absent and the host supplied `fallbackTrack` (e.g., DAEX's 30-day
+ *    machine heartbeat fallback), calls it so legacy Beta accounts stay on
+ *    Beta seamlessly during migration.
  * 3. Defaults to `'stable'` otherwise.
  */
 export async function resolveEffectiveAccountTrack(
   db: D1Database,
   userId: string,
-  now = Date.now(),
+  options: { fallbackTrack?: () => Promise<UpdateTrack | null> } = {},
 ): Promise<EffectiveAccountTrack> {
   const explicit = await getAccountUpdateTrack(db, userId);
   if (explicit) {
     return { track: explicit.track, source: "account", updatedAt: explicit.updatedAt };
   }
-  const legacyBeta = await db.prepare(
-    "select 1 as found from machines where user_id = ? and update_track = 'beta' and last_seen_at >= ? limit 1",
-  ).bind(userId, now - LEGACY_HEARTBEAT_TRACK_WINDOW_MS).first<{ found: number }>();
-  if (legacyBeta != null) {
+  const fallback = options.fallbackTrack ? await options.fallbackTrack() : null;
+  if (fallback === "beta") {
     return { track: "beta", source: "heartbeat_fallback", updatedAt: null };
   }
   return { track: "stable", source: "default", updatedAt: null };
@@ -231,17 +218,57 @@ function serializeManifestJson(value: string | Record<string, unknown> | null | 
   if (value === undefined || value === null) return null;
   const text = typeof value === "string" ? value.trim() : JSON.stringify(value);
   if (!text) return null;
-  if (text.length > MAX_MANIFEST_BYTES) throw new Error("manifest_json exceeds size limit");
-  // Validate JSON syntax before storing so malformed manifests never enter D1.
-  JSON.parse(text);
+  if (text.length > MAX_MANIFEST_BYTES) throw new RingValidationError("manifest_json exceeds size limit");
+  try {
+    JSON.parse(text);
+  } catch {
+    throw new RingValidationError("manifest_json is not valid JSON");
+  }
   return text;
 }
 
 function validateManifestYml(value: string | null | undefined): string | null {
   if (value === undefined || value === null) return null;
   if (!value.trim()) return null;
-  if (value.length > MAX_MANIFEST_BYTES) throw new Error("manifest_yml exceeds size limit");
+  if (value.length > MAX_MANIFEST_BYTES) throw new RingValidationError("manifest_yml exceeds size limit");
   return value;
+}
+
+function upsertRingStatement(
+  db: D1Database,
+  row: {
+    appId: string;
+    track: UpdateTrack;
+    ringName: string;
+    platform: string;
+    targetVersion: string;
+    manifestYml: string | null;
+    manifestJson: string | null;
+    now: number;
+  },
+): { statement: D1PreparedStatement; summary: RingSummary } {
+  const statement = db.prepare(`
+    insert into update_rings (app_id, track, ring_name, platform, target_version, manifest_yml, manifest_json, updated_at)
+    values (?, ?, ?, ?, ?, ?, ?, ?)
+    on conflict(app_id, track, ring_name, platform) do update set
+      target_version = excluded.target_version,
+      manifest_yml = excluded.manifest_yml,
+      manifest_json = excluded.manifest_json,
+      updated_at = excluded.updated_at
+  `).bind(row.appId, row.track, row.ringName, row.platform, row.targetVersion, row.manifestYml, row.manifestJson, row.now);
+  return {
+    statement,
+    summary: {
+      appId: row.appId,
+      track: row.track,
+      ringName: row.ringName,
+      platform: row.platform,
+      targetVersion: row.targetVersion,
+      hasManifestYml: row.manifestYml !== null,
+      hasManifestJson: row.manifestJson !== null,
+      updatedAt: row.now,
+    },
+  };
 }
 
 export async function pinRingReleaseBatch(
@@ -257,40 +284,33 @@ export async function pinRingReleaseBatch(
 ): Promise<RingSummary[]> {
   const appId = normalizeAppId(args.appId) ?? DEFAULT_APP_ID;
   const track = normalizeTrack(args.track);
-  if (!track) throw new Error(`Invalid track: ${String(args.track)}`);
+  if (!track) throw new RingValidationError(`Invalid track: ${String(args.track)}`);
   const ringName = normalizeRingName(args.ringName);
-  if (!ringName) throw new Error(`Invalid ring name: ${args.ringName}`);
+  if (!ringName) throw new RingValidationError(`Invalid ring name: ${args.ringName}`);
   const targetVersion = normalizeVersion(args.targetVersion);
-  if (!targetVersion) throw new Error(`Invalid version: ${args.targetVersion}`);
-  if (!args.platforms.length) throw new Error("At least one platform entry is required");
+  if (!targetVersion) throw new RingValidationError(`Invalid version: ${args.targetVersion}`);
+  if (!args.platforms.length) throw new RingValidationError("At least one platform entry is required");
   const now = args.now ?? Date.now();
 
   const statements: D1PreparedStatement[] = [];
   const summaries: RingSummary[] = [];
   for (const entry of args.platforms) {
     const platform = normalizePlatform(entry.platform, ALL_PLATFORMS);
-    if (!platform) throw new Error(`Invalid platform: ${entry.platform}`);
+    if (!platform) throw new RingValidationError(`Invalid platform: ${entry.platform}`);
     const manifestYml = validateManifestYml(entry.manifestYml);
     const manifestJson = serializeManifestJson(entry.manifestJson);
-    statements.push(db.prepare(`
-      insert into update_rings (app_id, track, ring_name, platform, target_version, manifest_yml, manifest_json, updated_at)
-      values (?, ?, ?, ?, ?, ?, ?, ?)
-      on conflict(app_id, track, ring_name, platform) do update set
-        target_version = excluded.target_version,
-        manifest_yml = excluded.manifest_yml,
-        manifest_json = excluded.manifest_json,
-        updated_at = excluded.updated_at
-    `).bind(appId, track, ringName, platform, targetVersion, manifestYml, manifestJson, now));
-    summaries.push({
+    const built = upsertRingStatement(db, {
       appId,
       track,
       ringName,
       platform,
       targetVersion,
-      hasManifestYml: manifestYml !== null,
-      hasManifestJson: manifestJson !== null,
-      updatedAt: now,
+      manifestYml,
+      manifestJson,
+      now,
     });
+    statements.push(built.statement);
+    summaries.push(built.summary);
   }
   await db.batch(statements);
   return summaries;
@@ -307,9 +327,9 @@ export async function unpinRingRelease(
 ): Promise<{ removed: number }> {
   const appId = normalizeAppId(args.appId) ?? DEFAULT_APP_ID;
   const track = normalizeTrack(args.track);
-  if (!track) throw new Error(`Invalid track: ${String(args.track)}`);
+  if (!track) throw new RingValidationError(`Invalid track: ${String(args.track)}`);
   const ringName = normalizeRingName(args.ringName);
-  if (!ringName) throw new Error(`Invalid ring name: ${args.ringName}`);
+  if (!ringName) throw new RingValidationError(`Invalid ring name: ${args.ringName}`);
   const platform = args.platform ? normalizePlatform(args.platform) : null;
   const result = platform
     ? await db.prepare(
@@ -343,12 +363,23 @@ export async function promoteRing(
 ): Promise<PromoteRingResult> {
   const appId = normalizeAppId(args.appId) ?? DEFAULT_APP_ID;
   const track = normalizeTrack(args.track);
-  if (!track) throw new Error(`Invalid track: ${String(args.track)}`);
+  if (!track) throw new RingValidationError(`Invalid track: ${String(args.track)}`);
   const fromRing = normalizeRingName(args.fromRing);
   const toRing = normalizeRingName(args.toRing);
-  if (!fromRing || !toRing) throw new Error("Valid fromRing and toRing are required");
-  if (fromRing === toRing) throw new Error("fromRing and toRing must differ");
+  if (!fromRing || !toRing) throw new RingValidationError("Valid fromRing and toRing are required");
+  if (fromRing === toRing) throw new RingValidationError("fromRing and toRing must differ");
   const now = args.now ?? Date.now();
+
+  let filterSet: Set<string> | null = null;
+  if (args.platforms !== undefined) {
+    filterSet = new Set();
+    for (const rawPlatform of args.platforms) {
+      const normalized = normalizePlatform(rawPlatform, "");
+      if (!normalized) throw new RingValidationError(`Invalid platform: ${rawPlatform}`);
+      filterSet.add(normalized);
+    }
+    if (filterSet.size === 0) throw new RingValidationError("platforms filter cannot be empty");
+  }
 
   const sourceRows = (await db.prepare(`
     select app_id, track, ring_name, platform, target_version, manifest_yml, manifest_json, updated_at
@@ -357,11 +388,9 @@ export async function promoteRing(
      order by platform asc
   `).bind(appId, track, fromRing).all<UpdateRingRow>()).results ?? [];
 
-  const filterSet = args.platforms?.length
-    ? new Set(args.platforms.map((p) => normalizePlatform(p)).filter((p): p is string => p !== null))
-    : null;
   const selected = filterSet ? sourceRows.filter((row) => filterSet.has(row.platform)) : sourceRows;
-  if (selected.length === 0) {
+  const [firstSelected] = selected;
+  if (!firstSelected) {
     return {
       ok: false,
       code: "source_ring_empty",
@@ -386,58 +415,37 @@ export async function promoteRing(
   const statements: D1PreparedStatement[] = [];
   const promoted: RingSummary[] = [];
   for (const row of selected) {
-    statements.push(db.prepare(`
-      insert into update_rings (app_id, track, ring_name, platform, target_version, manifest_yml, manifest_json, updated_at)
-      values (?, ?, ?, ?, ?, ?, ?, ?)
-      on conflict(app_id, track, ring_name, platform) do update set
-        target_version = excluded.target_version,
-        manifest_yml = excluded.manifest_yml,
-        manifest_json = excluded.manifest_json,
-        updated_at = excluded.updated_at
-    `).bind(appId, track, toRing, row.platform, row.target_version, row.manifest_yml, row.manifest_json, now));
-    promoted.push({
+    const built = upsertRingStatement(db, {
       appId,
       track,
       ringName: toRing,
       platform: row.platform,
       targetVersion: row.target_version,
-      hasManifestYml: row.manifest_yml !== null,
-      hasManifestJson: row.manifest_json !== null,
-      updatedAt: now,
+      manifestYml: row.manifest_yml,
+      manifestJson: row.manifest_json,
+      now,
     });
+    statements.push(built.statement);
+    promoted.push(built.summary);
   }
   await db.batch(statements);
-  return { ok: true, promoted, targetVersion: selected[0]!.target_version };
+  return { ok: true, promoted, targetVersion: firstSelected.target_version };
 }
 
 export async function listUpdateRings(
   db: D1Database,
   appId = DEFAULT_APP_ID,
-  filters: { track?: UpdateTrack; ringName?: string } = {},
 ): Promise<RingSummary[]> {
   const normalizedApp = normalizeAppId(appId) ?? DEFAULT_APP_ID;
-  const clauses = ["app_id = ?"];
-  const params: unknown[] = [normalizedApp];
-  if (filters.track) {
-    clauses.push("track = ?");
-    params.push(filters.track);
-  }
-  if (filters.ringName) {
-    const normalizedRing = normalizeRingName(filters.ringName);
-    if (normalizedRing) {
-      clauses.push("ring_name = ?");
-      params.push(normalizedRing);
-    }
-  }
   const rows = await db.prepare(`
     select app_id, track, ring_name, platform, target_version,
            (manifest_yml is not null) as has_yml,
            (manifest_json is not null) as has_json,
            updated_at
       from update_rings
-     where ${clauses.join(" and ")}
+     where app_id = ?
      order by track asc, ring_name asc, platform asc
-  `).bind(...params).all<{
+  `).bind(normalizedApp).all<{
     app_id: string;
     track: UpdateTrack;
     ring_name: string;
@@ -457,6 +465,18 @@ export async function listUpdateRings(
     hasManifestJson: Boolean(row.has_json),
     updatedAt: row.updated_at,
   }));
+}
+
+/** Pure helper deriving deduplicated pinned versions and `v<version>` tags from ring rows. */
+export function summarizePinnedVersions(
+  rows: readonly Pick<RingSummary, "targetVersion">[],
+): { versions: string[]; tags: string[] } {
+  const versionSet = new Set<string>();
+  for (const row of rows) {
+    versionSet.add(normalizeVersion(row.targetVersion) ?? row.targetVersion);
+  }
+  const versions = [...versionSet].sort();
+  return { versions, tags: versions.map((v) => `v${v}`) };
 }
 
 /**
@@ -490,12 +510,9 @@ export async function listPinnedTags(
     updated_at: number;
   }>()).results ?? [];
 
-  const pins: PinnedTagRecord[] = [];
-  const versionSet = new Set<string>();
-  for (const row of rows) {
+  const pins: PinnedTagRecord[] = rows.map((row) => {
     const version = normalizeVersion(row.target_version) ?? row.target_version;
-    versionSet.add(version);
-    pins.push({
+    return {
       appId: row.app_id,
       track: row.track,
       ringName: row.ring_name,
@@ -503,15 +520,10 @@ export async function listPinnedTags(
       targetVersion: version,
       tag: `v${version}`,
       updatedAt: row.updated_at,
-    });
-  }
-  const versions = [...versionSet].sort();
-  return {
-    appId: normalizedApp,
-    versions,
-    tags: versions.map((v) => `v${v}`),
-    pins,
-  };
+    };
+  });
+  const { versions, tags } = summarizePinnedVersions(pins);
+  return { appId: normalizedApp, versions, tags, pins };
 }
 
 async function readRingRow(
@@ -522,13 +534,16 @@ async function readRingRow(
   platform: string,
 ): Promise<UpdateRingRow | null> {
   if (platform !== ALL_PLATFORMS) {
-    const exact = await db.prepare(`
+    // Prefer an exact platform pin, then fall back to a wildcard `*` pin inside
+    // the SAME ring before ever falling through to `'default'` or upstream.
+    const rows = (await db.prepare(`
       select app_id, track, ring_name, platform, target_version, manifest_yml, manifest_json, updated_at
         from update_rings
-       where app_id = ? and track = ? and ring_name = ? and platform = ?
-    `).bind(appId, track, ringName, platform).first<UpdateRingRow>();
-    if (exact) return exact;
-    return null;
+       where app_id = ? and track = ? and ring_name = ? and platform in (?, '*')
+       order by case when platform = ? then 0 else 1 end asc
+       limit 1
+    `).bind(appId, track, ringName, platform, platform).all<UpdateRingRow>()).results ?? [];
+    return rows[0] ?? null;
   }
   // Platform-neutral lookup (`*` / `release-manifest.json` / `beta.json` / `/releases/latest`):
   // prefer the canonical `*` row, else fall back to any platform row in this ring (preferring one with manifest_json).
@@ -550,12 +565,9 @@ async function readRingRow(
  * `(appId, track, ringName, platform)`.
  *
  * - Halts on `ringName` (or `*`) block immediately before any fallback.
- * - If `ringName !== 'default'` has no pinned row, falls back to `'default'`
- *   (and checks `'default'`'s halt before serving `'default'`'s row).
+ * - Within `ringName`, prefers an exact `platform` row, then a `platform = '*'`
+ *   row, before falling back to `'default'` (and checking `'default'`'s halt).
  * - Revoked versions are never returned as servable; they return `kind: 'revoked'`.
- * - If no D1 row exists in either `ringName` or `'default'`, returns
- *   `kind: 'fallback_upstream'` alongside `revokedList` so the caller can check
- *   the upstream fallback version against `revokedList` too.
  */
 export async function resolveRingEntry(
   db: D1Database,
@@ -564,6 +576,8 @@ export async function resolveRingEntry(
     track: UpdateTrack;
     ringName: string;
     platform?: string;
+    matchAnyPlatformRevocation?: boolean;
+    revokedList?: readonly RevokedRelease[];
   },
 ): Promise<RingResolution> {
   const appId = normalizeAppId(args.appId) ?? DEFAULT_APP_ID;
@@ -572,7 +586,7 @@ export async function resolveRingEntry(
 
   const [directHalt, revokedList] = await Promise.all([
     getActiveHalt(db, { appId, track: args.track, ringName: requestedRing }),
-    listRevokedReleases(db, appId, platform),
+    args.revokedList ? Promise.resolve([...args.revokedList]) : listRevokedReleases(db, appId, platform),
   ]);
   if (directHalt) {
     return { kind: "halted", requestedRing, resolvedRing: requestedRing, halt: directHalt, revokedList };
@@ -593,12 +607,36 @@ export async function resolveRingEntry(
     return { kind: "fallback_upstream", requestedRing, resolvedRing: DEFAULT_RING_NAME, revokedList };
   }
 
-  const revocation = findRevocation(revokedList, row.target_version, platform);
+  const revocation = findRevocation(revokedList, row.target_version, platform, {
+    matchAnyPlatform: args.matchAnyPlatformRevocation,
+  });
   if (revocation) {
     return { kind: "revoked", requestedRing, resolvedRing, row, revocation, revokedList };
   }
 
   return { kind: "ring", requestedRing, resolvedRing, row, revokedList };
+}
+
+/**
+ * Resolves both `stable` and `beta` tracks in parallel while querying
+ * `revoked_releases` only once (revocations are track-independent).
+ */
+export async function resolveRingTracks(
+  db: D1Database,
+  args: { appId?: string; ringName: string; platform?: string; matchAnyPlatformRevocation?: boolean },
+): Promise<{
+  stable: RingResolution;
+  beta: RingResolution;
+  revokedList: RevokedRelease[];
+}> {
+  const appId = normalizeAppId(args.appId) ?? DEFAULT_APP_ID;
+  const platform = normalizePlatform(args.platform, ALL_PLATFORMS) ?? ALL_PLATFORMS;
+  const revokedList = await listRevokedReleases(db, appId, platform);
+  const [stable, beta] = await Promise.all([
+    resolveRingEntry(db, { ...args, appId, platform, track: "stable", revokedList }),
+    resolveRingEntry(db, { ...args, appId, platform, track: "beta", revokedList }),
+  ]);
+  return { stable, beta, revokedList };
 }
 
 /** Purges an erased user's update ring assignment and track row (`accountErasure.ts`). */

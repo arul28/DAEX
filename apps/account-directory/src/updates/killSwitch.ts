@@ -11,6 +11,7 @@ import {
   ALL_TRACKS,
   DEFAULT_APP_ID,
   MAX_REASON_CHARS,
+  RingValidationError,
   boundedText,
   normalizeAppId,
   normalizeHaltRingScope,
@@ -73,9 +74,9 @@ export async function revokeRelease(
 ): Promise<RevokedRelease> {
   const appId = normalizeAppId(args.appId) ?? DEFAULT_APP_ID;
   const version = normalizeVersion(args.version);
-  if (!version) throw new Error(`Invalid version: ${args.version}`);
+  if (!version) throw new RingValidationError(`Invalid version: ${args.version}`);
   const platform = normalizePlatform(args.platform, ALL_PLATFORMS);
-  if (!platform) throw new Error(`Invalid platform: ${args.platform}`);
+  if (!platform) throw new RingValidationError(`Invalid platform: ${args.platform}`);
   const reason = boundedText(args.reason, MAX_REASON_CHARS);
   const now = args.now ?? Date.now();
   await db.prepare(`
@@ -98,9 +99,9 @@ export async function unrevokeRelease(
 ): Promise<{ removed: number }> {
   const appId = normalizeAppId(args.appId) ?? DEFAULT_APP_ID;
   const version = normalizeVersion(args.version);
-  if (!version) throw new Error(`Invalid version: ${args.version}`);
+  if (!version) throw new RingValidationError(`Invalid version: ${args.version}`);
   const platform = normalizePlatform(args.platform, ALL_PLATFORMS);
-  if (!platform) throw new Error(`Invalid platform: ${args.platform}`);
+  if (!platform) throw new RingValidationError(`Invalid platform: ${args.platform}`);
   const result = await db.prepare(
     "delete from revoked_releases where app_id = ? and version = ? and platform = ?",
   ).bind(appId, version, platform).run();
@@ -135,33 +136,30 @@ export async function listRevokedReleases(
 /**
  * Finds an active revocation matching `version` for `platform`.
  *
- * A `platform = '*'` revocation matches every platform (including `'*'` queries).
- * A platform-specific revocation (e.g. `'win32'`) only matches that platform,
- * never unrelated platforms or platform-neutral `'*'` manifest lookups.
+ * - A `platform = '*'` revocation matches every platform (including `'*'` queries).
+ * - A platform-specific revocation (e.g. `'win32'`) matches that platform.
+ * - When `matchAnyPlatform` is true (conservative mode for callers that did not
+ *   pass a concrete platform, such as legacy `/releases/latest` or `/client/minimum`
+ *   reads), ANY platform's revocation matches so no OS is forced into a build
+ *   revoked for that OS.
  */
 export function findRevocation(
   revokedList: readonly RevokedRelease[],
   version: string | null | undefined,
   platform = ALL_PLATFORMS,
+  options: { matchAnyPlatform?: boolean } = {},
 ): RevokedRelease | null {
   const normalizedVersion = normalizeVersion(version);
   if (!normalizedVersion) return null;
   const normalizedPlatform = normalizePlatform(platform, ALL_PLATFORMS) ?? ALL_PLATFORMS;
-  let globalMatch: RevokedRelease | null = null;
+  let fallbackMatch: RevokedRelease | null = null;
   for (const entry of revokedList) {
     if (entry.version !== normalizedVersion) continue;
     if (normalizedPlatform !== ALL_PLATFORMS && entry.platform === normalizedPlatform) return entry;
-    if (entry.platform === ALL_PLATFORMS) globalMatch = entry;
+    if (entry.platform === ALL_PLATFORMS) fallbackMatch = entry;
+    else if (options.matchAnyPlatform && !fallbackMatch) fallbackMatch = entry;
   }
-  return globalMatch;
-}
-
-export function isVersionRevoked(
-  revokedList: readonly RevokedRelease[],
-  version: string | null | undefined,
-  platform = ALL_PLATFORMS,
-): boolean {
-  return findRevocation(revokedList, version, platform) !== null;
+  return fallbackMatch;
 }
 
 export async function setRolloutHalt(
@@ -177,9 +175,9 @@ export async function setRolloutHalt(
 ): Promise<RolloutHalt> {
   const appId = normalizeAppId(args.appId) ?? DEFAULT_APP_ID;
   const track = normalizeHaltTrackScope(args.track, ALL_TRACKS);
-  if (!track) throw new Error(`Invalid track scope: ${String(args.track)}`);
+  if (!track) throw new RingValidationError(`Invalid track scope: ${String(args.track)}`);
   const ringName = normalizeHaltRingScope(args.ringName, ALL_RINGS);
-  if (!ringName) throw new Error(`Invalid ring scope: ${String(args.ringName)}`);
+  if (!ringName) throw new RingValidationError(`Invalid ring scope: ${String(args.ringName)}`);
   const halted = args.halted === true;
   const reason = halted ? boundedText(args.reason, MAX_REASON_CHARS) : null;
   const now = args.now ?? Date.now();
@@ -216,27 +214,25 @@ export async function getActiveHalt(
        and ring_name in (?, '*')
   `).bind(appId, args.track, args.ringName).all<HaltRow>();
   const matches = rows.results ?? [];
-  if (matches.length === 0) return null;
   const specificity = (row: HaltRow): number => {
     const exactTrack = row.track === args.track ? 2 : 0;
     const exactRing = row.ring_name === args.ringName ? 1 : 0;
     return exactTrack + exactRing;
   };
   matches.sort((left, right) => specificity(right) - specificity(left) || right.updated_at - left.updated_at);
-  return mapHaltRow(matches[0]!);
+  const [best] = matches;
+  return best ? mapHaltRow(best) : null;
 }
 
 export async function listRolloutHalts(
   db: D1Database,
   appId = DEFAULT_APP_ID,
-  options: { activeOnly?: boolean } = {},
 ): Promise<RolloutHalt[]> {
   const normalizedApp = normalizeAppId(appId) ?? DEFAULT_APP_ID;
-  const whereActive = options.activeOnly ? " and halted = 1" : "";
   const rows = await db.prepare(`
     select app_id, track, ring_name, halted, reason, updated_at
       from rollout_halts
-     where app_id = ?${whereActive}
+     where app_id = ?
      order by updated_at desc, track asc, ring_name asc
   `).bind(normalizedApp).all<HaltRow>();
   return (rows.results ?? []).map(mapHaltRow);

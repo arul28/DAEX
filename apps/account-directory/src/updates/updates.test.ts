@@ -18,6 +18,7 @@ import type { CloudEnv, ComputerRow } from "../cloud/store";
 import { ISSUER, jwksEndpoint, mintToken, OAUTH_CLIENT_ID } from "../../test/jwks";
 import { registerBody, request as directoryRequest } from "../../test/helpers";
 import { sqliteD1 } from "../../test/sqliteD1";
+import { daexUpdatesOptions } from "../daexUpdatesHost";
 import { handleUpdatesRequest, type UpdatesEnv, type UpstreamFetchResult } from "./manifestEndpoint";
 import { setAccountUpdateTrack } from "./rolloutRings";
 
@@ -49,7 +50,7 @@ function makeHarness() {
         ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
       }),
       env,
-      { now: NOW },
+      daexUpdatesOptions(env, { now: NOW }),
     );
   }
 
@@ -70,7 +71,7 @@ function makeHarness() {
         ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
       }),
       env,
-      { now: NOW, fetchUpstream: options.fetchUpstream },
+      daexUpdatesOptions(env, { now: NOW, fetchUpstream: options.fetchUpstream }),
     );
   }
 
@@ -82,7 +83,7 @@ function makeHarness() {
     return handleUpdatesRequest(
       new Request(`https://account.ade-app.dev${path}`, { method }),
       env,
-      { now: NOW, fetchUpstream: options.fetchUpstream },
+      daexUpdatesOptions(env, { now: NOW, fetchUpstream: options.fetchUpstream }),
     );
   }
 
