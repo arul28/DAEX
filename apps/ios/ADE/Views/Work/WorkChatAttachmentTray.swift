@@ -1068,8 +1068,10 @@ struct WorkChatInputAttachmentTray: View {
             }
           }
         }
-        // Room for the remove badge, which sits over the thumbnail's corner.
+        // Room for the remove badge, which sits over the thumbnail's corner,
+        // and for the tile shadow, which the scroll view would cut flat.
         .padding(.top, 4)
+        .padding(.bottom, 4)
         .padding(.trailing, 4)
       }
       .padding(.horizontal, 2)
@@ -1287,7 +1289,7 @@ private struct WorkChatInputAttachmentThumb: View {
         .font(.system(size: 15, weight: .semibold))
         .foregroundStyle(ADEColor.textSecondary)
     case .failed, .uploadFailed:
-      Image(systemName: "photo.badge.exclamationmark")
+      Image(systemName: attachment.kind == .image ? "photo.badge.exclamationmark" : "exclamationmark.triangle.fill")
         .font(.system(size: 15, weight: .semibold))
         .foregroundStyle(ADEColor.warning)
     }
@@ -1325,14 +1327,21 @@ private struct WorkChatInputAttachmentThumb: View {
     }
     switch attachment.state {
     case .loading:
-      return "Image loading"
+      return "\(spokenKind) loading"
     case .ready:
-      return "Open attached image"
+      return attachment.kind == .image ? "Open attached image" : "\(spokenKind), \(attachment.filename)"
     case .failed(let message):
-      return "Image failed. \(message)"
+      return "\(spokenKind) failed. \(message)"
     case .uploadFailed:
-      return "Image failed. \(workChatAttachmentUploadFailedMessage)"
+      return "\(spokenKind) failed. \(workChatAttachmentUploadFailedMessage)"
     }
+  }
+
+  /// The tray holds audio, video, PDFs and other files too, so a failed or
+  /// loading tile names its own kind rather than always "Image".
+  private var spokenKind: String {
+    if let mediaKind { return mediaKind.spokenName }
+    return attachment.kind == .image ? "Image" : "File"
   }
 }
 
