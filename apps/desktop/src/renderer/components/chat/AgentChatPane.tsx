@@ -435,10 +435,9 @@ const TeamBoardView = lazy(() =>
   import("./teamBoard/TeamBoardView").then((m) => ({ default: m.TeamBoardView })),
 );
 import { ChatTeamActiveCard } from "./teamBoard/ChatTeamActiveCard";
-import { useTeamBoard } from "./teamBoard/useTeamBoard";
-import { OPEN_TEAM_BOARD_EVENT } from "./teamBoard/teamBoardModel";
-import { openTeamInAntigravityCli } from "./teamBoard/openTeamInAgentCli";
-import type { TeamBoardArgs, TeamBoardMember } from "../../../shared/types/teamBoard";
+import { useChatTeamBoard } from "./teamBoard/useChatTeamBoard";
+import { TeamBoardAvailableContext } from "./teamBoard/teamBoardContext";
+import type { TeamBoardArgs } from "../../../shared/types/teamBoard";
 import { useChatTerminalWatches } from "./ChatTerminalWatches";
 import type { RewindFilesConfirmDialogState } from "./RewindFilesConfirmDialog";
 import { buildRewindPreviewFiles, deriveRewindDiffSummaries } from "./rewindFilesPreview";
@@ -6073,9 +6072,6 @@ export function AgentChatPane({
     /** Opened from the team board: a team member, which need not be one of the chat's subagents. */
     teamMember?: { name: string; working: boolean } | null;
   } | null>(null);
-  // The team board (an Antigravity swarm or a Claude agent team) over the
-  // transcript; a member's transcript opened from it comes back to it.
-  const [teamBoardOpen, setTeamBoardOpen] = useState(false);
   const [rewindConfirmDialog, setRewindConfirmDialog] = useState<RewindFilesConfirmDialogState | null>(null);
   /** One cloud launch at a time: lane creation and the remote push are not idempotent. */
   const cursorCloudLaunchInFlightRef = useRef(false);
@@ -7978,6 +7974,7 @@ export function AgentChatPane({
       ?? subagentMetadata?.agentNickname
       ?? subagentMetadata?.agentRole
       ?? subagentMetadata?.name
+      ?? subagentView.teamMember?.name
       ?? subagentView.agentType
       ?? subagentViewSnapshot?.description
       ?? subagentView.agentId
@@ -8119,42 +8116,31 @@ export function AgentChatPane({
     }
   }, [chatActionsOpen, subagentView]);
 
-  // The team board is read only while it, or the chat actions pane that lists
-  // the team, is open (`useTeamBoard`); only Antigravity and Claude chats run teams.
-  const teamBoardProvider = selectedSession?.provider === "antigravity" || selectedSession?.provider === "claude";
+  // The chat's team (an Antigravity swarm or a Claude agent team): its board
+  // over the transcript, read only while it or the actions pane is open. A
+  // chat API without a team board (personal, scout, shared lane) has none.
+  const hasTeamBoardApi = typeof agentChatApiRef.current?.getTeamBoard === "function";
   const fetchTeamBoard = useCallback(
     (args: TeamBoardArgs) => withChatPin(chatRuntimePinRef.current, (chatPin) => agentChatApiRef.current.getTeamBoard(args, chatPin)),
     [],
   );
-  const teamBoard = useTeamBoard({
-    sessionId: teamBoardProvider ? selectedSessionId : null,
-    active: teamBoardOpen || chatActionsOpen,
-    fetchBoard: fetchTeamBoard,
+  const teamBoard = useChatTeamBoard({
+    sessionId: selectedSessionId,
+    provider: selectedSession?.provider,
+    fetchBoard: hasTeamBoardApi ? fetchTeamBoard : null,
+    chatActionsOpen,
+    cli: {
+      laneId: selectedSession?.laneId ?? laneId ?? null,
+      model: selectedSession?.model ?? null,
+      reasoningEffort: selectedSession?.reasoningEffort ?? null,
+      permissionMode: selectedSession?.permissionMode ?? null,
+      pin: () => chatRuntimePinRef.current,
+    },
+    onShow: () => setSubagentView(null),
+    onShowMember: setSubagentView,
+    onLeaveChat: () => setSubagentView((view) => (view?.teamMember ? null : view)),
+    onError: (cliError) => setError(plainErrorText(cliError, `${BRAND.NAME} couldn't open the Antigravity CLI.`)),
   });
-  useEffect(() => {
-    setTeamBoardOpen(false);
-  }, [selectedSessionId]);
-  useEffect(() => {
-    const onOpen = (event: Event) => {
-      const sessionId = (event as CustomEvent<{ sessionId?: string | null }>).detail?.sessionId ?? null;
-      if (!selectedSessionId || (sessionId && sessionId !== selectedSessionId)) return;
-      setSubagentView(null);
-      setTeamBoardOpen(true);
-    };
-    window.addEventListener(OPEN_TEAM_BOARD_EVENT, onOpen);
-    return () => window.removeEventListener(OPEN_TEAM_BOARD_EVENT, onOpen);
-  }, [selectedSessionId]);
-  const openTeamMemberTranscript = useCallback((member: TeamBoardMember) => {
-    if (!member.transcriptId) return;
-    setSubagentView({
-      taskId: member.transcriptId,
-      agentId: member.transcriptId,
-      agentType: member.name,
-      status: member.state === "working" ? "running" : member.state === "retired" ? "stopped" : "completed",
-      background: true,
-      teamMember: { name: member.name, working: member.state === "working" },
-    });
-  }, []);
 
 
   useEffect(() => {
@@ -24069,14 +24055,8 @@ export function AgentChatPane({
       sessionId={selectedSessionId}
       snapshots={selectedSubagentSnapshots}
       workflowPlans={selectedWorkflowPlans}
-      teamCard={teamBoard.board ? (
-        <ChatTeamActiveCard
-          board={teamBoard.board}
-          onOpen={() => {
-            setSubagentView(null);
-            setTeamBoardOpen(true);
-          }}
-        />
+      teamCard={teamBoard.available && teamBoard.state.board ? (
+        <ChatTeamActiveCard board={teamBoard.state.board} onOpen={teamBoard.openBoard} />
       ) : null}
       shells={attachedShells}
       shellsPin={chatRuntimePin}
@@ -24983,24 +24963,26 @@ export function AgentChatPane({
       ) : null}
     </>
   ));
-  // One way back from any subagent on screen: a runtime subagent's view
-  // closes back to this chat; a spawned chat goes to the chat that started it.
-  const headerBack = subagentView?.teamMember && teamBoardOpen
-    ? { label: "Back to team board", title: "Back to this chat's team board", onBack: () => setSubagentView(null) }
-    : subagentView
-    ? { label: "Back to main thread", title: "Back to this chat's main thread", onBack: () => setSubagentView(null) }
-    : teamBoardOpen
-    ? { label: "Back to main thread", title: "Back to this chat's main thread", onBack: () => setTeamBoardOpen(false) }
-    : backToSpawnParent && spawnLineage
-      ? {
-        label: `Back to ${spawnLineage.parentTitle ?? "parent chat"}`,
-        title: spawnLineage.parentTitle ? `Back to "${spawnLineage.parentTitle}"` : "Back to the parent chat",
-        onBack: backToSpawnParent,
-      }
-      : null;
+  // One way back from what covers the chat: a member's transcript goes back to
+  // the team board it came from, a subagent's or the board itself to this
+  // chat, and a spawned chat to the chat that started it.
+  const headerBack = ((): { label: string; title: string; onBack: () => void } | null => {
+    const toMainThread = { label: "Back to main thread", title: "Back to this chat's main thread" };
+    if (subagentView?.teamMember && teamBoard.open) {
+      return { label: "Back to team board", title: "Back to this chat's team board", onBack: () => setSubagentView(null) };
+    }
+    if (subagentView) return { ...toMainThread, onBack: () => setSubagentView(null) };
+    if (teamBoard.open) return { ...toMainThread, onBack: teamBoard.closeBoard };
+    if (!backToSpawnParent || !spawnLineage) return null;
+    return {
+      label: `Back to ${spawnLineage.parentTitle ?? "parent chat"}`,
+      title: spawnLineage.parentTitle ? `Back to "${spawnLineage.parentTitle}"` : "Back to the parent chat",
+      onBack: backToSpawnParent,
+    };
+  })();
   const headerBackAction = cachedForRender(headerSlotCacheRef.current, "leading", [
     subagentView,
-    teamBoardOpen,
+    teamBoard.open,
     spawnLineage,
     chatActionsOpen,
     chatRuntimePin,
@@ -25812,6 +25794,7 @@ export function AgentChatPane({
             inputLockMessage={subagentView && !selectedSubagentCapability.canMessage
               ? `Viewing ${subagentMetadata?.label
               ?? subagentMetadata?.agentNickname
+              ?? subagentView.teamMember?.name
               ?? subagentView.agentType
               ?? subagentViewSnapshot?.description
               ?? subagentView.agentId
@@ -26768,6 +26751,7 @@ export function AgentChatPane({
                         may render here. PersonalChatsPage provides no such context. */}
                     {!cloudConversationPending && !(cloudHydrateFailed && !chatHasMessages) ? (
                     <div className="relative flex min-h-0 flex-1 flex-col">
+                    <TeamBoardAvailableContext.Provider value={teamBoard.available && !subagentView}>
                     <ChatInfoHostContext.Provider value={true}>
                     <ThreadEntityProvider skillNames={threadEntitySkillNames}>
                       <SceneReplyContext.Provider value={subagentView ? null : handleSceneReply}>
@@ -26926,30 +26910,17 @@ export function AgentChatPane({
                       </SceneReplyContext.Provider>
                     </ThreadEntityProvider>
                     </ChatInfoHostContext.Provider>
+                    </TeamBoardAvailableContext.Provider>
                     {/* The team board covers the transcript only: the list
                         stays mounted under it (its scroll is kept) and the
                         composer below stays usable. */}
-                    {teamBoardOpen && !subagentView && selectedSessionId ? (
+                    {teamBoard.open && !subagentView ? (
                       <Suspense fallback={null}>
                         <TeamBoardView
                           className="absolute inset-0 z-20"
-                          state={teamBoard}
-                          onOpenMember={openTeamMemberTranscript}
-                          onOpenInCli={(conversationId) => {
-                            const laneForCli = selectedSession?.laneId ?? laneId ?? null;
-                            if (!laneForCli || !selectedSessionId) return;
-                            void openTeamInAntigravityCli({
-                              laneId: laneForCli,
-                              chatSessionId: selectedSessionId,
-                              conversationId,
-                              model: selectedSession?.model ?? null,
-                              reasoningEffort: selectedSession?.reasoningEffort ?? null,
-                              permissionMode: selectedSession?.permissionMode ?? null,
-                              pin: chatRuntimePinRef.current,
-                            }).catch((cliError) => {
-                              setError(plainErrorText(cliError, `${BRAND.NAME} couldn't open the Antigravity CLI.`));
-                            });
-                          }}
+                          state={teamBoard.state}
+                          onOpenMember={teamBoard.openMember}
+                          onOpenInCli={teamBoard.openInCli}
                         />
                       </Suspense>
                     ) : null}

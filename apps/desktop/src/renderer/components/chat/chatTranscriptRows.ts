@@ -7,6 +7,8 @@ import {
   type ActivityPhaseMergeMeta,
 } from "../../../shared/chatActivityPhase";
 import type { AgentChatEvent, AgentChatEventEnvelope, AgentChatScheduledWorkStatus, AgentChatSpawnKind, AgentChatStopSource, AgentChatWorkflowProgress, CodexWebSearchResult } from "../../../shared/types";
+import type { TeamBoardProvider } from "../../../shared/types/teamBoard";
+import { teamStartProvider } from "./teamBoard/teamBoardModel";
 import {
   deriveSubagentCardName,
   isAgentChatWorkflowProgress,
@@ -301,7 +303,7 @@ export type WorkflowScriptRenderEvent = {
  */
 export type TeamStartRenderEvent = {
   type: "team_start";
-  provider: "antigravity" | "claude";
+  provider: TeamBoardProvider;
   /** The team's name, when the call names it (Claude `team_name`). */
   teamName: string | null;
   itemId: string | null;
@@ -2244,31 +2246,18 @@ function toolResultWebResults(
   };
 }
 
+/** A call that starts or joins a team (`teamStartProvider`), with the team's name when the call gives one. */
+function readTeamStartCall(
+  event: Extract<AgentChatEvent, { type: "tool_call" }>,
+): Omit<TeamStartRenderEvent, "type" | "itemId"> | null {
+  return teamStartProvider(event.tool ?? "", event.args);
+}
+
 /**
  * The script a `Workflow` tool call carries, or null for any other call. The
  * tool name is Claude's; the args hold one `script` string whose `meta` block
  * names the run and its phases.
  */
-/**
- * A call that starts or joins a team: agy's swarm tool (`swarm` in 1.5.22,
- * `manage_swarm` in later builds; the `/swarm` coordinator's), Claude's
- * `TeamCreate`, or a Claude `Agent`/`Task` call that names a `team_name` (a
- * teammate joining). Null for any other call.
- */
-function readTeamStartCall(
-  event: Extract<AgentChatEvent, { type: "tool_call" }>,
-): Omit<TeamStartRenderEvent, "type" | "itemId"> | null {
-  const tool = (event.tool ?? "").trim();
-  const args = event.args && typeof event.args === "object" && !Array.isArray(event.args)
-    ? event.args as Record<string, unknown>
-    : {};
-  const teamName = typeof args.team_name === "string" && args.team_name.trim() ? args.team_name.trim() : null;
-  if (tool === "swarm" || /(^|[^a-z_])manage_swarm$/i.test(tool)) return { provider: "antigravity", teamName: null };
-  if (tool === "TeamCreate") return { provider: "claude", teamName };
-  if ((tool === "Agent" || tool === "Task") && teamName) return { provider: "claude", teamName };
-  return null;
-}
-
 function readWorkflowScriptCall(
   event: Extract<AgentChatEvent, { type: "tool_call" }>,
 ): Omit<WorkflowScriptRenderEvent, "type" | "itemId"> | null {

@@ -1296,7 +1296,10 @@ struct WorkSessionDestinationView: View {
   /// The chat's team (an Antigravity swarm or a Claude agent team), above its
   /// agents: the way into the team board. Only those two agents run teams.
   private func chatInfoTeamEntry(sections: WorkChatInfoSections) -> AnyView? {
-    guard sections.contains(.agents), subagentProvider == "antigravity" || subagentProvider == "claude" else { return nil }
+    guard sections.contains(.agents),
+          subagentProvider == "antigravity" || subagentProvider == "claude",
+          workTeamBoardServed(sessionId: sessionId)
+    else { return nil }
     return AnyView(WorkTeamBoardEntry(sessionId: sessionId, syncService: syncService))
   }
 

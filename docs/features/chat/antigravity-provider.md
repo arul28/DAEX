@@ -388,15 +388,21 @@ chat's swarm roster is served without the subagent check. The coordinator's
 on desktop, web and iPhone. The call that starts the team (agy's
 `manage_swarm`, Claude's `TeamCreate`, or a Claude `Agent` call with a
 `team_name`) gets one "Open team board" card in the transcript
-(`chatTranscriptRows.readTeamStartCall`); on iPhone, that call's tool card has
-the button (`workTeamStartProvider`).
+(`teamBoardModel.teamStartProvider`); on iPhone, the first such call's tool
+card has the button (`workTeamStartProvider`). Every way in is hidden where no
+board can be read: a chat whose API has no `getTeamBoard` (personal, scout and
+shared-lane chats; `TeamBoardAvailableContext` on desktop) and, on iPhone, a
+host that does not serve `chat.getTeamBoard` (`workTeamBoardServed`).
 "Open in Antigravity CLI" starts `agy --conversation <coordinator id>` in a
 lane terminal, where the person can message one worker (`@worker ...`).
 
 The same board shows a Claude agent team (`teamBoard/claudeTeamBoard.ts`):
 teammates' transcripts and `.meta.json` files under the lead session's
 `subagents/` folder, `teams/<team>/config.json` for the live roster, and
-`tasks/<team>/` for the task list. Each `SendMessage` call is a post.
+`tasks/<team>/` for the task list. Each `SendMessage` call is a post. A
+team's `config.json` counts as its live roster only when its `leadSessionId`
+is this chat's Claude session: Claude Code leaves old team folders behind, and
+a name can repeat.
 
 ### Session log
 

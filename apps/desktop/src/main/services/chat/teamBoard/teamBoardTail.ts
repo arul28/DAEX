@@ -1,5 +1,7 @@
 import fs from "node:fs";
 
+import { clipText, isEnoentError } from "../../shared/utils";
+
 /**
  * Reads the complete lines an append-only JSONL file gained since a byte
  * offset (the Team Board's feeds: Antigravity's `board.jsonl`, Claude
@@ -24,11 +26,6 @@ export type JsonlDelta = {
 
 const NEWLINE = 0x0a;
 
-function isMissing(error: unknown): boolean {
-  const code = (error as NodeJS.ErrnoException | null)?.code;
-  return code === "ENOENT" || code === "ENOTDIR";
-}
-
 function splitLines(bytes: Buffer): string[] {
   return bytes.toString("utf8").split("\n").filter((line) => line.trim().length > 0);
 }
@@ -43,7 +40,8 @@ export async function readJsonlDelta(
   try {
     handle = await fs.promises.open(file, "r");
   } catch (error) {
-    if (isMissing(error)) return null;
+    // A path whose folder is a file (ENOTDIR) is as missing as one that is not there.
+    if (isEnoentError(error) || (error as NodeJS.ErrnoException | null)?.code === "ENOTDIR") return null;
     throw error;
   }
   try {
@@ -101,6 +99,54 @@ export async function readSmallJsonObject(file: string, maxBytes: number): Promi
   }
 }
 
+/** A file's size and mtime; null when it cannot be read. */
+async function fileSignature(file: string): Promise<string | null> {
+  try {
+    const stat = await fs.promises.stat(file);
+    return `${stat.size}:${stat.mtimeMs}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A value derived from a file, kept until the file's signature (by default
+ * its size and mtime) moves. The board is polled every 2 s while open;
+ * rosters, plans, task files and a member's state change far less often.
+ * A null value (a read that failed, a log busy for the moment) is not kept,
+ * so the next poll reads again.
+ */
+export function createFileCache<T>(options: {
+  limit?: number;
+  signature?: (file: string) => Promise<string | null>;
+} = {}) {
+  const limit = options.limit ?? 512;
+  const signatureOf = options.signature ?? fileSignature;
+  const entries = new Map<string, { signature: string; value: T }>();
+  return async (file: string, read: () => Promise<T | null>, missing: T): Promise<T> => {
+    const signature = await signatureOf(file);
+    if (signature == null) {
+      entries.delete(file);
+      return missing;
+    }
+    const hit = entries.get(file);
+    if (hit?.signature === signature) return hit.value;
+    const value = await read();
+    entries.delete(file);
+    if (value == null) return missing;
+    entries.set(file, { signature, value });
+    if (entries.size > limit) entries.delete(entries.keys().next().value!);
+    return value;
+  };
+}
+
+const jsonCache = createFileCache<Record<string, unknown> | null>();
+
+/** `readSmallJsonObject`, read again only after the file changed. */
+export function readSmallJsonObjectCached(file: string, maxBytes: number): Promise<Record<string, unknown> | null> {
+  return jsonCache(file, () => readSmallJsonObject(file, maxBytes), null);
+}
+
 /** The per-file offsets a Team Board cursor carries. Unknown shapes read as no cursor. */
 export function decodeTeamBoardCursor(cursor: string | null | undefined): Record<string, number> | null {
   if (!cursor) return null;
@@ -123,7 +169,12 @@ export function encodeTeamBoardCursor(files: Record<string, number>): string {
   return JSON.stringify({ v: 1, files });
 }
 
+/** A trimmed string field of a JSON record; "" for anything else. */
+export function str(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+/** A string field of a JSON record, trimmed and clipped to `limit` characters; "" for anything else. */
 export function textField(value: unknown, limit: number): string {
-  if (typeof value !== "string") return "";
-  return value.length > limit ? `${value.slice(0, limit - 1)}…` : value;
+  return typeof value === "string" ? clipText(value, limit) : "";
 }

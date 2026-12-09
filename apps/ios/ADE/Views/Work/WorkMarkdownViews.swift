@@ -115,7 +115,7 @@ struct WorkInlineMarkdownText: View {
         }
         // Antigravity's own Swarm UI link opens the chat's team board.
         if workIsSwarmBoardLink(url) {
-          if teamBoardSessionId != nil { teamBoardPresented = true }
+          if let teamBoardSessionId, workTeamBoardServed(sessionId: teamBoardSessionId) { teamBoardPresented = true }
           return .handled
         }
         return workOpenChipURL(url)

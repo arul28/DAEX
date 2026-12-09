@@ -12,6 +12,15 @@
 
 export type TeamBoardProvider = "antigravity" | "claude";
 
+/**
+ * An agent conversation id as the team board accepts it (an Antigravity
+ * conversation, a Claude agent id): word characters and dashes only, so it can
+ * never name a path outside the agent's own folder.
+ */
+export function isAgentConversationId(value: string): boolean {
+  return /^[\w-]+$/.test(value);
+}
+
 /** Working: running now. Waiting: idle until a post or a task wakes it. Retired: stopped for good. */
 export type TeamBoardMemberState = "working" | "waiting" | "retired";
 
@@ -25,8 +34,6 @@ export type TeamBoardMember = {
   lead: boolean;
   /** The colour the agent itself gave the member (Claude teammates), as a CSS colour name. */
   color: string | null;
-  /** ISO time the member started to wait, when it waits. */
-  waitingSince: string | null;
   /** ISO time of the member's newest activity that the reader saw. */
   lastActivityAt: string | null;
   /**

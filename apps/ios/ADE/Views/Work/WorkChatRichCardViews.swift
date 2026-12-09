@@ -329,8 +329,8 @@ struct WorkToolCardView: View, Equatable {
   let onOpenPr: (Int) -> Void
   /// `chat.backgroundCommand`: set only for a Claude chat whose machine takes it.
   var onRunInBackground: (@MainActor (String) async -> Void)? = nil
-  /// The chat whose team this call starts (`workTeamStartProvider`): the card
-  /// then offers its team board. Nil for every other call.
+  /// The chat whose team this call starts: the first such call in the chat
+  /// (`firstTeamStartToolCardId`) offers its team board. Nil for every other call.
   var teamBoardSessionId: String? = nil
 
   @Environment(\.openURL) private var openURL
@@ -351,7 +351,7 @@ struct WorkToolCardView: View, Equatable {
         WorkRunInBackgroundButton(itemId: toolCard.id, action: onRunInBackground)
       }
 
-      if let teamBoardSessionId, workTeamStartProvider(toolCard) != nil {
+      if let teamBoardSessionId {
         WorkTeamStartButton(sessionId: teamBoardSessionId)
       }
 

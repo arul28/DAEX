@@ -1,4 +1,4 @@
-import type { TeamBoardMember, TeamBoardPost, TeamBoardSnapshot, TeamBoardTask } from "../../../../shared/types/teamBoard";
+import type { TeamBoardMember, TeamBoardPost, TeamBoardProvider, TeamBoardSnapshot, TeamBoardTask } from "../../../../shared/types/teamBoard";
 
 /**
  * Member colours. One member keeps one colour everywhere on the board (feed,
@@ -40,10 +40,9 @@ function hashName(name: string): number {
   return hash >>> 0;
 }
 
-export function memberColor(name: string, hint?: { color?: string | null; lead?: boolean } | null): string {
-  if (hint?.lead) return LEAD_COLOR;
-  const named = hint?.color ? NAMED_COLORS[hint.color.toLowerCase()] : undefined;
-  return named ?? MEMBER_PALETTE[hashName(name.toLowerCase()) % MEMBER_PALETTE.length]!;
+/** A name that is not on the roster (a stray author): its hashed palette slot. */
+function hashedColor(name: string): string {
+  return MEMBER_PALETTE[hashName(name.toLowerCase()) % MEMBER_PALETTE.length]!;
 }
 
 export type TeamMemberColorFn = (name: string) => string;
@@ -76,7 +75,7 @@ export function memberColorFn(members: readonly TeamBoardMember[]): TeamMemberCo
     taken.add(color);
     byName.set(member.name, color);
   }
-  return (name) => byName.get(name) ?? memberColor(name);
+  return (name) => byName.get(name) ?? hashedColor(name);
 }
 
 /** Posts held by the view at most; older ones are let go (`truncatedBefore`). */
@@ -116,9 +115,13 @@ const DONE_TAG = /\[done\]/i;
 /**
  * Tasks with agy's `[done]` convention applied: a swarm worker posts
  * `[done]` when its piece is finished, and the plan file never carries status,
- * so a task whose owner posted it reads as done.
+ * so a task whose owner posted it reads as done. A Claude team's task list
+ * carries its own status, so it is left as it is. The iPhone does the same
+ * (`WorkTeamBoardPlan.tasks`).
  */
-export function tasksWithDonePosts(tasks: readonly TeamBoardTask[], posts: readonly TeamBoardPost[]): TeamBoardTask[] {
+export function tasksWithDonePosts(board: Pick<TeamBoardSnapshot, "provider" | "tasks" | "posts">): TeamBoardTask[] {
+  const { tasks, posts } = board;
+  if (board.provider !== "antigravity") return tasks as TeamBoardTask[];
   const done = new Set<string>();
   for (const post of posts) if (!post.system && DONE_TAG.test(post.text)) done.add(post.author);
   return tasks.map((task) => (task.owner && done.has(task.owner) && task.status !== "completed" ? { ...task, status: "completed" } : task));
@@ -155,7 +158,7 @@ export function teamBoardTitle(snapshot: Pick<TeamBoardSnapshot, "title" | "goal
   return snapshot.title?.trim() || snapshot.goal?.title || (snapshot.provider === "claude" ? "Agent team" : "Swarm");
 }
 
-export function teamProviderLabel(provider: TeamBoardSnapshot["provider"]): string {
+export function teamProviderLabel(provider: TeamBoardProvider): string {
   return provider === "claude" ? "Claude agent team" : "Antigravity swarm";
 }
 
@@ -184,6 +187,26 @@ export const OPEN_TEAM_BOARD_EVENT = "ade:chat:open-team-board";
 export function requestOpenTeamBoard(sessionId: string | null | undefined): void {
   if (typeof window === "undefined") return;
   window.dispatchEvent(new CustomEvent(OPEN_TEAM_BOARD_EVENT, { detail: { sessionId: sessionId ?? null } }));
+}
+
+/**
+ * A tool call that starts or joins a team: agy's swarm tool (`swarm` in
+ * 1.5.22, `manage_swarm` later, also as an MCP-prefixed `…__manage_swarm`),
+ * Claude's `TeamCreate`, or a Claude `Agent`/`Task` call that names a
+ * `team_name`. The iPhone has the same rule (`workTeamStartProvider`).
+ */
+export function teamStartProvider(
+  tool: string,
+  args: unknown,
+): { provider: TeamBoardProvider; teamName: string | null } | null {
+  const name = tool.trim();
+  if (name === "swarm" || name === "manage_swarm" || name.endsWith("__manage_swarm")) {
+    return { provider: "antigravity", teamName: null };
+  }
+  const rawTeam = args && typeof args === "object" && !Array.isArray(args) ? (args as { team_name?: unknown }).team_name : null;
+  const teamName = typeof rawTeam === "string" && rawTeam.trim() ? rawTeam.trim() : null;
+  if (name === "TeamCreate") return { provider: "claude", teamName };
+  return (name === "Agent" || name === "Task") && teamName ? { provider: "claude", teamName } : null;
 }
 
 /** Antigravity's own Swarm UI link (`sidecar://swarm/swarm_board/...`), which DAEX opens as its team board. */

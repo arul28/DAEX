@@ -43,6 +43,9 @@ export type TeamBoardViewProps = {
 export function TeamBoardView({ state, className, onOpenMember, onOpenInCli }: TeamBoardViewProps) {
   const [tab, setTab] = useState<Tab>("board");
   const board = state.board;
+  // One colour per member on every tab (`memberColorFn`).
+  const members = board?.members;
+  const colorOf = useMemo(() => memberColorFn(members ?? []), [members]);
   // The chat's composer floats over the bottom of this area: keep the last
   // rows above it, as the transcript does.
   const rootRef = useRef<HTMLElement | null>(null);
@@ -59,9 +62,9 @@ export function TeamBoardView({ state, className, onOpenMember, onOpenInCli }: T
         <>
           <TeamBoardHeader board={board} tab={tab} onTab={setTab} onOpenInCli={onOpenInCli} />
           <div className="relative min-h-0 flex-1">
-            {tab === "board" ? <BoardFeed board={board} /> : null}
-            {tab === "members" ? <MembersGrid board={board} onOpenMember={onOpenMember} /> : null}
-            {tab === "plan" ? <PlanPanel board={board} /> : null}
+            {tab === "board" ? <BoardFeed board={board} colorOf={colorOf} /> : null}
+            {tab === "members" ? <MembersGrid board={board} colorOf={colorOf} onOpenMember={onOpenMember} /> : null}
+            {tab === "plan" ? <PlanPanel board={board} colorOf={colorOf} /> : null}
           </div>
         </>
       ) : (
@@ -184,12 +187,11 @@ function StateDot({ state }: { state: TeamBoardMember["state"] }) {
 
 // ── Board ────────────────────────────────────────────────────────────────
 
-function BoardFeed({ board }: { board: TeamBoardSnapshot }) {
+function BoardFeed({ board, colorOf }: { board: TeamBoardSnapshot; colorOf: TeamMemberColorFn }) {
   const [author, setAuthor] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [follow, setFollow] = useState(true);
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const colorOf = useMemo(() => memberColorFn(board.members), [board.members]);
   const names = useMemo(() => board.members.map((member) => member.name), [board.members]);
   const authors = useMemo(() => {
     const seen = new Set<string>();
@@ -364,10 +366,17 @@ function PostRow({
 
 // ── Members ──────────────────────────────────────────────────────────────
 
-function MembersGrid({ board, onOpenMember }: { board: TeamBoardSnapshot; onOpenMember: (member: TeamBoardMember) => void }) {
+function MembersGrid({
+  board,
+  colorOf,
+  onOpenMember,
+}: {
+  board: TeamBoardSnapshot;
+  colorOf: TeamMemberColorFn;
+  onOpenMember: (member: TeamBoardMember) => void;
+}) {
   const [showRetired, setShowRetired] = useState(false);
   const groups = useMemo(() => groupTeamMembers(board.members), [board.members]);
-  const colorOf = useMemo(() => memberColorFn(board.members), [board.members]);
   const latest = useMemo(() => latestPostByAuthor(board.posts), [board.posts]);
   const card = (member: TeamBoardMember) => (
     <MemberCard key={member.name} member={member} color={colorOf(member.name)} latest={latest.get(member.name) ?? null} onOpen={onOpenMember} />
@@ -481,9 +490,8 @@ function TaskRow({ task, colorOf }: { task: TeamBoardTask; colorOf: TeamMemberCo
   );
 }
 
-function PlanPanel({ board }: { board: TeamBoardSnapshot }) {
-  const colorOf = useMemo(() => memberColorFn(board.members), [board.members]);
-  const tasks = useMemo(() => tasksWithDonePosts(board.tasks, board.posts), [board.posts, board.tasks]);
+function PlanPanel({ board, colorOf }: { board: TeamBoardSnapshot; colorOf: TeamMemberColorFn }) {
+  const tasks = useMemo(() => tasksWithDonePosts(board), [board]);
   const grouped = new Set(board.groups.flatMap((group) => group.taskIds));
   const byId = new Map(tasks.map((task) => [task.id, task]));
   const loose = tasks.filter((task) => !grouped.has(task.id));

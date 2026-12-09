@@ -16,7 +16,6 @@ struct TeamBoardMember: Decodable, Identifiable, Equatable {
   let state: String
   let lead: Bool
   let color: String?
-  let waitingSince: String?
   let lastActivityAt: String?
   let transcriptId: String?
   let transcriptUnavailableReason: String?
@@ -119,20 +118,24 @@ extension SyncService {
   }
 }
 
-// MARK: - Member colours (desktop `teamBoardModel.memberColor`)
+// MARK: - Member colours (desktop `teamBoardModel.memberColorFn`)
 
-enum TeamBoardColors {
+/// One colour per member, built once per board: members take distinct
+/// palette slots in roster (join) order, after any colour the agent named
+/// itself; the lead takes the accent; a name not on the roster uses its hash.
+struct TeamBoardColors {
   private static let palette: [UInt32] = [0x5B8DEF, 0x2FA58B, 0xD9813B, 0xC25B9C, 0x7A6FE0, 0x4EA34E, 0xD0564F, 0xB0912E]
   private static let named: [String: Int] = ["blue": 0, "cyan": 1, "orange": 2, "pink": 3, "purple": 4, "green": 5, "red": 6, "yellow": 7]
 
-  /// Members take distinct palette slots in roster (join) order, after any
-  /// colour the agent named itself; a name not on the roster uses its hash.
-  static func color(for name: String, members: [TeamBoardMember]) -> Color {
-    if members.first(where: { $0.name == name })?.lead == true { return ADEColor.accent }
+  private let slots: [String: Int]
+  private let leads: Set<String>
+
+  init(members: [TeamBoardMember]) {
+    leads = Set(members.filter(\.lead).map(\.name))
     var assigned: [String: Int] = [:]
     var taken = Set<Int>()
     for member in members where !member.lead {
-      if let hint = member.color?.lowercased(), let index = named[hint] {
+      if let hint = member.color?.lowercased(), let index = Self.named[hint] {
         assigned[member.name] = index
         taken.insert(index)
       }
@@ -140,17 +143,22 @@ enum TeamBoardColors {
     var next = 0
     for member in members where !member.lead && assigned[member.name] == nil {
       let index: Int
-      if let free = (0..<palette.count).first(where: { !taken.contains($0) }) {
+      if let free = (0..<Self.palette.count).first(where: { !taken.contains($0) }) {
         index = free
       } else {
-        index = next % palette.count
+        index = next % Self.palette.count
         next += 1
       }
       taken.insert(index)
       assigned[member.name] = index
     }
-    if let index = assigned[name] { return rgb(palette[index]) }
-    return hashed(name)
+    slots = assigned
+  }
+
+  func callAsFunction(_ name: String) -> Color {
+    if leads.contains(name) { return ADEColor.accent }
+    if let index = slots[name] { return Self.rgb(Self.palette[index]) }
+    return Self.hashed(name)
   }
 
   private static func hashed(_ name: String) -> Color {
@@ -323,6 +331,7 @@ struct WorkTeamBoardView: View {
     NavigationStack {
       Group {
         if let board = model.board {
+          let colors = TeamBoardColors(members: board.members)
           VStack(alignment: .leading, spacing: 0) {
             // The team's name and kind: plain text, so it may cross the fold.
             VStack(alignment: .leading, spacing: 2) {
@@ -332,9 +341,9 @@ struct WorkTeamBoardView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
             switch tab {
-            case .board: WorkTeamBoardFeed(board: board)
-            case .members: WorkTeamBoardMembers(board: board) { openMember = $0 }
-            case .plan: WorkTeamBoardPlan(board: board)
+            case .board: WorkTeamBoardFeed(board: board, colors: colors)
+            case .members: WorkTeamBoardMembers(board: board, colors: colors) { openMember = $0 }
+            case .plan: WorkTeamBoardPlan(board: board, colors: colors)
             }
           }
           .navigationTitle(board.providerLabel)
@@ -364,7 +373,12 @@ struct WorkTeamBoardView: View {
       }
       .sheet(item: $openMember) { member in
         if let syncService {
-          WorkTeamMemberTranscript(sessionId: sessionId, member: member, syncService: syncService)
+          WorkTeamMemberTranscript(
+            sessionId: sessionId,
+            member: member,
+            color: TeamBoardColors(members: model.board?.members ?? [member])(member.name),
+            syncService: syncService
+          )
         }
       }
     }
@@ -391,6 +405,7 @@ struct WorkTeamBoardView: View {
 
 private struct WorkTeamBoardFeed: View {
   let board: TeamBoardSnapshot
+  let colors: TeamBoardColors
 
   var body: some View {
     ScrollViewReader { proxy in
@@ -409,7 +424,7 @@ private struct WorkTeamBoardFeed: View {
             .listRowBackground(Color.clear)
         }
         ForEach(board.posts) { post in
-          WorkTeamPostRow(post: post, members: board.members)
+          WorkTeamPostRow(post: post, color: colors(post.author))
             .id(post.id)
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
@@ -426,7 +441,7 @@ private struct WorkTeamBoardFeed: View {
 
 private struct WorkTeamPostRow: View {
   let post: TeamBoardPost
-  let members: [TeamBoardMember]
+  let color: Color
 
   var body: some View {
     if post.system {
@@ -435,7 +450,6 @@ private struct WorkTeamPostRow: View {
         .foregroundStyle(ADEColor.textMuted)
         .frame(maxWidth: .infinity)
     } else {
-      let color = TeamBoardColors.color(for: post.author, members: members)
       HStack(alignment: .top, spacing: 10) {
         RoundedRectangle(cornerRadius: 1.5)
           .fill(color)
@@ -483,6 +497,7 @@ private extension ISO8601DateFormatter {
 
 private struct WorkTeamBoardMembers: View {
   let board: TeamBoardSnapshot
+  let colors: TeamBoardColors
   let onOpen: (TeamBoardMember) -> Void
 
   var body: some View {
@@ -500,7 +515,7 @@ private struct WorkTeamBoardMembers: View {
     if !members.isEmpty {
       Section("\(title) \(members.count)") {
         ForEach(members) { member in
-          let color = TeamBoardColors.color(for: member.name, members: board.members)
+          let color = colors(member.name)
           let latest = board.posts.last { $0.author == member.name && !$0.system }
           // A member with no transcript (the lead, which is this chat) gets no
           // action and no arrow, but keeps its colour: `.disabled` would grey it.
@@ -542,6 +557,8 @@ private struct WorkTeamBoardMembers: View {
 private struct WorkTeamMemberTranscript: View {
   let sessionId: String
   let member: TeamBoardMember
+  /// The member's board colour.
+  let color: Color
   let syncService: SyncService
   @State private var rows: [TeamMemberTranscriptRow]?
   @Environment(\.dismiss) private var dismiss
@@ -559,7 +576,7 @@ private struct WorkTeamMemberTranscript: View {
               VStack(alignment: .leading, spacing: 3) {
                 Text(row.type == "user" ? "Message" : row.type == "assistant" ? member.name : "Note")
                   .font(.caption.weight(.semibold))
-                  .foregroundStyle(row.type == "assistant" ? TeamBoardColors.color(for: member.name, members: [member]) : ADEColor.textMuted)
+                  .foregroundStyle(row.type == "assistant" ? color : ADEColor.textMuted)
                 Text(row.text ?? "").font(.footnote).foregroundStyle(ADEColor.textSecondary).textSelection(.enabled)
               }
               .listRowBackground(Color.clear)
@@ -588,10 +605,13 @@ private struct WorkTeamMemberTranscript: View {
 
 private struct WorkTeamBoardPlan: View {
   let board: TeamBoardSnapshot
+  let colors: TeamBoardColors
 
   /// agy's `[done]` convention (desktop `tasksWithDonePosts`): a task whose
-  /// owner posted `[done]` reads as done; the plan file carries no status.
+  /// owner posted `[done]` reads as done; the plan file carries no status. A
+  /// Claude team's task list carries its own status and is left as it is.
   private var tasks: [TeamBoardTask] {
+    guard board.provider == "antigravity" else { return board.tasks }
     let done = Set(board.posts.filter { !$0.system && $0.text.range(of: "[done]", options: .caseInsensitive) != nil }.map(\.author))
     return board.tasks.map { task in
       guard let owner = task.owner, done.contains(owner), task.status != "completed" else { return task }
@@ -652,7 +672,7 @@ private struct WorkTeamBoardPlan: View {
         .foregroundStyle(task.status == "completed" ? ADEColor.textMuted : ADEColor.textPrimary)
       Spacer(minLength: 4)
       if let owner = task.owner {
-        Text(owner).font(.caption).foregroundStyle(TeamBoardColors.color(for: owner, members: board.members))
+        Text(owner).font(.caption).foregroundStyle(colors(owner))
       }
     }
     .listRowBackground(ADEColor.cardBackground)
@@ -661,20 +681,36 @@ private struct WorkTeamBoardPlan: View {
 
 // MARK: - Team start (transcript)
 
-/// The agent that a tool card's call starts a team for (desktop
-/// `chatTranscriptRows.readTeamStartCall`): agy's `swarm`/`manage_swarm`, Claude's
-/// `TeamCreate`, or a Claude `Agent`/`Task` call that names a `team_name`.
+/// The agent that a tool card's call starts a team for, the same rule as the
+/// desktop's `teamBoardModel.teamStartProvider`: agy's `swarm`/`manage_swarm`
+/// (also `…__manage_swarm`), Claude's `TeamCreate`, or a Claude `Agent`/`Task`
+/// call that names a `team_name`.
 func workTeamStartProvider(_ card: WorkToolCardModel) -> String? {
   let tool = card.toolName.trimmingCharacters(in: .whitespacesAndNewlines)
   if tool == "swarm" || tool == "manage_swarm" || tool.hasSuffix("__manage_swarm") { return "antigravity" }
   if tool == "TeamCreate" { return "claude" }
+  // Parse only a call that can name a team: most Agent calls do not.
   guard tool == "Agent" || tool == "Task",
-        let data = card.argsText?.data(using: .utf8),
+        let argsText = card.argsText, argsText.contains("team_name"),
+        let data = argsText.data(using: .utf8),
         let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
         let team = object["team_name"] as? String,
         !team.trimmingCharacters(in: .whitespaces).isEmpty
   else { return nil }
   return "claude"
+}
+
+/// The chat's machine serves the team board (`chat.getTeamBoard`). A personal
+/// or scout chat, or an older host, does not: the board's ways in stay hidden.
+/// A scout chat's actions go through `bots.call`, which the host advertises
+/// whatever method it carries, and the scout router has no team board.
+@MainActor
+func workTeamBoardServed(sessionId: String) -> Bool {
+  let service = SyncMenuSafePublisher.shared.service
+  guard !service.chatActionName("chat.getTeamBoard", sessionId: sessionId).hasPrefix(botsCallPseudoActionPrefix) else {
+    return false
+  }
+  return service.supportsChatRemoteAction("chat.getTeamBoard", sessionId: sessionId)
 }
 
 /// Opens the chat's team board from the call that started the team.
@@ -733,7 +769,7 @@ enum WorkTeamBoardPreviewData {
 
   private static func member(_ name: String, role: String, model: String, state: String, lead: Bool = false) -> TeamBoardMember {
     TeamBoardMember(
-      name: name, role: role, model: model, state: state, lead: lead, color: nil, waitingSince: nil,
+      name: name, role: role, model: model, state: state, lead: lead, color: nil,
       lastActivityAt: iso(state == "working" ? 1 : 9),
       transcriptId: lead ? nil : "preview-\(name)",
       transcriptUnavailableReason: lead ? "The coordinator is this chat." : nil

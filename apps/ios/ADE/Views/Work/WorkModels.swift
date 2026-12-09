@@ -2254,6 +2254,9 @@ struct WorkChatTimelineSnapshot: Equatable {
   /// Rows belonging to the turn in flight. Empty once every turn has ended.
   var liveTurnEntryIds: Set<String>
   var timeline: [WorkTimelineEntry]
+  /// The tool card of the call that started the chat's team, once per chat
+  /// (desktop's transcript team card): it offers the team board.
+  var firstTeamStartToolCardId: String? = nil
 
   static let empty = WorkChatTimelineSnapshot(
     signature: 0,

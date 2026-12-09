@@ -27,28 +27,31 @@
 import path from "node:path";
 
 import { antigravityCliDir } from "../../../ai/antigravityAuth";
-import type {
-  TeamBoardGroup,
-  TeamBoardMember,
-  TeamBoardMemberState,
-  TeamBoardPost,
-  TeamBoardSnapshot,
-  TeamBoardTask,
+import {
+  isAgentConversationId,
+  type TeamBoardGroup,
+  type TeamBoardMember,
+  type TeamBoardMemberState,
+  type TeamBoardPost,
+  type TeamBoardSnapshot,
+  type TeamBoardTask,
 } from "../../../../../shared/types/teamBoard";
 import {
   encodeTeamBoardCursor,
   readJsonlDelta,
-  readSmallJsonObject,
+  createFileCache,
+  readSmallJsonObjectCached,
+  str,
   textField,
 } from "../../teamBoard/teamBoardTail";
 import {
   antigravityConversationFile,
   antigravityLastStepIndex,
+  antigravityLogSignature,
   readAntigravitySteps,
   type AntigravityStep,
 } from "./antigravitySessionLog";
 
-const CONVERSATION_ID = /^[\w-]+$/;
 const BOARD_FILE = "board.jsonl";
 /** The newest board bytes a first read returns. */
 const BOARD_INITIAL_BYTES = 256 * 1024;
@@ -62,16 +65,12 @@ const MAX_MEMBERS = 200;
 /** The newest steps read to judge whether a member's run stopped. */
 const STATE_STEPS = 6;
 
-export function antigravitySwarmDir(coordinatorId: string, cliDir: string = antigravityCliDir()): string | null {
-  if (!CONVERSATION_ID.test(coordinatorId)) return null;
+function antigravitySwarmDir(coordinatorId: string, cliDir: string): string | null {
+  if (!isAgentConversationId(coordinatorId)) return null;
   return path.join(cliDir, "brain", coordinatorId, ".system_generated", "swarm");
 }
 
 type RawMember = Record<string, unknown>;
-
-function str(value: unknown): string {
-  return typeof value === "string" ? value.trim() : "";
-}
 
 function rosterOf(members: Record<string, unknown> | null): Array<[string, RawMember]> {
   const raw = members?.members;
@@ -91,7 +90,7 @@ function isKilled(member: RawMember): boolean {
 }
 
 /** agy writes local wall-clock times with a space; null when unreadable. */
-export function antigravityBoardTimeIso(time: unknown): string | null {
+function antigravityBoardTimeIso(time: unknown): string | null {
   const text = str(time);
   if (!text) return null;
   const ms = Date.parse(text.replace(" ", "T"));
@@ -123,7 +122,7 @@ function named(lowerText: string, lowerName: string): boolean {
   return copy ? namedToken(lowerText, copy[1]!) : false;
 }
 
-export function antigravityMentionsOf(text: string, names: readonly string[]): { mentions: string[]; all: boolean } {
+function antigravityMentionsOf(text: string, names: readonly string[]): { mentions: string[]; all: boolean } {
   const lower = text.toLowerCase();
   return {
     mentions: names.filter((name) => named(lower, name.toLowerCase())),
@@ -177,10 +176,29 @@ function boardPost(line: string, names: readonly string[]): TeamBoardPost | null
   };
 }
 
-/** Whether a member's run stopped, from the newest steps of its own log; null when the log cannot be read. */
-function runState(conversationId: string, cliDir: string): { state: "working" | "waiting"; atMs: number | null } | null {
+type RunState = { state: "working" | "waiting"; atMs: number | null };
+
+/**
+ * Each member's run state by log and WAL (`antigravityLogSignature`), so a
+ * 2 s poll opens a member's log only after agy wrote to it.
+ */
+const runStateCache = createFileCache<RunState | null>({
+  limit: 256,
+  signature: async (file) => {
+    const signature = antigravityLogSignature(file);
+    // Neither the log nor its WAL is there: no state to read.
+    return signature === "-|-" ? null : signature;
+  },
+});
+
+function runState(conversationId: string, cliDir: string): Promise<RunState | null> {
   const file = antigravityConversationFile(conversationId, cliDir);
-  if (!file) return null;
+  if (!file) return Promise.resolve(null);
+  return runStateCache(file, async () => readRunState(file), null);
+}
+
+/** Whether a member's run stopped, from the newest steps of its own log; null when the log cannot be read. */
+function readRunState(file: string): RunState | null {
   const last = antigravityLastStepIndex(file);
   if (last === undefined || last < 0) return null;
   const steps = readAntigravitySteps(file, last - STATE_STEPS, STATE_STEPS);
@@ -205,7 +223,7 @@ function runState(conversationId: string, cliDir: string): { state: "working" | 
   return { state: "working", atMs };
 }
 
-function memberOf(name: string, raw: RawMember, coordinatorId: string, cliDir: string): TeamBoardMember {
+async function memberOf(name: string, raw: RawMember, coordinatorId: string, cliDir: string): Promise<TeamBoardMember> {
   const role = str(raw.role) || null;
   const conversationId = str(raw.conversation_id);
   const lead = role === "coordinator" || conversationId === coordinatorId;
@@ -214,7 +232,8 @@ function memberOf(name: string, raw: RawMember, coordinatorId: string, cliDir: s
   if (isKilled(raw)) {
     state = "retired";
   } else {
-    const run = conversationId && CONVERSATION_ID.test(conversationId) ? runState(conversationId, cliDir) : null;
+    // `antigravityConversationFile` refuses an id that is not one.
+    const run = conversationId ? await runState(conversationId, cliDir) : null;
     if (run) {
       state = run.state;
       atMs = run.atMs;
@@ -223,7 +242,7 @@ function memberOf(name: string, raw: RawMember, coordinatorId: string, cliDir: s
       state = wake === "mentions" || wake === "anything" ? "waiting" : "working";
     }
   }
-  const readable = Boolean(conversationId) && CONVERSATION_ID.test(conversationId) && !lead;
+  const readable = Boolean(conversationId) && isAgentConversationId(conversationId) && !lead;
   return {
     name,
     role,
@@ -231,7 +250,6 @@ function memberOf(name: string, raw: RawMember, coordinatorId: string, cliDir: s
     state,
     lead,
     color: null,
-    waitingSince: null,
     lastActivityAt: atMs != null ? new Date(atMs).toISOString() : null,
     transcriptId: readable ? conversationId : null,
     transcriptUnavailableReason: readable
@@ -248,8 +266,8 @@ function planOf(plan: Record<string, unknown> | null, members: readonly TeamBoar
   groups: TeamBoardGroup[];
 } {
   const goalRaw = plan?.goal && typeof plan.goal === "object" && !Array.isArray(plan.goal) ? plan.goal as Record<string, unknown> : null;
-  const goalTitle = textField(goalRaw?.title, SHORT_TEXT_LIMIT).trim();
-  const goal = goalTitle ? { title: goalTitle, line: textField(goalRaw?.line, SHORT_TEXT_LIMIT).trim() || null } : null;
+  const goalTitle = textField(goalRaw?.title, SHORT_TEXT_LIMIT);
+  const goal = goalTitle ? { title: goalTitle, line: textField(goalRaw?.line, SHORT_TEXT_LIMIT) || null } : null;
   const byName = new Map(members.map((member) => [member.name, member]));
   const tasksRaw = plan?.tasks && typeof plan.tasks === "object" && !Array.isArray(plan.tasks) ? plan.tasks as Record<string, unknown> : {};
   const tasks: TeamBoardTask[] = Object.entries(tasksRaw)
@@ -259,7 +277,7 @@ function planOf(plan: Record<string, unknown> | null, members: readonly TeamBoar
       const state = byName.get(owner)?.state;
       return {
         id: owner,
-        title: textField(title, SHORT_TEXT_LIMIT).trim(),
+        title: textField(title, SHORT_TEXT_LIMIT),
         // The board, not the plan, carries status: the owner's state stands in.
         status: state === "working" ? "in_progress" : state === "retired" ? "completed" : "other",
         owner,
@@ -270,21 +288,21 @@ function planOf(plan: Record<string, unknown> | null, members: readonly TeamBoar
     .slice(0, 12)
     .map((thread, index) => ({
       id: str(thread.id) || `group-${index}`,
-      title: textField(thread.title, SHORT_TEXT_LIMIT).trim() || "Untitled",
-      goal: textField(thread.goal, SHORT_TEXT_LIMIT).trim() || null,
+      title: textField(thread.title, SHORT_TEXT_LIMIT) || "Untitled",
+      goal: textField(thread.goal, SHORT_TEXT_LIMIT) || null,
       taskIds: Array.isArray(thread.tasks) ? thread.tasks.filter((t): t is string => typeof t === "string").slice(0, MAX_MEMBERS) : [],
     }));
   return { goal, tasks, groups };
 }
 
 /** The conversation ids on this swarm's roster (for transcript reads); empty when there is no swarm. */
-export async function antigravitySwarmMemberIds(coordinatorId: string, cliDir?: string): Promise<Set<string>> {
-  const dir = antigravitySwarmDir(coordinatorId, cliDir);
+export async function antigravitySwarmMemberIds(coordinatorId: string): Promise<Set<string>> {
+  const dir = antigravitySwarmDir(coordinatorId, antigravityCliDir());
   const ids = new Set<string>();
   if (!dir) return ids;
-  for (const [, raw] of rosterOf(await readSmallJsonObject(path.join(dir, "members.json"), MEMBERS_MAX_BYTES))) {
+  for (const [, raw] of rosterOf(await readSmallJsonObjectCached(path.join(dir, "members.json"), MEMBERS_MAX_BYTES))) {
     const id = str(raw.conversation_id);
-    if (id && id !== coordinatorId && CONVERSATION_ID.test(id)) ids.add(id);
+    if (id && id !== coordinatorId && isAgentConversationId(id)) ids.add(id);
   }
   return ids;
 }
@@ -302,8 +320,8 @@ export async function readAntigravitySwarmBoard(args: {
   const dir = antigravitySwarmDir(args.coordinatorId, cliDir);
   if (!dir) return null;
   const [membersFile, planFile, board] = await Promise.all([
-    readSmallJsonObject(path.join(dir, "members.json"), MEMBERS_MAX_BYTES),
-    readSmallJsonObject(path.join(dir, "plan.json"), PLAN_MAX_BYTES),
+    readSmallJsonObjectCached(path.join(dir, "members.json"), MEMBERS_MAX_BYTES),
+    readSmallJsonObjectCached(path.join(dir, "plan.json"), PLAN_MAX_BYTES),
     readJsonlDelta(path.join(dir, BOARD_FILE), args.offsets?.[BOARD_FILE], {
       initialBytes: BOARD_INITIAL_BYTES,
       maxBytes: BOARD_MAX_BYTES,
@@ -311,8 +329,7 @@ export async function readAntigravitySwarmBoard(args: {
   ]);
   const roster = rosterOf(membersFile);
   if (!roster.length && !board) return null;
-  const members = roster
-    .map(([name, raw]) => memberOf(name, raw, args.coordinatorId, cliDir))
+  const members = (await Promise.all(roster.map(([name, raw]) => memberOf(name, raw, args.coordinatorId, cliDir))))
     .sort((a, b) => Number(b.lead) - Number(a.lead));
   const names = members.map((member) => member.name);
   const posts = (board?.lines ?? [])
@@ -322,7 +339,7 @@ export async function readAntigravitySwarmBoard(args: {
   return {
     provider: "antigravity",
     teamId: args.coordinatorId,
-    title: textField(membersFile?.title, SHORT_TEXT_LIMIT).trim() || null,
+    title: textField(membersFile?.title, SHORT_TEXT_LIMIT) || null,
     goal: plan.goal,
     members,
     posts,

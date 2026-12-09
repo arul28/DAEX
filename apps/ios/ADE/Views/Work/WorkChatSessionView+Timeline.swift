@@ -691,7 +691,9 @@ extension WorkChatSessionView {
         Task { await onOpenPr(prNumber) }
       },
       onRunInBackground: onBackgroundCommand,
-      teamBoardSessionId: session.id
+      teamBoardSessionId: toolCard.id == timelineSnapshot.firstTeamStartToolCardId && workTeamBoardServed(sessionId: session.id)
+        ? session.id
+        : nil
     )
     .equatable()
   }

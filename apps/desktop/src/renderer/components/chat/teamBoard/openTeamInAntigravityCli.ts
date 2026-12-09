@@ -2,8 +2,8 @@ import type { AgentChatPermissionMode, OpenProjectBinding, TerminalResumeMetadat
 import { buildTrackedCliResumeLaunchCommand } from "../../../../shared/cliLaunch";
 import { BRAND } from "../../../../shared/brand";
 import { withChatPin } from "../chatMachinePin";
-
-const CONVERSATION_ID = /^[\w-]+$/;
+import { focusWorkSession } from "../../../lib/workSessionRequests";
+import { isAgentConversationId } from "../../../../shared/types/teamBoard";
 
 /**
  * Opens a swarm's coordinator conversation in the Antigravity CLI
@@ -33,7 +33,7 @@ export async function openTeamInAntigravityCli({
   permissionMode: AgentChatPermissionMode | null;
   pin: OpenProjectBinding | null;
 }): Promise<void> {
-  if (!CONVERSATION_ID.test(conversationId)) throw new Error("This swarm's conversation id is not valid.");
+  if (!isAgentConversationId(conversationId)) throw new Error("This swarm's conversation id is not valid.");
   if (!window.ade?.pty?.create) throw new Error(`Terminal sessions are not available in this ${BRAND.NAME} runtime.`);
   const resumeMetadata: TerminalResumeMetadata = {
     provider: "antigravity",
@@ -54,7 +54,5 @@ export async function openTeamInAntigravityCli({
     resumeMetadata,
     ...(launch.env ? { env: launch.env } : {}),
   }, chatPin));
-  window.dispatchEvent(new CustomEvent("ade:work:select-session", {
-    detail: { sessionId: created.sessionId, laneId },
-  }));
+  focusWorkSession(created.sessionId, laneId, pin);
 }

@@ -49,8 +49,8 @@ import { hasTable, openReadOnlyDatabase } from "../../../projects/readOnlySqlite
 import { antigravityCliDir } from "../../../ai/antigravityAuth";
 import { getMachineMainLogger } from "../../../logging/machineLogger";
 import { pathKey } from "../../../shared/pathCompare";
+import { isAgentConversationId } from "../../../../../shared/types/teamBoard";
 
-const CONVERSATION_ID = /^[\w-]+$/;
 /** One step's payload is read up to this many bytes. */
 const MAX_PAYLOAD_BYTES = 256 * 1024;
 /** The longest text read from one field; a longer one is cut here. */
@@ -107,8 +107,22 @@ export function antigravityConversationsDir(cliDir = antigravityCliDir()): strin
 }
 
 export function antigravityConversationFile(conversationId: string, cliDir?: string): string | null {
-  if (!CONVERSATION_ID.test(conversationId)) return null;
+  if (!isAgentConversationId(conversationId)) return null;
   return path.join(antigravityConversationsDir(cliDir), `${conversationId}.db`);
+}
+
+/** Size and mtime of a log and its WAL: a cheap "did agy write to it" key. "" for no file. */
+export function antigravityLogSignature(file: string | null): string {
+  if (!file) return "";
+  const part = (target: string) => {
+    try {
+      const stat = fs.statSync(target);
+      return `${stat.size}:${stat.mtimeMs}`;
+    } catch {
+      return "-";
+    }
+  };
+  return `${part(file)}|${part(`${file}-wal`)}`;
 }
 
 // ── protobuf: length-delimited fields only ──────────────────────────────────

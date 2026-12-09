@@ -32,13 +32,22 @@ import type {
 } from "../../../../shared/types/teamBoard";
 import { compareTextNatural } from "../../../../shared/formatting";
 import { resolveClaudeSdkTranscriptPathAsync } from "../claudeThinkingTranscriptRepair";
-import { encodeTeamBoardCursor, readJsonlDelta, readSmallJsonObject, textField } from "./teamBoardTail";
+import {
+  createFileCache,
+  encodeTeamBoardCursor,
+  readJsonlDelta,
+  readSmallJsonObject,
+  readSmallJsonObjectCached,
+  str,
+  textField,
+} from "./teamBoardTail";
 
 const LEAD_NAME = "team-lead";
 const LEAD_KEY = "lead";
 const META_SUFFIX = ".meta.json";
 const AGENT_FILE = /^agent-([A-Za-z0-9_-]{1,240})\.meta\.json$/;
-const TEAM_NAME = /^[A-Za-z0-9_.-]{1,200}$/;
+/** A team name as a folder name: no separators, and never `.` or `..`. */
+const TEAM_NAME = /^(?!\.{1,2}$)[A-Za-z0-9_.-]{1,200}$/;
 /** The lead's transcript is the whole chat; a first read looks at its newest part only. */
 const LEAD_INITIAL_BYTES = 4 * 1024 * 1024;
 const TEAMMATE_INITIAL_BYTES = 1024 * 1024;
@@ -86,34 +95,17 @@ async function firstLineTimeMs(file: string): Promise<number> {
   }
 }
 
-function str(value: unknown): string {
-  return typeof value === "string" ? value.trim() : "";
-}
-
 type TeammateList = Array<Teammate & { teamName: string }>;
 
 /**
- * The teammates found per `subagents/` folder, by the folder's mtime: a new
- * teammate adds files there, which moves it. A chat polled every 2 s then
- * costs one stat, not a read of every subagent's meta file.
+ * The teammates found per `subagents/` folder, kept until the folder changes:
+ * a new teammate adds files there, which moves it. A chat polled every 2 s
+ * then costs one stat, not a read of every subagent's meta file.
  */
-const teammateCache = new Map<string, { mtimeMs: number; teammates: TeammateList }>();
-const TEAMMATE_CACHE_LIMIT = 32;
+const teammateCache = createFileCache<TeammateList>({ limit: 32 });
 
-async function readTeammates(subagentsDir: string): Promise<TeammateList> {
-  let mtimeMs: number;
-  try {
-    mtimeMs = (await fs.promises.stat(subagentsDir)).mtimeMs;
-  } catch {
-    return [];
-  }
-  const cached = teammateCache.get(subagentsDir);
-  if (cached?.mtimeMs === mtimeMs) return cached.teammates;
-  const teammates = await scanTeammates(subagentsDir);
-  teammateCache.delete(subagentsDir);
-  teammateCache.set(subagentsDir, { mtimeMs, teammates });
-  if (teammateCache.size > TEAMMATE_CACHE_LIMIT) teammateCache.delete(teammateCache.keys().next().value!);
-  return teammates;
+function readTeammates(subagentsDir: string): Promise<TeammateList> {
+  return teammateCache(subagentsDir, () => scanTeammates(subagentsDir), []);
 }
 
 async function scanTeammates(subagentsDir: string): Promise<TeammateList> {
@@ -156,42 +148,37 @@ async function scanTeammates(subagentsDir: string): Promise<TeammateList> {
   return out.sort((a, b) => a.joinedAtMs - b.joinedAtMs || a.name.localeCompare(b.name));
 }
 
-/** The last turn of a teammate's transcript: did its reply end the turn? */
-async function teammateState(transcript: string): Promise<{ state: "working" | "waiting"; atMs: number | null } | null> {
-  let handle: fs.promises.FileHandle;
-  try {
-    handle = await fs.promises.open(transcript, "r");
-  } catch {
-    return null;
-  }
-  try {
-    const { size, mtimeMs } = await handle.stat();
-    const length = Math.min(size, STATE_TAIL_BYTES);
-    const buffer = Buffer.alloc(length);
-    await handle.read(buffer, 0, length, size - length);
-    const lines = buffer.toString("utf8").split("\n");
-    for (let i = lines.length - 1; i >= 0; i--) {
-      const line = lines[i]!;
-      if (!line.includes('"type"')) continue;
-      let record: Record<string, unknown>;
-      try {
-        record = JSON.parse(line) as Record<string, unknown>;
-      } catch {
-        continue;
-      }
-      if (record.type === "user") return { state: "working", atMs: mtimeMs };
-      if (record.type !== "assistant") continue;
-      const message = record.message && typeof record.message === "object" ? record.message as Record<string, unknown> : {};
-      const content = Array.isArray(message.content) ? message.content as Array<Record<string, unknown>> : [];
-      const callsTool = content.some((block) => block?.type === "tool_use") || message.stop_reason === "tool_use";
-      return { state: callsTool ? "working" : "waiting", atMs: mtimeMs };
+type TeammateRun = { state: "working" | "waiting"; atMs: number | null };
+const teammateStateCache = createFileCache<TeammateRun | null>();
+
+/** The last turn of a teammate's transcript (did its reply end the turn?), read again only after it changed. */
+function teammateState(transcript: string): Promise<TeammateRun | null> {
+  return teammateStateCache(transcript, () => readTeammateState(transcript), null);
+}
+
+async function readTeammateState(transcript: string): Promise<TeammateRun | null> {
+  const [tail, atMs] = await Promise.all([
+    readJsonlDelta(transcript, null, { initialBytes: STATE_TAIL_BYTES, maxBytes: STATE_TAIL_BYTES }).catch(() => null),
+    fs.promises.stat(transcript).then((stat) => stat.mtimeMs, () => null),
+  ]);
+  if (!tail) return null;
+  for (let i = tail.lines.length - 1; i >= 0; i--) {
+    const line = tail.lines[i]!;
+    if (!line.includes('"type"')) continue;
+    let record: Record<string, unknown>;
+    try {
+      record = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      continue;
     }
-    return { state: "working", atMs: mtimeMs };
-  } catch {
-    return null;
-  } finally {
-    await handle.close().catch(() => undefined);
+    if (record.type === "user") return { state: "working", atMs };
+    if (record.type !== "assistant") continue;
+    const message = record.message && typeof record.message === "object" ? record.message as Record<string, unknown> : {};
+    const content = Array.isArray(message.content) ? message.content as Array<Record<string, unknown>> : [];
+    const callsTool = content.some((block) => block?.type === "tool_use") || message.stop_reason === "tool_use";
+    return { state: callsTool ? "working" : "waiting", atMs };
   }
+  return { state: "working", atMs };
 }
 
 function messageText(value: unknown): string {
@@ -228,7 +215,7 @@ function sendMessagePosts(lines: readonly string[], author: string): TeamBoardPo
       // A teammate writes to the lead as "main" or "team-lead".
       const to = rawTo === "main" ? LEAD_NAME : rawTo;
       const text = messageText(input.message ?? input.content);
-      const summary = textField(input.summary, SHORT_TEXT_LIMIT).trim() || null;
+      const summary = textField(input.summary, SHORT_TEXT_LIMIT) || null;
       if (!text && !summary) continue;
       const id = str(block.id) || `${author}:${timestamp}:${posts.length}`;
       posts.push({
@@ -262,8 +249,8 @@ async function readTasks(dir: string): Promise<TeamBoardTask[]> {
   }
   const tasks: TeamBoardTask[] = [];
   for (const entry of entries) {
-    const raw = await readSmallJsonObject(path.join(dir, entry), TASK_MAX_BYTES);
-    const title = textField(raw?.subject ?? raw?.title, SHORT_TEXT_LIMIT).trim();
+    const raw = await readSmallJsonObjectCached(path.join(dir, entry), TASK_MAX_BYTES);
+    const title = textField(raw?.subject ?? raw?.title, SHORT_TEXT_LIMIT);
     if (!raw || !title) continue;
     tasks.push({
       id: str(raw.id) || entry.slice(0, -".json".length),
@@ -290,6 +277,43 @@ async function readTeamTasks(home: string, teamName: string, leadSessionId: stri
   return byTeam.length ? byTeam : readTasks(taskListDir(home, leadSessionId));
 }
 
+type Feed = { key: string; file: string; author: string; initialBytes: number };
+
+/**
+ * The posts the feeds gained since `held`. When any feed was rewritten
+ * shorter, every feed is read again from its newest part, because the view
+ * drops all the posts it held on a reset, the other feeds' included.
+ */
+async function readFeeds(feeds: readonly Feed[], held: Record<string, number> | null): Promise<{
+  offsets: Record<string, number>;
+  posts: TeamBoardPost[];
+  truncatedBefore: boolean;
+  reset: boolean;
+}> {
+  const read = async (from: Record<string, number> | null) => {
+    const offsets: Record<string, number> = {};
+    const posts: TeamBoardPost[] = [];
+    let truncatedBefore = false;
+    let reset = false;
+    for (const feed of feeds) {
+      const delta = await readJsonlDelta(feed.file, from?.[feed.key], {
+        initialBytes: feed.initialBytes,
+        maxBytes: DELTA_MAX_BYTES,
+      });
+      offsets[feed.key] = delta?.nextOffset ?? from?.[feed.key] ?? 0;
+      if (!delta) continue;
+      truncatedBefore ||= delta.truncatedBefore;
+      reset ||= delta.reset;
+      posts.push(...sendMessagePosts(delta.lines, feed.author));
+    }
+    posts.sort((a, b) => a.seq - b.seq || a.id.localeCompare(b.id));
+    return { offsets, posts, truncatedBefore, reset };
+  };
+  const result = await read(held);
+  if (!result.reset || !held) return result;
+  return { ...(await read(null)), reset: true };
+}
+
 /**
  * The agent team this Claude chat leads; null when its session never ran one.
  * `configHomes` are tried in order (null = the process default).
@@ -310,14 +334,17 @@ export async function readClaudeTeamBoard(args: {
     const teammates = all.filter((mate) => mate.teamName === teamName).slice(0, MAX_TEAMMATES);
     // <configHome>/projects/<slug>/<id>.jsonl
     const home = path.dirname(path.dirname(path.dirname(leadTranscript)));
-    const config = await readSmallJsonObject(path.join(home, "teams", teamName, "config.json"), CONFIG_MAX_BYTES);
+    const teamConfig = await readSmallJsonObjectCached(path.join(home, "teams", teamName, "config.json"), CONFIG_MAX_BYTES);
+    // Claude Code leaves old team folders behind, and a name can repeat: the
+    // roster is this team's live one only when its lead is this chat's session.
+    const config = str(teamConfig?.leadSessionId) === args.claudeSessionId ? teamConfig : null;
     const liveNames = new Set(
       (Array.isArray(config?.members) ? config.members : [])
         .map((member) => str((member as Record<string, unknown> | null)?.name))
         .filter(Boolean),
     );
 
-    const feeds: Array<{ key: string; file: string; author: string; initialBytes: number }> = [
+    const feeds: Feed[] = [
       { key: LEAD_KEY, file: leadTranscript, author: LEAD_NAME, initialBytes: LEAD_INITIAL_BYTES },
       ...teammates.map((mate) => ({
         key: `agent-${mate.agentId}`,
@@ -326,22 +353,7 @@ export async function readClaudeTeamBoard(args: {
         initialBytes: TEAMMATE_INITIAL_BYTES,
       })),
     ];
-    const offsets: Record<string, number> = {};
-    const posts: TeamBoardPost[] = [];
-    let truncatedBefore = false;
-    let reset = false;
-    for (const feed of feeds) {
-      const delta = await readJsonlDelta(feed.file, args.offsets?.[feed.key], {
-        initialBytes: feed.initialBytes,
-        maxBytes: DELTA_MAX_BYTES,
-      });
-      offsets[feed.key] = delta?.nextOffset ?? args.offsets?.[feed.key] ?? 0;
-      if (!delta) continue;
-      truncatedBefore ||= delta.truncatedBefore;
-      reset ||= delta.reset;
-      posts.push(...sendMessagePosts(delta.lines, feed.author));
-    }
-    posts.sort((a, b) => a.seq - b.seq || a.id.localeCompare(b.id));
+    const { offsets, posts, truncatedBefore, reset } = await readFeeds(feeds, args.offsets);
 
     const members: TeamBoardMember[] = [{
       name: LEAD_NAME,
@@ -350,7 +362,6 @@ export async function readClaudeTeamBoard(args: {
       state: config ? "working" : "retired",
       lead: true,
       color: null,
-      waitingSince: null,
       lastActivityAt: null,
       transcriptId: null,
       transcriptUnavailableReason: "The team lead is this chat.",
@@ -375,7 +386,6 @@ export async function readClaudeTeamBoard(args: {
         state,
         lead: false,
         color: mate.color,
-        waitingSince: null,
         lastActivityAt: atMs != null ? new Date(atMs).toISOString() : null,
         transcriptId: mate.agentId,
         transcriptUnavailableReason: null,

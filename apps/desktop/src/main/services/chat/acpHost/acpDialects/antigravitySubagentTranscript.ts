@@ -172,10 +172,9 @@ export async function readAntigravitySubagentTranscript(
  */
 export async function readAntigravitySwarmMemberTranscript(
   memberId: string,
-  cliDir?: string,
   signal?: AbortSignal,
 ): Promise<AgentChatSubagentTranscriptMessage[]> {
-  const file = antigravityConversationFile(memberId, cliDir);
+  const file = antigravityConversationFile(memberId);
   return file ? readTranscriptFile(file, memberId, signal) : [];
 }
 

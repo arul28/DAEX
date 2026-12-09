@@ -1,9 +1,11 @@
+import { useContext } from "react";
 import { CaretRight, UsersThree } from "@phosphor-icons/react";
 import type { TeamStartRenderEvent } from "../chatTranscriptRows";
 import { useChatRuntimeScope } from "../ChatRuntimeScope";
 import { CHAT_CARD_WIDTH_CLASS } from "../chatCardPrimitives";
 import { cn } from "../../ui/cn";
 import { requestOpenTeamBoard } from "./teamBoardModel";
+import { TeamBoardAvailableContext } from "./teamBoardContext";
 
 /**
  * The transcript's card where the chat starts a team: one click opens the
@@ -11,6 +13,8 @@ import { requestOpenTeamBoard } from "./teamBoardModel";
  */
 export function TeamStartRow({ event }: { event: TeamStartRenderEvent }) {
   const { sessionId } = useChatRuntimeScope();
+  // No board behind this chat (a personal or scout chat, a subagent's view): no card.
+  if (!useContext(TeamBoardAvailableContext)) return null;
   const kind = event.provider === "claude" ? "Agent team" : "Swarm";
   return (
     <div className={cn(CHAT_CARD_WIDTH_CLASS, "min-w-0")} data-team-start={event.provider}>

@@ -131,7 +131,8 @@ func makeWorkChatTimelineSnapshot(
     latestMessageAssistantItemId: latestAssistantTail?.itemId,
     latestTurnEndTurnId: workLatestTurnEndTurnId(in: timeline),
     liveTurnEntryIds: workEntryIdsAfterLatestTurnEnd(in: timeline),
-    timeline: timeline
+    timeline: timeline,
+    firstTeamStartToolCardId: toolCards.first(where: { workTeamStartProvider($0) != nil })?.id
   )
 }
 

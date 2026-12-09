@@ -26,7 +26,6 @@ const member = (patch: Partial<TeamBoardMember> & Pick<TeamBoardMember, "name">)
   state: "working",
   lead: false,
   color: null,
-  waitingSince: null,
   lastActivityAt: new Date(Date.now() - 40_000).toISOString(),
   transcriptId: `mock-${patch.name}`,
   transcriptUnavailableReason: null,
