@@ -541,16 +541,14 @@ struct CloudComputerLiveStatus: Decodable, Equatable {
   struct Cpu: Decodable, Equatable {
     let percent: Double?
     let cores: Int?
-    let at: Double?
     let history: [Sample]
 
-    private enum CodingKeys: String, CodingKey { case percent, cores, at, history }
+    private enum CodingKeys: String, CodingKey { case percent, cores, history }
 
     init(from decoder: Decoder) throws {
       let c = try decoder.container(keyedBy: CodingKeys.self)
       percent = c.lenient(Double.self, forKey: .percent).flatMap { $0.isFinite ? $0 : nil }
       cores = c.lenient(Int.self, forKey: .cores)
-      at = c.lenient(Double.self, forKey: .at)
       history = cloudLiveSamples(c, forKey: .history)
     }
   }
@@ -559,16 +557,14 @@ struct CloudComputerLiveStatus: Decodable, Equatable {
   struct MemoryUsage: Decodable, Equatable {
     let usedBytes: Double?
     let limitBytes: Double?
-    let at: Double?
     let history: [Sample]
 
-    private enum CodingKeys: String, CodingKey { case usedBytes, limitBytes, at, history }
+    private enum CodingKeys: String, CodingKey { case usedBytes, limitBytes, history }
 
     init(from decoder: Decoder) throws {
       let c = try decoder.container(keyedBy: CodingKeys.self)
       usedBytes = c.lenient(Double.self, forKey: .usedBytes)
       limitBytes = c.lenient(Double.self, forKey: .limitBytes)
-      at = c.lenient(Double.self, forKey: .at)
       history = cloudLiveSamples(c, forKey: .history)
     }
   }
@@ -577,17 +573,15 @@ struct CloudComputerLiveStatus: Decodable, Equatable {
   struct RunCost: Decodable, Equatable {
     let accruedMilli: Double?
     let rateMilliPerHour: Double?
-    let computedAt: Double?
     /// The server estimated it (the meter has not settled yet).
     let estimated: Bool
 
-    private enum CodingKeys: String, CodingKey { case accruedMilli, rateMilliPerHour, computedAt, estimated }
+    private enum CodingKeys: String, CodingKey { case accruedMilli, rateMilliPerHour, estimated }
 
     init(from decoder: Decoder) throws {
       let c = try decoder.container(keyedBy: CodingKeys.self)
       accruedMilli = c.lenient(Double.self, forKey: .accruedMilli).flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
       rateMilliPerHour = c.lenient(Double.self, forKey: .rateMilliPerHour).flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
-      computedAt = c.lenient(Double.self, forKey: .computedAt)
       estimated = c.lenient(Bool.self, forKey: .estimated) ?? false
     }
   }
@@ -1425,6 +1419,14 @@ func cloudPushWorkCommand(check: Bool) -> String {
 /// Stops running turns and agent CLIs and writes the saved chat copy, before a restart (`prepareStopCommand`).
 let cloudPrepareStopCommand = #"export PATH="$ADE_HOME/bin:$PATH""# + "\nade cloud prepare-stop --timeout 40"
 
+/// A disk grow's save (the server's `prepareStopCommand` with `diskGrow`): it
+/// keeps running turns, so they continue after the restart; a DAEX there
+/// older than `--disk-grow` stops them, as before. The id is reduced to a shell word.
+func cloudDiskGrowPrepareCommand(gb: Int, growId: String) -> String {
+  let id = String(growId.filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }.prefix(80))
+  return #"export PATH="$ADE_HOME/bin:$PATH""# + "\nade cloud prepare-stop --timeout 40 --disk-grow \(gb) --grow-id \(id.isEmpty ? "job" : id) || ade cloud prepare-stop --timeout 40"
+}
+
 /// What keeps the computer awake, as its brain wrote it (`KEEP_AWAKE_STATE_COMMAND`).
 let cloudKeepAwakeStateCommand = #"cat "$ADE_HOME/cloud/keep-awake.json" 2>/dev/null"#
 
@@ -1709,13 +1711,27 @@ extension CloudServerClient {
     if let disk = box.resources?.disk, Double(toGb) <= disk { return fail("Its disk is already \(cloudGbText(disk)) GB.") }
     let wasAwake = box.status == "running"
     if wasAwake {
-      // Saves the chats and stops what runs, so they read the same through the restart.
-      _ = try? await exec(instanceId: instanceId, command: cloudPrepareStopCommand, timeoutMs: 90_000)
+      // Saves the chats and notes the restart as a disk grow, so running turns
+      // continue after it (an older DAEX there stops them, as before).
+      do {
+        let ran = try await exec(instanceId: instanceId, command: cloudDiskGrowPrepareCommand(gb: toGb, growId: UUID().uuidString), timeoutMs: 90_000)
+        if ran.exitCode != 0 {
+          CrashReporting.breadcrumb("cloud.disk_grow", message: "prepare_failed", data: ["exitCode": "\(ran.exitCode)"])
+        }
+      } catch {
+        CrashReporting.breadcrumb("cloud.disk_grow", message: "prepare_failed", data: ["error": CrashReporting.redactedErrorDescription(error)])
+      }
     }
     do {
       var status = try await resize(instanceId: instanceId, cpu: nil, memoryGb: nil, diskGb: toGb, computerIdle: true)
       if status == "sleeping" || status == "stopped" || status == "asleep" {
-        status = (try? await start(instanceId: instanceId)) ?? status
+        do {
+          status = try await start(instanceId: instanceId)
+        } catch {
+          // The disk grew; only the start after it failed.
+          CrashReporting.breadcrumb("cloud.disk_grow", message: "start_failed", data: ["error": CrashReporting.redactedErrorDescription(error)])
+          return CloudComputerOutcome(ok: true, message: "Its disk is \(toGb) GB now. It didn't start again: wake it to use it.")
+        }
       }
       return CloudComputerOutcome(ok: true, message: status == "running"
         ? "Its disk is \(toGb) GB now."

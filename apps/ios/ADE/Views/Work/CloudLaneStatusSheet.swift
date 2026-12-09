@@ -118,202 +118,6 @@ final class CloudLaneSleepRequests: ObservableObject {
   }
 }
 
-/// A cloud lane's computer in a chat's or terminal's header, as the desktop
-/// header's cloud button shows it: its mark says awake, asleep, waking, going
-/// to sleep or needs a look, with a warning dot while the idle cleanup plans
-/// to delete it. A tap opens `CloudLaneStatusSheet`. Reading it never wakes
-/// anything; a failed wake, a refusal or a deleted computer stay lines at the
-/// top (`CloudLaneStateLines`), so this shows nothing for those, except in a
-/// terminal, where no such lines show.
-struct CloudLaneHeaderStateButton: View {
-  let fleetKey: String?
-  /// On the side rail's toolbar (a labelled item), not the glass header.
-  var inToolbar = false
-  /// In a terminal's top bar: a message there doesn't wake the computer, and
-  /// no state lines show a failed wake or a refusal, so the button does.
-  var inTerminal = false
-  /// This chat's turn runs now, so Sleep asks first. Nil: the caller can't
-  /// tell; the computer's status read decides, and with no answer it asks.
-  var turnRunning: Bool? = nil
-  @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
-  @ObservedObject private var store = AccountCloudStore.shared
-  @ObservedObject private var sleeps = CloudLaneSleepRequests.shared
-  @State private var open = false
-  @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-  private var syncService: SyncService { syncPublishes.service }
-
-  /// A wide header has room for the words ("Linux · Awake"); a narrow one,
-  /// or the largest text sizes, keep the round mark with its dot.
-  private var showsPill: Bool {
-    horizontalSizeClass == .regular && !dynamicTypeSize.isAccessibilitySize
-  }
-
-  private struct Shown {
-    let word: String
-    let symbol: String
-    let dim: Bool
-    let mac: Bool
-    /// Status dot color on the header cloud badge; nil hides the dot.
-    var dotColor: Color? = nil
-    /// Active wake/start in progress: shows a subtle spinner badge.
-    var waking = false
-    /// Trouble state (failed wake, refusal, unavailable, drive lost).
-    var trouble = false
-    /// The server's sentence for a failed wake or a refusal (terminal only).
-    var problem: String? = nil
-    var retry = false
-  }
-
-  private var shown: Shown? {
-    let state = cloudLaneState(fleetKey: fleetKey, sync: syncService, store: store)
-    let instance = syncService.cloudServerInstance(fleetKey: fleetKey)
-    let computer = CloudLaneComputerWords(instance)
-    let mac = computer.macPhase != nil
-    if inTerminal {
-      switch state {
-      case .wakeFailed(let message)?:
-        return Shown(word: "Couldn't wake", symbol: "exclamationmark.icloud", dim: false, mac: mac, dotColor: ADEColor.warning, trouble: true, problem: message, retry: true)
-      case .refused(let message)?:
-        return Shown(word: "Refused", symbol: "exclamationmark.icloud", dim: false, mac: mac, dotColor: ADEColor.warning, trouble: true, problem: message)
-      default: break
-      }
-    }
-    guard let power = cloudLanePower(state: state, computer: computer, stopAsked: sleeps.isAsked(instance?.id)) else { return nil }
-    // Keep recognizable cloud / Mac symbols in the toolbar & header (never a
-    // bare Snooze moon that hides what the button controls).
-    let symbol = power == .trouble ? "exclamationmark.icloud" : (mac ? "apple.logo" : "icloud")
-    let dotColor: Color?
-    switch power {
-    case .awake: dotColor = ADEColor.success
-    case .asleep, .stopping: dotColor = ADEColor.textMuted
-    case .waking, .trouble: dotColor = ADEColor.warning
-    }
-    let word = computer.unavailable != nil && power == .trouble ? CloudMacWords.unavailableLabel : power.text(macPhase: computer.macPhase, updating: computer.updating)
-    return Shown(
-      word: word,
-      symbol: symbol,
-      dim: power == .asleep || power == .stopping,
-      mac: mac,
-      dotColor: dotColor,
-      waking: power == .waking,
-      trouble: power == .trouble
-    )
-  }
-
-  var body: some View {
-    if let shown, let fleetKey {
-      let instance = syncService.cloudServerInstance(fleetKey: fleetKey)
-      let due = store.deletingSoon(instanceId: instance?.id) != nil
-      let noun = shown.mac ? CloudMacWords.name : "\(Brand.cloudName) computer"
-      let accessibilityStateLabel = "\(noun), \(shown.word.lowercased())\(due ? ". Deleted soon because it isn't used" : "")"
-      Group {
-        if inToolbar {
-          // The side rail's toolbar draws its own item.
-          Button { ADEHaptics.light(); open = true } label: {
-            Label("\(Brand.cloudName): \(shown.word)", systemImage: shown.symbol)
-              .foregroundStyle(shown.trouble || due ? ADEColor.warning : (shown.dim ? ADEColor.textSecondary : ADEColor.textPrimary))
-          }
-          .accessibilityLabel(accessibilityStateLabel)
-          .accessibilityHint("Shows this computer's state and actions.")
-          .accessibilityIdentifier("Work.Chat.Header.CloudState")
-        } else {
-          Button { ADEHaptics.light(); open = true } label: {
-            if showsPill {
-              statePill(shown, due: due)
-            } else {
-              circle(shown, due: due)
-            }
-          }
-          .buttonStyle(.plain)
-          .accessibilityLabel(accessibilityStateLabel)
-          .accessibilityHint("Shows this computer's state and actions.")
-          .accessibilityIdentifier("Work.Chat.Header.CloudState")
-        }
-      }
-      .sheet(isPresented: $open) {
-        CloudLaneStatusSheet(
-          fleetKey: fleetKey,
-          inTerminal: inTerminal,
-          turnRunning: turnRunning,
-          problem: shown.problem,
-          problemRetry: shown.retry
-        )
-      }
-    }
-  }
-
-  /// The glass pill: the kind's mark, "Linux · Awake", the state dot.
-  private func statePill(_ shown: Shown, due: Bool) -> some View {
-    HStack(spacing: 7) {
-      Group {
-        if shown.trouble {
-          Image(systemName: shown.symbol).font(.system(size: 14, weight: .semibold)).foregroundStyle(ADEColor.warning)
-        } else if shown.mac {
-          Image(systemName: "apple.logo").font(.system(size: 14, weight: .semibold)).foregroundStyle(ADEColor.textPrimary)
-        } else {
-          CloudLogo(size: 12)
-        }
-      }
-      .opacity(shown.dim ? 0.6 : 1)
-      Text("\(shown.mac ? "Mac" : "Linux") · \(shown.word)")
-        .font(.subheadline.weight(.semibold))
-        .foregroundStyle(shown.dim ? ADEColor.textSecondary : ADEColor.textPrimary)
-        .lineLimit(1)
-      if shown.waking {
-        Image(systemName: "ellipsis").font(.caption.weight(.bold)).foregroundStyle(ADEColor.warning)
-      } else if let dotColor = shown.dotColor, !shown.trouble {
-        Circle().fill(dotColor).frame(width: 7, height: 7)
-      }
-      if due {
-        Image(systemName: "exclamationmark.circle.fill").font(.caption).foregroundStyle(ADEColor.warning)
-      }
-    }
-    .padding(.horizontal, 14)
-    .frame(height: 44)
-    .fixedSize()
-    .contentShape(Capsule())
-    .workChatGlass(in: Capsule(style: .continuous), interactive: true)
-  }
-
-  /// The round mark with its state dot, for a narrow header.
-  private func circle(_ shown: Shown, due: Bool) -> some View {
-    Group {
-      if shown.trouble {
-        WorkChatGlassCircleLabel(systemName: shown.symbol, glyphSize: 16, tint: ADEColor.warning)
-      } else if shown.mac {
-        WorkChatGlassCircleLabel(systemName: "apple.logo", glyphSize: 16, tint: shown.dim ? ADEColor.textSecondary : ADEColor.textPrimary)
-      } else {
-        CloudLogo(size: 16)
-          .opacity(shown.dim ? 0.55 : 1)
-          .frame(width: 44, height: 44)
-          .contentShape(Circle())
-          .workChatGlass(in: Circle(), interactive: true)
-      }
-    }
-    .overlay(alignment: .bottomTrailing) {
-      if shown.waking {
-        ProgressView()
-          .controlSize(.mini)
-          .scaleEffect(0.7)
-          .offset(x: -5, y: -5)
-          .accessibilityHidden(true)
-      } else if let dotColor = shown.dotColor, !shown.trouble {
-        Circle()
-          .fill(dotColor)
-          .frame(width: 7, height: 7)
-          .offset(x: -7, y: -7)
-          .accessibilityHidden(true)
-      }
-    }
-    .overlay(alignment: .topTrailing) {
-      if due {
-        Circle().fill(ADEColor.warning).frame(width: 8, height: 8).offset(x: -6, y: 6).accessibilityHidden(true)
-      }
-    }
-  }
-}
-
 /// The cloud button's sheet: desktop's cloud lane menu on the phone. On top,
 /// what the computer is and its state; while on, the price now and why, this
 /// run, credits left and what happens when work stops; asleep or stopped, a
@@ -337,11 +141,10 @@ struct CloudLaneStatusSheet: View {
   @ObservedObject private var store = AccountCloudStore.shared
   @ObservedObject private var sleeps = CloudLaneSleepRequests.shared
   @ObservedObject private var launches = AccountCloudLaunchStore.shared
+  @ObservedObject private var computerActions = CloudComputerActions.shared
   @Environment(\.dismiss) private var dismiss
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  private var syncService: SyncService { syncPublishes.service }
-
   @Environment(\.scenePhase) private var scenePhase
+  private var syncService: SyncService { syncPublishes.service }
 
   private enum LiveRead: Equatable { case reading, read, failed, unsupported }
   @State private var live: CloudComputerLiveStatus?
@@ -355,16 +158,13 @@ struct CloudLaneStatusSheet: View {
   @State private var heldDeleteAsk: (instanceId: String, words: CloudIdleHeldWords)?
   @State private var deletingHeld = false
   @State private var cloudPageOpen = false
-  /// A Cloud Mac's screen, over the sheet.
-  @State private var macScreenOpen = false
+  /// A Cloud Mac's screen, over the sheet: the computer it was opened for, so
+  /// it stays (and closes) even if the computer leaves the account's list.
+  @State private var macScreen: CloudMacScreenTarget?
   @State private var confirmClear = false
-  @State private var clearing = false
   @State private var confirmFree = false
-  @State private var freeing = false
-
-  /// While open, the app in front and the computer awake or starting, the
-  /// status is read again this often. Nothing reads while it rests.
-  static let liveRefreshSeconds: Double = 12
+  /// A Clear caches this sheet started runs now (its link reads "Clearing…").
+  @State private var clearing = false
 
   /// A Sleep waiting on its question, with the computer it was asked for.
   private struct PendingSleep: Identifiable {
@@ -419,41 +219,34 @@ struct CloudLaneStatusSheet: View {
     }
     .presentationDetents([.medium, .large])
     .presentationDragIndicator(.visible)
-    // One read when it opens (and per Refresh), then the status again every
-    // 12 s while it shows, the app is in front and the computer is on or
-    // starting. Closing the sheet, leaving the app or a rest stops it.
-    .task(id: liveReadKey) {
+    // One read when it opens, per Refresh and when it wakes or rests; then the
+    // status every 12 s while it shows, the app is in front and the computer
+    // is on or starting. Closing the sheet, leaving the app or a rest stops it.
+    .task(id: "\(instance?.id ?? "")#\(liveAttempt)#\(instance?.isResting == true)#\(scenePhase == .active)") {
       guard scenePhase == .active else { return }
       await read()
-      guard instance?.isResting == false else { return }
-      while !Task.isCancelled {
-        do { try await Task.sleep(for: .seconds(Self.liveRefreshSeconds)) } catch { return }
-        guard !Task.isCancelled, scenePhase == .active, instance?.isResting == false else { return }
-        await readStatus()
-      }
     }
-    .fullScreenCover(isPresented: $macScreenOpen) {
-      if let instance {
-        CloudMacScreenSheet(instanceId: instance.id, name: laneName)
-      }
+    .cloudLiveStatusPoll(id: instance?.id ?? "", active: instance?.isResting == false && liveRead != .unsupported && problem == nil, immediate: false) {
+      await readStatus()
     }
-    .confirmationDialog("Clear caches on \(laneName)?", isPresented: $confirmClear, titleVisibility: .visible) {
+    .fullScreenCover(item: $macScreen) { target in
+      CloudMacScreenSheet(instanceId: target.id)
+    }
+    .confirmationDialog(CloudComputerActionWords.clearTitle(laneName), isPresented: $confirmClear, titleVisibility: .visible) {
       Button("Clear caches") { clearCaches() }
       Button("Cancel", role: .cancel) {}
     } message: {
-      Text("\(Brand.name) deletes package and build caches. Repositories, dependencies, images and emulators stay. It measures its disk again when it's next idle.")
+      Text(CloudComputerActionWords.clearBody(awake: true))
     }
     .confirmationDialog(
-      instance?.isMac == true ? "Delete the Mac of \(laneName) and its drive?" : "Free the computer of \(laneName)?",
+      CloudComputerActionWords.freeTitle(laneName, mac: instance?.isMac == true),
       isPresented: $confirmFree,
       titleVisibility: .visible
     ) {
-      Button(instance?.isMac == true ? "Delete the Mac" : "Free the computer") { freeComputer() }
+      Button(CloudComputerActionWords.freeButton(mac: instance?.isMac == true)) { freeComputer() }
       Button("Cancel", role: .cancel) {}
     } message: {
-      Text(instance?.isMac == true
-        ? "\(Brand.name) pushes the lane's work to its branch on GitHub, then deletes the Mac and its drive. The lane, its chats and the work it pushed stay. Your next message starts a new Mac."
-        : "\(Brand.name) pushes its work to GitHub, then removes the computer. The lane and its chats stay. Your next message makes a new computer.")
+      Text(CloudComputerActionWords.freeBody(mac: instance?.isMac == true, awake: instance?.isAwake == true))
     }
     .alert(
       sleepAsk?.question.title ?? "",
@@ -487,28 +280,35 @@ struct CloudLaneStatusSheet: View {
 
   // MARK: Reads
 
+  /// The status alone, for the 12 s refresh: a failure keeps the last answer
+  /// on screen. A status that says it rests reads the account's list again,
+  /// so the card (and what its buttons do) follows. A server with no status
+  /// route ends the refresh.
+  private func readStatus() async -> CloudLivePollNext {
+    guard let current = instance, !current.isResting, let calls = await statusReader.calls(syncService) else { return .again }
+    do {
+      let next = try await calls.status(current.id)
+      guard !Task.isCancelled else { return .again }
+      if next != live { live = next }
+      liveRead = .read
+      // Only a status that says it rests: a waking computer reads it on its own.
+      if let status = next.status, ["sleeping", "asleep", "stopped", "stopping", "deleted"].contains(status) {
+        syncService.refreshCloudServerIfStale(force: true)
+      }
+    } catch CloudServerClient.Failure.noAccess {
+      liveRead = .unsupported
+      return .stop
+    } catch {
+      if !Task.isCancelled {
+        CrashReporting.breadcrumb("cloud.lane_status", message: "status_refresh_failed", data: ["error": CrashReporting.redactedErrorDescription(error)])
+      }
+    }
+    return .again
+  }
+
   /// Once per open (and per Try again): the account's list if stale, the
   /// status read (for awake/waking computers only) and the account's moves.
   /// None of them wakes the computer.
-  /// The poll's key: a new computer, a Refresh, the app in front or not, a rest.
-  private var liveReadKey: String {
-    "\(instance?.id ?? "")#\(liveAttempt)#\(scenePhase == .active)#\(instance?.isResting == true)"
-  }
-
-  /// The status alone, for the 12 s refresh: a failure keeps the last answer on screen.
-  private func readStatus() async {
-    guard let current = instance, !current.isResting, let calls = await statusReader.calls(syncService) else { return }
-    do {
-      let next = try await calls.status(current.id)
-      guard !Task.isCancelled else { return }
-      if next != live { live = next }
-      liveRead = .read
-    } catch {
-      if Task.isCancelled { return }
-      CrashReporting.breadcrumb("cloud.lane_status", message: "status_refresh_failed", data: ["error": CrashReporting.redactedErrorDescription(error)])
-    }
-  }
-
   private func read() async {
     guard let current = instance else { return }
     let instanceId = current.id
@@ -628,24 +428,36 @@ struct CloudLaneStatusSheet: View {
   }
 
   /// The machine card, top to bottom. At the half-height sheet: the hero,
-  /// the two thumb buttons, the meters and the run's summary. Dragged up:
-  /// the alerts, the disk, the inspector and the rest.
+  /// the dock, the meters and the cost tiles. Dragged up: when work stops,
+  /// the alerts, what uses the disk, the files git ignores and the inspector.
   @ViewBuilder
   private func machineCard(_ model: CloudLaneStatusModel, power: CloudLanePower, instance: CloudServerInstance, macPhase: CloudMacPhase?) -> some View {
     let meters = power == .awake ? cloudTelemetryMeters(live: live, instance: instance, isMac: model.isMac) : []
     CloudMachineHeroCard(
-      hero: hero(model, power: power),
+      hero: CloudMachineHero(
+        kind: model.isMac ? .mac : .linux,
+        tierId: model.tierId,
+        title: model.identity,
+        subtitle: laneName,
+        stateText: model.stateText,
+        stateTone: model.setup != nil ? .warn : power.tone,
+        run: model.run,
+        agentsLit: model.agentsLit,
+        // Awake, the price is the Rate now tile; otherwise (a Mac starting or
+        // stopping) the hero says what it costs now, then when on.
+        note: power == .awake ? model.price?.why : model.price.map { [$0.text, $0.why].compactMap { $0 }.joined(separator: " ") }
+      ),
       // Beside a price only: ads change what it costs while it is on.
       manageAds: model.price != nil && CloudAdPriceWords(store.account) != nil ? { cloudPageOpen = true } : nil
     )
     .adeInspectable("CloudLane.Status")
-    thumbRow(model, power: power, instance: instance, macPhase: macPhase)
+    dock(model, power: power, instance: instance, macPhase: macPhase)
     if model.resting, !model.restingLines.isEmpty {
       restingLinesView(model.restingLines, drive: model.isMac ? vaultedDriveLine(instance) : nil)
         .adeKitCard()
     }
-    if model.isMac, power == .waking || power == .stopping, let step = cloudMacLifecycleStep(power == .stopping ? .stopping : macPhase) {
-      CloudMacLifecycleRail(current: step)
+    if model.isMac, power == .waking || power == .stopping, let step = CloudMacLifecycleStep(moving: power == .stopping ? .stopping : macPhase) {
+      CloudMacLifecycleRail(step: step)
         .padding(.vertical, 2)
         .adeKitCard()
     }
@@ -657,7 +469,23 @@ struct CloudLaneStatusSheet: View {
       .adeKitCard()
     }
     if !meters.isEmpty { CloudTelemetryStrip(meters: meters) }
-    summaryCard(model)
+    if !model.costTiles.isEmpty { CloudTelemetryStrip(meters: model.costTiles) }
+    if !model.facts.isEmpty || model.workLine != nil {
+      VStack(alignment: .leading, spacing: 10) {
+        ForEach(model.facts) { fact in
+          VStack(alignment: .leading, spacing: 1) {
+            Text(fact.label).font(.caption).foregroundStyle(ADEColor.textMuted)
+            Text(fact.text)
+              .font(.subheadline)
+              .foregroundStyle(toneColor(fact.tone) ?? ADEColor.textPrimary)
+              .fixedSize(horizontal: false, vertical: true)
+          }
+          .accessibilityElement(children: .combine)
+        }
+        if let work = model.workLine { lineView(work) }
+      }
+      .adeKitCard()
+    }
     if !model.resting, !model.restingLines.isEmpty {
       restingLinesView(model.restingLines, drive: nil).adeKitCard()
     }
@@ -679,26 +507,8 @@ struct CloudLaneStatusSheet: View {
       .adeKitCard()
     }
     if !model.isMac { diskCard(instance, power: power) }
-    ignoredFilesCard(instance)
-    inspector(model, power: power, instance: instance, macPhase: macPhase)
-  }
-
-  /// The hero's words from the model: what it is, its state, the run, the price.
-  private func hero(_ model: CloudLaneStatusModel, power: CloudLanePower) -> CloudMachineHero {
-    CloudMachineHero(
-      kind: model.isMac ? .mac : .linux,
-      tierId: model.tierId,
-      title: model.identity,
-      subtitle: laneName,
-      stateText: model.stateText,
-      stateTone: model.setup != nil ? .warn : power.tone,
-      run: model.run,
-      agentsLit: model.agentsLit,
-      rate: model.price?.text,
-      rateOther: model.price?.other,
-      rateReduced: model.price?.reduced == true,
-      rateWhy: model.price?.why
-    )
+    CloudIgnoredFilesCard(ignored: instance.ignoredFiles)
+    inspector(model, instance: instance, macPhase: macPhase, meters: meters)
   }
 
   /// A stopped Mac's drive: "Drive vaulted · 7.5 of 20 GB saved".
@@ -708,135 +518,78 @@ struct CloudLaneStatusSheet: View {
     return CloudLaneStatusLine(key: "vaulted", text: "Drive vaulted · \(used)\(cloudGbText(drive.sizeGb)) GB saved")
   }
 
-  /// Two big buttons under the hero. Linux: Sleep or Wake, and Resize. A Mac:
-  /// View screen, and Stop or Start.
+  /// The dock under the hero, in equal widths (desktop's). Linux: Resize, Grow
+  /// disk, then Sleep or Wake. A Mac: View screen, then Stop or Start.
   @ViewBuilder
-  private func thumbRow(_ model: CloudLaneStatusModel, power: CloudLanePower, instance: CloudServerInstance, macPhase: CloudMacPhase?) -> some View {
-    let power = powerAction(model, power: power, instance: instance, macPhase: macPhase)
+  private func dock(_ model: CloudLaneStatusModel, power: CloudLanePower, instance: CloudServerInstance, macPhase: CloudMacPhase?) -> some View {
+    let powerButton = powerAction(model, power: power, instance: instance, macPhase: macPhase)
     let resize = !instance.isMac && instance.allows("resize") && !model.changing
-    let screen = instance.isMac && power != nil && self.isAwake(instance)
-    if power != nil || resize || screen {
-      let layout = dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 10))
+    let grow = !instance.isMac && instance.allows("disk_grow") && !model.changing && canGrowDisk(instance)
+    let screen = instance.isMac && power == .awake
+    let count = [resize, grow, screen, powerButton != nil].filter { $0 }.count
+    let compact = count > 2
+    if count > 0 {
+      let layout = dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: compact ? 8 : 10))
       layout {
         if screen {
           CloudThumbButton(title: "View screen", symbol: "display", prominent: true) {
             ADEHaptics.light()
-            macScreenOpen = true
+            macScreen = CloudMacScreenTarget(id: instance.id)
           }
         }
-        if let power {
-          CloudThumbButton(title: power.title, symbol: power.symbol, busy: power.busy, action: power.run)
-        }
         if resize {
-          CloudThumbButton(title: "Resize", symbol: "arrow.up.left.and.arrow.down.right") {
+          CloudThumbButton(title: "Resize", symbol: "arrow.up.left.and.arrow.down.right", compact: compact) {
             ADEHaptics.light()
             CloudLaneActions.shared.manageComputer(instanceId: instance.id)
           }
           .accessibilityHint("Opens this computer's page with its sizes.")
         }
-      }
-    }
-  }
-
-  private func isAwake(_ instance: CloudServerInstance) -> Bool {
-    !instance.isResting && !instance.isStopping
-  }
-
-  /// The run in a few labelled lines: its cost, how long the credits last,
-  /// the credits left, when it stops, its work on GitHub.
-  @ViewBuilder
-  private func summaryCard(_ model: CloudLaneStatusModel) -> some View {
-    let work = (model.details + model.alerts).first { $0.key == "work" && $0.tone == .ok }
-    if !model.facts.isEmpty || work != nil {
-      VStack(alignment: .leading, spacing: 10) {
-        ForEach(model.facts) { fact in
-          ViewThatFits(in: .horizontal) {
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
-              Text(fact.label).font(.footnote).foregroundStyle(ADEColor.textMuted).fixedSize()
-              Spacer(minLength: 8)
-              factValue(fact).multilineTextAlignment(.trailing)
-            }
-            VStack(alignment: .leading, spacing: 1) {
-              Text(fact.label).font(.caption).foregroundStyle(ADEColor.textMuted)
-              factValue(fact)
-            }
+        if grow {
+          CloudThumbButton(title: "Grow disk", symbol: "externaldrive.badge.plus", compact: compact) {
+            ADEHaptics.light()
+            CloudLaneActions.shared.manageComputer(instanceId: instance.id)
           }
-          .accessibilityElement(children: .combine)
+          .accessibilityHint("Opens this computer's page, where its disk grows.")
         }
-        if let work { lineView(work) }
+        if let powerButton {
+          CloudThumbButton(title: powerButton.title, symbol: powerButton.symbol, busy: powerButton.busy, compact: compact, action: powerButton.run)
+        }
       }
-      .adeKitCard()
     }
   }
 
-  private func factValue(_ fact: CloudLaneStatusFact) -> some View {
-    Text(fact.text)
-      .font(.subheadline.weight(fact.key == "cost" ? .semibold : .regular))
-      .monospacedDigit()
-      .foregroundStyle(toneColor(fact.tone) ?? (fact.key == "cost" ? CloudBrandColor.lampText : ADEColor.textPrimary))
-      .fixedSize(horizontal: false, vertical: true)
+  /// A bigger disk exists for its size: the page offers Grow disk only then.
+  private func canGrowDisk(_ instance: CloudServerInstance) -> Bool {
+    guard let resources = instance.resources,
+          let tier = cloudPhoneTier(type: instance.type, cpu: resources.cpu, memoryGb: resources.memory, in: cloudPhoneTiers(store.account?.catalog)),
+          let maxGb = tier.diskMaxGb else { return false }
+    let step = store.account?.catalog?.diskStepGb ?? CloudMachineCardLimits.defaultDiskStepGb
+    return !cloudDiskGrowSizes(currentGb: resources.disk, maxGb: maxGb, stepGb: step).isEmpty
   }
 
-  /// What uses the disk, as the computer last measured it: one bar in parts,
-  /// each part's size, and Clear caches while it is awake (it never wakes it).
+  /// What uses the disk, as the computer last measured it: one bar in parts
+  /// and an even legend, with Clear on the caches while the computer is on
+  /// (it never wakes one).
   @ViewBuilder
   private func diskCard(_ instance: CloudServerInstance, power: CloudLanePower) -> some View {
     if let usage = instance.diskUsage, !usage.items.isEmpty {
-      let limit = instance.resources?.disk ?? usage.totalGb
-      let parts = usage.items.sorted { $0.gb > $1.gb }
-      let clearable = usage.items.filter { $0.clearable == true }.reduce(0) { $0 + $1.gb }
+      let parts = cloudDiskLegend(usage, limitGb: instance.resources?.disk ?? usage.totalGb)
+      // On by the account's list and, when read, by the computer's own status.
+      let on = power == .awake && (live?.status.map { $0 == "running" } ?? true)
+      let canClear = on && usage.items.contains { $0.clearable == true }
       VStack(alignment: .leading, spacing: 10) {
         HStack(alignment: .firstTextBaseline) {
-          Text("Disk breakdown").font(.subheadline.weight(.semibold)).foregroundStyle(ADEColor.textPrimary)
+          Text("What uses the disk").font(.subheadline.weight(.semibold)).foregroundStyle(ADEColor.textPrimary)
           Spacer(minLength: 8)
           Text("Measured \(cloudAgo(usage.measuredAt, now: Date()))")
             .font(.caption)
             .foregroundStyle(ADEColor.textMuted)
         }
-        CloudSegmentBar(segments: cloudDiskShares(usage, limitGb: limit), height: 8)
-        VStack(alignment: .leading, spacing: 6) {
-          ForEach(Array(parts.prefix(6).enumerated()), id: \.offset) { _, part in
-            HStack(spacing: 8) {
-              Text(part.label).font(.footnote).foregroundStyle(ADEColor.textPrimary).lineLimit(1)
-              if part.clearable == true { ADEKitTag(text: "Safe to clear", tone: .ok) }
-              Spacer(minLength: 6)
-              Text(cloudGb(part.gb)).font(.adeMono(12)).foregroundStyle(ADEColor.textSecondary)
-            }
-            .accessibilityElement(children: .combine)
-          }
-        }
-        Text("\(cloudGb(usage.totalGb)) used of \(cloudGb(limit))")
-          .font(.caption)
-          .foregroundStyle(ADEColor.textMuted)
-        if clearable > 0, power == .awake {
-          Button { confirmClear = true } label: {
-            Label(clearing ? "Clearing caches…" : "Clear \(cloudGb(clearable)) of caches", systemImage: "sparkles")
-          }
-          .buttonStyle(ADEKitButtonStyle())
-          .disabled(clearing)
-        }
-      }
-      .adeKitCard()
-    }
-  }
-
-  /// The files git ignores on it (`.env` and the like): a delete loses them.
-  @ViewBuilder
-  private func ignoredFilesCard(_ instance: CloudServerInstance) -> some View {
-    if let ignored = instance.ignoredFiles, !ignored.paths.isEmpty {
-      VStack(alignment: .leading, spacing: 8) {
-        Text("Files git ignores").font(.subheadline.weight(.semibold)).foregroundStyle(ADEColor.textPrimary)
-        Text("They aren't on GitHub, so deleting the computer loses them.")
-          .font(.caption)
-          .foregroundStyle(ADEColor.textSecondary)
-          .fixedSize(horizontal: false, vertical: true)
-        ForEach(Array(ignored.paths.prefix(6).enumerated()), id: \.offset) { _, path in
-          Text(path).font(.adeMono(12)).foregroundStyle(ADEColor.textPrimary).lineLimit(1).truncationMode(.middle)
-        }
-        if ignored.more > 0 || ignored.paths.count > 6 {
-          let more = ignored.more + max(0, ignored.paths.count - 6)
-          Text("And \(more) more").font(.caption).foregroundStyle(ADEColor.textMuted)
-        }
+        CloudDiskLegendView(
+          parts: parts,
+          clear: canClear && (clearing || !computerActions.isRunning(instance.id)) ? { confirmClear = true } : nil,
+          clearing: clearing
+        )
       }
       .adeKitCard()
     }
@@ -844,89 +597,40 @@ struct CloudLaneStatusSheet: View {
 
   /// "Machine inspector": the facts behind the card, the ids to copy, and two
   /// power moves (copy diagnostics, free the computer and keep the lane).
-  @ViewBuilder
-  private func inspector(_ model: CloudLaneStatusModel, power: CloudLanePower, instance: CloudServerInstance, macPhase: CloudMacPhase?) -> some View {
-    let facts = inspectorFacts(model, instance: instance)
-    let details = model.details.filter { $0.key != "work" || $0.tone != .ok }
-    VStack(alignment: .leading, spacing: 0) {
-      Button {
-        if reduceMotion { inspectorOpen.toggle() } else { withAnimation(.snappy(duration: 0.2)) { inspectorOpen.toggle() } }
-      } label: {
-        HStack(spacing: 10) {
-          Image(systemName: "list.bullet.rectangle")
-            .font(.body.weight(.medium))
-            .foregroundStyle(ADEColor.textSecondary)
-            .frame(width: 24)
-            .accessibilityHidden(true)
-          Text("Machine inspector").font(.body).foregroundStyle(ADEColor.textPrimary)
-          Spacer(minLength: 8)
-          Image(systemName: "chevron.right")
-            .font(.caption.weight(.bold))
-            .foregroundStyle(ADEColor.textMuted)
-            .rotationEffect(.degrees(inspectorOpen ? 90 : 0))
-            .accessibilityHidden(true)
+  private func inspector(_ model: CloudLaneStatusModel, instance: CloudServerInstance, macPhase: CloudMacPhase?, meters: [CloudTelemetryMeter]) -> some View {
+    let facts = cloudLiveInspectorFacts(live: live, instance: instance, now: Date())
+    let running = computerActions.isRunning(instance.id)
+    return CloudInspectorDisclosure(title: "Machine inspector", open: $inspectorOpen) {
+      VStack(alignment: .leading, spacing: 12) {
+        if !model.details.isEmpty {
+          VStack(alignment: .leading, spacing: 8) { ForEach(model.details) { lineView($0) } }
         }
-        .padding(.horizontal, ADEKit.inset)
-        .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
-        .contentShape(Rectangle())
+        CloudInspectorGrid(facts: facts) { fact in
+          CloudLaneActions.shared.toast = ADEToastMessage(text: "\(fact.label) copied", kind: .success)
+        }
       }
-      .buttonStyle(ADEKitRowButtonStyle())
-      .accessibilityValue(inspectorOpen ? "Open" : "Closed")
-      if inspectorOpen {
-        VStack(alignment: .leading, spacing: 12) {
-          if !details.isEmpty {
-            VStack(alignment: .leading, spacing: 8) { ForEach(details) { lineView($0) } }
-          }
-          CloudInspectorGrid(facts: facts) { fact in
-            CloudLaneActions.shared.toast = ADEToastMessage(text: "\(fact.label) copied", kind: .success)
-          }
-        }
-        .padding(.horizontal, ADEKit.inset)
-        .padding(.bottom, 12)
-        .transition(.opacity)
+      .padding(.horizontal, ADEKit.inset)
+      .padding(.bottom, 12)
+      ADESettingsHairline()
+      actionRow("Copy diagnostics", symbol: "doc.on.clipboard", hint: "Copies a short summary of this computer to share with support.") {
+        copyDiagnostics(model, meters: meters, facts: facts)
+      }
+      if instance.laneId != nil, macPhase != .driveLost, !model.changing {
         ADESettingsHairline()
-        actionRow("Copy diagnostics", symbol: "doc.on.clipboard", hint: "Copies a short summary of this computer to share with support.") {
-          copyDiagnostics(model, instance: instance, facts: facts)
-        }
-        if instance.laneId != nil, macPhase != .driveLost, !model.changing {
-          ADESettingsHairline()
-          actionRow(
-            freeing ? "Freeing…" : (model.isMac ? "Delete the Mac (keep lane)" : "Free computer (keep lane)"),
-            symbol: "shippingbox",
-            hint: "Pushes the lane's work to GitHub, then removes the computer. The lane and its chats stay.",
-            disabled: freeing
-          ) { confirmFree = true }
-        }
+        actionRow(
+          running ? "Working…" : (model.isMac ? "Delete the Mac (keep lane)" : "Free computer (keep lane)"),
+          symbol: "shippingbox",
+          hint: "Pushes the lane's work to GitHub, then removes the computer. The lane and its chats stay.",
+          disabled: running
+        ) { confirmFree = true }
       }
     }
-    .adeKitCard(padding: nil)
   }
 
-  private func inspectorFacts(_ model: CloudLaneStatusModel, instance: CloudServerInstance) -> [CloudInspectorFact] {
-    var facts: [CloudInspectorFact] = []
-    let verdicts = live?.verdicts
-    if let word = cloudVerdictWord(verdicts?.overall) { facts.append(.init(key: "overall", label: "Overall", value: word, tone: cloudVerdictTone(verdicts?.overall))) }
-    if let word = cloudVerdictWord(verdicts?.cpu) { facts.append(.init(key: "cpu", label: "CPU", value: word, tone: cloudVerdictTone(verdicts?.cpu))) }
-    if let word = cloudVerdictWord(verdicts?.memory ?? live?.memory) { facts.append(.init(key: "memory", label: "Memory", value: word, tone: cloudVerdictTone(verdicts?.memory ?? live?.memory))) }
-    if let word = cloudVerdictWord(verdicts?.disk) { facts.append(.init(key: "disk", label: "Disk", value: word, tone: cloudVerdictTone(verdicts?.disk))) }
-    if let restarts = live?.restarts { facts.append(.init(key: "restarts", label: "Restarts", value: restarts == 0 ? "None this run" : "\(restarts) this run", tone: restarts > 0 ? .warn : .neutral)) }
-    if let version = instance.templateVersion {
-      let behind = instance.targetTemplate.map { $0 != version ? " · \($0) is out" : " · up to date" } ?? ""
-      facts.append(.init(key: "image", label: "Image", value: "\(version)\(behind)"))
-    }
-    if let created = instance.created { facts.append(.init(key: "created", label: "Created", value: Date(timeIntervalSince1970: created).formatted(date: .abbreviated, time: .shortened))) }
-    if let active = instance.lastActiveAt { facts.append(.init(key: "active", label: "Last active", value: cloudAgo(active, now: Date()))) }
-    facts.append(.init(key: "instance", label: "Instance ID", value: instance.id, copyable: true))
-    if let key = instance.machineKey { facts.append(.init(key: "machine", label: "Machine key", value: key, copyable: true)) }
-    return facts
-  }
-
-  private func copyDiagnostics(_ model: CloudLaneStatusModel, instance: CloudServerInstance, facts: [CloudInspectorFact]) {
+  private func copyDiagnostics(_ model: CloudLaneStatusModel, meters: [CloudTelemetryMeter], facts: [CloudInspectorFact]) {
     var lines = ["\(Brand.cloudName) computer: \(model.identity)", "State: \(model.stateText)", "Lane: \(laneName)"]
     if let run = model.run { lines.append("Run: \(run)") }
-    for meter in cloudTelemetryMeters(live: live, instance: instance, isMac: model.isMac) {
-      lines.append("\(meter.label): \(meter.value)\(meter.detail.map { " \($0)" } ?? "")")
-    }
+    for meter in meters + model.costTiles { lines.append("\(meter.label): \(meter.value)\(meter.detail.map { " \($0)" } ?? "")") }
     for fact in model.facts { lines.append("\(fact.label): \(fact.text)") }
     for alert in model.alerts { lines.append("Alert: \(alert.text)") }
     for fact in facts { lines.append("\(fact.label): \(fact.value)") }
@@ -971,9 +675,6 @@ struct CloudLaneStatusSheet: View {
     let title: String
     let symbol: String
     var busy = false
-    /// When asleep, sending a message is the primary way to wake: manual Wake
-    /// is shown as a softer secondary/tinted button underneath the explanation.
-    var secondary = false
     let run: () -> Void
   }
 
@@ -985,7 +686,7 @@ struct CloudLaneStatusSheet: View {
       : power == .asleep
     if startable {
       let title = mac ? (macPhase == .startFailed ? "Couldn't start · Try again" : "Start the Mac") : "Wake now"
-      return PowerAction(title: title, symbol: mac ? "play.circle" : "sun.max", secondary: power == .asleep) { wake() }
+      return PowerAction(title: title, symbol: mac ? "play.circle" : "sun.max") { wake() }
     }
     if power == .waking {
       return PowerAction(title: "\(power.text(macPhase: macPhase, updating: instance.isUpdating))…", symbol: "sun.horizon", busy: true) {}
@@ -1010,11 +711,6 @@ struct CloudLaneStatusSheet: View {
       if let idle, let held = CloudIdleHeldWords(idle, now: Date().timeIntervalSince1970 * 1000) {
         rows.append(AnyView(actionRow(deletingHeld ? "Deleting…" : "Delete anyway", symbol: "trash", tone: .crit, hint: held.title, disabled: keeping || deletingHeld) {
           heldDeleteAsk = (instance.id, held)
-        }))
-      }
-      if !instance.isMac, instance.allows("disk_grow"), !model.changing {
-        rows.append(AnyView(actionRow("Grow disk", symbol: "arrow.up.right.square", hint: "Opens this computer's page, where its disk grows.") {
-          CloudLaneActions.shared.manageComputer(instanceId: instance.id)
         }))
       }
       rows.append(AnyView(actionRow("\(Brand.cloudName) page", symbol: "arrow.up.forward.app", hint: "Disk, credits and more on the \(Brand.cloudName) page.") {
@@ -1113,22 +809,18 @@ struct CloudLaneStatusSheet: View {
     }
   }
 
-  /// Clear caches on an awake computer (the button shows only then, so it
-  /// never wakes one); the toast says what it freed.
+  /// Clear caches on a computer that is on (the button shows only then, so it
+  /// never wakes one); the toast says what it freed. One action per computer
+  /// across every screen.
   private func clearCaches() {
-    guard !clearing, let instance else { return }
-    clearing = true
+    guard let instance else { return }
     let instanceId = instance.id
     let name = laneName
     let sync = syncService
+    clearing = true
     Task { @MainActor in
       defer { clearing = false }
-      guard let client = await sync.cloudServerClient() else {
-        ADEHaptics.error()
-        CloudLaneActions.shared.toast = ADEToastMessage(text: "Couldn't clear caches on \(name)", kind: .failure, detail: "Sign in to \(Brand.name), then try again.")
-        return
-      }
-      let outcome = await client.clearCaches(instanceId: instanceId)
+      guard let outcome = await CloudComputerActions.shared.run(instanceId: instanceId, using: sync, { await $0.clearCaches(instanceId: instanceId) }) else { return }
       if outcome.ok { ADEHaptics.success() } else { ADEHaptics.error() }
       CloudLaneActions.shared.toast = ADEToastMessage(
         text: outcome.ok ? "Cleared caches on \(name)" : "Couldn't clear caches on \(name)",
@@ -1142,31 +834,20 @@ struct CloudLaneStatusSheet: View {
   /// "Free computer (keep lane)": the work is pushed, the computer goes, the
   /// lane and its chats stay (`freeLane`). The sheet closes when it worked.
   private func freeComputer() {
-    guard !freeing, let instance else { return }
-    freeing = true
+    guard let instance else { return }
     let instanceId = instance.id
     let mac = instance.isMac
     let name = laneName
     let sync = syncService
     Task { @MainActor in
-      defer { freeing = false }
-      guard let client = await sync.cloudServerClient() else {
-        ADEHaptics.error()
-        CloudLaneActions.shared.toast = ADEToastMessage(text: "Couldn't free \(name)'s computer", kind: .failure, detail: "Sign in to \(Brand.name), then try again.")
-        return
-      }
-      let outcome = await client.freeLane(instanceId: instanceId)
+      guard let outcome = await CloudComputerActions.shared.run(instanceId: instanceId, using: sync, { await $0.freeLane(instanceId: instanceId) }) else { return }
       if outcome.ok {
         ADEHaptics.success()
-        CloudLaneActions.shared.toast = ADEToastMessage(
-          text: mac ? "Deleted \(name)'s Mac" : "Freed \(name)'s computer",
-          kind: .success,
-          detail: mac ? "The lane and its chats stay. Your next message starts a new Mac." : "The lane and its chats stay. Your next message makes a new computer."
-        )
+        CloudLaneActions.shared.toast = ADEToastMessage(text: CloudComputerActionWords.freed(name, mac: mac), kind: .success, detail: CloudComputerActionWords.freedDetail(mac: mac))
         dismiss()
       } else {
         ADEHaptics.error()
-        CloudLaneActions.shared.toast = ADEToastMessage(text: mac ? "Kept \(name)'s Mac" : "Kept \(name)'s computer", kind: .failure, detail: cloudPhoneWords(outcome.message))
+        CloudLaneActions.shared.toast = ADEToastMessage(text: CloudComputerActionWords.kept(name, mac: mac), kind: .failure, detail: cloudPhoneWords(outcome.message))
       }
       await sync.refreshCloudServerInstances()
     }
@@ -1188,255 +869,6 @@ struct CloudLaneStatusSheet: View {
         ADEHaptics.success()
         CloudLaneActions.shared.toast = ADEToastMessage(text: "Kept \(name)'s computer", kind: .success, detail: "It stays. Its unused days start over.")
       }
-    }
-  }
-}
-
-// MARK: - The sheet's rows and state cards
-
-/// A state the sheet can't show the computer's card for: a failed wake, a
-/// refusal, a deleted computer, or no answer from DAEX Cloud.
-enum CloudLaneStateCardKind: Equatable {
-  case wakeFailed(String)
-  case refused(String)
-  case deleted
-  case offline
-}
-
-/// That state's card in `CloudLaneStatusSheet`: its line, a hairline and one
-/// action. Internal so the DEBUG preview draws the same card.
-struct CloudLaneStateCard: View {
-  let kind: CloudLaneStateCardKind
-  let action: () -> Void
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: 0) {
-      CloudLaneStatusLineRow(line: line)
-        .padding(ADEKit.inset)
-      ADESettingsHairline()
-      CloudLaneActionRow(title: actionTitle, symbol: actionSymbol, action: action)
-    }
-    .adeKitCard(padding: nil)
-  }
-
-  private var line: CloudLaneStatusLine {
-    switch kind {
-    case .wakeFailed(let message):
-      return CloudLaneStatusLine(key: "wake-failed", text: message, tone: .warn)
-    case .refused(let message):
-      return CloudLaneStatusLine(key: "refused", text: message, tone: .warn)
-    case .deleted:
-      return CloudLaneStatusLine(
-        key: "deleted",
-        text: "Computer was deleted",
-        detail: "Your lane and chats stay here. Send a message in this chat to start a new \(Brand.cloudName) computer."
-      )
-    case .offline:
-      return CloudLaneStatusLine(
-        key: "offline",
-        text: "Couldn't reach \(Brand.cloudName)",
-        tone: .warn,
-        detail: "Check your connection and try again."
-      )
-    }
-  }
-
-  private var actionTitle: String {
-    switch kind {
-    case .wakeFailed, .offline: return "Try again"
-    case .refused, .deleted: return "\(Brand.cloudName) page"
-    }
-  }
-
-  private var actionSymbol: String {
-    switch kind {
-    case .wakeFailed, .offline: return "arrow.clockwise"
-    case .refused, .deleted: return "arrow.up.forward.app"
-    }
-  }
-}
-
-/// One status line: its mark, its sentence and its quieter detail.
-struct CloudLaneStatusLineRow: View {
-  let line: CloudLaneStatusLine
-
-  var body: some View {
-    HStack(alignment: .firstTextBaseline, spacing: 8) {
-      Image(systemName: Self.symbol(line))
-        .font(.caption.weight(.semibold))
-        .foregroundStyle(Self.toneColor(line.tone) ?? ADEColor.textMuted)
-        .frame(width: 16)
-        .accessibilityHidden(true)
-      VStack(alignment: .leading, spacing: 1) {
-        Text(line.text)
-          .font(.subheadline)
-          .foregroundStyle(ADEColor.textPrimary)
-          .fixedSize(horizontal: false, vertical: true)
-        if let detail = line.detail {
-          Text(detail)
-            .font(.caption)
-            .foregroundStyle(ADEColor.textSecondary)
-            .fixedSize(horizontal: false, vertical: true)
-        }
-      }
-    }
-    .accessibilityElement(children: .combine)
-  }
-
-  /// A line's mark: trouble first, then the lane's move or setup, its work on GitHub, the disk, credits.
-  static func symbol(_ line: CloudLaneStatusLine) -> String {
-    if line.tone == .warn || line.tone == .crit { return "exclamationmark.triangle.fill" }
-    switch line.key {
-    case "job", "setup": return "icloud"
-    case "work": return "checkmark.circle.fill"
-    case "disk": return "internaldrive"
-    case "credits": return "circle.hexagongrid"
-    default: return "waveform.path.ecg"
-    }
-  }
-
-  static func toneColor(_ tone: CloudLaneStatusLine.Tone?) -> Color? {
-    switch tone {
-    case .ok?: return ADEColor.success
-    case .warn?: return ADEColor.warning
-    case .crit?: return ADEColor.danger
-    case nil: return nil
-    }
-  }
-}
-
-/// One of the sheet's action rows: a mark, a title, the row's tap.
-struct CloudLaneActionRow: View {
-  let title: String
-  let symbol: String
-  var tone: ADEKitTone = .neutral
-  var hint: String? = nil
-  var disabled = false
-  let action: () -> Void
-
-  var body: some View {
-    Button(action: action) {
-      HStack(spacing: 12) {
-        Image(systemName: symbol)
-          .font(.body.weight(.medium))
-          .foregroundStyle(tone == .neutral ? ADEColor.textSecondary : tone.color)
-          .frame(width: 24)
-          .accessibilityHidden(true)
-        Text(title)
-          .font(.body)
-          .foregroundStyle(tone == .crit ? ADEColor.danger : ADEColor.textPrimary)
-          .fixedSize(horizontal: false, vertical: true)
-        Spacer(minLength: 0)
-      }
-      .padding(.horizontal, ADEKit.inset)
-      .padding(.vertical, 10)
-      .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
-    }
-    .buttonStyle(ADEKitRowButtonStyle())
-    .disabled(disabled)
-    .accessibilityHint(hint ?? "")
-  }
-}
-
-// MARK: - A Cloud Mac's screen
-
-/// "View screen": a running Cloud Mac's screen through NoMac's own viewer
-/// (`CloudMacScreenModel`, an account call by the computer's id that wakes
-/// nothing). Watch only until Take over; the link ends when this closes or
-/// the app leaves the front.
-struct CloudMacScreenSheet: View {
-  let instanceId: String
-  let name: String
-  @StateObject private var model = CloudMacScreenModel()
-  @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
-  @Environment(\.dismiss) private var dismiss
-  @Environment(\.scenePhase) private var scenePhase
-
-  var body: some View {
-    NavigationStack {
-      ZStack {
-        Color.black.ignoresSafeArea()
-        stage.padding(12)
-      }
-      .navigationTitle("Mac screen")
-      .navigationBarTitleDisplayMode(.inline)
-      .toolbar {
-        if model.phase == .ready, model.link != nil {
-          ToolbarItem(placement: .topBarLeading) {
-            Button(model.controls ? "Watch only" : "Take over") {
-              ADEHaptics.light()
-              model.setControl(!model.controls)
-            }
-            .disabled(!model.controls && !model.canTakeOver)
-          }
-        }
-        ToolbarItem(placement: .topBarTrailing) {
-          Button(role: .close) { dismiss() }
-            .accessibilityLabel("Close")
-        }
-      }
-      .toolbarBackground(.visible, for: .navigationBar)
-      .environment(\.colorScheme, .dark)
-    }
-    .onAppear {
-      let sync = syncPublishes.service
-      model.show(instanceId: instanceId, client: { await sync.cloudServerClient() })
-    }
-    .onDisappear { model.stop() }
-    .onChange(of: scenePhase) { _, phase in model.setAway(phase == .background) }
-  }
-
-  @ViewBuilder
-  private var stage: some View {
-    switch model.phase {
-    case .ready:
-      if let link = model.link, let url = URL(string: link.url), cloudMacViewURLAllowed(url) {
-        NoMacViewerWebView(
-          url: url,
-          interactive: model.controls,
-          allowsNavigation: cloudIsNoMacPage,
-          onLoadError: { model.pageFailed($0) },
-          onProcessEnded: { model.pageDied() },
-          onStatus: { model.pageSaid($0) }
-        )
-        .aspectRatio(16.0 / 10.0, contentMode: .fit)
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(alignment: .bottom) {
-          if let notice = model.notice {
-            Text(notice)
-              .font(.footnote)
-              .foregroundStyle(.white)
-              .padding(10)
-              .background(Color.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-              .padding(10)
-          }
-        }
-        .accessibilityLabel(model.controls ? "Mac screen, you control it" : "Mac screen, watch only")
-      } else {
-        ProgressView().tint(.white)
-      }
-    case .error(let message):
-      VStack(spacing: 12) {
-        Text(message)
-          .font(.footnote)
-          .foregroundStyle(.white.opacity(0.85))
-          .multilineTextAlignment(.center)
-          .fixedSize(horizontal: false, vertical: true)
-        Button("Try again") {
-          ADEHaptics.light()
-          model.retry()
-        }
-        .buttonStyle(ADEKitButtonStyle())
-      }
-      .padding(24)
-    case .fallback:
-      Text("\(Brand.cloudName) can't show this Mac's screen here yet. Open it from the lane's tools in a chat.")
-        .font(.footnote)
-        .foregroundStyle(.white.opacity(0.85))
-        .multilineTextAlignment(.center)
-        .padding(24)
-    case .loading, .off:
-      ProgressView().tint(.white)
     }
   }
 }

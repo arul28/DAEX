@@ -884,12 +884,12 @@ extension CloudAccountRequestTests {
     XCTAssertTrue(olderPhone.toolchains.isEmpty)
     XCTAssertNil(olderPhone.chatUse)
 
-    let newerPhone = try JSONDecoder().decode(CloudIphoneStatus.self, from: Data(#"{"access":"on","supported":true,"capabilities":[],"phone":{"id":"p1","state":"ready","device":"iphone","personAt":5},"lastActivityAt":4,"abilities":["tests"],"toolchains":[{"xcode":"27.2","sdk":"iOS 27.2","buildsBeforePhone":true,"lacks":["metal"]}],"chatUse":{"minutes":14.2,"seconds":852,"phones":1},"recent":[{"startedAt":1,"endedAt":null,"minutes":14,"device":"iphone"}]}"#.utf8))
+    let newerPhone = try JSONDecoder().decode(CloudIphoneStatus.self, from: Data(#"{"access":"on","supported":true,"capabilities":[],"phone":{"id":"p1","state":"ready","device":"iphone","personAt":5},"lastActivityAt":4,"abilities":["tests"],"toolchains":[{"xcode":"27.2","sdk":"iOS 27.2","buildsBeforePhone":true,"lacks":["metal"]}],"chatUse":{"minutes":14.2,"seconds":852,"phones":1},"recent":[null,{"startedAt":1,"endedAt":null,"minutes":14,"device":"iphone"},7]}"#.utf8))
     XCTAssertEqual(newerPhone.phone?.personAt, 5)
     XCTAssertEqual(newerPhone.lastActivityAt, 4)
     XCTAssertEqual(newerPhone.toolchains.first?.buildsBeforePhone, true)
     XCTAssertEqual(newerPhone.toolchains.first?.lacks, ["metal"])
     XCTAssertEqual(newerPhone.chatUse?.phones, 1)
-    XCTAssertEqual(newerPhone.recent.first?.minutes, 14)
+    XCTAssertEqual(newerPhone.recent.map(\.minutes), [14], "odd entries drop alone; the valid run stays")
   }
 }

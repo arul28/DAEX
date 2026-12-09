@@ -31,14 +31,8 @@ struct CloudMachineHero: Equatable {
   var run: String? = nil
   /// Agents work now: the run line's dot is lamp gold.
   var agentsLit = false
-  /// "32 credits an hour", the price now.
-  var rate: String? = nil
-  /// The other price, quieter beside it.
-  var rateOther: String? = nil
-  /// The price with ads: lamp gold.
-  var rateReduced = false
-  /// One sentence on why it has this price.
-  var rateWhy: String? = nil
+  /// One quiet sentence at the foot: why it has the price it has now.
+  var note: String? = nil
 }
 
 /// One live meter: CPU, memory, disk (a Mac: its drive).
@@ -76,11 +70,12 @@ struct CloudInspectorFact: Equatable, Identifiable {
 
 // MARK: - The hero
 
-/// The kind's hero card: its mark, what it is, its state, the run and the
-/// price now. Static: gradients and shapes only.
+/// The kind's hero card: its mark, what it is, its state and the run, with
+/// why it has its price at the foot. The price itself is the "Rate now" tile
+/// under the meters (desktop's card). Static: gradients and shapes only.
 struct CloudMachineHeroCard: View {
   let hero: CloudMachineHero
-  /// "Manage ads" beside the price: opens the DAEX Cloud page. Nil hides it.
+  /// "Manage ads" at the foot: opens the DAEX Cloud page. Nil hides it.
   var manageAds: (() -> Void)? = nil
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
@@ -106,12 +101,12 @@ struct CloudMachineHeroCard: View {
           runLine
         }
       }
-      if hero.rate != nil || hero.rateWhy != nil || manageAds != nil {
+      if hero.note != nil || manageAds != nil {
         Rectangle()
           .fill(Color.white.opacity(0.12))
           .frame(height: 0.75)
           .accessibilityHidden(true)
-        rateRow
+        footRow
       }
     }
     .padding(16)
@@ -163,7 +158,7 @@ struct CloudMachineHeroCard: View {
         .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75)
       switch hero.kind {
       case .linux:
-        CloudPenguinMark(size: 32)
+        CloudTuxBadge(size: 32)
       case .mac:
         Image(systemName: "apple.logo")
           .font(.system(size: 24, weight: .regular))
@@ -201,44 +196,20 @@ struct CloudMachineHeroCard: View {
     .accessibilityElement(children: .combine)
   }
 
-  @ViewBuilder
-  private var rateRow: some View {
-    VStack(alignment: .leading, spacing: 4) {
-      rateText
-      if hero.rateWhy != nil || manageAds != nil {
-        let layout = dynamicTypeSize.isAccessibilitySize
-          ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
-          : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 8))
-        layout {
-          if let why = hero.rateWhy {
-            Text(why)
-              .font(.caption)
-              .foregroundStyle(CloudBrandColor.skyText2)
-              .fixedSize(horizontal: false, vertical: true)
-          }
-          if !dynamicTypeSize.isAccessibilitySize { Spacer(minLength: 8) }
-          manageAdsLink
-        }
+  /// Why it has its price, and Manage ads; stacked at the largest text sizes.
+  private var footRow: some View {
+    let layout = dynamicTypeSize.isAccessibilitySize
+      ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+      : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 8))
+    return layout {
+      if let note = hero.note {
+        Text(note)
+          .font(.caption)
+          .foregroundStyle(CloudBrandColor.skyText2)
+          .fixedSize(horizontal: false, vertical: true)
       }
-    }
-  }
-
-  @ViewBuilder
-  private var rateText: some View {
-    if let rate = hero.rate {
-      let now = Text(rate)
-        .font(.subheadline.weight(.semibold))
-        .foregroundStyle(hero.rateReduced ? CloudBrandColor.lamp : CloudBrandColor.skyText)
-      Group {
-        if let other = hero.rateOther {
-          Text("\(now)  \(Text(other).font(.caption).foregroundStyle(CloudBrandColor.skyText2))")
-        } else {
-          now
-        }
-      }
-      .monospacedDigit()
-      .fixedSize(horizontal: false, vertical: true)
-      .accessibilityElement(children: .combine)
+      if !dynamicTypeSize.isAccessibilitySize { Spacer(minLength: 8) }
+      manageAdsLink
     }
   }
 
@@ -292,7 +263,7 @@ struct CloudMachineStatePill: View {
 
   private var dot: Color {
     switch tone {
-    case .ok: return Color(red: 0.42, green: 0.91, blue: 0.62)
+    case .ok: return CloudBrandColor.skyOn
     case .warn: return CloudBrandColor.lamp
     case .crit: return CloudBrandColor.roseLight
     case .neutral, .accent: return CloudBrandColor.skyText2
@@ -375,25 +346,17 @@ private struct CloudBrushedMetal: View {
 
 /// DAEX Cloud Linux's badge: the classic full-colour Tux (`LinuxTux`, from
 /// the Tux SVG by Larry Ewing, Simon Budig and Anja Gerwinski, made with The
-/// GIMP; free to use with that credit). At small sizes the plain Linux mark
-/// reads better, so it draws that instead.
-struct CloudPenguinMark: View {
-  var size: CGFloat = 34
+/// GIMP; credited in `NOTICE`).
+struct CloudTuxBadge: View {
+  var size: CGFloat = 32
 
   var body: some View {
-    Group {
-      if size < 20 {
-        CloudKindLogo(mac: false, size: size)
-          .foregroundStyle(CloudBrandColor.skyText)
-      } else {
-        Image("LinuxTux")
-          .resizable()
-          .interpolation(.high)
-          .scaledToFit()
-          .frame(width: size, height: size)
-      }
-    }
-    .accessibilityHidden(true)
+    Image("LinuxTux")
+      .resizable()
+      .interpolation(.high)
+      .scaledToFit()
+      .frame(width: size, height: size)
+      .accessibilityHidden(true)
   }
 }
 
@@ -435,26 +398,34 @@ struct CloudDeviceSilhouette: View {
   }
 }
 
-// MARK: - Meters
+// MARK: - Meters and tiles
 
-/// The live meters in one row: CPU with its sparkline, memory, disk with its
-/// parts. At the largest text sizes they stack.
+/// Meters or tiles in even columns (three by default; the iPhone's grid is two).
+/// Every cell in a row is as tall as the tallest, so their bars line up. At
+/// the largest text sizes they stack.
 struct CloudTelemetryStrip: View {
   let meters: [CloudTelemetryMeter]
+  var columns = 3
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
   var body: some View {
-    let stacked = dynamicTypeSize.isAccessibilitySize
     Group {
-      if stacked {
+      if dynamicTypeSize.isAccessibilitySize {
         VStack(alignment: .leading, spacing: 10) {
           ForEach(meters) { CloudTelemetryCell(meter: $0) }
         }
       } else {
-        HStack(alignment: .top, spacing: 8) {
-          ForEach(meters) { meter in
-            CloudTelemetryCell(meter: meter)
-              .frame(maxWidth: .infinity, alignment: .leading)
+        let rows = stride(from: 0, to: meters.count, by: max(1, columns)).map { Array(meters[$0..<min($0 + columns, meters.count)]) }
+        Grid(horizontalSpacing: 8, verticalSpacing: 8) {
+          ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+            GridRow {
+              ForEach(row) { meter in
+                CloudTelemetryCell(meter: meter)
+                  .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+              }
+              // A short last row keeps its cells the width of the others.
+              ForEach(row.count..<max(row.count, columns), id: \.self) { _ in Color.clear.frame(maxWidth: .infinity) }
+            }
           }
         }
       }
@@ -466,6 +437,10 @@ struct CloudTelemetryStrip: View {
 private struct CloudTelemetryCell: View {
   let meter: CloudTelemetryMeter
 
+  private var tint: Color {
+    meter.tone == .neutral || meter.tone == .ok ? CloudBrandColor.mark : meter.tone.color
+  }
+
   var body: some View {
     VStack(alignment: .leading, spacing: 6) {
       Text(meter.label)
@@ -473,25 +448,26 @@ private struct CloudTelemetryCell: View {
         .textCase(.uppercase)
         .kerning(0.4)
         .foregroundStyle(ADEColor.textMuted)
+        .lineLimit(2)
+      // A wrapped value takes the slack, so the graphics and sub lines line up.
       Text(meter.value)
-        .font(.title3.weight(.semibold))
+        .font(.headline)
         .monospacedDigit()
         .foregroundStyle(meter.tone == .neutral || meter.tone == .ok ? ADEColor.textPrimary : meter.tone.color)
-        .lineLimit(1)
-        .minimumScaleFactor(0.7)
+        .fixedSize(horizontal: false, vertical: true)
+      Spacer(minLength: 0)
+      graphic
+        .frame(height: meter.history.count >= 2 ? 22 : 6)
       if let detail = meter.detail {
         Text(detail)
           .font(.caption2)
           .monospacedDigit()
           .foregroundStyle(ADEColor.textSecondary)
-          .lineLimit(1)
-          .minimumScaleFactor(0.8)
+          .fixedSize(horizontal: false, vertical: true)
       }
-      graphic
-        .frame(height: meter.history.count >= 2 ? 22 : 6)
     }
     .padding(10)
-    .frame(maxWidth: .infinity, alignment: .leading)
+    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     .adeKitCard(padding: nil, radius: 12)
     .accessibilityElement(children: .ignore)
     .accessibilityLabel(meter.spoken)
@@ -499,7 +475,6 @@ private struct CloudTelemetryCell: View {
 
   @ViewBuilder
   private var graphic: some View {
-    let tint = meter.tone == .neutral || meter.tone == .ok ? CloudBrandColor.mark : meter.tone.color
     if meter.history.count >= 2 {
       ZStack {
         CloudSparkline(values: meter.history, closed: true)
@@ -507,10 +482,10 @@ private struct CloudTelemetryCell: View {
         CloudSparkline(values: meter.history)
           .stroke(tint, style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
       }
-    } else if !meter.segments.isEmpty {
-      CloudSegmentBar(segments: meter.segments, tick: meter.tick, tint: tint)
-    } else if let fraction = meter.fraction {
-      CloudSegmentBar(segments: [fraction], tick: meter.tick, tint: tint)
+    } else if meter.segments.count > 1 || meter.tick != nil {
+      CloudSegmentBar(segments: meter.segments.isEmpty ? [meter.fraction ?? 0] : meter.segments, tick: meter.tick)
+    } else if let fraction = meter.fraction ?? meter.segments.first {
+      ADEKitMeter(fraction: fraction, color: tint, height: 6)
     } else {
       Color.clear
     }
@@ -543,12 +518,17 @@ struct CloudSparkline: Shape {
   }
 }
 
-/// A bar in parts (each a share of the whole, in order), with an optional
-/// mark: the disk by what uses it, or one fill.
+/// The colours of a disk's parts, in order: the bar and its legend use the same ones.
+enum CloudDiskColors {
+  static let all: [Color] = [CloudBrandColor.mark, CloudBrandColor.roseLight, CloudBrandColor.lampText, ADEColor.textMuted]
+  static func color(_ index: Int) -> Color { all[min(index, all.count - 1)] }
+}
+
+/// A bar in parts (each a share of the whole, in order, in the disk colours),
+/// with an optional mark (a Mac's slow-start line).
 struct CloudSegmentBar: View {
   let segments: [Double]
   var tick: Double? = nil
-  var tint: Color = CloudBrandColor.mark
   var height: CGFloat = 6
 
   var body: some View {
@@ -559,7 +539,7 @@ struct CloudSegmentBar: View {
         HStack(spacing: 1) {
           ForEach(Array(segments.enumerated()), id: \.offset) { index, share in
             Rectangle()
-              .fill(tint.opacity(max(0.35, 1 - Double(index) * 0.18)))
+              .fill(CloudDiskColors.color(index))
               .frame(width: max(0, width * min(1, max(0, share)) - 1))
           }
         }
@@ -577,17 +557,78 @@ struct CloudSegmentBar: View {
   }
 }
 
-// MARK: - Mac lifecycle
-
-/// A Mac's way up or down in four steps: Queue, Booting, On, Drive vaulted.
-/// `current` is the step it is on now; the ones before it are lit.
-struct CloudMacLifecycleRail: View {
-  let current: Int
-  static let steps = ["Queue", "Booting", "On", "Drive vaulted"]
+/// What uses the disk: one bar in parts and an even legend under it, one
+/// column per part in the bar's colours. "Clear" sits on the column that
+/// holds the caches, when they can be cleared now.
+struct CloudDiskLegendView: View {
+  let parts: [CloudDiskLegendPart]
+  /// Clears the caches; nil shows no "Clear".
+  var clear: (() -> Void)? = nil
+  var clearing = false
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
   var body: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      CloudSegmentBar(segments: parts.map(\.share), height: 8)
+      let layout = dynamicTypeSize.isAccessibilitySize
+        ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+        : AnyLayout(HStackLayout(alignment: .top, spacing: 8))
+      layout {
+        ForEach(Array(parts.enumerated()), id: \.element.id) { index, part in
+          VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 5) {
+              Circle().fill(CloudDiskColors.color(index)).frame(width: 7, height: 7).accessibilityHidden(true)
+              // One line, shrunk a little before it truncates: a narrow column never breaks a word.
+              Text(part.label)
+                .font(.caption)
+                .foregroundStyle(ADEColor.textSecondary)
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                .minimumScaleFactor(0.75)
+                .truncationMode(.middle)
+            }
+            Text(cloudGb(part.gb))
+              .font(.footnote.weight(.semibold))
+              .monospacedDigit()
+              .foregroundStyle(ADEColor.textPrimary)
+            if part.clearable, let clear, part.id == firstClearable {
+              Button {
+                ADEHaptics.light()
+                clear()
+              } label: {
+                Text(clearing ? "Clearing…" : "Clear")
+                  .font(.caption.weight(.semibold))
+                  .foregroundStyle(CloudBrandColor.mark)
+                  .frame(minHeight: 28, alignment: .leading)
+                  .contentShape(Rectangle())
+              }
+              .buttonStyle(.plain)
+              .disabled(clearing)
+              .accessibilityLabel("Clear caches")
+            }
+          }
+          .frame(maxWidth: .infinity, alignment: .topLeading)
+          .accessibilityElement(children: .contain)
+        }
+      }
+    }
+  }
+
+  private var firstClearable: String? { parts.first { $0.clearable }?.id }
+}
+
+// MARK: - Mac lifecycle
+
+/// A Mac's way up or down in four steps: Queue, Booting, On, then Saving drive
+/// (while it stops) or Drive vaulted. The steps before `step` are lit.
+struct CloudMacLifecycleRail: View {
+  let step: CloudMacLifecycleStep
+
+  var body: some View {
+    let current = step.rawValue
+    let steps = CloudMacLifecycleStep.allCases
     HStack(alignment: .top, spacing: 0) {
-      ForEach(Array(Self.steps.enumerated()), id: \.offset) { index, step in
+      ForEach(steps, id: \.self) { item in
+        let index = item.rawValue
         VStack(spacing: 5) {
           HStack(spacing: 0) {
             Rectangle()
@@ -598,10 +639,10 @@ struct CloudMacLifecycleRail: View {
               .frame(width: index == current ? 11 : 8, height: index == current ? 11 : 8)
               .overlay(Circle().strokeBorder(index == current ? CloudBrandColor.roseLight : .clear, lineWidth: 2))
             Rectangle()
-              .fill(index == Self.steps.count - 1 ? .clear : (index < current ? CloudBrandColor.mark : ADEKit.track))
+              .fill(index == steps.count - 1 ? .clear : (index < current ? CloudBrandColor.mark : ADEKit.track))
               .frame(height: 2)
           }
-          Text(step)
+          Text(item.label(saving: step == .drive))
             .font(.caption2.weight(index == current ? .semibold : .regular))
             .foregroundStyle(index == current ? ADEColor.textPrimary : ADEColor.textMuted)
             .multilineTextAlignment(.center)
@@ -611,11 +652,52 @@ struct CloudMacLifecycleRail: View {
       }
     }
     .accessibilityElement(children: .ignore)
-    .accessibilityLabel("Mac: \(Self.steps[min(max(current, 0), Self.steps.count - 1)]), step \(current + 1) of \(Self.steps.count)")
+    .accessibilityLabel("Mac: \(step.label(saving: step == .drive)), step \(current + 1) of \(steps.count)")
   }
 }
 
 // MARK: - Inspector
+
+/// An inspector behind a row: its title, a turning chevron, and its content
+/// when open. Reduce Motion opens it without the animation.
+struct CloudInspectorDisclosure<Content: View>: View {
+  let title: String
+  @Binding var open: Bool
+  @ViewBuilder var content: () -> Content
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 0) {
+      Button {
+        if reduceMotion { open.toggle() } else { withAnimation(.snappy(duration: 0.2)) { open.toggle() } }
+      } label: {
+        HStack(spacing: 10) {
+          Image(systemName: "list.bullet.rectangle")
+            .font(.body.weight(.medium))
+            .foregroundStyle(ADEColor.textSecondary)
+            .frame(width: 24)
+            .accessibilityHidden(true)
+          Text(title).font(.body).foregroundStyle(ADEColor.textPrimary)
+          Spacer(minLength: 8)
+          Image(systemName: "chevron.right")
+            .font(.caption.weight(.bold))
+            .foregroundStyle(ADEColor.textMuted)
+            .rotationEffect(.degrees(open ? 90 : 0))
+            .accessibilityHidden(true)
+        }
+        .padding(.horizontal, ADEKit.inset)
+        .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(ADEKitRowButtonStyle())
+      .accessibilityValue(open ? "Open" : "Closed")
+      if open {
+        content().transition(.opacity)
+      }
+    }
+    .adeKitCard(padding: nil)
+  }
+}
 
 /// The inspector's facts in two aligned columns; a copyable fact copies on tap.
 struct CloudInspectorGrid: View {
@@ -688,40 +770,40 @@ struct CloudInspectorGrid: View {
 
 // MARK: - Thumb buttons
 
-/// One of the two big buttons under the hero (44pt or more): Sleep or Wake,
-/// Resize, Stop or Start, View screen.
+/// One of the big buttons under the hero (48pt or more), in equal widths:
+/// Resize, Grow disk, Sleep or Wake; View screen, Stop or Start. `compact`
+/// puts the mark over the title, for a row of three on a phone.
 struct CloudThumbButton: View {
   let title: String
   let symbol: String
   var prominent = false
   var busy = false
+  var compact = false
   var tone: ADEKitTone = .neutral
   let action: () -> Void
 
   var body: some View {
     Button(action: action) {
-      HStack(spacing: 7) {
+      let layout = compact ? AnyLayout(VStackLayout(spacing: 3)) : AnyLayout(HStackLayout(spacing: 7))
+      layout {
         Image(systemName: symbol)
           .font(.body.weight(.semibold))
           .accessibilityHidden(true)
         Text(title)
-          .font(.body.weight(.semibold))
+          .font((compact ? Font.footnote : Font.body).weight(.semibold))
           .lineLimit(2)
           .multilineTextAlignment(.center)
       }
       .foregroundStyle(prominent ? Color.white : (tone == .neutral ? ADEColor.textPrimary : tone.color))
-      .padding(.horizontal, 14)
-      .padding(.vertical, 10)
+      .padding(.horizontal, compact ? 8 : 14)
+      .padding(.vertical, compact ? 8 : 10)
       .frame(maxWidth: .infinity, minHeight: 48)
       .background {
-        if prominent {
-          Capsule().fill(CloudBrandColor.button)
-        } else {
-          Capsule().fill(ADEKit.surface)
-        }
+        let shape = RoundedRectangle(cornerRadius: compact ? 16 : 24, style: .continuous)
+        if prominent { shape.fill(CloudBrandColor.button) } else { shape.fill(ADEKit.surface) }
       }
-      .overlay(Capsule().strokeBorder(prominent ? Color.white.opacity(0.18) : ADEKit.edge, lineWidth: 0.75))
-      .contentShape(Capsule())
+      .overlay(RoundedRectangle(cornerRadius: compact ? 16 : 24, style: .continuous).strokeBorder(prominent ? Color.white.opacity(0.18) : ADEKit.edge, lineWidth: 0.75))
+      .contentShape(RoundedRectangle(cornerRadius: compact ? 16 : 24, style: .continuous))
       .opacity(busy ? 0.6 : 1)
     }
     .buttonStyle(.plain)

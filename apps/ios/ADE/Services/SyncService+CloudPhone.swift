@@ -68,31 +68,27 @@ struct CloudIphoneStatus: Decodable, Equatable {
       xcode = c.lenient(String.self, forKey: .xcode)
       sdk = c.lenient(String.self, forKey: .sdk)
       buildsBeforePhone = c.lenient(Bool.self, forKey: .buildsBeforePhone) ?? false
-      lacks = c.lenient([String].self, forKey: .lacks) ?? []
+      lacks = c.lossyList(String.self, forKey: .lacks)
     }
   }
 
   /// One phone of this period, as its credits count it (`CloudPhoneUse`).
   struct Use: Decodable, Equatable {
     let id: String?
-    let startedAt: Double
+    let startedAt: Double?
     let endedAt: Double?
     let minutes: Int
-    let seconds: Int?
     let device: String?
-    let ended: String?
 
-    private enum CodingKeys: String, CodingKey { case id, startedAt, endedAt, minutes, seconds, device, ended }
+    private enum CodingKeys: String, CodingKey { case id, startedAt, endedAt, minutes, device }
 
     init(from decoder: Decoder) throws {
       let c = try decoder.container(keyedBy: CodingKeys.self)
       id = c.lenient(String.self, forKey: .id)
-      startedAt = c.lenient(Double.self, forKey: .startedAt) ?? 0
+      startedAt = c.lenient(Double.self, forKey: .startedAt).flatMap { $0 > 0 ? $0 : nil }
       endedAt = c.lenient(Double.self, forKey: .endedAt)
       minutes = c.lenient(Int.self, forKey: .minutes) ?? 0
-      seconds = c.lenient(Int.self, forKey: .seconds)
       device = c.lenient(String.self, forKey: .device)
-      ended = c.lenient(String.self, forKey: .ended)
     }
   }
 
@@ -155,10 +151,11 @@ struct CloudIphoneStatus: Decodable, Equatable {
     supported = (try? c.decode(Bool.self, forKey: .supported)) ?? false
     reason = try? c.decodeIfPresent(String.self, forKey: .reason)
     chatSessionId = try? c.decodeIfPresent(String.self, forKey: .chatSessionId)
-    abilities = c.lenient([String].self, forKey: .abilities) ?? []
-    lacks = c.lenient([String].self, forKey: .lacks) ?? []
-    toolchains = c.lenient([Toolchain].self, forKey: .toolchains) ?? []
-    recent = c.lenient([Use].self, forKey: .recent) ?? []
+    // Each entry alone: one odd entry drops by itself, never the whole list.
+    abilities = c.lossyList(String.self, forKey: .abilities)
+    lacks = c.lossyList(String.self, forKey: .lacks)
+    toolchains = c.lossyList(Toolchain.self, forKey: .toolchains)
+    recent = c.lossyList(Use.self, forKey: .recent)
     chatUse = c.lenient(ChatUse.self, forKey: .chatUse)
     lastActivityAt = c.lenient(Double.self, forKey: .lastActivityAt)
   }
@@ -179,6 +176,21 @@ struct CloudIphoneViewLink: Decodable, Equatable {
     url = try c.decode(String.self, forKey: .url)
     expiresAt = (try? c.decode(Double.self, forKey: .expiresAt)) ?? 0
     control = (try? c.decode(Bool.self, forKey: .control)) ?? true
+  }
+}
+
+/// One list entry, nil when it is shaped differently (a `null`, a newer shape).
+private struct CloudLossyEntry<T: Decodable>: Decodable {
+  let value: T?
+  init(from decoder: Decoder) throws {
+    value = try? T(from: decoder)
+  }
+}
+
+extension KeyedDecodingContainer {
+  /// A list read entry by entry: a bad entry drops alone; a missing list is empty.
+  func lossyList<T: Decodable>(_ type: T.Type, forKey key: Key) -> [T] {
+    (lenient([CloudLossyEntry<T>].self, forKey: key) ?? []).compactMap(\.value)
   }
 }
 
@@ -256,6 +268,22 @@ extension SyncService {
       ),
       as: CloudIphoneStopAnswer.self
     ).stopped
+  }
+
+  /// The chat's brain has "Keep on" for the phone (`cloudPhone.keepAlive`).
+  func supportsCloudIphoneKeepOn(sessionId: String) -> Bool {
+    supportsChatRemoteAction("cloudPhone.keepAlive", sessionId: sessionId)
+  }
+
+  /// "Keep on": one cheap call to the live phone, which counts as use, so its
+  /// idle stop starts over. It never starts a phone.
+  func keepCloudIphoneOn(sessionId: String) async throws {
+    _ = try await sendCloudIphoneCommand(
+      "cloudPhone.keepAlive",
+      args: [:],
+      sessionId: sessionId,
+      timeoutNanoseconds: Self.cloudIphoneRequestTimeoutNanoseconds
+    )
   }
 
   /// Takes a full-size screenshot and files it in the chat's proof drawer.

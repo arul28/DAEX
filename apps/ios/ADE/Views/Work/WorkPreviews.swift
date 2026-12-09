@@ -2540,7 +2540,7 @@ struct ADEPreviewScreenHost: View {
         extra: #","lastActivityAt":@PERSON,"abilities":["tests","uninstall","storekit","locale","timezone","statusBar","launchEnv","foldBook"],"lacks":["perf","shake","orientation","pinch"],"toolchains":[{"xcode":"27.2","sdk":"iOS 27.2","buildsBeforePhone":false,"lacks":[]}],"chatUse":{"minutes":14.2,"seconds":852,"phones":1},"recent":[{"id":"preview-phone-nomac","startedAt":@UP,"endedAt":null,"minutes":14,"device":"iphone"},{"id":"p0","startedAt":@EARLIER,"endedAt":@EARLIER_END,"minutes":22,"device":"iphone-pro-max","ended":"idle"}]"#
       )
     case .cloudIphoneIdleRevyl:
-      CloudIphoneIdlePreviewHost(phone: #"{"id":"preview-phone-revyl","state":"ready","device":"iphone","readyAt":1765280000000,"idleSeconds":300}"#)
+      CloudIphoneIdlePreviewHost(phone: #"{"id":"preview-phone-revyl","state":"ready","device":"iphone","readyAt":@UP,"idleSeconds":300}"#)
     case .cloudIphoneIdleEnded:
       CloudIphoneIdlePreviewHost(phone: #"{"id":"preview-phone-revyl","state":"ended","device":"iphone","endReason":"idle","idleSeconds":300}"#)
     }
