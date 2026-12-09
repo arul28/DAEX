@@ -1117,7 +1117,7 @@ func accountCloudEventsHaveVisibleRow(_ events: [ChatThreadLiveEvent]) -> Bool {
          .interruptReceipt, .queueReordered, .commandLifecycle, .claudeGoalUpdated, .claudeGoalCleared,
          .goalUpdated, .goalCleared, .activity, .stepBoundary, .todoUpdate, .subagentProgress,
          .scheduledWorkUpdate, .transcriptRetraction, .toolUseSummary, .codexContextCompaction,
-         .codexSafetyBuffering, .codexModerationMetadata, .turnDiagnostics, .codexSleep, .turnHealth,
+         .codexSafetyBuffering, .codexModerationMetadata, .turnDiagnostics, .codexSleep, .turnHealth, .turnResumable,
          .codexThreadDeleted, .sources, .promptSuggestion, .unknown:
       continue
     }

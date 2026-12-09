@@ -768,7 +768,9 @@ function formatXcodeBuildFailure(error: unknown, context: { projectPath: string;
       `Project: ${context.projectPath}`,
       `Scheme: ${context.scheme}`,
       logPath ? `Full build log: ${logPath}` : null,
-      "Next action: Read the end of the full build log for the step it stopped on, then launch again (what compiled is kept).",
+      // No log could be written: the end of what it printed, here instead.
+      !logPath && output.trim() ? `Last output:\n${output.trim().split("\n").slice(-20).join("\n")}` : null,
+      `Next action: Read ${logPath ? "the end of the full build log" : "the last output"} for the step it stopped on, then launch again (what compiled is kept).`,
     ].filter(Boolean).join("\n"));
   }
   const summary = buildFailureSummary(output);
@@ -823,13 +825,16 @@ class StalledCommandError extends Error {
 function runStreamedCommand(command: string, args: string[], options: { cwd?: string; env?: NodeJS.ProcessEnv; stallTimeoutMs?: number; logPath?: string }): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     let log: fs.WriteStream | null = null;
+    // A log that could not be written is never named in the error: its output tail is shown instead.
+    let logFailed = false;
     if (options.logPath) {
       try {
         fs.mkdirSync(path.dirname(options.logPath), { recursive: true });
         log = fs.createWriteStream(options.logPath, { flags: "w" });
-        log.on("error", () => { log = null; });
+        log.on("error", () => { log = null; logFailed = true; });
       } catch {
         log = null;
+        logFailed = true;
       }
     }
     const child = spawn(command, args, { cwd: options.cwd, env: options.env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
@@ -847,16 +852,29 @@ function runStreamedCommand(command: string, args: string[], options: { cwd?: st
     const stallTimer = options.stallTimeoutMs
       ? setInterval(() => {
         if (Date.now() - lastOutputAt < options.stallTimeoutMs!) return;
+        if (stalled) return;
         stalled = true;
         terminateProcessTree(child, "SIGTERM");
         setTimeout(() => { if (child.exitCode === null) terminateProcessTree(child, "SIGKILL"); }, 10_000).unref?.();
+        // A tool xcodebuild left behind can hold its output pipes open, so
+        // `close` never comes: end the command anyway, or its launch lock and
+        // DerivedData claim stay held.
+        setTimeout(() => {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          finish(Object.assign(new StalledCommandError(`Command failed: ${command} ${args.join(" ")}`), { code: child.exitCode, signal: child.signalCode, killed: true }));
+        }, 20_000).unref?.();
       }, STALL_CHECK_MS)
       : null;
     stallTimer?.unref?.();
+    let finished = false;
     const finish = (error: Error | null) => {
+      if (finished) return;
+      finished = true;
       if (stallTimer) clearInterval(stallTimer);
       log?.end();
-      if (error) reject(Object.assign(error, { stdout: stdout.slice(-STREAMED_OUTPUT_KEEP_CHARS), stderr: stderr.slice(-STREAMED_OUTPUT_KEEP_CHARS), ...(options.logPath ? { logPath: options.logPath } : {}) }));
+      const logPath = options.logPath && !logFailed ? { logPath: options.logPath } : {};
+      if (error) reject(Object.assign(error, { stdout: stdout.slice(-STREAMED_OUTPUT_KEEP_CHARS), stderr: stderr.slice(-STREAMED_OUTPUT_KEEP_CHARS), ...logPath }));
       else resolve({ stdout, stderr });
     };
     child.on("error", (error) => finish(error));

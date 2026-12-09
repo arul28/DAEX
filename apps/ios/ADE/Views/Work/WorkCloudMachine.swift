@@ -114,7 +114,8 @@ func wakeCloudLaneComputer(fleetKey: String, sync: SyncService) {
     await cloudNotePersonStart(fleetKey: fleetKey, sync: sync)
     if fleetKey == sync.focusedMachineKey {
       // The phone's own link wakes and comes back through its own path; the fleet never dials it.
-      _ = await sync.wakeFocusedCloudMachineIfAsleep()
+      // A button press is the person's start, so it ends their earlier Disconnect.
+      _ = await sync.wakeFocusedCloudMachineForPerson()
     } else {
       _ = await sync.machineFleet?.connect(machineKey: fleetKey, timeout: .seconds(150))
     }

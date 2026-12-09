@@ -206,7 +206,8 @@ export function isEntrypointSupervisorRunningForSocket(
       const pid = Number(entry);
       if (pid === process.pid) continue;
       const line = readCommandLine(procRoot, pid);
-      if (!line || !line.includes(TEMPLATE_ENTRYPOINT)) continue;
+      // The supervisor itself, never a reader or editor of its script (`tail -f …`).
+      if (!line || !isEntrypointSupervisorCommandLine(line, "linux")) continue;
       const procAdeHome = readProcEnvVar(procRoot, pid, "ADE_HOME")
         ?? resolveDefaultAdeHome(null, readProcEnvVar(procRoot, pid, "HOME") ?? homeDir);
       const expectedSocket = path.join(procAdeHome, "sock", "ade.sock");
@@ -218,10 +219,15 @@ export function isEntrypointSupervisorRunningForSocket(
     const env = options.env ?? process.env;
     if (env[ENTRYPOINT_SUPERVISOR_ENV]?.trim() !== "entrypoint") return false;
     const homeDir = options.homeDir ?? os.homedir();
-    const expectedAdeHome = env.ADE_HOME?.trim() || resolveDefaultAdeHome(null, homeDir);
-    if (!isSameServeSocketPath(path.join(expectedAdeHome, "sock", "ade.sock"), socketPath)) return false;
+    // The supervisor serves the machine's default home. A command that inherited
+    // its marker but points ADE_HOME elsewhere (an isolated home) is not served
+    // by it, so its own start must spawn.
+    const supervisedAdeHome = resolveDefaultAdeHome(null, homeDir);
+    const ownAdeHome = env.ADE_HOME?.trim();
+    if (ownAdeHome && !isSameServeSocketPath(path.join(ownAdeHome, "sock", "ade.sock"), path.join(supervisedAdeHome, "sock", "ade.sock"))) return false;
+    if (!isSameServeSocketPath(path.join(supervisedAdeHome, "sock", "ade.sock"), socketPath)) return false;
     const table = psTable(options.spawnSync ?? spawnSync);
-    return table.list().some((row) => row.pid !== process.pid && row.line.includes(MAC_SUPERVISOR));
+    return table.list().some((row) => row.pid !== process.pid && isEntrypointSupervisorCommandLine(row.line, "darwin"));
   }
   return false;
 }

@@ -1282,13 +1282,24 @@ export async function routeComputerMessages(request: Request, env: CloudEnv, com
     if (request.method !== "GET") return messageNotFound();
     // Queued messages and ones this computer claimed but never finished (a restart mid-send), oldest first.
     // A move of this computer holds its queued ones: the new computer sends them (`moves.ts`).
-    const rows = (await env.DB.prepare(`
+    const page = async (offset: number): Promise<ChatMessageRow[]> => (await env.DB.prepare(`
       select * from cloud_chat_messages where instance_id = ? and user_id = ? and via_launch = 0 and state in ${OPEN_STATES}
         and not (state = 'queued' and ${MOVE_HOLDS_MESSAGES_SQL})
-      order by created_at, seq limit ?
-    `).bind(computer.instance_id, computer.user_id, CLOUD_CHAT_MESSAGES_LIST_MAX).all<ChatMessageRow>()).results ?? [];
+      order by created_at, seq limit ? offset ?
+    `).bind(computer.instance_id, computer.user_id, CLOUD_CHAT_MESSAGES_LIST_MAX, offset).all<ChatMessageRow>()).results ?? [];
+    const rows = await page(0);
+    // Wakes an older DAEX here can't take stay queued (below): page past them, a few pages at most,
+    // so the person's own messages behind them still reach this computer.
+    if (!handlesRemoteWakes) {
+      for (let pages = 1, last = rows.length; pages < 5 && last === CLOUD_CHAT_MESSAGES_LIST_MAX; pages += 1) {
+        const more = await page(pages * CLOUD_CHAT_MESSAGES_LIST_MAX);
+        rows.push(...more);
+        last = more.length;
+      }
+    }
     const sendable: Array<{ row: ChatMessageRow; body: MessageBody }> = [];
     for (const row of rows) {
+      if (sendable.length >= CLOUD_CHAT_MESSAGES_LIST_MAX) break;
       const body = await openBody(keys, row);
       if (needsControls(body)) {
         if (row.state === "queued") await failForControls(env, computer, row, now);

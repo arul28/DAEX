@@ -549,13 +549,16 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
           grant.usedAt = now();
           saveMovedParentGrants();
         }
+        // The child may have run on a third machine (the source only forwarded
+        // it): the completion's own machine wins over the grant's.
+        const childMachineName = wake.spawnCompletion.childMachineName?.trim() || grant.sourceMachineName;
         const readHint = isBotAskChildSessionId(wake.childSessionId)
           ? null
-          : `daex chat read ${wake.childSessionId} --machine ${JSON.stringify(grant.sourceMachineName)}`;
+          : `daex chat read ${wake.childSessionId} --machine ${JSON.stringify(childMachineName)}`;
         return await deliverLocally(parentChatSessionId, {
           ...wake,
-          wakeText: readHint ? `${wake.wakeText}\n(It ran on ${grant.sourceMachineName}. Read it with: ${readHint})` : wake.wakeText,
-          spawnCompletion: { ...wake.spawnCompletion, childMachineName: grant.sourceMachineName },
+          wakeText: readHint ? `${wake.wakeText}\n(It ran on ${childMachineName}. Read it with: ${readHint})` : wake.wakeText,
+          spawnCompletion: { ...wake.spawnCompletion, childMachineName },
         }, grant.parentScope);
       }
       // A child this brain does not know YET is not refused: its create may
@@ -567,10 +570,17 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     // A child of a parent that moved here may report with the move's forwarding
     // token instead of its own (its machine names the moved parent that way):
     // a grant from that same machine vouches for it.
-    const tokenOk = Boolean(child && wakeToken && (tokensMatch(child.wakeToken, wakeToken)
-      || movedParentGrants.some((grant) => grant.parentChatSessionId === parentChatSessionId
+    const vouching = child && wakeToken && !tokensMatch(child.wakeToken, wakeToken)
+      ? movedParentGrants.find((grant) => grant.parentChatSessionId === parentChatSessionId
         && grant.sourceMachineKey === child.machineKey
-        && tokensMatch(grant.wakeToken, wakeToken))));
+        && tokensMatch(grant.wakeToken, wakeToken))
+      : undefined;
+    const tokenOk = Boolean(child && wakeToken && (vouching || tokensMatch(child.wakeToken, wakeToken)));
+    // A grant still in use stays fresh, like a child record: it must not age out under live reports.
+    if (vouching && now() - vouching.usedAt > REMOTE_CHILD_TOUCH_MS) {
+      vouching.usedAt = now();
+      saveMovedParentGrants();
+    }
     if (!wake || !child || !wakeToken || !tokenOk) {
       logger?.warn("cross_scope_chats.remote_wake_refused", {
         parentChatSessionId,

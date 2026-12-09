@@ -243,7 +243,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
   async function calledThrough(phone: CloudPhoneHeld, first: NomacAnswer, doing: string, by: number): Promise<NomacAnswer> {
     let answer = first;
     while (answer.status === 200 && answer.body?.state === "running" && typeof answer.body.id === "string") {
-      if (Date.now() >= by) throw new CloudPhoneError(`${doing} is still running after 15 minutes.`, "tool_timeout");
+      if (Date.now() >= by) throw new CloudPhoneError(`${doing} is still running at its time limit.`, "tool_timeout");
       await sleep(CALL_POLL_MS);
       answer = await nomac(phone, "GET", `/calls/${encodeURIComponent(answer.body.id)}`);
     }
@@ -293,9 +293,14 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     if (BUILD_JOB_TOOLS.has(name)) {
       const previous = runningJobs.get(phone.phoneId);
       if (previous) {
-        runningJobs.delete(phone.phoneId);
+        // Ownership moves only once the cancel went through: a build whose cancel
+        // failed keeps its follower (and stays stoppable), and this one waits.
         const cancelled = await cancelJob(phone, previous);
         ctx.logger?.info?.("cloud_phone.previous_job_cancelled", { tool: name, cancelled });
+        if (!cancelled) {
+          throw new CloudPhoneError("The phone's previous build is still running and could not be stopped. Try again in a moment, or stop the phone.", "build_busy");
+        }
+        if (runningJobs.get(phone.phoneId) === previous) runningJobs.delete(phone.phoneId);
       }
     }
     let answer = await nomac(phone, "POST", `/tools/${name}`, args, newKey());
@@ -459,8 +464,10 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     async cancelRunningJob(phone) {
       const job = runningJobs.get(phone.phoneId);
       if (!job) return false;
-      runningJobs.delete(phone.phoneId);
-      return cancelJob(phone, job);
+      const cancelled = await cancelJob(phone, job);
+      // Still followed (and cancelled when its follower gives up) unless the cancel went through.
+      if (cancelled && runningJobs.get(phone.phoneId) === job) runningJobs.delete(phone.phoneId);
+      return cancelled;
     },
 
     async run(phone, input) {

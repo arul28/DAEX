@@ -6982,6 +6982,8 @@ type ManagedChatSession = {
   rerunToken?: symbol | null;
   /** The `sequence` of the last `user_message` committed to the transcript. */
   lastUserMessageSequence?: number;
+  /** The last user message a person wrote (not a scout answer, wake or resume): what a declined card waits on. */
+  lastPersonMessageSequence?: number;
   summaryInFlight: boolean;
   activeAssistantMessageId: string | null;
   lastActivitySignature: string | null;
@@ -27795,7 +27797,11 @@ export function createAgentChatService(args: {
   const claimPendingTurnStartHandle = (sessionId: string): PendingTurnStartHandle => {
     const token = Symbol("pendingTurnStart");
     let release!: () => void;
-    const settled = new Promise<void>((resolve) => { release = resolve; });
+    const own = new Promise<void>((resolve) => { release = resolve; });
+    // Two sends released by one start can both claim: the later entry then also
+    // waits on the earlier one, so a start still before dispatch stays tracked.
+    const earlier = pendingTurnStarts.get(sessionId);
+    const settled = earlier ? Promise.all([earlier.settled, own]).then(() => undefined) : own;
     pendingTurnStarts.set(sessionId, { token, settled, release });
     let released = false;
     return {
@@ -30608,7 +30614,10 @@ export function createAgentChatService(args: {
 
     const timestamp = nowIso();
     const sequence = ++managed.eventSequence;
-    if (storedEvent.type === "user_message") managed.lastUserMessageSequence = sequence;
+    if (storedEvent.type === "user_message") {
+      managed.lastUserMessageSequence = sequence;
+      if (isPersonAuthoredUserMessage(storedEvent.metadata)) managed.lastPersonMessageSequence = sequence;
+    }
     const storedEnvelope: AgentChatEventEnvelope = {
       sessionId: managed.session.id,
       timestamp,
@@ -102985,9 +102994,10 @@ ${schedule.prompt}`
      * or null when this service holds no such chat: a caller marks "the person
      * has spoken since" by comparing two reads.
      */
+    /** The last message the person wrote (scout answers, wakes and resumes don't count). */
     getUserMessageSequence: (sessionId: string): number | null => {
       const managed = managedSessions.get(sessionId);
-      return managed ? managed.lastUserMessageSequence ?? 0 : null;
+      return managed ? managed.lastPersonMessageSequence ?? 0 : null;
     },
     // A caller's request, never `automatic`: only this service starts those.
     regenerateSessionMetadata: (args: AgentChatRegenerateSessionMetadataArgs) => {

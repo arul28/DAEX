@@ -315,7 +315,10 @@ struct CloudLaneStatusSheet: View {
     var id: String { "\(instanceId)|\(question.id)" }
   }
 
-  private var instance: CloudServerInstance? { syncService.cloudServerInstance(fleetKey: fleetKey) }
+  /// A deleted computer's saved key whose replacement is still starting reads the replacement (as the chat's lines do).
+  private var instance: CloudServerInstance? {
+    syncService.cloudServerInstance(fleetKey: fleetKey) ?? syncService.cloudLaneReplacementInstance(fleetKey: fleetKey)
+  }
   private var laneName: String { instance?.laneName ?? "this lane" }
 
   @Environment(\.cloudLaneStatusReader) private var statusReader

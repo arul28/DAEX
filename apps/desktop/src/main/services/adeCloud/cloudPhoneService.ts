@@ -91,7 +91,7 @@ import { findElement, parseScreenText, readTarget, stepWords } from "./cloudPhon
 import type { CloudPhoneBuildProgress } from "./cloudPhoneDriver";
 import { createDemoEngineSet, type DemoEngineSet } from "../demoVideo/demoEngines";
 import type { Logger } from "../logging/logger";
-import { demoLengths, produceDemoVideo } from "../demoVideo/demoRenderService";
+import { DemoRecordingUnusableError, demoLengths, produceDemoVideo } from "../demoVideo/demoRenderService";
 import { demoRecordingKey, demoTrackRegistry } from "../demoVideo/demoTrackRegistry";
 import { demoProofSentence } from "../../../shared/demoVideo/demoProofText";
 import type { DemoArtifactMetadata } from "../../../shared/demoVideo/demoContract";
@@ -669,8 +669,17 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     try {
       const produced = await produceDemoVideo({ rawPath, outputPath, track: demoTrack, plain: false, engines: demoEngines().engines(), logger: demoLogger });
       if (path.resolve(produced.path) !== path.resolve(rawPath)) fs.rmSync(rawPath, { force: true });
-      return { path: produced.path, demo: produced.metadata };
+      // A MOV filed as it came (no engine rendered it) keeps its own container name.
+      let filed = produced.path;
+      if (produced.engine === null && path.extname(rawPath).toLowerCase() === ".mov" && filed.toLowerCase().endsWith(".mp4")) {
+        const movPath = `${filed.slice(0, -4)}.mov`;
+        fs.renameSync(filed, movPath);
+        filed = movPath;
+      }
+      return { path: filed, demo: produced.metadata };
     } catch (error) {
+      // An empty or unfinished movie is never proof: the caller reports it failed.
+      if (error instanceof DemoRecordingUnusableError) throw error;
       deps.logger?.warn?.("cloud_phone.demo_failed", { error: error instanceof Error ? error.message : String(error) });
       return { path: fs.existsSync(rawPath) ? rawPath : outputPath, demo: null };
     }
@@ -1504,7 +1513,14 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       const rawPath = path.join(os.tmpdir(), `ade-cloud-iphone-${stamp}-raw.${extension}`);
       const target = path.join(os.tmpdir(), `ade-cloud-iphone-${stamp}.mp4`);
       fs.writeFileSync(rawPath, video.bytes);
-      const made = await demoOfRecording(rawPath, target, track, stoppedAtMs);
+      let made: { path: string; demo: DemoArtifactMetadata | null };
+      try {
+        made = await demoOfRecording(rawPath, target, track, stoppedAtMs);
+      } catch (error) {
+        if (!(error instanceof DemoRecordingUnusableError)) throw error;
+        fs.rmSync(rawPath, { force: true });
+        return { ...answer, failed: true, text: `${answer.text}\n\n${error.message}`, path: null, artifactId: null };
+      }
       const caption = textArg(args?.caption, "caption", 300) ?? `${BRAND.CLOUD_NAME} iPhone recording`;
       const artifactId = args?.noProof === true ? null : fileProof(proof, args ?? {}, {
         kind: "video_recording",

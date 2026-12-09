@@ -11495,6 +11495,10 @@ final class SyncService: ObservableObject {
       // This deliberately runs even when an attempt claims to be in flight —
       // after a suspension that attempt is almost certainly a zombie from
       // before it, and honoring it is what made foreground a no-op.
+      // Saved transcripts read at once; the stale socket may still read
+      // connected here, so the call after the replace covers the focused chat
+      // (an in-flight read makes it a no-op).
+      refreshOpenSavedCloudChatTranscripts()
       await reconnectIfPossible(replaceSuspendedSession: true)
       refreshOpenSavedCloudChatTranscripts()
       return
@@ -11513,6 +11517,9 @@ final class SyncService: ObservableObject {
         )
       }
       lastError = nil
+      // Any open fleet cloud chat whose computer is asleep still reads from the
+      // account, at once rather than after the round trips below.
+      refreshOpenSavedCloudChatTranscripts()
       // Five independent host round trips. Run serially they made a warm
       // foreground feel slower than a cold start, because the user waited out
       // the sum of all five. Nothing here feeds anything else — the presence
@@ -11536,8 +11543,6 @@ final class SyncService: ObservableObject {
         foreignLaunchRefresh
       )
       flushPendingOperationsAndScheduleRetry()
-      // Any open fleet cloud chat whose computer is asleep still reads from the account.
-      refreshOpenSavedCloudChatTranscripts()
       return
     }
 
@@ -11553,8 +11558,8 @@ final class SyncService: ObservableObject {
         publishReconnectStarted(profile: profile)
       }
     }
-    await reconnectIfPossible()
     refreshOpenSavedCloudChatTranscripts()
+    await reconnectIfPossible()
   }
 
   func pairAndConnect(
@@ -33685,6 +33690,17 @@ extension SyncService {
     guard connectionState != .connected,
           connectionState != .connecting || automaticReconnectRefused else { return }
     await reconnectIfPossible(userInitiated: true)
+  }
+
+  /// The person's own Wake, Start Mac or Try again on the focused ADE Cloud
+  /// computer: like Connect, it ends their earlier Disconnect, then wakes it.
+  /// Passive reconnects never come here and stay paused.
+  func wakeFocusedCloudMachineForPerson() async -> Bool {
+    if let key = focusedMachineKey, cloudMachineFleetKeys.contains(key), connectionState != .connected {
+      setAutoReconnectPausedByUser(false)
+      allowAutoReconnect = true
+    }
+    return await wakeFocusedCloudMachineIfAsleep()
   }
 
   /// The focused computer is an ADE Cloud computer that is asleep: wake it

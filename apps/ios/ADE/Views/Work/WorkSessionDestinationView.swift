@@ -613,6 +613,9 @@ struct WorkSessionDestinationView: View {
   @State var lastArtifactRefreshAt = Date.distantPast
   @State var initialLoadCompleted = false
   @State var openingLoadInFlight = false
+  /// A load with a live link ended its bounded hydrate with no session row:
+  /// the link names no chat there, so an awake computer shows unavailable.
+  @State var liveSessionLookupFoundNothing = false
   @State var handledOpeningPromptKey: String?
   @State var stagedOpeningPromptKey: String?
   @State var composerDraftRestore: WorkChatComposerDraftRestore?
@@ -2703,12 +2706,24 @@ struct WorkSessionDestinationView: View {
           message: "This chat wasn't saved to your phone before its \(Brand.cloudName) computer was deleted."
         )
       case .awake:
-        ADEEmptyStateView(
-          symbol: "icloud",
-          title: "Connecting to computer…",
-          message: "This lane's \(Brand.cloudName) computer is awake. Loading this chat."
-        ) {
-          ProgressView().controlSize(.regular).padding(.top, 4)
+        if liveSessionLookupFoundNothing, !openingLoadInFlight {
+          // The live computer's bounded lookup ended with no such chat (a stale link).
+          ADEEmptyStateView(
+            symbol: "bubble.left.and.bubble.right",
+            title: "Session unavailable",
+            message: "This session is no longer cached on the phone. Reconnect and refresh Work to restore it."
+          ) {
+            Button("Try again") { Task { await load() } }
+              .buttonStyle(ADEKitButtonStyle())
+          }
+        } else {
+          ADEEmptyStateView(
+            symbol: "icloud",
+            title: "Connecting to computer…",
+            message: "This lane's \(Brand.cloudName) computer is awake. Loading this chat."
+          ) {
+            ProgressView().controlSize(.regular).padding(.top, 4)
+          }
         }
       }
     }
@@ -3400,6 +3415,8 @@ struct WorkSessionDestinationView: View {
         // Hydrate it from the host instead of flashing "Session unavailable".
         if let hydrated = await syncService.ensureSessionRowHydrated(sessionId: sessionId) {
           session = hydrated
+        } else {
+          liveSessionLookupFoundNothing = true
         }
       }
       lastSessionRowRefreshAt = Date()
