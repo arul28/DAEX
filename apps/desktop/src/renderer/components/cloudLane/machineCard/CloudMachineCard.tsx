@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useState } from "react";
 import { ArrowSquareOut, ArrowsOutLineVertical, Broom, CheckCircle, Clock, Cloud, Cpu, Desktop, Moon, Package, SunHorizon, Trash, Warning, WarningOctagon } from "@phosphor-icons/react";
 import {
   cloudCatalogOf,
@@ -23,6 +23,7 @@ import { useCloudMachines } from "../../remoteTargets/useCloudMachines";
 import { useCloudComputerStatus, useOpenOnlyLivePoll } from "../useCloudComputerStatus";
 import { CloudSizeIcon } from "../../remoteTargets/cloudBrand";
 import type { CloudLanePower, CloudLaneStatusLine, CloudLaneStatusModel } from "../cloudLaneStatus";
+import { formatUptime } from "../cloudLaneStatus";
 import { heldIdleEntry, heldIdleSentences } from "../cloudIdleHeld";
 import {
   clearableGbOf,
@@ -52,13 +53,14 @@ import {
   CardButton,
   CardFooter,
   CopyValue,
-  CostRow,
+  DiskLegend,
   DuskHeader,
   HairlineRow,
   Inspector,
   InspectorGroup,
+  StatGrid,
   TelemetryStrip,
-  type CostCell,
+  type StatTile,
 } from "./CloudMachineCardParts";
 import { AppleGlyph, LinuxGlyph } from "./CloudOsBadge";
 
@@ -110,22 +112,22 @@ function cloudMachineIdentity(facts: CloudMachineFacts) {
   };
 }
 
-/** The card's header and live strip: the shared hero of every surface. `diskParts`: the hairline of what uses the disk (a surface that shows its own breakdown leaves it out). */
+/** The card's header and live strip: the shared hero of every surface. `diskParts`: the legend of what uses the disk (a surface that shows its own breakdown leaves it out). */
 function CloudMachineHero({
   facts,
   now,
   onRefresh,
   refreshing,
   diskParts = true,
-  storageActions = null,
+  onClearCaches = null,
 }: {
   facts: CloudMachineFacts;
   now: number;
   onRefresh?: () => void;
   refreshing?: boolean;
   diskParts?: boolean;
-  /** Clear caches and Grow disk, at the end of the disk's line. */
-  storageActions?: ReactNode;
+  /** Clear caches, on the clearable part of the disk's legend. */
+  onClearCaches?: (() => void) | null;
 }) {
   const identity = cloudMachineIdentity(facts);
   const awake = facts.power === "awake";
@@ -157,29 +159,29 @@ function CloudMachineHero({
         onRefresh={onRefresh}
         refreshing={refreshing}
       />
-      <CloudMachineStrip facts={facts} gauges={gauges} now={now} diskParts={diskParts} storageActions={storageActions} />
+      <CloudMachineStrip facts={facts} gauges={gauges} now={now} diskParts={diskParts} onClearCaches={onClearCaches} />
     </>
   );
 }
 
-/** A disk part's short name, so the parts and the disk's actions share one line. */
+/** A disk part's short name, so four parts fit one even row. */
 const DISK_PART_SHORT: Partial<Record<DiskSegment["kind"], string>> = { repository: "Repo", dependencies: "Deps", caches: "Caches" };
+const diskPartName = (part: DiskSegment) => DISK_PART_SHORT[part.kind] ?? part.label;
 
-/** The 3-up strip, and under it what uses the disk on one line, with Clear caches and Grow disk at its end. */
-function CloudMachineStrip({ facts, gauges, now, diskParts, storageActions }: { facts: CloudMachineFacts; gauges: TelemetryGauge[]; now: number; diskParts: boolean; storageActions: ReactNode }) {
+/** The 3-up strip, and under it what uses the disk: one even column per part, Clear on the caches. */
+function CloudMachineStrip({ facts, gauges, now, diskParts, onClearCaches }: { facts: CloudMachineFacts; gauges: TelemetryGauge[]; now: number; diskParts: boolean; onClearCaches: (() => void) | null }) {
   const disk = gauges.find((gauge) => gauge.key === "disk");
-  const parts = diskParts ? disk?.segments ?? [] : [];
-  const shown = parts.slice(0, 4).map((part) => `${DISK_PART_SHORT[part.kind] ?? part.label} ${gbNumber(part.gb)}`);
+  const parts = diskParts ? (disk?.segments ?? []).slice(0, 4) : [];
+  const clearable = parts.filter((part) => part.clearable).reduce((total, part) => total + part.gb, 0);
   return (
     <div className="adecm-body-block adecm-strip-block">
       <TelemetryStrip gauges={gauges} />
-      {shown.length || storageActions ? (
-        <HairlineRow
-          parts={shown.length ? [`${shown.join(" · ")} GB`] : []}
-          title={parts.map((part) => `${part.label}: ${gbNumber(part.gb)} GB${part.clearable ? " (safe to clear)" : ""}`).join("\n") || undefined}
-          aside={storageActions ? <span className="adecm-hairline-actions">{storageActions}</span> : null}
-        />
-      ) : null}
+      <DiskLegend
+        parts={parts}
+        nameOf={diskPartName}
+        onClear={onClearCaches}
+        clearTitle={`Delete ${gbNumber(clearable)} GB of package and build caches`}
+      />
       {facts.os === "mac" && facts.power === "asleep" && facts.box?.mac?.drive ? (
         <HairlineRow parts={[macVaultLine(facts.box.mac.drive, now)]} />
       ) : null}
@@ -311,15 +313,16 @@ export function CloudMachineCard({
   })();
   const runway = awake && credits ? runwayText(credits.leftMilli, rateMilliPerHour) : null;
 
-  // The cost row: the rate, this run (or this period while it rests), the credits left.
-  const cells: CostCell[] = [];
+  // The cost tiles, in the live strip's three columns: the rate, this run (or this period while it rests), the credits left.
+  const cells: StatTile[] = [];
   if (rate) {
     cells.push({
       key: "rate",
       // Waking, queued or stopping, the value is the phase's price sentence, not a rate.
       label: facts.power === "asleep" ? (mac ? "While stopped" : "While asleep") : awake ? "Rate now" : "Now",
-      value: rate.rate,
-      struck: rate.struck,
+      value: rate.struck ? <>{rate.rate} <s title="The other price">{rate.struck}</s></> : rate.rate,
+      ratio: null,
+      sub: awake ? (mac ? "while it is on" : "while awake") : undefined,
       lamp: rate.reduced,
     });
   }
@@ -329,16 +332,19 @@ export function CloudMachineCard({
       label: status?.runCost?.estimated || !status?.runCost ? "This run (estimate)" : "This run",
       value: <TickingRunCost status={status} awakeSince={awakeSince} rateMilliPerHour={rateMilliPerHour} words={words} />,
       title: box?.usedMilli != null ? `${words.milli(box.usedMilli)} used by this computer this period` : undefined,
+      ratio: null,
+      sub: awakeSince != null ? `over ${formatUptime(Math.max(0, now - awakeSince))}` : undefined,
       lamp: rate?.reduced === true,
     });
   } else if (box?.usedMilli != null) {
-    cells.push({ key: "period", label: "This period", value: words.milli(box.usedMilli), title: "Used by this computer this period" });
+    cells.push({ key: "period", label: "This period", value: words.milli(box.usedMilli), ratio: null, sub: "by this computer", title: "Used by this computer this period" });
   }
   if (credits) {
     cells.push({
       key: "credits",
-      label: runway ? `${runway} at this rate` : credits.periodText,
-      value: `${credits.left} left`,
+      label: "Credits left",
+      value: credits.left,
+      sub: runway ? `${runway} at this rate` : credits.periodText,
       title: [credits.periodText, runway ? `${runway} left at this rate` : null].filter(Boolean).join(" · "),
       ratio: credits.ratio,
       tone: credits.tone,
@@ -354,14 +360,9 @@ export function CloudMachineCard({
   const restingSummary = model.resting
     ? model.restingLines.filter((line) => line.key === "kept" || line.key === "start").map((line) => line.text.replace(/\.$/, ""))
     : [];
-  // The disk's own actions sit at the end of its line, unless the disk banner already offers them.
+  // Clear sits on the caches in the disk's legend and Grow disk in the dock, unless the disk banner already offers both.
   const clearOffer = !mac && clearable > 0 && actions.onClearCaches ? actions.onClearCaches : undefined;
-  const storageActions = diskAlert || (!clearOffer && !actions.onGrowDisk) ? null : (
-    <>
-      {clearOffer ? <CardButton data-size="sm" onClick={clearOffer} title="Deletes package and build caches"><Broom size={12} aria-hidden="true" />Clear {gbNumber(clearable)} GB</CardButton> : null}
-      {actions.onGrowDisk ? <CardButton data-size="sm" onClick={actions.onGrowDisk}><ArrowsOutLineVertical size={12} aria-hidden="true" />Grow disk</CardButton> : null}
-    </>
-  );
+  const growInDock = diskAlert ? undefined : actions.onGrowDisk;
   const work = box?.laneWork ?? null;
   const ignored = box?.ignoredFiles ?? null;
   // Built on the click, with the clock of that moment.
@@ -386,7 +387,7 @@ export function CloudMachineCard({
 
   return (
     <div className="adecm-card" data-os={facts.os}>
-      <CloudMachineHero facts={facts} now={now} onRefresh={onRefresh} refreshing={refreshing} storageActions={storageActions} />
+      <CloudMachineHero facts={facts} now={now} onRefresh={onRefresh} refreshing={refreshing} onClearCaches={diskAlert ? null : clearOffer ?? null} />
       <div className="adecm-body">
         {model.setup ? <AlertBanner id="setup" tone="info" icon={<Cloud size={13} weight="bold" />} title="Setting up the lane" detail={model.setup} /> : null}
         {model.job ? (
@@ -436,7 +437,17 @@ export function CloudMachineCard({
         {(rail ? notes.slice(1) : notes).map((line) => <HairlineRow key={line.key} parts={[line.text]} />)}
         {awake && model.stops ? <HairlineRow parts={[model.stops]} /> : null}
         {restingSummary.length ? <HairlineRow parts={restingSummary} /> : null}
-        <CostRow cells={cells} note={rate?.note ?? null} onManageAds={view?.available ? actions.onManageAds ?? null : null} />
+        <StatGrid tiles={cells} label="Cost" />
+        {rate?.note || (view?.available && actions.onManageAds) ? (
+          <HairlineRow
+            parts={[rate?.note]}
+            aside={view?.available && actions.onManageAds ? (
+              <CardButton variant="link" onClick={actions.onManageAds} aria-label={`Manage ads in Settings, ${BRAND.CLOUD_NAME}`}>
+                Manage ads <ArrowSquareOut size={10} weight="bold" aria-hidden="true" />
+              </CardButton>
+            ) : null}
+          />
+        ) : null}
         {work && !work.unpushed ? (
           <div className="adecm-safe" title={`Checked ${formatAgo(work.checkedAt, now)}`}>
             <CheckCircle size={13} weight="fill" aria-hidden="true" />
@@ -486,6 +497,7 @@ export function CloudMachineCard({
           ) : (
             <>
               {actions.onResize ? <CardButton onClick={actions.onResize}><Cpu size={13} aria-hidden="true" />Resize</CardButton> : null}
+              {growInDock ? <CardButton onClick={growInDock}><ArrowsOutLineVertical size={13} aria-hidden="true" />Grow disk</CardButton> : null}
               {awake && actions.onSleep ? (
                 <CardButton onClick={actions.onSleep}><Moon size={13} aria-hidden="true" />Sleep now</CardButton>
               ) : startable && actions.onWake ? (

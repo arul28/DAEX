@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowSquareOut, Check, Minus, Stop, Warning } from "@phosphor-icons/react";
+import { ArrowSquareOut, Check, Clock, Minus, Stop, Warning } from "@phosphor-icons/react";
 import type { OpenProjectBinding } from "../../../shared/types";
 import {
   CLOUD_PHONE_MAX_MINUTES,
@@ -31,7 +31,6 @@ import { reportCloudPollFailure } from "../cloudLane/cloudPollFailures";
 import { formatUptime } from "../cloudLane/cloudLaneStatus";
 import {
   ActionDock,
-  AlertBanner,
   CardButton,
   CardFooter,
   CopyValue,
@@ -39,16 +38,14 @@ import {
   HairlineRow,
   Inspector,
   InspectorGroup,
-  Meter,
-  CostRow,
-  type CostCell,
+  StatGrid,
+  type StatTile,
 } from "../cloudLane/machineCard/CloudMachineCardParts";
 import { PhoneDeviceGlyph } from "../cloudLane/machineCard/CloudOsBadge";
 import {
   countdownText,
   PHONE_ABILITY_LABELS,
   PHONE_ABILITY_ORDER,
-  phoneAbilityLine,
   ratePerText,
   cloudRateOf,
   type CloudRateModel,
@@ -304,23 +301,49 @@ function CloudIphoneCard({
     ? cloudRateOf(livePrice, view, words, "min", priceWords?.reason ?? null)
     : priceWords ? { rate: priceWords.text, struck: null, note: starting ? "Charged once the phone is ready." : priceWords.reason, reduced: false } : null;
 
-  // The cost row: the rate now, the phone time left, and this chat's (or this period's) use.
-  const cells: CostCell[] = [];
-  if (rate) cells.push({ key: "rate", label: starting ? "Once it's ready" : "Rate now", value: rate.rate, struck: rate.struck, lamp: rate.reduced, title: rate.rate });
-  if (left != null && minutes) {
-    cells.push({
-      key: "left",
-      label: `${words.milli(left * words.phoneMilliPerMinute)} at ${ratePerText(words.phoneMilliPerMinute, words, "min")}`,
-      value: `~${left} min left`,
-      ratio: minutes.included > 0 ? Math.max(0, Math.min(1, left / Math.max(1, minutes.included))) : null,
-      tone: left <= 10 ? "crit" : left <= 30 ? "warn" : null,
+  // One even grid of tiles: the session and its idle stop (once ready), the phone time left at the rate, and this chat's (or this period's) use.
+  const idleMinutes = cloudPhoneIdleMinutesOf(phone);
+  const rateText = rate ? `${rate.rate}${rate.struck ? ` (${rate.struck} with no ads)` : ""}` : ratePerText(words.phoneMilliPerMinute, words, "min");
+  const tiles: StatTile[] = [];
+  if (!starting) {
+    tiles.push({
+      key: "session",
+      label: "Session",
+      value: formatUptime(sessionMs),
+      ratio: Math.min(1, sessionMs / maxMs),
+      tone: phone.stopNotice ? "warn" : null,
+      sub: `of ${CLOUD_PHONE_MAX_MINUTES / 60}h max`,
+      title: `A phone runs ${CLOUD_PHONE_MAX_MINUTES / 60} hours at most; a new one starts after (its workspace stays).`,
+    });
+    tiles.push({
+      key: "idle",
+      label: "Idle stop",
+      value: idleLeft == null ? "In use" : idleLeft <= 0 ? "Due now" : `in ${countdownText(idleLeft)}`,
+      ratio: idleLeft == null ? 1 : Math.min(1, idleLeft / idleMs),
+      tone: warn ? "warn" : null,
+      sub: `after ${idleMinutes} min with no input`,
+      title: `It stops after ${idleMinutes} minutes with no command or input. Keep on restarts the count.`,
     });
   }
-  if (status?.chatUse) {
-    cells.push({ key: "chat", label: status.chatUse.phones === 1 ? "In this chat, 1 phone" : `In this chat, ${status.chatUse.phones} phones`, value: formatUptime(status.chatUse.seconds * 1_000) });
-  } else if (minutes) {
-    cells.push({ key: "period", label: `This period, of ${minutes.included} min`, value: `${minutes.used} min used` });
+  if (left != null && minutes) {
+    tiles.push({
+      key: "left",
+      label: "Phone time left",
+      value: `~${left} min`,
+      ratio: minutes.included > 0 ? Math.max(0, Math.min(1, left / Math.max(1, minutes.included))) : null,
+      tone: left <= 10 ? "crit" : left <= 30 ? "warn" : null,
+      sub: `${words.milli(left * words.phoneMilliPerMinute)} · ${rateText}`,
+      title: `${words.milli(left * words.phoneMilliPerMinute)} at ${rateText}`,
+    });
+  } else if (rate) {
+    tiles.push({ key: "rate", label: starting ? "Once it's ready" : "Rate now", value: rate.rate, ratio: null, sub: rate.struck ? `${rate.struck} with no ads` : undefined });
   }
+  if (status?.chatUse) {
+    tiles.push({ key: "chat", label: "In this chat", value: formatUptime(status.chatUse.seconds * 1_000), ratio: null, sub: status.chatUse.phones === 1 ? "1 phone" : `${status.chatUse.phones} phones` });
+  } else if (minutes) {
+    tiles.push({ key: "period", label: "This period", value: `${minutes.used} min used`, ratio: minutes.included > 0 ? Math.min(1, minutes.used / minutes.included) : null, sub: `of ${minutes.included} min` });
+  }
+  const manageAds = view?.available ? () => { onDone(); navigateToAppTarget({ kind: "settings", tab: "ade-cloud", anchor: "cloud-ads" }); } : null;
 
   return (
     <div className="adecm-card" data-testid="cloud-iphone-details">
@@ -330,7 +353,7 @@ function CloudIphoneCard({
         badge={<PhoneDeviceGlyph device={device} size={22} />}
         title={`${BRAND.CLOUD_NAME} iPhone`}
         specs={specs}
-        lane={inUseBy ? `In use by ${inUseBy}` : "One phone for the account"}
+        lane={inUseBy ? `In use by ${inUseBy}` : null}
         run={starting
           ? (phone.queueUntil ? "Waiting for a free phone" : "Starting · ready in under a minute")
           : [driving ? "You're driving" : null, `Up ${formatUptime(sessionMs)}`].filter(Boolean).join(" · ")}
@@ -341,41 +364,30 @@ function CloudIphoneCard({
         onClose={onDone}
       />
       <div className="adecm-body">
-        {phone.stopNotice ? <AlertBanner id="stop-notice" tone="warn" icon={<Warning size={13} weight="fill" />} title={phone.stopNotice} /> : null}
-        <HairlineRow
-          parts={[
-            toolchain ? `Xcode ${toolchain.xcode}` : null,
-            toolchain ? sdkWords : null,
-            toolchain ? (toolchain.buildsBeforePhone ? "Pre-phone builds (0-credit compiles)" : "Builds on the phone") : null,
-          ]}
-          aside={status?.abilities?.length ? <span className="adecm-hairline-text" style={{ flex: "0 1 auto", textAlign: "right" }}>{phoneAbilityLine(status.abilities)}</span> : null}
-        />
-        {!starting ? (
-          <div className="adecm-bars">
-            <div className="adecm-bar" data-tone={phone.stopNotice ? "warn" : undefined} title={`A phone runs ${CLOUD_PHONE_MAX_MINUTES / 60} hours at most; a new one starts after (its workspace stays).`}>
-              <div className="adecm-bar-top"><b className="kit-num" data-face="ui">Session {formatUptime(sessionMs)} / {CLOUD_PHONE_MAX_MINUTES / 60}h max</b></div>
-              <Meter ratio={Math.min(1, sessionMs / maxMs)} tone={phone.stopNotice ? "warn" : null} />
-            </div>
-            <div className="adecm-bar" data-tone={warn ? "warn" : undefined} title={`It stops after ${cloudPhoneIdleMinutesOf(phone)} minutes with no command or input.`}>
-              <div className="adecm-bar-top">
-                <b className="kit-num" data-face="ui">{idleLeft == null ? "Idle stop: in use" : idleLeft <= 0 ? "Idle stop due now" : `Idle stop in ${countdownText(idleLeft)}`}</b>
-              </div>
-              <Meter ratio={idleLeft == null ? 1 : Math.min(1, idleLeft / idleMs)} tone={warn ? "warn" : null} />
-              <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                <small>{cloudPhoneIdleMinutesOf(phone)} min with no input</small>
-                <span className="adecm-grow" />
-                <CardButton data-size="sm" disabled={busy != null} onClick={() => act("keep")}>{busy === "keep" ? "Keeping on…" : "Keep on"}</CardButton>
-              </span>
-            </div>
-          </div>
+        {/* Its coming stop is expected (the time limit, the spend cap): a quiet line, not a box. */}
+        {phone.stopNotice ? <p className="adecm-note" data-tone="warn"><Warning size={12} weight="fill" aria-hidden="true" />{phone.stopNotice}</p> : null}
+        <StatGrid tiles={tiles} label="Phone time" />
+        {rate?.note || manageAds ? (
+          <HairlineRow
+            parts={[rate?.note]}
+            aside={manageAds ? (
+              <CardButton variant="link" onClick={manageAds} aria-label={`Manage ads in Settings, ${BRAND.CLOUD_NAME}`}>
+                Manage ads <ArrowSquareOut size={10} weight="bold" aria-hidden="true" />
+              </CardButton>
+            ) : null}
+          />
         ) : null}
-        <CostRow cells={cells} note={rate?.note ?? null} onManageAds={view?.available ? () => { onDone(); navigateToAppTarget({ kind: "settings", tab: "ade-cloud", anchor: "cloud-ads" }); } : null} />
         {readFailed}
         {error ? (
           <InlineErrorNotice id="cloud_iphone.top_bar" message={error} report={error === ALREADY_STOPPED ? false : undefined} onDismiss={() => setError(null)} />
         ) : null}
         {status ? <PhoneInspector status={status} now={now} /> : null}
         <ActionDock>
+          {!starting ? (
+            <CardButton disabled={busy != null} onClick={() => act("keep")} title="Restarts the idle count">
+              <Clock size={12} aria-hidden="true" />{busy === "keep" ? "Keeping on…" : "Keep on"}
+            </CardButton>
+          ) : null}
           <CardButton tone="danger" disabled={busy != null} onClick={() => act("stop")}>
             <Stop size={12} weight="fill" aria-hidden="true" />{busy === "stop" ? "Stopping…" : "Stop phone"}
           </CardButton>

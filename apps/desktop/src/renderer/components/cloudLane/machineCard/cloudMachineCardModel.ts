@@ -347,15 +347,6 @@ export const PHONE_ABILITY_LABELS: Record<CloudPhoneAbility, string> = {
 /** The order the iPhone card names abilities in its one-line row. */
 export const PHONE_ABILITY_ORDER: readonly CloudPhoneAbility[] = ["tests", "storekit", "perf", "locale", "timezone", "statusBar", "orientation", "shake", "pinch", "foldBook", "launchEnv", "uninstall"];
 
-/** "XCTest · StoreKit · +4": the first abilities by order, the rest counted. */
-export function phoneAbilityLine(abilities: readonly CloudPhoneAbility[] | null | undefined, shown = 2): string | null {
-  if (!abilities?.length) return null;
-  const ordered = PHONE_ABILITY_ORDER.filter((ability) => abilities.includes(ability));
-  const head = ordered.slice(0, shown).map((ability) => PHONE_ABILITY_LABELS[ability]);
-  const rest = ordered.length - head.length;
-  return [...head, rest > 0 ? `+${rest}` : null].filter(Boolean).join(" · ");
-}
-
 /**
  * The copyable diagnostics block: what support needs to read a machine at a
  * glance (no secrets: ids, specs, region, image, uptime, the live numbers).

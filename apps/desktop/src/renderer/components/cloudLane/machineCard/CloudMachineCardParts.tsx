@@ -1,6 +1,5 @@
 import { createContext, useContext, useEffect, useRef, useState, type ButtonHTMLAttributes, type MutableRefObject, type ReactNode, type Ref } from "react";
-import { ArrowClockwise, ArrowSquareOut, CaretRight, Check, Copy, X } from "@phosphor-icons/react";
-import { BRAND } from "../../../../shared/brand";
+import { ArrowClockwise, CaretRight, Check, Copy, X } from "@phosphor-icons/react";
 import { copyTextToClipboard } from "../../../lib/launchPromptClipboard";
 import { Banner, type NoticeAction } from "../../ui/notice";
 import type { NoticeTone } from "../../ui/notice/noticeTones";
@@ -158,6 +157,63 @@ function DiskBar({ segments, tone }: { segments: readonly DiskSegment[]; tone: C
   );
 }
 
+/** One figure tile: the same tile as the live strip's, for any surface's facts (the iPhone's session, idle stop, time left). */
+export type StatTile = {
+  key: string;
+  label: string;
+  value: ReactNode;
+  /** 0..1 for its bar; null draws the empty track, so tiles in a row keep one height. */
+  ratio: number | null;
+  sub?: ReactNode;
+  tone?: CardTone;
+  /** The lower (ad) price applies: the value wears the lamp's color. */
+  lamp?: boolean;
+  title?: string;
+};
+
+/** Figure tiles in one even grid: two columns for two or four, else one row. */
+export function StatGrid({ tiles, label }: { tiles: readonly StatTile[]; label: string }) {
+  if (!tiles.length) return null;
+  return (
+    <div className="adecm-strip" data-cols={tiles.length % 2 === 0 ? 2 : Math.min(3, tiles.length)} role="group" aria-label={label}>
+      {tiles.map((tile) => (
+        <div key={tile.key} className="adecm-tile" data-stat="" data-tone={tile.tone ?? undefined} data-lamp={tile.lamp || undefined} title={tile.title}>
+          <span className="adecm-tile-label">{tile.label}</span>
+          <b className="adecm-tile-value kit-num" data-face="ui">{tile.value}</b>
+          {tile.ratio != null ? <Meter ratio={tile.ratio} tone={tile.tone ?? null} /> : <span className="adecm-meter" data-blank="" aria-hidden="true" />}
+          <small className="adecm-tile-sub">{tile.sub ?? "\u00a0"}</small>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** What uses the disk, one even column per part, colored as in the disk bar. The clearable part offers Clear. */
+export function DiskLegend({ parts, nameOf, onClear, clearTitle }: {
+  parts: readonly DiskSegment[];
+  nameOf: (part: DiskSegment) => string;
+  onClear?: (() => void) | null;
+  clearTitle?: string;
+}) {
+  if (!parts.length) return null;
+  const clearAt = onClear ? parts.findIndex((part) => part.clearable) : -1;
+  return (
+    <ul className="adecm-legend" style={{ gridTemplateColumns: `repeat(${parts.length}, minmax(0, 1fr))` }} aria-label="What uses the disk">
+      {parts.map((part, index) => (
+        <li key={`${part.kind}:${index}`} title={`${part.label}: ${gbNumber(part.gb)} GB${part.clearable ? " (safe to clear)" : ""}`}>
+          <span className="adecm-legend-name"><i data-kind={part.kind} aria-hidden="true" />{nameOf(part)}</span>
+          <span className="adecm-legend-value">
+            <b className="kit-num" data-face="ui">{gbNumber(part.gb)} GB</b>
+            {index === clearAt ? (
+              <button type="button" className="adecm-legend-clear" onClick={onClear ?? undefined} title={clearTitle}>Clear</button>
+            ) : null}
+          </span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 /** The 3-up live strip: CPU, memory, disk/drive. */
 export function TelemetryStrip({ gauges }: { gauges: readonly TelemetryGauge[] }) {
   return (
@@ -182,7 +238,7 @@ export function TelemetryStrip({ gauges }: { gauges: readonly TelemetryGauge[] }
   );
 }
 
-/** One hairline line of facts, not pills: "Repo 2.1 · Deps 4.8 · Caches 2.5 GB", with an aside (the disk's actions) that drops under it in a narrow strip. */
+/** One hairline line of facts, never pills ("Sleeps soon after work ends"), with an optional aside at its end. */
 export function HairlineRow({ parts, aside, title }: { parts: readonly (string | null | undefined | false)[]; aside?: ReactNode; title?: string }) {
   const text = parts.filter(Boolean).join(" · ");
   if (!text && !aside) return null;
@@ -190,58 +246,6 @@ export function HairlineRow({ parts, aside, title }: { parts: readonly (string |
     <div className="adecm-hairline" title={title ?? text}>
       <span className="adecm-hairline-text">{text}</span>
       {aside}
-    </div>
-  );
-}
-
-/** One figure of the cost row: the value over its label, an optional bar under them. */
-export type CostCell = {
-  key: string;
-  label: string;
-  value: ReactNode;
-  /** The other price, struck beside the value. */
-  struck?: string | null;
-  /** Tooltip with what the short label leaves out. */
-  title?: string;
-  ratio?: number | null;
-  tone?: CardTone;
-  /** Lamp gold: the price with ads applies. */
-  lamp?: boolean;
-};
-
-/**
- * What it costs, on one row: the rate now, this run and the credits left
- * side by side (two or three figures, never tall boxes), then one quiet line
- * with why the price is what it is and "Manage ads".
- */
-export function CostRow({ cells, note, onManageAds }: { cells: readonly CostCell[]; note?: string | null; onManageAds?: (() => void) | null }) {
-  if (!cells.length && !note) return null;
-  return (
-    <div className="adecm-cost">
-      {cells.length ? (
-        <div className="adecm-cost-cells" role="group" aria-label="Cost">
-          {cells.map((cell) => (
-            <div key={cell.key} className="adecm-cost-cell" data-tone={cell.tone ?? undefined} data-lamp={cell.lamp || undefined} title={cell.title}>
-              <b className="kit-num" data-face="ui">
-                {cell.value}
-                {cell.struck ? <s title="The other price">{cell.struck}</s> : null}
-              </b>
-              <span>{cell.label}</span>
-              {cell.ratio != null ? <Meter ratio={cell.ratio} tone={cell.tone ?? null} /> : null}
-            </div>
-          ))}
-        </div>
-      ) : null}
-      {note || onManageAds ? (
-        <div className="adecm-cost-note">
-          {note ? <span title={note}>{note}</span> : <span />}
-          {onManageAds ? (
-            <CardButton variant="link" onClick={onManageAds} aria-label={`Manage ads in Settings, ${BRAND.CLOUD_NAME}`}>
-              Manage ads <ArrowSquareOut size={10} weight="bold" aria-hidden="true" />
-            </CardButton>
-          ) : null}
-        </div>
-      ) : null}
     </div>
   );
 }

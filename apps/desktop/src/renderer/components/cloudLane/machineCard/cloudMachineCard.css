@@ -150,6 +150,8 @@
 
 /* ── Telemetry strip ──────────────────────────────────────────────────── */
 .adecm-strip { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.adecm-strip[data-cols="2"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.adecm-strip[data-cols="1"] { grid-template-columns: minmax(0, 1fr); }
 .adecm-tile {
   display: grid;
   gap: 3px;
@@ -164,6 +166,12 @@
 .adecm-tile-sub { font-size: 10px; color: var(--kit-text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .adecm-tile[data-tone="warn"] .adecm-tile-value { color: var(--adecm-warn); }
 .adecm-tile[data-tone="crit"] .adecm-tile-value { color: var(--adecm-crit); }
+/* A figure tile (cost, phone time): a long value ("0.5 credits a minute") wraps in balanced lines; a tile with no bar keeps the row's height. */
+.adecm-tile[data-stat] { align-content: start; }
+.adecm-tile[data-stat] .adecm-tile-value { white-space: normal; overflow-wrap: anywhere; text-wrap: balance; line-height: 1.25; }
+.adecm-tile[data-stat] .adecm-tile-value s { margin-left: 3px; font-size: 10.5px; font-weight: 500; color: var(--kit-text-3); }
+.adecm-tile[data-lamp] .adecm-tile-value { color: var(--adecm-lamp); }
+.adecm-meter[data-blank] { visibility: hidden; }
 
 .adecm-meter { position: relative; display: flex; height: 5px; border-radius: 3px; background: var(--adecm-track); overflow: visible; }
 .adecm-meter > span { height: 100%; border-radius: 3px; background: var(--adecm-fill); }
@@ -176,12 +184,18 @@
 .adecm-disk { gap: 1px; overflow: hidden; }
 .adecm-disk > span { border-radius: 0; }
 .adecm-disk > span:first-child { border-radius: 3px 0 0 3px; }
-.adecm-disk > span[data-kind="repository"] { background: #a78bfa; }
-.adecm-disk > span[data-kind="dependencies"] { background: #7c3aed; }
-.adecm-disk > span[data-kind="docker"] { background: #60a5fa; }
-.adecm-disk > span[data-kind="android"] { background: #34d399; }
-.adecm-disk > span[data-kind="caches"] { background: #f472b6; }
-.adecm-disk > span[data-kind="other"] { background: #8b8aa3; }
+.adecm-disk > span[data-kind="repository"],
+.adecm-legend i[data-kind="repository"] { background: #a78bfa; }
+.adecm-disk > span[data-kind="dependencies"],
+.adecm-legend i[data-kind="dependencies"] { background: #7c3aed; }
+.adecm-disk > span[data-kind="docker"],
+.adecm-legend i[data-kind="docker"] { background: #60a5fa; }
+.adecm-disk > span[data-kind="android"],
+.adecm-legend i[data-kind="android"] { background: #34d399; }
+.adecm-disk > span[data-kind="caches"],
+.adecm-legend i[data-kind="caches"] { background: #f472b6; }
+.adecm-disk > span[data-kind="other"],
+.adecm-legend i[data-kind="other"] { background: #8b8aa3; }
 .adecm-disk[data-tone="crit"] { box-shadow: 0 0 0 1px var(--adecm-crit); }
 
 .adecm-spark { display: block; width: 100%; height: 18px; overflow: visible; }
@@ -203,26 +217,28 @@
   color: var(--kit-text-3);
 }
 .adecm-hairline-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.adecm-hairline-actions { flex: none; display: inline-flex; gap: 4px; margin-left: auto; }
-/* What uses the disk, then its actions: they drop under it, at the right, when the card is too narrow for one line. */
-.adecm-strip-block > .adecm-hairline { flex-wrap: wrap; row-gap: 4px; border-top: 0; padding-top: 0; }
-.adecm-strip-block > .adecm-hairline > .adecm-hairline-text { flex: 0 1 auto; }
+.adecm-strip-block > .adecm-hairline { border-top: 0; padding-top: 0; }
 
-/* ── Cost row: two or three figures side by side, one quiet note ──────── */
-.adecm-cost { display: grid; gap: 4px; padding: 7px 9px; border-radius: 8px; background: var(--adecm-tile); box-shadow: inset 0 0 0 1px var(--adecm-hair); }
-.adecm-cost-cells { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 10px; }
-.adecm-cost-cell { display: grid; align-content: start; gap: 1px; min-width: 0; }
-.adecm-cost-cell + .adecm-cost-cell { padding-left: 10px; box-shadow: inset 1px 0 0 var(--adecm-hair); }
-/* A long value ("0.5 credits a minute", "Starting. No credits until it is on.") wraps in balanced lines, never clipped. */
-.adecm-cost-cell b { display: block; min-width: 0; overflow-wrap: anywhere; text-wrap: balance; line-height: 1.25; font-size: 13px; font-weight: 600; color: var(--color-fg); }
-.adecm-cost-cell b s { margin-left: 5px; font-size: 10.5px; font-weight: 500; color: var(--kit-text-3); }
-.adecm-cost-cell > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10.5px; color: var(--kit-text-3); }
-.adecm-cost-cell > .adecm-meter { margin-top: 3px; height: 3px; }
-.adecm-cost-cell[data-lamp] b { color: var(--adecm-lamp); }
-.adecm-cost-cell[data-tone="warn"] b { color: var(--adecm-warn); }
-.adecm-cost-cell[data-tone="crit"] b { color: var(--adecm-crit); }
-.adecm-cost-note { display: flex; align-items: baseline; gap: 8px; min-width: 0; padding-top: 4px; border-top: 1px solid var(--adecm-hair); font-size: 10.5px; color: var(--kit-text-3); }
-.adecm-cost-note > span { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* ── Disk legend: one even column per part, the bar's colors ──────────── */
+.adecm-legend { display: grid; gap: 6px; margin: 0; padding: 2px 2px 0; list-style: none; }
+.adecm-legend li { display: grid; gap: 1px; min-width: 0; }
+.adecm-legend-name { display: flex; align-items: center; gap: 5px; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 10.5px; color: var(--kit-text-3); }
+.adecm-legend-name i { flex: none; width: 7px; height: 7px; border-radius: 2px; background: #8b8aa3; }
+.adecm-legend-value { display: flex; align-items: baseline; gap: 6px; min-width: 0; padding-left: 12px; }
+.adecm-legend-value b { font-size: 12px; font-weight: 600; color: var(--color-fg); white-space: nowrap; }
+.adecm-legend-clear {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--adec-pill-fg, #a78bfa);
+  cursor: pointer;
+}
+.adecm-legend-clear:hover { text-decoration: underline; text-underline-offset: 2px; }
+.adecm-legend-clear:focus-visible { outline: 2px solid var(--adec-400); outline-offset: 2px; border-radius: 3px; }
+
 
 /* GitHub safety when all is well: one quiet line. */
 .adecm-safe { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 11px; color: var(--kit-text-2); }
@@ -241,12 +257,6 @@
 .adecm-rail p { margin: 0; font-size: 11px; color: var(--kit-text-2); }
 
 /* ── Phone bars (session, idle) ───────────────────────────────────────── */
-.adecm-bars { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
-.adecm-bar { display: grid; gap: 4px; min-width: 0; padding: 7px 9px; border-radius: 8px; background: var(--adecm-tile); box-shadow: inset 0 0 0 1px var(--adecm-hair); }
-.adecm-bar-top { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
-.adecm-bar-top b { font-size: 12px; font-weight: 600; color: var(--color-fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.adecm-bar[data-tone="warn"] .adecm-bar-top b { color: var(--adecm-warn); }
-.adecm-bar small { font-size: 10.5px; color: var(--kit-text-3); }
 
 /* ── Inspector ────────────────────────────────────────────────────────── */
 .adecm-inspector { display: grid; gap: 6px; border-top: 1px solid var(--adecm-hair); padding-top: 2px; }
@@ -377,3 +387,7 @@
 }
 html[data-motion="reduced"] .adecm-btn,
 html[data-motion="reduced"] .adecm-pill { transition: none; }
+
+/* A quiet sentence with its mark (an expected stop coming): no box. */
+.adecm-note { display: flex; align-items: flex-start; gap: 6px; margin: 0; font-size: 11px; line-height: 1.4; color: var(--kit-text-2); }
+.adecm-note > svg { flex: none; margin-top: 2px; color: var(--adecm-warn); }
