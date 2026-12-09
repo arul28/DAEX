@@ -483,10 +483,16 @@ in points.
 - Three models: iPhone 17 Pro (default), iPhone 17 Pro Max, iPad Pro 11-inch
   (M5), iOS 27, US hosts. iOS only.
 - A phone stops after 2 minutes with no tool call or person's input
-  (`CLOUD_PHONE_IDLE_SECONDS`, passed to the provider at start). An agent's
-  phone stops 30 seconds after its turn ends (`agentTurnEnded`, fed from the
-  brain's chat events) unless a person opened its controls (`view`), whose
-  input NoMac's idle clock counts. A launch still sends the whole repository
+  (`CLOUD_PHONE_IDLE_SECONDS`, passed to the provider at start; Revyl's
+  minimum is 5, so its phones idle 5). The server names each phone's limit
+  (`idleSeconds`), and every countdown and sentence reads it
+  (`cloudPhoneIdleSecondsOf`). An agent's phone stops 30 seconds after its
+  turn ends (`agentTurnEnded`, fed from the brain's chat events) unless a
+  person opened its controls, whose input the provider's idle clock counts.
+  A control view on any computer or the phone app marks the phone
+  (`cloud_phones.person_at`, migration 0110, `personAt` in its state), and the
+  holder's brain reads that mark before it stops the phone, so a person
+  driving it through another computer is never stopped. A launch still sends the whole repository
   (DAEX's own: 226 MB packed). Sending only a self-contained app folder (29
   MB) was tried on 2026-12-09 and reverted: NoMac unpacked the narrowed archive
   without one of its files (`Scripts/validate-posthog-project-token.sh`, in the

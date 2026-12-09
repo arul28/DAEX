@@ -476,14 +476,16 @@ describe("ADE Cloud iPhone: an agent's phone stops after its turn", () => {
   });
 
   /** A phone the chat `chat-1` started, with the provider's stop and view counted. */
-  async function agentPhone() {
+  async function agentPhone(options: { personAt?: number } = {}) {
     let live = false;
     const stops: number[] = [];
     const phone: CloudPhoneStart["phone"] = { id: "phone-1", state: "ready", device: "iphone", readyAt: Date.now(), queueUntil: null, endReason: null, stopNotice: null, provider: "revyl" };
+    // What the account's phone says once a person opened it through another computer.
+    const statePhone = options.personAt === undefined ? phone : { ...phone, personAt: options.personAt };
     const client = {
       account: "account-1",
       async phoneState(): Promise<CloudPhoneState> {
-        return { access: "on", minutes: { included: 100, used: 0, left: 100 }, phone: live ? phone : null, toolchains: [] };
+        return { access: "on", minutes: { included: 100, used: 0, left: 100 }, phone: live ? statePhone : null, toolchains: [] };
       },
       async phoneStart(): Promise<CloudPhoneStart> {
         live = true;
@@ -533,5 +535,18 @@ describe("ADE Cloud iPhone: an agent's phone stops after its turn", () => {
     watched.service.agentTurnEnded("chat-1");
     await vi.advanceTimersByTimeAsync(60_000);
     expect(watched.stops).toHaveLength(0);
+    vi.useRealTimers();
+
+    // A person opened it through another computer: this brain never saw the
+    // view, but the account's phone names a person, so it stays up.
+    const elsewhere = await agentPhone({ personAt: Date.now() });
+    vi.useFakeTimers();
+    elsewhere.service.agentTurnEnded("chat-1");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(elsewhere.stops).toHaveLength(0);
+    // And once known, a later turn's end does not even ask again.
+    elsewhere.service.agentTurnEnded("chat-1");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(elsewhere.stops).toHaveLength(0);
   });
 });

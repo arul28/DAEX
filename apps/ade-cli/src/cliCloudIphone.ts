@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { proofCitationMarkdown } from "../../desktop/src/shared/proofCitation";
-import { CLOUD_PHONE_BUILD_TIMEOUT_MS, CLOUD_PHONE_CALL_TIMEOUT_MS, CLOUD_PHONE_IDLE_SECONDS, CLOUD_PHONE_MAX_MINUTES } from "../../desktop/src/shared/cloudPhone";
+import { CLOUD_PHONE_BUILD_TIMEOUT_MS, CLOUD_PHONE_CALL_TIMEOUT_MS, CLOUD_PHONE_MAX_MINUTES, cloudPhoneIdleMinutesOf } from "../../desktop/src/shared/cloudPhone";
 import { CLOUD_PHONE_ABILITIES, CLOUD_PHONE_ABILITY_WORDS, CLOUD_PHONE_DEVICES, CLOUD_PHONE_FOLDS, cloudPhoneAbilitiesOf, isCloudPhoneDevice } from "../../account-directory/src/cloud/contract";
 import {
   CLI_COMMAND_ALIASES,
@@ -529,7 +529,7 @@ function textOf(call: Call, value: unknown): string {
   if (call.format) return call.format(value);
   if (action === "getStatus") {
     const minutes = isRecord(value.minutes) ? ` · credits for about ${value.minutes.left} min left this period` : "";
-    const idle = `${CLOUD_PHONE_IDLE_SECONDS / 60} minutes`;
+    const idle = `${cloudPhoneIdleMinutesOf(isRecord(value.phone) ? value.phone as { idleSeconds?: number } : null)} minutes`;
     const fold = asString(value.fold);
     const phone = isRecord(value.phone)
       ? `phone: ${asString(value.phone.state)} (${asString(value.phone.device)}).${fold ? ` ${foldWords(fold)}` : ""} It counts minutes until it stops: daex apple stop when done, or it stops by itself after ${idle} with no input (those ${idle} count too).`
@@ -556,7 +556,7 @@ function textOf(call: Call, value: unknown): string {
     return `${BRAND.CLOUD_NAME} iPhone ${asString(phone?.state) ?? "ready"} (${asString(phone?.device) ?? "iphone"})${minutes}\n`
       + duo
       + cloudPhoneAbilityLines({ abilities: value.abilities }, true)
-      + `It counts minutes until it stops. Run daex apple stop when you are done: by itself it stops only after ${CLOUD_PHONE_IDLE_SECONDS / 60} minutes with no command or input (those minutes count too), or after ${CLOUD_PHONE_MAX_MINUTES / 60} hours. The next command starts a new one.\n`;
+      + `It counts minutes until it stops. Run daex apple stop when you are done: by itself it stops only after ${cloudPhoneIdleMinutesOf(phone as { idleSeconds?: number } | null)} minutes with no command or input (those minutes count too), or after ${CLOUD_PHONE_MAX_MINUTES / 60} hours. The next command starts a new one.\n`;
   }
   if (action === "stop") return `${value.stopped ? `Stopped the ${BRAND.CLOUD_NAME} iPhone.` : `The ${BRAND.CLOUD_NAME} iPhone was not running.`}\n${chatUseLine(value.chatUse)}`;
   // A recording saved on the brain's machine (Revyl's has no download link): say where.

@@ -71,6 +71,17 @@ export const CLOUD_PHONE_USER_ONLY_ACTIONS = ["view", "keepAlive"] as const;
  */
 export const CLOUD_PHONE_IDLE_SECONDS = 120;
 export const CLOUD_PHONE_IDLE_MINUTES = CLOUD_PHONE_IDLE_SECONDS / 60;
+/** Each provider's idle stop: Revyl refuses less than 5 minutes. The server names a live phone's (`idleSeconds`). */
+export const CLOUD_PHONE_PROVIDER_IDLE_SECONDS = { nomac: CLOUD_PHONE_IDLE_SECONDS, revyl: 300 } as const;
+/** A phone's idle stop in seconds: the server's word for it, else NoMac's (a server from before it named one). */
+export function cloudPhoneIdleSecondsOf(phone: { idleSeconds?: number | null } | null | undefined): number {
+  const seconds = phone?.idleSeconds;
+  return typeof seconds === "number" && Number.isFinite(seconds) && seconds > 0 ? seconds : CLOUD_PHONE_IDLE_SECONDS;
+}
+/** The same, in whole minutes, for sentences. */
+export function cloudPhoneIdleMinutesOf(phone: { idleSeconds?: number | null } | null | undefined): number {
+  return Math.max(1, Math.round(cloudPhoneIdleSecondsOf(phone) / 60));
+}
 /** The longest one phone runs; a new one starts after (its workspace stays). */
 export const CLOUD_PHONE_MAX_MINUTES = 120;
 

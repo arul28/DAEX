@@ -24,11 +24,23 @@ struct CloudIphoneSheet: View {
 
   /// Reads the account again when a phone starts, for its price now.
   private let syncService: SyncService
+  /// Reads the phone and the account; off only for a DEBUG preview's seeded model.
+  private let reads: Bool
 
   init(sessionId: String, syncService: SyncService) {
     self.syncService = syncService
+    self.reads = true
     _model = StateObject(wrappedValue: CloudIphoneModel(sessionId: sessionId, syncService: syncService))
   }
+
+  #if DEBUG
+  /// A DEBUG preview's sheet over a model it seeded (`CloudIphoneModel.seedPreview`): nothing is read.
+  init(previewModel: CloudIphoneModel, syncService: SyncService) {
+    self.syncService = syncService
+    self.reads = false
+    _model = StateObject(wrappedValue: previewModel)
+  }
+  #endif
 
   var body: some View {
     NavigationStack {
@@ -44,7 +56,7 @@ struct CloudIphoneSheet: View {
         }
     }
     .task(id: pollKey) {
-      guard scenePhase == .active else { return }
+      guard reads, scenePhase == .active else { return }
       await model.run()
     }
     .task(id: priceReadKey) {
@@ -52,7 +64,7 @@ struct CloudIphoneSheet: View {
       // this phone is new to the account read, and again with each status read
       // (every 30 s) while the phone is ready: a message can move it to the price
       // with ads, or the end of its ad time back to the full price.
-      guard let phoneId = model.status?.phone?.id,
+      guard reads, let phoneId = model.status?.phone?.id,
             accountStore.account?.pricing?.phone?.phoneId != phoneId || model.status?.isReady == true,
             let client = await syncService.cloudServerClient(),
             let owner = AccountService.shared.currentPairingAuthorization else { return }
@@ -200,7 +212,7 @@ struct CloudIphoneSheet: View {
           }
           .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true))
           .disabled(model.starting)
-          Text("\(words.phoneStartNote(device: cloudIphoneDeviceName("iphone"), rate: phoneRatePair)) \(cloudIphoneIdleRule)")
+          Text("\(words.phoneStartNote(device: cloudIphoneDeviceName("iphone"), rate: phoneRatePair)) \(cloudIphoneIdleRule(status.phone))")
             .font(.system(size: 12))
             .foregroundStyle(ADEColor.textMuted)
             .fixedSize(horizontal: false, vertical: true)
@@ -222,7 +234,7 @@ struct CloudIphoneSheet: View {
     VStack(spacing: 10) {
       header(status)
         .padding(.horizontal, 16)
-      Text(cloudIphoneIdleRule)
+      Text(cloudIphoneIdleRule(status.phone))
         .font(.system(size: 12))
         .foregroundStyle(ADEColor.textMuted)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -345,7 +357,7 @@ struct CloudIphoneSheet: View {
               .fixedSize(horizontal: false, vertical: true)
           }
           stopButton(wide: true)
-          Text(cloudIphoneIdleRule)
+          Text(cloudIphoneIdleRule(status.phone))
             .font(.system(size: 12))
             .foregroundStyle(ADEColor.textMuted)
             .fixedSize(horizontal: false, vertical: true)
@@ -491,7 +503,22 @@ final class CloudIphoneModel: ObservableObject {
     self.service = syncService
   }
 
-  var supported: Bool { service.supportsCloudIphone(sessionId: sessionId) }
+  var supported: Bool {
+    #if DEBUG
+    if previewSeeded { return true }
+    #endif
+    return service.supportsCloudIphone(sessionId: sessionId)
+  }
+
+  #if DEBUG
+  private var previewSeeded = false
+
+  /// A DEBUG preview's phone: the status a read would have answered, with no machine behind it.
+  func seedPreview(_ next: CloudIphoneStatus) {
+    previewSeeded = true
+    status = next
+  }
+  #endif
 
   /// Read while the sheet is up: every 3 s while it starts, every 20 s while
   /// it is off, and every 30 s while it is ready, so a phone that stopped on
@@ -800,15 +827,23 @@ func cloudIphoneAllowsNavigation(_ url: URL) -> Bool {
   cloudIsNoMacPage(url) || cloudIphoneIsAdeViewer(url)
 }
 
-/// NoMac's idle stop, said while the phone runs and before it starts.
-let cloudIphoneIdleRule = "Stops after 2 minutes with no taps or agent use."
+/// The phone's idle stop in whole minutes: the server's word for it, else NoMac's 2.
+func cloudIphoneIdleMinutes(_ phone: CloudIphoneStatus.Phone?) -> Int {
+  guard let seconds = phone?.idleSeconds, seconds > 0 else { return 2 }
+  return max(1, Int((Double(seconds) / 60).rounded()))
+}
+
+/// The idle stop, said while the phone runs and before it starts.
+func cloudIphoneIdleRule(_ phone: CloudIphoneStatus.Phone?) -> String {
+  "Stops after \(cloudIphoneIdleMinutes(phone)) minutes with no taps or agent use."
+}
 
 /// Why the phone ended, in the phone's words.
 func cloudIphoneEndLine(_ phone: CloudIphoneStatus.Phone?) -> String? {
   guard let phone, phone.state == "ended" else { return nil }
   switch phone.endReason {
   case "stopped": return "You stopped it."
-  case "idle": return "It stopped after 5 minutes with no taps or agent use."
+  case "idle": return "It stopped after \(cloudIphoneIdleMinutes(phone)) minutes with no taps or agent use."
   case "time_limit": return "It reached its 2-hour limit."
   // No per-phone billing mode reaches the app, and a phone started before
   // credits keeps its minutes: one line that is true for both.

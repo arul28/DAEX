@@ -276,7 +276,8 @@ while you edit code and read screenshots. Before you start one:
    Still run `stop` yourself when you are done: the stops DAEX makes by
    itself are a safety net, and whichever comes first ends the phone. When
    your turn ends, it stops your phone about 30 seconds later, unless the
-   person opened its controls (then 2 minutes after their last input). A
+   person opened its controls, on any computer or the phone app (then 2
+   minutes after their last input; 5 on a Revyl phone). A
    stopped phone keeps no apps: the next command starts a fresh one, and
    `launch` builds again (where the phone builds on itself, from a warm
    build folder: an unchanged app builds in seconds, launches in about a

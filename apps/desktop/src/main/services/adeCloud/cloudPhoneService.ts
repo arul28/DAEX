@@ -276,6 +276,8 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
    * then counts their input, so an agent's turn ending never stops it.
    */
   const personViewed = new Set<string>();
+  /** Turns each chat started, so an after-turn stop that is mid-read sees a new turn begin. */
+  const turnStarts = new Map<string, number>();
   /** A pending stop after an agent's turn ended, per chat (`agentTurnEnded`). */
   const turnEndStops = new Map<string, ReturnType<typeof setTimeout>>();
   /** Phones this brain was asked to stop: a call that then fails on one was cut short by the stop (`stoppedDuringCall`). */
@@ -411,7 +413,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     };
     if (liveRun?.phoneId === held.phoneId && liveRun.account === held.account) liveRun.phone = held;
     // A reused phone was started by someone else: nobody is told of it.
-    else liveRun = { phoneId: held.phoneId, account: held.account, chatSessionId: start.reused ? null : chatSessionId, origin: start.reused ? null : origin, readyAt: start.phone.readyAt, lastActivityAt: null, heldAt: Date.now(), phone: held, startLine: start.reused ? null : cloudPhoneStartLine(start) };
+    else liveRun = { phoneId: held.phoneId, ...(start.phone.idleSeconds ? { idleSeconds: start.phone.idleSeconds } : {}), account: held.account, chatSessionId: start.reused ? null : chatSessionId, origin: start.reused ? null : origin, readyAt: start.phone.readyAt, lastActivityAt: null, heldAt: Date.now(), phone: held, startLine: start.reused ? null : cloudPhoneStartLine(start) };
     return held;
   }
 
@@ -1628,23 +1630,43 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       if (buildProgressByPhone.has(run.phoneId) || projectWork > 0) return;
       const pending = turnEndStops.get(chatSessionId);
       if (pending) clearTimeout(pending);
-      const timer = setTimeout(() => {
+      const timer = setTimeout(() => void (async () => {
         turnEndStops.delete(chatSessionId);
+        const turnsBefore = turnStarts.get(chatSessionId) ?? 0;
         // Only the same run, still this chat's, still with nobody at its controls.
         // A build started during the grace (a CLI launch with no chat) keeps it too.
-        if (liveRun !== run || run.holderChatSessionId !== chatSessionId || personViewed.has(run.phoneId)) return;
-        if (buildProgressByPhone.has(run.phoneId) || projectWork > 0) return;
+        const stillDue = (): boolean => liveRun === run && run.holderChatSessionId === chatSessionId
+          && !personViewed.has(run.phoneId) && !buildProgressByPhone.has(run.phoneId) && projectWork === 0
+          && (turnStarts.get(chatSessionId) ?? 0) === turnsBefore;
+        if (!stillDue()) return;
+        // A person may have opened its controls through another computer: the
+        // account's phone says so (`personAt`). A read that fails stops nothing;
+        // the provider's idle stop still ends a phone nobody uses.
+        const state = await (await provider()).phoneState!().catch((error: unknown) => {
+          deps.logger?.warn?.("cloud_phone.turn_end_read_failed", { error: error instanceof Error ? error.message : String(error) });
+          return null;
+        });
+        if (!state) return;
+        if (state.phone?.id === run.phoneId && state.phone.personAt != null) {
+          addBounded(personViewed, run.phoneId, RECENT_PHONES_LIMIT);
+          deps.logger?.info?.("cloud_phone.kept_for_person_elsewhere", { phoneId: run.phoneId });
+          return;
+        }
+        if (!stillDue()) return;
         deps.logger?.info?.("cloud_phone.stopped_after_agent_turn", { phoneId: run.phoneId });
         addBounded(stoppedHere, run.phoneId, RECENT_PHONES_LIMIT);
         // stopRun logs its own failure and answers false; the phone is still up then.
         void stopRun(run).then((stopped) => { if (!stopped) stoppedHere.delete(run.phoneId); });
-      }, AGENT_TURN_END_STOP_MS);
+      })(), AGENT_TURN_END_STOP_MS);
       timer.unref?.();
       turnEndStops.set(chatSessionId, timer);
     },
 
     /** An agent's next turn started: its phone, kept by the grace, stays up. */
     agentTurnStarted(chatSessionId: string): void {
+      // Counted even with no stop pending: one already firing (reading the phone) sees it.
+      turnStarts.set(chatSessionId, (turnStarts.get(chatSessionId) ?? 0) + 1);
+      if (turnStarts.size > RECENT_PHONES_LIMIT * 4) turnStarts.delete(turnStarts.keys().next().value!);
       const pending = turnEndStops.get(chatSessionId);
       if (!pending) return;
       clearTimeout(pending);

@@ -476,39 +476,18 @@ struct CloudLaneStatusSheet: View {
         }
         .adeKitCard(padding: nil)
       } else if case .wakeFailed(let message)? = state {
-        stateCard(
-          line: CloudLaneStatusLine(key: "wake-failed", text: message, tone: .warn),
-          action: actionRow("Try again", symbol: "arrow.clockwise") { wake() }
-        )
+        CloudLaneStateCard(kind: .wakeFailed(message)) { wake() }
       } else if case .refused(let message)? = state {
-        stateCard(
-          line: CloudLaneStatusLine(key: "refused", text: message, tone: .warn),
-          action: actionRow("\(Brand.cloudName) page", symbol: "arrow.up.forward.app") { cloudPageOpen = true }
-        )
+        CloudLaneStateCard(kind: .refused(message)) { cloudPageOpen = true }
       } else if case .deleted? = state {
-        stateCard(
-          line: CloudLaneStatusLine(
-            key: "deleted",
-            text: "Computer was deleted",
-            detail: "Your lane and chats stay here. Send a message in this chat to start a new \(Brand.cloudName) computer."
-          ),
-          action: actionRow("\(Brand.cloudName) page", symbol: "arrow.up.forward.app") { cloudPageOpen = true }
-        )
+        CloudLaneStateCard(kind: .deleted) { cloudPageOpen = true }
       } else if syncService.cloudServerLastReadFailed {
-        stateCard(
-          line: CloudLaneStatusLine(
-            key: "offline",
-            text: "Couldn't reach \(Brand.cloudName)",
-            tone: .warn,
-            detail: "Check your connection and try again."
-          ),
-          action: actionRow("Try again", symbol: "arrow.clockwise") {
-            Task {
-              await syncService.refreshCloudServerInstances()
-              liveAttempt += 1
-            }
+        CloudLaneStateCard(kind: .offline) {
+          Task {
+            await syncService.refreshCloudServerInstances()
+            liveAttempt += 1
           }
-        )
+        }
       } else {
         HStack(spacing: 8) {
           ProgressView().controlSize(.small)
@@ -519,18 +498,6 @@ struct CloudLaneStatusSheet: View {
         .adeKitCard(padding: nil)
       }
     }
-  }
-
-  /// A state the sheet can't show the computer's card for: its line, a
-  /// hairline and one action.
-  private func stateCard(line: CloudLaneStatusLine, action: some View) -> some View {
-    VStack(alignment: .leading, spacing: 0) {
-      lineView(line)
-        .padding(ADEKit.inset)
-      ADESettingsHairline()
-      action
-    }
-    .adeKitCard(padding: nil)
   }
 
   private func statusCard(_ model: CloudLaneStatusModel, power: CloudLanePower, powerAction: PowerAction?) -> some View {
@@ -715,47 +682,11 @@ struct CloudLaneStatusSheet: View {
   }
 
   private func lineView(_ line: CloudLaneStatusLine) -> some View {
-    HStack(alignment: .firstTextBaseline, spacing: 8) {
-      Image(systemName: lineSymbol(line))
-        .font(.caption.weight(.semibold))
-        .foregroundStyle(toneColor(line.tone) ?? ADEColor.textMuted)
-        .frame(width: 16)
-        .accessibilityHidden(true)
-      VStack(alignment: .leading, spacing: 1) {
-        Text(line.text)
-          .font(.subheadline)
-          .foregroundStyle(ADEColor.textPrimary)
-          .fixedSize(horizontal: false, vertical: true)
-        if let detail = line.detail {
-          Text(detail)
-            .font(.caption)
-            .foregroundStyle(ADEColor.textSecondary)
-            .fixedSize(horizontal: false, vertical: true)
-        }
-      }
-    }
-    .accessibilityElement(children: .combine)
-  }
-
-  /// A line's mark: trouble first, then the lane's move or setup, its work on GitHub, the disk, credits.
-  private func lineSymbol(_ line: CloudLaneStatusLine) -> String {
-    if line.tone == .warn || line.tone == .crit { return "exclamationmark.triangle.fill" }
-    switch line.key {
-    case "job", "setup": return "icloud"
-    case "work": return "checkmark.circle.fill"
-    case "disk": return "internaldrive"
-    case "credits": return "circle.hexagongrid"
-    default: return "waveform.path.ecg"
-    }
+    CloudLaneStatusLineRow(line: line)
   }
 
   private func toneColor(_ tone: CloudLaneStatusLine.Tone?) -> Color? {
-    switch tone {
-    case .ok?: return ADEColor.success
-    case .warn?: return ADEColor.warning
-    case .crit?: return ADEColor.danger
-    case nil: return nil
-    }
+    CloudLaneStatusLineRow.toneColor(tone)
   }
 
   // MARK: Actions
@@ -873,26 +804,7 @@ struct CloudLaneStatusSheet: View {
   }
 
   private func actionRow(_ title: String, symbol: String, tone: ADEKitTone = .neutral, hint: String? = nil, disabled: Bool = false, action: @escaping () -> Void) -> some View {
-    Button(action: action) {
-      HStack(spacing: 12) {
-        Image(systemName: symbol)
-          .font(.body.weight(.medium))
-          .foregroundStyle(tone == .neutral ? ADEColor.textSecondary : tone.color)
-          .frame(width: 24)
-          .accessibilityHidden(true)
-        Text(title)
-          .font(.body)
-          .foregroundStyle(tone == .crit ? ADEColor.danger : ADEColor.textPrimary)
-          .fixedSize(horizontal: false, vertical: true)
-        Spacer(minLength: 0)
-      }
-      .padding(.horizontal, ADEKit.inset)
-      .padding(.vertical, 10)
-      .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
-    }
-    .buttonStyle(ADEKitRowButtonStyle())
-    .disabled(disabled)
-    .accessibilityHint(hint ?? "")
+    CloudLaneActionRow(title: title, symbol: symbol, tone: tone, hint: hint, disabled: disabled, action: action)
   }
 
   /// A doing action: wakes the lane's computer through the chat's own path
@@ -992,5 +904,151 @@ struct CloudLaneStatusSheet: View {
       }
       savingAds = false
     }
+  }
+}
+
+// MARK: - The sheet's rows and state cards
+
+/// A state the sheet can't show the computer's card for: a failed wake, a
+/// refusal, a deleted computer, or no answer from DAEX Cloud.
+enum CloudLaneStateCardKind: Equatable {
+  case wakeFailed(String)
+  case refused(String)
+  case deleted
+  case offline
+}
+
+/// That state's card in `CloudLaneStatusSheet`: its line, a hairline and one
+/// action. Internal so the DEBUG preview draws the same card.
+struct CloudLaneStateCard: View {
+  let kind: CloudLaneStateCardKind
+  let action: () -> Void
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 0) {
+      CloudLaneStatusLineRow(line: line)
+        .padding(ADEKit.inset)
+      ADESettingsHairline()
+      CloudLaneActionRow(title: actionTitle, symbol: actionSymbol, action: action)
+    }
+    .adeKitCard(padding: nil)
+  }
+
+  private var line: CloudLaneStatusLine {
+    switch kind {
+    case .wakeFailed(let message):
+      return CloudLaneStatusLine(key: "wake-failed", text: message, tone: .warn)
+    case .refused(let message):
+      return CloudLaneStatusLine(key: "refused", text: message, tone: .warn)
+    case .deleted:
+      return CloudLaneStatusLine(
+        key: "deleted",
+        text: "Computer was deleted",
+        detail: "Your lane and chats stay here. Send a message in this chat to start a new \(Brand.cloudName) computer."
+      )
+    case .offline:
+      return CloudLaneStatusLine(
+        key: "offline",
+        text: "Couldn't reach \(Brand.cloudName)",
+        tone: .warn,
+        detail: "Check your connection and try again."
+      )
+    }
+  }
+
+  private var actionTitle: String {
+    switch kind {
+    case .wakeFailed, .offline: return "Try again"
+    case .refused, .deleted: return "\(Brand.cloudName) page"
+    }
+  }
+
+  private var actionSymbol: String {
+    switch kind {
+    case .wakeFailed, .offline: return "arrow.clockwise"
+    case .refused, .deleted: return "arrow.up.forward.app"
+    }
+  }
+}
+
+/// One status line: its mark, its sentence and its quieter detail.
+struct CloudLaneStatusLineRow: View {
+  let line: CloudLaneStatusLine
+
+  var body: some View {
+    HStack(alignment: .firstTextBaseline, spacing: 8) {
+      Image(systemName: Self.symbol(line))
+        .font(.caption.weight(.semibold))
+        .foregroundStyle(Self.toneColor(line.tone) ?? ADEColor.textMuted)
+        .frame(width: 16)
+        .accessibilityHidden(true)
+      VStack(alignment: .leading, spacing: 1) {
+        Text(line.text)
+          .font(.subheadline)
+          .foregroundStyle(ADEColor.textPrimary)
+          .fixedSize(horizontal: false, vertical: true)
+        if let detail = line.detail {
+          Text(detail)
+            .font(.caption)
+            .foregroundStyle(ADEColor.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      }
+    }
+    .accessibilityElement(children: .combine)
+  }
+
+  /// A line's mark: trouble first, then the lane's move or setup, its work on GitHub, the disk, credits.
+  static func symbol(_ line: CloudLaneStatusLine) -> String {
+    if line.tone == .warn || line.tone == .crit { return "exclamationmark.triangle.fill" }
+    switch line.key {
+    case "job", "setup": return "icloud"
+    case "work": return "checkmark.circle.fill"
+    case "disk": return "internaldrive"
+    case "credits": return "circle.hexagongrid"
+    default: return "waveform.path.ecg"
+    }
+  }
+
+  static func toneColor(_ tone: CloudLaneStatusLine.Tone?) -> Color? {
+    switch tone {
+    case .ok?: return ADEColor.success
+    case .warn?: return ADEColor.warning
+    case .crit?: return ADEColor.danger
+    case nil: return nil
+    }
+  }
+}
+
+/// One of the sheet's action rows: a mark, a title, the row's tap.
+struct CloudLaneActionRow: View {
+  let title: String
+  let symbol: String
+  var tone: ADEKitTone = .neutral
+  var hint: String? = nil
+  var disabled = false
+  let action: () -> Void
+
+  var body: some View {
+    Button(action: action) {
+      HStack(spacing: 12) {
+        Image(systemName: symbol)
+          .font(.body.weight(.medium))
+          .foregroundStyle(tone == .neutral ? ADEColor.textSecondary : tone.color)
+          .frame(width: 24)
+          .accessibilityHidden(true)
+        Text(title)
+          .font(.body)
+          .foregroundStyle(tone == .crit ? ADEColor.danger : ADEColor.textPrimary)
+          .fixedSize(horizontal: false, vertical: true)
+        Spacer(minLength: 0)
+      }
+      .padding(.horizontal, ADEKit.inset)
+      .padding(.vertical, 10)
+      .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+    }
+    .buttonStyle(ADEKitRowButtonStyle())
+    .disabled(disabled)
+    .accessibilityHint(hint ?? "")
   }
 }

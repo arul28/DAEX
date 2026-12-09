@@ -1,5 +1,5 @@
 import type { CloudPhoneStart } from "../../../../../account-directory/src/cloud/contract";
-import { CLOUD_PHONE_IDLE_MINUTES, CLOUD_PHONE_MAX_MINUTES, CLOUD_PHONE_MODELS, isCloudPhoneDevice } from "../../../shared/cloudPhone";
+import { CLOUD_PHONE_MAX_MINUTES, CLOUD_PHONE_MODELS, cloudPhoneIdleMinutesOf, cloudPhoneIdleSecondsOf, isCloudPhoneDevice } from "../../../shared/cloudPhone";
 import { BRAND } from "../../../shared/brand";
 
 /*
@@ -15,6 +15,8 @@ import { BRAND } from "../../../shared/brand";
  */
 export type CloudPhoneRun<P> = {
   phoneId: string;
+  /** Its idle stop in seconds, as its start answered (NoMac 120, Revyl 300); absent: NoMac's. */
+  idleSeconds?: number;
   account: string | null;
   /** The agent chat whose call started it; null when a person, a terminal, or a reuse did. */
   chatSessionId: string | null;
@@ -49,8 +51,8 @@ export function cloudPhoneCallerChat(args: unknown): string | null {
 }
 
 /** Why a phone ended, as a chat reads it. */
-function endSentence(reason: string | null): string {
-  if (reason === "idle") return `nothing used it for ${CLOUD_PHONE_IDLE_MINUTES} minutes`;
+function endSentence(reason: string | null, idleMinutes: number): string {
+  if (reason === "idle") return `nothing used it for ${idleMinutes} minutes`;
   if (reason === "time_limit") return `it reached its ${CLOUD_PHONE_MAX_MINUTES / 60}-hour limit`;
   if (reason === "spend_cap" || reason === "minutes_used") return "this period's credits ran out";
   if (reason === "stopped") return "it was stopped";
@@ -64,14 +66,15 @@ export function cloudPhoneStartLine(start: CloudPhoneStart): string {
   const minutes = start.minutes
     ? start.minutes.left > 0 ? ` Credits for about ${start.minutes.left} min left this period.` : " This period's credits are used, so extra credits apply."
     : "";
-  return `${BRAND.CLOUD_NAME} iPhone started (${label}).${minutes} It stops after ${CLOUD_PHONE_IDLE_MINUTES} min with no command or input.`;
+  return `${BRAND.CLOUD_NAME} iPhone started (${label}).${minutes} It stops after ${cloudPhoneIdleMinutesOf(start.phone)} min with no command or input.`;
 }
 
 /** The chat's line for the run's end; `stopped` is a stop this brain asked for. */
-export function cloudPhoneEndLine(ended: { readyAt: number | null; lastActivityAt: number | null }, end: CloudPhoneRunEnd | "stopped", now = Date.now()): string {
-  // No end time known: an idle stop came 5 minutes after the last call, not when this read noticed it.
-  const idleEnd = end !== "stopped" && end.why === "idle" && ended.lastActivityAt ? ended.lastActivityAt + CLOUD_PHONE_IDLE_MINUTES * 60_000 : null;
+export function cloudPhoneEndLine(ended: { readyAt: number | null; lastActivityAt: number | null; idleSeconds?: number }, end: CloudPhoneRunEnd | "stopped", now = Date.now()): string {
+  // No end time known: an idle stop came its idle limit after the last call, not when this read noticed it.
+  const idleMinutes = cloudPhoneIdleMinutesOf(ended);
+  const idleEnd = end !== "stopped" && end.why === "idle" && ended.lastActivityAt ? ended.lastActivityAt + cloudPhoneIdleSecondsOf(ended) * 1_000 : null;
   const at = end === "stopped" ? now : end.at ?? Math.min(now, idleEnd ?? now);
   const used = ended.readyAt ? ` Used ${Math.min(CLOUD_PHONE_MAX_MINUTES, Math.max(1, Math.ceil((at - ended.readyAt) / 60_000)))} min this run.` : "";
-  return end === "stopped" ? `${BRAND.CLOUD_NAME} iPhone stopped.${used}` : `${BRAND.CLOUD_NAME} iPhone stopped: ${endSentence(end.why)}.${used}`;
+  return end === "stopped" ? `${BRAND.CLOUD_NAME} iPhone stopped.${used}` : `${BRAND.CLOUD_NAME} iPhone stopped: ${endSentence(end.why, idleMinutes)}.${used}`;
 }

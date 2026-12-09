@@ -4953,6 +4953,14 @@ export type CloudPhoneSummary = {
   stopNotice: string | null;
   /** Who runs it. Absent from a server before Revyl: NoMac. */
   provider?: CloudPhoneProvider;
+  /**
+   * When a person last opened its controls (ms), from any computer or the
+   * phone app; null while only agents used it. An agent's brain never stops
+   * a phone a person opened after the agent's turn. Absent from an older server.
+   */
+  personAt?: number | null;
+  /** Its idle stop in seconds (NoMac 120, Revyl 300). Absent from an older server: NoMac's. */
+  idleSeconds?: number;
 };
 
 /** `GET /cloud/phone`. */
