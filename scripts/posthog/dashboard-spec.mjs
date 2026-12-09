@@ -44,6 +44,7 @@ export const EVENTS = Object.freeze({
   CLOUD_IDLE_CLEANUP: "ade_cloud_idle_cleanup",
   CLOUD_SAFETY: "ade_cloud_safety",
   CLOUD_PHONE: "ade_cloud_phone",
+  UPDATE_CONTROL: "ade_update_control",
   MARKETING_APP_OPENED: "ade_marketing_app_opened",
   MARKETING_SCREEN_VIEWED: "ade_marketing_screen_viewed",
   MARKETING_CTA_CLICKED: "ade_marketing_cta_clicked",

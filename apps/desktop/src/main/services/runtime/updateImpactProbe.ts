@@ -7,6 +7,7 @@ import type {
   UpdateInterruptedChat,
 } from "../../../shared/types";
 import { parseRuntimeUpdateImpact, UNKNOWN_UPDATE_IMPACT } from "../../../shared/updateImpact";
+import { captureError } from "../../../shared/sentry/capture";
 import type { Logger } from "../logging/logger";
 
 /** The phone probe's own budget; it never spends the running-work probe's. */
@@ -35,6 +36,8 @@ export type UpdateImpactProbeDeps = {
    * not carry it (in-process runtimes, an older brain).
    */
   readContinueAfterRestart?: () => boolean;
+  /** Number of unsaved Monaco editor buffers open in desktop windows on this machine. */
+  getUnsavedEditorCount?: () => number;
 };
 
 export type UpdateImpactProbe = {
@@ -128,17 +131,33 @@ export function createUpdateImpactProbe(deps: UpdateImpactProbeDeps): UpdateImpa
         ),
       ]);
       const { failure, ...impact } = work;
+      let unsavedEditors = 0;
+      try {
+        unsavedEditors = Math.max(0, Math.floor(deps.getUnsavedEditorCount?.() ?? 0));
+      } catch (error) {
+        deps.logger.warn("autoUpdate.unsaved_editors_read_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+        captureError(error, {
+          level: "warning",
+          tags: { area: "auto_update", step: "unsaved_editors_probe" },
+          fingerprint: ["auto_update", "unsaved_editors_read_failed"],
+        });
+        unsavedEditors = 0;
+      }
       if (impact.checked) {
         deps.logger.info("autoUpdate.impact_probe", {
           chats: impact.chats.length,
           cliSessions: impact.cliSessions,
           terminals: impact.terminals,
           busyWithoutDetail: impact.busyWithoutDetail === true,
+          unsavedEditors,
           ms: Date.now() - startedAt,
         });
       } else {
         deps.logger.warn("autoUpdate.impact_probe_unknown", {
           reason: failure ?? "unknown",
+          unsavedEditors,
           timeoutMs,
           ms: Date.now() - startedAt,
         });
@@ -153,6 +172,7 @@ export function createUpdateImpactProbe(deps: UpdateImpactProbeDeps): UpdateImpa
       }
       return {
         ...impact,
+        ...(unsavedEditors > 0 ? { unsavedEditors } : {}),
         ...(continueAfterRestart !== undefined ? { continueAfterRestart } : {}),
         connectedPhones,
       };

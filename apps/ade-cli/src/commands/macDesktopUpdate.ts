@@ -17,6 +17,27 @@ import {
 import { parseDesktopManifest } from "./setupDesktop";
 import { withoutHelperEnv } from "./windowsDesktopRescue";
 import { BRAND } from "../../../desktop/src/shared/brand";
+import { DB_COMPAT_LEVEL } from "../../../desktop/src/shared/releaseCompat";
+import { captureError } from "../../../desktop/src/shared/sentry/capture";
+import { resolveMachineAdeDir } from "../services/projects/machineLayout";
+import {
+  findDeniedUpdateVersion,
+  formatSkippedVersionRefusal,
+  recordRecentlyInstalledUpdate,
+  recordSkippedUpdateVersion,
+} from "../services/runtime/updatePolicyStore";
+import type { BrainHealthCheckResult, VerifyPostRestartBrainHealthArgs } from "./brainUpdate";
+
+export type MacBrainHealthVerifier = (
+  args: Pick<VerifyPostRestartBrainHealthArgs, "expectedVersion" | "adeHome" | "env" | "platform" | "restartStartedAt">,
+) => Promise<BrainHealthCheckResult>;
+
+async function defaultVerifyMacBrainHealth(
+  args: Pick<VerifyPostRestartBrainHealthArgs, "expectedVersion" | "adeHome" | "env" | "platform" | "restartStartedAt">,
+): Promise<BrainHealthCheckResult> {
+  const { verifyPostRestartBrainHealth } = await import("./brainUpdate");
+  return await verifyPostRestartBrainHealth(args);
+}
 
 /**
  * The macOS half of `brain update --apply-staged`: when the ADE app is
@@ -108,9 +129,9 @@ export type MacDesktopAppLookup =
 
 /**
  * The ADE app for this ADE home: the one `readInstalledDesktopApp` reports, so
- * the update moves the app the machine says it has. Only the stable product is
- * updated: Beta and Alpha have no update feed of their own and must never
- * receive a stable build.
+ * the update moves the app the machine says it has. Alpha (`ADE_PACKAGE_CHANNEL=alpha`)
+ * has no update feed of its own and is left alone; Beta is an update track of
+ * the normal install.
  */
 export function findMacDesktopApp(args: {
   env: NodeJS.ProcessEnv;
@@ -247,6 +268,19 @@ export function startMacAppService(
   return { ok: false, detail: message ?? lastErrorLine ?? `exit ${result.status}` };
 }
 
+function stopMacAppService(
+  app: MacDesktopApp,
+  env: NodeJS.ProcessEnv,
+  run: MacCommandRunner,
+): { ok: boolean; detail: string } {
+  const result = run(app.executablePath, [app.cliPath, "serve", "--uninstall-service"], {
+    env: appCliEnv(app, env),
+    timeout: APP_SERVICE_START_TIMEOUT_MS,
+  });
+  if (result.status === 0) return { ok: true, detail: "" };
+  return { ok: false, detail: (result.stderr || result.stdout).trim() || `exit ${result.status}` };
+}
+
 type DownloadedRelease = { archivePath: string };
 
 async function downloadAppArchive(args: {
@@ -291,6 +325,7 @@ async function installOverClosedApp(args: {
   downloadFile: (url: string, outPath: string) => Promise<void>;
   stopService: () => { ok: boolean; message: string } | Promise<{ ok: boolean; message: string }>;
   onStep: (message: string) => Promise<void>;
+  verifyHealth?: MacBrainHealthVerifier;
 }): Promise<{ ok: boolean; applied: boolean; message: string }> {
   const { app, targetVersion, run } = args;
   await args.onStep(`Downloading the ${BRAND.NAME} ${targetVersion} app.`);
@@ -382,13 +417,101 @@ async function installOverClosedApp(args: {
     return { ok: false, applied: false, message: `Installing ${BRAND.NAME} ${targetVersion} failed (${error instanceof Error ? error.message : String(error)}). ${restored}` };
   }
 
+  const safePolicyWrite = (fingerprintKey: string, action: () => void): void => {
+    try {
+      action();
+    } catch (error) {
+      captureError(error, {
+        handled: true,
+        level: "warning",
+        fingerprint: ["updater", "mac_closed_app", fingerprintKey],
+        tags: { surface: "updater", platform: "darwin" },
+      });
+    }
+  };
+
   await step(`Starting the background service on ${BRAND.NAME} ${targetVersion}.`);
   const installed: MacDesktopApp = { ...app, version: targetVersion };
+  const restartStartedAt = Date.now();
   const started = startMacAppService(installed, args.env, run);
   if (!started.ok) {
     const restored = await restoreOldApp();
+    safePolicyWrite("record_skipped_failed", () => {
+      recordSkippedUpdateVersion({
+        version: targetVersion,
+        reason: "health_check_failed",
+        toVersion: app.version,
+        env: args.env,
+        platform: "darwin",
+        syncDesktopState: true,
+      });
+    });
     return { ok: false, applied: false, message: `${BRAND.NAME} ${targetVersion} installed, but its background service did not start (${started.detail}). ${restored}` };
   }
+
+  await step(`Verifying ${BRAND.NAME} ${targetVersion} background service health.`).catch(() => undefined);
+  const verifyHealth = args.verifyHealth ?? defaultVerifyMacBrainHealth;
+  let health: BrainHealthCheckResult;
+  try {
+    health = await verifyHealth({
+      expectedVersion: targetVersion,
+      adeHome: resolveMachineAdeDir(args.env),
+      env: args.env,
+      platform: "darwin",
+      restartStartedAt,
+    });
+  } catch (error) {
+    health = {
+      ok: false,
+      reason: "timeout",
+      detail: `health verification threw (${error instanceof Error ? error.message : String(error)})`,
+    };
+  }
+  if (!health.ok) {
+    // Stop the newly started brain service BEFORE deleting `app.appPath` and
+    // restoring the previous bundle so the unhealthy process cannot keep the
+    // socket open while the old bundle restarts.
+    const stoppedNew = stopMacAppService(installed, args.env, run);
+    if (!stoppedNew.ok) {
+      await Promise.resolve(args.stopService()).catch(() => undefined);
+    }
+    const restored = await restoreOldApp();
+    safePolicyWrite("record_skipped_failed", () => {
+      recordSkippedUpdateVersion({
+        version: targetVersion,
+        reason: "health_check_failed",
+        toVersion: app.version,
+        env: args.env,
+        platform: "darwin",
+        syncDesktopState: true,
+      });
+    });
+    return {
+      ok: false,
+      applied: false,
+      message: `${BRAND.NAME} ${targetVersion} installed, but post-update health verification failed (${health.detail}). ${restored}`,
+    };
+  }
+
+  const verifiedAt = new Date().toISOString();
+  safePolicyWrite("record_installed_failed", () => {
+    recordRecentlyInstalledUpdate({
+      update: {
+        version: targetVersion,
+        fromVersion: app.version,
+        installedAt: verifiedAt,
+        source: "mac_closed_app",
+        verified: true,
+        verifiedAt,
+      },
+      minCompatLevel: DB_COMPAT_LEVEL,
+      env: args.env,
+      platform: "darwin",
+      repo: args.repo,
+    });
+  });
+
+  // Only remove the previous app bundle once post-restart health has passed.
   const leftBehind = await fsp.rm(backupPath, { recursive: true, force: true }).then(
     () => null,
     (error: unknown) => `The previous app could not be removed (${error instanceof Error ? error.message : String(error)}); delete ${backupPath} to free its space.`,
@@ -397,7 +520,7 @@ async function installOverClosedApp(args: {
   return {
     ok: true,
     applied: true,
-    message: `Installed ${BRAND.NAME} ${targetVersion} and started its background service on it.${leftBehind ? ` ${leftBehind}` : ""}`,
+    message: `Installed ${BRAND.NAME} ${targetVersion}, started its background service, and verified health.${leftBehind ? ` ${leftBehind}` : ""}`,
   };
 }
 
@@ -439,6 +562,10 @@ export type MacDesktopUpdateArgs = {
   /** Stops the background service with this release's code; ok false leaves it running. */
   stopService: () => { ok: boolean; message: string } | Promise<{ ok: boolean; message: string }>;
   writeStatus: (state: "applying" | "succeeded" | "failed", message: string, error?: string) => Promise<void>;
+  /** Allows installing a version on `~/.ade/update-policy.json`'s skip list. */
+  force?: boolean;
+  /** Verifies the restarted brain answers on `targetVersion` cleanly. Injected in tests. */
+  verifyHealth?: MacBrainHealthVerifier;
 };
 
 /**
@@ -451,15 +578,21 @@ export async function applyMacDesktopUpdate(args: MacDesktopUpdateArgs): Promise
   | { finished: { ok: boolean; applied: boolean; message: string } }
   | { runtimeOnly: string }
 > {
+  const finish = async (outcome: { ok: boolean; applied: boolean; message: string }) => {
+    await args.writeStatus(outcome.ok ? "succeeded" : "failed", outcome.message, outcome.ok ? undefined : outcome.message);
+    return { finished: outcome };
+  };
+  if (!args.force) {
+    const denied = findDeniedUpdateVersion(args.targetVersion, args.env, "darwin");
+    if (denied) {
+      return await finish({ ok: false, applied: false, message: formatSkippedVersionRefusal(args.targetVersion, denied) });
+    }
+  }
   const lookup = findMacDesktopApp(args);
   if (lookup.state === "none") return { runtimeOnly: `no ${BRAND.NAME} app is installed on this Mac` };
   if (lookup.state === "channel") {
     return { runtimeOnly: `${lookup.appName} has no update feed, so it stays on its own build and is now behind the brain; rebuild it to match` };
   }
-  const finish = async (outcome: { ok: boolean; applied: boolean; message: string }) => {
-    await args.writeStatus(outcome.ok ? "succeeded" : "failed", outcome.message, outcome.ok ? undefined : outcome.message);
-    return { finished: outcome };
-  };
   if (lookup.state === "unreadable") {
     return await finish({ ok: false, applied: false, message: `The version of ${lookup.appPath} could not be read, so nothing was changed.` });
   }
@@ -526,6 +659,7 @@ export async function applyMacDesktopUpdate(args: MacDesktopUpdateArgs): Promise
       downloadFile: args.downloadFile,
       stopService: args.stopService,
       onStep: (message) => args.writeStatus("applying", message),
+      verifyHealth: args.verifyHealth,
     }));
   } catch (error) {
     // Everything that throws runs before the service is touched.

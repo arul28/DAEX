@@ -9,6 +9,22 @@ import { manifestNameForPlatform, releaseAssetUrl, sha512Base64 } from "../lib/r
 import { resolveTrustedWindowsTool } from "../lib/trustedWindowsTools";
 import { readInstalledDesktopApp } from "../../../desktop/src/main/services/native/nativeHelperPaths";
 import { BRAND } from "../../../desktop/src/shared/brand";
+import { DB_COMPAT_LEVEL } from "../../../desktop/src/shared/releaseCompat";
+import { captureError } from "../../../desktop/src/shared/sentry/capture";
+import { resolveMachineAdeDir } from "../services/projects/machineLayout";
+import {
+  clearSkippedUpdateVersion,
+  findDeniedUpdateVersion,
+  formatSkippedVersionRefusal,
+  readUpdatePolicy,
+  recordRecentlyInstalledUpdate,
+  recordSkippedUpdateVersion,
+} from "../services/runtime/updatePolicyStore";
+import type { BrainHealthCheckResult, VerifyPostRestartBrainHealthArgs } from "./brainUpdate";
+
+export type WindowsBrainHealthVerifier = (
+  args: Pick<VerifyPostRestartBrainHealthArgs, "expectedVersion" | "adeHome" | "env" | "platform" | "restartStartedAt">,
+) => Promise<BrainHealthCheckResult>;
 
 /**
  * Installs the ADE desktop app's own update on a Windows machine whose app
@@ -54,11 +70,11 @@ function runPowerShell(script: string, env: NodeJS.ProcessEnv): CommandResult {
 }
 
 /**
- * The stable desktop app on this machine, as the "is this machine up to date"
+ * The normal desktop app on this machine, as the "is this machine up to date"
  * check sees it (`readInstalledDesktopApp`): the recorded install, then the
  * per-user and machine-wide install folders. Null when there is none, or when
- * the app found is Beta or Alpha: those have no release feed and must never
- * receive a stable installer.
+ * the app found is Alpha (`ADE_PACKAGE_CHANNEL=alpha`): Alpha has no release
+ * feed, whereas Beta is an update track of the normal install.
  */
 function locateStableDesktopApp(env: NodeJS.ProcessEnv): { appExe: string; installDir: string; version: string | null } | null {
   const app = readInstalledDesktopApp({ platform: "win32", env });
@@ -199,6 +215,13 @@ function runInstaller(installerPath: string, args: string[], env: NodeJS.Process
   });
 }
 
+async function defaultVerifyWindowsBrainHealth(
+  args: Pick<VerifyPostRestartBrainHealthArgs, "expectedVersion" | "adeHome" | "env" | "platform" | "restartStartedAt">,
+): Promise<BrainHealthCheckResult> {
+  const { verifyPostRestartBrainHealth } = await import("./brainUpdate");
+  return await verifyPostRestartBrainHealth(args);
+}
+
 export async function runWindowsDesktopRescue(
   plan: WindowsDesktopRescuePlan,
   args: {
@@ -209,8 +232,18 @@ export async function runWindowsDesktopRescue(
     /** Stops the background service with this release's code; ok false leaves it running. */
     stopService: () => { ok: boolean; message: string } | Promise<{ ok: boolean; message: string }>;
     onStep: (message: string) => Promise<void>;
+    /** Allows installing a version recorded in `~/.ade/update-policy.json`'s `skippedVersions`. */
+    force?: boolean;
+    /** Verifies the restarted brain answers on `plan.targetVersion` cleanly. Injected in tests. */
+    verifyHealth?: WindowsBrainHealthVerifier;
   },
 ): Promise<{ ok: boolean; message: string }> {
+  if (!args.force) {
+    const denied = findDeniedUpdateVersion(plan.targetVersion, args.env, "win32");
+    if (denied) {
+      throw new Error(formatSkippedVersionRefusal(plan.targetVersion, denied));
+    }
+  }
   const feedPath = path.join(args.stagingDir, UPDATE_FEED_ASSET);
 
   await args.onStep(`Downloading the ${BRAND.NAME} ${plan.targetVersion} app installer.`);
@@ -247,11 +280,95 @@ export async function runWindowsDesktopRescue(
       if (!reopen) startAppService(plan, args.env);
       return { ok: false, message: behind };
     }
-    if (reopen) return { ok: true, message: `Installed ${BRAND.NAME} ${plan.targetVersion}; it is reopening and starts its background service.` };
+    const installedAt = new Date().toISOString();
+    const safePolicyWrite = (fingerprintKey: string, action: () => void): void => {
+      try {
+        action();
+      } catch (error) {
+        captureError(error, {
+          handled: true,
+          level: "warning",
+          fingerprint: ["updater", "windows_rescue", fingerprintKey],
+          tags: { surface: "updater", platform: "win32" },
+        });
+      }
+    };
+    const saveInstalledRecord = (verified: boolean, verifiedAt?: string): void => {
+      safePolicyWrite("record_installed_failed", () => {
+        recordRecentlyInstalledUpdate({
+          update: {
+            version: plan.targetVersion,
+            fromVersion: plan.installedVersion,
+            installedAt,
+            source: "windows_rescue",
+            verified,
+            ...(verifiedAt ? { verifiedAt } : {}),
+          },
+          ...(verified ? { minCompatLevel: DB_COMPAT_LEVEL } : {}),
+          env: args.env,
+          platform: "win32",
+          repo: args.repo,
+        });
+      });
+    };
+    const saveFailedHealthSkip = (): void => {
+      safePolicyWrite("record_skipped_failed", () => {
+        recordSkippedUpdateVersion({
+          version: plan.targetVersion,
+          reason: "health_check_failed",
+          toVersion: plan.installedVersion,
+          env: args.env,
+          platform: "win32",
+          syncDesktopState: true,
+        });
+      });
+    };
+
+    if (reopen) {
+      saveInstalledRecord(false);
+      return { ok: true, message: `Installed ${BRAND.NAME} ${plan.targetVersion}; it is reopening and starts its background service.` };
+    }
+    const restartStartedAt = Date.now();
     const started = startAppService(plan, args.env);
-    return started.ok
-      ? { ok: true, message: `Installed ${BRAND.NAME} ${plan.targetVersion} and started its background service.` }
-      : { ok: false, message: `Installed ${BRAND.NAME} ${plan.targetVersion}, but its background service did not start (${started.detail}). Open ${BRAND.NAME} on this PC to start it.` };
+    if (!started.ok) {
+      saveInstalledRecord(false);
+      saveFailedHealthSkip();
+      return {
+        ok: false,
+        message: `Installed ${BRAND.NAME} ${plan.targetVersion}, but its background service did not start (${started.detail}). Open ${BRAND.NAME} on this PC to start it.`,
+      };
+    }
+    await args.onStep(`Verifying ${BRAND.NAME} ${plan.targetVersion} background service health.`).catch(() => undefined);
+    const verifyHealth = args.verifyHealth ?? defaultVerifyWindowsBrainHealth;
+    let health: BrainHealthCheckResult;
+    try {
+      health = await verifyHealth({
+        expectedVersion: plan.targetVersion,
+        adeHome: resolveMachineAdeDir(args.env),
+        env: args.env,
+        platform: "win32",
+        restartStartedAt,
+      });
+    } catch (error) {
+      health = {
+        ok: false,
+        reason: "timeout",
+        detail: `health verification threw (${error instanceof Error ? error.message : String(error)})`,
+      };
+    }
+    if (!health.ok) {
+      saveInstalledRecord(false);
+      saveFailedHealthSkip();
+      return {
+        ok: false,
+        message: `Installed ${BRAND.NAME} ${plan.targetVersion}, but its background service failed health verification (${health.detail}). Open ${BRAND.NAME} on this PC to inspect or recover.`,
+      };
+    }
+    saveInstalledRecord(true, new Date().toISOString());
+    return {
+      ok: true,
+      message: `Installed ${BRAND.NAME} ${plan.targetVersion}, started its background service, and verified health.`,
+    };
   }
 
   // The old app is still in place. Put its service back so the machine stays
@@ -348,13 +465,108 @@ export async function applyWindowsDesktopUpdate(args: {
   downloadFile: (url: string, outPath: string) => Promise<void>;
   stopService: () => { ok: boolean; message: string } | Promise<{ ok: boolean; message: string }>;
   writeStatus: (state: "applying" | "succeeded" | "failed", message: string, error?: string) => Promise<void>;
+  force?: boolean;
+  verifyHealth?: WindowsBrainHealthVerifier;
 }): Promise<
   | { finished: { ok: boolean; applied: boolean; message: string } }
   | { runtimeOnly: string }
 > {
+  if (!args.force) {
+    const denied = findDeniedUpdateVersion(args.targetVersion, args.env, "win32");
+    if (denied) {
+      const message = formatSkippedVersionRefusal(args.targetVersion, denied);
+      await args.writeStatus("failed", message, message);
+      return { finished: { ok: false, applied: false, message } };
+    }
+  }
   const decision = planWindowsDesktopRescue({ env: args.env, targetVersion: args.targetVersion });
   if ("skipped" in decision) {
     if (decision.reason === "no_app") return { runtimeOnly: decision.skipped };
+    if (decision.reason === "app_current" && args.force) {
+      const policy = readUpdatePolicy(args.env);
+      const hasFailedHealthOnTarget =
+        (policy.recentlyInstalledUpdate?.verified === false
+          && compareUpdateVersions(policy.recentlyInstalledUpdate.version, args.targetVersion) === 0)
+        || policy.skippedVersions.some(
+          (entry) =>
+            entry.reason === "health_check_failed"
+            && compareUpdateVersions(entry.version, args.targetVersion) === 0,
+        );
+      const installedApp = hasFailedHealthOnTarget ? locateStableDesktopApp(args.env) : null;
+      if (
+        hasFailedHealthOnTarget
+        && installedApp?.version
+        && compareUpdateVersions(installedApp.version, args.targetVersion) === 0
+      ) {
+        const repairPlan: WindowsDesktopRescuePlan = {
+          appExe: installedApp.appExe,
+          installDir: installedApp.installDir,
+          installedVersion: installedApp.version,
+          targetVersion: args.targetVersion,
+        };
+        await args.writeStatus("applying", `Repairing and verifying ${BRAND.NAME} ${args.targetVersion} background service.`).catch(() => undefined);
+        const restartStartedAt = Date.now();
+        const started = startAppService(repairPlan, args.env);
+        if (!started.ok) {
+          const message = `${BRAND.NAME} ${args.targetVersion} is installed, but starting its background service failed (${started.detail}).`;
+          await args.writeStatus("failed", message, message);
+          return { finished: { ok: false, applied: false, message } };
+        }
+        const verifyHealth = args.verifyHealth ?? defaultVerifyWindowsBrainHealth;
+        let health: BrainHealthCheckResult;
+        try {
+          health = await verifyHealth({
+            expectedVersion: args.targetVersion,
+            adeHome: resolveMachineAdeDir(args.env),
+            env: args.env,
+            platform: "win32",
+            restartStartedAt,
+          });
+        } catch (error) {
+          health = {
+            ok: false,
+            reason: "timeout",
+            detail: `health verification threw (${error instanceof Error ? error.message : String(error)})`,
+          };
+        }
+        if (!health.ok) {
+          const message = `${BRAND.NAME} ${args.targetVersion} is installed, but its background service still failed health verification (${health.detail}).`;
+          await args.writeStatus("failed", message, message);
+          return { finished: { ok: false, applied: false, message } };
+        }
+        const verifiedAt = new Date().toISOString();
+        try {
+          recordRecentlyInstalledUpdate({
+            update: {
+              version: args.targetVersion,
+              fromVersion: policy.recentlyInstalledUpdate?.fromVersion ?? null,
+              installedAt: policy.recentlyInstalledUpdate?.installedAt ?? verifiedAt,
+              source: "windows_rescue",
+              verified: true,
+              verifiedAt,
+            },
+            minCompatLevel: DB_COMPAT_LEVEL,
+            env: args.env,
+            platform: "win32",
+            repo: args.repo,
+          });
+          clearSkippedUpdateVersion(args.targetVersion, args.env, undefined, {
+            syncDesktopState: true,
+            platform: "win32",
+          });
+        } catch (error) {
+          captureError(error, {
+            handled: true,
+            level: "warning",
+            fingerprint: ["updater", "windows_rescue", "record_repair_verified_failed"],
+            tags: { surface: "updater", platform: "win32" },
+          });
+        }
+        const message = `Started and verified the ${BRAND.NAME} ${args.targetVersion} background service.`;
+        await args.writeStatus("succeeded", message);
+        return { finished: { ok: true, applied: true, message } };
+      }
+    }
     const ok = decision.reason === "app_current";
     const message = ok
       ? `Nothing to install: ${decision.skipped}.`
@@ -371,6 +583,8 @@ export async function applyWindowsDesktopUpdate(args: {
     downloadFile: args.downloadFile,
     stopService: args.stopService,
     onStep: (message) => args.writeStatus("applying", message),
+    force: args.force,
+    verifyHealth: args.verifyHealth,
   });
   await args.writeStatus(outcome.ok ? "succeeded" : "failed", outcome.message, outcome.ok ? undefined : outcome.message);
   return { finished: { ok: outcome.ok, applied: outcome.ok, message: outcome.message } };

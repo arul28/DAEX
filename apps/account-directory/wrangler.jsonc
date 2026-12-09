@@ -148,7 +148,7 @@
   // Conversions API for accounts a Gravity ad brought: the sign-up and the
   // first paid plan. Gravity gives one unscoped key per account, which can also
   // create campaigns and spend, so only this Worker holds it. Set out of band,
-  // here and with `--env production`; apply migrations/0112_gravity_advertiser.sql
+  // here and with `--env production`; apply migrations/0113_gravity_advertiser.sql
   // first. Vars: GRAVITY_ADVERTISER (`on` sends; unset or anything else keeps
   // the ad clicks and sends nothing), GRAVITY_ADVERTISER_TEST_CODE (optional:
   // the code Gravity's Events Manager shows on "Start test"; while set, every

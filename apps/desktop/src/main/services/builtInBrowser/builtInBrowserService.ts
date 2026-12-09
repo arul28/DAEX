@@ -2494,6 +2494,10 @@ export function createBuiltInBrowserService(args: {
     ): Promise<BuiltInBrowserStopRecordingResult> {
       return serviceForInput(input, sourceWindow).stopRecording(input);
     },
+    /** Side-effect-free check for whether any open browser tab is recording or starting a recording. */
+    hasActiveRecording(): boolean {
+      return allWindowServices().some((service) => service.hasActiveRecording());
+    },
     /**
      * A step caption (`ade proof step`) for the browser recordings in scope:
      * the lane's, else the chat's. Browser recordings live in this process's
@@ -8873,6 +8877,7 @@ function createBuiltInBrowserWindowService(args: {
      * destroyed and the last moment their ids are knowable.
      */
     listTabIds: (): string[] => tabs.map((tab) => tab.id),
+    hasActiveRecording: (): boolean => tabs.some((tab) => Boolean(tab.recording) || tab.recordingStarting === true),
     /** This collection's tab id for a `WebContents`, or null. */
     tabIdForWebContents: (wc: WebContents): string | null => tabForWebContents(wc)?.id ?? null,
     describeTabForWebContents: (wc: WebContents) => {

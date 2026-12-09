@@ -2757,7 +2757,7 @@ describe("createAutoUpdateService", () => {
 
     expect(updater.quitAndInstall).toHaveBeenCalledWith(true, true);
     // Idle means nothing ran at the check; anything that started after it is continued.
-    expect(beforeQuitAndInstall).toHaveBeenCalledWith(true, { closeAfterInstall: false });
+    expect(beforeQuitAndInstall).toHaveBeenCalledWith(true, { closeAfterInstall: false, automaticInstall: true });
     expect(productAnalyticsService.captureInternal).toHaveBeenCalledWith({
       event: "ade_update_auto_applied",
       surface: "desktop",
@@ -2970,6 +2970,123 @@ describe("createAutoUpdateService", () => {
       event: "ade_update_auto_apply_cancelled",
       surface: "desktop",
     });
+
+    service.dispose();
+  });
+
+  it("resets idle tracking and cancels an armed countdown on suspend/resume", async () => {
+    vi.useFakeTimers();
+    const suspendListeners = new Set<() => void>();
+    const resumeListeners = new Set<() => void>();
+    const updater = new FakeAutoUpdater();
+    const service = createAutoUpdateService({
+      logger: makeLogger(),
+      currentVersion: "1.2.2",
+      globalStatePath: makeStatePath(),
+      updaterCacheDir: makeUpdaterCacheDir(),
+      getDiskSpace: () => ({
+        availableBytes: 20 * 1024 * 1024 * 1024,
+        volumePath: "/System/Volumes/Data",
+      }),
+      autoCheckEnabled: false,
+      autoApplyEnabled: true,
+      activityCheckMs: 5_000,
+      autoApplyIdleMs: 2 * 60_000,
+      autoApplyCountdownMs: 10_000,
+      getRuntimeActivitySummary: vi.fn(async () => ({ idle: true })),
+      suspendResumeSource: {
+        onSuspend: (fn) => {
+          suspendListeners.add(fn);
+          return () => suspendListeners.delete(fn);
+        },
+        onResume: (fn) => {
+          resumeListeners.add(fn);
+          return () => resumeListeners.delete(fn);
+        },
+      },
+      updater,
+    });
+    service.setPreferences({ automaticInstall: true, onlyWhenIdle: true });
+    updater.emit("update-downloaded", { version: "1.2.3" });
+
+    // Reach countdown just before lid closes.
+    await vi.advanceTimersByTimeAsync(2 * 60_000);
+    expect(service.getSnapshot().autoApplyPending).not.toBeNull();
+
+    // Laptop suspends, sleeps, and wakes.
+    for (const fn of suspendListeners) fn();
+    expect(service.getSnapshot().autoApplyPending).toBeNull();
+    vi.setSystemTime(Date.now() + 2 * 60 * 60_000);
+    for (const fn of resumeListeners) fn();
+
+    // 15 seconds after opening the lid: must NOT arm or install.
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(service.getSnapshot().autoApplyPending).toBeNull();
+    expect(updater.quitAndInstall).not.toHaveBeenCalled();
+
+    // First post-resume check started idle at resume+5s, so 110s later (resume+125s)
+    // reaches the full fresh 2-minute awake idle window and arms the 10s countdown.
+    await vi.advanceTimersByTimeAsync(110_000);
+    expect(service.getSnapshot().autoApplyPending).not.toBeNull();
+    expect(updater.quitAndInstall).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(updater.quitAndInstall).toHaveBeenCalledWith(true, true);
+
+    service.dispose();
+  });
+
+  it("defers automatic install while critical unsaved-work blockers are active even with onlyWhenIdle off", async () => {
+    vi.useFakeTimers();
+    let hasUnsavedEditors = true;
+    const updater = new FakeAutoUpdater();
+    const productAnalyticsService = { captureInternal: vi.fn() };
+    const service = createAutoUpdateService({
+      logger: makeLogger(),
+      currentVersion: "1.2.2",
+      globalStatePath: makeStatePath(),
+      updaterCacheDir: makeUpdaterCacheDir(),
+      getDiskSpace: () => ({
+        availableBytes: 20 * 1024 * 1024 * 1024,
+        volumePath: "/System/Volumes/Data",
+      }),
+      autoCheckEnabled: false,
+      autoApplyEnabled: true,
+      activityCheckMs: 5_000,
+      autoApplyCountdownMs: 10_000,
+      productAnalyticsService: productAnalyticsService as never,
+      criticalAutoApplyBlockers: [
+        {
+          id: "unsaved_editors",
+          check: () => ({ blocked: hasUnsavedEditors, reason: hasUnsavedEditors ? "unsaved_files" : undefined }),
+        },
+      ],
+      updater,
+    });
+    service.setPreferences({ automaticInstall: true, onlyWhenIdle: false });
+    updater.emit("update-downloaded", { version: "1.2.3" });
+
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(service.getSnapshot().autoApplyPending).toBeNull();
+    expect(updater.quitAndInstall).not.toHaveBeenCalled();
+    expect(productAnalyticsService.captureInternal).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "ade_feature_used",
+        surface: "desktop",
+        properties: {
+          feature: "updates",
+          action: "auto_apply_deferred",
+          mode: "automatic",
+          outcome: "defer_unsaved_editors",
+        },
+        dedupeKey: "auto_apply_deferred:defer_unsaved_editors",
+      }),
+    );
+
+    hasUnsavedEditors = false;
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(service.getSnapshot().autoApplyPending).not.toBeNull();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(updater.quitAndInstall).toHaveBeenCalledWith(true, true);
 
     service.dispose();
   });

@@ -544,10 +544,22 @@ export type RuntimeActivityCounts = {
   activeWorkSessions: number;
   /** Tracked CLI sessions whose runtime reports active execution. */
   activeAgentCliSessions?: number;
+  /** New-lane launches still setting up (fetch, checkout, environment). */
+  laneSetups?: number;
+  /** Live terminals a chat is actively watching (`daex terminal watch`). */
+  watchedTerminals?: number;
+  /** Active PR watches (`daex prs watch`, `daex prs ship`). */
+  activePrWatches?: number;
+  /** Active recordings running in this runtime (e.g. App Control video capture). */
+  activeRecordings?: number;
 };
 
 export type RuntimeActivitySummary = RuntimeActivityCounts & {
   idle: boolean;
+  /** Epoch ms of the most recent remote human interaction (phone/web/paired command or input), or null. */
+  lastRemoteInteractionAtMs?: number | null;
+  /** Epoch ms of the soonest scheduled Scout, automation, chat wake-up, or PR deadline, or null. */
+  nextScheduledWakeAtMs?: number | null;
 };
 
 /**
@@ -598,6 +610,8 @@ export type UpdateImpact = RuntimeUpdateImpact & {
    * work is running than `chats` lists, and that is all it can say.
    */
   busyWithoutDetail?: boolean;
+  /** Unsaved Monaco editor buffers open in desktop windows on this machine. */
+  unsavedEditors?: number;
 };
 
 /**

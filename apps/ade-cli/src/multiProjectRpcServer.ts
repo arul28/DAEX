@@ -470,7 +470,7 @@ export type MultiProjectRpcHandlerOptions = {
   personalChatScope?: Pick<
     PersonalChatScope,
     "capabilities" | "call" | "streamEvents" | "dispose"
-  > & Partial<Pick<PersonalChatScope, "activitySummary" | "updateImpact" | "subscribeEvents" | "providerAccountsCall" | "credentialsCall" | "presetsCall" | "runtimeForDelivery">>;
+  > & Partial<Pick<PersonalChatScope, "activitySummary" | "bootedRuntime" | "updateImpact" | "subscribeEvents" | "providerAccountsCall" | "credentialsCall" | "presetsCall" | "runtimeForDelivery">>;
   /** Profile of the outer runtime, used to trust the sole embedded host. */
   runtimeProfile?: "full" | "chat" | "embedded";
   /**
@@ -588,6 +588,11 @@ export type MultiProjectRpcHandlerOptions = {
    */
   readContinueAfterRestart?: () => boolean;
   /**
+   * Epoch ms of the most recent remote human interaction (phone/web/paired peer
+   * command, typing, or file write) received by this brain, or null.
+   */
+  readLastRemoteInteractionAtMs?: () => number | null;
+  /**
    * Backs `machine.reportPowerTransition`: the desktop's OS-level pre-suspend
    * beat, forwarded into the brain.
    *
@@ -669,10 +674,21 @@ async function mapBootedProjectRuntimes<T>(
 
 /** How long an activity read waits on the scouts scope before counting it idle (it is still starting). */
 const SCOUTS_ACTIVITY_READ_MS = 1_000;
+const SCHEDULED_WAKE_READ_TIMEOUT_MS = 2_500;
+const SCHEDULED_WAKE_CACHE_TTL_MS = 15_000;
+const SCHEDULED_WAKE_TIMEOUT = Symbol("scheduled_wake_timeout");
+let cachedScheduledWakeRead: { atMs: number; value: number | null } | null = null;
 
 export async function readMachineRuntimeActivitySummary(args: BootedRuntimeSources & {
-  personalChatScope: Partial<Pick<PersonalChatScope, "activitySummary">>;
+  personalChatScope: Partial<Pick<PersonalChatScope, "activitySummary" | "bootedRuntime">>;
   botsScope?: { bootedRuntime(): Promise<AdeRuntime | null> } | null;
+  readLastRemoteInteractionAtMs?: () => number | null;
+  /**
+   * Only the `runtime.activitySummary` RPC (auto-update idle gate) needs
+   * `nextScheduledWakeAtMs`. Brain-internal callers (`isBrainIdle`, keep-awake)
+   * omit this so they never run SQLite automation queries on their poll paths.
+   */
+  includeNextScheduledWake?: boolean;
 }): Promise<RuntimeActivitySummary> {
   // A scouts scope still starting has no turns yet: never wait on its startup
   // (it can queue behind a Git read), or the project reads below wait with it.
@@ -690,11 +706,90 @@ export async function readMachineRuntimeActivitySummary(args: BootedRuntimeSourc
     (total, part) => total + (part.activeAgentCliSessions ?? 0),
     0,
   );
+  const laneSetups = parts.reduce((total, part) => total + (part.laneSetups ?? 0), 0);
+  const watchedTerminals = parts.reduce((total, part) => total + (part.watchedTerminals ?? 0), 0);
+  const activePrWatches = parts.reduce((total, part) => total + (part.activePrWatches ?? 0), 0);
+  const activeRecordings = parts.reduce((total, part) => total + (part.activeRecordings ?? 0), 0);
+  const idle =
+    activeAgentTurns === 0
+    && activeWorkSessions === 0
+    && laneSetups === 0
+    && watchedTerminals === 0
+    && activePrWatches === 0
+    && activeRecordings === 0;
+  const lastRemoteInteractionAtMs = args.readLastRemoteInteractionAtMs?.() ?? null;
+  let nextScheduledWakeAtMs: number | null = null;
+  if (idle && args.includeNextScheduledWake) {
+    const now = Date.now();
+    if (cachedScheduledWakeRead && now - cachedScheduledWakeRead.atMs < SCHEDULED_WAKE_CACHE_TTL_MS) {
+      nextScheduledWakeAtMs = cachedScheduledWakeRead.value;
+    } else {
+      const botsScopeCached = botsRuntime ? { bootedRuntime: async () => botsRuntime } : null;
+      let wakeTimer: ReturnType<typeof setTimeout> | null = null;
+      let wakeReadFailed = false;
+      const wakeReadPromise = readMachineNextScheduledWakeAt({
+        projectRegistry: args.projectRegistry,
+        scopeRegistry: args.scopeRegistry,
+        personalChatScope: args.personalChatScope,
+        botsScope: botsScopeCached,
+        minAt: now - 10 * 60_000,
+      }).then(
+        (value) => ({ ok: true as const, value }),
+        (error: unknown) => ({ ok: false as const, error }),
+      );
+      try {
+        const result = await Promise.race<
+          { ok: true; value: number | null } | { ok: false; error: unknown } | typeof SCHEDULED_WAKE_TIMEOUT
+        >([
+          wakeReadPromise,
+          new Promise<typeof SCHEDULED_WAKE_TIMEOUT>((resolve) => {
+            wakeTimer = setTimeout(() => resolve(SCHEDULED_WAKE_TIMEOUT), SCHEDULED_WAKE_READ_TIMEOUT_MS);
+            wakeTimer.unref?.();
+          }),
+        ]);
+        if (result === SCHEDULED_WAKE_TIMEOUT) {
+          wakeReadFailed = true;
+          captureError(new Error("Timed out reading machine next scheduled wake"), {
+            level: "warning",
+            tags: { area: "runtime_activity", step: "next_scheduled_wake_timeout" },
+            fingerprint: ["runtime_activity", "next_scheduled_wake_timeout"],
+          });
+          // Fail closed so a slow schedule read never allows an update to quit on top of an imminent job.
+          nextScheduledWakeAtMs = now;
+        } else if (!result.ok) {
+          wakeReadFailed = true;
+          captureError(result.error, {
+            level: "warning",
+            tags: { area: "runtime_activity", step: "next_scheduled_wake" },
+            fingerprint: ["runtime_activity", "next_scheduled_wake"],
+          });
+          nextScheduledWakeAtMs = now;
+        } else {
+          nextScheduledWakeAtMs = result.value;
+        }
+      } finally {
+        if (wakeTimer) clearTimeout(wakeTimer);
+      }
+      if (!wakeReadFailed) {
+        cachedScheduledWakeRead = { atMs: Date.now(), value: nextScheduledWakeAtMs };
+      }
+    }
+  }
   return {
-    idle: activeAgentTurns === 0 && activeWorkSessions === 0,
+    idle,
     activeAgentTurns,
     activeWorkSessions,
     ...(activeAgentCliSessions > 0 ? { activeAgentCliSessions } : {}),
+    ...(laneSetups > 0 ? { laneSetups } : {}),
+    ...(watchedTerminals > 0 ? { watchedTerminals } : {}),
+    ...(activePrWatches > 0 ? { activePrWatches } : {}),
+    ...(activeRecordings > 0 ? { activeRecordings } : {}),
+    ...(typeof lastRemoteInteractionAtMs === "number" && Number.isFinite(lastRemoteInteractionAtMs)
+      ? { lastRemoteInteractionAtMs }
+      : {}),
+    ...(typeof nextScheduledWakeAtMs === "number" && Number.isFinite(nextScheduledWakeAtMs)
+      ? { nextScheduledWakeAtMs }
+      : {}),
   };
 }
 
@@ -5351,6 +5446,8 @@ export function createMultiProjectRpcRequestHandler(
         scopeRegistry,
         personalChatScope,
         botsScope: options.botsScopeRuntime,
+        readLastRemoteInteractionAtMs: options.readLastRemoteInteractionAtMs,
+        includeNextScheduledWake: true,
       });
     }
 

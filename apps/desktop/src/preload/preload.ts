@@ -6543,6 +6543,10 @@ const adeBridge = {
     // This window's own memory, for a crash report; no pin (it is about this window).
     reportRendererMemory: (snapshot: RendererMemorySnapshot): void =>
       ipcRenderer.send(IPC.appReportRendererMemory, snapshot),
+    reportDirtyBufferCount: (count: number): void =>
+      ipcRenderer.send(IPC.appReportDirtyBufferCount, count),
+    reportVoiceDictationActive: (active: boolean): void =>
+      ipcRenderer.send(IPC.appReportVoiceDictationActive, active),
   },
   storage: {
     getPressure: async (): Promise<DiskPressureSnapshot> =>

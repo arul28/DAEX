@@ -11,6 +11,7 @@ import { fail, json } from "./cloud/http";
 import { reportCloudFailure, type CloudEnv } from "./cloud/store";
 import { deleteWelcomeEmailRows } from "./welcomeEmail";
 import { deleteGravityAdvertiserAccount } from "./cloud/gravityAdvertiser";
+import { deleteAccountUpdateState } from "./updates/rolloutRings";
 import type { SignupAnalyticsEnv } from "./signupAnalytics";
 
 /**
@@ -78,6 +79,8 @@ const ERASURE_STEPS: readonly ErasureStep[] = [
   { error: "account_project_delete_failed", event: "account_project.account_delete_failed", area: "account_projects", namesUser: true, run: (env, userId) => deleteAccountProjects(env.DB, userId) },
   // Opt-in Agent Friction & Feedback Ledger entries and access row.
   { error: "agent_ledger_delete_failed", event: "agent_ledger.account_delete_failed", area: "agent_ledger", namesUser: true, run: (env, userId) => deleteAgentLedgerAccount(env.DB, userId) },
+  // Rollout ring assignment and canonical account update track rows.
+  { error: "account_updates_delete_failed", event: "updates.account_delete_failed", area: "updates", namesUser: true, run: (env, userId) => deleteAccountUpdateState(env.DB, userId) },
   // The GitHub App grant: its token is deleted at GitHub where the secrets allow (best effort), then the rows go.
   { error: "github_app_delete_failed", event: "github_app.account_delete_failed", area: "github_app", namesUser: true, run: (env, userId) => deleteGithubAppAccount(env as GithubAppEnv, userId) },
   // Composio connected accounts: revoke upstream at Composio (best effort) and purge D1 rows.

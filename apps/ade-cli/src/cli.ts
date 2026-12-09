@@ -34275,21 +34275,37 @@ async function runServe(
       })
     : null;
   /**
+   * Epoch ms of the most recent genuine remote human interaction (phone, DAEX
+   * Web, or paired peer command / typing / file write). Idle background sockets
+   * and read-only polls never bump this, so always-on machines can auto-update
+   * during genuine quiet gaps.
+   */
+  let lastRemoteInteractionAtMs: number | null = null;
+  const noteRemoteInteraction = (): void => {
+    lastRemoteInteractionAtMs = Date.now();
+  };
+  /**
    * A phone's command or terminal typing over the sync channel: the same rule
    * as a desktop's RPC calls (`withRemoteUseNoted`). A keystroke in a chat is
    * typing, counted only within the keep-awake's guard.
    */
   const noteSyncRemoteUse = (use: { action: string; args: unknown } | "terminal_input"): void => {
-    if (!cloudKeepAwake || !cloudKeepAwakeModule) return;
     if (use === "terminal_input") {
-      void cloudKeepAwake.noteUse();
+      noteRemoteInteraction();
+      if (cloudKeepAwake) void cloudKeepAwake.noteUse();
       return;
     }
+    if (!cloudKeepAwakeModule) return;
     const dot = use.action.indexOf(".");
     if (dot <= 0) return;
     const kind = cloudKeepAwakeModule.cloudRemoteUseKind(use.action.slice(0, dot), use.action.slice(dot + 1), use.args);
-    if (kind === "work") void cloudKeepAwake.noteUse();
-    else if (kind === "typing") cloudKeepAwake.noteTyping();
+    if (kind === "work") {
+      noteRemoteInteraction();
+      if (cloudKeepAwake) void cloudKeepAwake.noteUse();
+    } else if (kind === "typing") {
+      noteRemoteInteraction();
+      if (cloudKeepAwake) cloudKeepAwake.noteTyping();
+    }
   };
   // Work the busy list can't see (a first clone, a push). Held while it runs
   // and counted as use when it ends: the checks come once a minute, so work
@@ -35349,7 +35365,10 @@ async function runServe(
       }),
       personalChatScope,
       // A save from the web or the phone is work, and keeps a cloud machine awake.
-      onRemoteFileWrite: () => { void cloudKeepAwake?.noteUse(); },
+      onRemoteFileWrite: () => {
+        noteRemoteInteraction();
+        void cloudKeepAwake?.noteUse();
+      },
       // The phone's commands and terminal typing count as a desktop's calls do.
       onRemoteUse: noteSyncRemoteUse,
     },
@@ -36717,10 +36736,29 @@ async function runServe(
   // that changes something: work on this computer for the freeze below, as `run_ade_action` writes are.
   const toolWriteName = (params: unknown): string | null =>
     isRecord(params) && typeof params.name === "string" && isAdeToolWrite(params.name) ? params.name : null;
+  const classifyRemoteRpcUse = (request: Parameters<JsonRpcHandler>[0]): "work" | "typing" | null => {
+    if (request.method === "ade/actions/call") return remoteUseKind(request.params);
+    if (!isRecord(request.params) || !cloudKeepAwakeModule) return null;
+    if (request.method === "personalChats.call") {
+      return cloudKeepAwakeModule.cloudRemoteUseKind("personalChats", asString(request.params.action), request.params.args);
+    }
+    if (request.method === "bots.call") {
+      return cloudKeepAwakeModule.cloudRemoteUseKind("bots", "call", request.params);
+    }
+    return null;
+  };
   const withRemoteUseNoted = <H extends JsonRpcHandler>(peerDeviceId: string | null, handler: H): H => {
-    if (!peerDeviceId || !cloudKeepAwake) return handler;
-    const keepAwake = cloudKeepAwake;
+    if (!peerDeviceId) return handler;
     return Object.assign(async (request: Parameters<JsonRpcHandler>[0]) => {
+      const directUseKind = classifyRemoteRpcUse(request);
+      if (!cloudKeepAwake) {
+        const toolWrite = !directUseKind && request.method === "ade/actions/call" ? toolWriteName(request.params) : null;
+        if (directUseKind === "work" || directUseKind === "typing" || (toolWrite && !CLEANUP_ADE_TOOLS.has(toolWrite))) {
+          noteRemoteInteraction();
+        }
+        return await handler(request);
+      }
+      const keepAwake = cloudKeepAwake;
       const deliverWakePayload = request.method === "machines.deliverWake" && isRecord(request.params) && isRecord(request.params.payload)
         ? request.params.payload
         : null;
@@ -36730,20 +36768,15 @@ async function runServe(
       // A personal chat's turn or terminal (`personalChats.call`), a scout write
       // (`bots.call`), or a waking child completion (`machines.deliverWake`) is
       // work by the same rule (`cloudRemoteUseKind`).
-      const useKind = request.method === "ade/actions/call"
-        ? remoteUseKind(request.params)
-        : request.method === "personalChats.call" && isRecord(request.params) && cloudKeepAwakeModule
-          ? cloudKeepAwakeModule.cloudRemoteUseKind("personalChats", asString(request.params.action), request.params.args)
-          : request.method === "bots.call" && isRecord(request.params) && cloudKeepAwakeModule
-            ? cloudKeepAwakeModule.cloudRemoteUseKind("bots", "call", request.params)
-            : deliverWakeWakesParent
-              ? "work"
-              : null;
+      const useKind = directUseKind ?? (deliverWakeWakesParent ? "work" : null);
       // Typing counts only within the keep-awake's guard (`noteTyping`); past
       // it, a keystroke is not work: no hold, no use reported to the server.
       // Under a freeze `noteTyping` counts nothing (refused work is not use), and the keystroke still meets the door.
       const remoteWork = useKind === "work" || (useKind === "typing" && (keepAwake.noteTyping() || cloudFreezeRefusal() != null));
       const toolWrite = !remoteWork && request.method === "ade/actions/call" ? toolWriteName(request.params) : null;
+      if (useKind === "work" || useKind === "typing" || (toolWrite && !CLEANUP_ADE_TOOLS.has(toolWrite))) {
+        noteRemoteInteraction();
+      }
       // A personal chat's other writes (a delete, a rename, an interrupt) or a
       // quiet child completion (card close only) are no use, and still meet the
       // freeze door so nothing lands after `saveForRest` or on a deleting computer.
@@ -36861,6 +36894,7 @@ async function runServe(
           }
         : null,
       personalChatScope,
+      readLastRemoteInteractionAtMs: () => lastRemoteInteractionAtMs,
       runtimeProfile: runtimeProfile ?? "full",
       embeddedHostToken,
       providerStatus,

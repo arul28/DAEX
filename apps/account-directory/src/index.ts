@@ -58,9 +58,12 @@ import { handleAccountModelFavoritesRequest, isAccountModelFavoritesRequest } fr
 import { cleanupAccountSpend, handleAccountSpendRequest, isAccountSpendRequest } from "./spendCap/routes";
 import { cleanupAgentLedger, handleAccountLedgerRequest, isAccountLedgerRequest } from "./agentLedger/routes";
 import { handleGithubAppRequest, isGithubAppRequest, type GithubAppEnv } from "./githubApp/routes";
+import { matchTrustedWebClientOrigin } from "./trustedOrigin";
 import { handleComposioRequest, isComposioRequest, type ComposioEnv } from "./composio/routes";
 import { runComposioCronCleanup } from "./composio/store";
 import { handleLatestReleasesRequest, isLatestReleasesRequest, type LatestReleasesEnv } from "./latestReleases";
+import { daexUpdatesOptions } from "./daexUpdatesHost";
+import { handleUpdatesRequest, isUpdatesRequest, type UpdatesEnv } from "./updates/manifestEndpoint";
 import { handleClientMinimumRequest, isClientMinimumRequest } from "./clientMinimum";
 import { handleAccountSelfDeleteRequest, isAccountSelfDeleteRequest } from "./accountSelfDelete";
 import { runGithubAppCron } from "./githubApp/grants";
@@ -77,7 +80,7 @@ import {
 
 type WorkerEnv = DiagnosticsEnv & UsageResearchEnv & ModelRegistryEnv & MusicDeveloperTokenEnv & JevBonusEnv
   & SignupAnalyticsEnv & SentryEnv & PostHogLogsEnv & CloudEnv & LaneShareEnv & AccountProjectEnv & GithubAppEnv
-  & ComposioEnv & LatestReleasesEnv & WelcomeEmailEnv & MachineGrantEnv & LifecycleEmailEnv;
+  & ComposioEnv & LatestReleasesEnv & UpdatesEnv & WelcomeEmailEnv & MachineGrantEnv & LifecycleEmailEnv;
 
 const WORKER_NAME = "ade-account-directory";
 
@@ -118,6 +121,9 @@ function route(request: Request, env: WorkerEnv, ctx?: ExecutionContext): Promis
   // "Update & restart" on other machines: account bearer, GET only, the
   // directory's exact-origin CORS for the web client.
   if (isLatestReleasesRequest(url)) return handleLatestReleasesRequest(request, env);
+  // App-agnostic Traffic Cop update manifests, rollout rings, account-wide
+  // track switch, instant kill switch, and owner admin routes (src/updates/).
+  if (isUpdatesRequest(url)) return handleUpdatesRequest(request, env, daexUpdatesOptions(env, { waitUntil: held.waitUntil }));
   // DAEX Cloud's prices for the website (Pricing v3): public, no auth, CORS `*`.
   if (isPublicPricingRequest(url)) return handlePublicPricing(request, env);
   // Hosted PR proof media (`prProof.ts`): public unguessable read for GitHub camo and browsers.
@@ -195,8 +201,22 @@ export default Sentry.withSentry(sentryOptions, {
         reportRequest(workerEnv, ctx, WORKER_NAME, request, 500, startedAt, error);
         throw error;
       }
-      logCloudflareTransient("ade-account-directory", transient, scrubString(new URL(request.url).pathname), error);
-      const response = transientUnavailableResponse();
+      const pathname = new URL(request.url).pathname;
+      logCloudflareTransient("ade-account-directory", transient, scrubString(pathname), error);
+      const base = transientUnavailableResponse();
+      const corsOrigin = (isUpdatesRequest(new URL(request.url)) || isLatestReleasesRequest(new URL(request.url)))
+        ? matchTrustedWebClientOrigin(request.headers.get("origin"), env)
+        : null;
+      const response = corsOrigin
+        ? new Response(base.body, {
+          status: base.status,
+          headers: {
+            ...Object.fromEntries(base.headers.entries()),
+            "access-control-allow-origin": corsOrigin,
+            vary: "Origin",
+          },
+        })
+        : base;
       reportRequest(workerEnv, ctx, WORKER_NAME, request, response.status, startedAt, error);
       return response;
     }
