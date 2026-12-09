@@ -59,6 +59,7 @@ import {
   readAntigravitySwarmRoster,
   type AntigravityStep,
 } from "./antigravitySessionLog";
+import { createAntigravityWorkflowTracker } from "./antigravityWorkflowWork";
 
 const POLL_MS = 2_000;
 /** After the last child settles and the parent's log goes quiet, how long to keep watching for a launch. */
@@ -172,6 +173,12 @@ export function createAntigravityBackgroundWork(args: {
   const now = args.now ?? Date.now;
   const parentFile = antigravityConversationFile(args.sessionId, args.cliDir);
   const swarmFile = antigravitySwarmMembersFile(args.sessionId, args.cliDir);
+  const workflows = createAntigravityWorkflowTracker({
+    sessionId: args.sessionId,
+    parentFile,
+    cliDir: args.cliDir,
+    now,
+  });
   // History before this runtime opened is not news.
   let cursor = parentFile ? antigravityLastStepIndex(parentFile) ?? -1 : -1;
   let parentSignature = logSignature(parentFile);
@@ -418,6 +425,7 @@ export function createAntigravityBackgroundWork(args: {
       }
       if (step.kind === "tool") {
         if (step.toolCall.name === "invoke_subagent") launch(step, events, args.sessionId, 0);
+        else if (step.toolCall.name === "run_workflow") workflows.observeStep(step, events);
         else if (step.toolCall.name === "swarm" && parseArgs(step.toolCall.args).action === "add" && step.toolCall.id) {
           lastSwarmAddCallId = step.toolCall.id;
         }
@@ -425,6 +433,7 @@ export function createAntigravityBackgroundWork(args: {
         else if (step.status === "running" && !commands.has(step.idx)) commands.set(step.idx, now());
         continue;
       }
+      if (step.kind === "message" && step.senderId) workflows.observeMessage(step, events);
       if (step.kind === "message") deliverChildResult(step, args.sessionId, events);
     }
     return ok;
@@ -553,6 +562,7 @@ export function createAntigravityBackgroundWork(args: {
     readSwarmRoster(events);
     readFinishedParents(events);
     readChildren(events);
+    workflows.poll(events, { inTurn });
     const signature = logSignature(parentFile);
     if (commands.size) {
       // A command's step changes status in place, so it is re-read, not found past the cursor.
@@ -571,10 +581,11 @@ export function createAntigravityBackgroundWork(args: {
       }
     }
     if (events.length) args.emit(events);
-    // Keep polling while any child (including parked swarm workers) stays open
-    // so a worker woken by a board mention flips `hasOpenWork()` back to true
-    // before idle cleanup closes the session (`dispose()` stops the timer).
-    if (!children.size && !commands.size && now() - lastSettledAt > REPLY_GRACE_MS) stopTimer();
+    // Keep polling while any child (including parked swarm workers) or workflow
+    // watcher stays open so a worker woken by a board mention or a live
+    // workflow flips `hasOpenWork()` back to true before idle cleanup closes
+    // the session (`dispose()` stops the timer).
+    if (!children.size && !commands.size && !workflows.isWatching() && now() - lastSettledAt > REPLY_GRACE_MS) stopTimer();
   }
 
   return {
@@ -595,16 +606,22 @@ export function createAntigravityBackgroundWork(args: {
       const signature = logSignature(parentFile);
       const read = readParent(events);
       readSwarmRoster(events);
+      workflows.poll(events, { inTurn: false });
       // A failed read leaves the signature stale, so the timer's tick reads again.
       if (read) parentSignature = signature;
       if (events.length) args.emit(events);
-      if (children.size || commands.size || lastSettledAt !== settledBefore || !read) startTimer();
+      if (children.size || commands.size || workflows.hasOpenWork() || lastSettledAt !== settledBefore || !read) startTimer();
     },
-    hasOpenWork: () => !disposed && activeChildCount() + commands.size > 0,
-    runningCount: () => (disposed ? 0 : activeChildCount() + commands.size),
+    onToolCall(toolName) {
+      if (disposed || toolName !== "run_workflow") return;
+      workflows.watchInTurn();
+      startTimer();
+    },
+    hasOpenWork: () => !disposed && (activeChildCount() + commands.size > 0 || workflows.hasOpenWork()),
+    runningCount: () => (disposed ? 0 : activeChildCount() + commands.size + workflows.runningCount()),
     dispose() {
       if (disposed) return;
-      // agy's process is going away, and its subagents and commands with it.
+      // agy's process is going away, and its subagents, workflows and commands with it.
       const events: AcpBackgroundEvent[] = [];
       for (const [childId, child] of [...children]) {
         if (child.swarmState !== null) {
@@ -614,6 +631,7 @@ export function createAntigravityBackgroundWork(args: {
         else settle(childId, "stopped", "The chat's Antigravity process closed before the subagent reported back.", events);
       }
       finishedParents.clear();
+      workflows.dispose(events);
       commands.clear();
       disposed = true;
       stopTimer();

@@ -37,7 +37,13 @@ import type {
   AcpUsageUpdate,
 } from "./acpProtocolTypes";
 import type { AcpProviderId } from "../../../../shared/acpProviderMetadata";
-import type { AgentChatPlanUsage, AgentChatSubagentTranscriptMessage, AgentChatUsageAccount } from "../../../../shared/types";
+import type {
+  AgentChatPlanUsage,
+  AgentChatSubagentTranscriptMessage,
+  AgentChatSubagentUsage,
+  AgentChatUsageAccount,
+  AgentChatWorkflowProgress,
+} from "../../../../shared/types";
 import type { SkillDeliveryMechanism } from "../../skills/skillDelivery";
 export { ACP_PROVIDER_IDS, type AcpProviderId } from "../../../../shared/acpProviderMetadata";
 
@@ -409,18 +415,53 @@ export type AcpTurnFailure = {
   resumeWith?: string;
 };
 
+export type AcpBackgroundTaskType = "subagent" | "background" | "local_workflow" | "cron" | "other";
+
 /** What background work reports. `agent_reply` is a reply written outside any turn. */
 export type AcpBackgroundEvent =
   | {
     kind: "subagent_started";
     taskId: string;
+    agentId?: string;
+    resumed?: boolean;
     label: string;
     description: string;
     agentType: string | null;
+    model?: string | null;
     parentToolUseId: string | null;
+    taskType?: AcpBackgroundTaskType;
+    workflowName?: string;
+    workflowProgress?: AgentChatWorkflowProgress;
   }
-  | { kind: "subagent_progress"; taskId: string; summary: string; lastToolName: string | null }
-  | { kind: "subagent_result"; taskId: string; status: "completed" | "stopped"; summary: string }
+  | {
+    kind: "subagent_progress";
+    taskId: string;
+    agentId?: string;
+    label?: string;
+    description?: string;
+    agentType?: string | null;
+    model?: string | null;
+    summary: string;
+    lastToolName: string | null;
+    usage?: AgentChatSubagentUsage;
+    taskType?: AcpBackgroundTaskType;
+    workflowName?: string;
+    workflowProgress?: AgentChatWorkflowProgress;
+  }
+  | {
+    kind: "subagent_result";
+    taskId: string;
+    agentId?: string;
+    label?: string;
+    agentType?: string | null;
+    model?: string | null;
+    status: "completed" | "failed" | "stopped";
+    summary: string;
+    usage?: AgentChatSubagentUsage;
+    taskType?: AcpBackgroundTaskType;
+    workflowName?: string;
+    workflowProgress?: AgentChatWorkflowProgress;
+  }
   /** What the agent did outside any turn, oldest first. */
   | { kind: "agent_activity"; items: AcpBackgroundItem[] };
 
@@ -443,6 +484,12 @@ export type AcpBackgroundWork = {
   turnStarting(): void;
   /** The prompt answered: report the turn's launches, then watch them. */
   turnEnded(): void;
+  /**
+   * Optional signal that a tool call arrived during an open turn (for example
+   * Antigravity's `run_workflow`), so dialects that watch on-disk progress can
+   * start polling while the turn is still running.
+   */
+  onToolCall?(toolName: string): void;
   /** True while something it watches is still running, or a held tool still waits. */
   hasOpenWork(): boolean;
   /** Work still running in the background: open subagents and tools (a held tool is not running). */

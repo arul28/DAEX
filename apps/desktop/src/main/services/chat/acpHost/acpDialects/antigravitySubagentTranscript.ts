@@ -76,6 +76,24 @@ function row(
   };
 }
 
+function finishResultText(args: string): string | null {
+  const parsed = parseToolArgs(args);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const record = parsed as Record<string, unknown>;
+  const value = "result" in record ? record.result : record;
+  if (typeof value === "string") return value.trim() || null;
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  if (value && typeof value === "object") {
+    try {
+      const json = JSON.stringify(value, null, 2);
+      return json && json !== "{}" ? `\`\`\`json\n${json}\n\`\`\`` : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 /** A child's log steps, oldest first, as transcript rows. */
 function mapAntigravitySubagentSteps(
   steps: readonly AntigravityStep[],
@@ -135,6 +153,19 @@ function mapAntigravitySubagentSteps(
             itemId,
             status,
           }, step.atMs);
+          // Workflow child agents return their answer through `finish(result=...)`
+          // without a closing prose reply; surface it as assistant text so the
+          // transcript drawer shows what the agent returned.
+          if (step.toolCall.name === "finish" && status === "completed") {
+            const output = finishResultText(step.toolCall.args);
+            if (output) {
+              push("assistant", `${step.idx}:finish-text`, {
+                type: "text",
+                text: output,
+                messageId: `${childId}:${step.idx}:finish`,
+              }, step.atMs, output);
+            }
+          }
         }
         break;
       }

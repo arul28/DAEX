@@ -285,7 +285,11 @@ function toolCall(bytes: Uint8Array | undefined): AntigravityToolCall | null {
   if (!bytes) return null;
   const name = text(bytes, 2);
   if (!name) return null;
-  return { id: text(bytes, 1), name, args: text(bytes, 3) };
+  // Workflow children return their full answer through `finish(result=...)`;
+  // keep the full decoded payload (still bounded by MAX_PAYLOAD_BYTES per step)
+  // so answers over TEXT_LIMIT stay valid JSON for transcript rendering.
+  const rawArgs = name === "finish" ? sub(bytes, 3) : undefined;
+  return { id: text(bytes, 1), name, args: rawArgs ? decoder.decode(rawArgs) : text(bytes, 3) };
 }
 
 /** A message from another conversation: a subagent's result, or a subagent's first step. */
@@ -594,20 +598,31 @@ function keyedText(bytes: Uint8Array, key: string, depth: number): string | null
 export function readAntigravityConversationMeta(file: string): AntigravityConversationMeta | undefined {
   return withLog(file, (db) => {
     const first = db.prepare("SELECT step_type AS type FROM steps ORDER BY idx LIMIT 1").get<{ type?: unknown }>();
-    const isSubagent = first?.type === STEP_TYPE_MESSAGE;
+    const isSubagentStep = first?.type === STEP_TYPE_MESSAGE;
     if (!hasTable(db, "trajectory_metadata_blob")) {
-      return { workspace: null, createdAtMs: null, systemPrompt: null, isSubagent };
+      return { workspace: null, createdAtMs: null, systemPrompt: null, isSubagent: isSubagentStep };
     }
     const row = db
       .prepare("SELECT substr(data, 1, ?) AS data FROM trajectory_metadata_blob LIMIT 1")
       .get<{ data?: unknown }>(MAX_PAYLOAD_BYTES);
     const blob = row?.data instanceof Uint8Array ? row.data : undefined;
     const seconds = varintAt(sub(blob, 2), 1);
+    // Workflow agents (`run_workflow`) open with a user step (14) rather than
+    // a parent message (101); agy links them via `source_metadata` (12: tool
+    // parent conversation 12.1.1, direct conversation_id 12.4, or
+    // hide_from_conversation_list 12.3 = 1) and, since 1.5.22,
+    // `parent_conversation_id` (5). Top-level conversations set none of those.
+    const hasParentLink = Boolean(
+      text(blob, 5)
+      || text(blob, 12, 1, 1)
+      || text(blob, 12, 4)
+      || varintAt(sub(blob, 12), 3) === 1,
+    );
     return {
       workspace: workspacePath(text(blob, 1, 1)) ?? workspacePath(text(blob, 7)),
       createdAtMs: seconds && seconds > 0 ? seconds * 1000 : null,
       systemPrompt: blob ? keyedText(blob, SYSTEM_PROMPT_KEY, META_SEARCH_DEPTH) : null,
-      isSubagent,
+      isSubagent: isSubagentStep || hasParentLink,
     };
   });
 }
