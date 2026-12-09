@@ -204,9 +204,10 @@ final class WorkNowLivePillStore: ObservableObject {
 
 // MARK: - Calm Single "Now Live" Floating Pill View
 
-/// Compact Dynamic-Island-style floating pill for active visual streams.
-/// Swipe horizontally to smoothly tuck it into the glowing dot on the header's
-/// `sidebar.right` Tools button.
+/// Compact Dynamic-Island-style live pill that sits INLINE on the chat's single
+/// composer pill row (same height & glass capsule as Chat Info and PR pills —
+/// never stacked in a separate row above notices!). Swipe horizontally to tuck
+/// it into the glowing Tools button.
 struct WorkNowLiveFloatingPill: View {
   @ObservedObject var store: WorkNowLivePillStore
   let onOpenStream: (WorkNowLiveStreamItem) -> Void
@@ -222,27 +223,29 @@ struct WorkNowLiveFloatingPill: View {
           ADEHaptics.light()
           onOpenStream(primary)
         } label: {
-          HStack(spacing: 7) {
+          HStack(spacing: 6) {
             liveDot(accent: primary.isAgentActive ? ADEColor.accent : ADEColor.success)
             Image(systemName: primary.symbolName)
-              .font(.system(size: 12, weight: .semibold))
+              .font(.system(size: 11.5, weight: .semibold))
               .foregroundStyle(ADEColor.textPrimary)
             Text(primary.title)
               .font(.caption.weight(.semibold))
               .foregroundStyle(ADEColor.textPrimary)
               .lineLimit(1)
               .truncationMode(.tail)
-            Text("·")
-              .font(.caption.weight(.bold))
-              .foregroundStyle(ADEColor.textMuted)
-            Text(primary.statusText)
-              .font(.caption.weight(.medium))
-              .foregroundStyle(primary.isAgentActive ? ADEColor.accent : ADEColor.textSecondary)
-              .lineLimit(1)
+            if primary.isAgentActive {
+              Text("·")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(ADEColor.textMuted)
+              Text(primary.statusText)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(ADEColor.accent)
+                .lineLimit(1)
+            }
           }
-          .padding(.leading, 12)
-          .padding(.trailing, store.snapshot.extraCount > 0 ? 8 : 12)
-          .padding(.vertical, 7)
+          .padding(.leading, 10)
+          .padding(.trailing, store.snapshot.extraCount > 0 ? 7 : 11)
+          .frame(height: workChatComposerChipRowHeight)
           .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -266,23 +269,21 @@ struct WorkNowLiveFloatingPill: View {
             Text("+\(store.snapshot.extraCount)")
               .font(.caption2.weight(.bold).monospacedDigit())
               .foregroundStyle(ADEColor.accent)
-              .padding(.horizontal, 9)
-              .padding(.vertical, 7)
+              .padding(.horizontal, 8)
+              .frame(height: workChatComposerChipRowHeight)
               .contentShape(Rectangle())
           }
           .accessibilityLabel("\(store.snapshot.extraCount) more live streams")
         }
       }
-      .background(ADEColor.surfaceBackground.opacity(0.92), in: Capsule(style: .continuous))
       .workChatGlass(in: Capsule(style: .continuous), interactive: true)
       .overlay(
         Capsule(style: .continuous)
           .strokeBorder(
-            (primary.isAgentActive ? ADEColor.accent : ADEColor.success).opacity(0.32),
+            (primary.isAgentActive ? ADEColor.accent : ADEColor.success).opacity(0.36),
             lineWidth: 1
           )
       )
-      .shadow(color: .black.opacity(0.14), radius: 8, y: 3)
       .offset(x: dragX)
       .opacity(max(0.2, 1.0 - abs(dragX) / 140.0))
       .highPriorityGesture(
@@ -306,7 +307,7 @@ struct WorkNowLiveFloatingPill: View {
             }
           }
       )
-      .transition(reduceMotion ? .opacity : .scale(scale: 0.88, anchor: .topTrailing).combined(with: .opacity))
+      .transition(reduceMotion ? .opacity : .scale(scale: 0.88, anchor: .trailing).combined(with: .opacity))
       .accessibilityElement(children: .contain)
       .accessibilityLabel("\(primary.title), \(primary.statusText). Swipe to tuck into Tools.")
       .accessibilityIdentifier("Work.NowLivePill")
@@ -333,6 +334,23 @@ struct WorkNowLiveFloatingPill: View {
     }
     .frame(width: 11, height: 11)
     .accessibilityHidden(true)
+  }
+}
+
+/// Isolated leaf container so `WorkChatSessionView` never subscribes to
+/// `WorkNowLivePillStore.objectWillChange`, yet the single horizontal composer
+/// pill row still appears when ONLY a live stream is active (no PR/ChatInfo pills).
+struct WorkComposerPillRowVisibilityHost<Content: View>: View {
+  @ObservedObject var store: WorkNowLivePillStore
+  let allowLivePill: Bool
+  let hasOtherRowContent: Bool
+  @ViewBuilder let content: (_ livePillVisible: Bool) -> Content
+
+  var body: some View {
+    let showLive = allowLivePill && store.isPillVisible
+    if hasOtherRowContent || showLive {
+      content(showLive)
+    }
   }
 }
 

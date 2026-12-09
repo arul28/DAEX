@@ -281,27 +281,31 @@ struct WorkToolsHeaderButton: View {
   }
 
   var body: some View {
-    Button {
-      ADEHaptics.light()
-      if isTucked {
-        livePillStore.revealFromHeader()
-      }
-      onOpen()
-    } label: {
-      if inToolbar {
-        ZStack(alignment: .topTrailing) {
-          Image(systemName: "sidebar.right")
-            .foregroundStyle(isTucked ? ADEColor.accent : ADEColor.textPrimary)
-          if hasAnyActive {
-            Circle()
-              .fill(dotColor)
-              .frame(width: 7, height: 7)
-              .overlay(Circle().stroke(ADEColor.pageBackground, lineWidth: 1.25))
-              .offset(x: 4, y: -3)
-              .accessibilityHidden(true)
-          }
+    if inToolbar {
+      // Standard native toolbar button (no custom ZStack or .plain style) so
+      // iPhone Duo's vertical side rail places Tools cleanly INSIDE the rail
+      // capsule right above Chat Actions instead of ejecting it to the top bar.
+      Button {
+        ADEHaptics.light()
+        if isTucked {
+          livePillStore.revealFromHeader()
         }
-      } else {
+        onOpen()
+      } label: {
+        Label("Tools", systemImage: "sidebar.right")
+      }
+      .foregroundStyle(isTucked ? ADEColor.accent : (isLive ? ADEColor.success : ADEColor.textPrimary))
+      .tint(isTucked ? ADEColor.accent : (isLive ? ADEColor.success : nil))
+      .accessibilityLabel(isTucked ? "Work tools, live stream tucked" : (isLive ? "Work tools, live stream active" : "Work tools"))
+      .accessibilityIdentifier("Work.Chat.Header.Tools")
+    } else {
+      Button {
+        ADEHaptics.light()
+        if isTucked {
+          livePillStore.revealFromHeader()
+        }
+        onOpen()
+      } label: {
         ZStack(alignment: .topTrailing) {
           WorkChatGlassCircleLabel(
             systemName: "sidebar.right",
@@ -332,10 +336,10 @@ struct WorkToolsHeaderButton: View {
           }
         }
       }
+      .buttonStyle(.plain)
+      .accessibilityLabel(isTucked ? "Work tools, live stream tucked" : (isLive ? "Work tools, live stream active" : "Work tools"))
+      .accessibilityIdentifier("Work.Chat.Header.Tools")
     }
-    .buttonStyle(.plain)
-    .accessibilityLabel(isTucked ? "Work tools, live stream tucked" : (isLive ? "Work tools, live stream active" : "Work tools"))
-    .accessibilityIdentifier("Work.Chat.Header.Tools")
   }
 }
 

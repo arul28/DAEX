@@ -516,8 +516,9 @@ struct WorkSessionDestinationView: View {
   /// Stored via `@State` (not `@StateObject`) so stream ticks NEVER invalidate
   /// `WorkSessionDestinationView.body`.
   @State private var livePillStore = WorkNowLivePillStore()
-  /// Selected tab while the unified Work Tools Drawer sheet is open on iPhone.
-  @State var unifiedToolsDrawerTab: WorkUnifiedToolTab? = nil
+  /// Request presenting the unified Work Tools Drawer sheet on iPhone
+  /// (`initialTab == nil` lands on Desktop's 2-column Bento Tool Grid).
+  @State var unifiedToolsDrawerRequest: WorkUnifiedToolsDrawerRequest? = nil
   @State var localEchoMessages: [WorkLocalEchoMessage] = []
   /// Picks held while a turn ran (`heldModelPick`).
   @ObservedObject var heldPicks = WorkHeldModelPickStore.shared
@@ -1223,17 +1224,18 @@ struct WorkSessionDestinationView: View {
     )
   }
 
-  /// Opens the Unified Work Tools Drawer on iPhone (defaulting to the primary
-  /// active stream's tab, or Git when idle) or toggles `DuoToolsPane` on iPad/Duo.
+  /// Opens the Unified Work Tools Drawer on iPhone (defaulting to Desktop's
+  /// 2-column Bento Tool Grid when `tab == nil`, or directly to `tab`) or
+  /// toggles `DuoToolsPane` on iPad/Duo.
   private func openUnifiedToolsDrawer(initial tab: WorkUnifiedToolTab? = nil) {
-    let picked = tab
-      ?? livePillStore.snapshot.primary?.unifiedTab
-      ?? WorkUnifiedToolTab.allCases.first(where: { livePillStore.snapshot.activeToolTabs.contains($0) })
-      ?? .git
     if let duoPane {
+      let picked = tab
+        ?? livePillStore.snapshot.primary?.unifiedTab
+        ?? WorkUnifiedToolTab.allCases.first(where: { livePillStore.snapshot.activeToolTabs.contains($0) })
+        ?? .git
       duoPane.open(picked.duoToolTab)
     } else {
-      unifiedToolsDrawerTab = picked
+      unifiedToolsDrawerRequest = WorkUnifiedToolsDrawerRequest(initialTab: tab)
     }
   }
 
@@ -2258,7 +2260,7 @@ struct WorkSessionDestinationView: View {
       .sheet(item: $laneMoveSheetSource) { source in
         LaneMoveSheet(source: source)
       }
-      .sheet(item: $unifiedToolsDrawerTab) { initialTab in
+      .sheet(item: $unifiedToolsDrawerRequest) { request in
         WorkUnifiedToolsDrawer(
           laneId: duoToolLaneId,
           sessionId: sessionId,
@@ -2274,7 +2276,7 @@ struct WorkSessionDestinationView: View {
           },
           remoteDevices: workRemoteWorkDevices(composerChatSummary?.remoteWork),
           livePillStore: livePillStore,
-          initialTab: initialTab,
+          initialTab: request.initialTab,
           onOpenLiveStage: { seed, targetLane in
             LiveStage.shared.open(
               seed,

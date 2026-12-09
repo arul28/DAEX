@@ -2009,7 +2009,13 @@ struct WorkChatSessionView: View {
   var composerBadgeChipRow: some View {
     DuoPaneReader(pane: duoPane, read: { $0.isOpen ? $0.tab : nil }, fallback: nil) { selected in
       let chips = HStack(spacing: 8) {
-        // First: the chips that change what the next send carries.
+        // First: the single calm Now Live pill (inline on the one pill row, never stacked!).
+        if inputLockMessage == nil && !isPersonalChat && !chatSummaryContext.isSideChat {
+          WorkNowLiveFloatingPill(store: activeLivePillStore) { item in
+            toolsRelay?.openStream(item)
+          }
+        }
+        // Chips that change what the next send carries.
         if showsComposerCompactFirstPill, let offer = composerCompactFirstOffer {
           WorkCompactFirstPill(offer: offer, choice: $compactFirstChoice, inRow: true)
         }
@@ -3022,8 +3028,12 @@ struct WorkChatSessionView: View {
         floatingCloudErrorBanner(errorText)
       }
 
-      if pillRow.shown {
-        composerPillRow(noticeInline: pillRow.noticeInline)
+      WorkComposerPillRowVisibilityHost(
+        store: activeLivePillStore,
+        allowLivePill: inputLockMessage == nil && !isPersonalChat && !chatSummaryContext.isSideChat,
+        hasOtherRowContent: pillRow.shown
+      ) { livePillVisible in
+        composerPillRow(noticeInline: pillRow.noticeInline, livePillVisible: livePillVisible)
           .transition(.opacity)
       }
 
@@ -3504,15 +3514,7 @@ struct WorkChatSessionView: View {
   /// stack, whose last rows are the pill row (with the jump-to-latest button
   /// at its trailing end) and the prompt box.
   private var bottomChrome: some View {
-    VStack(alignment: .leading, spacing: 6) {
-      if inputLockMessage == nil && !isPersonalChat && !chatSummaryContext.isSideChat {
-        WorkNowLiveFloatingPill(store: activeLivePillStore) { item in
-          toolsRelay?.openStream(item)
-        }
-        .padding(.horizontal, 12)
-      }
-      composerInset
-    }
+    composerInset
       .fixedSize(horizontal: false, vertical: true)
       .padding(.bottom, workChatComposerBottomGap)
       .padding(.leading, duoComposerLeadingInset)
@@ -3605,9 +3607,9 @@ struct WorkChatSessionView: View {
 
   /// The pills (or the send notice), then the jump-to-latest button.
   @ViewBuilder
-  func composerPillRow(noticeInline: Bool) -> some View {
+  func composerPillRow(noticeInline: Bool, livePillVisible: Bool = false) -> some View {
     HStack(alignment: .center, spacing: 8) {
-      if showsComposerBadgeChips {
+      if showsComposerBadgeChips || livePillVisible {
         // Short windows: the notice leads the pills on their one row.
         if noticeInline, let composerFeedback {
           composerFeedbackNotice(composerFeedback, inline: true)
