@@ -528,9 +528,9 @@ export function ProviderAccountsPanel({
   };
 
   // An empty default account's card has its own Sign in, for the same
-  // account: the page's sign-in row would only say it twice.
+  // account: the page's sign-in row would only say it twice while it shows.
   const defaultCard = instances.find((instance) => instance.isDefault);
-  const lead = defaultCard && !providerInstanceHasAccount(defaultCard) ? null : signIn;
+  const cardSignsIn = Boolean(defaultCard && !providerInstanceHasAccount(defaultCard));
 
   return (
     <>
@@ -538,7 +538,8 @@ export function ProviderAccountsPanel({
         title="Accounts"
         count={where ? countedAccounts(where.accounts).length : loginCount}
         bodyStyle={{ gap: 12 }}
-        lead={lead}
+        lead={signIn}
+        hideLeadWhenOpen={cardSignsIn}
         actions={
           <>
             {where ? <AskComputersButton where={where} /> : null}
@@ -657,7 +658,7 @@ export function ProviderAccountsPanel({
                   else cardRefs.current.delete(instance.id);
                   if (!signInAnchorRef) return;
                   // Points the page's "Sign in" here only while the row is hidden; clears only its own node.
-                  if (node && lead === null && instance.id === defaultCard?.id) signInAnchorRef.current = node;
+                  if (node && cardSignsIn && instance.id === defaultCard?.id) signInAnchorRef.current = node;
                   else if (!node && previous && signInAnchorRef.current === previous) signInAnchorRef.current = null;
                 }}
                 highlighted={highlightedInstanceId === instance.id}

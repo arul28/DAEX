@@ -4849,10 +4849,15 @@ export function buildProviderInstancesDomainService(
     },
     async removeOwnLogin(args: unknown) {
       const input = isRecord(args) ? args : {};
-      return await store.removeOwnLogin({ provider: input.provider, email: input.email });
+      const result = await store.removeOwnLogin({ provider: input.provider, email: input.email });
+      capture("own_login_removed", "completed", input.provider);
+      return result;
     },
     async restoreOwnLogin(args: unknown) {
-      return { instances: await store.restoreOwnLogin({ provider: isRecord(args) ? args.provider : undefined }) };
+      const provider = isRecord(args) ? args.provider : undefined;
+      const instances = await store.restoreOwnLogin({ provider });
+      capture("own_login_restored", "completed", provider);
+      return { instances };
     },
     setAccent(args: unknown) {
       const input = isRecord(args) ? args : {};
