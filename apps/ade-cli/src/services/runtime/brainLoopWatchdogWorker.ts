@@ -108,6 +108,8 @@ export function evaluateBrainLoopWatchdog(args: {
   previousCheckMonotonicMs: number;
   thresholdMs: number;
   checkIntervalMs: number;
+  /** Off-CPU pause milliseconds observed by the worker since the last heartbeat. */
+  workerPausedSinceHeartbeatMs?: number;
 }): BrainLoopWatchdogEvaluation {
   // Stringified into the worker like brainLoopFreezeCause: it names nothing
   // outside itself.
@@ -116,7 +118,9 @@ export function evaluateBrainLoopWatchdog(args: {
     0,
     args.nowMonotonicMs - args.lastHeartbeatMonotonicMs,
   );
-  const blockedMs = Math.floor(Math.min(wallSinceHeartbeat, monotonicSinceHeartbeat));
+  const rawBlockedMs = Math.floor(Math.min(wallSinceHeartbeat, monotonicSinceHeartbeat));
+  const pausedMs = Math.max(0, Math.floor(args.workerPausedSinceHeartbeatMs ?? 0));
+  const blockedMs = Math.max(0, rawBlockedMs - pausedMs);
   const wallSinceCheck = Math.max(0, args.nowWallMs - args.previousCheckWallMs);
   const monotonicSinceCheck = Math.max(
     0,
@@ -127,14 +131,23 @@ export function evaluateBrainLoopWatchdog(args: {
     args.checkIntervalMs * 4,
   );
   const checkGapDeltaMs = Math.abs(wallSinceCheck - monotonicSinceCheck);
-  const slept = wallSinceCheck > sleepGapFloorMs
+  const bothJumped = wallSinceCheck > sleepGapFloorMs
     && monotonicSinceCheck > sleepGapFloorMs
     && checkGapDeltaMs <= Math.max(2_000, Math.max(wallSinceCheck, monotonicSinceCheck) * 0.25);
+  // On Linux (and VM checkpoint/suspend-resume), CLOCK_MONOTONIC stops while
+  // suspended while CLOCK_REALTIME (`Date.now()`) jumps forward by the sleep
+  // duration. A single worker check spanning a large wall-clock jump while the
+  // monotonic clock did not outrun it is a suspend/resume, never a wedge.
+  const wallJumpedOnSuspend = wallSinceCheck > sleepGapFloorMs
+    && monotonicSinceCheck <= wallSinceCheck;
+  const slept = bothJumped || wallJumpedOnSuspend;
   return {
     blocked: !slept && blockedMs > args.thresholdMs,
     blockedMs,
     slept,
-    sleepGapMs: slept ? Math.floor(Math.min(wallSinceCheck, monotonicSinceCheck)) : 0,
+    sleepGapMs: slept
+      ? Math.floor(bothJumped ? Math.min(wallSinceCheck, monotonicSinceCheck) : wallSinceCheck)
+      : 0,
   };
 }
 
@@ -163,6 +176,10 @@ export function buildBrainLoopWatchdogWorkerSource(): string {
       };
     };
     let usageAtHeartbeat = usageNow();
+    let usageAtPreviousCheck = usageAtHeartbeat;
+    // Off-CPU time the worker thread itself missed since the last heartbeat
+    // (hypervisor thaw, OS pause): never counted as a main-thread wedge.
+    let workerPausedSinceHeartbeatMs = 0;
     // The freeze the watchdog is waiting out instead of killing, if any.
     let machineWait = null;
     // While it waits, it keeps the machine heartbeat fresh so the outside
@@ -368,6 +385,7 @@ export function buildBrainLoopWatchdogWorkerSource(): string {
           checkIntervalMs = nextInterval;
           previousCheckWallMs = Date.now();
           previousCheckMonotonicMs = monotonicMs();
+          usageAtPreviousCheck = usageNow();
           armCheckTimer();
         }
         return;
@@ -375,6 +393,7 @@ export function buildBrainLoopWatchdogWorkerSource(): string {
       if (!message || message.type !== "heartbeat") return;
       lastHeartbeatWallMs = Date.now();
       lastHeartbeatMonotonicMs = monotonicMs();
+      workerPausedSinceHeartbeatMs = 0;
       projectOpenStallReported = false;
       if (machineWait) {
         // The machine let go: the wait was right, so no wedge is left to report.
@@ -410,13 +429,23 @@ export function buildBrainLoopWatchdogWorkerSource(): string {
     const runCheck = () => {
       const nowWallMs = Date.now();
       const nowMonotonicMs = monotonicMs();
+      const currentUsage = usageNow();
       if (lastHeartbeatWallMs == null || lastHeartbeatMonotonicMs == null) {
         previousCheckWallMs = nowWallMs;
         previousCheckMonotonicMs = nowMonotonicMs;
+        usageAtPreviousCheck = currentUsage;
         return;
       }
 
       const monotonicSinceCheck = nowMonotonicMs - previousCheckMonotonicMs;
+      // This thread's own timer ran late, so the whole process was off the CPU
+      // for the lateness (minus any CPU the process burned during the gap, so a
+      // 100% CPU busy loop on a single core cannot excuse itself).
+      const lateMs = monotonicSinceCheck - checkIntervalMs;
+      if (lateMs >= BRAIN_LOOP_WORKER_LATE_REPORT_MS) {
+        const tickCpuMs = Math.max(0, currentUsage.cpuMs - usageAtPreviousCheck.cpuMs);
+        workerPausedSinceHeartbeatMs += Math.max(0, lateMs - tickCpuMs);
+      }
       const evaluation = evaluateBrainLoopWatchdog({
         nowWallMs,
         nowMonotonicMs,
@@ -426,16 +455,16 @@ export function buildBrainLoopWatchdogWorkerSource(): string {
         previousCheckMonotonicMs,
         thresholdMs: workerData.thresholdMs,
         checkIntervalMs,
+        workerPausedSinceHeartbeatMs,
       });
       previousCheckWallMs = nowWallMs;
       previousCheckMonotonicMs = nowMonotonicMs;
-      // This thread's own timer ran late, so the whole process was off the CPU
-      // for the lateness. Nothing on the main thread can observe its own absence,
-      // so report it whether or not it is long enough to forgive below. The
+      usageAtPreviousCheck = currentUsage;
+      // Nothing on the main thread can observe its own absence, so report the
+      // worker's lateness whether or not it is long enough to forgive below. The
       // timer was due at previousCheck + interval and fired now, so the paused
       // interval is [now - lateMs, now]. The main thread matches it against its
       // own lag.
-      const lateMs = monotonicSinceCheck - checkIntervalMs;
       if (lateMs >= BRAIN_LOOP_WORKER_LATE_REPORT_MS) {
         try {
           parentPort.postMessage({
@@ -450,6 +479,8 @@ export function buildBrainLoopWatchdogWorkerSource(): string {
         // breadcrumb, which a resume must not leave for the next start.
         lastHeartbeatWallMs = nowWallMs;
         lastHeartbeatMonotonicMs = nowMonotonicMs;
+        workerPausedSinceHeartbeatMs = 0;
+        usageAtHeartbeat = currentUsage;
         // A suspended process resumes with a stale heartbeat. Forgive that gap so
         // the resume is not read as a block; the pause report above labels it.
         return;

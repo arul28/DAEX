@@ -129,6 +129,72 @@ function hasSupervisorMark(procRoot: string, pid: number): boolean {
   }
 }
 
+/** Reads one variable from a Linux process's `/proc/<pid>/environ`, or null. */
+function readProcEnvVar(procRoot: string, pid: number, name: string): string | null {
+  try {
+    const prefix = `${name}=`;
+    for (const entry of fs.readFileSync(path.join(procRoot, String(pid), "environ"), "utf8").split("\0")) {
+      if (entry.startsWith(prefix)) return entry.slice(prefix.length).trim() || null;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * True when an entrypoint supervisor loop (`ade-entrypoint.sh` on Linux,
+ * `supervise.sh` on a DAEX Cloud Mac) is actively supervising `socketPath`.
+ *
+ * Used by CLI auto-spawn so a command racing the entrypoint's own boot or
+ * restart delay waits for the entrypoint's brain instead of spawning a
+ * detached rival that fights for the socket.
+ */
+export function isEntrypointSupervisorRunningForSocket(
+  socketPath: string,
+  options: {
+    platform?: NodeJS.Platform;
+    procRoot?: string;
+    env?: NodeJS.ProcessEnv;
+    homeDir?: string;
+    spawnSync?: ServiceManagerSpawnSync;
+  } = {},
+): boolean {
+  const platform = options.platform ?? process.platform;
+  if (platform === "linux") {
+    const procRoot = options.procRoot ?? "/proc";
+    const homeDir = options.homeDir ?? os.homedir();
+    let entries: string[];
+    try {
+      entries = fs.readdirSync(procRoot);
+    } catch {
+      return false;
+    }
+    for (const entry of entries) {
+      if (!/^\d+$/.test(entry)) continue;
+      const pid = Number(entry);
+      if (pid === process.pid) continue;
+      const line = readCommandLine(procRoot, pid);
+      if (!line || !line.includes(TEMPLATE_ENTRYPOINT)) continue;
+      const procAdeHome = readProcEnvVar(procRoot, pid, "ADE_HOME")
+        ?? resolveDefaultAdeHome(null, readProcEnvVar(procRoot, pid, "HOME") ?? homeDir);
+      const expectedSocket = path.join(procAdeHome, "sock", "ade.sock");
+      if (isSameServeSocketPath(expectedSocket, socketPath)) return true;
+    }
+    return false;
+  }
+  if (platform === "darwin") {
+    const env = options.env ?? process.env;
+    if (env[ENTRYPOINT_SUPERVISOR_ENV]?.trim() !== "entrypoint") return false;
+    const homeDir = options.homeDir ?? os.homedir();
+    const expectedAdeHome = env.ADE_HOME?.trim() || resolveDefaultAdeHome(null, homeDir);
+    if (!isSameServeSocketPath(path.join(expectedAdeHome, "sock", "ade.sock"), socketPath)) return false;
+    const table = psTable(options.spawnSync ?? spawnSync);
+    return table.list().some((row) => row.pid !== process.pid && row.line.includes(MAC_SUPERVISOR));
+  }
+  return false;
+}
+
 /** Linux: /proc. */
 function procTable(procRoot: string): ProcessTable {
   return {

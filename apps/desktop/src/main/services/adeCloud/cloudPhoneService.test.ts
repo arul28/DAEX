@@ -340,4 +340,107 @@ describe("ADE Cloud iPhone: the phone keeps its cloud computer awake", () => {
     expect(gate).toHaveBeenCalledTimes(1);
     expect(starts).toBe(1);
   });
+
+  it("never starts a phone again behind a stop that cut a command short, and answers phone_stopped", async () => {
+    let starts = 0;
+    let live = false;
+    const phone: CloudPhoneStart["phone"] = { id: "phone-1", state: "ready", device: "iphone", readyAt: Date.now(), queueUntil: null, endReason: null, stopNotice: null, provider: "revyl" };
+    let service!: ReturnType<typeof createCloudPhoneService>;
+    const client = {
+      account: "account-1",
+      async phoneState(): Promise<CloudPhoneState> {
+        return { access: "on", minutes: { included: 100, used: 0, left: 100 }, phone: live ? phone : null, toolchains: [] };
+      },
+      async phoneStart(): Promise<CloudPhoneStart> {
+        starts += 1;
+        live = true;
+        return { phone: { ...phone, id: `phone-${starts}` }, reused: false, token: { token: "", expiresAt: Date.now() + 3_600_000 }, minutes: { included: 100, used: 0, left: 100 }, apiBase: "", provider: "revyl" };
+      },
+      async phoneStop() {
+        live = false;
+        return { stopped: true };
+      },
+      async phoneCall(): Promise<{ status: number; type: string; body: Buffer }> {
+        // The person presses Stop while the command runs; the phone's call then fails as gone.
+        await service.stop({});
+        return { status: 409, type: "application/json", body: Buffer.from(JSON.stringify({ code: "phone_not_running" })) };
+      },
+    } as unknown as CloudProvider;
+    service = createCloudPhoneService({
+      provider: async () => client,
+      whyNoProvider: async () => null,
+      fetch: (async () => new Response(null, { status: 204 })) as unknown as typeof fetch,
+    });
+    await service.start({});
+    const gate = vi.fn(async () => null);
+    await expect(service.withStartApproval(gate, () => service.look({}))).rejects.toMatchObject({ code: "phone_stopped" });
+    expect(gate).not.toHaveBeenCalled();
+    expect(starts).toBe(1);
+  });
+});
+
+describe("ADE Cloud iPhone: an agent's phone stops after its turn", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** A phone the chat `chat-1` started, with the provider's stop and view counted. */
+  async function agentPhone() {
+    let live = false;
+    const stops: number[] = [];
+    const phone: CloudPhoneStart["phone"] = { id: "phone-1", state: "ready", device: "iphone", readyAt: Date.now(), queueUntil: null, endReason: null, stopNotice: null, provider: "revyl" };
+    const client = {
+      account: "account-1",
+      async phoneState(): Promise<CloudPhoneState> {
+        return { access: "on", minutes: { included: 100, used: 0, left: 100 }, phone: live ? phone : null, toolchains: [] };
+      },
+      async phoneStart(): Promise<CloudPhoneStart> {
+        live = true;
+        return { phone, reused: false, token: { token: "", expiresAt: Date.now() + 3_600_000 }, minutes: { included: 100, used: 0, left: 100 }, apiBase: "", provider: "revyl" };
+      },
+      async phoneStop(input?: { phoneId?: string }) {
+        if (input?.phoneId && input.phoneId !== phone.id) return { stopped: false };
+        stops.push(Date.now());
+        live = false;
+        return { stopped: true };
+      },
+      async phoneView() {
+        return { url: "https://example.invalid/view", expiresAt: Date.now() + 3_600_000 };
+      },
+    } as unknown as CloudProvider;
+    const service = createCloudPhoneService({
+      provider: async () => client,
+      whyNoProvider: async () => null,
+      fetch: (async () => new Response(null, { status: 204 })) as unknown as typeof fetch,
+    });
+    await service.start({ approval: { by: "agent", chatSessionId: "chat-1" } } as unknown as Parameters<typeof service.start>[0]);
+    return { service, stops };
+  }
+
+  it("stops it shortly after the turn ends when nobody opened its controls", async () => {
+    const { service, stops } = await agentPhone();
+    vi.useFakeTimers();
+    service.agentTurnEnded("chat-1");
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(stops).toHaveLength(1);
+  });
+
+  it("keeps it for a turn that starts within the grace, for another chat's turn, and for a person at its controls", async () => {
+    const chained = await agentPhone();
+    vi.useFakeTimers();
+    chained.service.agentTurnEnded("chat-1");
+    await vi.advanceTimersByTimeAsync(10_000);
+    chained.service.agentTurnStarted("chat-1");
+    chained.service.agentTurnEnded("chat-2");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(chained.stops).toHaveLength(0);
+    vi.useRealTimers();
+
+    const watched = await agentPhone();
+    await watched.service.view({ control: true });
+    vi.useFakeTimers();
+    watched.service.agentTurnEnded("chat-1");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(watched.stops).toHaveLength(0);
+  });
 });

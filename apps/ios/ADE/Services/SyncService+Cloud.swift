@@ -1809,7 +1809,7 @@ extension SyncService {
     if fleetKey.hasPrefix(ADECloudMachine.savedFleetKeyPrefix) {
       return String(fleetKey.dropFirst(ADECloudMachine.savedFleetKeyPrefix.count))
     }
-    if let machineKey = AccountService.shared.machine(forFleetKey: fleetKey)?.machineKey {
+    if let machineKey = AccountService.shared.accountMachineKey(forFleetKey: fleetKey) {
       if cloudMachineFleetKeys.contains(fleetKey), cloudAccountKeyByFleetKey[fleetKey] != machineKey {
         cloudAccountKeyByFleetKey[fleetKey] = machineKey
       }

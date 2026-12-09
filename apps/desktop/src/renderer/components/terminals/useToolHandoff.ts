@@ -163,7 +163,7 @@ export function useToolHandoff(args: {
     touchTimerRef.current = null;
   }, []);
 
-  const takeOver = useCallback((tile: CatalogCardView) => {
+  const takeOver = useCallback((tile: CatalogCardView, options: { quiet?: boolean } = {}) => {
     if (!sessionId) return;
     endTouchHold();
     // One hold at a time: the tool held before is handed back first (with its
@@ -171,7 +171,9 @@ export function useToolHandoff(args: {
     const previous = heldRef.current;
     if (previous && (previous.sessionId !== sessionId || previous.tool !== tile.tool)) handBackRef.current();
     const noun = toolNoun(tile);
-    const tell = canTellRef.current && turnRunningRef.current;
+    // A tap on the picture (`quiet`) holds the tool without a note: a look is
+    // not a handoff, and its note and the "done" one after it read as noise.
+    const tell = !options.quiet && canTellRef.current && turnRunningRef.current;
     setHeld({ sessionId, tool: tile.tool, noun, pin: pinRef.current, told: tell });
     if (!tell) return;
     void noteToAgent(
@@ -192,7 +194,7 @@ export function useToolHandoff(args: {
    * (`agentUses`) that takes it over, so the two do not work on it at once.
    */
   const touch = useCallback((tile: CatalogCardView, agentUses: boolean) => {
-    if (agentUses && heldRef.current?.tool !== tile.tool) takeOver(tile);
+    if (agentUses && heldRef.current?.tool !== tile.tool) takeOver(tile, { quiet: true });
     else if (touchTimerRef.current == null) return;
     endTouchHold();
     touchTimerRef.current = window.setTimeout(() => handBackRef.current(), TOUCH_HOLD_MS);

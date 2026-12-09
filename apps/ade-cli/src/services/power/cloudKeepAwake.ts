@@ -27,9 +27,13 @@
 import fs from "node:fs";
 import path from "node:path";
 import { isAdeCloudComputer, isAdeCloudMac } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
+import { BOTS_CALL_READ_METHODS } from "../../../../desktop/src/main/services/adeActions/actionPolicy";
 import { adeActionAccess, isBackgroundAdeWrite } from "../../../../desktop/src/shared/adeActionAccess";
 import { CLOUD_MAC_WAKE_LEAD_MS, CLOUD_WAKE_LEAD_MS } from "../../../../account-directory/src/cloud/contract";
 import { cloudFreezeRefusal, freezeCloudComputerForIdleSleep, liftCloudIdleSleepFreeze } from "./cloudDeleteFreeze";
+
+/** Busy reason while the cross-scope outbox is actively delivering a child or scout completion. */
+export const CLOUD_OUTBOX_DELIVERY_BUSY_REASON = "outbox_delivery";
 
 /** One ping a minute: a 5-minute timeout (the provider's shortest) survives four missed pings. */
 export const CLOUD_KEEP_AWAKE_INTERVAL_MS = 60_000;
@@ -229,6 +233,13 @@ export function cloudRemoteUseKind(domain: string | null | undefined, action: st
   // A personal chat (`personalChats.call`, or the phone's `personalChats.<action>`): a turn,
   // a steer, an answer or its terminal is work; its reads and the agent's own reports are not.
   if (domain === "personalChats") return PERSONAL_CHAT_WORK.has(action) ? "work" : null;
+  // A scout call (`bots.call`, over paired RPC or sync): asks and writes are work; reads are not.
+  if (domain === "bots" && action === "call") {
+    const method = args && typeof args === "object" && typeof (args as { method?: unknown }).method === "string"
+      ? (args as { method: string }).method.trim()
+      : "";
+    return method && !(BOTS_CALL_READ_METHODS as readonly string[]).includes(method) ? "work" : null;
+  }
   // A person watching a tool (Linux Desktop, a preview) keeps an awake computer awake.
   if (isStillWatchingCall(domain, action)) return "work";
   // A draft's keystrokes (`prewarmDraft`), or a keystroke in an open chat

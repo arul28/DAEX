@@ -5481,7 +5481,7 @@ final class SyncService: ObservableObject {
   /// dialing. A person's request then dials (`dialFocusedLinkForPerson`).
   private(set) var automaticReconnectRefused = false
   /// User-initiated disconnects should stay disconnected until the user explicitly reconnects or pairs again.
-  private var autoReconnectPausedByUser = false
+  private(set) var autoReconnectPausedByUser = false
   /// When a saved pairing exists but discovery has not resolved the host yet, wait
   /// for live Bonjour data instead of dialing stale cached IPs on launch.
   private var autoReconnectAwaitingLiveDiscovery = false
@@ -11336,10 +11336,14 @@ final class SyncService: ObservableObject {
       // after a suspension that attempt is almost certainly a zombie from
       // before it, and honoring it is what made foreground a no-op.
       await reconnectIfPossible(replaceSuspendedSession: true)
+      refreshOpenSavedCloudChatTranscripts()
       return
     }
 
-    guard !reconnectConnectInFlight else { return }
+    guard !reconnectConnectInFlight else {
+      refreshOpenSavedCloudChatTranscripts()
+      return
+    }
     if canSendLiveRequests() {
       // Short background: the socket is probably real, so take the fast path
       // but stop treating it as proven. The probe runs alongside the refreshes
@@ -11372,6 +11376,8 @@ final class SyncService: ObservableObject {
         foreignLaunchRefresh
       )
       flushPendingOperationsAndScheduleRetry()
+      // Any open fleet cloud chat whose computer is asleep still reads from the account.
+      refreshOpenSavedCloudChatTranscripts()
       return
     }
 
@@ -11388,6 +11394,7 @@ final class SyncService: ObservableObject {
       }
     }
     await reconnectIfPossible()
+    refreshOpenSavedCloudChatTranscripts()
   }
 
   func pairAndConnect(
@@ -16109,6 +16116,15 @@ final class SyncService: ObservableObject {
         requestSnapshot: requestSnapshot
       )
     }
+    // The focused machine is an ADE Cloud computer with no live link (asleep,
+    // or still waking): show the saved copy now, as a fleet computer's chat
+    // does above. Without it the thread opened empty ("No chat messages yet")
+    // until the computer woke and answered. Nothing here wakes it.
+    if let key = chatThreadKey(for: trimmedSessionId),
+       key.machineKey == focusedMachineKey,
+       let accountKey = savedCloudChatAccountKey(forThreadKey: key) {
+      AccountCloudStore.shared.loadSavedTranscript(key: key, accountMachineKey: accountKey, using: self)
+    }
     let wasSubscribed = subscribedChatSessionIds.contains(trimmedSessionId)
     retainChatEventSubscription(sessionId: trimmedSessionId)
     let needsRemoteActivation = chatSubscriptionsNeedingRemoteActivation.contains(trimmedSessionId)
@@ -16241,6 +16257,16 @@ final class SyncService: ObservableObject {
       BotChatStreams.shared.open(sessionId: trimmedSessionId, botId: botId, sync: self, requestSnapshot: true)
       return
     }
+    // An asleep or deleted ADE Cloud computer (focused or fleet): reload the
+    // saved copy from the account instead of asking an offline socket.
+    if let key = chatThreadKey(for: trimmedSessionId),
+       let accountKey = savedCloudChatAccountKey(forThreadKey: key) {
+      clearChatSnapshotWatchdogState(sessionId: trimmedSessionId)
+      recentFullChatSnapshotRequestBySession.removeValue(forKey: trimmedSessionId)
+      localStateRevision += 1
+      AccountCloudStore.shared.loadSavedTranscript(key: key, accountMachineKey: accountKey, using: self)
+      return
+    }
     if isRemoteMachineChat(sessionId: trimmedSessionId) {
       remoteChatConnection(for: trimmedSessionId)?.requestChatSnapshot(sessionId: trimmedSessionId)
       return
@@ -16277,6 +16303,15 @@ final class SyncService: ObservableObject {
 
     let attempts = chatSnapshotResendAttemptsBySession[sessionId] ?? 0
     guard attempts < chatSnapshotResendLimit, canSendLiveRequests() else {
+      // If the focused ADE Cloud computer went to sleep while the live snapshot
+      // was in flight, show the saved copy from the account instead of a stall error.
+      if let key = chatThreadKey(for: sessionId),
+         let accountKey = savedCloudChatAccountKey(forThreadKey: key) {
+        recentFullChatSnapshotRequestBySession.removeValue(forKey: sessionId)
+        clearChatSnapshotWatchdogState(sessionId: sessionId)
+        AccountCloudStore.shared.loadSavedTranscript(key: key, accountMachineKey: accountKey, using: self)
+        return
+      }
       syncChatLog.notice(
         "chat_subscribe_stalled session=\(sessionId, privacy: .public) attempts=\(attempts, privacy: .public)"
       )
@@ -31608,7 +31643,20 @@ extension SyncService: ChatThreadTransport {
       return
     }
     if let connection = fleetConnection(forThreadKey: key) {
-      connection.requestChatSnapshot(sessionId: key.sessionId)
+      // A cloud chat opened while its computer had no fleet connection yet
+      // wasn't registered in `connection.chatScopes`; subscribe it now so the
+      // live snapshot and future turns reach the thread once it wakes.
+      if !connection.isChatSubscribed(key.sessionId),
+         let remote = routedRemoteMachineChat(key.sessionId) {
+        _ = connection.subscribeChat(
+          sessionId: key.sessionId,
+          projectId: remote.projectId,
+          rootPath: remote.rootPath,
+          requestSnapshot: true
+        )
+      } else {
+        connection.requestChatSnapshot(sessionId: key.sessionId)
+      }
       return
     }
     syncChatLog.notice(
@@ -33415,20 +33463,44 @@ extension SyncService {
     let ownKeys = Set(savedByMachine.keys).subtracting(savedKeys).subtracting(accountKeys)
     var keys: [String] = []
     var ownFleetKeys = Set<String>()
+    var accountKeysChanged = false
     for machine in account.machines {
       guard let deviceId = machine.deviceId, !deviceId.isEmpty else { continue }
       if accountKeys.contains(machine.machineKey) {
-        keys.append(HiddenMachineStore.fleetKey(deviceId: deviceId))
+        let fleetKey = HiddenMachineStore.fleetKey(deviceId: deviceId)
+        keys.append(fleetKey)
+        if cloudAccountKeyByFleetKey[fleetKey] != machine.machineKey {
+          cloudAccountKeyByFleetKey[fleetKey] = machine.machineKey
+          accountKeysChanged = true
+        }
       } else if ownKeys.contains(machine.machineKey) {
         ownFleetKeys.insert(HiddenMachineStore.fleetKey(deviceId: deviceId))
       }
     }
     cloudMachineFleetKeys = Set(keys)
+    if accountKeysChanged {
+      localStateRevision += 1
+      refreshOpenSavedCloudChatTranscripts(onlyIfEmpty: true)
+    }
     // An own machine an older build took for an ADE Cloud computer just left
     // the set, which records it as a seen one: it is not a deleted computer.
     if forgetSeenCloudFleetKeys(ownFleetKeys) { updateFocusedMachineListing() }
     leaveDeletedFocusedCloudComputer()
     forgetDeletedCloudComputerPairings()
+  }
+
+  /// Loads or refreshes saved transcripts for currently attached (visible)
+  /// ADE Cloud chats whose computer has no live link. Never wakes a computer.
+  func refreshOpenSavedCloudChatTranscripts(onlyIfEmpty: Bool = false) {
+    for key in chatThreadRegistry.attachedKeys {
+      guard let accountKey = savedCloudChatAccountKey(forThreadKey: key) else { continue }
+      if onlyIfEmpty,
+         let frame = chatThreadRegistry.existingModel(for: key)?.frame,
+         frame.presentation.timelineCount > 0 {
+        continue
+      }
+      AccountCloudStore.shared.loadSavedTranscript(key: key, accountMachineKey: accountKey, using: self)
+    }
   }
 }
 

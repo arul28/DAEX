@@ -253,6 +253,8 @@ export type SubagentSpawnAnchorRenderEvent = {
    * subagent). The whole card becomes a button that navigates to this session.
    */
   childSessionId: string | null;
+  /** Set when the spawned child chat runs on another machine than this parent. */
+  childMachineName?: string | null;
   /** Provider task id for the per-task stop control; null when this card navigates. */
   taskId: string | null;
   /** Cosmetic relationship + completion-report policy; null for runtime-native subagents. */
@@ -339,6 +341,8 @@ export type SubagentResultCardRenderEvent = {
    * settled child chat stays openable. Null for runtime-native subagents.
    */
   childSessionId: string | null;
+  /** Set when the spawned child chat ran on another machine than this parent. */
+  childMachineName?: string | null;
   /** Child turn id that produced this settled card, when known. */
   childTurnId?: string | null;
   /** Cosmetic relationship; null for runtime-native subagents. */
@@ -863,6 +867,7 @@ type SubagentAnchorState = {
   lastToolName: string | null;
   toolCount: number | null;
   status: SubagentCardStatus;
+  childMachineName: string | null;
   resultSummary: string | null;
   error: string | null;
   /** Child session id for a spawned ADE chat (`chat:<id>` taskId); null otherwise. */
@@ -2983,6 +2988,7 @@ function spawnAnchorEvent(
     endedAt: null,
     resultSummary: null,
     childSessionId: state.childSessionId,
+    ...(state.childMachineName ? { childMachineName: state.childMachineName } : {}),
     taskId: state.taskId,
     spawnKind: state.spawnKind,
     ...(state.readOnly ? { readOnly: true } : {}),
@@ -3039,6 +3045,8 @@ function enrichSubagentStateFromEvent(
   if (event.type === "subagent_started" && event.readOnly === true) state.readOnly = true;
   const parentAgentId = subagentText((event as { parentAgentId?: unknown }).parentAgentId);
   if (parentAgentId) state.parentAgentId = parentAgentId;
+  const childMachineName = subagentText((event as { childMachineName?: unknown }).childMachineName);
+  if (childMachineName) state.childMachineName = childMachineName;
   const workflowName = subagentText((event as { workflowName?: unknown }).workflowName);
   if (workflowName) state.workflowName = workflowName;
   // The workflow snapshot rides the workflow task's own events, newest wins.
@@ -3140,6 +3148,7 @@ function handleSubagentLifecycleEvent(
       resultSummary: null,
       error: null,
       childSessionId: null,
+      childMachineName: null,
       taskId: taskId && !taskId.startsWith("chat:") ? taskId : null,
       spawnKind: null,
       readOnly: false,
@@ -3354,6 +3363,7 @@ function handleSubagentLifecycleEvent(
     })(),
     resultLanded: resultLandedBeforeStop,
     childSessionId: state.childSessionId,
+    ...(state.childMachineName ? { childMachineName: state.childMachineName } : {}),
     ...(childTurnId ? { childTurnId } : {}),
     spawnKind: state.spawnKind,
     ...(state.readOnly ? { readOnly: true } : {}),

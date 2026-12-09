@@ -27,6 +27,62 @@ struct SyncRemoteMachineChat: Hashable {
   let rootPath: String
 }
 
+/// Where a chat lives in `machineFleet` (live or resting cloud computer roster),
+/// including chats in other projects not listed in `workListRemoteChats`.
+struct SyncFleetChatLocation: Equatable {
+  let machineKey: String
+  let projectId: String
+  let rootPath: String?
+  let chat: RemoteRosterChat
+}
+
+extension SyncService {
+  /// Finds `sessionId` across every machine in `machineFleet` (including
+  /// resting DAEX Cloud computers' synthetic rosters). Checks `preferredMachineKey`
+  /// and `remoteMachineChat(sessionId:)` first, then other non-focused machines,
+  /// then the focused machine.
+  func fleetChatLocation(
+    sessionId: String,
+    preferredMachineKey: String? = nil
+  ) -> SyncFleetChatLocation? {
+    let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, let fleet = machineFleet else { return nil }
+    func find(in machine: MachineFleet.Machine) -> SyncFleetChatLocation? {
+      for project in machine.projects {
+        if let chat = project.chats.first(where: { $0.id == trimmed }) {
+          return SyncFleetChatLocation(
+            machineKey: machine.machineKey,
+            projectId: project.projectId,
+            rootPath: project.rootPath,
+            chat: chat
+          )
+        }
+      }
+      return nil
+    }
+    if let key = preferredMachineKey,
+       let machine = fleet.machine(for: key),
+       let found = find(in: machine) {
+      return found
+    }
+    if let key = remoteMachineChat(sessionId: trimmed)?.machineKey,
+       key != preferredMachineKey,
+       let machine = fleet.machine(for: key),
+       let found = find(in: machine) {
+      return found
+    }
+    for machine in fleet.machines where machine.machineKey != focusedMachineKey {
+      if let found = find(in: machine) { return found }
+    }
+    if let focusedKey = focusedMachineKey,
+       let machine = fleet.machine(for: focusedKey),
+       let found = find(in: machine) {
+      return found
+    }
+    return nil
+  }
+}
+
 /// Routes the work of one async task to a chat's machine. The chat screen of a
 /// chat on another machine runs its artifact reads inside
 /// `SyncFleetTaskRoute.$chat.withValue(...)`, so calls that carry no session id

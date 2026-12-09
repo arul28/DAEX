@@ -264,31 +264,51 @@ struct WorkChatConnectingFrame: View {
 /// it is up.
 struct CloudComputerWakeBanner: View {
   let machineName: String
+  var titleOverride: String? = nil
+  var subtitleOverride: String? = nil
+  var onCheckStatus: (() -> Void)? = nil
+  @State private var isSlowWake = false
+
+  private static let slowWakeThreshold: Duration = .seconds(75)
 
   var body: some View {
     HStack(spacing: 10) {
       ProgressView()
         .controlSize(.small)
       VStack(alignment: .leading, spacing: 1) {
-        Text("Waking \(machineName)…")
+        Text(titleOverride ?? "Waking \(machineName)…")
           .font(.subheadline.weight(.semibold))
           .foregroundStyle(ADEColor.textPrimary)
           .lineLimit(1)
-        Text("A cloud computer can take a minute to start.")
+        Text(isSlowWake
+          ? "Still starting — sometimes takes up to 2 minutes."
+          : (subtitleOverride ?? "A cloud computer can take a minute to start."))
           .font(.caption)
           .foregroundStyle(ADEColor.textSecondary)
           .lineLimit(2)
       }
       Spacer(minLength: 0)
+      if isSlowWake, let onCheckStatus {
+        Button("Check status", action: onCheckStatus)
+          .font(.subheadline.weight(.semibold))
+          .buttonStyle(.borderless)
+          .foregroundStyle(ADEColor.accent)
+          .adeInspectable("CloudComputer.Waking.CheckStatus")
+      }
     }
     .padding(.horizontal, 14)
     .padding(.vertical, 10)
     .workChatGlass(in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     .padding(.horizontal, 12)
     .padding(.top, 6)
-    .accessibilityElement(children: .combine)
+    .accessibilityElement(children: isSlowWake && onCheckStatus != nil ? .contain : .combine)
     .accessibilityAddTraits(.updatesFrequently)
     .adeInspectable("CloudComputer.Waking")
+    .task(id: "\(machineName)#\(titleOverride ?? "")") {
+      isSlowWake = false
+      do { try await Task.sleep(for: Self.slowWakeThreshold) } catch { return }
+      if !Task.isCancelled { isSlowWake = true }
+    }
   }
 }
 
@@ -299,6 +319,8 @@ struct CloudComputerWakeFailedBanner: View {
   enum Action {
     case retry(() -> Void)
     case dismiss(() -> Void)
+    case retryAndDismiss(retry: () -> Void, dismiss: () -> Void)
+    case custom(title: String, run: () -> Void)
     /// A state the person can't close (the account can't start work now).
     case none
   }
@@ -327,6 +349,30 @@ struct CloudComputerWakeFailedBanner: View {
           .buttonStyle(.borderless)
           .foregroundStyle(ADEColor.accent)
           .adeInspectable("CloudComputer.WakeFailed.Retry")
+      case .retryAndDismiss(let retry, let dismiss):
+        HStack(spacing: 6) {
+          Button("Try again", action: retry)
+            .font(.subheadline.weight(.semibold))
+            .buttonStyle(.borderless)
+            .foregroundStyle(ADEColor.accent)
+            .adeInspectable("CloudComputer.WakeFailed.Retry")
+          Button(action: dismiss) {
+            Image(systemName: "xmark")
+              .font(.system(size: 12, weight: .semibold))
+              .foregroundStyle(ADEColor.textSecondary)
+              .frame(width: 28, height: 28)
+              .contentShape(Rectangle())
+          }
+          .buttonStyle(.borderless)
+          .accessibilityLabel("Close")
+          .adeInspectable("CloudComputer.WakeFailed.Close")
+        }
+      case .custom(let title, let run):
+        Button(title, action: run)
+          .font(.subheadline.weight(.semibold))
+          .buttonStyle(.borderless)
+          .foregroundStyle(ADEColor.accent)
+          .adeInspectable("CloudComputer.WakeFailed.Action")
       case .none:
         EmptyView()
       case .dismiss(let dismiss):
@@ -375,9 +421,9 @@ extension View {
   /// `onAwake` runs once it answers. Any other machine changes nothing.
   /// `context` says what a deleted computer's line offers: a chat's next
   /// message, or a lane page's New computer.
-  /// `restingStateInHeader`: the screen's header shows asleep and waking
-  /// (`CloudLaneHeaderStateButton`), so only a failed wake, a refusal, a
-  /// deleted computer and the deleting-soon notice take a line here.
+  /// `restingStateInHeader`: the screen's header and composer show asleep
+  /// (`CloudLaneHeaderStateButton`), so waking, failed wake, refusal,
+  /// deleted and deleting-soon notices take a line here.
   func showsCloudLaneState(
     fleetKey: String?,
     context: CloudLaneLineContext = .chat,
@@ -394,6 +440,7 @@ private struct CloudLaneStateModifier: ViewModifier {
   let restingStateInHeader: Bool
   let onAwake: (() async -> Void)?
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
+  @Environment(\.scenePhase) private var scenePhase
 
   /// The server's word on the computer: the connect below runs again when it changes.
   private var serverStatus: String {
@@ -407,15 +454,30 @@ private struct CloudLaneStateModifier: ViewModifier {
           CloudLaneStateLines(fleetKey: fleetKey, context: context, showsRestingState: !restingStateInHeader)
         }
       }
-      .task(id: "\(fleetKey ?? "")#\(serverStatus)") {
-        guard let fleetKey, let sync = SyncService.shared, sync.isCloudFleetKey(fleetKey),
-              fleetKey != sync.focusedMachineKey,
-              let fleet = sync.machineFleet, !fleet.isLive(fleetKey),
+      .onChange(of: scenePhase) { _, next in
+        guard next == .active, let fleetKey, let sync = SyncService.shared, sync.isCloudFleetKey(fleetKey) else { return }
+        // Returning from background mid-wake: refresh the account's server list
+        // (never wakes) so a computer that finished waking connects right away.
+        sync.refreshCloudServerIfStale(force: false)
+      }
+      .task(id: "\(fleetKey ?? "")#\(serverStatus)#\(scenePhase == .active)") {
+        guard scenePhase == .active,
+              let fleetKey,
+              let sync = SyncService.shared,
+              sync.isCloudFleetKey(fleetKey),
               // Awake by the server's word: connect, never wake.
               sync.cloudServerInstance(fleetKey: fleetKey)?.isAwake == true
         else { return }
-        if await fleet.connect(machineKey: fleetKey, timeout: .seconds(10), wake: false), !Task.isCancelled {
-          await onAwake?()
+        if fleetKey == sync.focusedMachineKey {
+          guard sync.connectionState != .connected, !sync.autoReconnectPausedByUser else { return }
+          await sync.reconnectIfPossible(userInitiated: false)
+          if sync.connectionState == .connected, !Task.isCancelled {
+            await onAwake?()
+          }
+        } else if let fleet = sync.machineFleet, !fleet.isLive(fleetKey) {
+          if await fleet.connect(machineKey: fleetKey, timeout: .seconds(10), wake: false), !Task.isCancelled {
+            await onAwake?()
+          }
         }
       }
   }
@@ -1226,6 +1288,16 @@ struct WorkChatSessionView: View {
   var sponsoredHoldsPhone = false
   /// Human-readable title for the "Why am I seeing this?" sheet.
   var sponsoredChatTitle: String? = nil
+  /// This chat's DAEX Cloud lane state, when it lives on a cloud computer.
+  var cloudLaneState: CloudLaneState? = nil
+  /// Mac phase / stopping / unavailable facts for this chat's cloud computer.
+  var cloudComputerWords: CloudLaneComputerWords = CloudLaneComputerWords()
+  /// True when a replacement computer is being created for a deleted lane computer.
+  var isStartingReplacementCloudComputer = false
+  /// True when the last account-server read failed while this cloud chat is resting.
+  var cloudServerOffline = false
+  /// Wakes this chat's DAEX Cloud computer from an empty or failed state.
+  var onWakeCloudComputer: (() -> Void)? = nil
   /// Where the place under the last reply sits on screen. `@State`, not
   /// observed: only the slot redraws when it moves.
   @State var sponsoredSlot = WorkSponsoredSlotModel()
@@ -1847,10 +1919,32 @@ struct WorkChatSessionView: View {
     if sending && !sendWillQueue {
       return "Sending message to machine..."
     }
-    // A sleeping ADE Cloud computer isn't reconnecting: the banner above says
-    // a send wakes it, and the account holds the message until then.
-    if syncServiceReference.service?.chatSendsThroughCloudAccount(sessionId: session.id) == true {
-      return nil
+    // A resting DAEX Cloud computer isn't reconnecting: tell the person plainly
+    // that it is asleep and that sending a message wakes it.
+    if syncServiceReference.service?.chatSendsThroughCloudAccount(sessionId: session.id) == true || cloudLaneState != nil {
+      if cloudServerOffline {
+        return "Offline — couldn't reach \(Brand.cloudName). Your draft is safe."
+      }
+      if cloudLaneState == .asleep {
+        if cloudComputerWords.macPhase == .stopping {
+          return "Mac is stopping · Send a message once it stops."
+        }
+        if cloudComputerWords.macPhase != nil {
+          return "Mac is stopped · Send a message to start it."
+        }
+        if cloudComputerWords.stopping {
+          return "Computer is going to sleep · Send a message to wake it."
+        }
+        return "Computer is asleep · Send a message to wake it."
+      }
+      if cloudLaneState == .deleted {
+        return "Computer was deleted · Send a message to start a new one."
+      }
+      // Awake-and-connecting still falls through to transportHealth / waiting;
+      // waking, failed, and refused already show their own banner at the top.
+      if cloudLaneState != .awake {
+        return nil
+      }
     }
     if sendWillQueueIsReconnect, pendingSteers.isEmpty {
       return "Machine is reconnecting. Send will queue until it is back."
@@ -2162,7 +2256,11 @@ struct WorkChatSessionView: View {
       if !heldIsTheFirstMessage {
         var hasher = Hasher()
         hasher.combine(transcriptLoadState)
-      hasher.combine(isLive)
+        hasher.combine(isLive)
+        hasher.combine(cloudLaneState)
+        hasher.combine(cloudComputerWords)
+        hasher.combine(isStartingReplacementCloudComputer)
+        hasher.combine(cloudServerOffline)
         hasher.combine(ctoLive != nil && ctoStartersEnabled)
         rows.append(
           WorkChatTranscriptRow(id: "chat-empty-state", kind: .emptyState, revision: hasher.finalize())
@@ -2205,12 +2303,16 @@ struct WorkChatSessionView: View {
         )
       }
     }
-    for message in cloudHeld?.messages ?? [] {
+    let heldMessages = cloudHeld?.messages ?? []
+    for message in heldMessages {
       rows.append(
         WorkChatTranscriptRow(
           id: "cloud-held-\(message.messageId)",
           kind: .cloudHeld(messageId: message.messageId),
-          revision: WorkCloudHeldThread.revision(message)
+          revision: WorkCloudHeldThread.revision(
+            message,
+            heldBySignIn: cloudQueuedHeldBySignIn(message, in: heldMessages)
+          )
         )
       )
     }
@@ -2241,9 +2343,20 @@ struct WorkChatSessionView: View {
       }
       hasher.combine(frame?.activityPresentation?.label)
       hasher.combine(frame?.activityPresentation?.detail)
-      // The held working line's clock: cancelling the oldest held message
-      // moves it to the next one with no turn running.
+      // The held working line's clock and phase text: waking vs starting agent.
       hasher.combine(cloudHeld?.workingSince)
+      if !isStreamingTurn, cloudHeld?.isWorking == true {
+        let heldProgress = cloudHeldWorkingPresentation(
+          messages: heldMessages,
+          state: cloudLaneState,
+          computer: cloudComputerWords,
+          providerLabel: (nonEmptyTrimmed(chatSummaryContext.provider) ?? nonEmptyTrimmed(session.providerFallback)).map { providerLabel($0) },
+          isLive: isLive,
+          isStartingReplacement: isStartingReplacementCloudComputer
+        )
+        hasher.combine(heldProgress.label)
+        hasher.combine(heldProgress.detail)
+      }
       rows.append(
         WorkChatTranscriptRow(
           id: "chat-streaming-status",
@@ -2539,14 +2652,142 @@ struct WorkChatSessionView: View {
         CtoGreetingView(live: ctoLive, onPick: ctoStartersEnabled ? { [sessionId = session.id] text in
           WorkSceneReplyCenter.replies.send(WorkSceneReplyRequest(sessionId: sessionId, text: text))
         } : nil)
+      } else if !isLive, let cloudLaneState {
+        cloudEmptyStateSection(for: cloudLaneState)
       } else {
+        ADEEmptyStateView(
+          symbol: "bubble.left.and.bubble.right",
+          title: "No chat messages yet",
+          message: isLive
+            ? "Send a message to start streaming the transcript."
+            : "Reconnect to load the latest chat history from the machine."
+        )
+      }
+    }
+  }
+
+  /// Plain-language empty state for a DAEX Cloud chat whose computer is not
+  /// yet connected: never tells a sleeping/waking chat to "Reconnect".
+  @ViewBuilder
+  private func cloudEmptyStateSection(for state: CloudLaneState) -> some View {
+    if cloudServerOffline {
       ADEEmptyStateView(
-        symbol: "bubble.left.and.bubble.right",
-        title: "No chat messages yet",
-        message: isLive
-          ? "Send a message to start streaming the transcript."
-          : "Reconnect to load the latest chat history from the machine."
-      )
+        symbol: "wifi.slash",
+        title: "Can't reach \(Brand.cloudName)",
+        message: "Check your connection, then try again to load this chat's saved messages."
+      ) {
+        if let onRetryTranscript {
+          Button {
+            onRetryTranscript()
+          } label: {
+            Label("Try again", systemImage: "arrow.clockwise")
+              .font(.subheadline.weight(.semibold))
+              .frame(minHeight: 44)
+              .padding(.horizontal, 18)
+              .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .foregroundStyle(ADEColor.accent)
+        }
+      }
+    } else {
+      switch state {
+      case .waking:
+        ADEEmptyStateView(
+          symbol: cloudComputerWords.macPhase != nil ? "desktopcomputer" : "cloud",
+          title: isStartingReplacementCloudComputer
+            ? (cloudComputerWords.macPhase != nil ? "Starting a new Mac…" : "Starting a new computer…")
+            : (cloudComputerWords.macPhase == .queued
+              ? CloudMacPhase.queued.label
+              : (cloudComputerWords.macPhase != nil ? "Starting the Mac…" : "Waking computer…")),
+          message: cloudComputerWords.macPhase != nil
+            ? (cloudComputerWords.macSentence ?? CloudMacWords.stateSentence(cloudComputerWords.macPhase == .queued ? "queued" : "starting") ?? "A Mac can take a few minutes to start.")
+            : "This lane's \(Brand.cloudName) computer is starting. Usually takes about a minute."
+        ) {
+          ProgressView()
+            .controlSize(.regular)
+            .padding(.top, 4)
+        }
+      case .asleep:
+        if let unavailable = cloudComputerWords.unavailable {
+          ADEEmptyStateView(
+            symbol: "exclamationmark.icloud",
+            title: CloudMacWords.unavailableLabel,
+            message: unavailable
+          )
+        } else if cloudComputerWords.macPhase == .driveLost {
+          ADEEmptyStateView(
+            symbol: "exclamationmark.triangle",
+            title: CloudMacPhase.driveLost.label,
+            message: cloudComputerWords.macSentence ?? CloudMacWords.stateSentence("drive_lost") ?? "This Mac's drive was lost."
+          )
+        } else if cloudComputerWords.macPhase == .startFailed {
+          ADEEmptyStateView(
+            symbol: "exclamationmark.triangle",
+            title: CloudMacPhase.startFailed.label,
+            message: cloudComputerWords.macSentence ?? "The Mac couldn't start. Try again or send a message."
+          ) {
+            if let onWakeCloudComputer {
+              Button("Start Mac again", action: onWakeCloudComputer)
+                .buttonStyle(ADEKitButtonStyle())
+            }
+          }
+        } else if cloudComputerWords.macPhase != nil {
+          ADEEmptyStateView(
+            symbol: "desktopcomputer",
+            title: cloudComputerWords.macPhase == .stopping ? "Mac is stopping" : "Mac is stopped",
+            message: "No saved messages on the phone yet. Send a message below to start this lane's Mac \(CloudMacWords.startWords)."
+          ) {
+            if cloudComputerWords.macPhase != .stopping, let onWakeCloudComputer {
+              Button("Start Mac", action: onWakeCloudComputer)
+                .buttonStyle(ADEKitButtonStyle())
+            }
+          }
+        } else {
+          ADEEmptyStateView(
+            symbol: "icloud",
+            title: cloudComputerWords.stopping ? "Computer is going to sleep" : "Computer is asleep",
+            message: "No saved messages yet. Send a message below to wake this lane's \(Brand.cloudName) computer."
+          ) {
+            if !cloudComputerWords.stopping, let onWakeCloudComputer {
+              Button("Wake computer", action: onWakeCloudComputer)
+                .buttonStyle(ADEKitButtonStyle())
+            }
+          }
+        }
+      case .deleted:
+        ADEEmptyStateView(
+          symbol: "icloud.slash",
+          title: "Computer was deleted",
+          message: sendBlockedReason ?? "No saved messages yet. Send a message below to start a new \(Brand.cloudName) computer for this lane."
+        )
+      case .wakeFailed(let message):
+        ADEEmptyStateView(
+          symbol: "exclamationmark.icloud",
+          title: "Couldn't wake computer",
+          message: message
+        ) {
+          if let onWakeCloudComputer {
+            Button("Try again", action: onWakeCloudComputer)
+              .buttonStyle(ADEKitButtonStyle())
+          }
+        }
+      case .refused(let message):
+        ADEEmptyStateView(
+          symbol: "exclamationmark.icloud",
+          title: "Can't start computer",
+          message: message
+        )
+      case .awake:
+        ADEEmptyStateView(
+          symbol: "icloud",
+          title: "Connecting to computer…",
+          message: "This lane's \(Brand.cloudName) computer is awake. Loading the chat history."
+        ) {
+          ProgressView()
+            .controlSize(.regular)
+            .padding(.top, 4)
+        }
       }
     }
   }
@@ -2618,12 +2859,24 @@ struct WorkChatSessionView: View {
       )
       .id("chat-streaming-status")
       .frame(maxWidth: .infinity, alignment: .leading)
-    } else if !isStreamingTurn, cloudHeld?.isWorking == true {
-      // A message ADE Cloud holds is on its way: the same working line a
-      // send to an awake computer shows, timed from the send.
+    } else if !isStreamingTurn, let cloudHeld, cloudHeld.isWorking {
+      // A message DAEX Cloud holds is on its way: show the actual phase
+      // (waking computer, starting new computer, starting agent), timed from the send.
+      let progress = cloudHeldWorkingPresentation(
+        messages: cloudHeld.messages,
+        state: cloudLaneState,
+        computer: cloudComputerWords,
+        providerLabel: (nonEmptyTrimmed(chatSummaryContext.provider) ?? nonEmptyTrimmed(session.providerFallback)).map { providerLabel($0) },
+        isLive: isLive,
+        isStartingReplacement: isStartingReplacementCloudComputer
+      )
       WorkActivityIndicator(
         transcript: cloudHeldWorkingAnchor,
-        precomputedPresentation: WorkActivityIndicator.Presentation(label: "Working", detail: nil, tint: ADEColor.accent),
+        precomputedPresentation: WorkActivityIndicator.Presentation(
+          label: progress.label,
+          detail: progress.detail,
+          tint: ADEColor.accent
+        ),
         isStreaming: true
       )
       .id("chat-streaming-status")
@@ -2945,6 +3198,42 @@ struct WorkChatSessionView: View {
       if ctoLive != nil {
         // The CTO's children that need the person ("Waiting on you").
         CtoWaitingOnYouSlot(open: ctoNeedsOpen)
+      }
+
+      if showsFloatingCloudErrorBanner, let errorText = errorMessageSnapshot {
+        HStack(alignment: .top, spacing: 10) {
+          Image(systemName: "exclamationmark.triangle.fill")
+            .font(.system(size: 14, weight: .semibold))
+            .foregroundStyle(ADEColor.warning)
+            .accessibilityHidden(true)
+          VStack(alignment: .leading, spacing: 2) {
+            if let title = errorNoticeTitle {
+              Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(ADEColor.textPrimary)
+            }
+            Text(errorText)
+              .font(.caption)
+              .foregroundStyle(ADEColor.textPrimary)
+              .fixedSize(horizontal: false, vertical: true)
+          }
+          .frame(maxWidth: .infinity, alignment: .leading)
+          Button {
+            $errorMessage.wrappedValue = nil
+          } label: {
+            Image(systemName: "xmark")
+              .font(.system(size: 11, weight: .semibold))
+              .foregroundStyle(ADEColor.textSecondary)
+              .frame(width: 26, height: 26)
+              .contentShape(Rectangle())
+          }
+          .buttonStyle(.borderless)
+          .accessibilityLabel("Dismiss error")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .workChatGlass(in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .adeInspectable("Work.Chat.CloudErrorBanner")
       }
 
       if pillRow.shown {
@@ -3508,8 +3797,19 @@ struct WorkChatSessionView: View {
     )
   }
 
+  /// Resting DAEX Cloud chats have `hostUnreachable == true` (no live socket),
+  /// so send/attachment/card errors would be hidden if left only in the top
+  /// `sessionOverviewSection`. Surface them right above the composer instead.
+  private var showsFloatingCloudErrorBanner: Bool {
+    errorMessageSnapshot != nil
+      && hostUnreachable
+      && (answersWakeCloudComputer || cloudLaneState != nil)
+      && !suppressDomainHydrationNotices
+  }
+
   /// Something stands between the thread and the pill row.
   func composerHasBanners(queueRecovery: WorkQueueRecoveryModel?) -> Bool {
+    if showsFloatingCloudErrorBanner { return true }
     if composerGoal != nil || !pendingSteers.isEmpty || primaryPendingInput != nil { return true }
     if ctoNeedsShown { return true }
     if queueRecovery != nil && onRestoreCancelledQueue != nil { return true }

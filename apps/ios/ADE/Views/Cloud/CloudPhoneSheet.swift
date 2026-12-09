@@ -801,7 +801,7 @@ func cloudIphoneAllowsNavigation(_ url: URL) -> Bool {
 }
 
 /// NoMac's idle stop, said while the phone runs and before it starts.
-let cloudIphoneIdleRule = "Stops after 5 minutes with no taps or agent use."
+let cloudIphoneIdleRule = "Stops after 2 minutes with no taps or agent use."
 
 /// Why the phone ended, in the phone's words.
 func cloudIphoneEndLine(_ phone: CloudIphoneStatus.Phone?) -> String? {

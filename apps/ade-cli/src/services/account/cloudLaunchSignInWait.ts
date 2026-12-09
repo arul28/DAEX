@@ -36,6 +36,11 @@ export const SIGN_IN_WAIT_MS = CLOUD_SIGN_IN_WAIT_MS;
 const SIGN_IN_POLL_MS = 5_000;
 /** How often the wait pulls the account vault and reads the launch (a cancel ends the wait). */
 const SIGN_IN_REFRESH_MS = 30_000;
+/**
+ * Maximum time `waitForSignIn` waits for the account's synced provider logins
+ * and Claude passes to finish applying on boot/wake before showing a sign-in card.
+ */
+export const INITIAL_PROVIDER_LOGIN_SYNC_WAIT_MS = 35_000;
 /** A sign-in that failed (a code that expired) is started again this many times. */
 const SIGN_IN_RESTARTS = 5;
 /** The stage row the wait shows. */
@@ -155,8 +160,8 @@ function restartReasonOf(kind: CloudLaunchSignIn["kind"], status: CloudRemoteSig
   return status.codeSent || status.verdict === "refused" ? CLOUD_SIGN_IN_CODE_REFUSED : CLOUD_SIGN_IN_LINK_CHANGED;
 }
 
-/** What the wait needs from the brain: the readiness read, the provider's own sign-in, and the vault pull. */
-export type SignInWaitDeps = Pick<CloudBootLaunchDeps, "logger" | "providerReady" | "remoteSignIn" | "refreshVault">;
+/** What the wait needs from the brain: the readiness read, the provider's own sign-in, the vault pull, and the initial login-sync wait. */
+export type SignInWaitDeps = Pick<CloudBootLaunchDeps, "logger" | "providerReady" | "remoteSignIn" | "refreshVault" | "waitForProviderLoginSync">;
 
 /**
  * Where a wait shows itself. A launch reports stage rows; a queued chat
@@ -169,6 +174,8 @@ export type SignInWaitHooks = {
   ready?: (signIn: CloudLaunchSignIn) => Promise<void>;
   /** How long this wait lasts (`cloudSignInWaitMsFor` of the launch's request); `SIGN_IN_WAIT_MS` when left out. */
   waitMs?: number;
+  /** Upper bound on waiting for the initial provider-login sync before showing a sign-in card. */
+  initialSyncWaitMs?: number;
   /** Read at each refresh: true ends the wait (a cancelled launch). */
   isCancelled?: () => Promise<boolean>;
   /** Read right after `isCancelled`: the person moved the chat to a DAEX Free Model, so the wait ends with it. */
@@ -245,6 +252,34 @@ export async function waitForSignIn(
     return fresh ? "unknown" : "missing";
   });
   if (await readiness(true) !== "missing") return { kind: "ready", waited: false };
+  // On a fresh boot or wake, wait (bounded) for the account's synced provider
+  // logins / Claude passes to finish applying before deciding a sign-in is
+  // needed and showing a sign-in card to the person.
+  if (deps.waitForProviderLoginSync) {
+    const syncWaitMs = Math.max(0, hooks.initialSyncWaitMs ?? INITIAL_PROVIDER_LOGIN_SYNC_WAIT_MS);
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      await Promise.race([
+        deps.waitForProviderLoginSync(provider).catch((error: unknown) => {
+          logger.warn("cloud_boot_launch.provider_login_sync_wait_failed", { ...meta, provider, error: errorText(error) });
+        }),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            resolve();
+          }, syncWaitMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    if (timedOut) {
+      logger.warn("cloud_boot_launch.provider_login_sync_wait_timed_out", { ...meta, provider, limitMs: syncWaitMs });
+    }
+    if (await readiness(true) !== "missing") return { kind: "ready", waited: false };
+  }
   const row = cloudRemoteSignInOf(provider);
   const remoteSignIn = row && cloudRemoteSignInRuns(row) ? deps.remoteSignIn : undefined;
   // One deadline from the start, shown on the step, so the person knows how long they have.

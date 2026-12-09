@@ -163,6 +163,11 @@ export type CloudBootLaunchDeps = {
   };
   /** Pulls the account vault now, so a key or a pass saved on another screen is read. */
   refreshVault?: () => Promise<void>;
+  /**
+   * Waits (bounded by the caller) for the account's first provider-login / Claude-pass
+   * sync to apply on this cloud computer before deciding a sign-in card is needed.
+   */
+  waitForProviderLoginSync?: (provider: string) => Promise<void>;
   /** Sends one message to the launch's chat; `clientSendId` makes a retry a no-op. */
   sendChatMessage?: (
     projectId: string,
@@ -1363,6 +1368,7 @@ export type CloudBootLaunchHost = {
   providerReady?: CloudBootLaunchDeps["providerReady"];
   remoteSignIn?: CloudBootLaunchDeps["remoteSignIn"];
   refreshVault?: CloudBootLaunchDeps["refreshVault"];
+  waitForProviderLoginSync?: CloudBootLaunchDeps["waitForProviderLoginSync"];
   /** The person's queued messages reach the chat through it. */
   sendChatMessage?: CloudBootLaunchDeps["sendChatMessage"];
   applyChatSettings?: CloudBootLaunchDeps["applyChatSettings"];
@@ -1480,6 +1486,7 @@ export function startCloudBootLaunch(launchEnv: { launchId: string; joinCode: st
       providerReady: host.providerReady,
       remoteSignIn: host.remoteSignIn,
       refreshVault: host.refreshVault,
+      waitForProviderLoginSync: host.waitForProviderLoginSync,
       sendChatMessage: host.sendChatMessage,
       applyChatSettings: host.applyChatSettings,
       waitForChatIdle: host.waitForChatIdle,

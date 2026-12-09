@@ -12,7 +12,7 @@ import UIKit
 
 /// What a cloud lane's chat or lane detail says about the lane's computer.
 /// Read from state only: showing it never wakes anything.
-enum CloudLaneState: Equatable {
+enum CloudLaneState: Hashable {
   /// Up and connected: nothing to say.
   case awake
   /// Resting. The screen shows the saved copy; a send wakes the computer.
@@ -104,9 +104,83 @@ func cloudLaneState(fleetKey: String?, sync: SyncService, store: AccountCloudSto
   return .asleep
 }
 
+/// Wakes a cloud lane's computer through the chat's own path (and connects the
+/// chat). Any failure surfaces as the lane's wake-failed state.
+@MainActor
+func wakeCloudLaneComputer(fleetKey: String, sync: SyncService) {
+  sync.clearCloudWakeFailure(fleetKey: fleetKey)
+  Task { @MainActor in
+    // The person's own Wake, Start or Try again: Pricing v3 counts it as use (at most 1.5 s).
+    await cloudNotePersonStart(fleetKey: fleetKey, sync: sync)
+    if fleetKey == sync.focusedMachineKey {
+      // The phone's own link wakes and comes back through its own path; the fleet never dials it.
+      _ = await sync.wakeFocusedCloudMachineIfAsleep()
+    } else {
+      _ = await sync.machineFleet?.connect(machineKey: fleetKey, timeout: .seconds(150))
+    }
+  }
+}
+
+/// Why a send to this cloud lane's chat cannot go through right now; nil when
+/// sending is allowed (including asleep chats, where a send wakes the computer).
+@MainActor
+func cloudSendBlockedReason(fleetKey: String?, sync: SyncService, store: AccountCloudStore) -> String? {
+  guard let fleetKey, sync.isCloudFleetKey(fleetKey) else { return nil }
+  switch cloudLaneState(fleetKey: fleetKey, sync: sync, store: store) {
+  case .refused(let reason)?:
+    return reason
+  case .deleted?:
+    return cloudDeletedComputerFacts(fleetKey: fleetKey, sync: sync, store: store)?.blocked
+  case .asleep?:
+    guard let instance = sync.cloudServerInstance(fleetKey: fleetKey) else { return nil }
+    if let unavailable = instance.unavailable { return unavailable }
+    if instance.macDriveLost {
+      return CloudMacWords.sentence(instance.mac) ?? CloudMacWords.stateSentence("drive_lost") ?? "This Mac's drive was lost."
+    }
+    return nil
+  case .awake?, .waking?, .wakeFailed?, nil:
+    return nil
+  }
+}
+
+/// Plain-language progress shown under a held cloud message while the server
+/// wakes/starts the lane's computer and hands the message to the agent.
+func cloudHeldWorkingPresentation(
+  messages: [CloudChatQueuedMessage],
+  state: CloudLaneState?,
+  computer: CloudLaneComputerWords,
+  providerLabel: String?,
+  isLive: Bool,
+  isStartingReplacement: Bool = false
+) -> (label: String, detail: String?) {
+  let active = messages.filter { $0.isMoving || $0.state == "delivered" }
+  if active.contains(where: { $0.state == "sending" || $0.state == "delivered" }) || isLive {
+    if let providerLabel = nonEmptyTrimmed(providerLabel) {
+      return ("Starting \(providerLabel)…", nil)
+    }
+    return ("Sending to the agent…", nil)
+  }
+  if computer.macPhase == .queued {
+    return ("Waiting for a free Mac…", "Starts as soon as one is free.")
+  }
+  if computer.macPhase != nil {
+    return (
+      isStartingReplacement ? "Starting a new Mac…" : "Starting the Mac…",
+      "Ready \(CloudMacWords.startWords)."
+    )
+  }
+  if isStartingReplacement || state == .deleted {
+    return ("Starting a new \(Brand.cloudName) computer…", "Usually takes about a minute.")
+  }
+  if computer.stopping {
+    return ("Waiting for the computer…", "It will wake once it finishes going to sleep.")
+  }
+  return ("Waking \(Brand.cloudName) computer…", "Usually takes about a minute.")
+}
+
 /// A cloud lane computer's Mac phase and the sentence the server can't-wake
 /// state carries, from its account-server row. Read only; never wakes it.
-struct CloudLaneComputerWords: Equatable {
+struct CloudLaneComputerWords: Hashable {
   /// Where the Mac is; nil on Linux.
   var macPhase: CloudMacPhase? = nil
   /// The server's sentence for the Mac's state, or why its start failed.
@@ -156,9 +230,20 @@ struct CloudLaneStateLines: View {
   @State private var keeping = false
   @State private var keepError: String?
   @State private var deletingHeld = false
+  @State private var cloudSheetOpen = false
+  @State private var statusSheetOpen = false
 
   var body: some View {
-    let instance = syncService.cloudServerInstance(fleetKey: fleetKey)
+    let replacementInstance: CloudServerInstance? = fleetKey.flatMap { key in
+      guard key.hasPrefix(ADECloudMachine.savedFleetKeyPrefix),
+            let accountKey = syncService.cloudAccountMachineKey(fleetKey: key) else { return nil }
+      return cloudLaneReplacementInstance(
+        savedAccountKey: accountKey,
+        chats: syncService.cloudSavedChats,
+        instances: syncService.cloudServerInstances
+      )
+    }
+    let instance = syncService.cloudServerInstance(fleetKey: fleetKey) ?? replacementInstance
     let deleting = store.deletingSoon(instanceId: instance?.id)
     // Kept after a failed save: its own words, never "deleted in N days … saved first".
     let held = deleting.flatMap { CloudIdleHeldWords($0, now: Date().timeIntervalSince1970 * 1000) }
@@ -216,15 +301,33 @@ struct CloudLaneStateLines: View {
           deletingHeld = false
           if keepError == nil { ADEHaptics.success() } else { ADEHaptics.error() }
         }
-      }
+      },
+      isStartingReplacement: replacementInstance != nil,
+      onRetryWake: fleetKey.map { key in
+        {
+          ADEHaptics.light()
+          wakeCloudLaneComputer(fleetKey: key, sync: syncService)
+        }
+      },
+      onOpenCloudPage: { cloudSheetOpen = true },
+      onCheckStatus: fleetKey != nil ? { ADEHaptics.light(); statusSheetOpen = true } : nil
     )
+    .sheet(isPresented: $cloudSheetOpen) {
+      CloudPaneSheet(syncService: syncService)
+    }
+    .sheet(isPresented: $statusSheetOpen) {
+      if let fleetKey {
+        CloudLaneStatusSheet(fleetKey: fleetKey)
+      }
+    }
   }
 }
 
 /// The drawn part of `CloudLaneStateLines`, from plain values.
 struct CloudLaneStateLinesContent: View {
   let state: CloudLaneState?
-  /// Asleep and waking take a line; false where the header shows them.
+  /// Asleep takes a line; false where the header and composer show it instead.
+  /// Active wakes always show here so starting progress is immediately visible.
   var showsRestingState = true
   /// Days until the idle cleanup deletes the computer; nil when none is due.
   let deletingDays: Int?
@@ -246,10 +349,15 @@ struct CloudLaneStateLinesContent: View {
   var onDismissFailure: () -> Void = {}
   var onKeep: () -> Void = {}
   var onDeleteHeld: () -> Void = {}
+  var isStartingReplacement = false
+  var onRetryWake: (() -> Void)? = nil
+  var onOpenCloudPage: (() -> Void)? = nil
+  var onCheckStatus: (() -> Void)? = nil
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var whyOpen = false
   @State private var heldWhyOpen = false
   @State private var confirmingDelete = false
+  @State private var isSlowMacWake = false
 
   var body: some View {
     VStack(spacing: 6) {
@@ -263,11 +371,13 @@ struct CloudLaneStateLinesContent: View {
           title: computer.macPhase?.label ?? "",
           detail: computer.macSentence ?? CloudMacWords.stateSentence("stopped") ?? ""
         )
-      case .waking? where showsRestingState && computer.macPhase != nil:
-        line(
-          symbol: "hourglass",
-          title: computer.macPhase == .queued ? CloudMacPhase.queued.label : "Starting the Mac",
-          detail: computer.macSentence ?? CloudMacWords.stateSentence(computer.macPhase == .queued ? "queued" : "starting") ?? ""
+      case .waking? where computer.macPhase != nil:
+        wakingLine(
+          title: isStartingReplacement
+            ? "Starting a new Mac…"
+            : (computer.macPhase == .queued ? CloudMacPhase.queued.label : "Starting the Mac…"),
+          detail: computer.macSentence ?? CloudMacWords.stateSentence(computer.macPhase == .queued ? "queued" : "starting") ?? "A Mac can take a few minutes to start.",
+          showCheckStatus: isSlowMacWake
         )
       case .asleep? where showsRestingState && computer.macPhase == .stopping:
         line(
@@ -288,12 +398,22 @@ struct CloudLaneStateLinesContent: View {
           title: "Going to sleep",
           detail: "You're reading the saved copy. Sending a message wakes this lane's computer."
         )
-      case .waking? where showsRestingState:
-        CloudComputerWakeBanner(machineName: "your \(Brand.cloudName) computer")
+      case .waking?:
+        CloudComputerWakeBanner(
+          machineName: isStartingReplacement ? "a new \(Brand.cloudName) computer" : "your \(Brand.cloudName) computer",
+          titleOverride: isStartingReplacement ? "Starting a new \(Brand.cloudName) computer…" : nil,
+          onCheckStatus: onCheckStatus
+        )
       case .wakeFailed(let message)?:
-        CloudComputerWakeFailedBanner(message: message, action: .dismiss(onDismissFailure))
+        CloudComputerWakeFailedBanner(
+          message: message,
+          action: onRetryWake.map { .retryAndDismiss(retry: $0, dismiss: onDismissFailure) } ?? .dismiss(onDismissFailure)
+        )
       case .refused(let message)?:
-        CloudComputerWakeFailedBanner(message: message, action: .none)
+        CloudComputerWakeFailedBanner(
+          message: message,
+          action: onOpenCloudPage.map { .custom(title: "Open \(Brand.cloudName)", run: $0) } ?? .none
+        )
       case .asleep? where showsRestingState:
         line(
           symbol: "moon.zzz",
@@ -302,7 +422,7 @@ struct CloudLaneStateLinesContent: View {
         )
       case .deleted?:
         deletedLine
-      case .awake?, .asleep?, .waking?, nil:
+      case .awake?, .asleep?, nil:
         EmptyView()
       }
       if let held {
@@ -311,6 +431,41 @@ struct CloudLaneStateLinesContent: View {
         deletingSoonLine(days: deletingDays)
       }
     }
+    .task(id: state == .waking && computer.macPhase != nil) {
+      isSlowMacWake = false
+      guard state == .waking, computer.macPhase != nil else { return }
+      do { try await Task.sleep(for: .seconds(75)) } catch { return }
+      if !Task.isCancelled { isSlowMacWake = true }
+    }
+  }
+
+  private func wakingLine(title: String, detail: String, showCheckStatus: Bool = false) -> some View {
+    HStack(alignment: .center, spacing: 10) {
+      ProgressView()
+        .controlSize(.small)
+        .frame(width: 18)
+      VStack(alignment: .leading, spacing: 1) {
+        Text(title)
+          .font(.subheadline.weight(.semibold))
+          .foregroundStyle(ADEColor.textPrimary)
+        Text(detail)
+          .font(.caption)
+          .foregroundStyle(ADEColor.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      Spacer(minLength: 0)
+      if showCheckStatus, let onCheckStatus {
+        Button("Check status", action: onCheckStatus)
+          .font(.subheadline.weight(.semibold))
+          .buttonStyle(.borderless)
+          .foregroundStyle(ADEColor.accent)
+          .adeInspectable("CloudLane.Waking.CheckStatus")
+      }
+    }
+    .stateLineChrome()
+    .accessibilityElement(children: showCheckStatus && onCheckStatus != nil ? .contain : .combine)
+    .accessibilityAddTraits(.updatesFrequently)
+    .adeInspectable("CloudLane.Waking")
   }
 
   private func line(symbol: String, title: String, detail: String) -> some View {

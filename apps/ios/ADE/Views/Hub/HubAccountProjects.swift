@@ -344,11 +344,10 @@ func hubAccountNotice(_ inputs: HubAccountStatusInputs) -> HubAccountNotice? {
       cloud: inputs.focusedIsCloud
     )
   }
-  // With no computer of their own, nothing is missing: chats run on ADE
-  // Cloud from each project.
-  if inputs.governedByAccount, inputs.accountHasComputers {
-    return .noComputer
-  }
+  // This phone not connected to the account's computers is no problem to
+  // report: chats run on ADE Cloud from each project, and a computer of the
+  // account connects from the machine menu. The old "No computer connected"
+  // card read as a requirement, so nothing shows here.
   return nil
 }
 

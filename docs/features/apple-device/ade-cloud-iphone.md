@@ -369,7 +369,7 @@ tools pane (CloudIphonePanel)   CLI (daex apple …)   any provider's agent
   on the chat's machine, with a sandboxed web view of the player (only the
   provider's origin loads). No Record. It asks for a control link; NoMac's
   page opens in watch mode and a tap on the phone takes control, and those taps
-  count as use. The sheet says "Stops after 5 minutes with no taps or agent
+  count as use. The sheet says "Stops after 2 minutes with no taps or agent
   use." while the phone runs and under Start phone (no countdown or Keep on, unlike
   the desktop pane). A phone that ends while the sheet shows it leaves a line
   in the off state: its end reason when the status names one, else "The phone
@@ -482,6 +482,15 @@ in points.
 
 - Three models: iPhone 17 Pro (default), iPhone 17 Pro Max, iPad Pro 11-inch
   (M5), iOS 27, US hosts. iOS only.
+- A phone stops after 2 minutes with no tool call or person's input
+  (`CLOUD_PHONE_IDLE_SECONDS`, passed to the provider at start). An agent's
+  phone stops 30 seconds after its turn ends (`agentTurnEnded`, fed from the
+  brain's chat events) unless a person opened its controls (`view`), whose
+  input NoMac's idle clock counts. A launch still sends the whole repository
+  (DAEX's own: 226 MB packed). Sending only a self-contained app folder (29
+  MB) was tried on 2026-12-09 and reverted: NoMac unpacked the narrowed archive
+  without one of its files (`Scripts/validate-posthog-project-token.sh`, in the
+  archive but missing on the phone), so its build failed.
 - Upload at most 2 GB packed. NoMac keeps the account's workspace 48 hours after
   last use; a stop removes the phone's apps but keeps the project and build
   cache.

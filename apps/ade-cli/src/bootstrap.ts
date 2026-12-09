@@ -427,6 +427,7 @@ import { createAutomationService, dispatchLaneAutomation } from "../../desktop/s
 import { createAutomationPlannerService } from "../../desktop/src/main/services/automations/automationPlannerService";
 import {
   cloudPhoneHolder,
+  noteCloudPhoneChatTurn,
   watchCloudPhoneHolder,
   createAutomationAdeActionLookup,
   getAdeActionDomainServices,
@@ -3811,6 +3812,7 @@ export async function createAdeRuntime(args: {
         onLinearIssueChatLinked: publishLinearChatLink,
         onEvent: (event) => {
           feedDemoTrackFromChatEvent(event);
+          noteCloudPhoneChatTurn(event);
           noteChatEventForMcp(mcpProjectId, event);
           linearAgentRuntime?.onChatEvent(event);
           pushEvent("runtime", event as unknown as Record<string, unknown>);

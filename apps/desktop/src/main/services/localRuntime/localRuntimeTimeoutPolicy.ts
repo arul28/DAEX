@@ -37,10 +37,13 @@ export const USAGE_REFRESH_HISTORY_REMOTE_TRANSPORT_TIMEOUT_MS =
   LEDGER_WORKER_TIMEOUT_MS + 15_000;
 
 /**
- * A cold simulator launch is boot (90s) + xcodebuild (600s) + install (180s)
- * + launch (60s) = 930s worst case; 17 min keeps headroom above that sum.
+ * How long a caller waits on a simulator launch. The build in it has no fixed
+ * limit: it runs as long as it keeps printing and is stopped only after 10
+ * minutes of silence (`XCODEBUILD_STALL_MS` in iosSimulatorService), so a
+ * cold Release build of a large app (10+ min) is never cut off. The caller
+ * waits long enough for any healthy build.
  */
-export const IOS_SIMULATOR_LAUNCH_TIMEOUT_MS = 17 * 60_000;
+export const IOS_SIMULATOR_LAUNCH_TIMEOUT_MS = 120 * 60_000;
 
 /**
  * Preview Lab drives Xcode's preview toolchain, which compiles the target
@@ -418,6 +421,8 @@ const LONG_RUNNING_LOCAL_RUNTIME_ACTION_TIMEOUTS: ReadonlyMap<string, number> = 
   // The ADE Cloud iPhone: a build uploads the project and builds it there; a
   // start may wait for a free phone (`CLOUD_PHONE_CALL_TIMEOUT_MS`, `CLOUD_PHONE_BUILD_TIMEOUT_MS`).
   ["cloud_phone.launch", CLOUD_PHONE_BUILD_TIMEOUT_MS],
+  // A saved state's save or restore (a snapshot of the whole phone) rides on control.
+  ["cloud_phone.control", CLOUD_PHONE_BUILD_TIMEOUT_MS],
   ["cloud_phone.installApp", CLOUD_PHONE_BUILD_TIMEOUT_MS],
   ["cloud_phone.runTests", CLOUD_PHONE_BUILD_TIMEOUT_MS],
   ["cloud_phone.build", CLOUD_PHONE_BUILD_TIMEOUT_MS],
@@ -426,7 +431,6 @@ const LONG_RUNNING_LOCAL_RUNTIME_ACTION_TIMEOUTS: ReadonlyMap<string, number> = 
   ["cloud_phone.look", CLOUD_PHONE_CALL_TIMEOUT_MS],
   ["cloud_phone.act", CLOUD_PHONE_CALL_TIMEOUT_MS],
   ["cloud_phone.screenshot", CLOUD_PHONE_CALL_TIMEOUT_MS],
-  ["cloud_phone.control", CLOUD_PHONE_CALL_TIMEOUT_MS],
   ["cloud_phone.logs", CLOUD_PHONE_CALL_TIMEOUT_MS],
   ["cloud_phone.record", CLOUD_PHONE_CALL_TIMEOUT_MS],
   ["cloud_phone.perf", CLOUD_PHONE_CALL_TIMEOUT_MS],

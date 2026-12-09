@@ -227,6 +227,7 @@ import {
   MAX_FOREIGN_CALLER_HANDLERS,
   childParentSlot,
   createdChatSessionId,
+  extractRemoteChildSpawnSummary,
   omitRemoteCaller,
   readMachineCallScope,
   remoteActionResult,
@@ -663,12 +664,15 @@ async function mapBootedProjectRuntimes<T>(
 
 export async function readMachineRuntimeActivitySummary(args: BootedRuntimeSources & {
   personalChatScope: Partial<Pick<PersonalChatScope, "activitySummary">>;
+  botsScope?: { bootedRuntime(): Promise<AdeRuntime | null> } | null;
 }): Promise<RuntimeActivitySummary> {
+  const botsRuntime = args.botsScope ? await args.botsScope.bootedRuntime().catch(() => null) : null;
   const parts: RuntimeActivityCounts[] = [
     ...await mapBootedProjectRuntimes(args, (runtime) => summarizeRuntimeActivity(runtime)),
     typeof args.personalChatScope.activitySummary === "function"
       ? await args.personalChatScope.activitySummary()
       : { activeAgentTurns: 0, activeWorkSessions: 0 },
+    ...(botsRuntime ? [summarizeRuntimeActivity(botsRuntime)] : []),
   ];
   const activeAgentTurns = parts.reduce((total, part) => total + part.activeAgentTurns, 0);
   const activeWorkSessions = parts.reduce((total, part) => total + part.activeWorkSessions, 0);
@@ -684,15 +688,17 @@ export async function readMachineRuntimeActivitySummary(args: BootedRuntimeSourc
   };
 }
 
-/** What the cloud busy list reads, across every project this brain booted and its personal chats. */
+/** What the cloud busy list reads, across every project this brain booted, its personal chats, and its scouts scope. */
 export async function readMachineBusyFacts(args: BootedRuntimeSources & {
   personalChatScope: Partial<Pick<PersonalChatScope, "busyFacts">>;
+  botsScope?: { busyFacts(): Promise<Pick<CloudBusyFacts, "chats" | "terminals" | "watchedTerminals">> } | null;
 }): Promise<Pick<CloudBusyFacts, "chats" | "terminals" | "laneSetups" | "watchedTerminals">> {
   const parts: Array<Pick<CloudBusyFacts, "chats" | "terminals" | "laneSetups" | "watchedTerminals">> = [
     ...await mapBootedProjectRuntimes(args, (runtime) => readRuntimeBusyFacts(runtime)),
     typeof args.personalChatScope.busyFacts === "function"
       ? await args.personalChatScope.busyFacts()
       : { chats: [], terminals: [] },
+    ...(args.botsScope ? [await args.botsScope.busyFacts().catch(() => ({ chats: [], terminals: [] }))] : []),
   ];
   const laneSetups = parts.reduce((total, part) => total + (part.laneSetups ?? 0), 0);
   const watchedTerminals = parts.reduce((total, part) => total + (part.watchedTerminals ?? 0), 0);
@@ -5197,6 +5203,25 @@ export function createMultiProjectRpcRequestHandler(
             machineName: answer.machine.name,
             wakeToken,
           });
+          // Emit `subagent_started` into the parent immediately so desktop and
+          // iOS show the remote child card while it runs.
+          try {
+            const spawned = extractRemoteChildSpawnSummary(forwardMethod, forwardParams, answer.result);
+            located?.runtime.agentChatService?.notifyRemoteChildSpawned?.({
+              parentSessionId: callerChat,
+              childSessionId,
+              laneId: spawned.laneId,
+              label: spawned.label,
+              spawnKind: spawned.spawnKind,
+              provider: spawned.provider,
+              model: spawned.model,
+              reasoningEffort: spawned.reasoningEffort,
+              readOnly: spawned.readOnly,
+              machineName: answer.machine.name,
+            });
+          } catch (error) {
+            console.warn("[remote-child] could not emit subagent_started into parent chat", error);
+          }
         }
         return answer;
       } catch (error) {
@@ -5215,6 +5240,7 @@ export function createMultiProjectRpcRequestHandler(
         projectRegistry,
         scopeRegistry,
         personalChatScope,
+        botsScope: options.botsScopeRuntime,
       });
     }
 

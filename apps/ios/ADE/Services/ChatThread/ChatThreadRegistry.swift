@@ -92,6 +92,11 @@ final class ChatThreadRegistry {
     Array(models.keys)
   }
 
+  /// Chats currently attached to a visible view.
+  var attachedKeys: [ChatThreadKey] {
+    Array(attachCounts.keys)
+  }
+
   /// A view is showing this chat: never evict it while attached.
   func attach(_ key: ChatThreadKey) -> ChatThreadModel {
     attachCounts[key, default: 0] += 1

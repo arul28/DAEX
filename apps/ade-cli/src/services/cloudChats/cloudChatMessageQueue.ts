@@ -38,6 +38,7 @@ import { SIGN_IN_WAIT_MS, waitForSignIn, type SignInWaitDeps } from "../account/
 import { saveCloudFiles, withAttachmentPaths, type SavedCloudFile } from "./cloudAttachmentFiles";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import type { BotAskArgs, BotAskResult } from "../../../../desktop/src/shared/types/bots";
+import type { ExternalWakeDeliveryResult } from "../../../../desktop/src/main/services/chat/externalChats";
 import { resolveProjectAdeDir } from "../../../../desktop/src/shared/adeDirNames";
 import { applyPickedChatSettings, type ApplyChatSettings } from "./queuedChatSettings";
 
@@ -89,6 +90,12 @@ export type CloudChatQueueDeps = {
    * into the chat as plain text. Left out: such a message fails with a sentence.
    */
   acceptBotAsk?: (ask: BotAskArgs) => Promise<BotAskResult>;
+  /**
+   * Remote child/scout completion wakes handed off through the account's
+   * message queue (`origin: "wake"` with `remoteWake`) go straight to
+   * `crossScopeChats.acceptRemoteWake`, never into the chat as plain text.
+   */
+  acceptRemoteWake?: (payload: unknown) => Promise<ExternalWakeDeliveryResult>;
   /** Holds the computer awake for one named step, up to `ttlMs`. */
   holdFor?: <T>(reason: string, ttlMs: number, run: () => Promise<T>) => Promise<T>;
   sleep?: (ms: number) => Promise<void>;
@@ -172,8 +179,13 @@ export function createCloudChatMessageQueue(deps: CloudChatQueueDeps): CloudChat
 
     const byChat = new Map<string, CloudComputerQueuedMessage[]>();
     for (const message of messages) {
-      // A scout's asks keep their own order, apart from the person's messages to the same chat.
-      const key = `${message.machineKey}/${message.chatId}${message.origin === "bot" && message.botAsk ? "#bot" : ""}`;
+      // A scout's asks and remote child wakes keep their own order, apart from the person's messages to the same chat.
+      const suffix = message.origin === "wake" && message.remoteWake
+        ? "#wake"
+        : message.origin === "bot" && message.botAsk
+          ? "#bot"
+          : "";
+      const key = `${message.machineKey}/${message.chatId}${suffix}`;
       byChat.set(key, [...(byChat.get(key) ?? []), message]);
     }
     const chats = [...byChat.values()];
@@ -217,7 +229,42 @@ export function createCloudChatMessageQueue(deps: CloudChatQueueDeps): CloudChat
         logMeta,
       });
     };
+    /**
+     * Queued remote child/scout completion wakes (`origin: "wake"`): each goes
+     * through `acceptRemoteWake` (which verifies `wakeToken` and dedupes by
+     * child turn id). Transient outcomes (`pending`, `failed`) leave the row
+     * claimed for retry instead of settling it as failed.
+     */
+    const deliverRemoteWakes = async (list: CloudComputerQueuedMessage[]): Promise<boolean> => {
+      const sessionId = list[0]!.chatId;
+      const logMeta = { chatId: sessionId, reason, remoteWake: true };
+      return await deliverInOrder(list, {
+        journal,
+        saveJournal: () => writeMessageJournal(journalFile, journal),
+        claim: async (messageId, claimId) => {
+          await api.claimComputerMessage(instanceId, messageId, claimId);
+        },
+        report: async (messageId, claimId, state, error) => {
+          await api.reportComputerMessage(instanceId, messageId, { claimId, state, sessionId, ...(error ? { error } : {}) });
+        },
+        beforeSend: async () => (deps.acceptRemoteWake
+          ? { kind: "go" }
+          : { kind: "failed", error: `This computer's ${BRAND.NAME} can't accept queued child wakes.` }),
+        waitIdle: async () => true,
+        send: async (message) => {
+          const outcome = await deps.acceptRemoteWake!(message.remoteWake);
+          if (outcome === "delivered") return;
+          if (outcome === "pending" || outcome === "failed") {
+            throw Object.assign(new Error(`Remote wake delivery deferred (${outcome}).`), { code: "turn_in_flight" });
+          }
+          throw new Error(`Remote wake rejected (${outcome}).`);
+        },
+        logger,
+        logMeta,
+      });
+    };
     const deliverChat = async (list: CloudComputerQueuedMessage[]): Promise<boolean> => {
+      if (list.every((message) => message.origin === "wake" && message.remoteWake)) return await deliverRemoteWakes(list);
       if (list.every((message) => message.origin === "bot" && message.botAsk)) return await deliverBotAsks(list);
       const first = list[0]!;
       const sessionId = first.chatId;

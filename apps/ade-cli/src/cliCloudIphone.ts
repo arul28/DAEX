@@ -383,10 +383,21 @@ const VERBS: Readonly<Record<string, (args: Args, verb: string) => Call>> = {
   },
   control: (args) => {
     const action = args.words[0];
-    if (!action) throw new CliUsageError("daex apple control <action> [value] [--app <bundle id>]: launch, terminate, uninstall, open_url, grant, revoke, location, push, appearance, locale, timezone, text_size, status_bar, storekit, shake, orientation (daex apple status says which this phone does).");
+    if (!action) throw new CliUsageError("daex apple control <action> [value] [--app <bundle id>]: launch, terminate, uninstall, open_url, grant, revoke, location, push, appearance, locale, timezone, text_size, status_bar, storekit, shake, orientation, save_state, restore_state (daex apple status says which this phone does).");
     const value = flag(args, "--value") ?? (args.words.length > 1 ? args.words.slice(1).join(" ") : undefined);
     const app = flag(args, "--app") ?? flag(args, "--bundle-id");
     return { action: "control", args: { action, ...(value !== undefined ? { value } : {}), ...(app ? { app } : {}) }, timeoutMs: CLOUD_PHONE_CALL_TIMEOUT_MS, label: `control ${action}` };
+  },
+  // The phone's apps, their data and sign-ins, kept for the next phone (a restore restarts it, about a minute).
+  state: (args) => {
+    const [mode, name] = args.words;
+    if (mode === "list") return { action: "control", args: { action: "list_states" }, timeoutMs: CLOUD_PHONE_CALL_TIMEOUT_MS, label: "state list" };
+    const actions: Record<string, string> = { save: "save_state", restore: "restore_state", delete: "delete_state" };
+    if (!mode || !actions[mode] || !name) {
+      throw new CliUsageError("daex apple state save <name> | restore <name> | delete <name> | list: keep the phone's apps, their data and sign-ins for a later phone (a save takes about 5 minutes, a restore about 1), put them back, remove one, or list them.");
+    }
+    // A save is a snapshot of the whole phone (a few minutes): it gets a build's wait.
+    return { action: "control", args: { action: actions[mode], value: name }, timeoutMs: CLOUD_PHONE_BUILD_TIMEOUT_MS, label: `state ${mode} ${name}` };
   },
 };
 
@@ -521,8 +532,12 @@ function textOf(call: Call, value: unknown): string {
     const phone = isRecord(value.phone)
       ? `phone: ${asString(value.phone.state)} (${asString(value.phone.device)}).${fold ? ` ${foldWords(fold)}` : ""} It counts minutes until it stops: daex apple stop when done, or it stops by itself after ${idle} with no input (those ${idle} count too).`
       : "phone: off. Any daex apple command starts it, reads like snapshot too, and it counts minutes from then until it stops.";
+    // A build running now: how long, what it last said, and its full log (so a long build reads as working).
+    const build = isRecord(value.build)
+      ? `build: ${asString(value.build.tool) ?? "build"} running ${Math.max(1, Math.round(Number(value.build.seconds ?? 0) / 60))} min${asString(value.build.line) ? ` · ${asString(value.build.line)}` : ""}${asString(value.build.logLink) ? `\n  full log (2 hours): ${asString(value.build.logLink)}` : ""}\n`
+      : "";
     return value.access === "on"
-      ? `${BRAND.CLOUD_NAME} iPhone · on${minutes}\n${phone}\n${chatUseLine(value.chatUse)}${recentLines(value.recent)}${toolchainLines(value.toolchains, isRecord(value.phone))}capabilities: ${Array.isArray(value.capabilities) ? value.capabilities.join(", ") : ""}\n${cloudPhoneAbilityLines(value, isRecord(value.phone) && value.phone.state !== "ended")}`
+      ? `${BRAND.CLOUD_NAME} iPhone · on${minutes}\n${phone}\n${build}${chatUseLine(value.chatUse)}${recentLines(value.recent)}${toolchainLines(value.toolchains, isRecord(value.phone))}capabilities: ${Array.isArray(value.capabilities) ? value.capabilities.join(", ") : ""}\n${cloudPhoneAbilityLines(value, isRecord(value.phone) && value.phone.state !== "ended")}`
       : `${BRAND.CLOUD_NAME} iPhone · ${asString(value.reason) ?? "not available"}\n`;
   }
   if (action === "screenshot") {

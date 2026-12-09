@@ -268,9 +268,9 @@ export function createDemoTrackRegistry(deps: { now?: () => number } = {}) {
       if (!label) return 0;
       let noted = 0;
       for (const entry of entries.values()) {
-        const inScope = scope.laneId
-          ? entry.laneId === scope.laneId
-          : Boolean(scope.chatSessionId) && entry.chatSessionId === scope.chatSessionId;
+        const sameChat = Boolean(scope.chatSessionId) && entry.chatSessionId === scope.chatSessionId;
+        // A recording with no lane of its own (the cloud iPhone's) takes its chat's steps even when the step names a lane.
+        const inScope = scope.laneId ? entry.laneId === scope.laneId || (entry.laneId === null && sameChat) : sameChat;
         if (!inScope || entry.events.length >= MAX_EVENTS_PER_RECORDING) continue;
         const at = atMs ?? now();
         entry.events.push({ kind: "step", by: "agent", label, atMs: at, ...(focus ? { rect: focus } : {}) });
