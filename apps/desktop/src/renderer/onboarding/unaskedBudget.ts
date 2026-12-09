@@ -83,6 +83,11 @@ export function unaskedAllowed(now = Date.now()): boolean {
   return holds === 0 && now >= nextUnaskedAt();
 }
 
+/** A showing waiting to open keeps the budget (`holdUnasked`). */
+export function unaskedHeld(): boolean {
+  return holds > 0;
+}
+
 /**
  * Keeps the budget for a showing that will open: nothing else unasked shows
  * until the returned release runs. The showing spends the budget

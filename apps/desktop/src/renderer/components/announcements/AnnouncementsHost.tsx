@@ -7,7 +7,7 @@ import { cloudAccountReady, useCloudAccount } from "../../state/cloudAccountStor
 import { bundledReleaseNotes } from "../../../shared/bundledReleaseNotes";
 import type { UpdateInterruptedChat } from "../../../shared/types";
 import { onboardingSettledBeforeThisLaunch } from "../../onboarding/onboardingProgress";
-import { holdUnasked, unaskedAllowed } from "../../onboarding/unaskedBudget";
+import { holdUnasked, lastUnaskedAt, unaskedAllowed } from "../../onboarding/unaskedBudget";
 import { editingTextNow, floatingLayerBusy, launchGateOpen, terminalFocused } from "../ui/overlayState";
 import type { AnnouncementPageDef } from "./announcementPages";
 import {
@@ -151,10 +151,19 @@ export function AnnouncementsHost() {
       const loader = firstPageLoader();
       void loader.prepare(dueAnnouncements());
       let release: (() => void) | null = null;
+      let heldFrom = 0;
       const pick = () => {
+        // A suggestion is not held back by the budget; one that spent it while this waited takes the day.
+        if (release && lastUnaskedAt() > heldFrom) {
+          release();
+          return [];
+        }
         if (!release && !unaskedAllowed()) return [];
         const pages = dueAnnouncements();
-        if (pages.length > 0) release ??= holdUnasked();
+        if (pages.length > 0 && !release) {
+          release = holdUnasked();
+          heldFrom = lastUnaskedAt();
+        }
         return pages;
       };
       let cancelled = false;
