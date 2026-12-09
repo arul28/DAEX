@@ -155,14 +155,24 @@ log "build $BN is VALID ($BID)"
 retry 10 asc builds update --build-id "$BID" --uses-non-exempt-encryption=false > /dev/null
 
 groups="$(retry 10 asc testflight groups list --app "$APP" --paginate)"
-for gid in $(echo "$groups" | jq -r '.data[].id'); do
+# An internal group with access to every build gets the build from Apple by
+# itself, sometimes 30 minutes after it is VALID, and refuses an explicit add
+# (as "no resource of type 'builds'" until then). Do the other groups first,
+# so a slow link never holds them up, and give those up to 45 minutes.
+for gid in $(echo "$groups" | jq -r '[.data[] | {id, auto: (.attributes.hasAccessToAllBuilds == true)}] | sort_by(.auto) | .[].id'); do
   name="$(echo "$groups" | jq -r --arg g "$gid" '.data[] | select(.id == $g) | .attributes.name')"
+  auto="$(echo "$groups" | jq -r --arg g "$gid" '.data[] | select(.id == $g) | .attributes.hasAccessToAllBuilds == true')"
   group_has_build() {
     asc testflight groups links view --group-id "$gid" --type builds --paginate 2>/dev/null \
       | jq --arg b "$BID" '[.data[] | select(.id == $b)] | length' 2>/dev/null || echo 0
   }
   has="$(group_has_build)"
-  if [ "${has:-0}" -lt 1 ]; then
+  if [ "${has:-0}" -lt 1 ] && [ "$auto" = true ]; then
+    log "waiting for Apple to give $name the build (it has access to every build)"
+    for i in $(seq 1 90); do
+      has="$(group_has_build)"; [ "${has:-0}" -ge 1 ] && break; sleep 30
+    done
+  elif [ "${has:-0}" -lt 1 ]; then
     # An internal group that receives every build refuses an explicit add; that is fine.
     for i in $(seq 1 10); do
       out="$(asc builds add-groups --build-id "$BID" --group "$gid" --submit --confirm 2>&1 || true)"

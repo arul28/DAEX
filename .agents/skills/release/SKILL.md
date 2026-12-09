@@ -115,10 +115,12 @@ bash scripts/release-tools/scope.sh
 ### 1b. Pick the beta (desktop only)
 
 ```bash
-bash scripts/release-tools/betas.sh
+daex secrets exec --env SENTRY_AUTH_TOKEN -- bash scripts/release-tools/betas.sh
 ```
 
-It runs the Sentry gate (`beta-gate.mjs`) on each beta that could still be
+An agent shell cannot read a secret's value (`secrets get` answers nothing
+there), so pass the token in with `secrets exec`; a bare run reports "no
+Sentry token" for every beta. It runs the Sentry gate (`beta-gate.mjs`) on each beta that could still be
 promoted, newest first, and recommends the first one that passes. The gate
 needs an `ade-app` Sentry token (`SENTRY_AUTH_TOKEN` env or DAEX secret); it
 never passes without one.
@@ -217,8 +219,14 @@ the normal app's builds make.
 ```bash
 IOS_SHA=$(git rev-parse origin/main)   # iOS is not promoted from a beta yet: main's head, the code scope.sh counted
 git checkout $IOS_SHA
-bash scripts/release-tools/ios-testflight.sh <mv> <build> $IOS_SHA   # run_in_background, timeout ≥ 90 min
+daex secrets exec --timeout 120m --env ADE_POSTHOG_PROJECT_TOKEN --env ADE_POSTHOG_HOST   --env SENTRY_AUTH_TOKEN --env ADE_POSTHOG_FULL_ACCESS_ACCOUNT_TOKEN   -- bash scripts/release-tools/ios-testflight.sh <mv> <build> $IOS_SHA   # run_in_background
 ```
+
+`secrets exec` passes the PostHog token, the Sentry token and the PostHog dSYM
+key in without printing them (an agent shell cannot `secrets get`). It stops
+the command after 30 minutes unless `--timeout` says otherwise, and it shows
+the output only when the command ends. On a Windows machine, run this on a Mac
+with `daex shell start --machine "<Mac>" --clone -- bash -lc '...'`.
 
 The script passes `MARKETING_VERSION=<mv>` to the app, widgets and App Clip,
 so the build does not wait for the version bump in the Xcode project. Upload
