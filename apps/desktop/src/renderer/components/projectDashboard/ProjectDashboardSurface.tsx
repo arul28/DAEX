@@ -1,5 +1,4 @@
-import { Component, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ErrorInfo, type ReactNode, type RefObject } from "react";
-import { captureError } from "../../../shared/sentry/capture";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
 import { useNavigate } from "react-router-dom";
 import { GitBranch, SlidersHorizontal, X, XCircle } from "@phosphor-icons/react";
 import type { LaneSummary } from "../../../shared/types";
@@ -53,29 +52,6 @@ function buildProjectStatusLine(snapshot: ProjectDashboardSnapshot | null): stri
   if (parts.length === 0) return null;
   const sentence = parts.join(", ");
   return `${sentence.charAt(0).toUpperCase()}${sentence.slice(1)}.`;
-}
-
-/**
- * If the page's data fails (a bug in a widget's data), the page keeps
- * working: it renders without the data scope, so the prompt box stays and
- * widgets show their empty states. Reported once per mount.
- */
-class DataScopeBoundary extends Component<{ children: ReactNode; fallback: ReactNode }, { failed: boolean }> {
-  state = { failed: false };
-  static getDerivedStateFromError() {
-    return { failed: true };
-  }
-  componentDidCatch(error: Error, info: ErrorInfo) {
-    captureError(error, {
-      tags: { surface: "project-dashboard" },
-      fingerprint: ["project-dashboard", "data-scope-crashed"],
-      extra: { componentStack: info.componentStack },
-      handled: true,
-    });
-  }
-  render() {
-    return this.state.failed ? this.props.fallback : this.props.children;
-  }
 }
 
 /** The header's one-line summary; reads the page data, so only it re-renders when the data changes. */
@@ -393,10 +369,8 @@ export function ProjectDashboardSurface({
   );
 
   return (
-    <DataScopeBoundary fallback={page}>
-      <ProjectDashboardDataScope args={dataArgs} actions={actions}>
-        {page}
-      </ProjectDashboardDataScope>
-    </DataScopeBoundary>
+    <ProjectDashboardDataScope args={dataArgs} actions={actions}>
+      {page}
+    </ProjectDashboardDataScope>
   );
 }

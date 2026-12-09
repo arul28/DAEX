@@ -7980,24 +7980,29 @@ export function createPrService({
    * `unavailableReason`.
    */
   const BRANCH_RUNS_TTL_MS = 60_000;
-  const resolveDefaultBranch = async (repo: GitHubRepoRef): Promise<string> => {
+  const resolveDefaultBranch = async (repo: GitHubRepoRef, epoch: number): Promise<string | null> => {
     const key = `${repo.owner}/${repo.name}`.toLowerCase();
     const known = defaultBranchByRepo.get(key);
     if (known && Date.now() - known.at < 10 * 60_000) return known.branch;
     try {
       const { data } = await githubService.apiRequest<any>({ method: "GET", path: `/repos/${repo.owner}/${repo.name}` });
       const branch = asString(data?.default_branch).trim() || "main";
-      defaultBranchByRepo.set(key, { at: Date.now(), branch });
+      // Not kept when the caches were cleared while it was asked (a sign-in change).
+      if (epoch === githubSnapshotCacheEpoch) defaultBranchByRepo.set(key, { at: Date.now(), branch });
       return branch;
-    } catch {
-      // The runs read below reports the failure; "main" only names the branch it asked for.
-      return "main";
+    } catch (error) {
+      // Unknown, not guessed: another branch's runs must never pass for the default branch's.
+      logger.warn("prs.default_branch_failed", { error: error instanceof Error ? error.message : String(error) });
+      return null;
     }
   };
 
   const getBranchRuns = async (args?: GetBranchRunsArgs): Promise<BranchRunsResult> => {
     const asked = asString(args?.branch).trim().replace(/^refs\/heads\//, "");
     const limit = Math.max(1, Math.min(100, Math.floor(Number(args?.limit) || 20)));
+    // Taken before the first await: a read that started before the GitHub
+    // caches were cleared (a sign-in change) must not refill them.
+    const epoch = githubSnapshotCacheEpoch;
     let repo: GitHubRepoRef;
     try {
       repo = await githubService.getRepoOrThrow();
@@ -8006,10 +8011,10 @@ export function createPrService({
     }
     // No branch named: the repository's default branch on GitHub (a remote
     // project's copy does not know it, and GitHub's is the one CI runs on).
-    const branch = asked || await resolveDefaultBranch(repo);
-    // A read that started before the GitHub caches were cleared (a sign-in
-    // change) must not refill the cache with what it saw.
-    const epoch = githubSnapshotCacheEpoch;
+    const branch = asked || await resolveDefaultBranch(repo, epoch);
+    if (!branch) {
+      return { branch: "main", runs: [], unavailableReason: "GitHub did not say which branch is the default. Check the GitHub sign-in." };
+    }
     // The repository is case-insensitive on GitHub; a branch name is not.
     const key = `${repo.owner.toLowerCase()}/${repo.name.toLowerCase()}|${branch}|${limit}`;
     const cached = branchRunsCache.get(key);

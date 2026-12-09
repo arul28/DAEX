@@ -9,6 +9,7 @@ import { dropLanding, type HomeDropTarget } from "../home/homeLayout";
 import { SizeGlyph } from "../home/SizeGlyph";
 import { asHomeItems, useProjectDashboardStore, type ProjectWidgetItem } from "./projectDashboardLayout";
 import { packForBox, packProjectWidgets } from "./projectDashboardPack";
+import { useProjectDashboardData } from "./projectDashboardData";
 import { PROJECT_WIDGET_CATALOG, SIZE_LABEL } from "./projectWidgetCatalog";
 import { ProjectWidgetRenderer } from "./projectWidgetRegistry";
 
@@ -101,6 +102,7 @@ export function ProjectWidgetGrid({
   editing: boolean;
   onRequestGallery: () => void;
 }) {
+  const { failed: dataFailed, retry: retryData } = useProjectDashboardData();
   const hostRef = useRef<HTMLDivElement | null>(null);
   const [box, setBox] = useState<{ width: number; height: number } | null>(null);
   const [dragId, setDragId] = useState<string | null>(null);
@@ -158,17 +160,27 @@ export function ProjectWidgetGrid({
 
   // The same MotionConfig > div shape as the grid below, so React keeps the
   // measured host (and its ResizeObserver) when the last widget goes or the first comes.
-  if (items.length === 0) {
+  if (items.length === 0 || dataFailed) {
     return (
       <MotionConfig reducedMotion="user">
         <div ref={hostRef} className="pd-grid-host">
-          <div className="pd-grid-empty">
-            <span>No widgets on this page yet.</span>
-            <button type="button" className="pd-action" onClick={onRequestGallery}>
-              <Plus size={14} aria-hidden />
-              <span>Add widget</span>
-            </button>
-          </div>
+          {dataFailed ? (
+            // The page's data failed: no widget pretends it has nothing to show.
+            <div className="pd-grid-empty">
+              <span>The widgets could not load.</span>
+              <button type="button" className="pd-action" onClick={retryData}>
+                <span>Retry</span>
+              </button>
+            </div>
+          ) : (
+            <div className="pd-grid-empty">
+              <span>No widgets on this page yet.</span>
+              <button type="button" className="pd-action" onClick={onRequestGallery}>
+                <Plus size={14} aria-hidden />
+                <span>Add widget</span>
+              </button>
+            </div>
+          )}
         </div>
       </MotionConfig>
     );

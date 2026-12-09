@@ -305,13 +305,22 @@ export function CiHealthWidget({ item, expanded }: ProjectWidgetProps) {
                     ) : latest ? (
                       <span>
                         Last finished {relativeTimeShort(latest.at, now)} ago,{" "}
-                        <span className={latest.state === "fail" ? "pd-tone-danger" : "pd-tone-ok"}>{latest.state === "fail" ? "failed" : "passed"}</span>
+                        <span className={latest.state === "fail" ? "pd-tone-danger" : latest.state === "pass" ? "pd-tone-ok" : "pd-tone-muted"}>{COMMIT_STATE_WORD[latest.state]}</span>
                       </span>
                     ) : null}
                   </span>
                 </span>
               </div>
               <RunStrip runs={strip} onOpen={actions.openUrl} />
+              {failed || result?.unavailableReason ? (
+                // The rows are the last good answer: say the refresh failed, and offer Retry.
+                <div className="pdw-checks-note">
+                  <span>{result?.unavailableReason ?? "Could not refresh the runs."}</span>
+                  <button type="button" className="kit-btn kit-btn-ghost" data-size="xs" onClick={retry}>
+                    Retry
+                  </button>
+                </div>
+              ) : null}
             </>
           ) : (
             <div className="pdw-checks-note">{unavailable}</div>

@@ -1,4 +1,4 @@
-import { createContext, createElement, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Component, createContext, createElement, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ErrorInfo, type ReactNode } from "react";
 import type {
   AdeUsageDailyPoint,
   AdeUsageStats,
@@ -251,6 +251,9 @@ export type ProjectDashboardDataContextValue = {
   active: boolean;
   /** Changes once a minute while the page is in view, so "4m ago" stays true without a timer in every row. */
   minute: number;
+  /** The page's data failed (a bug in it); widgets show "could not load" and `retry` tries again. */
+  failed: boolean;
+  retry: () => void;
 };
 
 const NO_ACTIONS: ProjectDashboardActions = {
@@ -262,23 +265,87 @@ const NO_ACTIONS: ProjectDashboardActions = {
   openUrl: () => undefined,
   fillPrompt: () => undefined,
 };
-/** What widgets read when the data scope is not there (it failed): no data, nothing to open. */
-const NO_DATA: ProjectDashboardDataContextValue = { snapshot: null, actions: NO_ACTIONS, active: false, minute: 0 };
+const NO_DATA: ProjectDashboardDataContextValue = { snapshot: null, actions: NO_ACTIONS, active: false, minute: 0, failed: false, retry: () => undefined };
 
-const ProjectDashboardDataContext = createContext<ProjectDashboardDataContextValue>(NO_DATA);
+/** The page's data as a small store, so the part that computes it can fail on its own (`DataPublisherBoundary`). */
+type DataStore = {
+  get: () => ProjectDashboardDataContextValue;
+  set: (next: ProjectDashboardDataContextValue) => void;
+  subscribe: (listener: () => void) => () => void;
+};
+
+function createDataStore(): DataStore {
+  let value = NO_DATA;
+  const listeners = new Set<() => void>();
+  return {
+    get: () => value,
+    set: (next) => {
+      if (next === value) return;
+      value = next;
+      for (const listener of listeners) listener();
+    },
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  };
+}
+
+const NO_STORE = createDataStore();
+const ProjectDashboardDataContext = createContext<DataStore>(NO_STORE);
 
 type SnapshotArgs = Parameters<typeof useProjectDashboardSnapshot>[0];
 
-/**
- * Holds the page data and gives it to the widgets. A data update re-renders
- * this scope and the widgets that read it, never the prompt box: `children`
- * keeps its identity from the page.
- */
-export function ProjectDashboardDataScope({ args, actions, children }: { args: SnapshotArgs; actions: ProjectDashboardActions; children: ReactNode }) {
+/** Computes the page data and publishes it. Renders nothing; a crash here never reaches the page around it. */
+function DataPublisher({ args, actions, store, retry }: { args: SnapshotArgs; actions: ProjectDashboardActions; store: DataStore; retry: () => void }) {
   const snapshot = useProjectDashboardSnapshot(args);
   const minute = useMinuteTick(args.enabled && args.active);
-  const value = useMemo(() => ({ snapshot, actions, active: args.active, minute }), [snapshot, actions, args.active, minute]);
-  return createElement(ProjectDashboardDataContext.Provider, { value }, children);
+  const value = useMemo(
+    () => ({ snapshot, actions, active: args.active, minute, failed: false, retry }),
+    [snapshot, actions, args.active, minute, retry],
+  );
+  useLayoutEffect(() => store.set(value), [store, value]);
+  return null;
+}
+
+/**
+ * If the page's data fails, only the publisher stops: the prompt box and the
+ * rest of the page stay mounted (so a draft keeps its lane setup), and the
+ * widgets show "could not load" with Retry. Reported once per failure.
+ */
+class DataPublisherBoundary extends Component<{ store: DataStore; children: (retry: () => void) => ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  private readonly retry = () => this.setState({ failed: false });
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    captureError(error, {
+      tags: { surface: "project-dashboard" },
+      fingerprint: ["project-dashboard", "data-scope-crashed"],
+      extra: { componentStack: info.componentStack },
+      handled: true,
+    });
+    this.props.store.set({ ...NO_DATA, failed: true, retry: this.retry });
+  }
+  render() {
+    return this.state.failed ? null : this.props.children(this.retry);
+  }
+}
+
+/**
+ * Holds the page data and gives it to the widgets. A data update re-renders
+ * only the widgets that read it, never the prompt box: `children` keeps its
+ * identity from the page, and the data lives in a store beside it.
+ */
+export function ProjectDashboardDataScope({ args, actions, children }: { args: SnapshotArgs; actions: ProjectDashboardActions; children: ReactNode }) {
+  const [store] = useState(createDataStore);
+  return createElement(
+    ProjectDashboardDataContext.Provider,
+    { value: store },
+    createElement(DataPublisherBoundary, { store, children: (retry: () => void) => createElement(DataPublisher, { args, actions, store, retry }) }),
+    children,
+  );
 }
 
 function useMinuteTick(running: boolean): number {
@@ -360,9 +427,21 @@ export type PinnedRead<T> = {
  * `minIntervalMs`. Another machine's answers are account data: dropped with
  * the account's copies (sign-out, switch).
  */
-const sharedReads = new Map<string, { at: number; data?: unknown; promise?: Promise<unknown> }>();
+type SharedRead = { at: number; data?: unknown; failed?: boolean; promise?: Promise<unknown> };
+const sharedReads = new Map<string, SharedRead>();
+/** Every mounted reader of a key, told when its shared answer changes (a Retry in the full view also updates the card). */
+const sharedReadListeners = new Map<string, Set<() => void>>();
 const SHARED_READS_MAX = 32;
-registerAccountOwnedCache("projectDashboard: widget reads", () => sharedReads.clear());
+registerAccountOwnedCache("projectDashboard: widget reads", () => {
+  sharedReads.clear();
+  for (const listeners of sharedReadListeners.values()) for (const listener of listeners) listener();
+});
+
+function setSharedRead(key: string, entry: SharedRead): void {
+  sharedReads.set(key, entry);
+  if (sharedReads.size > SHARED_READS_MAX) sharedReads.delete(sharedReads.keys().next().value as string);
+  for (const listener of sharedReadListeners.get(key) ?? []) listener();
+}
 
 export function usePinnedActiveRead<T>(
   label: string,
@@ -379,47 +458,41 @@ export function usePinnedActiveRead<T>(
   const copyKey = pin?.key ?? null;
   const epoch = useAccountOwnedReadEpoch(copyKey);
   const key = `${label}|${copyKey ?? ""}|${scopeKey}|${epoch}`;
-  const [state, setState] = useState<{ key: string; data: T | null; failed: boolean }>(() => ({
-    key,
-    data: (sharedReads.get(key)?.data as T | undefined) ?? null,
-    failed: false,
-  }));
-  const requestRef = useRef(0);
+
+  // The shared entry for this key: answer and failure, the same for every reader.
+  const subscribe = useCallback((listener: () => void) => {
+    let listeners = sharedReadListeners.get(key);
+    if (!listeners) sharedReadListeners.set(key, (listeners = new Set()));
+    listeners.add(listener);
+    return () => {
+      listeners!.delete(listener);
+      if (listeners!.size === 0) sharedReadListeners.delete(key);
+    };
+  }, [key]);
+  const getEntry = useCallback(() => sharedReads.get(key), [key]);
+  const entry = useSyncExternalStore(subscribe, getEntry, getEntry);
 
   const run = useCallback((force: boolean) => {
-    const entry = sharedReads.get(key);
-    if (!force && entry?.data !== undefined && Date.now() - entry.at < minIntervalMs) {
-      setState({ key, data: entry.data as T, failed: false });
-      return;
-    }
-    const request = ++requestRef.current;
+    const current = sharedReads.get(key);
+    // A fresh answer is reused, unless the last read failed: then it reads again.
+    if (!force && !current?.failed && current?.data !== undefined && Date.now() - current.at < minIntervalMs) return;
+    if (!force && current?.promise) return;
     const stamp = accountReadStamp();
-    let promise = !force ? entry?.promise : undefined;
-    if (!promise) {
-      promise = readRef.current(pinRef.current);
-      sharedReads.set(key, { at: entry?.at ?? 0, data: entry?.data, promise });
-      if (sharedReads.size > SHARED_READS_MAX) sharedReads.delete(sharedReads.keys().next().value as string);
-      const started = promise;
-      started.then(
-        (data) => {
-          if (sharedReads.get(key)?.promise === started && isReadStillOwned(copyKey, stamp)) sharedReads.set(key, { at: Date.now(), data });
-        },
-        (error: unknown) => {
-          const current = sharedReads.get(key);
-          if (current?.promise === started) sharedReads.set(key, { at: current.at, data: current.data });
-          reportReadFailure(label, error);
-        },
-      );
-    }
-    promise
-      .then((data) => {
-        if (requestRef.current !== request || !isReadStillOwned(copyKey, stamp)) return;
-        setState({ key, data: data as T, failed: false });
-      })
-      .catch(() => {
-        if (requestRef.current !== request) return;
-        setState((current) => ({ key, data: current.key === key ? current.data : null, failed: true }));
-      });
+    const promise = readRef.current(pinRef.current);
+    setSharedRead(key, { at: current?.at ?? 0, data: current?.data, failed: current?.failed, promise });
+    promise.then(
+      (data) => {
+        if (sharedReads.get(key)?.promise !== promise || !isReadStillOwned(copyKey, stamp)) return;
+        setSharedRead(key, { at: Date.now(), data, failed: false });
+      },
+      (error: unknown) => {
+        const latest = sharedReads.get(key);
+        if (latest?.promise !== promise) return;
+        // The last good answer stays, marked failed, so the widget can show it with Retry.
+        setSharedRead(key, { at: latest.at, data: latest.data, failed: true });
+        reportReadFailure(label, error);
+      },
+    );
   }, [key, copyKey, label, minIntervalMs]);
 
   useEffect(() => {
@@ -430,18 +503,13 @@ export function usePinnedActiveRead<T>(
     });
   }, [active, run]);
 
-  // A new project or account: forget the old answer and any read in flight.
-  useEffect(() => () => {
-    requestRef.current += 1;
-  }, [key]);
-
   const retry = useCallback(() => run(true), [run]);
-  const current = state.key === key ? state : { data: (sharedReads.get(key)?.data as T | undefined) ?? null, failed: false };
-  return { data: current.data, failed: current.failed, retry };
+  return { data: (entry?.data as T | undefined) ?? null, failed: entry?.failed === true && !entry.promise, retry };
 }
 
 export function useProjectDashboardData(): ProjectDashboardDataContextValue {
-  return useContext(ProjectDashboardDataContext);
+  const store = useContext(ProjectDashboardDataContext);
+  return useSyncExternalStore(store.subscribe, store.get, store.get);
 }
 
 // ── Builders (pure) ─────────────────────────────────────────────────
