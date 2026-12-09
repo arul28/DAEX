@@ -9,9 +9,15 @@ import type {
   CloudAccountState,
   CloudCatalog,
   CloudComputerActivityReport,
+  CloudComputerCpuStatus,
   CloudComputerLimitDetail,
   CloudComputerLimitLane,
+  CloudComputerMemoryStatus,
+  CloudComputerResourcesReport,
+  CloudComputerRunCost,
   CloudComputerStatus,
+  CloudComputerVerdicts,
+  CloudMetricSample,
   CloudDiskRefusalReason,
   CloudNextPlan,
   CloudDiskUsage,
@@ -1105,7 +1111,16 @@ export type { CloudAccountState, CloudCatalog, CloudHoursState, CloudPaidPlanId,
 export type { CloudPlanCleanup, CloudPlanCleanupComputer, CloudPlanCleanupDone, CloudPlanCleanupPick, CloudTimedWakesCancelled };
 export type { CloudDiskUsage, CloudDiskUsageItem, CloudDiskUsageKind, CloudDiskUsageReport, CloudIdleCleanupEntry, CloudIgnoredFiles, CloudLaneWork };
 /** A lane computer's live status (its status menu) and its brain's work report. */
-export type { CloudComputerActivityReport, CloudComputerStatus };
+export type {
+  CloudComputerActivityReport,
+  CloudComputerCpuStatus,
+  CloudComputerMemoryStatus,
+  CloudComputerResourcesReport,
+  CloudComputerRunCost,
+  CloudComputerStatus,
+  CloudComputerVerdicts,
+  CloudMetricSample,
+};
 
 /**
  * What opening checkout did: a browser page opened, or the plan changed

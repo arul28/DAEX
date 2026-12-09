@@ -25,7 +25,13 @@
  */
 
 import fs from "node:fs";
-import type { CloudComputerActivityReport, CloudFullPriceWork, CloudMacDriveReport } from "../../../../account-directory/src/cloud/contract";
+import os from "node:os";
+import type {
+  CloudComputerActivityReport,
+  CloudComputerResourcesReport,
+  CloudFullPriceWork,
+  CloudMacDriveReport,
+} from "../../../../account-directory/src/cloud/contract";
 import {
   AGENT_CLI_PROCESS_NAMES,
   CLOUD_UNTOUCHED_IDLE_MS,
@@ -82,6 +88,79 @@ export function readDriveSpace(target: string): CloudMacDriveReport | null {
 
 /** The drive's use moves the report only by this share of the drive (1%): small writes send nothing. */
 const DRIVE_REPORT_STEP = 0.01;
+/** Coarse quantization for Mac resource-change triggers (10% CPU, 5% RAM) so idle jitter sends nothing. */
+const RESOURCE_CPU_STEP = 10;
+const RESOURCE_MEM_STEP = 5;
+/** At most one resource-only activity refresh every 2 minutes when nothing else changed (Mac). */
+const RESOURCE_REPORT_MIN_MS = 2 * 60_000;
+
+type CpuTotals = { idle: number; total: number };
+
+function sumCpuTimes(cpus: readonly os.CpuInfo[]): CpuTotals {
+  let idle = 0;
+  let total = 0;
+  for (const cpu of cpus) {
+    const t = cpu.times;
+    idle += t.idle;
+    total += t.user + t.nice + t.sys + t.idle + t.irq;
+  }
+  return { idle, total };
+}
+
+/** Read Linux `MemAvailable` from `/proc/meminfo` (zero spawn) when available, else `os.freemem()`. */
+function readAvailableMemoryBytes(totalBytes: number): number {
+  if (process.platform === "linux") {
+    try {
+      const meminfo = fs.readFileSync("/proc/meminfo", "utf8");
+      const match = /^MemAvailable:\s+(\d+)\s+kB$/m.exec(meminfo);
+      if (match) {
+        const bytes = Number(match[1]) * 1024;
+        if (Number.isFinite(bytes) && bytes >= 0) return Math.min(totalBytes, bytes);
+      }
+    } catch {
+      // Fall through to os.freemem().
+    }
+  }
+  return Math.min(totalBytes, Math.max(0, os.freemem()));
+}
+
+/**
+ * Zero-spawn, cross-platform CPU and memory snapshot reader (`os.cpus()` delta
+ * between checks + `os.totalmem()` / available memory). Safe to call on every
+ * keep-awake tick (<0.1 ms, never spawns a child process).
+ */
+export function createSystemResourceReader(now: () => number = Date.now): () => CloudComputerResourcesReport | null {
+  let previous: CpuTotals | null = null;
+  return () => {
+    try {
+      const cpus = os.cpus();
+      const totalBytes = Math.round(os.totalmem());
+      if (!(totalBytes > 0) || cpus.length === 0) return null;
+      const current = sumCpuTimes(cpus);
+      let cpuPercent: number;
+      if (previous && current.total > previous.total) {
+        const dTotal = current.total - previous.total;
+        const dIdle = Math.max(0, current.idle - previous.idle);
+        cpuPercent = ((dTotal - dIdle) / dTotal) * 100;
+      } else {
+        // First tick before we have a delta: use 1-minute load average normalized by cores (0 on Windows).
+        const load1m = os.loadavg()[0] ?? 0;
+        cpuPercent = (load1m / cpus.length) * 100;
+      }
+      previous = current;
+      const availBytes = readAvailableMemoryBytes(totalBytes);
+      const usedBytes = Math.max(0, Math.min(totalBytes, Math.round(totalBytes - availBytes)));
+      return {
+        cpuPercent: Math.round(Math.max(0, Math.min(100, cpuPercent)) * 10) / 10,
+        memoryUsedBytes: usedBytes,
+        memoryTotalBytes: totalBytes,
+        at: now(),
+      };
+    } catch {
+      return null;
+    }
+  };
+}
 
 export type CloudActivityReporter = {
   /** One busy read's facts: the agents working now. Sends nothing; the next check's idle facts carry it. Never throws. */
@@ -97,6 +176,14 @@ export function createCloudActivityReporter(deps: {
   now?: () => number;
   /** A DAEX Cloud Mac's drive with the session the brain runs in, read at each check; absent on a Linux computer. */
   readDrive?: () => (CloudMacDriveReport & { session: string }) | null;
+  /** Lightweight CPU/RAM snapshot reader; always piggybacked onto outgoing reports when present. */
+  readResources?: () => CloudComputerResourcesReport | null;
+  /**
+   * When true (DAEX Cloud Mac, which has no provider metrics API), coarse
+   * CPU/RAM step changes also trigger a rate-limited report. False on Linux
+   * so Linux generates zero extra activity requests.
+   */
+  trackResourceChanges?: boolean;
 }): CloudActivityReporter {
   const now = deps.now ?? Date.now;
   let runningAgents = 0;
@@ -105,6 +192,9 @@ export function createCloudActivityReporter(deps: {
   let openTerminals = 0;
   // The drive's use at its last mark: the key moves only when the use moves a step from it.
   let driveMark: number | null = null;
+  // Coarse resource mark (Mac only): moves only on >=10% CPU or >=5% RAM change, throttled by RESOURCE_REPORT_MIN_MS.
+  let resourceMark: string | null = null;
+  let resourceMarkedAt = 0;
   let sentKey: string | null = null;
   let inFlight = false;
   let queued: { report: CloudComputerActivityReport; key: string } | null = null;
@@ -119,7 +209,8 @@ export function createCloudActivityReporter(deps: {
   const keyOf = (report: CloudComputerActivityReport, awakeSince: number) => {
     const work = report.fullPriceWork ?? [];
     const refresh = work.length ? `|${Math.floor(report.reportedAt / WORK_REPORT_REFRESH_MS)}` : "";
-    return `${awakeSince}|${report.busy}|${report.runningAgents}|${report.idleSince ?? ""}|${work.join(",")}${refresh}|${(report.openTerminals ?? 0) > 0 ? "t" : ""}|${driveMark ?? ""}`;
+    const res = deps.trackResourceChanges && resourceMark ? `|r:${resourceMark}` : "";
+    return `${awakeSince}|${report.busy}|${report.runningAgents}|${report.idleSince ?? ""}|${work.join(",")}${refresh}|${(report.openTerminals ?? 0) > 0 ? "t" : ""}|${driveMark ?? ""}${res}`;
   };
 
   const flush = (report: CloudComputerActivityReport, key: string): void => {
@@ -169,18 +260,33 @@ export function createCloudActivityReporter(deps: {
     },
     noteIdle(idle) {
       try {
+        const at = now();
         const drive = deps.readDrive?.() ?? null;
         if (!drive) driveMark = null;
         else if (driveMark == null || Math.abs(drive.usedBytes - driveMark) >= drive.totalBytes * DRIVE_REPORT_STEP) driveMark = drive.usedBytes;
+        const resources = deps.readResources?.() ?? null;
+        if (deps.trackResourceChanges && resources) {
+          const cpuBucket = Math.round(resources.cpuPercent / RESOURCE_CPU_STEP);
+          const memPct = resources.memoryTotalBytes > 0 ? (resources.memoryUsedBytes / resources.memoryTotalBytes) * 100 : 0;
+          const memBucket = Math.round(memPct / RESOURCE_MEM_STEP);
+          const nextMark = `${cpuBucket}:${memBucket}`;
+          if (resourceMark == null || (nextMark !== resourceMark && at - resourceMarkedAt >= RESOURCE_REPORT_MIN_MS)) {
+            resourceMark = nextMark;
+            resourceMarkedAt = at;
+          }
+        } else if (!resources) {
+          resourceMark = null;
+        }
         const report: CloudComputerActivityReport = {
           busy: idle.busy,
           idleSince: idle.busy ? null : idle.idleSince,
           sleepsAt: idle.busy ? null : idle.sleepsAt,
           runningAgents,
-          reportedAt: now(),
+          reportedAt: at,
           fullPriceWork,
           openTerminals,
           ...(drive ? { drive } : {}),
+          ...(resources ? { resources } : {}),
         };
         const key = keyOf(report, idle.awakeSince);
         if (key === sentKey) return;

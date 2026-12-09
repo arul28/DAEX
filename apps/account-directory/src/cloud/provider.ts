@@ -267,26 +267,69 @@ export type CloudInstanceHealth = {
   restartCount: number | null;
   oomSuspected: boolean;
   memory: Pressure | null;
+  cpu?: Pressure | null;
+  disk?: Pressure | null;
+  overall?: Pressure | null;
 };
 
-/** The newest point of each series (`GET .../metrics`), in bytes, with the configured limits. */
+/** Max sparkline points returned per metric series (`GET .../metrics?hours=1`). */
+export const MAX_METRIC_HISTORY_POINTS = 24;
+
+/** The newest point and downsampled 1h history of each series (`GET .../metrics`), with the configured limits. */
 export type CloudInstanceMetrics = {
   diskBytes: { value: number; at: number } | null;
   memoryBytes: { value: number; at: number } | null;
-  limits: { diskBytes: number | null; memoryBytes: number | null };
+  cpuPercent?: { value: number; at: number } | null;
+  cpuHistory?: Array<{ value: number; at: number }>;
+  memoryHistory?: Array<{ value: number; at: number }>;
+  limits: { diskBytes: number | null; memoryBytes: number | null; cpuCores?: number | null };
 };
 
 const pressureOf = (value: unknown): Pressure | null =>
   value === "healthy" || value === "pressure" || value === "critical" ? value : null;
 
+/** Parse `[unixSeconds, value]` points from a provider series into ascending ms-timestamped samples. */
+function parseSeries(series: unknown): Array<{ value: number; at: number }> {
+  if (!Array.isArray(series) || series.length === 0) return [];
+  const points: Array<{ value: number; at: number }> = [];
+  for (const raw of series) {
+    if (!Array.isArray(raw)) continue;
+    const at = num(raw[0]);
+    const value = num(raw[1]);
+    if (at != null && value != null && Number.isFinite(at) && Number.isFinite(value)) {
+      points.push({ value, at: Math.round(at * 1000) });
+    }
+  }
+  if (points.length > 1) {
+    let ordered = true;
+    for (let i = 1; i < points.length; i += 1) {
+      if (points[i]!.at < points[i - 1]!.at) { ordered = false; break; }
+    }
+    if (!ordered) points.sort((a, b) => a.at - b.at);
+  }
+  return points;
+}
+
+/** Evenly downsample ascending points to at most `maxPoints`, preserving both ends. */
+export function downsampleSeries(
+  series: unknown,
+  maxPoints = MAX_METRIC_HISTORY_POINTS,
+): Array<{ value: number; at: number }> {
+  const points = parseSeries(series);
+  if (points.length <= maxPoints || maxPoints <= 0) return points;
+  if (maxPoints === 1) return [points[points.length - 1]!];
+  const out: Array<{ value: number; at: number }> = [];
+  const step = (points.length - 1) / (maxPoints - 1);
+  for (let i = 0; i < maxPoints; i += 1) {
+    out.push(points[Math.round(i * step)]!);
+  }
+  return out;
+}
+
 /** The last `[unixSeconds, value]` pair of a series, in ms, or null. */
 function lastPoint(series: unknown): { value: number; at: number } | null {
-  if (!Array.isArray(series) || series.length === 0) return null;
-  const point = series[series.length - 1] as unknown;
-  if (!Array.isArray(point)) return null;
-  const at = num(point[0]);
-  const value = num(point[1]);
-  return at != null && value != null ? { value, at: at * 1000 } : null;
+  const points = parseSeries(series);
+  return points.length > 0 ? points[points.length - 1]! : null;
 }
 
 export type CloudProvider = ReturnType<typeof createCloudProvider>;
@@ -583,18 +626,31 @@ export function createCloudProvider(apiKey: string, fetcher: typeof fetch = fetc
         restartCount: num(health.restart_count),
         oomSuspected: health.oom_suspected === true,
         memory: pressureOf(verdict?.memory),
+        cpu: pressureOf(verdict?.cpu),
+        disk: pressureOf(verdict?.disk),
+        overall: pressureOf(verdict?.overall),
       };
     },
 
-    /** The last hour of CPU, memory and disk (one point a minute); only the newest points are kept. Never wakes it. */
+    /** The last hour of CPU, memory and disk (one point a minute); downsampled for live status sparklines. Never wakes it. */
     async instanceMetrics(id: string): Promise<CloudInstanceMetrics> {
       const body = await api("GET", `${instancePath(id, "metrics")}?hours=1`) as Record<string, unknown> | null;
       const series = body?.series && typeof body.series === "object" ? body.series as Record<string, unknown> : {};
       const limits = body?.limits && typeof body.limits === "object" ? body.limits as Record<string, unknown> : {};
+      const rawCpu = series.cpu_percent ?? series.cpu ?? series.cpu_usage;
+      const cpuHistory = downsampleSeries(rawCpu);
+      const memoryHistory = downsampleSeries(series.memory_bytes);
       return {
         diskBytes: lastPoint(series.disk_bytes),
-        memoryBytes: lastPoint(series.memory_bytes),
-        limits: { diskBytes: num(limits.disk_bytes), memoryBytes: num(limits.memory_bytes) },
+        memoryBytes: memoryHistory.length > 0 ? memoryHistory[memoryHistory.length - 1]! : lastPoint(series.memory_bytes),
+        cpuPercent: cpuHistory.length > 0 ? cpuHistory[cpuHistory.length - 1]! : lastPoint(rawCpu),
+        cpuHistory,
+        memoryHistory,
+        limits: {
+          diskBytes: num(limits.disk_bytes),
+          memoryBytes: num(limits.memory_bytes),
+          cpuCores: num(limits.cpu_cores) ?? num(limits.cpu) ?? num(limits.vcpu),
+        },
       };
     },
 

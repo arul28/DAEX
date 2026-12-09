@@ -753,13 +753,16 @@ new phones (503 `phone_paused`) while running ones finish. The feature doc is
   it stops by itself there. A Revyl phone has no limit of its own: the Worker
   writes its `stop_at` at the start and the minute tick stops it.
 - `GET /cloud/instances/:id/status` (`src/cloud/computerStatus.ts`,
-  migration `0050_cloud_computer_status.sql`): a lane computer's status menu,
-  read when it opens and kept 15 seconds. Up since (the provider webhook's
-  change to running, else the tick's), the brain's last word on its work
-  (`POST /cloud/instances/:id/activity`: working or idle, when it sleeps,
-  running agents; sent when that changes, never on a timer), restarts since
-  then, the memory verdict and the disk, from the provider's logs and
-  metrics. Nothing here wakes the computer.
+  migrations `0050_cloud_computer_status.sql` and `0111_cloud_computer_activity_resources.sql`):
+  a lane computer's status card, read when it opens and kept 15 seconds. Up since
+  (the provider webhook's change to running, else the tick's), the brain's last
+  word on its work (`POST /cloud/instances/:id/activity`: working or idle, when
+  it sleeps, running agents, open terminals, and a lightweight CPU/RAM snapshot
+  used on Macs and as a Linux fallback), restarts since then, CPU/memory/disk/overall
+  verdicts, live CPU % and RAM bytes with downsampled 1-hour sparklines (up to 24
+  points from the provider's metrics series, zero extra provider calls), disk,
+  and server-computed `runCost` for the current awake run. Nothing here wakes
+  the computer.
 - `POST /cloud/agent37/webhook`: the provider's signed `instance.status.updated`
   deliveries (Standard Webhooks: `webhook-id`, `webhook-timestamp`,
   `webhook-signature`, refused past 5 minutes), checked against

@@ -1,9 +1,22 @@
 import { readFullPriceWork } from "./adPrice";
-import { CLOUD_INSTANCE_ID, CLOUD_PATHS, type CloudComputerActivityReport, type CloudComputerStatus, type CloudMacDriveReport, type CloudResourcePressure } from "./contract";
+import {
+  CLOUD_INSTANCE_ID,
+  CLOUD_PATHS,
+  type CloudComputerActivityReport,
+  type CloudComputerCpuStatus,
+  type CloudComputerMemoryStatus,
+  type CloudComputerResourcesReport,
+  type CloudComputerRunCost,
+  type CloudComputerStatus,
+  type CloudComputerVerdicts,
+  type CloudMacDriveReport,
+  type CloudResourcePressure,
+} from "./contract";
 import { isMacRow, macLiveDrive, recordMacLiveDrive } from "./macProvider";
 import { fail, json } from "./http";
+import { hoursMilliFor } from "./plans";
 import type { CloudProvider, CloudInstanceHealth, CloudInstanceMetrics } from "./provider";
-import { cloudEnvironmentOf, logCloud, reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
+import { cloudEnvironmentOf, liveMilli, logCloud, reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
 import type { CloudWaitUntil } from "./analytics";
 import { readBoundedBody } from "../sinkUtils";
 import { verifyWebhookSignature, type WebhookSignatureCheck } from "../webhookSignature";
@@ -181,7 +194,9 @@ export function parseActivityReport(body: Record<string, unknown> | null, now: n
     : {};
   // A Mac's drive now; a Linux computer and an older brain send none. One that can't be read is left out, never the report.
   const drive = driveReportOf(body.drive);
-  const extra = { ...work, ...terminals, ...(drive ? { drive } : {}) };
+  // Lightweight CPU/RAM snapshot reported by the brain; invalid values are dropped cleanly without rejecting the report.
+  const resources = resourcesReportOf(body.resources, now);
+  const extra = { ...work, ...terminals, ...(drive ? { drive } : {}), ...(resources ? { resources } : {}) };
   // Busy has no idle stretch; an idle one has no sleep while busy.
   return body.busy
     ? { busy: true, idleSince: null, sleepsAt: null, runningAgents, reportedAt, ...extra }
@@ -198,6 +213,43 @@ function driveReportOf(value: unknown): (CloudMacDriveReport & { session: string
   return { usedBytes, totalBytes, session };
 }
 
+/** Validate a brain-reported CPU/RAM snapshot; returns null if malformed or out of bounds. */
+function resourcesReportOf(value: unknown, now: number): CloudComputerResourcesReport | null {
+  if (!value || typeof value !== "object") return null;
+  const { cpuPercent, memoryUsedBytes, memoryTotalBytes, at } = value as Record<string, unknown>;
+  if (typeof cpuPercent !== "number" || !Number.isFinite(cpuPercent) || cpuPercent < 0 || cpuPercent > 100) return null;
+  const whole = (bytes: unknown): bytes is number => typeof bytes === "number" && Number.isSafeInteger(bytes) && bytes >= 0;
+  if (!whole(memoryUsedBytes) || !whole(memoryTotalBytes) || memoryTotalBytes === 0 || memoryTotalBytes > MAX_DRIVE_BYTES || memoryUsedBytes > memoryTotalBytes) return null;
+  const checkedAt = timeOrNull(at, now);
+  if (checkedAt == null) return null;
+  return {
+    cpuPercent: Math.round(cpuPercent * 10) / 10,
+    memoryUsedBytes,
+    memoryTotalBytes,
+    at: checkedAt,
+  };
+}
+
+/** Parse a stored `resources_json` column safely. */
+function storedResourcesOf(raw: string | null | undefined): CloudComputerResourcesReport | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown> | null;
+    if (!parsed || typeof parsed !== "object") return null;
+    const { cpuPercent, memoryUsedBytes, memoryTotalBytes, at } = parsed;
+    if (
+      typeof cpuPercent !== "number" || !Number.isFinite(cpuPercent) || cpuPercent < 0 || cpuPercent > 100
+      || typeof memoryUsedBytes !== "number" || !Number.isSafeInteger(memoryUsedBytes) || memoryUsedBytes < 0
+      || typeof memoryTotalBytes !== "number" || !Number.isSafeInteger(memoryTotalBytes) || memoryTotalBytes <= 0
+      || memoryUsedBytes > memoryTotalBytes
+      || typeof at !== "number" || !Number.isFinite(at)
+    ) return null;
+    return { cpuPercent, memoryUsedBytes, memoryTotalBytes, at: Math.round(at) };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Keeps the report; an older one (sent late) never replaces a newer one. True
  * when this one was kept. A kept report's Mac drive is kept for the run it
@@ -211,12 +263,21 @@ export async function recordActivity(
   waitUntil?: CloudWaitUntil,
 ): Promise<boolean> {
   const instanceId = computer.instance_id;
+  const openTerminals = report.openTerminals ?? null;
+  const resourcesJson = report.resources ? JSON.stringify(report.resources) : null;
   const saved = await env.DB.prepare(`
-    insert into cloud_computer_activity (instance_id, busy, idle_since, sleeps_at, running_agents, reported_at) values (?, ?, ?, ?, ?, ?)
-    on conflict(instance_id) do update set busy = excluded.busy, idle_since = excluded.idle_since, sleeps_at = excluded.sleeps_at,
-      running_agents = excluded.running_agents, reported_at = excluded.reported_at
+    insert into cloud_computer_activity (instance_id, busy, idle_since, sleeps_at, running_agents, reported_at, open_terminals, resources_json)
+    values (?, ?, ?, ?, ?, ?, ?, ?)
+    on conflict(instance_id) do update set
+      busy = excluded.busy,
+      idle_since = excluded.idle_since,
+      sleeps_at = excluded.sleeps_at,
+      running_agents = excluded.running_agents,
+      reported_at = excluded.reported_at,
+      open_terminals = coalesce(excluded.open_terminals, cloud_computer_activity.open_terminals),
+      resources_json = coalesce(excluded.resources_json, cloud_computer_activity.resources_json)
     where excluded.reported_at >= cloud_computer_activity.reported_at
-  `).bind(instanceId, report.busy ? 1 : 0, report.idleSince, report.sleepsAt, report.runningAgents, report.reportedAt).run();
+  `).bind(instanceId, report.busy ? 1 : 0, report.idleSince, report.sleepsAt, report.runningAgents, report.reportedAt, openTerminals, resourcesJson).run();
   const kept = (saved.meta?.changes ?? 0) > 0;
   if (kept && report.drive && isMacRow(computer)) await recordMacLiveDrive(env, instanceId, report.drive, now);
   forgetStatus(env, instanceId, waitUntil);
@@ -226,7 +287,15 @@ export async function recordActivity(
 /* ---- The status read ---- */
 
 type EventRow = { delivery_id: string; status: string; at: number; restart_count: number | null };
-type ActivityRow = { busy: number; idle_since: number | null; sleeps_at: number | null; running_agents: number; reported_at: number };
+type ActivityRow = {
+  busy: number;
+  idle_since: number | null;
+  sleeps_at: number | null;
+  running_agents: number;
+  reported_at: number;
+  open_terminals: number | null;
+  resources_json: string | null;
+};
 
 const errorMessage = (error: unknown): string => error instanceof Error ? error.message : "unknown";
 
@@ -248,9 +317,48 @@ function forgetStatus(env: Pick<CloudEnv, "CLOUD_ENVIRONMENT">, instanceId: stri
   waitUntil?.(drop);
 }
 
+const clampPercent = (value: number): number => Math.round(Math.max(0, Math.min(100, value)) * 10) / 10;
+
+/**
+ * Server-computed accrued cost for the current awake run so far (milli-credits).
+ * Exact (`estimated: false`) when the stretch has not restarted mid-run; accounts
+ * for free-wake windows and flags `estimated: true` if a mid-run rate change or
+ * daily settle restarted `awake_since` after `awakeSince`.
+ */
+export function computeRunCost(
+  computer: Pick<ComputerRow, "awake_since" | "multiplier_milli" | "provider" | "free_wake_until">,
+  running: boolean,
+  awakeSince: number | null,
+  now: number,
+): CloudComputerRunCost | null {
+  if (!running) return null;
+  if (computer.free_wake_until != null && computer.free_wake_until > now) {
+    return { accruedMilli: 0, rateMilliPerHour: 0, computedAt: now, estimated: false };
+  }
+  if (computer.awake_since == null) return null;
+  const rateMilliPerHour = Math.max(0, computer.multiplier_milli);
+  const openMilli = computer.awake_since <= now ? liveMilli(computer, now) : 0;
+  const priorStart = Math.max(awakeSince ?? computer.awake_since, computer.free_wake_until ?? 0);
+  if (computer.awake_since > priorStart + TICK_LAG_MS) {
+    const priorMilli = hoursMilliFor(computer.awake_since - priorStart, rateMilliPerHour);
+    return {
+      accruedMilli: openMilli + priorMilli,
+      rateMilliPerHour,
+      computedAt: now,
+      estimated: true,
+    };
+  }
+  return {
+    accruedMilli: openMilli,
+    rateMilliPerHour,
+    computedAt: now,
+    estimated: false,
+  };
+}
+
 /**
  * The status as the provider's events, the tick and the brain left it, with
- * the provider's health and disk read now (`readComputerStatus` keeps it).
+ * the provider's health and metrics read now (`readComputerStatus` keeps it).
  * A read of a resting computer asks the provider only for its disk.
  */
 async function buildComputerStatus(env: Pick<CloudEnv, "DB">, provider: Pick<CloudProvider, "instanceHealth" | "instanceMetrics">, computer: ComputerRow, now: number): Promise<CloudComputerStatus> {
@@ -258,7 +366,7 @@ async function buildComputerStatus(env: Pick<CloudEnv, "DB">, provider: Pick<Clo
   const [latest, activity] = await Promise.all([
     env.DB.prepare("select delivery_id, status, at, restart_count from cloud_instance_events where instance_id = ? order by at desc limit 1")
       .bind(id).first<EventRow>(),
-    env.DB.prepare("select busy, idle_since, sleeps_at, running_agents, reported_at from cloud_computer_activity where instance_id = ?")
+    env.DB.prepare("select busy, idle_since, sleeps_at, running_agents, reported_at, open_terminals, resources_json from cloud_computer_activity where instance_id = ?")
       .bind(id).first<ActivityRow>(),
   ]);
   // The webhook's change wins when it is newer than the tick's, and is the
@@ -285,7 +393,53 @@ async function buildComputerStatus(env: Pick<CloudEnv, "DB">, provider: Pick<Clo
   const restarts = base != null && health?.restartCount != null ? Math.max(0, health.restartCount - base) : null;
   // A report from before this stretch awake (the last one before a sleep) says nothing about now.
   const fresh = running && activity != null && awakeSince != null && activity.reported_at >= awakeSince - REPORT_CLOCK_SKEW_MS;
+  const rawResources = fresh ? storedResourcesOf(activity.resources_json) : null;
+  const brainResources = rawResources && awakeSince != null && rawResources.at >= awakeSince - REPORT_CLOCK_SKEW_MS ? rawResources : null;
   const memory: CloudResourcePressure | null = health?.memory ?? null;
+  const verdicts: CloudComputerVerdicts | null = health && (
+    health.cpu != null || health.memory != null || health.disk != null || health.overall != null
+  )
+    ? {
+        cpu: health.cpu ?? null,
+        memory: health.memory ?? null,
+        disk: health.disk ?? null,
+        overall: health.overall ?? null,
+      }
+    : null;
+  const cores = metrics?.limits.cpuCores ?? (computer.cpu > 0 ? computer.cpu : null);
+  const cpu: CloudComputerCpuStatus | null = !running
+    ? null
+    : metrics?.cpuPercent
+      ? {
+          percent: clampPercent(metrics.cpuPercent.value),
+          cores,
+          at: metrics.cpuPercent.at,
+          ...(metrics.cpuHistory && metrics.cpuHistory.length > 0
+            ? { history: metrics.cpuHistory.map((p) => ({ at: p.at, value: clampPercent(p.value) })) }
+            : {}),
+        }
+      : brainResources
+        ? { percent: brainResources.cpuPercent, cores, at: brainResources.at }
+        : null;
+  const fallbackMemLimit = computer.memory_gb > 0 ? Math.round(computer.memory_gb * 1024 ** 3) : null;
+  const memoryUsage: CloudComputerMemoryStatus | null = !running
+    ? null
+    : metrics?.memoryBytes
+      ? {
+          usedBytes: Math.max(0, Math.round(metrics.memoryBytes.value)),
+          limitBytes: metrics.limits.memoryBytes ?? fallbackMemLimit,
+          at: metrics.memoryBytes.at,
+          ...(metrics.memoryHistory && metrics.memoryHistory.length > 0
+            ? { history: metrics.memoryHistory.map((p) => ({ at: p.at, value: Math.max(0, Math.round(p.value)) })) }
+            : {}),
+        }
+      : brainResources
+        ? {
+            usedBytes: brainResources.memoryUsedBytes,
+            limitBytes: brainResources.memoryTotalBytes,
+            at: brainResources.at,
+          }
+        : null;
   return {
     instanceId: id,
     status,
@@ -297,6 +451,7 @@ async function buildComputerStatus(env: Pick<CloudEnv, "DB">, provider: Pick<Clo
           sleepsAt: activity.sleeps_at,
           runningAgents: activity.running_agents,
           reportedAt: activity.reported_at,
+          ...(activity.open_terminals != null ? { openTerminals: activity.open_terminals } : {}),
         }
       : null,
     restarts,
@@ -304,6 +459,10 @@ async function buildComputerStatus(env: Pick<CloudEnv, "DB">, provider: Pick<Clo
     outOfMemory: health?.oomSuspected === true,
     disk: isMacRow(computer) ? macDiskOf(computer)
       : metrics?.diskBytes ? { usedBytes: metrics.diskBytes.value, limitBytes: metrics.limits.diskBytes, at: metrics.diskBytes.at } : null,
+    verdicts,
+    cpu,
+    memoryUsage,
+    runCost: computeRunCost(computer, running, awakeSince, now),
     readAt: now,
   };
 }

@@ -9604,6 +9604,112 @@ describe("ADE Cloud computer status (the provider's webhook and the brain's acti
     harness.exec("update cloud_computer_activity set reported_at = ? where instance_id = ?", NOW - 20 * MIN, INSTANCE);
     expect((await status()).activity).toBeNull();
   });
+
+  it("forwards live CPU/RAM metrics, downsampled 1h history, verdicts, and accurate runCost", async () => {
+    const startSec = Math.floor((NOW - 60 * MIN) / 1000);
+    // 60 minute points should be evenly downsampled to 24 points keeping first and last.
+    const cpuSeries = Array.from({ length: 60 }, (_, i) => [startSec + i * 60, 10 + i]);
+    const memSeries = Array.from({ length: 60 }, (_, i) => [startSec + i * 60, (2 + i * 0.05) * 1024 ** 3]);
+    harness.net.once.push(
+      { match: new RegExp(`GET ${SANDBOX}/instances/${INSTANCE}/logs`), reply: health(1, "pressure") },
+      {
+        match: new RegExp(`GET .*/instances/${INSTANCE}/metrics`),
+        reply: harness.net.reply({
+          series: {
+            cpu_percent: cpuSeries,
+            memory_bytes: memSeries,
+            disk_bytes: [[startSec + 59 * 60, 12 * 1024 ** 3]],
+          },
+          limits: {
+            cpu_cores: 4,
+            memory_bytes: 16 * 1024 ** 3,
+            disk_bytes: 20 * 1024 ** 3,
+          },
+        }),
+      },
+    );
+    harness.exec(
+      "update cloud_computers set cpu = 4, memory_gb = 16, multiplier_milli = 32000, status_changed_at = ?, awake_since = ? where instance_id = ?",
+      NOW - 30 * MIN,
+      NOW - 30 * MIN,
+      INSTANCE,
+    );
+    const body = await status();
+    expect(body.verdicts).toEqual({ cpu: "healthy", memory: "pressure", disk: "healthy", overall: "pressure" });
+    expect(body.cpu).toMatchObject({ percent: 69, cores: 4 });
+    expect((body.cpu as { history: unknown[] }).history).toHaveLength(24);
+    expect((body.cpu as { history: Array<{ value: number }> }).history[0]!.value).toBe(10);
+    expect((body.cpu as { history: Array<{ value: number }> }).history[23]!.value).toBe(69);
+    expect(body.memoryUsage).toMatchObject({
+      usedBytes: Math.round((2 + 59 * 0.05) * 1024 ** 3),
+      limitBytes: 16 * 1024 ** 3,
+    });
+    expect((body.memoryUsage as { history: unknown[] }).history).toHaveLength(24);
+    // 30 min at 32,000 milli/hr = 16,000 milli exact.
+    expect(body.runCost).toEqual({
+      accruedMilli: 16_000,
+      rateMilliPerHour: 32_000,
+      computedAt: NOW,
+      estimated: false,
+    });
+
+    // Mid-run rate flip restarted `awake_since` 10 min ago while status_changed_at was 30 min ago -> estimated: true.
+    harness.exec("update cloud_computers set awake_since = ? where instance_id = ?", NOW - 10 * MIN, INSTANCE);
+    expect((await status()).runCost).toEqual({
+      accruedMilli: 16_000,
+      rateMilliPerHour: 32_000,
+      computedAt: NOW,
+      estimated: true,
+    });
+
+    // Active free-wake window bills 0.
+    harness.exec("update cloud_computers set free_wake_until = ? where instance_id = ?", NOW + 5 * MIN, INSTANCE);
+    expect((await status()).runCost).toEqual({
+      accruedMilli: 0,
+      rateMilliPerHour: 0,
+      computedAt: NOW,
+      estimated: false,
+    });
+
+    // Asleep computer omits live cpu, memoryUsage, and runCost.
+    harness.exec("update cloud_computers set status = 'sleeping', awake_since = null, free_wake_until = null where instance_id = ?", INSTANCE);
+    const resting = await status();
+    expect(resting.cpu).toBeNull();
+    expect(resting.memoryUsage).toBeNull();
+    expect(resting.runCost).toBeNull();
+  });
+
+  it("persists brain resources and openTerminals for Mac/fallback status without failing on malformed resources", async () => {
+    const report = (body: Row) => harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/activity`, body);
+    // Malformed resources should be ignored while still keeping the valid activity report.
+    expect((await report({
+      busy: true,
+      idleSince: null,
+      sleepsAt: null,
+      runningAgents: 1,
+      openTerminals: 2,
+      reportedAt: NOW - MIN,
+      resources: { cpuPercent: 999, memoryUsedBytes: -1, memoryTotalBytes: 0, at: NOW },
+    })).status).toBe(200);
+    let body = await status();
+    expect(body.activity).toMatchObject({ busy: true, runningAgents: 1, openTerminals: 2 });
+    expect(body.cpu).toBeNull();
+
+    // Valid brain resources populate cpu & memoryUsage when provider metrics has none (e.g. Mac or empty Linux metrics).
+    expect((await report({
+      busy: true,
+      idleSince: null,
+      sleepsAt: null,
+      runningAgents: 1,
+      openTerminals: 3,
+      reportedAt: NOW,
+      resources: { cpuPercent: 42.34, memoryUsedBytes: 4 * 1024 ** 3, memoryTotalBytes: 8 * 1024 ** 3, at: NOW },
+    })).status).toBe(200);
+    body = await status();
+    expect(body.activity).toMatchObject({ openTerminals: 3 });
+    expect(body.cpu).toEqual({ percent: 42.3, cores: 2, at: NOW });
+    expect(body.memoryUsage).toEqual({ usedBytes: 4 * 1024 ** 3, limitBytes: 8 * 1024 ** 3, at: NOW });
+  });
 });
 
 /**
