@@ -45,6 +45,7 @@ import {
   normalizeRingName,
   normalizeTrack,
   normalizeVersion,
+  type UpdatesTelemetryHooks,
 } from "./types";
 
 export type UpdatesAdminEnv = {
@@ -52,7 +53,7 @@ export type UpdatesAdminEnv = {
   CLOUD_OWNER_TOKEN?: string;
 };
 
-export type UpdatesAdminOptions = {
+export type UpdatesAdminOptions = UpdatesTelemetryHooks & {
   now?: number;
   /** Optional host callback to resolve a verified email address to account user IDs. */
   resolveEmailUserIds?: (email: string) => Promise<string[] | null>;
@@ -69,7 +70,7 @@ async function ownerTokenMatches(env: Pick<UpdatesAdminEnv, "CLOUD_OWNER_TOKEN">
 
 async function resolveAdminUserIds(
   body: Record<string, unknown>,
-  resolveEmailUserIds?: (email: string) => Promise<string[] | null>,
+  options: UpdatesAdminOptions,
 ): Promise<{ ok: true; userIds: string[] } | { ok: false; response: Response }> {
   const typedUserId = typeof body.userId === "string" ? body.userId.trim() : "";
   const typedEmail = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
@@ -85,14 +86,16 @@ async function resolveAdminUserIds(
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(typedEmail)) {
     return { ok: false, response: fail("bad_request", "That email isn't valid.", 400) };
   }
-  if (!resolveEmailUserIds) {
+  if (!options.resolveEmailUserIds) {
     return { ok: false, response: fail("unavailable", "Email lookup isn't configured on this server. Pass userId instead.", 503) };
   }
   let found: string[] | null = null;
   try {
-    found = await resolveEmailUserIds(typedEmail);
+    found = await options.resolveEmailUserIds(typedEmail);
   } catch (error) {
-    console.warn("updates.email_lookup_failed", error instanceof Error ? error.message : String(error));
+    options.onFailure?.("updates.email_lookup_failed", {
+      code: error instanceof Error ? error.name : "lookup_error",
+    });
     found = null;
   }
   if (found == null) {
@@ -140,27 +143,30 @@ const POST_ADMIN_HANDLERS: Readonly<Record<string, (ctx: PostAdminContext) => Pr
   "assign-account": async ({ env, appId, body, now, options }) => {
     const ringName = normalizeRingName(body.ringName);
     if (!ringName) return fail("bad_request", "Invalid ringName.", 400);
-    const resolved = await resolveAdminUserIds(body, options.resolveEmailUserIds);
+    const resolved = await resolveAdminUserIds(body, options);
     if (!resolved.ok) return resolved.response;
     const note = boundedText(body.note, MAX_NOTE_CHARS);
     const assigned = [];
     for (const userId of resolved.userIds) {
       assigned.push(await assignAccountToRing(env.DB, { appId, userId, ringName, note, now }));
+      options.onControlEvent?.(userId, { action: "ring_assigned", ring: ringName }, `${appId}:${ringName}`, now);
     }
     return json({ ok: true, assigned });
   },
 
-  "remove-account": async ({ env, appId, body, options }) => {
-    const resolved = await resolveAdminUserIds(body, options.resolveEmailUserIds);
+  "remove-account": async ({ env, appId, body, now, options }) => {
+    const resolved = await resolveAdminUserIds(body, options);
     if (!resolved.ok) return resolved.response;
     let removed = 0;
     for (const userId of resolved.userIds) {
-      removed += (await removeAccountFromRing(env.DB, { appId, userId })).removed;
+      const count = (await removeAccountFromRing(env.DB, { appId, userId })).removed;
+      removed += count;
+      if (count > 0) options.onControlEvent?.(userId, { action: "ring_removed" }, appId, now);
     }
     return json({ ok: true, userIds: resolved.userIds, removed });
   },
 
-  "pin-release": async ({ env, appId, body, now }) => {
+  "pin-release": async ({ env, appId, body, now, options }) => {
     const track = normalizeTrack(body.track);
     if (!track) return fail("bad_request", "track must be 'stable' or 'beta'.", 400);
     const ringName = normalizeRingName(body.ringName);
@@ -187,10 +193,11 @@ const POST_ADMIN_HANDLERS: Readonly<Record<string, (ctx: PostAdminContext) => Pr
       platforms,
       now,
     });
+    options.onControlEvent?.(null, { action: "release_pinned", track, ring: ringName }, `${appId}:${track}:${ringName}:${targetVersion}`, now);
     return json({ ok: true, pinned });
   },
 
-  "unpin-release": async ({ env, appId, body }) => {
+  "unpin-release": async ({ env, appId, body, now, options }) => {
     const track = normalizeTrack(body.track);
     if (!track) return fail("bad_request", "track must be 'stable' or 'beta'.", 400);
     const ringName = normalizeRingName(body.ringName);
@@ -199,10 +206,13 @@ const POST_ADMIN_HANDLERS: Readonly<Record<string, (ctx: PostAdminContext) => Pr
     const platform = hasPlatform ? normalizePlatform(body.platform) : null;
     if (hasPlatform && !platform) return fail("bad_request", "Invalid platform.", 400);
     const { removed } = await unpinRingRelease(env.DB, { appId, track, ringName, platform });
+    if (removed > 0) {
+      options.onControlEvent?.(null, { action: "release_unpinned", track, ring: ringName, platform: platform ?? ALL_PLATFORMS }, `${appId}:${track}:${ringName}:${platform ?? ALL_PLATFORMS}`, now);
+    }
     return json({ ok: true, removed });
   },
 
-  "promote-ring": async ({ env, appId, body, now }) => {
+  "promote-ring": async ({ env, appId, body, now, options }) => {
     const track = normalizeTrack(body.track);
     if (!track) return fail("bad_request", "track must be 'stable' or 'beta'.", 400);
     const fromRing = normalizeRingName(body.fromRing);
@@ -221,44 +231,51 @@ const POST_ADMIN_HANDLERS: Readonly<Record<string, (ctx: PostAdminContext) => Pr
     if (!result.ok) {
       return fail(result.code, result.message, result.code === "source_ring_empty" ? 404 : 409);
     }
+    options.onControlEvent?.(null, { action: "ring_promoted", track, ring: toRing }, `${appId}:${track}:${fromRing}->${toRing}:${result.targetVersion}`, now);
     return json({ ok: true, targetVersion: result.targetVersion, promoted: result.promoted });
   },
 
-  revoke: async ({ env, appId, body, now }) => {
+  revoke: async ({ env, appId, body, now, options }) => {
     const version = normalizeVersion(body.version);
     if (!version) return fail("bad_request", "Invalid version.", 400);
     const platform = normalizePlatform(body.platform, ALL_PLATFORMS);
     if (!platform) return fail("bad_request", "Invalid platform.", 400);
     const reason = boundedText(body.reason, MAX_REASON_CHARS);
     const revoked = await revokeRelease(env.DB, { appId, version, platform, reason, now });
+    options.onControlEvent?.(null, { action: "release_revoked", platform }, `${appId}:${version}:${platform}`, now);
     return json({ ok: true, revoked });
   },
 
-  unrevoke: async ({ env, appId, body }) => {
+  unrevoke: async ({ env, appId, body, now, options }) => {
     const version = normalizeVersion(body.version);
     if (!version) return fail("bad_request", "Invalid version.", 400);
     const platform = normalizePlatform(body.platform, ALL_PLATFORMS);
     if (!platform) return fail("bad_request", "Invalid platform.", 400);
     const { removed } = await unrevokeRelease(env.DB, { appId, version, platform });
+    if (removed > 0) {
+      options.onControlEvent?.(null, { action: "release_unrevoked", platform }, `${appId}:${version}:${platform}`, now);
+    }
     return json({ ok: true, removed });
   },
 
-  halt: async ({ env, appId, body, now }) => {
+  halt: async ({ env, appId, body, now, options }) => {
     const track = normalizeHaltTrackScope(body.track, ALL_TRACKS);
     if (!track) return fail("bad_request", "track must be 'stable', 'beta', or '*'.", 400);
     const ringName = normalizeHaltRingScope(body.ringName, ALL_RINGS);
     if (!ringName) return fail("bad_request", "Invalid ringName.", 400);
     const reason = boundedText(body.reason, MAX_REASON_CHARS);
     const halt = await setRolloutHalt(env.DB, { appId, track, ringName, halted: true, reason, now });
+    options.onControlEvent?.(null, { action: "rollout_halted", track, ring: ringName }, `${appId}:${track}:${ringName}`, now);
     return json({ ok: true, halt });
   },
 
-  resume: async ({ env, appId, body, now }) => {
+  resume: async ({ env, appId, body, now, options }) => {
     const track = normalizeHaltTrackScope(body.track, ALL_TRACKS);
     if (!track) return fail("bad_request", "track must be 'stable', 'beta', or '*'.", 400);
     const ringName = normalizeHaltRingScope(body.ringName, ALL_RINGS);
     if (!ringName) return fail("bad_request", "Invalid ringName.", 400);
     const halt = await setRolloutHalt(env.DB, { appId, track, ringName, halted: false, reason: null, now });
+    options.onControlEvent?.(null, { action: "rollout_resumed", track, ring: ringName }, `${appId}:${track}:${ringName}`, now);
     return json({ ok: true, halt });
   },
 };

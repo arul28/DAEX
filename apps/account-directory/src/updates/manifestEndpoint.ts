@@ -72,7 +72,10 @@ export type UpdatesRequestOptions = UpdatesAdminOptions & {
 
 const UPSTREAM_TIMEOUT_MS = 8_000;
 
-async function defaultFetchUpstream(url: string): Promise<UpstreamFetchResult | null> {
+async function defaultFetchUpstream(
+  url: string,
+  onFailure?: UpdatesRequestOptions["onFailure"],
+): Promise<UpstreamFetchResult | null> {
   try {
     const response = await fetch(url, {
       redirect: "follow",
@@ -85,10 +88,12 @@ async function defaultFetchUpstream(url: string): Promise<UpstreamFetchResult | 
       contentType: response.headers.get("content-type") ?? undefined,
     };
   } catch (error) {
-    console.warn("updates.upstream_fetch_failed", JSON.stringify({
-      url,
-      error: error instanceof Error ? error.message : String(error),
-    }));
+    const payload = {
+      code: error instanceof Error ? error.name : "fetch_failed",
+      message: error instanceof Error ? error.message : String(error),
+    };
+    if (onFailure) onFailure("updates.upstream_fetch_failed", payload);
+    else console.warn("updates.upstream_fetch_failed", JSON.stringify(payload));
     return null;
   }
 }
@@ -207,11 +212,13 @@ async function handleFeedRequest(
     ? await getAccountRing(env.DB, auth.userId, appId)
     : DEFAULT_RING_NAME;
 
+  const matchAnyPlatformRevocation = spec.platform === ALL_PLATFORMS;
   const resolution = await resolveRingEntry(env.DB, {
     appId,
     track,
     ringName,
     platform: spec.platform,
+    matchAnyPlatformRevocation,
   });
 
   if (resolution.kind === "halted") {
@@ -285,7 +292,7 @@ async function handleFeedRequest(
   if (!upstreamUrl) {
     return withNoStoreCorsHeaders(fail("not_found", "No release pinned for this app.", 404), auth.authenticated, corsOrigin);
   }
-  const fetchUpstream = options.fetchUpstream ?? defaultFetchUpstream;
+  const fetchUpstream = options.fetchUpstream ?? ((u) => defaultFetchUpstream(u, options.onFailure));
   const upstream = await fetchUpstream(upstreamUrl);
   if (!upstream) {
     return withNoStoreCorsHeaders(fail("upstream_unavailable", "Release feed is temporarily unavailable.", 502), auth.authenticated, corsOrigin);
@@ -294,14 +301,18 @@ async function handleFeedRequest(
     return withNoStoreCorsHeaders(fail("not_found", "Release manifest not found.", 404), auth.authenticated, corsOrigin);
   }
   if (upstream.status < 200 || upstream.status >= 300) {
-    console.warn("updates.upstream_feed_status", JSON.stringify({ appId, track, filename, status: upstream.status }));
+    const payload = { appId, track, filename, code: `http_${upstream.status}` };
+    if (options.onFailure) options.onFailure("updates.upstream_feed_status", payload);
+    else console.warn("updates.upstream_feed_status", JSON.stringify(payload));
     return withNoStoreCorsHeaders(fail("upstream_unavailable", `Release feed answered HTTP ${upstream.status}.`, 502), auth.authenticated, corsOrigin);
   }
 
   const upstreamVersion = spec.format === "yml"
     ? extractVersionFromYml(upstream.body)
     : extractVersionFromJson(upstream.body);
-  const upstreamRevocation = findRevocation(resolution.revokedList, upstreamVersion, spec.platform);
+  const upstreamRevocation = findRevocation(resolution.revokedList, upstreamVersion, spec.platform, {
+    matchAnyPlatform: matchAnyPlatformRevocation,
+  });
   if (upstreamRevocation) {
     return withNoStoreCorsHeaders(feedRevokedResponse({
       appId,
@@ -321,7 +332,9 @@ async function handleFeedRequest(
       : null;
     const rewritten = absolutizeElectronBuilderYml(upstream.body, releaseBaseUrl);
     if (!rewritten.ok) {
-      console.warn("updates.upstream_yml_absolutize_failed", JSON.stringify({ appId, track, filename, reason: rewritten.reason }));
+      const payload = { appId, track, filename, reason: rewritten.reason };
+      if (options.onFailure) options.onFailure("updates.upstream_yml_absolutize_failed", payload);
+      else console.warn("updates.upstream_yml_absolutize_failed", JSON.stringify(payload));
       return withNoStoreCorsHeaders(fail("upstream_unavailable", "Upstream update manifest could not be rewritten safely.", 502), auth.authenticated, corsOrigin);
     }
     responseBody = rewritten.yml;
@@ -377,11 +390,13 @@ async function handleManifestRequest(
     ? await getAccountRing(env.DB, auth.userId, appId)
     : DEFAULT_RING_NAME;
 
+  const matchAnyPlatformRevocation = platform === ALL_PLATFORMS;
   const resolution = await resolveRingEntry(env.DB, {
     appId,
     track,
     ringName,
     platform,
+    matchAnyPlatformRevocation,
   });
 
   const buildManifest = (overrides: Partial<UpdateManifestResponse>): Response =>
@@ -438,11 +453,13 @@ async function handleManifestRequest(
 
   const spec = defaultFeedFileSpecFor(track, platform);
   const upstreamUrl = options.resolveUpstreamUrl?.(appId, track, spec.filename) ?? null;
-  const fetchUpstream = options.fetchUpstream ?? defaultFetchUpstream;
+  const fetchUpstream = options.fetchUpstream ?? ((u) => defaultFetchUpstream(u, options.onFailure));
   const upstream = upstreamUrl ? await fetchUpstream(upstreamUrl) : null;
   if (!upstream || upstream.status < 200 || upstream.status >= 300) {
     if (upstream && upstream.status !== 404) {
-      console.warn("updates.upstream_manifest_status", JSON.stringify({ appId, track, filename: spec.filename, status: upstream.status }));
+      const payload = { appId, track, filename: spec.filename, code: `http_${upstream.status}` };
+      if (options.onFailure) options.onFailure("updates.upstream_manifest_status", payload);
+      else console.warn("updates.upstream_manifest_status", JSON.stringify(payload));
     }
     return buildManifest({});
   }
@@ -450,7 +467,9 @@ async function handleManifestRequest(
   const isYml = spec.format === "yml";
   const parsedJson = isYml ? null : safeParseJson(upstream.body);
   const upstreamVersion = isYml ? extractVersionFromYml(upstream.body) : extractVersionFromJson(parsedJson);
-  const upstreamRevocation = findRevocation(resolution.revokedList, upstreamVersion, platform);
+  const upstreamRevocation = findRevocation(resolution.revokedList, upstreamVersion, platform, {
+    matchAnyPlatform: matchAnyPlatformRevocation,
+  });
   if (upstreamRevocation) {
     return buildManifest({
       source: "github",
@@ -466,7 +485,9 @@ async function handleManifestRequest(
       : null;
     const rewritten = absolutizeElectronBuilderYml(upstream.body, releaseBaseUrl);
     if (!rewritten.ok) {
-      console.warn("updates.upstream_yml_absolutize_failed", JSON.stringify({ appId, track, filename: spec.filename, reason: rewritten.reason }));
+      const payload = { appId, track, filename: spec.filename, reason: rewritten.reason };
+      if (options.onFailure) options.onFailure("updates.upstream_yml_absolutize_failed", payload);
+      else console.warn("updates.upstream_yml_absolutize_failed", JSON.stringify(payload));
       return buildManifest({});
     }
     manifestYml = rewritten.yml;
@@ -553,6 +574,7 @@ async function handlePolicyRequest(
       appId,
       ringName,
       platform,
+      matchAnyPlatformRevocation: platform === ALL_PLATFORMS,
     });
 
     const stableTarget = summarizeTrackTarget(stableResolution);
@@ -598,6 +620,7 @@ async function handleSetTrackRequest(
     if (!track) return fail("bad_request", "track must be 'stable' or 'beta'.", 400);
     const now = options.now ?? Date.now();
     const saved = await setAccountUpdateTrack(env.DB, auth.userId, track, now);
+    options.onControlEvent?.(auth.userId, { action: "track_changed", track: saved.track }, saved.track, now);
     return json({ ok: true, track: saved.track, updatedAt: saved.updatedAt });
   };
   return withNoStoreCorsHeaders(await inner(), true, corsOrigin);

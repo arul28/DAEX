@@ -10,6 +10,7 @@
  * host via `fallbackTrack`).
  */
 
+import { compareUpdateVersions } from "../../../desktop/src/shared/updateVersions";
 import { findRevocation, getActiveHalt, listRevokedReleases } from "./killSwitch";
 import {
   ALL_PLATFORMS,
@@ -18,7 +19,10 @@ import {
   MAX_MANIFEST_BYTES,
   MAX_NOTE_CHARS,
   RingValidationError,
+  absolutizeElectronBuilderYml,
   boundedText,
+  extractVersionFromJson,
+  extractVersionFromYml,
   normalizeAppId,
   normalizePlatform,
   normalizeRingName,
@@ -299,6 +303,31 @@ export async function pinRingReleaseBatch(
     if (!platform) throw new RingValidationError(`Invalid platform: ${entry.platform}`);
     const manifestYml = validateManifestYml(entry.manifestYml);
     const manifestJson = serializeManifestJson(entry.manifestJson);
+    if (manifestYml === null && manifestJson === null) {
+      throw new RingValidationError(`Platform '${platform}' must include manifestYml or manifestJson.`);
+    }
+    if (manifestYml !== null) {
+      const ymlVersion = extractVersionFromYml(manifestYml);
+      if (ymlVersion && ymlVersion !== targetVersion) {
+        throw new RingValidationError(
+          `manifestYml version (${ymlVersion}) does not match targetVersion (${targetVersion}) for platform '${platform}'.`,
+        );
+      }
+      const urlCheck = absolutizeElectronBuilderYml(manifestYml, null);
+      if (!urlCheck.ok) {
+        throw new RingValidationError(
+          `manifestYml for platform '${platform}' must use absolute installer URLs: ${urlCheck.reason}`,
+        );
+      }
+    }
+    if (manifestJson !== null) {
+      const jsonVersion = extractVersionFromJson(manifestJson);
+      if (jsonVersion && jsonVersion !== targetVersion) {
+        throw new RingValidationError(
+          `manifestJson version (${jsonVersion}) does not match targetVersion (${targetVersion}) for platform '${platform}'.`,
+        );
+      }
+    }
     const built = upsertRingStatement(db, {
       appId,
       track,
@@ -400,7 +429,9 @@ export async function promoteRing(
 
   const revokedList = await listRevokedReleases(db, appId);
   for (const row of selected) {
-    const rev = findRevocation(revokedList, row.target_version, row.platform);
+    const rev = findRevocation(revokedList, row.target_version, row.platform, {
+      matchAnyPlatform: row.platform === ALL_PLATFORMS,
+    });
     if (rev) {
       return {
         ok: false,
@@ -526,12 +557,15 @@ export async function listPinnedTags(
   return { appId: normalizedApp, versions, tags, pins };
 }
 
+export type NeutralPlatformStrategy = "wildcard_only" | "lowest_version";
+
 async function readRingRow(
   db: D1Database,
   appId: string,
   track: UpdateTrack,
   ringName: string,
   platform: string,
+  neutralStrategy: NeutralPlatformStrategy = "wildcard_only",
 ): Promise<UpdateRingRow | null> {
   if (platform !== ALL_PLATFORMS) {
     // Prefer an exact platform pin, then fall back to a wildcard `*` pin inside
@@ -545,29 +579,115 @@ async function readRingRow(
     `).bind(appId, track, ringName, platform, platform).all<UpdateRingRow>()).results ?? [];
     return rows[0] ?? null;
   }
-  // Platform-neutral lookup (`*` / `release-manifest.json` / `beta.json` / `/releases/latest`):
-  // prefer the canonical `*` row, else fall back to any platform row in this ring (preferring one with manifest_json).
+  if (neutralStrategy === "lowest_version") {
+    // For platform-neutral minimum clamping (`/client/minimum` without `?platform=`),
+    // pick the lowest pinned version in this ring so a higher Mac pin never forces
+    // a Windows client past its own pinned version.
+    const rows = (await db.prepare(`
+      select app_id, track, ring_name, platform, target_version, manifest_yml, manifest_json, updated_at
+        from update_rings
+       where app_id = ? and track = ? and ring_name = ?
+    `).bind(appId, track, ringName).all<UpdateRingRow>()).results ?? [];
+    if (rows.length === 0) return null;
+    let lowest = rows[0]!;
+    for (let i = 1; i < rows.length; i += 1) {
+      const candidate = rows[i]!;
+      if (compareUpdateVersions(candidate.target_version, lowest.target_version) < 0) {
+        lowest = candidate;
+      }
+    }
+    return lowest;
+  }
+  // Default platform-neutral lookup (`*` / `release-manifest.json` / `beta.json` / `/releases/latest`):
+  // match ONLY an explicit wildcard `*` row so a single-platform pin (e.g. win32-only)
+  // is never advertised as a cross-platform target to other OSes.
   const rows = (await db.prepare(`
     select app_id, track, ring_name, platform, target_version, manifest_yml, manifest_json, updated_at
       from update_rings
-     where app_id = ? and track = ? and ring_name = ?
-     order by
-       case when platform = '*' then 0 else 1 end asc,
-       case when manifest_json is not null then 0 else 1 end asc,
-       updated_at desc
+     where app_id = ? and track = ? and ring_name = ? and platform = '*'
      limit 1
   `).bind(appId, track, ringName).all<UpdateRingRow>()).results ?? [];
   return rows[0] ?? null;
+}
+
+type RingLookupState =
+  | { kind: "halted"; requestedRing: string; resolvedRing: string; halt: RolloutHalt }
+  | { kind: "row"; requestedRing: string; resolvedRing: string; row: UpdateRingRow }
+  | { kind: "fallback_upstream"; requestedRing: string; resolvedRing: string };
+
+async function lookupRingState(
+  db: D1Database,
+  args: {
+    appId: string;
+    track: UpdateTrack;
+    requestedRing: string;
+    platform: string;
+    neutralStrategy: NeutralPlatformStrategy;
+  },
+): Promise<RingLookupState> {
+  const { appId, track, requestedRing, platform, neutralStrategy } = args;
+  const directHalt = await getActiveHalt(db, { appId, track, ringName: requestedRing });
+  if (directHalt) {
+    return { kind: "halted", requestedRing, resolvedRing: requestedRing, halt: directHalt };
+  }
+
+  let resolvedRing = requestedRing;
+  let row = await readRingRow(db, appId, track, requestedRing, platform, neutralStrategy);
+  if (!row && requestedRing !== DEFAULT_RING_NAME) {
+    resolvedRing = DEFAULT_RING_NAME;
+    const defaultHalt = await getActiveHalt(db, { appId, track, ringName: DEFAULT_RING_NAME });
+    if (defaultHalt) {
+      return { kind: "halted", requestedRing, resolvedRing: DEFAULT_RING_NAME, halt: defaultHalt };
+    }
+    row = await readRingRow(db, appId, track, DEFAULT_RING_NAME, platform, neutralStrategy);
+  }
+
+  if (!row) {
+    return { kind: "fallback_upstream", requestedRing, resolvedRing: DEFAULT_RING_NAME };
+  }
+  return { kind: "row", requestedRing, resolvedRing, row };
+}
+
+function finalizeRingLookup(
+  lookup: RingLookupState,
+  revokedList: RevokedRelease[],
+  platform: string,
+  matchAnyPlatformRevocation?: boolean,
+): RingResolution {
+  if (lookup.kind === "halted") {
+    return { ...lookup, revokedList };
+  }
+  if (lookup.kind === "fallback_upstream") {
+    return { ...lookup, revokedList };
+  }
+  const revocation = findRevocation(revokedList, lookup.row.target_version, platform, {
+    matchAnyPlatform: matchAnyPlatformRevocation,
+  });
+  if (revocation) {
+    return {
+      kind: "revoked",
+      requestedRing: lookup.requestedRing,
+      resolvedRing: lookup.resolvedRing,
+      row: lookup.row,
+      revocation,
+      revokedList,
+    };
+  }
+  return {
+    kind: "ring",
+    requestedRing: lookup.requestedRing,
+    resolvedRing: lookup.resolvedRing,
+    row: lookup.row,
+    revokedList,
+  };
 }
 
 /**
  * Resolves the effective release row, halt state, and revocation state for
  * `(appId, track, ringName, platform)`.
  *
- * - Halts on `ringName` (or `*`) block immediately before any fallback.
- * - Within `ringName`, prefers an exact `platform` row, then a `platform = '*'`
- *   row, before falling back to `'default'` (and checking `'default'`'s halt).
- * - Revoked versions are never returned as servable; they return `kind: 'revoked'`.
+ * Reads the ring pin BEFORE reading `revoked_releases` so a revocation written
+ * mid-request is never missed by an earlier revocation snapshot.
  */
 export async function resolveRingEntry(
   db: D1Database,
@@ -577,53 +697,39 @@ export async function resolveRingEntry(
     ringName: string;
     platform?: string;
     matchAnyPlatformRevocation?: boolean;
-    revokedList?: readonly RevokedRelease[];
+    neutralStrategy?: NeutralPlatformStrategy;
   },
 ): Promise<RingResolution> {
   const appId = normalizeAppId(args.appId) ?? DEFAULT_APP_ID;
   const platform = normalizePlatform(args.platform, ALL_PLATFORMS) ?? ALL_PLATFORMS;
   const requestedRing = normalizeRingName(args.ringName) ?? DEFAULT_RING_NAME;
+  const neutralStrategy = args.neutralStrategy ?? "wildcard_only";
 
-  const [directHalt, revokedList] = await Promise.all([
-    getActiveHalt(db, { appId, track: args.track, ringName: requestedRing }),
-    args.revokedList ? Promise.resolve([...args.revokedList]) : listRevokedReleases(db, appId, platform),
-  ]);
-  if (directHalt) {
-    return { kind: "halted", requestedRing, resolvedRing: requestedRing, halt: directHalt, revokedList };
-  }
-
-  let resolvedRing = requestedRing;
-  let row = await readRingRow(db, appId, args.track, requestedRing, platform);
-  if (!row && requestedRing !== DEFAULT_RING_NAME) {
-    resolvedRing = DEFAULT_RING_NAME;
-    const defaultHalt = await getActiveHalt(db, { appId, track: args.track, ringName: DEFAULT_RING_NAME });
-    if (defaultHalt) {
-      return { kind: "halted", requestedRing, resolvedRing: DEFAULT_RING_NAME, halt: defaultHalt, revokedList };
-    }
-    row = await readRingRow(db, appId, args.track, DEFAULT_RING_NAME, platform);
-  }
-
-  if (!row) {
-    return { kind: "fallback_upstream", requestedRing, resolvedRing: DEFAULT_RING_NAME, revokedList };
-  }
-
-  const revocation = findRevocation(revokedList, row.target_version, platform, {
-    matchAnyPlatform: args.matchAnyPlatformRevocation,
+  const lookup = await lookupRingState(db, {
+    appId,
+    track: args.track,
+    requestedRing,
+    platform,
+    neutralStrategy,
   });
-  if (revocation) {
-    return { kind: "revoked", requestedRing, resolvedRing, row, revocation, revokedList };
-  }
-
-  return { kind: "ring", requestedRing, resolvedRing, row, revokedList };
+  const revokedList = await listRevokedReleases(db, appId, platform);
+  return finalizeRingLookup(lookup, revokedList, platform, args.matchAnyPlatformRevocation);
 }
 
 /**
- * Resolves both `stable` and `beta` tracks in parallel while querying
- * `revoked_releases` only once (revocations are track-independent).
+ * Resolves both `stable` and `beta` tracks in parallel, reading ring pins
+ * before a single shared `revoked_releases` query so revocations committed
+ * mid-request are always observed.
  */
 export async function resolveRingTracks(
   db: D1Database,
-  args: { appId?: string; ringName: string; platform?: string; matchAnyPlatformRevocation?: boolean },
+  args: {
+    appId?: string;
+    ringName: string;
+    platform?: string;
+    matchAnyPlatformRevocation?: boolean;
+    neutralStrategy?: NeutralPlatformStrategy;
+  },
 ): Promise<{
   stable: RingResolution;
   beta: RingResolution;
@@ -631,12 +737,19 @@ export async function resolveRingTracks(
 }> {
   const appId = normalizeAppId(args.appId) ?? DEFAULT_APP_ID;
   const platform = normalizePlatform(args.platform, ALL_PLATFORMS) ?? ALL_PLATFORMS;
-  const revokedList = await listRevokedReleases(db, appId, platform);
-  const [stable, beta] = await Promise.all([
-    resolveRingEntry(db, { ...args, appId, platform, track: "stable", revokedList }),
-    resolveRingEntry(db, { ...args, appId, platform, track: "beta", revokedList }),
+  const requestedRing = normalizeRingName(args.ringName) ?? DEFAULT_RING_NAME;
+  const neutralStrategy = args.neutralStrategy ?? "wildcard_only";
+
+  const [stableLookup, betaLookup] = await Promise.all([
+    lookupRingState(db, { appId, track: "stable", requestedRing, platform, neutralStrategy }),
+    lookupRingState(db, { appId, track: "beta", requestedRing, platform, neutralStrategy }),
   ]);
-  return { stable, beta, revokedList };
+  const revokedList = await listRevokedReleases(db, appId, platform);
+  return {
+    stable: finalizeRingLookup(stableLookup, revokedList, platform, args.matchAnyPlatformRevocation),
+    beta: finalizeRingLookup(betaLookup, revokedList, platform, args.matchAnyPlatformRevocation),
+    revokedList,
+  };
 }
 
 /** Purges an erased user's update ring assignment and track row (`accountErasure.ts`). */

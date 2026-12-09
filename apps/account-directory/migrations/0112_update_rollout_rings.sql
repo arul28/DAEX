@@ -63,7 +63,8 @@ create table if not exists cloud_computer_update_meta (
   previous_db_compat_level integer,
   last_boot_db_healthy integer,
   last_boot_health_error text,
-  provider_in_flight integer not null default 0,
+  last_boot_update_started_at integer,
+  in_flight_started_at integer,
   updated_at integer not null
 );
 

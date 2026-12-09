@@ -433,18 +433,20 @@ for both Beta and Stable without waiting on GitHub CDN caching.
 
 | Route | Auth | What it does |
 | --- | --- | --- |
-| `GET/HEAD /updates/feed/:track/:filename` | Optional account bearer | Serves electron-updater YAML (`latest-mac.yml`, `latest.yml`, `latest-linux.yml`, `latest-linux-arm64.yml`) or JSON (`release-manifest.json`, `beta.json`) from D1 for the caller's ring (`default` when signed out), falling back to GitHub with absolutized asset URLs when unpinned. `503 rollout_halted` on halt, `410 release_revoked` on revocation. |
-| `GET /updates/manifest` | Optional account bearer | Structured JSON policy + manifest for `(appId, track, platform)`. |
+| `GET/HEAD /updates/feed/:track/:filename` | Optional account bearer | Serves electron-updater YAML (`latest-mac.yml`, `latest.yml`, `latest-linux.yml`, `latest-linux-arm64.yml`) or JSON (`release-manifest.json`, `beta.json`) from D1 for the caller's ring (`default` when `Authorization` is omitted; invalid/expired tokens answer `401`), falling back to GitHub with absolutized asset URLs when unpinned. `503 rollout_halted` on halt, `410 release_revoked` on revocation. |
+| `GET /updates/manifest` | Optional account bearer | Structured JSON policy + manifest for `(appId, track, platform)` (`default` when `Authorization` is omitted; invalid/expired tokens answer `401`). |
 | `GET /updates/policy` | Required account bearer | Account's canonical `track`, `ring`, `halted`, `revokedVersions`, and `effectiveTargets`. |
 | `PUT /updates/track` | Required account bearer | Sets the account's canonical `account_update_tracks` (`stable` or `beta`). |
 | `GET /updates/admin/{status,pinned-tags}` | `CLOUD_OWNER_TOKEN` | Rollout overview and distinct pinned versions/tags (for CI prune protection). |
 | `POST /updates/admin/{assign-account,remove-account,pin-release,unpin-release,promote-ring,revoke,unrevoke,halt,resume}` | `CLOUD_OWNER_TOKEN` | Manage ring memberships, release pins, ring promotions, revocations, and halts (`scripts/release-tools/rollout-rings.mjs`). |
 
 - **Caching invariant:** Authenticated responses always set
-  `Cache-Control: private, no-store` + `Vary: Authorization` and never touch a
-  module-level isolate cache. Signed-out `/updates/*` and `/client/minimum`
-  responses use `Cache-Control: no-store` + `Vary: Authorization` so instant
-  kill switches apply immediately.
+  `Cache-Control: private, no-store` + `Vary: Authorization`, and ring-resolved
+  data is always read fresh from D1 (shared isolate caches are used only for
+  public unpinned GitHub fallback reads on `/releases/latest` and global
+  unauthenticated `/client/minimum` reads). Signed-out `/updates/*` and
+  `/client/minimum` responses use `Cache-Control: no-store` +
+  `Vary: Authorization` so instant kill switches apply immediately.
 - **Fleet version telemetry:** Machine heartbeats (`POST /account/machines/register`)
   accept optional `runningVersion`, stored on `machines.running_version`.
 - **DAEX Cloud safe return & `/booted` health:** `cloud/updates.ts` reads

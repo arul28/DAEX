@@ -165,10 +165,31 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
         targetVersion: version,
         platforms: [
           { platform: "*", manifestJson: { version, tag: `v${version}`, track, dbCompat: 1 } },
-          { platform: "darwin", manifestYml: `version: ${version}\npath: DAEX-${version}-arm64-mac.zip\n`, manifestJson: { version, tag: `v${version}`, track, dbCompat: 1 } },
-          { platform: "win32", manifestYml: `version: ${version}\npath: DAEX-Setup-${version}.exe\n`, manifestJson: { version, tag: `v${version}`, track, dbCompat: 1 } },
+          {
+            platform: "darwin",
+            manifestYml: `version: ${version}\npath: https://github.com/arul28/DAEX/releases/download/v${version}/DAEX-${version}-arm64-mac.zip\n`,
+            manifestJson: { version, tag: `v${version}`, track, dbCompat: 1 },
+          },
+          {
+            platform: "win32",
+            manifestYml: `version: ${version}\npath: https://github.com/arul28/DAEX/releases/download/v${version}/DAEX-Setup-${version}.exe\n`,
+            manifestJson: { version, tag: `v${version}`, track, dbCompat: 1 },
+          },
         ],
       });
+
+    // Rejects invalid pins: empty manifest body, relative YAML path, or version mismatch.
+    expect((await h.admin("POST", "/updates/admin/pin-release", {
+      track: "beta", ringName: "founder", targetVersion: "1.2.150-beta.1", platform: "*",
+    })).status).toBe(400);
+    expect((await h.admin("POST", "/updates/admin/pin-release", {
+      track: "beta", ringName: "founder", targetVersion: "1.2.150-beta.1", platform: "win32",
+      manifestYml: "version: 1.2.150-beta.1\npath: DAEX-Setup-1.2.150-beta.1.exe\n",
+    })).status).toBe(400);
+    expect((await h.admin("POST", "/updates/admin/pin-release", {
+      track: "beta", ringName: "founder", targetVersion: "1.2.150-beta.1", platform: "darwin",
+      manifestYml: "version: 1.2.149-beta.1\npath: https://github.com/arul28/DAEX/releases/download/v1.2.149-beta.1/DAEX.zip\n",
+    })).status).toBe(400);
 
     expect((await pin("beta", "founder", "1.2.150-beta.1")).status).toBe(200);
     expect((await pin("beta", "friends", "1.2.149-beta.4")).status).toBe(200);
@@ -314,7 +335,7 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
     const h = makeHarness();
     const fetchUpstream = async (url: string): Promise<UpstreamFetchResult | null> => {
       if (url.endsWith("/beta-feed/latest-mac.yml")) {
-        return { status: 200, body: "version: 1.2.142-beta.8\npath: DAEX-1.2.142-beta.8.zip\n" };
+        return { status: 200, body: "version: 1.2.142-beta.8\npath: DAEX-1.2.142-beta.8.zip # installer\n" };
       }
       if (url.endsWith("/beta-feed/beta.json")) {
         return { status: 200, body: JSON.stringify({ version: "1.2.142-beta.8", tag: "v1.2.142-beta.8", track: "beta" }) };
@@ -328,8 +349,8 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
     expect(anonFeed.headers.get("x-daex-update-version")).toBe("1.2.142-beta.8");
     const anonFeedText = await anonFeed.text();
     expect(anonFeedText).toContain("1.2.142-beta.8");
-    // Relative asset paths in upstream YAML are rewritten to absolute GitHub release URLs.
-    expect(anonFeedText).toContain("path: https://github.com/arul28/DAEX/releases/download/v1.2.142-beta.8/DAEX-1.2.142-beta.8.zip");
+    // Relative asset paths in upstream YAML are rewritten to absolute GitHub release URLs, preserving inline comments.
+    expect(anonFeedText).toContain("path: https://github.com/arul28/DAEX/releases/download/v1.2.142-beta.8/DAEX-1.2.142-beta.8.zip # installer");
 
     // Instant kill switch revokes the GitHub-served build with zero CDN wait.
     expect((await h.admin("POST", "/updates/admin/revoke", { version: "1.2.142-beta.8", reason: "crash on startup" })).status).toBe(200);
@@ -356,6 +377,7 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
       ringName: "founder",
       targetVersion: "1.2.151-beta.1",
       platforms: [
+        { platform: "*", manifestJson: { version: "1.2.151-beta.1", track: "beta" } },
         { platform: "darwin", manifestYml: "version: 1.2.151-beta.1\n" },
         { platform: "win32", manifestYml: "version: 1.2.151-beta.1\n" },
       ],
@@ -372,15 +394,15 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
     expect((await h.authed(FOUNDER, "GET", "/updates/feed/beta/latest.yml")).status).toBe(410);
     expect((await h.authed(FOUNDER, "GET", "/updates/feed/beta/latest-mac.yml")).status).toBe(200);
 
-    // /releases/latest without ?platform= conservatively treats platform-specific revocations as blocked,
-    // while ?platform=darwin still offers the unrevoked macOS build.
+    // /releases/latest without ?platform= resolves the '*' pin and conservatively flags it blocked
+    // when win32 is revoked (explicit stop signal), while ?platform=darwin still offers macOS.
     const founderToken = await mintToken({ sub: FOUNDER, audience: OAUTH_CLIENT_ID, azp: OAUTH_CLIENT_ID });
     const latestAny = await handleLatestReleasesRequest(
       new Request("https://account.ade-app.dev/releases/latest", { headers: { authorization: `Bearer ${founderToken}` } }),
       h.env,
       { readGithubFallback: async () => ({ stable: null, beta: null }) },
     );
-    expect(await latestAny.json()).toEqual({ stable: null, beta: null });
+    expect(await latestAny.json()).toEqual({ stable: null, beta: null, blocked: { stable: false, beta: true } });
     const latestMac = await handleLatestReleasesRequest(
       new Request("https://account.ade-app.dev/releases/latest?platform=darwin", { headers: { authorization: `Bearer ${founderToken}` } }),
       h.env,
@@ -525,7 +547,15 @@ describe("Account-wide track switch and DAEX Cloud safe return to Stable", () =>
     await followAccountTrack(cloudEnv, mac, NOW);
     expect(mac.channel).toBe("beta");
 
+    // Linux template_db_compat_stable = 2 must NOT authorize a Cloud Mac whose disk is at dbCompat = 2;
+    // only mac_db_compat_stable = 2 authorizes the Mac return.
+    h.exec("insert into cloud_computer_update_meta (instance_id, db_compat_level, updated_at) values (?, 2, ?)", mac.instance_id, NOW);
+    h.exec("insert into cloud_settings (key, value, updated_at) values ('template_db_compat_stable', '2', ?)", NOW);
     h.exec("update cloud_settings set value = '1.2.144' where key = 'mac_min_version_stable'");
+    await followAccountTrack(cloudEnv, mac, NOW);
+    expect(mac.channel).toBe("beta");
+
+    h.exec("insert into cloud_settings (key, value, updated_at) values ('mac_db_compat_stable', '2', ?)", NOW);
     await followAccountTrack(cloudEnv, mac, NOW);
     expect(mac.channel).toBe("stable");
   });
@@ -588,7 +618,7 @@ describe("Cloud /booted database health check and DB-compat rollback guard", () 
     const h = makeHarness();
     const cloudEnv = { DB: h.DB } as unknown as CloudEnv;
 
-    // 1. Provider refusal restores previous_db_compat_level and clears provider_in_flight.
+    // 1. Provider refusal restores previous_db_compat_level and clears in_flight_started_at.
     const computerRefused = seedCloudComputer(h, {
       instance_id: "inst-refused",
       user_id: FOUNDER,
@@ -598,7 +628,7 @@ describe("Cloud /booted database health check and DB-compat rollback guard", () 
       previous_template: "ade@58",
     });
     h.exec(
-      "insert into cloud_computer_update_meta (instance_id, db_compat_level, previous_db_compat_level, provider_in_flight, updated_at) values (?, 2, 1, 0, ?)",
+      "insert into cloud_computer_update_meta (instance_id, db_compat_level, previous_db_compat_level, in_flight_started_at, updated_at) values (?, 2, 1, null, ?)",
       computerRefused.instance_id,
       NOW - 10_000,
     );
@@ -608,8 +638,8 @@ describe("Cloud /booted database health check and DB-compat rollback guard", () 
       computerRefused,
       { reason: "manual", target: "ade@61", expectsReport: true, now: NOW },
     )).rejects.toThrow("provider refused");
-    expect(h.rows("select previous_db_compat_level, provider_in_flight from cloud_computer_update_meta where instance_id = ?", computerRefused.instance_id))
-      .toEqual([{ previous_db_compat_level: 1, provider_in_flight: 0 }]);
+    expect(h.rows("select previous_db_compat_level, in_flight_started_at from cloud_computer_update_meta where instance_id = ?", computerRefused.instance_id))
+      .toEqual([{ previous_db_compat_level: 1, in_flight_started_at: null }]);
 
     // 2. Unhealthy /booted arriving mid-updateInstance runs rollback sequentially AFTER updateInstance resolves.
     const computerRace = seedCloudComputer(h, {
@@ -649,6 +679,18 @@ describe("Cloud /booted database health check and DB-compat rollback guard", () 
     expect(events).toEqual(["start:ade@61", "end:ade@61", "start:ade@60", "end:ade@60"]);
     expect(computerRace.template_version).toBe("ade@60");
     expect(computerRace.update_reason).toBe("rollback");
+
+    // 3. A subsequent manual repair update clears prior unhealthy boot state and is NOT auto-rejected.
+    const repairCalls: string[] = [];
+    await startCloudUpdate(
+      cloudEnv,
+      { updateInstance: async (_id, target) => { repairCalls.push(target); return "running"; } },
+      computerRace,
+      { reason: "manual", target: "ade@62", expectsReport: true, now: NOW + 300_000 },
+    );
+    expect(repairCalls).toEqual(["ade@62"]);
+    expect(computerRace.template_version).toBe("ade@62");
+    expect(computerRace.update_state).toBe("updating");
   });
 
   it("refuses unsafe rollback when a failed update already raised persistent-disk dbCompatLevel", async () => {
@@ -756,9 +798,11 @@ describe("Machine heartbeat runningVersion and account erasure", () => {
     expect(await third.json()).toMatchObject({ runningVersion: "1.2.143-beta.5" });
 
     // Account erasure clears account_update_rings and account_update_tracks.
-    await h.admin("POST", "/updates/admin/assign-account", { userId: FOUNDER, ringName: "founder" });
+    expect((await h.admin("POST", "/updates/admin/assign-account", { userId: FOUNDER, ringName: "founder" })).status).toBe(200);
     await setAccountUpdateTrack(h.DB, FOUNDER, "beta", NOW);
-    await eraseAccountData(
+    expect(h.rows("select ring_name from account_update_rings where user_id = ?", FOUNDER)).toEqual([{ ring_name: "founder" }]);
+    expect(h.rows("select track from account_update_tracks where user_id = ?", FOUNDER)).toEqual([{ track: "beta" }]);
+    const erased = await eraseAccountData(
       {
         DB: h.DB,
         DIRECTORY_AUTH_SECRET: "dir-secret",
@@ -767,6 +811,7 @@ describe("Machine heartbeat runningVersion and account erasure", () => {
       } as unknown as Parameters<typeof eraseAccountData>[0],
       FOUNDER,
     );
+    expect(erased).toBeNull();
     expect(h.rows("select * from account_update_rings where user_id = ?", FOUNDER)).toEqual([]);
     expect(h.rows("select * from account_update_tracks where user_id = ?", FOUNDER)).toEqual([]);
 

@@ -435,3 +435,68 @@ export function captureCloudPhone(env: CloudEnv, waitUntil: CloudWaitUntil, user
     });
   })());
 }
+
+/* ---- Update rollout rings, kill switch, and Cloud update/rollback lifecycle ---- */
+
+export type UpdateControlAction =
+  | "track_changed"
+  | "ring_assigned"
+  | "ring_removed"
+  | "release_pinned"
+  | "release_unpinned"
+  | "ring_promoted"
+  | "release_revoked"
+  | "release_unrevoked"
+  | "rollout_halted"
+  | "rollout_resumed"
+  | "cloud_returned_to_stable"
+  | "cloud_return_held"
+  | "cloud_boot_unhealthy"
+  | "cloud_rollback_blocked"
+  | "cloud_rolled_back"
+  | "cloud_rollback_failed";
+
+export type UpdateControlEvent = {
+  action: UpdateControlAction;
+  track?: "stable" | "beta" | "*";
+  ring?: string;
+  platform?: string;
+  /** Closed reason code (never free-form operator text, emails, or paths). */
+  reason?: string;
+};
+
+/**
+ * One `ade_update_control` event per account (or the server for fleet-wide
+ * control-plane changes), action, hashed `key` and bucket. Keeps rollout,
+ * kill-switch, track switch, and Cloud safe-return / rollback transitions
+ * visible in PostHog with zero PII.
+ */
+export function captureUpdateControl(
+  env: AnalyticsEnv,
+  waitUntil: CloudWaitUntil,
+  userId: string | null,
+  event: UpdateControlEvent,
+  key: string,
+  now: number,
+): void {
+  if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
+  const bucketMs = event.action === "cloud_return_held" ? HOUR_MS : MINUTE_MS;
+  const bucket = Math.floor(now / bucketMs) * bucketMs;
+  hold(waitUntil, (async () => {
+    await sendAnalyticsEvent(env, {
+      event: "ade_update_control",
+      distinct_id: userId ? await accountDistinctId(userId) : SERVER_DISTINCT_ID,
+      uuid: await uuidFromSeed(`ade-update-control-v1:${userId ?? SERVER_DISTINCT_ID}:${event.action}:${key}:${bucket}`),
+      timestamp: new Date(now).toISOString(),
+      properties: {
+        client: "account",
+        action: event.action,
+        ...(event.track ? { track: event.track } : {}),
+        ...(event.ring ? { ring: event.ring } : {}),
+        ...(event.platform ? { platform: event.platform } : {}),
+        ...(event.reason ? { reason: event.reason } : {}),
+        $geoip_disable: true,
+      },
+    });
+  })());
+}

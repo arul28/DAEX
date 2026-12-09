@@ -117,21 +117,33 @@ export async function handleLatestReleasesRequest(
     ? await readFallback()
     : null;
 
-  const pickTrack = (
+  const resolveTrack = (
     resolution: typeof stableResolution,
     fallbackVersion: string | null,
-  ): string | null => {
-    if (resolution.kind === "halted" || resolution.kind === "revoked") return null;
-    if (resolution.kind === "ring") return resolution.row.target_version;
-    if (!fallbackVersion) return null;
-    return findRevocation(resolution.revokedList, fallbackVersion, platform, {
+  ): { version: string | null; blocked: boolean } => {
+    if (resolution.kind === "halted" || resolution.kind === "revoked") {
+      return { version: null, blocked: true };
+    }
+    if (resolution.kind === "ring") {
+      return { version: resolution.row.target_version, blocked: false };
+    }
+    if (!fallbackVersion) return { version: null, blocked: false };
+    if (findRevocation(resolution.revokedList, fallbackVersion, platform, {
       matchAnyPlatform: matchAnyPlatformRevocation,
-    }) ? null : fallbackVersion;
+    })) {
+      return { version: null, blocked: true };
+    }
+    return { version: fallbackVersion, blocked: false };
   };
 
+  const stableResult = resolveTrack(stableResolution, githubFallback?.stable ?? null);
+  const betaResult = resolveTrack(betaResolution, githubFallback?.beta ?? null);
   const latest: LatestReleasesResponse = {
-    stable: pickTrack(stableResolution, githubFallback?.stable ?? null),
-    beta: pickTrack(betaResolution, githubFallback?.beta ?? null),
+    stable: stableResult.version,
+    beta: betaResult.version,
+    ...(stableResult.blocked || betaResult.blocked
+      ? { blocked: { stable: stableResult.blocked, beta: betaResult.blocked } }
+      : {}),
   };
   return finalize(json(latest));
 }

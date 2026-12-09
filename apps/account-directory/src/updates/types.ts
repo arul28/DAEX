@@ -285,15 +285,42 @@ export function defaultFeedFileSpecFor(track: UpdateTrack, platform: string): Fe
   return FEED_FILE_SPECS.get(track === "beta" ? "beta.json" : "release-manifest.json")!;
 }
 
+export type UpdateControlTelemetryAction =
+  | "track_changed"
+  | "ring_assigned"
+  | "ring_removed"
+  | "release_pinned"
+  | "release_unpinned"
+  | "ring_promoted"
+  | "release_revoked"
+  | "release_unrevoked"
+  | "rollout_halted"
+  | "rollout_resumed";
+
+export type UpdateControlTelemetryEvent = {
+  action: UpdateControlTelemetryAction;
+  track?: UpdateTrack | "*";
+  ring?: string;
+  platform?: string;
+  reason?: string;
+};
+
+export type UpdatesTelemetryHooks = {
+  /** Host hook for unexpected failures / degraded fallbacks (e.g. Sentry warning). */
+  onFailure?: (event: string, meta?: Record<string, unknown>) => void;
+  /** Host hook for closed, PII-free product analytics events (e.g. PostHog). */
+  onControlEvent?: (userId: string | null, event: UpdateControlTelemetryEvent, key: string, now: number) => void;
+};
+
 /**
  * Rewrites relative `url:` and `path:` asset entries inside an electron-builder
  * YAML manifest (`latest-mac.yml`, `latest.yml`, `latest-linux*.yml`) to
  * absolute URLs under `releaseBaseUrl` (e.g. `https://github.com/.../download/v1.2.150/`).
  *
- * `electron-updater` resolves relative asset names against the feed base URL
- * (`/updates/feed/<track>/`), which does not serve binary artifacts. Keeping
- * `sha512`, `size`, and every other field byte-for-byte intact ensures
- * signature and integrity verification remain untouched.
+ * Inline YAML comments (` # ...`) outside quotes are preserved intact instead
+ * of being percent-encoded into the asset filename. Passing `releaseBaseUrl = null`
+ * acts as a strict validator requiring every `url:`/`path:` entry to already be
+ * an absolute `http(s)://` URL.
  */
 export function absolutizeElectronBuilderYml(
   yml: string,
@@ -302,7 +329,7 @@ export function absolutizeElectronBuilderYml(
   const normalizedBase = releaseBaseUrl ? (releaseBaseUrl.endsWith("/") ? releaseBaseUrl : `${releaseBaseUrl}/`) : null;
   const lines = yml.split(/\r?\n/);
   const out: string[] = [];
-  const linePattern = /^(\s*(?:-\s*)?(?:url|path)\s*:\s*)(['"]?)([^\r\n]+?)\2(\s*)$/;
+  const linePattern = /^(\s*(?:-\s*)?(?:url|path)\s*:\s*)(?:'([^'\r\n]*)'|"([^"\r\n]*)"|([^\r\n#]*?))(\s*(?:#.*)?)$/;
 
   for (const line of lines) {
     const match = linePattern.exec(line);
@@ -311,9 +338,9 @@ export function absolutizeElectronBuilderYml(
       continue;
     }
     const prefix = match[1] ?? "";
-    const quote = match[2] ?? "";
-    const rawValue = (match[3] ?? "").trim();
-    const suffix = match[4] ?? "";
+    const quote = match[2] !== undefined ? "'" : match[3] !== undefined ? '"' : "";
+    const rawValue = (match[2] ?? match[3] ?? match[4] ?? "").trim();
+    const suffix = match[5] ?? "";
     if (!rawValue || /^https?:\/\//i.test(rawValue)) {
       out.push(line);
       continue;

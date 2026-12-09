@@ -2,11 +2,14 @@
  * DAEX-specific host adapter for the app-agnostic `src/updates/` Traffic Cop.
  *
  * Isolates all DAEX-only dependencies (`arul28/DAEX` GitHub fallback URLs,
- * Clerk email lookup, and the 30-day `machines.update_track` legacy heartbeat
- * fallback) outside `src/updates/` so `src/updates/` stays cleanly extractable.
+ * Clerk email lookup, 30-day `machines.update_track` legacy heartbeat fallback,
+ * Sentry failure reporting, and PostHog `ade_update_control` telemetry) outside
+ * `src/updates/` so `src/updates/` stays cleanly extractable.
  */
 
+import { captureUpdateControl, type CloudWaitUntil, type UpdateControlEvent } from "./cloud/analytics";
 import { clerkUserIdsFor } from "./cloud/phoneBeta";
+import { reportCloudFailure } from "./cloud/store";
 import type { UpdatesEnv, UpdatesRequestOptions } from "./updates/manifestEndpoint";
 import { DEFAULT_APP_ID, type UpdateTrack } from "./updates/types";
 
@@ -17,7 +20,10 @@ export const DAEX_LEGACY_TRACK_SEEN_MS = 30 * 24 * 60 * 60_000;
 
 export function daexUpstreamFeedUrl(appId: string, track: UpdateTrack, filename: string): string | null {
   if (appId !== DEFAULT_APP_ID) return null;
-  if (track === "beta") return `${DAEX_GITHUB_RELEASES_BASE}/download/beta-feed/${filename}`;
+  if (track === "beta") {
+    const betaAsset = filename === "release-manifest.json" ? "beta.json" : filename;
+    return `${DAEX_GITHUB_RELEASES_BASE}/download/beta-feed/${betaAsset}`;
+  }
   return `${DAEX_GITHUB_RELEASES_BASE}/latest/download/${filename}`;
 }
 
@@ -39,14 +45,21 @@ export async function daexLegacyHeartbeatTrack(
 }
 
 export function daexUpdatesOptions(
-  env: Pick<UpdatesEnv, "DB" | "CLERK_SECRET_KEY">,
-  overrides: UpdatesRequestOptions = {},
+  env: Pick<UpdatesEnv, "DB" | "CLERK_SECRET_KEY"> & {
+    POSTHOG_PROJECT_TOKEN?: string;
+    POSTHOG_HOST?: string;
+  },
+  overrides: UpdatesRequestOptions & { waitUntil?: CloudWaitUntil } = {},
 ): UpdatesRequestOptions {
+  const { waitUntil, ...rest } = overrides;
   return {
     resolveUpstreamUrl: daexUpstreamFeedUrl,
     resolveUpstreamReleaseBaseUrl: daexUpstreamReleaseBaseUrl,
     resolveEmailUserIds: (email) => clerkUserIdsFor(env, email),
     resolveFallbackTrack: (userId, now) => daexLegacyHeartbeatTrack(env.DB, userId, now),
-    ...overrides,
+    onFailure: (event, meta) => reportCloudFailure(event, meta, "updates"),
+    onControlEvent: (userId: string | null, event: UpdateControlEvent, key: string, now: number) =>
+      captureUpdateControl(env, waitUntil, userId, event, key, now),
+    ...rest,
   };
 }

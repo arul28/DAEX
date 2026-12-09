@@ -1,6 +1,7 @@
 import { compareUpdateVersions } from "../../desktop/src/shared/updateVersions";
 import { authenticate, type CallerTokenEnv } from "./callerToken";
 import { fail } from "./cloud/http";
+import { reportCloudFailure } from "./cloud/store";
 import {
   CLIENT_MINIMUM_LINKS,
   CLIENT_MINIMUM_PATH,
@@ -95,14 +96,19 @@ async function readRawMinimum(env: ClientMinimumEnv, now: number, bypassCache: b
     let body: unknown = null;
     try {
       body = row?.body ? JSON.parse(row.body) : null;
-    } catch {
+    } catch (error) {
+      reportCloudFailure("client_minimum.parse_failed", {
+        message: error instanceof Error ? error.name : "invalid_json",
+      }, "updates");
       body = null;
     }
     const value = parseClientMinimum(body, row?.updated_at ?? null);
     if (!bypassCache) cached = { at: now, value };
     return cloneMinimum(value);
   } catch (error) {
-    console.warn("client_minimum.read_failed", error instanceof Error ? error.message : String(error));
+    reportCloudFailure("client_minimum.read_failed", {
+      message: error instanceof Error ? error.message : String(error),
+    }, "updates");
     return cloneMinimum(cached?.value ?? emptyMinimum());
   }
 }
@@ -142,6 +148,7 @@ export async function handleClientMinimumRequest(request: Request, env: ClientMi
 
   const hasAuthHeader = Boolean(request.headers.get("authorization"));
   let ringName = DEFAULT_RING_NAME;
+  let ringReadFailed = false;
   if (
     hasAuthHeader
     && env.DB
@@ -164,14 +171,22 @@ export async function handleClientMinimumRequest(request: Request, env: ClientMi
           ringName = await getAccountRing(env.DB, caller.userId, DEFAULT_APP_ID);
         }
       } catch (error) {
-        console.warn("client_minimum.ring_read_failed", error instanceof Error ? error.message : String(error));
+        ringReadFailed = true;
+        reportCloudFailure("client_minimum.ring_read_failed", {
+          message: error instanceof Error ? error.message : String(error),
+        }, "updates");
       }
     }
   }
 
   // Authenticated requests never touch the shared module-level isolate cache.
   const value = await readRawMinimum(env, now, hasAuthHeader);
-  if (env.DB && (value.desktop.stable || value.desktop.beta)) {
+  if (ringReadFailed) {
+    // Do not treat a failed ring lookup as a confirmed `default` assignment:
+    // fail open so a private-ring user pinned below default is never blocked.
+    value.desktop.stable = null;
+    value.desktop.beta = null;
+  } else if (env.DB && (value.desktop.stable || value.desktop.beta)) {
     const url = new URL(request.url);
     const rawPlatform = url.searchParams.get("platform");
     const platform = normalizePlatform(rawPlatform, ALL_PLATFORMS) ?? ALL_PLATFORMS;
@@ -182,11 +197,14 @@ export async function handleClientMinimumRequest(request: Request, env: ClientMi
         ringName,
         platform,
         matchAnyPlatformRevocation,
+        neutralStrategy: platform === ALL_PLATFORMS ? "lowest_version" : "wildcard_only",
       });
       value.desktop.stable = clampMinimumWithResolution(value.desktop.stable, stable, platform, matchAnyPlatformRevocation);
       value.desktop.beta = clampMinimumWithResolution(value.desktop.beta, beta, platform, matchAnyPlatformRevocation);
     } catch (error) {
-      console.warn("client_minimum.ring_clamp_failed", error instanceof Error ? error.message : String(error));
+      reportCloudFailure("client_minimum.ring_clamp_failed", {
+        message: error instanceof Error ? error.message : String(error),
+      }, "updates");
       // Fail open when ring resolution fails: never publish an unclamped global
       // minimum that could block a client behind a version its ring cannot install.
       value.desktop.stable = null;

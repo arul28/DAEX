@@ -108,14 +108,16 @@ export function validateGithubRepo(repo) {
  */
 export function absolutizeYmlUrls(yml, releaseBaseUrl) {
   const base = releaseBaseUrl.endsWith("/") ? releaseBaseUrl : `${releaseBaseUrl}/`;
-  const linePattern = /^(\s*(?:-\s*)?(?:url|path)\s*:\s*)(['"]?)([^\r\n]+?)\2(\s*)$/;
+  const linePattern = /^(\s*(?:-\s*)?(?:url|path)\s*:\s*)(?:'([^'\r\n]*)'|"([^"\r\n]*)"|([^\r\n#]*?))(\s*(?:#.*)?)$/;
   return yml
     .split(/\r?\n/)
     .map((line) => {
       const match = linePattern.exec(line);
       if (!match) return line;
-      const [, prefix, quote, raw, suffix] = match;
-      const value = raw.trim();
+      const prefix = match[1] ?? "";
+      const quote = match[2] !== undefined ? "'" : match[3] !== undefined ? '"' : "";
+      const value = (match[2] ?? match[3] ?? match[4] ?? "").trim();
+      const suffix = match[5] ?? "";
       if (!value || /^https?:\/\//i.test(value)) return line;
       if (value.includes("/") || value.includes("\\") || value === "." || value === "..") {
         throw new Error(`Refusing non-bare relative asset path in YAML: ${value}`);
@@ -316,15 +318,20 @@ const COMMANDS = {
     if (!track || !ringName || !version) {
       throw new Error("Usage: pin-release <stable|beta> <ring> <version> [--from-github | --platform <p> --yml-file <f> --json-file <f>]");
     }
+    const repo = validateGithubRepo(flags.repo ?? DEFAULT_REPO);
+    const cleanVersion = version.trim().replace(/^v/i, "");
+    const releaseBaseUrl = `https://github.com/${repo}/releases/download/${encodeURIComponent(`v${cleanVersion}`)}/`;
     const payload = flags["from-github"]
-      ? { appId, track, ringName, targetVersion: version, platforms: await buildGithubPlatforms(flags.repo ?? DEFAULT_REPO, version) }
+      ? { appId, track, ringName, targetVersion: version, platforms: await buildGithubPlatforms(repo, version) }
       : {
           appId,
           track,
           ringName,
           targetVersion: version,
           platform: flags.platform ?? "*",
-          manifestYml: flags["yml-file"] ? fs.readFileSync(flags["yml-file"], "utf8") : null,
+          manifestYml: flags["yml-file"]
+            ? absolutizeYmlUrls(fs.readFileSync(flags["yml-file"], "utf8"), releaseBaseUrl)
+            : null,
           manifestJson: flags["json-file"] ? JSON.parse(fs.readFileSync(flags["json-file"], "utf8")) : null,
         };
     const data = await call("POST", "/updates/admin/pin-release", payload);
@@ -344,15 +351,19 @@ const COMMANDS = {
   "promote-ring": async ({ call, appId, args, flags }) => {
     const [track, fromRing, toRing] = args;
     if (!track || !fromRing || !toRing) throw new Error("Usage: promote-ring <stable|beta> <fromRing> <toRing>");
-    const platforms = flags.platforms
-      ? flags.platforms.split(",").map((p) => p.trim()).filter(Boolean)
-      : undefined;
+    let platforms;
+    if (flags.platforms !== undefined) {
+      platforms = String(flags.platforms).split(",").map((p) => p.trim()).filter(Boolean);
+      if (platforms.length === 0) {
+        throw new Error("--platforms must list at least one platform name (or omit --platforms to promote all).");
+      }
+    }
     const data = await call("POST", "/updates/admin/promote-ring", {
       appId,
       track,
       fromRing,
       toRing,
-      ...(platforms?.length ? { platforms } : {}),
+      ...(platforms ? { platforms } : {}),
     });
     return { data, print: () => console.log(`Promoted [${track}] ${fromRing} -> ${toRing}: ${data.targetVersion} (${data.promoted.map((p) => p.platform).join(", ")}).`) };
   },
@@ -392,7 +403,12 @@ const COMMANDS = {
       track: flags.track ?? "*",
       ringName: flags.ring ?? "*",
     });
-    return { data, print: () => console.log(`RESUMED rollouts for app=${data.halt.appId} track=${data.halt.track} ring=${data.halt.ringName}.`) };
+    return {
+      data,
+      print: () => console.log(
+        `CLEARED halt scope for app=${data.halt.appId} track=${data.halt.track} ring=${data.halt.ringName} (broader '*' halts, if any, remain active; check 'status').`,
+      ),
+    };
   },
 };
 
@@ -418,8 +434,14 @@ async function main() {
 
 function isMainModule() {
   if (!process.argv[1]) return false;
-  const entry = path.resolve(process.argv[1]);
-  const self = fileURLToPath(import.meta.url);
+  let entry = path.resolve(process.argv[1]);
+  let self = fileURLToPath(import.meta.url);
+  try {
+    entry = fs.realpathSync(entry);
+    self = fs.realpathSync(self);
+  } catch {
+    // Fall back to resolved paths if realpath fails.
+  }
   return process.platform === "win32" ? entry.toLowerCase() === self.toLowerCase() : entry === self;
 }
 

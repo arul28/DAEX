@@ -1104,13 +1104,19 @@ async function wakeOrUpdateComputer(
   }
   const restingLinux = !isMacRow(computer) && (computer.status === "sleeping" || computer.status === "stopped");
   if (restingLinux) {
-    await followAccountTrack(env, computer, now);
     const targets = await readUpdateTargets(env);
+    await followAccountTrack(env, computer, now, { targets });
     const target = automaticUpdateTarget(computer, targets, now);
     if (target) {
       let started: { status: string; templateVersion: string } | null = null;
       try {
-        started = await startCloudUpdate(env, provider, computer, { reason: "wake", target, expectsReport: true, now });
+        started = await startCloudUpdate(env, provider, computer, {
+          reason: "wake",
+          target,
+          expectsReport: true,
+          now,
+          onFreeWindowClosed: (closedAt) => syncComputerPrice(env as GravityEnv, computer, closedAt),
+        });
       } catch (error) {
         if (error instanceof CloudProviderError && error.code === "instance_suspended") throw error;
         if (error instanceof CloudUpdateInProgressError) {
@@ -1927,7 +1933,7 @@ async function handleUpdate(request: Request, env: CloudEnv, computer: ComputerR
   const reason = body.reason === undefined || body.reason === "manual" ? "manual" : body.reason === "idle" ? "idle" : null;
   if (!reason) return badRequest("That update reason isn't one DAEX Cloud knows.");
   const targets = await readUpdateTargets(env);
-  await followAccountTrack(env, computer, now);
+  await followAccountTrack(env, computer, now, { targets, waitUntil });
   const channel = channelOfComputer(computer);
   let templateVersion: string | null;
   if (reason === "idle") {
@@ -1960,7 +1966,14 @@ async function handleUpdate(request: Request, env: CloudEnv, computer: ComputerR
       // is asked, `startCloudUpdate`). The answer waits a few seconds for the
       // provider: a quick refusal reaches the computer, which then sleeps as
       // usual; still waiting, the computer only needs to know it started.
-      const update = startCloudUpdate(env, provider, computer, { reason, target: templateVersion, expectsReport, now });
+      const update = startCloudUpdate(env, provider, computer, {
+        reason,
+        target: templateVersion,
+        expectsReport,
+        now,
+        waitUntil,
+        onFreeWindowClosed: (closedAt) => syncComputerPrice(env as GravityEnv, computer, closedAt),
+      });
       waitUntil(update.then(
         () => undefined,
         (error: unknown) => {
@@ -1981,7 +1994,14 @@ async function handleUpdate(request: Request, env: CloudEnv, computer: ComputerR
       if (settled.kind === "started") return json({ ...settled.started, started: true });
       return json({ status: "updating", templateVersion, started: true });
     }
-    const started = await startCloudUpdate(env, provider, computer, { reason, target: templateVersion, expectsReport, now });
+    const started = await startCloudUpdate(env, provider, computer, {
+      reason,
+      target: templateVersion,
+      expectsReport,
+      now,
+      waitUntil,
+      onFreeWindowClosed: (closedAt) => syncComputerPrice(env as GravityEnv, computer, closedAt),
+    });
     return json({ ...started, started: true });
   } catch (error) {
     if (error instanceof CloudUpdateInProgressError) return fail("update_in_progress", error.message, 409);
@@ -2433,11 +2453,12 @@ const instanceRoutes: Record<string, (request: Request, env: CloudEnv, computer:
   "POST stop": (_request, env, computer, provider, { now }) => handleStop(env, computer, provider, now),
   "POST update": handleUpdate,
   // The computer asks whether it should update itself (its idle step), and reports in after each brain start.
-  "GET update-check": async (_request, env, computer, _provider, { now }) => {
-    await followAccountTrack(env, computer, now);
-    return json(updateCheckOf(computer, await readUpdateTargets(env), now));
+  "GET update-check": async (_request, env, computer, _provider, { now, waitUntil }) => {
+    const targets = await readUpdateTargets(env);
+    await followAccountTrack(env, computer, now, { targets, waitUntil });
+    return json(updateCheckOf(computer, targets, now));
   },
-  "POST booted": async (request, env, computer, provider, { now }) => {
+  "POST booted": async (request, env, computer, provider, { now, waitUntil }) => {
     const body = await readJson(request);
     if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
     const adeVersion = shortText(body.adeVersion, 64);
@@ -2451,6 +2472,7 @@ const instanceRoutes: Record<string, (request: Request, env: CloudEnv, computer:
         ? { dbHealthy, dbCompatLevel, dbHealthError }
         : undefined,
       provider,
+      waitUntil,
     });
     const { sleepWhenIdle, closedFreeWindow } = bootResult;
     // Pricing v3: whenever an automatic update/rollback free window just closed, sync metering immediately.
@@ -2470,7 +2492,7 @@ const instanceRoutes: Record<string, (request: Request, env: CloudEnv, computer:
     if (adeVersion) computer.ade_version = adeVersion;
     // A DAEX Cloud Mac asks for no update: its next session starts on the channel written here.
     // Run after updating `computer.ade_version` so safe return-to-Stable sees the freshly reported version.
-    await followAccountTrack(env, computer, now);
+    await followAccountTrack(env, computer, now, { waitUntil });
     // A message queued before its first report (not known yet) that this DAEX can't drain fails now, with the update's words.
     if (!features?.split(",").includes("chat_queue")) {
       await env.DB.prepare("update cloud_chat_messages set state = 'failed', error = ?, updated_at = ? where instance_id = ? and via_launch = 0 and state = 'queued'")
