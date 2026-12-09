@@ -458,6 +458,9 @@ same way: the refusal comes from DAEX, not from your harness.
   default (15 minutes; `--timeout` up to 2h) and prints the note; `--no-wait`
   returns at once (then `ui wait` later). If you find another way, withdraw it
   with `ui cancel-handoff`. Never hand a tool back yourself: only the person can.
+  Hand over only a tool you have open, at the step the person must do: a
+  hand-off of a screen or device you have not opened is refused (there would
+  be nothing for them to use). Ask in the chat when they must act elsewhere.
 
 ## Rules that will bite you
 

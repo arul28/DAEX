@@ -214,6 +214,12 @@ export type WorkToolsStateServiceArgs = {
    */
   toolHolds?: ToolHolds | null;
   /**
+   * Whether the chat has the tool it hands over open (the lane's screen, or
+   * a screen or device it holds). False refuses the hand-off: the person would
+   * get a card for a tool there is nothing of. Null: can't tell, so it goes.
+   */
+  toolOpenForHandoff?: ((input: { kind: string; chatSessionId: string; laneId: string | null }) => boolean | null) | null;
+  /**
    * Dev servers this runtime's lanes are running. Read by every desktop on the
    * project, including one on another machine, which has no other way to know.
    */
@@ -330,6 +336,18 @@ export type WorkToolsStateService = {
   flushPendingEvents(): void;
   dispose(): void;
 };
+
+/** The refusal of a hand-off with nothing to hand: what to open first. */
+function handoffNothingOpenMessage(kind: string): string {
+  const open = kind === "ios"
+    ? "`daex apple start`"
+    : kind === "android"
+      ? "`daex android start`"
+      : "`daex screen start`";
+  const noun = kind === "ios" ? "iOS Simulator" : kind === "android" ? "Android emulator" : "screen";
+  return `You have no ${noun} open, so there is nothing to hand the person. Open it first (${open}) and get to the step they must do, then hand it over. `
+    + "If they must act somewhere else, ask them in the chat instead.";
+}
 
 function holdArgs(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -1170,6 +1188,12 @@ export function createWorkToolsStateService(
       const holds = args.toolHolds;
       if (!holds) throw new Error("Hand-off is not available on this runtime. Ask the person in the chat instead.");
       const record = holdArgs(input);
+      const kind = typeof record.kind === "string" ? record.kind : null;
+      const chatSessionId = typeof record.chatSessionId === "string" ? record.chatSessionId.trim() : "";
+      if (kind && chatSessionId && kind !== "browser") {
+        const open = args.toolOpenForHandoff?.({ kind, chatSessionId, laneId: typeof record.laneId === "string" ? record.laneId : null }) ?? null;
+        if (open === false) throw new Error(handoffNothingOpenMessage(kind));
+      }
       const started = holds.handoff(record);
       if (record.wait === false) {
         return {

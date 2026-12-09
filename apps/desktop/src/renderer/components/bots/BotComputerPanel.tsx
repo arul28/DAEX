@@ -38,6 +38,7 @@ import { RemoteOrLaneTool } from "../terminals/remoteWorkToolPanels";
 import { ChatToolHoldStrip } from "../terminals/ToolHoldBar";
 import { useChatToolHolds, useToolHoldFeed } from "../../state/toolHoldStore";
 import { holdKindForWorkTool } from "../../lib/toolHoldActions";
+import { toolHoldNoun } from "../../../shared/types/toolHolds";
 
 /** What `bots.call({ method: "computerView" })` answers (`screen` from homes that know it). */
 type BotComputerView = { botId: string; sessionId: string | null; laneId: string | null; toolUse: SessionToolUse[]; screen?: BotComputerScreen | null };
@@ -186,9 +187,12 @@ export function BotComputerPanel({ bot, home, turnsFinished }: { bot: BotSummary
       const heldTool: WorkSidebarTab = heldKind === "screen"
         ? (isWindowsPlatform() ? "windows-desktop" : "mac-desktop")
         : heldKind;
+      // The tool closed while the person held it: say so, and they hand it back here.
       return (
         <ChatToolHoldStrip chatSessionId={chatSessionId} tool={heldTool} pin={homePin} laneId={view?.laneId ?? null} testIdPrefix="bot-held">
-          {empty}
+          <CtoEmptyLine icon={<Monitor size={14} />} hint="Hand it back so the agent can open it again.">
+            {`Its ${toolHoldNoun(heldKind)} closed`}
+          </CtoEmptyLine>
         </ChatToolHoldStrip>
       );
     }
