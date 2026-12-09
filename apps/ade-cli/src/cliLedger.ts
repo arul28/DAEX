@@ -18,16 +18,16 @@ export const LEDGER_HELP = [
   "daex ledger — Opt-in per-chat DAEX friction & user-sentiment ledger",
   "",
   "Usage:",
-  "  daex ledger record --key <slug> --category <cat> --surface <area> --summary \"<text>\"",
+  "  daex ledger record \"<summary>\" [--key <slug>] [--category <cat>] [--surface <area>]",
   "                     [--source agent_friction|user_sentiment]",
   "                     [--status open|worked_around|discoverability_gap|wish|resolved]",
   "                     [--severity papercut|annoying|blocker]",
   "                     [--wish \"<text>\"] [--sentiment \"<text>\"] [--error \"<text>\"] [--session <id>]",
-  "  daex ledger add|update ...   (aliases of record — upserts by --key in this chat)",
+  "  daex ledger log|add|update ...  (aliases of record — upserts by --key in this chat)",
   "  daex ledger list [--session <id>]",
   "  daex ledger status [--refresh]",
   "  daex ledger flush",
-  "  daex ledger clear            (operator only: delete your local + cloud ledger entries)",
+  "  daex ledger clear               (operator only: delete your local + cloud ledger entries)",
   "",
   `Categories: ${AGENT_LEDGER_CATEGORIES.join(", ")}`,
 ].join("\n");
@@ -73,6 +73,18 @@ export type LedgerCliPlanResult =
     connectRole?: "cto";
     steps: Array<{ key: string; method: string; params: Record<string, unknown> }>;
   };
+
+function findOptionTerminatorIndex(args: string[]): number {
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i]!;
+    if (token === "--") return i;
+    if (token.startsWith("-") && !token.includes("=") && LEDGER_VALUE_CARRIER_FLAGS.has(token)) {
+      // Skip this value-carrying flag's argument even if its literal value is "--".
+      i += 1;
+    }
+  }
+  return -1;
+}
 
 export function buildLedgerCliPlan(args: string[], helpers: LedgerPlanHelpers): LedgerCliPlanResult {
   const subRaw = (helpers.firstStandalonePositional(args, LEDGER_VALUE_CARRIER_FLAGS) ?? "").toLowerCase();
@@ -122,26 +134,44 @@ export function buildLedgerCliPlan(args: string[], helpers: LedgerPlanHelpers): 
       }],
     };
   }
-  if (subRaw === "record" || subRaw === "add" || subRaw === "update") {
-    const key = helpers.readValue(args, ["--key", "-k"])?.trim() ?? "";
-    const category = helpers.readValue(args, ["--category", "-c"])?.trim().toLowerCase() ?? "";
-    const sourceRaw = helpers.readValue(args, ["--source"])?.trim().toLowerCase();
-    const statusRaw = helpers.readValue(args, ["--status"])?.trim().toLowerCase();
-    const severityRaw = helpers.readValue(args, ["--severity"])?.trim().toLowerCase();
-    const surface = helpers.readValue(args, ["--surface"])?.trim() ?? "";
-    const summary = helpers.readValue(args, ["--summary", "--message", "-m"])?.trim() ?? "";
-    const wish = helpers.readValue(args, ["--wish"])?.trim() || undefined;
-    const userSentiment = helpers.readValue(args, ["--sentiment", "--user-sentiment"])?.trim() || undefined;
-    const commandOrError = helpers.readValue(args, ["--error", "--command", "--cmd"])?.trim() || undefined;
-    const sessionId = helpers.readValue(args, ["--session", "--session-id"]) ?? (process.env.ADE_CHAT_SESSION_ID?.trim() || null);
+  if (subRaw === "record" || subRaw === "log" || subRaw === "add" || subRaw === "update") {
+    const sepIdx = findOptionTerminatorIndex(args);
+    const flagArgs = sepIdx >= 0 ? args.slice(0, sepIdx) : [...args];
+    const literalRest = sepIdx >= 0 ? args.slice(sepIdx + 1) : [];
 
-    if (!key || !category || !surface || !summary) {
+    if (helpers.readFlag(flagArgs, ["--help", "-h"])) {
+      return { kind: "help", text: LEDGER_HELP };
+    }
+    const key = helpers.readValue(flagArgs, ["--key", "-k"])?.trim() || undefined;
+    const categoryRaw = helpers.readValue(flagArgs, ["--category", "-c"])?.trim().toLowerCase();
+    const sourceRaw = helpers.readValue(flagArgs, ["--source"])?.trim().toLowerCase();
+    const statusRaw = helpers.readValue(flagArgs, ["--status"])?.trim().toLowerCase();
+    const severityRaw = helpers.readValue(flagArgs, ["--severity"])?.trim().toLowerCase();
+    const surface = helpers.readValue(flagArgs, ["--surface"])?.trim() || undefined;
+    const summaryFlag = helpers.readValue(flagArgs, ["--summary", "--message", "-m"])?.trim() ?? "";
+    const wish = helpers.readValue(flagArgs, ["--wish"])?.trim() || undefined;
+    const userSentiment = helpers.readValue(flagArgs, ["--sentiment", "--user-sentiment"])?.trim() || undefined;
+    const commandOrError = helpers.readValue(flagArgs, ["--error", "--command", "--cmd"])?.trim() || undefined;
+    const sessionId = helpers.readValue(flagArgs, ["--session", "--session-id"]) ?? (process.env.ADE_CHAT_SESSION_ID?.trim() || null);
+
+    // Allow effortless 1-arg usage (`daex ledger record "what happened"`) when
+    // `--summary` is omitted; after `--` all tokens are literal summary text.
+    const unknownFlag = flagArgs.find((token) => token.startsWith("-"));
+    if (unknownFlag) {
       throw helpers.usageError(
-        "daex ledger record requires --key, --category, --surface, and --summary. Run `daex ledger --help`.",
+        `Unknown option '${unknownFlag}'. Pass '--' before summary text starting with '-'. Run \`daex ledger --help\`.`,
       );
     }
-    if (!isAgentLedgerCategory(category)) {
-      throw helpers.usageError(`Invalid --category '${category}'. Expected one of: ${AGENT_LEDGER_CATEGORIES.join(", ")}.`);
+    const remainingPositionals = [...flagArgs, ...literalRest];
+    const summary = summaryFlag || remainingPositionals.join(" ").trim();
+
+    if (!summary) {
+      throw helpers.usageError(
+        'daex ledger record requires a summary (positional "<text>" or --summary "<text>"). Run `daex ledger --help`.',
+      );
+    }
+    if (categoryRaw !== undefined && !isAgentLedgerCategory(categoryRaw)) {
+      throw helpers.usageError(`Invalid --category '${categoryRaw}'. Expected one of: ${AGENT_LEDGER_CATEGORIES.join(", ")}.`);
     }
     if (sourceRaw !== undefined && !isAgentLedgerSource(sourceRaw)) {
       throw helpers.usageError(`Invalid --source '${sourceRaw}'. Expected one of: ${AGENT_LEDGER_SOURCES.join(", ")}.`);
@@ -163,12 +193,12 @@ export function buildLedgerCliPlan(args: string[], helpers: LedgerPlanHelpers): 
         method: "ledger.record",
         params: {
           args: {
-            key,
-            category,
+            ...(key ? { key } : {}),
+            ...(categoryRaw ? { category: categoryRaw } : {}),
             ...(sourceRaw ? { source: sourceRaw } : {}),
             ...(statusRaw ? { status: statusRaw } : {}),
             ...(severityRaw ? { severity: severityRaw } : {}),
-            surface,
+            ...(surface ? { surface } : {}),
             summary,
             ...(wish ? { wish } : {}),
             ...(userSentiment ? { userSentiment } : {}),

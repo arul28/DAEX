@@ -864,7 +864,7 @@ private enum QuietAgentLedgerMatcher {
     options: []
   )
   static let execRegex = try? NSRegularExpression(
-    pattern: #"^(?:"([^"]+)"|'([^']+)'|(\S+))\s+(ledger(?:\s+(?:record|add|update|list|status|flush|help|-h|--help)(?:\s.*|$)|$))"#,
+    pattern: #"^(?:"([^"]+)"|'([^']+)'|(\S+))\s+(ledger(?:\s+(?:record|log|add|update|list|status|flush|help|-h|--help)(?:\s.*|$)|$))"#,
     options: [.dotMatchesLineSeparators]
   )
   static let cliPathEnvRegex = try? NSRegularExpression(
