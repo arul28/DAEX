@@ -44175,9 +44175,10 @@ export function createAgentChatService(args: {
   /**
    * The last config snapshot each agent process reported, as JSON. A resumed
    * chat replays its history, and with it the same `config_option_update`
-   * thousands of times in one stdout burst; each one saved the chat, told every
-   * window and rebuilt the model registry, which froze a cloud brain for 3 s
-   * (ADE-BRAIN-B9). A report that changes nothing is dropped.
+   * thousands of times in one stdout burst (ADE-BRAIN-B9). A report that
+   * changes nothing does not save the chat or tell every window again. The
+   * model catalog still sees it: `recordAcpSessionModelCatalog` skips it
+   * cheaply unless something else changed the registry since.
    */
   const lastAcpConfigSnapshot = new WeakMap<AcpRuntime, string>();
 
@@ -44234,11 +44235,12 @@ export function createAgentChatService(args: {
       })),
     };
     const nextKey = JSON.stringify(next);
-    if (lastAcpConfigSnapshot.get(runtime) === nextKey) return;
-    lastAcpConfigSnapshot.set(runtime, nextKey);
-    managed.session.acpConfigSnapshot = next;
-    persistChatState(managed);
-    emitChatEvent(managed, { type: "session_meta_updated", acpConfigSnapshot: next });
+    if (lastAcpConfigSnapshot.get(runtime) !== nextKey) {
+      lastAcpConfigSnapshot.set(runtime, nextKey);
+      managed.session.acpConfigSnapshot = next;
+      persistChatState(managed);
+      emitChatEvent(managed, { type: "session_meta_updated", acpConfigSnapshot: next });
+    }
 
     // Live model discovery. The agent named the models this account can reach,
     // and that list becomes the provider's picker (persisted, so a restart

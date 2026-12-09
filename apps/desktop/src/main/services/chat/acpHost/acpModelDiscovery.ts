@@ -42,6 +42,7 @@ import {
   getLiveAcpModelDescriptors,
   hasLiveAcpModelCatalog,
   mergeDynamicAcpModelDescriptors,
+  modelRegistryGeneration,
   replaceDynamicAcpModelDescriptors,
   resolveAcpModelDescriptor,
   type AcpModelProviderGroup,
@@ -228,6 +229,9 @@ function signature(models: readonly ModelDescriptor[]): string {
   return JSON.stringify(models.map((model) => [model.id, model.displayName, model.reasoningTiers ?? []]));
 }
 
+/** The last report each provider's registry took, and the registry generation it left. */
+const lastRecorded = new Map<AcpModelProviderGroup, { key: string; generation: number }>();
+
 /**
  * Record what a chat session's agent reported, then persist it.
  *
@@ -241,11 +245,20 @@ function signature(models: readonly ModelDescriptor[]): string {
 export function recordAcpSessionModelCatalog(provider: AcpModelProviderGroup, descriptors: ModelDescriptor[]): void {
   if (!descriptors.length) return;
   applyPersistedAcpModelCatalogs();
+  // A resumed chat replays its history, and with it the same report thousands
+  // of times in one burst; rebuilding the registry for each one froze a cloud
+  // brain for 3 s (ADE-BRAIN-B9). A report is skipped only while the registry
+  // is exactly as this same report left it: a probe, a manifest or another
+  // chat's report changes the generation, and the next report applies again.
+  const key = JSON.stringify(descriptors);
+  const last = lastRecorded.get(provider);
+  if (last && last.key === key && last.generation === modelRegistryGeneration()) return;
   const saved = readFile().providers[provider];
   const partial = provider === "devin";
   const keepsAge = partial;
   if (partial) mergeDynamicAcpModelDescriptors(provider, descriptors);
   else replaceDynamicAcpModelDescriptors(provider, descriptors);
+  lastRecorded.set(provider, { key, generation: modelRegistryGeneration() });
   const live = getLiveAcpModelDescriptors(provider);
   // An unchanged list is not written again: within 30 minutes of the last
   // complete list, and never for an update whose age does not move.
