@@ -1,6 +1,7 @@
 import {
   FIRST_TOUCH_STORAGE_KEY,
   firstTouchProperties,
+  LANDING_STORAGE_KEY,
   MarketingAnalytics,
   marketingCurrentUrl,
   marketingLandingProperties,
@@ -15,12 +16,12 @@ import {
   type PostHogCapturePayload,
   type StorageLike,
 } from "./marketingAnalytics";
+import { hasXSiteVisitTag, trackXCtaConversion, trackXSiteVisit } from "./xConversions";
 
 const PREFERENCE_STORAGE_KEY = "ade.analytics.enabled.v1";
 /** Set by `index.html` once ade-app.dev handed an opt-out to daex.dev; a new choice hands over again. */
 const OPT_OUT_CARRIED_STORAGE_KEY = "ade.analytics.opt-out-carried.v1";
 const PREFERENCE_EVENT = "ade:analytics-preference-changed";
-const LANDING_STORAGE_KEY = "ade.analytics.marketing.landing.v1";
 const HUMAN_STORAGE_KEY = "ade.analytics.marketing.human.v1";
 const HUMAN_EVENT = "ade:marketing-visitor-verified";
 const DEFAULT_POSTHOG_HOST = "https://us.i.posthog.com";
@@ -423,8 +424,37 @@ export function installMarketingAnalyticsPreferenceApi(): void {
   });
 }
 
+/**
+ * X ads conversions follow the same rules as the PostHog events: only while
+ * analytics is on (`safePreferenceRead`, the `ade.analytics.enabled.v1`
+ * opt-out and the bot check) and only once the visit is a person's.
+ */
+function xConversionsAllowed(): boolean {
+  return safePreferenceRead() && isMarketingVisitorVerified();
+}
+
+let xSiteVisitSent = false;
+
+/** X's "Site visit" conversion for this page load, sent once a person shows up. */
+function sendXSiteVisit(): void {
+  if (xSiteVisitSent || !hasXSiteVisitTag() || typeof window === "undefined") return;
+  if (xConversionsAllowed()) {
+    xSiteVisitSent = true;
+    trackXSiteVisit();
+    return;
+  }
+  if (!safePreferenceRead()) return;
+  const off = onMarketingVisitorVerified(() => {
+    off();
+    if (xSiteVisitSent || !xConversionsAllowed()) return;
+    xSiteVisitSent = true;
+    trackXSiteVisit();
+  });
+}
+
 export function captureMarketingAppOpened(screen: MarketingScreen): void {
   analytics?.captureAppOpened(screen);
+  sendXSiteVisit();
 }
 
 export function captureMarketingScreen(screen: MarketingScreen): void {
@@ -441,6 +471,7 @@ export function captureMarketingCta(
   position: MarketingCtaPosition,
 ): void {
   analytics?.captureCta(ctaLabel, screen, position);
+  if (xConversionsAllowed()) trackXCtaConversion(ctaLabel);
 }
 
 export function captureMarketingError(errorKind: MarketingErrorKind): void {

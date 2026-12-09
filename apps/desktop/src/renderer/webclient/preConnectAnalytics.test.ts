@@ -219,3 +219,27 @@ describe("preConnectAnalytics human-interaction gate", () => {
     expect(botFetch).toHaveBeenCalledOnce();
   });
 });
+
+describe("preConnectAnalytics sign-up attribution", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.resetModules();
+  });
+
+  // An ad links straight to the web app with its campaign in `daex_src`; a coarse source slug stays a source.
+  it("keeps an ad's daex_src as the campaign, not the source, and the utm values as slugs", async () => {
+    installFakeBrowser(VALID_UA);
+    (window.location as { href: string }).href =
+      "https://app.ade-app.dev/?daex_src=Free-Machines-Ad&utm_source=X&utm_campaign=Free%20Machines%20Ad&keep=1";
+    const mod = await import("./preConnectAnalytics");
+    mod.rememberSignupSourceFromUrl();
+
+    expect(mod.webSignupSource()).toBeNull();
+    expect(mod.webSignupAttribution()).toEqual({
+      campaign: "free-machines-ad",
+      utm_source: "x",
+      utm_campaign: "free-machines-ad",
+    });
+    expect(window.history.replaceState).toHaveBeenCalledWith(null, "", "/?keep=1");
+  });
+});

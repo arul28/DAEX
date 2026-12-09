@@ -26,7 +26,10 @@
  *
  * `signup_surface`, `signup_source` and `signup_entry` come from the client's suggestion in
  * Clerk's `unsafe_metadata` and pass only as values of closed lists
- * (`signupOrigin`); everything else is `unknown`.
+ * (`signupOrigin`); everything else is `unknown`. `signup_campaign` and
+ * `first_utm_source` / `first_utm_medium` / `first_utm_campaign` come from the
+ * same metadata (`daex_signup_campaign`, `daex_signup_utm_*`) and pass only as
+ * slugs (`SIGNUP_CAMPAIGN_SLUG`); anything else is left out.
  *
  * `CLERK_WEBHOOK_SIGNING_SECRET` must be set, and `POSTHOG_PROJECT_TOKEN` for
  * sign-ups. Without them the route answers 503 and Clerk keeps retrying for a
@@ -94,6 +97,21 @@ export const SIGNUP_SOURCES = new Set([
  * `site_cloud_cta` is the home page's "Get a free cloud computer" button.
  */
 export const SIGNUP_ENTRIES = new Set(["site_cloud_cta", "unknown"]);
+/**
+ * An ad campaign's slug (`unsafe_metadata.daex_signup_campaign`, from the
+ * landing's `?daex_src=` or `utm_campaign`, e.g. `free-machines-ad`) and the
+ * first touch's utm values (`daex_signup_utm_*`). Not a closed list, so only a
+ * lowercase slug passes: `[a-z0-9]` words joined by single hyphens, at most 64.
+ */
+export const SIGNUP_CAMPAIGN_SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const SIGNUP_CAMPAIGN_MAX = 64;
+
+/** `value` when it is a campaign slug (case aside), else null. */
+export function signupCampaignSlug(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const slug = value.trim().toLowerCase();
+  return slug.length <= SIGNUP_CAMPAIGN_MAX && SIGNUP_CAMPAIGN_SLUG.test(slug) ? slug : null;
+}
 
 export function isSignupAnalyticsRequest(url: URL): boolean {
   return url.pathname === ROUTE;
@@ -150,7 +168,13 @@ export function signupMethod(data: ClerkUserData | undefined): string {
  * The client only suggests them: a value outside the closed lists, free text
  * included, never reaches PostHog and reads as `unknown`.
  */
-export function signupOrigin(data: ClerkUserData | undefined): { surface: string; source: string; entry: string } {
+export function signupOrigin(data: ClerkUserData | undefined): {
+  surface: string;
+  source: string;
+  entry: string;
+  /** `signup_campaign` and `first_utm_*`, only those that are slugs. */
+  attribution: Record<string, string>;
+} {
   const metadata = typeof data?.unsafe_metadata === "object" && data.unsafe_metadata !== null
     ? data.unsafe_metadata as Record<string, unknown>
     : {};
@@ -160,7 +184,23 @@ export function signupOrigin(data: ClerkUserData | undefined): { surface: string
     surface: pick(metadata.daex_signup_surface, SIGNUP_SURFACES),
     source: pick(metadata.daex_signup_source, SIGNUP_SOURCES),
     entry: pick(metadata.daex_signup_entry, SIGNUP_ENTRIES),
+    attribution: signupAttribution(metadata),
   };
+}
+
+function signupAttribution(metadata: Record<string, unknown>): Record<string, string> {
+  const attribution: Record<string, string> = {};
+  const fields: Array<[string, unknown]> = [
+    ["signup_campaign", metadata.daex_signup_campaign],
+    ["first_utm_source", metadata.daex_signup_utm_source],
+    ["first_utm_medium", metadata.daex_signup_utm_medium],
+    ["first_utm_campaign", metadata.daex_signup_utm_campaign],
+  ];
+  for (const [key, value] of fields) {
+    const slug = signupCampaignSlug(value);
+    if (slug) attribution[key] = slug;
+  }
+  return attribution;
 }
 
 /** The body as text, or null past `MAX_BODY_BYTES`; stops reading once it is over. */
@@ -343,6 +383,7 @@ export async function handleSignupAnalyticsRequest(
         signup_surface: origin.surface,
         signup_source: origin.source,
         signup_entry: origin.entry,
+        ...origin.attribution,
         client: "account",
         interactive: true,
         is_internal: isInternal,
@@ -353,6 +394,7 @@ export async function handleSignupAnalyticsRequest(
           signup_surface: origin.surface,
           signup_source: origin.source,
           signup_entry: origin.entry,
+          ...origin.attribution,
         },
         $geoip_disable: true,
       },

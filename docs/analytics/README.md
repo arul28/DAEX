@@ -67,7 +67,15 @@ and writes `unknown` otherwise. Only the web client knows a source: the
 marketing site adds its stored first touch, as one slug, to links into the web
 app (`?daex_src=`, `apps/web/src/lib/signupSource.ts`), the home page's cloud
 button adds `?daex_entry=site_cloud_cta`, and the web client keeps both until
-the sign-up. Desktop, CLI and iPhone sign-ups that never passed
+the sign-up. An ad's campaign rides along the same way: the site's landing
+`?daex_src=` (e.g. `free-machines-ad`) or `utm_campaign` becomes `?daex_campaign=`
+on links into the web app, with the first touch's `utm_*` (an ad that links
+straight to the web app works too: a `daex_src` that is not a source slug is a
+campaign). The sign-up sends them as `daex_signup_campaign` /
+`daex_signup_utm_*`, and `ade_signed_up` carries them as `signup_campaign` and
+`first_utm_source` / `first_utm_medium` / `first_utm_campaign` (also
+`$set_once`) only when they are lowercase `[a-z0-9-]` slugs of at most 64
+characters. Desktop, CLI and iPhone sign-ups that never passed
 through the web app record the surface only. Sign-ups before 2026-12 and
 reconcile backfills read `unknown` for both.
 
