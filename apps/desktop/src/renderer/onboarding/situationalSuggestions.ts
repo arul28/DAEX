@@ -10,6 +10,7 @@ import {
   nextUnaskedAt,
   subscribeUnaskedBudget,
   unaskedAccountAgeMs,
+  unaskedHeld,
 } from "./unaskedBudget";
 
 /**
@@ -295,9 +296,9 @@ function canClaim(id: AdeSuggestionId, signalKey: string, scopeKey: string | nul
   const kind = current.kinds[id];
   if (kind?.snoozedUntil && now < kind.snoozedUntil) return false;
   if (now - current.lastShownAt < COOLDOWN_MS) return false;
-  // First week: at most one a day. An account of unknown age is treated as an existing one.
+  // First week: at most one a day, and none over a showing that holds the day. An account of unknown age is treated as an existing one.
   const age = unaskedAccountAgeMs(now);
-  if (age !== null && age < FIRST_WEEK_MS && now - lastUnaskedAt() < UNASKED_GAP_MS) return false;
+  if (age !== null && age < FIRST_WEEK_MS && (unaskedHeld() || now - lastUnaskedAt() < UNASKED_GAP_MS)) return false;
   const shownAt = current.shown[shownKey(id, signalKey)];
   if (shownAt === undefined) return true;
   const { repeatAfterMs } = ADE_SUGGESTIONS[id];

@@ -81,7 +81,7 @@ import {
 } from "../ui/MenuSubmenu";
 import { LaneActionsSubmenu } from "./LaneActionsSubmenu";
 import { WorkGroupGlyph } from "./WorkGroupUi";
-import type { SessionWorkGroup } from "../../../shared/workGroups";
+import { sameWorkGroup, type SessionWorkGroup } from "../../../shared/workGroups";
 import { useSessionNotificationMute } from "../activity/useSessionNotificationMute";
 import { WorkManageLaneDialogHost } from "./WorkManageLaneDialogHost";
 import { OpenInSubmenu } from "../ui/OpenInSubmenu";
@@ -1020,7 +1020,7 @@ function SessionContextMenuPanel({
             data-testid="session-menu-work-group"
           >
             {workGroups.map((group) => {
-              const inGroup = session.workGroup?.id === group.id;
+              const inGroup = sameWorkGroup(session.workGroup, group);
               return (
                 <button
                   key={group.id}

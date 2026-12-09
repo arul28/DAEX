@@ -32,6 +32,7 @@ import { authenticateAccount, hasValidBearerAccountToken, readBearerToken } from
 import { handleLinearAgentRequest } from "./linearAgent";
 import {
   handleCustomHookDelivery,
+  handleInboundEmailDomain,
   handleCustomHookForward,
   handleCustomHookRegister,
   handleCustomHookSubscription,
@@ -2171,6 +2172,7 @@ export async function handleRequest(request: Request, env: RelayEnv, ctx?: Execu
   if (url.pathname === "/hooks/events") return await handleListCustomHookEvents(request, env);
   if (url.pathname === "/hooks/ack") return await handleAckCustomHookEvents(request, env);
   if (url.pathname === "/hooks/subscribe") return await handleCustomHookSubscription(request, env);
+  if (url.pathname === "/hooks/email-domain") return handleInboundEmailDomain(request, env);
   const customHook = routeCustomHookDelivery(url.pathname);
   if (customHook) return await handleCustomHookDelivery(request, env, customHook, ctx);
   if (url.pathname === "/cursor/register") return await handleCursorRegister(request, env);

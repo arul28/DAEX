@@ -197,7 +197,14 @@ export type CtoWriteSkillResult = CtoMemorySnapshot & { skill?: CtoSkillFile };
 export type CtoDeleteSkillArgs = { name: string };
 
 /** Undo one change a CTO turn's "Learned" row lists. Only the person may. */
-export type CtoUndoLearnedArgs = { learnId: string; changeId: string };
+export type CtoUndoLearnedArgs = {
+  learnId: string;
+  /** One change of the row, or `CTO_UNDO_ALL_CHANGES` ("*") to put back everything the row changed (a tidy). */
+  changeId: string;
+};
+
+/** `CtoUndoLearnedArgs.changeId` that undoes every change of a row at once. Hosts older than tidy refuse it. */
+export const CTO_UNDO_ALL_CHANGES = "*";
 
 export type CtoUndoLearnedResult = { undone: boolean; note?: string };
 
@@ -1083,10 +1090,73 @@ export type CtoMemorySnapshot = {
    * over-cap text to itself then.
    */
   notesOverflowArchives?: boolean;
+  /** How full the always-injected memory is and what a tidy could take out. Missing from hosts older than tidy. */
+  health?: CtoMemoryHealth;
   updatedAt: string | null;
 };
 
 export type CtoGetMemoryArgs = Record<string, never>;
+
+/* ── Tidy ── */
+
+/** The automatic tidy waits for this many turns the person typed since the last tidy… */
+export const CTO_TIDY_AUTO_MIN_PERSON_TURNS = 12;
+/** …and for memory this full (a share of its cap). Crowded project notes are thinned then too. */
+export const CTO_TIDY_PRESSURE_RATIO = 0.75;
+/** A project note nobody wrote, said again or recalled this many days is stale: a tidy archives it. */
+export const CTO_TIDY_STALE_DAYS = 30;
+
+/**
+ * Memory health: the bytes that ride every turn (rules, project notes, notes
+ * about the person) against their caps, and what a deterministic tidy would
+ * take out now. Reading it runs no model.
+ */
+export type CtoMemoryHealth = {
+  hotBytes: number;
+  hotLimitBytes: number;
+  /** Turns the person typed since the last tidy (activity gate for the automatic one). */
+  personTurnsSinceTidy: number;
+  lastTidyAt: string | null;
+  /** What `tidyMemory` without a model would remove now: 0 bytes means nothing to tidy. */
+  /** `finishedWork`: finished open-work items a tidy would clear (absent from older hosts). */
+  preview: { savedBytes: number; items: number; finishedWork?: number };
+};
+
+/** What started a tidy: the person (Settings or chat), the scout itself when asked, or the activity gate. */
+export type CtoTidyTrigger = "person" | "agent" | "activity";
+
+/**
+ * One tidy, as its "Tidied memory" row shows it. A tidy only takes out:
+ * duplicates, stale notes (to the searchable archive) and long-finished open
+ * work; a model pass may merge lines but its answer is refused unless it is
+ * smaller. `afterBytes <= beforeBytes` always.
+ */
+export type CtoTidySummary = {
+  trigger: CtoTidyTrigger;
+  beforeBytes: number;
+  afterBytes: number;
+  /** Duplicate or merged lines folded into another line. */
+  merged: number;
+  /** Project notes moved to the archive (searchable, recallable). */
+  archived: number;
+  /** Finished open-work items cleared. */
+  clearedWork: number;
+  /** The helper model of the merge pass; absent when no model ran (0 tokens). */
+  model?: string;
+};
+
+export type CtoTidyMemoryArgs = {
+  /** Also run one bounded merge pass on a small helper model. Default false: deterministic only, no tokens. */
+  consolidate?: boolean;
+};
+
+export type CtoTidyMemoryResult = {
+  tidied: boolean;
+  /** Why nothing changed, or what the merge pass decided. */
+  note?: string;
+  summary?: CtoTidySummary;
+  learnId?: string;
+};
 
 /* ── Attention ── */
 

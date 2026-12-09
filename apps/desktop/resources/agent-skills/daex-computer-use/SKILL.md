@@ -428,6 +428,40 @@ line says what happened: granted, declined by the user, or not answered (the
 card was withdrawn). Anything but a grant exits 1, so check the exit code, and
 do not pipe the command into `tail` or `head` without `set -o pipefail`.
 
+## When the person takes over, or you need them
+
+The person can press **Take over** on any tool of your chat (the lane screen,
+the browser, the iOS Simulator or DAEX Cloud iPhone, the Android emulator), on
+the desktop, the web client or the phone. From then on DAEX refuses every
+agent action on that tool with `human_hold_active` until they press **Done —
+hand back**. A screen, simulator or emulator hold also stops the other chats
+in the lane; a browser hold stops only your chat. Every provider is stopped the
+same way: the refusal comes from DAEX, not from your harness.
+
+- Do not retry, and do not reach for another surface (raw `xcrun`, `adb`,
+  `osascript`, another browser) to get around a hold.
+- Run `"$DAEX_CLI_PATH" ui wait --text`. It blocks without a turn or tokens
+  and prints the person's note when they hand back. Then observe again before
+  you act: the screen may have changed.
+- When the next step is the person's (a permission prompt, a password, a
+  CAPTCHA, a hardware key), hand the tool over instead of asking in chat:
+
+```bash
+"$DAEX_CLI_PATH" ui handoff screen --reason "Approve the Screen Recording prompt" --text
+"$DAEX_CLI_PATH" ui handoff apple --reason "Sign in with your Apple ID" --timeout 20m --text
+"$DAEX_CLI_PATH" ui handoff android --reason "Solve the CAPTCHA" --text
+"$DAEX_CLI_PATH" ui handoff browser --reason "Sign in to staging" --text   # = daex browser handoff
+```
+
+  The hand-off raises the chat's hand ("Needs you", a phone alert) and puts a
+  card in the chat with **Take over**. The command waits for the hand-back by
+  default (15 minutes; `--timeout` up to 2h) and prints the note; `--no-wait`
+  returns at once (then `ui wait` later). If you find another way, withdraw it
+  with `ui cancel-handoff`. Never hand a tool back yourself: only the person can.
+  Hand over only a tool you have open, at the step the person must do: a
+  hand-off of a screen or device you have not opened is refused (there would
+  be nothing for them to use). Ask in the chat when they must act elsewhere.
+
 ## Rules that will bite you
 
 - **A backend the user asked for is a requirement.** If the user names a

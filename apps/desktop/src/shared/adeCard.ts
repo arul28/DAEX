@@ -27,6 +27,7 @@
 
 import { buildDeeplink, type DeeplinkTarget } from "./deeplinks";
 import type { AppNavigationTarget } from "./types/core";
+import type { ToolHoldEndedBy, ToolHoldKind, ToolHoldOrigin, ToolHoldPhase } from "./types/toolHolds";
 
 /** No `danger`. Failure is amber. See the module comment. */
 export type AdeCardTone = "neutral" | "accent" | "success" | "warning";
@@ -63,6 +64,8 @@ export type AdeCardVariant =
    * run.
    */
   | "mcp_app"
+  /** A chat's tool in a person's hands: an agent's hand-off or a person's take-over (`./types/toolHolds.ts`). */
+  | "tool_handoff"
   | (string & {});
 
 /** Semantic row glyph. Surfaces map these to their own icon vocabulary. */
@@ -151,6 +154,26 @@ export type AdeCardPayload = {
   stale?: boolean;
   /** Rows the emitter dropped to keep the card short. Rendered as `+N more`. */
   rowsTruncated?: number;
+  /** On `tool_handoff` and `browser_login_handoff`: which hold the card is, so a surface can take it over or hand it back. */
+  toolHold?: AdeCardToolHold | null;
+};
+
+/** A `tool_handoff` card's hold (`./types/toolHolds.ts`), flat so every client decodes it without that module. */
+export type AdeCardToolHold = {
+  holdId: string;
+  kind: ToolHoldKind;
+  origin: ToolHoldOrigin;
+  /** `ended` once the card is terminal. */
+  phase: ToolHoldPhase | "ended";
+  reason: string | null;
+  laneId: string | null;
+  startedAt: string;
+  takenAt: string | null;
+  expiresAt: string;
+  endedBy: ToolHoldEndedBy | null;
+  note: string | null;
+  /** A browser sign-in hand-off's tab (`browser_login_handoff`): its hand back is the desktop's own. */
+  tabId?: string | null;
 };
 
 export const ADE_CARD_TONES: readonly AdeCardTone[] = ["neutral", "accent", "success", "warning"];
@@ -175,6 +198,7 @@ export const KNOWN_ADE_CARD_VARIANTS: readonly AdeCardVariant[] = [
   "cloud_disk_grow",
   "cloud_disk_limit",
   "cloud_lane_action",
+  "tool_handoff",
 ];
 
 export function isKnownAdeCardVariant(variant: string | null | undefined): boolean {

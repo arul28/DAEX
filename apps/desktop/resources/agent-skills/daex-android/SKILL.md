@@ -246,6 +246,14 @@ must share it, take a lease first:
 The lease is advisory: it works only when every agent uses it. Renew with
 `lease renew --token <t>` before `--ttl` ends. It ends when its chat ends.
 
+A person can also take the emulator: **Take over** on its pane, in any DAEX
+client. Then every `android` action that drives it fails with
+`human_hold_active` for every chat in the lane, lease or not. Do not retry;
+run `"$A" ui wait --text`, which prints their hand-back note, and observe again.
+To give them a step only they can do (a CAPTCHA, a Google sign-in):
+`"$A" android handoff --reason "Solve the CAPTCHA" --text` (waits for the
+hand-back; `--no-wait` to return at once).
+
 ## A second device beside the lane's
 
 The lane's device is the one `status` shows: it streams, records, runs the
@@ -276,7 +284,8 @@ replacing the lane's one:
 machines; `daex devices use "android@<machine>"` picks one, then the plain
 `android` commands act on it (`--machine <name>` for one command). It runs
 your code there: `install`/`launch` with `--gradle` or `--apk`, `preview` and
-`test` send your uncommitted changes first. An APK that git ignores does not
+`test` send your uncommitted changes first (`--code as-is` sends nothing and
+runs whatever commit the copy there is on). An APK that git ignores does not
 travel: use `--gradle`. Proof lands in this chat's drawer. Flags, long builds,
 turn end and cleanup: daex-computer-use `references/other-machines.md`.
 

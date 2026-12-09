@@ -207,6 +207,35 @@ function elementLine(element: ScreenElement): string {
   ].filter(Boolean).join(" ");
 }
 
+/**
+ * The elements of a screen read back from its text (`elementLine`'s lines:
+ * `kind "label" #id state @x,y`), enough to find a step's element by label or
+ * id. A line that names no point is skipped.
+ */
+export function parseScreenText(text: string): ScreenElement[] {
+  const elements: ScreenElement[] = [];
+  for (const line of text.split("\n")) {
+    const at = /@(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)\s*$/.exec(line.trim());
+    if (!at) continue;
+    const quoted = (raw: string | undefined): string | null => {
+      if (raw === undefined) return null;
+      try {
+        return JSON.parse(raw) as string;
+      } catch {
+        return null;
+      }
+    };
+    const kind = /^\s*([a-z-]+)/i.exec(line)?.[1] ?? "";
+    const label = quoted(/^\s*[a-z-]+\s+("(?:[^"\\]|\\.)*")/i.exec(line)?.[1]) ?? "";
+    const idMatch = /\s#("(?:[^"\\]|\\.)*"|[^\s"]+)/.exec(line)?.[1];
+    const id = idMatch === undefined ? null : idMatch.startsWith('"') ? quoted(idMatch) : idMatch;
+    const x = Number(at[1]);
+    const y = Number(at[2]);
+    elements.push({ kind, label, id, value: null, state: /\sdisabled\s/.test(` ${line} `) ? ["disabled"] : [], x, y, frame: { x, y, width: 0, height: 0 }, traits: [] });
+  }
+  return elements;
+}
+
 /** The whole screen as text, or the elements whose words hold `find`. */
 export function screenText(screen: Screen, find?: string): string {
   const head = `${screen.app ? `app ${JSON.stringify(screen.app)} ` : ""}screen ${screen.width}x${screen.height} (points)`;

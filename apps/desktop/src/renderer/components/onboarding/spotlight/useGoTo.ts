@@ -17,6 +17,8 @@ import { onDraftPage } from "../tour/onboardingTourSteps";
  *   project.
  *
  * - a tab of its own (`"/bots"`), with or without a project.
+ * - Settings with no project open: Settings on its own, as the Settings
+ *   button opens it then.
  *
  * The rest but Home needs an open project; with none, it goes Home, where the
  * projects are.
@@ -26,9 +28,16 @@ export type GoToDestination = "home" | "draft" | `/${string}`;
 /** Scouts, Browser and Music are tabs of their own; Home lives behind the project route. */
 const MACHINE_ROUTE = /^\/(bots|chats|browser|music|account|hub)(\/|$)/;
 
+const SETTINGS_ROUTE = /^\/settings([/?#]|$)/;
+
 /** A tab of its own, which opens with or without a project. */
 export function isMachineRoute(destination: GoToDestination): boolean {
   return MACHINE_ROUTE.test(destination);
+}
+
+/** A place that opens with no project: a tab of its own, or Settings (on its own then). */
+export function opensWithoutProject(destination: GoToDestination): boolean {
+  return isMachineRoute(destination) || SETTINGS_ROUTE.test(destination);
 }
 const WORK_ROUTE = /^\/work(\/|$)/;
 
@@ -78,6 +87,12 @@ export function useGoTo(): (destination: GoToDestination) => void {
       return;
     }
     const store = useAppStore.getState();
+    if (!store.project?.rootPath && SETTINGS_ROUTE.test(destination)) {
+      store.cancelNewTab();
+      store.setStandaloneSettingsOpen(true);
+      navigate(destination);
+      return;
+    }
     // Home, or nowhere else to go yet: every other place needs a project.
     if (destination === "home" || store.project == null) {
       store.openNewTab();

@@ -500,12 +500,19 @@ func parseWorkChatTranscript(_ raw: String) -> [WorkChatEnvelope] {
           event = .unknown(type: type)
         }
       case "cto_learned":
-        // Changes this build can't read are dropped; a row with none draws nothing.
+        // Changes this build can't read are dropped; a row with none draws nothing,
+        // except a tidy, which may only have cleared finished open work.
         let changes = ((eventDict["changes"] as? [Any]) ?? []).compactMap { item in
           (item as? [String: Any]).flatMap(CtoLearnedChange.init(json:))
         }
-        if let learnId = nonEmptyTrimmed(optionalString(eventDict["learnId"])), !changes.isEmpty {
-          event = .ctoLearned(learnId: learnId, changes: changes, turnId: turnId)
+        let tidy = (eventDict["tidy"] as? [String: Any]).flatMap(CtoTidySummary.init(json:))
+        if let learnId = nonEmptyTrimmed(optionalString(eventDict["learnId"])), !changes.isEmpty || tidy != nil {
+          event = .ctoLearned(
+            learnId: learnId,
+            changes: changes,
+            turnId: turnId,
+            tidy: tidy
+          )
         } else {
           event = .unknown(type: type)
         }
@@ -1330,6 +1337,8 @@ func parseWorkChatTranscript(_ raw: String) -> [WorkChatEnvelope] {
         if let bot = WorkBotAuthor(metadata: metadata) {
           parsed.userMessageBotAuthor = bot
         }
+        parsed.userMessageProvenance = WorkChatProvenance(metadata: metadata)
+        parsed.userMessageSentThroughMcp = metadata["remoteMcp"] is [String: Any]
         if let author = metadata["author"] as? [String: Any], (author["kind"] as? String) == "guest" {
           parsed.userMessageGuestAuthorName = ((author["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         }
@@ -1369,6 +1378,9 @@ private func workSpawnCompletionEvent(
         let completion = container["spawnCompletion"] as? [String: Any],
         let childSessionId = optionalString(completion["childSessionId"])
   else { return nil }
+  // A scout's answer to an ask carries `spawnCompletion` too: it stays a
+  // message, so its ask card (`workScoutAskReplies`) reads the reply.
+  if container["botReply"] is [String: Any] { return nil }
   let spawnKind = optionalString(completion["spawnKind"])
   if !includePeer, spawnKind == "peer" { return nil }
   let status = optionalString(completion["status"]) ?? "completed"

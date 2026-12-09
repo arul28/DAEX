@@ -4,8 +4,11 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import {
+  checkDestructiveKvDbMigrationsDiff,
+  checkIosMinimumConsistency,
   checkLinuxBrowserLists,
   checkNoSubAppSelfInstall,
+  checkPackagedAdeCliHelp,
   checkRootInstructions,
   checkWorkArtifacts,
 } from "./check-repo-invariants.mjs";
@@ -92,5 +95,130 @@ describe("check-repo-invariants", () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("requires apps/desktop/resources/ade-cli-help.txt to be packaged in build.extraResources", () => {
+    const dir = makeTempDir();
+    try {
+      fs.mkdirSync(path.join(dir, "apps/desktop/resources"), { recursive: true });
+      fs.writeFileSync(path.join(dir, "apps/desktop/resources/ade-cli-help.txt"), "# help\n");
+      fs.writeFileSync(
+        path.join(dir, "apps/desktop/package.json"),
+        JSON.stringify({ name: "ade-desktop", build: { extraResources: [] } }),
+      );
+      assert.ok(checkPackagedAdeCliHelp(dir).some((e) => e.includes("ade-cli-help.txt")));
+
+      fs.writeFileSync(
+        path.join(dir, "apps/desktop/package.json"),
+        JSON.stringify({
+          name: "ade-desktop",
+          build: { extraResources: [{ from: "resources/ade-cli-help.txt", to: "resources/ade-cli-help.txt" }] },
+        }),
+      );
+      assert.deepEqual(checkPackagedAdeCliHelp(dir), []);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("checks iOS minimum version/build against the Xcode project", () => {
+    const dir = makeTempDir();
+    try {
+      const compat = path.join(dir, "apps/desktop/src/shared/syncMobileCompatibility.ts");
+      const pbx = path.join(dir, "apps/ios/ADE.xcodeproj/project.pbxproj");
+      fs.mkdirSync(path.dirname(compat), { recursive: true });
+      fs.mkdirSync(path.dirname(pbx), { recursive: true });
+      fs.writeFileSync(pbx, "MARKETING_VERSION = 1.1.12;\nCURRENT_PROJECT_VERSION = 5;\n");
+      fs.writeFileSync(
+        compat,
+        'export const MIN_SUPPORTED_MOBILE_APP_VERSION = "1.1.12";\nexport const MIN_SUPPORTED_MOBILE_APP_BUILD = 5;\n',
+      );
+      assert.deepEqual(checkIosMinimumConsistency(dir), []);
+
+      fs.writeFileSync(
+        compat,
+        'export const MIN_SUPPORTED_MOBILE_APP_VERSION = "1.1.13";\nexport const MIN_SUPPORTED_MOBILE_APP_BUILD = 1;\n',
+      );
+      assert.ok(checkIosMinimumConsistency(dir).some((e) => e.includes("exceeds")));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("flags destructive kvDb.ts DDL added without raising DB_COMPAT_LEVEL", () => {
+    const compat1 = "export const DB_COMPAT_LEVEL = 1;\n";
+    const compat2 = "export const DB_COMPAT_LEVEL = 2;\n";
+
+    // Additive nullable/defaulted column is fine at level 1.
+    const additiveDiff = '+  safeAddColumn(db, "alter table lanes add column note text");\n+  safeAddColumn(db, "alter table lanes add column flag integer not null default 0");\n';
+    assert.deepEqual(
+      checkDestructiveKvDbMigrationsDiff({ kvDbDiff: additiveDiff, releaseCompatBefore: compat1, releaseCompatAfter: compat1 }),
+      [],
+    );
+
+    // Dropping a column or adding NOT NULL without DEFAULT fails when DB_COMPAT_LEVEL is unchanged.
+    const destructiveDiff = '+  db.run("ALTER TABLE lanes DROP COLUMN old_col");\n+  db.run("ALTER TABLE lanes ADD COLUMN req text NOT NULL");\n';
+    const flagged = checkDestructiveKvDbMigrationsDiff({
+      kvDbDiff: destructiveDiff,
+      releaseCompatBefore: compat1,
+      releaseCompatAfter: compat1,
+    });
+    assert.equal(flagged.length, 2);
+    assert.match(flagged[0], /DROP COLUMN/);
+    assert.match(flagged[1], /NOT NULL/);
+
+    // Multiline SQL destructive DDL must also be caught when DB_COMPAT_LEVEL is unchanged.
+    const multilineDiff = [
+      "+  db.run(`",
+      "+    ALTER TABLE lanes",
+      "+      DROP COLUMN old_col",
+      "+  `);",
+    ].join("\n");
+    const multilineFlagged = checkDestructiveKvDbMigrationsDiff({
+      kvDbDiff: multilineDiff,
+      releaseCompatBefore: compat1,
+      releaseCompatAfter: compat1,
+    });
+    assert.equal(multilineFlagged.length, 1);
+    assert.match(multilineFlagged[0], /DROP COLUMN/);
+
+    // Quoted SQL table/column identifiers must also be caught.
+    const quotedDiff = [
+      '+  db.run(\'ALTER TABLE "lanes" DROP COLUMN "old_col"\');',
+      '+  db.run(\'ALTER TABLE "lanes" RENAME TO "lanes_v2"\');',
+      '+  db.run(\'ALTER TABLE "lanes" ADD COLUMN "req" text NOT NULL\');',
+    ].join("\n");
+    const quotedFlagged = checkDestructiveKvDbMigrationsDiff({
+      kvDbDiff: quotedDiff,
+      releaseCompatBefore: compat1,
+      releaseCompatAfter: compat1,
+    });
+    assert.equal(quotedFlagged.length, 3);
+
+    // Partial multiline template additions (backticks outside zero-context diff) must also be caught.
+    const partialTemplateDiff = [
+      '+  DROP TABLE IF EXISTS "old_table";',
+      '+  ALTER TABLE "lanes"',
+      '+    DROP COLUMN "old_col";',
+    ].join("\n");
+    const partialFlagged = checkDestructiveKvDbMigrationsDiff({
+      kvDbDiff: partialTemplateDiff,
+      releaseCompatBefore: compat1,
+      releaseCompatAfter: compat1,
+    });
+    assert.equal(partialFlagged.length, 2);
+
+    // Raising DB_COMPAT_LEVEL in the same diff satisfies the check.
+    assert.deepEqual(
+      checkDestructiveKvDbMigrationsDiff({ kvDbDiff: destructiveDiff, releaseCompatBefore: compat1, releaseCompatAfter: compat2 }),
+      [],
+    );
+
+    // Explicit db-compat-exempt comment skips staging-table drops.
+    const exemptDiff = '+  db.run("DROP TABLE IF EXISTS tmp_stage"); // db-compat-exempt: scratch staging table\n';
+    assert.deepEqual(
+      checkDestructiveKvDbMigrationsDiff({ kvDbDiff: exemptDiff, releaseCompatBefore: compat1, releaseCompatAfter: compat1 }),
+      [],
+    );
   });
 });

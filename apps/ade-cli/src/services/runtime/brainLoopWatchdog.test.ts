@@ -118,6 +118,61 @@ describe("brainLoopWatchdog", () => {
     });
   });
 
+  it("treats a Linux suspend/resume (wall clock jumped while monotonic paused) as sleep", () => {
+    expect(evaluateInWorker({
+      nowWallMs: 3_666_000,
+      nowMonotonicMs: 8_215,
+      lastHeartbeatWallMs: 1_000,
+      lastHeartbeatMonotonicMs: 1_000,
+      previousCheckWallMs: 2_000,
+      previousCheckMonotonicMs: 2_000,
+      thresholdMs: 30_000,
+      checkIntervalMs: 5_000,
+    })).toEqual({
+      blocked: false,
+      blockedMs: 7_215,
+      slept: true,
+      sleepGapMs: 3_664_000,
+    });
+  });
+
+  it("credits accumulated off-CPU worker pauses during VM thaw without masking real wedges", () => {
+    // 31 s since last heartbeat, 25 s of which the worker thread itself was off the CPU.
+    expect(evaluateInWorker({
+      nowWallMs: 35_000,
+      nowMonotonicMs: 35_000,
+      lastHeartbeatWallMs: 4_000,
+      lastHeartbeatMonotonicMs: 4_000,
+      previousCheckWallMs: 34_000,
+      previousCheckMonotonicMs: 34_000,
+      thresholdMs: 30_000,
+      checkIntervalMs: 1_000,
+      workerPausedSinceHeartbeatMs: 25_000,
+    })).toEqual({
+      blocked: false,
+      blockedMs: 6_000,
+      slept: false,
+      sleepGapMs: 0,
+    });
+    // Still kills once 30 s of running time elapse after those pauses.
+    expect(evaluateInWorker({
+      nowWallMs: 60_000,
+      nowMonotonicMs: 60_000,
+      lastHeartbeatWallMs: 4_000,
+      lastHeartbeatMonotonicMs: 4_000,
+      previousCheckWallMs: 59_000,
+      previousCheckMonotonicMs: 59_000,
+      thresholdMs: 30_000,
+      checkIntervalMs: 1_000,
+      workerPausedSinceHeartbeatMs: 25_000,
+    })).toEqual({
+      blocked: true,
+      blockedMs: 31_000,
+      slept: false,
+      sleepGapMs: 0,
+    });
+  });
+
   // The verdict for a lag, from what the main thread observed plus how long the
   // worker thread was also late inside that lag.
   it.each([

@@ -460,12 +460,14 @@ function wakeChainRow(
  * The timeline with every wake chain applied, on rows the turn fold already
  * produced. The chain row takes the place of its first check; a closed chain
  * drops the checks it stands for, an open one shows them under it.
+ * `keepVisible`: a row a closed chain still shows (an ask's handoff card).
  */
 export function applyWakeChains(
   rows: ChatTranscriptGroupedEnvelope[],
   chains: readonly WakeChain[],
   openIds: ReadonlySet<string>,
   previousChainRows?: ReadonlyMap<string, ChatTranscriptGroupedEnvelope>,
+  keepVisible?: (row: ChatTranscriptGroupedEnvelope) => boolean,
 ): ChatTranscriptGroupedEnvelope[] {
   if (!chains.length) return rows;
   const chainByKey = new Map<string, WakeChain>();
@@ -493,7 +495,7 @@ export function applyWakeChains(
       placed.add(chain.chainId);
       out.push(wakeChainRow(chain, previousChainRows));
     }
-    if (openIds.has(chain.chainId)) out.push(row);
+    if (openIds.has(chain.chainId) || keepVisible?.(row)) out.push(row);
   }
   return out;
 }

@@ -10,6 +10,10 @@
 // the same base and still read as Beta (updateTrack.ts looks only at the first
 // prerelease identifier).
 
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
 export const STABLE_TAG = /^v(\d+)\.(\d+)\.(\d+)$/;
 export const BETA_TAG = /^v(\d+)\.(\d+)\.(\d+)-beta\.(\d+)$/;
 export const PREVIEW_TAG = /^v(\d+)\.(\d+)\.(\d+)-beta\.0\.preview\.(\d+)$/;
@@ -17,7 +21,9 @@ export const BETA_FEED_TAG = "beta-feed";
 
 /** Minimum gap between two scheduled betas, so a busy day yields a few builds, not dozens. */
 export const BETA_MIN_GAP_MS = 3 * 60 * 60 * 1000;
-export const BETA_KEEP = 10;
+/** Keep at least this many published betas AND anything published within BETA_MIN_AGE_MS. */
+export const BETA_KEEP = 25;
+export const BETA_MIN_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 export const PREVIEW_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 /**
@@ -226,6 +232,17 @@ function mergedPullRequest({ subject, body }) {
   return squash ? { number: squash[1], title: line, line } : null;
 }
 
+function collectPullRequestLines(commits, seen = new Set()) {
+  const lines = [];
+  for (const commit of commits ?? []) {
+    const pr = mergedPullRequest(commit);
+    if (!pr || /^docs\(release\)/i.test(pr.title) || seen.has(pr.number)) continue;
+    seen.add(pr.number);
+    lines.push(`- ${pr.line}`);
+  }
+  return lines;
+}
+
 /**
  * Release notes: one "- <PR title> (#N)" line per merged PR, from squash
  * subjects and merge commits (see mergedPullRequest). `commits` are
@@ -236,14 +253,7 @@ export function releaseNotes({ commits, previousTag, sha, preview }) {
   if (preview) {
     return `Preview build of ${preview} (${sha}) for one-time tests. It is never offered as an update.\n`;
   }
-  const lines = [];
-  const seen = new Set();
-  for (const commit of commits) {
-    const pr = mergedPullRequest(commit);
-    if (!pr || /^docs\(release\)/i.test(pr.title) || seen.has(pr.number)) continue;
-    seen.add(pr.number);
-    lines.push(`- ${pr.line}`);
-  }
+  const lines = collectPullRequestLines(commits);
   const header = `Beta build of main at ${sha}.`;
   const since = previousTag ? `Changes since ${previousTag}:` : "Changes:";
   const body = lines.length > 0 ? lines.join("\n") : "- No pull requests merged in this range.";
@@ -251,31 +261,90 @@ export function releaseNotes({ commits, previousTag, sha, preview }) {
 }
 
 /**
+ * Rolled-up beta notes across every beta of the current cycle since `stableTag`.
+ * `slices` are `{ tag, commits }` newest first, where each `commits` array holds
+ * first-parent `{ subject, body }` records for that beta step. Emits one
+ * `## <beta tag>` section per non-empty step so `write-beta-changelog.mjs` and
+ * the app's `releaseNotesDigest` can slice the exact range for users who skip
+ * intermediate betas (e.g. beta.1 -> beta.4) or jump from stable -> beta.4.
+ */
+export function betaRollupNotes({ tag, sha, stableTag = null, slices = [] }) {
+  const seen = new Set();
+  const sections = [];
+  for (const slice of slices) {
+    const lines = collectPullRequestLines(slice.commits, seen);
+    if (lines.length > 0) {
+      sections.push(`## ${slice.tag}\n\n${lines.join("\n")}`);
+    }
+  }
+  const header = `Beta build of main at ${sha}.`;
+  const since = stableTag ? `Changes since ${stableTag}:` : `Changes in ${tag}:`;
+  const body = sections.length > 0 ? sections.join("\n\n") : "- No pull requests merged in this range.";
+  return `${header}\n\n${since}\n\n${body}\n`;
+}
+
+/**
+ * Normalizes a list of pinned release tags or bare versions into a Set of
+ * `v`-prefixed tag names.
+ */
+export function normalizePinnedTags(pinnedTags) {
+  const out = new Set();
+  if (!pinnedTags) return out;
+  for (const raw of pinnedTags) {
+    const trimmed = String(raw ?? "").trim();
+    if (!trimmed) continue;
+    out.add(trimmed.startsWith("v") ? trimmed : `v${trimmed}`);
+  }
+  return out;
+}
+
+/**
  * Which beta and preview releases (and bare tags) to delete. Never returns a
  * stable tag or beta-feed: only BETA_TAG / PREVIEW_TAG names are eligible.
  *
- * Kept: the newest BETA_KEEP published betas, any beta whose commit is also a
- * stable release's commit (that stable was promoted from it), the tag this run
- * just published, and previews younger than seven days.
+ * Kept: the newest BETA_KEEP (25) published betas, every published beta
+ * younger than BETA_MIN_AGE_MS (7 days), every tag in `pinnedTags` (active
+ * rollout ring pins), any beta whose commit is also a stable release's commit
+ * (that stable was promoted from it), the tag this run just published, and
+ * previews younger than seven days.
  */
-export function prunePlan({ releases, tagCommits, now, currentTag, keep = BETA_KEEP }) {
+export function prunePlan({
+  releases,
+  tagCommits,
+  now,
+  currentTag,
+  keep = BETA_KEEP,
+  minAgeMs = BETA_MIN_AGE_MS,
+  pinnedTags = [],
+}) {
   const byTag = new Map(releases.map((release) => [release.tag, release]));
   const allTags = new Set([...Object.keys(tagCommits), ...byTag.keys()]);
   const stableCommits = new Set(
     Object.entries(tagCommits).filter(([tag]) => isStableTag(tag)).map(([, commit]) => commit),
   );
+  const pinnedSet = normalizePinnedTags(pinnedTags);
   const publishedBetas = sortBetaTagsDescending(
     [...allTags].filter((tag) => byTag.has(tag) && !byTag.get(tag).draft),
   );
   const kept = new Set(publishedBetas.slice(0, keep));
+  const minAgeDays = Math.round(minAgeMs / (24 * 60 * 60 * 1000));
   const plan = [];
   for (const tag of [...allTags].sort()) {
     if (tag === currentTag) continue;
+    if (pinnedSet.has(tag)) continue;
     const release = byTag.get(tag) ?? null;
     if (isBetaTag(tag)) {
       if (kept.has(tag)) continue;
+      if (release && !release.draft) {
+        const published = Date.parse(release.publishedAt ?? release.createdAt ?? "");
+        if (Number.isFinite(published) && now - published < minAgeMs) continue;
+      }
       if (tagCommits[tag] && stableCommits.has(tagCommits[tag])) continue;
-      const reason = !release ? "orphan beta tag" : release.draft ? "unpublished beta draft" : `older than the newest ${keep} betas`;
+      const reason = !release
+        ? "orphan beta tag"
+        : release.draft
+          ? "unpublished beta draft"
+          : `older than the newest ${keep} betas and ${minAgeDays} days`;
       plan.push({ tag, hasRelease: Boolean(release), reason });
     } else if (isPreviewTag(tag)) {
       // A bare preview tag has no date to judge it by; leave it.
@@ -342,4 +411,38 @@ export function readReleases(runGh, repo) {
     "api", `repos/${repo}/releases?per_page=100`, "--paginate",
     "--jq", ".[] | {tag: .tag_name, draft, prerelease, publishedAt: .published_at, createdAt: .created_at}",
   ]).split("\n").filter(Boolean).map((line) => JSON.parse(line));
+}
+
+/** First-parent `{ subject, body }` commits between `fromCommit` and `toCommit`. */
+export function readFirstParentCommits(runGit, fromCommit, toCommit) {
+  const range = fromCommit ? `${fromCommit}..${toCommit}` : toCommit;
+  return runGit(["log", "--first-parent", "--format=%s%x1f%b%x1e", "-n", "500", range])
+    .split("\x1e")
+    .map((record) => record.replace(/^\s+/, ""))
+    .filter(Boolean)
+    .map((record) => {
+      const [subject, body = ""] = record.split("\x1f");
+      return { subject, body };
+    });
+}
+
+function canonicalScriptPath(filePath) {
+  const resolved = path.resolve(filePath);
+  let canonical = resolved;
+  try {
+    canonical = fs.realpathSync.native(resolved);
+  } catch {
+    // Fall back to resolved path when target is synthetic or missing.
+  }
+  return process.platform === "win32" ? canonical.toLowerCase() : canonical;
+}
+
+/**
+ * Windows- and symlink-safe direct-execution check (`argv[1] === import.meta.url`).
+ * Normalizes symlinks/junctions and folds case on Windows so drive-letter casing
+ * differences never cause a CLI script to silently no-op.
+ */
+export function isDirectExecution(importMetaUrl) {
+  if (!process.argv[1]) return false;
+  return canonicalScriptPath(process.argv[1]) === canonicalScriptPath(fileURLToPath(importMetaUrl));
 }

@@ -1,4 +1,4 @@
-import { ChatCenteredText } from "@phosphor-icons/react";
+import { Camera, ChatCenteredText } from "@phosphor-icons/react";
 import type { AnnouncementPageProps } from "../announcementPages";
 import { WhatsNewFeature } from "./WhatsNewFeature";
 import video from "./assets/media-comments.mp4";
@@ -9,9 +9,12 @@ export default function MediaCommentsAnnouncement({ close }: AnnouncementPagePro
   return (
     <WhatsNewFeature
       close={close}
-      place={{ icon: <ChatCenteredText size={17} weight="fill" />, name: "Chat" }}
-      headline="Comment on screenshots and videos."
+      place={{ icon: <ChatCenteredText weight="fill" />, name: "Chat" }}
+      headline="Comment on *screenshots and videos*."
       sentence="Hover an image or video in a reply to comment on it, or add it to your next message."
+      callouts={[
+        { spot: "top-left", icon: <Camera weight="fill" />, title: "Hover to comment", detail: "On any image or video" },
+      ]}
       action={{ tipId: "comments", label: "Try it" }}
       recording={{
         video,

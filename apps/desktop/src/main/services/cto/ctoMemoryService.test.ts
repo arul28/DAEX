@@ -645,3 +645,131 @@ describe("ctoMemoryService linked open work", () => {
     service.close();
   });
 });
+
+describe("ctoMemoryService tidy: only ever smaller, undo puts back every byte", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const note = (label: string) => `${label} ${Array.from({ length: 12 }, (_, k) => `${label}w${k}`).join(" ")}`;
+
+  /** Rules with a near-duplicate, notes with a near-duplicate and two notes nobody used for 60 days. */
+  function seed(service: ReturnType<typeof createCtoMemoryService>, now: Date) {
+    vi.setSystemTime(new Date(now.getTime() - 60 * 24 * 60 * 60 * 1000));
+    service.writeNotes("project", [note("stale1"), note("stale2")].map((line) => `- ${line}`).join("\n"));
+    vi.setSystemTime(now);
+    service.writeNotes("rules", [
+      "- Run the iOS tests on the iPhone 17 simulator — older ones lack the runtime.",
+      "- Run iOS tests on the iPhone 17 simulator — older ones lack the iOS 26 runtime.",
+      "- Never push to main — main is protected.",
+      // Close in wording, different in meaning: a number decides, so both stay.
+      "- Use Node 20 for production builds.",
+      "- Use Node 22 for production builds.",
+    ].join("\n") + "\n");
+    expect(service.remember({ note: note("fresh") })).toMatchObject({ ok: true, saved: true });
+    // Written by hand, so the near-duplicate check of `remember` does not stop it.
+    const current = service.readNotes("project");
+    service.writeNotes("project", `${current}- ${note("fresh")} extra\n`);
+  }
+
+  it("shrinks rules and notes, archives what left, and Undo all restores the exact bytes and blocks a redo", async () => {
+    vi.useFakeTimers();
+    const { service } = createFixture();
+    const now = new Date("2026-12-01T09:00:00.000Z");
+    seed(service, now);
+    const before = { rules: service.readRules(), notes: service.readNotes("project") };
+    const merge = vi.fn();
+
+    const outcome = await service.tidy({ trigger: "person", sessionId: "chat-1" });
+    expect(merge).not.toHaveBeenCalled();
+    expect(outcome.tidied).toBe(true);
+    if (!outcome.tidied) return;
+    expect(outcome.summary.afterBytes).toBeLessThan(outcome.summary.beforeBytes);
+    expect(outcome.summary.model).toBeUndefined();
+    expect(Buffer.byteLength(service.readRules())).toBeLessThan(Buffer.byteLength(before.rules));
+    expect(Buffer.byteLength(service.readNotes("project"))).toBeLessThan(Buffer.byteLength(before.notes));
+    expect(service.readNotes("project")).not.toContain("stale1");
+    expect(service.readRules()).toContain("Never push to main");
+    expect(service.readRules()).toContain("Use Node 20 for production builds.");
+    expect(service.readRules()).toContain("Use Node 22 for production builds.");
+    // What left is searchable, not deleted.
+    expect(service.searchArchive({ query: "stale1w3" }).entries.map((entry) => entry.text)).toContain(note("stale1"));
+    expect(outcome.payload.tidy).toEqual(outcome.summary);
+
+    const undone = service.undoLearned({ learnId: outcome.payload.learnId, changeId: "*" });
+    expect(undone.ok).toBe(true);
+    expect(service.readRules()).toBe(before.rules);
+    expect(service.readNotes("project")).toBe(before.notes);
+    // Back in the notes, so no longer listed as archived.
+    expect(service.searchArchive({ query: "stale1w3" }).entries).toHaveLength(0);
+
+    // The next tidy leaves the lines the person put back alone.
+    const again = await service.tidy({ trigger: "person" });
+    expect(again.tidied).toBe(false);
+    expect(service.readRules()).toBe(before.rules);
+    expect(service.readNotes("project")).toBe(before.notes);
+  });
+
+  it("refuses a merge answer that grows memory or invents a line, and keeps one that only shrinks", async () => {
+    vi.useFakeTimers();
+    const { service } = createFixture();
+    vi.setSystemTime(new Date("2026-12-01T09:00:00.000Z"));
+    service.writeNotes("rules", [
+      "- Use pnpm for installs — the lockfile is pnpm's.",
+      "- Prefer small PRs — reviews go faster.",
+    ].join("\n") + "\n");
+    const rules = service.readRules();
+
+    const bigger = await service.tidy({
+      trigger: "person",
+      merge: async () => ({ model: "small", answer: { rules: [`${rules.trim()} and much much more text that grows it`], notes: [] } }),
+    });
+    expect(bigger.tidied).toBe(false);
+    expect(service.readRules()).toBe(rules);
+
+    const invented = await service.tidy({
+      trigger: "person",
+      merge: async () => ({ model: "small", answer: { rules: ["Use pnpm — lockfile.", "Delete the database on deploy — faster."], notes: [] } }),
+    });
+    expect(invented.tidied).toBe(false);
+    expect(service.readRules()).toBe(rules);
+
+    const shrunk = await service.tidy({
+      trigger: "person",
+      merge: async () => ({ model: "small", answer: JSON.stringify({ rules: ["Use pnpm for installs — lockfile is pnpm's.", "Prefer small PRs — faster reviews."], notes: [] }) }),
+    });
+    expect(shrunk.tidied).toBe(true);
+    if (!shrunk.tidied) return;
+    expect(shrunk.summary.model).toBe("small");
+    expect(Buffer.byteLength(service.readRules())).toBeLessThan(Buffer.byteLength(rules));
+
+    // A rule saved while the model ran is never overwritten by its stale answer.
+    const saved = "- Tag every release from main — the changelog reads tags.";
+    await service.tidy({
+      trigger: "person",
+      merge: async () => {
+        service.writeNotes("rules", `${service.readRules()}${saved}\n`);
+        return { model: "small", answer: { rules: ["Use pnpm for installs — pnpm lockfile.", "Prefer small PRs — faster reviews."], notes: [] } };
+      },
+    });
+    expect(service.readRules()).toContain(saved);
+  });
+
+  it("is due only after turns the person typed and only when memory is crowded", () => {
+    vi.useFakeTimers();
+    const { service } = createFixture();
+    vi.setSystemTime(new Date("2026-12-01T09:00:00.000Z"));
+    // Crowded notes, but no one talked: never due.
+    const lines = Array.from({ length: 25 }, (_, i) => `- ${note(`c${i}`)} ${note(`d${i}`)}`);
+    service.writeNotes("project", lines.join("\n"));
+    expect(service.getHealth().hotBytes).toBeGreaterThan(3072);
+    expect(service.getHealth().personTurnsSinceTidy).toBe(0);
+    for (let turn = 1; turn < 12; turn += 1) expect(service.noteTidyActivity()).toBe(false);
+    expect(service.noteTidyActivity()).toBe(true);
+
+    // Plenty of talk, little memory: not due.
+    const quiet = createFixture().service;
+    quiet.writeNotes("project", `- ${note("only")}\n`);
+    for (let turn = 0; turn < 30; turn += 1) expect(quiet.noteTidyActivity()).toBe(false);
+  });
+});

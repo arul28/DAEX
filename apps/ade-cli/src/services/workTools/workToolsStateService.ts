@@ -48,6 +48,7 @@ import {
 } from "../../../../desktop/src/shared/types/workTools";
 import type { WorkToolShowResult } from "../../../../desktop/src/shared/types/workToolShow";
 import type { AgentDeviceActivity, WorkToolShowRequests } from "./workToolShowRequests";
+import { createToolHoldActions, type ToolHoldActions, type ToolHolds, type ToolOpenForHandoff } from "./toolHolds";
 import { resolveProjectAdeDir } from "../../../../desktop/src/shared/adeDirNames";
 
 /**
@@ -200,6 +201,10 @@ export type WorkToolsStateServiceArgs = {
    * screen. Absent on a runtime that publishes no runtime events.
    */
   showRequests?: WorkToolShowRequests | null;
+  /** Take over and hand back: the machine's hold table (`./toolHolds.ts`). */
+  toolHolds: ToolHolds;
+  /** Whether the chat has the tool it hands over open; see {@link ToolOpenForHandoff}. */
+  toolOpenForHandoff?: ToolOpenForHandoff | null;
   /**
    * Dev servers this runtime's lanes are running. Read by every desktop on the
    * project, including one on another machine, which has no other way to know.
@@ -225,7 +230,7 @@ export type WorkToolsStateServiceArgs = {
  */
 export const WORK_TOOLS_PRESENCE_EVENT_WINDOW_MS = BUILT_IN_BROWSER_PRESENCE_EXPIRY_MS + 500;
 
-export type WorkToolsStateService = {
+export type WorkToolsStateService = ToolHoldActions & {
   setActiveTool(args: WorkToolsSetActiveToolArgs): { ok: true };
   /**
    * A person is watching a tool on a cloud computer (Linux Desktop, a preview),
@@ -1109,6 +1114,8 @@ export function createWorkToolsStateService(
       return args.showRequests?.noteAgentAndroidActivity(input) ?? false;
     },
 
+    ...createToolHoldActions(args.toolHolds, args.toolOpenForHandoff ?? null, args.logger),
+
     flushPendingEvents() {
       for (const [laneId, timer] of [...pendingEventTimers]) {
         clearTimeout(timer);
@@ -1125,6 +1132,7 @@ export function createWorkToolsStateService(
       lastMacDesktopStatusByLane.clear();
       macDesktopDisplayEpochByLane.clear();
       args.showRequests?.dispose();
+      // The hold table is the machine's (`joinMachineToolHolds`): the runtime leaves it, never ends it.
       for (const timer of pendingEventTimers.values()) clearTimeout(timer);
       pendingEventTimers.clear();
       for (const entry of presenceWindowTimers.values()) clearTimeout(entry.timer);

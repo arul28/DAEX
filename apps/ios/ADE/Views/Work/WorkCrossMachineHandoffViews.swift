@@ -393,7 +393,11 @@ struct WorkCrossMachineHandoffCard: View {
     case .approve, .open: style = .primary
     default: style = .secondary
     }
-    return WorkCrossMachineCapsuleButton(label: label, style: style, disabled: !enabled || inFlight) {
+    // Opening the destination chat needs nothing from the source machine, so
+    // keep it enabled even when the source (e.g. a sleeping cloud computer) is
+    // unreachable.
+    let disabled = action == .open ? inFlight : (!enabled || inFlight)
+    return WorkCrossMachineCapsuleButton(label: label, style: style, disabled: disabled) {
       run(action)
     }
   }

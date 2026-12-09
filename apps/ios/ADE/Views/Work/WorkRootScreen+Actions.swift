@@ -883,16 +883,29 @@ extension WorkRootListScreen {
     selectedSessionTransitionId = session.id
     // A row from another machine opens through that machine; it is not
     // restored at launch (the restore path opens focused-machine chats).
-    let remoteChat: WorkChatCrossProjectContext? = isWorkRemoteLaneId(session.laneId)
-      ? syncService.remoteMachineChat(sessionId: session.id).map { remote in
-        WorkChatCrossProjectContext(
+    let remoteChat: WorkChatCrossProjectContext? = {
+      guard let parsed = workParseRemoteLaneId(session.laneId) else { return nil }
+      if let remote = syncService.remoteMachineChat(sessionId: session.id) {
+        return WorkChatCrossProjectContext(
           projectId: remote.projectId,
           projectRootPath: remote.rootPath.isEmpty ? nil : remote.rootPath,
           displayName: "",
           machineKey: remote.machineKey
         )
       }
-      : nil
+      if let location = syncService.fleetChatLocation(
+        sessionId: session.id,
+        preferredMachineKey: parsed.machineKey
+      ), location.machineKey != syncService.focusedMachineKey {
+        return WorkChatCrossProjectContext(
+          projectId: location.projectId,
+          projectRootPath: location.rootPath?.isEmpty == false ? location.rootPath : nil,
+          displayName: "",
+          machineKey: location.machineKey
+        )
+      }
+      return nil
+    }()
     Task { @MainActor in
       await Task.yield()
       path.append(WorkSessionRoute(sessionId: session.id, remoteChat: remoteChat))
@@ -966,18 +979,33 @@ extension WorkRootListScreen {
     navigationMutationPending = false
     selectedSessionTransitionId = request.sessionId
     var fresh = NavigationPath()
-    // A lane on another machine (the Lanes dashboard's chat rows) opens its
-    // chat through that machine, exactly like tapping its Work row does.
-    let remoteChat: WorkChatCrossProjectContext? = request.laneId.map(isWorkRemoteLaneId) == true
-      ? syncService.remoteMachineChat(sessionId: request.sessionId).map { remote in
-        WorkChatCrossProjectContext(
+    // A lane on another machine (the Lanes dashboard's chat rows, or a child or
+    // parent on another machine / resting cloud computer) opens through that
+    // machine, falling back to `machineFleet` when the chat isn't in the open
+    // project's `workListRemoteChats`.
+    let remoteChat: WorkChatCrossProjectContext? = {
+      guard let laneId = request.laneId, let parsed = workParseRemoteLaneId(laneId) else { return nil }
+      if let remote = syncService.remoteMachineChat(sessionId: request.sessionId) {
+        return WorkChatCrossProjectContext(
           projectId: remote.projectId,
           projectRootPath: remote.rootPath.isEmpty ? nil : remote.rootPath,
           displayName: "",
           machineKey: remote.machineKey
         )
       }
-      : nil
+      if let location = syncService.fleetChatLocation(
+        sessionId: request.sessionId,
+        preferredMachineKey: parsed.machineKey
+      ), location.machineKey != syncService.focusedMachineKey {
+        return WorkChatCrossProjectContext(
+          projectId: location.projectId,
+          projectRootPath: location.rootPath?.isEmpty == false ? location.rootPath : nil,
+          displayName: "",
+          machineKey: location.machineKey
+        )
+      }
+      return nil
+    }()
     let route = WorkSessionRoute(sessionId: request.sessionId, remoteChat: remoteChat)
     // A deep link is not a push the user made from the list: it IS the arrival,
     // and there is no screen behind it to slide off. Animated, a notification

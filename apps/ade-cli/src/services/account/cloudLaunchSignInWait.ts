@@ -24,6 +24,7 @@ import {
 import type { DetectedAuth } from "../../../../desktop/src/main/services/ai/authDetector";
 import { cloudSignInSpec } from "../../../../desktop/src/shared/cloudSignIns";
 import { isFreeModelId } from "../../../../desktop/src/shared/freeModels";
+import { withTimeout } from "../../../../desktop/src/main/services/shared/withTimeout";
 import type { CloudBootLaunchDeps, ReportStages } from "./cloudBootLaunch";
 
 /**
@@ -32,10 +33,18 @@ import type { CloudBootLaunchDeps, ReportStages } from "./cloudBootLaunch";
  * plus a grace (`failUnjoinedLaunches`).
  */
 export const SIGN_IN_WAIT_MS = CLOUD_SIGN_IN_WAIT_MS;
+/** How long, reads included, a launch read that fails right after the login-sync wait is retried before the launch goes on. */
+const CANCEL_READ_BUDGET_MS = 20_000;
+const CANCEL_READ_RETRY_MS = 2_000;
 /** How often the wait reads the sign-in's progress (local: the runner and the provider's status). */
 const SIGN_IN_POLL_MS = 5_000;
 /** How often the wait pulls the account vault and reads the launch (a cancel ends the wait). */
 const SIGN_IN_REFRESH_MS = 30_000;
+/**
+ * Maximum time `waitForSignIn` waits for the account's synced provider logins
+ * and Claude passes to finish applying on boot/wake before showing a sign-in card.
+ */
+export const INITIAL_PROVIDER_LOGIN_SYNC_WAIT_MS = 35_000;
 /** A sign-in that failed (a code that expired) is started again this many times. */
 const SIGN_IN_RESTARTS = 5;
 /** The stage row the wait shows. */
@@ -155,8 +164,8 @@ function restartReasonOf(kind: CloudLaunchSignIn["kind"], status: CloudRemoteSig
   return status.codeSent || status.verdict === "refused" ? CLOUD_SIGN_IN_CODE_REFUSED : CLOUD_SIGN_IN_LINK_CHANGED;
 }
 
-/** What the wait needs from the brain: the readiness read, the provider's own sign-in, and the vault pull. */
-export type SignInWaitDeps = Pick<CloudBootLaunchDeps, "logger" | "providerReady" | "remoteSignIn" | "refreshVault">;
+/** What the wait needs from the brain: the readiness read, the provider's own sign-in, the vault pull, and the initial login-sync wait. */
+export type SignInWaitDeps = Pick<CloudBootLaunchDeps, "logger" | "providerReady" | "remoteSignIn" | "refreshVault" | "waitForProviderLoginSync">;
 
 /**
  * Where a wait shows itself. A launch reports stage rows; a queued chat
@@ -169,8 +178,10 @@ export type SignInWaitHooks = {
   ready?: (signIn: CloudLaunchSignIn) => Promise<void>;
   /** How long this wait lasts (`cloudSignInWaitMsFor` of the launch's request); `SIGN_IN_WAIT_MS` when left out. */
   waitMs?: number;
-  /** Read at each refresh: true ends the wait (a cancelled launch). */
-  isCancelled?: () => Promise<boolean>;
+  /** Upper bound on waiting for the initial provider-login sync before showing a sign-in card. */
+  initialSyncWaitMs?: number;
+  /** Read at each refresh: true ends the wait (a cancelled launch); null when the launch could not be read. */
+  isCancelled?: () => Promise<boolean | null>;
   /** Read right after `isCancelled`: the person moved the chat to a DAEX Free Model, so the wait ends with it. */
   switchedTo?: () => { provider: string; model: string } | null;
   /** Names the wait in log lines (a launch id or a message id). Never chat text. */
@@ -211,8 +222,9 @@ export async function waitForProviderSignIn(
         logger.warn("cloud_boot_launch.sign_in_launch_read_failed", { launchId, error: errorText(error) });
         return null;
       });
-      if (record) latest = record;
-      return record?.state === "cancelled";
+      if (!record) return null;
+      latest = record;
+      return record.state === "cancelled";
     },
     switchedTo: () => {
       const chat = latest?.request?.chat;
@@ -245,6 +257,41 @@ export async function waitForSignIn(
     return fresh ? "unknown" : "missing";
   });
   if (await readiness(true) !== "missing") return { kind: "ready", waited: false };
+  // On a fresh boot or wake, wait (bounded) for the account's synced provider
+  // logins / Claude passes to finish applying before deciding a sign-in is
+  // needed and showing a sign-in card to the person.
+  if (deps.waitForProviderLoginSync) {
+    const syncWaitMs = Math.max(0, hooks.initialSyncWaitMs ?? INITIAL_PROVIDER_LOGIN_SYNC_WAIT_MS);
+    const finished = await withTimeout(
+      deps.waitForProviderLoginSync(provider).then(() => true, (error: unknown) => {
+        logger.warn("cloud_boot_launch.provider_login_sync_wait_failed", { ...meta, provider, error: errorText(error) });
+        return true;
+      }),
+      syncWaitMs,
+    );
+    if (finished === null) {
+      logger.warn("cloud_boot_launch.provider_login_sync_wait_timed_out", { ...meta, provider, limitMs: syncWaitMs });
+    }
+    // The person may have cancelled during that wait: never start the launch then.
+    // A read that fails is not "not cancelled": it is tried again first.
+    // One deadline for every read and pause: a read that hangs counts against it.
+    const cancelReadBy = Date.now() + CANCEL_READ_BUDGET_MS;
+    const readCancelled = async (): Promise<boolean | null> => {
+      if (!hooks.isCancelled) return false;
+      const left = cancelReadBy - Date.now();
+      return left > 0 ? await withTimeout(hooks.isCancelled(), left) : null;
+    };
+    let cancelled = await readCancelled();
+    while (cancelled === null && Date.now() + CANCEL_READ_RETRY_MS < cancelReadBy) {
+      await new Promise((resolve) => setTimeout(resolve, CANCEL_READ_RETRY_MS));
+      cancelled = await readCancelled();
+    }
+    if (cancelled) return { kind: "cancelled" };
+    // Unreadable for the whole retry window: the account server is down, so a
+    // cancel could not have been recorded through it meanwhile either. Logged.
+    if (cancelled === null) logger.warn("cloud_boot_launch.cancel_read_unavailable", { ...meta, provider });
+    if (await readiness(true) !== "missing") return { kind: "ready", waited: false };
+  }
   const row = cloudRemoteSignInOf(provider);
   const remoteSignIn = row && cloudRemoteSignInRuns(row) ? deps.remoteSignIn : undefined;
   // One deadline from the start, shown on the step, so the person knows how long they have.

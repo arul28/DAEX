@@ -31,6 +31,7 @@ import {
   type RelayEnv,
 } from "./shared";
 import { customHookFacts, wakeCloudComputersForTopics } from "./cloudEventWakes";
+import { bytesToBinary, parseHookEmailAddress, parseInboundEmail } from "./inboundEmail";
 
 export const MAX_CUSTOM_HOOK_BODY_BYTES = 1024 * 1024;
 const MAX_CUSTOM_HOOK_REGISTRATION_BYTES = 8 * 1024;
@@ -347,14 +348,8 @@ export async function handleCustomHookDelivery(
 ): Promise<Response> {
   if (!ACCEPTED_METHODS.has(request.method)) return text("not found", 404);
   const notFound = () => json({ ok: false, error: "not_found" }, { status: 404 });
-  if (!HOOK_ID_PATTERN.test(route.hookId) || route.token.length < MIN_HOOK_TOKEN_LENGTH) return notFound();
-
-  const hook = await env.DB
-    .prepare("select hook_id, account_id, token_hash, forward_url, forward_secret from custom_hooks where hook_id = ? limit 1")
-    .bind(route.hookId)
-    .first<CustomHookRow>();
-  const presentedHash = await sha256Hex(route.token);
-  if (!hook || !constantTimeEqual(presentedHash, hook.token_hash)) return notFound();
+  const hook = await findHookByToken(env, route);
+  if (!hook) return notFound();
 
   if (contentLengthExceedsLimit(request.headers, MAX_CUSTOM_HOOK_BODY_BYTES)) {
     return json({ ok: false, error: "payload_too_large" }, { status: 413 });
@@ -364,6 +359,39 @@ export async function handleCustomHookDelivery(
     return json({ ok: false, error: "payload_too_large" }, { status: 413 });
   }
 
+  const headers: Record<string, string> = {};
+  request.headers.forEach((value, name) => {
+    if (keepHeader(name)) headers[name.toLowerCase()] = value;
+  });
+  const held = await holdHookDelivery(env, hook, {
+    method: request.method,
+    query: new URL(request.url).search.replace(/^\?/, ""),
+    headers,
+    bytes,
+  }, ctx);
+  if (!held.ok) return json({ ok: false, error: "inbox_full" }, { status: 503, headers: { "retry-after": "300" } });
+  // 202 before ADE runs anything: senders with short timeouts are never held up.
+  return json({ ok: true, queued: true, deliveryId: held.eventId }, { status: 202 });
+}
+
+/** The hook a URL (or email address) names, when its token matches; null for both an unknown hook and a wrong token. */
+async function findHookByToken(env: RelayEnv, route: { hookId: string; token: string }): Promise<CustomHookRow | null> {
+  if (!HOOK_ID_PATTERN.test(route.hookId) || route.token.length < MIN_HOOK_TOKEN_LENGTH) return null;
+  const hook = await env.DB
+    .prepare("select hook_id, account_id, token_hash, forward_url, forward_secret from custom_hooks where hook_id = ? limit 1")
+    .bind(route.hookId)
+    .first<CustomHookRow>();
+  const presentedHash = await sha256Hex(route.token);
+  return hook && constantTimeEqual(presentedHash, hook.token_hash) ? hook : null;
+}
+
+/** Store one delivery for the account to drain, and wake what should see it. */
+async function holdHookDelivery(
+  env: RelayEnv,
+  hook: CustomHookRow,
+  delivery: { method: string; query: string; headers: Record<string, string>; bytes: Uint8Array },
+  ctx?: ExecutionContext,
+): Promise<{ ok: true; eventId: string } | { ok: false }> {
   let held = await heldHookRequests(env, hook.hook_id);
   if (held >= MAX_HELD_REQUESTS_PER_HOOK) {
     // Expired requests count until a sweep removes them, and the sweep runs
@@ -375,24 +403,18 @@ export async function handleCustomHookDelivery(
       .run();
     held = await heldHookRequests(env, hook.hook_id);
   }
-  if (held >= MAX_HELD_REQUESTS_PER_HOOK) {
-    return json({ ok: false, error: "inbox_full" }, { status: 503, headers: { "retry-after": "300" } });
-  }
+  if (held >= MAX_HELD_REQUESTS_PER_HOOK) return { ok: false };
 
-  const headers: Record<string, string> = {};
-  request.headers.forEach((value, name) => {
-    if (keepHeader(name)) headers[name.toLowerCase()] = value;
-  });
-  const { body, encoding } = decodeBody(bytes);
+  const { headers, query } = delivery;
+  const { body, encoding } = decodeBody(delivery.bytes);
   const eventId = crypto.randomUUID();
   const receivedAt = new Date().toISOString();
-  const query = new URL(request.url).search.replace(/^\?/, "");
   await env.DB
     .prepare(`
       insert into custom_hook_events(event_id, hook_id, account_id, method, query, headers_json, body, body_encoding, received_at)
       values (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `)
-    .bind(eventId, hook.hook_id, hook.account_id, request.method, query, JSON.stringify(headers), body, encoding, receivedAt)
+    .bind(eventId, hook.hook_id, hook.account_id, delivery.method, query, JSON.stringify(headers), body, encoding, receivedAt)
     .run();
 
   await runAfterResponse(ctx, async () => {
@@ -407,8 +429,66 @@ export async function handleCustomHookDelivery(
       pruneExpiredHookEvents(env),
     ]);
   });
-  // 202 before ADE runs anything: senders with short timeouts are never held up.
-  return json({ ok: true, queued: true, deliveryId: eventId }, { status: 202 });
+  return { ok: true, eventId };
+}
+
+/** `GET /hooks/email-domain`: where inbound-email doorbells live, or null while it is not set up. */
+export function handleInboundEmailDomain(request: Request, env: RelayEnv): Response {
+  if (request.method !== "GET") return text("method not allowed", 405);
+  return json({ ok: true, domain: env.INBOUND_EMAIL_DOMAIN?.trim().toLowerCase() || null });
+}
+
+/** The hook already holds as many deliveries as it may; the mail is retried later. Expected, not a failure to report. */
+export class InboundMailboxFullError extends Error {
+  constructor() {
+    super("This address is holding as much mail as it can. Try again later.");
+    this.name = "InboundMailboxFullError";
+  }
+}
+
+/**
+ * Mail to `<hookId>.<token>@<INBOUND_EMAIL_DOMAIN>` (Cloudflare Email Routing,
+ * catch-all to this Worker). Held like a POST to the hook's URL, with a JSON
+ * body the automation reads as `body.subject`, `body.from`, `body.text`.
+ * Unknown addresses and a wrong token are refused alike, as the URL's 404 is.
+ */
+export async function handleCustomHookEmail(message: ForwardableEmailMessage, env: RelayEnv, ctx?: ExecutionContext): Promise<void> {
+  const domain = env.INBOUND_EMAIL_DOMAIN?.trim();
+  if (!domain) {
+    message.setReject("This address does not take mail.");
+    return;
+  }
+  const route = parseHookEmailAddress(message.to, domain);
+  const hook = route ? await findHookByToken(env, route) : null;
+  if (!hook) {
+    message.setReject("Unknown address.");
+    return;
+  }
+  if (message.rawSize > MAX_CUSTOM_HOOK_BODY_BYTES) {
+    message.setReject("Message too large (1 MB limit).");
+    return;
+  }
+  const raw = bytesToBinary(new Uint8Array(await new Response(message.raw).arrayBuffer()));
+  const email = parseInboundEmail(raw, { from: message.from, to: message.to });
+  const body = JSON.stringify({
+    from: email.from,
+    to: email.to,
+    subject: email.subject,
+    date: email.date,
+    messageId: email.messageId,
+    text: email.text,
+    ...(email.textTruncated ? { textTruncated: true } : {}),
+  });
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    "x-ade-email": "1",
+    // The desktop dedupes on it, so a resent message runs once.
+    ...(email.messageId ? { "webhook-id": email.messageId } : {}),
+  };
+  const held = await holdHookDelivery(env, hook, { method: "POST", query: "", headers, bytes: new TextEncoder().encode(body) }, ctx);
+  // A full inbox is temporary: throwing tells the sender to retry later (a
+  // reject would bounce the mail for good).
+  if (!held.ok) throw new InboundMailboxFullError();
 }
 
 /**

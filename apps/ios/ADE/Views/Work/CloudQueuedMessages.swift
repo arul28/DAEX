@@ -204,11 +204,13 @@ struct WorkCloudHeldThread {
   }
 
   /// What a row draws, for its revision: a change reconfigures that row only.
-  static func revision(_ message: CloudChatQueuedMessage) -> Int {
+  static func revision(_ message: CloudChatQueuedMessage, heldBySignIn: Bool = false) -> Int {
     var hasher = Hasher()
     hasher.combine(message.state)
     hasher.combine(message.text)
     hasher.combine(message.error)
+    hasher.combine(message.signIn?.label)
+    hasher.combine(heldBySignIn)
     return hasher.finalize()
   }
 }
@@ -229,9 +231,20 @@ struct CloudHeldMessagesStandalone: View {
           CloudHeldMessageRow(message: message, maxUserBubbleWidth: nil, thread: thread)
         }
         if thread.isWorking {
+          let progress = cloudHeldWorkingPresentation(
+            messages: thread.messages,
+            state: nil,
+            computer: CloudLaneComputerWords(),
+            providerLabel: nil,
+            isLive: false
+          )
           WorkActivityIndicator(
             transcript: thread.workingAnchor(sessionId: sessionId),
-            precomputedPresentation: WorkActivityIndicator.Presentation(label: "Working", detail: nil, tint: ADEColor.accent),
+            precomputedPresentation: WorkActivityIndicator.Presentation(
+              label: progress.label,
+              detail: progress.detail,
+              tint: ADEColor.accent
+            ),
             isStreaming: true
           )
           .frame(maxWidth: .infinity, alignment: .leading)
@@ -332,9 +345,9 @@ struct CloudHeldMessageRow: View {
         }
       }
     case "waiting_for_sign_in":
-      Text("Waiting for a sign-in")
+      Text("Waiting for \(message.signIn?.label ?? "sign-in") below")
         .font(.caption2.weight(.semibold))
-        .foregroundStyle(ADEColor.textMuted)
+        .foregroundStyle(ADEColor.warning)
         .padding(.horizontal, 2)
         .padding(.top, 1)
     default:
@@ -393,8 +406,20 @@ struct CloudQueueSignInSteps: View {
       VStack(spacing: 8) {
         ForEach(waiting, id: \.messageId) { message in
           if let signIn = message.signIn {
-            CloudSignInStepDetail(signIn: signIn, instanceId: syncService.cloudServerInstances.first { $0.machineKey?.lowercased() == accountMachineKey.lowercased() }?.id) {
-              await store.reconcile(machineKey: accountMachineKey, chatId: chatId, using: syncService)
+            VStack(alignment: .leading, spacing: 8) {
+              HStack(spacing: 6) {
+                Image(systemName: "person.badge.key")
+                  .font(.caption.weight(.semibold))
+                  .foregroundStyle(ADEColor.warning)
+                  .accessibilityHidden(true)
+                Text("Sign in to \(signIn.label) to deliver your message")
+                  .font(.subheadline.weight(.semibold))
+                  .foregroundStyle(ADEColor.textPrimary)
+                  .fixedSize(horizontal: false, vertical: true)
+              }
+              CloudSignInStepDetail(signIn: signIn, instanceId: syncService.cloudServerInstances.first { $0.machineKey?.lowercased() == accountMachineKey.lowercased() }?.id) {
+                await store.reconcile(machineKey: accountMachineKey, chatId: chatId, using: syncService)
+              }
             }
             .padding(12)
             .adeKitCard(padding: nil)
@@ -445,24 +470,29 @@ private struct CloudQueueFollowModifier: ViewModifier {
         guard let accountKey, let fleetKey, scenePhase == .active else { return }
         let sync = syncPublishes.service
         await AccountCloudStore.shared.followQueue(machineKey: accountKey, chatId: sessionId, using: sync) {
-          // A message left the queue: the computer is up. Read the server's
-          // list, connect with no wake, and read the chat again.
-          sync.refreshCloudServerIfStale(force: true)
-          await sync.cloudServerReadTask?.value
-          if sync.cloudServerInstance(fleetKey: fleetKey)?.isAwake == true {
-            if fleetKey == sync.focusedMachineKey {
-              // The phone's own link: the fleet never dials it. The person's
-              // send asked for it, so an automatic reconnect turned off for
-              // this session (after a pairing or a disconnect) doesn't refuse it.
-              await sync.dialFocusedLinkForPerson()
-            } else {
-              _ = await sync.machineFleet?.connect(machineKey: fleetKey, timeout: .seconds(20), wake: false)
-            }
-          }
-          if let key = sync.chatThreadKey(for: sessionId) {
-            sync.chatThreadRequestSnapshot(key, reason: "cloud queue delivered")
-          }
+          await reconnectAndRefreshAfterDelivery(sync: sync, fleetKey: fleetKey)
         }
       }
+  }
+
+  @MainActor
+  private func reconnectAndRefreshAfterDelivery(sync: SyncService, fleetKey: String) async {
+    // A message left the queue: the computer is up. Read the server's
+    // list, connect with no wake, and read the chat again.
+    sync.refreshCloudServerIfStale(force: true)
+    await sync.cloudServerReadTask?.value
+    if sync.cloudServerInstance(fleetKey: fleetKey)?.isAwake == true {
+      if fleetKey == sync.focusedMachineKey {
+        // The phone's own link: the fleet never dials it. The person's
+        // send asked for it, so an automatic reconnect turned off for
+        // this session (after a pairing or a disconnect) doesn't refuse it.
+        await sync.dialFocusedLinkForPerson()
+      } else {
+        _ = await sync.machineFleet?.connect(machineKey: fleetKey, timeout: .seconds(20), wake: false)
+      }
+    }
+    if let key = sync.chatThreadKey(for: sessionId) {
+      sync.chatThreadRequestSnapshot(key, reason: "cloud queue delivered")
+    }
   }
 }

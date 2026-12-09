@@ -137,8 +137,12 @@ export function isBotAskChildSessionId(childSessionId: string): boolean {
   return parseBotAskChildSessionId(childSessionId) !== null;
 }
 
-/** A machine key as a segment of a `remote:` caller id (those allow only `[A-Za-z0-9._-]`). */
-function machineSegment(machineKey: string): string {
+/**
+ * A machine key as a segment of a `remote:` caller id (those allow only
+ * `[A-Za-z0-9._-]`). A forwarded child report names its moved parent the same
+ * way, so both sides must use this one rule.
+ */
+export function foreignMachineSegment(machineKey: string): string {
   return /^[A-Za-z0-9._-]{1,128}$/.test(machineKey)
     ? machineKey
     : `m${createHash("sha256").update(machineKey).digest("hex").slice(0, 32)}`;
@@ -310,7 +314,7 @@ export function createBotAskRelay(deps: BotAskRelayDeps): BotAskRelay {
       }
       return { parentSessionId: replyTo.sessionId, local: false };
     }
-    const parentSessionId = foreignCallerSessionId(machineSegment(replyTo.machineKey), replyTo.sessionId);
+    const parentSessionId = foreignCallerSessionId(foreignMachineSegment(replyTo.machineKey), replyTo.sessionId);
     if (!parentSessionId) return null;
     rememberExternalChat(parentSessionId, {
       scope: null,

@@ -335,6 +335,24 @@ export function useBot(botId: BotId | null | undefined): BotSummary | null {
   return useBotsSelector((state) => (botId ? state.byId.get(state.merged[botId] ?? botId) ?? null : null));
 }
 
+/**
+ * The one live scout with this name, matched without case, as `askBot` picks
+ * it from a name; null when none or several have it.
+ */
+export function useBotIdNamed(name: string | null | undefined): BotId | null {
+  return useBotsSelector((state) => {
+    const wanted = name?.trim().toLowerCase();
+    if (!wanted) return null;
+    let found: BotId | null = null;
+    for (const bot of state.byId.values()) {
+      if (bot.name.trim().toLowerCase() !== wanted) continue;
+      if (found) return null;
+      found = bot.id;
+    }
+    return found;
+  });
+}
+
 /** A project's main scout (`projectMainScout`). Redraws only when the place changes hands or that scout changes. */
 export function useProjectMainScout(project: BotProjectNote): { scout: BotSummary | null; ctoDeleted: boolean; none: boolean } {
   const key = useBotsSelector((state) => {

@@ -6,6 +6,7 @@
  * See docs/features/sync-and-multi-device/cross-machine-agents.md.
  */
 import { EXPECTED_REPOSITORY_PARAM, REMOTE_CALLER_PARAM } from "../../../../desktop/src/shared/runtimeClientNames";
+import { normalizeSessionWorkGroup, type SessionWorkGroup } from "../../../../desktop/src/shared/workGroups";
 import type { MachineCallScope } from "./agentMachineBridge";
 import { isRecord } from "./machineBridge";
 
@@ -112,6 +113,48 @@ export function childParentSlot(
 }
 
 /**
+ * Where a remote child-creating request carries its inherited Workstream Group
+ * (`chat.createSession`, `chat.launchHeadless`, or `chat.startLaunch` under
+ * `chat.create`). Mirrors `childParentSlot` so cross-machine children land in
+ * the exact same Workstream Group id as their parent.
+ */
+export function childWorkGroupSlot(
+  method: string,
+  params: Record<string, unknown>,
+): { read: () => SessionWorkGroup | null; write: (group: SessionWorkGroup) => Record<string, unknown> } | null {
+  if (method !== "ade/actions/call" || !isRecord(params.arguments)) return null;
+  const toolArgs = params.arguments;
+  if (params.name !== "run_ade_action" || toolArgs.domain !== "chat" || !isRecord(toolArgs.args)) return null;
+  const args = toolArgs.args;
+  const readFrom = (record: Record<string, unknown> | null): SessionWorkGroup | null =>
+    record ? normalizeSessionWorkGroup(record.workGroup) : null;
+  if (toolArgs.action === "createSession" || toolArgs.action === "launchHeadless") {
+    return {
+      read: () => readFrom(args),
+      write: (group) => ({
+        ...params,
+        arguments: { ...toolArgs, args: { ...args, workGroup: group } },
+      }),
+    };
+  }
+  if (toolArgs.action === "startLaunch" && isRecord(args.chat) && isRecord(args.chat.create)) {
+    const chat = args.chat;
+    const create = args.chat.create;
+    return {
+      read: () => readFrom(create),
+      write: (group) => ({
+        ...params,
+        arguments: {
+          ...toolArgs,
+          args: { ...args, chat: { ...chat, create: { ...create, workGroup: group } } },
+        },
+      }),
+    };
+  }
+  return null;
+}
+
+/**
  * A forwarded call's own result: `ade/actions/call` answers
  * `{ structuredContent: { result } }` for an action and `{ structuredContent }`
  * for a tool, and older shapes put it at the top.
@@ -143,6 +186,64 @@ export function createdChatSessionId(value: unknown): string | null {
     }
   }
   return null;
+}
+
+/** Metadata describing a remote child chat started by `machines.call`. */
+export type RemoteChildSpawnSummary = {
+  label: string;
+  spawnKind: "subagent" | "peer";
+  provider: string;
+  model: string | null;
+  reasoningEffort: string | null;
+  laneId: string | null;
+  readOnly: boolean;
+};
+
+/**
+ * Extracts display metadata for a remote child started via `machines.call`,
+ * preferring fields returned by the remote host and falling back to the
+ * creation request arguments.
+ */
+export function extractRemoteChildSpawnSummary(
+  method: string,
+  params: Record<string, unknown>,
+  answer: unknown,
+): RemoteChildSpawnSummary {
+  let reqArgs: Record<string, unknown> | null = null;
+  if (method === "ade/actions/call" && isRecord(params.arguments)) {
+    const toolArgs = params.arguments;
+    if (params.name === "start_cli_session") {
+      reqArgs = toolArgs;
+    } else if (params.name === "run_ade_action" && toolArgs.domain === "chat" && isRecord(toolArgs.args)) {
+      const args = toolArgs.args;
+      if (toolArgs.action === "createSession" || toolArgs.action === "launchHeadless") {
+        reqArgs = args;
+      } else if (toolArgs.action === "startLaunch" && isRecord(args.chat) && isRecord(args.chat.create)) {
+        reqArgs = args.chat.create;
+      }
+    }
+  }
+  const result = remoteActionResult(answer);
+  const nestedSession = result && isRecord(result.session) ? result.session : null;
+  const pickString = (...keys: string[]): string | null => {
+    for (const source of [result, nestedSession, reqArgs]) {
+      if (!source) continue;
+      for (const key of keys) {
+        const value = source[key];
+        if (typeof value === "string" && value.trim()) return value.trim();
+      }
+    }
+    return null;
+  };
+  const rawSpawnKind = pickString("spawnKind");
+  const spawnKind: "subagent" | "peer" = rawSpawnKind === "peer" ? "peer" : "subagent";
+  const provider = pickString("provider", "toolType") ?? "unknown";
+  const label = pickString("title", "label", "name") ?? "";
+  const model = pickString("model", "modelId");
+  const reasoningEffort = pickString("reasoningEffort");
+  const laneId = pickString("laneId");
+  const readOnly = (result?.readOnly === true) || (nestedSession?.readOnly === true) || (reqArgs?.readOnly === true);
+  return { label, spawnKind, provider, model, reasoningEffort, laneId, readOnly };
 }
 
 /** Per-connection cap on foreign callers with their own project handler. */

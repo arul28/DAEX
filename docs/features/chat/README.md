@@ -2145,7 +2145,11 @@ never human.
 is the persisted parent) or `agentRelay`. Positional invocation of those actions
 is rejected. An `agentRelay` message reaches the model with one line naming the
 sending agent and chat (`agentRelaySenderNote`, `chat/agentRelayNote.ts`);
-slash commands get no note. `messageClearsAttentionMarkers(metadata)` is the one
+slash commands get no note. The transcript never shows that note: it strips
+the note (`withoutMessageSourceNote`, `shared/messageSourceNote.ts`, only on
+a message whose metadata names another sender: `hasMessageSource`) and
+names the sender on the message's own row from the metadata instead (see the scouts
+doc, "Handoff rows and who sent a message"). `messageClearsAttentionMarkers(metadata)` is the one
 predicate for whether a send clears attention markers. iOS mirrors the key list
 in `SyncService.hostAuthoredChatMessageMetadataKeys`.
 

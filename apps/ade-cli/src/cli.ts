@@ -483,6 +483,13 @@ import {
 } from "../../desktop/src/main/services/ai/apiKeyStore";
 import { DEFAULT_BUILT_IN_BROWSER_HANDOFF_TIMEOUT_MS } from "../../desktop/src/main/services/builtInBrowser/builtInBrowserHandoff";
 import {
+  DEFAULT_AGENT_TOOL_HANDOFF_MS,
+  MAX_TOOL_HOLD_MS,
+  isToolHoldKind,
+  toolHoldNoun,
+  type ToolHoldKind,
+} from "../../desktop/src/shared/types/toolHolds";
+import {
   BUILT_IN_BROWSER_APPROVAL_PENDING_CODE,
   BUILT_IN_BROWSER_APPROVAL_WAIT_MS,
   httpAuthChallengeTarget,
@@ -1250,6 +1257,7 @@ export type FormatterId =
   | "browser-trace"
   | "work-tools-state"
   | "work-tool-show"
+  | "tool-hold"
   | "pty-create"
   | "terminal-list"
   | "terminal-read"
@@ -3159,7 +3167,7 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
   on that machine, at your commit, which must be pushed, with your uncommitted
   changes applied):
     $ daex shell start --machine <name> --wait -- npm test  Stream the output, exit with its code
-    $ daex shell start --machine <name> --code as-is -- git status  Use your code there as it is now
+    $ daex shell start --machine <name> --code as-is -- git status  Run on the copy there as it is (not your files)
     $ daex shell start --machine <name> --code fresh --wait -- npm test  Throw away changes made there first
     $ daex shell clean --machine <name>              Delete your code there and everything it held
     $ daex shell start --machine <name> --clone --wait -- npm test  Clone this repo there first if it is missing (GitHub)
@@ -3167,6 +3175,9 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
   --code synced (the default) makes your code there match this checkout before
   the command runs. Each call opens a new shell there and syncs again, so put
   all the steps in one call: --wait -- sh -c "npm ci && npm test", or one script.
+  --code as-is sends nothing: it runs on whatever commit the copy there is on
+  (often an older one), not your local files. It prints the copy's commit and
+  your HEAD, and warns on stderr when they differ.
   Files made there that git does not track (a generated .xcodeproj, a pushed
   file) stay through a sync; edits there to the repo's files refuse it.
   --no-code needs no commit or push, only a project open in ${BRAND.NAME} there.
@@ -4575,8 +4586,9 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   instead. Files are written there; a screenshot, a recording or a proof
   bundle is also filed in this chat's proof drawer. install and launch with
   --gradle or --apk, test and preview make your code there match this
-  checkout first, uncommitted changes included (--code as-is uses it as it
-  is, --code fresh throws away changes made there; an APK that git ignores
+  checkout first, uncommitted changes included (--code as-is runs on
+  whatever commit the copy there is on, not your files, and warns when it is
+  not your HEAD; --code fresh throws away changes made there; an APK that git ignores
   does not travel: use --gradle). A Gradle build or a boot there waits as
   long as it would here and prints "still running" lines to stderr
   meanwhile. --clone sets this repo up there first. The emulator's lease is
@@ -4719,8 +4731,9 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   there. The app runs from your code there (at your commit; the commit must
   be pushed), and this chat owns the session, as for a lane. launch makes
   your code there match this checkout first, uncommitted changes included
-  (--code as-is uses it as it is, --code fresh throws away changes made
-  there) and runs in a terminal there; --cwd must be inside this checkout and
+  (--code as-is runs on whatever commit the copy there is on, not your
+  files, and warns when it is not your HEAD; --code fresh throws away
+  changes made there) and runs in a terminal there; --cwd must be inside this checkout and
   is the same folder there. status and drivers put nothing there. --lane is
   refused. proof and a captioned recording are filed in this chat's proof
   drawer. daex devices use app@<name> sends every app-control command there
@@ -5094,6 +5107,26 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   is "ui show floating-apple". "daex mac-desktop show [--floating]" is the same
   for the Mac Desktop, "daex app-control show [--floating]" for App Control, and
   "daex android show [--floating]" for the Android emulator.
+
+  Take over and hand back (the person holding one of this chat's tools):
+    $ daex ui handoff screen --reason "approve the macOS permission prompt"
+    $ daex ui handoff apple --reason "sign in to App Store Connect" --timeout 20m
+    $ daex ui handoff android --reason "solve the CAPTCHA" --no-wait
+    $ daex ui wait                 Block until the person hands the tool back;
+                                   prints their note. Exits 1 if they still have it.
+    $ daex ui holds                Which of this chat's tools a person holds
+    $ daex ui cancel-handoff       Withdraw your own hand-off (you found another way)
+
+  "daex screen handoff", "daex apple handoff" and "daex android handoff" are the
+  same as "daex ui handoff <tool>"; "daex ui handoff browser" is
+  "daex browser handoff" (a sign-in, with the tab's capture paused).
+
+  While a person holds a tool, every agent action on it fails with
+  human_hold_active: the person pressed Take over, or you handed it to them. Do
+  not retry. Run "daex ui wait" (no turn, no tokens while it waits), then look
+  at the tool again before you act: the person may have changed it. A hand-off
+  raises the chat's hand ("Needs you", a phone alert) and puts a card in the
+  chat with Take over; the person presses "Done — hand back", with a note.
 `,
   "work-tools": `${ADE_BANNER}
   ${BRAND.NAME} work tools
@@ -5905,9 +5938,10 @@ ${SCOUTS_HELP_BODY}`,
     $ daex automations webhook create --service github --model <id> [--filter body.action=opened]
                  [--prompt "…"] [--in-this-chat | --chat <id>]
                  (--model is the chat each event starts; not needed with --in-this-chat / --chat)
-                 [--name "…"] [--no-signature] [--any-request] [--confirm <key>]
+                 [--name "…"] [--no-signature] [--any-request] [--cooldown <minutes>] [--confirm <key>]
                                                      One step: a private URL + the rule, then paste steps
-    $ daex automations webhook list [--text]         Every webhook automation, its URL and last delivery
+                                                     (--cooldown: after a run, skip the rest of a burst; 0 tokens each)
+    $ daex automations webhook list [--text]         Every webhook automation, its URL, runs vs skipped (0 tokens), last delivery
     $ daex automations webhook deliveries <wh-id> [--text]
                                                      What arrived and why it ran or was skipped
     $ daex automations webhook delivery <whd-id> [--text]
@@ -20921,6 +20955,159 @@ export function workToolShowPlan(scope: ToolClaimArgs, surface: WorkToolShowSurf
   };
 }
 
+/** The words a tool goes by in `daex ui handoff <tool>` and `--tool`. */
+const TOOL_HOLD_KIND_ALIASES: Record<string, ToolHoldKind> = {
+  browser: "browser",
+  screen: "screen",
+  desktop: "screen",
+  "mac-desktop": "screen",
+  "windows-desktop": "screen",
+  "linux-desktop": "screen",
+  ios: "ios",
+  apple: "ios",
+  simulator: "ios",
+  iphone: "ios",
+  android: "android",
+  emulator: "android",
+};
+
+/** The tool commands with their own `handoff` (`daex screen|apple|android handoff`). */
+const TOOL_COMMAND_HOLD_KIND: Record<string, ToolHoldKind> = {
+  apple: "ios",
+  "ios-sim": "ios",
+  ios: "ios",
+  simulator: "ios",
+  android: "android",
+  screen: "screen",
+  "mac-desktop": "screen",
+  "mac-desk": "screen",
+  desk: "screen",
+  "windows-desktop": "screen",
+  "windows-desk": "screen",
+};
+
+function readToolHoldKind(args: string[], fallback: ToolHoldKind | null): ToolHoldKind | null {
+  const raw = (readValue(args, ["--tool", "--kind"]) ?? "").trim().toLowerCase();
+  if (raw) {
+    const kind = Object.hasOwn(TOOL_HOLD_KIND_ALIASES, raw) ? TOOL_HOLD_KIND_ALIASES[raw] : undefined;
+    if (!kind) throw new CliUsageError(`Unknown tool "${raw}". Use browser, screen, apple or android.`);
+    return kind;
+  }
+  return fallback;
+}
+
+function requireHoldChat(scope: ToolClaimArgs, what: string): string {
+  if (!scope.chatSessionId) {
+    throw new CliUsageError(
+      `${what} needs the chat whose tool it is, and this shell has no ${BRAND.NAME} chat identity. From a terminal, pass --session <chat-session-id>.`,
+    );
+  }
+  return scope.chatSessionId;
+}
+
+/**
+ * `daex ui handoff <tool> --reason "…"` (also `daex screen|apple|android handoff`):
+ * the agent hands the person its screen, simulator or emulator for something
+ * only a person can do, and waits for the hand back.
+ *
+ * The brain refuses the agent's own actions on that tool until the person
+ * presses Done (`human_hold_active`), raises the chat's hand and puts a card
+ * in the chat with Take over. The wait is one blocking call: no turn, no
+ * polling. The browser keeps its own `daex browser handoff`, which also stops
+ * the tab's recording and network capture while the person signs in.
+ */
+export function buildToolHandoffPlan(
+  args: string[],
+  fallbackKind: ToolHoldKind | null,
+  /** `daex ui` reads the chat and lane before its subcommand, which splices those flags out. */
+  scope: ToolClaimArgs = readToolClaimArgs(args),
+): CliPlan {
+  const kindFlag = readToolHoldKind(args, null);
+  const noWait = readFlag(args, ["--no-wait", "--nowait", "--async"]);
+  const timeoutValue = readValue(args, ["--timeout", "--for"]);
+  const timeoutMsValue = readNumberOption(args, ["--timeout-ms"]);
+  const explicitReason = readValue(args, ["--reason", "--message", "--why"]);
+  let kind = kindFlag ?? fallbackKind;
+  if (!kind) {
+    const raw = (firstPositional(args) ?? "").toLowerCase();
+    kind = Object.hasOwn(TOOL_HOLD_KIND_ALIASES, raw) ? TOOL_HOLD_KIND_ALIASES[raw]! : null;
+    if (!kind) throw new CliUsageError("ui handoff needs a tool: browser, screen, apple or android (\"daex ui handoff screen --reason …\").");
+  }
+  if (kind === "browser") {
+    // The flags read above are spliced out of `args`: give the browser's own plan them back.
+    return buildBrowserHandoffPlan([
+      ...(explicitReason ? ["--reason", explicitReason] : []),
+      ...(noWait ? ["--no-wait"] : []),
+      ...(timeoutValue ? ["--timeout", timeoutValue] : []),
+      ...(timeoutMsValue != null ? ["--timeout-ms", String(timeoutMsValue)] : []),
+      ...args,
+    ]);
+  }
+  const flagLike = explicitReason == null ? args.find((token) => token.startsWith("-") && token !== "--") : undefined;
+  if (flagLike != null) {
+    throw new CliUsageError(`handoff read ${flagLike} as a flag, not as part of the reason. Pass --reason "…".`);
+  }
+  const reason = (explicitReason ?? args.filter((token) => token !== "--").join(" ")).trim();
+  if (!reason) {
+    throw new CliUsageError(`handoff needs --reason, so the person knows what to do with the ${toolHoldNoun(kind)} ("approve the permission prompt").`);
+  }
+  const chatSessionId = requireHoldChat(scope, "handoff");
+  const timeoutMs = Math.min(
+    MAX_TOOL_HOLD_MS,
+    timeoutValue ? parseSnoozeDurationMs(timeoutValue) : timeoutMsValue ?? DEFAULT_AGENT_TOOL_HANDOFF_MS,
+  );
+  return {
+    kind: "execute",
+    label: "handoff",
+    formatter: "tool-hold",
+    steps: [
+      actionStep("result", "work_tools", "handoff", {
+        chatSessionId,
+        ...(scope.laneId ? { laneId: scope.laneId } : {}),
+        kind,
+        reason,
+        timeoutMs,
+        wait: !noWait,
+        // Wait as long as the hand-off is open, not the bare wait's shorter default.
+        ...(noWait ? {} : { waitMs: timeoutMs }),
+      }),
+    ],
+    minTimeoutMs: noWait ? undefined : timeoutMs + 30_000,
+    progressNotice: noWait ? undefined : `Handed the ${toolHoldNoun(kind)} to the person: ${reason}. Waiting for them to hand it back…`,
+    // Still held when the wait gave up: not a success.
+    exitCodeFromResult: noWait ? undefined : toolHoldWaitExitCode,
+  };
+}
+
+function toolHoldWaitExitCode(result: unknown): number {
+  const record = firstRecord(result, ["result"]) ?? (isRecord(result) ? result : {});
+  return record.ended === true ? 0 : 1;
+}
+
+/** `daex ui wait`: block until the person hands this chat's tools back. */
+function buildToolHoldWaitPlan(args: string[], scope: ToolClaimArgs): CliPlan {
+  const kind = readToolHoldKind(args, null);
+  const timeoutValue = readValue(args, ["--timeout", "--for"]);
+  const timeoutMs = timeoutValue ? Math.min(MAX_TOOL_HOLD_MS, parseSnoozeDurationMs(timeoutValue)) : null;
+  const chatSessionId = requireHoldChat(scope, "ui wait");
+  return {
+    kind: "execute",
+    label: "ui wait",
+    formatter: "tool-hold",
+    steps: [
+      actionStep("result", "work_tools", "waitForHandBack", {
+        chatSessionId,
+        ...(scope.laneId ? { laneId: scope.laneId } : {}),
+        ...(kind ? { kind } : {}),
+        ...(timeoutMs ? { timeoutMs } : {}),
+      }),
+    ],
+    minTimeoutMs: timeoutMs ? timeoutMs + 30_000 : undefined,
+    progressNotice: "Waiting for the person to hand the tool back…",
+    exitCodeFromResult: toolHoldWaitExitCode,
+  };
+}
+
 /** `ade ui show <surface>` — put a surface of this chat on the user's screen. */
 function buildUiPlan(args: string[]): CliPlan {
   // Before any positional: the flags are spliced out, and a positional read
@@ -20929,8 +21116,32 @@ function buildUiPlan(args: string[]): CliPlan {
   const rawSurfaceFlag = readValue(args, ["--surface"]);
   const sub = firstPositional(args) ?? "help";
   if (sub === "help") return { kind: "help", text: HELP_BY_COMMAND.ui };
+  if (sub === "handoff" || sub === "hand-off") return buildToolHandoffPlan(args, null, scope);
+  if (sub === "wait" || sub === "wait-hand-back") return buildToolHoldWaitPlan(args, scope);
+  if (sub === "holds" || sub === "held") {
+    const chatSessionId = requireHoldChat(scope, "ui holds");
+    return {
+      kind: "execute",
+      label: "ui holds",
+      formatter: "tool-hold",
+      steps: [actionStep("result", "work_tools", "listHolds", {
+        chatSessionId,
+        ...(scope.laneId ? { laneId: scope.laneId } : {}),
+      })],
+    };
+  }
+  if (sub === "cancel-handoff" || sub === "withdraw") {
+    const chatSessionId = requireHoldChat(scope, "ui cancel-handoff");
+    const kind = readToolHoldKind(args, null);
+    return {
+      kind: "execute",
+      label: "ui cancel-handoff",
+      formatter: "tool-hold",
+      steps: [actionStep("result", "work_tools", "cancelHandoff", { chatSessionId, ...(kind ? { kind } : {}) })],
+    };
+  }
   if (sub !== "show" && sub !== "open" && sub !== "reveal") {
-    throw new CliUsageError(`Unknown ui command: ${sub}. Use "daex ui show <surface>".`);
+    throw new CliUsageError(`Unknown ui command: ${sub}. Use "daex ui show <surface>", "daex ui handoff <tool>" or "daex ui wait".`);
   }
   const raw = asString(rawSurfaceFlag ?? firstPositional(args))?.toLowerCase() ?? null;
   const surface = raw && Object.hasOwn(WORK_TOOL_SHOW_SURFACE_ALIASES, raw)
@@ -25092,6 +25303,11 @@ function buildAutomationsPlan(args: string[]): CliPlan {
         throw new CliUsageError(webhookModelRequiredMessage("--model"));
       }
       const reasoningEffort = readValue(args, ["--effort", "--reasoning-effort"]);
+      const cooldownRaw = readValue(args, ["--cooldown", "--cooldown-minutes"]);
+      const cooldownMinutes = cooldownRaw == null ? null : Number(cooldownRaw);
+      if (cooldownMinutes != null && !(Number.isFinite(cooldownMinutes) && cooldownMinutes >= 1)) {
+        throw new CliUsageError("--cooldown takes whole minutes, at least 1 (e.g. --cooldown 10).");
+      }
       const input: JsonObject = {
         ...(name ? { name } : {}),
         ...(preset ? { preset } : {}),
@@ -25101,6 +25317,7 @@ function buildAutomationsPlan(args: string[]): CliPlan {
         ...(secretName ? { secretName } : {}),
         ...(modelId ? { modelId } : {}),
         ...(reasoningEffort ? { reasoningEffort } : {}),
+        ...(cooldownMinutes != null ? { cooldownMinutes: Math.floor(cooldownMinutes) } : {}),
         ...(inThisChat ? { chatSessionId: "this" } : chat ? { chatSessionId: chat } : {}),
         ...(disabled ? { enabled: false } : {}),
         ...(confirmations.length ? { confirmations } : {}),
@@ -27264,6 +27481,15 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     primary === "artifact"
   ) {
     return buildProofPlan(args, options.projectRoot ?? null);
+  }
+  // `daex screen|apple|android handoff`: the tool's own spelling of `daex ui handoff <tool>`.
+  {
+    const handoffKind = Object.hasOwn(TOOL_COMMAND_HOLD_KIND, primary) ? TOOL_COMMAND_HOLD_KIND[primary]! : null;
+    const sub = args.find((arg) => arg !== "--" && !arg.startsWith("-"));
+    if (handoffKind && (sub === "handoff" || sub === "hand-off")) {
+      args.splice(args.indexOf(sub), 1);
+      return buildToolHandoffPlan(args, handoffKind);
+    }
   }
   if (
     primary === "apple"
@@ -31024,6 +31250,13 @@ async function spawnMachineRuntimeDaemon(
   // liveness abort to exit.
   return await withSocketSpawnLock(socketPath, async () => {
     if (hasRecentRuntimeSpawn(socketPath)) return true;
+    // An entrypoint supervisor loop (DAEX Cloud Linux/Mac) owns starting and
+    // restarting the machine brain. Even during its brief restart delay, a CLI
+    // command must wait for it instead of spawning a detached rival brain.
+    if (isMachineDefaultRuntimeSocket(socketPath)) {
+      const { isEntrypointSupervisorRunningForSocket } = await import("./serviceManager/entrypointSupervisor");
+      if (isEntrypointSupervisorRunningForSocket(socketPath)) return true;
+    }
     const child = spawn(serviceCommand.command, args, {
       detached: true,
       stdio: "ignore",
@@ -32575,6 +32808,13 @@ async function runServe(
     process.env.ADE_RPC_SOCKET_PATH?.trim() ??
     resolveMachineAdeLayout().socketPath;
   const serveSocketPath = normalizeRuntimeSocketPath(rawSocketPath);
+  // Advertise this starting brain immediately so concurrent `ade` commands wait
+  // for it to bind its socket instead of spawning a duplicate rival brain while
+  // an entrypoint-supervised or service-managed brain is still booting.
+  if (!embedded && !serveSocketPath.startsWith("tcp://")) {
+    const { recordRuntimeSpawn } = await import("./services/runtime/runtimeSpawnRecord");
+    recordRuntimeSpawn(serveSocketPath, process.pid);
+  }
   // A Windows machine brain answers on every name its endpoint has had (see
   // `resolveMachineEndpointNames`): an older `ade` or desktop still reaches it,
   // and an older brain already on any of them keeps this one from starting.
@@ -33196,7 +33436,7 @@ async function runServe(
   });
   // Claude passes use the sign-in sync's hooks (its pass, its gate, its
   // status). The same fixed conditions turn both off; the boot token then stays.
-  void import("../../desktop/src/main/services/claudePass/installClaudePassSync").then(({ installClaudePassSync }) => installClaudePassSync({
+  const claudePassInstallReady = import("../../desktop/src/main/services/claudePass/installClaudePassSync").then(({ installClaudePassSync }) => installClaudePassSync({
     staticOff: providerLoginStaticOff,
     adeDir: layout.adeDir,
     secretsDir: layout.secretsDir,
@@ -33294,6 +33534,7 @@ async function runServe(
             projectRegistry,
             scopeRegistry,
             personalChatScope,
+            botsScope: botsScopeForTimers,
           });
           return activity.activeAgentTurns + (activity.activeAgentCliSessions ?? 0);
         },
@@ -33361,8 +33602,13 @@ async function runServe(
   }
   // This computer's ADE Cloud id, on a cloud computer; empty elsewhere.
   const cloudInstanceId = process.env.ADE_CLOUD_INSTANCE_ID?.trim() ?? "";
-  /** The DAEX Scouts scope, for the cloud timers below (set once the scouts host is built). */
-  let botsScopeForTimers: { bootedRuntime(): Promise<import("./bootstrap").AdeRuntime | null> } | null = null;
+  /** The DAEX Scouts scope, for the cloud timers and busy checks below (set once the scouts host is built). */
+  let botsScopeForTimers: {
+    bootedRuntime(): Promise<import("./bootstrap").AdeRuntime | null>;
+    busyFacts(): Promise<Pick<import("./services/power/cloudKeepAwake").CloudBusyFacts, "chats" | "terminals" | "watchedTerminals">>;
+  } | null = null;
+  /** Cross-scope outbox, for cloud sleep holds and immediate post-wake pump (set once built). */
+  let crossScopeChatsForPower: Pick<import("./services/chat/crossScopeChats").CrossScopeChats, "hasActiveDeliveries" | "pump" | "nextRemoteRetryAt"> | null = null;
   /** The DAEX Scouts sync host, for the brain's projectless sync ingress (set once built). */
   let botsSyncHost: import("./services/sync/botRemoteCommands").BotsSyncHost | null = null;
   /** The DAEX Scouts scope's chat folder, for the chat transcript readers (set once built). */
@@ -33655,7 +33901,7 @@ async function runServe(
         };
         const sources = { projectRegistry, scopeRegistry: readyScopes };
         const [facts, nextWakeAt, phoneAwake] = await Promise.all([
-          readMachineBusyFacts({ ...sources, personalChatScope }),
+          readMachineBusyFacts({ ...sources, personalChatScope, botsScope: botsScopeForTimers, logger: headlessProjectLogger }),
           readMachineNextScheduledWakeAt({
             ...sources,
             personalChatScope,
@@ -33673,7 +33919,11 @@ async function runServe(
         const { busy, reasons, waitingOnPerson } = cloudKeepAwakeModule.decideCloudBusy({
           ...facts,
           setupRunning: cloudKeepAwakeModule.cloudReadySetupRunning(layout.adeDir),
-          holds: [...cloudKeepAwakeModule.cloudBusyHolds(layout.adeDir), ...(phoneAwake ? [cloudKeepAwakeModule.CLOUD_PHONE_BUSY_REASON] : [])],
+          holds: [
+            ...cloudKeepAwakeModule.cloudBusyHolds(layout.adeDir),
+            ...(phoneAwake ? [cloudKeepAwakeModule.CLOUD_PHONE_BUSY_REASON] : []),
+            ...(crossScopeChatsForPower?.hasActiveDeliveries() ? [cloudKeepAwakeModule.CLOUD_OUTBOX_DELIVERY_BUSY_REASON] : []),
+          ],
         }, Date.now());
         cloudActivityReporter?.noteAgents(facts);
         // A timer soon keeps it awake too (keep-awake adds "schedule"); a later
@@ -33874,13 +34124,16 @@ async function runServe(
     });
   };
   if (readCloudBusy && cloudInstanceId) {
-    const { createCloudActivityReporter, readDriveSpace } = await import("./services/account/cloudActivityReporter");
+    const { createCloudActivityReporter, createSystemResourceReader, readDriveSpace } = await import("./services/account/cloudActivityReporter");
     // A DAEX Cloud Mac's fixed drive is its own volume at `~/drive`; a Linux computer's disk has its own measure.
     // Sent with the session its boot job named, so the server keeps it only for this run; with none, it is not sent.
-    const macSession = isAdeCloudMac() ? process.env.ADE_CLOUD_MAC_SESSION?.trim() || null : null;
+    const isMac = isAdeCloudMac();
+    const macSession = isMac ? process.env.ADE_CLOUD_MAC_SESSION?.trim() || null : null;
     const macDrive = macSession ? path.join(os.homedir(), "drive") : null;
     cloudActivityReporter = createCloudActivityReporter({
       instanceId: cloudInstanceId,
+      readResources: createSystemResourceReader({ logger: headlessProjectLogger }),
+      trackResourceChanges: isMac,
       ...(macDrive && macSession ? { readDrive: () => {
         const space = readDriveSpace(macDrive);
         return space ? { ...space, session: macSession } : null;
@@ -33950,15 +34203,24 @@ async function runServe(
           return cloudRest ? await cloudRest.saveAtIdle(stillIdle) : null;
         },
         // PR watches the server can't watch (no GitHub App sign-in, an older server, a failed
-        // send): the computer wakes itself to read them, a few minutes after it rests.
+        // send) and remote child wakes that couldn't be handed to the account queue (e.g. an
+        // offline laptop): wake the computer to check/retry instead of dropping them after 24 h asleep.
         restWakeAfterMs: async () => {
+          const onMac = isAdeCloudMac();
           const prWatches = await readMachineActivePrWatches({ projectRegistry, scopeRegistry: readyProjectScopes });
-          return cloudRestWakeModule?.prWatchRestWakeAfterMs({
+          const prWake = cloudRestWakeModule?.prWatchRestWakeAfterMs({
             watches: prWatches.watches,
             readFailed: prWatches.failed,
             serverWatched: cloudPrWakesServerWatched,
-            onMac: isAdeCloudMac(),
+            onMac,
           }) ?? null;
+          const outboxWake = cloudRestWakeModule?.outboxRestWakeAfterMs({
+            nextRetryAt: crossScopeChatsForPower?.nextRemoteRetryAt() ?? null,
+            onMac,
+          }) ?? null;
+          if (prWake == null) return outboxWake;
+          if (outboxWake == null) return prWake;
+          return Math.min(prWake, outboxWake);
         },
         // The relay link closes for the idle sleep's freeze, and opens again when it lifts (`syncTunnelClientService.ts`).
         // The machine-wide link, whichever runtime made it (keyed by its config path, as at shutdown).
@@ -33971,6 +34233,9 @@ async function runServe(
         onWoke: () => {
           if (liftCloudSleepFreeze()) headlessProjectLogger.info("cloud.sleep_freeze_lifted", { at: "woke" });
           cloudRest?.drain("woke");
+          // Flush any cross-scope / cross-machine child or scout completions
+          // queued before sleep without waiting for the 30 s pump tick.
+          void crossScopeChatsForPower?.pump();
           // Ready projects only: one still opening arms its timers from the wall clock when it starts.
           void rearmMachineTimersAfterWake({
             projectRegistry,
@@ -35602,6 +35867,7 @@ async function runServe(
       logger: headlessProjectLogger,
     });
     externalChats.setExternalParentRouter(crossScopeChats.router);
+    crossScopeChatsForPower = crossScopeChats;
     crossScopeChats.start();
     // Register the cross-scope cloud card locator before starting scouts so
     // any cloud approval card asked during boot or from `cloud.call` finds its
@@ -35910,13 +36176,29 @@ async function runServe(
       cancel: (jobId: string) => remoteProviderSignIn.cancel(jobId),
     }
     : undefined;
-  // Pulls the vault, then runs one sign-in pass on it, so a pass or key saved
-  // on another screen is applied here now (the Claude pass reconcile hears the pass).
+  // Pulls the vault and settings, then runs one sign-in pass on it, so a pass
+  // or key saved on another screen is applied here now (the Claude pass reconcile hears the pass).
   const cloudRefreshVault = async () => {
     const runtime = await getMachineAccountRuntime();
-    await runtime.accountVaultStore?.sync();
+    await Promise.all([
+      runtime.accountVaultStore?.sync(),
+      runtime.accountSettingsStore?.sync?.(),
+    ]);
     const { providerLoginSync } = await import("../../desktop/src/main/services/providerLogins/providerLoginSync");
-    await providerLoginSync()?.pass(null);
+    const sync = providerLoginSync();
+    await sync?.refreshAccess({ failureTtlMs: 0 });
+    await sync?.pass(null);
+  };
+  // Waits for the initial provider-login sync (and Claude pass reconcile) on a
+  // booting or waking cloud computer before deciding a provider sign-in is missing.
+  const cloudSyncProviderLogins = async (provider: string) => {
+    await claudePassInstallReady;
+    const { providerLoginGate } = await import("../../desktop/src/main/services/providerLogins/providerLoginHooks");
+    // The gate's pass may have run before the account's saved logins arrived,
+    // so a vault pull and a fresh pass still follow it.
+    const gate = providerLoginGate(provider);
+    if (gate) await gate;
+    await cloudRefreshVault();
   };
   // The runtime a queued message's chat runs in: a project's, or the bots
   // scope's for a scout's chat (`scouts.projectId`, never a registered project).
@@ -36032,6 +36314,7 @@ async function runServe(
       providerReady: cloudProviderReady,
       remoteSignIn: cloudRemoteSignIn,
       refreshVault: cloudRefreshVault,
+      waitForProviderLoginSync: cloudSyncProviderLogins,
       // The person's messages sent before the chat existed (the server keeps them).
       // `waitForChatIdle` runs first (cloudLaunchMessages), so this is one send.
       sendChatMessage: sendCloudChatMessage,
@@ -36194,6 +36477,31 @@ async function runServe(
       onPrWakesSynced: (serverWatched) => {
         cloudPrWakesServerWatched = serverWatched;
       },
+      ...(crossScopeChats
+        ? {
+            handoffRemoteWakes: async (api, { deadline, stillIdle }) => {
+              const { CloudApiError } = await import("../../desktop/src/shared/cloudApiClient");
+              return await crossScopeChats.handoffRemoteToCloudQueue(async (target) => {
+                const timeLeft = deadline - Date.now();
+                if (timeLeft <= 0) return "failed";
+                try {
+                  await api.sendChatWakeMessage(
+                    target.machineKey,
+                    target.parentChatSessionId,
+                    { messageId: target.messageId, remoteWake: target.payload },
+                    { timeoutMs: timeLeft },
+                  );
+                  return "queued";
+                } catch (error) {
+                  if (error instanceof CloudApiError && (error.status === 404 || error.status === 409)) {
+                    return "not_cloud";
+                  }
+                  return "failed";
+                }
+              }, { shouldContinue: () => stillIdle() && Date.now() < deadline });
+            },
+          }
+        : {}),
       backupLanes: laneBackup.createBackupLaneLister({
         cachePath: path.join(layout.adeDir, "cloud", "backup-lanes.json"),
         projects: () => projectRegistry.list().map((record) => ({
@@ -36266,11 +36574,14 @@ async function runServe(
       typeIntoCli: typeIntoCloudCli,
       // A scout's queued ask goes to the scouts host as an ask (`origin: "bot"`).
       ...(scouts ? { acceptBotAsk: (ask: import("../../desktop/src/shared/types/bots").BotAskArgs) => scouts.router.port.ask(ask) } : {}),
+      // A queued remote child/scout completion wake (`origin: "wake"`) goes straight to `acceptRemoteWake`.
+      ...(crossScopeChats ? { acceptRemoteWake: (payload: unknown) => crossScopeChats.acceptRemoteWake(payload) } : {}),
       signIn: {
         logger: headlessProjectLogger,
         providerReady: cloudProviderReady,
         remoteSignIn: cloudRemoteSignIn,
         refreshVault: cloudRefreshVault,
+        waitForProviderLoginSync: cloudSyncProviderLogins,
       },
       ...(holdCloudWork ? { holdFor: holdCloudWork } : {}),
     });
@@ -36410,20 +36721,37 @@ async function runServe(
     if (!peerDeviceId || !cloudKeepAwake) return handler;
     const keepAwake = cloudKeepAwake;
     return Object.assign(async (request: Parameters<JsonRpcHandler>[0]) => {
-      // A personal chat's turn or terminal (`personalChats.call`) is work by the same rule (`cloudRemoteUseKind`).
+      const deliverWakePayload = request.method === "machines.deliverWake" && isRecord(request.params) && isRecord(request.params.payload)
+        ? request.params.payload
+        : null;
+      const deliverWakeInner = deliverWakePayload && isRecord(deliverWakePayload.wake) ? deliverWakePayload.wake : null;
+      const deliverWakeWakesParent = request.method === "machines.deliverWake"
+        && !(deliverWakeInner?.spawnKind === "peer" || deliverWakeInner?.routeQuietly === true);
+      // A personal chat's turn or terminal (`personalChats.call`), a scout write
+      // (`bots.call`), or a waking child completion (`machines.deliverWake`) is
+      // work by the same rule (`cloudRemoteUseKind`).
       const useKind = request.method === "ade/actions/call"
         ? remoteUseKind(request.params)
         : request.method === "personalChats.call" && isRecord(request.params) && cloudKeepAwakeModule
           ? cloudKeepAwakeModule.cloudRemoteUseKind("personalChats", asString(request.params.action), request.params.args)
-          : null;
+          : request.method === "bots.call" && isRecord(request.params) && cloudKeepAwakeModule
+            ? cloudKeepAwakeModule.cloudRemoteUseKind("bots", "call", request.params)
+            : deliverWakeWakesParent
+              ? "work"
+              : null;
       // Typing counts only within the keep-awake's guard (`noteTyping`); past
       // it, a keystroke is not work: no hold, no use reported to the server.
       // Under a freeze `noteTyping` counts nothing (refused work is not use), and the keystroke still meets the door.
       const remoteWork = useKind === "work" || (useKind === "typing" && (keepAwake.noteTyping() || cloudFreezeRefusal() != null));
       const toolWrite = !remoteWork && request.method === "ade/actions/call" ? toolWriteName(request.params) : null;
-      // A personal chat's other writes (a delete, a rename, an interrupt) are no use, and still meet the door.
-      const personalWrite = !remoteWork && request.method === "personalChats.call" && isRecord(request.params)
-        && cloudKeepAwakeModule?.isPersonalChatWrite(asString(request.params.action)) === true;
+      // A personal chat's other writes (a delete, a rename, an interrupt) or a
+      // quiet child completion (card close only) are no use, and still meet the
+      // freeze door so nothing lands after `saveForRest` or on a deleting computer.
+      const personalWrite = !remoteWork && (
+        (request.method === "personalChats.call" && isRecord(request.params)
+          && cloudKeepAwakeModule?.isPersonalChatWrite(asString(request.params.action)) === true)
+        || request.method === "machines.deliverWake"
+      );
       // Noted before the door below: during the idle sleep's last look, before its ask, the use
       // ends the freeze at once (`cloudKeepAwake.ts`), so this work goes ahead and the computer
       // stays awake. A chat's own cleanup at its turn's end is not use.
@@ -36444,7 +36772,11 @@ async function runServe(
         // message to a chat it has to the account's queue, which the move holds
         // and hands to the new computer. A new chat has no queue: the sender
         // shows the sentence and keeps the text.
-        const moving = isRemoteTurnStart(request.params) ? cloudMoveSendRefusal(layout.adeDir) : null;
+        const botsTurnStart = request.method === "bots.call" && isRecord(request.params)
+          && (request.params.method === "ask" || request.params.method === "chat.send" || request.params.method === "chat.startScout");
+        const moving = (isRemoteTurnStart(request.params) || deliverWakeWakesParent || botsTurnStart)
+          ? cloudMoveSendRefusal(layout.adeDir)
+          : null;
         if (moving) throw new JsonRpcError(JsonRpcErrorCode.policyDenied, encodeCodedErrorMessage(moving.code, moving.message), { code: moving.code });
         // The server's idle cleanup may be saving this computer for its delete
         // (`/use`, cloudComputerRest.ts): once the delete started, the work is refused.
@@ -38012,6 +38344,7 @@ async function runServe(
           projectRegistry,
           scopeRegistry,
           personalChatScope,
+          botsScope: botsScopeForTimers,
         })
       ).idle;
     };
@@ -38115,7 +38448,7 @@ async function runServe(
       isOrphaned: () => unmanaged.isOrphanedProcess({ ppid: process.ppid, platform: process.platform, isPidAlive }),
       isBusy: async () => {
         if (hasActiveHeadlessConnections(states)) return true;
-        const activity = await readMachineRuntimeActivitySummary({ projectRegistry, scopeRegistry, personalChatScope });
+        const activity = await readMachineRuntimeActivitySummary({ projectRegistry, scopeRegistry, personalChatScope, botsScope: botsScopeForTimers });
         if (!activity.idle || (activity.activeAgentCliSessions ?? 0) > 0) return true;
         // A phone or a desktop syncing with this brain is using it too.
         const activeProjectId = scopeRegistry.getActiveSyncHostProjectId();
@@ -40129,15 +40462,20 @@ function formatWebhookList(value: unknown): string {
   const result = unwrapActionEnvelope(value);
   const entries = Array.isArray(result) ? result.filter((entry): entry is JsonObject => isRecord(entry)) : [];
   return renderTable(
-    ["automation", "webhook", "service", "url", "signature", "last delivery"],
+    ["automation", "webhook", "service", "url", "signature", "ran / skipped (0 tokens)", "last delivery"],
     entries.map((entry) => {
       const last = isRecord(entry.lastDelivery) ? entry.lastDelivery : null;
+      const stats = isRecord(entry.stats) ? entry.stats : null;
+      const cooldown = typeof entry.cooldownMinutes === "number" ? `, ${entry.cooldownMinutes}m cooldown` : "";
+      const url = entry.url ? `${entry.route === "relay" || entry.route === "gateway" ? "" : "[this computer] "}${String(entry.url)}` : "(other machine)";
       return [
         `${textOr(entry.ruleName)}${entry.enabled === false ? " (off)" : ""}`,
         entry.hookId,
         entry.preset,
-        entry.url ? `${entry.route === "relay" || entry.route === "gateway" ? "" : "[this computer] "}${String(entry.url)}` : "(other machine)",
+        // An email trigger takes mail and POSTs alike: show both.
+        entry.emailAddress ? `${String(entry.emailAddress)}, ${url}` : url,
         entry.signatureRequired === true ? (entry.secretSaved === true ? "ok" : `missing ${textOr(entry.secretName)}`) : "none",
+        stats ? `${Number(stats.ran ?? 0)} / ${Number(stats.quiet ?? 0)}${cooldown}` : `-${cooldown}`,
         last ? `${textOr(last.outcome)} ${textOr(last.eventLabel)} ${textOr(last.receivedAt)}`.trim() : "never",
       ];
     }),
@@ -43433,6 +43771,43 @@ function formatBrowserDevServerStop(value: unknown): string {
   return `Stopped the server on port ${String(port)} (${stopped} process${stopped === 1 ? "" : "es"}${result.forced === true ? ", forced after it ignored SIGTERM" : ""}).`;
 }
 
+/** `daex ui handoff`, `ui wait`, `ui holds`, `ui cancel-handoff`. */
+function formatToolHold(value: unknown): string {
+  const result = isRecord(value) ? value : {};
+  if (Array.isArray(result.holds)) {
+    if (!result.holds.length) return "Nothing is held: every tool of this chat is the agent's.";
+    return result.holds.map((hold) => {
+      const record = isRecord(hold) ? hold : {};
+      const kind = typeof record.kind === "string" ? record.kind : "tool";
+      const who = record.origin === "agent" ? `handed over: ${String(record.reason ?? "")}` : "taken over by the person";
+      const phase = record.phase === "waiting" ? "waiting for the person" : "the person has it";
+      return `${kind}: ${who} (${phase}, until ${String(record.expiresAt ?? "?")})`;
+    }).join("\n");
+  }
+  if (Array.isArray(result.ended)) {
+    return result.ended.length ? "Withdrew the hand-off: the tool is yours again." : "No hand-off of yours was open.";
+  }
+  const lines: string[] = [];
+  const started = isRecord(result.started) ? result.started : null;
+  if (started) {
+    lines.push(`Handed the ${toolHoldNounOf(started.kind)} to the person: ${String(started.reason ?? "")}`);
+  }
+  if (result.ended === true) {
+    if (result.endedBy === "hand-back") lines.push("The person handed it back.");
+    else if (result.endedBy === "timeout") lines.push("Nobody handed it back in time.");
+    else if (result.endedBy === "released") lines.push("The hold was released.");
+    if (typeof result.note === "string" && result.note) lines.push(`Their note: “${result.note}”`);
+  } else if (isRecord(result.hold)) {
+    lines.push(`Still in the person's hands (until ${String(result.hold.expiresAt ?? "?")}).`);
+  }
+  if (typeof result.next === "string") lines.push(result.next);
+  return lines.join("\n");
+}
+
+function toolHoldNounOf(kind: unknown): string {
+  return isToolHoldKind(kind) ? toolHoldNoun(kind) : "tool";
+}
+
 function formatWorkToolShow(value: unknown): string {
   const result = isRecord(value) ? value : {};
   return renderKeyValues(`${BRAND.NAME} show`, [
@@ -45327,6 +45702,8 @@ function formatTextOutput(
       return formatWorkToolsState(value);
     case "work-tool-show":
       return formatWorkToolShow(value);
+    case "tool-hold":
+      return formatToolHold(value);
     case "browser-sessions":
       return formatBrowserSessions(value);
     case "browser-observation":

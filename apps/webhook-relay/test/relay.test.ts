@@ -7,7 +7,7 @@ import {
   signGitHubWebhookBody,
   type RelayEnv,
 } from "../src/relay";
-import { MAX_HELD_REQUESTS_PER_HOOK } from "../src/customHooks";
+import { MAX_HELD_REQUESTS_PER_HOOK, handleCustomHookEmail } from "../src/customHooks";
 import { RepoEventsDurableObject } from "../src/repoEventsDurableObject";
 
 type StoredEvent = {
@@ -2263,6 +2263,72 @@ describe("custom webhook URLs", () => {
   async function listEvents(env: HookEnv, accountToken: string, hookId = HOOK_ID): Promise<Response> {
     return await handleRequest(hookRequest(`/hooks/events?hooks=${hookId}`, { accountToken }), env);
   }
+
+  it("holds mail to a hook's email address as a JSON delivery, and refuses unknown or wrong-token addresses", async () => {
+    const env = { ...makeHookEnv(), INBOUND_EMAIL_DOMAIN: "in.example.com" };
+    const accountToken = await mintAccountToken("user_1");
+    const hookId = "wh-0123456789abcdef01";
+    const token = "0123456789abcdef0123456789abcdef01234567";
+    expect((await registerHook(env, accountToken, hookId, token)).status).toBe(200);
+
+    const raw = [
+      "From: =?utf-8?B?SsO8cmdlbg==?= <jurgen@example.org>",
+      "Subject: Invoice 42 failed",
+      "Message-ID: <msg-1@example.org>",
+      "Content-Type: multipart/alternative; boundary=\"b1\"",
+      "",
+      "--b1",
+      "Content-Type: text/plain; charset=utf-8",
+      "Content-Transfer-Encoding: quoted-printable",
+      "",
+      "Card declined =E2=80=94 retry tomorrow.",
+      "--b1",
+      "Content-Type: text/html",
+      "",
+      "<p>ignored</p>",
+      "--b1--",
+      "",
+    ].join(String.fromCharCode(13, 10));
+    const mail = (to: string) => {
+      const rejected: string[] = [];
+      const message = {
+        from: "jurgen@example.org",
+        to,
+        headers: new Headers(),
+        raw: new Response(raw).body!,
+        rawSize: raw.length,
+        setReject: (reason: string) => { rejected.push(reason); },
+        forward: async () => ({ messageId: "" }),
+        reply: async () => ({ messageId: "" }),
+      } as unknown as ForwardableEmailMessage;
+      return { message, rejected };
+    };
+
+    const good = mail(`${hookId}.${token}@IN.example.com`);
+    await handleCustomHookEmail(good.message, env);
+    expect(good.rejected).toEqual([]);
+    expect(env.DB.customHookEvents).toHaveLength(1);
+    const held = env.DB.customHookEvents[0]!;
+    expect(JSON.parse(held.headers_json)).toEqual(expect.objectContaining({ "content-type": "application/json", "webhook-id": "<msg-1@example.org>" }));
+    expect(JSON.parse(held.body)).toEqual(expect.objectContaining({
+      from: "Jürgen <jurgen@example.org>",
+      subject: "Invoice 42 failed",
+      text: "Card declined — retry tomorrow.",
+    }));
+
+    for (const to of [`${hookId}.${"f".repeat(40)}@in.example.com`, `${hookId}.${token}@other.example.com`, "hello@in.example.com"]) {
+      const bad = mail(to);
+      await handleCustomHookEmail(bad.message, env);
+      expect(bad.rejected).toHaveLength(1);
+    }
+    expect(env.DB.customHookEvents).toHaveLength(1);
+
+    // Without the domain set, nothing is taken.
+    const off = mail(`${hookId}.${token}@in.example.com`);
+    await handleCustomHookEmail(off.message, { ...env, INBOUND_EMAIL_DOMAIN: undefined });
+    expect(off.rejected).toHaveLength(1);
+    expect(env.DB.customHookEvents).toHaveLength(1);
+  });
 
   it("registers a hook and queues a delivery on its token URL", async () => {
     const env = makeHookEnv();

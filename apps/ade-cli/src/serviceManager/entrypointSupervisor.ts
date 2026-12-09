@@ -160,6 +160,78 @@ function resolveSupervisorAdeHome(args: {
   return resolveDefaultAdeHome(null, args.homeDir);
 }
 
+/** Reads one variable from a Linux process's `/proc/<pid>/environ`, or null. */
+function readProcEnvVar(procRoot: string, pid: number, name: string): string | null {
+  try {
+    const prefix = `${name}=`;
+    for (const entry of fs.readFileSync(path.join(procRoot, String(pid), "environ"), "utf8").split("\0")) {
+      if (entry.startsWith(prefix)) return entry.slice(prefix.length).trim() || null;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * True when an entrypoint supervisor loop (`ade-entrypoint.sh` on Linux,
+ * `supervise.sh` on a DAEX Cloud Mac) is actively supervising `socketPath`.
+ *
+ * Used by CLI auto-spawn so a command racing the entrypoint's own boot or
+ * restart delay waits for the entrypoint's brain instead of spawning a
+ * detached rival that fights for the socket.
+ */
+export function isEntrypointSupervisorRunningForSocket(
+  socketPath: string,
+  options: {
+    platform?: NodeJS.Platform;
+    procRoot?: string;
+    env?: NodeJS.ProcessEnv;
+    homeDir?: string;
+    spawnSync?: ServiceManagerSpawnSync;
+  } = {},
+): boolean {
+  const platform = options.platform ?? process.platform;
+  if (platform === "linux") {
+    const procRoot = options.procRoot ?? "/proc";
+    const homeDir = options.homeDir ?? os.homedir();
+    let entries: string[];
+    try {
+      entries = fs.readdirSync(procRoot);
+    } catch {
+      return false;
+    }
+    for (const entry of entries) {
+      if (!/^\d+$/.test(entry)) continue;
+      const pid = Number(entry);
+      if (pid === process.pid) continue;
+      const line = readCommandLine(procRoot, pid);
+      // The supervisor itself, never a reader or editor of its script (`tail -f …`).
+      if (!line || !isEntrypointSupervisorCommandLine(line, "linux")) continue;
+      const procAdeHome = readProcEnvVar(procRoot, pid, "ADE_HOME")
+        ?? resolveDefaultAdeHome(null, readProcEnvVar(procRoot, pid, "HOME") ?? homeDir);
+      const expectedSocket = path.join(procAdeHome, "sock", "ade.sock");
+      if (isSameServeSocketPath(expectedSocket, socketPath)) return true;
+    }
+    return false;
+  }
+  if (platform === "darwin") {
+    const env = options.env ?? process.env;
+    if (env[ENTRYPOINT_SUPERVISOR_ENV]?.trim() !== "entrypoint") return false;
+    const homeDir = options.homeDir ?? os.homedir();
+    // The supervisor serves the machine's default home. A command that inherited
+    // its marker but points ADE_HOME elsewhere (an isolated home) is not served
+    // by it, so its own start must spawn.
+    const supervisedAdeHome = resolveDefaultAdeHome(null, homeDir);
+    const ownAdeHome = env.ADE_HOME?.trim();
+    if (ownAdeHome && !isSameServeSocketPath(path.join(ownAdeHome, "sock", "ade.sock"), path.join(supervisedAdeHome, "sock", "ade.sock"))) return false;
+    if (!isSameServeSocketPath(path.join(supervisedAdeHome, "sock", "ade.sock"), socketPath)) return false;
+    const table = psTable(options.spawnSync ?? spawnSync);
+    return table.list().some((row) => row.pid !== process.pid && isEntrypointSupervisorCommandLine(row.line, "darwin"));
+  }
+  return false;
+}
+
 /** Linux: /proc. */
 function procTable(procRoot: string): ProcessTable {
   return {

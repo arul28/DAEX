@@ -2,30 +2,33 @@ import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSPr
 import { ArrowLeft, ArrowRight, X } from "@phosphor-icons/react";
 import { Dialog } from "../ui/dialog";
 import { useAppStore } from "../../state/appStore";
+import { useAppearanceStore } from "../../state/appearanceStore";
 import { cloudAccountReady, useCloudAccount } from "../../state/cloudAccountStore";
-import { selectEffectiveThemeId, useAppearanceStore } from "../../state/appearanceStore";
-import { resolveTheme, resolveThemeById } from "../../../shared/theme";
 import { bundledReleaseNotes } from "../../../shared/bundledReleaseNotes";
+import { shippedVersionOrNull } from "../../../shared/updateTrack";
 import type { UpdateInterruptedChat } from "../../../shared/types";
-import { useActiveScene } from "../../scene/useScene";
-import { backdropThemeFromScene } from "../../scene/scenePalette";
 import { onboardingSettledBeforeThisLaunch } from "../../onboarding/onboardingProgress";
-import { lastUnaskedAt, unaskedAllowed } from "../../onboarding/unaskedBudget";
-import { editingTextNow, floatingLayerBusy, launchGateOpen } from "../ui/overlayState";
+import { holdUnasked, lastUnaskedAt, unaskedAllowed } from "../../onboarding/unaskedBudget";
+import { editingTextNow, floatingLayerBusy, launchGateOpen, terminalFocused } from "../ui/overlayState";
 import type { AnnouncementPageDef } from "./announcementPages";
 import {
   allAnnouncements,
+  decideAfterUpdateAnnouncement,
   dueAnnouncements,
   inProjectShowingAllowed,
+  markAfterUpdateAnnounced,
   markAnnouncementSeen,
   markShowing,
+  reconcileAnnouncedVersionForRunningBuild,
+  recordAvailableAnnouncementPages,
+  useFirstAvailableAnnouncements,
   useSeenAnnouncements,
 } from "./announcementSeen";
 import { reconcileSeenAnnouncements, useAnnouncementSeenSync } from "./announcementSeenSync";
 import { releaseNotesDigest, type ReleaseNotesDigest } from "./releaseNotesDigest";
 import { ReleaseNotesPage } from "./ReleaseNotesPage";
 import "./announcements.css";
-import { AdeWordmark, useAdeWordmarkSrc } from "../ui/AdeWordmark";
+import { adeWordmarkSrc } from "../ui/AdeWordmark";
 import type { ScreenBox } from "../ui/LiquidGlassLogoReveal";
 import { afterBootSplash, bootSplashLogoBox } from "../app/BootSplashReveal";
 import { usePrefersReducedMotion } from "../../hooks/usePrefersReducedMotion";
@@ -38,6 +41,7 @@ import {
   type AfterUpdateDetail,
 } from "./whatsNewEvents";
 import { BRAND } from "../../../shared/brand";
+import { WhatsNewSky } from "./WhatsNewSky";
 
 /**
  * The "What's new" modal. It opens three ways:
@@ -50,9 +54,11 @@ import { BRAND } from "../../../shared/brand";
  *   for the boot splash to go, then arrives: the logo flies from the splash
  *   into the header while the window opens around it (`WhatsNewArrival`).
  *   If the person typed or clicked since launch, or is writing (a focused
- *   field with text, a terminal, an IME composition), it waits for a quiet
- *   moment like the in-project showing, and the logo then rises in the middle
- *   of the window instead.
+ *   field with text, a terminal they typed in lately, an IME composition), it
+ *   waits for a quiet moment like the in-project showing, and the logo then
+ *   rises in the middle of the window instead. Only a showing with catalogue
+ *   pages spends the week's gap and the unasked budget; the release notes
+ *   alone spend neither, so an update does not cost the day's tip.
  *   The other two ways open with the plain dialog fade.
  * - **Inside a project**, by itself: up to two unseen catalogue pages, at
  *   most once a week (an after-update showing counts), never in a new
@@ -62,8 +68,10 @@ import { BRAND } from "../../../shared/brand";
  *   before this launch, no dialog, setup screen or tour card is up, the
  *   project has been open a few seconds, nothing was typed or clicked for
  *   8 s, and the person is not writing (a focused field that holds text, a
- *   focused terminal, or an IME composition). An empty focused composer does
- *   not hold it: ADE focuses the composer by itself.
+ *   focused terminal they typed in within the last minute, or an IME
+ *   composition). An empty focused composer does not hold it: ADE focuses the
+ *   composer by itself, and a terminal an agent works in stays focused for
+ *   hours.
  * - **Help › What's new** or the command palette: every catalogue page,
  *   newest first, then this version's notes.
  *
@@ -85,8 +93,12 @@ const SETTLE_MS = 4_000;
 const CHECK_INTERVAL_MS = 3_000;
 /** The person must not have typed or clicked for this long before the modal may open over their work. */
 const INPUT_QUIET_MS = 8_000;
+/** A focused terminal counts as writing for this long after a key: its draft is on the screen, never empty. */
+const TERMINAL_DRAFT_MS = 60_000;
 /** How long a showing waits to learn what the account has. */
 const ACCOUNT_WAIT_MS = 5_000;
+/** A silent/automatic update may only show What's New during cold launch (within this window of renderer boot). */
+const COLD_LAUNCH_WINDOW_MS = 60_000;
 
 type NotesPage = {
   digest: ReleaseNotesDigest | null;
@@ -111,12 +123,25 @@ type Showing = {
 export function AnnouncementsHost() {
   useAnnouncementSeenSync();
   const seen = useSeenAnnouncements();
+  const firstAvailable = useFirstAvailableAnnouncements();
   // Some pages are only for accounts that have the feature: what is due changes when the account is read.
   useCloudAccount();
-  const anyDue = dueAnnouncements(seen).length > 0;
+  const anyDue = dueAnnouncements(seen, undefined, undefined, firstAvailable).length > 0;
   const inProject = useAppStore((state) => Boolean(state.project) && !state.showWelcome);
   const [showing, setShowing] = useState<Showing | null>(null);
   const [shownThisLaunch, setShownThisLaunch] = useState(false);
+
+  useEffect(() => {
+    // Anchor newly shipped catalogue pages' freshness to when this machine
+    // first ran a build containing them, and keep lastAnnouncedVersion safe
+    // against rollbacks (using preload's live appVersion so builds without
+    // bundled MDX still rewind after a rollback). Also watch keys from boot so
+    // silent updates know if the person already started typing.
+    watchKeysOnce();
+    recordAvailableAnnouncementPages();
+    const runningVersion = shippedVersionOrNull(window.ade?.app?.appVersion) ?? bundledReleaseNotes.version;
+    reconcileAnnouncedVersionForRunningBuild(runningVersion);
+  }, []);
 
   useEffect(() => {
     const openAll = () => {
@@ -133,10 +158,22 @@ export function AnnouncementsHost() {
     const openAfterUpdate = (event: Event) => {
       const detail = (event as CustomEvent<AfterUpdateDetail>).detail;
       if (!detail) return;
+      // Enforce rollback guard, deduplication, and the Beta 24 h rate limit.
+      // When skipped (e.g. rollback or Beta rate-limit), stay quiet and dismiss
+      // the notice without advancing lastAnnouncedVersion so skipped notes roll up.
+      const decision = decideAfterUpdateAnnouncement({
+        version: detail.version,
+        fromVersion: detail.fromVersion,
+      });
+      if (!decision.show) {
+        detail.onClose();
+        return;
+      }
+      const effectiveFromVersion = decision.effectiveFromVersion;
       // The release notes always come after an update; the feature pages only within the unasked budget,
-      // counted from this computer's last showing before this one, with the account's quiet days once known.
-      const lastUnaskedBefore = lastUnaskedAt();
-      markShowing();
+      // with the account's quiet days once known. Only a showing with pages spends it, when it opens: the
+      // first pick that finds pages holds it, so nothing else unasked takes the day while the showing waits,
+      // and a quit before it opens spends nothing.
       setShownThisLaunch(true);
       cancelArrival();
       const inputWatch = watchInput();
@@ -146,17 +183,35 @@ export function AnnouncementsHost() {
       // The page likely to show first loads while the splash plays too.
       const loader = firstPageLoader();
       void loader.prepare(dueAnnouncements());
-      const pick = () => (unaskedAllowed(Date.now(), lastUnaskedBefore) ? dueAnnouncements() : []);
+      let release: (() => void) | null = null;
+      let heldFrom = 0;
+      const pick = () => {
+        // A suggestion is not held back by the budget; one that spent it while this waited takes the day.
+        if (release && lastUnaskedAt() > heldFrom) {
+          release();
+          return [];
+        }
+        if (!release && !unaskedAllowed()) return [];
+        const pages = dueAnnouncements();
+        if (pages.length > 0 && !release) {
+          release = holdUnasked();
+          heldFrom = lastUnaskedAt();
+        }
+        return pages;
+      };
       let cancelled = false;
       let quietTimer: number | null = null;
       const show = (pages: readonly AnnouncementPageDef[], fromSplash: boolean) => {
         inputWatch.stop();
+        if (pages.length > 0) markShowing();
+        markAfterUpdateAnnounced(detail.version);
+        release?.();
         // Read now, not when the splash went: after a long wait the box is stale, and the logo rises in the middle.
         const from = fromSplash ? bootSplashLogoBox() : null;
         setShowing({
           pages,
           notes: {
-            digest: releaseNotesDigest(detail.version, detail.fromVersion),
+            digest: releaseNotesDigest(detail.version, effectiveFromVersion),
             resumedChats: detail.resumedChats,
             changelogUrl: detail.changelogUrl,
             githubReleaseUrl: detail.githubReleaseUrl,
@@ -175,6 +230,22 @@ export function AnnouncementsHost() {
           await loader.prepare(pages);
           if (cancelled) return;
           // Straight from the splash only when nobody has touched ADE yet.
+          if (detail.silent) {
+            const isColdLaunchQuiet =
+              inputWatch.lastInputAt() === null
+              && lastKeyAt === null
+              && performance.now() <= COLD_LAUNCH_WINDOW_MS
+              && quietNow(inputWatch, null);
+            if (isColdLaunchQuiet) return show(pages, true);
+            // A silent/automatic update never pops What's New mid-work: stay quiet,
+            // keep the installed notice undismissed (do not call detail.onClose) so
+            // the next quiet cold launch can show it, leave lastAnnouncedVersion
+            // untouched, and do not consume this launch's in-project showing budget.
+            inputWatch.stop();
+            release?.();
+            setShownThisLaunch(false);
+            return;
+          }
           if (inputWatch.lastInputAt() === null && quietNow(inputWatch, null)) return show(pages, true);
           // Otherwise wait for a quiet moment, then rise in the middle. The pages are picked again
           // then (Help may have shown some meanwhile), and a new first page loads before it opens.
@@ -195,6 +266,7 @@ export function AnnouncementsHost() {
         cancelled = true;
         cancelSplash();
         inputWatch.stop();
+        release?.();
         if (quietTimer != null) window.clearInterval(quietTimer);
       };
     };
@@ -310,6 +382,7 @@ type InputWatch = {
 function watchInput(): InputWatch {
   let lastInputAt: number | null = null;
   let composing = false;
+  watchKeysOnce();
   const noteInput = () => { lastInputAt = Date.now(); };
   // An IME composition counts as typing from its first key, before any keydown commits text.
   const onCompositionStart = () => { composing = true; noteInput(); };
@@ -337,39 +410,38 @@ function watchInput(): InputWatch {
 /**
  * A moment the modal may open over the person's work: the window shows, no
  * dialog or hint is up, the person is not writing (a focused field with text,
- * a focused terminal, an open IME composition), and nothing was typed or
- * clicked for `INPUT_QUIET_MS` (`since` null: nothing yet). An empty focused
- * composer may show it.
+ * a focused terminal typed in within `TERMINAL_DRAFT_MS`, an open IME
+ * composition), and nothing was typed or clicked for `INPUT_QUIET_MS`
+ * (`since` null: nothing yet). An empty focused composer may show it.
  */
 function quietNow(input: InputWatch, since: number | null): boolean {
   if (document.hidden || floatingLayerBusy() || editingTextNow() || input.composing()) return false;
+  if (terminalFocused() && typedLately()) return false;
   return since === null || Date.now() - since >= INPUT_QUIET_MS;
 }
 
 /**
- * The four colours the modal's glow floats in: the current background
- * picture's ramp (the same one the window mesh paints), or the theme's own
- * accents when there is no picture, as in Settings › Appearance's preview.
+ * The last key or IME event anywhere in this window, for the terminal-draft
+ * rule. Kept for the window's life, not per showing's watch, so a draft typed
+ * just before a watch starts still counts. One passive listener.
  */
-function useGlowColors(): CSSProperties {
-  const scene = useActiveScene();
-  const mode = useAppStore((state) => state.theme);
-  const themeId = useAppearanceStore(selectEffectiveThemeId);
-  const customThemes = useAppearanceStore((state) => state.customThemes);
-  const scenePalette = scene.kind === "image" ? scene.palette : null;
-  return useMemo(() => {
-    let colors: string[];
-    if (scenePalette) {
-      colors = backdropThemeFromScene(scenePalette, mode).colors
-        .slice(1)
-        .map(([r, g, b]) => `rgb(${Math.round(r * 255)} ${Math.round(g * 255)} ${Math.round(b * 255)})`);
-    } else {
-      const palette = resolveTheme(resolveThemeById(themeId, customThemes)).palette;
-      colors = [palette.accentDeep, `color-mix(in srgb, ${palette.accentDeep} 50%, ${palette.info})`, palette.accent, palette.accentBright];
-    }
-    return Object.fromEntries(colors.map((color, index) => [`--wn-glow-${index + 1}`, color])) as CSSProperties;
-  }, [customThemes, mode, scenePalette, themeId]);
+let lastKeyAt: number | null = null;
+let keysWatched = false;
+function watchKeysOnce(): void {
+  if (keysWatched) return;
+  keysWatched = true;
+  const noteKey = () => { lastKeyAt = Date.now(); };
+  window.addEventListener("keydown", noteKey, { capture: true, passive: true });
+  window.addEventListener("compositionstart", noteKey, { capture: true, passive: true });
 }
+
+/** The person typed within `TERMINAL_DRAFT_MS` (keys before the first watch began are unknown). */
+function typedLately(): boolean {
+  return lastKeyAt !== null && Date.now() - lastKeyAt < TERMINAL_DRAFT_MS;
+}
+
+/** The white mark: the modal is always on the dark sky. */
+const WORDMARK_SRC = adeWordmarkSrc("dark");
 
 /** More pages than this are listed by name. */
 const NAMED_PAGES_FROM = 6;
@@ -402,7 +474,6 @@ function AnnouncementsModal({
   const dialogReady = useArrivalDialogReady(arrives);
   const brandMarkRef = useRef<HTMLSpanElement>(null);
   const version = arrival?.version ?? null;
-  const wordmarkSrc = useAdeWordmarkSrc();
   const windowInFront = useWindowInFront();
   const items = useMemo<ModalItem[]>(() => [
     ...pages.map((page) => ({ key: page.id, title: page.title, page })),
@@ -427,7 +498,6 @@ function AnnouncementsModal({
     nextPage?.load().catch(() => undefined);
   }, [nextPage]);
 
-  const glowColors = useGlowColors();
   const Page = item.page?.Page ?? null;
   const flight = flying ? (
     <WhatsNewLogoFlight
@@ -453,7 +523,7 @@ function AnnouncementsModal({
         maxHeight="min(92vh, 900px)"
         bodyPadding={false}
         panelClassName={arrives ? `ade-whats-new ade-whats-new--arrive${turned ? "" : " ade-whats-new--intro"}` : "ade-whats-new"}
-        panelStyle={glowColors}
+        material="none"
         preventAutoFocus={unasked}
         testId="whats-new"
         footer={(
@@ -503,26 +573,16 @@ function AnnouncementsModal({
           </div>
         )}
       >
-        {/* Colour from the window's background, drifting; each page moves it somewhere new. */}
-        <div
-          className="ade-whats-new-glow"
-          data-page={index % 3}
-          data-resting={windowInFront ? undefined : "true"}
-          data-loop-clock="off"
-          aria-hidden
-        >
-          <span />
-          <span />
-          <span />
-        </div>
+        {/* DAEX's own dusk, in every theme: each page is an ad for a feature. */}
+        <WhatsNewSky resting={!windowInFront} />
         <p className="ade-whats-new-brand">
           <span
             ref={brandMarkRef}
             className="ade-whats-new-mark"
             data-arrival={arrives ? (flying ? "waiting" : "landed") : undefined}
-            style={{ "--wn-mark-mask": `url("${wordmarkSrc}")` } as CSSProperties}
+            style={{ "--wn-mark-mask": `url("${WORDMARK_SRC}")` } as CSSProperties}
           >
-            <AdeWordmark alt="" draggable={false} />
+            <img src={WORDMARK_SRC} alt="" draggable={false} />
           </span>
           <span className="ade-whats-new-title">
             What's new in {BRAND.NAME}

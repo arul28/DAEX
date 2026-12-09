@@ -16,7 +16,7 @@
  * link opens ADE's own viewer page (`phoneViewerPage.ts`).
  */
 
-import { CLOUD_PHONE_IDLE_SECONDS } from "../../../desktop/src/shared/cloudPhone";
+import { CLOUD_PHONE_IDLE_SECONDS, CLOUD_PHONE_PROVIDER_IDLE_SECONDS } from "../../../desktop/src/shared/cloudPhone";
 import { CLOUD_PATHS, withoutPhoneProviderNames, type CloudPhoneDevice } from "./contract";
 import { fail, json } from "./http";
 import { LIVE_STATES, TOKEN_MINUTES, VIEW_MINUTES, stopRefused, type PhoneProviderServer, type PhoneRead, type PhoneWhere } from "./phoneProvider";
@@ -27,7 +27,7 @@ import { accountRules, logCloud, reportCloudFailure, type CloudEnv } from "./sto
 /** What Revyl bills ADE: the second, at $3.60 an hour, which is 1,000 micro-dollars a second. */
 export const REVYL_MICROS_PER_SECOND = 1_000;
 /** Revyl's idle stop takes 300 to 900 seconds. */
-const MIN_IDLE_SECONDS = 300;
+const MIN_IDLE_SECONDS = CLOUD_PHONE_PROVIDER_IDLE_SECONDS.revyl;
 
 /** ADE's phone names as Revyl's models (`GET /execution/device-targets`). */
 const REVYL_DEVICES: Record<CloudPhoneDevice, { model: string; os: string }> = {

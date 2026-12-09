@@ -27,7 +27,7 @@ import { newClientSendId, queuedMessageOpen } from "../../../shared/adeCloud/cha
 import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { parseCtoCopyTailEnvelopes } from "../../../shared/ctoTailParser";
-import type { PersonalChatStreamEventsResult } from "../../../shared/types";
+import type { AutomationWebhookListEntry, PersonalChatStreamEventsResult } from "../../../shared/types";
 import type { CtoHomeBridge } from "../cto/ctoHomeBridge";
 
 /**
@@ -1052,6 +1052,7 @@ export function createBotCtoBridge(
     writeSkill: (args) => call("writeSkill", args),
     deleteSkill: (args) => call("deleteSkill", args),
     undoLearned: (args) => call("undoLearned", args),
+    tidyMemory: (args) => call("tidyMemory", args),
     previewSystemPrompt: () => call("previewSystemPrompt"),
     refreshContext: () => call("refreshContext"),
     getSummary: (args) => agentChat.getSummary(args, null as never),
@@ -1060,6 +1061,13 @@ export function createBotCtoBridge(
     runScheduledWorkNow: (args) => agentChat.runScheduledWorkNow(args, null as never),
     cancelScheduledWork: (args) => agentChat.cancelScheduledWork(args, null as never),
     setScheduledWorkPaused: (args) => agentChat.setScheduledWorkPaused(args, null as never),
+    listEventTriggers: async () => {
+      const rows = await call<AutomationWebhookListEntry[]>("listEventTriggers");
+      return Array.isArray(rows) ? rows : [];
+    },
+    setEventTriggerEnabled: (args) => call("setEventTriggerEnabled", args),
+    testEventTrigger: (args) => call("testEventTrigger", args),
+    deleteEventTrigger: (args) => call("deleteEventTrigger", args),
     onEvent: (listener) => agentChat.onEvent(listener),
   };
 }

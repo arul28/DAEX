@@ -277,9 +277,12 @@ function madeByChat(approval: CloudApproval): string | null {
  */
 export class CloudDeclined extends AdeExpectedError {
   readonly code = "cloud_declined";
-  constructor(message: string) {
+  /** The person answered the card with No (not a timeout, a closed card, or a refusal with no card). */
+  readonly saidNo: boolean;
+  constructor(message: string, options: { saidNo?: boolean } = {}) {
     super(message, "user");
     this.name = "CloudDeclined";
+    this.saidNo = options.saidNo === true;
   }
 }
 
@@ -974,7 +977,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       }
       throw new CloudDeclined(closed);
     }
-    throw new CloudDeclined(`${card.title}: the person said no, so nothing was done.`);
+    throw new CloudDeclined(`${card.title}: the person said no, so nothing was done.`, { saidNo: true });
   };
 
   /** True when nothing here can make a machine. */

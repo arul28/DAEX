@@ -964,6 +964,7 @@ describe("agent-session run budget", () => {
     const startCrossMachineHandoff = vi.fn(async () => {
       throw new MovedAwayChatError("chat-123", {
         handoffId: "move-1",
+        targetMachineKey: null,
         targetMachineName: "Mac mini",
         targetSessionId: "chat-destination",
       });
@@ -1013,6 +1014,7 @@ describe("agent-session run budget", () => {
     const startCrossMachineHandoff = vi.fn(async () => {
       throw new MovedAwayChatError("chat-123", {
         handoffId: "move-1",
+        targetMachineKey: null,
         targetMachineName: "Mac mini",
         targetSessionId: "chat-destination",
       });

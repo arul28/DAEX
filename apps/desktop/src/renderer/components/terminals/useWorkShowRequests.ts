@@ -372,6 +372,9 @@ export function useWorkShowRequests({
         setTool: reveal ? setWorkSidebarTool : showWorkSidebarTool,
       });
       if (workSidebarVisible) return openPane(false);
+      // The person took the tool over (or asked to open it) to work in it, and
+      // the floating card is view-only: the pane is the only place they can.
+      if (request.byPerson) return openPane(true);
       if (floatsOnChatLane(request)) {
         const floated = asFloating(pane.showFloating(request), pane.floating);
         // An automatic offer is not a person's request and never rearranges

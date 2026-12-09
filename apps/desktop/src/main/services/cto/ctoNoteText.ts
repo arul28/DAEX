@@ -29,7 +29,8 @@ function isNegated(text: string): boolean {
   return text.replace(/[‘’ʼ]/g, "'").toLowerCase().split(/[^a-z']+/).some((word) => NEGATION_WORDS.has(word));
 }
 
-function similarityTerms(text: string): Set<string> {
+/** A note's content words, as `noteSimilarity` compares them. */
+export function noteTerms(text: string): Set<string> {
   const terms = new Set<string>();
   for (const part of text.replace(TAG_SUFFIX_PATTERN, "").toLowerCase().split(/[^a-z0-9]+/)) {
     // Numbers count however short: "Node 22" and "Node 20" are different notes.
@@ -46,8 +47,8 @@ function similarityTerms(text: string): Set<string> {
  */
 export function noteSimilarity(a: string, b: string): number {
   if (isNegated(a) !== isNegated(b)) return 0;
-  const left = similarityTerms(a);
-  const right = similarityTerms(b);
+  const left = noteTerms(a);
+  const right = noteTerms(b);
   if (!left.size || !right.size) return a.trim().toLowerCase() === b.trim().toLowerCase() ? 1 : 0;
   let shared = 0;
   for (const term of left) if (right.has(term)) shared += 1;

@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckCircle,
   Clock,
@@ -27,6 +27,7 @@ import {
   UNGROUPED_WORK_GROUP_KEY,
   buildSessionLivingBrief,
   resolveWorkGroupAccentColor,
+  workGroupKey,
   type SessionLivingBrief,
   type SessionWorkGroup,
 } from "../../../shared/workGroups";
@@ -38,6 +39,9 @@ import { GRID_SESSION_DND_MIME } from "../../lib/workGrid";
 import {
   WORK_GROUP_SESSION_DND_MIME,
   WorkGroupGlyph,
+  clearWorkGroupDrag,
+  getActiveWorkGroupDrag,
+  startWorkGroupDrag,
 } from "./WorkGroupUi";
 
 /* ──────────────────────────────────────────────────────────────────────────
@@ -222,7 +226,9 @@ export function WorkKanbanBoard({
   const activeGroupFilter = useMemo(() => {
     if (!selectedGroupFilter) return null;
     if (selectedGroupFilter === UNGROUPED_COLUMN_KEY) return UNGROUPED_COLUMN_KEY;
-    return workGroups.some((g) => g.id === selectedGroupFilter) ? selectedGroupFilter : null;
+    return workGroups.some((g) => workGroupKey(g) === selectedGroupFilter || g.id === selectedGroupFilter)
+      ? selectedGroupFilter
+      : null;
   }, [selectedGroupFilter, workGroups]);
 
   const filteredBuckets = useMemo(() => {
@@ -230,7 +236,7 @@ export function WorkKanbanBoard({
     const match = (s: TerminalSessionSummary) =>
       activeGroupFilter === UNGROUPED_COLUMN_KEY
         ? !s.workGroup
-        : s.workGroup?.id === activeGroupFilter;
+        : Boolean(s.workGroup && (workGroupKey(s.workGroup) === activeGroupFilter || s.workGroup.id === activeGroupFilter));
     return {
       needs_you: buckets.needs_you.filter(match),
       working: buckets.working.filter(match),
@@ -245,9 +251,11 @@ export function WorkKanbanBoard({
       { group: SessionWorkGroup | null; key: string; label: string; accent: string; sessions: TerminalSessionSummary[] }
     >();
     for (const g of workGroups) {
-      map.set(g.id, {
+      const canonicalKey = workGroupKey(g);
+      if (map.has(canonicalKey)) continue;
+      map.set(canonicalKey, {
         group: g,
-        key: g.id,
+        key: canonicalKey,
         label: g.name,
         accent: resolveWorkGroupAccentColor(g.color) ?? "var(--color-accent)",
         sessions: [],
@@ -257,16 +265,17 @@ export function WorkKanbanBoard({
     for (const session of allBoardSessions) {
       const g = session.workGroup;
       if (g) {
-        let col = map.get(g.id);
+        const canonicalKey = workGroupKey(g);
+        let col = map.get(canonicalKey);
         if (!col) {
           col = {
             group: g,
-            key: g.id,
+            key: canonicalKey,
             label: g.name,
             accent: resolveWorkGroupAccentColor(g.color) ?? "var(--color-accent)",
             sessions: [],
           };
-          map.set(g.id, col);
+          map.set(canonicalKey, col);
         }
         col.sessions.push(session);
       } else {
@@ -296,12 +305,28 @@ export function WorkKanbanBoard({
     return Boolean(dragging) && dragging?.fromColumn !== column.key;
   }, []);
 
+  useEffect(() => {
+    if (dragOverGroupKey === null && dragOverColumn === null) return undefined;
+    const clear = () => {
+      setDragOverGroupKey(null);
+      setDragOverColumn(null);
+    };
+    window.addEventListener("dragend", clear, true);
+    return () => window.removeEventListener("dragend", clear, true);
+  }, [dragOverColumn, dragOverGroupKey]);
+
   const canAcceptGroupDrop = useCallback(
     (targetKey: string, externalSidebarDrag = false): boolean => {
       if (!onAssignWorkGroup) return false;
       const dragging = draggingRef.current;
       if (dragging) return dragging.fromGroupKey !== targetKey;
-      return externalSidebarDrag;
+      if (!externalSidebarDrag) return false;
+      const activeExternal = getActiveWorkGroupDrag();
+      if (activeExternal) {
+        const externalKey = activeExternal.currentGroupId ?? UNGROUPED_COLUMN_KEY;
+        if (externalKey === targetKey) return false;
+      }
+      return true;
     },
     [onAssignWorkGroup],
   );
@@ -362,12 +387,13 @@ export function WorkKanbanBoard({
               All
             </button>
             {workGroups.map((group) => {
-              const selected = activeGroupFilter === group.id;
+              const gKey = workGroupKey(group);
+              const selected = activeGroupFilter === gKey || activeGroupFilter === group.id;
               return (
                 <button
-                  key={group.id}
+                  key={gKey}
                   type="button"
-                  onClick={() => setSelectedGroupFilter(selected ? null : group.id)}
+                  onClick={() => setSelectedGroupFilter(selected ? null : gKey)}
                   className={cn(
                     "inline-flex max-w-[11rem] items-center gap-1.5 rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors",
                     selected
@@ -517,7 +543,7 @@ export function WorkKanbanBoard({
                               draggingRef.current = {
                                 sessionId,
                                 fromColumn: column.key,
-                                fromGroupKey: session.workGroup?.id ?? UNGROUPED_COLUMN_KEY,
+                                fromGroupKey: session.workGroup ? workGroupKey(session.workGroup) : UNGROUPED_COLUMN_KEY,
                               };
                             }}
                             onDragEnd={endDrag}
@@ -605,7 +631,8 @@ export function WorkKanbanBoard({
                   const accepted = canAcceptGroupDrop(col.key, fromExternalSidebar);
                   endDrag();
                   if (!accepted || !sessionId || !onAssignWorkGroup) return;
-                  if (fromExternalSidebar && (externalCurrentGroupId ?? null) === (col.group?.id ?? null)) return;
+                  const externalGroupKey = externalCurrentGroupId ?? UNGROUPED_COLUMN_KEY;
+                  if (fromExternalSidebar && externalGroupKey === col.key) return;
                   const session = sessionById.get(sessionId);
                   if (!session) return;
                   event.preventDefault();
@@ -809,18 +836,24 @@ function BoardSessionCard({
       onDragStart={(event) => {
         event.dataTransfer.setData(WORK_BOARD_DND_MIME, session.id);
         event.dataTransfer.setData(GRID_SESSION_DND_MIME, session.id);
+        const currentGroupKey = session.workGroup ? workGroupKey(session.workGroup) : null;
         event.dataTransfer.setData(
           WORK_GROUP_SESSION_DND_MIME,
           JSON.stringify({
             sessionId: session.id,
-            currentGroupId: session.workGroup?.id ?? null,
+            currentGroupId: currentGroupKey,
           }),
         );
-        event.dataTransfer.effectAllowed = "move";
+        startWorkGroupDrag({
+          sessionIds: [session.id],
+          currentGroupId: currentGroupKey,
+        });
+        event.dataTransfer.effectAllowed = "copyMove";
         setDragging(true);
         onDragStart(session.id);
       }}
       onDragEnd={() => {
+        clearWorkGroupDrag();
         setDragging(false);
         onDragEnd();
       }}

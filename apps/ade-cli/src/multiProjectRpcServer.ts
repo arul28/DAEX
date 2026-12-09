@@ -18,6 +18,7 @@ import { MACHINE_SCOPE_DOMAINS, MACHINE_SCOPE_PROJECT_ID, machineScopeActionAllo
 import { readDeletedChatOnDisk } from "../../desktop/src/main/services/chat/deletedChats";
 import { resolveCurrentCliEntry } from "./lib/cliDelegation";
 import { isInsideTempFolder } from "../../desktop/src/main/services/shared/pathCompare";
+import { withTimeout } from "../../desktop/src/main/services/shared/withTimeout";
 import { checkHostReachability } from "./services/sync/hostReachabilityCheck";
 import { ACTION_NOT_CALLABLE_CODE, encodeCodedErrorMessage } from "../../desktop/src/shared/codedError";
 import { captureError } from "../../desktop/src/shared/sentry/capture";
@@ -227,7 +228,9 @@ import {
   AGENT_REMOTE_MACHINE_METHODS,
   MAX_FOREIGN_CALLER_HANDLERS,
   childParentSlot,
+  childWorkGroupSlot,
   createdChatSessionId,
+  extractRemoteChildSpawnSummary,
   omitRemoteCaller,
   readMachineCallScope,
   remoteActionResult,
@@ -238,6 +241,8 @@ import { readInstalledDesktopAppVersion } from "../../desktop/src/main/services/
 import { brainStartedAgoMs, readMachineUpdateBlock } from "./lib/hostUpdateFacts";
 import { readDesktopUpdateInstallMode } from "../../desktop/src/main/services/native/desktopUpdateInstallMode";
 import { resolveProjectAdeDir } from "../../desktop/src/shared/adeDirNames";
+import { humanHoldActiveData, humanHoldActiveMessage, toolHoldKindForAction } from "../../desktop/src/shared/types/toolHolds";
+import { machineToolHoldBlocking } from "./services/workTools/toolHolds";
 import type { SnapshotDeltaSyncResult, SnapshotSyncInput } from "../../desktop/src/main/services/projects/cloudPartialClone";
 
 type HandlerEntry = {
@@ -662,14 +667,22 @@ async function mapBootedProjectRuntimes<T>(
   return answers.flat();
 }
 
+/** How long an activity read waits on the scouts scope before counting it idle (it is still starting). */
+const SCOUTS_ACTIVITY_READ_MS = 1_000;
+
 export async function readMachineRuntimeActivitySummary(args: BootedRuntimeSources & {
   personalChatScope: Partial<Pick<PersonalChatScope, "activitySummary">>;
+  botsScope?: { bootedRuntime(): Promise<AdeRuntime | null> } | null;
 }): Promise<RuntimeActivitySummary> {
+  // A scouts scope still starting has no turns yet: never wait on its startup
+  // (it can queue behind a Git read), or the project reads below wait with it.
+  const botsRuntime = args.botsScope ? await withTimeout(args.botsScope.bootedRuntime(), SCOUTS_ACTIVITY_READ_MS) : null;
   const parts: RuntimeActivityCounts[] = [
     ...await mapBootedProjectRuntimes(args, (runtime) => summarizeRuntimeActivity(runtime)),
     typeof args.personalChatScope.activitySummary === "function"
       ? await args.personalChatScope.activitySummary()
       : { activeAgentTurns: 0, activeWorkSessions: 0 },
+    ...(botsRuntime ? [summarizeRuntimeActivity(botsRuntime)] : []),
   ];
   const activeAgentTurns = parts.reduce((total, part) => total + part.activeAgentTurns, 0);
   const activeWorkSessions = parts.reduce((total, part) => total + part.activeWorkSessions, 0);
@@ -685,15 +698,21 @@ export async function readMachineRuntimeActivitySummary(args: BootedRuntimeSourc
   };
 }
 
-/** What the cloud busy list reads, across every project this brain booted and its personal chats. */
+/** What the cloud busy list reads, across every project this brain booted, its personal chats, and its scouts scope. */
 export async function readMachineBusyFacts(args: BootedRuntimeSources & {
   personalChatScope: Partial<Pick<PersonalChatScope, "busyFacts">>;
+  botsScope?: { busyFacts(): Promise<Pick<CloudBusyFacts, "chats" | "terminals" | "watchedTerminals">> } | null;
+  logger?: { warn(event: string, data?: Record<string, unknown>): void } | null;
 }): Promise<Pick<CloudBusyFacts, "chats" | "terminals" | "laneSetups" | "watchedTerminals">> {
   const parts: Array<Pick<CloudBusyFacts, "chats" | "terminals" | "laneSetups" | "watchedTerminals">> = [
     ...await mapBootedProjectRuntimes(args, (runtime) => readRuntimeBusyFacts(runtime)),
     typeof args.personalChatScope.busyFacts === "function"
       ? await args.personalChatScope.busyFacts()
       : { chats: [], terminals: [] },
+    ...(args.botsScope ? [await args.botsScope.busyFacts().catch((error: unknown) => {
+      args.logger?.warn("cloud.scouts_busy_read_failed", { error: error instanceof Error ? error.message : String(error) });
+      return { chats: [], terminals: [] };
+    })] : []),
   ];
   const laneSetups = parts.reduce((total, part) => total + (part.laneSetups ?? 0), 0);
   const watchedTerminals = parts.reduce((total, part) => total + (part.watchedTerminals ?? 0), 0);
@@ -1908,6 +1927,14 @@ function remoteWorkCallKind(
   if (call.domain === "mac_desktop") return "desktop";
   if (call.domain === "app_control") return "app_control";
   return null;
+}
+
+/** The tool action an `ade/actions/call` sent to another machine runs, when its domain is one a person can hold. */
+function forwardedToolAction(method: string, params: Record<string, unknown>): { domain: string; action: string } | null {
+  if (method !== "ade/actions/call" || params.name !== "run_ade_action" || !isRecord(params.arguments)) return null;
+  const { domain, action } = params.arguments;
+  if (typeof domain !== "string" || typeof action !== "string" || !toolHoldKindForAction(domain, action)) return null;
+  return { domain, action };
 }
 
 /** The tool mark each kind of work on another machine lights (`sessionToolUseRecord.ts`). */
@@ -5126,12 +5153,48 @@ export function createMultiProjectRpcRequestHandler(
       const located = callerChat
         ? await options.crossScopeChats?.locateChat(callerChat, { boot: false }).catch(() => null) ?? null
         : null;
-      const forwardParams = isRecord(requestParams.params) ? omitProjectId(requestParams.params) : {};
+      let forwardParams = isRecord(requestParams.params) ? omitProjectId(requestParams.params) : {};
+      // Take over / hand back: a tool the person holds is refused to the
+      // chat's agent on another machine too, before the call leaves here.
+      const toolCall = callerChat ? forwardedToolAction(forwardMethod, forwardParams) : null;
+      if (callerChat && toolCall) {
+        const laneId = located?.runtime.sessionService.get(callerChat)?.laneId ?? null;
+        const hold = machineToolHoldBlocking({ ...toolCall, chatSessionId: callerChat, laneId });
+        if (hold) {
+          throw new JsonRpcError(JsonRpcErrorCode.policyDenied, humanHoldActiveMessage(hold), humanHoldActiveData(hold));
+        }
+      }
       const parentSlot = childParentSlot(forwardMethod, forwardParams);
       // A child this chat starts there gets a token that machine must hand
       // back with every report; only that report is accepted here.
       const startsOwnChild = Boolean(callerChat && parentSlot?.read() === callerChat);
       const wakeToken = startsOwnChild ? randomBytes(24).toString("base64url") : null;
+      // Propagate the parent's Workstream Group (or auto-plan one for a
+      // cross-machine spawn) so parent and remote child share the exact same
+      // group id instead of splitting into duplicate groups.
+      const workGroupSlot = startsOwnChild ? childWorkGroupSlot(forwardMethod, forwardParams) : null;
+      const callerRuntimeForWorkGroup =
+        startsOwnChild && callerChat && workGroupSlot && !workGroupSlot.read()
+          ? (located?.runtime ?? await locateSessionRuntime(callerChat).catch((error: unknown) => {
+              captureError(error, {
+                level: "warning",
+                tags: { area: "work_groups", step: "locate_remote_parent" },
+                fingerprint: ["work_groups", "locate_remote_parent"],
+              });
+              return null;
+            }))
+          : null;
+      const plannedRemoteWorkGroup = (() => {
+        if (!callerChat || !callerRuntimeForWorkGroup) return null;
+        if (typeof callerRuntimeForWorkGroup.agentChatService?.planWorkGroupForRemoteChild === "function") {
+          return callerRuntimeForWorkGroup.agentChatService.planWorkGroupForRemoteChild(callerChat);
+        }
+        const existingGroup = callerRuntimeForWorkGroup.sessionService.get(callerChat)?.workGroup ?? null;
+        return existingGroup ? { group: existingGroup, createdForParent: false } : null;
+      })();
+      if (plannedRemoteWorkGroup && workGroupSlot) {
+        forwardParams = workGroupSlot.write(plannedRemoteWorkGroup.group);
+      }
       // A shell, device, screen or App Control session this chat drives there.
       const remoteWorkKind = callerChat ? remoteWorkCallKind(forwardMethod, forwardParams) : null;
       // The caller's "tool in use" mark (`sessionToolUseRecord.ts`): a chat, or
@@ -5227,6 +5290,20 @@ export function createMultiProjectRpcRequestHandler(
         // A child this chat started there: remember it, so that machine's
         // report of its finished turns is accepted here and nowhere else.
         const childSessionId = startsOwnChild ? createdChatSessionId(answer.result) : null;
+        if (callerChat && childSessionId && plannedRemoteWorkGroup?.createdForParent && callerRuntimeForWorkGroup) {
+          try {
+            const parentSessions = callerRuntimeForWorkGroup.sessionService;
+            if (!parentSessions.get(callerChat)?.workGroup && !parentSessions.isManuallyUngrouped?.(callerChat)) {
+              parentSessions.setWorkGroup(callerChat, plannedRemoteWorkGroup.group);
+            }
+          } catch (error) {
+            captureError(error, {
+              level: "warning",
+              tags: { area: "work_groups", step: "persist_remote_parent" },
+              fingerprint: ["work_groups", "persist_remote_parent"],
+            });
+          }
+        }
         if (callerChat && wakeToken && childSessionId) {
           options.crossScopeChats?.recordRemoteChild({
             parentChatSessionId: callerChat,
@@ -5236,6 +5313,25 @@ export function createMultiProjectRpcRequestHandler(
             machineName: answer.machine.name,
             wakeToken,
           });
+          // Emit `subagent_started` into the parent immediately so desktop and
+          // iOS show the remote child card while it runs.
+          try {
+            const spawned = extractRemoteChildSpawnSummary(forwardMethod, forwardParams, answer.result);
+            located?.runtime.agentChatService?.notifyRemoteChildSpawned?.({
+              parentSessionId: callerChat,
+              childSessionId,
+              laneId: spawned.laneId,
+              label: spawned.label,
+              spawnKind: spawned.spawnKind,
+              provider: spawned.provider,
+              model: spawned.model,
+              reasoningEffort: spawned.reasoningEffort,
+              readOnly: spawned.readOnly,
+              machineName: answer.machine.name,
+            });
+          } catch (error) {
+            console.warn("[remote-child] could not emit subagent_started into parent chat", error);
+          }
         }
         return answer;
       } catch (error) {
@@ -5254,6 +5350,7 @@ export function createMultiProjectRpcRequestHandler(
         projectRegistry,
         scopeRegistry,
         personalChatScope,
+        botsScope: options.botsScopeRuntime,
       });
     }
 

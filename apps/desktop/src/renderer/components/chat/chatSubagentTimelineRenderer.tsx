@@ -55,11 +55,12 @@ function renderSubagentCard(
   const openTranscript = !event.childSessionId && options?.chatInfoHostAvailable
     ? () => options.onOpenChatInfo?.(event.agentKey)
     : undefined;
+  const childLaneId = event.childMachineName ? null : options?.laneId ?? null;
   if (event.type === "subagent_spawn_anchor") {
     return (
       <SubagentSpawnCard
         event={event}
-        laneId={options?.laneId ?? null}
+        laneId={childLaneId}
         provider={subagentCardProvider(event.provider, event.childSessionId, options)}
         onOpenTranscript={openTranscript}
         onStop={event.taskId && options?.onStopSubagent
@@ -71,7 +72,7 @@ function renderSubagentCard(
   return (
     <SubagentResultCard
       event={event}
-      laneId={options?.laneId ?? null}
+      laneId={childLaneId}
       provider={subagentCardProvider(event.provider, event.childSessionId, options)}
       onViewTranscript={openTranscript}
     />

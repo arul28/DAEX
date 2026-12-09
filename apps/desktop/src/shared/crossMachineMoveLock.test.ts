@@ -33,6 +33,7 @@ describe("crossMachineMoveLock", () => {
   it("locks every unresumed continued move and uses its destination when available", () => {
     expect(crossMachineMoveLock(continuedRecord())).toEqual({
       handoffId: "handoff-1",
+      targetMachineKey: "studio-key",
       targetMachineName: "Mac Studio",
       targetSessionId: "chat-2",
     });
@@ -41,6 +42,7 @@ describe("crossMachineMoveLock", () => {
     expect(crossMachineMoveLock(continuedRecord({ state: "sending" }))).toBeNull();
     expect(crossMachineMoveLock(continuedRecord({ continuedOn: null, targetSessionId: null }))).toEqual({
       handoffId: "handoff-1",
+      targetMachineKey: "studio-key",
       targetMachineName: "Mac Studio",
       targetSessionId: "unknown",
     });
