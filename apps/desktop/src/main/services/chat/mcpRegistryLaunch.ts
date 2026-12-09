@@ -20,7 +20,7 @@ import {
 import type { AgentChatProvider } from "../../../shared/types/chat";
 import { readCachedMcpRegistry } from "../mcp/mcpRegistryCache";
 import { hasActiveComposioApps } from "../composio/composioAppsCache";
-import { pathsEqual } from "../shared/pathCompare";
+import { isPathInside, pathsEqual } from "../shared/pathCompare";
 import { shouldUseWindowsCmdWrapper } from "../shared/processExecution";
 
 /** Secret-free stdio MCP bridge for Composio-connected apps (works on all 13 providers). */
@@ -69,7 +69,17 @@ export function resolveDaexCliSpawn(
   }
   if (shouldUseWindowsCmdWrapper(cli, platform)) {
     const cliEntry = env.ADE_CLI_ENTRY_PATH?.trim() || "";
-    if (cliEntry && JS_ENTRY_RE.test(cliEntry)) {
+    const envCliPath = env.ADE_CLI_PATH?.trim() || env.DAEX_CLI_PATH?.trim() || "";
+    // Only substitute `ADE_CLI_ENTRY_PATH` when it belongs to the selected CLI
+    // installation (never hijack an explicitly-selected wrapper from another install).
+    const cliMatchesEntryInstall =
+      !cliCommand?.trim()
+      || (Boolean(envCliPath) && pathsEqual(cli, envCliPath))
+      || (Boolean(cliEntry) && (
+        isPathInside(path.resolve(cliEntry), path.dirname(path.resolve(cli)))
+        || isPathInside(path.resolve(cli), path.dirname(path.resolve(cliEntry)))
+      ));
+    if (cliEntry && JS_ENTRY_RE.test(cliEntry) && cliMatchesEntryInstall) {
       return {
         command: process.execPath,
         prefixArgs: [cliEntry],
@@ -222,33 +232,42 @@ export function isDaexStdioBridgeArgs(args: readonly string[] | null | undefined
 }
 
 /**
- * True only when BOTH `command` and `args` identify DAEX's own registry stdio
- * bridge (preventing an arbitrary user stdio server whose args happen to end in
- * `mcp stdio-bridge registry <name>` from bypassing secret scanning).
+ * True only when the COMPLETE invocation (executable, wrapper/script prefix,
+ * and exact `mcp stdio-bridge registry <name>` tail) matches DAEX's selected
+ * registry bridge launch spec, preventing an arbitrary stdio server from
+ * bypassing secret scanning.
  */
 export function isDaexMcpRegistryBridgeEntry(
   entry: { command?: string | null; args?: readonly string[] | null },
   cliCommand?: string | null,
 ): boolean {
-  if (!isDaexMcpRegistryBridgeArgs(entry.args)) return false;
   const cmd = entry.command?.trim() || "";
-  if (!cmd) return false;
-  const expectedSpawn = resolveDaexCliSpawn(cliCommand);
-  const resolvedCli = resolveDaexCliCommand(cliCommand);
-  const candidates = [
-    expectedSpawn.command,
-    resolvedCli,
-    process.execPath,
-    process.env.ComSpec?.trim() || "cmd.exe",
-    "cmd.exe",
-    "daex",
-    "ade",
-  ];
-  const base = path.basename(cmd).toLowerCase();
-  if (base === "daex" || base === "ade" || base === "daex.exe" || base === "ade.exe" || base === "daex.cmd" || base === "ade.cmd") {
-    return true;
+  const args = entry.args;
+  if (!cmd || !Array.isArray(args) || args.length < 4) return false;
+  const tail = args.slice(-4);
+  if (
+    tail[0] !== "mcp"
+    || tail[1] !== "stdio-bridge"
+    || tail[2] !== "registry"
+    || typeof tail[3] !== "string"
+    || !isValidMcpRegistryName(tail[3])
+  ) {
+    return false;
   }
-  return candidates.some((candidate) => candidate && pathsEqual(cmd, candidate));
+  const prefix = args.slice(0, -4);
+  const expectedSpawn = resolveDaexCliSpawn(cliCommand);
+  const matchesInvocation = (expectedCmd: string, expectedPrefix: readonly string[]): boolean =>
+    Boolean(expectedCmd)
+    && pathsEqual(cmd, expectedCmd)
+    && prefix.length === expectedPrefix.length
+    && prefix.every((arg, index) => (
+      index === expectedPrefix.length - 1
+        ? pathsEqual(arg, expectedPrefix[index]!)
+        : arg.toLowerCase() === expectedPrefix[index]!.toLowerCase()
+    ));
+  if (matchesInvocation(expectedSpawn.command, expectedSpawn.prefixArgs)) return true;
+  const resolvedCli = resolveDaexCliCommand(cliCommand);
+  return matchesInvocation(resolvedCli, []);
 }
 
 /**

@@ -515,12 +515,30 @@ export function createMcpRegistryService(options: McpRegistryServiceOptions) {
           ? { ok: false, rejected: true, cancelled: true, message: outcome.message }
           : { ok: false, rejected: true, message: outcome.message };
       }
-      // Use the brain's freshest saved `where` scope when available so a stale
-      // renderer snapshot can never widen an already-restricted server.
-      const cachedServer = readCachedMcpRegistry(options.adeHome, null).cached?.servers
-        .find((entry) => entry.name === server.name);
-      const effectiveWhere = cachedServer?.where ?? server.where;
+      // Resolve the server's freshest `where` from live brain settings when
+      // available (falling back to cache), so a stale renderer snapshot can
+      // never widen a server restricted on another computer.
+      let effectiveWhere: WhereScope | undefined = server.where;
+      if (options.settings) {
+        const liveRow = await options.settings.get(ACCOUNT_SCOPE_ALL, MCP_SERVERS_SETTING_KEY);
+        if (liveRow.ok) {
+          const liveServer = normalizeMcpRegistry(liveRow.value).find((entry) => entry.name === server.name);
+          if (liveServer) effectiveWhere = liveServer.where;
+        }
+      } else {
+        const cachedServer = readCachedMcpRegistry(options.adeHome, null).cached?.servers
+          .find((entry) => entry.name === server.name);
+        if (cachedServer) effectiveWhere = cachedServer.where;
+      }
       const where = vaultWhereFor(effectiveWhere);
+      // If a token row already exists and `where` is null ("everywhere"), omit
+      // `where` so a concurrent narrowing edit's tighter vault `where_scope`
+      // is preserved instead of being overwritten back to unrestricted.
+      const tokenKey = mcpOAuthVaultKey(server.name);
+      const existingToken = where === null
+        ? await vault.get(ACCOUNT_SCOPE_ALL, MCP_SECRET_VAULT_KIND, tokenKey)
+        : null;
+      const preserveExistingWhere = where === null && Boolean(existingToken?.ok && existingToken.value);
       // This machine owns renewal when it is allowed by `where`; if the user
       // signed in here for an excluded scope (e.g. "Only DAEX Cloud"), release
       // ownership immediately so an in-scope machine claims and renews it.
@@ -533,11 +551,11 @@ export function createMcpRegistryService(options: McpRegistryServiceOptions) {
       const saved = await vault.set(
         ACCOUNT_SCOPE_ALL,
         MCP_SECRET_VAULT_KIND,
-        mcpOAuthVaultKey(server.name),
+        tokenKey,
         JSON.stringify(outcome.token),
         {
           ...(refreshOwner ? { refreshOwner } : {}),
-          where,
+          ...(preserveExistingWhere ? {} : { where }),
         },
       );
       if (!saved.ok) return saved;
@@ -656,14 +674,36 @@ export function createMcpRegistryService(options: McpRegistryServiceOptions) {
       if (!isValidMcpRegistryName(server)) return INVALID_SECRET;
       if (!vault.setWhere) return { ok: true, value: null };
       // Pull latest keys from the relay first so credentials written on another
-      // computer (or currently withheld from this computer) are included.
+      // computer (or currently withheld from this computer) are included. Fail
+      // closed if the pull fails so scope updates never omit unseen credentials.
       if (vault.sync) {
-        await vault.sync({ maxAgeMs: 0 }).catch((error: unknown) => {
+        let syncResult: AccountVaultResult<unknown>;
+        try {
+          syncResult = await vault.sync({ maxAgeMs: 0 });
+        } catch (error) {
           options.logger?.warn("mcp_registry.sync_where_vault_sync_failed", {
             server,
             reason: error instanceof Error ? error.message : String(error),
           });
-        });
+          return {
+            ok: false,
+            unavailable: true,
+            message: `${BRAND.NAME} couldn't refresh saved credentials for ${server}. Check your connection and try again.`,
+          };
+        }
+        if (!syncResult.ok || (syncResult.value != null && syncResult.value !== "ready")) {
+          options.logger?.warn("mcp_registry.sync_where_vault_sync_not_ready", {
+            server,
+            status: syncResult.ok ? String(syncResult.value) : syncResult.message,
+          });
+          return {
+            ok: false,
+            unavailable: true,
+            message: !syncResult.ok
+              ? syncResult.message
+              : `${BRAND.NAME} couldn't refresh saved credentials for ${server}. Check your connection and try again.`,
+          };
+        }
       }
       const listed = await vault.list(ACCOUNT_SCOPE_ALL);
       if (!listed.ok) return listed;
@@ -692,19 +732,28 @@ export function createMcpRegistryService(options: McpRegistryServiceOptions) {
         key,
       }));
       if (!refs.length) return { ok: true, value: null };
-      const answer = await vault.setWhere(refs, { where: vaultWhereFor(where) });
-      if (!answer.ok) return answer;
-      if (answer.value === "ok") return { ok: true, value: null };
       const syncWhereErrors: Record<Exclude<AccountVaultWhereAnswer, "ok">, string> = {
         stale: "This server's credentials changed on another computer. Try again.",
         unsupported: `${BRAND.NAME}'s account relay doesn't support restricting credential sync yet. Update and try again.`,
         unavailable: `${BRAND.NAME} couldn't update which computers receive ${server}'s credentials. Check your connection and try again.`,
       };
-      return {
-        ok: false,
-        unavailable: true,
-        message: syncWhereErrors[answer.value],
-      };
+      // Chunk to stay under push-relay's MAX_WHERE_ITEMS (50) per request, e.g.
+      // when a server with 32 headers replaces all of them in a single edit.
+      const MAX_WHERE_BATCH = 50;
+      const targetWhere = vaultWhereFor(where);
+      for (let offset = 0; offset < refs.length; offset += MAX_WHERE_BATCH) {
+        const batch = refs.slice(offset, offset + MAX_WHERE_BATCH);
+        const answer = await vault.setWhere(batch, { where: targetWhere });
+        if (!answer.ok) return answer;
+        if (answer.value !== "ok") {
+          return {
+            ok: false,
+            unavailable: true,
+            message: syncWhereErrors[answer.value],
+          };
+        }
+      }
+      return { ok: true, value: null };
     },
 
     /**

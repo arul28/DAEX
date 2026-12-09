@@ -877,7 +877,8 @@ async function handleWhereWrite(request: Request, env: VaultEnv, userId: string)
     const items = JSON.stringify([...writes.values()]);
     const at = new Date().toISOString();
     const releaseMcpOwner =
-      change.kind === "where" && change.where.mode !== "everywhere"
+      (change.kind === "where" && change.where.mode !== "everywhere")
+      || (change.kind === "machine" && !change.on)
         ? ", refresh_owner = case when item_kind = 'secret' and refresh_owner is not null then 'released' else refresh_owner end"
         : "";
     const result = await env.DB.prepare(`

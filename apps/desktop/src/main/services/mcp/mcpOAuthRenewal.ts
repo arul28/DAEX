@@ -45,7 +45,8 @@ export const RENEW_EVERY_MS = 5 * 60 * 1000;
 /** The refresh call times out at 10 s; a lock older than this is a crashed holder's. */
 const RENEW_LOCK_STALE_MS = 60 * 1000;
 const RENEW_LOCK_TIMEOUT_MS = 20 * 1000;
-const renewingMcpOAuthTokens = new Map<string, Promise<McpOAuthToken>>();
+const SHUTDOWN_RENEW_DRAIN_MS = 8 * 1000;
+const renewingMcpOAuthTokens = new Map<string, Promise<McpOAuthToken | null>>();
 
 export type McpTokenStore = {
   read: (key: string) => Promise<string | null>;
@@ -96,17 +97,37 @@ export async function renewDueMcpToken(args: {
   fetchImpl: McpFetch;
   logger?: McpRenewalLogger | null;
   server: string;
-}): Promise<McpOAuthToken> {
+}): Promise<McpOAuthToken | null> {
   const { key, token, store } = args;
   if (!mcpTokenDue(token)) return token;
   const existing = renewingMcpOAuthTokens.get(key);
   if (existing) return await existing;
   const deviceId = readLocalDeviceId(args.adeHome);
-  const readLatest = async (): Promise<{ raw: string | null; token: McpOAuthToken | null }> => {
+  // Distinguish a confirmed missing/withheld vault row (`confirmedMissing: true`)
+  // from a transient vault read failure so a scope narrowing that withholds a
+  // credential from this computer never falls back to returning the stale token,
+  // while transient errors still keep the current token.
+  const readLatest = async (): Promise<{
+    raw: string | null;
+    token: McpOAuthToken | null;
+    confirmedMissing: boolean;
+  }> => {
+    if (store.vault) {
+      const res = await store.vault.get(ACCOUNT_SCOPE_ALL, MCP_SECRET_VAULT_KIND, key);
+      if (!res.ok) return { raw: null, token: null, confirmedMissing: false };
+      if (res.value === null) return { raw: null, token: null, confirmedMissing: true };
+      return { raw: res.value, token: parseMcpOAuthToken(res.value), confirmedMissing: false };
+    }
     const raw = await store.read(key);
-    return { raw, token: parseMcpOAuthToken(raw) };
+    return { raw, token: parseMcpOAuthToken(raw), confirmedMissing: raw === null };
   };
-  const pending = (async (): Promise<McpOAuthToken> => {
+  const resolveAfterRead = (
+    latest: { raw: string | null; token: McpOAuthToken | null; confirmedMissing: boolean },
+  ): McpOAuthToken | null => {
+    if (latest.confirmedMissing) return null;
+    return latest.token ?? token;
+  };
+  const pending = (async (): Promise<McpOAuthToken | null> => {
     const verdict = await decideRotatingRenewal({
       vault: store.vault,
       deviceId,
@@ -117,12 +138,12 @@ export async function renewDueMcpToken(args: {
       logContext: { source: "mcp_oauth", server: args.server },
     });
     if (!verdict.renew) {
-      // Another machine renews this one. Its latest token, when it has published.
-      const latest = await readLatest();
-      return latest.token ?? token;
+      // Another machine renews this one. Its latest token, or null if withheld/removed.
+      return resolveAfterRead(await readLatest());
     }
-    const renewUnderLock = async (): Promise<McpOAuthToken> => {
+    const renewUnderLock = async (): Promise<McpOAuthToken | null> => {
       const latest = await readLatest();
+      if (latest.confirmedMissing) return null;
       // A sibling process on this machine renewed while this one waited.
       if (latest.raw !== args.raw) return latest.token ?? token;
       const renewed = await refreshMcpOAuthToken(token, args.fetchImpl);
@@ -146,7 +167,7 @@ export async function renewDueMcpToken(args: {
     } catch (error) {
       if (!(error instanceof CredentialRenewalLockTimeoutError)) throw error;
       // Another process on this machine is still renewing; use what is stored.
-      return (await readLatest()).token ?? token;
+      return resolveAfterRead(await readLatest());
     }
   })().finally(() => renewingMcpOAuthTokens.delete(key));
   renewingMcpOAuthTokens.set(key, pending);
@@ -257,8 +278,8 @@ export function createMcpRegistryAuthTokenResolver(args: {
         logger: args.logger,
         server: server.name,
       }) : token;
-      if (mcpOAuthTokenState(current, server) !== "valid") {
-        await markRequired();
+      if (!current || mcpOAuthTokenState(current, server) !== "valid") {
+        if (current) await markRequired();
         return { registryConfigured: true, serverName: server.name };
       }
       const expiresIn = current.expiresAt
@@ -285,60 +306,81 @@ export function startHeadlessMcpOAuthRenewal(args: {
   getVault: () => RotatingCredentialVault | null | undefined;
   logger?: McpRenewalLogger | null;
   fetch?: McpFetch;
-}): () => void {
+}): (maxWaitMs?: number) => Promise<void> {
   const fetchImpl = args.fetch ?? fetch;
   let stopped = false;
-  const runPass = async () => {
-    if (stopped) return;
-    const vault = safeVault(args.getVault, (error) => {
-      args.logger?.warn("mcp_registry.headless_vault_unavailable", { error: describeVaultFailure(error) });
-    });
-    if (!vault) return;
-    const context = readCachedMcpRegistry(args.adeHome, null);
-    for (const server of renewableServersHere(context)) {
-      if (stopped) return;
-      const key = mcpOAuthVaultKey(server.name);
-      try {
-        const stored = await vault.get(ACCOUNT_SCOPE_ALL, MCP_SECRET_VAULT_KIND, key);
-        if (!stored.ok || !stored.value) continue;
-        const token = parseMcpOAuthToken(stored.value);
-        if (!token || mcpOAuthTokenState(token, server) === "none" || !mcpTokenDue(token)) continue;
-        await renewDueMcpToken({
-          key,
-          raw: stored.value,
-          token,
-          store: {
-            read: async (readKey) => {
-              const res = await vault.get(ACCOUNT_SCOPE_ALL, MCP_SECRET_VAULT_KIND, readKey);
-              return res.ok ? res.value : null;
+  let inFlightPass: Promise<void> | null = null;
+  const runPass = (): Promise<void> => {
+    if (stopped) return Promise.resolve();
+    if (inFlightPass) return inFlightPass;
+    const pass = (async () => {
+      const vault = safeVault(args.getVault, (error) => {
+        args.logger?.warn("mcp_registry.headless_vault_unavailable", { error: describeVaultFailure(error) });
+      });
+      if (!vault) return;
+      const context = readCachedMcpRegistry(args.adeHome, null);
+      for (const server of renewableServersHere(context)) {
+        if (stopped) return;
+        const key = mcpOAuthVaultKey(server.name);
+        try {
+          const stored = await vault.get(ACCOUNT_SCOPE_ALL, MCP_SECRET_VAULT_KIND, key);
+          if (!stored.ok || !stored.value) continue;
+          const token = parseMcpOAuthToken(stored.value);
+          if (!token || mcpOAuthTokenState(token, server) === "none" || !mcpTokenDue(token)) continue;
+          await renewDueMcpToken({
+            key,
+            raw: stored.value,
+            token,
+            store: {
+              read: async (readKey) => {
+                const res = await vault.get(ACCOUNT_SCOPE_ALL, MCP_SECRET_VAULT_KIND, readKey);
+                return res.ok ? res.value : null;
+              },
+              write: async (writeKey, value, refreshOwner) => (await vault.set(
+                ACCOUNT_SCOPE_ALL,
+                MCP_SECRET_VAULT_KIND,
+                writeKey,
+                value,
+                refreshOwner ? { refreshOwner } : undefined,
+              )).ok,
+              vault,
             },
-            write: async (writeKey, value, refreshOwner) => (await vault.set(
-              ACCOUNT_SCOPE_ALL,
-              MCP_SECRET_VAULT_KIND,
-              writeKey,
-              value,
-              refreshOwner ? { refreshOwner } : undefined,
-            )).ok,
-            vault,
-          },
-          adeHome: args.adeHome,
-          fetchImpl,
-          logger: args.logger,
-          server: server.name,
-        });
-      } catch (error) {
-        args.logger?.warn("mcp_registry.headless_oauth_renewal_failed", {
-          server: server.name,
-          reason: error instanceof Error ? error.message : String(error),
-        });
+            adeHome: args.adeHome,
+            fetchImpl,
+            logger: args.logger,
+            server: server.name,
+          });
+        } catch (error) {
+          args.logger?.warn("mcp_registry.headless_oauth_renewal_failed", {
+            server: server.name,
+            reason: error instanceof Error ? error.message : String(error),
+          });
+        }
       }
-    }
+    })().finally(() => {
+      if (inFlightPass === pass) inFlightPass = null;
+    });
+    inFlightPass = pass;
+    return pass;
   };
   const timer = setInterval(() => void runPass(), RENEW_EVERY_MS);
   timer.unref?.();
   void runPass();
-  return () => {
+  return async (maxWaitMs = SHUTDOWN_RENEW_DRAIN_MS): Promise<void> => {
     stopped = true;
     clearInterval(timer);
+    if (!inFlightPass) return;
+    let drainTimer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      await Promise.race([
+        inFlightPass.catch(() => undefined),
+        new Promise<void>((resolve) => {
+          drainTimer = setTimeout(resolve, maxWaitMs);
+          drainTimer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (drainTimer) clearTimeout(drainTimer);
+    }
   };
 }

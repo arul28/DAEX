@@ -110,7 +110,10 @@ export function parseSseEventBlock(rawBlock: string): ParsedSseEvent | null {
  * Incremental SSE event-block parser that safely handles `\r\n` split across
  * chunk boundaries so CRLF servers never emit false event boundaries.
  */
-export function createSseChunkParser(onEvent: (event: ParsedSseEvent) => void): {
+export function createSseChunkParser(
+  onEvent: (event: ParsedSseEvent) => void,
+  maxFrameBytes: number = MAX_RESPONSE_BODY_BYTES,
+): {
   push: (chunk: string) => void;
   flush: () => void;
 } {
@@ -125,6 +128,10 @@ export function createSseChunkParser(onEvent: (event: ParsedSseEvent) => void): 
       const parsed = parseSseEventBlock(rawBlock);
       if (parsed) onEvent(parsed);
       boundary = buffer.indexOf("\n\n");
+    }
+    if (buffer.length > maxFrameBytes) {
+      buffer = "";
+      throw new Error(`MCP SSE frame exceeded ${Math.round(maxFrameBytes / (1024 * 1024))} MiB limit.`);
     }
   };
 
@@ -260,6 +267,7 @@ export async function pumpSseResponse(
   response: Response,
   onEvent: (event: ParsedSseEvent) => void,
   maxBytes: number | null = MAX_RESPONSE_BODY_BYTES,
+  onActivity?: () => void,
 ): Promise<void> {
   const parser = createSseChunkParser(onEvent);
   if (!response.body) {
@@ -276,6 +284,7 @@ export async function pumpSseResponse(
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
+      onActivity?.();
       if (maxBytes !== null) {
         bytes += value.byteLength;
         if (bytes > maxBytes) {
@@ -283,7 +292,12 @@ export async function pumpSseResponse(
           throw new Error(`MCP SSE response exceeded ${Math.round(maxBytes / (1024 * 1024))} MiB limit.`);
         }
       }
-      parser.push(decoder.decode(value, { stream: true }));
+      try {
+        parser.push(decoder.decode(value, { stream: true }));
+      } catch (error) {
+        await reader.cancel().catch(() => undefined);
+        throw error;
+      }
     }
     const tail = decoder.decode();
     if (tail) parser.push(tail);
@@ -293,9 +307,38 @@ export async function pumpSseResponse(
   }
 }
 
+const MAX_ERROR_DIAGNOSTIC_BYTES = 4096;
+
 export async function httpErrorDetail(response: Response): Promise<string> {
-  const text = (await response.text().catch(() => "")).trim();
-  return text ? `HTTP ${response.status}: ${text.slice(0, 400)}` : `HTTP ${response.status}`;
+  if (!response.body) {
+    const text = (await response.text().catch(() => "")).trim();
+    return text ? `HTTP ${response.status}: ${text.slice(0, 400)}` : `HTTP ${response.status}`;
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let bytes = 0;
+  let text = "";
+  try {
+    while (bytes < MAX_ERROR_DIAGNOSTIC_BYTES) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      const remaining = MAX_ERROR_DIAGNOSTIC_BYTES - bytes;
+      const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
+      bytes += slice.byteLength;
+      text += decoder.decode(slice, { stream: true });
+      if (bytes >= MAX_ERROR_DIAGNOSTIC_BYTES) {
+        await reader.cancel().catch(() => undefined);
+        break;
+      }
+    }
+    text += decoder.decode();
+  } catch {
+    await reader.cancel().catch(() => undefined);
+  } finally {
+    reader.releaseLock();
+  }
+  const trimmed = text.trim();
+  return trimmed ? `HTTP ${response.status}: ${trimmed.slice(0, 400)}` : `HTTP ${response.status}`;
 }
 
 export function authorizationHeaderValue(headers: Record<string, string>): string | null {

@@ -36549,7 +36549,7 @@ async function runServe(
   startSyncHostOnDemand = () => startSyncHost();
   // Stops the account project sync of the brain (set where that sync is built).
   let stopAccountProjectSync: (() => void) | null = null;
-  let stopMcpOAuthRenewal: (() => void) | null = null;
+  let stopMcpOAuthRenewal: (() => Promise<void>) | null = null;
   // Set first thing in shutdown: the projects-after-crash opens stop, so no
   // project opens after `disposeAll` took its list of open scopes.
   let serveShutdownStarted = false;
@@ -36572,8 +36572,12 @@ async function runServe(
     // so no copy is sent or written once shutdown has begun.
     stopAccountProjectSync?.();
     stopAccountProjectSync = null;
-    stopMcpOAuthRenewal?.();
-    stopMcpOAuthRenewal = null;
+    if (stopMcpOAuthRenewal) {
+      const stopRenewal = stopMcpOAuthRenewal;
+      stopMcpOAuthRenewal = null;
+      // Wait (bounded) for any in-flight rotating OAuth token refresh to save.
+      await stopRenewal().catch(() => undefined);
+    }
     accountMachinePublisher?.dispose();
     accountMachinePublisher = null;
     brainRelayTunnelGate?.dispose();

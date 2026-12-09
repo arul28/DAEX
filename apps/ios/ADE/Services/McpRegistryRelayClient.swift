@@ -21,12 +21,16 @@ enum McpRegistryClientError: Error {
 @MainActor
 protocol McpRegistryClient {
   var isSignedIn: Bool { get }
-  func readServers() async throws -> [McpRegistryServerItem]
-  func writeServers(_ servers: [McpRegistryServerItem]) async throws
-  func listSecretVaultKeys() async throws -> Set<String>
-  func putSecrets(server: String, secrets: [McpSecretDraft], whereScope: IntegrationWhereScope?) async throws
-  func syncVaultWhere(keys: [String], whereScope: IntegrationWhereScope?) async throws
-  func deleteVaultKeys(_ keys: [String]) async throws
+  /// Captures the currently signed-in account owner + generation so in-flight
+  /// mutations abort instead of writing Account A's data into Account B.
+  func currentAccountFence() -> String?
+  func isAccountFenceValid(_ fence: String?) -> Bool
+  func readServers(fence: String?) async throws -> [McpRegistryServerItem]
+  func writeServers(_ servers: [McpRegistryServerItem], fence: String?) async throws
+  func listSecretVaultKeys(fence: String?) async throws -> Set<String>
+  func putSecrets(server: String, secrets: [McpSecretDraft], whereScope: IntegrationWhereScope?, fence: String?) async throws
+  func syncVaultWhere(keys: [String], whereScope: IntegrationWhereScope?, fence: String?) async throws
+  func deleteVaultKeys(_ keys: [String], fence: String?) async throws
 }
 
 /// Direct push-relay access for MCP servers — works even with no computer awake.
@@ -37,6 +41,7 @@ struct McpRegistryRelayClient: McpRegistryClient {
   static let scopeAll = "all"
   static let secretKind = "secret"
   private static let maxSettingsPages = 50
+  private static let maxWhereBatchItems = 50
   var session: URLSession
 
   nonisolated init(session: URLSession = .adeAccount) {
@@ -48,11 +53,23 @@ struct McpRegistryRelayClient: McpRegistryClient {
     AccountService.shared.phase == .signedIn
   }
 
+  @MainActor
+  func currentAccountFence() -> String? {
+    guard let auth = AccountService.shared.currentPairingAuthorization else { return nil }
+    return "\(auth.ownerId):\(auth.generation)"
+  }
+
+  @MainActor
+  func isAccountFenceValid(_ fence: String?) -> Bool {
+    guard let fence, let current = currentAccountFence() else { return false }
+    return current == fence
+  }
+
   /// Reads the account's `mcp.servers` setting row, following `cursor` across
   /// every page while `truncated` is true so older/newer rows past the 1,000-row
   /// page limit are never missed and adding a server can never overwrite them.
   @MainActor
-  func readServers() async throws -> [McpRegistryServerItem] {
+  func readServers(fence: String?) async throws -> [McpRegistryServerItem] {
     guard let base = AccountConfig.attentionRelayBaseURL else { throw ClientError.signedOut }
     var cursor: String?
     var matchedRow: [String: Any]?
@@ -70,7 +87,7 @@ struct McpRegistryRelayClient: McpRegistryClient {
       }
       components?.queryItems = queryItems
       guard let url = components?.url else { throw ClientError.transport }
-      let data = try await send(url: url, method: "GET", body: nil)
+      let data = try await send(url: url, method: "GET", body: nil, fence: fence)
       let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
       let rows = (object?["settings"] as? [[String: Any]]) ?? []
       for row in rows where (row["key"] as? String) == Self.settingKey {
@@ -104,7 +121,7 @@ struct McpRegistryRelayClient: McpRegistryClient {
 
   /// Writes the account's `mcp.servers` setting row.
   @MainActor
-  func writeServers(_ servers: [McpRegistryServerItem]) async throws {
+  func writeServers(_ servers: [McpRegistryServerItem], fence: String?) async throws {
     guard let base = AccountConfig.attentionRelayBaseURL else { throw ClientError.signedOut }
     let payload: [String: Any] = [
       "deviceId": AccountService.shared.attentionDeviceId,
@@ -116,12 +133,12 @@ struct McpRegistryRelayClient: McpRegistryClient {
       ]],
     ]
     let body = try JSONSerialization.data(withJSONObject: payload)
-    _ = try await send(url: settingsURL(base), method: "PUT", body: body)
+    _ = try await send(url: settingsURL(base), method: "PUT", body: body, fence: fence)
   }
 
   /// Lists live secret vault keys under scope `all` (key names only — never decrypts values).
   @MainActor
-  func listSecretVaultKeys() async throws -> Set<String> {
+  func listSecretVaultKeys(fence: String?) async throws -> Set<String> {
     guard let base = AccountConfig.attentionRelayBaseURL else { throw ClientError.signedOut }
     var components = URLComponents(url: vaultURL(base).appendingPathComponent("keys"), resolvingAgainstBaseURL: false)
     components?.queryItems = [
@@ -129,7 +146,7 @@ struct McpRegistryRelayClient: McpRegistryClient {
       URLQueryItem(name: "kind", value: Self.secretKind),
     ]
     guard let url = components?.url else { throw ClientError.transport }
-    let data = try await send(url: url, method: "GET", body: nil)
+    let data = try await send(url: url, method: "GET", body: nil, fence: fence)
     let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
     let rows = (object?["items"] as? [[String: Any]]) ?? []
     return Set(rows.compactMap { $0["key"] as? String })
@@ -140,7 +157,8 @@ struct McpRegistryRelayClient: McpRegistryClient {
   func putSecrets(
     server: String,
     secrets: [McpSecretDraft],
-    whereScope: IntegrationWhereScope?
+    whereScope: IntegrationWhereScope?,
+    fence: String?
   ) async throws {
     guard !secrets.isEmpty else { return }
     guard let base = AccountConfig.attentionRelayBaseURL else { throw ClientError.signedOut }
@@ -165,33 +183,40 @@ struct McpRegistryRelayClient: McpRegistryClient {
       "items": items,
     ]
     let body = try JSONSerialization.data(withJSONObject: payload)
-    _ = try await send(url: vaultURL(base), method: "PUT", body: body)
+    _ = try await send(url: vaultURL(base), method: "PUT", body: body, fence: fence)
   }
 
   /// Enforces server-side vault `where_scope` on all vaulted credentials of an MCP server
   /// so excluded computers and DAEX Cloud never receive tokens or headers.
+  /// Batched in chunks of `maxWhereBatchItems` (50) to stay within push-relay's limit.
   @MainActor
-  func syncVaultWhere(keys: [String], whereScope: IntegrationWhereScope?) async throws {
+  func syncVaultWhere(keys: [String], whereScope: IntegrationWhereScope?, fence: String?) async throws {
     let mcpKeys = Array(Set(keys)).filter { $0.hasPrefix("mcp/") }.sorted()
     guard !mcpKeys.isEmpty else { return }
     guard let base = AccountConfig.attentionRelayBaseURL else { throw ClientError.signedOut }
-    let items: [[String: Any]] = mcpKeys.map { key in
-      ["scope": Self.scopeAll, "kind": Self.secretKind, "key": key]
-    }
     let wherePayload: Any = (whereScope == nil || whereScope?.isEverywhere == true)
       ? NSNull()
       : whereScope!.json
-    let payload: [String: Any] = [
-      "items": items,
-      "where": wherePayload,
-    ]
-    let body = try JSONSerialization.data(withJSONObject: payload)
-    _ = try await send(url: vaultURL(base).appendingPathComponent("where"), method: "PUT", body: body)
+    var offset = 0
+    while offset < mcpKeys.count {
+      let end = min(offset + Self.maxWhereBatchItems, mcpKeys.count)
+      let batch = mcpKeys[offset..<end]
+      let items: [[String: Any]] = batch.map { key in
+        ["scope": Self.scopeAll, "kind": Self.secretKind, "key": key]
+      }
+      let payload: [String: Any] = [
+        "items": items,
+        "where": wherePayload,
+      ]
+      let body = try JSONSerialization.data(withJSONObject: payload)
+      _ = try await send(url: vaultURL(base).appendingPathComponent("where"), method: "PUT", body: body, fence: fence)
+      offset = end
+    }
   }
 
   /// Deletes vaulted keys (e.g. when signing out or removing an MCP server).
   @MainActor
-  func deleteVaultKeys(_ keys: [String]) async throws {
+  func deleteVaultKeys(_ keys: [String], fence: String?) async throws {
     guard !keys.isEmpty else { return }
     guard let base = AccountConfig.attentionRelayBaseURL else { throw ClientError.signedOut }
     var segmentAllowed = CharacterSet.urlPathAllowed
@@ -200,7 +225,7 @@ struct McpRegistryRelayClient: McpRegistryClient {
       guard let encodedKey = key.addingPercentEncoding(withAllowedCharacters: segmentAllowed),
             let url = URL(string: "\(vaultURL(base).absoluteString)/\(Self.scopeAll)/\(Self.secretKind)/\(encodedKey)")
       else { continue }
-      _ = try await send(url: url, method: "DELETE", body: nil)
+      _ = try await send(url: url, method: "DELETE", body: nil, fence: fence)
     }
   }
 
@@ -213,9 +238,16 @@ struct McpRegistryRelayClient: McpRegistryClient {
   }
 
   @MainActor
-  private func send(url: URL, method: String, body: Data?) async throws -> Data {
+  private func send(url: URL, method: String, body: Data?, fence: String?) async throws -> Data {
     let account = AccountService.shared
+    if let fence, !isAccountFenceValid(fence) {
+      throw ClientError.signedOut
+    }
     guard account.phase == .signedIn, let pairing = await account.pairingSession() else {
+      throw ClientError.signedOut
+    }
+    let actualFence = "\(pairing.authorization.ownerId):\(pairing.authorization.generation)"
+    if let fence, fence != actualFence {
       throw ClientError.signedOut
     }
     let urlSession = session
@@ -244,10 +276,14 @@ struct McpRegistryRelayClient: McpRegistryClient {
     var (data, http) = try await request(pairing.token)
     if http.statusCode == 401,
        account.isPairingCommitAuthorized(pairing.authorization),
+       (fence == nil || isAccountFenceValid(fence)),
        let refreshed = try? await account.freshRelaySession(expectedAuthorization: pairing.authorization).token {
       (data, http) = try await request(refreshed)
     }
-    guard account.isPairingCommitAuthorized(pairing.authorization) else { throw ClientError.signedOut }
+    guard account.isPairingCommitAuthorized(pairing.authorization),
+          (fence == nil || isAccountFenceValid(fence)) else {
+      throw ClientError.signedOut
+    }
     switch http.statusCode {
     case 200..<300: return data
     case 404: throw ClientError.unsupported
@@ -273,31 +309,35 @@ final class PreviewMcpRegistryClient: McpRegistryClient {
     self.storedVaultKeys = vaultKeys
   }
 
-  func readServers() async throws -> [McpRegistryServerItem] {
+  func currentAccountFence() -> String? { "preview" }
+  func isAccountFenceValid(_ fence: String?) -> Bool { fence == nil || fence == "preview" }
+
+  func readServers(fence _: String?) async throws -> [McpRegistryServerItem] {
     storedServers
   }
 
-  func writeServers(_ servers: [McpRegistryServerItem]) async throws {
+  func writeServers(_ servers: [McpRegistryServerItem], fence _: String?) async throws {
     storedServers = servers
   }
 
-  func listSecretVaultKeys() async throws -> Set<String> {
+  func listSecretVaultKeys(fence _: String?) async throws -> Set<String> {
     storedVaultKeys
   }
 
   func putSecrets(
     server: String,
     secrets: [McpSecretDraft],
-    whereScope _: IntegrationWhereScope?
+    whereScope _: IntegrationWhereScope?,
+    fence _: String?
   ) async throws {
     for secret in secrets where !secret.value.isEmpty {
       storedVaultKeys.insert(McpRegistryServerItem.vaultSecretKey(server: server, field: secret.field, name: secret.name))
     }
   }
 
-  func syncVaultWhere(keys _: [String], whereScope _: IntegrationWhereScope?) async throws {}
+  func syncVaultWhere(keys _: [String], whereScope _: IntegrationWhereScope?, fence _: String?) async throws {}
 
-  func deleteVaultKeys(_ keys: [String]) async throws {
+  func deleteVaultKeys(_ keys: [String], fence _: String?) async throws {
     for key in keys {
       storedVaultKeys.remove(key)
     }

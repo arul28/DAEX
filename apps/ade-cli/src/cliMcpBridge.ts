@@ -162,7 +162,7 @@ export async function runMcpStdioBridge(options: RunMcpStdioBridgeOptions = {}):
 
   const shutdownController = new AbortController();
 
-  const createRequestSignal = (): { signal: AbortSignal; clearTimeoutOnly: () => void; cleanup: () => void } => {
+  const createRequestSignal = (): { signal: AbortSignal; resetIdleTimeout: () => void; cleanup: () => void } => {
     const controller = new AbortController();
     const onShutdown = () => controller.abort();
     if (shutdownController.signal.aborted) {
@@ -170,15 +170,25 @@ export async function runMcpStdioBridge(options: RunMcpStdioBridgeOptions = {}):
     } else {
       shutdownController.signal.addEventListener("abort", onShutdown, { once: true });
     }
-    const timer = setTimeout(() => controller.abort(new Error("MCP request timed out.")), REQUEST_TIMEOUT_MS);
-    timer.unref?.();
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const armTimer = (message: string) => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => controller.abort(new Error(message)), REQUEST_TIMEOUT_MS);
+      timer.unref?.();
+    };
+    armTimer("MCP request timed out.");
     return {
       signal: controller.signal,
-      clearTimeoutOnly: () => {
-        clearTimeout(timer);
+      resetIdleTimeout: () => {
+        if (!controller.signal.aborted) {
+          armTimer("MCP streaming response timed out waiting for data.");
+        }
       },
       cleanup: () => {
-        clearTimeout(timer);
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
         shutdownController.signal.removeEventListener("abort", onShutdown);
       },
     };
@@ -240,21 +250,16 @@ export async function runMcpStdioBridge(options: RunMcpStdioBridgeOptions = {}):
   };
 
   /**
-   * On HTTP 401 in registry mode, force-reload the vault once; if the
-   * Authorization header changed (case-insensitive), invoke `retry` and return true.
+   * Returns true when a force-reload of the registry vault produces a different
+   * Authorization header (case-insensitive), without waiting on an error body.
    */
-  const retryOnRenewedAuth = async (
+  const hasRenewedAuth = (
     previousTarget: ResolvedMcpBridgeTarget,
     retriedAuth: boolean,
-    retry: () => Promise<void>,
-  ): Promise<boolean> => {
+  ): boolean => {
     if (!resolver.registryBacked || retriedAuth) return false;
     const refreshed = resolver.resolve(true);
-    if (authorizationHeaderValue(refreshed.headers) === authorizationHeaderValue(previousTarget.headers)) {
-      return false;
-    }
-    await retry();
-    return true;
+    return authorizationHeaderValue(refreshed.headers) !== authorizationHeaderValue(previousTarget.headers);
   };
 
   // ---------------------------------------------------------------------------
@@ -425,7 +430,7 @@ export async function runMcpStdioBridge(options: RunMcpStdioBridgeOptions = {}):
         },
         resolver.remote,
       );
-      if (response.status === 401) {
+      if (response.status === 401 && hasRenewedAuth(target, retriedAuth)) {
         await response.body?.cancel().catch(() => undefined);
         shouldRetryAuth = true;
       } else if (!response.ok) {
@@ -457,20 +462,11 @@ export async function runMcpStdioBridge(options: RunMcpStdioBridgeOptions = {}):
     }
 
     if (shouldRetryAuth) {
-      const retried = await retryOnRenewedAuth(target, retriedAuth, async () => {
-        settleSseRequestId(id);
-        resetSseConnection();
-        await forwardOverSse(msg, true);
-      });
-      if (!retried) {
-        settleSseRequestId(id);
-        const detail = "HTTP 401";
-        if (id !== undefined) {
-          writeLine({ jsonrpc: "2.0", id, error: { code: -32000, message: detail } });
-        } else {
-          logStderr(`notification ${method || "unknown"} failed: ${detail}`);
-        }
-      }
+      // Settle the retrying request before resetting the shared SSE stream, so
+      // any OTHER accepted pending calls fail explicitly instead of hanging.
+      settleSseRequestId(id);
+      resetSseConnection("MCP SSE connection reset after credential refresh; please retry.");
+      await forwardOverSse(msg, true);
     }
   };
 
@@ -494,32 +490,73 @@ export async function runMcpStdioBridge(options: RunMcpStdioBridgeOptions = {}):
     if (!lastInitializeMsg) return false;
     mcpSessionId = null;
     httpSessionTargetUrl = null;
+    let candidateSessionId: string | null = null;
     const initReq = createRequestSignal();
     try {
       const initResp = await sendHttpPost(lastInitializeMsg, target, initReq.signal);
-      const nextSessionId = initResp.headers.get("mcp-session-id")?.trim();
+      candidateSessionId = initResp.headers.get("mcp-session-id")?.trim() || null;
       if (!initResp.ok) {
         await initResp.body?.cancel().catch(() => undefined);
         return false;
       }
-      if (nextSessionId) {
-        mcpSessionId = nextSessionId;
-        httpSessionTargetUrl = target.url.toString();
+      const contentType = (initResp.headers.get("content-type") ?? "").toLowerCase();
+      if (contentType.includes("text/event-stream")) {
+        let sawError = false;
+        await pumpSseResponse(initResp, (event) => {
+          const trimmed = event.data.trim();
+          if (!trimmed || trimmed === "[DONE]") return;
+          try {
+            const parsed = JSON.parse(trimmed) as { error?: unknown };
+            if (parsed && typeof parsed === "object" && "error" in parsed && parsed.error) {
+              sawError = true;
+            }
+          } catch {
+            // Ignore non-JSON keepalives.
+          }
+        }, MAX_RESPONSE_BODY_BYTES);
+        if (sawError) return false;
+      } else {
+        const bodyText = await readResponseTextCapped(initResp, MAX_RESPONSE_BODY_BYTES);
+        if (bodyText.trim()) {
+          const parsed = JSON.parse(bodyText) as { error?: unknown };
+          if (parsed && typeof parsed === "object" && "error" in parsed && parsed.error) {
+            return false;
+          }
+        }
       }
-      await readResponseTextCapped(initResp, MAX_RESPONSE_BODY_BYTES).catch(() => "");
+    } catch (error) {
+      logStderr(`re-initialize failed: ${error instanceof Error ? error.message : String(error)}`);
+      return false;
     } finally {
       initReq.cleanup();
     }
+
     if (didSendInitialized) {
+      // Send notifications/initialized with the candidate session id, without
+      // publishing the session until the server accepts it.
+      const prevSessionId = mcpSessionId;
+      mcpSessionId = candidateSessionId;
       const notifReq = createRequestSignal();
       try {
         const notifResp = await sendHttpPost({ jsonrpc: "2.0", method: "notifications/initialized" }, target, notifReq.signal);
         await notifResp.body?.cancel().catch(() => undefined);
+        if (!notifResp.ok) {
+          mcpSessionId = prevSessionId;
+          logStderr(`re-initialize notifications/initialized returned HTTP ${notifResp.status}`);
+          return false;
+        }
       } catch (error) {
+        mcpSessionId = prevSessionId;
         logStderr(`re-initialize notifications/initialized failed: ${error instanceof Error ? error.message : String(error)}`);
+        return false;
       } finally {
         notifReq.cleanup();
       }
+    }
+
+    if (candidateSessionId) {
+      mcpSessionId = candidateSessionId;
+      httpSessionTargetUrl = target.url.toString();
     }
     return true;
   };
@@ -539,7 +576,6 @@ export async function runMcpStdioBridge(options: RunMcpStdioBridgeOptions = {}):
 
     const req = createRequestSignal();
     let action: "done" | "retry-auth" | "retry-session" | "fallback-sse" = "done";
-    let unretried401Detail: string | null = null;
     try {
       const response = await sendHttpPost(msg, target, req.signal);
       const responseSessionId = response.headers.get("mcp-session-id")?.trim();
@@ -548,8 +584,10 @@ export async function runMcpStdioBridge(options: RunMcpStdioBridgeOptions = {}):
         httpSessionTargetUrl = targetUrlStr;
       }
 
-      if (response.status === 401 && resolver.registryBacked && !attemptState.retriedAuth) {
-        unretried401Detail = await httpErrorDetail(response);
+      // Check for a renewed vault token BEFORE reading any 401 response body
+      // so a slow/stalled 401 error body cannot delay auth recovery.
+      if (response.status === 401 && hasRenewedAuth(target, Boolean(attemptState.retriedAuth))) {
+        await response.body?.cancel().catch(() => undefined);
         action = "retry-auth";
       } else if (
         response.status === 404
@@ -583,11 +621,11 @@ export async function runMcpStdioBridge(options: RunMcpStdioBridgeOptions = {}):
       } else {
         const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
         if (contentType.includes("text/event-stream")) {
-          // Clear the fixed request timeout once streaming headers arrive so
-          // long-running SSE tool replies aren't aborted, while keeping the
-          // shutdown signal attached until the stream ends.
-          req.clearTimeoutOnly();
-          await pumpSseResponse(response, jsonRpcSseHandler(id), MAX_RESPONSE_BODY_BYTES);
+          // Keep the bounded handshake deadline for `initialize`; for tool
+          // streams, reset an idle deadline on each received chunk so active
+          // long-running tool calls complete while silent streams still abort.
+          const onActivity = method === "initialize" ? undefined : req.resetIdleTimeout;
+          await pumpSseResponse(response, jsonRpcSseHandler(id), MAX_RESPONSE_BODY_BYTES, onActivity);
         } else {
           const bodyText = await readResponseTextCapped(response, MAX_RESPONSE_BODY_BYTES);
           if (bodyText.trim()) {
@@ -600,17 +638,7 @@ export async function runMcpStdioBridge(options: RunMcpStdioBridgeOptions = {}):
     }
 
     if (action === "retry-auth") {
-      const retried = await retryOnRenewedAuth(target, Boolean(attemptState.retriedAuth), async () => {
-        await forwardOverHttp(msg, { ...attemptState, retriedAuth: true });
-      });
-      if (!retried) {
-        const detail = unretried401Detail ?? "HTTP 401";
-        if (id !== undefined) {
-          writeLine({ jsonrpc: "2.0", id, error: { code: -32000, message: detail } });
-        } else {
-          logStderr(`notification ${method || "unknown"} failed: ${detail}`);
-        }
-      }
+      await forwardOverHttp(msg, { ...attemptState, retriedAuth: true });
       return;
     }
     if (action === "retry-session") {
@@ -713,15 +741,19 @@ export async function runMcpStdioBridge(options: RunMcpStdioBridgeOptions = {}):
       timer.unref?.();
       try {
         const target = resolver.resolve();
-        const delHeaders = buildHeaders(target, "http");
-        delete delHeaders["Content-Type"];
-        delete delHeaders.Accept;
-        await safeSameOriginFetch(
-          fetchImpl,
-          target.url.toString(),
-          { method: "DELETE", headers: delHeaders, signal: controller.signal },
-          resolver.remote,
-        );
+        // Skip DELETE if the registry URL moved to a different endpoint so the
+        // old Mcp-Session-Id is never sent to a new server.
+        if (!httpSessionTargetUrl || target.url.toString() === httpSessionTargetUrl) {
+          const delHeaders = buildHeaders(target, "http");
+          delete delHeaders["Content-Type"];
+          delete delHeaders.Accept;
+          await safeSameOriginFetch(
+            fetchImpl,
+            target.url.toString(),
+            { method: "DELETE", headers: delHeaders, signal: controller.signal },
+            resolver.remote,
+          );
+        }
       } catch {
         // Best-effort session teardown on EOF.
       } finally {

@@ -438,8 +438,19 @@ export function useMcpRegistry(): McpRegistryApi {
       : whereChanged
         ? intersectWhereScopes(existingServer?.where, server.where)
         : (existingServer?.where ?? null);
+    // Reject `except ∩ except` intersections that exceed the 64-machine wire
+    // cap before any side effects so normalization can never silently drop an exclusion.
+    if (preSaveWhere && preSaveWhere.mode === "except" && preSaveWhere.machines.length > 64) {
+      return "Too many excluded computers to update in one step. Switch to Only selected computers instead.";
+    }
     const needsPreSaveSync = whereChanged && !sameWhereScope(existingServer?.where, preSaveWhere);
-    const needsPostSaveSync = whereChanged && !sameWhereScope(preSaveWhere, server.where);
+    // Reconcile vault `where_scope` after `writeServers` on every edit so:
+    // 1. Widening changes apply only after the settings write succeeds.
+    // 2. Retrying after an interrupted post-save `syncWhere` heals credentials
+    //    even though `mcp.servers` already holds the updated scope.
+    // 3. Any credential created concurrently on another device during a
+    //    narrowing window is immediately restricted to the final `server.where`.
+    const needsPostSaveSync = mode === "edit";
     if (needsPreSaveSync && typeof registry.syncWhere === "function") {
       const synced = await registry.syncWhere({ server: server.name, where: preSaveWhere });
       if (!synced.ok) return synced.message;
