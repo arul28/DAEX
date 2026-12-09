@@ -514,7 +514,9 @@ spend the unasked budget. To reshow it, change `LAST_UPDATED`
 
 Help › DAEX Tips, the palette, the Home widget or the tour's last card open a
 tile wall of features (`renderer/onboarding/adeTips.ts`). **Try it** navigates
-and rings the control with the spotlight; it makes no machine call.
+and rings the control with the spotlight; it makes no machine call. With no
+project open, a project page goes Home first and points at the projects; a
+settings card opens Settings on its own (`useGoTo`).
 
 **Tip cards** (`useFeatureTipCard`): one untried tip in the corner, at most two
 a week, two days apart, within the unasked budget, never during onboarding and
@@ -674,7 +676,8 @@ row's own pin. A machine change clears the previous machine's data first.
 ### Settings with no project
 
 The new-project screen's **Settings** button sets `standaloneSettingsOpen` and
-opens `/settings` in standalone mode. Only project-free settings show (no
+opens `/settings` in standalone mode, as do a settings link and a Tips or
+"What's new" button that rings a settings card. Only project-free settings show (no
 `account-repo` / `machine-repo` entries); Integrations shows only account
 pages; mixed pages show "Open a project to change these."
 (`ProjectSettingsNotice`). It ends on a new tab, Back, closing the tab or
