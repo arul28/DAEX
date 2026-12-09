@@ -2,6 +2,7 @@ import { useCallback, useState } from "react";
 import type { AutoUpdateSnapshot, AutoUpdateTrackState } from "../../../shared/types";
 import { updateTrackLabel, type UpdateTrack } from "../../../shared/updateTrack";
 import { captureError } from "../../../shared/sentry/capture";
+import { useAccountStatus } from "../../lib/account";
 import { confirmDialog } from "../ui/dialog";
 import { Banner, type BannerModel } from "../ui/notice";
 import { markFoundHere } from "../../onboarding/foundFeatures";
@@ -45,6 +46,25 @@ function trackStatusModel(args: {
       detail: blocked.reason,
       report: false,
       dismiss: { onDismiss: args.clearBlocked },
+    };
+  }
+  if (track.rolloutHalted) {
+    return {
+      id: "update-track-halted",
+      tone: "info",
+      title: `${updateTrackLabel(track.selected)} updates are temporarily paused`,
+      detail: track.rolloutHalted.reason ?? "Updates will resume automatically once the pause lifts.",
+      report: false,
+    };
+  }
+  if (track.compatHold) {
+    const targetLabel = updateTrackLabel(track.compatHold.target);
+    return {
+      id: "update-track-compat-hold",
+      tone: "info",
+      title: `Account set to ${targetLabel} — this computer will switch once ${targetLabel} catches up`,
+      detail: track.compatHold.reason,
+      report: false,
     };
   }
   if (track.switching) {
@@ -95,15 +115,17 @@ function trackStatusModel(args: {
  * no track (dev, Alpha).
  */
 export function UpdateTrackControls({ snapshot }: { snapshot: AutoUpdateSnapshot }) {
+  const { status: accountStatus } = useAccountStatus();
   const [checking, setChecking] = useState<UpdateTrack | null>(null);
   const [blocked, setBlocked] = useState<Blocked | null>(null);
   const track = snapshot.track;
+  const accountWide = accountStatus.signedIn || track?.accountManaged === true;
 
   const switchTo = useCallback(async (target: UpdateTrack) => {
     if (checking || !track) return;
     setBlocked(null);
-    // Back to the track this build is on: nothing installs, so no question.
-    if (target === track.running) {
+    // Back to the track this build is on: nothing installs on this machine.
+    if (target === track.running && !accountWide) {
       const result = await window.ade.updateSwitchTrack(target);
       if (!result.ok) setBlocked({ target, reason: result.reason });
       return;
@@ -111,24 +133,30 @@ export function UpdateTrackControls({ snapshot }: { snapshot: AutoUpdateSnapshot
     setChecking(target);
     try {
       const check = await window.ade.updateCheckTrackSwitch(target);
-      if (!check.allowed) {
+      if (!check.allowed && !accountWide) {
         setBlocked({ target, reason: check.reason });
         return;
       }
       const label = updateTrackLabel(target);
-      const versionText = check.targetVersion ? ` ${check.targetVersion}` : "";
+      const versionText = check.allowed && check.targetVersion ? ` ${check.targetVersion}` : "";
       const confirmed = await confirmDialog({
-        title: `Switch this computer to ${label}?`,
-        message: target === "beta"
-          ? `${BRAND.NAME} downloads Beta${versionText}, then asks you to restart. Your projects and chats stay, and Beta can have bugs Stable doesn't.`
-          : `${BRAND.NAME} downloads Stable${versionText}, then asks you to restart. Your projects and chats stay.`,
+        title: accountWide ? `Switch your account to ${label}?` : `Switch this computer to ${label}?`,
+        message: accountWide
+          ? !check.allowed
+            ? `Every computer signed into your account and ${BRAND.CLOUD_NAME} will follow ${label}. This computer will stay safely on ${updateTrackLabel(track.running)} until ${label} can open your local databases.`
+            : target === "beta"
+              ? `Every computer signed into your account and ${BRAND.CLOUD_NAME} will follow Beta. This computer downloads Beta${versionText}, then asks you to restart. Beta can have bugs Stable doesn't.`
+              : `Every computer signed into your account and ${BRAND.CLOUD_NAME} will follow Stable. This computer downloads Stable${versionText}, then asks you to restart.`
+          : target === "beta"
+            ? `${BRAND.NAME} downloads Beta${versionText}, then asks you to restart. Your projects and chats stay, and Beta can have bugs Stable doesn't.`
+            : `${BRAND.NAME} downloads Stable${versionText}, then asks you to restart. Your projects and chats stay.`,
         confirmLabel: `Switch to ${label}`,
         tone: target === "beta" ? "warning" : "accent",
       });
       if (!confirmed) return;
       const result = await window.ade.updateSwitchTrack(target);
       if (!result.ok) setBlocked({ target, reason: result.reason });
-      // The person chose Beta for this computer, and the switch was accepted.
+      // The person chose Beta, and the switch was accepted.
       else if (target === "beta") markFoundHere("beta-track");
     } catch (error) {
       captureError(error, { tags: { area: "update_track", step: "switch" }, fingerprint: ["update_track", "switch"] });
@@ -136,7 +164,7 @@ export function UpdateTrackControls({ snapshot }: { snapshot: AutoUpdateSnapshot
     } finally {
       setChecking(null);
     }
-  }, [checking, track]);
+  }, [accountWide, checking, track]);
 
   if (!track || snapshot.installMode === "manual") return null;
 
@@ -149,16 +177,20 @@ export function UpdateTrackControls({ snapshot }: { snapshot: AutoUpdateSnapshot
     finishSwitch: (target) => { void switchTo(target); },
   });
 
+  const displaySelected: UpdateTrack = track.compatHold?.target ?? track.selected;
+
   return (
     <ModernRows>
       <ModernRow
         anchor="update-track"
         title="Update track"
-        hint="Both use the same projects, chats and settings."
+        hint={accountWide
+          ? `Applies to every computer signed into your account and ${BRAND.CLOUD_NAME}. Both use the same projects, chats and settings.`
+          : "Both use the same projects, chats and settings."}
         control={
           <SettingsSegmented<UpdateTrack>
             ariaLabel="Update track"
-            value={track.selected}
+            value={displaySelected}
             options={UPDATE_TRACK_OPTIONS}
             disabled={checking != null || snapshot.status === "installing"}
             onChange={(next) => { void switchTo(next); }}

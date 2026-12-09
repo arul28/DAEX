@@ -20,10 +20,12 @@ import { resolveMachineAdeLayout } from "../projects/machineLayout";
 import { createSyncCloudRelayStore } from "../sync/syncCloudRelayStore";
 import {
   createAccountAuthService,
+  getSignedInAccountAccessToken,
   type AccountAuthService,
   type AccountOAuthConfig,
   type AccountRefreshBroker,
 } from "./accountAuthService";
+export { getSignedInAccountAccessToken };
 import { BRAND } from "../../../../desktop/src/shared/brand";
 
 export type AccountAttestationConfig = {

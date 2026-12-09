@@ -548,13 +548,26 @@ import {
   blockPackagedLaunchForCrossChannelSyncConflict,
   startCrossChannelSyncHostConflictCheck,
 } from "./services/sync/packagedSyncHostLaunchGate";
+import {
+  createDesktopCrashReferee,
+  type CrashRefereeTelemetryEvent,
+  type DesktopCrashReferee,
+} from "./services/updates/desktopCrashReferee";
 import { createAutoUpdateService, shouldShowInstalledNotice, WINDOWS_PREPARE_WATCHDOG_MS } from "./services/updates/autoUpdateService";
 import {
   createRecentInteractionBlocker,
   type PowerSuspendResumeSource,
 } from "./services/updates/trueIdleGate";
 import { createUserActivityProbe } from "./services/attention/userActivityProbe";
-import { createLatestByTrackReader } from "../shared/latestByTrack";
+import { createLatestByTrackReader, type LatestByTrackReader } from "../shared/latestByTrack";
+import {
+  buildTrafficCopHeaders,
+  normalizeTrafficCopBaseUrl,
+  trafficCopPlatformSlug,
+  type TrafficCopAuthContext,
+  type TrafficCopUpdatePolicy,
+} from "../shared/trafficCopClient";
+import { LATEST_RELEASES_PATH } from "../../../account-directory/src/latestReleasesContract";
 import { fetchAdeLatestRelease } from "./services/github/adeReleaseFeed";
 import { fetchReleaseManifestJson } from "../../../ade-cli/src/lib/releaseAssets";
 import { resolveContinueAfterRestart } from "../../../ade-cli/src/services/runtime/continueAfterRestartStore";
@@ -569,7 +582,15 @@ import { checkTrackSwitch } from "./services/updates/trackSwitchGuard";
 import { createKeepAwakeService } from "./services/power/keepAwakeService";
 import { getPowerStateService } from "./services/power/powerStateService";
 import { createMachinePowerBrainBridge } from "./services/power/machinePowerBrainBridge";
-import { runUpdateTransaction, scrubbedTransactionSteps } from "./services/updates/updateTransaction";
+import {
+  runUpdateTransaction,
+  scrubbedTransactionSteps,
+  verifyRegisteredDatabasesHealth,
+} from "./services/updates/updateTransaction";
+import { readUpdatePolicy } from "./services/startupRecovery/updatePolicyFile";
+import { dbCompatLevelOf } from "./services/state/dbCompatRecord";
+import { openReadonlyDatabase, runQuickCheck } from "./services/state/kvDb";
+import { DB_COMPAT_LEVEL } from "../shared/releaseCompat";
 import {
   createInstallOnQuitController,
   InstallOnQuitDeferredError,
@@ -2171,6 +2192,71 @@ app.whenReady().then(async () => {
       });
     }
   });
+  // Pre-window crash referee (PR #3166): evaluates evidenced pre-window crashes
+  // before creating any BrowserWindow. Rolls back cleanly to the verified external
+  // rescue fallback payload on 2 consecutive evidenced crashes of the same build.
+  const pendingCrashRefereeTelemetry: CrashRefereeTelemetryEvent[] = [];
+  let desktopCrashReferee: DesktopCrashReferee | null = null;
+  if (app.isPackaged && !normalizeAdePackageChannel(process.env.ADE_PACKAGE_CHANNEL)) {
+    const bootLogger = getMachineMainLogger();
+    const earlyGlobalStatePath = path.join(app.getPath("userData"), "ade-state.json");
+    let previousVersionForReferee: string | null = null;
+    try {
+      const earlyState = readGlobalState(earlyGlobalStatePath);
+      const fromVer = earlyState.recentlyInstalledUpdate?.fromVersion
+        ?? earlyState.pendingInstallUpdate?.fromVersion;
+      if (typeof fromVer === "string" && fromVer.trim()) {
+        previousVersionForReferee = fromVer.trim();
+      }
+    } catch {
+      // Best effort; referee falls back to launch marker / rescue manifest.
+    }
+    let crashDumpsDir: string | null = null;
+    try {
+      crashDumpsDir = app.getPath("crashDumps");
+    } catch {
+      crashDumpsDir = null;
+    }
+    try {
+      desktopCrashReferee = createDesktopCrashReferee({
+        version: app.getVersion(),
+        previousVersion: previousVersionForReferee,
+        adeHome: resolveMachineAdeDir(),
+        channel: normalizeAdePackageChannel(process.env.ADE_PACKAGE_CHANNEL),
+        execPath: process.execPath,
+        crashDumpsDir,
+        logger: bootLogger,
+        stopService: async () => {
+          const stopped = await uninstallRuntimeService();
+          return { ok: stopped.ok, message: stopped.message };
+        },
+        onTelemetry: (event) => {
+          pendingCrashRefereeTelemetry.push(event);
+        },
+      });
+      if (desktopCrashReferee) {
+        const bootDecision = await desktopCrashReferee.beginBoot(process.pid);
+        if (bootDecision.action === "rolled_back") {
+          bootLogger.warn("crashReferee.exiting_after_rollback", {
+            brokenVersion: app.getVersion(),
+            restoredVersion: bootDecision.rollbackResult?.restoredVersion ?? null,
+          });
+          bootLogger.flushSync?.();
+          app.exit(0);
+          return;
+        }
+      }
+    } catch (error) {
+      bootLogger.warn("crashReferee.begin_boot_failed", {
+        error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 300),
+      });
+      captureError(error, {
+        level: "warning",
+        tags: { area: "auto_update", step: "crash_referee_begin_boot" },
+        fingerprint: ["auto_update", "crash_referee_begin_boot_failed"],
+      });
+    }
+  }
   /**
    * Launch work the first window does not need: sweeps and cleanups that
    * spawn processes or scan folders. They run a short while after the first
@@ -3192,6 +3278,46 @@ app.whenReady().then(async () => {
     }));
   setSentryUserResolver(() => productAnalyticsService.getDistinctId());
   setSentryEventMirror(createExceptionAnalyticsMirror({ analytics: productAnalyticsService, surface: "desktop" }));
+  // Flush any pre-window crash referee telemetry recorded during early boot
+  // (plus the most recent durable rollback audit so an immediate-exit rollback
+  // reports on the very next launch without losing its PostHog event).
+  const flushCrashRefereeTelemetry = (): void => {
+    for (const event of pendingCrashRefereeTelemetry.splice(0)) {
+      const outcome = event.kind === "rollback_triggered" ? "rolled_back" : event.kind;
+      productAnalyticsService.captureInternal({
+        event: "ade_feature_used",
+        surface: "desktop",
+        properties: {
+          feature: "updates",
+          action: "crash_referee",
+          outcome,
+          mode: "automatic",
+        },
+        dedupeKey: `updates:crash_referee:${outcome}:${event.version}`,
+        minimumIntervalMs: 60 * 60_000,
+      });
+    }
+    try {
+      const lastRollback = desktopCrashReferee?.crashReferee.readState().lastRollback ?? null;
+      if (lastRollback?.ok && Date.now() - lastRollback.attemptedAtMs <= 7 * 24 * 60 * 60_000) {
+        productAnalyticsService.captureInternal({
+          event: "ade_feature_used",
+          surface: "desktop",
+          properties: {
+            feature: "updates",
+            action: "crash_referee",
+            outcome: "rolled_back",
+            mode: "automatic",
+          },
+          dedupeKey: `updates:crash_referee:rolled_back:${lastRollback.attemptedAtMs}`,
+          minimumIntervalMs: 7 * 24 * 60 * 60_000,
+        });
+      }
+    } catch {
+      // Best-effort durable rollback telemetry read.
+    }
+  };
+  flushCrashRefereeTelemetry();
   // In-app surveys: this computer's own usage days, kept only while analytics
   // is on. A launch is counted a moment after startup, and a window focus
   // records the day once (no I/O for any later focus that day).
@@ -4359,8 +4485,57 @@ app.whenReady().then(async () => {
     });
     return interruptedChats;
   };
+  const readMachineSkippedVersions = (): string[] => {
+    const skipped = new Set<string>();
+    try {
+      for (const entry of readUpdatePolicy(process.env, updateLogger).skippedVersions) {
+        if (entry.version) skipped.add(entry.version);
+      }
+    } catch (error) {
+      updateLogger.warn("autoUpdate.update_policy_read_failed", {
+        error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 300),
+      });
+      captureError(error, {
+        level: "warning",
+        tags: { area: "auto_update", step: "read_update_policy" },
+        fingerprint: ["auto_update", "read_update_policy_failed"],
+      });
+    }
+    try {
+      const wentBack = readGlobalState(globalStatePath).wentBackFrom?.version;
+      if (typeof wentBack === "string" && wentBack.trim()) skipped.add(wentBack.trim());
+    } catch {
+      // Best effort: update-policy.json is the primary store.
+    }
+    return [...skipped];
+  };
   const rollbackAutoUpdateInstall = async (reason: string): Promise<void> => {
     autoUpdateInstallRollbackReason = reason;
+    // Revert any database / update-policy / track swaps made by startupRecovery.beforeInstall()
+    // BEFORE restarting the background service so the brain never opens older swapped DBs
+    // under the still-installed newer binary (and never locks files on Windows).
+    try {
+      const rolledBack = startupRecovery?.rollbackBeforeInstall(reason);
+      if (rolledBack === false) {
+        const rollbackError = new Error(`startupRecovery.rollbackBeforeInstall returned false (${reason})`);
+        updateLogger.error("autoUpdate.startup_recovery_rollback_incomplete", { reason });
+        captureError(rollbackError, {
+          level: "error",
+          tags: { area: "auto_update", step: "rollback_before_install" },
+          fingerprint: ["auto_update", "rollback_before_install_incomplete"],
+        });
+      }
+    } catch (error) {
+      updateLogger.error("autoUpdate.startup_recovery_rollback_threw", {
+        reason,
+        error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 300),
+      });
+      captureError(error, {
+        level: "error",
+        tags: { area: "auto_update", step: "rollback_before_install" },
+        fingerprint: ["auto_update", "rollback_before_install_threw"],
+      });
+    }
     await reinstallRuntimeServiceAfterUpdateAbort(reason);
   };
   // Channel builds do not check for updates. There is no per-channel publish
@@ -4406,6 +4581,86 @@ app.whenReady().then(async () => {
     }
     return false;
   };
+  const resolveTrafficCopDirectoryBaseUrl = (): string | null => {
+    try {
+      return normalizeTrafficCopBaseUrl(
+        getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }),
+      );
+    } catch {
+      return null;
+    }
+  };
+  const getTrafficCopAuthContext = async (): Promise<TrafficCopAuthContext | null> => {
+    try {
+      const auth = getSharedAccountAuthService({ secretsDir: machineAdeLayout.secretsDir });
+      if (!auth.getStatus().signedIn) return null;
+      const accessToken = await getSignedInAccountAccessToken(auth);
+      if (!accessToken) return null;
+      let machineKey: string | null = null;
+      try {
+        machineKey = readNotificationMachineKey();
+      } catch {
+        machineKey = null;
+      }
+      return { accessToken, machineKey };
+    } catch {
+      return null;
+    }
+  };
+  const createRingAwareLatestByTrack = (): LatestByTrackReader => {
+    const githubFallback = createLatestByTrackReader({
+      fetchJson: fetchReleaseManifestJson,
+      fetchStableFallback: async () => (await fetchAdeLatestRelease())?.version ?? null,
+      logger: updateLogger,
+    });
+    let latest = githubFallback.current();
+    const platformSlug = trafficCopPlatformSlug(process.platform, process.arch);
+    return {
+      current: () => ({ ...latest }),
+      refresh: async () => {
+        const base = resolveTrafficCopDirectoryBaseUrl();
+        const auth = base ? await getTrafficCopAuthContext() : null;
+        if (base && auth?.accessToken) {
+          try {
+            const response = await fetch(
+              `${base}${LATEST_RELEASES_PATH}?platform=${encodeURIComponent(platformSlug)}`,
+              {
+                method: "GET",
+                headers: buildTrafficCopHeaders(auth, { accept: "application/json" }),
+                cache: "no-store",
+                redirect: "error",
+                signal: AbortSignal.timeout(10_000),
+              },
+            );
+            if (response.ok) {
+              const body = await response.json().catch(() => null) as Record<string, unknown> | null;
+              if (body && typeof body === "object") {
+                const blockedRaw = body.blocked && typeof body.blocked === "object" && !Array.isArray(body.blocked)
+                  ? (body.blocked as Record<string, unknown>)
+                  : null;
+                const stableBlocked = blockedRaw?.stable === true;
+                const betaBlocked = blockedRaw?.beta === true;
+                const stable = stableBlocked
+                  ? null
+                  : (typeof body.stable === "string" && body.stable.trim() ? body.stable.trim() : latest.stable);
+                const beta = betaBlocked
+                  ? null
+                  : (typeof body.beta === "string" && body.beta.trim() ? body.beta.trim() : latest.beta);
+                latest = { stable, beta };
+                return { ...latest };
+              }
+            }
+          } catch (error) {
+            updateLogger.warn("autoUpdate.latest_releases_traffic_cop_fallback", {
+              error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 200),
+            });
+          }
+        }
+        latest = await githubFallback.refresh();
+        return { ...latest };
+      },
+    };
+  };
   const autoUpdateService = createAutoUpdateService({
     prepareWatchdogMs: process.platform === "win32" ? WINDOWS_PREPARE_WATCHDOG_MS : undefined,
     logger: updateLogger,
@@ -4447,13 +4702,54 @@ app.whenReady().then(async () => {
           writeSelectedTrack: (track: UpdateTrack) => {
             writeSavedUpdateTrack(track);
           },
-          // The newest build of both tracks, so a machine on the other track
-          // is offered the newest build on its own (Settings › Update other machines).
-          latestByTrack: createLatestByTrackReader({
-            fetchJson: fetchReleaseManifestJson,
-            fetchStableFallback: async () => (await fetchAdeLatestRelease())?.version ?? null,
-            logger: updateLogger,
-          }),
+          readSkippedVersions: readMachineSkippedVersions,
+          trafficCopBaseUrl: resolveTrafficCopDirectoryBaseUrl,
+          getTrafficCopAuthContext,
+          onAccountTrackPolicy: async (policy: TrafficCopUpdatePolicy) => {
+            if (policy.trackSource !== "account") {
+              return { compatHold: null };
+            }
+            const runningTrack = updateTrackOfVersion(app.getVersion());
+            const saved = readSavedUpdateTrack();
+            if (policy.track === runningTrack) {
+              if (saved?.track !== policy.track || saved?.pendingSwitchFrom != null) {
+                writeSavedUpdateTrack(policy.track);
+                updateLogger.info("autoUpdate.account_track_synced_local", {
+                  track: policy.track,
+                  runningTrack,
+                });
+              }
+              return { compatHold: null };
+            }
+            // Account track differs from running track (e.g. Beta → Stable or Stable → Beta).
+            // Guard database compatibility first before writing local track or switching!
+            const auth = await getTrafficCopAuthContext();
+            const check = await checkTrackSwitch({
+              target: policy.track,
+              runningVersion: app.getVersion(),
+              deps: {
+                trafficCopBaseUrl: resolveTrafficCopDirectoryBaseUrl(),
+                trafficCopAuth: auth,
+              },
+              logger: updateLogger,
+            });
+            if (!check.allowed) {
+              // Hold safely on current build until target track catches up (e.g. DB_COMPAT_LEVEL).
+              updateLogger.info("autoUpdate.account_track_compat_hold", {
+                target: policy.track,
+                runningTrack,
+                reason: check.reason,
+              });
+              return { compatHold: { target: policy.track, reason: check.reason } };
+            }
+            if (autoUpdateService.getSnapshot().track?.switching !== policy.track) {
+              autoUpdateService.startTrackSwitch(policy.track, check.targetVersion ?? undefined);
+            }
+            return { compatHold: null };
+          },
+          // The newest build of both tracks, ring-aware when signed in so a
+          // machine on the other track is offered the newest build on its ring.
+          latestByTrack: createRingAwareLatestByTrack(),
         }
       : {}),
     beforeQuitAndInstall: async (resumeRequested, options) => {
@@ -4465,6 +4761,9 @@ app.whenReady().then(async () => {
     },
     stopOwnedRuntimeCooperatively: (options) => localRuntimePool.stopOwnedRuntimeCooperatively(options),
     rollbackQuitAndInstall: rollbackAutoUpdateInstall,
+    onBeforeInstallHandoff: desktopCrashReferee
+      ? (handoff) => desktopCrashReferee!.prepareFallbackBeforeUpdate(handoff)
+      : undefined,
     onInstallHandoff: process.platform === "win32" && app.isPackaged
       ? ({ version, installerPath, closeAfterInstall }) => startWindowsInstallProgress({
           channel: normalizeAdePackageChannel(process.env.ADE_PACKAGE_CHANNEL),
@@ -4624,7 +4923,16 @@ app.whenReady().then(async () => {
     // Only a service-managed app uninstalls its service before installing.
     preflightInstall: shouldRepairRuntimeServiceOnFallback ? checkRuntimeServiceRemovable : undefined,
     // "Stable / Beta" pressed on another machine runs the same guard as Settings › About.
-    checkTrackSwitch: (target) => checkTrackSwitch({ target, runningVersion: app.getVersion(), logger: updateLogger }),
+    checkTrackSwitch: async (target) => checkTrackSwitch({
+      target,
+      runningVersion: app.getVersion(),
+      deps: {
+        trafficCopBaseUrl: resolveTrafficCopDirectoryBaseUrl(),
+        trafficCopAuth: await getTrafficCopAuthContext(),
+      },
+      logger: updateLogger,
+    }),
+    readSkippedVersions: readMachineSkippedVersions,
     logger: updateLogger,
   });
   // The brain owns the turn-following lock so it survives this app quitting.
@@ -5005,6 +5313,36 @@ app.whenReady().then(async () => {
           detail: verdict.detail,
         };
       },
+      checkDatabases: () => verifyRegisteredDatabasesHealth({
+        probeDatabase: async (database) => {
+          const compat = dbCompatLevelOf(database.dbPath);
+          if (typeof compat === "number" && compat > DB_COMPAT_LEVEL) {
+            return {
+              ok: false,
+              error: `Database compatibility level ${compat} exceeds running build level ${DB_COMPAT_LEVEL}.`,
+            };
+          }
+          let db: ReturnType<typeof openReadonlyDatabase> | null = null;
+          try {
+            db = openReadonlyDatabase(database.dbPath);
+            const check = runQuickCheck(db);
+            return check.healthy
+              ? { ok: true }
+              : { ok: false, error: scrubFreeTextThenCut(check.detail, 200) };
+          } catch (error) {
+            return {
+              ok: false,
+              error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 200),
+            };
+          } finally {
+            try {
+              db?.close();
+            } catch {
+              // Read-only close is best effort.
+            }
+          }
+        },
+      }),
     })
       .then((result) => {
         autoUpdateService.setUpdateTransaction(result);
@@ -11112,12 +11450,20 @@ app.whenReady().then(async () => {
     platform: process.platform,
     arch: process.arch,
     autoUpdate: autoUpdateService,
-    directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
+    directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }),
+    getAuthContext: getTrafficCopAuthContext,
     logger: updateLogger,
+  });
+  const stopAccountUpdatePolicyRefresh = getSharedAccountAuthService({
+    secretsDir: machineAdeLayout.secretsDir,
+  }).onSignedIn(() => {
+    void autoUpdateService.refreshPolicy().catch(() => undefined);
+    void clientUpdateGate.refresh().catch(() => undefined);
   });
   const stopClientUpdateGateEvents = registerClientUpdateGateIpc(clientUpdateGate, updateLogger);
   app.on("browser-window-focus", () => clientUpdateGate.noteWindowFocus());
   app.on("will-quit", () => {
+    stopAccountUpdatePolicyRefresh();
     stopClientUpdateGateEvents();
     clientUpdateGate.dispose();
   });
@@ -12987,6 +13333,18 @@ app.whenReady().then(async () => {
   });
   const initialWindow = await initialWindowLoad;
   markMainBoot("firstPageLoadedMs");
+  // First BrowserWindow rendered cleanly: mark boot healthy immediately so
+  // subsequent exits/force-quits never count as pre-window crashes, then run
+  // external rescue probation & GC asynchronously off the cold-boot path.
+  desktopCrashReferee?.markBootHealthy(process.pid);
+  if (desktopCrashReferee) {
+    afterFirstLoadStarts.push({
+      name: "external_crash_rescue_healthy_gc",
+      run: () => {
+        void desktopCrashReferee!.recordHealthyLaunchAndGc();
+      },
+    });
+  }
   getMachineMainLogger().info("startup.main_boot", { ...mainBootMarks });
   setTimeout(() => {
     const startedAt = Date.now();

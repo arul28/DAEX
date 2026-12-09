@@ -7,6 +7,7 @@ import {
   type ClientUpdateGateState,
 } from "../../../shared/clientUpdateGate";
 import { createClientMinimumReader, fetchClientMinimumBody, type ClientMinimumReader } from "../../../shared/clientMinimumReader";
+import { trafficCopPlatformSlug, type TrafficCopAuthContext } from "../../../shared/trafficCopClient";
 import { CLIENT_MINIMUM_LINKS } from "../../../../../account-directory/src/clientMinimumContract";
 import { setSentryUpdateGateResolver } from "../../../shared/sentry/eventFilter";
 import { compareUpdateVersions, isWindowsSelfInstallBlocked } from "../../../shared/updateVersions";
@@ -94,6 +95,8 @@ export function createClientUpdateGateService(args: {
   autoUpdate: AutoUpdateSource;
   /** The account server's base URL; throws or returns "" when none is configured. */
   directoryBaseUrl: () => string;
+  /** Optional signed-in account auth context so `/client/minimum` clamps to this account's ring. */
+  getAuthContext?: () => Promise<TrafficCopAuthContext | null>;
   logger: GateLogger;
   reader?: ClientMinimumReader;
   nowMs?: () => number;
@@ -114,7 +117,19 @@ export function createClientUpdateGateService(args: {
       } catch {
         base = "";
       }
-      return await fetchClientMinimumBody(base);
+      let auth: TrafficCopAuthContext | null = null;
+      if (args.getAuthContext) {
+        try {
+          auth = await args.getAuthContext();
+        } catch {
+          auth = null;
+        }
+      }
+      return await fetchClientMinimumBody(base, {
+        platform: trafficCopPlatformSlug(args.platform, args.arch),
+        accessToken: auth?.accessToken ?? null,
+        machineKey: auth?.machineKey ?? null,
+      });
     },
     onReadFailed: (error) => {
       args.logger.warn("client_update.minimum_read_failed", {

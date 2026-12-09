@@ -17,6 +17,11 @@ import type { ProjectRegistry } from "../projects/projectRegistry";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { isAdeCloudMac } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { compareUpdateVersions } from "../../../../desktop/src/shared/updateVersions";
+import { DB_COMPAT_LEVEL } from "../../../../desktop/src/shared/releaseCompat";
+import { scrubFreeTextThenCut } from "../../../../desktop/src/shared/sentry/scrub";
+import { dbCompatLevelOf } from "../../../../desktop/src/main/services/state/dbCompatRecord";
+import { openReadonlyDatabase, runQuickCheck } from "../../../../desktop/src/main/services/state/kvDb";
+import { listLocalDatabases } from "../../../../desktop/src/main/services/startupRecovery/databaseCopies";
 import { revealLeanPrimaryWork } from "../../../../desktop/src/main/services/projects/cloudPartialClone";
 
 /**
@@ -182,7 +187,61 @@ export function createCloudComputerReports(deps: {
       // startup `/cloud/access` failure must not lock it out for 60 s.
       const client = access.server();
       if (!client) throw new Error(`no ${BRAND.CLOUD_NAME} access`);
-      return await client.reportBooted(instanceId, deps.version);
+      const health = probeCloudBootDatabaseHealth(deps.adeHome, deps.logger);
+      return await client.reportBooted(instanceId, deps.version, health);
     },
   };
+}
+
+function probeCloudBootDatabaseHealth(
+  adeHome: string,
+  logger?: { warn(event: string, data?: unknown): void },
+): { dbHealthy: boolean; dbCompatLevel: number; dbHealthError: string | null } {
+  let dbCompatLevel = DB_COMPAT_LEVEL;
+  const failures: string[] = [];
+  let databases: ReturnType<typeof listLocalDatabases> = [];
+  try {
+    databases = listLocalDatabases({ ...process.env, ADE_HOME: adeHome });
+  } catch (error) {
+    const detail = scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 200);
+    logger?.warn("cloud.boot_db_list_failed", { error: detail });
+    return { dbHealthy: false, dbCompatLevel, dbHealthError: `Database list failed: ${detail}` };
+  }
+  for (const database of databases) {
+    if (!fs.existsSync(database.dbPath)) continue;
+    const compat = dbCompatLevelOf(database.dbPath);
+    if (compat === "unreadable") {
+      failures.push(`${database.label}: compat metadata unreadable`);
+      continue;
+    }
+    if (compat > dbCompatLevel) {
+      dbCompatLevel = compat;
+    }
+    if (compat > DB_COMPAT_LEVEL) {
+      failures.push(`${database.label}: dbCompat ${compat} > running ${DB_COMPAT_LEVEL}`);
+      continue;
+    }
+    let db: ReturnType<typeof openReadonlyDatabase> | null = null;
+    try {
+      db = openReadonlyDatabase(database.dbPath);
+      const check = runQuickCheck(db);
+      if (!check.healthy) {
+        failures.push(`${database.label}: ${scrubFreeTextThenCut(check.detail, 120)}`);
+      }
+    } catch (error) {
+      failures.push(`${database.label}: ${scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 120)}`);
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        // Best-effort read-only close.
+      }
+    }
+  }
+  if (failures.length > 0) {
+    const dbHealthError = scrubFreeTextThenCut(failures.join("; "), 450);
+    logger?.warn("cloud.boot_db_unhealthy", { dbCompatLevel, dbHealthError, failedCount: failures.length });
+    return { dbHealthy: false, dbCompatLevel, dbHealthError };
+  }
+  return { dbHealthy: true, dbCompatLevel, dbHealthError: null };
 }

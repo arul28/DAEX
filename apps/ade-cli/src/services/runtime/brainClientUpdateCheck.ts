@@ -4,6 +4,7 @@ import {
   type DesktopUpdateRequirement,
 } from "../../../../desktop/src/shared/clientUpdateGate";
 import { createClientMinimumReader, fetchClientMinimumBody } from "../../../../desktop/src/shared/clientMinimumReader";
+import { trafficCopPlatformSlug } from "../../../../desktop/src/shared/trafficCopClient";
 import { createLatestByTrackReader } from "../../../../desktop/src/shared/latestByTrack";
 import { setSentryUpdateGateResolver } from "../../../../desktop/src/shared/sentry/eventFilter";
 import { forwardLogToSentry } from "../../../../desktop/src/shared/sentry/logBridge";
@@ -11,7 +12,8 @@ import { updateTrackOfVersion } from "../../../../desktop/src/shared/updateTrack
 import { compareUpdateVersions } from "../../../../desktop/src/shared/updateVersions";
 import { isAdeCloudComputer } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { fetchReleaseManifestJson } from "../../lib/releaseAssets";
-import { getSharedAccountDirectoryBaseUrl } from "../account/sharedAccountAuthService";
+import { getSignedInAccountAccessToken } from "../account/accountAuthService";
+import { getSharedAccountAuthService, getSharedAccountDirectoryBaseUrl } from "../account/sharedAccountAuthService";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 
 const READ_INTERVAL_MS = 3 * 60 * 60_000;
@@ -38,7 +40,21 @@ export function startBrainClientUpdateCheck(args: {
   const env = args.env ?? process.env;
   const writeStderr = args.writeStderr ?? ((line: string) => process.stderr.write(line));
   const minimum = createClientMinimumReader({
-    fetchBody: () => fetchClientMinimumBody(getSharedAccountDirectoryBaseUrl({ env })),
+    fetchBody: async () => {
+      let accessToken: string | null = null;
+      try {
+        const auth = getSharedAccountAuthService();
+        if (auth.getStatus().signedIn) {
+          accessToken = await getSignedInAccountAccessToken(auth);
+        }
+      } catch {
+        accessToken = null;
+      }
+      return await fetchClientMinimumBody(getSharedAccountDirectoryBaseUrl({ env }), {
+        platform: trafficCopPlatformSlug(),
+        accessToken,
+      });
+    },
   });
   const latest = createLatestByTrackReader({ fetchJson: fetchReleaseManifestJson });
   let announced: string | null = null;

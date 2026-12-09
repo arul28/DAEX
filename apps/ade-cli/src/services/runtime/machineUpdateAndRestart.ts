@@ -23,6 +23,7 @@ import type {
 import { compareUpdateVersions } from "../../../../desktop/src/shared/updateVersions";
 import { updateTrackLabel, updateTrackOfVersion, type UpdateTrack } from "../../../../desktop/src/shared/updateTrack";
 import { resolveSelectedUpdateTrack, type PendingTrackSwitch } from "./updateTrackStore";
+import { findDeniedUpdateVersion, formatSkippedVersionRefusal } from "./updatePolicyStore";
 import type { TrackSwitchCheckResult } from "../../../../desktop/src/shared/types";
 import type {
   DesktopAppUpdateInstallResult,
@@ -128,6 +129,12 @@ export type MachineUpdateAndRestartDeps = {
   selectedTrack?: () => UpdateTrack;
   /** Backs `machine.switchUpdateTrack` (`runMachineTrackSwitch`). Absent: this machine can't switch from afar. */
   trackSwitch?: MachineTrackSwitchDeps;
+  /**
+   * Checks whether `version` is on this machine's skip/rollback deny-list
+   * (`~/.ade/update-policy.json` or legacy desktop `wentBackFrom`). Returns a
+   * plain refusal message when blocked, or null when allowed.
+   */
+  checkSkippedVersion?: (version: string) => string | null;
 };
 
 export type MachineTrackSwitchDeps = {
@@ -204,6 +211,10 @@ export function createMachineUpdateControls(
     currentVersion: args.version,
     updateInstallMode: args.updateInstallMode,
     selectedTrack: () => resolveSelectedUpdateTrack(args.version),
+    checkSkippedVersion: (version) => {
+      const denied = findDeniedUpdateVersion(version);
+      return denied ? formatSkippedVersionRefusal(version, denied) : null;
+    },
     checkForUpdate: async (targetVersion, options) => {
       const normalizedTarget = targetVersion?.trim() || null;
       const app = await args.installedApp?.().catch(() => null) ?? null;
@@ -407,6 +418,28 @@ async function runStandaloneUpdateAndRestart(
     // answering properly -- is the other reason this button exists.
     steps.push(step("apply", "skipped", check.detail));
   } else {
+    if (check.targetVersion && deps.checkSkippedVersion) {
+      let skippedReason: string | null = null;
+      try {
+        skippedReason = deps.checkSkippedVersion(check.targetVersion);
+      } catch (error) {
+        skippedReason = error instanceof Error ? error.message : String(error);
+      }
+      if (skippedReason) {
+        steps.push(step("apply", "failed", skippedReason));
+        steps.push(step("restart", "skipped", "Not restarted — target version is skipped on this machine."));
+        return {
+          ok: false,
+          updateApplied: false,
+          currentVersion: check.currentVersion,
+          targetVersion: check.targetVersion,
+          steps,
+          message: skippedReason,
+          route: "standalone",
+          pendingVersion: null,
+        };
+      }
+    }
     let applied: MachineUpdateOutcome;
     try {
       applied = await deps.applyUpdate(check.targetVersion);
@@ -653,6 +686,21 @@ export async function runMachineUpdateAndRestart(
   const crossesTrack = requestedTargetVersion != null
     && updateTrackOfVersion(requestedTargetVersion) !== selectedTrack;
   const targetVersion = crossesTrack ? null : requestedTargetVersion;
+  if (targetVersion && deps.checkSkippedVersion) {
+    let skippedReason: string | null = null;
+    try {
+      skippedReason = deps.checkSkippedVersion(targetVersion);
+    } catch (error) {
+      skippedReason = error instanceof Error ? error.message : String(error);
+    }
+    if (skippedReason) {
+      return failedCheckResult(skippedReason, {
+        currentVersion: ownVersion,
+        targetVersion,
+        route: "standalone",
+      });
+    }
+  }
   const result = await routeMachineUpdateAndRestart(
     deps,
     ownVersion,

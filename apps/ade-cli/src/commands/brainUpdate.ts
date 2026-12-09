@@ -23,6 +23,7 @@ import {
   BETA_FEED_MANIFEST_URL,
   LATEST_STABLE_MANIFEST_URL,
   RELEASE_MANIFEST_ASSET,
+  normalizeUpdateTrack,
   parseReleaseManifest,
   shippedVersionOrNull,
   updateTrackLabel,
@@ -30,6 +31,17 @@ import {
   type ReleaseManifest,
   type UpdateTrack,
 } from "../../../desktop/src/shared/updateTrack";
+import {
+  fetchTrafficCopFeedManifestJson,
+  fetchTrafficCopPolicy,
+  normalizeTrafficCopBaseUrl,
+  setTrafficCopAccountTrack,
+  trafficCopPlatformSlug,
+  type TrafficCopAuthContext,
+} from "../../../desktop/src/shared/trafficCopClient";
+import { getSignedInAccountAccessToken } from "../services/account/accountAuthService";
+import { readLocalAccountMachineKey } from "../services/account/accountMachineSignOut";
+import { getSharedAccountAuthService, getSharedAccountDirectoryBaseUrl } from "../services/account/sharedAccountAuthService";
 import { compareUpdateVersions } from "../../../desktop/src/shared/updateVersions";
 import { DB_COMPAT_LEVEL, LEGACY_DB_COMPAT_LEVEL } from "../../../desktop/src/shared/releaseCompat";
 import { resolveAdeLayout } from "../../../desktop/src/shared/adeLayout";
@@ -172,7 +184,7 @@ type BrainRollbackRecord = {
 };
 
 type BrainUpdateOptions = {
-  action: "run" | "status" | "check" | "apply-staged" | "go-back";
+  action: "run" | "status" | "check" | "apply-staged" | "go-back" | "track";
   repo: string;
   version: string;
   installDir: string | null;
@@ -181,6 +193,7 @@ type BrainUpdateOptions = {
   restartService: boolean;
   force: boolean;
   manifestPath: string | null;
+  trackTarget: UpdateTrack | null;
 };
 
 export type BrainUpdateDeps = {
@@ -203,6 +216,14 @@ export type BrainUpdateDeps = {
   fetchStableManifest?: () => Promise<unknown | null>;
   /** Reads a specific release's `release-manifest.json` (null for a 404). Injected in tests. */
   fetchReleaseManifest?: (url: string) => Promise<unknown | null>;
+  /** Optional Traffic Cop base URL override (tests/CLI). */
+  trafficCopBaseUrl?: string | null;
+  /** Optional Traffic Cop auth context override (tests/CLI). */
+  getTrafficCopAuth?: () => Promise<TrafficCopAuthContext | null>;
+  /** Injectable Traffic Cop manifest/policy/track helpers (for tests). */
+  fetchTrafficCopManifest?: typeof fetchTrafficCopFeedManifestJson;
+  fetchTrafficCopPolicy?: typeof fetchTrafficCopPolicy;
+  setTrafficCopTrack?: typeof setTrafficCopAccountTrack;
   /** Lists local database files for `dbCompat` downgrade safety checks. Injected in tests. */
   listDatabasePaths?: () => Array<{ label: string; dbPath: string }>;
   /** Verifies post-restart brain health on the expected version. Injected in tests. */
@@ -561,6 +582,45 @@ async function assertTargetDbCompatSafe(args: {
  * resolves that track's target and marks `crossedTrack: true` so the `dbCompat`
  * guard validates every local database before installing.
  */
+async function resolveCliTrafficCopContext(
+  deps: BrainUpdateDeps,
+  env: NodeJS.ProcessEnv,
+): Promise<{ baseUrl: string | null; auth: TrafficCopAuthContext | null }> {
+  const isTest = Boolean(env.VITEST || env.NODE_ENV === "test");
+  let baseUrl: string | null = deps.trafficCopBaseUrl !== undefined
+    ? normalizeTrafficCopBaseUrl(deps.trafficCopBaseUrl)
+    : null;
+  if (deps.trafficCopBaseUrl === undefined && !isTest) {
+    try {
+      const secretsDir = resolveMachineAdeLayout(env).secretsDir;
+      baseUrl = normalizeTrafficCopBaseUrl(getSharedAccountDirectoryBaseUrl({ env, secretsDir }));
+    } catch {
+      baseUrl = null;
+    }
+  }
+  let auth: TrafficCopAuthContext | null = null;
+  if (deps.getTrafficCopAuth) {
+    auth = await deps.getTrafficCopAuth().catch(() => null);
+  } else if (baseUrl && !isTest) {
+    try {
+      const secretsDir = resolveMachineAdeLayout(env).secretsDir;
+      const authService = getSharedAccountAuthService({ secretsDir });
+      if (authService.getStatus().signedIn) {
+        const accessToken = await getSignedInAccountAccessToken(authService);
+        if (accessToken) {
+          auth = {
+            accessToken,
+            machineKey: readLocalAccountMachineKey(secretsDir),
+          };
+        }
+      }
+    } catch {
+      auth = null;
+    }
+  }
+  return { baseUrl, auth };
+}
+
 async function resolveRequestedBrainVersion(
   options: BrainUpdateOptions,
   deps: BrainUpdateDeps,
@@ -619,6 +679,73 @@ async function resolveRequestedBrainVersion(
       }
     } else {
       crossedTrack = true;
+    }
+  }
+
+  // Consult Traffic Cop first when configured (and no unit-test manifest stub overrides it).
+  // Explicit 410 (revoked) / 503 (halted) stop immediately and NEVER fall back to GitHub;
+  // ordinary Traffic Cop outages fall back seamlessly to direct GitHub feeds.
+  const useCustomManifestOverride = track === "beta"
+    ? Boolean(deps.fetchBetaManifest)
+    : Boolean(deps.fetchStableManifest);
+  if (!useCustomManifestOverride) {
+    const tc = await resolveCliTrafficCopContext(deps, env);
+    if (tc.baseUrl) {
+      try {
+        if (tc.auth?.accessToken) {
+          const policy = await (deps.fetchTrafficCopPolicy ?? fetchTrafficCopPolicy)({
+            baseUrl: tc.baseUrl,
+            accessToken: tc.auth.accessToken,
+            machineKey: tc.auth.machineKey,
+            platform: trafficCopPlatformSlug(platform, deps.arch ?? os.arch()),
+          });
+          if (policy.trackSource === "account" && policy.track !== track) {
+            track = policy.track;
+            crossedTrack = track !== runningTrack;
+          }
+          const trackHalt = policy.halts[track];
+          if (trackHalt?.halted) {
+            throw new Error(
+              `${updateTrackLabel(track)} updates are temporarily paused${trackHalt.reason ? ` (${trackHalt.reason})` : ""}. Try again shortly.`,
+            );
+          }
+        }
+        const feed = await (deps.fetchTrafficCopManifest ?? fetchTrafficCopFeedManifestJson)({
+          baseUrl: tc.baseUrl,
+          track,
+          auth: tc.auth,
+        });
+        if (feed.kind === "revoked") {
+          throw new Error(
+            `${BRAND.NAME} ${feed.version ?? updateTrackLabel(track)} has been paused by the server${feed.reason ? ` (${feed.reason})` : ""}. Try again after a newer release.`,
+          );
+        }
+        if (feed.kind === "halted") {
+          throw new Error(
+            `${updateTrackLabel(track)} updates are temporarily paused${feed.reason ? ` (${feed.reason})` : ""}. Try again shortly.`,
+          );
+        }
+        if (feed.kind === "ok") {
+          const manifest = parseReleaseManifest(feed.body);
+          if (manifest && manifest.track === track) {
+            return { version: manifest.tag, track, crossedTrack, manifest };
+          }
+        }
+        if (feed.kind === "not_found" && track === "beta") {
+          throw new Error("There is no Beta build right now. This machine follows Beta, so nothing was changed.");
+        }
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        if (/temporarily paused|has been paused by the server|no Beta build right now/i.test(msg)) {
+          throw error;
+        }
+        captureError(error, {
+          handled: true,
+          level: "warning",
+          fingerprint: ["updater", "cli_traffic_cop_fallback"],
+          tags: { surface: "updater", track },
+        });
+      }
     }
   }
 
@@ -719,6 +846,7 @@ function parseBrainUpdateArgs(rest: string[], env: NodeJS.ProcessEnv): BrainUpda
   let restartService = true;
   let force = false;
   let manifestPath: string | null = null;
+  let trackTarget: UpdateTrack | null = null;
 
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
@@ -730,6 +858,19 @@ function parseBrainUpdateArgs(rest: string[], env: NodeJS.ProcessEnv): BrainUpda
     if (arg === "check") {
       action = "check";
       dryRun = true;
+      continue;
+    }
+    if (arg === "track") {
+      action = "track";
+      const next = args[i + 1];
+      if (next && !next.startsWith("-")) {
+        const normalized = normalizeUpdateTrack(next);
+        if (!normalized) {
+          throw new BrainUpdateUsageError(`${BRAND.NAME} update track expects 'stable' or 'beta'; got '${next}'.`);
+        }
+        trackTarget = normalized;
+        i += 1;
+      }
       continue;
     }
     if (arg === "--repo") {
@@ -803,6 +944,7 @@ function parseBrainUpdateArgs(rest: string[], env: NodeJS.ProcessEnv): BrainUpda
     restartService,
     force,
     manifestPath,
+    trackTarget,
   };
 }
 
@@ -2346,6 +2488,95 @@ export async function runBrainUpdateCommand(
   }
   if (options.action === "go-back") {
     return await runBrainUpdateGoBack(options, deps, env);
+  }
+  if (options.action === "track") {
+    const runningTrack = updateTrackOfVersion(deps.currentVersion ?? null);
+    const localTrack = resolveSelectedUpdateTrack(deps.currentVersion ?? null, env);
+    const tc = await resolveCliTrafficCopContext(deps, env);
+    if (!options.trackTarget) {
+      let accountTrack: UpdateTrack | null = null;
+      let ring: string | null = null;
+      let halted = false;
+      if (tc.baseUrl && tc.auth?.accessToken) {
+        try {
+          const policy = await (deps.fetchTrafficCopPolicy ?? fetchTrafficCopPolicy)({
+            baseUrl: tc.baseUrl,
+            accessToken: tc.auth.accessToken,
+            machineKey: tc.auth.machineKey,
+            platform: trafficCopPlatformSlug(platform, deps.arch ?? os.arch()),
+          });
+          accountTrack = policy.track;
+          ring = policy.ring;
+          halted = policy.halted;
+        } catch (error) {
+          captureError(error, {
+            handled: true,
+            level: "warning",
+            fingerprint: ["updater", "cli_track_policy_read_failed"],
+            tags: { surface: "updater" },
+          });
+        }
+      }
+      return {
+        ok: true,
+        action: "update-track",
+        runningTrack,
+        localTrack,
+        accountTrack,
+        ring,
+        halted,
+        scope: accountTrack ? "account" : "local",
+      };
+    }
+    const target = options.trackTarget;
+    let accountUpdated = false;
+    if (tc.baseUrl && tc.auth?.accessToken) {
+      await (deps.setTrafficCopTrack ?? setTrafficCopAccountTrack)({
+        baseUrl: tc.baseUrl,
+        accessToken: tc.auth.accessToken,
+        machineKey: tc.auth.machineKey,
+        track: target,
+      });
+      accountUpdated = true;
+    }
+    let compatHold: string | null = null;
+    if (target !== runningTrack) {
+      try {
+        const { checkTrackSwitch } = await import("../../../desktop/src/main/services/updates/trackSwitchGuard");
+        const check = await checkTrackSwitch({
+          target,
+          runningVersion: deps.currentVersion ?? "0.0.0",
+          deps: {
+            listDatabasePaths: deps.listDatabasePaths,
+            ...(tc.baseUrl ? { trafficCopBaseUrl: tc.baseUrl, trafficCopAuth: tc.auth } : {}),
+          },
+        });
+        if (!check.allowed) {
+          if (!accountUpdated) {
+            throw new Error(check.reason);
+          }
+          compatHold = check.reason;
+        }
+      } catch (error) {
+        if (!accountUpdated) throw error;
+        compatHold = error instanceof Error ? error.message : String(error);
+      }
+    }
+    if (!compatHold) {
+      writeSavedUpdateTrack(target, env, deps.now);
+    }
+    return {
+      ok: true,
+      action: "update-track",
+      track: target,
+      scope: accountUpdated ? "account" : "local",
+      ...(compatHold ? { compatHold } : {}),
+      message: compatHold
+        ? `Account track set to ${updateTrackLabel(target)}. This machine stays safely on ${updateTrackLabel(runningTrack)} until ${updateTrackLabel(target)} catches up: ${compatHold}`
+        : accountUpdated
+          ? `Account update track set to ${updateTrackLabel(target)} (applies to all signed-in computers and ${BRAND.CLOUD_NAME}). Run \`${BRAND.CLI} update\` to install.`
+          : `Local update track set to ${updateTrackLabel(target)}. Run \`${BRAND.CLI} update\` to install.`,
+    };
   }
 
   const resolvedVersion = await resolveRequestedBrainVersion(options, deps, env);

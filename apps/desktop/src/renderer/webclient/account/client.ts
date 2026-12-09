@@ -1729,9 +1729,15 @@ export class BrowserAccountClient {
             forwardSignalToSentry("web.latest_releases_read_failed", { status: response.status, reason: "unreadable" }, "latest_releases_read_failed", "info");
           }
           const read = (raw: unknown) => (typeof raw === "string" ? raw : null);
+          const blockedRaw = body?.blocked && typeof body.blocked === "object" && !Array.isArray(body.blocked)
+            ? (body.blocked as Record<string, unknown>)
+            : null;
+          const stableBlocked = blockedRaw?.stable === true;
+          const betaBlocked = blockedRaw?.beta === true;
           const value: LatestReleasesResponse = {
-            stable: validVersionOn("stable", read(body?.stable)) ?? this.latestReleases?.value.stable ?? null,
-            beta: validVersionOn("beta", read(body?.beta)) ?? this.latestReleases?.value.beta ?? null,
+            stable: stableBlocked ? null : (validVersionOn("stable", read(body?.stable)) ?? this.latestReleases?.value.stable ?? null),
+            beta: betaBlocked ? null : (validVersionOn("beta", read(body?.beta)) ?? this.latestReleases?.value.beta ?? null),
+            ...(stableBlocked || betaBlocked ? { blocked: { stable: stableBlocked, beta: betaBlocked } } : {}),
           };
           this.latestReleases = { value, atMs: Date.now() };
           return value;

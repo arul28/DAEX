@@ -3,6 +3,7 @@ import {
   CLIENT_MINIMUM_PATH,
   type ClientMinimumResponse,
 } from "../../../account-directory/src/clientMinimumContract";
+import { ACCOUNT_MACHINE_KEY_HEADER } from "./accountDirectory";
 import { CLIENT_MINIMUM_FRESH_MS } from "./clientUpdateGate";
 
 /**
@@ -116,16 +117,33 @@ export function parseClientMinimumBody(body: unknown): ClientMinimumResponse | n
   };
 }
 
-/** One bounded, credential-free GET of `${baseUrl}/client/minimum`. Throws on anything but a 2xx JSON answer. */
+/**
+ * One bounded GET of `${baseUrl}/client/minimum` (with optional `?platform=...`
+ * and Bearer auth when signed in so the server clamps the minimum to the
+ * account's rollout ring). Throws on anything but a 2xx JSON answer.
+ */
 export async function fetchClientMinimumBody(
   baseUrl: string,
-  options: { fetchImpl?: typeof fetch; timeoutMs?: number } = {},
+  options: {
+    fetchImpl?: typeof fetch;
+    timeoutMs?: number;
+    platform?: string | null;
+    accessToken?: string | null;
+    machineKey?: string | null;
+  } = {},
 ): Promise<unknown> {
   const base = baseUrl.trim().replace(/\/+$/, "");
   if (!base) throw new Error("client_minimum_no_directory");
-  const response = await (options.fetchImpl ?? fetch)(`${base}${CLIENT_MINIMUM_PATH}`, {
+  const platform = options.platform?.trim();
+  const query = platform ? `?platform=${encodeURIComponent(platform)}` : "";
+  const headers: Record<string, string> = { accept: "application/json" };
+  const token = options.accessToken?.trim();
+  if (token) headers.authorization = `Bearer ${token}`;
+  const machineKey = options.machineKey?.trim();
+  if (machineKey) headers[ACCOUNT_MACHINE_KEY_HEADER] = machineKey;
+  const response = await (options.fetchImpl ?? fetch)(`${base}${CLIENT_MINIMUM_PATH}${query}`, {
     method: "GET",
-    headers: { accept: "application/json" },
+    headers,
     credentials: "omit",
     referrerPolicy: "no-referrer",
     cache: "no-store",

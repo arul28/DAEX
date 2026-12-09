@@ -737,10 +737,22 @@ export function createUpdatePolicyQuarantineWriter(options: {
         }
       }
 
-      const skipped = Array.isArray(existing.skippedVersions)
-        ? existing.skippedVersions.filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+      const skipped: unknown[] = Array.isArray(existing.skippedVersions)
+        ? (existing.skippedVersions as unknown[]).filter((entry: unknown) => {
+          if (typeof entry === "string") return entry.trim().length > 0;
+          if (isPlainObject(entry) && typeof entry.version === "string") return entry.version.trim().length > 0;
+          return false;
+        })
         : [];
-      if (!skipped.some((entry) => versionsEqual(entry, input.version))) {
+      const alreadySkipped = skipped.some((entry: unknown) => {
+        const candidate = typeof entry === "string"
+          ? entry
+          : isPlainObject(entry) && typeof entry.version === "string"
+            ? entry.version
+            : "";
+        return candidate ? versionsEqual(candidate, input.version) : false;
+      });
+      if (!alreadySkipped) {
         skipped.push(input.version);
       }
 
@@ -754,7 +766,11 @@ export function createUpdatePolicyQuarantineWriter(options: {
         fallbackVersion: input.fallbackVersion,
       };
 
-      const next: UpdatePolicyDocument = { ...existing, skippedVersions: skipped, quarantinedVersions: quarantinedMap };
+      const next: UpdatePolicyDocument = {
+        ...existing,
+        skippedVersions: skipped as UpdatePolicyDocument["skippedVersions"],
+        quarantinedVersions: quarantinedMap,
+      };
       fileSystem.writeTextAtomic(options.policyPath, `${JSON.stringify(next, null, 2)}\n`);
     },
   };

@@ -1145,8 +1145,16 @@ import type { createDevToolsService } from "../devTools/devToolsService";
 import type { createOnboardingService } from "../onboarding/onboardingService";
 import {
   getSharedAccountAuthService,
+  getSharedAccountDirectoryBaseUrl,
+  getSignedInAccountAccessToken,
   setSharedAccountRefreshBroker,
 } from "../../../../../ade-cli/src/services/account/sharedAccountAuthService";
+import { captureError } from "../../../shared/sentry/capture";
+import {
+  normalizeTrafficCopBaseUrl,
+  setTrafficCopAccountTrack,
+  type TrafficCopAuthContext,
+} from "../../../shared/trafficCopClient";
 import { readLocalAccountMachineKey } from "../../../../../ade-cli/src/services/account/accountMachineSignOut";
 import { readMachinesForgottenAt, recordMachinesForgotten } from "../remoteRuntime/machinesForgottenMarker";
 import { setCloudApiMachineIdentity } from "../../../shared/cloudApiClient";
@@ -15803,29 +15811,107 @@ export function registerIpc({
     await getCtx().autoUpdateService?.checkForUpdates({ userInitiated: true });
   });
 
-  // Update tracks act on this computer's own app only: a track switch installs
-  // a build, and T3's lesson is that a machine switches on itself. Settings for
-  // another machine does not offer it.
+  // Update tracks: when signed in, one account-wide choice (`PUT /updates/track`)
+  // governs every signed-in computer and DAEX Cloud; when signed out, this
+  // computer manages its own local track in `~/.ade/update-track.json`.
   const requireUpdateTrack = (target: unknown): UpdateTrack => {
     const track = normalizeUpdateTrack(target);
     if (!track) throw new Error("Choose Stable or Beta.");
     return track;
   };
 
+  const resolveAccountTrackContext = async (): Promise<{
+    baseUrl: string;
+    auth: TrafficCopAuthContext;
+  } | null> => {
+    try {
+      const secretsDir = resolveMachineAdeLayout().secretsDir;
+      const authService = getSharedAccountAuthService({ secretsDir });
+      if (!authService.getStatus().signedIn) return null;
+      const baseUrl = normalizeTrafficCopBaseUrl(getSharedAccountDirectoryBaseUrl({ secretsDir }));
+      if (!baseUrl) return null;
+      const accessToken = await getSignedInAccountAccessToken(authService);
+      if (!accessToken) return null;
+      const machineKey = readLocalAccountMachineKey(secretsDir);
+      return { baseUrl, auth: { accessToken, machineKey } };
+    } catch {
+      return null;
+    }
+  };
+
   handle(IPC.updateCheckTrackSwitch, async (_event, target: unknown): Promise<TrackSwitchCheckResult> => {
     const track = requireUpdateTrack(target);
-    return await checkTrackSwitch({ target: track, runningVersion: app.getVersion(), logger: getCtx().logger });
+    const accountCtx = await resolveAccountTrackContext();
+    return await checkTrackSwitch({
+      target: track,
+      runningVersion: app.getVersion(),
+      deps: accountCtx
+        ? { trafficCopBaseUrl: accountCtx.baseUrl, trafficCopAuth: accountCtx.auth }
+        : undefined,
+      logger: getCtx().logger,
+    });
   });
 
   handle(IPC.updateSwitchTrack, async (_event, target: unknown): Promise<UpdateTrackSwitchResult> => {
     const track = requireUpdateTrack(target);
     const service = getCtx().autoUpdateService;
     if (!service) return { ok: false, target: track, reason: `This build of ${BRAND.NAME} can't change its update track.` };
-    // Checked again here, not trusted from the dialog: the databases may have
-    // changed since the dialog opened.
+    const accountCtx = await resolveAccountTrackContext();
+    if (accountCtx?.auth.accessToken) {
+      try {
+        await setTrafficCopAccountTrack({
+          baseUrl: accountCtx.baseUrl,
+          accessToken: accountCtx.auth.accessToken,
+          machineKey: accountCtx.auth.machineKey,
+          track,
+        });
+        getCtx().logger.info("autoUpdate.account_track_updated", { track });
+        productAnalyticsService?.captureInternal({
+          event: "ade_feature_used",
+          surface: "desktop",
+          properties: {
+            feature: "updates",
+            action: "account_track_switch",
+            outcome: track === "beta" ? "to_beta" : "to_stable",
+            mode: "manual",
+          },
+          dedupeKey: `updates:account_track_switch:${track}`,
+          minimumIntervalMs: 60_000,
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        getCtx().logger.warn("autoUpdate.account_track_update_failed", { track, error: message });
+        captureError(error, {
+          level: "warning",
+          tags: { area: "auto_update", step: "account_track_switch" },
+          fingerprint: ["auto_update", "account_track_switch_failed"],
+        });
+        return {
+          ok: false,
+          target: track,
+          reason: `${BRAND.NAME} couldn't update your account's update track right now. Check your connection and try again.`,
+        };
+      }
+      const check = await checkTrackSwitch({
+        target: track,
+        runningVersion: app.getVersion(),
+        deps: { trafficCopBaseUrl: accountCtx.baseUrl, trafficCopAuth: accountCtx.auth },
+        logger: getCtx().logger,
+      });
+      if (!check.allowed) {
+        // Account track is saved as `track`, while this computer holds safely
+        // on its current build until the target track catches up to local DB compat.
+        service.setCompatHold({ target: track, reason: check.reason });
+        return { ok: true, target: track };
+      }
+      service.setCompatHold(null);
+      return service.startTrackSwitch(track, check.targetVersion ?? undefined);
+    }
+    // Signed out: local machine switch only.
     const check = await checkTrackSwitch({ target: track, runningVersion: app.getVersion(), logger: getCtx().logger });
     if (!check.allowed) return { ok: false, target: track, reason: check.reason };
-    return service.startTrackSwitch(track);
+    service.setCompatHold(null);
+    return service.startTrackSwitch(track, check.targetVersion ?? undefined);
   });
 
   handle(IPC.updateGetState, () => {
