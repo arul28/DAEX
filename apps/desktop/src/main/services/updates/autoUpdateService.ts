@@ -141,7 +141,7 @@ function mapIdleBlockerToDeferOutcome(
   blockedBy: string | null | undefined,
   reason?: string,
 ): AutoApplyDeferOutcome {
-  if (blockedBy === "os_input_active") return "defer_os_active";
+  if (blockedBy === "os_input_active" || blockedBy === "recent_app_input") return "defer_os_active";
   if (blockedBy === "suspended") return "defer_power_event";
   if (blockedBy === "unsaved_editors") return "defer_unsaved_editors";
   if (blockedBy === "voice_dictation") return "defer_voice_dictation";

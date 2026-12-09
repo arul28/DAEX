@@ -549,7 +549,10 @@ import {
   startCrossChannelSyncHostConflictCheck,
 } from "./services/sync/packagedSyncHostLaunchGate";
 import { createAutoUpdateService, shouldShowInstalledNotice, WINDOWS_PREPARE_WATCHDOG_MS } from "./services/updates/autoUpdateService";
-import type { PowerSuspendResumeSource } from "./services/updates/trueIdleGate";
+import {
+  createRecentInteractionBlocker,
+  type PowerSuspendResumeSource,
+} from "./services/updates/trueIdleGate";
 import { createUserActivityProbe } from "./services/attention/userActivityProbe";
 import { createLatestByTrackReader } from "../shared/latestByTrack";
 import { fetchAdeLatestRelease } from "./services/github/adeReleaseFeed";
@@ -2949,6 +2952,11 @@ app.whenReady().then(async () => {
   const dirtyBufferCountByWebContents = new Map<number, number>();
   const voiceDictationActiveByWebContents = new Map<number, boolean>();
   const watchedActivityWebContents = new Set<number>();
+  // Passive in-app input timestamp (keyDown + window focus) so TrueIdleGate
+  // still detects active DAEX interaction when OS-wide idle time is unavailable
+  // (e.g. Linux/Wayland where getSystemIdleTime() stays 0, or right after boot
+  // before the OS idle clock ticks past 0).
+  let lastAppInputAtMs: number | null = null;
   const forgetRendererActivityState = (webContentsId: number): void => {
     dirtyBufferCountByWebContents.delete(webContentsId);
     voiceDictationActiveByWebContents.delete(webContentsId);
@@ -4494,6 +4502,11 @@ app.whenReady().then(async () => {
       },
     ],
     idleBlockers: [
+      createRecentInteractionBlocker({
+        id: "recent_app_input",
+        windowMs: 2 * 60_000,
+        getLastInteractionAtMs: () => lastAppInputAtMs,
+      }),
       {
         id: "active_recordings",
         check: () => {
@@ -11183,6 +11196,7 @@ app.whenReady().then(async () => {
         // project is the foreground one, and the window is bound to it next.
         setForegroundProject(firstOpenWindowProjectRoot());
       }
+      lastAppInputAtMs = Date.now();
       builtInBrowserService.attachToWindow(win);
     });
     /*
@@ -11192,6 +11206,9 @@ app.whenReady().then(async () => {
       going dead for the second it takes React to come back.
     */
     const windowWebContentsId = win.webContents.id;
+    win.webContents.on("before-input-event", (_event, input) => {
+      if (input.type === "keyDown") lastAppInputAtMs = Date.now();
+    });
     win.webContents.on("will-prevent-unload", (event) => {
       if (shutdownRequested || quitWarningAcknowledged || autoUpdateService.isInstallQuitArmed() || win.isDestroyed()) {
         event.preventDefault();
