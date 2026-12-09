@@ -390,9 +390,9 @@ import { isAdeAvailable } from "../../lib/adeAvailability";
 import { parseMessageAuthor } from "../../../shared/messageAuthor";
 import { withChatPin } from "./chatMachinePin";
 import { CtoFreshContextDivider, CtoToolChips } from "./cto/CtoToolChips";
-import { hasScoutAskEntries, scoutAskEntries, ScoutHandoffCards, ScoutHandoffContext, type ScoutHandoffContextValue } from "../bots/ScoutHandoffCard";
-import { CtoSentBadge, RemoteMachineName, useChatProvenanceView } from "../bots/ChatProvenanceLine";
-import { readScoutAskReplies, type ScoutAskReply } from "../../../shared/chatHandoff";
+import { hasScoutAskEntries, scoutAskEntries, ScoutHandoffCards } from "../bots/ScoutHandoffCard";
+import { CtoSentBadge, RemoteMachineName, useChatSender } from "../bots/ChatSender";
+import { ScoutHandoffContext, useScoutHandoffThread } from "../bots/handoffNavigation";
 import { CtoLearnedRow } from "./cto/CtoLearnedRow";
 import { CtoWorkingLine } from "./cto/CtoWorkingLine";
 import { CtoSpawnRows } from "./cto/CtoSpawnRows";
@@ -1724,18 +1724,16 @@ function FoldedMessageRow({
   outcome,
   timestamp,
   attachments,
-  onOpenChat,
   onOpenWorkspacePath,
   metadata,
 }: {
   fold: FoldedMessage;
-  /** The message's metadata: who sent it (`useChatProvenanceView`), drawn on this row. */
+  /** The message's metadata: who sent it (`useChatSender`), drawn on this row. */
   metadata?: unknown;
   /** Quiet-turn outcome shown right on the pill for completed stall checks (e.g. "Checked · still working"). */
   outcome?: string | null;
   timestamp: string | null;
   attachments?: React.ReactNode;
-  onOpenChat?: (sessionId: string) => void;
   onOpenWorkspacePath?: (path: string | WorkspacePathLocation) => void;
 }) {
   // A scout's answer is what the chat asked for: it opens unfolded.
@@ -1745,7 +1743,7 @@ function FoldedMessageRow({
   const Icon = FOLDED_MESSAGE_ICON[fold.source];
   const small = "text-[length:calc(var(--chat-font-size)*11.5/14)]";
   // Who sent it and the way to their thread, on this one line (no line above it).
-  const sender = useChatProvenanceView(metadata);
+  const sender = useChatSender(metadata);
   const senderName = sender?.name ?? fold.sender;
   const toggle = () => setOpen((value) => !value);
   return (
@@ -1828,16 +1826,6 @@ function FoldedMessageRow({
           )}
           {attachments}
           <div data-ade-find-skip="" className="mt-2 flex items-center justify-end gap-2">
-            {fold.fromSessionId && onOpenChat && !sender?.open ? (
-              <button
-                type="button"
-                className="mr-auto inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-sans text-[length:calc(var(--chat-font-size)*10/14)] text-fg/45 transition-colors hover:bg-fg/[0.05] hover:text-fg/75 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-fg/20"
-                onClick={() => onOpenChat(fold.fromSessionId!)}
-              >
-                <ArrowSquareOut size={11} weight="regular" aria-hidden />
-                Open chat
-              </button>
-            ) : null}
             {timestamp ? <RowHoverTimestamp iso={timestamp} /> : null}
             <MessageCopyButton value={fold.text} />
           </div>
@@ -3494,7 +3482,6 @@ function renderEvent(
           metadata={event.metadata}
           outcome={options?.foldedMessageOutcome}
           timestamp={envelope.timestampSynthetic === true ? null : envelope.timestamp}
-          onOpenChat={(sessionId) => openSpawnedChat(sessionId, null)}
           onOpenWorkspacePath={options?.onOpenWorkspacePath}
           attachments={hasAttachments ? (
             <div data-ade-find-skip="" className="mt-2">
@@ -6469,9 +6456,12 @@ export function estimateTranscriptRowHeight(
     case "done":
       return 34;
     case "work_log_group":
-      return (estimateComputerUseRunHeight(event.entries, event.computerUseCompact === true) || 30)
-        // One line per ask (`ScoutHandoffCard`, closed).
-        + scoutAskEntries(event.entries).length * 34;
+    {
+      const run = estimateComputerUseRunHeight(event.entries, event.computerUseCompact === true);
+      // One line per ask (`ScoutHandoffCard`, closed), 4px apart.
+      const asks = scoutAskEntries(event.entries).length;
+      return asks > 0 ? run + asks * 34 + (asks - 1) * 4 : run || 30;
+    }
     case "reasoning":
     case "activity_bundle":
     case "status":
@@ -7878,19 +7868,8 @@ function AgentChatMessageListMain({
   );
   // A scout's started chat (`BotChildChatPage`) is a scout transcript too.
   const scoutTranscriptAround = useContext(ChipPrOpensInProjectContext);
-  // Scouts' answers to this thread's asks, by request id, for the handoff
-  // cards; one identity while they are unchanged, so a streaming delta never
-  // re-renders a card.
-  const scoutAskReplies = useStableIdentity(
-    useMemo(() => readScoutAskReplies(events), [events]),
-    sameScoutAskReplies,
-  );
-  const scoutHandoffContext = useMemo<ScoutHandoffContextValue>(() => ({
-    replies: scoutAskReplies,
-    sessionId: sessionId ?? null,
-    laneId: laneId ?? null,
-    title: threadTitle ?? null,
-  }), [laneId, scoutAskReplies, sessionId, threadTitle]);
+  // Scouts' answers to this thread's asks and the way back, for handoff rows.
+  const scoutHandoffContext = useScoutHandoffThread(events, sessionId ?? null, laneId ?? null, threadTitle ?? null);
   const scheduledWorkAtTurnEnd = useMemo(
     () => moveScheduledWorkToTurnEnds(foldScheduledWorkRows(allGroupedRows.filter((row) => {
       if (row.event.type === "work_log_group") {
@@ -10879,15 +10858,6 @@ function AgentChatMessageListMain({
     </ChipPrOpensInProjectContext.Provider>
     </ScoutHandoffContext.Provider>
   );
-}
-
-function sameScoutAskReplies(a: ReadonlyMap<string, ScoutAskReply>, b: ReadonlyMap<string, ScoutAskReply>): boolean {
-  if (a.size !== b.size) return false;
-  for (const [key, reply] of a) {
-    const other = b.get(key);
-    if (!other || other.outcome !== reply.outcome || other.text !== reply.text || other.at !== reply.at) return false;
-  }
-  return true;
 }
 
 // Memoized transcript boundary. Draft/composer keystrokes rerender the owning

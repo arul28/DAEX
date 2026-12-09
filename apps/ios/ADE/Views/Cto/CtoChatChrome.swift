@@ -144,7 +144,9 @@ func ctoToolBaseName(_ toolName: String) -> String {
   return parts.last ?? raw
 }
 
-private func ctoJSONObject(_ text: String?) -> [String: Any]? {
+/// A tool's args or result as an object: JSON text, or MCP text blocks (bare
+/// or in `{ content }`) (desktop `shared/toolResultRecord.ts`).
+func toolResultJSONObject(_ text: String?) -> [String: Any]? {
   guard let text = text?.trimmingCharacters(in: .whitespacesAndNewlines), text.hasPrefix("{") || text.hasPrefix("["),
         let data = text.data(using: .utf8),
         let parsed = try? JSONSerialization.jsonObject(with: data)
@@ -155,10 +157,43 @@ private func ctoJSONObject(_ text: String?) -> [String: Any]? {
     guard let first = blocks.first(where: { ($0["type"] as? String) == "text" }),
           let inner = first["text"] as? String
     else { return nil }
-    return ctoJSONObject(inner)
+    return toolResultJSONObject(inner)
   }
   if let blocks = parsed as? [[String: Any]] { return textBlockObject(blocks) }
   guard let object = parsed as? [String: Any] else { return nil }
+  if let content = object["content"] as? [[String: Any]], let unwrapped = textBlockObject(content) {
+    return unwrapped
+  }
+  return object
+}
+
+/// A result of one of DAEX's own MCP tools (`bots_ask`): a `[project: …]`
+/// line above one line of JSON (and maybe a `Next:` line), or the full result
+/// with the value in `structuredContent.result`. Anything else reads as
+/// `toolResultJSONObject` does (desktop `daexToolResultRecord`).
+func daexToolResultJSONObject(_ text: String?) -> [String: Any]? {
+  guard let text = text?.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+  if text.hasPrefix("[project:") {
+    let lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+    return lines.count > 1 ? toolResultJSONObject(String(lines[1])) : nil
+  }
+  guard text.hasPrefix("{") || text.hasPrefix("["),
+        let data = text.data(using: .utf8),
+        let parsed = try? JSONSerialization.jsonObject(with: data)
+  else { return nil }
+  func textBlockObject(_ blocks: [[String: Any]]) -> [String: Any]? {
+    guard let first = blocks.first(where: { ($0["type"] as? String) == "text" }),
+          let inner = first["text"] as? String
+    else { return nil }
+    return daexToolResultJSONObject(inner)
+  }
+  if let blocks = parsed as? [[String: Any]] { return textBlockObject(blocks) }
+  guard let object = parsed as? [String: Any] else { return nil }
+  if object["isError"] as? Bool != true,
+     let structured = object["structuredContent"] as? [String: Any],
+     let result = structured["result"] as? [String: Any] {
+    return result
+  }
   if let content = object["content"] as? [[String: Any]], let unwrapped = textBlockObject(content) {
     return unwrapped
   }
@@ -278,9 +313,9 @@ func ctoTrackedChat(for card: WorkToolCardModel) -> CtoTrackedChatInfo? {
   guard ctoToolBaseName(card.toolName) == "trackWork",
         card.status != .running,
         !ctoToolCardFailed(card) else { return nil }
-  let result = ctoJSONObject(card.resultText)
+  let result = toolResultJSONObject(card.resultText)
   if result?["declined"] as? Bool == true || result?["cancelled"] as? Bool == true { return nil }
-  let args = ctoJSONObject(card.argsText) ?? [:]
+  let args = toolResultJSONObject(card.argsText) ?? [:]
   let payload = (result?["result"] as? [String: Any]) ?? (result?["item"] as? [String: Any]) ?? result
   let link = payload?["link"] as? [String: Any]
   if let linkKind = ctoStr(link?["kind"]), linkKind != "chat" { return nil }
@@ -372,7 +407,7 @@ func ctoChip(for card: WorkToolCardModel, suppressedTrackedSessionIds: Set<Strin
     // A local spawn that started draws its row from its subagent card. One
     // that failed, on any machine, says so in the thread.
     guard card.status != .running, ctoToolCardFailed(card) else { return nil }
-    let title = ctoSpawnTitle(args: ctoJSONObject(card.argsText) ?? [:], result: ctoJSONObject(card.resultText))
+    let title = ctoSpawnTitle(args: toolResultJSONObject(card.argsText) ?? [:], result: toolResultJSONObject(card.resultText))
     return CtoToolChip(id: card.id, kind: .started, verb: CtoChipKind.started.failedVerb, text: title.map { ctoClipWords($0) }, failed: true)
   }
   guard ctoChipToolNames.contains(name), card.status != .running else { return nil }
@@ -380,8 +415,8 @@ func ctoChip(for card: WorkToolCardModel, suppressedTrackedSessionIds: Set<Strin
      let tracked = ctoTrackedChat(for: card), suppressed.contains(tracked.sessionId) {
     return nil
   }
-  let args = ctoJSONObject(card.argsText) ?? [:]
-  let result = ctoJSONObject(card.resultText)
+  let args = toolResultJSONObject(card.argsText) ?? [:]
+  let result = toolResultJSONObject(card.resultText)
   let payload = (result?["result"] as? [String: Any]) ?? (result?["item"] as? [String: Any]) ?? result
   if result?["declined"] as? Bool == true || result?["cancelled"] as? Bool == true { return nil }
   let failed = ctoToolCardFailed(card)
@@ -433,7 +468,7 @@ func ctoChip(for card: WorkToolCardModel, suppressedTrackedSessionIds: Set<Strin
 /// says `success: false` or carries an error.
 private func ctoToolCardFailed(_ card: WorkToolCardModel) -> Bool {
   if card.status == .failed { return true }
-  let result = ctoJSONObject(card.resultText)
+  let result = toolResultJSONObject(card.resultText)
   return result?["success"] as? Bool == false || ctoStr(result?["error"]) != nil
 }
 
@@ -442,12 +477,12 @@ private func ctoToolCardFailed(_ card: WorkToolCardModel) -> Bool {
 /// failure, or anything else. Desktop `ctoRemoteSpawnForEntry`.
 func ctoRemoteSpawn(_ card: WorkToolCardModel) -> (title: String?, remote: CtoRemoteSpawn)? {
   guard ctoToolBaseName(card.toolName) == "spawnChat", card.status == .completed,
-        let result = ctoJSONObject(card.resultText), result["success"] as? Bool != false
+        let result = toolResultJSONObject(card.resultText), result["success"] as? Bool != false
   else { return nil }
   let cloud = result["adeCloud"] as? Bool == true
   // Every ADE Cloud lane has its own computer, but the person sees one machine: ADE Cloud.
   guard let machineName = cloud ? "\(Brand.cloudName)" : ctoStr(result["machineName"]) else { return nil }
-  let args = ctoJSONObject(card.argsText) ?? [:]
+  let args = toolResultJSONObject(card.argsText) ?? [:]
   // An ADE Cloud launch result names no provider; the model the CTO asked for does.
   let provider = ctoStr(result["provider"]) ?? ctoProviderId(modelId: result["modelId"]) ?? ctoProviderId(modelId: args["modelId"])
   return (
@@ -480,7 +515,7 @@ func ctoIsSpawnToolMember(_ member: WorkToolGroupMember) -> Bool {
   guard case .tool(let card) = member, card.status == .completed else { return false }
   let name = ctoToolBaseName(card.toolName)
   if name == "spawnChat" {
-    guard ctoRemoteSpawn(card) == nil, let result = ctoJSONObject(card.resultText) else { return false }
+    guard ctoRemoteSpawn(card) == nil, let result = toolResultJSONObject(card.resultText) else { return false }
     return result["success"] as? Bool != false && ctoStr(result["sessionId"]) != nil
   }
   let raw = card.toolName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -521,7 +556,7 @@ func ctoChips(
 /// One running step in plain words: "Checking PR #12", "Reading a chat".
 func ctoStepWords(toolName: String, argsText: String?) -> String? {
   let name = ctoToolBaseName(toolName)
-  let args = ctoJSONObject(argsText) ?? [:]
+  let args = toolResultJSONObject(argsText) ?? [:]
   let prNumber = (args["prNumber"] as? Int) ?? (args["number"] as? Int)
   let pr = prNumber.map { "PR #\($0)" } ?? "a PR"
   switch name {
@@ -732,6 +767,11 @@ func ctoThreadEntries(
     }
   }
 
+  // A group with a scout ask draws its handoff rows.
+  func asksScout(_ source: WorkTimelineEntry?) -> Bool {
+    if case .toolGroup(let group)? = source?.payload { return !group.scoutAsks.isEmpty }
+    return false
+  }
   var drawn: [(entry: WorkTimelineRenderEntry, source: WorkTimelineEntry?, chips: [CtoToolChip]?)] = []
   // What the scout's own calls already say ("Scheduled · Recheck PR #482").
   var said: Set<String> = []
@@ -741,10 +781,9 @@ func ctoThreadEntries(
       continue
     }
     let chips = chips(source)
-    // A scout ask draws its handoff card even with no chip.
-    let asksScout: Bool = { if case .toolGroup(let group) = source.payload { return !group.scoutAsks.isEmpty }; return false }()
     if let chips {
-      if chips.isEmpty && !asksScout { continue }
+      // A scout ask draws its handoff row even with no chip.
+      if chips.isEmpty && !asksScout(source) { continue }
       for chip in chips where !chip.failed { if let text = chip.text { said.insert("\(chip.verb) \(text)") } }
     } else if ctoThreadHidesEntry(source) {
       continue
@@ -775,9 +814,8 @@ func ctoThreadEntries(
       notes.chips = chips ?? []
     }
     // A chat started on another machine is a task row, so its group stays a row.
-    // A group with a scout ask stays its own row, so its handoff card draws.
-    let asksScout: Bool = { if case .toolGroup(let group)? = source?.payload { return !group.scoutAsks.isEmpty }; return false }()
-    guard let source, !asksScout, !notes.chips.isEmpty || !notes.learned.isEmpty, !notes.chips.contains(where: { $0.remote != nil }) else {
+    // A group with a scout ask stays its own row, so its handoff rows draw.
+    guard let source, !asksScout(source), !notes.chips.isEmpty || !notes.learned.isEmpty, !notes.chips.contains(where: { $0.remote != nil }) else {
       flush()
       rows.append(entry)
       continue

@@ -4,8 +4,8 @@ import {
   readScoutAskCall,
   readScoutAskReplies,
   scoutAskHandoff,
-  withoutMessageSourceNote,
 } from "./chatHandoff";
+import { withoutMessageSourceNote } from "./messageSourceNote";
 
 const BOT = "bot_0123456789abcdefghijklmnop";
 
@@ -32,12 +32,20 @@ describe("scout ask replies", () => {
     expect(replies.get("req-1")?.text).toBe("second");
   });
 
-  it("reads a bots_ask answer from an MCP content block and a refusal as not sent", () => {
-    const answered = readScoutAskCall("bots_ask", { bot: "Release Scout", text: "Build?" }, {
-      content: [{ type: "text", text: JSON.stringify({ state: "answered", botId: BOT, name: "Release Scout", answer: "812" }) }],
-    }, false);
-    expect(answered?.botId).toBe(BOT);
-    expect(scoutAskHandoff(answered!, false, null, null)).toMatchObject({ state: "replied", answer: "812" });
+  it("reads bots_ask in DAEX MCP's wire shape, and a refusal as not sent", () => {
+    // `shapedToolResult` (ade-cli remoteMcpTools): a project line, the value as one JSON line, a Next line.
+    const value = { botId: BOT, name: "Release Scout", state: "answered", answer: "812" };
+    const text = `[project: demo]\n${JSON.stringify(value)}\nNext: bots_show`;
+    for (const result of [text, [{ type: "text", text }], { content: [{ type: "text", text }] }, { content: [], structuredContent: { result: value } }]) {
+      const answered = readScoutAskCall("bots_ask", { bot: "Release Scout", text: "Build?" }, result, false);
+      expect(answered?.botId).toBe(BOT);
+      expect(scoutAskHandoff(answered!, false, null, null)).toMatchObject({ state: "replied", answer: "812" });
+    }
+
+    // It stopped waiting: no reply unless the scout is still on it.
+    const timedOut = readScoutAskCall("bots_ask", { bot: BOT, text: "Build?" }, `[project: demo]\n${JSON.stringify({ ...value, state: "timed_out", answer: null })}`, false)!;
+    expect(scoutAskHandoff(timedOut, false, null, null).state).toBe("no_reply");
+    expect(scoutAskHandoff(timedOut, false, null, { working: true, needsYou: false, activity: null }).state).toBe("working");
 
     const refused = readScoutAskCall("askBot", { botId: BOT, text: "Build?" }, { success: false, error: "Its home computer is off." }, false);
     // A refused ask never reads the scout's status: it did not go.

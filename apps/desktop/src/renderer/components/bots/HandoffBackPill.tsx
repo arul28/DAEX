@@ -3,42 +3,55 @@ import { useLocation, useNavigate } from "react-router-dom";
 import { ArrowLeft, X } from "@phosphor-icons/react";
 import { navigateToAppTarget } from "../../lib/openExternal";
 import { useAppStore } from "../../state/appStore";
-import { forgetHandoffReturn, routeTab, useHandoffReturn } from "./handoffReturn";
+import { forgetHandoffReturn, HANDOFF_LANDING_MS, routeTab, settleHandoffReturn, useHandoffReturn, type HandoffReturn } from "./handoffNavigation";
 
 const NO_DRAG = { WebkitAppRegion: "no-drag" } as React.CSSProperties;
 
 /**
- * "Back to <thread>" in the top bar after a handoff card or an "Asked by"
- * line opened another thread (`rememberHandoffReturn`). It sits in the bar's
- * own row, so it never covers a page's header. It goes when it is used,
- * closed, or the person moves to an unrelated tab, and hides while the thread
- * it returns to is still the one on screen (an open that did not land).
+ * "Back to <thread>" in the top bar after a handoff row or a sender's ↗
+ * opened another thread (`handoffNavigation`). It sits in the bar's own row,
+ * so it never covers a page's header. It goes when it is used, closed, or the
+ * person moves to an unrelated tab, and hides while the thread it returns to
+ * is still the one on screen (an open that did not land). Nothing to return
+ * to: it reads no route at all.
  */
 export function HandoffBackPill() {
   const pending = useHandoffReturn();
+  return pending ? <HandoffBackPillShown pending={pending} /> : null;
+}
+
+function HandoffBackPillShown({ pending }: { pending: HandoffReturn }) {
   const location = useLocation();
   const navigate = useNavigate();
   const focusedSessionId = useAppStore((s) => s.focusedSessionId);
   const here = `${location.pathname}${location.search}`;
   const tab = routeTab(location.pathname);
+  const originTab = routeTab(pending.path.split("?", 1)[0] ?? "");
 
   useEffect(() => {
-    if (!pending) return;
-    const related = new Set([routeTab(pending.path.split("?", 1)[0] ?? ""), pending.openedPath ? routeTab(pending.openedPath) : tab]);
-    if (!related.has(tab)) forgetHandoffReturn();
-  }, [pending, tab]);
+    if (pending.openedPath === null) {
+      // An open whose route the app picked (a chat link): where it landed,
+      // with that chat on screen, is its tab. One that stayed on the origin's
+      // route has the origin's tab; one that never landed settles nowhere.
+      const landed = here !== pending.path
+        && focusedSessionId === pending.openedSessionId
+        && Date.now() - pending.at < HANDOFF_LANDING_MS;
+      if (landed) settleHandoffReturn(location.pathname);
+      else if (tab !== originTab) forgetHandoffReturn();
+      return;
+    }
+    if (tab !== originTab && tab !== routeTab(pending.openedPath)) forgetHandoffReturn();
+  }, [focusedSessionId, here, location.pathname, originTab, pending, tab]);
 
-  if (!pending) return null;
   const stillThere = pending.sessionId
-    ? tab === routeTab(pending.path.split("?", 1)[0] ?? "") && focusedSessionId === pending.sessionId
+    ? tab === originTab && focusedSessionId === pending.sessionId
     : here === pending.path;
   if (stillThere) return null;
 
   const goBack = () => {
-    const target = pending;
     forgetHandoffReturn();
-    if (target.sessionId) navigateToAppTarget({ kind: "chat", sessionId: target.sessionId, laneId: target.laneId });
-    else navigate(target.path);
+    if (pending.sessionId) navigateToAppTarget({ kind: "chat", sessionId: pending.sessionId, laneId: pending.laneId });
+    else navigate(pending.path);
   };
 
   return (

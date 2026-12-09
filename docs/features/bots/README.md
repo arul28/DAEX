@@ -429,7 +429,7 @@ reply address, its final reply goes back to the asker:
 An ask passed from scout to scout more than 3 times is refused, and one scout
 takes at most 200 asks a day.
 
-### Handoff cards and "Asked by" lines
+### Handoff rows and who sent a message
 
 Both sides of an ask are drawn from what the host already stamped on the
 transcript (`apps/desktop/src/shared/chatHandoff.ts`; iOS mirrors it in
@@ -444,19 +444,29 @@ side and nothing polls, so a reload, reconnect or replay draws the same rows.
   `requestId` (newest wins, so a second delivery never adds a row) and the
   asked scout's live status: Sending, Waking (its DAEX Cloud computer was
   resting), Working (with elapsed time and the scout's activity), Needs you
-  (amber, "Answer"), Replied (the answer, collapsible), No reply, Couldn't
-  answer, Not sent. While it waits on the person the amber "Answer" stands in
-  for the badge. The ask's group stays in the thread after its turn folds.
+  (amber, "Answer"), Replied (the answer; desktop folds a long one), No reply,
+  Couldn't answer, Not sent. While it waits on the person the amber "Answer"
+  stands in for the badge. A `bots_ask` that stopped waiting while the scout
+  is idle reads No reply ("Stopped waiting after 10 minutes…"); an ask still
+  waiting after a day goes quiet ("No answer yet") at that moment, from one
+  timer per waiting row. `bots_ask` results are read in DAEX MCP's shape (a
+  `[project: …]` line above the JSON, or `structuredContent.result`;
+  `daexToolResultRecord`). The ask's group stays in the thread after its turn folds.
   The ↗ (or "Answer") opens the scout; desktop then shows "Back
   to <chat>" in the top bar (`HandoffBackPill`, memory only), and iOS pushes
-  the scout screen so Back pops to the chat.
+  the scout screen so Back pops to the chat. `askBot`'s result names the
+  scout it went to (`botId`, and `name` for an ask by name); an older ask by
+  name finds the one scout with that name.
 - **The receiver's side.** A message another scout, chat, agent or the CTO sent
   (`metadata.sentBy`, `metadata.agentRelay`) is one folded row that names
   the sender, then the first line of the text, then ↗ to the sender's thread
-  (`useChatProvenanceView` on `FoldedMessageRow`): "Release Scout  Can you
+  (`useChatSender` on `FoldedMessageRow`): "Release Scout  Can you
   double-check…", ""Fix login race" (Mac mini)  …". A sender on another
-  computer names that computer and has no link; a deleted scout keeps its
-  name with "(deleted)"; on a scout's own page its own rows have no link. A
+  computer (or any chat when this computer has no account key, as in the
+  hosted web client) names that computer and has no link; until the key is
+  read, a chat sender shows neither. iOS links a chat only when the host's
+  key is known to match. A deleted scout keeps its
+  name with "(deleted)"; on a scout's own page its rows have no link to it. A
   message the CTO sent for the person stays their bubble, with a small crown
   beside it. iOS draws the same rows (`WorkProvenanceMessageRow`) and never
   splits them into pieces. The host's sender note stays in what the model reads

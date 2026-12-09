@@ -8,7 +8,7 @@
  *   its reply and the scout's live status into one state for a handoff card.
  * - The receiver's side: a message another chat, scout or the CTO sent
  *   (`sentBy`, `agentRelay`). `readChatProvenance` says who sent it and where
- *   it lives, for a "Asked by …" line with a way back to that thread.
+ *   it lives, for the sender's name on that message's row and a way back to its thread.
  *
  * Everything here reads what the host already stamped on the transcript, so a
  * reload, a reconnect or a replay draws the same card: nothing is kept on the
@@ -18,39 +18,7 @@
  */
 import { parseForeignCallerSessionId } from "./runtimeClientNames";
 import { isBotId } from "./types/bots";
-
-/* ── The sender note an agent reads ── */
-
-/**
- * The first words of the note DAEX puts above a message another agent sent
- * (`agentRelayNote.ts` in main). The agent reads it; a person never should.
- */
-export const MESSAGE_SOURCE_NOTE_PREFIXES = [
-  "DAEX note: another agent sent this message, not the person in this chat.",
-  "DAEX note: this message came through DAEX from a terminal",
-  "DAEX note: sent through DAEX MCP by",
-  "DAEX note: the CTO chat sent this message",
-  "DAEX note: a question from",
-  // What older builds wrote; stored texts keep it.
-  "ADE note: another agent sent this message, not the person in this chat.",
-  "ADE note: this message came through ADE from a terminal",
-] as const;
-
-/**
- * The text without the sender note at its start. A note is one paragraph;
- * more than one is never written, but a text that has one is never given a
- * second, so at most a few are taken off.
- */
-export function withoutMessageSourceNote(text: string): string {
-  let rest = text;
-  for (let count = 0; count < 3; count += 1) {
-    if (!MESSAGE_SOURCE_NOTE_PREFIXES.some((prefix) => rest.startsWith(prefix))) return rest;
-    const end = rest.indexOf("\n\n");
-    if (end === -1) return rest;
-    rest = rest.slice(end + 2).trimStart();
-  }
-  return rest;
-}
+import { daexToolResultRecord } from "./toolResultRecord";
 
 /* ── The asker's side ── */
 
@@ -93,32 +61,12 @@ function rec(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 }
 
-/** Tool results arrive as objects, JSON text, or MCP text blocks (bare or in `{ content }`). */
-export function toolResultRecord(value: unknown): Record<string, unknown> | null {
-  if (typeof value === "string") {
-    const trimmed = value.trim();
-    if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return null;
-    try {
-      return toolResultRecord(JSON.parse(trimmed));
-    } catch {
-      return null;
-    }
-  }
-  const blocks = Array.isArray(value) ? value : Array.isArray(rec(value)?.content) ? rec(value)!.content as unknown[] : null;
-  if (blocks) {
-    const text = rec(blocks.find((part) => rec(part)?.type === "text"))?.text;
-    const inner = typeof text === "string" ? toolResultRecord(text) : null;
-    if (inner || Array.isArray(value)) return inner;
-  }
-  return rec(value);
-}
-
 /** Reads an ask call; null when the tool is not one. `failed`: the tool row itself failed. */
 export function readScoutAskCall(baseName: string, args: unknown, result: unknown, failed: boolean): ScoutAskCall | null {
   if (!isScoutAskTool(baseName)) return null;
   const input = rec(args) ?? {};
   const botRef = str(baseName === "askBot" ? input.botId : input.bot) ?? str(input.botId) ?? str(input.bot);
-  const output = toolResultRecord(result);
+  const output = daexToolResultRecord(result);
   const resultBotId = str(output?.botId);
   const call: ScoutAskCall = {
     tool: baseName,
@@ -240,6 +188,8 @@ export function scoutAskHandoff(
     : null;
   if (live?.needsYou) return { ...none, state: "needs_you", reason: waitNote };
   if (live?.working) return { ...none, state: "working", reason: waitNote, activity: live.activity?.trim() || null };
+  // It stopped waiting and the scout is not on it now: nothing more comes back here.
+  if (waitNote) return { ...none, state: "no_reply", reason: waitNote };
   if (call.delivery === "queued_cloud") return { ...none, state: "waking", reason: waitNote };
   return { ...none, state: "working", reason: waitNote };
 }
@@ -299,7 +249,9 @@ export function readChatProvenance(metadata: unknown, thisMachineKey: string | n
   if (sentBy.kind === "chat") {
     const sessionId = str(sentBy.sessionId);
     const machineKey = str(sentBy.machineKey);
-    const remote = machineKey && thisMachineKey && machineKey !== thisMachineKey ? { machineKey, deviceId: null } : null;
+    // This computer's key unknown (no account, the hosted web client): not
+    // here, so the row offers no link to a chat it may not have.
+    const remote = machineKey && machineKey !== thisMachineKey ? { machineKey, deviceId: null } : null;
     if (!sessionId) return { source: "terminal", verb: "Asked by", name: null, botId: null, sessionId: null, remote };
     return { source: "chat", verb: "Asked by", name: str(sentBy.title), botId: null, sessionId, remote };
   }

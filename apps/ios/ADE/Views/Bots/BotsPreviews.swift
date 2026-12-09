@@ -142,7 +142,7 @@ enum BotsPreviewData {
       WorkChatEnvelope(sessionId: sessionId, timestamp: iso(minutesAgo: minutesAgo), sequence: seq, event: event)
     }
     var answer = at(17, .userMessage(text: "The setup guide now covers signing in on DAEX Cloud, and two old screenshots were replaced.", attachments: nil, turnId: "t2", steerId: nil, deliveryState: "delivered", processed: true), 2)
-    answer.userMessageBotAuthor = WorkBotAuthor(botId: docsId, name: "Docs Scout", animal: BotAnimal.koala.rawValue, color: BotColorID.teal.rawValue, reply: true)
+    answer.userMessageBotAuthor = WorkBotAuthor(botId: docsId, name: "Docs Scout", animal: BotAnimal.koala.rawValue, color: BotColorID.teal.rawValue)
     return base + [
       at(15, .userMessage(text: "Ask Docs Scout what changed in the setup guide.", attachments: nil, turnId: "t2", steerId: nil, deliveryState: "delivered", processed: true), 4),
       at(16, .assistantText(text: "Asked Docs Scout. I'll fold its answer into the release notes.", turnId: "t2", itemId: "m-3"), 3.5),

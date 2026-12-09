@@ -3596,6 +3596,7 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
         // An id as is; a name is one live scout's, matched without case.
         const wanted = ref.trim().toLowerCase();
         let botId: BotId;
+        let name: string | null = null;
         if (isBotId(ref)) {
           botId = ref;
         } else {
@@ -3605,12 +3606,16 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
             return { success: false, error: `${matches.length} scouts are named "${ref}" (${matches.map((bot) => bot.id).join(", ")}). Ask by id.` };
           }
           botId = matches[0]!.id;
+          name = matches[0]!.name;
         }
         if (scouts.selfBotId() === botId) return { success: false, error: "That is you. Ask another scout, or answer it yourself." };
         const result = await scouts.ask({ botId, text });
         if (!result.accepted) return { success: false, code: result.code, error: result.message };
         return {
           success: true,
+          // Which scout it went to, for the chat's handoff row (`readScoutAskCall`).
+          botId,
+          ...(name ? { name } : {}),
           requestId: result.requestId,
           delivery: result.delivery,
           next: result.delivery === "queued_cloud"

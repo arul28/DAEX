@@ -4,9 +4,9 @@ import SwiftUI
 /// rules as desktop `apps/desktop/src/shared/chatHandoff.ts`; keep them in step.
 ///
 /// - The receiver's side: a message another chat, scout, agent or the CTO sent
-///   (`metadata.sentBy`, `metadata.agentRelay`) draws an "Asked by …" line
-///   above it, with a way to that thread, and without the sender note DAEX
-///   puts above it for the agent.
+///   (`metadata.sentBy`, `metadata.agentRelay`) names the sender on its own
+///   row (`WorkProvenanceMessageRow`), with a way to that thread, and without
+///   the sender note DAEX puts above it for the agent.
 /// - The asker's side: an `askBot` / `bots_ask` call draws a handoff card
 ///   (`WorkScoutAskCard`) whose state comes from the call, the scout's reply
 ///   (`metadata.botReply` with the same `requestId`) and the scout's status.
@@ -15,7 +15,7 @@ import SwiftUI
 /// here sends or polls anything.
 
 /// The first words of the note DAEX puts above a message another agent sent
-/// (desktop `MESSAGE_SOURCE_NOTE_PREFIXES`). The agent reads it; a person never should.
+/// (desktop `shared/messageSourceNote.ts`). The agent reads it; a person never should.
 let workMessageSourceNotePrefixes = [
   "DAEX note: another agent sent this message, not the person in this chat.",
   "DAEX note: this message came through DAEX from a terminal",
@@ -137,7 +137,7 @@ struct WorkChatProvenance: Equatable, Hashable {
 /// A message another scout, chat, agent or terminal sent, on one line: who
 /// sent it (face or icon, name, their computer when it is another one), the
 /// first line of the text, and a way to the sender's thread; a tap opens the
-/// whole text (desktop `FoldedMessageRow` with `useChatProvenanceView`). A
+/// whole text (desktop `FoldedMessageRow` with `useChatSender`). A
 /// scout opens on a push, so Back returns here; a chat on this computer opens
 /// through the app's chat link; a sender on another computer has no link.
 /// Reads only the row and the stores the app already follows.
@@ -145,6 +145,7 @@ struct WorkProvenanceMessageRow: View {
   let provenance: WorkChatProvenance
   let text: String
   @Environment(\.workChatSessionId) private var chatSessionId
+  @Environment(\.workPageBotId) private var pageBotId
   @Environment(\.openURL) private var openURL
   @ObservedObject private var bots = BotsStore.shared
   @ObservedObject private var account = AccountService.shared
@@ -157,14 +158,27 @@ struct WorkProvenanceMessageRow: View {
       return machineLabel(machine)
     }
     guard let senderKey = provenance.senderMachineKey else { return nil }
-    let hostFleetKey = chatSessionId.flatMap { SyncService.shared?.chatThreadKey(for: $0)?.machineKey }
     // Unknown host: say nothing rather than call a local sender remote.
-    guard let hostKey = account.machine(forFleetKey: hostFleetKey)?.machineKey, hostKey != senderKey else { return nil }
+    guard let hostKey = hostMachineKey, hostKey != senderKey else { return nil }
     return machineLabel(account.machines.first { $0.machineKey == senderKey })
   }
 
+  /// The machine key of the computer this chat is on, when the account knows it.
+  private var hostMachineKey: String? {
+    let hostFleetKey = chatSessionId.flatMap { SyncService.shared?.chatThreadKey(for: $0)?.machineKey }
+    return account.machine(forFleetKey: hostFleetKey)?.machineKey
+  }
+
+  /// The sender's chat is on this chat's computer: it sent no machine key, or
+  /// its key is the host's. An unknown host links nothing.
+  private var senderIsLocal: Bool {
+    if provenance.remoteDeviceId != nil { return false }
+    guard let senderKey = provenance.senderMachineKey else { return true }
+    return hostMachineKey == senderKey
+  }
+
   private func machineLabel(_ machine: AccountMachine?) -> String {
-    nonEmptyTrimmed(machine?.customName) ?? nonEmptyTrimmed(machine?.name) ?? "another computer"
+    machine?.displayName ?? "another computer"
   }
 
   private var bot: BotSummary? { provenance.botId.flatMap { bots.bot($0) } }
@@ -227,11 +241,8 @@ struct WorkProvenanceMessageRow: View {
         .padding(.vertical, 7)
         if isExpanded {
           Divider().opacity(0.5)
-          Text(text)
-            .font(.subheadline)
-            .foregroundStyle(ADEColor.textPrimary)
+          WorkMarkdownRenderer(markdown: text)
             .textSelection(.enabled)
-            .fixedSize(horizontal: false, vertical: true)
             .padding(12)
         }
       }
@@ -260,8 +271,8 @@ struct WorkProvenanceMessageRow: View {
   }
 
   @ViewBuilder private func openLink(remote: Bool) -> some View {
-    // Not to the scout whose own thread this already is.
-    if provenance.source == .bot, let botId = provenance.botId, !botGone,
+    // Not to the scout whose own page or thread this already is.
+    if provenance.source == .bot, let botId = provenance.botId, !botGone, botId != pageBotId,
        !(chatSessionId != nil && bot?.status?.sessionId == chatSessionId) {
       NavigationLink {
         BotScreen(botId: botId)
@@ -271,7 +282,7 @@ struct WorkProvenanceMessageRow: View {
       .buttonStyle(.plain)
       .accessibilityLabel("Open \(name)'s thread")
     } else if provenance.source == .chat || provenance.source == .agent,
-              let sessionId = provenance.sessionId, !remote, provenance.remoteDeviceId == nil,
+              let sessionId = provenance.sessionId, !remote, senderIsLocal,
               let url = URL(string: LaneDeeplinkHelpers.sessionLink(sessionId: sessionId, laneId: nil, form: .ade)) {
       Button { openURL(url) } label: {
         Image(systemName: "arrow.up.right.square").foregroundStyle(ADEColor.textMuted)
@@ -279,6 +290,18 @@ struct WorkProvenanceMessageRow: View {
       .buttonStyle(.plain)
       .accessibilityLabel("Open \(name)'s thread")
     }
+  }
+}
+
+private struct WorkPageBotIdKey: EnvironmentKey {
+  static let defaultValue: String? = nil
+}
+
+extension EnvironmentValues {
+  /// The scout whose page this is (`BotScreen`), so its rows do not link to it.
+  var workPageBotId: String? {
+    get { self[WorkPageBotIdKey.self] }
+    set { self[WorkPageBotIdKey.self] = newValue }
   }
 }
 
@@ -304,24 +327,6 @@ func workIsScoutAskTool(_ toolName: String) -> Bool {
   return base == "askBot" || base == "bots_ask"
 }
 
-/// Tool results arrive as objects, JSON text, or MCP text blocks (bare or in
-/// `{ content }`) (desktop `toolResultRecord`).
-func workHandoffJSONRecord(_ value: Any?) -> [String: Any]? {
-  if let text = value as? String {
-    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard trimmed.hasPrefix("{") || trimmed.hasPrefix("["), let data = trimmed.data(using: .utf8),
-          let parsed = try? JSONSerialization.jsonObject(with: data) else { return nil }
-    return workHandoffJSONRecord(parsed)
-  }
-  let blocks = (value as? [Any]) ?? ((value as? [String: Any])?["content"] as? [Any])
-  if let blocks {
-    let text = blocks.lazy.compactMap { $0 as? [String: Any] }.first { $0["type"] as? String == "text" }?["text"]
-    let inner = (text as? String).flatMap { workHandoffJSONRecord($0) }
-    if inner != nil || value is [Any] { return inner }
-  }
-  return value as? [String: Any]
-}
-
 /// What an ask call says (desktop `ScoutAskCall`).
 struct WorkScoutAskCall: Hashable {
   var isBotsAsk: Bool
@@ -338,10 +343,10 @@ struct WorkScoutAskCall: Hashable {
   init?(toolName: String, argsText: String?, resultText: String?, failed: Bool) {
     guard workIsScoutAskTool(toolName) else { return nil }
     isBotsAsk = ctoToolBaseName(toolName) == "bots_ask"
-    let input = workHandoffJSONRecord(argsText) ?? [:]
+    let input = toolResultJSONObject(argsText) ?? [:]
     let botRef = nonEmptyTrimmed((isBotsAsk ? input["bot"] : input["botId"]) as? String)
       ?? nonEmptyTrimmed(input["botId"] as? String) ?? nonEmptyTrimmed(input["bot"] as? String)
-    let output = workHandoffJSONRecord(resultText)
+    let output = daexToolResultJSONObject(resultText)
     botId = nonEmptyTrimmed(output?["botId"] as? String) ?? (BotRegistry.isBotId(botRef) ? botRef : nil)
     botName = nonEmptyTrimmed(output?["name"] as? String) ?? (BotRegistry.isBotId(botRef) ? nil : botRef)
     question = nonEmptyTrimmed(input["text"] as? String) ?? ""
@@ -372,7 +377,7 @@ struct WorkScoutAskReply: Hashable {
 func workScoutAskReplies(_ timeline: [WorkTimelineEntry]) -> [String: WorkScoutAskReply] {
   var replies: [String: WorkScoutAskReply] = [:]
   for entry in timeline {
-    guard case .message(let message) = entry.payload, let author = message.botAuthor, author.reply,
+    guard case .message(let message) = entry.payload, let author = message.botAuthor,
           let requestId = author.requestId else { continue }
     let outcome = author.outcome == "failed" || author.outcome == "no_reply" ? (author.outcome ?? "answered") : "answered"
     replies[requestId] = WorkScoutAskReply(outcome: outcome, text: workScoutReplyAnswerText(message.markdown))
@@ -414,27 +419,40 @@ func workScoutAskItems(_ members: [WorkToolGroupMember], replies: [String: WorkS
 
 enum WorkScoutHandoffState: String {
   case sending, waking, working, needsYou, replied, noReply, failed, notSent
+
+  /// Still waiting on the scout.
+  var isLive: Bool { [.sending, .waking, .working, .needsYou].contains(self) }
+}
+
+/// Where one ask stands (desktop `ScoutHandoff`).
+struct WorkScoutHandoff {
+  var state: WorkScoutHandoffState
+  var answer: String? = nil
+  var reason: String? = nil
+  var activity: String? = nil
 }
 
 /// One ask's state (desktop `scoutAskHandoff`). `status`: the scout's live
 /// status; it only colours an ask still waiting.
-func workScoutAskHandoff(_ item: WorkScoutAskItem, status: BotStatus?) -> (state: WorkScoutHandoffState, answer: String?, reason: String?, activity: String?) {
+func workScoutAskHandoff(_ item: WorkScoutAskItem, status: BotStatus?) -> WorkScoutHandoff {
   let call = item.call
-  if let error = call.error { return (.notSent, nil, error, nil) }
+  if let error = call.error { return WorkScoutHandoff(state: .notSent, reason: error) }
   if call.isBotsAsk, !item.running, call.waitState == "answered" {
-    return call.answer.map { (.replied, $0, nil, nil) } ?? (.noReply, nil, nil, nil)
+    return call.answer.map { WorkScoutHandoff(state: .replied, answer: $0) } ?? WorkScoutHandoff(state: .noReply)
   }
   if let reply = item.reply {
-    if reply.outcome == "failed" { return (.failed, nil, "Its turn failed before it answered.", nil) }
-    if reply.outcome == "no_reply" || reply.text.isEmpty { return (.noReply, nil, nil, nil) }
-    return (.replied, reply.text, nil, nil)
+    if reply.outcome == "failed" { return WorkScoutHandoff(state: .failed, reason: "Its turn failed before it answered.") }
+    if reply.outcome == "no_reply" || reply.text.isEmpty { return WorkScoutHandoff(state: .noReply) }
+    return WorkScoutHandoff(state: .replied, answer: reply.text)
   }
-  if item.running, !call.isBotsAsk { return (.sending, nil, nil, nil) }
+  if item.running, !call.isBotsAsk { return WorkScoutHandoff(state: .sending) }
   let note = call.isBotsAsk && call.waitState == "timed_out" ? "Stopped waiting after 10 minutes; its answer will be in its thread." : nil
-  if status?.needsYou == true { return (.needsYou, nil, note, nil) }
-  if status?.working == true { return (.working, nil, note, nonEmptyTrimmed(status?.activity)) }
-  if call.queuedCloud { return (.waking, nil, note, nil) }
-  return (.working, nil, note, nil)
+  if status?.needsYou == true { return WorkScoutHandoff(state: .needsYou, reason: note) }
+  if status?.working == true { return WorkScoutHandoff(state: .working, reason: note, activity: nonEmptyTrimmed(status?.activity)) }
+  // It stopped waiting and the scout is not on it now: nothing more comes back here.
+  if note != nil { return WorkScoutHandoff(state: .noReply, reason: note) }
+  if call.queuedCloud { return WorkScoutHandoff(state: .waking, reason: note) }
+  return WorkScoutHandoff(state: .working, reason: note)
 }
 
 /// The asker's row for one scout ask, on one line (desktop `ScoutHandoffCard`):
@@ -446,23 +464,41 @@ struct WorkScoutAskCard: View {
   let item: WorkScoutAskItem
   @ObservedObject private var bots = BotsStore.shared
   @State private var isExpanded = false
-  @State private var showsAll = false
+
+  /// The scout asked: by id, or (an older `askBot` by name) the one scout with that name.
+  private var botId: String? {
+    if let id = item.call.botId { return id }
+    guard let wanted = item.call.botName?.lowercased() else { return nil }
+    let named = bots.bots.filter { $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == wanted }
+    return named.count == 1 ? named[0].id : nil
+  }
 
   var body: some View {
-    let bot = item.call.botId.flatMap { bots.bot($0) }
-    let name = bot?.name ?? item.call.botName ?? "a \(Brand.botNoun)"
-    let gone = item.call.botId != nil && bots.loaded && bot == nil
+    let botId = botId
+    let bot = botId.flatMap { bots.bot($0) }
+    let gone = botId != nil && bots.loaded && bot == nil
     let handoff = settledHandoff(gone: gone, status: bot?.status)
-    let stale = handoff.state != .needsYou && (workActivityTimestamp(item.startedAt).map { Date().timeIntervalSince($0) > workStaleScoutAskInterval } ?? false)
+    // Only an ask still waiting on the scout goes quiet: one redraw at that
+    // moment, and none for any other row.
+    let staleAt = [.sending, .waking, .working].contains(handoff.state)
+      ? workActivityTimestamp(item.startedAt).map { $0.addingTimeInterval(workStaleScoutAskInterval) }
+      : nil
+    TimelineView(.explicit(staleAt.map { [$0] } ?? [])) { _ in
+      card(botId: botId, bot: bot, gone: gone, handoff: handoff, stale: staleAt.map { Date() >= $0 } ?? false)
+    }
+  }
+
+  @ViewBuilder private func card(botId: String?, bot: BotSummary?, gone: Bool, handoff: WorkScoutHandoff, stale: Bool) -> some View {
+    let name = bot?.name ?? item.call.botName ?? "a \(Brand.botNoun)"
     let needsYou = handoff.state == .needsYou
-    let canOpen = item.call.botId != nil && !gone
+    let canOpen = botId != nil && !gone
     VStack(alignment: .leading, spacing: 0) {
       HStack(spacing: 6) {
         Button {
           withAnimation(.easeOut(duration: 0.15)) { isExpanded.toggle() }
         } label: {
           HStack(spacing: 6) {
-            BotAvatarView(look: bot?.look ?? defaultBotLookFor(item.call.botId ?? name), size: 16, state: .still)
+            BotAvatarView(look: bot?.look ?? defaultBotLookFor(botId ?? name), size: 16, state: .still)
             Text(name)
               .fontWeight(.medium)
               .foregroundStyle(ADEColor.textSecondary)
@@ -478,7 +514,7 @@ struct WorkScoutAskCard: View {
         .buttonStyle(.plain)
         // Waiting on the person: the amber "Answer" says so; a badge would repeat it.
         if !(needsYou && canOpen) { badge(handoff.state, stale: stale) }
-        if canOpen, let botId = item.call.botId {
+        if canOpen, let botId {
           NavigationLink {
             BotScreen(botId: botId)
           } label: {
@@ -516,25 +552,15 @@ struct WorkScoutAskCard: View {
               .foregroundStyle(ADEColor.textSecondary)
               .fixedSize(horizontal: false, vertical: true)
           }
+          // The whole answer once open; the closed row is the short form.
           if let answer = handoff.answer {
-            VStack(alignment: .leading, spacing: 4) {
-              Text(answer)
-                .font(.footnote)
-                .foregroundStyle(ADEColor.textPrimary)
-                .lineLimit(showsAll ? nil : 8)
-                .textSelection(.enabled)
-              if answer.count > 400 || answer.filter({ $0 == "\n" }).count > 7 {
-                Button(showsAll ? "Show less" : "Show all") { showsAll.toggle() }
-                  .font(.caption.weight(.medium))
-                  .foregroundStyle(ADEColor.accentText)
-                  .buttonStyle(.plain)
-              }
-            }
-            .padding(10)
+            WorkMarkdownRenderer(markdown: answer)
+              .textSelection(.enabled)
+              .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(ADEColor.surfaceBackground.opacity(0.6), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
           }
-          if let note = gone ? "This \(Brand.botNoun) is no longer on your account." : footnote(handoff, name: name) {
+          if let note = gone ? "This \(Brand.botNoun) is no longer on your account." : stale ? "No answer after a day. Its thread has where it stands." : footnote(handoff, name: name) {
             Text(note).font(.caption2).foregroundStyle(ADEColor.textMuted)
           }
         }
@@ -554,22 +580,23 @@ struct WorkScoutAskCard: View {
     .adeInspectable("Work.Chat.ScoutAskCard", metadata: ["state": handoff.state.rawValue])
   }
 
-  private func footnote(_ handoff: (state: WorkScoutHandoffState, answer: String?, reason: String?, activity: String?), name: String) -> String? {
+  /// Why it stands where it does (desktop `handoffNote`).
+  private func footnote(_ handoff: WorkScoutHandoff, name: String) -> String? {
     switch handoff.state {
-    case .sending: return "Sending…"
-    case .waking: return handoff.reason ?? "Its \(Brand.cloudName) computer is waking; the answer comes back here."
-    case .working: return handoff.activity.map { "Now: \($0)" } ?? handoff.reason
-    case .needsYou: return handoff.reason ?? "\(name) is waiting on you; it answers once you reply in its thread."
-    case .noReply: return "It finished its turn without a reply."
+    case .sending: return handoff.reason ?? "The answer comes back into this chat."
+    case .waking: return "Its \(Brand.cloudName) computer is waking; the answer comes back here."
+    case .working: return handoff.activity.map { "Now: \($0)" } ?? handoff.reason ?? "The answer comes back into this chat."
+    case .needsYou: return "\(name) is waiting on you; it answers once you reply in its thread."
+    case .noReply: return handoff.reason ?? "It finished its turn without a reply."
     case .failed, .notSent: return handoff.reason
     case .replied: return nil
     }
   }
 
   /// A deleted scout will not answer an ask still waiting.
-  private func settledHandoff(gone: Bool, status: BotStatus?) -> (state: WorkScoutHandoffState, answer: String?, reason: String?, activity: String?) {
+  private func settledHandoff(gone: Bool, status: BotStatus?) -> WorkScoutHandoff {
     var handoff = workScoutAskHandoff(item, status: status)
-    if gone, [.sending, .waking, .working, .needsYou].contains(handoff.state) { handoff.state = .noReply }
+    if gone, handoff.state.isLive { handoff.state = .noReply }
     return handoff
   }
 
@@ -577,9 +604,9 @@ struct WorkScoutAskCard: View {
     let (label, tint): (String, Color) = {
       if stale, [.sending, .waking, .working].contains(state) { return ("No answer yet", ADEColor.textMuted) }
       switch state {
-      case .sending: return ("Sending", ADEColor.accentText)
-      case .waking: return ("Waking", ADEColor.accentText)
-      case .working: return ("Working", ADEColor.accentText)
+      case .sending: return ("Sending…", ADEColor.accentText)
+      case .waking: return ("Waking…", ADEColor.accentText)
+      case .working: return ("Working…", ADEColor.accentText)
       case .needsYou: return ("Needs you", ADEColor.warning)
       case .replied: return ("Replied", ADEColor.successText)
       case .noReply: return ("No reply", ADEColor.textMuted)

@@ -310,7 +310,7 @@ struct WorkChatMessageFold {
     switch envelope.event {
     case .userMessage(let rawText, let attachments, let turnId, let steerId, let deliveryState, let processed):
       // The note DAEX puts above another agent's message is the agent's to
-      // read; the person gets the "Asked by" line (desktop `foldedMessage`).
+      // read; the person sees the sender on the row (desktop `foldedMessage`).
       let text = workWithoutMessageSourceNote(rawText)
       previousEnvelopeWasAssistantText = false
       // Queued steers render as inline cards above the composer and do not end an in-flight turn.

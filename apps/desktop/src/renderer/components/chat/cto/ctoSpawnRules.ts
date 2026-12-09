@@ -4,7 +4,8 @@ import type {
   ChatWorkLogEntry,
   SubagentCardGridMember,
 } from "../chatTranscriptRows";
-import { ctoRemoteSpawnForEntry, ctoToolBaseName, ctoToolResultRecord } from "./ctoToolWords";
+import { ctoRemoteSpawnForEntry, ctoToolBaseName } from "./ctoToolWords";
+import { toolResultRecord } from "../../../../shared/toolResultRecord";
 
 /**
  * A child chat the CTO started for real work: it gets its own "Started a new
@@ -46,7 +47,7 @@ export function isCtoSpawnToolEntry(entry: ChatWorkLogEntry): boolean {
   const name = ctoToolBaseName(entry.toolName, entry.mcp?.tool ?? null);
   if (name === "spawnChat") {
     if (ctoRemoteSpawnForEntry(entry)) return false;
-    const result = ctoToolResultRecord(entry.result);
+    const result = toolResultRecord(entry.result);
     return result?.success !== false && typeof result?.sessionId === "string" && result.sessionId.length > 0;
   }
   return !entry.mcp && !/^mcp(__|\.)/.test((entry.toolName ?? "").trim()) && NATIVE_SPAWN_TOOL_NAMES.has(name);

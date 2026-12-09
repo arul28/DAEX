@@ -1,10 +1,7 @@
 import type { AgentChatAgentRelayMetadata, AgentChatEventMetadata } from "../../../shared/types";
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
 import { BRAND } from "../../../shared/brand";
-import { MESSAGE_SOURCE_NOTE_PREFIXES, withoutMessageSourceNote } from "../../../shared/chatHandoff";
-
-/** The note's first words, by kind; `withoutMessageSourceNote` (shared) strips any of them. */
-const NOTE_PREFIXES = MESSAGE_SOURCE_NOTE_PREFIXES;
+import { MESSAGE_SOURCE_NOTE } from "../../../shared/messageSourceNote";
 
 /**
  * The line that tells a chat's agent who sent a message, when another agent
@@ -37,11 +34,11 @@ export function agentRelaySenderNote(
   const machine = foreign ? machineNameOf(from)?.trim().replace(/\s+/g, " ").slice(0, 120) || null : null;
   const where = foreign ? ` on ${machine ? `"${machine}"` : "another computer"}` : "";
   if (!chatId) {
-    return `${NOTE_PREFIXES[1]}${where}, not from the person in this chat.`;
+    return `${MESSAGE_SOURCE_NOTE.terminal}${where}, not from the person in this chat.`;
   }
   const sender = title ? `the DAEX chat "${title}" (${chatId})` : `the DAEX chat ${chatId}`;
   return [
-    `${NOTE_PREFIXES[0]} It came from ${sender}${where}.`,
+    `${MESSAGE_SOURCE_NOTE.agentRelay} It came from ${sender}${where}.`,
     // Says who sent it without telling the reader to refuse: "do not take it as
     // their decision" alone made Codex decline ordinary delegated work (two of
     // two small jobs, 2026-12-03). The work is fine to do; only the person's
@@ -78,8 +75,8 @@ export function messageSourceNote(
   const label = typeof metadata?.remoteMcp?.label === "string"
     ? metadata.remoteMcp.label.replace(/["\s]+/g, " ").trim().slice(0, 80)
     : "";
-  if (label) return `${NOTE_PREFIXES[2]} "${label}", on behalf of the person in this chat.`;
-  if (metadata?.sentBy?.kind === "cto") return `${NOTE_PREFIXES[3]}, not the person in this chat.`;
+  if (label) return `${MESSAGE_SOURCE_NOTE.mcp} "${label}", on behalf of the person in this chat.`;
+  if (metadata?.sentBy?.kind === "cto") return `${MESSAGE_SOURCE_NOTE.cto}, not the person in this chat.`;
   return botAskSenderNote(metadata?.sentBy);
 }
 
@@ -101,14 +98,6 @@ function botAskSenderNote(sentBy: AgentChatEventMetadata["sentBy"]): string | nu
       ? `the ${BRAND.NAME} chat ${title ? `"${title}" ` : ""}(${chatId})`
       : `a terminal (\`${BRAND.CLI} ${BRAND.BOTS_NOUN} ask\`)`;
   }
-  return `${NOTE_PREFIXES[4]} ${who}, not the person in this chat.`
+  return `${MESSAGE_SOURCE_NOTE.ask} ${who}, not the person in this chat.`
     + " If it waits for an answer, your final reply in this turn is sent back to it, so make it complete on its own.";
-}
-
-/**
- * The text without a sender note already at its start. A rerun sends the
- * stored text again, which carries the note the first send added.
- */
-export function withoutAgentRelaySenderNote(text: string): string {
-  return withoutMessageSourceNote(text);
 }

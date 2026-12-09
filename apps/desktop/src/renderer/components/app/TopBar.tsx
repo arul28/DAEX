@@ -3371,7 +3371,7 @@ export function TopBar({
         </div>
       ) : null}
 
-      {/* "Back to …" after a handoff card or an "Asked by" line opened another thread. */}
+      {/* "Back to …" after a handoff row or a sender's ↗ opened another thread. */}
       <HandoffBackPill />
 
       {showPublishPill ? (

@@ -4731,9 +4731,8 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
   /// guest's message never reads as the owner's own. Empty when the guest has
   /// no public name; nil for the owner's own messages.
   var userMessageGuestAuthorName: String?
-  /// The scout that wrote a `user_message` (`metadata.botReply`, its answer to
-  /// this chat's ask, or `metadata.sentBy.kind == "bot"`): drawn with that
-  /// scout's face and name, never as the reader's bubble.
+  /// The scout that answered this chat's ask (`metadata.botReply`): drawn with
+  /// that scout's face and name, never as the reader's bubble.
   var userMessageBotAuthor: WorkBotAuthor?
   /// Who sent a `user_message` the person did not write (`metadata.sentBy`,
   /// `metadata.agentRelay`): drawn as one row naming the sender (`WorkProvenanceMessageRow`).
@@ -4870,6 +4869,7 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
       var skin: String?
     }
 
+    /// `metadata.botReply` (a scout's answer) or `metadata.sentBy` (who sent it).
     private struct BotSender: Decodable {
       var kind: String?
       var botId: String?
@@ -4877,13 +4877,6 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
       var look: BotLookFields?
       var requestId: String?
       var outcome: String?
-    }
-
-    /// `metadata.sentBy` as `WorkChatProvenance` reads it.
-    private struct MessageSender: Decodable {
-      var kind: String?
-      var botId: String?
-      var name: String?
       var title: String?
       var sessionId: String?
       var machineKey: String?
@@ -4988,17 +4981,15 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
         }
         if let reply = try? metadata.decodeIfPresent(BotSender.self, forKey: MetadataKey("botReply")),
            let botId = nonEmptyTrimmed(reply.botId) {
-          metadataBotAuthor = WorkBotAuthor(botId: botId, name: reply.name, animal: reply.look?.animal, color: reply.look?.color, skin: reply.look?.skin, reply: true, requestId: reply.requestId, outcome: reply.outcome)
-        } else if let sender = try? metadata.decodeIfPresent(BotSender.self, forKey: MetadataKey("sentBy")),
-                  sender.kind == "bot", let botId = nonEmptyTrimmed(sender.botId) {
-          metadataBotAuthor = WorkBotAuthor(botId: botId, name: sender.name, animal: nil, color: nil, reply: false)
+          metadataBotAuthor = WorkBotAuthor(botId: botId, name: reply.name, animal: reply.look?.animal, color: reply.look?.color, skin: reply.look?.skin, requestId: reply.requestId, outcome: reply.outcome)
         }
         // Same order as `WorkChatProvenance(metadata:)`: a scout's answer has none.
-        if (try? metadata.decodeNil(forKey: MetadataKey("botReply"))) != false {
+        let botReplyMissingOrNull = (try? metadata.decodeNil(forKey: MetadataKey("botReply"))) != false
+        if botReplyMissingOrNull {
           if let relay = try? metadata.decodeIfPresent(AgentRelayFields.self, forKey: MetadataKey("agentRelay")),
              let from = nonEmptyTrimmed(relay.fromSessionId) {
             metadataProvenance = WorkChatProvenance(relayFrom: from, relayTitle: relay.fromTitle)
-          } else if let sender = try? metadata.decodeIfPresent(MessageSender.self, forKey: MetadataKey("sentBy")) {
+          } else if let sender = try? metadata.decodeIfPresent(BotSender.self, forKey: MetadataKey("sentBy")) {
             metadataProvenance = WorkChatProvenance(
               sentByKind: sender.kind, botId: sender.botId, name: sender.name,
               title: sender.title, sessionId: sender.sessionId, machineKey: sender.machineKey
@@ -5732,7 +5723,7 @@ func workUserMessageReactionKey(steerId: String?, messageId: String?, turnId: St
   return nil
 }
 
-/// A scout that wrote a `user_message` (desktop `FoldedMessage.bot`): its id,
+/// A scout's answer to this chat's ask (`botReply`, desktop `FoldedMessage.bot`): its id,
 /// its name and the look the host saved with the row (nil: the registry's,
 /// or the one its id gives).
 struct WorkBotAuthor: Equatable, Hashable {
@@ -5741,14 +5732,12 @@ struct WorkBotAuthor: Equatable, Hashable {
   var animal: String?
   var color: String?
   var skin: String?
-  /// Its answer to an ask this chat made (`botReply`), not a scout asking.
-  var reply: Bool
   /// `botReply.requestId`: the ask this answers (its handoff card, `WorkScoutAskCard`).
   var requestId: String? = nil
   /// `botReply.outcome`: `answered`, `no_reply` or `failed`.
   var outcome: String? = nil
 
-  init(botId: String, name: String?, animal: String?, color: String?, skin: String? = nil, reply: Bool, requestId: String? = nil, outcome: String? = nil) {
+  init(botId: String, name: String?, animal: String?, color: String?, skin: String? = nil, requestId: String? = nil, outcome: String? = nil) {
     self.requestId = nonEmptyTrimmed(requestId)
     self.outcome = nonEmptyTrimmed(outcome)
     self.botId = botId
@@ -5757,22 +5746,14 @@ struct WorkBotAuthor: Equatable, Hashable {
     self.animal = animal
     self.color = color
     self.skin = skin
-    self.reply = reply
   }
 
-  /// Parses `metadata.botReply`, else `metadata.sentBy` with `kind: "bot"`.
+  /// Parses `metadata.botReply`. A scout asking (`sentBy.kind == "bot"`) is
+  /// `WorkChatProvenance`, drawn by `WorkProvenanceMessageRow`.
   init?(metadata: [String: Any]) {
-    if let reply = metadata["botReply"] as? [String: Any], let botId = nonEmptyTrimmed(reply["botId"] as? String) {
-      let look = reply["look"] as? [String: Any]
-      self.init(botId: botId, name: reply["name"] as? String, animal: look?["animal"] as? String, color: look?["color"] as? String, skin: look?["skin"] as? String, reply: true, requestId: reply["requestId"] as? String, outcome: reply["outcome"] as? String)
-      return
-    }
-    if let sender = metadata["sentBy"] as? [String: Any], sender["kind"] as? String == "bot",
-       let botId = nonEmptyTrimmed(sender["botId"] as? String) {
-      self.init(botId: botId, name: sender["name"] as? String, animal: nil, color: nil, reply: false)
-      return
-    }
-    return nil
+    guard let reply = metadata["botReply"] as? [String: Any], let botId = nonEmptyTrimmed(reply["botId"] as? String) else { return nil }
+    let look = reply["look"] as? [String: Any]
+    self.init(botId: botId, name: reply["name"] as? String, animal: look?["animal"] as? String, color: look?["color"] as? String, skin: look?["skin"] as? String, requestId: reply["requestId"] as? String, outcome: reply["outcome"] as? String)
   }
 }
 

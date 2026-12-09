@@ -1,58 +1,36 @@
-import React, { createContext, useCallback, useContext, useEffect, useId, useRef, useState } from "react";
-import { useLocation, useNavigate } from "react-router-dom";
+import React, { useContext, useEffect, useId, useRef, useState } from "react";
 import { ArrowSquareOut, CaretDown, CaretRight, CheckCircle, Hourglass, Prohibit, WarningCircle } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
 import { normalizeBotLook } from "../../../shared/botRegistry";
 import {
+  isScoutAskTool,
   readScoutAskCall,
   scoutAskHandoff,
-  type ScoutAskReply,
+  type ScoutHandoff,
   type ScoutHandoffState,
 } from "../../../shared/chatHandoff";
 import { isBotId } from "../../../shared/types/bots";
-import { useBot, useBotsLoad } from "../../state/botsStore";
+import { useBot, useBotIdNamed, useBotsLoad } from "../../state/botsStore";
+import { formatElapsedSince } from "../../lib/format";
 import { subscribeToTicker } from "../../lib/ticker";
 import { cn } from "../ui/cn";
 import { BotAvatar } from "./avatar/BotAvatar";
-import { rememberHandoffReturn } from "./handoffReturn";
+import { ScoutHandoffContext, useOpenScoutThread } from "./handoffNavigation";
 import type { ChatWorkLogEntry } from "../chat/chatTranscriptRows";
 import { ctoToolBaseName } from "../chat/cto/ctoToolWords";
 import { MarkdownBlock } from "../chat/chatMarkdownBlock";
 
-/**
- * The replies the open transcript holds, by request id (`readScoutAskReplies`),
- * and the thread the transcript is (for the way back). Given by the message
- * list; a card outside one reads no reply and offers no way back.
- */
-export type ScoutHandoffContextValue = {
-  replies: ReadonlyMap<string, ScoutAskReply>;
-  sessionId: string | null;
-  laneId: string | null;
-  /** The thread's name, for "Back to …". */
-  title: string | null;
-};
-
-const EMPTY_REPLIES: ReadonlyMap<string, ScoutAskReply> = new Map();
-export const ScoutHandoffContext = createContext<ScoutHandoffContextValue>({
-  replies: EMPTY_REPLIES,
-  sessionId: null,
-  laneId: null,
-  title: null,
-});
+function isScoutAskEntry(entry: ChatWorkLogEntry): boolean {
+  return entry.entryKind === "tool" && Boolean(entry.toolName) && isScoutAskTool(ctoToolBaseName(entry.toolName, entry.mcp?.tool ?? null));
+}
 
 /** The ask entries of a tool group, in order. */
 export function scoutAskEntries(entries: readonly ChatWorkLogEntry[]): ChatWorkLogEntry[] {
-  return entries.filter((entry) => entry.entryKind === "tool"
-    && Boolean(entry.toolName)
-    && (ctoToolBaseName(entry.toolName, entry.mcp?.tool ?? null) === "askBot"
-      || ctoToolBaseName(entry.toolName, entry.mcp?.tool ?? null) === "bots_ask"));
+  return entries.filter(isScoutAskEntry);
 }
 
 export function hasScoutAskEntries(entries: readonly ChatWorkLogEntry[]): boolean {
-  return entries.some((entry) => entry.entryKind === "tool"
-    && Boolean(entry.toolName)
-    && (ctoToolBaseName(entry.toolName, entry.mcp?.tool ?? null) === "askBot"
-      || ctoToolBaseName(entry.toolName, entry.mcp?.tool ?? null) === "bots_ask"));
+  return entries.some(isScoutAskEntry);
 }
 
 /** A tool group's ask cards, one per ask. */
@@ -72,37 +50,54 @@ export function ScoutHandoffCards({ entries }: { entries: readonly ChatWorkLogEn
  * with "3d". Nothing is checked or sent either way.
  */
 const STALE_ASK_MS = 24 * 60 * 60 * 1000;
+const STALE_WORDS = "No answer yet";
 
-const STATE_WORDS: Record<ScoutHandoffState, string> = {
-  sending: "Sending…",
-  waking: "Waking…",
-  working: "Working…",
-  needs_you: "Needs you",
-  replied: "Replied",
-  no_reply: "No reply",
-  failed: "Couldn't answer",
-  not_sent: "Not sent",
+const LIVE_TONE = "border-accent/25 bg-accent/[0.08] text-accent-text";
+const QUIET_TONE = "border-fg/[0.10] bg-fg/[0.04] text-fg/55";
+const ERROR_TONE = "border-error/25 bg-error/[0.07] text-error";
+
+/** Each state's words, tone and glyph (a live state shows a pulse instead, unless it went quiet). */
+const STATE_LOOK: Record<ScoutHandoffState, { words: string; tone: string; Glyph: typeof CheckCircle | null }> = {
+  sending: { words: "Sending…", tone: LIVE_TONE, Glyph: null },
+  waking: { words: "Waking…", tone: LIVE_TONE, Glyph: null },
+  working: { words: "Working…", tone: LIVE_TONE, Glyph: null },
+  needs_you: { words: "Needs you", tone: "border-warning/35 bg-warning/[0.12] text-warning", Glyph: WarningCircle },
+  replied: { words: "Replied", tone: "border-success/25 bg-success/[0.08] text-success", Glyph: CheckCircle },
+  no_reply: { words: "No reply", tone: QUIET_TONE, Glyph: Hourglass },
+  failed: { words: "Couldn't answer", tone: ERROR_TONE, Glyph: WarningCircle },
+  not_sent: { words: "Not sent", tone: ERROR_TONE, Glyph: Prohibit },
 };
 
 const LIVE_STATES: ReadonlySet<ScoutHandoffState> = new Set(["sending", "waking", "working", "needs_you"]);
 
-function formatElapsed(ms: number): string {
-  const total = Math.max(0, Math.floor(ms / 1000));
-  if (total < 60) return `${total}s`;
-  const minutes = Math.floor(total / 60);
-  if (minutes < 60) return `${minutes}m ${String(total % 60).padStart(2, "0")}s`;
-  const hours = Math.floor(minutes / 60);
-  return hours < 24 ? `${hours}h ${minutes % 60}m` : `${Math.floor(hours / 24)}d`;
+/**
+ * True once `sinceMs + afterMs` has passed. One timer at that moment flips it,
+ * so a row left open goes quiet on time; nothing repeats or polls.
+ */
+function usePassed(sinceMs: number, afterMs: number): boolean {
+  const deadline = sinceMs + afterMs;
+  const [passed, setPassed] = useState(() => Number.isFinite(deadline) && Date.now() >= deadline);
+  useEffect(() => {
+    if (!Number.isFinite(deadline)) return undefined;
+    const left = deadline - Date.now();
+    if (left <= 0) {
+      setPassed(true);
+      return undefined;
+    }
+    setPassed(false);
+    const timer = window.setTimeout(() => setPassed(true), left);
+    return () => window.clearTimeout(timer);
+  }, [deadline]);
+  return passed;
 }
 
 /** Elapsed time written straight to the node on the shared one-second timer: no re-render per tick. */
 function Elapsed({ sinceIso }: { sinceIso: string }) {
   const ref = useRef<HTMLSpanElement | null>(null);
   useEffect(() => {
-    const since = Date.parse(sinceIso);
-    if (!Number.isFinite(since)) return undefined;
+    if (!Number.isFinite(Date.parse(sinceIso))) return undefined;
     const paint = () => {
-      if (ref.current) ref.current.textContent = formatElapsed(Date.now() - since);
+      if (ref.current) ref.current.textContent = formatElapsedSince(sinceIso);
     };
     paint();
     return subscribeToTicker(1000, paint);
@@ -112,26 +107,9 @@ function Elapsed({ sinceIso }: { sinceIso: string }) {
 
 function StateBadge({ state, since, stale = false }: { state: ScoutHandoffState; since: string | null; stale?: boolean }) {
   const live = LIVE_STATES.has(state) && state !== "needs_you" && !stale;
-  const tone = state === "needs_you"
-    ? "border-warning/35 bg-warning/[0.12] text-warning"
-    : state === "replied"
-      ? "border-success/25 bg-success/[0.08] text-success"
-      : state === "failed" || state === "not_sent"
-        ? "border-error/25 bg-error/[0.07] text-error"
-        : live
-          ? "border-accent/25 bg-accent/[0.08] text-accent-text"
-          : "border-fg/[0.10] bg-fg/[0.04] text-fg/55";
-  const Glyph = state === "replied"
-    ? CheckCircle
-    : state === "needs_you"
-      ? WarningCircle
-      : state === "failed"
-        ? WarningCircle
-        : state === "not_sent"
-          ? Prohibit
-          : state === "no_reply"
-            ? Hourglass
-            : null;
+  const look = STATE_LOOK[state];
+  const tone = stale && LIVE_STATES.has(state) && state !== "needs_you" ? QUIET_TONE : look.tone;
+  const Glyph = look.Glyph;
   return (
     <span
       className={cn(
@@ -146,7 +124,7 @@ function StateBadge({ state, since, stale = false }: { state: ScoutHandoffState;
           <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-current" />
         </span>
       ) : Glyph ? <Glyph size={11} weight="fill" className="shrink-0" aria-hidden /> : null}
-      <span>{stale && LIVE_STATES.has(state) ? "No answer yet" : STATE_WORDS[state]}</span>
+      <span>{stale && LIVE_STATES.has(state) ? STALE_WORDS : look.words}</span>
       {live && since ? (
         <>
           <span className="opacity-50" aria-hidden>·</span>
@@ -157,30 +135,27 @@ function StateBadge({ state, since, stale = false }: { state: ScoutHandoffState;
   );
 }
 
-/** Opens a scout's thread and keeps the way back to the one the person was reading. */
-export function useOpenScoutThread(): (botId: string) => void {
-  const navigate = useNavigate();
-  const location = useLocation();
-  const thread = useContext(ScoutHandoffContext);
-  return useCallback((botId: string) => {
-    if (!isBotId(botId)) return;
-    // `botPath` (BotsPage), spelled here so a chat transcript never loads the Scouts page.
-    const target = `/bots/${encodeURIComponent(botId)}`;
-    const here = `${location.pathname}${location.search}`;
-    if (here !== target) {
-      rememberHandoffReturn({
-        label: thread.title?.trim() || "the chat",
-        path: here,
-        sessionId: location.pathname.startsWith("/bots") ? null : thread.sessionId,
-        laneId: thread.laneId,
-        openedPath: target,
-      });
-    }
-    navigate(target);
-  }, [location.pathname, location.search, navigate, thread.laneId, thread.sessionId, thread.title]);
-}
-
 const ANSWER_PREVIEW_CHARS = 420;
+const ANSWER_PREVIEW_LINES = 6;
+
+/** Why a handoff stands where it does, for its open row. */
+function handoffNote(handoff: ScoutHandoff, name: string, gone: boolean): string | null {
+  if (gone) return `This ${BRAND.BOT_NOUN} is no longer on your account.`;
+  switch (handoff.state) {
+    case "needs_you":
+      return `${name} is waiting on you; it answers once you reply in its thread.`;
+    case "waking":
+      return `Its ${BRAND.NAME} Cloud computer is waking; the answer comes back here.`;
+    case "working":
+      return handoff.activity ? `Now: ${handoff.activity}` : handoff.reason ?? "The answer comes back into this chat.";
+    case "sending":
+      return handoff.reason ?? "The answer comes back into this chat.";
+    case "no_reply":
+      return handoff.reason ?? "It finished its turn without a reply.";
+    default:
+      return handoff.reason;
+  }
+}
 
 /**
  * One ask of a scout, live, on one line: the scout's face and name, the
@@ -195,49 +170,43 @@ export function ScoutHandoffCard({ entry }: { entry: ChatWorkLogEntry }) {
   const { replies } = useContext(ScoutHandoffContext);
   const baseName = ctoToolBaseName(entry.toolName, entry.mcp?.tool ?? null);
   const call = readScoutAskCall(baseName, entry.args, entry.result, entry.status === "failed" || entry.status === "interrupted");
-  const registryBotId = call?.botId && isBotId(call.botId) ? call.botId : null;
+  // An ask by name (older `askBot` results carry no id): the one scout with that name.
+  const namedBotId = useBotIdNamed(call?.botId ? null : call?.botRef);
+  const registryBotId = call?.botId && isBotId(call.botId) ? call.botId : namedBotId;
   const bot = useBot(registryBotId);
   const { load } = useBotsLoad();
   const openThread = useOpenScoutThread();
   const [open, setOpen] = useState(false);
   const [showsAll, setShowsAll] = useState(false);
   const panelId = useId();
-  if (!call) return null;
-
-  const reply = call.requestId ? replies.get(call.requestId) ?? null : null;
+  const reply = call?.requestId ? replies.get(call.requestId) ?? null : null;
   const status = bot?.status ?? null;
   // A scout the registry no longer has (deleted, or another account's): no thread to open.
   const gone = Boolean(registryBotId) && load === "ready" && !bot;
-  const asked = scoutAskHandoff(
-    call,
-    entry.status === "running",
-    reply,
-    status ? { working: status.working, needsYou: status.needsYou, activity: status.activity } : null,
-  );
+  const asked = call
+    ? scoutAskHandoff(
+      call,
+      entry.status === "running",
+      reply,
+      status ? { working: status.working, needsYou: status.needsYou, activity: status.activity } : null,
+    )
+    : null;
   // A deleted scout will not answer an ask still waiting.
-  const handoff = gone && LIVE_STATES.has(asked.state) ? { ...asked, state: "no_reply" as const } : asked;
-  const askedAt = Date.parse(entry.createdAt ?? "");
-  const stale = handoff.state !== "needs_you" && Number.isFinite(askedAt) && Date.now() - askedAt > STALE_ASK_MS;
+  const handoff = asked && gone && LIVE_STATES.has(asked.state) ? { ...asked, state: "no_reply" as const } : asked;
+  // Only an ask still waiting on the scout can go quiet, so only it arms the timer.
+  const waiting = handoff !== null && LIVE_STATES.has(handoff.state) && handoff.state !== "needs_you";
+  const stale = usePassed(waiting ? Date.parse(entry.createdAt ?? "") : Number.NaN, STALE_ASK_MS) && waiting;
+  if (!call || !handoff) return null;
+
   const name = bot?.name ?? call.botName ?? (call.botRef && !isBotId(call.botRef) ? call.botRef : null) ?? `a ${BRAND.BOT_NOUN}`;
   const canOpen = Boolean(registryBotId) && !gone;
   const look = bot?.look ?? normalizeBotLook(null, registryBotId ?? call.botRef ?? "scout");
   const live = LIVE_STATES.has(handoff.state) && !stale;
   const needsYou = handoff.state === "needs_you";
   const answer = handoff.state === "replied" ? handoff.answer ?? "" : "";
-  const long = answer.length > ANSWER_PREVIEW_CHARS || answer.split("\n").length > 6;
-  const note = gone
-    ? `This ${BRAND.BOT_NOUN} is no longer on your account.`
-    : needsYou
-      ? `${name} is waiting on you; it answers once you reply in its thread.`
-      : handoff.state === "working" && handoff.activity
-        ? `Now: ${handoff.activity}`
-        : handoff.state === "waking"
-          ? `Its ${BRAND.NAME} Cloud computer is waking; the answer comes back here.`
-          : handoff.state === "working" || handoff.state === "sending"
-            ? (handoff.reason ?? "The answer comes back into this chat.")
-            : handoff.state === "no_reply"
-              ? "It finished its turn without a reply."
-              : handoff.reason;
+  const long = answer.length > ANSWER_PREVIEW_CHARS || answer.split("\n").length > ANSWER_PREVIEW_LINES;
+  const words = stale ? STALE_WORDS : STATE_LOOK[handoff.state].words;
+  const note = stale ? "No answer after a day. Its thread has where it stands." : handoffNote(handoff, name, gone);
   const small = "text-[length:calc(var(--chat-font-size)*11.5/14)]";
   const toggle = () => setOpen((value) => !value);
 
@@ -257,7 +226,7 @@ export function ScoutHandoffCard({ entry }: { entry: ChatWorkLogEntry }) {
           type="button"
           aria-expanded={open}
           aria-controls={panelId}
-          aria-label={`Asked ${name}: ${call.question} (${STATE_WORDS[handoff.state]})`}
+          aria-label={`Asked ${name}: ${call.question} (${words})`}
           title={open ? undefined : call.question || undefined}
           onClick={toggle}
           className="flex min-w-0 flex-1 items-center gap-2 py-1.5 pl-3 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-fg/20"

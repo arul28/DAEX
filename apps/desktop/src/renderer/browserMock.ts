@@ -4436,7 +4436,7 @@ function browserMockScoutReplyEvents(sessionId: string): any[] {
  * `?mockHandoffs`: every chat holds one of each handoff card state (asks of
  * scouts: needs you, waking, working, replied, no reply, failed, not sent,
  * and a DAEX MCP `bots_ask`), then messages other threads sent it, each with
- * its "Asked by" line (a scout, a chat here, a chat on another computer, a
+ * its sender on its row (a scout, a chat here, a chat on another computer, a
  * deleted scout, the CTO). `=live` keeps only the asks still waiting.
  */
 const BROWSER_MOCK_HANDOFFS = browserMockParam("mockHandoffs");
@@ -4506,12 +4506,16 @@ function browserMockHandoffEvents(sessionId: string): any[] {
   reply(170_000, research, "Research Scout", "mock-handoff-failed", "failed", "Research Scout could not answer your ask: its turn failed.");
   // The receiving side: other threads that set this chat off.
   push(240_000, { type: "user_message", text: "Can you double-check the TestFlight group before I send build 812?", metadata: { sentBy: { kind: "bot", botId: release, name: "Release Scout", requestId: "mock-incoming-1", hops: 1 } } });
-  // A chat on this computer that exists in the preview, so its link opens.
-  const asker = MOCK_SESSIONS.find((row) => row?.id && row.id !== sessionId) ?? null;
+  // A chat on this computer that exists in the preview (the same one every
+  // load), so its link opens. With none, the asker is on another computer: no link.
+  const asker = MOCK_SESSIONS
+    .filter((row) => row?.id && row.id !== sessionId)
+    .sort((left, right) => String(left.id).localeCompare(String(right.id)))[0] ?? null;
   const askerId = String(asker?.id ?? "mock-session-codex-1");
+  const askerMachineKey = asker ? "mk_studio" : "mk_mini";
   // A fixed demo title: the snapshot's own chat titles are real project names.
   const askerTitle = "Fix login race";
-  push(260_000, { type: "user_message", text: `DAEX note: a question from the DAEX chat "${askerTitle}" (${askerId}), not the person in this chat.\n\nDoes the login race fix need a migration, or is it code only?`, metadata: { sentBy: { kind: "chat", sessionId: askerId, machineKey: "mk_studio", title: askerTitle, requestId: "mock-incoming-2", hops: 0 } } });
+  push(260_000, { type: "user_message", text: `DAEX note: a question from the DAEX chat "${askerTitle}" (${askerId}), not the person in this chat.\n\nDoes the login race fix need a migration, or is it code only?`, metadata: { sentBy: { kind: "chat", sessionId: askerId, machineKey: askerMachineKey, title: askerTitle, requestId: "mock-incoming-2", hops: 0 } } });
   push(280_000, { type: "user_message", text: "The staging deploy finished; the smoke tests passed on the Mac mini. You can pick up the release notes now.", metadata: { agentRelay: { fromSessionId: "remote:mk_mini:chat-staging-deploy", fromTitle: "Deploy staging and run the full smoke suite against the new payments SDK before the 1.4 release branch is cut" } } });
   push(300_000, { type: "user_message", text: "Please re-check the iOS signing step before the release.", metadata: { sentBy: { kind: "bot", botId: "bot_gonegonegonegonegonegoneaa", name: "Old Build Scout", requestId: "mock-incoming-3", hops: 1 } } });
   push(320_000, { type: "user_message", text: "Start on the release notes for 1.4 once the changelog is in.", metadata: { sentBy: { kind: "cto", sessionId: "mock-cto-thread" } } });

@@ -901,7 +901,8 @@ struct WorkChatMessageBubble: View, Equatable {
   }
 
   private var userMessageAccessibilityLabel: String {
-    var parts = ["Your message."]
+    // The CTO sent it for the person: the crown beside the bubble says so.
+    var parts = [message.provenance?.source == .cto ? "Sent by your CTO." : "Your message."]
     // Comment cards and quotes read as words, not as their raw tags.
     let preview = workChatAccessibilityPreview(workUserMessageAccessibilityText(message.markdown) ?? message.markdown)
     if !preview.isEmpty {
@@ -3166,8 +3167,7 @@ struct WorkChatAccountPinButton: View {
   }
 }
 
-/// A message a scout wrote into this chat: its answer to an ask this chat
-/// made, or (on a scout's own page) a scout asking. Drawn as that scout, with
+/// A scout's answer to an ask this chat made (`botReply`). Drawn as that scout, with
 /// its still face and name, never as the reader's bubble (desktop
 /// `FoldedMessageRow`, source `bot`).
 struct WorkBotMessageRow: View {
@@ -3192,7 +3192,7 @@ struct WorkBotMessageRow: View {
           .font(.subheadline.weight(.semibold))
           .foregroundStyle(ADEColor.textPrimary)
           .lineLimit(1)
-        Text(author.reply ? "answered" : "asked")
+        Text("answered")
           .font(.caption)
           .foregroundStyle(ADEColor.textMuted)
         Spacer(minLength: 0)
@@ -3211,7 +3211,7 @@ struct WorkBotMessageRow: View {
     )
     .frame(maxWidth: .infinity, alignment: .leading)
     .accessibilityElement(children: .combine)
-    .accessibilityLabel("\(author.displayName) \(author.reply ? "answered" : "asked"): \(text)")
+    .accessibilityLabel("\(author.displayName) answered: \(text)")
     .adeInspectable("Work.Chat.BotMessageRow", metadata: ["botId": author.botId])
   }
 }

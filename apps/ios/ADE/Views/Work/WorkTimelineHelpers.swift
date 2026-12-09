@@ -3003,29 +3003,21 @@ func workPresentedTimelineEntries(
   let drawn = timeline.compactMap { entry -> WorkTimelineEntry? in
     switch entry.payload {
     case .toolGroup(let group):
-      let asks = workScoutAskItems(group.members, replies: scoutReplies)
+      var shown = group
+      shown.scoutAsks = workScoutAskItems(group.members, replies: scoutReplies)
       if claimedInlineGroupIds.contains(entry.id) || liveGroupIds.contains(entry.id) {
         // A cluster holding computer-use actions (`ade screen click …`) or a
-        // scout ask stays in the thread as those actions and handoff cards
+        // scout ask stays in the thread as those actions and handoff rows
         // (desktop keeps the same `work_log_group` rows); the rest of its
         // tools live on the turn line.
-        let actions = workComputerUseActions(from: group.members)
-        guard !actions.isEmpty || !asks.isEmpty else { return nil }
-        var actionGroup = group
-        actionGroup.computerUseActions = actions
-        actionGroup.scoutAsks = asks
-        return WorkTimelineEntry(
-          id: entry.id,
-          timestamp: entry.timestamp,
-          rank: entry.rank,
-          payload: .toolGroup(actionGroup),
-          turnId: entry.turnId
-        )
+        shown.computerUseActions = workComputerUseActions(from: group.members)
+        guard !shown.computerUseActions.isEmpty || !shown.scoutAsks.isEmpty else { return nil }
+        shown.toolsOnTurnLine = true
+        return WorkTimelineEntry(id: entry.id, timestamp: entry.timestamp, rank: entry.rank, payload: .toolGroup(shown), turnId: entry.turnId)
       }
-      if !asks.isEmpty {
-        var askGroup = group
-        askGroup.scoutAsks = asks
-        return WorkTimelineEntry(id: entry.id, timestamp: entry.timestamp, rank: entry.rank, payload: .toolGroup(askGroup), turnId: entry.turnId)
+      // No turn line holds it (a turn cut short): its asks above its own tools panel.
+      if !shown.scoutAsks.isEmpty {
+        return WorkTimelineEntry(id: entry.id, timestamp: entry.timestamp, rank: entry.rank, payload: .toolGroup(shown), turnId: entry.turnId)
       }
     case .changedFiles:
       if claimedInlineGroupIds.contains(entry.id) || liveGroupIds.contains(entry.id) {

@@ -208,8 +208,8 @@ struct WorkChatMessage: Identifiable, Equatable {
   /// Set for a message a scout wrote (its answer, or its ask): drawn with
   /// that scout's face and name.
   var botAuthor: WorkBotAuthor? = nil
-  /// Who sent it, when another scout, chat, agent or the CTO did: the
-  /// "Asked by …" line above it.
+  /// Who sent it, when another scout, chat, agent or the CTO did, named on
+  /// its own row (`WorkProvenanceMessageRow`).
   var provenance: WorkChatProvenance? = nil
   var attachments: [AgentChatFileRef]? = nil
   var unprocessedResolution: WorkUserMessageResolution? = nil
@@ -1810,8 +1810,11 @@ struct WorkToolGroupModel: Identifiable, Hashable {
   /// compact too (desktop `computerUseCompact`, `arrangeComputerUseRuns`).
   var computerUseCompact = false
   /// The cluster's scout asks (`askBot`, `bots_ask`) with the reply each got,
-  /// set by `workPresentedTimelineEntries`: each draws a handoff card.
+  /// set by `workPresentedTimelineEntries`: each draws a handoff row.
   var scoutAsks: [WorkScoutAskItem] = []
+  /// A turn line holds the cluster's other tools (its turn ended or is live),
+  /// so the thread draws only its actions and asks; else it keeps its tools panel.
+  var toolsOnTurnLine = false
 
   var count: Int { members.count }
 }
