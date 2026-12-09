@@ -528,6 +528,22 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     }
   };
 
+  const laneSettledWaiters = new Map<string, Array<(laneCreated: boolean) => void>>();
+  const settleLaneWaiters = (launchId: string, laneCreated: boolean): void => {
+    const waiters = laneSettledWaiters.get(launchId);
+    if (!waiters?.length) return;
+    laneSettledWaiters.delete(launchId);
+    for (const resolve of waiters) resolve(laneCreated);
+  };
+  const hasRetainedLane = (record: LaunchRecord): boolean => {
+    if (record.snapshot.laneCreated) return true;
+    try {
+      return Boolean(findInterruptedLane(record));
+    } catch {
+      return false;
+    }
+  };
+
   /** Publish the record's current state. Every mutation funnels through here. */
   const publish = (record: LaunchRecord, options: { persist?: boolean } = {}): void => {
     // Disposed: the host is shutting down and the persisted record is what the
@@ -538,6 +554,13 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     snapshot.updatedAt = nowIso();
     if (options.persist !== false) store.persist(record);
     emit({ type: "launch-updated", launch: cloneSnapshot(snapshot) });
+    if (snapshot.laneCreated) settleLaneWaiters(snapshot.launchId, true);
+    else if (
+      snapshot.phase === "failed"
+      || (isChatLaunchTerminal(snapshot.phase) && !runtimes.get(snapshot.launchId)?.pipeline)
+    ) {
+      settleLaneWaiters(snapshot.launchId, hasRetainedLane(record));
+    }
     reportOutcome(record);
     if (isChatLaunchTerminal(snapshot.phase)) scheduleExpiry(record);
     void transcriptCard.sync(record);
@@ -1553,6 +1576,11 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     runtime.pipeline = run;
     void run.finally(() => {
       if (runtime.pipeline === run) runtime.pipeline = null;
+      if (record.snapshot.laneCreated) {
+        settleLaneWaiters(record.snapshot.launchId, true);
+      } else if (record.snapshot.phase === "failed" || isChatLaunchTerminal(record.snapshot.phase)) {
+        settleLaneWaiters(record.snapshot.launchId, hasRetainedLane(record));
+      }
     });
     return run;
   };
@@ -1931,6 +1959,9 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     disposed = true;
     markDisposed();
     unsubscribeChatEvents();
+    for (const launchId of [...laneSettledWaiters.keys()]) {
+      settleLaneWaiters(launchId, false);
+    }
     for (const [launchId, runtime] of runtimes) {
       runtime.abort.abort();
       disposeRuntime(launchId);
@@ -1997,6 +2028,27 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     };
   };
 
+  /**
+   * Resolves `true` once `launchId`'s background pipeline creates its lane, or
+   * `false` if the launch ends/cancels/disposes without creating a lane.
+   */
+  const whenLaneSettled = (launchId: string): Promise<boolean> => {
+    const trimmed = launchId.trim().toLowerCase();
+    const record = trimmed ? records.get(trimmed) : undefined;
+    if (!record) return Promise.resolve(false);
+    if (record.snapshot.laneCreated) return Promise.resolve(true);
+    if (disposed) return Promise.resolve(false);
+    const pipelineActive = Boolean(runtimes.get(trimmed)?.pipeline);
+    if (record.snapshot.phase === "failed" || (isChatLaunchTerminal(record.snapshot.phase) && !pipelineActive)) {
+      return Promise.resolve(hasRetainedLane(record));
+    }
+    return new Promise<boolean>((resolve) => {
+      const existing = laneSettledWaiters.get(trimmed);
+      if (existing) existing.push(resolve);
+      else laneSettledWaiters.set(trimmed, [resolve]);
+    });
+  };
+
   return {
     start,
     get,
@@ -2006,6 +2058,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     startNow,
     queueMessage,
     completeClient,
+    whenLaneSettled,
     subscribe,
     dispose,
   };

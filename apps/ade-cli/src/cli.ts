@@ -453,9 +453,11 @@ import { parseCostSplit, sumCostSplitsOrNull } from "../../desktop/src/shared/us
 import {
   ADE_TURN_USAGE_GROUP_BY,
   ADE_TURN_USAGE_MAX_DAYS,
+  ADE_TURN_USAGE_MAX_LIMIT,
   ADE_TURN_USAGE_MAX_RECENT,
   isAdeTurnUsageGroupBy,
 } from "../../desktop/src/shared/types/turnUsage";
+import { formatTurnUsageShare, turnUsageRowTokens } from "../../desktop/src/shared/turnUsagePresentation";
 import { PERSONAL_CHAT_ACTIONS } from "../../desktop/src/shared/types/personalChats";
 import {
   isWorkToolId,
@@ -1307,6 +1309,7 @@ export type FormatterId =
   | "usage-snapshot"
   | "usage-stats"
   | "usage-cost-breakdown"
+  | "usage-turns"
   | "usage-model-detail"
   | "usage-prices"
   | "router-efficiency"
@@ -5128,6 +5131,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex usage stats --since 2026-08-01T00:00:00Z --until 2026-08-08T00:00:00Z
     $ daex usage turns --days 14 --text             Per-turn ledger by provider, account, model
     $ daex usage turns --group-by provider --recent 20  Add the 20 newest turns
+    $ daex usage turns --group-by session --provider codex --limit 10 --text  Which chats used Codex, and on which computer
     $ daex usage stats --by lane --range 30d --text  ${BRAND.NAME} chat spend by chat, lane, or account
     $ daex usage stats --provider claude --model claude-opus-5-5 --text  One model's cost, trend, price
     $ daex usage prices --text                      Custom model prices and Map to mappings
@@ -22846,6 +22850,12 @@ function buildUsagePlan(args: string[]): CliPlan {
     if (recent != null && !(Number(recent) >= 0 && Number(recent) <= ADE_TURN_USAGE_MAX_RECENT)) {
       throw new CliUsageError(`usage turns --recent must be a number from 0 to ${ADE_TURN_USAGE_MAX_RECENT}.`);
     }
+    const provider = readValue(args, ["--provider"])?.trim() || null;
+    const accountId = readValue(args, ["--account"])?.trim() || null;
+    const limit = readValue(args, ["--limit"]);
+    if (limit != null && !(Number.isInteger(Number(limit)) && Number(limit) >= 1 && Number(limit) <= ADE_TURN_USAGE_MAX_LIMIT)) {
+      throw new CliUsageError(`usage turns --limit must be a whole number from 1 to ${ADE_TURN_USAGE_MAX_LIMIT}.`);
+    }
     return {
       kind: "execute",
       label: "usage turns",
@@ -22854,6 +22864,9 @@ function buildUsagePlan(args: string[]): CliPlan {
           ...(days != null ? { days: Number(days) } : {}),
           ...(groupBy != null ? { groupBy } : {}),
           ...(recent != null ? { recent: Number(recent) } : {}),
+          ...(provider ? { provider } : {}),
+          ...(accountId ? { accountId } : {}),
+          ...(limit != null ? { limit: Number(limit) } : {}),
         }),
       ],
     };
@@ -38590,6 +38603,85 @@ export function formatUsageCostBreakdown(value: unknown): string {
   ].join("\n");
 }
 
+/** The role a `usage turns --group-by session` row ran as. */
+function turnUsageRoleText(row: Record<string, unknown>): string {
+  const roles: string[] = [];
+  if (row.identityKey === "cto") roles.push("cto");
+  if (row.isSubagent === true) {
+    const parent = asString(row.parentSessionTitle);
+    roles.push(parent ? `subagent (by ${parent})` : "subagent");
+  }
+  const surface = asString(row.surface);
+  if (surface && surface !== "work") roles.push(surface);
+  return roles.join(", ") || surface || "chat";
+}
+
+/** `daex usage turns --text`: the per-turn ledger grouped, with each computer's share. */
+export function formatUsageTurns(value: unknown): string {
+  const summary = isRecord(value) ? value : {};
+  if (summary.available === false) return `This host keeps no per-turn ledger, so ${BRAND.NAME} turn usage is not available.`;
+  const rows = Array.isArray(summary.rows) ? summary.rows.filter(isRecord) : [];
+  const groupBy = asString(summary.groupBy) ?? "provider_account_model";
+  const since = asString(summary.since);
+  const tokensOf = (row: Record<string, unknown>) => turnUsageRowTokens({
+    inputTokens: Number(row.inputTokens) || 0,
+    outputTokens: Number(row.outputTokens) || 0,
+    cacheReadTokens: Number(row.cacheReadTokens) || 0,
+    cacheWriteTokens: Number(row.cacheWriteTokens) || 0,
+  });
+  const shareText = (share: unknown) => formatTurnUsageShare(typeof share === "number" ? share : undefined);
+  const lines = [
+    `${BRAND.NAME} turns since ${since ? since.slice(0, 16).replace("T", " ") : "?"} · ${String(summary.turns ?? 0)} turns · by ${groupBy.replace(/_/g, " ")}`,
+  ];
+  const machines = Array.isArray(summary.machines) ? summary.machines.filter(isRecord) : [];
+  if (machines.length > 1 || machines.some((machine) => machine.isLocal !== true)) {
+    lines.push(`Computers  ${machines.slice(0, 4).map((machine) => `${asString(machine.machineName) ?? asString(machine.machineKey) ?? "?"}${machine.isLocal === true ? " (this one)" : ""} ${shareText(machine.shareOfTokens)}`).join(" · ")}`);
+  }
+  lines.push("");
+  if (groupBy === "session") {
+    lines.push(renderTable(
+      ["session", "role", "model", "turns", "tokens", "2x ctx", "value", "share"],
+      rows.map((row) => {
+        const id = asString(row.sessionId) ?? "";
+        return [
+          asString(row.sessionTitle) ?? (id ? `${id.slice(0, 8)}${row.inProject === true ? "" : " (other project)"}` : "?"),
+          turnUsageRoleText(row),
+          asString(row.model) ?? "-",
+          String(row.turns ?? 0),
+          tokensText(tokensOf(row)),
+          Number(row.longContextTurns) > 0 ? String(row.longContextTurns) : "-",
+          Number(row.pricedTurns) > 0 ? usdText(row.apiEquivalentUsd) : "-",
+          shareText(row.shareOfTokens),
+        ];
+      }),
+      `No ${BRAND.NAME} chat turns in this range.`,
+    ));
+  } else {
+    lines.push(renderTable(
+      ["provider", "account", "model", "turns", "tokens", "cache hit", "value", "share"],
+      rows.map((row) => [
+        asString(row.provider) ?? "",
+        asString(row.accountKey) ?? "-",
+        asString(row.model) ?? "-",
+        String(row.turns ?? 0),
+        tokensText(tokensOf(row)),
+        typeof row.cacheHitRatio === "number" ? shareText(row.cacheHitRatio) : "-",
+        Number(row.pricedTurns) > 0 ? usdText(row.apiEquivalentUsd) : "-",
+        shareText(row.shareOfTokens),
+      ]),
+      `No ${BRAND.NAME} chat turns in this range.`,
+    ));
+  }
+  if (Number(summary.omittedRows) > 0) lines.push(`+${String(summary.omittedRows)} more (raise --limit to see them)`);
+  const burnRates = Array.isArray(summary.burnRates) ? summary.burnRates.filter(isRecord) : [];
+  const priced = burnRates.filter((rate) => typeof rate.usdPerPercent === "number");
+  if (priced.length) {
+    lines.push("", ...priced.map((rate) => `${asString(rate.provider) ?? ""} ${asString(rate.windowType) ?? ""}: ${usdText(rate.usdPerPercent)} per 1% · ${asString(rate.confidence) ?? "low"} confidence`));
+  }
+  lines.push("", `Value is at API list prices. Turns are this computer's ${BRAND.NAME} chats; the computer split also counts work outside ${BRAND.NAME}.`);
+  return lines.join("\n");
+}
+
 /** `ade usage stats --model <m> --provider <p> --text`. */
 export function formatUsageModelDetail(value: unknown): string {
   const detail = isRecord(value) ? value : {};
@@ -44941,6 +45033,8 @@ function formatTextOutput(
       return formatUsageStats(value);
     case "usage-cost-breakdown":
       return formatUsageCostBreakdown(value);
+    case "usage-turns":
+      return formatUsageTurns(value);
     case "usage-model-detail":
       return formatUsageModelDetail(value);
     case "usage-prices":
@@ -45148,6 +45242,7 @@ function inferFormatter(
     return "usage-snapshot";
   if (label === "usage stats") return "usage-stats";
   if (label === "usage cost breakdown") return "usage-cost-breakdown";
+  if (label === "usage turns") return "usage-turns";
   if (label === "usage model detail") return "usage-model-detail";
   if (label === "usage prices") return "usage-prices";
   if (label.endsWith("actions")) return "actions-list";

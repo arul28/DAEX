@@ -15,6 +15,8 @@ import {
   type KvDb,
 } from "./ctoStallJudge";
 import { createCtoRemoteChildren, type CtoRemoteChild, type CtoRemoteChildNote } from "./ctoRemoteChildren";
+import { ctoChildReportRecorded, recordCtoChildReportDelivered } from "./ctoChildReports";
+import { createCtoSpawnGuard, type CtoSpawnGuard } from "./ctoSpawnGuard";
 
 /**
  * The chat service's side of the CTO stall judge: it reads the CTO's children
@@ -135,9 +137,13 @@ export type CtoStallJudgeHostDeps = {
   /**
    * The child (a subagent) completed its last finished turn and its report for
    * that turn woke this CTO no earlier than `movedAt` (`ctoChildReports.ts`).
-   * Memory only and cheap; false when that cannot be shown here.
+   * Memory only and cheap; false when that cannot be shown here. The host
+   * also keeps what it showed in the kv store, so a restart or a trimmed ring
+   * still reads the report as delivered.
    */
   childReportDelivered: (ctoSessionId: string, childSessionId: string, movedAt: string) => boolean;
+  /** True when a child's report is held in memory waiting for the CTO's hourly wake cap to clear. */
+  isChildReportHeld?: (ctoSessionId: string, childSessionId: string) => boolean;
   defaultTitle: (provider: AgentChatProvider) => string;
   wakeCto: (ctoSessionId: string, text: string) => Promise<void>;
   /**
@@ -172,6 +178,16 @@ export type CtoStallJudgeHost = {
   noteRemoteChild: (child: CtoRemoteChildNote & { ctoSessionId: string }) => void;
   /** The CTO's row for a chat it started on another machine, or null (`ctoRemoteChildren.ts`). */
   findRemoteChild: (ctoSessionId: string, childSessionId: string) => CtoRemoteChild | null;
+  /** This scout's spawn guard for `spawnChat` / `createLane` (`ctoSpawnGuard.ts`). */
+  spawnGuard: CtoSpawnGuard;
+  /**
+   * The person typed a message to this CTO: resets the unattended stall-nudge
+   * count (and un-pauses the judge) and the spawn guard's "since the person"
+   * count. Never for a nudge, a child's report, a follow or a scheduled wake.
+   */
+  noteHumanMessage: (ctoSessionId: string, atMs?: number) => void;
+  /** A child's report woke the CTO: kept, so a restart does not read it as untold. */
+  noteChildReportDelivered: (args: { ctoSessionId: string; childSessionId: string; childTurnId?: string | null; reportedAtMs?: number }) => void;
 };
 
 /** A chat silent this long that is not loaded is history; its summary is not read. */
@@ -335,10 +351,13 @@ export function createCtoStallJudgeHost(deps: CtoStallJudgeHostDeps): CtoStallJu
         || Boolean(summary.awaitingOwnWorkAt)
         || Boolean(summary.nextWakeAt)
         || Boolean(summary.activePrWatch)
-        || (summary.activeBackgroundTaskCount ?? 0) > 0,
+        || (summary.activeBackgroundTaskCount ?? 0) > 0
+        // Defer idle stall nudges while a report is queued behind the hourly cap
+        // without marking it delivered (`lastTurnReported`), so restart/failure recovery still works.
+        || (!turnActive && !basics.awaitingInput && Boolean(deps.isChildReportHeld?.(ctoSessionId, childSessionId))),
       // Only an idle child can be told by its report; a running or waiting one is not asked.
       lastTurnReported: !turnActive && !basics.awaitingInput
-        && deps.childReportDelivered(ctoSessionId, childSessionId, ctoChildMovedAt(basics)),
+        && childReportDelivered(ctoSessionId, childSessionId, ctoChildMovedAt(basics)),
       pr: pr && prIsThisChats && (pr.state === "open" || pr.state === "draft")
         ? {
             number: pr.githubPrNumber,
@@ -389,6 +408,18 @@ export function createCtoStallJudgeHost(deps: CtoStallJudgeHostDeps): CtoStallJu
   };
 
   const remoteChildren = createCtoRemoteChildren({ db, logger: deps.logger });
+  const spawnGuard = createCtoSpawnGuard({ db, logger: deps.logger });
+
+  /**
+   * The kv markers first, then the ring (memory). A report the ring shows is
+   * kept as a marker, so it still counts after a restart or a ring trim.
+   */
+  const childReportDelivered = (ctoSessionId: string, childSessionId: string, movedAt: string): boolean => {
+    if (ctoChildReportRecorded(db, { ctoSessionId, childSessionId, movedAt })) return true;
+    if (!deps.childReportDelivered(ctoSessionId, childSessionId, movedAt)) return false;
+    recordCtoChildReportDelivered(db, { ctoSessionId, childSessionId, reportedAtMs: Date.parse(movedAt) });
+    return true;
+  };
 
   const judge = createCtoStallJudge({
     logger: deps.logger,
@@ -431,6 +462,13 @@ export function createCtoStallJudgeHost(deps: CtoStallJudgeHostDeps): CtoStallJu
       return { needs: await judge.listNeeds(ctoSessionId) };
     },
     noteRemoteChild: (child) => remoteChildren.note(child),
+    spawnGuard,
+    noteHumanMessage: (ctoSessionId, atMs) => {
+      judge.noteHumanActivity(ctoSessionId);
+      spawnGuard.noteHumanMessage(ctoSessionId, atMs);
+    },
+    noteChildReportDelivered: ({ ctoSessionId, childSessionId, childTurnId, reportedAtMs }) =>
+      recordCtoChildReportDelivered(db, { ctoSessionId, childSessionId, childTurnId, reportedAtMs: reportedAtMs ?? Date.now() }),
     findRemoteChild: (ctoSessionId, childSessionId) => remoteChildren.find(ctoSessionId, childSessionId),
     setCtoNeed: async (args) => {
       const childSessionId = args.childSessionId.trim();

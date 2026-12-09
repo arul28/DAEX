@@ -5,7 +5,13 @@ import path from "node:path";
 import { createRequire } from "node:module";
 import initSqlJs from "sql.js";
 import type { Database, SqlJsStatic } from "sql.js";
-import { createAutomationService, normalizeRuntimeRule, scopeAutomationAdeActionArgs } from "./automationService";
+import {
+  EVENT_RULE_DEFAULT_RUNS_PER_HOUR,
+  createAutomationService,
+  normalizeRuntimeRule,
+  scopeAutomationAdeActionArgs,
+  triggerMatches,
+} from "./automationService";
 import { openFreshKvDb } from "../../../test/freshKvDb";
 import { createTestDirectoryLink } from "../../../test/symlinks";
 import { SessionTurnAbandonedError } from "../chat/sessionTurnLimits";
@@ -1557,4 +1563,228 @@ describe("run values and test runs", () => {
     }
   });
 
+});
+
+describe("automation runaway guards", () => {
+  const guardRule = (overrides: Record<string, unknown>) => normalizeRuntimeRule({
+    enabled: true,
+    mode: "review",
+    executor: { mode: "automation-bot" },
+    reviewProfile: "quick",
+    toolPalette: ["repo"],
+    contextSources: [],
+    guardrails: {},
+    outputs: { disposition: "comment-only", createArtifact: true },
+    verification: { verifyBeforePublish: false, mode: "intervention" },
+    billingCode: "auto:guard",
+    actions: [],
+    ...overrides,
+  } as any);
+
+  const createGuardService = (rule: ReturnType<typeof normalizeRuntimeRule>, extra: Record<string, unknown> = {}) => {
+    const { db } = createInMemoryAdeDb();
+    const service = createAutomationService({
+      db: db as any,
+      logger: createLogger(),
+      projectId: "proj",
+      projectRoot: "/tmp",
+      laneService: {
+        list: async () => [{ id: "lane-primary", laneType: "primary" }],
+        getLaneWorktreePath: () => "/tmp",
+        getLaneBaseAndBranch: () => ({ baseRef: "main", branchRef: "main", worktreePath: "/tmp" }),
+      } as any,
+      projectConfigService: {
+        get: () => ({ trust: { sharedHash: "", localHash: "" }, effective: { automations: [rule], providerMode: "guest" } }),
+      } as any,
+      ...extra,
+    });
+    const runs = () => db.all<{ status: string; error_message: string | null }>(
+      "select status, error_message from automation_runs order by started_at, rowid",
+    );
+    return { db, service, runs };
+  };
+
+  const prComment = (eventKey: string, prNumber: number) => ({
+    source: "github-polling" as const,
+    eventKey,
+    triggerType: "github.pr_commented" as const,
+    author: "octocat",
+    repo: "acme/app",
+    pr: { number: prNumber, title: "Fix", author: "someone", repo: "acme/app", headBranch: `fix-${prNumber}` },
+  });
+
+  it("does not answer its own echo on the PR it just worked on, and marks that event finished", async () => {
+    const rule = guardRule({
+      id: "pr-comment-rule",
+      name: "Answer PR comments",
+      triggers: [{ type: "github.pr_commented" }],
+      trigger: { type: "github.pr_commented" },
+      execution: { kind: "built-in", builtIn: { actions: [{ type: "predict-conflicts", condition: "false" }] } },
+    });
+    const { db, service, runs } = createGuardService(rule);
+    try {
+      await service.dispatchIngressTrigger(prComment("c-1", 7));
+      await vi.waitFor(() => expect(runs()).toHaveLength(1));
+      // The run's own comment (or any other) on the same PR right after it is its echo.
+      const echo = await service.dispatchIngressTrigger(prComment("c-2", 7));
+      expect(runs()).toHaveLength(1);
+      expect(db.get<{ status: string }>("select status from automation_ingress_events where id = ?", [echo!.id])?.status)
+        .toBe("ignored");
+      // Another PR is not its echo.
+      await service.dispatchIngressTrigger(prComment("c-3", 8));
+      await vi.waitFor(() => expect(runs()).toHaveLength(2));
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it("stops unattended runs when the provider's weekly window is nearly used, and runs again with headroom", async () => {
+    const rule = guardRule({
+      id: "agent-on-pr",
+      name: "Agent on PR",
+      triggers: [{ type: "github.pr_opened" }],
+      trigger: { type: "github.pr_opened" },
+      execution: { kind: "agent-session", session: {} },
+      prompt: "Review it.",
+    });
+    let usedPercent = 90;
+    const agentChatService = {
+      createSession: vi.fn(async () => ({ id: "agent-chat" })),
+      runSessionTurn: vi.fn(async () => ({ outputText: "Reviewed." })),
+    };
+    const { service, runs } = createGuardService(rule, {
+      agentChatService,
+      readWeeklyQuota: () => ({ usedPercent }),
+    });
+    const opened = (eventKey: string, prNumber: number) => service.dispatchIngressTrigger({
+      source: "github-polling",
+      eventKey,
+      triggerType: "github.pr_opened",
+      repo: "acme/app",
+      pr: { number: prNumber, title: "New", repo: "acme/app" },
+    });
+    try {
+      await opened("open-1", 1);
+      await vi.waitFor(() => expect(runs()).toHaveLength(1));
+      expect(runs()[0]).toMatchObject({ status: "failed" });
+      expect(runs()[0]?.error_message).toMatch(/85%/);
+      expect(agentChatService.createSession).not.toHaveBeenCalled();
+
+      usedPercent = 40;
+      await opened("open-2", 2);
+      await vi.waitFor(() => expect(agentChatService.createSession).toHaveBeenCalledTimes(1));
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it("caps an event rule with no retry limit per hour, and leaves the reason in run history", async () => {
+    const rule = guardRule({
+      id: "every-pr",
+      name: "Every PR",
+      triggers: [{ type: "github.pr_opened" }],
+      trigger: { type: "github.pr_opened" },
+      execution: { kind: "built-in", builtIn: { actions: [{ type: "predict-conflicts", condition: "false" }] } },
+    });
+    const { service, runs } = createGuardService(rule);
+    try {
+      for (let index = 1; index <= EVENT_RULE_DEFAULT_RUNS_PER_HOUR + 2; index += 1) {
+        await service.dispatchIngressTrigger({
+          source: "github-polling",
+          eventKey: `open-${index}`,
+          triggerType: "github.pr_opened",
+          repo: "acme/app",
+          pr: { number: index, title: `PR ${index}`, repo: "acme/app" },
+        });
+      }
+      await vi.waitFor(() => {
+        const all = runs();
+        expect(all.filter((run) => run.status === "succeeded")).toHaveLength(EVENT_RULE_DEFAULT_RUNS_PER_HOUR);
+        // One cancelled row per reason per hour, not one per skipped trigger.
+        const cancelled = all.filter((run) => run.status === "cancelled");
+        expect(cancelled).toHaveLength(1);
+        expect(cancelled[0]?.error_message).toMatch(/last hour/);
+      });
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it("skips a schedule fire while the rule's last run is still going instead of queueing a backlog", async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-automation-busy-"));
+    const db = await openFreshKvDb(path.join(tempRoot, "ade.db"), createLogger());
+    db.run(
+      "insert into projects(id, root_path, display_name, default_base_ref, created_at, last_opened_at) values (?, ?, ?, ?, ?, ?)",
+      ["proj", "/tmp", "Test", "main", new Date().toISOString(), new Date().toISOString()],
+    );
+    let fire: ((scheduledAt?: Date | string) => void) | null = null;
+    const cronScheduler = {
+      validate: vi.fn(() => true),
+      schedule: vi.fn((_expression: string, callback: (scheduledAt?: Date | string) => void) => {
+        fire = callback;
+        return { stop: vi.fn() };
+      }),
+    };
+    const rule = guardRule({
+      id: "every-five",
+      name: "Every five minutes",
+      triggers: [{ type: "schedule", cron: "*/5 * * * *" }],
+      trigger: { type: "schedule", cron: "*/5 * * * *" },
+      execution: { kind: "agent-session", session: {} },
+      prompt: "Check things.",
+    });
+    let finishTurn: () => void = () => {};
+    const agentChatService = {
+      createSession: vi.fn(async () => ({ id: "slow-chat" })),
+      runSessionTurn: vi.fn(() => new Promise((resolve) => {
+        finishTurn = () => resolve({ outputText: "Done." });
+      })),
+    };
+    const logger = createLogger();
+    const info = vi.spyOn(logger, "info");
+    const service = createAutomationService({
+      db,
+      logger,
+      projectId: "proj",
+      projectRoot: "/tmp",
+      laneService: {
+        list: async () => [{ id: "lane-primary", laneType: "primary" }],
+        getLaneWorktreePath: () => "/tmp",
+        getLaneBaseAndBranch: () => ({ baseRef: "main", branchRef: "main", worktreePath: "/tmp" }),
+      } as any,
+      projectConfigService: {
+        get: () => ({ trust: { sharedHash: "", localHash: "" }, local: { automations: [rule] }, effective: { automations: [rule], providerMode: "guest" } }),
+      } as any,
+      agentChatService: agentChatService as any,
+      cronScheduler,
+    });
+    const busySkips = () => info.mock.calls.filter(([event]) => event === "automations.schedule.skipped_busy").length;
+    try {
+      expect(fire).not.toBeNull();
+      fire!(new Date("2026-07-30T13:00:00.000Z"));
+      await vi.waitFor(() => expect(agentChatService.runSessionTurn).toHaveBeenCalledTimes(1));
+      // Two more slots arrive while the first run is still in its turn.
+      fire!(new Date("2026-07-30T13:05:00.000Z"));
+      fire!(new Date("2026-07-30T13:10:00.000Z"));
+      await vi.waitFor(() => expect(busySkips()).toBe(2));
+      finishTurn();
+      await vi.waitFor(() => expect(db.all("select id from automation_runs where status = 'succeeded'")).toHaveLength(1));
+      expect(agentChatService.createSession).toHaveBeenCalledTimes(1);
+      expect(db.all("select id from automation_runs")).toHaveLength(1);
+    } finally {
+      service.dispose();
+      db.close();
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("filters a comment rule on the comment's author, not the PR's", () => {
+    const trigger = {
+      triggerType: "github.pr_commented" as const,
+      author: "daex-user",
+      pr: { number: 3, title: "Fix", author: "teammate" },
+    };
+    expect(triggerMatches({ type: "github.pr_commented", authors: ["teammate"] }, trigger, undefined, undefined)).toBe(false);
+    expect(triggerMatches({ type: "github.pr_commented", authors: ["daex-user"] }, trigger, undefined, undefined)).toBe(true);
+  });
 });

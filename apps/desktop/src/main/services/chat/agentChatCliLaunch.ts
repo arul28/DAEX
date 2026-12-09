@@ -46,6 +46,19 @@ export type AgentChatCliLaunchDeps = {
    * has no chat service; the CLI then runs on the machine's own login.
    */
   pickAccount?: (provider: string, modelId: string | null) => string | null | undefined;
+  /**
+   * Optional launch-boundary quota gate invoked after proxy preparation and
+   * provider login resolution settle the final account, right before the PTY
+   * is created, so unattended launches never run on an unchecked fallback login.
+   */
+  verifyResolvedLaunchQuota?: (resolved: {
+    provider: string;
+    modelId: string | null;
+    presetId: string | null;
+    credentialId: string | null;
+    instanceId: string | null;
+    presetActive: boolean;
+  }) => void;
 };
 
 function resolveLaneWorktreePath(
@@ -131,16 +144,15 @@ export async function launchAgentChatCli(
     .map((issue) => issue?.id)
     .filter((id): id is string => typeof id === "string" && id.length > 0);
 
-  // A named account (`--instance`) wins. Otherwise the session starts where a
-  // new chat would, and its resume metadata keeps that account until it ends.
-  // A harness preset or a stored key brings its own sign-in, so no account is
-  // picked for it.
-  const namedInstanceId = typeof arg.instanceId === "string" ? arg.instanceId.trim() : "";
+  // A harness preset or a stored key brings its own sign-in, so any conflicting
+  // caller-supplied `instanceId` is discarded when a preset plan controls the
+  // launch; otherwise a named account wins, or a new-chat pick runs.
+  const namedInstanceId = presetPlan ? "" : (typeof arg.instanceId === "string" ? arg.instanceId.trim() : "");
   const pickedInstanceId = !namedInstanceId && !presetPlan && !arg.credentialId
     ? deps.pickAccount?.(providerKey, trackedPreset?.model || arg.model || null) ?? null
     : null;
-  const requestedInstanceId = namedInstanceId || pickedInstanceId;
-  let instance = resolveProviderInstanceForLaunch(providerKey, requestedInstanceId);
+  const requestedInstanceId = presetPlan ? null : (namedInstanceId || pickedInstanceId);
+  let instance = presetPlan ? null : resolveProviderInstanceForLaunch(providerKey, requestedInstanceId);
   if (instance?.id && instance.id !== providerKey && !isAdeCloudComputer()) {
     await awaitCliProviderLogin(providerKey, {
       event: "agentChat.launchCli.provider_login",
@@ -152,6 +164,14 @@ export async function launchAgentChatCli(
     // balance never double-counts this launch.
     instance = resolveProviderInstanceForLaunch(providerKey, requestedInstanceId);
   }
+  deps.verifyResolvedLaunchQuota?.({
+    provider: providerKey,
+    modelId: trackedPreset?.model || arg.model || null,
+    presetId: arg.presetId ?? null,
+    credentialId: arg.credentialId ?? null,
+    instanceId: instance?.id ?? null,
+    presetActive: Boolean(presetPlan),
+  });
   const presetTarget = arg.presetId
     ? readPresetLaunchTarget(arg.presetId, resolveMachineAdeDir())
     : null;

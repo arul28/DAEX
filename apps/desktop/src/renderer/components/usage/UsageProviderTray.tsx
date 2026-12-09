@@ -8,21 +8,33 @@ import type {
   UsageWindow,
 } from "../../../shared/types";
 import { usageProviderAccountUrl } from "../../../shared/types";
-import type { ThemeId } from "../../state/appStore";
+import { BRAND } from "../../../shared/brand";
+import { type ThemeId, useAppStore } from "../../state/appStore";
 import { cn } from "../ui/cn";
 import { Banner } from "../ui/notice";
 import { providerColor } from "./providerColors";
 import { ProviderMark, UsageAccountRow } from "./UsageAccountRow";
-import { USAGE_TEXT } from "./usageDesign";
+import { USAGE_NUMERIC_CLASS, USAGE_TEXT } from "./usageDesign";
 import {
   type AccountLimitRow,
   type UsageAccountView,
   buildAccountRows,
 } from "./usageLimitModel";
+import { useUsageMachineName } from "./usageMachineNames";
 import { humanizeProvider } from "./usageProviderNames";
 import { openProviderSettings, providerSourceLine } from "./UsageProviderTile";
 import type { UsageRefreshOutcome } from "./useUsageSnapshot";
 import { formatUpdatedAge } from "./usageWindowFormat";
+import { formatTokens } from "../../lib/format";
+import {
+  formatTurnUsageShare,
+  openTurnUsageSession,
+  turnUsageMachineSplitLine,
+  turnUsageRowTokens,
+  turnUsageSessionLabel,
+  turnUsageSessionMarks,
+  useTurnUsageSummary,
+} from "./turnUsageRows";
 
 const STALE_READING_MS = 10 * 60_000;
 
@@ -226,6 +238,82 @@ function renderEmptyTrayFooter(
   return <div className="usage-footnote px-1.5">Waiting for the first reading</div>;
 }
 
+const TRAY_TOP_SESSIONS = 4;
+
+/**
+ * The tray's "Top usage · 7d": which computers and which chats used this
+ * provider. Read once when the tray opens, never on a collapsed popover.
+ */
+function ProviderUsageAttribution({ provider, onNavigate }: { provider: UsageProvider; onNavigate?: () => void }) {
+  const machineName = useUsageMachineName();
+  const projectBindingKey = useAppStore(
+    (state) => `${state.project?.rootPath ?? ""}:${state.projectBinding?.rootPath ?? ""}`,
+  );
+  const { summary } = useTurnUsageSummary({
+    provider,
+    days: 7,
+    groupBy: "session",
+    limit: TRAY_TOP_SESSIONS + 1,
+  }, projectBindingKey, { clearOnReload: true });
+
+  if (!summary?.available) return null;
+  const machineLine = turnUsageMachineSplitLine(summary.machines, machineName);
+  const rows = summary.rows.filter((row) => row.turns > 0).slice(0, TRAY_TOP_SESSIONS);
+  if (!machineLine && rows.length === 0) return null;
+  return (
+    <div className="mx-1.5 mt-1 flex min-w-0 flex-col gap-px border-t border-[color:var(--kit-rule)] pt-1.5" data-usage-attribution={provider}>
+      <div className="flex min-w-0 items-baseline gap-2 px-1.5">
+        <span className={cn(USAGE_TEXT.micro, "font-medium text-fg")}>Top usage · 7d</span>
+        {machineLine ? (
+          <span className="min-w-0 truncate text-[10.5px] text-[color:var(--kit-text-3)]" title={machineLine}>{machineLine}</span>
+        ) : null}
+      </div>
+      {rows.length === 0 ? (
+        <div className="usage-footnote px-1.5">No {BRAND.NAME} chats on this computer used {humanizeProvider(provider)} in the last 7 days.</div>
+      ) : rows.map((row) => {
+        const label = turnUsageSessionLabel(row);
+        const openable = Boolean(row.inProject && row.sessionId);
+        const content = (
+          <>
+            <span className="flex min-w-0 items-center gap-1.5">
+              <span className="min-w-0 truncate text-[11.5px] text-fg">{label}</span>
+              {turnUsageSessionMarks(row).map((mark) => (
+                <span key={mark.key} className="kit-tag flex-none" data-tone={mark.tone} title={mark.title}>{mark.label}</span>
+              ))}
+            </span>
+            <span className={cn(USAGE_NUMERIC_CLASS, "flex-none text-right text-[10.5px] text-[color:var(--kit-text-3)]")}>
+              {row.turns} {row.turns === 1 ? "turn" : "turns"}
+            </span>
+            <span className={cn(USAGE_NUMERIC_CLASS, "flex-none text-right text-[11px] text-[color:var(--kit-text-2)]")}>
+              {formatTokens(turnUsageRowTokens(row))}
+            </span>
+            <span className={cn(USAGE_NUMERIC_CLASS, "w-8 flex-none text-right text-[11px] text-fg")}>
+              {formatTurnUsageShare(row.shareOfTokens)}
+            </span>
+          </>
+        );
+        const rowClass = "grid min-w-0 grid-cols-[minmax(0,1fr)_auto_auto_auto] items-center gap-2 rounded-md px-1.5 py-[3px] text-left";
+        return openable ? (
+          <button
+            key={row.sessionId ?? label}
+            type="button"
+            className={cn(rowClass, "transition-colors duration-100 hover:bg-[color:var(--kit-hover)]")}
+            title={`Open ${label}`}
+            onClick={() => {
+              onNavigate?.();
+              openTurnUsageSession(row);
+            }}
+          >
+            {content}
+          </button>
+        ) : (
+          <div key={row.sessionId ?? label} className={rowClass}>{content}</div>
+        );
+      })}
+    </div>
+  );
+}
+
 export function ProviderDetailTray({
   id,
   provider,
@@ -354,6 +442,7 @@ export function ProviderDetailTray({
         {rows.length === 0
           ? renderEmptyTrayFooter(dim, Boolean(statusNotice), dismissed, status, handleOpenSettings)
           : null}
+        {dim ? null : <ProviderUsageAttribution provider={provider} onNavigate={onNavigate} />}
       </div>
     </div>
   );

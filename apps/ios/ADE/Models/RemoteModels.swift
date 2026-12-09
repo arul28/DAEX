@@ -10054,6 +10054,124 @@ struct MobileAdeUsageCostBreakdown: Decodable, Equatable {
   }
 }
 
+/// One row from `usage.getTurnUsageSummary` (`groupBy: "session"`).
+struct MobileAdeTurnUsageSummaryRow: Decodable, Equatable, Identifiable {
+  var id: String { sessionId ?? "\(provider):\(model ?? "unknown"):\(turns):\(inputTokens):\(outputTokens)" }
+  var provider: String
+  var model: String?
+  var turns: Int
+  var inputTokens: Int
+  var outputTokens: Int
+  var cacheReadTokens: Int
+  var cacheWriteTokens: Int
+  var apiEquivalentUsd: Double
+  var pricedTurns: Int
+  var sessionId: String?
+  var laneId: String?
+  var sessionTitle: String?
+  var inProject: Bool
+  var surface: String?
+  var identityKey: String?
+  var isSubagent: Bool
+  var longContextTurns: Int
+  var shareOfTokens: Double?
+  var lastAt: String?
+
+  private enum CodingKeys: String, CodingKey {
+    case provider, model, turns, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens
+    case apiEquivalentUsd, pricedTurns, sessionId, laneId, sessionTitle, inProject, surface
+    case identityKey, isSubagent, longContextTurns, shareOfTokens, lastAt
+  }
+
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    provider = try container.decode(String.self, forKey: .provider)
+    model = try container.decodeIfPresent(String.self, forKey: .model)
+    turns = try container.decodeIfPresent(Int.self, forKey: .turns) ?? 0
+    inputTokens = try container.decodeIfPresent(Int.self, forKey: .inputTokens) ?? 0
+    outputTokens = try container.decodeIfPresent(Int.self, forKey: .outputTokens) ?? 0
+    cacheReadTokens = try container.decodeIfPresent(Int.self, forKey: .cacheReadTokens) ?? 0
+    cacheWriteTokens = try container.decodeIfPresent(Int.self, forKey: .cacheWriteTokens) ?? 0
+    apiEquivalentUsd = try container.decodeIfPresent(Double.self, forKey: .apiEquivalentUsd) ?? 0
+    pricedTurns = try container.decodeIfPresent(Int.self, forKey: .pricedTurns) ?? 0
+    sessionId = try container.decodeIfPresent(String.self, forKey: .sessionId)
+    laneId = try container.decodeIfPresent(String.self, forKey: .laneId)
+    sessionTitle = try container.decodeIfPresent(String.self, forKey: .sessionTitle)
+    inProject = try container.decodeIfPresent(Bool.self, forKey: .inProject) ?? false
+    surface = try container.decodeIfPresent(String.self, forKey: .surface)
+    identityKey = try container.decodeIfPresent(String.self, forKey: .identityKey)
+    isSubagent = try container.decodeIfPresent(Bool.self, forKey: .isSubagent) ?? false
+    longContextTurns = try container.decodeIfPresent(Int.self, forKey: .longContextTurns) ?? 0
+    shareOfTokens = try container.decodeIfPresent(Double.self, forKey: .shareOfTokens)
+    lastAt = try container.decodeIfPresent(String.self, forKey: .lastAt)
+  }
+
+  var totalTokens: Int {
+    inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens
+  }
+
+  var displayTitle: String {
+    if let title = sessionTitle, !title.isEmpty { return title }
+    let shortId = String((sessionId ?? "").prefix(8))
+    let kind: String
+    if identityKey == "cto" {
+      kind = "CTO chat"
+    } else if isSubagent {
+      kind = "Subagent"
+    } else if surface == "automation" {
+      kind = "Automation run"
+    } else if inProject {
+      kind = "Untitled chat"
+    } else {
+      kind = "Chat in another project"
+    }
+    return shortId.isEmpty ? kind : "\(kind) · \(shortId)"
+  }
+
+  var isLongContextHeavy: Bool {
+    turns > 0 && Double(longContextTurns) / Double(turns) > 0.25
+  }
+}
+
+/// One computer's share of tokens in a `usage.getTurnUsageSummary` window.
+struct MobileAdeTurnUsageMachineShare: Decodable, Equatable, Identifiable {
+  var id: String { machineKey }
+  var machineKey: String
+  var machineName: String
+  var isLocal: Bool
+  var totalTokens: Int
+  var apiEquivalentUsd: Double
+  var shareOfTokens: Double
+}
+
+/// `usage.getTurnUsageSummary`: per-session usage attribution and cross-machine share.
+struct MobileAdeTurnUsageLedgerSummary: Decodable, Equatable {
+  var available: Bool
+  var since: String
+  var until: String
+  var turns: Int
+  var groupBy: String
+  var rows: [MobileAdeTurnUsageSummaryRow]
+  var machines: [MobileAdeTurnUsageMachineShare]
+  var omittedRows: Int?
+
+  private enum CodingKeys: String, CodingKey {
+    case available, since, until, turns, groupBy, rows, machines, omittedRows
+  }
+
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    available = try container.decodeIfPresent(Bool.self, forKey: .available) ?? false
+    since = try container.decodeIfPresent(String.self, forKey: .since) ?? ""
+    until = try container.decodeIfPresent(String.self, forKey: .until) ?? ""
+    turns = try container.decodeIfPresent(Int.self, forKey: .turns) ?? 0
+    groupBy = try container.decodeIfPresent(String.self, forKey: .groupBy) ?? "session"
+    rows = (try? container.decode(ADELossyArray<MobileAdeTurnUsageSummaryRow>.self, forKey: .rows))?.wrappedValue ?? []
+    machines = (try? container.decode(ADELossyArray<MobileAdeTurnUsageMachineShare>.self, forKey: .machines))?.wrappedValue ?? []
+    omittedRows = try container.decodeIfPresent(Int.self, forKey: .omittedRows)
+  }
+}
+
 /// `usage.getModelDetail`: one model's cost, cache hit rate, trend, split and price.
 struct MobileAdeUsageModelDetailDay: Codable, Equatable, Identifiable {
   var id: String { date }

@@ -888,6 +888,56 @@ describe("buildTurnUsageLedgerSummary", () => {
     expect(summary.burnRates).toEqual([expect.objectContaining({ observedTurns: 1, observedUsd: 20, usdPerPercent: 1 })]);
   });
 
+  it("ranks one provider's chats by session with role, long-context turns, and shares taken before the limit", async () => {
+    const store = createTurnUsageLedgerStore({ dir, nowMs: now });
+    const codex = { provider: "codex", accountKey: "codex:work", requestedModel: "gpt-5.5" } as const;
+    // A scout's chat: two turns, one past the 272k OpenAI long-context tier.
+    store.appendTurn(row({ ...codex, sessionId: "cto", turnId: "c1", identityKey: "cto", surface: "work", laneId: "lane-cto", inputTokens: 600, apiEquivalentUsd: 6, contextTokens: 300_000 }));
+    store.appendTurn(row({ ...codex, sessionId: "cto", turnId: "c2", identityKey: "cto", surface: "work", laneId: "lane-cto", inputTokens: 200, apiEquivalentUsd: 2, contextTokens: 100_000 }));
+    // A delegated worker in another project.
+    store.appendTurn(row({ ...codex, sessionId: "worker", turnId: "w1", parentSessionId: "cto", inputTokens: 150, apiEquivalentUsd: 1.5 }));
+    store.appendTurn(row({ ...codex, sessionId: "small", turnId: "s1", inputTokens: 50, apiEquivalentUsd: 0.5 }));
+    // Filtered out: another provider, another account, and a turn before the window.
+    store.appendTurn(row({ sessionId: "claude-chat", turnId: "x1", inputTokens: 9_999, apiEquivalentUsd: 99 }));
+    store.appendTurn(row({ ...codex, accountKey: "codex:home", sessionId: "home", turnId: "h1", inputTokens: 9_999, apiEquivalentUsd: 99 }));
+    store.appendTurn(row({ ...codex, sessionId: "early", turnId: "e1", at: new Date(T0 - 60_000).toISOString(), inputTokens: 9_999, apiEquivalentUsd: 99 }));
+    const ledger = createTurnUsageLedger({ store, nowMs: now });
+
+    const summary = await buildTurnUsageLedgerSummary(
+      ledger,
+      { provider: "codex", accountId: "codex:work", sinceMs: T0 - 1_000, groupBy: "session", limit: 2 },
+      T0 + 1_000,
+      { sessionInfo: (id) => (id === "cto" ? { title: "Scout", laneId: "lane-cto" } : null) },
+    );
+
+    expect(summary).toMatchObject({ available: true, groupBy: "session", turns: 4, omittedRows: 1, since: new Date(T0 - 1_000).toISOString() });
+    expect(summary.rows).toEqual([
+      expect.objectContaining({
+        sessionId: "cto",
+        sessionTitle: "Scout",
+        inProject: true,
+        laneId: "lane-cto",
+        identityKey: "cto",
+        isSubagent: false,
+        model: "gpt-5.5",
+        turns: 2,
+        longContextTurns: 1,
+        apiEquivalentUsd: 8,
+        shareOfTokens: 0.8,
+        shareOfUsd: 0.8,
+      }),
+      expect.objectContaining({
+        sessionId: "worker",
+        sessionTitle: null,
+        inProject: false,
+        isSubagent: true,
+        orchestrationParentSessionId: "cto",
+        longContextTurns: 0,
+        shareOfTokens: 0.15,
+      }),
+    ]);
+  });
+
   it("clamps days and recent, falls back to the default grouping, and answers unavailable without a ledger", async () => {
     const summary = await buildTurnUsageLedgerSummary(null, { days: 500, recent: 9_999, groupBy: "lane" as never }, T0);
     expect(summary).toMatchObject({ available: false, turns: 0, rows: [], burnRates: [], groupBy: "provider_account_model" });

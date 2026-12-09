@@ -20,6 +20,7 @@ brain's project scope, and by desktop main when it hosts a project):
 | File | Owns |
 |---|---|
 | `automationService.ts` | Rule CRUD, dispatch, cron, file watching, queue, run history, confidence, ingress cursors, deferred lane cleanup, `lane.merged`. Scheduled fires claim a row in machine-local `automation_schedule_occurrences`, so runtimes sharing a database elect one executor. |
+| `automationRunawayGuard.ts` | Self-loop/echo suppression, default rolling hourly/daily/per-entity ceilings, and the weekly-quota brake for unattended automation runs. |
 | `automationRuleAccountStore.ts`, `automationRuleAccountSync.ts` | Rules that follow the account. |
 | `automationCloudRegistrar.ts` | Sends DAEX Cloud-homed rules to the server. |
 | `automationPlannerService.ts` | Natural-language authoring through a Claude or Codex planner subprocess. |

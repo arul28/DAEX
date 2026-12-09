@@ -3160,6 +3160,7 @@ export type SyncRemoteCommandAction =
   | "usage.getCostBreakdown"
   | "usage.getModelDetail"
   | "usage.getModelCatalog"
+  | "usage.getTurnUsageSummary"
   | "usage.getModelPriceOverrides"
   | "usage.setModelPriceOverride"
   | "proxy.status"

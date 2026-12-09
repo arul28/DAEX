@@ -43,14 +43,14 @@ to the scout's machine or start work (`cto.ensureSession`, `cto.getState`, and
 | `.../cto/ctoMemoryArchive.ts`, `ctoMemoryArchiveOps.ts` | [The archive](#the-archive) (`.ade/cto/archive.db`, FTS5) and its import, search and recall. |
 | `.../cto/ctoStory.ts`, `ctoStoryUpdater.ts` | [The story so far](#the-story-so-far): pure planning and the background updater. |
 | `.../cto/ctoAccountCopyService.ts`, `ctoArchiveCopy.ts`, `ctoArchiveCopySync.ts` | The account copy (vault kind `cto_copy`), `homeGate`, and the archive inside the copy. |
-| `.../cto/ctoStallJudge.ts`, `ctoStallJudgeHost.ts`, `ctoChildReports.ts`, `ctoRemoteChildren.ts` | [Stuck children](#stuck-children-and-waiting-on-you), "Waiting on you", and the record of chats the CTO started on other machines. |
+| `.../cto/ctoStallJudge.ts`, `ctoStallJudgeHost.ts`, `ctoSpawnGuard.ts`, `ctoChildReports.ts`, `ctoRemoteChildren.ts` | [Stuck children](#stuck-children-and-waiting-on-you), CTO spawn/lane guardrails, "Waiting on you", and the record of chats the CTO started on other machines. |
 | `.../cto/ctoOrphanReports.ts` | [Reports from a chat the CTO did not start](#reports-from-a-chat-the-cto-did-not-start). |
 | `.../cto/ctoChatFollows.ts`, `apps/desktop/src/main/services/ai/tools/ctoFollowTools.ts` | [Following chats it did not start](#following-chats-it-did-not-start) (`followChat`). |
 | `.../cto/ctoPromptContent.ts`, `ctoLivePullRequests.ts` | The capability manifest and opening turn; open PRs for the project status. |
 | `.../cto/linear*.ts`, `issueTracker.ts` | Linear plumbing the CTO tools call ([Linear integration](../linear-integration/README.md)). |
 | `apps/desktop/src/main/services/chat/agentChatService.ts` | The session (`ensureIdentitySession`), `refreshCtoProviderThread()`, `onCtoTurnSettled()`, quick replies, quiet ends, `getCtoAttention()`, `readCtoHistory()`. |
 | `.../chat/ctoThreadSettle.ts` | Refresh triggers (`CTO_REFRESH_OCCUPANCY_PCT` = 55), the overflow resend and the account choice. Backups are the fallback chain. |
-| `.../chat/ctoQuietTurn.ts`, `ctoTurnContext.ts`, `providerThreadContinuity.ts`, `sessionTurnHealth.ts` | Quiet-turn state, small pure helpers, which provider thread the next send lands on, turn health. |
+| `.../chat/ctoQuietTurn.ts`, `ctoTurnContext.ts`, `providerThreadContinuity.ts`, `sessionTurnHealth.ts`, `agentSpawnGuard.ts` | Quiet-turn state, small pure helpers, which provider thread the next send lands on, turn health, and app-wide agent spawn/lane limits. |
 | `.../chat/chatScheduledWorkScheduler.ts`, `scheduledWorkCheck.ts` | Routines (scheduled work), pause / run now, routine checks. |
 | `apps/desktop/src/main/services/ai/tools/ctoOperatorTools.ts`, `ctoToolPacks.ts`, `ctoExecutionLane.ts`, `ctoCrossMachine*.ts`, `universalTools.ts` | The CTO's tools, the pack list, where `spawnChat` runs, cross-machine tools, `recordDiscovery`. |
 | `apps/desktop/src/renderer/components/cto/` | The `/cto` page (`CtoPage.tsx`), header, side panel, library, routines, open work, Waiting on you, welcome, account-copy view, settings, memory panel, avatar (`avatar/`), hooks. |

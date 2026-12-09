@@ -848,6 +848,61 @@ describe("createAgentChatService", () => {
       ]));
     });
 
+    // Lifting the stop restarts the goal: on a chat nobody watches, or an
+    // account nearly out of its week, that is how a weekly quota was drained.
+    it.each([
+      { label: "an automation chat", surface: "automation" as const, percentUsed: 10, notice: "does not restart goals on chats that run unattended" },
+      { label: "an account at 90% of its week", surface: undefined, percentUsed: 90, notice: "little of its weekly usage left" },
+    ])("keeps Codex's goal budget stop on $label", async ({ surface, percentUsed, notice }) => {
+      const events: AgentChatEventEnvelope[] = [];
+      const { service } = createService({
+        onEvent: (event: AgentChatEventEnvelope) => events.push(event),
+        getAccountUsage: () => ({
+          getUsageSnapshot: () => ({
+            accounts: [],
+            windows: [{ provider: "codex", windowType: "weekly", percentUsed, resetsAt: "2026-12-10T00:00:00.000Z" }],
+          }),
+          resolveBalancedInstance: () => null,
+          peekBalancedInstance: () => null,
+          getAccountBalanceLoad: () => new Map(),
+        }),
+      });
+      const session = await service.createSession({
+        laneId: "lane-1",
+        provider: "codex",
+        model: "gpt-5.5",
+        ...(surface ? { surface } : {}),
+      });
+      await service.sendMessage({ sessionId: session.id, text: "Start working." }, { awaitDispatch: true });
+      await waitForEvent(
+        events,
+        (event): event is AgentChatEventEnvelope =>
+          event.event.type === "status" && event.event.turnStatus === "started" && event.event.turnId === "turn-1",
+      );
+      mockState.codexRequestPayloads = [];
+      const stopped = {
+        jsonrpc: "2.0",
+        method: "thread/goal/updated",
+        params: {
+          threadId: "thread-1",
+          turnId: "turn-1",
+          goal: { objective: "Ship CLI parity", status: "budgetLimited", tokenBudget: 5000, tokensUsed: 5000, timeUsedSeconds: 90, createdAt: 1_760_000_000, updatedAt: 1_760_000_001 },
+        },
+      };
+      mockState.emitCodexPayload(stopped);
+      mockState.emitCodexPayload(stopped);
+
+      await vi.waitFor(() => {
+        expect(events.some((event) => event.event.type === "codex_goal_updated" && event.event.goal?.status === "budget_limited")).toBe(true);
+      });
+      expect(mockState.codexRequestPayloads.some((payload) => payload.method === "thread/goal/set")).toBe(false);
+      const notices = events.filter((event) => event.event.type === "system_notice" && String(event.event.message).includes("Goal paused at Codex's token budget"));
+      expect(notices).toHaveLength(1);
+      expect(String((notices[0]!.event as { message?: string }).message)).toContain(notice);
+      expect(readPersistedChatState(session.id).codexGoal).toMatchObject({ status: "budget_limited", tokenBudget: 5000 });
+      service.forceDisposeAll();
+    });
+
     it("backs off automatic Codex goal budget clearing after app-server failures", async () => {
       const nowSpy = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
       mockState.delayedCodexMethods.add("thread/goal/set");

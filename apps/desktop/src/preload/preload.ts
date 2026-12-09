@@ -1165,6 +1165,8 @@ import type {
   GithubContributionCalendar,
   GetAdeUsageStatsArgs,
   GetAdeUsageCostBreakdownArgs,
+  GetTurnUsageSummaryArgs,
+  AdeTurnUsageLedgerSummary,
   GetAdeUsageModelDetailArgs,
   SetAdeUsageModelPriceArgs,
   AdeUsageCostBreakdown,
@@ -8763,6 +8765,16 @@ const adeBridge = {
     ): Promise<{ catalog: UserModelCatalog } | null> =>
       callPinnedOrBoundRuntimeActionOr<{ catalog: UserModelCatalog } | null>(
         pin, "usage", "getModelCatalog", { args }, async () => null,
+      ),
+    // Where a provider's tokens went: the ledger grouped by chat, provider,
+    // or model, plus each computer's share. No local IPC: the ledger lives in
+    // the runtime, so without one there is nothing to read.
+    getTurnUsageSummary: async (
+      args: GetTurnUsageSummaryArgs = {},
+      pin?: OpenProjectBinding | null,
+    ): Promise<AdeTurnUsageLedgerSummary | null> =>
+      callPinnedOrBoundRuntimeActionOr<AdeTurnUsageLedgerSummary | null>(
+        pin, "usage", "getTurnUsageSummary", { args }, async () => null,
       ),
     // Machine-level (this computer's `gh` login), so main answers it directly.
     getGithubContributions: async (): Promise<GithubContributionCalendar | null> =>

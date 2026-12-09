@@ -5247,6 +5247,8 @@ export type AgentChatCreateArgs = PersonalAttachmentRootsField & {
   personalProfile?: AgentChatPersonalProfile;
   automationId?: string | null;
   automationRunId?: string | null;
+  /** Set by a cross-machine unattended CTO spawn so the destination machine enforces its own weekly-quota brake. */
+  unattendedRemoteSpawn?: boolean;
   openInUi?: boolean;
   requestedCwd?: string;
   runtimeMode?: AgentChatRuntimeMode;
@@ -5575,6 +5577,8 @@ export type AgentChatHandoffArgs = {
   targetLaneId?: string | null;
   /** Optional user-authored note appended to the handoff prompt. Blank notes are ignored. */
   handoffNote?: string | null;
+  /** Optional provider instance to pin for brief or cross-provider handoffs (native forks always stay on the source account). */
+  targetInstanceId?: string | null;
   /**
    * Fork only: keep the conversation through this finished turn and drop the
    * later ones ("Fork from here"). Omitted, or the latest turn, forks the

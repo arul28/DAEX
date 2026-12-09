@@ -25,6 +25,14 @@ import { linearLifecycleToolBuilders } from "./ctoLinearLifecycleTools";
 import { GENERIC_BY_LEVEL, permissionFieldsForLevel, spawnedChatAccess, type PermissionLevel } from "../../../../shared/permissionLadder";
 import type { CtoRemoteChildNote } from "../../cto/ctoRemoteChildren";
 import type { CtoNamedMachine } from "../../cto/ctoStallJudgeHost";
+import {
+  ctoLiveChildren,
+  ctoSpawnRefusal,
+  type CtoSpawnFacts,
+  type CtoSpawnGuard,
+  type CtoSpawnRefusal,
+  type CtoSpawnRequest,
+} from "../../cto/ctoSpawnGuard";
 import { DEFAULT_ADE_TOOL_BUDGET_MS, REMOTE_CALL_ALLOWANCE_MS } from "./toolDeadline";
 import {
   CTO_PROOF_SHOW_LIMIT,
@@ -34,6 +42,7 @@ import {
   type CtoProofBroker,
 } from "../../cto/ctoProofShare";
 import { CLOUD_TIER_IDS, type CloudTierId } from "../../../../shared/cloudTiers";
+import { defaultProviderInstanceId, isProviderInstanceProvider } from "../../../../shared/types/providerInstances";
 import type { ArmChatWaitArgs, ChatWaiter } from "../../../../shared/chatWait";
 import { z } from "zod";
 import { getModelById, resolveModelDescriptor, resolveChatProviderForDescriptor } from "../../../../shared/modelRegistry";
@@ -376,7 +385,7 @@ export interface CtoOperatorToolDeps {
   } | null;
   usageService?: {
     getAdeUsageStats: (args?: any) => Promise<any> | any;
-    getUsageSnapshot: () => Promise<any> | any;
+    getUsageSnapshot: () => Promise<UsageSnapshot | null> | UsageSnapshot | null;
   } | null;
   budgetService?: {
     /** The spend caps in force, what each has spent, and what a chat send gets now. */
@@ -429,6 +438,20 @@ export interface CtoOperatorToolDeps {
   scoutProject?: (() => BotProjectNote) | null;
   /** DAEX Scouts: `listBots`, `askBot`, `createBot`. Absent: those tools answer that scouts are not available here. */
   bots?: CtoBotToolDeps | null;
+  /**
+   * The circuit breaker in front of `spawnChat` and `createLane`: live-spawn
+   * caps, duplicate titles, unattended burst and daily caps, and the
+   * weekly-quota gate (`cto/ctoSpawnGuard.ts`). Absent: no guard (preview).
+   */
+  spawnGuard?: CtoSpawnGuard | null;
+  /** True only while this turn answers a message the person typed. Falls back to `bots.personAskedThisTurn`. */
+  personAskedThisTurn?: (() => boolean) | null;
+  /** Resolves this machine's configured default provider instance id, when available. */
+  resolveDefaultProviderInstanceId?: ((provider: string) => string | null) | null;
+  /** Checks whether an explicit provider instance id still exists on this machine. */
+  providerInstanceExists?: ((provider: string, instanceId: string) => boolean) | null;
+  /** Checks whether a caller-supplied API credential id resolves to a usable stored key on this machine. */
+  hasUsableApiCredential?: ((provider: string, credentialId: string) => boolean) | null;
 }
 
 /**
@@ -437,7 +460,18 @@ export interface CtoOperatorToolDeps {
  * lease and the CLI bridge in `adeRpcServer.ts`, which reads it from the chat
  * service's `ctoScoutToolDeps(sessionId)`).
  */
-export type CtoScoutToolDeps = Pick<CtoOperatorToolDeps, "hasRuntimeProject" | "runtimeProjectOrigin" | "scoutProject" | "bots">;
+export type CtoScoutToolDeps = Pick<
+  CtoOperatorToolDeps,
+  | "hasRuntimeProject"
+  | "runtimeProjectOrigin"
+  | "scoutProject"
+  | "bots"
+  | "spawnGuard"
+  | "personAskedThisTurn"
+  | "resolveDefaultProviderInstanceId"
+  | "providerInstanceExists"
+  | "hasUsableApiCredential"
+>;
 
 /** What the scout tools need from the host (the chat service and the scouts registry). */
 export type CtoBotToolDeps = {
@@ -1002,6 +1036,93 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
   };
 
   /**
+   * The spawn guard's read of now: the CTO's live children and lanes here,
+   * and the usage snapshot. A read that fails counts as nothing found, so a
+   * broken read never blocks work; the kv counts still hold.
+   */
+  const spawnGuardFacts = async (withUsage: boolean): Promise<CtoSpawnFacts> => {
+    const read = async <T>(what: string, fn: () => Promise<T> | T, fallback: T): Promise<T> => {
+      try {
+        return await fn();
+      } catch (error) {
+        deps.logger.warn("cto.spawn_guard.read_failed", { what, error: getErrorMessage(error) });
+        return fallback;
+      }
+    };
+    const [chats, lanes, usage] = await Promise.all([
+      read("chats", () => deps.listChats(undefined, { includeIdentity: false, includeArchived: false }), [] as AgentChatSessionSummary[]),
+      read("lanes", async () => await deps.laneService.list({ includeArchived: false, includeStatus: false }), null),
+      withUsage && deps.usageService
+        ? read("usage", async () => await deps.usageService!.getUsageSnapshot(), null)
+        : Promise.resolve(null),
+    ]);
+    const primaryLaneIds = new Set<string>([deps.defaultLaneId, ...(lanes ?? []).filter((lane) => lane.laneType === "primary").map((lane) => lane.id)]);
+    const personAsked = deps.personAskedThisTurn ?? deps.bots?.personAskedThisTurn ?? null;
+    return {
+      liveChildren: ctoLiveChildren({
+        ctoSessionId: deps.currentSessionId,
+        chats,
+        settled: (sessionId) => Boolean(readSessionLifecycle(deps, sessionId)?.settledAt),
+        primaryLaneIds,
+        nowMs: Date.now(),
+      }),
+      liveLanes: lanes?.map((lane) => ({ id: lane.id, name: lane.name, createdAtMs: Date.parse(lane.createdAt) })) ?? null,
+      personAskedThisTurn: personAsked ? personAsked() : null,
+      usage,
+    };
+  };
+
+  /**
+   * Runs one spawn through the guard: atomically reserves capacity across
+   * overlapping tool calls, counts any created chat or lane even if kickoff
+   * later fails, and releases the reservation if nothing was created.
+   */
+  const guardedSpawn = async (
+    request: CtoSpawnRequest,
+    spawn: (admission: { unattended: boolean; noteCreatedLane: (laneId: string) => void }) => Promise<Record<string, unknown>>,
+  ): Promise<Record<string, unknown> | CtoSpawnRefusal> => {
+    const guard = deps.spawnGuard;
+    let newlyCreatedLaneId: string | null = null;
+    const noteCreatedLane = (id: string): void => {
+      const trimmed = id.trim();
+      if (trimmed) newlyCreatedLaneId = trimmed;
+    };
+    if (!guard) return await spawn({ unattended: false, noteCreatedLane });
+    const facts = await spawnGuardFacts(request.tool === "spawnChat" && !request.remote && !request.skipQuotaCheck);
+    const reservation = guard.reserve
+      ? guard.reserve({ ctoSessionId: deps.currentSessionId, request, facts })
+      : null;
+    const decision = reservation ?? guard.check({ ctoSessionId: deps.currentSessionId, request, facts });
+    if (!decision.allowed) return ctoSpawnRefusal(decision);
+    try {
+      const result = await spawn({ unattended: decision.unattended, noteCreatedLane });
+      const lane = result.lane && typeof result.lane === "object" ? result.lane as { id?: unknown } : null;
+      const laneId = typeof result.laneId === "string" ? result.laneId : typeof lane?.id === "string" ? lane.id : null;
+      const sessionId = typeof result.sessionId === "string" ? result.sessionId : null;
+      const createdResource = result.success === true || Boolean(sessionId) || Boolean(laneId);
+      const createdNewLane = Boolean(newlyCreatedLaneId && laneId === newlyCreatedLaneId);
+      if (createdResource) {
+        const remote = request.remote || result.adeCloud === true || typeof result.machineId === "string";
+        if (reservation?.allowed) {
+          reservation.commit({ laneId, sessionId, remote, ...(createdNewLane ? { createdNewLane: true } : {}) });
+        } else {
+          guard.recordSpawn({
+            ctoSessionId: deps.currentSessionId,
+            request: { ...request, remote },
+            unattended: decision.unattended,
+            laneId,
+            sessionId,
+            ...(createdNewLane ? { createdNewLane: true } : {}),
+          });
+        }
+      }
+      return result;
+    } finally {
+      if (reservation?.allowed) reservation.release();
+    }
+  };
+
+  /**
    * `machine: "cloud"`: one new ADE Cloud computer for one new lane, through
    * the home brain's `cloud.lane_launch` under this CTO chat's identity, so
    * the approval card (or the agent limits, unattended) decides. Returns as
@@ -1146,47 +1267,62 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
     }),
     budgetMs: ({ machine }) => (isCloudLaneMachine(machine) ? CLOUD_LANE_START_BUDGET_MS : machine ? CREATE_REMOTE_LANE_BUDGET_MS : DEFAULT_ADE_TOOL_BUDGET_MS),
     execute: async ({ name, description, start: rawStart, machine, project, size }) => {
-      try {
-        const start = rawStart ? normalizeLaneStart(rawStart) : null;
-        if (rawStart && !start) throw new Error("start.from \"branch\" needs start.branch.");
-        if (isCloudLaneMachine(machine)) {
-          if (start && start.on !== "remote") throw new Error("A lane on DAEX Cloud starts from the pushed branch: use start.on \"remote\".");
-          if (description !== undefined) throw new Error("A lane on DAEX Cloud takes no description yet. Leave it out.");
-          return await startCloudLane({
-            kind: "lane",
-            prompt: "",
-            laneName: name,
-            title: name,
-            laneConfig: { mode: "new", ...(start ? { start } : {}) },
-          }, size, project);
+      const isCloud = isCloudLaneMachine(machine);
+      let resolvedRemoteTarget: Awaited<ReturnType<typeof remoteMachine>> = null;
+      if (!isCloud) {
+        try {
+          resolvedRemoteTarget = await remoteMachine(machine, project);
+        } catch (error) {
+          return { success: false, error: getErrorMessage(error) };
         }
-        if (size) throw new Error("size is for machine \"cloud\" only.");
-        const target = await remoteMachine(machine, project);
-        if (target) {
-          const lane = await runRemote(target, {
-            domain: "lane",
-            action: "create",
-            args: {
-              name,
-              ...(description !== undefined ? { description } : {}),
-              ...(start ? { start } : {}),
-            },
-            timeoutMs: REMOTE_LANE_CREATE_TIMEOUT_MS,
-          });
-          return { success: true, ...onMachine(target), lane };
-        }
-        const lane = await deps.laneService.create({ name, description, ...(start ? { start } : {}) });
-        return {
-          success: true,
-          lane,
-          ...buildNavigationPayload(buildNavigationSuggestion({
-            surface: "lanes",
-            laneId: lane.id,
-          })),
-        };
-      } catch (error) {
-        return { success: false, error: getErrorMessage(error) };
       }
+      return await guardedSpawn({
+        tool: "createLane",
+        title: name,
+        readOnlyHelper: false,
+        remote: isCloud || Boolean(resolvedRemoteTarget),
+      }, async () => {
+        try {
+          const start = rawStart ? normalizeLaneStart(rawStart) : null;
+          if (rawStart && !start) throw new Error("start.from \"branch\" needs start.branch.");
+          if (isCloud) {
+            if (start && start.on !== "remote") throw new Error("A lane on DAEX Cloud starts from the pushed branch: use start.on \"remote\".");
+            if (description !== undefined) throw new Error("A lane on DAEX Cloud takes no description yet. Leave it out.");
+            return await startCloudLane({
+              kind: "lane",
+              prompt: "",
+              laneName: name,
+              title: name,
+              laneConfig: { mode: "new", ...(start ? { start } : {}) },
+            }, size, project);
+          }
+          if (size) throw new Error("size is for machine \"cloud\" only.");
+          if (resolvedRemoteTarget) {
+            const lane = await runRemote(resolvedRemoteTarget, {
+              domain: "lane",
+              action: "create",
+              args: {
+                name,
+                ...(description !== undefined ? { description } : {}),
+                ...(start ? { start } : {}),
+              },
+              timeoutMs: REMOTE_LANE_CREATE_TIMEOUT_MS,
+            });
+            return { success: true, ...onMachine(resolvedRemoteTarget), lane };
+          }
+          const lane = await deps.laneService.create({ name, description, ...(start ? { start } : {}) });
+          return {
+            success: true,
+            lane,
+            ...buildNavigationPayload(buildNavigationSuggestion({
+              surface: "lanes",
+              laneId: lane.id,
+            })),
+          };
+        } catch (error) {
+          return { success: false, error: getErrorMessage(error) };
+        }
+      });
     },
   }));
 
@@ -1328,170 +1464,239 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
     }),
     budgetMs: ({ machine }) => (isCloudLaneMachine(machine) ? CLOUD_LANE_START_BUDGET_MS : machine ? SPAWN_REMOTE_CHAT_BUDGET_MS : DEFAULT_ADE_TOOL_BUDGET_MS),
     execute: async ({ laneId, modelId, reasoningEffort, title, initialPrompt, permissionMode, droidPermissionMode, spawnKind, openInUi, instanceId, credentialId, machine, project, size, checkBackMinutes }) => {
-      try {
-        // Resolve model: supports full IDs (anthropic/claude-sonnet-5), short IDs (sonnet), and aliases (opus)
-        const rawModelId = modelId?.trim() || null;
-        if (!rawModelId) throw new Error(launchModelRequiredMessage(null, "modelId"));
-        const descriptor = resolveModelDescriptor(rawModelId);
-        const selectedModelId = descriptor?.id ?? rawModelId;
-        const resolved = deriveChatProvider({ modelId: selectedModelId });
-        if (isCloudLaneMachine(machine)) {
-          if (laneId?.trim()) throw new Error("machine \"cloud\" makes a new lane for the chat: leave out laneId.");
-          if (instanceId || credentialId) throw new Error("instanceId and credentialId name this machine's accounts. Leave them out for machine \"cloud\".");
-          const prompt = initialPrompt?.trim();
-          if (!prompt) throw new Error("A chat on DAEX Cloud starts with its first message: pass initialPrompt.");
-          // A chat on another computer can't report back here: it starts as its own chat.
-          return await startCloudLane({
-            kind: "chat",
-            prompt,
-            ...(title?.trim() ? { title: title.trim() } : {}),
-            provider: resolved.provider,
-            ...(selectedModelId ? { modelId: selectedModelId } : {}),
-            chat: {
-              create: {
-                provider: resolved.provider,
-                model: resolved.model ?? "",
-                ...(selectedModelId ? { modelId: selectedModelId } : {}),
-                reasoningEffort: reasoningEffort ?? deps.defaultReasoningEffort ?? null,
-                // The provider's own fields too: the new computer has no parent
-                // chat to read a level from, and the word alone reads differently
-                // per provider.
-                ...(permissionMode !== undefined ? cloudChatAccessFields(resolved.provider, permissionMode) : {}),
-                ...(droidPermissionMode !== undefined ? { droidPermissionMode } : {}),
-                ...(title?.trim() ? { title: title.trim() } : {}),
-                surface: "work",
-                sessionProfile: "workflow",
-              },
-              message: { text: prompt },
-            },
-          }, size, project);
+      // Resolve model: supports full IDs (anthropic/claude-sonnet-5), short IDs (sonnet), and aliases (opus)
+      const rawModelId = modelId?.trim() || null;
+      if (!rawModelId) return { success: false, error: launchModelRequiredMessage(null, "modelId") };
+      const descriptor = resolveModelDescriptor(rawModelId);
+      const selectedModelId = descriptor?.id ?? rawModelId;
+      const resolved = deriveChatProvider({ modelId: selectedModelId });
+      const isLocalReadOnlyHelper = permissionMode === "plan" && !machine?.trim() && !project?.trim();
+      const isCloud = isCloudLaneMachine(machine);
+      let resolvedRemoteTarget: Awaited<ReturnType<typeof remoteMachine>> = null;
+      if (!isCloud && !(isProjectlessScout() && isLocalReadOnlyHelper)) {
+        try {
+          resolvedRemoteTarget = await remoteMachine(machine, project);
+        } catch (error) {
+          return { success: false, error: getErrorMessage(error) };
         }
-        if (size) throw new Error("size is for machine \"cloud\" only.");
-        // A read-only background helper (`permissionMode: "plan"`) with no
-        // remote machine or project runs locally on a projectless scout's own
-        // workspace lane — without creating a new git worktree lane and without
-        // requiring a projectless scout to name a repository. Project-attached
-        // scouts in the bots scope still route to their attached project so the
-        // helper can read that repository (and `spawnRemoteChat` reuses its
-        // primary lane rather than creating a new worktree).
-        const isLocalReadOnlyHelper = permissionMode === "plan" && !machine?.trim() && !project?.trim();
-        let executionLaneId: string;
-        if (isProjectlessScout() && isLocalReadOnlyHelper) {
-          if (laneId?.trim() && laneId.trim() !== deps.defaultLaneId) {
-            throw new Error(
-              "A read-only background helper for a scout without a project runs on your own workspace lane. "
-              + "Omit laneId, or pass project to run inside a repository.",
-            );
+      }
+      const isRemote = isCloud || Boolean(resolvedRemoteTarget);
+      const trimmedLaneId = laneId?.trim() || "";
+      const trimmedCredentialId = credentialId?.trim() || "";
+      const usesApiCredential = !isRemote && Boolean(trimmedCredentialId)
+        && Boolean(deps.hasUsableApiCredential?.(resolved.provider, trimmedCredentialId));
+      // Classify local read-only helpers from the resolved destination and
+      // execution lane — naming the current machine still routes locally and
+      // reuses the primary lane, so it must hit the helper cap too.
+      const reusesLocalPrimaryForPlan = !isRemote && permissionMode === "plan" && !trimmedLaneId;
+      let isPrimaryHelperTarget = !isRemote && permissionMode === "plan" && (
+        reusesLocalPrimaryForPlan || trimmedLaneId === deps.defaultLaneId
+      );
+      if (!isPrimaryHelperTarget && !isRemote && permissionMode === "plan" && trimmedLaneId) {
+        try {
+          const lanes = await deps.laneService.list({ includeArchived: false, includeStatus: false });
+          if (lanes.find((lane) => lane.id === trimmedLaneId)?.laneType === "primary") {
+            isPrimaryHelperTarget = true;
           }
-          executionLaneId = deps.defaultLaneId;
-        } else {
-          const target = await remoteMachine(machine, project);
-          if (target) {
-            return await crossMachine.spawnRemoteChat(target, {
-              laneId,
-              title,
-              initialPrompt,
+        } catch {
+          // Best-effort primary lookup; defaultLaneId check already ran above.
+        }
+      }
+      let resolvedDefaultInstanceId: string | null = null;
+      let resolvedInstanceExists: boolean | null = null;
+      if (!isRemote && !usesApiCredential && isProviderInstanceProvider(resolved.provider)) {
+        resolvedDefaultInstanceId = deps.resolveDefaultProviderInstanceId?.(resolved.provider)
+          ?? defaultProviderInstanceId(resolved.provider);
+        if (instanceId?.trim() && deps.providerInstanceExists) {
+          resolvedInstanceExists = deps.providerInstanceExists(resolved.provider, instanceId.trim());
+        }
+      }
+      return await guardedSpawn({
+        tool: "spawnChat",
+        title: title?.trim() || null,
+        modelId: selectedModelId,
+        provider: resolved.provider,
+        instanceId: instanceId ?? null,
+        defaultInstanceId: resolvedDefaultInstanceId,
+        instanceExists: resolvedInstanceExists,
+        skipQuotaCheck: usesApiCredential,
+        targetLaneId: !isRemote ? (trimmedLaneId || null) : null,
+        // A read-only helper in the CTO's own workspace: no new worktree.
+        readOnlyHelper: isPrimaryHelperTarget,
+        remote: isRemote,
+      }, async ({ unattended, noteCreatedLane }) => {
+        let createdLaneId: string | null = null;
+        let createdSessionId: string | null = null;
+        let createdSessionLaneId: string | null = null;
+        try {
+          if (isCloud) {
+            if (trimmedLaneId) throw new Error("machine \"cloud\" makes a new lane for the chat: leave out laneId.");
+            if (instanceId || credentialId) throw new Error("instanceId and credentialId name this machine's accounts. Leave them out for machine \"cloud\".");
+            const prompt = initialPrompt?.trim();
+            if (!prompt) throw new Error("A chat on DAEX Cloud starts with its first message: pass initialPrompt.");
+            // A chat on another computer can't report back here: it starts as its own chat.
+            return await startCloudLane({
+              kind: "chat",
+              prompt,
+              ...(title?.trim() ? { title: title.trim() } : {}),
               provider: resolved.provider,
-              model: resolved.model,
-              modelId: selectedModelId,
-              reasoningEffort: reasoningEffort ?? deps.defaultReasoningEffort ?? null,
-              permissionMode,
-              droidPermissionMode,
-              ...(instanceId ? { instanceId } : {}),
-              ...(credentialId ? { credentialId } : {}),
-              checkBackMinutes,
-            });
+              ...(selectedModelId ? { modelId: selectedModelId } : {}),
+              chat: {
+                create: {
+                  provider: resolved.provider,
+                  model: resolved.model ?? "",
+                  ...(selectedModelId ? { modelId: selectedModelId } : {}),
+                  reasoningEffort: reasoningEffort ?? deps.defaultReasoningEffort ?? null,
+                  // The provider's own fields too: the new computer has no parent
+                  // chat to read a level from, and the word alone reads differently
+                  // per provider.
+                  ...(permissionMode !== undefined ? cloudChatAccessFields(resolved.provider, permissionMode) : {}),
+                  ...(droidPermissionMode !== undefined ? { droidPermissionMode } : {}),
+                  ...(title?.trim() ? { title: title.trim() } : {}),
+                  surface: "work",
+                  sessionProfile: "workflow",
+                },
+                message: { text: prompt },
+              },
+            }, size, project);
           }
-          executionLaneId = isLocalReadOnlyHelper && !laneId?.trim()
-            ? deps.defaultLaneId
-            : await deps.resolveExecutionLane({
-                requestedLaneId: laneId?.trim() || undefined,
-                purpose: title?.trim() || "implementation chat",
-                freshLaneName: title?.trim() || "implementation chat",
-                freshLaneDescription: "Dedicated implementation lane launched from the CTO coordinator chat.",
-              });
-          // The main checkout takes only a read-only helper; work that may edit goes to a lane of its own.
-          // Without a laneId the resolver made a new lane, so only a named one needs the check.
-          if (laneId?.trim() && permissionMode !== "plan") {
-            const lanes = await deps.laneService.list({ includeArchived: false, includeStatus: false });
-            if (lanes.find((lane) => lane.id === executionLaneId)?.laneType === "primary") {
+          if (size) throw new Error("size is for machine \"cloud\" only.");
+          // A read-only background helper (`permissionMode: "plan"`) with no
+          // remote machine or project runs locally on a projectless scout's own
+          // workspace lane — without creating a new git worktree lane and without
+          // requiring a projectless scout to name a repository. Project-attached
+          // scouts in the bots scope still route to their attached project so the
+          // helper can read that repository (and `spawnRemoteChat` reuses its
+          // primary lane rather than creating a new worktree).
+          let executionLaneId: string;
+          if (isProjectlessScout() && isLocalReadOnlyHelper) {
+            if (trimmedLaneId && trimmedLaneId !== deps.defaultLaneId) {
               throw new Error(
-                "The main checkout takes only a read-only helper (permissionMode \"plan\"). "
-                + "For work that may edit files, leave out laneId so a new lane is made, or pass another lane.",
+                "A read-only background helper for a scout without a project runs on your own workspace lane. "
+                + "Omit laneId, or pass project to run inside a repository.",
               );
             }
+            executionLaneId = deps.defaultLaneId;
+          } else {
+            if (resolvedRemoteTarget) {
+              return await crossMachine.spawnRemoteChat(resolvedRemoteTarget, {
+                laneId,
+                title,
+                initialPrompt,
+                provider: resolved.provider,
+                model: resolved.model,
+                modelId: selectedModelId,
+                reasoningEffort: reasoningEffort ?? deps.defaultReasoningEffort ?? null,
+                permissionMode,
+                droidPermissionMode,
+                ...(instanceId ? { instanceId } : {}),
+                ...(credentialId ? { credentialId } : {}),
+                unattended,
+                checkBackMinutes,
+              });
+            }
+            executionLaneId = reusesLocalPrimaryForPlan
+              ? deps.defaultLaneId
+              : await deps.resolveExecutionLane({
+                  requestedLaneId: trimmedLaneId || undefined,
+                  purpose: title?.trim() || "implementation chat",
+                  freshLaneName: title?.trim() || "implementation chat",
+                  freshLaneDescription: "Dedicated implementation lane launched from the CTO coordinator chat.",
+                });
+            if (!trimmedLaneId && !reusesLocalPrimaryForPlan) {
+              createdLaneId = executionLaneId;
+              noteCreatedLane(executionLaneId);
+            }
+            // The main checkout takes only a read-only helper; work that may edit goes to a lane of its own.
+            // Without a laneId the resolver made a new lane, so only a named one needs the check.
+            if (trimmedLaneId && permissionMode !== "plan") {
+              const lanes = await deps.laneService.list({ includeArchived: false, includeStatus: false });
+              if (lanes.find((lane) => lane.id === executionLaneId)?.laneType === "primary") {
+                throw new Error(
+                  "The main checkout takes only a read-only helper (permissionMode \"plan\"). "
+                  + "For work that may edit files, leave out laneId so a new lane is made, or pass another lane.",
+                );
+              }
+            }
           }
-        }
-        const session = await deps.createChat({
-          laneId: executionLaneId,
-          // Named at creation, so the parent's "Started a new task" row reads the title, not "Claude chat".
-          ...(title?.trim() ? { title: title.trim() } : {}),
-          provider: resolved.provider,
-          model: resolved.model,
-          ...(selectedModelId ? { modelId: selectedModelId } : {}),
-          reasoningEffort: reasoningEffort ?? deps.defaultReasoningEffort ?? null,
-          // Absent means absent. Sending a substituted default here would be
-          // persisted as a real selection and pin the spawned chat to it.
-          ...(permissionMode !== undefined ? { permissionMode } : {}),
-          ...(droidPermissionMode !== undefined ? { droidPermissionMode } : {}),
-          ...(instanceId ? { instanceId } : {}),
-          ...(credentialId ? { credentialId } : {}),
-          // Lineage, so the child's completion reports back here instead of
-          // ending in silence. The CTO thread is the parent for everything it
-          // starts; `spawnKind` decides whether that report wakes it.
-          orchestrationParentSessionId: deps.currentSessionId,
-          // Defaulted here as well as in the schema. The host also defaults a
-          // parented chat with no kind to `subagent`; naming it here keeps the
-          // kind echoed in the tool result explicit.
-          spawnKind: spawnKind ?? "subagent",
-          surface: "work",
-          sessionProfile: "workflow",
-        });
-        if (title?.trim()) {
-          await deps.updateChatSession({
-            sessionId: session.id,
-            title: title.trim(),
-          });
-        }
-        if (initialPrompt?.trim()) {
-          await deps.sendChatMessage({
-            sessionId: session.id,
-            text: initialPrompt.trim(),
-            metadata: sentByCto,
-          });
-        }
-        return {
-          success: true,
-          openInUi,
-          sessionId: session.id,
-          laneId: session.laneId,
-          requestedTitle: title?.trim() || null,
-          ...buildNavigationPayload(buildNavigationSuggestion({
+          const session = await deps.createChat({
+            laneId: executionLaneId,
+            // Named at creation, so the parent's "Started a new task" row reads the title, not "Claude chat".
+            ...(title?.trim() ? { title: title.trim() } : {}),
+            provider: resolved.provider,
+            model: resolved.model,
+            ...(selectedModelId ? { modelId: selectedModelId } : {}),
+            reasoningEffort: reasoningEffort ?? deps.defaultReasoningEffort ?? null,
+            // Absent means absent. Sending a substituted default here would be
+            // persisted as a real selection and pin the spawned chat to it.
+            ...(permissionMode !== undefined ? { permissionMode } : {}),
+            ...(droidPermissionMode !== undefined ? { droidPermissionMode } : {}),
+            ...(instanceId ? { instanceId } : {}),
+            ...(credentialId ? { credentialId } : {}),
+            // Lineage, so the child's completion reports back here instead of
+            // ending in silence. The CTO thread is the parent for everything it
+            // starts; `spawnKind` decides whether that report wakes it.
+            orchestrationParentSessionId: deps.currentSessionId,
+            // Defaulted here as well as in the schema. The host also defaults a
+            // parented chat with no kind to `subagent`; naming it here keeps the
+            // kind echoed in the tool result explicit.
+            spawnKind: spawnKind ?? "subagent",
             surface: "work",
-            laneId: session.laneId,
+            sessionProfile: "workflow",
+          });
+          createdSessionId = session.id;
+          createdSessionLaneId = session.laneId;
+          if (title?.trim()) {
+            await deps.updateChatSession({
+              sessionId: session.id,
+              title: title.trim(),
+            });
+          }
+          if (initialPrompt?.trim()) {
+            await deps.sendChatMessage({
+              sessionId: session.id,
+              text: initialPrompt.trim(),
+              metadata: sentByCto,
+            });
+          }
+          return {
+            success: true,
+            openInUi,
             sessionId: session.id,
-          }), openInUi),
-          provider: session.provider,
-          model: session.model,
-          modelId: session.modelId ?? null,
-          permissionMode: session.permissionMode ?? null,
-          droidPermissionMode: session.droidPermissionMode ?? null,
-          access: spawnedChatAccess(session),
-          spawnKind: session.spawnKind ?? null,
-          instanceId: session.instanceId ?? null,
-          accountLabel: await accountLabelFor(session),
-          accountChosenBy: spawnedChatAccountChoice(instanceId, session.instanceId),
-          ...withSpawnWarnings(spawnWarnings({
-            requestedPermissionMode: permissionMode,
-            session,
-            // Only a named lane can already hold work; a fresh lane is empty.
-            laneChats: laneId?.trim() ? await readOrReport(() => deps.listChats(session.laneId), []) : [],
-            newSessionId: session.id,
-          })),
-        };
-      } catch (error) {
-        return { success: false, error: getErrorMessage(error) };
-      }
+            laneId: session.laneId,
+            requestedTitle: title?.trim() || null,
+            ...buildNavigationPayload(buildNavigationSuggestion({
+              surface: "work",
+              laneId: session.laneId,
+              sessionId: session.id,
+            }), openInUi),
+            provider: session.provider,
+            model: session.model,
+            modelId: session.modelId ?? null,
+            permissionMode: session.permissionMode ?? null,
+            droidPermissionMode: session.droidPermissionMode ?? null,
+            access: spawnedChatAccess(session),
+            spawnKind: session.spawnKind ?? null,
+            instanceId: session.instanceId ?? null,
+            accountLabel: await accountLabelFor(session),
+            accountChosenBy: spawnedChatAccountChoice(instanceId, session.instanceId),
+            ...withSpawnWarnings(spawnWarnings({
+              requestedPermissionMode: permissionMode,
+              session,
+              // Only a named lane can already hold work; a fresh lane is empty.
+              laneChats: trimmedLaneId ? await readOrReport(() => deps.listChats(session.laneId), []) : [],
+              newSessionId: session.id,
+            })),
+          };
+        } catch (error) {
+          return {
+            success: false,
+            error: getErrorMessage(error),
+            ...(createdSessionId ? { sessionId: createdSessionId } : {}),
+            ...(createdSessionLaneId || createdLaneId ? { laneId: createdSessionLaneId ?? createdLaneId } : {}),
+          };
+        }
+      });
     },
   }));
 

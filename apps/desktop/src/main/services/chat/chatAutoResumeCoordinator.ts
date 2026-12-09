@@ -7,14 +7,21 @@ import {
   AUTO_RESUME_SAME_RESET_RETRY_MS,
   AUTO_RESUME_PAUSED_NOTICE_DETAIL,
   AUTO_RESUME_PAUSED_NOTICE_MESSAGE,
+  AUTO_RESUME_MAX_UNATTENDED_RESUMES,
   AUTO_RESUME_PROMPT,
+  AUTO_RESUME_QUOTA_PAUSED_NOTICE_MESSAGE,
   AUTO_RESUME_REASON,
   AUTO_RESUME_SCHEDULED_WORK_SOURCE,
+  AUTO_RESUME_UNATTENDED_PAUSED_NOTICE_DETAIL,
+  AUTO_RESUME_UNATTENDED_PAUSED_NOTICE_MESSAGE,
   autoResumeFireAtMs,
+  autoResumeQuotaPausedNoticeDetail,
   autoResumeScheduleId,
   autoResumeScheduledMessage,
   isPendingAutoResumeScheduledWork,
   isUsageLimitChatError,
+  usageLimitIsLongWindow,
+  type WeeklyQuotaAutoResumeGuard,
 } from "../../../shared/chatAutoResume";
 import type {
   AgentChatEvent,
@@ -91,6 +98,14 @@ export type ChatAutoResumeCoordinatorDeps = {
     sessionId: string,
     resume: AgentChatUsageLimitResume | null,
   ) => void;
+  /**
+   * The weekly-quota brake, any provider: the chat's account's long-window
+   * reading (see `evaluateWeeklyQuotaAutoResumeGuard`). Asked when a resume
+   * would arm and again when it is about to fire, because another chat or
+   * machine can drain the week while this one waits out a five-hour reset.
+   * `null` (or a throw) is no reading, never a block.
+   */
+  checkWeeklyQuotaGuard?: (sessionId: string) => WeeklyQuotaAutoResumeGuard | null;
   logger: Logger;
 };
 
@@ -101,6 +116,8 @@ export type ChatAutoResumeArmArgs = {
   resetAtMs: number | null;
   /** Raw provider text for the details toggle. Never parsed. */
   providerDetail?: string | null;
+  /** Structured limit kind when the provider reported one (`session` vs `weekly`). */
+  limitKind?: "session" | "weekly" | "billing" | null;
   /**
    * Another account that still has room. Carried on every resume state this
    * arm publishes so a later transition does not drop the offer.
@@ -123,6 +140,13 @@ export type ChatAutoResumeRearmOutcome = "armed" | "paused" | "superseded" | "fa
 
 export type ChatAutoResumeCoordinator = {
   maybeArmAfterUsageLimit: (args: ChatAutoResumeArmArgs) => void;
+  /**
+   * The fire-time half of the weekly-quota brake, for the scheduler's
+   * `shouldPauseForQuota` on this chat's auto-resume row. When the guard
+   * blocks it publishes the `paused` state and the notice (once) and answers
+   * `{ pause: true }`, so the scheduler parks the row instead of firing it.
+   */
+  canFireAutoResume: (sessionId: string) => { pause: boolean; reason: string } | null;
   /**
    * Resolves once the arm started for `sessionId` has finished writing (or
    * declining to write) its durable row. The Claude path awaits this before it
@@ -240,7 +264,18 @@ export type ChatAutoResumeCoordinator = {
  */
 type AutoResumeSessionState = {
   cancelEpoch: number;
+  /**
+   * Auto-resumes armed since the person last wrote (or pressed Resume / Turn
+   * on). Survives resumed turns that finish cleanly, and is mirrored into the
+   * scheduler's durable ledger so a brain restart does not reset it.
+   */
   consecutiveArms: number;
+  /** The durable count has been read into `consecutiveArms` (or superseded by a person). */
+  hydrated: boolean;
+  /** The last fired resume finished without hitting the limit again. */
+  lastResumeCompleted: boolean;
+  /** One "paused to protect quota" line per limit, not one per failure. */
+  quotaPauseNoticed: boolean;
   /** An arm is between the scheduler wait and its upsert. */
   arming: boolean;
   /** Notice de-dupe: one "auto-resume scheduled" line per armed fire time. */
@@ -279,8 +314,8 @@ type AutoResumeSessionState = {
   sameResetRetry: { resetAtMs: number; fireAtMs: number } | null;
 };
 
-/** Consecutive arms allowed with no intervening user message. */
-const AUTO_RESUME_MAX_CONSECUTIVE_ARMS = 2;
+/** Arms allowed with no intervening user message (`AUTO_RESUME_MAX_UNATTENDED_RESUMES`). */
+const AUTO_RESUME_MAX_CONSECUTIVE_ARMS = AUTO_RESUME_MAX_UNATTENDED_RESUMES;
 
 /**
  * Auto-resume after a provider usage limit resets.
@@ -303,12 +338,53 @@ export function createChatAutoResumeCoordinator(
   } = deps;
   const stateBySession = new Map<string, AutoResumeSessionState>();
 
+  const readDurableCount = (sessionId: string): number | null => {
+    try {
+      const count = getScheduler()?.unattendedAutoResumes(sessionId);
+      return typeof count === "number" && Number.isFinite(count) ? count : null;
+    } catch (error) {
+      logger.warn("agent_chat.auto_resume_ledger_read_failed", {
+        sessionId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return null;
+    }
+  };
+  /**
+   * Writes the CURRENT in-memory count once the scheduler is ready, so writes
+   * that land out of order still converge on the latest value.
+   */
+  const syncDurableCount = (sessionId: string): void => {
+    void (async () => {
+      try {
+        await whenSchedulerReady();
+        getScheduler()?.setUnattendedAutoResumes(sessionId, stateBySession.get(sessionId)?.consecutiveArms ?? 0);
+      } catch (error) {
+        logger.warn("agent_chat.auto_resume_ledger_write_failed", {
+          sessionId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    })();
+  };
+  /** Pulls the durable count in once; a person's reset since then wins. */
+  const hydrate = (state: AutoResumeSessionState, sessionId: string): void => {
+    if (state.hydrated) return;
+    const durable = readDurableCount(sessionId);
+    if (durable == null) return;
+    state.hydrated = true;
+    state.consecutiveArms = Math.max(state.consecutiveArms, durable);
+  };
+
   const ensureState = (sessionId: string): AutoResumeSessionState => {
     const existing = stateBySession.get(sessionId);
     if (existing) return existing;
     const created: AutoResumeSessionState = {
       cancelEpoch: 0,
       consecutiveArms: 0,
+      hydrated: false,
+      lastResumeCompleted: false,
+      quotaPauseNoticed: false,
       arming: false,
       noticeFireAt: null,
       lastArmedFireAt: null,
@@ -323,7 +399,20 @@ export function createChatAutoResumeCoordinator(
       sameResetRetry: null,
     };
     stateBySession.set(sessionId, created);
+    hydrate(created, sessionId);
     return created;
+  };
+
+  const readQuotaGuard = (sessionId: string): WeeklyQuotaAutoResumeGuard | null => {
+    try {
+      return deps.checkWeeklyQuotaGuard?.(sessionId) ?? null;
+    } catch (error) {
+      logger.warn("agent_chat.auto_resume_quota_guard_failed", {
+        sessionId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return null;
+    }
   };
 
   /**
@@ -478,6 +567,9 @@ export function createChatAutoResumeCoordinator(
       state.lastArmedFireAt = null;
       // A user message is exactly the intervening event the re-arm cap waits for.
       state.consecutiveArms = 0;
+      state.hydrated = true;
+      state.lastResumeCompleted = false;
+      state.quotaPauseNoticed = false;
       state.pauseNoticed = false;
       state.resumeTurnPending = false;
       state.resumeTurnHitLimit = false;
@@ -489,6 +581,8 @@ export function createChatAutoResumeCoordinator(
     // which case there is no in-memory state and the stored one is all a
     // client has.
     reportResumeState(sessionId, null);
+    // The durable count goes to zero too (or to whatever an arm counted since).
+    syncDurableCount(sessionId);
     // The sweep runs whether or not this process has state for the chat: a row
     // armed before the last restart is on disk with nothing in the map yet.
     return (async () => {
@@ -624,8 +718,13 @@ export function createChatAutoResumeCoordinator(
       state.resumeTurnHitLimit = false;
       return;
     }
-    state.consecutiveArms = 0;
+    // The resume worked, but nobody is watching: `consecutiveArms` is NOT
+    // reset here. A long chat that finishes a turn after each reset would
+    // otherwise resume into window after window all night. Only a person
+    // clears the count; the next limit then pauses with a notice saying why.
+    state.lastResumeCompleted = true;
     state.pauseNoticed = false;
+    state.quotaPauseNoticed = false;
     state.lastArmedFireAt = null;
     state.noticeFireAt = null;
     state.earlyResumeSpent = false;
@@ -695,50 +794,106 @@ export function createChatAutoResumeCoordinator(
     const state = tracked ?? ensureState(sessionId);
     // Remembered only for the fired resume's analytics; see the field's note.
     state.provider = args.provider;
+    hydrate(state, sessionId);
+
+    /**
+     * Publishes a pause instead of an arm: the `paused` state, one analytics
+     * fact and one notice. Callers guard it with their own once-per-streak flag.
+     */
+    const publishPause = (notice: { message: string; detail: string }): void => {
+      captureOutcome("paused", args.provider);
+      reportResumeState(sessionId, buildResumeState(sessionId, {
+        state: "paused",
+        provider: args.provider,
+        fireAtMs: fireAt,
+        resetAtMs: args.resetAtMs,
+        scheduleId: null,
+        attempts: state.consecutiveArms,
+        providerDetail: args.providerDetail,
+        turnId,
+      }));
+      // Detached on purpose, like the scheduled notice below. This runs from
+      // inside the chat service's event commit, before the error event that
+      // triggered it has minted its sequence number, so emitting inline
+      // numbers the notice BELOW the error and renders it above the failure
+      // it explains. Deferring by one microtask is sufficient and no more:
+      // the commit mints the sequence synchronously in that same frame.
+      // Anything awaited between here and that mint would break the ordering
+      // again, which is what the transcript-order assertion in the cap
+      // regression test pins.
+      void (async () => {
+        try {
+          await Promise.resolve();
+          emitAutoResumeNotice(sessionId, { ...notice, turnId });
+        } catch (error) {
+          logger.warn("agent_chat.auto_resume_notice_failed", {
+            sessionId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      })();
+    };
+
+    // The weekly-quota brake. A limit that is itself weekly/monthly, or an
+    // account whose long window is nearly spent, gets no unattended resume:
+    // the five-hour reset would spend room the user needs for the rest of the
+    // week. Any row an earlier event armed goes too.
+    const quotaGuard = readQuotaGuard(sessionId);
+    const limitText = `${args.providerDetail ?? ""} ${args.error.message ?? ""} ${typeof args.error.errorInfo === "string" ? args.error.errorInfo : ""}`;
+    const longWindow = !sameResetRetry && usageLimitIsLongWindow({
+      resetAtMs: args.resetAtMs,
+      nowMs,
+      text: limitText,
+      limitKind: args.limitKind ?? null,
+    });
+    if (quotaGuard?.block || longWindow) {
+      const guard: WeeklyQuotaAutoResumeGuard = quotaGuard?.block
+        ? quotaGuard
+        : {
+          block: true,
+          remainingPercent: 0,
+          windowLabel: /\bmonthly\b/i.test(limitText) ? "monthly" : "weekly",
+          reason: "the limit hit is a long-window limit",
+        };
+      logger.info("agent_chat.auto_resume_quota_paused", {
+        sessionId,
+        provider: args.provider,
+        at: "arm",
+        remainingPercent: guard.remainingPercent ?? null,
+        windowLabel: guard.windowLabel ?? null,
+        longWindow,
+      });
+      if (!state.quotaPauseNoticed) {
+        state.quotaPauseNoticed = true;
+        publishPause({
+          message: AUTO_RESUME_QUOTA_PAUSED_NOTICE_MESSAGE,
+          detail: autoResumeQuotaPausedNoticeDetail(guard),
+        });
+      }
+      void (async () => {
+        try {
+          await whenSchedulerReady();
+          await cancelPendingRow(sessionId, "weekly_quota_guard");
+        } catch {
+          // cancelPendingRow logs its own failures.
+        }
+      })();
+      return;
+    }
+
     if (state.consecutiveArms >= AUTO_RESUME_MAX_CONSECUTIVE_ARMS) {
-      // Two resumes have already fired straight back into the same limit, so
-      // the reset instant this provider publishes is not the one gating this
-      // chat. Stop spending a turn per cycle and hand it back to the user.
+      // The chat already resumed twice with nobody answering. Either the
+      // reset instant this provider publishes is not the one gating it (the
+      // resume died straight back at the limit), or it is working through
+      // window after window unattended. Both hand it back to the user.
       if (!state.pauseNoticed) {
         state.pauseNoticed = true;
         // Guarded by the same flag as the notice, so a chat that keeps failing
         // at the limit reports the pause once per streak rather than once per
         // failure.
-        captureOutcome("paused", args.provider);
-        reportResumeState(sessionId, buildResumeState(sessionId, {
-          state: "paused",
-          provider: args.provider,
-          fireAtMs: fireAt,
-          resetAtMs: args.resetAtMs,
-          scheduleId: null,
-          attempts: state.consecutiveArms,
-          providerDetail: args.providerDetail,
-          turnId,
-        }));
-        // Detached on purpose, like the scheduled notice below. This runs from
-        // inside the chat service's event commit, before the error event that
-        // triggered it has minted its sequence number, so emitting inline
-        // numbers the notice BELOW the error and renders it above the failure
-        // it explains. Deferring by one microtask is sufficient and no more:
-        // the commit mints the sequence synchronously in that same frame.
-        // Anything awaited between here and that mint would break the ordering
-        // again, which is what the transcript-order assertion in the cap
-        // regression test pins.
-        void (async () => {
-          try {
-            await Promise.resolve();
-            emitAutoResumeNotice(sessionId, {
-              message: AUTO_RESUME_PAUSED_NOTICE_MESSAGE,
-              detail: AUTO_RESUME_PAUSED_NOTICE_DETAIL,
-              turnId,
-            });
-          } catch (error) {
-            logger.warn("agent_chat.auto_resume_notice_failed", {
-              sessionId,
-              error: error instanceof Error ? error.message : String(error),
-            });
-          }
-        })();
+        publishPause(state.lastResumeCompleted
+          ? { message: AUTO_RESUME_UNATTENDED_PAUSED_NOTICE_MESSAGE, detail: AUTO_RESUME_UNATTENDED_PAUSED_NOTICE_DETAIL }
+          : { message: AUTO_RESUME_PAUSED_NOTICE_MESSAGE, detail: AUTO_RESUME_PAUSED_NOTICE_DETAIL });
       }
       return;
     }
@@ -769,6 +924,19 @@ export function createChatAutoResumeCoordinator(
         await whenSchedulerReady();
         const scheduler = getScheduler();
         if (!scheduler) return;
+        // The durable count may only be readable now (the arm raced the
+        // scheduler's load). A restart must not hand the chat fresh resumes.
+        if (!state.hydrated && stateBySession.get(sessionId) === state && state.cancelEpoch === armedAtEpoch) {
+          hydrate(state, sessionId);
+          if (state.consecutiveArms >= AUTO_RESUME_MAX_CONSECUTIVE_ARMS) {
+            if (!state.pauseNoticed) {
+              state.pauseNoticed = true;
+              publishPause({ message: AUTO_RESUME_UNATTENDED_PAUSED_NOTICE_MESSAGE, detail: AUTO_RESUME_UNATTENDED_PAUSED_NOTICE_DETAIL });
+            }
+            await cancelPendingRow(sessionId, "unattended_resume_cap");
+            return;
+          }
+        }
         // The state report further down still runs for a reused row: a second
         // event can carry a turn id or provider detail the first one lacked.
         const armedRow = findPendingRow(sessionId);
@@ -847,6 +1015,8 @@ export function createChatAutoResumeCoordinator(
         if (state.lastArmedFireAt !== fireAt) {
           state.consecutiveArms += 1;
           state.lastArmedFireAt = fireAt;
+          state.lastResumeCompleted = false;
+          syncDurableCount(sessionId);
           // Bound by construction: this is the same gate the cap counts, so a
           // streak reports at most `AUTO_RESUME_MAX_CONSECUTIVE_ARMS` arms, and
           // the duplicate error events one failure can commit collapse into one.
@@ -1071,6 +1241,7 @@ export function createChatAutoResumeCoordinator(
     if (streak.lastArmedFireAtMs !== undefined) {
       state.lastArmedFireAt = streak.lastArmedFireAtMs;
     }
+    syncDurableCount(sessionId);
   };
 
   /**
@@ -1083,19 +1254,55 @@ export function createChatAutoResumeCoordinator(
    * that fails afterwards must not restore the streak this reset just cleared.
    */
   const resetStreak = (sessionId: string): void => {
-    const state = stateBySession.get(sessionId);
-    if (!state) return;
+    const state = ensureState(sessionId);
     state.cancelEpoch += 1;
     state.consecutiveArms = 0;
+    state.hydrated = true;
+    state.lastResumeCompleted = false;
+    state.quotaPauseNoticed = false;
     state.lastArmedFireAt = null;
     state.noticeFireAt = null;
     state.pauseNoticed = false;
     state.earlyResumeSpent = false;
     state.sameResetRetry = null;
+    syncDurableCount(sessionId);
+  };
+
+  const canFireAutoResume = (sessionId: string): { pause: boolean; reason: string } | null => {
+    const guard = readQuotaGuard(sessionId);
+    if (!guard?.block) return null;
+    const state = stateBySession.get(sessionId);
+    const current = readResumeState?.(sessionId) ?? null;
+    const detail = autoResumeQuotaPausedNoticeDetail(guard);
+    logger.info("agent_chat.auto_resume_quota_paused", {
+      sessionId,
+      at: "fire",
+      remainingPercent: guard.remainingPercent ?? null,
+      windowLabel: guard.windowLabel ?? null,
+    });
+    if (!state?.quotaPauseNoticed) {
+      if (state) state.quotaPauseNoticed = true;
+      captureOutcome("paused", state?.provider ?? current?.provider ?? null);
+      if (current) {
+        reportResumeState(sessionId, {
+          ...current,
+          state: "paused",
+          scheduleId: null,
+          updatedAt: new Date().toISOString(),
+        });
+      }
+      emitAutoResumeNotice(sessionId, {
+        message: AUTO_RESUME_QUOTA_PAUSED_NOTICE_MESSAGE,
+        detail,
+        ...(current?.turnId ? { turnId: current.turnId } : {}),
+      });
+    }
+    return { pause: true, reason: detail };
   };
 
   return {
     maybeArmAfterUsageLimit,
+    canFireAutoResume,
     rearm,
     cancelEpochFor: (sessionId: string): number => ensureState(sessionId).cancelEpoch,
     restoreStreak,
@@ -1105,9 +1312,17 @@ export function createChatAutoResumeCoordinator(
       stateBySession.get(sessionId)?.armPromise ?? Promise.resolve(),
     streakState: (sessionId: string): { attempts: number; paused: boolean } => {
       const state = stateBySession.get(sessionId);
+      if (state) {
+        hydrate(state, sessionId);
+        return {
+          attempts: state.consecutiveArms,
+          paused: state.pauseNoticed === true,
+        };
+      }
+      const durable = readDurableCount(sessionId) ?? 0;
       return {
-        attempts: state?.consecutiveArms ?? 0,
-        paused: state?.pauseNoticed === true,
+        attempts: durable,
+        paused: durable >= AUTO_RESUME_MAX_CONSECUTIVE_ARMS,
       };
     },
     resetStreak,

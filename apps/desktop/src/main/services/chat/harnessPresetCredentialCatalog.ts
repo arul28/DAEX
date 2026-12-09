@@ -23,7 +23,7 @@ export function encodeOpenCodeCustomCredentialId(providerId: string, credentialI
   return `${OPEN_CODE_CUSTOM_CREDENTIAL_PREFIX}${providerId}:${credentialId}`;
 }
 
-function decodeOpenCodeCustomCredentialId(
+export function decodeOpenCodeCustomCredentialId(
   value: string,
 ): { providerId: string; credentialId: string } | null {
   if (!value.startsWith(OPEN_CODE_CUSTOM_CREDENTIAL_PREFIX)) return null;

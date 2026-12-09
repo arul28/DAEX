@@ -73,14 +73,66 @@ export function claudeSubagentWindowIneffective(settings: ProviderCompactionSett
 }
 
 /**
+ * OpenAI bills a whole request at 2x once its prompt passes this many tokens
+ * (GPT-5.4 and later; see the long-context tiers in `usagePricing.ts`).
+ */
+export const OPENAI_LONG_CONTEXT_PRICING_TOKENS = 272_000;
+
+/**
+ * Where a Codex chat on Auto compacts when its model's window reaches past
+ * the 2x line: 32k below it, room for one turn's tool output to land before
+ * the next request would cross.
+ */
+export const CODEX_DEFAULT_AUTO_COMPACT_TOKENS = 240_000;
+
+/**
+ * The compaction point DAEX sets when the person left "Compact at" on Auto,
+ * or undefined to leave the harness's own default.
+ *
+ * Only Codex needs one. Left alone it compacts near 95% of the window, and on
+ * a ~475k window that ran most of a long chat's tokens past 272k, every one of
+ * them billed at twice the rate against the weekly quota. A window at or
+ * under the line, or one DAEX does not know, keeps Codex's default: a limit
+ * above a small window would never fire. Claude (flat pricing on its long
+ * windows, and a 100k floor on the window it accepts), Copilot (per request)
+ * and Pi/OpenCode (a reserve, not a point) have no cliff this can guard.
+ */
+export function defaultAutoCompactAtTokens(provider: string | null | undefined, windowTokens: number | null | undefined): number | undefined {
+  if (provider !== "codex") return undefined;
+  if (typeof windowTokens !== "number" || !Number.isFinite(windowTokens) || windowTokens <= OPENAI_LONG_CONTEXT_PRICING_TOKENS) return undefined;
+  return CODEX_DEFAULT_AUTO_COMPACT_TOKENS;
+}
+
+/**
+ * Codex's `model_auto_compact_token_limit` for a thread: the person's
+ * "Compact at" when set (never above the window), else the default above.
+ */
+export function codexAutoCompactTokenLimit(
+  settings: ProviderCompactionSettings,
+  windowTokens: number | null | undefined,
+): { tokens: number; source: "setting" | "default" } | undefined {
+  if (settings.atTokens) {
+    return { tokens: windowTokens ? Math.min(settings.atTokens, windowTokens) : settings.atTokens, source: "setting" };
+  }
+  const fallback = defaultAutoCompactAtTokens("codex", windowTokens);
+  return fallback !== undefined ? { tokens: fallback, source: "default" } : undefined;
+}
+
+/**
  * The settings a running process was started with. Only fields the provider's
  * process reads count, so changing `idleMode` (a send-time choice) never
- * restarts a runtime.
+ * restarts a runtime. Codex's thread limit also follows the model's window
+ * on Auto (`codexAutoCompactTokenLimit`), so a move onto a window past the
+ * 2x line picks the guard up.
  */
-export function compactionRuntimeSignature(provider: string, settings: ProviderCompactionSettings): string {
+export function compactionRuntimeSignature(
+  provider: string,
+  settings: ProviderCompactionSettings,
+  windowTokens?: number | null,
+): string {
   switch (provider) {
     case "claude": return JSON.stringify([claudeCompactWindow(settings.atTokens), claudeCompactWindow(settings.subagentAtTokens)]);
-    case "codex":
+    case "codex": return JSON.stringify([codexAutoCompactTokenLimit(settings, windowTokens)?.tokens]);
     case "copilot": return JSON.stringify([settings.atTokens]);
     case "pi":
     case "opencode": return JSON.stringify([settings.reserveTokens, settings.keepRecentTokens]);

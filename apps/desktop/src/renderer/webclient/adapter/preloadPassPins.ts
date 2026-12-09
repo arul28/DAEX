@@ -289,6 +289,7 @@ export const PRELOAD_PASS_PINNED_MEMBERS: Record<string, Record<string, number>>
     getCumulativeUsage: 1,
     getModelDetail: 1,
     getModelPriceOverrides: 0,
+    getTurnUsageSummary: 1,
     noteDemand: 0,
     refreshHistory: 0,
     setModelPriceOverride: 1,
