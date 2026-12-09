@@ -388,6 +388,8 @@ extension SyncService {
         queueWhenOffline: false,
         as: WorkToolHoldList.self
       )
+      // Only the brain's own answer (stamped) says a hold is gone.
+      guard list.checkedAt != nil else { return nil }
       return Set(list.holds.compactMap { nonEmptyTrimmed($0.holdId) })
     } catch {
       toolHoldLog.notice("tool_hold list failed error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
@@ -424,4 +426,5 @@ extension SyncService {
 private struct WorkToolHoldList: Decodable {
   struct Entry: Decodable { let holdId: String? }
   let holds: [Entry]
+  let checkedAt: String?
 }

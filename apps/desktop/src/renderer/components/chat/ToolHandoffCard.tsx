@@ -81,6 +81,7 @@ export function ToolHandoffCard({ card, sessionId }: { card: AdeCardPayload; ses
   const [goneHoldId, setGoneHoldId] = useState<string | null>(null);
   const openHoldId = hold && hold.phase !== "ended" && card.state === "live" && !isBrowserSignIn ? hold.holdId : null;
   const openKind = hold?.kind ?? null;
+  const pinKey = pin?.key ?? null;
   useEffect(() => {
     const api = window.ade?.workTools;
     if (!openHoldId || !openKind || !chatSessionId || !api?.listHolds) return undefined;
@@ -88,7 +89,9 @@ export function ToolHandoffCard({ card, sessionId }: { card: AdeCardPayload; ses
     void api.listHolds({ chatSessionId }, pinRef.current)
       .then((result) => {
         const holds = result?.holds;
-        if (cancelled || !Array.isArray(holds) || holds.some((entry) => entry.holdId === openHoldId)) return;
+        // Only the brain's own answer says a hold is gone; a stand-in empty list says nothing.
+        if (cancelled || typeof result?.checkedAt !== "string" || !Array.isArray(holds)) return;
+        if (holds.some((entry) => entry.holdId === openHoldId)) return;
         setGoneHoldId(openHoldId);
         // The tool bar reads the same store: it must not offer this hold either.
         noteToolHoldEnded(chatSessionId, openKind, openHoldId);
@@ -96,7 +99,8 @@ export function ToolHandoffCard({ card, sessionId }: { card: AdeCardPayload; ses
       // Unreadable now (the brain is away): the card keeps what it says, and the next open reads again.
       .catch(() => {});
     return () => { cancelled = true; };
-  }, [chatSessionId, openHoldId, openKind]);
+    // Read again when the chat's brain changes (it connected, or the chat moved).
+  }, [chatSessionId, openHoldId, openKind, pinKey]);
 
   // A live card whose hold the brain says has ended (a newer read) shows as ended, not stuck live.
   const brainHold = hold && !isBrowserSignIn ? liveHolds.get(hold.kind) : undefined;
@@ -117,7 +121,10 @@ export function ToolHandoffCard({ card, sessionId }: { card: AdeCardPayload; ses
   const canAct = Boolean(chatSessionId);
 
   const open = () => {
-    if (chatSessionId) openHeldTool(chatSessionId, effective.kind, effective.laneId);
+    if (!chatSessionId) return;
+    openHeldTool(chatSessionId, effective.kind, effective.laneId);
+    // The sign-in's own tab, not whichever one the pane last showed.
+    if (isBrowserSignIn && effective.tabId) void selectBrowserSignInTab(effective.tabId);
   };
 
   const takeOver = () => {
@@ -280,6 +287,18 @@ export function ToolHandoffCard({ card, sessionId }: { card: AdeCardPayload; ses
       </div>
     </div>
   );
+}
+
+/** Bring the sign-in's tab to the front of this desktop's browser (a personal chat's lives in the personal collection). */
+async function selectBrowserSignInTab(tabId: string): Promise<void> {
+  const api = window.ade?.builtInBrowser;
+  if (!api?.switchTab) return;
+  try {
+    await api.switchTab({ tabId });
+  } catch {
+    // Not a project tab: a personal chat's. Gone from both: the pane shows what it has.
+    await api.switchTab({ tabId, tabCollection: "personal" }).catch(() => undefined);
+  }
 }
 
 /**

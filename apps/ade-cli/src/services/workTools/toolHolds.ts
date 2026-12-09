@@ -54,10 +54,11 @@ const RECENT_END_MS = 10 * 60_000;
 /** A wait with no hold to measure gives up after this long. */
 const DEFAULT_WAIT_MS = 9 * 60_000;
 
+/** `chatStillAsks`: another of the chat's hand-offs still waits for the person, so its hand stays up. */
 export type ToolHoldChange =
   | { type: "started"; hold: ToolHold }
-  | { type: "taken"; hold: ToolHold }
-  | { type: "ended"; ended: ToolHoldEnded; deliveredToWaiter: boolean };
+  | { type: "taken"; hold: ToolHold; chatStillAsks: boolean }
+  | { type: "ended"; ended: ToolHoldEnded; deliveredToWaiter: boolean; chatStillAsks: boolean };
 
 export type ToolHolds = ReturnType<typeof createToolHolds>;
 
@@ -112,6 +113,14 @@ export function createToolHolds(deps: {
 
   const iso = (ms: number) => new Date(ms).toISOString();
 
+  /** An agent's hand-off of this chat still waits for the person. */
+  const chatStillAsks = (chatSessionId: string): boolean => {
+    for (const entry of entries.values()) {
+      if (entry.hold.chatSessionId === chatSessionId && entry.hold.origin === "agent" && entry.hold.phase === "waiting") return true;
+    }
+    return false;
+  };
+
   const armExpiry = (key: string, entry: HoldEntry): void => {
     if (entry.timer) clearTimeout(entry.timer);
     const delay = Math.max(0, Date.parse(entry.hold.expiresAt) - now());
@@ -144,7 +153,7 @@ export function createToolHolds(deps: {
     const waiters = [...entry.waiters];
     entry.waiters.clear();
     for (const waiter of waiters) waiter(ended);
-    notify({ type: "ended", ended, deliveredToWaiter: waiters.length > 0 });
+    notify({ type: "ended", ended, deliveredToWaiter: waiters.length > 0, chatStillAsks: chatStillAsks(entry.hold.chatSessionId) });
     deps.logger?.info("tool_holds.ended", {
       chatSessionId: entry.hold.chatSessionId,
       kind: entry.hold.kind,
@@ -233,7 +242,7 @@ export function createToolHolds(deps: {
           expiresAt: iso(Math.min(expiresAtMs, existing.startedAtMs + MAX_TOOL_HOLD_MS)),
         };
         armExpiry(key, existing);
-        notify({ type: "taken", hold: existing.hold });
+        notify({ type: "taken", hold: existing.hold, chatStillAsks: chatStillAsks(chatSessionId) });
         return existing.hold;
       }
       return start({
@@ -434,6 +443,7 @@ export function createToolHoldActions(
           chatSessionId: typeof record.chatSessionId === "string" ? record.chatSessionId : null,
           laneId: typeof record.laneId === "string" ? record.laneId : null,
         }),
+        checkedAt: new Date().toISOString(),
       };
     },
 
@@ -615,7 +625,8 @@ function buildToolHoldCard(input: { hold: ToolHold; ended?: ToolHoldEnded | null
  * - The card: one row per hold (`cardId` per hold), live while it is open,
  *   the hand back and its note once it ends.
  * - The hand: an agent's hand-off raises the chat's hand ("Needs you", the
- *   phone push); every ending lowers it.
+ *   phone push); taking it or ending it lowers it once no other hand-off of
+ *   the chat still waits.
  * - The agent: a person's take-over is told to a turn that is running and
  *   takes notes mid-turn, never anyone else (the refusal tells the rest). A
  *   hand back goes to the agent's `daex ui wait` when one waits; else into the
@@ -732,13 +743,13 @@ function createRoutedToolHoldEffects(args: {
     };
     if (change.type === "taken") {
       emitCard(svc, hold, null);
-      // The person answered the agent's ask: the chat no longer needs them.
-      if (hold.origin === "agent") lowerHand();
+      // The person answered the agent's ask: the chat no longer needs them, unless it asks for another tool too.
+      if (hold.origin === "agent" && !change.chatStillAsks) lowerHand();
       return;
     }
     const { ended } = change;
     emitCard(svc, hold, ended);
-    if (hold.origin === "agent") lowerHand();
+    if (hold.origin === "agent" && !change.chatStillAsks) lowerHand();
     if (change.deliveredToWaiter) return;
     const said = ended.note ? ` They said: “${ended.note}”.` : "";
     const text = ended.endedBy === "timeout"

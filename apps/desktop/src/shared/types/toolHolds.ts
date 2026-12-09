@@ -103,7 +103,11 @@ export type ToolHoldChangedEvent = {
   ended: ToolHoldEnded | null;
 };
 
-export type ToolHoldListResult = { holds: ToolHold[] };
+export type ToolHoldListResult = {
+  holds: ToolHold[];
+  /** Stamped by the brain that answered. A stand-in answer (no brain reached) has none, so it proves nothing ended. */
+  checkedAt?: string;
+};
 
 export type ToolHoldTakeOverArgs = {
   chatSessionId: string;

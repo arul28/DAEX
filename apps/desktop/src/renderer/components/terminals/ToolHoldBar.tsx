@@ -1,6 +1,6 @@
-import type { CSSProperties, ReactNode } from "react";
+import { useEffect, useRef, type CSSProperties, type ReactNode } from "react";
 import { HandGrabbing, HandWaving } from "@phosphor-icons/react";
-import type { ToolHold } from "../../../shared/types/toolHolds";
+import type { ToolHold, ToolHoldKind } from "../../../shared/types/toolHolds";
 import { toolHoldNoun } from "../../../shared/types/toolHolds";
 import type { OpenProjectBinding } from "../../../shared/types";
 import type { WorkSidebarTab } from "../../state/appStore";
@@ -175,6 +175,18 @@ export function ChatToolHoldStrip({
   const holds = useChatToolHolds(chatSessionId, laneId);
   const hold = kind ? holds.get(kind) ?? null : null;
   const color = workToolDefinition(tool)?.color ?? "#8b8bf5";
+  // A take-over made here goes back to the agent when the person leaves this
+  // view, as the Work pane's does. An agent's hand-off stays theirs until Done.
+  const takenHere = useRef<{ chatSessionId: string; kind: ToolHoldKind; holdId: string; pin: OpenProjectBinding | null } | null>(null);
+  const holdIdRef = useRef<string | null>(null);
+  holdIdRef.current = hold?.holdId ?? null;
+  useEffect(() => () => {
+    const taken = takenHere.current;
+    takenHere.current = null;
+    if (taken && holdIdRef.current === taken.holdId) {
+      void handBackChatTool({ chatSessionId: taken.chatSessionId, kind: taken.kind, pin: taken.pin, released: true });
+    }
+  }, []);
   if (!kind || !chatSessionId) return <>{children}</>;
   const noun = toolHoldNoun(kind);
   // A lane-mate's hold on the lane's screen or device is that chat's to take and end.
@@ -187,8 +199,15 @@ export function ChatToolHoldStrip({
         hold={hold}
         agentActivity={agentActivity ?? `It can use the ${noun}. Take over to use it yourself.`}
         agentIdle={!agentActivity}
-        onTakeOver={() => void takeOverChatTool({ chatSessionId: holdChat, kind, laneId, pin })}
-        onHandBack={(note) => void handBackChatTool({ chatSessionId: holdChat, kind, note, pin })}
+        onTakeOver={() => {
+          void takeOverChatTool({ chatSessionId: holdChat, kind, laneId, pin }).then((taken) => {
+            if (taken?.origin === "person") takenHere.current = { chatSessionId: holdChat, kind, holdId: taken.holdId, pin };
+          });
+        }}
+        onHandBack={(note) => {
+          takenHere.current = null;
+          void handBackChatTool({ chatSessionId: holdChat, kind, note, pin });
+        }}
         testIdPrefix={testIdPrefix}
       />
       <div className="min-h-0 flex-1" style={hold?.phase === "held" ? heldFrameStyle(color) : undefined} data-tool-held={hold?.phase === "held" ? "" : undefined}>
