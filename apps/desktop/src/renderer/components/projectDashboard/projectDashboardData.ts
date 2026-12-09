@@ -16,7 +16,7 @@ import { isMachineNeedsUpdateError, isUnavailableOnConnectedHostMessage, isUnkno
 import { isRelayHostOfflineError, isRemoteMachineAwayError } from "../../../shared/runtimeErrors";
 import { captureError } from "../../../shared/sentry/capture";
 import { isWindowFocused, subscribeWindowFocus } from "../../lib/windowFocus";
-import { isReadStillOwned, registerAccountOwnedCache, useAccountOwnedReadEpoch } from "../../state/accountOwnedCaches";
+import { deleteAccountOwnedKeys, isReadStillOwned, registerAccountOwnedCache, useAccountOwnedReadEpoch } from "../../state/accountOwnedCaches";
 import { accountReadStamp } from "../../state/accountScopedStorage";
 import { useActivityStore } from "../../state/activityStore";
 import { useAppStore, useRootAppStore, type CrossMachineMachineLanes } from "../../state/appStore";
@@ -427,14 +427,20 @@ export type PinnedRead<T> = {
  * `minIntervalMs`. Another machine's answers are account data: dropped with
  * the account's copies (sign-out, switch).
  */
-type SharedRead = { at: number; data?: unknown; failed?: boolean; promise?: Promise<unknown> };
+/** `copyKey`: the project copy the answer came from; only another machine's copies are account data. */
+type SharedRead = { copyKey: string | null; at: number; data?: unknown; failed?: boolean; promise?: Promise<unknown> };
 const sharedReads = new Map<string, SharedRead>();
 /** Every mounted reader of a key, told when its shared answer changes (a Retry in the full view also updates the card). */
 const sharedReadListeners = new Map<string, Set<() => void>>();
 const SHARED_READS_MAX = 32;
+// Only another machine's answers go with the account; this computer's stay
+// (their cards keep showing, and nothing would read them again until focus).
 registerAccountOwnedCache("projectDashboard: widget reads", () => {
-  sharedReads.clear();
-  for (const listeners of sharedReadListeners.values()) for (const listener of listeners) listener();
+  deleteAccountOwnedKeys(sharedReads, (key) => sharedReads.get(key)?.copyKey ?? null);
+  for (const [key, listeners] of sharedReadListeners) {
+    if (sharedReads.has(key)) continue;
+    for (const listener of listeners) listener();
+  }
 });
 
 function setSharedRead(key: string, entry: SharedRead): void {
@@ -479,17 +485,17 @@ export function usePinnedActiveRead<T>(
     if (!force && current?.promise) return;
     const stamp = accountReadStamp();
     const promise = readRef.current(pinRef.current);
-    setSharedRead(key, { at: current?.at ?? 0, data: current?.data, failed: current?.failed, promise });
+    setSharedRead(key, { copyKey, at: current?.at ?? 0, data: current?.data, failed: current?.failed, promise });
     promise.then(
       (data) => {
         if (sharedReads.get(key)?.promise !== promise || !isReadStillOwned(copyKey, stamp)) return;
-        setSharedRead(key, { at: Date.now(), data, failed: false });
+        setSharedRead(key, { copyKey, at: Date.now(), data, failed: false });
       },
       (error: unknown) => {
         const latest = sharedReads.get(key);
         if (latest?.promise !== promise) return;
         // The last good answer stays, marked failed, so the widget can show it with Retry.
-        setSharedRead(key, { at: latest.at, data: latest.data, failed: true });
+        setSharedRead(key, { copyKey, at: latest.at, data: latest.data, failed: true });
         reportReadFailure(label, error);
       },
     );
