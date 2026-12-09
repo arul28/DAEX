@@ -31238,6 +31238,13 @@ async function spawnMachineRuntimeDaemon(
   // liveness abort to exit.
   return await withSocketSpawnLock(socketPath, async () => {
     if (hasRecentRuntimeSpawn(socketPath)) return true;
+    // An entrypoint supervisor loop (DAEX Cloud Linux/Mac) owns starting and
+    // restarting the machine brain. Even during its brief restart delay, a CLI
+    // command must wait for it instead of spawning a detached rival brain.
+    if (isMachineDefaultRuntimeSocket(socketPath)) {
+      const { isEntrypointSupervisorRunningForSocket } = await import("./serviceManager/entrypointSupervisor");
+      if (isEntrypointSupervisorRunningForSocket(socketPath)) return true;
+    }
     const child = spawn(serviceCommand.command, args, {
       detached: true,
       stdio: "ignore",
@@ -32789,6 +32796,13 @@ async function runServe(
     process.env.ADE_RPC_SOCKET_PATH?.trim() ??
     resolveMachineAdeLayout().socketPath;
   const serveSocketPath = normalizeRuntimeSocketPath(rawSocketPath);
+  // Advertise this starting brain immediately so concurrent `ade` commands wait
+  // for it to bind its socket instead of spawning a duplicate rival brain while
+  // an entrypoint-supervised or service-managed brain is still booting.
+  if (!embedded && !serveSocketPath.startsWith("tcp://")) {
+    const { recordRuntimeSpawn } = await import("./services/runtime/runtimeSpawnRecord");
+    recordRuntimeSpawn(serveSocketPath, process.pid);
+  }
   // A Windows machine brain answers on every name its endpoint has had (see
   // `resolveMachineEndpointNames`): an older `ade` or desktop still reaches it,
   // and an older brain already on any of them keeps this one from starting.
@@ -33410,7 +33424,7 @@ async function runServe(
   });
   // Claude passes use the sign-in sync's hooks (its pass, its gate, its
   // status). The same fixed conditions turn both off; the boot token then stays.
-  void import("../../desktop/src/main/services/claudePass/installClaudePassSync").then(({ installClaudePassSync }) => installClaudePassSync({
+  const claudePassInstallReady = import("../../desktop/src/main/services/claudePass/installClaudePassSync").then(({ installClaudePassSync }) => installClaudePassSync({
     staticOff: providerLoginStaticOff,
     adeDir: layout.adeDir,
     secretsDir: layout.secretsDir,
@@ -33508,6 +33522,7 @@ async function runServe(
             projectRegistry,
             scopeRegistry,
             personalChatScope,
+            botsScope: botsScopeForTimers,
           });
           return activity.activeAgentTurns + (activity.activeAgentCliSessions ?? 0);
         },
@@ -33575,8 +33590,13 @@ async function runServe(
   }
   // This computer's ADE Cloud id, on a cloud computer; empty elsewhere.
   const cloudInstanceId = process.env.ADE_CLOUD_INSTANCE_ID?.trim() ?? "";
-  /** The DAEX Scouts scope, for the cloud timers below (set once the scouts host is built). */
-  let botsScopeForTimers: { bootedRuntime(): Promise<import("./bootstrap").AdeRuntime | null> } | null = null;
+  /** The DAEX Scouts scope, for the cloud timers and busy checks below (set once the scouts host is built). */
+  let botsScopeForTimers: {
+    bootedRuntime(): Promise<import("./bootstrap").AdeRuntime | null>;
+    busyFacts(): Promise<Pick<import("./services/power/cloudKeepAwake").CloudBusyFacts, "chats" | "terminals" | "watchedTerminals">>;
+  } | null = null;
+  /** Cross-scope outbox, for cloud sleep holds and immediate post-wake pump (set once built). */
+  let crossScopeChatsForPower: Pick<import("./services/chat/crossScopeChats").CrossScopeChats, "hasActiveDeliveries" | "pump" | "nextRemoteRetryAt"> | null = null;
   /** The DAEX Scouts sync host, for the brain's projectless sync ingress (set once built). */
   let botsSyncHost: import("./services/sync/botRemoteCommands").BotsSyncHost | null = null;
   /** The DAEX Scouts scope's chat folder, for the chat transcript readers (set once built). */
@@ -33869,7 +33889,7 @@ async function runServe(
         };
         const sources = { projectRegistry, scopeRegistry: readyScopes };
         const [facts, nextWakeAt, phoneAwake] = await Promise.all([
-          readMachineBusyFacts({ ...sources, personalChatScope }),
+          readMachineBusyFacts({ ...sources, personalChatScope, botsScope: botsScopeForTimers, logger: headlessProjectLogger }),
           readMachineNextScheduledWakeAt({
             ...sources,
             personalChatScope,
@@ -33887,7 +33907,11 @@ async function runServe(
         const { busy, reasons, waitingOnPerson } = cloudKeepAwakeModule.decideCloudBusy({
           ...facts,
           setupRunning: cloudKeepAwakeModule.cloudReadySetupRunning(layout.adeDir),
-          holds: [...cloudKeepAwakeModule.cloudBusyHolds(layout.adeDir), ...(phoneAwake ? [cloudKeepAwakeModule.CLOUD_PHONE_BUSY_REASON] : [])],
+          holds: [
+            ...cloudKeepAwakeModule.cloudBusyHolds(layout.adeDir),
+            ...(phoneAwake ? [cloudKeepAwakeModule.CLOUD_PHONE_BUSY_REASON] : []),
+            ...(crossScopeChatsForPower?.hasActiveDeliveries() ? [cloudKeepAwakeModule.CLOUD_OUTBOX_DELIVERY_BUSY_REASON] : []),
+          ],
         }, Date.now());
         cloudActivityReporter?.noteAgents(facts);
         // A timer soon keeps it awake too (keep-awake adds "schedule"); a later
@@ -34164,15 +34188,24 @@ async function runServe(
           return cloudRest ? await cloudRest.saveAtIdle(stillIdle) : null;
         },
         // PR watches the server can't watch (no GitHub App sign-in, an older server, a failed
-        // send): the computer wakes itself to read them, a few minutes after it rests.
+        // send) and remote child wakes that couldn't be handed to the account queue (e.g. an
+        // offline laptop): wake the computer to check/retry instead of dropping them after 24 h asleep.
         restWakeAfterMs: async () => {
+          const onMac = isAdeCloudMac();
           const prWatches = await readMachineActivePrWatches({ projectRegistry, scopeRegistry: readyProjectScopes });
-          return cloudRestWakeModule?.prWatchRestWakeAfterMs({
+          const prWake = cloudRestWakeModule?.prWatchRestWakeAfterMs({
             watches: prWatches.watches,
             readFailed: prWatches.failed,
             serverWatched: cloudPrWakesServerWatched,
-            onMac: isAdeCloudMac(),
+            onMac,
           }) ?? null;
+          const outboxWake = cloudRestWakeModule?.outboxRestWakeAfterMs({
+            nextRetryAt: crossScopeChatsForPower?.nextRemoteRetryAt() ?? null,
+            onMac,
+          }) ?? null;
+          if (prWake == null) return outboxWake;
+          if (outboxWake == null) return prWake;
+          return Math.min(prWake, outboxWake);
         },
         // The relay link closes for the idle sleep's freeze, and opens again when it lifts (`syncTunnelClientService.ts`).
         // The machine-wide link, whichever runtime made it (keyed by its config path, as at shutdown).
@@ -34185,6 +34218,9 @@ async function runServe(
         onWoke: () => {
           if (liftCloudSleepFreeze()) headlessProjectLogger.info("cloud.sleep_freeze_lifted", { at: "woke" });
           cloudRest?.drain("woke");
+          // Flush any cross-scope / cross-machine child or scout completions
+          // queued before sleep without waiting for the 30 s pump tick.
+          void crossScopeChatsForPower?.pump();
           // Ready projects only: one still opening arms its timers from the wall clock when it starts.
           void rearmMachineTimersAfterWake({
             projectRegistry,
@@ -35816,6 +35852,7 @@ async function runServe(
       logger: headlessProjectLogger,
     });
     externalChats.setExternalParentRouter(crossScopeChats.router);
+    crossScopeChatsForPower = crossScopeChats;
     crossScopeChats.start();
     // Register the cross-scope cloud card locator before starting scouts so
     // any cloud approval card asked during boot or from `cloud.call` finds its
@@ -36124,13 +36161,29 @@ async function runServe(
       cancel: (jobId: string) => remoteProviderSignIn.cancel(jobId),
     }
     : undefined;
-  // Pulls the vault, then runs one sign-in pass on it, so a pass or key saved
-  // on another screen is applied here now (the Claude pass reconcile hears the pass).
+  // Pulls the vault and settings, then runs one sign-in pass on it, so a pass
+  // or key saved on another screen is applied here now (the Claude pass reconcile hears the pass).
   const cloudRefreshVault = async () => {
     const runtime = await getMachineAccountRuntime();
-    await runtime.accountVaultStore?.sync();
+    await Promise.all([
+      runtime.accountVaultStore?.sync(),
+      runtime.accountSettingsStore?.sync?.(),
+    ]);
     const { providerLoginSync } = await import("../../desktop/src/main/services/providerLogins/providerLoginSync");
-    await providerLoginSync()?.pass(null);
+    const sync = providerLoginSync();
+    await sync?.refreshAccess({ failureTtlMs: 0 });
+    await sync?.pass(null);
+  };
+  // Waits for the initial provider-login sync (and Claude pass reconcile) on a
+  // booting or waking cloud computer before deciding a provider sign-in is missing.
+  const cloudSyncProviderLogins = async (provider: string) => {
+    await claudePassInstallReady;
+    const { providerLoginGate } = await import("../../desktop/src/main/services/providerLogins/providerLoginHooks");
+    // The gate's pass may have run before the account's saved logins arrived,
+    // so a vault pull and a fresh pass still follow it.
+    const gate = providerLoginGate(provider);
+    if (gate) await gate;
+    await cloudRefreshVault();
   };
   // The runtime a queued message's chat runs in: a project's, or the bots
   // scope's for a scout's chat (`scouts.projectId`, never a registered project).
@@ -36246,6 +36299,7 @@ async function runServe(
       providerReady: cloudProviderReady,
       remoteSignIn: cloudRemoteSignIn,
       refreshVault: cloudRefreshVault,
+      waitForProviderLoginSync: cloudSyncProviderLogins,
       // The person's messages sent before the chat existed (the server keeps them).
       // `waitForChatIdle` runs first (cloudLaunchMessages), so this is one send.
       sendChatMessage: sendCloudChatMessage,
@@ -36408,6 +36462,31 @@ async function runServe(
       onPrWakesSynced: (serverWatched) => {
         cloudPrWakesServerWatched = serverWatched;
       },
+      ...(crossScopeChats
+        ? {
+            handoffRemoteWakes: async (api, { deadline, stillIdle }) => {
+              const { CloudApiError } = await import("../../desktop/src/shared/cloudApiClient");
+              return await crossScopeChats.handoffRemoteToCloudQueue(async (target) => {
+                const timeLeft = deadline - Date.now();
+                if (timeLeft <= 0) return "failed";
+                try {
+                  await api.sendChatWakeMessage(
+                    target.machineKey,
+                    target.parentChatSessionId,
+                    { messageId: target.messageId, remoteWake: target.payload },
+                    { timeoutMs: timeLeft },
+                  );
+                  return "queued";
+                } catch (error) {
+                  if (error instanceof CloudApiError && (error.status === 404 || error.status === 409)) {
+                    return "not_cloud";
+                  }
+                  return "failed";
+                }
+              }, { shouldContinue: () => stillIdle() && Date.now() < deadline });
+            },
+          }
+        : {}),
       backupLanes: laneBackup.createBackupLaneLister({
         cachePath: path.join(layout.adeDir, "cloud", "backup-lanes.json"),
         projects: () => projectRegistry.list().map((record) => ({
@@ -36480,11 +36559,14 @@ async function runServe(
       typeIntoCli: typeIntoCloudCli,
       // A scout's queued ask goes to the scouts host as an ask (`origin: "bot"`).
       ...(scouts ? { acceptBotAsk: (ask: import("../../desktop/src/shared/types/bots").BotAskArgs) => scouts.router.port.ask(ask) } : {}),
+      // A queued remote child/scout completion wake (`origin: "wake"`) goes straight to `acceptRemoteWake`.
+      ...(crossScopeChats ? { acceptRemoteWake: (payload: unknown) => crossScopeChats.acceptRemoteWake(payload) } : {}),
       signIn: {
         logger: headlessProjectLogger,
         providerReady: cloudProviderReady,
         remoteSignIn: cloudRemoteSignIn,
         refreshVault: cloudRefreshVault,
+        waitForProviderLoginSync: cloudSyncProviderLogins,
       },
       ...(holdCloudWork ? { holdFor: holdCloudWork } : {}),
     });
@@ -36624,20 +36706,37 @@ async function runServe(
     if (!peerDeviceId || !cloudKeepAwake) return handler;
     const keepAwake = cloudKeepAwake;
     return Object.assign(async (request: Parameters<JsonRpcHandler>[0]) => {
-      // A personal chat's turn or terminal (`personalChats.call`) is work by the same rule (`cloudRemoteUseKind`).
+      const deliverWakePayload = request.method === "machines.deliverWake" && isRecord(request.params) && isRecord(request.params.payload)
+        ? request.params.payload
+        : null;
+      const deliverWakeInner = deliverWakePayload && isRecord(deliverWakePayload.wake) ? deliverWakePayload.wake : null;
+      const deliverWakeWakesParent = request.method === "machines.deliverWake"
+        && !(deliverWakeInner?.spawnKind === "peer" || deliverWakeInner?.routeQuietly === true);
+      // A personal chat's turn or terminal (`personalChats.call`), a scout write
+      // (`bots.call`), or a waking child completion (`machines.deliverWake`) is
+      // work by the same rule (`cloudRemoteUseKind`).
       const useKind = request.method === "ade/actions/call"
         ? remoteUseKind(request.params)
         : request.method === "personalChats.call" && isRecord(request.params) && cloudKeepAwakeModule
           ? cloudKeepAwakeModule.cloudRemoteUseKind("personalChats", asString(request.params.action), request.params.args)
-          : null;
+          : request.method === "bots.call" && isRecord(request.params) && cloudKeepAwakeModule
+            ? cloudKeepAwakeModule.cloudRemoteUseKind("bots", "call", request.params)
+            : deliverWakeWakesParent
+              ? "work"
+              : null;
       // Typing counts only within the keep-awake's guard (`noteTyping`); past
       // it, a keystroke is not work: no hold, no use reported to the server.
       // Under a freeze `noteTyping` counts nothing (refused work is not use), and the keystroke still meets the door.
       const remoteWork = useKind === "work" || (useKind === "typing" && (keepAwake.noteTyping() || cloudFreezeRefusal() != null));
       const toolWrite = !remoteWork && request.method === "ade/actions/call" ? toolWriteName(request.params) : null;
-      // A personal chat's other writes (a delete, a rename, an interrupt) are no use, and still meet the door.
-      const personalWrite = !remoteWork && request.method === "personalChats.call" && isRecord(request.params)
-        && cloudKeepAwakeModule?.isPersonalChatWrite(asString(request.params.action)) === true;
+      // A personal chat's other writes (a delete, a rename, an interrupt) or a
+      // quiet child completion (card close only) are no use, and still meet the
+      // freeze door so nothing lands after `saveForRest` or on a deleting computer.
+      const personalWrite = !remoteWork && (
+        (request.method === "personalChats.call" && isRecord(request.params)
+          && cloudKeepAwakeModule?.isPersonalChatWrite(asString(request.params.action)) === true)
+        || request.method === "machines.deliverWake"
+      );
       // Noted before the door below: during the idle sleep's last look, before its ask, the use
       // ends the freeze at once (`cloudKeepAwake.ts`), so this work goes ahead and the computer
       // stays awake. A chat's own cleanup at its turn's end is not use.
@@ -36658,7 +36757,11 @@ async function runServe(
         // message to a chat it has to the account's queue, which the move holds
         // and hands to the new computer. A new chat has no queue: the sender
         // shows the sentence and keeps the text.
-        const moving = isRemoteTurnStart(request.params) ? cloudMoveSendRefusal(layout.adeDir) : null;
+        const botsTurnStart = request.method === "bots.call" && isRecord(request.params)
+          && (request.params.method === "ask" || request.params.method === "chat.send" || request.params.method === "chat.startScout");
+        const moving = (isRemoteTurnStart(request.params) || deliverWakeWakesParent || botsTurnStart)
+          ? cloudMoveSendRefusal(layout.adeDir)
+          : null;
         if (moving) throw new JsonRpcError(JsonRpcErrorCode.policyDenied, encodeCodedErrorMessage(moving.code, moving.message), { code: moving.code });
         // The server's idle cleanup may be saving this computer for its delete
         // (`/use`, cloudComputerRest.ts): once the delete started, the work is refused.
@@ -38226,6 +38329,7 @@ async function runServe(
           projectRegistry,
           scopeRegistry,
           personalChatScope,
+          botsScope: botsScopeForTimers,
         })
       ).idle;
     };
@@ -38329,7 +38433,7 @@ async function runServe(
       isOrphaned: () => unmanaged.isOrphanedProcess({ ppid: process.ppid, platform: process.platform, isPidAlive }),
       isBusy: async () => {
         if (hasActiveHeadlessConnections(states)) return true;
-        const activity = await readMachineRuntimeActivitySummary({ projectRegistry, scopeRegistry, personalChatScope });
+        const activity = await readMachineRuntimeActivitySummary({ projectRegistry, scopeRegistry, personalChatScope, botsScope: botsScopeForTimers });
         if (!activity.idle || (activity.activeAgentCliSessions ?? 0) > 0) return true;
         // A phone or a desktop syncing with this brain is using it too.
         const activeProjectId = scopeRegistry.getActiveSyncHostProjectId();

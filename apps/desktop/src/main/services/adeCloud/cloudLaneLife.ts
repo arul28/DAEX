@@ -104,6 +104,9 @@ const IDLE_WAIT_MAX_MS = 24 * 60 * 60_000;
 /** A restart after a resize: a full computer took about two minutes. */
 const RESTART_WAIT_MS = 15 * 60_000;
 const RESTART_POLL_MS = 5_000;
+/** How long a resize waits out a computer that is still changing state (going to sleep) before it fails. */
+const RESIZE_BUSY_WAIT_MS = 2 * 60_000;
+const RESIZE_BUSY_RETRY_MS = 5_000;
 /** ADE on a computer that just started answers in well under this. */
 const CONNECT_WAIT_MS = 10 * 60_000;
 const CONNECT_RETRY_MS = 5_000;
@@ -447,13 +450,23 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
     }
     setStage(record, "resize", "running", { detail: diskGb ? `With a ${diskGb} GB disk` : null });
     assertActive(record, signal);
-    const result = await deps.machines.run({
-      action: "resize",
-      instanceId: record.job.instanceId,
-      shape: record.shape,
-      ...(diskGb ? { disk: diskGb, computerIdle: true } : {}),
-    });
-    if (!result.ok) throw new Error(result.message);
+    // A computer still going to sleep (or still saving a Mac's drive) answers
+    // `try_again` (`retryLater`): that passes on its own, so the step waits it
+    // out instead of failing the job the person just approved.
+    const since = now();
+    for (;;) {
+      const result = await deps.machines.run({
+        action: "resize",
+        instanceId: record.job.instanceId,
+        shape: record.shape,
+        ...(diskGb ? { disk: diskGb, computerIdle: true } : {}),
+      });
+      if (result.ok) break;
+      if (!result.retryLater || now() - since > RESIZE_BUSY_WAIT_MS) throw new Error(result.message);
+      logger.info?.("cloud.lane_job_resize_busy_retry", { jobId: record.job.jobId, waitedMs: now() - since });
+      await sleep(RESIZE_BUSY_RETRY_MS);
+      assertActive(record, signal);
+    }
     setStage(record, "resize", "done");
     deps.changed();
   };

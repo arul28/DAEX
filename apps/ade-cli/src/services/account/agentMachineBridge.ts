@@ -882,8 +882,12 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
       }
       throw error;
     }
+    const wakePayload = isRecord(payload) && isRecord(payload.wake) ? payload.wake : null;
+    // A peer or parent-stopped quiet completion never wakes the parent chat, so
+    // it must not start a sleeping DAEX Cloud computer either.
+    const mayWake = !(wakePayload?.spawnKind === "peer" || wakePayload?.routeQuietly === true);
     const acquired = await acquireWaking(selected, {
-      mayWake: true,
+      mayWake,
       wake: (target) => wakeIfSleepingCloudMachine(target).catch((error: unknown) => {
         options.logger?.warn("agent_cross_machine.wake_delivery_start_failed", { machineKey, error: errorMessage(error) });
         return null;

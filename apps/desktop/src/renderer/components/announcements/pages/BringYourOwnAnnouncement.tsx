@@ -1,0 +1,29 @@
+import { ArrowsLeftRight, LinkSimple, UserCircle, UsersThree } from "@phosphor-icons/react";
+import type { AnnouncementPageProps } from "../announcementPages";
+import { TINT, WhatsNewFeature } from "./WhatsNewFeature";
+import picture from "./assets/bring-your-own.webp";
+import koala from "../../../assets/bots/stills-192/koala.webp";
+
+/**
+ * Your own subscriptions, every way DAEX uses them: many accounts per agent
+ * (was `manage-provider-accounts`), any model in any agent (`custom-harnesses`)
+ * and backup models at a limit (`backup-models`).
+ */
+export default function BringYourOwnAnnouncement({ close }: AnnouncementPageProps) {
+  return (
+    <WhatsNewFeature
+      close={close}
+      place={{ icon: <UserCircle weight="fill" />, name: "Providers" }}
+      headline="Bring *your own subscriptions*."
+      sentence="13 coding agents on the plans you already pay for. Add every account you have, and see which one is signed in on each computer."
+      action={{ tipId: "another-account", label: "Manage accounts" }}
+      picture={{ src: picture, alt: "Settings, Providers: Claude Code, Codex, Cursor, Copilot and more, each with its accounts and the computers they are signed in on" }}
+      scout={koala}
+      callouts={[
+        { spot: "top-right", icon: <ArrowsLeftRight weight="bold" />, tint: TINT.sky, title: "Any model, any agent", detail: "GPT in Claude Code, Claude in Codex" },
+        { spot: "left", icon: <LinkSimple weight="bold" />, tint: TINT.amber, title: "Backup models", detail: "A limit no longer stops a chat" },
+        { spot: "bottom-right", icon: <UsersThree weight="fill" />, title: "Many accounts", detail: "Move a chat to one with room" },
+      ]}
+    />
+  );
+}

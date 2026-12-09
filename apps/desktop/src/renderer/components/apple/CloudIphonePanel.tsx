@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode, useCallback } from "react"
 import type { OpenProjectBinding } from "../../../shared/types";
 import {
   CLOUD_PHONE_DEVICES,
-  CLOUD_PHONE_IDLE_MINUTES,
+  cloudPhoneIdleMinutesOf,
   CLOUD_PHONE_MODELS,
   cloudPhoneDeviceOf,
   type CloudPhoneDevice,
@@ -318,7 +318,7 @@ function CloudPhoneStrip({ control, failure = control.failure }: { control: Clou
   }
   if (failure) return <AppleDeviceStatusStrip error={failure} onDismiss={dismiss} />;
   if (status?.access === "on" && off) {
-    const why = phone?.endReason ? ` ${cloudPhoneEndedWords(phone.endReason)}` : "";
+    const why = phone?.endReason ? ` ${cloudPhoneEndedWords(phone.endReason, phone)}` : "";
     // Start stays even with the credits used up: extra credits may allow it,
     // and when they don't the server's refusal shows here. The iPhone draws
     // from the account's credits, one balance.
@@ -387,7 +387,7 @@ function CloudPhoneRunningStrip({ control }: { control: CloudPhoneControl }) {
       <AppleDeviceNoticeStrip
         sentence={keepError ?? (remaining > 0
           ? `Stops in ${formatPhoneSpan(remaining, true)} with no command or input${minutesPart}.`
-          : `Stopping soon: nothing here used it for ${CLOUD_PHONE_IDLE_MINUTES} minutes.`)}
+          : `Stopping soon: nothing here used it for ${cloudPhoneIdleMinutesOf(phone)} minutes.`)}
         actionLabel={keeping ? "Keeping on" : "Keep on"}
         busy={keeping}
         onAction={keepOn}

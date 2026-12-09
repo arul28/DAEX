@@ -1,4 +1,4 @@
-import { DeviceMobile } from "@phosphor-icons/react";
+import { DeviceMobile, HandTap } from "@phosphor-icons/react";
 import type { AnnouncementPageProps } from "../announcementPages";
 import { WhatsNewFeature } from "./WhatsNewFeature";
 import video from "./assets/phone-stream.mp4";
@@ -9,9 +9,12 @@ export default function PhoneSimulatorAnnouncement({ close }: AnnouncementPagePr
   return (
     <WhatsNewFeature
       close={close}
-      place={{ icon: <DeviceMobile size={17} weight="fill" />, name: "iPhone app" }}
-      headline="The simulator, on your iPhone."
+      place={{ icon: <DeviceMobile weight="fill" />, name: "iPhone app" }}
+      headline="The simulator, *on your iPhone*."
       sentence="Tap and swipe the simulator from your phone, live."
+      callouts={[
+        { spot: "top-left", icon: <HandTap weight="fill" />, title: "Tap and swipe", detail: "Live, from your phone" },
+      ]}
       action={{ tipId: "phone", label: "Pair your iPhone" }}
       recording={{
         video,

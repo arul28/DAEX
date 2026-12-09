@@ -37,17 +37,13 @@ export const USAGE_REFRESH_HISTORY_REMOTE_TRANSPORT_TIMEOUT_MS =
   LEDGER_WORKER_TIMEOUT_MS + 15_000;
 
 /**
- * One `xcodebuild` of the lane's app. A cold Release build of DAEX's own iOS
- * app took over 10 minutes on a MacBook (2026-12-08), so the old 10-minute cap
- * failed every such build as "Could not build".
+ * How long a caller waits on a simulator launch. The build in it has no fixed
+ * limit: it runs as long as it keeps printing and is stopped only after 10
+ * minutes of silence (`XCODEBUILD_STALL_MS` in iosSimulatorService), so a
+ * cold Release build of a large app (10+ min) is never cut off. The caller
+ * waits long enough for any healthy build.
  */
-export const IOS_SIMULATOR_XCODEBUILD_TIMEOUT_MS = 20 * 60_000;
-
-/**
- * A cold simulator launch is boot (90s) + xcodebuild (20 min) + install (180s)
- * + launch (60s) = 25.5 min worst case; 28 min keeps headroom above that sum.
- */
-export const IOS_SIMULATOR_LAUNCH_TIMEOUT_MS = 28 * 60_000;
+export const IOS_SIMULATOR_LAUNCH_TIMEOUT_MS = 120 * 60_000;
 
 /**
  * Preview Lab drives Xcode's preview toolchain, which compiles the target
@@ -425,6 +421,8 @@ const LONG_RUNNING_LOCAL_RUNTIME_ACTION_TIMEOUTS: ReadonlyMap<string, number> = 
   // The ADE Cloud iPhone: a build uploads the project and builds it there; a
   // start may wait for a free phone (`CLOUD_PHONE_CALL_TIMEOUT_MS`, `CLOUD_PHONE_BUILD_TIMEOUT_MS`).
   ["cloud_phone.launch", CLOUD_PHONE_BUILD_TIMEOUT_MS],
+  // A saved state's save or restore (a snapshot of the whole phone) rides on control.
+  ["cloud_phone.control", CLOUD_PHONE_BUILD_TIMEOUT_MS],
   ["cloud_phone.installApp", CLOUD_PHONE_BUILD_TIMEOUT_MS],
   ["cloud_phone.runTests", CLOUD_PHONE_BUILD_TIMEOUT_MS],
   ["cloud_phone.build", CLOUD_PHONE_BUILD_TIMEOUT_MS],
@@ -433,7 +431,6 @@ const LONG_RUNNING_LOCAL_RUNTIME_ACTION_TIMEOUTS: ReadonlyMap<string, number> = 
   ["cloud_phone.look", CLOUD_PHONE_CALL_TIMEOUT_MS],
   ["cloud_phone.act", CLOUD_PHONE_CALL_TIMEOUT_MS],
   ["cloud_phone.screenshot", CLOUD_PHONE_CALL_TIMEOUT_MS],
-  ["cloud_phone.control", CLOUD_PHONE_CALL_TIMEOUT_MS],
   ["cloud_phone.logs", CLOUD_PHONE_CALL_TIMEOUT_MS],
   ["cloud_phone.record", CLOUD_PHONE_CALL_TIMEOUT_MS],
   ["cloud_phone.perf", CLOUD_PHONE_CALL_TIMEOUT_MS],

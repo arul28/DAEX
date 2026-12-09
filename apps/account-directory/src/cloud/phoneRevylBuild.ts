@@ -78,6 +78,8 @@ const SCHEME = /^[A-Za-z0-9 _.+()-]{1,200}$/;
  * character or backslash. Any other name is fine (`buildCommand` single-quotes
  * it), so whatever folder the brain finds or a person names, the build takes.
  */
+/** A build configuration's name as the build command may carry it: no spaces or shell characters. */
+const BUILD_CONFIGURATION = /^[A-Za-z][A-Za-z0-9_-]{0,40}$/;
 const SUB_PATH = /^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))[^\u0000-\u001f\u007f\\]{1,500}$/;
 /** A build's cache name from the brain: its project, never a path. */
 const CACHE_KEY = /^[a-z0-9-]{1,64}$/;
@@ -93,7 +95,8 @@ type RevylBuildInput = {
   /** The folder inside the upload to build (`.` for the top), or the project or workspace it names. */
   sub: string;
   scheme: string | null;
-  configuration: "Debug" | "Release";
+  /** Debug, Release, or the project's own (`BUILD_CONFIGURATION`: a plain name, since the build command carries it). */
+  configuration: string;
   clean: boolean;
   /** The source is one Simulator `.app` built elsewhere: the runner only hands it back as the build's app. */
   prebuilt: boolean;
@@ -347,7 +350,7 @@ export async function routeRevylBuild(
   const recipe = revylRecipe(app, {
     sub,
     scheme,
-    configuration: args.configuration === "Release" ? "Release" : "Debug",
+    configuration: typeof args.configuration === "string" && BUILD_CONFIGURATION.test(args.configuration) ? args.configuration : "Debug",
     clean: args.clean === true,
     prebuilt: args.prebuilt === true,
     image,

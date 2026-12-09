@@ -1950,3 +1950,28 @@ describe.skipIf(process.platform === "win32")("serviceBrainPidBesideHandRunBrain
     expect(serviceBrainPidBesideHandRunBrain()).toBe(leavesSyncToOther ? otherBrain!.pid : null);
   });
 });
+
+describe("isEntrypointSupervisorRunningForSocket", () => {
+  it("matches a running Linux entrypoint loop only for its own ADE_HOME socket", async () => {
+    const { isEntrypointSupervisorRunningForSocket } = await import("./entrypointSupervisor");
+    const procRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-entrypoint-proc-"));
+    try {
+      const fakePid = process.pid === 424242 ? "424243" : "424242";
+      const pidDir = path.join(procRoot, fakePid);
+      fs.mkdirSync(pidDir, { recursive: true });
+      fs.writeFileSync(path.join(pidDir, "cmdline"), "/bin/sh\0/usr/local/bin/ade-entrypoint.sh\0", "utf8");
+      fs.writeFileSync(path.join(pidDir, "environ"), "HOME=/home/node\0ADE_HOME=/home/node/.ade\0", "utf8");
+
+      expect(isEntrypointSupervisorRunningForSocket("/home/node/.ade/sock/ade.sock", {
+        platform: "linux",
+        procRoot,
+      })).toBe(true);
+      expect(isEntrypointSupervisorRunningForSocket("/tmp/isolated-test/.ade/sock/ade.sock", {
+        platform: "linux",
+        procRoot,
+      })).toBe(false);
+    } finally {
+      fs.rmSync(procRoot, { recursive: true, force: true });
+    }
+  });
+});

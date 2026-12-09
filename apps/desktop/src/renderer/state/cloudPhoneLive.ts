@@ -1,6 +1,6 @@
 import { useEffect, useState, useSyncExternalStore, type RefObject } from "react";
 import type { OpenProjectBinding } from "../../shared/types";
-import { CLOUD_PHONE_IDLE_MINUTES, CLOUD_PHONE_IDLE_SECONDS, CLOUD_PHONE_MAX_MINUTES, type CloudPhoneStatusView } from "../../shared/cloudPhone";
+import { CLOUD_PHONE_MAX_MINUTES, cloudPhoneIdleMinutesOf, cloudPhoneIdleSecondsOf, type CloudPhoneStatusView } from "../../shared/cloudPhone";
 import { BRAND } from "../../shared/brand";
 import { registerAccountOwnedCache } from "./accountOwnedCaches";
 import { accountReadStamp, accountScope, isAccountReadCurrent, type AccountReadStamp } from "./accountScopedStorage";
@@ -11,7 +11,7 @@ import { accountReadStamp, accountScope, isAccountReadCurrent, type AccountReadS
  * account, so any brain's read is the same phone; each read is published here
  * and every surface follows the newest.
  *
- * Idle: NoMac stops a phone after `CLOUD_PHONE_IDLE_SECONDS` with no tool call
+ * Idle: the provider stops a phone after its `idleSeconds` (`cloudPhoneIdleSecondsOf`) with no tool call
  * or person's input. The brain reports its own last call (`lastActivityAt`);
  * this window adds the person's last input in the pane. Another machine's
  * agent may also be using the phone, so the countdown is the earliest the
@@ -156,7 +156,7 @@ export function cloudPhoneIdleStopAt(value: CloudPhoneLive): number | null {
   const last = Math.max(value.status?.lastActivityAt ?? 0, value.inputAt ?? 0, phone.readyAt ?? 0);
   if (last <= 0) return null;
   // Never past the phone's time limit, when it ends whatever is done.
-  const stopAt = Math.min(last + CLOUD_PHONE_IDLE_SECONDS * 1_000, phone.readyAt ? phone.readyAt + CLOUD_PHONE_MAX_MINUTES * 60_000 : Number.POSITIVE_INFINITY);
+  const stopAt = Math.min(last + cloudPhoneIdleSecondsOf(phone) * 1_000, phone.readyAt ? phone.readyAt + CLOUD_PHONE_MAX_MINUTES * 60_000 : Number.POSITIVE_INFINITY);
   return value.readAt > stopAt + IDLE_STOP_GRACE_MS ? null : stopAt;
 }
 
@@ -198,7 +198,6 @@ export function useCloudPhoneIdleCountdown(value: CloudPhoneLive, active: boolea
 export const CLOUD_PHONE_ALREADY_STOPPED = "The phone already stopped.";
 
 const CLOUD_PHONE_END_REASONS: Readonly<Record<string, string>> = {
-  idle: `It stopped after ${CLOUD_PHONE_IDLE_MINUTES} minutes with nothing to do.`,
   time_limit: "It reached its time limit.",
   // No per-phone billing mode reaches the app (a phone started before credits keeps minutes): true for both.
   spend_cap: "It reached its spend limit.",
@@ -209,8 +208,9 @@ const CLOUD_PHONE_END_REASONS: Readonly<Record<string, string>> = {
 };
 
 /** Why an ended phone ended, as one sentence (the pane's strip, the phone's sheet). */
-export function cloudPhoneEndedWords(endReason: string | null | undefined): string {
+export function cloudPhoneEndedWords(endReason: string | null | undefined, phone?: { idleSeconds?: number | null } | null): string {
   if (!endReason) return "It stopped.";
+  if (endReason === "idle") return `It stopped after ${cloudPhoneIdleMinutesOf(phone)} minutes with nothing to do.`;
   return CLOUD_PHONE_END_REASONS[endReason] ?? `It ended (${endReason}).`;
 }
 

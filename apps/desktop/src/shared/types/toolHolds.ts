@@ -75,6 +75,12 @@ export type ToolHold = {
   /** When the person took it; null while it waits for them. */
   takenAt: string | null;
   expiresAt: string;
+  /**
+   * A touch on the tool's picture while the agent used it: the agent's acting
+   * calls are refused as for any hold, but the chat gets no card and no note,
+   * at the start or at the end. A look is not a hand-off.
+   */
+  quiet?: boolean;
 };
 
 /**
@@ -114,6 +120,8 @@ export type ToolHoldTakeOverArgs = {
   kind: ToolHoldKind;
   laneId?: string | null;
   timeoutMs?: number | null;
+  /** A touch on the tool's picture (`ToolHold.quiet`). */
+  quiet?: boolean;
 };
 
 export type ToolHoldHandBackArgs = {

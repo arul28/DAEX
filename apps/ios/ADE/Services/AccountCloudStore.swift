@@ -111,6 +111,12 @@ final class AccountCloudStore: ObservableObject {
   /// held message, ever, not once per read.
   private(set) var textMatchedTranscriptRows: [String: String] = [:]
   private static let deliveredAwaitingThreadLimit: TimeInterval = 120
+  /// Tracks in-flight and recent `followQueue` delivery callbacks per chat key so a
+  /// SwiftUI `.task(id:)` restart when `movingMessageCount` drops to 0 never double-fires
+  /// `onDelivered`, while a later foreground resume with an unretired delivered message still retries.
+  private var deliveredCallbacksInFlight: Set<String> = []
+  private var deliveredCallbackFiredAt: [String: Date] = [:]
+  private static let deliveredResumeRetryCooldown: TimeInterval = 3
 
   /// Bumped on an account change: an answer to the last account's read lands nowhere.
   private var accountGeneration = 0
@@ -543,8 +549,36 @@ final class AccountCloudStore: ObservableObject {
     var sawComingUp = false
     var computerSettled = false
     var reads = 0
-    // Read once at open: another device may have queued a message.
+    func fireDelivered() {
+      let generation = accountGeneration
+      deliveredCallbacksInFlight.insert(key)
+      deliveredCallbackFiredAt[key] = Date()
+      Task { @MainActor [weak self] in
+        defer {
+          if let self, generation == self.accountGeneration {
+            self.deliveredCallbacksInFlight.remove(key)
+          }
+        }
+        guard let self, generation == self.accountGeneration else { return }
+        await onDelivered()
+      }
+    }
+    // Read once at open: another device may have queued a message, or one
+    // that was open (or already delivered and awaiting the transcript) before
+    // the app backgrounded may have finished while this follow was paused.
+    let initialOpenBefore = Set((queued[key] ?? []).filter(\.isOpen).map(\.messageId))
     await reconcile(machineKey: machineKey, chatId: chatId, using: sync)
+    let initialOpenAfter = Set((queued[key] ?? []).filter(\.isOpen).map(\.messageId))
+    let initialLeftOpen = !initialOpenBefore.subtracting(initialOpenAfter).isEmpty
+    let hasMovingAfterInitial = (queued[key] ?? []).contains(where: \.isMoving)
+    let canRetryDeliveredOnResume = !deliveredCallbacksInFlight.contains(key)
+      && (deliveredCallbackFiredAt[key].map { Date().timeIntervalSince($0) >= Self.deliveredResumeRetryCooldown } ?? true)
+    let initialDeliveredAwaiting = !hasMovingAfterInitial
+      && canRetryDeliveredOnResume
+      && threadMessages(machineKey: machineKey, chatId: chatId).contains { $0.state == "delivered" }
+    if initialLeftOpen || initialDeliveredAwaiting {
+      fireDelivered()
+    }
     while !Task.isCancelled {
       guard (queued[key] ?? []).contains(where: \.isMoving) else {
         // The message ended (sent or failed) while the computer's start was unsettled: one last read.
@@ -568,11 +602,7 @@ final class AccountCloudStore: ObservableObject {
       if openAfter != openBefore {
         delay = 3
         if !openBefore.subtracting(openAfter).isEmpty {
-          let generation = accountGeneration
-          Task { @MainActor [weak self] in
-            guard let self, generation == self.accountGeneration else { return }
-            await onDelivered()
-          }
+          fireDelivered()
         }
       } else {
         delay = min(delay + 2, 10)
@@ -770,46 +800,76 @@ final class AccountCloudStore: ObservableObject {
 
   /// Reads the newest part of a saved chat and hands it to the chat's thread
   /// engine as its snapshot. One part per page: a part can be megabytes.
+  /// When the newest part(s) carry only non-timeline metadata (such as a
+  /// trailing `context_usage` snapshot written at sleep), keeps stepping to
+  /// older parts until at least one visible timeline row is decoded (bounded).
   /// Decoded off the main actor. Older parts follow through `olderSavedPage`.
   func loadSavedTranscript(key: ChatThreadKey, accountMachineKey: String, using sync: SyncService) {
     let id = key.description
     guard transcriptReads[id] == nil else { return }
     let generation = accountGeneration
     transcriptReads[id] = Task { @MainActor [weak self, weak sync] in
-      defer { self?.transcriptReads[id] = nil }
+      defer {
+        if let self, generation == self.accountGeneration { self.transcriptReads[id] = nil }
+      }
       guard let self, let sync else { return }
       // A read that can't happen or fails says so in the thread, with Retry
       // (`markSnapshotStalled`), never an empty chat that looks like no history.
       guard let client = await sync.cloudServerClient() else {
         // A read started for an account that has since signed out says nothing to the next one.
         guard generation == self.accountGeneration, !Task.isCancelled else { return }
+        guard sync.savedCloudChatAccountKey(forThreadKey: key) != nil else { return }
         sync.chatThreadRegistry.markSnapshotStalled(key, message: "Sign in to \(Brand.name) to read this chat.")
         return
       }
-      var page: CloudChatTranscriptPage
+      var pagesRead = 0
+      var events: [ChatThreadLiveEvent] = []
+      var firstSequenceByPart: [Int: Int] = [:]
+      var hasMore = false
+      var nextBefore: Int? = nil
+      let maxInitialPages = 8
       do {
-        page = try await client.transcriptPage(machineKey: accountMachineKey, chatId: key.sessionId)
-        // A server page reads a bounded number of parts and skips empty ones,
-        // so it can come back with none while older ones remain: read on (a
-        // few pages) to the first with a part, never an empty first snapshot.
-        var extraPages = 0
-        while page.parts.isEmpty, page.hasMore, let before = page.nextBefore, extraPages < 4, !Task.isCancelled {
-          extraPages += 1
-          page = try await client.transcriptPage(machineKey: accountMachineKey, chatId: key.sessionId, before: before)
+        var cursor: Int? = nil
+        // A server page returns one saved part (or skips empty ones). A trailing
+        // part often holds only non-timeline metadata like `context_usage`; step
+        // back (bounded) while accumulating parts so the first snapshot shows
+        // real messages instead of "No saved messages yet".
+        while pagesRead < maxInitialPages, !Task.isCancelled {
+          let page = try await client.transcriptPage(machineKey: accountMachineKey, chatId: key.sessionId, before: cursor)
+          pagesRead += 1
+          hasMore = page.hasMore
+          nextBefore = page.nextBefore
+          if !page.parts.isEmpty {
+            let pageParts = page.parts
+            let decoded = await Task.detached(priority: .userInitiated) {
+              accountCloudDecodeParts(pageParts)
+            }.value
+            firstSequenceByPart.merge(decoded.firstSequenceByPart) { $1 }
+            // Pages arrive newest-first; prepend older events to keep chronological order.
+            events = decoded.events + events
+          }
+          if accountCloudEventsHaveVisibleRow(events) { break }
+          guard page.hasMore, let before = page.nextBefore, cursor.map({ before < $0 }) ?? true else { break }
+          cursor = before
         }
       } catch {
-        accountCloudLog.notice("cloud_store read=transcript failed error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
+        accountCloudLog.notice("cloud_store read=transcript failed chat=\(key.sessionId, privacy: .public) machine=\(accountMachineKey, privacy: .public) error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
         guard generation == self.accountGeneration, !Task.isCancelled else { return }
+        guard sync.savedCloudChatAccountKey(forThreadKey: key) != nil else { return }
         sync.chatThreadRegistry.markSnapshotStalled(key, message: "\(Brand.name) couldn't read this chat's saved copy. \(cloudServerFailureMessage(error))")
         return
       }
       let sessionId = key.sessionId
-      let decoded = await Task.detached(priority: .userInitiated) {
-        accountCloudDecodeParts(page.parts)
-      }.value
-      let events = decoded.events
       guard generation == self.accountGeneration, !Task.isCancelled else { return }
-      self.transcriptPartFirstSequence[id, default: [:]].merge(decoded.firstSequenceByPart) { $1 }
+      // If the cloud computer woke and connected while the saved copy was in
+      // flight, the live link now owns the thread: never overwrite a live
+      // snapshot or active turn with the older saved copy.
+      guard sync.savedCloudChatAccountKey(forThreadKey: key) != nil else { return }
+      guard sync.chatThreadRegistry.hasEngine(for: key) else {
+        accountCloudLog.notice("cloud_store read=transcript skip=no_engine chat=\(sessionId, privacy: .public) machine=\(accountMachineKey, privacy: .public) fleet=\(key.machineKey, privacy: .public)")
+        return
+      }
+      self.transcriptPartFirstSequence[id, default: [:]].merge(firstSequenceByPart) { $1 }
       // A read again (the chat reopened, a delivered message) keeps the
       // older place the reader already paged to only while the newest part
       // still starts where it did: the engine keeps those older rows then.
@@ -818,7 +878,7 @@ final class AccountCloudStore: ObservableObject {
       // A first read has no entry; one paged to the top keeps `.top`.
       // This cursor is only the fallback: `olderSavedPage` pages from the
       // engine's own oldest row when it names one.
-      let newest = page.hasMore ? page.nextBefore : nil
+      let newest = hasMore ? nextBefore : nil
       if self.transcriptPaging[id].map({ $0.newestNextBefore != newest }) ?? true {
         self.transcriptPaging[id] = TranscriptPaging(
           newestNextBefore: newest,
@@ -829,7 +889,7 @@ final class AccountCloudStore: ObservableObject {
         ChatThreadSnapshotInput(
           sessionId: sessionId,
           events: events,
-          hasOlderHistory: page.hasMore,
+          hasOlderHistory: hasMore,
           turnActive: false,
           sessionFound: true,
           // Saved lines carry their durable `sequence`: the engine asks for
@@ -864,8 +924,12 @@ final class AccountCloudStore: ObservableObject {
     guard let client = await sync.cloudServerClient(), generation == accountGeneration else {
       return .failed(sessionId: key.sessionId, message: "Sign in to \(Brand.name) to read earlier messages.")
     }
-    while true {
+    var accumulated: [ChatThreadLiveEvent] = []
+    var pagesRead = 0
+    let maxOlderPages = 8
+    while pagesRead < maxOlderPages {
       let page = try await client.transcriptPage(machineKey: accountMachineKey, chatId: key.sessionId, before: before)
+      pagesRead += 1
       let decoded = await Task.detached(priority: .userInitiated) {
         accountCloudDecodeParts(page.parts)
       }.value
@@ -876,16 +940,23 @@ final class AccountCloudStore: ObservableObject {
       transcriptPartFirstSequence[id, default: [:]].merge(decoded.firstSequenceByPart) { $1 }
       let next: TranscriptPaging.Cursor = page.hasMore ? page.nextBefore.map(TranscriptPaging.Cursor.before) ?? .top : .top
       transcriptPaging[id]?.olderBefore = next
-      let events = oldestHeld.map { oldest in
+      let pageEvents = oldestHeld.map { oldest in
         decoded.events.filter { $0.envelope.sequence.map { $0 < oldest } ?? true }
       } ?? decoded.events
-      // A part the engine already holds all of (a stored cursor behind its
-      // oldest row): read on to the first part with something older.
-      guard events.isEmpty, case .before(let older) = next, older < before else {
-        return ChatThreadOlderPageInput(sessionId: key.sessionId, events: events, hasMore: next != .top)
+      if !pageEvents.isEmpty {
+        accumulated = pageEvents + accumulated
+      }
+      // Step past parts the engine already holds or that carry only metadata
+      // (e.g. a lone `context_usage` part) so scroll-back adds visible rows.
+      if accountCloudEventsHaveVisibleRow(accumulated) {
+        return ChatThreadOlderPageInput(sessionId: key.sessionId, events: accumulated, hasMore: next != .top)
+      }
+      guard case .before(let older) = next, older < before else {
+        return ChatThreadOlderPageInput(sessionId: key.sessionId, events: accumulated, hasMore: next != .top)
       }
       before = older
     }
+    return ChatThreadOlderPageInput(sessionId: key.sessionId, events: accumulated, hasMore: transcriptPaging[id]?.olderBefore != .top)
   }
 
   /// The server `before` (a part seq, exclusive) for the next older page.
@@ -981,6 +1052,8 @@ final class AccountCloudStore: ObservableObject {
     hiddenMessageOrder = []
     hiddenMessagesUserId = nil
     deliveredAwaitingThread = [:]
+    deliveredCallbacksInFlight = []
+    deliveredCallbackFiredAt = [:]
     retiredFromThread = []
     textMatchedTranscriptRows = [:]
     transcriptPaging = [:]
@@ -1022,6 +1095,34 @@ func accountCloudDecodeParts(_ parts: [CloudChatTranscriptPage.Part]) -> (events
     }
   }
   return (events, firstSequenceByPart)
+}
+
+/// Whether decoded saved-transcript events include at least one row the
+/// timeline renders. Trailing saved parts often carry only metadata such as
+/// `context_usage` (`.tokens`), `activity`, or `status`; handing that alone to
+/// the engine leaves `timelineCount == 0` and shows "No saved messages yet".
+func accountCloudEventsHaveVisibleRow(_ events: [ChatThreadLiveEvent]) -> Bool {
+  for entry in events {
+    switch entry.envelope.event {
+    case .userMessage, .text, .toolCall, .toolResult, .fileChange, .command, .plan, .planText,
+         .reasoning, .approvalRequest, .structuredQuestion, .error, .systemNotice,
+         .subagentStarted, .subagentResult, .completionReport, .webSearch, .contextCompact,
+         .autoApprovalReview, .adeCard, .ctoLearned, .codexTurnStalled, .codexTurnRecovery,
+         .turnRecovery, .codexImageGeneration, .codexImageView, .modelHandoff:
+      return true
+    // Metadata the timeline draws no row for. Listed, not `default`: a new
+    // event kind must be sorted here before it compiles.
+    case .userMessageResolution, .userMessageReaction, .assistantMessageReaction, .pendingInputResolved,
+         .status, .delegationState, .done, .tokens, .codexTokenUsage, .contextUsage, .conversationReset,
+         .interruptReceipt, .queueReordered, .commandLifecycle, .claudeGoalUpdated, .claudeGoalCleared,
+         .goalUpdated, .goalCleared, .activity, .stepBoundary, .todoUpdate, .subagentProgress,
+         .scheduledWorkUpdate, .transcriptRetraction, .toolUseSummary, .codexContextCompaction,
+         .codexSafetyBuffering, .codexModerationMetadata, .turnDiagnostics, .codexSleep, .turnHealth, .turnResumable,
+         .codexThreadDeleted, .sources, .promptSuggestion, .unknown:
+      continue
+    }
+  }
+  return false
 }
 
 /// The held messages a chat's transcript shows (`cloudHeldMessagesShown`),

@@ -2432,6 +2432,8 @@ export type AgentChatEvent =
       background?: boolean;
       taskType?: "subagent" | "background" | "local_workflow" | "cron" | "other";
       spawnKind?: AgentChatSpawnKind;
+      /** Spawned on another machine: display name of the machine running this child. */
+      childMachineName?: string;
       /**
        * A spawned ADE chat that started read-only (`permissionMode "plan"`):
        * a background helper, not a task of its own. The CTO thread groups it
@@ -5851,6 +5853,12 @@ export type AgentChatCrossMachineHandoffCapsule = {
    * destinations whose preflight answered `cliMoveSupport: 1`.
    */
   cli?: AgentChatCrossMachineCliMove;
+  /**
+   * Secret token minted by the source brain for this move so in-flight children
+   * still running on the source machine can forward their completion wakes to
+   * the moved parent on the destination machine. Never exposed on UI records.
+   */
+  childReportWakeToken?: string;
 };
 
 /**
@@ -6277,6 +6285,8 @@ export type AgentChatAcceptCrossMachineHandoffResult = {
   scheduledWorkIds?: string[];
   /** A moved agent CLI: how it started there. `session` then names the CLI row. */
   cli?: AgentChatCrossMachineCliArrival;
+  /** True when the destination stored `capsule.childReportWakeToken` and will accept forwarded child completions. */
+  childReportForwardingSupported?: boolean;
 };
 
 export type AgentChatMarkCrossMachineHandoffArgs = {

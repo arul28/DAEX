@@ -48,12 +48,19 @@ export async function takeOverChatTool(args: {
   kind: ToolHoldKind;
   laneId: string | null;
   pin: OpenProjectBinding | null;
+  /** A touch on the tool's picture (`ToolHold.quiet`). */
+  quiet?: boolean;
 }): Promise<ToolHold | null> {
   const api = window.ade?.workTools;
   try {
     // No pin: the chat runs on this window's own brain.
     const result = api?.takeOver
-      ? await api.takeOver({ chatSessionId: args.chatSessionId, kind: args.kind, laneId: args.laneId }, args.pin)
+      ? await api.takeOver({
+        chatSessionId: args.chatSessionId,
+        kind: args.kind,
+        laneId: args.laneId,
+        ...(args.quiet ? { quiet: true } : {}),
+      }, args.pin)
       : null;
     if (result?.hold) {
       noteToolHold(result.hold);

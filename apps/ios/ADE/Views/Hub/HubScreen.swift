@@ -857,6 +857,22 @@ struct HubScreen: View {
       syncService.selectProject(project, accountProjectId: accountJoin.accountIdByCardId[project.id])
       return
     }
+    // Every copy is on a sleeping ADE Cloud computer: open the project's
+    // account view, whose chats read their saved copies. Focusing the
+    // computer would connect to it, which wakes it and costs credits just for
+    // looking; a message sent from a chat still wakes it.
+    if cloudCopyIsAsleep(owner) {
+      // A connected computer's copy serves it without waking anything.
+      let others = (fleetMerge.projectLocations[project.id] ?? []).filter { $0.machineKey != owner.machineKey }
+      if let live = others.first(where: { machineFleet.machine(for: $0.machineKey)?.state == .live }) {
+        openFleetCopy(live.project, onMachine: live.machineKey, cardId: project.id)
+        return
+      }
+      if let accountId = accountJoin.accountIdByCardId[project.id] {
+        syncService.openAccountProjectScope(accountId)
+        return
+      }
+    }
     // Lives only on another machine: focus that machine, then open it there.
     switch hubCardOpenAvoidingGoneComputers(
       preferred: owner,
@@ -876,6 +892,21 @@ struct HubScreen: View {
         detail: "Its \(Brand.cloudName) computers were deleted, and this account doesn't list the project. Its chats are still in Activity, saved."
       )
     }
+  }
+
+  /// An ADE Cloud copy whose computer is asleep (not running and not waking): opening it on that computer would wake it.
+  private func cloudCopyIsAsleep(_ location: HubRemoteOwner) -> Bool {
+    guard syncService.isCloudFleetKey(location.machineKey),
+          machineFleet.machine(for: location.machineKey)?.state != .live
+    else { return false }
+    if let instance = syncService.cloudServerInstance(fleetKey: location.machineKey) {
+      return instance.isResting
+    }
+    if machineFleet.restingCloudMachines.contains(where: { $0.machineKey == location.machineKey }) { return true }
+    // Not read yet (right after sign-in or a cold launch, before the account's
+    // computer list loads): treated as asleep, since opening it on that
+    // computer would wake it and spend credits just for looking.
+    return true
   }
 
   /// A computer the account no longer has: a deleted ADE Cloud computer (its

@@ -4,93 +4,123 @@
  * content (pages/*.tsx). Page-specific styles live with their page.
  */
 
-/* Pages set their own height (pages/whatsNewFeature.css), so the frame hugs them. */
+/* Pages set their own height (pages/whatsNewFeature.css), so the frame hugs them.
+   The panel is always DAEX's dusk (WhatsNewSky.tsx), so it carries the dark
+   theme's tokens in every theme: buttons, dots and text read on the sky. */
 .ade-whats-new {
   position: relative;
   isolation: isolate;
   overflow: hidden;
+  --color-bg: #0c0b10;
+  --color-fg: #f3f0ff;
+  --color-card: #1a1830;
+  --color-muted-fg: #a39fbd;
+  --color-border: #302c42;
+  --kit-text-2: rgba(233, 228, 255, 0.78);
+  --kit-text-3: rgba(233, 228, 255, 0.55);
+  --kit-hover: rgba(239, 234, 255, 0.08);
+  --kit-active: rgba(239, 234, 255, 0.12);
+  --kit-panel-edge: rgba(196, 181, 253, 0.16);
+  color-scheme: dark;
+  background: #0a0918;
+  border: 1px solid rgba(196, 181, 253, 0.2);
+  border-radius: 18px;
+  box-shadow:
+    0 0 0 1px rgba(5, 3, 20, 0.6),
+    0 40px 120px -20px rgba(4, 2, 16, 0.85),
+    0 0 140px -30px rgba(124, 58, 237, 0.45);
 }
 
-/* The glow: three soft lights in the background picture's colours
-   (`--wn-glow-1…4`, set from AnnouncementsHost), behind everything in the
-   panel. Each page moves them (a transform transition) and each drifts on its
-   own slow loop. Transform and opacity only, so it stays on the compositor,
-   and it only runs while the modal is open.
-
-   The drift moves in steps, 8 a second, all three on the same 125 ms beat
-   (the durations, delays and step counts below are all whole multiples of
-   it). A light moves under 1 px per step, which its soft edge hides. A smooth
-   loop drew a new frame on every display refresh, and the dialog's blurred
-   scrim makes each frame redraw the whole window on macOS; a stepped one
-   draws only at its steps. It stays plain CSS on the compositor
-   (`data-loop-clock="off"`): the step clock (`lib/steppedLoopClock.ts`)
-   would resume a paused loop at the current time, so the lights would jump.
-   The drift holds still, where it is, after 10 s with no input
-   (`caret-resting`) and while the window is not in front (`data-resting`,
-   set by AnnouncementsHost). */
-.ade-whats-new-glow {
+/* The sky (WhatsNewSky.tsx), behind everything in the panel. */
+.ade-wn-sky {
   position: absolute;
   inset: 0;
   z-index: -1;
   overflow: hidden;
   pointer-events: none;
+  background:
+    radial-gradient(ellipse 70% 42% at 62% 78%, rgba(139, 92, 246, 0.42) 0%, rgba(139, 92, 246, 0.12) 45%, transparent 75%),
+    radial-gradient(ellipse 30% 24% at 26% 80%, rgba(219, 39, 119, 0.2) 0%, transparent 70%),
+    radial-gradient(ellipse 26% 20% at 84% 74%, rgba(255, 210, 122, 0.1) 0%, transparent 70%),
+    linear-gradient(180deg, #07061a 0%, #0f0c2a 38%, #1a1240 70%, #0a0a0f 100%);
 }
-.ade-whats-new-glow > span {
+.ade-wn-sky-stars {
   position: absolute;
-  top: 0;
-  left: 0;
-  width: 68%;
-  aspect-ratio: 1;
-  transition: transform 1400ms cubic-bezier(0.22, 1, 0.36, 1);
+  inset: 0 0 auto;
+  width: 100%;
+  height: 72%;
+  mask-image: linear-gradient(to bottom, #000 35%, transparent);
 }
-.ade-whats-new-glow > span::before {
+.ade-wn-sky-cloud {
+  position: absolute;
+}
+.ade-wn-sky-cloud svg { display: block; width: 100%; }
+.ade-wn-sky-cloud[data-cloud="1"] { left: -9%; top: -3%; width: 300px; opacity: 0.32; }
+.ade-wn-sky-cloud[data-cloud="2"] { left: 74%; top: 6%; width: 250px; opacity: 0.3; }
+
+/* The bank along the bottom: the footer rests on it. */
+.ade-wn-sky-bank {
+  position: absolute;
+  inset: auto 0 0;
+  height: 118px;
+  opacity: 0.85;
+  mask-image: linear-gradient(to bottom, #000 30%, rgba(0, 0, 0, 0.55));
+}
+.ade-wn-sky-bank-glow {
+  position: absolute;
+  inset: auto 8% 34% 8%;
+  height: 55%;
+  border-radius: 50%;
+  background: radial-gradient(ellipse at center, rgba(244, 114, 182, 0.3), transparent 70%);
+}
+.ade-wn-sky-bank-row {
+  position: absolute;
+  inset: auto -8% 0;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+}
+.ade-wn-sky-bank-row svg {
+  display: block;
+  flex: none;
+  aspect-ratio: 30 / 13;
+  height: auto;
+  margin: 0 -2.5%;
+}
+.ade-wn-sky-bank-row--back { bottom: 18px; opacity: 0.8; }
+.ade-wn-sky-bank-row--front { bottom: -40px; }
+/* The footer reads over the clouds. */
+.ade-wn-sky-bank::after {
   content: "";
   position: absolute;
-  inset: 0;
-  border-radius: 50%;
-  opacity: 0.5;
-  /* 8 keyframe segments; steps per segment = segment length / 125 ms. */
-  animation: ade-whats-new-drift 16s steps(16) infinite alternate;
+  inset: 40% 0 0;
+  background: linear-gradient(to bottom, transparent, rgba(8, 6, 22, 0.55));
 }
-.ade-whats-new-glow > span:nth-child(1)::before { background: radial-gradient(closest-side, var(--wn-glow-3), transparent); }
-.ade-whats-new-glow > span:nth-child(2)::before { background: radial-gradient(closest-side, var(--wn-glow-2), transparent); animation-duration: 21s; animation-timing-function: steps(21); animation-delay: -7s; }
-.ade-whats-new-glow > span:nth-child(3)::before { background: radial-gradient(closest-side, var(--wn-glow-4), transparent); opacity: 0.32; animation-duration: 18s; animation-timing-function: steps(18); animation-delay: -12s; }
-html.caret-resting .ade-whats-new-glow > span::before,
-.ade-whats-new-glow[data-resting] > span::before {
-  animation-play-state: paused;
+
+/* The drift moves in steps, 8 a second: a smooth loop drew a frame on every
+   refresh, and the dialog's blurred scrim makes each frame redraw the whole
+   window on macOS. A step moves a cloud well under a pixel. The drift moves
+   only transforms on its own layer, so it stays plain CSS
+   (`data-loop-clock="off"`, `steppedLoopClock.ts`). It holds still after 10 s with no input (`caret-resting`)
+   and while the window is not in front (`data-resting`). */
+.ade-wn-sky-cloud,
+.ade-wn-sky-bank-row--back {
+  animation: ade-wn-drift 96s steps(768) infinite alternate;
 }
-[data-theme="light"] .ade-whats-new-glow > span::before { opacity: 0.38; }
-[data-theme="light"] .ade-whats-new-glow > span:nth-child(3)::before { opacity: 0.26; }
-
-/* Where the lights sit on each page (percent of a light's own size). */
-.ade-whats-new-glow[data-page="0"] > span:nth-child(1) { transform: translate(78%, -42%); }
-.ade-whats-new-glow[data-page="0"] > span:nth-child(2) { transform: translate(-38%, 38%); }
-.ade-whats-new-glow[data-page="0"] > span:nth-child(3) { transform: translate(52%, 52%) scale(0.7); }
-.ade-whats-new-glow[data-page="1"] > span:nth-child(1) { transform: translate(84%, 22%); }
-.ade-whats-new-glow[data-page="1"] > span:nth-child(2) { transform: translate(-30%, -48%); }
-.ade-whats-new-glow[data-page="1"] > span:nth-child(3) { transform: translate(70%, -40%) scale(0.65); }
-.ade-whats-new-glow[data-page="2"] > span:nth-child(1) { transform: translate(60%, 30%); }
-.ade-whats-new-glow[data-page="2"] > span:nth-child(2) { transform: translate(8%, -56%); }
-.ade-whats-new-glow[data-page="2"] > span:nth-child(3) { transform: translate(-34%, 30%) scale(0.75); }
-
-/* translate(7%, -6%) scale(1.08), sampled from ease-in-out at each eighth. */
-@keyframes ade-whats-new-drift {
-  0% { transform: translate(0, 0) scale(1); }
-  12.5% { transform: translate(0.22%, -0.19%) scale(1.0025); }
-  25% { transform: translate(0.9%, -0.77%) scale(1.0103); }
-  37.5% { transform: translate(2.05%, -1.76%) scale(1.0234); }
-  50% { transform: translate(3.5%, -3%) scale(1.04); }
-  62.5% { transform: translate(4.95%, -4.24%) scale(1.0566); }
-  75% { transform: translate(6.1%, -5.23%) scale(1.0697); }
-  87.5% { transform: translate(6.78%, -5.81%) scale(1.0775); }
-  100% { transform: translate(7%, -6%) scale(1.08); }
+.ade-wn-sky-cloud[data-cloud="2"] { animation-duration: 120s; animation-timing-function: steps(960); animation-delay: -40s; }
+.ade-wn-sky-bank-row--back { animation-duration: 160s; animation-timing-function: steps(1280); }
+html.caret-resting .ade-wn-sky *,
+.ade-wn-sky[data-resting] * {
+  animation-play-state: paused !important;
+}
+@keyframes ade-wn-drift {
+  from { transform: translateX(0); }
+  to { transform: translateX(46px); }
 }
 @media (prefers-reduced-motion: reduce) {
-  .ade-whats-new-glow > span { transition: none; }
-  .ade-whats-new-glow > span::before { animation: none; }
+  .ade-wn-sky * { animation: none !important; }
 }
-html[data-motion="reduced"] .ade-whats-new-glow > span { transition: none; }
-html[data-motion="reduced"] .ade-whats-new-glow > span::before { animation: none; }
+html[data-motion="reduced"] .ade-wn-sky * { animation: none !important; }
 
 /* ADE's mark and the modal's name, top left; the close button sits opposite. */
 .ade-whats-new-brand {
@@ -256,11 +286,10 @@ html[data-motion="reduced"] .ade-whats-new-glow > span::before { animation: none
   from { opacity: 0; transform: translateY(14px) scale(0.9); }
   to { opacity: 1; transform: none; }
 }
-/* The first page waits for the logo to pass over it; `--intro` drops once a
-   page is turned. */
-.ade-whats-new--intro .ade-wnf-text,
-.ade-whats-new--intro .ade-rn { animation-delay: 980ms; }
-.ade-whats-new--intro .ade-wnf-media { animation-delay: 1080ms; }
+/* The first page waits for the logo to pass over it: every entrance on a page
+   adds `--wn-intro` to its own delay. `--intro` drops once a page is turned. */
+.ade-whats-new--intro { --wn-intro: 1000ms; }
+.ade-whats-new--intro .ade-rn { animation-delay: var(--wn-intro); }
 /* The title waits for the logo to land beside it. */
 .ade-whats-new--arrive .ade-whats-new-title {
   animation: ade-whats-new-fade-up 460ms cubic-bezier(0.16, 1, 0.3, 1) 1120ms backwards;

@@ -1,6 +1,6 @@
-import { AppleLogo, LinuxLogo, WindowsLogo } from "@phosphor-icons/react";
+import { AppleLogo, CheckCircle, LinuxLogo, WindowsLogo } from "@phosphor-icons/react";
 import type { AnnouncementPageProps } from "../announcementPages";
-import { WhatsNewFeature } from "./WhatsNewFeature";
+import { TINT, WhatsNewFeature } from "./WhatsNewFeature";
 import video from "./assets/windows-desktop.mp4";
 import still from "./assets/windows-desktop-still.webp";
 
@@ -9,9 +9,12 @@ export default function WindowsDesktopAnnouncement({ close }: AnnouncementPagePr
   return (
     <WhatsNewFeature
       close={close}
-      place={{ icon: <><AppleLogo size={17} weight="fill" /><WindowsLogo size={17} weight="fill" color="#0078d4" /><LinuxLogo size={17} weight="fill" /></>, name: "Mac, Windows and Linux" }}
-      headline="Agents use a screen behind the scenes."
+      place={{ icon: <><AppleLogo weight="fill" /><WindowsLogo weight="fill" color="#0078d4" /><LinuxLogo weight="fill" /></>, name: "Mac, Windows and Linux" }}
+      headline="Agents use a screen *behind the scenes*."
       sentence="They open apps, click and type on their own Mac, Windows or Linux screen. Yours stays free, and they send back proof."
+      callouts={[
+        { spot: "bottom-right", icon: <CheckCircle weight="fill" />, tint: TINT.green, title: "Sends back proof", detail: "Your screen stays yours" },
+      ]}
       action={{ tipId: "private-desktop", label: "See where" }}
       recording={{
         video,

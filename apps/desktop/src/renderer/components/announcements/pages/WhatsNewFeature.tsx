@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useRef, type CSSProperties, type ReactNode } from "react";
+import { Fragment, useCallback, useEffect, useRef, type CSSProperties, type ReactNode } from "react";
 import { useAppStore } from "../../../state/appStore";
 import { useAppearanceStore } from "../../../state/appearanceStore";
 import { usePrefersReducedMotion } from "../../../hooks/usePrefersReducedMotion";
 import { useWindowInFront } from "../../../hooks/useWindowInFront";
-import { ADE_TIPS, runTipAction, tipActionAvailable } from "../../../onboarding/adeTips";
+import { ADE_TIPS, runTipAction, settingTipAction, tipActionAvailable, type AdeTipId } from "../../../onboarding/adeTips";
 import { markTipTried } from "../../../onboarding/situationalSuggestions";
 import { useGoTo } from "../../onboarding/spotlight/useGoTo";
 import "./whatsNewFeature.css";
@@ -13,36 +13,75 @@ const PICTURE_WIDTH = 1600;
 const PICTURE_HEIGHT = 1120;
 
 /**
- * One "What's new" feature: where it lives, a headline, one sentence, and a
- * screen recording or one picture of the real app. The picture is the hero; the
- * words stay short. An optional button runs an ADE Tips action, so it goes to
- * the real place and points at it.
+ * One "What's new" feature, made like a frame of the launch ad: big words on
+ * the sky, and the real app floating beside them. Where it lives, a headline
+ * whose promise is lit (`*like this*`), one sentence, and a screen recording,
+ * a picture or a drawn scene. Up to three callouts float over the picture's
+ * edges, each one thing the feature does, and a scout can peek over the
+ * window. An optional button runs an ADE Tips action, so it goes to the real
+ * place and points at it.
+ *
+ * One entrance per page: the words rise, the window settles onto its tilt,
+ * then the callouts land one after another. Reduce motion shows it all at once.
  */
 /** A looping screen recording; `still` is its poster and what reduce motion shows. */
 type Recording = { video: string; still: string; width: number; height: number; alt: string };
 type Picture = { src: string; width?: number; height?: number; alt: string };
 
-export type WhatsNewFeatureProps = {
+/** Callout tile colours shared across pages; a brand's own colour is passed as its hex. */
+export const TINT = { sky: "#0ea5e9", amber: "#f59e0b", green: "#10b981" } as const;
+
+/** Where a callout sits on the window's edge. */
+type CalloutSpot = "top-left" | "top-right" | "left" | "right" | "bottom-left" | "bottom-right";
+type Callout = {
+  spot: CalloutSpot;
+  icon: ReactNode;
+  title: string;
+  detail?: string;
+  /** The icon tile's colour (a brand's, or DAEX violet when none). */
+  tint?: string;
+};
+
+/** Callouts float over a picture's edges and a scout peeks over it; a drawn scene has neither. */
+type Framed = {
+  callouts?: readonly Callout[];
+  /** A scout's still (`assets/bots/stills-192`), peeking over the window's top edge. */
+  scout?: string;
+};
+
+type WhatsNewFeatureProps = {
   close: () => void;
   /** Where the feature lives: its mark and name. */
   place: { icon: ReactNode; name: string };
+  /** The headline; `*words*` are lit. */
   headline: string;
   sentence: string;
-  /** An ADE Tips entry whose action the button runs, and the button's label. */
-  action?: { tipId: string; label: string };
-} & ({ picture: Picture; recording?: never } | { recording: Recording; picture?: never });
+  /**
+   * The button: an ADE Tips entry whose action it runs, or a settings card
+   * (`settingsManifest` id) it goes to and rings, with `hint` on the ring.
+   */
+  action?: { tipId: AdeTipId; label: string } | { setting: string; hint: string; label: string };
+} & (
+  | ({ picture: Picture; recording?: never; scene?: never } & Framed)
+  | ({ recording: Recording; picture?: never; scene?: never } & Framed)
+  /** A drawn scene in place of a picture; it fills the picture's half. */
+  | { scene: ReactNode; picture?: never; recording?: never; callouts?: never; scout?: never }
+);
 
-export function WhatsNewFeature({ close, place, headline, sentence, picture, recording, action }: WhatsNewFeatureProps) {
+export function WhatsNewFeature({ close, place, headline, sentence, picture, recording, scene, action, callouts, scout }: WhatsNewFeatureProps) {
   const goTo = useGoTo();
   const hasProject = useAppStore((state) => state.project != null);
-  const tip = action ? ADE_TIPS.find((entry) => entry.id === action.tipId) : undefined;
-  const canRun = Boolean(tip?.action && tipActionAvailable(tip.action));
+  const tip = action && "tipId" in action ? ADE_TIPS.find((entry) => entry.id === action.tipId) : undefined;
+  const setting = action && "setting" in action ? action : null;
+  const target = tip?.action ?? (setting ? settingTipAction(setting.setting, setting.hint) : undefined);
+  const canRun = tipActionAvailable(target);
   const run = useCallback(() => {
-    if (!tip?.action) return;
+    if (!target) return;
     close();
-    markTipTried(tip.id);
-    runTipAction(tip.action, goTo, hasProject);
-  }, [close, goTo, hasProject, tip]);
+    if (tip) markTipTried(tip.id);
+    runTipAction(target, goTo, hasProject);
+  }, [close, goTo, hasProject, target, tip]);
+
 
   return (
     <article className="ade-wnf">
@@ -51,34 +90,62 @@ export function WhatsNewFeature({ close, place, headline, sentence, picture, rec
           <span className="ade-wnf-place-mark" aria-hidden>{place.icon}</span>
           {place.name}
         </p>
-        <h2 className="ade-wnf-headline">{headline}</h2>
+        <h2 className="ade-wnf-headline">{litHeadline(headline)}</h2>
         <p className="ade-wnf-sentence">{sentence}</p>
         {action && canRun ? (
-          <button type="button" className="kit-btn ade-wnf-action" onClick={run}>
+          <button type="button" className="ade-wnf-action" onClick={run}>
             {action.label}
           </button>
         ) : null}
       </div>
       <figure className="ade-wnf-media">
-        {recording ? (
-          <RecordingPlate recording={recording} />
+        {scene ? (
+          <div className="ade-wnf-scene">{scene}</div>
         ) : (
-          <PicturePlate {...picture} />
+          <div className="ade-wnf-stage" style={{ "--wnf-ratio": pictureRatio(recording ?? picture) } as CSSProperties}>
+            {scout ? <img className="ade-wnf-scout" src={scout} alt="" aria-hidden draggable={false} /> : null}
+            {recording ? <RecordingPlate recording={recording} /> : picture ? <PicturePlate {...picture} /> : null}
+            {callouts?.map((callout, index) => (
+              <CalloutCard key={callout.spot} callout={callout} order={index} />
+            ))}
+          </div>
         )}
       </figure>
     </article>
   );
 }
 
-function plateRatio(width: number, height: number): CSSProperties {
-  return { "--wnf-ratio": width / height } as CSSProperties;
+function pictureRatio(size: { width?: number; height?: number } | undefined): number {
+  return (size?.width ?? PICTURE_WIDTH) / (size?.height ?? PICTURE_HEIGHT);
+}
+
+/** `"Give your agents a *free Mac*."` → the starred words lit. */
+function litHeadline(headline: string): ReactNode {
+  return headline.split("*").map((part, index) =>
+    index % 2 === 1 ? <span key={index} className="ade-wnf-lit">{part}</span> : <Fragment key={index}>{part}</Fragment>,
+  );
+}
+
+function CalloutCard({ callout, order }: { callout: Callout; order: number }) {
+  return (
+    <div
+      className="ade-wnf-callout"
+      data-spot={callout.spot}
+      style={{ "--wnf-order": order, "--wnf-tint": callout.tint } as CSSProperties}
+    >
+      <span className="ade-wnf-callout-icon" aria-hidden>{callout.icon}</span>
+      <span className="ade-wnf-callout-words">
+        <span className="ade-wnf-callout-title">{callout.title}</span>
+        {callout.detail ? <span className="ade-wnf-callout-detail">{callout.detail}</span> : null}
+      </span>
+    </div>
+  );
 }
 
 function PicturePlate({ src, alt, width = PICTURE_WIDTH, height = PICTURE_HEIGHT }: Picture) {
   return (
     <img
       className="ade-wnf-plate"
-      style={plateRatio(width, height)}
       src={src}
       width={width}
       height={height}
@@ -109,7 +176,6 @@ function RecordingPlate({ recording }: { recording: Recording }) {
     <video
       ref={ref}
       className="ade-wnf-plate"
-      style={plateRatio(width, height)}
       src={video}
       poster={still}
       width={width}

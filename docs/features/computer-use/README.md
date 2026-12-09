@@ -296,7 +296,10 @@ the phone, and an agent can hand one to them (`daex ui handoff <tool>
   note, so nothing writes into a deleted chat). An agent hand-off raises the
   chat's hand and a phone alert; an end lowers it once no other hand-off of the
   chat still waits. A take-over the person made on their own goes back when
-  they leave its pane; an agent's hand-off stays theirs until Done.
+  they leave its pane; an agent's hand-off stays theirs until Done. A touch
+  on a device's picture while the agent uses it takes a quiet hold
+  (`ToolHold.quiet`): refused the same, but no card and no note, and it goes
+  back a minute after the last touch.
 - **Analytics.** `ade_feature_used` `work`/`tool_hold`
   (`toolHoldProductAnalytics.ts`, `docs/logging.md`).
 - **Surfaces.** The chat gets a `tool_handoff` card (`ToolHandoffCard.tsx`,

@@ -459,10 +459,20 @@ CTO first run is the model picker: a project with no stored CTO model opens on
 `renderer/components/announcements/`: each page is a component in `pages/`
 with one entry at the top of `ANNOUNCEMENT_PAGES` (`announcementPages.ts`,
 through `lazyPage`). The default component takes `{ close }` and draws
-`WhatsNewFeature`: a headline, one or two sentences, a button that runs a DAEX
-Tip's "Try it", and either a screen recording (an `.mp4` with a still for reduce
-motion) or one picture of the app's real screens (1600x1120 by default). Never
-draw a screen: show the real feature, and use made-up data only inside it.
+`WhatsNewFeature`, made like a frame of the launch ad: a headline whose promise
+is lit (`*like this*`), one or two sentences, a button that runs a DAEX Tip's
+"Try it" (or rings a settings card), and either a screen recording (an `.mp4`
+with a still for reduce motion) or one picture of the app's real screens
+(1600x1120 by default) floating on a tilt. Up to three callouts (each one thing
+the feature does) land on the picture's edges, and a scout can peek over it.
+Never draw a screen: show the real feature, and use made-up data only inside
+it. A feature that is a number or lives outside the window draws a scene
+instead (`pages/whatsNewScenes.tsx`: before and after, a benchmark leaderboard,
+the MacBook notch), from real measurements only.
+
+The window is always daex.dev's dusk sky (`WhatsNewSky.tsx`), whatever the
+theme: `announcements.css` sets dark tokens on the panel. Its clouds move with
+stepped transforms only and stop while the window is behind others.
 
 - **Once per page per account**, keyed by `id`: a local copy and the account
   setting `announcements.seen` merge across devices
@@ -471,7 +481,14 @@ draw a screen: show the real feature, and use made-up data only inside it.
   setup or tour, after onboarding ended on an earlier launch, and only when the
   unasked budget allows. A page older than the account or than 21 days never
   shows by itself. After an update this computer installed, up to two unseen
-  pages then the release notes show after the splash.
+  pages then the release notes show after the splash. Only a showing with
+  pages spends the unasked budget, when it opens; the release notes alone do
+  not. While it waits for a quiet moment it holds the budget in memory
+  (`holdUnasked`), so no tip takes the day first and a quit spends nothing.
+- **Not over writing**: it waits while a focused field holds text, an IME
+  composition is open, or a focused terminal was typed in within the last
+  minute. A terminal an agent works in stays focused for hours, so focus alone
+  does not hold it.
 - A self-opening showing waits for its first page's code to load, so the window
   never opens empty. Help › What's new shows every page at once.
 - **iPhone**: `apps/ios/ADE/App/WhatsNew.swift` has its own few pages, for what
@@ -499,7 +516,9 @@ spend the unasked budget. To reshow it, change `LAST_UPDATED`
 
 Help › DAEX Tips, the palette, the Home widget or the tour's last card open a
 tile wall of features (`renderer/onboarding/adeTips.ts`). **Try it** navigates
-and rings the control with the spotlight; it makes no machine call.
+and rings the control with the spotlight; it makes no machine call. With no
+project open, a project page goes Home first and points at the projects; a
+settings card opens Settings on its own (`useGoTo`).
 
 **Tip cards** (`useFeatureTipCard`): one untried tip in the corner, at most two
 a week, two days apart, within the unasked budget, never during onboarding and
@@ -659,7 +678,8 @@ row's own pin. A machine change clears the previous machine's data first.
 ### Settings with no project
 
 The new-project screen's **Settings** button sets `standaloneSettingsOpen` and
-opens `/settings` in standalone mode. Only project-free settings show (no
+opens `/settings` in standalone mode, as do a settings link and a Tips or
+"What's new" button that rings a settings card. Only project-free settings show (no
 `account-repo` / `machine-repo` entries); Integrations shows only account
 pages; mixed pages show "Open a project to change these."
 (`ProjectSettingsNotice`). It ends on a new tab, Back, closing the tab or

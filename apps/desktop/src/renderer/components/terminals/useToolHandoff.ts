@@ -188,7 +188,8 @@ export function useToolHandoff(args: {
     });
   }, [sessionId]);
 
-  const takeOver = useCallback((tile: CatalogCardView) => {
+  /** `quiet`: a touch on the picture, which tells the agent nothing (`ToolHold.quiet`). */
+  const takeOver = useCallback((tile: CatalogCardView, options: { quiet?: boolean } = {}) => {
     if (!sessionId) return;
     const kind = holdKindForWorkTool(tile.tool);
     if (!kind) return;
@@ -205,7 +206,7 @@ export function useToolHandoff(args: {
     // the person's until they press Done, wherever they go meanwhile.
     const ownTake = asked?.origin !== "agent";
     if (ownTake) takenHereRef.current.set(kind, { sessionId: chatId, from: sessionId, holdId: null, pin: pinRef.current });
-    void takeOverChatTool({ chatSessionId: chatId, kind, laneId, pin: pinRef.current })
+    void takeOverChatTool({ chatSessionId: chatId, kind, laneId, pin: pinRef.current, quiet: options.quiet === true })
       .then((hold) => {
         const taken = takenHereRef.current.get(kind);
         if (!taken || taken.sessionId !== chatId) return;
@@ -226,7 +227,7 @@ export function useToolHandoff(args: {
    */
   const touch = useCallback((tile: CatalogCardView, agentUses: boolean) => {
     const kind = holdKindForWorkTool(tile.tool);
-    if (agentUses && kind && !holdsRef.current.get(kind)) takeOver(tile);
+    if (agentUses && kind && !holdsRef.current.get(kind)) takeOver(tile, { quiet: true });
     else if (touchTimerRef.current == null) return;
     endTouchHold();
     touchTimerRef.current = window.setTimeout(() => {

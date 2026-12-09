@@ -157,6 +157,13 @@ There `screenshot --out <path>` copies the shot back to this machine.
 Use `--no-build` when the app is already installed and you only want it in
 front. Use `relaunch` or `terminate` for an app that is already there.
 
+A build on a Mac has no fixed time limit: it runs as long as Xcode keeps
+printing, and stops only after 10 minutes of silence (a hang). Every build
+writes its whole output to `.ade/cache/ios-simulator/build-logs/` in the build
+root (the newest five are kept), and a failed or stopped build's answer names
+that file (`Full build log:`): read it before guessing. A first Release build
+of a large app takes over 10 minutes; later builds are faster.
+
 Right after a fresh simulator boot or first launch, `apple snapshot` can
 occasionally report `accessibility:unavailable` while `accessibilityd` finishes
 starting — wait 2–3 seconds and run `apple snapshot` again, or use
@@ -265,7 +272,17 @@ while you edit code and read screenshots. Before you start one:
 4. **Stop between looks.** Run `daex apple stop` whenever your next look is
    more than about 2 minutes away (editing Swift, reading screenshots,
    thinking): a new phone starts in about 10 seconds, while one left alone
-   runs on for 5 minutes, all counted. Never keep a phone up through a build.
+   runs on for 2 minutes, all counted. Never keep a phone up through a build.
+   Still run `stop` yourself when you are done: the stops DAEX makes by
+   itself are a safety net, and whichever comes first ends the phone. When
+   your turn ends, it stops your phone about 30 seconds later, unless the
+   person opened its controls, on any computer or the phone app (then 2
+   minutes after their last input; 5 on a Revyl phone). A
+   stopped phone keeps no apps: the next command starts a fresh one, and
+   `launch` builds again (where the phone builds on itself, from a warm
+   build folder: an unchanged app builds in seconds, launches in about a
+   minute). A saved state (below) is kept by the account, not the phone, so
+   it outlives every stop.
 
 For one command, `daex apple … --machine cloud`. What differs:
 
@@ -279,7 +296,14 @@ For one command, `daex apple … --machine cloud`. What differs:
   arguments (`-- …`) don't go with a build: build, then `daex apple relaunch
   --bundle-id <id> -- <args>`. A failed build answers its first errors; `daex
   apple build-log <build id> --out <file>` saves its whole log (no phone), and
-  `--grep <pattern>` finds lines in it. A project with Metal shaders (a
+  `--grep <pattern>` finds lines in it. On a phone that builds on itself, the
+  answer gives the full log's link (2 hours) instead. While a build runs,
+  `daex apple status` shows it (`build: … running N min`, its newest line and
+  log link): a long build that is still printing is working, not stuck.
+  Builds wait up to 35 minutes; a new `launch`, or `stop`, cancels a build
+  still running, so it never holds up the next phone's build. On a phone that builds on itself, `--configuration`
+  is Debug or Release only (another is refused before a phone starts).
+  A project with Metal shaders (a
   `.metal` file, also in a Swift package such as SwiftTerm): `launch` builds
   it where Xcode has them, so its first build may move to another phone
   ("Moved to another cloud iPhone…"). When none can (a free plan, `--env` on
@@ -292,6 +316,18 @@ For one command, `daex apple … --machine cloud`. What differs:
   `npx eas-cli build -p ios --profile <a profile with "ios": {"simulator": true}>`,
   then unpack the archive it gives. React Native and Flutter
   (`--simulator`) build one only on a Mac.
+- **A signed-in app for later phones (saved states):** a save costs about 5
+  phone-minutes, a restore about 1, so save once and restore many times;
+  never save out of habit. When the work needs the app signed in again and
+  again (several visits), sign in once, then `daex apple state save <name>`
+  (the phone's apps, their data and sign-ins). On a later phone, `daex apple
+  state restore <name>` puts them back (the phone restarts) instead of
+  installing and signing in again. `daex apple state list` shows them, `daex
+  apple state delete <name>` removes one you made for a test. Every `state`
+  command needs a phone, so it starts one (list and delete too). Nothing
+  saves or restores by itself; a saved state stays until deleted (90 days
+  after the account's last phone at most). Not on every phone: on the other
+  kind the command answers with a sentence and does nothing.
 - `screenshot` files to the proof drawer (`--no-proof` skips it). `record stop`
   answers an MP4 link that lasts 7 days, or the video as a file on this
   machine (its `path`, filed to the proof drawer too).
@@ -302,8 +338,9 @@ For one command, `daex apple … --machine cloud`. What differs:
   as the screen. `show` opens the chat's tools pane on this machine, as it
   does for a Mac's simulator.
 - Any command but `status`, `build` and `build-log` starts the phone (a read
-  like `snapshot` too). It stops by itself after 5 minutes with no input
-  (those minutes count), when the credits run out unless extra credits are on
+  like `snapshot` too). It stops by itself about 30 seconds after your turn
+  ends (2 minutes after a person's last input when they opened its controls),
+  after 2 minutes with no input (those minutes count), when the credits run out unless extra credits are on
   (paid plans), and after 2 hours. `daex apple status --text` lists this
   period's phones with their minutes and how each ended. `daex cloud status`
   has the credits left, what the iPhone used (`iphone`) and every plan's
@@ -326,8 +363,11 @@ of a large app with its dependencies cached, about 90 s):
   read" while it still loads. Run `snapshot` once more before falling back
   to a screenshot; web pages in Safari read as text once loaded.
 - A phone that stopped (by you or by itself) is gone with its apps and their
-  data: the next command starts a fresh one, and `launch` installs the last
-  build again without building when the source hasn't changed.
+  data: the next command starts a fresh one. Where builds run before the
+  phone (`status` says), `launch` installs the last build again without
+  building when the source hasn't changed; where the phone builds on itself,
+  the account's project and build cache stay 48 hours, so the next `launch`
+  builds from that cache.
 - `screenshot` prints a `cite:` line for your answer; `--out` takes a path in
   the project or the temp folder.
 

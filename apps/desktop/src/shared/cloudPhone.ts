@@ -63,9 +63,25 @@ export const CLOUD_PHONE_AGENT_ACTIONS = ["getStatus", "stop", ...CLOUD_PHONE_SP
  */
 export const CLOUD_PHONE_USER_ONLY_ACTIONS = ["view", "keepAlive"] as const;
 
-/** A phone with no tool call or person's input for this long stops (NoMac counts watching as idle). */
-export const CLOUD_PHONE_IDLE_SECONDS = 300;
+/**
+ * A phone with no tool call and no person's input stops after this (NoMac
+ * counts watching as idle). 2 minutes: an idle phone bills every minute, and
+ * an agent's phone stops sooner still, after its turn (`agentTurnEnded`).
+ * Revyl (testers only) refuses less than 5 minutes, so its phones idle 5.
+ */
+export const CLOUD_PHONE_IDLE_SECONDS = 120;
 export const CLOUD_PHONE_IDLE_MINUTES = CLOUD_PHONE_IDLE_SECONDS / 60;
+/** Each provider's idle stop: Revyl refuses less than 5 minutes. The server names a live phone's (`idleSeconds`). */
+export const CLOUD_PHONE_PROVIDER_IDLE_SECONDS = { nomac: CLOUD_PHONE_IDLE_SECONDS, revyl: 300 } as const;
+/** A phone's idle stop in seconds: the server's word for it, else NoMac's (a server from before it named one). */
+export function cloudPhoneIdleSecondsOf(phone: { idleSeconds?: number | null } | null | undefined): number {
+  const seconds = phone?.idleSeconds;
+  return typeof seconds === "number" && Number.isFinite(seconds) && seconds > 0 ? seconds : CLOUD_PHONE_IDLE_SECONDS;
+}
+/** The same, in whole minutes, for sentences. */
+export function cloudPhoneIdleMinutesOf(phone: { idleSeconds?: number | null } | null | undefined): number {
+  return Math.max(1, Math.round(cloudPhoneIdleSecondsOf(phone) / 60));
+}
 /** The longest one phone runs; a new one starts after (its workspace stays). */
 export const CLOUD_PHONE_MAX_MINUTES = 120;
 
@@ -86,10 +102,11 @@ export function cloudPhoneDeviceOf(value: unknown): CloudPhoneDevice {
 /**
  * How long one phone call may take, end to end, so the caller never gives up
  * while the brain still works: a build may wait 6 minutes for a free phone,
- * upload and unpack for up to 10, then build for up to 15 (the service's own
- * limits). The CLI and the RPC timeout table read these.
+ * upload and unpack for up to 10, then build for up to 35 (`JOB_WAIT_MS` in
+ * the NoMac driver; a cold Release build runs past 15). The CLI and the RPC
+ * timeout table read these.
  */
-export const CLOUD_PHONE_BUILD_TIMEOUT_MS = 32 * 60_000;
+export const CLOUD_PHONE_BUILD_TIMEOUT_MS = 52 * 60_000;
 /** Any other phone call, which may first wait up to 6 minutes for a free phone. */
 export const CLOUD_PHONE_CALL_TIMEOUT_MS = 7 * 60_000;
 
@@ -136,6 +153,12 @@ export type CloudPhoneStatusView = Omit<CloudPhoneState, "phone"> & {
    * machine's brain may have). The idle stop is due `CLOUD_PHONE_IDLE_SECONDS` after.
    */
   lastActivityAt?: number | null;
+  /**
+   * The build or test job this brain runs on the live phone now: how long it
+   * has run, its newest progress line and its full log's link (2 hours), or
+   * null with none. An older brain leaves it out.
+   */
+  build?: { tool: string; seconds: number; line: string | null; logLink: string | null } | null;
   /**
    * Pricing v3: the chat that holds the live phone (the chat of this brain's
    * latest call to it), or null when none did or another brain drives it. An

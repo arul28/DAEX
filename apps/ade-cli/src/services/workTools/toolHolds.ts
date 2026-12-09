@@ -195,6 +195,7 @@ export function createToolHolds(deps: {
     origin: ToolHold["origin"];
     reason: string | null;
     timeoutMs: number;
+    quiet?: boolean;
   }): ToolHold => {
     const startedAtMs = now();
     const hold: ToolHold = {
@@ -208,6 +209,7 @@ export function createToolHolds(deps: {
       startedAt: iso(startedAtMs),
       takenAt: input.origin === "person" ? iso(startedAtMs) : null,
       expiresAt: iso(startedAtMs + input.timeoutMs),
+      ...(input.quiet ? { quiet: true } : {}),
     };
     const key = keyOf(input.chatSessionId, input.kind);
     const entry: HoldEntry = { hold, startedAtMs, timer: null, waiters: new Set() };
@@ -249,7 +251,7 @@ export function createToolHolds(deps: {
      * kept, at least a person's whole default from now); taking one already
      * held is that hold.
      */
-    takeOver(input: { chatSessionId?: unknown; kind?: unknown; laneId?: unknown; timeoutMs?: unknown }): ToolHold {
+    takeOver(input: { chatSessionId?: unknown; kind?: unknown; laneId?: unknown; timeoutMs?: unknown; quiet?: unknown }): ToolHold {
       if (disposed) throw new Error("Take over is not available: this brain is stopping.");
       const chatSessionId = requireChat(input.chatSessionId, "Take over");
       const kind = requireKind(input.kind, "Take over");
@@ -276,6 +278,7 @@ export function createToolHolds(deps: {
         origin: "person",
         reason: null,
         timeoutMs: normalizeToolHoldMs(input.timeoutMs, DEFAULT_PERSON_TOOL_HOLD_MS),
+        quiet: input.quiet === true,
       });
     },
 
@@ -746,6 +749,9 @@ function createRoutedToolHoldEffects(args: {
     const hold = change.type === "ended" ? change.ended.hold : change.hold;
     const sessionId = hold.chatSessionId;
     const noun = toolHoldNoun(hold.kind);
+    // A touch on the tool's picture: the agent hears nothing of it, start or end
+    // (a `daex ui wait` still gets its answer through the waiter).
+    if (hold.quiet) return;
     if (change.type === "started") {
       emitCard(svc, hold, null);
       if (hold.origin === "agent") {

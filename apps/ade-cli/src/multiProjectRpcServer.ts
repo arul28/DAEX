@@ -18,6 +18,7 @@ import { MACHINE_SCOPE_DOMAINS, MACHINE_SCOPE_PROJECT_ID, machineScopeActionAllo
 import { readDeletedChatOnDisk } from "../../desktop/src/main/services/chat/deletedChats";
 import { resolveCurrentCliEntry } from "./lib/cliDelegation";
 import { isInsideTempFolder } from "../../desktop/src/main/services/shared/pathCompare";
+import { withTimeout } from "../../desktop/src/main/services/shared/withTimeout";
 import { checkHostReachability } from "./services/sync/hostReachabilityCheck";
 import { ACTION_NOT_CALLABLE_CODE, encodeCodedErrorMessage } from "../../desktop/src/shared/codedError";
 import { captureError } from "../../desktop/src/shared/sentry/capture";
@@ -228,6 +229,7 @@ import {
   MAX_FOREIGN_CALLER_HANDLERS,
   childParentSlot,
   createdChatSessionId,
+  extractRemoteChildSpawnSummary,
   omitRemoteCaller,
   readMachineCallScope,
   remoteActionResult,
@@ -664,14 +666,22 @@ async function mapBootedProjectRuntimes<T>(
   return answers.flat();
 }
 
+/** How long an activity read waits on the scouts scope before counting it idle (it is still starting). */
+const SCOUTS_ACTIVITY_READ_MS = 1_000;
+
 export async function readMachineRuntimeActivitySummary(args: BootedRuntimeSources & {
   personalChatScope: Partial<Pick<PersonalChatScope, "activitySummary">>;
+  botsScope?: { bootedRuntime(): Promise<AdeRuntime | null> } | null;
 }): Promise<RuntimeActivitySummary> {
+  // A scouts scope still starting has no turns yet: never wait on its startup
+  // (it can queue behind a Git read), or the project reads below wait with it.
+  const botsRuntime = args.botsScope ? await withTimeout(args.botsScope.bootedRuntime(), SCOUTS_ACTIVITY_READ_MS) : null;
   const parts: RuntimeActivityCounts[] = [
     ...await mapBootedProjectRuntimes(args, (runtime) => summarizeRuntimeActivity(runtime)),
     typeof args.personalChatScope.activitySummary === "function"
       ? await args.personalChatScope.activitySummary()
       : { activeAgentTurns: 0, activeWorkSessions: 0 },
+    ...(botsRuntime ? [summarizeRuntimeActivity(botsRuntime)] : []),
   ];
   const activeAgentTurns = parts.reduce((total, part) => total + part.activeAgentTurns, 0);
   const activeWorkSessions = parts.reduce((total, part) => total + part.activeWorkSessions, 0);
@@ -687,15 +697,21 @@ export async function readMachineRuntimeActivitySummary(args: BootedRuntimeSourc
   };
 }
 
-/** What the cloud busy list reads, across every project this brain booted and its personal chats. */
+/** What the cloud busy list reads, across every project this brain booted, its personal chats, and its scouts scope. */
 export async function readMachineBusyFacts(args: BootedRuntimeSources & {
   personalChatScope: Partial<Pick<PersonalChatScope, "busyFacts">>;
+  botsScope?: { busyFacts(): Promise<Pick<CloudBusyFacts, "chats" | "terminals" | "watchedTerminals">> } | null;
+  logger?: { warn(event: string, data?: Record<string, unknown>): void } | null;
 }): Promise<Pick<CloudBusyFacts, "chats" | "terminals" | "laneSetups" | "watchedTerminals">> {
   const parts: Array<Pick<CloudBusyFacts, "chats" | "terminals" | "laneSetups" | "watchedTerminals">> = [
     ...await mapBootedProjectRuntimes(args, (runtime) => readRuntimeBusyFacts(runtime)),
     typeof args.personalChatScope.busyFacts === "function"
       ? await args.personalChatScope.busyFacts()
       : { chats: [], terminals: [] },
+    ...(args.botsScope ? [await args.botsScope.busyFacts().catch((error: unknown) => {
+      args.logger?.warn("cloud.scouts_busy_read_failed", { error: error instanceof Error ? error.message : String(error) });
+      return { chats: [], terminals: [] };
+    })] : []),
   ];
   const laneSetups = parts.reduce((total, part) => total + (part.laneSetups ?? 0), 0);
   const watchedTerminals = parts.reduce((total, part) => total + (part.watchedTerminals ?? 0), 0);
@@ -5256,6 +5272,25 @@ export function createMultiProjectRpcRequestHandler(
             machineName: answer.machine.name,
             wakeToken,
           });
+          // Emit `subagent_started` into the parent immediately so desktop and
+          // iOS show the remote child card while it runs.
+          try {
+            const spawned = extractRemoteChildSpawnSummary(forwardMethod, forwardParams, answer.result);
+            located?.runtime.agentChatService?.notifyRemoteChildSpawned?.({
+              parentSessionId: callerChat,
+              childSessionId,
+              laneId: spawned.laneId,
+              label: spawned.label,
+              spawnKind: spawned.spawnKind,
+              provider: spawned.provider,
+              model: spawned.model,
+              reasoningEffort: spawned.reasoningEffort,
+              readOnly: spawned.readOnly,
+              machineName: answer.machine.name,
+            });
+          } catch (error) {
+            console.warn("[remote-child] could not emit subagent_started into parent chat", error);
+          }
         }
         return answer;
       } catch (error) {
@@ -5274,6 +5309,7 @@ export function createMultiProjectRpcRequestHandler(
         projectRegistry,
         scopeRegistry,
         personalChatScope,
+        botsScope: options.botsScopeRuntime,
       });
     }
 
