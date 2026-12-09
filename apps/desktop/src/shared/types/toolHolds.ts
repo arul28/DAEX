@@ -122,6 +122,8 @@ export type ToolHoldHandBackArgs = {
   note?: string | null;
   /** The window that took it closed the tool or left the chat: ends as `released`, not a hand-back. */
   released?: boolean;
+  /** Only this hold: a newer one on the same tool stays open. */
+  holdId?: string | null;
 };
 
 export type ToolHoldWaitResult = {
@@ -167,7 +169,7 @@ export function toolHoldKindForDomain(domain: string): ToolHoldKind | null {
 
 /** App Control's input: it lands on the app's window, which runs on the lane's screen. */
 const APP_CONTROL_SCREEN_INPUT = new Set([
-  "click", "typeText", "scroll", "dispatchKey", "selectPoint", "focusWindow", "minimizeWindow", "switchWindow",
+  "click", "typeText", "scroll", "dispatchKey", "focusWindow", "minimizeWindow", "switchWindow",
   "agentClick", "agentHover", "agentFill", "agentClear", "agentType", "agentPress", "agentScroll",
 ]);
 

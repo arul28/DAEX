@@ -74,6 +74,8 @@ export async function handBackChatTool(args: {
   pin: OpenProjectBinding | null;
   /** Nobody pressed Done: the tool or the chat went away from this window. */
   released?: boolean;
+  /** Only this hold: a newer take-over of the same tool stays open. */
+  holdId?: string | null;
 }): Promise<boolean> {
   const api = window.ade?.workTools;
   if (!api?.handBack) return false;
@@ -83,6 +85,7 @@ export async function handBackChatTool(args: {
       kind: args.kind,
       note: args.note ?? null,
       ...(args.released ? { released: true } : {}),
+      ...(args.holdId ? { holdId: args.holdId } : {}),
     }, args.pin);
     noteToolHoldEnded(args.chatSessionId, args.kind, result?.ended?.hold.holdId ?? null);
     return true;

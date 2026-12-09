@@ -186,7 +186,8 @@ export function BotComputerPanel({ bot, home, turnsFinished }: { bot: BotSummary
         </section>
       );
     }
-    if (error) return <BotReadFailed what="what it has open" message={error} onRetry={() => setAttempt((value) => value + 1)} testId="bot-computer-read-failed" />;
+    // A failed re-read keeps the view it had, so a take-over shown in it stays put.
+    if (error && !view) return <BotReadFailed what="what it has open" message={error} onRetry={() => setAttempt((value) => value + 1)} testId="bot-computer-read-failed" />;
     if (uses.length === 0 && !screen) {
       const empty = <CtoEmptyLine icon={<Monitor size={14} />}>{target && !view ? "Loading…" : "Nothing open"}</CtoEmptyLine>;
       // A tool the person holds with nothing of it open here still hands back from here.

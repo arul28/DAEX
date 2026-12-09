@@ -54,11 +54,23 @@ const RECENT_END_MS = 10 * 60_000;
 /** A wait with no hold to measure gives up after this long. */
 const DEFAULT_WAIT_MS = 9 * 60_000;
 
+/**
+ * Why a hold was released rather than handed back: its chat ended (nothing
+ * of the chat is touched again: no card, no note) or its tool went away.
+ */
+export type ToolHoldReleaseCause = "chat-gone" | "tool-gone";
+
 /** `chatStillAsks`: another of the chat's hand-offs still waits for the person, so its hand stays up. */
 export type ToolHoldChange =
   | { type: "started"; hold: ToolHold }
   | { type: "taken"; hold: ToolHold; chatStillAsks: boolean }
-  | { type: "ended"; ended: ToolHoldEnded; deliveredToWaiter: boolean; chatStillAsks: boolean };
+  | {
+    type: "ended";
+    ended: ToolHoldEnded;
+    deliveredToWaiter: boolean;
+    chatStillAsks: boolean;
+    cause: ToolHoldReleaseCause | null;
+  };
 
 export type ToolHolds = ReturnType<typeof createToolHolds>;
 
@@ -135,7 +147,12 @@ export function createToolHolds(deps: {
     for (const [key, recent] of recentEnds) if (recent.atMs < cutoff) recentEnds.delete(key);
   };
 
-  const end = (key: string, endedBy: ToolHoldEndedBy, note: string | null): ToolHoldEnded | null => {
+  const end = (
+    key: string,
+    endedBy: ToolHoldEndedBy,
+    note: string | null,
+    cause: ToolHoldReleaseCause | null = null,
+  ): ToolHoldEnded | null => {
     const entry = entries.get(key);
     if (!entry) return null;
     entries.delete(key);
@@ -153,7 +170,13 @@ export function createToolHolds(deps: {
     const waiters = [...entry.waiters];
     entry.waiters.clear();
     for (const waiter of waiters) waiter(ended);
-    notify({ type: "ended", ended, deliveredToWaiter: waiters.length > 0, chatStillAsks: chatStillAsks(entry.hold.chatSessionId) });
+    notify({
+      type: "ended",
+      ended,
+      deliveredToWaiter: waiters.length > 0,
+      chatStillAsks: chatStillAsks(entry.hold.chatSessionId),
+      cause,
+    });
     deps.logger?.info("tool_holds.ended", {
       chatSessionId: entry.hold.chatSessionId,
       kind: entry.hold.kind,
@@ -274,19 +297,26 @@ export function createToolHolds(deps: {
       });
     },
 
-    /** The person is done. Null when nothing was held (a second press, another device got there first). */
-    handBack(input: { chatSessionId?: unknown; kind?: unknown; note?: unknown; released?: unknown }): ToolHoldEnded | null {
+    /**
+     * The person is done. Null when nothing was held (a second press, another
+     * device got there first), or when `holdId` names a hold that is no longer
+     * the open one: a window letting go of its own take-over never ends a newer one.
+     */
+    handBack(input: { chatSessionId?: unknown; kind?: unknown; note?: unknown; released?: unknown; holdId?: unknown }): ToolHoldEnded | null {
       const chatSessionId = requireChat(input.chatSessionId, "Hand back");
       const kind = requireKind(input.kind, "Hand back");
+      const key = keyOf(chatSessionId, kind);
+      const holdId = trimmed(input.holdId);
+      if (holdId && entries.get(key)?.hold.holdId !== holdId) return null;
       // `released`: the window that took it closed the tool or left the chat, nobody pressed Done.
-      return end(keyOf(chatSessionId, kind), input.released === true ? "released" : "hand-back", cleanNote(input.note));
+      return end(key, input.released === true ? "released" : "hand-back", cleanNote(input.note));
     },
 
-    /** The tool or the chat went away, or the agent withdrew its own hand-off. */
-    release(input: { chatSessionId: string; kind?: ToolHoldKind | null }): ToolHoldEnded[] {
+    /** The tool or the chat went away (`cause`), or the agent withdrew its own hand-off. */
+    release(input: { chatSessionId: string; kind?: ToolHoldKind | null; cause?: ToolHoldReleaseCause | null }): ToolHoldEnded[] {
       const ended: ToolHoldEnded[] = [];
       for (const kind of input.kind ? [input.kind] : TOOL_HOLD_KINDS) {
-        const result = end(keyOf(input.chatSessionId, kind), "released", null);
+        const result = end(keyOf(input.chatSessionId, kind), "released", null, input.cause ?? null);
         if (result) ended.push(result);
       }
       return ended;
@@ -699,6 +729,8 @@ function createRoutedToolHoldEffects(args: {
     } catch (error) {
       warn("publish_failed", error, sessionId);
     }
+    // The chat is over: even finding its owner could bring it back to life. Surfaces heard the event.
+    if (change.type === "ended" && change.cause === "chat-gone") return;
     void args.ownerOf(sessionId)
       .then((svc) => {
         if (svc) applyToChat(svc, change);
@@ -754,9 +786,11 @@ function createRoutedToolHoldEffects(args: {
     const said = ended.note ? ` They said: “${ended.note}”.` : "";
     const text = ended.endedBy === "timeout"
       ? `Nobody handed the ${noun} back in time; it is yours again. Look at it before you act.`
-      : ended.endedBy === "released"
-        ? `The person closed the ${noun}; it is yours again. Look at it before you act: it may have changed.`
-        : `The person handed the ${noun} back.${said} Look at it before you act: it may have changed.`;
+      : change.cause === "tool-gone"
+        ? `The ${noun} closed while the person had it; it is yours again. Open it again before you act.`
+        : ended.endedBy === "released"
+          ? `The person closed the ${noun}; it is yours again. Look at it before you act: it may have changed.`
+          : `The person handed the ${noun} back.${said} Look at it before you act: it may have changed.`;
     void tellRunningTurn(svc, sessionId, text).then((joined) => {
       if (joined) return;
       // Idle, or a provider that only takes notes between turns: the note

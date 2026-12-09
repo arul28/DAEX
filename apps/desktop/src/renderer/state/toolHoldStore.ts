@@ -50,8 +50,17 @@ export function noteToolHold(hold: ToolHold): void {
   setChat(hold.chatSessionId, next);
 }
 
-export function noteToolHoldEnded(chatSessionId: string, kind: ToolHoldKind, holdId: string | null): void {
-  if (holdId) rememberEnded(holdId);
+/**
+ * A hold is over. `remember` false: only a read missed it, so a later answer
+ * that has it again may bring it back; an event or a card's end is final.
+ */
+export function noteToolHoldEnded(
+  chatSessionId: string,
+  kind: ToolHoldKind,
+  holdId: string | null,
+  options: { remember?: boolean } = {},
+): void {
+  if (holdId && options.remember !== false) rememberEnded(holdId);
   const current = holdsByChat.get(chatSessionId);
   const existing = current?.get(kind);
   if (!existing || (holdId && existing.holdId !== holdId)) return;

@@ -91,10 +91,15 @@ export function ToolHandoffCard({ card, sessionId }: { card: AdeCardPayload; ses
         const holds = result?.holds;
         // Only the brain's own answer says a hold is gone; a stand-in empty list says nothing.
         if (cancelled || typeof result?.checkedAt !== "string" || !Array.isArray(holds)) return;
-        if (holds.some((entry) => entry.holdId === openHoldId)) return;
+        // A later read (another brain, after a reconnect) that has it again takes back an earlier "gone".
+        if (holds.some((entry) => entry.holdId === openHoldId)) {
+          setGoneHoldId((gone) => (gone === openHoldId ? null : gone));
+          return;
+        }
         setGoneHoldId(openHoldId);
         // The tool bar reads the same store: it must not offer this hold either.
-        noteToolHoldEnded(chatSessionId, openKind, openHoldId);
+        // Not remembered as ended: a read can be answered by a brain that never had it.
+        noteToolHoldEnded(chatSessionId, openKind, openHoldId, { remember: false });
       })
       // Unreadable now (the brain is away): the card keeps what it says, and the next open reads again.
       .catch(() => {});

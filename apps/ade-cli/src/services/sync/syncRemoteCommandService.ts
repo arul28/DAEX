@@ -6789,6 +6789,7 @@ function registerWorkToolsRemoteCommands({ args, register }: RemoteCommandRegist
       note: typeof payload.note === "string" ? payload.note : null,
       // The web client let go (it closed the tool or left the chat): not a hand-back.
       released: payload.released === true,
+      ...(typeof payload.holdId === "string" ? { holdId: payload.holdId } : {}),
     }),
   );
   register(

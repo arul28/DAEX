@@ -2209,7 +2209,7 @@ export async function createAdeRuntime(args: {
     let toolHoldsForRelease: ToolHolds | null = null;
     const releaseChatBrowser = (chatSessionId: string): void => {
       chatBrowserLifecycleHolder.current?.(chatSessionId, "ended");
-      toolHoldsForRelease?.release({ chatSessionId });
+      toolHoldsForRelease?.release({ chatSessionId, cause: "chat-gone" });
       const attachService = userBrowserAttachServiceForRelease;
       if (!attachService) return;
       void Promise.resolve()
@@ -3276,7 +3276,7 @@ export async function createAdeRuntime(args: {
       const unsubscribeScreenHolds = macDesktopService.subscribe((event) => {
         if (event.type !== "display-destroyed" || !event.laneId) return;
         for (const hold of toolHolds.list({ laneId: event.laneId })) {
-          if (hold.kind === "screen") toolHolds.release({ chatSessionId: hold.chatSessionId, kind: "screen" });
+          if (hold.kind === "screen") toolHolds.release({ chatSessionId: hold.chatSessionId, kind: "screen", cause: "tool-gone" });
         }
       });
       teardown.push(() => unsubscribeScreenHolds());
@@ -3287,6 +3287,18 @@ export async function createAdeRuntime(args: {
       // A hand-off names a tool the chat has open: the lane's screen, or a
       // screen or device lease it holds. A host without the service can't tell.
       toolOpenForHandoff: async ({ kind, chatSessionId, laneId }) => {
+        // The chat uses this tool on another machine (`daex devices use …@<machine>`,
+        // or the DAEX Cloud iPhone): this brain can't see it, so it can't refuse.
+        if (cloudPhoneHolder()?.chatSessionId === chatSessionId && kind === "ios") return true;
+        try {
+          // The browser is always this machine's; a stored choice is another machine or the cloud ("here" clears it).
+          const choice = kind === "browser"
+            ? null
+            : agentChatServiceHolder.current?.getDeviceSources({ sessionId: chatSessionId }).sources[kind] ?? null;
+          if (choice) return null;
+        } catch {
+          // Not a chat with a device choice (an agent CLI): its tools are this machine's.
+        }
         if (kind === "screen") {
           if (!macDesktopService) return null;
           return macDesktopService.hasDisplaySync(laneId) || macDesktopService.agentLeaseHolders().includes(chatSessionId);
@@ -3298,8 +3310,6 @@ export async function createAdeRuntime(args: {
             || androidEmulatorService.deviceLeaseHoldingChats().some((lease) => lease.chat === chatSessionId);
         }
         if (kind === "ios") {
-          // The DAEX Cloud iPhone this chat is driving (the machine's one holder).
-          if (cloudPhoneHolder()?.chatSessionId === chatSessionId) return true;
           if (!iosSimulatorService) return null;
           const status = await iosSimulatorService.getStatus({ laneId, chatSessionId });
           return /booted/i.test(status.activeDevice?.state ?? "")

@@ -177,16 +177,16 @@ export function ChatToolHoldStrip({
   const color = workToolDefinition(tool)?.color ?? "#8b8bf5";
   // A take-over made here goes back to the agent when the person leaves this
   // view, as the Work pane's does. An agent's hand-off stays theirs until Done.
+  // Keyed on the chat and tool: moving to another one lets go too. The brain
+  // ends only the hold named, so a newer take-over elsewhere stays open.
   const takenHere = useRef<{ chatSessionId: string; kind: ToolHoldKind; holdId: string; pin: OpenProjectBinding | null } | null>(null);
-  const holdIdRef = useRef<string | null>(null);
-  holdIdRef.current = hold?.holdId ?? null;
   useEffect(() => () => {
     const taken = takenHere.current;
     takenHere.current = null;
-    if (taken && holdIdRef.current === taken.holdId) {
-      void handBackChatTool({ chatSessionId: taken.chatSessionId, kind: taken.kind, pin: taken.pin, released: true });
+    if (taken) {
+      void handBackChatTool({ chatSessionId: taken.chatSessionId, kind: taken.kind, pin: taken.pin, released: true, holdId: taken.holdId });
     }
-  }, []);
+  }, [chatSessionId, kind]);
   if (!kind || !chatSessionId) return <>{children}</>;
   const noun = toolHoldNoun(kind);
   // A lane-mate's hold on the lane's screen or device is that chat's to take and end.

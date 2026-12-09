@@ -177,7 +177,15 @@ export function useToolHandoff(args: {
     // A lane-mate's hold on the lane's screen or device is handed back as that chat's.
     const chatId = taken?.sessionId ?? holdsRef.current.get(kind)?.chatSessionId ?? sessionId;
     if (!chatId) return;
-    void handBackChatTool({ chatSessionId: chatId, kind, note: note ?? null, pin: taken?.pin ?? pinRef.current, released });
+    void handBackChatTool({
+      chatSessionId: chatId,
+      kind,
+      note: note ?? null,
+      pin: taken?.pin ?? pinRef.current,
+      released,
+      // Letting go ends only this window's own take-over, never a newer hold.
+      ...(released && taken?.holdId ? { holdId: taken.holdId } : {}),
+    });
   }, [sessionId]);
 
   const takeOver = useCallback((tile: CatalogCardView) => {
