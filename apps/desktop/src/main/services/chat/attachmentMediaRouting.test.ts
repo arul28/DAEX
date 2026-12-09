@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { droidPdfDocuments } from "./attachmentMediaRouting";
+import { retainedBytesForInline } from "./claudeInlineDocument";
 import { materializeWorkerPdfDocuments } from "./workerAttachmentDocuments";
 
 /**
@@ -41,8 +42,10 @@ describe("droidPdfDocuments", () => {
     const large = path.join(root, "large.pdf");
     writePdf(small, 3);
     writePdf(large, 10);
+    const image = path.join(root, "shot.png");
+    fs.writeFileSync(image, Buffer.alloc(3000, 1));
     const attachment = (file: string) => ({ type: "file" as const, path: file, _resolvedPath: file, _rootPath: root });
-    const attachments = [attachment(large), attachment(small)];
+    const attachments = [attachment(large), attachment(small), { ...attachment(image), type: "image" as const }];
     // A Factory session resends its history every turn: 95 pages are already in it.
     const budget = { pages: 95, bytes: 0 };
     const spent = { pages: 0, bytes: 0 };
@@ -60,6 +63,8 @@ describe("droidPdfDocuments", () => {
     expect(routed.documents).toEqual([{ path: small, rootPath: root }]);
     expect(budget.pages).toBe(98);
     expect(spent.pages).toBe(3);
+    // The image stays in the history too, so its bytes count with the PDF's.
+    expect(spent.bytes).toBe(retainedBytesForInline(3000) + retainedBytesForInline(fs.statSync(small).size));
     expect(skipped).toEqual(["over_page_budget"]);
     expect(routed.mediaText.get(attachments[0]!)).toContain(`[File attached (application/pdf): ${large}] Not sent inline:`);
     expect(routed.mediaText.get(attachments[1]!)).toBe(`[File attached (application/pdf): ${small}]`);

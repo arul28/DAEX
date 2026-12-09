@@ -8,9 +8,18 @@ import {
 import { attachmentAgentPath, attachmentIsReferenceOnly, type AgentChatFileRef } from "../../../shared/types/chat";
 import { readFileWithinRootSecure } from "../shared/utils";
 import { decideMediaInline, exceedsInlineFileLimit, newInlineMediaBudget, spendInlineMediaBudget } from "./attachmentInlineGuard";
-import { readRetainedPdf, type ClaudeRetainedMedia, type RetainedPdfSkip } from "./claudeInlineDocument";
+import {
+  readRetainedPdf,
+  retainedBytesForInline,
+  type ClaudeRetainedMedia,
+  type RetainedPdfSkip,
+} from "./claudeInlineDocument";
 import type { DroidSdkPdfDocument } from "./droidSdkProtocol";
-import { MAX_PROVIDER_INLINE_FILE_BYTES, formatAttachmentSize } from "../../../shared/chatAttachmentLimits";
+import {
+  MAX_PROVIDER_INLINE_FILE_BYTES,
+  MAX_PROVIDER_INLINE_IMAGE_BYTES,
+  formatAttachmentSize,
+} from "../../../shared/chatAttachmentLimits";
 
 /**
  * Which audio, video and PDF attachments a provider gets as native files, and
@@ -106,7 +115,8 @@ function retainedPdfSkipReason(reason: string): string {
 /**
  * The PDFs Droid sends as native documents. Factory resends a session's
  * history on every turn like Claude Code does, so each PDF must fit the
- * session's retained budget (`readRetainedPdf`), which it then spends. It
+ * session's retained budget (`readRetainedPdf`), which it then spends. The
+ * message's images spend that budget first. It
  * must first fit the message's own inline budget, which the worker holds it
  * to again, so no budget is spent on a PDF the worker would leave out. The
  * rest go as the path hints the prompt text already gives.
@@ -122,6 +132,17 @@ export function droidPdfDocuments(args: {
   const documents: DroidSdkPdfDocument[] = [];
   const mediaText = new Map<RoutedAttachment, string>();
   if (!droidModelReadsPdf(args.modelId)) return { documents, mediaText };
+  // Images go first, as on Claude: they always go inline and stay in the
+  // history too, so a PDF only gets the bytes they leave. The worker fits each
+  // image to the inline image limit, so that limit bounds what it adds.
+  for (const attachment of args.attachments) {
+    if (attachment.type !== "image" || attachmentIsReferenceOnly(attachment)) continue;
+    const size = args.byteSize(attachment);
+    if (size == null) continue;
+    const retained = retainedBytesForInline(Math.min(size, MAX_PROVIDER_INLINE_IMAGE_BYTES));
+    args.budget.bytes += retained;
+    args.spent.bytes += retained;
+  }
   const messageBudget = newInlineMediaBudget();
   for (const attachment of args.attachments) {
     if (attachmentIsReferenceOnly(attachment) || !attachment._rootPath?.trim()) continue;
