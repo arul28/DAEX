@@ -1,0 +1,14 @@
+/* The small status pill of a scout (its home, its state). Imported by each user, because
+   /cto draws it without the Scouts tab's bots.css. */
+.ade-bot-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: var(--kit-text-2);
+  background: color-mix(in srgb, var(--color-fg) 7%, transparent);
+  white-space: nowrap;
+}

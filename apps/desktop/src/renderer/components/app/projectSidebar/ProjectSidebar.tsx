@@ -15,7 +15,7 @@ import {
   setProjectSidebarWidth,
   useProjectSidebarPrefs,
 } from "./projectSidebarPrefs";
-import { useProjectSidebarSlotTarget } from "./ProjectSidebarSlot";
+import { useProjectSidebarOverlayActive, useProjectSidebarSlotTarget } from "./ProjectSidebarSlot";
 import { StarRepoPill } from "./StarRepoPill";
 import { InviteFriendsPill } from "./InviteFriendsPill";
 import { SponsoredSidebarCard } from "../../chat/sponsored/SponsoredSidebarCard";
@@ -101,17 +101,18 @@ export function ProjectSidebar({ active = true, route, heldRoute = null }: { act
   const activeTab = projectSidebarTabForPath(pathname);
   const heldTab = heldRoute ? projectSidebarTabForPath(heldRoute.split(/[?#]/, 1)[0] || "/work") : null;
   const settingsActive = pathname === "/settings" || pathname.startsWith("/settings/");
-  // Settings keeps the docked sidebar open. The saved preference is left
-  // alone, so leaving Settings restores the sidebar the way the user had it.
+  const sidebarOverlayActive = useProjectSidebarOverlayActive();
+  // Settings and Scout Settings keep the docked sidebar open. The saved preference is left
+  // alone, so leaving restores the sidebar the way the user had it.
   // The phone-width drawer opens and closes on Settings too: it lies over the
   // page, so the page keeps its width either way.
-  const hidden = drawer ? !drawerOpen : hiddenByPreference && !settingsActive;
+  const hidden = drawer ? !drawerOpen : hiddenByPreference && !settingsActive && !sidebarOverlayActive;
   const settingsVisible = !isWebClientMode() || WEB_CLIENT_TAB_PATHS.has("/settings");
   const [footerRef, compactFooter] = useCompactFooter(settingsVisible ? "settings" : "");
   const routeKey = bindingKey ?? (projectRoot ? `local:${projectRoot}` : null);
   // The star pill is a desktop-only nudge, shown under the Work session list.
   // Only while the sidebar shows: a nudge mounted in a hidden sidebar would spend the unasked budget unseen.
-  const starPillSlotActive = !hidden && !isWebClientMode() && !heldRoute && activeTab === "/work";
+  const starPillSlotActive = !hidden && !isWebClientMode() && !heldRoute && activeTab === "/work" && !sidebarOverlayActive;
 
   // The tab a click asked for, shown before the route commits. The tab strip
   // starts its animation on the click, and the new page mounts after it.
@@ -293,7 +294,7 @@ export function ProjectSidebar({ active = true, route, heldRoute = null }: { act
 
       {starPillSlotActive ? <StarRepoPill /> : null}
       {starPillSlotActive ? <InviteFriendsPill /> : null}
-      <SponsoredSidebarCard visible={active && !hidden && !drawer} />
+      <SponsoredSidebarCard visible={active && !hidden && !drawer && !sidebarOverlayActive} />
 
       <div ref={footerRef} className="ade-project-sidebar-footer shrink-0" data-ph-unmask="" data-compact={compactFooter ? "true" : undefined}>
         {visibleProjectSidebarTabs(PROJECT_SIDEBAR_FOOTER_TABS).map((item) => {

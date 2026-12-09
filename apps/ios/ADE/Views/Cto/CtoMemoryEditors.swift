@@ -2,7 +2,59 @@ import SwiftUI
 
 // The Memory page's whole-file editors (desktop `AutosaveTextArea` and
 // `CtoSkillsList`): the notes and rules editor, and the skills list with its
-// editor sheet. Every call goes to the CTO's home machine.
+// editor sheet. Every call goes to the agent's home machine, through a
+// `CtoMemoryHost`: the project CTO's store or a scout's page.
+
+/// Whose memory the Memory editors read and write: the project CTO
+/// (`CtoStore`) or a scout (`BotMemoryHost`). Notes, skills and the archive.
+@MainActor
+protocol CtoMemoryHost: ObservableObject {
+  var memory: CtoMemory? { get }
+  var canEditNotes: Bool { get }
+  var canEditSkills: Bool { get }
+  var canDeleteSkills: Bool { get }
+  var canRecallArchive: Bool { get }
+  /// Rows with a write in flight ("skill:<name>", "archive:<id>").
+  var busyIds: Set<String> { get }
+  /// The last thing that failed, in a few words.
+  var errorText: String? { get set }
+  /// The skill exactly as the last save wrote it, by name (its committed hash).
+  var writtenSkills: [String: CtoSkillFile] { get }
+  var archive: CtoArchivePage? { get }
+  var archiveError: String? { get }
+  var archiveQuery: String { get set }
+  var archiveFilter: CtoStore.ArchiveFilter { get set }
+  var archiveLoadingMore: Bool { get }
+  /// The filter and query `archive` answers: its cursor pages back only those.
+  var archivePageKey: String? { get }
+  var archiveRequestKey: String { get }
+  /// Changes when the agent or its home changes, so the archive reads again.
+  var archiveHomeKey: String { get }
+
+  /// Bumps the quiet "Saved".
+  func noteSaved()
+  /// False when the read failed (the old memory stays).
+  @discardableResult func loadMemory() async -> Bool
+  func saveNotes(_ scope: CtoStore.NotesScope, text: String, baseHash: String?) async -> CtoStore.NotesSaveResult
+  /// The whole SKILL.md, or nil when it is gone. Throws on a failed read.
+  func loadSkill(_ name: String) async throws -> CtoSkillFile?
+  /// Writes a whole SKILL.md; `.conflict` when it changed since `baseHash`.
+  func saveSkill(_ name: String, text: String, baseHash: String?) async -> CtoStore.NotesSaveResult
+  @discardableResult func deleteSkill(_ name: String) async -> Bool
+  /// Reads the archive for the current query and filter; `more` pages back.
+  func loadArchive(more: Bool) async
+  /// A story version in full (lists show a preview).
+  func fullArchiveText(_ entry: CtoArchiveEntry) async -> String
+  /// Pins an archived entry as a note again.
+  func recallArchived(_ entry: CtoArchiveEntry) async
+}
+
+/// A host's failed notes or skill write: a stale base hash is a conflict.
+func ctoNotesSaveResult(_ error: Error) -> CtoStore.NotesSaveResult {
+  let message = (error as NSError).localizedDescription
+  if message.contains(ctoNotesChangedError) { return .conflict }
+  return .failed(ctoShortError(error, fallback: "Couldn't save"))
+}
 
 /// A whole file the person edits: saves a beat after the last keystroke, with
 /// a byte meter. A write the host refuses because the file changed meanwhile
@@ -182,10 +234,12 @@ struct CtoTextFileEditor: View {
 /// The CTO's skills, one how-to per kind of task (desktop `CtoSkillsList`).
 /// A row opens its whole SKILL.md in the autosaving editor; every read and
 /// write goes to the CTO's home machine.
-struct CtoSkillsList: View {
-  @ObservedObject var store: CtoStore
+struct CtoSkillsList<Host: CtoMemoryHost>: View {
+  @ObservedObject var store: Host
   let skills: [CtoSkillSummary]
   let accent: Color
+  /// Who keeps the skills, for the empty line and the delete confirmation.
+  var ownerName = "The CTO"
 
   @State private var adding = false
   @State private var draft = ""
@@ -199,7 +253,7 @@ struct CtoSkillsList: View {
     let editable = store.canEditSkills
     VStack(alignment: .leading, spacing: 0) {
       if skills.isEmpty && !adding {
-        CtoEmptyLine(symbol: "book", text: "No skills yet", hint: "The CTO saves one after a kind of task it will do again.")
+        CtoEmptyLine(symbol: "book", text: "No skills yet", hint: "\(ownerName) saves one after a kind of task it will do again.")
       }
       ForEach(Array(skills.enumerated()), id: \.element.id) { index, skill in
         if index > 0 { CtoRowDivider() }
@@ -263,7 +317,7 @@ struct CtoSkillsList: View {
         Task { await store.deleteSkill(skill.name) }
       }
     } message: { _ in
-      Text("The CTO stops using it at once.")
+      Text("\(ownerName) stops using it at once.")
     }
   }
 
@@ -361,8 +415,8 @@ struct CtoSkillEditorTarget: Identifiable, Hashable {
 
 /// One skill's whole SKILL.md, loaded from the home machine and autosaved
 /// back with the hash it started from.
-struct CtoSkillEditorSheet: View {
-  @ObservedObject var store: CtoStore
+struct CtoSkillEditorSheet<Host: CtoMemoryHost>: View {
+  @ObservedObject var store: Host
   let name: String
   let accent: Color
 
@@ -396,7 +450,7 @@ struct CtoSkillEditorSheet: View {
                 guard await load() else { return nil }
                 return self.file.map { ($0.text, $0.hash) }
               },
-              onSaved: { store.savedTick += 1 }
+              onSaved: { store.noteSaved() }
             )
             .padding(.top, 12)
           } else if let loadError {
