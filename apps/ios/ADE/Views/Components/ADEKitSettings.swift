@@ -70,6 +70,22 @@ enum ADESettingsPageLayout {
   static let topInset: CGFloat = 4
 }
 
+private let adeShortRelativeFormatterLock = NSLock()
+private let adeShortRelativeFormatter: RelativeDateTimeFormatter = {
+  let formatter = RelativeDateTimeFormatter()
+  formatter.unitsStyle = .short
+  return formatter
+}()
+
+/// Short relative timestamp shared across Settings rows ("just now", "2m ago").
+func adeShortRelativeTime(_ date: Date) -> String {
+  let age = abs(Date().timeIntervalSince(date))
+  guard age >= 5 else { return "just now" }
+  adeShortRelativeFormatterLock.lock()
+  defer { adeShortRelativeFormatterLock.unlock() }
+  return adeShortRelativeFormatter.localizedString(for: date, relativeTo: Date())
+}
+
 /// The page's one-line description, at the top of the page under the inline
 /// bar title: the desktop's compact muted 13pt line, not a paragraph.
 struct ADESettingsPageIntro: View {

@@ -15,6 +15,7 @@ private let settingsLanesLog = Logger(subsystem: "com.ade.ios", category: "Setti
 struct SettingsLanesPage: View {
   let syncService: SyncService
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
+  @ObservedObject private var account = AccountService.shared
 
   @State private var defaults: NewLaneDefaultsSnapshot?
   @State private var defaultsError: String?
@@ -32,8 +33,10 @@ struct SettingsLanesPage: View {
   @State private var savingTemplate = false
   @State private var templateDraft: LaneTemplateDraft?
 
-  // Account-synced PR settings (`prs.deeplinkFooter`, `prs.transcriptGists`, `prs.pollIntervalSeconds`, `prs.autoMapByBranch`)
+  // Account-synced PR settings (`prs.deeplinkFooter` on `all`; repo-scoped
+  // `prs.transcriptGists`, `prs.pollIntervalSeconds`, `prs.autoMapByBranch` on `repoKey`).
   @State private var prSettingsLoaded = false
+  @State private var prSettingsError: String?
   @State private var prDeeplinkFooter = true
   @State private var prTranscriptGists = false
   @State private var prAutoMapByBranch = true
@@ -45,7 +48,8 @@ struct SettingsLanesPage: View {
     var name: String
     var description: String
     var setupScript: String
-    let isNew: Bool
+    let existing: LaneTemplate?
+    var isNew: Bool { existing == nil }
   }
 
   /// The primary lane's checkout lists the branches a lane can start from.
@@ -69,7 +73,7 @@ struct SettingsLanesPage: View {
       } else {
         newLanesSection
         templateSection
-        if AccountService.shared.isSignedIn {
+        if account.isSignedIn {
           pullRequestsSection
         }
       }
@@ -193,14 +197,14 @@ struct SettingsLanesPage: View {
     let current: String = {
       switch start.from {
       case .default: return "Default branch"
-      case .primary: return "Primary lane's branch"
+      case .primary: return "Main checkout's branch"
       case .branch: return "A specific branch"
       }
     }()
     return ADESettingsRow(
       title: "Start from",
       hint: source.isEmpty
-        ? "The primary lane has no branch checked out. New lanes can't start from it until it's on a branch."
+        ? "Main checkout has no branch checked out. New lanes can't start from it until it's on a branch."
         : laneStartSentence(start.on, sourceBranch: source, subject: "New lanes")
     ) {
       ADEMenu {
@@ -217,7 +221,7 @@ struct SettingsLanesPage: View {
         )) {
           Text(defaultBranch.isEmpty ? "Default branch" : "Default branch (\(defaultBranch))")
             .tag(LaneStart.From.default)
-          Text(primaryBranch.isEmpty ? "Primary lane's branch" : "Primary lane's branch (\(primaryBranch))")
+          Text(primaryBranch.isEmpty ? "Main checkout's branch" : "Main checkout's branch (\(primaryBranch))")
             .tag(LaneStart.From.primary)
           Text("A specific branch…")
             .tag(LaneStart.From.branch)
@@ -340,33 +344,32 @@ struct SettingsLanesPage: View {
 
   private var canSaveTemplates: Bool { syncService.supportsRemoteAction("lanes.saveTemplate") }
 
+  private var newTemplateRow: some View {
+    ADESettingsActionRow(title: "New template", symbol: "plus") {
+      templateDraft = LaneTemplateDraft(
+        id: "tpl-\(UUID().uuidString.prefix(8).lowercased())",
+        name: "",
+        description: "",
+        setupScript: "",
+        existing: nil
+      )
+    }
+  }
+
   private var templateSection: some View {
     ADESettingsSection("Templates", hint: "Set up new lanes the same way: copy files in, install packages, run a script.", symbol: "doc.on.doc", tint: .blue) {
       if !syncService.supportsRemoteAction("lanes.listTemplates") {
         ADESettingsNotice(message: SettingsPageCopy.updateADE(on: machine))
       } else if let templates {
-        if templates.isEmpty {
-          ADESettingsRows {
+        ADESettingsRows {
+          if templates.isEmpty {
             ADESettingsRow(
               "No templates yet",
               hint: "A template says which files get copied in, what gets installed, and what script runs."
             )
-            if canSaveTemplates {
-              ADESettingsActionRow(title: "New template", symbol: "plus") {
-                templateDraft = LaneTemplateDraft(
-                  id: "tpl-\(UUID().uuidString.prefix(8).lowercased())",
-                  name: "",
-                  description: "",
-                  setupScript: "",
-                  isNew: true
-                )
-              }
-            }
-          }
-        } else {
-          // The picker and the templates it picks from, in one panel: two
-          // left a gap between a choice and the list it reads from.
-          ADESettingsRows {
+          } else {
+            // The picker and the templates it picks from, in one panel: two
+            // left a gap between a choice and the list it reads from.
             defaultTemplateRow(templates)
             ForEach(templates) { template in
               if canSaveTemplates {
@@ -375,8 +378,8 @@ struct SettingsLanesPage: View {
                     id: template.id,
                     name: template.name,
                     description: template.description ?? "",
-                    setupScript: "",
-                    isNew: false
+                    setupScript: template.setupScriptCommand ?? "",
+                    existing: template
                   )
                 } label: {
                   ADESettingsRow(title: template.name, hint: template.description, symbol: "doc.on.doc", tint: .blue) {
@@ -397,17 +400,9 @@ struct SettingsLanesPage: View {
                 }
               }
             }
-            if canSaveTemplates {
-              ADESettingsActionRow(title: "New template", symbol: "plus") {
-                templateDraft = LaneTemplateDraft(
-                  id: "tpl-\(UUID().uuidString.prefix(8).lowercased())",
-                  name: "",
-                  description: "",
-                  setupScript: "",
-                  isNew: true
-                )
-              }
-            }
+          }
+          if canSaveTemplates {
+            newTemplateRow
           }
         }
       } else if let templatesError {
@@ -428,6 +423,7 @@ struct SettingsLanesPage: View {
     guard let projectId = syncService.activeProjectId else { return "No active project." }
     do {
       _ = try await syncService.saveLaneTemplate(
+        existing: draft.existing,
         id: draft.id,
         name: draft.name,
         description: draft.description,
@@ -462,14 +458,48 @@ struct SettingsLanesPage: View {
     (300, "5 minutes"),
   ]
 
+  /// Repository scope for per-repo PR settings (`prs.transcriptGists`,
+  /// `prs.autoMapByBranch`, `prs.pollIntervalSeconds`), matching
+  /// `projectConfigAccountKeys.ts`. `prs.deeplinkFooter` lives on `"all"`.
+  private var prRepoScope: String? {
+    guard let project = syncService.activeProject else { return nil }
+    return AccountProjectIdentity(folder: project)?.repoKey
+  }
+
+  private var prLoadTaskKey: String {
+    "\(account.identity?.userId ?? "-"):\(syncService.activeProjectId ?? "-"):\(prRepoScope ?? "-")"
+  }
+
+  private func prBoolBinding(
+    scope: String,
+    key: String,
+    get: @escaping () -> Bool,
+    set: @escaping (Bool) -> Void
+  ) -> Binding<Bool> {
+    Binding(
+      get: get,
+      set: { value in
+        savePrSetting(scope: scope, key: key, value: value) { set(value) } revert: { set(!value) }
+      }
+    )
+  }
+
   private var pullRequestsSection: some View {
     ADESettingsSection(
       "Pull requests",
-      hint: "Synced across your account for all computers.",
+      hint: prRepoScope == nil
+        ? "Account default across your computers."
+        : "Synced across your account for this repository.",
       symbol: "arrow.triangle.pull",
       tint: .violet
     ) {
-      if !prSettingsLoaded {
+      if let prSettingsError {
+        ADESettingsNotice(
+          message: prSettingsError,
+          actionTitle: "Try again",
+          action: { Task { await loadPrSettings() } }
+        )
+      } else if !prSettingsLoaded {
         ADESettingsRows {
           ADESettingsLoadingRow(title: "Loading PR settings…")
         }
@@ -478,84 +508,94 @@ struct SettingsLanesPage: View {
           ADESettingsToggleRow(
             title: "Include \(Brand.name) link in PRs",
             hint: "Adds a deep link back to the lane in PR descriptions",
-            isOn: Binding(
-              get: { prDeeplinkFooter },
-              set: { value in savePrSetting(key: "prs.deeplinkFooter", value: value) { prDeeplinkFooter = value } revert: { prDeeplinkFooter = !value } }
-            ),
+            isOn: prBoolBinding(scope: "all", key: "prs.deeplinkFooter", get: { prDeeplinkFooter }, set: { prDeeplinkFooter = $0 }),
             disabled: savingPrSetting
           )
-          ADESettingsToggleRow(
-            title: "Attach chat transcripts",
-            hint: "Publish a private gist summary when opening a PR",
-            isOn: Binding(
-              get: { prTranscriptGists },
-              set: { value in savePrSetting(key: "prs.transcriptGists", value: value) { prTranscriptGists = value } revert: { prTranscriptGists = !value } }
-            ),
-            disabled: savingPrSetting
-          )
-          ADESettingsToggleRow(
-            title: "Auto-match PRs by branch",
-            hint: "Link lanes automatically when a PR opens on their branch",
-            isOn: Binding(
-              get: { prAutoMapByBranch },
-              set: { value in savePrSetting(key: "prs.autoMapByBranch", value: value) { prAutoMapByBranch = value } revert: { prAutoMapByBranch = !value } }
-            ),
-            disabled: savingPrSetting
-          )
-          ADESettingsRow(title: "Check for PR updates", hint: "How often computers poll GitHub checks") {
-            Menu {
-              ForEach(Self.prIntervalChoices, id: \.seconds) { choice in
-                Button {
-                  let previous = prPollIntervalSeconds
-                  savePrSetting(key: "prs.pollIntervalSeconds", value: choice.seconds) {
-                    prPollIntervalSeconds = choice.seconds
-                  } revert: {
-                    prPollIntervalSeconds = previous
-                  }
-                } label: {
-                  if prPollIntervalSeconds == choice.seconds {
-                    Label(choice.label, systemImage: "checkmark")
-                  } else {
-                    Text(choice.label)
+          if let repoScope = prRepoScope {
+            ADESettingsToggleRow(
+              title: "Attach chat transcripts",
+              hint: "Publish a private gist summary when opening a PR",
+              isOn: prBoolBinding(scope: repoScope, key: "prs.transcriptGists", get: { prTranscriptGists }, set: { prTranscriptGists = $0 }),
+              disabled: savingPrSetting
+            )
+            ADESettingsToggleRow(
+              title: "Auto-match PRs by branch",
+              hint: "Link lanes automatically when a PR opens on their branch",
+              isOn: prBoolBinding(scope: repoScope, key: "prs.autoMapByBranch", get: { prAutoMapByBranch }, set: { prAutoMapByBranch = $0 }),
+              disabled: savingPrSetting
+            )
+            ADESettingsRow(title: "Check for PR updates", hint: "How often computers poll GitHub checks") {
+              ADEMenu {
+                ForEach(Self.prIntervalChoices, id: \.seconds) { choice in
+                  Button {
+                    let previous = prPollIntervalSeconds
+                    savePrSetting(scope: repoScope, key: "prs.pollIntervalSeconds", value: choice.seconds) {
+                      prPollIntervalSeconds = choice.seconds
+                    } revert: {
+                      prPollIntervalSeconds = previous
+                    }
+                  } label: {
+                    if prPollIntervalSeconds == choice.seconds {
+                      Label(choice.label, systemImage: "checkmark")
+                    } else {
+                      Text(choice.label)
+                    }
                   }
                 }
+              } label: {
+                ADESettingsMenuLabel(
+                  text: Self.prIntervalChoices.first(where: { $0.seconds == prPollIntervalSeconds })?.label ?? "\(prPollIntervalSeconds)s"
+                )
               }
-            } label: {
-              ADESettingsMenuLabel(
-                text: Self.prIntervalChoices.first(where: { $0.seconds == prPollIntervalSeconds })?.label ?? "\(prPollIntervalSeconds)s"
-              )
+              .disabled(savingPrSetting)
             }
-            .disabled(savingPrSetting)
           }
         }
       }
     }
-    .task(id: AccountService.shared.phase == .signedIn) {
+    .task(id: prLoadTaskKey) {
       await loadPrSettings()
     }
   }
 
   private func loadPrSettings() async {
-    guard AccountService.shared.isSignedIn else { return }
-    let values = (try? await AccountSettingsClient().readAll(scope: "all")) ?? [:]
-    prDeeplinkFooter = (values["prs.deeplinkFooter"] as? Bool) ?? true
-    prTranscriptGists = (values["prs.transcriptGists"] as? Bool) ?? false
-    prAutoMapByBranch = (values["prs.autoMapByBranch"] as? Bool) ?? true
-    if let seconds = values["prs.pollIntervalSeconds"] as? Int, seconds > 0 {
-      prPollIntervalSeconds = seconds
+    guard account.isSignedIn, let userId = account.identity?.userId else { return }
+    let projectId = syncService.activeProjectId
+    let repoScope = prRepoScope
+    prSettingsLoaded = false
+    prSettingsError = nil
+    let client = AccountSettingsClient()
+    do {
+      async let allValues = client.readAll(scope: "all")
+      async let repoValues: [String: Any] = repoScope != nil ? client.readAll(scope: repoScope!) : [:]
+      let (all, repo) = try await (allValues, repoValues)
+      guard account.identity?.userId == userId, syncService.activeProjectId == projectId else { return }
+      prDeeplinkFooter = (all["prs.deeplinkFooter"] as? Bool) ?? true
+      prTranscriptGists = (repo["prs.transcriptGists"] as? Bool) ?? false
+      prAutoMapByBranch = (repo["prs.autoMapByBranch"] as? Bool) ?? true
+      if let seconds = repo["prs.pollIntervalSeconds"] as? Int, seconds > 0 {
+        prPollIntervalSeconds = seconds
+      } else {
+        prPollIntervalSeconds = 60
+      }
+      prSettingsLoaded = true
+    } catch {
+      guard account.identity?.userId == userId, syncService.activeProjectId == projectId else { return }
+      settingsLanesLog.notice("pr_settings.load_failed error=\(error.localizedDescription, privacy: .public)")
+      prSettingsError = error.localizedDescription
     }
-    prSettingsLoaded = true
   }
 
-  private func savePrSetting(key: String, value: Any, apply: @escaping () -> Void, revert: @escaping () -> Void) {
+  private func savePrSetting(scope: String, key: String, value: Any, apply: @escaping () -> Void, revert: @escaping () -> Void) {
     guard !savingPrSetting else { return }
     apply()
     savingPrSetting = true
     Task {
       defer { savingPrSetting = false }
       do {
-        try await AccountSettingsClient().write(scope: "all", key: key, value: value)
+        try await AccountSettingsClient().write(scope: scope, key: key, value: value)
       } catch {
+        settingsLanesLog.notice("pr_settings.save_failed key=\(key, privacy: .public) error=\(error.localizedDescription, privacy: .public)")
         revert()
         toast = ADEToastMessage(text: "Couldn't save PR setting", kind: .failure)
       }
@@ -900,7 +940,7 @@ private struct SettingsLaneTemplateEditorSheet: View {
               name: name.trimmingCharacters(in: .whitespacesAndNewlines),
               description: description,
               setupScript: setupScript,
-              isNew: initial.isNew
+              existing: initial.existing
             )
             Task {
               defer { saving = false }

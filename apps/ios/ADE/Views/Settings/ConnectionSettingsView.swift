@@ -21,6 +21,7 @@ struct ConnectionSettingsView: View {
   @ObservedObject private var push = PushNotificationService.shared
   @ObservedObject private var vault = PasswordsVault.shared
   @ObservedObject private var cloudStore = AccountCloudStore.shared
+  @ObservedObject private var accountProjects = AccountProjectStore.shared
   @State private var signInPresented = false
   /// The root row whose page is open (nil: the list), when the caller does
   /// not keep it (`openPageStore`).
@@ -859,7 +860,7 @@ private final class SettingsConnectionPresentationModel: ObservableObject {
           routeKind: syncService.lastConnectedRouteKind
         ),
         pairedMachineIdentity: activeProfile?.hostIdentity.map(Self.shortIdentity),
-        lastSyncDescription: syncService.lastSyncAt.map(Self.relativeSyncDescription),
+        lastSyncDescription: syncService.lastSyncAt.map(adeShortRelativeTime),
         deviceIdentity: activeProfile?.pairedDeviceId.map(Self.shortIdentity)
       )
     )
@@ -926,21 +927,6 @@ private final class SettingsConnectionPresentationModel: ObservableObject {
       return nil
     }
     return value
-  }
-
-  private static let relativeSyncFormatterLock = NSLock()
-  private static let relativeSyncFormatter: RelativeDateTimeFormatter = {
-    let formatter = RelativeDateTimeFormatter()
-    formatter.unitsStyle = .short
-    return formatter
-  }()
-
-  private static func relativeSyncDescription(_ date: Date) -> String {
-    let age = abs(Date().timeIntervalSince(date))
-    guard age >= 5 else { return "just now" }
-    relativeSyncFormatterLock.lock()
-    defer { relativeSyncFormatterLock.unlock() }
-    return relativeSyncFormatter.localizedString(for: date, relativeTo: Date())
   }
 
   private static func shortIdentity(_ raw: String) -> String {
@@ -1041,92 +1027,5 @@ private struct SettingsProjectsPage: View {
         await store.refresh()
       }
     }
-  }
-}
-
-// MARK: - Advanced › Live host diagnostics
-
-private struct SettingsHostDiagnosticsSection: View {
-  let syncService: SyncService
-  @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
-  @State private var budget: SettingsGitHubBudget?
-  @State private var searchIndex: SettingsSearchIndexStatus?
-  @State private var proxyStatus: SettingsProxyStatus?
-  @State private var loaded = false
-
-  private var connected: Bool { syncService.connectionState == .connected }
-
-  var body: some View {
-    if connected {
-      ADESettingsSection("Host diagnostics", symbol: "waveform.path.ecg", tint: .violet) {
-        ADESettingsRows {
-          if let budget {
-            ADESettingsValueRow(
-              title: "GitHub API budget",
-              value: budgetLabel(budget)
-            )
-          }
-          if let searchIndex {
-            ADESettingsValueRow(
-              title: "Search index",
-              value: searchLabel(searchIndex)
-            )
-          }
-          if let proxyStatus {
-            ADESettingsValueRow(
-              title: "Subscription proxy",
-              value: proxyLabel(proxyStatus)
-            )
-          }
-          if !loaded {
-            ADESettingsLoadingRow(title: "Checking \(syncService.machineDisplayName)…")
-          } else if budget == nil && searchIndex == nil && proxyStatus == nil {
-            ADESettingsRow("No diagnostics reported", hint: "\(syncService.machineDisplayName) did not report extra runtime diagnostics.")
-          }
-        }
-      }
-      .task(id: "\(connected):\(syncService.activeProjectId ?? "-")") {
-        await loadDiagnostics()
-      }
-    }
-  }
-
-  private func loadDiagnostics() async {
-    loaded = false
-    async let b: SettingsGitHubBudget? = syncService.supportsRemoteAction("github.getRequestBudget")
-      ? (try? await syncService.fetchGitHubRequestBudget()) : nil
-    async let s: SettingsSearchIndexStatus? = syncService.supportsRemoteAction("search.indexStatus")
-      ? (try? await syncService.fetchSearchIndexStatus()) : nil
-    async let p: SettingsProxyStatus? = syncService.supportsRemoteAction("proxy.status")
-      ? (try? await syncService.fetchProxyStatus()) : nil
-    budget = await b
-    searchIndex = await s
-    proxyStatus = await p
-    loaded = true
-  }
-
-  private func budgetLabel(_ b: SettingsGitHubBudget) -> String {
-    if let failure = b.failureKind, !failure.isEmpty {
-      return failure.replacingOccurrences(of: "_", with: " ").capitalized
-    }
-    if b.pausedUntil != nil { return "Cooling down" }
-    return "Healthy"
-  }
-
-  private func searchLabel(_ s: SettingsSearchIndexStatus) -> String {
-    let docs = s.docCount ?? 0
-    if s.ready != true { return "Indexing" }
-    if let pending = s.pendingSources, pending > 0 {
-      return "\(docs) docs · \(pending) queued"
-    }
-    return "\(docs) docs · Ready"
-  }
-
-  private func proxyLabel(_ p: SettingsProxyStatus) -> String {
-    if p.running == true {
-      if let port = p.port { return "Running (:\(port))" }
-      return "Running"
-    }
-    return p.installed == true ? "Stopped" : "Not installed"
   }
 }

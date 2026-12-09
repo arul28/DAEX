@@ -62,7 +62,7 @@ func laneRootEmptyState(
   }
 
   if connectionState == .disconnected || connectionState == .error || laneStatus.phase == .disconnected {
-    let offlineAction = laneOfflineAction(hasHostProfile: hasHostProfile, needsRepairing: false)
+    let offlineAction = laneOfflineAction(hasHostProfile: hasHostProfile)
     return LaneEmptyStatePresentation(
       symbol: "square.stack.3d.up",
       title: hasHostProfile ? "Reconnect to load lanes" : "Pair to load lanes",
@@ -98,7 +98,7 @@ func laneDetailEmptyState(
   }
 
   if connectionState == .disconnected || connectionState == .error || laneStatus.phase == .disconnected {
-    let offlineAction = laneOfflineAction(hasHostProfile: hasHostProfile, needsRepairing: false)
+    let offlineAction = laneOfflineAction(hasHostProfile: hasHostProfile)
     return LaneEmptyStatePresentation(
       symbol: "square.stack.3d.up",
       title: hasHostProfile ? "Reconnect for live lane detail" : "Pair to load lane detail",
@@ -132,7 +132,7 @@ func laneLiveActionNotice(
   }
 
   if connectionState == .disconnected || connectionState == .error || laneStatus.phase == .disconnected {
-    let offlineAction = laneOfflineAction(hasHostProfile: hasHostProfile, needsRepairing: false)
+    let offlineAction = laneOfflineAction(hasHostProfile: hasHostProfile)
     return LaneEmptyStatePresentation(
       symbol: hasHostProfile ? "wifi.slash" : "link.badge.plus",
       title: hasHostProfile ? "Cached lanes shown" : "Pair to run lane actions",
@@ -158,12 +158,8 @@ func laneLiveActionNotice(
 }
 
 private func laneOfflineAction(
-  hasHostProfile: Bool,
-  needsRepairing: Bool
+  hasHostProfile: Bool
 ) -> (title: String, action: LaneConnectionNoticeAction)? {
-  if needsRepairing {
-    return ("Pair again", .openSettings)
-  }
   if hasHostProfile {
     return ("Reconnect", .reconnect)
   }

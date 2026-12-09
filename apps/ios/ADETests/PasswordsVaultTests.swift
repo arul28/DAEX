@@ -27,7 +27,9 @@ final class PasswordsVaultTests: XCTestCase {
       username: "fixture@example.com",
       password: "correct-horse-battery-staple",
       notes: "Fixture notes",
-      totpUri: "otpauth://totp/Fixture?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ" // gitleaks:allow (RFC 6238 test key)
+      totpUri: "otpauth://totp/Fixture?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", // gitleaks:allow (RFC 6238 test key)
+      createdAt: "2026-11-01T00:00:00.000Z",
+      updatedAt: "2026-11-02T00:00:00.000Z"
     )))
   }
 
@@ -96,13 +98,20 @@ final class PasswordsVaultTests: XCTestCase {
       username: "octocat",
       password: "fixture-password-value",
       notes: "note",
-      totpUri: nil
+      totpUri: nil,
+      createdAt: "2026-11-01T00:00:00.000Z",
+      updatedAt: "2026-11-02T00:00:00.000Z"
     ))
     let first = try PasswordCrypto.seal(key: key, accountId: accountId, itemId: itemId, epoch: epoch, secret: login)
     let second = try PasswordCrypto.seal(key: key, accountId: accountId, itemId: itemId, epoch: epoch, secret: login)
     XCTAssertNotEqual(first.nonce, second.nonce, "every seal must use a fresh random GCM nonce")
     let raw = try PasswordCrypto.encodeEnvelope(first)
     let parsed = try XCTUnwrap(PasswordCrypto.parseEnvelope(raw))
+    let openedLoginPlain = try PasswordCrypto.openData(key: key, accountId: accountId, itemId: itemId, epoch: epoch, envelope: parsed)
+    let loginObj = try XCTUnwrap(JSONSerialization.jsonObject(with: openedLoginPlain) as? [String: Any])
+    XCTAssertTrue(loginObj["totpUri"] is NSNull, "nil totpUri must encode explicit null for desktop wire contract")
+    XCTAssertEqual(loginObj["createdAt"] as? String, "2026-11-01T00:00:00.000Z")
+    XCTAssertEqual(loginObj["updatedAt"] as? String, "2026-11-02T00:00:00.000Z")
     XCTAssertEqual(
       try PasswordCrypto.open(key: key, accountId: accountId, itemId: itemId, epoch: epoch, envelope: parsed),
       login
@@ -111,16 +120,30 @@ final class PasswordsVaultTests: XCTestCase {
       try PasswordCrypto.open(key: key, accountId: "user_other", itemId: itemId, epoch: epoch, envelope: parsed)
     )
 
-    let secret = PasswordItemSecret.secret(.init(
+    let globalSecret = PasswordItemSecret.secret(.init(
       name: "API_KEY",
       value: "fixture-secret-value",
-      projectScope: "repo:github.com/acme/app",
-      notes: ""
+      projectScope: nil,
+      notes: "",
+      createdAt: "2026-11-01T00:00:00.000Z",
+      updatedAt: "2026-11-02T00:00:00.000Z"
     ))
-    let sealedSecret = try PasswordCrypto.seal(key: key, accountId: accountId, itemId: "pw_secret_001", epoch: epoch, secret: secret)
+    let sealedSecret = try PasswordCrypto.seal(key: key, accountId: accountId, itemId: "pw_secret_001", epoch: epoch, secret: globalSecret)
+    let openedSecretPlain = try PasswordCrypto.openData(key: key, accountId: accountId, itemId: "pw_secret_001", epoch: epoch, envelope: sealedSecret)
+    let secretObj = try XCTUnwrap(JSONSerialization.jsonObject(with: openedSecretPlain) as? [String: Any])
+    XCTAssertTrue(secretObj["projectScope"] is NSNull, "every-project secret must encode explicit null projectScope")
     XCTAssertEqual(
       try PasswordCrypto.open(key: key, accountId: accountId, itemId: "pw_secret_001", epoch: epoch, envelope: sealedSecret),
-      secret
+      globalSecret
     )
+
+    // Origin normalization & secret-name validation match desktop contracts.
+    XCTAssertEqual(PasswordsNormalizer.normalizeOrigin("github.com"), "https://github.com")
+    XCTAssertEqual(PasswordsNormalizer.normalizeOrigin("http://example.com/login"), "https://example.com")
+    XCTAssertEqual(PasswordsNormalizer.normalizeOrigin("http://localhost:3000/app"), "http://localhost:3000")
+    XCTAssertNil(PasswordsNormalizer.normalizeOrigin("not a url"))
+    XCTAssertTrue(PasswordsNormalizer.isValidSecretName("OPENAI_API_KEY"))
+    XCTAssertFalse(PasswordsNormalizer.isValidSecretName("1INVALID"))
+    XCTAssertFalse(PasswordsNormalizer.isValidSecretName("BAD KEY"))
   }
 }

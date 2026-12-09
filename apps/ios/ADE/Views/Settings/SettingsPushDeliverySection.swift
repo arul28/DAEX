@@ -105,7 +105,7 @@ struct SettingsPushDeliverySection: View {
                 )
                 toggleRow("Live Activities", hint: "Agent runs on the Lock Screen", isOn: liveActivitiesBinding)
                 toggleRow("Hide details", hint: "Private Lock Screen previews", isOn: hideDetailsBinding)
-                if AccountService.shared.isSignedIn && pushService.accountPreferencesLoaded {
+                if snapshot.accountDeliveryAvailable && pushService.accountPreferencesLoaded {
                     toggleRow(
                         "Pause all notifications",
                         hint: "Applies to every computer and phone on your account",
@@ -120,7 +120,7 @@ struct SettingsPushDeliverySection: View {
                         title: "Wait while at a computer",
                         hint: "Delay phone push while active on a Mac or PC"
                     ) {
-                        Menu {
+                        ADEMenu {
                             ForEach(Self.escalationChoices, id: \.seconds) { choice in
                                 Button {
                                     Task { _ = await pushService.setAccountDesktopFirstDelay(choice.seconds) }
@@ -133,16 +133,10 @@ struct SettingsPushDeliverySection: View {
                                 }
                             }
                         } label: {
-                            HStack(spacing: 4) {
-                                Text(Self.escalationLabel(for: pushService.accountDesktopFirstDelaySeconds))
-                                    .font(.system(size: 14))
-                                    .foregroundStyle(ADEColor.textSecondary)
-                                Image(systemName: "chevron.up.chevron.down")
-                                    .font(.system(size: 10.5, weight: .semibold))
-                                    .foregroundStyle(ADEColor.textMuted)
-                            }
+                            ADESettingsMenuLabel(
+                                text: Self.escalationLabel(for: pushService.accountDesktopFirstDelaySeconds)
+                            )
                             .padding(.vertical, 4)
-                            .contentShape(Rectangle())
                         }
                         .accessibilityLabel("Wait while at a computer")
                     }
@@ -150,7 +144,7 @@ struct SettingsPushDeliverySection: View {
             }
         }
 
-        if AccountService.shared.isSignedIn && pushService.accountPreferencesLoaded {
+        if snapshot.accountDeliveryAvailable && pushService.accountPreferencesLoaded {
             eventsSection
         }
 
@@ -308,7 +302,7 @@ struct SettingsPushDeliverySection: View {
         .init(id: "pr_merge_ready", label: "PR ready to merge", defaultPolicy: "ambient"),
         .init(id: "pr_merged", label: "PR merged", defaultPolicy: "ambient"),
         .init(id: "pr_opened", label: "PR opened", defaultPolicy: "ambient"),
-        .init(id: "pr_closed", label: "PR closed", defaultPolicy: "off"),
+        .init(id: "pr_closed", label: "PR closed", defaultPolicy: "ambient"),
     ]
 
     private static let policyChoices: [(value: String, label: String)] = [
@@ -364,7 +358,7 @@ struct SettingsPushDeliverySection: View {
     private func eventPolicyRow(_ spec: EventRowSpec) -> some View {
         let current = pushService.accountEventPolicies[spec.id] ?? spec.defaultPolicy
         return ADESettingsRow(title: spec.label) {
-            Menu {
+            ADEMenu {
                 ForEach(Self.policyChoices, id: \.value) { choice in
                     Button {
                         Task { _ = await pushService.setAccountEventPolicy(kind: spec.id, policy: choice.value) }
@@ -377,12 +371,13 @@ struct SettingsPushDeliverySection: View {
                     }
                 }
             } label: {
-                HStack(spacing: 4) {
+                HStack(spacing: 5) {
                     Text(Self.policyLabel(for: current))
                         .font(.system(size: 14, weight: current == "notify" ? .medium : .regular))
                         .foregroundStyle(current == "notify" ? ADEColor.accent : ADEColor.textSecondary)
+                        .lineLimit(1)
                     Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 10.5, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(ADEColor.textMuted)
                 }
                 .padding(.vertical, 4)
@@ -443,9 +438,9 @@ struct SettingsPushDeliverySection: View {
                 }
                 ADESettingsValueRow(title: "Live Activity", value: liveActivityDiagnosticValue)
                 if let lastPush = snapshot.lastPushReceivedAt {
-                    ADESettingsValueRow(title: "Last push", value: Self.relativeDescription(lastPush))
+                    ADESettingsValueRow(title: "Last push", value: adeShortRelativeTime(lastPush))
                 } else if let registered = snapshot.lastRegisteredAt {
-                    ADESettingsValueRow(title: "Registered", value: Self.relativeDescription(registered))
+                    ADESettingsValueRow(title: "Registered", value: adeShortRelativeTime(registered))
                 }
             }
         }
@@ -471,7 +466,7 @@ struct SettingsPushDeliverySection: View {
                         ADESettingsValueRow(title: "Registered devices", value: "\(snapshot.registeredDeviceCount)", mono: true)
                     }
                     if let lastPublish = snapshot.lastPublishAt {
-                        ADESettingsValueRow(title: "Last delivery", value: Self.relativeDescription(lastPublish))
+                        ADESettingsValueRow(title: "Last delivery", value: adeShortRelativeTime(lastPublish))
                     }
                     if let publishError = snapshot.lastPublishError {
                         ADESettingsRow("Delivery error", hint: publishError)
@@ -584,21 +579,6 @@ struct SettingsPushDeliverySection: View {
     }
 
     // MARK: - Formatting helpers
-
-    private static let relativeDateFormatterLock = NSLock()
-    private static let relativeDateFormatter: RelativeDateTimeFormatter = {
-        let formatter = RelativeDateTimeFormatter()
-        formatter.unitsStyle = .short
-        return formatter
-    }()
-
-    private static func relativeDescription(_ date: Date) -> String {
-        let age = abs(Date().timeIntervalSince(date))
-        guard age >= 5 else { return "just now" }
-        relativeDateFormatterLock.lock()
-        defer { relativeDateFormatterLock.unlock() }
-        return relativeDateFormatter.localizedString(for: date, relativeTo: Date())
-    }
 
     private static func shortTimezone(_ identifier: String) -> String {
         (TimeZone(identifier: identifier) ?? .current).abbreviation() ?? identifier

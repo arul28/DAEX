@@ -90,27 +90,6 @@ enum SettingsRoute: String, CaseIterable, Identifiable, Hashable {
     }
   }
 
-  /// The line under the page title, the desktop page's description where the
-  /// phone's page covers the same ground. Nil where the desktop has none.
-  var subtitle: String? {
-    switch self {
-    case .general, .account, .machines, .projects: return nil
-    case .providers: return "Your accounts, on every computer"
-    case .usage: return "What you use and spend, and the most agents may spend."
-    case .chat: return "How agents behave in chat, and what they may spend."
-    case .integrations: return "GitHub, Linear, Jira and webhooks: the services \(Brand.name) and your agents use."
-    case .passwords: return "Agents use these but never see them."
-    case .adeCloud: return nil
-    case .notifications: return "What \(Brand.name) tells you about running work, and where."
-    case .appearance: return "How \(Brand.name) looks on this \(UIDevice.current.model)."
-    case .lanes: return "How new lanes start in this project."
-    case .sharing: return "Lanes of this project you share with other people, on every computer."
-    case .agents: return "What agents may spend on this project, on every computer."
-    case .deletedArchived: return "Lanes and chats you deleted or archived, on every computer."
-    case .advanced: return "How this phone reaches its machine, delivery checks, and this build."
-    }
-  }
-
   var symbol: String {
     switch self {
     case .general: return "gearshape"

@@ -115,6 +115,11 @@ final class PushNotificationService: ObservableObject {
     @Published private(set) var accountDesktopFirstDelaySeconds = 120
     /// The owner whose pause outlived a Resume from this phone.
     @Published private var accountWidePauseOwnerId: String?
+    /// Per-device delivery pause flag (`devices[thisPhone].deliveryEnabled`).
+    private var accountDeviceDeliveryEnabled = true
+    /// Coalesced account-scope preference changes queued while a write is in flight.
+    private var pendingAccountPreferencePatch: AccountAttentionAccountPatch?
+    private var accountPreferenceWriteInFlight = false
 
     /// Delivery stays paused at the account scope (not just this phone).
     var accountDeliveryPausedAccountWide: Bool {
@@ -279,6 +284,14 @@ final class PushNotificationService: ObservableObject {
         pendingSessionMutes = [:]
         accountDeliveryPausedOwnerId = nil
         accountWidePauseOwnerId = nil
+        accountPreferencesLoaded = false
+        accountNotificationsEnabled = true
+        accountEventPolicies = [:]
+        accountDesktopFirstDelaySeconds = 120
+        accountDeviceDeliveryEnabled = true
+        pendingAccountPreferencePatch = nil
+        accountPreferenceWriteInFlight = false
+        isUpdatingAccountPreferences = false
         setAccountMutedSessions([], ownerId: nil)
         // Delivered notifications name the account's chats and quote them:
         // they leave Notification Center with the account.
@@ -607,13 +620,48 @@ final class PushNotificationService: ObservableObject {
     private func updateAccountPreference(_ patch: AccountAttentionAccountPatch) async -> Bool {
         guard AccountService.shared.isSignedIn,
               let ownerId = AccountService.shared.identity?.userId else { return false }
-        let prevEnabled = accountNotificationsEnabled
-        let prevPolicies = accountEventPolicies
-        let prevDelay = accountDesktopFirstDelaySeconds
+        applyOptimisticAccountPatch(patch, ownerId: ownerId)
+        pendingAccountPreferencePatch = Self.mergeAccountPatch(pendingAccountPreferencePatch, with: patch)
+        if accountPreferenceWriteInFlight {
+            return true
+        }
+        accountPreferenceWriteInFlight = true
+        isUpdatingAccountPreferences = true
+        defer {
+            accountPreferenceWriteInFlight = false
+            isUpdatingAccountPreferences = false
+        }
+        var allSucceeded = true
+        while let nextPatch = pendingAccountPreferencePatch {
+            pendingAccountPreferencePatch = nil
+            guard AccountService.shared.isSignedIn,
+                  AccountService.shared.identity?.userId == ownerId else {
+                return false
+            }
+            guard let updated = await AccountService.shared.updateAttentionAccountPreferences(nextPatch),
+                  AccountService.shared.identity?.userId == ownerId else {
+                allSucceeded = false
+                if AccountService.shared.identity?.userId == ownerId {
+                    // Reconcile against the relay so partial failures never leave stale UI.
+                    await refreshAccountMutedSessions()
+                    if let remaining = pendingAccountPreferencePatch {
+                        applyOptimisticAccountPatch(remaining, ownerId: ownerId)
+                    }
+                }
+                continue
+            }
+            applyAccountDeliveryPreferences(updated, ownerId: ownerId)
+            if let queued = pendingAccountPreferencePatch {
+                applyOptimisticAccountPatch(queued, ownerId: ownerId)
+            }
+        }
+        return allSucceeded
+    }
+
+    private func applyOptimisticAccountPatch(_ patch: AccountAttentionAccountPatch, ownerId: String) {
         if let enabled = patch.notificationsEnabled {
             accountNotificationsEnabled = enabled
-            accountDeliveryPausedOwnerId = enabled ? nil : ownerId
-            accountWidePauseOwnerId = enabled ? nil : ownerId
+            recomputeAccountDeliveryPaused(ownerId: ownerId)
         }
         if let updates = patch.eventPolicies {
             for (k, v) in updates { accountEventPolicies[k] = v }
@@ -621,21 +669,31 @@ final class PushNotificationService: ObservableObject {
         if let delay = patch.desktopFirstDelaySeconds {
             accountDesktopFirstDelaySeconds = delay
         }
-        isUpdatingAccountPreferences = true
-        defer { isUpdatingAccountPreferences = false }
-        guard let updated = await AccountService.shared.updateAttentionAccountPreferences(patch),
-              AccountService.shared.identity?.userId == ownerId else {
-            if AccountService.shared.identity?.userId == ownerId {
-                accountNotificationsEnabled = prevEnabled
-                accountEventPolicies = prevPolicies
-                accountDesktopFirstDelaySeconds = prevDelay
-                accountDeliveryPausedOwnerId = prevEnabled ? nil : ownerId
-                accountWidePauseOwnerId = prevEnabled ? nil : ownerId
-            }
-            return false
+    }
+
+    private func recomputeAccountDeliveryPaused(ownerId: String) {
+        let paused = !accountNotificationsEnabled || !accountDeviceDeliveryEnabled
+        accountDeliveryPausedOwnerId = paused ? ownerId : nil
+        accountWidePauseOwnerId = accountNotificationsEnabled ? nil : ownerId
+    }
+
+    private static func mergeAccountPatch(
+        _ existing: AccountAttentionAccountPatch?,
+        with incoming: AccountAttentionAccountPatch
+    ) -> AccountAttentionAccountPatch {
+        guard var merged = existing else { return incoming }
+        if let enabled = incoming.notificationsEnabled {
+            merged.notificationsEnabled = enabled
         }
-        applyAccountDeliveryPreferences(updated, ownerId: ownerId)
-        return true
+        if let delay = incoming.desktopFirstDelaySeconds {
+            merged.desktopFirstDelaySeconds = delay
+        }
+        if let policies = incoming.eventPolicies {
+            var combined = merged.eventPolicies ?? [:]
+            for (k, v) in policies { combined[k] = v }
+            merged.eventPolicies = combined
+        }
+        return merged
     }
 
     private func applyAccountDeliveryPreferences(
@@ -644,6 +702,7 @@ final class PushNotificationService: ObservableObject {
     ) {
         accountPreferencesLoaded = true
         accountNotificationsEnabled = delivery.accountNotificationsEnabled
+        accountDeviceDeliveryEnabled = delivery.deviceDeliveryEnabled
         accountEventPolicies = delivery.eventPolicies
         accountDesktopFirstDelaySeconds = delivery.desktopFirstDelaySeconds
         accountDeliveryPausedOwnerId = delivery.notificationsPaused ? ownerId : nil

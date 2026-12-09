@@ -3,14 +3,66 @@ import Foundation
 import OSLog
 import Security
 
-/// Passwords on the phone: the account's saved logins and API secrets, read
-/// only. Each item is sealed on the device or cloud lane that wrote it
+/// Passwords on the phone: the account's saved logins and API secrets.
+/// Each item is sealed on the device or cloud lane that wrote it
 /// (`apps/ade-cli/src/services/passwords/passwordCrypto.ts`); the relay
 /// stores the sealed envelope and the wrapped vault key. The phone asks the
-/// relay for the key once, keeps it in this device's Keychain, and opens the
-/// items in memory while Passwords is on screen. Values, usernames and sites
-/// are never logged.
+/// relay for the key once, keeps it in this device's Keychain, and opens or
+/// seals items in memory while Passwords is on screen. Values, usernames and
+/// sites are never logged.
 private let passwordsLog = Logger(subsystem: "com.ade.ios", category: "Passwords")
+
+// MARK: - Normalization & validation
+
+enum PasswordsNormalizer {
+  private static let secretNameRegex = try? NSRegularExpression(pattern: "^[A-Za-z_][A-Za-z0-9_.-]{0,127}$")
+  static let secretNameRule = "A secret's name is letters, digits, _, . or -, starting with a letter or _ (like STRIPE_API_KEY)."
+
+  private static let isoLock = NSLock()
+  private static let isoFormatter: ISO8601DateFormatter = {
+    let f = ISO8601DateFormatter()
+    f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return f
+  }()
+
+  static func isoTimestamp(_ date: Date = Date()) -> String {
+    isoLock.lock()
+    defer { isoLock.unlock() }
+    return isoFormatter.string(from: date)
+  }
+
+  static func isValidSecretName(_ name: String) -> Bool {
+    guard let regex = secretNameRegex else { return false }
+    let range = NSRange(name.startIndex..<name.endIndex, in: name)
+    return regex.firstMatch(in: name, options: [], range: range) != nil
+  }
+
+  /// Normalizes a site or URL into a canonical `https://host[:port]` origin
+  /// (allowing `http://` only for loopback hosts `localhost`, `127.0.0.1`, `[::1]`).
+  static func normalizeOrigin(_ raw: String) -> String? {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, !trimmed.contains(where: \.isWhitespace) else { return nil }
+    let hasScheme = trimmed.contains("://")
+    let candidate = hasScheme ? trimmed : "https://\(trimmed)"
+    guard let components = URLComponents(string: candidate),
+          let rawScheme = components.scheme?.lowercased(),
+          (rawScheme == "https" || rawScheme == "http"),
+          let rawHost = components.host?.lowercased(),
+          !rawHost.isEmpty else {
+      return nil
+    }
+    let isLoopback = rawHost == "localhost" || rawHost == "127.0.0.1" || rawHost == "::1" || rawHost == "[::1]"
+    let scheme = (rawScheme == "http" && isLoopback) ? "http" : "https"
+    let formattedHost = (rawHost.contains(":") && !rawHost.hasPrefix("[")) ? "[\(rawHost)]" : rawHost
+    if let port = components.port {
+      let defaultPort = (scheme == "http") ? 80 : 443
+      if port != defaultPort {
+        return "\(scheme)://\(formattedHost):\(port)"
+      }
+    }
+    return "\(scheme)://\(formattedHost)"
+  }
+}
 
 // MARK: - What an item holds
 
@@ -27,6 +79,8 @@ enum PasswordItemSecret: Equatable, Codable {
     var password: String
     var notes: String
     var totpUri: String?
+    var createdAt: String? = nil
+    var updatedAt: String? = nil
   }
 
   struct PasswordSecret: Equatable, Codable {
@@ -34,14 +88,18 @@ enum PasswordItemSecret: Equatable, Codable {
     var value: String
     var projectScope: String?
     var notes: String
+    var copyGroup: String? = nil
+    var createdAt: String? = nil
+    var updatedAt: String? = nil
   }
 
   private enum CodingKeys: String, CodingKey {
-    case kind, title, origins, username, password, notes, totpUri, name, value, projectScope
+    case kind, title, origins, username, password, notes, totpUri, name, value, projectScope, copyGroup, createdAt, updatedAt
   }
 
   func encode(to encoder: Encoder) throws {
     var container = encoder.container(keyedBy: CodingKeys.self)
+    let fallbackNow = PasswordsNormalizer.isoTimestamp()
     switch self {
     case .login(let login):
       try container.encode("login", forKey: .kind)
@@ -52,15 +110,33 @@ enum PasswordItemSecret: Equatable, Codable {
       try container.encode(login.notes, forKey: .notes)
       if let totp = login.totpUri?.trimmingCharacters(in: .whitespacesAndNewlines), !totp.isEmpty {
         try container.encode(totp, forKey: .totpUri)
+      } else {
+        try container.encodeNil(forKey: .totpUri)
       }
+      let created = login.createdAt?.trimmingCharacters(in: .whitespacesAndNewlines)
+      let updated = login.updatedAt?.trimmingCharacters(in: .whitespacesAndNewlines)
+      try container.encode((created?.isEmpty == false ? created : nil) ?? fallbackNow, forKey: .createdAt)
+      try container.encode((updated?.isEmpty == false ? updated : nil) ?? fallbackNow, forKey: .updatedAt)
     case .secret(let secret):
       try container.encode("secret", forKey: .kind)
       try container.encode(secret.name, forKey: .name)
       try container.encode(secret.value, forKey: .value)
+      // Explicitly encode `null` for "every project" so desktop's strict
+      // `entry.projectScope !== null` check never treats an omitted field as
+      // a non-null scope (`passwordProjectSecrets.ts`).
       if let scope = secret.projectScope?.trimmingCharacters(in: .whitespacesAndNewlines), !scope.isEmpty {
         try container.encode(scope, forKey: .projectScope)
+      } else {
+        try container.encodeNil(forKey: .projectScope)
       }
       try container.encode(secret.notes, forKey: .notes)
+      if let group = secret.copyGroup?.trimmingCharacters(in: .whitespacesAndNewlines), !group.isEmpty {
+        try container.encode(group, forKey: .copyGroup)
+      }
+      let created = secret.createdAt?.trimmingCharacters(in: .whitespacesAndNewlines)
+      let updated = secret.updatedAt?.trimmingCharacters(in: .whitespacesAndNewlines)
+      try container.encode((created?.isEmpty == false ? created : nil) ?? fallbackNow, forKey: .createdAt)
+      try container.encode((updated?.isEmpty == false ? updated : nil) ?? fallbackNow, forKey: .updatedAt)
     }
   }
 
@@ -75,7 +151,9 @@ enum PasswordItemSecret: Equatable, Codable {
         username: login.username ?? "",
         password: login.password ?? "",
         notes: login.notes ?? "",
-        totpUri: login.totpUri
+        totpUri: login.totpUri,
+        createdAt: login.createdAt,
+        updatedAt: login.updatedAt
       ))
     case "secret":
       let secret = try PasswordSecretWire(from: decoder)
@@ -83,7 +161,10 @@ enum PasswordItemSecret: Equatable, Codable {
         name: secret.name ?? "",
         value: secret.value ?? "",
         projectScope: secret.projectScope,
-        notes: secret.notes ?? ""
+        notes: secret.notes ?? "",
+        copyGroup: secret.copyGroup,
+        createdAt: secret.createdAt,
+        updatedAt: secret.updatedAt
       ))
     default:
       throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Unknown password item kind."))
@@ -98,6 +179,8 @@ enum PasswordItemSecret: Equatable, Codable {
     var password: String?
     var notes: String?
     var totpUri: String?
+    var createdAt: String?
+    var updatedAt: String?
   }
 
   private struct PasswordSecretWire: Decodable {
@@ -105,6 +188,9 @@ enum PasswordItemSecret: Equatable, Codable {
     var value: String?
     var projectScope: String?
     var notes: String?
+    var copyGroup: String?
+    var createdAt: String?
+    var updatedAt: String?
   }
 }
 
@@ -144,8 +230,8 @@ enum PasswordCryptoError: Error, Equatable {
   case notShownHere
 }
 
-/// The phone's half of `passwordCrypto.ts`: opening, never sealing. The
-/// additional data must match the brains' byte for byte, or nothing opens.
+/// The phone's half of `passwordCrypto.ts`: opening and sealing envelopes.
+/// The additional data must match the brains' byte for byte, or nothing opens.
 enum PasswordCrypto {
   static let envelopeVersion = 1
   private static let aadPrefix = "ade.passwords.v1"
@@ -586,8 +672,8 @@ enum PasswordsKeyStore {
 
 // MARK: - The vault
 
-/// The signed-in account's Passwords, opened in memory. Read only: the phone
-/// never seals or writes an item.
+/// The signed-in account's Passwords, opened in memory and synced via the
+/// account relay.
 @MainActor
 final class PasswordsVault: ObservableObject {
   static let shared = PasswordsVault()
@@ -686,30 +772,92 @@ final class PasswordsVault: ObservableObject {
     if inFlight == task { inFlight = nil }
   }
 
+  private struct RelayContext {
+    let accountId: String
+    let baseURL: URL
+    let token: String
+    let deviceId: String
+    let refreshToken: () async -> String?
+  }
+
+  private func resolveRelayContext() async throws -> RelayContext {
+    guard let accountId = userId else { throw WriteError.signedOut }
+    guard let baseURL = AccountConfig.attentionRelayBaseURL else { throw WriteError.unavailable }
+    let account = AccountService.shared
+    guard let session = await account.pairingSession(),
+          session.authorization.ownerId == accountId,
+          userId == accountId else { throw WriteError.signedOut }
+    let refreshToken: () async -> String? = {
+      guard account.isPairingCommitAuthorized(session.authorization) else { return nil }
+      return try? await account.freshRelaySession(expectedAuthorization: session.authorization).token
+    }
+    return RelayContext(
+      accountId: accountId,
+      baseURL: baseURL,
+      token: session.token,
+      deviceId: account.attentionDeviceId,
+      refreshToken: refreshToken
+    )
+  }
+
+  private func loadOrRequestKey(
+    context: RelayContext,
+    forceFresh: Bool
+  ) async throws -> PasswordsRelayClient.ReleasedKey {
+    if !forceFresh,
+       let cached = await PasswordsKeyStore.perform({ PasswordsKeyStore.load(accountId: context.accountId) }) {
+      return cached
+    }
+    // Fetch the replacement key BEFORE touching the Keychain so a failed
+    // refresh never drops a cached key that still opens existing items.
+    let released = try await client.requestKey(
+      baseURL: context.baseURL,
+      token: context.token,
+      deviceId: context.deviceId,
+      refreshToken: context.refreshToken
+    )
+    // Checked on the main actor, then queued behind any sign-out's delete
+    // already on the key-store queue: a key never outlives its account.
+    guard self.userId == context.accountId, !Task.isCancelled else { throw CancellationError() }
+    _ = await PasswordsKeyStore.perform { PasswordsKeyStore.save(released, accountId: context.accountId) }
+    passwordsLog.info("passwords.key_ready epoch=\(released.epoch, privacy: .public)")
+    return released
+  }
+
+  private static func mapWriteError(_ error: Error, verb: String) -> WriteError {
+    if let writeError = error as? WriteError { return writeError }
+    if let relayError = error as? PasswordsRelayClient.RelayError {
+      passwordsLog.notice("passwords.\(verb, privacy: .public)_failed error=\(String(describing: relayError), privacy: .public)")
+      switch relayError {
+      case .unauthorized: return .failed("Your session expired. Sign in again.")
+      case .unavailable: return .unavailable
+      case .transport: return .failed("Couldn't reach \(Brand.name). Check your connection and try again.")
+      case .server, .unreadable: return .failed("Couldn't \(verb) item. Try again in a moment.")
+      }
+    }
+    passwordsLog.notice("passwords.\(verb, privacy: .public)_failed error=unexpected")
+    return .failed("Couldn't \(verb) item. Check your connection and try again.")
+  }
+
   private func performRefresh() async {
 #if DEBUG
     if isPreviewSeeded { return }
 #endif
     guard let accountId = userId else { return }
-    guard let baseURL = AccountConfig.attentionRelayBaseURL else {
+    guard AccountConfig.attentionRelayBaseURL != nil else {
       phase = .notSetUp
       return
     }
     if items.isEmpty { phase = .loading }
-    let account = AccountService.shared
-    guard let session = await account.pairingSession(),
-          session.authorization.ownerId == accountId,
-          userId == accountId else {
+    let context: RelayContext
+    do {
+      context = try await resolveRelayContext()
+    } catch {
       if userId == accountId { phase = .failed("Sign in again to see your passwords.") }
       return
     }
-    let refreshToken: () async -> String? = {
-      guard account.isPairingCommitAuthorized(session.authorization) else { return nil }
-      return try? await account.freshRelaySession(expectedAuthorization: session.authorization).token
-    }
-    let deviceId = account.attentionDeviceId
     do {
-      let rows = try await client.fetchAllItems(baseURL: baseURL, token: session.token, refreshToken: refreshToken)
+      let rows = try await client.fetchAllItems(baseURL: context.baseURL, token: context.token, refreshToken: context.refreshToken)
       guard userId == accountId, !Task.isCancelled else { return }
       var damaged = 0
       var live: [(id: String, envelope: PasswordEnvelope)] = []
@@ -727,25 +875,12 @@ final class PasswordsVault: ObservableObject {
         return
       }
       revisions = nextRevisions
-      let client = self.client
-      let key: () async throws -> PasswordsRelayClient.ReleasedKey = {
-        let cached = await PasswordsKeyStore.perform { PasswordsKeyStore.load(accountId: accountId) }
-        if let cached { return cached }
-        let released = try await client.requestKey(baseURL: baseURL, token: session.token, deviceId: deviceId, refreshToken: refreshToken)
-        // Checked on the main actor, then queued behind any sign-out's delete
-        // already on the key-store queue: a key never outlives its account.
-        guard self.userId == accountId, !Task.isCancelled else { throw CancellationError() }
-        _ = await PasswordsKeyStore.perform { PasswordsKeyStore.save(released, accountId: accountId) }
-        passwordsLog.info("passwords.key_ready epoch=\(released.epoch, privacy: .public)")
-        return released
-      }
-      var opened = Self.open(live, key: try await key(), accountId: accountId)
+      var opened = Self.open(live, key: try await loadOrRequestKey(context: context, forceFresh: false), accountId: accountId)
       if opened.needsNewerKey {
         // Reset on another machine: this key is stale. Fetch it again, once.
         passwordsLog.info("passwords.key_epoch_advanced")
-        await PasswordsKeyStore.perform { PasswordsKeyStore.delete(accountId: accountId) }
         guard userId == accountId, !Task.isCancelled else { return }
-        opened = Self.open(live, key: try await key(), accountId: accountId)
+        opened = Self.open(live, key: try await loadOrRequestKey(context: context, forceFresh: true), accountId: accountId)
       }
       guard userId == accountId, !Task.isCancelled else { return }
       let unopenable = damaged + opened.unopenable
@@ -794,25 +929,16 @@ final class PasswordsVault: ObservableObject {
 #if DEBUG
     if isPreviewSeeded { return }
 #endif
-    guard let accountId = userId,
-          let baseURL = AccountConfig.attentionRelayBaseURL else { return }
-    let account = AccountService.shared
-    guard let session = await account.pairingSession(),
-          session.authorization.ownerId == accountId,
-          userId == accountId else { return }
+    guard let context = try? await resolveRelayContext() else { return }
     isLoadingKeyReleases = true
     keyReleasesError = nil
     defer { isLoadingKeyReleases = false }
-    let refreshToken: () async -> String? = {
-      guard account.isPairingCommitAuthorized(session.authorization) else { return nil }
-      return try? await account.freshRelaySession(expectedAuthorization: session.authorization).token
-    }
     do {
-      let releases = try await client.fetchKeyReleases(baseURL: baseURL, token: session.token, refreshToken: refreshToken)
-      guard userId == accountId else { return }
+      let releases = try await client.fetchKeyReleases(baseURL: context.baseURL, token: context.token, refreshToken: context.refreshToken)
+      guard userId == context.accountId else { return }
       keyReleases = releases
     } catch {
-      guard userId == accountId else { return }
+      guard userId == context.accountId else { return }
       keyReleasesError = "Couldn't load vault activity."
     }
   }
@@ -821,63 +947,37 @@ final class PasswordsVault: ObservableObject {
   /// and writing to `/attention/account/passwords/items`.
   @discardableResult
   func save(id existingId: String? = nil, secret: PasswordItemSecret) async throws -> String {
+    let stamped = Self.stampedForSave(secret, existing: existingId.flatMap { id in items.first { $0.id == id }?.secret })
 #if DEBUG
     if isPreviewSeeded {
       let itemId = existingId ?? UUID().uuidString.lowercased()
       var next = items.filter { $0.id != itemId }
-      next.append(PasswordsVaultItem(id: itemId, secret: secret))
+      next.append(PasswordsVaultItem(id: itemId, secret: stamped))
       next.sort { Self.sortKey($0).localizedCaseInsensitiveCompare(Self.sortKey($1)) == .orderedAscending }
       items = next
       phase = .ready
       return itemId
     }
 #endif
-    guard let accountId = userId else { throw WriteError.signedOut }
-    guard let baseURL = AccountConfig.attentionRelayBaseURL else { throw WriteError.unavailable }
-    let account = AccountService.shared
-    guard let session = await account.pairingSession(),
-          session.authorization.ownerId == accountId,
-          userId == accountId else { throw WriteError.signedOut }
-    let refreshToken: () async -> String? = {
-      guard account.isPairingCommitAuthorized(session.authorization) else { return nil }
-      return try? await account.freshRelaySession(expectedAuthorization: session.authorization).token
-    }
-    let deviceId = account.attentionDeviceId
+    let context = try await resolveRelayContext()
     let itemId = existingId ?? UUID().uuidString.lowercased()
 
-    func loadOrRequestKey(forceFresh: Bool) async throws -> PasswordsRelayClient.ReleasedKey {
-      if forceFresh {
-        await PasswordsKeyStore.perform { PasswordsKeyStore.delete(accountId: accountId) }
-      } else if let cached = await PasswordsKeyStore.perform({ PasswordsKeyStore.load(accountId: accountId) }) {
-        return cached
-      }
-      let released = try await client.requestKey(
-        baseURL: baseURL,
-        token: session.token,
-        deviceId: deviceId,
-        refreshToken: refreshToken
-      )
-      guard self.userId == accountId else { throw WriteError.signedOut }
-      _ = await PasswordsKeyStore.perform { PasswordsKeyStore.save(released, accountId: accountId) }
-      return released
-    }
-
     func attemptWrite(forceFreshKey: Bool) async throws -> PasswordsRelayClient.WriteResult? {
-      let key = try await loadOrRequestKey(forceFresh: forceFreshKey)
+      let key = try await loadOrRequestKey(context: context, forceFresh: forceFreshKey)
       let envelope = try PasswordCrypto.seal(
         key: key.key,
-        accountId: accountId,
+        accountId: context.accountId,
         itemId: itemId,
         epoch: key.epoch,
-        secret: secret
+        secret: stamped
       )
       let ciphertext = try PasswordCrypto.encodeEnvelope(envelope)
       let results = try await client.putItems(
-        baseURL: baseURL,
-        token: session.token,
-        deviceId: deviceId,
+        baseURL: context.baseURL,
+        token: context.token,
+        deviceId: context.deviceId,
         items: [.init(id: itemId, ciphertext: ciphertext, ifRevision: existingId.flatMap { revisions[$0] }, deleted: nil)],
-        refreshToken: refreshToken
+        refreshToken: context.refreshToken
       )
       return results.first { $0.id == itemId } ?? results.first
     }
@@ -887,13 +987,13 @@ final class PasswordsVault: ObservableObject {
       if result?.status == "stale_key" {
         result = try await attemptWrite(forceFreshKey: true)
       }
-      guard userId == accountId else { throw WriteError.signedOut }
+      guard userId == context.accountId else { throw WriteError.signedOut }
       guard let result else { throw WriteError.failed("Couldn't save item.") }
       switch result.status {
       case "ok":
         if let rev = result.revision { revisions[itemId] = rev }
         var next = items.filter { $0.id != itemId }
-        next.append(PasswordsVaultItem(id: itemId, secret: secret))
+        next.append(PasswordsVaultItem(id: itemId, secret: stamped))
         next.sort { Self.sortKey($0).localizedCaseInsensitiveCompare(Self.sortKey($1)) == .orderedAscending }
         items = next
         phase = .ready
@@ -903,10 +1003,8 @@ final class PasswordsVault: ObservableObject {
       default:
         throw WriteError.failed("Couldn't save item.")
       }
-    } catch let error as WriteError {
-      throw error
     } catch {
-      throw WriteError.failed("Couldn't save item. Check your connection and try again.")
+      throw Self.mapWriteError(error, verb: "save")
     }
   }
 
@@ -919,33 +1017,58 @@ final class PasswordsVault: ObservableObject {
       return
     }
 #endif
-    guard let accountId = userId else { throw WriteError.signedOut }
-    guard let baseURL = AccountConfig.attentionRelayBaseURL else { throw WriteError.unavailable }
-    let account = AccountService.shared
-    guard let session = await account.pairingSession(),
-          session.authorization.ownerId == accountId,
-          userId == accountId else { throw WriteError.signedOut }
-    let refreshToken: () async -> String? = {
-      guard account.isPairingCommitAuthorized(session.authorization) else { return nil }
-      return try? await account.freshRelaySession(expectedAuthorization: session.authorization).token
-    }
+    let context = try await resolveRelayContext()
     do {
       let results = try await client.putItems(
-        baseURL: baseURL,
-        token: session.token,
-        deviceId: account.attentionDeviceId,
+        baseURL: context.baseURL,
+        token: context.token,
+        deviceId: context.deviceId,
         items: [.init(id: itemId, ciphertext: nil, ifRevision: revisions[itemId], deleted: true)],
-        refreshToken: refreshToken
+        refreshToken: context.refreshToken
       )
-      guard userId == accountId else { throw WriteError.signedOut }
-      if results.first?.status == "stale" { throw WriteError.stale }
-      revisions.removeValue(forKey: itemId)
-      items.removeAll { $0.id == itemId }
-      if items.isEmpty { phase = .notSetUp }
-    } catch let error as WriteError {
-      throw error
+      guard userId == context.accountId else { throw WriteError.signedOut }
+      let result = results.first { $0.id == itemId } ?? results.first
+      guard let result else { throw WriteError.failed("Couldn't delete item.") }
+      switch result.status {
+      case "ok":
+        revisions.removeValue(forKey: itemId)
+        items.removeAll { $0.id == itemId }
+        if items.isEmpty { phase = .notSetUp }
+      case "stale":
+        throw WriteError.stale
+      default:
+        throw WriteError.failed("Couldn't delete item.")
+      }
     } catch {
-      throw WriteError.failed("Couldn't delete item. Check your connection and try again.")
+      throw Self.mapWriteError(error, verb: "delete")
+    }
+  }
+
+  private static func stampedForSave(
+    _ secret: PasswordItemSecret,
+    existing: PasswordItemSecret?
+  ) -> PasswordItemSecret {
+    let now = PasswordsNormalizer.isoTimestamp()
+    switch secret {
+    case .login(var login):
+      let existingCreated: String? = {
+        if case .login(let prior)? = existing { return prior.createdAt }
+        return nil
+      }()
+      login.createdAt = login.createdAt ?? existingCreated ?? now
+      login.updatedAt = now
+      return .login(login)
+    case .secret(var entry):
+      let existingCreated: String? = {
+        if case .secret(let prior)? = existing { return prior.createdAt }
+        return nil
+      }()
+      entry.createdAt = entry.createdAt ?? existingCreated ?? now
+      entry.updatedAt = now
+      // Per `PasswordSecretSecret`: editing a single copy drops `copyGroup`
+      // so the modified copy stands alone again.
+      entry.copyGroup = nil
+      return .secret(entry)
     }
   }
 

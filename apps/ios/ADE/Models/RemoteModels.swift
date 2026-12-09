@@ -1055,6 +1055,45 @@ extension RemoteJSONValue {
       return nil
     }
   }
+
+  /// Lossless conversion to a Foundation JSON object for `JSONSerialization` / RPC args.
+  var jsonObjectValue: Any {
+    switch self {
+    case .string(let value): return value
+    case .number(let value):
+      if value.rounded() == value, value >= Double(Int.min), value <= Double(Int.max) {
+        return Int(value)
+      }
+      return value
+    case .bool(let value): return value
+    case .object(let dict): return dict.mapValues(\.jsonObjectValue)
+    case .array(let array): return array.map(\.jsonObjectValue)
+    case .null: return NSNull()
+    }
+  }
+
+  static func fromJSONObject(_ raw: Any) -> RemoteJSONValue? {
+    if raw is NSNull { return .null }
+    if let number = raw as? NSNumber {
+      // Distinguish Bool from numeric NSNumber via CFBooleanGetTypeID.
+      if CFGetTypeID(number) == CFBooleanGetTypeID() {
+        return .bool(number.boolValue)
+      }
+      return .number(number.doubleValue)
+    }
+    if let value = raw as? String { return .string(value) }
+    if let dict = raw as? [String: Any] {
+      var mapped: [String: RemoteJSONValue] = [:]
+      for (k, v) in dict {
+        if let converted = fromJSONObject(v) { mapped[k] = converted }
+      }
+      return .object(mapped)
+    }
+    if let array = raw as? [Any] {
+      return .array(array.compactMap(fromJSONObject))
+    }
+    return nil
+  }
 }
 
 struct LaneRuntimeSummary: Codable, Equatable {
@@ -7737,6 +7776,68 @@ struct LaneTemplate: Codable, Equatable, Identifiable {
   var id: String
   var name: String
   var description: String?
+  /// Full raw JSON fields returned by `lanes.listTemplates` so editing a
+  /// template on iOS never strips desktop-configured `envFiles`, `docker`,
+  /// `dependencies`, `mountPoints`, `copyPaths`, `portRange`, or `envVars`.
+  var rawFields: [String: RemoteJSONValue]
+
+  var setupScriptCommand: String? {
+    guard case .object(let script) = rawFields["setupScript"] else { return nil }
+    if case .array(let list) = script["commands"] {
+      let lines: [String] = list.compactMap { item in
+        guard case .string(let line) = item else { return nil }
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+      }
+      if !lines.isEmpty { return lines.joined(separator: "\n") }
+    }
+    if case .string(let command) = script["command"] {
+      let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+      return trimmed.isEmpty ? nil : trimmed
+    }
+    return nil
+  }
+
+  init(id: String, name: String, description: String? = nil, rawFields: [String: RemoteJSONValue] = [:]) {
+    self.id = id
+    self.name = name
+    self.description = description
+    var merged = rawFields
+    merged["id"] = .string(id)
+    merged["name"] = .string(name)
+    if let description { merged["description"] = .string(description) }
+    self.rawFields = merged
+  }
+
+  init(from decoder: Decoder) throws {
+    let raw = try [String: RemoteJSONValue](from: decoder)
+    guard case .string(let id) = raw["id"],
+          case .string(let name) = raw["name"] else {
+      throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "LaneTemplate missing id or name"))
+    }
+    let description: String?
+    if case .string(let text) = raw["description"] {
+      description = text
+    } else {
+      description = nil
+    }
+    self.id = id
+    self.name = name
+    self.description = description
+    self.rawFields = raw
+  }
+
+  func encode(to encoder: Encoder) throws {
+    var payload = rawFields
+    payload["id"] = .string(id)
+    payload["name"] = .string(name)
+    if let description {
+      payload["description"] = .string(description)
+    } else {
+      payload.removeValue(forKey: "description")
+    }
+    try payload.encode(to: encoder)
+  }
 }
 
 struct SyncRemoteCommandPolicy: Codable, Equatable {

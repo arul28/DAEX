@@ -4,10 +4,9 @@ import UIKit
 import UniformTypeIdentifiers
 
 // Settings › Agents › Passwords & Secrets: the account's saved logins and
-// secrets, to view and copy. Read only on the phone; they are added and
-// changed in ADE on a computer. It is a page of Settings' own list (the
-// desktop keeps it under Agents too), so it wears the route's title and
-// description rather than a heading of its own.
+// secrets, to view, copy, add, edit, and delete with on-device encryption.
+// It is a page of Settings' own list (the desktop keeps it under Agents too),
+// so it wears the route's inline title rather than a heading of its own.
 
 // MARK: - List
 
@@ -37,7 +36,7 @@ struct PasswordsListPage: View {
     .toolbar {
       if !needsSignIn {
         ToolbarItem(placement: .topBarTrailing) {
-          Menu {
+          ADEMenu {
             Button { addDraft = .login } label: {
               Label("New login", systemImage: "person.badge.key")
             }
@@ -345,7 +344,10 @@ struct PasswordDetailPage: View {
         symbol: "trash",
         destructive: true
       ) {
-        confirmDelete = true
+        Task {
+          guard await unlock() else { return }
+          confirmDelete = true
+        }
       }
       .disabled(deleting)
     }
@@ -370,6 +372,8 @@ struct PasswordDetailPage: View {
     unlocked = false
     revealed = false
     unlockProblem = nil
+    editingItem = nil
+    confirmDelete = false
   }
 
   // MARK: Login
@@ -410,7 +414,6 @@ struct PasswordDetailPage: View {
       }
     }
     notesSection(login.notes)
-    readOnlyFooter
   }
 
   // MARK: Secret
@@ -437,7 +440,6 @@ struct PasswordDetailPage: View {
       ADESettingsNotice(message: unlockProblem, tone: .warn)
     }
     notesSection(secret.notes)
-    readOnlyFooter
   }
 
   // MARK: Pieces
@@ -548,12 +550,6 @@ struct PasswordDetailPage: View {
     }
   }
 
-  private var readOnlyFooter: some View {
-    Text("Read only on this \(UIDevice.current.model). Change it in \(Brand.name) on a computer.")
-      .font(.system(size: 12.5))
-      .foregroundStyle(ADEColor.textMuted)
-  }
-
   private func copyButton(field: String, label: String, needsUnlock: Bool, value: @escaping () -> String) -> some View {
     Button {
       Task {
@@ -642,47 +638,44 @@ private struct PasswordEditorSheet: View {
 
   init(mode: Mode) {
     self.mode = mode
+    var initialIsSecret = false
+    var initialTitle = ""
+    var initialSite = ""
+    var initialUsername = ""
+    var initialPassword = ""
+    var initialTotp = ""
+    var initialScope = ""
+    var initialNotes = ""
     switch mode {
     case .newLogin:
-      _isSecret = State(initialValue: false)
-      _titleText = State(initialValue: "")
-      _siteText = State(initialValue: "")
-      _usernameText = State(initialValue: "")
-      _passwordText = State(initialValue: "")
-      _totpText = State(initialValue: "")
-      _scopeText = State(initialValue: "")
-      _notesText = State(initialValue: "")
+      break
     case .newSecret:
-      _isSecret = State(initialValue: true)
-      _titleText = State(initialValue: "")
-      _siteText = State(initialValue: "")
-      _usernameText = State(initialValue: "")
-      _passwordText = State(initialValue: "")
-      _totpText = State(initialValue: "")
-      _scopeText = State(initialValue: "")
-      _notesText = State(initialValue: "")
+      initialIsSecret = true
     case .edit(let item):
       switch item.secret {
       case .login(let login):
-        _isSecret = State(initialValue: false)
-        _titleText = State(initialValue: login.title)
-        _siteText = State(initialValue: login.origins.joined(separator: ", "))
-        _usernameText = State(initialValue: login.username)
-        _passwordText = State(initialValue: login.password)
-        _totpText = State(initialValue: login.totpUri ?? "")
-        _scopeText = State(initialValue: "")
-        _notesText = State(initialValue: login.notes)
+        initialTitle = login.title
+        initialSite = login.origins.joined(separator: ", ")
+        initialUsername = login.username
+        initialPassword = login.password
+        initialTotp = login.totpUri ?? ""
+        initialNotes = login.notes
       case .secret(let secret):
-        _isSecret = State(initialValue: true)
-        _titleText = State(initialValue: secret.name)
-        _siteText = State(initialValue: "")
-        _usernameText = State(initialValue: "")
-        _passwordText = State(initialValue: secret.value)
-        _totpText = State(initialValue: "")
-        _scopeText = State(initialValue: secret.projectScope ?? "")
-        _notesText = State(initialValue: secret.notes)
+        initialIsSecret = true
+        initialTitle = secret.name
+        initialPassword = secret.value
+        initialScope = secret.projectScope ?? ""
+        initialNotes = secret.notes
       }
     }
+    _isSecret = State(initialValue: initialIsSecret)
+    _titleText = State(initialValue: initialTitle)
+    _siteText = State(initialValue: initialSite)
+    _usernameText = State(initialValue: initialUsername)
+    _passwordText = State(initialValue: initialPassword)
+    _totpText = State(initialValue: initialTotp)
+    _scopeText = State(initialValue: initialScope)
+    _notesText = State(initialValue: initialNotes)
   }
 
   private var canSave: Bool {
@@ -731,7 +724,7 @@ private struct PasswordEditorSheet: View {
             SecureField("Password", text: $passwordText)
               .textInputAutocapitalization(.never)
               .autocorrectionDisabled()
-            TextField("Authenticator secret or otpauth:// (optional)", text: $totpText)
+            SecureField("Authenticator secret or otpauth:// (optional)", text: $totpText)
               .textInputAutocapitalization(.never)
               .autocorrectionDisabled()
           }
@@ -758,22 +751,37 @@ private struct PasswordEditorSheet: View {
 
   private func saveItem() {
     guard canSave else { return }
-    saving = true
     errorMessage = nil
     let secret: PasswordItemSecret
     if isSecret {
+      let cleanName = titleText.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard PasswordsNormalizer.isValidSecretName(cleanName) else {
+        errorMessage = PasswordsNormalizer.secretNameRule
+        return
+      }
       let cleanScope = scopeText.trimmingCharacters(in: .whitespacesAndNewlines)
       secret = .secret(.init(
-        name: titleText.trimmingCharacters(in: .whitespacesAndNewlines),
+        name: cleanName,
         value: passwordText,
         projectScope: cleanScope.isEmpty ? nil : cleanScope,
         notes: notesText
       ))
     } else {
-      let origins = siteText
+      let rawSites = siteText
         .split(separator: ",")
         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         .filter { !$0.isEmpty }
+      var origins: [String] = []
+      var seenOrigins: Set<String> = []
+      for raw in rawSites {
+        guard let normalized = PasswordsNormalizer.normalizeOrigin(raw) else {
+          errorMessage = "Enter a valid website like https://github.com or github.com."
+          return
+        }
+        if seenOrigins.insert(normalized).inserted {
+          origins.append(normalized)
+        }
+      }
       let cleanTotp = totpText.trimmingCharacters(in: .whitespacesAndNewlines)
       secret = .login(.init(
         title: titleText.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -784,6 +792,7 @@ private struct PasswordEditorSheet: View {
         totpUri: cleanTotp.isEmpty ? nil : cleanTotp
       ))
     }
+    saving = true
     Task {
       defer { saving = false }
       do {
@@ -865,14 +874,24 @@ private struct PasswordsKeyActivityPage: View {
     return "\(id.prefix(8))…\(id.suffix(6))"
   }
 
+  private static let fractionalISOFormatter: ISO8601DateFormatter = {
+    let f = ISO8601DateFormatter()
+    f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return f
+  }()
+
+  private static let standardISOFormatter = ISO8601DateFormatter()
+
+  private static let relativeDateFormatter: RelativeDateTimeFormatter = {
+    let f = RelativeDateTimeFormatter()
+    f.unitsStyle = .abbreviated
+    return f
+  }()
+
   private static func relativeTime(_ iso: String) -> String {
-    let parser = ISO8601DateFormatter()
-    parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    let date = parser.date(from: iso) ?? ISO8601DateFormatter().date(from: iso)
+    let date = fractionalISOFormatter.date(from: iso) ?? standardISOFormatter.date(from: iso)
     guard let date else { return iso }
-    let formatter = RelativeDateTimeFormatter()
-    formatter.unitsStyle = .abbreviated
-    return formatter.localizedString(for: date, relativeTo: Date())
+    return relativeDateFormatter.localizedString(for: date, relativeTo: Date())
   }
 }
 

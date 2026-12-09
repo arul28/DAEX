@@ -60,12 +60,12 @@ struct SettingsMcpDetailPage: View {
     let includesCloud = server.effectiveWhere.allowsCloud
 
     return ADESettingsPage(title: server.displayName) {
-      // Hero summary
-      HStack(alignment: .top, spacing: 14) {
+      // Hero summary on its own card, matching SettingsComposioAppDetailPage
+      HStack(alignment: .center, spacing: 14) {
         ADESettingsIconTile(
           symbol: server.transport.symbol,
           tint: server.enabled ? server.transport.tint : .slate,
-          size: 52
+          size: 48
         )
         .opacity(server.enabled ? 1 : 0.55)
 
@@ -73,11 +73,14 @@ struct SettingsMcpDetailPage: View {
           HStack(spacing: 8) {
             ADESettingsStatus(text: badge.label, tone: badge.tone)
             Text(server.transport.label)
-              .font(.system(size: 11, weight: .semibold))
-              .foregroundStyle(ADEColor.textSecondary)
-              .padding(.horizontal, 7)
-              .padding(.vertical, 2)
-              .background(ADEKit.track, in: Capsule(style: .continuous))
+              .font(.system(size: 10.5, weight: .medium))
+              .foregroundStyle(ADEColor.textMuted)
+              .padding(.horizontal, 6)
+              .padding(.vertical, 1.5)
+              .overlay(
+                Capsule(style: .continuous)
+                  .strokeBorder(ADEColor.textMuted.opacity(0.45), lineWidth: 0.5)
+              )
           }
           Text(server.rawTarget)
             .font(.adeMono(12.5))
@@ -88,7 +91,8 @@ struct SettingsMcpDetailPage: View {
         }
         Spacer(minLength: 0)
       }
-      .padding(.bottom, 2)
+      .padding(ADEKit.inset)
+      .adeKitCard(padding: nil)
 
       if let error = store.errorMessage {
         ADESettingsNotice(message: error, tone: .crit, dismiss: { store.errorMessage = nil })
@@ -276,14 +280,14 @@ struct SettingsMcpDetailPage: View {
 
   private func secretEntrySheet(server: McpRegistryServerItem, target: SecretTarget) -> some View {
     NavigationStack {
-      ADESettingsPage(
-        title: target.name,
-        subtitle: "Stored in your encrypted \(Brand.name) vault and synced only to the computers selected for \(server.displayName)."
-      ) {
+      ADESettingsPage(title: target.name) {
         if let secretError {
           ADESettingsNotice(message: secretError, tone: .crit)
         }
-        ADESettingsSection(target.field.label) {
+        ADESettingsSection(
+          target.field.label,
+          hint: "Stored in your encrypted \(Brand.name) vault and synced only to the computers selected for \(server.displayName)."
+        ) {
           ADESettingsRows {
             SecureField("Paste secret value", text: $secretDraftValue)
               .font(.adeMono(14))
@@ -575,6 +579,8 @@ struct SettingsMcpAddEditSheet: View {
             }
           }
         }
+        .frame(maxWidth: ADESettingsPageLayout.readingWidth, alignment: .leading)
+        .frame(maxWidth: .infinity)
         .padding(.horizontal, 16)
         .padding(.top, 12)
         .padding(.bottom, 32)

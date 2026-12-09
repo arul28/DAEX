@@ -12,6 +12,7 @@ private let settingsAccountLog = Logger(subsystem: "com.ade.ios", category: "Set
 /// block have no phone counterpart and are left out.
 struct SettingsAccountPage: View {
   let syncService: SyncService
+  @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @ObservedObject var machineController: SettingsMachineController
   let onSignIn: () -> Void
   let machinesPage: () -> AnyView
@@ -40,6 +41,7 @@ struct SettingsAccountPage: View {
   /// The connected computer's live connection routes (`account.getConnectionRoutes`).
   @State private var connectionRoutes: SettingsConnectionRoutes?
   @State private var refreshingRoutes = false
+  @State private var routesError: String?
 
   /// "Were you invited?" (desktop `AccountInviteFact`): for 30 days after the
   /// account was made, while it has no referrer, and only with ADE Cloud.
@@ -104,12 +106,21 @@ struct SettingsAccountPage: View {
       referral = await syncService.readCloudReferral()
     }
     .task(id: "\(syncService.connectionState == .connected):\(syncService.focusedMachineKey ?? "-")") {
+      let machineKey = syncService.focusedMachineKey
       guard syncService.connectionState == .connected,
             syncService.supportsRemoteAction("account.getConnectionRoutes") else {
         connectionRoutes = nil
+        routesError = nil
         return
       }
-      connectionRoutes = try? await syncService.fetchConnectionRoutes()
+      do {
+        let fetched = try await syncService.fetchConnectionRoutes()
+        guard syncService.focusedMachineKey == machineKey else { return }
+        connectionRoutes = fetched
+        routesError = nil
+      } catch {
+        settingsAccountLog.notice("connection_routes.load_failed error=\(error.localizedDescription, privacy: .public)")
+      }
     }
     .sheet(isPresented: $showDeleteAccount) {
       AccountDeleteSheet()
@@ -214,13 +225,19 @@ struct SettingsAccountPage: View {
         ADESettingsRows {
           let tailscaleStatus: String = {
             if routes.tailnet?.published == true { return "Published" }
-            if routes.tailscale?.running == true { return "Running" }
-            return routes.tailscale?.installed == true ? "Stopped" : "Not installed"
+            switch routes.tailscale?.state {
+            case "running": return "Running"
+            case "needs_login": return "Sign in needed"
+            case "starting": return "Starting"
+            case "stopped": return "Stopped"
+            case "not_installed": return "Not installed"
+            default: return "Unknown"
+            }
           }()
           ADESettingsValueRow(
             title: "Tailscale",
             value: tailscaleStatus,
-            hint: routes.tailscale?.dnsName
+            hint: routes.tailscale?.dnsName ?? routes.tailscale?.readError
           )
           let relayStatus: String = {
             if routes.relay?.enabled == false { return "Off" }
@@ -232,13 +249,24 @@ struct SettingsAccountPage: View {
             value: relayStatus,
             hint: routes.relay?.error
           )
+          if let routesError {
+            SettingsInlineNotice(message: routesError, tone: .warn)
+          }
           ADESettingsActionRow(title: refreshingRoutes ? "Refreshing…" : "Refresh routes", symbol: "arrow.clockwise") {
             guard !refreshingRoutes else { return }
+            let machineKey = syncService.focusedMachineKey
             refreshingRoutes = true
+            routesError = nil
             Task {
               defer { refreshingRoutes = false }
-              if let next = try? await syncService.fetchConnectionRoutes(refresh: true) {
+              do {
+                let next = try await syncService.fetchConnectionRoutes(refresh: true)
+                guard syncService.focusedMachineKey == machineKey else { return }
                 connectionRoutes = next
+              } catch {
+                guard syncService.focusedMachineKey == machineKey else { return }
+                settingsAccountLog.notice("connection_routes.refresh_failed error=\(error.localizedDescription, privacy: .public)")
+                routesError = SyncUserFacingError.message(for: error)
               }
             }
           }

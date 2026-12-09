@@ -248,8 +248,6 @@ final class SettingsEverywhereProvidersModel: ObservableObject {
   @Published private(set) var disabled: Set<String> = []
   /// Per-project auto-compaction settings by provider id.
   @Published private(set) var compaction: [String: SettingsProjectCompaction] = [:]
-  /// Providers that have a stored API key on the focused computer (names only).
-  @Published private(set) var apiKeyProviders: Set<String> = []
   /// The project's list was read. A write before that would save an empty
   /// list over the one the project holds.
   @Published private(set) var disabledLoaded = false
@@ -273,10 +271,6 @@ final class SettingsEverywhereProvidersModel: ObservableObject {
   func setDisabled(_ next: Set<String>) { disabled = next }
 
   func setCompaction(_ next: [String: SettingsProjectCompaction]) { compaction = next }
-
-  func removeApiKeyProvider(_ providerId: String) {
-    apiKeyProviders.remove(providerId.lowercased())
-  }
 
   /// `reprobe` asks each computer to look at its providers again
   /// (`ai.getStatus` with `force: true`) instead of its cached answer: the
@@ -344,7 +338,7 @@ final class SettingsEverywhereProvidersModel: ObservableObject {
         projectRootPath: targetProject?.rootPath,
         timeoutNanoseconds: 35_000_000_000
       )
-      let data = try JSONSerialization.data(withJSONObject: raw)
+      let data = try adeJSONData(withJSONObject: raw)
       return Read(status: try JSONDecoder().decode(SettingsAiStatus.self, from: data))
     } catch {
       return Read(error: SyncUserFacingError.message(for: error))
@@ -360,7 +354,6 @@ final class SettingsEverywhereProvidersModel: ObservableObject {
           let config = try? await syncService.fetchProjectChatConfig() else { return }
     disabled = config.disabledProviders
     compaction = config.compaction
-    apiKeyProviders = config.apiKeyProviders
     disabledLoaded = true
   }
 
@@ -757,33 +750,27 @@ struct SettingsEverywhereProvidersList: View {
 
     SettingsCustomProvidersSection(model: model)
     .sheet(item: $signingIn) { provider in
-      ProviderSignInSheet(
-        provider: provider.id,
+      makeProviderSignInSheet(
+        provider: provider,
         machineName: focused?.name ?? syncService.machineDisplayName,
-        host: syncService,
-        expected: provider.signsInAgain ? provider.liveProblem?.account : nil,
-        readAccount: { [syncService, id = provider.id] in
-          let status = try? await syncService.fetchAiSettingsStatus()
-          let email = status?.providerConnections?[id]?.accountEmail?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-          return email?.isEmpty == false ? email : nil
-        },
+        syncService: syncService,
         onDone: { reload() }
       )
-      .presentationDetents([.large])
     }
   }
 
   /// Two cards across, each row as tall as its taller card.
   private func grid(_ providers: [SettingsEverywhereProvider]) -> some View {
-    let pairs = stride(from: 0, to: providers.count, by: 2).map { start in
-      Array(providers[start..<min(start + 2, providers.count)])
+    let rows: [(id: String, items: [SettingsEverywhereProvider])] = stride(from: 0, to: providers.count, by: 2).compactMap { start in
+      let slice = Array(providers[start..<min(start + 2, providers.count)])
+      guard let first = slice.first else { return nil }
+      return (id: first.id, items: slice)
     }
     return Grid(horizontalSpacing: 12, verticalSpacing: 12) {
-      ForEach(pairs, id: \.first!.id) { pair in
+      ForEach(rows, id: \.id) { row in
         GridRow {
-          ForEach(pair) { provider in card(provider) }
-          if pair.count == 1 { Color.clear.gridCellUnsizedAxes(.vertical) }
+          ForEach(row.items) { provider in card(provider) }
+          if row.items.count == 1 { Color.clear.gridCellUnsizedAxes(.vertical) }
         }
       }
     }
@@ -1439,20 +1426,12 @@ struct SettingsProviderDetailPage: View {
     .adeToast($toast)
     .task(id: provider.id) { await loadUsage() }
     .sheet(isPresented: $signingIn) {
-      ProviderSignInSheet(
-        provider: provider.id,
+      makeProviderSignInSheet(
+        provider: provider,
         machineName: focusedName,
-        host: syncService,
-        expected: provider.signsInAgain ? provider.liveProblem?.account : nil,
-        readAccount: { [syncService, id = provider.id] in
-          let status = try? await syncService.fetchAiSettingsStatus()
-          let email = status?.providerConnections?[id]?.accountEmail?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-          return email?.isEmpty == false ? email : nil
-        },
+        syncService: syncService,
         onDone: onChanged
       )
-      .presentationDetents([.large])
     }
   }
 
@@ -1575,17 +1554,6 @@ struct SettingsProviderDetailPage: View {
             disabled: savingProject
           )
           projectCompactionRow
-          if model.apiKeyProviders.contains(provider.id.lowercased()),
-             syncService.supportsRemoteAction("ai.deleteApiKey") {
-            ADESettingsRow(
-              title: "Stored API key",
-              hint: "Saved on \(focusedName) for \(provider.label)"
-            ) {
-              Button("Remove", role: .destructive) { removeApiKey() }
-                .buttonStyle(ADEKitButtonStyle())
-                .disabled(savingProject)
-            }
-          }
         }
       }
     }
@@ -1606,7 +1574,7 @@ struct SettingsProviderDetailPage: View {
       title: "Compact idle chats",
       hint: "Offer or run context compaction when a chat sits idle"
     ) {
-      Menu {
+      ADEMenu {
         ForEach([("ask", "Ask first"), ("always", "Always"), ("never", "Never")], id: \.0) { value, title in
           Button {
             setIdleCompaction(value)
@@ -1626,6 +1594,7 @@ struct SettingsProviderDetailPage: View {
   }
 
   private func setIdleCompaction(_ mode: String) {
+    guard !savingProject else { return }
     let key = provider.id.lowercased()
     let previous = model.compaction
     var entry = previous[key] ?? SettingsProjectCompaction()
@@ -1642,26 +1611,9 @@ struct SettingsProviderDetailPage: View {
         on: focusedName,
         revert: { _ in model.setCompaction(previous) }
       ) {
-        try await syncService.setProjectProviderCompaction(id, settings: entry, current: previous)
+        try await syncService.setProjectProviderCompaction(id, settings: entry)
       }
       if let result { toast = result }
-    }
-  }
-
-  private func removeApiKey() {
-    guard !savingProject else { return }
-    savingProject = true
-    let id = provider.id
-    let label = provider.label
-    Task {
-      defer { savingProject = false }
-      do {
-        _ = try await syncService.deleteProviderApiKey(id)
-        model.removeApiKeyProvider(id)
-        toast = ADEToastMessage(text: "Removed \(label) API key")
-      } catch {
-        toast = ADEToastMessage(text: SyncUserFacingError.message(for: error), kind: .failure)
-      }
     }
   }
 
@@ -2445,10 +2397,33 @@ struct SettingsProviderHeroUsagePanel: View {
 
 // MARK: - Presentation
 
+@MainActor
+private func makeProviderSignInSheet(
+  provider: SettingsEverywhereProvider,
+  machineName: String,
+  syncService: SyncService,
+  onDone: @escaping () -> Void
+) -> some View {
+  ProviderSignInSheet(
+    provider: provider.id,
+    machineName: machineName,
+    host: syncService,
+    expected: provider.signsInAgain ? provider.liveProblem?.account : nil,
+    readAccount: { [syncService, id = provider.id] in
+      let status = try? await syncService.fetchAiSettingsStatus()
+      let email = status?.providerConnections?[id]?.accountEmail?
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      return email?.isEmpty == false ? email : nil
+    },
+    onDone: onDone
+  )
+  .presentationDetents([.large])
+}
+
 /// A provider's state on one computer (minus "Checking…", which the row shows
 /// while `ai.getStatus` runs), in the desktop's sign-in words
 /// (`providerSignInView.ts`).
-enum SettingsProviderState: Int, Comparable {
+enum SettingsProviderState: Int {
   case connected, unknown, attention, signIn, notInstalled, disabled
 
   /// The word next to the dot.
@@ -2463,19 +2438,8 @@ enum SettingsProviderState: Int, Comparable {
     }
   }
 
-  var tone: ADEKitTone {
-    switch self {
-    case .connected: return .ok
-    case .attention: return .crit
-    case .signIn: return .warn
-    case .unknown, .notInstalled, .disabled: return .neutral
-    }
-  }
-
   /// Folded under "Not set up", as on the desktop.
   var isUnset: Bool { self == .notInstalled || self == .disabled }
-
-  static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
 }
 
 /// One provider on one computer: its desktop name, state and the one fact
@@ -2517,18 +2481,6 @@ struct SettingsProviderRow: Identifiable, Equatable {
   static func row(provider: String, status: SettingsAiStatus, disabled: Set<String>) -> SettingsProviderRow? {
     guard let entry = catalogue.first(where: { $0.id == provider }) else { return nil }
     return makeRow(entry.id, label: entry.label, kind: entry.kind, status: status, disabled: disabled)
-  }
-
-  /// Every provider, sorted by state and then by the desktop's order.
-  static func build(status: SettingsAiStatus, disabled: Set<String>) -> [SettingsProviderRow] {
-    let built: [(order: Int, row: SettingsProviderRow)] = catalogue.enumerated().map {
-      (order: $0.offset, row: makeRow($0.element.id, label: $0.element.label, kind: $0.element.kind, status: status, disabled: disabled))
-    }
-    return built
-      .sorted { lhs, rhs in
-        lhs.row.state == rhs.row.state ? lhs.order < rhs.order : lhs.row.state < rhs.row.state
-      }
-      .map(\.row)
   }
 
   private static func makeRow(

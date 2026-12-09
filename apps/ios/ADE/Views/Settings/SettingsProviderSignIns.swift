@@ -35,13 +35,23 @@ func providerSignInRenewsNowLine(_ signIn: ProviderLoginsPhoneStatus.SignIn) -> 
   return "\(renews.label) renews it while \(signIn.origin.thisComputer ? "this computer" : signIn.origin.label) is off."
 }
 
-private func providerSignInDate(_ iso: String?) -> Date? {
-  guard let iso else { return nil }
+private let providerSignInDateLock = NSLock()
+private let providerSignInFractionalISO: ISO8601DateFormatter = {
   let formatter = ISO8601DateFormatter()
   formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-  if let date = formatter.date(from: iso) { return date }
+  return formatter
+}()
+private let providerSignInStandardISO: ISO8601DateFormatter = {
+  let formatter = ISO8601DateFormatter()
   formatter.formatOptions = [.withInternetDateTime]
-  return formatter.date(from: iso)
+  return formatter
+}()
+
+private func providerSignInDate(_ iso: String?) -> Date? {
+  guard let iso else { return nil }
+  providerSignInDateLock.lock()
+  defer { providerSignInDateLock.unlock() }
+  return providerSignInFractionalISO.date(from: iso) ?? providerSignInStandardISO.date(from: iso)
 }
 
 private func providerSignInDay(_ date: Date) -> String {
