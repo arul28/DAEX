@@ -17,7 +17,9 @@ capabilities were checked on 2026-12-09. Re-verify when the pin moves.
 | `…/acpDialects/antigravitySessionUpdates.ts` | Tool-call fixes: edit paths and hunks, new-file text, command output. |
 | `…/acpDialects/antigravitySessionLog.ts` | Read-only, bounded reader of the SQLite session log. |
 | `…/acpDialects/antigravityChildWork.ts` | Background subagents read from the logs. |
-| `…/acpDialects/antigravitySubagentTranscript.ts` | A subagent's transcript (thinking, replies, tools) from its own log. |
+| `…/acpDialects/antigravityWorkflowParser.ts` | Read-only protobuf and SQLite parser for `run_workflow` steps and logs. |
+| `…/acpDialects/antigravityWorkflowWork.ts` | Dynamic workflows (`run_workflow`) projected into `local_workflow` / `AgentChatWorkflowProgress`. |
+| `…/acpDialects/antigravitySubagentTranscript.ts` | A subagent's or workflow child's transcript (thinking, replies, tools) from its own log. |
 | `…/acpDialects/antigravitySwarmBoard.ts` | The chat's `/swarm` (board, roster, plan) for the team board (`chat.getTeamBoard`). |
 | `apps/desktop/src/main/services/chat/teamBoard/` | The team board's shared tail reader and the Claude agent team reader. |
 | `apps/desktop/src/renderer/components/chat/teamBoard/`, `apps/ios/ADE/Views/Work/WorkTeamBoardView.swift` | The team board on desktop, web and iPhone. |
@@ -349,9 +351,24 @@ So DAEX reads the logs for subagent cards only (`dialect.backgroundWork`,
   its thinking, replies, tool calls and results (a tool still running shows
   its call only). It is read from the file on the chat's machine each time
   the drawer asks, so it is the same while the child runs, after it ended, and
-  with agy's process closed. Only a subagent's log is served (its first step is
-  its parent's message); the newest steps up to 4 MB are read, and a longer
-  log says its start is cut.
+  with agy's process closed. Only a child conversation's log is served (step 0
+  is a parent message `101`, or `trajectory_metadata_blob` carries parent
+  linkage via `parent_conversation_id` / `source_metadata`, as for `run_workflow`
+  agents); the newest steps up to 4 MB are read, and a longer log says its start
+  is cut.
+- **Dynamic workflows (`run_workflow`).** `antigravityWorkflowWork.ts` reads
+  `run_workflow` `CortexStepGeneric` (`step_type` 132) steps from the parent
+  conversation log (waking its 2 s poll during an open turn as soon as ACP
+  emits a `run_workflow` tool call, and continuing after the turn for
+  background workflows). It extracts named phases (`### <Phase>`), logs, and
+  linked child `AgentRef`s from `StepRenderInfo` (`140.2.3`) plus structured
+  `Logs:` lines (`140.2.1` and `101` task notifications), polls each child's own
+  `.db` for live tool activity, token usage (`5.9`), duration, and `finish`
+  outcomes, and projects them onto DAEX's shared `local_workflow` +
+  `AgentChatWorkflowProgress` contract (`ChatWorkflowActiveCard.tsx`,
+  `SubagentWorkflowRunView.tsx`, and `WorkflowScriptRow.tsx` for inline Python
+  scripts). Active workflows and their running children count toward
+  `hasOpenWork()` / `runningCount()`, protecting the chat from idle close.
 - A daemon command still running when the turn ends (its `run_command` step
   left at status 2, flipped to 3 in place when it ends, verified 1.5.19) also
   keeps the chat from idling out: the idle close sends `session/close`, which

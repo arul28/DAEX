@@ -794,12 +794,16 @@
       ],
       "owner": "apps/account-directory/src/signupAnalytics.ts",
       "source": "server",
-      "purpose": "A new DAEX account, from Clerk's user.created webhook. Mirrors Clerk (the source of truth for accounts); reconciled weekly by scripts/analytics/reconcile-signups.mjs (backfills read unknown for signup_surface, signup_source and signup_entry). signup_surface (desktop, ios, web_client, site, cli, unknown), signup_source (first touch: google, bing, chatgpt, perplexity, claude, producthunt, github, x, reddit, hn, youtube, linkedin, direct, other, unknown) and signup_entry (site_cloud_cta, unknown) are the client's suggestion in Clerk unsafe_metadata, kept only as values of the server's closed lists.",
+      "purpose": "A new DAEX account, from Clerk's user.created webhook. Mirrors Clerk (the source of truth for accounts); reconciled weekly by scripts/analytics/reconcile-signups.mjs (backfills read unknown for signup_surface, signup_source and signup_entry). signup_surface (desktop, ios, web_client, site, cli, unknown), signup_source (first touch: google, bing, chatgpt, perplexity, claude, producthunt, github, x, reddit, hn, youtube, linkedin, direct, other, unknown) and signup_entry (site_cloud_cta, unknown) are the client's suggestion in Clerk unsafe_metadata, kept only as values of the server's closed lists. signup_campaign (an ad campaign slug from the landing's ?daex_src= or utm_campaign, e.g. free-machines-ad) and first_utm_source, first_utm_medium, first_utm_campaign come from the same metadata and are kept only as lowercase [a-z0-9-] slugs of at most 64 characters; absent otherwise.",
       "properties": [
         "signup_method",
         "signup_surface",
         "signup_source",
         "signup_entry",
+        "signup_campaign",
+        "first_utm_source",
+        "first_utm_medium",
+        "first_utm_campaign",
         "client",
         "interactive",
         "is_internal"
