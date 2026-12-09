@@ -58,7 +58,6 @@ import {
   readAntigravitySteps,
   readAntigravitySwarmRoster,
   type AntigravityStep,
-  type AntigravitySwarmMemberState,
 } from "./antigravitySessionLog";
 
 const POLL_MS = 2_000;
@@ -86,16 +85,19 @@ const MAX_READ_BATCHES = 25;
 const MAX_CHILD_DEPTH = 4;
 const MAX_TRACKED_CHILDREN = 64;
 
+const SWARM_STANDBY_SUMMARY = "Standing by on swarm board";
+
 type Launch = { role: string; named: boolean; prompt: string; typeName: string | null };
+
+type SwarmLiveState = "working" | "parked";
 
 type Child = {
   taskId: string;
   /** Conversation id of the parent that launched this child (root session or an enclosing subagent). */
   parentId: string;
   depth: number;
-  /** True when discovered from a native `/swarm` roster (`members.json`). */
-  isSwarm: boolean;
-  swarmState: AntigravitySwarmMemberState | null;
+  /** Live state for a native `/swarm` worker (`members.json`); `null` for classic `invoke_subagent` children. */
+  swarmState: SwarmLiveState | null;
   file: string | null;
   cursor: number;
   lastTool: string | null;
@@ -120,7 +122,10 @@ type Child = {
   unsettled: { idx: number; tailBefore: Child["stoppedTail"] } | null;
 };
 
+type FinishedParent = { file: string; cursor: number; signature: string };
+
 type ToolStep = Extract<AntigravityStep, { kind: "tool" }>;
+type MessageStep = Extract<AntigravityStep, { kind: "message" }>;
 
 function parseArgs(args: string): Record<string, unknown> {
   try {
@@ -142,18 +147,20 @@ function bounded(text: string, limit: number): string {
   return text.length > limit ? `${text.slice(0, limit - 1)}…` : text;
 }
 
-/** Size and mtime of a log and its WAL: a cheap "did anything change" key. */
+/** Size and mtime of one file, or `null` when missing/unreadable. */
+function fileSignature(target: string): string | null {
+  try {
+    const stat = fs.statSync(target);
+    return `${stat.size}:${stat.mtimeMs}`;
+  } catch {
+    return null;
+  }
+}
+
+/** Size and mtime of a SQLite log and its WAL: a cheap "did anything change" key. */
 function logSignature(file: string | null): string {
   if (!file) return "";
-  const part = (target: string) => {
-    try {
-      const stat = fs.statSync(target);
-      return `${stat.size}:${stat.mtimeMs}`;
-    } catch {
-      return "-";
-    }
-  };
-  return `${part(file)}|${part(`${file}-wal`)}`;
+  return `${fileSignature(file) ?? "-"}|${fileSignature(`${file}-wal`) ?? "-"}`;
 }
 
 export function createAntigravityBackgroundWork(args: {
@@ -168,11 +175,15 @@ export function createAntigravityBackgroundWork(args: {
   // History before this runtime opened is not news.
   let cursor = parentFile ? antigravityLastStepIndex(parentFile) ?? -1 : -1;
   let parentSignature = logSignature(parentFile);
-  let swarmSignature = "";
+  let swarmSignature: string | null | undefined = undefined;
   const launches = new Map<string, Launch>();
   const children = new Map<string, Child>();
-  /** Swarm workers already retired (killed/stopped) so a stale roster never re-emits them. */
-  const settledSwarmIds = new Set<string>();
+  /** Every classic child id launched (plus root sessionId) so an `unsettled` rewind or cycle cannot re-launch. */
+  const seenChildIds = new Set<string>([args.sessionId]);
+  /** Settled nested parents still polled for `101` completion messages while any direct grandchild remains open. */
+  const finishedParents = new Map<string, FinishedParent>();
+  /** Swarm workers cancelled via a refused tool call so a still-stale roster never re-adds them. */
+  const refusedSwarmIds = new Set<string>();
   /** Most recent coordinator `swarm` (`action: "add"`) tool call id, for card lineage. */
   let lastSwarmAddCallId: string | null = null;
   /** Tool steps still running after their turn, by step index: when each was first seen. */
@@ -196,22 +207,67 @@ export function createAntigravityBackgroundWork(args: {
     timer.unref?.();
   };
 
+  const createChild = (taskId: string, parentId: string, depth: number, swarmState: SwarmLiveState | null): Child => ({
+    taskId,
+    parentId,
+    depth,
+    swarmState,
+    file: antigravityConversationFile(taskId, args.cliDir),
+    cursor: -1,
+    lastTool: null,
+    lastActivityAt: now(),
+    signature: "",
+    endedOnReply: false,
+    result: null,
+    stoppedTail: null,
+    unsettled: null,
+  });
+
+  const emitSwarmStandby = (taskId: string, events: AcpBackgroundEvent[]) => {
+    events.push({ kind: "subagent_progress", taskId, summary: SWARM_STANDBY_SUMMARY, lastToolName: null });
+  };
+
   /** Count of children currently running work (excludes swarm workers parked/asleep on the board). */
   const activeChildCount = (): number => {
     let count = 0;
     for (const child of children.values()) {
-      if (child.isSwarm && child.swarmState !== "working") continue;
+      if (child.swarmState === "parked") continue;
       count += 1;
     }
     return count;
+  };
+
+  const hasOpenChildrenOf = (parentId: string): boolean => {
+    for (const child of children.values()) {
+      if (child.parentId === parentId) return true;
+    }
+    return false;
   };
 
   const settle = (childId: string, status: "completed" | "stopped", summary: string, events: AcpBackgroundEvent[]) => {
     const child = children.get(childId);
     if (!child) return;
     children.delete(childId);
+    // Keep polling a finished parent's log while any of its nested children are still open.
+    if (child.file && hasOpenChildrenOf(childId)) {
+      finishedParents.set(childId, { file: child.file, cursor: child.cursor, signature: child.signature });
+    }
+    if (child.parentId !== args.sessionId && !hasOpenChildrenOf(child.parentId)) {
+      finishedParents.delete(child.parentId);
+    }
     lastSettledAt = now();
     events.push({ kind: "subagent_result", taskId: child.taskId, status, summary: bounded(summary, SUMMARY_LIMIT) });
+  };
+
+  const deliverChildResult = (step: MessageStep, receiverId: string, events: AcpBackgroundEvent[]) => {
+    if (!step.senderId) return;
+    const child = children.get(step.senderId);
+    // Swarm workers post board notices into the coordinator inbox while still
+    // active; live roster state in `members.json` owns their lifecycle.
+    if (!child || child.swarmState !== null || child.parentId !== receiverId || child.result) return;
+    child.result = { summary: step.content || step.title, at: now() };
+    // Settles now when the child's log already ends on its closing reply.
+    readChild(child, events);
   };
 
   const launch = (step: ToolStep, events: AcpBackgroundEvent[], parentId: string, depth: number) => {
@@ -219,23 +275,9 @@ export function createAntigravityBackgroundWork(args: {
     const info = launches.get(step.toolCall.id) ?? parseLaunch(step.toolCall.args);
     const ids = antigravityLaunchedConversationIds(step.text);
     ids.forEach((childId, index) => {
-      if (children.has(childId) || children.size >= MAX_TRACKED_CHILDREN) return;
-      children.set(childId, {
-        taskId: childId,
-        parentId,
-        depth,
-        isSwarm: false,
-        swarmState: null,
-        file: antigravityConversationFile(childId, args.cliDir),
-        cursor: -1,
-        lastTool: null,
-        lastActivityAt: now(),
-        signature: "",
-        endedOnReply: false,
-        result: null,
-        stoppedTail: null,
-        unsettled: null,
-      });
+      if (seenChildIds.has(childId) || children.has(childId) || children.size >= MAX_TRACKED_CHILDREN) return;
+      seenChildIds.add(childId);
+      children.set(childId, createChild(childId, parentId, depth, null));
       const label = ids.length > 1 ? `${info.role} ${index + 1}` : info.role;
       events.push({
         kind: "subagent_started",
@@ -259,46 +301,31 @@ export function createAntigravityBackgroundWork(args: {
    * alive, so `members.json` is the source of truth for their lifecycle:
    * working workers keep `hasOpenWork()` true so DAEX never idle-kills an
    * active swarm, parked (`wake_mode: mentions|anything`) workers stand by at
-   * zero cost, and killed/stopped workers settle their cards.
+   * zero cost, and killed/stopped/removed workers settle their cards.
    */
   const readSwarmRoster = (events: AcpBackgroundEvent[]): void => {
     if (!swarmFile) return;
-    const signature = logSignature(swarmFile);
+    const signature = fileSignature(swarmFile);
     if (signature === swarmSignature) return;
-    const roster = readAntigravitySwarmRoster(args.sessionId, args.cliDir);
-    if (!roster) {
-      if (signature === "-|-") swarmSignature = signature;
+    if (signature === null) {
+      swarmSignature = null;
       return;
     }
+    const roster = readAntigravitySwarmRoster(args.sessionId, args.cliDir);
+    if (!roster) return;
     swarmSignature = signature;
+    const seenInRoster = new Set<string>();
     for (const member of roster.members) {
       const childId = member.conversationId;
+      seenInRoster.add(childId);
       const existing = children.get(childId);
       if (!existing) {
-        if (settledSwarmIds.has(childId)) continue;
-        if (member.state === "killed" || member.state === "stopped") {
-          settledSwarmIds.add(childId);
-          continue;
-        }
+        if (refusedSwarmIds.has(childId)) continue;
+        if (member.state === "killed" || member.state === "stopped") continue;
         if (children.size >= MAX_TRACKED_CHILDREN) continue;
         const roleSuffix = member.role && member.role.toLowerCase() !== "worker" ? ` (${member.role})` : "";
         const label = `@${member.name}${roleSuffix}`;
-        children.set(childId, {
-          taskId: childId,
-          parentId: args.sessionId,
-          depth: 0,
-          isSwarm: true,
-          swarmState: member.state,
-          file: antigravityConversationFile(childId, args.cliDir),
-          cursor: -1,
-          lastTool: null,
-          lastActivityAt: now(),
-          signature: "",
-          endedOnReply: false,
-          result: null,
-          stoppedTail: null,
-          unsettled: null,
-        });
+        children.set(childId, createChild(childId, args.sessionId, 0, member.state));
         events.push({
           kind: "subagent_started",
           taskId: childId,
@@ -307,30 +334,56 @@ export function createAntigravityBackgroundWork(args: {
           agentType: "swarm",
           parentToolUseId: lastSwarmAddCallId,
         });
-        if (member.state === "parked") {
-          events.push({ kind: "subagent_progress", taskId: childId, summary: "Standing by on swarm board", lastToolName: null });
-        }
+        if (member.state === "parked") emitSwarmStandby(childId, events);
         continue;
       }
-      if (!existing.isSwarm) continue;
-      const previousState = existing.swarmState;
-      existing.swarmState = member.state;
+      if (existing.swarmState === null) continue;
       if (member.state === "killed") {
-        settledSwarmIds.add(childId);
         settle(childId, "stopped", "Removed from swarm.", events);
         continue;
       }
       if (member.state === "stopped") {
-        settledSwarmIds.add(childId);
         settle(childId, "stopped", "Swarm worker stopped.", events);
         continue;
       }
+      const previousState = existing.swarmState;
+      existing.swarmState = member.state;
       if (member.state === "working") {
         existing.lastActivityAt = now();
-      } else if (previousState === "working" && member.state === "parked") {
+      } else if (previousState === "working") {
         lastSettledAt = now();
-        events.push({ kind: "subagent_progress", taskId: childId, summary: "Standing by on swarm board", lastToolName: null });
+        emitSwarmStandby(childId, events);
       }
+    }
+    // Settle any swarm worker removed from `members.json` without a `killed` flag.
+    for (const [childId, child] of [...children]) {
+      if (child.swarmState !== null && !seenInRoster.has(childId)) {
+        settle(childId, "stopped", "Removed from swarm.", events);
+      }
+    }
+  };
+
+  /**
+   * Poll settled nested parents solely for `101` completion messages from their
+   * still-open grandchildren, so a child that finishes before its daemon
+   * subagent does not orphan the grandchild's result.
+   */
+  const readFinishedParents = (events: AcpBackgroundEvent[]): void => {
+    for (const [parentId, tracked] of [...finishedParents]) {
+      if (!hasOpenChildrenOf(parentId)) {
+        finishedParents.delete(parentId);
+        continue;
+      }
+      const signature = logSignature(tracked.file);
+      if (signature === tracked.signature) continue;
+      const steps = readAntigravitySteps(tracked.file, tracked.cursor, READ_BATCH);
+      if (!steps) continue;
+      if (steps.length < READ_BATCH) tracked.signature = signature;
+      for (const step of steps) {
+        tracked.cursor = Math.max(tracked.cursor, step.idx);
+        if (step.kind === "message") deliverChildResult(step, parentId, events);
+      }
+      if (!hasOpenChildrenOf(parentId)) finishedParents.delete(parentId);
     }
   };
 
@@ -372,14 +425,7 @@ export function createAntigravityBackgroundWork(args: {
         else if (step.status === "running" && !commands.has(step.idx)) commands.set(step.idx, now());
         continue;
       }
-      const child = step.kind === "message" && step.senderId ? children.get(step.senderId) : undefined;
-      // Swarm workers post board notices to the coordinator inbox while still
-      // active; live roster state in `members.json` owns their lifecycle.
-      if (step.kind === "message" && child && !child.isSwarm && child.parentId === args.sessionId && !child.result) {
-        child.result = { summary: step.content || step.title, at: now() };
-        // Settles now when the child's log already ends on its closing reply.
-        readChild(child, events);
-      }
+      if (step.kind === "message") deliverChildResult(step, args.sessionId, events);
     }
     return ok;
   };
@@ -423,13 +469,7 @@ export function createAntigravityBackgroundWork(args: {
         if (step.kind === "tool" && step.toolCall.name === "invoke_subagent") {
           launch(step, events, child.taskId, child.depth + 1);
         }
-        if (step.kind === "message" && step.senderId) {
-          const grandchild = children.get(step.senderId);
-          if (grandchild && !grandchild.isSwarm && grandchild.parentId === child.taskId && !grandchild.result) {
-            grandchild.result = { summary: step.content || step.title, at: now() };
-            readChild(grandchild, events);
-          }
-        }
+        if (step.kind === "message") deliverChildResult(step, child.taskId, events);
         if (step.kind === "tool" && step.refused) {
           child.stoppedTail = { refusedTool: step.toolCall.name };
         } else if (step.kind === "tool" && step.status === "cancelled") {
@@ -445,23 +485,23 @@ export function createAntigravityBackgroundWork(args: {
         child.endedOnReply = false;
         child.unsettled = null;
       }
-      if (lastTool && lastTool !== child.lastTool && !child.result && !(child.isSwarm && child.swarmState === "parked")) {
+      if (lastTool && lastTool !== child.lastTool && !child.result && child.swarmState !== "parked") {
         child.lastTool = lastTool;
         events.push({ kind: "subagent_progress", taskId: child.taskId, summary: `Running ${lastTool}`, lastToolName: lastTool });
       }
     }
-    if (child.isSwarm) {
+    if (child.swarmState !== null) {
       // Swarm workers stay governed by `members.json` (except a refused call
       // that cancels an active worker or an extended silence while working).
       const stopped = child.signature === signature ? child.stoppedTail : null;
       if (stopped?.refusedTool) {
-        settledSwarmIds.add(child.taskId);
+        refusedSwarmIds.add(child.taskId);
         settle(child.taskId, "stopped", `Antigravity stopped this swarm worker when its ${stopped.refusedTool} call was refused.`, events);
         return;
       }
       if (child.swarmState === "working" && now() - child.lastActivityAt > SILENCE_MS) {
         child.swarmState = "parked";
-        events.push({ kind: "subagent_progress", taskId: child.taskId, summary: "Standing by on swarm board", lastToolName: null });
+        emitSwarmStandby(child.taskId, events);
       }
       return;
     }
@@ -511,6 +551,7 @@ export function createAntigravityBackgroundWork(args: {
     if (disposed) return;
     const events: AcpBackgroundEvent[] = [];
     readSwarmRoster(events);
+    readFinishedParents(events);
     readChildren(events);
     const signature = logSignature(parentFile);
     if (commands.size) {
@@ -530,7 +571,10 @@ export function createAntigravityBackgroundWork(args: {
       }
     }
     if (events.length) args.emit(events);
-    if (!activeChildCount() && !commands.size && now() - lastSettledAt > REPLY_GRACE_MS) stopTimer();
+    // Keep polling while any child (including parked swarm workers) stays open
+    // so a worker woken by a board mention flips `hasOpenWork()` back to true
+    // before idle cleanup closes the session (`dispose()` stops the timer).
+    if (!children.size && !commands.size && now() - lastSettledAt > REPLY_GRACE_MS) stopTimer();
   }
 
   return {
@@ -554,7 +598,7 @@ export function createAntigravityBackgroundWork(args: {
       // A failed read leaves the signature stale, so the timer's tick reads again.
       if (read) parentSignature = signature;
       if (events.length) args.emit(events);
-      if (activeChildCount() || children.size || commands.size || lastSettledAt !== settledBefore || !read) startTimer();
+      if (children.size || commands.size || lastSettledAt !== settledBefore || !read) startTimer();
     },
     hasOpenWork: () => !disposed && activeChildCount() + commands.size > 0,
     runningCount: () => (disposed ? 0 : activeChildCount() + commands.size),
@@ -563,12 +607,13 @@ export function createAntigravityBackgroundWork(args: {
       // agy's process is going away, and its subagents and commands with it.
       const events: AcpBackgroundEvent[] = [];
       for (const [childId, child] of [...children]) {
-        if (child.isSwarm) {
+        if (child.swarmState !== null) {
           if (child.swarmState === "parked") settle(childId, "completed", "Swarm worker standing by.", events);
           else settle(childId, "stopped", "The chat's Antigravity process closed before the swarm worker finished.", events);
         } else if (child.result) settle(childId, "completed", child.result.summary, events);
         else settle(childId, "stopped", "The chat's Antigravity process closed before the subagent reported back.", events);
       }
+      finishedParents.clear();
       commands.clear();
       disposed = true;
       stopTimer();

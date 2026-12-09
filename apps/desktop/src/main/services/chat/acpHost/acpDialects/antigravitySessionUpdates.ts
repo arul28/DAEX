@@ -31,6 +31,7 @@
 
 import fs from "node:fs";
 
+import { pathKey } from "../../../shared/pathCompare";
 import type { AcpSessionUpdate, AcpToolCallContent } from "../acpProtocolTypes";
 
 /** A file this size or smaller is read to place an edit's hunk. */
@@ -99,26 +100,21 @@ type DiffContent = Extract<AcpToolCallContent, { type: "diff" }>;
  * overwrite each other and drop earlier hunks.
  */
 function fixPathDiffs(
-  hunks: readonly DiffContent[],
+  path: string,
+  hunks: readonly [DiffContent, ...DiffContent[]],
   writtenContent: string | null,
   finished: boolean,
 ): DiffContent {
-  const first = hunks[0]!;
-  const path = first.path.replace(WINDOWS_URL_PATH, "$1");
-  if (hunks.length === 1) {
-    const created = first.oldText === null || first.oldText === undefined || first.oldText === "";
-    if (created) {
-      const newText = writtenContent ?? first.newText;
-      return path === first.path && newText === first.newText ? first : { ...first, path, newText };
-    }
-    const placed = finished ? placedEdits(path, [{ oldText: first.oldText ?? "", newText: first.newText }]) : null;
-    if (placed) return { ...first, path, ...placed };
-    return path === first.path ? first : { ...first, path };
+  const first = hunks[0];
+  if (hunks.length === 1 && (first.oldText === null || first.oldText === undefined || first.oldText === "")) {
+    const newText = writtenContent ?? first.newText;
+    return path === first.path && newText === first.newText ? first : { ...first, path, newText };
   }
   const placed = finished
     ? placedEdits(path, hunks.map((hunk) => ({ oldText: hunk.oldText ?? "", newText: hunk.newText })))
     : null;
   if (placed) return { ...first, path, ...placed };
+  if (hunks.length === 1) return path === first.path ? first : { ...first, path };
   // Preview or unplaceable multi-hunk edit: combine every hunk so none is lost.
   return {
     ...first,
@@ -126,15 +122,6 @@ function fixPathDiffs(
     oldText: hunks.map((hunk) => hunk.oldText ?? "").join("\n...\n"),
     newText: hunks.map((hunk) => hunk.newText).join("\n...\n"),
   };
-}
-
-function fixContent(item: AcpToolCallContent, writtenContent: string | null, finished: boolean): AcpToolCallContent {
-  if (item.type === "diff") return fixPathDiffs([item], writtenContent, finished);
-  if (item.type === "content" && item.content.type === "text") {
-    const text = commandOutput(item.content.text);
-    return text === item.content.text ? item : { ...item, content: { ...item.content, text } };
-  }
-  return item;
 }
 
 /**
@@ -194,38 +181,40 @@ export function normalizeAntigravitySessionUpdate(raw: AcpSessionUpdate): AcpSes
   const isCommand = update.kind === "execute";
   const finished = update.status === "completed";
   let changed = false;
-  const diffsByPath = new Map<string, DiffContent[]>();
+  const diffsByPath = new Map<string, { path: string; hunks: [DiffContent, ...DiffContent[]] }>();
   for (const item of update.content) {
     if (item.type !== "diff") continue;
     const normalizedPath = item.path.replace(WINDOWS_URL_PATH, "$1");
-    const bucket = diffsByPath.get(normalizedPath);
-    if (bucket) bucket.push(item);
-    else diffsByPath.set(normalizedPath, [item]);
+    const key = pathKey(normalizedPath);
+    const bucket = diffsByPath.get(key);
+    if (bucket) bucket.hunks.push(item);
+    else diffsByPath.set(key, { path: normalizedPath, hunks: [item] });
   }
-  const emittedPaths = new Set<string>();
   const content: AcpToolCallContent[] = [];
   for (const item of update.content) {
     if (item.type === "diff") {
-      const normalizedPath = item.path.replace(WINDOWS_URL_PATH, "$1");
-      if (emittedPaths.has(normalizedPath)) {
+      const key = pathKey(item.path.replace(WINDOWS_URL_PATH, "$1"));
+      const group = diffsByPath.get(key);
+      if (!group) {
         changed = true;
         continue;
       }
-      emittedPaths.add(normalizedPath);
-      const group = diffsByPath.get(normalizedPath)!;
-      const next = fixPathDiffs(group, writtenContent, finished);
-      if (group.length > 1 || next !== item) changed = true;
+      diffsByPath.delete(key);
+      const next = fixPathDiffs(group.path, group.hunks, writtenContent, finished);
+      if (group.hunks.length > 1 || next !== item) changed = true;
       content.push(next);
       continue;
     }
     // Command output is only rewritten on a command, never on other tools' text.
-    if (item.type === "content" && !isCommand) {
-      content.push(item);
-      continue;
+    if (isCommand && item.type === "content" && item.content.type === "text") {
+      const text = commandOutput(item.content.text);
+      if (text !== item.content.text) {
+        changed = true;
+        content.push({ ...item, content: { ...item.content, text } });
+        continue;
+      }
     }
-    const next = fixContent(item, writtenContent, finished);
-    if (next !== item) changed = true;
-    content.push(next);
+    content.push(item);
   }
   return changed ? { ...update, content } : update;
 }

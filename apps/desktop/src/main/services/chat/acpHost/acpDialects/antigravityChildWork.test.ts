@@ -321,13 +321,22 @@ describe("antigravityChildWork", () => {
     expect(work.runningCount()).toBe(0);
     expect(events.at(-1)).toMatchObject({ kind: "subagent_progress", taskId: workerId, summary: "Standing by on swarm board" });
 
+    // Past the 90s reply grace window, a parked worker waking from a mention
+    // (even while keeping wake_mode: "mentions") must still be observed and hold
+    // `hasOpenWork()` true so idle cleanup does not kill it.
+    vi.advanceTimersByTime(120_000);
+    writeMembers({ phase: "WORKING", wake_mode: "mentions", killed: false }, 3_000);
+    vi.advanceTimersByTime(2_000);
+    expect(work.hasOpenWork()).toBe(true);
+    expect(work.runningCount()).toBe(1);
+
     // Worker is killed: card settles as stopped.
-    writeMembers({ phase: "KILLED", desired_state: "KILLED", killed: true }, 3_000);
+    writeMembers({ phase: "KILLED", desired_state: "KILLED", killed: true }, 4_000);
     vi.advanceTimersByTime(2_000);
     expect(events.at(-1)).toMatchObject({ kind: "subagent_result", taskId: workerId, status: "stopped" });
   });
 
-  it("discovers and settles nested subagent grandchildren launched by a child (/boost, /teamwork)", () => {
+  it("discovers and settles nested subagent grandchildren even when their direct parent finishes first", () => {
     const sessionId = crypto.randomUUID();
     const childId = crypto.randomUUID();
     const grandchildId = crypto.randomUUID();
@@ -353,13 +362,23 @@ describe("antigravityChildWork", () => {
     expect(events.filter((event) => event.kind === "subagent_started").map((event) => event.taskId)).toEqual([childId, grandchildId]);
     expect(work.runningCount()).toBe(2);
 
+    // Direct parent finishes and reports back while its grandchild still runs.
+    child.insert(2, REPLY, DONE, replyPayload("Handed off to critic."));
+    child.touch();
+    parent.insert(1, MESSAGE, DONE, messagePayload(childId, "Milestone handed off"));
+    parent.touch();
+    vi.advanceTimersByTime(2_000);
+    expect(events).toContainEqual(expect.objectContaining({ kind: "subagent_result", taskId: childId, status: "completed" }));
+    expect(work.runningCount()).toBe(1);
+
+    // Grandchild finishes later and delivers its 101 completion into the already-settled parent's log.
     grandchild.insert(1, REPLY, DONE, replyPayload("Looks solid."));
     grandchild.touch();
-    child.insert(2, MESSAGE, DONE, messagePayload(grandchildId, "Approved"));
+    child.insert(3, MESSAGE, DONE, messagePayload(grandchildId, "Approved"));
     child.touch();
     vi.advanceTimersByTime(2_000);
     expect(events).toContainEqual(expect.objectContaining({ kind: "subagent_result", taskId: grandchildId, status: "completed", summary: "Approved" }));
-    expect(work.runningCount()).toBe(1);
+    expect(work.runningCount()).toBe(0);
   });
 });
 

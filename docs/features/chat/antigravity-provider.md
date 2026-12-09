@@ -58,9 +58,9 @@ capabilities were checked on 2026-12-09. Re-verify when the pin moves.
   tools lazily through `call_mcp_tool` by default, DAEX passes
   `_meta.antigravity.eagerMcpServers` for its own lease servers (`daex-cto`) so
   scouts see their control tools immediately while user/registry servers keep
-  lazy loading. Chats no longer write non-registry HTTP servers into
-  `.agents/mcp_config.json` (syncing `null` only to remove stale DAEX-owned
-  entries); Antigravity terminals still sync `.agents/mcp_config.json` via
+  lazy loading. Chats leave `.agents/mcp_config.json` untouched so they neither
+  double-inject HTTP servers nor clobber Antigravity terminals in the same lane;
+  Antigravity terminals still sync `.agents/mcp_config.json` via
   `trackedCliUserMcp.ts`.
 - **Scouts / CTO:** Antigravity is eligible for scouts (`CTO_LIVE_REDIRECT_PROVIDERS`),
   using concurrent `session/prompt` mid-turn steering and native HTTP `daex-cto`

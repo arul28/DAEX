@@ -33,6 +33,7 @@ import type {
   AcpSessionConfigOption,
   AcpSessionId,
   AcpSessionUpdate,
+  AcpToolCallUpdate,
   AcpUsageUpdate,
 } from "./acpProtocolTypes";
 import type { AcpProviderId } from "../../../../shared/acpProviderMetadata";
@@ -831,6 +832,16 @@ export type AcpDialectBase = {
    * `systemPromptMeta` on `session/new`, `session/resume`, and `session/load`.
    */
   readonly eagerMcpServersMeta?: (serverNames: readonly string[]) => Record<string, unknown>;
+
+  /**
+   * Optional dialect hook to extract a human-readable escalation/reviewer
+   * reason from a permission request's vendor `_meta` (e.g. Antigravity
+   * 1.5.25+ `_meta.antigravity.autoReview`).
+   */
+  readonly permissionDecisionReason?: (pending: {
+    meta?: Readonly<Record<string, unknown>>;
+    toolCall: AcpToolCallUpdate;
+  }) => { reason: string; metadata?: Record<string, unknown> } | null;
 
   /**
    * How this agent loads extra skill folders for one session, for DAEX's

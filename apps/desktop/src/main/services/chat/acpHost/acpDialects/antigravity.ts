@@ -351,6 +351,41 @@ function antigravityAskQuestions(toolName: string, args: unknown): AcpAsyncQuest
   return questions.length ? questions.slice(0, ASK_QUESTION_LIMIT) : null;
 }
 
+function plainMetaRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+/**
+ * Antigravity 1.5.25+ attaches `autoReview` metadata under `_meta.antigravity`
+ * (on either the `session/request_permission` params or its `toolCall`) when
+ * `auto` or `accept-edits` mode escalates a call to the user.
+ */
+function extractAntigravityPermissionDecisionReason(pending: {
+  meta?: Readonly<Record<string, unknown>>;
+  toolCall: { _meta?: unknown };
+}): { reason: string } | null {
+  const candidates = [
+    plainMetaRecord(plainMetaRecord(pending.meta?.antigravity)?.autoReview),
+    plainMetaRecord(plainMetaRecord(plainMetaRecord(pending.toolCall._meta)?.antigravity)?.autoReview),
+    plainMetaRecord(pending.meta?.autoReview),
+    plainMetaRecord(plainMetaRecord(pending.toolCall._meta)?.autoReview),
+  ];
+  const autoReview = candidates.find((entry): entry is Record<string, unknown> => entry !== null);
+  if (!autoReview) return null;
+  const pick = (key: string): string | null => {
+    const value = autoReview[key];
+    return typeof value === "string" && value.trim() ? value.trim() : null;
+  };
+  const explicit = pick("reason") ?? pick("message") ?? pick("details") ?? pick("detail");
+  if (explicit) return { reason: explicit.slice(0, 300) };
+  const trigger = pick("trigger") ?? pick("permissionTrigger") ?? pick("triggerKind");
+  if (!trigger) return null;
+  const readable = trigger.replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 120);
+  return readable ? { reason: `Escalated from Auto (${readable})` } : null;
+}
+
 export const antigravityDialect = defineAcpDialect({
   providerId: "antigravity",
   displayName: "Antigravity",
@@ -386,6 +421,9 @@ export const antigravityDialect = defineAcpDialect({
   // eager so their tools are immediately visible while user/registry MCP
   // servers benefit from lazy loading.
   eagerMcpServersMeta: (serverNames) => ({ antigravity: { eagerMcpServers: [...serverNames] } }),
+  // 1.5.25+ attaches `_meta.antigravity.autoReview` on `session/request_permission`
+  // when `auto` or `accept-edits` mode escalates a tool call to the user.
+  permissionDecisionReason: extractAntigravityPermissionDecisionReason,
   // A quota or API error arrives as `end_turn`; the session log says it failed.
   turnOutcome: watchAntigravityTurnOutcome,
   // Edit paths, a new file's text and command output (antigravitySessionUpdates.ts).

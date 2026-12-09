@@ -43,6 +43,8 @@ import { openFreshKvDb } from "../../../test/freshKvDb";
 import { listDrafts } from "./draftService";
 import { accountRepoScopeKey } from "../../../shared/accountSettingsScope";
 import { sessionPermissionLevel } from "../../../shared/permissionLadder";
+import { SIDE_CHAT_PROVIDERS } from "../../../shared/sideChat";
+import { sideChatReadOnlySettings } from "./sideChatService";
 
 const HANDOFF_TEST_SHA = "1234567890abcdef1234567890abcdef12345678";
 
@@ -2668,6 +2670,13 @@ describe("createAgentChatService", () => {
       expect(sidePersisted.sdkSessionId).not.toBe(mainSdkSessionId);
       expect(readPersistedChatState(main.id).sdkSessionId).toBe(mainSdkSessionId);
       expect(readPersistedChatState(main.id).sideChatSessionId).toBe(side.id);
+    });
+
+    it("locks every SIDE_CHAT_PROVIDERS entry into a read-only permission posture", () => {
+      for (const provider of SIDE_CHAT_PROVIDERS) {
+        expect(Object.keys(sideChatReadOnlySettings(provider)).length, `read-only settings for ${provider}`).toBeGreaterThan(0);
+      }
+      expect(sideChatReadOnlySettings("antigravity")).toEqual({ acpPermissionMode: "plan" });
     });
 
     it("counts main turns a side chat missed, asks before reusing it, and replaces only the side chat the caller saw", async () => {

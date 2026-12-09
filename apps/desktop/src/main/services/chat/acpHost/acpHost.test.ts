@@ -1711,12 +1711,18 @@ describe("permission round trip", () => {
     ]);
   });
 
-  it("surfaces Antigravity 1.5.25 autoReview escalation reason on permission cards", async () => {
-    let captured: ReturnType<typeof pendingPermissionToInputRequest> | null = null;
+  it("surfaces Antigravity 1.5.25 autoReview escalation reason and bounds persisted input", async () => {
+    const captured: Array<ReturnType<typeof pendingPermissionToInputRequest>> = [];
+    const dialect = acpDialectFor("antigravity");
     const bridge = createAcpPermissionBridge({
       callbacks: {
         onPermissionRequested: (pending) => {
-          captured = pendingPermissionToInputRequest({ pending, source: "ade", providerLabel: "Antigravity" });
+          captured.push(pendingPermissionToInputRequest({
+            pending,
+            source: "ade",
+            providerLabel: "Antigravity",
+            decisionReason: dialect.permissionDecisionReason?.(pending) ?? null,
+          }));
           pending.cancel();
         },
         onPermissionSettled: () => undefined,
@@ -1724,16 +1730,23 @@ describe("permission round trip", () => {
     });
     await withDeadline("permission", bridge.handleRequest({
       sessionId: "s",
-      toolCall: { toolCallId: "t", title: "Edit .env", kind: "edit", rawInput: { Path: "/repo/.env" } },
+      toolCall: {
+        toolCallId: "t",
+        title: "Edit .env",
+        kind: "edit",
+        rawInput: { Path: "/repo/.env", Content: "SECRET=should-not-persist" },
+      },
       options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
       _meta: { antigravity: { autoReview: { trigger: "sensitive_path" } } },
     }));
-    expect(captured?.description).toBe("Escalated from Auto (sensitive path) — Edit .env");
-    expect(captured?.providerMetadata).toMatchObject({
+    expect(captured).toHaveLength(1);
+    expect(captured[0]?.description).toBe("Escalated from Auto (sensitive path) — Edit .env");
+    expect(captured[0]?.providerMetadata).toMatchObject({
       decisionReason: "Escalated from Auto (sensitive path)",
-      autoReview: { trigger: "sensitive_path" },
       input: { Path: "/repo/.env" },
     });
+    expect(captured[0]?.providerMetadata).not.toHaveProperty("autoReview");
+    expect(captured[0]?.providerMetadata?.input).not.toHaveProperty("Content");
   });
 });
 

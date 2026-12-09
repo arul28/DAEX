@@ -269,7 +269,7 @@ export const PROVIDER_APPROVAL_REVIEWER: Readonly<Record<ProviderId, Support>> =
     gap: "Only in the Assisted level. The reviewer sends no risk level, and a request it will not approve is a question to the person, not a block, so there is nothing to approve anyway.",
   },
   devin: NO_APPROVAL_REVIEWER,
-  // agy 1.5.25+ `_meta.antigravity.autoReview` on `session/request_permission` (`acpPermissionBridge.ts`).
+  // agy 1.5.25+ `_meta.antigravity.autoReview` on `session/request_permission` (`antigravity.ts`).
   antigravity: {
     level: "partial",
     via: "Antigravity's `autoReview` metadata on `session/request_permission` (1.5.25+): an escalated call in `auto` or `accept-edits` mode shows the escalation trigger (`decisionReason`) on the approval card",

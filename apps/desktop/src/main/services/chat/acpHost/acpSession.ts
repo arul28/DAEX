@@ -1284,17 +1284,28 @@ function metaRecord(meta: unknown): Readonly<Record<string, unknown>> | null {
  * extensions sharing one namespace (e.g. `_meta.antigravity.systemPrompt` and
  * `_meta.antigravity.eagerMcpServers`) combine instead of overwriting.
  */
+const UNSAFE_META_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
 function mergeAcpEntryMeta(
   ...parts: ReadonlyArray<Record<string, unknown> | null | undefined>
 ): Record<string, unknown> | null {
   let merged: Record<string, unknown> | null = null;
   for (const part of parts) {
     if (!part) continue;
-    merged ??= {};
     for (const [key, value] of Object.entries(part)) {
+      if (UNSAFE_META_KEYS.has(key)) continue;
+      merged ??= {};
       const existing = metaRecord(merged[key]);
       const incoming = metaRecord(value);
-      merged[key] = existing && incoming ? { ...existing, ...incoming } : value;
+      if (existing && incoming) {
+        const combined: Record<string, unknown> = { ...existing };
+        for (const [nestedKey, nestedValue] of Object.entries(incoming)) {
+          if (!UNSAFE_META_KEYS.has(nestedKey)) combined[nestedKey] = nestedValue;
+        }
+        merged[key] = combined;
+      } else {
+        merged[key] = value;
+      }
     }
   }
   return merged;

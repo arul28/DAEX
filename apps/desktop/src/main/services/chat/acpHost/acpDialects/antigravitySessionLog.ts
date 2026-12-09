@@ -120,7 +120,6 @@ export type AntigravitySwarmMember = {
   name: string;
   conversationId: string;
   role: string;
-  model: string | null;
   state: AntigravitySwarmMemberState;
 };
 
@@ -128,6 +127,12 @@ export type AntigravitySwarmRoster = {
   title: string | null;
   members: AntigravitySwarmMember[];
 };
+
+function plainRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
 
 /**
  * Where agy 1.5.x writes a native `/swarm`'s live roster:
@@ -144,7 +149,10 @@ function classifySwarmMemberState(member: Record<string, unknown>): AntigravityS
   const wakeMode = typeof member.wake_mode === "string" ? member.wake_mode.trim().toLowerCase() : "";
   if (member.killed === true || desired === "KILLED" || phase === "KILLED") return "killed";
   if (desired === "STOPPED" || phase === "STOPPED") return "stopped";
-  if (wakeMode === "mentions" || wakeMode === "anything" || phase === "WAITING") return "parked";
+  // An explicit active phase overrides a persisted wake policy (a worker
+  // parked with `wake_mode: "mentions"` keeps that policy when woken).
+  if (phase === "WORKING" || phase === "RUNNING" || phase === "ACTIVE") return "working";
+  if (phase === "WAITING" || wakeMode === "mentions" || wakeMode === "anything") return "parked";
   return "working";
 }
 
@@ -159,35 +167,35 @@ export function readAntigravitySwarmRoster(sessionId: string, cliDir?: string): 
   let stat: fs.Stats;
   try {
     stat = fs.lstatSync(file);
-  } catch {
+  } catch (error) {
+    warnUnreadable(file, error);
     return null;
   }
   if (!stat.isFile() || stat.size > MAX_SWARM_ROSTER_BYTES) return null;
   let parsed: unknown;
   try {
     parsed = JSON.parse(fs.readFileSync(file, "utf8"));
-  } catch {
+  } catch (error) {
+    // Transient mid-write JSON truncation retries on the next poll; log other I/O errors.
+    if (!(error instanceof SyntaxError)) warnUnreadable(file, error);
     return null;
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-  const record = parsed as Record<string, unknown>;
-  const rawMembers = record.members;
-  if (!rawMembers || typeof rawMembers !== "object" || Array.isArray(rawMembers)) return null;
+  const record = plainRecord(parsed);
+  const rawMembers = plainRecord(record?.members);
+  if (!record || !rawMembers) return null;
   const title = typeof record.title === "string" && record.title.trim() ? record.title.trim().slice(0, 200) : null;
   const members: AntigravitySwarmMember[] = [];
-  for (const [name, entry] of Object.entries(rawMembers as Record<string, unknown>)) {
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-    const item = entry as Record<string, unknown>;
+  for (const [name, entry] of Object.entries(rawMembers)) {
+    const item = plainRecord(entry);
+    if (!item) continue;
     const conversationId = typeof item.conversation_id === "string" ? item.conversation_id.trim() : "";
     if (!conversationId || !CONVERSATION_ID.test(conversationId) || conversationId === sessionId) continue;
     const role = typeof item.role === "string" && item.role.trim() ? item.role.trim() : "worker";
     if (role.toLowerCase() === "coordinator") continue;
-    const model = typeof item.model === "string" && item.model.trim() ? item.model.trim() : null;
     members.push({
       name: name.trim().replace(/^@/, "") || conversationId.slice(0, 8),
       conversationId,
       role,
-      model,
       state: classifySwarmMemberState(item),
     });
   }

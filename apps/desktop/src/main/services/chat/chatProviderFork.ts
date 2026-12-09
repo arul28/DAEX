@@ -5,7 +5,7 @@ import { resolveCodexExecutable } from "../ai/codexExecutable";
 import { pinnedToolNotReadyError } from "../ai/pinnedProviderTools";
 import type { Logger } from "../logging/logger";
 import type { OpenCodeSessionHandle } from "../opencode/openCodeSession";
-import type { AcpSession } from "./acpHost";
+import { hasAcpSessionCapability, type AcpSession } from "./acpHost";
 import { codexServerSupportsDeferGoalContinuation, type CodexAppServerVersion } from "./codexAppServerFeatures";
 import { forkCodexThreadInEphemeralAppServer } from "./codexEphemeralFork";
 import type { CopilotSdkPooled } from "./copilotSdkPool";
@@ -112,8 +112,8 @@ export type ChatProviderForkDeps<
   };
   /** The chat's live Pi runtime, started when there is none. */
   pi: { runtimeOf: (managed: TManaged) => Promise<{ sdk: PiSdkPooled }> };
-  kimi: { ensureRuntime: (managed: TManaged) => Promise<{ session: AcpSession }> };
-  antigravity: { ensureRuntime: (managed: TManaged) => Promise<{ session: AcpSession }> };
+  /** ACP providers that support standard `session/fork` (`kimi`, `antigravity`). */
+  acp: { ensureRuntime: (managed: TManaged) => Promise<{ session: AcpSession }> };
 };
 
 export function createChatProviderFork<
@@ -165,9 +165,16 @@ export function createChatProviderFork<
    * standard ACP `session/fork` and answer the new session's id.
    */
   const forkAcpSession = async (source: TManaged, provider: "kimi" | "antigravity"): Promise<string> => {
-    const label = provider === "kimi" ? "Kimi" : "Antigravity";
-    const acpRuntime = await deps[provider].ensureRuntime(source);
+    const acpRuntime = await deps.acp.ensureRuntime(source);
+    const label = acpRuntime.session.dialect.displayName;
     const connection = acpRuntime.session.connection;
+    const capabilities = connection.initializeResult?.agentCapabilities;
+    if (capabilities && !hasAcpSessionCapability(capabilities, "fork")) {
+      throw new AdeExpectedError(
+        `This installed ${label} CLI does not support conversation forking. Update ${label} to fork or open side chats.`,
+        "user",
+      );
+    }
     const forked = await connection.request<{ sessionId?: string } | null>("session/fork", {
       sessionId: acpRuntime.session.sessionId,
       cwd: source.laneWorktreePath,

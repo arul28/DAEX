@@ -185,6 +185,46 @@ export type CreateAcpPermissionBridgeArgs = {
   generateRequestId?: () => string;
 };
 
+function asMetaRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+const APPROVAL_INPUT_KEYS = [
+  "command",
+  "cmd",
+  "CommandLine",
+  "file_path",
+  "filePath",
+  "path",
+  "Path",
+  "AbsolutePath",
+  "TargetFile",
+  "cwd",
+  "Cwd",
+] as const;
+
+const APPROVAL_INPUT_VALUE_CAP = 1_000;
+
+/**
+ * Pick only the small command/path fields that approval cards read, bounded per
+ * value so full file contents from `write_file`/`edit_file` never bloat
+ * persisted transcripts or WebSocket sync payloads.
+ */
+function boundedApprovalInput(rawInput: unknown): Record<string, string> | null {
+  const input = asMetaRecord(rawInput);
+  if (!input) return null;
+  let picked: Record<string, string> | null = null;
+  for (const key of APPROVAL_INPUT_KEYS) {
+    const value = input[key];
+    if (typeof value !== "string" || !value.length) continue;
+    picked ??= {};
+    picked[key] = value.length > APPROVAL_INPUT_VALUE_CAP ? value.slice(0, APPROVAL_INPUT_VALUE_CAP) : value;
+  }
+  return picked;
+}
+
 export function createAcpPermissionBridge(args: CreateAcpPermissionBridgeArgs): AcpPermissionBridge {
   const open = new Map<string, OpenRequest>();
   let counter = 0;
@@ -213,15 +253,14 @@ export function createAcpPermissionBridge(args: CreateAcpPermissionBridgeArgs): 
         open.set(requestId, { settle: resolve, fail: reject, settled: false });
         const options = request.options.filter((option) => !isModeSwitchPermissionOption(option)).map(normalizePermissionOption);
         const offered = new Set(options.map((option) => option.optionId));
+        const requestMeta = asMetaRecord(request._meta);
         const pending: AcpPendingPermission = {
           requestId,
           sessionId: request.sessionId,
           toolCall: request.toolCall,
           options,
           turnId,
-          ...(request._meta && typeof request._meta === "object" && !Array.isArray(request._meta)
-            ? { meta: request._meta as Record<string, unknown> }
-            : {}),
+          ...(requestMeta ? { meta: requestMeta } : {}),
           select: (optionId: string) => {
             // Only an offered option answers the agent: a mode switch, or any
             // id the card never showed, fails closed as a cancel.
@@ -276,10 +315,8 @@ function permissionSubject(toolCall: AcpPendingPermission["toolCall"]): string |
   // spaces, tabs and line feeds count as missing: `.trim()` would also call a
   // command of only `\r` or a BOM empty, and hide it from the card.
   const text = (value: unknown): string | null => (typeof value === "string" && !/^[ \t\n]*$/.test(value) ? value : null);
-  const meta = toolCall._meta && typeof toolCall._meta === "object" ? toolCall._meta as Record<string, unknown> : null;
-  const input = toolCall.rawInput && typeof toolCall.rawInput === "object" && !Array.isArray(toolCall.rawInput)
-    ? toolCall.rawInput as Record<string, unknown>
-    : null;
+  const meta = asMetaRecord(toolCall._meta);
+  const input = asMetaRecord(toolCall.rawInput);
   const command = text(meta?.["cognition.ai/editableCommand"]) ?? text(input?.command);
   if (command) return `Run \`${command}\``;
   const file = text(input?.file_path) ?? text(input?.path);
@@ -287,42 +324,6 @@ function permissionSubject(toolCall: AcpPendingPermission["toolCall"]): string |
   const kind = toolCall.kind ?? null;
   if (kind === "read") return `Read \`${file}\``;
   return kind === "edit" || kind === "write" || kind === "delete" || kind === "move" ? `Change \`${file}\`` : `\`${file}\``;
-}
-
-function asMetaRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null;
-}
-
-/**
- * Antigravity 1.5.25+ attaches `autoReview` metadata under `_meta.antigravity`
- * (on either the `session/request_permission` params or its `toolCall`) when
- * `auto` or `accept-edits` mode escalates a call to the user. Extract a concise
- * decision reason so DAEX's permission card explains why it escalated, matching
- * Claude's `decisionReason`.
- */
-export function extractAcpPermissionDecisionReason(
-  pending: Pick<AcpPendingPermission, "meta" | "toolCall">,
-): { reason: string; autoReview: Record<string, unknown> } | null {
-  const candidates = [
-    asMetaRecord(asMetaRecord(pending.meta?.antigravity)?.autoReview),
-    asMetaRecord(asMetaRecord(asMetaRecord(pending.toolCall._meta)?.antigravity)?.autoReview),
-    asMetaRecord(pending.meta?.autoReview),
-    asMetaRecord(asMetaRecord(pending.toolCall._meta)?.autoReview),
-  ];
-  const autoReview = candidates.find((entry): entry is Record<string, unknown> => entry !== null);
-  if (!autoReview) return null;
-  const pick = (key: string): string | null => {
-    const value = autoReview[key];
-    return typeof value === "string" && value.trim() ? value.trim() : null;
-  };
-  const explicit = pick("reason") ?? pick("message") ?? pick("details") ?? pick("detail");
-  if (explicit) return { reason: explicit.slice(0, 300), autoReview };
-  const trigger = pick("trigger") ?? pick("permissionTrigger") ?? pick("triggerKind");
-  if (!trigger) return null;
-  const readable = trigger.replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim();
-  return readable ? { reason: `Escalated from Auto (${readable})`, autoReview } : null;
 }
 
 /**
@@ -336,14 +337,14 @@ export function pendingPermissionToInputRequest(args: {
   pending: AcpPendingPermission;
   source: PendingInputRequest["source"];
   providerLabel: string;
+  decisionReason?: { reason: string; metadata?: Record<string, unknown> } | null;
 }): PendingInputRequest {
-  const { pending, providerLabel } = args;
+  const { pending, providerLabel, decisionReason = null } = args;
   const baseTitle = pending.toolCall.title ?? pending.toolCall.name ?? permissionSubject(pending.toolCall) ?? "Tool call";
-  const escalation = extractAcpPermissionDecisionReason(pending);
-  const title = escalation && !baseTitle.includes(escalation.reason)
-    ? `${escalation.reason} — ${baseTitle}`
+  const title = decisionReason && !baseTitle.includes(decisionReason.reason)
+    ? `${decisionReason.reason} — ${baseTitle}`
     : baseTitle;
-  const rawInput = asMetaRecord(pending.toolCall.rawInput);
+  const safeInput = boundedApprovalInput(pending.toolCall.rawInput);
   const options: PendingInputOption[] = pending.options.map((option) => ({
     label: option.name,
     value: option.optionId,
@@ -379,8 +380,8 @@ export function pendingPermissionToInputRequest(args: {
     providerMetadata: {
       toolCallId: pending.toolCall.toolCallId,
       toolKind: pending.toolCall.kind ?? null,
-      ...(rawInput ? { input: rawInput } : {}),
-      ...(escalation ? { decisionReason: escalation.reason, autoReview: escalation.autoReview } : {}),
+      ...(safeInput ? { input: safeInput } : {}),
+      ...(decisionReason ? { decisionReason: decisionReason.reason, ...decisionReason.metadata } : {}),
       optionKinds: pending.options.map((option) => ({
         optionId: option.optionId,
         kind: option.kind,
