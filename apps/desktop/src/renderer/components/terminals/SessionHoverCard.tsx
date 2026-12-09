@@ -356,6 +356,24 @@ export function useSessionHoverCard(options?: { disabled?: boolean; rowId?: stri
   React.useEffect(() => {
     if (!anchor && !pendingOpen) return undefined;
     const cancel = () => close();
+    const cancelOnAncestorScroll = (event: Event) => {
+      const target = event.target;
+      const trigger = triggerElementRef.current;
+      if (!trigger || !trigger.isConnected) {
+        close();
+        return;
+      }
+      // Only dismiss when the sidebar (or document) containing this row actually
+      // scrolls. Ignore unrelated scroll containers such as a streaming chat
+      // transcript or terminal auto-scrolling while agents are working.
+      if (target === window || target === document) {
+        close();
+        return;
+      }
+      if (target instanceof Node && target.contains(trigger)) {
+        close();
+      }
+    };
     const yieldToAction = (event: Event) => {
       if (belongsToHoverCard(event)) return;
       holdCardsUntilPointerMoves(
@@ -363,12 +381,12 @@ export function useSessionHoverCard(options?: { disabled?: boolean; rowId?: stri
       );
       close();
     };
-    window.addEventListener("scroll", cancel, true);
+    window.addEventListener("scroll", cancelOnAncestorScroll, true);
     window.addEventListener("resize", cancel);
     window.addEventListener("keydown", yieldToAction, true);
     window.addEventListener("pointerdown", yieldToAction, true);
     return () => {
-      window.removeEventListener("scroll", cancel, true);
+      window.removeEventListener("scroll", cancelOnAncestorScroll, true);
       window.removeEventListener("resize", cancel);
       window.removeEventListener("keydown", yieldToAction, true);
       window.removeEventListener("pointerdown", yieldToAction, true);

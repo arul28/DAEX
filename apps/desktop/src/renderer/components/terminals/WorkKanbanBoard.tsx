@@ -27,6 +27,8 @@ import {
   UNGROUPED_WORK_GROUP_KEY,
   buildSessionLivingBrief,
   resolveWorkGroupAccentColor,
+  sameWorkGroup,
+  workGroupCanonicalKey,
   type SessionLivingBrief,
   type SessionWorkGroup,
 } from "../../../shared/workGroups";
@@ -38,6 +40,8 @@ import { GRID_SESSION_DND_MIME } from "../../lib/workGrid";
 import {
   WORK_GROUP_SESSION_DND_MIME,
   WorkGroupGlyph,
+  clearWorkGroupDrag,
+  startWorkGroupDrag,
 } from "./WorkGroupUi";
 
 /* ──────────────────────────────────────────────────────────────────────────
@@ -227,17 +231,22 @@ export function WorkKanbanBoard({
 
   const filteredBuckets = useMemo(() => {
     if (!activeGroupFilter) return buckets;
+    const selectedGroup = activeGroupFilter === UNGROUPED_COLUMN_KEY
+      ? null
+      : (workGroups.find((g) => g.id === activeGroupFilter) ?? null);
     const match = (s: TerminalSessionSummary) =>
       activeGroupFilter === UNGROUPED_COLUMN_KEY
         ? !s.workGroup
-        : s.workGroup?.id === activeGroupFilter;
+        : selectedGroup
+          ? sameWorkGroup(s.workGroup, selectedGroup)
+          : s.workGroup?.id === activeGroupFilter;
     return {
       needs_you: buckets.needs_you.filter(match),
       working: buckets.working.filter(match),
       waiting: buckets.waiting.filter(match),
       done: buckets.done.filter(match),
     };
-  }, [activeGroupFilter, buckets]);
+  }, [activeGroupFilter, buckets, workGroups]);
 
   const groupColumns = useMemo(() => {
     const map = new Map<
@@ -245,9 +254,11 @@ export function WorkKanbanBoard({
       { group: SessionWorkGroup | null; key: string; label: string; accent: string; sessions: TerminalSessionSummary[] }
     >();
     for (const g of workGroups) {
-      map.set(g.id, {
+      const canonicalKey = workGroupCanonicalKey(g) ?? g.id;
+      if (map.has(canonicalKey)) continue;
+      map.set(canonicalKey, {
         group: g,
-        key: g.id,
+        key: canonicalKey,
         label: g.name,
         accent: resolveWorkGroupAccentColor(g.color) ?? "var(--color-accent)",
         sessions: [],
@@ -257,16 +268,17 @@ export function WorkKanbanBoard({
     for (const session of allBoardSessions) {
       const g = session.workGroup;
       if (g) {
-        let col = map.get(g.id);
+        const canonicalKey = workGroupCanonicalKey(g) ?? g.id;
+        let col = map.get(canonicalKey);
         if (!col) {
           col = {
             group: g,
-            key: g.id,
+            key: canonicalKey,
             label: g.name,
             accent: resolveWorkGroupAccentColor(g.color) ?? "var(--color-accent)",
             sessions: [],
           };
-          map.set(g.id, col);
+          map.set(canonicalKey, col);
         }
         col.sessions.push(session);
       } else {
@@ -517,7 +529,7 @@ export function WorkKanbanBoard({
                               draggingRef.current = {
                                 sessionId,
                                 fromColumn: column.key,
-                                fromGroupKey: session.workGroup?.id ?? UNGROUPED_COLUMN_KEY,
+                                fromGroupKey: workGroupCanonicalKey(session.workGroup) ?? session.workGroup?.id ?? UNGROUPED_COLUMN_KEY,
                               };
                             }}
                             onDragEnd={endDrag}
@@ -809,18 +821,24 @@ function BoardSessionCard({
       onDragStart={(event) => {
         event.dataTransfer.setData(WORK_BOARD_DND_MIME, session.id);
         event.dataTransfer.setData(GRID_SESSION_DND_MIME, session.id);
+        const currentGroupKey = workGroupCanonicalKey(session.workGroup) ?? session.workGroup?.id ?? null;
         event.dataTransfer.setData(
           WORK_GROUP_SESSION_DND_MIME,
           JSON.stringify({
             sessionId: session.id,
-            currentGroupId: session.workGroup?.id ?? null,
+            currentGroupId: currentGroupKey,
           }),
         );
+        startWorkGroupDrag({
+          sessionIds: [session.id],
+          currentGroupId: currentGroupKey,
+        });
         event.dataTransfer.effectAllowed = "move";
         setDragging(true);
         onDragStart(session.id);
       }}
       onDragEnd={() => {
+        clearWorkGroupDrag();
         setDragging(false);
         onDragEnd();
       }}

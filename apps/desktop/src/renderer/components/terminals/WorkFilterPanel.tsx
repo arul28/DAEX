@@ -20,7 +20,7 @@ import { MenuSettingsFooter } from "../ui/MenuSettingsFooter";
 import { MENU_CONTENT_CLASS, MENU_ITEM_CLASS, MENU_SEPARATOR_CLASS } from "../ui/paneMenuTokens";
 import { LaneCombobox, type LaneComboboxLane } from "./LaneCombobox";
 import { ToolLogo } from "./ToolLogos";
-import type { SessionWorkGroup } from "../../../shared/workGroups";
+import { workGroupCanonicalKey, type SessionWorkGroup } from "../../../shared/workGroups";
 import { WorkGroupGlyph } from "./WorkGroupUi";
 import {
   UNGROUPED_WORK_GROUP_FILTER_KEY,
@@ -365,9 +365,10 @@ export function WorkFilterPanel({
               </FieldRow>
             ) : null}
             {workGroups.length > 0 || (filters.group?.length ?? 0) > 0 ? (() => {
-              const knownGroupIds = new Set(workGroups.map((g) => g.id));
+              const groupKeyOf = (g: SessionWorkGroup) => workGroupCanonicalKey(g) ?? g.id;
+              const knownGroupKeys = new Set(workGroups.flatMap((g) => [g.id, groupKeyOf(g)]));
               const staleSelected = (filters.group ?? []).filter(
-                (id) => id !== UNGROUPED_WORK_GROUP_FILTER_KEY && !knownGroupIds.has(id),
+                (id) => id !== UNGROUPED_WORK_GROUP_FILTER_KEY && !knownGroupKeys.has(id),
               );
               return (
                 <FieldRow label="Group">
@@ -375,7 +376,7 @@ export function WorkFilterPanel({
                     label="Group"
                     options={[
                       ...workGroups.map((group) => ({
-                        key: group.id,
+                        key: groupKeyOf(group),
                         label: group.name,
                         icon: <WorkGroupGlyph icon={group.icon} color={group.color} size={11} />,
                       })),

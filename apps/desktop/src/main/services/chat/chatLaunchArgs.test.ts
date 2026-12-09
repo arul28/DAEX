@@ -178,4 +178,20 @@ describe("parseAgentChatFileRefs", () => {
       { path: "/tmp/ordinary.txt", type: "file", intent: "other" },
     ])).toEqual([{ path: "/tmp/ordinary.txt", type: "file" }]);
   });
+
+  it("preserves a valid workGroup on chat.create through startLaunch so remote children inherit their parent group", () => {
+    const launched = parseChatLaunchArgs(rawLaunch({
+      create: {
+        provider: "claude",
+        workGroup: { id: "grp_daex-cloud-machine-cards", name: "DAEX Cloud Machine Cards", icon: "cloud", color: "violet" },
+      },
+      message: { text: "go" },
+    }));
+    expect(launched.chat?.create.workGroup).toEqual({
+      id: "grp_daex-cloud-machine-cards",
+      name: "DAEX Cloud Machine Cards",
+      icon: "cloud",
+      color: "violet",
+    });
+  });
 });

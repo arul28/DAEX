@@ -32,26 +32,61 @@ export function isLaneStatusDirty(
   );
 }
 
+/**
+ * Canonical cross-machine identity key for a Workstream Group.
+ *
+ * Two machines that independently created a group with the same name (e.g.
+ * `grp_daex-cloud-machine-cards_x2n537qu` on Windows and
+ * `grp_daex_cloud_machine_cards` on Mac) normalize to the same key so they
+ * render, filter, and edit as one unified group instead of splitting in two.
+ */
+export function workGroupCanonicalKey(
+  group: Pick<SessionWorkGroup, "id" | "name"> | null | undefined,
+): string | null {
+  if (!group) return null;
+  const normalizedName = normalizeWorkGroupName(group.name)?.toLowerCase();
+  if (normalizedName) return `name:${normalizedName}`;
+  const normalizedId = normalizeWorkGroupId(group.id);
+  return normalizedId ? `id:${normalizedId}` : null;
+}
+
+export function sameWorkGroup(
+  a: Pick<SessionWorkGroup, "id" | "name"> | null | undefined,
+  b: Pick<SessionWorkGroup, "id" | "name"> | null | undefined,
+): boolean {
+  if (!a || !b) return false;
+  if (a.id === b.id) return true;
+  const keyA = workGroupCanonicalKey(a);
+  return Boolean(keyA && keyA === workGroupCanonicalKey(b));
+}
+
 export function collectWorkGroups(
   sessions: ReadonlyArray<Pick<TerminalSessionSummary, "workGroup">>,
 ): SessionWorkGroup[] {
-  const byId = new Map<string, SessionWorkGroup>();
+  const byKey = new Map<string, SessionWorkGroup>();
   for (const session of sessions) {
     const g = session.workGroup;
     if (!g) continue;
-    const existing = byId.get(g.id);
+    const key = workGroupCanonicalKey(g) ?? g.id;
+    const existing = byKey.get(key);
     if (!existing) {
-      byId.set(g.id, g);
+      byKey.set(key, g);
     } else {
-      byId.set(g.id, {
-        id: existing.id,
+      const deterministicId = createSessionWorkGroupId(existing.name);
+      const preferredId = existing.id === deterministicId
+        ? existing.id
+        : g.id === deterministicId
+          ? g.id
+          : existing.id;
+      byKey.set(key, {
+        id: preferredId,
         name: existing.name,
         icon: existing.icon ?? g.icon ?? null,
         color: existing.color ?? g.color ?? null,
       });
     }
   }
-  return [...byId.values()].sort((a, b) => a.name.localeCompare(b.name));
+  return [...byKey.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 
 export type WorkGroupSummary = {
@@ -179,16 +214,94 @@ export function serializeSessionWorkGroup(group: SessionWorkGroup | null | undef
   return JSON.stringify(normalized);
 }
 
+/**
+ * Deterministic slug id for a Workstream Group name (`grp_<slug>`), so two
+ * machines or agents naming the same workstream converge on the same id.
+ * An explicit `randomSuffix` is still appended when callers need a distinct id.
+ */
 export function createSessionWorkGroupId(name: string, randomSuffix?: string): string {
   const slug = name
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
-    .slice(0, 32) || "group";
-  const suffix = (randomSuffix || Math.random().toString(36).slice(2, 10))
-    .replace(/[^a-z0-9]/gi, "")
-    .slice(0, 8) || "grp";
-  return `grp_${slug}_${suffix}`.slice(0, 64);
+    .slice(0, 48) || "group";
+  if (randomSuffix) {
+    const suffix = randomSuffix.replace(/[^a-z0-9]/gi, "").slice(0, 8);
+    if (suffix) return `grp_${slug}_${suffix}`.slice(0, 64);
+  }
+  return `grp_${slug}`.slice(0, 64);
+}
+
+export type WorkGroupMemberFocusInput = {
+  id: string;
+  /** Actively running (or active PR watch without an overdue wake). */
+  isRunning: boolean;
+  /** Waiting on subagents, a pending scheduled wake, or own launched work. */
+  isWaiting: boolean;
+  /** Needs the user right now (needs_you, unacknowledged failure, stale/stalled, overdue wake). */
+  holdsOut: boolean;
+  /** Unwrapped parent/launcher session id (handles `remote:<deviceId>:<chatId>`). */
+  parentSessionId: string | null;
+};
+
+export type WorkGroupFocusDecision = {
+  /** True when the entire group should fold intact into Working under Focus mode. */
+  folds: boolean;
+  /** Count of members actively running or waiting (not merely deferred). */
+  busyCount: number;
+  /** Count of members actively running (used for collapsed-header running counter). */
+  runningCount: number;
+};
+
+/**
+ * Focus-mode folding rule for a Workstream Group (Approach A1):
+ * - Any member that holds out (`needs_you`, unacknowledged failure, stale/stalled,
+ *   overdue wake) keeps the whole group anchored upstairs.
+ * - Running and Waiting members (including coordinators lifted to Waiting by
+ *   cross-lane / cross-machine subagents) count as busy.
+ * - A cleanly finished member whose parent/launcher is currently Running or
+ *   Waiting (`busyIds` in the group or `externalBusyIds` across the workspace)
+ *   is deferred to that coordinator and does not pull the group out early.
+ * - Any independent finished peer chat (no busy parent) keeps the group
+ *   anchored upstairs so running one chat never hides unrelated Done siblings.
+ */
+export function evaluateWorkGroupFocus(
+  members: readonly WorkGroupMemberFocusInput[],
+  externalBusyIds?: ReadonlySet<string>,
+): WorkGroupFocusDecision {
+  if (members.length === 0) {
+    return { folds: false, busyCount: 0, runningCount: 0 };
+  }
+  const busyIds = new Set<string>(externalBusyIds ?? []);
+  let busyCount = 0;
+  let runningCount = 0;
+  let anyHoldsOut = false;
+
+  for (const member of members) {
+    if (member.isRunning) runningCount += 1;
+    if (member.holdsOut) {
+      anyHoldsOut = true;
+      continue;
+    }
+    if (member.isRunning || member.isWaiting) {
+      busyCount += 1;
+      busyIds.add(member.id);
+    }
+  }
+
+  if (anyHoldsOut || busyCount === 0) {
+    return { folds: false, busyCount, runningCount };
+  }
+
+  for (const member of members) {
+    if (member.isRunning || member.isWaiting) continue;
+    const parentId = member.parentSessionId?.trim() || null;
+    if (!parentId || parentId === member.id || !busyIds.has(parentId)) {
+      return { folds: false, busyCount, runningCount };
+    }
+  }
+
+  return { folds: true, busyCount, runningCount };
 }
 
 /**

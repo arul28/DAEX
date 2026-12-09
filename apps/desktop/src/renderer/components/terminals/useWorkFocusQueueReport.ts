@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef } from "react";
 import type { OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
 import type { SessionFilingBucket } from "../../lib/terminalAttention";
-import { parentsWithBusySubagents } from "../../../shared/sessionSpawnNesting";
+import { parentsWithAnyBusySubagents } from "../../../shared/sessionSpawnNesting";
 import { workFocusQueueBuckets, type WorkFocusQueueBuckets } from "./workLaneFocus";
 
 const EMPTY_ID_SET: ReadonlySet<string> = new Set();
@@ -47,6 +47,7 @@ export function useWorkFocusQueueReport({
   filingBucketsFor,
   foreignNesting,
   seenAtBySessionId,
+  excludedSessionIds,
   nowMs,
   onChange,
 }: {
@@ -66,6 +67,8 @@ export function useWorkFocusQueueReport({
   foreignNesting: ReadonlyMap<string, { excludedTopLevelIds: ReadonlySet<string> }>;
   /** The leave stamps that acknowledge a failure, shared by every machine's rows. */
   seenAtBySessionId: Readonly<Record<string, string>>;
+  /** Sessions folded intact inside a Working Workstream Group (never shown in the Focus queue). */
+  excludedSessionIds?: ReadonlySet<string>;
   nowMs: number;
   onChange?: (items: readonly WorkFocusQueueItem[]) => void;
 }): number {
@@ -74,18 +77,13 @@ export function useWorkFocusQueueReport({
     const urgent: WorkFocusQueueItem[] = [];
     const done: WorkFocusQueueItem[] = [];
     const localById = new Map(localSessions.map((session) => [session.id, session] as const));
-    // Busy parents come from each machine's whole roster, the same rule the
-    // local queue reads, so a parent its subagent keeps busy gets no tile.
-    const rosterByMachine = new Map<string, TerminalSessionSummary[]>();
-    for (const row of foreignRows) {
-      const roster = rosterByMachine.get(row.machineId) ?? [];
-      roster.push(...row.sessions);
-      rosterByMachine.set(row.machineId, roster);
-    }
-    const busyParentsByMachine = new Map<string, Set<string>>();
-    for (const [machineId, roster] of rosterByMachine) {
-      busyParentsByMachine.set(machineId, parentsWithBusySubagents(roster, nowMs));
-    }
+    // Busy parents come from the combined cross-machine roster so a coordinator
+    // waiting on cross-lane or cross-machine subagents gets no Focus tile.
+    const allRosterSessions = [
+      ...localSessions,
+      ...foreignRows.flatMap((row) => row.sessions),
+    ];
+    const busyParents = parentsWithAnyBusySubagents(allRosterSessions, nowMs);
     pushQueueItems(localBuckets.urgent, localById, null, true, urgent);
     pushQueueItems(localBuckets.done, localById, null, false, done);
     for (const row of foreignRows) {
@@ -98,15 +96,17 @@ export function useWorkFocusQueueReport({
         laneWaiting: () => false,
         seenAtBySessionId,
         nestedSessionIds: foreignNesting.get(compositeLaneId)?.excludedTopLevelIds ?? EMPTY_ID_SET,
-        busySubagentParentIds: busyParentsByMachine.get(row.machineId),
+        busySubagentParentIds: busyParents,
         nowMs,
       });
       const byId = new Map(row.sessions.map((session) => [session.id, session] as const));
       pushQueueItems(buckets.urgent, byId, row.binding, true, urgent);
       pushQueueItems(buckets.done, byId, row.binding, false, done);
     }
-    return [...urgent, ...done];
-  }, [active, filingBucketsFor, foldedForeignLaneIds, foreignNesting, foreignRows, localBuckets, localSessions, nowMs, seenAtBySessionId]);
+    const combined = [...urgent, ...done];
+    if (!excludedSessionIds || excludedSessionIds.size === 0) return combined;
+    return combined.filter((item) => !excludedSessionIds.has(item.session.id));
+  }, [active, excludedSessionIds, filingBucketsFor, foldedForeignLaneIds, foreignNesting, foreignRows, localBuckets, localSessions, nowMs, seenAtBySessionId]);
   // Every field a tile's header reads, plus the machine it routes to and its urgency tier.
   const key = items
     .map(({ session, binding, urgent }) => [

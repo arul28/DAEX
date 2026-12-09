@@ -2,7 +2,7 @@ import { laneDisplayName, sessionLaneDisplayName } from "../../../shared/laneDis
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useNavigate } from "react-router-dom";
-import { Archive, ArrowClockwise, CaretDown, CaretRight, CircleDashed, CircleNotch, Desktop, Funnel, Kanban, ListBullets, MagnifyingGlass, Moon, NotePencil, PushPin, Square, Terminal, Trash, UsersThree, WarningCircle, X } from "@phosphor-icons/react";
+import { Archive, ArrowClockwise, CaretDown, CaretRight, Circle, CircleDashed, CircleNotch, Desktop, Funnel, Kanban, ListBullets, MagnifyingGlass, Moon, NotePencil, PushPin, Square, Terminal, Trash, UsersThree, WarningCircle, X } from "@phosphor-icons/react";
 import { AnimatePresence, motion } from "motion/react";
 import { BranchIcon, LaneIcon } from "../ui/vcsIcons";
 import { parentChatRowId } from "../../../shared/runtimeClientNames";
@@ -16,10 +16,12 @@ import { useArchivedMissingLaneIds } from "./useArchivedMissingLanes";
 import {
   canonicalInputFromSummary,
   effectiveSessionFilingBuckets,
+  sessionCanonicalUiState,
   sessionNeedsYou,
   sessionStatusBucket,
   type SessionFilingBucket,
 } from "../../lib/terminalAttention";
+import { scheduledWakeState, sessionTurnStallMs } from "../../../shared/sessionStatusPresentation";
 import { nextSnoozeDeadlineMs } from "../../lib/sessionSnooze";
 import { selectActiveProjectRoot, useAppStore, useRootAppStore } from "../../state/appStore";
 import { isSavedTerminalSession } from "../../state/cloudSavedTerminals";
@@ -139,7 +141,8 @@ import {
 } from "../../lib/handoffLaunchJobs";
 import {
   nestedSubagentMark,
-  parentsWithBusySubagents,
+  parentsWithAnyBusySubagents,
+  sessionParentOrLauncherId,
   buildWorkNesting,
   type NestedSubagentMark,
   type WorkNesting,
@@ -164,21 +167,29 @@ import {
   UNGROUPED_WORK_GROUP_KEY,
   classifyMergedPrFollowUp,
   collectWorkGroups,
-  computeWorkGroupDifferences,
+  evaluateWorkGroupFocus,
   isLaneStatusDirty,
   resolveWorkGroupAccentColor,
+  sameWorkGroup,
+  workGroupCanonicalKey,
   type SessionWorkGroup,
+  type WorkGroupMemberFocusInput,
 } from "../../../shared/workGroups";
 import {
   WORK_GROUP_LANE_DND_MIME,
-  WORK_GROUP_SESSION_DND_MIME,
   WorkGroupEditDialog,
   WorkGroupGlyph,
   WorkGroupHeaderContextMenu,
   assignSessionWorkGroup,
+  clearWorkGroupDrag,
   dissolveWorkGroupAcrossTargets,
+  getActiveWorkGroupDrag,
+  hasWorkGroupDragMime,
+  readWorkGroupDropPayload,
+  resolveWorkGroupDropKind,
+  startWorkGroupDrag,
   updateWorkGroupAcrossTargets,
-  type WorkGroupDragPayload,
+  useActiveWorkGroupDrag,
   type WorkGroupLaneDragPayload,
 } from "./WorkGroupUi";
 
@@ -679,6 +690,7 @@ function StickyGroupHeader({
   headerless = false,
   dragProps = null,
   dropIndicatorEdge = null,
+  groupDropActive = false,
   layoutDependency,
   laneStatus = null,
   laneFailed = false,
@@ -746,6 +758,8 @@ function StickyGroupHeader({
   dragProps?: React.HTMLAttributes<HTMLDivElement> | null;
   /** Which side of this lane a pending drop would land on. */
   dropIndicatorEdge?: "before" | "after" | null;
+  /** Highlight this lane header as a drop target that will create a new Workstream Group. */
+  groupDropActive?: boolean;
   /**
    * Order signature. `layout` re-measures on every render and this list
    * re-renders on every session tick, so measurement is pinned to actual order
@@ -877,12 +891,14 @@ function StickyGroupHeader({
         // spans everything left of the badge cluster, hairline included.
         <div
           className={cn(
-            "ade-lane-group-header relative w-full rounded-md select-none",
+            "ade-lane-group-header relative w-full rounded-md select-none transition-colors",
             isQuietLane && "opacity-60",
             busyLabel && "opacity-70",
+            groupDropActive && "bg-[color-mix(in_srgb,var(--color-accent)_12%,transparent)] ring-1 ring-[color-mix(in_srgb,var(--color-accent)_65%,transparent)]",
           )}
           data-section-id={sectionId}
           data-lane-quiet={isQuietLane ? "true" : undefined}
+          data-group-drop-target={groupDropActive ? "create" : undefined}
           aria-busy={busyLabel ? "true" : undefined}
           onContextMenu={onContextMenu}
           // Drag lives on the header, NOT the wrapper: the wrapper is an
@@ -894,6 +910,15 @@ function StickyGroupHeader({
             ? { role: "heading" as const, "aria-level": 3, "aria-label": `${resolvedLabel} (${count})` }
             : {})}
         >
+          {groupDropActive ? (
+            <div
+              aria-hidden
+              data-testid="lane-group-drop-hint"
+              className="pointer-events-none absolute right-1.5 top-1/2 z-20 -translate-y-1/2 rounded-md border border-[color-mix(in_srgb,var(--color-accent)_55%,transparent)] bg-[var(--color-surface)]/95 px-1.5 py-0.5 text-[10px] font-medium text-fg shadow-sm"
+            >
+              + New group
+            </div>
+          ) : null}
           <div className="relative flex h-7 w-full items-center gap-1.5 rounded-md px-1.5 transition-colors hover:bg-fg/[0.03]">
             <button
               type="button"
@@ -1702,7 +1727,14 @@ export const SessionListPane = React.memo(function SessionListPane({
     activeCount: number;
   } | null>(null);
   const [editingWorkGroup, setEditingWorkGroup] = useState<SessionWorkGroup | null>(null);
+  const [pendingNewGroupDraft, setPendingNewGroupDraft] = useState<{
+    sessionIds: string[];
+    memberLabels: string[];
+    suggestedName: string;
+  } | null>(null);
   const [dragOverGroupId, setDragOverGroupId] = useState<string | null>(null);
+  const [dragOverLaneKey, setDragOverLaneKey] = useState<string | null>(null);
+  const activeWorkGroupDrag = useActiveWorkGroupDrag();
   const failingMachineReads = useMemo(
     // Only while this pane shows other machines' chats at all: entries can
     // outlive the sync that filled them. One failed read is usually a machine
@@ -2149,23 +2181,15 @@ export const SessionListPane = React.memo(function SessionListPane({
   const stallNowMs = useTurnStallClock(clockSessions);
 
   /**
-   * Chats a busy subagent keeps open, so their row reads Waiting like the lane
-   * and the board. Each machine's roster is indexed on its own: a subagent only
-   * nests under a parent on the same machine and lane.
+   * Chats kept open by a busy subagent across same-lane, cross-lane, AND
+   * cross-machine (`remote:<deviceId>:<chatId>`) boundaries, so a coordinator
+   * waiting on running subagents in other lanes/machines reads Waiting instead
+   * of Done and folds cleanly under Focus mode. Visual nesting stays same-lane.
    */
-  const busySubagentParentIds = useMemo(() => {
-    const ids = parentsWithBusySubagents(allSessionsUnfiltered, stallNowMs);
-    const foreignByMachine = new Map<string, TerminalSessionSummary[]>();
-    for (const row of foreignRows) {
-      const list = foreignByMachine.get(row.machineId) ?? [];
-      list.push(...row.sessions);
-      foreignByMachine.set(row.machineId, list);
-    }
-    for (const sessions of foreignByMachine.values()) {
-      for (const id of parentsWithBusySubagents(sessions, stallNowMs)) ids.add(id);
-    }
-    return ids;
-  }, [allSessionsUnfiltered, foreignRows, stallNowMs]);
+  const busySubagentParentIds = useMemo(
+    () => parentsWithAnyBusySubagents(clockSessions, stallNowMs),
+    [clockSessions, stallNowMs],
+  );
 
   /**
    * Each local lane's rolled-up focus status and whether it folds into the
@@ -2532,18 +2556,6 @@ export const SessionListPane = React.memo(function SessionListPane({
     () => new Set(foldedForeignLaneSignature ? foldedForeignLaneSignature.split("\n") : []),
     [foldedForeignLaneSignature],
   );
-  const focusQueueCount = useWorkFocusQueueReport({
-    active: foldBusyLanesActive,
-    localSessions: allSessions,
-    localBuckets: focusQueueBuckets,
-    foreignRows: visibleForeignRows,
-    foldedForeignLaneIds,
-    filingBucketsFor: filingBucketsForForeignSessions,
-    foreignNesting: unfilteredForeignNestingByCompositeId,
-    seenAtBySessionId: workSeenAtBySessionId,
-    nowMs: stallNowMs,
-    onChange: onFocusQueueChange,
-  });
   const allFoldedLaneIds = useMemo(() => {
     const set = new Set(foldedLaneIds);
     for (const id of foldedForeignLaneSignature ? foldedForeignLaneSignature.split("\n") : []) {
@@ -3150,6 +3162,7 @@ export const SessionListPane = React.memo(function SessionListPane({
         disabledReason={disabledReason}
         readOnly={!foreignRow && reconnectingMachineName != null}
         disabledBusy={!foreignRow}
+        onWorkGroupDrop={isByLane ? handleDropOnSessionCard : undefined}
       />
     );
     if (!isFirst) return card;
@@ -3705,6 +3718,8 @@ export const SessionListPane = React.memo(function SessionListPane({
   const buildLaneGroupDragProps = (
     laneId: string | null,
     sessions: readonly TerminalSessionSummary[],
+    laneDropKey: string,
+    laneName: string,
     currentGroupId?: string | null,
   ): React.HTMLAttributes<HTMLDivElement> | null => {
     const base = laneId ? laneDragProps(laneId) : null;
@@ -3720,9 +3735,64 @@ export const SessionListPane = React.memo(function SessionListPane({
           currentGroupId: currentGroupId ?? null,
         };
         event.dataTransfer.setData(WORK_GROUP_LANE_DND_MIME, JSON.stringify(payload));
+        startWorkGroupDrag({
+          sessionIds,
+          currentGroupId: currentGroupId ?? null,
+        });
         if (!base) {
           event.dataTransfer.effectAllowed = "move";
         }
+      },
+      onDragEnd: (event) => {
+        base?.onDragEnd?.(event);
+        clearWorkGroupDrag();
+        setDragOverLaneKey(null);
+      },
+      onDragOver: (event) => {
+        base?.onDragOver?.(event);
+        if (event.defaultPrevented) {
+          if (dragOverLaneKey === laneDropKey) setDragOverLaneKey(null);
+          return;
+        }
+        if (!hasWorkGroupDragMime(event.dataTransfer)) return;
+        const kind = resolveWorkGroupDropKind(
+          getActiveWorkGroupDrag(),
+          sessionIds,
+          currentGroupId ?? null,
+        );
+        if (!kind) {
+          if (dragOverLaneKey === laneDropKey) setDragOverLaneKey(null);
+          return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+        event.dataTransfer.dropEffect = "move";
+        if (dragOverLaneKey !== laneDropKey) setDragOverLaneKey(laneDropKey);
+      },
+      onDragLeave: (event) => {
+        base?.onDragLeave?.(event);
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+          if (dragOverLaneKey === laneDropKey) setDragOverLaneKey(null);
+        }
+      },
+      onDrop: (event) => {
+        if (laneId && laneDrop?.laneId === laneId) {
+          setDragOverLaneKey(null);
+          clearWorkGroupDrag();
+          base?.onDrop?.(event);
+          return;
+        }
+        if (!hasWorkGroupDragMime(event.dataTransfer)) return;
+        const payload = readWorkGroupDropPayload(event.dataTransfer) ?? getActiveWorkGroupDrag();
+        setDragOverLaneKey(null);
+        setDragOverGroupId(null);
+        clearWorkGroupDrag();
+        if (!payload) return;
+        const kind = resolveWorkGroupDropKind(payload, sessionIds, currentGroupId ?? null);
+        if (kind !== "create") return;
+        event.preventDefault();
+        event.stopPropagation();
+        openNewWorkGroupFromDrop(sessionIds, payload.sessionIds, laneName);
       },
     };
   };
@@ -3809,8 +3879,9 @@ export const SessionListPane = React.memo(function SessionListPane({
         // A lane of the tab's copy: the stop goes to that copy.
         onStopBusy={deleteProgress?.cancellable ? () => stopLaneDelete(lane.id, lane.name, tabCopyPin) : null}
         pinned={lanePinned}
-        dragProps={buildLaneGroupDragProps(lane.id, list)}
+        dragProps={buildLaneGroupDragProps(lane.id, list, `local:${lane.id}`, laneDisplayName(lane))}
         dropIndicatorEdge={laneDrop?.laneId === lane.id ? laneDrop.edge : null}
+        groupDropActive={dragOverLaneKey === `local:${lane.id}`}
         layoutDependency={laneOrderSignature}
         laneStatus={laneFocusByLaneId.get(lane.id)?.status ?? null}
         laneFailed={laneFocusByLaneId.get(lane.id)?.failed ?? false}
@@ -3991,7 +4062,8 @@ export const SessionListPane = React.memo(function SessionListPane({
         // A sleeping cloud computer's lane looks like any other: a send wakes it.
         // A deleted one's too, with its one quiet mark.
         dimmed={!rowShowsConnected(row) || reconnectingMachineIds.includes(row.machineId) || rowUpdating}
-        dragProps={row.binding ? buildLaneGroupDragProps(null, visibleForeignSessions) : null}
+        dragProps={row.binding ? buildLaneGroupDragProps(null, visibleForeignSessions, compositeLaneId, laneDisplayName(row.lane)) : null}
+        groupDropActive={dragOverLaneKey === compositeLaneId}
         laneNote={laneNoteOf(row, row.lane.id)}
         onToggleCollapsed={() => {
           if (laneQuiet) toggleWorkSectionCollapsed(laneOpenMarker);
@@ -4261,11 +4333,17 @@ export const SessionListPane = React.memo(function SessionListPane({
   }, [foreignRows, projectBinding]);
 
   const bindingsOwningWorkGroup = useCallback(
-    (groupId: string): Array<OpenProjectBinding | null> => {
+    (target: SessionWorkGroup | string): Array<OpenProjectBinding | null> => {
+      const matches = (candidate: SessionWorkGroup | null | undefined): boolean => {
+        if (!candidate) return false;
+        return typeof target === "string"
+          ? candidate.id === target
+          : sameWorkGroup(candidate, target);
+      };
       const owners: Array<OpenProjectBinding | null> = [];
       let hasLocal = false;
       for (const session of allSessionsUnfiltered) {
-        if (session.workGroup?.id !== groupId) continue;
+        if (!matches(session.workGroup)) continue;
         const pin = resolveSessionRuntimePin(session);
         if (pin) owners.push(pin);
         else hasLocal = true;
@@ -4273,7 +4351,7 @@ export const SessionListPane = React.memo(function SessionListPane({
       if (hasLocal) owners.unshift(projectBinding ?? null);
       for (const row of foreignRows) {
         if (!row.binding) continue;
-        if (row.sessions.some((session) => session.workGroup?.id === groupId)) {
+        if (row.sessions.some((session) => matches(session.workGroup))) {
           owners.push(row.binding);
         }
       }
@@ -4310,21 +4388,89 @@ export const SessionListPane = React.memo(function SessionListPane({
     machineMarker: CrossMachineLaneMarker | null;
     nesting: WorkNesting<TerminalSessionSummary>;
     markNesting: WorkNesting<TerminalSessionSummary>;
-    /** True when this member's lane would fold into Working under Focus mode. */
-    foldedBusy: boolean;
+    focusInput: WorkGroupMemberFocusInput;
+    isFailed: boolean;
+    isNeedsYou: boolean;
   };
 
   type WorkGroupBucket = {
+    canonicalKey: string;
     group: SessionWorkGroup;
+    /** All raw `workGroup.id` values merged into this bucket (handles legacy cross-machine splits). */
+    groupIds: string[];
     members: WorkGroupMember[];
     latestMs: number;
     allFoldedBusy: boolean;
     busyCount: number;
+    workingCount: number;
+    needsYouCount: number;
+    failedCount: number;
   };
 
   const workGroupBuckets = useMemo(() => {
-    const groupsById = new Map<string, WorkGroupBucket>();
+    const groupsByKey = new Map<string, {
+      canonicalKey: string;
+      group: SessionWorkGroup;
+      groupIdSet: Set<string>;
+      members: WorkGroupMember[];
+      latestMs: number;
+    }>();
     const groupedSessionIds = new Set<string>();
+
+    const buildMemberFocus = (
+      session: TerminalSessionSummary,
+      bucket: SessionFilingBucket,
+    ): { focusInput: WorkGroupMemberFocusInput; isFailed: boolean; isNeedsYou: boolean } => {
+      const uiState = sessionCanonicalUiState(canonicalInputFromSummary(session));
+      const phase = uiState.phase;
+      const wake = scheduledWakeState(session.nextWakeAt, stallNowMs);
+      const isNeedsYou = phase === "needs_you" || sessionNeedsYou(session);
+      const isFailed = phase === "failed";
+      let seenFailure = false;
+      if (isFailed) {
+        const seenAt = workSeenAtBySessionId[session.id];
+        if (seenAt) {
+          const seenMs = Date.parse(seenAt);
+          let latestMs = Date.parse(session.startedAt);
+          for (const v of [session.lastActivityAt, session.endedAt, session.activityStatusChangedAt]) {
+            if (!v) continue;
+            const parsed = Date.parse(v);
+            if (Number.isFinite(parsed) && (!Number.isFinite(latestMs) || parsed > latestMs)) latestMs = parsed;
+          }
+          seenFailure = Number.isFinite(seenMs) && seenMs >= (Number.isFinite(latestMs) ? latestMs : 0);
+        }
+      }
+      const isStalledRunning =
+        (phase === "starting" || phase === "running")
+        && sessionTurnStallMs(session, stallNowMs) !== null;
+      const isOverdueWake =
+        wake === "overdue"
+        && (phase === "ready" || phase === "idle" || uiState.liveness === "pr_watch");
+      const holdsOut =
+        isNeedsYou
+        || phase === "stale"
+        || isStalledRunning
+        || isOverdueWake
+        || (isFailed && !seenFailure);
+      const isRunning =
+        !holdsOut
+        && (phase === "starting" || phase === "running" || bucket === "running" || Boolean(session.activePrWatch));
+      const isWaiting =
+        !holdsOut
+        && !isRunning
+        && (busySubagentParentIds.has(session.id) || wake === "pending");
+      return {
+        focusInput: {
+          id: session.id,
+          isRunning,
+          isWaiting,
+          holdsOut,
+          parentSessionId: sessionParentOrLauncherId(session),
+        },
+        isFailed,
+        isNeedsYou,
+      };
+    };
 
     const addMember = (member: WorkGroupMember) => {
       const g = member.session.workGroup;
@@ -4332,33 +4478,21 @@ export const SessionListPane = React.memo(function SessionListPane({
       if (member.nesting.excludedTopLevelIds.has(member.session.id)) return;
       groupedSessionIds.add(member.session.id);
       const ts = Date.parse(member.session.lastActivityAt ?? member.session.startedAt) || 0;
-      let bucket = groupsById.get(g.id);
+      const key = workGroupCanonicalKey(g) ?? g.id;
+      let bucket = groupsByKey.get(key);
       if (!bucket) {
         bucket = {
-          group: allWorkGroups.find((candidate) => candidate.id === g.id) ?? g,
+          canonicalKey: key,
+          group: allWorkGroups.find((candidate) => sameWorkGroup(candidate, g)) ?? g,
+          groupIdSet: new Set<string>(),
           members: [],
           latestMs: ts,
-          allFoldedBusy: true,
-          busyCount: 0,
         };
-        groupsById.set(g.id, bucket);
+        groupsByKey.set(key, bucket);
       }
+      bucket.groupIdSet.add(g.id);
       bucket.members.push(member);
-      if (member.foldedBusy) {
-        bucket.busyCount += 1;
-      } else {
-        bucket.allFoldedBusy = false;
-      }
       if (ts > bucket.latestMs) bucket.latestMs = ts;
-    };
-
-    const isMemberBusy = (session: TerminalSessionSummary, bucket: SessionFilingBucket): boolean => {
-      if (sessionNeedsYou(session)) return false;
-      return (
-        bucket === "running"
-        || busySubagentParentIds.has(session.id)
-        || Boolean(session.activePrWatch)
-      );
     };
 
     const collectLocalLanes = (lanesToScan: LaneSummary[]) => {
@@ -4371,6 +4505,7 @@ export const SessionListPane = React.memo(function SessionListPane({
           if (!session.workGroup) continue;
           if (unfilteredQuietBuckets.settled.has(session.id) || unfilteredQuietBuckets.snoozed.has(session.id)) continue;
           const bucket = sessionStatusBucket(session);
+          const focus = buildMemberFocus(session, bucket);
           addMember({
             session,
             lane,
@@ -4384,7 +4519,9 @@ export const SessionListPane = React.memo(function SessionListPane({
             machineMarker,
             nesting: workNesting,
             markNesting: unfilteredNesting,
-            foldedBusy: isMemberBusy(session, bucket),
+            focusInput: focus.focusInput,
+            isFailed: focus.isFailed,
+            isNeedsYou: focus.isNeedsYou,
           });
         }
       }
@@ -4401,6 +4538,7 @@ export const SessionListPane = React.memo(function SessionListPane({
           if (!session.workGroup) continue;
           const bucket = foreignBuckets.get(session.id) ?? sessionStatusBucket(session);
           if (bucket === "settled" || bucket === "snoozed") continue;
+          const focus = buildMemberFocus(session, bucket);
           addMember({
             session,
             lane,
@@ -4415,38 +4553,79 @@ export const SessionListPane = React.memo(function SessionListPane({
             machineMarker,
             nesting: entry.nesting,
             markNesting: entry.fullNesting,
-            foldedBusy: isMemberBusy(session, bucket),
+            focusInput: focus.focusInput,
+            isFailed: focus.isFailed,
+            isNeedsYou: focus.isNeedsYou,
           });
         }
       }
     };
 
-    // Focus Mode Option 1: collect BOTH main and busy-folded lanes together so
-    // a Workstream Group is NEVER split across Active and Working. Each member's
-    // busy state is evaluated on the member itself (not copied from the lane's
-    // shelf), so a resting group sharing a lane with an unrelated busy chat stays
-    // anchored upstairs; only groups whose own active members are 100% busy fold
-    // intact into Working.
+    // Focus Mode (Approach A1): collect BOTH main and busy-folded lanes together
+    // so a Workstream Group is NEVER split across Active and Working. Cross-lane
+    // and cross-machine coordinators with live subagents lift to Waiting, and
+    // finished subagents defer to their running/waiting coordinator, while
+    // independent Done peer chats keep the group anchored upstairs.
     collectLocalLanes(mainLanes);
     collectLocalLanes(workingShelfLanes);
     collectForeignRows(mainForeignRows);
     collectForeignRows(workingShelfForeignRows);
 
-    const allSorted = [...groupsById.values()].sort((a, b) => b.latestMs - a.latestMs);
+    // Busy sessions across the whole workspace (so a finished subagent in a
+    // group still recognizes a busy parent even if that parent isn't in the group).
+    const externalBusyIds = new Set<string>(busySubagentParentIds);
+    for (const session of clockSessions) {
+      if (sessionNeedsYou(session)) continue;
+      if (sessionStatusBucket(session) === "running" || Boolean(session.activePrWatch)) {
+        externalBusyIds.add(session.id);
+      } else if (scheduledWakeState(session.nextWakeAt, stallNowMs) === "pending") {
+        externalBusyIds.add(session.id);
+      }
+    }
+
+    const allSorted: WorkGroupBucket[] = [...groupsByKey.values()]
+      .map((entry) => {
+        const decision = evaluateWorkGroupFocus(
+          entry.members.map((m) => m.focusInput),
+          externalBusyIds,
+        );
+        let needsYouCount = 0;
+        let failedCount = 0;
+        for (const m of entry.members) {
+          if (m.isNeedsYou) needsYouCount += 1;
+          else if (m.isFailed) failedCount += 1;
+        }
+        return {
+          canonicalKey: entry.canonicalKey,
+          group: entry.group,
+          groupIds: [...entry.groupIdSet],
+          members: entry.members,
+          latestMs: entry.latestMs,
+          allFoldedBusy: decision.folds,
+          busyCount: decision.busyCount,
+          workingCount: decision.runningCount,
+          needsYouCount,
+          failedCount,
+        };
+      })
+      .sort((a, b) => b.latestMs - a.latestMs);
     const activeList: WorkGroupBucket[] = [];
     const workingList: WorkGroupBucket[] = [];
+    const workingSessionIds = new Set<string>();
     for (const bucket of allSorted) {
       if (foldBusyLanesActive && bucket.allFoldedBusy && bucket.members.length > 0) {
         workingList.push(bucket);
+        for (const member of bucket.members) workingSessionIds.add(member.session.id);
       } else {
         activeList.push(bucket);
       }
     }
-    return { list: allSorted, activeList, workingList, groupedSessionIds };
+    return { list: allSorted, activeList, workingList, groupedSessionIds, workingSessionIds };
   }, [
     activeFilterMachineId,
     allWorkGroups,
     busySubagentParentIds,
+    clockSessions,
     filingBucketsForForeignSessions,
     foldBusyLanesActive,
     mainForeignRows,
@@ -4454,13 +4633,29 @@ export const SessionListPane = React.memo(function SessionListPane({
     markersByLaneId,
     prsByLaneId,
     sessionsGroupedByLane,
+    stallNowMs,
     unfilteredNesting,
     unfilteredQuietBuckets.settled,
     unfilteredQuietBuckets.snoozed,
     workingShelfForeignRows,
     workingShelfLanes,
     workNesting,
+    workSeenAtBySessionId,
   ]);
+
+  const focusQueueCount = useWorkFocusQueueReport({
+    active: foldBusyLanesActive,
+    localSessions: allSessions,
+    localBuckets: focusQueueBuckets,
+    foreignRows: visibleForeignRows,
+    foldedForeignLaneIds,
+    filingBucketsFor: filingBucketsForForeignSessions,
+    foreignNesting: unfilteredForeignNestingByCompositeId,
+    seenAtBySessionId: workSeenAtBySessionId,
+    excludedSessionIds: workGroupBuckets.workingSessionIds,
+    nowMs: stallNowMs,
+    onChange: onFocusQueueChange,
+  });
 
   const renderedSessionIds = useMemo(() => {
     // Board first when it replaces the list wholesale: the ids downstream
@@ -4629,9 +4824,6 @@ export const SessionListPane = React.memo(function SessionListPane({
     workNesting.excludedTopLevelIds,
   ]);
 
-  const hasWorkGroupDragPayload = (dt: DataTransfer): boolean =>
-    dt.types.includes(WORK_GROUP_SESSION_DND_MIME) || dt.types.includes(WORK_GROUP_LANE_DND_MIME);
-
   const assignWorkGroupTargets = useCallback(
     (sessionIds: readonly string[], targetGroup: SessionWorkGroup | null) => {
       const routable: Array<{ sessionId: string; binding: OpenProjectBinding | null }> = [];
@@ -4668,35 +4860,69 @@ export const SessionListPane = React.memo(function SessionListPane({
     [allSessionBindingsById, foreignRowBySessionId, refreshRemoteBindings],
   );
 
+  const sessionLabelById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const session of allSessionsUnfiltered) {
+      map.set(session.id, primarySessionLabel(session));
+    }
+    for (const row of foreignRows) {
+      for (const session of row.sessions) {
+        map.set(session.id, primarySessionLabel(session));
+      }
+    }
+    return map;
+  }, [allSessionsUnfiltered, foreignRows]);
+
+  const openNewWorkGroupFromDrop = useCallback(
+    (targetSessionIds: readonly string[], draggedSessionIds: readonly string[], suggestedName: string) => {
+      const combinedIds = Array.from(new Set([...targetSessionIds, ...draggedSessionIds]));
+      if (combinedIds.length < 2) return;
+      const memberLabels = combinedIds.map((id) => sessionLabelById.get(id) ?? id);
+      setPendingNewGroupDraft({
+        sessionIds: combinedIds,
+        memberLabels,
+        suggestedName: suggestedName.trim(),
+      });
+    },
+    [sessionLabelById],
+  );
+
+  const handleDropOnSessionCard = useCallback(
+    (targetSession: TerminalSessionSummary, event: React.DragEvent) => {
+      if (!hasWorkGroupDragMime(event.dataTransfer)) return;
+      const payload = readWorkGroupDropPayload(event.dataTransfer) ?? getActiveWorkGroupDrag();
+      setDragOverGroupId(null);
+      setDragOverLaneKey(null);
+      clearWorkGroupDrag();
+      if (!payload || payload.sessionIds.length === 0) return;
+      const targetGroupKey = workGroupCanonicalKey(targetSession.workGroup) ?? targetSession.workGroup?.id ?? null;
+      const kind = resolveWorkGroupDropKind(payload, [targetSession.id], targetGroupKey);
+      if (!kind) return;
+      if (kind === "add" && targetSession.workGroup) {
+        const canonicalTargetGroup = allWorkGroups.find((g) => sameWorkGroup(g, targetSession.workGroup)) ?? targetSession.workGroup;
+        assignWorkGroupTargets(payload.sessionIds, canonicalTargetGroup);
+        return;
+      }
+      const targetLane = foreignRowBySessionId.get(targetSession.id)?.lane ?? laneById.get(targetSession.laneId) ?? null;
+      const suggestedName = primarySessionLabel(targetSession) || (targetLane ? laneDisplayName(targetLane) : "");
+      openNewWorkGroupFromDrop([targetSession.id], payload.sessionIds, suggestedName);
+    },
+    [allWorkGroups, assignWorkGroupTargets, foreignRowBySessionId, laneById, openNewWorkGroupFromDrop],
+  );
+
   const handleDropOnWorkGroup = (event: React.DragEvent, targetGroup: SessionWorkGroup | null) => {
-    if (!hasWorkGroupDragPayload(event.dataTransfer)) return;
+    if (!hasWorkGroupDragMime(event.dataTransfer)) return;
     event.preventDefault();
     event.stopPropagation();
+    const payload = readWorkGroupDropPayload(event.dataTransfer) ?? getActiveWorkGroupDrag();
     setDragOverGroupId(null);
+    setDragOverLaneKey(null);
+    clearWorkGroupDrag();
 
-    const laneRaw = event.dataTransfer.getData(WORK_GROUP_LANE_DND_MIME);
-    if (laneRaw) {
-      try {
-        const payload = JSON.parse(laneRaw) as WorkGroupLaneDragPayload;
-        if (!Array.isArray(payload?.sessionIds) || payload.sessionIds.length === 0) return;
-        if ((payload.currentGroupId ?? null) === (targetGroup?.id ?? null)) return;
-        assignWorkGroupTargets(payload.sessionIds, targetGroup);
-      } catch {
-        // Ignore malformed drop payloads.
-      }
-      return;
-    }
-
-    const raw = event.dataTransfer.getData(WORK_GROUP_SESSION_DND_MIME);
-    if (!raw) return;
-    try {
-      const payload = JSON.parse(raw) as WorkGroupDragPayload;
-      if (!payload?.sessionId) return;
-      if ((payload.currentGroupId ?? null) === (targetGroup?.id ?? null)) return;
-      assignWorkGroupTargets([payload.sessionId], targetGroup);
-    } catch {
-      // Ignore malformed drop payloads.
-    }
+    if (!payload || payload.sessionIds.length === 0) return;
+    const targetGroupKey = targetGroup ? (workGroupCanonicalKey(targetGroup) ?? targetGroup.id) : null;
+    if ((payload.currentGroupId ?? null) === targetGroupKey) return;
+    assignWorkGroupTargets(payload.sessionIds, targetGroup);
   };
 
   const renderWorkGroups = (
@@ -4706,10 +4932,9 @@ export const SessionListPane = React.memo(function SessionListPane({
     if (groups.length === 0) return null;
     return (
       <div className="flex flex-col gap-3" data-testid={testId}>
-        {groups.map(({ group, members, busyCount, allFoldedBusy }) => {
+        {groups.map(({ canonicalKey, group, groupIds, members, workingCount, needsYouCount, failedCount }) => {
           const sectionKey = `work-group:${group.id}`;
           const collapsed = workCollapsedSectionIds.includes(sectionKey);
-          const diffs = computeWorkGroupDifferences(members);
           const groupAccent = resolveWorkGroupAccentColor(group.color);
           const isDragOver = dragOverGroupId === group.id;
 
@@ -4739,7 +4964,7 @@ export const SessionListPane = React.memo(function SessionListPane({
               showLaneIdentity,
               lanePr: member.lanePr,
               lanePrs: member.lanePrs,
-              machineMarker: diffs.diffMachine ? member.machineMarker : null,
+              machineMarker: member.machineMarker,
               nesting: member.nesting,
               markNesting: member.markNesting,
               subagentMark: subs?.length
@@ -4750,14 +4975,16 @@ export const SessionListPane = React.memo(function SessionListPane({
 
           return (
             <div
-              key={group.id}
+              key={canonicalKey}
               data-testid={`work-group-${group.id}`}
               className={cn(
                 "flex flex-col gap-1 rounded-lg transition-colors",
                 isDragOver && "bg-[color-mix(in_srgb,var(--color-accent)_10%,transparent)] ring-1 ring-[color-mix(in_srgb,var(--color-accent)_50%,transparent)]",
               )}
               onDragOver={(event) => {
-                if (!hasWorkGroupDragPayload(event.dataTransfer)) return;
+                if (!hasWorkGroupDragMime(event.dataTransfer)) return;
+                const activeDrag = getActiveWorkGroupDrag();
+                if (activeDrag?.currentGroupId && (activeDrag.currentGroupId === canonicalKey || groupIds.includes(activeDrag.currentGroupId))) return;
                 event.preventDefault();
                 event.dataTransfer.dropEffect = "move";
                 if (dragOverGroupId !== group.id) setDragOverGroupId(group.id);
@@ -4792,18 +5019,42 @@ export const SessionListPane = React.memo(function SessionListPane({
                 )}
                 <WorkGroupGlyph icon={group.icon} color={group.color} size={13} />
                 <span className="min-w-0 flex-1 truncate">{group.name}</span>
-                {diffs.singleMachineLabel ? (
-                  <span className="shrink-0 rounded bg-amber-400/10 px-1.5 py-px text-[9.5px] font-medium text-amber-300/90">
-                    {diffs.singleMachineLabel}
+                {isDragOver ? (
+                  <span className="shrink-0 rounded bg-[color-mix(in_srgb,var(--color-accent)_18%,transparent)] px-1.5 py-px text-[9.5px] font-medium text-[var(--color-accent)]">
+                    Move here
                   </span>
-                ) : null}
-                {foldBusyLanesActive && busyCount > 0 && !allFoldedBusy ? (
+                ) : collapsed ? (
                   <span
-                    className="inline-flex shrink-0 items-center gap-1 rounded bg-sky-400/10 px-1.5 py-px text-[9.5px] font-medium text-sky-300/90"
-                    title={`${busyCount} of ${members.length} ${busyCount === 1 ? "chat is" : "chats are"} running; group stays anchored while siblings need attention`}
+                    className="inline-flex shrink-0 items-center gap-2 font-mono text-[10px] font-medium tabular-nums"
+                    data-testid={`work-group-collapsed-status-${group.id}`}
                   >
-                    <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-sky-400" />
-                    {busyCount}
+                    {failedCount > 0 ? (
+                      <span
+                        className="inline-flex items-center gap-0.5 text-[var(--color-danger)]"
+                        title={`${failedCount} failed`}
+                      >
+                        <X size={9} weight="bold" aria-hidden />
+                        {failedCount}
+                      </span>
+                    ) : null}
+                    {needsYouCount > 0 ? (
+                      <span
+                        className="inline-flex items-center gap-1 text-[var(--color-warning)]"
+                        title={`${needsYouCount} ${needsYouCount === 1 ? "needs" : "need"} you`}
+                      >
+                        <Circle size={6.5} weight="fill" aria-hidden />
+                        {needsYouCount}
+                      </span>
+                    ) : null}
+                    {workingCount > 0 ? (
+                      <span
+                        className="inline-flex items-center gap-0.5 text-[var(--color-info)]"
+                        title={`${workingCount} working`}
+                      >
+                        <CircleDashed size={11} weight="bold" aria-hidden />
+                        {workingCount}
+                      </span>
+                    ) : null}
                   </span>
                 ) : null}
                 <span className="shrink-0 font-mono text-[10px] font-medium tabular-nums text-muted-fg/60">
@@ -4839,13 +5090,16 @@ export const SessionListPane = React.memo(function SessionListPane({
                           <div
                             draggable={clusterDraggable}
                             onDragStart={clusterDraggable ? (event) => {
+                              const sessionIds = cluster.items.map((m) => m.session.id);
                               const payload: WorkGroupLaneDragPayload = {
-                                sessionIds: cluster.items.map((m) => m.session.id),
-                                currentGroupId: group.id,
+                                sessionIds,
+                                currentGroupId: canonicalKey,
                               };
                               event.dataTransfer.setData(WORK_GROUP_LANE_DND_MIME, JSON.stringify(payload));
+                              startWorkGroupDrag({ sessionIds, currentGroupId: canonicalKey });
                               event.dataTransfer.effectAllowed = "move";
                             } : undefined}
+                            onDragEnd={clusterDraggable ? () => clearWorkGroupDrag() : undefined}
                             className={cn(
                               "flex items-center gap-1.5 px-1.5 py-0.5 text-[10.5px] font-medium text-muted-fg/75",
                               clusterDraggable && "cursor-grab active:cursor-grabbing",
@@ -5012,8 +5266,9 @@ export const SessionListPane = React.memo(function SessionListPane({
           dragOverGroupId === UNGROUPED_WORK_GROUP_KEY && "bg-fg/[0.04] ring-1 ring-dashed ring-fg/20",
         )}
         onDragOver={(event) => {
-          if (workGroupBuckets.list.length === 0) return;
-          if (!hasWorkGroupDragPayload(event.dataTransfer)) return;
+          const activeDrag = getActiveWorkGroupDrag();
+          if (!activeDrag?.currentGroupId) return;
+          if (!hasWorkGroupDragMime(event.dataTransfer)) return;
           event.preventDefault();
           event.dataTransfer.dropEffect = "move";
           if (dragOverGroupId !== UNGROUPED_WORK_GROUP_KEY) setDragOverGroupId(UNGROUPED_WORK_GROUP_KEY);
@@ -5025,9 +5280,17 @@ export const SessionListPane = React.memo(function SessionListPane({
         }}
         onDrop={(event) => handleDropOnWorkGroup(event, null)}
       >
-        {workGroupBuckets.list.length > 0 && ungroupedMainLaneItems.length > 0 ? (
-          <div className={cn("px-1.5 text-[9.5px] font-semibold uppercase tracking-[0.08em] text-muted-fg/45")}>
-            Ungrouped
+        {activeWorkGroupDrag?.currentGroupId ? (
+          <div
+            data-testid="work-ungroup-drop-zone"
+            className={cn(
+              "mx-1 flex items-center justify-center rounded-lg border border-dashed px-2 py-1.5 text-[10.5px] font-medium transition-colors",
+              dragOverGroupId === UNGROUPED_WORK_GROUP_KEY
+                ? "border-[color-mix(in_srgb,var(--color-accent)_60%,transparent)] bg-[color-mix(in_srgb,var(--color-accent)_10%,transparent)] text-fg"
+                : "border-fg/[0.14] bg-fg/[0.02] text-muted-fg/75",
+            )}
+          >
+            Drop here to ungroup
           </div>
         ) : null}
         {renderSharedBranchClusters(
@@ -5756,7 +6019,7 @@ export const SessionListPane = React.memo(function SessionListPane({
               {activeWorkSessionFilterLabels(
                 workSessionFilters,
                 (machineId) => machineFilterOptions.find((machine) => machine.id === machineId)?.name ?? UNAVAILABLE_MACHINE_NAME,
-                (groupId) => allWorkGroups.find((group) => group.id === groupId)?.name ?? groupId,
+                (groupId) => allWorkGroups.find((group) => group.id === groupId || workGroupCanonicalKey(group) === groupId)?.name ?? groupId,
               ).join(" · ")}
             </div>
             <button
@@ -5854,13 +6117,15 @@ export const SessionListPane = React.memo(function SessionListPane({
         onClose={() => setGroupContextMenu(null)}
         onEdit={(group) => setEditingWorkGroup(group)}
         onSettleGroup={(group) => {
-          const entry = workGroupBuckets.list.find((g) => g.group.id === group.id);
+          const entry = workGroupBuckets.list.find((g) => sameWorkGroup(g.group, group));
           if (!entry?.members.length) return;
           void settleSessions(entry.members.map((m) => m.session));
         }}
         onDissolve={(group) => {
-          const targets = bindingsOwningWorkGroup(group.id);
-          void dissolveWorkGroupAcrossTargets(group.id, targets).then(() => {
+          const entry = workGroupBuckets.list.find((g) => sameWorkGroup(g.group, group));
+          const ids = entry?.groupIds.length ? entry.groupIds : [group.id];
+          const targets = bindingsOwningWorkGroup(group);
+          void Promise.all(ids.map((id) => dissolveWorkGroupAcrossTargets(id, targets))).then(() => {
             refreshRemoteBindings(targets);
           });
         }}
@@ -5871,14 +6136,39 @@ export const SessionListPane = React.memo(function SessionListPane({
         initialGroup={editingWorkGroup}
         onClose={() => setEditingWorkGroup(null)}
         onSubmit={(updated) => {
-          const targets = bindingsOwningWorkGroup(updated.id);
-          void updateWorkGroupAcrossTargets(
-            updated.id,
-            { name: updated.name, icon: updated.icon ?? null, color: updated.color ?? null },
-            targets,
+          const previous = editingWorkGroup;
+          const entry = previous
+            ? workGroupBuckets.list.find((g) => sameWorkGroup(g.group, previous))
+            : null;
+          const ids = entry?.groupIds.length ? entry.groupIds : [updated.id];
+          if (ids.length > 1 && entry?.members.length) {
+            // Self-heal legacy split cross-machine group ids onto the single canonical group.
+            assignWorkGroupTargets(entry.members.map((m) => m.session.id), updated);
+            return;
+          }
+          const targets = bindingsOwningWorkGroup(previous ?? updated);
+          void Promise.all(
+            ids.map((id) => updateWorkGroupAcrossTargets(
+              id,
+              { name: updated.name, icon: updated.icon ?? null, color: updated.color ?? null },
+              targets,
+            )),
           ).then(() => {
             refreshRemoteBindings(targets);
           });
+        }}
+      />
+      <WorkGroupEditDialog
+        open={Boolean(pendingNewGroupDraft)}
+        mode="create"
+        initialGroup={null}
+        suggestedName={pendingNewGroupDraft?.suggestedName ?? null}
+        memberLabels={pendingNewGroupDraft?.memberLabels}
+        onClose={() => setPendingNewGroupDraft(null)}
+        onSubmit={(created) => {
+          const draft = pendingNewGroupDraft;
+          if (!draft) return;
+          assignWorkGroupTargets(draft.sessionIds, created);
         }}
       />
       {!boardReplacesList && boardElement && boardHost ? createPortal(boardElement, boardHost) : null}

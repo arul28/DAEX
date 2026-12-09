@@ -78,10 +78,17 @@ export function useWorkLaneReorder(
         if (!event.dataTransfer.types.includes(ADE_WORK_LANE_DND_MIME)) return;
         const movedLaneId = draggedLaneIdRef.current;
         if (!movedLaneId || movedLaneId === laneId || !canDropLane(movedLaneId, laneId)) return;
+        const rect = event.currentTarget.getBoundingClientRect();
+        const ratio = rect.height > 0 ? (event.clientY - rect.top) / rect.height : 0.5;
+        // Top/bottom 28% reorders before/after; middle 44% yields to Workstream Group drop.
+        if (ratio >= 0.28 && ratio <= 0.72) {
+          setLaneDrop((previous) => (previous?.laneId === laneId ? null : previous));
+          setLaneAutoScrollVelocity(0);
+          return;
+        }
         event.preventDefault();
         event.dataTransfer.dropEffect = "move";
-        const rect = event.currentTarget.getBoundingClientRect();
-        const edge = event.clientY < rect.top + rect.height / 2 ? "before" : "after";
+        const edge = ratio < 0.28 ? "before" : "after";
         setLaneDrop((previous) =>
           previous?.laneId === laneId && previous.edge === edge ? previous : { laneId, edge });
 

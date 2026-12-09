@@ -21,6 +21,7 @@ import {
   GridFour,
   PaperPlaneTilt,
   PencilSimple,
+  Plus,
   Tag,
   TreeStructure,
   UsersThree,
@@ -86,8 +87,18 @@ import {
   buildSessionLivingBrief,
   classifyMergedPrFollowUp,
   isLaneStatusDirty,
+  workGroupCanonicalKey,
 } from "../../../shared/workGroups";
-import { WORK_GROUP_SESSION_DND_MIME } from "./WorkGroupUi";
+import {
+  WORK_GROUP_SESSION_DND_MIME,
+  WorkGroupGlyph,
+  clearWorkGroupDrag,
+  getActiveWorkGroupDrag,
+  hasWorkGroupDragMime,
+  readWorkGroupDropPayload,
+  resolveWorkGroupDropKind,
+  startWorkGroupDrag,
+} from "./WorkGroupUi";
 import { ToolLogo } from "./ToolLogos";
 import { useTurnStallClock } from "../../lib/useTurnStallClock";
 import { HarnessLogo } from "../shared/HarnessLogo";
@@ -639,6 +650,8 @@ type SessionCardProps = {
   }>;
   /** Quick triage callback offered inside the Living Brief hover card on clean merged PRs. */
   onQuickSettle?: () => void;
+  /** Drop handler for grouping a dragged session/lane directly onto this row. */
+  onWorkGroupDrop?: (targetSession: TerminalSessionSummary, event: React.DragEvent) => void;
   /**
    * Drop the status WORD from the row face, keeping the slot's hover actions.
    *
@@ -735,9 +748,11 @@ function SessionCardInner({
   laneNoteTitle = null,
   nestedSubagents,
   onQuickSettle,
+  onWorkGroupDrop,
   activeProjectRoot,
   projectBinding,
 }: SessionCardInnerProps) {
+  const [groupDropKind, setGroupDropKind] = React.useState<"create" | "add" | null>(null);
   // Set while a send wakes this chat's sleeping cloud computer: when the wake
   // started (ISO). A string per card, so a mark on another row re-renders nothing here.
   const markedWakingSince = useRootAppStore((state) => state.cloudWakingSinceBySessionId[sessionProp.id] ?? null);
@@ -1973,8 +1988,10 @@ function SessionCardInner({
           : "[content-visibility:auto] [contain-intrinsic-size:auto_78px]",
         disabledReason && "opacity-60",
         needsYouJustChanged && "motion-safe:animate-[ade-session-needs-you_900ms_ease-out_1]",
+        groupDropKind && "rounded-lg bg-[color-mix(in_srgb,var(--color-accent)_10%,transparent)] ring-1 ring-[color-mix(in_srgb,var(--color-accent)_65%,transparent)]",
       )}
       data-needs-you-pulse={needsYouJustChanged ? "true" : undefined}
+      data-group-drop-target={groupDropKind ?? undefined}
       data-onboarding-anchor={canonicalPhase === "needs_you" ? "needs-you" : undefined}
       // Stable row anchor. ADE Web mounts this same component and has to locate
       // the row from outside React — for its coarse-pointer styling and for the
@@ -2001,14 +2018,20 @@ function SessionCardInner({
       }}
       draggable={!disabledReason}
       onDragStart={(event) => {
+        hoverCard.close();
         // Source for the Cursor-style work grid: drop onto a session / the work
         // area to add this chat or CLI session to a grid.
         event.dataTransfer.setData(GRID_SESSION_DND_MIME, session.id);
+        const currentGroupKey = workGroupCanonicalKey(session.workGroup) ?? session.workGroup?.id ?? null;
         // Source for Workstream Group drop targets in the sidebar.
         event.dataTransfer.setData(WORK_GROUP_SESSION_DND_MIME, JSON.stringify({
           sessionId: session.id,
-          currentGroupId: session.workGroup?.id ?? null,
+          currentGroupId: currentGroupKey,
         }));
+        startWorkGroupDrag({
+          sessionIds: [session.id],
+          currentGroupId: currentGroupKey,
+        });
         // Dropped on a composer, the row becomes an @-mention of itself.
         event.dataTransfer.setData(CHAT_MENTION_DND_MIME, JSON.stringify({
           kind: isChatToolType(session.toolType) ? "chat" : "terminal",
@@ -2017,8 +2040,68 @@ function SessionCardInner({
         }));
         event.dataTransfer.effectAllowed = "copyMove";
       }}
+      onDragEnd={() => {
+        clearWorkGroupDrag();
+        if (groupDropKind !== null) setGroupDropKind(null);
+      }}
+      onDragOver={(event) => {
+        if (!onWorkGroupDrop || disabledReason || !hasWorkGroupDragMime(event.dataTransfer)) return;
+        const targetGroupKey = workGroupCanonicalKey(session.workGroup) ?? session.workGroup?.id ?? null;
+        const kind = resolveWorkGroupDropKind(
+          getActiveWorkGroupDrag(),
+          [session.id],
+          targetGroupKey,
+        );
+        if (!kind) {
+          if (groupDropKind !== null) setGroupDropKind(null);
+          return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+        event.dataTransfer.dropEffect = "move";
+        if (groupDropKind !== kind) setGroupDropKind(kind);
+      }}
+      onDragLeave={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+          if (groupDropKind !== null) setGroupDropKind(null);
+        }
+      }}
+      onDrop={(event) => {
+        if (!onWorkGroupDrop || disabledReason || !hasWorkGroupDragMime(event.dataTransfer)) return;
+        const payload = readWorkGroupDropPayload(event.dataTransfer) ?? getActiveWorkGroupDrag();
+        const targetGroupKey = workGroupCanonicalKey(session.workGroup) ?? session.workGroup?.id ?? null;
+        const kind = resolveWorkGroupDropKind(
+          payload,
+          [session.id],
+          targetGroupKey,
+        );
+        setGroupDropKind(null);
+        if (!kind) return;
+        event.preventDefault();
+        event.stopPropagation();
+        onWorkGroupDrop(session, event);
+      }}
     >
       {row}
+      {groupDropKind ? (
+        <div
+          aria-hidden
+          data-testid="session-group-drop-hint"
+          className="pointer-events-none absolute right-2 top-1.5 z-20 inline-flex max-w-[85%] items-center gap-1 rounded-md border border-[color-mix(in_srgb,var(--color-accent)_55%,transparent)] bg-[var(--color-surface)]/95 px-1.5 py-0.5 text-[10px] font-medium text-fg shadow-sm backdrop-blur-sm"
+        >
+          {groupDropKind === "add" && session.workGroup ? (
+            <>
+              <WorkGroupGlyph icon={session.workGroup.icon} color={session.workGroup.color} size={11} />
+              <span className="truncate">Add to {session.workGroup.name}</span>
+            </>
+          ) : (
+            <>
+              <Plus size={10} weight="bold" className="shrink-0 text-[var(--color-accent)]" />
+              <span className="truncate">New group</span>
+            </>
+          )}
+        </div>
+      ) : null}
       {hoverCard.anchor ? (() => {
         const livingBrief = buildSessionLivingBrief({
           session,

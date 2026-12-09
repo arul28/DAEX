@@ -103182,6 +103182,31 @@ ${schedule.prompt}`
         return null;
       }
     },
+    /**
+     * Workstream Group to propagate when this chat spawns a child on another
+     * machine (`machines.call`). Returns `{ group, createdForParent }` so the
+     * caller can persist a newly minted group on the parent only once the
+     * remote spawn succeeds.
+     */
+    planWorkGroupForRemoteChild: (
+      sessionId: string,
+    ): { group: import("../../../shared/workGroups").SessionWorkGroup; createdForParent: boolean } | null => {
+      const parentManaged = managedSessions.get(sessionId);
+      if (parentManaged?.session.identityKey || parentManaged?.session.surface === "automation") {
+        return null;
+      }
+      const parentRow = sessionService.get(sessionId);
+      if (!parentRow) return null;
+      if (parentRow.workGroup) return { group: parentRow.workGroup, createdForParent: false };
+      if (sessionService.isManuallyUngrouped?.(parentRow.id)) return null;
+      const groupName = (parentRow.title || parentRow.laneName || "Workstream").trim().slice(0, 80);
+      const autoGroup = normalizeSessionWorkGroup({
+        id: createSessionWorkGroupId(groupName),
+        name: groupName,
+        icon: "layers",
+      });
+      return autoGroup ? { group: autoGroup, createdForParent: true } : null;
+    },
     getSessionCapabilities,
     reserveAgentSpawn,
     releaseAllDraftWarmups,

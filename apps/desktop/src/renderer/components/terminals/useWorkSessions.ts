@@ -6,7 +6,7 @@ import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import type { AgentChatSession, LaneSummary, TerminalSessionSummary } from "../../../shared/types";
 import { logRendererDebugEvent } from "../../lib/debugLog";
 import { nextScheduledWakeDeadlineMs, scheduledWakeState } from "../../../shared/sessionStatusPresentation";
-import { parentsWithBusySubagents } from "../../../shared/sessionSpawnNesting";
+import { parentsWithAnyBusySubagents } from "../../../shared/sessionSpawnNesting";
 import type { WorkBoardColumn } from "../../../shared/types/chat";
 import { machineIdForBinding } from "../../../shared/machineIdentity";
 import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
@@ -436,7 +436,7 @@ export function appendForeignMachinesToBoard(args: {
       settledFiltered: partitioned.settledFiltered,
       snoozedFiltered: partitioned.snoozedFiltered,
       laneWaitingReason: machine.laneWaitingReason,
-      busySubagentParentIds: parentsWithBusySubagents(machine.rosterSessions, args.nowMs),
+      busySubagentParentIds: parentsWithAnyBusySubagents(machine.rosterSessions, args.nowMs),
       nowMs: args.nowMs,
     });
     for (const column of Object.keys(buckets) as WorkBoardColumn[]) {
@@ -2749,7 +2749,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       settledFiltered,
       snoozedFiltered,
       laneWaitingReason: (laneId) => lanePrWaitingReason(boundMachineLanePrs(prsByLaneId, laneId)),
-      busySubagentParentIds: parentsWithBusySubagents(allKnownSessions, filingNowMs),
+      busySubagentParentIds: parentsWithAnyBusySubagents(allKnownSessions, filingNowMs),
       nowMs: filingNowMs,
     }),
     [

@@ -228,6 +228,7 @@ import {
   AGENT_REMOTE_MACHINE_METHODS,
   MAX_FOREIGN_CALLER_HANDLERS,
   childParentSlot,
+  childWorkGroupSlot,
   createdChatSessionId,
   extractRemoteChildSpawnSummary,
   omitRemoteCaller,
@@ -5152,7 +5153,7 @@ export function createMultiProjectRpcRequestHandler(
       const located = callerChat
         ? await options.crossScopeChats?.locateChat(callerChat, { boot: false }).catch(() => null) ?? null
         : null;
-      const forwardParams = isRecord(requestParams.params) ? omitProjectId(requestParams.params) : {};
+      let forwardParams = isRecord(requestParams.params) ? omitProjectId(requestParams.params) : {};
       // Take over / hand back: a tool the person holds is refused to the
       // chat's agent on another machine too, before the call leaves here.
       const toolCall = callerChat ? forwardedToolAction(forwardMethod, forwardParams) : null;
@@ -5168,6 +5169,21 @@ export function createMultiProjectRpcRequestHandler(
       // back with every report; only that report is accepted here.
       const startsOwnChild = Boolean(callerChat && parentSlot?.read() === callerChat);
       const wakeToken = startsOwnChild ? randomBytes(24).toString("base64url") : null;
+      // Propagate the parent's Workstream Group (or auto-plan one for a
+      // cross-machine spawn) so parent and remote child share the exact same
+      // group id instead of splitting into duplicate groups.
+      const workGroupSlot = startsOwnChild ? childWorkGroupSlot(forwardMethod, forwardParams) : null;
+      const plannedRemoteWorkGroup =
+        startsOwnChild && callerChat && workGroupSlot && !workGroupSlot.read()
+          ? (located?.runtime.agentChatService?.planWorkGroupForRemoteChild?.(callerChat)
+              ?? (() => {
+                const existingGroup = located?.runtime.sessionService.get(callerChat)?.workGroup ?? null;
+                return existingGroup ? { group: existingGroup, createdForParent: false } : null;
+              })())
+          : null;
+      if (plannedRemoteWorkGroup && workGroupSlot) {
+        forwardParams = workGroupSlot.write(plannedRemoteWorkGroup.group);
+      }
       // A shell, device, screen or App Control session this chat drives there.
       const remoteWorkKind = callerChat ? remoteWorkCallKind(forwardMethod, forwardParams) : null;
       // The caller's "tool in use" mark (`sessionToolUseRecord.ts`): a chat, or
@@ -5263,6 +5279,9 @@ export function createMultiProjectRpcRequestHandler(
         // A child this chat started there: remember it, so that machine's
         // report of its finished turns is accepted here and nowhere else.
         const childSessionId = startsOwnChild ? createdChatSessionId(answer.result) : null;
+        if (callerChat && childSessionId && plannedRemoteWorkGroup?.createdForParent) {
+          located?.runtime.sessionService.setWorkGroup(callerChat, plannedRemoteWorkGroup.group);
+        }
         if (callerChat && wakeToken && childSessionId) {
           options.crossScopeChats?.recordRemoteChild({
             parentChatSessionId: callerChat,
