@@ -668,10 +668,11 @@ final class ChatThreadEngineTests: XCTestCase {
   }
 
   func testOutOfOrderEnvelopeRefoldsFromZero() async {
-    // Sequence 10 stamped before everything else: the transcript re-sorts.
+    // Sequence 3 arriving after sequence 6: sequence-first ordering re-sorts
+    // the transcript and forces a full fold from zero.
     let result = await foldAfter(
-      [user(1, "q", at: 100), text(2, "a", item: "msg-a", at: 101), toolCall(3, item: "t1"), toolResult(4, item: "t1")],
-      live: [[toolCall(10, item: "t0")]]
+      [user(1, "q", at: 100), text(2, "a", item: "msg-a", at: 101), toolCall(5, item: "t1"), toolResult(6, item: "t1")],
+      live: [[toolCall(3, item: "t0")]]
     )
     await assertFullFold(result.engine)
   }
@@ -796,8 +797,8 @@ final class ChatThreadEngineTests: XCTestCase {
       WorkChatEnvelope(sessionId: sessionId, timestamp: at, sequence: sequence, event: event)
     }
     let transcript = [
-      envelope(1, timestamp(5), .assistantText(text: "later", turnId: "turn-1", itemId: "b")),
-      envelope(2, timestamp(1), .assistantText(text: "earlier", turnId: "turn-1", itemId: "a")),
+      envelope(2, timestamp(5), .assistantText(text: "later", turnId: "turn-1", itemId: "b")),
+      envelope(1, timestamp(1), .assistantText(text: "earlier", turnId: "turn-1", itemId: "a")),
     ]
     var fold = ChatThreadTimelineFold()
     let snapshot = fold.snapshot(transcript: transcript, artifacts: [], localEchoMessages: [], usageLimitTurnId: nil)

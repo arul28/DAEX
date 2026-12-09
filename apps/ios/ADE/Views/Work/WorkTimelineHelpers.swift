@@ -740,10 +740,12 @@ func workChatIsStreaming(
   transcriptIndicatesActiveTurn: Bool,
   liveTurnActiveHint: Bool? = nil,
   transcriptLatestTurnEnded: Bool = false,
-  rowEndedAfterLatestTranscript: Bool = false
+  rowEndedAfterLatestTranscript: Bool = false,
+  optimisticSendInFlight: Bool = false
 ) -> Bool {
   guard isLive else { return false }
   if sessionStatus == "ended" { return false }
+  if optimisticSendInFlight { return true }
   if rowEndedAfterLatestTranscript { return false }
   if liveTurnActiveHint == false { return false }
   if transcriptIndicatesActiveTurn { return true }

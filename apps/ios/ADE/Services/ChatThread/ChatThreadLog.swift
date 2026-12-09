@@ -212,6 +212,13 @@ extension ChatThreadEngine {
         // A silent background wake (a settled reaction) draws nothing until the
         // host promotes it, so its `started` must not raise the working hint.
         hostTurnActiveHint = turnStatus == .started && event.envelope.statusSilentTurn != true
+      case .userMessage:
+        // A live user prompt starts a turn immediately — keep the working
+        // indicator up across pre-turn warnings/info until `status.started` or
+        // `done` lands.
+        if event.envelope.userMessageAdeReason != "cto_reaction_wake" {
+          hostTurnActiveHint = true
+        }
       case .done:
         hostTurnActiveHint = false
       default:

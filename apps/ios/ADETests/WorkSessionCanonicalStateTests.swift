@@ -1306,8 +1306,74 @@ final class WorkSessionCanonicalStateTests: XCTestCase {
       now: now
     )
     XCTAssertEqual(quietPresentation.sessionGroups.count, 1)
-    guard let quietGroup = quietPresentation.sessionGroups.first else { return }
+    let quietGroup = quietPresentation.sessionGroups.first!
     XCTAssertTrue(quietGroup.isQuiet)
     XCTAssertFalse(quietGroup.isHeaderless)
+  }
+
+  func testStreamingTextMergePreservesShortRepeatedTokensAndSequenceOrder() {
+    // Adjacent tokens in JSON/JS scenes and Markdown must never have 1-char overlaps eaten.
+    XCTAssertEqual(mergeWorkStreamingText("{\"a\": 1}", "\n}"), "{\"a\": 1}\n}")
+    XCTAssertEqual(mergeWorkStreamingText("foo}", "}"), "foo}}")
+    XCTAssertEqual(mergeWorkStreamingText("line 1\n", "\nline 2"), "line 1\n\nline 2")
+    XCTAssertEqual(mergeWorkStreamingText("How does the *", "*PR follow"), "How does the **PR follow")
+    XCTAssertEqual(mergeWorkStreamingText("waiting: nul", "l"), "waiting: null")
+    XCTAssertEqual(mergeWorkStreamingText("count: 10", "0"), "count: 100")
+
+    // Genuine >=24-char multi-word replay suffix still collapses without duplicating.
+    let repeatedSentence = "This is a repeated streaming sentence from a replay."
+    XCTAssertEqual(
+      mergeWorkStreamingText("Intro. " + repeatedSentence, repeatedSentence),
+      "Intro. " + repeatedSentence
+    )
+
+    // Sequence-first transcript merge never lets timestamp skew splice scene JS into prose.
+    let sceneChunk = WorkChatEnvelope(
+      sessionId: "s-1",
+      timestamp: "2026-12-08T20:32:01.900Z",
+      sequence: 10,
+      event: .assistantText(text: "```scene\n{ prState: null }\n```\n", turnId: "t-1", itemId: nil)
+    )
+    let proseChunk = WorkChatEnvelope(
+      sessionId: "s-1",
+      timestamp: "2026-12-08T20:32:01.100Z",
+      sequence: 11,
+      event: .assistantText(text: "2. How does the **PR follow-up** feel?", turnId: "t-1", itemId: nil)
+    )
+    let merged = mergeWorkChatTranscripts(base: [], live: [proseChunk, sceneChunk])
+    XCTAssertEqual(merged.map(\.sequence), [10, 11])
+  }
+
+  func testOptimisticSendImmediatelyActivatesStreamingEvenWhenHostHintWasFalse() {
+    XCTAssertTrue(
+      workChatIsStreaming(
+        sessionStatus: "idle",
+        isLive: true,
+        transcriptIndicatesActiveTurn: false,
+        liveTurnActiveHint: false,
+        transcriptLatestTurnEnded: true,
+        rowEndedAfterLatestTranscript: true,
+        optimisticSendInFlight: true
+      )
+    )
+    XCTAssertFalse(
+      workChatIsStreaming(
+        sessionStatus: "ended",
+        isLive: true,
+        transcriptIndicatesActiveTurn: false,
+        liveTurnActiveHint: false,
+        optimisticSendInFlight: true
+      )
+    )
+  }
+
+  func testAntigravityChatAccentMatchesDesktopBlueInsteadOfNeutralGrey() {
+    let agy = ADEColor.chatSurfaceAccent(modelId: "antigravity/gemini-4-neon", provider: "antigravity")
+    let neutral = ADEColor.chatSurfaceAccent(modelId: nil, provider: "unknown-provider")
+    XCTAssertNotEqual(
+      ADEColor.chatAccentLuminance(agy),
+      ADEColor.chatAccentLuminance(neutral),
+      accuracy: 0.001
+    )
   }
 }
