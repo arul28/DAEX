@@ -17302,17 +17302,33 @@ final class SyncService: ObservableObject {
     laneDeletionFailure = nil
   }
 
-  func fetchLaneTemplates(disconnectOnTimeout: Bool = true) async throws -> [LaneTemplate] {
+  func fetchLaneTemplates(
+    disconnectOnTimeout: Bool = true,
+    targetProjectId: String? = nil,
+    targetProjectRootPath: String? = nil
+  ) async throws -> [LaneTemplate] {
     try await sendDecodableCommand(
       action: "lanes.listTemplates",
       args: [:],
       disconnectOnTimeout: disconnectOnTimeout,
+      targetProjectId: targetProjectId,
+      targetProjectRootPath: targetProjectRootPath,
       as: [LaneTemplate].self
     )
   }
 
-  func fetchDefaultLaneTemplateId(disconnectOnTimeout: Bool = true) async throws -> String? {
-    let raw = try await sendCommand(action: "lanes.getDefaultTemplate", args: [:], disconnectOnTimeout: disconnectOnTimeout)
+  func fetchDefaultLaneTemplateId(
+    disconnectOnTimeout: Bool = true,
+    targetProjectId: String? = nil,
+    targetProjectRootPath: String? = nil
+  ) async throws -> String? {
+    let raw = try await sendCommand(
+      action: "lanes.getDefaultTemplate",
+      args: [:],
+      disconnectOnTimeout: disconnectOnTimeout,
+      targetProjectId: targetProjectId,
+      targetProjectRootPath: targetProjectRootPath
+    )
     if raw is NSNull { return nil }
     return raw as? String
   }

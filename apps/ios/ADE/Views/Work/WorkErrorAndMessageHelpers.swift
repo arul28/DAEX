@@ -1386,15 +1386,22 @@ private func workStreamingTextTailRemovingAdjacentRepeats(_ text: String) -> Str
 }
 
 func workChatEnvelopeOrderedBefore(_ lhs: WorkChatEnvelope, _ rhs: WorkChatEnvelope) -> Bool {
-  if let lhsSequence = lhs.sequence,
-     let rhsSequence = rhs.sequence,
-     lhsSequence != rhsSequence {
-    return lhsSequence < rhsSequence
-  }
-  if lhs.timestamp != rhs.timestamp {
+  // Strict weak ordering: sequenced host events always sort by `(sequence, timestamp)`
+  // ahead of unsequenced local/optimistic events (which sort by `timestamp`),
+  // preventing non-transitive sorting cycles when clocks skew.
+  switch (lhs.sequence, rhs.sequence) {
+  case let (lhsSequence?, rhsSequence?):
+    if lhsSequence != rhsSequence {
+      return lhsSequence < rhsSequence
+    }
+    return lhs.timestamp < rhs.timestamp
+  case (.some, .none):
+    return true
+  case (.none, .some):
+    return false
+  case (.none, .none):
     return lhs.timestamp < rhs.timestamp
   }
-  return (lhs.sequence ?? 0) < (rhs.sequence ?? 0)
 }
 
 /// An older brain's "Still waiting on you" (an open card, nothing to recover):

@@ -588,13 +588,7 @@ final class PushNotificationService: ObservableObject {
         guard AccountService.shared.identity?.userId == ownerId else { return false }
         var accountSaved = true
         if !accountNotificationsEnabled || accountWidePauseOwnerId == ownerId {
-            if let updated = await AccountService.shared.updateAttentionAccountPreferences(
-                AccountAttentionAccountPatch(notificationsEnabled: true)
-            ) {
-                applyAccountDeliveryPreferences(updated, ownerId: ownerId)
-            } else {
-                accountSaved = false
-            }
+            accountSaved = await updateAccountPreference(AccountAttentionAccountPatch(notificationsEnabled: true))
         }
         guard AccountService.shared.identity?.userId == ownerId else { return false }
         await refreshAccountMutedSessions()

@@ -1061,8 +1061,8 @@ extension RemoteJSONValue {
     switch self {
     case .string(let value): return value
     case .number(let value):
-      if value.rounded() == value, value >= Double(Int.min), value <= Double(Int.max) {
-        return Int(value)
+      if let exactInt = Int(exactly: value) {
+        return exactInt
       }
       return value
     case .bool(let value): return value

@@ -375,6 +375,26 @@ struct ProviderAccountsInlineSection: View {
             isOn: store.settings?.autoStartWindows ?? false
           ) { value in Task { await store.setAutoStartWindows(value) } }
         }
+        if store.settings?.ownLoginRemoved == true {
+          ADESettingsRow(
+            title: "Removed login hidden",
+            hint: "Your original login on \(machineName) is hidden from \(Brand.name).",
+            symbol: "eye.slash",
+            tint: .slate
+          ) {
+            if canChange {
+              Button("Use again") {
+                Task {
+                  if await store.restoreOwnLogin() {
+                    ADEHaptics.success()
+                    toast = ADEToastMessage(text: "Restored login on \(machineName)")
+                  }
+                }
+              }
+              .buttonStyle(ADEKitButtonStyle())
+            }
+          }
+        }
         if canChange, store.loaded {
           // No name to type: the account shows as the email it signs in with.
           ADESettingsActionRow(

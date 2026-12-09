@@ -51,7 +51,11 @@ enum PasswordsNormalizer {
           !rawHost.isEmpty else {
       return nil
     }
-    let isLoopback = rawHost == "localhost" || rawHost == "127.0.0.1" || rawHost == "::1" || rawHost == "[::1]"
+    let isLoopback = rawHost == "localhost"
+      || rawHost.hasSuffix(".localhost")
+      || rawHost == "127.0.0.1"
+      || rawHost == "::1"
+      || rawHost == "[::1]"
     let scheme = (rawScheme == "http" && isLoopback) ? "http" : "https"
     let formattedHost = (rawHost.contains(":") && !rawHost.hasPrefix("[")) ? "[\(rawHost)]" : rawHost
     if let port = components.port {
@@ -198,6 +202,8 @@ enum PasswordItemSecret: Equatable, Codable {
 struct PasswordsVaultItem: Identifiable, Equatable {
   let id: String
   let secret: PasswordItemSecret
+  /// Relay revision that produced this snapshot, carried into edit/delete CAS.
+  var revision: String? = nil
 }
 
 // MARK: - The sealed envelope
@@ -699,6 +705,9 @@ final class PasswordsVault: ObservableObject {
 
   private var userId: String?
   private var revisions: [String: String] = [:]
+  /// Incremented on every accepted local save/delete or account transition so
+  /// an in-flight refresh that started earlier can never publish a stale read.
+  private var mutationEpoch = 0
   private var inFlight: Task<Void, Never>?
   private let client = PasswordsRelayClient()
 
@@ -733,6 +742,7 @@ final class PasswordsVault: ObservableObject {
     guard self.userId != userId else { return }
     inFlight?.cancel()
     inFlight = nil
+    mutationEpoch &+= 1
     self.userId = userId
     items = []
     revisions = [:]
@@ -747,6 +757,7 @@ final class PasswordsVault: ObservableObject {
   func deactivate() {
     inFlight?.cancel()
     inFlight = nil
+    mutationEpoch &+= 1
     userId = nil
     items = []
     revisions = [:]
@@ -849,6 +860,7 @@ final class PasswordsVault: ObservableObject {
       return
     }
     if items.isEmpty { phase = .loading }
+    let startEpoch = mutationEpoch
     let context: RelayContext
     do {
       context = try await resolveRelayContext()
@@ -858,7 +870,7 @@ final class PasswordsVault: ObservableObject {
     }
     do {
       let rows = try await client.fetchAllItems(baseURL: context.baseURL, token: context.token, refreshToken: context.refreshToken)
-      guard userId == accountId, !Task.isCancelled else { return }
+      guard userId == accountId, !Task.isCancelled, mutationEpoch == startEpoch else { return }
       var damaged = 0
       var live: [(id: String, envelope: PasswordEnvelope)] = []
       var nextRevisions: [String: String] = [:]
@@ -874,19 +886,22 @@ final class PasswordsVault: ObservableObject {
         publish(items: [], unopenable: damaged, phase: .notSetUp)
         return
       }
-      revisions = nextRevisions
       var opened = Self.open(live, key: try await loadOrRequestKey(context: context, forceFresh: false), accountId: accountId)
       if opened.needsNewerKey {
         // Reset on another machine: this key is stale. Fetch it again, once.
         passwordsLog.info("passwords.key_epoch_advanced")
-        guard userId == accountId, !Task.isCancelled else { return }
+        guard userId == accountId, !Task.isCancelled, mutationEpoch == startEpoch else { return }
         opened = Self.open(live, key: try await loadOrRequestKey(context: context, forceFresh: true), accountId: accountId)
       }
-      guard userId == accountId, !Task.isCancelled else { return }
+      guard userId == accountId, !Task.isCancelled, mutationEpoch == startEpoch else { return }
+      revisions = nextRevisions
+      let stampedItems = opened.items.map { item in
+        PasswordsVaultItem(id: item.id, secret: item.secret, revision: nextRevisions[item.id])
+      }
       let unopenable = damaged + opened.unopenable
       if unopenable > 0 { passwordsLog.notice("passwords.items_unopenable count=\(unopenable, privacy: .public)") }
-      passwordsLog.info("passwords.opened count=\(opened.items.count, privacy: .public)")
-      publish(items: opened.items, unopenable: unopenable, phase: opened.items.isEmpty ? .notSetUp : .ready)
+      passwordsLog.info("passwords.opened count=\(stampedItems.count, privacy: .public)")
+      publish(items: stampedItems, unopenable: unopenable, phase: stampedItems.isEmpty ? .notSetUp : .ready)
     } catch let error as PasswordsRelayClient.RelayError {
       guard userId == accountId, !Task.isCancelled else { return }
       passwordsLog.notice("passwords.read_failed error=\(String(describing: error), privacy: .public)")
@@ -946,14 +961,19 @@ final class PasswordsVault: ObservableObject {
   /// Creates or updates a login/secret by sealing it under this account's DEK
   /// and writing to `/attention/account/passwords/items`.
   @discardableResult
-  func save(id existingId: String? = nil, secret: PasswordItemSecret) async throws -> String {
+  func save(
+    id existingId: String? = nil,
+    expectedRevision: String? = nil,
+    secret: PasswordItemSecret
+  ) async throws -> String {
     let stamped = Self.stampedForSave(secret, existing: existingId.flatMap { id in items.first { $0.id == id }?.secret })
 #if DEBUG
     if isPreviewSeeded {
       let itemId = existingId ?? UUID().uuidString.lowercased()
       var next = items.filter { $0.id != itemId }
-      next.append(PasswordsVaultItem(id: itemId, secret: stamped))
+      next.append(PasswordsVaultItem(id: itemId, secret: stamped, revision: expectedRevision))
       next.sort { Self.sortKey($0).localizedCaseInsensitiveCompare(Self.sortKey($1)) == .orderedAscending }
+      mutationEpoch &+= 1
       items = next
       phase = .ready
       return itemId
@@ -961,6 +981,18 @@ final class PasswordsVault: ObservableObject {
 #endif
     let context = try await resolveRelayContext()
     let itemId = existingId ?? UUID().uuidString.lowercased()
+    // Capture the exact revision the user reviewed (or fail stale if an
+    // existing item has lost its revision after a tombstone) so edits never
+    // silently overwrite newer remote changes or resurrect a deleted row.
+    let ifRevision: String?
+    if let existingId {
+      guard let rev = expectedRevision ?? revisions[existingId], !rev.isEmpty else {
+        throw WriteError.stale
+      }
+      ifRevision = rev
+    } else {
+      ifRevision = nil
+    }
 
     func attemptWrite(forceFreshKey: Bool) async throws -> PasswordsRelayClient.WriteResult? {
       let key = try await loadOrRequestKey(context: context, forceFresh: forceFreshKey)
@@ -976,7 +1008,7 @@ final class PasswordsVault: ObservableObject {
         baseURL: context.baseURL,
         token: context.token,
         deviceId: context.deviceId,
-        items: [.init(id: itemId, ciphertext: ciphertext, ifRevision: existingId.flatMap { revisions[$0] }, deleted: nil)],
+        items: [.init(id: itemId, ciphertext: ciphertext, ifRevision: ifRevision, deleted: nil)],
         refreshToken: context.refreshToken
       )
       return results.first { $0.id == itemId } ?? results.first
@@ -991,9 +1023,11 @@ final class PasswordsVault: ObservableObject {
       guard let result else { throw WriteError.failed("Couldn't save item.") }
       switch result.status {
       case "ok":
-        if let rev = result.revision { revisions[itemId] = rev }
+        mutationEpoch &+= 1
+        let savedRevision = result.revision ?? ifRevision
+        if let rev = savedRevision { revisions[itemId] = rev }
         var next = items.filter { $0.id != itemId }
-        next.append(PasswordsVaultItem(id: itemId, secret: stamped))
+        next.append(PasswordsVaultItem(id: itemId, secret: stamped, revision: savedRevision))
         next.sort { Self.sortKey($0).localizedCaseInsensitiveCompare(Self.sortKey($1)) == .orderedAscending }
         items = next
         phase = .ready
@@ -1009,21 +1043,25 @@ final class PasswordsVault: ObservableObject {
   }
 
   /// Soft-deletes a login/secret across all devices via `/attention/account/passwords/items`.
-  func delete(id itemId: String) async throws {
+  func delete(id itemId: String, expectedRevision: String? = nil) async throws {
 #if DEBUG
     if isPreviewSeeded {
+      mutationEpoch &+= 1
       items.removeAll { $0.id == itemId }
       if items.isEmpty { phase = .notSetUp }
       return
     }
 #endif
     let context = try await resolveRelayContext()
+    guard let ifRevision = expectedRevision ?? revisions[itemId], !ifRevision.isEmpty else {
+      throw WriteError.stale
+    }
     do {
       let results = try await client.putItems(
         baseURL: context.baseURL,
         token: context.token,
         deviceId: context.deviceId,
-        items: [.init(id: itemId, ciphertext: nil, ifRevision: revisions[itemId], deleted: true)],
+        items: [.init(id: itemId, ciphertext: nil, ifRevision: ifRevision, deleted: true)],
         refreshToken: context.refreshToken
       )
       guard userId == context.accountId else { throw WriteError.signedOut }
@@ -1031,6 +1069,7 @@ final class PasswordsVault: ObservableObject {
       guard let result else { throw WriteError.failed("Couldn't delete item.") }
       switch result.status {
       case "ok":
+        mutationEpoch &+= 1
         revisions.removeValue(forKey: itemId)
         items.removeAll { $0.id == itemId }
         if items.isEmpty { phase = .notSetUp }

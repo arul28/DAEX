@@ -111,7 +111,9 @@ struct SettingsProviderAccountsPage: View {
     self.syncService = syncService
     self.showsMachinePicker = showsMachinePicker
     _provider = State(initialValue: provider)
-    _selectedMachineId = State(initialValue: machineKey)
+    // Pin the machine chosen when the page opened so automatic failover cannot
+    // silently retarget an open AI accounts screen onto a different computer.
+    _selectedMachineId = State(initialValue: machineKey ?? syncService.focusedMachineKey)
   }
 
   private var primaryId: String { syncService.focusedMachineKey ?? "primary" }

@@ -262,7 +262,9 @@ final class SettingsEverywhereProvidersModel: ObservableObject {
 
   /// The live computers of the last read, so one set is read once.
   private var readKey: String?
-  private var reading = false
+  /// Monotonic owner token so a newer load (e.g. a computer joining or
+  /// reconnecting) always supersedes an older in-flight read cleanly.
+  private var loadGeneration = 0
 
   func read(for id: String) -> Read? { reads[id] }
 
@@ -284,31 +286,32 @@ final class SettingsEverywhereProvidersModel: ObservableObject {
   ) async {
     let live = computers.filter(\.isLive)
     let key = live.map(\.id).joined(separator: "|")
-    if !force, readKey == key, live.allSatisfy({ reads[$0.id]?.answered == true }) { return }
-    if reading, !force { return }
+    // Drop answers for computers that are no longer live before checking cache.
+    reads = reads.filter { entry in live.contains { $0.id == entry.key } }
+    // Only treat a live computer's cached read as satisfied when it succeeded;
+    // failed reads and reconnects always re-read automatically.
+    if !force, readKey == key, live.allSatisfy({ reads[$0.id]?.status != nil }) { return }
     readKey = key
-    reading = true
+    loadGeneration &+= 1
+    let gen = loadGeneration
     if reprobe { reprobing = true }
     defer {
-      reading = false
-      if reprobe { reprobing = false }
+      if reprobe, loadGeneration == gen { reprobing = false }
     }
-    // A computer that left the fleet keeps no answer: the list must not show
-    // its providers under a computer that is gone.
-    reads = reads.filter { entry in live.contains { $0.id == entry.key } }
     await withTaskGroup(of: Void.self) { group in
       for computer in live {
         group.addTask { @MainActor [weak self] in
           guard let self else { return }
           let read = await self.readStatus(computer, syncService: syncService, fleet: fleet, reprobe: reprobe)
+          guard self.loadGeneration == gen else { return }
           self.reads[computer.id] = read
         }
       }
       group.addTask { @MainActor [weak self] in
-        await self?.loadDisabled(syncService: syncService)
+        await self?.loadDisabled(syncService: syncService, generation: gen)
       }
       group.addTask { @MainActor [weak self] in
-        await self?.loadPresets(syncService: syncService)
+        await self?.loadPresets(syncService: syncService, generation: gen)
       }
     }
   }
@@ -348,10 +351,11 @@ final class SettingsEverywhereProvidersModel: ObservableObject {
   /// Best effort: the open project's switched-off providers read "Off for this
   /// project", as they do on the desktop. Only the focused computer holds the
   /// open project's copy.
-  private func loadDisabled(syncService: SyncService) async {
+  private func loadDisabled(syncService: SyncService, generation: Int) async {
     guard syncService.activeProjectId != nil,
           syncService.supportsRemoteAction("projectConfig.get"),
-          let config = try? await syncService.fetchProjectChatConfig() else { return }
+          let config = try? await syncService.fetchProjectChatConfig(),
+          loadGeneration == generation else { return }
     disabled = config.disabledProviders
     compaction = config.compaction
     disabledLoaded = true
@@ -359,13 +363,14 @@ final class SettingsEverywhereProvidersModel: ObservableObject {
 
   /// Best effort, and silent against a host that never registered the
   /// command: the section then says where Custom providers come from.
-  private func loadPresets(syncService: SyncService) async {
+  private func loadPresets(syncService: SyncService, generation: Int) async {
     guard syncService.supportsRemoteAction("account.getMachineInventory"),
           let key = syncService.focusedHostInventoryMachineKey else {
-      presetsUnsupported = true
+      if loadGeneration == generation { presetsUnsupported = true }
       return
     }
-    guard let detail = try? await syncService.fetchMachineInventory(machineKey: key) else { return }
+    guard let detail = try? await syncService.fetchMachineInventory(machineKey: key),
+          loadGeneration == generation else { return }
     presets = detail.presets
     if let providers = detail.providers {
       var counts: [String: Int] = [:]
@@ -1533,22 +1538,20 @@ struct SettingsProviderDetailPage: View {
 
   // MARK: Project
 
-  /// The open project's switch for this provider (`ai.updateConfig`
-  /// `disabledProviders`). Only after the project's list was read: a write
-  /// from an unread list would turn every other provider back on.
+  /// The focused computer's provider toggle (`ai.disabledProviders`, computer-wide
+  /// across projects on that computer) plus the open project's compaction rule.
   @ViewBuilder
   private var projectSection: some View {
     if syncService.activeProjectId != nil,
        syncService.supportsRemoteAction("ai.updateConfig"),
        model.disabledLoaded {
-      let name = syncService.activeProject?.displayName ?? "this project"
-      ADESettingsSection("Project", symbol: "folder", tint: .teal) {
+      ADESettingsSection("Preferences", symbol: "slider.horizontal.3", tint: .teal) {
         ADESettingsRows {
           ADESettingsToggleRow(
-            title: "Enabled in \(name)",
+            title: "Enabled on \(focusedName)",
             hint: offForProject
-              ? "New chats in \(name) can't use \(provider.label). Your other projects keep it."
-              : "Turn off to keep \(provider.label) out of new chats in \(name).",
+              ? "New chats on \(focusedName) can't use \(provider.label)."
+              : "Turn off to keep \(provider.label) out of new chats on \(focusedName).",
             isOn: Binding(get: { !offForProject }, set: { setEnabled($0) }),
             tint: brand.accent,
             disabled: savingProject
@@ -1633,9 +1636,12 @@ struct SettingsProviderDetailPage: View {
         on: focusedName,
         revert: { _ in model.setDisabled(previous) }
       ) {
-        try await syncService.setProjectProviderDisabled(id, disabled: !enabled, currentDisabled: previous)
+        // Re-read the freshest disabled list immediately before writing so
+        // concurrent changes to sibling providers are preserved.
+        let latestDisabled = (try? await syncService.fetchProjectChatConfig())?.disabledProviders ?? previous
+        return try await syncService.setProjectProviderDisabled(id, disabled: !enabled, currentDisabled: latestDisabled)
       }
-      toast = result ?? ADEToastMessage(text: enabled ? "\(label) is on for this project" : "\(label) is off for this project")
+      toast = result ?? ADEToastMessage(text: enabled ? "\(label) is on for \(focusedName)" : "\(label) is off for \(focusedName)")
     }
   }
 

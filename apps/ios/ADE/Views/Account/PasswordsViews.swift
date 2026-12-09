@@ -283,6 +283,7 @@ struct PasswordDetailPage: View {
   @State private var unlockProblem: String?
   @State private var editingItem: PasswordsVaultItem?
   @State private var confirmDelete = false
+  @State private var deleteRevision: String?
   @State private var deleting = false
   @State private var deleteError: String?
 
@@ -344,8 +345,10 @@ struct PasswordDetailPage: View {
         symbol: "trash",
         destructive: true
       ) {
+        let rev = current.revision
         Task {
           guard await unlock() else { return }
+          deleteRevision = rev
           confirmDelete = true
         }
       }
@@ -355,12 +358,13 @@ struct PasswordDetailPage: View {
 
   private func performDelete() {
     guard !deleting else { return }
+    let expectedRev = deleteRevision
     deleting = true
     deleteError = nil
     Task {
       defer { deleting = false }
       do {
-        try await vault.delete(id: itemId)
+        try await vault.delete(id: itemId, expectedRevision: expectedRev)
         dismiss()
       } catch {
         deleteError = error.localizedDescription
@@ -374,6 +378,7 @@ struct PasswordDetailPage: View {
     unlockProblem = nil
     editingItem = nil
     confirmDelete = false
+    deleteRevision = nil
   }
 
   // MARK: Login
@@ -606,6 +611,7 @@ private struct PasswordEditorSheet: View {
 
   let mode: Mode
   @ObservedObject private var vault = PasswordsVault.shared
+  @ObservedObject private var accountProjects = AccountProjectStore.shared
   @Environment(\.dismiss) private var dismiss
 
   @State private var isSecret: Bool
@@ -622,6 +628,32 @@ private struct PasswordEditorSheet: View {
   private var existingId: String? {
     if case .edit(let item) = mode { return item.id }
     return nil
+  }
+
+  private var existingRevision: String? {
+    if case .edit(let item) = mode { return item.revision }
+    return nil
+  }
+
+  /// Canonical project options for the secret scope picker, preserving any
+  /// existing non-listed scope on edit so unrelated edits never wipe it.
+  private var projectScopeOptions: [(key: String, label: String)] {
+    var options: [(key: String, label: String)] = [("", "Every project")]
+    var seen: Set<String> = [""]
+    let sorted = accountProjects.liveProjects.sorted {
+      $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+    }
+    for project in sorted {
+      let key = project.repoKey
+      if seen.insert(key).inserted {
+        options.append((key, project.name))
+      }
+    }
+    let current = scopeText.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !current.isEmpty, !seen.contains(current) {
+      options.append((current, PasswordsDisplay.projectLabel(current)))
+    }
+    return options
   }
 
   private var sheetTitle: String {
@@ -707,9 +739,11 @@ private struct PasswordEditorSheet: View {
             SecureField("Value", text: $passwordText)
               .textInputAutocapitalization(.never)
               .autocorrectionDisabled()
-            TextField("Project scope (optional)", text: $scopeText)
-              .textInputAutocapitalization(.never)
-              .autocorrectionDisabled()
+            Picker("Project", selection: $scopeText) {
+              ForEach(projectScopeOptions, id: \.key) { option in
+                Text(option.label).tag(option.key)
+              }
+            }
           }
         } else {
           Section("Login") {
@@ -793,10 +827,11 @@ private struct PasswordEditorSheet: View {
       ))
     }
     saving = true
+    let expectedRev = existingRevision
     Task {
       defer { saving = false }
       do {
-        _ = try await vault.save(id: existingId, secret: secret)
+        _ = try await vault.save(id: existingId, expectedRevision: expectedRev, secret: secret)
         dismiss()
       } catch {
         errorMessage = error.localizedDescription

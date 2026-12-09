@@ -141,6 +141,7 @@ final class PasswordsVaultTests: XCTestCase {
     XCTAssertEqual(PasswordsNormalizer.normalizeOrigin("github.com"), "https://github.com")
     XCTAssertEqual(PasswordsNormalizer.normalizeOrigin("http://example.com/login"), "https://example.com")
     XCTAssertEqual(PasswordsNormalizer.normalizeOrigin("http://localhost:3000/app"), "http://localhost:3000")
+    XCTAssertEqual(PasswordsNormalizer.normalizeOrigin("http://app.localhost:3000/login"), "http://app.localhost:3000")
     XCTAssertNil(PasswordsNormalizer.normalizeOrigin("not a url"))
     XCTAssertTrue(PasswordsNormalizer.isValidSecretName("OPENAI_API_KEY"))
     XCTAssertFalse(PasswordsNormalizer.isValidSecretName("1INVALID"))

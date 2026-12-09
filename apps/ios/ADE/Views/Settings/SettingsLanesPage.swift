@@ -42,6 +42,7 @@ struct SettingsLanesPage: View {
   @State private var prAutoMapByBranch = true
   @State private var prPollIntervalSeconds = 60
   @State private var savingPrSetting = false
+  @State private var prScopeGeneration = 0
 
   struct LaneTemplateDraft: Identifiable {
     let id: String
@@ -514,7 +515,7 @@ struct SettingsLanesPage: View {
           if let repoScope = prRepoScope {
             ADESettingsToggleRow(
               title: "Attach chat transcripts",
-              hint: "Publish a private gist summary when opening a PR",
+              hint: "Publish a secret gist linked in the PR body — anyone with the link can read it",
               isOn: prBoolBinding(scope: repoScope, key: "prs.transcriptGists", get: { prTranscriptGists }, set: { prTranscriptGists = $0 }),
               disabled: savingPrSetting
             )
@@ -559,6 +560,9 @@ struct SettingsLanesPage: View {
   }
 
   private func loadPrSettings() async {
+    prScopeGeneration &+= 1
+    let gen = prScopeGeneration
+    savingPrSetting = false
     guard account.isSignedIn, let userId = account.identity?.userId else { return }
     let projectId = syncService.activeProjectId
     let repoScope = prRepoScope
@@ -569,7 +573,7 @@ struct SettingsLanesPage: View {
       async let allValues = client.readAll(scope: "all")
       async let repoValues: [String: Any] = repoScope != nil ? client.readAll(scope: repoScope!) : [:]
       let (all, repo) = try await (allValues, repoValues)
-      guard account.identity?.userId == userId, syncService.activeProjectId == projectId else { return }
+      guard prScopeGeneration == gen, account.identity?.userId == userId, syncService.activeProjectId == projectId else { return }
       prDeeplinkFooter = (all["prs.deeplinkFooter"] as? Bool) ?? true
       prTranscriptGists = (repo["prs.transcriptGists"] as? Bool) ?? false
       prAutoMapByBranch = (repo["prs.autoMapByBranch"] as? Bool) ?? true
@@ -580,7 +584,7 @@ struct SettingsLanesPage: View {
       }
       prSettingsLoaded = true
     } catch {
-      guard account.identity?.userId == userId, syncService.activeProjectId == projectId else { return }
+      guard prScopeGeneration == gen, account.identity?.userId == userId, syncService.activeProjectId == projectId else { return }
       settingsLanesLog.notice("pr_settings.load_failed error=\(error.localizedDescription, privacy: .public)")
       prSettingsError = error.localizedDescription
     }
@@ -588,14 +592,18 @@ struct SettingsLanesPage: View {
 
   private func savePrSetting(scope: String, key: String, value: Any, apply: @escaping () -> Void, revert: @escaping () -> Void) {
     guard !savingPrSetting else { return }
+    let gen = prScopeGeneration
     apply()
     savingPrSetting = true
     Task {
-      defer { savingPrSetting = false }
+      defer {
+        if prScopeGeneration == gen { savingPrSetting = false }
+      }
       do {
         try await AccountSettingsClient().write(scope: scope, key: key, value: value)
       } catch {
         settingsLanesLog.notice("pr_settings.save_failed key=\(key, privacy: .public) error=\(error.localizedDescription, privacy: .public)")
+        guard prScopeGeneration == gen else { return }
         revert()
         toast = ADEToastMessage(text: "Couldn't save PR setting", kind: .failure)
       }

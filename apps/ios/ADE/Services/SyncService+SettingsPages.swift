@@ -483,21 +483,23 @@ extension SyncService {
     } else {
       template.removeValue(forKey: "description")
     }
-    let commandLines = (setupScript ?? "")
-      .split(whereSeparator: \.isNewline)
-      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-      .filter { !$0.isEmpty }
-    var scriptObj = template["setupScript"] as? [String: Any] ?? [:]
-    scriptObj.removeValue(forKey: "command")
-    if !commandLines.isEmpty {
-      scriptObj["commands"] = commandLines
-      template["setupScript"] = scriptObj
-    } else {
-      scriptObj.removeValue(forKey: "commands")
-      if scriptObj.isEmpty {
-        template.removeValue(forKey: "setupScript")
-      } else {
+    let trimmedScript = (setupScript ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let existingScript = (existing?.setupScriptCommand ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    if existing == nil || trimmedScript != existingScript {
+      var scriptObj = template["setupScript"] as? [String: Any] ?? [:]
+      scriptObj.removeValue(forKey: "command")
+      if !trimmedScript.isEmpty {
+        // Keep the script as one intact shell command entry so multiline shell
+        // blocks (e.g. `if ...; then\n...\nfi`) are never split across shells.
+        scriptObj["commands"] = [trimmedScript]
         template["setupScript"] = scriptObj
+      } else {
+        scriptObj.removeValue(forKey: "commands")
+        if scriptObj.isEmpty {
+          template.removeValue(forKey: "setupScript")
+        } else {
+          template["setupScript"] = scriptObj
+        }
       }
     }
     return try await sendSettingsWrite(
