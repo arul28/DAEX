@@ -35,7 +35,7 @@ access, credits and limits; clients only show the answer.
   `REVYL_PARTNER_API_KEY` never reach a brain, CLI or renderer.
 - **One phone per account.** Every chat that picked `ios@cloud` drives the same
   phone. Every command but `status`, `build` and `build-log` starts a phone
-  (reads too), idle minutes count, and a phone stops after 5 idle minutes (`CLOUD_PHONE_IDLE_SECONDS`) or 2 hours
+  (reads too), idle minutes count, and a phone stops after 2 idle minutes (`CLOUD_PHONE_IDLE_SECONDS`; Revyl's minimum is 5) or 2 hours
   (`CLOUD_PHONE_MAX_MINUTES`). Batch work.
 - **Not on a DAEX Cloud Mac.** That Mac runs its own simulator, so on it
   `daex devices use ios@cloud` and `daex apple --machine cloud` refuse

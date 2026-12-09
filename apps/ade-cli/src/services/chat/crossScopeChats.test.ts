@@ -561,6 +561,16 @@ describe("cross-scope chat wakes", () => {
       spawnCompletion: expect.objectContaining({ childMachineName: "Cloud Box" }),
     }));
 
+    // A child with its own wake token (a scout ask the moved parent made from
+    // here) still sends that token, never the move's: the destination knows the
+    // ask by it and would refuse, and drop, the move token for it.
+    rememberChildWakeToken("child-own-token", "ask-tok-9");
+    expect(source.service.router.route(wake(foreignTarget, "turn-ask-1", "child-own-token"))).toBe(true);
+    await source.service.pump();
+    expect(sourceDelivered).toHaveLength(2);
+    expect(sourceDelivered[1]?.machineKey).toBe("dest-box");
+    expect((sourceDelivered[1]?.payload as { wakeToken?: string }).wakeToken).toBe("ask-tok-9");
+
     // A token matching no grant is held, not delivered: it may be the moved
     // parent's own new remote child whose create has not returned yet.
     const forgedPayload = {

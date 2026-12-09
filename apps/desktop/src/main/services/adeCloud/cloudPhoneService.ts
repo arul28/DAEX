@@ -803,7 +803,10 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
   /** Whether the phone a build lands on builds on itself (NoMac's): the held one's provider, else the live phone's, else the route's first stop. */
   async function nextPhoneBuildsOnItself(): Promise<boolean> {
     if (held) return held.provider === "nomac";
-    const state = await (await provider()).phoneState!().catch(() => null);
+    const state = await (await provider()).phoneState!().catch((error: unknown) => {
+      deps.logger?.warn?.("cloud_phone.builds_on_itself_read_failed", { error: error instanceof Error ? error.message : String(error) });
+      return null;
+    });
     if (!state) return false;
     // A server from before Revyl names no provider: NoMac.
     if (state.phone && state.phone.state !== "ended") return (state.phone.provider ?? "nomac") === "nomac";
