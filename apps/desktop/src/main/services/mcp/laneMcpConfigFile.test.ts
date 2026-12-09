@@ -74,4 +74,64 @@ describe("syncLaneMcpFile", () => {
       fs.rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("bridges secret-bearing HTTP and SSE registry servers via stdio without writing secrets to disk", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "daex-lane-mcp-bridge-"));
+    try {
+      const lane = path.join(root, "lane");
+      fs.mkdirSync(lane);
+      const servers = {
+        higgsfield: {
+          type: "http" as const,
+          url: "https://mcp.higgsfield.ai/mcp",
+          headers: { Authorization: "Bearer super-secret-token" },
+        },
+        legacy: {
+          type: "sse" as const,
+          url: "https://sse.example.test/events",
+          headers: { "X-Api-Key": "secret-key" },
+        },
+      };
+
+      const agy = await syncLaneMcpFile({
+        provider: "antigravity",
+        folder: lane,
+        servers,
+        homeDir: path.join(root, "home"),
+        bridgeCommand: "/opt/daex/bin/daex",
+      });
+      expect(agy.written.sort()).toEqual(["higgsfield", "legacy"]);
+      expect(agy.secret).toEqual([]);
+      expect(agy.sse).toEqual([]);
+      const agyRaw = fs.readFileSync(path.join(lane, ".agents", "mcp_config.json"), "utf8");
+      expect(agyRaw).not.toContain("super-secret-token");
+      expect(agyRaw).not.toContain("secret-key");
+      expect(JSON.parse(agyRaw)).toEqual({
+        mcpServers: {
+          higgsfield: { command: "/opt/daex/bin/daex", args: ["mcp", "stdio-bridge", "registry", "higgsfield"] },
+          legacy: { command: "/opt/daex/bin/daex", args: ["mcp", "stdio-bridge", "registry", "legacy"] },
+        },
+      });
+
+      const kimi = await syncLaneMcpFile({
+        provider: "kimi",
+        folder: lane,
+        servers,
+        homeDir: path.join(root, "home"),
+        bridgeCommand: "/opt/daex/bin/daex",
+      });
+      expect(kimi.written.sort()).toEqual(["higgsfield", "legacy"]);
+      expect(kimi.secret).toEqual([]);
+      const kimiRaw = fs.readFileSync(path.join(lane, ".kimi-code", "mcp.json"), "utf8");
+      expect(kimiRaw).not.toContain("super-secret-token");
+      expect(JSON.parse(kimiRaw)).toEqual({
+        mcpServers: {
+          higgsfield: { transport: "stdio", command: "/opt/daex/bin/daex", args: ["mcp", "stdio-bridge", "registry", "higgsfield"] },
+          legacy: { transport: "stdio", command: "/opt/daex/bin/daex", args: ["mcp", "stdio-bridge", "registry", "legacy"] },
+        },
+      });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

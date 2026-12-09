@@ -33,6 +33,13 @@ import {
   type McpSecretField,
 } from "../../../../shared/mcpRegistry";
 import type { McpFoundServer, McpRegistryContext, McpServerConnection, McpServerSignIn } from "../../../../shared/types/mcpRegistry";
+import {
+  normalizeProjectsScope,
+  normalizeWhereScope,
+  whereAllowsMachine,
+  type ProjectsScope,
+  type WhereScope,
+} from "../../../../shared/whereScope";
 import { useAppStore } from "../../../state/appStore";
 import { isAdeAvailable } from "../../../lib/adeAvailability";
 import { plainErrorText } from "../../../lib/plainError";
@@ -91,12 +98,30 @@ export type McpRegistryApi = McpRegistryView & {
   removeServer: (name: string) => Promise<string | null>;
   setLevel: (name: string, level: McpRegistryLevel, on: boolean) => Promise<string | null>;
   setSecret: (server: string, field: McpSecretField, name: string, value: string) => Promise<string | null>;
-  importFound: (name: string) => Promise<string | null>;
+  importFound: (name: string, scope?: { where?: WhereScope; projects?: ProjectsScope }) => Promise<string | null>;
   /** Opens the browser and waits for it. `cancelled` covers Cancel here, a newer sign-in, or another window. */
   signIn: (server: McpRegistryServer) => Promise<{ ok: true } | { ok: false; cancelled: boolean; message: string }>;
   cancelSignIn: (name: string) => void;
   signOut: (name: string) => Promise<string | null>;
 };
+
+function sameWhereScope(left: WhereScope | undefined, right: WhereScope | undefined): boolean {
+  const a = normalizeWhereScope(left);
+  const b = normalizeWhereScope(right);
+  if (a.mode !== b.mode || a.machines.length !== b.machines.length) return false;
+  const sortedA = [...a.machines].sort();
+  const sortedB = [...b.machines].sort();
+  return sortedA.every((value, idx) => value === sortedB[idx]);
+}
+
+function sameProjectsScope(left: ProjectsScope | undefined, right: ProjectsScope | undefined): boolean {
+  const a = normalizeProjectsScope(left);
+  const b = normalizeProjectsScope(right);
+  if (a.mode !== b.mode || a.personalChats !== b.personalChats || a.projects.length !== b.projects.length) return false;
+  const sortedA = [...a.projects].sort();
+  const sortedB = [...b.projects].sort();
+  return sortedA.every((value, idx) => value === sortedB[idx]);
+}
 
 const NO_BRIDGE = "MCP servers can't be changed from here.";
 
@@ -121,6 +146,7 @@ export function useMcpRegistry(): McpRegistryApi {
   const [connections, setConnections] = useState<ReadonlyMap<string, McpServerConnection>>(new Map());
   const [checking, setChecking] = useState<ReadonlySet<string>>(new Set());
   const serversRef = useRef<McpRegistryServer[]>([]);
+  const contextRef = useRef<McpRegistryContext>(EMPTY.context);
   const checkIds = useRef(new Map<string, number>());
   const reloadRef = useRef<(syncFirst?: boolean) => Promise<void>>(async () => undefined);
   // The newest load wins: a slow answer for a project the user has left must
@@ -202,11 +228,22 @@ export function useMcpRegistry(): McpRegistryApi {
    * the page. A server the brain corrected (saved as SSE, answers HTTP) makes
    * the list load again.
    */
-  const loadConnections = useCallback(async (servers: readonly McpRegistryServer[], force: boolean, only?: string): Promise<void> => {
+  const loadConnections = useCallback(async (
+    servers: readonly McpRegistryServer[],
+    force: boolean,
+    only?: string,
+    context?: McpRegistryContext,
+  ): Promise<void> => {
     const read = window.ade?.mcpRegistry?.connections;
     if (!isAdeAvailable(read)) return;
-    const targets = servers.filter((server) =>
-      server.transport !== "stdio" && server.enabled && (only == null || server.name === only));
+    const targets = servers.filter((server) => {
+      if (server.transport === "stdio" || !server.enabled) return false;
+      if (only != null && server.name !== only) return false;
+      if (context && !whereAllowsMachine(normalizeWhereScope(server.where), context.machineKey ?? null, context.isCloud === true)) {
+        return false;
+      }
+      return true;
+    });
     if (!targets.length) return;
     // Each server's newest check owns its answer and its "Checking…": an older
     // one (for a URL since edited, or one Retry overtook) changes neither.
@@ -259,11 +296,12 @@ export function useMcpRegistry(): McpRegistryApi {
       setView(next);
       setReloading(false);
       serversRef.current = next.servers;
+      contextRef.current = next.context;
       const names = new Set(next.servers.map((server) => server.name));
       setConnections((current) => ([...current.keys()].some((name) => !names.has(name))
         ? new Map([...current].filter(([name]) => names.has(name)))
         : current));
-      if (next.phase === "ready") void loadConnections(next.servers, false);
+      if (next.phase === "ready") void loadConnections(next.servers, false, undefined, next.context);
     }
   }, [loadConnections, readAll]);
   useEffect(() => {
@@ -271,7 +309,7 @@ export function useMcpRegistry(): McpRegistryApi {
   }, [reload]);
 
   const recheck = useCallback(async (name?: string) => {
-    await loadConnections(serversRef.current, true, name);
+    await loadConnections(serversRef.current, true, name, contextRef.current);
   }, [loadConnections]);
 
   useEffect(() => {
@@ -365,40 +403,64 @@ export function useMcpRegistry(): McpRegistryApi {
     if (!isAdeAvailable(registry)) return NO_BRIDGE;
     const server = normalizeMcpRegistryServer(draft);
     if (!server) return `${BRAND.NAME} can't save that server. Check its name and its command or URL.`;
-    // A new name is checked against the brain's own list before anything is
-    // written: this page's list can be behind another computer's, and the
-    // values below would otherwise overwrite that server's.
-    if (mode === "create") {
-      const settings = window.ade?.accountSettings;
-      if (!settings) return NO_BRIDGE;
-      const row = await settings.get({ scope: ACCOUNT_SCOPE_ALL, key: MCP_SERVERS_SETTING_KEY });
-      if (!row.ok) return row.message;
-      if (normalizeMcpRegistry(row.value).some((entry) => entry.name === server.name)) {
-        return `You already have a server named ${server.name}.`;
-      }
+    const settings = window.ade?.accountSettings;
+    if (!settings) return NO_BRIDGE;
+    const currentRow = await settings.get({ scope: ACCOUNT_SCOPE_ALL, key: MCP_SERVERS_SETTING_KEY });
+    if (!currentRow.ok) return currentRow.message;
+    const currentServers = normalizeMcpRegistry(currentRow.value);
+    const existingServer = currentServers.find((entry) => entry.name === server.name) ?? null;
+    if (mode === "create" && existingServer) {
+      return `You already have a server named ${server.name}.`;
+    }
+    if (mode === "edit" && !existingServer) {
+      return `${server.name} was removed on another computer.`;
+    }
+    const whereChanged = mode === "edit" && !sameWhereScope(existingServer?.where, server.where);
+    const projectsChanged = mode === "edit" && !sameProjectsScope(existingServer?.projects, server.projects);
+    const narrowingWhere = whereChanged && normalizeWhereScope(server.where).mode !== "everywhere";
+    // When narrowing computer access, enforce the tighter vault `where_scope`
+    // FIRST so settings and vault never drift if the relay rejects or is offline.
+    if (narrowingWhere && typeof registry.syncWhere === "function") {
+      const synced = await registry.syncWhere({ server: server.name, where: server.where ?? null });
+      if (!synced.ok) return synced.message;
     }
     // Values first: once the server is in the list the next chat starts it,
-    // and it must find its values already there.
+    // and it must find its values already there. On create (or when `where`
+    // explicitly changed), tag each secret with the authoritative `where`;
+    // otherwise omit `where` so existing vault scope is preserved.
+    const secretWhere = mode === "create" || whereChanged
+      ? (server.where ?? null)
+      : (existingServer?.where ?? undefined);
     for (const secret of secrets) {
       if (!secret.value.length) continue;
-      const stored = await registry.setSecret({ server: server.name, field: secret.field, name: secret.name, value: secret.value });
+      const stored = await registry.setSecret({
+        server: server.name,
+        field: secret.field,
+        name: secret.name,
+        value: secret.value,
+        ...(secretWhere !== undefined ? { where: secretWhere } : {}),
+      });
       if (!stored.ok) return stored.message;
     }
-    const prevRef: { current: McpRegistryServer | null } = { current: null };
     const written = await writeServers((current) => {
       const index = current.findIndex((entry) => entry.name === server.name);
       if (mode === "create") return addMcpRegistryServer(current, server);
       if (index < 0) return `${server.name} was removed on another computer.`;
-      prevRef.current = current[index] ?? null;
       return current.map((entry, at) => (at === index ? server : entry));
     });
     if (written) return written;
     if (mode === "create") markFoundHere("mcp-once");
-    if (mode === "edit" && server.where && JSON.stringify(prevRef.current?.where ?? null) !== JSON.stringify(server.where)) {
+    // When widening (or clearing restrictions), update vault `where_scope` after
+    // the settings write lands so excluded machines never get credentials early.
+    if (whereChanged && !narrowingWhere && typeof registry.syncWhere === "function") {
+      const synced = await registry.syncWhere({ server: server.name, where: server.where ?? null });
+      if (!synced.ok) return synced.message;
+    }
+    if (whereChanged) {
       const target = offTarget("machine");
       if (target) await writeOff(target, server.name, false);
     }
-    if (mode === "edit" && server.projects && JSON.stringify(prevRef.current?.projects ?? null) !== JSON.stringify(server.projects)) {
+    if (projectsChanged) {
       const target = offTarget("project");
       if (target) await writeOff(target, server.name, false);
     }
@@ -437,12 +499,31 @@ export function useMcpRegistry(): McpRegistryApi {
 
   const setSecret = useCallback((server: string, field: McpSecretField, name: string, value: string) => mutate(async () => {
     const registry = window.ade?.mcpRegistry;
+    const settings = window.ade?.accountSettings;
     if (!isAdeAvailable(registry)) return NO_BRIDGE;
-    const stored = await registry.setSecret({ server, field, name, value });
+    // Read the brain's freshest server scope so a stale renderer cache can
+    // never widen an already-restricted server's vault `where_scope`.
+    let where: WhereScope | undefined;
+    if (settings) {
+      const row = await settings.get({ scope: ACCOUNT_SCOPE_ALL, key: MCP_SERVERS_SETTING_KEY });
+      if (row.ok) {
+        const matched = normalizeMcpRegistry(row.value).find((entry) => entry.name === server);
+        if (matched?.where && normalizeWhereScope(matched.where).mode !== "everywhere") {
+          where = matched.where;
+        }
+      }
+    }
+    const stored = await registry.setSecret({
+      server,
+      field,
+      name,
+      value,
+      ...(where !== undefined ? { where } : {}),
+    });
     return stored.ok ? null : stored.message;
   }), [mutate]);
 
-  const importFound = useCallback((name: string) => mutate(async () => {
+  const importFound = useCallback((name: string, scope?: { where?: WhereScope; projects?: ProjectsScope }) => mutate(async () => {
     const registry = window.ade?.mcpRegistry;
     if (!isAdeAvailable(registry)) return NO_BRIDGE;
     // The import replaces the vault values under this name. Read the list as
@@ -453,7 +534,12 @@ export function useMcpRegistry(): McpRegistryApi {
     const row = await settings.get({ scope: ACCOUNT_SCOPE_ALL, key: MCP_SERVERS_SETTING_KEY });
     if (!row.ok) return row.message;
     if (normalizeMcpRegistry(row.value).some((entry) => entry.name === name)) return `You already have a server named ${name}.`;
-    const imported = await registry.import({ name, projectRoot });
+    const imported = await registry.import({
+      name,
+      projectRoot,
+      ...(scope?.where ? { where: scope.where } : {}),
+      ...(scope?.projects ? { projects: scope.projects } : {}),
+    });
     if (!imported.ok) return imported.message;
     const written = await writeServers((current) => addMcpRegistryServer(current, imported.value));
     if (!written) markFoundHere("mcp-once");

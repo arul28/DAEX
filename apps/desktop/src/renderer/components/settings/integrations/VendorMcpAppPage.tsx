@@ -39,10 +39,15 @@ import { Banner } from "../../ui/notice";
 import { ModernRow, ModernRows, ModernSection } from "../primitives";
 import { SolidLogo } from "../providers/ProviderHero";
 import { mcpCatalogueBrand } from "../mcp/mcpCatalogueBrand";
+import { McpComputersGrid } from "../mcp/McpComputersGrid";
 import { useMcpSignIn } from "../mcp/mcpSignIn";
 import type { McpRegistryApi, McpSecretValue } from "../mcp/useMcpRegistry";
 import { mcpServerStatus, mcpServerStatusView, mcpStatusWantsSignIn } from "../mcp/mcpServerStatus";
-import type { IntegrationScopesState } from "./useIntegrationScopes";
+import { ProjectScopePicker } from "./ProjectScopePicker";
+import { projectsScopeHint, type IntegrationScopesState } from "./useIntegrationScopes";
+import "./integrationPage.css";
+import "./connectApps.css";
+import "../mcp/mcpServers.css";
 import {
   IntegrationAccountHeader,
   IntegrationScopeRows,
@@ -399,18 +404,30 @@ export function VendorMcpAppPage({
       ) : (
         <>
           <ModernSection group={`vendor-where-${entry.id}`} title="Where it works">
-            <ModernRows>
-              <IntegrationScopeRows
-                where={draft.preWhere}
-                projects={draft.preProjects}
-                scopes={scopes}
+            <div className="ade-mcp-useon-card">
+              <McpComputersGrid
+                value={draft.preWhere}
+                machines={scopes.machines}
+                loading={scopes.machinesLoading}
                 disabled={busy || isWeb}
-                hidePersonalChats
-                defaultScopeKind={defaultScopeKind}
-                appName={entry.name}
-                readOnlyHint={isWeb ? "Set on your computer." : null}
-                onChangeWhere={draft.setPreWhere}
-                onChangeProjects={draft.setPreProjects}
+                onChange={draft.setPreWhere}
+              />
+            </div>
+            <ModernRows>
+              <ModernRow
+                title="Projects"
+                hint={isWeb ? "Set on your computer." : projectsScopeHint(draft.preProjects, defaultScopeKind, entry.name)}
+                control={(
+                  <ProjectScopePicker
+                    value={draft.preProjects}
+                    projects={scopes.projects}
+                    loading={scopes.projectsLoading}
+                    error={scopes.projectsError}
+                    hidePersonalChats
+                    disabled={busy || isWeb}
+                    onChange={draft.setPreProjects}
+                  />
+                )}
               />
               <ModernRow
                 title="Permissions"
@@ -522,6 +539,13 @@ export function VendorMcpAppPage({
         )}
       >
         <div className="ade-app-add-form">
+          <McpComputersGrid
+            value={draft.addWhere}
+            machines={scopes.machines}
+            loading={scopes.machinesLoading}
+            disabled={busy}
+            onChange={draft.setAddWhere}
+          />
           <ModernRows>
             <ModernRow
               title="Account name"
@@ -540,17 +564,21 @@ export function VendorMcpAppPage({
                 />
               )}
             />
-            <IntegrationScopeRows
-              where={draft.addWhere}
-              projects={draft.addProjects}
-              scopes={scopes}
-              inDialog
-              hidePersonalChats
-              defaultScopeKind={defaultScopeKind}
-              appName={entry.name}
-              disabled={busy}
-              onChangeWhere={draft.setAddWhere}
-              onChangeProjects={draft.setAddProjects}
+            <ModernRow
+              title="Projects"
+              hint={projectsScopeHint(draft.addProjects, defaultScopeKind, entry.name)}
+              control={(
+                <ProjectScopePicker
+                  value={draft.addProjects}
+                  projects={scopes.projects}
+                  loading={scopes.projectsLoading}
+                  error={scopes.projectsError}
+                  inDialog
+                  hidePersonalChats
+                  disabled={busy}
+                  onChange={draft.setAddProjects}
+                />
+              )}
             />
             {secretSpecs.map((spec) => (
               <ModernRow

@@ -1510,7 +1510,7 @@ export type CliPlan =
   | { kind: "serve"; rest: string[] }
   | { kind: "rpc-stdio"; rest: string[] }
   | { kind: "apps-mcp-stdio"; rest: string[] }
-  | { kind: "mcp-stdio-bridge" }
+  | { kind: "mcp-stdio-bridge"; serverName?: string; projectRoot?: string }
   | { kind: "pty-host-worker" }
   | { kind: "usage-ledger-worker" }
   | { kind: "sdk-worker"; worker: SdkWorkerName }
@@ -26717,7 +26717,32 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     // other `ade mcp` word is ADE MCP.
     const word = args.find((arg) => !arg.startsWith("-"));
     if (word === "stdio-bridge") {
-      return { kind: "mcp-stdio-bridge" };
+      const rest = args.slice(args.indexOf(word) + 1);
+      const serverFlag = readValue(rest, ["--server"]);
+      const projectFlag = readValue(rest, ["--project"]);
+      // Skip both `--flag` and its value when collecting positional args so
+      // `stdio-bridge --project /x registry foo` resolves `foo`, not `/x`.
+      const positionals: string[] = [];
+      for (let i = 0; i < rest.length; i += 1) {
+        const token = rest[i]!;
+        if (token === "--server" || token === "--project") {
+          i += 1;
+          continue;
+        }
+        if (token.startsWith("-")) continue;
+        positionals.push(token);
+      }
+      const serverName = (
+        serverFlag
+        ?? (positionals[0] === "registry" ? positionals[1] : positionals[0])
+        ?? ""
+      ).trim() || undefined;
+      const projectRoot = projectFlag?.trim() || undefined;
+      return {
+        kind: "mcp-stdio-bridge",
+        ...(serverName ? { serverName } : {}),
+        ...(projectRoot ? { projectRoot } : {}),
+      };
     }
     if (word === "servers" || word === "server") {
       args.splice(args.indexOf(word), 1);
@@ -47900,7 +47925,10 @@ async function runParsedCli(
       return { output: "", exitCode: 0 };
     }
     if (plan.kind === "mcp-stdio-bridge") {
-      await runMcpStdioBridge();
+      await runMcpStdioBridge({
+        ...(plan.serverName ? { serverName: plan.serverName } : {}),
+        ...(plan.projectRoot ? { projectRoot: plan.projectRoot } : {}),
+      });
       return { output: "", exitCode: 0 };
     }
     if (plan.kind === "apps-mcp-stdio") {

@@ -479,6 +479,11 @@
 		E2000000000000000000DE06 /* SettingsAccountPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000000DE06 /* SettingsAccountPage.swift */; };
 		5E77000000000000000B0004 /* SettingsProvidersPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E77000000000000000A0004 /* SettingsProvidersPage.swift */; };
 		5E77000000000000000B0005 /* SettingsIntegrationsPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E77000000000000000A0005 /* SettingsIntegrationsPage.swift */; };
+		C9F0000000000000000B0001 /* McpRegistryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9F0000000000000000A0001 /* McpRegistryStore.swift */; };
+		C9F0000000000000000B0002 /* SettingsMcpScopePickers.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9F0000000000000000A0002 /* SettingsMcpScopePickers.swift */; };
+		C9F0000000000000000B0003 /* SettingsMcpServersSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9F0000000000000000A0003 /* SettingsMcpServersSection.swift */; };
+		C9F0000000000000000B0004 /* SettingsMcpDetailPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9F0000000000000000A0004 /* SettingsMcpDetailPage.swift */; };
+		C9F0000000000000000B0005 /* SettingsMcpPreviews.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9F0000000000000000A0005 /* SettingsMcpPreviews.swift */; };
 		5E77000000000000000B0006 /* SettingsLanesPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E77000000000000000A0006 /* SettingsLanesPage.swift */; };
 		5E77000000000000000B00F1 /* SettingsSpendCapPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E77000000000000000A00F1 /* SettingsSpendCapPage.swift */; };
 		5E77000000000000000B0007 /* SyncService+SettingsPages.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E77000000000000000A0007 /* SyncService+SettingsPages.swift */; };
@@ -1162,6 +1167,11 @@
 		D2000000000000000000DE06 /* SettingsAccountPage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsAccountPage.swift; path = ADE/Views/Settings/SettingsAccountPage.swift; sourceTree = "<group>"; };
 		5E77000000000000000A0004 /* SettingsProvidersPage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsProvidersPage.swift; path = ADE/Views/Settings/SettingsProvidersPage.swift; sourceTree = "<group>"; };
 		5E77000000000000000A0005 /* SettingsIntegrationsPage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsIntegrationsPage.swift; path = ADE/Views/Settings/SettingsIntegrationsPage.swift; sourceTree = "<group>"; };
+		C9F0000000000000000A0001 /* McpRegistryStore.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = McpRegistryStore.swift; path = ADE/Services/McpRegistryStore.swift; sourceTree = "<group>"; };
+		C9F0000000000000000A0002 /* SettingsMcpScopePickers.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsMcpScopePickers.swift; path = ADE/Views/Settings/SettingsMcpScopePickers.swift; sourceTree = "<group>"; };
+		C9F0000000000000000A0003 /* SettingsMcpServersSection.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsMcpServersSection.swift; path = ADE/Views/Settings/SettingsMcpServersSection.swift; sourceTree = "<group>"; };
+		C9F0000000000000000A0004 /* SettingsMcpDetailPage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsMcpDetailPage.swift; path = ADE/Views/Settings/SettingsMcpDetailPage.swift; sourceTree = "<group>"; };
+		C9F0000000000000000A0005 /* SettingsMcpPreviews.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsMcpPreviews.swift; path = ADE/Views/Settings/SettingsMcpPreviews.swift; sourceTree = "<group>"; };
 		5E77000000000000000A0006 /* SettingsLanesPage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsLanesPage.swift; path = ADE/Views/Settings/SettingsLanesPage.swift; sourceTree = "<group>"; };
 		5E77000000000000000A00F1 /* SettingsSpendCapPage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsSpendCapPage.swift; path = ADE/Views/Settings/SettingsSpendCapPage.swift; sourceTree = "<group>"; };
 		5E77000000000000000A0007 /* SyncService+SettingsPages.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = "SyncService+SettingsPages.swift"; path = "ADE/Services/SyncService+SettingsPages.swift"; sourceTree = "<group>"; };
@@ -1877,6 +1887,10 @@
 				5E77000000000000000A0004 /* SettingsProvidersPage.swift */,
 				C1AD000000000000000A0003 /* SettingsCloudAccountProviders.swift */,
 				5E77000000000000000A0005 /* SettingsIntegrationsPage.swift */,
+				C9F0000000000000000A0002 /* SettingsMcpScopePickers.swift */,
+				C9F0000000000000000A0003 /* SettingsMcpServersSection.swift */,
+				C9F0000000000000000A0004 /* SettingsMcpDetailPage.swift */,
+				C9F0000000000000000A0005 /* SettingsMcpPreviews.swift */,
 				5E77000000000000000A0006 /* SettingsLanesPage.swift */,
 				5E77000000000000000A00F1 /* SettingsSpendCapPage.swift */,
 				D2000000000000000000DE23 /* SettingsDeletedArchivedPage.swift */,
@@ -1966,6 +1980,7 @@
 				D2000000000000000000DE07 /* AccountProjects.swift */,
 				D2000000000000000000DE10 /* GitHubAccountCredential.swift */,
 				FA55A0000000000000000A01 /* PasswordsVault.swift */,
+				C9F0000000000000000A0001 /* McpRegistryStore.swift */,
 				D2000000000000000000DE11 /* GitHubDirectClient.swift */,
 				D2000000000000000000DE01 /* DeviceSignInApproval.swift */,
 				C5A000000000000000000001 /* MobileTrustResetPolicy.swift */,
@@ -2778,6 +2793,11 @@
 				5E77000000000000000B0004 /* SettingsProvidersPage.swift in Sources */,
 				C1AD000000000000000B0003 /* SettingsCloudAccountProviders.swift in Sources */,
 				5E77000000000000000B0005 /* SettingsIntegrationsPage.swift in Sources */,
+				C9F0000000000000000B0001 /* McpRegistryStore.swift in Sources */,
+				C9F0000000000000000B0002 /* SettingsMcpScopePickers.swift in Sources */,
+				C9F0000000000000000B0003 /* SettingsMcpServersSection.swift in Sources */,
+				C9F0000000000000000B0004 /* SettingsMcpDetailPage.swift in Sources */,
+				C9F0000000000000000B0005 /* SettingsMcpPreviews.swift in Sources */,
 				5E77000000000000000B0006 /* SettingsLanesPage.swift in Sources */,
 				5E77000000000000000B00F1 /* SettingsSpendCapPage.swift in Sources */,
 				5E77000000000000000B0007 /* SyncService+SettingsPages.swift in Sources */,

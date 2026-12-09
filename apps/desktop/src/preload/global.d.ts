@@ -44,7 +44,7 @@ import type {
   LaneShareUpdateRightsResult,
 } from "../shared/types/laneShare";
 import type { ProviderLoginProvider, ProviderLoginStatus as ProviderLoginSyncStatus } from "../shared/types/providerLogins";
-import type { WhereScope } from "../shared/whereScope";
+import type { ProjectsScope, WhereScope } from "../shared/whereScope";
 import type {
   PasswordImportResult,
   PasswordItemSummary,
@@ -5800,12 +5800,14 @@ declare global {
          * Optional: an older desktop has no such call.
          */
         connections?: (args: { names: string[]; force?: boolean }) => Promise<McpRegistryResult<McpRegistryConnections>>;
-        setSecret: (args: McpRegistrySecretRef & { value: string }) => Promise<McpRegistryResult<null>>;
+        setSecret: (args: McpRegistrySecretRef & { value: string; where?: WhereScope | null }) => Promise<McpRegistryResult<null>>;
         removeSecret: (args: McpRegistrySecretRef) => Promise<McpRegistryResult<null>>;
+        /** Propagates `where` onto every vaulted credential for `server`. */
+        syncWhere?: (args: { server: string; where: WhereScope | null }) => Promise<McpRegistryResult<null>>;
         /** Drops the vault items `server` no longer names; all of them when `keep` is null. */
         pruneSecrets: (args: { server: string; keep: McpRegistryServer | null }) => Promise<McpRegistryResult<null>>;
         scan: (args: { projectRoot: string | null }) => Promise<McpRegistryScan>;
-        import: (args: { name: string; projectRoot: string | null }) => Promise<McpRegistryImportResult>;
+        import: (args: { name: string; projectRoot: string | null; where?: WhereScope | null; projects?: ProjectsScope | null }) => Promise<McpRegistryImportResult>;
         /**
          * Browser sign-in, run on this computer; the token goes to the account
          * vault. Resolves when the browser comes back, or on cancel / timeout.

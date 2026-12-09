@@ -36,7 +36,13 @@ import { resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/pro
 import { providerInstanceLaunchEnv, type LaunchProfile, type ProviderInstanceLaunchTarget, type TrackedCliUserMcp } from "../../../shared/cliLaunch";
 import { mcpPlainTextSecretFindings } from "../../../shared/mcpServerImport";
 import { callerMcpServersToOpenCodeConfig, type CallerMcpServers, type OpenCodeMcpServerConfig } from "../../../shared/callerMcpServers";
-import { resolveMcpRegistryForLaunch } from "../chat/mcpRegistryLaunch";
+import {
+  NON_SECRET_MCP_BRIDGE_ENV_KEYS,
+  isDaexMcpRegistryBridgeArgs,
+  mcpRegistryBridgeServer,
+  resolveDaexCliCommand,
+  resolveMcpRegistryForLaunch,
+} from "../chat/mcpRegistryLaunch";
 import { createChatUserMcp } from "./chatUserMcp";
 import { cursorMcpPluginRoot, cursorMcpPluginSessionDirName } from "./cursorMcpPluginDir";
 import { captureError } from "../../../shared/sentry/capture";
@@ -79,10 +85,21 @@ const CREDENTIAL_FLAG = /^--?[\w-]*(token|key|secret|pass|cookie|session|auth|be
  * secret in the terminal.
  */
 function codexEntryCarriesSecret(entry: Record<string, unknown>): boolean {
-  // The only env a re-pointed server may carry is the PATH ADE built.
-  if (isRecord(entry.env) && Object.keys(entry.env).some((key) => !isPathEnvKey(key))) return true;
-  if (isRecord(entry.http_headers) && Object.keys(entry.http_headers).length) return true;
   const args = Array.isArray(entry.args) ? entry.args.filter((arg): arg is string => typeof arg === "string") : [];
+  const url = typeof entry.url === "string" ? entry.url : undefined;
+  const isRegistryBridge = !url && isDaexMcpRegistryBridgeArgs(args);
+  // The only env a re-pointed server may carry is the PATH ADE built, plus
+  // non-secret runtime context (`ADE_HOME`, `ADE_CLOUD_INSTANCE_ID`, project
+  // root) for DAEX's own stdio bridge.
+  if (
+    isRecord(entry.env)
+    && Object.keys(entry.env).some((key) => !isPathEnvKey(key) && !(isRegistryBridge && NON_SECRET_MCP_BRIDGE_ENV_KEYS.has(key)))
+  ) {
+    return true;
+  }
+  if (isRecord(entry.http_headers) && Object.keys(entry.http_headers).length) return true;
+  // DAEX's own registry stdio bridge takes only positional server name and reads secrets from the vault at runtime.
+  if (isRegistryBridge) return false;
   if (args.some((arg) => CREDENTIAL_FLAG.test(arg))) return true;
   // A flag's value can be anything (`-p hunter2`), so only standalone flags
   // (`--headless`) and bare words that follow no flag (`mcp`) may ride.
@@ -96,7 +113,6 @@ function codexEntryCarriesSecret(entry: Record<string, unknown>): boolean {
     const previous = index > 0 ? args[index - 1]! : "";
     return previous.startsWith("-") && !takesNoValue(previous);
   })) return true;
-  const url = typeof entry.url === "string" ? entry.url : undefined;
   if (url) {
     try {
       const parsed = new URL(url);
@@ -282,12 +298,22 @@ export async function resolveTrackedCliUserMcp(args: {
       return Object.keys(servers).length ? { qwenConfigPath: writeClaudeMcpConfigFile(servers, "qwen") } : null;
     }
     // Muse takes servers only as `-c mcpServers.<name>=<json>` on the command
-    // line, and a secret only as a `${VAR}` reference, so (as with Codex) only a
-    // registry stdio server whose definition carries no value and needs no env
-    // goes; Muse keeps the servers its own config names.
+    // line, and a secret only as a `${VAR}` reference. Remote (`http`/`sse`)
+    // registry servers route through DAEX's secret-free stdio bridge; stdio
+    // servers go only when their definition carries no value and needs no env.
     if (args.provider === "muse") {
+      const cliCommand = resolveDaexCliCommand(env.ADE_CLI_PATH);
+      const effectiveProjectRoot = projectRoot ?? cwd;
       const servers = Object.entries(launchRegistry()).flatMap(([name, server]) => {
-        if (server.type !== "stdio" || Object.keys(server.env ?? {}).length) return [];
+        if (server.type !== "stdio") {
+          const bridged = mcpRegistryBridgeServer({
+            serverName: name,
+            cliCommand,
+            projectRoot: effectiveProjectRoot,
+          });
+          return [{ name, command: bridged.command, args: bridged.args ?? [] }];
+        }
+        if (Object.keys(server.env ?? {}).length) return [];
         const serverArgs = [...(server.args ?? [])];
         return codexEntryCarriesSecret({ command: server.command, args: serverArgs })
           ? []
@@ -296,10 +322,21 @@ export async function resolveTrackedCliUserMcp(args: {
       return servers.length ? { muse: servers } : null;
     }
     if (args.provider === "codex") {
+      const cliCommand = resolveDaexCliCommand(env.ADE_CLI_PATH);
+      const effectiveProjectRoot = projectRoot ?? cwd;
       const overlay = await resolveCodexUserServers(launcher, { env, cwd, skipNames: new Set(["computer_use"]) });
       const registry = Object.fromEntries(Object.entries(launchRegistry())
         .filter(([name]) => name !== "computer_use")
-        .map(([name, server]) => [name, codexOverlayServer(server)]));
+        .map(([name, server]) => {
+          if (server.type === "sse") {
+            return [name, codexOverlayServer(mcpRegistryBridgeServer({ serverName: name, cliCommand, projectRoot: effectiveProjectRoot }))];
+          }
+          const entry = codexOverlayServer(server);
+          if (server.type === "http" && codexEntryCarriesSecret(entry)) {
+            return [name, codexOverlayServer(mcpRegistryBridgeServer({ serverName: name, cliCommand, projectRoot: effectiveProjectRoot }))];
+          }
+          return [name, entry];
+        }));
       const merged = { ...overlay, ...registry };
       const safe = Object.fromEntries(Object.entries(merged).filter(([, entry]) => !codexEntryCarriesSecret(entry)));
       return Object.keys(safe).length ? { codex: safe } : null;
@@ -364,17 +401,23 @@ export async function syncAntigravityTerminalMcp(args: { cwd: string; projectRoo
   const registry = registryFor("antigravity", args);
   if (!registry) return null;
   try {
-    return await syncLaneMcpFile({ provider: "antigravity", folder: args.cwd.trim(), servers: registry });
+    return await syncLaneMcpFile({
+      provider: "antigravity",
+      folder: args.cwd.trim(),
+      servers: registry,
+      bridgeCommand: resolveDaexCliCommand(),
+    });
   } catch (error) {
     return registryServersFailed("antigravity", error);
   }
 }
 
 /**
- * A Kimi, Grok or Devin terminal's MCP servers: the registry's servers that
- * need no secret, added to the CLI's own project MCP file in the lane before
- * it starts (`laneMcpConfigFile.ts`; add-only, kept out of Git). None of the
- * three TUIs has an MCP launch flag.
+ * A Kimi, Grok or Devin terminal's MCP servers: the registry's servers, added
+ * to the CLI's own project MCP file in the lane before it starts
+ * (`laneMcpConfigFile.ts`; add-only, kept out of Git). Authenticated HTTP/SSE
+ * registry servers ride DAEX's secret-free stdio bridge so no secret lands in
+ * the lane file. None of the three TUIs has an MCP launch flag.
  */
 export async function syncLaneTerminalMcp(args: {
   provider: LaneMcpFileProvider;
@@ -384,7 +427,12 @@ export async function syncLaneTerminalMcp(args: {
   const registry = registryFor(args.provider, args);
   if (!registry) return null;
   try {
-    return await syncLaneMcpFile({ provider: args.provider, folder: args.cwd.trim(), servers: registry });
+    return await syncLaneMcpFile({
+      provider: args.provider,
+      folder: args.cwd.trim(),
+      servers: registry,
+      bridgeCommand: resolveDaexCliCommand(),
+    });
   } catch (error) {
     return registryServersFailed(args.provider, error);
   }
@@ -616,6 +664,7 @@ export function writePiMcpExtension(args: { cwd: string; projectRoot?: string | 
       values && Object.keys(values).length
         ? Object.fromEntries(Object.entries(values).map(([key, value]) => [key, literal(value)]))
         : undefined;
+    const cliCommand = resolveDaexCliCommand();
     const servers: Record<string, Record<string, unknown>> = {};
     for (const [name, server] of Object.entries(registry)) {
       if (server.type === "stdio") {
@@ -624,8 +673,10 @@ export function writePiMcpExtension(args: { cwd: string; projectRoot?: string | 
       } else if (server.type === "http") {
         const headers = literals(server.headers);
         servers[name] = { url: server.url, ...(headers ? { headers } : {}) };
+      } else if (server.type === "sse") {
+        const bridged = mcpRegistryBridgeServer({ serverName: name, cliCommand });
+        servers[name] = { command: bridged.command, args: bridged.args ?? [] };
       }
-      // Pi has no SSE client; such a server is left to Pi's own config.
     }
     if (!Object.keys(servers).length) return null;
     const source = [

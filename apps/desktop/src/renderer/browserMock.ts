@@ -7796,6 +7796,43 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         seed("features.found.m-mockcloud", { "ade-cloud": now - 7 * day, phone: now - 4 * day, lanes: now - 12 * day });
         seed("features.found.w-mockwindow", { "home-widgets": now - 10 * day, "grid-view": now - 2 * day });
       }
+      if (new URLSearchParams(window.location.search).get("mockMcpShowcase")) {
+        const at = new Date().toISOString();
+        rows.set(rowKey("all", "mcp.servers"), {
+          scope: "all",
+          key: "mcp.servers",
+          value: [
+            {
+              name: "HIGGSFIELD",
+              transport: "http",
+              url: "https://mcp.higgsfield.ai/mcp",
+              envNames: [],
+              headerNames: [],
+              enabled: true,
+            },
+            {
+              name: "ProductHunt",
+              transport: "http",
+              url: "https://mcp.producthunt.com/mcp",
+              envNames: [],
+              headerNames: [],
+              enabled: true,
+            },
+            {
+              name: "InternalDocs",
+              transport: "http",
+              url: "https://mcp.internal.dev/mcp",
+              envNames: [],
+              headerNames: ["Authorization"],
+              where: { mode: "only", machines: ["mk_studio"] },
+              enabled: true,
+            },
+          ],
+          updatedAt: at,
+          changedAt: at,
+          writerDeviceId: "browser-mock",
+        });
+      }
       return {
         list: async (args?: { scope?: string | null }) => ({
           ok: true as const,
@@ -7827,26 +7864,42 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
     // Settings > Integrations > MCP servers, in memory. Values given to `setSecret` are kept
     // only as "held" flags, as the real bridge never hands one back either.
     mcpRegistry: (() => {
-      const held = new Set<string>();
-      const signedIn = new Map<string, string>();
+      const showcase = Boolean(new URLSearchParams(window.location.search).get("mockMcpShowcase"));
+      const held = new Set<string>(showcase ? [mcpSecretVaultKey("InternalDocs", "header", "Authorization")] : []);
+      const signedIn = new Map<string, string>(
+        showcase ? [["HIGGSFIELD", new Date(Date.now() + 9 * 60 * 60 * 1000).toISOString()]] : [],
+      );
       const secretKey = (ref: { server: string; field: string; name: string }) =>
         mcpSecretVaultKey(ref.server, ref.field === "header" ? "header" : "env", ref.name);
-      const found = [
-        { name: "linear", transport: "http" as const, url: "https://mcp.linear.app/mcp", envNames: [], headerNames: [], providers: ["codex" as const, "droid" as const] },
-        {
-          name: "posthog",
-          transport: "stdio" as const,
-          command: "npx",
-          args: ["-y", "mcp-remote@latest", "https://mcp.posthog.com/sse"],
-          envNames: ["POSTHOG_AUTH_HEADER"],
-          headerNames: [],
-          providers: ["codex" as const],
-        },
-      ];
+      const found = showcase
+        ? [
+            { name: "context7", transport: "stdio" as const, command: "npx", args: ["-y", "@upstash/context7-mcp@latest"], envNames: [], headerNames: [], providers: ["claude" as const, "antigravity" as const] },
+            { name: "figma", transport: "http" as const, url: "https://mcp.figma.com/mcp", envNames: [], headerNames: [], providers: ["claude" as const] },
+            { name: "graphite", transport: "stdio" as const, command: "gt", args: ["mcp"], envNames: [], headerNames: [], providers: ["claude" as const] },
+            { name: "linear", transport: "http" as const, url: "https://mcp.linear.app/mcp", envNames: [], headerNames: [], providers: ["codex" as const] },
+          ]
+        : [
+            { name: "linear", transport: "http" as const, url: "https://mcp.linear.app/mcp", envNames: [], headerNames: [], providers: ["codex" as const, "droid" as const] },
+            {
+              name: "posthog",
+              transport: "stdio" as const,
+              command: "npx",
+              args: ["-y", "mcp-remote@latest", "https://mcp.posthog.com/sse"],
+              envNames: ["POSTHOG_AUTH_HEADER"],
+              headerNames: [],
+              providers: ["codex" as const],
+            },
+          ];
       return {
         // `?mockNewIntegration`: every chat's agent started before this integration was added.
         chatStatus: async () => ({ missing: browserMockFlag("mockNewIntegration") ? ["Notion"] : [], changed: [], removed: [] }),
-        context: async () => ({ deviceOffKey: "device.browser-mock.mcp.off", repoScope: "repo:github.com/ade/browser-preview", cached: null }),
+        context: async () => ({
+          deviceOffKey: "device.browser-mock.mcp.off",
+          machineKey: "mk_studio",
+          isCloud: false,
+          repoScope: "repo:github.com/ade/browser-preview",
+          cached: null,
+        }),
         check: async (args: { servers: Array<{ name: string; transport: string; command?: string; envNames: string[]; headerNames: string[] }> }) => ({
           ok: true as const,
           value: {
@@ -7870,10 +7923,18 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           ok: true as const,
           value: {
             repaired: [],
-            connections: args.names.map((name) => (signedIn.has(name) || [...held].some((key) =>
-              key.startsWith(`${mcpSecretVaultKeyPrefix(name)}header/`) && isMcpAuthHeaderName(key.slice(`${mcpSecretVaultKeyPrefix(name)}header/`.length)))
-              ? { server: name, state: "connected" as const, transport: "http" as const, toolCount: 12, signInOffered: false, toolsNeedingSignIn: null, turnedAway: false, checkedAt: new Date().toISOString() }
-              : { server: name, state: "needs-sign-in" as const, transport: "http" as const, checkedAt: new Date().toISOString() })),
+            connections: args.names.map((name) => {
+              if (showcase && name === "HIGGSFIELD" && signedIn.has(name)) {
+                return { server: name, state: "connected" as const, transport: "http" as const, toolCount: 272, signInOffered: false, toolsNeedingSignIn: null, turnedAway: false, checkedAt: new Date().toISOString() };
+              }
+              if (showcase && name === "ProductHunt" && !signedIn.has(name)) {
+                return { server: name, state: "connected" as const, transport: "http" as const, toolCount: 34, signInOffered: true, toolsNeedingSignIn: 25, turnedAway: false, checkedAt: new Date().toISOString() };
+              }
+              return signedIn.has(name) || [...held].some((key) =>
+                key.startsWith(`${mcpSecretVaultKeyPrefix(name)}header/`) && isMcpAuthHeaderName(key.slice(`${mcpSecretVaultKeyPrefix(name)}header/`.length)))
+                ? { server: name, state: "connected" as const, transport: "http" as const, toolCount: name === "InternalDocs" ? 18 : 12, signInOffered: false, toolsNeedingSignIn: null, turnedAway: false, checkedAt: new Date().toISOString() }
+                : { server: name, state: "needs-sign-in" as const, transport: "http" as const, checkedAt: new Date().toISOString() };
+            }),
           },
         }),
         signIn: async (args: { server: { name: string } }) => {
@@ -7894,6 +7955,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           held.delete(secretKey(args));
           return { ok: true as const, value: null };
         },
+        syncWhere: async () => ({ ok: true as const, value: null }),
         pruneSecrets: async (args: { server: string; keep: { envNames: string[]; headerNames: string[] } | null }) => {
           const keep = new Set([
             ...(args.keep?.envNames ?? []).map((name) => secretKey({ server: args.server, field: "env", name })),
@@ -7905,11 +7967,19 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           return { ok: true as const, value: null };
         },
         scan: async () => ({ servers: found, skipped: [] }),
-        import: async (args: { name: string }) => {
+        import: async (args: { name: string; where?: { mode: string; machines: string[] } | null; projects?: { mode: string; projects: string[]; includePersonal: boolean } | null }) => {
           const server = found.find((entry) => entry.name === args.name);
           if (!server) return { ok: false as const, rejected: true as const, message: "That server is no longer in a provider's settings on this computer." };
           const { providers: _providers, ...definition } = server;
-          return { ok: true as const, value: { ...definition, enabled: true } };
+          return {
+            ok: true as const,
+            value: {
+              ...definition,
+              enabled: true,
+              ...(args.where && args.where.mode !== "everywhere" ? { where: args.where as never } : {}),
+              ...(args.projects && args.projects.mode !== "all" ? { projects: args.projects as never } : {}),
+            },
+          };
         },
       };
     })(),

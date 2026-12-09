@@ -418,7 +418,7 @@ import { ADE_ACCENT_COLOR } from "../../desktop/src/shared/themeTokens";
 import type { AccountVaultStore } from "./services/account/accountVaultStore";
 import { MCP_SECRET_VAULT_KIND } from "../../desktop/src/shared/mcpRegistry";
 import { setTrackedCliRegistrySecretReader } from "../../desktop/src/main/services/mcp/trackedCliUserMcp";
-import { createMcpRegistryAuthTokenResolver } from "../../desktop/src/main/services/mcp/mcpRegistryService";
+import { createMcpRegistryAuthTokenResolver, startHeadlessMcpOAuthRenewal } from "../../desktop/src/main/services/mcp/mcpRegistryService";
 import { getSharedPushPublisherService, resolvePushRelayStateFile, type PushPrNotification, type PushPublisherDeps, type PushPublisherService } from "./services/push/pushPublisherService";
 import type { createFileService } from "../../desktop/src/main/services/files/fileService";
 import type { AppNavigationRequest, AppNavigationResult, PortLease, SyncRoleSnapshot, PrSummary } from "../../desktop/src/shared/types";
@@ -5167,6 +5167,12 @@ export async function createAdeRuntime(args: {
     // The lifecycle performs the first vault pull before it allows the
     // receipt-backed migration to inspect local credentials.
     await accountRuntimeLifecycle.initialize();
+    const stopMcpOAuthRenewal = startHeadlessMcpOAuthRenewal({
+      adeHome: resolveMachineAdeLayout().adeDir,
+      getVault: () => accountRuntimeLifecycle.getAccountVault(),
+      logger,
+    });
+    teardown.push(stopMcpOAuthRenewal);
     const detachPushSources = publishPushEvents
       ? pushPublisherService.attachSources(projectId, {
         // The lightweight no-agent headless chat stub intentionally exposes

@@ -4,7 +4,8 @@ import { GithubLogo, Plugs, ShareNetwork } from "@phosphor-icons/react";
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
 import { captureError } from "../../../shared/sentry/capture";
 import { PROVIDER_LOGINS_CLOUD_SETTING, readCloudSetting } from "../../../shared/providerLoginsCloudSetting";
-import { MCP_SERVERS_SETTING_KEY, MCP_TRANSPORT_LABEL, normalizeMcpRegistry } from "../../../shared/mcpRegistry";
+import { MCP_SERVERS_SETTING_KEY, MCP_TRANSPORT_LABEL, normalizeMcpRegistry, type McpRegistryServer } from "../../../shared/mcpRegistry";
+import { DAEX_CLOUD_WHERE_KEY, normalizeProjectsScope, normalizeWhereScope, whereAllowsMachine } from "../../../shared/whereScope";
 import { settingsRouteFor } from "../../../shared/settingsManifest";
 import { useGithubAccountApp } from "../../lib/useGithubAccountApp";
 import { Banner } from "../ui/notice";
@@ -170,34 +171,105 @@ export function WebSignInSharingCard() {
   );
 }
 
+function webMcpCloudSummary(server: McpRegistryServer): {
+  onCloud: boolean;
+  tone: "ok" | "neutral";
+  statusLabel: string;
+  detail: string;
+} {
+  const where = normalizeWhereScope(server.where);
+  const projects = normalizeProjectsScope(server.projects);
+  const allowedOnCloud = whereAllowsMachine(where, DAEX_CLOUD_WHERE_KEY, true);
+  const target = server.transport === "stdio"
+    ? [server.command ?? "", ...(server.args ?? [])].filter(Boolean).join(" ")
+    : (() => {
+        try {
+          const parsed = new URL(server.url ?? "");
+          return `${parsed.host}${parsed.pathname === "/" ? "" : parsed.pathname}`;
+        } catch {
+          return server.url ?? "";
+        }
+      })();
+  const projectNote = projects.mode === "only"
+    ? (projects.projects.length === 1 ? "1 project" : `${projects.projects.length} projects`)
+    : projects.mode === "except" && projects.projects.length > 0
+      ? `All except ${projects.projects.length}`
+      : null;
+
+  if (!server.enabled) {
+    return {
+      onCloud: false,
+      tone: "neutral",
+      statusLabel: "Turned off",
+      detail: [MCP_TRANSPORT_LABEL[server.transport], target, "Turned off"].filter(Boolean).join(" · "),
+    };
+  }
+  if (!allowedOnCloud) {
+    return {
+      onCloud: false,
+      tone: "neutral",
+      statusLabel: `Excluded from ${BRAND.CLOUD_NAME}`,
+      detail: [MCP_TRANSPORT_LABEL[server.transport], target, `Not on ${BRAND.CLOUD_NAME}`].filter(Boolean).join(" · "),
+    };
+  }
+  return {
+    onCloud: true,
+    tone: "ok",
+    statusLabel: `Active on ${BRAND.CLOUD_NAME}`,
+    detail: [MCP_TRANSPORT_LABEL[server.transport], target, projectNote].filter(Boolean).join(" · "),
+  };
+}
+
 /**
- * The account's MCP servers (`mcp.servers`), by name and kind only. Adding,
- * changing and their secrets stay on a computer: the web holds no vault.
+ * The account's MCP servers (`mcp.servers`), showing accurate DAEX Cloud
+ * availability and scope. Credentials and vault scope updates stay native
+ * (desktop or iOS app): the standalone web client never reads or writes secrets.
  */
 export function WebMcpServersCard() {
   const [read, reload] = useAccountSetting(MCP_SERVERS_SETTING_KEY);
   const servers = read.state === "ready" ? normalizeMcpRegistry(read.value) : [];
+  const rows = useMemo(
+    () => servers.map((server) => ({ server, summary: webMcpCloudSummary(server) })),
+    [servers],
+  );
+  const cloudActiveCount = rows.filter((row) => row.summary.onCloud).length;
   return (
     <section id="web-mcp-servers" className="kit-card adecd-card" aria-label="MCP servers">
       <header className="kit-card-head">
         <Plugs size={14} />
         MCP servers
+        {cloudActiveCount > 0 ? <span className="kit-card-head-count">{cloudActiveCount}</span> : null}
       </header>
       <div className="kit-card-body">
         {read.state === "failed" ? <ReadFailed id="web-mcp-servers-read" onRetry={reload} /> : null}
         {read.state === "ready" && servers.length === 0 ? (
-          <p className="adecd-lead">No MCP servers in your account. Add one in {BRAND.NAME} on a computer and every agent gets it, {BRAND.CLOUD_NAME} too.</p>
+          <p className="adecd-lead">
+            No MCP servers in your account. Add one in the {BRAND.NAME} desktop or iOS app and choose which computers and {BRAND.CLOUD_NAME} receive it.
+          </p>
         ) : null}
-        {servers.length ? (
+        {rows.length ? (
           <>
-            <p className="adecd-lead">Agents on every computer, {BRAND.CLOUD_NAME} too, get these. Add or change them in {BRAND.NAME} on a computer.</p>
+            <p className="adecd-lead">
+              {cloudActiveCount === rows.length
+                ? `All ${rows.length} MCP ${rows.length === 1 ? "server is" : "servers are"} enabled for ${BRAND.CLOUD_NAME}.`
+                : cloudActiveCount > 0
+                  ? `${cloudActiveCount} of ${rows.length} MCP servers ${cloudActiveCount === 1 ? "runs" : "run"} on ${BRAND.CLOUD_NAME}.`
+                  : `None of your ${rows.length} MCP servers are enabled for ${BRAND.CLOUD_NAME}.`}
+              {" "}Manage computers, projects, and credentials in the {BRAND.NAME} desktop or iOS app.
+            </p>
             <ul className="kit-panel adecd-signin-list">
-              {servers.map((server) => (
+              {rows.map(({ server, summary }) => (
                 <li key={server.name} className="adecd-signin">
                   <span className="adecd-signin-text">
-                    <b>{server.name}</b>
-                    <span>{MCP_TRANSPORT_LABEL[server.transport]}</span>
+                    <b>{server.label ? `${server.name} · ${server.label}` : server.name}</b>
+                    <span className="adecd-signin-wrap">{summary.detail}</span>
                   </span>
+                  <span
+                    className="kit-dot"
+                    data-state={summary.tone === "ok" ? "ok" : undefined}
+                    aria-label={summary.statusLabel}
+                    title={summary.statusLabel}
+                  />
                 </li>
               ))}
             </ul>

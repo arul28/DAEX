@@ -47,9 +47,15 @@ import {
   antigravityWorkspaceEntry,
   mergeAntigravityWorkspaceMcp,
   type AntigravityMcpEntry,
+  type AntigravityWorkspaceEntryOptions,
   type AntigravityWorkspaceMcpMerge,
   type AntigravityWorkspaceMcpOwned,
 } from "./antigravityWorkspaceMcp";
+import {
+  NON_SECRET_MCP_BRIDGE_ENV_KEYS,
+  isDaexMcpRegistryBridgeArgs,
+  resolveDaexCliSpawn,
+} from "../chat/mcpRegistryLaunch";
 import { excludeLaneFileFromGit, laneFileExcludeRule, laneFileTrackedByGit, removeLaneFileExcludeRule } from "./laneFileGit";
 import { isPathEnvKey } from "./pathEnvKey";
 
@@ -83,16 +89,22 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 export function laneMcpEntry(
   provider: LaneMcpFileProvider,
   server: CallerMcpServers[string],
+  options?: AntigravityWorkspaceEntryOptions,
 ): { entry: Entry } | { skip: "secret" | "sse" } {
   const filters = {
     ...(provider === "kimi" && server.allowedTools?.length ? { enabledTools: [...server.allowedTools] } : {}),
     ...(provider !== "grok" && server.disallowedTools?.length ? { disabledTools: [...server.disallowedTools] } : {}),
   };
   if (server.type === "stdio") {
-    const env = Object.entries(server.env ?? {});
-    if (env.some(([key]) => !isPathEnvKey(key))) return { skip: "secret" };
     const args = [...(server.args ?? [])];
-    if (mcpPlainTextSecretFindings({ args }).some((finding) => finding.kind === "value")) return { skip: "secret" };
+    const isRegistryBridge = isDaexMcpRegistryBridgeArgs(args);
+    const env = Object.entries(server.env ?? {});
+    if (env.some(([key]) => !isPathEnvKey(key) && !(isRegistryBridge && NON_SECRET_MCP_BRIDGE_ENV_KEYS.has(key)))) {
+      return { skip: "secret" };
+    }
+    if (!isRegistryBridge && mcpPlainTextSecretFindings({ args }).some((finding) => finding.kind === "value")) {
+      return { skip: "secret" };
+    }
     return {
       entry: {
         ...(provider === "kimi" ? { transport: "stdio" } : {}),
@@ -105,7 +117,20 @@ export function laneMcpEntry(
   }
   // Antigravity's check for a web server: no headers, nothing secret in the URL.
   const web = antigravityWorkspaceEntry({ ...server, type: "http" });
-  if (!web || "skip" in web) return { skip: "secret" };
+  if (!web || "skip" in web) {
+    if (options?.bridgeCommand && options?.serverName) {
+      const spawn = resolveDaexCliSpawn(options.bridgeCommand);
+      return {
+        entry: {
+          ...(provider === "kimi" ? { transport: "stdio" } : {}),
+          command: spawn.command,
+          args: [...spawn.prefixArgs, "mcp", "stdio-bridge", "registry", options.serverName],
+          ...filters,
+        },
+      };
+    }
+    return { skip: "secret" };
+  }
   return {
     entry: {
       ...(provider === "grok" ? {} : { transport: server.type === "sse" ? "sse" : "http" }),
@@ -262,7 +287,10 @@ type LaneMcpSpec = {
   /** The file, relative to the lane folder (forward slashes). */
   relative: string;
   /** One registry server as the file names it, why it stays out, or null when it is not for this file. */
-  mapEntry: (server: CallerMcpServers[string]) => { entry: Entry } | { skip: "secret" | "sse" } | null;
+  mapEntry: (
+    server: CallerMcpServers[string],
+    options?: AntigravityWorkspaceEntryOptions,
+  ) => { entry: Entry } | { skip: "secret" | "sse" } | null;
   /** The add-only merge of DAEX's entries into the file's text (null: no file). Pure. */
   merge: (text: string | null, owned: Owned, desired: Readonly<Record<string, Entry>>) => Merge;
   /** Names the person already uses outside the file (a global config), so DAEX adds none of them. */
@@ -272,17 +300,17 @@ type LaneMcpSpec = {
 const LANE_MCP_SPECS:Readonly<Record<LaneMcpSyncProvider, LaneMcpSpec>> = {
   kimi: {
     relative: LANE_MCP_FILES.kimi,
-    mapEntry: (server) => laneMcpEntry("kimi", server),
+    mapEntry: (server, options) => laneMcpEntry("kimi", server, options),
     merge: mergeAntigravityWorkspaceMcp,
   },
   grok: {
     relative: LANE_MCP_FILES.grok,
-    mapEntry: (server) => laneMcpEntry("grok", server),
+    mapEntry: (server, options) => laneMcpEntry("grok", server, options),
     merge: mergeGrokConfigMcp,
   },
   devin: {
     relative: LANE_MCP_FILES.devin,
-    mapEntry: (server) => laneMcpEntry("devin", server),
+    mapEntry: (server, options) => laneMcpEntry("devin", server, options),
     merge: mergeAntigravityWorkspaceMcp,
   },
   // Web servers only: agy's stdio servers ride ACP `session/new`.
@@ -499,11 +527,19 @@ export function syncLaneMcpFile(args: {
   folder: string;
   servers: CallerMcpServers | null;
   homeDir?: string;
+  /**
+   * When set, registry HTTP/SSE servers that carry secrets (or SSE on
+   * Antigravity) are written as secret-free `daex mcp stdio-bridge registry <name>`
+   * entries instead of being skipped.
+   */
+  bridgeCommand?: string;
 }): Promise<LaneMcpFileResult> {
   const folder = path.resolve(args.folder);
   const key = `${args.provider}\0${pathKey(folder)}`;
   const previous = queues.get(key) ?? Promise.resolve();
-  const run = previous.catch(() => undefined).then(() => syncNow(args.provider, folder, args.servers, args.homeDir ?? os.homedir()));
+  const run = previous
+    .catch(() => undefined)
+    .then(() => syncNow(args.provider, folder, args.servers, args.homeDir ?? os.homedir(), args.bridgeCommand));
   queues.set(key, run);
   void run.finally(() => {
     if (queues.get(key) === run) queues.delete(key);
@@ -516,6 +552,7 @@ async function syncNow(
   folder: string,
   servers: CallerMcpServers | null,
   homeDir: string,
+  bridgeCommand?: string,
 ): Promise<LaneMcpFileResult> {
   const spec = LANE_MCP_SPECS[provider];
   const relative = spec.relative;
@@ -524,7 +561,7 @@ async function syncNow(
   const taken = spec.extraCollisions?.(homeDir) ?? null;
   const desired: Record<string, Entry> = {};
   for (const [name, server] of Object.entries(servers ?? {})) {
-    const mapped = spec.mapEntry(server);
+    const mapped = spec.mapEntry(server, bridgeCommand ? { bridgeCommand, serverName: name } : undefined);
     if (!mapped) continue;
     if ("skip" in mapped) {
       result[mapped.skip].push(name);

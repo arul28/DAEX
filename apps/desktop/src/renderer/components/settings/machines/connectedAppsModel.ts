@@ -100,7 +100,7 @@ export function connectedAppsForMachine(args: {
         : (MCP_TRANSPORT_LABEL[server.transport] ?? null),
       side: projectsScopeSideLabel(server.projects),
       icon: { kind: "mcp" },
-      openAnchor: entry ? `vendor-${entry.id}` : "mcp",
+      openAnchor: entry ? `vendor-${entry.id}` : `custom-${server.name}`,
     });
   }
 

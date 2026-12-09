@@ -429,7 +429,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "list", "get",
     ],
     write: [
-      "set", "remove", "sync", "pendingKeys",
+      "set", "remove", "sync", "pendingKeys", "setWhere",
     ],
   },
   linear_credentials: {

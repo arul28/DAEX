@@ -79,8 +79,21 @@ Three plain JSON rows in the account settings store:
   `personalChats`) alongside legacy off lists.
 
 - **A server never carries a secret value.** Values live in the account vault
-  (kind `secret`, key `mcp/<server>/env/<NAME>` or `mcp/<server>/header/<NAME>`,
-  `mcpSecretVaultKey`).
+  (kind `secret`, key `mcp/<server>/env/<NAME>`, `mcp/<server>/header/<NAME>`,
+  or `mcp/<server>/oauth/token`, `mcpSecretVaultKey`). When a server's `where`
+  scope excludes specific computers or DAEX Cloud, DAEX enforces `where_scope`
+  directly on the push-relay vault (`PUT /attention/account/vault/where` and on
+  every credential write), and excluded machines drop any locally cached value
+  immediately upon seeing `withheld`.
+- **Secret-free stdio bridge (`daex mcp stdio-bridge registry <name>`).** When
+  a provider lacks native HTTP or SSE support (or cannot safely accept headers
+  on argv or in a workspace file), DAEX delivers remote registry servers over
+  stdio through `apps/ade-cli/src/cliMcpBridge.ts`. The bridge takes only the
+  server name on argv, reads the target URL from the machine's cached registry,
+  fetches headers and OAuth tokens live from the local encrypted vault, and
+  speaks both Streamable HTTP and Legacy SSE (with HTTP→SSE fallback and
+  same-origin redirect/endpoint checks). No secret ever lands in argv or a
+  lane workspace file.
 - **Arguments and URLs are not secret** and sync as written. The dialog warns
   (never blocks) when one looks like it holds a token
   (`mcpPlainTextSecretFindings`, a shape check) or a `${NAME}` reference, which
@@ -100,11 +113,19 @@ Three plain JSON rows in the account settings store:
 
 ## The page
 
-- **In your account**: one row per server with a state tag (`mcpRegistryState`)
-  and three switches: Your account, This computer, This project (needs a git
-  remote).
+- **In your account**: compact list rows (`McpServersSection.tsx`) showing
+  transport, target, computer/project scope summary, and live status. Clicking
+  any server opens its unified detail page (`CustomMcpAppPage.tsx` for custom
+  servers, `VendorMcpAppPage.tsx` for catalogue vendors) with Computers +
+  Projects pickers, Enable toggle, Sign-in & credentials, and Connection details.
 - **Found on this computer, not in DAEX**: servers the provider CLIs already
-  have, with Import.
+  have, filtered to omit provider-internal helpers (`computer-use`, `node_repl`)
+  and DAEX's own bridges/remote relay URLs. Clicking **Import** opens a scope
+  picker dialog with provider-style clickable computer tiles (`McpComputersGrid.tsx`)
+  and a Projects picker so imported secrets are scoped from the first vault write.
+- **Add new MCP** (`McpServerDialog.tsx`, `VendorMcpAppPage.tsx`): includes
+  `McpComputersGrid` clickable computer tiles (showing account machines + DAEX
+  Cloud) and a Projects picker before credentials are written.
 - **Who gets them**: read off `registryMcpSupport`
   (`shared/callerMcpServers.ts`), which the launch path uses too.
 - Row status is about this computer: a missing secret value (the server still
@@ -252,12 +273,12 @@ Decided at launch by `resolveMcpRegistryForLaunch`
 
 | Agent | Gets |
 |---|---|
-| Claude, Cursor, Droid, OpenCode | every server that is on |
-| Codex | all but SSE (no SSE client) |
-| Pi | all but SSE, registered through `pi.registerMcpServer`; none in plan mode or a side chat ([Pi MCP servers](../chat/agent-routing.md#pi-mcp-servers)) |
-| Kimi, Copilot | all (stdio, HTTP, SSE). Copilot reuses the registry's sign-in when its own config asks for the same URL ([Copilot › MCP servers](../chat/copilot-sdk-provider.md#mcp-servers)) |
-| Qwen, Grok, Devin | all (stdio, HTTP, SSE: each advertises HTTP and SSE in ACP `initialize`; a build that stops advertising one has those servers left out) |
-| Antigravity | stdio through ACP (`agy acp` advertises no MCP capabilities); web (streamable HTTP) servers added to the lane's `.agents/mcp_config.json` before agy starts (`antigravityWorkspaceMcp.ts`), except one that needs a header or a key in its URL; no SSE |
+| Claude, Cursor, Droid, OpenCode, Copilot | every server that is on natively (stdio, HTTP, SSE). Copilot reuses the registry's sign-in when its own config asks for the same URL ([Copilot › MCP servers](../chat/copilot-sdk-provider.md#mcp-servers)) |
+| Antigravity | every server that is on (stdio directly through ACP; remote HTTP and SSE registry servers, including signed-in ones, via `daex mcp stdio-bridge registry <name>` over ACP in chats and `.agents/mcp_config.json` in terminals — no secrets written to the lane folder) |
+| Codex | every server that is on (stdio & HTTP natively; SSE and secret-bearing terminal HTTP servers via `daex mcp stdio-bridge registry <name>`) |
+| Pi | every server that is on (stdio & HTTP natively through `pi.registerMcpServer`; SSE via `daex mcp stdio-bridge registry <name>`); none in plan mode or a side chat ([Pi MCP servers](../chat/agent-routing.md#pi-mcp-servers)) |
+| Muse | every server that is on (stdio & HTTP natively in chats; SSE in chats and all remote HTTP/SSE in terminals via `daex mcp stdio-bridge registry <name>`) |
+| Kimi, Qwen, Grok, Devin (local) | every server that is on (stdio, HTTP, SSE over ACP with automatic stdio-bridge fallback if a build stops advertising HTTP/SSE; secret-bearing HTTP/SSE in Kimi/Grok/Devin terminals via `daex mcp stdio-bridge registry <name>` in the lane MCP file) |
 | Devin Cloud chats | none (the cloud relay has no MCP injection) |
 | Personal chats, side jobs, SDK chats | none |
 
