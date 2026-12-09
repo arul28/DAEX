@@ -1,5 +1,6 @@
 import { fetchAdeLatestRelease } from "../../desktop/src/main/services/github/adeReleaseFeed";
 import { createLatestByTrackReader } from "../../desktop/src/shared/latestByTrack";
+import { compareUpdateVersions } from "../../desktop/src/shared/updateVersions";
 import { authenticate, type CallerTokenEnv } from "./callerToken";
 import { fail, json, withNoStoreCorsHeaders } from "./cloud/http";
 import { LATEST_RELEASES_PATH, type LatestReleasesResponse } from "./latestReleasesContract";
@@ -111,9 +112,12 @@ export async function handleLatestReleasesRequest(
     ringName,
     platform,
     matchAnyPlatformRevocation,
+    neutralStrategy: matchAnyPlatformRevocation ? "lowest_version" : "wildcard_only",
   });
 
-  const githubFallback = stableResolution.kind === "fallback_upstream" || betaResolution.kind === "fallback_upstream"
+  const needsFallback = (r: typeof stableResolution): boolean =>
+    r.kind === "fallback_upstream" || (r.kind === "ring" && Boolean(r.partialCoverage));
+  const githubFallback = needsFallback(stableResolution) || needsFallback(betaResolution)
     ? await readFallback()
     : null;
 
@@ -125,7 +129,23 @@ export async function handleLatestReleasesRequest(
       return { version: null, blocked: true };
     }
     if (resolution.kind === "ring") {
-      return { version: resolution.row.target_version, blocked: false };
+      const pinnedVersion = resolution.row.target_version;
+      // When a platform-neutral lookup only has platform-specific pins (no `*`
+      // row covering every OS), clamp conservatively with the upstream GitHub
+      // version so neither the pinned OS nor unpinned OSes are offered a
+      // version higher than their ring can install.
+      if (resolution.partialCoverage && fallbackVersion) {
+        if (findRevocation(resolution.revokedList, fallbackVersion, platform, {
+          matchAnyPlatform: matchAnyPlatformRevocation,
+        })) {
+          return { version: null, blocked: true };
+        }
+        return {
+          version: compareUpdateVersions(fallbackVersion, pinnedVersion) < 0 ? fallbackVersion : pinnedVersion,
+          blocked: false,
+        };
+      }
+      return { version: pinnedVersion, blocked: false };
     }
     if (!fallbackVersion) return { version: null, blocked: false };
     if (findRevocation(resolution.revokedList, fallbackVersion, platform, {

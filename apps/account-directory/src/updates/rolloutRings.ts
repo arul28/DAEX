@@ -77,6 +77,8 @@ export type RingResolution =
     requestedRing: string;
     resolvedRing: string;
     row: UpdateRingRow;
+    /** True when a platform-neutral `lowest_version` lookup saw only platform-specific pins (no `*` row), so unpinned platforms still fall through to upstream. */
+    partialCoverage?: boolean;
     revokedList: RevokedRelease[];
   }
   | {
@@ -559,13 +561,37 @@ export async function listPinnedTags(
 
 export type NeutralPlatformStrategy = "wildcard_only" | "lowest_version";
 
+async function readAllRingRows(
+  db: D1Database,
+  appId: string,
+  track: UpdateTrack,
+  ringName: string,
+): Promise<UpdateRingRow[]> {
+  return (await db.prepare(`
+    select app_id, track, ring_name, platform, target_version, manifest_yml, manifest_json, updated_at
+      from update_rings
+     where app_id = ? and track = ? and ring_name = ?
+  `).bind(appId, track, ringName).all<UpdateRingRow>()).results ?? [];
+}
+
+function lowestVersionRow(rows: readonly UpdateRingRow[]): UpdateRingRow | null {
+  if (rows.length === 0) return null;
+  let lowest = rows[0]!;
+  for (let i = 1; i < rows.length; i += 1) {
+    const candidate = rows[i]!;
+    if (compareUpdateVersions(candidate.target_version, lowest.target_version) < 0) {
+      lowest = candidate;
+    }
+  }
+  return lowest;
+}
+
 async function readRingRow(
   db: D1Database,
   appId: string,
   track: UpdateTrack,
   ringName: string,
   platform: string,
-  neutralStrategy: NeutralPlatformStrategy = "wildcard_only",
 ): Promise<UpdateRingRow | null> {
   if (platform !== ALL_PLATFORMS) {
     // Prefer an exact platform pin, then fall back to a wildcard `*` pin inside
@@ -579,28 +605,9 @@ async function readRingRow(
     `).bind(appId, track, ringName, platform, platform).all<UpdateRingRow>()).results ?? [];
     return rows[0] ?? null;
   }
-  if (neutralStrategy === "lowest_version") {
-    // For platform-neutral minimum clamping (`/client/minimum` without `?platform=`),
-    // pick the lowest pinned version in this ring so a higher Mac pin never forces
-    // a Windows client past its own pinned version.
-    const rows = (await db.prepare(`
-      select app_id, track, ring_name, platform, target_version, manifest_yml, manifest_json, updated_at
-        from update_rings
-       where app_id = ? and track = ? and ring_name = ?
-    `).bind(appId, track, ringName).all<UpdateRingRow>()).results ?? [];
-    if (rows.length === 0) return null;
-    let lowest = rows[0]!;
-    for (let i = 1; i < rows.length; i += 1) {
-      const candidate = rows[i]!;
-      if (compareUpdateVersions(candidate.target_version, lowest.target_version) < 0) {
-        lowest = candidate;
-      }
-    }
-    return lowest;
-  }
-  // Default platform-neutral lookup (`*` / `release-manifest.json` / `beta.json` / `/releases/latest`):
-  // match ONLY an explicit wildcard `*` row so a single-platform pin (e.g. win32-only)
-  // is never advertised as a cross-platform target to other OSes.
+  // Platform-neutral wildcard-only lookup (`*` / `release-manifest.json` / `beta.json`):
+  // match ONLY an explicit wildcard `*` row so a single-platform pin is never
+  // advertised as a cross-platform manifest body to other OSes.
   const rows = (await db.prepare(`
     select app_id, track, ring_name, platform, target_version, manifest_yml, manifest_json, updated_at
       from update_rings
@@ -612,7 +619,7 @@ async function readRingRow(
 
 type RingLookupState =
   | { kind: "halted"; requestedRing: string; resolvedRing: string; halt: RolloutHalt }
-  | { kind: "row"; requestedRing: string; resolvedRing: string; row: UpdateRingRow }
+  | { kind: "row"; requestedRing: string; resolvedRing: string; row: UpdateRingRow; checkRows?: UpdateRingRow[]; partialCoverage?: boolean }
   | { kind: "fallback_upstream"; requestedRing: string; resolvedRing: string };
 
 async function lookupRingState(
@@ -631,15 +638,56 @@ async function lookupRingState(
     return { kind: "halted", requestedRing, resolvedRing: requestedRing, halt: directHalt };
   }
 
+  if (platform === ALL_PLATFORMS && neutralStrategy === "lowest_version") {
+    // Conservative platform-neutral resolution for `/releases/latest` and
+    // `/client/minimum` without `?platform=`: consider every pinned platform
+    // row in `requestedRing`, plus `default` whenever `requestedRing` has no
+    // wildcard `*` pin covering unpinned platforms, and return the lowest
+    // version so no OS is ever offered or forced past what its ring can install.
+    const requestedRows = await readAllRingRows(db, appId, track, requestedRing);
+    const requestedHasWildcard = requestedRows.some((r) => r.platform === ALL_PLATFORMS);
+    const effectiveRows = [...requestedRows];
+    let resolvedRing = requestedRows.length > 0 ? requestedRing : DEFAULT_RING_NAME;
+    let hasFullCoverage = requestedHasWildcard;
+
+    if (!requestedHasWildcard && requestedRing !== DEFAULT_RING_NAME) {
+      const defaultHalt = await getActiveHalt(db, { appId, track, ringName: DEFAULT_RING_NAME });
+      if (defaultHalt) {
+        return { kind: "halted", requestedRing, resolvedRing: DEFAULT_RING_NAME, halt: defaultHalt };
+      }
+      const defaultRows = await readAllRingRows(db, appId, track, DEFAULT_RING_NAME);
+      if (defaultRows.some((r) => r.platform === ALL_PLATFORMS)) hasFullCoverage = true;
+      // Add default-ring rows for any platform not already pinned in requestedRing.
+      const coveredPlatforms = new Set(requestedRows.map((r) => r.platform));
+      for (const row of defaultRows) {
+        if (!coveredPlatforms.has(row.platform)) effectiveRows.push(row);
+      }
+    }
+
+    const lowest = lowestVersionRow(effectiveRows);
+    if (!lowest) {
+      return { kind: "fallback_upstream", requestedRing, resolvedRing: DEFAULT_RING_NAME };
+    }
+    resolvedRing = lowest.ring_name;
+    return {
+      kind: "row",
+      requestedRing,
+      resolvedRing,
+      row: lowest,
+      checkRows: effectiveRows,
+      partialCoverage: !hasFullCoverage,
+    };
+  }
+
   let resolvedRing = requestedRing;
-  let row = await readRingRow(db, appId, track, requestedRing, platform, neutralStrategy);
+  let row = await readRingRow(db, appId, track, requestedRing, platform);
   if (!row && requestedRing !== DEFAULT_RING_NAME) {
     resolvedRing = DEFAULT_RING_NAME;
     const defaultHalt = await getActiveHalt(db, { appId, track, ringName: DEFAULT_RING_NAME });
     if (defaultHalt) {
       return { kind: "halted", requestedRing, resolvedRing: DEFAULT_RING_NAME, halt: defaultHalt };
     }
-    row = await readRingRow(db, appId, track, DEFAULT_RING_NAME, platform, neutralStrategy);
+    row = await readRingRow(db, appId, track, DEFAULT_RING_NAME, platform);
   }
 
   if (!row) {
@@ -660,24 +708,29 @@ function finalizeRingLookup(
   if (lookup.kind === "fallback_upstream") {
     return { ...lookup, revokedList };
   }
-  const revocation = findRevocation(revokedList, lookup.row.target_version, platform, {
-    matchAnyPlatform: matchAnyPlatformRevocation,
-  });
-  if (revocation) {
-    return {
-      kind: "revoked",
-      requestedRing: lookup.requestedRing,
-      resolvedRing: lookup.resolvedRing,
-      row: lookup.row,
-      revocation,
-      revokedList,
-    };
+  const rowsToCheck = lookup.checkRows ?? [lookup.row];
+  for (const candidate of rowsToCheck) {
+    const checkPlatform = candidate.platform === ALL_PLATFORMS ? platform : candidate.platform;
+    const revocation = findRevocation(revokedList, candidate.target_version, checkPlatform, {
+      matchAnyPlatform: matchAnyPlatformRevocation || candidate.platform === ALL_PLATFORMS,
+    });
+    if (revocation) {
+      return {
+        kind: "revoked",
+        requestedRing: lookup.requestedRing,
+        resolvedRing: candidate.ring_name,
+        row: candidate,
+        revocation,
+        revokedList,
+      };
+    }
   }
   return {
     kind: "ring",
     requestedRing: lookup.requestedRing,
     resolvedRing: lookup.resolvedRing,
     row: lookup.row,
+    ...(lookup.partialCoverage ? { partialCoverage: true } : {}),
     revokedList,
   };
 }

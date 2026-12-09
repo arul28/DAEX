@@ -410,6 +410,28 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
     );
     expect(await latestMac.json()).toEqual({ stable: null, beta: "1.2.151-beta.1" });
 
+    // Platform-only pin without '*' clamps conservatively against GitHub so neither
+    // the pinned platform nor unpinned platforms are offered a build they cannot install.
+    expect((await h.admin("POST", "/updates/admin/pin-release", {
+      track: "stable",
+      ringName: "founder",
+      targetVersion: "1.2.150",
+      platform: "win32",
+      manifestYml: "version: 1.2.150\npath: https://github.com/arul28/DAEX/releases/download/v1.2.150/DAEX-Setup-1.2.150.exe\n",
+    })).status).toBe(200);
+    const clampedDown = await handleLatestReleasesRequest(
+      new Request("https://account.ade-app.dev/releases/latest", { headers: { authorization: `Bearer ${founderToken}` } }),
+      h.env,
+      { readGithubFallback: async () => ({ stable: "1.2.152", beta: null }) },
+    );
+    expect((await clampedDown.json() as { stable: string | null }).stable).toBe("1.2.150");
+    const clampedToGithub = await handleLatestReleasesRequest(
+      new Request("https://account.ade-app.dev/releases/latest", { headers: { authorization: `Bearer ${founderToken}` } }),
+      h.env,
+      { readGithubFallback: async () => ({ stable: "1.2.148", beta: null }) },
+    );
+    expect((await clampedToGithub.json() as { stable: string | null }).stable).toBe("1.2.148");
+
     // Promoting a ring containing a revoked platform build is refused (409).
     const refusedPromote = await h.admin("POST", "/updates/admin/promote-ring", {
       track: "beta",
