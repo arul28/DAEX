@@ -49,8 +49,11 @@ export function useCloudComputerStatus(instanceId: string): CloudComputerStatusR
   }));
   const [attempt, setAttempt] = useState(0);
   const forceRef = useRef(false);
+  // The read on its way, if any: a poll tick while it is slow waits for it rather than cancelling it.
+  const pendingRef = useRef(0);
   // A retry and a refresh both read past the kept copy (it may be the stale answer being retried).
   const refresh = useCallback(() => {
+    if (pendingRef.current) return;
     forceRef.current = true;
     setAttempt((value) => value + 1);
   }, []);
@@ -69,6 +72,8 @@ export function useCloudComputerStatus(instanceId: string): CloudComputerStatusR
     }
     let live = true;
     const seq = ++readSeq;
+    pendingRef.current = seq;
+    const settle = () => { if (pendingRef.current === seq) pendingRef.current = 0; };
     setState((current) => {
       const same = current.id === instanceId;
       const status = same ? current.status : null;
@@ -77,13 +82,21 @@ export function useCloudComputerStatus(instanceId: string): CloudComputerStatusR
     });
     void read(instanceId).then(
       (status) => {
+        settle();
         const next = status ?? null;
         const last = kept.get(instanceId);
+        // Main answers null when a read fails (it reports it). After a good answer that is a failed read, not "can't be
+        // read": keep the last figures and offer Try again instead of blanking the card.
+        if (next == null && last?.status) {
+          if (live) setState((current) => ({ id: instanceId, status: current.id === instanceId ? current.status ?? last.status : last.status, loading: false, refreshing: false, failed: true }));
+          return;
+        }
         // A slower, older read (another card's, say) must not replace a newer answer.
         if (!last || last.seq < seq) kept.set(instanceId, { at: Date.now(), seq, status: next });
         if (live) setState({ id: instanceId, status: next, loading: false, refreshing: false, failed: false });
       },
       (error: unknown) => {
+        settle();
         // The card still shows what the list and the account say, with "Try again".
         reportCloudPollFailure("computer_status", error);
         if (live) setState((current) => ({ id: instanceId, status: current.id === instanceId ? current.status : null, loading: false, refreshing: false, failed: true }));

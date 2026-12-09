@@ -1,3 +1,4 @@
+import { useLocation } from "react-router-dom";
 import type { WorkSidebarTab } from "../../state/appStore";
 import { createPendingRequestChannel } from "../../lib/pendingRequestChannel";
 
@@ -29,6 +30,15 @@ const channel = createPendingRequestChannel<{ tool: WorkSidebarTab | null }>("wo
 
 export function requestWorkTool(tool: WorkSidebarTab | null): void {
   channel.request({ tool });
+}
+
+/**
+ * Whether a request here opens a tool now: only the Work page answers. The
+ * same chat header elsewhere (an automation run's) offers no viewer button.
+ */
+export function useWorkToolsReachable(): boolean {
+  const { pathname } = useLocation();
+  return pathname === "/work" || pathname.startsWith("/work/");
 }
 
 /**

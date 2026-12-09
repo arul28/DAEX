@@ -1,5 +1,4 @@
 import { useMemo, useRef, useState, type ReactNode, type SyntheticEvent } from "react";
-import { useLocation } from "react-router-dom";
 import { AppWindow, Globe, Monitor } from "@phosphor-icons/react";
 import type { AgentChatRemoteWorkUse } from "../../../shared/types/chat";
 import type { WorkSidebarTab } from "../../state/appStore";
@@ -21,7 +20,7 @@ import { CloudIphoneSheet, useCloudIphoneSheetAnchor } from "../app/CloudIphoneS
 import { useCloudPhoneMarkOnScreen } from "../../state/cloudPhoneLive";
 import { useTabCopyPin } from "../../state/repositoryScope";
 import { workToolDefinition } from "./workTools";
-import { requestWorkTool } from "./workToolRequests";
+import { requestWorkTool, useWorkToolsReachable } from "./workToolRequests";
 import { BrandMark, osBrandForPlatform } from "./workToolBrandMarks";
 import { CloudIphoneMark, IosSimulatorMark } from "./workToolTileMarks";
 
@@ -351,9 +350,7 @@ function CloudIphoneMarkButton({
   const pin = useTabCopyPin();
   const sheet = useCloudIphoneSheetAnchor();
   useCloudPhoneMarkOnScreen(sheet.buttonRef);
-  // Only Work's tools pane answers `requestWorkTool`; the same header elsewhere (an automation run) offers no viewer.
-  const { pathname } = useLocation();
-  const onWork = pathname === "/work" || pathname.startsWith("/work/");
+  const onWork = useWorkToolsReachable();
   const handlers = useMemo(() => ({ onPointerDown: stop, onMouseDown: stop, onKeyDown: stop }), []);
   return (
     <>

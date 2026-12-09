@@ -15,7 +15,7 @@ import { ChatRuntimeScopeProvider, useChatRuntimeScope } from "../chat/ChatRunti
 import { useAnchoredActionMenu, type AnchoredActionMenu } from "../remoteTargets/MachineActionsMenu";
 import { callCloudMachineAction, confirmCloudSleep, type CloudSleepRunning } from "../remoteTargets/useCloudBoxActions";
 import { refreshCloudMachines, useCloudMachines } from "../remoteTargets/useCloudMachines";
-import { requestWorkTool } from "../terminals/workToolRequests";
+import { requestWorkTool, useWorkToolsReachable } from "../terminals/workToolRequests";
 import { AnchoredMenu } from "../ui/AnchoredMenu";
 import { Z_LAYERS } from "../ui/zLayers";
 import { CloudTierChangeDialog, type CloudSizeDialogMode } from "./CloudTierChangeDialog";
@@ -251,6 +251,7 @@ function CloudLaneStatusMenu({
   onGrowDisk: () => void;
 }) {
   const account = useCloudAccount();
+  const viewerReachable = useWorkToolsReachable();
   // The account's list once on open (no settle polling): the size, disk, work and up-since. ↻ reads it again.
   const { result, refresh: refreshList } = useCloudMachines(true, { settle: false });
   const box = (result?.state === "ok" ? result.machines.find((entry) => entry.instanceId === computer.instanceId) ?? null : null) as CloudLaneMachine | null;
@@ -308,8 +309,8 @@ function CloudLaneStatusMenu({
       : undefined,
     onCloudPage: run(cloudPage),
     onManageAds: run(() => navigateToAppTarget({ kind: "settings", tab: "ade-cloud", anchor: "cloud-ads" })),
-    // The Work tools pane's Mac screen: the same viewer the chat's Mac uses.
-    onViewScreen: mac ? run(() => requestWorkTool("mac-desktop")) : undefined,
+    // The Work tools pane's Mac screen: the same viewer the chat's Mac uses. Only on Work, whose pane answers the request.
+    onViewScreen: mac && viewerReachable ? run(() => requestWorkTool("mac-desktop")) : undefined,
     onShowJob: job && model.job
       ? run(() => {
         if (!openCloudLaneJobBar(job.jobId)) cloudPage();
