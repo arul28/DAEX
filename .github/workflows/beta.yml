@@ -65,14 +65,12 @@ permissions: {}
 
 # One publisher at a time for the feed, never cancelled: a run replaced
 # mid-publish could leave a half-published beta. GitHub keeps one pending run
-# per group; a newer pending run replaces an older one, which is harmless here
-# because every run resolves the newest green main commit itself. (`queue:
-# max` would keep them all, but a key GitHub rejects would stop every beta, so
-# it is left out.) Its own group, so a beta never waits on or cancels a stable
-# release. Previews never touch the feed, so each gets a group of its own.
-# So does a CI run the resolve job ignores (failed, cancelled, a PR's or a
-# fork's): in the shared group it would replace a pending real run, a forced
-# one included, and then do nothing.
+# per group; a newer pending run replaces an older one. Manual `force: true`
+# dispatches use their own `'beta-forced'` group so a scheduled tick or
+# `workflow_run` in `'beta'` can never cancel or swallow a manual forced run;
+# the resolve step serializes `'beta-forced'` against any active `'beta'` run
+# so the two never collide on the same tag or feed. Previews never touch the
+# feed, so each gets a group of its own, as does an ignored `workflow_run`.
 concurrency:
   group: >-
     ${{
@@ -86,6 +84,11 @@ concurrency:
           || github.event.workflow_run.head_repository.full_name != github.repository
         )
         && format('beta-ignored-{0}', github.run_id)
+      )
+      || (
+        github.event_name == 'workflow_dispatch'
+        && inputs.force
+        && 'beta-forced'
       )
       || 'beta'
     }}
@@ -107,6 +110,7 @@ jobs:
       }}
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: read
       checks: read
     outputs:
@@ -116,6 +120,7 @@ jobs:
       sha: ${{ steps.resolve.outputs.sha }}
       preview: ${{ steps.resolve.outputs.preview }}
       notes: ${{ steps.resolve.outputs.notes }}
+      changelog_notes: ${{ steps.changelog.outputs.changelog_notes }}
     steps:
       # Full history and every tag: the resolver walks main's first-parent
       # history and reads each beta's commit from its tag.
@@ -142,14 +147,114 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
           FORCE: ${{ inputs.force && 'true' || '' }}
           PREVIEW_REF: ${{ inputs.preview_ref }}
         run: |
           set -euo pipefail
+          # Serialize `beta-forced` against any active non-preview `beta` run so
+          # a manual forced dispatch is never cancelled by scheduled ticks AND
+          # never collides with an active build on the same vX.Y.Z-beta.N tag.
+          # Only checks desktop publisher jobs (resolve/build/publish/feed), so a
+          # trailing 150-min `ios` or `cloud-template` job never stalls a forced
+          # beta, and treats API errors fail-closed (retry on force, skip on normal).
+          if [ -z "$PREVIEW_REF" ]; then
+            # Check for other in-progress Beta runs whose desktop publisher jobs
+            # (resolve/build/publish/feed) are still running. Querying
+            # `status=in_progress` automatically excludes newer forced runs that
+            # are `queued` behind us in the `beta-forced` concurrency group
+            # (preventing self-deadlock), while still waiting on any active normal
+            # Beta publisher even if this forced run is a rerun of an older run_id.
+            other_active() {
+              local run_ids run_id active_jobs
+              if ! run_ids="$(gh api "repos/$GH_REPO/actions/workflows/beta.yml/runs?status=in_progress&per_page=20" \
+                --jq ".workflow_runs[] | select((.id != ($CURRENT_RUN_ID | tonumber)) and ((.display_title // \"\") | startswith(\"Beta preview\") | not)) | .id")"; then
+                return 2
+              fi
+              for run_id in $run_ids; do
+                if ! active_jobs="$(gh api "repos/$GH_REPO/actions/runs/$run_id/jobs?per_page=100" \
+                  --jq 'if (.jobs | length) == 0 then 1 else [.jobs[] | select(.status != "completed" and (.name == "resolve" or .name == "publish" or .name == "feed" or (.name | startswith("build /"))))] | length end')"; then
+                  return 2
+                fi
+                if [ "${active_jobs:-0}" -gt 0 ]; then
+                  echo "$run_id"
+                  return 0
+                fi
+              done
+              return 0
+            }
+            if [ -n "$FORCE" ]; then
+              waited=0
+              while true; do
+                rc=0
+                active_id="$(other_active)" || rc=$?
+                if [ "$rc" -eq 0 ] && [ -z "$active_id" ]; then
+                  break
+                fi
+                if [ "$waited" -ge 5400 ]; then
+                  if [ "$rc" -ne 0 ]; then
+                    echo "::error::Could not verify active Beta runs via GitHub API before forced dispatch."
+                  else
+                    echo "::error::Timed out waiting for active Beta run $active_id to finish before forced dispatch."
+                  fi
+                  exit 1
+                fi
+                if [ "$rc" -ne 0 ]; then
+                  echo "GitHub API lookup for active Beta runs failed; retrying in 30s..."
+                else
+                  echo "Waiting for active Beta run $active_id to finish desktop publish/feed before resolving forced beta..."
+                fi
+                sleep 30
+                waited=$((waited + 30))
+              done
+              if [ "$waited" -gt 0 ]; then
+                git fetch --tags --force origin
+              fi
+            else
+              rc=0
+              active_id="$(other_active)" || rc=$?
+              if [ "$rc" -ne 0 ] || [ -n "$active_id" ]; then
+                skip_reason="another Beta run ($active_id) is already in progress"
+                [ "$rc" -ne 0 ] && skip_reason="could not verify whether another Beta run is in progress (GitHub API error)"
+                echo "skip=true" >> "$GITHUB_OUTPUT"
+                echo "reason=$skip_reason" >> "$GITHUB_OUTPUT"
+                echo "tag=" >> "$GITHUB_OUTPUT"
+                echo "sha=" >> "$GITHUB_OUTPUT"
+                echo "preview=false" >> "$GITHUB_OUTPUT"
+                echo "notes=" >> "$GITHUB_OUTPUT"
+                echo "### Beta: skipped" >> "$GITHUB_STEP_SUMMARY"
+                echo "" >> "$GITHUB_STEP_SUMMARY"
+                echo "$skip_reason" >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+            fi
+          fi
           args=()
           [ -n "$FORCE" ] && args+=(--force)
           [ -n "$PREVIEW_REF" ] && args+=(--preview-ref "$PREVIEW_REF")
           node scripts/beta/resolve.mjs "${args[@]}"
+
+      # Guardrail: MIN_SUPPORTED_MOBILE_APP_VERSION / MIN_SUPPORTED_MOBILE_APP_BUILD
+      # must never exceed the newest valid unexpired normal App Store DAEX iOS build
+      # (app 6762759870), or Beta machines immediately lock out App Store iPhones.
+      - name: Check iOS minimum compatibility
+        if: ${{ steps.resolve.outputs.skip == 'false' && steps.resolve.outputs.preview == 'false' }}
+        env:
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          TARGET_SHA: ${{ steps.resolve.outputs.sha }}
+        run: node scripts/release-tools/check-ios-minimum.mjs --sha "$TARGET_SHA"
+
+      # Roll up per-beta PR notes across all betas of this cycle since the last
+      # stable tag so What's New digests every skipped beta (e.g. beta.1 -> beta.4).
+      - name: Build rolled-up beta changelog notes
+        id: changelog
+        if: ${{ steps.resolve.outputs.skip == 'false' && steps.resolve.outputs.preview == 'false' }}
+        env:
+          TAG_NAME: ${{ steps.resolve.outputs.tag }}
+          TARGET_SHA: ${{ steps.resolve.outputs.sha }}
+        run: node scripts/beta/write-beta-changelog.mjs --write-github-output --tag "$TAG_NAME" --sha "$TARGET_SHA"
 
       # A person who dispatched a beta must never read a green run as a beta
       # that shipped: a skip says so in a warning and at the top of the summary.
@@ -182,7 +287,7 @@ jobs:
       release_tag: ${{ needs.resolve.outputs.tag }}
       target_ref: ${{ needs.resolve.outputs.sha }}
       preview: ${{ needs.resolve.outputs.preview == 'true' }}
-      beta_notes: ${{ needs.resolve.outputs.preview == 'true' && '' || needs.resolve.outputs.notes }}
+      beta_notes: ${{ needs.resolve.outputs.preview != 'true' && (needs.resolve.outputs.changelog_notes || needs.resolve.outputs.notes) || '' }}
     secrets: inherit
 
   # The same gate as release.yml's publish-release, rebuilt from
@@ -374,10 +479,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG_NAME: ${{ needs.resolve.outputs.tag }}
+          ADE_PINNED_RELEASE_TAGS: ${{ vars.ADE_PINNED_RELEASE_TAGS }}
+          ADE_RING_PINS_URL: ${{ vars.ADE_RING_PINS_URL }}
+          ADE_RING_PINS_TOKEN: ${{ secrets.ADE_RING_PINS_TOKEN }}
         run: node scripts/beta/prune.mjs --current "$TAG_NAME"
 
   report:
-    if: ${{ always() }}
+    if: ${{ always() && needs.resolve.result != 'skipped' }}
     needs:
       - resolve
       - build

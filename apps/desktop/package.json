@@ -367,6 +367,10 @@
         "to": "ade-cli/install-path.cmd"
       },
       {
+        "from": "resources/ade-cli-help.txt",
+        "to": "resources/ade-cli-help.txt"
+      },
+      {
         "from": "resources/agent-skills",
         "to": "agent-skills",
         "filter": [
