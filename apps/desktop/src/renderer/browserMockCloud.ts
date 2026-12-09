@@ -211,7 +211,6 @@ function machine(spec: LaneSpec, now: number): CloudLaneMachine {
     createdAtMs: now - spec.createdAgoMs,
     sleep: { mode: "idle", minutes: 3 } as unknown as CloudMachine["sleep"],
     diskFull: null,
-    update: null,
     lastActiveAtMs: spec.lastActiveAgoMs == null ? null : now - spec.lastActiveAgoMs,
     awakeSinceMs: spec.state === "running" ? now - 42 * 60_000 : null,
     diskUsage: {
@@ -226,6 +225,9 @@ function machine(spec: LaneSpec, now: number): CloudLaneMachine {
       ],
     },
     laneWork: { checkedAt: now - 3 * HOUR, unpushed: spec.unpushed ?? false, prState: spec.pr ?? null },
+    // The files git ignores that a delete would lose (a `.env`, a local database), as the card's amber line shows them.
+    ignoredFiles: { checkedAt: now - 3 * HOUR, paths: [".env", "prisma/dev.db"], more: 0, rebuildable: 2 },
+    update: { channel: "stable", image: "ade@42", target: "ade@42", auto: true, state: "auto", error: null, updatedAtMs: now - 2 * DAY },
     lane: spec.lane ? { laneId: mockLaneIdOf(spec), laneName: spec.lane, projectOrigin: "github.com/acme/web" } : null,
   };
 }
@@ -1111,27 +1113,53 @@ export function applyBrowserMockCloud(ade: any): void {
       }
       return { opened: false, change: downgrade ? "next_period" : "now", ...(cleanup ? { freeing: cleanup.instanceIds } : {}) };
     },
-    // A lane's status menu: an awake computer with one agent working (`?mockCloudIdle=1`: idle, sleeping soon), with a restart and memory pressure.
+    // A lane's status card: an awake computer with one agent working (`?mockCloudIdle=1`: idle, sleeping soon), with a restart and
+    // memory pressure, and the live telemetry a newer server sends (CPU and memory with their last hour, verdicts, this run's cost).
+    // `?mockCloudOom=1`: it ran out of memory.
     computerStatus: async (instanceId: string) => {
       const box = machines.find((entry) => entry.instanceId === instanceId);
       if (!box) return null;
       const at = Date.now();
       const running = box.state === "running";
       const idle = param("mockCloudIdle") === "1";
+      const oom = param("mockCloudOom") === "1";
+      const mac = box.os === "mac";
+      // A gentle, repeatable curve per computer: the same shape on every read, moving a little with the clock.
+      const seed = [...instanceId].reduce((sum, ch) => sum + ch.charCodeAt(0), 0);
+      const wave = (index: number, base: number, swing: number) => Math.max(1, Math.min(99, base + swing * Math.sin((index + seed) / 2.6) + (swing / 3) * Math.cos((index * 3 + seed) / 4)));
+      const cpuBase = idle ? 6 : 38;
+      const history = (base: number, swing: number) => Array.from({ length: 24 }, (_, index) => ({ at: at - (23 - index) * 150_000, value: Math.round(wave(index, base, swing) * 10) / 10 }));
+      const memoryGb = box.resources?.memoryGb ?? 8;
+      const memoryLimit = memoryGb * 1024 ** 3;
+      const memoryShare = oom ? 0.97 : idle ? 0.34 : 0.71;
+      const cpuHistory = history(cpuBase, idle ? 3 : 18);
+      const memHistory = history(memoryShare * 100, 6).map((sample) => ({ at: sample.at, value: Math.round((sample.value / 100) * memoryLimit) }));
+      const awakeSince = box.awakeSinceMs ?? null;
+      const rateMilliPerHour = mac ? 30_000 : 3_200;
+      const accrued = awakeSince != null ? Math.round((rateMilliPerHour * (at - awakeSince)) / 3_600_000) : 0;
+      const driveTotal = (box.mac?.drive.sizeGb ?? 20) * 1024 ** 3;
       return {
         instanceId,
         status: box.status,
-        awakeSince: box.awakeSinceMs ?? null,
+        awakeSince,
         activity: running
           ? idle
-            ? { busy: false, idleSince: at - 60_000, sleepsAt: at + 2 * 60_000, runningAgents: 0, reportedAt: at - 60_000 }
-            : { busy: true, idleSince: null, sleepsAt: null, runningAgents: 1, reportedAt: at - 5 * 60_000 }
+            ? { busy: false, idleSince: at - 60_000, sleepsAt: at + 8 * 60_000 + 42_000, runningAgents: 0, reportedAt: at - 60_000, openTerminals: 1, fullPriceWork: [] }
+            : { busy: true, idleSince: null, sleepsAt: null, runningAgents: 1, reportedAt: at - 5 * 60_000, openTerminals: 2, fullPriceWork: ["cli_session" as const] }
           : null,
-        restarts: running ? 1 : null,
-        memory: running ? "pressure" as const : null,
-        outOfMemory: false,
-        disk: { usedBytes: Math.round((box.diskUsage?.totalGb ?? 4) * 0.6 * 1024 ** 3), limitBytes: (box.resources?.diskGb ?? 4) * 1024 ** 3, at },
+        restarts: running ? (oom ? 2 : 1) : null,
+        memory: running ? (oom ? "critical" as const : "pressure" as const) : null,
+        outOfMemory: running && oom,
+        disk: running && mac
+          ? { usedBytes: Math.round((box.mac?.drive.usedGb ?? 9.8) * 1.2 * 1024 ** 3), limitBytes: driveTotal, at }
+          : { usedBytes: Math.round((box.diskUsage?.totalGb ?? 4) * 0.6 * 1024 ** 3), limitBytes: (box.resources?.diskGb ?? 4) * 1024 ** 3, at },
         readAt: at,
+        verdicts: running
+          ? { cpu: "healthy" as const, memory: oom ? "critical" as const : "pressure" as const, disk: "healthy" as const, overall: oom ? "critical" as const : "pressure" as const }
+          : null,
+        cpu: running ? { percent: cpuHistory[cpuHistory.length - 1]!.value, cores: box.resources?.cpu ?? null, at, history: cpuHistory } : null,
+        memoryUsage: running ? { usedBytes: memHistory[memHistory.length - 1]!.value, limitBytes: memoryLimit, at, history: memHistory } : null,
+        runCost: running ? { accruedMilli: accrued, rateMilliPerHour, computedAt: at, estimated: false } : null,
       };
     },
     keepIdleComputer: async (instanceId: string) => {

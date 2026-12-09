@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
 import { AppleLogo, ArrowLeft, Broom, Cpu, Desktop, MagnifyingGlass, Stop, Trash } from "@phosphor-icons/react";
-import { CLOUD_COMPUTER_UNAVAILABLE_LABEL, CLOUD_MAC_NAME, cloudMacIdlePriceText, cloudMachineAllows, type CloudComputerAction } from "../../../../shared/cloudMac";
+import { CLOUD_COMPUTER_UNAVAILABLE_LABEL, CLOUD_MAC_NAME, cloudMacIdlePriceText, cloudMacPhaseOf, cloudMachineAllows, type CloudComputerAction } from "../../../../shared/cloudMac";
 import {
   CLOUD_FREE_GITHUB_BANNER_ID,
   CLOUD_FREE_REFUSED_BANNER_ID,
@@ -54,6 +54,8 @@ import { CloudPlanLimitsDialog, planCleanupPickSentence } from "./CloudPlanLimit
 import { CloudIdleCleanupNotices, idleRowTag } from "./CloudIdleCleanupNotice";
 import { CloudSizes } from "./CloudSizes";
 import { CloudAdsBand } from "./CloudAdsBand";
+import { CloudMachineHeroLive } from "../../cloudLane/machineCard/CloudMachineCard";
+import type { CloudLanePower } from "../../cloudLane/cloudLaneStatus";
 import { CloudMacExplainer } from "./CloudMacExplainer";
 import { CloudMacRowNote } from "./CloudMacRowNote";
 import { CloudSignIns } from "./CloudSignIns";
@@ -94,7 +96,7 @@ export const CLOUD_DASHBOARD_ID = "ade-cloud-dashboard";
 const NO_MACHINES: CloudLaneMachine[] = [];
 
 /** The settings anchors on this page: a deep link to one scrolls to its card. */
-const CARD_ANCHORS = new Set(["cloud-invite", ADE_CLOUD_PLAN_ANCHOR, "cloud-plan", "cloud-sign-ins", "cloud-agent-limits", "cloud-sizes", "cloud-lanes", "cloud-machines", "cloud-ready", "cloud-connection"]);
+const CARD_ANCHORS = new Set(["cloud-invite", ADE_CLOUD_PLAN_ANCHOR, "cloud-plan", "cloud-ads", "cloud-sign-ins", "cloud-agent-limits", "cloud-sizes", "cloud-lanes", "cloud-machines", "cloud-ready", "cloud-connection"]);
 
 /** The card anchor a hash names: its own text first, then a settings entry's. */
 function anchorOfHash(hash: string): string | null {
@@ -844,6 +846,11 @@ function jobRowStatus(job: CloudLaneJobSnapshot, account: CloudAccountState | nu
   return row ? { ...row, title: stepLine } : null;
 }
 
+/** A dashboard row's state as the machine card's power. */
+function dashLanePower(state: DashLane["state"]): CloudLanePower {
+  return state === "awake" ? "awake" : state === "asleep" || state === "none" ? "asleep" : state === "failed" ? "trouble" : "waking";
+}
+
 /** What uses a lane's disk, as its computer last measured itself while awake. */
 function LookInside({ lane, now, busy, onBack, onClear }: { lane: DashLane; now: number; busy: boolean; onBack: () => void; onClear: () => void }) {
   const usage = lane.usage;
@@ -877,6 +884,20 @@ function LookInside({ lane, now, busy, onBack, onClear }: { lane: DashLane; now:
           <button type="button" className="kit-btn" data-size="sm" disabled={busy} onClick={onClear}><Broom size={12} />{busy ? "Clearing…" : `Clear ${formatCloudGb(clearableGb)} of caches`}</button>
         ) : null}
       </div>
+      {/* The Dusk machine card's hero and inspector: what it is, its live CPU, memory and disk (read while this view shows; never a wake). */}
+      {lane.instanceId ? (
+        <CloudMachineHeroLive
+          instanceId={lane.instanceId}
+          os={lane.isMac ? "mac" : "linux"}
+          power={dashLanePower(lane.state)}
+          macPhase={lane.machine?.os === "mac" ? cloudMacPhaseOf(lane.machine.mac, lane.machine.status) : null}
+          laneName={lane.name}
+          box={lane.machine}
+          inspector
+          updating={lane.state === "updating"}
+          unavailable={lane.unavailable != null}
+        />
+      ) : null}
       {usage && items.length ? (
         <div className="adecd-inside-body">
           <div className="adecd-citycard adecd-inside-city">

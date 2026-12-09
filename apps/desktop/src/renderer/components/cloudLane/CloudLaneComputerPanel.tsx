@@ -7,15 +7,14 @@ import { navigateToAppTarget } from "../../lib/openExternal";
 import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import { rootAppStoreApi, useRootAppStore } from "../../state/appStore";
 import { useCloudAccount } from "../../state/cloudAccountStore";
-import { CloudMark } from "../remoteTargets/cloudBrand";
 import { refreshCloudMachines } from "../remoteTargets/useCloudMachines";
 import { CloudTierChangeDialog } from "./CloudTierChangeDialog";
 import { keepLaneComputer, sleepLaneComputer } from "./CloudLaneHeaderButton";
 import { cloudLaneChangesAvailable, cloudLaneComputerOfLane, cloudLaneMovesAvailable } from "./cloudLaneActions";
-import { CLOUD_MACHINE_STATE_TEXT } from "./CloudLaneConnectionRow";
-import { cloudLanePower, cloudLanePowerText } from "./cloudLaneStatus";
+import { cloudLanePower } from "./cloudLaneStatus";
+import { CloudMachineHeroLive } from "./machineCard/CloudMachineCard";
 import { useCloudLanePendingPower } from "./cloudLanePendingPower";
-import { CLOUD_MAC_NAME, cloudMachineAllows, cloudMacOfferOf } from "../../../shared/cloudMac";
+import { cloudMachineAllows, cloudMacOfferOf } from "../../../shared/cloudMac";
 import { freeCloudLaneWithConfirm } from "./deleteCloudLane";
 import { canDeleteIdleComputerAnyway, deleteIdleComputerAnyway, heldIdleEntry, heldIdleSentences } from "./cloudIdleHeld";
 import "./cloudLane.css";
@@ -23,8 +22,9 @@ import "./cloudLaneStatus.css";
 import { BRAND } from "../../../shared/brand";
 
 /**
- * Manage lane's Computer tab for an ADE Cloud lane: what a person can do with
- * the lane's computer, one row each (size, sleep, keep the lane and free the
+ * Manage lane's Computer tab for an ADE Cloud lane: the Dusk machine card's
+ * hero (what it is, its state, its live CPU, memory and disk, the inspector)
+ * over what a person can do with the lane's computer, one row each (size, sleep, keep the lane and free the
  * computer, the ADE Cloud page). The Delete tab deletes the lane and its
  * computer together. Account level, by the computer's ADE Cloud id: it works
  * for a lane on any machine. Nothing when the lane has no computer.
@@ -66,6 +66,7 @@ export function CloudLaneComputerPanel({
   const mac = computer.os === "mac";
   const idle = account?.dueForDeletion?.find((entry) => entry.instanceId === computer.instanceId) ?? null;
   const held = heldIdleEntry(idle);
+  const power = pendingPower ?? cloudLanePower({ state: computer.state, waking: false, resting: false, online: false, macPhase: computer.macPhase ?? null, unavailable: computer.unavailable === true });
 
   const free = async () => {
     setFreeing(true);
@@ -89,26 +90,17 @@ export function CloudLaneComputerPanel({
 
   return (
     <div className="adecl-manage">
-      <div className="adecl-manage-head">
-        <CloudMark size={16} brand />
-        <span>{mac ? CLOUD_MAC_NAME : `${BRAND.CLOUD_NAME} computer`}</span>
-        {/* "Deleting" is on its way out, not in trouble: the going-to-sleep mark. */}
-        <span
-          className="adecl-status-state"
-          data-power={computer.state === "deleting"
-            ? "stopping"
-            : pendingPower ?? cloudLanePower({ state: computer.state, waking: false, resting: false, online: false, macPhase: computer.macPhase ?? null })}
-        >
-          <i aria-hidden />
-          {computer.updating && computer.state !== "deleting"
-            ? "Updating"
-            : mac && computer.state !== "deleting" && computer.macPhase
-              ? cloudLanePowerText(pendingPower ?? cloudLanePower({ state: computer.state, waking: false, resting: false, online: false, macPhase: computer.macPhase }), computer.macPhase)
-              : pendingPower === "stopping" ? CLOUD_MACHINE_STATE_TEXT.stopping
-              : pendingPower === "waking" ? CLOUD_MACHINE_STATE_TEXT.starting
-              : CLOUD_MACHINE_STATE_TEXT[computer.state]}
-        </span>
-      </div>
+      {/* The Dusk machine card's hero: what it is, its state, and its live CPU, memory and disk (read while this tab shows). */}
+      <CloudMachineHeroLive
+        instanceId={computer.instanceId}
+        os={mac ? "mac" : "linux"}
+        power={computer.state === "deleting" ? "stopping" : power}
+        macPhase={computer.macPhase ?? null}
+        laneName={laneName}
+        inspector
+        updating={computer.updating === true && computer.state !== "deleting"}
+        unavailable={computer.unavailable === true}
+      />
       <ul className="adecl-manage-rows">
         {idle && window.ade.cloud?.keepIdleComputer ? (
           <ManageRow

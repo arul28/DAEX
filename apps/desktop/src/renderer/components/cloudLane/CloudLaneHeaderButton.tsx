@@ -1,35 +1,38 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
-import { ArrowSquareOut, CaretRight, CheckCircle, Clock, Cloud, Coins, Cpu, HardDrives, ListChecks, Moon, Pulse, SunHorizon, Trash, Warning } from "@phosphor-icons/react";
+import { useEffect, useRef, useState } from "react";
 import { idleCleanupWhen, type CloudIdleCleanupEntry } from "../../../shared/adeCloud";
 import type { CloudLaneMachine } from "../../../shared/cloudLaneLaunch";
 import { useCloudAccount } from "../../state/cloudAccountStore";
 import { noteCloudPersonStart } from "../../state/cloudAdsSent";
 import { useAppStore } from "../../state/appStore";
 import type { OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
+import { isAdeAvailable } from "../../lib/adeAvailability";
 import { navigateToAppTarget } from "../../lib/openExternal";
 import { showToast } from "../app/toast/toastStore";
+import { confirmDialog } from "../ui/dialog/confirm";
 import { useCloudLaneComputer, type AdeCloudLaneComputer } from "../../state/adeCloudLaneIndex";
 import { ChatMachineWakeProvider, useChatMachineWake } from "../chat/useChatMachineWake";
 import { ChatRuntimeScopeProvider, useChatRuntimeScope } from "../chat/ChatRuntimeScope";
-import { MachinePlatformLogo } from "../remoteTargets/MachineIdentity";
 import { useAnchoredActionMenu, type AnchoredActionMenu } from "../remoteTargets/MachineActionsMenu";
 import { callCloudMachineAction, confirmCloudSleep, type CloudSleepRunning } from "../remoteTargets/useCloudBoxActions";
 import { refreshCloudMachines, useCloudMachines } from "../remoteTargets/useCloudMachines";
+import { requestWorkTool } from "../terminals/workToolRequests";
 import { AnchoredMenu } from "../ui/AnchoredMenu";
 import { Z_LAYERS } from "../ui/zLayers";
-import { WORK_HEADER_ICON_BUTTON_CLASS } from "../work/WorkHeaderPaneToggles";
-import { CloudComputerPriceRow } from "./CloudComputerPriceRow";
 import { CloudTierChangeDialog } from "./CloudTierChangeDialog";
-import { cloudLaneChangesAvailable, cloudLaneMovesAvailable } from "./cloudLaneActions";
+import { clearCloudLaneCaches, cloudLaneChangesAvailable, cloudLaneMovesAvailable } from "./cloudLaneActions";
 import { cloudLaneJobFor, openCloudLaneJobBar, useCloudLaneJobs } from "./cloudLaneStores";
-import { cloudLanePower, cloudLanePowerOfState, cloudLanePowerText, cloudLaneStatusModel, type CloudLanePower, type CloudLaneStatusLine } from "./cloudLaneStatus";
+import { cloudLanePower, cloudLanePowerText, cloudLaneStatusModel, type CloudLanePower } from "./cloudLaneStatus";
 import { useLaneSetupStatusLine } from "../../state/chatLaunchStore";
 import { CLOUD_COMPUTER_UNAVAILABLE_LABEL, CLOUD_MAC_NAME, cloudMachineAllows, cloudMacPhaseOf, type CloudComputerAction } from "../../../shared/cloudMac";
-import { deleteCloudLaneWithCheck } from "./deleteCloudLane";
+import { deleteCloudLaneWithCheck, freeCloudLaneWithConfirm } from "./deleteCloudLane";
 import { canDeleteIdleComputerAnyway, deleteIdleComputerAnyway, heldIdleEntry, heldIdleSentences } from "./cloudIdleHeld";
-import { forgetCloudComputerStatus, useCloudComputerStatus } from "./useCloudComputerStatus";
+import { forgetCloudComputerStatus, useCloudComputerStatus, useOpenOnlyLivePoll } from "./useCloudComputerStatus";
 import { cloudLanePendingPower, holdCloudLanePendingPower, useCloudLanePendingPower } from "./cloudLanePendingPower";
 import { useCloudLaneAwakeWatch } from "./cloudLaneAwakeWatch";
+import { CloudMachineCard, type CloudMachineCardActions } from "./machineCard/CloudMachineCard";
+import { CardItemRole } from "./machineCard/CloudMachineCardParts";
+import { CloudOsGlyph } from "./machineCard/CloudOsBadge";
+import { clearableGbOf, cloudPillStateWord, gbNumber } from "./machineCard/cloudMachineCardModel";
 import "../remoteTargets/cloudBrand.css";
 import "../remoteTargets/connections.css";
 import "./cloudLaneStatus.css";
@@ -37,20 +40,20 @@ import { BRAND } from "../../../shared/brand";
 import { laneDisplayName } from "../../../shared/laneDisplayName";
 
 /**
- * A cloud lane's chat header: one cloud button for the lane's computer. Its
- * mark says asleep, waking or awake (the chat has no "asleep" banner; a
- * message still wakes it), with a warning dot while the idle cleanup plans to
- * delete it. Its menu opens on the computer: what it is (Mac or Linux, its
- * size), its state with the lane's setup, and while on the price now with
- * the server's reason, this run, credits left and what happens when work
- * stops; stopped or asleep, four short lines. Trouble shows when there is
- * some, the rest behind "Details". Then what can be done: start or wake it,
- * keep it, change its size, stop or sleep it, the DAEX Cloud page, delete the
- * lane (B14-21).
+ * A cloud lane's chat header: one Dusk status pill for the lane's computer,
+ * "Linux · Awake", "Mac · Stopped" (the OS mark and a dot on a narrow
+ * window), with an amber or red dot while the idle cleanup plans to delete
+ * it. It opens the Dusk Cloud Machine card (`CloudMachineCard`): what it is,
+ * its live CPU, memory and disk, the price now and this run's cost, credits
+ * and runway, trouble promoted under the header, the inspector, and what can
+ * be done (B14-21).
  *
  * Account level, by the computer's ADE Cloud id, like the ADE Cloud page: no
- * pin. Reading never wakes the computer; the status is read once when the
- * menu opens (`useCloudComputerStatus`, and the account's list). Only Wake,
+ * pin. Reading never wakes the computer. Closed, the pill reads only the
+ * mounted stores (no IPC, no timer). Open, the card reads the status and
+ * the account's list once, then the status every 12 seconds while the
+ * window is visible and the computer is on or starting
+ * (`useOpenOnlyLivePoll`). Only Wake,
  * Sleep and Delete act on it. Wake is the chat's own wake (it also connects
  * the chat) when the chat's machine is this computer asleep, else the
  * account's wake by id. Nothing for a lane that isn't on ADE Cloud.
@@ -82,8 +85,12 @@ export function CloudLaneHeaderButton({ laneId, turnRunning, runningKind = "chat
   });
   // While it moves between states, the account's list reads again until it rests (bounded in `useCloudMachines`).
   const settling = power === "waking" || power === "stopping";
+  const os = computer.os === "mac" ? "mac" : "linux";
   const powerText = computer.unavailable && power === "trouble" ? CLOUD_COMPUTER_UNAVAILABLE_LABEL : cloudLanePowerText(power, computer.macPhase, computer.updating);
-  const noun = computer.os === "mac" ? CLOUD_MAC_NAME : `${BRAND.CLOUD_NAME} computer`;
+  const stateWord = cloudPillStateWord({ os, power, macPhase: computer.macPhase ?? null, updating: computer.updating === true, unavailable: computer.unavailable === true });
+  const noun = os === "mac" ? CLOUD_MAC_NAME : `${BRAND.CLOUD_NAME} computer`;
+  // An amber or red dot: the idle cleanup plans to delete it (red once it kept it after a failed save).
+  const alert = idle ? (held ? "crit" : "warn") : undefined;
   const title = [
     `${noun} · ${powerText}`,
     idle ? (held ? heldIdleSentences(held, Date.now()) : `It will be ${idleCleanupWhen(idle.deletesAt, Date.now())} because it isn't used`) : null,
@@ -120,15 +127,19 @@ export function CloudLaneHeaderButton({ laneId, turnRunning, runningKind = "chat
       <button
         {...menu.triggerProps}
         type="button"
-        className={WORK_HEADER_ICON_BUTTON_CLASS}
-        aria-label={`${noun} of ${name}: ${powerText}`}
+        className="adecm-pill"
+        data-power={power}
+        data-alert={alert}
+        aria-label={`${noun} of ${name}: ${powerText}${idle ? ". Needs a look" : ""}`}
         title={title}
       >
-        <span className="adecl-power">
-          <Cloud size={16} weight="bold" />
-          <i aria-hidden="true" data-power={power} />
-          {idle ? <i aria-hidden="true" data-due="true" /> : null}
+        <span className="adecm-pill-os" aria-hidden="true"><CloudOsGlyph os={os} size={13} /></span>
+        <span className="adecm-pill-label">
+          {os === "mac" ? "Mac" : "Linux"}
+          <span aria-hidden="true">·</span>
+          {stateWord}
         </span>
+        <i className="adecm-pill-dot" aria-hidden="true" />
       </button>
       {menu.open ? (
         <CloudLaneStatusMenu
@@ -168,12 +179,13 @@ function CloudLaneAwakeWatch({ awake, online }: { awake: boolean; online: boolea
 }
 
 /**
- * The cloud button for a CLI session or shell on a cloud lane, in its header
- * (`CliSessionWorkSurfaceHeader`): the chat's own button and menu, given the
+ * The cloud pill for a CLI session or shell on a cloud lane, in its header
+ * (`CliSessionWorkSurfaceHeader`): the chat's own pill and card, given the
  * scope a chat pane gives it. `runtimePin` is the session's machine (the Work
- * row's pin; null for the tab's own machine), so the menu's Wake connects the
+ * row's pin; null for the tab's own machine), so the card's Wake connects the
  * session's machine, never the tab's. Nothing for a lane that isn't on
- * DAEX Cloud, and nothing is mounted (no scope, no watch) until it is.
+ * DAEX Cloud, and nothing is mounted (no scope, no watch) until it is. The
+ * price lives in the card, not beside the pill.
  *
  * Sleep asks first while the session is open: its output-based state reads
  * idle during a quiet build, so only an ended session skips the question.
@@ -182,16 +194,11 @@ export function SessionCloudLaneButton({ session, runtimePin }: { session: Pick<
   const laneId = session.laneId ?? null;
   const computer = useCloudLaneComputer(laneId);
   const boundBinding = useAppStore((state) => state.projectBinding);
-  const pendingPower = useCloudLanePendingPower(computer?.instanceId);
   if (!computer) return null;
-  // A Mac costs nothing from its stop on (asked here, or the server's saving phase).
-  const charged = cloudLanePowerOfState(computer.state) === "awake" && pendingPower !== "stopping" && computer.macPhase !== "stopping";
   return (
     <ChatRuntimeScopeProvider pin={runtimePin} binding={runtimePin ?? boundBinding} laneId={laneId} sessionId={null}>
       <ChatMachineWakeProvider>
         <SessionWakeFailureToast name={computer.laneName ? laneDisplayName({ name: computer.laneName }) : "this lane"} />
-        {/* What this computer costs now, next to its cloud button; asleep it costs nothing, so the button's mark says enough. */}
-        {charged ? <CloudComputerPriceRow instanceId={computer.instanceId} compact mac={computer.macPhase != null} /> : null}
         <CloudLaneHeaderButton laneId={laneId} turnRunning={session.status === "running"} runningKind="session" />
       </ChatMachineWakeProvider>
     </ChatRuntimeScopeProvider>
@@ -215,20 +222,17 @@ function SessionWakeFailureToast({ name }: { name: string }) {
   return null;
 }
 
-/** How often the menu's relative times ("On for 42m", "stops in about 2 minutes") move while it is open. */
+/** How often the card's relative times ("Up 42m", "Idle sleep in 2m") move while it is open. */
 const MENU_TICK_MS = 30_000;
 
 /** "3:40 PM": when the price with ads ends, on this computer's clock. */
 const priceTimeText = (ms: number) => new Date(ms).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
 
 /**
- * The open menu. Mounted only while open, so its reads (the account's list,
- * the status) and its clock run only then. Focus, Escape and focus return are
- * the shared action menu's (`useAnchoredActionMenu`).
- *
- * On: what it is, its state (with the lane's setup while it still sets up),
- * the price now and why, this run, credits left, and what happens when work
- * stops. Stopped or asleep: four short lines. The rest is behind "Details".
+ * The open card. Mounted only while open, so its reads (the account's list,
+ * the status), its live poll and its clock run only then. Focus, Escape and
+ * focus return are the shared action menu's (`useAnchoredActionMenu`); every
+ * button is a menu item so the menu's keys reach it.
  */
 function CloudLaneStatusMenu({
   menu,
@@ -252,12 +256,13 @@ function CloudLaneStatusMenu({
   onSize: () => void;
 }) {
   const account = useCloudAccount();
-  // The account's list once on open (no settle polling): the size, disk, work and up-since.
-  const { result } = useCloudMachines(true, { settle: false });
+  // The account's list once on open (no settle polling): the size, disk, work and up-since. ↻ reads it again.
+  const { result, refresh: refreshList } = useCloudMachines(true, { settle: false });
   const box = (result?.state === "ok" ? result.machines.find((entry) => entry.instanceId === computer.instanceId) ?? null : null) as CloudLaneMachine | null;
-  const { status, loading, failed: statusFailed, retry: retryStatus } = useCloudComputerStatus(computer.instanceId);
+  const read = useCloudComputerStatus(computer.instanceId);
+  // Open-only live: every 12 s while the window is visible and the computer is on or starting. Never a wake.
+  useOpenOnlyLivePoll(read.refresh, power === "awake" || power === "waking");
   const [now, setNow] = useState(() => Date.now());
-  const [detailsOpen, setDetailsOpen] = useState(false);
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), MENU_TICK_MS);
     return () => window.clearInterval(timer);
@@ -269,7 +274,7 @@ function CloudLaneStatusMenu({
   const setup = useLaneSetupStatusLine(computer.laneId);
   const mac = computer.os === "mac" || box?.os === "mac";
   const macPhase = box?.os === "mac" ? cloudMacPhaseOf(box.mac, box.status) : computer.macPhase ?? null;
-  const model = cloudLaneStatusModel({ power, os: mac ? "mac" : "linux", box, status, account, now, job, setup, timeText: priceTimeText, inChat: runningKind === "chats" });
+  const model = cloudLaneStatusModel({ power, os: mac ? "mac" : "linux", box, status: read.status, account, now, job, setup, timeText: priceTimeText, inChat: runningKind === "chats" });
   const life = cloudLaneChangesAvailable();
   const held = heldIdleEntry(idle);
   // What the server refuses on this computer (`unsupported`); a Mac shows none of it before the list read says.
@@ -279,12 +284,46 @@ function CloudLaneStatusMenu({
   const startable = mac
     ? (power === "asleep" || (macPhase === "start_failed" && power === "trouble")) && !box?.unavailable && !computer.unavailable
     : power === "asleep";
+  const updating = box?.update?.state === "updating" || box?.status === "updating" || computer.updating === true;
+  const clearable = clearableGbOf(box?.diskUsage);
 
   const { run } = menu;
 
   const sleepNow = () => {
     forgetCloudComputerStatus(computer.instanceId);
     void sleepLaneComputer(computer.instanceId, name, turnRunning ? 1 : 0, runningKind, mac);
+  };
+  const cloudPage = () => navigateToAppTarget({ kind: "settings", tab: "ade-cloud", anchor: "cloud-lanes" });
+
+  const actions: CloudMachineCardActions = {
+    onWake: startable ? run(onWake) : undefined,
+    onSleep: power === "awake" && !model.changing ? run(sleepNow) : undefined,
+    onResize: (life || cloudLaneMovesAvailable()) && !model.changing && allows("resize") ? run(onSize) : undefined,
+    onKeep: idle && window.ade.cloud?.keepIdleComputer ? run(() => void keepLaneComputer(computer.instanceId, name)) : undefined,
+    onDeleteAnyway: held && canDeleteIdleComputerAnyway() ? run(() => void deleteIdleComputerAnyway(held)) : undefined,
+    onDeleteLane: life ? run(() => void deleteCloudLaneWithCheck({ instanceId: computer.instanceId, laneName: name, askFirst: true })) : undefined,
+    // A Mac whose drive is lost can't be freed (nothing to push from): the server refuses it.
+    onFree: life && macPhase !== "drive_lost"
+      ? run(() => void freeCloudLaneWithConfirm({
+        instanceId: computer.instanceId,
+        laneName: name,
+        onDone: refreshCloudMachines,
+        mac: mac ? { stopped: macPhase === "stopped" || macPhase === "start_failed" } : null,
+      }))
+      : undefined,
+    onCloudPage: run(cloudPage),
+    onManageAds: run(() => navigateToAppTarget({ kind: "settings", tab: "ade-cloud", anchor: "cloud-ads" })),
+    // The Work tools pane's Mac screen: the same viewer the chat's Mac uses.
+    onViewScreen: mac ? run(() => requestWorkTool("mac-desktop")) : undefined,
+    onShowJob: job && model.job
+      ? run(() => {
+        if (!openCloudLaneJobBar(job.jobId)) cloudPage();
+      })
+      : undefined,
+    onClearCaches: !mac && box?.lane && clearable > 0 && isAdeAvailable(window.ade.cloud?.clearCaches)
+      ? run(() => void clearLaneComputerCaches({ instanceId: computer.instanceId, box, name, asleep: power !== "awake" }))
+      : undefined,
+    onRetryStatus: read.retry,
   };
 
   return (
@@ -295,201 +334,66 @@ function CloudLaneStatusMenu({
       placement="bottom-end"
       role="menu"
       aria-label={`${BRAND.CLOUD_NAME} computer of ${name}`}
-      className="ade-cx-menu adecl-status-menu"
+      className="ade-cx-menu adecm-popover"
       zIndex={Z_LAYERS.contextMenu}
       onKeyDown={menu.closeOnEscape}
-      // Anything that adds or drops a block: a change of state (stopping → asleep brings the resting lines and Wake now), the price, Details.
-      remeasureKey={`${power}:${startable ? 1 : 0}${box ? 1 : 0}${loading ? 1 : 0}${statusFailed ? 1 : 0}:${model.facts.length}:${model.alerts.length}:${model.restingLines.length}:${model.details.length}${model.price ? 1 : 0}${model.price?.why ? 1 : 0}${model.job ? 1 : 0}${model.setup ? 1 : 0}${detailsOpen ? 1 : 0}`}
+      // Anything that adds or drops a block: a change of state, the reads answering, the price, a change or setup.
+      remeasureKey={`${power}:${startable ? 1 : 0}${box ? 1 : 0}${read.loading ? 1 : 0}${read.failed ? 1 : 0}${read.status ? 1 : 0}:${model.alerts.length}:${model.restingLines.length}${model.price ? 1 : 0}${model.job ? 1 : 0}${model.setup ? 1 : 0}${idle ? 1 : 0}`}
     >
       <div ref={menu.menuRef} style={{ display: "contents" }}>
-        <div className="adecl-status-head" role="presentation">
-          <div className="adecl-status-title">
-            <span className="adecl-os adec-tile" aria-hidden="true">
-              <MachinePlatformLogo platform={model.os === "mac" ? "mac" : "linux"} size={15} />
-            </span>
-            <span className="adecl-status-who">
-              <b>{model.identity}</b>
-              <small title={name}>{name}</small>
-            </span>
-            <span className="adecl-status-state" data-power={model.setup ? "waking" : power}>
-              <i aria-hidden="true" />
-              <span className="kit-num" data-face="ui">{model.stateText}</span>
-            </span>
-          </div>
-          {model.setup ? <StatusLine line={{ key: "setup", text: model.setup, tone: null }} /> : null}
-          {model.job ? <StatusLine line={model.job} /> : null}
-          {model.price ? (
-            <div className="adecl-price" data-reduced={model.price.reduced == null ? undefined : String(model.price.reduced)}>
-              <div className="adecl-price-now">
-                <span className="kit-num" data-face="ui">{model.price.text}</span>
-                {model.price.other ? <small className="kit-num" data-face="ui">{model.price.other}</small> : null}
-              </div>
-              {model.price.why ? <p>{model.price.why}</p> : null}
-            </div>
-          ) : null}
-          {model.facts.length ? (
-            <dl className="adecl-facts">
-              {model.facts.map((fact) => (
-                <div key={fact.key} data-tone={fact.tone ?? undefined}>
-                  <dt>{fact.label}</dt>
-                  <dd className="kit-num" data-face="ui">{fact.text}</dd>
-                </div>
-              ))}
-            </dl>
-          ) : null}
-          {model.restingLines.length ? (
-            <ul className="adecl-resting">
-              {model.restingLines.map((line) => (
-                <li key={line.key} data-tone={line.tone ?? undefined} title={line.hint}>
-                  {line.text}
-                  {line.detail ? <small>{line.detail}</small> : null}
-                </li>
-              ))}
-            </ul>
-          ) : null}
-          {model.alerts.map((line) => <StatusLine key={line.key} line={line} />)}
-          {loading && !box ? <div className="adecl-status-line"><small>Reading its status…</small></div> : null}
-          {statusFailed && !loading ? (
-            <div className="adecl-status-line">
-              <small>Couldn&apos;t load this computer&apos;s status</small>
-              <small aria-hidden="true">·</small>
-              <button type="button" role="menuitem" className="adecl-status-retry" onClick={retryStatus}>Try again</button>
-            </div>
-          ) : null}
-          {model.details.length ? (
-            <>
-              <button
-                type="button"
-                role="menuitem"
-                className="adecl-details-toggle"
-                aria-expanded={detailsOpen}
-                onClick={() => setDetailsOpen((open) => !open)}
-              >
-                <CaretRight size={10} weight="bold" aria-hidden="true" data-open={detailsOpen || undefined} />
-                Details
-              </button>
-              {detailsOpen ? model.details.map((line) => <StatusLine key={line.key} line={line} />) : null}
-            </>
-          ) : null}
-        </div>
-        <div className="ade-cx-menu-rule" />
-        {idle && window.ade.cloud?.keepIdleComputer ? (
-          <button
-            type="button"
-            role="menuitem"
-            className="ade-cx-menu-item"
-            aria-label={idle.held ? `Keep this computer. ${BRAND.NAME} couldn't save its work, so it wasn't deleted.` : `Keep this computer. Otherwise it is ${idleCleanupWhen(idle.deletesAt, Date.now())}.`}
-            onClick={run(() => void keepLaneComputer(computer.instanceId, name))}
-          >
-            <span className="ade-cx-menu-icon"><Clock size={13} /></span>
-            Keep this computer
-          </button>
-        ) : null}
-        {held && canDeleteIdleComputerAnyway() ? (
-          <button
-            type="button"
-            role="menuitem"
-            className="ade-cx-menu-item"
-            data-tone="danger"
-            aria-label="Delete this computer anyway. The lane and its chats stay."
-            onClick={run(() => void deleteIdleComputerAnyway(held))}
-          >
-            <span className="ade-cx-menu-icon"><Trash size={13} /></span>
-            Delete anyway
-          </button>
-        ) : null}
-        <div className="adecl-status-actions">
-          {startable ? (
-            <button type="button" role="menuitem" className="ade-cx-menu-item" onClick={run(onWake)}>
-              <span className="ade-cx-menu-icon"><SunHorizon size={13} /></span>
-              {mac ? (macPhase === "start_failed" ? "Couldn't start · Try again" : "Start the Mac") : "Wake now"}
-            </button>
-          ) : null}
-          {power === "waking" ? (
-            <button type="button" role="menuitem" className="ade-cx-menu-item" disabled>
-              <span className="ade-cx-menu-icon"><SunHorizon size={13} /></span>
-              {`${cloudLanePowerText(power, macPhase, box?.update?.state === "updating" || box?.status === "updating")}…`}
-            </button>
-          ) : null}
-          {job && model.job ? (
-            <button
-              type="button"
-              role="menuitem"
-              className="ade-cx-menu-item"
-              // The chat's bar above the prompt box opens on its steps; with none on screen, the ADE Cloud page shows them.
-              onClick={run(() => {
-                if (!openCloudLaneJobBar(job.jobId)) navigateToAppTarget({ kind: "settings", tab: "ade-cloud", anchor: "cloud-lanes" });
-              })}
-            >
-              <span className="ade-cx-menu-icon"><ListChecks size={13} /></span>
-              {job.kind === "move" ? "Show the move's steps" : "Show the change's steps"}
-            </button>
-          ) : null}
-          {(life || cloudLaneMovesAvailable()) && !model.changing && allows("resize") ? (
-            <button type="button" role="menuitem" className="ade-cx-menu-item" onClick={run(onSize)}>
-              <span className="ade-cx-menu-icon"><Cpu size={13} /></span>
-              Change size
-            </button>
-          ) : null}
-          {/* A Mac also stops on its own a few minutes after work ends; "Stop now" saves its drive at once. */}
-          {power === "awake" && !model.changing ? (
-            <button type="button" role="menuitem" className="ade-cx-menu-item" onClick={run(sleepNow)}>
-              <span className="ade-cx-menu-icon"><Moon size={13} /></span>
-              {mac ? "Stop now" : "Sleep now"}
-            </button>
-          ) : null}
-          <button
-            type="button"
-            role="menuitem"
-            className="ade-cx-menu-item"
-            aria-label={`Disk, credits and more on the ${BRAND.CLOUD_NAME} page`}
-            onClick={run(() => navigateToAppTarget({ kind: "settings", tab: "ade-cloud", anchor: "cloud-lanes" }))}
-          >
-            <span className="ade-cx-menu-icon"><ArrowSquareOut size={13} /></span>
-            {BRAND.CLOUD_NAME} page
-          </button>
-        </div>
-        {life ? (
-          <>
-            <div className="ade-cx-menu-rule" />
-            <button
-              type="button"
-              role="menuitem"
-              className="ade-cx-menu-item"
-              data-tone="danger"
-              onClick={run(() => void deleteCloudLaneWithCheck({ instanceId: computer.instanceId, laneName: name, askFirst: true }))}
-            >
-              <span className="ade-cx-menu-icon"><Trash size={13} /></span>
-              Delete lane
-            </button>
-          </>
-        ) : null}
+        <CardItemRole.Provider value="menuitem">
+          <CloudMachineCard
+            facts={{
+              instanceId: computer.instanceId,
+              os: mac ? "mac" : "linux",
+              power,
+              macPhase,
+              laneName: name,
+              box,
+              status: read.status,
+              account,
+              updating,
+              unavailable: box?.unavailable != null || computer.unavailable === true,
+            }}
+            model={model}
+            idle={idle}
+            now={now}
+            statusFailed={read.failed}
+            loading={read.loading}
+            refreshing={read.refreshing}
+            onRefresh={() => {
+              read.refresh();
+              refreshList();
+            }}
+            startable={startable}
+            waking={power === "waking"}
+            actions={actions}
+          />
+        </CardItemRole.Provider>
       </div>
     </AnchoredMenu>
   );
 }
 
-/** A status line's mark: trouble first, then the lane's change, its work on GitHub, and a pulse for the rest. */
-function statusLineIcon(line: CloudLaneStatusLine): ReactNode {
-  if (line.tone === "warn" || line.tone === "crit") return <Warning size={12} weight="fill" />;
-  if (line.key === "job" || line.key === "setup") return <Cloud size={12} weight="bold" />;
-  if (line.key === "work" && line.tone === "ok") return <CheckCircle size={12} weight="fill" />;
-  if (line.key === "disk") return <HardDrives size={12} />;
-  if (line.key === "credits") return <Coins size={12} />;
-  return <Pulse size={12} />;
-}
-
-/** One status line of the menu: its mark, its text, and a quieter detail after it. */
-function StatusLine({ line }: { line: CloudLaneStatusLine }) {
-  return (
-    <div className="adecl-status-line" data-tone={line.tone ?? undefined} title={line.hint}>
-      <span className="adecl-status-ic" aria-hidden="true">{statusLineIcon(line)}</span>
-      <span>
-        {line.text}
-        {line.detail ? <small> · {line.detail}</small> : null}
-      </span>
-    </div>
-  );
+/**
+ * Clear caches from the card: one confirm (a sleeping computer wakes for
+ * it, the person's click), the clear on the lane's computer, a toast either
+ * way, then the list read again.
+ */
+export async function clearLaneComputerCaches(input: { instanceId: string; box: CloudLaneMachine; name: string; asleep: boolean }): Promise<void> {
+  const ok = await confirmDialog({
+    title: `Clear caches on ${input.name}?`,
+    message: `${input.asleep ? `${BRAND.NAME} wakes the computer, then deletes` : `${BRAND.NAME} deletes`} package and build caches and measures the disk again. Repositories, dependencies, images and emulators stay.`,
+    confirmLabel: "Clear caches",
+  });
+  if (!ok) return;
+  try {
+    const { freedGb } = await clearCloudLaneCaches({ instanceId: input.instanceId, machine: input.box });
+    showToast({ tone: "success", title: `Cleared caches on ${input.name}`, message: `Freed ${gbNumber(freedGb)} GB.` });
+  } catch (error) {
+    showToast({ tone: "error", title: `Couldn't clear caches on ${input.name}`, message: error instanceof Error ? error.message : String(error) });
+  }
+  refreshCloudMachines();
 }
 
 /** "Keep it" (the chat header, Manage lane): the server restarts the computer's idle clock with no wake. */

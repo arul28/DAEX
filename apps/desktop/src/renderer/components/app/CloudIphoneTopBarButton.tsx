@@ -8,19 +8,20 @@ import {
   useCloudPhoneMarkShown,
 } from "../../state/cloudPhoneLive";
 import { useTabCopyPin } from "../../state/repositoryScope";
-import { cn } from "../ui/cn";
 import { BRAND } from "../../../shared/brand";
 import { CloudIphoneSheet, useCloudIphoneSheetAnchor } from "./CloudIphoneSheet";
-import { CloudIphoneMark } from "../terminals/workToolTileMarks";
+import { PhoneDeviceGlyph } from "../cloudLane/machineCard/CloudOsBadge";
+import { cloudPhoneDeviceOf } from "../../../shared/cloudPhone";
+import "../cloudLane/machineCard/cloudMachineCard.css";
 
 /**
- * The ADE Cloud iPhone in the top bar, only while one runs or starts and no
+ * The DAEX Cloud iPhone in the top bar, only while one runs or starts and no
  * session on screen carries its mark (that session's mark opens the same
- * sheet, and says which chat uses it): a phone
- * icon (a dot for its state) that opens what the phone is doing: its model,
- * how long it has been on, the credits left, when it stops with nothing
- * to do, and Keep on / Stop. One phone per account, so it is the same phone
- * whichever chat or machine started it.
+ * sheet, and says which chat uses it): a Dusk pill, "iPhone · On",
+ * "iPhone · Starting…", "iPhone · Stopping soon" (the device and a dot on a
+ * narrow window), that opens the phone's Dusk card (`CloudIphoneSheet`).
+ * One phone per account, so it is the same phone whichever chat or machine
+ * started it.
  *
  * The phone is read through the tab's machine: it is the account's, so any
  * brain answers the same. Reads are `useCloudPhoneBackgroundReads`'s, shared
@@ -45,32 +46,34 @@ export function CloudIphoneTopBarButton({ enabled }: { enabled: boolean }) {
   const title = starting
     ? `${BRAND.CLOUD_NAME} iPhone starting`
     : `${BRAND.CLOUD_NAME} iPhone on${left != null ? ` · ${left} min left` : ""}${warn ? " · stopping soon with no input" : ""}`;
+  const phone = live.status?.phone ?? null;
+  const stoppingSoon = warn || phone?.stopNotice != null;
+  const stateWord = starting ? "Starting…" : stoppingSoon ? "Stopping soon" : "On";
   return (
     <>
       <button
         ref={sheet.buttonRef}
         type="button"
-        aria-label={`${BRAND.CLOUD_NAME} iPhone`}
+        aria-label={`${BRAND.CLOUD_NAME} iPhone: ${stateWord}`}
         aria-haspopup="dialog"
         aria-expanded={sheet.open}
         title={title}
         data-cloud-iphone-button=""
         data-state={starting ? "starting" : warn ? "warn" : "on"}
-        className={cn(
-          "ade-shell-control relative inline-flex h-[20px] w-[20px] shrink-0 items-center justify-center transition-[background-color,color,border-color,box-shadow] duration-150",
-          sheet.open && "text-accent",
-        )}
+        className="adecm-pill"
+        data-size="bar"
+        data-power={starting ? "waking" : "awake"}
+        data-alert={stoppingSoon ? "warn" : undefined}
         style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
         onClick={sheet.toggle}
       >
-        <CloudIphoneMark size={13} />
-        <span
-          aria-hidden
-          className={cn(
-            "absolute -right-0.5 -top-0.5 h-[7px] w-[7px] rounded-full border border-black/30",
-            starting ? "animate-pulse bg-warning" : warn ? "bg-warning" : "bg-success",
-          )}
-        />
+        <span className="adecm-pill-os" aria-hidden="true"><PhoneDeviceGlyph device={cloudPhoneDeviceOf(phone?.device)} size={13} /></span>
+        <span className="adecm-pill-label">
+          iPhone
+          <span aria-hidden="true">·</span>
+          {stateWord}
+        </span>
+        <i className="adecm-pill-dot" aria-hidden="true" />
       </button>
       {sheet.pos ? <CloudIphoneSheet pos={sheet.pos} pin={pin} onClose={sheet.close} /> : null}
     </>

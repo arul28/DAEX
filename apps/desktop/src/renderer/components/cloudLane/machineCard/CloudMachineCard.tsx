@@ -1,0 +1,622 @@
+import { useEffect, useState, type ReactNode } from "react";
+import { ArrowSquareOut, Broom, CheckCircle, Clock, Cloud, Cpu, Desktop, Moon, Package, SunHorizon, Trash, Warning, WarningOctagon } from "@phosphor-icons/react";
+import {
+  cloudCatalogOf,
+  describeCloudSleepPolicy,
+  formatCloudDate,
+  idleCleanupWhen,
+  type CloudAccountState,
+  type CloudIdleCleanupEntry,
+} from "../../../../shared/adeCloud";
+import type { CloudLaneMachine } from "../../../../shared/cloudLaneLaunch";
+import { cloudAdsViewOf, cloudComputerPriceOf } from "../../../../shared/cloudAdPriceWords";
+import { cloudUnitWords, type CloudUnitWords } from "../../../../shared/cloudUnitWords";
+import { CLOUD_MAC_NAME, CLOUD_MAC_START_WORDS, cloudMacOfferOf, type CloudMacPhase } from "../../../../shared/cloudMac";
+import { cloudTierOfMachine, cloudTiers } from "../../../../shared/cloudTiers";
+import { BRAND } from "../../../../shared/brand";
+import { formatAgo } from "../../../lib/format";
+import { copyTextToClipboard } from "../../../lib/launchPromptClipboard";
+import { showToast } from "../../app/toast/toastStore";
+import { useCloudAccount } from "../../../state/cloudAccountStore";
+import { useCloudMachines } from "../../remoteTargets/useCloudMachines";
+import { useCloudComputerStatus, useOpenOnlyLivePoll } from "../useCloudComputerStatus";
+import { CloudSizeIcon } from "../../remoteTargets/cloudBrand";
+import type { CloudLanePower, CloudLaneStatusLine, CloudLaneStatusModel } from "../cloudLaneStatus";
+import { heldIdleEntry, heldIdleSentences } from "../cloudIdleHeld";
+import {
+  clearableGbOf,
+  cloudPillStateWord,
+  cloudRunCostMilli,
+  cloudTelemetryGauges,
+  creditsBentoOf,
+  FULL_PRICE_WORK_WORDS,
+  gbNumber,
+  idleStopText,
+  MAC_RAIL_STEPS,
+  machineDiagnosticsText,
+  macRailIndex,
+  PRESSURE_WORDS,
+  rateShortText,
+  runCostText,
+  runwayText,
+  uptimeLine,
+  type CloudComputerLiveStatus,
+  type TelemetryGauge,
+} from "./cloudMachineCardModel";
+import {
+  ActionDock,
+  AlertBanner,
+  Bento,
+  CardButton,
+  CardFooter,
+  CopyValue,
+  DuskHeader,
+  HairlineRow,
+  Inspector,
+  InspectorGroup,
+  RateStrip,
+  TelemetryStrip,
+  type BentoTile,
+} from "./CloudMachineCardParts";
+import { AppleGlyph, PenguinBadge } from "./CloudOsBadge";
+
+/**
+ * The Dusk Cloud Machine card for a DAEX Cloud Linux computer or Mac: the
+ * header pill's popover (`CloudLaneHeaderButton`), and its hero (header and
+ * live strip) in Manage lane's Computer tab and Settings › DAEX Cloud. Every
+ * fact comes from reads the caller already holds (the lane index, the
+ * account, the list read and the status read); nothing here reads or wakes.
+ */
+
+/** What the card knows about one machine. */
+export type CloudMachineFacts = {
+  instanceId: string;
+  os: "linux" | "mac";
+  power: CloudLanePower;
+  macPhase: CloudMacPhase | null;
+  laneName: string;
+  box: CloudLaneMachine | null;
+  status: CloudComputerLiveStatus | null;
+  account: CloudAccountState | null;
+  updating?: boolean;
+  unavailable?: boolean;
+};
+
+/** "X-Large Linux" / "DAEX Cloud Mac", its specs, and the size icon's tier. */
+export function cloudMachineIdentity(facts: CloudMachineFacts) {
+  const { box, account } = facts;
+  if (facts.os === "mac") {
+    const offer = cloudMacOfferOf(account);
+    const cpu = box?.resources?.cpu ?? offer?.cpu ?? null;
+    const memory = box?.resources?.memoryGb ?? offer?.memoryGb ?? null;
+    return { title: CLOUD_MAC_NAME, specs: [cpu != null ? `${cpu} CPU` : null, memory != null ? `${memory} GB` : null, "Apple silicon"].filter(Boolean).join(" · "), tier: null };
+  }
+  const tier = box?.resources ? cloudTierOfMachine(box, cloudTiers(cloudCatalogOf(account))) : null;
+  const cpu = box?.resources?.cpu ?? null;
+  const memory = box?.resources?.memoryGb ?? null;
+  return {
+    title: tier ? `${tier.label} Linux` : `${BRAND.CLOUD_NAME} Linux`,
+    specs: [cpu != null ? `${cpu} vCPU` : null, memory != null ? `${memory} GB RAM` : null].filter(Boolean).join(" · "),
+    tier,
+  };
+}
+
+/** The card's header and live strip: the shared hero of every surface. */
+export function CloudMachineHero({
+  facts,
+  now,
+  onRefresh,
+  refreshing,
+  extra,
+}: {
+  facts: CloudMachineFacts;
+  now: number;
+  onRefresh?: () => void;
+  refreshing?: boolean;
+  extra?: ReactNode;
+}) {
+  const identity = cloudMachineIdentity(facts);
+  const awake = facts.power === "awake";
+  const gauges = cloudTelemetryGauges({ status: facts.status, box: facts.box, mac: facts.os === "mac", awake });
+  const activity = awake ? facts.status?.activity ?? null : null;
+  const awakeSince = awake ? facts.status?.awakeSince ?? facts.box?.awakeSinceMs ?? null : null;
+  const run = awake
+    ? uptimeLine({ awakeSince, now, agents: activity?.runningAgents ?? null, busy: activity?.busy ?? null })
+    : facts.box?.lastActiveAtMs ? `Last active ${formatAgo(facts.box.lastActiveAtMs, now)}` : null;
+  const stateWord = cloudPillStateWord({ os: facts.os, power: facts.power, macPhase: facts.macPhase, updating: facts.updating, unavailable: facts.unavailable });
+  return (
+    <>
+      <DuskHeader
+        variant={facts.os}
+        resting={facts.power === "asleep"}
+        badge={facts.os === "mac" ? <AppleGlyph size={20} /> : <PenguinBadge size={30} />}
+        title={identity.title}
+        specs={identity.tier ? (
+          <span className="inline-flex items-center gap-1.5">
+            <CloudSizeIcon tier={identity.tier.id} size={13} />
+            {identity.specs}
+          </span>
+        ) : identity.specs || null}
+        lane={facts.laneName}
+        run={run}
+        runLamps={activity?.runningAgents ?? 0}
+        stateWord={stateWord}
+        stateTone={facts.power}
+        onRefresh={onRefresh}
+        refreshing={refreshing}
+        extra={extra}
+      />
+      <CloudMachineStrip facts={facts} gauges={gauges} />
+    </>
+  );
+}
+
+/** The 3-up strip, and under it what uses the disk on one hairline line. */
+function CloudMachineStrip({ facts, gauges }: { facts: CloudMachineFacts; gauges: TelemetryGauge[] }) {
+  const disk = gauges.find((gauge) => gauge.key === "disk");
+  const parts = disk?.segments ?? [];
+  return (
+    <div className="adecm-body-block" style={{ display: "grid", gap: 6 }}>
+      <TelemetryStrip gauges={gauges} />
+      {parts.length ? (
+        <HairlineRow
+          parts={parts.slice(0, 4).map((part) => `${part.label.replace(/^Package and build caches$/, "Caches")} ${gbNumber(part.gb)} GB`)}
+          title={parts.map((part) => `${part.label}: ${gbNumber(part.gb)} GB${part.clearable ? " (safe to clear)" : ""}`).join("\n")}
+        />
+      ) : null}
+      {facts.os === "mac" && facts.power === "asleep" && facts.box?.mac?.drive ? (
+        <HairlineRow parts={[macVaultLine(facts.box.mac.drive)]} />
+      ) : null}
+    </div>
+  );
+}
+
+/** "Drive vaulted (7.4 / 20 GB saved · 2h ago)". */
+function macVaultLine(drive: NonNullable<CloudLaneMachine["mac"]>["drive"]): string {
+  if (drive.usedGb == null) return `Drive vaulted (${drive.sizeGb} GB drive)`;
+  return `Drive vaulted (${gbNumber(drive.usedGb)} / ${drive.sizeGb} GB saved${drive.savedAt ? ` · ${formatAgo(drive.savedAt, Date.now())}` : ""})`;
+}
+
+/** A clock for one live figure, so only it re-renders: every `ms` while `active`. */
+function useCardClock(active: boolean, ms: number): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active) return undefined;
+    const timer = window.setInterval(() => {
+      if (typeof document === "undefined" || !document.hidden) setNow(Date.now());
+    }, ms);
+    return () => window.clearInterval(timer);
+  }, [active, ms]);
+  return now;
+}
+
+/** "~9.6 credits": this run, ticking gently (5s) while the card is open and the machine is on. */
+function TickingRunCost({ status, awakeSince, rateMilliPerHour, words }: { status: CloudComputerLiveStatus | null; awakeSince: number | null; rateMilliPerHour: number | null; words: CloudUnitWords }) {
+  const now = useCardClock(true, 5_000);
+  const cost = cloudRunCostMilli({ status, awakeSince, rateMilliPerHour, now });
+  if (!cost) return <>—</>;
+  return <>{runCostText(cost.milli, words).replace(/ this run$/, "")}</>;
+}
+
+/** The popover's handlers: every action the caller can take on this machine. Absent: not offered. */
+export type CloudMachineCardActions = {
+  onWake?: () => void;
+  onSleep?: () => void;
+  onResize?: () => void;
+  onKeep?: () => void;
+  onDeleteAnyway?: () => void;
+  onDeleteLane?: () => void;
+  onFree?: () => void;
+  onCloudPage: () => void;
+  onManageAds?: () => void;
+  onViewScreen?: () => void;
+  onShowJob?: () => void;
+  onClearCaches?: () => void;
+  onRetryStatus?: () => void;
+};
+
+/**
+ * The whole card for the header pill's popover. `model` is the status menu's
+ * model (`cloudLaneStatusModel`), so every sentence the menu said before
+ * (the server's reasons, Mac phases, the change's step) keeps its words.
+ */
+export function CloudMachineCard({
+  facts,
+  model,
+  idle,
+  now,
+  statusFailed,
+  loading,
+  refreshing,
+  onRefresh,
+  startable,
+  waking,
+  actions,
+}: {
+  facts: CloudMachineFacts;
+  model: CloudLaneStatusModel;
+  idle: CloudIdleCleanupEntry | null;
+  now: number;
+  statusFailed: boolean;
+  loading: boolean;
+  refreshing: boolean;
+  onRefresh: () => void;
+  startable: boolean;
+  waking: boolean;
+  actions: CloudMachineCardActions;
+}) {
+  const { account, box, status } = facts;
+  const mac = facts.os === "mac";
+  const awake = facts.power === "awake";
+  const words = cloudUnitWords(account);
+  const view = cloudAdsViewOf(account);
+  const listed = cloudComputerPriceOf(account, facts.instanceId);
+  const unit = mac ? "minute" : "hour";
+  const rateMilliPerHour = status?.runCost?.rateMilliPerHour ?? (awake && listed ? listed.rateMilli : null);
+  const held = heldIdleEntry(idle);
+  const credits = creditsBentoOf(account, words);
+  const awakeSince = awake ? status?.awakeSince ?? box?.awakeSinceMs ?? null : null;
+  const rail = mac ? macRailIndex(facts.macPhase, facts.power) : null;
+  const clearable = clearableGbOf(box?.diskUsage);
+
+  // The price strip: the rate now with its label, the other price struck, why; resting, what it costs now (nothing).
+  const rate = (() => {
+    if (awake && listed) {
+      const two = view?.available === true && listed.rateMilli !== listed.otherRateMilli;
+      return {
+        rate: rateShortText(listed.rateMilli, words, unit),
+        struck: two && listed.otherRateMilli > listed.rateMilli ? rateShortText(listed.otherRateMilli, words, unit).replace(/ credits\/(hr|min)$/, "") : null,
+        note: model.price?.why ?? null,
+        reduced: two && listed.now === "ad",
+      };
+    }
+    if (awake && model.price) return { rate: model.price.text, struck: null, note: model.price.why, reduced: model.price.reduced === true };
+    if (facts.power === "asleep") {
+      const whenOn = model.restingLines.find((line) => line.key === "start")?.detail ?? null;
+      return { rate: mac ? "0 credits/min while stopped" : "0 credits/hr while asleep", struck: null, note: whenOn, reduced: false };
+    }
+    if (model.price) return { rate: model.price.text, struck: null, note: model.price.why, reduced: false };
+    return null;
+  })();
+
+  // The bento: this run and this period, then the account's credits and the runway at this rate.
+  const tiles: BentoTile[] = [];
+  if (awake) {
+    tiles.push({
+      key: "run",
+      label: "Cost of this run",
+      value: <TickingRunCost status={status} awakeSince={awakeSince} rateMilliPerHour={rateMilliPerHour} words={words} />,
+      sub: [
+        status?.runCost?.estimated || !status?.runCost ? "estimate" : null,
+        box?.usedMilli != null ? `${words.milli(box.usedMilli)} this period` : null,
+      ].filter(Boolean).join(" · ") || null,
+      lamp: rate?.reduced === true,
+    });
+  } else if (box?.usedMilli != null) {
+    tiles.push({ key: "period", label: "This period", value: words.milli(box.usedMilli), sub: "Used by this computer" });
+  }
+  if (credits) {
+    tiles.push({
+      key: "credits",
+      label: "Credits left",
+      value: credits.leftText.replace(/ left$/, ""),
+      ratio: credits.ratio,
+      tone: credits.tone,
+      sub: [credits.periodText, awake ? runwayText(credits.leftMilli, rateMilliPerHour) : null].filter(Boolean).join(" · "),
+    });
+  }
+
+  // Alerts: the model's (trouble and the server's sentences), promoted under the header with their actions.
+  // Resting, the model moves "not on GitHub yet" into its short lines: it stays a promoted alert here.
+  const alerts = [...model.alerts, ...model.restingLines.filter((line) => line.key === "work")].filter((line) => line.key !== "work" || !idle);
+  const restingSummary = model.resting
+    ? model.restingLines.filter((line) => line.key === "kept" || line.key === "start").map((line) => line.text.replace(/\.$/, ""))
+    : [];
+  const work = box?.laneWork ?? null;
+  const ignored = box?.ignoredFiles ?? null;
+  const diagnostics = () => machineDiagnosticsText({
+    os: facts.os,
+    identity: [cloudMachineIdentity(facts).title, cloudMachineIdentity(facts).specs].filter(Boolean).join(" · "),
+    stateWord: cloudPillStateWord({ os: facts.os, power: facts.power, macPhase: facts.macPhase, updating: facts.updating, unavailable: facts.unavailable }),
+    laneName: facts.laneName,
+    box,
+    instanceId: facts.instanceId,
+    gauges: cloudTelemetryGauges({ status, box, mac, awake }),
+    uptime: uptimeLine({ awakeSince, now, agents: status?.activity?.runningAgents ?? null, busy: status?.activity?.busy ?? null }),
+    runCost: (() => {
+      const cost = cloudRunCostMilli({ status, awakeSince, rateMilliPerHour, now: Date.now() });
+      return cost ? runCostText(cost.milli, words) : null;
+    })(),
+    rate: rate?.rate ?? null,
+    now: Date.now(),
+  });
+
+  return (
+    <div className="adecm-card" data-os={facts.os}>
+      <CloudMachineHero facts={facts} now={now} onRefresh={onRefresh} refreshing={refreshing} />
+      <div className="adecm-body">
+        {model.setup ? <AlertBanner id="setup" tone="info" icon={<Cloud size={13} weight="bold" />} title="Setting up the lane" detail={model.setup} /> : null}
+        {model.job ? (
+          <AlertBanner
+            id="job"
+            tone={model.job.tone === "warn" ? "warn" : "info"}
+            icon={<Cloud size={13} weight="bold" />}
+            title={model.job.text}
+            detail={model.job.detail}
+            actions={actions.onShowJob ? [{ label: "Show the steps", onClick: actions.onShowJob }] : undefined}
+          />
+        ) : null}
+        {idle ? (
+          <AlertBanner
+            id="idle"
+            tone={held ? "crit" : "warn"}
+            icon={<Clock size={13} weight="bold" />}
+            title={held ? "Kept: its work couldn't be saved" : `Unused: ${idleCleanupWhen(idle.deletesAt, now)}`}
+            detail={held ? heldIdleSentences(held, now) : `${BRAND.NAME} pushes its work to GitHub first. Keep it to reset its unused days.`}
+            actions={[
+              ...(actions.onKeep ? [{ label: "Keep this computer", onClick: actions.onKeep, variant: "solid" as const }] : []),
+              ...(held && actions.onDeleteAnyway ? [{ label: "Delete anyway", onClick: actions.onDeleteAnyway, variant: "secondary" as const }] : []),
+            ]}
+          />
+        ) : null}
+        {alerts.map((line) => (
+          <StatusAlert key={line.key} line={line} onResize={line.key === "memory" ? actions.onResize : undefined} onClear={line.key === "disk" && clearable > 0 ? actions.onClearCaches : undefined} />
+        ))}
+        {rail ? (
+          <div className="adecm-rail" aria-label="Where the Mac is">
+            <ol>
+              {MAC_RAIL_STEPS.map((step, index) => (
+                <li key={step} data-step={index < rail.index ? "done" : index === rail.index ? "now" : undefined}>{step}</li>
+              ))}
+            </ol>
+            <p>{rail.index === 3 ? "Saving its drive · the lane and its build caches are kept" : `0 credits while starting · ready ${CLOUD_MAC_START_WORDS}`}</p>
+          </div>
+        ) : null}
+        {loading && !box ? <p className="adecm-muted" role="status">Reading its status…</p> : null}
+        {statusFailed && !loading ? (
+          <p className="adecm-muted">
+            Couldn&apos;t read its live status.{" "}
+            {actions.onRetryStatus ? <CardButton variant="link" onClick={actions.onRetryStatus}>Try again</CardButton> : null}
+          </p>
+        ) : null}
+        {restingSummary.length ? <HairlineRow parts={restingSummary} /> : null}
+        {rate ? <RateStrip rate={rate.rate} struck={rate.struck} note={rate.note} reduced={rate.reduced} onManageAds={view?.available ? actions.onManageAds ?? null : null} /> : null}
+        <Bento tiles={tiles} />
+        {!mac && clearable > 0 && actions.onClearCaches && !alerts.some((line) => line.key === "disk") ? (
+          <HairlineRow
+            parts={[`${gbNumber(clearable)} GB of package and build caches can go`]}
+            aside={<CardButton data-size="sm" onClick={actions.onClearCaches}><Broom size={12} aria-hidden="true" />Clear {gbNumber(clearable)} GB caches</CardButton>}
+          />
+        ) : null}
+        {work && !work.unpushed ? (
+          <div className="adecm-safe" title={`Checked ${formatAgo(work.checkedAt, now)}`}>
+            <CheckCircle size={13} weight="fill" aria-hidden="true" />
+            <span>All work on GitHub{work.prState ? ` · pull request ${work.prState}` : ""}</span>
+          </div>
+        ) : null}
+        {ignored && ignored.paths.length ? (
+          <div className="adecm-safe" data-tone="warn" title={ignored.paths.join("\n")}>
+            <Warning size={13} weight="fill" aria-hidden="true" />
+            <span>
+              {ignored.paths.length + ignored.more === 1 ? "1 gitignored file lives only here" : `${ignored.paths.length + ignored.more} gitignored files live only here`}: {ignored.paths.slice(0, 3).join(", ")}
+            </span>
+          </div>
+        ) : null}
+        <Inspector label="Machine inspector">
+          <CloudMachineInspectorGroups facts={facts} now={now} />
+          <div className="adecm-tools">
+            <CardButton
+              data-size="sm"
+              onClick={() => {
+                void copyTextToClipboard(diagnostics()).then((ok) => showToast(ok ? { tone: "success", title: "Copied diagnostics" } : { tone: "warning", title: "Couldn't copy diagnostics" }));
+              }}
+            >
+              Copy diagnostics
+            </CardButton>
+            {actions.onFree ? (
+              <CardButton data-size="sm" onClick={actions.onFree}>
+                <Package size={12} aria-hidden="true" />
+                {mac ? "Delete the Mac (keep lane)" : "Free computer (keep lane)"}
+              </CardButton>
+            ) : null}
+          </div>
+        </Inspector>
+        <ActionDock>
+          {mac ? (
+            awake ? (
+              <>
+                {actions.onViewScreen ? <CardButton variant="primary" onClick={actions.onViewScreen}><Desktop size={13} aria-hidden="true" />View screen</CardButton> : null}
+                {actions.onSleep ? <CardButton onClick={actions.onSleep}><Moon size={13} aria-hidden="true" />Stop now</CardButton> : null}
+              </>
+            ) : startable && actions.onWake ? (
+              <CardButton variant="primary" onClick={actions.onWake}>
+                <SunHorizon size={13} aria-hidden="true" />
+                {facts.macPhase === "start_failed" ? "Couldn't start · Try again" : "Start Mac"}
+              </CardButton>
+            ) : waking ? (
+              <CardButton disabled><SunHorizon size={13} aria-hidden="true" />{facts.macPhase === "queued" ? "In line for a Mac…" : "Starting…"}</CardButton>
+            ) : null
+          ) : (
+            <>
+              {actions.onResize ? <CardButton onClick={actions.onResize}><Cpu size={13} aria-hidden="true" />Resize</CardButton> : null}
+              {awake && actions.onSleep ? (
+                <CardButton onClick={actions.onSleep}><Moon size={13} aria-hidden="true" />Sleep now</CardButton>
+              ) : startable && actions.onWake ? (
+                <CardButton variant="primary" onClick={actions.onWake}><SunHorizon size={13} aria-hidden="true" />Wake now</CardButton>
+              ) : waking ? (
+                <CardButton disabled><SunHorizon size={13} aria-hidden="true" />{facts.updating ? "Updating…" : "Waking…"}</CardButton>
+              ) : null}
+            </>
+          )}
+        </ActionDock>
+        <CardFooter
+          left={(
+            <CardButton variant="link" onClick={actions.onCloudPage} aria-label={`Open the ${BRAND.CLOUD_NAME} page`}>
+              {BRAND.CLOUD_NAME} page <ArrowSquareOut size={10} weight="bold" aria-hidden="true" />
+            </CardButton>
+          )}
+          right={actions.onDeleteLane ? (
+            <CardButton variant="quiet" tone="danger" onClick={actions.onDeleteLane}>
+              <Trash size={11} aria-hidden="true" />Delete lane
+            </CardButton>
+          ) : null}
+        />
+      </div>
+    </div>
+  );
+}
+
+/** One of the model's alert lines, promoted to a banner with its action. */
+function StatusAlert({ line, onResize, onClear }: { line: CloudLaneStatusLine; onResize?: () => void; onClear?: () => void }) {
+  const tone = line.tone === "crit" ? "crit" : line.tone === "warn" ? "warn" : "info";
+  const title = line.key === "memory" && line.tone === "crit" ? "Out of memory" : line.text;
+  const detail = line.key === "memory" && line.tone === "crit" ? line.hint ?? null : line.detail ?? line.hint ?? null;
+  return (
+    <AlertBanner
+      id={line.key}
+      tone={tone}
+      icon={tone === "crit" ? <WarningOctagon size={13} weight="fill" /> : <Warning size={13} weight="fill" />}
+      title={title}
+      detail={detail}
+      actions={[
+        ...(onResize ? [{ label: "Resize", onClick: onResize }] : []),
+        ...(onClear ? [{ label: "Clear caches", onClick: onClear, icon: <Broom size={12} aria-hidden="true" /> }] : []),
+      ]}
+    />
+  );
+}
+
+/** The inspector's groups: health, activity, environment, storage and ids. */
+export function CloudMachineInspectorGroups({ facts, now }: { facts: CloudMachineFacts; now: number }) {
+  const { box, status } = facts;
+  const mac = facts.os === "mac";
+  const awake = facts.power === "awake";
+  const verdicts = status?.verdicts ?? null;
+  const activity = awake ? status?.activity ?? null : null;
+  const pressure = (value: keyof typeof PRESSURE_WORDS | null | undefined) => (value ? PRESSURE_WORDS[value] : null);
+  const toneOf = (value: string | null | undefined) => (value === "critical" ? "crit" as const : value === "pressure" ? "warn" as const : value === "healthy" ? "ok" as const : null);
+  const update = box?.update ?? null;
+  const offer = mac ? cloudMacOfferOf(facts.account) : null;
+  const idleText = activity && !activity.busy ? idleStopText(activity.sleepsAt, now, mac) : null;
+  const idlePolicy = mac
+    ? offer ? `Stops ${offer.stopAfterIdleMinutes} min after work ends` : "Stops a few minutes after work ends"
+    : box?.sleep ? describeCloudSleepPolicy(box.sleep) : null;
+  const ignored = box?.ignoredFiles ?? null;
+  return (
+    <>
+      <InspectorGroup
+        title="Health"
+        rows={[
+          awake ? { label: "CPU", value: pressure(verdicts?.cpu) ?? "Not reported", tone: toneOf(verdicts?.cpu) } : null,
+          awake ? { label: "Memory", value: pressure(verdicts?.memory ?? status?.memory) ?? "Not reported", tone: toneOf(verdicts?.memory ?? status?.memory) } : null,
+          awake ? { label: mac ? "Drive" : "Disk", value: pressure(verdicts?.disk) ?? "Not reported", tone: toneOf(verdicts?.disk) } : null,
+          awake ? { label: "Overall", value: pressure(verdicts?.overall) ?? "Not reported", tone: toneOf(verdicts?.overall) } : null,
+          awake && status ? { label: "Out of memory", value: status.outOfMemory ? "Yes, it was killed for memory" : "No", tone: status.outOfMemory ? "crit" : null } : null,
+          awake && status?.restarts != null ? { label: `Restarts since ${mac ? "start" : "wake"}`, value: String(status.restarts), tone: status.restarts > 0 ? "warn" : null } : null,
+          !awake ? { label: "State", value: cloudPillStateWord({ os: facts.os, power: facts.power, macPhase: facts.macPhase, updating: facts.updating, unavailable: facts.unavailable }) } : null,
+        ]}
+      />
+      <InspectorGroup
+        title="Activity"
+        rows={[
+          activity ? { label: "Running agents", value: String(activity.runningAgents) } : null,
+          activity?.openTerminals != null ? { label: "Open terminals", value: String(activity.openTerminals) } : null,
+          activity?.fullPriceWork ? { label: "Full-price work", value: activity.fullPriceWork.length ? activity.fullPriceWork.map((kind) => FULL_PRICE_WORK_WORDS[kind] ?? kind).join(", ") : "None" } : null,
+          idleText ? { label: mac ? "Idle stop" : "Idle sleep", value: idleText } : null,
+          idlePolicy ? { label: "Policy", value: idlePolicy } : null,
+        ]}
+      />
+      <InspectorGroup
+        title="Environment"
+        rows={[
+          box?.region ? { label: "Region", value: box.region } : null,
+          { label: "Machine kind", value: mac ? "Mac (Apple silicon)" : box?.type === "vm" ? "VM (Docker, Android)" : box?.type ? "Box" : "—" },
+          update ? { label: "Image", value: `${update.channel} · ${update.image ?? "unknown"} · ${update.auto ? "Auto" : "Manual"}`, tone: update.state === "failed" ? "warn" : null } : null,
+          box?.createdAtMs ? { label: "Created", value: formatCloudDate(box.createdAtMs) } : null,
+          box?.lastActiveAtMs ? { label: "Last active", value: formatAgo(box.lastActiveAtMs, now) } : null,
+        ]}
+      />
+      <InspectorGroup
+        title="Storage"
+        rows={[
+          ...(box?.diskUsage?.items ?? []).map((item) => ({ label: item.label, value: `${gbNumber(item.gb)} GB${item.clearable ? " · safe to clear" : ""}` })),
+          box?.diskUsage ? { label: "Measured", value: formatAgo(box.diskUsage.measuredAt, now) } : null,
+          mac && box?.mac?.drive ? { label: "Drive", value: box.mac.drive.usedGb != null ? `${gbNumber(box.mac.drive.usedGb)} / ${box.mac.drive.sizeGb} GB at last save` : `${box.mac.drive.sizeGb} GB` } : null,
+          ignored ? {
+            label: "Gitignored files",
+            value: ignored.paths.length ? `${ignored.paths.join(", ")}${ignored.more ? ` +${ignored.more} more` : ""}` : "None",
+            tone: ignored.paths.length ? "warn" : null,
+          } : null,
+        ]}
+      />
+      <InspectorGroup
+        title="IDs"
+        rows={[
+          { label: "Instance ID", value: <CopyValue value={facts.instanceId} label="instance ID" /> },
+          box?.machineKey ? { label: "Machine key", value: <CopyValue value={box.machineKey} label="machine key" /> } : null,
+        ]}
+      />
+    </>
+  );
+}
+
+
+/**
+ * The hero for a surface that holds no reads of its own (Manage lane's
+ * Computer tab, Settings › DAEX Cloud's look inside a lane): the header, the
+ * live strip and, with `inspector`, the inspector's groups. Mounted only
+ * while that surface shows, so its reads run only then: the account's list
+ * and the status once, then the status every 12 s while the computer is on
+ * or starting and the window is visible. Nothing here wakes it.
+ */
+export function CloudMachineHeroLive({
+  instanceId,
+  os,
+  power,
+  macPhase,
+  laneName,
+  box: boxHint = null,
+  inspector = false,
+  updating,
+  unavailable,
+}: {
+  instanceId: string;
+  os: "linux" | "mac";
+  power: CloudLanePower;
+  macPhase: CloudMacPhase | null;
+  laneName: string;
+  box?: CloudLaneMachine | null;
+  inspector?: boolean;
+  updating?: boolean;
+  unavailable?: boolean;
+}) {
+  const account = useCloudAccount();
+  const { result, refresh: refreshList } = useCloudMachines(true, { settle: false });
+  const listed = result?.state === "ok" ? (result.machines.find((entry) => entry.instanceId === instanceId) as CloudLaneMachine | undefined) ?? null : null;
+  const box = listed ?? boxHint;
+  const read = useCloudComputerStatus(instanceId);
+  useOpenOnlyLivePoll(read.refresh, power === "awake" || power === "waking");
+  const now = useCardClock(true, 30_000);
+  const facts: CloudMachineFacts = { instanceId, os, power, macPhase, laneName, box, status: read.status, account, updating, unavailable };
+  return (
+    <div className="adecm-card adecm-embed" data-os={os}>
+      <CloudMachineHero
+        facts={facts}
+        now={now}
+        refreshing={read.refreshing}
+        onRefresh={() => {
+          read.refresh();
+          refreshList();
+        }}
+      />
+      {read.failed ? <p className="adecm-muted adecm-pad">Couldn&apos;t read its live status. <CardButton variant="link" onClick={read.retry}>Try again</CardButton></p> : null}
+      {inspector ? (
+        <div className="adecm-body">
+          <Inspector label="Machine inspector">
+            <CloudMachineInspectorGroups facts={facts} now={now} />
+          </Inspector>
+        </div>
+      ) : null}
+    </div>
+  );
+}
