@@ -4697,22 +4697,73 @@ export function createPrService({
    * Read what GitHub says now about every PR that changed since `sinceMs`,
    * before events from that time are replayed, so each one is judged against
    * the PR's real state. One request per 100 PRs.
+   *
+   * Returns `completed: false` when GitHub background requests are paused or
+   * the 5-page budget ran out with more updated PRs left, so callers know not
+   * to skip a relay backlog on an incomplete snapshot. Also applies fresh
+   * projections to linked `pull_requests` rows and returns linked PR ids
+   * (including open/draft tracked PRs in this repo) for targeted refresh.
    */
-  const readPullsChangedSince = async (repo: GitHubRepoRef, sinceMs: number): Promise<void> => {
-    if ((await githubService.getBackgroundRequestPauseUntilMs?.() ?? 0) > Date.now()) return;
+  const readPullsChangedSince = async (
+    repo: GitHubRepoRef,
+    sinceMs: number,
+  ): Promise<{ completed: boolean; linkedPrIds: string[] }> => {
+    if ((await githubService.getBackgroundRequestPauseUntilMs?.() ?? 0) > Date.now()) {
+      return { completed: false, linkedPrIds: [] };
+    }
+    let budgetExhausted = false;
     const rawPulls = await fetchAllPages<any>({
       path: `/repos/${repo.owner}/${repo.name}/pulls`,
       query: { state: "all", sort: "updated", direction: "desc" },
       maxPages: 5,
       stopWhenUpdatedBeforeMs: sinceMs,
+      onBudgetExhausted: () => {
+        budgetExhausted = true;
+      },
     });
+    const canonicalRepo = canonicalRepoFor(repo);
+    const linkedPrIds = new Set<string>();
+    const freshRawPulls: any[] = [];
+    for (const rawPull of rawPulls) {
+      const projection = projectionFromRawPull(rawPull, "snapshot", null, canonicalRepo);
+      if (!projection) {
+        freshRawPulls.push(rawPull);
+        continue;
+      }
+      const newer = savedStateNewerThanEvent(projection);
+      if (listRowNeeds(projection, newer)) {
+        freshRawPulls.push(rawPull);
+      }
+      if (!newer?.state) {
+        for (const prId of applyProjectionToLinkedPrRows(projection)) {
+          linkedPrIds.add(prId);
+        }
+      }
+    }
     // A refresh can save a newer state while the pages load.
-    upsertGithubPrProjectionsFromRawPulls(repo, rawPulls.filter((rawPull) => {
-      const projection = projectionFromRawPull(rawPull, "snapshot", null, repo);
-      return !projection || listRowNeeds(projection, savedStateNewerThanEvent(projection));
-    }));
+    upsertGithubPrProjectionsFromRawPulls(canonicalRepo, freshRawPulls);
+    // Include open/draft tracked PRs so checks/reviews (which do not bump PR
+    // `updated_at`) still reconcile immediately when a stale backlog is skipped.
+    for (const variant of repoVariantsFor(canonicalRepo)) {
+      const openRows = db.all<{ id: string }>(
+        `
+          select id
+            from pull_requests
+           where project_id = ?
+             and lower(repo_owner) = lower(?)
+             and lower(repo_name) = lower(?)
+             and state in ('open', 'draft')
+        `,
+        [projectId, variant.owner, variant.name],
+      );
+      for (const row of openRows) linkedPrIds.add(row.id);
+    }
     invalidateGithubSnapshotCache();
     scheduleCoalescedPrsUpdated();
+    return {
+      completed: !budgetExhausted,
+      linkedPrIds: [...linkedPrIds],
+    };
   };
 
   const applyProjectionToLinkedPrRows = (projection: GitHubPrProjectionRow): string[] => {
@@ -10125,8 +10176,9 @@ export function createPrService({
   const GITHUB_PROJECTION_CLOSED_RETAIN_LIMIT = 1_000;
   const GITHUB_WEBHOOK_DELIVERY_RETAIN_LIMIT = 1_000;
   const GITHUB_WEBHOOK_ERROR_DELIVERY_RETAIN_LIMIT = 100;
-  // Delivery writes are the hot path; the retain-limit DELETEs run at most once per interval or write budget.
+  // Delivery and projection writes are hot paths during a webhook burst; retain-limit DELETEs run at most once per interval or write budget.
   const webhookDeliveryPruneGate = createRetentionPruneGate();
+  const githubProjectionPruneGate = createRetentionPruneGate();
   let cachedGithubSnapshot: GitHubPrSnapshot | null = null;
   let cachedGithubSnapshotAt = 0;
   let cachedGithubSnapshotIncludesClosed = false;
@@ -11262,8 +11314,7 @@ export function createPrService({
 
     const receivedAt = nowIso();
     const deliveryRowId = existingDelivery?.id ?? randomUUID();
-    const rawPayloadJson = safeJsonStringify(payload);
-    const payloadHash = createHash("sha256").update(rawPayloadJson).digest("hex");
+    const payloadHash = createHash("sha256").update(safeJsonStringify(payload)).digest("hex");
     if (existingDelivery) {
       db.run(
         `
@@ -11278,19 +11329,19 @@ export function createPrService({
                  reason = null,
                  received_at = ?,
                  processed_at = null,
-                 raw_payload_json = ?
+                 raw_payload_json = null
            where id = ? and project_id = ?
         `,
-        [deliveryId, eventName, payloadHash, "received", receivedAt, rawPayloadJson, deliveryRowId, projectId],
+        [deliveryId, eventName, payloadHash, "received", receivedAt, deliveryRowId, projectId],
       );
     } else {
       db.run(
         `
           insert into github_webhook_deliveries(
             id, project_id, delivery_id, event_name, payload_hash, status, received_at, raw_payload_json
-          ) values (?, ?, ?, ?, ?, ?, ?, ?)
+          ) values (?, ?, ?, ?, ?, ?, ?, null)
         `,
-        [deliveryRowId, projectId, deliveryId, eventName, payloadHash, "received", receivedAt, rawPayloadJson],
+        [deliveryRowId, projectId, deliveryId, eventName, payloadHash, "received", receivedAt],
       );
     }
 
@@ -11325,7 +11376,10 @@ export function createPrService({
         const contradicted = isContradicted(projection, newerState);
         if (listRowNeeds(projection, newer)) {
           upsertGithubPrProjection(projection);
-          pruneGithubPrProjectionsForRepo({ owner: projection.repo_owner, name: projection.repo_name });
+          const projectionPruneKey = `${projectId}:${projection.repo_owner.toLowerCase()}/${projection.repo_name.toLowerCase()}`;
+          if (githubProjectionPruneGate.isDue(projectionPruneKey)) {
+            pruneGithubPrProjectionsForRepo({ owner: projection.repo_owner, name: projection.repo_name });
+          }
         }
         if (newerState) {
           // The linked row is still read from GitHub again (`linkedPrIds`).

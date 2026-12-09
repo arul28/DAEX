@@ -2214,8 +2214,10 @@ While one of the person's own computers is on Beta (`machines.update_track`, its
 heartbeat), every cloud computer is made on Beta, whatever started it, and a
 Stable one moves to Beta on its next wake or idle check (`accountOnBeta`,
 `followAccountTrack`); it never moves back.
-Each brain start posts `POST /cloud/instances/:id/booted`; no report in 15
-minutes rolls back once to `previous_template`. Automatic updates ride a free
+Each brain start posts `POST /cloud/instances/:id/booted` directly via
+`cloudServerFor` (bypassing `/cloud/access` failure backoff) and retries
+failures on a dedicated exponential backoff timer starting at 5 s (capped at
+30 min); no report in 15 minutes rolls back once to `previous_template`. Automatic updates ride a free
 window until `/booted` closes it (syncing Pricing v3 rates when metering
 begins), never billing credits for the update itself; wake-updates count as
 real use and stay awake after boot (`sleepWhenIdle: false`). Clients show

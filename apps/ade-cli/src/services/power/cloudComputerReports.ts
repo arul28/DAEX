@@ -176,7 +176,11 @@ export function createCloudComputerReports(deps: {
     },
     reportBooted: async () => {
       if (!instanceId) return { sleepWhenIdle: false };
-      const client = await (await getCloudBrainAccess()).client();
+      const access = await getCloudBrainAccess();
+      // A cloud computer reporting its own boot calls the server directly:
+      // `/booted` validates the instance and token itself, so a transient
+      // startup `/cloud/access` failure must not lock it out for 60 s.
+      const client = access.server();
       if (!client) throw new Error(`no ${BRAND.CLOUD_NAME} access`);
       return await client.reportBooted(instanceId, deps.version);
     },

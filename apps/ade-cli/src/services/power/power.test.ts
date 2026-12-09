@@ -1350,6 +1350,39 @@ describe("cloud timed wakes and holds on a Mac and Linux", () => {
       sooner.dispose();
     }
   });
+
+  it("retries a failed startup boot report in 5 s instead of waiting two 60 s ticks", async () => {
+    vi.useFakeTimers();
+    try {
+      let attempts = 0;
+      const keepAwake = createCloudKeepAwake({
+        env: { ADE_CLOUD_INSTANCE_ID: LINUX },
+        adeHome: home,
+        intervalMs: 60_000,
+        readBusy: async () => ({ busy: true, reasons: ["chat"] }),
+        reportBooted: async () => {
+          attempts += 1;
+          if (attempts === 1) throw new Error("fetch failed");
+          return { sleepWhenIdle: false, idleMinutes: 3 };
+        },
+        fetch: async () => ({ status: 200 }),
+      });
+      try {
+        keepAwake.start();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(attempts).toBe(1);
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(attempts).toBe(2);
+        // Once succeeded, no further retries run on later ticks.
+        await vi.advanceTimersByTimeAsync(120_000);
+        expect(attempts).toBe(2);
+      } finally {
+        keepAwake.dispose();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("cloud idle sleep freeze", () => {
