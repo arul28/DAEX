@@ -71897,6 +71897,8 @@ export function createAgentChatService(args: {
       });
       for (const ev of events) {
         if (ev.type === "error") noteDroidChatSignIn(managed, { failureText: ev.message });
+        // Droid compacted on its own: the summary replaced the PDFs it held.
+        if (ev.type === "context_compact" && ev.state === "completed") forgetClaudeRetainedMedia(managed);
         mirrorDroidLoopToolEvent(managed, runtime, ev);
         emitChatEvent(managed, ev);
       }
