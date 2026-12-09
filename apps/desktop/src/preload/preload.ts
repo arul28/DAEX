@@ -966,6 +966,8 @@ import type {
   AgentChatClaudeSessionMessagesArgs,
   AgentChatMainTranscriptArgs,
   AgentChatSubagentTranscriptArgs,
+  TeamBoardArgs,
+  TeamBoardSnapshot,
   AgentChatSubagentTranscriptMessage,
   AgentChatContextUsage,
   AgentChatContextUsageArgs,
@@ -11319,6 +11321,13 @@ const adeBridge = {
     ): Promise<AgentChatSubagentTranscriptMessage[] | null> =>
       callPinnedOrBoundRuntimeActionOr(pin, "chat", "getSubagentTranscript", { args }, () =>
         ipcRenderer.invoke(IPC.agentChatGetSubagentTranscript, args),
+      ),
+    getTeamBoard: async (
+      args: TeamBoardArgs,
+      pin?: OpenProjectBinding | null,
+    ): Promise<TeamBoardSnapshot | null> =>
+      callPinnedOrBoundRuntimeActionOr(pin, "chat", "getTeamBoard", { args }, () =>
+        ipcRenderer.invoke(IPC.agentChatGetTeamBoard, args),
       ),
     getContextUsage: async (
       args: AgentChatContextUsageArgs,

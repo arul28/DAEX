@@ -782,6 +782,10 @@ export function createAgentChatNamespace(infra: AdapterInfra): AdeNamespace<"age
       guardPin("getSubagentTranscript", pin);
       return await call("chat.getSubagentTranscript", args, null);
     },
+    getTeamBoard: async (args: unknown, pin?: RuntimePinArg) => {
+      guardPin("getTeamBoard", pin);
+      return await call("chat.getTeamBoard", args, null);
+    },
     getMainTranscript: async (args: unknown, pin?: RuntimePinArg) => {
       guardPin("getMainTranscript", pin);
       return await call("chat.getMainTranscript", args, null);

@@ -191,6 +191,10 @@ import {
   type QuietInfo,
 } from "./chatQuietWatchdog";
 import { readClaudeWorkflowAgentMessages } from "./claudeWorkflowTranscript";
+import { readClaudeTeamBoard } from "./teamBoard/claudeTeamBoard";
+import { decodeTeamBoardCursor } from "./teamBoard/teamBoardTail";
+import { antigravitySwarmMemberIds, readAntigravitySwarmBoard } from "./acpHost/acpDialects/antigravitySwarmBoard";
+import { readAntigravitySwarmMemberTranscript } from "./acpHost/acpDialects/antigravitySubagentTranscript";
 import { answerAfterRestartMessage, isQuestionShapedPendingInput, pendingInputIsLatestWork, pickedOptionsAllow, readPendingInputRecord } from "./pendingInputRecovery";
 import { sessionApprovalGrantKey, toolSessionApprovalKey } from "./sessionApprovalGrants";
 import {
@@ -985,6 +989,8 @@ import type {
   AgentChatClaudeSessionMessagesArgs,
   AgentChatMainTranscriptArgs,
   AgentChatSubagentTranscriptArgs,
+  TeamBoardArgs,
+  TeamBoardSnapshot,
   AgentChatSubagentTranscriptMessage,
   AgentChatSuggestLaneNameArgs,
   AgentChatTextPhase,
@@ -97880,6 +97886,18 @@ export function createAgentChatService(args: {
           if (subagent.agentId) ownIds.add(subagent.agentId);
         }
       }
+      // A `/swarm` worker is on the chat's swarm roster, not in its subagent list.
+      if (provider === "antigravity" && !requestedIds.some((id) => ownIds.has(id))) {
+        const coordinatorId = antigravityConversationIdFor(normalizedSessionId);
+        const members = coordinatorId ? await antigravitySwarmMemberIds(coordinatorId) : new Set<string>();
+        const memberId = requestedIds.find((id) => members.has(id));
+        if (memberId) {
+          return sliceTranscriptMessages(await readAntigravitySwarmMemberTranscript(memberId, undefined, signal), {
+            ...(normalizedLimit !== undefined ? { limit: normalizedLimit } : {}),
+            ...(normalizedOffset !== undefined ? { offset: normalizedOffset } : {}),
+          });
+        }
+      }
       for (const id of new Set(requestedIds.filter((value) => ownIds.has(value)))) {
         if (signal?.aborted) break;
         let transcript: AgentChatSubagentTranscriptMessage[];
@@ -98160,6 +98178,51 @@ export function createAgentChatService(args: {
   ): Promise<AgentChatSubagentTranscriptMessage[] | null> => {
     const messages = await collectSubagentTranscript(args, signal);
     return messages ? boundSubagentTranscriptResponse(messages) : messages;
+  };
+
+  /** The Antigravity conversation a chat runs on, from the live runtime or what was saved. */
+  const antigravityConversationIdFor = (sessionId: string): string | null => {
+    const managed = managedSessions.get(sessionId);
+    const live = managed?.runtime?.kind === "acp" ? managed.runtime.session.sessionId : null;
+    return (live ?? managed?.seededAcpSessionId ?? readPersistedState(sessionId)?.acpSessionId ?? "").trim() || null;
+  };
+
+  /**
+   * The multi-agent team a chat runs, for the Team Board: Antigravity's
+   * `/swarm` or a Claude agent team. Read-only, on this machine, bounded;
+   * null when the chat runs none. A cursor from an earlier read returns only
+   * newer posts (`shared/types/teamBoard.ts`).
+   */
+  const getTeamBoard = async ({ sessionId, cursor }: TeamBoardArgs): Promise<TeamBoardSnapshot | null> => {
+    const normalizedSessionId = sessionId.trim();
+    if (!normalizedSessionId.length) throw new AdeExpectedError("sessionId is required.", "user");
+    const managed = managedSessions.get(normalizedSessionId);
+    const persisted = readPersistedState(normalizedSessionId);
+    const row = managed ? null : sessionService.get(normalizedSessionId);
+    const provider = managed?.session.provider ?? persisted?.provider ?? (row ? providerFromToolType(row.toolType) : null);
+    const offsets = decodeTeamBoardCursor(cursor);
+    if (provider === "antigravity") {
+      const coordinatorId = antigravityConversationIdFor(normalizedSessionId);
+      return coordinatorId ? readAntigravitySwarmBoard({ coordinatorId, offsets }) : null;
+    }
+    if (provider !== "claude") return null;
+    const pointer = getClaudeSessionPointerForChat(normalizedSessionId);
+    const claudeSessionId = (
+      (managed?.runtime?.kind === "claude" ? managed.runtime.sdkSessionId : null)
+      ?? persisted?.sdkSessionId
+      ?? pointer?.sessionId
+      ?? ""
+    ).trim();
+    if (!claudeSessionId) return null;
+    const cwd = managed?.laneWorktreePath
+      ?? (await resolveClaudeSessionLaneFallback(pointer?.laneId ?? managed?.session.laneId ?? null)).dir
+      ?? null;
+    return readClaudeTeamBoard({
+      claudeSessionId,
+      cwd,
+      configHomes: managed ? [sessionConfigHome(managed)] : claudeConfigRoots(),
+      offsets,
+    });
   };
 
   const normalizeClaudeContextUsage = (
@@ -103061,6 +103124,7 @@ ${schedule.prompt}`
     getClaudeSessionMessages,
     getMainTranscript,
     getSubagentTranscript,
+    getTeamBoard,
     killDroidWorker,
     getContextUsage,
     getClaudeUsage,

@@ -5,7 +5,8 @@ import remarkMath from "remark-math";
 import { createRemarkCachedParse, remarkCachedParse } from "./remarkCachedParse";
 import { remarkBareAdeLinks } from "./remarkBareAdeLinks";
 import { remarkBareLinkSuffix } from "./remarkBareLinkSuffix";
-import { Checks, Code, CopySimple, Eye } from "@phosphor-icons/react";
+import { Checks, Code, CopySimple, Eye, UsersThree } from "@phosphor-icons/react";
+import { isSwarmBoardLink, requestOpenTeamBoard } from "./teamBoard/teamBoardModel";
 
 import { openFence, SCENE_FENCE_LANGUAGE, sceneScopeKeyFor } from "../../../shared/chatScene";
 import { MermaidDiagram } from "../shared/MermaidDiagram";
@@ -407,7 +408,10 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
     onOpenWorkspacePath?.(path);
   }, [onOpenWorkspacePath]);
   // A `localhost` link in this reply means the chat's machine.
-  const runtimePin = useChatRuntimeScope().pin;
+  const runtimeScope = useChatRuntimeScope();
+  const runtimePin = runtimeScope.pin;
+  const chatSessionIdRef = useRef(runtimeScope.sessionId);
+  chatSessionIdRef.current = runtimeScope.sessionId;
   // The map below must not depend on the chat's scope. Its entries are
   // component types, so a new map remounts every element of the body; a chat
   // switch settles the lane one render after the rows mount, and that remounted
@@ -657,6 +661,20 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
       />
     ),
     a: ({ children, href }) => {
+      // Antigravity's own Swarm UI link: DAEX draws the swarm as its team board.
+      if (isSwarmBoardLink(href)) {
+        return (
+          <button
+            type="button"
+            onClick={() => requestOpenTeamBoard(chatSessionIdRef.current)}
+            title="Open this chat's team board"
+            className="mx-0.5 inline-flex items-center gap-1 rounded-md border border-fg/[0.1] bg-fg/[0.03] px-1.5 py-px align-baseline text-[0.92em] text-fg/80 hover:border-fg/[0.2] hover:text-fg"
+          >
+            <UsersThree aria-hidden size={13} className="shrink-0 text-sky-400" />
+            {children}
+          </button>
+        );
+      }
       // An `ade://` link is a typed pointer (a lane, a PR, a chat). Draw it as
       // the same chip the composer and the sent bubble use.
       const deeplink = typeof href === "string" ? parseDeeplink(href) : null;

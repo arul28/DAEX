@@ -690,7 +690,8 @@ extension WorkChatSessionView {
       onOpenPr: { prNumber in
         Task { await onOpenPr(prNumber) }
       },
-      onRunInBackground: onBackgroundCommand
+      onRunInBackground: onBackgroundCommand,
+      teamBoardSessionId: session.id
     )
     .equatable()
   }

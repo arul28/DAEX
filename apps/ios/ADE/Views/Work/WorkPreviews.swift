@@ -1661,6 +1661,10 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// A long reply to select, copy and comment on (long-press a part, then
   /// Select text or Comment on this part). Comments are kept on the phone.
   case chatComments = "chat-comments"
+  /// The team board over a made-up swarm: its Board, Members and Plan tabs.
+  case teamBoard = "team-board"
+  case teamBoardMembers = "team-board-members"
+  case teamBoardPlan = "team-board-plan"
   /// The skill instructions sheet on its own.
   case skillInstructions = "skill-instructions"
   /// The browser card with each tab's × (close with undo).
@@ -2212,6 +2216,12 @@ struct ADEPreviewScreenHost: View {
       }
     case .chatComments:
       WorkThreadCommentsPreviewHost()
+    case .teamBoard:
+      WorkTeamBoardView(sessionId: "preview", syncService: nil, fixture: WorkTeamBoardPreviewData.swarm)
+    case .teamBoardMembers:
+      WorkTeamBoardView(sessionId: "preview", syncService: nil, fixture: WorkTeamBoardPreviewData.swarm, initialTab: .members)
+    case .teamBoardPlan:
+      WorkTeamBoardView(sessionId: "preview", syncService: nil, fixture: WorkTeamBoardPreviewData.swarm, initialTab: .plan)
     case .skillInstructions:
       WorkSkillInstructionsSheet(
         sessionId: WorkPreviewData.chatSummary.sessionId,

@@ -1133,6 +1133,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "getImageDataUrl",
     "getMainTranscript",
     "getSubagentTranscript",
+    "getTeamBoard",
     "setCodexGoal",
     "setCodexGoalStatus",
     "clearCodexGoal",

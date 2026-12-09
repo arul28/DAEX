@@ -3337,6 +3337,7 @@ struct WorkChatSessionView: View {
             .environment(\.workOutputViewer, outputViewer)
             .environment(\.workMessageTextSelection, textSelection)
             .environment(\.workSkillInstructions, skillInstructions)
+            .environment(\.workTeamBoardSessionId, session.id)
             .environment(\.workProofCitations, proofCitationContext)
             .environment(\.workSceneBridge, sceneBridge)
             .environment(\.workChatAccentHexOverride, ctoLive.map { CtoResolvedLook($0.look).hex })
@@ -3963,6 +3964,7 @@ struct WorkChatSessionView: View {
           WorkOutputViewerScreen(request: request)
         }
         .environment(\.workSkillInstructions, skillInstructions)
+        .environment(\.workTeamBoardSessionId, session.id)
         .adeToast($reactionToast)
         .onChange(of: timelinePresentation.signature) { _, _ in
           pruneAssistantReactionOverrides()

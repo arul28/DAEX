@@ -162,6 +162,28 @@ export async function readAntigravitySubagentTranscript(
   const file = antigravityConversationFile(childId, cliDir);
   if (!file) return [];
   if (readAntigravityConversationMeta(file)?.isSubagent !== true) return [];
+  return readTranscriptFile(file, childId, signal);
+}
+
+/**
+ * A `/swarm` member's transcript. The caller has checked that the chat's
+ * swarm roster lists `memberId` (`antigravitySwarmBoard.ts`), so the log is
+ * read however it opens.
+ */
+export async function readAntigravitySwarmMemberTranscript(
+  memberId: string,
+  cliDir?: string,
+  signal?: AbortSignal,
+): Promise<AgentChatSubagentTranscriptMessage[]> {
+  const file = antigravityConversationFile(memberId, cliDir);
+  return file ? readTranscriptFile(file, memberId, signal) : [];
+}
+
+async function readTranscriptFile(
+  file: string,
+  childId: string,
+  signal?: AbortSignal,
+): Promise<AgentChatSubagentTranscriptMessage[]> {
   const read = await readAntigravityStepsBeforeAsync(file, null, TRANSCRIPT_STEP_LIMIT, TRANSCRIPT_MAX_BYTES, signal);
   if (!read || signal?.aborted) return [];
   const steps = read.rows.map((entry) => entry.step).reverse();

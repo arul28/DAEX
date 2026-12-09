@@ -527,6 +527,8 @@ import type {
   AgentChatClaudeSessionMessagesArgs,
   AgentChatMainTranscriptArgs,
   AgentChatSubagentTranscriptArgs,
+  TeamBoardArgs,
+  TeamBoardSnapshot,
   AgentChatSubagentTranscriptMessage,
   AgentChatContextUsage,
   AgentChatContextUsageArgs,
@@ -3453,6 +3455,10 @@ declare global {
           args: AgentChatSubagentTranscriptArgs,
           pin: OpenProjectBinding,
         ) => Promise<AgentChatSubagentTranscriptMessage[] | null>;
+        getTeamBoard: (
+          args: TeamBoardArgs,
+          pin: OpenProjectBinding,
+        ) => Promise<TeamBoardSnapshot | null>;
         getContextUsage: (
           args: AgentChatContextUsageArgs,
           pin: OpenProjectBinding,

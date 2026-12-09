@@ -3360,6 +3360,7 @@ export type SyncRemoteCommandAction =
   | "chat.listPendingInputs"
   | "chat.getSessionCapabilities"
   | "chat.getSubagentTranscript"
+  | "chat.getTeamBoard"
   | "chat.getMainTranscript"
   | "chat.create"
   | "chat.send"

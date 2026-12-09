@@ -315,6 +315,7 @@ struct WorkToolCardView: View, Equatable {
   static func == (lhs: WorkToolCardView, rhs: WorkToolCardView) -> Bool {
     lhs.toolCard == rhs.toolCard && lhs.isExpanded == rhs.isExpanded
       && (lhs.onRunInBackground == nil) == (rhs.onRunInBackground == nil)
+      && lhs.teamBoardSessionId == rhs.teamBoardSessionId
   }
 
   let toolCard: WorkToolCardModel
@@ -328,6 +329,9 @@ struct WorkToolCardView: View, Equatable {
   let onOpenPr: (Int) -> Void
   /// `chat.backgroundCommand`: set only for a Claude chat whose machine takes it.
   var onRunInBackground: (@MainActor (String) async -> Void)? = nil
+  /// The chat whose team this call starts (`workTeamStartProvider`): the card
+  /// then offers its team board. Nil for every other call.
+  var teamBoardSessionId: String? = nil
 
   @Environment(\.openURL) private var openURL
   @State private var resultExpanded = false
@@ -345,6 +349,10 @@ struct WorkToolCardView: View, Equatable {
 
       if let onRunInBackground, workCanRunInBackground(toolCard) {
         WorkRunInBackgroundButton(itemId: toolCard.id, action: onRunInBackground)
+      }
+
+      if let teamBoardSessionId, workTeamStartProvider(toolCard) != nil {
+        WorkTeamStartButton(sessionId: teamBoardSessionId)
       }
 
       if isExpanded {
@@ -3645,6 +3653,8 @@ struct WorkChatInfoDetailsSheet: View {
   var onSetGoal: ((String) -> Void)? = nil
   /// Set while a turn runs on a provider that takes a goal between turns.
   var setGoalLockedReason: String? = nil
+  /// The chat's team board entry (`WorkTeamBoardEntry`); draws nothing when the chat runs no team.
+  var teamEntry: AnyView? = nil
   @AppStorage private var paneUiRaw: String
   @AppStorage private var paneClearedRaw: String
   @State private var showAllSections: Set<String> = []
@@ -3685,9 +3695,11 @@ struct WorkChatInfoDetailsSheet: View {
     embedded: Bool = false,
     accountFooter: AnyView? = nil,
     onSetGoal: ((String) -> Void)? = nil,
-    setGoalLockedReason: String? = nil
+    setGoalLockedReason: String? = nil,
+    teamEntry: AnyView? = nil
   ) {
     self.accountFooter = accountFooter
+    self.teamEntry = sections.contains(.agents) ? teamEntry : nil
     self.onSetGoal = sections.contains(.info) ? onSetGoal : nil
     self.setGoalLockedReason = setGoalLockedReason
     self.proof = sections.contains(.agents) ? proof : []
@@ -3925,6 +3937,9 @@ struct WorkChatInfoDetailsSheet: View {
     Group {
       ScrollView {
         LazyVStack(alignment: .leading, spacing: 0) {
+          if let teamEntry {
+            teamEntry
+          }
           if let onSetGoal {
             WorkChatInfoSetGoalRow(lockedReason: setGoalLockedReason, onSet: onSetGoal)
               .padding(.top, 6)

@@ -1288,8 +1288,16 @@ struct WorkSessionDestinationView: View {
       embedded: embedded,
       accountFooter: chatAccountFooter,
       onSetGoal: chatInfoSetGoalAction,
-      setGoalLockedReason: chatInfoSetGoalLockedReason
+      setGoalLockedReason: chatInfoSetGoalLockedReason,
+      teamEntry: chatInfoTeamEntry(sections: sections)
     )
+  }
+
+  /// The chat's team (an Antigravity swarm or a Claude agent team), above its
+  /// agents: the way into the team board. Only those two agents run teams.
+  private func chatInfoTeamEntry(sections: WorkChatInfoSections) -> AnyView? {
+    guard sections.contains(.agents), subagentProvider == "antigravity" || subagentProvider == "claude" else { return nil }
+    return AnyView(WorkTeamBoardEntry(sessionId: sessionId, syncService: syncService))
   }
 
   /// A provider whose goal is a `/goal` turn takes a new one between turns

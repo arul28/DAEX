@@ -606,6 +606,7 @@ export const IPC = {
   agentChatGetClaudeSessionMessages: "ade.agentChat.claudeSessions.messages",
   agentChatGetMainTranscript: "ade.agentChat.getMainTranscript",
   agentChatGetSubagentTranscript: "ade.agentChat.getSubagentTranscript",
+  agentChatGetTeamBoard: "ade.agentChat.getTeamBoard",
   agentChatGetContextUsage: "ade.agentChat.getContextUsage",
   agentChatGetClaudeUsage: "ade.agentChat.getClaudeUsage",
   agentChatRewindFiles: "ade.agentChat.rewindFiles",

@@ -295,6 +295,19 @@ export type WorkflowScriptRenderEvent = {
 };
 
 /**
+ * One card in the transcript where the chat starts a team (an Antigravity
+ * `/swarm`, a Claude agent team): the way into the team board. Shown once per
+ * chat, at the first call that starts or joins the team.
+ */
+export type TeamStartRenderEvent = {
+  type: "team_start";
+  provider: "antigravity" | "claude";
+  /** The team's name, when the call names it (Claude `team_name`). */
+  teamName: string | null;
+  itemId: string | null;
+};
+
+/**
  * A settled agent's card. Normally the agent's spawn row converted IN PLACE,
  * so it keeps the spawn's position and its `subagent-spawn:${agentKey}` key.
  * Only when the window holds no spawn row for the agent (its start sits in an
@@ -714,6 +727,7 @@ export type ChatTranscriptRenderEvent =
   | SubagentSpawnAnchorRenderEvent
   | SubagentResultCardRenderEvent
   | WorkflowScriptRenderEvent
+  | TeamStartRenderEvent
   | BackgroundJobLineRenderEvent
   | ScheduledWakeDividerRenderEvent
   | SpawnWakeDividerRenderEvent
@@ -937,6 +951,8 @@ type CollapseTranscriptContext = {
    * the call and its result do not also render as generic tool rows.
    */
   workflowScriptItemIds: Set<string>;
+  /** The chat's team card (`team_start`) is already in the rows: it shows once. */
+  teamStartShown: boolean;
   /**
    * Item ids of quiet `daex ledger` tool calls hidden from the visible
    * transcript so background ledger writes never clutter the conversation.
@@ -1122,6 +1138,7 @@ export function createCollapseTranscriptContext(
     subagentAnchors: new Map(),
     errorKeysByTurn: new Set(),
     workflowScriptItemIds: new Set(),
+    teamStartShown: false,
     hiddenLedgerItemIds: new Set(),
     userMessageRowIndexBySteer: new Map(),
     unmatchedUserMessageResolutionsBySteer: new Map(),
@@ -1167,6 +1184,7 @@ function cloneCollapseTranscriptContext(context: CollapseTranscriptContext): Col
     subagentAnchors,
     errorKeysByTurn: new Set(context.errorKeysByTurn),
     workflowScriptItemIds: new Set(context.workflowScriptItemIds),
+    teamStartShown: context.teamStartShown,
     hiddenLedgerItemIds: new Set(context.hiddenLedgerItemIds),
     userMessageRowIndexBySteer: new Map(context.userMessageRowIndexBySteer),
     unmatchedUserMessageResolutionsBySteer: new Map(context.unmatchedUserMessageResolutionsBySteer),
@@ -2231,6 +2249,26 @@ function toolResultWebResults(
  * tool name is Claude's; the args hold one `script` string whose `meta` block
  * names the run and its phases.
  */
+/**
+ * A call that starts or joins a team: agy's swarm tool (`swarm` in 1.5.22,
+ * `manage_swarm` in later builds; the `/swarm` coordinator's), Claude's
+ * `TeamCreate`, or a Claude `Agent`/`Task` call that names a `team_name` (a
+ * teammate joining). Null for any other call.
+ */
+function readTeamStartCall(
+  event: Extract<AgentChatEvent, { type: "tool_call" }>,
+): Omit<TeamStartRenderEvent, "type" | "itemId"> | null {
+  const tool = (event.tool ?? "").trim();
+  const args = event.args && typeof event.args === "object" && !Array.isArray(event.args)
+    ? event.args as Record<string, unknown>
+    : {};
+  const teamName = typeof args.team_name === "string" && args.team_name.trim() ? args.team_name.trim() : null;
+  if (tool === "swarm" || /(^|[^a-z_])manage_swarm$/i.test(tool)) return { provider: "antigravity", teamName: null };
+  if (tool === "TeamCreate") return { provider: "claude", teamName };
+  if ((tool === "Agent" || tool === "Task") && teamName) return { provider: "claude", teamName };
+  return null;
+}
+
 function readWorkflowScriptCall(
   event: Extract<AgentChatEvent, { type: "tool_call" }>,
 ): Omit<WorkflowScriptRenderEvent, "type" | "itemId"> | null {
@@ -4458,6 +4496,16 @@ export function appendCollapsedChatTranscriptEvent(
         event: { type: "workflow_script", ...workflowScript, itemId: event.itemId },
       });
       return;
+    }
+    // The call that starts a team gets the team card once, above its own row.
+    const teamStart = event.type === "tool_call" ? readTeamStartCall(event) : null;
+    if (teamStart && !(context ? context.teamStartShown : rows.some((row) => row.event.type === "team_start"))) {
+      if (context) context.teamStartShown = true;
+      rows.push({
+        key: `team-start:${rowKey}`,
+        timestamp: envelope.timestamp,
+        event: { type: "team_start", ...teamStart, itemId: event.itemId },
+      });
     }
     if (event.type === "tool_result") {
       // With a context, the set answers, and it is the only source consulted:

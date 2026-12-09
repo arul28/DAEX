@@ -18,6 +18,9 @@ checked on 2026-11-29 without a sign-in. Re-verify when the pin moves.
 | `…/acpDialects/antigravitySessionLog.ts` | Read-only, bounded reader of the SQLite session log. |
 | `…/acpDialects/antigravityChildWork.ts` | Background subagents read from the logs. |
 | `…/acpDialects/antigravitySubagentTranscript.ts` | A subagent's transcript (thinking, replies, tools) from its own log. |
+| `…/acpDialects/antigravitySwarmBoard.ts` | The chat's `/swarm` (board, roster, plan) for the team board (`chat.getTeamBoard`). |
+| `apps/desktop/src/main/services/chat/teamBoard/` | The team board's shared tail reader and the Claude agent team reader. |
+| `apps/desktop/src/renderer/components/chat/teamBoard/`, `apps/ios/ADE/Views/Work/WorkTeamBoardView.swift` | The team board on desktop, web and iPhone. |
 | `apps/desktop/src/main/services/chat/acpHost/fixtures/antigravity.initialize.json` | Captured `initialize` (1.5.20). |
 | `apps/desktop/src/main/services/chat/acpHost/acpScratchDirs.ts` | Per-launch temp dirs. |
 | `apps/desktop/src/main/services/externalSessions/discoverAntigravity.ts`, `externalSessions/events/antigravity.ts` | Import of past agy conversations. |
@@ -351,6 +354,49 @@ So DAEX reads the logs for subagent cards only (`dialect.backgroundWork`,
   `session/cancel`), 12 interrupted (read as cancelled), 7 failed/denied
   (a refusal names itself in `error_details`), 9 awaiting approval, else
   running.
+
+### Swarm (team board)
+
+`agy acp` carries nothing of a `/swarm`. agy keeps the whole swarm in the
+coordinator's conversation folder, and its own Swarm UI (the `swarm_board`
+sidecar) reads the same files (verified 1.5.22 and 1.5.27):
+`<cliDir>/brain/<coordinator id>/.system_generated/swarm/`.
+
+- `board.jsonl`: one `{seq, agent, text, time, channel?, control?}` per line,
+  append-only. `time` is local `YYYY-MM-DD HH:MM:SS`. An empty or absent
+  `channel` is main. A line with `control` is a channel change, not a post.
+- `members.json`: `{title, members: {name: {conversation_id, model, role,
+  wake_mode, wait_since, last_read_seq, killed, ...}}}`. The coordinator is a
+  member (role `coordinator`, its id is the chat's).
+- `plan.json` (optional): `{goal: {title, line}, tasks: {name: text},
+  threads: [{id, title, goal, tasks}]}`.
+
+`chat.getTeamBoard` reads these on the chat's machine
+(`antigravitySwarmBoard.ts`). The first read returns the newest 256 KB of the
+board; each later read passes the cursor back and gets only the bytes the board
+gained (`teamBoard/teamBoardTail.ts`). A member is retired when `killed` (or a
+remote board's `desired_state`/`phase` says KILLED). Otherwise its own log's
+newest steps say whether its run stopped (a closing reply, or a turn that ended
+in `swarm_wait`); with no log, `wake_mode` `mentions`/`anything` means it waits.
+Mentions follow agy's `board/mentions.go`.
+
+The desktop reads only while the team board or the chat actions pane is open,
+every 2 s; the iPhone reads only while its board is on screen. A worker's
+transcript opens through `chat.getSubagentTranscript`: a conversation id on the
+chat's swarm roster is served without the subagent check. The coordinator's
+`[Open the Swarm UI](sidecar://swarm/swarm_board/...)` link opens DAEX's board,
+on desktop, web and iPhone. The call that starts the team (agy's
+`manage_swarm`, Claude's `TeamCreate`, or a Claude `Agent` call with a
+`team_name`) gets one "Open team board" card in the transcript
+(`chatTranscriptRows.readTeamStartCall`); on iPhone, that call's tool card has
+the button (`workTeamStartProvider`).
+"Open in Antigravity CLI" starts `agy --conversation <coordinator id>` in a
+lane terminal, where the person can message one worker (`@worker ...`).
+
+The same board shows a Claude agent team (`teamBoard/claudeTeamBoard.ts`):
+teammates' transcripts and `.meta.json` files under the lead session's
+`subagents/` folder, `teams/<team>/config.json` for the live roster, and
+`tasks/<team>/` for the task list. Each `SendMessage` call is a post.
 
 ### Session log
 

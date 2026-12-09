@@ -191,7 +191,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
     read: [
       "getAvailableModels", "getLaunchDefaults", "getClaudeSessionInfo",
       "getClaudeSessionMessages", "getChatEventHistory", "getChatEventHistoryPage", "openBundle",
-      "getContextUsage", "getClaudeUsage", "getImageDataUrl", "getMainTranscript", "getSubagentTranscript",
+      "getContextUsage", "getClaudeUsage", "getImageDataUrl", "getMainTranscript", "getSubagentTranscript", "getTeamBoard",
       "getCodexRealtimeState", "getCodexGoal", "listClaudeOutputStyles",
       "getSessionCapabilities", "getSessionSummary", "getTurnStatus", "listPendingInputs", "getSlashCommands",
       "getTurnFileDiff", "getParallelLaunchState", "waitFor", "listWaits", "getLaunch", "getChatEvents",

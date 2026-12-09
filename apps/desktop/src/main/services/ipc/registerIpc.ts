@@ -505,6 +505,8 @@ import type {
   AgentChatClaudeSessionMessagesArgs,
   AgentChatMainTranscriptArgs,
   AgentChatSubagentTranscriptArgs,
+  TeamBoardArgs,
+  TeamBoardSnapshot,
   AgentChatSubagentTranscriptMessage,
   AgentChatClaudeOutputStyle,
   AgentChatClaudeOutputStylesArgs,
@@ -10805,6 +10807,11 @@ export function registerIpc({
   handle(IPC.agentChatGetSubagentTranscript, async (_event, arg: AgentChatSubagentTranscriptArgs): Promise<AgentChatSubagentTranscriptMessage[] | null> => {
     const ctx = ensureAgentChatContext();
     return ctx.agentChatService.getSubagentTranscript(arg);
+  });
+
+  handle(IPC.agentChatGetTeamBoard, async (_event, arg: TeamBoardArgs): Promise<TeamBoardSnapshot | null> => {
+    const ctx = ensureAgentChatContext();
+    return ctx.agentChatService.getTeamBoard(arg);
   });
 
   handle(IPC.agentChatGetContextUsage, async (_event, arg: AgentChatContextUsageArgs): Promise<AgentChatContextUsage | null> => {

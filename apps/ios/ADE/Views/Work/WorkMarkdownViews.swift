@@ -73,6 +73,8 @@ struct WorkInlineMarkdownText: View {
   @State private var entityVersion = 0
   @Environment(\.workMarkdownForeground) private var foregroundOverride
   @Environment(\.workSkillInstructions) private var skillInstructions
+  @Environment(\.workTeamBoardSessionId) private var teamBoardSessionId
+  @State private var teamBoardPresented = false
 
   var body: some View {
     let _ = entityVersion
@@ -111,8 +113,18 @@ struct WorkInlineMarkdownText: View {
           skillInstructions?.present(name: name)
           return .handled
         }
+        // Antigravity's own Swarm UI link opens the chat's team board.
+        if workIsSwarmBoardLink(url) {
+          if teamBoardSessionId != nil { teamBoardPresented = true }
+          return .handled
+        }
         return workOpenChipURL(url)
       })
+      .sheet(isPresented: $teamBoardPresented) {
+        if let teamBoardSessionId {
+          WorkTeamBoardView(sessionId: teamBoardSessionId, syncService: SyncMenuSafePublisher.shared.service)
+        }
+      }
   }
 }
 
