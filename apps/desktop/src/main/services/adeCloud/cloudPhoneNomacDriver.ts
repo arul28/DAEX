@@ -335,10 +335,12 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
   }
 
   /**
-   * After a cancel failed: whether the phone is gone, the job ended (NoMac no
-   * longer knows it, or its status says it is done), or it may still run (an
-   * answer that says neither counts as running, so a build never lands on a
-   * busy folder).
+   * After a cancel failed: whether the phone is gone, the job ended, or it
+   * may still run. Its status is read as the build's own follower reads it
+   * (`tool()`): an answer that no longer says to call job_status again is the
+   * job's last (a failed build's too); NoMac no longer knowing the job is an
+   * end. An answer with no result, or no answer at all, counts as running,
+   * so a build never lands on a busy folder.
    */
   async function jobLeft(phone: CloudPhoneHeld, job: string): Promise<"running" | "ended" | "gone"> {
     try {

@@ -760,13 +760,18 @@ export async function createMachineRemoteConnection(
    * A call run with `--code as-is`: the answer says which commit the copy
    * there is on, and this end says on stderr (and in `workCopy.asIs`) when
    * that is not this checkout's code. A failed call names no commit, so its
-   * warning says the failure may come from other code.
+   * warning says the failure may come from other code. `call`: the call to
+   * make when it is not a plain one (a verb whose proof is filed here).
    */
-  const callRemoteCheckingAsIs = async (method: string, params: JsonObject): Promise<unknown> => {
-    if (!asksForCopyHead(params)) return await callRemote(method, params);
-    let answered: Awaited<ReturnType<typeof callRemoteAnswer>>;
+  const callRemoteCheckingAsIs = async (
+    method: string,
+    params: JsonObject,
+    call: () => Promise<{ result: unknown; machineName: string | null }> = () => callRemoteAnswer(method, params),
+  ): Promise<unknown> => {
+    if (!asksForCopyHead(params)) return (await call()).result;
+    let answered: Awaited<ReturnType<typeof call>>;
     try {
-      answered = await callRemoteAnswer(method, params);
+      answered = await call();
     } catch (error) {
       printAsIsOnce(asIsFailureWarning(machine));
       throw error;
@@ -1283,14 +1288,17 @@ export async function createMachineRemoteConnection(
         const { params: appleCall, copyTo } = takeScreenshotCopyTarget(params);
         const appleParams = withRemoteAppleArgs(appleCall, roots.workspaceRoot, options.machineWorkCopy ?? null);
         const proofAction = appleActionFiledAsProof(appleParams);
-        const answer = proofAction ? await fileRemoteAppleProofHere(appleParams, proofAction) : await callRemoteCheckingAsIs(method, appleParams);
+        const answer = await callRemoteCheckingAsIs(method, appleParams, proofAction
+          ? async () => ({ result: await fileRemoteAppleProofHere(appleParams, proofAction), machineName: null })
+          : undefined);
         return copyTo ? await bringRemoteScreenshotHere(answer, copyTo) : answer;
       }
       if (method === "ade/actions/call" && params?.name === "run_ade_action" && isRecord(params.arguments) && params.arguments.domain === "android_emulator") {
         const androidParams = withRemoteAndroidArgs(params, roots.workspaceRoot, options.machineWorkCopy ?? null);
         const proofAction = androidActionFiledAsProof(androidParams);
-        if (proofAction) return await fileRemoteAndroidProofHere(androidParams, proofAction);
-        return await callRemoteCheckingAsIs(method, androidParams);
+        return await callRemoteCheckingAsIs(method, androidParams, proofAction
+          ? async () => ({ result: await fileRemoteAndroidProofHere(androidParams, proofAction), machineName: null })
+          : undefined);
       }
       if (method === "ade/actions/call" && params?.name === "run_ade_action" && isRecord(params.arguments) && params.arguments.domain === "mac_desktop") {
         // The screen there is this chat's work copy's (Mac, Windows or Linux Desktop).

@@ -305,7 +305,9 @@ For one command, `daex apple … --machine cloud`. What differs:
   log link): a long build that is still printing is working, not stuck.
   Builds wait up to 35 minutes; one build runs per phone at a time: a new
   `launch` or `test` (also from another chat) cancels a build still running,
-  and `stop` cancels it, so it never holds up the next phone's build. On a
+  and `stop` cancels it, so it never holds up the next phone's build. If
+  that cancel fails while the old build still runs, the new one answers
+  `build_busy`: try again in a moment, or `stop` the phone. On a
   phone that builds on itself, `--configuration` is Debug or Release only
   (another is refused before a phone starts, unless the project's Metal
   shaders move the build to a phone that takes any configuration).
