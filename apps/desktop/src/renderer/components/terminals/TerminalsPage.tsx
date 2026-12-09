@@ -17,6 +17,8 @@ import type { PaneSplit } from "../ui/PaneTilingLayout";
 import { useWorkSessions } from "./useWorkSessions";
 import { useChatLaunchCliDriver } from "./useChatLaunchCliDriver";
 import { SessionListPane } from "./SessionListPane";
+import { WorkGroupEditDialog, assignSessionWorkGroup } from "./WorkGroupUi";
+import { collectWorkGroups, type SessionWorkGroup } from "../../../shared/workGroups";
 import type { PressUndo } from "../../lib/pressActivation";
 import { SessionSurface, WorkViewArea } from "./WorkViewArea";
 import { WorkGridView } from "./WorkGridView";
@@ -343,6 +345,10 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
   ));
 
   const [contextMenu, setContextMenu] = useState<SessionContextMenuState>(null);
+  const [creatingWorkGroupTarget, setCreatingWorkGroupTarget] = useState<{
+    session: TerminalSessionSummary;
+    binding?: OpenProjectBinding | null;
+  } | null>(null);
   const [bulkMenu, setBulkMenu] = useState<ContextMenuState>(null);
   const [infoPopover, setInfoPopover] = useState<InfoPopoverState>(null);
   const [sessionActionError, setSessionActionError] = useAutoDismiss<string | null>(null, 6000);
@@ -635,7 +641,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     (
       session: TerminalSessionSummary,
       binding: OpenProjectBinding,
-      event: React.MouseEvent,
+      event: React.MouseEvent | undefined,
       visibleSessionIds: string[],
     ) => {
       // Session clicks never rebind the tab. The row already carries a complete
@@ -2404,6 +2410,14 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
    * List/Board toggle, filters, new chat — must be the same control in every
    * mode, and the pane's cross-machine subscription must not run twice.
    */
+  const allContextMenuWorkGroups = useMemo<SessionWorkGroup[]>(() => {
+    const combined: TerminalSessionSummary[] = [...work.sessions];
+    for (const slice of Object.values(liveCrossMachineLanes ?? {})) {
+      if (slice.sessions?.length) combined.push(...slice.sessions);
+    }
+    return collectWorkGroups(combined);
+  }, [liveCrossMachineLanes, work.sessions]);
+
   // A lane shared with this account, opened from the "Shared with me" group.
   // It takes the view area until a session of this project is picked.
   const guestSelection = useLaneShareGuestStore((state) => state.workSelection);
@@ -2598,6 +2612,23 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
 
       <WorkShortcutSheet open={workShortcuts.keysOpen} onOpenChange={workShortcuts.setKeysOpen} />
 
+      <WorkGroupEditDialog
+        open={Boolean(creatingWorkGroupTarget)}
+        mode="create"
+        initialGroup={null}
+        onClose={() => setCreatingWorkGroupTarget(null)}
+        onSubmit={(group) => {
+          const target = creatingWorkGroupTarget;
+          if (!target) return;
+          void assignSessionWorkGroup(target.session.id, group, target.binding ?? null).then((ok) => {
+            if (!ok) return;
+            if (target.binding && target.binding.key !== projectBinding?.key) {
+              requestCrossMachineLanesForMachine(unionSlotIdOf(target.binding));
+            }
+          });
+        }}
+      />
+
       <SessionContextMenu
         menu={contextMenu}
         parentSessionTitle={contextMenuParentTitle}
@@ -2688,6 +2719,18 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
           })();
         }}
         onTogglePinned={(session) => work.togglePinnedSession(session.id)}
+        workGroups={allContextMenuWorkGroups}
+        onAssignWorkGroup={(session, group, runtimePin) => {
+          void assignSessionWorkGroup(session.id, group, runtimePin ?? null).then((ok) => {
+            if (!ok) return;
+            if (runtimePin && runtimePin.key !== projectBinding?.key) {
+              requestCrossMachineLanesForMachine(unionSlotIdOf(runtimePin));
+            }
+          });
+        }}
+        onCreateWorkGroupForSession={(session, runtimePin) => {
+          setCreatingWorkGroupTarget({ session, binding: runtimePin ?? null });
+        }}
         pinnedSessionIds={work.pinnedSessionIds}
         gridSessionIds={gridSessionIds}
         onRemoveFromGrid={(session) => handleRemoveSessionFromGrid(session.id)}

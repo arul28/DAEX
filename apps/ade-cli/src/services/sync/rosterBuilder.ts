@@ -7,6 +7,7 @@ import { publicAccountProjectFields } from "../projects/publicProjectRecord";
 import { normalizeGitRemoteIdentity } from "../../../../desktop/src/shared/crossMachineHandoff";
 import { pathKey, pathsEqual } from "../../../../desktop/src/main/services/shared/pathCompare";
 import { normalizeSessionStatusNote } from "../../../../desktop/src/shared/sessionStatusNote";
+import { parseSessionWorkGroupJson } from "../../../../desktop/src/shared/workGroups";
 import { normalizeSessionActivityReport } from "../../../../desktop/src/shared/sessionActivity";
 import {
   isPersistedTurnFailureCurrent,
@@ -217,6 +218,7 @@ type TerminalSessionRow = {
   started_at: string | null;
   settled_at: string | null;
   status_note: string | null;
+  work_group_json: string | null;
   activity_status_json: string | null;
   activity_status_changed_at: string | null;
   attention_requested_at: string | null;
@@ -519,7 +521,7 @@ function buildTerminalSessionSelectSql(sessionColumns: ReadonlySet<string | unde
   return `
     select id, lane_id, ${col("chat_session_id")}, tool_type, title, status, ended_at, last_output_preview,
            last_output_at, pinned, exit_code, started_at,
-           ${col("settled_at")}, ${col("status_note")}, ${col("activity_status_json")}, ${col("activity_status_changed_at")}, ${col("attention_requested_at")},
+           ${col("settled_at")}, ${col("status_note")}, ${col("work_group_json")}, ${col("activity_status_json")}, ${col("activity_status_changed_at")}, ${col("attention_requested_at")},
            ${col("attention_message")}, ${col("last_turn_failed_at")},
            ${col("snoozed_until")}, ${col("snoozed_at")}, ${col("resume_metadata_json")}
     from terminal_sessions
@@ -1232,6 +1234,7 @@ async function buildRosterProject(
       ?? sidecar?.orchestrationParentSessionId
       ?? cliLineage?.orchestrationParentSessionId
       ?? null;
+    const workGroup = parseSessionWorkGroupJson(row.work_group_json);
     chats.push(withoutNullFields({
       id: row.id,
       laneId: row.lane_id,
@@ -1255,6 +1258,7 @@ async function buildRosterProject(
       preview: truncatePreview(row.last_output_preview),
       settledAt: row.settled_at,
       statusNote: normalizeSessionStatusNote(row.status_note),
+      ...(workGroup ? { workGroup } : {}),
       activityStatus,
       attentionRequestedAt: row.attention_requested_at,
       attentionMessage: row.attention_message,

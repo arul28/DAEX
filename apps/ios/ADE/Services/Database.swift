@@ -3049,6 +3049,11 @@ final class DatabaseService {
     )
     try ensureColumn(
       tableName: "terminal_sessions",
+      columnName: "work_group_json",
+      definition: "text"
+    )
+    try ensureColumn(
+      tableName: "terminal_sessions",
       columnName: "activity_status_json",
       definition: "text"
     )

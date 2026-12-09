@@ -13,6 +13,7 @@ import { buildHistoryExport } from "../../../shared/historyExport";
 import { sameMachineKey } from "../../../shared/machineAddress";
 import { execFile } from "node:child_process";
 import type { MachineResetOptions, MachineResetPlan } from "../../../shared/types/machineReset";
+import type { SessionWorkGroup, WorkGroupSummary } from "../../../shared/workGroups";
 import { planMachineResetFromDesktop, startMachineResetFromDesktop } from "../runtime/machineResetLauncher";
 import type { IpcMainInvokeEvent } from "electron";
 import { isUnsupportedAdeActionError, stripElectronErrorWrapper } from "../../../shared/codedError";
@@ -9611,6 +9612,52 @@ export function registerIpc({
       if (!sessionId) throw new Error("Session id is required.");
       const override = parseSettleOverrideArg(arg?.override, "sessions:setSettleOverride");
       return ctx.sessionService.setSettleOverride(sessionId, override);
+    },
+  );
+
+  handle(
+    IPC.sessionsSetWorkGroup,
+    async (_event, arg: { sessionId?: unknown; group?: unknown }): Promise<boolean> => {
+      const ctx = ensureSessionContext();
+      const sessionId = typeof arg?.sessionId === "string" ? arg.sessionId.trim() : "";
+      if (!sessionId) throw new Error("Session id is required.");
+      const group = arg?.group === null || arg?.group === undefined ? null : (arg.group as SessionWorkGroup);
+      return ctx.sessionService.setWorkGroup(sessionId, group);
+    },
+  );
+
+  handle(
+    IPC.sessionsUpdateWorkGroup,
+    async (
+      _event,
+      arg: { groupId?: unknown; name?: unknown; icon?: unknown; color?: unknown },
+    ): Promise<{ updated: number; group: SessionWorkGroup | null }> => {
+      const ctx = ensureSessionContext();
+      const groupId = typeof arg?.groupId === "string" ? arg.groupId.trim() : "";
+      if (!groupId) throw new Error("Group id is required.");
+      return ctx.sessionService.updateWorkGroup(groupId, {
+        ...(arg?.name !== undefined ? { name: typeof arg.name === "string" ? arg.name : null } : {}),
+        ...(arg?.icon !== undefined ? { icon: typeof arg.icon === "string" ? arg.icon : null } : {}),
+        ...(arg?.color !== undefined ? { color: typeof arg.color === "string" ? arg.color : null } : {}),
+      });
+    },
+  );
+
+  handle(
+    IPC.sessionsDissolveWorkGroup,
+    async (_event, arg: { groupId?: unknown }): Promise<number> => {
+      const ctx = ensureSessionContext();
+      const groupId = typeof arg?.groupId === "string" ? arg.groupId.trim() : "";
+      if (!groupId) throw new Error("Group id is required.");
+      return ctx.sessionService.dissolveWorkGroup(groupId);
+    },
+  );
+
+  handle(
+    IPC.sessionsListWorkGroups,
+    async (): Promise<WorkGroupSummary[]> => {
+      const ctx = ensureSessionContext();
+      return ctx.sessionService.listWorkGroups();
     },
   );
 

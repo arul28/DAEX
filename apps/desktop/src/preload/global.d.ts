@@ -2990,8 +2990,25 @@ declare global {
         setSettleOverride: (
           sessionId: string,
           override: SessionSettleOverride | null,
-          pin: OpenProjectBinding,
+          pin?: OpenProjectBinding | null,
         ) => Promise<boolean>;
+        setWorkGroup: (
+          sessionId: string,
+          group: import("../shared/workGroups").SessionWorkGroup | null,
+          pin?: OpenProjectBinding | null,
+        ) => Promise<boolean>;
+        updateWorkGroup: (
+          groupId: string,
+          patch: { name?: string | null; icon?: string | null; color?: string | null },
+          pin?: OpenProjectBinding | null,
+        ) => Promise<{ updated: number; group: import("../shared/workGroups").SessionWorkGroup | null }>;
+        dissolveWorkGroup: (
+          groupId: string,
+          pin?: OpenProjectBinding | null,
+        ) => Promise<number>;
+        listWorkGroups: (
+          pin?: OpenProjectBinding | null,
+        ) => Promise<import("../shared/workGroups").WorkGroupSummary[]>;
         moveOnBoard: (
           sessionId: string,
           to: WorkBoardMoveTarget,
