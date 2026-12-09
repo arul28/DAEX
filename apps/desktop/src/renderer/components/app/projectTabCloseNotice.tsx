@@ -27,7 +27,8 @@ function projectTabCloseNoticeDismissed(): boolean {
   }
 }
 
-function dismissProjectTabCloseNotice(): void {
+/** Records the answer for good, once the tab it asked about has closed. */
+export function dismissProjectTabCloseNotice(): void {
   dismissedThisSession = true;
   try {
     window.localStorage.setItem(DISMISSED_KEY, "1");
@@ -45,14 +46,23 @@ const KEEPS_RUNNING = [
   { icon: <Globe size={14} />, what: "Dev servers", detail: "keep serving the project" },
 ] as const;
 
+/** The person's answer: may the tab close, and should this notice stay gone? */
+export type ProjectTabCloseAnswer = {
+  confirmed: boolean;
+  /** They left "Don't show this again" ticked. */
+  remember: boolean;
+};
+
 /**
- * Asks before a project tab closes — once per ADE install. Resolves true when
- * the tab may close, and shows nothing at all after the first answer.
+ * Asks before a project tab closes — once per ADE install. Shows nothing at all
+ * after the first answer. The caller records `remember` only once the close it
+ * asked about actually happened, so a close that fails or is called off later
+ * leaves the notice lined up for the next try.
  */
 export async function confirmProjectTabClose(
   closing: { projectName: string } | { count: number },
-): Promise<boolean> {
-  if (projectTabCloseNoticeDismissed()) return true;
+): Promise<ProjectTabCloseAnswer> {
+  if (projectTabCloseNoticeDismissed()) return { confirmed: true, remember: false };
   const count = "count" in closing ? closing.count : 1;
   const label = "projectName" in closing ? closing.projectName.trim() || "this project" : null;
   const many = count > 1;
@@ -91,8 +101,5 @@ export async function confirmProjectTabClose(
       </>
     ),
   });
-  // Only a tab that actually closed counts as the one showing: cancelling keeps
-  // the notice lined up for the next try.
-  if (confirmed && checked[DONT_SHOW_KEY] !== false) dismissProjectTabCloseNotice();
-  return confirmed;
+  return { confirmed, remember: checked[DONT_SHOW_KEY] !== false };
 }

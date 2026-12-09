@@ -10,7 +10,7 @@ import {
 import type { RemoteOpenProjectBinding } from "../../../shared/types";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { useAppStore } from "../../state/appStore";
-import { confirmProjectTabClose } from "./projectTabCloseNotice";
+import { confirmProjectTabClose, dismissProjectTabCloseNotice } from "./projectTabCloseNotice";
 import { removeStoredProjectRoute } from "./projectRouteStorage";
 import { activeMachineForGroup, tabOrderKey, type ProjectTabGroup } from "./projectTabGrouping";
 import {
@@ -32,7 +32,6 @@ export function useProjectTabLifecycle({
   openProjectTabRootsRef,
   openRemoteProjectTabsRef,
   setTabOrder,
-  checkForActiveWorkloads,
   isProjectBusy,
   tabSwitchRef,
   noteTabMove,
@@ -41,8 +40,6 @@ export function useProjectTabLifecycle({
   openProjectTabRootsRef: MutableRefObject<string[]>;
   openRemoteProjectTabsRef: MutableRefObject<RemoteOpenProjectBinding[]>;
   setTabOrder: Dispatch<SetStateAction<string[]>>;
-  /** Asks before a close would stop work. The hosted web client is the only surface whose close does. */
-  checkForActiveWorkloads: (rootPath: string) => Promise<boolean>;
   isProjectBusy: boolean;
   /**
    * The project switch that a press on a tab started, when one is in flight. A
@@ -63,24 +60,26 @@ export function useProjectTabLifecycle({
    * order the user sees, and when the active tab closes it moves to the
    * nearest remaining tab on the right, else on the left.
    *
-   * `forgetState` drops a closed project's view state, remembered route and
-   * deliberate machine pick. A tab that moves to another window keeps nothing
-   * here either — including the pick, which that window now honors — so the
-   * caller decides.
+   * `confirm` asks the once-per-install close notice; `forgetState` drops a
+   * closed project's view state, remembered route and deliberate machine pick.
+   * A tab that moves to another window keeps nothing here either — including
+   * the pick, which that window now honors — so the caller decides.
    */
   const closeTabGroups = useCallback(
     async (
       groupIds: readonly string[],
-      opts: { confirm: boolean; checkWorkloads: boolean; forgetState: boolean },
+      opts: { confirm: boolean; forgetState: boolean },
     ): Promise<boolean> => {
       const closingIds = new Set(groupIds);
       const closing = tabGroupsRef.current.filter((group) => closingIds.has(group.id));
       if (closing.length === 0) return false;
+      let rememberCloseNotice = false;
       if (opts.confirm) {
-        const confirmed = closing.length === 1
+        const answer = closing.length === 1
           ? await confirmProjectTabClose({ projectName: closing[0]!.displayName })
           : await confirmProjectTabClose({ count: closing.length });
-        if (!confirmed) return false;
+        if (!answer.confirmed) return false;
+        rememberCloseNotice = answer.remember;
       }
 
       const openLocalRoots = new Set(openProjectTabRootsRef.current);
@@ -93,19 +92,9 @@ export function useProjectTabLifecycle({
           else if (openRemoteKeys.has(machine.bindingKey)) remoteKeys.add(machine.bindingKey);
         }
       }
-      // A tab is this window's view of the project. Closing it on the desktop
-      // only unbinds the window: chats, terminals and dev servers keep running
-      // in the background, so there is nothing to warn about and the close is
-      // the one-time notice and nothing else. The hosted web client's close
-      // really does tear the project's context down, and only there is this
-      // check true (see `checkForActiveWorkloads`).
-      if (opts.checkWorkloads && isWebClientMode()) {
-        for (const rootPath of localRoots) {
-          if (!(await checkForActiveWorkloads(rootPath))) return false;
-        }
-      }
-
-      const removeFromLists = () => {
+      // The close has landed: drop the tabs, then record the notice's answer —
+      // a close that fails below keeps the notice for the next try.
+      const removeFromLists = (): true => {
         const nextRoots = openProjectTabRootsRef.current.filter((root) => !localRoots.has(root));
         openProjectTabRootsRef.current = nextRoots;
         setOpenProjectTabRoots((prev) => prev.filter((root) => !localRoots.has(root)));
@@ -119,10 +108,11 @@ export function useProjectTabLifecycle({
             removeStoredProjectRoute(key);
           }
         }
+        if (rememberCloseNotice) dismissProjectTabCloseNotice();
+        return true;
       };
 
-      // Read the tabs again: they can change while the confirm dialog and the
-      // workload check wait.
+      // Read the tabs again: they can change while the notice waits.
       const groups = tabGroupsRef.current;
       const state = useAppStore.getState();
       const activeKey = state.projectBinding?.kind === "remote"
@@ -132,8 +122,7 @@ export function useProjectTabLifecycle({
         ? -1
         : groups.findIndex((group) => group.machines.some((machine) => machine.bindingKey === activeKey));
       if (activeIndex === -1 || !closingIds.has(groups[activeIndex]!.id)) {
-        removeFromLists();
-        return true;
+        return removeFromLists();
       }
 
       const nextGroup =
@@ -148,23 +137,20 @@ export function useProjectTabLifecycle({
           await state.switchRemoteProject(next.binding.targetId, next.binding.projectId);
         } else {
           await state.closeProject();
-          removeFromLists();
-          return true;
+          return removeFromLists();
         }
       } catch {
         return false;
       }
       // Remove only after the switch: while a project is still active, the
       // binding effects above would put its tab straight back.
-      removeFromLists();
-      return true;
+      return removeFromLists();
     },
     [
       openProjectTabRootsRef,
       openRemoteProjectTabsRef,
       setTabOrder,
       tabGroupsRef,
-      checkForActiveWorkloads,
       evictProjectState,
       setOpenProjectTabRoots,
       setOpenRemoteProjectTabs,
@@ -189,7 +175,7 @@ export function useProjectTabLifecycle({
     (rootPath: string) => {
       const groupId = groupIdForBindingKey(rootPath);
       if (!groupId) return;
-      void closeTabGroups([groupId], { confirm: true, checkWorkloads: true, forgetState: true });
+      void closeTabGroups([groupId], { confirm: true, forgetState: true });
     },
     [closeTabGroups, groupIdForBindingKey],
   );
@@ -198,7 +184,7 @@ export function useProjectTabLifecycle({
     if (isProjectBusy) return;
     const groupId = groupIdForBindingKey(binding.key);
     if (!groupId) return;
-    void closeTabGroups([groupId], { confirm: false, checkWorkloads: false, forgetState: true });
+    void closeTabGroups([groupId], { confirm: false, forgetState: true });
   }, [closeTabGroups, groupIdForBindingKey, isProjectBusy]);
 
   const handleReorderTabs = useCallback(
@@ -265,7 +251,7 @@ export function useProjectTabLifecycle({
       await pressSwitch;
       // The tab now lives in another window, so its work is not stopped and
       // nothing is asked: the project only moved.
-      await closeTabGroups([groupId], { confirm: false, checkWorkloads: false, forgetState: false });
+      await closeTabGroups([groupId], { confirm: false, forgetState: false });
     })();
   }, [closeTabGroups, groupIdForBindingKey, tabSwitchRef]);
 
@@ -351,7 +337,7 @@ export function useProjectTabLifecycle({
         } catch {
           return;
         }
-        await closeTabGroups([group.id], { confirm: false, checkWorkloads: false, forgetState: false });
+        await closeTabGroups([group.id], { confirm: false, forgetState: false });
       })();
     },
     [closeTabGroups],
