@@ -66,8 +66,10 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   error says how to install it (brew install xcodegen). Same for install and test.
 
   --machine <name> (no --lane) builds your code there: it first matches this
-  checkout, uncommitted changes included (--code as-is uses it as it is,
-  --code fresh throws away changes made there). A cold build waits as long
+  checkout, uncommitted changes included. --code as-is sends nothing: it
+  builds whatever commit the copy there is on (often an older one), not your
+  files, prints that commit and your HEAD, and warns on stderr when they
+  differ. --code fresh throws away changes made there. A cold build waits as long
   as it would here and prints "still running" lines to stderr meanwhile.
   --clone sets this repo up there first. The simulator session there is let
   go when this chat's turn ends (the device stays on). daex devices use

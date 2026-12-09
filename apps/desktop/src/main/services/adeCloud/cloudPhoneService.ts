@@ -36,6 +36,7 @@ import {
   type CloudPhoneProvider,
   type CloudPhoneStart,
   type CloudPhoneSummary,
+  type CloudPhoneToolchain,
   type CloudPhoneView,
 } from "../../../../../account-directory/src/cloud/contract";
 import type { CloudProvider } from "./cloudProvider";
@@ -821,17 +822,27 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     return { built, reused: false, spent: (await stopPhoneStartedFor(early.phone, origin)) ? EARLY_PHONE_STOPPED : null };
   }
 
-  /** Whether the phone a build lands on builds on itself (NoMac's): the held one's provider, else the live phone's, else the route's first stop. */
-  async function nextPhoneBuildsOnItself(): Promise<boolean> {
-    if (held) return held.provider === "nomac";
+  /**
+   * Whether the phone a build lands on builds on itself (NoMac's): the held
+   * one's provider, else the live phone's, else the route's first stop. With
+   * build tools in play (`builds`, a recorded Metal need), as the server
+   * routes it: a live NoMac phone whose hosts lack one is swapped where the
+   * plan allows, and a new phone goes to the first stop not found without it,
+   * so neither counts as building on NoMac (its driver still refuses there).
+   */
+  async function nextPhoneBuildsOnItself(builds: readonly CloudPhoneBuildNeed[]): Promise<boolean> {
+    if (held && (held.provider !== "nomac" || !builds.length)) return held.provider === "nomac";
     const state = await (await provider()).phoneState!().catch((error: unknown) => {
       deps.logger?.warn?.("cloud_phone.builds_on_itself_read_failed", { error: error instanceof Error ? error.message : String(error) });
       return null;
     });
-    if (!state) return false;
-    // A server from before Revyl names no provider: NoMac.
-    if (state.phone && state.phone.state !== "ended") return (state.phone.provider ?? "nomac") === "nomac";
-    return state.toolchains?.[0]?.buildsBeforePhone !== true;
+    if (!state) return held?.provider === "nomac";
+    const lacking = (toolchain: CloudPhoneToolchain | undefined) => builds.some((need) => toolchain?.lacks?.includes(need));
+    // A server from before Revyl names no provider: NoMac. A live phone's toolchain is its own.
+    const live = held ? held.provider : state.phone && state.phone.state !== "ended" ? state.phone.provider ?? "nomac" : null;
+    if (live) return live === "nomac" && !lacking(state.toolchains?.[0]);
+    const first = state.toolchains?.find((toolchain) => !lacking(toolchain)) ?? state.toolchains?.[0];
+    return first?.buildsBeforePhone !== true;
   }
 
   /**
@@ -1346,9 +1357,10 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
           return { ...answer, files: packed.count, bytes: packed.size };
         }
         // The phone that builds on itself (NoMac's) builds Debug or Release only: another
-        // configuration is refused before a phone starts, so the refusal bills nothing.
+        // configuration is refused before a phone starts, so the refusal bills nothing. A build
+        // whose tools (Metal) move it to another provider goes on: that one takes any configuration.
         const refused = nomacConfigurationRefusal(input.configuration);
-        if (refused && await nextPhoneBuildsOnItself()) return { ...textAnswer(refused, true), files: packed.count, bytes: packed.size };
+        if (refused && await nextPhoneBuildsOnItself(builds)) return { ...textAnswer(refused, true), files: packed.count, bytes: packed.size };
         const ran: { phone?: Held } = {};
         const answer = await withPhone(chatSessionId, (phone, driver) => {
           ran.phone = phone;

@@ -82,6 +82,12 @@ survive between runs. A new copy waits up to 20 s, else answers
 - **Never lose work there.** Unpushed commits or uncommitted edits made in the
   copy refuse a sync and name the files. `--code as-is` runs in the copy as it
   is; `--code fresh` resets anyway (old names `--no-sync`, `--discard`).
+- **As-is says what it ran on.** `--code as-is` sends `remoteWork.reportHead`;
+  the copy's prepare answers `workCopy.copyHead` (`{ head, subject,
+  uncommitted }`, null when git could not read it). The CLI adds
+  `workCopy.asIs` (both commits, `sameCommit`, `warning`) and warns on stderr
+  when the copy is not at the local HEAD, either side has uncommitted changes,
+  or an older machine sent no `copyHead`.
 - **Files made there stay**: untracked, non-ignored files the last sync did not
   write are kept (`filesMadeHere`, listed as `workCopy.keptFiles`) unless the
   sync would overwrite one.

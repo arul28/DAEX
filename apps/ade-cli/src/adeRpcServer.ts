@@ -3390,7 +3390,11 @@ async function prepareCallerWorkCopy(
       patchBase64: typeof remoteWork.patchBase64 === "string" ? remoteWork.patchBase64 : null,
       branch: asOptionalTrimmedString(remoteWork.branch),
       machineName,
-    }, isRemoteWorkSyncMode(remoteWork.sync) ? remoteWork.sync : "sync", prepareOptions);
+    }, isRemoteWorkSyncMode(remoteWork.sync) ? remoteWork.sync : "sync", {
+      ...prepareOptions,
+      // `--code as-is` (`reportHead`, cliRemoteWork.ts): the answer says which commit the copy is on.
+      ...(remoteWork.reportHead === true ? { describeCopy: true } : {}),
+    });
   } catch (error) {
     if (error instanceof RemoteWorkError) throw new JsonRpcError(JsonRpcErrorCode.invalidParams, error.message, { code: error.code });
     throw error;
@@ -3420,8 +3424,9 @@ function remoteWorkDeviceScope(
   const { remoteWork, laneId: _laneId, projectRoot: _projectRoot, ...rest } = deviceArgs;
   const laneId = remoteWorkLaneIdFor(workCopyOwner(session));
   const request = { ...(remoteWork as Record<string, unknown>), ...(sync ? { sync } : {}) };
-  // Files made in the copy that its sync kept in place, for the answer.
+  // Files made in the copy that its sync kept in place, and (`--code as-is`) its commit, for the answer.
   let keptFiles: string[] = [];
+  let copyHead: RemoteWorkPrepareResult["copyHead"];
   return {
     rest,
     laneId,
@@ -3429,10 +3434,18 @@ function remoteWorkDeviceScope(
     prepare: async (): Promise<() => void> => {
       const { prepared } = await prepareCallerWorkCopy(runtime, session, request, prepareOptions);
       keptFiles = prepared.keptFiles;
+      copyHead = prepared.copyHead;
       return prepared.done;
     },
     withWorkCopy: (value: unknown): unknown => (isRecord(value)
-      ? { ...value, workCopy: { laneId, ...(keptFiles.length ? { keptFiles: keptFiles.slice(0, REMOTE_WORK_KEPT_FILES_SHOWN) } : {}) } }
+      ? {
+        ...value,
+        workCopy: {
+          laneId,
+          ...(keptFiles.length ? { keptFiles: keptFiles.slice(0, REMOTE_WORK_KEPT_FILES_SHOWN) } : {}),
+          ...(copyHead !== undefined ? { copyHead } : {}),
+        },
+      }
       : value),
   };
 }
@@ -3571,7 +3584,15 @@ async function prepareRemoteWorkShell(
   ptyArgs: Record<string, unknown>,
 ): Promise<{
   args: Record<string, unknown>;
-  workCopy: { path: string; created: boolean; synced: boolean; laneId: string; keptFiles?: string[]; scratch?: true };
+  workCopy: {
+    path: string;
+    created: boolean;
+    synced: boolean;
+    laneId: string;
+    keptFiles?: string[];
+    copyHead?: RemoteWorkPrepareResult["copyHead"];
+    scratch?: true;
+  };
   done: () => void;
   /** A `--scratch` run's temporary folder, removed when its shell ends. */
   scratchDir: string | null;
@@ -3655,6 +3676,7 @@ async function prepareRemoteWorkShell(
       synced: prepared.synced,
       laneId,
       ...(prepared.keptFiles.length ? { keptFiles: prepared.keptFiles.slice(0, REMOTE_WORK_KEPT_FILES_SHOWN) } : {}),
+      ...(prepared.copyHead !== undefined ? { copyHead: prepared.copyHead } : {}),
     },
     done: prepared.done,
     scratchDir: null,

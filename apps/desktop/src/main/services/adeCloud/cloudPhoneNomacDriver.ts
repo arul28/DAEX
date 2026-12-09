@@ -100,7 +100,7 @@ const JOB_WAIT_MS = 35 * 60_000;
 const JOB_PATTERN = /Next:\s*job_status\W{0,8}\{?\s*["']?job_id["']?\s*[:=]\s*["']([A-Za-z0-9_.:-]+)["']/;
 /** The tools whose answer can hand over a long job; any other answer (an app's logs) is passed on as it is. */
 const JOB_TOOLS = new Set(["app_run", "tests_run", "app_control"]);
-/** The tools whose job is a build: a new one cancels the phone's build still running (`runningJobs`). */
+/** The tools whose job is a build: one at a time per phone, and a new one cancels the one still running (`buildSlots`). */
 const BUILD_JOB_TOOLS = new Set(["app_run", "tests_run"]);
 const STILL_RUNNING = /\bjob_status again\b|\bor job_cancel\b/i;
 const FILE_LINK = /https:\/\/nomac\.app\/api\/v1\/simulator\/files\/[A-Za-z0-9_.-]+/g;
@@ -251,14 +251,95 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
   }
 
   /**
-   * The build or test job this brain follows on each phone. One left running
-   * kept the account's build folder busy, so the next build (even on a fresh
-   * phone) started from an empty folder: a new build or a stop cancels it first.
+   * The build or test this brain runs on each phone: one at a time. One left
+   * running kept the account's build folder busy, so the next build (even on a
+   * fresh phone) started from an empty folder: a new build or a stop cancels it
+   * first. A build takes the phone's slot before its request goes out (two
+   * chats share the account's phone), so two at once never both run and one
+   * of them untracked: the newer waits for the older's job id, cancels it,
+   * then goes.
    */
-  const runningJobs = new Map<string, string>();
+  type BuildSlot = { job: string | null; jobKnown: Promise<void>; known: () => void; cancelling: Promise<boolean> | null };
+  const buildSlots = new Map<string, BuildSlot>();
+  /** Each phone's slot is claimed one build at a time. */
+  const buildClaims = new Map<string, Promise<void>>();
+
+  /**
+   * Cancels the slot's job; one that went through frees the slot in the same
+   * step, so its follower (waiting on this) reads it replaced, never the
+   * cancel's own answer as the build's.
+   */
+  function cancelSlot(phone: CloudPhoneHeld, slot: BuildSlot & { job: string }): Promise<boolean> {
+    slot.cancelling ??= cancelJob(phone, slot.job).then((cancelled) => {
+      slot.cancelling = null;
+      if (cancelled && buildSlots.get(phone.phoneId) === slot) buildSlots.delete(phone.phoneId);
+      return cancelled;
+    });
+    return slot.cancelling;
+  }
+
+  async function claimBuild(phone: CloudPhoneHeld, name: string): Promise<BuildSlot> {
+    const id = phone.phoneId;
+    let release!: () => void;
+    const turn = new Promise<void>((resolve) => { release = resolve; });
+    const before = buildClaims.get(id);
+    const chain = (before ?? Promise.resolve()).then(() => turn);
+    buildClaims.set(id, chain);
+    try {
+      await before;
+      for (let current = buildSlots.get(id); current; current = buildSlots.get(id)) {
+        // Its request is out: its job id (or its end) comes first.
+        if (!current.job) {
+          await current.jobKnown;
+          continue;
+        }
+        const cancelled = await cancelSlot(phone, current as BuildSlot & { job: string });
+        ctx.logger?.info?.("cloud_phone.previous_job_cancelled", { tool: name, cancelled });
+        // Cancelled, or ended on its own meanwhile: its slot is free.
+        if (buildSlots.get(id) !== current) continue;
+        // The cancel failed: the phone may be gone (a fresh one is tried), or the job may have ended.
+        const left = await jobLeft(phone, current.job);
+        if (buildSlots.get(id) !== current) continue;
+        if (left !== "running") {
+          buildSlots.delete(id);
+          if (left === "gone") throw new CloudPhoneGoneError();
+          continue;
+        }
+        // A build whose cancel failed keeps its slot (and stays stoppable), and this one waits.
+        throw new CloudPhoneError("The phone's previous build is still running and could not be stopped. Try again in a moment, or stop the phone.", "build_busy");
+      }
+      let known!: () => void;
+      const jobKnown = new Promise<void>((resolve) => { known = resolve; });
+      const slot: BuildSlot = { job: null, jobKnown, known, cancelling: null };
+      buildSlots.set(id, slot);
+      return slot;
+    } finally {
+      release();
+      if (buildClaims.get(id) === chain) buildClaims.delete(id);
+    }
+  }
 
   async function cancelJob(phone: CloudPhoneHeld, job: string): Promise<boolean> {
     return nomac(phone, "POST", "/tools/job_cancel", { job_id: job }, newKey()).then((answer) => answer.status === 200, () => false);
+  }
+
+  /**
+   * After a cancel failed: whether the phone is gone, the job ended (NoMac no
+   * longer knows it, or its status says it is done), or it may still run (an
+   * answer that says neither counts as running, so a build never lands on a
+   * busy folder).
+   */
+  async function jobLeft(phone: CloudPhoneHeld, job: string): Promise<"running" | "ended" | "gone"> {
+    try {
+      const read = readOf(await nomac(phone, "GET", ""));
+      if (read.state === "gone" || read.state === "ended") return "gone";
+      const answer = await calledThrough(phone, await nomac(phone, "POST", "/tools/job_status", { job_id: job }, newKey()), "Reading the previous build", Date.now() + 60_000);
+      if (answer.status === 404 || answer.status === 410) return "ended";
+      if (answer.status !== 200 || !answer.body?.result) return "running";
+      return STILL_RUNNING.test(answerOf(answer.body).text) ? "running" : "ended";
+    } catch {
+      return "running";
+    }
   }
 
   /** The account's saved states for this phone's model and label (NoMac's `state` `list`), newest first. */
@@ -289,53 +370,45 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
    * call answers `CloudPhoneGoneError`, and the service tries a fresh one.
    */
   async function tool(phone: CloudPhoneHeld, name: string, args: Record<string, unknown>, doing: string): Promise<CloudPhoneToolAnswer> {
+    // A build holds the phone's slot from before its request until it ends (or a newer build or a stop takes it).
+    const slot = BUILD_JOB_TOOLS.has(name) ? await claimBuild(phone, name) : null;
+    // Its limits run from its own request: waiting for an older build to stop doesn't count.
     const by = Date.now() + TOOL_WAIT_MS;
-    if (BUILD_JOB_TOOLS.has(name)) {
-      const previous = runningJobs.get(phone.phoneId);
-      if (previous) {
-        // Ownership moves only once the cancel went through: a build whose cancel
-        // failed keeps its follower (and stays stoppable), and this one waits.
-        const cancelled = await cancelJob(phone, previous);
-        ctx.logger?.info?.("cloud_phone.previous_job_cancelled", { tool: name, cancelled });
-        if (!cancelled) {
-          throw new CloudPhoneError("The phone's previous build is still running and could not be stopped. Try again in a moment, or stop the phone.", "build_busy");
-        }
-        if (runningJobs.get(phone.phoneId) === previous) runningJobs.delete(phone.phoneId);
-      }
-    }
-    let answer = await nomac(phone, "POST", `/tools/${name}`, args, newKey());
-    if (isGone(answer)) throw new CloudPhoneGoneError();
-    if (answer.status === 200) ctx.touched(phone);
-    answer = await calledThrough(phone, answer, doing, by);
-    if (isGone(answer)) throw new CloudPhoneGoneError();
-    if (answer.status !== 200 || !answer.body?.result) throw failureOf(answer, doing);
-    let result = answerOf(answer.body);
-    // A long build answers with a job; job_status waits up to 40 s a call.
-    let job = JOB_TOOLS.has(name) ? JOB_PATTERN.exec(result.text)?.[1] ?? null : null;
-    // One deadline from the call's start (`by` is that start plus the call's wait).
-    const jobBy = by - TOOL_WAIT_MS + JOB_WAIT_MS;
-    const startedAt = Date.now();
-    let logLink: string | null = null;
-    const report = (text: string) => {
-      logLink = text.match(FILE_LINK)?.at(-1) ?? logLink;
-      ctx.buildProgress?.(phone, { tool: name, startedAt, line: progressLine(text), logLink });
-    };
-    const ownJob = job;
-    if (ownJob) {
-      runningJobs.set(phone.phoneId, ownJob);
-      report(result.text);
-    }
+    const replaced = (): boolean => !!slot && buildSlots.get(phone.phoneId) !== slot;
+    let job: string | null = null;
+    let reported = false;
     try {
+      let answer = await nomac(phone, "POST", `/tools/${name}`, args, newKey());
+      if (isGone(answer)) throw new CloudPhoneGoneError();
+      if (answer.status === 200) ctx.touched(phone);
+      answer = await calledThrough(phone, answer, doing, by);
+      if (isGone(answer)) throw new CloudPhoneGoneError();
+      if (answer.status !== 200 || !answer.body?.result) throw failureOf(answer, doing);
+      let result = answerOf(answer.body);
+      // A long build answers with a job; job_status waits up to 40 s a call.
+      job = JOB_TOOLS.has(name) ? JOB_PATTERN.exec(result.text)?.[1] ?? null : null;
+      // One deadline from the call's start (`by` is that start plus the call's wait).
+      const jobBy = by - TOOL_WAIT_MS + JOB_WAIT_MS;
+      const startedAt = Date.now();
+      let logLink: string | null = null;
+      const report = (text: string) => {
+        logLink = text.match(FILE_LINK)?.at(-1) ?? logLink;
+        reported = true;
+        ctx.buildProgress?.(phone, { tool: name, startedAt, line: progressLine(text), logLink });
+      };
+      if (slot) {
+        slot.job = job;
+        slot.known();
+      }
+      if (job && slot) report(result.text);
       while (job) {
-        if (runningJobs.get(phone.phoneId) !== job) {
-          // A newer build or a stop cancelled this one.
-          throw new CloudPhoneError(`${doing} was stopped: a newer build or a stop replaced it.`, "job_cancelled");
-        }
+        // A newer build or a stop cancelled this one.
+        if (replaced()) throw new CloudPhoneError(`${doing} was stopped: a newer build or a stop replaced it.`, "job_cancelled");
         if (Date.now() >= jobBy) {
           // Stopping the wait alone left the build running on the phone, and the
           // next build there queued behind it until it timed out too: cancel it.
-          runningJobs.delete(phone.phoneId);
           const cancelled = await cancelJob(phone, job);
+          if (cancelled) job = null;
           ctx.logger?.warn?.("cloud_phone.job_timed_out", { tool: name, cancelled });
           // What the build last said it was doing, so a slow build says where it was.
           const lastLines = progressLines(result.text).slice(-4);
@@ -350,28 +423,42 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
         }
         // job_status is a tool call too: one that runs past 45 s is read back like any other.
         const next = await calledThrough(phone, await nomac(phone, "POST", "/tools/job_status", { job_id: job }, newKey()), doing, jobBy);
+        // Cancelled while that read waited: its answer is the cancel's, not the build's.
+        if (slot?.cancelling) await slot.cancelling;
+        if (replaced()) throw new CloudPhoneError(`${doing} was stopped: a newer build or a stop replaced it.`, "job_cancelled");
         if (isGone(next)) throw new CloudPhoneGoneError();
         if (next.status !== 200 || !next.body?.result) throw failureOf(next, doing);
         ctx.touched(phone);
         result = answerOf(next.body);
         job = STILL_RUNNING.test(result.text) ? job : null;
-        if (job) report(result.text);
+        if (job && slot) report(result.text);
       }
+      return { ...result, text: withAdeToolNames(result.text) };
     } finally {
-      // Finished: only this job's entry goes, never a newer build's. Left while still
-      // running (a read back that failed or ran past the deadline): nobody follows it
-      // any more, so cancel it, or it holds the phone and the build folder.
-      if (ownJob && runningJobs.get(phone.phoneId) === ownJob) {
-        runningJobs.delete(phone.phoneId);
-        if (job) {
-          const cancelled = await cancelJob(phone, job);
-          ctx.logger?.warn?.("cloud_phone.job_abandoned", { tool: name, cancelled });
+      if (slot) {
+        // Ended before it named a job (a failed or a quick call): a build waiting for it goes.
+        slot.known();
+        // Finished: only this build's slot goes, never a newer one's. Left while still
+        // running (a read back that failed or ran past the deadline): nobody follows it
+        // any more, so cancel it, or it holds the phone and the build folder. A cancel
+        // that failed keeps the slot, so a stop or the next build tries again.
+        if (!replaced()) {
+          if (job && slot.job === job) {
+            const cancelled = await cancelSlot(phone, slot as BuildSlot & { job: string });
+            ctx.logger?.warn?.("cloud_phone.job_abandoned", { tool: name, cancelled });
+          } else {
+            buildSlots.delete(phone.phoneId);
+          }
         }
+        // A newer build's progress stays.
+        const now = buildSlots.get(phone.phoneId);
+        if (reported && (now === slot || !now?.job)) ctx.buildProgress?.(phone, null);
+      } else if (job) {
+        // Another tool's job (an install) left running: cancelled the same way.
+        const cancelled = await cancelJob(phone, job);
+        ctx.logger?.warn?.("cloud_phone.job_abandoned", { tool: name, cancelled });
       }
-      // A newer build's progress stays.
-      if (ownJob && (runningJobs.get(phone.phoneId) ?? ownJob) === ownJob) ctx.buildProgress?.(phone, null);
     }
-    return { ...result, text: withAdeToolNames(result.text) };
   }
 
   /** Uploads a packed archive with the closed link, then has the phone unpack it under `name`. */
@@ -462,12 +549,13 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     },
 
     async cancelRunningJob(phone) {
-      const job = runningJobs.get(phone.phoneId);
-      if (!job) return false;
-      const cancelled = await cancelJob(phone, job);
+      const slot = buildSlots.get(phone.phoneId);
+      if (!slot) return false;
+      // A build whose request is still out names its job first (the service waits a few seconds at most).
+      if (!slot.job) await slot.jobKnown;
+      if (!slot.job || buildSlots.get(phone.phoneId) !== slot) return false;
       // Still followed (and cancelled when its follower gives up) unless the cancel went through.
-      if (cancelled && runningJobs.get(phone.phoneId) === job) runningJobs.delete(phone.phoneId);
-      return cancelled;
+      return cancelSlot(phone, slot as BuildSlot & { job: string });
     },
 
     async run(phone, input) {

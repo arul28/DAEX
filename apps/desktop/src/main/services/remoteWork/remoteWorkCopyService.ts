@@ -84,8 +84,18 @@ export type RemoteWorkCopy = {
  */
 export type RemoteWorkPrepareWithinResult = { prepared: RemoteWorkPrepareResult } | { preparing: true };
 
-/** `replacingApp`: a forced App Control relaunch, which stops the copy's running app before the sync. */
-export type RemoteWorkPrepareOptions = { replacingApp?: boolean };
+/**
+ * `replacingApp`: a forced App Control relaunch, which stops the copy's running app before the sync.
+ * `describeCopy`: a `--code as-is` call, whose answer says which commit the copy is on (`copyHead`).
+ */
+export type RemoteWorkPrepareOptions = { replacingApp?: boolean; describeCopy?: boolean };
+
+/**
+ * The code a `--code as-is` call ran on: the copy's commit, its subject, and
+ * whether tracked files there differ from it (an earlier sync's uncommitted
+ * changes, or edits made there). `uncommitted` is null when git could not say.
+ */
+export type RemoteWorkCopyHead = { head: string; subject: string | null; uncommitted: boolean | null };
 
 export type RemoteWorkPrepareResult = {
   path: string;
@@ -97,6 +107,8 @@ export type RemoteWorkPrepareResult = {
    * rather than refusing or deleting them. Empty for most calls.
    */
   keptFiles: string[];
+  /** With `describeCopy`: the commit the copy is on; null when git could not read it. */
+  copyHead?: RemoteWorkCopyHead | null;
   /**
    * Call once the command this copy was readied for has started (its shell is
    * registered) or, for a call that runs to the end, once it returns. Until
@@ -945,6 +957,28 @@ export function createRemoteWorkCopyService(options: RemoteWorkCopyServiceOption
     return copy;
   };
 
+  /**
+   * Which commit the copy is on, for a `--code as-is` answer. Best effort and
+   * quick: a git that fails or is slow answers null, never fails the call.
+   */
+  const describeCopyHead = async (copyPath: string): Promise<RemoteWorkCopyHead | null> => {
+    try {
+      const shown = await git(["-c", "log.showSignature=false", "log", "-1", "--no-color", "--format=%H%n%s", "HEAD"], copyPath, { timeoutMs: 10_000 });
+      if (shown.exitCode !== 0 || shown.timedOut) return null;
+      const [sha = "", subject = ""] = shown.stdout.split("\n");
+      if (!SHA.test(sha.trim())) return null;
+      const status = await git(["status", "--porcelain", "--untracked-files=no"], copyPath, { timeoutMs: 10_000 });
+      return {
+        head: sha.trim().toLowerCase(),
+        subject: subject.trim() || null,
+        uncommitted: status.exitCode === 0 && !status.timedOut ? status.stdout.trim().length > 0 : null,
+      };
+    } catch (error) {
+      logger?.warn("remote_work.copy_head_unread", { error: error instanceof Error ? error.message : String(error) });
+      return null;
+    }
+  };
+
   /** A new copy for `owner` at the chat's commit, synced. */
   const createCopy = async (owner: string, source: RemoteWorkSource, patch: Buffer | null, timestamp: string): Promise<RemoteWorkCopy> => {
     const copyPath = pathFor(owner);
@@ -1006,7 +1040,8 @@ export function createRemoteWorkCopyService(options: RemoteWorkCopyServiceOption
         const adopted = await adoptUnlistedCopy(owner, source, timestamp);
         if (!adopted) {
           const created = await createCopy(owner, source, patch, timestamp);
-          return { path: created.path, created: true, synced: true, keptFiles: [], done: markStarting(owner) };
+          const copyHead = prepareOptions.describeCopy ? { copyHead: await describeCopyHead(created.path) } : {};
+          return { path: created.path, created: true, synced: true, keptFiles: [], ...copyHead, done: markStarting(owner) };
         }
         copy = adopted;
       }
@@ -1015,7 +1050,8 @@ export function createRemoteWorkCopyService(options: RemoteWorkCopyServiceOption
         if (now() - Date.parse(copy.lastUsedAt) > 60_000) {
           updateCopy(owner, (current) => (current ? { ...current, lastUsedAt: timestamp } : current));
         }
-        return { path: copy.path, created: false, synced: false, keptFiles: [], done: markStarting(owner) };
+        const copyHead = prepareOptions.describeCopy ? { copyHead: await describeCopyHead(copy.path) } : {};
+        return { path: copy.path, created: false, synced: false, keptFiles: [], ...copyHead, done: markStarting(owner) };
       }
       const syncBusyError = (): RemoteWorkError => new RemoteWorkError(
         "copy_busy",

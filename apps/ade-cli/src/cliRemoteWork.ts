@@ -106,12 +106,143 @@ export function withRemoteAppleArgs(params: JsonObject, cwd: string, workCopy: M
  * What a `--machine` call sends about this checkout: nothing but `sync:
  * "none"` for a read about the machine (no copy made), this checkout's code
  * for a verb that builds or runs it, else only its commit (a missing copy is
- * made at it, an existing one used as it is).
+ * made at it, an existing one used as it is). A verb run with `--code as-is`
+ * also asks which commit the copy is on (`reportHead`; the answer's
+ * `workCopy.copyHead`), so the caller can say when it is not this one
+ * ({@link asIsCodeReport}). An older machine ignores the ask.
  */
 function remoteWorkPayload(kind: "machine" | "build" | "head", cwd: string, sync: MachineWorkCopySync = null): JsonObject {
   if (kind === "machine") return { sync: "none" };
   if (kind === "build") return { ...readLocalWorkSource(cwd), ...(sync ? { sync } : {}) };
-  return { ...readLocalHead(cwd), sync: "none" };
+  return { ...readLocalHead(cwd), sync: "none", ...(sync === "none" ? { reportHead: true } : {}) };
+}
+
+/** A commit and the state of the files on it, here or in the copy there. */
+export type CodeAtHead = { head: string; subject: string | null; uncommitted: boolean | null };
+
+/** Whether this call asked the other machine which commit its copy is on (`--code as-is`). */
+export function asksForCopyHead(params: JsonObject): boolean {
+  const toolArgs = isRecord(params.arguments) ? params.arguments : null;
+  const args = toolArgs && isRecord(toolArgs.args) ? toolArgs.args : null;
+  return Boolean(args && isRecord(args.remoteWork) && args.remoteWork.reportHead === true);
+}
+
+/**
+ * This checkout's commit, its subject, and whether it has uncommitted changes
+ * (untracked files count: a sync would send them). Null when git cannot say.
+ */
+export function readLocalCodeAtHead(cwd: string): CodeAtHead | null {
+  const run = (args: string[]) => spawnSync("git", args, {
+    cwd,
+    windowsHide: true,
+    timeout: 10_000,
+    maxBuffer: 16 * 1024 * 1024,
+    env: { ...process.env, ...GIT_READ_ENV },
+  });
+  const shown = run(["-c", "log.showSignature=false", "log", "-1", "--no-color", "--format=%H%n%s", "HEAD"]);
+  if (shown.error || shown.status !== 0) return null;
+  const [sha = "", subject = ""] = shown.stdout.toString("utf8").split("\n");
+  if (!/^[0-9a-f]{40}$/i.test(sha.trim())) return null;
+  const status = run(["status", "--porcelain"]);
+  return {
+    head: sha.trim().toLowerCase(),
+    subject: subject.trim() || null,
+    uncommitted: status.error || status.status !== 0 ? null : status.stdout.toString("utf8").trim().length > 0,
+  };
+}
+
+function readCodeAtHead(value: unknown): CodeAtHead | null {
+  if (!isRecord(value)) return null;
+  const head = asString(value.head);
+  if (!head || !/^[0-9a-f]{40}$/i.test(head)) return null;
+  return {
+    head: head.toLowerCase(),
+    subject: asString(value.subject),
+    uncommitted: typeof value.uncommitted === "boolean" ? value.uncommitted : null,
+  };
+}
+
+/** `abc1234 ("subject")`. */
+function describeCode(code: CodeAtHead): string {
+  const subject = code.subject && code.subject.length > 72 ? `${code.subject.slice(0, 71)}…` : code.subject;
+  return `${code.head.slice(0, 7)}${subject ? ` (${JSON.stringify(subject)})` : ""}`;
+}
+
+export type AsIsCodeReport = {
+  remoteHead: CodeAtHead | null;
+  localHead: CodeAtHead | null;
+  /** Null when either commit is unknown. */
+  sameCommit: boolean | null;
+  /** For stderr when the code there may not be this checkout's; null when it is. */
+  warning: string | null;
+  /** For stderr when the code there is this checkout's commit, unchanged. */
+  note: string | null;
+};
+
+/**
+ * What `--code as-is` ran on, against this checkout. `workCopy` is the
+ * answer's: its `copyHead` is the copy's commit (null when the other machine
+ * could not read it, missing when that machine is older than the field).
+ * `--code as-is` never sends this checkout's code, so anything but the same
+ * commit with no uncommitted changes on either side is a warning.
+ */
+export function asIsCodeReport(workCopy: unknown, local: CodeAtHead | null, where: string): AsIsCodeReport {
+  const answered = isRecord(workCopy) && Object.hasOwn(workCopy, "copyHead");
+  const remote = answered ? readCodeAtHead(workCopy.copyHead) : null;
+  const sync = "Drop --code as-is to sync your code first.";
+  if (!remote) {
+    return {
+      remoteHead: null,
+      localHead: local,
+      sameCommit: null,
+      warning: `Warning: couldn't read the commit of ${where}'s copy of your code${answered ? "" : ` (DAEX there is older)`}; `
+        + `--code as-is used whatever code is there, which may not be your local HEAD${local ? ` ${describeCode(local)}` : ""}. ${sync}`,
+      note: null,
+    };
+  }
+  if (!local) {
+    return {
+      remoteHead: remote,
+      localHead: null,
+      sameCommit: null,
+      warning: `Warning: ${where}'s copy is at ${describeCode(remote)}; couldn't read your local HEAD to compare. --code as-is ran on that commit. ${sync}`,
+      note: null,
+    };
+  }
+  const base = { remoteHead: remote, localHead: local };
+  if (remote.head !== local.head) {
+    return {
+      ...base,
+      sameCommit: false,
+      warning: `Warning: ${where}'s copy is at ${describeCode(remote)}, not your local HEAD ${describeCode(local)}. `
+        + `--code as-is ran on that commit, not your lane's files. ${sync}`,
+      note: null,
+    };
+  }
+  if (local.uncommitted) {
+    return {
+      ...base,
+      sameCommit: true,
+      warning: `Warning: ${where}'s copy is at your local HEAD ${describeCode(local)}, but --code as-is never sends uncommitted changes: `
+        + `it ran without yours${remote.uncommitted ? ", on whatever uncommitted changes that copy has (an earlier sync's, or made there)" : ""}. ${sync}`,
+      note: null,
+    };
+  }
+  if (remote.uncommitted) {
+    return {
+      ...base,
+      sameCommit: true,
+      warning: `Warning: ${where}'s copy is at your local HEAD ${describeCode(local)} but has uncommitted changes of its own `
+        + `(an earlier sync's, or made there); --code as-is ran with them. ${sync}`,
+      note: null,
+    };
+  }
+  return {
+    ...base,
+    sameCommit: true,
+    warning: null,
+    note: `${where}'s copy is at your local HEAD ${describeCode(local)}; --code as-is ran on that commit.`,
+  };
 }
 
 /**

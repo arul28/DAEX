@@ -11,8 +11,11 @@ import { buildDeeplink, isAccountProjectId } from "../../desktop/src/shared/deep
 import { parseLaneLinearIssueValue } from "../../desktop/src/shared/laneLinearIssue";
 import { quoteShellArg } from "../../desktop/src/shared/shell";
 import {
+  asIsCodeReport,
+  asksForCopyHead,
   pullFileFromWorkCopy,
   pushFileToWorkCopy,
+  readLocalCodeAtHead,
   withRemoteAndroidArgs,
   withRemoteAppControlArgs,
   withRemoteAppleArgs,
@@ -744,6 +747,17 @@ export async function createMachineRemoteConnection(
   const callRemote = async (method: string, params?: JsonObject): Promise<unknown> =>
     (await callRemoteAnswer(method, params)).result;
 
+  /**
+   * A call run with `--code as-is`: the answer says which commit the copy
+   * there is on, and this end says on stderr (and in `workCopy.asIs`) when
+   * that is not this checkout's code.
+   */
+  const callRemoteCheckingAsIs = async (method: string, params: JsonObject): Promise<unknown> => {
+    if (!asksForCopyHead(params)) return await callRemote(method, params);
+    const { result, machineName } = await callRemoteAnswer(method, params);
+    return withAsIsCodeReport(result, roots.workspaceRoot, machineName ?? machine, options.json === true);
+  };
+
   /** The primary lane of the project there (cloned first under --clone, like any call). */
   const remotePrimaryLaneId = async (): Promise<string> => {
     const listed = unwrapToolResult(await callRemote("ade/actions/call", { name: "list_lanes", arguments: {} }));
@@ -1231,7 +1245,7 @@ export async function createMachineRemoteConnection(
         // --project-root names (whose remote picked the project there).
         const shellParams = withRemoteShellArgs(params, roots.workspaceRoot, options.machineWorkCopy ?? null);
         try {
-          return await callRemote(method, shellParams);
+          return await callRemoteCheckingAsIs(method, shellParams);
         } catch (error) {
           // The other machine said no (busy copy, unpushed work there, low
           // disk): its sentence is the whole answer, not a connection problem.
@@ -1242,14 +1256,14 @@ export async function createMachineRemoteConnection(
         const { params: appleCall, copyTo } = takeScreenshotCopyTarget(params);
         const appleParams = withRemoteAppleArgs(appleCall, roots.workspaceRoot, options.machineWorkCopy ?? null);
         const proofAction = appleActionFiledAsProof(appleParams);
-        const answer = proofAction ? await fileRemoteAppleProofHere(appleParams, proofAction) : await callRemote(method, appleParams);
+        const answer = proofAction ? await fileRemoteAppleProofHere(appleParams, proofAction) : await callRemoteCheckingAsIs(method, appleParams);
         return copyTo ? await bringRemoteScreenshotHere(answer, copyTo) : answer;
       }
       if (method === "ade/actions/call" && params?.name === "run_ade_action" && isRecord(params.arguments) && params.arguments.domain === "android_emulator") {
         const androidParams = withRemoteAndroidArgs(params, roots.workspaceRoot, options.machineWorkCopy ?? null);
         const proofAction = androidActionFiledAsProof(androidParams);
         if (proofAction) return await fileRemoteAndroidProofHere(androidParams, proofAction);
-        return await callRemote(method, androidParams);
+        return await callRemoteCheckingAsIs(method, androidParams);
       }
       if (method === "ade/actions/call" && params?.name === "run_ade_action" && isRecord(params.arguments) && params.arguments.domain === "mac_desktop") {
         // The screen there is this chat's work copy's (Mac, Windows or Linux Desktop).
@@ -1266,7 +1280,7 @@ export async function createMachineRemoteConnection(
         if (recordingStopFiledAsProof(method, appControlParams)) {
           return await fileRemoteRecordingHere(appControlParams, { backendName: APP_CONTROL_PROOF_BACKEND_NAME, toolName: "app-control record", label: "App Control" });
         }
-        return await callRemote(method, appControlParams);
+        return await callRemoteCheckingAsIs(method, appControlParams);
       }
       if (method === "ade/actions/call" && (params?.name === "list_computer_use_artifacts" || params?.name === "review_computer_use_artifact")) {
         // A proof command's verify step checks the drawer it filed into, and a
@@ -1369,6 +1383,28 @@ function appleActionResult(answer: unknown): JsonObject | null {
   if (isRecord(value) && "structuredContent" in value) value = value.structuredContent;
   if (isRecord(value) && "result" in value && (asString(value.domain) || asString(value.action))) value = value.result;
   return isRecord(value) ? value : null;
+}
+
+/** Each `--code as-is` line once, however many calls of one command report it. */
+const asIsLinesPrinted = new Set<string>();
+
+/**
+ * A `--code as-is` answer with `workCopy.asIs` (the commit there, this
+ * checkout's, and the warning) added, and the warning, or with text output a
+ * note naming the commit, on stderr. An answer with no work copy is as it was.
+ */
+function withAsIsCodeReport(answer: unknown, checkout: string, where: string, json: boolean): unknown {
+  if (isRecord(answer) && (answer.isError === true || answer.ok === false)) return answer;
+  const record = appleActionResult(answer);
+  if (!record || !isRecord(record.workCopy)) return answer;
+  const report = asIsCodeReport(record.workCopy, readLocalCodeAtHead(checkout), where);
+  const line = report.warning ?? (json ? null : report.note);
+  if (line && !asIsLinesPrinted.has(line)) {
+    asIsLinesPrinted.add(line);
+    process.stderr.write(`${line}\n`);
+  }
+  const { note: _note, ...asIs } = report;
+  return withAppleActionResult(answer, { ...record, workCopy: { ...record.workCopy, asIs } });
 }
 
 /** The same answer with the action's record replaced. */
