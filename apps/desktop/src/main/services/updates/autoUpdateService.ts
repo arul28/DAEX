@@ -25,7 +25,7 @@ import {
 } from "../../../shared/types";
 import type { Logger } from "../logging/logger";
 import type { ProductAnalyticsService } from "../analytics/productAnalyticsService";
-import { readGlobalState, writeGlobalState, type GlobalState } from "../state/globalState";
+import { readGlobalState, readGlobalStateForUpdate, writeGlobalState, type GlobalState } from "../state/globalState";
 import {
   classifyUpdateError,
   downloadedUpdateArchivePresent,
@@ -2547,6 +2547,24 @@ export function createAutoUpdateService({
     });
   }
 
+  /** Records that this install's post-update transaction finished (`serviceUpdatedAt`). */
+  function markServiceUpdated(): void {
+    let currentState: GlobalState;
+    try {
+      currentState = readGlobalStateForUpdate(globalStatePath);
+    } catch (error) {
+      logger.warn("autoUpdate.service_updated_mark_failed", { message: formatErrorMessage(error) });
+      return;
+    }
+    const installed = currentState.recentlyInstalledUpdate;
+    if (!installed || installed.version !== currentVersion || installed.serviceUpdatedAt) return;
+    const marked = { ...installed, serviceUpdatedAt: now() };
+    writeGlobalState(globalStatePath, { ...currentState, recentlyInstalledUpdate: marked });
+    if (snapshot.recentlyInstalled?.version === currentVersion) {
+      patchSnapshot({ recentlyInstalled: { ...snapshot.recentlyInstalled, serviceUpdatedAt: marked.serviceUpdatedAt } });
+    }
+  }
+
   function runInstallHandoffCancel(): void {
     const cancel = cancelInstallHandoff;
     cancelInstallHandoff = null;
@@ -3000,7 +3018,11 @@ export function createAutoUpdateService({
      */
     setUpdateTransaction(result: UpdateTransactionResult | null): void {
       patchSnapshot({ updateTransaction: result });
-      if (!result || result.ok) return;
+      if (result?.ok) {
+        markServiceUpdated();
+        return;
+      }
+      if (!result) return;
       // One coarse event per failed transaction, at the boundary where the
       // outcome is known. The step id is the only thing sent — no versions,
       // paths, step details, or failure copy.

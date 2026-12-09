@@ -324,6 +324,14 @@ export type RecentlyInstalledUpdate = {
    * still owes these chats a continue row. Absent while the notice is up.
    */
   noticeDismissedAt?: string;
+  /**
+   * When the post-update transaction (service reinstall, restart, health)
+   * finished cleanly for this install. Later launches of the same version skip
+   * it: run again, it repeats the service install and identity checks, and the
+   * launch waits for them before it opens projects. Absent until it succeeds,
+   * so a failed one runs again.
+   */
+  serviceUpdatedAt?: string;
 };
 
 /**

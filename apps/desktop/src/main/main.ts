@@ -4731,7 +4731,11 @@ app.whenReady().then(async () => {
     app.isPackaged
     && process.env.NODE_ENV !== "test"
     && process.env.ADE_DISABLE_RUNTIME_SERVICE_INSTALL !== "1"
-    && autoUpdateService.getSnapshot().recentlyInstalled != null;
+    && autoUpdateService.getSnapshot().recentlyInstalled != null
+    // Once per install: run again on every launch while "What's new" is up, it
+    // repeats the service install and checks, and the launch waits for them.
+    // A failed run is not marked, so it retries.
+    && autoUpdateService.getSnapshot().recentlyInstalled?.serviceUpdatedAt == null;
   // The person quit ADE and the quit installed this update. When this is the
   // updater's own relaunch, it only finishes the install: the transaction below
   // moves the background service to the new build with no window and no Dock
