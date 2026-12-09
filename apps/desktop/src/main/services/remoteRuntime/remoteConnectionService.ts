@@ -1572,17 +1572,23 @@ export class RemoteConnectionService {
       if (this.asleepChecks.isResting(target.id)) continue;
       if (!this.automaticReconnectRetryIsDue(target.id)) continue;
       if (this.options.asleepForUse) {
+        const stamp = this.asleepChecks.aliveStamp(target.id);
         // Check whether a saved cloud box is resting before dialing on startup
         // so opening the desktop app never dials or triggers a relay error on sleeping boxes.
         void Promise.resolve(this.options.asleepForUse(target))
           .catch(() => null)
           .then((asleep) => {
+            // A wake, explicit connect, or live reply landed while this startup check was in flight: drop the stale answer.
+            if (this.asleepChecks.aliveStamp(target.id) !== stamp) return;
+            if (this.connectsInFlightById.has(target.id)) return;
+            const currentState = this.statusById.get(target.id)?.state;
+            if (currentState === "connected" || currentState === "connecting") return;
+            if (this.isManuallyDisconnected(target) || this.isHeldForUserAction(target.id)) return;
+            if (!this.registry.get(target.id)) return;
             if (asleep === true) {
               this.asleepChecks.markResting(target);
               return;
             }
-            if (this.isManuallyDisconnected(target) || this.isHeldForUserAction(target.id)) return;
-            if (!this.registry.get(target.id)) return;
             void this.connect(target.id).catch(() => {});
           });
         continue;

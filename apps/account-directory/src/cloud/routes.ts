@@ -799,7 +799,23 @@ export function linuxTimedWakeCheck(env: CloudEnv): (row: { user_id: string; ins
     const computer = await ownedComputer(env, row.user_id, row.instance_id);
     if (!computer) return "gone";
     if (computer.status === "failed" || computer.status === "provisioning") return "refused:computer_unavailable";
-    if (computer.status !== "sleeping" && computer.status !== "stopped") return "awake";
+    if (computer.status !== "sleeping" && computer.status !== "stopped") {
+      // D1 can still say `running` after Agent 37 auto-slept the box because the
+      // status sweep runs concurrently with `runCloudWakes`. Confirm live provider
+      // status before dropping the scheduled wake.
+      const provider = providerFor(env);
+      if (!provider || typeof provider.getInstance !== "function") return "awake";
+      let live: CloudInstance;
+      try {
+        live = await provider.getInstance(computer.instance_id);
+      } catch (error) {
+        if (error instanceof CloudProviderError && error.status === 404) return "gone";
+        throw error;
+      }
+      if (live.status === "failed" || live.status === "provisioning") return "refused:computer_unavailable";
+      if (live.status !== "sleeping" && live.status !== "stopped") return "awake";
+      await recordStatus(env, computer, live.status, now, "seen_by_tick");
+    }
     if (await isCloudBlocked(env, computer.user_id)) return "refused:account_blocked";
     const { blocked } = await wakeBlocker(env, computer, now);
     if (blocked) return `refused:${blocked.refusal}`;

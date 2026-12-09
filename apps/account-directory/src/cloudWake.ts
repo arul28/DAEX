@@ -230,8 +230,11 @@ export async function runCloudWakes(
       if (settlement) await settle(row, settlement);
       return;
     }
-    // Already awake: do not hit the wake URL (which would needlessly reset Agent 37's auto-sleep timer).
-    if (awakeIds.has(awakeKey(row.user_id, row.instance_id))) {
+    // When no live provider checker is configured, fall back to the D1 awake snapshot.
+    // When `checkLinuxWake` is provided, always defer to it so a stale D1 `running` row
+    // (e.g. a Linux box auto-slept by Agent 37 before the status sweep ran) is checked
+    // against the live provider instead of silently deleting the scheduled wake.
+    if (!options.checkLinuxWake && awakeIds.has(awakeKey(row.user_id, row.instance_id))) {
       await settle(row, "awake");
       return;
     }

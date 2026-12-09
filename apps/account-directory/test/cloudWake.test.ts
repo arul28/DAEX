@@ -222,8 +222,9 @@ describe("cloud timed wakes", () => {
   });
 
   // Linux timed wakes respect the live running status and billing/block gates.
-  it.each<[string, "running" | "sleeping", "ok" | "awake" | "refused:out_of_hours" | "refused:too_many_awake", { pings: number; kept: boolean }]>([
-    ["already running in D1: skipped without pinging wake URL", "running", "ok", { pings: 0, kept: false }],
+  it.each<[string, "running" | "sleeping", "ok" | "awake" | "refused:out_of_hours" | "refused:too_many_awake" | null, { pings: number; kept: boolean }]>([
+    ["already running in D1 without live checker: skipped without pinging wake URL", "running", null, { pings: 0, kept: false }],
+    ["stale running in D1 but live check says slept (ok): still pings wake URL", "running", "ok", { pings: 1, kept: false }],
     ["live check says already awake: skipped without pinging", "sleeping", "awake", { pings: 0, kept: false }],
     ["account out of hours: dropped without pinging", "sleeping", "refused:out_of_hours", { pings: 0, kept: false }],
     ["account at awake cap: retried later without pinging", "sleeping", "refused:too_many_awake", { pings: 0, kept: true }],
@@ -235,7 +236,11 @@ describe("cloud timed wakes", () => {
     expect((await send(target, "PUT", { instanceId: id, url: WAKE, at })).status).toBe(200);
     const requested: string[] = [];
     const fetchImpl = (async (url: string) => { requested.push(String(url)); return new Response(null, { status: 200 }); }) as unknown as typeof fetch;
-    await runCloudWakes(target, { now: at, fetchImpl, checkLinuxWake: async () => checkResult });
+    await runCloudWakes(target, {
+      now: at,
+      fetchImpl,
+      ...(checkResult !== null ? { checkLinuxWake: async () => checkResult } : {}),
+    });
     expect(requested).toHaveLength(expected.pings);
     expect((await wakeRows(target)).length > 0).toBe(expected.kept);
   });

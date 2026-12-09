@@ -1877,6 +1877,44 @@ describe("RemoteConnectionService", () => {
     }
   });
 
+  it("drops a stale startup asleepForUse reply when an explicit connect succeeds while the check is in flight", async () => {
+    const computer = target("cloud-startup-race", 1_700_000_000);
+    const registry = {
+      list: () => [computer],
+      get: (id: string) => (id === computer.id ? computer : null),
+      markConnected: vi.fn(),
+    } as unknown as RemoteTargetRegistry;
+    const pool = {
+      connect: vi.fn(async (target: RemoteRuntimeTarget) => connectResult(target)),
+      disconnect: vi.fn(),
+      onHostStorageWait: vi.fn(() => () => {}),
+      onHostUpdatingChange: vi.fn(() => () => {}),
+      onEntryConnected: vi.fn(() => () => {}),
+      onDialFailed: vi.fn(() => () => {}),
+      onEntryEvicted: vi.fn(() => () => {}),
+      ...poolConnectStateStubs(),
+    } as unknown as RemoteConnectionPool;
+    let resolveAsleep!: (value: boolean | null) => void;
+    const asleepForUse = vi.fn(() => new Promise<boolean | null>((resolve) => { resolveAsleep = resolve; }));
+    const service = new RemoteConnectionService(registry, pool, { asleepForUse }, pairedStoreStub());
+    try {
+      service.startAutoconnect();
+      expect(asleepForUse).toHaveBeenCalledTimes(1);
+      // Person wakes / connects explicitly before startup check resolves.
+      await service.connect(computer.id, { explicit: true });
+      expect(service.snapshot().connections[0]?.state).toBe("connected");
+      // Stale startup check resolves `true`: must NOT close or mark resting.
+      resolveAsleep(true);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(service.snapshot().connections[0]?.state).toBe("connected");
+      expect(pool.disconnect).not.toHaveBeenCalled();
+    } finally {
+      service.stopAutoconnect();
+      service.stopHostReturnWatches();
+    }
+  });
+
   // The maintenance ping decides when a link that went silent (the other
   // machine asleep, a Wi-Fi switch) is down: only when two pings in a row get
   // nothing back and nothing else arrived meanwhile. One slow round trip, or a
