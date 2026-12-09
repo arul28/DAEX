@@ -504,27 +504,48 @@ export function createAntigravityWorkflowTracker(args: {
   let lastParentSignature = logSignature(args.parentFile);
   let watchingInTurn = false;
 
-  const mergePhases = (run: WorkflowRun, nextPhases: readonly string[]): void => {
+  const mergePhases = (run: WorkflowRun, nextPhases: readonly string[], at: number): boolean => {
     const seen = new Set(run.phases);
+    let added = false;
     for (const phase of nextPhases) {
       if (!seen.has(phase) && run.phases.length < MAX_PHASES) {
         seen.add(phase);
         run.phases.push(phase);
+        added = true;
       }
     }
+    if (added) run.lastActivityAtMs = at;
+    return added;
   };
 
-  const upsertChildTrack = (run: WorkflowRun, ref: ParsedWorkflowAgentRef, at: number): void => {
+  const upsertChildTrack = (run: WorkflowRun, ref: ParsedWorkflowAgentRef, at: number): boolean => {
     const existing = run.children.get(ref.conversationId);
     if (existing) {
-      if (ref.name && ref.name !== `Agent #${existing.index + 1}`) existing.name = ref.name;
-      if (ref.agentType) existing.agentType = ref.agentType;
-      if (ref.phaseTitle) existing.phaseTitle = ref.phaseTitle;
-      if (ref.statusHint) existing.statusHint = ref.statusHint;
-      if (ref.resultPreview) existing.logResultPreview = ref.resultPreview;
-      return;
+      let updated = false;
+      if (ref.name && ref.name !== `Agent #${existing.index + 1}` && ref.name !== existing.name) {
+        existing.name = ref.name;
+        updated = true;
+      }
+      if (ref.agentType && ref.agentType !== existing.agentType) {
+        existing.agentType = ref.agentType;
+        updated = true;
+      }
+      if (ref.phaseTitle && ref.phaseTitle !== existing.phaseTitle) {
+        existing.phaseTitle = ref.phaseTitle;
+        updated = true;
+      }
+      if (ref.statusHint && ref.statusHint !== existing.statusHint) {
+        existing.statusHint = ref.statusHint;
+        updated = true;
+      }
+      if (ref.resultPreview && ref.resultPreview !== existing.logResultPreview) {
+        existing.logResultPreview = ref.resultPreview;
+        updated = true;
+      }
+      if (updated) run.lastActivityAtMs = at;
+      return updated;
     }
-    if (run.children.size >= MAX_AGENTS) return;
+    if (run.children.size >= MAX_AGENTS) return false;
     run.children.set(ref.conversationId, {
       conversationId: ref.conversationId,
       index: run.children.size,
@@ -553,6 +574,7 @@ export function createAntigravityWorkflowTracker(args: {
       emittedSignature: "",
     });
     run.lastActivityAtMs = at;
+    return true;
   };
 
   const getOrCreateRun = (stepIdx: number, parsed: ParsedAntigravityWorkflowStep): WorkflowRun => {
@@ -581,18 +603,40 @@ export function createAntigravityWorkflowTracker(args: {
 
   const mergeParsedIntoRun = (run: WorkflowRun, parsed: ParsedAntigravityWorkflowStep): void => {
     const at = now();
-    if (parsed.name && parsed.name !== "Dynamic workflow") run.name = parsed.name;
-    mergePhases(run, parsed.phases);
-    if (parsed.logs.length) run.logs = parsed.logs;
-    if (parsed.outputPreview) run.outputPreview = parsed.outputPreview;
-    if (parsed.errorText) run.errorText = parsed.errorText;
-    run.status = parsed.status;
+    let changed = false;
+    if (parsed.name && parsed.name !== "Dynamic workflow" && parsed.name !== run.name) {
+      run.name = parsed.name;
+      changed = true;
+    }
+    if (mergePhases(run, parsed.phases, at)) changed = true;
+    if (
+      parsed.logs.length
+      && (parsed.logs.length !== run.logs.length || parsed.logs.some((line, index) => line !== run.logs[index]))
+    ) {
+      run.logs = parsed.logs;
+      changed = true;
+    }
+    if (parsed.outputPreview && parsed.outputPreview !== run.outputPreview) {
+      run.outputPreview = parsed.outputPreview;
+      changed = true;
+    }
+    if (parsed.errorText && parsed.errorText !== run.errorText) {
+      run.errorText = parsed.errorText;
+      changed = true;
+    }
+    if (parsed.status !== run.status) {
+      run.status = parsed.status;
+      changed = true;
+    }
     if (parsed.status !== "running" && run.terminalObservedAtMs === null) {
       run.terminalObservedAtMs = at;
     }
     if (parsed.startedAtMs !== null) run.startedAtMs = parsed.startedAtMs;
     if (parsed.completedAtMs !== null) run.completedAtMs = parsed.completedAtMs;
-    for (const ref of parsed.agents) upsertChildTrack(run, ref, at);
+    for (const ref of parsed.agents) {
+      if (upsertChildTrack(run, ref, at)) changed = true;
+    }
+    if (changed) run.lastActivityAtMs = at;
   };
 
   const syncRun = (
@@ -905,7 +949,7 @@ export function createAntigravityWorkflowTracker(args: {
       // If the parent step has not flipped in place yet, settle from the task notification header.
       const at = now();
       const fromLogs = parseWorkflowLogLines(step.content);
-      mergePhases(run, fromLogs.phases);
+      mergePhases(run, fromLogs.phases, at);
       for (const fromLog of fromLogs.agents.values()) upsertChildTrack(run, fromLog, at);
       const header = parseTaskNotificationHeader(step.content);
       if (header.status) {
