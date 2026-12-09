@@ -652,9 +652,13 @@ export function ProviderAccountsPanel({
                 key={instance.id}
                 instance={instance}
                 cardRef={(node) => {
+                  const previous = cardRefs.current.get(instance.id);
                   if (node) cardRefs.current.set(instance.id, node);
                   else cardRefs.current.delete(instance.id);
-                  if (signInAnchorRef && lead === null && instance.id === defaultCard?.id) signInAnchorRef.current = node;
+                  if (!signInAnchorRef) return;
+                  // Points the page's "Sign in" here only while the row is hidden; clears only its own node.
+                  if (node && lead === null && instance.id === defaultCard?.id) signInAnchorRef.current = node;
+                  else if (!node && previous && signInAnchorRef.current === previous) signInAnchorRef.current = null;
                 }}
                 highlighted={highlightedInstanceId === instance.id}
                 compactionControl={instances.length > 1 ? <CompactionSettings provider={provider} account value={instance.compaction} onChange={async (compaction) => { await window.ade.providerInstances.setSettings({ provider, instanceId: instance.id, settings: { compaction } }, pin); await reload(); }} /> : null}
