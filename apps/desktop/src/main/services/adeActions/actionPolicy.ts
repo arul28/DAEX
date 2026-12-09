@@ -67,7 +67,7 @@ const USER_SETTING_WRITES = {
   provider_instances: {
     actions: [
       "create", "remove", "signOut", "rename", "setDefault", "setAccent", "dismissReplaced",
-      "loginStart", "loginSubmitCode", "loginCancel", "setSettings",
+      "removeOwnLogin", "restoreOwnLogin", "loginStart", "loginSubmitCode", "loginCancel", "setSettings",
     ],
     entryId: "agents.providers",
   },
@@ -1945,6 +1945,8 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "setDefault",
     "setAccent",
     "dismissReplaced",
+    "removeOwnLogin",
+    "restoreOwnLogin",
     "loginStart",
     "loginStatus",
     "loginSubmitCode",

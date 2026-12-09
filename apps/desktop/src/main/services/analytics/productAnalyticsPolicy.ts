@@ -482,6 +482,10 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   "subagent_cache_changed",
   "main_cache_changed",
   "extra_usage_stop_changed",
+  // "Remove login" (someone else's login on a shared computer) and "Use again".
+  // Never the login, its email or the computer.
+  "own_login_removed",
+  "own_login_restored",
   "credential_stored",
   "credential_removed",
   "preset_created",

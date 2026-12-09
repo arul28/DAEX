@@ -1865,6 +1865,8 @@ enum ADEPreviewScreen: String, CaseIterable {
   case accountSignInClaude = "account-signin-claude"
   case accountSignInCodex = "account-signin-codex"
   case accountSignInDone = "account-signin-done"
+  case accountRemoveLogin = "account-remove-login"
+  case accountsRemovedLogin = "accounts-removed-login"
   /// "Continue on another machine" with fixture machines and blockers. See
   /// `WorkCrossMachineHandoffPreviewHost`.
   case handoffSheet = "handoff-sheet"
@@ -2136,6 +2138,10 @@ struct ADEPreviewScreenHost: View {
       ProviderAccountsPreviewHost(screen: .signInCodex)
     case .accountSignInDone:
       ProviderAccountsPreviewHost(screen: .signInDone)
+    case .accountRemoveLogin:
+      ProviderAccountsPreviewHost(screen: .removeLogin)
+    case .accountsRemovedLogin:
+      ProviderAccountsPreviewHost(screen: .removedLogin)
     case .chatScroll:
       WorkChatScrollBenchScreen(options: .fromLaunchArguments())
     case .chatInfo:

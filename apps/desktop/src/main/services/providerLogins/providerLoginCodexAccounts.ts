@@ -17,6 +17,7 @@ import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
 import { accountIdentityOf, type ProviderLoginCodexAccount } from "../../../shared/types/providerLogins";
 import { DAEX_CLOUD_WHERE_KEY, type WhereScope } from "../../../shared/whereScope";
 import { noteProviderLoginChanged } from "../ai/providerLoginChanged";
+import { REMOVED_OWN_LOGINS_SETTING, ownLoginCodeOf, removedOwnLoginCodes } from "./removedOwnLogins";
 import { applySignIn, entryOfLocalLogin, readBackLogins, removeWholeLogin } from "./providerLoginApply";
 import { carryRow, type CarryContext, type ParsedLogin } from "./providerLoginCarry";
 import { notifyProviderLoginsChanged, restartProviderRuntimesWhenIdle } from "./providerLoginHooks";
@@ -68,6 +69,12 @@ export function createCodexAccounts(s: SyncShared) {
   const memos = new Map<string, { marks: FileMark[]; login: ParsedLogin }>();
 
   const ctxFor = (configHome: string): CarryContext => ({ ...s.ctx, env: { ...s.ctx.env, CODEX_HOME: configHome } });
+
+  /** A login the person removed from DAEX ("Remove login", `removedOwnLogins.ts`): never copied, in or out. */
+  function isRemovedLogin(account: ParsedLogin["account"] | null | undefined): boolean {
+    const code = ownLoginCodeOf("codex", account);
+    return code != null && removedOwnLoginCodes(deps.settings()?.get(ACCOUNT_SCOPE_ALL, REMOVED_OWN_LOGINS_SETTING), "codex").has(code);
+  }
   const store = (): CodexAccountStore | null => (deps.cloudComputer ? null : deps.codexAccounts ?? null);
 
   /** The login in one account's home: "absent", or "busy" while it can't be read whole. */
@@ -218,6 +225,28 @@ export function createCodexAccounts(s: SyncShared) {
         continue;
       }
 
+      if (isRemovedLogin(login.account)) {
+        // A copy the sync down made of it leaves this computer, card and all,
+        // while the file is still the one DAEX wrote. One signed in here (also
+        // over an old copy) stays where it is and is never put in the account.
+        const ourCopy = mark?.copy === true && loginContentHash(login) === mark.localContent
+          && accountIdentityOf("codex", mark.account) === identity;
+        if (!mark || !ourCopy) continue;
+        const entry = entryOfLocalLogin("codex", mark.key, login, ctxFor(account.configHome), now());
+        if (!entry || (await removeWholeLogin(entry)).kept) continue;
+        memos.delete(account.id);
+        keepOut(state, identity);
+        if (identity) present.delete(identity);
+        delete marks[account.id];
+        try {
+          accounts.remove(account.id);
+        } catch (error) {
+          // The default can't be removed: its card stays, signed out.
+          deps.logger.warn("provider_login.removed_copy_card_kept", { instanceId: account.id, error: error instanceof Error ? error.message : String(error) });
+        }
+        changed.push(account.id);
+        continue;
+      }
       const local = loginContentHash(login);
       const sameAccount = mark ? accountIdentityOf("codex", mark.account) === accountIdentityOf("codex", login.account) : false;
       // A new sign-in in this home: another account, or the person's own login over a copy or after the account was turned off here.
@@ -308,7 +337,7 @@ export function createCodexAccounts(s: SyncShared) {
       if (row.deleted || row.withheld || !row.readable) continue;
       const meta = metaFor(vault, row);
       const identity = meta ? accountIdentityOf("codex", meta.account) : null;
-      if (!meta || !identity || present.has(identity)) continue;
+      if (!meta || !identity || present.has(identity) || isRemovedLogin(meta.account)) continue;
       const wanted = state.codexWanted?.includes(row.key) ?? false;
       // Another computer's base login comes here as an extra account only when it is newer than that choice, or asked for.
       if (!isCodexAccountKey(row.key) && (!base || !(isForChosenComputers(row) || wanted))) continue;

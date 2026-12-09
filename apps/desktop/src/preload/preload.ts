@@ -363,6 +363,9 @@ import type {
   ProviderInstanceRemoveResult,
   ProviderInstanceSetAccentArgs,
   ProviderInstanceDismissReplacedArgs,
+  ProviderInstanceRemoveOwnLoginArgs,
+  ProviderInstanceRemoveOwnLoginResult,
+  ProviderInstanceRestoreOwnLoginArgs,
   ProviderLoginRefArgs,
   ProviderLoginStartArgs,
   ProviderLoginStatus,
@@ -13956,6 +13959,28 @@ const adeBridge = {
         { args: { ...args } },
         () => ipcRenderer.invoke(IPC.providerInstancesDismissReplaced, args),
       ).then(normalizeProviderInstanceResult),
+    removeOwnLogin: async (
+      args: ProviderInstanceRemoveOwnLoginArgs,
+      pin?: OpenProjectBinding | null,
+    ): Promise<ProviderInstanceRemoveOwnLoginResult> =>
+      callPinnedOrBoundRuntimeActionOr<ProviderInstanceRemoveOwnLoginResult>(
+        pin,
+        "provider_instances",
+        "removeOwnLogin",
+        { args: { ...args } },
+        () => ipcRenderer.invoke(IPC.providerInstancesRemoveOwnLogin, args),
+      ),
+    restoreOwnLogin: async (
+      args: ProviderInstanceRestoreOwnLoginArgs,
+      pin?: OpenProjectBinding | null,
+    ): Promise<ProviderInstance[]> =>
+      callPinnedOrBoundRuntimeActionOr<ProviderInstance[] | { instances: ProviderInstance[] }>(
+        pin,
+        "provider_instances",
+        "restoreOwnLogin",
+        { args: { ...args } },
+        () => ipcRenderer.invoke(IPC.providerInstancesRestoreOwnLogin, args),
+      ).then((result) => (Array.isArray(result) ? result : result.instances)),
     getSettings: async (
       args: ProviderInstanceGetSettingsArgs,
       pin?: OpenProjectBinding | null,

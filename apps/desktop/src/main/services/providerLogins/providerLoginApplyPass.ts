@@ -47,6 +47,7 @@ import {
   type AppliedStateFile,
 } from "./providerLoginApply";
 import { takeCloudSignInEnv } from "./providerLoginBoot";
+import { REMOVED_OWN_LOGINS_SETTING, ownLoginCodeOf, removedOwnLoginCodes } from "./removedOwnLogins";
 import { carryRow, type CarryBundle, type ParsedLogin } from "./providerLoginCarry";
 import { copilotCarriedHash, setCopilotCarriedToken } from "./providerLoginCopilotEnv";
 import { readOpenCodeCarryMark, readOpenCodeCredentialValue } from "../opencode/openCodeCredentials";
@@ -298,6 +299,31 @@ export function createApplyPass(s: SyncShared) {
     return s.appliedCache;
   }
 
+  /** The account's list of logins the person removed from DAEX (`removedOwnLogins.ts`). */
+  function removedOwnCodes(provider: ProviderLoginProvider): ReadonlySet<string> {
+    return removedOwnLoginCodes(deps.settings()?.get(ACCOUNT_SCOPE_ALL, REMOVED_OWN_LOGINS_SETTING), provider);
+  }
+
+  /** A saved sign-in of a removed login: never written down, whether or not its origin took it out yet. */
+  function removedOwnRow(vault: ProviderLoginVault, row: VaultRow): boolean {
+    const provider = parseProviderLoginKey(row.key)?.provider;
+    if (!provider) return false;
+    const codes = removedOwnCodes(provider);
+    if (!codes.size) return false;
+    const code = ownLoginCodeOf(provider, metaFor(vault, row)?.account);
+    return code != null && codes.has(code);
+  }
+
+  /** What the sync down wrote at a place is a login the person removed from DAEX. */
+  function removedOwnCopy(provider: ProviderLoginProvider, have: AppliedEntry): boolean {
+    const codes = removedOwnCodes(provider);
+    if (!codes.size) return false;
+    return readBackLogins(provider, have.pi?.slot ?? null, ctx).some((login) => {
+      const code = ownLoginCodeOf(provider, login.account);
+      return code != null && codes.has(code) && have.loginHashes.includes(loginContentHash(login));
+    });
+  }
+
   /** One ADE Cloud key: the one API key store first, then the older `cloud-key-<id>` item (`readCloudKeyToken`). */
   function savedKeyToken(id: string, vault: ProviderLoginVault): string | null {
     return readCloudKeyToken(id, (kind, key) => vault.get(ACCOUNT_SCOPE_ALL, kind, key));
@@ -347,7 +373,7 @@ export function createApplyPass(s: SyncShared) {
     const rows = vault.list(ACCOUNT_SCOPE_ALL);
     const turnedOff = capture.offHere ?? {};
     const picks = cloudPlacePicks(rows, policy.down ? settingHere(vault, rows, setting, origin12, state, capture) : setting, {
-      usable: (row) => row.readable && !row.withheld,
+      usable: (row) => row.readable && !row.withheld && !removedOwnRow(vault, row),
       meta: (row) => metaFor(vault, row),
       savedKeyToken: (id) => savedKeyToken(id, vault),
     });
@@ -710,8 +736,9 @@ export function createApplyPass(s: SyncShared) {
         // An own computer keeps a working sign-in the sync down wrote when the
         // account stops using it (switched off for ADE Cloud, removed, another
         // pick), as the off switch for all does; ADE sign-out takes it. Only a
-        // sign-out here (nothing at the place any more) forgets it.
-        if (policy.down && !(captureRan && noLoginHere(provider, place))) continue;
+        // sign-out here (nothing at the place any more) forgets it, or a login
+        // the person removed from DAEX ("Remove login": someone else's).
+        if (policy.down && !(captureRan && noLoginHere(provider, place)) && !removedOwnCopy(provider, have)) continue;
         try {
           await removeApplied(have);
         } catch (error) {

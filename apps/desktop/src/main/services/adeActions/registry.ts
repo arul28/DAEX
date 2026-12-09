@@ -4866,6 +4866,18 @@ export function buildProviderInstancesDomainService(
     dismissReplaced(args: unknown) {
       return { instance: store.dismissReplaced(String((isRecord(args) ? args.id : "") ?? "")) };
     },
+    async removeOwnLogin(args: unknown) {
+      const input = isRecord(args) ? args : {};
+      const result = await store.removeOwnLogin({ provider: input.provider, email: input.email });
+      capture("own_login_removed", "completed", input.provider);
+      return result;
+    },
+    async restoreOwnLogin(args: unknown) {
+      const provider = isRecord(args) ? args.provider : undefined;
+      const instances = await store.restoreOwnLogin({ provider });
+      capture("own_login_restored", "completed", provider);
+      return { instances };
+    },
     setAccent(args: unknown) {
       const input = isRecord(args) ? args : {};
       const accent = input.accentColor;

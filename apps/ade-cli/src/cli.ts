@@ -5290,6 +5290,10 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                                                     Make an account the provider's default
     $ daex providers accounts remove --instance you@example.com --text
                                                     Sign an account out and forget it
+    $ daex providers accounts remove-login --provider claude --email them@example.com --text
+                                                    Someone else's login on this computer: hide it, never use it
+    $ daex providers accounts use-again --provider claude --text
+                                                    Undo remove-login
     $ daex providers accounts refresh --text        Re-read each config home and record who is signed in
     $ daex providers accounts list --synced --text  Sign-ins your account keeps for your computers,
                                                     and whether this computer copies its own (and why not)
@@ -24304,6 +24308,29 @@ function buildProvidersPlan(args: string[], machineName: string | null = null): 
       steps: [actionStep("result", "provider_instances", "setDefault", { id })],
     };
   }
+  if (sub === "remove-login") {
+    // Someone else's login in this computer's own config home: DAEX stops
+    // listing and using it; the login itself stays signed in.
+    if (provider !== "claude" && provider !== "codex") throw new CliUsageError("providers accounts remove-login requires --provider claude|codex.");
+    const email = requireValue(readValue(args, ["--email"]) ?? firstPositional(args), "the login's email");
+    return {
+      kind: "execute",
+      label: "providers accounts remove-login",
+      connectRole: "cto",
+      formatter: "provider-accounts",
+      steps: [actionStep("result", "provider_instances", "removeOwnLogin", { provider, email })],
+    };
+  }
+  if (sub === "use-again" || sub === "restore-login") {
+    if (provider !== "claude" && provider !== "codex") throw new CliUsageError("providers accounts use-again requires --provider claude|codex.");
+    return {
+      kind: "execute",
+      label: "providers accounts use-again",
+      connectRole: "cto",
+      formatter: "provider-accounts",
+      steps: [actionStep("result", "provider_instances", "restoreOwnLogin", { provider })],
+    };
+  }
   if (sub === "login" || sub === "login-command") {
     const id = requireValue(readValue(args, ["--instance", "--instance-id", "--id"]) ?? firstPositional(args), "account id");
     return {
@@ -24314,7 +24341,7 @@ function buildProvidersPlan(args: string[], machineName: string | null = null): 
     };
   }
   throw new CliUsageError(
-    "providers accounts supports list, add, remove, default, login, or refresh.",
+    "providers accounts supports list, add, remove, default, login, refresh, remove-login, or use-again.",
   );
 }
 
@@ -43952,6 +43979,10 @@ function formatProviderAccounts(value: unknown): string {
   if (loginRecord) {
     const lines = loginLines(loginRecord);
     return lines.length ? lines.slice(1).join("\n") : "No login command is available for this account.";
+  }
+  // removeOwnLogin → { defaultId }
+  if (typeof record.defaultId === "string" && Object.keys(record).length === 1) {
+    return `Removed the login from ${BRAND.NAME} here. It stays signed in. New chats use ${record.defaultId}.`;
   }
   // remove → { removed, configHome }
   if (typeof record.removed === "boolean") {

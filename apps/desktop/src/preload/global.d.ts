@@ -268,6 +268,9 @@ import type {
   ProviderInstanceRemoveResult,
   ProviderInstanceSetAccentArgs,
   ProviderInstanceDismissReplacedArgs,
+  ProviderInstanceRemoveOwnLoginArgs,
+  ProviderInstanceRemoveOwnLoginResult,
+  ProviderInstanceRestoreOwnLoginArgs,
   ProviderLoginRefArgs,
   ProviderLoginStartArgs,
   ProviderLoginStatus,
@@ -4894,6 +4897,19 @@ declare global {
           args: ProviderInstanceDismissReplacedArgs,
           pin?: OpenProjectBinding | null,
         ) => Promise<ProviderInstance>;
+        /**
+         * "Remove login" for that computer's own login: DAEX stops listing
+         * and using it there; its files and its sign-in stay.
+         */
+        removeOwnLogin: (
+          args: ProviderInstanceRemoveOwnLoginArgs,
+          pin?: OpenProjectBinding | null,
+        ) => Promise<ProviderInstanceRemoveOwnLoginResult>;
+        /** "Use again": undo every "Remove login" of the provider there. */
+        restoreOwnLogin: (
+          args: ProviderInstanceRestoreOwnLoginArgs,
+          pin?: OpenProjectBinding | null,
+        ) => Promise<ProviderInstance[]>;
         /** Signs the account out with the provider CLI; refused for the default. */
         signOut: (
           args: ProviderInstanceDismissReplacedArgs,
