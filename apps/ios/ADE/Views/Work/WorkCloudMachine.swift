@@ -115,12 +115,15 @@ struct CloudLaneComputerWords: Equatable {
   var unavailable: String? = nil
   /// A Linux computer going to sleep (`stopping`): no wake until it rests.
   var stopping = false
+  /// A Linux computer updating its image (including on wake).
+  var updating = false
 
-  init(macPhase: CloudMacPhase? = nil, macSentence: String? = nil, unavailable: String? = nil, stopping: Bool = false) {
+  init(macPhase: CloudMacPhase? = nil, macSentence: String? = nil, unavailable: String? = nil, stopping: Bool = false, updating: Bool = false) {
     self.macPhase = macPhase
     self.macSentence = macSentence
     self.unavailable = unavailable
     self.stopping = stopping
+    self.updating = updating
   }
 
   init(_ instance: CloudServerInstance?) {
@@ -130,6 +133,7 @@ struct CloudLaneComputerWords: Equatable {
       macSentence = CloudMacWords.sentence(instance.mac)
     } else {
       stopping = instance.isStopping
+      updating = instance.isUpdating
     }
     unavailable = instance.unavailable
   }
@@ -289,7 +293,7 @@ struct CloudLaneStateLinesContent: View {
           detail: "You're reading the saved copy. Sending a message wakes this lane's computer."
         )
       case .waking? where showsRestingState:
-        CloudComputerWakeBanner(machineName: "your \(Brand.cloudName) computer")
+        CloudComputerWakeBanner(machineName: "your \(Brand.cloudName) computer", updating: computer.updating)
       case .wakeFailed(let message)?:
         CloudComputerWakeFailedBanner(message: message, action: .dismiss(onDismissFailure))
       case .refused(let message)?:

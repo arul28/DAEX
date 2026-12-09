@@ -646,7 +646,7 @@ import { prepareDeviceHeldForSend } from "./deviceHeldSend";
 import { newClientSendId, queuedMessageOpen } from "../../../shared/adeCloud/chatQueue";
 import { adeCloudQueueHoldsMessage, markAdeCloudQueuedMessageDelivered, noteAdeCloudQueuedSend, peekNewComputerSize, pickNewComputerSize, useAdeCloudChatQueue, useNewComputerSize } from "../../state/adeCloudChatQueue";
 import { CloudQueuedBubbleContext, CloudQueuedBubbleNoteContext, CloudQueuedMessages, draftWithPutBack } from "./CloudQueuedMessages";
-import { cloudQueueWaitLine, useCloudQueuedBubbles } from "./useCloudQueuedBubbles";
+import { cloudQueueWaitLine, cloudWakeWaitLabel, useCloudQueuedBubbles } from "./useCloudQueuedBubbles";
 import { chatMentionMenu } from "./chatMentionClientRows";
 import { restingMentionSnapshot } from "./cloudMentionSnapshotCache";
 import { cloudMentionSnapshotFiles } from "../../../shared/cloudMentionSnapshot";
@@ -12649,16 +12649,18 @@ export function AgentChatPane({
     [chatCloudLaneComputers, chatCloudLaneId],
   );
   const chatCloudComputerAwake = chatCloudComputer?.state === "running";
+  const chatCloudComputerUpdating = chatCloudComputer?.updating === true;
   // While queued messages wait, the working line under the chat says for what.
   const cloudQueueWait = useMemo(() => (scopeComputerResting ? null : cloudQueueWaitLine(cloudQueuedBubbles.open, {
     laneChange: chatLaneChangeKind,
     wake: cloudQueue.wake?.state,
     waking: cloudQueue.waking,
     computerAwake: chatCloudComputerAwake,
+    computerUpdating: chatCloudComputerUpdating,
     isMac: chatCloudComputer?.os === "mac",
     connected: Boolean(chatConnectionMark),
     agentLabel: providerDisplayLabel(selectedSession?.provider, "the agent"),
-  })), [chatCloudComputer?.os, chatCloudComputerAwake, chatConnectionMark, chatLaneChangeKind, cloudQueue.wake?.state, cloudQueue.waking, cloudQueuedBubbles.open, scopeComputerResting, selectedSession?.provider]);
+  })), [chatCloudComputer?.os, chatCloudComputerAwake, chatCloudComputerUpdating, chatConnectionMark, chatLaneChangeKind, cloudQueue.wake?.state, cloudQueue.waking, cloudQueuedBubbles.open, scopeComputerResting, selectedSession?.provider]);
   const lastChatConnectionMarkRef = useRef(chatConnectionMark);
   useEffect(() => {
     const previous = lastChatConnectionMarkRef.current;
@@ -26728,13 +26730,13 @@ export function AgentChatPane({
                         // contradicting the header popover with "Waking…".
                         wakingLabel={!cloudWakingSince && cloudQueueWait
                           ? cloudQueueWait.label
-                          : chatConnectionMark
-                            ? `Starting ${providerDisplayLabel(selectedSession?.provider, "the agent")}…`
-                            : chatCloudComputerAwake
-                              ? "Computer is awake · connecting…"
-                              : chatCloudComputer?.os === "mac"
-                                ? "Starting the Mac…"
-                                : null}
+                          : cloudWakeWaitLabel({
+                              connected: Boolean(chatConnectionMark),
+                              computerUpdating: chatCloudComputerUpdating,
+                              computerAwake: chatCloudComputerAwake,
+                              isMac: chatCloudComputer?.os === "mac",
+                              agentLabel: providerDisplayLabel(selectedSession?.provider, "the agent"),
+                            })}
                         usageLimitResumeActive={usageLimitResume != null}
                         usageLimitResumeTurnId={usageLimitLive ? usageLimitResume?.turnId ?? null : null}
                         usageLimitResumeResetAtMs={usageLimitPausedResetAtMs}

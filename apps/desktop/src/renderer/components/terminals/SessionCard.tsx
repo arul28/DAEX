@@ -846,7 +846,7 @@ function SessionCardInner({
   const wakingCloudComputer = useCloudLaneComputerWhen(session.laneId, Boolean(wakingSince));
   const wakingCloudOs = wakingCloudComputer?.os ?? (wakingSince ? adeCloudLaneForBinding(runtimePin)?.os : undefined);
   const presentation = wakingSince
-    ? wakingStatusPresentation(wakingCloudComputer?.state, wakingCloudOs)
+    ? wakingStatusPresentation(wakingCloudComputer?.state, wakingCloudOs, wakingCloudComputer?.updating)
     : sessionStatusDisplay(sessionAttentionInput, {
     snoozed,
     woke: !snoozed && Boolean(wokeMarker),

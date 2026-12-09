@@ -100,11 +100,13 @@ export function CloudLaneComputerPanel({
             : pendingPower ?? cloudLanePower({ state: computer.state, waking: false, resting: false, online: false, macPhase: computer.macPhase ?? null })}
         >
           <i aria-hidden />
-          {mac && computer.state !== "deleting" && computer.macPhase
-            ? cloudLanePowerText(pendingPower ?? cloudLanePower({ state: computer.state, waking: false, resting: false, online: false, macPhase: computer.macPhase }), computer.macPhase)
-            : pendingPower === "stopping" ? CLOUD_MACHINE_STATE_TEXT.stopping
-            : pendingPower === "waking" ? CLOUD_MACHINE_STATE_TEXT.starting
-            : CLOUD_MACHINE_STATE_TEXT[computer.state]}
+          {computer.updating && computer.state !== "deleting"
+            ? "Updating"
+            : mac && computer.state !== "deleting" && computer.macPhase
+              ? cloudLanePowerText(pendingPower ?? cloudLanePower({ state: computer.state, waking: false, resting: false, online: false, macPhase: computer.macPhase }), computer.macPhase)
+              : pendingPower === "stopping" ? CLOUD_MACHINE_STATE_TEXT.stopping
+              : pendingPower === "waking" ? CLOUD_MACHINE_STATE_TEXT.starting
+              : CLOUD_MACHINE_STATE_TEXT[computer.state]}
         </span>
       </div>
       <ul className="adecl-manage-rows">

@@ -20,7 +20,7 @@ export function CloudUpdateLine({
   const line = cloudUpdateLine(update);
   const title = update?.image
     ? update.target && update.target !== update.image
-      ? `Runs ${update.image}. Moves to ${update.target} the next time it's idle or asleep.`
+      ? `Runs ${update.image}. Moves to ${update.target} the next time it wakes or is idle.`
       : `Runs ${update.image}, the current version for ${update.channel === "beta" ? "Beta" : "Stable"}.`
     : undefined;
   return (

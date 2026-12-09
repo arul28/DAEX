@@ -47,7 +47,7 @@ import {
 } from "../../../../../account-directory/src/cloud/computerCommands";
 import type { CloudFreeRecord, CloudInstance } from "../../../../../account-directory/src/cloud/contract";
 import { BRAND } from "../../../shared/brand";
-import { CLOUD_PUSH_WORK_COMMAND_MS, waitForStartedMac } from "../../../shared/wokenMachine";
+import { CLOUD_PUSH_WORK_COMMAND_MS, waitForStartedComputer } from "../../../shared/wokenMachine";
 
 /**
  * ADE Web's life of a lane's computer, through the account server with this
@@ -71,7 +71,10 @@ const PUSH_WORK_TIMEOUT_MS = CLOUD_PUSH_WORK_COMMAND_MS;
 const KEEP_AWAKE_TIMEOUT_MS = 30_000;
 const PREPARE_STOP_TIMEOUT_MS = 90_000;
 const WAKE_RETRY_MS = 15_000;
-const WAKE_TRANSIENT_CODES = new Set(["try_again", "wake_failed", "wake_timeout", "host_mesh_not_ready"]);
+const WAKE_TRANSIENT_CODES = new Set(["try_again", "wake_failed", "wake_timeout", "host_mesh_not_ready", "http_524", "timeout"]);
+const WAKE_TIMEOUT_RECOVERY_CODES = new Set(["try_again", "http_524", "timeout"]);
+const WAKE_AWAKE_STATUSES = new Set(["running", "starting", "waking", "updating"]);
+const MAX_SLOW_TIMEOUT_FOLLOWUPS = 1;
 const DELETE_CONFIRM_ATTEMPTS = 15;
 const DELETE_CONFIRM_POLL_MS = 2_000;
 const FREE_POLL_MS = 2_500;
@@ -156,15 +159,25 @@ async function readComputer(api: CloudApiClient, instanceId: string): Promise<Cl
 /** A lane delete's refusals that mean "not now" (`cloudMachineRefusal`'s, for the web). */
 const DELETE_WAIT_CODES = new Set(["try_again", "work_changed", "computer_awake", "backup_not_current", "backup_never_saved"]);
 
-/** Wakes (or starts) a computer, trying again for a few seconds while it is still changing state. */
-async function wakeThroughTransition(api: CloudApiClient, instanceId: string): Promise<void> {
+/** Wakes (or starts) a computer, trying again for a few seconds while it is still changing state and reconciling slow proxy timeouts. */
+async function wakeThroughTransition(api: CloudApiClient, instanceId: string): Promise<string> {
   const deadline = Date.now() + WAKE_RETRY_MS;
+  let slowFollowups = 0;
   for (;;) {
     try {
-      await api.wake(instanceId);
-      return;
+      return (await api.wake(instanceId)).status;
     } catch (error) {
-      if (!(error instanceof CloudApiError) || !WAKE_TRANSIENT_CODES.has(error.code) || Date.now() >= deadline) throw error;
+      if (!(error instanceof CloudApiError) || !WAKE_TRANSIENT_CODES.has(error.code)) throw error;
+      const pastDeadline = Date.now() >= deadline;
+      if (pastDeadline && WAKE_TIMEOUT_RECOVERY_CODES.has(error.code)) {
+        const seen = await api.computer(instanceId).catch(() => null);
+        if (seen && WAKE_AWAKE_STATUSES.has(seen.status)) return seen.status;
+        if (slowFollowups >= MAX_SLOW_TIMEOUT_FOLLOWUPS) throw error;
+        slowFollowups += 1;
+        await wait(500);
+        continue;
+      }
+      if (pastDeadline) throw error;
       await wait(500);
     }
   }
@@ -213,8 +226,8 @@ export function createWebCloudLaneLife(deps: WebCloudLaneLifeDeps) {
 
   const runPushWork = async (api: CloudApiClient, instanceId: string, check: boolean): Promise<{ tally: PushWorkTally | null; error: string | null }> => {
     try {
-      await wakeThroughTransition(api, instanceId);
-      await waitForStartedMac(instanceId, () => api.computer(instanceId));
+      const wakeStatus = await wakeThroughTransition(api, instanceId);
+      await waitForStartedComputer(instanceId, wakeStatus, () => api.computer(instanceId));
       const ran = await api.exec(instanceId, pushWorkCommand(check), PUSH_WORK_TIMEOUT_MS);
       const tally = ran.exitCode === 0 ? workTallyOf(ran.stdout) : null;
       if (tally) return { tally, error: null };
@@ -291,8 +304,8 @@ export function createWebCloudLaneLife(deps: WebCloudLaneLifeDeps) {
     pushAllWork: async (instanceId: string): Promise<CloudMachineActionResult> => {
       const api = need();
       try {
-        await wakeThroughTransition(api, instanceId);
-        await waitForStartedMac(instanceId, () => api.computer(instanceId));
+        const wakeStatus = await wakeThroughTransition(api, instanceId);
+        await waitForStartedComputer(instanceId, wakeStatus, () => api.computer(instanceId));
         const ran = await api.exec(instanceId, pushWorkCommand(false), PUSH_WORK_TIMEOUT_MS);
         return pushAllWorkResult(ran.exitCode, workTallyOf(ran.stdout));
       } catch (error) {

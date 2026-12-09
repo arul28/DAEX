@@ -264,17 +264,18 @@ struct WorkChatConnectingFrame: View {
 /// it is up.
 struct CloudComputerWakeBanner: View {
   let machineName: String
+  var updating: Bool = false
 
   var body: some View {
     HStack(spacing: 10) {
       ProgressView()
         .controlSize(.small)
       VStack(alignment: .leading, spacing: 1) {
-        Text("Waking \(machineName)…")
+        Text(updating ? "Updating and waking \(machineName)…" : "Waking \(machineName)…")
           .font(.subheadline.weight(.semibold))
           .foregroundStyle(ADEColor.textPrimary)
           .lineLimit(1)
-        Text("A cloud computer can take a minute to start.")
+        Text(updating ? "It is installing an update before starting." : "A cloud computer can take a minute to start.")
           .font(.caption)
           .foregroundStyle(ADEColor.textSecondary)
           .lineLimit(2)
