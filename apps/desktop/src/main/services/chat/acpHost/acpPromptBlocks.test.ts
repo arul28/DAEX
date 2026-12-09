@@ -135,6 +135,16 @@ describe("buildAcpPromptBlocks", () => {
         "\n[File attached (application/pdf): /lane/spec.pdf] Not sent inline: this model cannot take PDF inline. Open it from that path with your tools if you need it.",
       ]);
       expect(blocks.some((block) => block.type === "audio" || block.type === "resource")).toBe(false);
+
+      // Bytes that are not the file's kind would make the agent refuse the
+      // whole turn, so even an agent that takes audio gets the path instead.
+      const fake = attachment("/lane/fake.mp3", "file");
+      const fakeBlocks = await build(acpInlineMedia({ audio: true }, undefined), [fake]);
+      expect(fakeBlocks.some((block) => block.type === "audio")).toBe(false);
+      expect(fakeBlocks).toContainEqual({
+        type: "text",
+        text: "\n[File attached (audio/mpeg): /lane/fake.mp3] Not sent inline: its bytes are not a readable audio file. Open it from that path with your tools if you need it.",
+      });
     });
 
     it("sends audio as an audio block on promptCapabilities.audio, and video and PDF only for the dialect's kinds", async () => {
@@ -150,16 +160,6 @@ describe("buildAcpPromptBlocks", () => {
       expect(blocks).toContainEqual({
         type: "resource",
         resource: { uri: "file:///lane/spec.pdf", mimeType: "application/pdf", blob: pdf.toString("base64") },
-      });
-    });
-
-    it("sends a path hint for bytes that are not the file's kind, since the agent would refuse the turn", async () => {
-      const fake = attachment("/lane/fake.mp3", "file");
-      const blocks = await build(acpInlineMedia({ audio: true }, undefined), [fake]);
-      expect(blocks.some((block) => block.type === "audio")).toBe(false);
-      expect(blocks).toContainEqual({
-        type: "text",
-        text: "\n[File attached (audio/mpeg): /lane/fake.mp3] Not sent inline: its bytes are not a readable audio file. Open it from that path with your tools if you need it.",
       });
     });
   });

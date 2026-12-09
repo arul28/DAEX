@@ -1,0 +1,106 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { droidPdfDocuments } from "./attachmentMediaRouting";
+import { materializeWorkerPdfDocuments } from "./workerAttachmentDocuments";
+
+/**
+ * Droid PDFs: the main process decides which PDFs go as native documents
+ * (the chat's retained-media budget), and the worker reads them (the inline
+ * limits). A PDF never silently disappears: it goes inline or as a path hint.
+ */
+
+const tempDirs: string[] = [];
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function makeTempDir(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-droid-pdfs-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+/** A PDF whose page tree says it has `pages` pages. */
+function writePdf(filePath: string, pages: number): void {
+  fs.writeFileSync(
+    filePath,
+    `%PDF-1.7\n2 0 obj <</Type /Pages /Kids [3 0 R] /Count ${pages}>> endobj\n3 0 obj <</Type /Page /Parent 2 0 R>> endobj\n%%EOF`,
+    "latin1",
+  );
+}
+
+describe("droidPdfDocuments", () => {
+  it("sends a PDF only while the chat's page budget holds, spends it, and gives the rest a path hint", () => {
+    const root = makeTempDir();
+    const small = path.join(root, "small.pdf");
+    const large = path.join(root, "large.pdf");
+    writePdf(small, 3);
+    writePdf(large, 10);
+    const attachment = (file: string) => ({ type: "file" as const, path: file, _resolvedPath: file, _rootPath: root });
+    const attachments = [attachment(large), attachment(small)];
+    // A Factory session resends its history every turn: 95 pages are already in it.
+    const budget = { pages: 95, bytes: 0 };
+    const spent = { pages: 0, bytes: 0 };
+    const skipped: string[] = [];
+
+    const routed = droidPdfDocuments({
+      attachments,
+      modelId: "claude-sonnet-4-5",
+      budget,
+      spent,
+      byteSize: (entry) => fs.statSync(entry._resolvedPath).size,
+      onSkip: (_entry, skip) => skipped.push(skip.reason),
+    });
+
+    expect(routed.documents).toEqual([{ path: small, rootPath: root }]);
+    expect(budget.pages).toBe(98);
+    expect(spent.pages).toBe(3);
+    expect(skipped).toEqual(["over_page_budget"]);
+    expect(routed.mediaText.get(attachments[0]!)).toContain(`[File attached (application/pdf): ${large}] Not sent inline:`);
+    expect(routed.mediaText.get(attachments[1]!)).toBe(`[File attached (application/pdf): ${small}]`);
+
+    // A model that cannot read a PDF document gets none, and spends nothing.
+    const other = droidPdfDocuments({
+      attachments,
+      modelId: "gpt-5.2",
+      budget,
+      spent,
+      byteSize: (entry) => fs.statSync(entry._resolvedPath).size,
+      onSkip: () => {},
+    });
+    expect(other.documents).toEqual([]);
+    expect(budget.pages).toBe(98);
+  });
+});
+
+describe("materializeWorkerPdfDocuments", () => {
+  it("sends a real PDF inline and turns a renamed or oversized file into a path hint, never dropping it", () => {
+    const root = makeTempDir();
+    const real = path.join(root, "spec.pdf");
+    const renamed = path.join(root, "notes.pdf");
+    const big = path.join(root, "big.pdf");
+    fs.writeFileSync(real, "%PDF-1.4\n1 0 obj\n<<>>\nendobj\n");
+    fs.writeFileSync(renamed, "just text");
+    fs.writeFileSync(big, Buffer.concat([Buffer.from("%PDF-1.4\n"), Buffer.alloc(10 * 1024 * 1024 + 1)]));
+
+    const result = materializeWorkerPdfDocuments([
+      { path: real, rootPath: root },
+      { path: renamed, rootPath: root },
+      { path: big, rootPath: root },
+    ]);
+
+    expect(result.documents).toEqual([
+      { data: fs.readFileSync(real).toString("base64"), mediaType: "application/pdf" },
+    ]);
+    expect(result.omittedHints).toHaveLength(2);
+    expect(result.omittedHints[0]).toContain(`[File attached (application/pdf): ${renamed}] Not sent inline: its bytes are not a readable PDF file.`);
+    expect(result.omittedHints[1]).toContain(`[File attached (application/pdf): ${big}]`);
+    expect(result.omittedHints[1]).toContain("inline limit");
+    expect(result.failures).toEqual([]);
+  });
+});

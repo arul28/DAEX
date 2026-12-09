@@ -81,9 +81,10 @@ files are listed in the provider docs; renderer chat files in
 | `main/services/chat/cursorResumableTurn.ts` | The interrupted Cursor turn `resume_turn` can continue, and when a failure offers it. |
 | `main/services/chat/droidSdk*.ts`, `piSdk*.ts`, `piSession*.ts`, `copilotSdk*.ts`, `acpHost/`, `main/services/opencode/*` | Other provider adapters (see provider docs). |
 | `main/services/chat/museSdkHost.ts`, `museSdkEventMapper.ts` | Muse adapter. Chat renames reach Muse only when the host grants `sessionRename` (Windows hosts do not). The mapper tells narration from the answer by `messagePhase` and shows Muse's settled-only kinds (`systemNotice`, `earlierHistory`, `backgroundTerminalCompletion`) as quiet notices or as updates to the row they belong to. |
-| `main/services/chat/sdkWorkerProcess.ts`, `workerAttachmentImages.ts`, `main/services/shared/processOrphans.ts` | Forked SDK workers, worker image IPC, orphan sweeps. |
+| `main/services/chat/sdkWorkerProcess.ts`, `workerAttachmentImages.ts`, `workerAttachmentDocuments.ts`, `main/services/shared/processOrphans.ts` | Forked SDK workers, worker image and PDF IPC, orphan sweeps. |
 | `main/services/ai/pinnedProviderTools.ts`, `shared/pinnedToolSpawnEnv.ts`, `main/services/ai/providerFallForward.ts` | Pinned provider binaries and fall-forward. |
 | `main/services/chat/providerInlineImage.ts`, `attachmentInlineGuard.ts`, `clipboardImageEncoding.ts`, `claudeInlineDocument.ts`, `shared/chatAttachmentStagingFs.ts` | Attachment fitting and staging. |
+| `shared/attachmentMedia.ts`, `main/services/chat/attachmentMediaRouting.ts`, `renderer/components/chat/MediaAttachmentTile.tsx`, `mediaAttachmentThumbnails.ts`, `chatAttachmentTileParts.tsx` | Audio, video and PDF attachments: kind and type, inline-or-path routing per provider, composer tiles (see [Audio, video and PDF attachments](#audio-video-and-pdf-attachments)). |
 | `main/services/builtInBrowser/*`, `shared/types/builtInBrowser.ts`, `renderer/components/browser/*`, `renderer/components/chat/ChatBuiltInBrowserPanel.tsx` | The DAEX browser (Work tool and Browser top tab). |
 | `main/services/devServers/*`, `renderer/lib/laneDevServers.ts` | Dev-server discovery and stop. |
 | `renderer/components/work/WorkLiveCornerCard.tsx`, `renderer/components/terminals/useNativeToolSessions.ts` | Corner card and native tool feeds. |
