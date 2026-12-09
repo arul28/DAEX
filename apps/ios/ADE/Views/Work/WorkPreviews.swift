@@ -1260,6 +1260,21 @@ private struct WorkRootPreviewHarness: View {
 
 // MARK: - Proof + Tools fixtures
 
+extension WorkTeamBoardPreviewData {
+  /// A chat whose agent started a swarm: the start card with its board button.
+  @MainActor static let chatTranscript: [WorkChatEnvelope] = {
+    let sessionId = WorkPreviewData.chatSummary.sessionId
+    let stamp = ISO8601DateFormatter().string(from: Date())
+    let args = #"{"action":"add","title":"Ship the pricing page","members":["designer","writer","reviewer"]}"#
+    return [
+      WorkChatEnvelope(sessionId: sessionId, timestamp: stamp, sequence: 1, event: .userMessage(text: "/swarm Build the new pricing page with a designer, a writer and a reviewer.", attachments: nil, turnId: "turn-1", steerId: nil, deliveryState: nil, processed: true)),
+      WorkChatEnvelope(sessionId: sessionId, timestamp: stamp, sequence: 2, event: .toolCall(tool: "swarm", argsText: args, itemId: "swarm-1", parentItemId: nil, turnId: "turn-1")),
+      WorkChatEnvelope(sessionId: sessionId, timestamp: stamp, sequence: 3, event: .toolResult(tool: "swarm", resultText: "Swarm started with 3 members.", itemId: "swarm-1", parentItemId: nil, turnId: "turn-1", status: .completed, sources: nil, sourceRefsOmittedForMobile: nil)),
+      WorkChatEnvelope(sessionId: sessionId, timestamp: stamp, sequence: 4, event: .assistantText(text: "The swarm is working. The designer drafts the layout, the writer the copy, and the reviewer checks both.", turnId: "turn-1", itemId: "a1")),
+    ]
+  }()
+}
+
 /// Fixture data for the Proof sheet, its full-screen viewer, and the Work Tools
 /// sheet. Everything here is synthesised in-process: no sync socket, no brain,
 /// no network, no files on disk. That is what makes these screens renderable in
@@ -1661,6 +1676,8 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// A long reply to select, copy and comment on (long-press a part, then
   /// Select text or Comment on this part). Comments are kept on the phone.
   case chatComments = "chat-comments"
+  /// A chat whose agent started a swarm: the start card with its board button.
+  case chatTeamStart = "chat-team-start"
   /// The team board over a made-up swarm: its Board, Members and Plan tabs.
   case teamBoard = "team-board"
   case teamBoardMembers = "team-board-members"
@@ -2216,6 +2233,11 @@ struct ADEPreviewScreenHost: View {
       }
     case .chatComments:
       WorkThreadCommentsPreviewHost()
+    case .chatTeamStart:
+      let _ = { WorkTeamBoardPreviewData.servedInPreview = true }()
+      NavigationStack {
+        workPreviewChatSessionView(transcript: WorkTeamBoardPreviewData.chatTranscript, provider: "antigravity")
+      }
     case .teamBoard:
       WorkTeamBoardView(sessionId: "preview", syncService: nil, fixture: WorkTeamBoardPreviewData.swarm)
     case .teamBoardMembers:
@@ -4577,7 +4599,6 @@ struct WorkPhoneLaunchPreviewHost: View {
     seeded = true
   }
 }
-
 #endif
 
 #if DEBUG

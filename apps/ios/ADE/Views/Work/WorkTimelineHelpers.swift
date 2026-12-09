@@ -3214,7 +3214,12 @@ func collapseConsecutiveWorkToolEntries(_ entries: [WorkTimelineEntry]) -> [Work
   }
 
   for entry in entries {
-    if workToolGroupMember(from: entry) != nil {
+    if case .toolCard(let card) = entry.payload, workTeamStartProvider(card) != nil {
+      // A team's start stays its own card: that card carries the team board's
+      // button (`firstTeamStartToolCardId`), which a group's panel never draws.
+      flushCluster()
+      result.append(entry)
+    } else if workToolGroupMember(from: entry) != nil {
       // If we had buffered soft-break events between the previous cluster and
       // this new tool entry, flush them now so they land before the new group
       // rather than being absorbed into it.

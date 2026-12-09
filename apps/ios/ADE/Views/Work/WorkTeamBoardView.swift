@@ -717,6 +717,7 @@ func workTeamStartProvider(_ card: WorkToolCardModel) -> String? {
 /// whatever method it carries, and the scout router has no team board.
 @MainActor
 func workTeamBoardServed(sessionId: String) -> Bool {
+  if WorkTeamBoardPreviewData.servedInPreview { return true }
   let service = SyncMenuSafePublisher.shared.service
   guard !service.chatActionName("chat.getTeamBoard", sessionId: sessionId).hasPrefix(botsCallPseudoActionPrefix) else {
     return false
@@ -772,6 +773,10 @@ extension EnvironmentValues {
 // MARK: - Preview data (`-adePreviewScreen team-board`)
 
 enum WorkTeamBoardPreviewData {
+  /// The `chat-team-start` preview screen has no host to ask; it shows the
+  /// board button as a host that serves the board would.
+  nonisolated(unsafe) static var servedInPreview = false
+
   private static func iso(_ minutesAgo: Double) -> String {
     let formatter = ISO8601DateFormatter()
     formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
