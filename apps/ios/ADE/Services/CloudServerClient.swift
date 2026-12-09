@@ -1719,7 +1719,9 @@ extension CloudServerClient {
           CrashReporting.breadcrumb("cloud.disk_grow", message: "prepare_failed", data: ["exitCode": "\(ran.exitCode)"])
         }
       } catch {
-        CrashReporting.breadcrumb("cloud.disk_grow", message: "prepare_failed", data: ["error": CrashReporting.redactedErrorDescription(error)])
+        // The grow goes on (the person chose to restart now, as desktop's job
+        // does); a save that could not run is reported once per grow.
+        CrashReporting.capture(error, context: ["area": "cloud.disk_grow.prepare"])
       }
     }
     do {

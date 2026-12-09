@@ -58,9 +58,7 @@ struct CloudMachineFacts: View {
         // An older server has no status route: no meters, and no point asking again.
         return .stop
       } catch {
-        if !Task.isCancelled {
-          CrashReporting.breadcrumb("cloud.machine", message: "status_refresh_failed", data: ["error": CrashReporting.redactedErrorDescription(error)])
-        }
+        if !Task.isCancelled { CloudPollFailures.report(error, area: "cloud.machine") }
       }
       return .again
     }

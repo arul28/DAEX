@@ -299,9 +299,7 @@ struct CloudLaneStatusSheet: View {
       liveRead = .unsupported
       return .stop
     } catch {
-      if !Task.isCancelled {
-        CrashReporting.breadcrumb("cloud.lane_status", message: "status_refresh_failed", data: ["error": CrashReporting.redactedErrorDescription(error)])
-      }
+      if !Task.isCancelled { CloudPollFailures.report(error, area: "cloud.lane_status") }
     }
     return .again
   }

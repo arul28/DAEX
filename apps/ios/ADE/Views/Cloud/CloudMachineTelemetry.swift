@@ -297,6 +297,22 @@ enum CloudMacLifecycleStep: Int, CaseIterable {
 
 // MARK: - The live poll
 
+/// Failed open-card status reads this run (desktop's `reportCloudPollFailure`):
+/// the cards read every 12 s, so Sentry gets the 1st, 10th, 100th… failure,
+/// not every one. The card keeps its last answer or says the read failed.
+@MainActor
+enum CloudPollFailures {
+  private static var count = 0
+
+  static func report(_ error: Error, area: String) {
+    count += 1
+    CrashReporting.breadcrumb(area, message: "status_refresh_failed", data: ["error": CrashReporting.redactedErrorDescription(error)])
+    let power = (log10(Double(count))).rounded()
+    guard count == Int(pow(10, power)) else { return }
+    CrashReporting.capture(error, context: ["area": "cloud.open_card_read", "failures_this_run": "\(count)"])
+  }
+}
+
 /// What a poll's read says next: read again later, or stop (the server has no
 /// status route, so asking again can't help).
 enum CloudLivePollNext { case again, stop }
