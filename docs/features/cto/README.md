@@ -705,11 +705,26 @@ then gets one visible opening turn (`CTO_INTRO_PROMPT`).
 
 ## Settings
 
-Look (live preview, name, shape, colour, eyes, energy, personality; autosaved via
-`cto.updateIdentity` with the pin), Brain (main model, effort, Fast, context
-window, Fusion profile, backups, Refresh context, home machine, cross-machine switch), Memory
-(rules, skills, notes with byte meters, about you, open work, archive),
-Routines, Instructions (standing instructions and the folded assembled prompt).
+Settings uses the main Settings layout (`CtoSettingsPage.tsx`): the
+section rail (`ScoutSettingsRail.tsx`) takes over the sidebar through the
+overlay slot (`ProjectSidebarSlot` with `overlay`; the Work list and the
+footer promos hide while it is open), and the page is one centred 760 px
+column. The rail starts with Back to chat and the identity card, then the
+groups: Identity (Look, Instructions), Intelligence (Brain, Memory,
+Routines), Workspace (Computer, Project, Notifications, when the CTO has a
+scout record) and Delete.
+
+Look (`CtoLookPane.tsx`: the scout's animal and colour, or the drawn shape,
+colour, eyes and energy; name; personality; autosaved via `cto.updateIdentity`
+with the pin, and name and personality to the scout record too), Brain (main
+model, effort, Fast, context window, Fusion profile, backups, Refresh context,
+cross-machine switch), Memory (rules, skills, notes with byte meters, about
+you, open work, archive), Routines, Instructions (standing instructions and
+the folded assembled prompt). The home machine moves from Computer › Move.
+
+The iPhone (`CtoSettingsScreen.swift`) shows the same sections on
+`ADEKitSettings`. The cross-machine switch is desktop-only: the host drops
+`crossMachineEnabled` from any other caller.
 
 The context window choice exists only on Copilot, for a model whose catalog on
 the home machine offers a long tier (read by the pin). It is stored as

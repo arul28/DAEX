@@ -228,6 +228,7 @@ function BrainPane(props: CtoSettingsPageProps & { name: string }) {
   const fastModeAllowed = useFastModeEnabled();
   const [refresh, setRefresh] = useState<{ kind: "idle" | "busy" | "done" | "error"; message?: string }>({ kind: "idle" });
   const [chainEditorOpen, setChainEditorOpen] = useState(false);
+  const [crossMachineError, setCrossMachineError] = useState<string | null>(null);
 
   // The main model is the person's pick (the identity preference), not the
   // thread's: after a limit the thread can be on a backup for now.
@@ -500,12 +501,18 @@ function BrainPane(props: CtoSettingsPageProps & { name: string }) {
           {crossMachineAvailable ? (
             <ModernRow
               title="Reach my other machines"
-              hint={<span title={`${name} can list, inspect and start work on your other signed-in machines`}>Their permissions still apply</span>}
+              hint={crossMachineError
+                ? <span className="block truncate" style={{ color: "var(--kit-crit)" }} title={crossMachineError}>{crossMachineError}</span>
+                : <span title={`${name} can list, inspect and start work on your other signed-in machines`}>Their permissions still apply</span>}
               control={
                 <SettingsToggle
                   label={`Let ${name} reach my other machines`}
                   checked={crossMachineEnabled}
-                  onChange={(next) => void onIdentityChange({ crossMachineEnabled: next }).catch(() => {})}
+                  onChange={(next) => {
+                    setCrossMachineError(null);
+                    void onIdentityChange({ crossMachineEnabled: next })
+                      .catch((error) => setCrossMachineError(ipcErrorMessage(error) || "Couldn't save."));
+                  }}
                 />
               }
             />

@@ -36,6 +36,7 @@ connected computer; a person with no computer online sees none.
 | `apps/desktop/src/main/services/ipc/runtimeBridge.ts` | Routes personal-chat calls to the named local or remote machine. |
 | `apps/desktop/src/main/services/builtInBrowser/builtInBrowserService.ts` | The global browser profile and the separate personal tab collection. |
 | `apps/desktop/src/renderer/components/personalChats/PersonalChatsPage.tsx` | The Chats page: rail, model catalog, link routing, Browser/Terminal panels, and the real `AgentChatPane` scoped to the chat's machine. |
+| `…/personalChats/PersonalChatsShell.tsx` | The page frame: the rail or, while Scout Settings is open, the settings rail through the overlay slot; at phone width the rail is a drawer. |
 | `…/personalChats/personalChatMachines.ts` | Lists chats across connected machines, routes each machine's calls and stream, the new-chat machine picker. |
 | `…/personalChats/personalAgentChatApi.ts` | Re-points the pane's `agentChat` API at `personalChats.*`; unsupported actions refuse instead of reaching a project runtime. |
 | `…/personalChats/ProjectlessSidebar.tsx`, `sessionHelpers.ts` | The conversation rail ([its two sections](../bots/README.md)): chats pinned first, then by recency; search; rename, pin, archive, delete. And its helpers. |
