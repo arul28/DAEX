@@ -145,6 +145,8 @@ export type AcpPendingPermission = {
   toolCall: AcpToolCallUpdate;
   options: AcpNormalizedPermissionOption[];
   turnId: string | null;
+  /** Optional vendor `_meta` on the `session/request_permission` params (e.g. Antigravity 1.5.25 `autoReview`). */
+  meta?: Readonly<Record<string, unknown>>;
   /** Answer with one of the offered option ids. Safe to call twice. */
   select(optionId: string): void;
   /** Answer `cancelled`. Safe to call twice. */
@@ -217,6 +219,9 @@ export function createAcpPermissionBridge(args: CreateAcpPermissionBridgeArgs): 
           toolCall: request.toolCall,
           options,
           turnId,
+          ...(request._meta && typeof request._meta === "object" && !Array.isArray(request._meta)
+            ? { meta: request._meta as Record<string, unknown> }
+            : {}),
           select: (optionId: string) => {
             // Only an offered option answers the agent: a mode switch, or any
             // id the card never showed, fails closed as a cancel.
@@ -284,6 +289,42 @@ function permissionSubject(toolCall: AcpPendingPermission["toolCall"]): string |
   return kind === "edit" || kind === "write" || kind === "delete" || kind === "move" ? `Change \`${file}\`` : `\`${file}\``;
 }
 
+function asMetaRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+/**
+ * Antigravity 1.5.25+ attaches `autoReview` metadata under `_meta.antigravity`
+ * (on either the `session/request_permission` params or its `toolCall`) when
+ * `auto` or `accept-edits` mode escalates a call to the user. Extract a concise
+ * decision reason so DAEX's permission card explains why it escalated, matching
+ * Claude's `decisionReason`.
+ */
+export function extractAcpPermissionDecisionReason(
+  pending: Pick<AcpPendingPermission, "meta" | "toolCall">,
+): { reason: string; autoReview: Record<string, unknown> } | null {
+  const candidates = [
+    asMetaRecord(asMetaRecord(pending.meta?.antigravity)?.autoReview),
+    asMetaRecord(asMetaRecord(asMetaRecord(pending.toolCall._meta)?.antigravity)?.autoReview),
+    asMetaRecord(pending.meta?.autoReview),
+    asMetaRecord(asMetaRecord(pending.toolCall._meta)?.autoReview),
+  ];
+  const autoReview = candidates.find((entry): entry is Record<string, unknown> => entry !== null);
+  if (!autoReview) return null;
+  const pick = (key: string): string | null => {
+    const value = autoReview[key];
+    return typeof value === "string" && value.trim() ? value.trim() : null;
+  };
+  const explicit = pick("reason") ?? pick("message") ?? pick("details") ?? pick("detail");
+  if (explicit) return { reason: explicit.slice(0, 300), autoReview };
+  const trigger = pick("trigger") ?? pick("permissionTrigger") ?? pick("triggerKind");
+  if (!trigger) return null;
+  const readable = trigger.replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim();
+  return readable ? { reason: `Escalated from Auto (${readable})`, autoReview } : null;
+}
+
 /**
  * Shape a pending permission as an ADE `PendingInputRequest`.
  *
@@ -297,7 +338,12 @@ export function pendingPermissionToInputRequest(args: {
   providerLabel: string;
 }): PendingInputRequest {
   const { pending, providerLabel } = args;
-  const title = pending.toolCall.title ?? pending.toolCall.name ?? permissionSubject(pending.toolCall) ?? "Tool call";
+  const baseTitle = pending.toolCall.title ?? pending.toolCall.name ?? permissionSubject(pending.toolCall) ?? "Tool call";
+  const escalation = extractAcpPermissionDecisionReason(pending);
+  const title = escalation && !baseTitle.includes(escalation.reason)
+    ? `${escalation.reason} — ${baseTitle}`
+    : baseTitle;
+  const rawInput = asMetaRecord(pending.toolCall.rawInput);
   const options: PendingInputOption[] = pending.options.map((option) => ({
     label: option.name,
     value: option.optionId,
@@ -333,6 +379,8 @@ export function pendingPermissionToInputRequest(args: {
     providerMetadata: {
       toolCallId: pending.toolCall.toolCallId,
       toolKind: pending.toolCall.kind ?? null,
+      ...(rawInput ? { input: rawInput } : {}),
+      ...(escalation ? { decisionReason: escalation.reason, autoReview: escalation.autoReview } : {}),
       optionKinds: pending.options.map((option) => ({
         optionId: option.optionId,
         kind: option.kind,

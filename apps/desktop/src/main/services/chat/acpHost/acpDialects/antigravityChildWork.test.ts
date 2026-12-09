@@ -259,6 +259,108 @@ describe("antigravityChildWork", () => {
     expect(await readAntigravitySubagentTranscript(conversationId, dir)).toEqual([]);
     expect(await readAntigravitySubagentTranscript("../escape", dir)).toEqual([]);
   });
+
+  it("tracks native /swarm workers from members.json, ignores inbox notices while working, releases idle when parked, and serves worker transcripts", async () => {
+    const sessionId = crypto.randomUUID();
+    const workerId = crypto.randomUUID();
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-agy-child-work-"));
+    fs.mkdirSync(path.join(dir, "conversations"));
+    const swarmDir = path.join(dir, "brain", sessionId, ".system_generated", "swarm");
+    fs.mkdirSync(swarmDir, { recursive: true });
+    const membersFile = path.join(swarmDir, "members.json");
+    const writeMembers = (workerState: Record<string, unknown>, bumpMs = 1_000) => {
+      fs.writeFileSync(membersFile, JSON.stringify({
+        title: "Parallel audit",
+        members: {
+          coordinator: { conversation_id: sessionId, role: "coordinator", phase: "WAITING" },
+          auditor: { conversation_id: workerId, role: "worker", model: "gemini-4-neon", ...workerState },
+        },
+      }));
+      const at = new Date(Date.now() + bumpMs);
+      fs.utimesSync(membersFile, at, at);
+    };
+
+    const parent = openLog(path.join(dir, "conversations", `${sessionId}.db`));
+    const worker = openLog(path.join(dir, "conversations", `${workerId}.db`));
+    worker.insert(0, 14, DONE, field(19, field(2, utf8("Audit src/auth.ts"))));
+    worker.insert(1, REPLY, DONE, replyPayload("Auditing auth module."));
+
+    const events: AcpBackgroundEvent[] = [];
+    const work = createAntigravityBackgroundWork({ sessionId, emit: (batch) => events.push(...batch), cliDir: dir });
+    disposeWork = () => work.dispose();
+
+    work.turnStarting();
+    parent.insert(0, RUN_COMMAND, DONE, toolResultPayload("sw-1", "swarm", { action: "add", name: "auditor" }, "added"));
+    writeMembers({ phase: "WORKING", wake_mode: "none", killed: false });
+    work.turnEnded();
+
+    expect(events).toEqual([
+      expect.objectContaining({ kind: "subagent_started", taskId: workerId, label: "@auditor", agentType: "swarm", parentToolUseId: "sw-1" }),
+    ]);
+    expect(work.hasOpenWork()).toBe(true);
+    expect(work.runningCount()).toBe(1);
+
+    // Worker posts a board notice into coordinator inbox while still working: must stay active.
+    parent.insert(1, MESSAGE, DONE, messagePayload(workerId, "[swarm] posted #2"));
+    parent.touch();
+    vi.advanceTimersByTime(4 * 60_000);
+    expect(work.hasOpenWork()).toBe(true);
+    expect(events.some((event) => event.kind === "subagent_result")).toBe(false);
+
+    // Swarm worker transcript is authorized via parentSessionId even when step 0 is type 14.
+    const transcript = await readAntigravitySubagentTranscript(workerId, dir, undefined, sessionId);
+    expect(transcript.map((row) => row.message)).toEqual([
+      { type: "user_message", text: "Audit src/auth.ts", messageId: `${workerId}:0` },
+      { type: "text", text: "Auditing auth module.", messageId: `${workerId}:1:text` },
+    ]);
+
+    // Worker parks on the board: no longer pins the session open past idle.
+    writeMembers({ phase: "WAITING", wake_mode: "mentions", killed: false }, 2_000);
+    vi.advanceTimersByTime(2_000);
+    expect(work.hasOpenWork()).toBe(false);
+    expect(work.runningCount()).toBe(0);
+    expect(events.at(-1)).toMatchObject({ kind: "subagent_progress", taskId: workerId, summary: "Standing by on swarm board" });
+
+    // Worker is killed: card settles as stopped.
+    writeMembers({ phase: "KILLED", desired_state: "KILLED", killed: true }, 3_000);
+    vi.advanceTimersByTime(2_000);
+    expect(events.at(-1)).toMatchObject({ kind: "subagent_result", taskId: workerId, status: "stopped" });
+  });
+
+  it("discovers and settles nested subagent grandchildren launched by a child (/boost, /teamwork)", () => {
+    const sessionId = crypto.randomUUID();
+    const childId = crypto.randomUUID();
+    const grandchildId = crypto.randomUUID();
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-agy-child-work-"));
+    fs.mkdirSync(path.join(dir, "conversations"));
+    const parent = openLog(path.join(dir, "conversations", `${sessionId}.db`));
+    const child = openLog(path.join(dir, "conversations", `${childId}.db`));
+    const grandchild = openLog(path.join(dir, "conversations", `${grandchildId}.db`));
+
+    child.insert(0, MESSAGE, DONE, messagePayload(sessionId, "Coordinate milestone"));
+    child.insert(1, RUN_COMMAND, DONE, toolResultPayload("nested-1", "invoke_subagent", { Role: "Critic" }, `{"conversationId": "${grandchildId}"}`));
+    grandchild.insert(0, MESSAGE, DONE, messagePayload(childId, "Review diff"));
+
+    const events: AcpBackgroundEvent[] = [];
+    const work = createAntigravityBackgroundWork({ sessionId, emit: (batch) => events.push(...batch), cliDir: dir });
+    disposeWork = () => work.dispose();
+
+    work.turnStarting();
+    parent.insert(0, RUN_COMMAND, DONE, toolResultPayload("top-1", "invoke_subagent", { Role: "Orchestrator" }, `{"conversationId": "${childId}"}`));
+    work.turnEnded();
+
+    vi.advanceTimersByTime(2_000);
+    expect(events.filter((event) => event.kind === "subagent_started").map((event) => event.taskId)).toEqual([childId, grandchildId]);
+    expect(work.runningCount()).toBe(2);
+
+    grandchild.insert(1, REPLY, DONE, replyPayload("Looks solid."));
+    grandchild.touch();
+    child.insert(2, MESSAGE, DONE, messagePayload(grandchildId, "Approved"));
+    child.touch();
+    vi.advanceTimersByTime(2_000);
+    expect(events).toContainEqual(expect.objectContaining({ kind: "subagent_result", taskId: grandchildId, status: "completed", summary: "Approved" }));
+    expect(work.runningCount()).toBe(1);
+  });
 });
 
 /** A conversation log in the test's folder, closed after the test. `errorDetails`: agy 1.5.20's column. */

@@ -841,10 +841,14 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
   let initialModeId: string | null = null;
   const systemPromptAppend = args.systemPromptAppend?.trim() || null;
   const entryMeta = systemPromptAppend && dialect.systemPromptMeta ? dialect.systemPromptMeta(systemPromptAppend) : null;
+  const eagerMcpNames = [...leaseNames];
+  const eagerMcpMeta = eagerMcpNames.length && dialect.eagerMcpServersMeta
+    ? dialect.eagerMcpServersMeta(eagerMcpNames)
+    : null;
   const skillDirs = args.nativeSkillDirs?.length && dialect.nativeSkillDirs ? args.nativeSkillDirs : null;
   const skillMeta = skillDirs ? dialect.nativeSkillDirs?.meta?.(skillDirs) ?? null : null;
   const skillParams = skillDirs ? dialect.nativeSkillDirs?.params?.(skillDirs) ?? null : null;
-  const callMeta = entryMeta || skillMeta ? { ...skillMeta, ...entryMeta } : null;
+  const callMeta = mergeAcpEntryMeta(skillMeta, entryMeta, eagerMcpMeta);
   const withEntryMeta = <T extends object>(params: T): T => (callMeta ? { ...params, _meta: callMeta } : params);
 
   const openNewSession = async (): Promise<void> => {
@@ -1273,6 +1277,27 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
 
 function metaRecord(meta: unknown): Readonly<Record<string, unknown>> | null {
   return meta && typeof meta === "object" && !Array.isArray(meta) ? (meta as Record<string, unknown>) : null;
+}
+
+/**
+ * Shallow-plus-namespace merge for ACP entry `_meta` records so two vendor
+ * extensions sharing one namespace (e.g. `_meta.antigravity.systemPrompt` and
+ * `_meta.antigravity.eagerMcpServers`) combine instead of overwriting.
+ */
+function mergeAcpEntryMeta(
+  ...parts: ReadonlyArray<Record<string, unknown> | null | undefined>
+): Record<string, unknown> | null {
+  let merged: Record<string, unknown> | null = null;
+  for (const part of parts) {
+    if (!part) continue;
+    merged ??= {};
+    for (const [key, value] of Object.entries(part)) {
+      const existing = metaRecord(merged[key]);
+      const incoming = metaRecord(value);
+      merged[key] = existing && incoming ? { ...existing, ...incoming } : value;
+    }
+  }
+  return merged;
 }
 
 function buildDaexLeaseMcpServers(

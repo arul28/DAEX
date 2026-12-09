@@ -54,11 +54,15 @@ function commandOutput(text: string): string {
 }
 
 /**
- * The whole file before and after a finished snippet edit, when the new
- * snippet occurs once in the file as it is now. `null` when it cannot be sure.
+ * The whole file before and after one or more non-overlapping finished snippet
+ * edits to `path`, when every hunk's new snippet occurs once in the file as it
+ * is now (and their spans do not overlap). `null` when it cannot be sure.
  */
-function placedEdit(path: string, oldText: string, newText: string): { oldText: string; newText: string } | null {
-  if (!newText.length || oldText === newText) return null;
+function placedEdits(
+  path: string,
+  hunks: readonly { oldText: string; newText: string }[],
+): { oldText: string; newText: string } | null {
+  if (!hunks.length) return null;
   let after: string;
   try {
     const stat = fs.statSync(path);
@@ -67,23 +71,65 @@ function placedEdit(path: string, oldText: string, newText: string): { oldText: 
   } catch {
     return null;
   }
-  const at = after.indexOf(newText);
-  if (at < 0 || after.indexOf(newText, at + 1) >= 0) return null;
-  return { oldText: `${after.slice(0, at)}${oldText}${after.slice(at + newText.length)}`, newText: after };
+  const located: Array<{ start: number; end: number; oldText: string }> = [];
+  for (const hunk of hunks) {
+    if (!hunk.newText.length || hunk.oldText === hunk.newText) return null;
+    const at = after.indexOf(hunk.newText);
+    if (at < 0 || after.indexOf(hunk.newText, at + 1) >= 0) return null;
+    located.push({ start: at, end: at + hunk.newText.length, oldText: hunk.oldText });
+  }
+  located.sort((left, right) => left.start - right.start);
+  for (let index = 1; index < located.length; index += 1) {
+    if (located[index]!.start < located[index - 1]!.end) return null;
+  }
+  let before = after;
+  for (let index = located.length - 1; index >= 0; index -= 1) {
+    const span = located[index]!;
+    before = `${before.slice(0, span.start)}${span.oldText}${before.slice(span.end)}`;
+  }
+  return { oldText: before, newText: after };
+}
+
+type DiffContent = Extract<AcpToolCallContent, { type: "diff" }>;
+
+/**
+ * Coalesce one or more diff hunks targeting the same file (`agy 1.5.22+`
+ * multi-hunk `edit_file` emits one `diff` item per hunk). `acpEventTranslator`
+ * keys file-change rows by path, so separate diff items for the same path would
+ * overwrite each other and drop earlier hunks.
+ */
+function fixPathDiffs(
+  hunks: readonly DiffContent[],
+  writtenContent: string | null,
+  finished: boolean,
+): DiffContent {
+  const first = hunks[0]!;
+  const path = first.path.replace(WINDOWS_URL_PATH, "$1");
+  if (hunks.length === 1) {
+    const created = first.oldText === null || first.oldText === undefined || first.oldText === "";
+    if (created) {
+      const newText = writtenContent ?? first.newText;
+      return path === first.path && newText === first.newText ? first : { ...first, path, newText };
+    }
+    const placed = finished ? placedEdits(path, [{ oldText: first.oldText ?? "", newText: first.newText }]) : null;
+    if (placed) return { ...first, path, ...placed };
+    return path === first.path ? first : { ...first, path };
+  }
+  const placed = finished
+    ? placedEdits(path, hunks.map((hunk) => ({ oldText: hunk.oldText ?? "", newText: hunk.newText })))
+    : null;
+  if (placed) return { ...first, path, ...placed };
+  // Preview or unplaceable multi-hunk edit: combine every hunk so none is lost.
+  return {
+    ...first,
+    path,
+    oldText: hunks.map((hunk) => hunk.oldText ?? "").join("\n...\n"),
+    newText: hunks.map((hunk) => hunk.newText).join("\n...\n"),
+  };
 }
 
 function fixContent(item: AcpToolCallContent, writtenContent: string | null, finished: boolean): AcpToolCallContent {
-  if (item.type === "diff") {
-    const path = item.path.replace(WINDOWS_URL_PATH, "$1");
-    const created = item.oldText === null || item.oldText === undefined || item.oldText === "";
-    if (created) {
-      const newText = writtenContent ?? item.newText;
-      return path === item.path && newText === item.newText ? item : { ...item, path, newText };
-    }
-    const placed = finished ? placedEdit(path, item.oldText ?? "", item.newText) : null;
-    if (placed) return { ...item, path, ...placed };
-    return path === item.path ? item : { ...item, path };
-  }
+  if (item.type === "diff") return fixPathDiffs([item], writtenContent, finished);
   if (item.type === "content" && item.content.type === "text") {
     const text = commandOutput(item.content.text);
     return text === item.content.text ? item : { ...item, content: { ...item.content, text } };
@@ -148,12 +194,38 @@ export function normalizeAntigravitySessionUpdate(raw: AcpSessionUpdate): AcpSes
   const isCommand = update.kind === "execute";
   const finished = update.status === "completed";
   let changed = false;
-  const content = update.content.map((item) => {
+  const diffsByPath = new Map<string, DiffContent[]>();
+  for (const item of update.content) {
+    if (item.type !== "diff") continue;
+    const normalizedPath = item.path.replace(WINDOWS_URL_PATH, "$1");
+    const bucket = diffsByPath.get(normalizedPath);
+    if (bucket) bucket.push(item);
+    else diffsByPath.set(normalizedPath, [item]);
+  }
+  const emittedPaths = new Set<string>();
+  const content: AcpToolCallContent[] = [];
+  for (const item of update.content) {
+    if (item.type === "diff") {
+      const normalizedPath = item.path.replace(WINDOWS_URL_PATH, "$1");
+      if (emittedPaths.has(normalizedPath)) {
+        changed = true;
+        continue;
+      }
+      emittedPaths.add(normalizedPath);
+      const group = diffsByPath.get(normalizedPath)!;
+      const next = fixPathDiffs(group, writtenContent, finished);
+      if (group.length > 1 || next !== item) changed = true;
+      content.push(next);
+      continue;
+    }
     // Command output is only rewritten on a command, never on other tools' text.
-    if (item.type === "content" && !isCommand) return item;
+    if (item.type === "content" && !isCommand) {
+      content.push(item);
+      continue;
+    }
     const next = fixContent(item, writtenContent, finished);
     if (next !== item) changed = true;
-    return next;
-  });
+    content.push(next);
+  }
   return changed ? { ...update, content } : update;
 }

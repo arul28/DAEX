@@ -113,6 +113,7 @@ export type ChatProviderForkDeps<
   /** The chat's live Pi runtime, started when there is none. */
   pi: { runtimeOf: (managed: TManaged) => Promise<{ sdk: PiSdkPooled }> };
   kimi: { ensureRuntime: (managed: TManaged) => Promise<{ session: AcpSession }> };
+  antigravity: { ensureRuntime: (managed: TManaged) => Promise<{ session: AcpSession }> };
 };
 
 export function createChatProviderFork<
@@ -160,11 +161,12 @@ export function createChatProviderFork<
   };
 
   /**
-   * Fork a Kimi chat's whole session with ACP `session/fork` and answer the
-   * new session's id. Kimi refuses while the source runs a turn.
+   * Fork an ACP chat's whole session (`kimi`, `antigravity` 1.5.23+) with
+   * standard ACP `session/fork` and answer the new session's id.
    */
-  const forkKimiSession = async (source: TManaged): Promise<string> => {
-    const acpRuntime = await deps.kimi.ensureRuntime(source);
+  const forkAcpSession = async (source: TManaged, provider: "kimi" | "antigravity"): Promise<string> => {
+    const label = provider === "kimi" ? "Kimi" : "Antigravity";
+    const acpRuntime = await deps[provider].ensureRuntime(source);
     const connection = acpRuntime.session.connection;
     const forked = await connection.request<{ sessionId?: string } | null>("session/fork", {
       sessionId: acpRuntime.session.sessionId,
@@ -172,12 +174,11 @@ export function createChatProviderFork<
       mcpServers: [],
     });
     const forkedId = typeof forked?.sessionId === "string" ? forked.sessionId.trim() : "";
-    if (!forkedId) throw new Error("Kimi did not return a session for the fork.");
-    // The fork opens live in the source chat's process, which then holds
-    // Kimi's session lock (2.3.0+); release it so the new chat's own process
-    // can resume it.
+    if (!forkedId) throw new Error(`${label} did not return a session for the fork.`);
+    // The fork opens live in the source chat's process; release it so the new
+    // chat's own session can resume it cleanly without holding an extra open slot.
     await connection.request("session/close", { sessionId: forkedId }, { timeoutMs: 10_000 }).catch((error: unknown) => {
-      logger.warn("agent_chat.kimi_fork_close_failed", {
+      logger.warn(`agent_chat.${provider}_fork_close_failed`, {
         sessionId: source.session.id,
         error: error instanceof Error ? error.message : String(error),
       });
@@ -366,10 +367,11 @@ export function createChatProviderFork<
         pointer = async (created) => seedPiForkPointer(created, forked);
         break;
       }
-      case "kimi": {
-        // Kimi forks only an idle session; each caller sends a mid-turn
+      case "kimi":
+      case "antigravity": {
+        // ACP `session/fork` forks an idle session; each caller sends a mid-turn
         // request away first.
-        const forkedId = await forkKimiSession(source);
+        const forkedId = await forkAcpSession(source, provider === "kimi" ? "kimi" : "antigravity");
         pointer = async (created) => {
           deps.seedForkedProviderPointer(created, { acpSessionId: forkedId });
         };

@@ -11,6 +11,7 @@
  * Every test has a deadline. A hang is a failure, not a slow pass.
  */
 
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -1709,6 +1710,31 @@ describe("permission round trip", () => {
       "Tool call",
     ]);
   });
+
+  it("surfaces Antigravity 1.5.25 autoReview escalation reason on permission cards", async () => {
+    let captured: ReturnType<typeof pendingPermissionToInputRequest> | null = null;
+    const bridge = createAcpPermissionBridge({
+      callbacks: {
+        onPermissionRequested: (pending) => {
+          captured = pendingPermissionToInputRequest({ pending, source: "ade", providerLabel: "Antigravity" });
+          pending.cancel();
+        },
+        onPermissionSettled: () => undefined,
+      },
+    });
+    await withDeadline("permission", bridge.handleRequest({
+      sessionId: "s",
+      toolCall: { toolCallId: "t", title: "Edit .env", kind: "edit", rawInput: { Path: "/repo/.env" } },
+      options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+      _meta: { antigravity: { autoReview: { trigger: "sensitive_path" } } },
+    }));
+    expect(captured?.description).toBe("Escalated from Auto (sensitive path) — Edit .env");
+    expect(captured?.providerMetadata).toMatchObject({
+      decisionReason: "Escalated from Auto (sensitive path)",
+      autoReview: { trigger: "sensitive_path" },
+      input: { Path: "/repo/.env" },
+    });
+  });
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2529,6 +2555,76 @@ describe("MCP injection", () => {
       },
     ]);
     expect(JSON.stringify(servers)).not.toContain("secret-tok");
+  });
+
+  it("deep-merges Antigravity systemPrompt and eagerMcpServers for DAEX HTTP leases on 1.5.26+", async () => {
+    const harness = makeHarness(acpDialectFor("antigravity"), {
+      agentCapabilities: {
+        loadSession: true,
+        mcpCapabilities: { http: true },
+        _meta: { antigravity: { systemPrompt: { append: true } } },
+      },
+    });
+    await withDeadline(
+      "open",
+      harness.open({
+        systemPromptAppend: "DAEX runtime note",
+        daexHttpMcpLeases: [{
+          name: "daex-cto",
+          url: "http://127.0.0.1:43123/mcp",
+          headers: { Authorization: "Bearer tok-123" },
+          stdioBridgeCommand: "/opt/daex/bin/daex",
+        }],
+      }),
+    );
+    const call = harness.agent.received.find((entry) => entry.method === ACP_METHOD.sessionNew);
+    const params = call?.params as { mcpServers: Array<Record<string, unknown>>; _meta?: Record<string, unknown> };
+    expect(params.mcpServers).toEqual([
+      {
+        type: "http",
+        name: "daex-cto",
+        url: "http://127.0.0.1:43123/mcp",
+        headers: [{ name: "Authorization", value: "Bearer tok-123" }],
+      },
+    ]);
+    expect(params._meta).toEqual({
+      antigravity: {
+        systemPrompt: { append: "DAEX runtime note" },
+        eagerMcpServers: ["daex-cto"],
+      },
+    });
+  });
+
+  it("coalesces multi-hunk Antigravity 1.5.22+ edit_file diffs on the same path without dropping hunks", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-agy-multihunk-"));
+    try {
+      const target = path.join(dir, "sample.ts");
+      fs.writeFileSync(target, "const a = 10;\nconst keep = true;\nconst b = 20;\n", "utf8");
+      const normalize = acpDialectFor("antigravity").normalizeSessionUpdate!;
+      const translator = createAcpEventTranslator();
+      translator.beginTurn("turn-1");
+
+      const update: AcpSessionUpdate = {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "edit-1",
+        status: "completed",
+        kind: "edit",
+        content: [
+          { type: "diff", path: target, oldText: "const a = 1;", newText: "const a = 10;" },
+          { type: "diff", path: target, oldText: "const b = 2;", newText: "const b = 20;" },
+        ],
+      };
+      const events = translator.translate(normalize(update));
+      const fileEvents = events.filter((event) => event.type === "file_change");
+      expect(fileEvents).toHaveLength(1);
+      const diff = (fileEvents[0] as Extract<AgentChatEvent, { type: "file_change" }>).diff ?? "";
+      expect(diff).toContain("-const a = 1;");
+      expect(diff).toContain("+const a = 10;");
+      expect(diff).toContain("-const b = 2;");
+      expect(diff).toContain("+const b = 20;");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

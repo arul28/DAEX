@@ -44535,18 +44535,20 @@ export function createAgentChatService(args: {
       }
       return [];
     })();
-    // Antigravity's web MCP servers: DAEX's MCP registry remote servers now
-    // travel directly over ACP `session/new` via `daex mcp stdio-bridge`
-    // (including OAuth-authenticated HTTP and SSE servers, with no secrets on
-    // disk). Sync only non-registry embedder HTTP servers into
-    // `.agents/mcp_config.json` (which also cleans up any stale DAEX-owned
-    // registry entries left there from earlier versions).
+    // Antigravity 1.5.26+ advertises `mcpCapabilities.http` in default
+    // single-process mode, so all HTTP MCP servers (registry, DAEX leases, and
+    // non-registry caller servers) travel directly over ACP `session/new`
+    // (SSE servers bridge via `daex mcp stdio-bridge`). Pass `servers: null`
+    // here only to clean up any stale DAEX-owned entries written into
+    // `.agents/mcp_config.json` by earlier versions so servers are not loaded
+    // twice (Antigravity terminals still sync `.agents/mcp_config.json` via
+    // `trackedCliUserMcp.ts`).
     if (provider === "antigravity" && !managed.session.sideChatParentSessionId) {
       try {
         const synced = await syncLaneMcpFile({
           provider: "antigravity",
           folder: managed.laneWorktreePath,
-          servers: managed.session.mcpServers ?? null,
+          servers: null,
         });
         const notice = antigravityWorkspaceMcpNotice(synced);
         if (notice && antigravityWorkspaceMcpNoticeBySession.get(managed.session.id) !== notice) {
@@ -63555,6 +63557,7 @@ export function createAgentChatService(args: {
         : await startPiRuntime(managed)),
     },
     kimi: { ensureRuntime: (managed) => ensureAcpSessionRuntime(managed) },
+    antigravity: { ensureRuntime: (managed) => ensureAcpSessionRuntime(managed) },
   });
 
   /** A handoff's own words for a provider fork the table refused. */
@@ -97485,11 +97488,18 @@ export function createAgentChatService(args: {
           if (subagent.agentId) ownIds.add(subagent.agentId);
         }
       }
+      const parentAcpSessionId = managed?.runtime?.kind === "acp"
+        ? managed.runtime.session.sessionId
+        : readPersistedState(normalizedSessionId)?.acpSessionId ?? null;
       for (const id of new Set(requestedIds.filter((value) => ownIds.has(value)))) {
         if (signal?.aborted) break;
         let transcript: AgentChatSubagentTranscriptMessage[];
         try {
-          transcript = await storedAcpTranscript({ subagentId: id, ...(signal ? { signal } : {}) });
+          transcript = await storedAcpTranscript({
+            subagentId: id,
+            ...(parentAcpSessionId ? { parentSessionId: parentAcpSessionId } : {}),
+            ...(signal ? { signal } : {}),
+          });
         } catch (error) {
           logger.warn("agent_chat.acp_subagent_transcript_failed", {
             sessionId: normalizedSessionId,
