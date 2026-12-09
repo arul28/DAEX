@@ -26,7 +26,7 @@ import { startCloudUpdate } from "../src/cloud/updates";
 import { failUnjoinedLaunches, MACHINE_LAUNCH_MIN_VERSION_SETTING } from "../src/cloud/launches";
 import { CLOUD_BOT_LAUNCH_MIN_VERSION_SETTING, CLOUD_BOT_QUEUE_ASKS_PER_ACCOUNT_DAY, CLOUD_EVENT_WAKE_FILTER_CHECKS_PER_ACCOUNT_DAY } from "../src/cloud/contract";
 import { createComputerProvider } from "../src/cloud/computerProvider";
-import { markMacDeleteAfterSave } from "../src/cloud/macProvider";
+import { bootMac, markMacDeleteAfterSave } from "../src/cloud/macProvider";
 import { chargeSignInWait } from "../src/cloud/signInWait";
 import { blockAccount, enforceBlockOnComputer } from "../src/cloud/safety";
 import { ACCOUNT_BLOCKED_MESSAGE } from "../src/cloud/blocks";
@@ -2589,6 +2589,143 @@ describe("ADE Cloud automatic updates", () => {
     expect(await second.json()).toMatchObject({ wake: { state: "waking" } });
     expect(providerCalls(harness, /POST .*\/update$/)).toHaveLength(1);
     expect(providerCalls(harness, /POST .*\/exec$/)).toHaveLength(0);
+  });
+
+  it("reconciles a 524 timeout during wake-update when getInstance confirms updating, preserving update state and free window", async () => {
+    seedAccount(harness, OWNER);
+    seedComputer(harness, { status: "sleeping", awake_since: null, template_version: "ade@60", channel: "beta" });
+    provide(harness, INSTANCE, "updating");
+    for (const [key, value] of [["template_version_beta", "ade@70"], ["auto_update_beta", "ade@70"]]) {
+      harness.insert("cloud_settings", { key, value, updated_at: NOW });
+    }
+    harness.net.once.push({ match: /POST .*\/update$/, reply: harness.net.reply({ error: { code: "http_524", message: "timeout" } }, 524) });
+
+    const startRes = await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/start`, {});
+    expect(startRes.status).toBe(200);
+    expect(await startRes.json()).toEqual({ status: "updating" });
+    expect(computer(harness)).toMatchObject({
+      status: "updating",
+      template_version: "ade@70",
+      previous_template: "ade@60",
+      update_state: "updating",
+      update_reason: "wake",
+    });
+    expect(Number(computer(harness).awake_since)).toBeGreaterThan(NOW);
+  });
+
+  it("closing a wake-update free window via /booted before provider.updateInstance returns never reopens the free window", async () => {
+    seedAccount(harness, OWNER);
+    seedComputer(harness, { status: "sleeping", awake_since: null, template_version: "ade@60", channel: "beta" });
+    provide(harness, INSTANCE, "sleeping");
+    const row = computer(harness) as unknown as ComputerRow;
+    const bootedAt = NOW + 30_000;
+    const provider = {
+      updateInstance: async () => {
+        clock = bootedAt;
+        const bootRes = await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/booted`, { adeVersion: "1.2.143-beta.1", features: ["chat_queue"] });
+        expect(bootRes.status).toBe(200);
+        return "running";
+      },
+    };
+    await startCloudUpdate(harness.env, provider, row, { reason: "wake", target: "ade@70", expectsReport: true, now: NOW });
+    expect(computer(harness)).toMatchObject({
+      status: "running",
+      update_state: null,
+      awake_since: bootedAt,
+      free_wake_until: bootedAt,
+    });
+  });
+
+  it("promotes a resting Stable Linux computer to Beta on wake and syncs Pricing v3 rate when /booted closes the free window", async () => {
+    Object.assign(harness.env, { GRAVITY_API_KEY: "gravity-key", GRAVITY_ADS: "all", PRICING_V3: "all", GRAVITY_CARDS: "all" });
+    seedAccount(harness, OWNER, { plan: "paid", paid_plan: "pro", included_milli: 600_000, stripe_customer_id: "cus_1", stripe_subscription_id: "sub_1", stripe_status: "active" });
+    harness.insert("cloud_sponsored_consent", { user_id: OWNER, consent: "granted", email_hash: "e".repeat(64), decided_at: NOW - DAY, notice_seen_at: NOW - DAY });
+    seedComputer(harness, {
+      status: "sleeping",
+      awake_since: null,
+      cpu: 4,
+      memory_gb: 8,
+      type: "default",
+      multiplier_milli: 1000,
+      template_version: "ade@60",
+      channel: "stable",
+    });
+    provide(harness, INSTANCE, "sleeping");
+    for (const [key, value] of [
+      ["gravity_ads", "all"],
+      ["pricing_v3", "all"],
+      ["template_version_stable", "ade@60"],
+      ["auto_update_stable", "ade@60"],
+      ["template_version_beta", "ade@70"],
+      ["auto_update_beta", "ade@70"],
+    ]) {
+      harness.insert("cloud_settings", { key, value, updated_at: NOW });
+    }
+    harness.insert("machines", { user_id: OWNER, machine_key: "mk-beta-desk", update_track: "beta", last_seen_at: NOW });
+    // Active Pricing v3 ad proof on this computer (e.g. from the person's wake): 20% off Medium (1000 -> 800).
+    harness.insert("cloud_ad_targets", { target: INSTANCE, user_id: OWNER, proof_at: NOW, updated_at: NOW });
+    harness.net.once.push({ match: /POST .*\/update$/, reply: harness.net.reply({ status: "updating" }) });
+
+    const startRes = await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/start`, {});
+    expect(startRes.status).toBe(200);
+    expect(computer(harness)).toMatchObject({ channel: "beta", template_version: "ade@70", update_state: "updating", update_reason: "wake" });
+
+    clock = NOW + 60_000;
+    const bootRes = await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/booted`, { adeVersion: "1.2.143-beta.1", features: ["chat_queue"] });
+    expect(bootRes.status).toBe(200);
+    expect(computer(harness)).toMatchObject({ update_state: null, awake_since: clock, multiplier_milli: 800, ad_full_milli: 1000 });
+  });
+
+  it("bootMac follows the account's Beta track and passes ADE_CLOUD_CHANNEL and mac_min_version_beta to NoMac", async () => {
+    Object.assign(harness.env, { NOMAC_API_KEY: "nmk_test", MAC_COMPUTERS: "all" });
+    const macId = "mac0123456789abcdef0123456789abcdef";
+    seedAccount(harness, OWNER);
+    seedComputer(harness, {
+      instance_id: macId,
+      provider: "nomac",
+      os: "mac",
+      type: "mac",
+      status: "starting",
+      channel: "stable",
+      mac_session_id: "ses_mac_1",
+      mac_state: "starting",
+    });
+    harness.insert("machines", { user_id: OWNER, machine_key: "mk-beta-mac", update_track: "beta", last_seen_at: NOW });
+    harness.insert("cloud_settings", { key: "mac_min_version_beta", value: "1.2.143-beta.1", updated_at: NOW });
+    let jobEnv: Record<string, string> | null = null;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.includes("/mac/sessions/ses_mac_1/jobs")) {
+        const parsed = JSON.parse(String(init?.body ?? "{}")) as { env?: Record<string, string> };
+        jobEnv = parsed.env ?? null;
+        return new Response(JSON.stringify({ job: { id: "job_1", state: "completed", exit_code: 0 } }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return harness.net.fetchStub(input, init);
+    });
+
+    const row = computer(harness, macId) as unknown as ComputerRow;
+    expect(await bootMac(harness.env, row, "ses_mac_1", NOW)).toBe("booted");
+    expect(computer(harness, macId)).toMatchObject({ channel: "beta" });
+    expect(jobEnv).toMatchObject({ ADE_CLOUD_CHANNEL: "beta", ADE_MIN_VERSION: "1.2.143-beta.1" });
+  });
+
+  it("cron finishes starting a stranded sleeping wake-update inside its window", async () => {
+    seedAccount(harness, OWNER);
+    seedComputer(harness, {
+      status: "sleeping",
+      awake_since: null,
+      template_version: "ade@70",
+      previous_template: "ade@60",
+      update_state: "updating",
+      update_reason: "wake",
+      update_started_at: NOW - 60_000,
+    });
+    provide(harness, INSTANCE, "sleeping");
+
+    await harness.tick();
+    expect(providerCalls(harness, /POST .*\/start$/)).toHaveLength(1);
+    expect(computer(harness)).toMatchObject({ status: "running", update_state: "updating", update_reason: "wake" });
+    expect(Number(computer(harness).awake_since)).toBeGreaterThan(NOW);
   });
 });
 

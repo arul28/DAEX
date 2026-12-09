@@ -233,13 +233,17 @@ NoMac, everything else to Agent 37. Contract shapes: `CloudMacOffer`,
   with no push. A session DAEX stopped itself (`mac_stopped_session_id`,
   written with the stop) never reads as a failed start, whenever NoMac
   reports its end.
-- **Updates and the screen.** A session's brain starts at once on the
-  drive's DAEX; only a build below `ADE_MIN_VERSION` (the server's floor) is
-  updated first. The channel's newer build is noted at start and installed at
-  the brain's first idle moment (no chat turn, launch or terminal work, no
-  chat waiting on the person): the brain stops itself and the drive's
-  supervisor installs it before the next brain starts (forward only,
-  bounded; `updateIfBehind` in `cloudComputerReports.ts`). Each release also
+- **Updates and the screen.** Before starting the brain on each session, the
+  drive's supervisor updates DAEX to the newer of the channel feed (selected by
+  `ADE_CLOUD_CHANNEL` from `bootMac` after `followAccountTrack`, falling back
+  to the running build's channel) and `ADE_MIN_VERSION` (`mac_min_version_<channel>`,
+  which `promote-template.mjs` advances alongside Linux promotions so older
+  drives update on their next wake too), bounded by `DAEX_UPDATE_SECONDS` /
+  `DAEX_UPDATE_APPLY_SECONDS`. If that startup update fails or times out, the
+  brain starts on the drive's existing build and retries once at an idle moment
+  (no chat turn, launch or terminal work, no chat waiting on the person): the
+  brain stops itself and the supervisor installs it before the next brain
+  starts (`updateIfBehind` in `cloudComputerReports.ts`). Each release also
   rebuilds its channel's template drive (`cloud-template.yml`), so a new Mac
   lane usually has nothing to update. The start grants the brain Screen Recording and
   Accessibility, so `daex screen` drives the Mac's own screen (including real
@@ -2201,18 +2205,22 @@ agents are baked into `/opt/ade-tools`; others download into
 
 ## Updates
 
-Cloud computers update themselves (image and DAEX) only when idle
-(`updates.ts`): before sleeping, the keep-awake loop asks
-`GET /cloud/instances/:id/update-check`. Only a tested image
-(`auto_update_<channel>`); a computer follows the track of the app that made it.
+Cloud computers update themselves (image and DAEX) on wake when resting
+(`reason: "wake"`, `wakeOrUpdateComputer` in `routes.ts`) and when idle
+(`reason: "idle"`, `GET /cloud/instances/:id/update-check` before sleeping in
+the keep-awake loop). Only a tested image (`auto_update_<channel>`) is used
+automatically; a computer follows the track of the app that made it.
 While one of the person's own computers is on Beta (`machines.update_track`, its
 heartbeat), every cloud computer is made on Beta, whatever started it, and a
-Stable one moves to Beta at its next idle check (`accountOnBeta`,
+Stable one moves to Beta on its next wake or idle check (`accountOnBeta`,
 `followAccountTrack`); it never moves back.
 Each brain start posts `POST /cloud/instances/:id/booted`; no report in 15
-minutes rolls back once to `previous_template`. Automatic updates use a free
-window, not the person's credits. Clients show "Updates itself when idle",
-"Updating…" or "Update failed" with Retry.
+minutes rolls back once to `previous_template`. Automatic updates ride a free
+window until `/booted` closes it (syncing Pricing v3 rates when metering
+begins), never billing credits for the update itself; wake-updates count as
+real use and stay awake after boot (`sleepWhenIdle: false`). Clients show
+"Updates itself when idle", "Updating…" (or "Updating and waking the computer…"),
+or "Update failed" with Retry.
 
 ### The status menu
 

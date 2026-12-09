@@ -11,7 +11,8 @@ enum CloudLanePower: Equatable {
 
   /// The mark's words (`cloudLanePowerText`). A DAEX Cloud Mac never sleeps:
   /// it stops (only its drive is kept) and starts again, or waits for a free Mac.
-  func text(macPhase: CloudMacPhase?) -> String {
+  func text(macPhase: CloudMacPhase?, updating: Bool = false) -> String {
+    if self == .waking && updating { return "Updating" }
     guard let macPhase else {
       switch self {
       case .awake: return "Awake"
@@ -206,7 +207,8 @@ func cloudLaneStatusModel(
   // Its state, with the setup: a computer that is on but still cloning is not ready yet.
   let shownSetup = power == .awake || power == .waking ? setup : nil
   let unavailable = instance?.unavailable
-  let powerWord = unavailable != nil ? CloudMacWords.unavailableLabel : power.text(macPhase: macPhase)
+  let updating = instance?.isUpdating == true
+  let powerWord = unavailable != nil ? CloudMacWords.unavailableLabel : power.text(macPhase: macPhase, updating: updating)
   let stateText = shownSetup != nil ? "Setting up" : power == .waking ? "\(powerWord)…" : powerWord
 
   var alerts: [CloudLaneStatusLine] = []

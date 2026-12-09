@@ -161,25 +161,38 @@ export function automaticUpdatesOn(targets: CloudUpdateTargets, channel: CloudUp
  * Whether the computer should update itself now: behind an allowed image it
  * never failed on, with no update or rollback in flight, and not inside the
  * hour after an automatic try the provider refused (`update_started_at` is
- * set in all three; a settled update clears it). The idle step and the cron
- * both ask this, so neither retries a failing update every time it runs.
+ * set in all three; a settled update clears it). The idle step, `update-check`,
+ * and `wakeOrUpdateComputer` all ask this, so none retries a failing update
+ * every time it runs.
  */
 /** The `template_version` of a DAEX Cloud Mac: it has no image, its drive brings its own DAEX (`infra/ade-cloud-mac/`). */
 export const MAC_TEMPLATE_VERSION = "mac";
 const hasNoImage = (computer: Pick<ComputerRow, "provider">): boolean => computer.provider === "nomac";
+
+/** The allowed automatic target image for `computer` when it should update itself now, or null. */
+export function automaticUpdateTarget(
+  computer: Pick<ComputerRow, "channel" | "template_version" | "update_failed_template" | "update_state" | "update_started_at" | "provider">,
+  targets: CloudUpdateTargets,
+  now: number,
+): string | null {
+  if (hasNoImage(computer)) return null;
+  const target = automaticTemplate(targets, channelOfComputer(computer));
+  if (
+    target == null
+    || computer.update_state === "updating"
+    || (computer.update_started_at != null && now - computer.update_started_at < AUTO_RETRY_AFTER_MS)
+    || computer.template_version === target
+    || computer.update_failed_template === target
+  ) return null;
+  return target;
+}
 
 export function isBehindAutomatic(
   computer: Pick<ComputerRow, "channel" | "template_version" | "update_failed_template" | "update_state" | "update_started_at" | "provider">,
   targets: CloudUpdateTargets,
   now: number,
 ): boolean {
-  if (hasNoImage(computer)) return false;
-  const target = automaticTemplate(targets, channelOfComputer(computer));
-  return target != null
-    && computer.update_state !== "updating"
-    && (computer.update_started_at == null || now - computer.update_started_at >= AUTO_RETRY_AFTER_MS)
-    && computer.template_version !== target
-    && computer.update_failed_template !== target;
+  return automaticUpdateTarget(computer, targets, now) != null;
 }
 
 function updateStateOf(computer: Pick<ComputerRow, "update_state">): CloudUpdateState | null {
@@ -234,7 +247,7 @@ function freeWindowStatements(
   status: string,
   now: number,
   freeUntil = now + UPDATE_FREE_WINDOW_MS,
-  options?: { countAsUse?: boolean },
+  options?: { countAsUse?: boolean; requireUpdatingAt?: number },
 ): D1PreparedStatement[] {
   const guard = statusGuard(computer);
   const meteredNow = computer.awake_since != null && computer.awake_since <= now;
@@ -258,13 +271,17 @@ function freeWindowStatements(
   computer.delete_warned_7d_at = warned7d;
   computer.delete_warned_1d_at = warned1d;
   computer.cold_storage = 0;
+  const requireUpdating = options?.requireUpdatingAt != null;
   return [
     ...closing,
     env.DB.prepare(`
       update cloud_computers set status = ?, status_changed_at = ?, awake_since = ?, last_awake_at = ?,
         free_wake_started_at = ?, free_wake_until = ?, delete_warned_7d_at = ?, delete_warned_1d_at = ?, cold_storage = 0
-      where instance_id = ?
-    `).bind(status, now, freeUntil, lastAwakeAt, freeStart, freeUntil, warned7d, warned1d, computer.instance_id),
+      where instance_id = ?${requireUpdating ? " and update_state = 'updating' and update_started_at = ?" : ""}
+    `).bind(
+      status, now, freeUntil, lastAwakeAt, freeStart, freeUntil, warned7d, warned1d, computer.instance_id,
+      ...(requireUpdating ? [options!.requireUpdatingAt!] : []),
+    ),
     // The update boots it: its lanes may change after, so its rest backups are not current.
     clearBackupRestStatement(env, computer.instance_id),
   ];
@@ -286,9 +303,27 @@ export function updateBootStatements(env: CloudEnv, computer: ComputerRow, statu
   const windowEnd = computer.update_started_at + UPDATE_FREE_WINDOW_MS;
   if (now >= windowEnd) return null;
   return [
-    ...freeWindowStatements(env, computer, status, now, windowEnd, { countAsUse: computer.update_reason === "wake" }),
+    ...freeWindowStatements(env, computer, status, now, windowEnd, {
+      countAsUse: computer.update_reason === "wake",
+      requireUpdatingAt: computer.update_started_at,
+    }),
     powerLogStatement(env, computer, "wake", "update_boot", now),
   ];
+}
+
+/**
+ * Applies `updateBootStatements` when the update is still in flight; returns
+ * `true` if the guarded `cloud_computers` row update landed (so the free window
+ * opened), or `false` if no update window applied or `/booted` already settled
+ * the update before this write ran.
+ */
+export async function applyUpdateBootStatements(env: CloudEnv, computer: ComputerRow, status: string, now: number): Promise<boolean> {
+  const statements = updateBootStatements(env, computer, status, now);
+  if (!statements?.length) return false;
+  // `freeWindowStatements` emits `[...closing, updateCloudComputers, clearBackupRest]`, followed by `powerLogStatement`.
+  const updateIndex = statements.length - 3;
+  const results = await env.DB.batch(statements);
+  return (results[updateIndex]?.meta?.changes ?? 0) === 1;
 }
 
 /** After the provider took the update: the status, the meter and the power log. */
@@ -320,7 +355,7 @@ export class CloudUpdateInProgressError extends Error {
  */
 export async function startCloudUpdate(
   env: CloudEnv,
-  provider: Pick<CloudProvider, "updateInstance">,
+  provider: Pick<CloudProvider, "updateInstance"> & Partial<Pick<CloudProvider, "getInstance">>,
   computer: ComputerRow,
   args: { reason: Exclude<CloudUpdateReason, "rollback">; target: string; expectsReport: boolean; now: number },
 ): Promise<{ status: string; templateVersion: string }> {
@@ -333,46 +368,64 @@ export async function startCloudUpdate(
   `).bind(target, now, reason, expects, computer.instance_id).run();
   if (claimed.meta.changes !== 1) throw new CloudUpdateInProgressError();
   const before = { ...computer };
-  // An automatic update of an awake computer writes its power log and opens
-  // its free window before the provider is asked, which can take minutes: the
-  // idle update runs past the request that asked for it, and a Worker's
-  // `waitUntil` doesn't wait that long. A failure below takes them back.
-  const early = AUTOMATIC_REASONS.has(reason) && isMeteredStatus(computer.status);
+  // An automatic update of an awake computer — or a wake-triggered update of a
+  // resting computer — writes its status (`updating`), power log, and free
+  // window before the provider is asked, which can take minutes: concurrent
+  // wakes immediately see `status = 'updating'`, a boot report that lands
+  // before the provider answers can close the window cleanly, and a Worker's
+  // `waitUntil` doesn't need to outlive the provider call. A refusal below
+  // takes them back.
+  const early = AUTOMATIC_REASONS.has(reason) && (isMeteredStatus(computer.status) || reason === "wake");
   let earlyWritten = false;
   let status: string;
   try {
     if (early) {
       await env.DB.batch([
-        ...freeWindowStatements(env, computer, "updating", now),
+        ...freeWindowStatements(env, computer, "updating", now, undefined, { countAsUse: reason === "wake" }),
         powerLogStatement(env, computer, "update", `update_${reason}`, now),
       ]);
       earlyWritten = true;
     }
     status = await provider.updateInstance(computer.instance_id, target);
   } catch (error) {
-    // Nothing moved: the row reads as before, except that an automatic try
-    // waits an hour (its start time), and a finished rollback's reason gives
-    // way to this try's, so the time can't read as a rollback in flight.
-    const automatic = reason !== "manual";
-    await env.DB.batch([
-      ...(earlyWritten ? undoEarlyStartStatements(env, before, computer, reason, now) : []),
-      env.DB.prepare(`
-        update cloud_computers set template_version = ?, previous_template = ?, update_state = ?, update_started_at = ?,
-          update_reason = ?, update_error = ?, update_expects_report = ?
-        where instance_id = ? and update_state = 'updating' and update_started_at = ?
-      `).bind(
-        before.template_version, before.previous_template, before.update_state,
-        automatic ? now : before.update_started_at,
-        automatic && before.update_reason === "rollback" ? reason : before.update_reason,
-        before.update_error, before.update_expects_report ?? null,
-        computer.instance_id, now,
-      ),
-    ]);
-    if (early) Object.assign(computer, before, earlyWritten ? restoredMeter(before, now) : {});
-    if (automatic) {
-      reportCloudFailure("cloud.auto_update_start_failed", { instanceId: computer.instance_id, reason, code: error instanceof CloudProviderError ? error.code : "unknown" });
+    // Reconcile Cloudflare 524 / request timeout before rolling back D1: if the
+    // provider already accepted the update, keep the claim, target, and free window.
+    const originTimeout = error instanceof CloudProviderError && (error.status === 524 || error.code === "timeout");
+    const seen = originTimeout && provider.getInstance
+      ? await provider.getInstance(computer.instance_id).catch(() => null)
+      : null;
+    const acceptedOnTimeout = seen != null && (
+      seen.status === "updating"
+      || (!isMeteredStatus(before.status) && (seen.status === "running" || seen.status === "starting" || seen.status === "waking"))
+    );
+    if (acceptedOnTimeout) {
+      logCloud("cloud.update_origin_timeout_accepted", { instanceId: computer.instance_id, reason, providerStatus: seen.status });
+      status = seen.status;
+    } else {
+      // Nothing moved: the row reads as before, except that an automatic try
+      // waits an hour (its start time), and a finished rollback's reason gives
+      // way to this try's, so the time can't read as a rollback in flight.
+      const automatic = reason !== "manual";
+      await env.DB.batch([
+        ...(earlyWritten ? undoEarlyStartStatements(env, before, computer, reason, now) : []),
+        env.DB.prepare(`
+          update cloud_computers set template_version = ?, previous_template = ?, update_state = ?, update_started_at = ?,
+            update_reason = ?, update_error = ?, update_expects_report = ?
+          where instance_id = ? and update_state = 'updating' and update_started_at = ?
+        `).bind(
+          before.template_version, before.previous_template, before.update_state,
+          automatic ? now : before.update_started_at,
+          automatic && before.update_reason === "rollback" ? reason : before.update_reason,
+          before.update_error, before.update_expects_report ?? null,
+          computer.instance_id, now,
+        ),
+      ]);
+      if (early) Object.assign(computer, before, earlyWritten ? restoredMeter(before, now) : {});
+      if (automatic) {
+        reportCloudFailure("cloud.auto_update_start_failed", { instanceId: computer.instance_id, reason, code: error instanceof CloudProviderError ? error.code : "unknown" });
+      }
+      throw error;
     }
-    throw error;
   }
   computer.previous_template = computer.template_version;
   computer.template_version = target;
@@ -431,10 +484,12 @@ function undoEarlyStartStatements(env: CloudEnv, before: ComputerRow, early: Com
     env.DB.prepare(`
       update cloud_computers set status = case when status = 'updating' then ? else status end,
         status_changed_at = case when status = 'updating' then ? else status_changed_at end,
-        awake_since = ?, free_wake_started_at = ?, free_wake_until = ?, last_awake_at = ?
+        awake_since = ?, free_wake_started_at = ?, free_wake_until = ?, last_awake_at = ?,
+        delete_warned_7d_at = ?, delete_warned_1d_at = ?
       where instance_id = ? and update_state = 'updating' and update_started_at = ? and awake_since = ? and free_wake_until = ?
     `).bind(
       before.status, before.status_changed_at, meter.awake_since, meter.free_wake_started_at, meter.free_wake_until, meter.last_awake_at,
+      before.delete_warned_7d_at, before.delete_warned_1d_at,
       before.instance_id, now, early.awake_since, early.free_wake_until,
     ),
   ];
@@ -552,11 +607,14 @@ function reportClockStart(computer: ComputerRow): number {
  * statuses.
  * An update awake 15 minutes with no boot report fails and rolls back once;
  *    a rollback with no report is left failed and never looped on.
+ * A wake-triggered update that the provider left asleep (e.g. a `waitUntil`
+ *    ended before the follow-up start ran) is started here so it never stays
+ *    stranded asleep.
  * A resting computer is not updated here: that would wake it for free.
  */
 export async function runCloudAutoUpdates(
   env: CloudEnv,
-  provider: Pick<CloudProvider, "updateInstance">,
+  provider: Pick<CloudProvider, "updateInstance"> & Partial<Pick<CloudProvider, "startInstance">>,
   computers: ComputerRow[],
   now: number,
 ): Promise<void> {
@@ -565,9 +623,16 @@ export async function runCloudAutoUpdates(
     && (computer.update_state === "updating" || (computer.update_state === "failed" && computer.update_reason === "rollback")));
   const targets = await readUpdateTargets(env);
 
-  // Asleep or stopped: it reports when it next boots.
-  const timedOut = waiting.filter((computer) => isMeteredStatus(computer.status) && now - reportClockStart(computer) >= UPDATE_BOOT_REPORT_MS);
-  for (const computer of timedOut.slice(0, UPDATE_TIMEOUTS_PER_TICK)) {
+  // Asleep or stopped: non-wake updates report when they next boot; wake-updates
+  // left asleep past the free window fail/roll back rather than staying stuck.
+  const timedOut = waiting.filter((computer) =>
+    (isMeteredStatus(computer.status) && now - reportClockStart(computer) >= UPDATE_BOOT_REPORT_MS)
+    || (computer.update_state === "updating" && computer.update_reason === "wake"
+      && (computer.status === "sleeping" || computer.status === "stopped")
+      && now - computer.update_started_at! >= UPDATE_FREE_WINDOW_MS));
+  let budget = UPDATE_TIMEOUTS_PER_TICK;
+  for (const computer of timedOut.slice(0, budget)) {
+    budget -= 1;
     try {
       if (computer.update_state === "updating") {
         await failUpdate(env, provider, computer, targets, now);
@@ -580,7 +645,30 @@ export async function runCloudAutoUpdates(
       reportCloudFailure("cloud.update_check_failed", { instanceId: computer.instance_id, message: error instanceof Error ? error.message : "unknown" });
     }
   }
-  // No update while it rests: an update would wake it for free. It updates at its own idle
-  // step after its next real wake (`reason: "idle"`).
-
+  // A wake-triggered update that the provider left asleep (e.g. after a
+  // `waitUntil` cut before the follow-up start): finish waking it inside its window.
+  if (provider.startInstance && budget > 0) {
+    const strandedWake = waiting.filter((computer) =>
+      computer.update_state === "updating" && computer.update_reason === "wake"
+      && (computer.status === "sleeping" || computer.status === "stopped")
+      && now - computer.update_started_at! < UPDATE_FREE_WINDOW_MS);
+    for (const computer of strandedWake.slice(0, budget)) {
+      try {
+        const status = await provider.startInstance(computer.instance_id, "wake");
+        const applied = await applyUpdateBootStatements(env, computer, status, now);
+        if (!applied) {
+          const fallback = statusChangeStatements(env, computer, status, now, "wake");
+          if (fallback.length) await env.DB.batch(fallback);
+        }
+        logCloud("cloud.wake_update_cron_started", { instanceId: computer.instance_id, status });
+      } catch (error) {
+        reportCloudFailure("cloud.wake_update_cron_start_failed", {
+          instanceId: computer.instance_id,
+          code: error instanceof CloudProviderError ? error.code : "unknown",
+        });
+      }
+    }
+  }
+  // No update while it rests: an update would wake it for free. Resting computers
+  // update on their next real wake (`reason: "wake"`) or when idle (`reason: "idle"`).
 }

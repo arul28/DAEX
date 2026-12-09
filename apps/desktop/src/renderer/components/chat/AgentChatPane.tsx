@@ -646,7 +646,7 @@ import { prepareDeviceHeldForSend } from "./deviceHeldSend";
 import { newClientSendId, queuedMessageOpen } from "../../../shared/adeCloud/chatQueue";
 import { adeCloudQueueHoldsMessage, markAdeCloudQueuedMessageDelivered, noteAdeCloudQueuedSend, peekNewComputerSize, pickNewComputerSize, useAdeCloudChatQueue, useNewComputerSize } from "../../state/adeCloudChatQueue";
 import { CloudQueuedBubbleContext, CloudQueuedBubbleNoteContext, CloudQueuedMessages, draftWithPutBack } from "./CloudQueuedMessages";
-import { cloudQueueWaitLine, useCloudQueuedBubbles } from "./useCloudQueuedBubbles";
+import { cloudQueueWaitLine, cloudWakeWaitLabel, useCloudQueuedBubbles } from "./useCloudQueuedBubbles";
 import { chatMentionMenu } from "./chatMentionClientRows";
 import { restingMentionSnapshot } from "./cloudMentionSnapshotCache";
 import { cloudMentionSnapshotFiles } from "../../../shared/cloudMentionSnapshot";
@@ -26724,15 +26724,13 @@ export function AgentChatPane({
                         // contradicting the header popover with "Waking…".
                         wakingLabel={!cloudWakingSince && cloudQueueWait
                           ? cloudQueueWait.label
-                          : chatConnectionMark
-                            ? `Starting ${providerDisplayLabel(selectedSession?.provider, "the agent")}…`
-                            : chatCloudComputerUpdating
-                              ? "Updating and waking the computer…"
-                              : chatCloudComputerAwake
-                                ? "Computer is awake · connecting…"
-                                : chatCloudComputer?.os === "mac"
-                                  ? "Starting the Mac…"
-                                  : null}
+                          : cloudWakeWaitLabel({
+                              connected: Boolean(chatConnectionMark),
+                              computerUpdating: chatCloudComputerUpdating,
+                              computerAwake: chatCloudComputerAwake,
+                              isMac: chatCloudComputer?.os === "mac",
+                              agentLabel: providerDisplayLabel(selectedSession?.provider, "the agent"),
+                            })}
                         usageLimitResumeActive={usageLimitResume != null}
                         usageLimitResumeTurnId={usageLimitLive ? usageLimitResume?.turnId ?? null : null}
                         usageLimitResumeResetAtMs={usageLimitPausedResetAtMs}

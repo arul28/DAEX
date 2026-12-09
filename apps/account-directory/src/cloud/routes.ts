@@ -185,17 +185,17 @@ import { readCloudSettings, type CloudSettings } from "./settings";
 import {
   CloudUpdateInProgressError,
   MAC_TEMPLATE_VERSION,
+  applyUpdateBootStatements,
   automaticTemplate,
+  automaticUpdateTarget,
   accountOnBeta,
   channelOfComputer,
   channelTemplate,
   followAccountTrack,
-  isBehindAutomatic,
   readUpdateChannel,
   readUpdateTargets,
   recordBootReport,
   startCloudUpdate,
-  updateBootStatements,
   updateCheckOf,
   withUpdateFacts,
 } from "./updates";
@@ -1054,6 +1054,29 @@ async function startInstanceResilient(
 }
 
 /**
+ * Starts a computer that has an automatic update claimed while resting
+ * (e.g. provider swapped the image and left it asleep), keeping the free
+ * window if `/booted` hasn't already settled the update.
+ */
+async function finishRestingUpdateWake(
+  env: CloudEnv,
+  provider: CloudProvider,
+  computer: ComputerRow,
+  now: number,
+  wakeReason: string,
+): Promise<string> {
+  const status = await startInstanceResilient(provider, computer.instance_id, wakeReason);
+  const applied = await applyUpdateBootStatements(env, computer, status, now);
+  if (!applied) {
+    // Either non-metered (`starting`/`waking`) or `/booted` already settled the
+    // update before this start returned: record status on the fresh row.
+    const fresh = await ownedComputer(env, computer.user_id, computer.instance_id);
+    if (fresh) await recordStatus(env, fresh, status, now, wakeReason);
+  }
+  return status;
+}
+
+/**
  * Wakes a computer, updating a resting Linux computer to its channel's checked
  * automatic image (`auto_update_<channel>`) first when behind. Updating on
  * wake keeps computers current even if an older brain's idle updater could not
@@ -1068,46 +1091,48 @@ async function wakeOrUpdateComputer(
   now: number,
   wakeReason: string,
 ): Promise<{ status: string; updated: boolean }> {
-  // Already mid-update on the provider: don't issue a competing start against it.
-  if (computer.update_state === "updating" && computer.status === "updating") {
-    return { status: "updating", updated: true };
+  // Already mid-update: if coming up/running, don't issue a competing start;
+  // if left asleep after the provider swapped the image, finish booting it.
+  if (computer.update_state === "updating") {
+    if (AWAKE_OR_WAKING_STATUSES.has(computer.status)) {
+      return { status: computer.status, updated: true };
+    }
+    if (computer.status === "sleeping" || computer.status === "stopped") {
+      const status = await finishRestingUpdateWake(env, provider, computer, now, wakeReason);
+      return { status, updated: true };
+    }
   }
   const restingLinux = !isMacRow(computer) && (computer.status === "sleeping" || computer.status === "stopped");
   if (restingLinux) {
     await followAccountTrack(env, computer, now);
     const targets = await readUpdateTargets(env);
-    if (isBehindAutomatic(computer, targets, now)) {
-      const target = automaticTemplate(targets, channelOfComputer(computer));
-      if (target) {
-        try {
-          const started = await startCloudUpdate(env, provider, computer, { reason: "wake", target, expectsReport: true, now });
-          let status = started.status;
-          // Some providers swap the image while leaving a sleeping instance asleep:
-          // start it right away so this wake actually boots it, keeping the free window.
-          if (!isMeteredStatus(status) && status !== "starting" && status !== "waking") {
-            status = await startInstanceResilient(provider, computer.instance_id, wakeReason);
-            const bootStmts = updateBootStatements(env, computer, status, now);
-            if (bootStmts?.length) await env.DB.batch(bootStmts);
-            else await recordStatus(env, computer, status, now, wakeReason);
-          }
-          return { status, updated: true };
-        } catch (error) {
-          if (error instanceof CloudProviderError && error.code === "instance_suspended") throw error;
-          if (error instanceof CloudUpdateInProgressError || isOriginTimeoutError(error)) {
-            const seen = await provider.getInstance(computer.instance_id).catch(() => null);
-            if (seen && AWAKE_OR_WAKING_STATUSES.has(seen.status)) {
-              if (!(error instanceof CloudUpdateInProgressError)) {
-                await recordStatus(env, computer, seen.status, now, wakeReason);
-              }
-              return { status: seen.status, updated: seen.status === "updating" || error instanceof CloudUpdateInProgressError };
-            }
-          }
-          logCloud("cloud.wake_update_fallback", {
-            instanceId: computer.instance_id,
-            wakeReason,
-            code: error instanceof CloudProviderError ? error.code : error instanceof CloudUpdateInProgressError ? "update_in_progress" : "unknown",
-          });
+    const target = automaticUpdateTarget(computer, targets, now);
+    if (target) {
+      let started: { status: string; templateVersion: string } | null = null;
+      try {
+        started = await startCloudUpdate(env, provider, computer, { reason: "wake", target, expectsReport: true, now });
+      } catch (error) {
+        if (error instanceof CloudProviderError && error.code === "instance_suspended") throw error;
+        if (error instanceof CloudUpdateInProgressError) {
+          // Another concurrent wake already claimed the update: never issue a competing start.
+          const seen = await provider.getInstance(computer.instance_id).catch(() => null);
+          return { status: seen && AWAKE_OR_WAKING_STATUSES.has(seen.status) ? seen.status : "updating", updated: true };
         }
+        logCloud("cloud.wake_update_fallback", {
+          instanceId: computer.instance_id,
+          wakeReason,
+          code: error instanceof CloudProviderError ? error.code : "unknown",
+        });
+      }
+      if (started) {
+        let status = started.status;
+        // Some providers swap the image while leaving a sleeping instance asleep:
+        // start it right away outside the update fallback catch so a transient
+        // start failure never degrades into an unmetered fallback wake.
+        if (!isMeteredStatus(status) && status !== "starting" && status !== "waking") {
+          status = await finishRestingUpdateWake(env, provider, computer, now, wakeReason);
+        }
+        return { status, updated: true };
       }
     }
   }
@@ -1904,14 +1929,17 @@ async function handleUpdate(request: Request, env: CloudEnv, computer: ComputerR
   const targets = await readUpdateTargets(env);
   await followAccountTrack(env, computer, now);
   const channel = channelOfComputer(computer);
+  let templateVersion: string | null;
   if (reason === "idle") {
     // It restarts the computer, so only the computer can say it's safe.
     if (body.computerIdle !== true || computer.status !== "running") {
       return fail("computer_busy", "A computer updates itself only while it's idle.", 409);
     }
-    if (!isBehindAutomatic(computer, targets, now)) return json({ status: computer.status, templateVersion: computer.template_version, started: false });
+    templateVersion = automaticUpdateTarget(computer, targets, now);
+    if (!templateVersion) return json({ status: computer.status, templateVersion: computer.template_version, started: false });
+  } else {
+    templateVersion = channelTemplate(targets, channel);
   }
-  const templateVersion = reason === "idle" ? automaticTemplate(targets, channel) : channelTemplate(targets, channel);
   if (!templateVersion) {
     reportCloudFailure("cloud.update_refused_no_template_version", { userId: computer.user_id, instanceId: computer.instance_id, channel });
     return fail("template_unset", CANT_MAKE_COMPUTER_MESSAGE, 503);
@@ -2964,10 +2992,16 @@ function chatWakeFor(request: Request, env: CloudEnv, userId: string, provider: 
         return;
       }
       if (computer.update_state === "updating" && computer.update_reason === "wake") {
-        // Already waking via an image update: once running, ask it to drain in case
-        // its startup drain ran just before this message arrived; while still updating,
-        // the freshly booted brain drains the queue on start.
-        if (computer.status === "running" && !isMacRow(computer)) {
+        // Already waking via an image update: if left asleep after the provider
+        // swapped the image, finish booting it; if already running, ask it to
+        // drain in case its startup drain ran just before this message arrived;
+        // while still updating, the freshly booted brain drains on start.
+        if (computer.status === "sleeping" || computer.status === "stopped") {
+          const seen = await provider.getInstance(computer.instance_id).catch(() => null);
+          if (!seen || !AWAKE_OR_WAKING_STATUSES.has(seen.status)) {
+            await finishRestingUpdateWake(env, provider, computer, now, "chat_message");
+          }
+        } else if (computer.status === "running" && !isMacRow(computer)) {
           await provider.exec(computer.instance_id, CLOUD_COMPUTER_COMMANDS.drainMessages, DRAIN_EXEC_TIMEOUT_MS).catch(() => undefined);
         }
         return;

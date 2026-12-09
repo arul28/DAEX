@@ -152,11 +152,13 @@ struct CloudPhoneMachine: Decodable, Identifiable, Equatable, Hashable {
   let unavailable: String?
   /// What it used this billing period (`usedMilli`), in thousandths of a credit. Nil from an older server.
   let usedMilli: Int?
+  /// True while the computer is updating its image (including on wake).
+  let updating: Bool
 
   private enum CodingKeys: String, CodingKey {
     case instanceId, name, machineKey, state, type, size, shape, shapeId, hoursRate, sleep, pastDue
     case resources, lane, lastActiveAtMs, createdAtMs, diskUsage, laneWork, diskFull
-    case os, mac, unsupported, unavailable, usedMilli
+    case os, mac, unsupported, unavailable, usedMilli, updating
   }
 
   init(from decoder: Decoder) throws {
@@ -185,6 +187,7 @@ struct CloudPhoneMachine: Decodable, Identifiable, Equatable, Hashable {
     unsupported = c.lenient([String].self, forKey: .unsupported) ?? []
     unavailable = c.lenient(String.self, forKey: .unavailable).flatMap { nonEmptyTrimmed($0) }
     usedMilli = c.lenient(Int.self, forKey: .usedMilli)
+    updating = c.lenient(Bool.self, forKey: .updating) ?? false
   }
 
   var id: String { instanceId }
@@ -211,6 +214,7 @@ struct CloudPhoneMachine: Decodable, Identifiable, Equatable, Hashable {
   var stateLabel: String {
     if unavailable != nil, !isAwake { return CloudMacWords.unavailableLabel }
     if let macPhase { return macPhase.label }
+    if updating && !isAwake { return "Updating" }
     switch state {
     case "running": return "Awake"
     case "asleep", "stopped": return "Asleep"
@@ -225,7 +229,7 @@ struct CloudPhoneMachine: Decodable, Identifiable, Equatable, Hashable {
       && lhs.resources == rhs.resources && lhs.lane == rhs.lane && lhs.lastActiveAtMs == rhs.lastActiveAtMs
       && lhs.diskUsage == rhs.diskUsage && lhs.laneWork == rhs.laneWork
       && lhs.os == rhs.os && lhs.mac == rhs.mac && lhs.unsupported == rhs.unsupported && lhs.unavailable == rhs.unavailable
-      && lhs.usedMilli == rhs.usedMilli
+      && lhs.usedMilli == rhs.usedMilli && lhs.updating == rhs.updating
   }
 
   func hash(into hasher: inout Hasher) { hasher.combine(instanceId) }
@@ -1449,7 +1453,21 @@ extension SyncService {
       if box.isAwake || box.isComingUp { return .started }
       // The server refuses a suspended computer itself.
       if box.pastDue { return .failed("\(name) can't wake: the \(Brand.cloudName) bill is past due.") }
-      try await client.start(instanceId: box.id)
+      do {
+        try await client.start(instanceId: box.id)
+      } catch let startFailure as CloudServerClient.Failure {
+        // Reconcile lost/timed-out wake answers (e.g. a slow wake-update) against the computer's live state.
+        let retryable: Bool
+        switch startFailure {
+        case .transport, .server(524, _), .refused("try_again", _): retryable = true
+        default: retryable = false
+        }
+        if retryable, let after = await Self.cloudOwnRead(client, instanceId: box.id), after.isAwake || after.isComingUp {
+          noteCloudWakeRequested(accountMachineKey: machineKey)
+          return .started
+        }
+        throw startFailure
+      }
       noteCloudWakeRequested(accountMachineKey: machineKey)
       return .started
     } catch let failure as CloudServerClient.Failure {

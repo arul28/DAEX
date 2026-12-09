@@ -37,27 +37,26 @@ const WAKE_RETRY_DELAY_MS = 500;
 /** Extra bounded status-check + follow-up retry attempts allowed after a slow first start call outlives the 15 s fast-retry window. */
 const MAX_SLOW_TIMEOUT_FOLLOWUPS = 1;
 
-/** Wakes (or starts) a box, retrying through the provider's "still changing state" answers and reconciling slow proxy timeouts. */
+/** Wakes (or starts) a box, retrying through the provider's "still changing state" answers and reconciling slow proxy timeouts. Returns the observed status. */
 export async function wakeThroughTransition(
   client: CloudProvider,
   instanceId: string,
   now: () => number = () => Date.now(),
   start?: Pick<CloudStartOptions, "adProof" | "cause">,
   sleep: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-): Promise<void> {
+): Promise<string> {
   const deadline = now() + WAKE_RETRY_DEADLINE_MS;
   const options = start?.adProof || start?.cause ? { ...(start.adProof ? { adProof: start.adProof } : {}), ...(start.cause ? { cause: start.cause } : {}) } : undefined;
   let slowFollowups = 0;
   for (;;) {
     try {
-      await client.startInstance(instanceId, options);
-      return;
+      return await client.startInstance(instanceId, options);
     } catch (error) {
       if (!(error instanceof CloudProviderError) || !WAKE_TRANSIENT_CODES.has(error.code)) throw error;
       const pastDeadline = now() >= deadline;
       if (pastDeadline && WAKE_TIMEOUT_RECOVERY_CODES.has(error.code)) {
         const seen = await client.getInstance(instanceId).catch(() => null);
-        if (seen && WAKE_AWAKE_STATUSES.has(seen.status)) return;
+        if (seen && WAKE_AWAKE_STATUSES.has(seen.status)) return seen.status;
         if (slowFollowups >= MAX_SLOW_TIMEOUT_FOLLOWUPS) throw error;
         slowFollowups += 1;
         await sleep(WAKE_RETRY_DELAY_MS);

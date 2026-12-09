@@ -229,6 +229,8 @@ struct CloudServerInstance: Decodable, Equatable {
   var isAwake: Bool { status == "running" && !idleSaving }
   /// Already starting or updating: its ADE answers soon, with no wake of its own.
   var isComingUp: Bool { status == "starting" || status == "waking" || status == "updating" }
+  /// Updating its image (manual, idle, or on wake).
+  var isUpdating: Bool { status == "updating" || updateState == "updating" }
   var isGone: Bool { status == "deleted" }
   /// Asleep or stopped: not running, not coming up, not deleted. A computer
   /// going to sleep counts too (nothing dials it), see `isStopping`.
@@ -896,10 +898,10 @@ struct CloudServerClient {
     return try JSONDecoder().decode(SavedChatsSettleResult.self, from: data)
   }
 
-  /// Wakes (or starts) a computer. Answers its status: `running` once up.
+  /// Wakes (or starts) a computer. Answers its status: `running` once up (or `updating` when updating on wake).
   @discardableResult
   func start(instanceId: String) async throws -> String {
-    status(of: try await send("POST", "cloud/instances/\(segment(instanceId))/start", body: Data("{}".utf8), timeout: 120), or: "running")
+    status(of: try await send("POST", "cloud/instances/\(segment(instanceId))/start", body: Data("{}".utf8), timeout: 180), or: "running")
   }
 
   /// A person's update (`POST /cloud/instances/:id/update`): the computer

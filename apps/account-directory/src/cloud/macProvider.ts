@@ -91,7 +91,7 @@ import { CloudProviderError, TRY_AGAIN_CODE, type CloudCreateInput, type CloudPr
 import { syncComputerPrice } from "./adPrice";
 import type { GravityEnv } from "./gravity";
 import { earnedLeftForLimits, extraActiveForLimits, includedMilliOf, logCloud, readSetting, reportCloudFailure, statusChangeStatements, type CloudEnv, type ComputerRow, type StatusGuard } from "./store";
-import { followAccountTrack } from "./updates";
+import { channelOfComputer, followAccountTrack } from "./updates";
 import { sha256Hex } from "../sinkUtils";
 
 /* ---- Numbers ---- */
@@ -765,7 +765,7 @@ export async function bootMac(env: CloudEnv, row: ComputerRow, sessionId: string
     .bind(sessionId, `${MAC_BOOT_PENDING}${now}`, row.instance_id, sessionId, sessionId).run();
   if ((claimed.meta?.changes ?? 0) !== 1) return "taken";
   await followAccountTrack(env, row, now);
-  const channel = row.channel === "beta" ? "beta" : "stable";
+  const channel = channelOfComputer(row);
   const bootEnv: Record<string, string> = {
     ...bootEnvOf(row),
     ADE_HOST_INSTANCE_ID: `cloud:${row.instance_id}`,

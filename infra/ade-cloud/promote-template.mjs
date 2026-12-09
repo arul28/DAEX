@@ -313,7 +313,7 @@ async function test(build, minVersion, expectVersion) {
 // (`daex_floor_at_start`) update to the promoted release on their next wake.
 const MAC_VERSION_SHAPE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?$/;
 
-function setVersion(env, build, channel, releaseVersion = null) {
+function setVersion(env, build, channel, releaseVersion = null, { clearMacMinOnMissing = false } = {}) {
   const database = DATABASES[env];
   if (!database) fail("--env must be production, development or local.");
   const version = `${TEMPLATE}@${build}`;
@@ -321,17 +321,24 @@ function setVersion(env, build, channel, releaseVersion = null) {
     ? ["template_version_stable", "template_version", "auto_update_stable"]
     : ["template_version_beta", "auto_update_beta"]).map((name) => [name, version]);
   const cleanRelease = releaseVersion ? bareVersion(releaseVersion) : "";
+  const statements = [];
   if (cleanRelease && MAC_VERSION_SHAPE.test(cleanRelease)) {
     entries.push([`mac_min_version_${channel}`, cleanRelease]);
+  } else if (clearMacMinOnMissing) {
+    statements.push(`DELETE FROM cloud_settings WHERE key = 'mac_min_version_${channel}';`);
   }
   const now = Date.now();
-  const sql = entries.map(([name, value]) => `INSERT INTO cloud_settings (key, value, updated_at) VALUES ('${name}', '${value}', ${now}) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at;`).join(" ");
+  const sql = [
+    ...entries.map(([name, value]) => `INSERT INTO cloud_settings (key, value, updated_at) VALUES ('${name}', '${value}', ${now}) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at;`),
+    ...statements,
+  ].join(" ");
   const location = env === "local" ? "--local" : "--remote";
   execFileSync("npx", ["--yes", "wrangler", "d1", "execute", database, location, "--command", sql, ...(env === "production" ? ["--env", "production"] : [])], {
     cwd: DIRECTORY_APP,
     stdio: "inherit",
   });
-  console.log(`${env}: ${entries.map(([name, value]) => `${name}=${value}`).join(", ")}`);
+  const clearedNote = !cleanRelease && clearMacMinOnMissing ? `, cleared mac_min_version_${channel}` : "";
+  console.log(`${env}: ${entries.map(([name, value]) => `${name}=${value}`).join(", ")}${clearedNote}`);
 }
 
 const args = parseArgs(process.argv.slice(2));
@@ -348,7 +355,7 @@ if (args.moveBack != null) {
   if (!args.env) fail("--move-back needs --env.");
   const template = await api("GET", `/templates/${TEMPLATE}`);
   if (!(template.revisions ?? []).some((revision) => revision.revision === build)) fail(`${TEMPLATE}@${build} does not exist.`);
-  setVersion(args.env, build, args.channel);
+  setVersion(args.env, build, args.channel, args.expectVersion, { clearMacMinOnMissing: true });
 } else {
   if (args.build == null) fail("give a build number, or --move-back N.");
   if (args.move && !args.env) fail("--move needs --env.");

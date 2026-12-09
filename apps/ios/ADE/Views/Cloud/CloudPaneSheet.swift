@@ -1009,6 +1009,7 @@ func cloudPhoneMachine(from instance: CloudServerInstance) -> CloudPhoneMachine?
   if let unavailable = instance.unavailable { object["unavailable"] = unavailable }
   // What it used this period: the computer page's own line.
   if let usedMilli = instance.usedMilli { object["usedMilli"] = usedMilli }
+  if instance.isUpdating { object["updating"] = true }
   guard let data = try? JSONSerialization.data(withJSONObject: object) else { return nil }
   return try? JSONDecoder().decode(CloudPhoneMachine.self, from: data)
 }
