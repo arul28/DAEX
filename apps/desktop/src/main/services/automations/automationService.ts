@@ -3748,6 +3748,11 @@ export function createAutomationService({
       // Files stay on this computer: a message that names them is not passed
       // on without them.
       const files = [args?.attachments, args?.contextAttachments].some((value) => Array.isArray(value) && value.length > 0);
+      // While the move is still being sent it may yet fail and the step run
+      // here: that case takes the retryable outcome below.
+      if (files && isChatMoveInFlightError(error)) {
+        return { status: "failed", output: `${refusal} This step did not run.`, heldForMovedChat: true };
+      }
       if (files) {
         return {
           status: "failed",
@@ -3799,7 +3804,7 @@ export function createAutomationService({
      * what `scopeAutomationAdeActionArgs` hands the domain in place of a chat. */
     ruleId: string,
     /** The step's stop-after limit, for a step that waits on a CLI's turn. */
-    limits: AutomationAgentLimits | null | undefined,
+    limits: AutomationAgentLimits,
     /** The run and step, so a message passed on to a moved chat lands once however often the step is tried. */
     runId: string,
     stepIndex: number,

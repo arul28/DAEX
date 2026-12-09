@@ -84,13 +84,19 @@ const externalChats = new Map<string, ExternalChatContext>();
 const CHILD_WAKE_TOKEN_UNUSED_MS = 30 * 24 * 60 * 60_000;
 /** How stale a read's timestamp may get before the read is persisted. */
 const CHILD_WAKE_TOKEN_TOUCH_MS = 60 * 60_000;
-const childWakeTokens = new Map<string, { token: string; usedAt: number }>();
+/**
+ * A remembered token. `setAt` is when it was stored: two brains' copies of a
+ * key merge by it, so a later read (which only refreshes `usedAt`) never
+ * brings back a token another brain replaced since.
+ */
+type RememberedToken = { token: string; usedAt: number; setAt?: number };
+const childWakeTokens = new Map<string, RememberedToken>();
 /**
  * Moved-parent wake tokens persisted on the SOURCE machine (`sourceParent:targetSession`
  * and `foreignTargetParentId` → token), so children finishing after their parent
  * moved can forward their completion to the parent's new machine/session.
  */
-const movedParentWakeTokens = new Map<string, { token: string; usedAt: number }>();
+const movedParentWakeTokens = new Map<string, RememberedToken>();
 /**
  * The old copy of a chat (or CLI) that moved to another machine, deleted here
  * after the move → where the chat continues, so its children and the reports
@@ -106,6 +112,8 @@ export type DeletedMovedCopy = {
   /** The deleted copy's project root, for a report whose child is not here. */
   projectRoot: string;
   usedAt: number;
+  /** When it was stored (`RememberedToken.setAt`). */
+  setAt?: number;
 };
 const deletedMovedCopies = new Map<string, DeletedMovedCopy>();
 let storePath: string | null = null;
@@ -145,12 +153,11 @@ function readContext(value: unknown): ExternalChatContext | null {
   };
 }
 
-type TokenUse = { token: string; usedAt: number };
 
 type StoredExternalChats = {
   chats: Map<string, ExternalChatContext>;
-  childWakeTokens: Map<string, TokenUse>;
-  movedParentWakeTokens: Map<string, TokenUse>;
+  childWakeTokens: Map<string, RememberedToken>;
+  movedParentWakeTokens: Map<string, RememberedToken>;
   deletedMovedCopies: Map<string, DeletedMovedCopy>;
 };
 
@@ -184,23 +191,17 @@ function readStore(filePath: string): StoredExternalChats {
       stored.childWakeTokens && typeof stored.childWakeTokens === "object" ? stored.childWakeTokens : {},
     )) {
       // Older stores kept the bare token; it counts as used now.
-      const record = typeof token === "string" ? { token, usedAt: Date.now() } : token as { token?: unknown; usedAt?: unknown };
+      const record = typeof token === "string" ? { token, usedAt: Date.now() } : token as { token?: unknown; usedAt?: unknown; setAt?: unknown };
       if (typeof record?.token === "string" && record.token) {
-        store.childWakeTokens.set(childId, {
-          token: record.token,
-          usedAt: typeof record.usedAt === "number" ? record.usedAt : Date.now(),
-        });
+        store.childWakeTokens.set(childId, readRememberedToken(record.token, record));
       }
     }
     for (const [key, token] of Object.entries(
       stored.movedParentWakeTokens && typeof stored.movedParentWakeTokens === "object" ? stored.movedParentWakeTokens : {},
     )) {
-      const record = token as { token?: unknown; usedAt?: unknown } | null;
+      const record = token as { token?: unknown; usedAt?: unknown; setAt?: unknown } | null;
       if (typeof record?.token === "string" && record.token) {
-        store.movedParentWakeTokens.set(key, {
-          token: record.token,
-          usedAt: typeof record.usedAt === "number" ? record.usedAt : Date.now(),
-        });
+        store.movedParentWakeTokens.set(key, readRememberedToken(record.token, record));
       }
     }
     for (const [sessionId, value] of Object.entries(
@@ -219,6 +220,7 @@ function readStore(filePath: string): StoredExternalChats {
           wakeToken: record.wakeToken,
           projectRoot: typeof record.projectRoot === "string" ? record.projectRoot : "",
           usedAt: typeof record.usedAt === "number" ? record.usedAt : Date.now(),
+          ...(typeof record.setAt === "number" ? { setAt: record.setAt } : {}),
         });
       }
     }
@@ -242,6 +244,33 @@ function mergeNewer<T>(mine: Map<string, T>, theirs: Map<string, T>, timeOf: (en
   return changed;
 }
 
+function readRememberedToken(token: string, record: { usedAt?: unknown; setAt?: unknown }): RememberedToken {
+  const usedAt = typeof record.usedAt === "number" ? record.usedAt : Date.now();
+  return { token, usedAt, ...(typeof record.setAt === "number" ? { setAt: record.setAt } : {}) };
+}
+
+/**
+ * Each key's entry from the two brains' copies: the same value keeps the later
+ * use; different values go to the one stored last (an older store's entry,
+ * with no `setAt`, counts as stored when last used). This process's on a tie.
+ */
+function mergeRecorded<T extends { usedAt: number; setAt?: number }>(
+  mine: Map<string, T>,
+  theirs: Map<string, T>,
+  sameValue: (left: T, right: T) => boolean,
+): void {
+  for (const [key, entry] of theirs) {
+    const kept = mine.get(key);
+    if (!kept) {
+      mine.set(key, entry);
+    } else if (sameValue(kept, entry)) {
+      if (entry.usedAt > kept.usedAt) kept.usedAt = entry.usedAt;
+    } else if ((entry.setAt ?? entry.usedAt) > (kept.setAt ?? kept.usedAt)) {
+      mine.set(key, entry);
+    }
+  }
+}
+
 /** Another brain's entries merged into this process's, newer entry per key. */
 function mergeStore(stored: StoredExternalChats): void {
   if (mergeNewer(externalChats, stored.chats, (context) => context.updatedAt)) {
@@ -251,9 +280,11 @@ function mergeStore(stored: StoredExternalChats): void {
     externalChats.clear();
     for (const [id, context] of ordered) externalChats.set(id, context);
   }
-  mergeNewer(childWakeTokens, stored.childWakeTokens, (entry) => entry.usedAt);
-  mergeNewer(movedParentWakeTokens, stored.movedParentWakeTokens, (entry) => entry.usedAt);
-  mergeNewer(deletedMovedCopies, stored.deletedMovedCopies, (entry) => entry.usedAt);
+  const sameToken = (left: RememberedToken, right: RememberedToken): boolean => left.token === right.token;
+  mergeRecorded(childWakeTokens, stored.childWakeTokens, sameToken);
+  mergeRecorded(movedParentWakeTokens, stored.movedParentWakeTokens, sameToken);
+  mergeRecorded(deletedMovedCopies, stored.deletedMovedCopies, (left, right) =>
+    left.wakeToken === right.wakeToken && left.movedChatId === right.movedChatId);
 }
 
 /** The count and age limits, applied again once another brain's entries are merged in. */
@@ -305,7 +336,11 @@ function lookup<T>(map: Map<string, T>, key: string): T | undefined {
  * brain's save never erases a route or token another saved since it read.
  */
 function save(): boolean {
-  if (!storePath) return true;
+  // The count and age limits apply on every save, kept in memory or on disk.
+  if (!storePath) {
+    evictAfterMerge();
+    return true;
+  }
   const filePath = storePath;
   try {
     fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
@@ -401,10 +436,7 @@ export function rememberChildWakeToken(childSessionId: string, token: string): v
   if (!id || !token) return;
   load();
   const at = Date.now();
-  childWakeTokens.set(id, { token, usedAt: at });
-  for (const [childId, entry] of childWakeTokens) {
-    if (at - entry.usedAt > CHILD_WAKE_TOKEN_UNUSED_MS) childWakeTokens.delete(childId);
-  }
+  childWakeTokens.set(id, { token, usedAt: at, setAt: at });
   save();
 }
 
@@ -439,10 +471,7 @@ export function rememberMovedParentWakeToken(
   if (!source || !target || !token) return false;
   load();
   const at = Date.now();
-  movedParentWakeTokens.set(movedParentTokenKey(source, target), { token, usedAt: at });
-  for (const [key, entry] of movedParentWakeTokens) {
-    if (at - entry.usedAt > CHILD_WAKE_TOKEN_UNUSED_MS) movedParentWakeTokens.delete(key);
-  }
+  movedParentWakeTokens.set(movedParentTokenKey(source, target), { token, usedAt: at, setAt: at });
   return save();
 }
 
@@ -467,10 +496,7 @@ export function rememberForwardedParentWakeToken(foreignTargetParentId: string, 
   if (!id || !token) return false;
   load();
   const at = Date.now();
-  movedParentWakeTokens.set(`target:${id}`, { token, usedAt: at });
-  for (const [key, entry] of movedParentWakeTokens) {
-    if (at - entry.usedAt > CHILD_WAKE_TOKEN_UNUSED_MS) movedParentWakeTokens.delete(key);
-  }
+  movedParentWakeTokens.set(`target:${id}`, { token, usedAt: at, setAt: at });
   return save();
 }
 
@@ -492,15 +518,12 @@ export function forwardedParentWakeToken(foreignTargetParentId: string): string 
  * False when nothing was kept, or it is not on disk (this process still
  * forwards; a restart before the next save that lands forgets it).
  */
-export function rememberDeletedMovedCopy(sessionId: string, copy: Omit<DeletedMovedCopy, "usedAt">): boolean {
+export function rememberDeletedMovedCopy(sessionId: string, copy: Omit<DeletedMovedCopy, "usedAt" | "setAt">): boolean {
   const id = sessionId.trim();
   if (!id || !parseForeignCallerSessionId(copy.movedChatId) || !copy.machineKey || !copy.wakeToken) return false;
   load();
   const at = Date.now();
-  deletedMovedCopies.set(id, { ...copy, usedAt: at });
-  for (const [key, entry] of deletedMovedCopies) {
-    if (at - entry.usedAt > CHILD_WAKE_TOKEN_UNUSED_MS) deletedMovedCopies.delete(key);
-  }
+  deletedMovedCopies.set(id, { ...copy, usedAt: at, setAt: at });
   return save();
 }
 

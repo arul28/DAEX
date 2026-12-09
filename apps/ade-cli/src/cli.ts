@@ -36375,40 +36375,37 @@ async function runServe(
       ...(holdCloudWork ? { holdFor: holdCloudWork } : {}),
     });
     cloudRest.attach({ save: restSave, queue: chatQueue });
-    // Messages queued while the brain was down go once the account is signed in.
-    const drainAtStart = () => {
-      if (!brainAccountAuthService.getStatus().signedIn) return;
-      cloudRest.drain("start");
-    };
-    const drainTimer = setTimeout(drainAtStart, 15_000);
-    drainTimer.unref?.();
-    brainAccountAuthService.onSignedIn(drainAtStart);
     // Wakes an earlier rest handed to the account's queue: asked about at start
     // and hourly while awake, as each rest asks, so a computer that woke and
     // stays up past the ask window still learns of a report that never arrived.
     // Only while one is held and the account is signed in: otherwise nothing is sent.
-    if (crossScopeChats) {
+    let askingHandedOffWakes = false;
+    const askHandedOffWakes = async (): Promise<void> => {
       const scoped = crossScopeChats;
-      let asking = false;
-      const askHandedOffWakes = async (): Promise<void> => {
-        if (asking || !scoped.hasHandedOffWakes()) return;
-        asking = true;
-        try {
-          const api = await accountCloudApi();
-          if (!api) return;
-          const deadline = Date.now() + 60_000;
-          await scoped.askAboutHandedOffWakes(enqueueCloudQueueWake(api, deadline), { shouldContinue: () => Date.now() < deadline });
-        } catch (error) {
-          headlessProjectLogger.warn("cross_scope_chats.cloud_queue_ask_failed", { error: error instanceof Error ? error.message : String(error) });
-        } finally {
-          asking = false;
-        }
-      };
-      const askAtStart = setTimeout(() => { void askHandedOffWakes(); }, 15_000);
-      askAtStart.unref?.();
-      brainAccountAuthService.onSignedIn(() => { void askHandedOffWakes(); });
-      setInterval(() => { void askHandedOffWakes(); }, 60 * 60_000).unref?.();
-    }
+      if (!scoped || askingHandedOffWakes || !scoped.hasHandedOffWakes()) return;
+      askingHandedOffWakes = true;
+      try {
+        const api = await accountCloudApi();
+        if (!api) return;
+        const deadline = Date.now() + 60_000;
+        await scoped.askAboutHandedOffWakes(enqueueCloudQueueWake(api, deadline), { shouldContinue: () => Date.now() < deadline });
+      } catch (error) {
+        headlessProjectLogger.warn("cross_scope_chats.cloud_queue_ask_failed", { error: error instanceof Error ? error.message : String(error) });
+      } finally {
+        askingHandedOffWakes = false;
+      }
+    };
+    // Messages queued while the brain was down go once the account is signed
+    // in, and the handed-off wakes are asked about then too.
+    const drainAtStart = () => {
+      if (!brainAccountAuthService.getStatus().signedIn) return;
+      cloudRest.drain("start");
+      void askHandedOffWakes();
+    };
+    const drainTimer = setTimeout(drainAtStart, 15_000);
+    drainTimer.unref?.();
+    brainAccountAuthService.onSignedIn(drainAtStart);
+    if (crossScopeChats) setInterval(() => { void askHandedOffWakes(); }, 60 * 60_000).unref?.();
   }
 
   // Every brain: the account lane index (accountLaneIndexPublisher.ts). Each

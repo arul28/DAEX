@@ -10,6 +10,7 @@ import { randomUUID } from "node:crypto";
 import { BRAND } from "../../../shared/brand";
 import { cutTextAtCodePoint } from "../../../shared/codePointText";
 import { isPlainPromptMessage, parseMessageAuthor } from "../../../shared/messageAuthor";
+import { steerLeftQueueDeliveryState } from "../../../shared/chatTranscript";
 import { steerNoticeResolvesSteer } from "../../../shared/steerOrder";
 import type {
   AgentChatCrossMachineHandoffCapsule,
@@ -17,7 +18,6 @@ import type {
   AgentChatCrossMachinePrWatch,
   AgentChatEvent,
   AgentChatEventEnvelope,
-  AgentChatUserMessageDeliveryState,
 } from "../../../shared/types";
 import type { Logger } from "../logging/logger";
 import type { createPrService } from "../prs/prService";
@@ -161,11 +161,6 @@ export type CrossMachineCarriedWorkDeps<TManaged extends CarriedWorkSession> = {
   movedToMachineName: (sessionId: string) => string;
 };
 
-/** A row with these says its message went to the agent: it left the queue. */
-const SENT_DELIVERY_STATES: ReadonlySet<AgentChatUserMessageDeliveryState> = new Set<AgentChatUserMessageDeliveryState>([
-  "accepted", "inline", "delivered", "processed", "unprocessed",
-]);
-
 export function createCrossMachineCarriedWork<TManaged extends CarriedWorkSession>(deps: CrossMachineCarriedWorkDeps<TManaged>) {
   const { prService, logger } = deps;
 
@@ -260,7 +255,7 @@ export function createCrossMachineCarriedWork<TManaged extends CarriedWorkSessio
       if (event.type === "user_message" && event.steerId) {
         shown.add(event.steerId);
         if (event.deliveryState === "queued") sent.set(event.steerId, false);
-        else if (event.deliveryState && SENT_DELIVERY_STATES.has(event.deliveryState)) sent.set(event.steerId, true);
+        else if (steerLeftQueueDeliveryState(event.deliveryState)) sent.set(event.steerId, true);
       } else if (event.type === "system_notice" && event.steerId && steerNoticeResolvesSteer(event.message)) {
         sent.set(event.steerId, true);
       }

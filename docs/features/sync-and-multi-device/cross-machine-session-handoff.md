@@ -110,7 +110,9 @@ tried again, never written into the old copy. Scheduled rows stay `scheduled`,
 so a job the destination recreated is cancelled here when the move lands. A
 direct send gets `chat_move_in_flight` ("moving to <machine> right now"). When
 the move lands, those deliveries get the moved-away handling below. When it
-fails, they are delivered here. The person's own messages are not held.
+fails, they are delivered here. An automation's message step is queued in the
+brain's outbox instead (the step succeeds) and delivered wherever the chat ends
+up. The person's own messages are not held.
 
 After `continued` the source is locked: scheduled work, CLI resumes, recovery,
 automations, subagent reports, PR Watch, usage-limit resumes and drafts start no
@@ -123,13 +125,16 @@ iOS asks first. A locked chat cannot be moved again (`chat_moved_away`).
 A move also carries the chat's live PR watches (`capsule.prWatches`, by GitHub
 coordinates, with what each already told) and the person's own messages a usage
 limit held in its queue (`capsule.heldMessages`). The destination starts them
-after the arrival turn is dispatched and answers `prWatchIds` and
+after the arrival turn is dispatched (queued behind it, and kept through a
+restart like any queued message) and answers `prWatchIds` and
 `heldMessageIds`; the source stops or drops exactly those. A watch the
 destination could not start (or an older destination) stays parked on the
 source with a warning notice there. Held messages need `heldMessageSupport` in
 the destination's preflight. A queue holding files or another sender's message
-(an agent, scout or guest) refuses the move with a reason. A return home carries
-both the same way.
+(an agent, scout or guest) refuses the move with a reason. While the move is
+`sending`, a held message can't be cancelled, edited or reordered
+(`chat_move_in_flight`): it travels as packed. A return home carries both the
+same way.
 
 ### Coming back
 

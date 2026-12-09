@@ -2743,6 +2743,46 @@ describe("createAgentChatService", () => {
       service.forceDisposeAll();
     });
 
+    // Every runtime whose turn end sends its own queue saves it, as Claude's
+    // does: a restart before that turn ends neither loses nor repeats it.
+    it("keeps a message queued on a Droid turn through a restart and sends it once after the next turn", async () => {
+      let finishFirstTurn = () => {};
+      mockState.droidPromptGate = new Promise<void>((resolve) => { finishFirstTurn = resolve; });
+      const first = createService();
+      const session = await first.service.createSession({
+        laneId: "lane-1",
+        provider: "droid",
+        model: "custom:claude-sonnet-5-thinking-32000",
+        modelId: "droid/custom:claude-sonnet-5-thinking-32000",
+      });
+      try {
+        const firstTurn = first.service.sendMessage({ sessionId: session.id, text: "Start the long task." }, { awaitDispatch: true });
+        await vi.waitFor(() => expect(mockState.droidPromptCalls).toHaveLength(1));
+        const queued = await first.service.steer({ sessionId: session.id, text: "Then update the changelog." });
+        expect(queued.queued).toBe(true);
+
+        // The brain stops while that turn still runs, and starts again.
+        first.service.forceDisposeAll();
+        mockState.droidPromptGate = null;
+        finishFirstTurn();
+        await firstTurn.catch(() => undefined);
+        const restarted = createService();
+        await restarted.service.sendMessage({ sessionId: session.id, text: "Keep going." }, { awaitDispatch: true });
+
+        await vi.waitFor(() => expect(mockState.droidPromptCalls).toHaveLength(3));
+        await vi.waitFor(async () => expect((await restarted.service.getSessionSummary(session.id))?.status).toBe("idle"));
+        const prompts = mockState.droidPromptCalls.map((call) => String(call.promptText ?? ""));
+        expect(prompts[1]).toContain("Keep going.");
+        expect(prompts[2]).toContain("Then update the changelog.");
+        expect(prompts.filter((prompt) => prompt.includes("Then update the changelog."))).toHaveLength(1);
+        expect(readPersistedChatState(session.id).pendingSteers).toBeUndefined();
+        expect(readPersistedChatState(session.id).usageLimitHeldSteers).toBeUndefined();
+        restarted.service.forceDisposeAll();
+      } finally {
+        finishFirstTurn();
+      }
+    });
+
     it("dispatchSteer rejects a mode the provider's table refuses but accepts inline", async () => {
       const { service } = createService({ onEvent: () => {} });
       const session = await service.createSession({ laneId: "lane-1", provider: "grok", model: "grok-4.6", modelId: "xai/grok-4-6" });

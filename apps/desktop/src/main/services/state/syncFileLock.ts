@@ -58,7 +58,9 @@ function acquire(lockPath: string, nonce: string, options: SyncFileLockOptions):
           return null;
         }
       })();
-      if (heldSince == null || Date.now() - heldSince > LOCK_STALE_MS) {
+      // Only a lock seen to be stale is removed. One that could not be read is
+      // gone already (its holder just released) or a new holder's: retried.
+      if (heldSince != null && Date.now() - heldSince > LOCK_STALE_MS) {
         try {
           fs.unlinkSync(lockPath);
         } catch {

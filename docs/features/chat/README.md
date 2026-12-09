@@ -137,8 +137,12 @@ files are listed in the provider docs; renderer chat files in
 - **Interrupt idempotency:** each adapter guards repeat `interrupt()`.
 - **Steer delivery:** `deliverNextQueuedSteer()` runs on every turn-end path;
   rows being dispatched sit in `dispatchingSteerIds` so a completing turn cannot
-  push them. Claude's `pendingSteers` persist (`MAX_PENDING_STEERS`), paths
-  re-resolved within the lane root.
+  push them. Every runtime that drains its own queue (all but OpenCode and
+  Copilot) persists `pendingSteers` (`MAX_PENDING_STEERS`), paths re-resolved
+  within the lane root. Claude's runtime reads them back when it is made; any
+  other chat moves them to its held queue at load, which the next turn start
+  puts back ahead of later messages. A brain shutdown (`forceDisposeAll`)
+  keeps every such queue; closing the chat cancels it.
 - **Auto-resume after a brain restart** retries only when its wake message is
   definitely absent and no turn started (60 s settling window).
 
@@ -2175,7 +2179,8 @@ written after, since the notice is the dedupe anchor.
   Every notice dedupes on arrival by the ids on its `hostContinuation`, so a
   cloud queue replays notices after a restart. A wait target that moved never
   reads as idle. Waits hold while a move is `sending`. An automation's
-  message step to a moved chat goes on the same way; any other step on a moved
+  message step to a moved chat goes on the same way, and one sent while the move
+  is `sending` waits in the outbox until it ends; any other step on a moved
   chat fails and says so. A message that can't go on is left on the old copy.
 
 #### Mission ownership decides the wake

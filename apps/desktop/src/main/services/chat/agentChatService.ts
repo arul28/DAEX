@@ -340,7 +340,7 @@ import {
   shouldCoalesceCodexCheckIn,
 } from "../../../shared/codexComposerCommands";
 import { readCodexIsBlocking } from "../../../shared/codexRequestUserInput";
-import { redactCommandLine } from "../../../shared/secretRedaction";
+import { oneLineRedacted, redactCommandLine } from "../../../shared/secretRedaction";
 import { codedError } from "../../../shared/codedError";
 import {
   ChatMoveInFlightError,
@@ -3365,7 +3365,11 @@ type PersistedChatState = {
   unprocessedMessageResolutionReceipts?: PersistedUnprocessedMessageResolutionReceipt[];
   /** Persisted "Allow for Session" tool approval overrides (Claude runtime). */
   approvalOverrides?: string[];
-  /** Queued mid-turn steers for the Claude runtime, restored on app restart. */
+  /**
+   * Queued mid-turn steers of a runtime that sends its own queue (all but
+   * OpenCode and Copilot), restored on app restart: Claude's runtime reads
+   * them back, any other chat moves them to `usageLimitHeldSteers` at load.
+   */
   pendingSteers?: PersistedPendingSteer[];
   /** `ManagedChatSession.usageLimitHeldSteers`, for every provider. */
   usageLimitHeldSteers?: PersistedPendingSteer[];
@@ -10442,10 +10446,10 @@ function reopenSteerSettlement(managed: ManagedChatSession, steerId: string): vo
  * Steers cancelled while the session had no runtime to cancel them on.
  *
  * `persistChatState` carries the previous file's `pendingSteers` forward
- * verbatim whenever the live runtime is not Claude, which includes "there is no
- * runtime". Without this set a cancel on a torn-down session clears the chip and
- * the next Claude runtime hydrates the steer straight back onto the queue, so
- * the cancel reads as a UI glitch and the message is still sent.
+ * verbatim whenever there is no runtime. Without this set a cancel on a
+ * torn-down session clears the chip and the next Claude runtime (or the next
+ * load) puts the steer straight back onto the queue, so the cancel reads as a
+ * UI glitch and the message is still sent.
  */
 const cancelledPersistedSteerIds = new WeakMap<ManagedChatSession, Set<string>>();
 
@@ -25817,7 +25821,11 @@ export function createAgentChatService(args: {
       ...(managed.runtime?.kind === "claude" && managed.runtime.approvalOverrides.size > 0
         ? { approvalOverrides: [...managed.runtime.approvalOverrides] }
         : prevPersisted?.approvalOverrides?.length ? { approvalOverrides: prevPersisted.approvalOverrides } : {}),
-      ...(managed.runtime?.kind === "claude"
+      // Every runtime whose turn end sends its own queue saves it, so a
+      // message queued mid-turn outlives a restart. Claude's runtime reads it
+      // back when it is made; any other chat takes it into its held queue at
+      // load (`restoreSavedQueueAtLoad`).
+      ...(managed.runtime && drainsOwnQueue(managed.runtime)
         ? managed.runtime.pendingSteers.length > 0
           ? {
               pendingSteers: managed.runtime.pendingSteers.map(toPersistedPendingSteer),
@@ -28594,8 +28602,8 @@ export function createAgentChatService(args: {
    * reading `accepted` (see `emitSteerUserRow`).
    *
    * That state only lasts while this process awaits the provider, so a crash
-   * in that window leaves the row "Steering…" forever: those providers do not
-   * persist their queue, so nothing in the next process owns the message. Runs
+   * in that window leaves the row "Steering…" forever: unless it is still on
+   * the saved queue, nothing in the next process owns the message. Runs
    * when the session is first loaded into this process, before any runtime of
    * this process could have shown a live `accepted` row. A steer on the
    * restored queue is skipped; it still has an owner. Codex is left alone: its
@@ -29167,6 +29175,31 @@ export function createAgentChatService(args: {
         steer: { ...steer },
       });
     }
+  };
+
+  /**
+   * A loaded chat's saved queue (`pendingSteers`) on any provider but Claude,
+   * whose runtime reads its own back when it is made. It joins the held
+   * queue behind what was held (held messages always went ahead of the
+   * runtime's queue) and goes out the same way: the next turn start puts it
+   * back on the runtime's queue ahead of anything queued later
+   * (`restoreUsageLimitHeldSteers`), and that turn's end sends it. Saved
+   * under the held queue from then on, never under both. A queue a live
+   * sibling brain runs stays its own.
+   */
+  const restoreSavedQueueAtLoad = (managed: ManagedChatSession, persisted: PersistedChatState | null): void => {
+    const saved = persisted?.pendingSteers;
+    if (!saved?.length || managed.session.provider === "claude") return;
+    if (!chatRuntimeOwnershipDecision(persisted?.runtimeOwner ?? null).adoptable) return;
+    const held = new Set((managed.usageLimitHeldSteers ?? []).map((steer) => steer.steerId));
+    const joining = hydratePersistedPendingSteers(saved.filter((steer) => !held.has(steer.steerId)), managed);
+    if (joining.length) managed.usageLimitHeldSteers = [...(managed.usageLimitHeldSteers ?? []), ...joining];
+    // The save below carries the old entries forward unless they are tombstoned.
+    for (const steer of saved) forgetPersistedSteer(managed, steer.steerId);
+    if (!persistChatState(managed, { sync: true })) return;
+    const tombstones = cancelledPersistedSteerIds.get(managed);
+    for (const steer of saved) tombstones?.delete(steer.steerId);
+    if (!tombstones?.size) cancelledPersistedSteerIds.delete(managed);
   };
 
   /** How long a switch waits for the user's own send before it starts the chat itself. */
@@ -36692,7 +36725,9 @@ export function createAgentChatService(args: {
     if (managed.runtime?.kind === "pi") {
       const rt = managed.runtime;
       rt.interrupted = true;
-      cancelQueuedSteers(managed, rt, "interrupted");
+      // A shutdown keeps the queue, as Claude's, Cursor's and Droid's do: it
+      // is saved below, and goes out after the next turn once DAEX is back.
+      if (openCodeReason !== "shutdown") cancelQueuedSteers(managed, rt, "interrupted");
       settleOpenCards(managed, { reason: "teardown", runtime: rt });
       if (preserveProviderResumeState) persistChatState(managed);
       if (isPiSdkPooledAlive(rt.sdk)) {
@@ -36723,7 +36758,8 @@ export function createAgentChatService(args: {
           waiting: !rt.busy && options?.backgroundLossTurnImminent !== true,
         });
       }
-      cancelQueuedSteers(managed, rt, "interrupted");
+      // A shutdown keeps the queue (saved below), as Pi's does.
+      if (openCodeReason !== "shutdown") cancelQueuedSteers(managed, rt, "interrupted");
       settleOpenCards(managed, { reason: "teardown", runtime: rt });
       // Persist before detaching: the ACP session id is this chat's only handle
       // on the conversation, and a preserved teardown must not lose it.
@@ -36742,7 +36778,8 @@ export function createAgentChatService(args: {
     if (managed.runtime?.kind === "muse") {
       const rt = managed.runtime;
       rt.interrupted = true;
-      cancelQueuedSteers(managed, rt, "interrupted");
+      // A shutdown keeps the queue (saved below), as Pi's does.
+      if (openCodeReason !== "shutdown") cancelQueuedSteers(managed, rt, "interrupted");
       settleOpenCards(managed, { reason: "teardown", runtime: rt });
       // Persist before closing: the Muse session id is this chat's only handle
       // on the conversation, and a preserved teardown must not lose it.
@@ -37266,6 +37303,7 @@ export function createAgentChatService(args: {
     if (heldAtLoad.length) managed.usageLimitHeldSteers = heldAtLoad;
     managed.announcedModelKey = sessionModelKey(managed.session);
     managedSessions.set(sessionId, managed);
+    restoreSavedQueueAtLoad(managed, persisted);
     if (fastModeClampedOnLoad) persistChatState(managed);
     // Deferred until the scheduler has read its durable rows back: before that,
     // "no armed row" is indistinguishable from "not loaded yet", and healing on
@@ -52414,17 +52452,19 @@ export function createAgentChatService(args: {
    * line the wake shows, with secrets taken out, since it is saved to disk.
    * It stays saved until a wake that names it is accepted.
    */
+  /** A finished command as its wake shows it, and as it is kept: one line, secrets out (idempotent, so a kept line maps to itself). */
+  const heldCompletionLine = (command: string): string => oneLineRedacted(command, 200);
   const retainHeldCodexCompletion = (sessionId: string, commands: string[]): void => {
     const pending = pendingHeldCodexTerminalCompletions.get(sessionId) ?? new Set<string>();
-    for (const command of commands) pending.add(redactCommandLine(command).replace(/\s+/g, " ").slice(0, 200));
+    for (const command of commands) pending.add(heldCompletionLine(command));
     pendingHeldCodexTerminalCompletions.set(sessionId, pending);
     saveHeldCodexCompletions();
     // The poll delivers it once the chat can take it. A refusal can come back
     // after the poll that sent it stopped its timer, so start it again.
     ensureHeldCodexPoll();
   };
-  /** Chats whose held-completion wake is being sent now: the poll does not send it twice. */
-  const heldCodexWakesInFlight = new Set<string>();
+  /** Held-completion wakes being sent now, per chat: the poll does not send one twice. */
+  const heldCodexWakesInFlight = new Map<string, number>();
   const forgetHeldCodexLines = (sessionId: string, lines: readonly string[]): void => {
     const pending = pendingHeldCodexTerminalCompletions.get(sessionId);
     if (!pending) return;
@@ -52438,8 +52478,8 @@ export function createAgentChatService(args: {
       retainHeldCodexCompletion(sessionId, commands);
       return;
     }
-    const lines = commands.map((command) => redactCommandLine(command).replace(/\s+/g, " ").slice(0, 200));
-    heldCodexWakesInFlight.add(sessionId);
+    const lines = commands.map(heldCompletionLine);
+    heldCodexWakesInFlight.set(sessionId, (heldCodexWakesInFlight.get(sessionId) ?? 0) + 1);
     void messageSession({
       sessionId,
       kind: "wake",
@@ -52462,7 +52502,9 @@ export function createAgentChatService(args: {
       // as before it was saved.
       forgetHeldCodexLines(sessionId, lines);
     }).finally(() => {
-      heldCodexWakesInFlight.delete(sessionId);
+      const left = (heldCodexWakesInFlight.get(sessionId) ?? 1) - 1;
+      if (left > 0) heldCodexWakesInFlight.set(sessionId, left);
+      else heldCodexWakesInFlight.delete(sessionId);
     });
   }
 
@@ -67250,7 +67292,7 @@ export function createAgentChatService(args: {
    * A moved CLI's arrival ends (`finishCrossMachineArrival`), then its accept
    * answers: its row stands in for the chat a chat move returns.
    */
-  const cliArrivalResult = async (args: {
+  const finishCliArrival = async (args: {
     handoffId: string;
     laneId: string;
     sessionId: string;
@@ -67311,7 +67353,7 @@ export function createAgentChatService(args: {
         updatedAt: nowIso(),
         lastError: null,
       });
-      return await cliArrivalResult({
+      return await finishCliArrival({
         handoffId,
         laneId: existing.laneId,
         sessionId,
@@ -67400,7 +67442,7 @@ export function createAgentChatService(args: {
       provider: cli.provider,
       continuation: launched.mode,
     });
-    return await cliArrivalResult({
+    return await finishCliArrival({
       handoffId,
       laneId: destinationLane.id,
       sessionId,
@@ -67479,7 +67521,7 @@ export function createAgentChatService(args: {
       && sessionService.get(priorRecord.sessionId)
     ) {
       const row = sessionService.get(priorRecord.sessionId)!;
-      return await cliArrivalResult({
+      return await finishCliArrival({
         handoffId,
         laneId: priorRecord.laneId,
         sessionId: priorRecord.sessionId,
@@ -72922,10 +72964,11 @@ export function createAgentChatService(args: {
       cursorSdkForcedAgentRotation.set(managed, { previousAgentId: runtime.sdkAgentId });
       if (runtime.sdkAgentId) managed.cursorSdkPendingRotationPreviousAgentId = runtime.sdkAgentId;
     }
-    // Cursor steers live only on the runtime object and are not persisted, so
-    // the rebuilt runtime starts empty. Lift them off before teardown and hand
-    // them back, so a message the user typed during the outage is re-queued on
-    // the fresh runtime rather than dropped with its chip stuck on "queued".
+    // Cursor steers live on the runtime object (only a load reads the saved
+    // queue back), so the rebuilt runtime starts empty. Lift them off before
+    // teardown and hand them back, so a message the user typed during the
+    // outage is re-queued on the fresh runtime rather than dropped with its
+    // chip stuck on "queued".
     const carriedSteers = runtime.pendingSteers.splice(0);
     teardownRuntime(managed, "pool_compaction", {
       cursorPermissionWaiterReason:
@@ -82320,19 +82363,6 @@ export function createAgentChatService(args: {
     return new Error(notice.message);
   };
 
-  /**
-   * A message a usage limit holds travels with the chat's move: while that
-   * move is being sent it stays as it is. A change here would miss the copy
-   * on the other machine; after a failed move it can change here, and after
-   * a landed one it is the other machine's.
-   */
-  const assertHeldSteerNotMoving = (sessionId: string): void => {
-    const record = readCrossMachineMove(sessionId)?.record;
-    if (!crossMachineMoveSending(record)) return;
-    const machine = record?.targetMachineName?.trim() || "another machine";
-    throw new AdeExpectedError(`This message is moving with the chat to ${machine}. Try again once the move ends.`, "user");
-  };
-
   const cancelSteer = async (args: AgentChatCancelSteerArgs): Promise<void> => {
     assertChatRuntimeOwnedHere(args.sessionId, "cancel a queued message in");
     const removed = await cancelSteerWithoutReview(args);
@@ -82353,8 +82383,9 @@ export function createAgentChatService(args: {
     let removedSteer: QueuedSteer | undefined;
     const heldIndex = managed.usageLimitHeldSteers?.findIndex((steer) => steer.steerId === steerId) ?? -1;
     if (heldIndex !== -1) {
-      // Held by a usage limit, on the session: no runtime has it.
-      assertHeldSteerNotMoving(sessionId);
+      // Held by a usage limit, on the session: no runtime has it. It travels
+      // with a move being sent, so it stays as it is until the move ends.
+      assertChatNotMovingAway(sessionId, "steer");
       [removedSteer] = managed.usageLimitHeldSteers!.splice(heldIndex, 1);
       if (!managed.usageLimitHeldSteers!.length) delete managed.usageLimitHeldSteers;
       removed = true;
@@ -82489,8 +82520,9 @@ export function createAgentChatService(args: {
     const runtime = managed.runtime;
     const held = managed.usageLimitHeldSteers?.find((steer) => steer.steerId === steerId);
     if (held) {
-      // Held by a usage limit, on the session. An empty edit removes it.
-      assertHeldSteerNotMoving(sessionId);
+      // Held by a usage limit, on the session. An empty edit removes it. It
+      // travels with a move being sent, so it stays as it is until then.
+      assertChatNotMovingAway(sessionId, "steer");
       if (!trimmed.length) {
         await cancelSteerWithoutReview({ sessionId, steerId, requireQueued: true });
         return;
@@ -83050,8 +83082,9 @@ export function createAgentChatService(args: {
     const managed = ensureManagedSession(sessionId);
     const held = managed.usageLimitHeldSteers;
     if (held?.some((steer) => steer.steerId === steerId)) {
-      // Held by a usage limit, on the session, whatever the provider.
-      assertHeldSteerNotMoving(sessionId);
+      // Held by a usage limit, on the session, whatever the provider. It
+      // travels with a move being sent, so it stays as it is until then.
+      assertChatNotMovingAway(sessionId, "steer");
       const reordered = reorderedSteers(held, steerId, toIndex);
       if (!reordered) throw steerNoLongerQueued(managed, steerId);
       managed.usageLimitHeldSteers = reordered;
