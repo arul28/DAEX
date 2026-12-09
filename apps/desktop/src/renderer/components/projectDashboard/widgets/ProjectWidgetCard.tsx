@@ -108,17 +108,32 @@ export function WidgetList({
  * `gridRef` is the tile grid, which hides its overflow.
  */
 export function useTileOverflow(gridRef: RefObject<HTMLElement | null>, total: number, shown: number): boolean {
+  const inPreview = useProjectWidgetPreview();
   const [clipped, setClipped] = useState(false);
   useLayoutEffect(() => {
     const element = gridRef.current;
     if (!element) return undefined;
-    const measure = () => setClipped(element.scrollHeight > element.clientHeight + 1);
+    // Whether the last tile ends past the grid's content box. Measured against
+    // the content box (padding included in neither side), so the footer's own
+    // padding never keeps the line showing once the tiles fit.
+    const measure = () => {
+      const last = element.lastElementChild;
+      if (!last) {
+        setClipped(false);
+        return;
+      }
+      const box = element.getBoundingClientRect();
+      const paddingBottom = Number.parseFloat(getComputedStyle(element).paddingBottom) || 0;
+      setClipped(last.getBoundingClientRect().bottom > box.top + element.clientHeight - paddingBottom + 1);
+    };
     measure();
+    // Tiles can grow on their own (a machine coming online shows its gauges).
     const observer = new ResizeObserver(measure);
     observer.observe(element);
+    for (const child of Array.from(element.children)) observer.observe(child);
     return () => observer.disconnect();
   }, [gridRef, shown]);
-  return clipped || total > shown;
+  return !inPreview && (clipped || total > shown);
 }
 
 export function WidgetMoreFooter({ item, total }: { item: ProjectWidgetItem; total: number }) {

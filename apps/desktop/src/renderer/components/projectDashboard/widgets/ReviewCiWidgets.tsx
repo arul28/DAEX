@@ -2,7 +2,7 @@ import { useCallback, useMemo } from "react";
 import type { BranchRunsResult, BranchWorkflowRun, OpenProjectBinding } from "../../../../shared/types";
 import { CheckCircle, Eye, GitPullRequest, XCircle } from "@phosphor-icons/react";
 import { relativeTimeShort } from "../../home/widgets/widgetHooks";
-import { usePinnedActiveRead, useProjectDashboardData, type DashboardPr } from "../projectDashboardData";
+import { isOlderMachineReadError, usePinnedActiveRead, useProjectDashboardData, type DashboardPr } from "../projectDashboardData";
 import type { DraftContextAttachment } from "../projectDashboardLayout";
 import { ProjectWidgetCard, WidgetFilterPills, WidgetReadState, useWidgetSetting, type ProjectWidgetProps, WidgetList, LIST_RENDER_CAP } from "./ProjectWidgetCard";
 import { AgeChip, AvatarStack, ChecksRing, DiffStat, PrStateTile, RunStrip, type RunState } from "./visuals";
@@ -229,7 +229,7 @@ export function CiHealthWidget({ item, expanded }: ProjectWidgetProps) {
       if (!getRuns) return Promise.resolve({ branch, runs: [], unavailableReason: "Runs are unavailable here." });
       return getRuns({ branch, limit: BRANCH_RUNS_LIMIT }, pin).catch((error: unknown) => {
         // A machine on an older DAEX has no such read yet: say what fixes it.
-        if (/unknown action|not allowed|no handler|unsupported/i.test(error instanceof Error ? error.message : String(error))) {
+        if (isOlderMachineReadError(error)) {
           return { branch, runs: [], unavailableReason: "Update DAEX on this project's machine to see its runs." };
         }
         throw error;
@@ -280,9 +280,7 @@ export function CiHealthWidget({ item, expanded }: ProjectWidgetProps) {
   const failingCount = rows.filter((row) => row.kind !== "commit").length;
   const shown = rows.slice(0, expanded ? rows.length : LIST_RENDER_CAP);
   const tone = rate == null ? "quiet" : rate >= 90 ? "ok" : rate >= 70 ? "warn" : "crit";
-  const unavailable = failed && !result
-    ? `Could not read the runs on ${branch}.`
-    : result?.unavailableReason ?? `No workflow has run on ${branch} yet.`;
+  const unavailable = result?.unavailableReason ?? `No workflow has run on ${branch} yet.`;
 
   return (
     <ProjectWidgetCard icon={CheckCircle} title="CI health" scope={<span className="pdw-branch">{branch}</span>} expanded={expanded}>

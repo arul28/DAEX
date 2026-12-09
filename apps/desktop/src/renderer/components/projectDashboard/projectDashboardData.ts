@@ -12,6 +12,8 @@ import { laneDisplayName, sessionLaneDisplayName } from "../../../shared/laneDis
 import { providerFromChatToolType } from "../../lib/sessions";
 import { arePathsEqual } from "../../lib/pathUtils";
 import { canonicalInputFromSummary, sessionNeedsYou, sessionStatusBucket } from "../../lib/terminalAttention";
+import { isMachineNeedsUpdateError, isUnavailableOnConnectedHostMessage, isUnknownAdeActionMessage, isUnsupportedAdeActionError } from "../../../shared/codedError";
+import { isRelayHostOfflineError, isRemoteMachineAwayError } from "../../../shared/runtimeErrors";
 import { captureError } from "../../../shared/sentry/capture";
 import { isWindowFocused, subscribeWindowFocus } from "../../lib/windowFocus";
 import { isReadStillOwned, useAccountOwnedReadEpoch } from "../../state/accountOwnedCaches";
@@ -285,14 +287,22 @@ function useMinuteTick(running: boolean): number {
   return minute;
 }
 
-/**
- * A read that fails because the project's machine is offline, or runs an
- * older DAEX without this read, is an expected state, not a bug: the widget
- * shows it, and nothing is reported.
- */
-export function isExpectedReadFailure(error: unknown): boolean {
+/** The project's machine runs an older DAEX that does not have this read yet. */
+export function isOlderMachineReadError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
-  return /offline|not connected|unreachable|unknown action|not allowed|no handler|unsupported/i.test(message);
+  return isUnsupportedAdeActionError(error)
+    || isMachineNeedsUpdateError(error)
+    || isUnknownAdeActionMessage(message)
+    || isUnavailableOnConnectedHostMessage(message);
+}
+
+/**
+ * A read that fails because the project's machine is away, or runs an older
+ * DAEX without this read, is an expected state, not a bug: the widget shows
+ * it, and nothing is reported.
+ */
+function isExpectedReadFailure(error: unknown): boolean {
+  return isOlderMachineReadError(error) || isRemoteMachineAwayError(error) || isRelayHostOfflineError(error);
 }
 
 export type PinnedRead<T> = {
@@ -534,7 +544,9 @@ function useProjectUsageStats(enabled: boolean, live: boolean, projectRoot: stri
         })
         .catch((error: unknown) => {
           if (requestRef.current !== request) return;
-          captureError(error, { tags: { surface: "project-dashboard", read: "usage" }, handled: true, level: "warning" });
+          if (!isExpectedReadFailure(error)) {
+            captureError(error, { tags: { surface: "project-dashboard", read: "usage" }, handled: true, level: "warning" });
+          }
           setState((current) => ({ stats: current.stats, failed: true }));
         });
     };

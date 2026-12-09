@@ -203,12 +203,8 @@ function normalizeProjectDashboardConfig(raw: unknown): ProjectDashboardConfig {
   };
 }
 
-/** One project's saved page on this computer, read straight from storage (a page that is not the one in view). */
+/** One project's saved page on this computer, read straight from storage (also for a page that is not the one in view). */
 export function readProjectDashboardConfig(scopeKey: string): ProjectDashboardConfig {
-  return readStoredConfig(scopeKey);
-}
-
-function readStoredConfig(scopeKey: string): ProjectDashboardConfig {
   if (typeof window === "undefined") return defaultProjectDashboardConfig();
   try {
     const raw = window.localStorage.getItem(storageKeyForScope(scopeKey));
@@ -342,7 +338,7 @@ export const useProjectDashboardStore = create<ProjectDashboardStore>((set, get)
         machineId,
         projectKey,
         projectName,
-        config: readStoredConfig(nextScope),
+        config: readProjectDashboardConfig(nextScope),
         savedProjects: readSavedIndex(),
         editing: false,
         expandedWidgetId: null,
@@ -394,7 +390,7 @@ export const useProjectDashboardStore = create<ProjectDashboardStore>((set, get)
       }),
 
     copyLayoutFromScope: (sourceScopeKey) => {
-      const source = readStoredConfig(sourceScopeKey);
+      const source = readProjectDashboardConfig(sourceScopeKey);
       if (source.items.length === 0) return false;
       // The layout only: each project keeps its own accent and wallpaper.
       commit({ ...source, look: get().config.look });
