@@ -15,6 +15,7 @@ import {
   type RetainedPdfSkip,
 } from "./claudeInlineDocument";
 import type { DroidSdkPdfDocument } from "./droidSdkProtocol";
+import { declaredImageMediaType, isProviderImageByteMediaType } from "./providerInlineImage";
 import {
   MAX_PROVIDER_INLINE_FILE_BYTES,
   MAX_PROVIDER_INLINE_IMAGE_BYTES,
@@ -132,11 +133,15 @@ export function droidPdfDocuments(args: {
   const documents: DroidSdkPdfDocument[] = [];
   const mediaText = new Map<RoutedAttachment, string>();
   if (!droidModelReadsPdf(args.modelId)) return { documents, mediaText };
-  // Images go first, as on Claude: they always go inline and stay in the
-  // history too, so a PDF only gets the bytes they leave. The worker fits each
-  // image to the inline image limit, so that limit bounds what it adds.
+  // Images go first, as on Claude: they go inline and stay in the history
+  // too, so a PDF only gets the bytes they leave. The worker fits each image
+  // to the inline image limit, so that limit bounds what it adds. A type the
+  // worker never sends inline (TIFF, HEIC, SVG) costs nothing. An image the
+  // worker then cannot fit still counts, which only errs toward a PDF path.
   for (const attachment of args.attachments) {
     if (attachment.type !== "image" || attachmentIsReferenceOnly(attachment)) continue;
+    const declared = declaredImageMediaType(attachment._resolvedPath, attachment.mimeType);
+    if (declared && !isProviderImageByteMediaType(declared)) continue;
     const size = args.byteSize(attachment);
     if (size == null) continue;
     const retained = retainedBytesForInline(Math.min(size, MAX_PROVIDER_INLINE_IMAGE_BYTES));
