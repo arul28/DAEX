@@ -1,73 +1,113 @@
 /*
- * A "What's new" feature page (WhatsNewFeature.tsx): the words on the left,
- * the picture on the right, both centred on one line. Theme tokens only, so
- * light and dark themes both read. No colour of its own: the only colour on
- * the page is the picture and a brand's mark.
+ * A "What's new" feature page (WhatsNewFeature.tsx), made like a frame of the
+ * launch ad: big words on the left, the real app floating on the sky at the
+ * right, a little turned towards the words, with callouts on its edges. The
+ * panel is always the dark sky (announcements.css), so these colours are
+ * DAEX's own, not the theme's.
  *
  * Every page is the same height, so Back and Next never make the dialog jump.
- * The picture fits its half (container units).
+ * The window fits its half (container units).
  */
 
 .ade-wnf {
   display: grid;
-  grid-template-columns: minmax(0, 290px) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 330px) minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
   align-items: center;
   column-gap: 36px;
   height: clamp(400px, calc(86vh - 130px), 570px);
-  padding: 64px 28px 10px 44px;
+  padding: 62px 36px 14px 48px;
 }
 
 .ade-wnf-text {
   min-width: 0;
-  animation: ade-wnf-in 480ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
+  animation: ade-wnf-rise 620ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
 }
 
-/* Where it lives: the place's mark on a small tile, then its name. */
+/* Where it lives: the place's mark on a small glass tile, then its name. */
 .ade-wnf-place {
   display: flex;
   align-items: center;
   gap: 10px;
   margin: 0;
-  font-size: 16px;
-  font-weight: 600;
-  letter-spacing: -0.01em;
-  color: var(--color-fg);
+  font-size: 14px;
+  font-weight: 560;
+  letter-spacing: -0.005em;
+  color: rgba(233, 228, 255, 0.82);
 }
 .ade-wnf-place-mark {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 5px;
-  min-width: 32px;
-  height: 32px;
+  min-width: 30px;
+  height: 30px;
   padding: 0 6px;
   border-radius: 9px;
-  color: var(--color-fg);
-  background: color-mix(in srgb, var(--color-fg) 8%, transparent);
-  border: 1px solid color-mix(in srgb, var(--color-fg) 10%, transparent);
+  color: #f3f0ff;
+  background: linear-gradient(160deg, rgba(42, 34, 74, 0.92), rgba(20, 17, 36, 0.92));
+  border: 1px solid rgba(196, 181, 253, 0.22);
+  box-shadow: 0 6px 18px -6px rgba(4, 2, 16, 0.8);
 }
-.ade-wnf-place-mark svg { width: 19px; height: 19px; }
+.ade-wnf-place-mark svg { width: 17px; height: 17px; }
 
+/* The headline: heavy, tight, and standing off the sky. */
 .ade-wnf-headline {
-  margin: 18px 0 0;
-  font-size: 34px;
-  font-weight: 600;
-  line-height: 1.08;
-  letter-spacing: -0.025em;
-  color: var(--color-fg);
+  margin: 20px 0 0;
+  font-size: 44px;
+  font-weight: 720;
+  line-height: 1.02;
+  letter-spacing: -0.035em;
+  color: #f6f3ff;
+  text-shadow: 0 2px 18px rgba(5, 3, 20, 0.6);
   text-wrap: balance;
+}
+/* The promise, lit the way the ad lights it. */
+.ade-wnf-lit {
+  background: linear-gradient(180deg, #e4dbff 0%, #b69cff 55%, #9b7bff 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  text-shadow: none;
+  filter: drop-shadow(0 0 22px rgba(139, 92, 246, 0.55));
 }
 
 .ade-wnf-sentence {
-  margin: 14px 0 0;
-  font-size: 15px;
-  line-height: 1.55;
-  color: var(--kit-text-2);
+  margin: 16px 0 0;
+  max-width: 34ch;
+  font-size: 15.5px;
+  font-weight: 450;
+  line-height: 1.5;
+  color: rgba(233, 228, 255, 0.76);
+  text-shadow: 0 1px 12px rgba(5, 3, 20, 0.6);
   text-wrap: pretty;
 }
 
-.ade-wnf-action.kit-btn { margin-top: 22px; }
+/* The way in: the ad's end-card button. */
+.ade-wnf-action {
+  display: inline-flex;
+  align-items: center;
+  height: 38px;
+  margin-top: 26px;
+  padding: 0 18px;
+  border: 0;
+  border-radius: 999px;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 620;
+  letter-spacing: -0.005em;
+  color: #fff;
+  background: linear-gradient(180deg, #9a6bff 0%, #7c3aed 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    0 10px 28px -8px rgba(124, 58, 237, 0.85),
+    0 0 0 1px rgba(196, 181, 253, 0.3);
+  cursor: pointer;
+  transition: filter 160ms ease, transform 160ms ease;
+}
+.ade-wnf-action:hover { filter: brightness(1.1); }
+.ade-wnf-action:active { transform: translateY(1px); }
+.ade-wnf-action:focus-visible { outline: 2px solid #d8ccff; outline-offset: 3px; }
 
 /* The picture's half. */
 .ade-wnf-media {
@@ -79,38 +119,124 @@
   min-width: 0;
   margin: 0;
   container-type: size;
-  animation: ade-wnf-in 560ms cubic-bezier(0.16, 1, 0.3, 1) 70ms backwards;
+  perspective: 1800px;
 }
 
-/* The picture: a hairline edge, lifted off the page. */
+/* The window and what floats on it: as wide as it can be at full height,
+   never wider than the half, leaving room for the callouts to overhang. */
+.ade-wnf-stage {
+  position: relative;
+  width: min(92cqw, 90cqh * var(--wnf-ratio, 1.4286));
+  transform: rotateY(-7deg) rotateX(2deg);
+  transform-style: preserve-3d;
+  animation: ade-wnf-settle 900ms cubic-bezier(0.16, 1, 0.3, 1) 80ms backwards;
+}
+
 .ade-wnf-plate {
+  position: relative;
+  z-index: 1;
   display: block;
-  border-radius: 16px;
-  border: 1px solid color-mix(in srgb, var(--color-fg) 12%, transparent);
-  background: #0b0b10;
+  width: 100%;
+  height: auto;
+  border-radius: 14px;
+  background: #0b0a16;
   box-shadow:
-    0 2px 6px rgba(0, 0, 0, 0.18),
-    0 28px 70px -24px rgba(0, 0, 0, 0.6);
+    0 0 0 1px rgba(196, 181, 253, 0.2),
+    0 36px 90px -18px rgba(4, 2, 16, 0.85),
+    0 0 120px -20px rgba(124, 58, 237, 0.5);
   user-select: none;
 }
-[data-theme="light"] .ade-wnf-plate {
-  box-shadow:
-    0 1px 3px rgba(0, 0, 0, 0.08),
-    0 24px 60px -28px rgba(0, 0, 0, 0.3);
+
+/* A drawn scene in place of a picture. */
+.ade-wnf-scene {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  animation: ade-wnf-rise 760ms cubic-bezier(0.16, 1, 0.3, 1) 80ms backwards;
 }
 
-/* As wide as it can be at full height, but never wider than the half. */
-img.ade-wnf-plate,
-video.ade-wnf-plate {
-  width: min(100cqw, 100cqh * var(--wnf-ratio, 1.4286));
-  max-width: 100%;
+/* A scout, peeking over the window's top edge (the plate hides its feet). */
+.ade-wnf-scout {
+  position: absolute;
+  z-index: 0;
+  top: 0;
+  right: 9%;
+  width: clamp(54px, 11cqw, 78px);
   height: auto;
+  transform: translateY(-62%);
+  filter: drop-shadow(0 8px 16px rgba(4, 2, 16, 0.6));
+  animation: ade-wnf-peek 700ms cubic-bezier(0.34, 1.56, 0.64, 1) 820ms backwards;
+}
+
+/* A callout: one thing the feature does, on glass, over the window's edge. */
+.ade-wnf-callout {
+  position: absolute;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  max-width: 250px;
+  padding: 10px 14px 10px 10px;
+  border-radius: 14px;
+  background: linear-gradient(160deg, rgba(38, 30, 72, 0.9), rgba(18, 15, 36, 0.92));
+  border: 1px solid rgba(196, 181, 253, 0.26);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.06),
+    0 18px 40px -12px rgba(4, 2, 16, 0.9),
+    0 0 34px -10px color-mix(in srgb, var(--wnf-tint) 70%, transparent);
+  backdrop-filter: blur(12px);
+  transform: translateZ(40px);
+  animation: ade-wnf-land 560ms cubic-bezier(0.34, 1.4, 0.64, 1) backwards;
+  animation-delay: calc(700ms + var(--wnf-order, 0) * 140ms);
+}
+/* Overhang by a share of the callout's own width, so a tall picture and a
+   wide one stick out alike, never into the words or past the panel. */
+.ade-wnf-callout[data-spot$="left"] { left: 0; translate: -26% 0; }
+.ade-wnf-callout[data-spot$="right"] { right: 0; translate: 10% 0; }
+.ade-wnf-callout[data-spot="top-left"] { top: 7%; }
+.ade-wnf-callout[data-spot="top-right"] { top: 9%; }
+.ade-wnf-callout[data-spot="left"] { top: 44%; }
+.ade-wnf-callout[data-spot="right"] { top: 42%; }
+.ade-wnf-callout[data-spot="bottom-left"] { bottom: 9%; }
+.ade-wnf-callout[data-spot="bottom-right"] { bottom: 7%; }
+
+.ade-wnf-callout-icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  color: #fff;
+  background: linear-gradient(160deg, color-mix(in srgb, var(--wnf-tint) 92%, #fff 8%), color-mix(in srgb, var(--wnf-tint) 70%, #000 30%));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25);
+}
+.ade-wnf-callout-icon svg { width: 17px; height: 17px; }
+.ade-wnf-callout-icon img { width: 20px; height: 20px; }
+.ade-wnf-callout-words {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 1px;
+}
+.ade-wnf-callout-title {
+  font-size: 13px;
+  font-weight: 620;
+  line-height: 1.25;
+  color: #f6f3ff;
+}
+.ade-wnf-callout-detail {
+  font-size: 11.5px;
+  line-height: 1.3;
+  color: rgba(233, 228, 255, 0.66);
 }
 
 /*
- * A narrow window: the words above with the button beside the headline, and the
- * picture below as large as it fits. A taller page than the wide one makes the
- * room (announcements.css matches it while a page loads).
+ * A narrow window: the words above with the button beside the headline, and
+ * the window below as large as it fits, flat (no tilt) and without callouts
+ * crowding it. A taller page than the wide one makes the room
+ * (announcements.css matches it while a page loads).
  */
 @media (max-width: 900px) {
   .ade-wnf {
@@ -119,7 +245,7 @@ video.ade-wnf-plate {
     row-gap: 18px;
     align-items: start;
     height: clamp(400px, calc(90vh - 110px), 760px);
-    padding: 56px 28px 12px;
+    padding: 58px 28px 16px;
   }
   .ade-wnf-text {
     display: grid;
@@ -129,19 +255,40 @@ video.ade-wnf-plate {
   }
   .ade-wnf-place,
   .ade-wnf-sentence { grid-column: 1 / -1; }
-  .ade-wnf-headline { margin-top: 12px; font-size: 26px; }
-  .ade-wnf-sentence { margin-top: 8px; line-height: 1.45; grid-row: 3; }
-  .ade-wnf-action.kit-btn { margin-top: 12px; grid-row: 2; grid-column: 2; }
+  .ade-wnf-headline { margin-top: 12px; font-size: 30px; }
+  .ade-wnf-sentence { max-width: none; margin-top: 8px; line-height: 1.45; grid-row: 3; }
+  .ade-wnf-action { margin-top: 12px; grid-row: 2; grid-column: 2; }
+  .ade-wnf-stage { transform: none; width: min(100cqw, 100cqh * var(--wnf-ratio, 1.4286)); }
+  .ade-wnf-callout,
+  .ade-wnf-scout { display: none; }
 }
 
-@keyframes ade-wnf-in {
-  from { opacity: 0; transform: translateY(6px); }
-  to { opacity: 1; transform: none; }
+@keyframes ade-wnf-rise {
+  from { opacity: 0; transform: translateY(10px); filter: blur(4px); }
+  to { opacity: 1; transform: none; filter: none; }
+}
+@keyframes ade-wnf-settle {
+  from { opacity: 0; transform: rotateY(-18deg) rotateX(4deg) translateX(40px) scale(0.96); }
+  to { opacity: 1; transform: rotateY(-7deg) rotateX(2deg); }
+}
+@keyframes ade-wnf-land {
+  from { opacity: 0; transform: translateZ(40px) translateY(10px) scale(0.9); }
+  to { opacity: 1; transform: translateZ(40px); }
+}
+@keyframes ade-wnf-peek {
+  from { transform: translateY(10%); }
+  to { transform: translateY(-62%); }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .ade-wnf-text,
-  .ade-wnf-media { animation: none; }
+  .ade-wnf-stage,
+  .ade-wnf-scene,
+  .ade-wnf-scout,
+  .ade-wnf-callout { animation: none; }
 }
 html[data-motion="reduced"] .ade-wnf-text,
-html[data-motion="reduced"] .ade-wnf-media { animation: none; }
+html[data-motion="reduced"] .ade-wnf-stage,
+html[data-motion="reduced"] .ade-wnf-scene,
+html[data-motion="reduced"] .ade-wnf-scout,
+html[data-motion="reduced"] .ade-wnf-callout { animation: none; }

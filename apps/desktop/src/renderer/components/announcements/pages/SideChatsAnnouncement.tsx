@@ -1,4 +1,4 @@
-import { ChatsCircle } from "@phosphor-icons/react";
+import { ChatsCircle, ShieldCheck } from "@phosphor-icons/react";
 import type { AnnouncementPageProps } from "../announcementPages";
 import { WhatsNewFeature } from "./WhatsNewFeature";
 import video from "./assets/side-chat.mp4";
@@ -10,8 +10,11 @@ export default function SideChatsAnnouncement({ close }: AnnouncementPageProps) 
     <WhatsNewFeature
       close={close}
       place={{ icon: <ChatsCircle size={17} weight="fill" />, name: "Chat" }}
-      headline="Ask aside, without derailing the chat."
+      headline="*Ask aside*, without derailing the chat."
       sentence="Type /side and a question. The side chat knows the conversation and changes nothing."
+      callouts={[
+        { spot: "bottom-right", icon: <ShieldCheck size={17} weight="fill" />, tint: "#10b981", title: "Changes nothing", detail: "Knows the chat, leaves it alone" },
+      ]}
       action={{ tipId: "side-chats", label: "Try /side" }}
       recording={{
         video,

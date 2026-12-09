@@ -459,10 +459,20 @@ CTO first run is the model picker: a project with no stored CTO model opens on
 `renderer/components/announcements/`: each page is a component in `pages/`
 with one entry at the top of `ANNOUNCEMENT_PAGES` (`announcementPages.ts`,
 through `lazyPage`). The default component takes `{ close }` and draws
-`WhatsNewFeature`: a headline, one or two sentences, a button that runs a DAEX
-Tip's "Try it", and either a screen recording (an `.mp4` with a still for reduce
-motion) or one picture of the app's real screens (1600x1120 by default). Never
-draw a screen: show the real feature, and use made-up data only inside it.
+`WhatsNewFeature`, made like a frame of the launch ad: a headline whose promise
+is lit (`*like this*`), one or two sentences, a button that runs a DAEX Tip's
+"Try it" (or rings a settings card), and either a screen recording (an `.mp4`
+with a still for reduce motion) or one picture of the app's real screens
+(1600x1120 by default) floating on a tilt. Up to three callouts (each one thing
+the feature does) land on the picture's edges, and a scout can peek over it.
+Never draw a screen: show the real feature, and use made-up data only inside
+it. A feature that is a number or lives outside the window draws a scene
+instead (`pages/whatsNewScenes.tsx`: before and after, a benchmark leaderboard,
+the MacBook notch), from real measurements only.
+
+The window is always daex.dev's dusk sky (`WhatsNewSky.tsx`), whatever the
+theme: `announcements.css` sets dark tokens on the panel. Its clouds move with
+stepped transforms only and stop while the window is behind others.
 
 - **Once per page per account**, keyed by `id`: a local copy and the account
   setting `announcements.seen` merge across devices
@@ -471,7 +481,12 @@ draw a screen: show the real feature, and use made-up data only inside it.
   setup or tour, after onboarding ended on an earlier launch, and only when the
   unasked budget allows. A page older than the account or than 21 days never
   shows by itself. After an update this computer installed, up to two unseen
-  pages then the release notes show after the splash.
+  pages then the release notes show after the splash. Only a showing with
+  pages spends the unasked budget; the release notes alone do not.
+- **Not over writing**: it waits while a focused field holds text, an IME
+  composition is open, or a focused terminal was typed in within the last
+  minute. A terminal an agent works in stays focused for hours, so focus alone
+  does not hold it.
 - A self-opening showing waits for its first page's code to load, so the window
   never opens empty. Help › What's new shows every page at once.
 - **iPhone**: `apps/ios/ADE/App/WhatsNew.swift` has its own few pages, for what

@@ -1,4 +1,4 @@
-import { AppleLogo } from "@phosphor-icons/react";
+import { AppleLogo, HandSwipeRight } from "@phosphor-icons/react";
 import type { AnnouncementPageProps } from "../announcementPages";
 import { WhatsNewFeature } from "./WhatsNewFeature";
 import video from "./assets/iphone-duo.mp4";
@@ -11,8 +11,11 @@ export default function IphoneDuoAnnouncement({ close }: AnnouncementPageProps) 
     <WhatsNewFeature
       close={close}
       place={{ icon: <AppleLogo size={17} weight="fill" />, name: "iOS simulator" }}
-      headline="Test on iPhone Duo."
+      headline="Test on *iPhone Duo*."
       sentence="Run your app on the foldable in the simulator, then drag the hinge."
+      callouts={[
+        { spot: "top-left", icon: <HandSwipeRight size={17} weight="fill" />, title: "Drag the hinge", detail: "Watch your layout follow" },
+      ]}
       action={{ tipId: "ios-simulator", label: "Open the simulator" }}
       recording={{
         video,

@@ -239,6 +239,8 @@ function setting(entryId: string, label: string): AdeTipAction {
     settingId: entryId,
   };
 }
+/** Goes to a settings card and rings it (What's new pages use it for a place with no tip). */
+export const settingTipAction = setting;
 const connections = (tab: ConnectionsPanelTab, label: string): AdeTipAction => ({
   place: { kind: "connections", tab },
   spots: [spot(`connections-${tab}`, label)],
