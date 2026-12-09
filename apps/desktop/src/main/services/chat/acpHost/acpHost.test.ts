@@ -2508,6 +2508,7 @@ describe("MCP injection", () => {
         registryMcpBridge: {
           names: new Set(["HIGGSFIELD", "legacy"]),
           command: "/opt/daex/bin/daex",
+          env: { ADE_HOME: "/tmp/test-ade-home" },
         },
       }),
     );
@@ -2518,15 +2519,16 @@ describe("MCP injection", () => {
         name: "HIGGSFIELD",
         command: "/opt/daex/bin/daex",
         args: ["mcp", "stdio-bridge", "registry", "HIGGSFIELD"],
-        env: [],
+        env: expect.arrayContaining([{ name: "ADE_HOME", value: "/tmp/test-ade-home" }]),
       },
       {
         name: "legacy",
         command: "/opt/daex/bin/daex",
         args: ["mcp", "stdio-bridge", "registry", "legacy"],
-        env: [],
+        env: expect.arrayContaining([{ name: "ADE_HOME", value: "/tmp/test-ade-home" }]),
       },
     ]);
+    expect(JSON.stringify(servers)).not.toContain("secret-tok");
   });
 });
 

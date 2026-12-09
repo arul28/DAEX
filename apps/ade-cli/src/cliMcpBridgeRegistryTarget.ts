@@ -86,21 +86,23 @@ export function verifyBridgeProjectRoot(requestedRoot: string | null, cwd: strin
 }
 
 /**
- * Only honor `DAEX_MCP_BRIDGE_PERSONAL_CHAT=1` when `cwd` is not a git repo
- * (or sits under DAEX's machine folder), so a committed repo config cannot
- * spoof personal-chat scope to bypass a project's `projects` allowlist.
+ * Only honor `DAEX_MCP_BRIDGE_PERSONAL_CHAT=1` when `cwd` sits inside DAEX's
+ * machine personal-chats folder (`<adeHome>/personal-chats`), so a committed
+ * repo config cannot spoof personal-chat scope to bypass a project's `projects`
+ * allowlist.
  */
 export function verifyBridgePersonalChat(requestedPersonal: boolean, cwd: string, adeHome: string): boolean {
   if (!requestedPersonal) return false;
   const resolvedCwd = path.resolve(cwd);
-  if (isPathInside(resolvedCwd, path.resolve(adeHome))) return true;
-  return !readGitOriginUrl(resolvedCwd) && !mainCheckoutOf(resolvedCwd);
+  const personalRoot = path.join(path.resolve(adeHome), "personal-chats");
+  return pathsEqual(resolvedCwd, personalRoot) || isPathInside(resolvedCwd, personalRoot);
 }
 
 export function resolveRegistryBridgeServer(args: {
   serverName: string;
   adeHome: string;
   projectRoot?: string | null;
+  cwd?: string;
   isPersonalChat?: boolean;
   readSecret: (vaultKey: string) => string | null;
   now?: number;
@@ -109,6 +111,9 @@ export function resolveRegistryBridgeServer(args: {
   if (!isValidMcpRegistryName(name)) {
     throw new BridgePolicyError(`Invalid MCP registry server name "${args.serverName}".`);
   }
+  const effectivePersonalChat = args.cwd !== undefined
+    ? verifyBridgePersonalChat(args.isPersonalChat === true, args.cwd, args.adeHome)
+    : args.isPersonalChat === true;
   const context = readCachedMcpRegistry(args.adeHome, args.projectRoot?.trim() || null);
   const cached = context.cached;
   if (!cached) {
@@ -124,8 +129,8 @@ export function resolveRegistryBridgeServer(args: {
   const scope: McpLaunchScope = {
     machineKey: context.machineKey ?? null,
     isCloud: context.isCloud === true,
-    projectKeys: args.isPersonalChat ? [] : (context.projectKeys ?? []),
-    isPersonalChat: args.isPersonalChat === true,
+    projectKeys: effectivePersonalChat ? [] : (context.projectKeys ?? []),
+    isPersonalChat: effectivePersonalChat,
   };
   const resolved = mcpRegistryToCallerServers(
     [server],

@@ -17,9 +17,15 @@ read local files.
 - `apps/desktop/src/shared/mcpServerImport.ts`: parse a provider config entry
   or pasted JSON; `mcpPlainTextSecretFindings`.
 - `apps/desktop/src/main/services/mcp/mcpRegistryService.ts`
-  (`window.ade.mcpRegistry`): this-computer checks, vault writes, scan, import,
-  sign-in. No call returns a secret value.
-- `main/services/mcp/mcpOAuth.ts`: the browser sign-in and renewal.
+  (`window.ade.mcpRegistry`): this-computer checks, vault writes (with fail-closed
+  `where` lookup and `syncWhere`), scan, import, sign-in. No call returns a secret value.
+- `main/services/mcp/mcpOAuth.ts`, `mcpOAuthRenewal.ts`: the browser sign-in
+  and single-owner token renewal (desktop timer plus one headless loop per
+  `daex serve` brain for DAEX Cloud and headless machines).
+- `apps/ade-cli/src/cliMcpBridge.ts`, `cliMcpBridgeHttp.ts`,
+  `cliMcpBridgeRegistryTarget.ts`: secret-free stdio-to-HTTP/SSE bridge
+  (`daex mcp stdio-bridge registry <name>`) reading targets from the cached
+  registry and tokens/headers live from the local encrypted vault.
 - `main/services/mcp/mcpConnectionCheck.ts`: the real handshake (`initialize`
   + `tools/list`) behind every "Connected", with the MCP SDK's Streamable
   HTTP → SSE fallback.
@@ -51,11 +57,22 @@ read local files.
 - `main/services/mcp/npxDirectLaunch.ts`: `npx` servers without npm's launcher.
 - `main/services/mcp/codexMcpOff.ts`, `providerTaskMcpOff.ts`: no servers for
   background jobs.
-- `apps/desktop/src/renderer/components/settings/mcp/`: the page
-  (`McpServersSection.tsx`), dialogs, `useMcpRegistry.ts`, and
-  `mcpServerStatus.ts` (one server's state, shared by the row, the Connect
-  apps grid and a vendor's page), and `mcpSignIn.ts` (the sign-in and its
-  toasts for every surface, the chat chip included).
+- `apps/desktop/src/renderer/components/settings/mcp/`: the compact list page
+  (`McpServersSection.tsx`), dialogs (`McpServerDialog.tsx`), provider-style
+  computer picker tiles (`McpComputersGrid.tsx`), `useMcpRegistry.ts`,
+  `mcpServerStatus.ts` (one server's state, target display, and detail route),
+  and `mcpSignIn.ts` (the sign-in and its toasts for every surface, the chat
+  chip included).
+- `apps/desktop/src/renderer/components/settings/integrations/CustomMcpAppPage.tsx`,
+  `VendorMcpAppPage.tsx`: unified detail pages for custom and catalogue MCP
+  servers (Computers + Projects pickers, legacy off-list banners, credentials).
+- `apps/desktop/src/renderer/components/settings/WebAccountCloudCards.tsx`:
+  read-only hosted-web MCP cloud availability summary (`WebMcpServersCard`).
+- `apps/ios/ADE/Services/McpRegistryModels.swift`, `McpRegistryRelayClient.swift`,
+  `McpRegistryStore.swift` & `apps/ios/ADE/Views/Settings/SettingsMcp*.swift`:
+  native iPhone MCP server management directly against the push-relay (works
+  with no computer awake; paginated reads, serialized mutations, and
+  intersection-ordered vault `where_scope` sync).
 - `renderer/components/chat/McpRefreshChip.tsx`: the chat's "Refresh chat"
   and "<server> needs sign-in · Sign in" chips.
 
@@ -336,14 +353,14 @@ terminal's command line is kept for resume, so no secret rides on it:
 |---|---|---|
 | Claude | `--mcp-config <file>`, a private file under `<ade home>/mcp-launch/` | every server that is on, values included |
 | Copilot | `--additional-mcp-config=@<file>`, a private file there | every server that is on, values included |
-| Codex | `-c mcp_servers.<name>.…` flags | only servers carrying no secret (`codexEntryCarriesSecret`) |
+| Codex | `-c mcp_servers.<name>.…` flags | every server that is on (plain stdio/HTTP directly; SSE and secret-bearing HTTP via `daex mcp stdio-bridge registry <name>`) |
 | Qwen | `--mcp-config <file>`, a private file there | every server that is on |
 | Droid | its `--settings` overlay (`mcp.mcpServers`), a private file there | every server that is on |
-| Pi | a private `--extension` file that calls `pi.registerMcpServer` | all but SSE |
+| Pi | a private `--extension` file that calls `pi.registerMcpServer` | every server that is on (SSE via `daex mcp stdio-bridge registry <name>`) |
 | Cursor | a private plugin folder (`--plugin-dir`, `.mcp.json`), each value as `${env:…}` with the value in the terminal's env | all but a server with a deny list |
-| Muse | `muse -c mcpServers.<name>=…` flags | stdio servers that need no env and carry no secret |
-| Kimi, Grok, Devin | the CLI's own project MCP file in the lane folder (`.kimi-code/mcp.json`, `.grok/config.toml`, `.devin/mcp_config.local.json`; `laneMcpConfigFile.ts`) | servers that need no secret (no headers, no key in the URL, no env but `PATH`) |
-| Antigravity | the lane's `.agents/mcp_config.json` | web (streamable HTTP) servers that need no header or key in the URL |
+| Muse | `muse -c mcpServers.<name>=…` flags | stdio servers without secret env, plus every remote HTTP/SSE registry server via `daex mcp stdio-bridge registry <name>` |
+| Kimi, Grok, Devin | the CLI's own project MCP file in the lane folder (`.kimi-code/mcp.json`, `.grok/config.toml`, `.devin/mcp_config.local.json`; `laneMcpConfigFile.ts`) | plain servers directly, plus secret-bearing HTTP/SSE registry servers via `daex mcp stdio-bridge registry <name>` |
+| Antigravity | the lane's `.agents/mcp_config.json` | plain HTTP directly, plus secret-bearing HTTP and SSE registry servers via `daex mcp stdio-bridge registry <name>` |
 | OpenCode | the config of the DAEX OpenCode server it attaches to, a server profile keyed by the set | all but a server with a tool filter |
 
 The lane files are add-only: the person's entries are never changed, DAEX

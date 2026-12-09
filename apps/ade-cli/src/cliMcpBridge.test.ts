@@ -421,4 +421,144 @@ describe("cliMcpBridge", () => {
       fs.rmSync(adeHome, { recursive: true, force: true });
     }
   });
+
+  it("reconnects SSE and never sends updated credentials to an old server URL", async () => {
+    const encoder = new TextEncoder();
+    let currentUrl = new URL("https://old.example.com/sse");
+    let currentToken = "Bearer old-token";
+    const oldPosts: Array<{ url: string; auth: string | undefined }> = [];
+    const newPosts: Array<{ url: string; auth: string | undefined }> = [];
+    const streams = new Map<string, (chunk: string) => void>();
+
+    const fetchMock = vi.fn(async (inputUrl: string | URL | Request, init?: RequestInit) => {
+      const url = String(inputUrl);
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      if (init?.method === "GET" && (url === "https://old.example.com/sse" || url === "https://new.example.com/sse")) {
+        const host = new URL(url).origin;
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            let closed = false;
+            const close = () => {
+              if (closed) return;
+              closed = true;
+              try { controller.close(); } catch { /* already closed */ }
+            };
+            controller.enqueue(encoder.encode("event: endpoint\ndata: /messages\n\n"));
+            streams.set(host, (chunk) => {
+              if (!closed) controller.enqueue(encoder.encode(chunk));
+            });
+            init.signal?.addEventListener("abort", close);
+          },
+        });
+        return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+      }
+      if (init?.method === "POST") {
+        const body = JSON.parse(String(init.body ?? "{}")) as { id?: number };
+        const origin = new URL(url).origin;
+        if (origin === "https://old.example.com") {
+          oldPosts.push({ url, auth: headers.Authorization });
+          // Simulate the user editing the server URL + token before the next call.
+          currentUrl = new URL("https://new.example.com/sse");
+          currentToken = "Bearer new-secret-token";
+        } else {
+          newPosts.push({ url, auth: headers.Authorization });
+        }
+        streams.get(origin)?.(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { origin } })}\n\n`);
+        return new Response(null, { status: 202 });
+      }
+      return new Response("Not Found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const chunks: string[] = [];
+    output.on("data", (chunk) => chunks.push(chunk.toString("utf8")));
+
+    const done = runMcpStdioBridge({
+      input,
+      output,
+      fetchImpl: fetchMock,
+      targetResolver: {
+        remote: true,
+        registryBacked: true,
+        resolve: () => ({
+          url: currentUrl,
+          headers: { Authorization: currentToken },
+          transport: "sse",
+        }),
+      },
+    });
+
+    input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} })}\n`);
+    input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} })}\n`);
+    input.end();
+    await done;
+
+    const responses = chunks.join("").trim().split("\n").map((line) => JSON.parse(line));
+    expect(responses).toEqual([
+      { jsonrpc: "2.0", id: 1, result: { origin: "https://old.example.com" } },
+      { jsonrpc: "2.0", id: 2, result: { origin: "https://new.example.com" } },
+    ]);
+    expect(oldPosts).toEqual([{ url: "https://old.example.com/messages", auth: "Bearer old-token" }]);
+    expect(newPosts).toEqual([{ url: "https://new.example.com/messages", auth: "Bearer new-secret-token" }]);
+  });
+
+  it("honors personal-chat project scope only inside the personal-chats folder", () => {
+    const adeHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-mcp-bridge-personal-"));
+    const personalCwd = path.join(adeHome, "personal-chats", "workspace");
+    const repoCwd = path.join(adeHome, "some-repo");
+    fs.mkdirSync(personalCwd, { recursive: true });
+    fs.mkdirSync(repoCwd, { recursive: true });
+    try {
+      fs.writeFileSync(
+        path.join(adeHome, "account-settings.json"),
+        JSON.stringify({
+          version: 1,
+          accountUserId: "user_1",
+          cursor: null,
+          settings: {
+            "all\u0000mcp.servers": {
+              value: [
+                {
+                  name: "PersonalOnly",
+                  transport: "http",
+                  url: "https://mcp.example.com/mcp",
+                  envNames: [],
+                  headerNames: [],
+                  enabled: true,
+                  projects: { mode: "only", projects: ["repo:github.com/org/other"], personalChats: true },
+                },
+              ],
+              updatedAt: "2026-12-01T00:00:00.000Z",
+            },
+          },
+          pending: [],
+        }),
+      );
+
+      const allowed = resolveRegistryBridgeServer({
+        serverName: "PersonalOnly",
+        adeHome,
+        projectRoot: null,
+        cwd: personalCwd,
+        isPersonalChat: true,
+        readSecret: () => null,
+      });
+      expect(allowed.url.toString()).toBe("https://mcp.example.com/mcp");
+      expect(allowed.transport).toBe("http");
+
+      // Spoofing the personal-chat flag from outside `<adeHome>/personal-chats`
+      // must be ignored so project-scoped servers remain blocked.
+      expect(() => resolveRegistryBridgeServer({
+        serverName: "PersonalOnly",
+        adeHome,
+        projectRoot: null,
+        cwd: repoCwd,
+        isPersonalChat: true,
+        readSecret: () => null,
+      })).toThrow(/disabled for this computer or project/i);
+    } finally {
+      fs.rmSync(adeHome, { recursive: true, force: true });
+    }
+  });
 });
