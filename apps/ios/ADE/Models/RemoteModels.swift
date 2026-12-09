@@ -4776,6 +4776,8 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
   /// Who sent a `user_message` the person did not write (`metadata.sentBy`,
   /// `metadata.agentRelay`): drawn as one row naming the sender (`WorkProvenanceMessageRow`).
   var userMessageProvenance: WorkChatProvenance?
+  /// An app sent it through DAEX MCP (`metadata.remoteMcp`): its sender note is stripped too.
+  var userMessageSentThroughMcp = false
   /// True for the hand-off ADE sends a rebuilt provider thread
   /// (`metadata.kind == "continuity_recovery"`). Never a bubble: the user did
   /// not write it. Same rule as desktop `foldContinuityRecovery`.
@@ -4893,6 +4895,7 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     var metadataGuestAuthorName: String?
     var metadataBotAuthor: WorkBotAuthor?
     var metadataProvenance: WorkChatProvenance?
+    var metadataSentThroughMcp = false
     var clientSendId: String?
     var messageId: String?
     var steerId: String?
@@ -5025,6 +5028,7 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
            let botId = nonEmptyTrimmed(reply.botId) {
           metadataBotAuthor = WorkBotAuthor(botId: botId, name: reply.name, animal: reply.look?.animal, color: reply.look?.color, skin: reply.look?.skin, requestId: reply.requestId, outcome: reply.outcome)
         }
+        metadataSentThroughMcp = metadata.contains(MetadataKey("remoteMcp"))
         // Same order as `WorkChatProvenance(metadata:)`: a scout's answer has none.
         let botReplyMissingOrNull = (try? metadata.decodeNil(forKey: MetadataKey("botReply"))) != false
         if botReplyMissingOrNull {
@@ -5114,6 +5118,7 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     userMessageGuestAuthorName = rawEvent?.type == "user_message" ? rawEvent?.metadataGuestAuthorName : nil
     userMessageBotAuthor = rawEvent?.type == "user_message" ? rawEvent?.metadataBotAuthor : nil
     userMessageProvenance = rawEvent?.type == "user_message" ? rawEvent?.metadataProvenance : nil
+    userMessageSentThroughMcp = rawEvent?.type == "user_message" && rawEvent?.metadataSentThroughMcp == true
     userMessageIsRecoveryHandOff = rawEvent?.type == "user_message" && rawEvent?.metadataMarksRecoveryHandOff == true
     userMessageIsRestartResume = rawEvent?.type == "user_message" && rawEvent?.metadataMarksRestartResume == true
     userMessageScheduledWakeLine = rawEvent?.type == "user_message" ? rawEvent?.metadataScheduledWakeLine : nil
@@ -5806,7 +5811,13 @@ let agentChatAdeAuthoredMetadataKeys = [
 
 private struct AgentChatSpawnCompletionContainer: Decodable {
   var spawnCompletion: AgentChatSpawnCompletionPayload?
+  /// Present on a scout's answer to an ask, which also carries
+  /// `spawnCompletion`: it stays a message so its ask card reads the reply.
+  var botReply: AgentChatMetadataPresence?
 }
+
+/// Any JSON object: only whether the key is there matters.
+private struct AgentChatMetadataPresence: Decodable {}
 
 /// `metadata.prWatchWake` on a PR Watch / Ship wake, or
 /// `metadata.terminalWatchWake` on a terminal watch wake. Only the card matters
@@ -6277,7 +6288,8 @@ extension AgentChatEvent {
     switch type {
     case "user_message":
       let eventTurnId = try container.decodeIfPresent(String.self, forKey: .turnId)
-      if let completion = try container.decodeIfPresent(AgentChatSpawnCompletionContainer.self, forKey: .metadata)?.spawnCompletion {
+      let spawnContainer = try container.decodeIfPresent(AgentChatSpawnCompletionContainer.self, forKey: .metadata)
+      if let completion = spawnContainer?.spawnCompletion, spawnContainer?.botReply == nil {
         self = completion.event(fallbackTurnId: eventTurnId)
         return
       }

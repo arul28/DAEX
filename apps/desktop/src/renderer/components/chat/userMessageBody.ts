@@ -14,7 +14,7 @@ import {
 } from "../../../shared/chatOutputContext";
 import { parseThreadReviewBlock, type ParsedThreadReviewComment } from "../../../shared/threadComments";
 import { BRAND } from "../../../shared/brand";
-import { withoutMessageSourceNote } from "../../../shared/messageSourceNote";
+import { hasMessageSource, withoutMessageSourceNote } from "../../../shared/messageSourceNote";
 
 type UserMessageEvent = Extract<AgentChatEvent, { type: "user_message" }>;
 type BoardMove = NonNullable<NonNullable<UserMessageEvent["metadata"]>["boardMove"]>;
@@ -91,7 +91,7 @@ function foldedMessage(event: UserMessageEvent): FoldedMessage | null {
   const metadata = event.metadata;
   if (!metadata) return null;
   // The sender note is for the agent; the row names the sender to a person.
-  const text = withoutMessageSourceNote(event.text);
+  const text = hasMessageSource(metadata) ? withoutMessageSourceNote(event.text) : event.text;
   const shown = event.displayText?.trim() || "";
   // The preview is the display line, unless it only repeats the sender; then
   // the prompt itself. A schedule's own title is kept even when it does.
@@ -234,8 +234,9 @@ export function resolveUserMessageBody(event: UserMessageEvent): UserMessageBody
   const fold = event.metadata?.hideFullPrompt === true ? null : foldedMessage(event);
   if (fold) return { kind: "folded", fold };
   const displayText = event.displayText?.trim() ? unwrapCtoMidTaskText(event.displayText.trim()) : "";
-  // A stored text a rerun sent again can carry the sender note: the agent's, not the person's (iOS strips it the same way).
-  const unwrappedText = unwrapCtoMidTaskText(withoutMessageSourceNote(event.text));
+  // A message another sender sent (the CTO's, an MCP app's) carries the note
+  // for the agent, not the person; a person's own text is left whole (iOS strips it the same way).
+  const unwrappedText = unwrapCtoMidTaskText(hasMessageSource(event.metadata) ? withoutMessageSourceNote(event.text) : event.text);
   if (event.metadata?.hideFullPrompt === true) return { kind: "brief", text: displayText };
   const pastedPrompt = userMessageHasPastedPrompt(event);
   const review = parseThreadReviewBlock(unwrappedText) ?? (displayText ? parseThreadReviewBlock(displayText) : null);

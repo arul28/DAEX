@@ -21,6 +21,16 @@ const LEGACY_MESSAGE_SOURCE_NOTE_PREFIXES = [
 const NOTE_PREFIXES: readonly string[] = [...Object.values(MESSAGE_SOURCE_NOTE), ...LEGACY_MESSAGE_SOURCE_NOTE_PREFIXES];
 
 /**
+ * The host marked the message as another sender's (`messageSourceNote` reads
+ * the same fields), so it may carry a note. A person's own text never does.
+ */
+export function hasMessageSource(metadata: unknown): boolean {
+  if (!metadata || typeof metadata !== "object") return false;
+  const fields = metadata as Record<string, unknown>;
+  return Boolean(fields.agentRelay || fields.remoteMcp || fields.sentBy || fields.botReply);
+}
+
+/**
  * The text without the sender note at its start. A note is one paragraph;
  * more than one is never written, but a text that has one is never given a
  * second, so at most a few are taken off. A rerun sends the stored text again,

@@ -2773,6 +2773,7 @@ struct WorkChatEnvelope: Identifiable, Equatable {
   var userMessageGuestAuthorName: String? = nil
   var userMessageBotAuthor: WorkBotAuthor? = nil
   var userMessageProvenance: WorkChatProvenance? = nil
+  var userMessageSentThroughMcp = false
   var userMessageIsRecoveryHandOff = false
   /// True for the message that continues a chat after ADE restarted
   /// (`workIsRestartResumeScheduleId`). Never a bubble.

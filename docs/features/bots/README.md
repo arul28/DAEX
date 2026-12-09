@@ -470,7 +470,9 @@ side and nothing polls, so a reload, reconnect or replay draws the same rows.
   message the CTO sent for the person stays their bubble, with a small crown
   beside it. iOS draws the same rows (`WorkProvenanceMessageRow`) and never
   splits them into pieces. The host's sender note stays in what the model reads
-  and is stripped from what the person reads (`withoutMessageSourceNote`).
+  and is stripped from what the person reads (`withoutMessageSourceNote`), only
+  on a message the host marked as another sender's (`hasMessageSource`), so a
+  person's own text that starts the same way stays whole.
 
 ## Agents and scouts
 

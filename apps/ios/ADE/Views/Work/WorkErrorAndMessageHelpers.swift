@@ -309,9 +309,14 @@ struct WorkChatMessageFold {
   mutating func consume(_ envelope: WorkChatEnvelope) {
     switch envelope.event {
     case .userMessage(let rawText, let attachments, let turnId, let steerId, let deliveryState, let processed):
-      // The note DAEX puts above another agent's message is the agent's to
+      // The note DAEX puts above another sender's message is the agent's to
       // read; the person sees the sender on the row (desktop `foldedMessage`).
-      let text = workWithoutMessageSourceNote(rawText)
+      // Only a message the host marked as another sender's has one, so a
+      // person's own text that starts the same way stays whole.
+      let fromSender = envelope.userMessageProvenance != nil
+        || envelope.userMessageBotAuthor != nil
+        || envelope.userMessageSentThroughMcp
+      let text = fromSender ? workWithoutMessageSourceNote(rawText) : rawText
       previousEnvelopeWasAssistantText = false
       // Queued steers render as inline cards above the composer and do not end an in-flight turn.
       if deliveryState == "queued", steerId != nil {
@@ -1483,6 +1488,7 @@ func makeWorkChatEnvelope(from entry: AgentChatEventEnvelope) -> WorkChatEnvelop
   envelope.userMessageGuestAuthorName = entry.userMessageGuestAuthorName
   envelope.userMessageBotAuthor = entry.userMessageBotAuthor
   envelope.userMessageProvenance = entry.userMessageProvenance
+  envelope.userMessageSentThroughMcp = entry.userMessageSentThroughMcp
   envelope.userMessageIsRecoveryHandOff = entry.userMessageIsRecoveryHandOff
   envelope.userMessageIsRestartResume = entry.userMessageIsRestartResume
   envelope.userMessageScheduledWakeLine = entry.userMessageScheduledWakeLine
