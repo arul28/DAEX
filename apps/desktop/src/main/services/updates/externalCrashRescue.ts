@@ -290,10 +290,10 @@ export function resolveExternalRescueDir(options: {
   }
   if (options.adeHome?.trim()) return path.posix.join(options.adeHome.trim(), "rescue");
   if (env.ADE_HOME?.trim()) return path.posix.join(env.ADE_HOME.trim(), "rescue");
-  if (options.homeDir?.trim()) {
-    return path.posix.join(options.homeDir.trim(), channel === "alpha" ? ".ade-alpha" : ".ade", "rescue");
-  }
-  return path.join(resolveDefaultAdeHome(channel === "alpha" ? "alpha" : null), "rescue");
+  const resolvedChannel = channel === "alpha" ? "alpha" : null;
+  const baseHome = options.homeDir?.trim() || os.homedir();
+  const adeHomeDirName = path.basename(resolveDefaultAdeHome(resolvedChannel, baseHome));
+  return path.posix.join(baseHome, adeHomeDirName, "rescue");
 }
 
 /** Retry a filesystem or installer launch operation on transient Windows AV `EBUSY`/`EPERM`/`EACCES` locks. */
@@ -554,6 +554,15 @@ export function createExternalCrashRescue(deps: ExternalCrashRescueDeps): Extern
   const payloadsDir = path.join(rescueDir, RESCUE_PAYLOADS_DIR);
   const stagingDir = path.join(rescueDir, RESCUE_STAGING_DIR);
 
+  // Serialize all mutating rescue-cache operations so concurrent GC and staging
+  // can never interleave manifest reads/writes or delete a newly staged payload.
+  let cacheMutationTail: Promise<unknown> = Promise.resolve();
+  const withCacheLock = <T>(operation: () => Promise<T>): Promise<T> => {
+    const next = cacheMutationTail.then(operation, operation);
+    cacheMutationTail = next.then(() => undefined, () => undefined);
+    return next;
+  };
+
   const readManifest = (): ExternalRescueManifest => {
     try {
       const parsed = parseManifest(fs.readFileSync(manifestPath, "utf8"), nowMs());
@@ -583,7 +592,8 @@ export function createExternalCrashRescue(deps: ExternalCrashRescueDeps): Extern
     return probation !== null && !isProbationPassed(probation, atMs);
   };
 
-  const stageFallbackPayload = async (input: StageFallbackPayloadInput): Promise<StageFallbackPayloadResult> => {
+  const stageFallbackPayload = (input: StageFallbackPayloadInput): Promise<StageFallbackPayloadResult> =>
+    withCacheLock(async () => {
     const boundary = assertRescueDirOutsideInstallDir(rescueDir, installDir, platform);
     if (!boundary.ok) return { ok: false, reason: "rescue_inside_install_dir", detail: boundary.detail };
 
@@ -597,20 +607,13 @@ export function createExternalCrashRescue(deps: ExternalCrashRescueDeps): Extern
       return { ok: false, reason: "source_missing", detail: "Fallback source payload is missing or empty." };
     }
 
+    // The previous fallback stays on disk until after the new copy finishes, so
+    // compare against actual free disk space without crediting the old file.
     const existingManifest = readManifest();
-    let reclaimableBytes = 0;
-    if (existingManifest.fallbackPayload) {
-      try {
-        const oldStat = await fsp.lstat(path.join(payloadsDir, existingManifest.fallbackPayload.fileName));
-        if (oldStat.isFile() && !oldStat.isSymbolicLink()) reclaimableBytes = oldStat.size;
-      } catch {
-        reclaimableBytes = 0;
-      }
-    }
     const requiredBytes = sourceStat.size + spaceHeadroomBytes;
     try {
       const space = diskSpaceReader(rescueDir);
-      if (space.availableBytes + reclaimableBytes < requiredBytes) {
+      if (space.availableBytes < requiredBytes) {
         deps.logger?.warn("externalCrashRescue.insufficient_space", {
           availableBytes: space.availableBytes,
           requiredBytes,
@@ -665,6 +668,15 @@ export function createExternalCrashRescue(deps: ExternalCrashRescueDeps): Extern
       signaturePin: input.signaturePin,
       cachedAtMs,
     };
+    // Never inherit a passed or unrelated prior probation record: staging a new
+    // fallback without `candidateVersion` must enter `"awaiting_probation"`
+    // (null probation) so GC cannot delete it before `beginProbation` runs.
+    const reusableProbation =
+      existingManifest.probation
+      && !isProbationPassed(existingManifest.probation, cachedAtMs)
+      && versionsEqual(existingManifest.probation.fallbackVersion, payload.version)
+        ? existingManifest.probation
+        : null;
     const probation: ProbationState | null = input.candidateVersion?.trim()
       ? {
         candidateVersion: input.candidateVersion.trim(),
@@ -675,7 +687,7 @@ export function createExternalCrashRescue(deps: ExternalCrashRescueDeps): Extern
         passed: false,
         passedAtMs: null,
       }
-      : existingManifest.probation;
+      : reusableProbation;
 
     await writeManifest({ schema: EXTERNAL_RESCUE_SCHEMA_VERSION, fallbackPayload: payload, probation, updatedAtMs: cachedAtMs });
 
@@ -695,13 +707,13 @@ export function createExternalCrashRescue(deps: ExternalCrashRescueDeps): Extern
       sizeBytes: payload.sizeBytes,
     });
     return { ok: true, payload, probation };
-  };
+  });
 
-  const beginProbation = async (input: {
+  const beginProbation = (input: {
     candidateVersion: string;
     fallbackVersion: string;
     soakDurationMs?: number;
-  }): Promise<ProbationState> => {
+  }): Promise<ProbationState> => withCacheLock(async () => {
     const manifest = readManifest();
     const now = nowMs();
     const probation: ProbationState = {
@@ -715,9 +727,9 @@ export function createExternalCrashRescue(deps: ExternalCrashRescueDeps): Extern
     };
     await writeManifest({ ...manifest, probation, updatedAtMs: now });
     return probation;
-  };
+  });
 
-  const recordHealthyLaunch = async (input: { version: string }): Promise<ProbationState | null> => {
+  const recordHealthyLaunch = (input: { version: string }): Promise<ProbationState | null> => withCacheLock(async () => {
     const manifest = readManifest();
     const { probation } = manifest;
     if (!probation || !versionsEqual(probation.candidateVersion, input.version)) return probation;
@@ -732,7 +744,7 @@ export function createExternalCrashRescue(deps: ExternalCrashRescueDeps): Extern
     };
     await writeManifest({ ...manifest, probation: updated, updatedAtMs: now });
     return updated;
-  };
+  });
 
   const deleteOrphanPayloads = async (keepFileName: string | null): Promise<string[]> => {
     const deleted: string[] = [];
@@ -758,7 +770,7 @@ export function createExternalCrashRescue(deps: ExternalCrashRescueDeps): Extern
     return deleted;
   };
 
-  const gcExpiredPayloads = async (options: { force?: boolean } = {}): Promise<RescueGcResult> => {
+  const gcExpiredPayloads = (options: { force?: boolean } = {}): Promise<RescueGcResult> => withCacheLock(async () => {
     const manifest = readManifest();
     const now = nowMs();
     const activeFileName = manifest.fallbackPayload?.fileName ?? null;
@@ -790,7 +802,7 @@ export function createExternalCrashRescue(deps: ExternalCrashRescueDeps): Extern
       candidateVersion: updatedProbation?.candidateVersion ?? null,
     });
     return { deleted, preserved: [], inProbation: false, reason: "cleaned" };
-  };
+  });
 
   const verifyMacOsPayload = async (
     payload: CachedRescuePayload,
@@ -1009,7 +1021,7 @@ export function createExternalCrashRescue(deps: ExternalCrashRescueDeps): Extern
     return { ok: true };
   };
 
-  const executeRollback = async (request: CrashRollbackRequest): Promise<CrashRollbackResult> => {
+  const executeRollback = (request: CrashRollbackRequest): Promise<CrashRollbackResult> => withCacheLock(async () => {
     const verification = await verifyFallbackPayload({
       expectedVersion: request.fallbackVersion,
       keepExpandedForSwap: platform === "darwin",
@@ -1084,7 +1096,7 @@ export function createExternalCrashRescue(deps: ExternalCrashRescueDeps): Extern
       await cleanup();
       return rollbackFail("rollback_failed", errorMessageOf(error));
     }
-  };
+  });
 
   return {
     rescueDir,

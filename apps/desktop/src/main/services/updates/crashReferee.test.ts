@@ -286,6 +286,48 @@ describe("createCrashReferee", () => {
     expect(boot3.evaluation.outcome).toBe("no_crash_evidence");
     expect(boot3.evaluation.strikes).toBe(1);
     expect(h.rollbackCalls).toHaveLength(0);
+
+    // Repeated watchdog evaluations of ONE crashed launch marker when a second
+    // report (.ips) arrives later must count at most 1 strike (never 1->2).
+    const h2 = createHarness({ initialNowMs: 200_000, initialBootTimeMs: 10_000 });
+    await h2.referee.beginBoot({ version: "1.2.150", previousVersion: "1.2.149", pid: 5201 });
+    h2.addEvidence({ id: "crashpad:boot1.dmp", kind: "crashpad_minidump", path: "/c/boot1.dmp", timestampMs: 200_300 });
+    const eval1 = await h2.referee.evaluatePreviousBoot({ currentVersion: "1.2.150" });
+    expect(eval1.outcome).toBe("crash_strike_recorded");
+    expect(eval1.strikes).toBe(1);
+
+    h2.addEvidence({
+      id: "macos:ADE-boot1.ips",
+      kind: "macos_crash_report",
+      path: "/Library/Logs/DiagnosticReports/ADE-boot1.ips",
+      timestampMs: 200_500,
+      processName: "ADE",
+    });
+    const eval2 = await h2.referee.evaluatePreviousBoot({ currentVersion: "1.2.150" });
+    expect(eval2.outcome).toBe("already_counted");
+    expect(eval2.strikes).toBe(1);
+    expect(eval2.shouldRollback).toBe(false);
+
+    // Durable threshold rollback: if an earlier evaluation hits strike 2 and
+    // persists pendingRollback before rollback runs, a subsequent beginBoot
+    // still executes rollback instead of returning no_crash_evidence.
+    h.addEvidence({
+      id: "crashpad:watchdog-dmp",
+      kind: "crashpad_minidump",
+      path: "/crashpad/completed/watchdog-dmp.dmp",
+      timestampMs: 115_300,
+    });
+    const thresholdEval = await h.referee.evaluatePreviousBoot({ currentVersion: "1.2.150" });
+    expect(thresholdEval.outcome).toBe("threshold_reached");
+    expect(thresholdEval.shouldRollback).toBe(true);
+    expect(h.referee.readState().pendingRollback?.brokenVersion).toBe("1.2.150");
+
+    h.setNow(125_000);
+    const recoveryBoot = await h.referee.beginBoot({ version: "1.2.150", previousVersion: "1.2.149", pid: 5104 });
+    expect(recoveryBoot.action).toBe("rolled_back");
+    expect(recoveryBoot.evaluation.outcome).toBe("pending_rollback");
+    expect(h.rollbackCalls).toHaveLength(1);
+    expect(h.referee.readState().pendingRollback).toBeNull();
   });
 
   it("resets strike counter when version changes between strikes", async () => {

@@ -39,7 +39,7 @@ describe("external rescue path isolation and lock retry", () => {
       homeDir: "/Users/alice",
       env: {},
     });
-    expect(macRescue).toBe("/Users/alice/.ade/rescue");
+    expect(macRescue).toBe("/Users/alice/.daex/rescue");
     expect(assertRescueDirOutsideInstallDir(macRescue, "/Applications/ADE.app", "darwin").ok).toBe(true);
     expect(assertRescueDirOutsideInstallDir("/Applications/ADE.app/Contents/rescue", "/Applications/ADE.app", "darwin").ok).toBe(false);
 
@@ -197,6 +197,29 @@ describe("createExternalCrashRescue", () => {
     expect(fs.existsSync(cachedFile)).toBe(false);
     expect(rescue.readManifest().fallbackPayload).toBeNull();
     expect(rescue.readManifest().probation?.passed).toBe(true);
+
+    // 4. Second update staged without candidateVersion must clear the prior
+    // passed probation so GC does not delete it before beginProbation() runs,
+    // and overlapping GC + staging must serialize without deleting the new file.
+    const sourceExe2 = path.join(root, "DAEX-1.2.150-win-x64.exe");
+    const body2 = "fallback-installer-bytes-v150";
+    fs.writeFileSync(sourceExe2, body2);
+    const [staged2, concurrentGc] = await Promise.all([
+      rescue.stageFallbackPayload({
+        version: "1.2.150",
+        sourcePath: sourceExe2,
+        expectedSha512Base64: sha512Of(body2),
+        signaturePin: { kind: "windows_authenticode", publisherSubject: "CN=DAEX Inc" },
+      }),
+      rescue.gcExpiredPayloads(),
+    ]);
+    expect(staged2.ok).toBe(true);
+    expect(concurrentGc.inProbation).toBe(true);
+    expect(concurrentGc.reason).toBe("awaiting_probation");
+    const cachedFile2 = path.join(rescue.payloadsDir, staged2.ok ? staged2.payload.fileName : "");
+    expect(fs.existsSync(cachedFile2)).toBe(true);
+    expect(rescue.readManifest().fallbackPayload?.version).toBe("1.2.150");
+    expect(rescue.readManifest().probation).toBeNull();
   });
 
   it("refuses unsafe rollback when cached fallback payload is tampered or fails Windows Authenticode pin", async () => {

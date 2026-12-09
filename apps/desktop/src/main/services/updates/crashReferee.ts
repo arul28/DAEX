@@ -32,6 +32,7 @@ export const CRASH_REFEREE_STATE_FILE = "crash-referee-state.json";
 export const UPDATE_POLICY_FILE = "update-policy.json";
 
 const MAX_CONSUMED_EVIDENCE_IDS = 32;
+const MAX_COUNTED_LAUNCH_KEYS = 16;
 const WINDOWS_TRANSIENT_LOCK_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
 const WINDOWS_LOCK_RETRY_WAITS_MS = [0, 0, 1, 2, 4, 8, 16] as const;
 const MACOS_CRASH_IPS_BUG_TYPES = new Set(["309", "109"]);
@@ -92,10 +93,22 @@ export type RollbackAuditRecord = {
   detail?: string;
 };
 
+export type PendingRollbackRecord = {
+  brokenVersion: string;
+  fallbackVersion: string | null;
+  strikeCount: number;
+  evidenceIds: string[];
+  createdAtMs: number;
+};
+
 export type CrashRefereeState = {
   schema: typeof CRASH_REFEREE_SCHEMA_VERSION;
   strikes: CrashStrikeRecord | null;
   consumedEvidenceIds: string[];
+  /** Distinct launch markers already counted so repeated evaluations of one crash never double-strike. */
+  countedLaunchKeys: string[];
+  /** Durable rollback intent persisted when threshold is reached before rollback executes. */
+  pendingRollback: PendingRollbackRecord | null;
   quarantinedVersions: QuarantinedVersionRecord[];
   lastRollback: RollbackAuditRecord | null;
 };
@@ -179,6 +192,8 @@ export type CrashEvaluationOutcome =
   | "os_rebooted"
   | "version_changed"
   | "no_crash_evidence"
+  | "already_counted"
+  | "pending_rollback"
   | "boot_time_unavailable"
   | "crash_strike_recorded"
   | "threshold_reached";
@@ -313,9 +328,15 @@ function emptyRefereeState(): CrashRefereeState {
     schema: CRASH_REFEREE_SCHEMA_VERSION,
     strikes: null,
     consumedEvidenceIds: [],
+    countedLaunchKeys: [],
+    pendingRollback: null,
     quarantinedVersions: [],
     lastRollback: null,
   };
+}
+
+function launchMarkerKey(marker: LaunchMarker): string {
+  return `${normalizeVersion(marker.version)}:${marker.pid}:${Math.trunc(marker.startedAtMs)}`;
 }
 
 function parseRefereeState(raw: string): CrashRefereeState | null {
@@ -382,10 +403,28 @@ function parseRefereeState(raw: string): CrashRefereeState | null {
     }
   }
 
+  let pendingRollback: PendingRollbackRecord | null = null;
+  if (isPlainObject(parsed.pendingRollback)) {
+    const p = parsed.pendingRollback;
+    const brokenVersion = nonEmptyString(p.brokenVersion);
+    const createdAtMs = finiteNumber(p.createdAtMs);
+    if (brokenVersion && createdAtMs !== null && typeof p.strikeCount === "number" && Number.isInteger(p.strikeCount) && p.strikeCount > 0) {
+      pendingRollback = {
+        brokenVersion,
+        fallbackVersion: nonEmptyString(p.fallbackVersion),
+        strikeCount: p.strikeCount,
+        evidenceIds: stringList(p.evidenceIds),
+        createdAtMs,
+      };
+    }
+  }
+
   return {
     schema: CRASH_REFEREE_SCHEMA_VERSION,
     strikes,
     consumedEvidenceIds: stringList(parsed.consumedEvidenceIds).slice(-MAX_CONSUMED_EVIDENCE_IDS),
+    countedLaunchKeys: stringList(parsed.countedLaunchKeys).slice(-MAX_COUNTED_LAUNCH_KEYS),
+    pendingRollback,
     quarantinedVersions,
     lastRollback,
   };
@@ -761,6 +800,7 @@ export function createCrashReferee(deps: CrashRefereeDeps): CrashReferee {
     const normalized: CrashRefereeState = {
       ...state,
       consumedEvidenceIds: state.consumedEvidenceIds.slice(-MAX_CONSUMED_EVIDENCE_IDS),
+      countedLaunchKeys: state.countedLaunchKeys.slice(-MAX_COUNTED_LAUNCH_KEYS),
     };
     fileSystem.writeTextAtomic(statePath, `${JSON.stringify(normalized, null, 2)}\n`);
   };
@@ -811,11 +851,35 @@ export function createCrashReferee(deps: CrashRefereeDeps): CrashReferee {
     const { exists, marker: previousMarker } = readLaunchMarkerRaw();
 
     const resetStrikesIfVersionChanged = () => {
+      let dirty = false;
       if (currentVersion && state.strikes && !versionsEqual(state.strikes.version, currentVersion)) {
         state.strikes = null;
+        dirty = true;
+      }
+      if (currentVersion && state.pendingRollback && !versionsEqual(state.pendingRollback.brokenVersion, currentVersion)) {
+        state.pendingRollback = null;
+        dirty = true;
+      }
+      if (dirty) writeState(state);
+    };
+
+    // Durable threshold rollback: if a previous evaluation reached the strike
+    // threshold and persisted `pendingRollback` before rollback completed (e.g.
+    // watchdog evaluated or process died mid-handoff), honor it before checking
+    // for new evidence so the broken version cannot slip through.
+    if (state.pendingRollback) {
+      const targetVersion = currentVersion ?? previousMarker?.version ?? null;
+      if (targetVersion && versionsEqual(state.pendingRollback.brokenVersion, targetVersion)) {
+        return evalResult("pending_rollback", previousMarker, state.pendingRollback.brokenVersion, state.pendingRollback.strikeCount, {
+          quarantined: true,
+          shouldRollback: true,
+        });
+      }
+      if (currentVersion && !versionsEqual(state.pendingRollback.brokenVersion, currentVersion)) {
+        state.pendingRollback = null;
         writeState(state);
       }
-    };
+    }
 
     if (!exists) {
       resetStrikesIfVersionChanged();
@@ -848,6 +912,15 @@ export function createCrashReferee(deps: CrashRefereeDeps): CrashReferee {
     // Condition 1: Discard unhealed marker across a host reboot.
     const currentOsBootTimeMs = getOsBootTimeMs();
     const existingCount = strikesForVersion(state, previousMarker.version);
+    const markerKey = launchMarkerKey(previousMarker);
+    if (state.countedLaunchKeys.includes(markerKey)) {
+      deps.logger?.info("crashReferee.launch_already_counted", {
+        version: previousMarker.version,
+        pid: previousMarker.pid,
+        startedAtMs: previousMarker.startedAtMs,
+      });
+      return evalResult("already_counted", previousMarker, previousMarker.version, existingCount);
+    }
     if (!Number.isFinite(currentOsBootTimeMs)) {
       deps.logger?.warn("crashReferee.os_boot_time_unavailable", { markerVersion: previousMarker.version });
       return evalResult("boot_time_unavailable", previousMarker, previousMarker.version, existingCount);
@@ -894,6 +967,7 @@ export function createCrashReferee(deps: CrashRefereeDeps): CrashReferee {
 
     state.strikes = { version: previousMarker.version, count: nextCount, lastCrashAtMs: latestCrashAtMs, evidenceIds: mergedEvidenceIds };
     state.consumedEvidenceIds = [...state.consumedEvidenceIds, ...newIds].slice(-MAX_CONSUMED_EVIDENCE_IDS);
+    state.countedLaunchKeys = [...state.countedLaunchKeys, markerKey].slice(-MAX_COUNTED_LAUNCH_KEYS);
 
     if (nextCount >= threshold) {
       const quarantinedAtMs = nowMs();
@@ -909,6 +983,13 @@ export function createCrashReferee(deps: CrashRefereeDeps): CrashReferee {
       const existingIdx = state.quarantinedVersions.findIndex((entry) => versionsEqual(entry.version, previousMarker.version));
       if (existingIdx >= 0) state.quarantinedVersions[existingIdx] = record;
       else state.quarantinedVersions.push(record);
+      state.pendingRollback = {
+        brokenVersion: previousMarker.version,
+        fallbackVersion: previousMarker.previousVersion,
+        strikeCount: nextCount,
+        evidenceIds: mergedEvidenceIds,
+        createdAtMs: quarantinedAtMs,
+      };
       writeState(state);
 
       if (quarantineWriter) {
@@ -957,7 +1038,11 @@ export function createCrashReferee(deps: CrashRefereeDeps): CrashReferee {
     const evaluation = await evaluatePreviousBoot({ currentVersion: version });
 
     if (evaluation.shouldRollback) {
-      const fallbackVersion = evaluation.previousMarker?.previousVersion ?? nonEmptyString(input.previousVersion);
+      const pendingBeforeRollback = readState().pendingRollback;
+      const fallbackVersion =
+        pendingBeforeRollback?.fallbackVersion
+        ?? evaluation.previousMarker?.previousVersion
+        ?? nonEmptyString(input.previousVersion);
       let rollbackResult: CrashRollbackResult;
       if (!deps.rollbackRunner) {
         rollbackResult = { ok: false, rolledBack: false, reason: "no_rollback_runner", detail: "No rollback runner was configured." };
@@ -975,6 +1060,7 @@ export function createCrashReferee(deps: CrashRefereeDeps): CrashReferee {
       }
 
       const state = readState();
+      state.pendingRollback = null;
       state.lastRollback = {
         attemptedAtMs: nowMs(),
         brokenVersion: version,
