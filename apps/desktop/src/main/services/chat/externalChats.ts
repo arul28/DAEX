@@ -429,7 +429,7 @@ export function readExternalParentWake(
       ...(completion.ctoQuiet === "orphan" ? { ctoQuiet: "orphan" as const } : {}),
       // Where the child ran, when a forwarding machine names a third one.
       ...(typeof completion.childMachineName === "string" && completion.childMachineName.trim()
-        ? { childMachineName: completion.childMachineName.trim().slice(0, 120) }
+        ? { childMachineName: cutTextAtCodePoint(completion.childMachineName.trim(), 120) }
         : {}),
     },
     ...(record.notice === "awaiting_user" ? { notice: "awaiting_user" as const } : {}),

@@ -11519,7 +11519,7 @@ final class SyncService: ObservableObject {
       lastError = nil
       // Any open fleet cloud chat whose computer is asleep still reads from the
       // account, at once rather than after the round trips below.
-      refreshOpenSavedCloudChatTranscripts()
+      let readEarly = refreshOpenSavedCloudChatTranscripts()
       // Five independent host round trips. Run serially they made a warm
       // foreground feel slower than a cold start, because the user waited out
       // the sum of all five. Nothing here feeds anything else — the presence
@@ -11544,8 +11544,8 @@ final class SyncService: ObservableObject {
       )
       // Again after the round trips: the probe may have retired a stale socket
       // meanwhile, and a chat skipped above (its link still read connected)
-      // now reads its saved copy. A read still running makes this a no-op.
-      refreshOpenSavedCloudChatTranscripts()
+      // now reads its saved copy. Chats read above are not read again.
+      refreshOpenSavedCloudChatTranscripts(except: readEarly)
       flushPendingOperationsAndScheduleRetry()
       return
     }
@@ -33863,16 +33863,23 @@ extension SyncService {
 
   /// Loads or refreshes saved transcripts for currently attached (visible)
   /// ADE Cloud chats whose computer has no live link. Never wakes a computer.
-  func refreshOpenSavedCloudChatTranscripts(onlyIfEmpty: Bool = false) {
+  /// Starts a saved-copy read for each open chat whose computer reads from the
+  /// account, skipping `except` (chats an earlier pass already read). Answers the
+  /// chats it started.
+  @discardableResult
+  func refreshOpenSavedCloudChatTranscripts(onlyIfEmpty: Bool = false, except: Set<ChatThreadKey> = []) -> Set<ChatThreadKey> {
+    var started: Set<ChatThreadKey> = []
     for key in chatThreadRegistry.attachedKeys {
-      guard let accountKey = savedCloudChatAccountKey(forThreadKey: key) else { continue }
+      guard !except.contains(key), let accountKey = savedCloudChatAccountKey(forThreadKey: key) else { continue }
       if onlyIfEmpty,
          let frame = chatThreadRegistry.existingModel(for: key)?.frame,
          frame.presentation.timelineCount > 0 {
         continue
       }
       AccountCloudStore.shared.loadSavedTranscript(key: key, accountMachineKey: accountKey, using: self)
+      started.insert(key)
     }
+    return started
   }
 }
 

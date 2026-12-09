@@ -33,6 +33,9 @@ import type { CloudBootLaunchDeps, ReportStages } from "./cloudBootLaunch";
  * plus a grace (`failUnjoinedLaunches`).
  */
 export const SIGN_IN_WAIT_MS = CLOUD_SIGN_IN_WAIT_MS;
+/** A launch read that fails right after the login-sync wait is retried this often, this far apart, before the launch goes on. */
+const CANCEL_READ_RETRIES = 10;
+const CANCEL_READ_RETRY_MS = 2_000;
 /** How often the wait reads the sign-in's progress (local: the runner and the provider's status). */
 const SIGN_IN_POLL_MS = 5_000;
 /** How often the wait pulls the account vault and reads the launch (a cancel ends the wait). */
@@ -271,13 +274,16 @@ export async function waitForSignIn(
     }
     // The person may have cancelled during that wait: never start the launch then.
     // A read that fails is not "not cancelled": it is tried again first.
-    let cancelled = await hooks.isCancelled?.() ?? false;
-    for (let attempt = 0; cancelled === null && attempt < 3; attempt += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 1_000));
-      cancelled = await hooks.isCancelled?.() ?? false;
+    const readCancelled = async (): Promise<boolean | null> => (hooks.isCancelled ? await hooks.isCancelled() : false);
+    let cancelled = await readCancelled();
+    for (let attempt = 0; cancelled === null && attempt < CANCEL_READ_RETRIES; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, CANCEL_READ_RETRY_MS));
+      cancelled = await readCancelled();
     }
-    if (cancelled === null) logger.warn("cloud_boot_launch.cancel_read_unavailable", { ...meta, provider });
     if (cancelled) return { kind: "cancelled" };
+    // Unreadable for the whole retry window: the account server is down, so a
+    // cancel could not have been recorded through it meanwhile either. Logged.
+    if (cancelled === null) logger.warn("cloud_boot_launch.cancel_read_unavailable", { ...meta, provider });
     if (await readiness(true) !== "missing") return { kind: "ready", waited: false };
   }
   const row = cloudRemoteSignInOf(provider);
