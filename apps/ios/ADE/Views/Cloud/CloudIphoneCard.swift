@@ -6,7 +6,7 @@ import SwiftUI
 
 /// The Cloud iPhone's hero: the device, its state, the run (or the credits
 /// left while off) and why it has its price.
-func cloudIphoneHero(_ status: CloudIphoneStatus, reason: String?, creditsLeft: String?, now: Date = Date()) -> CloudMachineHero {
+func cloudIphoneHero(_ status: CloudIphoneStatus, reason: String?, creditsLeft: String?, perMinuteMilli: Double = 0, words: CloudBalanceWords? = nil, now: Date = Date()) -> CloudMachineHero {
   let phone = status.phone
   let nowMs = now.timeIntervalSince1970 * 1000
   let stateText: String
@@ -23,7 +23,10 @@ func cloudIphoneHero(_ status: CloudIphoneStatus, reason: String?, creditsLeft: 
   }
   var run: [String] = []
   if status.isReady, let readyAt = phone?.readyAt {
-    run.append("Up \(cloudUptimeText(min(CloudIphoneRunGrid.maxSeconds * 1000, max(0, nowMs - readyAt))))")
+    let upMs = min(CloudIphoneRunGrid.maxSeconds * 1000, max(0, nowMs - readyAt))
+    run.append("Up \(cloudUptimeText(upMs))")
+    // What this run cost so far at the rate now: an estimate (the account counts it).
+    if let words, perMinuteMilli > 0 { run.append("\(words.approxAmount(perMinuteMilli * upMs / 60_000)) this run") }
   }
   if status.isReady, cloudIphonePersonDriving(phone, now: now) { run.append("You're driving") }
   if !status.isReady, let creditsLeft { run.append(creditsLeft) }

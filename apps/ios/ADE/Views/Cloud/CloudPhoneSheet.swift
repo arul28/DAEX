@@ -407,7 +407,7 @@ struct CloudIphoneSheet: View {
         TimelineView(CloudIdleCountdownSchedule(deadline: idleLeft.map { Date().addingTimeInterval($0) })) { context in
           // The hero's "Up …" and the grid share one clock.
           VStack(alignment: .leading, spacing: 10) {
-            CloudMachineHeroCard(hero: cloudIphoneHero(status, reason: reason, creditsLeft: creditsLeft, now: context.date))
+            CloudMachineHeroCard(hero: cloudIphoneHero(status, reason: reason, creditsLeft: creditsLeft, perMinuteMilli: phoneRateMilliPerMinute, words: words, now: context.date))
             CloudIphoneRunGrid(status: status, phone: phone, now: context.date, perMinuteMilli: phoneRateMilliPerMinute, creditsLeft: accountStore.account.map { words.amount($0.hoursLeftMilli) }, words: words)
           }
         }
