@@ -11,9 +11,20 @@ import {
   type McpSecretField,
 } from "../../../../shared/mcpRegistry";
 import { parseMcpServerSnippet, type McpServerDefinition } from "../../../../shared/mcpServerImport";
+import {
+  DEFAULT_PROJECTS_SCOPE,
+  normalizeProjectsScope,
+  normalizeWhereScope,
+  type ProjectsScope,
+  type WhereScope,
+} from "../../../../shared/whereScope";
 import { Dialog } from "../../ui/dialog";
 import { Banner, noticeKindModel, type NoticeKind } from "../../ui/notice";
+import { ModernRows } from "../primitives";
 import { SettingsSegmented } from "../primitives/SettingsControls";
+import { ProjectScopeRow } from "../integrations/integrationAppShared";
+import type { IntegrationScopesState } from "../integrations/useIntegrationScopes";
+import { McpComputersGrid } from "./McpComputersGrid";
 import { McpSecretWarnings } from "./McpSecretWarnings";
 import type { McpSecretValue } from "./useMcpRegistry";
 import { BRAND } from "../../../../shared/brand";
@@ -98,6 +109,7 @@ export function McpServerDialog({
   editing,
   existingNames,
   heldSecretKeys,
+  scopes,
   onClose,
   onSave,
 }: {
@@ -106,11 +118,23 @@ export function McpServerDialog({
   existingNames: readonly string[];
   /** Vault keys this computer holds, so an edit can say which values are saved. Null when unknown. */
   heldSecretKeys: ReadonlySet<string> | null;
+  /** Account computers and projects, so new servers pick where they run before saving secrets. */
+  scopes: IntegrationScopesState;
   onClose: () => void;
   /** Resolves to null when saved, or a sentence to show in the dialog. */
   onSave: (server: McpRegistryServer, secrets: McpSecretValue[]) => Promise<string | null>;
 }) {
   const [form, setForm] = useState<FormState>(() => formFromServer(editing));
+  const [where, setWhere] = useState<WhereScope>(() =>
+    editing?.where
+      ? normalizeWhereScope(editing.where)
+      : scopes.defaultWhereForNewConnection(),
+  );
+  const [projects, setProjects] = useState<ProjectsScope>(() =>
+    editing?.projects
+      ? normalizeProjectsScope(editing.projects)
+      : DEFAULT_PROJECTS_SCOPE,
+  );
   const [snippetOpen, setSnippetOpen] = useState(false);
   const [snippet, setSnippet] = useState("");
   const [snippetNote, setSnippetNote] = useState<string | null>(null);
@@ -173,8 +197,8 @@ export function McpServerDialog({
       name,
       ...(editing?.label ? { label: editing.label } : {}),
       ...(editing?.catalogueId ? { catalogueId: editing.catalogueId } : {}),
-      ...(editing?.where ? { where: editing.where } : {}),
-      ...(editing?.projects ? { projects: editing.projects } : {}),
+      ...(where.mode !== "everywhere" ? { where } : {}),
+      ...(projects.mode !== "all" || projects.personalChats === false ? { projects } : {}),
       transport: form.transport,
       command: form.command,
       args: argList,
@@ -417,6 +441,28 @@ export function McpServerDialog({
             </button>
           </div>
         </div>
+
+        {!editing ? (
+          <div className="ade-ap-field ade-mcp-dialog-scope">
+            <McpComputersGrid
+              value={where}
+              machines={scopes.machines}
+              loading={scopes.machinesLoading}
+              disabled={saving}
+              onChange={setWhere}
+            />
+            <ModernRows>
+              <ProjectScopeRow
+                projects={projects}
+                scopes={scopes}
+                inDialog
+                hidePersonalChats
+                disabled={saving}
+                onChangeProjects={setProjects}
+              />
+            </ModernRows>
+          </div>
+        ) : null}
       </div>
     </Dialog>
   );

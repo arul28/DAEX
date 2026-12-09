@@ -47,7 +47,7 @@ import type {
   LaneShareUpdateRightsResult,
 } from "../shared/types/laneShare";
 import type { ProviderLoginProvider, ProviderLoginStatus as ProviderLoginSyncStatus } from "../shared/types/providerLogins";
-import type { WhereScope } from "../shared/whereScope";
+import type { ProjectsScope, WhereScope } from "../shared/whereScope";
 import type {
   PasswordImportResult,
   PasswordItemSummary,
@@ -15858,15 +15858,17 @@ const adeBridge = {
     /** A real handshake with each HTTP / SSE server that is on; `force` skips the five-minute reuse. */
     connections: (args: { names: string[]; force?: boolean }): Promise<McpRegistryResult<McpRegistryConnections>> =>
       ipcRenderer.invoke(IPC.mcpRegistryConnections, args),
-    setSecret: (args: McpRegistrySecretRef & { value: string }): Promise<McpRegistryResult<null>> =>
+    setSecret: (args: McpRegistrySecretRef & { value: string; where?: WhereScope | null }): Promise<McpRegistryResult<null>> =>
       ipcRenderer.invoke(IPC.mcpRegistrySetSecret, args),
     removeSecret: (args: McpRegistrySecretRef): Promise<McpRegistryResult<null>> =>
       ipcRenderer.invoke(IPC.mcpRegistryRemoveSecret, args),
+    syncWhere: (args: { server: string; where: WhereScope | null }): Promise<McpRegistryResult<null>> =>
+      ipcRenderer.invoke(IPC.mcpRegistrySyncWhere, args),
     pruneSecrets: (args: { server: string; keep: McpRegistryServer | null }): Promise<McpRegistryResult<null>> =>
       ipcRenderer.invoke(IPC.mcpRegistryPruneSecrets, args),
     scan: (args: { projectRoot: string | null }): Promise<McpRegistryScan> =>
       ipcRenderer.invoke(IPC.mcpRegistryScan, args),
-    import: (args: { name: string; projectRoot: string | null }): Promise<McpRegistryImportResult> =>
+    import: (args: { name: string; projectRoot: string | null; where?: WhereScope | null; projects?: ProjectsScope | null }): Promise<McpRegistryImportResult> =>
       ipcRenderer.invoke(IPC.mcpRegistryImport, args),
     signIn: (args: { server: McpRegistryServer }): Promise<McpRegistrySignInResult> =>
       ipcRenderer.invoke(IPC.mcpRegistrySignIn, args),

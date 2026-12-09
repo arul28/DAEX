@@ -1483,6 +1483,7 @@ export const IPC = {
   mcpRegistryConnections: "ade.mcpRegistry.connections",
   mcpRegistrySetSecret: "ade.mcpRegistry.setSecret",
   mcpRegistryRemoveSecret: "ade.mcpRegistry.removeSecret",
+  mcpRegistrySyncWhere: "ade.mcpRegistry.syncWhere",
   mcpRegistryPruneSecrets: "ade.mcpRegistry.pruneSecrets",
   mcpRegistryScan: "ade.mcpRegistry.scan",
   mcpRegistryImport: "ade.mcpRegistry.import",

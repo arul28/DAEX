@@ -271,6 +271,9 @@ export function checkRemoteAdeCommand(
   if (command === "apps" && words[0] === "mcp") {
     return { ok: false, reason: "`daex apps mcp` is a local stdio MCP bridge for agents on this machine and is not available remotely." };
   }
+  if (command === "mcp" && words[0] === "stdio-bridge") {
+    return { ok: false, reason: "`daex mcp stdio-bridge` is a local stdio MCP bridge for agents on this machine and is not available remotely." };
+  }
   if (isServiceSignInCommand(command, words)) {
     return { ok: false, reason: `\`daex ${command} ${words.slice(0, 2).join(" ")}\` is not available remotely. ${SERVICE_SIGN_IN_REASON}` };
   }

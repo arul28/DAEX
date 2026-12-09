@@ -54,6 +54,7 @@ import { randomUUID } from "node:crypto";
 import type { AgentChatEvent } from "../../../../shared/types";
 import type { Logger } from "../../logging/logger";
 import { getErrorMessage, settleWithin } from "../../shared/utils";
+import { registryBridgeLaunch, resolveDaexCliSpawn } from "../mcpRegistryLaunch";
 import {
   AcpConnectionClosedError,
   AcpRpcError,
@@ -353,6 +354,17 @@ export type AcpDaexHttpMcpLease = {
   stdioBridgeCommand: string;
 };
 
+/**
+ * Registry server names that may automatically fall back to DAEX's secret-free
+ * `daex mcp stdio-bridge registry <name>` stdio server when this ACP agent does
+ * not advertise `mcpCapabilities.http` or `.sse` in `initialize`.
+ */
+export type AcpRegistryMcpBridge = {
+  names: ReadonlySet<string>;
+  command: string;
+  env?: Record<string, string>;
+};
+
 export type OpenAcpSessionArgs = {
   dialect: AcpDialect;
   /** Lane worktree. Becomes the session cwd. */
@@ -389,6 +401,13 @@ export type OpenAcpSessionArgs = {
   requestedModelId?: string | null;
   /** MCP servers to offer. The caller already removed anything unsafe. */
   mcpServers?: AcpMcpServer[];
+  /**
+   * Registry server names that may automatically fall back to DAEX's
+   * secret-free `daex mcp stdio-bridge registry <name>` stdio server when this
+   * ACP agent does not advertise `mcpCapabilities.http` or `.sse` in
+   * `initialize` (e.g. Antigravity, which takes stdio only over ACP).
+   */
+  registryMcpBridge?: AcpRegistryMcpBridge | null;
   /** DAEX-owned loopback HTTP MCP leases to attach after `initialize` transport negotiation. */
   daexHttpMcpLeases?: readonly AcpDaexHttpMcpLease[];
   /** Keep the agent process private to this session (e.g. per-session `daex-cto` MCP lease). */
@@ -488,8 +507,13 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
     agentCapabilities.mcpCapabilities?.http === true,
   );
   const leaseNames = new Set(leaseServers.map((server) => server.name));
+  const bridgedMcpServers = bridgeUnsupportedRegistryAcpMcpServers(
+    args.mcpServers ?? [],
+    args.registryMcpBridge ?? null,
+    agentCapabilities.mcpCapabilities ?? null,
+  );
   const effectiveMcpServers = [
-    ...filterMcpServers(dialect, args.mcpServers ?? [], agentCapabilities.mcpCapabilities ?? null)
+    ...filterMcpServers(dialect, bridgedMcpServers, agentCapabilities.mcpCapabilities ?? null)
       .filter((server) => !leaseNames.has(server.name)),
     ...leaseServers,
   ];
@@ -1264,7 +1288,9 @@ function buildDaexLeaseMcpServers(
         headers: Object.entries(lease.headers ?? {}).map(([name, value]) => ({ name, value })),
       };
     }
+    const spawn = resolveDaexCliSpawn(lease.stdioBridgeCommand);
     const env: Array<{ name: string; value: string }> = [
+      ...Object.entries(spawn.extraEnv ?? {}).map(([name, value]) => ({ name, value })),
       { name: "ADE_MCP_BRIDGE_URL", value: lease.url },
     ];
     if (lease.headers && Object.keys(lease.headers).length > 0) {
@@ -1272,9 +1298,35 @@ function buildDaexLeaseMcpServers(
     }
     return {
       name: lease.name,
-      command: lease.stdioBridgeCommand,
-      args: ["mcp", "stdio-bridge"],
+      command: spawn.command,
+      args: [...spawn.prefixArgs, "mcp", "stdio-bridge"],
       env,
+    };
+  });
+}
+
+function bridgeUnsupportedRegistryAcpMcpServers(
+  servers: readonly AcpMcpServer[],
+  bridge: AcpRegistryMcpBridge | null,
+  mcpCapabilities: { http?: boolean; sse?: boolean } | null,
+): AcpMcpServer[] {
+  if (!bridge || !bridge.names.size) return [...servers];
+  const supportsHttp = mcpCapabilities?.http === true;
+  const supportsSse = mcpCapabilities?.sse === true;
+  return servers.map((server): AcpMcpServer => {
+    const needsBridge = "type" in server
+      && bridge.names.has(server.name)
+      && ((server.type === "http" && !supportsHttp) || (server.type === "sse" && !supportsSse));
+    if (!needsBridge) return server;
+    const launch = registryBridgeLaunch(server.name, {
+      cliCommand: bridge.command,
+      env: bridge.env,
+    });
+    return {
+      name: server.name,
+      command: launch.command,
+      args: launch.args,
+      env: Object.entries(launch.env).map(([name, value]) => ({ name, value })),
     };
   });
 }

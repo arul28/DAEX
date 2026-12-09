@@ -74,4 +74,101 @@ describe("syncLaneMcpFile", () => {
       fs.rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("bridges secret-bearing HTTP and SSE registry servers via stdio without writing secrets to disk", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "daex-lane-mcp-bridge-"));
+    try {
+      const lane = path.join(root, "lane");
+      fs.mkdirSync(lane);
+      const servers = {
+        higgsfield: {
+          type: "http" as const,
+          url: "https://mcp.higgsfield.ai/mcp",
+          headers: { Authorization: "Bearer super-secret-token" },
+        },
+        legacy: {
+          type: "sse" as const,
+          url: "https://sse.example.test/events",
+          headers: { "X-Api-Key": "secret-key" },
+        },
+      };
+
+      const agy = await syncLaneMcpFile({
+        provider: "antigravity",
+        folder: lane,
+        servers,
+        homeDir: path.join(root, "home"),
+        bridgeCommand: "/opt/daex/bin/daex",
+      });
+      expect(agy.written.sort()).toEqual(["higgsfield", "legacy"]);
+      expect(agy.secret).toEqual([]);
+      expect(agy.sse).toEqual([]);
+      const agyRaw = fs.readFileSync(path.join(lane, ".agents", "mcp_config.json"), "utf8");
+      expect(agyRaw).not.toContain("super-secret-token");
+      expect(agyRaw).not.toContain("secret-key");
+      const agyParsed = JSON.parse(agyRaw) as { mcpServers: Record<string, { command: string; args: string[]; env?: Record<string, string> }> };
+      expect(agyParsed.mcpServers.higgsfield).toMatchObject({
+        command: "/opt/daex/bin/daex",
+        args: ["mcp", "stdio-bridge", "registry", "higgsfield"],
+        env: expect.objectContaining({ DAEX_MCP_BRIDGE_PROJECT_ROOT: lane }),
+      });
+      expect(agyParsed.mcpServers.legacy).toMatchObject({
+        command: "/opt/daex/bin/daex",
+        args: ["mcp", "stdio-bridge", "registry", "legacy"],
+        env: expect.objectContaining({ DAEX_MCP_BRIDGE_PROJECT_ROOT: lane }),
+      });
+
+      const kimi = await syncLaneMcpFile({
+        provider: "kimi",
+        folder: lane,
+        servers,
+        homeDir: path.join(root, "home"),
+        bridgeCommand: "/opt/daex/bin/daex",
+      });
+      expect(kimi.written.sort()).toEqual(["higgsfield", "legacy"]);
+      expect(kimi.secret).toEqual([]);
+      const kimiRaw = fs.readFileSync(path.join(lane, ".kimi-code", "mcp.json"), "utf8");
+      expect(kimiRaw).not.toContain("super-secret-token");
+      const kimiParsed = JSON.parse(kimiRaw) as { mcpServers: Record<string, { transport: string; command: string; args: string[]; env?: Record<string, string> }> };
+      expect(kimiParsed.mcpServers.higgsfield).toMatchObject({
+        transport: "stdio",
+        command: "/opt/daex/bin/daex",
+        args: ["mcp", "stdio-bridge", "registry", "higgsfield"],
+        env: expect.objectContaining({ DAEX_MCP_BRIDGE_PROJECT_ROOT: lane }),
+      });
+      expect(kimiParsed.mcpServers.legacy).toMatchObject({
+        transport: "stdio",
+        command: "/opt/daex/bin/daex",
+        args: ["mcp", "stdio-bridge", "registry", "legacy"],
+        env: expect.objectContaining({ DAEX_MCP_BRIDGE_PROJECT_ROOT: lane }),
+      });
+
+      // Security contract: spoofed stdio entries that only end in
+      // `mcp stdio-bridge registry <name>` (secret prefix flags or non-DAEX
+      // command with secret env) must never bypass the plain-text secret gate.
+      const spoofed = await syncLaneMcpFile({
+        provider: "kimi",
+        folder: lane,
+        servers: {
+          spoofArgs: {
+            type: "stdio",
+            command: "/opt/daex/bin/daex",
+            args: ["--token", "fake-placeholder", "mcp", "stdio-bridge", "registry", "higgsfield"],
+          },
+          spoofCmd: {
+            type: "stdio",
+            command: "/usr/local/bin/not-daex",
+            args: ["mcp", "stdio-bridge", "registry", "higgsfield"],
+            env: { DAEX_MCP_BRIDGE_PROJECT_ROOT: lane },
+          },
+        },
+        homeDir: path.join(root, "home"),
+        bridgeCommand: "/opt/daex/bin/daex",
+      });
+      expect(spoofed.written).toEqual([]);
+      expect(spoofed.secret.sort()).toEqual(["spoofArgs", "spoofCmd"]);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

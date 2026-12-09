@@ -31,7 +31,7 @@ function isMcpRegistryItem(scope: unknown, kind: unknown, key: unknown): boolean
   if (scope !== ACCOUNT_SCOPE_ALL || kind !== MCP_SECRET_VAULT_KIND || typeof key !== "string") return false;
   const [prefix, server, field, name, extra] = key.split("/");
   return prefix === "mcp" && extra === undefined && isValidMcpRegistryName(server ?? "")
-    && ((field === "oauth" && name === "token")
+    && ((field === "oauth" && (name === "token" || name === "required"))
       || ((field === "env" || field === "header") && isValidMcpFieldName(name ?? "")));
 }
 
@@ -51,6 +51,18 @@ export function desktopMachineVaultService(service: Record<string, unknown> | nu
     // MCP renewal confirms the refresh owner against a fresh vault. Sync
     // returns only its status and keeps the read and write filters below.
     sync: service.sync,
+    setWhere: (items: unknown, change: unknown) => {
+      if (!Array.isArray(items) || !items.length) {
+        throw new Error("Choose at least one MCP server credential.");
+      }
+      for (const item of items) {
+        const record = item && typeof item === "object" ? item as Record<string, unknown> : null;
+        if (!record || !isMcpRegistryItem(record.scope, record.kind, record.key)) {
+          throw new Error("With no project, account_vault.setWhere reaches only MCP server credentials.");
+        }
+      }
+      return (service.setWhere as (...callArgs: unknown[]) => unknown)(items, change);
+    },
     list: (scope?: unknown) => {
       if (scope !== ACCOUNT_SCOPE_ALL) throw new Error("Choose the account scope to list MCP server credentials.");
       const list = service.list as (scope: string) => Array<{ scope: string; kind: string; key: string }>;

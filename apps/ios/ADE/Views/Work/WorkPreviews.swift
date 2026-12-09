@@ -1967,6 +1967,9 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// closed, where the destination's rule (`workCardIsOpen`) drops the error.
   case cardAnswerErrorOpen = "card-answer-error-open"
   case cardAnswerErrorClosed = "card-answer-error-closed"
+  case settingsIntegrationsMcp = "settings-integrations-mcp"
+  case settingsMcpDetail = "settings-mcp-detail"
+  case settingsMcpAdd = "settings-mcp-add"
 
   /// `-adePreviewScreen <value>`. Matches the shape `simctl launch` and the
   /// Xcode scheme editor both use for launch arguments.
@@ -2501,6 +2504,12 @@ struct ADEPreviewScreenHost: View {
       }
       .environmentObject(WorkPreviewData.syncService)
       .environmentObject(WorkPreviewData.dictationController)
+    case .settingsIntegrationsMcp:
+      SettingsMcpPreviewHost(kind: .integrations)
+    case .settingsMcpDetail:
+      SettingsMcpPreviewHost(kind: .detail)
+    case .settingsMcpAdd:
+      SettingsMcpPreviewHost(kind: .addSheet)
     }
   }
 }

@@ -442,7 +442,10 @@ export function createAccountVaultStore(args: {
       }
       if (item.withheld) {
         return {
-          value: cached?.value ?? null,
+          // Only provider_login keeps the cached value until its own reconciler calls
+          // `forgetWithheld`. Other kinds (like MCP secrets) drop it immediately so
+          // excluded computers and DAEX Cloud never retain stale credentials.
+          value: item.kind === "provider_login" ? (cached?.value ?? null) : null,
           updatedAt: item.updatedAt,
           writerDeviceId: item.writerDeviceId,
           refreshOwner: item.refreshOwner,
@@ -786,6 +789,11 @@ export function createAccountVaultStore(args: {
       cache.resetAndDelete();
       removeLegacyCache();
       logger.info("account.vault_purged", {});
+    },
+
+    /** Drop the in-memory cache so the next read reloads the encrypted file from disk. */
+    reloadFromDisk(): void {
+      cache.reloadFromDisk();
     },
 
     /** Also log to `logger`; see `getSharedAccountVaultStore`. */

@@ -1038,6 +1038,7 @@ import type {
 } from "../../../shared/composioConnections";
 import type { MacAppId, MacAppSettings } from "../../../shared/types/macAppsIntegration";
 import type { McpRegistryServer } from "../../../shared/mcpRegistry";
+import type { ProjectsScope, WhereScope } from "../../../shared/whereScope";
 import type {
   McpRegistryCheck,
   McpRegistryConnections,
@@ -14002,13 +14003,18 @@ export function registerIpc({
   );
   handle(
     IPC.mcpRegistrySetSecret,
-    async (_event, args: McpRegistrySecretRef & { value: string }): Promise<McpRegistryResult<null>> =>
-      await mcpRegistryService.setSecret(args, args?.value),
+    async (_event, args: McpRegistrySecretRef & { value: string; where?: WhereScope | null }): Promise<McpRegistryResult<null>> =>
+      await mcpRegistryService.setSecret(args, args?.value, args?.where !== undefined ? { where: args.where } : undefined),
   );
   handle(
     IPC.mcpRegistryRemoveSecret,
     async (_event, args: McpRegistrySecretRef): Promise<McpRegistryResult<null>> =>
       await mcpRegistryService.removeSecret(args),
+  );
+  handle(
+    IPC.mcpRegistrySyncWhere,
+    async (_event, args: { server: string; where?: WhereScope | null }): Promise<McpRegistryResult<null>> =>
+      await mcpRegistryService.syncWhere(String(args?.server ?? ""), args?.where ?? null),
   );
   handle(
     IPC.mcpRegistryPruneSecrets,
@@ -14022,8 +14028,15 @@ export function registerIpc({
   );
   handle(
     IPC.mcpRegistryImport,
-    async (_event, args: { name: string; projectRoot?: string | null }): Promise<McpRegistryImportResult> =>
-      await mcpRegistryService.importServer(String(args?.name ?? ""), args?.projectRoot ?? null),
+    async (
+      _event,
+      args: { name: string; projectRoot?: string | null; where?: WhereScope | null; projects?: ProjectsScope | null },
+    ): Promise<McpRegistryImportResult> =>
+      await mcpRegistryService.importServer(
+        String(args?.name ?? ""),
+        args?.projectRoot ?? null,
+        { where: args?.where, projects: args?.projects },
+      ),
   );
   // The sign-in opens a browser and listens for its redirect on this
   // computer, so it is never routed to a remote machine. The token lands in

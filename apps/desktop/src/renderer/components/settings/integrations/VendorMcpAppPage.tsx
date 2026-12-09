@@ -39,13 +39,18 @@ import { Banner } from "../../ui/notice";
 import { ModernRow, ModernRows, ModernSection } from "../primitives";
 import { SolidLogo } from "../providers/ProviderHero";
 import { mcpCatalogueBrand } from "../mcp/mcpCatalogueBrand";
+import { McpComputersGrid } from "../mcp/McpComputersGrid";
 import { useMcpSignIn } from "../mcp/mcpSignIn";
 import type { McpRegistryApi, McpSecretValue } from "../mcp/useMcpRegistry";
 import { mcpServerStatus, mcpServerStatusView, mcpStatusWantsSignIn } from "../mcp/mcpServerStatus";
 import type { IntegrationScopesState } from "./useIntegrationScopes";
+import "./integrationPage.css";
+import "./connectApps.css";
+import "../mcp/mcpServers.css";
 import {
   IntegrationAccountHeader,
   IntegrationScopeRows,
+  ProjectScopeRow,
   notifyScopeUpdated,
   useNewAccountDraft,
   type IntegrationStatusTone,
@@ -399,17 +404,24 @@ export function VendorMcpAppPage({
       ) : (
         <>
           <ModernSection group={`vendor-where-${entry.id}`} title="Where it works">
+            <div className="ade-mcp-useon-card">
+              <McpComputersGrid
+                value={draft.preWhere}
+                machines={scopes.machines}
+                loading={scopes.machinesLoading}
+                disabled={busy || isWeb}
+                onChange={draft.setPreWhere}
+              />
+            </div>
             <ModernRows>
-              <IntegrationScopeRows
-                where={draft.preWhere}
+              <ProjectScopeRow
                 projects={draft.preProjects}
                 scopes={scopes}
-                disabled={busy || isWeb}
                 hidePersonalChats
                 defaultScopeKind={defaultScopeKind}
                 appName={entry.name}
                 readOnlyHint={isWeb ? "Set on your computer." : null}
-                onChangeWhere={draft.setPreWhere}
+                disabled={busy || isWeb}
                 onChangeProjects={draft.setPreProjects}
               />
               <ModernRow
@@ -522,6 +534,13 @@ export function VendorMcpAppPage({
         )}
       >
         <div className="ade-app-add-form">
+          <McpComputersGrid
+            value={draft.addWhere}
+            machines={scopes.machines}
+            loading={scopes.machinesLoading}
+            disabled={busy}
+            onChange={draft.setAddWhere}
+          />
           <ModernRows>
             <ModernRow
               title="Account name"
@@ -540,8 +559,7 @@ export function VendorMcpAppPage({
                 />
               )}
             />
-            <IntegrationScopeRows
-              where={draft.addWhere}
+            <ProjectScopeRow
               projects={draft.addProjects}
               scopes={scopes}
               inDialog
@@ -549,7 +567,6 @@ export function VendorMcpAppPage({
               defaultScopeKind={defaultScopeKind}
               appName={entry.name}
               disabled={busy}
-              onChangeWhere={draft.setAddWhere}
               onChangeProjects={draft.setAddProjects}
             />
             {secretSpecs.map((spec) => (

@@ -776,6 +776,11 @@ function buildAccountVaultDomainService(runtime: AccountDomainRuntime): OpaqueSe
       guard(args[1]);
       return store.pendingKeys(...args);
     },
+    setWhere: (...args: Parameters<Store["setWhere"]>) => {
+      const [items] = args;
+      for (const item of items) guard(item.kind);
+      return store.setWhere(...args);
+    },
   };
 }
 

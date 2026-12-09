@@ -11,6 +11,9 @@ import {
   ACCOUNT_VAULT_STALE_MESSAGE,
   type AccountVaultItem,
   type AccountVaultResult,
+  type AccountVaultWhereAnswer,
+  type AccountVaultWhereChange,
+  type AccountVaultWhereItemRef,
   type AccountVaultWriteOptions,
   type AccountVaultWriteResult,
 } from "../../../shared/types/accountVault";
@@ -165,14 +168,26 @@ export function createAccountVaultBridge(options: AccountVaultBridgeOptions) {
         (raw) => (Array.isArray(raw) ? raw.filter((key): key is string => typeof key === "string") : []),
       );
     },
+
+    /** Update which computers these vault items may sync to, immediately on the account relay. */
+    async setWhere(
+      items: ReadonlyArray<AccountVaultWhereItemRef>,
+      change: AccountVaultWhereChange,
+    ): Promise<AccountVaultResult<AccountVaultWhereAnswer>> {
+      return await bridge.call(
+        "setWhere",
+        [items, change],
+        (raw) => (raw === "ok" || raw === "unsupported" || raw === "stale" || raw === "unavailable" ? raw : "unavailable"),
+      );
+    },
   };
 }
 
 type FullAccountVaultBridge = ReturnType<typeof createAccountVaultBridge>;
 /**
- * `pendingKeys` is optional so other vault implementations (the headless
- * bridges, test doubles) need not provide it; callers treat its absence as
- * "nothing pending". An older brain answers it through `call` as unavailable.
+ * `pendingKeys` and `setWhere` are optional so other vault implementations
+ * (test doubles) need not provide them. An older brain answers them through
+ * `call` as unavailable.
  */
-export type AccountVaultBridge = Omit<FullAccountVaultBridge, "pendingKeys">
-  & Partial<Pick<FullAccountVaultBridge, "pendingKeys">>;
+export type AccountVaultBridge = Omit<FullAccountVaultBridge, "pendingKeys" | "setWhere">
+  & Partial<Pick<FullAccountVaultBridge, "pendingKeys" | "setWhere">>;
