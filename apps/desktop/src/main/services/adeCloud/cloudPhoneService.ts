@@ -1642,7 +1642,8 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         // A person may have opened its controls through another computer: the
         // account's phone says so (`personAt`). A read that fails stops nothing;
         // the provider's idle stop still ends a phone nobody uses.
-        const state = await (await provider()).phoneState!().catch((error: unknown) => {
+        // Signed out meanwhile, or no provider: the lookup throws too, and stops nothing.
+        const state = await provider().then((client) => client.phoneState!()).catch((error: unknown) => {
           deps.logger?.warn?.("cloud_phone.turn_end_read_failed", { error: error instanceof Error ? error.message : String(error) });
           return null;
         });
