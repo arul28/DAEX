@@ -20,7 +20,7 @@ import { MenuSettingsFooter } from "../ui/MenuSettingsFooter";
 import { MENU_CONTENT_CLASS, MENU_ITEM_CLASS, MENU_SEPARATOR_CLASS } from "../ui/paneMenuTokens";
 import { LaneCombobox, type LaneComboboxLane } from "./LaneCombobox";
 import { ToolLogo } from "./ToolLogos";
-import type { SessionWorkGroup } from "../../../shared/workGroups";
+import { workGroupKey, type SessionWorkGroup } from "../../../shared/workGroups";
 import { WorkGroupGlyph } from "./WorkGroupUi";
 import {
   UNGROUPED_WORK_GROUP_FILTER_KEY,
@@ -365,9 +365,24 @@ export function WorkFilterPanel({
               </FieldRow>
             ) : null}
             {workGroups.length > 0 || (filters.group?.length ?? 0) > 0 ? (() => {
-              const knownGroupIds = new Set(workGroups.map((g) => g.id));
-              const staleSelected = (filters.group ?? []).filter(
-                (id) => id !== UNGROUPED_WORK_GROUP_FILTER_KEY && !knownGroupIds.has(id),
+              const idToCanonicalKey = new Map<string, string>();
+              const canonicalKeyToAliases = new Map<string, Set<string>>();
+              for (const g of workGroups) {
+                const cKey = workGroupKey(g);
+                idToCanonicalKey.set(g.id, cKey);
+                let aliases = canonicalKeyToAliases.get(cKey);
+                if (!aliases) {
+                  aliases = new Set([cKey]);
+                  canonicalKeyToAliases.set(cKey, aliases);
+                }
+                aliases.add(g.id);
+              }
+              const normalizedSelected = Array.from(new Set(
+                (filters.group ?? []).map((id) => idToCanonicalKey.get(id) ?? id),
+              ));
+              const knownCanonicalKeys = new Set(canonicalKeyToAliases.keys());
+              const staleSelected = normalizedSelected.filter(
+                (id) => id !== UNGROUPED_WORK_GROUP_FILTER_KEY && !knownCanonicalKeys.has(id),
               );
               return (
                 <FieldRow label="Group">
@@ -375,7 +390,7 @@ export function WorkFilterPanel({
                     label="Group"
                     options={[
                       ...workGroups.map((group) => ({
-                        key: group.id,
+                        key: workGroupKey(group),
                         label: group.name,
                         icon: <WorkGroupGlyph icon={group.icon} color={group.color} size={11} />,
                       })),
@@ -390,8 +405,18 @@ export function WorkFilterPanel({
                         dim: true,
                       },
                     ]}
-                    selected={filters.group ?? []}
-                    onToggle={(id) => onFiltersChange((prev) => ({ ...prev, group: toggle(prev.group ?? [], id) }))}
+                    selected={normalizedSelected}
+                    onToggle={(id) => onFiltersChange((prev) => {
+                      const aliases = canonicalKeyToAliases.get(id) ?? new Set([id]);
+                      const current = prev.group ?? [];
+                      const isActive = current.some((entry) => aliases.has(entry));
+                      return {
+                        ...prev,
+                        group: isActive
+                          ? current.filter((entry) => !aliases.has(entry))
+                          : [...current.filter((entry) => !aliases.has(entry)), id],
+                      };
+                    })}
                     onClear={() => onFiltersChange((prev) => ({ ...prev, group: [] }))}
                   />
                 </FieldRow>

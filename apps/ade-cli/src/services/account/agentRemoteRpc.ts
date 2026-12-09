@@ -6,6 +6,7 @@
  * See docs/features/sync-and-multi-device/cross-machine-agents.md.
  */
 import { EXPECTED_REPOSITORY_PARAM, REMOTE_CALLER_PARAM } from "../../../../desktop/src/shared/runtimeClientNames";
+import { normalizeSessionWorkGroup, type SessionWorkGroup } from "../../../../desktop/src/shared/workGroups";
 import type { MachineCallScope } from "./agentMachineBridge";
 import { isRecord } from "./machineBridge";
 
@@ -104,6 +105,48 @@ export function childParentSlot(
         arguments: {
           ...toolArgs,
           args: { ...args, chat: { ...chat, create: { ...create, orchestrationParentSessionId: value } } },
+        },
+      }),
+    };
+  }
+  return null;
+}
+
+/**
+ * Where a remote child-creating request carries its inherited Workstream Group
+ * (`chat.createSession`, `chat.launchHeadless`, or `chat.startLaunch` under
+ * `chat.create`). Mirrors `childParentSlot` so cross-machine children land in
+ * the exact same Workstream Group id as their parent.
+ */
+export function childWorkGroupSlot(
+  method: string,
+  params: Record<string, unknown>,
+): { read: () => SessionWorkGroup | null; write: (group: SessionWorkGroup) => Record<string, unknown> } | null {
+  if (method !== "ade/actions/call" || !isRecord(params.arguments)) return null;
+  const toolArgs = params.arguments;
+  if (params.name !== "run_ade_action" || toolArgs.domain !== "chat" || !isRecord(toolArgs.args)) return null;
+  const args = toolArgs.args;
+  const readFrom = (record: Record<string, unknown> | null): SessionWorkGroup | null =>
+    record ? normalizeSessionWorkGroup(record.workGroup) : null;
+  if (toolArgs.action === "createSession" || toolArgs.action === "launchHeadless") {
+    return {
+      read: () => readFrom(args),
+      write: (group) => ({
+        ...params,
+        arguments: { ...toolArgs, args: { ...args, workGroup: group } },
+      }),
+    };
+  }
+  if (toolArgs.action === "startLaunch" && isRecord(args.chat) && isRecord(args.chat.create)) {
+    const chat = args.chat;
+    const create = args.chat.create;
+    return {
+      read: () => readFrom(create),
+      write: (group) => ({
+        ...params,
+        arguments: {
+          ...toolArgs,
+          args: { ...args, chat: { ...chat, create: { ...create, workGroup: group } } },
         },
       }),
     };

@@ -2616,6 +2616,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         open={Boolean(creatingWorkGroupTarget)}
         mode="create"
         initialGroup={null}
+        memberLabels={creatingWorkGroupTarget ? [primarySessionLabel(creatingWorkGroupTarget.session)] : undefined}
         onClose={() => setCreatingWorkGroupTarget(null)}
         onSubmit={(group) => {
           const target = creatingWorkGroupTarget;

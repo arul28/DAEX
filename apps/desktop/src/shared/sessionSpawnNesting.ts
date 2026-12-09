@@ -368,6 +368,81 @@ export function parentsWithBusySubagents<T extends SpawnNestingSession>(
   return parents;
 }
 
+/**
+ * Unwrap a direct or cross-machine (`remote:<deviceId>:<chatId>`) parent id
+ * into its underlying session id.
+ */
+export function unwrapParentSessionId(raw: string | null | undefined): string | null {
+  const trimmed = raw?.trim() ?? "";
+  if (!trimmed) return null;
+  return parseForeignCallerSessionId(trimmed)?.chatSessionId ?? trimmed;
+}
+
+/**
+ * The chat that owns or launched `session`, across lanes and across machines
+ * (`remote:<deviceId>:<chatId>` unwrapped).
+ */
+export function sessionParentOrLauncherId(
+  session: {
+    orchestrationParentSessionId?: string | null;
+    launchedBySessionId?: string | null;
+  },
+): string | null {
+  return unwrapParentSessionId(session.orchestrationParentSessionId)
+    ?? unwrapParentSessionId(session.launchedBySessionId);
+}
+
+export type CrossLaneSpawnSession = SpawnNestingSession & {
+  launchedBySessionId?: string | null;
+  awaitingOwnWorkAt?: string | null;
+};
+
+/**
+ * Chats kept busy by at least one live subagent across same-lane, cross-lane,
+ * OR cross-machine (`remote:<deviceId>:<chatId>`) boundaries, plus resting
+ * chats whose Jev `awaitingOwnWorkAt` verdict is backed by a busy launched
+ * child. Does not change visual same-lane nesting (`indexNestedSubagents`).
+ */
+export function parentsWithAnyBusySubagents<T extends CrossLaneSpawnSession>(
+  sessions: readonly T[],
+  nowMs: number = Date.now(),
+): Set<string> {
+  const parents = new Set<string>();
+  if (sessions.length === 0) return parents;
+  const byId = new Map<string, T>();
+  for (const session of sessions) byId.set(session.id, session);
+  for (const session of sessions) {
+    const directParentId = session.spawnKind === "subagent"
+      ? unwrapParentSessionId(session.orchestrationParentSessionId)
+      : null;
+    const launcherId = sessionParentOrLauncherId(session);
+    if ((!directParentId || directParentId === session.id) && (!launcherId || launcherId === session.id)) {
+      continue;
+    }
+    if (!subagentKeepsParentBusy(session, nowMs)) continue;
+    if (directParentId && directParentId !== session.id) {
+      let cursor: string | null = directParentId;
+      const seen = new Set<string>([session.id]);
+      while (cursor && !seen.has(cursor)) {
+        seen.add(cursor);
+        const parent = byId.get(cursor);
+        if (!parent || !isChatToolType(parent.toolType)) break;
+        parents.add(parent.id);
+        cursor = parent.spawnKind === "subagent"
+          ? unwrapParentSessionId(parent.orchestrationParentSessionId)
+          : null;
+      }
+    }
+    if (launcherId && launcherId !== session.id) {
+      const launcher = byId.get(launcherId);
+      if (launcher && isChatToolType(launcher.toolType) && launcher.awaitingOwnWorkAt) {
+        parents.add(launcher.id);
+      }
+    }
+  }
+  return parents;
+}
+
 export type NestedSubagentStatus = "failed" | "needs_you" | "running";
 
 /** How each subagent status reads on every surface: one word, one tone. */

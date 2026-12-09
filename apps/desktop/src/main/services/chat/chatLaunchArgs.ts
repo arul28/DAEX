@@ -29,6 +29,7 @@ import { parseLaneLinearIssueValue } from "../../../shared/laneLinearIssue";
 import { normalizeLaneBranchVarValues } from "../../../shared/laneBranchName";
 import { normalizeLaneStart } from "../../../shared/laneStart";
 import { parseGuestCommentSelections, parseThreadCommentClientIds, type ChatThreadCommentSelection } from "../../../shared/threadComments";
+import { normalizeSessionWorkGroup } from "../../../shared/workGroups";
 import { isRecord } from "../shared/utils";
 import { normalizeClientSendId } from "./chatClientSendLedger";
 
@@ -195,6 +196,8 @@ export function parseAgentChatCreateFields(value: Record<string, unknown>): Omit
   // The launching machine's copy of that preset, for a list not synced here yet.
   const presetSnapshot = parsed.presetId ? normalizeHarnessPreset(value.presetSnapshot) : null;
   if (presetSnapshot && presetSnapshot.id === parsed.presetId) parsed.presetSnapshot = presetSnapshot;
+  const workGroup = normalizeSessionWorkGroup(value.workGroup);
+  if (workGroup) parsed.workGroup = workGroup;
 
   return parsed;
 }
