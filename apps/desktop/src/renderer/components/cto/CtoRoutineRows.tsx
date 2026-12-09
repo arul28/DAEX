@@ -12,6 +12,7 @@ import { confirmDialog } from "../ui/dialog";
 import { cn } from "../ui/cn";
 import { CtoEmptyLine } from "./ctoSettingsUi";
 import { useCtoHomeBridge, type CtoHomeBridge } from "./ctoHomeBridge";
+import { CtoEventTriggerRows } from "./CtoEventTriggerRows";
 
 /**
  * The CTO's routines: everything it has scheduled on its own chat.
@@ -146,8 +147,9 @@ function describeAgo(iso: string | undefined, nowMs: number): string | null {
 }
 
 /**
- * How a routine's check last went: "failing", "no change 4 min ago" (the last
- * check woke nothing), or "checked 4 min ago" (it woke the routine's last run).
+ * How a routine's check last went: "failing", "checked 4 min ago · no changes
+ * (0 tokens)" (the last check woke nothing), or "checked 4 min ago" (it woke
+ * the routine's last run).
  */
 function describeRoutineCheck(item: AgentChatScheduledWorkItem, nowMs: number): string | null {
   if (item.checkFailing) return "failing";
@@ -157,7 +159,7 @@ function describeRoutineCheck(item: AgentChatScheduledWorkItem, nowMs: number): 
   const ranAt = item.lastRunAt ? Date.parse(item.lastRunAt) : Number.NaN;
   // A check that wakes carries its run's own time; a later one was quiet.
   const quiet = !Number.isFinite(ranAt) || checkedAt > ranAt;
-  return quiet ? `no change ${ago}` : `checked ${ago}`;
+  return quiet ? `checked ${ago} · no changes (0 tokens)` : `checked ${ago}`;
 }
 
 function routineTitle(item: AgentChatScheduledWorkItem): string {
@@ -350,6 +352,11 @@ function RoutineRow({
                 {checkLine ? (
                   <span className="ade-cto-routine-check-state" data-tone={item.checkFailing ? "crit" : undefined}>
                     {item.checkFailing ? "Failing. It wakes again when it passes with new output." : `${checkLine.charAt(0).toUpperCase()}${checkLine.slice(1)}`}
+                  </span>
+                ) : null}
+                {item.quietChecks ? (
+                  <span className="ade-cto-routine-meta">
+                    {item.quietChecks} quiet {item.quietChecks === 1 ? "check" : "checks"} so far, none of them ran the model.
                   </span>
                 ) : null}
               </div>
@@ -582,6 +589,7 @@ export function CtoRoutineRows({ sessionId, pin, variant }: CtoRoutineRowsProps)
           {renderList(finished)}
         </>
       ) : null}
+      <CtoEventTriggerRows sessionId={sessionId} pin={pin} variant={variant} />
       {error ? <CtoEmptyLine tone="crit" hint={error}>{error}</CtoEmptyLine> : null}
     </div>
   );

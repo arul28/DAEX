@@ -646,6 +646,10 @@ struct CtoNotesModel: Hashable {
   /// One thing names itself; more than one names what changed.
   var summary: String {
     let quiet = quiet
+    // A tidy is one thing, however many lines it moved.
+    if quiet.isEmpty, learned.count == 1, let tidy = learned.first?.tidy {
+      return "Tidied memory · \(tidy.sizes)"
+    }
     let changes = learned.flatMap(\.changes)
     if quiet.count + changes.count == 1 {
       if let chip = quiet.first { return [chip.verb, chip.text].compactMap { $0 }.joined(separator: " · ") }
@@ -1144,15 +1148,23 @@ private struct CtoLearnedList: View {
     let canUndo = canUndo
     VStack(alignment: .leading, spacing: 10) {
       HStack(spacing: 6) {
-        Image(systemName: "lightbulb")
+        Image(systemName: model.tidy == nil ? "lightbulb" : "wand.and.sparkles")
           .font(.system(size: 13, weight: .semibold))
           .foregroundStyle(accent)
-        Text("Learned")
+        Text(model.tidy == nil ? "Learned" : "Tidied memory")
           .font(.headline)
           .foregroundStyle(ADEColor.textPrimary)
+        if let tidy = model.tidy {
+          Text(tidy.sizes)
+            .font(.footnote)
+            .foregroundStyle(ADEColor.textSecondary)
+        }
       }
       .accessibilityElement(children: .combine)
       .accessibilityAddTraits(.isHeader)
+      if let tidy = model.tidy {
+        tidyHeader(tidy, canUndo: canUndo)
+      }
       VStack(alignment: .leading, spacing: 8) {
         ForEach(model.changes) { change in
           row(change, canUndo: canUndo)
@@ -1164,6 +1176,51 @@ private struct CtoLearnedList: View {
           .foregroundStyle(ADEColor.textMuted)
           .fixedSize(horizontal: false, vertical: true)
           .accessibilityAddTraits(.updatesFrequently)
+      }
+    }
+  }
+
+  /// What the tidy did, and one Undo that puts every byte back.
+  @ViewBuilder
+  private func tidyHeader(_ tidy: CtoTidySummary, canUndo: Bool) -> some View {
+    let allUndone = !model.changes.isEmpty && model.changes.allSatisfy(\.undone)
+    HStack(alignment: .firstTextBaseline, spacing: 10) {
+      VStack(alignment: .leading, spacing: 2) {
+        if !tidy.detail.isEmpty {
+          Text(tidy.detail)
+            .font(.footnote)
+            .foregroundStyle(ADEColor.textPrimary.opacity(0.85))
+        }
+        if let modelName = tidy.model {
+          Text("Merged by \(modelName) in one pass; refused unless it came out smaller.")
+            .font(.caption)
+            .foregroundStyle(ADEColor.textMuted)
+        }
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .fixedSize(horizontal: false, vertical: true)
+      if allUndone {
+        Text("Undone")
+          .font(.caption)
+          .foregroundStyle(ADEColor.textMuted)
+      } else if canUndo {
+        Button {
+          Task { await undo(id: ctoUndoAllChanges) }
+        } label: {
+          Text(pending == ctoUndoAllChanges ? "Undoing…" : "Undo all")
+            .font(.caption.weight(.medium))
+            .foregroundStyle(ADEColor.textSecondary)
+            .padding(.horizontal, 9)
+            .frame(minHeight: 24)
+            .overlay(Capsule().strokeBorder(ADEColor.glassBorder, lineWidth: 0.75))
+            .contentShape(Capsule())
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.vertical, -10)
+        .disabled(pending != nil)
+        .accessibilityLabel("Undo the whole tidy")
       }
     }
   }
@@ -1225,17 +1282,21 @@ private struct CtoLearnedList: View {
   }
 
   private func undo(_ change: CtoLearnedChange) async {
-    pending = change.id
+    await undo(id: change.id)
+  }
+
+  private func undo(id changeId: String) async {
+    pending = changeId
     note = nil
     defer { pending = nil }
     do {
       let result: CtoUndoLearnedResult
       if let fixture = live?.fixtureUndoLearned {
-        result = await fixture(model.learnId, change.id)
+        result = await fixture(model.learnId, changeId)
       } else if let scoutUndo = live?.scoutUndoLearned {
-        result = try await scoutUndo(model.learnId, change.id)
+        result = try await scoutUndo(model.learnId, changeId)
       } else if let sync = SyncService.shared {
-        result = try await sync.undoCtoLearned(learnId: model.learnId, changeId: change.id)
+        result = try await sync.undoCtoLearned(learnId: model.learnId, changeId: changeId)
       } else {
         note = "Couldn't undo that."
         return

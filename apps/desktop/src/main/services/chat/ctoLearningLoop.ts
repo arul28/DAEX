@@ -8,11 +8,12 @@ import { buildCtoReviewPrompt, CTO_REVIEW_REASON } from "./ctoQuietTurn";
 export const CTO_REVIEW_MIN_INTERVAL_MS = 5 * 60_000;
 
 /** The chat event that draws (or redraws, after an Undo) a turn's "Learned" row. */
-export function ctoLearnedEvent(payload: Pick<CtoLearnedPayload, "learnId" | "changes" | "turnId">): AgentChatEvent {
+export function ctoLearnedEvent(payload: Pick<CtoLearnedPayload, "learnId" | "changes" | "turnId" | "tidy">): AgentChatEvent {
   return {
     type: "cto_learned",
     learnId: payload.learnId,
     changes: payload.changes,
+    ...(payload.tidy ? { tidy: payload.tidy } : {}),
     ...(payload.turnId ? { turnId: payload.turnId } : {}),
   };
 }

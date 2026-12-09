@@ -3454,6 +3454,7 @@ export type SyncRemoteCommandAction =
   | "cto.writeSkill"
   | "cto.deleteSkill"
   | "cto.undoLearned"
+  | "cto.tidyMemory"
   | "cto.searchMemoryArchive"
   | "cto.recallArchivedNote"
   | "cto.refreshContext"

@@ -505,7 +505,12 @@ func parseWorkChatTranscript(_ raw: String) -> [WorkChatEnvelope] {
           (item as? [String: Any]).flatMap(CtoLearnedChange.init(json:))
         }
         if let learnId = nonEmptyTrimmed(optionalString(eventDict["learnId"])), !changes.isEmpty {
-          event = .ctoLearned(learnId: learnId, changes: changes, turnId: turnId)
+          event = .ctoLearned(
+            learnId: learnId,
+            changes: changes,
+            turnId: turnId,
+            tidy: (eventDict["tidy"] as? [String: Any]).flatMap(CtoTidySummary.init(json:))
+          )
         } else {
           event = .unknown(type: type)
         }

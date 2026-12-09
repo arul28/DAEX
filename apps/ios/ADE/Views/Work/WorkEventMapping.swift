@@ -205,8 +205,8 @@ func makeWorkChatEvent(from event: AgentChatEvent) -> WorkChatEvent {
     )
   case .userMessageReaction(let targetKey, let emoji, let turnId):
     return .userMessageReaction(targetKey: targetKey, emoji: emoji, turnId: turnId)
-  case .ctoLearned(let learnId, let changes, let turnId):
-    return .ctoLearned(learnId: learnId, changes: changes, turnId: turnId)
+  case .ctoLearned(let learnId, let changes, let turnId, let tidy):
+    return .ctoLearned(learnId: learnId, changes: changes, turnId: turnId, tidy: tidy)
   case .assistantMessageReaction(let targetKey, let emoji, let removed, let part):
     return .assistantMessageReaction(targetKey: targetKey, emoji: emoji, removed: removed, part: part)
   case .text(let text, let messageId, let turnId, let itemId, _, _):

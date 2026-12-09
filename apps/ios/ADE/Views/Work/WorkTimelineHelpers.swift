@@ -271,10 +271,11 @@ private func combineWorkChatEventSignature(_ event: WorkChatEvent, into hasher: 
     hasher.combine(targetKey)
     hasher.combine(emoji)
     combineOptional(turnId, into: &hasher)
-  case .ctoLearned(let learnId, let changes, let turnId):
+  case .ctoLearned(let learnId, let changes, let turnId, let tidy):
     hasher.combine(learnId)
     hasher.combine(changes)
     combineOptional(turnId, into: &hasher)
+    hasher.combine(tidy)
   case .assistantMessageReaction(let targetKey, let emoji, let removed, let part):
     hasher.combine(targetKey)
     combineOptional(emoji, into: &hasher)
@@ -5009,13 +5010,13 @@ func eventCard(
     case .userMessageResolution, .userMessageReaction, .assistantMessageReaction:
       // Folded into the message it names by `buildWorkChatMessages`.
       return nil
-    case .ctoLearned(let learnId, let changes, let turnId):
+    case .ctoLearned(let learnId, let changes, let turnId, let tidy):
       // One card per `learnId`; a later copy (an Undo) replaces it in place
       // through `mergedWorkEventCard`.
       return WorkEventCardModel(
         id: "cto-learned:\(learnId)",
         kind: "ctoLearned",
-        title: "Learned",
+        title: tidy == nil ? "Learned" : "Tidied memory",
         icon: "lightbulb",
         tint: .secondary,
         timestamp: envelope.timestamp,
@@ -5023,7 +5024,7 @@ func eventCard(
         body: nil,
         bullets: changes.map(\.text),
         metadata: [],
-        ctoLearned: WorkCtoLearnedModel(learnId: learnId, changes: changes)
+        ctoLearned: WorkCtoLearnedModel(learnId: learnId, changes: changes, tidy: tidy)
       )
     case .plan:
       // Non-proposal plan events feed the chat's single task-list card below.
@@ -6005,7 +6006,7 @@ func workTurnId(for event: WorkChatEvent) -> String? {
   case .userMessage(_, _, let turnId, _, _, _),
        .userMessageResolution(_, _, _, _, _, let turnId),
        .userMessageReaction(_, _, let turnId),
-       .ctoLearned(_, _, let turnId),
+       .ctoLearned(_, _, let turnId, _),
        .assistantText(_, let turnId, _),
        .toolCall(_, _, _, _, let turnId),
        .toolResult(_, _, _, _, let turnId, _, _, _),

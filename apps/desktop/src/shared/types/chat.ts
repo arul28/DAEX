@@ -30,7 +30,7 @@ import type { SessionActivePrWatch } from "../prWatch";
 import type { SessionWorkGroup } from "../workGroups";
 import type { AgentChatFallbackChain, AgentChatFallbackChainState, AgentChatPortableFallbackPlace } from "../chatFallbackChain";
 import type { ModelId, UpdateChatContinueHold } from "./core";
-import type { CtoCapabilityMode } from "./cto";
+import type { CtoCapabilityMode, CtoTidySummary } from "./cto";
 import type { FileDiff } from "./git";
 import type { LaneGitHubIssue, LaneLinearIssue, SessionLinearIssueLink } from "./lanes";
 import type { LaneJiraIssue } from "./jira";
@@ -1971,6 +1971,8 @@ export type AgentChatEvent =
       type: "cto_learned";
       learnId: string;
       changes: CtoLearnedChange[];
+      /** A memory tidy, not a turn: the row reads "Tidied memory" with the bytes saved and an Undo all. */
+      tidy?: CtoTidySummary;
       turnId?: string;
     }
   | {
@@ -7375,6 +7377,8 @@ export type AgentChatScheduledWorkItem = {
   check?: string;
   /** When the check last ran (a quiet run included). */
   lastCheckedAt?: string;
+  /** Checks that saw nothing new, so no turn ran (0 tokens). Older hosts omit it. */
+  quietChecks?: number;
   /** The check's last run failed; it wakes the chat again once it passes with new output. */
   checkFailing?: boolean;
 };

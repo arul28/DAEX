@@ -4337,7 +4337,7 @@ function renderEvent(
 
   /* ── CTO: what a turn learned ── */
   if (event.type === "cto_learned") {
-    return <CtoLearnedRow learnId={event.learnId} changes={event.changes} />;
+    return <CtoLearnedRow learnId={event.learnId} changes={event.changes} tidy={event.tidy} />;
   }
 
   /* ── System Notice ── */

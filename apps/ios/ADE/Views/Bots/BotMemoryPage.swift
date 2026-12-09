@@ -16,6 +16,8 @@ struct BotMemoryPage: View {
   @State private var newOpenWorkDraft = ""
   @State private var openWorkBusy = false
   @State private var actionError: String?
+  @State private var tidying = false
+  @State private var tidyNote: String?
 
   init(bot: BotSummary, home: BotHomeView, model: BotPageModel) {
     self.bot = bot
@@ -33,6 +35,10 @@ struct BotMemoryPage: View {
       } else if model.memory == nil, let readError = model.errors["memory"] {
         BotReadFailedLine(what: "memory", error: readError) { await model.loadMemory(bot, sync: syncService) }
       } else if let memory = model.memory {
+        if let health = memory.health {
+          healthSection(health)
+        }
+
         // An older host sends no rules and refuses scope "rules": no editor.
         if memory.rules != nil || memory.rulesHash != nil {
           ADESettingsSection("Rules", hint: "Followed every turn") {
@@ -106,6 +112,45 @@ struct BotMemoryPage: View {
     .scrollDismissesKeyboard(.interactively)
     .task { await model.loadMemory(bot, sync: syncService) }
     .onChange(of: bot) { _, next in host.bot = next }
+  }
+
+  /// Desktop `CtoMemoryHealth`: how full the memory is, and Tidy now. A tidy
+  /// only ever makes memory smaller; the chat shows it with Undo.
+  private func healthSection(_ health: CtoMemoryHealth) -> some View {
+    func size(_ bytes: Int) -> String {
+      bytes >= 1024 ? String(format: "%.1f KB", Double(bytes) / 1024) : "\(bytes) bytes"
+    }
+    let status = health.previewSavedBytes > 0 ? "A tidy would free \(size(health.previewSavedBytes))" : "Nothing to tidy right now"
+    let lastTidy = health.lastTidyAt.flatMap { ISO8601DateFormatter().date(from: $0) }
+      .map { " · tidied \(RelativeDateTimeFormatter().localizedString(for: $0, relativeTo: Date()))" } ?? ""
+    return ADESettingsSection("Memory health", hint: "Tidies by itself after 12 of your messages once it's three-quarters full, never on a timer") {
+      ADESettingsRows {
+        ADESettingsRow(title: status, hint: tidyNote ?? "\(size(health.hotBytes)) of \(size(health.hotLimitBytes)) in use\(lastTidy)", symbol: "wand.and.sparkles", tint: .accent) {
+          Button(tidying ? "Tidying…" : "Tidy now") {
+            Task { await tidyNow() }
+          }
+          .font(.footnote.weight(.semibold))
+          .foregroundStyle(ADEColor.accent)
+          .disabled(tidying || model.isFixture)
+          .accessibilityIdentifier("Bot.Memory.TidyNow")
+        }
+      }
+    }
+  }
+
+  private func tidyNow() async {
+    tidying = true
+    tidyNote = nil
+    defer { tidying = false }
+    do {
+      let result = try await syncService.botsCall(bot, method: "tidyMemory", args: [:], as: CtoTidyMemoryResult.self)
+      tidyNote = result.tidied ? "Tidied. The chat shows what changed, with Undo." : (result.note ?? "Nothing to tidy right now.")
+      if result.tidied { ADEHaptics.light() }
+      await model.loadMemory(bot, sync: syncService)
+    } catch {
+      tidyNote = ctoShortError(error, fallback: "Couldn't tidy the memory")
+      ADEHaptics.error()
+    }
   }
 
   private func openWorkSection(_ items: [CtoOpenWorkItem]) -> some View {

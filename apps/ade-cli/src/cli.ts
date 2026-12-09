@@ -5938,9 +5938,10 @@ ${SCOUTS_HELP_BODY}`,
     $ daex automations webhook create --service github --model <id> [--filter body.action=opened]
                  [--prompt "…"] [--in-this-chat | --chat <id>]
                  (--model is the chat each event starts; not needed with --in-this-chat / --chat)
-                 [--name "…"] [--no-signature] [--any-request] [--confirm <key>]
+                 [--name "…"] [--no-signature] [--any-request] [--cooldown <minutes>] [--confirm <key>]
                                                      One step: a private URL + the rule, then paste steps
-    $ daex automations webhook list [--text]         Every webhook automation, its URL and last delivery
+                                                     (--cooldown: after a run, skip the rest of a burst; 0 tokens each)
+    $ daex automations webhook list [--text]         Every webhook automation, its URL, runs vs skipped (0 tokens), last delivery
     $ daex automations webhook deliveries <wh-id> [--text]
                                                      What arrived and why it ran or was skipped
     $ daex automations webhook delivery <whd-id> [--text]
@@ -25302,6 +25303,11 @@ function buildAutomationsPlan(args: string[]): CliPlan {
         throw new CliUsageError(webhookModelRequiredMessage("--model"));
       }
       const reasoningEffort = readValue(args, ["--effort", "--reasoning-effort"]);
+      const cooldownRaw = readValue(args, ["--cooldown", "--cooldown-minutes"]);
+      const cooldownMinutes = cooldownRaw == null ? null : Number(cooldownRaw);
+      if (cooldownMinutes != null && !(Number.isFinite(cooldownMinutes) && cooldownMinutes >= 1)) {
+        throw new CliUsageError("--cooldown takes whole minutes, at least 1 (e.g. --cooldown 10).");
+      }
       const input: JsonObject = {
         ...(name ? { name } : {}),
         ...(preset ? { preset } : {}),
@@ -25311,6 +25317,7 @@ function buildAutomationsPlan(args: string[]): CliPlan {
         ...(secretName ? { secretName } : {}),
         ...(modelId ? { modelId } : {}),
         ...(reasoningEffort ? { reasoningEffort } : {}),
+        ...(cooldownMinutes != null ? { cooldownMinutes: Math.floor(cooldownMinutes) } : {}),
         ...(inThisChat ? { chatSessionId: "this" } : chat ? { chatSessionId: chat } : {}),
         ...(disabled ? { enabled: false } : {}),
         ...(confirmations.length ? { confirmations } : {}),
@@ -40452,15 +40459,18 @@ function formatWebhookList(value: unknown): string {
   const result = unwrapActionEnvelope(value);
   const entries = Array.isArray(result) ? result.filter((entry): entry is JsonObject => isRecord(entry)) : [];
   return renderTable(
-    ["automation", "webhook", "service", "url", "signature", "last delivery"],
+    ["automation", "webhook", "service", "url", "signature", "ran / skipped (0 tokens)", "last delivery"],
     entries.map((entry) => {
       const last = isRecord(entry.lastDelivery) ? entry.lastDelivery : null;
+      const stats = isRecord(entry.stats) ? entry.stats : null;
+      const cooldown = typeof entry.cooldownMinutes === "number" ? `, ${entry.cooldownMinutes}m cooldown` : "";
       return [
         `${textOr(entry.ruleName)}${entry.enabled === false ? " (off)" : ""}`,
         entry.hookId,
         entry.preset,
         entry.url ? `${entry.route === "relay" || entry.route === "gateway" ? "" : "[this computer] "}${String(entry.url)}` : "(other machine)",
         entry.signatureRequired === true ? (entry.secretSaved === true ? "ok" : `missing ${textOr(entry.secretName)}`) : "none",
+        stats ? `${Number(stats.ran ?? 0)} / ${Number(stats.quiet ?? 0)}${cooldown}` : `-${cooldown}`,
         last ? `${textOr(last.outcome)} ${textOr(last.eventLabel)} ${textOr(last.receivedAt)}`.trim() : "never",
       ];
     }),

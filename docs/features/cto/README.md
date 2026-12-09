@@ -743,14 +743,57 @@ applied to a new thread, reconciled on `ensureIdentitySession`, and sent with
 "Switch back". A change from anywhere is written back as the thread runs it,
 so a tier Copilot refused is not saved.
 
+### Memory tidy
+
+The notes, rules and open work only ever get smaller in a tidy
+(`ctoMemoryTidy.ts`, `ctoMemoryService.tidy`). It runs never on a timer:
+
+- **By itself** at the CTO's idle mark, deterministic only (0 tokens), once
+  `tidyAutoEligible` holds: at least 12 person-typed messages since the last
+  tidy, at least 6 hours since it, and the hot memory (rules + notes + about
+  you) at 75% of its 10 KB, or the project notes at 75% of theirs. The count
+  lives in `.ade/cto/tidy.json` and moves only on the person's own messages.
+- **On request**: the CTO's `tidyMemory` tool, Settings › Memory › Tidy now,
+  or `cto_memory.tidy` (`consolidate: true` adds one bounded cheap-model merge).
+
+The deterministic pass folds near-duplicates (Dice ≥ 0.8; the hotter line,
+else the longer, survives), archives project notes unused for 30 days, and
+under pressure archives coldest-first down to 60% of the cap. Undone lines and
+pinned notes are never touched. The model pass is accepted only when every
+area is no longer and no larger, every line traces to an input line, and the
+total is strictly smaller; otherwise the deterministic result stands.
+`assertSubtractive` refuses any plan that grows an area. Project notes that
+leave go to the archive first (one `addMany`), or the tidy is refused.
+
+The result is one `cto_learned` event with `tidy: CtoTidySummary` (bytes
+before and after, merged, archived, cleared): the chat shows a "Tidied memory
+X KB → Y KB" row. Undo with `changeId: "*"` (`CTO_UNDO_ALL_CHANGES`) puts
+every area back byte for byte when nothing changed since; otherwise it undoes
+change by change. Restored lines go on the undone list (so the next tidy
+leaves them) and restored notes are pinned in the archive. Settings › Memory
+shows Memory health: the hot bytes, a preview of what a tidy would free, and
+the last tidy.
+
 ### Routine checks
 
 A recurring cron can take a `check` (only through the CTO's `scheduleWork` or a
 home-move restore; the public `chat.createScheduledWork` drops it). DAEX runs the
 shell line in the project folder before each fire (60 s, 1 MiB) and fires only
 on news: a pass whose stdout hash differs from `checkHash`, or a first failure. A
-quiet run spends the occurrence without a turn. The first run at creation is the
-baseline.
+quiet run spends the occurrence without a turn and adds one to `quietChecks`,
+which Routines shows as "checked … · no changes (0 tokens)". The first run at
+creation is the baseline.
+
+### Event triggers
+
+A webhook or email automation bound to the CTO's (or a scout's) own chat with
+`--in-this-chat` is an event trigger: each delivery that passes every check is
+a new turn in that chat; the rest cost 0 tokens. Routines lists them under
+"Event triggers" (`CtoEventTriggerRows.tsx`) with the source, ran and skipped
+counts, the last delivery, a switch (pause/resume), Send test, Copy URL and
+Delete. A project's CTO reads `automations.webhookList` and keeps the rows bound
+to its chat; a scout reads `bots.call` `listEventTriggers` (only its own chat's
+rules; `deleteEventTrigger` is person-only).
 
 ## IPC, actions and sync
 

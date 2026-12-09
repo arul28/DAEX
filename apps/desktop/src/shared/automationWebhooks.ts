@@ -136,6 +136,30 @@ export const WEBHOOK_PRESETS: readonly WebhookPresetDef[] = [
       "Sentry reported a new error: {{trigger.body.data.issue.title}} in {{trigger.body.data.issue.culprit}} ({{trigger.body.data.issue.web_url}}). Find the cause and propose a fix.",
   },
   {
+    // Inbound mail: the relay turns a message to the hook's address into a
+    // JSON delivery. No signature: the address itself is the secret.
+    value: "email",
+    label: "Email",
+    secretSource: "you",
+    signature: { scheme: "hmac", header: "x-signature", prefix: "sha256=", encoding: "hex" },
+    secretName: "EMAIL_SECRET",
+    eventPaths: ["body.subject"],
+    steps: [
+      "Send or forward mail to the address. Anyone who has it can ring it, so share it like a password.",
+      "Add a filter such as body.from~@stripe.com to run only for one sender.",
+      "Each message arrives as body.from, body.subject and body.text.",
+    ],
+    sampleHeaders: { "content-type": "application/json", "x-ade-email": "1" },
+    sampleBody: {
+      from: "Billing <billing@example.com>",
+      to: "you@example.com",
+      subject: "Invoice 42: payment failed",
+      text: "Your card was declined. We'll retry tomorrow.",
+    },
+    suggestedFilters: [],
+    suggestedPrompt: "New email from {{trigger.body.from}}: \"{{trigger.body.subject}}\"\n\n{{trigger.body.text}}\n\nTell me only if it needs something from me.",
+  },
+  {
     value: "generic",
     label: "Anything else",
     secretSource: "you",
@@ -209,6 +233,8 @@ export function normalizeWebhookTriggerConfig(raw: unknown): AutomationWebhookTr
   if (filters.length) out.filters = filters;
   const maxAge = Number(raw.maxAgeMinutes);
   if (Number.isFinite(maxAge) && maxAge > 0) out.maxAgeMinutes = Math.min(7 * 24 * 60, Math.floor(maxAge));
+  const cooldown = Number(raw.cooldownMinutes);
+  if (Number.isFinite(cooldown) && cooldown > 0) out.cooldownMinutes = Math.min(24 * 60, Math.max(1, Math.floor(cooldown)));
   return out;
 }
 

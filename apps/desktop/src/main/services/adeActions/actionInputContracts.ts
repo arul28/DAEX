@@ -86,8 +86,13 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       input: "object { name: string }",
       example: "daex actions run cto_memory.deleteSkill --input-json '{\"name\":\"release-desktop\"}' --json",
     },
+    tidy: {
+      description: "Tidy the scout's always-injected memory (rules, notes): fold duplicates, move notes unused for 30 days to the searchable archive, clear long-finished open work. Only ever smaller. No model runs unless consolidate is true (one bounded small-model merge, refused unless it shrinks). Posts a \"Tidied memory\" row with Undo all.",
+      input: "object { consolidate?: boolean }",
+      example: "daex actions run cto_memory.tidy --input-json '{}' --json",
+    },
     undoLearned: {
-      description: "Undo one change a CTO turn's Learned row lists; the CTO is refused the same change again. Person-only.",
+      description: "Undo one change a CTO turn's Learned row lists (changeId \"*\": every change of the row, e.g. a tidy); the CTO is refused the same change again. Person-only.",
       input: "object { learnId: string, changeId: string }",
       example: "daex actions run cto_memory.undoLearned --input-json '{\"learnId\":\"learn-0123456789ab\",\"changeId\":\"c1\"}' --json",
     },
@@ -1199,11 +1204,12 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       input:
         "object { preset?: \"github\" | \"stripe\" | \"linear\" | \"sentry\" | \"generic\", name?: string, prompt?: string (use {{trigger.body.<path>}}), "
         + "filters?: Array<string like \"body.action=opened\" | \"headers.x-github-event=issues\" | \"body.ref~main\" | \"body.draft!=true\" | \"body.issue\"> ([] = every request), "
-        + "requireSignature?: boolean, secretName?: string, modelId?: string, reasoningEffort?: string, chatSessionId?: string | \"this\", enabled?: boolean, confirmations?: string[] }",
+        + "requireSignature?: boolean, secretName?: string, modelId?: string, reasoningEffort?: string, chatSessionId?: string | \"this\", "
+        + "cooldownMinutes?: number (after a run, skip the rest of a burst; each skip starts no agent), enabled?: boolean, confirmations?: string[] }",
       example: "daex automations webhook create --service github --filter body.action=opened --in-this-chat --text",
     },
     webhookList: {
-      description: "Every webhook automation in this project: its URL and route (relay / gateway / this computer), signature and secret state, filters, bound chat, and last delivery.",
+      description: "Every webhook automation in this project: its URL and route (relay / gateway / this computer), signature and secret state, filters, bound chat, cooldown, lifetime stats { ran, quiet (skipped before any agent, 0 tokens), lastRanAt }, and last delivery.",
       input: "no input",
       example: "daex automations webhook list --text",
     },

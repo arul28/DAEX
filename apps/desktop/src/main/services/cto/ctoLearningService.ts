@@ -4,6 +4,8 @@ import { randomUUID } from "node:crypto";
 import {
   CTO_PROJECT_NOTES_MAX_BYTES,
   CTO_RULES_MAX_BYTES,
+  CTO_UNDO_ALL_CHANGES,
+  type CtoTidySummary,
   CTO_SKILL_DESCRIPTION_MAX_CHARS,
   CTO_SKILL_MAX_BYTES,
   CTO_SKILLS_MAX,
@@ -115,8 +117,16 @@ type LearnedRecord = {
   changes: CtoLearnedChange[];
   /** The files the changes came from, as the turn found them. A skill the turn added is null. */
   before: Partial<Record<LineArea, string>> & { skills?: Record<string, string | null> };
-  /** Each changed skill as the turn left it (null: removed), so Undo never drops a later edit. */
-  after?: { skills?: Record<string, string | null> };
+  /**
+   * Each changed skill as the turn left it (null: removed), so Undo never
+   * drops a later edit. A tidy also keeps each line file as it left it, so
+   * Undo all can put the exact bytes back when nothing changed since.
+   */
+  after?: { skills?: Record<string, string | null> } & Partial<Record<LineArea, string>>;
+  /** A memory tidy, not a turn. */
+  tidy?: CtoTidySummary;
+  /** A tidy's open-work file, before and after (Undo all restores it when unchanged since). */
+  openWork?: { before: string; after: string };
 };
 
 type UndoneItem = {
@@ -151,6 +161,17 @@ export type CtoLearnedPayload = {
   sessionId: string | null;
   turnId: string | null;
   changes: CtoLearnedChange[];
+  tidy?: CtoTidySummary;
+};
+
+/** What a tidy hands the journal: the files before and after, and its changes. */
+export type CtoTidyRecordInput = {
+  sessionId: string | null;
+  before: Partial<Record<LineArea, string>>;
+  after: Partial<Record<LineArea, string>>;
+  changes: Array<Omit<CtoLearnedChange, "id">>;
+  summary: CtoTidySummary;
+  openWork?: { before: string; after: string } | null;
 };
 
 export type CtoAddRuleResult =
@@ -1085,22 +1106,116 @@ export function createCtoLearningService(args: CtoLearningServiceArgs) {
     return { learnId: record.learnId, sessionId: record.sessionId, turnId: record.turnId, changes: record.changes };
   };
 
+  const payloadOf = (record: LearnedRecord): CtoLearnedPayload => ({
+    learnId: record.learnId,
+    sessionId: record.sessionId,
+    turnId: record.turnId,
+    changes: record.changes,
+    ...(record.tidy ? { tidy: record.tidy } : {}),
+  });
+
+  /**
+   * A tidy changed the files outside any turn's own writes. Saved as one
+   * record (its row reads "Tidied memory"), and an open turn's baseline takes
+   * the tidy's version, so the turn never lists the tidy's removals as its own.
+   */
+  const recordTidy = (input: CtoTidyRecordInput): CtoLearnedPayload | null => {
+    if (!input.changes.length && !input.openWork) return null;
+    const record: LearnedRecord = {
+      v: 1,
+      learnId: `tidy-${randomUUID().replace(/-/g, "").slice(0, 12)}`,
+      sessionId: input.sessionId?.trim() || null,
+      turnId: null,
+      at: nowIso(),
+      changes: input.changes.map((change, index) => ({ ...change, id: `c${index + 1}` })),
+      before: { ...input.before },
+      after: { ...input.after },
+      tidy: input.summary,
+      ...(input.openWork ? { openWork: input.openWork } : {}),
+    };
+    writeRecord(record);
+    if (baseline) {
+      for (const area of Object.keys(input.before) as LineArea[]) {
+        const was = input.before[area];
+        const now = input.after[area];
+        if (was != null && now != null) baseline[area] = rebaseLines(baseline[area], was, now);
+      }
+      saveBaseline(baseline);
+    }
+    try {
+      pruneRecords();
+    } catch (error) {
+      logger?.warn("cto_learning.record_prune_failed", { error: error instanceof Error ? error.message : String(error) });
+    }
+    return payloadOf(record);
+  };
+
+  /**
+   * Undo all of one row (a tidy's). Each line file the row changed and nobody
+   * changed since goes back byte for byte; a file changed since gets the
+   * per-line undo of each change instead. Every change lands on the undone
+   * list, so neither the scout nor the next tidy takes those lines out again.
+   */
+  const undoAll = (learnId: string, hooks?: { restoreOpenWork?: (text: string, expected: string) => boolean }): CtoUndoLearnedOutcome & { restored?: Partial<Record<LineArea, string>> } => {
+    const record = readRecord(learnId.trim());
+    if (!record) return { ok: false, error: "That change is too old to undo here. Edit it in Settings › Memory." };
+    const restored: Partial<Record<LineArea, string>> = {};
+    const whole = new Set<LineArea>();
+    for (const area of Object.keys(LINE_AREA_LIMIT) as LineArea[]) {
+      const was = record.before[area];
+      const left = record.after?.[area];
+      if (was == null || left == null) continue;
+      if (readLineFile(area) !== left) continue;
+      writeLineFile(area, was);
+      restored[area] = was;
+      whole.add(area);
+      if (baseline) baseline[area] = rebaseLines(baseline[area], left, was);
+    }
+    if (baseline) saveBaseline(baseline);
+    let note: string | undefined;
+    if (record.openWork && hooks?.restoreOpenWork && !hooks.restoreOpenWork(record.openWork.before, record.openWork.after)) {
+      note = "Open work changed since, so it was left as it is.";
+    }
+    const failures: string[] = [];
+    for (const change of record.changes) {
+      if (change.undone) continue;
+      if (change.area !== "skill" && whole.has(change.area)) {
+        writeUndone([...readUndone(), { area: change.area, op: change.op, text: change.text, at: nowIso() }]);
+        change.undone = true;
+        continue;
+      }
+      const outcome = undo({ learnId: record.learnId, changeId: change.id });
+      if (!outcome.ok) failures.push(outcome.error);
+      else {
+        const fresh = readRecord(record.learnId);
+        const updated = fresh?.changes.find((entry) => entry.id === change.id);
+        if (updated?.undone) change.undone = true;
+        if (change.area !== "skill" && outcome.ok) restored[change.area] = readLineFile(change.area);
+      }
+    }
+    try {
+      writeRecord(record);
+    } catch (error) {
+      logger?.warn("cto_learning.record_write_failed", { error: error instanceof Error ? error.message : String(error) });
+    }
+    changed();
+    if (failures.length && !record.changes.some((change) => change.undone)) return { ok: false, error: failures[0]! };
+    const unfinished = failures.length ? `${failures.length} change${failures.length === 1 ? "" : "s"} changed since and stayed.` : null;
+    const combined = [note, unfinished].filter(Boolean).join(" ");
+    return { ok: true, payload: payloadOf(record), restored, ...(combined ? { note: combined } : {}) };
+  };
+
   /**
    * The person's Undo on one change of a "Learned" row. Puts back what the
    * turn found and adds the change to the undone list. Idempotent: a second
    * Undo of the same change answers the same row.
    */
-  const undo = (input: { learnId: string; changeId: string }): CtoUndoLearnedOutcome => {
+  function undo(input: { learnId: string; changeId: string }): CtoUndoLearnedOutcome {
     const record = readRecord(input.learnId.trim());
     if (!record) return { ok: false, error: "That change is too old to undo here. Edit it in Settings › Memory." };
     const change = record.changes.find((entry) => entry.id === input.changeId.trim());
     if (!change) return { ok: false, error: "That change is not in this row." };
-    const payload = (): CtoLearnedPayload => ({
-      learnId: record.learnId,
-      sessionId: record.sessionId,
-      turnId: record.turnId,
-      changes: record.changes,
-    });
+    const payload = (): CtoLearnedPayload => payloadOf(record);
     if (change.undone) return { ok: true, payload: payload() };
     let note: string | undefined;
     if (change.area === "skill") {
@@ -1174,7 +1289,11 @@ export function createCtoLearningService(args: CtoLearningServiceArgs) {
     changed();
     logger?.info?.("cto_learning.undone", { area: change.area, op: change.op });
     return { ok: true, payload: payload(), ...(note ? { note } : {}) };
-  };
+  }
+
+  /** One change, or every change of the row for `CTO_UNDO_ALL_CHANGES`. */
+  const undoLearned = (input: { learnId: string; changeId: string }, hooks?: Parameters<typeof undoAll>[1]) =>
+    input.changeId.trim() === CTO_UNDO_ALL_CHANGES ? undoAll(input.learnId, hooks) : undo(input);
 
   return {
     readRules,
@@ -1200,7 +1319,16 @@ export function createCtoLearningService(args: CtoLearningServiceArgs) {
     ctoReplaced,
     beginTurn,
     finishTurn,
-    undo,
+    undo: undoLearned,
+    recordTidy,
+    /** A tidy's raw write of one line file (no baseline or undone bookkeeping; `recordTidy` does that). */
+    writeLineArea: (area: LineArea, content: string): void => {
+      writeLineFile(area, content);
+      changed();
+    },
+    readLineArea: (area: LineArea): string => readLineFile(area),
+    /** The person undid removing this line (a tidy must leave it alone). */
+    removalUndone: (area: LineArea, text: string): boolean => undoneRefusal(area, "remove", text) != null,
   };
 }
 

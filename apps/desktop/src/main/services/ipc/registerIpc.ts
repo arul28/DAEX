@@ -788,6 +788,8 @@ import type {
   CtoSkillFile,
   CtoUndoLearnedArgs,
   CtoUndoLearnedResult,
+  CtoTidyMemoryArgs,
+  CtoTidyMemoryResult,
   CtoArchiveQuery,
   CtoArchivePage,
   CtoRecallArchivedArgs,
@@ -15398,6 +15400,12 @@ export function registerIpc({
     const ctx = getCtx();
     if (!ctx.agentChatService) throw new Error("Chat is not available.");
     return ctx.agentChatService.undoCtoLearned({ learnId: String(arg?.learnId ?? ""), changeId: String(arg?.changeId ?? "") });
+  });
+
+  handle(IPC.ctoTidyMemory, async (_event, arg: CtoTidyMemoryArgs = {}): Promise<CtoTidyMemoryResult> => {
+    const ctx = getCtx();
+    if (!ctx.agentChatService) throw new Error("Chat is not available.");
+    return ctx.agentChatService.tidyCtoMemory({ consolidate: arg?.consolidate === true, trigger: "person" });
   });
 
   handle(IPC.ctoSearchMemoryArchive, async (_event, arg: CtoArchiveQuery = {}): Promise<CtoArchivePage> => {

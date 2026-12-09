@@ -11719,7 +11719,7 @@ final class ADETests: XCTestCase {
         ["id": "c2", "area": "future_area", "op": "added", "text": "?"],
       ],
     ])
-    guard case .ctoLearned(let learnId, let changes, let turnId) = decoded else {
+    guard case .ctoLearned(let learnId, let changes, let turnId, _) = decoded else {
       return XCTFail("Expected a cto_learned event.")
     }
     XCTAssertEqual(learnId, "learn-1")

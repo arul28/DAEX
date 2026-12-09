@@ -92,6 +92,7 @@ function makeRule(args: {
   preset?: AutomationWebhookPreset;
   enabled?: boolean;
   prompt?: string;
+  cooldownMinutes?: number;
 }): AutomationRule {
   const trigger: AutomationTrigger = {
     type: "webhook",
@@ -100,6 +101,7 @@ function makeRule(args: {
       ...(args.preset ? { preset: args.preset } : {}),
       ...(args.signature ? { signature: args.signature } : {}),
       ...(args.filters ? { filters: args.filters } : {}),
+      ...(args.cooldownMinutes ? { cooldownMinutes: args.cooldownMinutes } : {}),
     },
   };
   return {
@@ -757,6 +759,38 @@ describe("customWebhookService", () => {
     expect(again.outcome).toBe("ran");
     expect(dispatch).toHaveBeenCalledTimes(2);
     expect(outcomeOf(again.deliveryId!)).not.toBe("duplicate");
+  });
+
+  it("receive(): a burst inside the cooldown starts no agent, and every skip is counted as quiet", async () => {
+    const { service, dispatch } = setupService({
+      rules: [makeRule({ hookId: HOOK_ID, signature: githubSignatureConfig, cooldownMinutes: 10 })],
+      readSecret: defaultReadSecret,
+    });
+    seedHook(HOOK_ID, HOOK_TOKEN, null);
+    const at = (minutes: number) => new Date(Date.parse("2026-06-02T12:00:00.000Z") + minutes * 60_000).toISOString();
+    const send = (deliveryHeader: string, receivedAt: string, signature = githubSignature) => service.receive({
+      hookId: HOOK_ID,
+      token: HOOK_TOKEN,
+      method: "POST",
+      headers: { "content-type": "application/json", [SIGNATURE_HEADER]: signature, "x-github-delivery": deliveryHeader },
+      query: {},
+      rawBody: Buffer.from(githubBody, "utf8"),
+      via: "local",
+      receivedAt,
+    });
+
+    expect((await send("d-forged", at(0), "sha256=deadbeef")).outcome).toBe("bad_signature");
+    expect((await send("d-1", at(0))).outcome).toBe("ran");
+    expect((await send("d-1", at(0.2))).outcome).toBe("duplicate");
+    expect((await send("d-2", at(0.5))).outcome).toBe("cooldown");
+    expect((await send("d-3", at(9))).outcome).toBe("cooldown");
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(service.getStats({ hookId: HOOK_ID })).toEqual({ ran: 1, quiet: 4, lastRanAt: at(0) });
+
+    // Past the window the next one runs and restarts it.
+    expect((await send("d-4", at(11))).outcome).toBe("ran");
+    expect(dispatch).toHaveBeenCalledTimes(2);
+    expect(service.getStats({ hookId: HOOK_ID })).toMatchObject({ ran: 2, quiet: 4, lastRanAt: at(11) });
   });
 
   it("pollNow(): leaves relay requests over the rate limit held on the relay instead of acknowledging them", async () => {

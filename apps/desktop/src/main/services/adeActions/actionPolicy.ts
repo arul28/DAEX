@@ -724,6 +724,8 @@ export function adeActionCallerRefusal(
 /** `bots.call` methods that only read. */
 export const BOTS_CALL_READ_METHODS = [
   "getState", "getMemory", "getSkill", "searchMemoryArchive", "getNeeds", "getAttention", "computerView", "previewSystemPrompt",
+  // The event triggers that ring the scout's chat, with their run and skip counts.
+  "listEventTriggers",
   "chat.list", "chat.getSummary", "chat.read", "chat.getTranscript", "chat.getEventHistory", "chat.getEventHistoryPage",
   "chat.pendingInputs", "chat.models", "chat.modelCatalog", "chat.slashCommands",
   // The caller passes its own cursor and gets only this scout's chat events: what `chat.getEventHistory` already reads.
@@ -739,6 +741,8 @@ export const BOTS_CALL_READ_METHODS = [
 /** `bots.call` methods only the person's own client may send. */
 export const BOTS_CALL_PERSON_ONLY_METHODS = [
   "adoptAccountCopy", "flushAccountCopy", "updateNotes", "writeSkill", "deleteSkill", "undoLearned", "recallArchivedNote",
+  // Deleting a trigger retires its URL: the service that rings it stops working.
+  "deleteEventTrigger",
   // A scout's cards and its chat's lifetime are the person's: no agent answers or deletes for them.
   "chat.approve", "chat.respondToInput", "chat.dismissPendingInput", "chat.archive", "chat.unarchive", "chat.delete",
   // A new scout's first message is the person's own words: no agent sends it as them.
@@ -1424,7 +1428,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
   ],
   cto_memory: [
     "getSnapshot", "updateNotes", "updateOpenWork", "recordDiscovery", "searchArchive", "recallArchived",
-    "getSkill", "writeSkill", "deleteSkill", "undoLearned",
+    "getSkill", "writeSkill", "deleteSkill", "undoLearned", "tidy",
   ],
   // DAEX Scouts' registry (account settings rows; `shared/botRegistry.ts`).
   bots: ["list", "registryWrite", "deleteBot"],

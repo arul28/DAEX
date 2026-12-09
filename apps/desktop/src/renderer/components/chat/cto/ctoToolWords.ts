@@ -625,6 +625,8 @@ export function ctoStepWords(toolName: string, rawArgs: unknown): string | null 
       return "Searching my archive";
     case "recallNote":
       return "Pinning a note again";
+    case "tidyMemory":
+      return "Tidying my memory";
     case "trackWork":
       return "Noting open work";
     case "finishWork":

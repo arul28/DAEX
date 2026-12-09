@@ -393,6 +393,15 @@ turn that refusal into "update DAEX on that computer".
 Reading a resting DAEX Cloud scout never wakes it: screens read the account
 copy and the saved chat. Only doing (a send, an ask, a run) wakes it.
 
+**Event triggers.** A scout asked to watch for something outside DAEX makes a
+webhook or email automation bound to its own chat (`daex automations webhook
+create --in-this-chat`, run from the scout's chat; in the bots scope its rules
+are machine-local). `bots.call` `listEventTriggers` (a read) answers only the
+rules whose `chatSessionId` is the scout's chat; `setEventTriggerEnabled` and
+`testEventTrigger` act on one of those; `deleteEventTrigger` is person-only.
+The scout's Routines page draws them (see the CTO doc, "Event triggers").
+A cloud scout's relay deliveries wake its resting computer like any hook.
+
 ### Messages, pictures and proof
 
 - A message to a busy scout joins its running turn. `botHostRouter` and

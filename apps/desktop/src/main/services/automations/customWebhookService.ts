@@ -23,6 +23,7 @@ import type {
   AutomationWebhookDeliveryVia,
   AutomationWebhookEndpoint,
   AutomationWebhookRoute,
+  AutomationWebhookStats,
   AutomationWebhookTestRequest,
   AutomationWebhookTestResult,
   AutomationWebhookTriggerConfig,
@@ -163,6 +164,11 @@ export function resolveWebhookRelayBaseUrl(db: Pick<AdeDb, "getJson">): string {
   return (configured || process.env[WEBHOOK_RELAY_API_BASE_ENV_KEY]?.trim() || DEFAULT_GITHUB_RELAY_API_BASE_URL).replace(/\/+$/, "");
 }
 
+/** Outcomes that started no agent on purpose: what the "0 tokens" count adds up. */
+const QUIET_OUTCOMES: ReadonlySet<AutomationWebhookDeliveryOutcome> = new Set<AutomationWebhookDeliveryOutcome>([
+  "no_rule", "disabled", "filtered", "bad_signature", "missing_signature", "duplicate", "expired", "rate_limited", "too_large", "cooldown",
+]);
+
 const OUTCOME_DETAIL: Record<"no_rule" | "disabled" | "too_large" | "rate_limited", string> = {
   no_rule: "Arrived, but no saved automation uses this URL yet. Save the automation and it will run on the next one.",
   disabled: "Arrived while the automation was turned off.",
@@ -258,7 +264,7 @@ export function createCustomWebhookService(deps: CustomWebhookServiceDeps) {
     const path = `/hooks/${encodeURIComponent(hookId)}/${encodeURIComponent(row.token)}`;
     const localUrl = localBase ? `${localBase}${path}` : null;
     if (row.relay_registered_at) {
-      return { ...base, url: `${relayBaseUrl()}${path}`, route: "relay", localUrl };
+      return { ...base, url: `${relayBaseUrl()}${path}`, route: "relay", localUrl, emailAddress: emailAddressFor(hookId, row.token, true) };
     }
     const gateway = deps.getGatewayPublicUrl();
     if (gateway) {
@@ -272,17 +278,42 @@ export function createCustomWebhookService(deps: CustomWebhookServiceDeps) {
 
   const createEndpoint = async (args: { label?: string | null } = {}): Promise<AutomationWebhookEndpoint> => {
     const hookId = `wh-${randomBytes(9).toString("hex")}`;
-    const token = randomBytes(24).toString("base64url");
+    // Hex, so the token also fits a case-folded email address (`emailAddress`).
+    const token = randomBytes(20).toString("hex");
     deps.db.run(
       `insert into automation_webhook_hooks(hook_id, project_id, token, created_at, rotated_at, relay_registered_at, relay_error)
        values (?, ?, ?, ?, null, null, null)`,
       [hookId, deps.projectId, token, nowIso()],
     );
     await registerWithRelay(hookId, token, args.label ?? null);
+    await refreshEmailDomain();
     return buildEndpoint(hookId);
   };
 
+  // Where the relay takes mail for hooks (`GET /hooks/email-domain`), read at
+  // most every 10 minutes. `ADE_INBOUND_EMAIL_DOMAIN` overrides it.
+  let emailDomain: { value: string | null; at: number } | null = null;
+  const refreshEmailDomain = async (): Promise<void> => {
+    if (process.env.ADE_INBOUND_EMAIL_DOMAIN?.trim()) return;
+    if (emailDomain && Date.now() - emailDomain.at < 10 * 60_000) return;
+    try {
+      const response = await fetchImpl(`${relayBaseUrl()}/hooks/email-domain`, { signal: AbortSignal.timeout(5_000) });
+      const payload = response.ok ? await response.json().catch(() => null) as { domain?: unknown } | null : null;
+      emailDomain = { value: typeof payload?.domain === "string" && payload.domain.trim() ? payload.domain.trim().toLowerCase() : null, at: Date.now() };
+    } catch {
+      // An older relay or no network: no address now, asked again next time.
+      emailDomain = { value: emailDomain?.value ?? null, at: Date.now() - 9 * 60_000 };
+    }
+  };
+  const emailAddressFor = (hookId: string, token: string, relayRegistered: boolean): string | null => {
+    const domain = process.env.ADE_INBOUND_EMAIL_DOMAIN?.trim().toLowerCase() || emailDomain?.value || null;
+    // Mail reaches only the relay, and a case-folded address keeps only a hex token whole.
+    if (!domain || !relayRegistered || !/^[0-9a-f]{32,64}$/.test(token)) return null;
+    return `${hookId}.${token}@${domain}`;
+  };
+
   const getEndpoint = async (hookId: string): Promise<AutomationWebhookEndpoint> => {
+    await refreshEmailDomain();
     const row = getHookRow(hookId);
     // A URL made while signed out (or while the relay was down) upgrades itself
     // to a public one as soon as it can.
@@ -293,7 +324,7 @@ export function createCustomWebhookService(deps: CustomWebhookServiceDeps) {
   const rotateEndpoint = async (hookId: string): Promise<AutomationWebhookEndpoint> => {
     const row = getHookRow(hookId);
     if (!row) throw new Error("This URL was created on another machine and can only be changed there.");
-    const token = randomBytes(24).toString("base64url");
+    const token = randomBytes(20).toString("hex");
     deps.db.run(
       "update automation_webhook_hooks set token = ?, rotated_at = ?, relay_registered_at = null where project_id = ? and hook_id = ?",
       [token, nowIso(), deps.projectId, hookId],
@@ -405,6 +436,18 @@ export function createCustomWebhookService(deps: CustomWebhookServiceDeps) {
         row.content_type, row.body_text, row.body_truncated ? 1 : 0, row.prompt_text,
       ],
     );
+    // Lifetime counts, kept on the URL's row because the log keeps only the last 50.
+    if (row.outcome === "ran") {
+      deps.db.run(
+        "update automation_webhook_hooks set ran_count = coalesce(ran_count, 0) + 1, last_ran_at = ? where project_id = ? and hook_id = ?",
+        [row.received_at, deps.projectId, row.hook_id],
+      );
+    } else if (QUIET_OUTCOMES.has(row.outcome as AutomationWebhookDeliveryOutcome)) {
+      deps.db.run(
+        "update automation_webhook_hooks set quiet_count = coalesce(quiet_count, 0) + 1 where project_id = ? and hook_id = ?",
+        [deps.projectId, row.hook_id],
+      );
+    }
     // A delivery still waiting for its run to start is kept past the cap: it
     // is what a restart replays (`resumeInterruptedDeliveries`), and a burst
     // behind a long run would otherwise evict exactly the oldest, pending one.
@@ -592,6 +635,24 @@ export function createCustomWebhookService(deps: CustomWebhookServiceDeps) {
     return `${config.preset && config.preset !== "generic" ? preset.label : "Webhook"}${eventLabel ? `: ${eventLabel}` : ""}`;
   };
 
+  /** A delivery counted as `ran` that started nothing after all: take it back, as quiet when it was skipped on purpose. */
+  const uncountRun = (hookId: string, quiet: boolean): void => {
+    deps.db.run(
+      `update automation_webhook_hooks
+          set ran_count = max(coalesce(ran_count, 0) - 1, 0), quiet_count = coalesce(quiet_count, 0) + ?
+        where project_id = ? and hook_id = ?`,
+      [quiet ? 1 : 0, deps.projectId, hookId],
+    );
+  };
+
+  const getStats = ({ hookId }: { hookId: string }): AutomationWebhookStats => {
+    const row = deps.db.get<{ ran_count: number | null; quiet_count: number | null; last_ran_at: string | null }>(
+      "select ran_count, quiet_count, last_ran_at from automation_webhook_hooks where project_id = ? and hook_id = ? limit 1",
+      [deps.projectId, hookId.trim().toLowerCase()],
+    );
+    return { ran: row?.ran_count ?? 0, quiet: row?.quiet_count ?? 0, lastRanAt: row?.last_ran_at ?? null };
+  };
+
   /** Write a dispatched delivery's real outcome once its run has started or failed to. */
   const settleDispatch = (
     deliveryId: string,
@@ -617,6 +678,7 @@ export function createCustomWebhookService(deps: CustomWebhookServiceDeps) {
           where project_id = ? and id = ?`,
         [ingress.id, outcome, detail, outcome, deps.projectId, deliveryId],
       );
+      if (outcome !== "ran") uncountRun(hookId, outcome === "filtered");
       deps.onDeliveriesChanged?.(hookId);
     }).catch((error: unknown) => {
       deps.logger.warn("automations.webhook_dispatch_failed", { hookId, error: errorMessage(error) });
@@ -627,6 +689,7 @@ export function createCustomWebhookService(deps: CustomWebhookServiceDeps) {
           "update automation_webhook_deliveries set outcome = 'error', detail = ?, dedupe_key = null where project_id = ? and id = ?",
           [`The run could not start: ${errorMessage(error)}`, deps.projectId, deliveryId],
         );
+        uncountRun(hookId, false);
       } catch (writeError: unknown) {
         deps.logger.warn("automations.webhook_delivery_outcome_write_failed", { hookId, error: errorMessage(writeError) });
         return;
@@ -771,6 +834,20 @@ export function createCustomWebhookService(deps: CustomWebhookServiceDeps) {
       if (seen) {
         record("duplicate", "The sender delivered this same event again. It already ran once.", { signature: signatureState });
         return { status: 202, outcome: "duplicate", deliveryId };
+      }
+    }
+
+    // Burst guard: a run just started from this URL, so the rest of the burst
+    // is logged and dropped before any agent (0 tokens). A test or a replay is
+    // the person asking for a run, so it always goes through.
+    if (config.cooldownMinutes && !isTest && !options.skipDedupe) {
+      const lastRanAt = getStats({ hookId }).lastRanAt;
+      const sinceMs = lastRanAt ? Math.abs((Date.parse(receivedAt) || Date.now()) - Date.parse(lastRanAt)) : Number.NaN;
+      if (Number.isFinite(sinceMs) && sinceMs < config.cooldownMinutes * 60_000) {
+        const [count, unit] = sinceMs < 60_000 ? [Math.max(1, Math.round(sinceMs / 1000)), "second"] : [Math.round(sinceMs / 60_000), "minute"];
+        const since = `${count} ${unit}${count === 1 ? "" : "s"}`;
+        record("cooldown", `Arrived ${since} after the last run, inside its ${config.cooldownMinutes}-minute cooldown. No agent started (0 tokens).`, { signature: signatureState });
+        return { status: 202, outcome: "cooldown", deliveryId };
       }
     }
 
@@ -960,6 +1037,7 @@ export function createCustomWebhookService(deps: CustomWebhookServiceDeps) {
     getEndpoint,
     rotateEndpoint,
     listDeliveries,
+    getStats,
     getDelivery,
     replayDelivery,
     sendTest,

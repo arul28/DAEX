@@ -7910,6 +7910,12 @@ function registerCtoRemoteCommands({ args, register }: RemoteCommandRegistration
       changeId: requireString(payload.changeId, "cto.undoLearned requires changeId."),
     });
   });
+  // Tidy the CTO's injected memory (only smaller; no model unless `consolidate`).
+  // Not queueable: replayed later it would tidy what the person never saw.
+  register("cto.tidyMemory", ctoPersonWrite, async (payload) => {
+    const agentChatService = requireService(args.agentChatService, "Agent chat service not available.");
+    return agentChatService.tidyCtoMemory({ consolidate: payload.consolidate === true, trigger: "person" });
+  });
   // The archive lives on the CTO's home machine; a phone or the web reads it here.
   register("cto.searchMemoryArchive", { viewerAllowed: true }, async (payload) => {
     const ctoMemoryService = requireService(args.ctoMemoryService, "CTO memory service not available.");

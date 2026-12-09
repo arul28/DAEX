@@ -221,6 +221,8 @@ import type {
   CtoMemorySnapshot,
   CtoUndoLearnedArgs,
   CtoUndoLearnedResult,
+  CtoTidyMemoryArgs,
+  CtoTidyMemoryResult,
   CtoArchiveQuery,
   CtoRecallArchivedArgs,
   CtoLinearQuickView,
@@ -2175,6 +2177,16 @@ function buildCtoMemoryDomainService(runtime: AdeRuntime): OpaqueService | null 
       const chat = runtime.agentChatService;
       if (!chat) return { undone: false, note: "Chat is not available on this runtime." };
       return await chat.undoCtoLearned({ learnId: args.learnId, changeId: args.changeId });
+    },
+    /**
+     * Tidies the scout's injected memory (only ever smaller). Without
+     * `consolidate` no model runs; with it, one bounded helper-model merge.
+     * Its "Tidied memory" row lands in the scout's chat with Undo all.
+     */
+    tidy: async (args?: Partial<CtoTidyMemoryArgs>): Promise<CtoTidyMemoryResult> => {
+      const chat = runtime.agentChatService;
+      if (!chat) return { tidied: false, note: "Chat is not available on this runtime." };
+      return await chat.tidyCtoMemory({ consolidate: args?.consolidate === true, trigger: "person" });
     },
     recordDiscovery: (args?: { fact?: string; tags?: CtoMemoryTags }) => {
       if (typeof args?.fact !== "string" || !args.fact.trim().length) {

@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 // MARK: - Routines
 
@@ -11,6 +12,8 @@ struct BotRoutinesPage: View {
   @State private var busyId: String?
   @State private var runningIds: Set<String> = []
   @State private var error: String?
+  @State private var eventTriggers: [BotEventTrigger] = []
+  @State private var deletingTrigger: BotEventTrigger?
 
   private var upcoming: [AgentChatScheduledWorkItem] {
     model.routines.filter { ctoRoutineIsPending($0) }
@@ -72,14 +75,136 @@ struct BotRoutinesPage: View {
             }
           }
         }
+
+        if !eventTriggers.isEmpty {
+          ADESettingsSection("Event triggers", hint: "Skipped events never wake \(bot.name): 0 tokens") {
+            ADESettingsRows {
+              ForEach(eventTriggers) { trigger in
+                eventTriggerRow(trigger)
+              }
+            }
+          }
+        }
       }
 
       if let error {
         ADESettingsNotice(message: error, tone: .crit)
       }
     }
-    .refreshable { await model.loadRoutines(bot, sync: syncService) }
-    .task { await model.loadRoutines(bot, sync: syncService) }
+    .refreshable {
+      await model.loadRoutines(bot, sync: syncService)
+      await loadEventTriggers()
+    }
+    .task {
+      await model.loadRoutines(bot, sync: syncService)
+      await loadEventTriggers()
+    }
+    .confirmationDialog(
+      "Delete \"\(deletingTrigger?.ruleName ?? "this trigger")\"?",
+      isPresented: Binding(get: { deletingTrigger != nil }, set: { if !$0 { deletingTrigger = nil } }),
+      titleVisibility: .visible,
+      presenting: deletingTrigger
+    ) { trigger in
+      Button("Delete trigger", role: .destructive) { Task { await deleteTrigger(trigger) } }
+      Button("Keep it", role: .cancel) {}
+    } message: { trigger in
+      Text(trigger.preset == "email" ? "The address stops working." : "The URL stops working. Whatever calls it will get an error.")
+    }
+  }
+
+  // MARK: Event triggers
+
+  /// Webhook and email automations that ring this scout's chat, with how many
+  /// ran and how many were skipped before any model saw them. Made by asking
+  /// in chat; here they are paused, tested or deleted.
+  private func eventTriggerRow(_ trigger: BotEventTrigger) -> some View {
+    let writable = !model.isFixture
+    let last = trigger.lastOutcome.map { outcome in
+      let ago = trigger.lastReceivedAt.flatMap { ctoDescribeAgo($0, now: Date()) }
+      return ago.map { "Last: \(outcome) \($0)" } ?? "Last: \(outcome)"
+    }
+    return ADESettingsRow(
+      title: trigger.ruleName,
+      hint: [trigger.countsLine, last].compactMap { $0 }.joined(separator: "\n"),
+      symbol: trigger.preset == "email" ? "envelope" : "bolt.horizontal",
+      tint: .accent
+    ) {
+      HStack(spacing: 6) {
+        Toggle("", isOn: Binding(
+          get: { trigger.enabled },
+          set: { on in Task { await setTriggerEnabled(trigger, enabled: on) } }
+        ))
+        .labelsHidden()
+        .disabled(!writable || busyId == trigger.id)
+        .accessibilityLabel(trigger.enabled ? "Pause \(trigger.ruleName)" : "Resume \(trigger.ruleName)")
+        Menu {
+          if trigger.ownedHere && trigger.preset != "email" {
+            Button("Send test", systemImage: "paperplane") { Task { await testTrigger(trigger) } }
+          }
+          if let url = trigger.url {
+            Button(trigger.preset == "email" ? "Copy address" : "Copy URL", systemImage: "doc.on.doc") {
+              UIPasteboard.general.string = url
+              ADEHaptics.light()
+            }
+          }
+          Button("Delete trigger", systemImage: "trash", role: .destructive) { deletingTrigger = trigger }
+        } label: {
+          Image(systemName: "ellipsis")
+            .frame(width: 32, height: 32)
+            .contentShape(Rectangle())
+        }
+        .disabled(!writable || busyId == trigger.id)
+        .accessibilityLabel("More for \(trigger.ruleName)")
+      }
+    }
+  }
+
+  @MainActor
+  private func loadEventTriggers() async {
+    guard home.live, !model.isFixture else { return }
+    // An older home doesn't know the method: it has no event triggers to show.
+    let rows = try? await syncService.botsCall(bot, method: "listEventTriggers", args: [:], as: [BotEventTriggerLossy].self)
+    eventTriggers = rows?.compactMap(\.value) ?? []
+  }
+
+  @MainActor
+  private func setTriggerEnabled(_ trigger: BotEventTrigger, enabled: Bool) async {
+    busyId = trigger.id
+    error = nil
+    defer { busyId = nil }
+    do {
+      let rows = try await syncService.botsCall(bot, method: "setEventTriggerEnabled", args: ["ruleId": trigger.ruleId, "enabled": enabled], as: [BotEventTriggerLossy].self)
+      eventTriggers = rows.compactMap(\.value)
+    } catch let failure {
+      error = failure.localizedDescription
+    }
+  }
+
+  @MainActor
+  private func testTrigger(_ trigger: BotEventTrigger) async {
+    busyId = trigger.id
+    error = nil
+    defer { busyId = nil }
+    do {
+      _ = try await syncService.botsCall(bot, method: "testEventTrigger", args: ["ruleId": trigger.ruleId])
+      ADEHaptics.success()
+      await loadEventTriggers()
+    } catch let failure {
+      error = failure.localizedDescription
+    }
+  }
+
+  @MainActor
+  private func deleteTrigger(_ trigger: BotEventTrigger) async {
+    busyId = trigger.id
+    error = nil
+    defer { busyId = nil }
+    do {
+      let rows = try await syncService.botsCall(bot, method: "deleteEventTrigger", args: ["ruleId": trigger.ruleId], as: [BotEventTriggerLossy].self)
+      eventTriggers = rows.compactMap(\.value)
+    } catch let failure {
+      error = failure.localizedDescription
+    }
   }
 
   private func routineRow(_ item: AgentChatScheduledWorkItem) -> some View {

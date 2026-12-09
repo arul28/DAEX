@@ -1290,6 +1290,76 @@ struct AgentChatScheduledWorkItem: Codable, Identifiable, Equatable {
   var check: String? = nil
   var lastCheckedAt: String? = nil
   var checkFailing: Bool? = nil
+  /// Checks that saw nothing new, so no turn ran (0 tokens). Older hosts omit it.
+  var quietChecks: Int? = nil
+}
+
+/// One event trigger that rings a scout's chat: a webhook or email automation
+/// bound to it (desktop `AutomationWebhookListEntry`, from `bots.call
+/// listEventTriggers`). Read-mostly: it is made by asking in chat.
+struct BotEventTrigger: Decodable, Hashable, Identifiable {
+  var ruleId: String
+  var ruleName: String
+  var enabled: Bool
+  var hookId: String
+  var preset: String
+  /// The URL, or the email address for an email trigger.
+  var url: String?
+  var ownedHere: Bool
+  var cooldownMinutes: Int?
+  var ran: Int
+  var quiet: Int
+  var lastOutcome: String?
+  var lastReceivedAt: String?
+  var lastDetail: String?
+
+  var id: String { ruleId }
+
+  private enum CodingKeys: String, CodingKey {
+    case ruleId, ruleName, enabled, hookId, preset, url, ownedHere, cooldownMinutes, stats, lastDelivery
+  }
+  private enum StatsKeys: String, CodingKey { case ran, quiet }
+  private enum LastKeys: String, CodingKey { case outcome, receivedAt, detail }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    ruleId = try c.decode(String.self, forKey: .ruleId)
+    hookId = try c.decode(String.self, forKey: .hookId)
+    ruleName = ((try? c.decodeIfPresent(String.self, forKey: .ruleName)) ?? nil) ?? "Event trigger"
+    enabled = ((try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? nil) ?? true
+    preset = ((try? c.decodeIfPresent(String.self, forKey: .preset)) ?? nil) ?? "generic"
+    url = (try? c.decodeIfPresent(String.self, forKey: .url)) ?? nil
+    ownedHere = ((try? c.decodeIfPresent(Bool.self, forKey: .ownedHere)) ?? nil) ?? false
+    cooldownMinutes = (try? c.decodeIfPresent(Int.self, forKey: .cooldownMinutes)) ?? nil
+    let stats = try? c.nestedContainer(keyedBy: StatsKeys.self, forKey: .stats)
+    ran = ((try? stats?.decodeIfPresent(Int.self, forKey: .ran)) ?? nil) ?? 0
+    quiet = ((try? stats?.decodeIfPresent(Int.self, forKey: .quiet)) ?? nil) ?? 0
+    let last = try? c.nestedContainer(keyedBy: LastKeys.self, forKey: .lastDelivery)
+    lastOutcome = (try? last?.decodeIfPresent(String.self, forKey: .outcome)) ?? nil
+    lastReceivedAt = (try? last?.decodeIfPresent(String.self, forKey: .receivedAt)) ?? nil
+    lastDetail = (try? last?.decodeIfPresent(String.self, forKey: .detail)) ?? nil
+  }
+
+  /// "Stripe · Ran 3 · skipped 41, 0 tokens" (desktop `describeEventTriggerCounts`).
+  var countsLine: String {
+    let source: String
+    switch preset {
+    case "github": source = "GitHub"
+    case "stripe": source = "Stripe"
+    case "linear": source = "Linear"
+    case "sentry": source = "Sentry"
+    case "email": source = "Email"
+    default: source = "Webhook"
+    }
+    if ran == 0 && quiet == 0 { return "\(source) · Waiting for its first event" }
+    return quiet > 0 ? "\(source) · Ran \(ran) · skipped \(quiet), 0 tokens" : "\(source) · Ran \(ran)"
+  }
+}
+
+/// Decodes one list row, or nil when this build can't read it.
+struct BotEventTriggerLossy: Decodable {
+  var value: BotEventTrigger?
+  init(from decoder: Decoder) throws { value = try? BotEventTrigger(from: decoder) }
 }
 
 struct AgentChatCancelScheduledWorkResult: Codable, Equatable {
@@ -2895,6 +2965,8 @@ struct CtoMemory: Codable, Hashable {
   /// archive instead of being refused. Nil from an older host: keep the block.
   var notesOverflowArchives: Bool?
   var updatedAt: String?
+  /// How full the memory is and what a tidy would free. Nil from an older host.
+  var health: CtoMemoryHealth? = nil
 
   init(
     memory: String = "",
@@ -2959,6 +3031,7 @@ struct CtoMemory: Codable, Hashable {
     openWork = (try? c.decodeIfPresent([CtoOpenWorkItem].self, forKey: .openWork)).flatMap { $0 }
     notesOverflowArchives = (try? c.decodeIfPresent(Bool.self, forKey: .notesOverflowArchives)).flatMap { $0 }
     updatedAt = str(.updatedAt)
+    health = (try? c.decodeIfPresent(CtoMemoryHealth.self, forKey: .health)).flatMap { $0 }
   }
 
   /// The project notes, one per line, without list markers.
@@ -2971,6 +3044,57 @@ struct CtoMemory: Codable, Hashable {
       && (rules ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
       && (skills ?? []).isEmpty
       && (openWork ?? []).isEmpty
+  }
+}
+
+/// Desktop `CtoMemoryHealth`: the hot memory's size against its cap, and a
+/// dry run of the next tidy.
+struct CtoMemoryHealth: Codable, Hashable {
+  var hotBytes: Int
+  var hotLimitBytes: Int
+  var personTurnsSinceTidy: Int
+  var lastTidyAt: String?
+  var previewSavedBytes: Int
+  var previewItems: Int
+
+  private enum CodingKeys: String, CodingKey { case hotBytes, hotLimitBytes, personTurnsSinceTidy, lastTidyAt, preview }
+  private enum PreviewKeys: String, CodingKey { case savedBytes, items }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    func int(_ key: CodingKeys) -> Int { ((try? c.decodeIfPresent(Int.self, forKey: key)) ?? nil) ?? 0 }
+    hotBytes = int(.hotBytes)
+    hotLimitBytes = int(.hotLimitBytes)
+    personTurnsSinceTidy = int(.personTurnsSinceTidy)
+    lastTidyAt = ((try? c.decodeIfPresent(String.self, forKey: .lastTidyAt)) ?? nil).flatMap { $0.isEmpty ? nil : $0 }
+    let preview = try? c.nestedContainer(keyedBy: PreviewKeys.self, forKey: .preview)
+    previewSavedBytes = ((try? preview?.decodeIfPresent(Int.self, forKey: .savedBytes)) ?? nil) ?? 0
+    previewItems = ((try? preview?.decodeIfPresent(Int.self, forKey: .items)) ?? nil) ?? 0
+  }
+
+  func encode(to encoder: Encoder) throws {
+    var c = encoder.container(keyedBy: CodingKeys.self)
+    try c.encode(hotBytes, forKey: .hotBytes)
+    try c.encode(hotLimitBytes, forKey: .hotLimitBytes)
+    try c.encode(personTurnsSinceTidy, forKey: .personTurnsSinceTidy)
+    try c.encodeIfPresent(lastTidyAt, forKey: .lastTidyAt)
+    var preview = c.nestedContainer(keyedBy: PreviewKeys.self, forKey: .preview)
+    try preview.encode(previewSavedBytes, forKey: .savedBytes)
+    try preview.encode(previewItems, forKey: .items)
+  }
+}
+
+/// What `cto_memory.tidy` / `bots.call tidyMemory` answers (desktop `CtoTidyMemoryResult`).
+struct CtoTidyMemoryResult: Decodable, Hashable {
+  var tidied: Bool
+  var note: String?
+
+  private enum CodingKeys: String, CodingKey { case tidied, note }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    tidied = ((try? c.decodeIfPresent(Bool.self, forKey: .tidied)) ?? nil) ?? false
+    note = ((try? c.decodeIfPresent(String.self, forKey: .note)) ?? nil).flatMap { $0.isEmpty ? nil : $0 }
   }
 }
 
@@ -3221,6 +3345,75 @@ struct CtoLearnedChange: Hashable, Identifiable {
     )
   }
 }
+
+/// A memory tidy's summary on a `cto_learned` row (desktop `CtoTidySummary`):
+/// the row reads "Tidied memory 9.1 KB → 6.2 KB" with one Undo for all of it.
+struct CtoTidySummary: Decodable, Hashable {
+  var beforeBytes: Int
+  var afterBytes: Int
+  var merged: Int = 0
+  var archived: Int = 0
+  var clearedWork: Int = 0
+  /// Set when a cheap model merged overlapping lines.
+  var model: String? = nil
+
+  init(beforeBytes: Int, afterBytes: Int, merged: Int = 0, archived: Int = 0, clearedWork: Int = 0, model: String? = nil) {
+    self.beforeBytes = beforeBytes
+    self.afterBytes = afterBytes
+    self.merged = merged
+    self.archived = archived
+    self.clearedWork = clearedWork
+    self.model = model
+  }
+
+  private enum CodingKeys: String, CodingKey { case beforeBytes, afterBytes, merged, archived, clearedWork, model }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    func count(_ key: CodingKeys) -> Int { ((try? c.decodeIfPresent(Int.self, forKey: key)) ?? nil) ?? 0 }
+    beforeBytes = count(.beforeBytes)
+    afterBytes = count(.afterBytes)
+    merged = count(.merged)
+    archived = count(.archived)
+    clearedWork = count(.clearedWork)
+    model = ((try? c.decodeIfPresent(String.self, forKey: .model)) ?? nil).flatMap { $0.isEmpty ? nil : $0 }
+  }
+
+  init?(json: [String: Any]) {
+    func count(_ key: String) -> Int { (json[key] as? NSNumber)?.intValue ?? 0 }
+    guard json["beforeBytes"] != nil, json["afterBytes"] != nil else { return nil }
+    self.init(
+      beforeBytes: count("beforeBytes"),
+      afterBytes: count("afterBytes"),
+      merged: count("merged"),
+      archived: count("archived"),
+      clearedWork: count("clearedWork"),
+      model: (json["model"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+    )
+  }
+
+  /// "9.1 KB → 6.2 KB".
+  var sizes: String { "\(Self.size(beforeBytes)) → \(Self.size(afterBytes))" }
+
+  /// "Merged 4 duplicates, archived 3 unused notes." (desktop `describeTidy`).
+  var detail: String {
+    func plural(_ n: Int, _ one: String, _ many: String) -> String { "\(n) \(n == 1 ? one : many)" }
+    var parts: [String] = []
+    if merged > 0 { parts.append("merged \(plural(merged, "duplicate", "duplicates"))") }
+    if archived > 0 { parts.append("archived \(plural(archived, "unused note", "unused notes"))") }
+    if clearedWork > 0 { parts.append("cleared \(plural(clearedWork, "finished to-do", "finished to-dos"))") }
+    guard !parts.isEmpty else { return "" }
+    let sentence = parts.joined(separator: ", ")
+    return String(sentence.prefix(1)).uppercased() + String(sentence.dropFirst()) + "."
+  }
+
+  private static func size(_ bytes: Int) -> String {
+    bytes >= 1024 ? String(format: "%.1f KB", Double(bytes) / 1024) : "\(bytes) bytes"
+  }
+}
+
+/// Undo every change of one `cto_learned` row at once (desktop `CTO_UNDO_ALL_CHANGES`).
+let ctoUndoAllChanges = "*"
 
 /// Decodes one `cto_learned` change, or nil when this build can't read it.
 struct CtoLearnedChangeLossy: Decodable {
@@ -5815,7 +6008,7 @@ enum AgentChatEvent: Decodable, Equatable {
   /// CTO only: what one turn changed in its rules, skills or notes, one row
   /// with an Undo per change. An Undo re-sends the same `learnId` with that
   /// change marked undone; the newest copy draws in the first one's place.
-  case ctoLearned(learnId: String, changes: [CtoLearnedChange], turnId: String?)
+  case ctoLearned(learnId: String, changes: [CtoLearnedChange], turnId: String?, tidy: CtoTidySummary? = nil)
   /// CTO only: the person's emoji on one of the CTO's messages. `targetKey`
   /// is `workAssistantMessageReactionKey` of that message; the newest per key
   /// wins. Starts no turn, draws under the message, never as a row.
@@ -6137,6 +6330,7 @@ extension AgentChatEvent {
     case emoji
     case learnId
     case changes
+    case tidy
     case messageId
     case itemId
     case phase
@@ -6354,7 +6548,8 @@ extension AgentChatEvent {
       self = .ctoLearned(
         learnId: learnId,
         changes: changes,
-        turnId: (try? container.decodeIfPresent(String.self, forKey: .turnId)) ?? nil
+        turnId: (try? container.decodeIfPresent(String.self, forKey: .turnId)) ?? nil,
+        tidy: (try? container.decodeIfPresent(CtoTidySummary.self, forKey: .tidy)) ?? nil
       )
     case "assistant_message_reaction":
       // A missing key or an unrecognised non-removal emoji is dropped: nothing draws.
