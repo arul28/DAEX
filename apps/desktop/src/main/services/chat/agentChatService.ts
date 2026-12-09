@@ -535,7 +535,8 @@ import {
   type ExternalParentWake,
   type ExternalWakeDeliveryResult,
 } from "./externalChats";
-import { messageSourceNote, withoutAgentRelaySenderNote } from "./agentRelayNote";
+import { messageSourceNote } from "./agentRelayNote";
+import { withoutMessageSourceNote } from "../../../shared/messageSourceNote";
 import {
   capPermissionsForProviderSwitch,
   lowerPermissionCeiling,
@@ -69687,7 +69688,7 @@ export function createAgentChatService(args: {
         (fromSessionId) => externalChatContext(fromSessionId)?.machineName,
         { readHint: managed.session.agentLaunched !== true },
       );
-    const agentText = relayNote ? `${relayNote}\n\n${withoutAgentRelaySenderNote(trimmed)}` : trimmed;
+    const agentText = relayNote ? `${relayNote}\n\n${withoutMessageSourceNote(trimmed)}` : trimmed;
 
     if (hasLivePendingInput(managed) && !metadata?.scheduledWake && !allowPendingInput) {
       throw new Error(PENDING_INPUT_SEND_BLOCKED_MESSAGE);

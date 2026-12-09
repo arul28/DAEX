@@ -308,7 +308,15 @@ struct WorkChatMessageFold {
 
   mutating func consume(_ envelope: WorkChatEnvelope) {
     switch envelope.event {
-    case .userMessage(let text, let attachments, let turnId, let steerId, let deliveryState, let processed):
+    case .userMessage(let rawText, let attachments, let turnId, let steerId, let deliveryState, let processed):
+      // The note DAEX puts above another sender's message is the agent's to
+      // read; the person sees the sender on the row (desktop `foldedMessage`).
+      // Only a message the host marked as another sender's has one, so a
+      // person's own text that starts the same way stays whole.
+      let fromSender = envelope.userMessageProvenance != nil
+        || envelope.userMessageBotAuthor != nil
+        || envelope.userMessageSentThroughMcp
+      let text = fromSender ? workWithoutMessageSourceNote(rawText) : rawText
       previousEnvelopeWasAssistantText = false
       // Queued steers render as inline cards above the composer and do not end an in-flight turn.
       if deliveryState == "queued", steerId != nil {
@@ -354,11 +362,14 @@ struct WorkChatMessageFold {
         return
       }
       var targetMessageId: String? = nil
+      // A scout's answers to two different asks are two messages, even with equal text.
+      let replyRequestId = envelope.userMessageBotAuthor?.requestId
       if let lastIndex = messages.indices.last,
          messages[lastIndex].role == "user",
          messages[lastIndex].turnId == turnId,
          messages[lastIndex].steerId == steerId,
-         messages[lastIndex].timestamp == envelope.timestamp {
+         messages[lastIndex].timestamp == envelope.timestamp,
+         messages[lastIndex].botAuthor?.requestId == replyRequestId {
         messages[lastIndex].markdown += text
         mergeWorkUserMessageMetadata(
           into: &messages[lastIndex],
@@ -369,6 +380,7 @@ struct WorkChatMessageFold {
         if envelope.userMessageFromSideChat { messages[lastIndex].fromSideChat = true }
         if let guest = envelope.userMessageGuestAuthorName { messages[lastIndex].guestAuthorName = guest }
         if let bot = envelope.userMessageBotAuthor { messages[lastIndex].botAuthor = bot }
+        if let provenance = envelope.userMessageProvenance { messages[lastIndex].provenance = provenance }
         addReactionKey(envelope.userMessageReactionKey, to: lastIndex)
         targetMessageId = messages[lastIndex].id
       } else if let duplicateIndex = duplicateUserMessageVariantIndex(
@@ -376,7 +388,8 @@ struct WorkChatMessageFold {
         text: text,
         turnId: turnId,
         steerId: steerId,
-        deliveryState: deliveryState
+        deliveryState: deliveryState,
+        replyRequestId: replyRequestId
       ) {
         mergeWorkUserMessageMetadata(
           into: &messages[duplicateIndex],
@@ -387,6 +400,7 @@ struct WorkChatMessageFold {
         if envelope.userMessageFromSideChat { messages[duplicateIndex].fromSideChat = true }
         if let guest = envelope.userMessageGuestAuthorName { messages[duplicateIndex].guestAuthorName = guest }
         if let bot = envelope.userMessageBotAuthor { messages[duplicateIndex].botAuthor = bot }
+        if let provenance = envelope.userMessageProvenance { messages[duplicateIndex].provenance = provenance }
         if let line = envelope.userMessageScheduledWakeLine { messages[duplicateIndex].scheduledWakeLine = line }
         addReactionKey(envelope.userMessageReactionKey, to: duplicateIndex)
         targetMessageId = messages[duplicateIndex].id
@@ -410,6 +424,7 @@ struct WorkChatMessageFold {
           scheduledWakeLine: envelope.userMessageScheduledWakeLine,
           guestAuthorName: envelope.userMessageGuestAuthorName,
           botAuthor: envelope.userMessageBotAuthor,
+          provenance: envelope.userMessageProvenance,
           attachments: attachments
         ))
         targetMessageId = envelope.id
@@ -720,7 +735,8 @@ private func duplicateUserMessageVariantIndex(
   text: String,
   turnId: String?,
   steerId: String?,
-  deliveryState: String?
+  deliveryState: String?,
+  replyRequestId: String? = nil
 ) -> Int? {
   guard deliveryState != "queued" else { return nil }
   let normalizedText = normalizedWorkLocalEchoText(text)
@@ -734,6 +750,8 @@ private func duplicateUserMessageVariantIndex(
     let sameTurn = normalizedTurnId?.isEmpty == false && message.turnId == turnId
     let sameSteer = normalizedSteerId?.isEmpty == false && message.steerId == steerId
     guard sameTurn || sameSteer else { return false }
+    // A scout's answer to another ask is its own message, whatever its text.
+    guard message.botAuthor?.requestId == replyRequestId else { return false }
     return normalizedWorkLocalEchoText(message.markdown) == normalizedText
   }
 }
@@ -1476,6 +1494,8 @@ func makeWorkChatEnvelope(from entry: AgentChatEventEnvelope) -> WorkChatEnvelop
   envelope.doneQuiet = entry.doneQuiet
   envelope.userMessageGuestAuthorName = entry.userMessageGuestAuthorName
   envelope.userMessageBotAuthor = entry.userMessageBotAuthor
+  envelope.userMessageProvenance = entry.userMessageProvenance
+  envelope.userMessageSentThroughMcp = entry.userMessageSentThroughMcp
   envelope.userMessageIsRecoveryHandOff = entry.userMessageIsRecoveryHandOff
   envelope.userMessageIsRestartResume = entry.userMessageIsRestartResume
   envelope.userMessageScheduledWakeLine = entry.userMessageScheduledWakeLine

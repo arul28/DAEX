@@ -392,6 +392,9 @@ import { isAdeAvailable } from "../../lib/adeAvailability";
 import { parseMessageAuthor } from "../../../shared/messageAuthor";
 import { withChatPin } from "./chatMachinePin";
 import { CtoFreshContextDivider, CtoToolChips } from "./cto/CtoToolChips";
+import { hasScoutAskEntries, scoutAskEntries, ScoutHandoffCards } from "../bots/ScoutHandoffCard";
+import { CtoSentBadge, RemoteMachineName, useChatSender } from "../bots/ChatSender";
+import { ScoutHandoffContext, useScoutHandoffThread } from "../bots/handoffNavigation";
 import { CtoLearnedRow } from "./cto/CtoLearnedRow";
 import { CtoWorkingLine } from "./cto/CtoWorkingLine";
 import { CtoSpawnRows } from "./cto/CtoSpawnRows";
@@ -1723,15 +1726,16 @@ function FoldedMessageRow({
   outcome,
   timestamp,
   attachments,
-  onOpenChat,
   onOpenWorkspacePath,
+  metadata,
 }: {
   fold: FoldedMessage;
+  /** The message's metadata: who sent it (`useChatSender`), drawn on this row. */
+  metadata?: unknown;
   /** Quiet-turn outcome shown right on the pill for completed stall checks (e.g. "Checked · still working"). */
   outcome?: string | null;
   timestamp: string | null;
   attachments?: React.ReactNode;
-  onOpenChat?: (sessionId: string) => void;
   onOpenWorkspacePath?: (path: string | WorkspacePathLocation) => void;
 }) {
   // A scout's answer is what the chat asked for: it opens unfolded.
@@ -1740,6 +1744,10 @@ function FoldedMessageRow({
   const panelId = useId();
   const Icon = FOLDED_MESSAGE_ICON[fold.source];
   const small = "text-[length:calc(var(--chat-font-size)*11.5/14)]";
+  // Who sent it and the way to their thread, on this one line (no line above it).
+  const sender = useChatSender(metadata);
+  const senderName = sender?.name ?? fold.sender;
+  const toggle = () => setOpen((value) => !value);
   return (
     <div
       className={cn(
@@ -1748,20 +1756,25 @@ function FoldedMessageRow({
       )}
       data-chat-folded-message={fold.source}
     >
+      <div className="group flex min-w-0 items-center">
       <button
         type="button"
         aria-expanded={open}
         aria-controls={panelId}
-        aria-label={`${FOLDED_MESSAGE_KIND_LABEL[fold.source]} from ${fold.sender}${open ? "" : `: ${fold.preview}`}${outcome ? ` (${outcome})` : ""}`}
-        title={open ? undefined : (outcome ? `${fold.preview} · ${outcome}` : fold.preview)}
-        onClick={() => setOpen((value) => !value)}
-        className="group flex w-full min-w-0 items-center gap-2 px-3 py-1.5 text-left font-sans focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-fg/20"
+        aria-label={`${sender ? sender.label : `${FOLDED_MESSAGE_KIND_LABEL[fold.source]} from ${fold.sender}`}${open ? "" : `: ${fold.preview}`}${outcome ? ` (${outcome})` : ""}`}
+        title={open ? undefined : [sender?.label, outcome ? `${fold.preview} · ${outcome}` : fold.preview].filter(Boolean).join("\n")}
+        onClick={toggle}
+        className="flex min-w-0 flex-1 items-center gap-2 py-1.5 pl-3 text-left font-sans focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-fg/20"
       >
         {fold.bot
           ? <FoldedBotFace botId={fold.bot.botId} savedLook={fold.bot.look} />
           : <Icon size={12} weight="regular" className="shrink-0 text-fg/40" aria-hidden />}
         <span data-chat-find-text="" className="flex min-w-0 items-baseline gap-1.5">
-          <span className={cn("max-w-[16rem] shrink-0 truncate font-medium text-fg/70", small)}>{fold.sender}</span>
+          {/* The sender keeps its room; the preview gives way first. Open, there
+              is no preview, and a share of the shrunk header would clip the name. */}
+          <span className={cn("truncate font-medium text-fg/70", open ? "min-w-0 max-w-[16rem]" : "max-w-[min(16rem,55%)] shrink-0", small)}>{senderName}</span>
+          {sender?.remote ? <RemoteMachineName remote={sender.remote} className={cn("text-fg/40", small)} /> : null}
+          {sender?.gone ? <span className={cn("shrink-0 text-fg/35", small)}>(deleted)</span> : null}
           {!open && fold.preview ? (
             <span className={cn("min-w-0 truncate text-fg/50", small)}>{fold.preview}</span>
           ) : null}
@@ -1774,16 +1787,36 @@ function FoldedMessageRow({
             </span>
           ) : null}
         </span>
+      </button>
+      {sender?.open ? (
+        <button
+          type="button"
+          onClick={sender.open}
+          className="ml-1 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-fg/35 transition-colors hover:bg-fg/[0.06] hover:text-fg/75 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-fg/25"
+          aria-label={`Open ${senderName}'s thread`}
+          title="Open thread"
+          data-testid="folded-message-open-thread"
+        >
+          <ArrowSquareOut size={11} weight="regular" aria-hidden />
+        </button>
+      ) : null}
+      <button
+        type="button"
+        tabIndex={-1}
+        aria-hidden
+        onClick={toggle}
+        className="flex shrink-0 items-center self-stretch pl-1.5 pr-3"
+      >
         <CaretRight
           size={9}
           weight="bold"
           className={cn(
-            "ml-auto shrink-0 text-fg/25 transition-[transform,color] group-hover:text-fg/45",
+            "shrink-0 text-fg/25 transition-[transform,color] group-hover:text-fg/45",
             open && "rotate-90",
           )}
-          aria-hidden
         />
       </button>
+      </div>
       {open ? (
         <div id={panelId} className="border-t border-fg/[0.06] px-3 pb-2 pt-2">
           {fold.markdown ? (
@@ -1795,16 +1828,6 @@ function FoldedMessageRow({
           )}
           {attachments}
           <div data-ade-find-skip="" className="mt-2 flex items-center justify-end gap-2">
-            {fold.fromSessionId && onOpenChat ? (
-              <button
-                type="button"
-                className="mr-auto inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-sans text-[length:calc(var(--chat-font-size)*10/14)] text-fg/45 transition-colors hover:bg-fg/[0.05] hover:text-fg/75 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-fg/20"
-                onClick={() => onOpenChat(fold.fromSessionId!)}
-              >
-                <ArrowSquareOut size={11} weight="regular" aria-hidden />
-                Open chat
-              </button>
-            ) : null}
             {timestamp ? <RowHoverTimestamp iso={timestamp} /> : null}
             <MessageCopyButton value={fold.text} />
           </div>
@@ -3458,9 +3481,9 @@ function renderEvent(
       <div className="flex min-w-0 max-w-full w-full flex-col items-end">
         <FoldedMessageRow
           fold={userBody.fold}
+          metadata={event.metadata}
           outcome={options?.foldedMessageOutcome}
           timestamp={envelope.timestampSynthetic === true ? null : envelope.timestamp}
-          onOpenChat={(sessionId) => openSpawnedChat(sessionId, null)}
           onOpenWorkspacePath={options?.onOpenWorkspacePath}
           attachments={hasAttachments ? (
             <div data-ade-find-skip="" className="mt-2">
@@ -3528,8 +3551,10 @@ function renderEvent(
           />
         ) : null}
         {/* The bubble's width box, so a reaction can sit on its outer corner
-            without being clipped by the bubble's own overflow. */}
-        <div className="relative flex min-w-0 max-w-[82%] justify-end">
+            without being clipped by the bubble's own overflow. The CTO sent
+            it for the person: their bubble, with a crown beside it. */}
+        <div className="relative flex min-w-0 max-w-[82%] justify-end gap-2">
+        <CtoSentBadge metadata={event.metadata} />
         <div
           className={cn(
             GLASS_CARD_CLASS,
@@ -6192,20 +6217,20 @@ const EventRow = React.memo(function EventRow({
         // Only groups holding computer-use actions reach the timeline; their
         // other tools stay in the tools toggle. The CTO thread also keeps its
         // state changes, drawn as quiet chips.
-        surfaceProfile === "persistent_identity" && drawsCtoChips(envelope.event.entries, suppressedTrackedSessionIds) ? (
-          <>
+        // An ask of a scout draws its live handoff card on every surface.
+        <>
+          {surfaceProfile === "persistent_identity" && drawsCtoChips(envelope.event.entries, suppressedTrackedSessionIds) ? (
             <CtoToolChips
               entries={envelope.event.entries}
               suppressedTrackedSessionIds={suppressedTrackedSessionIds}
               trackedBySessionId={trackedSpawnsBySessionId}
             />
-            {hasComputerUseEntries(envelope.event.entries)
-              ? <ChatComputerUseActionRun entries={envelope.event.entries} compactAll={envelope.event.computerUseCompact === true} />
-              : null}
-          </>
-        ) : (
-          <ChatComputerUseActionRun entries={envelope.event.entries} compactAll={envelope.event.computerUseCompact === true} />
-        )
+          ) : null}
+          {hasComputerUseEntries(envelope.event.entries)
+            ? <ChatComputerUseActionRun entries={envelope.event.entries} compactAll={envelope.event.computerUseCompact === true} />
+            : null}
+          {hasScoutAskEntries(envelope.event.entries) ? <ScoutHandoffCards entries={envelope.event.entries} /> : null}
+        </>
       ) : envelope.event.type === "activity_bundle"
         ? <ChatActivityBundle event={envelope.event} sessionId={sessionId} hidePendingSchedules={surfaceProfile === "persistent_identity"} />
         : renderEvent(envelope as RenderEnvelope, {
@@ -6438,7 +6463,12 @@ export function estimateTranscriptRowHeight(
     case "done":
       return 34;
     case "work_log_group":
-      return estimateComputerUseRunHeight(event.entries, event.computerUseCompact === true) || 30;
+    {
+      const run = estimateComputerUseRunHeight(event.entries, event.computerUseCompact === true);
+      // One line per ask (`ScoutHandoffCard`, closed), 4px apart.
+      const asks = scoutAskEntries(event.entries).length;
+      return asks > 0 ? run + asks * 34 + (asks - 1) * 4 : run || 30;
+    }
     case "reasoning":
     case "activity_bundle":
     case "status":
@@ -6943,6 +6973,7 @@ function AgentChatMessageListMain({
     surfaceMode = "standard",
   surfaceProfile = "standard",
   assistantLabel,
+  threadTitle = null,
   sessionTurnActive = false,
   fallbackTurnStartedAtMs = null,
   wakingSinceMs = null,
@@ -7041,6 +7072,8 @@ function AgentChatMessageListMain({
   surfaceMode?: ChatSurfaceMode;
   surfaceProfile?: ChatSurfaceProfile;
   assistantLabel?: string;
+  /** This thread's name, for the "Back to …" pill after a handoff card opens another thread. */
+  threadTitle?: string | null;
   sessionTurnActive?: boolean;
   /**
    * Fallback turn-start timestamp (epoch ms) when `showStreamingIndicator` is
@@ -7842,11 +7875,15 @@ function AgentChatMessageListMain({
   );
   // A scout's started chat (`BotChildChatPage`) is a scout transcript too.
   const scoutTranscriptAround = useContext(ChipPrOpensInProjectContext);
+  // Scouts' answers to this thread's asks and the way back, for handoff rows.
+  const scoutHandoffContext = useScoutHandoffThread(events, sessionId ?? null, laneId ?? null, threadTitle ?? null);
   const scheduledWorkAtTurnEnd = useMemo(
     () => moveScheduledWorkToTurnEnds(foldScheduledWorkRows(allGroupedRows.filter((row) => {
       if (row.event.type === "work_log_group") {
         const suppressed = ctoTurnTrackedSpawns?.suppressedSessionIdsByRowKey.get(row.key);
-        return hasComputerUseEntries(row.event.entries) || (ctoSurface && drawsCtoChips(row.event.entries, suppressed));
+        return hasComputerUseEntries(row.event.entries)
+          || hasScoutAskEntries(row.event.entries)
+          || (ctoSurface && drawsCtoChips(row.event.entries, suppressed));
       }
       // The CTO re-sends the person's message after a fresh context or a model
       // switch, or runs an internal reaction action (e.g. 👍 approval / 👎 stop);
@@ -7927,9 +7964,9 @@ function AgentChatMessageListMain({
         readTurnEndSnapshots(collapseCacheState.cache.context),
         // The CTO's state chips stay visible under its fold: they are what
         // the turn changed, not how it got there.
-        ctoSurface
-          ? (row) => keepCtoChipRowsVisible(row, ctoTurnTrackedSpawns?.suppressedSessionIdsByRowKey)
-          : undefined,
+        // An ask's handoff card stays too: it is where its answer lands.
+        (row) => (row.event.type === "work_log_group" && hasScoutAskEntries(row.event.entries))
+          || (ctoSurface && keepCtoChipRowsVisible(row, ctoTurnTrackedSpawns?.suppressedSessionIdsByRowKey)),
       ),
       [collapseCacheState, ctoSurface, ctoTurnTrackedSpawns, presentedRows],
     ),
@@ -8295,6 +8332,8 @@ function AgentChatMessageListMain({
       wakeChains,
       openTurnFolds,
       previousWakeChainRowsRef.current,
+      // An ask's handoff card stays out of a closed chain too: it is where its answer lands.
+      (row) => row.event.type === "work_log_group" && hasScoutAskEntries(row.event.entries),
     );
     const chainRows = new Map<string, TranscriptGroupedEnvelope>();
     if (wakeChains.length) {
@@ -10672,6 +10711,7 @@ function AgentChatMessageListMain({
   const showJumpToLatest = hasNewerHistory || (!stickToBottom && !sessionEnded);
 
   return (
+    <ScoutHandoffContext.Provider value={scoutHandoffContext}>
     <ChipPrOpensInProjectContext.Provider value={ctoSurface || scoutTranscriptAround}>
     <ChatWorkspacePathProvider value={workspacePaths}>
     <ProofCitationProvider artifacts={proofArtifacts} allowLocalArtifactProtocol={allowLocalProofArtifactProtocol}>
@@ -10825,6 +10865,7 @@ function AgentChatMessageListMain({
     </ProofCitationProvider>
     </ChatWorkspacePathProvider>
     </ChipPrOpensInProjectContext.Provider>
+    </ScoutHandoffContext.Provider>
   );
 }
 

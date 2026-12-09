@@ -4972,10 +4972,14 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
   /// guest's message never reads as the owner's own. Empty when the guest has
   /// no public name; nil for the owner's own messages.
   var userMessageGuestAuthorName: String?
-  /// The scout that wrote a `user_message` (`metadata.botReply`, its answer to
-  /// this chat's ask, or `metadata.sentBy.kind == "bot"`): drawn with that
-  /// scout's face and name, never as the reader's bubble.
+  /// The scout that answered this chat's ask (`metadata.botReply`): drawn with
+  /// that scout's face and name, never as the reader's bubble.
   var userMessageBotAuthor: WorkBotAuthor?
+  /// Who sent a `user_message` the person did not write (`metadata.sentBy`,
+  /// `metadata.agentRelay`): drawn as one row naming the sender (`WorkProvenanceMessageRow`).
+  var userMessageProvenance: WorkChatProvenance?
+  /// An app sent it through DAEX MCP (`metadata.remoteMcp`): its sender note is stripped too.
+  var userMessageSentThroughMcp = false
   /// True for the hand-off ADE sends a rebuilt provider thread
   /// (`metadata.kind == "continuity_recovery"`). Never a bubble: the user did
   /// not write it. Same rule as desktop `foldContinuityRecovery`.
@@ -5092,6 +5096,8 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     var metadataScheduledWakeLine: String?
     var metadataGuestAuthorName: String?
     var metadataBotAuthor: WorkBotAuthor?
+    var metadataProvenance: WorkChatProvenance?
+    var metadataSentThroughMcp = false
     var clientSendId: String?
     var messageId: String?
     var steerId: String?
@@ -5110,11 +5116,22 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
       var skin: String?
     }
 
+    /// `metadata.botReply` (a scout's answer) or `metadata.sentBy` (who sent it).
     private struct BotSender: Decodable {
       var kind: String?
       var botId: String?
       var name: String?
       var look: BotLookFields?
+      var requestId: String?
+      var outcome: String?
+      var title: String?
+      var sessionId: String?
+      var machineKey: String?
+    }
+
+    private struct AgentRelayFields: Decodable {
+      var fromSessionId: String?
+      var fromTitle: String?
     }
 
     private struct ScheduledWake: Decodable {
@@ -5211,10 +5228,21 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
         }
         if let reply = try? metadata.decodeIfPresent(BotSender.self, forKey: MetadataKey("botReply")),
            let botId = nonEmptyTrimmed(reply.botId) {
-          metadataBotAuthor = WorkBotAuthor(botId: botId, name: reply.name, animal: reply.look?.animal, color: reply.look?.color, skin: reply.look?.skin, reply: true)
-        } else if let sender = try? metadata.decodeIfPresent(BotSender.self, forKey: MetadataKey("sentBy")),
-                  sender.kind == "bot", let botId = nonEmptyTrimmed(sender.botId) {
-          metadataBotAuthor = WorkBotAuthor(botId: botId, name: sender.name, animal: nil, color: nil, reply: false)
+          metadataBotAuthor = WorkBotAuthor(botId: botId, name: reply.name, animal: reply.look?.animal, color: reply.look?.color, skin: reply.look?.skin, requestId: reply.requestId, outcome: reply.outcome)
+        }
+        metadataSentThroughMcp = metadata.contains(MetadataKey("remoteMcp"))
+        // Same order as `WorkChatProvenance(metadata:)`: a scout's answer has none.
+        let botReplyMissingOrNull = (try? metadata.decodeNil(forKey: MetadataKey("botReply"))) != false
+        if botReplyMissingOrNull {
+          if let relay = try? metadata.decodeIfPresent(AgentRelayFields.self, forKey: MetadataKey("agentRelay")),
+             let from = nonEmptyTrimmed(relay.fromSessionId) {
+            metadataProvenance = WorkChatProvenance(relayFrom: from, relayTitle: relay.fromTitle)
+          } else if let sender = try? metadata.decodeIfPresent(BotSender.self, forKey: MetadataKey("sentBy")) {
+            metadataProvenance = WorkChatProvenance(
+              sentByKind: sender.kind, botId: sender.botId, name: sender.name,
+              title: sender.title, sessionId: sender.sessionId, machineKey: sender.machineKey
+            )
+          }
         }
       }
     }
@@ -5291,6 +5319,8 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     doneQuiet = rawEvent?.type == "done" && rawEvent?.quiet == true
     userMessageGuestAuthorName = rawEvent?.type == "user_message" ? rawEvent?.metadataGuestAuthorName : nil
     userMessageBotAuthor = rawEvent?.type == "user_message" ? rawEvent?.metadataBotAuthor : nil
+    userMessageProvenance = rawEvent?.type == "user_message" ? rawEvent?.metadataProvenance : nil
+    userMessageSentThroughMcp = rawEvent?.type == "user_message" && rawEvent?.metadataSentThroughMcp == true
     userMessageIsRecoveryHandOff = rawEvent?.type == "user_message" && rawEvent?.metadataMarksRecoveryHandOff == true
     userMessageIsRestartResume = rawEvent?.type == "user_message" && rawEvent?.metadataMarksRestartResume == true
     userMessageScheduledWakeLine = rawEvent?.type == "user_message" ? rawEvent?.metadataScheduledWakeLine : nil
@@ -5942,7 +5972,7 @@ func workUserMessageReactionKey(steerId: String?, messageId: String?, turnId: St
   return nil
 }
 
-/// A scout that wrote a `user_message` (desktop `FoldedMessage.bot`): its id,
+/// A scout's answer to this chat's ask (`botReply`, desktop `FoldedMessage.bot`): its id,
 /// its name and the look the host saved with the row (nil: the registry's,
 /// or the one its id gives).
 struct WorkBotAuthor: Equatable, Hashable {
@@ -5951,32 +5981,28 @@ struct WorkBotAuthor: Equatable, Hashable {
   var animal: String?
   var color: String?
   var skin: String?
-  /// Its answer to an ask this chat made (`botReply`), not a scout asking.
-  var reply: Bool
+  /// `botReply.requestId`: the ask this answers (its handoff card, `WorkScoutAskCard`).
+  var requestId: String? = nil
+  /// `botReply.outcome`: `answered`, `no_reply` or `failed`.
+  var outcome: String? = nil
 
-  init(botId: String, name: String?, animal: String?, color: String?, skin: String? = nil, reply: Bool) {
+  init(botId: String, name: String?, animal: String?, color: String?, skin: String? = nil, requestId: String? = nil, outcome: String? = nil) {
+    self.requestId = nonEmptyTrimmed(requestId)
+    self.outcome = nonEmptyTrimmed(outcome)
     self.botId = botId
     let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     displayName = trimmed.isEmpty ? botId : trimmed
     self.animal = animal
     self.color = color
     self.skin = skin
-    self.reply = reply
   }
 
-  /// Parses `metadata.botReply`, else `metadata.sentBy` with `kind: "bot"`.
+  /// Parses `metadata.botReply`. A scout asking (`sentBy.kind == "bot"`) is
+  /// `WorkChatProvenance`, drawn by `WorkProvenanceMessageRow`.
   init?(metadata: [String: Any]) {
-    if let reply = metadata["botReply"] as? [String: Any], let botId = nonEmptyTrimmed(reply["botId"] as? String) {
-      let look = reply["look"] as? [String: Any]
-      self.init(botId: botId, name: reply["name"] as? String, animal: look?["animal"] as? String, color: look?["color"] as? String, skin: look?["skin"] as? String, reply: true)
-      return
-    }
-    if let sender = metadata["sentBy"] as? [String: Any], sender["kind"] as? String == "bot",
-       let botId = nonEmptyTrimmed(sender["botId"] as? String) {
-      self.init(botId: botId, name: sender["name"] as? String, animal: nil, color: nil, reply: false)
-      return
-    }
-    return nil
+    guard let reply = metadata["botReply"] as? [String: Any], let botId = nonEmptyTrimmed(reply["botId"] as? String) else { return nil }
+    let look = reply["look"] as? [String: Any]
+    self.init(botId: botId, name: reply["name"] as? String, animal: look?["animal"] as? String, color: look?["color"] as? String, skin: look?["skin"] as? String, requestId: reply["requestId"] as? String, outcome: reply["outcome"] as? String)
   }
 }
 
@@ -5987,7 +6013,13 @@ let agentChatAdeAuthoredMetadataKeys = [
 
 private struct AgentChatSpawnCompletionContainer: Decodable {
   var spawnCompletion: AgentChatSpawnCompletionPayload?
+  /// Present on a scout's answer to an ask, which also carries
+  /// `spawnCompletion`: it stays a message so its ask card reads the reply.
+  var botReply: AgentChatMetadataPresence?
 }
+
+/// Any JSON object: only whether the key is there matters.
+private struct AgentChatMetadataPresence: Decodable {}
 
 /// `metadata.prWatchWake` on a PR Watch / Ship wake, or
 /// `metadata.terminalWatchWake` on a terminal watch wake. Only the card matters
@@ -6500,7 +6532,8 @@ extension AgentChatEvent {
     switch type {
     case "user_message":
       let eventTurnId = try container.decodeIfPresent(String.self, forKey: .turnId)
-      if let completion = try container.decodeIfPresent(AgentChatSpawnCompletionContainer.self, forKey: .metadata)?.spawnCompletion {
+      let spawnContainer = try container.decodeIfPresent(AgentChatSpawnCompletionContainer.self, forKey: .metadata)
+      if let completion = spawnContainer?.spawnCompletion, spawnContainer?.botReply == nil {
         self = completion.event(fallbackTurnId: eventTurnId)
         return
       }
