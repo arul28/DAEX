@@ -338,9 +338,7 @@ struct CloudSessionCopyScreen: View {
     guard let fleetKey, !waking else { return }
     waking = true
     wakeError = nil
-    // The person's own Wake: Pricing v3 counts it as use (at most 1.5 s).
-    await cloudNotePersonStart(fleetKey: fleetKey, sync: syncService)
-    let up = await syncService.machineFleet?.connect(machineKey: fleetKey, timeout: .seconds(150)) ?? false
+    let up = await syncService.wakeCloudComputer(fleetKey: fleetKey, reason: .userButton, timeout: .seconds(150))
     waking = false
     if up {
       ADEHaptics.success()
@@ -494,7 +492,7 @@ struct WorkCloudRestingMoveSheet: View {
   private func wakeThenMove() async {
     waking = true
     error = nil
-    let up = await syncService.machineFleet?.connect(machineKey: target.fleetKey, timeout: .seconds(150)) ?? false
+    let up = await syncService.wakeCloudComputer(fleetKey: target.fleetKey, reason: .userButton, timeout: .seconds(150))
     waking = false
     guard up else {
       error = syncService.cloudWakeFailure(fleetKey: target.fleetKey) ?? "The computer didn't come up. Try again."

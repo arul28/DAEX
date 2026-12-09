@@ -31,7 +31,7 @@ export function createCloudBrainAccess(credentials: CloudAccessDeps) {
       const cloud = await client().catch(() => null);
       if (!cloud) return false;
       // A `--machine` call's start: the server logs it as the call's, not as the person's own Start.
-      const result = await wakeCloudMachineForUse(cloud, { machineKey: machine.machineKey, hostname: machine.name }, { logger: credentials.logger, cause: "machine_call" });
+      const result = await wakeCloudMachineForUse(cloud, { machineKey: machine.machineKey, hostname: machine.name }, { logger: credentials.logger, cause: "machine_call", reason: "agent_work" });
       // The server's sentence for any refusal (hours, a block, too many awake): an answer, not a failure.
       if (result.state === "refused") throw Object.assign(new AdeExpectedError(result.message, "user"), { code: result.code ?? null });
       return result.state === "woken";

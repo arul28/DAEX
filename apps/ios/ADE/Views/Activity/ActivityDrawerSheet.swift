@@ -414,9 +414,30 @@ struct ActivityDrawerSheet: View {
             handOff(url)
             return
         }
-        // A deleted DAEX Cloud computer can never pair: its chat opens from
-        // the account's saved copy, as the desktop's Activity does.
-        if openFromSavedCopyIfComputerDeleted(row, machineKey: machineKey) { return }
+        // A deleted or resting DAEX Cloud computer opens from the account's
+        // saved copy without waking the computer.
+        if openFromSavedCopyIfCloudRestingOrDeleted(row, machineKey: machineKey) { return }
+        if syncService.isCloudMachineResting(accountMachineKey: machineKey), let sessionId = row.sessionId {
+            connectingRowId = row.id
+            Task { @MainActor in
+                let read = await syncService.cloudSavedChatLookup(machineKey: machineKey, chatId: sessionId)
+                connectingRowId = nil
+                if let saved = read.copy, let laneId = saved.laneId {
+                    drawer.markSeen(row.id)
+                    dismiss()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + (reduceMotion ? 0 : 0.18)) {
+                        KeptCloudLane.openChat(saved, laneId: laneId, sync: syncService)
+                    }
+                    return
+                }
+                if read.computerDeleted == true {
+                    goneRowId = row.id
+                    return
+                }
+                connectFailureRowId = row.id
+            }
+            return
+        }
 
         connectingRowId = row.id
         Task { @MainActor in
@@ -424,7 +445,7 @@ struct ActivityDrawerSheet: View {
             connectingRowId = nil
             guard reached else {
                 // The saved chats may have come in while it tried.
-                if openFromSavedCopyIfComputerDeleted(row, machineKey: machineKey) { return }
+                if openFromSavedCopyIfCloudRestingOrDeleted(row, machineKey: machineKey) { return }
                 // Leave the sheet up: the row is still the best place to try
                 // again, and a dismissed sheet would strand the reader on a
                 // screen that never changed.
@@ -436,22 +457,23 @@ struct ActivityDrawerSheet: View {
         }
     }
 
-    /// True when the account names the row's DAEX Cloud computer deleted, the
-    /// server's own answer on its saved chats (a live computer with the same
-    /// machine key wins there, so a moved lane never reads as deleted). The
-    /// row's chat then opens from its saved copy in Work, where a message
-    /// continues it on a new computer; with no saved copy the row says the
-    /// computer is gone, with no retry that could never reach it.
-    private func openFromSavedCopyIfComputerDeleted(_ row: ActivityRowPresentation, machineKey: String) -> Bool {
+    /// True when the row's DAEX Cloud computer is deleted or resting (asleep /
+    /// stopped) and its saved chat copy can open directly without waking it.
+    private func openFromSavedCopyIfCloudRestingOrDeleted(_ row: ActivityRowPresentation, machineKey: String) -> Bool {
         let machineRows = syncService.cloudSavedChats.filter {
             $0.machineKey.caseInsensitiveCompare(machineKey) == .orderedSame
         }
-        guard machineRows.contains(where: { $0.computer?.isDeleted == true }) else { return false }
+        let isDeleted = machineRows.contains(where: { $0.computer?.isDeleted == true })
+        let isResting = syncService.isCloudMachineResting(accountMachineKey: machineKey)
+        guard isDeleted || isResting else { return false }
         guard let sessionId = row.sessionId,
               let saved = machineRows.first(where: { $0.chatId == sessionId }),
               let laneId = saved.laneId else {
-            goneRowId = row.id
-            return true
+            if isDeleted {
+                goneRowId = row.id
+                return true
+            }
+            return false
         }
         drawer.markSeen(row.id)
         dismiss()

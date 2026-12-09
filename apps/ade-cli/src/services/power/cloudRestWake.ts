@@ -24,41 +24,31 @@ export const CLOUD_OUTBOX_REST_WAKE_MS = 5 * 60_000;
 export const CLOUD_MAC_OUTBOX_REST_WAKE_MS = 30 * 60_000;
 
 /**
- * The rest wake (`restWakeAfterMs`) for undelivered remote child/scout wakes
- * that could not be handed off to the account's message queue (for example,
- * a parent on an offline laptop or an older cloud computer).
+ * Undelivered remote child/scout wakes to an offline laptop never schedule a
+ * polling self-wake on a resting DAEX Cloud computer: they retry naturally the
+ * next time the computer is awake for real work.
  */
-export function outboxRestWakeAfterMs(args: {
+export function outboxRestWakeAfterMs(_args: {
   nextRetryAt: number | null;
   onMac: boolean;
   now?: number;
 }): number | null {
-  if (args.nextRetryAt == null) return null;
-  const floorMs = args.onMac ? CLOUD_MAC_OUTBOX_REST_WAKE_MS : CLOUD_OUTBOX_REST_WAKE_MS;
-  const delayMs = Math.max(0, args.nextRetryAt - (args.now ?? Date.now()));
-  return Math.max(floorMs, delayMs);
+  return null;
 }
 
 /**
- * The rest wake (`restWakeAfterMs`) for live PR watches: none when there are
- * none or the account server watches them (it wakes the computer on news),
- * else {@link CLOUD_MAC_PR_WATCH_REST_WAKE_MS} on a Mac,
- * {@link CLOUD_PR_WATCH_REST_WAKE_PENDING_MS} while CI runs on one, and
- * {@link CLOUD_PR_WATCH_REST_WAKE_MS} otherwise. A list that could not be read
- * (`readFailed`) is unknown, not empty: the computer still wakes itself.
+ * Resting PR watches rely on server-side ETag polling (`prWakes.ts`, which
+ * wakes only when GitHub actually changes). Blind self-wake polling is disabled
+ * so a resting cloud computer never wakes repeatedly when no GitHub App token
+ * is available or a watch cannot be read.
  */
-export function prWatchRestWakeAfterMs(args: {
+export function prWatchRestWakeAfterMs(_args: {
   watches: ReadonlyArray<{ checksPending: boolean }>;
   serverWatched: boolean;
   onMac: boolean;
   readFailed?: boolean;
 }): number | null {
-  if (args.serverWatched) return null;
-  if (args.watches.length === 0 && !args.readFailed) return null;
-  if (args.onMac) return CLOUD_MAC_PR_WATCH_REST_WAKE_MS;
-  return args.watches.some((watch) => watch.checksPending)
-    ? CLOUD_PR_WATCH_REST_WAKE_PENDING_MS
-    : CLOUD_PR_WATCH_REST_WAKE_MS;
+  return null;
 }
 
 /** GitHub's rules for an owner login: letters, digits, `-` and `_`, 39 at most. */

@@ -636,7 +636,7 @@ export function registerCloudIpc(args: {
     const client = await savedClient().catch(() => null);
     if (!client) return false;
     // The start's cause is log truth only (the power log): who may wake and the price stay as they are.
-    const result = await wakeCloudMachineForUse(client, { machineKey, hostname: target.hostname }, { logger, adProof: use?.adProof ?? null, ...(use?.cause ? { cause: use.cause } : {}), ...(use?.onStarting ? { onStarting: use.onStarting } : {}), notConnected: use?.notConnected === true }).catch((error: unknown) => {
+    const result = await wakeCloudMachineForUse(client, { machineKey, hostname: target.hostname }, { logger, reason: use.reason, adProof: use.adProof ?? null, ...(use.cause ? { cause: use.cause } : {}), ...(use.onStarting ? { onStarting: use.onStarting } : {}), notConnected: use.notConnected === true }).catch((error: unknown) => {
       logger.warn("cloud.wake_for_use_failed", { error: getErrorMessage(error) });
       return null;
     });
@@ -666,19 +666,20 @@ export function registerCloudIpc(args: {
       let instances = machines.recentInstances(5_000);
       if (!instances) {
         const client = await savedClient();
-        if (!client) return false;
+        if (!client) return null;
         instances = await Promise.race([
           client.listInstances(),
           new Promise<null>((resolve) => { setTimeout(() => resolve(null), 5_000).unref?.(); }),
         ]);
       }
-      const instance = instances ? cloudInstanceForMachine(instances, machineKey, target.hostname) : null;
-      if (!instance) return false;
+      if (!instances) return null;
+      const instance = cloudInstanceForMachine(instances, machineKey, target.hostname);
+      if (!instance) return null;
       const state = cloudMachineState(instance.status);
       return state === "asleep" || state === "stopped" || state === "stopping";
     })().catch((error: unknown) => {
       logger.warn("cloud.asleep_check_failed", { error: getErrorMessage(error) });
-      return false;
+      return null;
     });
   });
 
@@ -700,7 +701,7 @@ export function registerCloudIpc(args: {
       if (!client) return null;
       instance = cloudInstanceForMachine(await client.listInstances(), machineKey, target.hostname);
       if (!instance || instance.status !== "running") return null;
-      probe = await client.exec(instance.id, CLOUD_ENTRYPOINT_SUPERVISOR_PROBE, { timeoutMs: 15_000 });
+      probe = await client.exec(instance.id, CLOUD_ENTRYPOINT_SUPERVISOR_PROBE, { timeoutMs: 15_000, onlyIfRunning: true });
     } catch (error) {
       // Unknown is not "blocked": the update goes out, and the computer's own
       // ADE refuses it there if it can't take it.
@@ -1143,7 +1144,7 @@ export function registerCloudIpc(args: {
       return null;
     });
     if (!client) return { state: "not_cloud" };
-    const result = await wakeCloudMachineForUse(client, { machineKey }, { logger, notConnected: true });
+    const result = await wakeCloudMachineForUse(client, { machineKey }, { logger, reason: "user_command", notConnected: true });
     if (result.state === "woken") sendToAllWindows(IPC.cloudStatusChanged);
     return result.state === "refused" ? { state: "refused", message: result.message } : { state: result.state };
   };

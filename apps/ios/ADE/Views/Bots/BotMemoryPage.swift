@@ -311,8 +311,8 @@ final class BotMemoryHost: ObservableObject, CtoMemoryHost {
   }
 
   private var sync: SyncService { SyncMenuSafePublisher.shared.service }
-  /// The previews have no host: everything reads, nothing writes.
-  private var writable: Bool { !model.isFixture }
+  /// The previews have no host and a resting cloud home is read-only.
+  private var writable: Bool { !model.isFixture && sync.botHomeView(bot).live }
 
   var memory: CtoMemory? { model.memory }
   var canEditNotes: Bool { writable }

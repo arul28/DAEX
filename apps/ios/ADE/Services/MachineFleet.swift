@@ -123,6 +123,7 @@ final class MachineFleet: ObservableObject {
     }
     schedulePublish()
     scheduleProjectMachinesUpdate()
+    scheduleReconcile()
   }
 
   func isDisconnectedByUser(_ machineKey: String) -> Bool {
@@ -471,15 +472,22 @@ final class MachineFleet: ObservableObject {
   /// waits up to `timeout` for a live link. False when it needs the user,
   /// runs out of retries, or is not live in time. A machine that this call
   /// pushed out of a full connected set comes back when the link fails.
-  /// `wake: false` connects a computer that is up and never wakes an asleep
-  /// one (reading never wakes).
-  func connect(machineKey: String, timeout: Duration = .seconds(10), wake: Bool = true) async -> Bool {
+  /// `wake: false` (default) connects a computer that is already awake and
+  /// never wakes a resting DAEX Cloud computer (reading/focusing never wakes).
+  /// Pass `wake: true` with an explicit `wakeReason` only for real wake intent.
+  func connect(
+    machineKey: String,
+    timeout: Duration = .seconds(10),
+    wake: Bool = false,
+    wakeReason: CloudWakeReason? = nil
+  ) async -> Bool {
     if isLive(machineKey) { return true }
+    if !wake, isRestingCloudKey(machineKey) { return false }
     // An asleep ADE Cloud computer is woken first and given the time it
     // needs to start. A Connect or Disconnect the user chose meanwhile wins:
     // this older request then changes nothing.
     let choiceBeforeWake = keepLiveChoices
-    let waking = wake ? (await syncService?.beginCloudWakeIfAsleep(fleetKey: machineKey) ?? false) : false
+    let waking = wake ? (await syncService?.beginCloudWakeIfAsleep(fleetKey: machineKey, reason: wakeReason ?? .userAction) ?? false) : false
     defer { if waking { syncService?.endCloudWake(fleetKey: machineKey) } }
     if isLive(machineKey) { return true }
     guard choiceBeforeWake == keepLiveChoices else { return false }
@@ -1075,10 +1083,26 @@ final class MachineFleet: ObservableObject {
     return max(0, liveOtherMachineLimit - projectMachineKeys.filter { $0 != focused }.count)
   }
 
+  /// Whether `key` is a resting DAEX Cloud computer that is not live and not
+  /// actively waking. Parked out of `wantedKeys` so resting cloud computers do
+  /// not consume live fleet slots, dial dead relay sockets on foreground, or
+  /// trigger 30 s `/machines` presence polling.
+  private func isRestingCloudKey(_ key: String) -> Bool {
+    guard let syncService,
+          syncService.isCloudFleetKey(key),
+          !syncService.wakingCloudMachineKeys.contains(key),
+          connections[key]?.isLive != true
+    else { return false }
+    if let instance = syncService.cloudServerInstance(fleetKey: key) {
+      return instance.isResting || instance.isGone
+    }
+    return syncService.cloudServerReadFinished
+  }
+
   /// The machines that should be live: the user's connected set and the open
-  /// project's machines.
+  /// project's machines, excluding resting DAEX Cloud computers.
   private var wantedKeys: Set<String> {
-    Set(pinnedKeys).union(projectMachineKeys)
+    Set(pinnedKeys).union(projectMachineKeys).filter { !isRestingCloudKey($0) }
   }
 
   /// An account left the phone: its computers leave the connected set and

@@ -789,6 +789,26 @@ export function macTimedWake(env: CloudEnv): MacTimedWake {
   return (row, now) => wakeRestingComputer(env, row.user_id, row.instance_id, now, "timed_wake", { requireMac: true });
 }
 
+/**
+ * Gate for a Linux computer's timed wake (`runCloudWakes`) before pinging its
+ * wake URL: enforces the same block, credits, awake-cap, and delete-claim
+ * checks as Mac/event wakes, and skips computers that are already awake.
+ */
+export function linuxTimedWakeCheck(env: CloudEnv): (row: { user_id: string; instance_id: string }, now: number) => Promise<"ok" | "awake" | "gone" | `refused:${string}`> {
+  return async (row, now) => {
+    const computer = await ownedComputer(env, row.user_id, row.instance_id);
+    if (!computer) return "gone";
+    if (computer.status === "failed" || computer.status === "provisioning") return "refused:computer_unavailable";
+    if (computer.status !== "sleeping" && computer.status !== "stopped") return "awake";
+    if (await isCloudBlocked(env, computer.user_id)) return "refused:account_blocked";
+    const { blocked } = await wakeBlocker(env, computer, now);
+    if (blocked) return `refused:${blocked.refusal}`;
+    if (await awakeRoom(env, computer, now)) return "refused:too_many_awake";
+    if (!await takeFromDeletes(env, computer.instance_id, now)) return "refused:computer_deleting";
+    return "ok";
+  };
+}
+
 async function markGone(env: CloudEnv, computer: ComputerRow, now: number): Promise<void> {
   await env.DB.batch(goneFromProviderStatements(env, computer, now));
 }
@@ -2271,6 +2291,15 @@ async function handleExec(request: Request, env: CloudEnv, computer: ComputerRow
   // A Mac is never started for a command (`macExecRefusal`): nothing runs, so nothing is billed.
   const macRefusal = isMacRow(computer) ? macExecRefusal(computer) : null;
   if (macRefusal) return fail("try_again", macRefusal, 409);
+  const onlyIfRunning = body.onlyIfRunning === true;
+  if (onlyIfRunning) {
+    // Check live provider status so a box that just slept is never woken by a read-only/cleanup exec.
+    const live = await provider.getInstance(computer.instance_id).catch(() => null);
+    if (!live || !isMeteredStatus(live.status)) {
+      return fail("computer_asleep", "This computer is asleep.", 409);
+    }
+    return json(await provider.exec(computer.instance_id, command, timeoutMs));
+  }
   const asleep = !isMeteredStatus(computer.status);
   if (asleep) {
     const accountBlock = await blockedNow(env, computer.user_id);
@@ -3472,9 +3501,11 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
         if (!CLOUD_INSTANCE_ID.test(instanceRoute.instanceId)) return notFound();
         const computer = await ownedComputer(env, caller.userId, instanceRoute.instanceId);
         if (!computer) return notFound();
-        // Signing in on the computer is use, even during an idle cleanup's save.
-        const refused = await idleUseRefusal(env, computer, now);
-        if (refused) return refused;
+        // A status poll (`GET`) reads without waking or cancelling idle cleanup; only `POST` starts/submits sign-in.
+        if (request.method !== "GET") {
+          const refused = await idleUseRefusal(env, computer, now);
+          if (refused) return refused;
+        }
         return routeSignIns(request, computer, instanceRoute.rest, {
           provider,
           isAwake: isMeteredStatus(computer.status),

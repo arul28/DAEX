@@ -208,7 +208,17 @@ async function main() {
   const started = Date.now();
   const { ESLint, eslint } = await createESLint();
   const files = await listLintFiles(eslint);
-  const workers = Math.max(1, Math.min(os.availableParallelism(), MAX_WORKERS, files.length));
+  const totalMemGb = os.totalmem() / 1024 ** 3;
+  let swapGb = 0;
+  if (process.platform === "linux") {
+    try {
+      const m = /^SwapTotal:\s+(\d+)\s+kB$/m.exec(fs.readFileSync("/proc/meminfo", "utf8"));
+      if (m) swapGb = Number(m[1]) / (1024 * 1024);
+    } catch { /* ignore */ }
+  }
+  // Each worker holds ~1 GB plus the main thread (~1 GB) and OS/brain headroom (~1.5 GB).
+  const maxWorkersByMem = Math.max(1, Math.floor((totalMemGb + swapGb * 0.5 - 2.5) / 1.4));
+  const workers = Math.max(1, Math.min(os.availableParallelism(), MAX_WORKERS, maxWorkersByMem, files.length));
   const results = await lintAll(files, workers, eslint);
   const seconds = ((Date.now() - started) / 1000).toFixed(1);
 

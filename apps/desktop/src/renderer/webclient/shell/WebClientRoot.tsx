@@ -1,4 +1,5 @@
 import { createAccountSentPromptHistory, SentPromptHistoryContext } from "../../components/chat/chatPromptHistory";
+import { adeCloudLaneComputerForMachine, isAdeCloudComputer } from "../../state/adeCloudLaneIndex";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { parseDeeplink, type DeeplinkTarget } from "../../../shared/deeplinks";
 import type { WebClientEnvironmentRecord, WebRelayAccess, AdeSyncClient } from "../sync";
@@ -571,7 +572,7 @@ export function WebClientRoot({
       // The manager skips the switch when the project is already the open
       // one, and the adapter still has to bind the tab to it.
       openProject: async (targetId, projectId) => {
-        openedBinding = await adapter.openProject(targetId, projectId);
+        openedBinding = await adapter.openProject(targetId, projectId, null);
       },
       sessionExists: async (sessionId) => {
         // The owning project was just opened. Authoritative, so null is "gone"
@@ -598,9 +599,15 @@ export function WebClientRoot({
     // A chat link takes the shared saved-chat route, as Activity rows do.
     const { openSavedChatOnWeb, webSavedChatReads } = await import("../adapter/savedChatOnWeb");
     let readFailed = false;
+    const ownerMachine = findOwnerMachine(currentMachines(), ownership.accountMachineKey);
+    const ownerCloudLane = adeCloudLaneComputerForMachine({ machineKey: ownership.accountMachineKey });
+    const ownerRestingCloud = Boolean(
+      (ownerCloudLane && ownerCloudLane.state !== "running")
+      || (ownerMachine?.status === "offline" && isAdeCloudComputer({ machineKey: ownership.accountMachineKey })),
+    );
     return await resolveChatLink(ownedTarget, ownership, {
       ...webSavedChatReads(accountClient, () => { readFailed = true; }),
-      machineOnline: (findOwnerMachine(currentMachines(), ownership.accountMachineKey)?.status ?? "offline") !== "offline",
+      machineOnline: !ownerRestingCloud && (ownerMachine?.status ?? "offline") !== "offline",
       openOwned,
       openSavedChat: (copy) => openSavedChatOnWeb(accountClient, copy, { laneId: ownedTarget.laneId ?? null, source: "deeplink" }),
       readFailed: () => readFailed,
@@ -621,6 +628,15 @@ export function WebClientRoot({
       removedMachines: accountRef.current.removed,
     }).find((entry) => entry.key === machineKey);
     if (!machine || machine.session) return;
+    const accountKey = machine.accountMachine?.machineKey ?? machineKey;
+    const cloudLane = adeCloudLaneComputerForMachine({ machineKey: accountKey });
+    // Never auto-dial a resting/offline DAEX Cloud computer on page reload.
+    if (
+      (cloudLane && cloudLane.state !== "running")
+      || (machine.status === "offline" && isAdeCloudComputer({ machineKey: accountKey }))
+    ) {
+      return;
+    }
     try {
       await connectMachineEntry(machine);
     } catch {

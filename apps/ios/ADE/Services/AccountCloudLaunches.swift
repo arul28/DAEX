@@ -921,7 +921,13 @@ final class AccountCloudLaunchStore: ObservableObject {
     let chatId = entry.isLane ? nil : entry.record?.sessionId.flatMap { nonEmptyTrimmed($0) }
     let generation = accountGeneration
     let task = Task { @MainActor [weak self] in
-      await sync.connectLaunchedCloudComputer(instanceId: instanceId, chatId: chatId, origin: origin, wake: wake) { phase in
+      await sync.connectLaunchedCloudComputer(
+        instanceId: instanceId,
+        chatId: chatId,
+        origin: origin,
+        wake: wake,
+        wakeReason: .userButton
+      ) { phase in
         guard let self, generation == self.accountGeneration else { return }
         self.connectPhases[launchId] = phase
       }

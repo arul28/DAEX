@@ -844,8 +844,8 @@ function readTimerOrNull(runtime: AdeRuntime, source: string, read: () => number
 async function scheduledWakeTimesOf(runtime: AdeRuntime, minAt?: number): Promise<number[]> {
   const chat = runtime.agentChatService;
   const items = await chat?.listScheduledWork?.({}).catch(() => []) ?? [];
-  // Automations on a cron fire on this machine too.
-  let rules: Array<{ enabled?: boolean; nextRunAt?: string | null }> = [];
+  // Automations on a cron fire on this machine too, only when this computer is their home (`runsHere !== false`).
+  let rules: Array<{ enabled?: boolean; runsHere?: boolean; nextRunAt?: string | null }> = [];
   try {
     rules = runtime.automationService?.list?.() ?? [];
   } catch {
@@ -854,7 +854,7 @@ async function scheduledWakeTimesOf(runtime: AdeRuntime, minAt?: number): Promis
   return [
     ...[
       ...items.filter((item) => item.status === "scheduled").map((item) => item.nextRunAt),
-      ...rules.filter((rule) => rule.enabled !== false).map((rule) => rule.nextRunAt),
+      ...rules.filter((rule) => rule.enabled !== false && rule.runsHere !== false).map((rule) => rule.nextRunAt),
     ].map((at) => (at ? Date.parse(at) : Number.NaN)),
     readTimerOrNull(runtime, "scheduled_draft", () => chat?.nextScheduledDraftAt?.(minAt)),
     readTimerOrNull(runtime, "chat_wait", () => chat?.nextChatWaitExpiryAt?.(minAt)),

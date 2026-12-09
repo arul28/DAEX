@@ -71,6 +71,7 @@ const KEEP_IN_CACHES = new Set(["ms-playwright", "puppeteer", "ade"]);
 const CLOUD_CLEARABLE_CACHES: readonly string[] = [
   ".cache",
   ".npm/_cacache",
+  ".npm/_npx",
   ".local/share/pnpm/store",
   ".pnpm-store",
   ".bun/install/cache",

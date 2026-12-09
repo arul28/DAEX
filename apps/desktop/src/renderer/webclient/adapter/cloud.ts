@@ -33,9 +33,9 @@ import { BRAND } from "../../../shared/brand";
 import { captureWebPreConnectStep } from "../preConnectAnalytics";
 import { personActiveWithin } from "../../state/sponsoredPresence";
 
-/** The desktop's own limit (`PERSON_ACTIVE_WITHIN_S`), and the longer one while a framed page has the focus. */
-const PERSON_ACTIVE_MS = 3 * 60_000;
-const PERSON_IN_FRAME_MS = 30 * 60_000;
+/** Keep-awake interaction cutoff (2.5 min), matching desktop `CloudToolGate` for both window and framed streams. */
+const PERSON_ACTIVE_MS = 150_000;
+const PERSON_IN_FRAME_MS = 150_000;
 
 /**
  * A cloud Mac's page is another site's: its input never reaches this window,

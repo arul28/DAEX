@@ -113,11 +113,11 @@ async function waitingLaunchOf(env: CloudEnv, computer: ComputerRow): Promise<{ 
 /** `/cloud/instances/:id/sign-ins[/:job[/code]]`. */
 export async function routeSignIns(request: Request, computer: ComputerRow, rest: string[], deps: SignInDeps): Promise<Response> {
   const exec = async (command: string): Promise<{ exitCode: number; stdout: string; stderr: string } | Response> => {
-    // A command wakes a sleeping computer, under the same rules as any wake. A stopped one is started first.
+    // A command wakes a resting computer under the same rules as any wake; start explicitly so status & power log stay accurate.
     if (!deps.isAwake) {
       const blocked = await deps.wakeBlocked();
       if (blocked) return blocked;
-      if (deps.isStopped) await deps.startStopped();
+      await deps.startStopped();
     }
     return await deps.provider.exec(computer.instance_id, commandWith(command), SIGN_IN_EXEC_TIMEOUT_MS);
   };
@@ -151,8 +151,32 @@ export async function routeSignIns(request: Request, computer: ComputerRow, rest
   if (!JOB_ID.test(jobId) || rest.length > 2) return fail("not_found", "DAEX Cloud has no such sign-in.", 404);
   if (rest.length === 1) {
     if (request.method !== "GET") return fail("not_found", "DAEX Cloud has no such sign-in.", 404);
-    const ran = await exec(`ade providers sign-in-status ${shellQuote(jobId)} --json`);
-    if (ran instanceof Response) return ran;
+    // Polling sign-in status must never wake a sleeping or stopped computer.
+    if (!deps.isAwake) {
+      return json({
+        jobId,
+        state: "failed",
+        url: null,
+        userCode: null,
+        needsPastedCode: false,
+        reason: "This computer went to sleep. Start the sign-in again to wake it.",
+      } satisfies CloudRemoteSignInStatus);
+    }
+    // Re-check live provider status when supported so a computer that just slept isn't woken by exec.
+    if (typeof deps.provider.getInstance === "function") {
+      const live = await deps.provider.getInstance(computer.instance_id).catch(() => null);
+      if (live && live.status !== "running") {
+        return json({
+          jobId,
+          state: "failed",
+          url: null,
+          userCode: null,
+          needsPastedCode: false,
+          reason: "This computer went to sleep. Start the sign-in again to wake it.",
+        } satisfies CloudRemoteSignInStatus);
+      }
+    }
+    const ran = await deps.provider.exec(computer.instance_id, commandWith(`ade providers sign-in-status ${shellQuote(jobId)} --json`), SIGN_IN_EXEC_TIMEOUT_MS);
     return statusAnswer(ran.stdout, jobId);
   }
   if (rest[1] !== "code" || request.method !== "POST") return fail("not_found", "DAEX Cloud has no such sign-in.", 404);

@@ -1277,7 +1277,7 @@ struct HubInlineComposer: View {
     errorMessage = nil
     onMachineSwitch(true)
     defer { onMachineSwitch(false) }
-    let switched = await syncService.switchFocusKeepingPrevious(toMachineKey: key)
+    let switched = await syncService.switchFocusKeepingPrevious(toMachineKey: key, wakeReason: .userMessage)
     busy = false
     guard switched else {
       // The switch can retarget the destination mid-way; a retry must still go

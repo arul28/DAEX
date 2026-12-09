@@ -7,6 +7,7 @@ import type { AgentChatSessionSummary, CtoIdentity, CtoSnapshot, OpenProjectBind
 import type { AgentChatFallbackChainView } from "../../../shared/chatFallbackChain";
 import type { BotSummary } from "../../../shared/types/bots";
 import { writeBotPart } from "../../state/botsStore";
+import { noteCloudPersonStart } from "../../state/cloudAdsSent";
 import { ipcErrorMessage } from "../../lib/format";
 import { ModernRow, ModernRows, ModernSection } from "../settings/primitives";
 import { CTO_SETTINGS_GROUP } from "../cto/ctoSettingsUi";
@@ -106,11 +107,25 @@ export function BotSettings({
     if (!home.resting || !home.target || waking) return;
     setWaking(true);
     setWakeError(null);
-    // A failed wake says so and gives the button back; it never stays "Waking…".
-    void window.ade.bots.call({ botId: bot.id, method: "getState" }, home.target)
+    const instanceId = home.target.cloudInstanceId;
+    const machineId = home.target.machineId;
+    // Explicit "Wake to change" press: record person start and wake explicitly
+    // (never abuse a read method like `getState` to wake a cloud computer).
+    void (async () => {
+      if (instanceId) await noteCloudPersonStart(instanceId);
+      if (instanceId && window.ade.cloud?.machineAction) {
+        const res = await window.ade.cloud.machineAction({ instanceId, action: "wake" });
+        if (res && !res.ok) throw new Error(res.message);
+      } else if (machineId && window.ade.machines?.connect) {
+        const res = await window.ade.machines.connect(machineId);
+        if (!res.ok) throw new Error(res.message);
+      } else {
+        throw new Error(`Couldn't wake its ${BRAND.CLOUD_NAME} computer.`);
+      }
+    })()
       .catch((err) => setWakeError(ipcErrorMessage(err) || `Couldn't wake its ${BRAND.CLOUD_NAME} computer.`))
       .finally(() => setWaking(false));
-  }, [bot.id, home.resting, home.target, waking]);
+  }, [home.resting, home.target, waking]);
 
   const onIdentityChange = useCallback(async (patch: CtoIdentityPatch) => {
     const { name, avatar: _avatar, personality, ...rest } = patch;

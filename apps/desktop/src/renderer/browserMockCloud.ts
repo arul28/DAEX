@@ -1304,6 +1304,114 @@ export function applyBrowserMockCloud(ade: any): void {
     read: async () => ({ enabled: accessOn, signInEnd: null }),
     onChanged: () => () => undefined,
   };
+  if (param("mockCloudChatLane") === "asleep") {
+    const adeCloudBridge = ade.adeCloud ?? {};
+    const previousCall = adeCloudBridge.accountCall;
+    const previousSavedSessions = adeCloudBridge.savedSessions;
+    const savedAt = now - 14 * 60_000;
+    const savedShellSession = {
+      machineKey: "mock-m2q8w1b2",
+      sessionId: "mock-shell-auth-1",
+      instanceId: "m2q8w1b2",
+      projectKey: "github.com/acme/web",
+      laneId: "lane-auth",
+      laneName: "feature/auth-flow",
+      kind: "shell" as const,
+      title: "npm run test:auth",
+      status: "stopped",
+      updatedAt: savedAt,
+      bytes: 412,
+      lineCount: 9,
+      format: "plain" as const,
+    };
+    const savedShellText = [
+      "$ npm run test:auth -- --run",
+      "PASS src/auth/pkce.test.ts (6 tests) 42ms",
+      "PASS src/auth/tokenRefresh.test.ts (8 tests) 67ms",
+      "PASS src/auth/sessionMiddleware.test.ts (5 tests) 31ms",
+      "",
+      " Test Files  3 passed (3)",
+      "      Tests  19 passed (19)",
+      "   Duration  312ms",
+      "Done.",
+    ].join("\n");
+    ade.adeCloud = {
+      ...adeCloudBridge,
+      savedSessions: async (args?: { machineKey?: string | null }) => {
+        if (!args?.machineKey || args.machineKey === "mock-m2q8w1b2") {
+          return { sessions: [savedShellSession], nextCursor: null };
+        }
+        return typeof previousSavedSessions === "function" ? await previousSavedSessions(args) : { sessions: [], nextCursor: null };
+      },
+      accountCall: async (call: { call: string; machineKey?: string; laneId?: string; sessionId?: string }) => {
+        if (call.call === "gitSummary" && call.machineKey === "mock-m2q8w1b2" && call.laneId === "lane-auth") {
+          return {
+            ok: true,
+            result: {
+              machineKey: "mock-m2q8w1b2",
+              laneId: "lane-auth",
+              instanceId: "m2q8w1b2",
+              projectKey: "github.com/acme/web",
+              branch: "feature/auth-flow",
+              upstream: "origin/feature/auth-flow",
+              ahead: 2,
+              behind: 0,
+              headSha: "a91c4e2",
+              dirty: true,
+              truncated: false,
+              checkedAt: savedAt,
+              updatedAt: savedAt,
+              changed: [
+                { path: "src/auth/pkce.ts", status: "M", added: 48, removed: 12 },
+                { path: "src/auth/tokenRefresh.ts", status: "M", added: 31, removed: 7 },
+                { path: "src/auth/pkce.test.ts", status: "A", added: 94, removed: 0 },
+                { path: "src/routes/callback.ts", status: "M", added: 15, removed: 4 },
+              ],
+            },
+          };
+        }
+        if (call.call === "mentionSnapshot" && call.machineKey === "mock-m2q8w1b2") {
+          return {
+            ok: true,
+            result: {
+              unchanged: false,
+              snapshot: {
+                version: 1,
+                savedAt,
+                rows: [],
+                files: {
+                  "lane-auth": {
+                    directories: ["src/auth", "src/routes", "src/middleware"],
+                    files: [
+                      "src/auth/pkce.ts",
+                      "src/auth/pkce.test.ts",
+                      "src/auth/tokenRefresh.ts",
+                      "src/auth/tokenRefresh.test.ts",
+                      "src/auth/sessionMiddleware.ts",
+                      "src/routes/callback.ts",
+                      "src/routes/login.ts",
+                      "package.json",
+                    ],
+                    truncated: false,
+                  },
+                },
+              },
+            },
+          };
+        }
+        if (call.call === "savedSession" && call.machineKey === "mock-m2q8w1b2" && call.sessionId === "mock-shell-auth-1") {
+          return {
+            ok: true,
+            result: {
+              ...savedShellSession,
+              text: savedShellText,
+            },
+          };
+        }
+        return typeof previousCall === "function" ? await previousCall(call) : { ok: false, code: "unsupported", message: "Unsupported mock call" };
+      },
+    };
+  }
 }
 
 /**

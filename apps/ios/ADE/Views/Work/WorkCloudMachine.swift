@@ -110,15 +110,7 @@ func cloudLaneState(fleetKey: String?, sync: SyncService, store: AccountCloudSto
 func wakeCloudLaneComputer(fleetKey: String, sync: SyncService) {
   sync.clearCloudWakeFailure(fleetKey: fleetKey)
   Task { @MainActor in
-    // The person's own Wake, Start or Try again: Pricing v3 counts it as use (at most 1.5 s).
-    await cloudNotePersonStart(fleetKey: fleetKey, sync: sync)
-    if fleetKey == sync.focusedMachineKey {
-      // The phone's own link wakes and comes back through its own path; the fleet never dials it.
-      // A button press is the person's start, so it ends their earlier Disconnect.
-      _ = await sync.wakeFocusedCloudMachineForPerson()
-    } else {
-      _ = await sync.machineFleet?.connect(machineKey: fleetKey, timeout: .seconds(150))
-    }
+    _ = await sync.wakeCloudComputer(fleetKey: fleetKey, reason: .userButton, timeout: .seconds(150))
   }
 }
 

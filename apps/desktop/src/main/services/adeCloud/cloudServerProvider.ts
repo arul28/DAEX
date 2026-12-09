@@ -592,7 +592,11 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
 
     async exec(id, command, options): Promise<CloudExecResult> {
       const body = record(await request("POST", instancePath(id, "exec"), {
-        body: { command, ...(options?.timeoutMs ? { timeoutMs: options.timeoutMs } : {}) },
+        body: {
+          command,
+          ...(options?.timeoutMs ? { timeoutMs: options.timeoutMs } : {}),
+          ...(options?.onlyIfRunning ? { onlyIfRunning: true } : {}),
+        },
         timeoutMs: (options?.timeoutMs ?? REQUEST_TIMEOUT_MS) + EXEC_RESPONSE_GRACE_MS,
         signal: options?.signal,
       }));

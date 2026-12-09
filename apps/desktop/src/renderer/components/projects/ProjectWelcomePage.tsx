@@ -1,4 +1,5 @@
 import { sameRepositoryNow } from "../../state/accountProjectListStore";
+import { adeCloudLaneComputerForMachine, isAdeCloudComputer } from "../../state/adeCloudLaneIndex";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { useLaneShareHomeRows } from "../laneShare/guest/LaneShareHomeRows";
 import { useNavigate } from "react-router-dom";
@@ -350,14 +351,19 @@ export function ProjectWelcomePage() {
       if (!workspace) return;
       const machine = webMachineByKey.get(machineKey);
       setRowError(null);
-      if (!machine) {
-        // The row of an open tab names that tab's saved machine, which the
-        // list does not hold while its computer is asleep or not answering:
-        // open the tab (a sleeping ADE Cloud computer opens from ADE Cloud).
+      const accountMachineKey = machine?.accountMachine?.machineKey ?? machineKey;
+      const cloudLane = adeCloudLaneComputerForMachine({ machineKey: accountMachineKey });
+      const restingCloud = Boolean(
+        machine && (
+          (cloudLane && cloudLane.state !== "running")
+          || (machine.status === "offline" && isAdeCloudComputer({ machineKey: accountMachineKey }))
+        ),
+      );
+      if (!machine || restingCloud) {
+        // The row of an open tab or a resting DAEX Cloud computer opens through
+        // `switchRemoteProject` -> resting account-answered tab, never waking it.
         void (async () => {
           try {
-            // The open can land on the repository's ADE Cloud tab (a sleeping
-            // ADE Cloud computer): the binding it returned is the one to find.
             const opened = await switchRemoteProject(machineKey, projectId);
             if (isOpenBinding(opened)) navigate(workspace.consumePendingProjectPath() ?? "/work");
           } catch (error) {

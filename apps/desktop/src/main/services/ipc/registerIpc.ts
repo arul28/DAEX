@@ -5093,6 +5093,7 @@ export function registerIpc({
   handle(IPC.projectAccountList, async (_event, arg?: { targetId?: unknown }): Promise<AccountProjectListResult> => {
     const targetId = typeof arg?.targetId === "string" ? arg.targetId.trim() : "";
     if (targetId) {
+      if (!runtimeBridge.isTargetConnected(targetId)) return { state: "not_loaded", projects: [] };
       return coerceAccountProjectListResult(
         await runtimeBridge.callMachineMethod<unknown>(targetId, "projects.accountList", {}, { timeoutMs: PROJECT_ACCOUNT_LIST_TIMEOUT_MS }),
       );

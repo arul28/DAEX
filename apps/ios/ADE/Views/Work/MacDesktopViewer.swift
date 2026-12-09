@@ -186,7 +186,7 @@ struct MacDesktopViewer: View {
         updateLifecycle()
         updateIdleTimer()
       }
-      .notesLaneWatching(laneId: laneId, using: syncService)
+      .notesLaneWatching(laneId: laneId, tool: "mac-desktop", using: syncService)
       .onDisappear {
         hintTask?.cancel()
         cloudMac.stop()

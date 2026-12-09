@@ -1,5 +1,5 @@
 import { runCloudWakes } from "./cloudWake";
-import { createComputerSettled, forkComputerSettled, handleCloudRequest, isCloudRequest, macTimedWake, prWakeComputer } from "./cloud/routes";
+import { createComputerSettled, forkComputerSettled, handleCloudRequest, isCloudRequest, linuxTimedWakeCheck, macTimedWake, prWakeComputer } from "./cloud/routes";
 import { runCloudPrWakes } from "./cloud/prWakes";
 import { noteAutomationLaunchProgress, runCloudAutomations } from "./cloud/automations";
 import { handleInviteLookup, isInviteLookupRequest } from "./cloud/referrals";
@@ -293,9 +293,9 @@ export default Sentry.withSentry(sentryOptions, {
         // Lane shares: clock-derived states written, rows closed 90 days ago
         // deleted, invite budget rows past a week. Bounded per tick.
         settle("lane_shares", () => cleanupLaneShares(env)),
-        // Timed wakes: requests each due Linux machine's wake URL, and starts
+        // Timed wakes: requests each due Linux machine's wake URL (after full wake checks), and starts
         // each due Mac through the provider (`macTimedWake`).
-        settle("cloud_wakes", () => runCloudWakes(env, { wakeMac: macTimedWake(env) })),
+        settle("cloud_wakes", () => runCloudWakes(env, { wakeMac: macTimedWake(env), checkLinuxWake: linuxTimedWakeCheck(env) })),
         // Pull request wakes (`cloud/prWakes.ts`): reads resting computers'
         // pull requests at GitHub with ETags, and wakes a computer only when
         // one changed. One indexed read when none is due.

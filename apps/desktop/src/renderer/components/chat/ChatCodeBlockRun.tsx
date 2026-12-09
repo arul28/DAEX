@@ -428,6 +428,7 @@ export function ShellCodeBlockRunButton({ code, language }: { code: string; lang
   const [runFailure, setRunFailure] = useState<string | null>(null);
   // The latest render's start and scope, for the wait below.
   const runNowRef = useRef<(() => void) | null>(null);
+  const preConfirmedWakeRunRef = useRef(false);
   const scopeRef = useRef(scope);
   scopeRef.current = scope;
   const liveFolder = scope.online ? scope.laneWorktreePath : null;
@@ -461,34 +462,44 @@ export function ShellCodeBlockRunButton({ code, language }: { code: string; lang
   const laneId = scope.laneId;
   const folder = scope.laneWorktreePath;
 
+  const confirmCommand = (folderLabel: string | null) => confirmDialog({
+    title: "Run this command?",
+    message: "The agent wrote it. Read it before you run it.",
+    confirmLabel: "Run",
+    icon: <Terminal size={16} weight="bold" />,
+    children: (
+      <div className="flex flex-col gap-2">
+        <pre
+          dir="ltr"
+          className="m-0 max-h-[40vh] overflow-auto whitespace-pre-wrap break-words rounded-md border border-[color:var(--chat-code-border)] bg-[var(--chat-code-bg)] px-3 py-2 font-mono text-[11px] leading-[1.6] text-[var(--chat-code-fg)]"
+        >
+          {plan.ok ? plan.script : ""}
+        </pre>
+        <dl className="m-0 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 font-sans text-[12px]">
+          <dt className="text-muted-fg">Machine</dt>
+          <dd className="m-0 min-w-0 truncate text-fg">{scope.machineName}</dd>
+          {folderLabel ? (
+            <>
+              <dt className="text-muted-fg">Folder</dt>
+              <dd className="m-0 min-w-0 break-all font-mono text-[11px] text-fg" dir="ltr">{folderLabel}</dd>
+            </>
+          ) : null}
+          <dt className="text-muted-fg">Shell</dt>
+          <dd className="m-0 text-fg">{plan.ok ? `${plan.shellLabel}, in a new terminal` : "New terminal"}</dd>
+        </dl>
+      </div>
+    ),
+  });
+
   /** Asks, then starts the run in a new terminal, with this render's lane and folder. */
   const runNow = async () => {
     if (blocked || !plan.ok || !laneId || !folder) return;
-    const confirmed = await confirmDialog({
-      title: "Run this command?",
-      message: "The agent wrote it. Read it before you run it.",
-      confirmLabel: "Run",
-      icon: <Terminal size={16} weight="bold" />,
-      children: (
-        <div className="flex flex-col gap-2">
-          <pre
-            dir="ltr"
-            className="m-0 max-h-[40vh] overflow-auto whitespace-pre-wrap break-words rounded-md border border-[color:var(--chat-code-border)] bg-[var(--chat-code-bg)] px-3 py-2 font-mono text-[11px] leading-[1.6] text-[var(--chat-code-fg)]"
-          >
-            {plan.script}
-          </pre>
-          <dl className="m-0 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 font-sans text-[12px]">
-            <dt className="text-muted-fg">Machine</dt>
-            <dd className="m-0 min-w-0 truncate text-fg">{scope.machineName}</dd>
-            <dt className="text-muted-fg">Folder</dt>
-            <dd className="m-0 min-w-0 break-all font-mono text-[11px] text-fg" dir="ltr">{folder}</dd>
-            <dt className="text-muted-fg">Shell</dt>
-            <dd className="m-0 text-fg">{plan.shellLabel}, in a new terminal</dd>
-          </dl>
-        </div>
-      ),
-    });
-    if (!confirmed) return;
+    const alreadyConfirmed = preConfirmedWakeRunRef.current;
+    preConfirmedWakeRunRef.current = false;
+    if (!alreadyConfirmed) {
+      const confirmed = await confirmCommand(folder);
+      if (!confirmed) return;
+    }
     await startRun({
       key: runKey(sessionId, language, code),
       blockId: blockIdentity(language, code),
@@ -508,14 +519,17 @@ export function ShellCodeBlockRunButton({ code, language }: { code: string; lang
       void runNow();
       return;
     }
-    // The person's click wakes the chat's own machine. Once it reads online,
-    // the run waits for its lane's folder (the effect above), then starts
-    // once. A failed or timed-out wake starts nothing and leaves the hook's
-    // sentence.
-    setRunAfterWake(true);
-    void machine
-      .wakeThen(() => setLaneWaitUntil(Date.now() + wokenMachineConnectWaitMs(machine.mac === true)))
-      .finally(() => setRunAfterWake(false));
+    // Ask for confirmation BEFORE waking a sleeping cloud computer so a Cancel
+    // never starts or bills the machine.
+    void confirmCommand(folder ?? null).then((confirmed) => {
+      if (!confirmed) return;
+      preConfirmedWakeRunRef.current = true;
+      setRunAfterWake(true);
+      void machine
+        .wakeThen(() => setLaneWaitUntil(Date.now() + wokenMachineConnectWaitMs(machine.mac === true)))
+        .catch(() => { preConfirmedWakeRunRef.current = false; })
+        .finally(() => setRunAfterWake(false));
+    });
   };
 
   // A failed or timed-out wake says why while the machine is still offline; Run stays clickable.

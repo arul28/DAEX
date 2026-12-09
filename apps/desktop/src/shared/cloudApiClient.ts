@@ -14,6 +14,7 @@
  */
 
 import { ACCOUNT_MACHINE_KEY_HEADER } from "./accountDirectory";
+import type { RoutineEventFilter } from "./routineEventFilter";
 import type {
   AgentLedgerDeleteResponse,
   AgentLedgerReportRequest,
@@ -1054,10 +1055,10 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     /** Null also when Jira has no such issue (or this sign-in can't see it). */
     jiraIssue: (issue: CloudJiraIssueRequest) =>
       orNullOn404(() => request<CloudJiraIssueResult>("POST", CLOUD_EDGE_PATHS.jiraIssue, { body: issue })),
-    /** From the computer, at rest: the event topics that wake it (the whole list; `[]` removes it). */
-    putEventWakes: (instanceId: string, topics: string[]) =>
+    /** From the computer, at rest: the event topics and optional per-topic filters that wake it (the whole list; `[]` removes it). */
+    putEventWakes: (instanceId: string, topics: string[], filters?: Record<string, RoutineEventFilter[]>) =>
       orNullOn404(() => request<CloudEventWakesResult>("PUT", cloudInstanceEventWakesPath(instanceId), {
-        body: { topics } satisfies CloudEventWakesRequest,
+        body: { topics, ...(filters && Object.keys(filters).length > 0 ? { filters } : {}) } satisfies CloudEventWakesRequest,
         headers: { [CLOUD_INSTANCE_HEADER]: instanceId },
       })),
     /**

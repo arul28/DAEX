@@ -70,7 +70,7 @@ async function reconnect(
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   if (instance.status !== "running") {
     progress("creating", `Waking ${name}…`, instance.id);
-    await wakeThroughTransition(client, instance.id);
+    await wakeThroughTransition(client, instance.id, undefined, { reason: "user_button" });
   }
   progress("waiting_for_brain", `Asking ${BRAND.NAME} on ${name}…`, instance.id);
   const auth = await waitForCloudBoxAuth(client, instance.id, { signal, sleep, machine: name });

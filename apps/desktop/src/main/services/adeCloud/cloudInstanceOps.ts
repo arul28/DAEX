@@ -42,11 +42,17 @@ export async function wakeThroughTransition(
   client: CloudProvider,
   instanceId: string,
   now: () => number = () => Date.now(),
-  start?: Pick<CloudStartOptions, "adProof" | "cause">,
+  start?: Pick<CloudStartOptions, "adProof" | "cause" | "reason">,
   sleep: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 ): Promise<string> {
   const deadline = now() + WAKE_RETRY_DEADLINE_MS;
-  const options = start?.adProof || start?.cause ? { ...(start.adProof ? { adProof: start.adProof } : {}), ...(start.cause ? { cause: start.cause } : {}) } : undefined;
+  const options = start?.adProof || start?.cause || start?.reason
+    ? {
+        ...(start.adProof ? { adProof: start.adProof } : {}),
+        ...(start.cause ? { cause: start.cause } : {}),
+        ...(start.reason ? { reason: start.reason } : {}),
+      }
+    : undefined;
   let slowFollowups = 0;
   for (;;) {
     try {

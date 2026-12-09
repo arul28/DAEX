@@ -160,9 +160,15 @@ async function logTimedWake(env: CloudWakeEnv, row: { user_id: string; instance_
  * drops the wake at once; with no `wakeMac` (or no provider key) it waits
  * until it is given up on.
  */
+/** Gate checked before pinging a Linux computer's wake URL. */
+export type LinuxTimedWakeCheck = (
+  row: { user_id: string; instance_id: string },
+  now: number,
+) => Promise<"ok" | "awake" | "gone" | `refused:${string}`>;
+
 export async function runCloudWakes(
   env: CloudWakeEnv,
-  options: { now?: number; fetchImpl?: typeof fetch; wakeMac?: MacTimedWake } = {},
+  options: { now?: number; fetchImpl?: typeof fetch; wakeMac?: MacTimedWake; checkLinuxWake?: LinuxTimedWakeCheck } = {},
 ): Promise<{ woken: number; failed: number }> {
   const now = options.now ?? Date.now();
   const fetchImpl = options.fetchImpl ?? fetch;
@@ -223,6 +229,33 @@ export async function runCloudWakes(
       }
       if (settlement) await settle(row, settlement);
       return;
+    }
+    // Already awake: do not hit the wake URL (which would needlessly reset Agent 37's auto-sleep timer).
+    if (awakeIds.has(awakeKey(row.user_id, row.instance_id))) {
+      await settle(row, "awake");
+      return;
+    }
+    if (options.checkLinuxWake) {
+      const verdict = await options.checkLinuxWake(row, now).catch(() => "refused:check_failed" as const);
+      if (verdict === "awake") {
+        await settle(row, "awake");
+        return;
+      }
+      if (verdict === "gone") {
+        logCloud("cloud.timed_wake_refused", { userId: row.user_id, instanceId: row.instance_id, outcome: verdict });
+        await settle(row, "gave_up_unreachable");
+        failed += 1;
+        return;
+      }
+      if (verdict !== "ok") {
+        const retried = RETRIED_WAKE_OUTCOMES.has(verdict) || verdict === "refused:computer_deleting";
+        if (!retried || now - row.wake_at > GIVE_UP_AFTER_MS) {
+          logCloud("cloud.timed_wake_refused", { userId: row.user_id, instanceId: row.instance_id, outcome: verdict });
+          await settle(row, "gave_up_refused");
+        }
+        failed += 1;
+        return;
+      }
     }
     let reached = false;
     let outcome: TimedWakeOutcome | null = null;

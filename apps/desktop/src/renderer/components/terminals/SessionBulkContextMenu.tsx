@@ -118,9 +118,10 @@ export function SessionBulkContextMenu({
     const gridable = sessions.filter((session) => gridableSessionIds.has(session.id)).map((session) => session.id);
     const gridIds = gridable.slice(0, MAX_WORK_GRID_TILES);
     const inGridIds = sessions.filter((session) => inGrid.has(session.id)).map((session) => session.id);
-    const unpinnedIds = sessions.filter((session) => !pinned.has(session.id)).map((session) => session.id);
-    const snoozable = targets.filter(({ session }) => !isSessionSnoozed(session));
-    const snoozed = targets.filter(({ session }) => isSessionSnoozed(session));
+    const unpinnedIds = sessions.filter((session) => !pinned.has(session.id) && session.cloudSavedCopy !== true).map((session) => session.id);
+    // Snooze/wake-snooze writes live only on an awake brain; exclude resting cloud copies so bulk actions never wake them.
+    const snoozable = targets.filter(({ session }) => session.cloudSavedCopy !== true && !isSessionSnoozed(session));
+    const snoozed = targets.filter(({ session }) => session.cloudSavedCopy !== true && isSessionSnoozed(session));
     const settledTargets = targets.filter(({ session }) => sessionCanonicalUiState(session).phase === "settled");
     // Same rule as the header's bulk settle: at-rest rows only, and never a row
     // waiting on the user — bulk settle does not dismiss pending input.

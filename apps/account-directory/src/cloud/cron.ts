@@ -476,9 +476,13 @@ async function stopAll(
     let backupReportId: string | null = null;
     if (isMeteredStatus(computer.status)) {
       try {
-        const result = await provider.exec(computer.instance_id, PREPARE_STOP_COMMAND, PREPARE_STOP_TIMEOUT_MS);
-        backupReportId = result.exitCode === 0 ? prepareStopBackupReportId(result.stdout) : null;
-        logCloud("cloud.prepare_stop_done", { instanceId: computer.instance_id, exitCode: result.exitCode, backups: backupReportId != null });
+        // Re-check live provider status so an instance that already slept is never woken by exec right before stop.
+        const liveStatus = await provider.getInstance(computer.instance_id).then((instance) => instance.status, () => null);
+        if (liveStatus != null && isMeteredStatus(liveStatus)) {
+          const result = await provider.exec(computer.instance_id, PREPARE_STOP_COMMAND, PREPARE_STOP_TIMEOUT_MS);
+          backupReportId = result.exitCode === 0 ? prepareStopBackupReportId(result.stdout) : null;
+          logCloud("cloud.prepare_stop_done", { instanceId: computer.instance_id, exitCode: result.exitCode, backups: backupReportId != null });
+        }
       } catch (error) {
         reportCloudFailure("cloud.prepare_stop_failed", { instanceId: computer.instance_id, code: error instanceof CloudProviderError ? error.code : "unknown" });
       }

@@ -1656,8 +1656,16 @@ describe("RemoteConnectionService", () => {
     expect(pool.disconnect).toHaveBeenCalledWith(computer.id);
     const sent = vi.mocked(pool.callActionForTarget).mock.calls.length;
     await expect(read()).rejects.toThrow(/asleep/i);
-    // Nor do the writes a composer or Settings sends on its own while a person types or looks.
-    for (const [domain, action] of [["chat", "warmupModel"], ["chat", "prewarmDraft"], ["ai", "acpProviderDiagnostics"]] as const) {
+    // Nor do the writes a composer, tab close, settle, or Settings sends on its own while a person types or looks.
+    for (const [domain, action] of [
+      ["chat", "warmupModel"],
+      ["chat", "prewarmDraft"],
+      ["chat", "updateSession"],
+      ["file", "stopWatching"],
+      ["session", "settleSession"],
+      ["attention", "reportPresence"],
+      ["ai", "acpProviderDiagnostics"],
+    ] as const) {
       await expect(service.callAction(computer.id, "project-1", { domain, action })).rejects.toThrow(/asleep/i);
     }
     expect(vi.mocked(pool.callActionForTarget).mock.calls.length).toBe(sent);
@@ -1666,7 +1674,7 @@ describe("RemoteConnectionService", () => {
     // A person's write (from a window, `wakeCause: "user"`) wakes it and goes through.
     await service.callAction(computer.id, "project-1", { domain: "lane", action: "create" }, { wakeCause: "user" });
     expect(wakeForUse).toHaveBeenCalledTimes(1);
-    expect(wakeForUse).toHaveBeenLastCalledWith(computer, { notConnected: true });
+    expect(wakeForUse).toHaveBeenLastCalledWith(computer, { notConnected: true, reason: "user_command" });
     expect(service.snapshot().connections[0]?.state).toBe("connected");
     await read();
 
@@ -1686,13 +1694,13 @@ describe("RemoteConnectionService", () => {
       action: "createSessionAndSend",
       args: { create: { sessionId: "chat-1" }, message, inputOrigin: { clientId: "window-1" } },
     });
-    expect(wakeForUse).toHaveBeenLastCalledWith(computer, { adProof: { chatId: "chat-1", messageId: "send-1" }, notConnected: true });
+    expect(wakeForUse).toHaveBeenLastCalledWith(computer, { adProof: { chatId: "chat-1", messageId: "send-1" }, notConnected: true, reason: "user_message" });
     await sleepAgain();
     await service.callAction(computer.id, "project-1", { domain: "chat", action: "sendMessage", args: { sessionId: "chat-1", ...message, inputOrigin: { clientId: "window-1" } } });
-    expect(wakeForUse).toHaveBeenLastCalledWith(computer, { adProof: { chatId: "chat-1", messageId: "send-1" }, notConnected: true });
+    expect(wakeForUse).toHaveBeenLastCalledWith(computer, { adProof: { chatId: "chat-1", messageId: "send-1" }, notConnected: true, reason: "user_message" });
     await sleepAgain();
     await service.callAction(computer.id, "project-1", { domain: "chat", action: "sendMessage", args: { sessionId: "chat-1", ...message } });
-    expect(wakeForUse).toHaveBeenLastCalledWith(computer, { cause: "machine_call", notConnected: true });
+    expect(wakeForUse).toHaveBeenLastCalledWith(computer, { cause: "machine_call", notConnected: true, reason: "user_message" });
     expect(wakeForUse).toHaveBeenCalledTimes(4);
 
     // Asleep again, then woken by another device: the write still goes through.
@@ -1716,9 +1724,9 @@ describe("RemoteConnectionService", () => {
     starting = true;
     vi.useFakeTimers();
     try {
-      const settle = service.callAction(computer.id, "project-1", { domain: "session", action: "settleSession" });
+      const create = service.callAction(computer.id, "project-1", { domain: "lane", action: "create" });
       await vi.advanceTimersByTimeAsync(5_000);
-      await expect(settle).resolves.toMatchObject({ action: "settleSession" });
+      await expect(create).resolves.toMatchObject({ action: "create" });
     } finally {
       vi.useRealTimers();
     }

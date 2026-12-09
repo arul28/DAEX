@@ -53,6 +53,7 @@ import {
 import { HeaderSheet } from "./HeaderSheet";
 import { BRAND } from "../../../shared/brand";
 import { formatAgo } from "../../lib/format";
+import { isAccountAnsweredPin } from "../../../shared/adeCloud/binding";
 
 /*
  * The DAEX Cloud iPhone's Dusk card: the device, its SDK and what it can do
@@ -294,9 +295,30 @@ function CloudIphoneCard({
     if (busy) return;
     setBusy(what);
     setError(null);
+    const restingPin = isAccountAnsweredPin(pin);
+    const accountStop = window.ade?.cloud?.phoneAccountStop;
+    const stopCall = async (): Promise<string | null> => {
+      // Stopping a cloud phone through the account server never wakes a resting
+      // cloud computer; fall back to `phoneAccountStop` if a direct stop fails.
+      if (restingPin && phone.id && accountStop) {
+        await accountStop(phone.id);
+      } else {
+        try {
+          await window.ade.cloudPhone.stop(pin);
+        } catch (caught) {
+          if (!phone.id || !accountStop) throw caught;
+          await accountStop(phone.id);
+        }
+      }
+      await readCloudPhoneStatus(pin);
+      onDone();
+      return null;
+    };
     const call = what === "stop"
-      ? window.ade.cloudPhone.stop(pin).then(() => readCloudPhoneStatus(pin)).then(() => { onDone(); return null; })
-      : keepCloudPhoneOn(pin);
+      ? stopCall()
+      : restingPin
+        ? Promise.resolve("This computer is asleep, so it can't keep the phone on.")
+        : keepCloudPhoneOn(pin);
     void call
       .then(setError, (caught: unknown) => setError(caught instanceof Error ? ipcErrorMessage(caught) : String(caught)))
       .finally(() => setBusy(null));

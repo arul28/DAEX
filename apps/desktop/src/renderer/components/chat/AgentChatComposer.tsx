@@ -3653,11 +3653,10 @@ function AgentChatComposerImpl({
     options?: { chipPlacement?: AttachmentChipPlacement; retryPending?: ChatAttachmentPendingImage },
   ) => Promise<void> | void>(() => {});
   const chatRuntimeScope = useChatRuntimeScope();
-  // The chat's ADE Cloud computer rests: what the box writes before a send
-  // stays on this device, so it never wakes the computer. A pasted, dropped
-  // or picked file is kept here until the send copies it there
-  // (`heldChatAttachments.ts`); Up-arrow history skips its stash on the machine.
-  const holdWritesOnDevice = chatRuntimeScope.machineRests && Boolean(sessionId);
+  // The chat's computer rests or is temporarily offline/restarting: hold
+  // pre-send writes and attachments on this device so pasting/typing never
+  // wakes a sleeping cloud computer or hangs 30 s waiting on a dropped link.
+  const holdWritesOnDevice = (chatRuntimeScope.machineRests || (chatRuntimeScope.binding?.kind === "remote" && !chatRuntimeScope.online)) && Boolean(sessionId);
   const attachmentMachineBinding = composerMachineBinding ?? (projectChatPane ? chatRuntimeScope.binding : null);
   const latestComposerMachineBindingRef = useRef(attachmentMachineBinding);
   latestComposerMachineBindingRef.current = attachmentMachineBinding;
@@ -4947,12 +4946,19 @@ function AgentChatComposerImpl({
       return;
     }
     try {
-      // The chat's computer rests: the picture waits here for the send, up to
-      // the ceiling a copy to a resting computer has (the larger one is copied
-      // at once, as before, and refused or fitted there).
-      const heldPath = holdWritesOnDevice && image.data.length <= maxBase64EncodedLength(LEGACY_MAX_CHAT_ATTACHMENT_BYTES)
-        ? holdAttachmentBytes({ data: image.data, filename, mimeType: image.mimeType || null })
-        : null;
+      // The chat's computer rests or is offline: keep pasted images on this device
+      // until Send (never fall through to `saveTempAttachment`, which wakes a
+      // sleeping cloud computer or stalls for 30 s on a dropped link).
+      let heldPath: string | null = null;
+      if (holdWritesOnDevice) {
+        if (image.data.length > maxBase64EncodedLength(LEGACY_MAX_CHAT_ATTACHMENT_BYTES)) {
+          throw new Error("This image is too large to attach while the computer is asleep or offline. Wake it first or paste a smaller image.");
+        }
+        heldPath = holdAttachmentBytes({ data: image.data, filename, mimeType: image.mimeType || null });
+        if (!heldPath) {
+          throw new Error("This image couldn't be staged on this device while the computer is asleep or offline.");
+        }
+      }
       const { path: tempPath } = heldPath
         ? { path: heldPath }
         : await withChatPin(attachmentApiPin, (chatPin) => attachmentApi.saveTempAttachment({

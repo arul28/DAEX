@@ -1823,8 +1823,8 @@ struct WorkNewChatScreen: View {
     guard let key = selectedMachineKey, key != ADECloudMachine.id else { return }
     remoteLanesLoading = true
     defer { remoteLanesLoading = false }
-    // A machine that is not connected is connected now (a pick reconnects it).
-    let live = await machineFleet.connect(machineKey: key)
+    // A machine that is not connected is connected now (reading its lanes never wakes a cloud computer).
+    let live = await machineFleet.connect(machineKey: key, wake: false)
     guard selectedMachineKey == key else { return }
     guard let repo = syncService.remoteLaneRepo(machineKey: key) else {
       errorMessage = "That machine has no checkout of this project."

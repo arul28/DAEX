@@ -277,7 +277,8 @@ type CloudPhoneControl = ReturnType<typeof useCloudPhoneControl>;
  */
 async function stopPhone(api: typeof window.ade.cloudPhone, pin: OpenProjectBinding | null, phoneId: string | null, stranded: boolean): Promise<void> {
   const accountStop = window.ade?.cloud?.phoneAccountStop;
-  if (stranded && phoneId && accountStop) {
+  const restingPin = pin?.kind === "remote" && (pin.targetId.startsWith("cloud-saved:") || pin.targetId.startsWith("ade-cloud:"));
+  if ((stranded || restingPin) && phoneId && accountStop) {
     await accountStop(phoneId);
     return;
   }

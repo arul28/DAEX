@@ -1259,7 +1259,9 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
         if (record.snapshot.phase === "failed") continue;
         void (async () => {
           if (record.targetId) {
-            await deps.connect(record.targetId).catch((error: unknown) => {
+            // Startup resume uses a background connect so it attaches to an
+            // already-running launch box without waking a sleeping computer.
+            await deps.connect(record.targetId, { background: true }).catch((error: unknown) => {
               logger.warn("cloud_lane_launch.resume_connect_failed", { launchId, error: getErrorMessage(error) });
             });
           }

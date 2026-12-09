@@ -183,8 +183,13 @@ export async function stageAttachmentBytesFromFile(args: {
     mimeType = converted.mimeType;
     previewDataUrl = `data:${converted.mimeType};base64,${converted.data}`;
   }
-  const heldPath = args.holdOnDevice ? holdAttachmentBytes({ data, filename, mimeType }) : null;
-  if (heldPath) return { path: heldPath, mimeType, previewDataUrl };
+  if (args.holdOnDevice) {
+    const heldPath = holdAttachmentBytes({ data, filename, mimeType });
+    if (!heldPath) {
+      throw new Error("This file is too large to attach while the computer is asleep or offline. Wake it first or attach a smaller file.");
+    }
+    return { path: heldPath, mimeType, previewDataUrl };
+  }
   const { path } = await withChatPin(args.pin, (chatPin) => (args.api ?? window.ade.agentChat).saveTempAttachment({ data, filename }, chatPin));
   // Kept so a draft that moves to another machine can save it there again.
   rememberDraftAttachmentSource(path, { kind: "bytes", data, filename });

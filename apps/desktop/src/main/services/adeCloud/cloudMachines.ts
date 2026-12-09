@@ -625,7 +625,7 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
       const client = await deps.client();
       if (!client) return { tally: null, error: (await deps.whyNoClient?.()) ?? `${BRAND.CLOUD_NAME} isn't available on this account yet.` };
       try {
-        const wakeStatus = await wakeThroughTransition(client, instanceId, now);
+        const wakeStatus = await wakeThroughTransition(client, instanceId, now, { reason: "user_button" });
         await waitForStartedComputer(instanceId, wakeStatus, () => client.getInstance(instanceId), { now, sleep });
         const ran = await client.exec(instanceId, options.check ? PUSH_WORK_CHECK_COMMAND : PUSH_ALL_WORK_COMMAND, { timeoutMs: PUSH_ALL_WORK_TIMEOUT_MS });
         const tally = ran.exitCode === 0 ? readPushAllTally(ran.stdout) : null;
@@ -642,7 +642,7 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
       const client = await deps.client();
       if (!client) return { ok: false, blocker: null, message: (await deps.whyNoClient?.()) ?? `${BRAND.CLOUD_NAME} isn't available on this account yet.` };
       try {
-        const wakeStatus = await wakeThroughTransition(client, instanceId, now);
+        const wakeStatus = await wakeThroughTransition(client, instanceId, now, { reason: "user_button" });
         await waitForStartedComputer(instanceId, wakeStatus, () => client.getInstance(instanceId), { now, sleep });
         const ran = await client.exec(instanceId, PUSH_ALL_WORK_COMMAND, { timeoutMs: PUSH_ALL_WORK_TIMEOUT_MS });
         const tally = readPushAllTally(ran.stdout);

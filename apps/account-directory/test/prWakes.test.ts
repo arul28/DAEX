@@ -505,16 +505,15 @@ describe("the pull request wake cron", () => {
     ["refused (403)", () => Object.assign(prs.get("acme/web#7")!, { status: 403 })],
     ["moved (a redirect)", () => Object.assign(prs.get("acme/web#7")!, { status: 301, headers: { location: `${GH_API}/repositories/1/pulls/7` } })],
     ["no usable sign-in", () => db.exec("update github_app_grants set state = 'needs_reauth'")],
-  ])("a pull request the sign-in can't read, %s, wakes the computer once, and its next send keeps its own wake", async (_label, arrange) => {
+  ])("a pull request the sign-in can't read, %s, backs off without waking the computer", async (_label, arrange) => {
     await put(LINUX, { watches: [watch()] });
     arrange();
     await tick(NOW);
-    expect(woken.map((wake) => wake.instanceId)).toEqual([LINUX]);
+    expect(woken).toEqual([]);
     expect(db.rows("select unreadable, next_check_at from cloud_pr_wakes")).toEqual([{ unreadable: 1, next_check_at: NOW + 60 * MINUTE }]);
-    // Asleep again: read hourly, never woken again for it.
-    db.exec("update cloud_computers set status = 'sleeping'");
+    // Still asleep: read hourly, never woken for an unreadable PR.
     await tick(NOW + 60 * MINUTE);
-    expect(woken).toHaveLength(1);
+    expect(woken).toEqual([]);
     // The computer sends its list at rest: still unreadable, so the server doesn't watch it.
     expect(await (await put(LINUX, { watches: [watch()] })).json()).toEqual({ watches: 1, serverWatched: false });
     expect(rows()[0]!.unreadable).toBe(1);

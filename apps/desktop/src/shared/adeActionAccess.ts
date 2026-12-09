@@ -23,6 +23,7 @@
 
 import { CLOUD_PHONE_BUILD_ACTIONS, CLOUD_PHONE_SPEND_ACTIONS, CLOUD_PHONE_USER_ONLY_ACTIONS } from "./cloudPhone";
 import { BRAND } from "./brand";
+import type { CloudWakeReason } from "./adeCloud/wakeReason";
 
 export type AdeActionAccess = "read" | "write";
 
@@ -959,6 +960,216 @@ const BACKGROUND_WRITES = new Set<string>([
 
 export function isBackgroundAdeWrite(domain: string, action: string): boolean {
   return BACKGROUND_WRITES.has(`${domain}.${action}`);
+}
+
+/**
+ * Domains whose writes are local UI/focus/presence/telemetry/layout/cloud-control
+ * state and must never wake a sleeping DAEX Cloud computer or keep one awake.
+ */
+const NON_WAKING_CLOUD_DOMAINS = new Set<string>([
+  "attention",
+  "keep_awake",
+  "usage",
+  "analytics",
+  "layout",
+  "tiling_tree",
+  "onboarding",
+  "keybindings",
+  "session",
+  "operation",
+  "cloud",
+]);
+
+/**
+ * Individual write actions (beyond `BACKGROUND_WRITES` and `NON_WAKING_CLOUD_DOMAINS`)
+ * that reflect passive reads with side effects, UI state, draft/attachment prep,
+ * status/sync refreshes, or stop/cancel/dispose cleanups: none of these should
+ * ever wake a sleeping DAEX Cloud computer or reset an awake computer's idle clock.
+ */
+const NON_WAKING_CLOUD_WRITES = new Set<string>([
+  // Account & auth status / cancellation
+  "account.status",
+  "account.pollLogin",
+  "account.pollDeviceLogin",
+  "account.cancelLogin",
+  // Lane housekeeping / passive refreshes / cancellations
+  "lane.portGetLease",
+  "lane.portRelease",
+  "lane.portRecoverOrphans",
+  "lane.refreshSnapshots",
+  "lane.acknowledgeDependencyStatus",
+  "lane.cancelDelete",
+  "lane.cancelGitWrite",
+  // Proxy status / stop
+  "proxy.status",
+  "proxy.stop",
+  "proxy.setDisabled",
+  // PR passive refreshes / syncs
+  "pr.refresh",
+  "pr.syncLanePr",
+  "pr.syncGithubStacks",
+  // Chat drafts, attachments, metadata, cleanup, stops, and dismissals
+  "chat.createDraft",
+  "chat.updateDraft",
+  "chat.deleteDraft",
+  "chat.ensureCtoSession",
+  "chat.releaseChatRuntime",
+  "chat.dismissPendingInput",
+  "chat.clearAsk",
+  "chat.setDeviceSource",
+  "chat.saveTempAttachment",
+  "chat.saveTempAttachmentPart",
+  "chat.copyTempAttachment",
+  "chat.createAttachmentUpload",
+  "chat.updateSession",
+  "chat.dismissSubagentTakeoverPrompt",
+  "chat.endSideChat",
+  "chat.acknowledgeCrossMachineHandoff",
+  "chat.cancelLaunch",
+  "chat.completeLaunchClient",
+  "chat.setParallelLaunchState",
+  "chat.listWebhooks",
+  "chat.holdBackgroundWork",
+  "chat.stopTask",
+  "chat.interrupt",
+  "chat.interruptWithQueueMode",
+  "chat.killDroidWorker",
+  "chat.terminateCodexBackgroundTerminal",
+  "chat.stopCodexRealtime",
+  // AI passive usage / refreshes / cancellations / stops
+  "ai.getCursorAgentUsage",
+  "ai.refreshModelsDev",
+  "ai.antigravitySignInCancel",
+  "ai.cliLoginCancel",
+  "ai.opencodeOAuthCancel",
+  "ai.piLoginCancel",
+  "ai.cursorAuthCancel",
+  "ai.museSettingsClose",
+  "ai.stopCloudAgent",
+  "ai.stopCursorCloudAgentRun",
+  "ai.cancelCursorCloudRun",
+  // CTO passive refreshes / onboarding
+  "cto_state.refreshContext",
+  "cto_state.runProjectScan",
+  "cto_state.completeOnboardingStep",
+  // Account sync / housekeeping
+  "account_settings.sync",
+  "account_vault.sync",
+  "account_vault.pendingKeys",
+  "passwords.sync",
+  "passwords.recordUse",
+  "linear_issue_tracker.fetchIssuesByIds",
+  "linear_issue_tracker.updateViewPreferences",
+  "linear_issue_tracker.markNotification",
+  "storage.runMaintenanceNow",
+  "storage.compressNow",
+  "update.checkForUpdates",
+  "update.dismissInstalledNotice",
+  // File watchers & git decoration refresh (open/close tab lifecycle)
+  "file.watchWorkspace",
+  "file.stopWatching",
+  "file.refreshGitDecorations",
+  // Terminal / PTY layout & disposal
+  "pty.resize",
+  "pty.dispose",
+  "pty.releaseSignInHold",
+  "terminal.resize",
+  "terminal.unwatch",
+  // Work tools passive panel UI & stop
+  "work_tools.show",
+  "work_tools.stopDevServer",
+  // Artifact housekeeping
+  "computer_use_artifacts.ingestSceneSnapshot",
+  "computer_use_artifacts.pruneBrokenArtifacts",
+  "computer_use_artifacts.updateArtifactReview",
+  // Cloud iPhone stop / keepAlive must never wake a sleeping computer
+  "cloud_phone.stop",
+  "cloud_phone.keepAlive",
+  // Simulator / Desktop / Emulator / App Control / Browser passive UI, stops, releases
+  "ios_simulator.deviceStop",
+  "ios_simulator.shutdown",
+  "ios_simulator.closeDevice",
+  "ios_simulator.stopEventLog",
+  "ios_simulator.recordStop",
+  "ios_simulator.deviceLeaseRelease",
+  "ios_simulator.runtimeInstallCancel",
+  "ios_simulator.renderAck",
+  "ios_simulator.renderComplete",
+  "ios_simulator.windowLayout",
+  "mac_desktop.stop",
+  "mac_desktop.releaseWindow",
+  "mac_desktop.returnControl",
+  "mac_desktop.recheckPermissions",
+  "android_emulator.stop",
+  "android_emulator.releaseDevice",
+  "android_emulator.deviceLeaseRelease",
+  "android_emulator.recordStop",
+  "android_emulator.cancelSdkInstall",
+  "android_emulator.renderAck",
+  "android_emulator.renderComplete",
+  "android_emulator.windowLayout",
+  "app_control.stop",
+  "app_control.stopRecording",
+  "app_control.minimizeWindow",
+  "built_in_browser.showPanel",
+  "built_in_browser.setBounds",
+  "built_in_browser.switchTab",
+  "built_in_browser.closeTab",
+  "built_in_browser.endSession",
+  "built_in_browser.stop",
+  "built_in_browser.stopInspect",
+  "built_in_browser.clearSelection",
+  "built_in_browser.stopFindInPage",
+  "built_in_browser.stopRecording",
+  "built_in_browser.detachUserBrowser",
+  // Automations status reads that register endpoints as side effects
+  "automations.webhookList",
+  "automations.webhookGetEndpoint",
+  "automations.refreshWebhookGatewayStatus",
+  "automations.cancelScheduledCleanup",
+  // Provider passive refreshes & cancellations
+  "provider_instances.refresh",
+  "provider_instances.dismissReplaced",
+  "provider_instances.loginCancel",
+  "provider_logins.captureNow",
+]);
+
+/** Actions that represent a person sending a message, answer, or input into a live chat/CLI/shell. */
+const USER_MESSAGE_CLOUD_WRITES = new Set<string>([
+  "chat.sendMessage",
+  "chat.createSessionAndSend",
+  "chat.steer",
+  "chat.editSteer",
+  "chat.moveSteer",
+  "chat.dispatchSteer",
+  "chat.respondToInput",
+  "chat.approveToolUse",
+  "chat.typeIntoCli",
+  "chat.messageSession",
+  "chat.createThreadComment",
+  "chat.recoverTurn",
+  "chat.recoverCodexTurn",
+  "chat.resumeUsageLimitNow",
+  "chat.continueUsageLimitOnAlternate",
+  "chat.answerCopilotShellAuthPrompt",
+  "chat.actOnClaudePluginUi",
+  "pty.write",
+  "pty.sendToSession",
+  "terminal.write",
+]);
+
+/**
+ * Single policy deciding whether an ADE runtime action is allowed to wake a
+ * sleeping DAEX Cloud computer (and count as active work on an awake one).
+ * Returns the explicit `CloudWakeReason`, or `null` when the action must never wake.
+ */
+export function actionWakesCloudComputer(domain: string, action: string): CloudWakeReason | null {
+  if (adeActionAccess(domain, action) !== "write") return null;
+  if (isBackgroundAdeWrite(domain, action)) return null;
+  if (NON_WAKING_CLOUD_DOMAINS.has(domain)) return null;
+  const key = `${domain}.${action}`;
+  if (NON_WAKING_CLOUD_WRITES.has(key)) return null;
+  return USER_MESSAGE_CLOUD_WRITES.has(key) ? "user_message" : "user_command";
 }
 
 /**

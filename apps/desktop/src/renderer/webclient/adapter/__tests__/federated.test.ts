@@ -1073,7 +1073,7 @@ describe("createFederatedWebAdapter", () => {
     }
   });
 
-  it("silently wakes a sleeping ADE Cloud computer when opening a project without a resting repo copy, and surfaces wake failure cleanly", async () => {
+  it("never wakes a sleeping ADE Cloud computer when opening a project without a resting repo copy", async () => {
     const fixture = managerFixture();
     // No git origin on the project -> no resting ADE Cloud repo tab exists.
     delete (fixture.sessions[0]!.projects[0] as { repoOwner?: string }).repoOwner;
@@ -1094,15 +1094,7 @@ describe("createFederatedWebAdapter", () => {
       hostDeviceId: "dev-cloud-no-repo",
       addressCandidates: [],
     };
-    const savedClient = fixture.manager.getClient("machine-a")!;
-    let status = "sleeping";
-    const connectAccountMachine = vi.fn(async () => {
-      status = "running";
-      fixture.sessions[0]!.state = "live";
-      (fixture.manager.getClient as ReturnType<typeof vi.fn>).mockImplementation((id: string) =>
-        id === "machine-a" ? savedClient : null);
-      return { targetId: environment.envId, environment };
-    });
+    const connectAccountMachine = vi.fn(async () => ({ targetId: environment.envId, environment }));
     Object.assign(fixture.manager, {
       listEnvironments: vi.fn(() => [environment]),
       findAccountMachineEnvironment: vi.fn(() => environment),
@@ -1110,7 +1102,7 @@ describe("createFederatedWebAdapter", () => {
       connectAccountMachine,
     });
     const cloudApi = {
-      listComputers: vi.fn(async () => [{ id: "box-no-repo", status, metadata: { ade_machine_key: "cloud-no-repo" } }]),
+      listComputers: vi.fn(async () => [{ id: "box-no-repo", status: "sleeping", metadata: { ade_machine_key: "cloud-no-repo" } }]),
       wake: vi.fn(async () => undefined),
     };
     const cloudAccount = {
@@ -1126,38 +1118,15 @@ describe("createFederatedWebAdapter", () => {
     const federated = createFederatedWebAdapter({
       manager: fixture.manager,
       accountClient: cloudAccount,
-      accountKey: "sleeping-cloud-silent-wake",
+      accountKey: "sleeping-cloud-no-silent-wake",
       fallbackClient: fixture.fallbackClient,
     });
 
     const binding = await federated.openProject("machine-a", "project-machine-a");
-    expect(cloudWake.wake).toHaveBeenCalledTimes(1);
-    expect(connectAccountMachine).toHaveBeenCalledTimes(1);
-    expect(binding.targetId).toBe("machine-a");
+    expect(cloudWake.wake).not.toHaveBeenCalled();
+    expect(connectAccountMachine).not.toHaveBeenCalled();
+    expect(binding.targetId).toBe(ADE_CLOUD_MACHINE_ID);
     federated.dispose();
-
-    // If the wake fails, surface the real wake error instead of "computer is asleep".
-    const failFixture = managerFixture();
-    delete (failFixture.sessions[0]!.projects[0] as { repoOwner?: string }).repoOwner;
-    delete (failFixture.sessions[0]!.projects[0] as { repoName?: string }).repoName;
-    failFixture.sessions[0]!.state = "idle" as "live";
-    failFixture.disconnect("machine-a");
-    status = "sleeping";
-    Object.assign(failFixture.manager, {
-      listEnvironments: vi.fn(() => [environment]),
-      findAccountMachineEnvironment: vi.fn(() => environment),
-      acceptUserConnect: vi.fn(),
-      connectAccountMachine: vi.fn(async () => { throw new Error("Host unreachable"); }),
-    });
-    cloudWake.wake.mockRejectedValueOnce(new Error("Out of cloud credits"));
-    const failing = createFederatedWebAdapter({
-      manager: failFixture.manager,
-      accountClient: cloudAccount,
-      accountKey: "sleeping-cloud-wake-fail",
-      fallbackClient: failFixture.fallbackClient,
-    });
-    await expect(failing.openProject("machine-a", "project-machine-a")).rejects.toThrow(/Out of cloud credits/);
-    failing.dispose();
   });
 
   // A scout's chat lives on its home only: a call names that machine and goes

@@ -62,6 +62,11 @@ import {
   cloudLaneColorOf,
 } from "../../../../account-directory/src/cloud/contract";
 import type { CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
+import {
+  ROUTINE_EVENT_FILTERS_PER_TOPIC,
+  routineEventFilterFromTrigger,
+  type RoutineEventFilter,
+} from "../../../../desktop/src/shared/routineEventFilter";
 import { buildCloudMentionSnapshot } from "../../../../desktop/src/shared/cloudMentionSnapshot";
 import { normalizeGitRemoteIdentity } from "../../../../desktop/src/shared/crossMachineHandoff";
 import type { FilesQuickOpenItem } from "../../../../desktop/src/shared/types/files";
@@ -185,6 +190,8 @@ type RestSaveState = {
   capsules: Record<string, string>;
   /** The event-wake topics the server holds for this computer, sorted; null before the first write. */
   eventWakes?: string[] | null;
+  /** Serialized digest of `{ topics, filters }` last sent to `putEventWakes`. */
+  eventWakesDigest?: string | null;
   /** How many PR watches the server holds for this computer, as last sent; null before the first send or after a failed one. */
   prWakes?: number | null;
   /** Subagent copy id → the mark of what was saved (message count and last message id). */
@@ -514,39 +521,125 @@ const MAX_EVENT_WAKE_TOPICS = 20;
 const TOPIC_ID = /^[A-Za-z0-9_.:-]{1,200}$/;
 
 /**
- * The event topics this computer acts on (CONTRACTS 3.3; topic names in
- * `CloudEventWakesRequest`): `linear-org:<id>` for a workspace a rule or the
- * Linear agent here wants events from, `linear-account:<user>` when the
- * Linear agent runs here, `hooks-account:<user>` when a webhook automation
- * here is registered with the relay. Sorted, with no repeats.
+ * The event topics and per-topic filters this computer acts on while resting
+ * (CONTRACTS 3.3; topic names in `CloudEventWakesRequest`):
+ * - `linear-org:<id>` only when an enabled local (`runsHere !== false`)
+ *   `linear.*` automation rule runs here, with its `RoutineEventFilter[]` so
+ *   unmatched workspace noise never wakes this computer (linked lanes alone
+ *   never subscribe).
+ * - `linear-account:<user>` only when an enabled local `linear.agent_*` rule
+ *   runs here (relay sends no facts on this topic because it is already routed
+ *   to the delegating user).
+ * - `hooks-account:<user>` only when an enabled local `webhook` rule uses a
+ *   relay-registered `hook_id`, with its per-hook `RoutineEventFilter[]` so
+ *   other hooks or non-matching payloads never wake this computer.
  */
-export function eventWakeTopics(runtimes: readonly AdeRuntime[], userId: string | null): string[] {
+export function eventWakeSubscriptions(
+  runtimes: readonly AdeRuntime[],
+  userId: string | null,
+): { topics: string[]; filters: Record<string, RoutineEventFilter[]> } {
   const topics = new Set<string>();
+  const topicFilters = new Map<string, RoutineEventFilter[] | "unfiltered">();
   const ownUser = userId && TOPIC_ID.test(userId) ? userId : null;
+
+  const recordFilters = (topic: string, triggers: ReadonlyArray<Parameters<typeof routineEventFilterFromTrigger>[0]>) => {
+    const existing = topicFilters.get(topic);
+    if (existing === "unfiltered") return;
+    const list: RoutineEventFilter[] = existing ?? [];
+    const seen = new Set(list.map((entry) => JSON.stringify(entry)));
+    for (const trigger of triggers) {
+      const filter = routineEventFilterFromTrigger(trigger);
+      if (!filter) {
+        topicFilters.set(topic, "unfiltered");
+        return;
+      }
+      const key = JSON.stringify(filter);
+      if (!seen.has(key)) {
+        seen.add(key);
+        list.push(filter);
+      }
+      if (list.length > ROUTINE_EVENT_FILTERS_PER_TOPIC) {
+        topicFilters.set(topic, "unfiltered");
+        return;
+      }
+    }
+    topicFilters.set(topic, list);
+  };
+
   for (const runtime of runtimes) {
+    let enabledLocalRules: Array<{ enabled?: boolean; runsHere?: boolean; triggers?: ReadonlyArray<Parameters<typeof routineEventFilterFromTrigger>[0]> }> = [];
+    try {
+      const rawRules = runtime.automationService?.listRules?.() ?? runtime.automationService?.list?.() ?? [];
+      enabledLocalRules = rawRules.filter((rule) => rule.enabled !== false && rule.runsHere !== false);
+    } catch {
+      enabledLocalRules = [];
+    }
+
     try {
       const linear = runtime.linearIngressService;
       const organizationId = linear?.getStatus().organizationId ?? null;
-      if (linear && organizationId && TOPIC_ID.test(organizationId) && linear.wantsEvents()) {
-        topics.add(`linear-org:${organizationId}`);
-        if (ownUser && runtime.linearAgentRuntime) topics.add(`linear-account:${ownUser}`);
+      if (linear && organizationId && TOPIC_ID.test(organizationId)) {
+        const linearTriggers = enabledLocalRules.flatMap((rule) =>
+          (rule.triggers ?? []).filter((trigger) => typeof trigger?.type === "string" && trigger.type.startsWith("linear.")),
+        );
+        if (linearTriggers.length > 0) {
+          const orgTopic = `linear-org:${organizationId}`;
+          topics.add(orgTopic);
+          recordFilters(orgTopic, linearTriggers);
+          const hasAgentRule = linearTriggers.some((trigger) => trigger.type.startsWith("linear.agent_"));
+          if (ownUser && runtime.linearAgentRuntime && hasAgentRule) {
+            // `linear-account:` carries no facts from the relay (it is already routed
+            // to this user's delegated agent session), so it stays unfiltered.
+            topics.add(`linear-account:${ownUser}`);
+            topicFilters.set(`linear-account:${ownUser}`, "unfiltered");
+          }
+        }
       }
     } catch {
       // A Linear status that can't be read asks for no wake.
     }
-    try {
-      const hook = ownUser
-        ? runtime.db.get<{ found: number }>(
-            "select 1 as found from automation_webhook_hooks where project_id = ? and relay_registered_at is not null limit 1",
-            [runtime.projectId],
-          )
-        : null;
-      if (hook) topics.add(`hooks-account:${ownUser}`);
-    } catch {
-      // No webhook table yet: no hook to wake for.
+
+    if (ownUser) {
+      try {
+        const rows = runtime.db.all<{ hook_id: string }>(
+          "select hook_id from automation_webhook_hooks where project_id = ? and relay_registered_at is not null",
+          [runtime.projectId],
+        );
+        const registeredHooks = new Set(rows.map((row) => row.hook_id).filter(Boolean));
+        if (registeredHooks.size > 0) {
+          const webhookTriggers = enabledLocalRules.flatMap((rule) =>
+            (rule.triggers ?? []).filter((trigger) =>
+              trigger?.type === "webhook"
+              && typeof trigger.webhook?.hookId === "string"
+              && registeredHooks.has(trigger.webhook.hookId),
+            ),
+          );
+          if (webhookTriggers.length > 0) {
+            const hookTopic = `hooks-account:${ownUser}`;
+            topics.add(hookTopic);
+            recordFilters(hookTopic, webhookTriggers);
+          }
+        }
+      } catch {
+        // No webhook table yet: no hook to wake for.
+      }
     }
   }
-  return [...topics].sort().slice(0, MAX_EVENT_WAKE_TOPICS);
+
+  const sortedTopics = [...topics].sort().slice(0, MAX_EVENT_WAKE_TOPICS);
+  const filters: Record<string, RoutineEventFilter[]> = {};
+  for (const topic of sortedTopics) {
+    const entry = topicFilters.get(topic);
+    if (Array.isArray(entry) && entry.length > 0) {
+      filters[topic] = entry;
+    }
+  }
+  return { topics: sortedTopics, filters };
+}
+
+/** Sorted topic names only, kept for callers and tests that inspect the topic list. */
+export function eventWakeTopics(runtimes: readonly AdeRuntime[], userId: string | null): string[] {
+  return eventWakeSubscriptions(runtimes, userId).topics;
 }
 
 /** Runs `tasks` at most `limit` at a time; a task started after `deadline` is skipped. */
@@ -1035,17 +1128,20 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
     if (proof.counts.sent > 0) report.proofs = proof.counts.sent;
     // 5. The events that wake this computer at rest: a Linear workspace or webhook a rule here acts on.
     if (idle()) {
-      const topics = eventWakeTopics(runtimes, deps.accountUserId());
-      const same = state.eventWakes != null && state.eventWakes.join("\n") === topics.join("\n");
+      const { topics, filters } = eventWakeSubscriptions(runtimes, deps.accountUserId());
+      const digest = JSON.stringify({ topics, filters });
+      const same = state.eventWakesDigest === digest;
       if (!same) {
         try {
           // An older server (null) has no event wakes: it is not asked again for the same list.
-          await api.putEventWakes(instanceId, topics);
+          await api.putEventWakes(instanceId, topics, filters);
           state.eventWakes = topics;
+          state.eventWakesDigest = digest;
         } catch (error) {
           // The server may have stored part of the list (a Linear workspace it couldn't match yet),
           // so no list counts as sent: the next rest sends this one, or an earlier one, again.
           state.eventWakes = null;
+          state.eventWakesDigest = null;
           logger.warn("cloud.rest_save_event_wakes_failed", { error: errorText(error) });
         }
       }

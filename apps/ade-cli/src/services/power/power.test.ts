@@ -19,6 +19,7 @@ vi.mock("node:child_process", async (importOriginal) => {
 });
 
 import type { MachinePower } from "../../../../desktop/src/shared/types/power";
+import { parseDarwinPsOutput, readDarwinPtyForeground } from "../../../../desktop/src/main/services/pty/procForeground";
 import {
   createMachinePowerMonitor,
   type MachinePowerEvent,
@@ -888,11 +889,15 @@ describe("createBrainKeepAwakeService", () => {
 
 describe("what another client's call counts as on a cloud computer", () => {
   it.each([
-    ["a desktop watches a screen", "work_tools", "noteWatching", "work"],
-    ["a phone or the web watches a screen", "workTools", "noteWatching", "work"],
-    ["a phone polls the tools", "workTools", "getLaneState", null],
-  ])("%s", (_name, domain, action, kind) => {
-    expect(cloudRemoteUseKind(domain, action, {})).toBe(kind);
+    ["a desktop drives a live desktop screen", "work_tools", "noteWatching", { tool: "desktop" }, "work"],
+    ["a phone or the web drives a live browser preview", "workTools", "noteWatching", { tool: "browser" }, "work"],
+    ["a desktop leaves the Files pane open", "work_tools", "noteWatching", { tool: "files" }, null],
+    ["a desktop leaves the Git pane open", "work_tools", "noteWatching", { tool: "git" }, null],
+    ["a desktop leaves the Terminal pane open", "work_tools", "noteWatching", { tool: "terminal" }, null],
+    ["an unnamed tool ping does not keep awake", "workTools", "noteWatching", {}, null],
+    ["a phone polls the tools", "workTools", "getLaneState", {}, null],
+  ])("%s", (_name, domain, action, args, kind) => {
+    expect(cloudRemoteUseKind(domain, action, args)).toBe(kind);
   });
 });
 
@@ -955,6 +960,11 @@ describe("cloud keep awake", () => {
       busy = "throws";
       await keepAwake.tick();
       expect(pinged).toHaveLength(4);
+      // Bounded consecutive readBusy error cap: holds through 2 failures, then releases on the 3rd.
+      await keepAwake.tick();
+      expect(pinged).toHaveLength(5);
+      await keepAwake.tick();
+      expect(pinged).toHaveLength(5);
     } finally {
       keepAwake.dispose();
       fs.rmSync(home, { recursive: true, force: true });
@@ -1023,7 +1033,7 @@ describe("cloud keep awake", () => {
   // Typing from any client keeps an awake computer up, so it never sleeps
   // under someone writing a reply; a client that never stops sending typing
   // (a stuck key, a bug) must not bill the account all day.
-  it("sleeps three minutes after the last keystroke, stops counting typing 20 minutes after the last real work, and never reports typing as work", async () => {
+  it("sleeps three minutes after the last keystroke, stops counting typing 5 minutes after the last real work, and never reports typing as work", async () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cloud-typing-"));
     const minute = 60_000;
     let clock = 1_000_000;
@@ -1050,8 +1060,8 @@ describe("cloud keep awake", () => {
       const workEnded = clock;
       turnRunning = false;
 
-      // Typing a reply for 10 minutes: never asked to sleep.
-      for (let i = 0; i < 10; i += 1) {
+      // Typing a reply for 4 minutes (within the 5-minute cap): never asked to sleep.
+      for (let i = 0; i < 4; i += 1) {
         clock += minute;
         expect(keepAwake.noteTyping()).toBe(true);
         await keepAwake.tick();
@@ -1076,16 +1086,16 @@ describe("cloud keep awake", () => {
       const sentAt = clock;
       turnRunning = false;
 
-      // Typing that never stops counts only until 20 minutes after that work.
-      for (let i = 0; i < 30 && askedAt.length === 1; i += 1) {
+      // Typing that never stops counts only until 5 minutes after that work.
+      for (let i = 0; i < 15 && askedAt.length === 1; i += 1) {
         clock += minute;
         keepAwake.noteTyping();
         await keepAwake.tick();
       }
       expect(keepAwake.noteTyping()).toBe(false);
       expect(askedAt).toHaveLength(2);
-      expect(askedAt[1]).toBeGreaterThan(sentAt + 20 * minute);
-      expect(askedAt[1]).toBeLessThanOrEqual(sentAt + 25 * minute);
+      expect(askedAt[1]).toBeGreaterThan(sentAt + 5 * minute);
+      expect(askedAt[1]).toBeLessThanOrEqual(sentAt + 10 * minute);
       // Each rest reports the turn that ran, not the typing after it.
       expect(reportedWorkAt).toEqual([workEnded, sentAt]);
     } finally {
@@ -2687,16 +2697,156 @@ describe("cloud Mac drive care", () => {
 describe("prWatchRestWakeAfterMs", () => {
   const running = [{ checksPending: true }];
   const quiet = [{ checksPending: false }];
-  // A list that could not be read is unknown, not empty: the computer must not sleep unwatched.
+  // Blind self-wake PR polling is disabled; resting PR watches rely on server-side ETag checks.
   it.each([
     ["no watches", { watches: [], serverWatched: false, onMac: false }, null],
     ["the server watches them", { watches: running, serverWatched: true, onMac: false }, null],
-    ["CI running", { watches: running, serverWatched: false, onMac: false }, CLOUD_PR_WATCH_REST_WAKE_PENDING_MS],
-    ["no CI running", { watches: quiet, serverWatched: false, onMac: false }, CLOUD_PR_WATCH_REST_WAKE_MS],
-    ["on a Mac", { watches: running, serverWatched: false, onMac: true }, CLOUD_MAC_PR_WATCH_REST_WAKE_MS],
-    ["a failed read with nothing read", { watches: [], readFailed: true, serverWatched: false, onMac: false }, CLOUD_PR_WATCH_REST_WAKE_MS],
-    ["a failed read on a Mac", { watches: [], readFailed: true, serverWatched: false, onMac: true }, CLOUD_MAC_PR_WATCH_REST_WAKE_MS],
+    ["CI running", { watches: running, serverWatched: false, onMac: false }, null],
+    ["no CI running", { watches: quiet, serverWatched: false, onMac: false }, null],
+    ["on a Mac", { watches: running, serverWatched: false, onMac: true }, null],
+    ["a failed read with nothing read", { watches: [], readFailed: true, serverWatched: false, onMac: false }, null],
+    ["a failed read on a Mac", { watches: [], readFailed: true, serverWatched: false, onMac: true }, null],
   ])("%s", (_label, args, expected) => {
     expect(prWatchRestWakeAfterMs(args)).toBe(expected);
+  });
+});
+
+describe("macOS PTY foreground detection (parseDarwinPsOutput / readDarwinPtyForeground)", () => {
+  it("detects an idle macOS shell at prompt vs a foreground running command so Cloud Macs can sleep", () => {
+    const idleSnap = parseDarwinPsOutput([
+      "  100     1   100   100 Ss   -zsh",
+      "  101   100   101   100 Z    (sleep)",
+    ].join("\n"));
+    expect(readDarwinPtyForeground(100, idleSnap)).toEqual({ atPrompt: true, name: null, args: null });
+
+    const busySnap = parseDarwinPsOutput([
+      "  200     1   200   205 Ss   /bin/zsh",
+      "  205   200   205   205 S+   /usr/bin/env xcodebuild test",
+    ].join("\n"));
+    expect(readDarwinPtyForeground(200, busySnap)).toEqual({
+      atPrompt: false,
+      name: "env",
+      args: ["/usr/bin/env", "xcodebuild", "test"],
+    });
+  });
+});
+
+describe("cloud disk auto-grow recovery and proactive cache pruning", () => {
+  const GB = 1024 ** 3;
+  const disk = (free: number, total: number) => ({ bsize: 4096, blocks: (total * GB) / 4096, bavail: (free * GB) / 4096 }) as fs.StatsFs;
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("recovers from ENOSPC on disk-grow state write by freeing its emergency reserve and still grows", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cloud-disk-enospc-"));
+    try {
+      const reserveFile = path.join(home, "cloud", "disk-grow-reserve.bin");
+      fs.mkdirSync(path.dirname(reserveFile), { recursive: true });
+      fs.writeFileSync(reserveFile, Buffer.alloc(4096));
+      vi.spyOn(fs, "statfsSync").mockReturnValue(disk(0.01, 12));
+      const realWrite = fs.writeFileSync;
+      let threwOnce = false;
+      vi.spyOn(fs, "writeFileSync").mockImplementation((target, data, options) => {
+        if (!threwOnce && String(target).includes("disk-grow.json") && fs.existsSync(reserveFile)) {
+          threwOnce = true;
+          const err = new Error("ENOSPC: no space left on device, write") as NodeJS.ErrnoException;
+          err.code = "ENOSPC";
+          throw err;
+        }
+        return realWrite(target as fs.PathOrFileDescriptor, data as string | NodeJS.ArrayBufferView, options as fs.WriteFileOptions);
+      });
+      const resizeInstance = vi.fn(async () => "running");
+      const client = {
+        getInstance: async () => ({ id: "i-1", type: "vm", resources: { cpu: 4, memory: 8, disk: 12 }, metadata: {} }),
+        getAccount: async () => ({ plan: "paid", rules: "paid", planId: "max", catalog: cloudCatalogOf(null) }),
+        resizeInstance,
+        patchMetadata: async () => undefined,
+        setInstanceMetadata: async () => undefined,
+      };
+      const grower = createCloudDiskGrower({ instanceId: "i-1", client: async () => client as never, path: home, adeHome: home });
+
+      const grew = await grower.growIfNeeded(() => true);
+
+      expect(threwOnce).toBe(true);
+      expect(fs.existsSync(reserveFile)).toBe(false);
+      expect(grew).toBe(true);
+      expect(resizeInstance).toHaveBeenCalledWith("i-1", { cpu: 4, memory: 8, disk: 16 }, { computerIdle: true, origin: "auto" });
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("prunes safe caches before requesting a restart-grow and skips restart when headroom is restored", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cloud-disk-prune-"));
+    try {
+      const statfs = vi.spyOn(fs, "statfsSync").mockReturnValue(disk(1.0, 12));
+      const resizeInstance = vi.fn(async () => "running");
+      const clearCaches = vi.fn(async () => {
+        // Clearing 1.9 GB of npm/build caches restores normal headroom (> 20% free).
+        statfs.mockReturnValue(disk(2.9, 12));
+        return { freedGb: 1.9 };
+      });
+      const client = {
+        getInstance: async () => ({ id: "i-1", type: "vm", resources: { cpu: 4, memory: 8, disk: 12 }, metadata: {} }),
+        getAccount: async () => ({ plan: "paid", rules: "paid", planId: "max", catalog: cloudCatalogOf(null) }),
+        resizeInstance,
+        patchMetadata: async () => undefined,
+        setInstanceMetadata: async () => undefined,
+      };
+      const grower = createCloudDiskGrower({
+        instanceId: "i-1",
+        client: async () => client as never,
+        path: home,
+        adeHome: home,
+        clearCaches,
+      });
+
+      const grew = await grower.growIfNeeded(() => true);
+
+      expect(clearCaches).toHaveBeenCalledTimes(1);
+      expect(grew).toBe(false);
+      expect(resizeInstance).not.toHaveBeenCalled();
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("grows at exhausted pressure even while auto-resumable chat/typing is active, while still blocking terminals", async () => {
+    const adeHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cloud-exhausted-"));
+    try {
+      let currentBusy: { busy: boolean; reasons: string[]; waitingOnPerson?: boolean } = {
+        busy: true,
+        reasons: ["chat", "in_use"],
+        waitingOnPerson: false,
+      };
+      const growDiskIfNeeded = vi.fn(async (stillIdle: () => boolean | Promise<boolean>) => await stillIdle());
+      const pruneDiskCachesIfNeeded = vi.fn(async () => false);
+      const keepAwake = createCloudKeepAwake({
+        env: { ADE_CLOUD_INSTANCE_ID: "thisbox001" },
+        adeHome,
+        readBusy: async () => currentBusy,
+        diskGrowUrgency: () => "exhausted",
+        growDiskIfNeeded,
+        pruneDiskCachesIfNeeded,
+        intervalMs: 60_000,
+        now: () => 1_700_000_000_000,
+      });
+
+      // Interactive terminal blocks both automatic restart and cache pruning (may be mid-install/build).
+      currentBusy = { busy: true, reasons: ["chat", "terminal"], waitingOnPerson: false };
+      await keepAwake.tick();
+      expect(growDiskIfNeeded).not.toHaveBeenCalled();
+      expect(pruneDiskCachesIfNeeded).not.toHaveBeenCalled();
+
+      // Auto-resumable chat + user typing allows both cache pruning and exhausted disk recovery grow.
+      currentBusy = { busy: true, reasons: ["chat", "in_use"], waitingOnPerson: false };
+      await keepAwake.noteUse();
+      expect(pruneDiskCachesIfNeeded).toHaveBeenCalledTimes(1);
+      expect(growDiskIfNeeded).toHaveBeenCalledTimes(1);
+    } finally {
+      fs.rmSync(adeHome, { recursive: true, force: true });
+    }
   });
 });

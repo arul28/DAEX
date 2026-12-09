@@ -676,7 +676,7 @@ export async function commandStartsComputer(steps: ReadonlyArray<{
     try {
       return machineCallStartsComputer(step.method, step.params({}));
     } catch {
-      return true;
+      return false;
     }
   });
 }

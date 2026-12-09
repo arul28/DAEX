@@ -206,7 +206,7 @@ extension WorkRootListScreen {
       return
     }
     // The saved copy of an ADE Cloud CLI or shell opens read-only, as on the phone.
-    if let copy = CloudAtRestStore.shared.session(rowId: session.id) {
+    if let copy = restingCloudSessionCopyRow(session: session, sessionId: session.id, laneId: session.laneId) {
       cloudSessionCopyRow = copy
       return
     }

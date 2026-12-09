@@ -703,7 +703,8 @@ extension SyncService {
           // each round costs one list read, not a second start.
           guard case .failed(let message) = await self.wakeCloudMachineThroughServer(
             machineKey: accountKey,
-            name: name ?? "the \(Brand.cloudName) computer"
+            name: name ?? "the \(Brand.cloudName) computer",
+            reason: .userMessage
           ) else {
             // Listed awake or coming up: a freeze that ended keeps no link of
             // its own coming back on the backoff, so the round tries it now.

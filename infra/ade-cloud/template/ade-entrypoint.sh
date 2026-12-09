@@ -19,9 +19,30 @@ if [ "${1:-}" = "--root-setup" ]; then
   if [ -c /dev/kvm ]; then
     chgrp node /dev/kvm 2>/dev/null && chmod g+rw /dev/kvm 2>/dev/null || true
   fi
-  command -v dockerd >/dev/null 2>&1 || exit 0
   [ "$(uname -r)" = "4.4.0" ] && exit 0
   dmesg 2>/dev/null | grep -qi gvisor && exit 0
+  # Enable compressed in-RAM swap (zram, 50% of MemTotal) on VMs so spiky builds
+  # (tsc, eslint, vite) don't get OOM-killed on 8 GB VMs without consuming billed
+  # persistent disk space or bloating snapshots.
+  if [ "$(awk 'NR>1 {c++} END {print c+0}' /proc/swaps 2>/dev/null)" = "0" ] && modprobe zram num_devices=1 2>/dev/null; then
+    PATH="$PATH:/usr/sbin:/sbin"
+    mem_kb=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null)
+    if [ -n "$mem_kb" ] && [ "$mem_kb" -gt 0 ] && [ -w /sys/block/zram0/disksize ]; then
+      zram_bytes=$(( mem_kb * 512 ))
+      if [ -w /sys/block/zram0/comp_algorithm ]; then
+        if grep -qw zstd /sys/block/zram0/comp_algorithm 2>/dev/null; then
+          echo zstd > /sys/block/zram0/comp_algorithm 2>/dev/null || true
+        elif grep -qw lz4 /sys/block/zram0/comp_algorithm 2>/dev/null; then
+          echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null || true
+        fi
+      fi
+      echo "$zram_bytes" > /sys/block/zram0/disksize 2>/dev/null \
+        && mkswap /dev/zram0 >/dev/null 2>&1 \
+        && swapon -p 100 /dev/zram0 2>/dev/null \
+        && sysctl -q -w vm.swappiness=60 vm.page-cluster=0 2>/dev/null || true
+    fi
+  fi
+  command -v dockerd >/dev/null 2>&1 || exit 0
   # A socket can outlive a daemon that died; only a live one counts.
   pgrep -x dockerd >/dev/null 2>&1 && exit 0
   # the provider's VM kernel ships netfilter as modules, unloaded: without them
@@ -67,6 +88,30 @@ export IS_SANDBOX=1
 export ADE_SUSPEND_GAP_TICK_MS=1000
 mkdir -p "$ADE_HOME/sock" "$ADE_HOME/logs" "$ADE_HOME/ready"
 sudo -n /usr/local/bin/ade-entrypoint.sh --root-setup 2>/dev/null || true
+# Default Node.js heap cap sized to this cloud box's RAM + swap (including zram)
+# so Node builds (vite, next, tsc, vitest, eslint) in any user project run GC
+# before the memory guard kills them. Explicit CLI flags or user NODE_OPTIONS win.
+case " ${NODE_OPTIONS:-} " in
+  *"--max-old-space-size"*) ;;
+  *)
+    ade_node_heap_mb=$(awk '
+      /^MemTotal:/ { mem = int($2 / 1024) }
+      /^SwapTotal:/ { swap = int($2 / 1024) }
+      END {
+        if (mem > 0) {
+          cap = int(mem * 0.58 + swap * 0.45)
+          if (cap < 1536) cap = 1536
+          if (cap > 8192) cap = 8192
+          print cap
+        }
+      }
+    ' /proc/meminfo 2>/dev/null)
+    if [ -n "$ade_node_heap_mb" ]; then
+      export NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--max-old-space-size=$ade_node_heap_mb"
+    fi
+    unset ade_node_heap_mb
+    ;;
+esac
 # The Android SDK the image ships (used on a VM; a box has no /dev/kvm). Set
 # here, in the brain's own environment, so the Android tool finds it.
 if [ -d /opt/android-sdk/platform-tools ]; then
