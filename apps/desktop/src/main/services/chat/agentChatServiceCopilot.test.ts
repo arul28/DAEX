@@ -634,10 +634,6 @@ describe("copilot chat runtime", () => {
     expect(captured[0]!.title).not.toContain("login bug");
   });
 
-  // A command's password prompt (`onShellAuthenticationRequest`). Copilot
-  // promises the answer reaches only the program that asked; DAEX must keep
-  // that promise: the password goes back to the worker and nowhere else, not
-  // into a chat event, the transcript, the chat's saved state or a log line.
   it("lets a Copilot background compaction finish after its turn instead of calling it failed", async () => {
     const events: AgentChatEventEnvelope[] = [];
     const harness = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
@@ -671,6 +667,39 @@ describe("copilot chat runtime", () => {
     await waitFor(() => compactions("bg-1").length === 2);
     expect(compactions("bg-1")[1]).toMatchObject({ state: "completed", turnId, postTokens: 3000 });
 
+    // The SDK marks the attempt id optional: one without it still ends on its
+    // own turn, which also names it.
+    pooled.send.mockImplementation(async (chatId: string) => {
+      queueMicrotask(() => {
+        pooled.bridge.onEvent?.(chatId, { type: "session.compaction_start", data: { trigger: "threshold" } });
+        pooled.bridge.onEvent?.(chatId, { type: "session.idle", data: {} });
+      });
+      return "copilot-message-unnamed";
+    });
+    await harness.service.sendMessage({ sessionId: session.id, text: "once more" });
+    await waitFor(() => dones().length === 3);
+    const unnamedTurn = (dones()[2]!.event as { turnId: string }).turnId;
+    const unnamed = () => compactions(unnamedTurn);
+    pooled.bridge.onEvent?.(session.id, { type: "session.compaction_complete", data: { success: true, outcome: "applied", trigger: "threshold" } });
+    await waitFor(() => unnamed().length === 2);
+    expect(unnamed().map((event) => [event.state, event.turnId])).toEqual([["started", unnamedTurn], ["completed", unnamedTurn]]);
+
+    // Copilot reports a cancel and "nothing to compact" as success: false too.
+    // Only a real failure is one, with a warning.
+    const warnings = () => events.filter((envelope) => {
+      const event = envelope.event as Record<string, unknown>;
+      return event.type === "system_notice" && String(event.message).startsWith("Copilot could not compact");
+    }).length;
+    const ends = [
+      { compactionAttemptId: "bg-cancel", success: false, outcome: "cancelled", outcomeReason: "host_cancelled", error: "Compaction Cancelled" },
+      { compactionAttemptId: "bg-empty", success: false, outcome: "not_applicable", outcomeReason: "nothing_to_compact", error: "Nothing to compact." },
+      { compactionAttemptId: "bg-deadline", success: false, outcome: "failed", failureReason: "compaction_deadline", error: "summarizer exceeded its deadline" },
+    ];
+    for (const data of ends) pooled.bridge.onEvent?.(session.id, { type: "session.compaction_complete", data: { trigger: "threshold", ...data } });
+    await waitFor(() => compactions("bg-deadline").length === 1);
+    expect(ends.map((data) => compactions(data.compactionAttemptId)[0]?.failReason)).toEqual(["interrupted", "nothing_to_compact", "timed_out"]);
+    expect(warnings()).toBe(1);
+
     // One still open when the worker goes away closes quietly, not as a failure.
     pooled.send.mockImplementation(async (chatId: string) => {
       queueMicrotask(() => {
@@ -680,12 +709,16 @@ describe("copilot chat runtime", () => {
       return "copilot-message-3";
     });
     await harness.service.sendMessage({ sessionId: session.id, text: "and more" });
-    await waitFor(() => dones().length === 3);
+    await waitFor(() => dones().length === 4);
     pooled.bridge.onWorkerExit(session.id, new Error("worker crashed"));
     await waitFor(() => compactions("bg-2").length === 2);
     expect(compactions("bg-2")[1]).toMatchObject({ state: "failed", failReason: "interrupted" });
   });
 
+  // A command's password prompt (`onShellAuthenticationRequest`). Copilot
+  // promises the answer reaches only the program that asked; DAEX must keep
+  // that promise: the password goes back to the worker and nowhere else, not
+  // into a chat event, the transcript, the chat's saved state or a log line.
   it("hands a shell password to Copilot and writes it nowhere else", async () => {
     // A fake password, built at runtime so a secret scanner does not read the
     // fixture as a key.

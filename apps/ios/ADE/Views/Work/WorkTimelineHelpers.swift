@@ -2584,16 +2584,10 @@ private func workTurnFoldRow(for entry: WorkTimelineEntry) -> WorkTurnFoldFacts 
   }
 }
 
-/// Desktop `isQuietCompactionEnd`: a Stop or "nothing to compact yet" is not a failure.
+/// A compaction that failed for a reason the person should see (not a quiet end).
 private func workContextCompactCardFailedLoudly(_ body: String?) -> Bool {
-  guard let body else { return false }
-  let header = workCompactSummaryHeader(body).components(separatedBy: "\n")
-  func field(_ key: String) -> String? {
-    header.first(where: { $0.hasPrefix(key + ":") }).map { String($0.dropFirst(key.count + 1)) }
-  }
-  guard field("state") == "failed" else { return false }
-  let reason = field("failReason")
-  return reason != "interrupted" && reason != "nothing_to_compact"
+  guard let body, workCompactSummaryField(body, "state") == "failed" else { return false }
+  return !workCompactionEndIsQuiet(workCompactSummaryField(body, "failReason"))
 }
 
 /// Distinct subagents a row shows (desktop `subagentIdentity`).

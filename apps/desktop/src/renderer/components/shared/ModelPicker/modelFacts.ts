@@ -117,6 +117,21 @@ export function formatTokenCount(tokens: number | undefined): string | null {
   return String(tokens);
 }
 
+/** A Copilot context window's chip label: its size, or a word when the size is unknown. */
+export function copilotContextTierLabel(
+  tier: "default" | "long_context",
+  windows: { contextWindow?: number | null; longContextWindow?: number | null },
+): string {
+  return tier === "long_context"
+    ? formatTokenCount(windows.longContextWindow ?? undefined) ?? "Long"
+    : formatTokenCount(windows.contextWindow ?? undefined) ?? "Default";
+}
+
+/** The chip is a toggle between the two windows. */
+export function toggledCopilotContextTier(tier: "default" | "long_context"): "default" | "long_context" {
+  return tier === "long_context" ? "default" : "long_context";
+}
+
 function formatContextWindow(tokens: number | undefined): string | null {
   const count = formatTokenCount(tokens);
   return count ? `${count} context` : null;

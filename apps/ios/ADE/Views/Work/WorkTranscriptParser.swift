@@ -394,6 +394,20 @@ func workCompactSummaryHeader(_ summary: String) -> String {
   return lines[..<end].joined(separator: "\n")
 }
 
+/// One structured field of a compaction summary (`key:value` in the header).
+func workCompactSummaryField(_ summary: String, _ key: String) -> String? {
+  workCompactSummaryHeader(summary)
+    .components(separatedBy: "\n")
+    .first(where: { $0.hasPrefix(key + ":") })
+    .map { String($0.dropFirst(key.count + 1)) }
+}
+
+/// Desktop `isQuietCompactionEnd`: a compaction that ended without a summary
+/// for a reason that asks nothing of anyone (a Stop, or nothing to compact yet).
+func workCompactionEndIsQuiet(_ failReason: String?) -> Bool {
+  failReason == "interrupted" || failReason == "nothing_to_compact"
+}
+
 func workContextCompactMergeId(from eventDict: [String: Any], turnId: String?) -> String? {
   if let compactionId = optionalString(eventDict["compactionId"]) {
     return compactionId

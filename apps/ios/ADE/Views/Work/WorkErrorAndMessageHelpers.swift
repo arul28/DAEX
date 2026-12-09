@@ -1424,8 +1424,9 @@ func makeWorkChatTranscript(from entries: [AgentChatEventEnvelope]) -> [WorkChat
 func makeWorkChatEnvelope(from entry: AgentChatEventEnvelope) -> WorkChatEnvelope {
   var event = makeWorkChatEvent(from: entry.event)
   if case .contextCompact(let summary, let running, let post, let turn, let id) = event {
-    // Same flattening as workContextCompactSummary(from:): a failure message must not start a fake structured line.
-    let details = [entry.compactionAccountLabel.map { "account:\($0)" }, entry.compactionFailDetail.map { "failure:" + $0.components(separatedBy: .newlines).joined(separator: " ") }, entry.compactionSummary.map { "summary:\($0)" }].compactMap { $0 }
+    // Same fields, order and flattening as workContextCompactSummary(from:): a
+    // failure message must not start a fake structured line, and `summary:` stays last.
+    let details = [entry.compactionAccountLabel.map { "account:\($0)" }, entry.compactionFailReason.map { "failReason:\($0)" }, entry.compactionFailDetail.map { "failure:" + $0.components(separatedBy: .newlines).joined(separator: " ") }, entry.compactionSummary.map { "summary:\($0)" }].compactMap { $0 }
     event = .contextCompact(summary: ([summary].compactMap { $0 } + details).joined(separator: "\n"), isInProgress: running, postTokens: post, turnId: turn, compactionId: id)
   }
   var envelope = WorkChatEnvelope(

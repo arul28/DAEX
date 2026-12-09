@@ -169,7 +169,7 @@ import { getSharedRuntimeCatalog, runtimeCatalogScopeNeedsRefresh } from "../sha
 import { useRuntimeCatalogVersion } from "../shared/ModelPicker/useRuntimeCatalogVersion";
 import { DEFAULT_RUNTIME_CATALOG_SCOPE } from "../shared/ModelPicker/runtimeCatalogCache";
 import { ReasoningEffortPicker } from "../shared/ModelPicker/ReasoningEffortPicker";
-import { formatTokenCount } from "../shared/ModelPicker/modelFacts";
+import { copilotContextTierLabel, toggledCopilotContextTier } from "../shared/ModelPicker/modelFacts";
 import {
   addUltrathinkKeyword,
   hasUltrathinkKeyword,
@@ -8577,9 +8577,11 @@ function AgentChatComposerImpl({
     && modelId
       ? {
           displayName: hintContextChoice.displayName,
-          current: copilotContextTier ?? "default",
-          defaultLabel: formatTokenCount(hintContextChoice.defaultWindow ?? undefined) ?? "Default",
-          longLabel: formatTokenCount(hintContextChoice.longWindow ?? undefined) ?? "Long",
+          tier: copilotContextTier ?? "default",
+          label: copilotContextTierLabel(copilotContextTier ?? "default", {
+            contextWindow: hintContextChoice.defaultWindow,
+            longContextWindow: hintContextChoice.longWindow,
+          }),
         }
       : null
   ), [contextTierSelectionLocked, copilotContextTier, hintContextChoice, modelId, modelSelectionLocked, onCopilotContextTierChange, turnActive]);
@@ -9394,22 +9396,22 @@ function AgentChatComposerImpl({
           {liveContextTier ? (
             <SmartTooltip content={{
               label: "Context window",
-              description: `${liveContextTier.current === "long_context" ? liveContextTier.longLabel : liveContextTier.defaultLabel} now. A change applies from the next turn; long context may cost more.`,
+              description: `${liveContextTier.label} now. A change applies from the next turn; long context may cost more.`,
             }}>
               <button
                 type="button"
                 data-composer-context-tier="true"
                 aria-label={`Context window for ${liveContextTier.displayName}`}
-                aria-pressed={liveContextTier.current === "long_context"}
-                onClick={() => onCopilotContextTierChange?.(modelId, liveContextTier.current === "long_context" ? "default" : "long_context")}
+                aria-pressed={liveContextTier.tier === "long_context"}
+                onClick={() => onCopilotContextTierChange?.(modelId, toggledCopilotContextTier(liveContextTier.tier))}
                 className={cn(
-                  "inline-flex h-6 shrink-0 items-center rounded-full border px-2 text-[10px] font-medium leading-none transition-colors",
-                  liveContextTier.current === "long_context"
-                    ? "border-violet-400/50 bg-violet-500/85 text-white hover:bg-violet-500"
-                    : "border-fg/[0.08] bg-fg/[0.02] text-muted-fg/60 hover:border-fg/[0.18] hover:bg-fg/[0.08] hover:text-fg/80",
+                  COMPOSER_PERMISSION_TRIGGER_CLASS,
+                  "font-medium",
+                  // The footer draws its controls as plain text, so "on" is the color.
+                  liveContextTier.tier === "long_context" && "text-violet-300",
                 )}
               >
-                {liveContextTier.current === "long_context" ? liveContextTier.longLabel : liveContextTier.defaultLabel}
+                {liveContextTier.label} context
               </button>
             </SmartTooltip>
           ) : null}

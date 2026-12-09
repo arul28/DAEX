@@ -52,7 +52,6 @@ import { isHostSleepNoticeEvent } from "./hostSleepNotice";
 import { isLegacyProviderRetryNotice, type LegacyProviderRetryNotice } from "./providerRetryPresentation";
 import { pluralCount } from "./formatting";
 import { isQuietCompactionEnd } from "./contextCompaction";
-import type { ContextCompactFailReason } from "./types";
 
 export { pluralCount } from "./formatting";
 
@@ -311,7 +310,7 @@ function projectTurnFoldEvent(input: TurnFoldEventInput): TurnFoldEventProjectio
     case "codex_context_compaction":
       return {
         type: input.type,
-        failed: string("state") === "failed" && !isQuietCompactionEnd(string("failReason") as ContextCompactFailReason | undefined),
+        failed: string("state") === "failed" && !isQuietCompactionEnd(string("failReason")),
       };
     default:
       if (HISTORY_EVENT_TYPES.has(input.type)) return { type: input.type as HistoryEventType };

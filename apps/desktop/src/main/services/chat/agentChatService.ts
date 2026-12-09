@@ -1954,7 +1954,7 @@ import type { CopilotRewindListing, CopilotRewindPreview, CopilotRewindResult } 
 import type { CopilotSdkQueueRequest, CopilotSdkQueueResult, CopilotSdkTaskControl, CopilotSdkTaskControlResult } from "./copilotSdkProtocol";
 import { copilotPersonAnswer } from "./copilotSdkProtocol";
 import { copilotBreadcrumb, reportCopilotProblem } from "./copilotSentry";
-import { classifyCopilotError, createCopilotSdkEventMapperState, mapCopilotSdkEvent, mapCopilotSubagentEventsToTranscript, copilotGoalBlockedDetail, copilotSdkDoneUsage, copilotTurnOwnPaths, isCopilotFusionPassEvent, takeCopilotFusionTurnNotice, type CopilotSdkEventMapperState } from "./copilotSdkEventMapper";
+import { classifyCopilotError, createCopilotSdkEventMapperState, nextCopilotTurnMapperState, mapCopilotSdkEvent, mapCopilotSubagentEventsToTranscript, copilotGoalBlockedDetail, copilotSdkDoneUsage, copilotTurnOwnPaths, isCopilotFusionPassEvent, takeCopilotFusionTurnNotice, type CopilotSdkEventMapperState } from "./copilotSdkEventMapper";
 import { copilotParentDomainApproval, copilotSessionApproval, copilotSessionApprovalLabel, copilotShellRequestReadsOnly, copilotUserInputReply, evaluateCopilotPermissionPolicy } from "./copilotSdkPermissions";
 import {
   copilotLoginKey,
@@ -31051,9 +31051,10 @@ export function createAgentChatService(args: {
    * worker exit) never sends its end. Close it quietly: nothing broke that
    * the person must act on, and Copilot compacts again when it needs to.
    */
+  const openCopilotCompactions = (sessionId: string) =>
+    [...(openNativeCompactions.get(sessionId)?.values() ?? [])].filter((compact) => compact.provider === "copilot");
   const closeOpenCopilotCompactions = (managed: ManagedChatSession): void => {
-    for (const compact of [...(openNativeCompactions.get(managed.session.id)?.values() ?? [])]) {
-      if (compact.provider !== "copilot") continue;
+    for (const compact of openCopilotCompactions(managed.session.id)) {
       emitChatEvent(managed, { ...compact, state: "failed", failReason: "interrupted", failDetail: "The Copilot session closed before the compaction finished." });
     }
   };
@@ -54827,10 +54828,14 @@ export function createAgentChatService(args: {
     // A changed setting needs a fresh process. "restart" keeps the provider
     // thread; a runtime still running a turn or background work keeps its old
     // settings until it is next idle.
+    // A Copilot compaction still running in the background after its turn
+    // also waits: a reopen would throw its summary away.
     const idle = runtime.kind === "claude"
       ? !runtime.busy && runtime.liveBackgroundTaskIds.size === 0
       : runtime.kind === "codex" ? !runtime.activeTurnId
-        : runtime.kind === "copilot" ? !runtime.busy : false;
+        : runtime.kind === "copilot"
+          ? !runtime.busy && openCopilotCompactions(managed.session.id).length === 0
+          : false;
     if (previous !== undefined && previous !== signature && idle) {
       teardownRuntime(managed, "restart");
     } else if (previous === undefined) runtimeCompactionSettings.set(runtime, signature);
@@ -74590,14 +74595,7 @@ export function createAgentChatService(args: {
     runtime.interrupted = false;
     runtime.busy = true;
     runtime.activeTurnId = turnId;
-    const previous = runtime.eventMapperState;
-    runtime.eventMapperState = createCopilotSdkEventMapperState();
-    runtime.eventMapperState.requestedModel = runtime.modelId;
-    runtime.eventMapperState.askedAuto = runtime.modelId === "auto";
-    if (previous.requestedModel === runtime.modelId) runtime.eventMapperState.mismatchModels = previous.mismatchModels;
-    runtime.eventMapperState.failedMcpServers = previous.failedMcpServers;
-    // A background compaction can outlive its turn; its end keeps that turn's id.
-    runtime.eventMapperState.compactionTurns = previous.compactionTurns;
+    runtime.eventMapperState = nextCopilotTurnMapperState(runtime.eventMapperState, runtime.modelId);
     setSessionActive(managed);
     emitChatEvent(managed, { type: "status", turnStatus: "started", turnId });
     emitChatEvent(managed, { type: "activity", ...initialTurnActivity(managed.session), turnId });
@@ -75618,18 +75616,7 @@ export function createAgentChatService(args: {
     runtime.interrupted = false;
     runtime.busy = true;
     runtime.activeTurnId = turnId;
-    const previousMapperState = runtime.eventMapperState;
-    runtime.eventMapperState = createCopilotSdkEventMapperState();
-    runtime.eventMapperState.requestedModel = runtime.modelId;
-    runtime.eventMapperState.askedAuto = runtime.modelId === "auto";
-    // A background compaction can outlive its turn; its end keeps that turn's id.
-    runtime.eventMapperState.compactionTurns = previousMapperState.compactionTurns;
-    // The served-model notice is once per model the chat picked, not once per turn.
-    if (previousMapperState?.requestedModel === runtime.modelId) {
-      runtime.eventMapperState.mismatchModels = previousMapperState.mismatchModels;
-    }
-    // A failed MCP server is shown once per chat.
-    if (previousMapperState) runtime.eventMapperState.failedMcpServers = previousMapperState.failedMcpServers;
+    runtime.eventMapperState = nextCopilotTurnMapperState(runtime.eventMapperState, runtime.modelId);
     setSessionActive(managed);
     runtime.pendingRewindMessageId = userMessageId;
     if (!shownEarly) {

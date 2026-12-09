@@ -1903,9 +1903,9 @@ function browserMockFlag(name: string): boolean {
 const MOCK_CONNECTABLE_MACHINE = browserMockFlag("mockConnectableMachine");
 
 /**
- * `?mockCopilotModels`: a Copilot model list with Copilot's own GPT-5.5 and
- * an organization's custom model of the same name, so the picker's
- * custom-model source can be seen in the preview.
+ * `?mockCopilotModels`: a Copilot model list with Copilot's own GPT-5.5,
+ * an organization's custom model of the same name (the picker's custom-model
+ * source), and a model with a long context window (the context chip).
  */
 function browserMockCopilotModelCatalog() {
   const row = (runtimeModelId: string, displayName: string, extra: Record<string, unknown> = {}) => ({
@@ -1940,7 +1940,7 @@ function browserMockCopilotModelCatalog() {
         key: "github-copilot",
         displayName: "GitHub Copilot",
         badgeColor: "#8250df",
-        modelCount: 3,
+        modelCount: 4,
         subsections: [{
           key: "default",
           label: "GitHub Copilot",
@@ -1948,6 +1948,7 @@ function browserMockCopilotModelCatalog() {
             row("auto", "Auto"),
             row("gpt-5.5", "GPT-5.5", { copilotCategory: "versatile", costTier: "high" }),
             row("contoso-gpt-5.5", "GPT-5.5", { copilotCategory: "versatile", copilotCustomSource: "Contoso · Azure OpenAI" }),
+            row("claude-opus-5.5", "Claude Opus 5.5", { copilotCategory: "powerful", longContextWindow: 1_000_000, supportedContextTiers: ["default", "long_context"] }),
           ],
         }],
       }],
@@ -4140,13 +4141,14 @@ function isMockChatToolType(toolType: unknown): boolean {
 
 function inferMockChatProvider(
   session: any,
-): "claude" | "codex" | "cursor" | "droid" | "muse" | "opencode" {
+): "claude" | "codex" | "copilot" | "cursor" | "droid" | "muse" | "opencode" {
   const metadataProvider = String(session?.resumeMetadata?.provider ?? "")
     .trim()
     .toLowerCase();
   if (
     metadataProvider === "claude" ||
     metadataProvider === "codex" ||
+    metadataProvider === "copilot" ||
     metadataProvider === "cursor" ||
     metadataProvider === "droid" ||
     metadataProvider === "muse" ||
@@ -4162,6 +4164,7 @@ function inferMockChatProvider(
   if (toolType === "cursor" || toolType.startsWith("cursor")) return "cursor";
   if (toolType === "droid-chat" || toolType.startsWith("droid")) return "droid";
   if (toolType.startsWith("muse")) return "muse";
+  if (toolType.startsWith("copilot")) return "copilot";
   return "opencode";
 }
 
@@ -5007,6 +5010,8 @@ function mockAgentChatSummaryFromSession(session: any): any | null {
       session.resumeMetadata?.droidPermissionMode ?? undefined,
     musePermissionMode:
       session.resumeMetadata?.musePermissionMode ?? undefined,
+    copilotPermissionMode: session.resumeMetadata?.copilotPermissionMode ?? undefined,
+    copilotContextTier: session.resumeMetadata?.copilotContextTier ?? undefined,
     instanceId: session.resumeMetadata?.instanceId ?? undefined,
     presetId: session.resumeMetadata?.presetId ?? undefined,
     credentialId: session.resumeMetadata?.credentialId ?? undefined,
@@ -11046,7 +11051,13 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       archive: resolvedArg(undefined),
       unarchive: resolvedArg(undefined),
       delete: resolvedArg(undefined),
-      updateSession: resolvedArg({ id: "mock" }),
+      // Keep the change on the chat and return it, like the real service: the
+      // pane reads its controls back from this answer and the next summary.
+      updateSession: async ({ sessionId, ...patch }: Record<string, unknown>) => {
+        const row = MOCK_SESSIONS.find((entry) => entry.id === sessionId);
+        if (row) row.resumeMetadata = { ...(row.resumeMetadata ?? {}), ...patch };
+        return { id: sessionId ?? "mock", ...patch };
+      },
       regenerateSessionMetadata: resolvedArg({
         sessionId: "mock",
         applied: [],

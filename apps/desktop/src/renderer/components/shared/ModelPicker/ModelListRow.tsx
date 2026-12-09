@@ -15,7 +15,8 @@ import { newerVersionOf } from "../../../../shared/modelSuccessors";
 import { ModelRowLogo } from "../ProviderLogos";
 import {
   capitalizeWord,
-  formatTokenCount,
+  copilotContextTierLabel,
+  toggledCopilotContextTier,
   isLocalModel,
   modelDetailLine,
   subProviderLabel,
@@ -317,18 +318,17 @@ export const ModelListRow = memo(function ModelListRow({
   const handleCopilotContextTierClick = useCallback((event: React.MouseEvent) => {
     event.stopPropagation();
     event.preventDefault();
-    onCopilotContextTierChange?.(model.id, copilotContextTier === "long_context" ? "default" : "long_context");
+    onCopilotContextTierChange?.(model.id, toggledCopilotContextTier(copilotContextTier));
   }, [copilotContextTier, model.id, onCopilotContextTierChange]);
 
   const handleCopilotContextTierKeyDown = useCallback((event: React.KeyboardEvent<HTMLButtonElement>) => {
     if (event.key !== "Enter" && event.key !== " ") return;
     event.preventDefault();
     event.stopPropagation();
-    onCopilotContextTierChange?.(model.id, copilotContextTier === "long_context" ? "default" : "long_context");
+    onCopilotContextTierChange?.(model.id, toggledCopilotContextTier(copilotContextTier));
   }, [copilotContextTier, model.id, onCopilotContextTierChange]);
 
-  const defaultContextLabel = formatTokenCount(model.contextWindow) ?? "Default";
-  const longContextLabel = formatTokenCount(model.longContextWindow) ?? "Long";
+  const contextTierLabel = copilotContextTierLabel(copilotContextTier, model);
 
   const handleRowKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLDivElement>) => {
@@ -532,7 +532,7 @@ export const ModelListRow = memo(function ModelListRow({
               data-fast-unavailable={fastBlocked ? "true" : undefined}
               title={
                 showCopilotContextChip
-                  ? `${copilotContextTier === "long_context" ? longContextLabel : defaultContextLabel} context window; long context may cost more`
+                  ? `${contextTierLabel} context window; long context may cost more`
                   : showServiceTierChip
                   ? activeTier
                     ? `${activeTier === "fast" ? "Fast" : "Standard"} tier selected — click to cycle`
@@ -568,7 +568,7 @@ export const ModelListRow = memo(function ModelListRow({
               {showCopilotContextChip ? null : <Lightning size={10} weight={activeTier === "fast" ? "fill" : "regular"} />}
               {ultrafastOn && !showCopilotContextChip ? <Lightning size={10} weight="fill" className="-ml-1.5" aria-hidden /> : null}
               <span>{showCopilotContextChip
-                ? copilotContextTier === "long_context" ? longContextLabel : defaultContextLabel
+                ? contextTierLabel
                 : showServiceTierChip ? (activeTier === "fast" ? "Fast" : activeTier === "standard" ? "Standard" : "Tier") : ultrafastOn ? "Ultra" : "Fast"}</span>
             </button>
           ) : reservesSpeedSlot ? (

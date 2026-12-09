@@ -23405,9 +23405,11 @@ export function AgentChatPane({
   const composerModelLocked = modelSelectionLocked || sideChatModelFixed
     || sessionMutationKind === "model" || turnActive
     || projectTransitionBlocksChat || Boolean(subagentView);
-  // Copilot's context window: every model lock except the running turn.
+  // Copilot's context window: every model lock except the running turn. The
+  // CTO's controls also wait for its other setting change in flight.
   const composerContextTierLocked = modelSelectionLocked || sideChatModelFixed
-    || sessionMutationKind === "model" || projectTransitionBlocksChat || Boolean(subagentView);
+    || sessionMutationKind === "model" || projectTransitionBlocksChat || Boolean(subagentView)
+    || (isPersistentIdentitySurface && Boolean(sessionMutationKind));
   // A newer version of the composer's model (ADE-300): offered, never applied
   // by ADE. Only a model this composer can pick on the chat's machine.
   // Not a parallel or Devin Cloud draft: they launch their slots' models or
