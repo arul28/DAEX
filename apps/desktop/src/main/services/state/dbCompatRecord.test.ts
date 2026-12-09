@@ -15,6 +15,7 @@ import {
   dbCompatLevelOf,
   dbCompatRecordPath,
   isDatabaseOpenedOnVersion,
+  restoreRawDbCompatRecord,
   writeDbCompatRecord,
 } from "./dbCompatRecord";
 
@@ -74,16 +75,17 @@ describe("dbCompatRecord write failure safety", () => {
     expect(isDatabaseOpenedOnVersion(dbPath, "1.2.142-beta.3")).toBe(true);
   });
 
-  it("throws on failure when throwOnFailure is set and rolls back restoreDatabaseCopies if compat write fails", () => {
-    const dir = makeTempDir("ade-compat-restore-fail-");
+  it("refuses to swap when an existing compat record is unreadable and never claims unreadable restore succeeded", () => {
+    const dir = makeTempDir("ade-compat-unreadable-");
     const dbPath = path.join(dir, "ade.db");
     const copyPath = `${dbPath}.pre-1.2.142-beta.3-from-1.2.141.bak`;
     fs.writeFileSync(dbPath, "newer-db", "utf8");
     fs.writeFileSync(copyPath, "older-db", "utf8");
-    // Obstruction at `<db>.compat.json` blocks the compat write after the file move.
+    // Unreadable compat path (directory obstruction) must block the swap before any DB files move.
     fs.mkdirSync(dbCompatRecordPath(dbPath));
 
     const logger = makeLogger();
+    expect(restoreRawDbCompatRecord(dbPath, { kind: "unreadable" }, logger)).toBe(false);
     expect(() =>
       writeDbCompatRecord(dbPath, "1.2.141", logger, new Date(), {
         cleanOpen: false,
@@ -125,13 +127,88 @@ describe("dbCompatRecord write failure safety", () => {
       throw new Error(`expected DatabaseRestoreError, got ${String(thrown)}`);
     }
     expect(thrown.rolledBack).toBe(true);
-    // Confirm the file moves ran and rollback occurred specifically in the compat-write catch path.
+    expect(logger.error).toHaveBeenCalledWith(
+      "startupRecovery.database_compat_unreadable",
+      expect.any(Object),
+    );
+    expect(fs.readFileSync(dbPath, "utf8")).toBe("newer-db");
+    expect(fs.readFileSync(copyPath, "utf8")).toBe("older-db");
+  });
+
+  it("rolls back moved DBs and previously written compat records when a compat write fails mid-restore", () => {
+    const dir = makeTempDir("ade-compat-restore-fail-");
+    const machineDir = path.join(dir, "machine");
+    const projectDir = path.join(dir, "project");
+    fs.mkdirSync(machineDir, { recursive: true });
+    fs.mkdirSync(projectDir, { recursive: true });
+    const db1 = path.join(machineDir, "ade.db");
+    const copy1 = `${db1}.pre-1.2.142-beta.3-from-1.2.141.bak`;
+    const db2 = path.join(projectDir, "ade.db");
+    const copy2 = `${db2}.pre-1.2.142-beta.3-from-1.2.141.bak`;
+    fs.writeFileSync(db1, "newer-db-1", "utf8");
+    fs.writeFileSync(copy1, "older-db-1", "utf8");
+    fs.writeFileSync(db2, "newer-db-2", "utf8");
+    fs.writeFileSync(copy2, "older-db-2", "utf8");
+
+    const logger = makeLogger();
+    writeDbCompatRecord(db1, "1.2.142-beta.3", logger, new Date(), { restoredLevel: 3 });
+    const originalCompat1 = fs.readFileSync(dbCompatRecordPath(db1), "utf8");
+
+    const plan = chooseGoBackPlan({
+      runningVersion: "1.2.142-beta.3",
+      updateRecord: { version: "1.2.142-beta.3", fromVersion: "1.2.141" },
+      databases: [
+        {
+          kind: "machine",
+          label: "machine",
+          dbPath: db1,
+          copies: listDatabaseCopies({ kind: "machine", label: "machine", dbPath: db1 }),
+          openedOnRunningVersion: false,
+        },
+        {
+          kind: "project",
+          label: "project",
+          dbPath: db2,
+          copies: listDatabaseCopies({ kind: "project", label: "project", dbPath: db2 }),
+          openedOnRunningVersion: false,
+        },
+      ],
+      failedDbPath: db2,
+    });
+    if (!plan) throw new Error("expected a go-back plan");
+    expect(plan.restores).toHaveLength(2);
+
+    let thrown: unknown = null;
+    try {
+      restoreDatabaseCopies({
+        plan,
+        runningVersion: "1.2.142-beta.3",
+        targetLevel: 1,
+        logger,
+        checkOpenHolders: () => [],
+        writeCompatRecord: (targetDbPath, version, log, now, opts) => {
+          if (targetDbPath === db2) {
+            throw new Error("simulated compat write failure");
+          }
+          return writeDbCompatRecord(targetDbPath, version, log, now, opts);
+        },
+      });
+    } catch (error) {
+      thrown = error;
+    }
+
+    if (!(thrown instanceof DatabaseRestoreError)) {
+      throw new Error(`expected DatabaseRestoreError, got ${String(thrown)}`);
+    }
+    expect(thrown.rolledBack).toBe(true);
     expect(logger.error).toHaveBeenCalledWith(
       "startupRecovery.database_compat_write_failed",
       expect.objectContaining({ rolledBack: true }),
     );
-    // Original DB and backup copy must be back in place after rollback.
-    expect(fs.readFileSync(dbPath, "utf8")).toBe("newer-db");
-    expect(fs.readFileSync(copyPath, "utf8")).toBe("older-db");
+    expect(fs.readFileSync(db1, "utf8")).toBe("newer-db-1");
+    expect(fs.readFileSync(copy1, "utf8")).toBe("older-db-1");
+    expect(fs.readFileSync(db2, "utf8")).toBe("newer-db-2");
+    expect(fs.readFileSync(copy2, "utf8")).toBe("older-db-2");
+    expect(fs.readFileSync(dbCompatRecordPath(db1), "utf8")).toBe(originalCompat1);
   });
 });

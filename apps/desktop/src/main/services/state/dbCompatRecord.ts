@@ -94,7 +94,14 @@ export function restoreRawDbCompatRecord(
   snapshot: RawDbCompatSnapshot,
   logger: Logger,
 ): boolean {
-  if (snapshot.kind === "unreadable") return true;
+  if (snapshot.kind === "unreadable") {
+    logger.error("db.compat_record_restore_failed", {
+      dbPath: scrubFreeTextThenCut(dbPath, 300),
+      code: "UNREADABLE_SNAPSHOT",
+      error: "original compat record snapshot was unreadable",
+    });
+    return false;
+  }
   const target = dbCompatRecordPath(dbPath);
   if (snapshot.kind === "absent") {
     try {

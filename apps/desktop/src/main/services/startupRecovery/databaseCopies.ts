@@ -385,11 +385,17 @@ export function restoreDatabaseCopies(args: {
   logger: Logger;
   /** Injected in tests; defaults to POSIX open-FD detection (`findOpenDatabaseHolders`). */
   checkOpenHolders?: (paths: readonly string[]) => readonly number[];
+  /** Injected in tests; defaults to `writeDbCompatRecord`. */
+  writeCompatRecord?: typeof writeDbCompatRecord;
 }): DatabaseRestoreResult[] {
   const { plan, runningVersion, targetLevel, logger } = args;
+  const writeCompat = args.writeCompatRecord ?? writeDbCompatRecord;
   for (const entry of plan.restores) {
     if (!fs.existsSync(entry.copy.path)) {
-      logger.warn("startupRecovery.database_copy_missing", { dbPath: entry.dbPath, copy: entry.copy.path });
+      logger.warn("startupRecovery.database_copy_missing", {
+        dbPath: scrubFreeTextThenCut(entry.dbPath, 300),
+        copy: scrubFreeTextThenCut(entry.copy.path, 300),
+      });
       throw new DatabaseRestoreError(`The copy of ${entry.label} is gone: ${entry.copy.path}`, true, true);
     }
   }
@@ -408,14 +414,28 @@ export function restoreDatabaseCopies(args: {
       true,
     );
   }
+  const previousCompatByPath = new Map<string, RawDbCompatSnapshot>();
+  for (const entry of plan.restores) {
+    const snapshot = readRawDbCompatRecord(entry.dbPath, logger);
+    if (snapshot.kind === "unreadable") {
+      logger.error("startupRecovery.database_compat_unreadable", {
+        dbPath: scrubFreeTextThenCut(entry.dbPath, 300),
+      });
+      throw new DatabaseRestoreError(
+        `${BRAND.NAME} couldn't read the compatibility record for ${entry.label}, so it refused to swap your data.`,
+        true,
+      );
+    }
+    previousCompatByPath.set(entry.dbPath, snapshot);
+  }
   const done: DoneMove[] = [];
   for (const entry of plan.restores) {
     const { dbPath } = entry;
     const liveParts = existingParts(dbPath);
     const copyParts = existingParts(entry.copy.path);
     const keptAs = liveParts.length > 0 ? keepPathFor(dbPath, plan.targetVersion, runningVersion) : null;
+    const previousCompatRaw = previousCompatByPath.get(dbPath) ?? { kind: "absent" };
     try {
-      const previousCompatRaw = readRawDbCompatRecord(dbPath, logger);
       if (keptAs) moveDatabaseFiles(dbPath, keptAs, liveParts);
       try {
         moveDatabaseFiles(entry.copy.path, dbPath, copyParts);
@@ -429,11 +449,11 @@ export function restoreDatabaseCopies(args: {
       const message = error instanceof Error ? error.message : String(error);
       const rolledBack = undoMoves(done, logger);
       logger.error("startupRecovery.database_restore_failed", {
-        dbPath,
-        copy: entry.copy.path,
+        dbPath: scrubFreeTextThenCut(dbPath, 300),
+        copy: scrubFreeTextThenCut(entry.copy.path, 300),
         movedBefore: done.length,
         rolledBack,
-        error: message,
+        error: scrubFreeTextThenCut(message, 300),
       });
       throw new DatabaseRestoreError(`${BRAND.NAME} couldn't move ${entry.label}: ${message}`, rolledBack);
     }
@@ -447,7 +467,7 @@ export function restoreDatabaseCopies(args: {
       // so its one-day clock starts at that open, not now. The file is the
       // target's own copy now, so it is recorded at the target's level, not at
       // the level of the build that is leaving.
-      writeDbCompatRecord(entry.dbPath, plan.targetVersion, logger, new Date(), {
+      writeCompat(entry.dbPath, plan.targetVersion, logger, new Date(), {
         cleanOpen: false,
         restoredLevel: targetLevel,
         throwOnFailure: true,
