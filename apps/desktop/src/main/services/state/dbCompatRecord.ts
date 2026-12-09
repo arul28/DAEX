@@ -4,10 +4,13 @@ import path from "node:path";
 import type { DatabaseSync as DatabaseSyncType } from "node:sqlite";
 
 import { DB_COMPAT_LEVEL, LEGACY_DB_COMPAT_LEVEL } from "../../../shared/releaseCompat";
+import { scrubFreeTextThenCut } from "../../../shared/sentry/scrub";
 import { compareUpdateVersions } from "../../../shared/updateVersions";
 import type { Logger } from "../logging/logger";
+import { canonicalizePosixPath, pathKey } from "../shared/pathCompare";
 import { readVolumeSpace } from "../storage/volume";
 import { parseDatabaseCopyName } from "../startupRecovery/goBackPlan";
+import { writeFileAtomic } from "./durableFile";
 
 /**
  * What the newest build that opened a database left beside it, in
@@ -43,8 +46,80 @@ function optionalString(value: unknown): string | null {
   return typeof value === "string" ? value : null;
 }
 
+function compatKey(dbPath: string): string {
+  return pathKey(canonicalizePosixPath(dbPath));
+}
+
+/**
+ * Databases opened cleanly on `appVersion` in this process whose
+ * `<db>.compat.json` write failed. Kept in memory so in-process callers
+ * (`isDatabaseOpenedOnVersion`, `dbCompatLevelOf`) never treat a cleanly-opened
+ * syncing DB as "never opened on this version" (which would allow Go back to
+ * rewind `cr-sqlite` `db_version`). Durable `writeFileAtomic` + loud
+ * `logger.error` protect cross-process opens.
+ */
+const failedCleanOpenRecords = new Map<string, { appVersion: string; level: number }>();
+
+export type RawDbCompatSnapshot =
+  | { kind: "present"; raw: string }
+  | { kind: "absent" }
+  | { kind: "unreadable" };
+
 export function dbCompatRecordPath(dbPath: string): string {
   return `${dbPath}.compat.json`;
+}
+
+/** Captures `<db>.compat.json` before a restore swap without aborting on an unreadable existing file. */
+export function readRawDbCompatRecord(
+  dbPath: string,
+  logger?: Pick<Logger, "warn">,
+): RawDbCompatSnapshot {
+  try {
+    return { kind: "present", raw: fs.readFileSync(dbCompatRecordPath(dbPath), "utf8") };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code ?? null;
+    if (code === "ENOENT") return { kind: "absent" };
+    logger?.warn("db.compat_record_unreadable", {
+      dbPath: scrubFreeTextThenCut(dbPath, 300),
+      code,
+      error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 300),
+    });
+    return { kind: "unreadable" };
+  }
+}
+
+/** Restores `<db>.compat.json` to an earlier snapshot. */
+export function restoreRawDbCompatRecord(
+  dbPath: string,
+  snapshot: RawDbCompatSnapshot,
+  logger: Logger,
+): boolean {
+  if (snapshot.kind === "unreadable") {
+    logger.error("db.compat_record_restore_failed", {
+      dbPath: scrubFreeTextThenCut(dbPath, 300),
+      code: "UNREADABLE_SNAPSHOT",
+      error: "original compat record snapshot was unreadable",
+    });
+    return false;
+  }
+  const target = dbCompatRecordPath(dbPath);
+  if (snapshot.kind === "absent") {
+    try {
+      fs.rmSync(target, { force: true });
+      failedCleanOpenRecords.delete(compatKey(dbPath));
+      return true;
+    } catch (error) {
+      logger.error("db.compat_record_restore_failed", {
+        dbPath: scrubFreeTextThenCut(dbPath, 300),
+        code: (error as NodeJS.ErrnoException)?.code ?? null,
+        error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 300),
+      });
+      return false;
+    }
+  }
+  const result = writeRawRecordFile(dbPath, snapshot.raw, logger, { event: "db.compat_record_restore_failed" });
+  if (result.ok) failedCleanOpenRecords.delete(compatKey(dbPath));
+  return result.ok;
 }
 
 /**
@@ -80,9 +155,26 @@ export function readDbCompatRecord(dbPath: string): DbCompatRecord | null | "unr
 /** The level a database is at, for the switch guard. */
 export function dbCompatLevelOf(dbPath: string): number | "unreadable" {
   if (!fs.existsSync(dbPath)) return 0;
+  const failed = failedCleanOpenRecords.get(compatKey(dbPath));
   const record = readDbCompatRecord(dbPath);
   if (record === "unreadable") return "unreadable";
-  return record?.level ?? LEGACY_DB_COMPAT_LEVEL;
+  const diskLevel = record?.level ?? LEGACY_DB_COMPAT_LEVEL;
+  return failed ? Math.max(diskLevel, failed.level) : diskLevel;
+}
+
+/**
+ * Whether `appVersion` already opened this database cleanly (either recorded
+ * on disk with `firstOpenedAt`, or tracked in memory after a clean-open
+ * compat-record write failed in this process).
+ */
+export function isDatabaseOpenedOnVersion(dbPath: string, appVersion: string): boolean {
+  const failed = failedCleanOpenRecords.get(compatKey(dbPath));
+  if (failed && compareUpdateVersions(failed.appVersion, appVersion) === 0) return true;
+  const record = readDbCompatRecord(dbPath);
+  return record != null && record !== "unreadable"
+    && record.lastOpenedVersion != null
+    && compareUpdateVersions(record.lastOpenedVersion, appVersion) === 0
+    && record.firstOpenedAt != null;
 }
 
 /**
@@ -90,7 +182,8 @@ export function dbCompatLevelOf(dbPath: string): number | "unreadable" {
  * copy in place (`cleanOpen: false`: that version has not opened it yet).
  * Never lowers the level: an older build that opens the file (it may, when
  * nothing it needs changed) must not erase what a newer build did to it.
- * Returns what it wrote, or null when it could not write.
+ * Returns what it wrote, or null when it could not write (unless
+ * `throwOnFailure` is set).
  */
 export function writeDbCompatRecord(
   dbPath: string,
@@ -105,14 +198,19 @@ export function writeDbCompatRecord(
      * level is lowered, because the file itself is a different one now.
      */
     restoredLevel?: number;
+    /** Throw the underlying write error instead of returning null. */
+    throwOnFailure?: boolean;
   } = {},
 ): DbCompatRecord | null {
   const cleanOpen = options.cleanOpen !== false;
+  const key = compatKey(dbPath);
   const read = readDbCompatRecord(dbPath);
   const previous = read && read !== "unreadable" ? read : null;
+  const previousFailed = failedCleanOpenRecords.get(key);
   const sameVersion = previous?.lastOpenedVersion === appVersion;
+  const baseLevel = Math.max(previous?.level ?? 0, previousFailed?.level ?? 0, DB_COMPAT_LEVEL);
   const record: DbCompatRecord = {
-    level: options.restoredLevel ?? Math.max(previous?.level ?? 0, DB_COMPAT_LEVEL),
+    level: options.restoredLevel ?? baseLevel,
     lastOpenedVersion: appVersion,
     updatedAt: now.toISOString(),
     // A record from before this field starts its clock now: later, never sooner.
@@ -120,43 +218,65 @@ export function writeDbCompatRecord(
     copiesClearedAt: cleanOpen && sameVersion ? previous?.copiesClearedAt ?? null : null,
     keptClearedAt: cleanOpen && sameVersion ? previous?.keptClearedAt ?? null : null,
   };
-  return writeRecordFile(dbPath, record, logger) ? record : null;
+  const result = writeRecordFile(dbPath, record, logger, cleanOpen);
+  if (result.ok) {
+    failedCleanOpenRecords.delete(key);
+    return record;
+  }
+  if (cleanOpen) {
+    // Keep the DB marked as opened on `appVersion` in this process so Go back
+    // can never mistake a write failure for "never opened on this version" and
+    // rewind a syncing DB's `cr-sqlite` `db_version`.
+    failedCleanOpenRecords.set(key, { appVersion, level: record.level });
+  }
+  if (options.throwOnFailure) throw result.error;
+  return null;
 }
 
-function writeRecordFile(dbPath: string, record: DbCompatRecord, logger: Logger): boolean {
-  // Written with a plain rename that replaces the old file, never delete-then-
-  // rename (writeJsonAtomic's Windows path): between those two steps the
-  // switch guard would read "no record" and take the level for 1. On Windows
-  // a rename onto a file another process has open fails briefly; it retries.
+function writeRawRecordFile(
+  dbPath: string,
+  payload: string,
+  logger: Logger,
+  meta: {
+    event: string;
+    appVersion?: string | null;
+    cleanOpen?: boolean;
+    level?: number;
+  },
+): { ok: true } | { ok: false; error: unknown } {
+  // Uses `durableFile.writeFileAtomic` with `renameOnly: true`: best-effort
+  // fsync, unique temp path in `ABANDONED_TEMP_FILE_PATTERN`, Windows
+  // rename-retry (32 ms cap), and staged copy+rename fallback without ever
+  // unlinking or truncating the live target in place.
   const target = dbCompatRecordPath(dbPath);
-  const temporary = `${target}.${process.pid}.tmp`;
   try {
-    fs.writeFileSync(temporary, `${JSON.stringify(record)}\n`, { encoding: "utf8", mode: 0o600 });
-    renameReplacing(temporary, target);
+    writeFileAtomic(target, payload, { fsync: true, mode: 0o600, renameOnly: true });
   } catch (error) {
-    try { fs.unlinkSync(temporary); } catch { /* best effort */ }
-    logger.warn("db.compat_record_write_failed", {
-      dbPath,
-      error: error instanceof Error ? error.message : String(error),
+    logger.error(meta.event, {
+      dbPath: scrubFreeTextThenCut(dbPath, 300),
+      ...(meta.appVersion !== undefined ? { appVersion: meta.appVersion } : {}),
+      ...(meta.cleanOpen !== undefined ? { cleanOpen: meta.cleanOpen } : {}),
+      ...(meta.level !== undefined ? { level: meta.level } : {}),
+      code: (error as NodeJS.ErrnoException)?.code ?? null,
+      error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 300),
     });
-    return false;
+    return { ok: false, error };
   }
-  return true;
+  return { ok: true };
 }
 
-const RENAME_ATTEMPTS = 5;
-
-function renameReplacing(from: string, to: string): void {
-  for (let attempt = 1; ; attempt += 1) {
-    try {
-      fs.renameSync(from, to);
-      return;
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException)?.code;
-      if (attempt >= RENAME_ATTEMPTS || (code !== "EPERM" && code !== "EACCES" && code !== "EBUSY")) throw error;
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20 * attempt);
-    }
-  }
+function writeRecordFile(
+  dbPath: string,
+  record: DbCompatRecord,
+  logger: Logger,
+  cleanOpen = true,
+): { ok: true } | { ok: false; error: unknown } {
+  return writeRawRecordFile(dbPath, `${JSON.stringify(record)}\n`, logger, {
+    event: "db.compat_record_write_failed",
+    appVersion: record.lastOpenedVersion,
+    cleanOpen,
+    level: record.level,
+  });
 }
 
 const SNAPSHOT_SUFFIX = ".bak";

@@ -122,6 +122,97 @@ export async function antigravityLogSignature(file: string): Promise<string | nu
   return log == null && wal == null ? null : `${log ?? "-"}|${wal ?? "-"}`;
 }
 
+/** Max bytes read from a swarm `members.json` roster file. */
+const MAX_SWARM_ROSTER_BYTES = 1024 * 1024;
+
+export type AntigravitySwarmMemberState = "working" | "parked" | "stopped" | "killed";
+
+export type AntigravitySwarmMember = {
+  name: string;
+  conversationId: string;
+  role: string;
+  state: AntigravitySwarmMemberState;
+};
+
+export type AntigravitySwarmRoster = {
+  title: string | null;
+  members: AntigravitySwarmMember[];
+};
+
+function plainRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+/**
+ * Where agy 1.5.x writes a native `/swarm`'s live roster:
+ * `<cliDir>/brain/<conversationId>/.system_generated/swarm/members.json`.
+ */
+export function antigravitySwarmMembersFile(sessionId: string, cliDir = antigravityCliDir()): string | null {
+  if (!isAgentConversationId(sessionId)) return null;
+  return path.join(cliDir, "brain", sessionId, ".system_generated", "swarm", "members.json");
+}
+
+function classifySwarmMemberState(member: Record<string, unknown>): AntigravitySwarmMemberState {
+  const desired = typeof member.desired_state === "string" ? member.desired_state.trim().toUpperCase() : "";
+  const phase = typeof member.phase === "string" ? member.phase.trim().toUpperCase() : "";
+  const wakeMode = typeof member.wake_mode === "string" ? member.wake_mode.trim().toLowerCase() : "";
+  if (member.killed === true || desired === "KILLED" || phase === "KILLED") return "killed";
+  if (desired === "STOPPED" || phase === "STOPPED") return "stopped";
+  // An explicit active phase overrides a persisted wake policy (a worker
+  // parked with `wake_mode: "mentions"` keeps that policy when woken).
+  if (phase === "WORKING" || phase === "RUNNING" || phase === "ACTIVE") return "working";
+  if (phase === "WAITING" || wakeMode === "mentions" || wakeMode === "anything") return "parked";
+  return "working";
+}
+
+/**
+ * Read-only, bounded snapshot of a conversation's native `/swarm` roster
+ * (`members.json`). Excludes the coordinator itself so callers see only worker
+ * conversations. Returns `null` when no swarm roster exists or cannot be read.
+ */
+export function readAntigravitySwarmRoster(sessionId: string, cliDir?: string): AntigravitySwarmRoster | null {
+  const file = antigravitySwarmMembersFile(sessionId, cliDir);
+  if (!file) return null;
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(file);
+  } catch (error) {
+    warnUnreadable(file, error);
+    return null;
+  }
+  if (!stat.isFile() || stat.size > MAX_SWARM_ROSTER_BYTES) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (error) {
+    // Transient mid-write JSON truncation retries on the next poll; log other I/O errors.
+    if (!(error instanceof SyntaxError)) warnUnreadable(file, error);
+    return null;
+  }
+  const record = plainRecord(parsed);
+  const rawMembers = plainRecord(record?.members);
+  if (!record || !rawMembers) return null;
+  const title = typeof record.title === "string" && record.title.trim() ? record.title.trim().slice(0, 200) : null;
+  const members: AntigravitySwarmMember[] = [];
+  for (const [name, entry] of Object.entries(rawMembers)) {
+    const item = plainRecord(entry);
+    if (!item) continue;
+    const conversationId = typeof item.conversation_id === "string" ? item.conversation_id.trim() : "";
+    if (!conversationId || !isAgentConversationId(conversationId) || conversationId === sessionId) continue;
+    const role = typeof item.role === "string" && item.role.trim() ? item.role.trim() : "worker";
+    if (role.toLowerCase() === "coordinator") continue;
+    members.push({
+      name: name.trim().replace(/^@/, "") || conversationId.slice(0, 8),
+      conversationId,
+      role,
+      state: classifySwarmMemberState(item),
+    });
+  }
+  return { title, members };
+}
+
 // ── protobuf: length-delimited fields only ──────────────────────────────────
 
 /** A length-delimited field's bytes, or a varint's value. */

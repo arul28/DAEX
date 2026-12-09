@@ -37,6 +37,8 @@ export type AnnouncementPageDef = {
   added: string;
   /** Names the page for assistive tech and the page dots. */
   title: string;
+  /** True for features that exist only in the desktop app (never shown or synced as seen by ADE Web). */
+  desktopOnly?: boolean;
   /** Whether this account on this computer can use it (default: yes). Asked each time, never kept. */
   available?: () => boolean;
   Page: LazyExoticComponent<ComponentType<AnnouncementPageProps>>;
@@ -141,6 +143,7 @@ export const ANNOUNCEMENT_PAGES: readonly AnnouncementPageDef[] = [
     id: "notch",
     added: "2026-12-09",
     title: "Agents in the notch",
+    desktopOnly: true,
     available: notchPageAvailable,
     ...lazyPage(() => import("./pages/NotchAnnouncement")),
   },
@@ -193,6 +196,7 @@ export const ANNOUNCEMENT_PAGES: readonly AnnouncementPageDef[] = [
     id: "daex-mcp",
     added: "2026-12-03",
     title: `${BRAND.NAME} MCP`,
+    desktopOnly: true,
     ...lazyPage(() => import("./pages/DaexMcpAnnouncement")),
   },
   {
@@ -205,6 +209,7 @@ export const ANNOUNCEMENT_PAGES: readonly AnnouncementPageDef[] = [
     id: "windows-desktop",
     added: "2026-12-03",
     title: "Agents use their own screen",
+    desktopOnly: true,
     ...lazyPage(() => import("./pages/WindowsDesktopAnnouncement")),
   },
   {
@@ -217,6 +222,7 @@ export const ANNOUNCEMENT_PAGES: readonly AnnouncementPageDef[] = [
     id: "ade-beta",
     added: "2026-11-04",
     title: BRAND.BETA_NAME,
+    desktopOnly: true,
     ...lazyPage(() => import("./pages/BetaAnnouncement")),
   },
   {
@@ -235,6 +241,7 @@ export const ANNOUNCEMENT_PAGES: readonly AnnouncementPageDef[] = [
     id: "music",
     added: "2026-10-27",
     title: "Apple Music and Spotify",
+    desktopOnly: true,
     available: musicTabAvailable,
     ...lazyPage(() => import("./pages/MusicAnnouncement")),
   },
@@ -242,18 +249,21 @@ export const ANNOUNCEMENT_PAGES: readonly AnnouncementPageDef[] = [
     id: "open-any-file",
     added: "2026-10-27",
     title: "Open any file",
+    desktopOnly: true,
     ...lazyPage(() => import("./pages/OpenAnyFileAnnouncement")),
   },
   {
     id: "iphone-duo",
     added: "2026-10-21",
     title: "iPhone Duo in the simulator",
+    desktopOnly: true,
     ...lazyPage(() => import("./pages/IphoneDuoAnnouncement")),
   },
   {
     id: "phone-simulator-stream",
     added: "2026-10-21",
     title: "The simulator on your iPhone",
+    desktopOnly: true,
     ...lazyPage(() => import("./pages/PhoneSimulatorAnnouncement")),
   },
 ];

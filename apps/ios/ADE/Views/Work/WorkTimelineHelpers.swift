@@ -2557,6 +2557,9 @@ private func workTurnFoldRow(for entry: WorkTimelineEntry) -> WorkTurnFoldFacts 
     return WorkTurnFoldFacts(role: .text, turnId: messageTurnId, trivial: empty)
   case .turnEndMarker:
     return WorkTurnFoldFacts(role: .turnEnd, turnId: turnId, trivial: true)
+  case .toolGroup(let group) where !group.scoutAsks.isEmpty:
+    // A scout's answer lands after its turn: the handoff card stays (desktop `keepVisible`).
+    return WorkTurnFoldFacts(role: .keep, turnId: turnId, trivial: false)
   case .toolCard, .commandCard, .fileChangeCard, .toolGroup, .changedFiles:
     return WorkTurnFoldFacts(role: .history, turnId: turnId, trivial: false)
   case .eventCard(let card):
@@ -2999,24 +3002,26 @@ func workPresentedTimelineEntries(
   let index = toolActivity ?? workTurnToolActivityIndex(from: timeline)
   let claimedInlineGroupIds = index.claimedInlineGroupIds
   let liveGroupIds = isStreaming ? index.activeInlineGroupIds : []
+  // A scout's answer comes back later as its own message; its ask's card reads it.
+  let scoutReplies = workScoutAskReplies(timeline)
   let drawn = timeline.compactMap { entry -> WorkTimelineEntry? in
     switch entry.payload {
     case .toolGroup(let group):
+      var shown = group
+      shown.scoutAsks = workScoutAskItems(group.members, replies: scoutReplies)
       if claimedInlineGroupIds.contains(entry.id) || liveGroupIds.contains(entry.id) {
-        // A cluster holding computer-use actions (`ade screen click …`) stays
-        // in the thread as those actions (desktop keeps the same
-        // `work_log_group` rows); the rest of its tools live on the turn line.
-        let actions = workComputerUseActions(from: group.members)
-        guard !actions.isEmpty else { return nil }
-        var actionGroup = group
-        actionGroup.computerUseActions = actions
-        return WorkTimelineEntry(
-          id: entry.id,
-          timestamp: entry.timestamp,
-          rank: entry.rank,
-          payload: .toolGroup(actionGroup),
-          turnId: entry.turnId
-        )
+        // A cluster holding computer-use actions (`ade screen click …`) or a
+        // scout ask stays in the thread as those actions and handoff rows
+        // (desktop keeps the same `work_log_group` rows); the rest of its
+        // tools live on the turn line.
+        shown.computerUseActions = workComputerUseActions(from: group.members)
+        guard !shown.computerUseActions.isEmpty || !shown.scoutAsks.isEmpty else { return nil }
+        shown.toolsOnTurnLine = true
+        return WorkTimelineEntry(id: entry.id, timestamp: entry.timestamp, rank: entry.rank, payload: .toolGroup(shown), turnId: entry.turnId)
+      }
+      // No turn line holds it (a turn cut short): its asks above its own tools panel.
+      if !shown.scoutAsks.isEmpty {
+        return WorkTimelineEntry(id: entry.id, timestamp: entry.timestamp, rank: entry.rank, payload: .toolGroup(shown), turnId: entry.turnId)
       }
     case .changedFiles:
       if claimedInlineGroupIds.contains(entry.id) || liveGroupIds.contains(entry.id) {

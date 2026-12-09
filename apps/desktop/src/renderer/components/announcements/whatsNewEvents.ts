@@ -19,6 +19,8 @@ export type AfterUpdateDetail = {
   resumedChats: readonly UpdateInterruptedChat[];
   changelogUrl: string | null;
   githubReleaseUrl: string | null;
+  /** True when the update applied silently/automatically: never pop mid-work. */
+  silent?: boolean;
   /** Called once the modal closes, so the update record can be put away. */
   onClose: () => void;
 };

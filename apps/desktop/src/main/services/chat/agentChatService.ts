@@ -194,7 +194,6 @@ import { readClaudeWorkflowAgentMessages } from "./claudeWorkflowTranscript";
 import { readClaudeTeamBoard } from "./teamBoard/claudeTeamBoard";
 import { decodeTeamBoardCursor } from "./teamBoard/teamBoardTail";
 import { antigravitySwarmMemberIds, readAntigravitySwarmBoard } from "./acpHost/acpDialects/antigravitySwarmBoard";
-import { readAntigravitySwarmMemberTranscript } from "./acpHost/acpDialects/antigravitySubagentTranscript";
 import { answerAfterRestartMessage, isQuestionShapedPendingInput, pendingInputIsLatestWork, pickedOptionsAllow, readPendingInputRecord } from "./pendingInputRecovery";
 import { sessionApprovalGrantKey, toolSessionApprovalKey } from "./sessionApprovalGrants";
 import {
@@ -539,7 +538,8 @@ import {
   type ExternalParentWake,
   type ExternalWakeDeliveryResult,
 } from "./externalChats";
-import { messageSourceNote, withoutAgentRelaySenderNote } from "./agentRelayNote";
+import { messageSourceNote } from "./agentRelayNote";
+import { withoutMessageSourceNote } from "../../../shared/messageSourceNote";
 import {
   capPermissionsForProviderSwitch,
   lowerPermissionCeiling,
@@ -2321,8 +2321,7 @@ import {
 } from "../../../shared/callerMcpServers";
 import type { AcpCreateElicitationRequest, AcpCreateElicitationResponse, AcpMcpServer } from "./acpHost/acpProtocolTypes";
 import { acpMcpServersFromCaller } from "./acpHost/acpMcpServers";
-import { antigravityWorkspaceMcpNotice } from "../mcp/antigravityWorkspaceMcp";
-import { syncLaneMcpFile } from "../mcp/laneMcpConfigFile";
+import { daexOwnedLaneMcpNames } from "../mcp/laneMcpConfigFile";
 import { codexAutoReviewActionSummary, codexAutoReviewCompletion, isCodexAutoReviewVerdictEcho, parseCodexAutoReviewItemId } from "../../../shared/codexAutoReview";
 import {
   CLAUDE_SETTING_SOURCE_MAP,
@@ -14748,8 +14747,6 @@ export function createAgentChatService(args: {
    * Cleared when the host replaces the servers.
    */
   const callerMcpMissingHeadersNoticeBySession = new Map<string, string>();
-  /** The last Antigravity workspace-MCP notice each chat showed, so a respawn does not repeat it. */
-  const antigravityWorkspaceMcpNoticeBySession = new Map<string, string>();
 
   /** Which registry gaps each chat was last told about, so a notice is written once, not once per launch. */
   const mcpRegistryNoticeBySession = new Map<string, string>();
@@ -44391,6 +44388,7 @@ export function createAgentChatService(args: {
       pending,
       source: "acp",
       providerLabel: runtime.dialect.displayName,
+      decisionReason: runtime.dialect.permissionDecisionReason?.(pending) ?? null,
     });
     // `emitPendingInputRequest` advertises `itemId ?? requestId` as the card's
     // id, and that is the id every answer path routes on. The waiter map must
@@ -44522,7 +44520,19 @@ export function createAgentChatService(args: {
       return { mcpServers: [], daexHttpMcpLeases: [], privateProcess: false };
     }
     const leases = await ensureHttpMcpLeases(managed);
-    const launchServers = callerMcpServersForLaunch(managed);
+    const rawLaunchServers = callerMcpServersForLaunch(managed);
+    // An Antigravity terminal in this lane may have written DAEX-owned entries
+    // into `.agents/mcp_config.json`, which `agy acp` loads from disk while
+    // `providerOwnMcpServerNames` deliberately excludes them from user-owned
+    // servers. Omit those already-loaded names from ACP `session/new` so they
+    // are not registered twice while leaving the terminal file intact.
+    const launchServers = (() => {
+      if (!rawLaunchServers || managed.session.provider !== "antigravity") return rawLaunchServers;
+      const onDisk = daexOwnedLaneMcpNames("antigravity", managed.laneWorktreePath);
+      if (!onDisk.size) return rawLaunchServers;
+      const filtered = Object.fromEntries(Object.entries(rawLaunchServers).filter(([name]) => !onDisk.has(name)));
+      return Object.keys(filtered).length ? filtered : null;
+    })();
     const callerServers = acpMcpServersFromCaller(launchServers);
     const registryRemoteNames = registryRemoteServerNamesFor(managed, launchServers);
     const cliCommand = resolveDaexCliCommand(
@@ -44701,28 +44711,13 @@ export function createAgentChatService(args: {
       }
       return [];
     })();
-    // Antigravity's web MCP servers: DAEX's MCP registry remote servers now
-    // travel directly over ACP `session/new` via `daex mcp stdio-bridge`
-    // (including OAuth-authenticated HTTP and SSE servers, with no secrets on
-    // disk). Sync only non-registry embedder HTTP servers into
-    // `.agents/mcp_config.json` (which also cleans up any stale DAEX-owned
-    // registry entries left there from earlier versions).
-    if (provider === "antigravity" && !managed.session.sideChatParentSessionId) {
-      try {
-        const synced = await syncLaneMcpFile({
-          provider: "antigravity",
-          folder: managed.laneWorktreePath,
-          servers: managed.session.mcpServers ?? null,
-        });
-        const notice = antigravityWorkspaceMcpNotice(synced);
-        if (notice && antigravityWorkspaceMcpNoticeBySession.get(managed.session.id) !== notice) {
-          antigravityWorkspaceMcpNoticeBySession.set(managed.session.id, notice);
-          emitChatEvent(managed, { type: "system_notice", noticeKind: "warning", severity: "warning", message: notice });
-        }
-      } catch (error) {
-        logger.warn("agent_chat.antigravity_workspace_mcp_failed", { sessionId: managed.session.id, error: getErrorMessage(error) });
-      }
-    }
+    // Antigravity 1.5.26+ advertises `mcpCapabilities.http` in default
+    // single-process mode, so all HTTP MCP servers (registry, DAEX leases, and
+    // non-registry caller servers) travel directly over ACP `session/new`
+    // (SSE servers bridge via `daex mcp stdio-bridge`). Leave
+    // `.agents/mcp_config.json` untouched here so Antigravity chats neither
+    // double-inject HTTP servers nor clobber Antigravity terminals in the same
+    // lane (`syncAntigravityTerminalMcp`).
     const permissionMode = resolveAcpPermissionMode(managed.session);
     const modelToken = devinCloud
       ? devinCloud.version ?? DEVIN_CLOUD_DEFAULT_VERSION
@@ -62401,6 +62396,31 @@ export function createAgentChatService(args: {
     return managed;
   };
 
+  const planAutoWorkGroupForParent = (
+    parentId: string,
+    opts: { allowCreateForCrossLane: boolean; childLaneId: string | null },
+  ): { group: import("../../../shared/workGroups").SessionWorkGroup; createdForParent: boolean } | null => {
+    const parentSession = managedSessions.get(parentId)?.session ?? readPersistedState(parentId);
+    if (parentSession?.identityKey || parentSession?.surface === "automation") {
+      return null;
+    }
+    const parentRow = sessionService.get(parentId);
+    if (!parentRow) return null;
+    if (parentRow.workGroup) return { group: parentRow.workGroup, createdForParent: false };
+    if (!opts.allowCreateForCrossLane) return null;
+    const isCrossLaneOrRemote = opts.childLaneId === null
+      ? true
+      : Boolean(parentRow.laneId && parentRow.laneId !== opts.childLaneId);
+    if (!isCrossLaneOrRemote || sessionService.isManuallyUngrouped?.(parentRow.id)) return null;
+    const groupName = (parentRow.title || parentRow.laneName || "Workstream").trim().slice(0, 80);
+    const autoGroup = normalizeSessionWorkGroup({
+      id: createSessionWorkGroupId(groupName),
+      name: groupName,
+      icon: "layers",
+    });
+    return autoGroup ? { group: autoGroup, createdForParent: true } : null;
+  };
+
   const createSessionInternal = async ({
     laneId,
     provider,
@@ -63145,32 +63165,15 @@ export function createAgentChatService(args: {
         const lineageParentId =
           requestedOrchestrationParentSessionId?.trim() || requestedLaunchedBySessionId?.trim() || "";
         if (lineageParentId) {
-          const parentManaged = managedSessions.get(lineageParentId);
-          const parentIsIdentityOrAutomation = Boolean(
-            parentManaged?.session.identityKey
-            || parentManaged?.session.surface === "automation",
-          );
-          const parentRow = !parentIsIdentityOrAutomation ? sessionService.get(lineageParentId) : null;
-          if (parentRow) {
-            if (parentRow.workGroup) {
-              sessionService.setWorkGroup(sessionId, parentRow.workGroup);
-            } else if (
-              parentRow.laneId
-              && parentRow.laneId !== laneId
-              && !sessionService.isManuallyUngrouped?.(parentRow.id)
-            ) {
-              // Auto-group cross-lane agent spawns under a shared workstream named after the parent.
-              const groupName = (parentRow.title || parentRow.laneName || "Workstream").trim().slice(0, 80);
-              const autoGroup = normalizeSessionWorkGroup({
-                id: createSessionWorkGroupId(groupName),
-                name: groupName,
-                icon: "layers",
-              });
-              if (autoGroup) {
-                sessionService.setWorkGroup(parentRow.id, autoGroup);
-                sessionService.setWorkGroup(sessionId, autoGroup);
-              }
+          const planned = planAutoWorkGroupForParent(lineageParentId, {
+            allowCreateForCrossLane: true,
+            childLaneId: laneId,
+          });
+          if (planned) {
+            if (planned.createdForParent) {
+              sessionService.setWorkGroup(lineageParentId, planned.group);
             }
+            sessionService.setWorkGroup(sessionId, planned.group);
           }
         }
       }
@@ -63821,7 +63824,7 @@ export function createAgentChatService(args: {
         ? managed.runtime
         : await startPiRuntime(managed)),
     },
-    kimi: { ensureRuntime: (managed) => ensureAcpSessionRuntime(managed) },
+    acp: { ensureRuntime: (managed) => ensureAcpSessionRuntime(managed) },
   });
 
   /** A handoff's own words for a provider fork the table refused. */
@@ -69693,7 +69696,7 @@ export function createAgentChatService(args: {
         (fromSessionId) => externalChatContext(fromSessionId)?.machineName,
         { readHint: managed.session.agentLaunched !== true },
       );
-    const agentText = relayNote ? `${relayNote}\n\n${withoutAgentRelaySenderNote(trimmed)}` : trimmed;
+    const agentText = relayNote ? `${relayNote}\n\n${withoutMessageSourceNote(trimmed)}` : trimmed;
 
     if (hasLivePendingInput(managed) && !metadata?.scheduledWake && !allowPendingInput) {
       throw new Error(PENDING_INPUT_SEND_BLOCKED_MESSAGE);
@@ -93726,7 +93729,6 @@ export function createAgentChatService(args: {
     eventHistoryBySession.delete(trimmedSessionId);
     transcriptHistoryCacheBySession.delete(trimmedSessionId);
     resolvedTranscriptPathBySession.delete(trimmedSessionId);
-    antigravityWorkspaceMcpNoticeBySession.delete(trimmedSessionId);
     freeModelHelperDecisionsLogged.delete(trimmedSessionId);
     codexAutoReviewApprovals.delete(trimmedSessionId);
     lastTurnStartedAtBySession.delete(trimmedSessionId);
@@ -97897,16 +97899,21 @@ export function createAgentChatService(args: {
       }
       const requestedIds = [normalizedAgentId, normalizedTaskId].filter((value): value is string => value != null);
       // A `/swarm` worker is on the chat's swarm roster, whether or not it is
-      // also listed as a subagent, and its log does not open with a parent's
-      // message, so the subagent reader below would refuse it. The roster is
-      // one small cached file: it is asked first, before any transcript scan
-      // (the team board polls this).
+      // also listed as a subagent (the team board opens any member). The
+      // roster is one small cached file, so it is asked first, before the
+      // scan of the chat's transcript below; the dialect reads the worker's
+      // log once it finds the worker on the coordinator's roster too.
       if (provider === "antigravity") {
         const coordinatorId = antigravityConversationIdFor(normalizedSessionId);
         const members = coordinatorId ? await antigravitySwarmMemberIds(coordinatorId) : new Set<string>();
         const memberId = requestedIds.find((id) => members.has(id));
         if (memberId) {
-          return sliceTranscriptMessages(await readAntigravitySwarmMemberTranscript(memberId, signal), {
+          const transcript = await storedAcpTranscript({
+            subagentId: memberId,
+            parentSessionId: coordinatorId,
+            ...(signal ? { signal } : {}),
+          });
+          return sliceTranscriptMessages(transcript, {
             ...(normalizedLimit !== undefined ? { limit: normalizedLimit } : {}),
             ...(normalizedOffset !== undefined ? { offset: normalizedOffset } : {}),
           });
@@ -97918,11 +97925,18 @@ export function createAgentChatService(args: {
           if (subagent.agentId) ownIds.add(subagent.agentId);
         }
       }
+      const parentAcpSessionId = managed?.runtime?.kind === "acp"
+        ? managed.runtime.session.sessionId
+        : readPersistedState(normalizedSessionId)?.acpSessionId ?? null;
       for (const id of new Set(requestedIds.filter((value) => ownIds.has(value)))) {
         if (signal?.aborted) break;
         let transcript: AgentChatSubagentTranscriptMessage[];
         try {
-          transcript = await storedAcpTranscript({ subagentId: id, ...(signal ? { signal } : {}) });
+          transcript = await storedAcpTranscript({
+            subagentId: id,
+            ...(parentAcpSessionId ? { parentSessionId: parentAcpSessionId } : {}),
+            ...(signal ? { signal } : {}),
+          });
         } catch (error) {
           logger.warn("agent_chat.acp_subagent_transcript_failed", {
             sessionId: normalizedSessionId,
@@ -103395,6 +103409,16 @@ ${schedule.prompt}`
         return null;
       }
     },
+    /**
+     * Workstream Group to propagate when this chat spawns a child on another
+     * machine (`machines.call`). Returns `{ group, createdForParent }` so the
+     * caller can persist a newly minted group on the parent only once the
+     * remote spawn succeeds.
+     */
+    planWorkGroupForRemoteChild: (
+      sessionId: string,
+    ): { group: import("../../../shared/workGroups").SessionWorkGroup; createdForParent: boolean } | null =>
+      planAutoWorkGroupForParent(sessionId, { allowCreateForCrossLane: true, childLaneId: null }),
     getSessionCapabilities,
     reserveAgentSpawn,
     releaseAllDraftWarmups,

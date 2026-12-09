@@ -28,6 +28,7 @@ export type StoredMachine = {
   update_state_at?: number | null;
   channel: string | null;
   ade_home: string | null;
+  running_version?: string | null;
   last_seen_at: number | null;
   created_at: number | null;
 };
@@ -781,8 +782,9 @@ export class FakeD1Database {
     if (normalized.includes("insert into machines")) {
       // values[19..20] look up an ADE Cloud computer's name (no cloud tables here).
       // values[21] is the update track (no test here reads it).
-      // values[22..25] feed the `where`: a known key, or room under the cap.
-      const [capUserId, capMachineKey, countUserId, cap] = values.slice(22, 26);
+      // values[22] is running_version.
+      // values[23..26] feed the `where`: a known key, or room under the cap.
+      const [capUserId, capMachineKey, countUserId, cap] = values.slice(23, 27);
       const known = this.rows.some((entry) => entry.user_id === capUserId && entry.machine_key === capMachineKey);
       if (!known && this.rows.filter((entry) => entry.user_id === countUserId).length >= Number(cap)) return 0;
       // The last value is the Relay-retention flag (a plain beat also binds the forgotten check before it).
@@ -805,6 +807,7 @@ export class FakeD1Database {
         created_at: values[12] == null ? null : Number(values[12]),
         channel: values[14] == null ? null : String(values[14]),
         ade_home: values[15] == null ? null : String(values[15]),
+        running_version: values[22] == null ? null : String(values[22]),
         // Overwritten, not coalesced, on conflict: mirrors `excluded.update_*`.
         update_state: values[16] == null ? null : String(values[16]),
         update_target_version: values[17] == null ? null : String(values[17]),
@@ -838,6 +841,7 @@ export class FakeD1Database {
           hardware_id: row.hardware_id ?? existing.hardware_id,
           channel: row.channel ?? existing.channel ?? null,
           ade_home: row.ade_home ?? existing.ade_home ?? null,
+          running_version: row.running_version ?? existing.running_version ?? null,
           // Mirror the source's `coalesce(excluded.x, machines.x)` exactly, so
           // a revert to a bare overwrite fails the old-host test here rather
           // than being absorbed by the fake.

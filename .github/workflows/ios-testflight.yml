@@ -8,11 +8,13 @@ name: iOS TestFlight
 # scripts/release-tools/ios-testflight-ci.sh does the work. The normal app
 # (com.ade.ios) gets builds only from stable releases.
 #
-# It runs only when iOS code changed since the last ADE Beta build (the newest
-# ios-beta-v*-build* tag), so a beta that left iOS alone makes no TestFlight
-# build. The base is the last ADE Beta build, not the previous beta: a beta
-# whose TestFlight build failed must not hide its iOS changes from the next
-# one.
+# It runs when iOS code changed since the last ADE Beta build (the newest
+# ios-beta-v*-build* tag), OR when that last ADE Beta build tag is at least
+# 75 days old (TestFlight builds expire after 90 days, so a quiet iOS period
+# still gets a fresh build before expiry). The base is the last ADE Beta build,
+# not the previous beta: a beta whose TestFlight build failed must not hide its
+# iOS changes from the next one. A weekly schedule also checks freshness so
+# TestFlight never silently expires even if desktop betas pause.
 #
 # It also skips when the newest build of ios-main.yml on main failed (the
 # iOS build and tests of main, which ci-pass and the beta do not wait for),
@@ -39,6 +41,10 @@ name: iOS TestFlight
 # the `xcode-27` runner image has Xcode 27; macos-26 stops at 26.6.
 
 on:
+  # Weekly backup freshness check so DAEX Beta on TestFlight refreshes before
+  # Apple's 90-day build expiry even when apps/ios/ has no commits.
+  schedule:
+    - cron: "0 14 * * 1"
   workflow_call:
     inputs:
       label:
@@ -89,13 +95,15 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Decide whether iOS changed
+      - name: Decide whether iOS changed or TestFlight is nearing expiry
         id: gate
         env:
           INPUT_SHA: ${{ inputs.sha }}
           INPUT_LABEL: ${{ inputs.label }}
           INPUT_REF: ${{ inputs.git_ref }}
+          EVENT_NAME: ${{ github.event_name }}
           FORCE: ${{ inputs.force && 'true' || '' }}
+          IOS_TESTFLIGHT_MAX_AGE_DAYS: "75"
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -109,22 +117,37 @@ jobs:
               exit 1
             fi
             sha="$(git rev-parse --verify --quiet "refs/remotes/origin/$ref^{commit}" || git rev-parse --verify "$ref^{commit}")"
-            label="manual build of $ref"
+            if [ "$EVENT_NAME" = "schedule" ]; then
+              label="scheduled TestFlight refresh of $ref"
+            else
+              label="manual build of $ref"
+            fi
           fi
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Could not resolve $sha to a commit."; exit 1; }
           # The paths that change the iPhone app: its sources, and this
           # pipeline. Generated iOS files are committed under apps/ios.
           paths=(apps/ios .github/workflows/ios-testflight.yml scripts/release-tools/ios-testflight-ci.sh)
           base_tag="$(git tag --list 'ios-beta-v*-build*' --sort=-creatordate | head -n 1)"
+          expiring=false
           if [ -z "$base_tag" ]; then
             changed=1
             reason="no earlier ADE Beta build tag"
           else
             changed="$(git diff --name-only "$base_tag..$sha" -- "${paths[@]}" | wc -l | tr -d ' ')"
             reason="$changed iOS files changed since $base_tag"
+            # TestFlight builds expire after 90 days; rebuild once the newest
+            # ios-beta tag is at least IOS_TESTFLIGHT_MAX_AGE_DAYS (75) days old.
+            tag_epoch="$(git for-each-ref --format='%(creatordate:unix)' "refs/tags/$base_tag" | head -n 1)"
+            now_epoch="$(date -u +%s)"
+            max_age_sec=$((IOS_TESTFLIGHT_MAX_AGE_DAYS * 86400))
+            if [[ "$tag_epoch" =~ ^[0-9]+$ ]] && [ $((now_epoch - tag_epoch)) -ge "$max_age_sec" ]; then
+              age_days=$(( (now_epoch - tag_epoch) / 86400 ))
+              expiring=true
+              reason="$base_tag is ${age_days}d old (>= ${IOS_TESTFLIGHT_MAX_AGE_DAYS}d TestFlight refresh threshold); $reason"
+            fi
           fi
           run=false
-          if [ -n "$FORCE" ] || [ "$changed" -gt 0 ]; then run=true; fi
+          if [ -n "$FORCE" ] || [ "$changed" -gt 0 ] || [ "$expiring" = true ]; then run=true; fi
           [ -n "$FORCE" ] && reason="forced; $reason"
           # A red ios-main.yml on main means main's Swift tests fail. The
           # check walks the newest 100 finished runs, newest first, and stops

@@ -506,9 +506,13 @@ extension WorkChatSessionView {
       // with no chip is not a row at all (`ctoThreadEntries`).
       let suppressed = group.turnId.flatMap { ctoTurnTrackedSpawns.suppressedSessionIdsByTurn[$0] }
       let tracked = group.turnId.flatMap { ctoTurnTrackedSpawns.trackedByTurnAndSession[$0] } ?? [:]
-      let chips = ctoChips(for: group.members, suppressedTrackedSessionIds: suppressed)
-      if !chips.isEmpty {
-        CtoToolChipsRow(chips: chips, accent: ctoLive?.look.ctoAccent ?? ADEColor.ctoAccent, onOpenRemote: onOpenRemoteSpawnedChat, trackedBySessionId: tracked)
+      // A turn line holds its tools: its chips come with the turn's end, not twice.
+      let chips = group.toolsOnTurnLine ? [] : ctoChips(for: group.members, suppressedTrackedSessionIds: suppressed)
+      VStack(alignment: .leading, spacing: 8) {
+        if !chips.isEmpty {
+          CtoToolChipsRow(chips: chips, accent: ctoLive?.look.ctoAccent ?? ADEColor.ctoAccent, onOpenRemote: onOpenRemoteSpawnedChat, trackedBySessionId: tracked)
+        }
+        ForEach(group.scoutAsks) { WorkScoutAskCard(item: $0) }
       }
     case .toolGroup(let group):
       timelineToolGroup(group, entryId: entry.id)
@@ -649,6 +653,14 @@ extension WorkChatSessionView {
         actions: group.computerUseActions,
         compactAll: group.computerUseCompact
       )
+      ForEach(group.scoutAsks) { WorkScoutAskCard(item: $0) }
+    } else if !group.scoutAsks.isEmpty {
+      // Scout asks draw as handoff rows; the cluster's other tools stay on
+      // the turn line, or in its own panel when no turn line holds them.
+      VStack(alignment: .leading, spacing: 4) {
+        ForEach(group.scoutAsks) { WorkScoutAskCard(item: $0) }
+        if !group.toolsOnTurnLine { toolCallsPanel(group, entryId: entryId) }
+      }
     } else {
       toolCallsPanel(group, entryId: entryId)
     }

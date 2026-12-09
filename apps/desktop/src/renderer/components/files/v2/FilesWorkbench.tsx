@@ -9,7 +9,11 @@ import { INERT_ATTR } from "../../shared/inertAttr";
 import { createMonacoModelRegistry } from "../monacoModelRegistry";
 import { MonochromeFileIconsContext, resolveLanguageId } from "../filePresentation";
 import { FilesExplorer, type FilesExplorerContextMenuEvent } from "../FilesExplorer";
-import { clearDirtyBuffersForWorkspace, replaceDirtyBufferValuesForWorkspace } from "../../../lib/dirtyWorkspaceBuffers";
+import {
+  clearDirtyBuffersForWorkspace,
+  replaceDirtyBufferValuesForWorkspace,
+  setRemoteDirtyEditorCountForScope,
+} from "../../../lib/dirtyWorkspaceBuffers";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
 import {
   defaultFilesWorkspaceId,
@@ -881,6 +885,13 @@ function FilesWorkbenchOnCopy({
       }
     };
   }, [allOpenTabs, dirtyBufferRevision, dirtyTabIds, machinePin, projectCacheKey, resolveTabContext, workspacesListedCacheKey]);
+
+  useEffect(() => {
+    setRemoteDirtyEditorCountForScope(projectCacheKey, machinePin ? dirtyTabIds.size : 0);
+    return () => {
+      setRemoteDirtyEditorCountForScope(projectCacheKey, 0);
+    };
+  }, [dirtyTabIds.size, machinePin, projectCacheKey]);
 
   /* ---- Workspace resolution ---- */
   useEffect(() => {

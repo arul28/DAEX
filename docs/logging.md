@@ -384,6 +384,17 @@ daily budget. `connections` / `cloud_lane_launch` and server-side
 `cold_queued` | `cold` | `none`) to measure warm per-repo snapshot hit rates and
 snapshot queue rates without paths, repo names, or IDs.
 
+**Automatic update deferrals.** `ade_feature_used` with `feature: "updates"`,
+`mode: "automatic"` (`interactive: false`), and `action` `auto_apply_deferred`
+(`autoUpdateService.ts`) or `install_on_quit_deferred` (`installOnQuit.ts`)
+records why a ready automatic update waited: closed `defer_*` outcomes only
+(`defer_os_active`, `defer_runtime_busy`, `defer_unsaved_editors`,
+`defer_voice_dictation`, `defer_recording`, `defer_remote_interaction`,
+`defer_scheduled_work`, `defer_power_event`, `defer_safety_check`,
+`defer_agents_running`, `defer_work_unknown`). Never file paths, project names,
+versions, or error strings. A four-hour dedupe key per action and outcome bounds
+volume cleanly under the existing `ade_feature_used` daily budget.
+
 **Budgets.** Capture is lazy and batched, with a hard installation-wide budget
 of 200 events per UTC day (`DEFAULT_DAILY_BUDGET`), tighter per-event budgets
 (`EVENT_DAILY_BUDGETS`) and per-minute caps, deduplication windows and bounded

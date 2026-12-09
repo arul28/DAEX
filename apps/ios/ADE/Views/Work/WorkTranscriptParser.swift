@@ -1337,6 +1337,8 @@ func parseWorkChatTranscript(_ raw: String) -> [WorkChatEnvelope] {
         if let bot = WorkBotAuthor(metadata: metadata) {
           parsed.userMessageBotAuthor = bot
         }
+        parsed.userMessageProvenance = WorkChatProvenance(metadata: metadata)
+        parsed.userMessageSentThroughMcp = metadata["remoteMcp"] is [String: Any]
         if let author = metadata["author"] as? [String: Any], (author["kind"] as? String) == "guest" {
           parsed.userMessageGuestAuthorName = ((author["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         }
@@ -1376,6 +1378,9 @@ private func workSpawnCompletionEvent(
         let completion = container["spawnCompletion"] as? [String: Any],
         let childSessionId = optionalString(completion["childSessionId"])
   else { return nil }
+  // A scout's answer to an ask carries `spawnCompletion` too: it stays a
+  // message, so its ask card (`workScoutAskReplies`) reads the reply.
+  if container["botReply"] is [String: Any] { return nil }
   let spawnKind = optionalString(completion["spawnKind"])
   if !includePeer, spawnKind == "peer" { return nil }
   let status = optionalString(completion["status"]) ?? "completed"

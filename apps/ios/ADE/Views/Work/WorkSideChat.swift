@@ -15,7 +15,7 @@ import SwiftUI
 /// Providers with a native fork (or, for Muse, a native side chat). Mirrors
 /// `SIDE_CHAT_PROVIDERS` (`HANDOFF_FORK_PROVIDERS` without Cursor, whose fork
 /// replays the transcript).
-let workSideChatProviders: Set<String> = ["claude", "codex", "muse", "opencode", "droid", "copilot", "kimi", "pi"]
+let workSideChatProviders: Set<String> = ["claude", "codex", "muse", "opencode", "droid", "copilot", "kimi", "pi", "antigravity"]
 
 func workProviderSupportsSideChat(_ provider: String?) -> Bool {
   guard let provider = provider?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),

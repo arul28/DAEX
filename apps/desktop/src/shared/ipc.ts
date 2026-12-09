@@ -111,6 +111,8 @@ export const IPC = {
   appOpenPathInEditor: "ade.app.openPathInEditor",
   appLogDebugEvent: "ade.app.logDebugEvent",
   appReportRendererMemory: "ade.app.reportRendererMemory",
+  appReportDirtyBufferCount: "ade.app.reportDirtyBufferCount",
+  appReportVoiceDictationActive: "ade.app.reportVoiceDictationActive",
   captureGestureUpdateSettings: "ade.captureGesture.updateSettings",
   captureGestureGetHealth: "ade.captureGesture.getHealth",
   captureGestureRetry: "ade.captureGesture.retry",

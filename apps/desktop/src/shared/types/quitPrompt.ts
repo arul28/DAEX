@@ -25,7 +25,13 @@ export type QuitPromptRequest = {
    * installs it; false: it waits so running work is not stopped. Absent when
    * no update is waiting, or for a restart.
    */
-  updateOnQuit?: { version: string; installs: boolean } | null;
+  updateOnQuit?: {
+    version: string;
+    installs: boolean;
+    deferReason?: "agents_running" | "unsaved_editors" | "work_unknown";
+  } | null;
+  /** Number of unsaved Monaco editor buffers across open desktop windows. */
+  unsavedEditors?: number;
 };
 
 /**

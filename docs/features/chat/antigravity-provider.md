@@ -4,9 +4,9 @@ DAEX runs Google's Antigravity CLI, `agy`, two ways: chats run `agy acp` on the
 shared ACP host ([acp-providers-spec.md](acp-providers-spec.md)); terminals run
 the `agy` TUI. ACP lives in the CLI since 1.5.0 (the old standalone
 `agy_acp_server` is gone), so DAEX pins the CLI (tool `antigravity`, currently
-1.5.20). Facts below were verified on 1.5.6 and re-checked on 1.5.19
-(2026-11-28, Windows x64); 1.5.20's `initialize`, help and session errors were
-checked on 2026-11-29 without a sign-in. Re-verify when the pin moves.
+1.5.27). Facts below were verified on 1.5.6 and re-checked on 1.5.19
+(2026-11-28, Windows x64); 1.5.27's `initialize`, `--help`, and ACP/Swarm
+capabilities were checked on 2026-12-09. Re-verify when the pin moves.
 
 ## Source file map
 
@@ -50,21 +50,24 @@ checked on 2026-11-29 without a sign-in. Re-verify when the pin moves.
 - **Ambient Google keys never pick the account.** Google credential variables
   are stripped; only the recorded method's come back
   (`antigravityCredentialEnv`).
-- **MCP is stdio natively over ACP** (no `mcpCapabilities`; `callerMcpServers.ts`). Servers
-  in agy's own `mcp_config.json` also load, and a same-named one there wins.
-  DAEX's own per-session HTTP MCP leases (such as `daex-cto` for scouts) reach
-  Antigravity through `daex mcp stdio-bridge` (reading the loopback URL and auth
-  headers from env, never argv or disk), and sessions with per-session leases
-  run in a private `agy acp` process so they never share or leak MCP config
-  across chats in the same folder. Remote HTTP and SSE servers from DAEX's MCP
-  registry (including OAuth-signed-in and header-keyed servers) reach
-  Antigravity through the secret-free `daex mcp stdio-bridge registry <name>`
-  stdio bridge over ACP in chats (and in `.agents/mcp_config.json` for
-  terminals), reading credentials live from the local encrypted vault with no
-  secrets written to disk.
+- **MCP is stdio and native HTTP over ACP** (1.5.26+ advertises
+  `mcpCapabilities.http: true` in default single-process mode, with per-session
+  isolation and separate `Authorization` headers). Servers in agy's own
+  `mcp_config.json` also load; 1.5.26+ prevents client server names from
+  colliding with or hiding them. DAEX's per-session HTTP MCP leases (such as
+  `daex-cto` for scouts) and registry HTTP servers ride ACP `session/new`
+  natively over HTTP; legacy SSE servers still bridge through
+  `daex mcp stdio-bridge registry <name>`. Because 1.5.26+ loads client MCP
+  tools lazily through `call_mcp_tool` by default, DAEX passes
+  `_meta.antigravity.eagerMcpServers` for its own lease servers (`daex-cto`) so
+  scouts see their control tools immediately while user/registry servers keep
+  lazy loading. Chats leave `.agents/mcp_config.json` untouched so they neither
+  double-inject HTTP servers nor clobber Antigravity terminals in the same lane;
+  Antigravity terminals still sync `.agents/mcp_config.json` via
+  `trackedCliUserMcp.ts`.
 - **Scouts / CTO:** Antigravity is eligible for scouts (`CTO_LIVE_REDIRECT_PROVIDERS`),
-  using concurrent `session/prompt` mid-turn steering and the `daex-cto` stdio
-  MCP bridge.
+  using concurrent `session/prompt` mid-turn steering and native HTTP `daex-cto`
+  (opted into `_meta.antigravity.eagerMcpServers`).
 - **PDF resources never reach the model**; binary attachments go by path
   (`readsBinaryAttachments`), which agy's `read_file` can read.
 - **Failed turns look like answers** over ACP; the session log is the truth
@@ -99,7 +102,9 @@ checked on 2026-11-29 without a sign-in. Re-verify when the pin moves.
 - `authMethods`: `oauth-personal`, `oauth-business`, `gemini-api-key`,
   `agent-platform`. Unauthenticated `session/new` → `-32000`.
 - `loadSession`; session `resume`, `close`, `load`, `list`,
-  `additionalDirectories`. With close, chats in one lane share a process.
+  `additionalDirectories`, and `fork` (1.5.23+; wired into `chatProviderFork.ts`,
+  `HANDOFF_FORK_PROVIDERS`, and side chats on desktop and iOS). With close,
+  chats in one lane share a process.
 - Rejoin: DAEX resumes a chat's session with `session/resume`. A session agy
   cannot read answers -32603 "Failed to read session …; retry, or load it with
   session/load" (1.5.19, 1.5.20), so DAEX tries `session/load` once; its
@@ -224,9 +229,14 @@ before each prompt and reads only the newest new step after it
 
 ### Tool calls
 
-- Permission options are only `allow_once` and `reject_once`.
-- Edit paths like `/C:/Users/…` lose the leading slash. A snippet edit is placed
-  on its real lines when the snippet occurs once (files ≤ 512 KB).
+- Permission options are only `allow_once` and `reject_once`. Since 1.5.25,
+  `auto` and `accept-edits` escalations carry `_meta.antigravity.autoReview`
+  metadata; `acpPermissionBridge.ts` extracts its escalation reason into the
+  permission card's `decisionReason` and description.
+- Edit paths like `/C:/Users/…` lose the leading slash. Multi-hunk `edit_file`
+  updates (1.5.22+, one `diff` item per hunk) are coalesced per path in
+  `antigravitySessionUpdates.ts` so earlier hunks are not overwritten, and
+  unique non-overlapping hunks are placed onto their real lines in files ≤ 512 KB.
 - `write_file`: new-file text comes from the `Content` argument (the diff had an
   extra newline until 1.5.9).
 - `run_command`: agy's header is stripped (a command that went to the
@@ -350,6 +360,19 @@ So DAEX reads the logs for subagent cards only (`dialect.backgroundWork`,
   output and the reply it wakes still come only over ACP. One still running
   after 3 h (`SESSION_STALE_AFTER_MS`, the stale bar) is let go, so a dev
   server left up does not hold agy's process forever.
+- **Swarm (`/swarm`) & nested subagents (`/boost`, `/teamwork`):**
+  `antigravityChildWork.ts` also watches
+  `<cliDir>/brain/<sessionId>/.system_generated/swarm/members.json` (read-only)
+  for native `/swarm` workers, surfacing each non-coordinator worker as a
+  subagent card (`@<name>`, `agentType: "swarm"`) with full transcripts
+  authorized via `parentSessionId` in `antigravitySubagentTranscript.ts`. Live
+  roster state in `members.json` takes precedence over coordinator inbox (`101`)
+  board notices: `working` workers keep `hasOpenWork()` true so DAEX never
+  idle-kills an active swarm, `parked` (`wake_mode: mentions|anything`) workers
+  show as standing by without pinning idle processes open, and `killed`/`stopped`
+  workers settle as stopped. `readChild` also discovers nested `invoke_subagent`
+  grandchildren (bounded to depth 4 / 64 children) so `/boost` and `/teamwork`
+  nested workers appear as live subagent cards.
 - `steps.status`: 3 done, 6 cancelled (also a command stopped by
   `session/cancel`), 12 interrupted (read as cancelled), 7 failed/denied
   (a refusal names itself in `error_details`), 9 awaiting approval, else
@@ -387,8 +410,9 @@ and the new team is read fresh.
 
 The desktop reads only while the team board or the chat actions pane is open,
 every 2 s; the iPhone reads only while its board is on screen. A worker's
-transcript opens through `chat.getSubagentTranscript`: a conversation id on the
-chat's swarm roster is served without the subagent check. The coordinator's
+transcript opens through `chat.getSubagentTranscript`: an id on the chat's swarm
+roster is checked first, and the dialect reads the worker's log once it finds
+the worker on the coordinator's roster (`readAntigravitySwarmRoster`). The coordinator's
 `[Open the Swarm UI](sidecar://swarm/swarm_board/...)` link opens DAEX's board,
 on desktop, web and iPhone. The call that starts the team (agy's
 `manage_swarm`, Claude's `TeamCreate`, or a Claude `Agent` call with a

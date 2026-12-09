@@ -103,7 +103,7 @@ export function workToolFamilyLabel(family: WorkToolFamily): string {
   return TOOL_FAMILY_LABELS[family];
 }
 
-import { UNGROUPED_WORK_GROUP_KEY } from "../../../shared/workGroups";
+import { UNGROUPED_WORK_GROUP_KEY, workGroupCanonicalKey } from "../../../shared/workGroups";
 export const UNGROUPED_WORK_GROUP_FILTER_KEY = UNGROUPED_WORK_GROUP_KEY;
 
 export type WorkSessionFilters = {
@@ -195,8 +195,15 @@ export function matchesWorkSessionFilters(
   if (filters.machine.length > 0 && !filters.machine.includes(ctx.machineId)) return false;
 
   if ((filters.group?.length ?? 0) > 0) {
-    const groupKey = session.workGroup?.id ?? UNGROUPED_WORK_GROUP_FILTER_KEY;
-    if (!filters.group!.includes(groupKey)) return false;
+    if (!session.workGroup) {
+      if (!filters.group!.includes(UNGROUPED_WORK_GROUP_FILTER_KEY)) return false;
+    } else {
+      const canonicalKey = workGroupCanonicalKey(session.workGroup);
+      const matches =
+        filters.group!.includes(session.workGroup.id)
+        || (canonicalKey != null && filters.group!.includes(canonicalKey));
+      if (!matches) return false;
+    }
   }
 
   if (filters.hasPr && !ctx.laneHasPr(session.laneId)) return false;

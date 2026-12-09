@@ -4,6 +4,7 @@
 // boundary; everything else runs for real.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -11,7 +12,19 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { isAppleNetworkError, retryTransient } from "../apps/desktop/scripts/release-retry.mjs";
-import { releaseNotes } from "./beta/beta-lib.mjs";
+import { BETA_KEEP, BETA_MIN_AGE_MS, betaRollupNotes, prunePlan, releaseNotes } from "./beta/beta-lib.mjs";
+import { resolvePinnedTags } from "./beta/prune.mjs";
+import { buildBetaChangelogMdx, computeGitBetaRollupNotes } from "./beta/write-beta-changelog.mjs";
+import { BetaGateUnavailableError, evaluateBetaGate, parseNextCursor } from "./release-tools/beta-gate.mjs";
+import {
+  evaluateIosMinimum,
+  fetchHighestValidIosBuildFromAsc,
+  highestIosBuildFromGitTags,
+  highestLiveAppStoreIosBuildFromPages,
+  highestValidIosBuildFromAscPages,
+  parseMobileMinimum,
+} from "./release-tools/check-ios-minimum.mjs";
+import { buildReleaseManifest } from "./release-tools/release-manifest.mjs";
 import { assertMachOArchitectures } from "../apps/desktop/scripts/validate-macho-arch.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -261,4 +274,361 @@ test("a beta's notes list one line per merged PR, from squash subjects and merge
     for (const line of lines) assert.match(line, /^- .*\(#\d+\)$/, label);
   }
   assert.match(releaseNotes({ commits: [], previousTag: null, sha: "abc" }), /^- No pull requests merged in this range\.$/m);
+});
+
+test("beta-gate filters stats_v2 quota checks to desktop/brain projects, paginates cursors, and catches carried-over regressions", async () => {
+  assert.equal(
+    parseNextCursor('<https://us.sentry.io/api/0/x/?cursor=0:100:0>; rel="next"; results="true"; cursor="0:100:0"'),
+    "0:100:0",
+  );
+  assert.equal(
+    parseNextCursor('<https://us.sentry.io/api/0/x/?cursor=0:100:0>; rel="next"; results="false"; cursor="0:100:0"'),
+    null,
+  );
+
+  const jsonResponse = (body, link = null) => ({
+    ok: true,
+    status: 200,
+    headers: { get: (name) => (name.toLowerCase() === "link" ? link : null) },
+    json: async () => body,
+  });
+
+  // Scenario 1: ade-web had quota drops (ignored because stats_v2 filters to desktop/brain),
+  // pagination spans 2 pages for beta error logs and stable baseline logs, and an issue carried
+  // over from beta.2 (not present in stable) causes FAIL.
+  const capturedStatsUrls = [];
+  const capturedLogUrls = [];
+  const fetchScenario1 = async (urlObj) => {
+    const url = new URL(urlObj.toString());
+    if (url.pathname.endsWith("/projects/")) {
+      return jsonResponse([
+        { slug: "ade-desktop", id: "101" },
+        { slug: "ade-brain", id: "102" },
+        { slug: "ade-web", id: "103" },
+      ]);
+    }
+    if (url.pathname.endsWith("/stats_v2/")) {
+      capturedStatsUrls.push(url);
+      // Include a rate-limited drop for ade-web (103) to prove client defense too; 101/102 have 0.
+      return jsonResponse({
+        groups: [
+          { by: { outcome: "rate_limited", reason: "org_quota", project: "103" }, totals: { "sum(quantity)": 999 } },
+          { by: { outcome: "rate_limited", reason: "org_quota", project: "101" }, totals: { "sum(quantity)": 0 } },
+        ],
+      });
+    }
+    if (url.pathname.endsWith("/issues/")) {
+      const q = url.searchParams.get("query") ?? "";
+      const project = url.searchParams.get("project");
+      if (project === "101" && q.includes("release:ade@1.2.142-beta.4")) {
+        return jsonResponse([
+          // Known stable issue: should NOT fail.
+          { id: "iss-stable", shortId: "ADE-1", title: "known stable bug", count: "5", firstRelease: { version: "ade@1.2.140" } },
+          // Regression introduced in beta.2 and STILL occurring in beta.4: MUST fail!
+          { id: "iss-beta2", shortId: "ADE-2", title: "carried over from beta.2", count: "3", firstRelease: { version: "ade@1.2.142-beta.2" } },
+        ]);
+      }
+      if (project === "101" && q.includes("release:ade@1.2.141")) {
+        return jsonResponse([
+          { id: "iss-stable", shortId: "ADE-1", title: "known stable bug", count: "40" },
+        ]);
+      }
+      return jsonResponse([]);
+    }
+    if (url.pathname.endsWith("/events/")) {
+      capturedLogUrls.push(url);
+      const q = url.searchParams.get("query") ?? "";
+      const cursor = url.searchParams.get("cursor");
+      if (q === "release:ade@1.2.142-beta.4") {
+        return jsonResponse({ data: [{ project: "ade-desktop", "os.name": "macOS", "count()": 12 }] });
+      }
+      if (q.includes("app.started")) {
+        return jsonResponse({ data: [{ message: "app.started", "os.name": "macOS", "count()": 2 }] });
+      }
+      if (q.includes("release:ade@1.2.142-beta.4 severity:[error,fatal]")) {
+        if (!cursor) {
+          return jsonResponse(
+            { data: [{ message: "known.err", "count()": 1 }] },
+            '<https://us.sentry.io/api/0/organizations/ade-app/events/?cursor=p2>; rel="next"; results="true"; cursor="p2"',
+          );
+        }
+        // Hidden on page 2! Without pagination this new error would be missed.
+        return jsonResponse({ data: [{ message: "page2.new.err", "count()": 4 }] });
+      }
+      if (q.includes("release:ade@1.2.141 severity:[error,fatal]")) {
+        return jsonResponse({ data: [{ message: "known.err", "count()": 10 }] });
+      }
+    }
+    throw new Error(`Unexpected URL ${url}`);
+  };
+
+  const outcome = await evaluateBetaGate({
+    tag: "v1.2.142-beta.4",
+    token: "test-token",
+    since: "2026-12-09T10:00:00.000Z",
+    stable: "1.2.141",
+    now: Date.parse("2026-12-09T12:00:00.000Z"),
+    fetchImpl: fetchScenario1,
+  });
+
+  assert.equal(capturedStatsUrls.length, 1);
+  assert.deepEqual(capturedStatsUrls[0].searchParams.getAll("project"), ["101", "102"]);
+  assert.ok(capturedLogUrls.length > 0);
+  for (const logUrl of capturedLogUrls) {
+    assert.deepEqual(logUrl.searchParams.getAll("project"), ["101", "102"]);
+  }
+  assert.equal(outcome.result, "fail");
+  assert.ok(!outcome.failures.some((f) => f.includes("dropped")), "ade-web quota drops must not fail desktop beta gate");
+  assert.ok(outcome.failures.some((f) => f.includes("ADE-2") && f.includes("ade@1.2.142-beta.2")), "carried-over beta.2 regression must fail");
+  assert.ok(!outcome.failures.some((f) => f.includes("ADE-1")), "known stable issue must not fail");
+  assert.ok(outcome.failures.some((f) => f.includes("page2.new.err ×4")), "paginated page-2 error must be caught");
+
+  // Truncated issue/log query (hitting maxPages) must throw BetaGateUnavailableError, never pass.
+  await assert.rejects(
+    () => evaluateBetaGate({
+      tag: "v1.2.142-beta.4",
+      token: "test-token",
+      since: "2026-12-09T10:00:00.000Z",
+      stable: "1.2.141",
+      maxPages: 1,
+      fetchImpl: fetchScenario1,
+    }),
+    BetaGateUnavailableError,
+  );
+});
+
+test("prunePlan keeps max(25 betas, 7 days) plus ring-pinned tags, and resolvePinnedTags fails closed", async () => {
+  const now = Date.parse("2026-12-09T12:00:00.000Z");
+  const releases = [];
+  const tagCommits = { "v1.2.141": "stable-sha" };
+  // Create 30 published betas: 1..30 (30 is newest).
+  // Make betas 3..30 younger than 7 days (28 betas within 7 days), beta 2 pinned (10 days old), beta 1 old & unpinned (10 days old).
+  for (let n = 1; n <= 30; n += 1) {
+    const tag = `v1.2.142-beta.${n}`;
+    const ageMs = n >= 3 ? (30 - n) * 3 * 3_600_000 : 10 * 24 * 3_600_000;
+    releases.push({
+      tag,
+      draft: false,
+      prerelease: true,
+      publishedAt: new Date(now - ageMs).toISOString(),
+      createdAt: new Date(now - ageMs).toISOString(),
+    });
+    tagCommits[tag] = `sha-${n}`;
+  }
+  assert.equal(BETA_KEEP, 25);
+  assert.equal(BETA_MIN_AGE_MS, 7 * 24 * 60 * 60 * 1000);
+
+  const plan = prunePlan({
+    releases,
+    tagCommits,
+    now,
+    currentTag: "v1.2.142-beta.30",
+    pinnedTags: ["1.2.142-beta.2"], // bare version normalized to v-prefixed tag
+  });
+  // Betas 3..30 are all < 7 days old (more than 25), beta 2 is ring-pinned -> ONLY beta.1 is pruned!
+  assert.deepEqual(plan.map((item) => item.tag), ["v1.2.142-beta.1"]);
+
+  // Fail-closed: unreachable remote ring-pins endpoint OR malformed pin items must return ok: false.
+  const unreachable = await resolvePinnedTags({
+    ringPinsUrl: "https://account-directory.example/pins",
+    fetchImpl: async () => {
+      throw new Error("ECONNREFUSED");
+    },
+  });
+  assert.equal(unreachable.ok, false);
+  assert.match(unreachable.reason, /skipping prune/);
+
+  const malformed = await resolvePinnedTags({
+    ringPinsUrl: "https://account-directory.example/pins",
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ pins: [{}] }),
+    }),
+  });
+  assert.equal(malformed.ok, false);
+
+  const invalidTag = await resolvePinnedTags({
+    envText: "not-a-valid-tag",
+  });
+  assert.equal(invalidTag.ok, false);
+
+  // Healthy remote ring-pins endpoint merges with env pins.
+  const healthy = await resolvePinnedTags({
+    envText: "v1.2.142-beta.2, 1.2.142-beta.5",
+    ringPinsUrl: "https://account-directory.example/pins",
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ pins: [{ targetVersion: "1.2.142-beta.7" }] }),
+    }),
+  });
+  assert.equal(healthy.ok, true);
+  assert.deepEqual(healthy.pinnedTags.sort(), ["v1.2.142-beta.2", "v1.2.142-beta.5", "v1.2.142-beta.7"]);
+});
+
+test("write-beta-changelog rolls up intermediate betas since stable into per-beta MDX sections", () => {
+  const dir = tempDir("ade-beta-rollup-");
+  try {
+    git(dir, "init", "-q");
+    const c0 = commit(dir, "a.txt", "feat: stable base (#100)");
+    git(dir, "tag", "v1.2.141", c0);
+    const c1 = commit(dir, "a.txt", "feat: one (#101)");
+    git(dir, "tag", "v1.2.142-beta.1", c1);
+    const c2 = commit(dir, "a.txt", "fix: two (#102)");
+    git(dir, "tag", "v1.2.142-beta.2", c2);
+    const c3 = commit(dir, "a.txt", "feat: three (#103)");
+    git(dir, "tag", "v1.2.142-beta.3", c3);
+    const c4 = commit(dir, "a.txt", "fix: four (#104)");
+
+    const rollup = computeGitBetaRollupNotes({ tag: "v1.2.142-beta.4", sha: c4, cwd: dir });
+    const built = buildBetaChangelogMdx({ tag: "v1.2.142-beta.4", notes: rollup });
+    assert.ok(built);
+    assert.equal(built.sectionCount, 4);
+    assert.equal(built.itemCount, 4);
+    assert.match(built.mdx, /## v1\.2\.142-beta\.4\n\n- fix: four \(#104\)/);
+    assert.match(built.mdx, /## v1\.2\.142-beta\.2\n\n- fix: two \(#102\)/);
+    assert.match(built.mdx, /## v1\.2\.142-beta\.1\n\n- feat: one \(#101\)/);
+
+    // Pure helper deduplicates duplicate PR numbers across slices.
+    const deduped = betaRollupNotes({
+      tag: "v1.2.142-beta.2",
+      sha: "abc",
+      stableTag: "v1.2.141",
+      slices: [
+        { tag: "v1.2.142-beta.2", commits: [{ subject: "fix: dup (#200)" }] },
+        { tag: "v1.2.142-beta.1", commits: [{ subject: "fix: dup (#200)" }, { subject: "feat: keep (#199)" }] },
+      ],
+    });
+    assert.equal(deduped.match(/\(#200\)/g)?.length, 1);
+    assert.match(deduped, /\(#199\)/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("check-ios-minimum rejects raising minimum above highest valid unexpired normal App Store build", async () => {
+  const minimum = parseMobileMinimum(
+    'export const MIN_SUPPORTED_MOBILE_APP_VERSION = "1.1.13";\nexport const MIN_SUPPORTED_MOBILE_APP_BUILD = 10172;\n',
+  );
+  assert.deepEqual(minimum, { version: "1.1.13", build: 10172 });
+
+  const highestFromAsc = highestValidIosBuildFromAscPages([
+    {
+      data: [
+        { attributes: { version: "10171", processingState: "VALID", expired: false }, relationships: { preReleaseVersion: { data: { id: "pv-13" } } } },
+        // Expired or invalid builds must NOT satisfy the minimum.
+        { attributes: { version: "10199", processingState: "VALID", expired: true }, relationships: { preReleaseVersion: { data: { id: "pv-13" } } } },
+        { attributes: { version: "10200", processingState: "PROCESSING", expired: false }, relationships: { preReleaseVersion: { data: { id: "pv-13" } } } },
+      ],
+      included: [
+        { type: "preReleaseVersions", id: "pv-13", attributes: { version: "1.1.13", platform: "IOS" } },
+      ],
+    },
+  ]);
+  assert.deepEqual(highestFromAsc, { version: "1.1.13", build: 10171 });
+
+  const blocked = evaluateIosMinimum({ minimum, highestPublished: highestFromAsc, sourceLabel: "ASC" });
+  assert.equal(blocked.ok, false);
+  assert.match(blocked.reason, /lock out App Store iPhone users/);
+
+  const allowed = evaluateIosMinimum({
+    minimum: { version: "1.1.13", build: 10171 },
+    highestPublished: highestFromAsc,
+    sourceLabel: "ASC",
+  });
+  assert.equal(allowed.ok, true);
+
+  // Beta tags (ios-beta-v*) must never count as normal App Store builds.
+  assert.deepEqual(
+    highestIosBuildFromGitTags(["ios-v1.1.12-build10163", "ios-beta-v1.1.99-build99999"]),
+    { version: "1.1.12", build: 10163 },
+  );
+
+  // Live READY_FOR_SALE App Store builds still count even after TestFlight's 90-day expiry.
+  assert.deepEqual(
+    highestLiveAppStoreIosBuildFromPages([
+      {
+        data: [
+          {
+            attributes: { versionString: "1.1.13", appStoreState: "READY_FOR_SALE", platform: "IOS" },
+            relationships: { build: { data: { id: "b-10171" } } },
+          },
+        ],
+        included: [
+          { type: "builds", id: "b-10171", attributes: { version: "10171", processingState: "VALID" } },
+        ],
+      },
+    ]),
+    { version: "1.1.13", build: 10171 },
+  );
+
+  // Non-retryable 401 fails immediately on attempt 1 without retrying.
+  const { privateKey } = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  let attempts = 0;
+  await assert.rejects(
+    () => fetchHighestValidIosBuildFromAsc({
+      keyId: "KEY123",
+      issuerId: "ISS123",
+      privateKeyPem: privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
+      retries: 3,
+      retryDelayMs: 0,
+      fetchImpl: async () => {
+        attempts += 1;
+        return { ok: false, status: 401, json: async () => ({}) };
+      },
+    }),
+    /HTTP 401/,
+  );
+  assert.equal(attempts, 1);
+});
+
+test("release-manifest emits deterministic layer-input hashes from git trees unaffected by tests or unrelated layers", () => {
+  const dir = tempDir("ade-manifest-layers-");
+  try {
+    git(dir, "init", "-q");
+    const write = (rel, content) => {
+      const target = path.join(dir, rel);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, content);
+    };
+    write("apps/desktop/src/shared/releaseCompat.ts", "export const DB_COMPAT_LEVEL = 1;\n");
+    write("apps/ade-cli/src/services/sync/syncProtocol.ts", "export const SYNC_PROTOCOL_VERSION = 1;\nexport const SYNC_PROTOCOL_MIN_SUPPORTED = 1;\n");
+    write("apps/desktop/src/main/services/state/kvDb.ts", "export const init = () => {};\n");
+    write("apps/desktop/src/shared/syncMobileCompatibility.ts", 'export const MIN_SUPPORTED_MOBILE_APP_VERSION = "1.1.10";\n');
+    write("apps/desktop/src/renderer/app.ts", "export const v = 1;\n");
+    write("apps/ade-cli/src/cli.ts", "export const cli = 1;\n");
+    write("apps/desktop/native/helper.swift", "let x = 1\n");
+    git(dir, "add", "-A");
+    git(dir, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base");
+    const baseSha = git(dir, "rev-parse", "HEAD");
+
+    const m1 = buildReleaseManifest({ root: dir, tag: "v1.2.143-beta.1", commit: baseSha, publishedAt: "2026-12-09T00:00:00.000Z" });
+    const m1Again = buildReleaseManifest({ root: dir, tag: "v1.2.143-beta.1", commit: baseSha, publishedAt: "2026-12-09T00:00:00.000Z" });
+    assert.deepEqual(m1.layers, m1Again.layers);
+    for (const key of ["desktopJs", "brainJs", "shellNative", "schema"]) {
+      assert.match(m1.layers[key], /^[0-9a-f]{64}$/, `layer ${key} is sha256 hex`);
+    }
+
+    // Adding a unit test file must not change any layer hash.
+    write("apps/desktop/src/renderer/app.test.ts", "test('noop', () => {});\n");
+    git(dir, "add", "-A");
+    git(dir, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "add test");
+    const testOnlySha = git(dir, "rev-parse", "HEAD");
+    const m2 = buildReleaseManifest({ root: dir, tag: "v1.2.143-beta.2", commit: testOnlySha, publishedAt: "2026-12-09T00:00:00.000Z" });
+    assert.deepEqual(m2.layers, m1.layers, "test-only edits must not bust layer hashes");
+
+    // Changing only desktop renderer JS changes ONLY desktopJs.
+    write("apps/desktop/src/renderer/app.ts", "export const v = 2;\n");
+    git(dir, "add", "-A");
+    git(dir, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "change desktopJs");
+    const jsSha = git(dir, "rev-parse", "HEAD");
+    const m3 = buildReleaseManifest({ root: dir, tag: "v1.2.143-beta.3", commit: jsSha, publishedAt: "2026-12-09T00:00:00.000Z" });
+    assert.notEqual(m3.layers.desktopJs, m1.layers.desktopJs);
+    assert.equal(m3.layers.brainJs, m1.layers.brainJs);
+    assert.equal(m3.layers.shellNative, m1.layers.shellNative);
+    assert.equal(m3.layers.schema, m1.layers.schema);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

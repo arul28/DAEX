@@ -9,6 +9,40 @@ export const knowsPricingV3 = (request: Request): boolean => request.headers.get
 export const json = (body: unknown, status = 200): Response =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
 
+/** Appends a token to the `Vary` header without duplicating existing values. */
+export function appendVary(headers: Headers, token: string): void {
+  const existing = headers.get("vary");
+  if (!existing) {
+    headers.set("vary", token);
+    return;
+  }
+  const parts = existing.split(",").map((part) => part.trim()).filter(Boolean);
+  if (!parts.some((part) => part.toLowerCase() === token.toLowerCase())) {
+    parts.push(token);
+    headers.set("vary", parts.join(", "));
+  }
+}
+
+/**
+ * Wraps a response with strict non-cacheable headers (`private, no-store` when
+ * authenticated, `no-store` otherwise), `Vary: Authorization`, and optional
+ * exact-origin CORS (`Vary: Authorization, Origin`).
+ */
+export function withNoStoreCorsHeaders(
+  response: Response,
+  authenticated: boolean,
+  corsOrigin: string | null,
+): Response {
+  const headers = new Headers(response.headers);
+  headers.set("cache-control", authenticated ? "private, no-store" : "no-store");
+  appendVary(headers, "Authorization");
+  if (corsOrigin) {
+    headers.set("access-control-allow-origin", corsOrigin);
+    appendVary(headers, "Origin");
+  }
+  return new Response(response.body, { status: response.status, headers });
+}
+
 const etagEncoder = new TextEncoder();
 
 export async function jsonWithEtag(

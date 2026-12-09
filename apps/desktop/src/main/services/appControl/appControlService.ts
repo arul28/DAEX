@@ -692,6 +692,7 @@ export function createAppControlService(serviceArgs: CreateAppControlServiceArgs
     startRecording,
     stopRecording,
     getRecordingStatus,
+    hasActiveRecording: (): boolean => recording.hasActiveRecording(),
     captureProof,
     /**
      * The lane's current picture for a new viewer: the newest screencast
