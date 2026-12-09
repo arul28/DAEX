@@ -115,15 +115,15 @@ bash scripts/release-tools/scope.sh
 ### 1b. Pick the beta (desktop only)
 
 ```bash
-daex secrets exec --timeout 30m --env SENTRY_AUTH_TOKEN -- bash scripts/release-tools/betas.sh
+daex secrets exec --text --timeout 30m --env SENTRY_AUTH_TOKEN -- bash scripts/release-tools/betas.sh
 ```
 
-An agent shell cannot read a secret's value (`secrets get` answers nothing
-there), so pass the token in with `secrets exec`; a bare run reports "no
-Sentry token" for every beta. It runs the Sentry gate (`beta-gate.mjs`) on each beta that could still be
+It runs the Sentry gate (`beta-gate.mjs`) on each beta that could still be
 promoted, newest first, and recommends the first one that passes. The gate
-needs an `ade-app` Sentry token (`SENTRY_AUTH_TOKEN` env or DAEX secret); it
-never passes without one.
+needs an `ade-app` Sentry token; it never passes without one. An agent shell
+cannot read a secret's value (`secrets get` answers nothing there), so the
+token goes in under `secrets exec`: a bare run reports "no Sentry token" for
+every beta. `--text` prints the output as it is, not as a JSON report.
 
 Show the owner each beta's version, age, commit, PRs and gate result.
 Promote the `recommended:` line; ask first only when the owner is present and
@@ -219,13 +219,15 @@ the normal app's builds make.
 ```bash
 IOS_SHA=$(git rev-parse origin/main)   # iOS is not promoted from a beta yet: main's head, the code scope.sh counted
 git checkout $IOS_SHA
-bash scripts/release-tools/ios-testflight.sh <mv> <build> $IOS_SHA   # run_in_background, timeout ≥ 90 min
+bash scripts/release-tools/ios-testflight.sh <mv> <build> $IOS_SHA   # run_in_background, timeout 120 min
 ```
 
 Run it bare, not under `secrets exec`. The script passes in the secrets it
 needs itself, around only the archive and the dSYM upload: `secrets exec`
 stops a command after at most 60 minutes, and the waits for Apple can take
-longer. On a Windows machine, run it on a Mac with
+longer. A slow run can still outlast 120 minutes (up to 45 for processing and
+30 for Apple to give an all-builds group the build); rerun the same command,
+which picks up where it stopped. On a Windows machine, run it on a Mac with
 `daex shell start --machine "<Mac>" --clone -- bash -lc '...'`.
 
 The script passes `MARKETING_VERSION=<mv>` to the app, widgets and App Clip,

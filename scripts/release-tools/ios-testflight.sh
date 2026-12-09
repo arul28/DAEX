@@ -22,7 +22,8 @@ APP=6762759870
 BETA_APP=6829373114 # ADE Beta (com.ade.ios.beta), only read for its build numbers
 OUT=".ade/tmp/ios-testflight-$MV-build$BN"
 export ASC_TIMEOUT="${ASC_TIMEOUT:-120s}"
-log() { echo "[ios $(date +%H:%M:%S)] $*" >&2; }
+# shellcheck source=scripts/release-tools/ios-release-lib.sh
+. "$(dirname "$0")/ios-release-lib.sh"
 
 # retry <attempts> <cmd...>: reruns on any failure, 60 s apart. Output of the
 # last attempt goes to stdout.
@@ -37,33 +38,6 @@ retry() {
   echo "$out"; return 1
 }
 
-# with_secrets NAME... -- cmd...: runs cmd with those ADE secrets in its
-# environment. An agent shell cannot `secrets get` (it answers nothing there),
-# so cmd runs under `secrets exec`, given only the names this project has (it
-# refuses a missing one, and the PostHog host and dSYM key are optional). That
-# caps cmd at 60 minutes and exits 0 whatever cmd did, so only the archive and
-# the dSYM upload run under it, never the waits for Apple, and cmd's own exit
-# code is read from its report. Names already in the environment are not asked for.
-secrets_cli() { command -v daex > /dev/null 2>&1 && echo daex || { command -v ade > /dev/null 2>&1 && echo ade; } || true; }
-with_secrets() {
-  local names=() pass=() cli listed name report
-  while [ "$1" != "--" ]; do names+=("$1"); shift; done
-  shift
-  cli="$(secrets_cli)"
-  if [ -n "$cli" ]; then
-    listed="$("$cli" secrets list --json 2> /dev/null | jq -r '.. | objects | .name? // empty' 2> /dev/null || true)"
-    for name in "${names[@]}"; do
-      [ -z "${!name:-}" ] && grep -qxF "$name" <<< "$listed" && pass+=(--env "$name")
-    done
-  fi
-  [ "${#pass[@]}" -eq 0 ] && { "$@"; return; }
-  report="$("$cli" secrets exec --timeout 60m "${pass[@]}" -- "$@")" || return 1
-  jq -j '.stdout // ""' <<< "$report"
-  jq -j '.stderr // ""' <<< "$report" >&2
-  [ "$(jq -r '.timedOut' <<< "$report")" = true ] && log "stopped after 60 minutes under secrets exec: $*"
-  return "$(jq -r '.exitCode // 1' <<< "$report")"
-}
-
 [ "$(uname -s)" = Darwin ] || { echo "iOS releases need a macOS host"; exit 1; }
 [ "$(git rev-parse HEAD)" = "$(git rev-parse "$SHA")" ] || { echo "check out $SHA first"; exit 1; }
 # The Duo layout and the other iOS 27 code sit behind `#if compiler(>=6.4)`.
@@ -72,15 +46,8 @@ swift_version="$(xcrun swift -version 2>&1 | sed -nE 's/.*Apple Swift version ([
 awk -v v="${swift_version:-0.0}" 'BEGIN { split(v, a, "."); exit !(a[1] > 6 || (a[1] == 6 && a[2] >= 4)) }' \
   || { echo "Xcode builds with Swift ${swift_version:-?}; ADE needs Swift 6.4 or newer (Xcode 27). Older compilers leave out the Duo layout and the other iOS 27 code."; exit 1; }
 
-C=~/.asc/config.json
-KP="$(jq -r '.profiles.ade.keyPath // .keyPath // .privateKeyPath // .private_key_path // empty' "$C")"
-KI="$(jq -r '.profiles.ade.keyId // .keyId // .key_id // empty' "$C")"
-IS="$(jq -r '.profiles.ade.issuerId // .profiles.ade.issuer_id // .issuerId // .issuer_id // empty' "$C")"
-[ -n "$KP" ] && [ -n "$KI" ] && [ -n "$IS" ] || { echo "ASC key path/id/issuer missing from $C"; exit 1; }
-AUTH=(--xcodebuild-flag=-allowProvisioningUpdates
-  --xcodebuild-flag=-authenticationKeyPath "--xcodebuild-flag=$KP"
-  --xcodebuild-flag=-authenticationKeyID "--xcodebuild-flag=$KI"
-  --xcodebuild-flag=-authenticationKeyIssuerID "--xcodebuild-flag=$IS")
+asc_auth_flags
+AUTH=("${ASC_AUTH[@]}")
 mkdir -p "$OUT"
 
 find_build() {
@@ -101,49 +68,11 @@ if [ -z "$existing" ]; then
     echo "build $BN is below ADE Beta's next build number $beta_next; use the higher of both apps' next numbers"
     exit 1
   fi
-  if [ ! -s "$OUT/ADE.ipa" ] && [ -z "${ADE_POSTHOG_PROJECT_TOKEN:-}" ] && [ -z "${IOS_TESTFLIGHT_ARCHIVE_ONLY:-}" ] && [ -n "$(secrets_cli)" ]; then
-    # Archive and export in a second run of this script, with the PostHog
-    # secrets passed in (see with_secrets); it stops once the IPA is made.
-    with_secrets ADE_POSTHOG_PROJECT_TOKEN ADE_POSTHOG_HOST -- env IOS_TESTFLIGHT_ARCHIVE_ONLY=1 bash "$0" "$MV" "$BN" "$SHA"       || { echo "the archive step failed (logs: $OUT/archive.log, $OUT/export.log)"; exit 1; }
+  if [ ! -s "$OUT/ADE.ipa" ]; then
+    with_secrets ADE_POSTHOG_PROJECT_TOKEN ADE_POSTHOG_HOST -- bash scripts/release-tools/ios-archive.sh "$MV" "$BN" "$OUT" \
+      || { echo "the archive step failed (logs: $OUT/archive.log, $OUT/export.log)"; exit 1; }
     [ -s "$OUT/ADE.ipa" ] || { echo "the archive step made no IPA (logs: $OUT/archive.log, $OUT/export.log)"; exit 1; }
   fi
-  if [ ! -s "$OUT/ADE.ipa" ]; then
-    # PostHog, the same scheme as ios-testflight-ci.sh: the values stay in
-    # environment variables and the xcconfig only names them.
-    ade_secret() { command -v ade > /dev/null 2>&1 && ade secrets get "$1" --text 2> /dev/null || true; }
-    [ -n "${ADE_POSTHOG_PROJECT_TOKEN:-}" ] || ADE_POSTHOG_PROJECT_TOKEN="$(ade_secret ADE_POSTHOG_PROJECT_TOKEN)"
-    [ -n "${ADE_POSTHOG_HOST:-}" ] || ADE_POSTHOG_HOST="$(ade_secret ADE_POSTHOG_HOST)"
-    if [ -z "${ADE_POSTHOG_PROJECT_TOKEN:-}" ]; then
-      if [ "${ADE_IOS_ALLOW_NO_ANALYTICS:-}" != 1 ]; then
-        echo "no ADE_POSTHOG_PROJECT_TOKEN (environment or ADE secret): this build would send no product analytics. Set it, or ADE_IOS_ALLOW_NO_ANALYTICS=1 to build anyway"
-        exit 1
-      fi
-      # The validator refuses a host with no token.
-      ADE_POSTHOG_HOST=""
-    fi
-    printf '%s\n%s\n' "${ADE_POSTHOG_PROJECT_TOKEN:-}" "${ADE_POSTHOG_HOST:-}" \
-      | /bin/sh apps/ios/Scripts/validate-posthog-project-token.sh --stdin
-    export ADE_POSTHOG_PROJECT_TOKEN_SECRET="${ADE_POSTHOG_PROJECT_TOKEN:-}" ADE_POSTHOG_HOST_SECRET="${ADE_POSTHOG_HOST:-}"
-    POSTHOG_XCCONFIG="$OUT/posthog.xcconfig"
-    # shellcheck disable=SC2016 # Xcode expands these, not the shell.
-    {
-      printf '%s\n' 'ADE_POSTHOG_PROJECT_TOKEN = $(ADE_POSTHOG_PROJECT_TOKEN_SECRET)'
-      printf '%s\n' 'ADE_POSTHOG_HOST = $(ADE_POSTHOG_HOST_SECRET)'
-    } > "$POSTHOG_XCCONFIG"
-    log "archiving (logs: $OUT/archive.log)"
-    asc xcode archive --project apps/ios/ADE.xcodeproj --scheme ADE --configuration Release --clean \
-      --archive-path "$OUT/ADE.xcarchive" --overwrite --output json \
-      --xcodebuild-flag=-destination --xcodebuild-flag=generic/platform=iOS "${AUTH[@]}" \
-      --xcodebuild-flag=-xcconfig "--xcodebuild-flag=$POSTHOG_XCCONFIG" \
-      "--xcodebuild-flag=CURRENT_PROJECT_VERSION=$BN" "--xcodebuild-flag=MARKETING_VERSION=$MV" \
-      > "$OUT/archive.log" 2>&1
-    rm -f "$POSTHOG_XCCONFIG"
-    unset ADE_POSTHOG_PROJECT_TOKEN_SECRET ADE_POSTHOG_HOST_SECRET
-    log "exporting (logs: $OUT/export.log)"
-    asc xcode export --archive-path "$OUT/ADE.xcarchive" --export-options apps/ios/ExportOptions.auto.plist \
-      --ipa-path "$OUT/ADE.ipa" --overwrite --output json "${AUTH[@]}" > "$OUT/export.log" 2>&1
-  fi
-  [ -n "${IOS_TESTFLIGHT_ARCHIVE_ONLY:-}" ] && exit 0
 
   log "inspecting the IPA"
   T="$OUT/ipa-check"; rm -rf "$T"; mkdir -p "$T"; ditto -x -k "$OUT/ADE.ipa" "$T"
@@ -192,10 +121,10 @@ groups="$(retry 10 asc testflight groups list --app "$APP" --paginate)"
 # An internal group with access to every build gets the build from Apple by
 # itself, sometimes 30 minutes after it is VALID, and refuses an explicit add
 # (as "no resource of type 'builds'" until then). Do the other groups first,
-# so a slow link never holds them up, and give those up to 45 minutes.
-for gid in $(echo "$groups" | jq -r '[.data[] | {id, auto: (.attributes.hasAccessToAllBuilds == true)}] | sort_by(.auto) | .[].id'); do
+# so a slow link never holds them up, and give those up to 30 minutes.
+for entry in $(echo "$groups" | jq -r '[.data[] | {id, auto: (.attributes.hasAccessToAllBuilds == true)}] | sort_by(.auto) | .[] | "\(.id):\(.auto)"'); do
+  gid="${entry%%:*}" auto="${entry##*:}"
   name="$(echo "$groups" | jq -r --arg g "$gid" '.data[] | select(.id == $g) | .attributes.name')"
-  auto="$(echo "$groups" | jq -r --arg g "$gid" '.data[] | select(.id == $g) | .attributes.hasAccessToAllBuilds == true')"
   group_has_build() {
     asc testflight groups links view --group-id "$gid" --type builds --paginate 2>/dev/null \
       | jq --arg b "$BID" '[.data[] | select(.id == $b)] | length' 2>/dev/null || echo 0
@@ -203,11 +132,12 @@ for gid in $(echo "$groups" | jq -r '[.data[] | {id, auto: (.attributes.hasAcces
   has="$(group_has_build)"
   if [ "${has:-0}" -lt 1 ] && [ "$auto" = true ]; then
     log "waiting for Apple to give $name the build (it has access to every build)"
-    for i in $(seq 1 90); do
+    for i in $(seq 1 60); do
       has="$(group_has_build)"; [ "${has:-0}" -ge 1 ] && break; sleep 30
     done
   elif [ "${has:-0}" -lt 1 ]; then
-    # An internal group that receives every build refuses an explicit add; that is fine.
+    # An internal group Apple gives every build to refuses an explicit add,
+    # even when the list above did not say so; that is fine.
     for i in $(seq 1 10); do
       out="$(asc builds add-groups --build-id "$BID" --group "$gid" --submit --confirm 2>&1 || true)"
       echo "$out" | grep -qE '"action":"added"|Cannot add internal group' && break
