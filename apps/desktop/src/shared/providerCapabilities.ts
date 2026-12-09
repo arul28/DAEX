@@ -1313,14 +1313,12 @@ export const PROVIDER_PROFILES: Readonly<Record<ProviderId, ProviderSurfaceProfi
         mechanism: "none — ACP session/new adds servers but has no switch to drop Antigravity's own",
         residual:
           "The servers in Antigravity's own mcp_config.json also load, so strict mode cannot remove them. "
-          + "A web server goes through a file in the lane folder, and agy expands no variable there, so one that "
-          + "needs a header or a key in its URL is left out (the chat says so). The file is read when agy starts, "
-          + "so a lane whose agy is already running gets a change at its next start. Not yet checked in a live chat.",
-        // `agy acp` advertises no `mcpCapabilities`, so `session/new` takes
-        // stdio only; streamable HTTP goes in the lane's
-        // `.agents/mcp_config.json` (`antigravityWorkspaceMcp.ts`). agy has no
-        // legacy SSE client.
-        delivery: "ACP session/new `mcpServers` for stdio, and web (streamable HTTP) servers added to the lane's `.agents/mcp_config.json` (add-only, kept out of Git)",
+          + "Registry HTTP and SSE servers (including signed-in and header-keyed ones) bridge over ACP via "
+          + "`daex mcp stdio-bridge registry <name>` with no secrets on disk; only non-registry caller web servers "
+          + "still use `.agents/mcp_config.json` without secrets.",
+        // `agy acp` advertises no `mcpCapabilities`, so native ACP `session/new`
+        // takes stdio only; registry remote servers bridge via `daex mcp stdio-bridge registry <name>`.
+        delivery: "ACP session/new `mcpServers` for stdio and bridged registry HTTP/SSE (`daex mcp stdio-bridge registry <name>`); non-registry HTTP caller servers in `.agents/mcp_config.json`",
         unsupportedTransports: ["sse"],
       },
     },
@@ -1334,8 +1332,8 @@ export const PROVIDER_PROFILES: Readonly<Record<ProviderId, ProviderSurfaceProfi
       },
       mcpAtLaunch: {
         level: "partial",
-        via: "registry web (streamable HTTP) servers added to the lane's `.agents/mcp_config.json` before agy starts (`syncAntigravityTerminalMcp`); add-only, kept out of Git",
-        gap: "agy has no MCP launch flag and expands no variable in that file, so a stdio server, a server that needs a header or a key in its URL, and an SSE server are left to Antigravity's own config. A committed or non-JSON file is left alone. Not yet checked in a live TUI.",
+        via: "registry HTTP/SSE servers added to the lane's `.agents/mcp_config.json` before agy starts (`syncAntigravityTerminalMcp`), bridging secret-bearing HTTP and SSE via `daex mcp stdio-bridge registry <name>`; add-only, kept out of Git",
+        gap: "agy has no MCP launch flag, so a committed or non-JSON `.agents/mcp_config.json` is left alone and plain stdio servers stay with Antigravity's own config.",
       },
       goals: TUI_GOALS,
     },

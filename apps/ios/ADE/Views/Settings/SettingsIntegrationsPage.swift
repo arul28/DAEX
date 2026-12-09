@@ -14,11 +14,18 @@ struct SettingsIntegrationsPage: View {
   @ObservedObject private var accountGitHub = GitHubAccountConnection.shared
   @ObservedObject private var accountProjects = AccountProjectStore.shared
   @StateObject private var composioStore: ComposioAppsStore
+  @StateObject private var mcpStore: McpRegistryStore
   @State private var localRequestedAnchor: String?
 
-  init(syncService: SyncService, composioStore: ComposioAppsStore? = nil, initialAnchor: String? = nil) {
+  init(
+    syncService: SyncService,
+    composioStore: ComposioAppsStore? = nil,
+    mcpStore: McpRegistryStore? = nil,
+    initialAnchor: String? = nil
+  ) {
     self.syncService = syncService
     _composioStore = StateObject(wrappedValue: composioStore ?? ComposioAppsStore())
+    _mcpStore = StateObject(wrappedValue: mcpStore ?? McpRegistryStore())
     _localRequestedAnchor = State(initialValue: initialAnchor)
   }
 
@@ -44,7 +51,7 @@ struct SettingsIntegrationsPage: View {
   private var hasProject: Bool { syncService.activeProjectId != nil }
 
   private var availableAnchors: Set<String> {
-    connected ? ["github", "linear", "jira"] : ["github"]
+    connected ? ["mcp", "github", "linear", "jira"] : ["mcp", "github"]
   }
 
   private var activeScrollAnchor: String? {
@@ -70,6 +77,7 @@ struct SettingsIntegrationsPage: View {
         }
       }
     ) {
+      SettingsMcpServersSection(syncService: syncService, store: mcpStore).id("mcp")
       composioAppsSection
       githubSection.id("github")
       if !connected {
@@ -87,6 +95,7 @@ struct SettingsIntegrationsPage: View {
     }
     // One read per card, side by side: a slow GitHub check never holds up Jira.
     .task { await composioStore.load(sync: false) }
+    .task { await mcpStore.load() }
     .task(id: connected) { if connected { await loadGitHub() } }
     .task { await accountGitHub.refreshStatus() }
     .task(id: repoDiagnosticsTaskKey) { await loadRepoDiagnostics(force: false) }
@@ -1189,6 +1198,7 @@ final class ComposioAppsStore: ObservableObject {
     connectionId: String,
     label: String? = nil,
     whereScope: ComposioWhereScopeDTO? = nil,
+    projects: ComposioProjectsScopeDTO? = nil,
     permissions: ComposioTierPolicyDTO? = nil,
     allowedActions: [String]? = nil
   ) async {
@@ -1198,6 +1208,7 @@ final class ComposioAppsStore: ObservableObject {
       previous = connections[index]
       if let label { connections[index].label = label }
       if let whereScope { connections[index].whereScope = whereScope }
+      if let projects { connections[index].projects = projects }
       if let permissions { connections[index].permissions = permissions }
       if let allowedActions { connections[index].allowedActions = allowedActions }
     }
@@ -1206,6 +1217,13 @@ final class ComposioAppsStore: ObservableObject {
     if let label { body["label"] = label }
     if let whereScope {
       body["where"] = ["mode": whereScope.mode, "machines": whereScope.machines]
+    }
+    if let projects {
+      body["projects"] = [
+        "mode": projects.mode,
+        "projects": projects.projects,
+        "personalChats": projects.personalChats ?? (projects.mode != "only"),
+      ]
     }
     if let permissions {
       body["permissions"] = [
@@ -1218,12 +1236,12 @@ final class ComposioAppsStore: ObservableObject {
     guard let (_, status) = await send("PATCH", path: encodedConnectionPath(connectionId), body: body) else {
       // The request never reached the server, so put the old values back here.
       let failure = errorMessage
-      restore(previous, label: label, whereScope: whereScope, permissions: permissions, allowedActions: allowedActions)
+      restore(previous, label: label, whereScope: whereScope, projects: projects, permissions: permissions, allowedActions: allowedActions)
       errorMessage = failure ?? "Couldn't save connection settings."
       return
     }
     guard (200..<300).contains(status) else {
-      restore(previous, label: label, whereScope: whereScope, permissions: permissions, allowedActions: allowedActions)
+      restore(previous, label: label, whereScope: whereScope, projects: projects, permissions: permissions, allowedActions: allowedActions)
       errorMessage = "Couldn't save connection settings."
       return
     }
@@ -1236,12 +1254,14 @@ final class ComposioAppsStore: ObservableObject {
     _ previous: ComposioConnectionItem?,
     label: String?,
     whereScope: ComposioWhereScopeDTO?,
+    projects: ComposioProjectsScopeDTO?,
     permissions: ComposioTierPolicyDTO?,
     allowedActions: [String]?
   ) {
     guard let previous, let index = connections.firstIndex(where: { $0.id == previous.id }) else { return }
     if let label, connections[index].label == label { connections[index].label = previous.label }
     if let whereScope, connections[index].whereScope == whereScope { connections[index].whereScope = previous.whereScope }
+    if let projects, connections[index].projects == projects { connections[index].projects = previous.projects }
     if let permissions, connections[index].permissions == permissions { connections[index].permissions = previous.permissions }
     if let allowedActions, connections[index].allowedActions == allowedActions { connections[index].allowedActions = previous.allowedActions }
   }
@@ -1395,6 +1415,9 @@ private struct SettingsComposioAccountCard: View {
   let app: ComposioCuratedAppEntry
   let account: ComposioConnectionItem
   @ObservedObject var store: ComposioAppsStore
+  @EnvironmentObject private var syncService: SyncService
+  @ObservedObject private var accountService = AccountService.shared
+  @ObservedObject private var accountProjects = AccountProjectStore.shared
   @State private var renaming = false
   @State private var draftName = ""
   @State private var confirmsDisconnect = false
@@ -1544,74 +1567,57 @@ private struct SettingsComposioAccountCard: View {
 
   // MARK: - Computers & Projects
 
-  /// The phone sets "All computers" or the cloud. A scope that names specific
-  /// computers belongs to the desktop, so the phone shows it read-only.
-  @ViewBuilder
+  private var machineOptions: [IntegrationMachineOption] {
+    integrationMachineOptions(account: accountService, syncService: syncService)
+  }
+
+  private var currentWhereScope: IntegrationWhereScope {
+    guard let dto = account.whereScope else { return .everywhere }
+    return IntegrationWhereScope(mode: dto.mode, machines: dto.machines)
+  }
+
+  private var currentProjectsScope: IntegrationProjectsScope {
+    guard let dto = account.projects else { return .all }
+    return IntegrationProjectsScope(mode: dto.mode, projects: dto.projects, personalChats: dto.personalChats)
+  }
+
   private var whereRow: some View {
-    if let choice = whereChoice {
-      menuRow("Computers", value: whereSummary, options: [("everywhere", "All computers"), ("cloud", "Only \(Brand.cloudName)")], selected: choice) { next in
-        save(whereScope: ComposioWhereScopeDTO(
-          mode: next == "cloud" ? "only" : "everywhere",
-          machines: next == "cloud" ? ["__ade_cloud__"] : []
-        ))
+    ADESettingsLink(
+      title: "Computers",
+      value: currentWhereScope.summary(machines: machineOptions)
+    ) {
+      SettingsComputersPickerPage(
+        title: "Computers",
+        machines: machineOptions,
+        scope: currentWhereScope,
+        showsVaultSecurityHint: false
+      ) { next in
+        save(whereScope: ComposioWhereScopeDTO(mode: next.mode, machines: next.machines))
       }
-    } else {
-      ADESettingsValueRow(title: "Computers", value: whereSummary, hint: "Set on your computer")
     }
   }
 
-  private var whereChoice: String? {
-    guard let scope = account.whereScope, scope.mode != "everywhere" else { return "everywhere" }
-    if scope.mode == "only" { return scope.machines == ["__ade_cloud__"] ? "cloud" : nil }
-    return scope.machines.isEmpty ? "everywhere" : nil
-  }
-
-  private var whereSummary: String {
-    switch whereChoice {
-    case "everywhere": return "All computers"
-    case "cloud": return "Only \(Brand.cloudName)"
-    default: break
-    }
-    let count = account.whereScope?.machines.count ?? 0
-    if account.whereScope?.mode == "except" {
-      return count == 1 ? "All but 1 computer" : "All but \(count) computers"
-    }
-    return count == 1 ? "Only 1 computer" : "Only \(count) computers"
-  }
-
-  @ViewBuilder
   private var projectsRow: some View {
-    ADESettingsValueRow(
+    ADESettingsLink(
       title: "Projects",
-      value: projectsSummary,
-      hint: account.projects == nil || account.projects?.mode == "all" ? nil : "Set on your computer"
-    )
-  }
-
-  private var projectsSummary: String {
-    guard let scope = account.projects else { return "All projects" }
-    let personal = scope.personalChats ?? (scope.mode != "only")
-    let count = scope.projects.count
-    let base: String
-    if scope.mode == "all" {
-      base = "All projects"
-    } else if scope.mode == "except" {
-      if count == 0 { base = "All projects" }
-      else { base = count == 1 ? "All but 1 project" : "All but \(count) projects" }
-    } else {
-      if count == 0 {
-        return personal ? "Personal chats only" : "No projects"
+      value: currentProjectsScope.summary(knownProjects: accountProjects.liveProjects)
+    ) {
+      SettingsMcpProjectsPickerPage(
+        title: "Projects",
+        knownProjects: accountProjects.liveProjects,
+        scope: currentProjectsScope
+      ) { next in
+        save(projects: ComposioProjectsScopeDTO(mode: next.mode, projects: next.projects, personalChats: next.allowsPersonalChats))
       }
-      base = count == 1 ? "Only 1 project" : "Only \(count) projects"
     }
-    if scope.mode == "only" {
-      return personal ? "\(base) + personal chats" : base
-    }
-    return personal ? base : "\(base), no personal chats"
   }
 
   private func save(whereScope: ComposioWhereScopeDTO) {
     Task { await store.updateConnection(connectionId: account.id, whereScope: whereScope) }
+  }
+
+  private func save(projects: ComposioProjectsScopeDTO) {
+    Task { await store.updateConnection(connectionId: account.id, projects: projects) }
   }
 
   /// "GMAIL_CREATE_EMAIL_DRAFT" as "Create email draft" (desktop `humanizeComposioToolSlug`).

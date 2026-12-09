@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { ArrowRight, ArrowsInLineVertical, CaretDown, WarningCircle } from "@phosphor-icons/react";
 import type { AgentChatEvent } from "../../../shared/types";
-import { compactionFailLabel, formatCompactTokenCount, formatCompactDuration } from "../../../shared/contextCompaction";
+import { compactionFailLabel, formatCompactTokenCount, formatCompactDuration, isQuietCompactionEnd } from "../../../shared/contextCompaction";
 import { cn } from "../ui/cn";
 import { ActivityGlyph } from "../ui/ThinkingIndicator";
 import { useTicker } from "../../lib/ticker";
@@ -77,8 +77,8 @@ export function ContextCompactDivider({ event, startedAt, onRetry }: {
   const textSize = "text-[length:calc(var(--chat-font-size)*11.5/14)]";
 
   let pill: React.ReactNode;
-  if (failed && event.failReason === "nothing_to_compact") {
-    // Nothing went wrong: the chat had nothing to compact yet. A note, no Retry.
+  if (failed && isQuietCompactionEnd(event.failReason)) {
+    // Nothing went wrong (a Stop, or nothing to compact yet): a note, no Retry.
     pill = (
       <span className={cn(PILL_CLASS, textSize, "border-fg/[0.08] bg-fg/[0.03] text-fg/60")} title={detail}>
         <ArrowsInLineVertical size={13} weight="bold" className="shrink-0 text-fg/35" aria-hidden />

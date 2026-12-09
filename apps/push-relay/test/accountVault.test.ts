@@ -608,6 +608,63 @@ describe("account vault", () => {
     expect(await turnOff(1)).toEqual([200, 2]);
   });
 
+  it("enforces full where scopes on MCP secrets and withholds them from excluded computers and DAEX Cloud", async () => {
+    const token = {
+      scope: "all",
+      kind: "secret",
+      key: "mcp/HIGGSFIELD/oauth/token",
+      value: "MCPSECRET-TOK",
+      refreshOwner: "mac-air-device",
+    };
+    const header = { scope: "all", kind: "secret", key: "mcp/HIGGSFIELD/header/X-Key", value: "MCPSECRET-HDR" };
+    const refs = [token, header].map(({ scope, kind, key }) => ({ scope, kind, key }));
+    const from = (machine: string, extra: Record<string, string> = {}) => ({
+      "x-ade-machine-key": machine,
+      "x-ade-vault-where": "1",
+      ...extra,
+    });
+    const hasSecret = async (headers: Record<string, string>): Promise<boolean> =>
+      JSON.stringify((await call("GET", "/attention/account/vault", undefined, USER, headers)).body).includes("MCPSECRET");
+
+    await put([token, header]);
+    expect([
+      await hasSecret(from("mac-pro")),
+      await hasSecret(from("mac-air")),
+      await hasSecret(from("cloud-1", { "x-ade-machine-kind": "cloud" })),
+    ]).toEqual([true, true, true]);
+
+    // Restrict MCP credentials to mac-pro only: mac-air and DAEX Cloud never receive the values.
+    const restrict = await call("PUT", "/attention/account/vault/where", {
+      items: refs,
+      where: { mode: "only", machines: ["mac-pro"] },
+    });
+    expect(restrict.status).toBe(200);
+    expect([
+      await hasSecret(from("mac-pro")),
+      await hasSecret(from("mac-air")),
+      await hasSecret(from("cloud-1", { "x-ade-machine-kind": "cloud" })),
+    ]).toEqual([true, false, false]);
+    const withheldView = (await call("GET", "/attention/account/vault", undefined, USER, from("mac-air"))).body.items;
+    expect(withheldView).toMatchObject([
+      { key: "mcp/HIGGSFIELD/header/X-Key", value: null, withheld: true, where: { mode: "only", machines: ["mac-pro"] } },
+      { key: "mcp/HIGGSFIELD/oauth/token", value: null, withheld: true, refreshOwner: "released", where: { mode: "only", machines: ["mac-pro"] } },
+    ]);
+
+    // Non-MCP secrets and `end: true` on MCP secrets are rejected.
+    expect((await call("PUT", "/attention/account/vault/where", {
+      items: [{ scope: "all", kind: "secret", key: "other/secret" }],
+      where: { mode: "only", machines: ["mac-pro"] },
+    })).status).toBe(400);
+    expect((await call("PUT", "/attention/account/vault/where", { items: refs, end: true })).status).toBe(400);
+
+    // Clearing the restriction (`where: null`) makes them available everywhere again.
+    expect((await call("PUT", "/attention/account/vault/where", { items: refs, where: null })).status).toBe(200);
+    expect([
+      await hasSecret(from("mac-air")),
+      await hasSecret(from("cloud-1", { "x-ade-machine-kind": "cloud" })),
+    ]).toEqual([true, true]);
+  });
+
   it("does not answer routes that are not its own", async () => {
     const url = new URL("https://relay.test/attention/account/settings");
     const response = await handleAccountVaultRoute(

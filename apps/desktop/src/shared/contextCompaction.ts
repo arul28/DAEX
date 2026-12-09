@@ -301,7 +301,7 @@ export function detectCompactionSignalText(text: string | null | undefined): boo
  * the person's Stop, or nothing to compact yet. Not a failure on the row, and
  * no Retry.
  */
-export function isQuietCompactionEnd(reason?: ContextCompactFailReason): boolean {
+export function isQuietCompactionEnd(reason?: ContextCompactFailReason | string | null): boolean {
   return reason === "interrupted" || reason === "nothing_to_compact";
 }
 

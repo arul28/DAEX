@@ -847,5 +847,31 @@ describe("account vault store", () => {
       expect(restarted.get("all", "provider_key", "anthropic")).toBe(anthropic);
       expect(restarted.get("all", "provider_key", "openai")).toBe("still-newest");
     });
+
+    it("immediately clears a locally cached MCP secret when the account marks it withheld for this machine", async () => {
+      const store = makeStore();
+      store.set("all", "secret", "mcp/HIGGSFIELD/oauth/token", "cached-token-value");
+      await store.sync();
+      expect(store.get("all", "secret", "mcp/HIGGSFIELD/oauth/token")).toBe("cached-token-value");
+
+      relay.getAccountVault.mockResolvedValueOnce({
+        items: [{
+          scope: "all",
+          kind: "secret",
+          key: "mcp/HIGGSFIELD/oauth/token",
+          value: null,
+          withheld: true,
+          where: { mode: "only", machines: ["other-machine"] },
+          whereAt: "2026-09-18T00:00:00.000Z",
+          updatedAt: "2026-09-18T00:00:00.000Z",
+          writerDeviceId: null,
+          refreshOwner: null,
+        }],
+        cursor: null,
+        truncated: false,
+      });
+      await store.sync();
+      expect(store.get("all", "secret", "mcp/HIGGSFIELD/oauth/token")).toBeNull();
+    });
   });
 });

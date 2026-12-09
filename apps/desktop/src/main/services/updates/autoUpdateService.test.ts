@@ -3045,7 +3045,7 @@ describe("createAutoUpdateService", () => {
     service.dispose();
   });
 
-  it("force-quits once staging finished but the process never exited", async () => {
+  it("force-quits once staging finished but the process never exited, counting awake time", async () => {
     vi.useFakeTimers();
     const globalStatePath = makeStatePath();
     const updaterCacheDir = makeUpdaterCacheDir();
@@ -3079,15 +3079,19 @@ describe("createAutoUpdateService", () => {
     nativeUpdater.emit("update-downloaded");
     expect(forceQuit).not.toHaveBeenCalled();
 
-    await vi.advanceTimersByTimeAsync(15_000);
+    // A sleep inside the short window counts one check (5 s), not the window.
+    vi.setSystemTime(Date.now() + 6 * 60_000);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(forceQuit).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(10_000);
 
-    expect(forceQuit).toHaveBeenCalledWith({
-      blockedPhase: "app_quit",
-      blockedMs: 35_000,
-    });
+    // Awake time covers the whole quit, like the blocked time: 20 s staging + 15 s.
+    const blockedMs = 35_000 + 6 * 60_000;
+    expect(forceQuit).toHaveBeenCalledWith({ blockedPhase: "app_quit", blockedMs });
     expect(logger.error).toHaveBeenCalledWith("autoUpdate.quit_escalated", {
       blockedPhase: "app_quit",
-      blockedMs: 35_000,
+      blockedMs,
+      awakeMs: 35_000,
       reason: "post_staging",
       nativeStagingCompleted: true,
     });
@@ -3141,7 +3145,11 @@ describe("createAutoUpdateService", () => {
     service.dispose();
   });
 
-  it("force-quits a handoff that never stages at all, at the hard deadline", async () => {
+  // The deadline counts awake time. A lid closed during staging used to
+  // force-quit a healthy install the moment the Mac woke (timers count sleep
+  // there), killing Squirrel mid-staging. A wake shows up as one check that
+  // finds the wall clock far ahead: it may add only a bounded step.
+  it("force-quits a handoff that never stages after five awake minutes, not after a sleep", async () => {
     vi.useFakeTimers();
     const globalStatePath = makeStatePath();
     const updaterCacheDir = makeUpdaterCacheDir();
@@ -3169,24 +3177,52 @@ describe("createAutoUpdateService", () => {
 
     await expect(service.quitAndInstall()).resolves.toBe(true);
 
-    await vi.advanceTimersByTimeAsync(300_000);
+    // Asleep for six minutes, then the first check runs on wake: 15 s counted.
+    vi.setSystemTime(Date.now() + 6 * 60_000);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(forceQuit).not.toHaveBeenCalled();
 
-    expect(forceQuit).toHaveBeenCalledWith({
-      blockedPhase: "app_quit",
-      blockedMs: 300_000,
-    });
+    // The rest of the five awake minutes.
+    await vi.advanceTimersByTimeAsync(284_000);
+    expect(forceQuit).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    const blockedMs = 6 * 60_000 + 290_000;
+    expect(forceQuit).toHaveBeenCalledWith({ blockedPhase: "app_quit", blockedMs });
     expect(logger.error).toHaveBeenCalledWith("autoUpdate.quit_escalated", {
       blockedPhase: "app_quit",
-      blockedMs: 300_000,
+      blockedMs,
+      awakeMs: 300_000,
       reason: "hard_deadline",
       nativeStagingCompleted: false,
     });
     expect(service.getSnapshot().status).toBe("installing");
     expect(readState(globalStatePath)).toMatchObject({
-      pendingInstallUpdate: { targetVersion: "1.2.3" },
+      pendingInstallUpdate: {
+        targetVersion: "1.2.3",
+        handoffStep: "quit_escalated_hard_deadline",
+        handoffBlockedMs: blockedMs,
+        handoffAwakeMs: 300_000,
+      },
     });
-
     service.dispose();
+
+    // The next launch, still on the old build, reports both times.
+    const nextLogger = makeLogger();
+    const nextLaunch = createAutoUpdateService({
+      logger: nextLogger,
+      currentVersion: "1.2.2",
+      globalStatePath,
+      updaterCacheDir,
+      autoCheckEnabled: false,
+      updater: new FakeAutoUpdater(),
+    });
+    expect(nextLogger.error).toHaveBeenCalledWith("autoUpdate.install_did_not_land", expect.objectContaining({
+      handoffStep: "quit_escalated_hard_deadline",
+      handoffBlockedMs: blockedMs,
+      handoffAwakeMs: 300_000,
+    }));
+    nextLaunch.dispose();
   });
 
   it("treats a relaunch on a version newer than the pending target as installed", () => {
@@ -3394,6 +3430,35 @@ describe("the installed notice and the resume it still owes", () => {
     expect(readState(globalStatePath).recentlyInstalledUpdate).toBeUndefined();
 
     service.dispose();
+  });
+
+  // main.ts runs the post-update transaction only while `serviceUpdatedAt` is
+  // absent, so a clean run is not repeated on every later launch.
+  it("marks the install once its update transaction succeeds, and the next launch still sees it", async () => {
+    const globalStatePath = seed({ recentlyInstalledUpdate: installedAt });
+    const service = startServiceOn(globalStatePath);
+    const transaction = (restartOk: boolean) => runUpdateTransaction({
+      installedVersion: "1.2.3",
+      expectedVersion: "1.2.3",
+      reinstallService: async () => ({ ok: true, detail: "" }),
+      restartService: async () => ({ ok: restartOk, detail: restartOk ? "" : "endpoint never rebound" }),
+      checkHealth: async () => ({ ok: true, version: "1.2.3", detail: "" }),
+    });
+
+    // A failed run is not marked, so the next launch tries again.
+    service.setUpdateTransaction(await transaction(false));
+    expect(readState(globalStatePath).recentlyInstalledUpdate).not.toHaveProperty("serviceUpdatedAt");
+
+    service.setUpdateTransaction(await transaction(true));
+    expect(service.getSnapshot().recentlyInstalled?.serviceUpdatedAt).toBe("2026-04-06T15:21:00.000Z");
+    service.dispose();
+
+    const nextLaunch = startServiceOn(globalStatePath);
+    expect(nextLaunch.getSnapshot().recentlyInstalled).toMatchObject({
+      version: "1.2.3",
+      serviceUpdatedAt: "2026-04-06T15:21:00.000Z",
+    });
+    nextLaunch.dispose();
   });
 
   it("does not bring a dismissed notice back, and still owes its resume, on the next launch", () => {

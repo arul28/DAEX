@@ -1,6 +1,6 @@
 ---
 name: daex-cli-control-plane
-description: "DAEX's own state via `daex`: hand work to another DAEX agent and wait or check on it, ask or make the person's scouts (permanent helpers), read another agent's transcript, Work-row status or question, wake-ups, messages to a chat later, rename the chat, create lanes, secrets, MCP servers, runtime/socket status."
+description: "DAEX's own state via `daex`: hand work to another DAEX agent and wait or check on it, ask or make the person's scouts (permanent helpers), read another agent's transcript, Work-row status or question, organize Workstream Groups, wake-ups, messages to a chat later, rename the chat, create lanes, secrets, MCP servers, runtime/socket status."
 ---
 
 # DAEX CLI control plane
@@ -55,7 +55,7 @@ up (or `daex skill show daex-cli-control-plane references/<file>`):
 | --- | --- |
 | Secrets: request, get, set, file delivery; webhooks | `references/secrets-and-webhooks.md` |
 | Claiming and showing drawer surfaces; runtime vs desktop bridge | `references/app-surfaces.md` |
-| Work board columns, activity labels, card drags | `references/work-board.md` |
+| Work board columns, Workstream Groups, activity labels, card drags | `references/work-board.md` |
 | Usage limits: early resume, switching accounts, what to tell the user | `references/usage-limits.md` |
 | Scheduled work in full; drafts | `references/scheduled-work.md` |
 | Running a command on another machine; moving this chat there | `references/machines.md` |
@@ -456,6 +456,16 @@ activity label (Implementing, Testing, …) by itself.
 
 Snoozing a row is the user's call; do not snooze. Detail:
 `references/work-board.md`.
+
+#### Workstream Groups
+
+Organize related chats or lanes across the Work sidebar and board with
+`daex groups list --text`, `daex groups show <id-or-name> --text`,
+`daex groups add "<name>" [<session-id...>] [--lane <lane-id>]`,
+`daex groups remove [<session-id...>] [--lane <lane-id>]`, `daex groups rename|update|dissolve`,
+or `daex chat group "<name>" | --clear`.
+Your current group is in `$DAEX_WORK_GROUP_NAME` / `$DAEX_WORK_GROUP_ID` (unset if ungrouped)
+and shown by `daex chat list --text` / `daex chat show --text`. Run `daex help groups` or read `references/work-board.md`.
 
 ### Usage limits
 

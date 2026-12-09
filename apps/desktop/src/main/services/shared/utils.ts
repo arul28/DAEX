@@ -433,9 +433,21 @@ export function isLexicallyWithinRoot(root: string, candidate: string): boolean 
 }
 
 function realpathExisting(filePath: string): string {
-  return typeof nonAsarFs.realpathSync.native === "function"
-    ? nonAsarFs.realpathSync.native(filePath)
-    : nonAsarFs.realpathSync(filePath);
+  if (typeof nonAsarFs.realpathSync.native !== "function") {
+    return nonAsarFs.realpathSync(filePath);
+  }
+  try {
+    return nonAsarFs.realpathSync.native(filePath);
+  } catch (error) {
+    // On Windows, `realpathSync.native` (CreateFileW + GetFinalPathNameByHandleW)
+    // throws `UNKNOWN` (UV_UNKNOWN) on some NTFS junctions / untrusted mount
+    // points / VM reparse points where Node's lstat+readlink `realpathSync`
+    // can still resolve the link target or report a specific POSIX errno.
+    if ((error as NodeJS.ErrnoException | null)?.code === "UNKNOWN") {
+      return nonAsarFs.realpathSync(filePath);
+    }
+    throw error;
+  }
 }
 
 function candidateExpressionFromRoot(root: string, candidate: string): string {

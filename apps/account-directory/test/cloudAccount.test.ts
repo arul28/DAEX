@@ -26,7 +26,7 @@ import { startCloudUpdate } from "../src/cloud/updates";
 import { failUnjoinedLaunches, MACHINE_LAUNCH_MIN_VERSION_SETTING } from "../src/cloud/launches";
 import { CLOUD_BOT_LAUNCH_MIN_VERSION_SETTING, CLOUD_BOT_QUEUE_ASKS_PER_ACCOUNT_DAY, CLOUD_EVENT_WAKE_FILTER_CHECKS_PER_ACCOUNT_DAY } from "../src/cloud/contract";
 import { createComputerProvider } from "../src/cloud/computerProvider";
-import { markMacDeleteAfterSave } from "../src/cloud/macProvider";
+import { bootMac, markMacDeleteAfterSave } from "../src/cloud/macProvider";
 import { chargeSignInWait } from "../src/cloud/signInWait";
 import { blockAccount, enforceBlockOnComputer } from "../src/cloud/safety";
 import { ACCOUNT_BLOCKED_MESSAGE } from "../src/cloud/blocks";
@@ -2455,6 +2455,315 @@ describe("ADE Cloud automatic updates", () => {
     await expect(startCloudUpdate(harness.env, provider, row, { reason: "idle", target: "tmpl_new", expectsReport: true, now: NOW })).rejects.toThrow("no");
     expect(computer(harness)).toMatchObject({ status: "running", awake_since: NOW, free_wake_started_at: null, free_wake_until: null, update_state: null });
     expect(harness.rows("select action from cloud_power_log where instance_id = ? and action = 'update'", INSTANCE)).toEqual([]);
+  });
+
+  it("waking a sleeping Linux computer behind auto_update updates it on a free window and stays awake after boot", async () => {
+    seedAccount(harness, OWNER);
+    seedComputer(harness, {
+      status: "sleeping",
+      awake_since: null,
+      last_awake_at: NOW - 10 * DAY,
+      delete_warned_7d_at: NOW - DAY,
+      template_version: "ade@60",
+      channel: "beta",
+    });
+    provide(harness, INSTANCE, "sleeping");
+    for (const [key, value] of [["template_version_beta", "ade@70"], ["auto_update_beta", "ade@70"]]) {
+      harness.insert("cloud_settings", { key, value, updated_at: NOW });
+    }
+    harness.net.once.push({ match: /POST .*\/update$/, reply: harness.net.reply({ status: "updating" }) });
+
+    const startRes = await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/start`, {});
+    expect(startRes.status).toBe(200);
+    expect(await startRes.json()).toEqual({ status: "updating" });
+    expect(providerCalls(harness, /POST .*\/update$/)).toHaveLength(1);
+    expect(providerCalls(harness, /POST .*\/start$/)).toHaveLength(0);
+    expect(computer(harness)).toMatchObject({
+      status: "updating",
+      template_version: "ade@70",
+      previous_template: "ade@60",
+      update_state: "updating",
+      update_reason: "wake",
+      last_awake_at: NOW,
+      delete_warned_7d_at: null,
+    });
+    expect(Number(computer(harness).awake_since)).toBeGreaterThan(NOW);
+
+    // Boot report settles the wake update, closes the free window, and keeps the computer awake (sleepWhenIdle: false).
+    clock = NOW + 90_000;
+    const bootRes = await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/booted`, { adeVersion: "1.2.143-beta.1", features: ["chat_queue"] });
+    expect(bootRes.status).toBe(200);
+    expect(await bootRes.json()).toMatchObject({ ok: true, sleepWhenIdle: false });
+    expect(computer(harness)).toMatchObject({
+      update_state: null,
+      update_started_at: null,
+      awake_since: clock,
+      free_wake_until: clock,
+    });
+  });
+
+  it("waking a sleeping Linux computer starts it right away if the provider leaves it asleep after update", async () => {
+    seedAccount(harness, OWNER);
+    seedComputer(harness, { status: "sleeping", awake_since: null, template_version: "ade@60", channel: "beta" });
+    provide(harness, INSTANCE, "sleeping");
+    for (const [key, value] of [["template_version_beta", "ade@70"], ["auto_update_beta", "ade@70"]]) {
+      harness.insert("cloud_settings", { key, value, updated_at: NOW });
+    }
+    // Fake network default for /update leaves status as "sleeping", mimicking a provider that updates without booting.
+    const startRes = await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/start`, {});
+    expect(startRes.status).toBe(200);
+    expect(await startRes.json()).toEqual({ status: "running" });
+    expect(providerCalls(harness, /POST .*\/update$/)).toHaveLength(1);
+    expect(providerCalls(harness, /POST .*\/start$/)).toHaveLength(1);
+    expect(computer(harness)).toMatchObject({ status: "running", template_version: "ade@70", update_state: "updating", update_reason: "wake" });
+    expect(Number(computer(harness).awake_since)).toBeGreaterThan(NOW);
+  });
+
+  it("falls back cleanly to a normal wake when an automatic update on wake fails", async () => {
+    seedAccount(harness, OWNER);
+    seedComputer(harness, { status: "sleeping", awake_since: null, template_version: "ade@60", channel: "beta" });
+    provide(harness, INSTANCE, "sleeping");
+    for (const [key, value] of [["template_version_beta", "ade@70"], ["auto_update_beta", "ade@70"]]) {
+      harness.insert("cloud_settings", { key, value, updated_at: NOW });
+    }
+    harness.net.once.push({ match: /POST .*\/update$/, reply: harness.net.reply({ error: { code: "provider_error", message: "boom" } }, 500) });
+
+    const startRes = await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/start`, {});
+    expect(startRes.status).toBe(200);
+    expect(await startRes.json()).toEqual({ status: "running" });
+    expect(providerCalls(harness, /POST .*\/update$/)).toHaveLength(1);
+    expect(providerCalls(harness, /POST .*\/start$/)).toHaveLength(1);
+    expect(computer(harness)).toMatchObject({ status: "running", template_version: "ade@60", update_state: null });
+  });
+
+  it("never restarts an already-running Linux computer on /start even when behind auto_update", async () => {
+    seedAccount(harness, OWNER);
+    seedComputer(harness, { status: "running", awake_since: NOW - HOUR, template_version: "ade@60", channel: "beta" });
+    provide(harness, INSTANCE, "running");
+    for (const [key, value] of [["template_version_beta", "ade@70"], ["auto_update_beta", "ade@70"]]) {
+      harness.insert("cloud_settings", { key, value, updated_at: NOW });
+    }
+
+    const startRes = await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/start`, {});
+    expect(startRes.status).toBe(200);
+    expect(providerCalls(harness, /POST .*\/update$/)).toHaveLength(0);
+    expect(computer(harness)).toMatchObject({ status: "running", template_version: "ade@60", update_state: null });
+  });
+
+  it("queues a second chat message cleanly while a wake-triggered update is in flight", async () => {
+    harness.env.CLOUD_CHAT_MASTER_KEY = Buffer.alloc(32, 7).toString("base64");
+    seedAccount(harness, OWNER);
+    seedComputer(harness, {
+      status: "sleeping",
+      awake_since: null,
+      machine_key: "mk-wake-upd",
+      template_version: "ade@60",
+      channel: "beta",
+      ade_version: "1.2.141-beta.2",
+      ade_version_at: NOW - HOUR,
+      ade_features: "chat_queue",
+    });
+    provide(harness, INSTANCE, "sleeping");
+    for (const [key, value] of [["template_version_beta", "ade@70"], ["auto_update_beta", "ade@70"]]) {
+      harness.insert("cloud_settings", { key, value, updated_at: NOW });
+    }
+    harness.insert("cloud_chat_copies", {
+      user_id: OWNER,
+      machine_key: "mk-wake-upd",
+      chat_id: "chat-1",
+      instance_id: INSTANCE,
+      r2_key: `chats/${OWNER}/mk-wake-upd/chat-1/`,
+      updated_at: NOW - HOUR,
+    });
+    harness.net.once.push({ match: /POST .*\/update$/, reply: harness.net.reply({ status: "updating" }) });
+
+    const first = await harness.send(OWNER, "POST", "/cloud/chats/mk-wake-upd/chat-1/messages", { messageId: "msg_wake_00000001", text: "first" });
+    expect(first.status).toBe(201);
+    expect(await first.json()).toMatchObject({ wake: { state: "waking" } });
+    expect(providerCalls(harness, /POST .*\/update$/)).toHaveLength(1);
+    expect(providerCalls(harness, /POST .*\/exec$/)).toHaveLength(0);
+
+    // Second message while the wake update is still in progress queues instead of 409 update_in_progress.
+    const second = await harness.send(OWNER, "POST", "/cloud/chats/mk-wake-upd/chat-1/messages", { messageId: "msg_wake_00000002", text: "second" });
+    expect(second.status).toBe(201);
+    expect(await second.json()).toMatchObject({ wake: { state: "waking" } });
+    expect(providerCalls(harness, /POST .*\/update$/)).toHaveLength(1);
+    expect(providerCalls(harness, /POST .*\/exec$/)).toHaveLength(0);
+  });
+
+  it("reconciles a 524 timeout during wake-update when getInstance confirms updating, preserving update state and free window", async () => {
+    seedAccount(harness, OWNER);
+    seedComputer(harness, { status: "sleeping", awake_since: null, template_version: "ade@60", channel: "beta" });
+    provide(harness, INSTANCE, "updating");
+    for (const [key, value] of [["template_version_beta", "ade@70"], ["auto_update_beta", "ade@70"]]) {
+      harness.insert("cloud_settings", { key, value, updated_at: NOW });
+    }
+    harness.net.once.push({ match: /POST .*\/update$/, reply: harness.net.reply({ error: { code: "http_524", message: "timeout" } }, 524) });
+
+    const startRes = await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/start`, {});
+    expect(startRes.status).toBe(200);
+    expect(await startRes.json()).toEqual({ status: "updating" });
+    expect(computer(harness)).toMatchObject({
+      status: "updating",
+      template_version: "ade@70",
+      previous_template: "ade@60",
+      update_state: "updating",
+      update_reason: "wake",
+    });
+    expect(Number(computer(harness).awake_since)).toBeGreaterThan(NOW);
+  });
+
+  it("closing a wake-update free window via /booted before provider.updateInstance returns never reopens the free window", async () => {
+    seedAccount(harness, OWNER);
+    seedComputer(harness, { status: "sleeping", awake_since: null, template_version: "ade@60", channel: "beta" });
+    provide(harness, INSTANCE, "sleeping");
+    const row = computer(harness) as unknown as ComputerRow;
+    const bootedAt = NOW + 30_000;
+    const provider = {
+      updateInstance: async () => {
+        clock = bootedAt;
+        const bootRes = await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/booted`, { adeVersion: "1.2.143-beta.1", features: ["chat_queue"] });
+        expect(bootRes.status).toBe(200);
+        return "running";
+      },
+    };
+    await startCloudUpdate(harness.env, provider, row, { reason: "wake", target: "ade@70", expectsReport: true, now: NOW });
+    expect(computer(harness)).toMatchObject({
+      status: "running",
+      update_state: null,
+      awake_since: bootedAt,
+      free_wake_until: bootedAt,
+    });
+  });
+
+  it("promotes a resting Stable Linux computer to Beta on wake and syncs Pricing v3 rate when /booted closes the free window", async () => {
+    Object.assign(harness.env, { GRAVITY_API_KEY: "gravity-key", GRAVITY_ADS: "all", PRICING_V3: "all", GRAVITY_CARDS: "all" });
+    seedAccount(harness, OWNER, { plan: "paid", paid_plan: "pro", included_milli: 600_000, stripe_customer_id: "cus_1", stripe_subscription_id: "sub_1", stripe_status: "active" });
+    harness.insert("cloud_sponsored_consent", { user_id: OWNER, consent: "granted", email_hash: "e".repeat(64), decided_at: NOW - DAY, notice_seen_at: NOW - DAY });
+    seedComputer(harness, {
+      status: "sleeping",
+      awake_since: null,
+      cpu: 4,
+      memory_gb: 8,
+      type: "default",
+      multiplier_milli: 1000,
+      template_version: "ade@60",
+      channel: "stable",
+    });
+    provide(harness, INSTANCE, "sleeping");
+    for (const [key, value] of [
+      ["gravity_ads", "all"],
+      ["pricing_v3", "all"],
+      ["template_version_stable", "ade@60"],
+      ["auto_update_stable", "ade@60"],
+      ["template_version_beta", "ade@70"],
+      ["auto_update_beta", "ade@70"],
+    ]) {
+      harness.insert("cloud_settings", { key, value, updated_at: NOW });
+    }
+    harness.insert("machines", { user_id: OWNER, machine_key: "mk-beta-desk", update_track: "beta", last_seen_at: NOW });
+    // Active Pricing v3 ad proof on this computer (e.g. from the person's wake): 20% off Medium (1000 -> 800).
+    harness.insert("cloud_ad_targets", { target: INSTANCE, user_id: OWNER, proof_at: NOW, updated_at: NOW });
+    harness.net.once.push({ match: /POST .*\/update$/, reply: harness.net.reply({ status: "updating" }) });
+
+    const startRes = await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/start`, {});
+    expect(startRes.status).toBe(200);
+    expect(computer(harness)).toMatchObject({ channel: "beta", template_version: "ade@70", update_state: "updating", update_reason: "wake" });
+
+    clock = NOW + 60_000;
+    const bootRes = await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/booted`, { adeVersion: "1.2.143-beta.1", features: ["chat_queue"] });
+    expect(bootRes.status).toBe(200);
+    expect(computer(harness)).toMatchObject({ update_state: null, awake_since: clock, multiplier_milli: 800, ad_full_milli: 1000 });
+  });
+
+  it("bootMac follows the account's Beta track and passes ADE_CLOUD_CHANNEL and mac_min_version_beta to NoMac", async () => {
+    Object.assign(harness.env, { NOMAC_API_KEY: "nmk_test", MAC_COMPUTERS: "all" });
+    const macId = "mac0123456789abcdef0123456789abcdef";
+    seedAccount(harness, OWNER);
+    seedComputer(harness, {
+      instance_id: macId,
+      provider: "nomac",
+      os: "mac",
+      type: "mac",
+      status: "starting",
+      channel: "stable",
+      mac_session_id: "ses_mac_1",
+      mac_state: "starting",
+    });
+    harness.insert("machines", { user_id: OWNER, machine_key: "mk-beta-mac", update_track: "beta", last_seen_at: NOW });
+    harness.insert("cloud_settings", { key: "mac_min_version_beta", value: "1.2.143-beta.1", updated_at: NOW });
+    let jobEnv: Record<string, string> | null = null;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.includes("/mac/sessions/ses_mac_1/jobs")) {
+        const parsed = JSON.parse(String(init?.body ?? "{}")) as { env?: Record<string, string> };
+        jobEnv = parsed.env ?? null;
+        return new Response(JSON.stringify({ job: { id: "job_1", state: "completed", exit_code: 0 } }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return harness.net.fetchStub(input, init);
+    });
+
+    const row = computer(harness, macId) as unknown as ComputerRow;
+    expect(await bootMac(harness.env, row, "ses_mac_1", NOW)).toBe("booted");
+    expect(computer(harness, macId)).toMatchObject({ channel: "beta" });
+    expect(jobEnv).toMatchObject({ ADE_CLOUD_CHANNEL: "beta", ADE_MIN_VERSION: "1.2.143-beta.1" });
+  });
+
+  it("cron finishes starting a stranded sleeping wake-update inside its window", async () => {
+    seedAccount(harness, OWNER);
+    seedComputer(harness, {
+      status: "sleeping",
+      awake_since: null,
+      template_version: "ade@70",
+      previous_template: "ade@60",
+      update_state: "updating",
+      update_reason: "wake",
+      update_started_at: NOW - 60_000,
+    });
+    provide(harness, INSTANCE, "sleeping");
+    // A prior tick observing the sleeping status logs `seen_by_tick`, which must not cancel the retry.
+    harness.insert("cloud_power_log", { instance_id: INSTANCE, user_id: OWNER, action: "sleep", reason: "seen_by_tick", created_at: NOW - 30_000 });
+
+    await harness.tick();
+    expect(providerCalls(harness, /POST .*\/start$/)).toHaveLength(1);
+    expect(computer(harness)).toMatchObject({ status: "running", update_state: "updating", update_reason: "wake" });
+    expect(Number(computer(harness).awake_since)).toBeGreaterThan(NOW);
+  });
+
+  it("cron never restarts a stranded wake-update on a blocked account or after an intentional stop", async () => {
+    const stoppedId = "stop0000001";
+    seedAccount(harness, OWNER);
+    seedComputer(harness, {
+      status: "stopped",
+      awake_since: null,
+      template_version: "ade@70",
+      previous_template: "ade@60",
+      update_state: "updating",
+      update_reason: "wake",
+      update_started_at: NOW - 60_000,
+    });
+    provide(harness, INSTANCE, "stopped");
+    harness.insert("cloud_blocks", { user_id: OWNER, reason: "abuse", created_at: NOW - 30_000 });
+
+    seedAccount(harness, OTHER);
+    seedComputer(harness, {
+      instance_id: stoppedId,
+      user_id: OTHER,
+      status: "stopped",
+      awake_since: null,
+      template_version: "ade@70",
+      previous_template: "ade@60",
+      update_state: "updating",
+      update_reason: "wake",
+      update_started_at: NOW - 60_000,
+    });
+    provide(harness, stoppedId, "stopped");
+    harness.insert("cloud_power_log", { instance_id: stoppedId, user_id: OTHER, action: "stop", reason: "user", created_at: NOW - 30_000 });
+
+    await harness.tick();
+    expect(providerCalls(harness, /POST .*\/start$/)).toHaveLength(0);
+    expect(computer(harness, INSTANCE).status).toBe("stopped");
+    expect(computer(harness, stoppedId).status).toBe("stopped");
   });
 });
 

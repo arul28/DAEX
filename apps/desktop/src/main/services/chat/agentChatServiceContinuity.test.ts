@@ -2,6 +2,9 @@ import type { AgentChatEventEnvelope } from "./agentChatService.testHarness";
 import {
   claudeSdkCreateSessionCompat,
   claudeSdkResumeSessionCompat,
+  createCtoMemoryService,
+  createCtoStateService,
+  createLogger,
   createService,
   flushAllQueuedTranscriptWrites,
   fs,
@@ -18,6 +21,7 @@ import {
   waitForFakeTimerCondition,
   writePersistedChatState,
 } from "./agentChatService.testHarness";
+import { openFreshKvDb } from "../../../test/freshKvDb";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // These tests poll the real filesystem for a write the service performs
@@ -165,6 +169,25 @@ describe("durable chat metadata and transcript continuity", () => {
     expect(readThreadPointerLedger(chatSessionsDir()).get("older-session")?.pointer).toBe("new");
   });
 
+  it("leaves no chat state file behind for a Codex model-list probe", async () => {
+    const { service } = createService();
+    mockState.codexRequestPayloads = [];
+    await service.getAvailableModels({ provider: "codex" });
+    expect(mockState.codexRequestPayloads.some((payload) => payload.method === "model/list")).toBe(true);
+    await flushAllQueuedTranscriptWrites();
+    const probeFiles = (fs.existsSync(chatSessionsDir()) ? fs.readdirSync(chatSessionsDir()) : [])
+      .filter((name) => name.endsWith(".json"))
+      .filter((name) => {
+        try {
+          return JSON.parse(fs.readFileSync(path.join(chatSessionsDir(), name), "utf8"))?.laneId === "temporary";
+        } catch {
+          return false;
+        }
+      });
+    expect(probeFiles).toEqual([]);
+    service.forceDisposeAll();
+  });
+
   it("isolates a truncated transcript tail before the next user event", async () => {
     const { service, logger } = createService();
     const session = await service.createSession({
@@ -205,6 +228,102 @@ describe("durable chat metadata and transcript continuity", () => {
       "agent_chat.transcript_tail_healed",
       { path: path.resolve(transcriptFile), priorSize: Buffer.byteLength(`${JSON.stringify(prefix)}\n${fragment}`) },
     );
+  });
+});
+
+describe("once-per-thread sections across a brain restart", () => {
+  async function createCtoServices() {
+    const adeDir = path.join(tmpRoot, ".ade");
+    fs.mkdirSync(adeDir, { recursive: true });
+    const db = await openFreshKvDb(path.join(adeDir, "ade.db"), createLogger() as any);
+    const ctoMemoryService = createCtoMemoryService({ adeDir });
+    const ctoStateService = createCtoStateService({ db, projectId: "project-test", adeDir, ctoMemoryService });
+    // Not about the opening turn: keep it from dispatching in the background.
+    ctoStateService.completeOnboardingStep("intro");
+    return { db, ctoStateService, ctoMemoryService };
+  }
+
+  const turnStarts = () => mockState.codexRequestPayloads.filter((payload) => payload.method === "turn/start");
+  const lastTurnText = (): string => {
+    const input = (turnStarts().at(-1)?.params as { input?: Array<{ text?: unknown }> } | undefined)?.input ?? [];
+    return input.map((entry) => (typeof entry.text === "string" ? entry.text : "")).join("\n");
+  };
+  async function ctoTurn(service: ReturnType<typeof createService>["service"], sessionId: string, text: string): Promise<string> {
+    mockState.codexRequestPayloads = [];
+    await service.sendMessage({ sessionId, text });
+    await vi.waitFor(() => expect(turnStarts().length).toBe(1), { timeout: 10_000, interval: 25 });
+    const sent = lastTurnText();
+    const turnId = `turn-${mockState.codexTurnCounter}`;
+    mockState.emitCodexPayload({ jsonrpc: "2.0", method: "turn/started", params: { turn: { id: turnId, status: "inProgress" } } });
+    mockState.emitCodexPayload({ jsonrpc: "2.0", method: "item/agentMessage/delta", params: { turnId, delta: `Re: ${text}` } });
+    mockState.emitCodexPayload({ jsonrpc: "2.0", method: "turn/completed", params: { turn: { id: turnId, status: "completed" } } });
+    return sent;
+  }
+  async function restart(service: ReturnType<typeof createService>["service"]): Promise<void> {
+    service.forceDisposeAll();
+    await flushAllQueuedTranscriptWrites();
+  }
+
+  // The live regression: a brain restart forgot what the resumed thread held
+  // and re-sent the CTO's whole prefix (~112 KB) into the very same thread.
+  it("does not re-send the CTO prefix or the tail into the same thread after a restart, and does on a new thread or changed content", async () => {
+    const { db, ctoStateService, ctoMemoryService } = await createCtoServices();
+    const first = createService({ ctoStateService, ctoMemoryService });
+    const session = await first.service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4", identityKey: "cto" });
+    const opening = await ctoTurn(first.service, session.id, "What is on fire?");
+    expect(opening).toContain("CTO Runtime Identity");
+    expect(opening).toContain("CTO Context");
+    expect(await ctoTurn(first.service, session.id, "And the runner?")).not.toContain("CTO Runtime Identity");
+    const threadId = readPersistedChatState(session.id).threadId;
+    expect(threadId).toBeTruthy();
+    await restart(first.service);
+
+    // Same thread resumed: nothing once-per-thread rides again.
+    const second = createService({ ctoStateService, ctoMemoryService });
+    const resumed = await ctoTurn(second.service, session.id, "Back yet?");
+    expect(mockState.codexRequestPayloads.some((payload) => payload.method === "thread/resume")).toBe(true);
+    expect(readPersistedChatState(session.id).threadId).toBe(threadId);
+    for (const held of ["CTO Runtime Identity", "CTO Context", "## Rules", "- Running now:", "Recent Conversation Tail"]) {
+      expect(resumed).not.toContain(held);
+    }
+    expect(resumed).toContain("The person's time:");
+
+    // Edited identity under the same thread: the static block moves with it.
+    ctoStateService.updateIdentity({ name: "Ada" });
+    await restart(second.service);
+    const third = createService({ ctoStateService, ctoMemoryService });
+    const renamed = await ctoTurn(third.service, session.id, "Who are you?");
+    expect(renamed).toContain("CTO Runtime Identity");
+    expect(renamed).toContain("You are Ada.");
+    expect(renamed).not.toContain("## Rules");
+    await restart(third.service);
+
+    // A different provider thread than the markers were saved for holds none of it.
+    writePersistedChatState(session.id, { ...readPersistedChatState(session.id), threadId: "thread-rotated" });
+    mockState.codexResponseOverrides.set("thread/resume", { thread: { id: "thread-rotated" } });
+    const fourth = createService({ ctoStateService, ctoMemoryService });
+    const rotated = await ctoTurn(fourth.service, session.id, "Still there?");
+    expect(rotated).toContain("CTO Runtime Identity");
+    expect(rotated).toContain("CTO Context");
+    expect(rotated).toContain("Recent Conversation Tail");
+
+    fourth.service.forceDisposeAll();
+    db.close();
+  });
+
+  it("hydrates a state file from before the markers as nothing staged", async () => {
+    const { db, ctoStateService, ctoMemoryService } = await createCtoServices();
+    const first = createService({ ctoStateService, ctoMemoryService });
+    const session = await first.service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4", identityKey: "cto" });
+    await ctoTurn(first.service, session.id, "What is on fire?");
+    await restart(first.service);
+    const { stagedSections: _dropped, ...legacy } = readPersistedChatState(session.id) as Record<string, unknown>;
+    writePersistedChatState(session.id, legacy);
+
+    const second = createService({ ctoStateService, ctoMemoryService });
+    expect(await ctoTurn(second.service, session.id, "Back yet?")).toContain("CTO Runtime Identity");
+    second.service.forceDisposeAll();
+    db.close();
   });
 });
 

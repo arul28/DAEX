@@ -28,7 +28,10 @@ import {
   PushPinSlash,
   Sparkle,
   SquaresFour,
+  Stack,
   Stop,
+  Plus,
+  X,
   Tag,
   TextT,
   Trash,
@@ -77,6 +80,8 @@ import {
   MenuSubmenu,
 } from "../ui/MenuSubmenu";
 import { LaneActionsSubmenu } from "./LaneActionsSubmenu";
+import { WorkGroupGlyph } from "./WorkGroupUi";
+import type { SessionWorkGroup } from "../../../shared/workGroups";
 import { useSessionNotificationMute } from "../activity/useSessionNotificationMute";
 import { WorkManageLaneDialogHost } from "./WorkManageLaneDialogHost";
 import { OpenInSubmenu } from "../ui/OpenInSubmenu";
@@ -230,6 +235,17 @@ type SessionContextMenuProps = {
   onCopySessionDeepLink?: (session: TerminalSessionSummary, binding?: OpenProjectBinding | null) => void;
   onOpenSessionInWeb?: (session: TerminalSessionSummary, binding?: OpenProjectBinding | null) => void;
   onTogglePinned?: (session: TerminalSessionSummary) => void;
+  /** Available workstream groups across machines for the Group submenu. */
+  workGroups?: readonly SessionWorkGroup[];
+  onAssignWorkGroup?: (
+    session: TerminalSessionSummary,
+    group: SessionWorkGroup | null,
+    binding?: OpenProjectBinding | null,
+  ) => void;
+  onCreateWorkGroupForSession?: (
+    session: TerminalSessionSummary,
+    binding?: OpenProjectBinding | null,
+  ) => void;
   /**
    * Move a row between the Work-board columns it can actually be in.
    *
@@ -350,6 +366,9 @@ function SessionContextMenuPanel({
   onCopySessionDeepLink,
   onOpenSessionInWeb,
   onTogglePinned,
+  workGroups = [],
+  onAssignWorkGroup,
+  onCreateWorkGroupForSession,
   onChangeStatus,
   statusWaitingReason,
   onOpenChatHandoff,
@@ -991,6 +1010,64 @@ function SessionContextMenuPanel({
         >
           {statusMenuContent}
         </MenuSubmenu>
+
+        {onAssignWorkGroup || onCreateWorkGroupForSession ? (
+          <MenuSubmenu
+            label="Workstream group"
+            hint={session.workGroup?.name}
+            icon={<MenuRowIcon icon={Stack} />}
+            className={MENU_ITEM_CLASS}
+            data-testid="session-menu-work-group"
+          >
+            {workGroups.map((group) => {
+              const inGroup = session.workGroup?.id === group.id;
+              return (
+                <button
+                  key={group.id}
+                  type="button"
+                  className={MENU_ITEM_CLASS}
+                  onClick={() => {
+                    onAssignWorkGroup?.(session, inGroup ? null : group, binding);
+                    onClose();
+                  }}
+                >
+                  <WorkGroupGlyph icon={group.icon} color={group.color} size={13} />
+                  <span className="min-w-0 flex-1 truncate">{group.name}</span>
+                  {inGroup ? <Check size={11} weight="bold" className="ml-auto shrink-0 text-[var(--color-accent)]" /> : null}
+                </button>
+              );
+            })}
+            {workGroups.length > 0 ? <MenuSeparator /> : null}
+            {onCreateWorkGroupForSession ? (
+              <button
+                type="button"
+                className={MENU_ITEM_CLASS}
+                data-testid="session-menu-work-group-new"
+                onClick={() => {
+                  onCreateWorkGroupForSession(session, binding);
+                  onClose();
+                }}
+              >
+                <MenuRowIcon icon={Plus} />
+                New group…
+              </button>
+            ) : null}
+            {session.workGroup && onAssignWorkGroup ? (
+              <button
+                type="button"
+                className={MENU_ITEM_CLASS}
+                data-testid="session-menu-work-group-remove"
+                onClick={() => {
+                  onAssignWorkGroup(session, null, binding);
+                  onClose();
+                }}
+              >
+                <MenuRowIcon icon={X} />
+                Remove from group
+              </button>
+            ) : null}
+          </MenuSubmenu>
+        ) : null}
 
         {/* Handoff. One submenu, the same three destinations the Chat actions →
             Handoff tab offers: a fresh chat here, one of your other machines, or

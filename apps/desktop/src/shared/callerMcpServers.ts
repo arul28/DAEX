@@ -108,6 +108,11 @@ const REGISTRY_ONLY_MCP_SUPPORT: Readonly<Record<string, { unsupportedTransports
  * Whether a provider gets the MCP registry's servers, and which transports it
  * cannot take; null when it gets none. The launch path and Settings › MCP
  * servers › Who gets them both read this.
+ *
+ * Every MCP-capable provider accepts `stdio`, so registry HTTP and SSE servers
+ * that a provider lacks native transport support for (e.g. Antigravity remote
+ * servers, or SSE on Codex/Pi/Muse) are delivered through DAEX's secret-free
+ * local `daex mcp stdio-bridge registry <name>` stdio bridge.
  */
 export function registryMcpSupport(
   provider: AgentChatProvider | string,
@@ -117,7 +122,13 @@ export function registryMcpSupport(
   }
   const support = callerMcpSupport(provider);
   if (!support || support.level === "unsupported") return null;
-  return { unsupportedTransports: support.unsupportedTransports ?? [] };
+  const nativeUnsupported = support.unsupportedTransports ?? [];
+  // Any provider that supports `stdio` can run remote HTTP/SSE registry servers
+  // via `daex mcp stdio-bridge registry <name>`.
+  if (!nativeUnsupported.includes("stdio")) {
+    return { unsupportedTransports: [] };
+  }
+  return { unsupportedTransports: nativeUnsupported };
 }
 
 /** Every provider the registry reaches, in profile order. */

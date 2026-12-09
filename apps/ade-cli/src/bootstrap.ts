@@ -232,6 +232,8 @@ import {
 } from "../../desktop/src/main/services/usage/usageTrackingService";
 import { linkAccountPriceOverrides, syncAccountPriceOverrides } from "../../desktop/src/main/services/usage/usagePriceOverrides";
 import { createBudgetCapService } from "../../desktop/src/main/services/usage/budgetCapService";
+import { isProviderInstanceProvider } from "../../desktop/src/shared/types/providerInstances";
+import { getMachineProviderInstanceStore } from "./services/providerInstances/providerInstanceStore";
 import { installedSpendCapAccount } from "../../desktop/src/main/services/usage/spendCapAccount";
 import { getSharedTurnUsageLedger } from "../../desktop/src/main/services/usage/turnUsageLedger";
 import {
@@ -4522,6 +4524,7 @@ export async function createAdeRuntime(args: {
         testService,
         agentChatService: agentChatService ?? undefined,
         prService: headlessLinearServices.prService,
+        readOwnActorLogins: () => githubServiceRef?.getCachedActorLogins() ?? [],
         onEvent: (event) => pushEvent("runtime", { ...event, source: "automations" }),
         onRunOnChanged: () => captureAutomationRunOnChangedAnalytics({ analytics: productAnalyticsService, surface: "api" }),
         // Read when a rule is listed, after both secret services exist.
@@ -4834,7 +4837,6 @@ export async function createAdeRuntime(args: {
       return status.state !== "error" || Boolean(status.webhookId);
     });
     teardown.push(() => cursorCloudIngressService.stop());
-    cursorCloudIngressService.start();
     const cursorCloudFleetService = createCursorCloudFleetService({
       projectRoot,
       logger,
@@ -5086,26 +5088,6 @@ export async function createAdeRuntime(args: {
     prWatchService?.start();
     prPollingServiceForIngress = prPollingService;
     prPollingServiceForHotRefresh = prPollingService;
-    void automationIngressService.start().catch((error) => {
-      logger.warn("automations.ingress_start_failed", {
-        error: error instanceof Error ? error.message : String(error),
-      });
-    });
-    // A repaired or removed GitHub App credential ends the relay's auth-pending
-    // cooldown at once, the way the desktop app's `onAppUserAuthChanged` does.
-    // The brain has no such callback — the credential is written by whichever
-    // process ran the device flow — so it watches the shared machine file
-    // instead. Best-effort: a store with no watcher leaves the behaviour as it
-    // was, and the cooldown expires on its own after five minutes.
-    //
-    // Installed AFTER `start()`, which marks the service started synchronously: a
-    // credential change during startup would otherwise poll the relay through a
-    // service that has not started, and the poll `start()` runs supersedes it.
-    stopCredentialWatch = watchCredentialsForRelayRepair({
-      logger,
-      pollNow: () => automationIngressService.pollNow(),
-    });
-    teardown.push(() => stopCredentialWatch?.());
 
     // Brain → Cloudflare push relay publisher. Owns push registration (from the
     // paired phone via `push.*` sync commands) and fans agent/PR state transitions
@@ -5305,6 +5287,23 @@ export async function createAdeRuntime(args: {
       },
     );
     usageTrackingServiceRef = usageTrackingService;
+    // Start automation ingress (GitHub + Cursor) AFTER usageTrackingServiceRef
+    // is attached so the weekly-quota brake sees the cached snapshot from the
+    // very first delivery.
+    cursorCloudIngressService.start();
+    void automationIngressService.start().catch((error) => {
+      logger.warn("automations.ingress_start_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+    // A repaired or removed GitHub App credential ends the relay's auth-pending
+    // cooldown at once, the way the desktop app's `onAppUserAuthChanged` does.
+    // Installed AFTER `start()`, which marks the service started synchronously.
+    stopCredentialWatch = watchCredentialsForRelayRepair({
+      logger,
+      pollNow: () => automationIngressService.pollNow(),
+    });
+    teardown.push(() => stopCredentialWatch?.());
     // Model prices a person typed follow the account.
     if (accountSettingsStore) {
       const store = accountSettingsStore;
@@ -5404,6 +5403,7 @@ export async function createAdeRuntime(args: {
       ledger: getSharedTurnUsageLedger(resolveMachineAdeLayout().adeDir, logger).store,
     });
     spendCapServiceRef = budgetCapService;
+    automationService?.bindRuntime({ budgetCapService });
     // The rules' sync above moves the old cap once the account answered; it
     // may have answered before this service existed, so ask once more here.
     if (accountSettingsStore) {

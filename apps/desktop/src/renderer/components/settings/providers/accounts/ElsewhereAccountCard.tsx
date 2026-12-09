@@ -2,9 +2,10 @@
  * An account that is only on other computers, as a card beside this computer's
  * accounts: its name, its usage (read by those computers, pooled in this
  * computer's own snapshot) and the computers it is on. Its actions are on
- * those computers' pages.
+ * those computers' pages, except "Remove login", which picks its computers.
  */
 import React from "react";
+import { CardOverflowMenu } from "../cloud/accountCardParts";
 import type { UsageSnapshot } from "../../../../../shared/types";
 import type { ProviderInstanceProvider } from "../../../../../shared/types/providerInstances";
 import { COLORS, SANS_FONT } from "../../../lanes/laneDesignTokens";
@@ -23,6 +24,7 @@ export function ElsewhereAccountCard({
   places,
   nowMs,
   reducedMotion,
+  onRemoveLogin = null,
 }: {
   provider: ProviderInstanceProvider;
   name: string;
@@ -32,6 +34,8 @@ export function ElsewhereAccountCard({
   places: React.ReactNode;
   nowMs: number;
   reducedMotion: boolean;
+  /** Set when it is a computer's own login that can be taken out of DAEX there. */
+  onRemoveLogin?: (() => void) | null;
 }) {
   const usage = email ? elsewhereLimitRow(snapshot, provider, email, nowMs) : null;
   const readAt = usage?.readAt ?? null;
@@ -55,6 +59,11 @@ export function ElsewhereAccountCard({
         <span title={name} data-ph-mask="" style={{ fontSize: 13, fontWeight: 500, fontFamily: SANS_FONT, color: COLORS.textPrimary, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
           {name}
         </span>
+        {onRemoveLogin ? (
+          <span style={{ marginLeft: "auto", display: "inline-flex" }}>
+            <CardOverflowMenu title={`${name} account`} busy={false} items={[{ label: "Remove login…", danger: true, onSelect: onRemoveLogin }]} />
+          </span>
+        ) : null}
       </div>
       {usage ? (
         <UsageAccountRow row={usage.row} pin={null} nowMs={nowMs} reducedMotion={reducedMotion} hideIdentity />

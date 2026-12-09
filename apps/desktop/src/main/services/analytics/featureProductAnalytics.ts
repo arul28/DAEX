@@ -43,6 +43,8 @@ export type FeatureAnalyticsAction =
   | "subagent_cache_changed"
   | "main_cache_changed"
   | "extra_usage_stop_changed"
+  | "own_login_removed"
+  | "own_login_restored"
   | "credential_stored"
   | "credential_removed"
   | "preset_created"
@@ -196,6 +198,8 @@ type ProviderAccountAnalyticsAction = Extract<
   | "subagent_cache_changed"
   | "extra_usage_stop_changed"
   | "main_cache_changed"
+  | "own_login_removed"
+  | "own_login_restored"
 >;
 
 type ProviderAccountAnalyticsOutcome = Extract<

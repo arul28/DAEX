@@ -27,7 +27,7 @@ import {
   mcpOAuthRequiredVaultKey,
   mcpOAuthTokenState,
   mcpOAuthVaultKey,
-  mcpRegistryState,
+  mcpServerAllowedOnMachine,
   sameMcpServerUrl,
   mcpSecretVaultKey,
   mcpSecretVaultKeyPrefix,
@@ -38,7 +38,19 @@ import {
   type McpOAuthToken,
   type McpRegistryServer,
 } from "../../../shared/mcpRegistry";
-import type { AccountVaultResult } from "../../../shared/types/accountVault";
+import type {
+  AccountVaultResult,
+  AccountVaultWhereAnswer,
+  AccountVaultWhereChange,
+  AccountVaultWhereItemRef,
+} from "../../../shared/types/accountVault";
+import {
+  normalizeProjectsScope,
+  normalizeWhereScope,
+  type ProjectsScope,
+  type WhereScope,
+} from "../../../shared/whereScope";
+import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import type {
   McpRegistryCheck,
   McpRegistryContext,
@@ -52,27 +64,48 @@ import type {
   McpServerSignIn,
 } from "../../../shared/types/mcpRegistry";
 import { resolveExecutableFromKnownLocations } from "../ai/cliExecutableResolver";
-import { readCachedMcpRegistry, readLocalDeviceId } from "./mcpRegistryCache";
+import { readCachedMcpRegistry, readLocalDeviceId, readLocalMachineKey } from "./mcpRegistryCache";
 import {
-  CredentialRenewalLockTimeoutError,
-  credentialRenewalLockFileName,
-  withCredentialRenewalLock,
-} from "../account/credentialRenewalLock";
-import { decideRotatingRenewal, type RotatingCredentialVault } from "../account/rotatingCredentialOwner";
-import { safeVault } from "../account/accountVaultRead";
-import { describeVaultFailure } from "../account/vaultWrite";
+  ROTATING_OWNER_RELEASED,
+  type RotatingCredentialVault,
+} from "../account/rotatingCredentialOwner";
 import { scanProviderMcpConfigs, toFoundServers, type ProviderMcpScan } from "./mcpProviderConfigScan";
-import { createMcpOAuthSignIns, probeMcpAuth, refreshMcpOAuthToken, type McpFetch } from "./mcpOAuth";
+import { createMcpOAuthSignIns, probeMcpAuth, type McpFetch } from "./mcpOAuth";
+import {
+  RENEW_EVERY_MS,
+  mcpTokenDue,
+  renewDueMcpToken,
+  renewableServersHere,
+  type McpTokenStore,
+} from "./mcpOAuthRenewal";
 import { clearMcpTurnedAway, wasMcpTurnedAway } from "./mcpTurnedAway";
 import { checkMcpConnection } from "./mcpConnectionCheck";
 import type { AccountSettingsSyncService } from "../account/accountSettingsSync";
 import type { McpConnectionCheck, McpRemoteTransport } from "../../../shared/types/mcpRegistry";
 import { BRAND } from "../../../shared/brand";
 
+export {
+  createMcpRegistryAuthTokenResolver,
+  startHeadlessMcpOAuthRenewal,
+  type McpRegistryAuthLookup,
+  type McpRegistryAuthLookupContext,
+} from "./mcpOAuthRenewal";
+
 /** The vault calls this service makes. `createAccountVaultBridge` satisfies it. */
 export type McpRegistryVault = RotatingCredentialVault & {
   remove(scope: string, kind: string, key: string): Promise<AccountVaultResult<null>>;
+  setWhere?: (
+    items: ReadonlyArray<AccountVaultWhereItemRef>,
+    change: AccountVaultWhereChange,
+  ) => Promise<AccountVaultResult<AccountVaultWhereAnswer>>;
 };
+
+/** Normalize a server's `where` into what the vault stores (null = everywhere). */
+function vaultWhereFor(where: WhereScope | null | undefined): WhereScope | null {
+  if (!where) return null;
+  const normalized = normalizeWhereScope(where);
+  return normalized.mode === "everywhere" ? null : normalized;
+}
 
 export type McpRegistryServiceOptions = {
   vault: McpRegistryVault;
@@ -99,235 +132,8 @@ export type McpRegistryServiceOptions = {
 
 /** How long one handshake's answer is reused. Retry and any change to the server's headers or sign-in skip it. */
 const CONNECTION_TTL_MS = 5 * 60 * 1000;
-
-/**
- * Renew a sign-in this close to running out, or after it has, when the server
- * gave a refresh token. Many servers issue one-hour tokens, so this is what
- * keeps agents signed in.
- */
-const REFRESH_WITHIN_MS = 15 * 60 * 1000;
-/** How often this computer looks for sign-ins to renew while ADE runs. */
-const RENEW_EVERY_MS = 5 * 60 * 1000;
 /** How long one "does this server want a sign-in" answer is reused. */
 const PROBE_TTL_MS = 10 * 60 * 1000;
-/** The refresh call times out at 10 s; a lock older than this is a crashed holder's. */
-const RENEW_LOCK_STALE_MS = 60 * 1000;
-const RENEW_LOCK_TIMEOUT_MS = 20 * 1000;
-const renewingMcpOAuthTokens = new Map<string, Promise<McpOAuthToken>>();
-
-/** Where one sign-in lives: read and write its value, and (optionally) ask the vault who renews it. */
-type McpTokenStore = {
-  read: (key: string) => Promise<string | null>;
-  write: (key: string, value: string, refreshOwner: string | null) => Promise<boolean>;
-  vault: RotatingCredentialVault | null;
-};
-
-function mcpTokenDue(token: McpOAuthToken): boolean {
-  return Boolean(token.refreshToken && token.expiresAt && Date.parse(token.expiresAt) - Date.now() < REFRESH_WITHIN_MS);
-}
-
-/**
- * Renew one due sign-in, if this machine is the one that renews it.
- *
- * One owner renews, everyone else reads (see rotatingCredentialOwner.ts). A
- * machine that is not the owner returns whatever the vault holds now, which is
- * the owner's latest token once it has published. On the owner, the desktop
- * app and the brain take a file lock, and whoever gets it second finds the
- * token already renewed and uses it.
- */
-async function renewDueMcpToken(args: {
-  key: string;
-  raw: string;
-  token: McpOAuthToken;
-  store: McpTokenStore;
-  adeHome: string;
-  fetchImpl: McpFetch;
-  logger?: { warn: (event: string, meta?: Record<string, unknown>) => void; info?: (event: string, meta?: Record<string, unknown>) => void } | null;
-  server: string;
-}): Promise<McpOAuthToken> {
-  const { key, token, store } = args;
-  if (!mcpTokenDue(token)) return token;
-  const existing = renewingMcpOAuthTokens.get(key);
-  if (existing) return await existing;
-  const deviceId = readLocalDeviceId(args.adeHome);
-  const readLatest = async (): Promise<{ raw: string | null; token: McpOAuthToken | null }> => {
-    const raw = await store.read(key);
-    return { raw, token: parseMcpOAuthToken(raw) };
-  };
-  const pending = (async (): Promise<McpOAuthToken> => {
-    const verdict = await decideRotatingRenewal({
-      vault: store.vault,
-      deviceId,
-      ref: { scope: ACCOUNT_SCOPE_ALL, kind: MCP_SECRET_VAULT_KIND, key },
-      expiresAtMs: token.expiresAt ? Date.parse(token.expiresAt) : null,
-      currentValue: args.raw,
-      logger: args.logger,
-      logContext: { source: "mcp_oauth", server: args.server },
-    });
-    if (!verdict.renew) {
-      // Another machine renews this one. Its latest token, when it has published.
-      const latest = await readLatest();
-      return latest.token ?? token;
-    }
-    const renewUnderLock = async (): Promise<McpOAuthToken> => {
-      const latest = await readLatest();
-      // A sibling process on this machine renewed while this one waited.
-      if (latest.raw !== args.raw) return latest.token ?? token;
-      const renewed = await refreshMcpOAuthToken(token, args.fetchImpl);
-      // The sign-in keeps working until it runs out, and the row then asks for
-      // a new one, so a failed renewal is logged rather than shown.
-      if (typeof renewed === "string") {
-        args.logger?.warn("mcp_registry.oauth_refresh_failed", { reason: renewed });
-        return token;
-      }
-      if (await store.write(key, JSON.stringify(renewed), deviceId)) return renewed;
-      args.logger?.warn("mcp_registry.oauth_refresh_not_saved", { server: args.server });
-      return token;
-    };
-    try {
-      return await withCredentialRenewalLock(
-        path.join(args.adeHome, "secrets"),
-        credentialRenewalLockFileName("mcp-oauth-renew", key),
-        renewUnderLock,
-        { timeoutMs: RENEW_LOCK_TIMEOUT_MS, staleMs: RENEW_LOCK_STALE_MS },
-      );
-    } catch (error) {
-      if (!(error instanceof CredentialRenewalLockTimeoutError)) throw error;
-      // Another process on this machine is still renewing; use what is stored.
-      return (await readLatest()).token ?? token;
-    }
-  })().finally(() => renewingMcpOAuthTokens.delete(key));
-  renewingMcpOAuthTokens.set(key, pending);
-  return await pending;
-}
-
-/**
- * What the registry holds for a server URL a provider wants a sign-in for.
- * `serverName` is the registry's name for it (the provider may call it
- * something else); `off` means it is switched off here, so no token is handed over.
- */
-export type McpRegistryAuthLookup = {
-  accessToken?: string;
-  expiresIn?: number;
-  registryConfigured: boolean;
-  serverName?: string;
-  off?: boolean;
-};
-
-export type McpRegistryAuthLookupContext = {
-  serverName?: string | null;
-  projectRoot?: string | null;
-  isPersonalChat?: boolean;
-};
-
-export function createMcpRegistryAuthTokenResolver(args: {
-  adeHome: string;
-  readSecret: (key: string) => string | null | Promise<string | null>;
-  /** `refreshOwner` is this machine's device id when it renewed the token. */
-  writeSecret: (key: string, value: string, refreshOwner: string | null) => boolean | Promise<boolean>;
-  /**
-   * The account vault, for who-renews. Without it this resolver renews as a
-   * single machine would (still under the machine-local lock).
-   */
-  getVault?: () => RotatingCredentialVault | null | undefined;
-  logger?: { warn: (event: string, meta?: Record<string, unknown>) => void } | null;
-  fetch?: McpFetch;
-}): (serverUrl: string, lookupContext?: McpRegistryAuthLookupContext) => Promise<McpRegistryAuthLookup> {
-  const fetchImpl = args.fetch ?? fetch;
-  const resolveVault = (): RotatingCredentialVault | null => safeVault(args.getVault, (error) => {
-    args.logger?.warn("mcp_registry.account_vault_unavailable", { error: describeVaultFailure(error) });
-  });
-  return async (serverUrl, lookupContext) => {
-    const url = serverUrl.trim();
-    if (!url) return { registryConfigured: false };
-    try {
-      const projectRoot = lookupContext?.projectRoot?.trim() || null;
-      const context = readCachedMcpRegistry(args.adeHome, projectRoot);
-      const { cached } = context;
-      if (!cached) return { registryConfigured: false };
-      const allMatches = cached.servers.filter((candidate) => sameMcpServerUrl(candidate.url, url));
-      if (!allMatches.length) return { registryConfigured: false };
-      // Prefer an exact serverName match when the provider named the server
-      // (avoids handing account A's token to account B on the same vendor URL).
-      const requestedName = lookupContext?.serverName?.trim() || null;
-      const exactMatch = requestedName ? allMatches.find((candidate) => candidate.name === requestedName) : null;
-      const matches = exactMatch ? [exactMatch] : allMatches;
-      const scope = {
-        machineKey: context.machineKey ?? null,
-        isCloud: context.isCloud === true,
-        ...(projectRoot || lookupContext?.isPersonalChat
-          ? {
-              projectKeys: context.projectKeys ?? [],
-              isPersonalChat: lookupContext?.isPersonalChat === true,
-            }
-          : {}),
-      };
-      const activeMatches = matches.filter(
-        (candidate) => mcpRegistryState(candidate, { machine: cached.off.machine, project: cached.off.project }, scope) === "on",
-      );
-      if (!activeMatches.length) {
-        return { registryConfigured: true, serverName: matches[0]!.name, off: true };
-      }
-      // Multiple accounts can share one vendor URL (e.g. `sentry` and `sentry-personal`).
-      // Prefer the first active match that already holds an OAuth token for this URL.
-      let server = activeMatches[0]!;
-      let raw: string | null = null;
-      let token: McpOAuthToken | null = null;
-      for (const candidate of activeMatches) {
-        const candidateRaw = await args.readSecret(mcpOAuthVaultKey(candidate.name));
-        const candidateToken = parseMcpOAuthToken(candidateRaw);
-        if (candidateToken && mcpOAuthTokenState(candidateToken, candidate) !== "none") {
-          server = candidate;
-          raw = candidateRaw;
-          token = candidateToken;
-          break;
-        }
-      }
-      const key = mcpOAuthVaultKey(server.name);
-      // A provider's runtime met this server's sign-in challenge: the account
-      // now knows it wants one, so the next launch on any computer holds it
-      // back until it is signed in rather than handing over its bare URL.
-      const markRequired = async () => {
-        const requiredKey = mcpOAuthRequiredVaultKey(server.name);
-        if (!server.url || sameMcpServerUrl(await args.readSecret(requiredKey), server.url)) return;
-        if (!(await args.writeSecret(requiredKey, server.url, null))) {
-          args.logger?.warn("mcp_registry.oauth_required_not_saved", { server: server.name });
-        }
-      };
-      if (!token || mcpOAuthTokenState(token, server) === "none") {
-        await markRequired();
-        return { registryConfigured: true, serverName: server.name };
-      }
-      const current = raw ? await renewDueMcpToken({
-        key,
-        raw,
-        token,
-        store: {
-          read: async (readKey) => await args.readSecret(readKey),
-          write: async (writeKey, value, refreshOwner) => await args.writeSecret(writeKey, value, refreshOwner),
-          vault: resolveVault(),
-        },
-        adeHome: args.adeHome,
-        fetchImpl,
-        logger: args.logger,
-        server: server.name,
-      }) : token;
-      if (mcpOAuthTokenState(current, server) !== "valid") {
-        await markRequired();
-        return { registryConfigured: true, serverName: server.name };
-      }
-      const expiresIn = current.expiresAt
-        ? Math.max(0, Math.ceil((Date.parse(current.expiresAt) - Date.now()) / 1000))
-        : 3600;
-      return { accessToken: current.accessToken, expiresIn, registryConfigured: true };
-    } catch (error) {
-      args.logger?.warn("mcp_registry.oauth_chat_lookup_failed", {
-        error: error instanceof Error ? error.message : String(error),
-      });
-      return { registryConfigured: false };
-    }
-  };
-}
 
 const INVALID_SECRET: McpRegistryResult<null> = {
   ok: false,
@@ -666,6 +472,8 @@ export function createMcpRegistryService(options: McpRegistryServiceOptions) {
       const saved = await options.settings.get(ACCOUNT_SCOPE_ALL, MCP_SERVERS_SETTING_KEY);
       if (!saved.ok) return saved;
       const savedByName = new Map(normalizeMcpRegistry(saved.value).map((server) => [server.name, server]));
+      const localMachineKey = readLocalMachineKey(options.adeHome);
+      const localIsCloud = isAdeCloudComputer();
       const checked = await Promise.all([...new Set(names)].map(async (name) => {
         const server = savedByName.get(name);
         if (!server) {
@@ -673,6 +481,12 @@ export function createMcpRegistryService(options: McpRegistryServiceOptions) {
           return { result, repaired: false };
         }
         if (server.transport === "stdio" || !server.url || !server.enabled) return null;
+        if (
+          (localMachineKey !== null || localIsCloud)
+          && !mcpServerAllowedOnMachine(server, { machineKey: localMachineKey, isCloud: localIsCloud })
+        ) {
+          return null;
+        }
         return await checkServer({ ...server, url: server.url }, args.force === true);
       }));
       const done = checked.filter((entry) => entry != null);
@@ -701,14 +515,48 @@ export function createMcpRegistryService(options: McpRegistryServiceOptions) {
           ? { ok: false, rejected: true, cancelled: true, message: outcome.message }
           : { ok: false, rejected: true, message: outcome.message };
       }
-      // This machine made the grant, so it is the one that renews it.
+      // Resolve the server's freshest `where` from live brain settings when
+      // available (falling back to cache), so a stale renderer snapshot can
+      // never widen a server restricted on another computer.
+      let effectiveWhere: WhereScope | undefined = server.where;
+      if (options.settings) {
+        const liveRow = await options.settings.get(ACCOUNT_SCOPE_ALL, MCP_SERVERS_SETTING_KEY);
+        if (liveRow.ok) {
+          const liveServer = normalizeMcpRegistry(liveRow.value).find((entry) => entry.name === server.name);
+          if (liveServer) effectiveWhere = liveServer.where;
+        }
+      } else {
+        const cachedServer = readCachedMcpRegistry(options.adeHome, null).cached?.servers
+          .find((entry) => entry.name === server.name);
+        if (cachedServer) effectiveWhere = cachedServer.where;
+      }
+      const where = vaultWhereFor(effectiveWhere);
+      // If a token row already exists and `where` is null ("everywhere"), omit
+      // `where` so a concurrent narrowing edit's tighter vault `where_scope`
+      // is preserved instead of being overwritten back to unrestricted.
+      const tokenKey = mcpOAuthVaultKey(server.name);
+      const existingToken = where === null
+        ? await vault.get(ACCOUNT_SCOPE_ALL, MCP_SECRET_VAULT_KIND, tokenKey)
+        : null;
+      const preserveExistingWhere = where === null && Boolean(existingToken?.ok && existingToken.value);
+      // This machine owns renewal when it is allowed by `where`; if the user
+      // signed in here for an excluded scope (e.g. "Only DAEX Cloud"), release
+      // ownership immediately so an in-scope machine claims and renews it.
       const deviceId = readLocalDeviceId(options.adeHome);
+      const allowedHere = mcpServerAllowedOnMachine(
+        { where: effectiveWhere },
+        { machineKey: readLocalMachineKey(options.adeHome), isCloud: isAdeCloudComputer() },
+      );
+      const refreshOwner = allowedHere ? (deviceId ?? undefined) : ROTATING_OWNER_RELEASED;
       const saved = await vault.set(
         ACCOUNT_SCOPE_ALL,
         MCP_SECRET_VAULT_KIND,
-        mcpOAuthVaultKey(server.name),
+        tokenKey,
         JSON.stringify(outcome.token),
-        deviceId ? { refreshOwner: deviceId } : undefined,
+        {
+          ...(refreshOwner ? { refreshOwner } : {}),
+          ...(preserveExistingWhere ? {} : { where }),
+        },
       );
       if (!saved.ok) return saved;
       probes.delete(server.url);
@@ -734,15 +582,13 @@ export function createMcpRegistryService(options: McpRegistryServiceOptions) {
      */
     startRenewal(): () => void {
       const renewDue = async () => {
-        const servers = readCachedMcpRegistry(options.adeHome, null).cached?.servers ?? [];
-        for (const server of servers) {
-          if (server.transport === "stdio" || !server.url || !server.enabled) continue;
-          const url = server.url;
+        const context = readCachedMcpRegistry(options.adeHome, null);
+        for (const server of renewableServersHere(context)) {
           const current = await currentSignIn(server).catch((error: unknown) => {
             options.logger?.warn("mcp_registry.oauth_renewal_failed", { reason: error instanceof Error ? error.message : String(error) });
             return null;
           });
-          const checkedKey = `${server.name}\n${url}`;
+          const checkedKey = `${server.name}\n${server.url}`;
           if (!current?.ok || backgroundChecked.has(checkedKey)) continue;
           backgroundChecked.add(checkedKey);
           // One real handshake per server per run: it keeps the sign-in mark
@@ -750,7 +596,7 @@ export function createMcpRegistryService(options: McpRegistryServiceOptions) {
           // and corrects a server saved with the wrong transport (an HTTP
           // server saved as SSE fails in every agent), without the settings
           // page being opened.
-          await checkServer({ ...server, url }, false).catch((error: unknown) => {
+          await checkServer(server, false).catch((error: unknown) => {
             options.logger?.warn("mcp_registry.background_check_failed", { server: server.name, reason: error instanceof Error ? error.message : String(error) });
           });
         }
@@ -765,16 +611,149 @@ export function createMcpRegistryService(options: McpRegistryServiceOptions) {
       signIns.dispose();
     },
 
-    async setSecret(ref: McpRegistrySecretRef, value: unknown): Promise<McpRegistryResult<null>> {
+    async setSecret(
+      ref: McpRegistrySecretRef,
+      value: unknown,
+      writeOptions?: { where?: WhereScope | null },
+    ): Promise<McpRegistryResult<null>> {
       const key = secretKey(ref);
       if (!key || typeof value !== "string" || !value.length) return INVALID_SECRET;
-      return await vault.set(ACCOUNT_SCOPE_ALL, MCP_SECRET_VAULT_KIND, key, value);
+      // Resolve the server's saved `where` from the brain's live settings (or
+      // cache when settings isn't wired) when the caller didn't supply one, and
+      // fail closed if the registry can't be read so a restricted server never
+      // writes an unrestricted secret into the vault.
+      let effectiveWhere: WhereScope | null | undefined = writeOptions?.where;
+      if (effectiveWhere === undefined) {
+        if (options.settings) {
+          const row = await options.settings.get(ACCOUNT_SCOPE_ALL, MCP_SERVERS_SETTING_KEY);
+          if (!row.ok) {
+            return { ok: false, unavailable: true, message: row.message };
+          }
+          const serverEntry = normalizeMcpRegistry(row.value).find((entry) => entry.name === ref.server);
+          if (!serverEntry) {
+            return { ok: false, rejected: true, message: `${ref.server} was removed on another computer.` };
+          }
+          effectiveWhere = serverEntry.where ?? null;
+        } else {
+          const cached = readCachedMcpRegistry(options.adeHome, null).cached;
+          const serverEntry = cached?.servers.find((entry) => entry.name === ref.server);
+          if (!cached) {
+            return {
+              ok: false,
+              unavailable: true,
+              message: `${BRAND.NAME} couldn't read ${ref.server}'s computer scope, so the credential wasn't saved.`,
+            };
+          }
+          if (!serverEntry) {
+            return { ok: false, rejected: true, message: `${ref.server} was removed on another computer.` };
+          }
+          effectiveWhere = serverEntry.where ?? null;
+        }
+      }
+      return await vault.set(
+        ACCOUNT_SCOPE_ALL,
+        MCP_SECRET_VAULT_KIND,
+        key,
+        value,
+        { where: vaultWhereFor(effectiveWhere) },
+      );
     },
 
     async removeSecret(ref: McpRegistrySecretRef): Promise<McpRegistryResult<null>> {
       const key = secretKey(ref);
       if (!key) return INVALID_SECRET;
       return await vault.remove(ACCOUNT_SCOPE_ALL, MCP_SECRET_VAULT_KIND, key);
+    },
+
+    /**
+     * Propagates a server's computer scope (`where`) to every secret credential
+     * stored for it in the account vault (OAuth token, env vars, headers), so
+     * excluded computers and DAEX Cloud never receive or retain those secrets.
+     */
+    async syncWhere(server: string, where: WhereScope | null | undefined): Promise<McpRegistryResult<null>> {
+      if (!isValidMcpRegistryName(server)) return INVALID_SECRET;
+      if (!vault.setWhere) return { ok: true, value: null };
+      // Pull latest keys from the relay first so credentials written on another
+      // computer (or currently withheld from this computer) are included. Fail
+      // closed if the pull fails so scope updates never omit unseen credentials.
+      if (vault.sync) {
+        let syncResult: AccountVaultResult<unknown>;
+        try {
+          syncResult = await vault.sync({ maxAgeMs: 0 });
+        } catch (error) {
+          options.logger?.warn("mcp_registry.sync_where_vault_sync_failed", {
+            server,
+            reason: error instanceof Error ? error.message : String(error),
+          });
+          return {
+            ok: false,
+            unavailable: true,
+            message: `${BRAND.NAME} couldn't refresh saved credentials for ${server}. Check your connection and try again.`,
+          };
+        }
+        if (!syncResult.ok || (syncResult.value != null && syncResult.value !== "ready")) {
+          options.logger?.warn("mcp_registry.sync_where_vault_sync_not_ready", {
+            server,
+            status: syncResult.ok ? String(syncResult.value) : syncResult.message,
+          });
+          return {
+            ok: false,
+            unavailable: true,
+            message: !syncResult.ok
+              ? syncResult.message
+              : `${BRAND.NAME} couldn't refresh saved credentials for ${server}. Check your connection and try again.`,
+          };
+        }
+      }
+      const listed = await vault.list(ACCOUNT_SCOPE_ALL);
+      if (!listed.ok) return listed;
+      const prefix = mcpSecretVaultKeyPrefix(server);
+      const requiredKey = mcpOAuthRequiredVaultKey(server);
+      const keySet = new Set<string>(
+        listed.value
+          .filter((item) =>
+            item.kind === MCP_SECRET_VAULT_KIND
+            && item.deleted !== true
+            && item.key.startsWith(prefix)
+            && item.key !== requiredKey)
+          .map((item) => item.key),
+      );
+      // Include deterministic keys for this server too (the relay skips rows
+      // that don't exist, and updates any row that was previously withheld here).
+      keySet.add(mcpOAuthVaultKey(server));
+      const cachedServer = readCachedMcpRegistry(options.adeHome, null).cached?.servers
+        .find((entry) => entry.name === server);
+      if (cachedServer) {
+        for (const k of mcpSecretVaultKeys(cachedServer)) keySet.add(k);
+      }
+      const refs: AccountVaultWhereItemRef[] = [...keySet].sort().map((key) => ({
+        scope: ACCOUNT_SCOPE_ALL,
+        kind: MCP_SECRET_VAULT_KIND,
+        key,
+      }));
+      if (!refs.length) return { ok: true, value: null };
+      const syncWhereErrors: Record<Exclude<AccountVaultWhereAnswer, "ok">, string> = {
+        stale: "This server's credentials changed on another computer. Try again.",
+        unsupported: `${BRAND.NAME}'s account relay doesn't support restricting credential sync yet. Update and try again.`,
+        unavailable: `${BRAND.NAME} couldn't update which computers receive ${server}'s credentials. Check your connection and try again.`,
+      };
+      // Chunk to stay under push-relay's MAX_WHERE_ITEMS (50) per request, e.g.
+      // when a server with 32 headers replaces all of them in a single edit.
+      const MAX_WHERE_BATCH = 50;
+      const targetWhere = vaultWhereFor(where);
+      for (let offset = 0; offset < refs.length; offset += MAX_WHERE_BATCH) {
+        const batch = refs.slice(offset, offset + MAX_WHERE_BATCH);
+        const answer = await vault.setWhere(batch, { where: targetWhere });
+        if (!answer.ok) return answer;
+        if (answer.value !== "ok") {
+          return {
+            ok: false,
+            unavailable: true,
+            message: syncWhereErrors[answer.value],
+          };
+        }
+      }
+      return { ok: true, value: null };
     },
 
     /**
@@ -803,14 +782,22 @@ export function createMcpRegistryService(options: McpRegistryServiceOptions) {
      * definition, for the renderer to add to the list. The values go from the
      * provider's file to the vault inside this process.
      */
-    async importServer(name: string, projectRoot: string | null | undefined): Promise<McpRegistryImportResult> {
+    async importServer(
+      name: string,
+      projectRoot: string | null | undefined,
+      scopeOptions?: { where?: WhereScope | null; projects?: ProjectsScope | null },
+    ): Promise<McpRegistryImportResult> {
       const found = scanConfigs({ projectRoot: projectRoot?.trim() || null }).servers
         .find((server) => server.name === name);
+      const where = scopeOptions?.where ? normalizeWhereScope(scopeOptions.where) : undefined;
+      const projects = scopeOptions?.projects ? normalizeProjectsScope(scopeOptions.projects) : undefined;
       const server = found ? normalizeMcpRegistryServer({
         ...found,
         envNames: Object.keys(found.env),
         headerNames: Object.keys(found.headers),
         enabled: true,
+        ...(where && where.mode !== "everywhere" ? { where } : {}),
+        ...(projects && projects.mode !== "all" ? { projects } : {}),
       }) : null;
       if (!found || !server) {
         return { ok: false, rejected: true, message: "That server is no longer in a provider's settings on this computer." };
@@ -819,6 +806,7 @@ export function createMcpRegistryService(options: McpRegistryServiceOptions) {
       // value left under a name it no longer has.
       const cleared = await removeServerSecrets(server.name);
       if (!cleared.ok) return cleared;
+      const vaultWhere = vaultWhereFor(server.where);
       const values: Array<[McpRegistrySecretRef["field"], string, string]> = [
         ...server.envNames.map((field): [McpRegistrySecretRef["field"], string, string] => ["env", field, found.env[field] ?? ""]),
         ...server.headerNames.map((field): [McpRegistrySecretRef["field"], string, string] => ["header", field, found.headers[field] ?? ""]),
@@ -827,7 +815,13 @@ export function createMcpRegistryService(options: McpRegistryServiceOptions) {
         // An empty value is a variable the provider reads from its own
         // environment. Nothing to store; the page shows it as missing.
         if (!value.length) continue;
-        const stored = await vault.set(ACCOUNT_SCOPE_ALL, MCP_SECRET_VAULT_KIND, mcpSecretVaultKey(server.name, field, fieldName), value);
+        const stored = await vault.set(
+          ACCOUNT_SCOPE_ALL,
+          MCP_SECRET_VAULT_KIND,
+          mcpSecretVaultKey(server.name, field, fieldName),
+          value,
+          { where: vaultWhere },
+        );
         if (!stored.ok) return stored;
       }
       return { ok: true, value: server };

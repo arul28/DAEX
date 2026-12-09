@@ -2477,6 +2477,59 @@ describe("MCP injection", () => {
       },
     ]);
   });
+
+  it("bridges registry HTTP/SSE servers over secret-free stdio when the agent lacks HTTP/SSE, while dropping non-registry remote servers", async () => {
+    const harness = makeHarness(qwenDialect, {
+      agentCapabilities: { loadSession: true, mcpCapabilities: { http: false, sse: false } },
+    });
+    await withDeadline(
+      "open",
+      harness.open({
+        mcpServers: [
+          {
+            type: "http",
+            name: "HIGGSFIELD",
+            url: "https://mcp.higgsfield.ai/mcp",
+            headers: [{ name: "Authorization", value: "Bearer secret-tok" }],
+          },
+          {
+            type: "sse",
+            name: "legacy",
+            url: "https://sse.example.test/sse",
+            headers: [],
+          },
+          {
+            type: "http",
+            name: "caller-only",
+            url: "https://caller.example.test/mcp",
+            headers: [],
+          },
+        ],
+        registryMcpBridge: {
+          names: new Set(["HIGGSFIELD", "legacy"]),
+          command: "/opt/daex/bin/daex",
+          env: { ADE_HOME: "/tmp/test-ade-home" },
+        },
+      }),
+    );
+    const call = harness.agent.received.find((entry) => entry.method === ACP_METHOD.sessionNew);
+    const servers = (call?.params as { mcpServers: Array<Record<string, unknown>> }).mcpServers;
+    expect(servers).toEqual([
+      {
+        name: "HIGGSFIELD",
+        command: "/opt/daex/bin/daex",
+        args: ["mcp", "stdio-bridge", "registry", "HIGGSFIELD"],
+        env: expect.arrayContaining([{ name: "ADE_HOME", value: "/tmp/test-ade-home" }]),
+      },
+      {
+        name: "legacy",
+        command: "/opt/daex/bin/daex",
+        args: ["mcp", "stdio-bridge", "registry", "legacy"],
+        env: expect.arrayContaining([{ name: "ADE_HOME", value: "/tmp/test-ade-home" }]),
+      },
+    ]);
+    expect(JSON.stringify(servers)).not.toContain("secret-tok");
+  });
 });
 
 // ─────────────────────────────────────────────────────────────────────────────

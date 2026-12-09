@@ -82,7 +82,7 @@ export function Hero() {
       </div>
 
       <div className="relative h-0">
-        <CloudBank className="absolute inset-x-0 top-[clamp(-150px,-9vw,-60px)] h-[clamp(190px,24vw,390px)]" />
+        <CloudBank className="absolute inset-x-0 top-[min(-60px,-9vw)] h-[max(190px,24vw)]" />
       </div>
       <HeroDevices />
     </section>

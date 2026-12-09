@@ -13,6 +13,7 @@ import { buildHistoryExport } from "../../../shared/historyExport";
 import { sameMachineKey } from "../../../shared/machineAddress";
 import { execFile } from "node:child_process";
 import type { MachineResetOptions, MachineResetPlan } from "../../../shared/types/machineReset";
+import type { SessionWorkGroup, WorkGroupSummary } from "../../../shared/workGroups";
 import { planMachineResetFromDesktop, startMachineResetFromDesktop } from "../runtime/machineResetLauncher";
 import type { IpcMainInvokeEvent } from "electron";
 import { isUnsupportedAdeActionError, stripElectronErrorWrapper } from "../../../shared/codedError";
@@ -897,6 +898,7 @@ import type {
   ProviderInstanceLoginCommand,
   ProviderInstanceProvider,
   ProviderInstanceRemoveResult,
+  ProviderInstanceRemoveOwnLoginResult,
   ProviderInstanceSettings,
   ProviderInstanceSettingsPatch,
   ProviderLoginStatus,
@@ -1038,6 +1040,7 @@ import type {
 } from "../../../shared/composioConnections";
 import type { MacAppId, MacAppSettings } from "../../../shared/types/macAppsIntegration";
 import type { McpRegistryServer } from "../../../shared/mcpRegistry";
+import type { ProjectsScope, WhereScope } from "../../../shared/whereScope";
 import type {
   McpRegistryCheck,
   McpRegistryConnections,
@@ -1145,7 +1148,7 @@ import { readLocalAccountMachineKey } from "../../../../../ade-cli/src/services/
 import { readMachinesForgottenAt, recordMachinesForgotten } from "../remoteRuntime/machinesForgottenMarker";
 import { setCloudApiMachineIdentity } from "../../../shared/cloudApiClient";
 import { resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
-import { getMachineProviderInstanceStore } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
+import { getMachineProviderInstanceStore, type ProviderConnectionSignals } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 import type { PushRelayClient } from "../../../../../ade-cli/src/services/push/pushRelayClient";
 import type { DevToolsCheckResult } from "../../../shared/types/devTools";
 import type { createAutomationService } from "../automations/automationService";
@@ -1745,7 +1748,7 @@ function redactedCliAuthFromStatuses(
  */
 const GLOBAL_AI_STATUS_BUDGET_MS = 20_000;
 
-async function buildGlobalAiStatus(args?: { force?: boolean; onPhase?: (phase: string) => void }): Promise<AiSettingsStatus> {
+async function buildGlobalAiStatus(args?: { force?: boolean; onPhase?: (phase: string) => void; logger?: Logger }): Promise<AiSettingsStatus> {
   args?.onPhase?.("cli_auth");
   // Saved logins only, forced or not: a status read starts no CLI.
   const cliStatuses = await detectCliAuthStatuses({
@@ -1755,7 +1758,14 @@ async function buildGlobalAiStatus(args?: { force?: boolean; onPhase?: (phase: s
   args?.onPhase?.("provider_connections");
   // No live sign-in probe here, but ADE's own Copilot runtime still counts as
   // installed; the disk check answers for the sign-in.
+  let accountSignals: ProviderConnectionSignals | null = null;
+  try {
+    accountSignals = getMachineProviderInstanceStore().connectionSignals();
+  } catch (error) {
+    args?.logger?.warn("ai.global_status_account_signals_failed", { error: error instanceof Error ? error.message : String(error) });
+  }
   const providerConnections = await buildProviderConnections(cliStatuses, {
+    ...(accountSignals ?? {}),
     copilot: { runtime: resolveCopilotSdkRuntime({ env: process.env }), auth: null },
   });
   const hasConfirmedSubscriptionProvider =
@@ -6203,7 +6213,7 @@ export function registerIpc({
       const startedAt = Date.now();
       try {
         // Forced or not, the read starts no probe, so both keep the budget.
-        const read = buildGlobalAiStatus({ force, onPhase: (next) => { phase = next; } });
+        const read = buildGlobalAiStatus({ force, onPhase: (next) => { phase = next; }, logger: ctx.logger });
         // A failed read is logged as a failure here; null below means only slow.
         const status = await withTimeout(read.catch((error: unknown) => {
           ctx.logger.warn("ai.get_status.global_fallback_failed", { error: getErrorMessage(error) });
@@ -7985,6 +7995,21 @@ export function registerIpc({
     return getMachineProviderInstanceStore().dismissReplaced(providerInstanceId(arg));
   });
 
+  handle(IPC.providerInstancesRemoveOwnLogin, async (_event, arg: unknown): Promise<ProviderInstanceRemoveOwnLoginResult> => {
+    const input = providerInstanceArgs(arg);
+    const provider = providerInstanceProvider(input.provider);
+    const result = await getMachineProviderInstanceStore().removeOwnLogin({ provider, email: input.email });
+    captureProviderAccount("own_login_removed", "completed", provider);
+    return result;
+  });
+
+  handle(IPC.providerInstancesRestoreOwnLogin, async (_event, arg: unknown): Promise<ProviderInstance[]> => {
+    const provider = providerInstanceProvider(providerInstanceArgs(arg).provider);
+    const instances = await getMachineProviderInstanceStore().restoreOwnLogin({ provider });
+    captureProviderAccount("own_login_restored", "completed", provider);
+    return instances;
+  });
+
   handle(IPC.providerInstancesLoginStart, async (_event, arg: unknown): Promise<ProviderLoginStatus> => {
     return getMachineProviderLoginRunner().start(providerInstanceId(arg), {
       deviceAuth: providerInstanceArgs(arg).deviceAuth === true,
@@ -9587,6 +9612,52 @@ export function registerIpc({
       if (!sessionId) throw new Error("Session id is required.");
       const override = parseSettleOverrideArg(arg?.override, "sessions:setSettleOverride");
       return ctx.sessionService.setSettleOverride(sessionId, override);
+    },
+  );
+
+  handle(
+    IPC.sessionsSetWorkGroup,
+    async (_event, arg: { sessionId?: unknown; group?: unknown }): Promise<boolean> => {
+      const ctx = ensureSessionContext();
+      const sessionId = typeof arg?.sessionId === "string" ? arg.sessionId.trim() : "";
+      if (!sessionId) throw new Error("Session id is required.");
+      const group = arg?.group === null || arg?.group === undefined ? null : (arg.group as SessionWorkGroup);
+      return ctx.sessionService.setWorkGroup(sessionId, group);
+    },
+  );
+
+  handle(
+    IPC.sessionsUpdateWorkGroup,
+    async (
+      _event,
+      arg: { groupId?: unknown; name?: unknown; icon?: unknown; color?: unknown },
+    ): Promise<{ updated: number; group: SessionWorkGroup | null }> => {
+      const ctx = ensureSessionContext();
+      const groupId = typeof arg?.groupId === "string" ? arg.groupId.trim() : "";
+      if (!groupId) throw new Error("Group id is required.");
+      return ctx.sessionService.updateWorkGroup(groupId, {
+        ...(arg?.name !== undefined ? { name: typeof arg.name === "string" ? arg.name : null } : {}),
+        ...(arg?.icon !== undefined ? { icon: typeof arg.icon === "string" ? arg.icon : null } : {}),
+        ...(arg?.color !== undefined ? { color: typeof arg.color === "string" ? arg.color : null } : {}),
+      });
+    },
+  );
+
+  handle(
+    IPC.sessionsDissolveWorkGroup,
+    async (_event, arg: { groupId?: unknown }): Promise<number> => {
+      const ctx = ensureSessionContext();
+      const groupId = typeof arg?.groupId === "string" ? arg.groupId.trim() : "";
+      if (!groupId) throw new Error("Group id is required.");
+      return ctx.sessionService.dissolveWorkGroup(groupId);
+    },
+  );
+
+  handle(
+    IPC.sessionsListWorkGroups,
+    async (): Promise<WorkGroupSummary[]> => {
+      const ctx = ensureSessionContext();
+      return ctx.sessionService.listWorkGroups();
     },
   );
 
@@ -14002,13 +14073,18 @@ export function registerIpc({
   );
   handle(
     IPC.mcpRegistrySetSecret,
-    async (_event, args: McpRegistrySecretRef & { value: string }): Promise<McpRegistryResult<null>> =>
-      await mcpRegistryService.setSecret(args, args?.value),
+    async (_event, args: McpRegistrySecretRef & { value: string; where?: WhereScope | null }): Promise<McpRegistryResult<null>> =>
+      await mcpRegistryService.setSecret(args, args?.value, args?.where !== undefined ? { where: args.where } : undefined),
   );
   handle(
     IPC.mcpRegistryRemoveSecret,
     async (_event, args: McpRegistrySecretRef): Promise<McpRegistryResult<null>> =>
       await mcpRegistryService.removeSecret(args),
+  );
+  handle(
+    IPC.mcpRegistrySyncWhere,
+    async (_event, args: { server: string; where?: WhereScope | null }): Promise<McpRegistryResult<null>> =>
+      await mcpRegistryService.syncWhere(String(args?.server ?? ""), args?.where ?? null),
   );
   handle(
     IPC.mcpRegistryPruneSecrets,
@@ -14022,8 +14098,15 @@ export function registerIpc({
   );
   handle(
     IPC.mcpRegistryImport,
-    async (_event, args: { name: string; projectRoot?: string | null }): Promise<McpRegistryImportResult> =>
-      await mcpRegistryService.importServer(String(args?.name ?? ""), args?.projectRoot ?? null),
+    async (
+      _event,
+      args: { name: string; projectRoot?: string | null; where?: WhereScope | null; projects?: ProjectsScope | null },
+    ): Promise<McpRegistryImportResult> =>
+      await mcpRegistryService.importServer(
+        String(args?.name ?? ""),
+        args?.projectRoot ?? null,
+        { where: args?.where, projects: args?.projects },
+      ),
   );
   // The sign-in opens a browser and listens for its redirect on this
   // computer, so it is never routed to a remote machine. The token lands in

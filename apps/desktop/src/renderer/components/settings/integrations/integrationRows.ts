@@ -493,11 +493,14 @@ export function buildUnifiedIntegrationRows({
     const where = normalizeWhereScope(server.where ?? DEFAULT_WHERE_SCOPE);
     const projects = normalizeProjectsScope(server.projects ?? DEFAULT_PROJECTS_SCOPE);
     const { statusKind, statusLabel, signIn } = registryRowStatus(server.enabled ? [server] : [], registry, isWeb);
+    const scopeSubtitle = server.enabled
+      ? summarizeAccountsSubtitle([{ label: server.label || server.name, where, projects }], scopes)
+      : null;
     rows.push({
       key: `custom:${server.name}`,
       kind: "vendor",
       name: server.label || server.name,
-      description: isWeb ? "Managed on your computers" : "Custom connector",
+      description: scopeSubtitle ?? (isWeb ? "Managed on your computers" : "Custom connector"),
       category: "dev",
       popular: false,
       statusKind,
@@ -509,7 +512,7 @@ export function buildUnifiedIntegrationRows({
         && isScopeActiveHere(where, projects, scopes),
       testId: `integrations-connected-mcp-${server.name}`,
       icon: { kind: "vendor", server },
-      target: isWeb ? null : { page: "mcp", server: server.name },
+      target: isWeb ? null : { page: `custom-${server.name}` },
     });
   }
 

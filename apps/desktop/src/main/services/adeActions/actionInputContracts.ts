@@ -3,6 +3,7 @@ import {
   ADE_TURN_USAGE_DEFAULT_DAYS,
   ADE_TURN_USAGE_GROUP_BY,
   ADE_TURN_USAGE_MAX_DAYS,
+  ADE_TURN_USAGE_MAX_LIMIT,
   ADE_TURN_USAGE_MAX_RECENT,
   DEFAULT_ADE_TURN_USAGE_GROUP_BY,
 } from "../../../shared/types/turnUsage";
@@ -626,10 +627,10 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     getTurnUsageSummary: {
       description:
-        "Read this machine's per-turn usage ledger: tokens, cache hit ratio, provider cost, and API-list-price cost by provider, account, and model, plus what one percent of each subscription window has cost in DAEX turns.",
+        "Read this machine's per-turn usage ledger: tokens, cache hit ratio, provider cost, and API-list-price cost by provider, account, model, or chat session, plus what one percent of each subscription window has cost in DAEX turns.",
       input:
-        `object { days?: number (1-${ADE_TURN_USAGE_MAX_DAYS}, default ${ADE_TURN_USAGE_DEFAULT_DAYS}), groupBy?: ${ADE_TURN_USAGE_GROUP_BY.map((value) => JSON.stringify(value)).join(" | ")} (default ${JSON.stringify(DEFAULT_ADE_TURN_USAGE_GROUP_BY)}), recent?: number (newest rows of the calling project to include, max ${ADE_TURN_USAGE_MAX_RECENT}) }`,
-      example: "daex usage turns --days 14 --text",
+        `object { days?: number (1-${ADE_TURN_USAGE_MAX_DAYS}, default ${ADE_TURN_USAGE_DEFAULT_DAYS}), groupBy?: ${ADE_TURN_USAGE_GROUP_BY.map((value) => JSON.stringify(value)).join(" | ")} (default ${JSON.stringify(DEFAULT_ADE_TURN_USAGE_GROUP_BY)}), recent?: number (newest rows of the calling project to include, max ${ADE_TURN_USAGE_MAX_RECENT}), provider?: string (one provider, e.g. "codex"), accountId?: string (one account, the snapshot's account id), sinceMs?: number (exact window start in epoch ms; overrides days), limit?: number (largest grouped rows only, max ${ADE_TURN_USAGE_MAX_LIMIT}) }. groupBy "session" ranks chats with title, lane, surface, CTO/subagent role, long-context turns, and share; the result's machines list splits the provider's tokens across the account's computers.`,
+      example: "daex usage turns --group-by session --provider codex --limit 10 --text",
     },
     getModelRoutes: {
       description:

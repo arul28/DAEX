@@ -81,6 +81,35 @@ export function normalizeWhereScope(raw: unknown): WhereScope {
   return { mode, machines };
 }
 
+/**
+ * Returns the strictest `WhereScope` that allows a computer only when BOTH `a`
+ * and `b` allow it. Used when editing a server's computer scope alongside
+ * credentials so newly-removed computers are excluded BEFORE the settings write
+ * and newly-added computers never receive secrets before the settings write lands.
+ */
+export function intersectWhereScopes(
+  a: WhereScope | null | undefined,
+  b: WhereScope | null | undefined,
+): WhereScope {
+  const left = normalizeWhereScope(a);
+  const right = normalizeWhereScope(b);
+  if (left.mode === "everywhere") return right;
+  if (right.mode === "everywhere") return left;
+  if (left.mode === "only" && right.mode === "only") {
+    const allowed = new Set(right.machines);
+    return { mode: "only", machines: left.machines.filter((m) => allowed.has(m)) };
+  }
+  if (left.mode === "only" && right.mode === "except") {
+    const blocked = new Set(right.machines);
+    return { mode: "only", machines: left.machines.filter((m) => !blocked.has(m)) };
+  }
+  if (left.mode === "except" && right.mode === "only") {
+    const blocked = new Set(left.machines);
+    return { mode: "only", machines: right.machines.filter((m) => !blocked.has(m)) };
+  }
+  return { mode: "except", machines: [...new Set([...left.machines, ...right.machines])] };
+}
+
 /** Normalize any untrusted input into a bounded, deduped `ProjectsScope`. */
 export function normalizeProjectsScope(raw: unknown): ProjectsScope {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {

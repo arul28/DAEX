@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { BOT_ANIMALS, BOT_SKINS, type BotAnimal, type BotLook, type BotSkinId } from "../../../../shared/types/bots";
 import { botAnimalTrait, botLookTintVar } from "../botTheme";
+import { ModernRow, ModernRows } from "../../settings/primitives";
 import { BotAvatar } from "./BotAvatar";
 import "./botLookPicker.css";
 
@@ -51,6 +52,18 @@ function skinLabel(index: number): string {
 
 const ANIMAL_COLUMNS = 6;
 
+/** The key that plays the hero's signature: set on a change, never on the first draw. */
+function useLookPlayKey(look: BotLook): string | null {
+  const lookKey = `${look.animal}:${look.skin ?? "natural"}`;
+  const firstKeyRef = useRef(lookKey);
+  const [playKey, setPlayKey] = useState<string | null>(null);
+  useEffect(() => {
+    if (lookKey !== firstKeyRef.current || playKey) setPlayKey(lookKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on the look only
+  }, [lookKey]);
+  return playKey;
+}
+
 export type BotLookEditorProps = {
   look: BotLook;
   onChange: (next: BotLook) => void;
@@ -82,15 +95,8 @@ export function BotLookEditor({
   compact = false,
 }: BotLookEditorProps) {
   const skin: BotSkinId = look.skin ?? "natural";
-  const lookKey = `${look.animal}:${skin}`;
   const accent = botLookTintVar(look);
-  // The signature plays on a change, never on the first draw.
-  const firstKeyRef = useRef(lookKey);
-  const [playKey, setPlayKey] = useState<string | null>(null);
-  useEffect(() => {
-    if (lookKey !== firstKeyRef.current || playKey) setPlayKey(lookKey);
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on the look only
-  }, [lookKey]);
+  const playKey = useLookPlayKey(look);
 
   const animalIndex = Math.max(0, BOT_ANIMALS.indexOf(look.animal));
   const skinIndex = Math.max(0, BOT_SKINS.findIndex((entry) => entry.id === skin));
@@ -180,6 +186,114 @@ export function BotLookEditor({
 }
 
 /**
+ * The same look editor laid out as Settings rows (a scout's and the CTO's
+ * Settings › Look): the hero with the name, then Animal and Colour rows.
+ */
+export function BotLookSettingsCard({
+  look,
+  onChange,
+  name,
+  onNameChange,
+  namePlaceholder,
+}: {
+  look: BotLook;
+  onChange: (next: BotLook) => void;
+  name: string;
+  onNameChange: (next: string) => void;
+  namePlaceholder: string;
+}) {
+  const skin: BotSkinId = look.skin ?? "natural";
+  const playKey = useLookPlayKey(look);
+  const animalIndex = Math.max(0, BOT_ANIMALS.indexOf(look.animal));
+  const skinIndex = Math.max(0, BOT_SKINS.findIndex((entry) => entry.id === skin));
+
+  return (
+    <ModernRows>
+      <div className="ade-scout-look-hero">
+        <BotAvatar
+          look={{ ...look, skin }}
+          size={108}
+          state={playKey ? "signature" : "still"}
+          playKey={playKey ?? undefined}
+          hoverPlays
+          playbackGroup="bot-look"
+          title={`${name.trim() || namePlaceholder}, ${botAnimalLabel(look.animal)}`}
+        />
+        <input
+          id="cto-name"
+          className="ade-look-name"
+          value={name}
+          maxLength={40}
+          placeholder={namePlaceholder}
+          aria-label="Name"
+          spellCheck={false}
+          autoComplete="off"
+          onChange={(event) => onNameChange(event.target.value)}
+        />
+        <div className="ade-look-kind">
+          <span>{botAnimalLabel(look.animal)}</span>
+          <span className="ade-look-kind-sep" aria-hidden>·</span>
+          <span>{botAnimalTrait(look.animal)}</span>
+        </div>
+      </div>
+
+      <ModernRow title="Animal" hint="Choose its character">
+        <RovingGrid
+          label="Animal"
+          className="ade-scout-look-animals"
+          count={BOT_ANIMALS.length}
+          columns={ANIMAL_COLUMNS}
+          selected={animalIndex}
+          onSelect={(index) => onChange({ ...look, animal: BOT_ANIMALS[index]! })}
+          renderItem={(index) => {
+            const animal = BOT_ANIMALS[index]!;
+            const label = botAnimalLabel(animal);
+            return {
+              label,
+              className: "ade-scout-look-animal",
+              content: (
+                <>
+                  <BotAvatar look={{ ...look, animal, skin: "natural" }} size={38} hoverPlays />
+                  <span className="ade-scout-look-animal-label">{label}</span>
+                </>
+              ),
+            };
+          }}
+        />
+      </ModernRow>
+
+      <ModernRow
+        title="Colour"
+        hint="Coat and accent tint"
+        control={(
+          <RovingGrid
+            label="Colour"
+            className="ade-scout-look-skins"
+            count={BOT_SKINS.length}
+            columns={BOT_SKINS.length}
+            selected={skinIndex}
+            onSelect={(index) => onChange({ ...look, skin: BOT_SKINS[index]!.id })}
+            renderItem={(index) => ({
+              label: skinLabel(index),
+              className: "ade-scout-look-skin",
+              content: <BotAvatar look={{ ...look, skin: BOT_SKINS[index]!.id }} size={28} />,
+            })}
+          />
+        )}
+      />
+    </ModernRows>
+  );
+}
+
+/** The column count of a CSS grid as drawn now; null when the element is not a grid. */
+function drawnGridColumns(element: HTMLElement): number | null {
+  const style = window.getComputedStyle(element);
+  if (style.display !== "grid" && style.display !== "inline-grid") return null;
+  const count = style.gridTemplateColumns.split(" ").filter(Boolean).length;
+  return count > 0 ? count : null;
+}
+
+/**
  * A radio group that is one Tab stop: the picked item takes focus, the arrow
  * keys move (up and down by a row), Home and End go to the ends, and moving
  * picks, as radio buttons do.
@@ -207,7 +321,9 @@ function RovingGrid({
 }) {
   const itemsRef = useRef<Array<HTMLButtonElement | null>>([]);
   const onKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
-    const moves: Record<string, number> = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -columns, ArrowDown: columns };
+    // A narrow window can lay the grid out in fewer columns; up and down follow what is drawn.
+    const rowStep = drawnGridColumns(event.currentTarget) ?? columns;
+    const moves: Record<string, number> = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -rowStep, ArrowDown: rowStep };
     let next: number | null = null;
     if (event.key in moves) {
       const target = selected + moves[event.key]!;

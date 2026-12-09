@@ -695,8 +695,8 @@ export type CloudMachine = {
 };
 
 /**
- * A cloud computer updates itself (the server's `updates.ts`): when it is idle
- * or asleep, never while work runs, onto its channel's image.
+ * A cloud computer updates itself (the server's `updates.ts`): when it wakes
+ * or is idle, never while work runs, onto its channel's image.
  */
 export type CloudMachineUpdate = {
   channel: "stable" | "beta";

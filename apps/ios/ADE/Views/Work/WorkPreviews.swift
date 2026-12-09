@@ -684,6 +684,20 @@ enum WorkProviderRowsPreviewData {
     at(3, 3, .assistantText(text: "I matched Stopped and Ready on the phone's rows. Two rows still read Done after a stop, so I'm checking the restart path next.", turnId: "turn-2", itemId: "a1")),
   ]
 
+  /// `chat-compaction-ends`: a Copilot chat with each way a compaction can end
+  /// without a summary: a real failure (amber, the reason on its line), a
+  /// cancel and nothing to compact yet (quiet notes, no Retry).
+  static let compactionEndsTranscript: [WorkChatEnvelope] = [
+    at(14, 1, .userMessage(text: "Add a retry to the checkout payment call", attachments: nil, turnId: "turn-1", steerId: nil, deliveryState: nil, processed: true)),
+    at(13, 2, .contextCompact(summary: "state:failed\nprovider:copilot\nAuto\nfailReason:timed_out\nfailure:summarizer exceeded its deadline", isInProgress: false, postTokens: nil, turnId: "turn-1", compactionId: "compact-failed")),
+    at(12, 3, .assistantText(text: "The payment call now retries twice with backoff, and only on a timeout or a 5xx.", turnId: "turn-1", itemId: "a1")),
+    at(9, 4, .userMessage(text: "Also log each retry", attachments: nil, turnId: "turn-2", steerId: nil, deliveryState: nil, processed: true)),
+    at(8, 5, .contextCompact(summary: "state:failed\nprovider:copilot\nAuto\nfailReason:interrupted\nfailure:Compaction Cancelled", isInProgress: false, postTokens: nil, turnId: "turn-2", compactionId: "compact-cancelled")),
+    at(7, 6, .assistantText(text: "Each retry now logs the attempt number and the status it got.", turnId: "turn-2", itemId: "a2")),
+    at(3, 7, .userMessage(text: "/compact", attachments: nil, turnId: "turn-3", steerId: nil, deliveryState: nil, processed: true)),
+    at(3, 8, .contextCompact(summary: "state:failed\nprovider:copilot\nManual\nfailReason:nothing_to_compact", isInProgress: false, postTokens: nil, turnId: "turn-3", compactionId: "compact-empty")),
+  ]
+
   /// `chat-run-in-background`: a Claude turn with long commands still running.
   static let runInBackgroundTranscript: [WorkChatEnvelope] = [
     at(4, 1, .userMessage(text: "Run the desktop tests and build the image", attachments: nil, turnId: "turn-1", steerId: nil, deliveryState: nil, processed: true)),
@@ -1718,6 +1732,9 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// compact yet; `-adePreviewOpenGoal` opens the goal sheet with Pause, Mark
   /// blocked, Mark reached and Clear.
   case chatGoalCodex = "chat-goal-codex"
+  /// A Copilot chat with a failed, a cancelled and an empty compaction: only
+  /// the failure is amber.
+  case chatCompactionEnds = "chat-compaction-ends"
   /// A Claude chat in a turn: two finished reads and a running `npm test` in
   /// one cluster: Run in background on its folded header, and on the row
   /// once the cluster is open.
@@ -1848,6 +1865,8 @@ enum ADEPreviewScreen: String, CaseIterable {
   case accountSignInClaude = "account-signin-claude"
   case accountSignInCodex = "account-signin-codex"
   case accountSignInDone = "account-signin-done"
+  case accountRemoveLogin = "account-remove-login"
+  case accountsRemovedLogin = "accounts-removed-login"
   /// "Continue on another machine" with fixture machines and blockers. See
   /// `WorkCrossMachineHandoffPreviewHost`.
   case handoffSheet = "handoff-sheet"
@@ -1950,6 +1969,9 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// closed, where the destination's rule (`workCardIsOpen`) drops the error.
   case cardAnswerErrorOpen = "card-answer-error-open"
   case cardAnswerErrorClosed = "card-answer-error-closed"
+  case settingsIntegrationsMcp = "settings-integrations-mcp"
+  case settingsMcpDetail = "settings-mcp-detail"
+  case settingsMcpAdd = "settings-mcp-add"
 
   /// `-adePreviewScreen <value>`. Matches the shape `simctl launch` and the
   /// Xcode scheme editor both use for launch arguments.
@@ -2116,6 +2138,10 @@ struct ADEPreviewScreenHost: View {
       ProviderAccountsPreviewHost(screen: .signInCodex)
     case .accountSignInDone:
       ProviderAccountsPreviewHost(screen: .signInDone)
+    case .accountRemoveLogin:
+      ProviderAccountsPreviewHost(screen: .removeLogin)
+    case .accountsRemovedLogin:
+      ProviderAccountsPreviewHost(screen: .removedLogin)
     case .chatScroll:
       WorkChatScrollBenchScreen(options: .fromLaunchArguments())
     case .chatInfo:
@@ -2252,6 +2278,15 @@ struct ADEPreviewScreenHost: View {
             status: "active",
             tokensUsed: 182_000
           )
+        )
+      }
+      .environmentObject(WorkPreviewData.syncService)
+      .environmentObject(WorkPreviewData.dictationController)
+    case .chatCompactionEnds:
+      NavigationStack {
+        workPreviewChatSessionView(
+          transcript: WorkProviderRowsPreviewData.compactionEndsTranscript,
+          provider: "copilot"
         )
       }
       .environmentObject(WorkPreviewData.syncService)
@@ -2475,6 +2510,12 @@ struct ADEPreviewScreenHost: View {
       }
       .environmentObject(WorkPreviewData.syncService)
       .environmentObject(WorkPreviewData.dictationController)
+    case .settingsIntegrationsMcp:
+      SettingsMcpPreviewHost(kind: .integrations)
+    case .settingsMcpDetail:
+      SettingsMcpPreviewHost(kind: .detail)
+    case .settingsMcpAdd:
+      SettingsMcpPreviewHost(kind: .addSheet)
     }
   }
 }

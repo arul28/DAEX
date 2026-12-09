@@ -1,4 +1,5 @@
 import type { AccountStoreResult, AccountStoreWriteOptions } from "./accountStore";
+import type { WhereScope } from "../whereScope";
 
 /**
  * The wire shapes of the account vault store, shared by main, preload and the
@@ -54,7 +55,7 @@ export type AccountVaultWriteResult = AccountVaultResult<null> | AccountVaultSta
 
 export const ACCOUNT_VAULT_STALE_MESSAGE = "The account changed this item since it was read.";
 
-/** Owner fence, optional refresh-owner stamp, and optional revision check for vault mutations. */
+/** Owner fence, optional refresh-owner stamp, optional revision check, and optional computer scope for vault mutations. */
 export type AccountVaultWriteOptions = AccountStoreWriteOptions & {
   refreshOwner?: string | null;
   /**
@@ -66,4 +67,15 @@ export type AccountVaultWriteOptions = AccountStoreWriteOptions & {
    * whatever is there.
    */
   expectedRevision?: string;
+  /** Which computers this vault item may sync to; null clears restriction; undefined preserves existing. */
+  where?: WhereScope | null;
 };
+
+export type AccountVaultWhereItemRef = { scope: string; kind: string; key: string };
+
+export type AccountVaultWhereChange =
+  | { machine: string; on: boolean }
+  | { end: true }
+  | { where: WhereScope | null };
+
+export type AccountVaultWhereAnswer = "ok" | "unsupported" | "stale" | "unavailable";

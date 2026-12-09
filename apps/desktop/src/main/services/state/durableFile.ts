@@ -37,9 +37,27 @@ export function existingFileMode(filePath: string): number | undefined {
   }
 }
 
+async function existingFileModeAsync(filePath: string): Promise<number | undefined> {
+  if (process.platform === "win32") return undefined;
+  try {
+    const stat = await fs.promises.stat(filePath);
+    return stat.mode & 0o777;
+  } catch {
+    return undefined;
+  }
+}
+
 function bestEffortUnlink(filePath: string): void {
   try {
     fs.unlinkSync(filePath);
+  } catch {
+    // Best effort cleanup must not mask the original write failure.
+  }
+}
+
+async function bestEffortUnlinkAsync(filePath: string): Promise<void> {
+  try {
+    await fs.promises.unlink(filePath);
   } catch {
     // Best effort cleanup must not mask the original write failure.
   }
@@ -254,6 +272,110 @@ export function writeFileAtomic(
       try { fs.closeSync(fd); } catch { /* preserve original error */ }
     }
     bestEffortUnlink(tempPath);
+    throw error;
+  }
+}
+
+async function renameRetryingOnWindowsAsync(tempPath: string, filePath: string): Promise<void> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await fs.promises.rename(tempPath, filePath);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (process.platform !== "win32" || !code || !WINDOWS_TRANSIENT_RENAME_CODES.has(code)
+        || attempt >= WINDOWS_RENAME_RETRY_WAITS_MS.length) throw error;
+      const waitMs = WINDOWS_RENAME_RETRY_WAITS_MS[attempt]!;
+      if (waitMs > 0) await new Promise<void>((resolve) => setTimeout(resolve, waitMs));
+    }
+  }
+}
+
+async function replaceViaRenameAsync(
+  tempPath: string,
+  filePath: string,
+  mode?: number,
+  renameOnly = false,
+): Promise<void> {
+  try {
+    await renameRetryingOnWindowsAsync(tempPath, filePath);
+    return;
+  } catch (renameError) {
+    const code = (renameError as NodeJS.ErrnoException).code;
+    if (!code || !COPY_RECOVERABLE_RENAME_CODES.has(code)) throw renameError;
+
+    const stagedPath = siblingTempPath(filePath);
+    let reachedStagedRename = false;
+    try {
+      await fs.promises.copyFile(tempPath, stagedPath);
+      if (mode != null) await fs.promises.chmod(stagedPath, mode);
+      reachedStagedRename = true;
+      await fs.promises.rename(stagedPath, filePath);
+      await bestEffortUnlinkAsync(tempPath);
+      return;
+    } catch (stagedError) {
+      await bestEffortUnlinkAsync(stagedPath);
+      const stagedCode = (stagedError as NodeJS.ErrnoException).code;
+      if (renameOnly || !reachedStagedRename || !stagedCode || !COPY_RECOVERABLE_RENAME_CODES.has(stagedCode)) {
+        throw replaceFailure(filePath, renameError, stagedError);
+      }
+    }
+
+    try {
+      await fs.promises.copyFile(tempPath, filePath);
+      if (mode != null) {
+        await fs.promises.chmod(filePath, mode).catch(() => {});
+      }
+      await bestEffortUnlinkAsync(tempPath);
+    } catch (copyError) {
+      throw replaceFailure(filePath, renameError, copyError);
+    }
+  }
+}
+
+/** Async counterpart to {@link writeFileAtomic}, keeping the same rename retry and EXDEV/lock copy fallback. */
+export async function writeFileAtomicAsync(
+  filePath: string,
+  data: string | Buffer,
+  opts: AtomicWriteOptions = {},
+): Promise<void> {
+  const dir = path.dirname(filePath);
+  const tempPath = siblingTempPath(filePath);
+  const mode = opts.mode ?? await existingFileModeAsync(filePath);
+  let handle: fs.promises.FileHandle | null = null;
+  try {
+    handle = mode != null
+      ? await fs.promises.open(tempPath, "wx", mode)
+      : await fs.promises.open(tempPath, "wx");
+    if (mode != null) {
+      await handle.chmod(mode).catch(() => {});
+    }
+    await handle.writeFile(data);
+    if (opts.fsync) {
+      await handle.sync().catch(() => {});
+    }
+    await handle.close();
+    handle = null;
+    await replaceViaRenameAsync(tempPath, filePath, mode, opts.renameOnly);
+
+    if (opts.fsync && process.platform !== "win32") {
+      let dirHandle: fs.promises.FileHandle | null = null;
+      try {
+        dirHandle = await fs.promises.open(dir, "r");
+        await dirHandle.sync().catch(() => {});
+      } catch {
+        // Parent-directory durability is unavailable on some platforms.
+      } finally {
+        if (dirHandle !== null) {
+          await dirHandle.close().catch(() => {});
+        }
+      }
+    }
+  } catch (error) {
+    if (handle !== null) {
+      await handle.close().catch(() => {});
+    }
+    await bestEffortUnlinkAsync(tempPath);
     throw error;
   }
 }

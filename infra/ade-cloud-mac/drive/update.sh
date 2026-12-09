@@ -5,10 +5,11 @@
 # so each start is the moment to bring the drive's DAEX to its channel's
 # newest build: no chat runs yet, and nothing is updated under one.
 #
-# - The channel is the running build's: a beta build follows the Beta feed,
-#   a stable build the newest stable release (the drive's template is built
-#   for its channel). Both feeds are plain release downloads: no GitHub API
-#   call and no token.
+# - The channel is `ADE_CLOUD_CHANNEL` (passed by the server at boot after
+#   following the account's track), falling back to the running build's channel
+#   when unset (a beta build follows the Beta feed, a stable build the newest
+#   stable release). Both feeds are plain release downloads: no GitHub API call
+#   and no token.
 # - It only moves forward. A feed that names the running build or an older one
 #   changes nothing.
 # - `brain update` downloads the release, checks it against the release's
@@ -25,8 +26,8 @@
 #   can't land in the swap.
 #
 # Every outcome starts a brain. The function returns 0 when the drive now runs
-# the target (or already did) and the feed answered, 1 otherwise; the caller
-# only logs it.
+# the target (or already did) and the feed answered, 1 otherwise; supervise.sh
+# notes a retry target for idle only when it returns non-zero.
 
 DAEX_BETA_FEED_URL="${DAEX_BETA_FEED_URL:-https://github.com/arul28/DAEX/releases/download/beta-feed/beta.json}"
 DAEX_STABLE_FEED_URL="${DAEX_STABLE_FEED_URL:-https://github.com/arul28/DAEX/releases/latest/download/release-manifest.json}"
@@ -38,10 +39,17 @@ daex_json_string() {
 }
 
 # The channel's newest release (1.2.3 or 1.2.3-beta.4) for a running version,
-# or nothing when the feed can't be read.
+# or nothing when the feed can't be read. `ADE_CLOUD_CHANNEL` (passed by the
+# server at boot after following the account's track) takes precedence so a
+# Beta Mac stays on Beta even across stable-numbered releases and a Stable Mac
+# whose account moved to Beta switches immediately.
 daex_channel_newest() {
   local url="$DAEX_STABLE_FEED_URL" tag
-  case "$1" in *-beta*) url="$DAEX_BETA_FEED_URL" ;; esac
+  case "${ADE_CLOUD_CHANNEL:-}" in
+    beta) url="$DAEX_BETA_FEED_URL" ;;
+    stable) url="$DAEX_STABLE_FEED_URL" ;;
+    *) case "$1" in *-beta*) url="$DAEX_BETA_FEED_URL" ;; esac ;;
+  esac
   tag=$(curl -fsSL --max-time 20 "$url" 2>/dev/null | daex_json_string tag)
   tag=${tag#v}
   printf '%s\n' "$tag" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
@@ -80,7 +88,9 @@ daex_install_bounded() {
   local limit="${DAEX_UPDATE_SECONDS:-120}" apply="${DAEX_UPDATE_APPLY_SECONDS:-60}"
   local status="$ADE_HOME/runtime/update-status.json" waited=0 pid staged_at="" swapping=""
   rm -rf "$ADE_HOME/runtime/updates" "$status"
-  "$daex_bin" brain update --version "$version" --no-restart --foreground >> "$log" 2>&1 &
+  ADE_RUNTIME_ROOT="$daex_runtime" ADE_RUNTIME_NODE_MODULES="$daex_runtime/node_modules" \
+    NODE_PATH="$daex_runtime/node_modules" \
+    "$daex_bin" brain update --version "$version" --no-restart --foreground >> "$log" 2>&1 &
   pid=$!
   while kill -0 "$pid" 2>/dev/null; do
     if [ -z "$swapping" ]; then
@@ -136,29 +146,10 @@ daex_update_at_start() {
   return 1
 }
 
-# The start's own update, off the brain's path: a drive at or above the
-# server's floor starts its brain at once on the build it has, and the
-# channel's newer build is installed later, at the brain's first idle moment
-# (`daex_note_update_target`, `daex_update_when_asked`). Only a drive below the
-# floor (a build the server no longer speaks to) updates before the brain
-# starts, as `daex_update_at_start` does. Returns as that does; 0 otherwise.
-daex_floor_at_start() {
-  local log="$1"
-  if [ -z "${daex_bin:-}" ] || [ -z "${daex_running_version:-}" ]; then
-    daex_pick
-  fi
-  if daex_is_newer "$daex_running_version" "${ADE_MIN_VERSION:-}"; then
-    echo "$(date -u +%FT%TZ) DAEX ${daex_running_version:-none} is below the server's floor ${ADE_MIN_VERSION}; updating before the brain starts" >> "$log"
-    daex_update_at_start "$log"
-    return
-  fi
-  return 0
-}
-
-# Run in the background once the brain starts: the newer of the channel's
-# newest build and the server's floor, when it is newer than the drive's,
-# goes to $ADE_HOME/runtime/mac-update-due. The brain reads it at an idle
-# moment (no chat turn, launch or terminal work) and then stops itself for
+# Run in the background when `daex_update_at_start` fails: the newer of the
+# channel's newest build and the server's floor, when it is newer than the
+# drive's, goes to $ADE_HOME/runtime/mac-update-due. The brain reads it at an
+# idle moment (no chat turn, launch or terminal work) and then stops itself for
 # `daex_update_when_asked` (`cloudComputerReports.ts`). No newer build: the
 # file goes.
 daex_note_update_target() {

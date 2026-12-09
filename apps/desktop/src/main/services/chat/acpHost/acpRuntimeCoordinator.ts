@@ -177,6 +177,7 @@ export type CreateAcpRuntimeArgs<TSteer> = {
   supervisionPreflight: { ok: boolean; detail?: string } | null;
   supervisionAlreadyNotified: boolean;
   mcpServers?: OpenAcpSessionArgs["mcpServers"];
+  registryMcpBridge?: OpenAcpSessionArgs["registryMcpBridge"];
   daexHttpMcpLeases?: OpenAcpSessionArgs["daexHttpMcpLeases"];
   privateProcess?: OpenAcpSessionArgs["privateProcess"];
   /**
@@ -186,6 +187,7 @@ export type CreateAcpRuntimeArgs<TSteer> = {
    */
   resolveMcpServers?: () => Promise<{
     mcpServers?: OpenAcpSessionArgs["mcpServers"];
+    registryMcpBridge?: OpenAcpSessionArgs["registryMcpBridge"];
     daexHttpMcpLeases?: OpenAcpSessionArgs["daexHttpMcpLeases"];
     privateProcess?: boolean;
   }>;
@@ -570,6 +572,7 @@ export async function createAcpRuntime<TSteer>(
   try {
     const resolvedMcp = args.resolveMcpServers ? await args.resolveMcpServers() : null;
     const mcpServers = resolvedMcp?.mcpServers ?? args.mcpServers ?? [];
+    const registryMcpBridge = resolvedMcp?.registryMcpBridge ?? args.registryMcpBridge;
     const daexHttpMcpLeases = resolvedMcp?.daexHttpMcpLeases ?? args.daexHttpMcpLeases;
     const privateProcess = resolvedMcp?.privateProcess ?? args.privateProcess;
     session = await openAcpSession({
@@ -584,6 +587,7 @@ export async function createAcpRuntime<TSteer>(
       supervisionPreflight: args.supervisionPreflight,
       supervisionAlreadyNotified: args.supervisionAlreadyNotified,
       mcpServers,
+      ...(registryMcpBridge ? { registryMcpBridge } : {}),
       ...(daexHttpMcpLeases?.length ? { daexHttpMcpLeases } : {}),
       ...(privateProcess ? { privateProcess: true } : {}),
       ...(args.systemPromptAppend ? { systemPromptAppend: args.systemPromptAppend } : {}),

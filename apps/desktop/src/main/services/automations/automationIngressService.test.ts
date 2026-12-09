@@ -900,4 +900,238 @@ describe("automationIngressService", () => {
     expect(options?.headers).not.toHaveProperty("authorization");
   });
 
+  it("captures head before syncing PRs, jumps past a stale multi-page wake backlog when no GitHub automation rules are enabled, reconciles linked PRs, and drains events arriving mid-sync", async () => {
+    const cursors = new Map<string, string | null>([["github-relay", "seq:100"]]);
+    const setIngressCursor = vi.fn(({ source, cursor }: { source: string; cursor: string | null }) => {
+      cursors.set(source, cursor);
+    });
+    const staleAt = new Date(Date.now() - 3 * 60 * 60_000).toISOString();
+    const freshAt = new Date().toISOString();
+    const order: string[] = [];
+    const readPullsChangedSince = vi.fn(async () => {
+      order.push("readPullsChangedSince");
+      return { completed: true, linkedPrIds: ["pr-open-1"] };
+    });
+    const reconcileGithubStacks = vi.fn(async () => {
+      order.push("reconcileGithubStacks");
+    });
+    const onPrStateIngested = vi.fn();
+    const ingestGithubWebhook = vi.fn(async ({ deliveryId }: { deliveryId: string }) => ({
+      processed: true,
+      duplicate: false,
+      repoOwner: "arul28",
+      repoName: "ADE",
+      githubPrNumber: 1,
+      linkedPrIds: deliveryId === "delivery-1000" ? ["pr-fresh-2"] : [],
+      reason: null,
+    }));
+    const dispatchIngressTrigger = vi.fn(async () => null);
+    const fetchSpy = vi.spyOn(globalThis, "fetch")
+      .mockImplementationOnce(async () => {
+        order.push("fetch:page1");
+        return new Response(JSON.stringify({
+          events: [
+            { cursor: "seq:101", eventId: "delivery-101", githubEvent: "check_run", createdAt: staleAt, payload: {} },
+          ],
+          nextCursor: "seq:101",
+          hasMore: true,
+        }), { headers: { "content-type": "application/json" } });
+      })
+      .mockImplementationOnce(async () => {
+        order.push("fetch:head");
+        return new Response(JSON.stringify({
+          events: [],
+          nextCursor: "seq:999",
+          hasMore: false,
+        }), { headers: { "content-type": "application/json" } });
+      })
+      .mockImplementationOnce(async () => {
+        order.push("fetch:afterHead");
+        return new Response(JSON.stringify({
+          events: [
+            { cursor: "seq:1000", eventId: "delivery-1000", githubEvent: "pull_request", createdAt: freshAt, payload: {} },
+          ],
+          nextCursor: "seq:1000",
+          hasMore: false,
+        }), { headers: { "content-type": "application/json" } });
+      });
+
+    service = createAutomationIngressService({
+      logger: makeLogger() as never,
+      automationService: {
+        updateIngressStatus: vi.fn(),
+        dispatchIngressTrigger,
+        getIngressCursor: (source: string) => cursors.get(source) ?? null,
+        setIngressCursor,
+        getIngressStatus: () => ({}),
+      } as never,
+      prService: {
+        readPullsChangedSince,
+        reconcileGithubStacks,
+        ingestGithubWebhook,
+      } as never,
+      onPrStateIngested,
+      secretService: { getSecret: () => null } as never,
+      githubService: {
+        detectRepo: vi.fn(async () => ({ owner: "arul28", name: "ADE" })),
+        getAppUserTokenForRelay: vi.fn(async () => "ghu_app_user_token"),
+      },
+      listRules: () => [],
+    });
+
+    await service.pollNow();
+
+    expect(order).toEqual([
+      "fetch:page1",
+      "fetch:head",
+      "readPullsChangedSince",
+      "reconcileGithubStacks",
+      "fetch:afterHead",
+    ]);
+    expect(String(fetchSpy.mock.calls[1]?.[0])).toContain("limit=1");
+    expect(String(fetchSpy.mock.calls[2]?.[0])).toContain("after=seq%3A999");
+    expect(ingestGithubWebhook).toHaveBeenCalledTimes(1);
+    expect(ingestGithubWebhook).toHaveBeenCalledWith(expect.objectContaining({ deliveryId: "delivery-1000" }));
+    expect(onPrStateIngested).toHaveBeenNthCalledWith(1, ["pr-open-1"], { late: true });
+    expect(onPrStateIngested).toHaveBeenNthCalledWith(2, ["pr-fresh-2"]);
+    expect(cursors.get("github-relay")).toBe("seq:1000");
+  });
+
+  it("replays stale pages instead of skipping when readPullsChangedSince is incomplete (paused or page-capped)", async () => {
+    const cursors = new Map<string, string | null>([["github-relay", "seq:100"]]);
+    const setIngressCursor = vi.fn(({ source, cursor }: { source: string; cursor: string | null }) => {
+      cursors.set(source, cursor);
+    });
+    const staleAt = new Date(Date.now() - 3 * 60 * 60_000).toISOString();
+    const ingestGithubWebhook = vi.fn(async () => ({
+      processed: true,
+      duplicate: false,
+      repoOwner: "arul28",
+      repoName: "ADE",
+      githubPrNumber: 1,
+      linkedPrIds: [],
+      reason: null,
+    }));
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        events: [
+          { cursor: "seq:101", eventId: "delivery-101", githubEvent: "pull_request", createdAt: staleAt, payload: {} },
+        ],
+        nextCursor: "seq:101",
+        hasMore: true,
+      }), { headers: { "content-type": "application/json" } }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        events: [],
+        nextCursor: "seq:999",
+        hasMore: false,
+      }), { headers: { "content-type": "application/json" } }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        events: [
+          { cursor: "seq:102", eventId: "delivery-102", githubEvent: "pull_request", createdAt: staleAt, payload: {} },
+        ],
+        nextCursor: "seq:102",
+        hasMore: false,
+      }), { headers: { "content-type": "application/json" } }));
+
+    service = createAutomationIngressService({
+      logger: makeLogger() as never,
+      automationService: {
+        updateIngressStatus: vi.fn(),
+        dispatchIngressTrigger: vi.fn(async () => null),
+        getIngressCursor: (source: string) => cursors.get(source) ?? null,
+        setIngressCursor,
+        getIngressStatus: () => ({}),
+      } as never,
+      prService: {
+        readPullsChangedSince: vi.fn(async () => ({ completed: false, linkedPrIds: [] })),
+        reconcileGithubStacks: vi.fn(async () => {}),
+        ingestGithubWebhook,
+      } as never,
+      secretService: { getSecret: () => null } as never,
+      githubService: {
+        detectRepo: vi.fn(async () => ({ owner: "arul28", name: "ADE" })),
+        getAppUserTokenForRelay: vi.fn(async () => "ghu_app_user_token"),
+      },
+      listRules: () => [],
+    });
+
+    await service.pollNow();
+
+    expect(ingestGithubWebhook).toHaveBeenCalledTimes(2);
+    expect(cursors.get("github-relay")).toBe("seq:102");
+  });
+
+  it("replays stale pages when a GitHub automation rule is enabled and keeps cursor writes page-scoped", async () => {
+    const cursors = new Map<string, string | null>([["github-relay", "seq:100"]]);
+    const setIngressCursor = vi.fn(({ source, cursor }: { source: string; cursor: string | null }) => {
+      cursors.set(source, cursor);
+    });
+    const staleAt = new Date(Date.now() - 3 * 60 * 60_000).toISOString();
+    const dispatchIngressTrigger = vi.fn(async () => null);
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        events: [
+          { cursor: "seq:101", eventId: "delivery-101", githubEvent: "pull_request", createdAt: staleAt, payload: {} },
+        ],
+        nextCursor: "seq:101",
+        hasMore: true,
+      }), { headers: { "content-type": "application/json" } }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        events: [
+          { cursor: "seq:102", eventId: "delivery-102", githubEvent: "pull_request", createdAt: staleAt, payload: {} },
+        ],
+        nextCursor: "seq:102",
+        hasMore: false,
+      }), { headers: { "content-type": "application/json" } }));
+
+    service = createAutomationIngressService({
+      logger: makeLogger() as never,
+      automationService: {
+        updateIngressStatus: vi.fn(),
+        dispatchIngressTrigger,
+        getIngressCursor: (source: string) => cursors.get(source) ?? null,
+        setIngressCursor,
+        getIngressStatus: () => ({}),
+      } as never,
+      prService: {
+        readPullsChangedSince: vi.fn(async () => ({ completed: true, linkedPrIds: [] })),
+        reconcileGithubStacks: vi.fn(async () => {}),
+        ingestGithubWebhook: vi.fn(async () => ({
+          processed: true,
+          duplicate: false,
+          repoOwner: "arul28",
+          repoName: "ADE",
+          githubPrNumber: 1,
+          linkedPrIds: [],
+          reason: null,
+        })),
+      } as never,
+      secretService: { getSecret: () => null } as never,
+      githubService: {
+        detectRepo: vi.fn(async () => ({ owner: "arul28", name: "ADE" })),
+        getAppUserTokenForRelay: vi.fn(async () => "ghu_app_user_token"),
+      },
+      listRules: () => [{
+        id: "rule-gh",
+        name: "PR Watch",
+        enabled: true,
+        triggers: [{ type: "github-webhook" }],
+      } as never],
+    });
+
+    await service.pollNow();
+
+    expect(dispatchIngressTrigger).toHaveBeenCalledTimes(2);
+    expect(dispatchIngressTrigger).toHaveBeenNthCalledWith(1, expect.objectContaining({
+      eventKey: "delivery-101",
+      advanceCursor: false,
+    }));
+    expect(dispatchIngressTrigger).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      eventKey: "delivery-102",
+      advanceCursor: false,
+    }));
+    expect(setIngressCursor).toHaveBeenCalledTimes(2);
+    expect(cursors.get("github-relay")).toBe("seq:102");
+  });
+
 });

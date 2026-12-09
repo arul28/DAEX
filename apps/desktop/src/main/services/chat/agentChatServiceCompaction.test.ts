@@ -410,6 +410,28 @@ describe("createAgentChatService", () => {
       }
     });
 
+    // OpenAI bills a request past 272k context tokens at 2x. Codex's own
+    // default waits until ~95% of a ~475k window, so a chat left on Auto ran
+    // most of its tokens past the line; an explicit "Compact at" still wins.
+    it.each([
+      { label: "compacts a Codex thread below the 2x line on Auto", model: "gpt-5.4", setting: {}, expected: 240_000 },
+      { label: "keeps the person's Codex Compact at", model: "gpt-5.4", setting: { atTokens: 400_000 }, expected: 400_000 },
+      { label: "leaves Codex's default on a window under the 2x line", model: "gpt-5.3-codex-spark", setting: {}, expected: undefined },
+    ])("$label", async ({ model, setting, expected }) => {
+      const { service, projectConfigService } = createService();
+      projectConfigService.get.mockReturnValue({ effective: { ai: { compaction: { codex: setting } } } });
+      mockState.codexRequestPayloads = [];
+      const session = await service.createSession({ laneId: "lane-1", provider: "codex", model });
+      void service.sendMessage({ sessionId: session.id, text: "hello" }).catch(() => {});
+      await vi.waitFor(() => {
+        expect(mockState.codexRequestPayloads.some((payload) => payload.method === "thread/start")).toBe(true);
+      }, { timeout: 10_000, interval: 25 });
+      const threadStart = mockState.codexRequestPayloads.find((payload) => payload.method === "thread/start");
+      const config = (threadStart?.params as { config?: Record<string, unknown> } | undefined)?.config ?? {};
+      expect(config.model_auto_compact_token_limit).toBe(expected);
+      service.forceDisposeAll();
+    });
+
     it("emits a rate-limit notice when the Claude SDK reports usage pressure", async () => {
       vi.useFakeTimers();
       const send = vi.fn().mockResolvedValue(undefined);

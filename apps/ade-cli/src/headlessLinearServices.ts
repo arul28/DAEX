@@ -2597,6 +2597,14 @@ export function createHeadlessGitHubService(
 
   service = {
     verifyStoredPat,
+    getCachedActorLogins(): string[] {
+      const logins = new Set<string>();
+      for (const candidate of [cachedStatus?.writeUserLogin, cachedStatus?.userLogin]) {
+        const trimmed = candidate?.trim().toLowerCase();
+        if (trimmed) logins.add(trimmed);
+      }
+      return [...logins];
+    },
     async getStatus(opts: { forceRefresh?: boolean } = {}) {
       // Corroborate a failing status against githubstatus.com, exactly as the
       // desktop in-process service does. The renderer reaches GitHub through

@@ -358,6 +358,14 @@
 		B07A0000000000000000001B /* SyncService+Bots.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A0000000000000000001C /* SyncService+Bots.swift */; };
 		B07A00000000000000000019 /* BotsPreviews.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A0000000000000000001A /* BotsPreviews.swift */; };
 		B07A00000000000000000017 /* BotSettingsScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A00000000000000000018 /* BotSettingsScreen.swift */; };
+		B07A5C000000000000000001 /* BotLookPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C000000000000000002 /* BotLookPage.swift */; };
+		B07A5C000000000000000003 /* BotBrainPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C000000000000000004 /* BotBrainPage.swift */; };
+		B07A5C000000000000000005 /* BotMemoryPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C000000000000000006 /* BotMemoryPage.swift */; };
+		B07A5C000000000000000007 /* BotRoutinesPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C000000000000000008 /* BotRoutinesPage.swift */; };
+		B07A5C000000000000000009 /* BotInstructionsPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C00000000000000000A /* BotInstructionsPage.swift */; };
+		B07A5C00000000000000000B /* BotWorkspacePages.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C00000000000000000C /* BotWorkspacePages.swift */; };
+		B07A5C00000000000000000D /* BotPageModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C00000000000000000E /* BotPageModel.swift */; };
+		B07A5C00000000000000000F /* BotProfileSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A5C000000000000000010 /* BotProfileSheet.swift */; };
 		B07A00000000000000000015 /* BotScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A00000000000000000016 /* BotScreen.swift */; };
 		B07A0000000000000000A015 /* BotAppsPart.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A0000000000000000A016 /* BotAppsPart.swift */; };
 		B07A00000000000000000013 /* NewBotSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = B07A00000000000000000014 /* NewBotSheet.swift */; };
@@ -479,6 +487,13 @@
 		E2000000000000000000DE06 /* SettingsAccountPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000000DE06 /* SettingsAccountPage.swift */; };
 		5E77000000000000000B0004 /* SettingsProvidersPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E77000000000000000A0004 /* SettingsProvidersPage.swift */; };
 		5E77000000000000000B0005 /* SettingsIntegrationsPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E77000000000000000A0005 /* SettingsIntegrationsPage.swift */; };
+		C9F0000000000000000B0001 /* McpRegistryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9F0000000000000000A0001 /* McpRegistryStore.swift */; };
+		C9F0000000000000000B0006 /* McpRegistryModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9F0000000000000000A0006 /* McpRegistryModels.swift */; };
+		C9F0000000000000000B0007 /* McpRegistryRelayClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9F0000000000000000A0007 /* McpRegistryRelayClient.swift */; };
+		C9F0000000000000000B0002 /* SettingsMcpScopePickers.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9F0000000000000000A0002 /* SettingsMcpScopePickers.swift */; };
+		C9F0000000000000000B0003 /* SettingsMcpServersSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9F0000000000000000A0003 /* SettingsMcpServersSection.swift */; };
+		C9F0000000000000000B0004 /* SettingsMcpDetailPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9F0000000000000000A0004 /* SettingsMcpDetailPage.swift */; };
+		C9F0000000000000000B0005 /* SettingsMcpPreviews.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9F0000000000000000A0005 /* SettingsMcpPreviews.swift */; };
 		5E77000000000000000B0006 /* SettingsLanesPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E77000000000000000A0006 /* SettingsLanesPage.swift */; };
 		5E77000000000000000B00F1 /* SettingsSpendCapPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E77000000000000000A00F1 /* SettingsSpendCapPage.swift */; };
 		5E77000000000000000B0007 /* SyncService+SettingsPages.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E77000000000000000A0007 /* SyncService+SettingsPages.swift */; };
@@ -984,6 +999,14 @@
 		B07A0000000000000000001C /* SyncService+Bots.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = "SyncService+Bots.swift"; path = "ADE/Services/SyncService+Bots.swift"; sourceTree = "<group>"; };
 		B07A0000000000000000001A /* BotsPreviews.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotsPreviews.swift; path = ADE/Views/Bots/BotsPreviews.swift; sourceTree = "<group>"; };
 		B07A00000000000000000018 /* BotSettingsScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotSettingsScreen.swift; path = ADE/Views/Bots/BotSettingsScreen.swift; sourceTree = "<group>"; };
+		B07A5C000000000000000002 /* BotLookPage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotLookPage.swift; path = ADE/Views/Bots/BotLookPage.swift; sourceTree = "<group>"; };
+		B07A5C000000000000000004 /* BotBrainPage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotBrainPage.swift; path = ADE/Views/Bots/BotBrainPage.swift; sourceTree = "<group>"; };
+		B07A5C000000000000000006 /* BotMemoryPage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotMemoryPage.swift; path = ADE/Views/Bots/BotMemoryPage.swift; sourceTree = "<group>"; };
+		B07A5C000000000000000008 /* BotRoutinesPage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotRoutinesPage.swift; path = ADE/Views/Bots/BotRoutinesPage.swift; sourceTree = "<group>"; };
+		B07A5C00000000000000000A /* BotInstructionsPage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotInstructionsPage.swift; path = ADE/Views/Bots/BotInstructionsPage.swift; sourceTree = "<group>"; };
+		B07A5C00000000000000000C /* BotWorkspacePages.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotWorkspacePages.swift; path = ADE/Views/Bots/BotWorkspacePages.swift; sourceTree = "<group>"; };
+		B07A5C00000000000000000E /* BotPageModel.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotPageModel.swift; path = ADE/Views/Bots/BotPageModel.swift; sourceTree = "<group>"; };
+		B07A5C000000000000000010 /* BotProfileSheet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotProfileSheet.swift; path = ADE/Views/Bots/BotProfileSheet.swift; sourceTree = "<group>"; };
 		B07A00000000000000000016 /* BotScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotScreen.swift; path = ADE/Views/Bots/BotScreen.swift; sourceTree = "<group>"; };
 		B07A0000000000000000A016 /* BotAppsPart.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = BotAppsPart.swift; path = ADE/Views/Bots/BotAppsPart.swift; sourceTree = "<group>"; };
 		B07A00000000000000000014 /* NewBotSheet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = NewBotSheet.swift; path = ADE/Views/Bots/NewBotSheet.swift; sourceTree = "<group>"; };
@@ -1162,6 +1185,13 @@
 		D2000000000000000000DE06 /* SettingsAccountPage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsAccountPage.swift; path = ADE/Views/Settings/SettingsAccountPage.swift; sourceTree = "<group>"; };
 		5E77000000000000000A0004 /* SettingsProvidersPage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsProvidersPage.swift; path = ADE/Views/Settings/SettingsProvidersPage.swift; sourceTree = "<group>"; };
 		5E77000000000000000A0005 /* SettingsIntegrationsPage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsIntegrationsPage.swift; path = ADE/Views/Settings/SettingsIntegrationsPage.swift; sourceTree = "<group>"; };
+		C9F0000000000000000A0001 /* McpRegistryStore.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = McpRegistryStore.swift; path = ADE/Services/McpRegistryStore.swift; sourceTree = "<group>"; };
+		C9F0000000000000000A0006 /* McpRegistryModels.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = McpRegistryModels.swift; path = ADE/Services/McpRegistryModels.swift; sourceTree = "<group>"; };
+		C9F0000000000000000A0007 /* McpRegistryRelayClient.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = McpRegistryRelayClient.swift; path = ADE/Services/McpRegistryRelayClient.swift; sourceTree = "<group>"; };
+		C9F0000000000000000A0002 /* SettingsMcpScopePickers.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsMcpScopePickers.swift; path = ADE/Views/Settings/SettingsMcpScopePickers.swift; sourceTree = "<group>"; };
+		C9F0000000000000000A0003 /* SettingsMcpServersSection.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsMcpServersSection.swift; path = ADE/Views/Settings/SettingsMcpServersSection.swift; sourceTree = "<group>"; };
+		C9F0000000000000000A0004 /* SettingsMcpDetailPage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsMcpDetailPage.swift; path = ADE/Views/Settings/SettingsMcpDetailPage.swift; sourceTree = "<group>"; };
+		C9F0000000000000000A0005 /* SettingsMcpPreviews.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsMcpPreviews.swift; path = ADE/Views/Settings/SettingsMcpPreviews.swift; sourceTree = "<group>"; };
 		5E77000000000000000A0006 /* SettingsLanesPage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsLanesPage.swift; path = ADE/Views/Settings/SettingsLanesPage.swift; sourceTree = "<group>"; };
 		5E77000000000000000A00F1 /* SettingsSpendCapPage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsSpendCapPage.swift; path = ADE/Views/Settings/SettingsSpendCapPage.swift; sourceTree = "<group>"; };
 		5E77000000000000000A0007 /* SyncService+SettingsPages.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = "SyncService+SettingsPages.swift"; path = "ADE/Services/SyncService+SettingsPages.swift"; sourceTree = "<group>"; };
@@ -1623,6 +1653,14 @@
 				B07A00000000000000000002 /* BotAvatarView.swift */,
 				B07A0000000000000000001A /* BotsPreviews.swift */,
 				B07A00000000000000000018 /* BotSettingsScreen.swift */,
+				B07A5C000000000000000002 /* BotLookPage.swift */,
+				B07A5C000000000000000004 /* BotBrainPage.swift */,
+				B07A5C000000000000000006 /* BotMemoryPage.swift */,
+				B07A5C000000000000000008 /* BotRoutinesPage.swift */,
+				B07A5C00000000000000000A /* BotInstructionsPage.swift */,
+				B07A5C00000000000000000C /* BotWorkspacePages.swift */,
+				B07A5C00000000000000000E /* BotPageModel.swift */,
+				B07A5C000000000000000010 /* BotProfileSheet.swift */,
 				B07A00000000000000000016 /* BotScreen.swift */,
 				B07A0000000000000000A016 /* BotAppsPart.swift */,
 				B07A00000000000000000014 /* NewBotSheet.swift */,
@@ -1877,6 +1915,10 @@
 				5E77000000000000000A0004 /* SettingsProvidersPage.swift */,
 				C1AD000000000000000A0003 /* SettingsCloudAccountProviders.swift */,
 				5E77000000000000000A0005 /* SettingsIntegrationsPage.swift */,
+				C9F0000000000000000A0002 /* SettingsMcpScopePickers.swift */,
+				C9F0000000000000000A0003 /* SettingsMcpServersSection.swift */,
+				C9F0000000000000000A0004 /* SettingsMcpDetailPage.swift */,
+				C9F0000000000000000A0005 /* SettingsMcpPreviews.swift */,
 				5E77000000000000000A0006 /* SettingsLanesPage.swift */,
 				5E77000000000000000A00F1 /* SettingsSpendCapPage.swift */,
 				D2000000000000000000DE23 /* SettingsDeletedArchivedPage.swift */,
@@ -1966,6 +2008,9 @@
 				D2000000000000000000DE07 /* AccountProjects.swift */,
 				D2000000000000000000DE10 /* GitHubAccountCredential.swift */,
 				FA55A0000000000000000A01 /* PasswordsVault.swift */,
+				C9F0000000000000000A0001 /* McpRegistryStore.swift */,
+				C9F0000000000000000A0006 /* McpRegistryModels.swift */,
+				C9F0000000000000000A0007 /* McpRegistryRelayClient.swift */,
 				D2000000000000000000DE11 /* GitHubDirectClient.swift */,
 				D2000000000000000000DE01 /* DeviceSignInApproval.swift */,
 				C5A000000000000000000001 /* MobileTrustResetPolicy.swift */,
@@ -2778,6 +2823,13 @@
 				5E77000000000000000B0004 /* SettingsProvidersPage.swift in Sources */,
 				C1AD000000000000000B0003 /* SettingsCloudAccountProviders.swift in Sources */,
 				5E77000000000000000B0005 /* SettingsIntegrationsPage.swift in Sources */,
+				C9F0000000000000000B0001 /* McpRegistryStore.swift in Sources */,
+				C9F0000000000000000B0006 /* McpRegistryModels.swift in Sources */,
+				C9F0000000000000000B0007 /* McpRegistryRelayClient.swift in Sources */,
+				C9F0000000000000000B0002 /* SettingsMcpScopePickers.swift in Sources */,
+				C9F0000000000000000B0003 /* SettingsMcpServersSection.swift in Sources */,
+				C9F0000000000000000B0004 /* SettingsMcpDetailPage.swift in Sources */,
+				C9F0000000000000000B0005 /* SettingsMcpPreviews.swift in Sources */,
 				5E77000000000000000B0006 /* SettingsLanesPage.swift in Sources */,
 				5E77000000000000000B00F1 /* SettingsSpendCapPage.swift in Sources */,
 				5E77000000000000000B0007 /* SyncService+SettingsPages.swift in Sources */,
@@ -3003,6 +3055,14 @@
 				B07A00000000000000000001 /* BotAvatarView.swift in Sources */,
 				B07A00000000000000000019 /* BotsPreviews.swift in Sources */,
 				B07A00000000000000000017 /* BotSettingsScreen.swift in Sources */,
+				B07A5C000000000000000001 /* BotLookPage.swift in Sources */,
+				B07A5C000000000000000003 /* BotBrainPage.swift in Sources */,
+				B07A5C000000000000000005 /* BotMemoryPage.swift in Sources */,
+				B07A5C000000000000000007 /* BotRoutinesPage.swift in Sources */,
+				B07A5C000000000000000009 /* BotInstructionsPage.swift in Sources */,
+				B07A5C00000000000000000B /* BotWorkspacePages.swift in Sources */,
+				B07A5C00000000000000000D /* BotPageModel.swift in Sources */,
+				B07A5C00000000000000000F /* BotProfileSheet.swift in Sources */,
 				B07A00000000000000000015 /* BotScreen.swift in Sources */,
 				B07A0000000000000000A015 /* BotAppsPart.swift in Sources */,
 				B07A00000000000000000013 /* NewBotSheet.swift in Sources */,

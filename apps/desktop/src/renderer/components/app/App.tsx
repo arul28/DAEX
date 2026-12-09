@@ -364,9 +364,12 @@ const RouteLoadingFallback = (
 /**
  * Used by React.lazy Suspense boundaries while route chunks load. The web
  * client has its own start screens, so the logo reveal (and its "local
- * workspace" line) never plays there.
+ * workspace" line) never plays there. Neither does the public demo on the
+ * website: it is a mock with nothing to start, and the reveal would hold the
+ * splash for seconds after the page's poster has faded.
  */
-const GuardLoadingFallback = isWebClientMode() ? RouteLoadingFallback : StartupSplashScreen;
+const GuardLoadingFallback =
+  isWebClientMode() || import.meta.env.MODE === "demo" ? RouteLoadingFallback : StartupSplashScreen;
 
 const LazyFallback = RouteLoadingFallback;
 

@@ -89,7 +89,11 @@ export type SessionMetadataRegeneratorDependencies<ManagedSession extends Sessio
   ) => ReturnType<SessionMetadataPromptRunner>;
   normalizeTitle: (value: string) => string | null;
   normalizeStatusLine: (value: string) => string | null;
-  applyTitle: (managed: ManagedSession, title: string) => Promise<string | null>;
+  applyTitle: (
+    managed: ManagedSession,
+    title: string,
+    options?: SessionMetadataRunOptions,
+  ) => Promise<string | null>;
   setStatusNote: (sessionId: string, note: string | null) => boolean;
   renameLane: (args: { laneId: string; name: string }) => void;
   persistChatState: (managed: ManagedSession) => void;
@@ -335,7 +339,7 @@ export function createSessionMetadataRegenerator<ManagedSession extends SessionM
           metadata.chatTitle && current?.title === snapshot.title
           && managed.sessionMetadataTitleRevision === snapshot.titleRevision
         ) {
-          const title = await dependencies.applyTitle(managed, metadata.chatTitle);
+          const title = await dependencies.applyTitle(managed, metadata.chatTitle, options);
           if (title) applied.push("title");
           else skipped.push("title");
         } else {

@@ -15,6 +15,9 @@ export const JEV_FEATURES = [
   "lane_emoji",
   "model_hint",
   "status_line",
+  "title_drift",
+  "work_group_match",
+  "pr_followup",
 ] as const;
 export type JevFeature = (typeof JEV_FEATURES)[number];
 

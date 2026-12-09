@@ -1721,6 +1721,7 @@ function createUsageStubs(call: MiscCall, infra: AdapterInfra): Partial<Window["
     getCostBreakdown: (args) => call("usage.getCostBreakdown", args, null),
     getModelDetail: (args) => call("usage.getModelDetail", args, null),
     getModelCatalog: (args = {}) => call("usage.getModelCatalog", args, null),
+    getTurnUsageSummary: (args = {}) => call("usage.getTurnUsageSummary", args, null),
     getModelPriceOverrides: () => call("usage.getModelPriceOverrides", {}, null),
     // A save writes the host's price list: never replayed from a cached read.
     setModelPriceOverride: (args) => call<AdeUsagePriceOverrides>("usage.setModelPriceOverride", args, () => {

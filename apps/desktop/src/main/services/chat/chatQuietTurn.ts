@@ -12,7 +12,7 @@ import { providerDisplayLabel } from "../../../shared/pendingInputLabels";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import type { Logger } from "../logging/logger";
 import { nowIso } from "../shared/utils";
-import { createChatQuietWatchdog, formatQuietMinutes, type ChatQuietWatchdog, type QuietInfo } from "./chatQuietWatchdog";
+import { createChatQuietWatchdog, formatQuietMinutes, type ChatQuietWatchdog, type QuietInfo, type QuietResolution } from "./chatQuietWatchdog";
 
 /**
  * What ADE does when a chat's turn goes quiet, for every provider: the
@@ -162,21 +162,46 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
 
   const watchdog: ChatQuietWatchdog = createChatQuietWatchdog({
     onQuiet: (info) => handleQuiet(info),
-    // The agent came back after its card: a later silence in the same turn
-    // gets a card of its own.
-    onActivityAfterQuiet: (sessionId, turnId) => dropCard(sessionId, turnId),
+    onQuietResolved: (sessionId, turnId, how) => resolveCard(sessionId, turnId, how),
+    onSleptThrough: (sessionId, turnId, lateMs) =>
+      logger.info("agent_chat.quiet_watch_slept_through", { sessionId, turnId, lateMs }),
   });
 
   /** The key a card's "Still waiting on you" is posted under, apart from its turn's quiet card; once per card. */
   const waitingKey = (turnId: string, pendingItemId: string): string => `${turnId}#waiting_on_you#${pendingItemId}`;
 
-  const dropCard = (sessionId: string, turnId: string): void => {
+  /** Forget this turn's posted keys; true when its quiet card was up. */
+  const dropCard = (sessionId: string, turnId: string): boolean => {
     const posted = cardTurnIds.get(sessionId);
-    if (!posted) return;
+    if (!posted) return false;
+    const hadCard = posted.has(turnId);
     for (const key of [...posted]) {
       if (key === turnId || key.startsWith(`${turnId}#waiting_on_you#`)) posted.delete(key);
     }
     if (posted.size === 0) cardTurnIds.delete(sessionId);
+    return hadCard;
+  };
+
+  /**
+   * The silence behind a card nobody acted on is over. A later silence in the
+   * same turn gets a card of its own, and this one becomes a receipt (here and
+   * in an orchestration parent) that no longer offers Restart on a working
+   * turn.
+   */
+  const resolveCard = (sessionId: string, turnId: string, how: QuietResolution): void => {
+    if (!dropCard(sessionId, turnId)) return;
+    const managed = deps.getManaged(sessionId);
+    if (!managed || managed.deleted) return;
+    logger.info("agent_chat.turn_quiet_resolved", { sessionId, turnId, how });
+    const name = providerDisplayLabel(managed.session.provider, "The agent");
+    emitTurnRecovery(managed, {
+      turnId,
+      state: "recovered",
+      message: how === "activity" ? `${name} is answering again.` : `${name}'s turn ended.`,
+      automatic: true,
+      action: "wait",
+    });
+    deps.persistChatState(managed);
   };
 
   /** Remember a posted key for this chat; false when it was already posted. */
@@ -379,7 +404,7 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
     deps.persistChatState(managed);
   };
 
-  /** A user-started restart's progress, plus the legacy Codex event older Codex clients draw. */
+  /** A card action's progress or receipt, plus the legacy Codex event older Codex clients draw. */
   const emitTurnRecovery = (
     managed: TManaged,
     args: {

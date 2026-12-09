@@ -227,7 +227,7 @@ function buildCommandFamilyVerbs(): ReadonlyMap<string, ReadonlySet<string>> {
     action actions answer archive attach-issue attach-linear attach-linear-issue call catalog
     clear-goal codex-goal codex-goal-status configure continue-on-account create delete delete-goal deleted
     demote detach-issue detach-linear detach-linear-issue dismiss-takeover events fallback fallback-chain file-rewind fork
-    generate-names generate_names goal goal-clear goal-status handoff inbox interrupt issues keep-reporting
+    generate-names generate_names goal goal-clear goal-status group handoff inbox interrupt issues keep-reporting
     launch launch-cancel launch-status launches linear-issues list list-linear-issues list-subagents ls message
     messages model-catalog models move names notify pending pending-inputs promote read recover recovery
     reparent resolve-message resolve-unprocessed respond restart restart-session restore-cancelled-queue
@@ -237,6 +237,7 @@ function buildCommandFamilyVerbs(): ReadonlyMap<string, ReadonlySet<string>> {
   add(["chat scheduled-work"], SCHEDULED_WORK_OPERATIONS);
   add(["chat deleted"], words("list ls reopen restore undo remove rm delete"));
   add(["drafts"], words("list create schedule update delete rm now show"));
+  add(["groups", "group"], words("list ls show add create remove clear rename update dissolve help"));
   add(["scouts", "scout", "bots", "bot"], words("list ls show create new rename look project brain model home move mute unmute delete rm ask send status"));
   // Every verb `buildLinearPlan` dispatches on.
   add(["linear"], [...words(`
@@ -287,7 +288,7 @@ function buildCommandFamilyVerbs(): ReadonlyMap<string, ReadonlySet<string>> {
   add(["proxy"], words("ensure-running login logout show sign-in sign-out start status stop"));
   add(["providers", "provider"], words("status opencode sign-in sign-in-code sign-in-status actions accounts account"));
   add(["providers accounts", "providers account", "provider accounts", "provider account"], words(`
-    add create default delete forget list login login-command ls new refresh remove rename rm set-default use`));
+    add create default delete forget list login login-command ls new refresh remove remove-login rename restore-login rm set-default use use-again`));
   add(["settings"], words("find search where pr-transcript-gists transcript-gists gist-transcripts actions action"));
   add(["operations"], words("log logs show status wait"));
   add(["actions"], words("call describe direct list ls run schema show status tool wait"));

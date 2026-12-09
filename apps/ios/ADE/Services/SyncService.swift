@@ -27712,6 +27712,32 @@ final class SyncService: ObservableObject {
     )
   }
 
+  var canReadTurnUsageSummary: Bool { supportsRemoteAction("usage.getTurnUsageSummary") }
+
+  /// Top sessions and cross-machine usage share from the host's per-turn ledger (`usage.getTurnUsageSummary`).
+  /// Nil when the host predates it.
+  func fetchTurnUsageSummary(
+    days: Int? = nil,
+    sinceMs: Int? = nil,
+    groupBy: String = "session",
+    provider: String? = nil,
+    limit: Int? = nil
+  ) async throws -> MobileAdeTurnUsageLedgerSummary? {
+    guard canReadTurnUsageSummary else { return nil }
+    var args: [String: Any] = ["groupBy": groupBy]
+    if let days { args["days"] = days }
+    if let sinceMs { args["sinceMs"] = sinceMs }
+    if let provider { args["provider"] = provider }
+    if let limit { args["limit"] = limit }
+    return try await sendDecodableCommand(
+      action: "usage.getTurnUsageSummary",
+      args: args,
+      disconnectOnTimeout: false,
+      timeoutNanoseconds: 8_000_000_000,
+      as: MobileAdeTurnUsageLedgerSummary.self
+    )
+  }
+
   /// One model's detail (`usage.getModelDetail`). Nil when the host predates it.
   func fetchUsageModelDetail(provider: String, model: String, preset: String) async throws -> MobileAdeUsageModelDetail? {
     guard supportsRemoteAction("usage.getModelDetail") else { return nil }

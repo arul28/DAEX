@@ -2,7 +2,8 @@ import SwiftUI
 
 #if DEBUG
 /// `-adePreviewScreen accounts | account-detail | account-signin-claude |
-/// account-signin-codex | account-signin-done`: the AI accounts screens from fixtures.
+/// account-signin-codex | account-signin-done | account-remove-login |
+/// accounts-removed-login`: the AI accounts screens from fixtures.
 enum ProviderAccountsPreviewData {
   static let accounts: [ProviderAccount] = [
     ProviderAccount(
@@ -68,7 +69,7 @@ enum ProviderAccountsPreviewData {
 }
 
 struct ProviderAccountsPreviewHost: View {
-  enum Screen { case list, otherMachine, detail, signInClaude, signInCodex, signInDone }
+  enum Screen { case list, otherMachine, detail, signInClaude, signInCodex, signInDone, removeLogin, removedLogin }
   let screen: Screen
   @State private var provider: ProviderAccountProvider = .claude
   @State private var selectedMachineId: String
@@ -97,6 +98,25 @@ struct ProviderAccountsPreviewHost: View {
         ),
       ],
       settings: ProviderAccountSettings(smartBalance: false, autoStartWindows: false)
+    ),
+    codex: ProviderAccountsStore(provider: .codex, accounts: [], settings: ProviderAccountSettings(smartBalance: false, autoStartWindows: false)),
+    quota: nil
+  )
+
+  // A shared server: its own login is a coworker's, and "Remove login" took it
+  // out, leaving an empty account for the person's own sign-in.
+  @StateObject private var server = ProviderAccountsMachine(
+    id: "machine:server",
+    name: "build-server",
+    claude: ProviderAccountsStore(
+      provider: .claude,
+      accounts: [
+        ProviderAccount(
+          id: "claude-2", provider: "claude", label: "claude-2", configHome: "/home/dev/.ade/provider-homes/claude/claude-2",
+          isDefault: true, createdAt: "2026-12-08T00:00:00Z", account: nil, signedIn: false
+        ),
+      ],
+      settings: ProviderAccountSettings(smartBalance: false, autoStartWindows: false, ownLoginRemoved: true)
     ),
     codex: ProviderAccountsStore(provider: .codex, accounts: [], settings: ProviderAccountSettings(smartBalance: false, autoStartWindows: false)),
     quota: nil
@@ -133,6 +153,16 @@ struct ProviderAccountsPreviewHost: View {
     case .detail:
       NavigationStack {
         ProviderAccountDetailPage(machine: studio, store: studio.claude, accountId: "work")
+      }
+    case .removeLogin:
+      NavigationStack {
+        ProviderAccountDetailPage(machine: studio, store: studio.claude, accountId: "claude")
+      }
+    case .removedLogin:
+      NavigationStack {
+        ProviderAccountsScreen(provider: $provider, machine: server, store: server.claude)
+          .navigationTitle("AI accounts")
+          .navigationBarTitleDisplayMode(.inline)
       }
     case .signInClaude:
       ProviderAccountSignInSheet(controller: ProviderAccountSignInController(

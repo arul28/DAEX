@@ -332,7 +332,51 @@ export function encodeWindowsPowerShellCommand(script: string): string {
 }
 
 export function windowsPowerShellCommand(script: string): string {
-  return `powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ${encodeWindowsPowerShellCommand(script)}`;
+  // PowerShell 5.1 emits `#< CLIXML` progress records ("Preparing modules for
+  // first use.") onto stderr when auto-loading modules under `-EncodedCommand`
+  // unless progress output is silenced.
+  const prepared = /\$ProgressPreference\b/i.test(script)
+    ? script
+    : `$ProgressPreference = 'SilentlyContinue'\n${script}`;
+  return `powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ${encodeWindowsPowerShellCommand(prepared)}`;
+}
+
+function decodePowerShellClixmlText(raw: string): string {
+  return raw
+    .replace(/_x([0-9A-Fa-f]{4})_/g, (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)))
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, "\"")
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, "&");
+}
+
+/**
+ * Strip PowerShell `#< CLIXML` wrappers and `<Obj S="progress">` records from
+ * stderr so error reports surface the real failure text instead of module-load
+ * progress XML.
+ */
+export function cleanWindowsPowerShellStderr(raw: string): string {
+  if (!raw.includes("#< CLIXML") && !/<Objs\b/i.test(raw)) return raw.trim();
+  const cleaned = raw
+    .replace(/(?:^|\r?\n)#<\s*CLIXML\r?\n?/g, "\n")
+    .replace(/<Objs\b[^>]*>[\s\S]*?(?:<\/Objs>|$)/gi, (block) => {
+      const withoutProgress = block.replace(/<Obj\b[^>]*\bS="progress"[^>]*>[\s\S]*?<\/Obj>/gi, "");
+      const streams: string[] = [];
+      for (const match of withoutProgress.matchAll(/<S\b[^>]*\bS="(?:Error|warning)"[^>]*>([\s\S]*?)<\/S>/gi)) {
+        streams.push(decodePowerShellClixmlText(match[1] ?? ""));
+      }
+      if (streams.length > 0) return streams.join("");
+      const fallbackStreams: string[] = [];
+      for (const match of withoutProgress.matchAll(/<S\b[^>]*>([\s\S]*?)<\/S>/gi)) {
+        fallbackStreams.push(decodePowerShellClixmlText(match[1] ?? ""));
+      }
+      return fallbackStreams.join("");
+    });
+  return cleaned
+    .replace(/\r\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
 }
 
 export function parseWindowsRemoteDetection(raw: string): WindowsRemotePlatform {
@@ -432,7 +476,7 @@ async function detectRemotePlatform(client: Client): Promise<DetectedRemotePlatf
   const windows = await execSsh(client, windowsPowerShellCommand(WINDOWS_REMOTE_DETECTION_SCRIPT));
   if (windows.code !== 0) {
     throw new Error(
-      windows.stderr.trim()
+      cleanWindowsPowerShellStderr(windows.stderr)
       || "Unable to detect the remote platform. On Windows, install and start OpenSSH Server and ensure Windows PowerShell 5.1 is available to the SSH account.",
     );
   }
@@ -1940,7 +1984,7 @@ async function upgradeSshTargetToPairedCredentials(args: {
     { timeoutMs: 30_000 },
   );
   if (result.code !== 0) {
-    throw new Error(result.stderr.trim() || result.stdout.trim() || "SSH pairing command failed.");
+    throw new Error(cleanWindowsPowerShellStderr(result.stderr) || result.stdout.trim() || "SSH pairing command failed.");
   }
   let response: unknown;
   try {
@@ -2219,7 +2263,7 @@ async function execWindowsPowerShellJson<T>(
     { timeoutMs },
   );
   if (result.code !== 0) {
-    throw new Error(result.stderr.trim() || result.stdout.trim() || fallback);
+    throw new Error(cleanWindowsPowerShellStderr(result.stderr) || result.stdout.trim() || fallback);
   }
   const output = result.stdout.trim();
   if (!output) return undefined as T;
@@ -2239,8 +2283,18 @@ foreach ($directory in $p.directories) {
 @{ ok = $true } | ConvertTo-Json -Compress
 `;
 
+/**
+ * Streaming SHA-256 helper using .NET directly instead of `Get-FileHash`.
+ * `Get-FileHash` is a `.psm1` script function in Windows PowerShell 5.1 that
+ * triggers module-loading progress XML (`#< CLIXML`) and fails with
+ * `CommandNotFoundException` when a parent PowerShell 7 (`pwsh`) process puts
+ * PS7's module paths ahead of PS5.1 in `PSModulePath`.
+ */
+const WINDOWS_SHA256_HELPER = String.raw`function Get-Sha256Hex([string]$path) { $sha = [Security.Cryptography.SHA256]::Create(); try { $s = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)); try { [BitConverter]::ToString($sha.ComputeHash($s)).Replace('-', '').ToLowerInvariant() } finally { $s.Dispose() } } finally { $sha.Dispose() } }`;
+
 const WINDOWS_RUNTIME_IDENTITY_SCRIPT = String.raw`
 $ErrorActionPreference = 'Stop'
+${WINDOWS_SHA256_HELPER}
 $p = [Console]::In.ReadToEnd() | ConvertFrom-Json
 $binary = [string]$p.binary
 $pathBinary = $null
@@ -2259,19 +2313,43 @@ if ($selected) {
   executableVersion = $version
   markerVersion = if (Test-Path -LiteralPath $p.versionMarker) { [IO.File]::ReadAllText([string]$p.versionMarker).Trim() } else { $null }
   markerSha256 = if (Test-Path -LiteralPath $p.sha256Marker) { [IO.File]::ReadAllText([string]$p.sha256Marker).Trim().ToLowerInvariant() } else { $null }
-  actualSha256 = if ($selected) { (Get-FileHash -LiteralPath $selected -Algorithm SHA256).Hash.ToLowerInvariant() } else { $null }
+  actualSha256 = if ($selected) { Get-Sha256Hex $selected } else { $null }
 } | ConvertTo-Json -Compress
 `;
 
-const WINDOWS_FINALIZE_FILE_SCRIPT = String.raw`
+export const WINDOWS_FINALIZE_FILE_SCRIPT = String.raw`
 $ErrorActionPreference = 'Stop'
+${WINDOWS_SHA256_HELPER}
 $p = [Console]::In.ReadToEnd() | ConvertFrom-Json
 $file = Get-Item -LiteralPath $p.temp -ErrorAction Stop
 if ($file.Length -ne [int64]$p.size) { throw "Uploaded file size mismatch." }
-$hash = (Get-FileHash -LiteralPath $p.temp -Algorithm SHA256).Hash.ToLowerInvariant()
+$hash = Get-Sha256Hex ([string]$p.temp)
 if ($hash -ne ([string]$p.sha256).ToLowerInvariant()) { throw "Uploaded file checksum mismatch." }
-[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName([string]$p.destination)) | Out-Null
-Move-Item -LiteralPath $p.temp -Destination $p.destination -Force
+$dest = [string]$p.destination
+$destDir = [IO.Path]::GetDirectoryName($dest)
+$destName = [IO.Path]::GetFileName($dest)
+[IO.Directory]::CreateDirectory($destDir) | Out-Null
+try {
+  Move-Item -LiteralPath $p.temp -Destination $dest -Force
+} catch {
+  if (-not (Test-Path -LiteralPath $p.temp -PathType Leaf) -or -not (Test-Path -LiteralPath $dest -PathType Leaf)) { throw }
+  $old = "$dest.old-$([Guid]::NewGuid().ToString('N').Substring(0, 8))"
+  Move-Item -LiteralPath $dest -Destination $old -Force
+  try {
+    Move-Item -LiteralPath $p.temp -Destination $dest -Force
+  } catch {
+    $replaceErr = $_
+    try {
+      Move-Item -LiteralPath $old -Destination $dest -Force
+    } catch {
+      throw "Failed to replace $dest ($($replaceErr.Exception.Message)), and rollback from $old also failed ($($_.Exception.Message)). Original file preserved at $old."
+    }
+    throw $replaceErr
+  }
+  Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
+}
+$oldPrefix = "$destName.old-"
+Get-ChildItem -LiteralPath $destDir -File -ErrorAction SilentlyContinue | Where-Object { $_.Name.StartsWith($oldPrefix, [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
 if ($p.markerPath) { [IO.File]::WriteAllText([string]$p.markerPath, [string]$p.markerValue + [Environment]::NewLine) }
 @{ ok = $true; sha256 = $hash } | ConvertTo-Json -Compress
 `;
@@ -2284,10 +2362,11 @@ $p = [Console]::In.ReadToEnd() | ConvertFrom-Json
 
 const WINDOWS_INSTALL_NATIVE_DEPS_SCRIPT = String.raw`
 $ErrorActionPreference = 'Stop'
+${WINDOWS_SHA256_HELPER}
 $p = [Console]::In.ReadToEnd() | ConvertFrom-Json
 $archive = Get-Item -LiteralPath $p.temp -ErrorAction Stop
 if ($archive.Length -ne [int64]$p.size) { throw "Native dependency archive size mismatch." }
-$hash = (Get-FileHash -LiteralPath $p.temp -Algorithm SHA256).Hash.ToLowerInvariant()
+$hash = Get-Sha256Hex ([string]$p.temp)
 if ($hash -ne ([string]$p.sha256).ToLowerInvariant()) { throw "Native dependency archive checksum mismatch." }
 $tar = Get-Command tar.exe -ErrorAction SilentlyContinue
 if (-not $tar) { throw "Windows tar.exe is unavailable. Install the Windows tar component before reconnecting." }
@@ -2526,8 +2605,9 @@ async function bootstrapWindowsRemoteRuntime(args: {
   if (localPtyHostWorker) {
     const workerSha256 = hashLocalFile(localPtyHostWorker);
     const status = await execWindowsPowerShellJson<{ ready: boolean }>(ssh, String.raw`
+      ${WINDOWS_SHA256_HELPER}
       $p = [Console]::In.ReadToEnd() | ConvertFrom-Json
-      $ready = (Test-Path -LiteralPath $p.path -PathType Leaf) -and ((Get-FileHash -LiteralPath $p.path -Algorithm SHA256).Hash.ToLowerInvariant() -eq ([string]$p.sha256).ToLowerInvariant())
+      $ready = (Test-Path -LiteralPath $p.path -PathType Leaf) -and ((Get-Sha256Hex ([string]$p.path)) -eq ([string]$p.sha256).ToLowerInvariant())
       @{ ready = $ready } | ConvertTo-Json -Compress
     `, { path: layout.ptyHostWorker, sha256: workerSha256 }, `Unable to inspect the Windows ${BRAND.NAME} PTY worker.`);
     if (!status.ready) {

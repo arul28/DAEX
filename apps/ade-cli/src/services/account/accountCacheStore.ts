@@ -363,6 +363,8 @@ export type AccountCacheStore<
   ): () => void;
   /** Empty the cache and write the empty file. */
   reset(): void;
+  /** Drop the in-memory snapshot so the next read reloads the on-disk cache file. */
+  reloadFromDisk(): void;
   /** Empty the cache and delete the file, leaving nothing for a later reader. */
   resetAndDelete(): void;
   cachePath: string;
@@ -1346,6 +1348,11 @@ export function createAccountCacheStore<
       forgetLastSync();
       cache = emptyCache(config.getAccountUserId());
       persist();
+    },
+
+    /** Drop the in-memory snapshot so the next read reloads the on-disk cache file. */
+    reloadFromDisk(): void {
+      cache = null;
     },
 
     resetAndDelete(): void {

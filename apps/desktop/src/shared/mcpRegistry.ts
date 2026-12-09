@@ -390,6 +390,27 @@ export function mcpSecretVaultKeys(server: McpRegistryServer): string[] {
 /** Why a server is or is not handed to chats in one place. */
 export type McpRegistryState = "on" | "off-account" | "off-machine" | "off-project";
 
+/**
+ * Whether `server`'s `where` scope allows running on the machine described by
+ * `scope`. When `scope` carries no machine identity (e.g. unit tests with a
+ * temp `adeHome` that has no machine key and is not cloud), returns `true`.
+ */
+export function mcpServerAllowedOnMachine(
+  server: Pick<McpRegistryServer, "where">,
+  scope?: Pick<McpLaunchScope, "machineKey" | "isCloud" | "keptSeparate"> | null,
+): boolean {
+  const hasMachineContext = scope != null
+    && (scope.machineKey !== undefined || scope.isCloud !== undefined || scope.keptSeparate === true);
+  if (!hasMachineContext) return true;
+  if (!server.where && !scope.keptSeparate) return true;
+  return whereAllowsMachine(
+    server.where ?? DEFAULT_WHERE_SCOPE,
+    scope.machineKey ?? null,
+    Boolean(scope.isCloud),
+    Boolean(scope.keptSeparate),
+  );
+}
+
 export function mcpRegistryState(
   server: McpRegistryServer,
   off: { machine: readonly string[]; project: readonly string[] },
@@ -397,18 +418,7 @@ export function mcpRegistryState(
 ): McpRegistryState {
   if (!server.enabled) return "off-account";
   if (off.machine.includes(server.name)) return "off-machine";
-  const hasMachineContext = scope != null
-    && (scope.machineKey !== undefined || scope.isCloud !== undefined || scope.keptSeparate === true);
-  if (
-    hasMachineContext
-    && (server.where || scope.keptSeparate)
-    && !whereAllowsMachine(
-      server.where ?? DEFAULT_WHERE_SCOPE,
-      scope.machineKey ?? null,
-      Boolean(scope.isCloud),
-      Boolean(scope.keptSeparate),
-    )
-  ) {
+  if (!mcpServerAllowedOnMachine(server, scope)) {
     return "off-machine";
   }
   if (off.project.includes(server.name)) return "off-project";

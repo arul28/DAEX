@@ -67,7 +67,7 @@ const USER_SETTING_WRITES = {
   provider_instances: {
     actions: [
       "create", "remove", "signOut", "rename", "setDefault", "setAccent", "dismissReplaced",
-      "loginStart", "loginSubmitCode", "loginCancel", "setSettings",
+      "removeOwnLogin", "restoreOwnLogin", "loginStart", "loginSubmitCode", "loginCancel", "setSettings",
     ],
     entryId: "agents.providers",
   },
@@ -217,7 +217,7 @@ export const ADE_ACTION_CTO_ONLY: Partial<Record<AdeActionDomain, CtoOnlyRule>> 
   // not any agent's. Deleting is the person's alone (ADE_ACTION_USER_ONLY).
   archive: { only: ["restore"] },
   search: { only: ["rebuildIndex"] },
-  account_vault: { only: ["get", "set", "remove"] },
+  account_vault: { only: ["get", "set", "remove", "setWhere"] },
   // The person's settings. What an agent may and may not change is listed in
   // `shared/settingsAgentAccess.ts`; these are the writes behind the "only
   // you" list. Your account's settings (MCP servers, notifications, chat),
@@ -561,7 +561,7 @@ export const ADE_ACTION_MACHINE_SCOPED = {
     "access", "status", "list", "hours", "limits", "sleep", "wake", "referral", "invite_redeem", "phone_provider", "cloud_sign_in_status", "saved_chat_machine", ...CLOUD_SIGN_IN_WRITES,
     "lanes", "lane_show", "lane_git", "lane_keep", "saved_chats_list", "saved_chats_read", "sessions_list", "session_read", "backups_list", "snapshots_list", "jobs_list", "project_overview",
   ],
-  account_vault: ["get", "set", "remove", "list", "sync"],
+  account_vault: ["get", "set", "remove", "list", "sync", "setWhere"],
   // The account's settings (the MCP servers, presets, notifications), from a
   // window with no project on this computer (`accountSettings.call`).
   account_settings: ["list", "deletedKeys", "get", "set", "remove", "sync"],
@@ -1429,10 +1429,12 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "backfillDeltas",
     "clearWokeMarker",
     "deleteSession",
+    "dissolveWorkGroup",
     "get",
     "getDelta",
     "getLifecycleSettings",
     "list",
+    "listWorkGroups",
     "moveOnBoard",
     "readTranscriptTail",
     "reportCliTurnSignal",
@@ -1440,12 +1442,14 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "setSessionActivity",
     "setSessionStatusNote",
     "setSettleOverride",
+    "setWorkGroup",
     "undoBoardMove",
     "snoozeSession",
     "snoozeSessions",
     "settleSession",
     "settleSessions",
     "updateLifecycleSettings",
+    "updateWorkGroup",
     "unsettleSession",
     "unsettleSessions",
     "updateMeta",
@@ -1532,7 +1536,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
   // `list` reports names and readability, never values, which is why it sits
   // beside the harmless actions. `get` returns a credential and is gated below
   // for the same reason `project_secret.get` is.
-  account_vault: ["list", "get", "set", "remove", "sync", "pendingKeys"],
+  account_vault: ["list", "get", "set", "remove", "sync", "pendingKeys", "setWhere"],
   linear_credentials: [
     "clearOAuthClientCredentials",
     "clearToken",
@@ -1945,6 +1949,8 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "setDefault",
     "setAccent",
     "dismissReplaced",
+    "removeOwnLogin",
+    "restoreOwnLogin",
     "loginStart",
     "loginStatus",
     "loginSubmitCode",

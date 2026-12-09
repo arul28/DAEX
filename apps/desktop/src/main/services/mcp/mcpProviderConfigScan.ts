@@ -23,6 +23,7 @@ import { isValidMcpRegistryName, normalizeMcpRegistryServer } from "../../../sha
 import { mcpServerDefinitionFromConfig, type McpServerDefinition } from "../../../shared/mcpServerImport";
 import { parseJsonc } from "../../../shared/theme/jsonc";
 import type { McpConfigProvider, McpFoundServer, McpRegistryScan } from "../../../shared/types/mcpRegistry";
+import { isDaexStdioBridgeArgs } from "../chat/mcpRegistryLaunch";
 import { pathsEqual } from "../shared/pathCompare";
 import { daexOwnedLaneMcpNames } from "./laneMcpConfigFile";
 import {
@@ -399,6 +400,45 @@ function rawSources(args: Required<Pick<ProviderMcpScanArgs, "env" | "homeDir">>
 const DEVIN_MCP_FILES = ["mcp_config.json", "mcp_config.local.json", "config.json", "config.local.json"] as const;
 
 /**
+ * Provider-managed internal helpers and DAEX's own injected servers that should
+ * never show up in "Found on this computer, not in DAEX".
+ */
+const IGNORED_SCAN_MCP_SERVER_NAMES: ReadonlySet<string> = new Set([
+  ...ADE_RESERVED_MCP_SERVER_NAMES,
+  "daex-apps",
+]);
+
+function isDaexSelfRemoteMcpUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    if (/(?:^|\.)(?:ade|daex)-tunnel-relay\./.test(host) && /\/mcp\/?$/i.test(parsed.pathname)) return true;
+    if (
+      (host === "ade-app.dev" || host === "daex.dev" || host.endsWith(".ade-app.dev") || host.endsWith(".daex.dev"))
+      && /^\/a\/[^/]+\/mcp\/?$/i.test(parsed.pathname)
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function isInternalOrSelfMcpDefinition(name: string, provider: string, definition: McpServerDefinition): boolean {
+  if (definition.transport === "stdio") {
+    const args = definition.args ?? [];
+    if (isDaexStdioBridgeArgs(args)) return true;
+    const command = definition.command ?? "";
+    if (/SkyComputerUseClient|Codex Computer Use\.app/i.test(command)) return true;
+    // Codex's bundled `node_repl` / `computer-use` internal helper definitions.
+    if (provider === "codex" && (name === "node_repl" || name === "computer-use")) return true;
+    return false;
+  }
+  return Boolean(definition.url && isDaexSelfRemoteMcpUrl(definition.url));
+}
+
+/**
  * Every server the provider configs on this computer declare, one per name.
  *
  * The same name in two providers is one row: the first definition found is the
@@ -415,14 +455,15 @@ export function scanProviderMcpConfigs(args: ProviderMcpScanArgs = {}): Provider
     if (!isRecord(source.table)) continue;
     for (const [rawName, entry] of Object.entries(source.table)) {
       const name = rawName.trim();
-      // ADE starts these itself; importing one would shadow ADE's own server.
-      if (ADE_RESERVED_MCP_SERVER_NAMES.includes(name)) continue;
+      // DAEX and provider CLIs manage these themselves; importing them causes noise or self-recursion.
+      if (IGNORED_SCAN_MCP_SERVER_NAMES.has(name)) continue;
       const existing = byName.get(name);
       if (existing) {
         if (!existing.providers.includes(source.provider)) existing.providers.push(source.provider);
         continue;
       }
       const definition = mcpServerDefinitionFromConfig(name, entry);
+      if (definition && isInternalOrSelfMcpDefinition(name, source.provider, definition)) continue;
       const usable = definition != null && isValidMcpRegistryName(name) && normalizeMcpRegistryServer({
         ...definition,
         envNames: Object.keys(definition.env),

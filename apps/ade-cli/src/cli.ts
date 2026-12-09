@@ -19,6 +19,11 @@ import type { AccountResetCreditSpender } from "../../desktop/src/main/services/
 import { DELETED_LANE_KEEP_DAYS } from "../../desktop/src/shared/laneCleanup";
 import { normalizeLaneCreator } from "../../desktop/src/shared/laneCreator";
 import { sideChatBehindLabel } from "../../desktop/src/shared/sideChat";
+import {
+  normalizeWorkGroupColor,
+  WORK_GROUP_COLOR_KEYS,
+  WORK_GROUP_ICON_KEYS,
+} from "../../desktop/src/shared/workGroups";
 import { COPILOT_AUTO_TIER_INPUT_VALUES, normalizeCopilotAutoTier } from "../../desktop/src/shared/copilotAutoTier";
 import { stripAnsiWithOptions } from "../../desktop/src/shared/ansiStrip";
 import {
@@ -453,9 +458,11 @@ import { parseCostSplit, sumCostSplitsOrNull } from "../../desktop/src/shared/us
 import {
   ADE_TURN_USAGE_GROUP_BY,
   ADE_TURN_USAGE_MAX_DAYS,
+  ADE_TURN_USAGE_MAX_LIMIT,
   ADE_TURN_USAGE_MAX_RECENT,
   isAdeTurnUsageGroupBy,
 } from "../../desktop/src/shared/types/turnUsage";
+import { formatTurnUsageShare, turnUsageRowTokens } from "../../desktop/src/shared/turnUsagePresentation";
 import { PERSONAL_CHAT_ACTIONS } from "../../desktop/src/shared/types/personalChats";
 import {
   isWorkToolId,
@@ -1123,6 +1130,9 @@ export type FormatterId =
   | "pr-comments"
   | "chat-list"
   | "chat-summary"
+  | "groups-list"
+  | "groups-show"
+  | "groups-mutation"
   | "chat-read"
   | "chat-tool-output"
   | "chat-status"
@@ -1307,6 +1317,7 @@ export type FormatterId =
   | "usage-snapshot"
   | "usage-stats"
   | "usage-cost-breakdown"
+  | "usage-turns"
   | "usage-model-detail"
   | "usage-prices"
   | "router-efficiency"
@@ -1510,7 +1521,7 @@ export type CliPlan =
   | { kind: "serve"; rest: string[] }
   | { kind: "rpc-stdio"; rest: string[] }
   | { kind: "apps-mcp-stdio"; rest: string[] }
-  | { kind: "mcp-stdio-bridge" }
+  | { kind: "mcp-stdio-bridge"; serverName?: string; projectRoot?: string }
   | { kind: "pty-host-worker" }
   | { kind: "usage-ledger-worker" }
   | { kind: "sdk-worker"; worker: SdkWorkerName }
@@ -1872,6 +1883,8 @@ const TOP_LEVEL_HELP = `${ADE_BANNER}
                                                     Drafts and scheduled sends
     $ daex session show | move | snooze | wake | clear-woke
                                                     A chat or CLI session on the Work board: file it, snooze it until a deadline
+    $ daex groups list | add | remove | rename | dissolve
+                                                    Organize chats and lanes into Workstream Groups in the Work sidebar & board
     $ daex linear create | edit | comment | set-state | assign | issue | graphql
                                                     Create, read, and edit Linear issues
     $ daex jira status | connect | projects | list | issue | create | edit
@@ -3847,6 +3860,39 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   The target is always explicit: name --target or --new-chat --lane, or the command fails.
   Output is a readable table by default; --text is one line per row; --json is structured.
 `,
+  groups: `${ADE_BANNER}
+  Workstream Groups (organize related chats & lanes across the Work sidebar and board)
+
+  A group links related chats or lanes under one heading (e.g. a triage campaign
+  or multi-lane feature). Passing an existing group name or id reuses that group
+  instead of creating a duplicate.
+
+    $ daex groups list --text
+                                                    List active groups, ids, counts, icons & colors
+    $ daex groups show <group-id-or-name> --text
+                                                    Show a group's metadata and member session ids
+    $ daex groups add "<group-name-or-id>" <session-id...> [--icon <icon>] [--color <color>]
+                                                    Add one or more chats to a group (creates it if new)
+    $ daex groups add "<group-name-or-id>" --lane <lane-id> [--icon <icon>] [--color <color>]
+                                                    Add every active chat in a lane to a group
+    $ daex groups create "<name>" [<session-id...>] [--lane <lane-id>] [--icon <icon>] [--color <color>]
+                                                    Alias for \`groups add\`
+    $ daex groups remove [<session-id...>] [--lane <lane-id>]
+                                                    Ungroup sessions (or current chat if omitted; no group name)
+    $ daex groups rename <group-id-or-name> "<new-name>"
+                                                    Rename a group across all its chats
+    $ daex groups update <group-id-or-name> [--name "<name>"] [--icon <icon>] [--color <color>]
+                                                    Update a group's name, icon, or color
+    $ daex groups dissolve <group-id-or-name>
+                                                    Ungroup all chats in a group without deleting them
+
+  Quick shorthand for the current chat:
+    $ daex chat group "<group-name-or-id>" [--session <id>] [--icon <icon>] [--color <color>]
+    $ daex chat group --clear [--session <id>]
+
+  Colors: ${WORK_GROUP_COLOR_KEYS.join(", ")} (or #rrggbb)
+  Icons:  ${WORK_GROUP_ICON_KEYS.join(", ")}
+`,
   proof: `${ADE_BANNER}
   Proof and computer use
 
@@ -5128,6 +5174,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex usage stats --since 2026-08-01T00:00:00Z --until 2026-08-08T00:00:00Z
     $ daex usage turns --days 14 --text             Per-turn ledger by provider, account, model
     $ daex usage turns --group-by provider --recent 20  Add the 20 newest turns
+    $ daex usage turns --group-by session --provider codex --limit 10 --text  Which chats used Codex, and on which computer
     $ daex usage stats --by lane --range 30d --text  ${BRAND.NAME} chat spend by chat, lane, or account
     $ daex usage stats --provider claude --model claude-opus-5-5 --text  One model's cost, trend, price
     $ daex usage prices --text                      Custom model prices and Map to mappings
@@ -5286,6 +5333,10 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                                                     Make an account the provider's default
     $ daex providers accounts remove --instance you@example.com --text
                                                     Sign an account out and forget it
+    $ daex providers accounts remove-login --provider claude --email them@example.com --text
+                                                    Someone else's login on this computer: hide it, never use it
+    $ daex providers accounts use-again --provider claude --text
+                                                    Undo remove-login
     $ daex providers accounts refresh --text        Re-read each config home and record who is signed in
     $ daex providers accounts list --synced --text  Sign-ins your account keeps for your computers,
                                                     and whether this computer copies its own (and why not)
@@ -13762,7 +13813,7 @@ function buildChatPlan(args: string[]): CliPlan {
   // the caller's own $ADE_CHAT_SESSION_ID and accept --session <id>.
   // `generate-names` takes no text, so a bare id names the session to rename
   // (otherwise it renamed the caller's own chat and lane by surprise).
-  const selfLifecycleSub = sub === "ask" || sub === "unask" || sub === "note" || sub === "activity";
+  const selfLifecycleSub = sub === "ask" || sub === "unask" || sub === "note" || sub === "activity" || sub === "group";
   // New-lane launches take a prompt (`launch`) or a launch id (`launch-status`,
   // `launch-cancel`), never a session positional; they read their own.
   const launchSub = sub === "launch" || sub === "launches"
@@ -13819,6 +13870,51 @@ function buildChatPlan(args: string[]): CliPlan {
           "session",
           "setSessionStatusNote",
           withSession({ note }),
+        ),
+      ],
+    };
+  }
+  if (sub === "group") {
+    const clear = readFlag(args, ["--clear", "--remove", "--ungroup"]);
+    const id = readValue(args, ["--id", "--group-id"]);
+    const icon = validateWorkGroupIconCli(readValue(args, ["--icon"]));
+    const color = validateWorkGroupColorCli(readValue(args, ["--color"]));
+    const nameArg = readValue(args, ["--name"]) ?? args.join(" ").trim();
+    const targetSessionId = sessionId ?? ((process.env.DAEX_CHAT_SESSION_ID ?? process.env.ADE_CHAT_SESSION_ID)?.trim() || null);
+    if (!targetSessionId) {
+      throw new CliUsageError("daex chat group requires --session <id> (or DAEX_CHAT_SESSION_ID in env).");
+    }
+    if (clear || nameArg === "clear" || nameArg === "none" || nameArg === "remove") {
+      return {
+        kind: "execute",
+        label: "chat group clear",
+        steps: [
+          actionStep("result", "session", "setWorkGroup", { sessionId: targetSessionId, group: null }),
+        ],
+      };
+    }
+    if (!nameArg && !id) {
+      throw new CliUsageError("daex chat group <name-or-id> [--id <id>] [--icon <icon>] [--color <color>] | --clear");
+    }
+    const targetRef = id?.trim() || nameArg;
+    const isExplicitId = Boolean(id?.trim()) || targetRef.startsWith("grp_");
+    return {
+      kind: "execute",
+      label: "chat group",
+      steps: [
+        actionStep(
+          "result",
+          "session",
+          "setWorkGroup",
+          {
+            sessionId: targetSessionId,
+            group: {
+              ...(isExplicitId ? { id: targetRef } : {}),
+              ...(nameArg && (!isExplicitId || nameArg !== targetRef) ? { name: nameArg } : {}),
+              ...(icon !== null ? { icon } : {}),
+              ...(color !== null ? { color } : {}),
+            },
+          },
         ),
       ],
     };
@@ -16008,6 +16104,179 @@ function buildDraftsShowPlan(args: string[]): CliPlan {
     formatter: "drafts-show",
     tableText: (result) => formatDraftDetail(result, { fullPrompt: true }),
   };
+}
+
+function validateWorkGroupColorCli(raw: string | null): string | null {
+  if (raw === null) return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return "";
+  const normalized = normalizeWorkGroupColor(trimmed);
+  if (normalized) return normalized;
+  throw new CliUsageError(
+    `Unknown workstream group color '${raw}'. Valid colors: ${WORK_GROUP_COLOR_KEYS.join(", ")} (or #rrggbb).`,
+  );
+}
+
+function validateWorkGroupIconCli(raw: string | null): string | null {
+  if (raw === null) return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return "";
+  if ((WORK_GROUP_ICON_KEYS as readonly string[]).includes(trimmed)) {
+    return trimmed;
+  }
+  throw new CliUsageError(
+    `Unknown workstream group icon '${raw}'. Valid icons: ${WORK_GROUP_ICON_KEYS.join(", ")}.`,
+  );
+}
+
+function collectWorkGroupTargets(args: string[]): {
+  laneId: string | null;
+  sessionIds: string[];
+  payload: Record<string, unknown>;
+} {
+  const envChatSessionId = (process.env.DAEX_CHAT_SESSION_ID ?? process.env.ADE_CHAT_SESSION_ID)?.trim() || null;
+  const laneId = readValue(args, ["--lane"]);
+  const explicitSession = readValue(args, ["--session"]);
+  const positionalSessions: string[] = [];
+  let nextPos = firstStandalonePositional(args);
+  while (nextPos) {
+    positionalSessions.push(nextPos);
+    nextPos = firstStandalonePositional(args);
+  }
+  const sessionIds = Array.from(new Set([
+    ...(explicitSession ? [explicitSession] : []),
+    ...positionalSessions,
+    ...(!explicitSession && positionalSessions.length === 0 && !laneId && envChatSessionId ? [envChatSessionId] : []),
+  ]));
+  const payload: Record<string, unknown> = {
+    ...(sessionIds.length === 1 && !laneId ? { sessionId: sessionIds[0] } : {}),
+    ...(sessionIds.length > 0 ? { sessionIds } : {}),
+    ...(laneId ? { laneId } : {}),
+  };
+  return { laneId, sessionIds, payload };
+}
+
+function buildGroupsPlan(args: string[]): CliPlan {
+  if (hasHelpFlag(args)) return { kind: "help", text: HELP_BY_COMMAND.groups ?? topLevelHelpText() };
+  const sub = firstStandalonePositional(args)?.toLowerCase() ?? "list";
+  if (sub === "help" || hasHelpFlag(args)) {
+    return { kind: "help", text: HELP_BY_COMMAND.groups ?? topLevelHelpText() };
+  }
+  if (sub === "list" || sub === "ls") {
+    return {
+      kind: "execute",
+      label: "groups list",
+      steps: [actionStep("result", "session", "listWorkGroups", {})],
+    };
+  }
+  if (sub === "show") {
+    const targetGroup = firstStandalonePositional(args);
+    if (!targetGroup) {
+      throw new CliUsageError("daex groups show <group-id-or-name>");
+    }
+    return {
+      kind: "execute",
+      label: "groups show",
+      steps: [actionStep("result", "session", "listWorkGroups", { groupId: targetGroup })],
+    };
+  }
+  if (sub === "add" || sub === "create") {
+    const trimmedId = readValue(args, ["--id", "--group-id"])?.trim() || null;
+    const trimmedName = readValue(args, ["--name"])?.trim() || null;
+    const icon = validateWorkGroupIconCli(readValue(args, ["--icon"]));
+    const color = validateWorkGroupColorCli(readValue(args, ["--color"]));
+    let explicitId = trimmedId;
+    let positionalTarget: string | null = null;
+    if (!explicitId && !trimmedName) {
+      positionalTarget = firstStandalonePositional(args)?.trim() || null;
+      if (positionalTarget?.startsWith("grp_")) {
+        explicitId = positionalTarget;
+        positionalTarget = null;
+      }
+    }
+    const resolvedName = trimmedName ?? positionalTarget;
+    const { laneId, sessionIds } = collectWorkGroupTargets(args);
+    if (!explicitId && trimmedName && sessionIds[0]?.startsWith("grp_") && (sessionIds.length > 1 || Boolean(laneId))) {
+      explicitId = sessionIds.shift()!;
+    }
+    if ((!explicitId && !resolvedName) || (sessionIds.length === 0 && !laneId)) {
+      throw new CliUsageError(
+        "daex groups add <group-name-or-id> [<session-id...>] [--lane <lane-id>] [--id <id>] [--name <name>] [--icon <icon>] [--color <color>]",
+      );
+    }
+    const targetPayload: Record<string, unknown> = {
+      ...(laneId ? { laneId } : {}),
+      ...(sessionIds.length === 1 && !laneId
+        ? { sessionId: sessionIds[0] }
+        : sessionIds.length > 0
+          ? { sessionIds }
+          : {}),
+    };
+    const groupPayload: Record<string, unknown> = {
+      ...(explicitId ? { id: explicitId } : {}),
+      ...(resolvedName ? { name: resolvedName } : {}),
+      ...(icon !== null ? { icon } : {}),
+      ...(color !== null ? { color } : {}),
+    };
+    return {
+      kind: "execute",
+      label: "groups add",
+      steps: [
+        actionStep("result", "session", "setWorkGroup", {
+          ...targetPayload,
+          group: groupPayload,
+        }),
+      ],
+    };
+  }
+  if (sub === "remove" || sub === "clear") {
+    const { laneId, sessionIds, payload } = collectWorkGroupTargets(args);
+    if (sessionIds.length === 0 && !laneId) {
+      throw new CliUsageError("daex groups remove [<session-id...>] [--lane <lane-id>]");
+    }
+    return {
+      kind: "execute",
+      label: "groups remove",
+      steps: [
+        actionStep("result", "session", "setWorkGroup", {
+          ...payload,
+          group: null,
+        }),
+      ],
+    };
+  }
+  if (sub === "rename" || sub === "update") {
+    const groupId = firstStandalonePositional(args);
+    const icon = validateWorkGroupIconCli(readValue(args, ["--icon"]));
+    const color = validateWorkGroupColorCli(readValue(args, ["--color"]));
+    const explicitName = readValue(args, ["--name"]);
+    const name = explicitName ?? (sub === "rename" ? args.join(" ").trim() : undefined);
+    if (!groupId || (!name && icon === null && color === null)) {
+      throw new CliUsageError("daex groups update <group-id-or-name> [--name <name>] [--icon <icon>] [--color <color>]");
+    }
+    return {
+      kind: "execute",
+      label: `groups ${sub}`,
+      steps: [
+        actionStep("result", "session", "updateWorkGroup", {
+          groupId,
+          ...(name ? { name } : {}),
+          ...(icon !== null ? { icon: icon || null } : {}),
+          ...(color !== null ? { color: color || null } : {}),
+        }),
+      ],
+    };
+  }
+  if (sub === "dissolve") {
+    const groupId = firstStandalonePositional(args);
+    if (!groupId) throw new CliUsageError("daex groups dissolve <group-id-or-name>");
+    return {
+      kind: "execute",
+      label: "groups dissolve",
+      steps: [actionStep("result", "session", "dissolveWorkGroup", { groupId })],
+    };
+  }
+  throw new CliUsageError(`Unknown groups command '${sub}'. Use: list | show | add | create | remove | rename | update | dissolve.`);
 }
 
 function buildDraftsPlan(args: string[]): CliPlan {
@@ -22846,6 +23115,12 @@ function buildUsagePlan(args: string[]): CliPlan {
     if (recent != null && !(Number(recent) >= 0 && Number(recent) <= ADE_TURN_USAGE_MAX_RECENT)) {
       throw new CliUsageError(`usage turns --recent must be a number from 0 to ${ADE_TURN_USAGE_MAX_RECENT}.`);
     }
+    const provider = readValue(args, ["--provider"])?.trim() || null;
+    const accountId = readValue(args, ["--account"])?.trim() || null;
+    const limit = readValue(args, ["--limit"]);
+    if (limit != null && !(Number.isInteger(Number(limit)) && Number(limit) >= 1 && Number(limit) <= ADE_TURN_USAGE_MAX_LIMIT)) {
+      throw new CliUsageError(`usage turns --limit must be a whole number from 1 to ${ADE_TURN_USAGE_MAX_LIMIT}.`);
+    }
     return {
       kind: "execute",
       label: "usage turns",
@@ -22854,6 +23129,9 @@ function buildUsagePlan(args: string[]): CliPlan {
           ...(days != null ? { days: Number(days) } : {}),
           ...(groupBy != null ? { groupBy } : {}),
           ...(recent != null ? { recent: Number(recent) } : {}),
+          ...(provider ? { provider } : {}),
+          ...(accountId ? { accountId } : {}),
+          ...(limit != null ? { limit: Number(limit) } : {}),
         }),
       ],
     };
@@ -24291,6 +24569,29 @@ function buildProvidersPlan(args: string[], machineName: string | null = null): 
       steps: [actionStep("result", "provider_instances", "setDefault", { id })],
     };
   }
+  if (sub === "remove-login") {
+    // Someone else's login in this computer's own config home: DAEX stops
+    // listing and using it; the login itself stays signed in.
+    if (provider !== "claude" && provider !== "codex") throw new CliUsageError("providers accounts remove-login requires --provider claude|codex.");
+    const email = requireValue(readValue(args, ["--email"]) ?? firstPositional(args), "the login's email");
+    return {
+      kind: "execute",
+      label: "providers accounts remove-login",
+      connectRole: "cto",
+      formatter: "provider-accounts",
+      steps: [actionStep("result", "provider_instances", "removeOwnLogin", { provider, email })],
+    };
+  }
+  if (sub === "use-again" || sub === "restore-login") {
+    if (provider !== "claude" && provider !== "codex") throw new CliUsageError("providers accounts use-again requires --provider claude|codex.");
+    return {
+      kind: "execute",
+      label: "providers accounts use-again",
+      connectRole: "cto",
+      formatter: "provider-accounts",
+      steps: [actionStep("result", "provider_instances", "restoreOwnLogin", { provider })],
+    };
+  }
   if (sub === "login" || sub === "login-command") {
     const id = requireValue(readValue(args, ["--instance", "--instance-id", "--id"]) ?? firstPositional(args), "account id");
     return {
@@ -24301,7 +24602,7 @@ function buildProvidersPlan(args: string[], machineName: string | null = null): 
     };
   }
   throw new CliUsageError(
-    "providers accounts supports list, add, remove, default, login, or refresh.",
+    "providers accounts supports list, add, remove, default, login, refresh, remove-login, or use-again.",
   );
 }
 
@@ -26717,7 +27018,32 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     // other `ade mcp` word is ADE MCP.
     const word = args.find((arg) => !arg.startsWith("-"));
     if (word === "stdio-bridge") {
-      return { kind: "mcp-stdio-bridge" };
+      const rest = args.slice(args.indexOf(word) + 1);
+      const serverFlag = readValue(rest, ["--server"]);
+      const projectFlag = readValue(rest, ["--project"]);
+      // Skip both `--flag` and its value when collecting positional args so
+      // `stdio-bridge --project /x registry foo` resolves `foo`, not `/x`.
+      const positionals: string[] = [];
+      for (let i = 0; i < rest.length; i += 1) {
+        const token = rest[i]!;
+        if (token === "--server" || token === "--project") {
+          i += 1;
+          continue;
+        }
+        if (token.startsWith("-")) continue;
+        positionals.push(token);
+      }
+      const serverName = (
+        serverFlag
+        ?? (positionals[0] === "registry" ? positionals[1] : positionals[0])
+        ?? ""
+      ).trim() || undefined;
+      const projectRoot = projectFlag?.trim() || undefined;
+      return {
+        kind: "mcp-stdio-bridge",
+        ...(serverName ? { serverName } : {}),
+        ...(projectRoot ? { projectRoot } : {}),
+      };
     }
     if (word === "servers" || word === "server") {
       args.splice(args.indexOf(word), 1);
@@ -26917,6 +27243,9 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
   // is deliberately no `ade sends`.
   if (primary === "drafts")
     return buildDraftsPlan(args);
+  if (primary === "groups" || primary === "group") {
+    return buildGroupsPlan(args);
+  }
   // DAEX Scouts (\`bot\` in code); \`daex bots\` is the same family.
   if (primary === "scouts" || primary === "scout" || primary === "bots" || primary === "bot")
     return buildScoutsPlan(args, HELP_BY_COMMAND.scouts ?? "");
@@ -36524,6 +36853,7 @@ async function runServe(
   startSyncHostOnDemand = () => startSyncHost();
   // Stops the account project sync of the brain (set where that sync is built).
   let stopAccountProjectSync: (() => void) | null = null;
+  let stopMcpOAuthRenewal: (() => Promise<void>) | null = null;
   // Set first thing in shutdown: the projects-after-crash opens stop, so no
   // project opens after `disposeAll` took its list of open scopes.
   let serveShutdownStarted = false;
@@ -36546,6 +36876,12 @@ async function runServe(
     // so no copy is sent or written once shutdown has begun.
     stopAccountProjectSync?.();
     stopAccountProjectSync = null;
+    if (stopMcpOAuthRenewal) {
+      const stopRenewal = stopMcpOAuthRenewal;
+      stopMcpOAuthRenewal = null;
+      // Wait (bounded) for any in-flight rotating OAuth token refresh to save.
+      await stopRenewal().catch(() => undefined);
+    }
     accountMachinePublisher?.dispose();
     accountMachinePublisher = null;
     brainRelayTunnelGate?.dispose();
@@ -36996,6 +37332,18 @@ async function runServe(
   }
 
   if (syncEnabled) {
+    // One machine-wide MCP OAuth renewal timer per long-lived brain process
+    // (never started in one-shot CLI commands or duplicated per project).
+    const [{ startHeadlessMcpOAuthRenewal }, { createHeadlessAccountVaultBridge }] = await Promise.all([
+      import("../../desktop/src/main/services/mcp/mcpOAuthRenewal"),
+      import("./services/account/accountRuntimeLifecycle"),
+    ]);
+    const mcpVaultBridge = createHeadlessAccountVaultBridge(() => machineAccountStoresForRecords().vault);
+    stopMcpOAuthRenewal = startHeadlessMcpOAuthRenewal({
+      adeHome: layout.adeDir,
+      getVault: () => mcpVaultBridge,
+      logger: headlessProjectLogger,
+    });
     const { createBrainAccountMachinePublisherService } = await import(
       "./services/account/accountMachinePublisherService"
     );
@@ -38588,6 +38936,85 @@ export function formatUsageCostBreakdown(value: unknown): string {
     "",
     `From ${BRAND.NAME}'s per-turn ledger: chats ${BRAND.NAME} ran on this machine, kept for three months.`,
   ].join("\n");
+}
+
+/** The role a `usage turns --group-by session` row ran as. */
+function turnUsageRoleText(row: Record<string, unknown>): string {
+  const roles: string[] = [];
+  if (row.identityKey === "cto") roles.push("cto");
+  if (row.isSubagent === true) {
+    const parent = asString(row.parentSessionTitle);
+    roles.push(parent ? `subagent (by ${parent})` : "subagent");
+  }
+  const surface = asString(row.surface);
+  if (surface && surface !== "work") roles.push(surface);
+  return roles.join(", ") || surface || "chat";
+}
+
+/** `daex usage turns --text`: the per-turn ledger grouped, with each computer's share. */
+export function formatUsageTurns(value: unknown): string {
+  const summary = isRecord(value) ? value : {};
+  if (summary.available === false) return `This host keeps no per-turn ledger, so ${BRAND.NAME} turn usage is not available.`;
+  const rows = Array.isArray(summary.rows) ? summary.rows.filter(isRecord) : [];
+  const groupBy = asString(summary.groupBy) ?? "provider_account_model";
+  const since = asString(summary.since);
+  const tokensOf = (row: Record<string, unknown>) => turnUsageRowTokens({
+    inputTokens: Number(row.inputTokens) || 0,
+    outputTokens: Number(row.outputTokens) || 0,
+    cacheReadTokens: Number(row.cacheReadTokens) || 0,
+    cacheWriteTokens: Number(row.cacheWriteTokens) || 0,
+  });
+  const shareText = (share: unknown) => formatTurnUsageShare(typeof share === "number" ? share : undefined);
+  const lines = [
+    `${BRAND.NAME} turns since ${since ? since.slice(0, 16).replace("T", " ") : "?"} · ${String(summary.turns ?? 0)} turns · by ${groupBy.replace(/_/g, " ")}`,
+  ];
+  const machines = Array.isArray(summary.machines) ? summary.machines.filter(isRecord) : [];
+  if (machines.length > 1 || machines.some((machine) => machine.isLocal !== true)) {
+    lines.push(`Computers  ${machines.slice(0, 4).map((machine) => `${asString(machine.machineName) ?? asString(machine.machineKey) ?? "?"}${machine.isLocal === true ? " (this one)" : ""} ${shareText(machine.shareOfTokens)}`).join(" · ")}`);
+  }
+  lines.push("");
+  if (groupBy === "session") {
+    lines.push(renderTable(
+      ["session", "role", "model", "turns", "tokens", "2x ctx", "value", "share"],
+      rows.map((row) => {
+        const id = asString(row.sessionId) ?? "";
+        return [
+          asString(row.sessionTitle) ?? (id ? `${id.slice(0, 8)}${row.inProject === true ? "" : " (other project)"}` : "?"),
+          turnUsageRoleText(row),
+          asString(row.model) ?? "-",
+          String(row.turns ?? 0),
+          tokensText(tokensOf(row)),
+          Number(row.longContextTurns) > 0 ? String(row.longContextTurns) : "-",
+          Number(row.pricedTurns) > 0 ? usdText(row.apiEquivalentUsd) : "-",
+          shareText(row.shareOfTokens),
+        ];
+      }),
+      `No ${BRAND.NAME} chat turns in this range.`,
+    ));
+  } else {
+    lines.push(renderTable(
+      ["provider", "account", "model", "turns", "tokens", "cache hit", "value", "share"],
+      rows.map((row) => [
+        asString(row.provider) ?? "",
+        asString(row.accountKey) ?? "-",
+        asString(row.model) ?? "-",
+        String(row.turns ?? 0),
+        tokensText(tokensOf(row)),
+        typeof row.cacheHitRatio === "number" ? shareText(row.cacheHitRatio) : "-",
+        Number(row.pricedTurns) > 0 ? usdText(row.apiEquivalentUsd) : "-",
+        shareText(row.shareOfTokens),
+      ]),
+      `No ${BRAND.NAME} chat turns in this range.`,
+    ));
+  }
+  if (Number(summary.omittedRows) > 0) lines.push(`+${String(summary.omittedRows)} more (raise --limit to see them)`);
+  const burnRates = Array.isArray(summary.burnRates) ? summary.burnRates.filter(isRecord) : [];
+  const priced = burnRates.filter((rate) => typeof rate.usdPerPercent === "number");
+  if (priced.length) {
+    lines.push("", ...priced.map((rate) => `${asString(rate.provider) ?? ""} ${asString(rate.windowType) ?? ""}: ${usdText(rate.usdPerPercent)} per 1% · ${asString(rate.confidence) ?? "low"} confidence`));
+  }
+  lines.push("", `Value is at API list prices. Turns are this computer's ${BRAND.NAME} chats; the computer split also counts work outside ${BRAND.NAME}.`);
+  return lines.join("\n");
 }
 
 /** `ade usage stats --model <m> --provider <p> --text`. */
@@ -41111,25 +41538,39 @@ function chatListLastActivity(session: JsonObject): string {
 /** Under a chat list whose titles (or other cells) were shortened to fit. */
 const CHAT_LIST_CUT_NOTE = "Some cells are shortened to fit. Run the same command with --json to print them whole.";
 
+function chatListGroupName(session: JsonObject): string {
+  const wg = isRecord(session.workGroup) ? session.workGroup : null;
+  const name = wg ? asString(wg.name) : null;
+  return name ? name : "-";
+}
+
 function formatChatList(value: unknown): string {
   const sessions = firstArray(value, ["sessions", "chats", "items"]);
   const hasCliRows = sessions.some((session) => session.kind === "cli");
+  const hasGroups = sessions.some((session) => isRecord(session.workGroup) && Boolean(asString(session.workGroup.name)));
   // The lane id is copied into the next command, so it is never shortened.
   if (!hasCliRows) {
-    const table = withMachineColumns(["session", "provider", "status", "last activity", "lane", "title"], sessions, (session) => [
+    const baseHeaders = hasGroups
+      ? ["session", "provider", "status", "last activity", "lane", "group", "title"]
+      : ["session", "provider", "status", "last activity", "lane", "title"];
+    const table = withMachineColumns(baseHeaders, sessions, (session) => [
       session.id ?? session.sessionId,
       session.provider ?? session.modelId,
       session.awaitingInput === true ? "needs input" : session.status,
       chatListLastActivity(session),
       session.laneId,
+      ...(hasGroups ? [chatListGroupName(session)] : []),
       session.title,
     ]);
     return renderTable(table.headers, table.rows, `${BRAND.NAME} chats\n(no sessions)`, { fullColumns: ["session", "lane"], cutNote: CHAT_LIST_CUT_NOTE });
   }
   // A tracked CLI child reads its terminal status (and exit code) in place of
   // a chat's; its parent column is what an agent polling its children needs.
+  const cliHeaders = hasGroups
+    ? ["session", "provider", "status", "last activity", "lane", "group", "title", "kind", "parent"]
+    : ["session", "provider", "status", "last activity", "lane", "title", "kind", "parent"];
   const table = withMachineColumns(
-    ["session", "provider", "status", "last activity", "lane", "title", "kind", "parent"],
+    cliHeaders,
     sessions,
     (session) => {
       const cli = session.kind === "cli";
@@ -41141,6 +41582,7 @@ function formatChatList(value: unknown): string {
         session.awaitingInput === true ? "needs input" : cli ? "" : session.status,
         chatListLastActivity(session),
         session.laneId,
+        ...(hasGroups ? [chatListGroupName(session)] : []),
         session.title,
         cli ? `cli · ${String(session.status ?? "unknown")}${exitCode}` : "chat",
         cli ? session.parentSessionId : session.orchestrationParentSessionId,
@@ -41148,6 +41590,72 @@ function formatChatList(value: unknown): string {
     },
   );
   return renderTable(table.headers, table.rows, `${BRAND.NAME} chats\n(no sessions)`, { fullColumns: ["session", "lane", "parent"], cutNote: CHAT_LIST_CUT_NOTE });
+}
+
+function formatWorkGroupsList(value: unknown): string {
+  const unwrapped = unwrapActionEnvelope(value);
+  const groups = Array.isArray(unwrapped)
+    ? unwrapped.filter(isRecord)
+    : firstArray(unwrapped, ["groups", "items", "result"]);
+  if (groups.length === 0) {
+    return `${BRAND.NAME} workstream groups\n(no groups — run: daex groups add "<name>" [<session-id...>] [--lane <lane-id>])`;
+  }
+  const rows = groups.map((entry) => {
+    const group = isRecord(entry.group) ? entry.group : entry;
+    return [
+      asString(group.id) ?? "",
+      asString(group.name) ?? "",
+      entry.activeCount ?? "",
+      entry.totalCount ?? "",
+      asString(group.color) ?? "-",
+      asString(group.icon) ?? "-",
+    ];
+  });
+  return renderTable(
+    ["id", "name", "active", "total", "color", "icon"],
+    rows,
+    `${BRAND.NAME} workstream groups\n(no groups)`,
+    { fullColumns: ["id", "name"] },
+  );
+}
+
+function formatWorkGroupShow(value: unknown): string {
+  const entry = unwrapActionEnvelope(value);
+  if (!isRecord(entry)) return formatTextOutput(value, undefined);
+  const wg = isRecord(entry.group) ? entry.group : entry;
+  const sessionIds = Array.isArray(entry.sessionIds)
+    ? entry.sessionIds.filter((s): s is string => typeof s === "string")
+    : [];
+  return renderKeyValues(`${BRAND.NAME} workstream group`, [
+    ["id", asString(wg.id)],
+    ["name", asString(wg.name)],
+    ["color", asString(wg.color) ?? "-"],
+    ["icon", asString(wg.icon) ?? "-"],
+    ["active", entry.activeCount],
+    ["total", entry.totalCount],
+    ["sessions", sessionIds.length > 0 ? sessionIds.join(", ") : "(none)"],
+  ], ["sessions"]);
+}
+
+function formatWorkGroupMutation(value: unknown): string {
+  const record = unwrapActionEnvelope(firstRecord(value, ["result"]) ?? value);
+  if (!isRecord(record)) return formatTextOutput(value, undefined);
+  const wg = isRecord(record.workGroup)
+    ? record.workGroup
+    : isRecord(record.group)
+      ? record.group
+      : null;
+  const sessionIds = Array.isArray(record.sessionIds)
+    ? record.sessionIds.filter((s): s is string => typeof s === "string")
+    : [];
+  return renderKeyValues(`${BRAND.NAME} workstream group`, [
+    ["group", wg ? `${String(wg.name ?? "")} (${String(wg.id ?? "")})` : (record.groupId ? String(record.groupId) : "none (ungrouped)")],
+    ["color", wg ? asString(wg.color) : undefined],
+    ["icon", wg ? asString(wg.icon) : undefined],
+    ["lane", asString(record.laneId)],
+    ["updated", typeof record.updated === "number" ? record.updated : undefined],
+    ["sessions", sessionIds.length > 0 ? sessionIds.join(", ") : asString(record.sessionId)],
+  ]);
 }
 
 function formatChatSummary(value: unknown): string {
@@ -41161,11 +41669,15 @@ function formatChatSummary(value: unknown): string {
   const fallbackChain = parseFallbackChain(record.fallbackChain);
   const fallbackState = parseFallbackChainState(record.fallbackChainState);
   const fallbackLines = fallbackChain ? describeFallbackChain(fallbackChain, fallbackState) : [];
+  const workGroup = isRecord(record.workGroup) && asString(record.workGroup.name)
+    ? `${asString(record.workGroup.name)} (${asString(record.workGroup.id) ?? ""})`
+    : "none";
   return renderKeyValues(`${BRAND.NAME} chat session`, [
     ["session", record.sessionId],
     ["title", record.title],
     ["provider", record.provider],
     ["model", record.model],
+    ["work group", workGroup],
     ["collaboration mode", record.codexEffectiveCollaborationMode],
     ["activity", activityLabel],
     ["reported at", activity?.updatedAt],
@@ -41276,6 +41788,12 @@ function formatSessionLifecycle(value: unknown): string {
     ["settled at", record.settledAt],
     ["settle override", record.settleOverride],
     ["status note", record.statusNote],
+    [
+      "work group",
+      isRecord(record.workGroup) && typeof record.workGroup.name === "string"
+        ? `${record.workGroup.name} (${String(record.workGroup.id ?? "")})`
+        : "none",
+    ],
     ["attention", record.attentionRequestedAt],
     ["last turn failed", record.lastTurnFailedAt],
     ["snoozed", snoozedUntil ? (snoozed ? "yes" : "expired") : undefined],
@@ -43817,6 +44335,10 @@ function formatProviderAccounts(value: unknown): string {
     const lines = loginLines(loginRecord);
     return lines.length ? lines.slice(1).join("\n") : "No login command is available for this account.";
   }
+  // removeOwnLogin → { defaultId }
+  if (typeof record.defaultId === "string" && Object.keys(record).length === 1) {
+    return `Removed the login from ${BRAND.NAME} here. It stays signed in. New chats use ${record.defaultId}.`;
+  }
   // remove → { removed, configHome }
   if (typeof record.removed === "boolean") {
     if (!record.removed) return "No provider account was removed.";
@@ -44551,6 +45073,12 @@ function formatTextOutput(
       return formatChatList(value);
     case "chat-summary":
       return formatChatSummary(value);
+    case "groups-list":
+      return formatWorkGroupsList(value);
+    case "groups-show":
+      return formatWorkGroupShow(value);
+    case "groups-mutation":
+      return formatWorkGroupMutation(value);
     case "chat-models":
       return formatChatModels(value);
     case "chat-status":
@@ -44941,6 +45469,8 @@ function formatTextOutput(
       return formatUsageStats(value);
     case "usage-cost-breakdown":
       return formatUsageCostBreakdown(value);
+    case "usage-turns":
+      return formatUsageTurns(value);
     case "usage-model-detail":
       return formatUsageModelDetail(value);
     case "usage-prices":
@@ -45013,6 +45543,19 @@ function inferFormatter(
   if (label === "pr comments") return "pr-comments";
   if (label === "chat list") return "chat-list";
   if (label === "chat show") return "chat-summary";
+  if (label === "groups list") return "groups-list";
+  if (label === "groups show") return "groups-show";
+  if (
+    label === "groups add" ||
+    label === "groups remove" ||
+    label === "groups rename" ||
+    label === "groups update" ||
+    label === "groups dissolve" ||
+    label === "chat group" ||
+    label === "chat group clear"
+  ) {
+    return "groups-mutation";
+  }
   if (label === "chat models" || label === "personal chat models") return "chat-models";
   if (label === "chat status") return "chat-status";
   if (label === "chat resume-now") return "chat-resume-now";
@@ -45148,6 +45691,7 @@ function inferFormatter(
     return "usage-snapshot";
   if (label === "usage stats") return "usage-stats";
   if (label === "usage cost breakdown") return "usage-cost-breakdown";
+  if (label === "usage turns") return "usage-turns";
   if (label === "usage model detail") return "usage-model-detail";
   if (label === "usage prices") return "usage-prices";
   if (label.endsWith("actions")) return "actions-list";
@@ -47900,7 +48444,10 @@ async function runParsedCli(
       return { output: "", exitCode: 0 };
     }
     if (plan.kind === "mcp-stdio-bridge") {
-      await runMcpStdioBridge();
+      await runMcpStdioBridge({
+        ...(plan.serverName ? { serverName: plan.serverName } : {}),
+        ...(plan.projectRoot ? { projectRoot: plan.projectRoot } : {}),
+      });
       return { output: "", exitCode: 0 };
     }
     if (plan.kind === "apps-mcp-stdio") {

@@ -27,12 +27,12 @@ import { revealLeanPrimaryWork } from "../../../../desktop/src/main/services/pro
 const UPDATE_RETRY_AFTER_MS = 60 * 60_000;
 
 /**
- * A DAEX Cloud Mac's update handshake with its drive's supervisor
- * (`infra/ade-cloud-mac/drive/update.sh`): at start the supervisor writes the
- * newer build it found to `runtime/mac-update-due` and starts the brain on
- * the drive's build at once; at an idle moment the brain names it in
- * `runtime/mac-update-now` and stops, and the supervisor installs it before
- * the next brain starts.
+ * A DAEX Cloud Mac's idle-retry update handshake with its drive's supervisor
+ * (`infra/ade-cloud-mac/drive/update.sh`): the supervisor updates to the
+ * channel's newest release before starting the brain (`daex_update_at_start`),
+ * and writes `runtime/mac-update-due` only if that startup update failed; at an
+ * idle moment the brain names it in `runtime/mac-update-now` and stops, and the
+ * supervisor retries installing it before the next brain starts.
  */
 const MAC_UPDATE_DUE_FILE = "mac-update-due";
 const MAC_UPDATE_NOW_FILE = "mac-update-now";
@@ -176,7 +176,11 @@ export function createCloudComputerReports(deps: {
     },
     reportBooted: async () => {
       if (!instanceId) return { sleepWhenIdle: false };
-      const client = await (await getCloudBrainAccess()).client();
+      const access = await getCloudBrainAccess();
+      // A cloud computer reporting its own boot calls the server directly:
+      // `/booted` validates the instance and token itself, so a transient
+      // startup `/cloud/access` failure must not lock it out for 60 s.
+      const client = access.server();
       if (!client) throw new Error(`no ${BRAND.CLOUD_NAME} access`);
       return await client.reportBooted(instanceId, deps.version);
     },

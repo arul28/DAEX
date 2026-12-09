@@ -40,6 +40,7 @@ export function ProviderPanel({
   autoCollapsed = false,
   summary,
   lead,
+  hideLeadWhenOpen = false,
   children,
 }: {
   title: string;
@@ -60,6 +61,8 @@ export function ProviderPanel({
   summary?: React.ReactNode;
   /** Between the header and the body, and never folded away. */
   lead?: React.ReactNode;
+  /** The open body already offers what `lead` does: show it only while folded. */
+  hideLeadWhenOpen?: boolean;
   children: React.ReactNode;
 }) {
   const [userOpen, setUserOpen] = useState<boolean | null>(null);
@@ -109,7 +112,7 @@ export function ProviderPanel({
           </div>
         ) : null}
       </header>
-      {lead}
+      {hideLeadWhenOpen && open ? null : lead}
       {open ? (
         <div style={{ display: "flex", flexDirection: "column", gap: 8, padding: "2px 14px 14px", minWidth: 0, ...bodyStyle }}>
           {children}

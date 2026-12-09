@@ -44,7 +44,7 @@ import type {
   LaneShareUpdateRightsResult,
 } from "../shared/types/laneShare";
 import type { ProviderLoginProvider, ProviderLoginStatus as ProviderLoginSyncStatus } from "../shared/types/providerLogins";
-import type { WhereScope } from "../shared/whereScope";
+import type { ProjectsScope, WhereScope } from "../shared/whereScope";
 import type {
   PasswordImportResult,
   PasswordItemSummary,
@@ -268,6 +268,9 @@ import type {
   ProviderInstanceRemoveResult,
   ProviderInstanceSetAccentArgs,
   ProviderInstanceDismissReplacedArgs,
+  ProviderInstanceRemoveOwnLoginArgs,
+  ProviderInstanceRemoveOwnLoginResult,
+  ProviderInstanceRestoreOwnLoginArgs,
   ProviderLoginRefArgs,
   ProviderLoginStartArgs,
   ProviderLoginStatus,
@@ -2660,6 +2663,14 @@ declare global {
           args: import("../shared/types").GetAdeUsageCostBreakdownArgs,
           pin?: OpenProjectBinding | null,
         ) => Promise<import("../shared/types").AdeUsageCostBreakdown | null>;
+        /**
+         * The per-turn ledger summarized (by chat with `groupBy: "session"`),
+         * with each computer's share of the tokens. Null without a runtime.
+         */
+        getTurnUsageSummary?: (
+          args?: import("../shared/types").GetTurnUsageSummaryArgs,
+          pin?: OpenProjectBinding | null,
+        ) => Promise<import("../shared/types").AdeTurnUsageLedgerSummary | null>;
         getModelDetail?: (
           args: import("../shared/types").GetAdeUsageModelDetailArgs,
           pin?: OpenProjectBinding | null,
@@ -2979,8 +2990,25 @@ declare global {
         setSettleOverride: (
           sessionId: string,
           override: SessionSettleOverride | null,
-          pin: OpenProjectBinding,
+          pin?: OpenProjectBinding | null,
         ) => Promise<boolean>;
+        setWorkGroup: (
+          sessionId: string,
+          group: import("../shared/workGroups").SessionWorkGroup | null,
+          pin?: OpenProjectBinding | null,
+        ) => Promise<boolean>;
+        updateWorkGroup: (
+          groupId: string,
+          patch: { name?: string | null; icon?: string | null; color?: string | null },
+          pin?: OpenProjectBinding | null,
+        ) => Promise<{ updated: number; group: import("../shared/workGroups").SessionWorkGroup | null }>;
+        dissolveWorkGroup: (
+          groupId: string,
+          pin?: OpenProjectBinding | null,
+        ) => Promise<number>;
+        listWorkGroups: (
+          pin?: OpenProjectBinding | null,
+        ) => Promise<import("../shared/workGroups").WorkGroupSummary[]>;
         moveOnBoard: (
           sessionId: string,
           to: WorkBoardMoveTarget,
@@ -4886,6 +4914,19 @@ declare global {
           args: ProviderInstanceDismissReplacedArgs,
           pin?: OpenProjectBinding | null,
         ) => Promise<ProviderInstance>;
+        /**
+         * "Remove login" for that computer's own login: DAEX stops listing
+         * and using it there; its files and its sign-in stay.
+         */
+        removeOwnLogin: (
+          args: ProviderInstanceRemoveOwnLoginArgs,
+          pin?: OpenProjectBinding | null,
+        ) => Promise<ProviderInstanceRemoveOwnLoginResult>;
+        /** "Use again": undo every "Remove login" of the provider there. */
+        restoreOwnLogin: (
+          args: ProviderInstanceRestoreOwnLoginArgs,
+          pin?: OpenProjectBinding | null,
+        ) => Promise<ProviderInstance[]>;
         /** Signs the account out with the provider CLI; refused for the default. */
         signOut: (
           args: ProviderInstanceDismissReplacedArgs,
@@ -5800,12 +5841,14 @@ declare global {
          * Optional: an older desktop has no such call.
          */
         connections?: (args: { names: string[]; force?: boolean }) => Promise<McpRegistryResult<McpRegistryConnections>>;
-        setSecret: (args: McpRegistrySecretRef & { value: string }) => Promise<McpRegistryResult<null>>;
+        setSecret: (args: McpRegistrySecretRef & { value: string; where?: WhereScope | null }) => Promise<McpRegistryResult<null>>;
         removeSecret: (args: McpRegistrySecretRef) => Promise<McpRegistryResult<null>>;
+        /** Propagates `where` onto every vaulted credential for `server`. */
+        syncWhere?: (args: { server: string; where: WhereScope | null }) => Promise<McpRegistryResult<null>>;
         /** Drops the vault items `server` no longer names; all of them when `keep` is null. */
         pruneSecrets: (args: { server: string; keep: McpRegistryServer | null }) => Promise<McpRegistryResult<null>>;
         scan: (args: { projectRoot: string | null }) => Promise<McpRegistryScan>;
-        import: (args: { name: string; projectRoot: string | null }) => Promise<McpRegistryImportResult>;
+        import: (args: { name: string; projectRoot: string | null; where?: WhereScope | null; projects?: ProjectsScope | null }) => Promise<McpRegistryImportResult>;
         /**
          * Browser sign-in, run on this computer; the token goes to the account
          * vault. Resolves when the browser comes back, or on cancel / timeout.

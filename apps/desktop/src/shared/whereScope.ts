@@ -6,6 +6,7 @@ export {
   findProjectOption,
   formatProjectsLabel,
   formatWhereLabel,
+  intersectWhereScopes,
   isScopeRestricted,
   normalizeLocalProjectKey,
   normalizeProjectsScope,

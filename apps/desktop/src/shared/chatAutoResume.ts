@@ -222,6 +222,54 @@ export const AUTO_RESUME_PAUSED_NOTICE_MESSAGE = "Paused after 2 tries";
 export const AUTO_RESUME_PAUSED_NOTICE_DETAIL =
   "The limit did not lift at the published reset. Turn auto-resume back on to try at the next reset.";
 
+/**
+ * Unattended auto-resumes allowed since the person last wrote in the chat. A
+ * resumed turn that finishes cleanly does NOT start the count over, so a
+ * genuinely forgotten loop eventually hands back to the person while normal
+ * overnight runs continue through several resets. Only a person (a message,
+ * Resume, Turn on) clears it.
+ */
+export const AUTO_RESUME_MAX_UNATTENDED_RESUMES = 8;
+export const AUTO_RESUME_UNATTENDED_PAUSED_NOTICE_MESSAGE = "Auto-resume paused";
+export const AUTO_RESUME_UNATTENDED_PAUSED_NOTICE_DETAIL =
+  `${BRAND.NAME} already resumed this chat ${AUTO_RESUME_MAX_UNATTENDED_RESUMES} times without you. Click Resume to continue.`;
+
+/** A reset further out than this is not a five-hour window. */
+export const AUTO_RESUME_LONG_WINDOW_RESET_MS = 6 * 60 * 60_000;
+
+/**
+ * Whether the limit that stopped the turn is itself a long window: its reset
+ * is more than `AUTO_RESUME_LONG_WINDOW_RESET_MS` away, or the provider text
+ * names a weekly/monthly limit. Resuming into a multi-day limit unattended is
+ * never right.
+ */
+export function usageLimitIsLongWindow(args: {
+  resetAtMs: number | null | undefined;
+  nowMs: number;
+  text?: string | null;
+  /** Structured limit kind when the provider reported one (`session` vs `weekly`). */
+  limitKind?: "session" | "weekly" | "billing" | null;
+}): boolean {
+  if (args.limitKind === "weekly") return true;
+  if (args.limitKind === "session") return false;
+  const text = args.text ?? "";
+  if (/\b(weekly|monthly)\b/i.test(text)) return true;
+  // Clock-only five-hour messages ("5-hour limit · resets 3pm") can roll
+  // forward up to 24h on clock skew; trust the explicit five-hour label over a
+  // rolled clock.
+  if (/\b5[- ]?h(?:our)?\b/i.test(text)) return false;
+  return typeof args.resetAtMs === "number"
+    && Number.isFinite(args.resetAtMs)
+    && args.resetAtMs - args.nowMs > AUTO_RESUME_LONG_WINDOW_RESET_MS;
+}
+
+export const AUTO_RESUME_QUOTA_PAUSED_NOTICE_MESSAGE = "Auto-resume paused";
+
+/** Notice shown when the limit that stopped the turn is itself a weekly/monthly limit. */
+export function autoResumeLongWindowPausedNoticeDetail(windowLabel: "weekly" | "monthly"): string {
+  return `Auto-resume paused because this hit a ${windowLabel} limit. Click Resume to continue manually.`;
+}
+
 export { resolveUsageLimitResumeState } from "./usageLimitResumeState";
 
 /**

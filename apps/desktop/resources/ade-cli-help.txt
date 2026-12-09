@@ -71,6 +71,8 @@ Agent-focused command-line interface for DAEX.
                                                     Drafts and scheduled sends
     $ daex session show | move | snooze | wake | clear-woke
                                                     A chat or CLI session on the Work board: file it, snooze it until a deadline
+    $ daex groups list | add | remove | rename | dissolve
+                                                    Organize chats and lanes into Workstream Groups in the Work sidebar & board
     $ daex linear create | edit | comment | set-state | assign | issue | graphql
                                                     Create, read, and edit Linear issues
     $ daex jira status | connect | projects | list | issue | create | edit
@@ -1041,6 +1043,8 @@ Agent-focused command-line interface for DAEX.
                                                     Drafts and scheduled sends
     $ daex session show | move | snooze | wake | clear-woke
                                                     A chat or CLI session on the Work board: file it, snooze it until a deadline
+    $ daex groups list | add | remove | rename | dissolve
+                                                    Organize chats and lanes into Workstream Groups in the Work sidebar & board
     $ daex linear create | edit | comment | set-state | assign | issue | graphql
                                                     Create, read, and edit Linear issues
     $ daex jira status | connect | projects | list | issue | create | edit
@@ -1362,6 +1366,8 @@ Agent-focused command-line interface for DAEX.
                                                     Drafts and scheduled sends
     $ daex session show | move | snooze | wake | clear-woke
                                                     A chat or CLI session on the Work board: file it, snooze it until a deadline
+    $ daex groups list | add | remove | rename | dissolve
+                                                    Organize chats and lanes into Workstream Groups in the Work sidebar & board
     $ daex linear create | edit | comment | set-state | assign | issue | graphql
                                                     Create, read, and edit Linear issues
     $ daex jira status | connect | projects | list | issue | create | edit

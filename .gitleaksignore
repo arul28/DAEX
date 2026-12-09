@@ -99,3 +99,8 @@ df3bfb9abe8aac6338a9686db9e81af64e72ba8f:apps/ios/ADETests/PasswordsVaultTests.s
 # A made-up shell password in the Copilot shell-auth test (PR #2830); the test
 # now builds a plainly fake value at runtime. Scoped to the commit with the literal.
 bf19c8eb8f9162be096bdf21b226411125c47181:apps/desktop/src/main/services/chat/agentChatServiceCopilot.test.ts:generic-api-key:370
+
+# Made-up `--token` fixture in the lane MCP bridge spoof test (PR #3133); the
+# working tree now uses a plainly fake placeholder value. Scoped to the commit
+# with the literal so the PR commit-range scan passes; squash merge leaves none.
+23fef5fd52c896ae2c1f88237ca14456e92b5c30:apps/desktop/src/main/services/mcp/laneMcpConfigFile.test.ts:generic-api-key:156

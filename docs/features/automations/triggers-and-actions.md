@@ -133,8 +133,8 @@ validated before saving.
 
 ## Gotchas
 
-- **Relay draining is page-durable** (see the README). The drain yields to the event loop after each event, because synchronous SQLite ingest otherwise held the brain for seconds on a fresh DAEX Cloud computer.
-- **A project's first drain skips the relay's history.** With no saved cursor, DAEX reads the newest cursor, runs `reconcileGithubStacks`, and saves the cursor only after that repair (after 3 failed repairs in one run it saves anyway and reports `automations.github_relay_history_repair_failed`). Older events ran on the machines that had the project then.
+- **Relay draining is page-durable** (see the README). The drain yields through the timers phase (`setTimeout`) after each event (and pauses briefly between pages), and passes `advanceCursor: false` to per-event ingress dispatch so the synced `automation_ingress_cursors` CRR table is committed once per page rather than twice per event.
+- **First-drain and stale wake-backlog skips.** With no saved cursor, DAEX reads the newest cursor, runs `reconcileGithubStacks`, and saves the cursor only after that repair (`automations.github_relay_history_skipped`; after 3 failed repairs in one run it saves anyway and reports `automations.github_relay_history_repair_failed`). When a waking computer with no enabled GitHub automation rules encounters a multi-page backlog of old events, it captures the newest cursor first, runs `readPullsChangedSince`, repairs stacks, commits that cursor (`automations.github_relay_stale_backlog_skipped`), reconciles linked PRs as late, and drains any fresh events that arrived after it.
 - **Direct GitHub polling is demand-gated** every tick.
 - **External triggers need a ready delivery path before enable** (`computeDeliveryStatuses`, `getIngressSetupError`).
 - **`session.*` rules for one chat must set `trigger.sessionId`**, or they fire for every chat.

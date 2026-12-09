@@ -9,6 +9,7 @@ import { createAccountVaultStore, type AccountVaultRelay } from "../../../../../
 import { whereAllowsMachine, type WhereScope } from "../../../shared/whereScope";
 import { holdProviderLoginGate, onProviderLoginPass, providerLoginGate, registerProviderLoginGate, registerProviderLoginRuntime } from "./providerLoginHooks";
 import { originId } from "./providerLoginPayload";
+import { ownLoginCode } from "./removedOwnLogins";
 import { createProviderLoginSync } from "./providerLoginSync";
 
 /**
@@ -460,6 +461,12 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     account?: { id: string | null };
     /** The ADE Cloud answer (the network); ready when left out. */
     cloudAccess?: () => Promise<"ready" | "unreadable">;
+    /** The sync's clock; the real one when left out. */
+    now?: () => number;
+    /** "Remove login" in the account registry; nothing is removed when left out. */
+    removedHere?: ReadonlySet<string>;
+    /** The account settings, shared by the computers of one account; none when left out. */
+    settings?: Map<string, unknown>;
   }) {
     const account = opts.account ?? { id: USER };
     const home = path.join(root, name, "home");
@@ -486,7 +493,9 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
       adeDir,
       staticOff: null,
       vault: () => vault,
-      settings: () => ({ get: () => undefined }),
+      settings: () => (opts.settings
+        ? { get: (_scope: string, key: string) => opts.settings!.get(key), set: (_scope: string, key: string, value: unknown) => (opts.settings!.set(key, value), true) }
+        : { get: () => undefined }),
       accountUserId: () => account.id,
       machine: () => ({ machineKey: opts.machineKey, deviceId: opts.device, label: name, platform: "linux" }),
       cloudAccess: opts.cloudAccess ?? (async () => "ready"),
@@ -509,6 +518,15 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
         create: addCodexHome,
         remove: (id) => { codexHomes = codexHomes.filter((account) => account.id !== id); },
       },
+      ...(opts.now ? { now: opts.now } : {}),
+      ...(opts.removedHere ? {
+        ownLogins: {
+          isRemoved: (provider: string, login: { email?: string | null } | null) => provider === "codex" && opts.removedHere!.has(login?.email ?? ""),
+          removedCodes: (provider: string) => (provider === "codex" ? [...opts.removedHere!].map((email) => ownLoginCode("codex", email)) : []),
+          restoredCodes: () => [],
+          forgetRestored: () => {},
+        },
+      } : {}),
     });
     const codexPath = path.join(home, ".codex", "auth.json");
     const writeCodex = (data: string, file = codexPath) => {
@@ -563,6 +581,49 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     await both(2);
     expect(fs.readFileSync(a.codexPath, "utf8")).toContain("refresh-other");
     expect(copy().value).toContain("refresh-2");
+  });
+
+  // "Remove login" on a shared computer: a coworker's Codex login there must
+  // leave the person's DAEX account and every computer it was copied to, and
+  // never come back, while the coworker stays signed in on that computer.
+  it("takes a removed own login out of the account and its copies, and leaves its file alone", async () => {
+    const relay = makeRelay();
+    let clock = Date.now();
+    const now = () => clock;
+    const removed = new Set<string>();
+    const settings = new Map<string, unknown>();
+    const server = await makeComputer("server", { relay, device: "device-s", machineKey: "machine-s", cloud: false, now, removedHere: removed, settings });
+    const laptop = await makeComputer("laptop", { relay, device: "device-l", machineKey: "machine-l", cloud: false, now, settings });
+    const both = async (passes: number) => {
+      for (let pass = 0; pass < passes; pass += 1) {
+        for (const computer of [server, laptop]) {
+          await computer.vault.sync();
+          await computer.sync.pass();
+          await computer.vault.sync();
+        }
+        clock += 61_000;
+      }
+    };
+    const coworker = codexLogin("theirs", Date.now() + 90 * HOUR, "refresh-theirs", "coworker@example.test");
+    server.writeCodex(coworker);
+    await both(2);
+    const copied = keyOf(relay.rows).key;
+    expect(fs.existsSync(laptop.codexPath)).toBe(true);
+
+    removed.add("coworker@example.test");
+    await both(3);
+    const row = [...relay.rows.values()].find((entry) => entry.key === copied)!;
+    expect(row.deleted).toBe(true);
+    expect([...relay.rows.values()].some((entry) => entry.key.startsWith("codex/") && !entry.deleted)).toBe(false);
+    expect(fs.existsSync(laptop.codexPath)).toBe(false);
+    expect(fs.readFileSync(server.codexPath, "utf8")).toBe(coworker);
+    // The account keeps a code for it, never its email.
+    expect(JSON.stringify(settings.get("providerLogins.removedOwn"))).not.toContain("coworker");
+
+    // The coworker's CLI renews it there: still never copied.
+    server.writeCodex(codexLogin("renewed", Date.now() + 120 * HOUR, "refresh-theirs-2", "coworker@example.test"));
+    await both(2);
+    expect([...relay.rows.values()].some((entry) => entry.key.startsWith("codex/") && !entry.deleted)).toBe(false);
   });
 
   // The same for a second Codex account, which has a home of its own. And a

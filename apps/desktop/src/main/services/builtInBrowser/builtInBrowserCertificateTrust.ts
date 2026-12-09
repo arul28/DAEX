@@ -1,7 +1,7 @@
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { isIP } from "node:net";
 import type { Certificate } from "electron";
 import type {
@@ -10,6 +10,7 @@ import type {
 } from "../../../shared/types";
 import type { Logger } from "../logging/logger";
 import { isRecord } from "../shared/utils";
+import { writeFileAtomicAsync } from "../state/durableFile";
 
 /**
  * "Trust this certificate" for a local HTTPS dev server, and nothing wider.
@@ -355,12 +356,5 @@ function nonEmpty(value: unknown): string | null {
 
 async function writeJsonAtomically(filePath: string, value: unknown): Promise<void> {
   await fs.mkdir(path.dirname(filePath), { recursive: true });
-  const tempPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
-  try {
-    await fs.writeFile(tempPath, `${JSON.stringify(value, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-    await fs.rename(tempPath, filePath);
-    await fs.chmod(filePath, 0o600).catch(() => {});
-  } finally {
-    await fs.rm(tempPath, { force: true }).catch(() => {});
-  }
+  await writeFileAtomicAsync(filePath, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
 }

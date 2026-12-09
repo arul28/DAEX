@@ -1,30 +1,27 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { ArrowsLeftRight, Bell, Cloud, Desktop, FolderSimple, Trash } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
-import { isSameProject } from "../../../shared/botRegistry";
-import type { AgentChatSessionSummary, CtoIdentity, CtoSnapshot } from "../../../shared/types";
+import { normalizeBotName } from "../../../shared/botRegistry";
+import { captureError } from "../../../shared/sentry/capture";
+import type { AgentChatSessionSummary, CtoIdentity, CtoSnapshot, OpenProjectBinding } from "../../../shared/types";
+import type { AgentChatFallbackChainView } from "../../../shared/chatFallbackChain";
 import type { BotSummary } from "../../../shared/types/bots";
-import { setMainScout, useProjectMainScout, writeBotPart } from "../../state/botsStore";
+import { writeBotPart } from "../../state/botsStore";
 import { ipcErrorMessage } from "../../lib/format";
-import { ModernRow, ModernRows, ModernSection, SettingsToggle } from "../settings/primitives";
-import { confirmDialog } from "../ui/dialog/confirm";
+import { ModernRow, ModernRows, ModernSection } from "../settings/primitives";
 import { CTO_SETTINGS_GROUP } from "../cto/ctoSettingsUi";
-import { CtoSettingsPage, type CtoIdentityPatch, type CtoSettingsExtraSection, type CtoSettingsSection } from "../cto/CtoSettingsPage";
+import { CtoSettingsPage, type CtoIdentityPatch, type CtoSettingsSection } from "../cto/CtoSettingsPage";
 import { resolveModelSelection, useCtoModelOptions } from "../cto/useCtoModelOptions";
 import type { CtoHomeBridge } from "../cto/ctoHomeBridge";
-import { botRecordOf, renameBot } from "./avatar/botLookRegistry";
+import { updateBotRecord } from "./avatar/botLookRegistry";
 import type { BotHomeView } from "./botHome";
 import { useBotModelOptions } from "./useBotModelOptions";
 import { BotBrainPicker } from "./BotBrainPicker";
 import { useAdeCloudAccountRead } from "../../lib/adeCloudAccountRead";
 import { CtoCopyBody } from "../cto/CtoAccountCopyView";
 import { botPath } from "./BotsPage";
-import { useBotProjectOptions } from "./botProjectOptions";
-import { useLocalDeviceId } from "./botHome";
 import { BotReadFailed } from "./BotReadFailed";
-import { BotMoveSheet } from "./BotComputerPanel";
-import { botLookTintVar } from "./botTheme";
+import { botHomeBadgeFor, useBotWorkspaceExtraSections } from "./botSettingsSections";
 
 /**
  * A scout's settings: the CTO's (Look, Brain, Memory, Routines,
@@ -43,6 +40,7 @@ export function BotSettings({
   bot,
   home,
   bridge,
+  projectPin = null,
   sessionId,
   liveSummary,
   section,
@@ -51,6 +49,8 @@ export function BotSettings({
   bot: BotSummary;
   home: BotHomeView;
   bridge: CtoHomeBridge | null;
+  /** The project runtime pin for a live project CTO scout (enables fallback chain editing). */
+  projectPin?: OpenProjectBinding | null;
   sessionId: string | null;
   liveSummary: AgentChatSessionSummary | null;
   section: string | null;
@@ -58,6 +58,7 @@ export function BotSettings({
 }) {
   const navigate = useNavigate();
   const [identity, setIdentity] = useState<CtoIdentity | null>(null);
+  const [fallbackView, setFallbackView] = useState<AgentChatFallbackChainView | null>(null);
   const [switchingModel, setSwitchingModel] = useState(false);
   // The home's sign-ins decide what it can run on, not this computer's.
   const { availableModelIds, loadingModels, providerAuthStatus, catalogScopeKey } = useBotModelOptions(bot.id, home);
@@ -82,6 +83,20 @@ export function BotSettings({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bot.id, home.key]);
 
+  // Read fallback chain when this scout is a live project CTO reached by a project pin.
+  const fallbackPinKey = projectPin?.key ?? null;
+  useEffect(() => {
+    setFallbackView(null);
+    if (!projectPin || !sessionId || !window.ade?.agentChat?.getFallbackChain) return undefined;
+    let cancelled = false;
+    void window.ade.agentChat.getFallbackChain({ sessionId }, projectPin)
+      .then((view) => { if (!cancelled) setFallbackView(view); })
+      // The page falls back to the live summary's chain; the read failure is still reported.
+      .catch((error) => captureError(error, { level: "warning", handled: true, fingerprint: ["bots", "settings-fallback-chain-read"] }));
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on pin key
+  }, [fallbackPinKey, sessionId]);
+
   // A section that changes what lives on a resting cloud home: the person
   // wakes it ("Wake to change"; any call to its computer wakes it). Opening a
   // section never does.
@@ -100,24 +115,10 @@ export function BotSettings({
   const onIdentityChange = useCallback(async (patch: CtoIdentityPatch) => {
     const { name, avatar: _avatar, personality, ...rest } = patch;
     // The registry holds the name, the look and the personality: every client draws them from there.
-    // Combine name and personality into a single registry write so neither overwrites the other.
-    const nextName = name ? name.trim() : "";
-    const nextPersonality = personality && personality !== bot.personality ? personality : null;
-    const hasNameChange = Boolean(nextName && nextName !== bot.name);
-    if (hasNameChange && !nextPersonality) {
-      await renameBot(bot, nextName);
-    } else if (hasNameChange || nextPersonality) {
-      await writeBotPart({
-        part: "bot",
-        botId: bot.id,
-        value: {
-          ...botRecordOf(bot),
-          ...(hasNameChange ? { name: nextName } : {}),
-          ...(nextPersonality ? { personality: nextPersonality } : {}),
-        },
-      });
-    }
-    const homePatch = { ...rest, ...(personality ? { personality } : {}), ...(hasNameChange ? { name: nextName } : {}) };
+    await updateBotRecord(bot, { name, personality });
+    const normalizedName = name ? normalizeBotName(name) : "";
+    const hasNameChange = Boolean(normalizedName && normalizedName !== bot.name);
+    const homePatch = { ...rest, ...(personality ? { personality } : {}), ...(hasNameChange ? { name: normalizedName } : {}) };
     if (Object.keys(homePatch).length === 0) return;
     if (!target) {
       // Only what the home keeps needs it: the registry parts above are saved.
@@ -175,38 +176,16 @@ export function BotSettings({
     return <p className="ade-modern-muted">Loading…</p>;
   }, [availableModelIds, bot, bridge, catalogScopeKey, currentEffort, currentModelId, home.label, home.offline, home.resting, home.target, loadingModels, onModelChange, switchingModel, wake, wakeError, waking]);
 
-  const extraSections = useMemo<CtoSettingsExtraSection[]>(() => [
-    {
-      id: "computer",
-      label: "Computer",
-      icon: home.kind === "cloud" ? <Cloud size={15} /> : <Desktop size={15} />,
-      render: () => <ComputerSection bot={bot} home={home} />,
-    },
-    { id: "project", label: "Project", icon: <FolderSimple size={15} />, render: () => <ProjectSection bot={bot} /> },
-    { id: "notifications", label: "Notifications", icon: <Bell size={15} />, render: () => <NotificationsSection bot={bot} /> },
-    {
-      id: "delete",
-      label: "Delete",
-      icon: <Trash size={15} />,
-      danger: true,
-      render: () => <DeleteSection bot={bot} onDeleted={() => navigate("/bots")} />,
-    },
-  ], [bot, home, navigate]);
-
-  const homeBadge = home.offline
-    ? { label: `${home.label} · Offline`, tone: "warn" as const }
-    : home.kind === "cloud"
-      ? { label: home.resting ? `${BRAND.CLOUD_NAME} · Resting` : BRAND.CLOUD_NAME, tone: "cloud" as const }
-      : home.kind === "none"
-        ? { label: "No computer yet", tone: "warn" as const }
-        : { label: home.label, tone: "live" as const };
+  const onDeleted = useCallback(() => navigate("/bots"), [navigate]);
+  const extraSections = useBotWorkspaceExtraSections(bot, home, onDeleted);
+  const homeBadge = botHomeBadgeFor(home);
 
   return (
     <CtoSettingsPage
       bot={bot}
       botHomeBadge={homeBadge}
       name={bot.name}
-      pin={null}
+      pin={projectPin}
       identity={identity}
       sessionId={sessionId}
       currentModelId={currentModelId}
@@ -217,10 +196,14 @@ export function BotSettings({
       loadingModels={loadingModels}
       switchingModel={switchingModel}
       onModelChange={onModelChange}
+      // A read or saved view wins, also when it removed the chain (null).
+      fallbackChain={fallbackView ? fallbackView.fallbackChain : liveSummary?.fallbackChain ?? null}
+      fallbackChainState={fallbackView ? fallbackView.fallbackChainState : liveSummary?.fallbackChainState ?? null}
+      onFallbackChainSaved={setFallbackView}
       onOpenProviderSettings={openProviderSettings}
       onIdentityChange={onIdentityChange}
-      hideFallbackChain
-      initialSection={section ?? "look"}
+      hideFallbackChain={!projectPin}
+      section={section ?? "look"}
       onSectionChange={(next) => navigate(botPath(bot.id, next), { replace: true })}
       extraSections={extraSections}
       paneOverride={paneOverride}
@@ -329,184 +312,5 @@ function RestingPane({
       )}
       {action}
     </div>
-  );
-}
-
-function ComputerSection({ bot, home }: { bot: BotSummary; home: BotHomeView }) {
-  const [moving, setMoving] = useState(false);
-  const tint = botLookTintVar(bot.look);
-  const statusLine = home.kind === "none"
-    ? "Choose a computer so it can start working."
-    : home.offline
-      ? `${home.label} is offline. Move it elsewhere or wait until it comes back.`
-      : home.kind === "cloud"
-        ? (home.resting
-            ? `Resting on ${BRAND.CLOUD_NAME}. Reading stays free; a message wakes it automatically.`
-            : `Running on its own ${BRAND.CLOUD_NAME} computer.`)
-        : `Running locally on ${home.label}.`;
-
-  return (
-    <ModernSection
-      group={CTO_SETTINGS_GROUP}
-      anchor="bot.computer"
-      title="Computer"
-      hint={`Where ${bot.name} runs its chat, tools and routines`}
-    >
-      <div className="ade-bot-computer-card" style={{ "--scout-tint": tint } as React.CSSProperties}>
-        <div className="ade-bot-computer-card-icon" aria-hidden>
-          {home.kind === "cloud" ? <Cloud size={18} weight="duotone" /> : <Desktop size={18} weight="duotone" />}
-        </div>
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2">
-            <span className="truncate text-[13.5px] font-semibold text-fg">
-              {home.kind === "none" ? "No computer yet" : home.label}
-            </span>
-            <span className="ade-bot-pill">
-              {home.offline ? "Offline" : home.kind === "cloud" ? (home.resting ? "Resting" : "Live") : home.kind === "none" ? "Unassigned" : "Connected"}
-            </span>
-          </div>
-          <p className="mt-0.5 text-[12px] text-[var(--kit-text-2)]">{statusLine}</p>
-        </div>
-        <button
-          type="button"
-          className="kit-btn"
-          data-size="sm"
-          onClick={() => setMoving(true)}
-          data-testid="bot-settings-move-button"
-        >
-          <ArrowsLeftRight size={13} weight="bold" />
-          Move…
-        </button>
-      </div>
-      <p className="mt-2.5 text-[11.5px] text-[var(--kit-text-3)]">
-        Moving carries the full conversation, notes, instructions and routines over automatically.
-      </p>
-      {moving ? <BotMoveSheet bot={bot} onClose={() => setMoving(false)} /> : null}
-    </ModernSection>
-  );
-}
-
-function ProjectSection({ bot }: { bot: BotSummary }) {
-  const localDeviceId = useLocalDeviceId();
-  const [error, setError] = useState<string | null>(null);
-  const options = useBotProjectOptions(localDeviceId, bot.project);
-  const selected = options.find((option) => isSameProject(option.note, bot.project))?.key ?? "";
-  const isCto = bot.kind === "cto";
-  const { scout: mainScout } = useProjectMainScout(bot.project);
-  return (
-    <ModernSection group={CTO_SETTINGS_GROUP} anchor="bot.project" title="Project" hint={`The repository ${bot.name} starts lanes in by default`}>
-      <ModernRows>
-        <ModernRow
-          title="Default project"
-          hint={error
-            ? <span style={{ color: "var(--kit-crit)" }}>{error}</span>
-            : isCto ? "A CTO stays with its project. It can still work anywhere you ask." : "Optional. It can still work anywhere you ask."}
-          control={(
-            <select
-              className="kit-input"
-              style={{ width: 220 }}
-              aria-label="Default project"
-              disabled={isCto}
-              value={selected}
-              onChange={(event) => {
-                const note = options.find((option) => option.key === event.target.value)?.note ?? null;
-                setError(null);
-                void writeBotPart({ part: "project", botId: bot.id, value: note }).catch((err) => setError(ipcErrorMessage(err) || "Couldn't save."));
-              }}
-            >
-              <option value="">None</option>
-              {options.map((option) => <option key={option.key} value={option.key}>{option.note.name}</option>)}
-            </select>
-          )}
-        />
-        {bot.project ? (
-          <ModernRow
-            title={`Main ${BRAND.BOT_NOUN}`}
-            hint={`Shows next to Chat and CLI in ${bot.project.name}`}
-            control={(
-              <SettingsToggle
-                label={`Main ${BRAND.BOT_NOUN} of ${bot.project.name}`}
-                checked={mainScout?.id === bot.id}
-                onChange={(next) => {
-                  setError(null);
-                  void setMainScout(bot, next).catch((err) => setError(ipcErrorMessage(err) || "Couldn't save."));
-                }}
-              />
-            )}
-          />
-        ) : null}
-      </ModernRows>
-    </ModernSection>
-  );
-}
-
-function NotificationsSection({ bot }: { bot: BotSummary }) {
-  const [error, setError] = useState<string | null>(null);
-  return (
-    <ModernSection group={CTO_SETTINGS_GROUP} anchor="bot.notifications" title="Notifications">
-      <ModernRows>
-        <ModernRow
-          title="Mute"
-          hint={error ? <span style={{ color: "var(--kit-crit)" }}>{error}</span> : "No sound, push or unread badge. “Needs you” still shows."}
-          control={(
-            <SettingsToggle
-              label={`Mute ${bot.name}`}
-              checked={bot.muted}
-              onChange={(next) => {
-                setError(null);
-                void writeBotPart({ part: "mute", botId: bot.id, value: next }).catch((err) => setError(ipcErrorMessage(err) || "Couldn't save."));
-              }}
-            />
-          )}
-        />
-      </ModernRows>
-    </ModernSection>
-  );
-}
-
-function DeleteSection({ bot, onDeleted }: { bot: BotSummary; onDeleted: () => void }) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const remove = async () => {
-    const confirmed = await confirmDialog({
-      title: `Delete ${bot.name}?`,
-      message: bot.kind === "cto"
-        ? `It leaves every computer, and this project's CTO is not made again. Any ${BRAND.BOT_NOUN} can be the project's main one instead. Its chat and memory stay in the project's own files.`
-        : `Its chat, memory and routines go for good, on every computer.`,
-      confirmLabel: "Delete",
-      cancelLabel: "Keep it",
-      destructive: true,
-    });
-    if (!confirmed) return;
-    setBusy(true);
-    setError(null);
-    const deletedAt = new Date().toISOString();
-    try {
-      const api = window.ade?.bots;
-      if (!api) throw new Error(`This build can't delete ${BRAND.BOTS_NOUN} yet.`);
-      // The record says deleted, and the tombstone (never written over) makes it final.
-      const record = await api.registryWrite({ part: "bot", botId: bot.id, value: botRecordOf(bot, { deletedAt }) });
-      if (!record.ok) throw new Error(record.message ?? "Couldn't delete it.");
-      await writeBotPart({ part: "deleted", botId: bot.id, value: { v: 1, deletedAt } });
-      onDeleted();
-    } catch (err) {
-      setError(ipcErrorMessage(err) || "Couldn't delete it.");
-      setBusy(false);
-    }
-  };
-  return (
-    <ModernSection group={CTO_SETTINGS_GROUP} anchor="bot.delete" title={`Delete ${bot.name}`}>
-      <ModernRows>
-        <ModernRow
-          title={`Delete this ${BRAND.BOT_NOUN}`}
-          hint={error ? <span style={{ color: "var(--kit-crit)" }}>{error}</span> : "Its chat, memory and routines go for good."}
-          control={(
-            <button type="button" className="kit-btn" data-tone="crit" data-size="sm" disabled={busy} onClick={() => void remove()} data-testid="bot-delete-button">
-              <Trash size={12} /> {busy ? "Deleting…" : "Delete"}
-            </button>
-          )}
-        />
-      </ModernRows>
-    </ModernSection>
   );
 }
