@@ -14,6 +14,14 @@ not database sync and not a provider-session migration.
   store, outbox files, `inspectLane` (every source blocker with its fix).
 - `apps/desktop/src/main/services/chat/handoffGitBundle.ts` — opt-in transfer of
   uncommitted and unpushed work.
+- `apps/desktop/src/main/services/chat/crossMachineCarriedWork.ts` — what a move
+  carries beyond history: live PR watches and the person's usage-limit-held
+  messages (packing, capsule checks, starting them on arrival, settling the
+  source); `queuedSteer.ts` holds the queued-message type it shares.
+- `apps/desktop/src/main/services/chat/movedChatForwarding.ts` — the copy a
+  chat left passes reports, scout answers, notices and DAEX's own messages on
+  to the moved chat (`forwardToMovedParent`, `passMessageToMovedChat`), warns
+  when one can't go or never arrived, and keeps forwarding after it is deleted.
 - `apps/desktop/src/main/services/chat/agentChatService.ts` — capsule creation
   and validation, destination preflight and acceptance, fork materialization.
 - `apps/desktop/src/shared/crossMachineHandoff.ts`,
