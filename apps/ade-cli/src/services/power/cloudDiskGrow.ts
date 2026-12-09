@@ -195,7 +195,7 @@ export function createCloudDiskGrower(deps: {
       if (fs.statSync(emergencyReserveFile).size >= EMERGENCY_RESERVE_BYTES) return;
     } catch { /* not present yet */ }
     const space = readDiskSpace(deps.path);
-    if (!space || space.freeBytes < 16 * 1024 * 1024) return;
+    if (!space || space.freeBytes < 1024 * 1024) return;
     try {
       fs.mkdirSync(path.dirname(emergencyReserveFile), { recursive: true });
       fs.writeFileSync(emergencyReserveFile, Buffer.alloc(EMERGENCY_RESERVE_BYTES), { mode: 0o600 });
@@ -494,6 +494,7 @@ export function createCloudDiskGrower(deps: {
     lastCacheClearAt = now();
     try {
       const { freedGb } = await deps.clearCaches();
+      ensureEmergencyReserve();
       const after = measure();
       deps.logger?.info("cloud.disk_caches_auto_cleared", {
         freedGb,

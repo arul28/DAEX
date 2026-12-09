@@ -21,13 +21,15 @@
  * number of workers. No rule keeps state across files, so the split cannot
  * change a result.
  *
- * The npm scripts pass --max-old-space-size=8192, like `npm run lint`.
+ * The npm scripts launch via `scripts/run-node-sized.mjs` (RAM-scaled heap),
+ * like `npm run lint`.
  */
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
+import { effectiveTotalMemMb, readLinuxSwapTotalMb } from "../../../scripts/run-node-sized.mjs";
 
 export const RATCHET_RULE_PREFIX = "ade-ui/";
 // The same files as `eslint "src/**/*.{ts,tsx}"`: every .ts/.tsx under src
@@ -173,8 +175,16 @@ function partitionBySize(files, count) {
   return groups.map((group) => group.files).filter((group) => group.length > 0);
 }
 
+/** Bounded per-batch file count so concurrent ESLint workers never exhaust open-file limits (`EMFILE`). */
+const LINT_BATCH_SIZE = 128;
+
 async function lintFileList(files, eslint = null) {
-  return (eslint ?? (await createESLint()).eslint).lintFiles(files);
+  const runner = eslint ?? (await createESLint()).eslint;
+  const results = [];
+  for (let i = 0; i < files.length; i += LINT_BATCH_SIZE) {
+    results.push(...(await runner.lintFiles(files.slice(i, i + LINT_BATCH_SIZE))));
+  }
+  return results;
 }
 
 function lintInWorker(files) {
@@ -208,16 +218,11 @@ async function main() {
   const started = Date.now();
   const { ESLint, eslint } = await createESLint();
   const files = await listLintFiles(eslint);
-  const totalMemGb = os.totalmem() / 1024 ** 3;
-  let swapGb = 0;
-  if (process.platform === "linux") {
-    try {
-      const m = /^SwapTotal:\s+(\d+)\s+kB$/m.exec(fs.readFileSync("/proc/meminfo", "utf8"));
-      if (m) swapGb = Number(m[1]) / (1024 * 1024);
-    } catch { /* ignore */ }
-  }
-  // Each worker holds ~1 GB plus the main thread (~1 GB) and OS/brain headroom (~1.5 GB).
-  const maxWorkersByMem = Math.max(1, Math.floor((totalMemGb + swapGb * 0.5 - 2.5) / 1.4));
+  const totalMemGb = effectiveTotalMemMb() / 1024;
+  const swapGb = readLinuxSwapTotalMb() / 1024;
+  // Each ESLint worker thread creates its own V8 isolate + TS parser (~2.2 GB),
+  // on top of the main thread, brain, agent CLI, and OS (~3.5 GB base headroom).
+  const maxWorkersByMem = Math.max(1, Math.floor((totalMemGb + swapGb * 0.5 - 3.5) / 2.2));
   const workers = Math.max(1, Math.min(os.availableParallelism(), MAX_WORKERS, maxWorkersByMem, files.length));
   const results = await lintAll(files, workers, eslint);
   const seconds = ((Date.now() - started) / 1000).toFixed(1);

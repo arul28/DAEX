@@ -42,6 +42,7 @@ import {
   type JobContext,
   type JobRow,
   type StepResult,
+  tryExecIfRunning,
 } from "./jobs";
 import { machineLaunchMinVersion, readLaunch, startMachineLaunch } from "./launches";
 import { deleteBackupsWithComputer } from "./laneBackups";
@@ -379,17 +380,6 @@ async function tryExec(ctx: JobContext, instanceId: string, command: string, tim
     logCloud("cloud.move_exec_failed", { instanceId, code: error instanceof CloudProviderError ? error.code : "unknown" });
     return null;
   }
-}
-
-/** Runs a cleanup command only when the source is still running, so releasing an expiring hold/pause never wakes a sleeping box. */
-async function tryExecIfRunning(ctx: JobContext, instanceId: string, command: string, timeoutMs: number): Promise<{ exitCode: number; stdout: string } | null> {
-  try {
-    const live = await ctx.provider.getInstance(instanceId);
-    if (live.status !== "running") return null;
-  } catch {
-    return null;
-  }
-  return await tryExec(ctx, instanceId, command, timeoutMs);
 }
 
 /** The old computer's hold on sleep and its mark as moving, from the making on: both expire by themselves. */
@@ -786,7 +776,7 @@ async function undoMove(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<bo
     // A mark this misses (the computer was asleep) expires as the hold does; meanwhile a refused send goes
     // to the queue, which no longer holds it, and the computer sends it from there.
     const unpause = facts.pausedAt != null ? `${MOVE_UNPAUSE_COMMAND}\n` : "";
-    await tryExecIfRunning(ctx, job.source_instance_id, `${unpause}${releaseSourceCommand()}`, SHORT_EXEC_MS);
+    await tryExecIfRunning(ctx, job.source_instance_id, `${unpause}${releaseSourceCommand()}`, SHORT_EXEC_MS, "cloud.move_exec_failed");
   }
   let targetId = job.target_instance_id;
   if (job.target_launch_id) {

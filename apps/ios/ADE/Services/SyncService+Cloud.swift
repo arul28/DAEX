@@ -994,6 +994,21 @@ extension SyncService {
     ) ?? false
   }
 
+  /// Whether `fleetKey` names a resting DAEX Cloud computer that is not live
+  /// and not actively waking. Shared across `SyncService`, `MachineFleet`, and
+  /// resting-row checks so all surfaces agree.
+  func isCloudFleetMachineResting(_ fleetKey: String) -> Bool {
+    guard isCloudFleetKey(fleetKey),
+          !wakingCloudMachineKeys.contains(fleetKey),
+          !(fleetKey == focusedMachineKey && connectionState == .connected),
+          machineFleet?.isLive(fleetKey) != true
+    else { return false }
+    if let instance = cloudServerInstance(fleetKey: fleetKey) {
+      return instance.isResting || instance.isGone
+    }
+    return cloudServerReadFinished && !cloudServerLastReadFailed
+  }
+
   /// Whether `accountMachineKey` names a DAEX Cloud computer that is currently
   /// at rest (asleep, stopped, or deleted) with no live link on this phone.
   func isCloudMachineResting(accountMachineKey: String) -> Bool {
@@ -1005,6 +1020,10 @@ extension SyncService {
     if let instance = cloudServerInstances.first(where: { $0.machineKey?.lowercased() == key }) {
       return instance.isResting || instance.isGone
     }
+    if cloudSavedChats.contains(where: { $0.machineKey.lowercased() == key && $0.computer?.isDeleted == true }) {
+      return true
+    }
+    guard cloudServerReadFinished && !cloudServerLastReadFailed else { return false }
     if isADECloudMachineKey(key) || isCloudFleetKey(fleetKey) { return true }
     if cloudSavedChats.contains(where: { $0.machineKey.lowercased() == key }) { return true }
     return false
@@ -1017,7 +1036,7 @@ extension SyncService {
 enum CloudWakeReason: String, Equatable {
   case userMessage = "user_message"
   case userButton = "user_button"
-  case userAction = "user_action"
+  case userCommand = "user_command"
 }
 
 // MARK: - ADE Cloud straight from the account server
@@ -1680,7 +1699,7 @@ extension SyncService {
     chatId: String?,
     origin: String?,
     wake: Bool = false,
-    wakeReason: CloudWakeReason = .userAction,
+    wakeReason: CloudWakeReason = .userCommand,
     onPhase: @escaping @MainActor (CloudLaunchConnectPhase) -> Void = { _ in }
   ) async -> CloudLaunchConnectOutcome {
     onPhase(.reading)

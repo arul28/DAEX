@@ -961,10 +961,17 @@ struct CloudServerClient {
   }
 
   /// Runs a shell command on the computer (`POST /cloud/instances/:id/exec`),
-  /// as the desktop does for a lane's push and save. A sleeping computer
-  /// wakes for it (that uses hours, and is refused at 0 hours).
-  func exec(instanceId: String, command: String, timeoutMs: Int) async throws -> CloudExecResult {
-    let body = try JSONSerialization.data(withJSONObject: ["command": command, "timeoutMs": timeoutMs])
+  /// as the desktop does for a lane's push and save. Pass `onlyIfRunning: true`
+  /// so a computer that just went to sleep returns 409 instead of waking.
+  func exec(
+    instanceId: String,
+    command: String,
+    timeoutMs: Int,
+    onlyIfRunning: Bool = false
+  ) async throws -> CloudExecResult {
+    var payload: [String: Any] = ["command": command, "timeoutMs": timeoutMs]
+    if onlyIfRunning { payload["onlyIfRunning"] = true }
+    let body = try JSONSerialization.data(withJSONObject: payload)
     return try decode(
       CloudExecResult.self,
       from: try await send("POST", "cloud/instances/\(segment(instanceId))/exec", body: body, timeout: TimeInterval(timeoutMs) / 1000 + 10)
@@ -1678,7 +1685,11 @@ extension CloudServerClient {
       // Stops what still runs and writes the saved chat copy, so the chats
       // read the same while the computer restarts. A save that fails goes on:
       // the person chose to restart now.
-      _ = try? await exec(instanceId: instanceId, command: cloudPrepareStopCommand, timeoutMs: 90_000)
+      do {
+        _ = try await exec(instanceId: instanceId, command: cloudPrepareStopCommand, timeoutMs: 90_000, onlyIfRunning: true)
+      } catch {
+        CrashReporting.capture(error, context: ["area": "cloud.change_size_prepare_stop"])
+      }
     }
     do {
       var status = try await resize(instanceId: instanceId, cpu: tier.cpu, memoryGb: tier.memoryGb)
@@ -1710,11 +1721,17 @@ extension CloudServerClient {
     }
     if let disk = box.resources?.disk, Double(toGb) <= disk { return fail("Its disk is already \(cloudGbText(disk)) GB.") }
     let wasAwake = box.status == "running"
+    let growId = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16))
     if wasAwake {
       // Saves the chats and notes the restart as a disk grow, so running turns
       // continue after it (an older DAEX there stops them, as before).
       do {
-        let ran = try await exec(instanceId: instanceId, command: cloudDiskGrowPrepareCommand(gb: toGb, growId: UUID().uuidString), timeoutMs: 90_000)
+        let ran = try await exec(
+          instanceId: instanceId,
+          command: cloudDiskGrowPrepareCommand(gb: toGb, growId: growId),
+          timeoutMs: 90_000,
+          onlyIfRunning: true
+        )
         if ran.exitCode != 0 {
           CrashReporting.breadcrumb("cloud.disk_grow", message: "prepare_failed", data: ["exitCode": "\(ran.exitCode)"])
         }
@@ -1739,6 +1756,14 @@ extension CloudServerClient {
         ? "Its disk is \(toGb) GB now."
         : "Growing its disk to \(toGb) GB. It is back in a few minutes.")
     } catch {
+      if wasAwake {
+        let clearCmd = #"f="$ADE_HOME/cloud/disk-grow.json"; grep -q '"jobId":"\#(growId)"' "$f" 2>/dev/null && rm -f "$f"; true"#
+        do {
+          _ = try await exec(instanceId: instanceId, command: clearCmd, timeoutMs: 20_000, onlyIfRunning: true)
+        } catch {
+          CrashReporting.capture(error, context: ["area": "cloud.grow_disk_clear_note"])
+        }
+      }
       return fail(cloudServerFailureMessage(error))
     }
   }
@@ -1754,7 +1779,7 @@ extension CloudServerClient {
       } else if try await instance(instanceId).status != "running" {
         return CloudComputerOutcome(ok: false, message: "It went to sleep, so nothing was cleared. Wake it first.")
       }
-      let ran = try await exec(instanceId: instanceId, command: cloudClearCachesCommand, timeoutMs: 5 * 60_000)
+      let ran = try await exec(instanceId: instanceId, command: cloudClearCachesCommand, timeoutMs: 5 * 60_000, onlyIfRunning: !wake)
       guard ran.exitCode == 0 else { return CloudComputerOutcome(ok: false, message: "\(Brand.name) couldn't clear this computer's caches. Try again.") }
       let line = ran.stdout.split(separator: "\n").last.map(String.init) ?? ""
       let sizes = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any]

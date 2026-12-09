@@ -27,13 +27,39 @@
 import fs from "node:fs";
 import path from "node:path";
 import { isAdeCloudComputer, isAdeCloudMac } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
-import { BOTS_CALL_READ_METHODS } from "../../../../desktop/src/main/services/adeActions/actionPolicy";
+import { BOTS_CALL_NON_WAKING_METHODS } from "../../../../desktop/src/main/services/adeActions/actionPolicy";
 import { actionWakesCloudComputer } from "../../../../desktop/src/shared/adeActionAccess";
 import { CLOUD_MAC_WAKE_LEAD_MS, CLOUD_WAKE_LEAD_MS } from "../../../../account-directory/src/cloud/contract";
 import { cloudFreezeRefusal, freezeCloudComputerForIdleSleep, liftCloudIdleSleepFreeze } from "./cloudDeleteFreeze";
 
 /** Busy reason while the cross-scope outbox is actively delivering a child or scout completion. */
 export const CLOUD_OUTBOX_DELIVERY_BUSY_REASON = "outbox_delivery";
+
+/**
+ * Reasons that cleanly resume across a `disk_grow` restart (`chatAutoResume.ts`),
+ * plus passive `in_use` / `chat_messages` so a user messaging an exhausted box
+ * does not starve its own recovery grow. Un-resumable work (interactive terminals,
+ * lane setups, moves/copies, or chats waiting on a person's approval card) still
+ * blocks an automatic restart.
+ */
+const RESUMABLE_ON_EXHAUSTED_DISK_GROW: ReadonlySet<string> = new Set([
+  "chat",
+  "agent_cli",
+  "in_use",
+  "chat_messages",
+  "disk_grow_command",
+]);
+
+const CACHE_PRUNE_BLOCKING_REASONS: ReadonlySet<string> = new Set([
+  "terminal",
+  "shell_agent_cli",
+  "setup",
+  "lane_setup",
+  "move",
+  "copy",
+  "first_clone",
+  "lane_launch",
+]);
 
 /** One ping a minute: a 5-minute timeout (the provider's shortest) survives four missed pings. */
 export const CLOUD_KEEP_AWAKE_INTERVAL_MS = 60_000;
@@ -256,16 +282,7 @@ export function cloudRemoteUseKind(domain: string | null | undefined, action: st
     const method = args && typeof args === "object" && typeof (args as { method?: unknown }).method === "string"
       ? (args as { method: string }).method.trim()
       : "";
-    if (!method) return null;
-    if ((BOTS_CALL_READ_METHODS as readonly string[]).includes(method)) return null;
-    if (
-      method === "ensureSession"
-      || method === "chat.interrupt"
-      || method === "chat.dismissPendingInput"
-      || method === "chat.saveTempAttachment"
-      || method === "chat.warmupModel"
-      || method === "chat.prewarmDraft"
-    ) return null;
+    if (!method || BOTS_CALL_NON_WAKING_METHODS.has(method)) return null;
     return "work";
   }
   // Only active interaction inside a live interactive stream keeps an awake computer awake.
@@ -1089,34 +1106,9 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
   };
 
   /**
-   * Reasons that cleanly resume across a `disk_grow` restart (`chatAutoResume.ts`),
-   * plus passive `in_use` / `chat_messages` so a user messaging an exhausted box
-   * does not starve its own recovery grow. Un-resumable work (interactive terminals,
-   * lane setups, moves/copies, or chats waiting on a person's approval card) still
-   * blocks an automatic restart.
-   */
-  const RESUMABLE_ON_EXHAUSTED_DISK_GROW = new Set([
-    "chat",
-    "agent_cli",
-    "in_use",
-    "chat_messages",
-    "disk_grow_command",
-  ]);
-  const CACHE_PRUNE_BLOCKING_REASONS = new Set([
-    "terminal",
-    "shell_agent_cli",
-    "setup",
-    "lane_setup",
-    "move",
-    "copy",
-    "first_clone",
-    "lane_launch",
-  ]);
-
-  /**
    * The early grow (`diskGrowUrgency` / `diskGrowDueNow`):
-   * - At `"critical"` (<= 10% free): grows once only `in_use`/`chat_messages`/idle
-   *   holds and nobody interacted in the last {@link CLOUD_EARLY_GROW_QUIET_MS}.
+   * - At `"critical"` (<= 10% free): grows once only idle/`in_use` holds and
+   *   nobody interacted in the last {@link CLOUD_EARLY_GROW_QUIET_MS}.
    * - At `"exhausted"` (<= 5% free, where turns are blocked or ENOSPC is imminent):
    *   grows even while auto-resumable chats/agent CLIs or active typing are present
    *   so a busy agent never deadlocks waiting for "nothing running".
@@ -1128,14 +1120,12 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
     if (urgency === "none") return false;
     const exhausted = urgency === "exhausted";
     if (state.waitingOnPerson) return false;
+    const quiet = (): boolean => lastUseAt == null || now() - lastUseAt >= CLOUD_EARLY_GROW_QUIET_MS;
     if (exhausted) {
       if (!state.reasons.every((reason) => RESUMABLE_ON_EXHAUSTED_DISK_GROW.has(reason))) return false;
     } else {
-      if (!state.reasons.every((reason) => reason === "in_use" || reason === "chat_messages")) return false;
-      const quiet = (): boolean => lastUseAt == null || now() - lastUseAt >= CLOUD_EARLY_GROW_QUIET_MS;
-      if (!quiet()) return false;
+      if (!state.reasons.every((reason) => reason === "in_use") || !quiet()) return false;
     }
-    const quiet = (): boolean => lastUseAt == null || now() - lastUseAt >= CLOUD_EARLY_GROW_QUIET_MS;
     const stillSafeToGrow = async (): Promise<boolean> => {
       if (!exhausted && (usedSinceTick || !quiet())) return false;
       try {
@@ -1268,11 +1258,12 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
         }
       }
       emitIdleFacts();
-      if (
-        !freeze
-        && options.pruneDiskCachesIfNeeded
-        && !state.reasons.some((reason) => CACHE_PRUNE_BLOCKING_REASONS.has(reason))
-      ) {
+      const pruneUrgency = options.diskGrowUrgency?.() ?? (options.diskGrowDueNow?.() ? "critical" : "none");
+      const canPruneDiskCaches = !state.reasons.some((reason) =>
+        CACHE_PRUNE_BLOCKING_REASONS.has(reason)
+        || (pruneUrgency !== "exhausted" && (reason === "chat" || reason === "agent_cli")),
+      );
+      if (!freeze && options.pruneDiskCachesIfNeeded && canPruneDiskCaches) {
         await options.pruneDiskCachesIfNeeded().catch((error: unknown) => {
           options.logger?.warn("cloud.disk_cache_prune_failed", { error: error instanceof Error ? error.message : String(error) });
         });

@@ -935,6 +935,24 @@ final class DeepLinkRouter {
   /// machine: once it does (at most 5 s), the chat opens there the way an
   /// outside link to another machine's chat does. Otherwise Work opens it on
   /// the chat's account project, as Activity's kept-lane open does.
+  /// Minimal read-only project summary for opening a resting cloud scope when
+  /// the account project list hasn't mapped this repository yet.
+  private static func restingCloudProjectSummary(id: String, origin: String?, fallbackName: String) -> MobileProjectSummary {
+    let parts = origin?.split(separator: "/").map(String.init) ?? []
+    let name = parts.last ?? fallbackName
+    return MobileProjectSummary(
+      id: id,
+      displayName: name,
+      rootPath: nil,
+      repoOwner: parts.count >= 3 ? parts[parts.count - 2] : nil,
+      repoName: parts.count >= 3 ? parts[parts.count - 1] : nil,
+      defaultBaseRef: nil,
+      laneCount: 0,
+      isAvailable: true,
+      isCached: true
+    )
+  }
+
   private func openSavedChatCopy(_ copy: CloudSavedChatRow, laneId: String, sync: SyncService) async {
     let request = WorkSessionNavigationRequest(
       sessionId: copy.chatId,
@@ -957,20 +975,10 @@ final class DeepLinkRouter {
       if !store.hasList { await store.refresh() }
       guard !Task.isCancelled else { return }
       guard let accountProject = savedChatAccountProject(copy.projectKey, in: store.liveProjects) else {
-        let name = copy.projectKey?.split(separator: "/").last.map(String.init) ?? "Saved chat"
-        let parts = copy.projectKey?.split(separator: "/").map(String.init) ?? []
-        let repoOwner = parts.count >= 3 ? parts[parts.count - 2] : nil
-        let repoName = parts.count >= 3 ? parts[parts.count - 1] : nil
-        let summary = MobileProjectSummary(
+        let summary = Self.restingCloudProjectSummary(
           id: copy.projectId ?? copy.projectKey ?? copy.chatId,
-          displayName: name,
-          rootPath: nil,
-          repoOwner: repoOwner,
-          repoName: repoName,
-          defaultBaseRef: nil,
-          laneCount: 0,
-          isAvailable: true,
-          isCached: true
+          origin: copy.projectKey,
+          fallbackName: "Saved chat"
         )
         sync.openRestingCloudProjectScope(summary, origin: copy.projectKey)
         KeptCloudLane.openChat(copy, laneId: laneId, sync: sync)
@@ -1070,18 +1078,10 @@ final class DeepLinkRouter {
         }
       }
       if let instanceOrigin {
-        let parts = instanceOrigin.split(separator: "/").map(String.init)
-        let name = parts.last ?? "Project"
-        let summary = MobileProjectSummary(
+        let summary = Self.restingCloudProjectSummary(
           id: ownership.projectId,
-          displayName: name,
-          rootPath: nil,
-          repoOwner: parts.count >= 3 ? parts[parts.count - 2] : nil,
-          repoName: parts.count >= 3 ? parts[parts.count - 1] : nil,
-          defaultBaseRef: nil,
-          laneCount: 0,
-          isAvailable: true,
-          isCached: true
+          origin: instanceOrigin,
+          fallbackName: "Project"
         )
         sync.openRestingCloudProjectScope(summary, origin: instanceOrigin)
         open(summary)

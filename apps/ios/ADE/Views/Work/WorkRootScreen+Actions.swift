@@ -1092,8 +1092,7 @@ extension WorkRootListScreen {
       return copy
     }
     guard let parsed = workParseRemoteLaneId(laneId),
-          syncService.isCloudFleetKey(parsed.machineKey),
-          syncService.machineFleet?.isLive(parsed.machineKey) != true
+          syncService.isCloudFleetMachineResting(parsed.machineKey)
     else { return nil }
     // Only CLI / shell rows (chats open their saved transcript directly).
     if let session, isChatSession(session) { return nil }

@@ -1,5 +1,5 @@
 import { sameRepositoryNow } from "../../state/accountProjectListStore";
-import { adeCloudLaneComputerForMachine, isAdeCloudComputer } from "../../state/adeCloudLaneIndex";
+import { isRestingAdeCloudMachine } from "../../state/adeCloudLaneIndex";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { useLaneShareHomeRows } from "../laneShare/guest/LaneShareHomeRows";
 import { useNavigate } from "react-router-dom";
@@ -352,13 +352,7 @@ export function ProjectWelcomePage() {
       const machine = webMachineByKey.get(machineKey);
       setRowError(null);
       const accountMachineKey = machine?.accountMachine?.machineKey ?? machineKey;
-      const cloudLane = adeCloudLaneComputerForMachine({ machineKey: accountMachineKey });
-      const restingCloud = Boolean(
-        machine && (
-          (cloudLane && cloudLane.state !== "running")
-          || (machine.status === "offline" && isAdeCloudComputer({ machineKey: accountMachineKey }))
-        ),
-      );
+      const restingCloud = Boolean(machine && isRestingAdeCloudMachine(accountMachineKey, machine.status === "offline"));
       if (!machine || restingCloud) {
         // The row of an open tab or a resting DAEX Cloud computer opens through
         // `switchRemoteProject` -> resting account-answered tab, never waking it.

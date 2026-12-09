@@ -212,7 +212,7 @@ export async function wakeCloudMachineForUse(
   }
   const reason: CloudWakeReason = options.reason ?? (options.adProof ? "user_message" : options.cause === "machine_call" ? "agent_work" : "user_command");
   try {
-    await wakeThroughTransition(client, instance.id, now, { adProof: options.adProof ?? undefined, cause: options.cause, reason });
+    await wakeThroughTransition(client, instance.id, now, { adProof: options.adProof ?? undefined, cause: options.cause });
   } catch (error) {
     // Hours, disk, a block, too many awake, a delete under way: every refusal
     // carries the server's code and sentence, and the caller shows the sentence.

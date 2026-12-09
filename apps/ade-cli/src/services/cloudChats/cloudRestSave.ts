@@ -537,10 +537,12 @@ const TOPIC_ID = /^[A-Za-z0-9_.:-]{1,200}$/;
 export function eventWakeSubscriptions(
   runtimes: readonly AdeRuntime[],
   userId: string | null,
-): { topics: string[]; filters: Record<string, RoutineEventFilter[]> } {
+  logger?: { warn(event: string, meta?: Record<string, unknown>): void } | null,
+): { topics: string[]; filters: Record<string, RoutineEventFilter[]>; rulesReadFailed?: boolean } {
   const topics = new Set<string>();
   const topicFilters = new Map<string, RoutineEventFilter[] | "unfiltered">();
   const ownUser = userId && TOPIC_ID.test(userId) ? userId : null;
+  let rulesReadFailed = false;
 
   const recordFilters = (topic: string, triggers: ReadonlyArray<Parameters<typeof routineEventFilterFromTrigger>[0]>) => {
     const existing = topicFilters.get(topic);
@@ -571,7 +573,12 @@ export function eventWakeSubscriptions(
     try {
       const rawRules = runtime.automationService?.listRules?.() ?? runtime.automationService?.list?.() ?? [];
       enabledLocalRules = rawRules.filter((rule) => rule.enabled !== false && rule.runsHere !== false);
-    } catch {
+    } catch (error) {
+      rulesReadFailed = true;
+      logger?.warn("cloud.rest_save_rules_read_failed", {
+        projectId: runtime.projectId,
+        error: error instanceof Error ? error.message : String(error),
+      });
       enabledLocalRules = [];
     }
 
@@ -634,7 +641,7 @@ export function eventWakeSubscriptions(
       filters[topic] = entry;
     }
   }
-  return { topics: sortedTopics, filters };
+  return { topics: sortedTopics, filters, ...(rulesReadFailed ? { rulesReadFailed: true } : {}) };
 }
 
 /** Sorted topic names only, kept for callers and tests that inspect the topic list. */
@@ -1128,10 +1135,11 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
     if (proof.counts.sent > 0) report.proofs = proof.counts.sent;
     // 5. The events that wake this computer at rest: a Linear workspace or webhook a rule here acts on.
     if (idle()) {
-      const { topics, filters } = eventWakeSubscriptions(runtimes, deps.accountUserId());
+      const { topics, filters, rulesReadFailed } = eventWakeSubscriptions(runtimes, deps.accountUserId(), deps.logger);
       const digest = JSON.stringify({ topics, filters });
       const same = state.eventWakesDigest === digest;
-      if (!same) {
+      // If any runtime's rules failed to read, keep the server's last good subscriptions instead of wiping them.
+      if (!same && !rulesReadFailed) {
         try {
           // An older server (null) has no event wakes: it is not asked again for the same list.
           await api.putEventWakes(instanceId, topics, filters);

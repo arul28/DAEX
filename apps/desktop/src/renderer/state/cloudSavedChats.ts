@@ -489,9 +489,6 @@ const QUEUE_CARRIED_UPDATE_KEYS: ReadonlySet<string> = new Set([
   "reasoningEffort",
   "fastMode",
   "fastTier",
-  "codexDaybreak",
-  "cursorCloudServiceTier",
-  "autoContinueAtUsageLimit",
   ...CONTROL_FIELDS,
 ]);
 
@@ -1154,12 +1151,8 @@ export function withSavedChatReads(
         && (isSavedChatsMachineId(location.machineId) || isCloudConnectionTarget(location.machineId));
       // Settings that go with a send to a resting DAEX Cloud chat (the model,
       // effort, Fast, preset, agent controls): the next send from this window
-      // carries them, so this call never wakes the computer.
-      if (isRestingCloud && reach?.queueSend && updateCarriedByQueue(args)) {
-        notePicks(location.chatId, args);
-        return savedChatSessionAfterPick(location);
-      }
-      // Metadata/settings updates on a resting cloud chat must NEVER wake the computer.
+      // carries them, so metadata/settings updates on a resting cloud chat
+      // NEVER wake the computer.
       if (isRestingCloud) {
         if (updateCarriedByQueue(args)) {
           notePicks(location.chatId, args);

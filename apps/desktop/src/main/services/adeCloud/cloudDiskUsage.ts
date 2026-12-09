@@ -67,11 +67,10 @@ function leftOut(part: string): (error: unknown) => string {
 /** Folders inside a cache that a tool doesn't fetch again by itself (a browser download): never cleared. */
 const KEEP_IN_CACHES = new Set(["ms-playwright", "puppeteer", "ade"]);
 
-/** The caches ADE may clear: rebuilt on next use, never work. Relative to the home folder. */
+/** The caches ADE may clear: rebuilt on next use, never work or active npx tools. Relative to the home folder. */
 const CLOUD_CLEARABLE_CACHES: readonly string[] = [
   ".cache",
   ".npm/_cacache",
-  ".npm/_npx",
   ".local/share/pnpm/store",
   ".pnpm-store",
   ".bun/install/cache",
@@ -248,10 +247,23 @@ export async function clearCloudDiskCaches(input: { home?: string; run?: Run } =
   for (const folder of CLOUD_CLEARABLE_CACHES) {
     const full = path.join(home, folder);
     // Only inside the home folder, and never a link out of it.
-    if (!full.startsWith(`${home}${path.sep}`) || !exists(full) || fs.lstatSync(full).isSymbolicLink()) continue;
-    for (const entry of fs.readdirSync(full)) {
+    if (!full.startsWith(`${home}${path.sep}`)) continue;
+    let stat: fs.Stats;
+    try {
+      stat = await fs.promises.lstat(full);
+    } catch {
+      continue;
+    }
+    if (stat.isSymbolicLink() || !stat.isDirectory()) continue;
+    let entries: string[];
+    try {
+      entries = await fs.promises.readdir(full);
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
       if (KEEP_IN_CACHES.has(entry)) continue;
-      fs.rmSync(path.join(full, entry), { recursive: true, force: true });
+      await fs.promises.rm(path.join(full, entry), { recursive: true, force: true });
     }
   }
   await run("docker", ["builder", "prune", "--force"]).catch(leftOut("docker builder prune"));

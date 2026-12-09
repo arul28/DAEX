@@ -12,6 +12,7 @@ import { computerIsDown, useCloudComputer } from "../remoteTargets/useCloudCompu
 import { Banner } from "../ui/notice";
 import { useNativeToolFeeds } from "./NativeToolFeedsContext";
 import { BRAND } from "../../../shared/brand";
+import { captureError } from "../../../shared/sentry/capture";
 import { savedAgoLabel } from "../../lib/adeCloudAccountRead";
 import {
   CloudFreeGithubHold,
@@ -193,18 +194,19 @@ function RestingCloudToolSavedPreview({
   tool,
   pin,
   box,
+  laneMeta,
   machineKey,
   laneId,
 }: {
   tool: string;
   pin: OpenProjectBinding | null | undefined;
   box: CloudMachine;
+  laneMeta: CloudLaneMachine["lane"] | null;
   machineKey: string | null;
   laneId: string | null;
 }): JSX.Element | null {
   const bound = useAppStore((state) => state.projectBinding ?? null);
   const effectivePin = effectiveRuntimeBinding(pin, bound);
-  const laneMeta = (box as CloudLaneMachine).lane ?? null;
   const origin =
     (pin?.kind === "remote" ? pin.gitOriginUrl ?? null : null)
     ?? laneMeta?.projectOrigin
@@ -216,51 +218,75 @@ function RestingCloudToolSavedPreview({
   const isGitOrFiles = isGit || isFiles;
   const isTerminal = tool === "terminal";
 
+  const [retryCount, setRetryCount] = useState(0);
   const [gitState, setGitState] = useState<{
     loading: boolean;
+    error: boolean;
     summary: CloudGitSummary | CloudGitSummaryCounts | null;
     changed: CloudGitChangedFile[];
     commits: GitCommitSummary[];
     repoFiles: string[];
     repoFilesTruncated: boolean;
-  }>({ loading: false, summary: null, changed: [], commits: [], repoFiles: [], repoFilesTruncated: false });
+  }>({ loading: false, error: false, summary: null, changed: [], commits: [], repoFiles: [], repoFilesTruncated: false });
   const [fileFilter, setFileFilter] = useState("");
 
   const [termState, setTermState] = useState<{
     loading: boolean;
+    error: boolean;
     sessions: CloudSessionRow[];
     selectedId: string | null;
     text: string | null;
     textLoading: boolean;
-  }>({ loading: false, sessions: [], selectedId: null, text: null, textLoading: false });
+    textError: boolean;
+  }>({ loading: false, error: false, sessions: [], selectedId: null, text: null, textLoading: false, textError: false });
 
   useEffect(() => {
     if (!isGitOrFiles || !laneId) return;
     let cancelled = false;
-    setGitState({ loading: true, summary: null, changed: [], commits: [], repoFiles: [], repoFilesTruncated: false });
+    setGitState({ loading: true, error: false, summary: null, changed: [], commits: [], repoFiles: [], repoFilesTruncated: false });
     const accountCall = window.ade?.adeCloud?.accountCall;
     const overviewFn = window.ade?.adeCloud?.projectOverview;
+    let readFailed = false;
+    const noteReadError = (step: string, error: unknown) => {
+      readFailed = true;
+      captureError(error, { level: "warning", handled: true, fingerprint: ["cloud-tool-resting", step] });
+    };
 
-    // Direct zero-wake saved Git summary (includes changed files with +added / -removed).
-    const directSummaryRead: Promise<CloudGitSummary | null> = machineKey && typeof accountCall === "function"
-      ? accountCall({ call: "gitSummary", machineKey, laneId })
-          .then((answer) => (answer?.ok ? answer.result ?? null : null))
-          .catch(() => null)
-      : Promise.resolve(null);
-
-    const overviewSummaryRead: Promise<CloudGitSummaryCounts | null> = origin && typeof overviewFn === "function"
-      ? overviewFn({ origin })
-          .then((overview) =>
+    // Direct zero-wake saved Git summary (includes changed files with +added / -removed);
+    // fall back to `projectOverview` only when `gitSummary` is unavailable or returns null.
+    const summaryRead: Promise<{ direct: CloudGitSummary | null; fallback: CloudGitSummaryCounts | null }> = (async () => {
+      let direct: CloudGitSummary | null = null;
+      if (machineKey && typeof accountCall === "function") {
+        try {
+          const answer = await accountCall({ call: "gitSummary", machineKey, laneId });
+          if (answer?.ok) direct = answer.result ?? null;
+        } catch (error) {
+          noteReadError("git-summary", error);
+        }
+      }
+      if (direct) return { direct, fallback: null };
+      if (origin && typeof overviewFn === "function") {
+        try {
+          const overview = await overviewFn({ origin });
+          const fallback =
             overview?.git.find((entry) => entry.laneId === laneId && (!machineKey || entry.machineKey === machineKey))
             ?? overview?.git.find((entry) => entry.laneId === laneId)
-            ?? null)
-          .catch(() => null)
-      : Promise.resolve(null);
+            ?? null;
+          return { direct: null, fallback };
+        } catch (error) {
+          noteReadError("project-overview", error);
+        }
+      }
+      return { direct: null, fallback: null };
+    })();
 
     // Only call diff/git IPC when the pin is account-answered so it never dials a sleeping computer.
     const accountPin = effectivePin && isAccountAnsweredPin(effectivePin) ? effectivePin : null;
     const commitsRead: Promise<GitCommitSummary[]> = isGit && accountPin && window.ade?.git?.listRecentCommits
-      ? window.ade.git.listRecentCommits({ laneId, limit: 8 }, accountPin).catch(() => [])
+      ? window.ade.git.listRecentCommits({ laneId, limit: 8 }, accountPin).catch((error: unknown) => {
+          noteReadError("recent-commits", error);
+          return [];
+        })
       : Promise.resolve([]);
 
     // Saved file tree index from the resting lane's mention snapshot (zero wake).
@@ -268,23 +294,27 @@ function RestingCloudToolSavedPreview({
       isFiles && machineKey && origin && typeof accountCall === "function"
         ? accountCall({ call: "mentionSnapshot", machineKey, projectKey: origin, laneId })
             .then((answer) => {
-              if (!answer?.ok || !answer.result || "unchanged" in answer.result && answer.result.unchanged) {
+              if (!answer?.ok || !answer.result || ("unchanged" in answer.result && answer.result.unchanged)) {
                 return { files: [], truncated: false };
               }
               const snap = "snapshot" in answer.result ? answer.result.snapshot : null;
               const entry = snap?.files?.[laneId] ?? (snap?.files ? Object.values(snap.files)[0] : undefined);
               return { files: entry?.files ?? [], truncated: Boolean(entry?.truncated) };
             })
-            .catch(() => ({ files: [], truncated: false }))
+            .catch((error: unknown) => {
+              noteReadError("mention-snapshot", error);
+              return { files: [], truncated: false };
+            })
         : Promise.resolve({ files: [], truncated: false });
 
-    void Promise.all([directSummaryRead, overviewSummaryRead, commitsRead, mentionFilesRead]).then(
-      ([directSummary, overviewSummary, commits, mentionFiles]) => {
+    void Promise.all([summaryRead, commitsRead, mentionFilesRead]).then(
+      ([{ direct, fallback }, commits, mentionFiles]) => {
         if (cancelled) return;
-        const summary = directSummary ?? overviewSummary;
-        const changed = directSummary?.changed ?? [];
+        const summary = direct ?? fallback;
+        const changed = direct?.changed ?? [];
         setGitState({
           loading: false,
+          error: readFailed && !summary && changed.length === 0 && commits.length === 0 && mentionFiles.files.length === 0,
           summary,
           changed,
           commits,
@@ -295,31 +325,34 @@ function RestingCloudToolSavedPreview({
     );
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isGitOrFiles, isGit, isFiles, laneId, origin, machineKey, pinKey]);
+  }, [isGitOrFiles, isGit, isFiles, laneId, origin, machineKey, pinKey, retryCount]);
 
   useEffect(() => {
     if (!isTerminal || !machineKey) return;
     const listFn = window.ade?.adeCloud?.savedSessions;
     if (typeof listFn !== "function") return;
     let cancelled = false;
-    setTermState({ loading: true, sessions: [], selectedId: null, text: null, textLoading: false });
+    setTermState({ loading: true, error: false, sessions: [], selectedId: null, text: null, textLoading: false, textError: false });
     void listFn({ machineKey })
       .then((res) => {
         if (cancelled) return;
         const rows = (res?.sessions ?? []).filter((row) => !laneId || !row.laneId || row.laneId === laneId);
         setTermState({
           loading: false,
+          error: false,
           sessions: rows,
           selectedId: rows[0]?.sessionId ?? null,
           text: null,
           textLoading: rows.length > 0,
+          textError: false,
         });
       })
-      .catch(() => {
-        if (!cancelled) setTermState({ loading: false, sessions: [], selectedId: null, text: null, textLoading: false });
+      .catch((error: unknown) => {
+        captureError(error, { level: "warning", handled: true, fingerprint: ["cloud-tool-resting", "saved-sessions"] });
+        if (!cancelled) setTermState({ loading: false, error: true, sessions: [], selectedId: null, text: null, textLoading: false, textError: false });
       });
     return () => { cancelled = true; };
-  }, [isTerminal, machineKey, laneId]);
+  }, [isTerminal, machineKey, laneId, retryCount]);
 
   const selectedSessionId = termState.selectedId;
   useEffect(() => {
@@ -327,7 +360,7 @@ function RestingCloudToolSavedPreview({
     const accountCall = window.ade?.adeCloud?.accountCall;
     if (typeof accountCall !== "function") return;
     let cancelled = false;
-    setTermState((prev) => ({ ...prev, textLoading: true }));
+    setTermState((prev) => ({ ...prev, textLoading: true, textError: false }));
     void accountCall({ call: "savedSession", machineKey, sessionId: selectedSessionId })
       .then((answer) => {
         if (cancelled) return;
@@ -336,21 +369,39 @@ function RestingCloudToolSavedPreview({
         const clipped = lines.length > MAX_RESTING_TERMINAL_LINES
           ? lines.slice(-MAX_RESTING_TERMINAL_LINES).join("\n")
           : raw;
-        setTermState((prev) => ({ ...prev, text: clipped || null, textLoading: false }));
+        setTermState((prev) => ({ ...prev, text: clipped || null, textLoading: false, textError: false }));
       })
-      .catch(() => {
-        if (!cancelled) setTermState((prev) => ({ ...prev, text: null, textLoading: false }));
+      .catch((error: unknown) => {
+        captureError(error, { level: "warning", handled: true, fingerprint: ["cloud-tool-resting", "saved-session-text"] });
+        if (!cancelled) setTermState((prev) => ({ ...prev, text: null, textLoading: false, textError: true }));
       });
     return () => { cancelled = true; };
-  }, [isTerminal, machineKey, selectedSessionId]);
+  }, [isTerminal, machineKey, selectedSessionId, retryCount]);
 
   if (isGitOrFiles) {
     if (gitState.loading) {
       return <div className="text-[11.5px] text-muted-fg/75">Reading saved lane snapshot…</div>;
     }
+    if (gitState.error) {
+      return (
+        <div className="flex items-center justify-between gap-2 rounded-lg border border-border/50 bg-fg/[0.02] px-3 py-2 text-[11.5px] text-muted-fg">
+          <span>Couldn't load the saved lane snapshot.</span>
+          <button
+            type="button"
+            className="rounded border border-border/60 px-2 py-0.5 text-[11px] text-fg hover:bg-fg/[0.06]"
+            onClick={() => setRetryCount((n) => n + 1)}
+          >
+            Retry
+          </button>
+        </div>
+      );
+    }
     const { summary, changed, commits, repoFiles, repoFilesTruncated } = gitState;
     const laneWork = box.laneWork ?? null;
     const branchLabel = summary?.branch ?? laneMeta?.laneName ?? null;
+    const summaryChangedCount = summary && "changedCount" in summary ? summary.changedCount : 0;
+    const summaryDirty = summary && "dirty" in summary ? summary.dirty : false;
+    const effectiveChangedCount = changed.length > 0 ? changed.length : summaryChangedCount;
     const hasAnything = Boolean(summary || changed.length > 0 || commits.length > 0 || repoFiles.length > 0 || laneWork);
     if (!hasAnything) return null;
     const checkedAt = summary?.checkedAt ?? laneWork?.checkedAt ?? null;
@@ -372,8 +423,10 @@ function RestingCloudToolSavedPreview({
             {branchLabel ? <span>{branchLabel}</span> : null}
             {summary && summary.ahead > 0 ? <span className="text-emerald-400/90">↑{summary.ahead}</span> : null}
             {summary && summary.behind > 0 ? <span className="text-amber-300/90">↓{summary.behind}</span> : null}
-            {changed.length > 0 ? (
-              <span className="font-sans text-muted-fg">{changed.length} changed {changed.length === 1 ? "file" : "files"}</span>
+            {effectiveChangedCount > 0 ? (
+              <span className="font-sans text-muted-fg">{effectiveChangedCount} changed {effectiveChangedCount === 1 ? "file" : "files"}</span>
+            ) : summaryDirty ? (
+              <span className="font-sans text-muted-fg">Uncommitted changes</span>
             ) : summary ? (
               <span className="font-sans text-muted-fg">Working tree clean</span>
             ) : laneWork ? (
@@ -475,6 +528,20 @@ function RestingCloudToolSavedPreview({
     if (termState.loading) {
       return <div className="text-[11.5px] text-muted-fg/75">Reading saved terminal output…</div>;
     }
+    if (termState.error) {
+      return (
+        <div className="flex items-center justify-between gap-2 rounded-lg border border-border/50 bg-fg/[0.02] px-3 py-2 text-[11.5px] text-muted-fg">
+          <span>Couldn't load saved terminal sessions.</span>
+          <button
+            type="button"
+            className="rounded border border-border/60 px-2 py-0.5 text-[11px] text-fg hover:bg-fg/[0.06]"
+            onClick={() => setRetryCount((n) => n + 1)}
+          >
+            Retry
+          </button>
+        </div>
+      );
+    }
     if (termState.sessions.length === 0) {
       return (
         <div className="rounded-lg border border-border/40 bg-fg/[0.02] px-3 py-2.5 text-[11.5px] text-muted-fg/80">
@@ -502,6 +569,17 @@ function RestingCloudToolSavedPreview({
         <div className="min-h-0 flex-1 overflow-auto rounded border border-border/40 bg-black/25 p-2.5 font-mono text-[11px] leading-relaxed text-fg/85">
           {termState.textLoading ? (
             <span className="font-sans text-muted-fg/75">Loading saved output…</span>
+          ) : termState.textError ? (
+            <div className="flex items-center justify-between gap-2 font-sans text-muted-fg">
+              <span>Couldn't load saved output for this session.</span>
+              <button
+                type="button"
+                className="rounded border border-border/60 px-2 py-0.5 text-[11px] text-fg hover:bg-fg/[0.06]"
+                onClick={() => setRetryCount((n) => n + 1)}
+              >
+                Retry
+              </button>
+            </div>
           ) : termState.text ? (
             <pre className="m-0 whitespace-pre-wrap break-words">{termState.text}</pre>
           ) : (
@@ -584,7 +662,8 @@ export function CloudToolGate({
   }
   // DAEX Cloud is one machine: the lane's computer is "This lane's computer", never its own name.
   const name = "This lane's computer";
-  const laneId = (box as CloudLaneMachine).lane?.laneId ?? null;
+  const laneMeta = (box as CloudLaneMachine).lane ?? null;
+  const laneId = laneMeta?.laneId ?? null;
   const machineKey = box.machineKey ?? null;
   const isMac = box.os === "mac";
   const hasRichPreview = tool === "git" || tool === "files" || tool === "terminal";
@@ -594,7 +673,7 @@ export function CloudToolGate({
       data-testid="cloud-tool-resting-gate"
     >
       <div className="shrink-0">{banner}</div>
-      <RestingCloudToolSavedPreview tool={tool} pin={pin} box={box} machineKey={machineKey} laneId={laneId} />
+      <RestingCloudToolSavedPreview tool={tool} pin={pin} box={box} laneMeta={laneMeta} machineKey={machineKey} laneId={laneId} />
       {laneId ? (
         <div className="shrink-0">
           <CloudLaneSavedWork laneId={laneId} />

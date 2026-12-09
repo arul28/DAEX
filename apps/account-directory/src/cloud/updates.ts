@@ -6,7 +6,8 @@ import { captureUpdateControl, type CloudWaitUntil } from "./analytics";
 import type { CloudInstance, CloudRollbackOutcome, CloudUpdateChannel, CloudUpdateCheck, CloudUpdateReason, CloudUpdateState } from "./contract";
 export type { CloudRollbackOutcome };
 import { isCloudBlocked } from "./blocks";
-import { AWAKE_COMPUTER_CAP, isMeteredStatus } from "./plans";
+import { AWAKE_COMPUTER_CAP, SMALL_NO_CARDS_RATE_MILLI, isMeteredStatus } from "./plans";
+import { smallUsesNoHours } from "./sponsoredSmall";
 import { CloudProviderError, type CloudProvider } from "./provider";
 import {
   AWAKE_CAP_COUNT_SQL,
@@ -1205,7 +1206,9 @@ export async function runCloudAutoUpdates(
         const account = await loadAccount(env, computer.user_id, now);
         const accountComputers = await listComputers(env, computer.user_id);
         const live = liveUsedMilli(account, accountComputers, now);
-        if (isOutOfHoursFor(account, live, computer.multiplier_milli)) continue;
+        const smallFree = computer.multiplier_milli === 0 ? await smallUsesNoHours(env, account) : true;
+        const rateMilli = computer.multiplier_milli === 0 && !smallFree ? SMALL_NO_CARDS_RATE_MILLI : computer.multiplier_milli;
+        if (isOutOfHoursFor(account, live, rateMilli)) continue;
         const awakeRow = await env.DB.prepare(`
           select count(*) as awake from cloud_computers
           where user_id = ? and deleted_at is null and ${AWAKE_CAP_COUNT_SQL}

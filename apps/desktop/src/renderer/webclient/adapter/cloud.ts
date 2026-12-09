@@ -35,7 +35,6 @@ import { personActiveWithin } from "../../state/sponsoredPresence";
 
 /** Keep-awake interaction cutoff (2.5 min), matching desktop `CloudToolGate` for both window and framed streams. */
 const PERSON_ACTIVE_MS = 150_000;
-const PERSON_IN_FRAME_MS = 150_000;
 
 /**
  * A cloud Mac's page is another site's: its input never reaches this window,
@@ -62,8 +61,7 @@ function lookForFrameInput(): void {
 /** Whether a person is at this window: the web's answer to the desktop's "still watching" check. */
 function personIsHere(): boolean {
   lookForFrameInput();
-  const within = inFrame() ? PERSON_IN_FRAME_MS : PERSON_ACTIVE_MS;
-  return document.hasFocus() && (personActiveWithin(within) || Date.now() - frameInputAt <= within);
+  return document.hasFocus() && (personActiveWithin(PERSON_ACTIVE_MS) || Date.now() - frameInputAt <= PERSON_ACTIVE_MS);
 }
 
 /**
@@ -593,7 +591,7 @@ export function createWebCloudNamespace(
       };
       switch (method) {
         case "workState":
-          return await life.workState(needInstance());
+          return await life.workState(needInstance(), { wake: record.wake === true });
         case "deleteLane":
           return await life.deleteLane({
             instanceId: needInstance(),

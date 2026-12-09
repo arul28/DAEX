@@ -305,10 +305,8 @@ export type CloudProvider = {
   readonly account?: string;
 };
 
-import type { CloudWakeReason } from "../../../shared/adeCloud/wakeReason";
-
 /** A person's message that wakes a computer (`POST /cloud/instances/:id/start` `adProof`). */
 export type CloudWakeAdProof = { chatId: string; messageId: string };
 
 /** How a start is asked (`CloudProvider.startInstance`). */
-export type CloudStartOptions = { origin?: "mcp"; adProof?: CloudWakeAdProof; cause?: "machine_call"; reason?: CloudWakeReason };
+export type CloudStartOptions = { origin?: "mcp"; adProof?: CloudWakeAdProof; cause?: "machine_call" };

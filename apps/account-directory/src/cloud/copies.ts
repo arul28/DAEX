@@ -19,6 +19,7 @@ import {
   type JobContext,
   type JobRow,
   type StepResult,
+  tryExecIfRunning,
 } from "./jobs";
 import { bindCopyLaunchStatement, launchCodeStillJoins, machineLaunchMinVersion, openCopyLaunchJoin, prepareCopyLaunch, readLaunch } from "./launches";
 import { cloudSizeFor, cloudSizeForTier, type CloudSize } from "./plans";
@@ -185,17 +186,6 @@ async function tryExec(ctx: JobContext, instanceId: string, command: string, tim
   }
 }
 
-/** Runs a cleanup command only when the source is still running, so releasing an expiring hold never wakes a sleeping box. */
-async function tryExecIfRunning(ctx: JobContext, instanceId: string, command: string, timeoutMs: number): Promise<{ exitCode: number; stdout: string } | null> {
-  try {
-    const live = await ctx.provider.getInstance(instanceId);
-    if (live.status !== "running") return null;
-  } catch {
-    return null;
-  }
-  return await tryExec(ctx, instanceId, command, timeoutMs);
-}
-
 const joiningMessage = (params: CopyParams) => `Signing in ${params.name}…`;
 
 async function hold(env: CloudEnv, job: JobRow, ctx: JobContext, params: CopyParams): Promise<StepResult> {
@@ -274,7 +264,7 @@ async function boot(job: JobRow, ctx: JobContext, params: CopyParams): Promise<S
   const facts = factsOf(job);
   if (status === "running") {
     // The fork is whole: the original may sleep when idle again (skip if already resting).
-    if (facts.sourceHeld && !facts.holdReleased) await tryExecIfRunning(ctx, params.sourceInstanceId, cloudReleaseHoldCommand("copy"), SHORT_EXEC_MS);
+    if (facts.sourceHeld && !facts.holdReleased) await tryExecIfRunning(ctx, params.sourceInstanceId, cloudReleaseHoldCommand("copy"), SHORT_EXEC_MS, "cloud.copy_exec_failed");
     const forkMs = Math.max(0, ctx.now - (facts.forkStartedAt ?? job.created_at));
     return {
       kind: "next",
@@ -384,7 +374,7 @@ async function undoCopy(env: CloudEnv, job: JobRow, ctx: JobContext, why: "faile
   const facts = factsOf(job);
   if (facts.sourceHeld && !facts.holdReleased && params.sourceInstanceId) {
     // The hold expires by itself, so never wake a sleeping source just to clear it.
-    await tryExecIfRunning(ctx, params.sourceInstanceId, cloudReleaseHoldCommand("copy"), SHORT_EXEC_MS);
+    await tryExecIfRunning(ctx, params.sourceInstanceId, cloudReleaseHoldCommand("copy"), SHORT_EXEC_MS, "cloud.copy_exec_failed");
   }
   let targetId = job.target_instance_id;
   if (job.target_launch_id) {

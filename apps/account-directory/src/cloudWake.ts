@@ -236,7 +236,13 @@ export async function runCloudWakes(
       return;
     }
     if (options.checkLinuxWake) {
-      const verdict = await options.checkLinuxWake(row, now).catch(() => "refused:check_failed" as const);
+      const verdict = await options.checkLinuxWake(row, now).catch((error: unknown) => {
+        reportCloudFailure("cloud.timed_wake_check_failed", {
+          instanceId: row.instance_id,
+          message: error instanceof Error ? error.message : "unknown",
+        });
+        return "failed" as const;
+      });
       if (verdict === "awake") {
         await settle(row, "awake");
         return;
@@ -251,7 +257,11 @@ export async function runCloudWakes(
         const retried = RETRIED_WAKE_OUTCOMES.has(verdict) || verdict === "refused:computer_deleting";
         if (!retried || now - row.wake_at > GIVE_UP_AFTER_MS) {
           logCloud("cloud.timed_wake_refused", { userId: row.user_id, instanceId: row.instance_id, outcome: verdict });
-          await settle(row, "gave_up_refused");
+          const settlement: TimedWakeOutcome =
+            verdict === "refused:too_many_awake" ? "gave_up_capped"
+              : verdict === "failed" ? "gave_up_unreachable"
+                : "gave_up_refused";
+          await settle(row, settlement);
         }
         failed += 1;
         return;

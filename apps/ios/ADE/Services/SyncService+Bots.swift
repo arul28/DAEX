@@ -1081,19 +1081,20 @@ extension SyncService {
   // MARK: bots.call
 
   /// Read-only or non-waking `bots.call` methods that must NEVER wake a resting
-  /// DAEX Cloud scout computer (mirrors desktop `BOT_NON_WAKING_METHODS`).
+  /// DAEX Cloud scout computer (mirrors desktop `BOTS_CALL_NON_WAKING_METHODS`).
   private static let nonWakingBotCallMethods: Set<String> = [
     "getState", "getIdentity", "getMemory", "getSkill", "searchMemoryArchive",
     "getNeeds", "getAttention", "computerView", "previewSystemPrompt",
-    "listRoutines", "getActivity", "ensureSession",
+    "listEventTriggers", "listRoutines", "getActivity", "ensureSession",
     "chat.list", "chat.getSummary", "chat.read", "chat.getTranscript",
     "chat.getEventHistory", "chat.getEventHistoryPage", "chat.pendingInputs",
     "chat.models", "chat.modelCatalog", "chat.slashCommands", "chat.streamEvents",
     "chat.listScheduledWork", "chat.getFallbackChain", "chat.listChildren",
     "chat.getImageDataUrl", "chat.getContextUsage", "chat.listOutputs",
     "chat.listProof", "chat.readProof",
-    "chat.interrupt", "chat.dismissPendingInput", "chat.saveTempAttachment",
-    "chat.warmupModel", "chat.prewarmDraft",
+    "chat.interrupt", "chat.dismissPendingInput", "chat.cancelStart",
+    "chat.heldStart", "chat.saveTempAttachment", "chat.terminalResize",
+    "chat.terminalDispose", "chat.warmupModel", "chat.prewarmDraft",
   ]
 
   /// Sends one `bots.call` to the scout's home and answers what it answered.
@@ -1134,7 +1135,7 @@ extension SyncService {
         guard mayWake else {
           throw BotRegistryRefusal(message: "\(bot.name)'s \(Brand.cloudName) computer is resting.")
         }
-        let reason: CloudWakeReason = method.hasPrefix("chat.") ? .userMessage : .userAction
+        let reason: CloudWakeReason = method.hasPrefix("chat.") ? .userMessage : .userCommand
         let connected = await wakeCloudComputer(fleetKey: fleetKey, reason: reason)
         if connected || botFleetKeyIsLive(fleetKey) {
           return try await sendBotsCall(payload, fleetKey: fleetKey, timeoutNanoseconds: timeoutNanoseconds)

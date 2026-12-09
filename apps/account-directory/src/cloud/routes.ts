@@ -2294,8 +2294,20 @@ async function handleExec(request: Request, env: CloudEnv, computer: ComputerRow
   const onlyIfRunning = body.onlyIfRunning === true;
   if (onlyIfRunning) {
     // Check live provider status so a box that just slept is never woken by a read-only/cleanup exec.
-    const live = await provider.getInstance(computer.instance_id).catch(() => null);
-    if (!live || !isMeteredStatus(live.status)) {
+    let live: { status: string };
+    try {
+      live = await provider.getInstance(computer.instance_id);
+    } catch (error) {
+      if (error instanceof CloudProviderError && error.status === 404) {
+        return fail("computer_asleep", "This computer is asleep.", 409);
+      }
+      reportCloudFailure("cloud.exec_running_check_failed", {
+        instanceId: computer.instance_id,
+        code: error instanceof CloudProviderError ? error.code : "unknown",
+      });
+      return fail("try_again", "Couldn't check this computer's status right now. Try again in a moment.", 502);
+    }
+    if (!isMeteredStatus(live.status)) {
       return fail("computer_asleep", "This computer is asleep.", 409);
     }
     return json(await provider.exec(computer.instance_id, command, timeoutMs));
@@ -3509,7 +3521,6 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
         return routeSignIns(request, computer, instanceRoute.rest, {
           provider,
           isAwake: isMeteredStatus(computer.status),
-          isStopped: computer.status === "stopped",
           startStopped: async () => recordStatus(env, computer, await provider.startInstance(computer.instance_id, "sign_in"), now, "sign_in"),
           env,
           waitUntil: ctx.waitUntil,

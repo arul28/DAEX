@@ -78,9 +78,9 @@ export const CLOUD_LANE_JOB_RESULT_MS = 0;
  *
  * One flow with feedback from the click: on an awake computer the work check
  * starts at once, and the question (`askFirst`) shows at the same moment
- * instead of after the check. The check wakes a sleeping computer, so on one
- * that is not known to be awake it starts only after the yes: a Cancel never
- * spends hours on a wake. One progress toast ("Deleting fix-login…") then turns into the
+ * instead of after the check. On a resting computer the check reads saved
+ * backups without waking it (and only wakes when the person explicitly clicks
+ * "Wake & check"). One progress toast ("Deleting fix-login…") then turns into the
  * result, and the lane's row says where the delete is (`useCloudLaneDeletes`).
  *
  * Every place that deletes a cloud lane calls this: the dashboard, the Lanes
@@ -141,7 +141,8 @@ export async function deleteCloudLaneWithCheck(input: CloudLaneDeleteOptions & {
   try {
     setDeletePhase(instanceId, "checking");
     // On an awake computer the check runs while the question is up, so a yes
-    // rarely waits on it. Anywhere else it would wake the computer, so it waits for the yes.
+    // rarely waits on it. On a resting computer it runs after the yes and reads
+    // saved backups without waking unless the person clicks "Wake & check".
     const laneComputer = adeCloudLaneComputersNow().find((computer) => computer.instanceId === instanceId) ?? null;
     const awake = laneComputer?.state === "running";
     let checking: Promise<CloudLaneWorkState> | null = awake || !input.askFirst ? readWork() : null;

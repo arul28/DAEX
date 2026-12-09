@@ -323,6 +323,8 @@ type RemoteConnectionConnectOptions = {
    * wakes a sleeping cloud computer: reading never wakes one.
    */
   wake?: boolean;
+  /** Recorded wake reason when `wake` is enabled (defaults to `"user_button"`). */
+  wakeReason?: CloudWakeReason;
 };
 
 // A machine that restarts for an update is back in one to two minutes; a
@@ -1723,7 +1725,7 @@ export class RemoteConnectionService {
       // open until a call times out. Only cloud boxes cost a lookup.
       // No await without a wake hook: a pending connect's timing is part of the disconnect race.
       const woke = explicit && !unattended && options.wake !== false && this.options.wakeForUse
-        ? await this.wakeForUse(target, { via: "connect", reason: "user_button" }, null, ({ mac }) => { if (mac) holdForMacStart(); })
+        ? await this.wakeForUse(target, { via: "connect", reason: options.wakeReason ?? "user_button" }, null, ({ mac }) => { if (mac) holdForMacStart(); })
         : false;
       // A Mac already coming up (no start request of ours) is told only here.
       if (woke !== true && woke !== false && woke.mac) holdForMacStart();

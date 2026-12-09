@@ -4876,6 +4876,40 @@ describe("ADE Cloud server launcher", () => {
       expect((await send())[0]).toBe(200);
     });
 
+    it("polling sign-in status never wakes a resting computer and stays pending while waking", async () => {
+      await startWaiting();
+      let execCount = 0;
+      harness.net.hooks.exec = (_id, command) => {
+        if (command.includes("sign-in-status")) {
+          execCount += 1;
+          return { exit_code: 0, stdout: JSON.stringify({ state: "done" }) };
+        }
+        return null;
+      };
+      const poll = async () => {
+        const response = await harness.send(OWNER, "GET", `/cloud/instances/${MADE}/sign-ins/job-aaaaaaaa`);
+        return [response.status, await response.json()] as const;
+      };
+      // Transitional starting/waking state stays pending without calling exec.
+      harness.exec("update cloud_computers set status = 'starting' where instance_id = ?", MADE);
+      harness.net.instances.get(MADE)!.status = "starting";
+      expect(await poll()).toEqual([200, expect.objectContaining({ state: "pending" })]);
+      // Awake in DB, transitional restarting at provider: also stays pending without exec.
+      harness.exec("update cloud_computers set status = 'running' where instance_id = ?", MADE);
+      harness.net.instances.get(MADE)!.status = "restarting";
+      expect(await poll()).toEqual([200, expect.objectContaining({ state: "pending" })]);
+      // Sleeping computer returns failed without calling exec.
+      harness.exec("update cloud_computers set status = 'sleeping' where instance_id = ?", MADE);
+      harness.net.instances.get(MADE)!.status = "sleeping";
+      expect(await poll()).toEqual([200, expect.objectContaining({ state: "failed" })]);
+      expect(execCount).toBe(0);
+      // Running computer checks status via exec.
+      harness.exec("update cloud_computers set status = 'running' where instance_id = ?", MADE);
+      harness.net.instances.get(MADE)!.status = "running";
+      expect(await poll()).toEqual([200, expect.objectContaining({ state: "done" })]);
+      expect(execCount).toBe(1);
+    });
+
     it("the step says what the wait costs; once someone used the computer, it says it uses credits", async () => {
       await startWaiting();
       expect((await read()).signIn?.charge).toEqual({ free: true, sentence: "Nothing is charged if you cancel here." });

@@ -17,16 +17,15 @@ export type DarwinProcEntry = {
   args: string[] | null;
 };
 
-type DarwinProcChildren = ProcChildren & {
-  __darwinByPid?: Map<number, DarwinProcEntry>;
-};
+const darwinByPidByChildren = new WeakMap<ProcChildren, Map<number, DarwinProcEntry>>();
+let darwinPsWarned = false;
 
 /** Parses `ps -axo pid=,ppid=,pgid=,tpgid=,stat=,command=` output on macOS. */
 export function parseDarwinPsOutput(stdout: string): {
   children: ProcChildren;
   byPid: Map<number, DarwinProcEntry>;
 } {
-  const children: DarwinProcChildren = new Map();
+  const children: ProcChildren = new Map();
   const byPid = new Map<number, DarwinProcEntry>();
   for (const rawLine of stdout.split("\n")) {
     const line = rawLine.trim();
@@ -56,7 +55,7 @@ export function parseDarwinPsOutput(stdout: string): {
     list.push({ pid, state, name: rawName, args: entry.args });
     children.set(ppid, list);
   }
-  children.__darwinByPid = byPid;
+  darwinByPidByChildren.set(children, byPid);
   return { children, byPid };
 }
 
@@ -70,11 +69,17 @@ export function readProcChildren(): ProcChildren {
         maxBuffer: 4 * 1024 * 1024,
         windowsHide: true,
       });
+      darwinPsWarned = false;
       return parseDarwinPsOutput(stdout).children;
-    } catch {
+    } catch (error) {
+      if (!darwinPsWarned) {
+        darwinPsWarned = true;
+        console.warn("[pty] failed to read macOS process table via /bin/ps", error instanceof Error ? error.message : String(error));
+      }
       return new Map();
     }
   }
+  if (process.platform !== "linux") return new Map();
   const children: ProcChildren = new Map();
   for (const name of fs.readdirSync("/proc")) {
     if (!/^\d+$/.test(name)) continue;
@@ -135,9 +140,10 @@ export function readDarwinPtyForeground(
 export function readPtyForeground(pid: number, children: () => ProcChildren): { atPrompt: boolean; name: string | null; args: string[] | null } | null {
   if (process.platform === "darwin") {
     try {
-      const table = children() as DarwinProcChildren;
-      if (!table.__darwinByPid) return null;
-      return readDarwinPtyForeground(pid, { children: table, byPid: table.__darwinByPid });
+      const table = children();
+      const byPid = darwinByPidByChildren.get(table);
+      if (!byPid) return null;
+      return readDarwinPtyForeground(pid, { children: table, byPid });
     } catch {
       return null;
     }

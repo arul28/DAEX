@@ -475,16 +475,23 @@ async function stopAll(
     computer.zero_stop_started_at = now;
     let backupReportId: string | null = null;
     if (isMeteredStatus(computer.status)) {
+      let liveStatus: string;
       try {
         // Re-check live provider status so an instance that already slept is never woken by exec right before stop.
-        const liveStatus = await provider.getInstance(computer.instance_id).then((instance) => instance.status, () => null);
-        if (liveStatus != null && isMeteredStatus(liveStatus)) {
+        liveStatus = (await provider.getInstance(computer.instance_id)).status;
+      } catch (error) {
+        // Never cold-stop an awake box without running PREPARE_STOP_COMMAND on a transient status read outage; next tick retries.
+        reportCloudFailure("cloud.prepare_stop_status_failed", { instanceId: computer.instance_id, code: error instanceof CloudProviderError ? error.code : "unknown" });
+        return;
+      }
+      if (isMeteredStatus(liveStatus)) {
+        try {
           const result = await provider.exec(computer.instance_id, PREPARE_STOP_COMMAND, PREPARE_STOP_TIMEOUT_MS);
           backupReportId = result.exitCode === 0 ? prepareStopBackupReportId(result.stdout) : null;
           logCloud("cloud.prepare_stop_done", { instanceId: computer.instance_id, exitCode: result.exitCode, backups: backupReportId != null });
+        } catch (error) {
+          reportCloudFailure("cloud.prepare_stop_failed", { instanceId: computer.instance_id, code: error instanceof CloudProviderError ? error.code : "unknown" });
         }
-      } catch (error) {
-        reportCloudFailure("cloud.prepare_stop_failed", { instanceId: computer.instance_id, code: error instanceof CloudProviderError ? error.code : "unknown" });
       }
     }
     if (await stopWithRetry(env, provider, computer, now, reason)) {

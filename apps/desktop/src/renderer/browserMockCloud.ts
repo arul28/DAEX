@@ -1322,7 +1322,7 @@ export function applyBrowserMockCloud(ade: any): void {
       updatedAt: savedAt,
       bytes: 412,
       lineCount: 9,
-      format: "plain" as const,
+      format: "text" as const,
     };
     const savedShellText = [
       "$ npm run test:auth -- --run",

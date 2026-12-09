@@ -21,6 +21,7 @@ import {
   readCloudPhoneStatus,
   useCloudPhoneIdleCountdown,
   useCloudPhoneLive,
+  stopCloudPhone,
 } from "../../state/cloudPhoneLive";
 import { useCloudAccount } from "../../state/cloudAccountStore";
 import { cloudAdsViewOf, cloudPhonePriceWords, cloudPricingOf } from "../../../shared/cloudAdPriceWords";
@@ -296,20 +297,8 @@ function CloudIphoneCard({
     setBusy(what);
     setError(null);
     const restingPin = isAccountAnsweredPin(pin);
-    const accountStop = window.ade?.cloud?.phoneAccountStop;
     const stopCall = async (): Promise<string | null> => {
-      // Stopping a cloud phone through the account server never wakes a resting
-      // cloud computer; fall back to `phoneAccountStop` if a direct stop fails.
-      if (restingPin && phone.id && accountStop) {
-        await accountStop(phone.id);
-      } else {
-        try {
-          await window.ade.cloudPhone.stop(pin);
-        } catch (caught) {
-          if (!phone.id || !accountStop) throw caught;
-          await accountStop(phone.id);
-        }
-      }
+      await stopCloudPhone(pin, phone.id ?? null, false);
       await readCloudPhoneStatus(pin);
       onDone();
       return null;

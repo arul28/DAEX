@@ -417,7 +417,14 @@ struct ActivityDrawerSheet: View {
         // A deleted or resting DAEX Cloud computer opens from the account's
         // saved copy without waking the computer.
         if openFromSavedCopyIfCloudRestingOrDeleted(row, machineKey: machineKey) { return }
-        if syncService.isCloudMachineResting(accountMachineKey: machineKey), let sessionId = row.sessionId {
+        if syncService.isCloudMachineResting(accountMachineKey: machineKey) {
+            guard let sessionId = row.sessionId else {
+                // Non-chat activity (PR, lane) on a resting cloud box routes via DeepLinkRouter's
+                // resting-cloud / GitHub Direct path without trying to wake the box.
+                drawer.markSeen(row.id)
+                handOff(url)
+                return
+            }
             connectingRowId = row.id
             Task { @MainActor in
                 let read = await syncService.cloudSavedChatLookup(machineKey: machineKey, chatId: sessionId)

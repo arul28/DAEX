@@ -32951,7 +32951,6 @@ async function runServe(
       readMachineRuntimeActivitySummary,
       readMachineBusyFacts,
       readMachineNextScheduledWakeAt,
-      readMachineActivePrWatches,
       readMachineUpdateImpact,
       rearmMachineTimersAfterWake,
     },
@@ -33630,7 +33629,13 @@ async function runServe(
           : async () => {
               const { clearCloudDiskCaches, cloudDiskReporter } = await import("../../desktop/src/main/services/adeCloud/cloudDiskUsage");
               const result = await clearCloudDiskCaches();
-              if (result.freedGb > 0) void cloudDiskReporter()?.reportNow().catch(() => undefined);
+              if (result.freedGb > 0) {
+                void cloudDiskReporter()?.reportNow().catch((error: unknown) => {
+                  headlessProjectLogger.warn("cloud.disk_report_after_clear_failed", {
+                    error: error instanceof Error ? error.message : String(error),
+                  });
+                });
+              }
               return result;
             },
         logger: headlessProjectLogger,
@@ -34176,7 +34181,6 @@ async function runServe(
   const syncTunnelModule = cloudKeepAwakeModule && readCloudBusy ? await import("./services/sync/syncTunnelClientService") : null;
   // Whether the last rest save's PR wake step left the PRs to the server (`cloudRestSave.ts`); false before it, or while a save runs.
   let cloudPrWakesServerWatched = false;
-  const cloudRestWakeModule = cloudKeepAwakeModule && readCloudBusy ? await import("./services/power/cloudRestWake") : null;
   const readyProjectScopes: Pick<InstanceType<typeof ProjectScopeRegistry>, "getIfBooted"> = {
     getIfBooted: (projectId) => {
       const scope = scopeRegistry.getIfReady(projectId);
@@ -34205,7 +34209,6 @@ async function runServe(
         },
         // A DAEX Cloud Mac's drive has one size: it never grows.
         growDiskIfNeeded: async (stillIdle) => (isAdeCloudMac() ? false : await cloudDiskGrower?.growIfNeeded(stillIdle) ?? false),
-        diskGrowDueNow: () => (isAdeCloudMac() ? false : cloudDiskGrower?.growDueNow() ?? false),
         diskGrowUrgency: () => (isAdeCloudMac() ? "none" : cloudDiskGrower?.growUrgency() ?? "none"),
         pruneDiskCachesIfNeeded: async () => (isAdeCloudMac() ? false : await cloudDiskGrower?.pruneCachesIfNeeded() ?? false),
         reportUse: async (lastWorkAt, stillIdle) => await cloudDiskUsageReporter?.report(lastWorkAt, stillIdle),
@@ -34214,26 +34217,10 @@ async function runServe(
           cloudPrWakesServerWatched = false;
           return cloudRest ? await cloudRest.saveAtIdle(stillIdle) : null;
         },
-        // PR watches the server can't watch (no GitHub App sign-in, an older server, a failed
-        // send) and remote child wakes that couldn't be handed to the account queue (e.g. an
-        // offline laptop): wake the computer to check/retry instead of dropping them after 24 h asleep.
-        restWakeAfterMs: async () => {
-          const onMac = isAdeCloudMac();
-          const prWatches = await readMachineActivePrWatches({ projectRegistry, scopeRegistry: readyProjectScopes });
-          const prWake = cloudRestWakeModule?.prWatchRestWakeAfterMs({
-            watches: prWatches.watches,
-            readFailed: prWatches.failed,
-            serverWatched: cloudPrWakesServerWatched,
-            onMac,
-          }) ?? null;
-          const outboxWake = cloudRestWakeModule?.outboxRestWakeAfterMs({
-            nextRetryAt: crossScopeChatsForPower?.nextRemoteRetryAt() ?? null,
-            onMac,
-          }) ?? null;
-          if (prWake == null) return outboxWake;
-          if (outboxWake == null) return prWake;
-          return Math.min(prWake, outboxWake);
-        },
+        // Blind resting self-wake polling for PR watches and offline-laptop outbox
+        // retries is disabled (server-side ETag PR watches wake only on real GitHub
+        // changes; offline recipients sync on next live connection).
+        restWakeAfterMs: async () => null,
         // The relay link closes for the idle sleep's freeze, and opens again when it lifts (`syncTunnelClientService.ts`).
         // The machine-wide link, whichever runtime made it (keyed by its config path, as at shutdown).
         relayLink: {

@@ -14,6 +14,7 @@
 # own kernel offers the brain. A sandboxed box (gVisor, which reports kernel
 # 4.4.0) has no /dev/kvm and runs no Docker, so it skips all of it.
 if [ "${1:-}" = "--root-setup" ]; then
+  PATH="$PATH:/usr/sbin:/sbin"
   # The Android emulator needs hardware virtualization; the brain runs as
   # `node`, so it gets the device through its group.
   if [ -c /dev/kvm ]; then
@@ -24,8 +25,8 @@ if [ "${1:-}" = "--root-setup" ]; then
   # Enable compressed in-RAM swap (zram, 50% of MemTotal) on VMs so spiky builds
   # (tsc, eslint, vite) don't get OOM-killed on 8 GB VMs without consuming billed
   # persistent disk space or bloating snapshots.
-  if [ "$(awk 'NR>1 {c++} END {print c+0}' /proc/swaps 2>/dev/null)" = "0" ] && modprobe zram num_devices=1 2>/dev/null; then
-    PATH="$PATH:/usr/sbin:/sbin"
+  if [ "$(awk 'NR>1 {c++} END {print c+0}' /proc/swaps 2>/dev/null)" = "0" ] \
+    && { [ -w /sys/block/zram0/disksize ] || modprobe zram num_devices=1 2>/dev/null; }; then
     mem_kb=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null)
     if [ -n "$mem_kb" ] && [ "$mem_kb" -gt 0 ] && [ -w /sys/block/zram0/disksize ]; then
       zram_bytes=$(( mem_kb * 512 ))

@@ -487,7 +487,7 @@ final class MachineFleet: ObservableObject {
     // needs to start. A Connect or Disconnect the user chose meanwhile wins:
     // this older request then changes nothing.
     let choiceBeforeWake = keepLiveChoices
-    let waking = wake ? (await syncService?.beginCloudWakeIfAsleep(fleetKey: machineKey, reason: wakeReason ?? .userAction) ?? false) : false
+    let waking = wake ? (await syncService?.beginCloudWakeIfAsleep(fleetKey: machineKey, reason: wakeReason ?? .userCommand) ?? false) : false
     defer { if waking { syncService?.endCloudWake(fleetKey: machineKey) } }
     if isLive(machineKey) { return true }
     guard choiceBeforeWake == keepLiveChoices else { return false }
@@ -1088,15 +1088,8 @@ final class MachineFleet: ObservableObject {
   /// not consume live fleet slots, dial dead relay sockets on foreground, or
   /// trigger 30 s `/machines` presence polling.
   private func isRestingCloudKey(_ key: String) -> Bool {
-    guard let syncService,
-          syncService.isCloudFleetKey(key),
-          !syncService.wakingCloudMachineKeys.contains(key),
-          connections[key]?.isLive != true
-    else { return false }
-    if let instance = syncService.cloudServerInstance(fleetKey: key) {
-      return instance.isResting || instance.isGone
-    }
-    return syncService.cloudServerReadFinished
+    guard connections[key]?.isLive != true else { return false }
+    return syncService?.isCloudFleetMachineResting(key) ?? false
   }
 
   /// The machines that should be live: the user's connected set and the open

@@ -426,9 +426,8 @@ export function ShellCodeBlockRunButton({ code, language }: { code: string; lang
   const [laneWaitUntil, setLaneWaitUntil] = useState<number | null>(null);
   // Why a run a wake asked for did not start, as one sentence.
   const [runFailure, setRunFailure] = useState<string | null>(null);
-  // The latest render's start and scope, for the wait below.
+  // The latest render's start and scope, for the post-wake wait below (only armed after `confirmCommand` succeeded).
   const runNowRef = useRef<(() => void) | null>(null);
-  const preConfirmedWakeRunRef = useRef(false);
   const scopeRef = useRef(scope);
   scopeRef.current = scope;
   const liveFolder = scope.online ? scope.laneWorktreePath : null;
@@ -491,12 +490,10 @@ export function ShellCodeBlockRunButton({ code, language }: { code: string; lang
     ),
   });
 
-  /** Asks, then starts the run in a new terminal, with this render's lane and folder. */
-  const runNow = async () => {
+  /** Asks (unless already confirmed before waking), then starts the run in a new terminal. */
+  const runNow = async (skipConfirm = false) => {
     if (blocked || !plan.ok || !laneId || !folder) return;
-    const alreadyConfirmed = preConfirmedWakeRunRef.current;
-    preConfirmedWakeRunRef.current = false;
-    if (!alreadyConfirmed) {
+    if (!skipConfirm) {
       const confirmed = await confirmCommand(folder);
       if (!confirmed) return;
     }
@@ -510,24 +507,23 @@ export function ShellCodeBlockRunButton({ code, language }: { code: string; lang
       reveal,
     });
   };
-  runNowRef.current = () => void runNow();
+  // Only called by the `laneWaitUntil` effect, which is armed solely after `confirmCommand` resolved true.
+  runNowRef.current = () => void runNow(true);
 
   const handleClick = () => {
     if (waking || blocked || !plan.ok || !laneId) return;
     setRunFailure(null);
     if (!asleep) {
-      void runNow();
+      void runNow(false);
       return;
     }
     // Ask for confirmation BEFORE waking a sleeping cloud computer so a Cancel
     // never starts or bills the machine.
     void confirmCommand(folder ?? null).then((confirmed) => {
       if (!confirmed) return;
-      preConfirmedWakeRunRef.current = true;
       setRunAfterWake(true);
       void machine
         .wakeThen(() => setLaneWaitUntil(Date.now() + wokenMachineConnectWaitMs(machine.mac === true)))
-        .catch(() => { preConfirmedWakeRunRef.current = false; })
         .finally(() => setRunAfterWake(false));
     });
   };

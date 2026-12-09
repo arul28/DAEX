@@ -15,7 +15,7 @@ import { commandWith, readResult } from "./planCleanup";
 import type { CloudProvider } from "./provider";
 import { captureCloudSignInStep, type CloudWaitUntil } from "./analytics";
 import { signInClientOf } from "./signInWait";
-import { parseJsonColumn, type CloudEnv, type ComputerRow } from "./store";
+import { parseJsonColumn, reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
 
 /**
  * Provider sign-ins on a cloud computer from a phone or the web (C8). The
@@ -32,6 +32,8 @@ import { parseJsonColumn, type CloudEnv, type ComputerRow } from "./store";
  */
 
 const JOB_ID = /^[A-Za-z0-9_-]{8,80}$/;
+/** Transitional computer states where a sign-in poll should wait (`pending`) rather than report sleep failure or run a waking exec. */
+const TRANSITIONAL_WAKE_STATUSES = new Set(["starting", "waking", "restarting", "updating", "provisioning", "creating"]);
 /** The command answers within ~10 s once the brain is up; a just-woken computer gets the wait `commandWith` adds. */
 const SIGN_IN_EXEC_TIMEOUT_MS = 60_000;
 const MAX_CODE_CHARS = 2_000;
@@ -80,8 +82,6 @@ export type SignInDeps = {
    * a sleeping computer by itself, but not a stopped one.
    */
   startStopped: () => Promise<void>;
-  /** The computer is stopped (not asleep): exec alone wouldn't reach it. */
-  isStopped: boolean;
   /** The tables (the per-job code limit) and the step's events. Left out: no limit, no events. */
   env?: CloudEnv;
   waitUntil?: CloudWaitUntil;
@@ -113,11 +113,11 @@ async function waitingLaunchOf(env: CloudEnv, computer: ComputerRow): Promise<{ 
 /** `/cloud/instances/:id/sign-ins[/:job[/code]]`. */
 export async function routeSignIns(request: Request, computer: ComputerRow, rest: string[], deps: SignInDeps): Promise<Response> {
   const exec = async (command: string): Promise<{ exitCode: number; stdout: string; stderr: string } | Response> => {
-    // A command wakes a resting computer under the same rules as any wake; start explicitly so status & power log stay accurate.
+    // A command wakes a resting computer under the same rules as any wake; start explicitly only when resting so status & power log stay accurate.
     if (!deps.isAwake) {
       const blocked = await deps.wakeBlocked();
       if (blocked) return blocked;
-      await deps.startStopped();
+      if (computer.status === "sleeping" || computer.status === "stopped") await deps.startStopped();
     }
     return await deps.provider.exec(computer.instance_id, commandWith(command), SIGN_IN_EXEC_TIMEOUT_MS);
   };
@@ -151,30 +151,42 @@ export async function routeSignIns(request: Request, computer: ComputerRow, rest
   if (!JOB_ID.test(jobId) || rest.length > 2) return fail("not_found", "DAEX Cloud has no such sign-in.", 404);
   if (rest.length === 1) {
     if (request.method !== "GET") return fail("not_found", "DAEX Cloud has no such sign-in.", 404);
-    // Polling sign-in status must never wake a sleeping or stopped computer.
-    if (!deps.isAwake) {
-      return json({
-        jobId,
-        state: "failed",
-        url: null,
-        userCode: null,
-        needsPastedCode: false,
-        reason: "This computer went to sleep. Start the sign-in again to wake it.",
-      } satisfies CloudRemoteSignInStatus);
-    }
-    // Re-check live provider status when supported so a computer that just slept isn't woken by exec.
+    const pendingStatus = (): Response => json({
+      jobId,
+      state: "pending",
+      url: null,
+      userCode: null,
+      needsPastedCode: false,
+      reason: null,
+    } satisfies CloudRemoteSignInStatus);
+    const asleepStatus = (): Response => json({
+      jobId,
+      state: "failed",
+      url: null,
+      userCode: null,
+      needsPastedCode: false,
+      reason: "This computer went to sleep. Start the sign-in again to wake it.",
+    } satisfies CloudRemoteSignInStatus);
+    const nonRunningStatus = (status: string): Response =>
+      TRANSITIONAL_WAKE_STATUSES.has(status) ? pendingStatus() : asleepStatus();
+    // Polling sign-in status must never wake a sleeping or stopped computer, and must
+    // treat transitional boot/wake states as pending instead of failing the sign-in.
+    if (!deps.isAwake) return nonRunningStatus(computer.status);
+    // Re-check live provider status when supported; fail closed so provider read errors never fall through to waking exec.
     if (typeof deps.provider.getInstance === "function") {
-      const live = await deps.provider.getInstance(computer.instance_id).catch(() => null);
-      if (live && live.status !== "running") {
-        return json({
-          jobId,
-          state: "failed",
-          url: null,
-          userCode: null,
-          needsPastedCode: false,
-          reason: "This computer went to sleep. Start the sign-in again to wake it.",
-        } satisfies CloudRemoteSignInStatus);
+      let live: { status: string };
+      try {
+        live = await deps.provider.getInstance(computer.instance_id);
+      } catch (error) {
+        reportCloudFailure("cloud.sign_in_status_check_failed", {
+          instanceId: computer.instance_id,
+          message: error instanceof Error ? error.message : "unknown",
+        });
+        return unreadable();
       }
+      if (live.status !== "running") return nonRunningStatus(live.status);
+    } else if (TRANSITIONAL_WAKE_STATUSES.has(computer.status)) {
+      return pendingStatus();
     }
     const ran = await deps.provider.exec(computer.instance_id, commandWith(`ade providers sign-in-status ${shellQuote(jobId)} --json`), SIGN_IN_EXEC_TIMEOUT_MS);
     return statusAnswer(ran.stdout, jobId);

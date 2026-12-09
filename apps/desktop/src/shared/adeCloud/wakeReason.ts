@@ -17,7 +17,3 @@ export const CLOUD_WAKE_REASONS = [
 ] as const;
 
 export type CloudWakeReason = (typeof CLOUD_WAKE_REASONS)[number];
-
-export function isCloudWakeReason(value: unknown): value is CloudWakeReason {
-  return typeof value === "string" && (CLOUD_WAKE_REASONS as readonly string[]).includes(value);
-}

@@ -614,7 +614,7 @@ export function registerCloudIpc(args: {
   ipcMain.handle(IPC.cloudFollowLane, async (event, raw: unknown) => {
     if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudFollowLane)) throw new Error(`${BRAND.NAME} can't do that from here.`);
     const request = isRecord(raw) ? raw : {};
-    return await laneFollower.follow(typeof request.laneId === "string" ? request.laneId : "", { connect: request.connect !== false });
+    return await laneFollower.follow(typeof request.laneId === "string" ? request.laneId : "", { connect: request.connect === true });
   });
   // Off the list this asks nothing: access is read at sign-in and on focus only.
   startCloudSleepWatch({
@@ -661,12 +661,12 @@ export function registerCloudIpc(args: {
     if (!machineKey) return null;
     return (async () => {
       // Not a cloud computer: null, so the caller takes the normal failure path.
-      if (!(await machines.knowsBox(machineKey))) return null;
+      if (!(await machines.knowsBox(machineKey))) return false;
       // A read `knowsBox` just made is fresh enough: no second read in a row.
       let instances = machines.recentInstances(5_000);
       if (!instances) {
         const client = await savedClient();
-        if (!client) return null;
+        if (!client) return false;
         instances = await Promise.race([
           client.listInstances(),
           new Promise<null>((resolve) => { setTimeout(() => resolve(null), 5_000).unref?.(); }),
@@ -674,7 +674,7 @@ export function registerCloudIpc(args: {
       }
       if (!instances) return null;
       const instance = cloudInstanceForMachine(instances, machineKey, target.hostname);
-      if (!instance) return null;
+      if (!instance) return false;
       const state = cloudMachineState(instance.status);
       return state === "asleep" || state === "stopped" || state === "stopping";
     })().catch((error: unknown) => {

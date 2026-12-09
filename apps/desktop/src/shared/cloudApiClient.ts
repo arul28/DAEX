@@ -637,10 +637,10 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
       args: { who?: string | null; reason?: string | null; keepLane?: { branchRef: string | null; onlyIfSaved?: boolean }; keepChats?: boolean; onlyIfRestedAt?: number } = {},
     ) =>
       request<{ deleted: true }>("DELETE", instancePath(instanceId), { body: args }),
-    /** Runs a shell command on the computer; the server wakes a sleeping one for it (that uses hours). */
-    exec: (instanceId: string, command: string, timeoutMs: number) =>
+    /** Runs a shell command on the computer; set `onlyIfRunning` to fail with 409 `computer_asleep` instead of waking a resting box. */
+    exec: (instanceId: string, command: string, timeoutMs: number, options?: { onlyIfRunning?: boolean }) =>
       request<{ exitCode: number; stdout: string; stderr: string }>("POST", `${instancePath(instanceId)}/exec`, {
-        body: { command, timeoutMs },
+        body: { command, timeoutMs, ...(options?.onlyIfRunning ? { onlyIfRunning: true } : {}) },
         timeoutMs: timeoutMs + 15_000,
       }),
 

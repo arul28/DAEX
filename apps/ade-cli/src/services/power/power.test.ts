@@ -37,12 +37,7 @@ import {
   type SuspendGapDetector,
 } from "./suspendGapDetector";
 import { createBrainKeepAwakeService } from "./brainKeepAwakeService";
-import {
-  CLOUD_MAC_PR_WATCH_REST_WAKE_MS,
-  CLOUD_PR_WATCH_REST_WAKE_MS,
-  CLOUD_PR_WATCH_REST_WAKE_PENDING_MS,
-  prWatchRestWakeAfterMs,
-} from "./cloudRestWake";
+import { prWatchRestWakeAfterMs } from "./cloudRestWake";
 import {
   CLOUD_MAC_WAITING_ON_PERSON_GRACE_MS,
   CLOUD_OVERDUE_TIMER_IGNORE_MS,

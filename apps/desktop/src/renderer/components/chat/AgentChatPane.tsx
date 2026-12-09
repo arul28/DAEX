@@ -14083,10 +14083,7 @@ export function AgentChatPane({
     }
     try {
       const apiPin = chatApiPin(attachmentOwnerBinding, isBoundScopePaneRef.current);
-      const isRestingOrOffline = apiPin?.kind === "remote" && (
-        apiPin.targetId.startsWith("cloud-saved:")
-        || apiPin.targetId.startsWith("ade-cloud:")
-      );
+      const isRestingOrOffline = isAccountAnsweredPin(apiPin) || chatComputerRestingRef.current;
       const rawBase64 = stripDataUrlPrefix(args.dataUrl);
       const heldPath = isRestingOrOffline
         ? holdAttachmentBytes({ data: rawBase64, filename: args.filename, mimeType: "image/png" })

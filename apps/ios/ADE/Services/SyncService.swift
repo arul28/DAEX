@@ -10825,9 +10825,7 @@ final class SyncService: ObservableObject {
         stage: stage
       )
       guard wake else { return false }
-      if allowCloudWake {
-        _ = await wakeCloudMachineIfNeeded(machineKey: machine.machineKey, name: machine.displayName, reason: .userButton)
-      }
+      _ = await wakeCloudMachineIfNeeded(machineKey: machine.machineKey, name: machine.displayName, reason: .userButton)
       if await pairAccountMachineKeepingPrevious(machine, authorization: authorization) {
         pendingMachineWake = nil
         return true
@@ -23964,15 +23962,8 @@ final class SyncService: ObservableObject {
   /// Whether the focused machine is a resting DAEX Cloud computer that is not
   /// waking right now. Background reconnect heartbeats stay quiet while it rests.
   private var isFocusedCloudComputerResting: Bool {
-    guard let focusedKey = focusedMachineKey,
-          cloudMachineFleetKeys.contains(focusedKey),
-          !wakingCloudMachineKeys.contains(focusedKey),
-          connectionState != .connected
-    else { return false }
-    if let instance = cloudServerInstance(fleetKey: focusedKey) {
-      return instance.isResting || instance.isGone
-    }
-    return cloudServerReadFinished
+    guard let focusedKey = focusedMachineKey else { return false }
+    return isCloudFleetMachineResting(focusedKey)
   }
 
   private func scheduleReconnectIfNeeded(after delayNanoseconds: UInt64) {
@@ -32811,26 +32802,36 @@ extension SyncService {
     wakeReason: CloudWakeReason? = nil
   ) async -> Bool {
     // An ADE Cloud computer that is asleep wakes only when the caller passed
-    // an explicit wake reason. Otherwise focus switching does not wake it.
+    // an explicit wake reason. Already-running cloud computers still focus and
+    // attach without requiring a wake reason.
     if cloudMachineFleetKeys.contains(machineKey), focusedMachineKey == machineKey,
        connectionState != .connected {
-      guard let wakeReason else { return false }
-      // Still the focused computer (the user disconnected it). The fleet never
-      // dials the focused computer, so wake and reconnect it here. This
-      // Connect is the user's choice: it ends their earlier Disconnect.
+      if wakeReason == nil, isFocusedCloudComputerResting { return false }
+      // Still the focused computer (the user disconnected it, or it is already
+      // running on the server). The fleet never dials the focused computer, so
+      // wake (when requested) and reconnect it here.
       setAutoReconnectPausedByUser(false)
       allowAutoReconnect = true
-      if await wakeFocusedCloudMachineIfAsleep(reason: wakeReason) { return true }
-      if cloudWakeFailure(fleetKey: machineKey) != nil { return false }
+      if let wakeReason {
+        if await wakeFocusedCloudMachineIfAsleep(reason: wakeReason) { return true }
+        if cloudWakeFailure(fleetKey: machineKey) != nil { return false }
+      }
       await reconnectForUserConnectionChange()
       return connectionState == .connected
     }
-    if cloudMachineFleetKeys.contains(machineKey), !isFocusedAndLive(machineKey), let machineFleet {
-      guard let wakeReason else { return false }
+    if cloudMachineFleetKeys.contains(machineKey),
+       !isFocusedAndLive(machineKey),
+       let machineFleet,
+       !machineFleet.isLive(machineKey) {
+      if wakeReason == nil, isCloudFleetMachineResting(machineKey) { return false }
       userConnectionChoiceGeneration &+= 1
       let choiceBefore = userConnectionChoiceGeneration
       let pausedBefore = autoReconnectPausedByUser
-      _ = await machineFleet.connect(machineKey: machineKey, wake: true, wakeReason: wakeReason)
+      _ = await machineFleet.connect(
+        machineKey: machineKey,
+        wake: wakeReason != nil,
+        wakeReason: wakeReason
+      )
       // A Disconnect of this computer in Settings during the wait changes only
       // the fleet's choice, so check it here too.
       guard choiceBefore == userConnectionChoiceGeneration,

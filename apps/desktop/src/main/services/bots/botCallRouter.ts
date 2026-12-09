@@ -28,20 +28,10 @@ import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
 import { isPeerMissingMethodMessage } from "../../../shared/sentry/expectedFailure";
 import { USER_ONLY_CONSENT_CARD_REFUSAL } from "../../../shared/types/macDesktop";
 import { isBotId, type BotId, type BotLook, type BotMachineTarget, type BotQueuedSend, type BotsCallRequest } from "../../../shared/types/bots";
-import { BOTS_CALL_READ_METHODS } from "../adeActions/actionPolicy";
+import { BOTS_CALL_NON_WAKING_METHODS } from "../adeActions/actionPolicy";
 
 /** Read-only and non-waking `bots.call` methods: never wake a resting DAEX Cloud scout. */
-const BOT_NON_WAKING_METHODS = new Set<string>([
-  ...BOTS_CALL_READ_METHODS,
-  "ensureSession",
-  "chat.interrupt",
-  "chat.dismissPendingInput",
-  "chat.cancelStart",
-  "chat.heldStart",
-  "chat.saveTempAttachment",
-  "chat.terminalResize",
-  "chat.terminalDispose",
-]);
+const BOT_NON_WAKING_METHODS = BOTS_CALL_NON_WAKING_METHODS;
 
 /** The brain's machine method (W2, `multiProjectRpcServer.ts`). */
 export const BOTS_CALL_METHOD = "bots.call";
