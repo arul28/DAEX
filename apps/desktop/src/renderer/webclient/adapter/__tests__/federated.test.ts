@@ -1125,7 +1125,14 @@ describe("createFederatedWebAdapter", () => {
     const binding = await federated.openProject("machine-a", "project-machine-a");
     expect(cloudWake.wake).not.toHaveBeenCalled();
     expect(connectAccountMachine).not.toHaveBeenCalled();
-    expect(binding.targetId).toBe(ADE_CLOUD_MACHINE_ID);
+    // Preserves both the sleeping computer's machineKey (via cloud-saved:<key>) and projectId
+    // so saved chats load by machineKey and Wake targets the exact resting computer.
+    expect(binding.targetId).toBe("cloud-saved:cloud-no-repo");
+    expect(binding.projectId).toBe("project-machine-a");
+    // Re-opening/restoring the resting machine-scoped binding stays resting with zero wakes.
+    const reopened = await federated.openProject(binding.targetId, binding.projectId, binding);
+    expect(reopened.targetId).toBe("cloud-saved:cloud-no-repo");
+    expect(cloudWake.wake).not.toHaveBeenCalled();
     federated.dispose();
   });
 

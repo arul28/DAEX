@@ -59,11 +59,19 @@ const SAVED_CHATS_SETTLE_BATCH = 200;
 
 export type SavedChatsContext = {
   connections: readonly RemoteRuntimeConnectionStatus[];
-  /** The tab's repo identity; null means no way to tell which chats belong here. */
+  /** The tab's repo identity; null for a repo-less folder. */
   projectKey: string | null;
+  /** Optional resting cloud computer key when `projectKey` is null (a repo-less sleeping cloud folder). */
+  machineKey?: string | null;
   /** False once the window hid, or moved to another project: an answer for this read is then dropped. */
   isActive: () => boolean;
 };
+
+function savedChatsScopeKey(context: Pick<SavedChatsContext, "projectKey" | "machineKey">): string | null {
+  if (context.projectKey) return context.projectKey;
+  const key = context.machineKey?.trim();
+  return key ? `machine:${key.toLowerCase()}` : null;
+}
 
 let timer: ReturnType<typeof setTimeout> | null = null;
 let lastReadAtMs = 0;
@@ -118,7 +126,7 @@ export function scheduleCloudSavedChatsRefresh(context: () => SavedChatsContext,
     // Inside the debounce, so a window just opened has its access answer by now.
     if (!adeCloudEnabled()) return;
     const next = context();
-    if (!force && next.projectKey === lastReadProjectKey && Date.now() - lastReadAtMs < MIN_REFRESH_INTERVAL_MS) return;
+    if (!force && savedChatsScopeKey(next) === lastReadProjectKey && Date.now() - lastReadAtMs < MIN_REFRESH_INTERVAL_MS) return;
     void refreshCloudSavedChats(next);
   }, REFRESH_DEBOUNCE_MS);
 }
@@ -248,7 +256,10 @@ async function paginateSavedChats(
   };
   for (const row of initialChats) recordRow(row);
   for (let page = 0; cursor && page < maxContinuationPages && context.isActive(); page += 1) {
-    const next: { chats: CloudSavedChatRow[]; nextCursor: string | null } | null = await bridge.list({ projectKey: context.projectKey, limit: SAVED_CHATS_PAGE, cursor }).catch((error: unknown) => {
+    const query = context.projectKey
+      ? { projectKey: context.projectKey, limit: SAVED_CHATS_PAGE, cursor }
+      : { machineKey: context.machineKey ?? null, limit: SAVED_CHATS_PAGE, cursor };
+    const next: { chats: CloudSavedChatRow[]; nextCursor: string | null } | null = await bridge.list(query).catch((error: unknown) => {
       console.warn("[cloud] a later saved chats page failed; the list keeps the pages read", error instanceof Error ? error.message : String(error));
       return null;
     });
@@ -266,18 +277,18 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
     return;
   }
   startAdeCloudRestingReads();
-  if (!bridge || !context.isActive() || !context.projectKey) return;
+  const scopeKey = savedChatsScopeKey(context);
+  if (!bridge || !context.isActive() || !scopeKey) return;
   inFlight = true;
   lastReadAtMs = Date.now();
-  lastReadProjectKey = context.projectKey;
+  lastReadProjectKey = scopeKey;
   // Deletes confirmed after this tick are newer than this read's answer.
   const startTick = deleteTick;
   try {
-    // Read the project's DAEX Cloud overview first: it already includes the
-    // first page of saved chats alongside lanes, sessions, and Git summaries.
-    // When all chats fit in the overview (`nextChatCursor == null`), reuse them
-    // directly instead of making a second `GET /cloud/chats` round trip.
-    const overview = await readProjectOverview(context.projectKey);
+    // Read the project's DAEX Cloud overview first when keyed by repository: it
+    // already includes the first page of saved chats alongside lanes, sessions,
+    // and Git summaries. For a repo-less resting cloud folder, list by machineKey.
+    const overview = context.projectKey ? await readProjectOverview(context.projectKey) : null;
     if (!context.isActive()) return;
     let list: { chats: CloudSavedChatRow[]; nextCursor: string | null } | null;
     if (overview && Array.isArray(overview.chats)) {
@@ -285,7 +296,10 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
       // `SAVED_CHATS_MAX_PAGES` continuation budget to preserve 5,000+ chat coverage.
       list = await paginateSavedChats(bridge, context, overview.chats as CloudSavedChatRow[], overview.nextChatCursor ?? null, SAVED_CHATS_MAX_PAGES);
     } else {
-      const first = await bridge.list({ projectKey: context.projectKey, limit: SAVED_CHATS_PAGE });
+      const firstQuery = context.projectKey
+        ? { projectKey: context.projectKey, limit: SAVED_CHATS_PAGE }
+        : { machineKey: context.machineKey ?? null, limit: SAVED_CHATS_PAGE };
+      const first = await bridge.list(firstQuery);
       list = first ? await paginateSavedChats(bridge, context, first.chats, first.nextCursor, SAVED_CHATS_MAX_PAGES - 1) : null;
     }
     if (!list || !context.isActive()) return;

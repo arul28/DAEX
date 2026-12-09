@@ -103,6 +103,7 @@ import { sessionTurnLive } from "../../shared/sessionStatusPresentation";
 import { useStableBinding } from "./laneMachineRouting";
 import { subscribeAccountProjectList, useAccountProjectList, useThisMachineKey, type AccountProjectListState } from "./accountProjectListStore";
 import { cloudConnectionMachineKey, isCloudConnectionTarget, isSavedChatsMachineId } from "./cloudSavedChats";
+import { savedChatsMachineKey } from "../../shared/cloudSavedChats";
 import { isAdeCloudBinding } from "../../shared/adeCloud/binding";
 import { cloudMachineResting } from "../../shared/adeCloud";
 import { cloudBoxForMachine } from "../components/remoteTargets/cloudMachineModel";
@@ -3558,11 +3559,14 @@ function connectionsReadSignature(connections: readonly RemoteRuntimeConnectionS
 /** What the saved-chats read needs to know, at the moment it runs. */
 function savedChatsContext(): SavedChatsContext {
   const projectKeyOf = () => normalizeGitRemoteIdentity(runtime.scope.repoOriginUrl ?? resolveBoundRepoOriginUrl(runtime.scope));
+  const machineKeyOf = () => savedChatsMachineKey(runtime.scope.boundTargetId);
   const projectKey = projectKeyOf();
+  const machineKey = projectKey ? null : machineKeyOf();
   return {
     connections: runtime.connections,
     projectKey,
-    isActive: () => runtime.refCount > 0 && isDocumentVisible() && projectKeyOf() === projectKey,
+    machineKey,
+    isActive: () => runtime.refCount > 0 && isDocumentVisible() && projectKeyOf() === projectKey && (projectKey != null || machineKeyOf() === machineKey),
   };
 }
 
