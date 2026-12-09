@@ -51,9 +51,12 @@ export function CtoMemoryHealth({
   const nowMs = Date.now();
   const last = formatShortAgo(health.lastTidyAt, nowMs);
   const saving = health.preview.savedBytes;
+  const finishedWork = health.preview.finishedWork ?? 0;
   const status = saving > 0
     ? `A tidy would free ${saving.toLocaleString()} bytes (${health.preview.items} ${health.preview.items === 1 ? "line" : "lines"}).`
-    : "Nothing to tidy right now.";
+    : finishedWork > 0
+      ? `A tidy would clear ${finishedWork} finished open-work ${finishedWork === 1 ? "item" : "items"}.`
+      : "Nothing to tidy right now.";
 
   return (
     <ModernSection

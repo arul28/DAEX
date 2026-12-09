@@ -1118,7 +1118,8 @@ export type CtoMemoryHealth = {
   personTurnsSinceTidy: number;
   lastTidyAt: string | null;
   /** What `tidyMemory` without a model would remove now: 0 bytes means nothing to tidy. */
-  preview: { savedBytes: number; items: number };
+  /** `finishedWork`: finished open-work items a tidy would clear (absent from older hosts). */
+  preview: { savedBytes: number; items: number; finishedWork?: number };
 };
 
 /** What started a tidy: the person (Settings or chat), the scout itself when asked, or the activity gate. */

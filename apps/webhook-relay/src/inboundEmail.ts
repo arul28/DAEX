@@ -63,7 +63,37 @@ function binaryToBytes(text: string): Uint8Array {
  * the last byte of many UTF-8 characters (`だ` is E3 81 A0).
  */
 function trimAscii(text: string): string {
-  return text.replace(/^[ \t]+|[ \t]+$/g, "");
+  // Two end scans, not a regex: `[ \t]+$` rescans a long run of spaces from every position.
+  const blank = (code: number) => code === 0x20 || code === 0x09;
+  let start = 0;
+  let end = text.length;
+  while (start < end && blank(text.charCodeAt(start))) start += 1;
+  while (end > start && blank(text.charCodeAt(end - 1))) end -= 1;
+  return text.slice(start, end);
+}
+
+/**
+ * The parts of a multipart body: the text between delimiter lines
+ * (`--boundary`, closed by `--boundary--`). A `--boundary` inside a line is text.
+ */
+function multipartChunks(body: string, boundary: string): string[] {
+  const delimiter = `--${boundary}`;
+  const chunks: string[] = [];
+  let current: string[] | null = null;
+  for (const line of body.split("\n")) {
+    if (line.startsWith(delimiter)) {
+      const rest = trimAscii(line.slice(delimiter.length));
+      if (rest === "" || rest === "--") {
+        if (current) chunks.push(current.join("\n"));
+        if (rest === "--") return chunks;
+        current = [];
+        continue;
+      }
+    }
+    current?.push(line);
+  }
+  if (current) chunks.push(current.join("\n"));
+  return chunks;
 }
 
 function splitHeaders(raw: string): MimePart {
@@ -72,17 +102,26 @@ function splitHeaders(raw: string): MimePart {
   const head = end >= 0 ? normalized.slice(0, end) : normalized;
   const body = end >= 0 ? normalized.slice(end + 2) : "";
   const headers = new Map<string, string>();
+  // The header folded lines continue; null after one that was not kept.
   let current: string | null = null;
   for (const line of head.split("\n")) {
-    if (/^[ \t]/.test(line) && current) {
-      headers.set(current, `${headers.get(current) ?? ""} ${trimAscii(line)}`);
+    if (/^[ \t]/.test(line)) {
+      if (current) headers.set(current, `${headers.get(current) ?? ""} ${trimAscii(line)}`);
       continue;
     }
     const colon = line.indexOf(":");
-    if (colon <= 0) continue;
-    current = line.slice(0, colon).trim().toLowerCase();
-    // The first of a repeated header wins (Received: lines are not read).
-    if (!headers.has(current)) headers.set(current, trimAscii(line.slice(colon + 1)));
+    if (colon <= 0) {
+      current = null;
+      continue;
+    }
+    const name = line.slice(0, colon).trim().toLowerCase();
+    // The first of a repeated header wins (Received: lines are not read), folded lines and all.
+    if (headers.has(name)) {
+      current = null;
+      continue;
+    }
+    current = name;
+    headers.set(name, trimAscii(line.slice(colon + 1)));
   }
   return { headers, body };
 }
@@ -152,7 +191,9 @@ const BLOCK_END_TAGS = new Set(["p", "div", "li", "tr", "h1", "h2", "h3", "h4", 
  * a megabyte of `<` costs one scan, not one per character (no backtracking regex).
  */
 export function htmlToText(html: string): string {
-  const lower = html.toLowerCase();
+  // ASCII only: Unicode lowercasing can change the length (`İ` is 2 units
+  // lowercased), and every offset found in `lower` is used in `html`.
+  const lower = html.replace(/[A-Z]+/g, (letters) => letters.toLowerCase());
   let out = "";
   let at = 0;
   while (at < html.length) {
@@ -200,10 +241,8 @@ function partText(part: MimePart, depth = 0): { plain: string | null; html: stri
     if (!boundary) return { plain: null, html: null };
     let plain: string | null = null;
     let html: string | null = null;
-    const chunks = part.body.split(`--${boundary}`);
-    for (const chunk of chunks.slice(1)) {
-      if (chunk.startsWith("--")) break;
-      const child = partText(splitHeaders(chunk.replace(/^\r?\n/, "")), depth + 1);
+    for (const chunk of multipartChunks(part.body, boundary)) {
+      const child = partText(splitHeaders(chunk), depth + 1);
       plain ??= child.plain;
       html ??= child.html;
       if (plain) break;

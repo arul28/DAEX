@@ -9,7 +9,8 @@ struct BotRoutinesPage: View {
   @ObservedObject var model: BotPageModel
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
-  @State private var busyId: String?
+  /// Per row: a row whose call is still running ignores a second tap (a test starts an agent turn).
+  @State private var busyIds: Set<String> = []
   @State private var runningIds: Set<String> = []
   @State private var error: String?
   @State private var eventTriggers: [BotEventTrigger] = []
@@ -135,10 +136,11 @@ struct BotRoutinesPage: View {
           set: { on in Task { await setTriggerEnabled(trigger, enabled: on) } }
         ))
         .labelsHidden()
-        .disabled(!writable || busyId == trigger.id)
+        .disabled(!writable || busyIds.contains(trigger.id))
         .accessibilityLabel(trigger.enabled ? "Pause \(trigger.ruleName)" : "Resume \(trigger.ruleName)")
         ADEMenu {
-          if trigger.ownedHere && trigger.preset != "email" {
+          // A paused trigger logs a test as skipped and starts nothing.
+          if trigger.ownedHere && trigger.enabled && trigger.preset != "email" {
             Button("Send test", systemImage: "paperplane") { Task { await testTrigger(trigger) } }
           }
           if let address = trigger.address {
@@ -153,7 +155,7 @@ struct BotRoutinesPage: View {
             .frame(width: 32, height: 32)
             .contentShape(Rectangle())
         }
-        .disabled(!writable || busyId == trigger.id)
+        .disabled(!writable || busyIds.contains(trigger.id))
         .accessibilityLabel("More for \(trigger.ruleName)")
       }
     }
@@ -178,9 +180,9 @@ struct BotRoutinesPage: View {
 
   @MainActor
   private func setTriggerEnabled(_ trigger: BotEventTrigger, enabled: Bool) async {
-    busyId = trigger.id
+    guard busyIds.insert(trigger.id).inserted else { return }
     error = nil
-    defer { busyId = nil }
+    defer { busyIds.remove(trigger.id) }
     do {
       let rows = try await syncService.botsCall(bot, method: "setEventTriggerEnabled", args: ["ruleId": trigger.ruleId, "enabled": enabled], as: [BotEventTriggerLossy].self)
       eventTriggers = rows.compactMap(\.value)
@@ -191,9 +193,9 @@ struct BotRoutinesPage: View {
 
   @MainActor
   private func testTrigger(_ trigger: BotEventTrigger) async {
-    busyId = trigger.id
+    guard busyIds.insert(trigger.id).inserted else { return }
     error = nil
-    defer { busyId = nil }
+    defer { busyIds.remove(trigger.id) }
     do {
       let raw = try await syncService.botsCall(bot, method: "testEventTrigger", args: ["ruleId": trigger.ruleId])
       // A URL that answered the test with an error comes back as `ok: false`, not a throw.
@@ -212,9 +214,9 @@ struct BotRoutinesPage: View {
 
   @MainActor
   private func deleteTrigger(_ trigger: BotEventTrigger) async {
-    busyId = trigger.id
+    guard busyIds.insert(trigger.id).inserted else { return }
     error = nil
-    defer { busyId = nil }
+    defer { busyIds.remove(trigger.id) }
     do {
       let rows = try await syncService.botsCall(bot, method: "deleteEventTrigger", args: ["ruleId": trigger.ruleId], as: [BotEventTriggerLossy].self)
       eventTriggers = rows.compactMap(\.value)
@@ -231,7 +233,7 @@ struct BotRoutinesPage: View {
       detailed: true,
       actions: CtoRoutineActions(
         justRan: runningIds.contains(item.id),
-        busy: busyId == item.id,
+        busy: busyIds.contains(item.id),
         canPause: writable,
         canRunNow: writable,
         canCancel: writable,
@@ -246,9 +248,9 @@ struct BotRoutinesPage: View {
 
   @MainActor
   private func setPaused(_ item: AgentChatScheduledWorkItem, paused: Bool) async {
-    busyId = item.id
+    guard busyIds.insert(item.id).inserted else { return }
     error = nil
-    defer { busyId = nil }
+    defer { busyIds.remove(item.id) }
     do {
       try await model.setRoutinePaused(item, paused: paused, bot: bot, sync: syncService)
     } catch let failure {
@@ -268,11 +270,11 @@ struct BotRoutinesPage: View {
 
   @MainActor
   private func runNow(_ item: AgentChatScheduledWorkItem) async {
-    busyId = item.id
+    guard busyIds.insert(item.id).inserted else { return }
     runningIds.insert(item.id)
     error = nil
     defer {
-      busyId = nil
+      busyIds.remove(item.id)
       runningIds.remove(item.id)
     }
     do {
@@ -289,9 +291,9 @@ struct BotRoutinesPage: View {
 
   @MainActor
   private func cancel(_ item: AgentChatScheduledWorkItem) async {
-    busyId = item.id
+    guard busyIds.insert(item.id).inserted else { return }
     error = nil
-    defer { busyId = nil }
+    defer { busyIds.remove(item.id) }
     do {
       try await model.cancelRoutine(item, bot: bot, sync: syncService)
     } catch let failure {

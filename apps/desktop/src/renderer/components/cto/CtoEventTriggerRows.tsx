@@ -203,7 +203,10 @@ function EventTriggerRow({
 export function CtoEventTriggerRows({ sessionId, pin, variant }: CtoEventTriggerRowsProps) {
   const [entries, setEntries] = useState<AutomationWebhookListEntry[]>([]);
   const [error, setError] = useState<string | null>(null);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  // Per row, and read synchronously: a second click on a row whose call is
+  // still running (a test starts an agent turn) does nothing.
+  const busyRef = useRef<Set<string>>(new Set());
+  const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(new Set());
   const nowMs = useMinuteClock(entries.length > 0);
   const bridge = useCtoHomeBridge(pin);
   const bridgeRef = useRef(bridge);
@@ -263,7 +266,9 @@ export function CtoEventTriggerRows({ sessionId, pin, variant }: CtoEventTrigger
   }, [sessionId, bridge?.key, load]);
 
   const act = async (entry: AutomationWebhookListEntry, run: () => Promise<unknown>, fallback: string) => {
-    setBusyId(entry.ruleId);
+    if (busyRef.current.has(entry.ruleId)) return;
+    busyRef.current.add(entry.ruleId);
+    setBusyIds(new Set(busyRef.current));
     setError(null);
     try {
       await run();
@@ -271,7 +276,8 @@ export function CtoEventTriggerRows({ sessionId, pin, variant }: CtoEventTrigger
     } catch (err) {
       setError(ipcErrorMessage(err) || fallback);
     } finally {
-      setBusyId(null);
+      busyRef.current.delete(entry.ruleId);
+      setBusyIds(new Set(busyRef.current));
     }
   };
 
@@ -292,7 +298,7 @@ export function CtoEventTriggerRows({ sessionId, pin, variant }: CtoEventTrigger
               entry={entry}
               variant={variant}
               nowMs={nowMs}
-              busy={busyId === entry.ruleId}
+              busy={busyIds.has(entry.ruleId)}
               onToggle={setEnabled ? (enabled) => {
                 const flip = (value: boolean) => setEntries((current) => current.map((row) => (row.ruleId === entry.ruleId ? { ...row, enabled: value } : row)));
                 flip(enabled);
@@ -306,12 +312,13 @@ export function CtoEventTriggerRows({ sessionId, pin, variant }: CtoEventTrigger
                   }
                 }, enabled ? "Couldn't resume it." : "Couldn't pause it.");
               } : undefined}
-              onTest={sendTest ? () => void act(entry, async () => {
+              // A paused trigger logs a test as skipped and starts nothing: no test to offer.
+              onTest={sendTest && entry.enabled ? () => void act(entry, async () => {
                 const result = await sendTest({ ruleId: entry.ruleId, hookId: entry.hookId });
                 showToast({
                   tone: result.ok ? "info" : "warning",
                   title: result.ok ? "Test sent" : "The test didn't go through",
-                  message: result.ok ? "It arrives in this chat like a real event." : result.response,
+                  message: result.ok ? "It arrives in this chat like a real event, unless its conditions skip it. The row shows what happened." : result.response,
                 });
               }, "Couldn't send the test.") : undefined}
               onDelete={deleteTrigger ? () => void (async () => {

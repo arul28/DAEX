@@ -105,10 +105,11 @@ export function createCtoMemoryTidier(deps: {
   const getHealth = (now = Date.now()): CtoMemoryHealth => {
     const state = readState();
     const before = hotText();
-    let preview = { savedBytes: 0, items: 0 };
+    let preview: CtoMemoryHealth["preview"] = { savedBytes: 0, items: 0, finishedWork: 0 };
     try {
       const plan = planNow(before, now);
-      preview = { savedBytes: plan.beforeBytes - plan.afterBytes, items: plan.removals.length };
+      const work = deps.openWork.planPruneFinished(new Date(now - TIDY_DONE_WORK_AGE_MS).toISOString());
+      preview = { savedBytes: plan.beforeBytes - plan.afterBytes, items: plan.removals.length, finishedWork: work?.cleared ?? 0 };
     } catch (error) {
       deps.warn("cto_memory.tidy_preview_failed", error);
     }
@@ -265,10 +266,12 @@ export function createCtoMemoryTidier(deps: {
       });
     } catch (error) {
       deps.warn("cto_memory.tidy_write_failed", error);
+      let restored = true;
       for (const area of written) {
         try {
           learning.writeLineArea(area, before[area]);
         } catch (restoreError) {
+          restored = false;
           deps.warn("cto_memory.tidy_restore_failed", restoreError);
         }
       }
@@ -276,12 +279,27 @@ export function createCtoMemoryTidier(deps: {
         try {
           deps.openWork.replaceOpenWorkText(work.before);
         } catch (restoreError) {
+          restored = false;
           deps.warn("cto_memory.tidy_restore_failed", restoreError);
         }
       }
-      // The notes are back in the file: the archive must not list them as gone.
-      if (leavingNotes.size) archive?.markPinnedMatching(new Set(parseNoteLines(before.project_notes).map(ctoNoteKey)));
-      return { tidied: false, note: "Couldn't save the tidy, so memory is as it was. Try again." };
+      // Pin only the notes that are back in the file: one the rollback could
+      // not put back stays findable in the archive.
+      if (leavingNotes.size) {
+        let present: string[] = [];
+        try {
+          present = parseNoteLines(learning.readLineArea("project_notes"));
+        } catch (readError) {
+          deps.warn("cto_memory.tidy_restore_failed", readError);
+        }
+        archive?.markPinnedMatching(new Set(present.map(ctoNoteKey)));
+      }
+      return {
+        tidied: false,
+        note: restored
+          ? "Couldn't save the tidy, so memory is as it was. Try again."
+          : "Couldn't save the tidy or fully put memory back. Anything missing is in the memory archive.",
+      };
     }
     resetTurns(new Date(now).toISOString());
     deps.onChanged?.();

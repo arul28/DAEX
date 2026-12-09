@@ -120,7 +120,12 @@ struct BotMemoryPage: View {
     func size(_ bytes: Int) -> String {
       bytes >= 1024 ? String(format: "%.1f KB", Double(bytes) / 1024) : "\(bytes) bytes"
     }
-    let status = health.previewSavedBytes > 0 ? "A tidy would free \(size(health.previewSavedBytes))" : "Nothing to tidy right now"
+    let finishedWork = health.previewFinishedWork
+    let status = health.previewSavedBytes > 0
+      ? "A tidy would free \(size(health.previewSavedBytes))"
+      : finishedWork > 0
+        ? "A tidy would clear \(finishedWork) finished open-work \(finishedWork == 1 ? "item" : "items")"
+        : "Nothing to tidy right now"
     let lastTidy = health.lastTidyAt.flatMap { ISO8601DateFormatter().date(from: $0) }
       .map { " · tidied \(RelativeDateTimeFormatter().localizedString(for: $0, relativeTo: Date()))" } ?? ""
     return ADESettingsSection("Memory health", hint: "Tidies by itself after 12 of your messages once it's three-quarters full, never on a timer") {

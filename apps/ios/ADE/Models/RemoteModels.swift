@@ -3061,9 +3061,11 @@ struct CtoMemoryHealth: Codable, Hashable {
   var lastTidyAt: String?
   var previewSavedBytes: Int
   var previewItems: Int
+  /// Finished open-work items a tidy would clear (0 from older hosts).
+  var previewFinishedWork: Int
 
   private enum CodingKeys: String, CodingKey { case hotBytes, hotLimitBytes, personTurnsSinceTidy, lastTidyAt, preview }
-  private enum PreviewKeys: String, CodingKey { case savedBytes, items }
+  private enum PreviewKeys: String, CodingKey { case savedBytes, items, finishedWork }
 
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -3075,6 +3077,7 @@ struct CtoMemoryHealth: Codable, Hashable {
     let preview = try? c.nestedContainer(keyedBy: PreviewKeys.self, forKey: .preview)
     previewSavedBytes = ((try? preview?.decodeIfPresent(Int.self, forKey: .savedBytes)) ?? nil) ?? 0
     previewItems = ((try? preview?.decodeIfPresent(Int.self, forKey: .items)) ?? nil) ?? 0
+    previewFinishedWork = ((try? preview?.decodeIfPresent(Int.self, forKey: .finishedWork)) ?? nil) ?? 0
   }
 
   func encode(to encoder: Encoder) throws {
@@ -3086,6 +3089,7 @@ struct CtoMemoryHealth: Codable, Hashable {
     var preview = c.nestedContainer(keyedBy: PreviewKeys.self, forKey: .preview)
     try preview.encode(previewSavedBytes, forKey: .savedBytes)
     try preview.encode(previewItems, forKey: .items)
+    try preview.encode(previewFinishedWork, forKey: .finishedWork)
   }
 }
 

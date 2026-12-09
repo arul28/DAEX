@@ -417,6 +417,16 @@ export function createCtoLearningService(args: CtoLearningServiceArgs) {
 
   /* ── Undone list ── */
 
+  /**
+   * What an Undo blocks from now on. Undoing a rewrite also protects the line
+   * it put back, so the next tidy does not take that line away again.
+   */
+  const undoneEntriesFor = (change: CtoLearnedChange): UndoneItem[] => {
+    const at = nowIso();
+    const entries: UndoneItem[] = [{ area: change.area, op: change.op, text: change.text, at }];
+    if (change.op === "changed" && change.previous) entries.push({ area: change.area, op: "removed", text: change.previous, at });
+    return entries;
+  };
   const readUndone = (): UndoneItem[] => {
     const raw = readFileOrEmpty(undonePath);
     if (!raw.trim()) return [];
@@ -1180,7 +1190,7 @@ export function createCtoLearningService(args: CtoLearningServiceArgs) {
     for (const change of record.changes) {
       if (change.undone) continue;
       if (change.area !== "skill" && whole.has(change.area)) {
-        writeUndone([...readUndone(), { area: change.area, op: change.op, text: change.text, at: nowIso() }]);
+        writeUndone([...readUndone(), ...undoneEntriesFor(change)]);
         change.undone = true;
         continue;
       }
@@ -1279,7 +1289,7 @@ export function createCtoLearningService(args: CtoLearningServiceArgs) {
     if (baseline) saveBaseline(baseline);
     // The refusal first: if it can't be saved this throws with the change not
     // yet marked undone, so pressing Undo again finishes it.
-    writeUndone([...readUndone(), { area: change.area, op: change.op, text: change.text, at: nowIso() }]);
+    writeUndone([...readUndone(), ...undoneEntriesFor(change)]);
     change.undone = true;
     try {
       writeRecord(record);
