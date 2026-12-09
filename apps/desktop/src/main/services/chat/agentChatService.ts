@@ -525,7 +525,7 @@ import {
   isFastModeEnabledSetting,
 } from "../../../shared/fastModePolicy";
 import type { ChatLaunchArgs } from "../../../shared/types/chatLaunch";
-import { applySteerOrder, moveSteerId, STEER_NO_LONGER_QUEUED_MESSAGE, steerNoticeResolvesSteer } from "../../../shared/steerOrder";
+import { applySteerOrder, moveSteerId, STEER_NO_LONGER_QUEUED_MESSAGE } from "../../../shared/steerOrder";
 import { foldsCase } from "../../../shared/pathCase";
 import { createParentWakeBatcher } from "./parentWakeBatcher";
 import { checkAgentSpawn, createAgentSpawnBurstTracker, isLiveSpawnChild } from "./agentSpawnGuard";
@@ -1683,7 +1683,7 @@ import {
   isDroppedSteerDeliveryState,
   isSettledSteerDeliveryState,
   parseAgentChatTranscript,
-  steerLeftQueueDeliveryState,
+  readSteerQueueStanding,
   steerReachedModel,
   type UserMessageChatEvent,
 } from "../../../shared/chatTranscript";
@@ -29254,18 +29254,10 @@ export function createAgentChatService(args: {
     if (!saved?.length || managed.session.provider === "claude") return;
     if (!chatRuntimeOwnershipDecision(persisted?.runtimeOwner ?? null).adoptable) return;
     const held = new Set((managed.usageLimitHeldSteers ?? []).map((steer) => steer.steerId));
-    // Per id, whether its latest queued, sent or cancelled row says it left the queue.
-    const settled = new Map<string, boolean>();
-    for (const { event } of transcriptEvents) {
-      if (event.type === "user_message" && event.steerId) {
-        if (event.deliveryState === "queued") settled.set(event.steerId, false);
-        else if (steerLeftQueueDeliveryState(event.deliveryState)) settled.set(event.steerId, true);
-      } else if (event.type === "system_notice" && event.steerId && steerNoticeResolvesSteer(event.message)) {
-        settled.set(event.steerId, true);
-      }
-    }
+    // A message the transcript says already left the queue is not restored.
+    const standing = readSteerQueueStanding(transcriptEvents.map((envelope) => envelope.event));
     const joining = hydratePersistedPendingSteers(
-      saved.filter((steer) => !held.has(steer.steerId) && !settled.get(steer.steerId)),
+      saved.filter((steer) => !held.has(steer.steerId) && !standing.get(steer.steerId)?.left),
       managed,
     );
     if (joining.length) managed.usageLimitHeldSteers = [...(managed.usageLimitHeldSteers ?? []), ...joining];

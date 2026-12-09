@@ -3748,6 +3748,8 @@ export function createAutomationService({
       // A passed-on message lands after the chat's turn there: one meant to
       // stop that turn and take its place can't be honored, so it says so.
       if (args?.kind === "interrupt-replace") {
+        // While the move is still being sent it may yet fail and the step run here.
+        if (isChatMoveInFlightError(error)) return { status: "failed", output: `${refusal} This step did not run.`, heldForMovedChat: true };
         return {
           status: "failed",
           output: `${refusal} A message that stops the chat's turn can't be passed on to that machine, so this step did not run.`,

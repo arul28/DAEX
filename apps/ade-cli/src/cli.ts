@@ -35613,7 +35613,7 @@ async function runServe(
       import("../../desktop/src/main/services/chat/externalChats"),
     ]);
     const crossMachineStateDir = path.join(layout.adeDir, "cross-machine");
-    externalChats.configureExternalChatStore(path.join(crossMachineStateDir, "external-chats.json"));
+    externalChats.configureExternalChatStore(path.join(crossMachineStateDir, "external-chats.json"), { logger: headlessProjectLogger });
     crossScopeChats = createCrossScopeChats({
       projectRegistry,
       scopeRegistry: {

@@ -51,7 +51,7 @@ import {
   type MovedParentGrant,
 } from "../../../../desktop/src/main/services/chat/externalChats";
 import { cutTextAtCodePoint } from "../../../../desktop/src/shared/codePointText";
-import { writeFileAtomic } from "../../../../desktop/src/main/services/state/durableFile";
+import { setAsideCorruptFile, writeFileAtomic } from "../../../../desktop/src/main/services/state/durableFile";
 import { withSyncFileLock } from "../../../../desktop/src/main/services/state/syncFileLock";
 import { resolveReadableHistoryPath } from "../../../../desktop/src/main/services/storage/historyCompression";
 import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
@@ -147,6 +147,11 @@ type OutboxEntry = {
    * became of it, and is never tried or given up here.
    */
   handedOffAt?: number;
+  /**
+   * Its caller let go of its own copy once this outbox took it (a durable
+   * forward, a same-machine report): never evicted to make room.
+   */
+  durable?: true;
 };
 
 type RemoteOutboxEntry = OutboxEntry & { target: Extract<OutboxTarget, { kind: "remote" }> };
@@ -248,22 +253,23 @@ function readJsonArray(filePath: string): unknown[] {
 
 /**
  * A file every brain on the home writes, read to merge in: none when it does
- * not exist yet; null when it exists but could not be read or parsed, so the
+ * not exist yet. `unreadable` when it exists but could not be read (the
  * caller leaves it as it is rather than replace another brain's records with
- * its own alone.
+ * its own alone); `corrupt` when it reads but does not parse (damaged for
+ * good: the caller sets it aside and writes a fresh one).
  */
-function readSharedJsonArray(filePath: string): unknown[] | null {
+function readSharedJsonArray(filePath: string): unknown[] | "unreadable" | "corrupt" {
   let text: string;
   try {
     text = fs.readFileSync(filePath, "utf8");
   } catch (error) {
-    return (error as NodeJS.ErrnoException | null)?.code === "ENOENT" ? [] : null;
+    return (error as NodeJS.ErrnoException | null)?.code === "ENOENT" ? [] : "unreadable";
   }
   try {
     const raw = JSON.parse(text) as unknown;
-    return Array.isArray(raw) ? raw : null;
+    return Array.isArray(raw) ? raw : "corrupt";
   } catch {
-    return null;
+    return "corrupt";
   }
 }
 
@@ -315,6 +321,7 @@ function readOutboxEntry(value: unknown): OutboxEntry | null {
     firstQueuedAt: number("firstQueuedAt"),
     nextAttemptAt: number("nextAttemptAt"),
     ...(typeof record.forwardedFrom === "string" && record.forwardedFrom ? { forwardedFrom: record.forwardedFrom } : {}),
+    ...(record.durable === true ? { durable: true as const } : {}),
     ...(typeof record.forwardToken === "string" && record.forwardToken ? { forwardToken: record.forwardToken } : {}),
     ...(typeof record.handedOffAt === "number" ? { handedOffAt: record.handedOffAt } : {}),
   };
@@ -506,23 +513,42 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
   const forgetEntry = (key: string): void => {
     outbox = outbox.filter((candidate) => candidate.key !== key);
   };
+  /** Over the cap, the oldest entries no caller still holds a copy of go first; a durable one never. */
   const trimOutbox = (): void => {
-    if (outbox.length > MAX_OUTBOX) outbox = outbox.slice(-MAX_OUTBOX);
+    while (outbox.length > MAX_OUTBOX) {
+      const index = outbox.findIndex((entry) => !entry.durable);
+      if (index < 0) return;
+      outbox = [...outbox.slice(0, index), ...outbox.slice(index + 1)];
+    }
   };
   // Unlike the outbox, every brain on this home reads and writes these two
   // files: a write merges the file in first, so it never drops a child or a
   // grant another brain recorded since this one read it.
   const childKey = (record: RemoteChildRecord): string => record.childSessionId;
   const grantKey = (record: MovedParentGrantRecord): string => `${record.parentChatSessionId}\0${record.sourceMachineKey}`;
+  /**
+   * The file's records, for a merge. Null, merging nothing, when it is there
+   * but could not be read. One that does not parse is set aside (kept beside
+   * it, logged) and counts as empty, so this brain's records are written
+   * fresh: left in place, it would refuse every brain's save for good.
+   */
+  const sharedRecordsOnDisk = (filePath: string, label: string): unknown[] | null => {
+    const onDisk = readSharedJsonArray(filePath);
+    if (onDisk === "unreadable") return null;
+    if (onDisk !== "corrupt") return onDisk;
+    const aside = setAsideCorruptFile(filePath, now());
+    logger?.warn(`cross_scope_chats.${label}_file_corrupt`, { setAside: aside !== null });
+    return aside ? [] : null;
+  };
   /** False, merging nothing, when the file is there but could not be read. */
   const mergeChildrenFromDisk = (): boolean => {
-    const onDisk = readSharedJsonArray(childrenPath);
+    const onDisk = sharedRecordsOnDisk(childrenPath, "children");
     if (!onDisk) return false;
     remoteChildren = mergeUsedRecords(remoteChildren, onDisk.flatMap((entry) => readRemoteChild(entry) ?? []), childKey, now());
     return true;
   };
   const mergeGrantsFromDisk = (): boolean => {
-    const onDisk = readSharedJsonArray(movedParentsPath);
+    const onDisk = sharedRecordsOnDisk(movedParentsPath, "moved_parents");
     if (!onDisk) return false;
     movedParentGrants = mergeUsedRecords(movedParentGrants, onDisk.flatMap((entry) => readMovedParentGrant(entry) ?? []), grantKey, now());
     return true;
@@ -1120,8 +1146,9 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
         target = { kind: "local" };
       }
       // Full: a durable report is handed back rather than make room by
-      // dropping a report this outbox already accepted.
-      if (durable && outbox.length >= MAX_OUTBOX) {
+      // dropping a report this outbox already accepted; any report is when
+      // every entry is one whose caller let go of its own copy.
+      if (outbox.length >= MAX_OUTBOX && (durable || outbox.every((entry) => entry.durable))) {
         logger?.warn("cross_scope_chats.outbox_full", { key });
         return false;
       }
@@ -1137,6 +1164,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
         nextAttemptAt: now(),
         ...(forwardedFrom ? { forwardedFrom } : {}),
         ...(forwardToken ? { forwardToken } : {}),
+        ...(durable ? { durable: true as const } : {}),
       }];
       trimOutbox();
       if (!saveOutbox() && durable) {
@@ -1167,6 +1195,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
         attempts: 0,
         firstQueuedAt: now(),
         nextAttemptAt: now(),
+        durable: true,
       };
       const before = outbox;
       outbox = [...outbox, entry];

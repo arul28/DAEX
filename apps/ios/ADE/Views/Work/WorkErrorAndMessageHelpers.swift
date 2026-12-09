@@ -2864,7 +2864,11 @@ func derivePendingWorkSteers(from transcript: [WorkChatEnvelope]) -> [WorkPendin
       } else if let steerId, workSystemNoticeMovesQueuedSteer(message) {
         // Moved off this chat (to another machine or a new chat), not sent:
         // its chip goes, and a later queued row (it came back) shows it again.
+        // Out of the text indexes too, so a fresh send of the same words is
+        // never taken for it.
         queue.removeValue(forKey: steerId)
+        queuedSteerIdsByText.removeSteerId(steerId)
+        awaitingEchoByText.removeSteerId(steerId)
       }
     case .queueReordered(let steerIds):
       // The host's order after a reorder. Ids it does not name (queued after

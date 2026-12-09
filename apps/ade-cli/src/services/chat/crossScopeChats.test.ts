@@ -870,15 +870,15 @@ describe("cross-scope chat wakes", () => {
     expect(destProject.chats.deliverExternalChildCompletion).toHaveBeenCalledTimes(3);
   });
 
-  it("never replaces a shared file it could not read with its own records: the save fails, and the next one keeps both brains'", () => {
+  it("sets a damaged shared file aside instead of overwriting it or failing every save, and keeps both brains' records after", () => {
     const { service, stateDir } = setup({});
     const grantsFile = path.join(stateDir, "moved-parent-grants.json");
     const storeFile = path.join(stateDir, "external-chats.json");
-    // Files on the home that do not parse.
-    const unreadableGrants = '[{"parentChatSessionId":"moved-other"';
-    const unreadableStore = '{"childWakeTokens":{"child-other"';
-    fs.writeFileSync(grantsFile, unreadableGrants);
-    fs.writeFileSync(storeFile, unreadableStore);
+    // Files on the home that read but do not parse (written by atomic rename, so damaged for good).
+    const damagedGrants = '[{"parentChatSessionId":"moved-other"';
+    const damagedStore = '{"childWakeTokens":{"child-other"';
+    fs.writeFileSync(grantsFile, damagedGrants);
+    fs.writeFileSync(storeFile, damagedStore);
     const grant = (parentChatSessionId: string) => ({
       parentChatSessionId,
       parentProjectRoot: "/projects/b",
@@ -886,13 +886,17 @@ describe("cross-scope chat wakes", () => {
       sourceMachineName: "Cloud Box",
       wakeToken: `tok-${parentChatSessionId}`,
     });
+    const asideOf = (file: string) => fs.readdirSync(stateDir).filter((name) => name.startsWith(`${path.basename(file)}.corrupt-`));
 
-    expect(service.router.recordMovedParentGrant?.(grant("moved-here"))).toBe(false);
-    expect(rememberForwardedParentWakeToken("remote:box:moved", "tok-move")).toBe(false);
-    expect(fs.readFileSync(grantsFile, "utf8")).toBe(unreadableGrants);
-    expect(fs.readFileSync(storeFile, "utf8")).toBe(unreadableStore);
+    // Saved: the damaged copies are kept beside the files, never deleted, and this brain's records are written fresh.
+    expect(service.router.recordMovedParentGrant?.(grant("moved-here"))).toBe(true);
+    expect(rememberForwardedParentWakeToken("remote:box:moved", "tok-move")).toBe(true);
+    expect(asideOf(grantsFile).map((name) => fs.readFileSync(path.join(stateDir, name), "utf8"))).toEqual([damagedGrants]);
+    expect(asideOf(storeFile).map((name) => fs.readFileSync(path.join(stateDir, name), "utf8"))).toEqual([damagedStore]);
+    expect((JSON.parse(fs.readFileSync(storeFile, "utf8")) as { movedParentWakeTokens: Record<string, unknown> }).movedParentWakeTokens)
+      .toHaveProperty(["target:remote:box:moved"]);
 
-    // Readable again (another brain wrote it whole): the next save merges it in and keeps this brain's earlier grant too.
+    // Another brain then writes the file whole: the next save merges it in and keeps this brain's earlier grant too.
     fs.writeFileSync(grantsFile, JSON.stringify([{ ...grant("moved-other"), parentScope: null, recordedAt: 1_000_000, usedAt: 1_000_000 }]));
     expect(service.router.recordMovedParentGrant?.(grant("moved-later"))).toBe(true);
     const saved = (JSON.parse(fs.readFileSync(grantsFile, "utf8")) as Array<{ parentChatSessionId: string }>).map((entry) => entry.parentChatSessionId);

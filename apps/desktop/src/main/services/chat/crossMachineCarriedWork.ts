@@ -10,8 +10,7 @@ import { randomUUID } from "node:crypto";
 import { BRAND } from "../../../shared/brand";
 import { cutTextAtCodePoint } from "../../../shared/codePointText";
 import { isPlainPromptMessage, parseMessageAuthor } from "../../../shared/messageAuthor";
-import { steerLeftQueueDeliveryState } from "../../../shared/chatTranscript";
-import { steerNoticeMovesSteer, steerNoticeResolvesSteer } from "../../../shared/steerOrder";
+import { readSteerQueueStanding } from "../../../shared/chatTranscript";
 import type {
   AgentChatCrossMachineHandoffCapsule,
   AgentChatCrossMachineHeldMessage,
@@ -314,26 +313,10 @@ export function createCrossMachineCarriedWork<TManaged extends CarriedWorkSessio
         ...(managed.runtime?.pendingSteers ?? []),
       ].map((steer) => steer.steerId),
     );
-    const shown = new Set<string>();
-    // Per id, whether its latest queued, delivering or delivered row says it went.
-    const sent = new Map<string, boolean>();
-    // Ids whose latest word here is that they moved to another machine: not
-    // sent, but their queued row no longer shows, so it is written again.
-    const movedAway = new Set<string>();
-    for (const { event } of deps.readTranscriptEnvelopes(managed)) {
-      if (event.type === "user_message" && event.steerId) {
-        shown.add(event.steerId);
-        movedAway.delete(event.steerId);
-        if (event.deliveryState === "queued") sent.set(event.steerId, false);
-        else if (steerLeftQueueDeliveryState(event.deliveryState)) sent.set(event.steerId, true);
-      } else if (event.type === "system_notice" && event.steerId && steerNoticeResolvesSteer(event.message)) {
-        sent.set(event.steerId, true);
-        movedAway.delete(event.steerId);
-      } else if (event.type === "system_notice" && event.steerId && steerNoticeMovesSteer(event.message)) {
-        movedAway.add(event.steerId);
-      }
-    }
-    const steers = messages.filter((message) => !queued.has(message.steerId) && !sent.get(message.steerId)).map((message): QueuedSteer => ({
+    // A message that already went is never queued again. One whose latest
+    // word here is that it moved away (it comes back) gets its row again.
+    const standing = readSteerQueueStanding(deps.readTranscriptEnvelopes(managed).map((envelope) => envelope.event));
+    const steers = messages.filter((message) => !queued.has(message.steerId) && !standing.get(message.steerId)?.left).map((message): QueuedSteer => ({
       steerId: message.steerId,
       uuid: randomUUID(),
       text: message.text,
@@ -344,7 +327,8 @@ export function createCrossMachineCarriedWork<TManaged extends CarriedWorkSessio
       ...(message.plainPrompt ? { metadata: { plainPrompt: true as const } } : {}),
     }));
     for (const steer of steers) {
-      if (!shown.has(steer.steerId) || movedAway.has(steer.steerId)) deps.emitQueuedSteerRow(managed, steer);
+      const seen = standing.get(steer.steerId);
+      if (!seen?.shown || seen.movedAway) deps.emitQueuedSteerRow(managed, steer);
     }
     if (steers.length) managed.usageLimitHeldSteers = [...(managed.usageLimitHeldSteers ?? []), ...steers];
     // On disk before the source drops them: a write that failed, or waits

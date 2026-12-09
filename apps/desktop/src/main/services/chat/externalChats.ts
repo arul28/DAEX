@@ -24,7 +24,7 @@ import path from "node:path";
 import { readPermissionLevel, type PermissionLevel } from "../../../shared/permissionLadder";
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
 import type { AgentChatHostContinuationReason, AgentChatSpawnCompletion } from "../../../shared/types/chat";
-import { writeFileAtomic } from "../state/durableFile";
+import { setAsideCorruptFile, writeFileAtomic } from "../state/durableFile";
 import { withSyncFileLock } from "../state/syncFileLock";
 import { cutTextAtCodePoint } from "../../../shared/codePointText";
 
@@ -130,9 +130,18 @@ let missRereadAt = 0;
 /** The file as this process last read or wrote it, so a miss never parses an unchanged one again. */
 let storeStamp = "";
 
+/** Where a save that failed is said (the brain's log); nothing in tests or the desktop. */
+type StoreLogger = { warn(event: string, meta?: Record<string, unknown>): void };
+let storeLogger: StoreLogger | null = null;
+/** One line an hour while the file stays unreadable: every save fails until it is readable again. */
+const UNREADABLE_WARN_EVERY_MS = 60 * 60_000;
+let unreadableWarnedAt = 0;
+
 /** Persist the registry at `filePath` (the brain's machine state dir). */
-export function configureExternalChatStore(filePath: string | null): void {
+export function configureExternalChatStore(filePath: string | null, options?: { logger?: StoreLogger | null }): void {
   storePath = filePath;
+  storeLogger = options?.logger ?? null;
+  unreadableWarnedAt = 0;
   loaded = false;
   missRereadAt = 0;
   storeStamp = "";
@@ -173,11 +182,12 @@ function stampOf(filePath: string): string {
 }
 
 /**
- * The file's entries; none when it does not exist. Null when it exists but
- * could not be read or parsed: a save then leaves it as it is rather than
- * replace another brain's entries with this one's alone.
+ * The file's entries; none when it does not exist. `unreadable` when it exists
+ * but could not be read: a save then leaves it as it is rather than replace
+ * another brain's entries with this one's alone. `corrupt` when it reads but
+ * does not parse: damaged for good, so a save sets it aside and writes anew.
  */
-function readStore(filePath: string): StoredExternalChats | null {
+function readStore(filePath: string): StoredExternalChats | "unreadable" | "corrupt" {
   const store: StoredExternalChats = {
     chats: new Map(),
     childWakeTokens: new Map(),
@@ -188,11 +198,11 @@ function readStore(filePath: string): StoredExternalChats | null {
   try {
     text = fs.readFileSync(filePath, "utf8");
   } catch (error) {
-    return (error as NodeJS.ErrnoException | null)?.code === "ENOENT" ? store : null;
+    return (error as NodeJS.ErrnoException | null)?.code === "ENOENT" ? store : "unreadable";
   }
   try {
     const raw = JSON.parse(text) as unknown;
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "corrupt";
     const stored = raw as { chats?: unknown; childWakeTokens?: unknown; movedParentWakeTokens?: unknown; deletedMovedCopies?: unknown };
     for (const [id, value] of Object.entries(stored.chats && typeof stored.chats === "object" ? stored.chats : {})) {
       const context = readContext(value);
@@ -237,10 +247,9 @@ function readStore(filePath: string): StoredExternalChats | null {
       }
     }
   } catch {
-    // Unparsable: nothing is taken from it, and no save overwrites it. Going
-    // without it costs a ceiling (the child falls back to `ask`) or a wake
-    // route, never a wrong grant.
-    return null;
+    // Unparsable: nothing is taken from it. Going without it costs a ceiling
+    // (the child falls back to `ask`) or a wake route, never a wrong grant.
+    return "corrupt";
   }
   return store;
 }
@@ -326,8 +335,8 @@ function load(): void {
   if (!storePath) return;
   const stamp = stampOf(storePath);
   const stored = readStore(storePath);
-  // Unreadable: a later miss reads it again.
-  if (!stored) return;
+  // Unreadable or damaged: a later miss reads it again, and a save sets a damaged one aside.
+  if (typeof stored === "string") return;
   storeStamp = stamp;
   mergeStore(stored);
 }
@@ -350,8 +359,8 @@ function lookup<T>(map: Map<string, T>, key: string, options?: { everyMiss?: boo
   const stamp = stampOf(storePath);
   if (stamp === storeStamp) return undefined;
   const stored = readStore(storePath);
-  // Unreadable: the stamp is kept, so a later miss reads it again.
-  if (!stored) return undefined;
+  // Unreadable or damaged: the stamp is kept, so a later miss reads it again.
+  if (typeof stored === "string") return undefined;
   storeStamp = stamp;
   mergeStore(stored);
   evictAfterMerge();
@@ -380,8 +389,24 @@ function save(): boolean {
   try {
     fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
     return withSyncFileLock(`${filePath}.lock`, () => {
-      const stored = readStore(filePath);
-      if (!stored) return false;
+      let stored = readStore(filePath);
+      if (stored === "unreadable") {
+        const at = Date.now();
+        if (at - unreadableWarnedAt >= UNREADABLE_WARN_EVERY_MS) {
+          unreadableWarnedAt = at;
+          storeLogger?.warn("external_chats.store_unreadable", { file: path.basename(filePath) });
+        }
+        return false;
+      }
+      if (stored === "corrupt") {
+        // Damaged for good: kept beside it, and this brain's entries written
+        // fresh, or every brain's save would fail from now on.
+        const aside = setAsideCorruptFile(filePath);
+        storeLogger?.warn("external_chats.store_corrupt", { file: path.basename(filePath), setAside: aside !== null });
+        if (!aside) return false;
+        stored = readStore(filePath);
+        if (typeof stored === "string") return false;
+      }
       mergeStore(stored);
       evictAfterMerge();
       writeFileAtomic(filePath, JSON.stringify({

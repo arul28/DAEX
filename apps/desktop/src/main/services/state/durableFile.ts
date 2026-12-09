@@ -387,6 +387,23 @@ export async function writeFileAtomicAsync(
  * some network shares) falls back to an exclusive create in place; any other
  * link failure propagates.
  */
+/**
+ * Moves a file that reads but no longer parses to `<file>.corrupt-<ms>` beside
+ * it, so the caller can write a fresh one and nothing is deleted. Written by
+ * atomic rename, such a file is damaged for good (a power loss without fsync,
+ * a disk fault), not half-written by another process. The new path, or null
+ * when it could not be moved.
+ */
+export function setAsideCorruptFile(filePath: string, nowMs: number = Date.now()): string | null {
+  const aside = `${filePath}.corrupt-${nowMs}`;
+  try {
+    fs.renameSync(filePath, aside);
+    return aside;
+  } catch {
+    return null;
+  }
+}
+
 export function createFileExclusive(
   filePath: string,
   data: string | Buffer,
