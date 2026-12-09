@@ -6,6 +6,7 @@ import {
   type UpdateTrack,
 } from "../../../shared/updateTrack";
 import { compareUpdateVersions } from "../../../shared/updateVersions";
+import { trafficCopFeedBaseUrl } from "../../../shared/trafficCopClient";
 import { scrubFreeTextThenCut } from "../../../shared/sentry/scrub";
 import type { Logger } from "../logging/logger";
 
@@ -53,6 +54,17 @@ export function createTrackFeedPolicy(args: {
    * Versions listed here are never offered by ordinary checks or track switches.
    */
   readSkippedVersions?: () => readonly string[];
+  /**
+   * Optional Traffic Cop base URL (account directory origin). When configured,
+   * ordinary checks and track switches read `/updates/feed/:track/` first and
+   * fall back seamlessly to direct GitHub feeds if the directory is unreachable.
+   */
+  trafficCopBaseUrl?: () => string | null | undefined;
+  /**
+   * Optional server revocation predicate (from Traffic Cop `/updates/policy`
+   * or a `410 release_revoked` feed response). Revoked versions are never offered.
+   */
+  isRevokedVersion?: (version: string) => boolean;
   logger: Logger;
 }) {
   const { updater, currentVersion, overrideFeedUrl, logger } = args;
@@ -76,9 +88,12 @@ export function createTrackFeedPolicy(args: {
   let switching: UpdateTrack | null = null;
   // The track the updater's feed is set up for; null until the first setup.
   let feedTrack: UpdateTrack | null = null;
-  // Whether this launch pointed the updater at the Beta feed. Kept apart from
-  // `feedTrack`, which a switch clears to force a new setup.
-  let pointedAtBetaFeed = false;
+  // Which feed backend is currently configured on `updater`.
+  let feedMode: "traffic_cop" | "github" | null = null;
+  let activeGenericFeedUrl: string | undefined;
+  // Whether this launch pointed the updater at a generic feed (Beta or Traffic Cop).
+  // Kept apart from `feedTrack`, which a switch clears to force a new setup.
+  let pointedAtGenericFeed = false;
   // Set only while this launch goes back to the build it came from: the feed
   // is that build's own release, and only that build is accepted.
   let goingBack: { version: string; url: string } | null = null;
@@ -86,6 +101,13 @@ export function createTrackFeedPolicy(args: {
 
   const isSkippedOffer = (version: string): boolean => {
     if (skippedVersion && compareUpdateVersions(version, skippedVersion) === 0) return true;
+    if (args.isRevokedVersion) {
+      try {
+        if (args.isRevokedVersion(version)) return true;
+      } catch (error) {
+        logger.warn("autoUpdate.revocation_check_failed", { message: scrubFreeTextThenCut(errorText(error), 300) });
+      }
+    }
     if (!args.readSkippedVersions) return false;
     try {
       for (const denied of args.readSkippedVersions()) {
@@ -100,19 +122,35 @@ export function createTrackFeedPolicy(args: {
   /** The track whose builds this launch takes: a switch's target, else the choice. */
   const targetTrack = (): UpdateTrack => switching ?? selected;
 
-  function configure(): void {
-    const track = targetTrack();
-    if (goingBack || overrideFeedUrl || feedTrack === track) return;
+  const resolveTrafficCopUrl = (track: UpdateTrack): string | null => {
+    if (!args.trafficCopBaseUrl) return null;
     try {
-      if (track === "beta") {
+      return trafficCopFeedBaseUrl(args.trafficCopBaseUrl(), track);
+    } catch {
+      return null;
+    }
+  };
+
+  function configure(options: { useGithubFallback?: boolean } = {}): void {
+    const track = targetTrack();
+    if (goingBack || overrideFeedUrl) return;
+    const trafficCopUrl = options.useGithubFallback ? null : resolveTrafficCopUrl(track);
+    const desiredMode: "traffic_cop" | "github" = trafficCopUrl ? "traffic_cop" : "github";
+    const desiredGenericUrl = trafficCopUrl ?? (track === "beta" ? BETA_FEED_BASE_URL : undefined);
+    if (feedTrack === track && feedMode === desiredMode && activeGenericFeedUrl === desiredGenericUrl) return;
+    try {
+      if (trafficCopUrl) {
+        updater.setFeedURL?.({ provider: "generic", url: trafficCopUrl });
+        pointedAtGenericFeed = true;
+      } else if (track === "beta") {
         updater.setFeedURL?.({ provider: "generic", url: BETA_FEED_BASE_URL });
-        pointedAtBetaFeed = true;
-      } else if (pointedAtBetaFeed || runningTrack === "beta") {
+        pointedAtGenericFeed = true;
+      } else if (pointedAtGenericFeed || runningTrack === "beta") {
         // A Stable build never got here before tracks existed, so its packaged
-        // feed is left exactly as it was; only a build that was pointed at the
-        // Beta feed, or a Beta build moving to Stable, is pointed back.
+        // feed is left exactly as it was; only a build that was pointed at a
+        // generic feed, or a Beta build moving to Stable, is pointed back.
         updater.setFeedURL?.({ provider: "github", owner: releaseOwner, repo: releaseRepo });
-        pointedAtBetaFeed = false;
+        pointedAtGenericFeed = false;
       }
       // On the GitHub feed a `-beta.` build would otherwise take the newest
       // release of any kind. Stable reads only `releases/latest`.
@@ -122,9 +160,16 @@ export function createTrackFeedPolicy(args: {
       // already checked the databases.
       updater.allowDowngrade = switching !== null;
       feedTrack = track;
-      logger.info("autoUpdate.track_feed_configured", { track, runningTrack, switching });
+      feedMode = desiredMode;
+      activeGenericFeedUrl = desiredGenericUrl;
+      logger.info("autoUpdate.track_feed_configured", {
+        track,
+        runningTrack,
+        switching,
+        feedMode: desiredMode,
+      });
     } catch (error) {
-      logger.warn("autoUpdate.track_feed_config_failed", { track, message: errorText(error) });
+      logger.warn("autoUpdate.track_feed_config_failed", { track, feedMode: desiredMode, message: errorText(error) });
     }
   }
 
@@ -145,6 +190,20 @@ export function createTrackFeedPolicy(args: {
     },
 
     configure,
+
+    /** Whether `version` is currently denied by skippedVersions / wentBackFrom (excluding revocation). */
+    isSkippedVersion(version: string): boolean {
+      if (skippedVersion && compareUpdateVersions(version, skippedVersion) === 0) return true;
+      if (!args.readSkippedVersions) return false;
+      try {
+        for (const denied of args.readSkippedVersions()) {
+          if (denied && compareUpdateVersions(version, denied) === 0) return true;
+        }
+      } catch (error) {
+        logger.warn("autoUpdate.policy_read_failed", { message: scrubFreeTextThenCut(errorText(error), 300) });
+      }
+      return false;
+    },
 
     /** Whether a build the feed answered with may be offered in this launch. */
     acceptsOffer(version: string): boolean {
@@ -175,10 +234,15 @@ export function createTrackFeedPolicy(args: {
       return { selected, running: runningTrack, switching };
     },
 
-    /** The feed a network probe should ask: the Beta feed while it is in use. */
+    /** The feed a network probe should ask: the active generic feed (Traffic Cop or Beta). */
     genericFeedUrl(): string | undefined {
       if (goingBack) return goingBack.url;
-      return overrideFeedUrl ?? (targetTrack() === "beta" ? BETA_FEED_BASE_URL : undefined);
+      return overrideFeedUrl ?? activeGenericFeedUrl ?? (targetTrack() === "beta" ? BETA_FEED_BASE_URL : undefined);
+    },
+
+    /** True when the updater is currently pointed at Traffic Cop rather than direct GitHub. */
+    isUsingTrafficCop(): boolean {
+      return !goingBack && !overrideFeedUrl && feedMode === "traffic_cop";
     },
 
     /** The build a go-back installs, or null. */
@@ -196,6 +260,9 @@ export function createTrackFeedPolicy(args: {
       goingBack = { version, url: releaseUrl };
       switching = null;
       feedTrack = null;
+      feedMode = null;
+      activeGenericFeedUrl = releaseUrl;
+      pointedAtGenericFeed = true;
       try {
         updater.setFeedURL?.({ provider: "generic", url: releaseUrl });
         updater.allowPrerelease = false;
@@ -211,6 +278,7 @@ export function createTrackFeedPolicy(args: {
       selected = target;
       switching = target === runningTrack ? null : target;
       feedTrack = null;
+      feedMode = null;
       configure();
     },
   };

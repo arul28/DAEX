@@ -25,6 +25,7 @@ import {
   LOCAL_PROVIDER_MODEL_COLORS,
   OPENCODE_PROVIDER_MODEL_COLORS,
 } from "./providerColors";
+import type { AttachmentMediaKind } from "./attachmentMedia";
 
 export type AuthType = "cli-subscription" | "api-key" | "oauth" | "openrouter" | "local";
 
@@ -145,6 +146,12 @@ export type ModelDescriptor = {
    * (`xhigh` -> `extra-high`). A prompt's `variant` must name OpenCode's key.
    */
   openCodeVariantKeys?: Record<string, string>;
+  /**
+   * The audio, video and PDF input this OpenCode model takes, from OpenCode's
+   * `capabilities.input`. Absent when OpenCode was never asked; then a file
+   * goes as a file part and OpenCode decides.
+   */
+  openCodeMediaInput?: AttachmentMediaKind[];
   /**
    * How OpenCode runs Fast for this row. A prompt takes one `variant` string,
    * so Fast and an effort combine only through the `<id>-fast` sibling model

@@ -166,6 +166,8 @@ export type AccountMachineRegistration = {
    * cloud computer sends none: it follows the account, never leads it.
    */
   updateTrack?: UpdateTrack;
+  /** Live running DAEX version reported on every machine heartbeat (migration 0112). */
+  runningVersion?: string;
   /**
    * This machine's battery and wall power, omitted when we could not read it.
    * A machine with no battery reports a null `batteryPercent`, never a zero.
@@ -768,6 +770,7 @@ export function buildAccountMachineRegistration(args: {
   /** Which install this is; see `describeAdeInstall`. */
   install?: { channel?: AdeInstallChannel; adeHome?: string } | null;
   updateTrack?: UpdateTrack | null;
+  runningVersion?: string | null;
 }): AccountMachineRegistration | null {
   const machineKey = args.machineKey.trim();
   const connectInfo = args.snapshot.pairingConnectInfo;
@@ -853,6 +856,7 @@ export function buildAccountMachineRegistration(args: {
     ...(args.install?.channel ? { channel: args.install.channel } : {}),
     ...(args.install?.adeHome ? { adeHome: args.install.adeHome } : {}),
     ...(args.updateTrack ? { updateTrack: args.updateTrack } : {}),
+    ...(args.runningVersion?.trim() ? { runningVersion: args.runningVersion.trim() } : {}),
   }, args.powerPublication ?? null);
 }
 
@@ -987,6 +991,8 @@ export function createAccountMachinePublisherService(options: {
   readUpdateAnnouncement?: () => { targetVersion: string | null } | null;
   /** The update track this computer follows, read on every publish; null sends none. */
   readUpdateTrack?: () => UpdateTrack | null;
+  /** The running DAEX version sent on every machine heartbeat. */
+  readRunningVersion?: () => string | null;
   /**
    * The ADE process that holds the machine-wide sync host lease when it is NOT
    * this one, or null when this brain holds it (or no conflict is readable).
@@ -1713,6 +1719,7 @@ export function createAccountMachinePublisherService(options: {
       powerPublication: readPowerPublication(),
       install: readAdeInstall(),
       updateTrack: options.readUpdateTrack?.() ?? null,
+      runningVersion: options.readRunningVersion?.() ?? null,
     });
     if (!observedRegistration) {
       outcome("machine_key_unavailable", {
@@ -2603,6 +2610,7 @@ export function createBrainAccountMachinePublisherService(options: {
       return updating ? { targetVersion: updating.targetVersion ?? null } : null;
     },
     readUpdateTrack: () => (options.runningVersion && !isAdeCloudComputer() ? resolveCloudUpdateTrack(options.runningVersion) : null),
+    readRunningVersion: () => options.runningVersion?.trim() || null,
     readCompetingSyncHostOwner: options.readCompetingSyncHostOwner,
     getMachineIdentitySigningPublicKey: () =>
       signingStore.getOrCreate().publicKeyRawBase64,

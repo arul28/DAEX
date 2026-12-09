@@ -2086,6 +2086,60 @@ describe("cancel", () => {
     expect(harness.agent.methodsReceived()).not.toContain(ACP_METHOD.sessionCancel);
   });
 
+  it("resends a prompt the agent refused for its media (-32602) once, with path hints, and never for other errors", async () => {
+    const harness = makeHarness(qwenDialect);
+    const prompts: unknown[] = [];
+    harness.agent.on(ACP_METHOD.sessionPrompt, (params) => {
+      prompts.push((params as { prompt: unknown }).prompt);
+      return prompts.length === 1
+        ? { error: { code: -32602, message: "audio block is malformed" } }
+        : { result: { stopReason: "end_turn" } };
+    });
+    const session = await withDeadline("open", harness.open());
+    const pathOnly = [{ type: "text" as const, text: "go\n[File attached (audio/mpeg): /lane/a.mp3] Not sent inline." }];
+    await withDeadline("turn", session.prompt({
+      turnId: "turn-1",
+      blocks: [{ type: "text", text: "go" }, { type: "audio", data: "SUQz", mimeType: "audio/mpeg" }],
+      pathOnlyBlocks: async () => pathOnly,
+    }));
+    expect(prompts).toEqual([
+      [{ type: "text", text: "go" }, { type: "audio", data: "SUQz", mimeType: "audio/mpeg" }],
+      pathOnly,
+    ]);
+
+    // A prompt with no media is never resent: the refusal is about something else.
+    prompts.length = 0;
+    harness.agent.on(ACP_METHOD.sessionPrompt, (params) => {
+      prompts.push((params as { prompt: unknown }).prompt);
+      return { error: { code: -32602, message: "bad params" } };
+    });
+    await expect(withDeadline("turn", session.prompt({
+      turnId: "turn-2",
+      blocks: goBlocks,
+      pathOnlyBlocks: async () => pathOnly,
+    }))).rejects.toThrow(/bad params/);
+    expect(prompts).toHaveLength(1);
+
+    // A Stop while the path-only prompt is built: nothing more is sent, and
+    // the turn ends as stopped instead of starting the agent again.
+    prompts.length = 0;
+    harness.agent.on(ACP_METHOD.sessionPrompt, (params) => {
+      prompts.push((params as { prompt: unknown }).prompt);
+      return { error: { code: -32602, message: "audio block is malformed" } };
+    });
+    harness.agent.on(ACP_METHOD.sessionCancel, () => ({ result: {} }));
+    const stopped = await withDeadline("turn", session.prompt({
+      turnId: "turn-3",
+      blocks: [{ type: "text", text: "go" }, { type: "audio", data: "SUQz", mimeType: "audio/mpeg" }],
+      pathOnlyBlocks: async () => {
+        await session.cancel("stopped");
+        return pathOnly;
+      },
+    }));
+    expect(prompts).toHaveLength(1);
+    expect(stopped.interrupted).toBe(true);
+  });
+
   it("marks the turn interrupted when the caller's stop flag is up as the result arrives", async () => {
     const harness = makeHarness(qwenDialect);
     harness.agent.on(ACP_METHOD.sessionPrompt, () => ({ result: { stopReason: "end_turn" } }));

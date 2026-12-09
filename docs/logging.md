@@ -395,6 +395,22 @@ records why a ready automatic update waited: closed `defer_*` outcomes only
 versions, or error strings. A four-hour dedupe key per action and outcome bounds
 volume cleanly under the existing `ade_feature_used` daily budget.
 
+**Rollout, kill-switch, crash-referee and closed-app quiet updates.** Four
+closed `ade_feature_used` actions under `feature: "updates"`:
+- `crash_referee` (`mode: "automatic"`, `desktop`): `crash_strike`,
+  `quarantined`, `rolled_back` or `rollback_failed` (emitted from `main.ts`
+  after boot / next launch from durable rollback audit, one-hour / seven-day
+  dedupe).
+- `update_blocked` (`mode: "automatic"`, `desktop`): `revoked` (HTTP `410` or
+  policy revocation) or `halted` (HTTP `503` or policy halt), four-hour dedupe.
+- `account_track_switch` (`mode: "manual"`, `desktop`): `to_stable` or
+  `to_beta` when a signed-in user switches the canonical account-wide track
+  (`PUT /updates/track`), 60-second dedupe.
+- `brain_quiet_auto_update` (`mode: "automatic"`, `cli`): `completed`,
+  `failed`, `skipped_compat`, `skipped_halted` or `skipped_revoked` from
+  `brainQuietAutoUpdater.ts` on always-on closed-app machines, four-hour dedupe.
+Never versions, URLs, ring notes, paths or raw errors.
+
 **Budgets.** Capture is lazy and batched, with a hard installation-wide budget
 of 200 events per UTC day (`DEFAULT_DAILY_BUDGET`), tighter per-event budgets
 (`EVENT_DAILY_BUDGETS`) and per-minute caps, deduplication windows and bounded
