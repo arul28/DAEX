@@ -7345,6 +7345,7 @@ app.whenReady().then(async () => {
       projectConfigService,
       usageTrackingService,
     });
+    automationService?.bindRuntime({ budgetCapService });
 
     scheduleBackgroundProjectTask(
       "prs.polling_start",

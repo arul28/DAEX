@@ -2087,7 +2087,7 @@ import { scheduleTurnUsageFollowUps } from "../usage/turnUsageReconcilers";
 import { noteSpendCapAmendment, noteSpendCapTurn } from "../usage/spendCapAccount";
 import { createChatSpendCapGate, type ChatSpendCapCheck } from "./chatSpendCapGate";
 import { noteCopilotCreditsSpent } from "../usage/extraProviderQuota";
-import { usageAccountId } from "../usage/usageAccountId";
+import { usageAccountId, usageAccountIdForInstance } from "../usage/usageAccountId";
 import {
   codexFiveHourUsedPercent,
   codexPlanLimitNoticeState,
@@ -13852,6 +13852,8 @@ export const CHAT_EVENT_HISTORY_BUFFER_MAX_SESSIONS = 64;
 export type ChatAccountUsage = {
   getUsageSnapshot: () => Pick<UsageSnapshot, "windows" | "accounts" | "balanceNext">;
   resolveBalancedInstance: (provider: "claude" | "codex", modelId?: string | null) => AccountBalanceResult | null;
+  /** Undo one pending smart-balance assignment when its launch fails before starting. */
+  releaseBalancedInstance?: (provider: "claude" | "codex", instanceId: string, modelId?: string | null) => void;
   /** Preview the upcoming account without placing a chat on it. */
   peekBalancedInstance: (provider: "claude" | "codex", modelId?: string | null) => AccountBalanceResult | null;
   /** Measured burn and open-chat reservations, for the usage-limit rescue. */
@@ -15246,26 +15248,44 @@ export function createAgentChatService(args: {
   /**
    * The account a new session runs on when its caller names none: smart
    * balance's pick for Claude and Codex (which also counts the session on that
-   * account), else the provider's default. New chats and new CLI sessions both
-   * start here, so a terminal session follows the same account rules as a chat.
+   * account), else the provider's default. Returns a `release()` callback so a
+   * launch that fails before creating its session/PTY rolls back any pending
+   * smart-balance assignment instead of distorting later picks.
    */
-  const pickNewSessionAccount = (
+  const reserveNewSessionAccount = (
     provider: string,
     modelId: string | null | undefined,
     logEvent: "chat.account_balance_pick" | "cli.account_balance_pick",
-  ): string | undefined => {
+  ): { instanceId: string | undefined; release: () => void } => {
     if (provider === "claude" || provider === "codex") {
       const accountUsage = getAccountUsage();
       if (accountUsage) {
         const balanced = accountUsage.resolveBalancedInstance(provider, modelId);
         if (balanced) logger.info(logEvent, { provider, ...balanced });
-        if (balanced?.instanceId) return balanced.instanceId;
+        if (balanced?.instanceId) {
+          const balancedInstanceId = balanced.instanceId;
+          let released = false;
+          return {
+            instanceId: balancedInstanceId,
+            release: () => {
+              if (released) return;
+              released = true;
+              accountUsage.releaseBalancedInstance?.(provider, balancedInstanceId, modelId);
+            },
+          };
+        }
       } else {
         logger.error("chat.account_balance_unavailable", { provider });
       }
     }
-    return currentDefaultInstanceId(provider);
+    return { instanceId: currentDefaultInstanceId(provider), release: () => {} };
   };
+
+  const pickNewSessionAccount = (
+    provider: string,
+    modelId: string | null | undefined,
+    logEvent: "chat.account_balance_pick" | "cli.account_balance_pick",
+  ): string | undefined => reserveNewSessionAccount(provider, modelId, logEvent).instanceId;
 
   /**
    * The account whose config home holds this chat's provider thread: `null`
@@ -17335,6 +17355,38 @@ export function createAgentChatService(args: {
       const managed = managedSessions.get(sessionId);
       if (!managed) return;
       setUsageLimitResume(managed, resume);
+    },
+    exhaustedLongWindow: (sessionId) => {
+      const managed = managedSessions.get(sessionId);
+      if (!managed) return null;
+      // Custom-provider / stored-key chats do not draw from native subscription weekly windows.
+      if (managed.session.presetId?.trim() || managed.session.credentialId?.trim()) return null;
+      const usage = getAccountUsage();
+      if (!usage) return null;
+      const snapshot = usage.getUsageSnapshot();
+      const provider = managed.session.provider;
+      const instanceId = managed.session.instanceId?.trim() || currentDefaultInstanceId(provider) || null;
+      const accountId = instanceId
+        ? usageAccountIdForInstance({ provider, instanceId, accounts: snapshot.accounts })
+        : null;
+      const providerWindows = snapshot.windows.filter((window) => window.provider === provider);
+      const providerAccounts = (snapshot.accounts ?? []).filter((account) => account.provider === provider);
+      const matching = accountId
+        ? providerWindows.filter((window) =>
+            window.accountId === accountId || (!window.accountId && providerAccounts.length <= 1))
+        : (() => {
+            const distinctIds = new Set(providerWindows.map((window) => window.accountId).filter(Boolean));
+            return distinctIds.size <= 1 ? providerWindows : [];
+          })();
+      const nowMs = Date.now();
+      for (const window of matching) {
+        if (window.windowType !== "weekly" && window.windowType !== "monthly") continue;
+        if (window.unlimited || !Number.isFinite(window.percentUsed) || window.percentUsed < 100) continue;
+        const resetsAtMs = Date.parse(window.resetsAt);
+        if (Number.isFinite(resetsAtMs) && resetsAtMs <= nowMs) continue;
+        return window.windowType;
+      }
+      return null;
     },
     logger,
   });
@@ -62224,21 +62276,6 @@ export function createAgentChatService(args: {
       throw new AdeExpectedError(ADE_FREE_MODELS_REPORTING_CREATE_MESSAGE, "user");
     }
 
-    // Every Claude and Codex chat records its account. A chat without one
-    // follows the default, and a later default switch would relaunch it on a
-    // config home that does not hold its thread.
-    // A draft warmup for this id already picked the account; picking again
-    // could pick another one and waste the warm runtime.
-    // Unpinned unattended creates use the non-committing picker before quota
-    const draftWarmupAccount = !draftWarmSink && requestedSessionIdTrimmed
-      ? draftWarmups.get(requestedSessionIdTrimmed)?.managed.session
-      : undefined;
-    const selectedInstanceId = requestedInstanceId?.trim()
-      ? newChatAccountId(effectiveProvider, requestedInstanceId)
-      : draftWarmupAccount?.provider === effectiveProvider && draftWarmupAccount.instanceId
-        ? draftWarmupAccount.instanceId
-        : pickNewSessionAccount(effectiveProvider, normalizedModel, "chat.account_balance_pick");
-
     /* A Custom provider's thinking level is part of the preset, and the preset
        is what the user picked — so a chat created on one adopts that level
        unless the caller named a level of its own. The composer writes the
@@ -62610,6 +62647,23 @@ export function createAgentChatService(args: {
       }
     }
 
+    // Every Claude and Codex chat records its account after the backing row
+    // succeeds, so a failed session insert never leaves a phantom smart-balance
+    // assignment behind. A draft warmup for this id already picked the account;
+    // picking again could pick another one and waste the warm runtime.
+    const draftWarmupAccount = !draftWarmSink && requestedSessionIdTrimmed
+      ? draftWarmups.get(requestedSessionIdTrimmed)?.managed.session
+      : undefined;
+    const accountReservation = !requestedInstanceId?.trim()
+      && !(draftWarmupAccount?.provider === effectiveProvider && draftWarmupAccount.instanceId)
+      ? reserveNewSessionAccount(effectiveProvider, normalizedModel, "chat.account_balance_pick")
+      : null;
+    const selectedInstanceId = requestedInstanceId?.trim()
+      ? newChatAccountId(effectiveProvider, requestedInstanceId)
+      : draftWarmupAccount?.provider === effectiveProvider && draftWarmupAccount.instanceId
+        ? draftWarmupAccount.instanceId
+        : accountReservation?.instanceId;
+
     let managed: ManagedChatSession = {
       session: {
         id: sessionId,
@@ -62891,6 +62945,7 @@ export function createAgentChatService(args: {
       && (surface ?? "work") === "work") {
       const claim = prService.claimLanePrChatOrigin({ laneId, sessionId });
       if (claim.status === "retry") {
+        accountReservation?.release();
         try {
           await deleteSession({ sessionId });
         } catch (error) {
@@ -88055,7 +88110,7 @@ export function createAgentChatService(args: {
     managed: ManagedChatSession,
     previous: AgentChatUsageLimitResume | null,
     context: {
-      streak: { attempts: number; paused: boolean };
+      streak: { attempts: number; unattendedResumes?: number; paused: boolean };
       epochAtDispatch: number;
     },
   ): Promise<void> => {
@@ -101761,6 +101816,9 @@ ${schedule.prompt}`
     /** The account a new CLI session starts on when none is named; see `pickNewSessionAccount`. */
     pickNewCliSessionAccount: (provider: string, modelId?: string | null) =>
       pickNewSessionAccount(provider, modelId, "cli.account_balance_pick"),
+    /** Picks a CLI account and returns a rollback handle in case launch fails before starting. */
+    reserveNewCliSessionAccount: (provider: string, modelId?: string | null) =>
+      reserveNewSessionAccount(provider, modelId, "cli.account_balance_pick"),
     suggestLaneNameFromPrompt,
     generateAutoLaneIdentity,
     resolveBranchVars,

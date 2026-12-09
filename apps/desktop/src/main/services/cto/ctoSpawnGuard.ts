@@ -68,6 +68,12 @@ type CtoSpawnState = {
   lastHumanAtMs: number | null;
   spawns: SpawnRecord[];
   /**
+   * Timestamps of unattended spawns in the last 24h, stored separately from the
+   * mixed attended+unattended `spawns` history so attended spawns cannot evict
+   * unattended records and bypass `MAX_AUTONOMOUS_SPAWNS_24H`.
+   */
+  unattendedSpawnAtMs?: number[];
+  /**
    * Local lane IDs this CTO created with `createLane`, kept separately from
    * the 24-hour `spawns` history so unarchived lanes remain counted after 24h
    * until they are archived or deleted.
@@ -76,6 +82,7 @@ type CtoSpawnState = {
 };
 
 const OWNED_LANES_CAP = 200;
+const UNATTENDED_DAILY_TIMESTAMPS_CAP = MAX_AUTONOMOUS_SPAWNS_24H + 40;
 
 function readAllState(db: BotKvDb): Record<string, CtoSpawnState> {
   const raw = db.getJson(SPAWN_STATE_KEY);
@@ -84,11 +91,16 @@ function readAllState(db: BotKvDb): Record<string, CtoSpawnState> {
   for (const [cto, value] of Object.entries(raw as Record<string, unknown>)) {
     if (!value || typeof value !== "object") continue;
     const state = value as Partial<CtoSpawnState>;
+    const spawns = Array.isArray(state.spawns)
+      ? state.spawns.filter((spawn): spawn is SpawnRecord => Boolean(spawn) && typeof spawn.atMs === "number")
+      : [];
+    const unattendedSpawnAtMs = Array.isArray(state.unattendedSpawnAtMs)
+      ? state.unattendedSpawnAtMs.filter((atMs): atMs is number => typeof atMs === "number" && Number.isFinite(atMs))
+      : spawns.filter((spawn) => spawn.unattended).map((spawn) => spawn.atMs);
     out[cto] = {
       lastHumanAtMs: typeof state.lastHumanAtMs === "number" && Number.isFinite(state.lastHumanAtMs) ? state.lastHumanAtMs : null,
-      spawns: Array.isArray(state.spawns)
-        ? state.spawns.filter((spawn): spawn is SpawnRecord => Boolean(spawn) && typeof spawn.atMs === "number")
-        : [],
+      spawns,
+      unattendedSpawnAtMs,
       ownedLaneIds: Array.isArray(state.ownedLaneIds)
         ? state.ownedLaneIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
         : [],
@@ -98,14 +110,18 @@ function readAllState(db: BotKvDb): Record<string, CtoSpawnState> {
 }
 
 function readState(db: BotKvDb, ctoSessionId: string): CtoSpawnState {
-  return readAllState(db)[ctoSessionId] ?? { lastHumanAtMs: null, spawns: [], ownedLaneIds: [] };
+  return readAllState(db)[ctoSessionId] ?? { lastHumanAtMs: null, spawns: [], unattendedSpawnAtMs: [], ownedLaneIds: [] };
 }
 
 function writeState(db: BotKvDb, ctoSessionId: string, state: CtoSpawnState, nowMs: number): void {
   const all = readAllState(db);
+  const unattendedTimestamps = (state.unattendedSpawnAtMs ?? state.spawns.filter((spawn) => spawn.unattended).map((spawn) => spawn.atMs))
+    .filter((atMs) => nowMs - atMs <= DAY_MS)
+    .slice(-UNATTENDED_DAILY_TIMESTAMPS_CAP);
   all[ctoSessionId] = {
     lastHumanAtMs: state.lastHumanAtMs,
     spawns: state.spawns.filter((spawn) => nowMs - spawn.atMs <= DAY_MS).slice(-SPAWN_RECORDS_CAP),
+    unattendedSpawnAtMs: unattendedTimestamps,
     ownedLaneIds: [...new Set(state.ownedLaneIds ?? [])].slice(-OWNED_LANES_CAP),
   };
   db.setJson(SPAWN_STATE_KEY, all);
@@ -357,7 +373,9 @@ export function evaluateCtoSpawn(args: {
       return refuse("autonomous_burst_limit", `You started ${sinceHuman} chats or lanes since the person last wrote to you (limit ${MAX_AUTONOMOUS_SPAWNS_SINCE_HUMAN} without them).`);
     }
     // 4. The rolling day.
-    const today = state.spawns.filter((spawn) => spawn.unattended && nowMs - spawn.atMs <= DAY_MS).length
+    const unattendedTimestamps = state.unattendedSpawnAtMs
+      ?? state.spawns.filter((spawn) => spawn.unattended).map((spawn) => spawn.atMs);
+    const today = unattendedTimestamps.filter((atMs) => nowMs - atMs <= DAY_MS).length
       + pending.filter((item) => item.unattended && nowMs - item.atMs <= DAY_MS).length;
     if (today >= MAX_AUTONOMOUS_SPAWNS_24H) {
       return refuse("autonomous_daily_limit", `You started ${today} chats or lanes on your own in the last 24 hours (limit ${MAX_AUTONOMOUS_SPAWNS_24H}).`);
@@ -457,6 +475,9 @@ export function createCtoSpawnGuard(deps: {
         sessionId: sessionId ?? null,
         remote: request.remote,
       });
+      if (unattended) {
+        state.unattendedSpawnAtMs = [...(state.unattendedSpawnAtMs ?? []), nowMs];
+      }
       if ((request.tool === "createLane" || createdNewLane === true) && !request.remote && laneId) {
         state.ownedLaneIds = [...(state.ownedLaneIds ?? []), laneId];
       }

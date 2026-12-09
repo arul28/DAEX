@@ -1256,6 +1256,7 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
             "Terminal service not available.",
           ),
           pickAccount: (provider, modelId) => agentChatService.pickNewCliSessionAccount(provider, modelId),
+          reserveAccount: (provider, modelId) => agentChatService.reserveNewCliSessionAccount(provider, modelId),
         });
         reservation?.commit();
         return result;

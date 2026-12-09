@@ -147,6 +147,12 @@ describe("CTO spawn guard", () => {
       guard.recordSpawn({ ctoSessionId: CTO, request: work(`Story ${i}`), unattended: true, sessionId: `s-${i}` });
       spawned += 1;
     }
+    // Attended spawns must not evict unattended timestamps out of the 24h cap.
+    guard.noteHumanMessage(CTO, nowMs);
+    for (let j = 0; j < 25; j += 1) {
+      nowMs += 1_000;
+      guard.recordSpawn({ ctoSessionId: CTO, request: work(`Attended ${j}`), unattended: false, sessionId: `a-${j}` });
+    }
     guard.noteHumanMessage(CTO, nowMs);
     nowMs += 11 * 60_000;
     const blocked = guard.check({ ctoSessionId: CTO, request: work("Story x"), facts: facts() });

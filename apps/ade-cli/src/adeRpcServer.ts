@@ -8779,6 +8779,8 @@ async function runTool(args: {
     }
     let created: Awaited<ReturnType<typeof ptyService.create>>;
     let launchFields: Partial<TrackedCliLaunchCommand>;
+    let accountReservation: { instanceId: string | undefined; release: () => void } | null = null;
+    let accountCommitted = false;
     try {
       const codexComputerUse = provider === "codex"
         ? await resolveCodexComputerUseMcpConfig()
@@ -8793,12 +8795,18 @@ async function runTool(args: {
         });
       }
       // When a resolved harness preset controls authentication, discard any
-      // conflicting caller-supplied `instanceId`.
-      const pickedInstanceId = launchPreset
-        ? null
-        : (!instanceId && !presetId && !credentialId && provider !== "shell"
-            ? runtime.agentChatService?.pickNewCliSessionAccount(provider, model ?? null) ?? null
-            : null);
+      // conflicting caller-supplied `instanceId`. When a requested presetId
+      // resolves to null and falls back to native auth, still pick the
+      // configured default / balanced account rather than ambient env.
+      let pickedInstanceId: string | null = null;
+      if (!launchPreset && !instanceId && !credentialId && provider !== "shell") {
+        if (runtime.agentChatService?.reserveNewCliSessionAccount) {
+          accountReservation = runtime.agentChatService.reserveNewCliSessionAccount(provider, model ?? null);
+          pickedInstanceId = accountReservation.instanceId ?? null;
+        } else {
+          pickedInstanceId = runtime.agentChatService?.pickNewCliSessionAccount(provider, model ?? null) ?? null;
+        }
+      }
       const launchInstance = launchPreset
         ? null
         : resolveProviderInstanceForLaunch(provider, instanceId || pickedInstanceId);
@@ -8893,8 +8901,10 @@ async function runTool(args: {
         // Names the session from the person's prompt, wherever the launch put it.
         ...(isCliProvider(provider) && typeof initialInput === "string" && initialInput.trim() ? { firstPrompt: initialInput } : {}),
       });
+      accountCommitted = true;
       cliSpawnReservation?.commit();
     } finally {
+      if (!accountCommitted) accountReservation?.release();
       cliSpawnReservation?.release();
     }
 

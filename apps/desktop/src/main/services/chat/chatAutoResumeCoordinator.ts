@@ -97,6 +97,13 @@ export type ChatAutoResumeCoordinatorDeps = {
     sessionId: string,
     resume: AgentChatUsageLimitResume | null,
   ) => void;
+  /**
+   * Returns `"weekly"` or `"monthly"` when the chat's account already has a
+   * 100%-exhausted long-window limit in the usage snapshot (e.g. Claude's
+   * session probe mislabeling a weekly exhaustion as `session`). Never applies
+   * an early cutoff while quota remains.
+   */
+  exhaustedLongWindow?: (sessionId: string) => "weekly" | "monthly" | null;
   logger: Logger;
 };
 
@@ -139,8 +146,8 @@ export type ChatAutoResumeCoordinator = {
    * with no resume armed.
    */
   whenArmed: (sessionId: string) => Promise<void>;
-  /** Live streak state, for the contract's `attempts` and `paused`. */
-  streakState: (sessionId: string) => { attempts: number; paused: boolean };
+  /** Live streak state, for the contract's `attempts`, `unattendedResumes` and `paused`. */
+  streakState: (sessionId: string) => { attempts: number; unattendedResumes: number; paused: boolean };
   /**
    * Re-creates the durable row for a resume that was cancelled and then not
    * spent — today only the manual Resume now whose dispatch failed. It restores
@@ -163,15 +170,16 @@ export type ChatAutoResumeCoordinator = {
   cancelEpochFor: (sessionId: string) => number;
   /**
    * Puts a streak back the way it was before a cancel that turned out not to
-   * count. `cancelForSession` zeroes the counter on the way past — correct for a
+   * count. `cancelForSession` zeroes the counters on the way past — correct for a
    * real user message, wrong for a manual resume whose turn never dispatched,
-   * which would otherwise hand a capped chat two fresh arms and silently
+   * which would otherwise hand a capped chat fresh arms and silently
    * un-pause it.
    */
   restoreStreak: (
     sessionId: string,
     streak: {
       attempts: number;
+      unattendedResumes?: number;
       paused: boolean;
       lastArmedFireAtMs?: number | null;
       epochAtDispatch: number;
@@ -323,10 +331,20 @@ export function createChatAutoResumeCoordinator(
   } = deps;
   const stateBySession = new Map<string, AutoResumeSessionState>();
 
-  const readDurableCount = (sessionId: string): number | null => {
+  const readDurableCounts = (
+    sessionId: string,
+  ): { unattendedResumes: number; consecutiveArms: number } | null => {
     try {
-      const count = getScheduler()?.unattendedAutoResumes(sessionId);
-      return typeof count === "number" && Number.isFinite(count) ? count : null;
+      const scheduler = getScheduler();
+      const count = scheduler?.unattendedAutoResumes(sessionId);
+      if (typeof count !== "number" || !Number.isFinite(count)) return null;
+      const failures = scheduler?.unattendedAutoResumeFailures?.(sessionId);
+      return {
+        unattendedResumes: Math.max(0, Math.trunc(count)),
+        consecutiveArms: typeof failures === "number" && Number.isFinite(failures)
+          ? Math.max(0, Math.trunc(failures))
+          : 0,
+      };
     } catch (error) {
       logger.warn("agent_chat.auto_resume_ledger_read_failed", {
         sessionId,
@@ -336,14 +354,19 @@ export function createChatAutoResumeCoordinator(
     }
   };
   /**
-   * Writes the CURRENT in-memory count once the scheduler is ready, so writes
+   * Writes the CURRENT in-memory counts once the scheduler is ready, so writes
    * that land out of order still converge on the latest value.
    */
   const syncDurableCount = (sessionId: string): void => {
     void (async () => {
       try {
         await whenSchedulerReady();
-        getScheduler()?.setUnattendedAutoResumes(sessionId, stateBySession.get(sessionId)?.unattendedResumes ?? 0);
+        const current = stateBySession.get(sessionId);
+        getScheduler()?.setUnattendedAutoResumes(
+          sessionId,
+          current?.unattendedResumes ?? 0,
+          current?.consecutiveArms ?? 0,
+        );
       } catch (error) {
         logger.warn("agent_chat.auto_resume_ledger_write_failed", {
           sessionId,
@@ -352,13 +375,14 @@ export function createChatAutoResumeCoordinator(
       }
     })();
   };
-  /** Pulls the durable count in once; a person's reset since then wins. */
+  /** Pulls the durable counts in once; a person's reset since then wins. */
   const hydrate = (state: AutoResumeSessionState, sessionId: string): void => {
     if (state.hydrated) return;
-    const durable = readDurableCount(sessionId);
-    if (durable == null) return;
+    const durable = readDurableCounts(sessionId);
+    if (!durable) return;
     state.hydrated = true;
-    state.unattendedResumes = Math.max(state.unattendedResumes, durable);
+    state.unattendedResumes = Math.max(state.unattendedResumes, durable.unattendedResumes);
+    state.consecutiveArms = Math.max(state.consecutiveArms, durable.consecutiveArms);
   };
 
   const ensureState = (sessionId: string): AutoResumeSessionState => {
@@ -667,18 +691,20 @@ export function createChatAutoResumeCoordinator(
    * into a live turn, so the next `done` on this chat is the resume's own.
    */
   const noteResumeTurnStarted = (sessionId: string): void => {
-    const state = stateBySession.get(sessionId);
-    // Reported BEFORE the state guard, not after. The armed row is durable and
+    const existing = stateBySession.get(sessionId);
+    // Reported BEFORE ensuring state, not after. The armed row is durable and
     // outlives this process, so a resume armed yesterday fires today with
     // nothing in the map — and dropping those would make `resumed` look rarer
     // than `armed` purely because ADE restarted, which is the one bias this
     // measurement cannot carry. Only the not-pending -> pending edge reports,
     // so a repeated note about the same live resume cannot double-count it.
-    if (!state?.resumeTurnPending) captureOutcome("resumed", state?.provider ?? null);
+    if (!existing?.resumeTurnPending) captureOutcome("resumed", existing?.provider ?? null);
     // The row fired, so nothing is armed any more — same reason the report sits
-    // above the state guard.
+    // above ensuring state.
     reportResumeState(sessionId, null);
-    if (!state) return;
+    // Track even across a restart so a resumed turn that finishes cleanly clears
+    // any persisted back-to-back failure streak on disk.
+    const state = existing ?? ensureState(sessionId);
     state.resumeTurnPending = true;
     state.resumeTurnHitLimit = false;
   };
@@ -695,6 +721,8 @@ export function createChatAutoResumeCoordinator(
     // timestamp: reset the back-to-back failure streak (`consecutiveArms`),
     // while keeping `unattendedResumes` so a forgotten infinite loop still
     // hands back after `AUTO_RESUME_MAX_UNATTENDED_RESUMES`.
+    hydrate(state, sessionId);
+    const hadFailures = state.consecutiveArms > 0;
     state.consecutiveArms = 0;
     state.pauseNoticed = false;
     state.quotaPauseNoticed = false;
@@ -703,6 +731,7 @@ export function createChatAutoResumeCoordinator(
     state.earlyResumeSpent = false;
     state.sameResetRetry = null;
     state.limitHitAtMs = null;
+    if (hadFailures) syncDurableCount(sessionId);
   };
 
   /**
@@ -807,17 +836,31 @@ export function createChatAutoResumeCoordinator(
       })();
     };
 
-    // A limit that is itself weekly/monthly gets no unattended auto-resume:
-    // auto-resume is for short five-hour resets, not parking a chat for days.
+    // A limit that is itself weekly/monthly — or an account whose weekly/monthly
+    // window is already 100% exhausted — gets no unattended auto-resume:
+    // auto-resume is for short five-hour resets, not parking a chat for days or
+    // retrying against an already-spent weekly limit.
     const limitText = `${args.providerDetail ?? ""} ${args.error.message ?? ""} ${typeof args.error.errorInfo === "string" ? args.error.errorInfo : ""}`;
-    const longWindow = !sameResetRetry && usageLimitIsLongWindow({
+    let accountExhaustedWindow: "weekly" | "monthly" | null = null;
+    if (!sameResetRetry && deps.exhaustedLongWindow) {
+      try {
+        accountExhaustedWindow = deps.exhaustedLongWindow(sessionId);
+      } catch (error) {
+        logger.warn("agent_chat.auto_resume_exhausted_window_check_failed", {
+          sessionId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    const longWindow = Boolean(accountExhaustedWindow) || (!sameResetRetry && usageLimitIsLongWindow({
       resetAtMs: args.resetAtMs,
       nowMs,
       text: limitText,
       limitKind: args.limitKind ?? null,
-    });
+    }));
     if (longWindow) {
-      const windowLabel: "weekly" | "monthly" = /\bmonthly\b/i.test(limitText) ? "monthly" : "weekly";
+      const windowLabel: "weekly" | "monthly" = accountExhaustedWindow
+        ?? (/\bmonthly\b/i.test(limitText) ? "monthly" : "weekly");
       logger.info("agent_chat.auto_resume_long_window_paused", {
         sessionId,
         provider: args.provider,
@@ -884,16 +927,22 @@ export function createChatAutoResumeCoordinator(
         await whenSchedulerReady();
         const scheduler = getScheduler();
         if (!scheduler) return;
-        // The durable count may only be readable now (the arm raced the
+        // The durable counts may only be readable now (the arm raced the
         // scheduler's load). A restart must not hand the chat fresh resumes.
         if (!state.hydrated && stateBySession.get(sessionId) === state && state.cancelEpoch === armedAtEpoch) {
           hydrate(state, sessionId);
-          if (state.unattendedResumes >= AUTO_RESUME_MAX_UNATTENDED_RESUMES) {
+          if (
+            state.consecutiveArms >= AUTO_RESUME_MAX_CONSECUTIVE_ARMS
+            || state.unattendedResumes >= AUTO_RESUME_MAX_UNATTENDED_RESUMES
+          ) {
+            const unattendedCap = state.consecutiveArms < AUTO_RESUME_MAX_CONSECUTIVE_ARMS;
             if (!state.pauseNoticed) {
               state.pauseNoticed = true;
-              publishPause({ message: AUTO_RESUME_UNATTENDED_PAUSED_NOTICE_MESSAGE, detail: AUTO_RESUME_UNATTENDED_PAUSED_NOTICE_DETAIL });
+              publishPause(unattendedCap
+                ? { message: AUTO_RESUME_UNATTENDED_PAUSED_NOTICE_MESSAGE, detail: AUTO_RESUME_UNATTENDED_PAUSED_NOTICE_DETAIL }
+                : { message: AUTO_RESUME_PAUSED_NOTICE_MESSAGE, detail: AUTO_RESUME_PAUSED_NOTICE_DETAIL });
             }
-            await cancelPendingRow(sessionId, "unattended_resume_cap");
+            await cancelPendingRow(sessionId, unattendedCap ? "unattended_resume_cap" : "consecutive_resume_cap");
             return;
           }
         }
@@ -1184,6 +1233,7 @@ export function createChatAutoResumeCoordinator(
     sessionId: string,
     streak: {
       attempts: number;
+      unattendedResumes?: number;
       paused: boolean;
       lastArmedFireAtMs?: number | null;
       epochAtDispatch: number;
@@ -1197,6 +1247,8 @@ export function createChatAutoResumeCoordinator(
     // reach back over it.
     if (state.cancelEpoch !== streak.epochAtDispatch) return;
     state.consecutiveArms = streak.attempts;
+    state.unattendedResumes = streak.unattendedResumes ?? Math.max(state.unattendedResumes, streak.attempts);
+    state.hydrated = true;
     state.pauseNoticed = streak.paused;
     if (streak.lastArmedFireAtMs !== undefined) {
       state.lastArmedFireAt = streak.lastArmedFireAtMs;
@@ -1237,19 +1289,21 @@ export function createChatAutoResumeCoordinator(
     noteSessionPaused,
     whenArmed: (sessionId: string): Promise<void> =>
       stateBySession.get(sessionId)?.armPromise ?? Promise.resolve(),
-    streakState: (sessionId: string): { attempts: number; paused: boolean } => {
+    streakState: (sessionId: string): { attempts: number; unattendedResumes: number; paused: boolean } => {
       const state = stateBySession.get(sessionId);
       if (state) {
         hydrate(state, sessionId);
         return {
           attempts: state.consecutiveArms,
+          unattendedResumes: state.unattendedResumes,
           paused: state.pauseNoticed === true,
         };
       }
-      const durable = readDurableCount(sessionId) ?? 0;
+      const durable = readDurableCounts(sessionId);
       return {
-        attempts: durable,
-        paused: durable >= AUTO_RESUME_MAX_UNATTENDED_RESUMES,
+        attempts: durable?.consecutiveArms ?? 0,
+        unattendedResumes: durable?.unattendedResumes ?? 0,
+        paused: readResumeState?.(sessionId)?.state === "paused",
       };
     },
     resetStreak,

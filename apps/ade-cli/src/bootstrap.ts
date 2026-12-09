@@ -5403,6 +5403,7 @@ export async function createAdeRuntime(args: {
       ledger: getSharedTurnUsageLedger(resolveMachineAdeLayout().adeDir, logger).store,
     });
     spendCapServiceRef = budgetCapService;
+    automationService?.bindRuntime({ budgetCapService });
     // The rules' sync above moves the old cap once the account answered; it
     // may have answered before this service existed, so ask once more here.
     if (accountSettingsStore) {

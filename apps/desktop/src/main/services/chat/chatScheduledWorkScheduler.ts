@@ -56,6 +56,8 @@ export type ChatScheduledWorkUnattendedLedger = {
   lastFiredAt: number | null;
   /** Usage-limit auto-resumes armed since the person last spoke (the coordinator's counter). */
   autoResumes: number;
+  /** Back-to-back auto-resume arms that hit a usage limit without a completed resumed turn. */
+  autoResumeFailures?: number;
 };
 
 /**
@@ -76,7 +78,13 @@ const EMPTY_UNATTENDED_LEDGER: ChatScheduledWorkUnattendedLedger = {
   rapidFires: 0,
   lastFiredAt: null,
   autoResumes: 0,
+  autoResumeFailures: 0,
 };
+
+function ledgerAutoResumeFailures(ledger: ChatScheduledWorkUnattendedLedger | undefined): number {
+  const value = ledger?.autoResumeFailures;
+  return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : 0;
+}
 
 /** The ledger after one more unattended fire at `at`. */
 export function nextUnattendedFireLedger(
@@ -377,8 +385,10 @@ export type ChatScheduledWorkScheduler = {
   noteHumanActivity(sessionId: string): Promise<void>;
   /** Auto-resumes armed since the person last spoke, or null before the durable state loaded. */
   unattendedAutoResumes(sessionId: string): number | null;
-  /** Stores the coordinator's count. Ignored before the durable state loaded. */
-  setUnattendedAutoResumes(sessionId: string, count: number): void;
+  /** Consecutive failed auto-resume arms since the last completed resume or human reply, or null before load. */
+  unattendedAutoResumeFailures(sessionId: string): number | null;
+  /** Stores the coordinator's counts. Ignored before the durable state loaded. */
+  setUnattendedAutoResumes(sessionId: string, count: number, consecutiveFailures?: number): void;
   recordTurnStarted(scheduleId: string, turnId: string): Promise<void>;
   recordTurnFinished(turnId: string, outcomeSummary?: string): Promise<void>;
 };
@@ -503,13 +513,15 @@ function normalizeState(value: unknown): ChatScheduledWorkState {
   for (const [sessionId, raw] of Object.entries(rawUnattended ?? {})) {
     const entry = asRecord(raw);
     if (!sessionId || !entry) continue;
+    const autoResumeFailures = count(entry.autoResumeFailures);
     const ledger: ChatScheduledWorkUnattendedLedger = {
       fires: count(entry.fires),
       rapidFires: count(entry.rapidFires),
       lastFiredAt: readTimestamp(entry.lastFiredAt) ?? null,
       autoResumes: count(entry.autoResumes),
+      ...(autoResumeFailures > 0 ? { autoResumeFailures } : {}),
     };
-    if (ledger.fires > 0 || ledger.autoResumes > 0) unattended[sessionId] = ledger;
+    if (ledger.fires > 0 || ledger.autoResumes > 0 || autoResumeFailures > 0) unattended[sessionId] = ledger;
   }
   return {
     version: 1,
@@ -679,8 +691,18 @@ export function createChatScheduledWorkScheduler(
   const countsTowardUnattendedCap = (schedule: ChatScheduledWorkRecord): boolean => schedule.source == null;
 
   const setLedger = (sessionId: string, ledger: ChatScheduledWorkUnattendedLedger | undefined): void => {
-    if (!ledger || (ledger.fires <= 0 && ledger.autoResumes <= 0)) unattendedLedgers.delete(sessionId);
-    else unattendedLedgers.set(sessionId, ledger);
+    const failures = ledgerAutoResumeFailures(ledger);
+    if (!ledger || (ledger.fires <= 0 && ledger.autoResumes <= 0 && failures <= 0)) {
+      unattendedLedgers.delete(sessionId);
+    } else {
+      unattendedLedgers.set(sessionId, {
+        fires: ledger.fires,
+        rapidFires: ledger.rapidFires,
+        lastFiredAt: ledger.lastFiredAt,
+        autoResumes: ledger.autoResumes,
+        ...(failures > 0 ? { autoResumeFailures: failures } : {}),
+      });
+    }
   };
 
   /** Adopts a newer shared unattended ledger persisted by another brain for `sessionId`. */
@@ -691,6 +713,15 @@ export function createChatScheduledWorkScheduler(
     const remote = loaded.unattended?.[sessionId];
     if (!remote) return;
     const local = unattendedLedgers.get(sessionId);
+    const remoteFailures = ledgerAutoResumeFailures(remote);
+    const localFailures = ledgerAutoResumeFailures(local);
+    const localAutoResumes = local?.autoResumes ?? 0;
+    const mergedAutoResumes = Math.max(remote.autoResumes, localAutoResumes);
+    const mergedFailures = remote.autoResumes > localAutoResumes
+      ? remoteFailures
+      : remote.autoResumes === localAutoResumes
+        ? Math.max(remoteFailures, localFailures)
+        : localFailures;
     const remoteNewer = !local
       || (remote.lastFiredAt ?? -1) > (local.lastFiredAt ?? -1)
       || (
@@ -700,10 +731,15 @@ export function createChatScheduledWorkScheduler(
     if (remoteNewer) {
       setLedger(sessionId, {
         ...remote,
-        autoResumes: Math.max(remote.autoResumes, local?.autoResumes ?? 0),
+        autoResumes: mergedAutoResumes,
+        autoResumeFailures: mergedFailures,
       });
-    } else if (local && remote.autoResumes > local.autoResumes) {
-      setLedger(sessionId, { ...local, autoResumes: remote.autoResumes });
+    } else if (local && (mergedAutoResumes !== local.autoResumes || mergedFailures !== localFailures)) {
+      setLedger(sessionId, {
+        ...local,
+        autoResumes: mergedAutoResumes,
+        autoResumeFailures: mergedFailures,
+      });
     }
   };
 
@@ -718,11 +754,15 @@ export function createChatScheduledWorkScheduler(
     return { counted: true, previous };
   };
 
-  /** Reset a chat's unattended fire streak while keeping its auto-resume count intact. */
+  /** Reset a chat's unattended fire streak while keeping its auto-resume counts intact. */
   const clearUnattendedFires = (sessionId: string): void => {
     const ledger = unattendedLedgers.get(sessionId);
     if (!ledger) return;
-    setLedger(sessionId, { ...EMPTY_UNATTENDED_LEDGER, autoResumes: ledger.autoResumes });
+    setLedger(sessionId, {
+      ...EMPTY_UNATTENDED_LEDGER,
+      autoResumes: ledger.autoResumes,
+      autoResumeFailures: ledgerAutoResumeFailures(ledger),
+    });
   };
 
   const undoUnattendedFire = (
@@ -733,8 +773,15 @@ export function createChatScheduledWorkScheduler(
     const current = unattendedLedgers.get(schedule.sessionId);
     // A person may have cleared the ledger meanwhile; that outranks the undo.
     if (!current) return;
-    if (recorded.previous) setLedger(schedule.sessionId, { ...recorded.previous, autoResumes: current.autoResumes });
-    else clearUnattendedFires(schedule.sessionId);
+    if (recorded.previous) {
+      setLedger(schedule.sessionId, {
+        ...recorded.previous,
+        autoResumes: current.autoResumes,
+        autoResumeFailures: ledgerAutoResumeFailures(current),
+      });
+    } else {
+      clearUnattendedFires(schedule.sessionId);
+    }
   };
 
   /**
@@ -1722,12 +1769,25 @@ export function createChatScheduledWorkScheduler(
       return unattendedLedgers.get(sessionId)?.autoResumes ?? 0;
     },
 
-    setUnattendedAutoResumes(sessionId, count): void {
+    unattendedAutoResumeFailures(sessionId): number | null {
+      if (!started) return null;
+      return ledgerAutoResumeFailures(unattendedLedgers.get(sessionId));
+    },
+
+    setUnattendedAutoResumes(sessionId, count, consecutiveFailures): void {
       if (!started || disposed) return;
       const next = Number.isInteger(count) && count > 0 ? count : 0;
       const current = unattendedLedgers.get(sessionId);
-      if ((current?.autoResumes ?? 0) === next) return;
-      setLedger(sessionId, { ...(current ?? EMPTY_UNATTENDED_LEDGER), autoResumes: next });
+      const currentFailures = ledgerAutoResumeFailures(current);
+      const nextFailures = consecutiveFailures === undefined
+        ? (next === 0 ? 0 : currentFailures)
+        : (Number.isInteger(consecutiveFailures) && consecutiveFailures > 0 ? consecutiveFailures : 0);
+      if ((current?.autoResumes ?? 0) === next && currentFailures === nextFailures) return;
+      setLedger(sessionId, {
+        ...(current ?? EMPTY_UNATTENDED_LEDGER),
+        autoResumes: next,
+        autoResumeFailures: nextFailures,
+      });
       void persist().catch((error) => {
         options.onPersistError?.("setUnattendedAutoResumes", error, sessionId);
       });

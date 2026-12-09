@@ -7385,6 +7385,37 @@ export function createUsageTrackingService({
     }
   }
 
+  /** Undo one pending smart-balance assignment when its launch fails before starting. */
+  function releaseBalancedInstance(
+    provider: ProviderInstanceProvider,
+    instanceId: string,
+    modelId?: string | null,
+  ): void {
+    const trimmed = instanceId.trim();
+    if (!trimmed) return;
+    const nowMs = Date.now();
+    const assignments = (pendingAssignments.get(trimmed) ?? [])
+      .filter((assignment) => nowMs - assignment.atMs <= PENDING_ASSIGNMENT_TTL_MS);
+    if (assignments.length === 0) {
+      pendingAssignments.delete(trimmed);
+      return;
+    }
+    const targetWeight = Math.max(0, accountBalanceModelWeight(modelId));
+    let removeIdx = -1;
+    for (let i = assignments.length - 1; i >= 0; i -= 1) {
+      if (Math.abs(assignments[i].weight - targetWeight) < 1e-9) {
+        removeIdx = i;
+        break;
+      }
+    }
+    if (removeIdx < 0) removeIdx = assignments.length - 1;
+    assignments.splice(removeIdx, 1);
+    if (assignments.length > 0) pendingAssignments.set(trimmed, assignments);
+    else pendingAssignments.delete(trimmed);
+    publishBalanceIndicators();
+    logger.debug("usage.account_balance_released", { provider, instanceId: trimmed });
+  }
+
   function refreshStatsInBackground(
     range: ResolvedAdeUsageRange,
     requested: { provider: boolean; github: boolean },
@@ -7512,6 +7543,7 @@ export function createUsageTrackingService({
       refreshModelRegistry,
       getUsageRollup,
       resolveBalancedInstance,
+      releaseBalancedInstance,
       peekBalancedInstance,
       getAccountBalanceLoad,
       getAutoStartState: autoStartScheduler.getAutoStartState,
@@ -7557,6 +7589,7 @@ export function createUsageTrackingService({
     refreshModelRegistry,
     getUsageRollup,
     resolveBalancedInstance,
+    releaseBalancedInstance,
     peekBalancedInstance,
     getAccountBalanceLoad,
     getAutoStartState: autoStartScheduler.getAutoStartState,

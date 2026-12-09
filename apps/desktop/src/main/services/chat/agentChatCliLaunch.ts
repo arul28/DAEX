@@ -46,6 +46,14 @@ export type AgentChatCliLaunchDeps = {
    * has no chat service; the CLI then runs on the machine's own login.
    */
   pickAccount?: (provider: string, modelId: string | null) => string | null | undefined;
+  /**
+   * Like `pickAccount`, with a rollback handle so failed launches (e.g. disk
+   * pressure refusing `ptyService.create`) release their pending balance load.
+   */
+  reserveAccount?: (
+    provider: string,
+    modelId: string | null,
+  ) => { instanceId: string | null | undefined; release: () => void } | null | undefined;
 };
 
 function resolveLaneWorktreePath(
@@ -135,10 +143,18 @@ export async function launchAgentChatCli(
   // caller-supplied `instanceId` is discarded when a preset plan controls the
   // launch; otherwise a named account wins, or a new-chat pick runs.
   const namedInstanceId = presetPlan ? "" : (typeof arg.instanceId === "string" ? arg.instanceId.trim() : "");
-  const pickedInstanceId = !namedInstanceId && !presetPlan && !arg.credentialId
-    ? deps.pickAccount?.(providerKey, trackedPreset?.model || arg.model || null) ?? null
+  const accountModelId = trackedPreset?.model || arg.model || null;
+  const accountReservation = !namedInstanceId && !presetPlan && !arg.credentialId
+    ? deps.reserveAccount?.(providerKey, accountModelId) ?? null
     : null;
+  const pickedInstanceId = accountReservation
+    ? (accountReservation.instanceId ?? null)
+    : (!namedInstanceId && !presetPlan && !arg.credentialId
+        ? deps.pickAccount?.(providerKey, accountModelId) ?? null
+        : null);
   const requestedInstanceId = presetPlan ? null : (namedInstanceId || pickedInstanceId);
+  let accountCommitted = false;
+  try {
   let instance = presetPlan ? null : resolveProviderInstanceForLaunch(providerKey, requestedInstanceId);
   if (instance?.id && instance.id !== providerKey && !isAdeCloudComputer()) {
     await awaitCliProviderLogin(providerKey, {
@@ -252,6 +268,7 @@ export async function launchAgentChatCli(
     ...(launch.droidSettings ? { droidSettings: launch.droidSettings } : {}),
     ...(resumeMetadata ? { resumeMetadata } : {}),
   });
+  accountCommitted = true;
 
   deps.logger?.info("agentChat.launchCli.created", {
     laneId,
@@ -267,4 +284,7 @@ export async function launchAgentChatCli(
     pid: result.pid,
     attachedLinearIssueIds,
   };
+  } finally {
+    if (!accountCommitted) accountReservation?.release();
+  }
 }
