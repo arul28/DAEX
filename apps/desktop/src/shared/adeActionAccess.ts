@@ -306,7 +306,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "getSkill", "getSnapshot", "searchArchive",
     ],
     write: [
-      "deleteSkill", "recallArchived", "recordDiscovery", "undoLearned", "updateNotes", "updateOpenWork", "writeSkill",
+      "deleteSkill", "recallArchived", "recordDiscovery", "tidy", "undoLearned", "updateNotes", "updateOpenWork", "writeSkill",
     ],
   },
   session: {

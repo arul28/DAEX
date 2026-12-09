@@ -184,6 +184,7 @@ import {
   type MergeMethod,
   type AppNavigationRequest,
   CTO_ARCHIVE_KINDS,
+  CTO_TIDY_STALE_DAYS,
 } from "../../desktop/src/shared/types";
 import type { PrCheck, PrChecksStatus, PrComment, PrReviewThread } from "../../desktop/src/shared/types/prs";
 import type { LaneEnvInitProgress } from "../../desktop/src/shared/types/config";
@@ -1625,6 +1626,17 @@ const CTO_OPERATOR_TOOL_SPECS: ToolSpec[] = [
       properties: {
         id: { type: "integer", minimum: 1 },
         scope: { type: "string", enum: ["project", "user"] }
+      }
+    }
+  },
+  {
+    name: "tidyMemory",
+    description: `Tidy the CTO's memory when the person asks: fold duplicate rules and notes, move notes unused for ${CTO_TIDY_STALE_DAYS} days to the archive, clear long-finished open work. Only ever smaller; the person gets a "Tidied memory" row with Undo all. consolidate: true adds one small helper-model merge pass on a turn the person typed, refused unless it shrinks.`,
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        consolidate: { type: "boolean" }
       }
     }
   },

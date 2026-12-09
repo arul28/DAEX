@@ -50,6 +50,7 @@ import type {
   AgentChatInterruptArgs,
   AgentChatScheduledWorkItem,
   CtoHistoryPage,
+  CtoTidyMemoryResult,
   CtoReadHistoryArgs,
   AgentChatMessageSessionResult,
   AgentChatSendArgs,
@@ -69,7 +70,7 @@ import type {
   CostSnapshot,
   UsageSnapshot,
 } from "../../../../shared/types";
-import { CTO_ARCHIVE_KINDS, PROOF_LISTING_ARTIFACT_FILTER } from "../../../../shared/types";
+import { CTO_ARCHIVE_KINDS, CTO_TIDY_STALE_DAYS, PROOF_LISTING_ARTIFACT_FILTER } from "../../../../shared/types";
 import { ctoSentByMetadata } from "../../../../shared/types/chat";
 import { botMayRunOnProvider } from "../../../../shared/botBrain";
 import type {
@@ -234,6 +235,8 @@ export interface CtoOperatorToolDeps {
   readProjectStatus?: () => Promise<string | null>;
   /** The CTO's whole conversation, paged or searched (`readHistory`). */
   readHistory?: (args: CtoReadHistoryArgs) => Promise<CtoHistoryPage>;
+  /** `tidyMemory`: tidy this scout's injected memory and post its "Tidied memory" row (`tidyCtoMemory`). */
+  tidyMemory?: (args: { consolidate: boolean }) => Promise<CtoTidyMemoryResult>;
   /**
    * `replyNow`: post a short answer into the CTO's own chat while its turn
    * keeps running. Allowed only for a person's mid-task message.
@@ -455,6 +458,7 @@ export interface CtoOperatorToolDeps {
  */
 export type CtoScoutToolDeps = Pick<
   CtoOperatorToolDeps,
+  | "tidyMemory"
   | "hasRuntimeProject"
   | "runtimeProjectOrigin"
   | "scoutProject"
@@ -4297,6 +4301,35 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
           scope: result.scope,
           bytes: `${result.bytes} of ${result.limitBytes}`,
           ...(result.archived?.length ? { archived: result.archived } : {}),
+        };
+      } catch (error) {
+        return { success: false, error: getErrorMessage(error) };
+      }
+    },
+  }));
+
+  defineLazyTool(tools, "tidyMemory", () => core({
+    description:
+      "Tidy your memory when the person asks (\"tidy your memory\", \"clean up your notes\"): folds duplicate rules and notes, "
+      + `moves notes nobody used for ${CTO_TIDY_STALE_DAYS} days to the archive (searchMemory still finds them) and clears long-finished open work. `
+      + "It only ever makes memory smaller, and the person gets a \"Tidied memory\" row with Undo all. "
+      + "Pass consolidate: true only when the person asks for a deeper merge: one small helper-model pass whose answer is refused unless it shrinks; it runs only on a turn the person typed. "
+      + "Never call it on your own on a wake, a routine or a webhook: DAEX already tidies after enough of the person's own turns.",
+    inputSchema: z.object({
+      consolidate: z.boolean().optional().describe("Also merge overlapping lines with one small helper-model pass. Default false: no model, no tokens."),
+    }),
+    execute: async ({ consolidate }) => {
+      if (!deps.tidyMemory) return { success: false, error: "Tidy is not available on this runtime." };
+      try {
+        const result = await deps.tidyMemory({ consolidate: consolidate === true });
+        if (!result.tidied) return { success: true, tidied: false, note: result.note ?? "Nothing to tidy." };
+        const summary = result.summary;
+        return {
+          success: true,
+          tidied: true,
+          ...(summary ? { bytes: `${summary.beforeBytes} → ${summary.afterBytes}`, merged: summary.merged, archived: summary.archived, clearedWork: summary.clearedWork } : {}),
+          notice: "The person sees a \"Tidied memory\" row with Undo all; do not list the changes again.",
+          ...(result.note ? { note: result.note } : {}),
         };
       } catch (error) {
         return { success: false, error: getErrorMessage(error) };

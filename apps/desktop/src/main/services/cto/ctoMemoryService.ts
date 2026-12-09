@@ -16,6 +16,7 @@ import { clipText, nowIso, redactSecrets, writeTextAtomic } from "../shared/util
 import { resolveAdeHomeForOwnership } from "../chat/chatRuntimeOwnership";
 import type { CtoStoryRecord } from "./ctoStory";
 import { createCtoLearningService } from "./ctoLearningService";
+import { createCtoMemoryTidier, NOT_ARCHIVED_ERROR } from "./ctoMemoryTidier";
 import {
   assertBaseHash,
   CTO_MEMORY_TAG_KEYS,
@@ -210,8 +211,8 @@ export type CtoForgetResult =
   | { ok: true; forgotten: string; scope: CtoNotesScope }
   | { ok: false; error: string; candidates?: string[] };
 
-/** A write that needed the archive to keep a note, when the archive write failed. */
-const NOT_ARCHIVED_ERROR = "Couldn't save to the archive, so the notes did not change. Try again.";
+
+export type { CtoTidyMergeRunner, CtoTidyOutcome } from "./ctoMemoryTidier";
 
 export function createCtoMemoryService(args: CtoMemoryServiceArgs) {
   const logger = args.logger ?? null;
@@ -734,6 +735,34 @@ export function createCtoMemoryService(args: CtoMemoryServiceArgs) {
     },
   });
 
+  /* ── Tidy (`ctoMemoryTidier.ts`) ── */
+
+  const tidier = createCtoMemoryTidier({
+    ctoDir,
+    learning,
+    archive,
+    openWork,
+    warn,
+    info: logger?.info ? (message, meta) => logger.info?.(message, meta) : null,
+    onChanged: () => args.onChanged?.(),
+  });
+
+  /** Undo one change of a row, or all of it (`CTO_UNDO_ALL_CHANGES`); notes put back leave the archive's list again. */
+  const undoLearned = (input: { learnId: string; changeId: string }) => {
+    const outcome = learning.undo(input, {
+      restoreOpenWork: (text, expected) => {
+        if (openWork.readOpenWorkText() !== expected) return false;
+        openWork.replaceOpenWorkText(text);
+        return true;
+      },
+    });
+    if (outcome.ok && archive?.available()) {
+      // A note back in the file is pinned again: the archive lists only notes that left.
+      archive.markPinnedMatching(new Set(readNoteLines("project").map(ctoNoteKey)));
+    }
+    return outcome;
+  };
+
   /* ── Snapshot and injection ── */
 
   const getSnapshot = (): CtoMemorySnapshot => {
@@ -758,6 +787,7 @@ export function createCtoMemoryService(args: CtoMemoryServiceArgs) {
       rulesHash: learning.rulesHash(),
       skills: learning.listSkills(),
       notesOverflowArchives: archive?.available() ?? false,
+      health: tidier.getHealth(),
       updatedAt: updatedCandidates.length ? updatedCandidates[updatedCandidates.length - 1] : null,
     };
   };
@@ -870,7 +900,8 @@ export function createCtoMemoryService(args: CtoMemoryServiceArgs) {
     aboutYouShared: aboutYou != null,
     beginLearningTurn: learning.beginTurn,
     finishLearningTurn: learning.finishTurn,
-    undoLearned: learning.undo,
+    undoLearned,
+    ...tidier,
     close: () => archive?.close(),
   };
 }

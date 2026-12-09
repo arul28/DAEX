@@ -566,6 +566,8 @@ import type {
   CtoSkillFile,
   CtoUndoLearnedArgs,
   CtoUndoLearnedResult,
+  CtoTidyMemoryArgs,
+  CtoTidyMemoryResult,
   CtoArchiveQuery,
   CtoArchivePage,
   CtoRecallArchivedArgs,
@@ -17145,6 +17147,10 @@ const adeBridge = {
     undoLearned: async (args: CtoUndoLearnedArgs, pin?: OpenProjectBinding | null): Promise<CtoUndoLearnedResult> =>
       callPinnedOrBoundRuntimeActionOr(pin, "cto_memory", "undoLearned", { args }, () =>
         ipcRenderer.invoke(IPC.ctoUndoLearned, args),
+      ),
+    tidyMemory: async (args: CtoTidyMemoryArgs, pin?: OpenProjectBinding | null): Promise<CtoTidyMemoryResult> =>
+      callPinnedOrBoundRuntimeActionOr(pin, "cto_memory", "tidy", { args }, () =>
+        ipcRenderer.invoke(IPC.ctoTidyMemory, args),
       ),
     searchMemoryArchive: async (
       args: CtoArchiveQuery,

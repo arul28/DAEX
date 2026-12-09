@@ -1032,6 +1032,9 @@ import type {
   CtoAttentionState,
   CtoUndoLearnedArgs,
   CtoUndoLearnedResult,
+  CtoTidyMemoryArgs,
+  CtoTidyMemoryResult,
+  CtoTidyTrigger,
   CtoCapabilityMode,
   CtoRefreshContextResult,
   LaneLinearIssue,
@@ -1786,7 +1789,8 @@ import {
 import { gitRemoteIdentity, resolveGithubSshAliasUrl } from "../github/githubSshAlias";
 import { stripAnsi } from "../../../shared/ansiStrip";
 import type { createCtoStateService, CtoMemoryContextSectionId } from "../cto/ctoStateService";
-import type { CtoMemoryService } from "../cto/ctoMemoryService";
+import type { CtoMemoryService, CtoTidyMergeRunner } from "../cto/ctoMemoryService";
+import { TIDY_MERGE_JSON_SCHEMA } from "../cto/ctoMemoryTidy";
 import type { CtoLearnedPayload } from "../cto/ctoLearningService";
 import type { IssueTracker } from "../cto/issueTracker";
 import type { createPrService } from "../prs/prService";
@@ -7194,6 +7198,8 @@ type ManagedChatSession = {
   ctoMidTaskReplies?: { granted: number; posted: number } | null;
   /** CTO only: `noReply` / `react` state, stepped by every committed event (`stepCtoQuietTurn`). */
   ctoTurn?: CtoQuietTurnState;
+  /** CTO only: the person typed into the turn now running; its end counts toward the activity-gated tidy. */
+  ctoTidyPersonTurn?: boolean;
   /**
    * CTO only: the person's reactions on CTO messages that no turn has been
    * told about yet. Each rides the next turn's context and clears once a send
@@ -27881,6 +27887,7 @@ export function createAgentChatService(args: {
     if (managed.session.identityKey === "cto") {
       const learned = emitCtoLearnedRow(managed);
       maybeStartCtoReview(managed, learned);
+      maybeAutoTidyCtoMemory(managed);
       // The next waiting ask starts once this turn has let go (`drainBotAsks`).
       if (managed.pendingBotAsks?.length || managed.botAskInFlight) setTimeout(() => drainBotAsks(managed), 0);
       scheduleBotStatus(managed);
@@ -27930,6 +27937,82 @@ export function createAgentChatService(args: {
       persistChatState(managed);
     }, 0);
     return true;
+  };
+
+  /**
+   * The activity gate for tidying a scout's memory. Counts only turns the
+   * person typed; a quiet chat (wakes, routines, webhooks) never counts and
+   * never tidies. When enough talk has piled up and memory is crowded, runs
+   * the deterministic tidy: no model, no tokens.
+   */
+  const maybeAutoTidyCtoMemory = (managed: ManagedChatSession): void => {
+    if (!managed.ctoTidyPersonTurn) return;
+    managed.ctoTidyPersonTurn = false;
+    const memory = scoutServicesForManaged(managed).memory;
+    if (!memory) return;
+    let due = false;
+    try {
+      due = memory.noteTidyActivity();
+    } catch (error) {
+      logger.warn("agent_chat.cto_tidy_gate_failed", { sessionId: managed.session.id, error: getErrorMessage(error) });
+    }
+    if (!due) return;
+    setTimeout(() => {
+      if (managed.deleted) return;
+      void tidyCtoMemoryFor(managed, { trigger: "activity", consolidate: false }).catch((error) => {
+        logger.warn("agent_chat.cto_tidy_failed", { sessionId: managed.session.id, error: getErrorMessage(error) });
+      });
+    }, 0);
+  };
+
+  /** The small helper model a tidy's merge pass runs on: the chat-naming helper, else the scout's own model. */
+  const ctoTidyMergeRunner = (managed: ManagedChatSession): CtoTidyMergeRunner => async (prompt) => {
+    const auth = await detectAuth();
+    const availableModels = await getAvailableRegistryModels(auth);
+    const [helperModelId] = sessionHelperModelIds({
+      helper: "continuity_summary",
+      sessionId: managed.session.id,
+      availableModels,
+      provider: managed.session.provider,
+      sessionModelId: managed.session.modelId,
+      sessionModel: managed.session.model,
+    });
+    const ownModelId = managed.session.modelId ?? null;
+    const modelId = helperModelId
+      ?? (isFreeOpenCodeHelperModel(managed.session.provider, ownModelId ?? managed.session.model) ? null : ownModelId);
+    if (!modelId) throw new Error("No helper model is available for the merge pass.");
+    const result = await runSessionIntelligencePrompt({
+      cwd: managed.laneWorktreePath,
+      modelId,
+      prompt,
+      timeoutMs: 90_000,
+      jsonSchema: TIDY_MERGE_JSON_SCHEMA,
+      taskType: "continuity_summary",
+      providerAccount: sessionProviderAccount(managed),
+    });
+    return { answer: result.structuredOutput ?? result.text, model: modelId };
+  };
+
+  /** Runs one tidy on a scout's memory and draws its "Tidied memory" row in the scout's chat. */
+  const tidyCtoMemoryFor = async (
+    managed: ManagedChatSession | null,
+    input: { trigger: CtoTidyTrigger; consolidate: boolean },
+    memoryOverride?: ScoutServices["memory"],
+  ): Promise<CtoTidyMemoryResult> => {
+    const memory = memoryOverride ?? (managed ? scoutServicesForManaged(managed).memory : null);
+    if (!memory) return { tidied: false, note: "This scout's memory is not available here." };
+    const outcome = await memory.tidy({
+      trigger: input.trigger,
+      sessionId: managed?.session.id ?? null,
+      merge: input.consolidate && managed ? ctoTidyMergeRunner(managed) : null,
+    });
+    if (!outcome.tidied) return { tidied: false, note: outcome.note };
+    reportCtoLearning(args.analytics, "cto_learned");
+    if (managed && !managed.deleted) {
+      emitChatEvent(managed, ctoLearnedEvent(outcome.payload));
+      persistChatState(managed);
+    }
+    return { tidied: true, summary: outcome.summary, learnId: outcome.payload.learnId, ...(outcome.note ? { note: outcome.note } : {}) };
   };
 
   const regenStaleStatusLine = createStatusLineStaleRegen({
@@ -30349,6 +30432,9 @@ export function createAgentChatService(args: {
       }
     }
     if (decoratedEvent.type === "done") {
+      // The person's ask ends with its turn. A queued message from someone
+      // else can open the next turn as a steer, and a steer never clears it.
+      managed.turnPersonTyped = false;
       // What the completion chime needs to stay silent, stamped where it is
       // known: a quiet CTO ending (read before the step below clears it) and
       // a subagent chat. Every client reads these off the event itself.
@@ -30375,6 +30461,7 @@ export function createAgentChatService(args: {
         decoratedEvent = { ...decoratedEvent, silentTurn: true };
       }
       if (stepCtoQuietTurn(managed.ctoTurn, decoratedEvent, managed.session.provider)) return;
+      if (decoratedEvent.type === "user_message" && managed.ctoTurn.personWroteInTurn) managed.ctoTidyPersonTurn = true;
       // Words to the person while the fallback notice is out: the reply that
       // carries it, so the turn's end records it (`settleCtoFallbackNotice`).
       if (
@@ -87430,6 +87517,7 @@ export function createAgentChatService(args: {
     ...(schedule.check ? { check: schedule.check } : {}),
     ...(schedule.lastCheckedAt != null ? { lastCheckedAt: new Date(schedule.lastCheckedAt).toISOString() } : {}),
     ...(schedule.checkFailing ? { checkFailing: true } : {}),
+    ...(schedule.quietChecks ? { quietChecks: schedule.quietChecks } : {}),
   });
 
   /**
@@ -89315,6 +89403,31 @@ export function createAgentChatService(args: {
   };
 
   /**
+   * Tidy a scout's memory now: the person's Tidy now (Settings › Memory) or
+   * the scout's own `tidyMemory` when the person asked in chat. Deterministic
+   * unless `consolidate`, which adds one bounded small-model merge pass.
+   */
+  const tidyCtoMemory = async (
+    input: CtoTidyMemoryArgs & { trigger?: CtoTidyTrigger },
+    scope?: { botId?: string | null } | null,
+  ): Promise<CtoTidyMemoryResult> => {
+    const memory = scoutServicesFor(scope?.botId).memory;
+    if (!memory) return { tidied: false, note: `This ${BRAND.BOT_NOUN}'s memory is not available here.` };
+    const sessionId = (await listBotSessions(scope?.botId))[0]?.sessionId ?? null;
+    let managed: ManagedChatSession | null = null;
+    try {
+      managed = sessionId ? ensureManagedSession(sessionId) : null;
+    } catch (error) {
+      logger.warn("agent_chat.cto_tidy_session_failed", { sessionId, error: getErrorMessage(error) });
+    }
+    // The Undo lives on a row in the chat: no chat to draw it in, no tidy.
+    if (!managed) {
+      return { tidied: false, note: `Start a chat with this ${BRAND.BOT_NOUN} first: a tidy's Undo lives on a row in its chat.` };
+    }
+    return await tidyCtoMemoryFor(managed, { trigger: input.trigger ?? "person", consolidate: input.consolidate === true }, memory);
+  };
+
+  /**
    * The person's Undo on one change of a CTO "Learned" row. The row is drawn
    * again with the same `learnId` and that change marked undone, so every
    * client updates it in place.
@@ -89852,6 +89965,16 @@ export function createAgentChatService(args: {
     // Warm the registry so the first tool call of the turn reads a project note.
     if (readBotRegistry) botRegistryNow();
     return {
+      // The merge pass is a model call: only on a turn the person typed, so a
+      // webhook, a routine or a wake can't spend one on its own.
+      tidyMemory: async ({ consolidate }) => {
+        const managed = managedSessions.get(id) ?? null;
+        const personAsked = managed?.turnPersonTyped === true;
+        const result = await tidyCtoMemoryFor(managed, { trigger: "agent", consolidate: consolidate && personAsked }, scoutServicesFor(selfBotId()).memory);
+        if (!consolidate || personAsked) return result;
+        const held = "The merge pass runs only when the person asks for it in this turn.";
+        return { ...result, note: result.note ? `${result.note} ${held}` : held };
+      },
       // A machine-hosted scout runs in the bots scope, which serves no project.
       ...(ownSet?.host.kind === "machine" ? { hasRuntimeProject: false } : {}),
       runtimeProjectOrigin: () => (projectSet?.host.kind === "project" ? projectSet.host.origin : null),
@@ -102860,6 +102983,7 @@ ${schedule.prompt}`
     getCtoNeeds,
     setCtoNeed,
     undoCtoLearned,
+    tidyCtoMemory,
     setCtoAccountCopyHooks,
     startFreshCtoThread,
     isCtoThreadBusy,

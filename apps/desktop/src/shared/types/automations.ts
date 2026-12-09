@@ -432,6 +432,12 @@ export type AutomationWebhookRoute = "relay" | "gateway" | "local";
 
 export type AutomationWebhookEndpoint = {
   hookId: string;
+  /**
+   * `<hookId>.<token>@<domain>`: mail to it rings the hook like a request to
+   * the URL. Null until the relay has inbound email switched on, or for a URL
+   * made before addresses existed (rotate it to get one).
+   */
+  emailAddress?: string | null;
   /** The URL to paste into the sender. Null when this machine has no token for the hook. */
   url: string | null;
   route: AutomationWebhookRoute | null;
@@ -459,6 +465,8 @@ export type AutomationWebhookDeliveryOutcome =
   | "expired"
   | "rate_limited"
   | "too_large"
+  /** Arrived inside the burst cooldown after a run; no agent started. */
+  | "cooldown"
   | "error";
 
 export type AutomationWebhookDeliveryVia = "relay" | "local" | "replay" | "test";
@@ -505,6 +513,8 @@ export type AutomationWebhookListEntry = {
   hookId: string;
   preset: AutomationWebhookPreset;
   url: string | null;
+  /** An email trigger's address, once the relay takes mail; its URL above works meanwhile. */
+  emailAddress: string | null;
   route: AutomationWebhookRoute | null;
   /** True when this machine holds the URL's token. */
   ownedHere: boolean;
@@ -516,6 +526,18 @@ export type AutomationWebhookListEntry = {
   /** Set when every run goes to one chat. */
   chatSessionId: string | null;
   lastDelivery: Pick<AutomationWebhookDeliverySummary, "id" | "outcome" | "receivedAt" | "eventLabel" | "detail"> | null;
+  /** Burst guard in minutes, when set. */
+  cooldownMinutes: number | null;
+  /** Lifetime counts on this machine: runs started, and deliveries skipped before any agent (0 tokens). */
+  stats: AutomationWebhookStats;
+};
+
+/** What a URL's deliveries came to, counted since it was made. */
+export type AutomationWebhookStats = {
+  ran: number;
+  /** Skipped before any agent started: filtered, duplicate, bad signature, cooldown, paused, and so on. */
+  quiet: number;
+  lastRanAt: string | null;
 };
 
 export type AutomationWebhookTestRequest = {

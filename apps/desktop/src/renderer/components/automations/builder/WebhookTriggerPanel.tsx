@@ -8,6 +8,7 @@ import {
   Copy,
   CreditCard,
   Eye,
+  EnvelopeSimple,
   EyeSlash,
   Funnel,
   GithubLogo,
@@ -62,6 +63,7 @@ const PRESET_ICONS: Record<AutomationWebhookPreset, ReactNode> = {
   stripe: <CreditCard size={15} weight="fill" />,
   linear: <LinearMark size={14} />,
   sentry: <Bug size={15} weight="fill" />,
+  email: <EnvelopeSimple size={15} weight="regular" />,
   generic: <Globe size={15} weight="regular" />,
 };
 
@@ -498,7 +500,8 @@ export function WebhookTriggerPanel({
       <div>
         <StepRow n={1} title="Which service will call it?" done={Boolean(config?.preset)}>
           <div className="flex flex-wrap gap-1.5">
-            {WEBHOOK_PRESETS.map((entry) => {
+            {/* Email triggers are made by asking in chat; the builder wires URLs. */}
+            {WEBHOOK_PRESETS.filter((entry) => entry.value !== "email").map((entry) => {
               const active = (config?.preset ?? "generic") === entry.value;
               return (
                 <button

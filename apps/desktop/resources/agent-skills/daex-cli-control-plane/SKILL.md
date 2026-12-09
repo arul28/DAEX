@@ -213,6 +213,14 @@ daex scouts ask <id|name> --text "<question>" # the answer comes back into your 
   every agent tool refuse.
 - `daex chat read <chat id from show>` reads a scout's chat like any other.
   Do not `send` to a scout's chat as if you were the person; `ask` it.
+- **Tell a scout when something happens** with an event trigger made from its
+  own chat: `daex automations webhook create --service <github|stripe|linear|sentry|email|generic> --in-this-chat`
+  (**daex-webhooks**). It costs 0 tokens while quiet; the scout's Routines page
+  shows it with Pause, Send test and Delete.
+- **A scout's memory tidies itself** after enough of the person's messages once
+  it is three-quarters full, never on a timer, and only ever gets smaller; the
+  chat shows a "Tidied memory" row with Undo. Asked to tidy now, its
+  `tidyMemory` tool does it; Settings › Memory has Tidy now.
 
 ### Chats and CLI sessions
 

@@ -927,7 +927,7 @@ export type AutomationWebhookFilter = {
   value?: string;
 };
 
-export type AutomationWebhookPreset = "github" | "stripe" | "sentry" | "linear" | "generic";
+export type AutomationWebhookPreset = "github" | "stripe" | "sentry" | "linear" | "email" | "generic";
 
 export type AutomationWebhookTriggerConfig = {
   /** Stable id in the URL. The token that makes the URL secret lives only on the machine that made it. */
@@ -938,6 +938,11 @@ export type AutomationWebhookTriggerConfig = {
   filters?: AutomationWebhookFilter[];
   /** Skip deliveries the relay held longer than this. */
   maxAgeMinutes?: number;
+  /**
+   * Burst guard: after a run, skip further deliveries for this many minutes.
+   * Skipped ones are logged as `cooldown` and start no agent (0 tokens).
+   */
+  cooldownMinutes?: number;
 };
 
 /** Agent limits apply to `agent-session` actions only. */

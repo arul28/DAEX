@@ -434,7 +434,8 @@ export const ADE_ACTION_USER_ONLY: Partial<Record<AdeActionDomain, readonly stri
   // writes through its own tools (remember, addRule, saveSkill), which put each
   // change in its turn's Learned row and check it against what was undone.
   // `recallArchived` is the person's pin from Settings; the CTO's is `recallNote`.
-  cto_memory: ["undoLearned", "updateNotes", "writeSkill", "deleteSkill", "recallArchived"],
+  // `tidy` is the person's Tidy now: the scout's own `tidyMemory` tool gates its model pass.
+  cto_memory: ["undoLearned", "updateNotes", "writeSkill", "deleteSkill", "recallArchived", "tidy"],
   // Deleting a scout is final for every client (a tombstone), so only the person does it.
   bots: ["deleteBot"],
   // Dropping a deleted lane's saved work means it can no longer be restored.
@@ -724,6 +725,8 @@ export function adeActionCallerRefusal(
 /** `bots.call` methods that only read. */
 export const BOTS_CALL_READ_METHODS = [
   "getState", "getMemory", "getSkill", "searchMemoryArchive", "getNeeds", "getAttention", "computerView", "previewSystemPrompt",
+  // The event triggers that ring the scout's chat, with their run and skip counts.
+  "listEventTriggers",
   "chat.list", "chat.getSummary", "chat.read", "chat.getTranscript", "chat.getEventHistory", "chat.getEventHistoryPage",
   "chat.pendingInputs", "chat.models", "chat.modelCatalog", "chat.slashCommands",
   // The caller passes its own cursor and gets only this scout's chat events: what `chat.getEventHistory` already reads.
@@ -739,6 +742,12 @@ export const BOTS_CALL_READ_METHODS = [
 /** `bots.call` methods only the person's own client may send. */
 export const BOTS_CALL_PERSON_ONLY_METHODS = [
   "adoptAccountCopy", "flushAccountCopy", "updateNotes", "writeSkill", "deleteSkill", "undoLearned", "recallArchivedNote",
+  // Deleting a trigger retires its URL: the service that rings it stops working.
+  "deleteEventTrigger",
+  // The person's Tidy now and Send test: a merge pass is a model call and a
+  // test wakes the scout past its cooldown, so no agent (a webhook-woken turn
+  // included) starts either through here. The scout has its own tidy tool.
+  "tidyMemory", "testEventTrigger",
   // A scout's cards and its chat's lifetime are the person's: no agent answers or deletes for them.
   "chat.approve", "chat.respondToInput", "chat.dismissPendingInput", "chat.archive", "chat.unarchive", "chat.delete",
   // A new scout's first message is the person's own words: no agent sends it as them.
@@ -1424,7 +1433,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
   ],
   cto_memory: [
     "getSnapshot", "updateNotes", "updateOpenWork", "recordDiscovery", "searchArchive", "recallArchived",
-    "getSkill", "writeSkill", "deleteSkill", "undoLearned",
+    "getSkill", "writeSkill", "deleteSkill", "undoLearned", "tidy",
   ],
   // DAEX Scouts' registry (account settings rows; `shared/botRegistry.ts`).
   bots: ["list", "registryWrite", "deleteBot"],

@@ -2541,6 +2541,8 @@ struct WorkAutoApprovalReview: Hashable {
 struct WorkCtoLearnedModel: Hashable {
   let learnId: String
   let changes: [CtoLearnedChange]
+  /// A memory tidy: one "Tidied memory" line with Undo all.
+  var tidy: CtoTidySummary? = nil
 }
 
 enum ColorToken: Equatable {
@@ -2910,7 +2912,7 @@ enum WorkChatEvent: Equatable {
   case userMessageReaction(targetKey: String, emoji: String, turnId: String?)
   /// CTO only: what one turn changed in its rules, skills or notes
   /// (`AgentChatEvent.ctoLearned`). Draws one "Learned" card per `learnId`.
-  case ctoLearned(learnId: String, changes: [CtoLearnedChange], turnId: String?)
+  case ctoLearned(learnId: String, changes: [CtoLearnedChange], turnId: String?, tidy: CtoTidySummary? = nil)
   /// CTO only: the person's emoji on a CTO message
   /// (`AgentChatEvent.assistantMessageReaction`). Folded onto that message by
   /// `buildWorkChatMessages`; draws no row and belongs to no turn.

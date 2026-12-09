@@ -9,6 +9,7 @@ import {
 import { ModernSection } from "../settings/primitives";
 import { Banner } from "../ui/notice";
 import { CtoArchiveList } from "./CtoArchiveList";
+import { CtoMemoryHealth } from "./CtoMemoryHealth";
 import { CtoOpenWorkList } from "./CtoOpenWorkList";
 import { CtoSkillsList } from "./CtoSkillsList";
 import { AutosaveTextArea, CTO_SETTINGS_GROUP, type AutosaveHostAnswer } from "./ctoSettingsUi";
@@ -108,6 +109,8 @@ export function CtoMemoryPanel({
 
   return (
     <div className="ade-modern-sections">
+      {memory.health ? <CtoMemoryHealth health={memory.health} home={home} onTidied={refreshAll} /> : null}
+
       {hostHasRules ? (
         <ModernSection
           group={CTO_SETTINGS_GROUP}

@@ -168,6 +168,8 @@ export type ChatScheduledWorkRecord = {
   /** The last check failed, and the fire it woke has been sent. */
   checkFailing?: boolean;
   lastCheckedAt?: number;
+  /** Checks that saw nothing new, so no turn ran (0 tokens), since the row was made. */
+  quietChecks?: number;
 };
 
 /** One run of a row's check. */
@@ -189,10 +191,10 @@ export type ChatScheduledWorkCheckDecision = {
   checkFailing: boolean;
 };
 
-type ChatScheduledWorkCheckState = Pick<ChatScheduledWorkRecord, "checkHash" | "checkFailing" | "lastCheckedAt">;
+type ChatScheduledWorkCheckState = Pick<ChatScheduledWorkRecord, "checkHash" | "checkFailing" | "lastCheckedAt" | "quietChecks">;
 
 function snapshotCheckState(record: ChatScheduledWorkRecord): ChatScheduledWorkCheckState {
-  return { checkHash: record.checkHash, checkFailing: record.checkFailing, lastCheckedAt: record.lastCheckedAt };
+  return { checkHash: record.checkHash, checkFailing: record.checkFailing, lastCheckedAt: record.lastCheckedAt, quietChecks: record.quietChecks };
 }
 
 function setCheckState(record: ChatScheduledWorkRecord, state: ChatScheduledWorkCheckState): void {
@@ -202,6 +204,8 @@ function setCheckState(record: ChatScheduledWorkRecord, state: ChatScheduledWork
   else delete record.checkFailing;
   if (state.lastCheckedAt != null) record.lastCheckedAt = state.lastCheckedAt;
   else delete record.lastCheckedAt;
+  if (state.quietChecks) record.quietChecks = state.quietChecks;
+  else delete record.quietChecks;
 }
 
 /**
@@ -492,6 +496,9 @@ function normalizeSchedule(value: unknown): ChatScheduledWorkRecord | null {
     ...(typeof record.checkHash === "string" && record.checkHash ? { checkHash: record.checkHash } : {}),
     ...(record.checkFailing === true ? { checkFailing: true } : {}),
     ...(readTimestamp(record.lastCheckedAt) != null ? { lastCheckedAt: readTimestamp(record.lastCheckedAt) } : {}),
+    ...(typeof record.quietChecks === "number" && Number.isInteger(record.quietChecks) && record.quietChecks > 0
+      ? { quietChecks: record.quietChecks }
+      : {}),
   };
 }
 
@@ -932,6 +939,7 @@ export function createChatScheduledWorkScheduler(
           checkHash: decision.checkHash,
           checkFailing: decision.checkFailing,
           lastCheckedAt: decision.wake ? currentTime : now(),
+          quietChecks: (schedule.quietChecks ?? 0) + (decision.wake ? 0 : 1),
         });
         if (!decision.wake) {
           // Nothing new: the occurrence is spent without a turn. Its claim

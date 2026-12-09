@@ -6,6 +6,8 @@ export type RelayEnv = {
   REPO_EVENTS: DurableObjectNamespace;
   GITHUB_WEBHOOK_SECRET: string;
   RELAY_ACCESS_TOKEN?: string;
+  /** The Email Routing domain whose catch-all sends to this Worker (inbound-email doorbells). Unset: off. */
+  INBOUND_EMAIL_DOMAIN?: string;
   EVENT_RETENTION_DAYS?: string;
   GITHUB_APP_ID?: string;
   GITHUB_APP_PRIVATE_KEY?: string;

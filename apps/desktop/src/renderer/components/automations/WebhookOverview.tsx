@@ -118,17 +118,19 @@ export function WebhookOverview({ intro }: { intro?: string }) {
                 </button>
                 {open ? (
                   <div className="space-y-2.5 px-4 pb-4">
-                    {entry.url ? (
+                    {/* An email trigger is rung at its address once the relay takes mail; its URL works meanwhile. */}
+                    {entry.emailAddress ?? entry.url ? (
                       <div className="flex items-center gap-1.5">
-                        <code className={cn(panelCls, "min-w-0 flex-1 truncate px-2.5 py-1.5 font-mono text-[11px] text-fg")}>{entry.url}</code>
+                        <code className={cn(panelCls, "min-w-0 flex-1 truncate px-2.5 py-1.5 font-mono text-[11px] text-fg")}>{entry.emailAddress ?? entry.url}</code>
                         <button
                           type="button"
                           className={cn(panelCls, "inline-flex items-center gap-1 px-2 py-1.5 text-[11.5px] text-fg", rowHoverCls)}
                           onClick={() => {
-                            void copyTextToClipboard(entry.url!).then((ok) =>
+                            const email = Boolean(entry.emailAddress);
+                            void copyTextToClipboard(entry.emailAddress ?? entry.url ?? "").then((ok) =>
                               ok
-                                ? showToast({ tone: "success", title: "URL copied" })
-                                : showToast({ tone: "error", title: "Couldn't copy the URL" }),
+                                ? showToast({ tone: "success", title: email ? "Address copied" : "URL copied" })
+                                : showToast({ tone: "error", title: email ? "Couldn't copy the address" : "Couldn't copy the URL" }),
                             );
                           }}
                         >
