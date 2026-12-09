@@ -1014,6 +1014,12 @@ describe("brain update on a Mac with the ADE app installed", () => {
     expect(readUpdatePolicy({ ADE_HOME: failed.root }).skippedVersions).toMatchObject([
       { version: "1.2.13", reason: "health_check_failed", toVersion: "1.2.12" },
     ]);
+    const failedDesktopState = JSON.parse(fs.readFileSync(path.join(failed.userData, "ade-state.json"), "utf8")) as {
+      wentBackFrom?: Record<string, unknown>;
+      autoUpdatePreferences?: { automaticInstall?: boolean };
+    };
+    expect(failedDesktopState.wentBackFrom).toMatchObject({ version: "1.2.13", toVersion: "1.2.12" });
+    expect(failedDesktopState.autoUpdatePreferences?.automaticInstall).toBe(false);
 
     const passed = await runMacCase(true);
     expect(passed.backupPresentDuringHealthCheck).toBe(true);
@@ -1209,7 +1215,31 @@ describe("brain update safety contracts", () => {
       recentlyInstalledUpdate: { version: "1.2.14", fromVersion: "1.2.12", source: "brain_update", verified: true },
     });
 
-    // 3) `daex brain update --go-back` restores v1.2.12, records v1.2.14 in skippedVersions, and verifies health.
+    // 3) `--go-back --dry-run` returns a plan without touching files or deleting the rollback backup.
+    const goBackDryRun = await runBrainUpdateCommand(["update", "--go-back", "--dry-run"], {
+      env,
+      platform: "linux",
+      arch: "x64",
+      currentVersion: "1.2.14",
+      fetchReleaseManifest: async () => ({ version: "1.2.12", dbCompat: 1 }),
+    });
+    expect(goBackDryRun).toMatchObject({ ok: true, action: "go-back", dryRun: true, version: "1.2.12" });
+    expect(fs.readFileSync(installedNativeMarker, "utf8")).toBe("v1.2.14-native");
+
+    // 4) Failed `--go-back` health check restores v1.2.14 and keeps the rollback backup intact for retry.
+    const failedGoBack = await runBrainUpdateCommand(["update", "--go-back"], {
+      env,
+      platform: "linux",
+      arch: "x64",
+      currentVersion: "1.2.14",
+      fetchReleaseManifest: async () => ({ version: "1.2.12", dbCompat: 1 }),
+      runCommand: () => ({ status: 0, stdout: "", stderr: "" }),
+      verifyHealth: async () => ({ ok: false, reason: "timeout", detail: "rollback brain did not answer" }),
+    });
+    expect(failedGoBack).toMatchObject({ ok: false, action: "go-back", applied: false, rolledBack: true, healthCheckFailed: true });
+    expect(fs.readFileSync(installedNativeMarker, "utf8")).toBe("v1.2.14-native");
+
+    // 5) Retrying `daex brain update --go-back` succeeds because the rollback backup was preserved.
     const wentBack = await runBrainUpdateCommand(["update", "--go-back"], {
       env,
       platform: "linux",
@@ -1300,9 +1330,15 @@ describe("brain update safety contracts", () => {
     const root = tempRoot();
     const env: NodeJS.ProcessEnv = { ADE_HOME: root };
 
-    // Case 1: Rolled back from Beta 1.2.141-beta.1 to Stable 1.2.140 while update-track.json still says Beta.
-    writeSavedUpdateTrack("beta", env);
-    recordSkippedUpdateVersion({ version: "1.2.141-beta.1", reason: "went_back", toVersion: "1.2.140", env });
+    // Case 1: Rolled back from Beta 1.2.141-beta.1 to Stable 1.2.140 AFTER update-track.json was set to Beta.
+    writeSavedUpdateTrack("beta", env, () => new Date("2026-12-01T10:00:00.000Z"));
+    recordSkippedUpdateVersion({
+      version: "1.2.141-beta.1",
+      reason: "went_back",
+      toVersion: "1.2.140",
+      env,
+      now: () => new Date("2026-12-01T10:05:00.000Z"),
+    });
 
     const reconciled = await runBrainUpdateCommand(["update", "check"], {
       env,
@@ -1312,6 +1348,17 @@ describe("brain update safety contracts", () => {
       fetchStableManifest: async () => ({ version: "1.2.142", dbCompat: 1 }),
     });
     expect(reconciled).toMatchObject({ ok: true, track: "stable", requestedVersion: "v1.2.142" });
+
+    // Case 1b: A LATER deliberate switch back to Beta (newer updatedAt) is NOT cancelled by the older rollback.
+    writeSavedUpdateTrack("beta", env, () => new Date("2026-12-02T10:00:00.000Z"));
+    const reoptedBeta = await runBrainUpdateCommand(["update", "check"], {
+      env,
+      platform: "linux",
+      arch: "x64",
+      currentVersion: "1.2.140",
+      fetchBetaManifest: async () => ({ version: "1.2.143-beta.1", dbCompat: 1 }),
+    });
+    expect(reoptedBeta).toMatchObject({ ok: true, track: "beta", requestedVersion: "v1.2.143-beta.1" });
 
     // Case 2: Intentional track change in update-track.json (Beta 1.2.141-beta.2 -> Stable) checks dbCompat instead of wedging.
     const switchRoot = tempRoot();

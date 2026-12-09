@@ -39,6 +39,7 @@ import { readDbCompatRecord, type DbCompatRecord } from "../../../desktop/src/ma
 import { captureError } from "../../../desktop/src/shared/sentry/capture";
 import { readLastFailure, lastFailurePathForMachine } from "../../../desktop/src/main/services/runtime/lastFailureStore";
 import {
+  readSavedUpdateTrack,
   resolveSelectedUpdateTrack,
   settlePendingTrackSwitch,
   writeSavedUpdateTrack,
@@ -230,9 +231,10 @@ export async function verifyPostRestartBrainHealth(
   const timeoutMs = Math.max(100, args.timeoutMs ?? DEFAULT_HEALTH_VERIFY_TIMEOUT_MS);
   const pollIntervalMs = Math.max(10, args.pollIntervalMs ?? DEFAULT_HEALTH_VERIFY_POLL_MS);
   const now = args.now ?? (() => Date.now());
+  // Keep the retry timer referenced: inside a detached `--apply-staged` helper,
+  // an unref'd timer can let Node exit cleanly before retrying or rolling back.
   const sleep = args.sleep ?? ((ms: number) => new Promise<void>((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    timer.unref?.();
+    setTimeout(resolve, ms);
   }));
   const connect = args.connect ?? JsonRpcClient.connect;
   const platform = args.platform ?? process.platform;
@@ -284,7 +286,6 @@ export async function verifyPostRestartBrainHealth(
           connectTimedOut = true;
           reject(new Error("Timed out connecting to background service."));
         }, callTimeoutMs);
-        connectTimer.unref?.();
       });
       client = await Promise.race([connectPromise, timeoutPromise]);
       if (connectTimer) {
@@ -587,9 +588,11 @@ async function resolveRequestedBrainVersion(
 
   let crossedTrack = false;
   if (runningTrack !== track) {
+    const savedTrackRecord = readSavedUpdateTrack(env);
     const crossTrackRollback = findCrossTrackRollback({
       runningTrack,
       savedTrack: track,
+      trackUpdatedAt: savedTrackRecord?.updatedAt ?? null,
       env,
       platform,
     });
@@ -843,18 +846,6 @@ function rollbackManifestPath(runtimeDir: string): string {
   return path.join(rollbackDirPath(runtimeDir), ROLLBACK_MANIFEST_FILE);
 }
 
-async function movePathReplacing(source: string, destination: string): Promise<void> {
-  await fsp.mkdir(path.dirname(destination), { recursive: true });
-  await fsp.rm(destination, { recursive: true, force: true });
-  try {
-    await fsp.rename(source, destination);
-  } catch (error) {
-    if (!isNodeErrnoException(error) || error.code !== "EXDEV") throw error;
-    await fsp.cp(source, destination, { recursive: true });
-    await fsp.rm(source, { recursive: true, force: true });
-  }
-}
-
 async function retainPreviousGoodPayload(args: {
   runtimeDir: string;
   manifest: BrainUpdateManifest;
@@ -864,34 +855,67 @@ async function retainPreviousGoodPayload(args: {
   recordedAt: string;
 }): Promise<BrainRollbackRecord | null> {
   if (!args.binaryBackedUp && !args.nativeBackupPath) return null;
-  const dir = rollbackDirPath(args.runtimeDir);
-  await fsp.rm(dir, { recursive: true, force: true });
-  await fsp.mkdir(dir, { recursive: true });
-  let backupBinaryPath: string | null = null;
-  let backupRuntimeDir: string | null = null;
-  if (args.binaryBackedUp && await pathExists(args.binaryBackupPath)) {
-    backupBinaryPath = path.join(dir, path.basename(args.manifest.binaryPath));
-    await movePathReplacing(args.binaryBackupPath, backupBinaryPath);
+  const finalDir = rollbackDirPath(args.runtimeDir);
+  const stagingDir = path.join(args.runtimeDir, `.${ROLLBACK_DIR_NAME}.staging-${process.pid}`);
+  const previousDir = path.join(args.runtimeDir, `.${ROLLBACK_DIR_NAME}.previous-${process.pid}`);
+  await fsp.rm(stagingDir, { recursive: true, force: true });
+  await fsp.rm(previousDir, { recursive: true, force: true });
+  await fsp.mkdir(stagingDir, { recursive: true });
+  try {
+    let backupBinaryName: string | null = null;
+    let backupRuntimeName: string | null = null;
+    if (args.binaryBackedUp && await pathExists(args.binaryBackupPath)) {
+      backupBinaryName = path.basename(args.manifest.binaryPath);
+      await fsp.copyFile(args.binaryBackupPath, path.join(stagingDir, backupBinaryName));
+    }
+    if (args.nativeBackupPath && await pathExists(args.nativeBackupPath)) {
+      backupRuntimeName = path.basename(args.manifest.runtimeTargetDir);
+      await fsp.cp(args.nativeBackupPath, path.join(stagingDir, backupRuntimeName), { recursive: true });
+    }
+    if (!backupBinaryName && !backupRuntimeName) {
+      await fsp.rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
+      return null;
+    }
+    const record: BrainRollbackRecord = {
+      previousVersion: args.manifest.previousVersion ?? null,
+      replacedByVersion: args.manifest.version,
+      target: args.manifest.target,
+      adeHome: args.manifest.adeHome,
+      binaryPath: args.manifest.binaryPath,
+      runtimeTargetDir: args.manifest.runtimeTargetDir,
+      backupBinaryPath: backupBinaryName ? path.join(finalDir, backupBinaryName) : null,
+      backupRuntimeDir: backupRuntimeName ? path.join(finalDir, backupRuntimeName) : null,
+      recordedAt: args.recordedAt,
+    };
+    await writeFileAtomicAsync(
+      path.join(stagingDir, ROLLBACK_MANIFEST_FILE),
+      `${JSON.stringify(record, null, 2)}\n`,
+      { fsync: true },
+    );
+
+    // Swap staged directory into place only after every file + rollback.json is complete,
+    // preserving the existing rollback folder if the swap fails.
+    let displacedExisting = false;
+    if (await pathExists(finalDir)) {
+      await fsp.rename(finalDir, previousDir);
+      displacedExisting = true;
+    }
+    try {
+      await fsp.rename(stagingDir, finalDir);
+    } catch (swapError) {
+      if (displacedExisting) {
+        await fsp.rename(previousDir, finalDir).catch(() => undefined);
+      }
+      throw swapError;
+    }
+    if (displacedExisting) {
+      await fsp.rm(previousDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+    return record;
+  } catch (error) {
+    await fsp.rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
+    throw error;
   }
-  if (args.nativeBackupPath && await pathExists(args.nativeBackupPath)) {
-    backupRuntimeDir = path.join(dir, path.basename(args.manifest.runtimeTargetDir));
-    await movePathReplacing(args.nativeBackupPath, backupRuntimeDir);
-  }
-  if (!backupBinaryPath && !backupRuntimeDir) return null;
-  const record: BrainRollbackRecord = {
-    previousVersion: args.manifest.previousVersion ?? null,
-    replacedByVersion: args.manifest.version,
-    target: args.manifest.target,
-    adeHome: args.manifest.adeHome,
-    binaryPath: args.manifest.binaryPath,
-    runtimeTargetDir: args.manifest.runtimeTargetDir,
-    backupBinaryPath,
-    backupRuntimeDir,
-    recordedAt: args.recordedAt,
-  };
-  const targetPath = rollbackManifestPath(args.runtimeDir);
-  await writeFileAtomicAsync(targetPath, `${JSON.stringify(record, null, 2)}\n`, { fsync: true });
-  return record;
 }
 
 function readRetainedRollbackRecord(runtimeDir: string): BrainRollbackRecord | null {
@@ -1634,6 +1658,20 @@ async function applyStagedBrainUpdate(
     if (!health.ok) {
       clearAcceptedUpdateStop();
       await announceInstallCalledOff();
+      // Stop the newly started unhealthy service BEFORE restoring files so
+      // Windows releases its lock on `ade.exe` and POSIX does not leave the
+      // broken brain holding the socket.
+      const stopBroken = requestBrainServiceStop(
+        {
+          command: manifest.binaryPath,
+          commandArgs: ["serve"],
+          env: serviceEnv(),
+        },
+        deps.runCommand ?? runCommand,
+      );
+      if (stopBroken.status !== 0) {
+        requestBrainServiceStop(stagedServiceCommand, deps.runCommand ?? runCommand);
+      }
       let rollbackMessage = "Update was rolled back.";
       let assetsRestored = false;
       try {
@@ -1693,23 +1731,32 @@ async function applyStagedBrainUpdate(
 
     const verifiedAt = nowIso(deps);
     // Retain the previous known-good payload in `<runtimeDir>/rollback/` for
-    // `daex brain update --go-back`, then discard any transient backup files.
-    await retainPreviousGoodPayload({
-      runtimeDir,
-      manifest,
-      binaryBackupPath,
-      binaryBackedUp,
-      nativeBackupPath,
-      recordedAt: verifiedAt,
-    }).catch((error: unknown) => {
+    // `daex brain update --go-back`. Only discard transient `.previous-<pid>`
+    // backups once retention succeeds; on failure keep them and report paths.
+    let retentionWarning: string | null = null;
+    try {
+      await retainPreviousGoodPayload({
+        runtimeDir,
+        manifest,
+        binaryBackupPath,
+        binaryBackedUp,
+        nativeBackupPath,
+        recordedAt: verifiedAt,
+      });
+      await discardPromotedBackups();
+    } catch (error) {
       captureError(error, {
         handled: true,
         level: "warning",
         fingerprint: ["updater", "brain_update", "retain_rollback_failed"],
         tags: { surface: "updater", platform },
       });
-    });
-    await discardPromotedBackups();
+      const retainedPaths = [
+        ...(binaryBackedUp ? [binaryBackupPath] : []),
+        ...(nativeBackupPath ? [nativeBackupPath] : []),
+      ];
+      retentionWarning = `Could not save the rollback snapshot (${error instanceof Error ? error.message : String(error)}); previous files were kept at ${retainedPaths.join(", ")}.`;
+    }
 
     try {
       recordRecentlyInstalledUpdate({
@@ -1737,7 +1784,9 @@ async function applyStagedBrainUpdate(
       });
     }
 
-    const successMessage = withAppNote(`${BRAND.NAME} brain updated and verified healthy on ${manifest.version}.`);
+    const successMessage = withAppNote(
+      `${BRAND.NAME} brain updated and verified healthy on ${manifest.version}.${retentionWarning ? ` ${retentionWarning}` : ""}`,
+    );
     await writeStatus("succeeded", successMessage);
     const message = await cleanupStagingAfterSuccess(successMessage);
     return result(true, true, true, message);
@@ -1835,6 +1884,21 @@ async function runBrainUpdateGoBack(
     });
   }
 
+  if (options.dryRun) {
+    return {
+      ok: true,
+      action: "go-back",
+      dryRun: true,
+      version: targetVersion,
+      wentBackFrom: rollback.replacedByVersion,
+      target: rollback.target,
+      binaryPath: rollback.binaryPath,
+      runtimePath: rollback.runtimeTargetDir,
+      restartService: options.restartService,
+      message: `${BRAND.NAME} brain rollback check passed. Ready to roll back from ${rollback.replacedByVersion} to ${targetVersion ?? "previous runtime"}.`,
+    };
+  }
+
   const runtimeDir = path.dirname(rollback.runtimeTargetDir);
   const writeStatus = (state: BrainUpdateState, message: string, error?: string) =>
     writeBrainUpdateStatus(runtimeDir, {
@@ -1865,6 +1929,38 @@ async function runBrainUpdateGoBack(
     ADE_HOME: rollback.adeHome,
   });
 
+  // Stage copies from `<runtimeDir>/rollback/` first so the retained backup
+  // stays intact until the rollback completely succeeds and passes health.
+  const stagedBinaryCopy = path.join(
+    path.dirname(rollback.binaryPath),
+    `.${path.basename(rollback.binaryPath)}.goback-staged-${process.pid}`,
+  );
+  const stagedRuntimeCopy = path.join(
+    path.dirname(rollback.runtimeTargetDir),
+    `.${path.basename(rollback.runtimeTargetDir)}.goback-staged-${process.pid}`,
+  );
+  const cleanupStagedCopies = async () => {
+    await fsp.rm(stagedBinaryCopy, { force: true }).catch(() => undefined);
+    await fsp.rm(stagedRuntimeCopy, { recursive: true, force: true }).catch(() => undefined);
+  };
+  try {
+    await cleanupStagedCopies();
+    if (hasBinaryBackup && rollback.backupBinaryPath) {
+      await fsp.mkdir(path.dirname(stagedBinaryCopy), { recursive: true });
+      await fsp.copyFile(rollback.backupBinaryPath, stagedBinaryCopy);
+      await fsp.chmod(stagedBinaryCopy, 0o755).catch(() => undefined);
+    }
+    if (hasRuntimeBackup && rollback.backupRuntimeDir) {
+      await fsp.mkdir(path.dirname(stagedRuntimeCopy), { recursive: true });
+      await fsp.cp(rollback.backupRuntimeDir, stagedRuntimeCopy, { recursive: true });
+    }
+  } catch (error) {
+    await cleanupStagedCopies();
+    const message = `Preparing ${BRAND.NAME} rollback copy failed: ${error instanceof Error ? error.message : String(error)}`;
+    await writeStatus("failed", message, message);
+    return { ok: false, action: "go-back", applied: false, restarted: false, version: targetVersion, message };
+  }
+
   let windowsServiceWasInstalled = false;
   let windowsServiceStopped = false;
   if (platform === "win32" && await pathExists(rollback.binaryPath)) {
@@ -1873,6 +1969,7 @@ async function runBrainUpdateGoBack(
       deps.runCommand ?? runCommand,
     );
     if (statusResult.status !== 0 || statusResult.installed === null) {
+      await cleanupStagedCopies();
       const errorMessage = statusResult.stderr || statusResult.stdout
         || `${BRAND.NAME} brain service state could not be read before rolling back the Windows runtime.`;
       await writeStatus("failed", errorMessage, errorMessage);
@@ -1890,6 +1987,7 @@ async function runBrainUpdateGoBack(
       deps.runCommand ?? runCommand,
     );
     if (stopResult.status !== 0) {
+      await cleanupStagedCopies();
       clearBrainStopIntent(intentTarget);
       await announceUpdateTransition(intentTarget.socketPath, {
         kind: "cleared",
@@ -1904,59 +2002,105 @@ async function runBrainUpdateGoBack(
 
   const tempBinaryBackup = path.join(
     path.dirname(rollback.binaryPath),
-    `.${path.basename(rollback.binaryPath)}.goback-${process.pid}`,
+    `.${path.basename(rollback.binaryPath)}.goback-prev-${process.pid}`,
   );
   const tempRuntimeBackup = path.join(
     path.dirname(rollback.runtimeTargetDir),
-    `.${path.basename(rollback.runtimeTargetDir)}.goback-${process.pid}`,
+    `.${path.basename(rollback.runtimeTargetDir)}.goback-prev-${process.pid}`,
   );
   let movedCurrentBinary = false;
   let movedCurrentRuntime = false;
-  let movedBackupBinary = false;
-  let movedBackupRuntime = false;
+  let promotedBinary = false;
+  let promotedRuntime = false;
 
-  const undoGoBack = async () => {
-    if (movedBackupBinary && rollback.backupBinaryPath && await pathExists(rollback.binaryPath)) {
-      await movePathReplacing(rollback.binaryPath, rollback.backupBinaryPath).catch(() => undefined);
-    }
-    if (movedCurrentBinary && await pathExists(tempBinaryBackup)) {
-      await movePathReplacing(tempBinaryBackup, rollback.binaryPath).catch(() => undefined);
-    }
-    if (movedBackupRuntime && rollback.backupRuntimeDir && await pathExists(rollback.runtimeTargetDir)) {
-      await movePathReplacing(rollback.runtimeTargetDir, rollback.backupRuntimeDir).catch(() => undefined);
-    }
-    if (movedCurrentRuntime && await pathExists(tempRuntimeBackup)) {
-      await movePathReplacing(tempRuntimeBackup, rollback.runtimeTargetDir).catch(() => undefined);
-    }
-    if (platform === "win32" && windowsServiceStopped && windowsServiceWasInstalled) {
-      requestBrainServiceRestart(
+  const undoGoBack = async (args: { stopNewService?: boolean; restartRestoredService?: boolean } = {}): Promise<string | null> => {
+    const errors: string[] = [];
+    if (args.stopNewService) {
+      requestBrainServiceStop(
         { command: rollback.binaryPath, commandArgs: ["serve"], env: serviceEnv() },
         deps.runCommand ?? runCommand,
       );
     }
+    // Never delete live paths unless their replacement backup exists; move aside first.
+    if (movedCurrentBinary && await pathExists(tempBinaryBackup)) {
+      const displaced = `${rollback.binaryPath}.goback-failed-${process.pid}`;
+      try {
+        if (promotedBinary && await pathExists(rollback.binaryPath)) {
+          await fsp.rename(rollback.binaryPath, displaced);
+        }
+        await fsp.rename(tempBinaryBackup, rollback.binaryPath);
+        await fsp.rm(displaced, { force: true }).catch(() => undefined);
+      } catch (error) {
+        errors.push(`restoring previous binary failed (${error instanceof Error ? error.message : String(error)})`);
+      }
+    } else if (promotedBinary) {
+      await fsp.rm(rollback.binaryPath, { force: true }).catch(() => undefined);
+    }
+    if (movedCurrentRuntime && await pathExists(tempRuntimeBackup)) {
+      const displaced = `${rollback.runtimeTargetDir}.goback-failed-${process.pid}`;
+      try {
+        if (promotedRuntime && await pathExists(rollback.runtimeTargetDir)) {
+          await fsp.rename(rollback.runtimeTargetDir, displaced);
+        }
+        await fsp.rename(tempRuntimeBackup, rollback.runtimeTargetDir);
+        await fsp.rm(displaced, { recursive: true, force: true }).catch(() => undefined);
+      } catch (error) {
+        errors.push(`restoring previous native runtime failed (${error instanceof Error ? error.message : String(error)})`);
+      }
+    } else if (promotedRuntime) {
+      await fsp.rm(rollback.runtimeTargetDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+    await cleanupStagedCopies();
+
+    const shouldRestartRestored = platform === "win32"
+      ? windowsServiceStopped && windowsServiceWasInstalled
+      : args.restartRestoredService === true;
+    if (shouldRestartRestored && errors.length === 0) {
+      const restoredRestart = requestBrainServiceRestart(
+        { command: rollback.binaryPath, commandArgs: ["serve"], env: serviceEnv() },
+        deps.runCommand ?? runCommand,
+      );
+      if (restoredRestart.status !== 0) {
+        errors.push(
+          `restarting restored service failed (${serviceCommandFailure(restoredRestart, `exit ${restoredRestart.status}`)})`,
+        );
+      }
+    }
+    return errors.length > 0 ? errors.join("; ") : null;
   };
 
   try {
-    if (hasRuntimeBackup && rollback.backupRuntimeDir) {
+    if (hasRuntimeBackup) {
       if (await pathExists(rollback.runtimeTargetDir)) {
-        await movePathReplacing(rollback.runtimeTargetDir, tempRuntimeBackup);
+        await fsp.rm(tempRuntimeBackup, { recursive: true, force: true });
+        await fsp.rename(rollback.runtimeTargetDir, tempRuntimeBackup);
         movedCurrentRuntime = true;
       }
-      await movePathReplacing(rollback.backupRuntimeDir, rollback.runtimeTargetDir);
-      movedBackupRuntime = true;
+      await fsp.rename(stagedRuntimeCopy, rollback.runtimeTargetDir);
+      promotedRuntime = true;
     }
-    if (hasBinaryBackup && rollback.backupBinaryPath) {
+    if (hasBinaryBackup) {
       if (await pathExists(rollback.binaryPath)) {
-        await movePathReplacing(rollback.binaryPath, tempBinaryBackup);
+        await fsp.rm(tempBinaryBackup, { force: true });
+        await fsp.rename(rollback.binaryPath, tempBinaryBackup);
         movedCurrentBinary = true;
       }
-      await movePathReplacing(rollback.backupBinaryPath, rollback.binaryPath);
-      movedBackupBinary = true;
+      await fsp.rename(stagedBinaryCopy, rollback.binaryPath);
+      promotedBinary = true;
       await fsp.chmod(rollback.binaryPath, 0o755).catch(() => undefined);
     }
   } catch (error) {
-    await undoGoBack();
-    const message = `Rolling back ${BRAND.NAME} runtime failed: ${error instanceof Error ? error.message : String(error)}`;
+    if (windowsServiceStopped) {
+      clearBrainStopIntent(intentTarget);
+      await announceUpdateTransition(intentTarget.socketPath, {
+        kind: "cleared",
+        budgetMs: UPDATE_ANNOUNCE_BUDGET_MS,
+      }).catch(() => undefined);
+    }
+    const undoError = await undoGoBack({ restartRestoredService: false });
+    const message = `Rolling back ${BRAND.NAME} runtime failed: ${error instanceof Error ? error.message : String(error)}${
+      undoError ? ` Undo also failed: ${undoError}` : ""
+    }`;
     await writeStatus("failed", message, message);
     return { ok: false, action: "go-back", applied: false, restarted: false, version: targetVersion, message };
   }
@@ -1980,10 +2124,11 @@ async function runBrainUpdateGoBack(
         kind: "cleared",
         budgetMs: UPDATE_ANNOUNCE_BUDGET_MS,
       }).catch(() => undefined);
-      await undoGoBack();
-      const message = serviceCommandFailure(restart, `${BRAND.NAME} brain service restart failed during --go-back.`);
+      const undoError = await undoGoBack({ restartRestoredService: true });
+      const baseError = serviceCommandFailure(restart, `${BRAND.NAME} brain service restart failed during --go-back.`);
+      const message = `${baseError} Restored previous runtime.${undoError ? ` Undo warnings: ${undoError}` : ""}`;
       await writeStatus("failed", message, message);
-      return { ok: false, action: "go-back", applied: false, restarted: false, version: targetVersion, message };
+      return { ok: false, action: "go-back", applied: false, restarted: false, rolledBack: !undoError, version: targetVersion, message };
     }
     if (targetVersion) {
       const verifyHealth = deps.verifyHealth ?? verifyPostRestartBrainHealth;
@@ -2000,15 +2145,28 @@ async function runBrainUpdateGoBack(
           kind: "cleared",
           budgetMs: UPDATE_ANNOUNCE_BUDGET_MS,
         }).catch(() => undefined);
-        await fsp.rm(tempBinaryBackup, { force: true }).catch(() => undefined);
-        await fsp.rm(tempRuntimeBackup, { recursive: true, force: true }).catch(() => undefined);
-        const message = `${BRAND.NAME} rolled back to ${targetVersion}, but health verification failed (${health.detail}).`;
+        const undoError = await undoGoBack({ stopNewService: true, restartRestoredService: true });
+        const message = `${BRAND.NAME} rollback to ${targetVersion} failed post-restart health verification (${health.detail}). ${
+          undoError
+            ? `Restoring the previous runtime was incomplete: ${undoError}`
+            : `Restored ${rollback.replacedByVersion} and kept the rollback backup intact.`
+        }`;
         await writeStatus("failed", message, message);
-        return { ok: false, action: "go-back", applied: true, restarted: false, version: targetVersion, message };
+        return {
+          ok: false,
+          action: "go-back",
+          applied: false,
+          restarted: false,
+          rolledBack: !undoError,
+          healthCheckFailed: true,
+          version: targetVersion,
+          message,
+        };
       }
     }
   }
 
+  await cleanupStagedCopies();
   await fsp.rm(tempBinaryBackup, { force: true }).catch(() => undefined);
   await fsp.rm(tempRuntimeBackup, { recursive: true, force: true }).catch(() => undefined);
   await fsp.rm(rollbackDirPath(layout.runtimeDir), { recursive: true, force: true }).catch(() => undefined);

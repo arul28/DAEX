@@ -268,6 +268,19 @@ export function startMacAppService(
   return { ok: false, detail: message ?? lastErrorLine ?? `exit ${result.status}` };
 }
 
+function stopMacAppService(
+  app: MacDesktopApp,
+  env: NodeJS.ProcessEnv,
+  run: MacCommandRunner,
+): { ok: boolean; detail: string } {
+  const result = run(app.executablePath, [app.cliPath, "serve", "--uninstall-service"], {
+    env: appCliEnv(app, env),
+    timeout: APP_SERVICE_START_TIMEOUT_MS,
+  });
+  if (result.status === 0) return { ok: true, detail: "" };
+  return { ok: false, detail: (result.stderr || result.stdout).trim() || `exit ${result.status}` };
+}
+
 type DownloadedRelease = { archivePath: string };
 
 async function downloadAppArchive(args: {
@@ -429,6 +442,8 @@ async function installOverClosedApp(args: {
         reason: "health_check_failed",
         toVersion: app.version,
         env: args.env,
+        platform: "darwin",
+        syncDesktopState: true,
       });
     });
     return { ok: false, applied: false, message: `${BRAND.NAME} ${targetVersion} installed, but its background service did not start (${started.detail}). ${restored}` };
@@ -444,6 +459,13 @@ async function installOverClosedApp(args: {
     restartStartedAt,
   });
   if (!health.ok) {
+    // Stop the newly started brain service BEFORE deleting `app.appPath` and
+    // restoring the previous bundle so the unhealthy process cannot keep the
+    // socket open while the old bundle restarts.
+    const stoppedNew = stopMacAppService(installed, args.env, run);
+    if (!stoppedNew.ok) {
+      await Promise.resolve(args.stopService()).catch(() => undefined);
+    }
     const restored = await restoreOldApp();
     safePolicyWrite("record_skipped_failed", () => {
       recordSkippedUpdateVersion({
@@ -451,6 +473,8 @@ async function installOverClosedApp(args: {
         reason: "health_check_failed",
         toVersion: app.version,
         env: args.env,
+        platform: "darwin",
+        syncDesktopState: true,
       });
     });
     return {

@@ -316,6 +316,8 @@ export async function runWindowsDesktopRescue(
           reason: "health_check_failed",
           toVersion: plan.installedVersion,
           env: args.env,
+          platform: "win32",
+          syncDesktopState: true,
         });
       });
     };

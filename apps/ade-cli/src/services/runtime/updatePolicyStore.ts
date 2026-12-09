@@ -264,7 +264,14 @@ export function recordSkippedUpdateVersion(args: {
   reason: string;
   toVersion?: string | null;
   env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
   now?: () => Date;
+  /**
+   * When true (closed-app desktop updates), also mirrors `wentBackFrom` and
+   * pauses `autoUpdatePreferences.automaticInstall` in desktop `ade-state.json`
+   * so older desktop builds do not auto-reinstall the failed build on reopen.
+   */
+  syncDesktopState?: boolean;
 }): UpdatePolicy {
   const normalizedVersion = normalizePolicyVersion(args.version);
   if (!normalizedVersion) {
@@ -281,7 +288,7 @@ export function recordSkippedUpdateVersion(args: {
     ...(toVersion ? { toVersion } : {}),
   };
   const skippedVersions = deduplicateSkippedEntries([...current.skippedVersions, nextEntry]);
-  return writeUpdatePolicy(
+  const saved = writeUpdatePolicy(
     {
       ...current,
       skippedVersions,
@@ -290,6 +297,14 @@ export function recordSkippedUpdateVersion(args: {
     args.env,
     now,
   );
+  if (args.syncDesktopState === true) {
+    syncSkippedVersionToDesktopState({
+      entry: nextEntry,
+      env: args.env,
+      platform: args.platform,
+    });
+  }
+  return saved;
 }
 
 export function clearSkippedUpdateVersion(
@@ -407,6 +422,58 @@ function readLegacyDesktopWentBackFrom(
     };
   } catch {
     return null;
+  }
+}
+
+/**
+ * Best-effort mirror of a skipped/failed build into desktop `ade-state.json`'s
+ * `wentBackFrom` and `autoUpdatePreferences.automaticInstall = false`, matching
+ * `desktopStartupRecovery.ts` so even an older desktop build does not silently
+ * reinstall a build that failed closed-app health verification.
+ */
+function syncSkippedVersionToDesktopState(args: {
+  entry: SkippedUpdateVersionEntry;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+}): void {
+  const statePath = resolveDesktopGlobalStatePath(args.env, args.platform);
+  if (!statePath) return;
+  let state: Record<string, unknown>;
+  try {
+    const raw = fs.readFileSync(statePath, "utf8");
+    const parsed = JSON.parse(raw) as unknown;
+    if (!isRecord(parsed)) return;
+    state = parsed;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") return;
+    state = {};
+  }
+  const existingPrefs = isRecord(state.autoUpdatePreferences) ? state.autoUpdatePreferences : {};
+  const wasAutomaticInstallOn = existingPrefs.automaticInstall === true;
+  const onlyWhenIdle = typeof existingPrefs.onlyWhenIdle === "boolean" ? existingPrefs.onlyWhenIdle : true;
+  const nextState: Record<string, unknown> = {
+    ...state,
+    autoUpdatePreferences: {
+      automaticInstall: false,
+      onlyWhenIdle,
+    },
+    wentBackFrom: {
+      version: args.entry.version,
+      toVersion: args.entry.toVersion ?? args.entry.version,
+      at: args.entry.recordedAt,
+      pausedAutomaticInstall: wasAutomaticInstallOn,
+    },
+  };
+  try {
+    fs.mkdirSync(path.dirname(statePath), { recursive: true, mode: 0o700 });
+    writeFileAtomic(statePath, `${JSON.stringify(nextState, null, 2)}\n`, { fsync: true });
+  } catch (error) {
+    captureError(error, {
+      handled: true,
+      level: "warning",
+      fingerprint: ["updater", "desktop_state_went_back_mirror_failed"],
+      tags: { surface: "updater" },
+    });
   }
 }
 
@@ -538,18 +605,28 @@ const ROLLBACK_REASONS = new Set(["went_back", "health_check_failed"]);
  * onto `runningTrack` (e.g. Go Back from Beta to Stable left `update-track.json`
  * on Beta). Used so `daex brain update` reconciles cleanly instead of wedging
  * in "switch didn't finish".
+ *
+ * When `trackUpdatedAt` is known, only rollbacks recorded at or after
+ * `trackUpdatedAt` count as making the saved track stale — an older rollback
+ * never cancels a newer deliberate track choice.
  */
 export function findCrossTrackRollback(args: {
   runningTrack: UpdateTrack;
   savedTrack: UpdateTrack;
+  trackUpdatedAt?: string | null;
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
 }): DeniedUpdateVersionMatch | null {
   if (args.runningTrack === args.savedTrack) return null;
+  const trackUpdatedAtMs = args.trackUpdatedAt ? Date.parse(args.trackUpdatedAt) : Number.NaN;
   const matchesRollback = (entry: SkippedUpdateVersionEntry): boolean => {
     if (!ROLLBACK_REASONS.has(entry.reason)) return false;
     if (updateTrackOfVersion(entry.version) !== args.savedTrack) return false;
     if (entry.toVersion && updateTrackOfVersion(entry.toVersion) !== args.runningTrack) return false;
+    if (Number.isFinite(trackUpdatedAtMs)) {
+      const recordedAtMs = Date.parse(entry.recordedAt);
+      if (!Number.isFinite(recordedAtMs) || recordedAtMs < trackUpdatedAtMs) return false;
+    }
     return true;
   };
   const policy = readUpdatePolicy(args.env);
