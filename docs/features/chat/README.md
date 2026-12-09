@@ -1169,7 +1169,8 @@ the running thread's reported limit is authoritative. See
 The composer takes audio, video and PDF files for every provider; they show
 as tiles beside the image tiles (`MediaAttachmentTile`, thumbnails made in the
 renderer by `mediaAttachmentThumbnails.ts` for files up to 25 MB, 15 MB for a
-PDF; the phone has its own tiles in `WorkChatMediaTile.swift`). The kind and
+PDF, and a waveform only for recordings up to 5 minutes; the phone has its own
+tiles in `WorkChatMediaTile.swift`). The kind and
 MIME type come from `shared/attachmentMedia.ts`. A file goes inline only when
 the model takes that kind natively, its bytes match the kind, it is 10 MB or
 less, and the message holds no more than 20 MB of inline media as base64

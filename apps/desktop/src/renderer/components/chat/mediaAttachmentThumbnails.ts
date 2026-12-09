@@ -40,7 +40,7 @@ export type MediaTilePreview =
   | { state: "fallback"; sizeBytes: number | null }
   | { state: "video"; url: string; sizeBytes: number }
   | { state: "pdf"; imageUrl: string; pages: number; sizeBytes: number }
-  | { state: "audio"; peaks: number[]; durationSec: number | null; sizeBytes: number };
+  | { state: "audio"; peaks: number[] | null; durationSec: number | null; sizeBytes: number };
 
 /** Peak level of each slice of the first channel, scaled so the loudest bar is 1. */
 function waveformPeaks(samples: Float32Array, bars: number): number[] {
@@ -59,7 +59,41 @@ function waveformPeaks(samples: Float32Array, bars: number): number[] {
   return loudest > 0 ? peaks.map((peak) => peak / loudest) : peaks;
 }
 
-async function decodeAudio(bytes: Uint8Array<ArrayBuffer>): Promise<{ peaks: number[]; durationSec: number | null }> {
+/**
+ * The longest recording that gets a waveform. `decodeAudioData` holds the
+ * whole recording as PCM at its own rate while it decodes (5 min of 48 kHz
+ * stereo is about 115 MB), so a longer one shows only its length.
+ */
+const WAVEFORM_MAX_SECONDS = 5 * 60;
+/** How long the audio element may take to report a length. */
+const AUDIO_METADATA_TIMEOUT_MS = 10_000;
+
+/** The length from the audio element's metadata, without decoding; null when it cannot tell. */
+function audioDuration(bytes: Uint8Array<ArrayBuffer>, mimeType: string): Promise<number | null> {
+  return new Promise((resolve) => {
+    const url = URL.createObjectURL(new Blob([bytes], { type: mimeType }));
+    const audio = document.createElement("audio");
+    const finish = (value: number | null) => {
+      window.clearTimeout(timer);
+      audio.removeAttribute("src");
+      audio.load();
+      URL.revokeObjectURL(url);
+      resolve(value);
+    };
+    const timer = window.setTimeout(() => finish(null), AUDIO_METADATA_TIMEOUT_MS);
+    audio.preload = "metadata";
+    audio.onloadedmetadata = () => finish(Number.isFinite(audio.duration) ? audio.duration : null);
+    audio.onerror = () => finish(null);
+    audio.src = url;
+  });
+}
+
+async function decodeAudio(
+  bytes: Uint8Array<ArrayBuffer>,
+  mimeType: string,
+): Promise<{ peaks: number[] | null; durationSec: number | null }> {
+  const durationSec = await audioDuration(bytes, mimeType);
+  if (durationSec == null || durationSec > WAVEFORM_MAX_SECONDS) return { peaks: null, durationSec };
   // Decoding resamples to the context's rate; the one frame of length is unused.
   const context = new OfflineAudioContext(1, 1, WAVEFORM_SAMPLE_RATE);
   // `decodeAudioData` detaches the buffer it gets; the bytes are not used after.
@@ -136,7 +170,7 @@ export function useMediaTilePreview(args: {
           const page = await renderPdfFirstPage(bytes);
           if (!cancelled) setPreview({ state: "pdf", ...page, sizeBytes });
         } else {
-          const audio = await decodeAudio(bytes);
+          const audio = await decodeAudio(bytes, mimeType);
           if (!cancelled) setPreview({ state: "audio", ...audio, sizeBytes });
         }
       } catch (error) {
