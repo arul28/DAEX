@@ -115,7 +115,7 @@ export type CloudPhoneDriverContext = {
 };
 
 /** What a running build last said (`CloudPhoneStatusView.build`). */
-export type CloudPhoneBuildProgress = { tool: string; startedAt: number; line: string | null; logLink: string | null; at: number };
+export type CloudPhoneBuildProgress = { tool: string; startedAt: number; line: string | null; logLink: string | null };
 
 export type CloudPhoneRunInput = {
   project: CloudPhonePacked;

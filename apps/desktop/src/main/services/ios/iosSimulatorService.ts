@@ -166,6 +166,7 @@ import { commandExistsCached } from "../ai/utils";
 import type { Logger } from "../logging/logger";
 import { pngDimensions } from "../shared/imageDimensions";
 import { isPathInside } from "../shared/pathCompare";
+import { terminateProcessTree } from "../shared/processExecution";
 import { getErrorMessage, isPathEscapeError, isRecord, resolvePathWithinRoot, signalChildProcessTree } from "../shared/utils";
 import { createIosDeviceHub, isSecureField, type IosDeviceHub } from "./iosDeviceHub";
 import { buildElementRef, describeElement } from "./iosSemanticActions";
@@ -758,9 +759,9 @@ function xcodebuildLogPath(derivedDataPath: string): string {
 function formatXcodeBuildFailure(error: unknown, context: { projectPath: string; scheme: string; deviceName: string }): Error {
   const output = commandFailureOutput(error);
   // Killed at its time limit: the output ends mid-build with no error, so say so instead of showing it as one.
-  const failure = error && typeof error === "object" ? error as { stalled?: unknown; logPath?: unknown } : null;
+  const failure = error && typeof error === "object" ? error as { logPath?: unknown } : null;
   const logPath = typeof failure?.logPath === "string" ? failure.logPath : null;
-  if (failure?.stalled === true) {
+  if (error instanceof StalledCommandError) {
     return new Error([
       `Building ${context.scheme} for ${context.deviceName} printed nothing for ${Math.round(XCODEBUILD_STALL_MS / 60_000)} minutes, so ${BRAND.NAME} stopped it as stuck.`,
       `Project: ${context.projectPath}`,
@@ -808,10 +809,15 @@ function namedSimctlFailure(error: unknown, what: string): unknown {
 const STREAMED_OUTPUT_KEEP_CHARS = 2_000_000;
 const STALL_CHECK_MS = 15_000;
 
+/** A streamed command stopped because it printed nothing for its stall limit. */
+class StalledCommandError extends Error {
+  readonly stalled = true;
+}
+
 /**
  * Runs a long command, streaming its output to `logPath`, and stops it only
  * when it printed nothing for `stallTimeoutMs`. Fails like `execFile` does
- * (`code`, `stdout`, `stderr`), with `stalled` and `killed` set on a stop.
+ * (`code`, `stdout`, `stderr`); a stop fails with a `StalledCommandError`.
  */
 function runStreamedCommand(command: string, args: string[], options: { cwd?: string; env?: NodeJS.ProcessEnv; stallTimeoutMs?: number; logPath?: string }): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
@@ -830,28 +836,33 @@ function runStreamedCommand(command: string, args: string[], options: { cwd?: st
     let stderr = "";
     let lastOutputAt = Date.now();
     let stalled = false;
-    const keep = (text: string, chunk: string) => (text + chunk).slice(-STREAMED_OUTPUT_KEEP_CHARS);
+    // Trimmed only past twice the keep size, so a verbose build does not re-copy 2 MB per chunk.
+    const keep = (text: string, chunk: string) => {
+      const next = text + chunk;
+      return next.length > STREAMED_OUTPUT_KEEP_CHARS * 2 ? next.slice(-STREAMED_OUTPUT_KEEP_CHARS) : next;
+    };
     child.stdout?.on("data", (chunk: Buffer) => { lastOutputAt = Date.now(); stdout = keep(stdout, chunk.toString()); log?.write(chunk); });
     child.stderr?.on("data", (chunk: Buffer) => { lastOutputAt = Date.now(); stderr = keep(stderr, chunk.toString()); log?.write(chunk); });
     const stallTimer = options.stallTimeoutMs
       ? setInterval(() => {
         if (Date.now() - lastOutputAt < options.stallTimeoutMs!) return;
         stalled = true;
-        child.kill("SIGTERM");
-        setTimeout(() => { if (child.exitCode === null) child.kill("SIGKILL"); }, 10_000).unref?.();
+        terminateProcessTree(child, "SIGTERM");
+        setTimeout(() => { if (child.exitCode === null) terminateProcessTree(child, "SIGKILL"); }, 10_000).unref?.();
       }, STALL_CHECK_MS)
       : null;
     stallTimer?.unref?.();
     const finish = (error: Error | null) => {
       if (stallTimer) clearInterval(stallTimer);
       log?.end();
-      if (error) reject(Object.assign(error, { stdout, stderr, ...(options.logPath ? { logPath: options.logPath } : {}) }));
+      if (error) reject(Object.assign(error, { stdout: stdout.slice(-STREAMED_OUTPUT_KEEP_CHARS), stderr: stderr.slice(-STREAMED_OUTPUT_KEEP_CHARS), ...(options.logPath ? { logPath: options.logPath } : {}) }));
       else resolve({ stdout, stderr });
     };
     child.on("error", (error) => finish(error));
     child.on("close", (code, signal) => {
       if (code === 0 && !stalled) return finish(null);
-      finish(Object.assign(new Error(`Command failed: ${command} ${args.join(" ")}`), { code, signal, killed: stalled || signal !== null, stalled }));
+      const message = `Command failed: ${command} ${args.join(" ")}`;
+      finish(Object.assign(stalled ? new StalledCommandError(message) : new Error(message), { code, signal, killed: stalled || signal !== null }));
     });
   });
 }
@@ -5128,7 +5139,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       // A DerivedData copied from another folder (an older project move)
       // names the old paths; drop that package state so the build resolves.
       healMovedDerivedData(derivedDataPath, projectRoot, args.logger);
-      let buildLogPath: string | null = null;
+      const buildLogPath = xcodebuildLogPath(derivedDataPath);
       args.logger.info("ios_simulator.build.start", {
         projectRoot,
         projectPath: relativeProjectPath,
@@ -5139,7 +5150,6 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       });
       try {
         const releaseBuildPath = claimBuildDataPath(derivedDataPath);
-        buildLogPath = xcodebuildLogPath(derivedDataPath);
         try {
           await run("xcodebuild", [
             "-project",
@@ -5155,7 +5165,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
             "-derivedDataPath",
             derivedDataPath,
             "build",
-          ], { cwd: projectRoot, stallTimeoutMs: XCODEBUILD_STALL_MS, logPath: buildLogPath ?? undefined });
+          ], { cwd: projectRoot, stallTimeoutMs: XCODEBUILD_STALL_MS, logPath: buildLogPath });
         } finally {
           releaseBuildPath();
         }

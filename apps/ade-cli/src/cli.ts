@@ -33248,7 +33248,7 @@ async function runServe(
         };
         const sources = { projectRegistry, scopeRegistry: readyScopes };
         const [facts, nextWakeAt, phoneAwake] = await Promise.all([
-          readMachineBusyFacts({ ...sources, personalChatScope, botsScope: botsScopeForTimers }),
+          readMachineBusyFacts({ ...sources, personalChatScope, botsScope: botsScopeForTimers, logger: headlessProjectLogger }),
           readMachineNextScheduledWakeAt({
             ...sources,
             personalChatScope,
@@ -35537,11 +35537,10 @@ async function runServe(
   const cloudSyncProviderLogins = async (provider: string) => {
     await claudePassInstallReady;
     const { providerLoginGate } = await import("../../desktop/src/main/services/providerLogins/providerLoginHooks");
+    // The gate's pass may have run before the account's saved logins arrived,
+    // so a vault pull and a fresh pass still follow it.
     const gate = providerLoginGate(provider);
-    if (gate) {
-      await gate;
-      return;
-    }
+    if (gate) await gate;
     await cloudRefreshVault();
   };
   // The runtime a queued message's chat runs in: a project's, or the bots

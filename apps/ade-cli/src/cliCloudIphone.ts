@@ -386,7 +386,9 @@ const VERBS: Readonly<Record<string, (args: Args, verb: string) => Call>> = {
     if (!action) throw new CliUsageError("daex apple control <action> [value] [--app <bundle id>]: launch, terminate, uninstall, open_url, grant, revoke, location, push, appearance, locale, timezone, text_size, status_bar, storekit, shake, orientation, save_state, restore_state (daex apple status says which this phone does).");
     const value = flag(args, "--value") ?? (args.words.length > 1 ? args.words.slice(1).join(" ") : undefined);
     const app = flag(args, "--app") ?? flag(args, "--bundle-id");
-    return { action: "control", args: { action, ...(value !== undefined ? { value } : {}), ...(app ? { app } : {}) }, timeoutMs: CLOUD_PHONE_CALL_TIMEOUT_MS, label: `control ${action}` };
+    // A state save or restore waits up to 10 minutes on the phone, past a call's limit.
+    const long = action === "save_state" || action === "restore_state" || action === "delete_state";
+    return { action: "control", args: { action, ...(value !== undefined ? { value } : {}), ...(app ? { app } : {}) }, timeoutMs: long ? CLOUD_PHONE_BUILD_TIMEOUT_MS : CLOUD_PHONE_CALL_TIMEOUT_MS, label: `control ${action}` };
   },
   // The phone's apps, their data and sign-ins, kept for the next phone (a restore restarts it, about a minute).
   state: (args) => {

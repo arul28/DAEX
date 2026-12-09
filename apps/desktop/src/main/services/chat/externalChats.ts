@@ -455,7 +455,8 @@ export type ExternalParentRouter = {
    * Destination side of a cross-machine move: authorizes forwarded child
    * completion wakes carrying `grant.wakeToken` for `grant.parentChatSessionId`.
    */
-  recordMovedParentGrant?(grant: MovedParentGrant): void;
+  /** False when the grant was not stored (a field was empty). */
+  recordMovedParentGrant?(grant: MovedParentGrant): boolean;
 };
 
 let router: ExternalParentRouter | null = null;

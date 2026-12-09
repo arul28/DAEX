@@ -442,7 +442,8 @@ export function buildBrainLoopWatchdogWorkerSource(): string {
       // for the lateness (minus any CPU the process burned during the gap, so a
       // 100% CPU busy loop on a single core cannot excuse itself).
       const lateMs = monotonicSinceCheck - checkIntervalMs;
-      if (lateMs >= BRAIN_LOOP_WORKER_LATE_REPORT_MS) {
+      const isLate = lateMs >= BRAIN_LOOP_WORKER_LATE_REPORT_MS;
+      if (isLate) {
         const tickCpuMs = Math.max(0, currentUsage.cpuMs - usageAtPreviousCheck.cpuMs);
         workerPausedSinceHeartbeatMs += Math.max(0, lateMs - tickCpuMs);
       }
@@ -465,7 +466,7 @@ export function buildBrainLoopWatchdogWorkerSource(): string {
       // timer was due at previousCheck + interval and fired now, so the paused
       // interval is [now - lateMs, now]. The main thread matches it against its
       // own lag.
-      if (lateMs >= BRAIN_LOOP_WORKER_LATE_REPORT_MS) {
+      if (isLate) {
         try {
           parentPort.postMessage({
             type: "sleep",

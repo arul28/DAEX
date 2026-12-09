@@ -6,7 +6,9 @@ import UIKit
 // The sign-in step is in `CloudSignInSteps.swift`, the header button and its
 // sheet in `CloudLaneStatusSheet.swift`, held messages in
 // `CloudQueuedMessages.swift`, and a launch's row, page and setup card in
-// `WorkCloudLaunchViews.swift`. Nothing here wakes a computer by being shown.
+// `WorkCloudLaunchViews.swift`. A cloud chat's empty state, composer line and
+// error banner are the `WorkChatSessionView` extension at the end. Nothing
+// here wakes a computer by being shown.
 
 // MARK: - A cloud lane's computer, as its chats and lane detail show it
 
@@ -91,9 +93,7 @@ func cloudLaneState(fleetKey: String?, sync: SyncService, store: AccountCloudSto
   if fleetKey.hasPrefix(ADECloudMachine.savedFleetKeyPrefix) {
     // A message already made the lane's new computer: it is coming up (it
     // joins the account, then the chat moves to it), not deleted.
-    let accountKey = sync.cloudAccountMachineKey(fleetKey: fleetKey) ?? ""
-    let replacement = cloudLaneReplacementInstance(savedAccountKey: accountKey, chats: sync.cloudSavedChats, instances: sync.cloudServerInstances)
-    return replacement == nil ? .deleted : .waking
+    return sync.cloudLaneReplacementInstance(fleetKey: fleetKey) == nil ? .deleted : .waking
   }
   let instance = sync.cloudServerInstance(fleetKey: fleetKey)
   if instance?.isComingUp == true { return .waking }
@@ -164,10 +164,8 @@ func cloudHeldWorkingPresentation(
     return ("Waiting for a free Mac…", "Starts as soon as one is free.")
   }
   if computer.macPhase != nil {
-    return (
-      isStartingReplacement ? "Starting a new Mac…" : "Starting the Mac…",
-      "Ready \(CloudMacWords.startWords)."
-    )
+    // Not queued (above): "Starting a new Mac…" or "Starting the Mac…".
+    return (computer.wakingTitle(isStartingReplacement: isStartingReplacement), "Ready \(CloudMacWords.startWords).")
   }
   if isStartingReplacement || state == .deleted {
     return ("Starting a new \(Brand.cloudName) computer…", "Usually takes about a minute.")
@@ -207,7 +205,23 @@ struct CloudLaneComputerWords: Hashable {
     }
     unavailable = instance.unavailable
   }
+
+  /// A waking Mac's title (only for a Mac, `macPhase != nil`): a new Mac for a
+  /// deleted computer's lane, else queued for a free Mac, else starting.
+  func wakingTitle(isStartingReplacement: Bool) -> String {
+    if isStartingReplacement { return "Starting a new Mac…" }
+    return macPhase == .queued ? CloudMacPhase.queued.label : "Starting the Mac…"
+  }
+
+  /// A waking Mac's detail (only for a Mac): the server's sentence, else the
+  /// queued or starting state's sentence.
+  var wakingDetail: String {
+    macSentence ?? CloudMacWords.stateSentence(macPhase == .queued ? "queued" : "starting") ?? "A Mac can take a few minutes to start."
+  }
 }
+
+/// How long a wake runs before its line offers Check status (and says it is still starting).
+let cloudSlowWakeThreshold: Duration = .seconds(75)
 
 /// "Deleted in N days" for the idle cleanup's warning, in whole days (at least 1).
 func cloudDeletingSoonDays(deletesAt: Double, now: Date = Date()) -> Int {
@@ -234,15 +248,7 @@ struct CloudLaneStateLines: View {
   @State private var statusSheetOpen = false
 
   var body: some View {
-    let replacementInstance: CloudServerInstance? = fleetKey.flatMap { key in
-      guard key.hasPrefix(ADECloudMachine.savedFleetKeyPrefix),
-            let accountKey = syncService.cloudAccountMachineKey(fleetKey: key) else { return nil }
-      return cloudLaneReplacementInstance(
-        savedAccountKey: accountKey,
-        chats: syncService.cloudSavedChats,
-        instances: syncService.cloudServerInstances
-      )
-    }
+    let replacementInstance = syncService.cloudLaneReplacementInstance(fleetKey: fleetKey)
     let instance = syncService.cloudServerInstance(fleetKey: fleetKey) ?? replacementInstance
     let deleting = store.deletingSoon(instanceId: instance?.id)
     // Kept after a failed save: its own words, never "deleted in N days … saved first".
@@ -373,10 +379,8 @@ struct CloudLaneStateLinesContent: View {
         )
       case .waking? where computer.macPhase != nil:
         wakingLine(
-          title: isStartingReplacement
-            ? "Starting a new Mac…"
-            : (computer.macPhase == .queued ? CloudMacPhase.queued.label : "Starting the Mac…"),
-          detail: computer.macSentence ?? CloudMacWords.stateSentence(computer.macPhase == .queued ? "queued" : "starting") ?? "A Mac can take a few minutes to start.",
+          title: computer.wakingTitle(isStartingReplacement: isStartingReplacement),
+          detail: computer.wakingDetail,
           showCheckStatus: isSlowMacWake
         )
       case .asleep? where showsRestingState && computer.macPhase == .stopping:
@@ -434,7 +438,7 @@ struct CloudLaneStateLinesContent: View {
     .task(id: state == .waking && computer.macPhase != nil) {
       isSlowMacWake = false
       guard state == .waking, computer.macPhase != nil else { return }
-      do { try await Task.sleep(for: .seconds(75)) } catch { return }
+      do { try await Task.sleep(for: cloudSlowWakeThreshold) } catch { return }
       if !Task.isCancelled { isSlowMacWake = true }
     }
   }
@@ -661,6 +665,221 @@ struct CloudLaneStateLinesContent: View {
     .stateLineChrome()
     .accessibilityElement(children: .contain)
     .adeInspectable("CloudLane.DeletingSoon")
+  }
+}
+
+// MARK: - A cloud lane's chat: its empty state, composer line and error banner
+
+extension WorkChatSessionView {
+  /// The held working line's words while no turn runs and only a message
+  /// DAEX Cloud holds is on its way (waking computer, starting new computer,
+  /// starting agent); nil otherwise.
+  var cloudHeldProgress: (label: String, detail: String?)? {
+    guard !isStreamingTurn, let cloudHeld, cloudHeld.isWorking else { return nil }
+    return cloudHeldWorkingPresentation(
+      messages: cloudHeld.messages,
+      state: cloudLaneState,
+      computer: cloudComputerWords,
+      providerLabel: (nonEmptyTrimmed(chatSummaryContext.provider) ?? nonEmptyTrimmed(session.providerFallback)).map { providerLabel($0) },
+      isLive: isLive,
+      isStartingReplacement: isStartingReplacementCloudComputer
+    )
+  }
+
+  /// A resting DAEX Cloud chat's composer line (offline, or any state but
+  /// awake): plainly asleep (and that a send wakes it), deleted, or offline.
+  /// Nil while waking, failed or refused: those show their own banner at the top.
+  var cloudRestingComposerFeedback: String? {
+    if cloudServerOffline {
+      return "Offline — couldn't reach \(Brand.cloudName). Your draft is safe."
+    }
+    if cloudLaneState == .asleep {
+      if cloudComputerWords.macPhase == .stopping {
+        return "Mac is stopping · Send a message once it stops."
+      }
+      if cloudComputerWords.macPhase != nil {
+        return "Mac is stopped · Send a message to start it."
+      }
+      if cloudComputerWords.stopping {
+        return "Computer is going to sleep · Send a message to wake it."
+      }
+      return "Computer is asleep · Send a message to wake it."
+    }
+    if cloudLaneState == .deleted {
+      return "Computer was deleted · Send a message to start a new one."
+    }
+    return nil
+  }
+
+  /// Resting DAEX Cloud chats have `hostUnreachable == true` (no live socket),
+  /// so send/attachment/card errors would be hidden if left only in the top
+  /// `sessionOverviewSection`. Surface them right above the composer instead.
+  var showsFloatingCloudErrorBanner: Bool {
+    errorMessageSnapshot != nil
+      && hostUnreachable
+      && (answersWakeCloudComputer || cloudLaneState != nil)
+      && !suppressDomainHydrationNotices
+  }
+
+  /// The error line right above the composer of a resting DAEX Cloud chat.
+  func floatingCloudErrorBanner(_ errorText: String) -> some View {
+    HStack(alignment: .top, spacing: 10) {
+      Image(systemName: "exclamationmark.triangle.fill")
+        .font(.system(size: 14, weight: .semibold))
+        .foregroundStyle(ADEColor.warning)
+        .accessibilityHidden(true)
+      VStack(alignment: .leading, spacing: 2) {
+        if let title = errorNoticeTitle {
+          Text(title)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(ADEColor.textPrimary)
+        }
+        Text(errorText)
+          .font(.caption)
+          .foregroundStyle(ADEColor.textPrimary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+      Button {
+        $errorMessage.wrappedValue = nil
+      } label: {
+        Image(systemName: "xmark")
+          .font(.system(size: 11, weight: .semibold))
+          .foregroundStyle(ADEColor.textSecondary)
+          .frame(width: 26, height: 26)
+          .contentShape(Rectangle())
+      }
+      .buttonStyle(.borderless)
+      .accessibilityLabel("Dismiss error")
+    }
+    .padding(.horizontal, 12)
+    .padding(.vertical, 9)
+    .workChatGlass(in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    .adeInspectable("Work.Chat.CloudErrorBanner")
+  }
+
+  /// Plain-language empty state for a DAEX Cloud chat whose computer is not
+  /// yet connected: never tells a sleeping/waking chat to "Reconnect".
+  @ViewBuilder
+  func cloudEmptyStateSection(for state: CloudLaneState) -> some View {
+    if cloudServerOffline {
+      ADEEmptyStateView(
+        symbol: "wifi.slash",
+        title: "Can't reach \(Brand.cloudName)",
+        message: "Check your connection, then try again to load this chat's saved messages."
+      ) {
+        if let onRetryTranscript {
+          Button {
+            onRetryTranscript()
+          } label: {
+            Label("Try again", systemImage: "arrow.clockwise")
+              .font(.subheadline.weight(.semibold))
+              .frame(minHeight: 44)
+              .padding(.horizontal, 18)
+              .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .foregroundStyle(ADEColor.accent)
+        }
+      }
+    } else {
+      switch state {
+      case .waking:
+        ADEEmptyStateView(
+          symbol: cloudComputerWords.macPhase != nil ? "desktopcomputer" : "cloud",
+          title: cloudComputerWords.macPhase != nil
+            ? cloudComputerWords.wakingTitle(isStartingReplacement: isStartingReplacementCloudComputer)
+            : (isStartingReplacementCloudComputer ? "Starting a new computer…" : "Waking computer…"),
+          message: cloudComputerWords.macPhase != nil
+            ? cloudComputerWords.wakingDetail
+            : "This lane's \(Brand.cloudName) computer is starting. Usually takes about a minute."
+        ) {
+          ProgressView()
+            .controlSize(.regular)
+            .padding(.top, 4)
+        }
+      case .asleep:
+        if let unavailable = cloudComputerWords.unavailable {
+          ADEEmptyStateView(
+            symbol: "exclamationmark.icloud",
+            title: CloudMacWords.unavailableLabel,
+            message: unavailable
+          )
+        } else if cloudComputerWords.macPhase == .driveLost {
+          ADEEmptyStateView(
+            symbol: "exclamationmark.triangle",
+            title: CloudMacPhase.driveLost.label,
+            message: cloudComputerWords.macSentence ?? CloudMacWords.stateSentence("drive_lost") ?? "This Mac's drive was lost."
+          )
+        } else if cloudComputerWords.macPhase == .startFailed {
+          ADEEmptyStateView(
+            symbol: "exclamationmark.triangle",
+            title: CloudMacPhase.startFailed.label,
+            message: cloudComputerWords.macSentence ?? "The Mac couldn't start. Try again or send a message."
+          ) {
+            if let onWakeCloudComputer {
+              Button("Start Mac again", action: onWakeCloudComputer)
+                .buttonStyle(ADEKitButtonStyle())
+            }
+          }
+        } else if cloudComputerWords.macPhase != nil {
+          ADEEmptyStateView(
+            symbol: "desktopcomputer",
+            title: cloudComputerWords.macPhase == .stopping ? "Mac is stopping" : "Mac is stopped",
+            message: "No saved messages on the phone yet. Send a message below to start this lane's Mac \(CloudMacWords.startWords)."
+          ) {
+            if cloudComputerWords.macPhase != .stopping, let onWakeCloudComputer {
+              Button("Start Mac", action: onWakeCloudComputer)
+                .buttonStyle(ADEKitButtonStyle())
+            }
+          }
+        } else {
+          ADEEmptyStateView(
+            symbol: "icloud",
+            title: cloudComputerWords.stopping ? "Computer is going to sleep" : "Computer is asleep",
+            message: "No saved messages yet. Send a message below to wake this lane's \(Brand.cloudName) computer."
+          ) {
+            if !cloudComputerWords.stopping, let onWakeCloudComputer {
+              Button("Wake computer", action: onWakeCloudComputer)
+                .buttonStyle(ADEKitButtonStyle())
+            }
+          }
+        }
+      case .deleted:
+        ADEEmptyStateView(
+          symbol: "icloud.slash",
+          title: "Computer was deleted",
+          message: sendBlockedReason ?? "No saved messages yet. Send a message below to start a new \(Brand.cloudName) computer for this lane."
+        )
+      case .wakeFailed(let message):
+        ADEEmptyStateView(
+          symbol: "exclamationmark.icloud",
+          title: "Couldn't wake computer",
+          message: message
+        ) {
+          if let onWakeCloudComputer {
+            Button("Try again", action: onWakeCloudComputer)
+              .buttonStyle(ADEKitButtonStyle())
+          }
+        }
+      case .refused(let message):
+        ADEEmptyStateView(
+          symbol: "exclamationmark.icloud",
+          title: "Can't start computer",
+          message: message
+        )
+      case .awake:
+        ADEEmptyStateView(
+          symbol: "icloud",
+          title: "Connecting to computer…",
+          message: "This lane's \(Brand.cloudName) computer is awake. Loading the chat history."
+        ) {
+          ProgressView()
+            .controlSize(.regular)
+            .padding(.top, 4)
+        }
+      }
+    }
   }
 }
 

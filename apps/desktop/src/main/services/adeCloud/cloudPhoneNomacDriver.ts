@@ -69,6 +69,18 @@ const CALL_POLL_MS = 1_000;
 const STATE_SAVE_WAIT_MS = 10 * 60_000;
 const STATE_RESTORE_WAIT_MS = 10 * 60_000;
 const STATE_POLL_MS = 5_000;
+/**
+ * NoMac's build takes Debug or Release only (its app_run refuses another after
+ * the upload): the sentence for another, or null. The service asks it before a
+ * phone starts, the driver before an upload.
+ */
+export function nomacConfigurationRefusal(configuration: string | undefined): string | null {
+  if (!configuration || configuration === "Debug" || configuration === "Release") return null;
+  return `This ${BRAND.CLOUD_NAME} iPhone builds Debug or Release only, not "${configuration}". Launch with --configuration Release (or Debug), or build "${configuration}" on a Mac and send it with ${BRAND.CLI} apple install --app <path>.`;
+}
+
+/** A saved state's name, as NoMac takes it. */
+const STATE_NAME = /^[A-Za-z0-9._-]{1,64}$/;
 /** A fold that timed out is tried once more after this. */
 const FOLD_RETRY_MS = 2_000;
 /** A tool call is given this long before ADE stops waiting. */
@@ -88,6 +100,8 @@ const JOB_WAIT_MS = 35 * 60_000;
 const JOB_PATTERN = /Next:\s*job_status\W{0,8}\{?\s*["']?job_id["']?\s*[:=]\s*["']([A-Za-z0-9_.:-]+)["']/;
 /** The tools whose answer can hand over a long job; any other answer (an app's logs) is passed on as it is. */
 const JOB_TOOLS = new Set(["app_run", "tests_run", "app_control"]);
+/** The tools whose job is a build: a new one cancels the phone's build still running (`runningJobs`). */
+const BUILD_JOB_TOOLS = new Set(["app_run", "tests_run"]);
 const STILL_RUNNING = /\bjob_status again\b|\bor job_cancel\b/i;
 const FILE_LINK = /https:\/\/nomac\.app\/api\/v1\/simulator\/files\/[A-Za-z0-9_.-]+/g;
 
@@ -224,11 +238,6 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
   }
 
   /**
-   * Runs one of the phone's tools to its end: a call past 45 s is read back, a
-   * build past 40 s is followed as a job. A phone that ended before the first
-   * call answers `CloudPhoneGoneError`, and the service tries a fresh one.
-   */
-  /**
    * The build or test job this brain follows on each phone. One left running
    * kept the account's build folder busy, so the next build (even on a fresh
    * phone) started from an empty folder: a new build or a stop cancels it first.
@@ -239,29 +248,36 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     return nomac(phone, "POST", "/tools/job_cancel", { job_id: job }, newKey()).then((answer) => answer.status === 200, () => false);
   }
 
-  /** The last `list` answer's status and fields, for a save that never shows as done. */
-  let lastStateList = "";
-  /** Whether the phone's saved states list `name` with a save time at or after `since` (NoMac's `state` `list`). */
-  async function stateSavedSince(phone: CloudPhoneHeld, name: string, since: number): Promise<boolean> {
-    const listed = await nomac(phone, "POST", "/state", { action: "list" }, newKey()).catch(() => null);
-    const states = listed?.status === 200 ? (Array.isArray(listed.body?.states) ? listed.body.states : Array.isArray(listed.body?.items) ? listed.body.items : []) as Array<Record<string, unknown>> : [];
-    lastStateList = `${listed?.status ?? "no answer"} state=${String(listed?.body?.state ?? "")} ${JSON.stringify(states.slice(0, 4).map((entry) => ({ name: entry.name, state: entry.state, saved_at: entry.saved_at, bytes: entry.bytes })))}`;
-    return states.some((state) => {
-      if (state.name !== name) return false;
+  /** The account's saved states for this phone's model and label (NoMac's `state` `list`), newest first. */
+  async function listStates(phone: CloudPhoneHeld): Promise<Array<Record<string, unknown>>> {
+    const listed = await nomac(phone, "POST", "/state", { action: "list" }, newKey());
+    if (listed.status !== 200) throw failureOf(listed, "Listing saved states");
+    return (Array.isArray(listed.body?.states) ? listed.body.states : []) as Array<Record<string, unknown>>;
+  }
+
+  /** When the saved state `name` was last saved (ms), or null when the list has none by that name. */
+  async function stateSavedAt(phone: CloudPhoneHeld, name: string): Promise<number | null> {
+    const states = await listStates(phone).catch(() => []);
+    const times = states.filter((state) => state.name === name).map((state) => {
       const raw = state.saved_at;
-      const at = typeof raw === "number" ? (raw < 1e12 ? raw * 1000 : raw) : typeof raw === "string" ? Date.parse(raw) : NaN;
-      // A minute of slack for the two clocks.
-      return Number.isFinite(at) && at >= since - 60_000;
-    });
+      return typeof raw === "number" ? (raw < 1e12 ? raw * 1000 : raw) : typeof raw === "string" ? Date.parse(raw) : NaN;
+    }).filter(Number.isFinite);
+    return times.length ? Math.max(...times) : null;
   }
 
   /** The newest progress line of a job's answer, without the hint to call job_status again. */
-  const progressLine = (text: string): string | null =>
-    text.split("\n").map((line) => line.trim()).filter((line) => line && !/job_status|job_cancel|^Next:/i.test(line)).at(-1)?.slice(0, 200) ?? null;
+  const progressLines = (text: string): string[] =>
+    text.split("\n").map((line) => line.trim()).filter((line) => line && !/job_status|job_cancel|^Next:/i.test(line));
+  const progressLine = (text: string): string | null => progressLines(text).at(-1)?.slice(0, 200) ?? null;
 
+  /**
+   * Runs one of the phone's tools to its end: a call past 45 s is read back, a
+   * build past 40 s is followed as a job. A phone that ended before the first
+   * call answers `CloudPhoneGoneError`, and the service tries a fresh one.
+   */
   async function tool(phone: CloudPhoneHeld, name: string, args: Record<string, unknown>, doing: string): Promise<CloudPhoneToolAnswer> {
     const by = Date.now() + TOOL_WAIT_MS;
-    if (JOB_TOOLS.has(name) && name !== "app_control") {
+    if (BUILD_JOB_TOOLS.has(name)) {
       const previous = runningJobs.get(phone.phoneId);
       if (previous) {
         runningJobs.delete(phone.phoneId);
@@ -277,12 +293,13 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     let result = answerOf(answer.body);
     // A long build answers with a job; job_status waits up to 40 s a call.
     let job = JOB_TOOLS.has(name) ? JOB_PATTERN.exec(result.text)?.[1] ?? null : null;
-    const jobBy = Math.max(by, Date.now() + (JOB_WAIT_MS - TOOL_WAIT_MS));
+    // One deadline from the call's start (`by` is that start plus the call's wait).
+    const jobBy = by - TOOL_WAIT_MS + JOB_WAIT_MS;
     const startedAt = Date.now();
     let logLink: string | null = null;
     const report = (text: string) => {
       logLink = text.match(FILE_LINK)?.at(-1) ?? logLink;
-      ctx.buildProgress?.(phone, { tool: name, startedAt, line: progressLine(text), logLink, at: Date.now() });
+      ctx.buildProgress?.(phone, { tool: name, startedAt, line: progressLine(text), logLink });
     };
     const ownJob = job;
     if (ownJob) {
@@ -302,7 +319,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
           const cancelled = await cancelJob(phone, job);
           ctx.logger?.warn?.("cloud_phone.job_timed_out", { tool: name, cancelled });
           // What the build last said it was doing, so a slow build says where it was.
-          const lastLines = result.text.split("\n").map((line) => line.trim()).filter((line) => line && !/job_status|job_cancel/i.test(line)).slice(-4);
+          const lastLines = progressLines(result.text).slice(-4);
           throw new CloudPhoneError(
             [
               `${doing} is still running after ${Math.round(JOB_WAIT_MS / 60_000)} minutes${cancelled ? ", so DAEX stopped it" : ""}. Build it on a Mac to see what is slow.`,
@@ -321,9 +338,18 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
         if (job) report(result.text);
       }
     } finally {
-      // Finished (or failed reading back): only this job's entry goes, never a newer build's.
-      if (ownJob && !job && runningJobs.get(phone.phoneId) === ownJob) runningJobs.delete(phone.phoneId);
-      if (ownJob) ctx.buildProgress?.(phone, null);
+      // Finished: only this job's entry goes, never a newer build's. Left while still
+      // running (a read back that failed or ran past the deadline): nobody follows it
+      // any more, so cancel it, or it holds the phone and the build folder.
+      if (ownJob && runningJobs.get(phone.phoneId) === ownJob) {
+        runningJobs.delete(phone.phoneId);
+        if (job) {
+          const cancelled = await cancelJob(phone, job);
+          ctx.logger?.warn?.("cloud_phone.job_abandoned", { tool: name, cancelled });
+        }
+      }
+      // A newer build's progress stays.
+      if (ownJob && (runningJobs.get(phone.phoneId) ?? ownJob) === ownJob) ctx.buildProgress?.(phone, null);
     }
     return { ...result, text: withAdeToolNames(result.text) };
   }
@@ -357,7 +383,6 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     throw new CloudPhoneError(`Unpacking ${what} took over 10 minutes.`, "fetch_timeout");
   }
 
-  /** Downloads a file link the phone answered (7 days for screenshots and recordings). */
   /**
    * A failed build's or test run's full log, saved here at once: NoMac keeps
    * it only while the phone runs (after a stop the link answers `file_gone`).
@@ -369,8 +394,10 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     if (!link) return answer;
     try {
       const bytes = await download(link, `${what} log`);
-      const file = path.join(os.tmpdir(), `daex-cloud-${what.replace(/\W+/g, "-")}-${Date.now()}.log`);
-      fs.writeFileSync(file, bytes);
+      // A private folder (0700) and a new file only: a shared temp folder may hold a planted path.
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-cloud-log-"));
+      const file = path.join(dir, `${what.replace(/\W+/g, "-")}-${Date.now()}.log`);
+      fs.writeFileSync(file, bytes, { flag: "wx", mode: 0o600 });
       return { ...answer, text: `${answer.text}\nFull log saved: ${file}` };
     } catch (error) {
       ctx.logger?.warn?.("cloud_phone.build_log_save_failed", { error: error instanceof Error ? error.message : String(error) });
@@ -378,6 +405,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     }
   }
 
+  /** Downloads a file link the phone answered (7 days for screenshots and recordings). */
   async function download(link: string, what: string): Promise<Buffer> {
     const response = await fetcher(link, { signal: AbortSignal.timeout(5 * 60_000) });
     if (!response.ok) throw new CloudPhoneError(`Downloading the ${what} failed (${response.status}).`, "download_failed");
@@ -421,9 +449,8 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     async run(phone, input) {
       // This phone's build takes Debug or Release only (its app_run says so after the
       // upload): refused before the upload, so a project's own configuration costs nothing.
-      if (input.configuration && input.configuration !== "Debug" && input.configuration !== "Release") {
-        return textAnswer(`This ${BRAND.CLOUD_NAME} iPhone builds Debug or Release only, not "${input.configuration}". Launch with --configuration Release (or Debug), or build "${input.configuration}" on a Mac and send it with ${BRAND.CLI} apple install --app <path>.`, true);
-      }
+      const refused = nomacConfigurationRefusal(input.configuration);
+      if (refused) return textAnswer(refused, true);
       // Before the upload: env values this phone can't take cost no upload and no build.
       const env = input.env ? phoneEnv(input.env) : null;
       if (env && "refused" in env) return env.refused;
@@ -445,61 +472,57 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     },
 
     async control(phone, input) {
-      // A saved state (NoMac's `POST /sessions/:id/state`): the phone's apps, their data,
-      // keychain and permissions, kept for the account's next phone, so a signed-in app
-      // need not be installed and signed in again.
-      // The account's saved states for this phone's model, newest first; and deleting one.
+      // Saved states (NoMac's `POST /sessions/:id/state`): the phone's apps, their data,
+      // keychain and permissions, kept by the account for its next phone.
       if (input.action === "list_states") {
-        const listed = await nomac(phone, "POST", "/state", { action: "list" }, newKey());
-        if (listed.status !== 200) throw failureOf(listed, "Listing saved states");
-        const states = (Array.isArray(listed.body?.states) ? listed.body.states : []) as Array<Record<string, unknown>>;
-        if (!states.length) return textAnswer("No saved states yet. daex apple state save <name> keeps the phone's apps, their data and sign-ins.", false);
+        const states = await listStates(phone);
+        if (!states.length) return textAnswer(`No saved states yet. ${BRAND.CLI} apple state save <name> keeps the phone's apps, their data and sign-ins.`, false);
         return textAnswer(states.slice(0, 50).map((state) => {
           const mb = typeof state.bytes === "number" ? ` · ${Math.round(state.bytes / 1e6)} MB` : "";
           return `${String(state.name ?? "?")} · saved ${String(state.saved_at ?? "?")}${mb}`;
         }).join("\n"), false);
       }
-      if (input.action === "delete_state") {
+      if (input.action === "delete_state" || input.action === "save_state" || input.action === "restore_state") {
         const name = (input.value ?? "").trim();
-        if (!/^[A-Za-z0-9._-]{1,64}$/.test(name)) return textAnswer("Name the saved state to delete.", true);
-        const deleted = await nomac(phone, "POST", "/state", { action: "delete", name }, newKey());
-        if (deleted.status !== 200) throw failureOf(deleted, "Deleting the saved state");
-        return textAnswer(`Deleted the saved state "${name}": no phone restores it after this.`, false);
-      }
-      if (input.action === "save_state" || input.action === "restore_state") {
-        const name = (input.value ?? "").trim();
-        if (!/^[A-Za-z0-9._-]{1,64}$/.test(name)) return textAnswer("A saved state needs a name: letters, digits, . _ or -, up to 64.", true);
+        if (!STATE_NAME.test(name)) return textAnswer("Name the saved state: letters, digits, . _ or -, up to 64.", true);
+        if (input.action === "delete_state") {
+          const deleted = await nomac(phone, "POST", "/state", { action: "delete", name }, newKey());
+          if (deleted.status !== 200) throw failureOf(deleted, "Deleting the saved state");
+          return textAnswer(`Deleted the saved state "${name}": no phone restores it after this.`, false);
+        }
         const action = input.action === "save_state" ? "save" : "restore";
+        const doing = action === "save" ? "Saving the phone's state" : "Restoring the phone's state";
+        const done = (): CloudPhoneToolAnswer => {
+          ctx.touched(phone);
+          return textAnswer(action === "save"
+            ? `Saved the phone's apps, their data and sign-ins as "${name}". ${BRAND.CLI} apple state restore ${name} puts them back on a later phone.`
+            : `Restored "${name}": the phone's apps, their data and sign-ins are back.`, false);
+        };
+        // One key for the whole call: a retry reaches the same save or restore, never a second one.
         const key = newKey();
-        // A restore restarts the phone (about a minute): the same request, sent again with the
-        // same key, reads its answer once the phone is back.
-        const by = Date.now() + (action === "restore" ? STATE_RESTORE_WAIT_MS : STATE_SAVE_WAIT_MS);
-        let lastAnswer = "none";
         const startedAt = Date.now();
+        const by = startedAt + (action === "restore" ? STATE_RESTORE_WAIT_MS : STATE_SAVE_WAIT_MS);
+        // A save under a name already saved is done only once its time changes: the old
+        // one, saved within the clocks' minute of slack, must not pass for the new one.
+        const savedBefore = action === "save" ? await stateSavedAt(phone, name) : null;
+        const savedNow = async (): Promise<boolean> => {
+          const at = await stateSavedAt(phone, name);
+          return at !== null && at !== savedBefore && at >= startedAt - 60_000;
+        };
         for (;;) {
-          // A save or restore still under way answers `running` (its id is the state's, not a call's):
-          // the same request with the same key, sent again, reads it once it finished (NoMac's docs).
+          // Under way, it answers `running` (with the state's id). A restore's answer, asked again with the
+          // same key, turns done once the phone is back; a save's only replays `running`, so a save is read
+          // from the list instead: done once its name shows with a save time from this call.
           const answer = await nomac(phone, "POST", "/state", { action, name }, key).catch(() => null);
           const body = answer?.body ?? null;
-          const stillGoing = typeof body?.state === "string" && /^(running|restoring|saving|pending|starting|restarting)$/i.test(body.state);
-          // What NoMac answered (its plain fields only, never a label, token or link), so a save or restore that never finishes says why.
-          const fields = body ? Object.fromEntries(Object.entries(body).filter(([field, value]) => !/label|token|url|link|key/i.test(field) && (typeof value === "string" || typeof value === "number" || typeof value === "boolean")).slice(0, 12)) : null;
-          if (answer?.status !== 200 || stillGoing) ctx.logger?.warn?.("cloud_phone.state_answer", { action, status: answer?.status ?? null, fields });
-          lastAnswer = `${answer?.status ?? "no answer"}${fields ? ` ${JSON.stringify(fields)}` : ""}`;
-          // A save under way answers `running`, and the same key only replays that: it is read
-          // from `list` instead, done once the name shows with a save time from this call.
-          if (action === "save" && answer?.status === 200 && stillGoing && await stateSavedSince(phone, name, startedAt)) {
-            ctx.touched(phone);
-            return textAnswer(`Saved the phone's apps, their data and sign-ins as "${name}". ${BRAND.CLI} apple state restore ${name} puts them back on a later phone.`, false);
+          const running = typeof body?.state === "string" && /^(running|restoring|saving|pending|starting|restarting)$/i.test(body.state);
+          if (answer?.status === 200 && !running && !body?.error) return done();
+          if (action === "save" && answer?.status === 200 && running && await savedNow()) return done();
+          if (answer && answer.status >= 400 && answer.status < 500 && answer.status !== 409 && answer.status !== 425) throw failureOf(answer, doing);
+          if (Date.now() >= by) {
+            ctx.logger?.warn?.("cloud_phone.state_timed_out", { action, status: answer?.status ?? null, state: typeof body?.state === "string" ? body.state : null });
+            return textAnswer(`${doing} didn't finish in ${Math.round((by - startedAt) / 60_000)} minutes. ${BRAND.CLI} apple state list says whether "${name}" was saved; try once more if it isn't there.`, true);
           }
-          if (answer?.status === 200 && !stillGoing && !body?.error) {
-            ctx.touched(phone);
-            return textAnswer(action === "save"
-              ? `Saved the phone's apps, their data and sign-ins as "${name}". ${BRAND.CLI} apple state restore ${name} puts them back on a later phone.`
-              : `Restored "${name}": the phone's apps, their data and sign-ins are back.`, false);
-          }
-          if (answer && answer.status >= 400 && answer.status < 500 && answer.status !== 409 && answer.status !== 425) throw failureOf(answer, action === "save" ? "Saving the phone's state" : "Restoring the phone's state");
-          if (Date.now() >= by) return textAnswer(`${action === "save" ? "Saving" : "Restoring"} "${name}" didn't finish in time (the phone last answered ${lastAnswer.slice(0, 300)}${lastStateList ? `; its list: ${lastStateList}` : ""}). Read the screen, then try once more.`, true);
           await sleep(STATE_POLL_MS);
         }
       }

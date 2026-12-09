@@ -235,7 +235,7 @@ import {
 import { createCtoFallbackChainAdopt, type LegacyCtoFallbackPlace } from "./ctoFallbackChainAdopt";
 import { createCtoHistoryReader } from "../cto/ctoHistoryReader";
 import type { BotServiceRegistry } from "../cto/botServices";
-import { createBotAskRelay, parseBotAskChildSessionId, type BotAskOutcome, type BotAskRelay } from "./botAskRelay";
+import { createBotAskRelay, foreignMachineSegment, parseBotAskChildSessionId, type BotAskOutcome, type BotAskRelay } from "./botAskRelay";
 import {
   BOT_ASK_MAX_HOPS,
   BOT_ASK_MAX_TEXT_CHARS,
@@ -59855,7 +59855,10 @@ export function createAgentChatService(args: {
       const buffered = (eventHistoryBySession.get(parent.session.id) ?? []).filter((entry) => entry.sessionId === parent.session.id);
       const found = scan(buffered);
       if (found.completion) return found;
-      const read = await readTranscriptEnvelopesForSessionIdAsync(parent.session.id).catch(() => null);
+      const read = await readTranscriptEnvelopesForSessionIdAsync(parent.session.id).catch((error: unknown) => {
+        logger.warn("agent_chat.parent_delivery_read_failed", { parentSessionId: parent.session.id, error: getErrorMessage(error) });
+        return null;
+      });
       if (!read) return found;
       const fromFile = scan(read.envelopes.filter((entry) => entry.sessionId === parent.session.id));
       return { completion: found.completion || fromFile.completion, ctoWake: found.ctoWake || fromFile.ctoWake };
@@ -59930,10 +59933,7 @@ export function createAgentChatService(args: {
         });
         return;
       }
-      const machineSeg = /^[A-Za-z0-9._-]{1,128}$/.test(targetMachineKey)
-        ? targetMachineKey
-        : `m${createHash("sha256").update(targetMachineKey).digest("hex").slice(0, 32)}`;
-      const foreignTargetParentId = foreignCallerSessionId(machineSeg, targetSessionId);
+      const foreignTargetParentId = foreignCallerSessionId(foreignMachineSegment(targetMachineKey), targetSessionId);
       if (!foreignTargetParentId) return;
       rememberExternalChat(foreignTargetParentId, {
         scope: null,
@@ -65360,6 +65360,29 @@ export function createAgentChatService(args: {
   // ---- ADE Cloud fork-continue restore: END ----
 
   /**
+   * Stores the move's forwarding token, so reports from children still on the
+   * source machine reach the moved chat here. False when it was not stored
+   * (no token, no router, or no source machine key): the source must not
+   * forward then, or each report waits out 24 h unaccepted.
+   */
+  const recordMovedParentGrantFor = (
+    capsule: AgentChatCrossMachineHandoffCapsule,
+    parentChatSessionId: string,
+    parentProjectRoot: string,
+  ): boolean => {
+    const wakeToken = capsule.childReportWakeToken?.trim();
+    const record = getExternalParentRouter()?.recordMovedParentGrant;
+    if (!wakeToken || !record) return false;
+    return record({
+      parentChatSessionId,
+      parentProjectRoot,
+      sourceMachineKey: capsule.source.machineKey?.trim() || "",
+      sourceMachineName: capsule.source.machineName,
+      wakeToken,
+    });
+  };
+
+  /**
    * A moved chat keeps its place in the chat tree. The chat itself gets its
    * parent back when that parent is reachable here (often it lives here: a
    * child moved to its coordinator's machine). Chats here that reported to the
@@ -65640,19 +65663,7 @@ export function createAgentChatService(args: {
       // A retry after a crash between dispatch and the relink still relinks;
       // the relink only touches links that still point at the old chat.
       relinkAfterCrossMachineArrival(capsule, priorRecord.sessionId);
-      const retryForwardingSupported = Boolean(
-        capsule.childReportWakeToken?.trim()
-        && getExternalParentRouter()?.recordMovedParentGrant,
-      );
-      if (retryForwardingSupported) {
-        getExternalParentRouter()?.recordMovedParentGrant?.({
-          parentChatSessionId: priorRecord.sessionId,
-          parentProjectRoot: projectRoot,
-          sourceMachineKey: capsule.source.machineKey?.trim() || "",
-          sourceMachineName: capsule.source.machineName,
-          wakeToken: capsule.childReportWakeToken!.trim(),
-        });
-      }
+      const retryForwardingSupported = recordMovedParentGrantFor(capsule, priorRecord.sessionId, projectRoot);
       if (priorRecord.state === "dispatched") {
         crossMachineDestination.persistHandoffRecord({
           ...priorRecord,
@@ -66083,19 +66094,7 @@ export function createAgentChatService(args: {
         persistChatState(destinationManaged);
       }
       relinkAfterCrossMachineArrival(capsule, session.id);
-      const childReportForwardingSupported = Boolean(
-        capsule.childReportWakeToken?.trim()
-        && getExternalParentRouter()?.recordMovedParentGrant,
-      );
-      if (childReportForwardingSupported) {
-        getExternalParentRouter()?.recordMovedParentGrant?.({
-          parentChatSessionId: session.id,
-          parentProjectRoot: projectRoot,
-          sourceMachineKey: capsule.source.machineKey?.trim() || "",
-          sourceMachineName: capsule.source.machineName,
-          wakeToken: capsule.childReportWakeToken!.trim(),
-        });
-      }
+      const childReportForwardingSupported = recordMovedParentGrantFor(capsule, session.id, projectRoot);
       record = { ...record, state: "complete", updatedAt: nowIso(), lastError: null };
       crossMachineDestination.persistHandoffRecord(record);
       return {

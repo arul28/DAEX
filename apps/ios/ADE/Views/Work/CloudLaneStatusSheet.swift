@@ -174,24 +174,12 @@ struct CloudLaneHeaderStateButton: View {
     guard let power = cloudLanePower(state: state, computer: computer, stopAsked: sleeps.isAsked(instance?.id)) else { return nil }
     // Keep recognizable cloud / Mac symbols in the toolbar & header (never a
     // bare Snooze moon that hides what the button controls).
-    let symbol: String
+    let symbol = power == .trouble ? "exclamationmark.icloud" : (mac ? "apple.logo" : "icloud")
     let dotColor: Color?
     switch power {
-    case .awake:
-      symbol = mac ? "apple.logo" : "icloud"
-      dotColor = ADEColor.success
-    case .asleep:
-      symbol = mac ? "apple.logo" : "icloud"
-      dotColor = ADEColor.textMuted
-    case .waking:
-      symbol = mac ? "apple.logo" : "icloud"
-      dotColor = ADEColor.warning
-    case .stopping:
-      symbol = mac ? "apple.logo" : "icloud"
-      dotColor = ADEColor.textMuted
-    case .trouble:
-      symbol = "exclamationmark.icloud"
-      dotColor = ADEColor.warning
+    case .awake: dotColor = ADEColor.success
+    case .asleep, .stopping: dotColor = ADEColor.textMuted
+    case .waking, .trouble: dotColor = ADEColor.warning
     }
     let word = computer.unavailable != nil && power == .trouble ? CloudMacWords.unavailableLabel : power.text(macPhase: computer.macPhase)
     return Shown(
@@ -485,51 +473,39 @@ struct CloudLaneStatusSheet: View {
         }
         .adeKitCard(padding: nil)
       } else if case .wakeFailed(let message)? = state {
-        VStack(alignment: .leading, spacing: 0) {
-          lineView(CloudLaneStatusLine(key: "wake-failed", text: message, tone: .warn))
-            .padding(ADEKit.inset)
-          ADESettingsHairline()
-          actionRow("Try again", symbol: "arrow.clockwise") { wake() }
-        }
-        .adeKitCard(padding: nil)
+        stateCard(
+          line: CloudLaneStatusLine(key: "wake-failed", text: message, tone: .warn),
+          action: actionRow("Try again", symbol: "arrow.clockwise") { wake() }
+        )
       } else if case .refused(let message)? = state {
-        VStack(alignment: .leading, spacing: 0) {
-          lineView(CloudLaneStatusLine(key: "refused", text: message, tone: .warn))
-            .padding(ADEKit.inset)
-          ADESettingsHairline()
-          actionRow("\(Brand.cloudName) page", symbol: "arrow.up.forward.app") { cloudPageOpen = true }
-        }
-        .adeKitCard(padding: nil)
+        stateCard(
+          line: CloudLaneStatusLine(key: "refused", text: message, tone: .warn),
+          action: actionRow("\(Brand.cloudName) page", symbol: "arrow.up.forward.app") { cloudPageOpen = true }
+        )
       } else if case .deleted? = state {
-        VStack(alignment: .leading, spacing: 0) {
-          lineView(CloudLaneStatusLine(
+        stateCard(
+          line: CloudLaneStatusLine(
             key: "deleted",
             text: "Computer was deleted",
             detail: "Your lane and chats stay here. Send a message in this chat to start a new \(Brand.cloudName) computer."
-          ))
-          .padding(ADEKit.inset)
-          ADESettingsHairline()
-          actionRow("\(Brand.cloudName) page", symbol: "arrow.up.forward.app") { cloudPageOpen = true }
-        }
-        .adeKitCard(padding: nil)
+          ),
+          action: actionRow("\(Brand.cloudName) page", symbol: "arrow.up.forward.app") { cloudPageOpen = true }
+        )
       } else if syncService.cloudServerLastReadFailed {
-        VStack(alignment: .leading, spacing: 0) {
-          lineView(CloudLaneStatusLine(
+        stateCard(
+          line: CloudLaneStatusLine(
             key: "offline",
             text: "Couldn't reach \(Brand.cloudName)",
             tone: .warn,
             detail: "Check your connection and try again."
-          ))
-          .padding(ADEKit.inset)
-          ADESettingsHairline()
-          actionRow("Try again", symbol: "arrow.clockwise") {
+          ),
+          action: actionRow("Try again", symbol: "arrow.clockwise") {
             Task {
               await syncService.refreshCloudServerInstances()
               liveAttempt += 1
             }
           }
-        }
-        .adeKitCard(padding: nil)
+        )
       } else {
         HStack(spacing: 8) {
           ProgressView().controlSize(.small)
@@ -540,6 +516,18 @@ struct CloudLaneStatusSheet: View {
         .adeKitCard(padding: nil)
       }
     }
+  }
+
+  /// A state the sheet can't show the computer's card for: its line, a
+  /// hairline and one action.
+  private func stateCard(line: CloudLaneStatusLine, action: some View) -> some View {
+    VStack(alignment: .leading, spacing: 0) {
+      lineView(line)
+        .padding(ADEKit.inset)
+      ADESettingsHairline()
+      action
+    }
+    .adeKitCard(padding: nil)
   }
 
   private func statusCard(_ model: CloudLaneStatusModel, power: CloudLanePower, powerAction: PowerAction?) -> some View {

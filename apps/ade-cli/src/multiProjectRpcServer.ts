@@ -692,13 +692,17 @@ export async function readMachineRuntimeActivitySummary(args: BootedRuntimeSourc
 export async function readMachineBusyFacts(args: BootedRuntimeSources & {
   personalChatScope: Partial<Pick<PersonalChatScope, "busyFacts">>;
   botsScope?: { busyFacts(): Promise<Pick<CloudBusyFacts, "chats" | "terminals" | "watchedTerminals">> } | null;
+  logger?: { warn(event: string, data?: Record<string, unknown>): void } | null;
 }): Promise<Pick<CloudBusyFacts, "chats" | "terminals" | "laneSetups" | "watchedTerminals">> {
   const parts: Array<Pick<CloudBusyFacts, "chats" | "terminals" | "laneSetups" | "watchedTerminals">> = [
     ...await mapBootedProjectRuntimes(args, (runtime) => readRuntimeBusyFacts(runtime)),
     typeof args.personalChatScope.busyFacts === "function"
       ? await args.personalChatScope.busyFacts()
       : { chats: [], terminals: [] },
-    ...(args.botsScope ? [await args.botsScope.busyFacts().catch(() => ({ chats: [], terminals: [] }))] : []),
+    ...(args.botsScope ? [await args.botsScope.busyFacts().catch((error: unknown) => {
+      args.logger?.warn("cloud.scouts_busy_read_failed", { error: error instanceof Error ? error.message : String(error) });
+      return { chats: [], terminals: [] };
+    })] : []),
   ];
   const laneSetups = parts.reduce((total, part) => total + (part.laneSetups ?? 0), 0);
   const watchedTerminals = parts.reduce((total, part) => total + (part.watchedTerminals ?? 0), 0);

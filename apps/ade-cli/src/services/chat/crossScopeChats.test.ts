@@ -561,13 +561,15 @@ describe("cross-scope chat wakes", () => {
       spawnCompletion: expect.objectContaining({ childMachineName: "Cloud Box" }),
     }));
 
-    // A wrong token targeting the moved parent is refused immediately (never left pending).
+    // A token matching no grant is held, not delivered: it may be the moved
+    // parent's own new remote child whose create has not returned yet.
     const forgedPayload = {
       parentChatSessionId: "moved-parent-dest",
       wakeToken: "wrong-token",
       wake: (({ parentSessionId: _p, childProjectRoot: _r, ...rest }) => rest)(wake(foreignTarget, "turn-forged", "child-other")),
     };
-    await expect(destAfter.service.acceptRemoteWake(forgedPayload)).resolves.toBe("refused");
+    await expect(destAfter.service.acceptRemoteWake(forgedPayload)).resolves.toBe("pending");
+    expect(destProject.chats.deliverExternalChildCompletion).toHaveBeenCalledTimes(1);
   });
 
   it("hands undelivered waking remote outbox entries to the account queue before rest, keeps non-cloud targets for rest-wake retry, and drains origin:wake on the receiver", async () => {

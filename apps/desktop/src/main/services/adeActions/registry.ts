@@ -147,6 +147,7 @@ import type {
   AgentChatFileSearchResult,
   AgentChatGetTurnFileDiffArgs,
   AgentChatLaunchCliArgs,
+  AgentChatEventEnvelope,
   AgentChatLaunchCliResult,
   AgentChatParallelLaunchState,
   AgentChatSetParallelLaunchStateArgs,
@@ -5131,7 +5132,7 @@ export function cloudPhoneHolder(): { chatSessionId: string; phoneId: string; si
  * agent's cloud iPhone with nobody at its controls stops shortly after its
  * turn ends (`agentTurnEnded`). No phone service yet: nothing to stop.
  */
-export function noteCloudPhoneChatTurn(event: { sessionId: string; event: { type: string; turnStatus?: unknown } }): void {
+export function noteCloudPhoneChatTurn(event: Pick<AgentChatEventEnvelope, "sessionId" | "event">): void {
   const service = cloudPhoneServiceSingleton;
   if (!service) return;
   if (event.event.type === "done") service.agentTurnEnded(event.sessionId);

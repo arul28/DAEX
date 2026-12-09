@@ -45,6 +45,7 @@ import {
   CLOUD_PHONE_DEVICES,
   CLOUD_PHONE_FOLDS,
   CLOUD_PHONE_MAX_MINUTES,
+  CLOUD_PHONE_MODELS,
   cloudPhoneActionAbility,
   cloudPhoneControlAbility,
   isCloudPhoneDevice,
@@ -85,10 +86,11 @@ import {
   type CloudPhoneRunInput,
   type CloudPhoneToolAnswer,
 } from "./cloudPhoneDriver";
-import { createNomacDriver } from "./cloudPhoneNomacDriver";
-import { findElement, readTarget, stepWords, type ScreenElement } from "./cloudPhoneScreenText";
+import { createNomacDriver, nomacConfigurationRefusal } from "./cloudPhoneNomacDriver";
+import { findElement, parseScreenText, readTarget, stepWords } from "./cloudPhoneScreenText";
 import type { CloudPhoneBuildProgress } from "./cloudPhoneDriver";
 import { createDemoEngineSet, type DemoEngineSet } from "../demoVideo/demoEngines";
+import type { Logger } from "../logging/logger";
 import { demoLengths, produceDemoVideo } from "../demoVideo/demoRenderService";
 import { demoRecordingKey, demoTrackRegistry } from "../demoVideo/demoTrackRegistry";
 import { demoProofSentence } from "../../../shared/demoVideo/demoProofText";
@@ -147,41 +149,29 @@ const METAL_SENTENCE = `The cloud iPhone's Xcode doesn't have Apple's Metal Tool
 
 /** Why a phone ended that makes a call cut short by it an answer (`stoppedDuringCall`): asked to stop, or out of time or credits. */
 const STOPPED_REASONS: ReadonlySet<string> = new Set(["stopped", "time_limit", "spend_cap", "minutes_used"]);
-const STOPPED_HERE_LIMIT = 50;
+/** How many recent phones the brain remembers in each of its per-phone sets. */
+const RECENT_PHONES_LIMIT = 50;
 /** A build configuration's name as a build may carry it: no spaces or shell characters. */
 const CLOUD_BUILD_CONFIGURATION = /^[A-Za-z][A-Za-z0-9_-]{0,40}$/;
 
 /** How long an agent's phone stays up after its turn ends with nobody at its controls (a chained turn keeps it). */
 const AGENT_TURN_END_STOP_MS = 30_000;
 
-/** The screen in points of each model that doesn't change size (the Duo's follows its fold). */
-const MODEL_POINTS: Record<string, { width: number; height: number }> = {
-  iphone: { width: 402, height: 874 },
-  "iphone-pro-max": { width: 440, height: 956 },
-  ipad: { width: 1032, height: 1376 },
-};
+/** A cloud phone's recording's key in the demo track registry. */
+const cloudRecordingKey = (phoneId: string): string => demoRecordingKey("apple", `cloud:${phoneId}`);
+
+/** Adds `id`, dropping the oldest past `limit`, so a long-lived brain's sets stay small. */
+function addBounded(set: Set<string>, id: string, limit: number): void {
+  set.add(id);
+  if (set.size > limit) set.delete(set.values().next().value as string);
+}
+
+/** An open iPhone Duo's inner screen in points (closed, its outer screen is `CLOUD_PHONE_MODELS`'). */
+const DUO_OPEN_POINTS = { width: 951, height: 669 };
 
 /** A step that presses one point: `tap`, `double-tap` or `hold` with its element. */
 const isTapStep = (step: string): boolean => /^\s*(tap|double-tap|hold)\s+\S/i.test(step);
 
-/**
- * The elements of a screen as text (`kind "label" #id state @x,y`, one a
- * line), enough to find a step's element by label or id.
- */
-function screenElementsOf(text: string): ScreenElement[] {
-  const elements: ScreenElement[] = [];
-  for (const line of text.split("\n")) {
-    const at = /@(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)\s*$/.exec(line.trim());
-    if (!at) continue;
-    const kind = /^\s*([a-z-]+)/i.exec(line)?.[1] ?? "";
-    const label = /"((?:[^"\\]|\\.)*)"/.exec(line)?.[1] ?? "";
-    const id = /(?:^|\s)#("?)([^\s"]+)\1/.exec(line)?.[2] ?? null;
-    const x = Number(at[1]);
-    const y = Number(at[2]);
-    elements.push({ kind, label, id, value: null, state: /\bdisabled\b/.test(line) ? ["disabled"] : [], x, y, frame: { x, y, width: 0, height: 0 }, traits: [] });
-  }
-  return elements;
-}
 
 /** The line a build that moved to another phone for its Metal shaders starts with. */
 const METAL_MOVED = "Moved to another cloud iPhone: the first one's Xcode has no Metal Toolchain, which this project's Metal shaders need.";
@@ -274,13 +264,12 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
    */
   let recordingTrack: { key: string; startedAtMs: number } | null = null;
   let demoEngineSet: DemoEngineSet | null = null;
-  const demoLogger = {
+  const demoLogger: Logger = {
     debug: () => undefined,
-    info: (event: string, meta?: Record<string, unknown>) => deps.logger?.info?.(event, meta),
-    warn: (event: string, meta?: Record<string, unknown>) => deps.logger?.warn?.(event, meta),
-    error: (event: string, meta?: Record<string, unknown>) => deps.logger?.warn?.(event, meta),
-    flushSync: () => undefined,
-  } as unknown as Parameters<typeof createDemoEngineSet>[0]["logger"];
+    info: (event, meta) => deps.logger?.info?.(event, meta),
+    warn: (event, meta) => deps.logger?.warn?.(event, meta),
+    error: (event, meta) => deps.logger?.warn?.(event, meta),
+  };
   const demoEngines = (): DemoEngineSet => (demoEngineSet ??= deps.demoEngines ?? createDemoEngineSet({ logger: demoLogger }));
   /**
    * Phones a person opened the controls of (`view`): NoMac's own idle clock
@@ -361,7 +350,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
   function announceEnd(ended: CloudPhoneRun<Held>, end: CloudPhoneRunEnd | "stopped"): void {
     if (liveRun === ended) liveRun = null;
     // Its recording went with it: the chat no longer reads as recording.
-    if (recordingTrack?.key === demoRecordingKey("apple", `cloud:${ended.phoneId}`)) {
+    if (recordingTrack?.key === cloudRecordingKey(ended.phoneId)) {
       demoTrackRegistry.discard(recordingTrack.key);
       recordingTrack = null;
     }
@@ -625,7 +614,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     const target = readTarget(stepWords(step.trim())[1]!);
     if (target.by === "point") return { x: target.x / size.width, y: target.y / size.height, label: null };
     const seen = await driver.look(phone, {});
-    const found = findElement({ app: null, width: size.width, height: size.height, elements: screenElementsOf(seen.text), turned: null }, target);
+    const found = findElement({ app: null, width: size.width, height: size.height, elements: parseScreenText(seen.text), turned: null }, target);
     return found ? { x: found.x / size.width, y: found.y / size.height, label: found.label || null } : null;
   }
 
@@ -633,14 +622,14 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
   function screenPoints(phone: Held): { width: number; height: number } | null {
     if (phone.points?.width && phone.points.height && !phone.rotated) return phone.points;
     if (phone.rotated) return null;
-    if (phone.device === "iphone-duo") return phone.fold === "closed" || !phone.fold ? { width: 466, height: 678 } : { width: 951, height: 669 };
-    return MODEL_POINTS[phone.device] ?? null;
+    if (phone.device === "iphone-duo" && phone.fold && phone.fold !== "closed") return DUO_OPEN_POINTS;
+    return isCloudPhoneDevice(phone.device) ? CLOUD_PHONE_MODELS[phone.device].points : null;
   }
 
   /** A cloud recording started: its actions, steps and the chat's turns are noted from now. */
   function beginRecordingTrack(phoneId: string, chatSessionId: string | null, laneId: unknown): void {
     if (recordingTrack) demoTrackRegistry.discard(recordingTrack.key);
-    const key = demoRecordingKey("apple", `cloud:${phoneId}`);
+    const key = cloudRecordingKey(phoneId);
     const startedAtMs = Date.now();
     demoTrackRegistry.begin(key, { surface: "apple", chatSessionId, laneId: typeof laneId === "string" && laneId.trim() ? laneId.trim() : null });
     recordingTrack = { key, startedAtMs };
@@ -816,7 +805,8 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     if (held) return held.provider === "nomac";
     const state = await (await provider()).phoneState!().catch(() => null);
     if (!state) return false;
-    if (state.phone && state.phone.state !== "ended") return state.phone.provider !== "revyl";
+    // A server from before Revyl names no provider: NoMac.
+    if (state.phone && state.phone.state !== "ended") return (state.phone.provider ?? "nomac") === "nomac";
     return state.toolchains?.[0]?.buildsBeforePhone !== true;
   }
 
@@ -1078,15 +1068,17 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       // Marked before the stop is sent: a call on the phone can fail the moment the server starts stopping it.
       const marked = [held?.phoneId, liveRun?.phoneId].filter((phoneId): phoneId is string => !!phoneId && !stoppedHere.has(phoneId));
       for (const phoneId of marked) {
-        stoppedHere.add(phoneId);
-        if (stoppedHere.size > STOPPED_HERE_LIMIT) stoppedHere.delete(stoppedHere.values().next().value as string);
+        addBounded(stoppedHere, phoneId, RECENT_PHONES_LIMIT);
       }
       // A build still running on it would hold the account's build folder, and
       // the next phone's build would start from an empty one: cancel it first.
       const stoppingPhone = held ?? liveRun?.phone ?? null;
       if (stoppingPhone) {
         await Promise.race([
-          driverOf(stoppingPhone).cancelRunningJob?.(stoppingPhone).catch(() => false),
+          driverOf(stoppingPhone).cancelRunningJob?.(stoppingPhone).catch((error: unknown) => {
+            deps.logger?.warn?.("cloud_phone.stop_cancel_build_failed", { error: error instanceof Error ? error.message : String(error) });
+            return false;
+          }),
           sleep(5_000),
         ]);
         buildProgressByPhone.delete(stoppingPhone.phoneId);
@@ -1262,7 +1254,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       if (!steps.length || steps.length > 50) throw new CloudPhoneError("steps is a list of 1 to 50 steps, e.g. [\"tap \\\"Sign In\\\"\"].", "bad_request");
       // A pinch needs a phone that does multi-touch.
       const need = steps.some((step) => /^\s*pinch\b/i.test(step)) ? "pinch" as const : undefined;
-      return withPhone(cloudPhoneCallerChat(args), (phone, driver) => (recordingTrack && recordingTrack.key === demoRecordingKey("apple", `cloud:${phone.phoneId}`) && steps.some(isTapStep)
+      return withPhone(cloudPhoneCallerChat(args), (phone, driver) => (recordingTrack && recordingTrack.key === cloudRecordingKey(phone.phoneId) && steps.some(isTapStep)
         ? actWithRings(phone, driver, steps, recordingTrack.key)
         : driver.act(phone, steps)), need);
     },
@@ -1329,13 +1321,8 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         }
         // The phone that builds on itself (NoMac's) builds Debug or Release only: another
         // configuration is refused before a phone starts, so the refusal bills nothing.
-        if (input.configuration && input.configuration !== "Debug" && input.configuration !== "Release" && await nextPhoneBuildsOnItself()) {
-          return {
-            ...textAnswer(`This ${BRAND.CLOUD_NAME} iPhone builds Debug or Release only, not "${input.configuration}". Launch with --configuration Release (or Debug), or build "${input.configuration}" on a Mac and send it with ${BRAND.CLI} apple install --app <path>.`, true),
-            files: packed.count,
-            bytes: packed.size,
-          };
-        }
+        const refused = nomacConfigurationRefusal(input.configuration);
+        if (refused && await nextPhoneBuildsOnItself()) return { ...textAnswer(refused, true), files: packed.count, bytes: packed.size };
         const ran: { phone?: Held } = {};
         const answer = await withPhone(chatSessionId, (phone, driver) => {
           ran.phone = phone;
@@ -1445,10 +1432,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       if (action === "fold" && !(CLOUD_PHONE_FOLDS as readonly string[]).includes((value ?? "").toLowerCase())) {
         throw new CloudPhoneError(`fold is ${CLOUD_PHONE_FOLDS.join(", ")} (an iPhone Duo).`, "bad_request");
       }
-      const savedState = action === "save_state" || action === "restore_state" || action === "list_states" || action === "delete_state";
-      return withPhone(cloudPhoneCallerChat(args), (phone, driver) => savedState && phone.provider !== "nomac"
-        ? Promise.resolve(textAnswer(`Saved states are on the other kind of ${BRAND.CLOUD_NAME} iPhone; this one can't keep its apps for the next phone. Install and sign in again instead.`, true))
-        : driver.control(phone, {
+      return withPhone(cloudPhoneCallerChat(args), (phone, driver) => driver.control(phone, {
         action,
         ...(value !== undefined ? { value } : {}),
         ...(app ? { app } : {}),
@@ -1549,8 +1533,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         // A person has the phone in front of them: no stop when an agent's turn ends.
         const phoneId = liveRun?.phoneId ?? held?.phoneId;
         if (phoneId && args?.control !== false) {
-          personViewed.add(phoneId);
-          if (personViewed.size > STOPPED_HERE_LIMIT) personViewed.delete(personViewed.values().next().value as string);
+          addBounded(personViewed, phoneId, RECENT_PHONES_LIMIT);
         }
         return view;
       } catch (error) {
@@ -1613,13 +1596,13 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       const timer = setTimeout(() => {
         turnEndStops.delete(chatSessionId);
         // Only the same run, still this chat's, still with nobody at its controls.
+        // A build started during the grace (a CLI launch with no chat) keeps it too.
         if (liveRun !== run || run.holderChatSessionId !== chatSessionId || personViewed.has(run.phoneId)) return;
+        if (buildProgressByPhone.has(run.phoneId)) return;
         deps.logger?.info?.("cloud_phone.stopped_after_agent_turn", { phoneId: run.phoneId });
-        stoppedHere.add(run.phoneId);
-        void stopRun(run).catch((error: unknown) => {
-          stoppedHere.delete(run.phoneId);
-          deps.logger?.warn?.("cloud_phone.turn_end_stop_failed", { error: error instanceof Error ? error.message : String(error) });
-        });
+        addBounded(stoppedHere, run.phoneId, RECENT_PHONES_LIMIT);
+        // stopRun logs its own failure and answers false; the phone is still up then.
+        void stopRun(run).then((stopped) => { if (!stopped) stoppedHere.delete(run.phoneId); });
       }, AGENT_TURN_END_STOP_MS);
       timer.unref?.();
       turnEndStops.set(chatSessionId, timer);

@@ -63,11 +63,11 @@ export const CLOUD_PHONE_AGENT_ACTIONS = ["getStatus", "stop", ...CLOUD_PHONE_SP
  */
 export const CLOUD_PHONE_USER_ONLY_ACTIONS = ["view", "keepAlive"] as const;
 
-/** A phone with no tool call or person's input for this long stops (NoMac counts watching as idle). */
 /**
- * A phone with no tool call and no person's input stops after this (NoMac and
- * Revyl both take it at start). 2 minutes: an idle phone bills every minute,
- * and an agent's phone stops sooner still, after its turn (`agentTurnEnded`).
+ * A phone with no tool call and no person's input stops after this (NoMac
+ * counts watching as idle). 2 minutes: an idle phone bills every minute, and
+ * an agent's phone stops sooner still, after its turn (`agentTurnEnded`).
+ * Revyl (testers only) refuses less than 5 minutes, so its phones idle 5.
  */
 export const CLOUD_PHONE_IDLE_SECONDS = 120;
 export const CLOUD_PHONE_IDLE_MINUTES = CLOUD_PHONE_IDLE_SECONDS / 60;

@@ -152,6 +152,8 @@ export type CloudQueueWakeHandoffResult = "queued" | "not_cloud" | "failed";
 const FIRST_RETRY_MS = 30_000;
 const MAX_RETRY_MS = 5 * 60_000;
 const GIVE_UP_AFTER_MS = 24 * 60 * 60_000;
+/** How long a queued same-machine delivery may keep a cloud computer awake. */
+const LOCAL_DELIVERY_HOLD_MS = 10 * 60_000;
 const PUMP_INTERVAL_MS = 30_000;
 const MAX_OUTBOX = 1_000;
 const OUTBOX_PREFIX = "external-parent-wakes";
@@ -480,11 +482,11 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     saveChildren();
   };
 
-  const recordMovedParentGrant = (grant: MovedParentGrant): void => {
+  const recordMovedParentGrant = (grant: MovedParentGrant): boolean => {
     const parentChatSessionId = grant.parentChatSessionId.trim();
     const sourceMachineKey = grant.sourceMachineKey.trim();
     const wakeToken = grant.wakeToken.trim();
-    if (!parentChatSessionId || !sourceMachineKey || !wakeToken) return;
+    if (!parentChatSessionId || !sourceMachineKey || !wakeToken) return false;
     const at = now();
     const parentScope = grant.parentProjectRoot.trim()
       ? scopeOfProjectRoot(grant.parentProjectRoot)
@@ -501,6 +503,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       usedAt: at,
     });
     saveMovedParentGrants();
+    return true;
   };
 
   const deliverLocally = async (
@@ -532,12 +535,15 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       if (grants.length > 0) {
         const grant = wakeToken ? grants.find((entry) => tokensMatch(entry.wakeToken, wakeToken)) : undefined;
         if (!grant) {
-          logger?.warn("cross_scope_chats.remote_wake_refused", {
+          // Not a forwarded report: maybe the moved parent's own new remote
+          // child, whose create has not returned here yet. Held like any
+          // unknown child below; a token that never matches runs out at 24 h.
+          logger?.info("cross_scope_chats.remote_wake_unmatched", {
             parentChatSessionId,
             childSessionId: wake.childSessionId,
             movedParent: true,
           });
-          return "refused";
+          return "pending";
         }
         if (now() - grant.usedAt > REMOTE_CHILD_TOUCH_MS) {
           grant.usedAt = now();
@@ -649,7 +655,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     if (!deps.deliverRemote) return "failed";
     // No token yet: the create that brings it may not have returned here, while
     // the child's first turn already ended. Try again later.
-    const token = forwardedParentWakeToken(entry.wake.parentSessionId) ?? childWakeToken(entry.wake.childSessionId);
+    const token = childWakeToken(entry.wake.childSessionId) ?? forwardedParentWakeToken(entry.wake.parentSessionId);
     if (!token) return "pending";
     return await deps.deliverRemote(entry.target.machineKey, {
       parentChatSessionId: entry.target.parentChatSessionId,
@@ -850,7 +856,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
         remaining += 1;
         continue;
       }
-      const token = forwardedParentWakeToken(entry.wake.parentSessionId) ?? childWakeToken(entry.wake.childSessionId);
+      const token = childWakeToken(entry.wake.childSessionId) ?? forwardedParentWakeToken(entry.wake.parentSessionId);
       if (!token) {
         remaining += 1;
         continue;
@@ -925,12 +931,15 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     pump,
     /**
      * True while an outbox delivery is actively running (including waking a
-     * remote parent) or a local same-machine delivery is still queued. Remote
-     * entries parked in retry backoff for an offline machine return false so a
-     * DAEX Cloud computer is never held awake all day for a closed laptop.
+     * remote parent) or a local same-machine delivery queued in the last
+     * `LOCAL_DELIVERY_HOLD_MS`. Older entries keep retrying while awake (and
+     * after a wake, from disk) but no longer hold a DAEX Cloud computer awake:
+     * one that keeps failing must not bill all day.
      */
     hasActiveDeliveries(): boolean {
-      return inFlight.size > 0 || outbox.some((entry) => entry.target.kind === "local");
+      const at = now();
+      return inFlight.size > 0 || outbox.some((entry) =>
+        entry.target.kind === "local" && at - entry.firstQueuedAt < LOCAL_DELIVERY_HOLD_MS);
     },
     start(): void {
       if (timer) return;

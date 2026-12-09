@@ -903,15 +903,8 @@ struct WorkSessionDestinationView: View {
   }
 
   private var sessionCloudReplacementInstance: CloudServerInstance? {
-    guard !personalChat,
-          let fleetKey = sessionCloudMachineKey,
-          fleetKey.hasPrefix(ADECloudMachine.savedFleetKeyPrefix),
-          let accountKey = syncService.cloudAccountMachineKey(fleetKey: fleetKey) else { return nil }
-    return cloudLaneReplacementInstance(
-      savedAccountKey: accountKey,
-      chats: syncService.cloudSavedChats,
-      instances: syncService.cloudServerInstances
-    )
+    guard !personalChat else { return nil }
+    return syncService.cloudLaneReplacementInstance(fleetKey: sessionCloudMachineKey)
   }
 
   private var sessionCloudComputerWords: CloudLaneComputerWords {
@@ -2652,9 +2645,9 @@ struct WorkSessionDestinationView: View {
       case .waking:
         ADEEmptyStateView(
           symbol: isMac ? "desktopcomputer" : "cloud",
-          title: isMac ? (words.macPhase == .queued ? CloudMacPhase.queued.label : "Starting the Mac…") : "Waking computer…",
+          title: isMac ? words.wakingTitle(isStartingReplacement: false) : "Waking computer…",
           message: isMac
-            ? (words.macSentence ?? CloudMacWords.stateSentence(words.macPhase == .queued ? "queued" : "starting") ?? "A Mac can take a few minutes to start.")
+            ? words.wakingDetail
             : "This lane's \(Brand.cloudName) computer is starting. The chat will load automatically."
         ) {
           ProgressView().controlSize(.regular).padding(.top, 4)

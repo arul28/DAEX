@@ -24,6 +24,7 @@ import {
 import type { DetectedAuth } from "../../../../desktop/src/main/services/ai/authDetector";
 import { cloudSignInSpec } from "../../../../desktop/src/shared/cloudSignIns";
 import { isFreeModelId } from "../../../../desktop/src/shared/freeModels";
+import { withTimeout } from "../../../../desktop/src/main/services/shared/withTimeout";
 import type { CloudBootLaunchDeps, ReportStages } from "./cloudBootLaunch";
 
 /**
@@ -257,25 +258,14 @@ export async function waitForSignIn(
   // needed and showing a sign-in card to the person.
   if (deps.waitForProviderLoginSync) {
     const syncWaitMs = Math.max(0, hooks.initialSyncWaitMs ?? INITIAL_PROVIDER_LOGIN_SYNC_WAIT_MS);
-    let timedOut = false;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    try {
-      await Promise.race([
-        deps.waitForProviderLoginSync(provider).catch((error: unknown) => {
-          logger.warn("cloud_boot_launch.provider_login_sync_wait_failed", { ...meta, provider, error: errorText(error) });
-        }),
-        new Promise<void>((resolve) => {
-          timer = setTimeout(() => {
-            timedOut = true;
-            resolve();
-          }, syncWaitMs);
-          timer.unref?.();
-        }),
-      ]);
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
-    if (timedOut) {
+    const finished = await withTimeout(
+      deps.waitForProviderLoginSync(provider).then(() => true, (error: unknown) => {
+        logger.warn("cloud_boot_launch.provider_login_sync_wait_failed", { ...meta, provider, error: errorText(error) });
+        return true;
+      }),
+      syncWaitMs,
+    );
+    if (finished === null) {
       logger.warn("cloud_boot_launch.provider_login_sync_wait_timed_out", { ...meta, provider, limitMs: syncWaitMs });
     }
     if (await readiness(true) !== "missing") return { kind: "ready", waited: false };

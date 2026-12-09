@@ -806,11 +806,7 @@ final class AccountCloudStore: ObservableObject {
   /// Decoded off the main actor. Older parts follow through `olderSavedPage`.
   func loadSavedTranscript(key: ChatThreadKey, accountMachineKey: String, using sync: SyncService) {
     let id = key.description
-    guard transcriptReads[id] == nil else {
-      accountCloudLog.notice("cloud_store read=transcript skip=in_flight chat=\(key.sessionId, privacy: .public) machine=\(accountMachineKey, privacy: .public)")
-      return
-    }
-    accountCloudLog.notice("cloud_store read=transcript start chat=\(key.sessionId, privacy: .public) machine=\(accountMachineKey, privacy: .public) fleet=\(key.machineKey, privacy: .public)")
+    guard transcriptReads[id] == nil else { return }
     let generation = accountGeneration
     transcriptReads[id] = Task { @MainActor [weak self, weak sync] in
       defer {
@@ -820,14 +816,12 @@ final class AccountCloudStore: ObservableObject {
       // A read that can't happen or fails says so in the thread, with Retry
       // (`markSnapshotStalled`), never an empty chat that looks like no history.
       guard let client = await sync.cloudServerClient() else {
-        accountCloudLog.notice("cloud_store read=transcript skip=no_client chat=\(key.sessionId, privacy: .public) machine=\(accountMachineKey, privacy: .public)")
         // A read started for an account that has since signed out says nothing to the next one.
         guard generation == self.accountGeneration, !Task.isCancelled else { return }
         guard sync.savedCloudChatAccountKey(forThreadKey: key) != nil else { return }
         sync.chatThreadRegistry.markSnapshotStalled(key, message: "Sign in to \(Brand.name) to read this chat.")
         return
       }
-      var partCount = 0
       var pagesRead = 0
       var events: [ChatThreadLiveEvent] = []
       var firstSequenceByPart: [Int: Int] = [:]
@@ -846,7 +840,6 @@ final class AccountCloudStore: ObservableObject {
           hasMore = page.hasMore
           nextBefore = page.nextBefore
           if !page.parts.isEmpty {
-            partCount += page.parts.count
             let pageParts = page.parts
             let decoded = await Task.detached(priority: .userInitiated) {
               accountCloudDecodeParts(pageParts)
@@ -867,17 +860,11 @@ final class AccountCloudStore: ObservableObject {
         return
       }
       let sessionId = key.sessionId
-      guard generation == self.accountGeneration, !Task.isCancelled else {
-        accountCloudLog.notice("cloud_store read=transcript skip=cancelled_or_account_changed chat=\(sessionId, privacy: .public) machine=\(accountMachineKey, privacy: .public)")
-        return
-      }
+      guard generation == self.accountGeneration, !Task.isCancelled else { return }
       // If the cloud computer woke and connected while the saved copy was in
       // flight, the live link now owns the thread: never overwrite a live
       // snapshot or active turn with the older saved copy.
-      guard sync.savedCloudChatAccountKey(forThreadKey: key) != nil else {
-        accountCloudLog.notice("cloud_store read=transcript skip=no_longer_resting chat=\(sessionId, privacy: .public) machine=\(accountMachineKey, privacy: .public)")
-        return
-      }
+      guard sync.savedCloudChatAccountKey(forThreadKey: key) != nil else { return }
       guard sync.chatThreadRegistry.hasEngine(for: key) else {
         accountCloudLog.notice("cloud_store read=transcript skip=no_engine chat=\(sessionId, privacy: .public) machine=\(accountMachineKey, privacy: .public) fleet=\(key.machineKey, privacy: .public)")
         return
@@ -898,7 +885,6 @@ final class AccountCloudStore: ObservableObject {
           olderBefore: newest.map(TranscriptPaging.Cursor.before) ?? .top
         )
       }
-      accountCloudLog.notice("cloud_store read=transcript ok chat=\(sessionId, privacy: .public) machine=\(accountMachineKey, privacy: .public) parts=\(partCount) pages=\(pagesRead) events=\(events.count) hasMore=\(hasMore)")
       sync.chatThreadRegistry.routeSnapshot(
         ChatThreadSnapshotInput(
           sessionId: sessionId,
@@ -1124,9 +1110,15 @@ func accountCloudEventsHaveVisibleRow(_ events: [ChatThreadLiveEvent]) -> Bool {
          .autoApprovalReview, .adeCard, .ctoLearned, .codexTurnStalled, .codexTurnRecovery,
          .turnRecovery, .codexImageGeneration, .codexImageView, .modelHandoff:
       return true
-    default:
-      // Metadata the timeline draws no row for (`tokens`, `contextUsage`,
-      // `activity`, `status`, `done`, goals, reactions, …).
+    // Metadata the timeline draws no row for. Listed, not `default`: a new
+    // event kind must be sorted here before it compiles.
+    case .userMessageResolution, .userMessageReaction, .assistantMessageReaction, .pendingInputResolved,
+         .status, .delegationState, .done, .tokens, .codexTokenUsage, .contextUsage, .conversationReset,
+         .interruptReceipt, .queueReordered, .commandLifecycle, .claudeGoalUpdated, .claudeGoalCleared,
+         .goalUpdated, .goalCleared, .activity, .stepBoundary, .todoUpdate, .subagentProgress,
+         .scheduledWorkUpdate, .transcriptRetraction, .toolUseSummary, .codexContextCompaction,
+         .codexSafetyBuffering, .codexModerationMetadata, .turnDiagnostics, .codexSleep, .turnHealth,
+         .codexThreadDeleted, .sources, .promptSuggestion, .unknown:
       continue
     }
   }
