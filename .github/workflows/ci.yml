@@ -1008,6 +1008,7 @@ jobs:
           src/shared/pathCase.test.ts
           src/shared/pathContainment.test.ts
           src/shared/artifactStreamUrl.test.ts
+          src/main/services/remoteRuntime/remoteBootstrap.test.ts
 
       # A command a chat on another machine runs here once goes through
       # PowerShell's -EncodedCommand; only a real PowerShell proves its words

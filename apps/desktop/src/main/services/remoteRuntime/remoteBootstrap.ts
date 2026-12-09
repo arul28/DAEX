@@ -2327,8 +2327,13 @@ try {
   try {
     Move-Item -LiteralPath $p.temp -Destination $dest -Force
   } catch {
-    Move-Item -LiteralPath $old -Destination $dest -Force -ErrorAction SilentlyContinue
-    throw
+    $replaceErr = $_
+    try {
+      Move-Item -LiteralPath $old -Destination $dest -Force
+    } catch {
+      throw "Failed to replace $dest ($($replaceErr.Exception.Message)), and rollback from $old also failed ($($_.Exception.Message)). Original file preserved at $old."
+    }
+    throw $replaceErr
   }
   Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
 }

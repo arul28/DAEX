@@ -228,6 +228,16 @@ describe("Windows remote runtime bootstrap contracts", () => {
       expect(cleanWindowsPowerShellStderr(rolledBack.stderr)).toContain("Cannot create a file when that file already exists.");
       expect(fs.readFileSync(dest, "utf8")).toBe("original-binary");
       expect(fs.readdirSync(root).filter((name) => name.includes(".old-"))).toEqual([]);
+
+      // 3. Replacement and rollback Move-Item both fail -> preserves .old-* backup and reports its path.
+      fs.writeFileSync(dest, "original-binary");
+      fs.writeFileSync(temp, newBytes);
+      const rollbackFailed = runFinalize([1, 3, 4], { temp, destination: dest, size: newBytes.length, sha256, markerPath: marker, markerValue: "1.2.144" });
+      expect(rollbackFailed.status).not.toBe(0);
+      const backups = fs.readdirSync(root).filter((name) => name.startsWith("ade.exe.old-"));
+      expect(backups).toHaveLength(1);
+      expect(fs.readFileSync(path.join(root, backups[0]!), "utf8")).toBe("original-binary");
+      expect(cleanWindowsPowerShellStderr(rollbackFailed.stderr)).toContain(backups[0]!);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
