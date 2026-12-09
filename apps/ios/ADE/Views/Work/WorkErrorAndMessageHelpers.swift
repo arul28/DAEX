@@ -362,11 +362,14 @@ struct WorkChatMessageFold {
         return
       }
       var targetMessageId: String? = nil
+      // A scout's answers to two different asks are two messages, even with equal text.
+      let replyRequestId = envelope.userMessageBotAuthor?.requestId
       if let lastIndex = messages.indices.last,
          messages[lastIndex].role == "user",
          messages[lastIndex].turnId == turnId,
          messages[lastIndex].steerId == steerId,
-         messages[lastIndex].timestamp == envelope.timestamp {
+         messages[lastIndex].timestamp == envelope.timestamp,
+         messages[lastIndex].botAuthor?.requestId == replyRequestId {
         messages[lastIndex].markdown += text
         mergeWorkUserMessageMetadata(
           into: &messages[lastIndex],
@@ -385,7 +388,8 @@ struct WorkChatMessageFold {
         text: text,
         turnId: turnId,
         steerId: steerId,
-        deliveryState: deliveryState
+        deliveryState: deliveryState,
+        replyRequestId: replyRequestId
       ) {
         mergeWorkUserMessageMetadata(
           into: &messages[duplicateIndex],
@@ -731,7 +735,8 @@ private func duplicateUserMessageVariantIndex(
   text: String,
   turnId: String?,
   steerId: String?,
-  deliveryState: String?
+  deliveryState: String?,
+  replyRequestId: String? = nil
 ) -> Int? {
   guard deliveryState != "queued" else { return nil }
   let normalizedText = normalizedWorkLocalEchoText(text)
@@ -745,6 +750,8 @@ private func duplicateUserMessageVariantIndex(
     let sameTurn = normalizedTurnId?.isEmpty == false && message.turnId == turnId
     let sameSteer = normalizedSteerId?.isEmpty == false && message.steerId == steerId
     guard sameTurn || sameSteer else { return false }
+    // A scout's answer to another ask is its own message, whatever its text.
+    guard message.botAuthor?.requestId == replyRequestId else { return false }
     return normalizedWorkLocalEchoText(message.markdown) == normalizedText
   }
 }
