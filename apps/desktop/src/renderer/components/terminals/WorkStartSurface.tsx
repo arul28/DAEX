@@ -50,6 +50,8 @@ type WorkStartSurfaceProps = {
   composerHandleRef?: Ref<AgentChatPaneComposerHandle>;
   /** Optional host slot rendered above the prompt box (the project page attaches a failing check to the draft here). */
   aboveComposer?: React.ReactNode;
+  /** The draft sits in its host's flow, sized to its content (the project page's widgets layout). */
+  inline?: boolean;
 };
 
 export function WorkStartSurface({
@@ -73,6 +75,7 @@ export function WorkStartSurface({
   popupHost,
   composerHandleRef,
   aboveComposer,
+  inline = false,
 }: WorkStartSurfaceProps) {
   const globallySelectedLaneId = useAppStore((s) => s.selectedLaneId);
   const projectBinding = useAppStore((s) => s.projectBinding);
@@ -217,8 +220,8 @@ export function WorkStartSurface({
   }
 
   return (
-    <div className="flex h-full min-h-0 w-full flex-col">
-      <div className="flex w-full min-h-0 flex-1 flex-col overflow-hidden">
+    <div className={inline ? "flex w-full flex-col" : "flex h-full min-h-0 w-full flex-col"}>
+      <div className={inline ? "flex w-full flex-col" : "flex w-full min-h-0 flex-1 flex-col overflow-hidden"}>
         <AgentChatPane
           laneId={launchLaneId}
           laneLabel={selectedLane ? laneDisplayName(selectedLane) : launchLaneId}
@@ -246,6 +249,7 @@ export function WorkStartSurface({
           initialDraftMachineId={draftMachineId}
           onDraftMachineChange={onDraftMachineChange}
           aboveComposer={aboveComposer}
+          inlineDraftLayout={inline}
         />
       </div>
     </div>

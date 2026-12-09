@@ -1,6 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useMemo } from "react";
 import { Camera, Cpu, DeviceMobile, Globe, Play, Robot, TerminalWindow } from "@phosphor-icons/react";
-import type { ComputerUseArtifactView } from "../../../../shared/types";
+import type { ComputerUseArtifactView, DevServerRecord, OpenProjectBinding } from "../../../../shared/types";
+import { laneDisplayName } from "../../../../shared/laneDisplayName";
+import { openLinkFromUi } from "../../../lib/openExternal";
+import { arePathsEqual } from "../../../lib/pathUtils";
+import { relativeTimeShort } from "../../home/widgets/widgetHooks";
 import type { MachineStats } from "../../../../shared/types/machineStats";
 import { PROOF_LISTING_ARTIFACT_FILTER } from "../../../../shared/types/computerUseArtifacts";
 import { isSameProject } from "../../../../shared/botRegistry";
@@ -12,9 +16,9 @@ import { BotAvatar } from "../../bots/avatar/BotAvatar";
 import { scoutRoute, useOpenProjectNote } from "../../bots/useMainScout";
 import { ChatRuntimeScopeProvider } from "../../chat/ChatRuntimeScope";
 import { isVideoArtifact, useArtifactPreview } from "../../chat/useArtifactPreview";
-import { useActiveRefresh, useProjectDashboardData } from "../projectDashboardData";
-import { ProjectWidgetCard, type ProjectWidgetProps, WidgetList, LIST_RENDER_CAP } from "./ProjectWidgetCard";
-import { Gauge, MachineGlyph, Meter, formatAge } from "./visuals";
+import { usePinnedActiveRead, useProjectDashboardData } from "../projectDashboardData";
+import { ProjectWidgetCard, WidgetReadState, type ProjectWidgetProps, WidgetList, LIST_RENDER_CAP } from "./ProjectWidgetCard";
+import { Gauge, MachineGlyph, Meter } from "./visuals";
 
 // ── Scouts: each scout's face, what it is doing, and whether it waits on you ──
 
@@ -34,7 +38,7 @@ export function ScoutsWidget({ item, expanded }: ProjectWidgetProps) {
   const now = Date.now();
 
   return (
-    <ProjectWidgetCard item={item} icon={Robot} title="Scouts" count={scouts.length || null} expanded={expanded}>
+    <ProjectWidgetCard icon={Robot} title="Scouts" count={scouts.length || null} expanded={expanded}>
       {shown.length === 0 ? (
         <div className="pd-empty">No scout works on this project yet.</div>
       ) : (
@@ -56,7 +60,7 @@ export function ScoutsWidget({ item, expanded }: ProjectWidgetProps) {
                     <span className="pdw-sub-text">{line}</span>
                   </div>
                 </div>
-                {Number.isFinite(replied) ? <span className="pd-row-ago">{formatAge(now - replied)}</span> : null}
+                {Number.isFinite(replied) ? <span className="pd-row-ago">{relativeTimeShort(replied, now)}</span> : null}
               </button>
             );
           })}
@@ -72,78 +76,73 @@ type RunningRow =
   | { kind: "server"; id: string; port: number; url: string; laneName: string | null; since: number }
   | { kind: "sim"; id: string; name: string; runtime: string; laneName: string | null };
 
-function useRunningRows(active: boolean): { rows: RunningRow[]; loaded: boolean } {
-  const pin = useAppStore((s) => s.projectBinding);
-  const projectRoot = useAppStore((s) => s.project?.rootPath ?? null);
-  const lanes = useAppStore((s) => s.lanes);
-  const [state, setState] = useState<{ rows: RunningRow[]; loaded: boolean }>({ rows: [], loaded: false });
-  const pinRef = useRef(pin);
-  pinRef.current = pin;
-  const lanesRef = useRef(lanes);
-  lanesRef.current = lanes;
-  const liveRef = useRef(true);
-  useEffect(() => {
-    liveRef.current = true;
-    return () => {
-      liveRef.current = false;
-    };
-  }, []);
-  const pinKey = pin?.key ?? null;
+type RunningRead = {
+  servers: DevServerRecord[];
+  sims: Array<{ udid: string; name: string; runtime: string; laneName: string | null }>;
+};
 
-  const load = useCallback(() => {
-    const currentPin = pinRef.current;
-    const laneName = (id: string | null | undefined) => (id ? lanesRef.current.find((lane) => lane.id === id)?.name ?? null : null);
-    const servers = window.ade?.builtInBrowser?.getDevServers;
-    const devices = window.ade?.iosSimulator?.deviceList;
-    void Promise.allSettled([
-      servers ? servers({}, currentPin) : Promise.resolve(null),
-      devices ? devices({ installed: true }, currentPin) : Promise.resolve(null),
-    ]).then(([serverResult, deviceResult]) => {
-      if (!liveRef.current || pinRef.current?.key !== currentPin?.key) return;
-      const rows: RunningRow[] = [];
-      if (serverResult.status === "fulfilled" && serverResult.value) {
-        for (const server of serverResult.value.servers ?? []) {
-          // A server found by another project's terminal belongs to that project.
-          if (projectRoot && server.source.projectRoot && server.source.projectRoot !== projectRoot && currentPin?.kind !== "remote") continue;
-          rows.push({
-            kind: "server",
-            id: `server:${server.source.laneId ?? ""}:${server.port}`,
-            port: server.port,
-            url: server.url,
-            laneName: laneName(server.source.laneId),
-            since: Date.parse(server.detectedAt) || Date.now(),
-          });
-        }
-      }
-      if (deviceResult.status === "fulfilled" && deviceResult.value) {
-        const owners = new Map((deviceResult.value.owners ?? []).map((owner) => [owner.udid, owner]));
-        for (const sim of deviceResult.value.installed ?? []) {
-          if (sim.state !== "Booted") continue;
-          rows.push({ kind: "sim", id: `sim:${sim.udid}`, name: sim.name, runtime: sim.runtime.replace(/^com\.apple\.CoreSimulator\.SimRuntime\./, "").replace(/-/g, " "), laneName: owners.get(sim.udid)?.laneName ?? null });
-        }
-      }
-      setState({ rows, loaded: true });
-    });
-  }, [projectRoot]);
-  useEffect(() => setState({ rows: [], loaded: false }), [pinKey, projectRoot]);
-  useActiveRefresh(load, active, `${pinKey}|${projectRoot}`);
-  return state;
+/** Dev servers and booted simulators on the project's machine. Both reads may fail on their own; a failure of both fails the read. */
+async function readRunning(pin: OpenProjectBinding | null): Promise<RunningRead> {
+  const servers = window.ade?.builtInBrowser?.getDevServers;
+  const devices = window.ade?.iosSimulator?.deviceList;
+  const [serverResult, deviceResult] = await Promise.allSettled([
+    servers ? servers({}, pin) : Promise.resolve(null),
+    devices ? devices({ installed: true }, pin) : Promise.resolve(null),
+  ]);
+  if (serverResult.status === "rejected" && deviceResult.status === "rejected") throw serverResult.reason;
+  const owners = new Map((deviceResult.status === "fulfilled" ? deviceResult.value?.owners ?? [] : []).map((owner) => [owner.udid, owner]));
+  return {
+    servers: serverResult.status === "fulfilled" ? serverResult.value?.servers ?? [] : [],
+    sims: (deviceResult.status === "fulfilled" ? deviceResult.value?.installed ?? [] : [])
+      .filter((sim) => sim.state === "Booted")
+      .map((sim) => ({ udid: sim.udid, name: sim.name, runtime: sim.runtime, laneName: owners.get(sim.udid)?.laneName ?? null })),
+  };
+}
+
+function simRuntimeLabel(runtime: string): string {
+  return runtime.replace(/^com\.apple\.CoreSimulator\.SimRuntime\./, "").replace(/-/g, " ");
 }
 
 export function RunningHereWidget({ item, expanded }: ProjectWidgetProps) {
-  const { actions, active } = useProjectDashboardData();
-  const { rows, loaded } = useRunningRows(active);
+  const { active } = useProjectDashboardData();
+  const pin = useAppStore((s) => s.projectBinding);
+  const lanes = useAppStore((s) => s.lanes);
+  // The machine's own path for this project: a remote tab's root is that machine's path.
+  const projectRoot = useAppStore((s) => s.projectBinding?.rootPath ?? s.project?.rootPath ?? null);
+  const { data, failed, retry } = usePinnedActiveRead("running-here", readRunning, active, projectRoot ?? "");
+  const rows = useMemo<RunningRow[]>(() => {
+    if (!data) return [];
+    const laneName = (id: string | null | undefined) => {
+      const lane = id ? lanes.find((entry) => entry.id === id) : null;
+      return lane ? laneDisplayName(lane) : null;
+    };
+    const servers: RunningRow[] = data.servers
+      // A server found by another project's terminal belongs to that project.
+      .filter((server) => !projectRoot || !server.source.projectRoot || arePathsEqual(server.source.projectRoot, projectRoot))
+      .map((server) => ({
+        kind: "server",
+        id: `server:${server.source.laneId ?? ""}:${server.port}`,
+        port: server.port,
+        url: server.url,
+        laneName: laneName(server.source.laneId),
+        since: Date.parse(server.detectedAt) || Date.now(),
+      }));
+    const sims: RunningRow[] = data.sims.map((sim) => ({ kind: "sim", id: `sim:${sim.udid}`, name: sim.name, runtime: simRuntimeLabel(sim.runtime), laneName: sim.laneName }));
+    return [...servers, ...sims];
+  }, [data, lanes, projectRoot]);
   const shown = rows.slice(0, expanded ? rows.length : LIST_RENDER_CAP);
+  const now = Date.now();
 
   return (
-    <ProjectWidgetCard item={item} icon={TerminalWindow} title="Running here" count={rows.length || null} expanded={expanded}>
+    <ProjectWidgetCard icon={TerminalWindow} title="Running here" count={rows.length || null} expanded={expanded}>
       {shown.length === 0 ? (
-        <div className="pd-empty">{loaded ? "No dev server or simulator is running." : "Looking for running servers…"}</div>
+        <WidgetReadState data={data} failed={failed} retry={retry} loading="Looking for running servers…" empty="No dev server or simulator is running." />
       ) : (
         <WidgetList item={item} expanded={expanded} total={rows.length}>
           {shown.map((row) =>
             row.kind === "server" ? (
-              <button key={row.id} type="button" role="listitem" className="pd-row pdw-run-row" onClick={() => actions.openUrl(row.url)}>
+              // Opened the way a terminal link is: a remote machine's localhost goes through DAEX's tunnel.
+              <button key={row.id} type="button" role="listitem" className="pd-row pdw-run-row" onClick={() => openLinkFromUi(row.url, null, { runtimePin: pin })}>
                 <span className="pdw-port kit-num">
                   <i aria-hidden />:{row.port}
                 </span>
@@ -154,7 +153,7 @@ export function RunningHereWidget({ item, expanded }: ProjectWidgetProps) {
                     <span className="pdw-sub-text">{row.laneName ?? "Dev server"}</span>
                   </div>
                 </div>
-                <span className="pd-row-ago">{formatAge(Date.now() - row.since)}</span>
+                <span className="pd-row-ago">{relativeTimeShort(row.since, now)}</span>
               </button>
             ) : (
               <div key={row.id} role="listitem" className="pd-row pdw-run-row">
@@ -196,43 +195,24 @@ function ProofTile({ artifact, onOpen }: { artifact: ComputerUseArtifactView; on
       ) : null}
       <span className="pdw-proof-cap">
         <span>{artifact.title}</span>
-        {Number.isFinite(created) ? <span className="kit-num">{formatAge(Date.now() - created)}</span> : null}
+        {Number.isFinite(created) ? <span className="kit-num">{relativeTimeShort(created)}</span> : null}
       </span>
     </button>
   );
 }
 
-export function LatestProofWidget({ item, expanded }: ProjectWidgetProps) {
+/** The project's newest screenshots and recordings, without the dismissed ones. */
+async function readProof(pin: OpenProjectBinding | null): Promise<ComputerUseArtifactView[]> {
+  const list = window.ade?.computerUse?.listArtifacts;
+  if (!pin || !list) return [];
+  const rows = await list({ ...PROOF_LISTING_ARTIFACT_FILTER, limit: 24 }, pin);
+  return rows.filter((row) => row.workflowState !== "dismissed" && (row.kind === "screenshot" || row.kind === "video_recording"));
+}
+
+export function LatestProofWidget({ expanded }: ProjectWidgetProps) {
   const { actions, active } = useProjectDashboardData();
   const pin = useAppStore((s) => s.projectBinding);
-  const [artifacts, setArtifacts] = useState<ComputerUseArtifactView[] | null>(null);
-  const pinRef = useRef(pin);
-  pinRef.current = pin;
-  const pinKey = pin?.key ?? null;
-  const requestRef = useRef(0);
-  useEffect(() => () => {
-    requestRef.current += 1;
-  }, []);
-  const load = useCallback(() => {
-    const currentPin = pinRef.current;
-    const list = window.ade?.computerUse?.listArtifacts;
-    if (!currentPin || !list) {
-      setArtifacts([]);
-      return;
-    }
-    const request = ++requestRef.current;
-    list({ ...PROOF_LISTING_ARTIFACT_FILTER, limit: 24 }, currentPin)
-      .then((rows) => {
-        if (requestRef.current !== request) return;
-        setArtifacts(rows.filter((row) => row.workflowState !== "dismissed" && (row.kind === "screenshot" || row.kind === "video_recording")));
-      })
-      .catch(() => {
-        if (requestRef.current === request) setArtifacts((current) => current ?? []);
-      });
-  }, []);
-  // Another project's proof never shows under this one while the new list loads.
-  useEffect(() => setArtifacts(null), [pinKey]);
-  useActiveRefresh(load, active, pinKey);
+  const { data: artifacts, failed, retry } = usePinnedActiveRead("latest-proof", readProof, active, "");
 
   const rows = artifacts ?? [];
   const shown = rows.slice(0, expanded ? 24 : 8);
@@ -242,11 +222,9 @@ export function LatestProofWidget({ item, expanded }: ProjectWidgetProps) {
   };
 
   return (
-    <ProjectWidgetCard item={item} icon={Camera} title="Latest proof" count={rows.length || null} expanded={expanded}>
-      {artifacts == null ? (
-        <div className="pd-empty">Reading proof…</div>
-      ) : shown.length === 0 ? (
-        <div className="pd-empty">No screenshots or recordings yet.</div>
+    <ProjectWidgetCard icon={Camera} title="Latest proof" count={rows.length || null} expanded={expanded}>
+      {shown.length === 0 ? (
+        <WidgetReadState data={artifacts} failed={failed} retry={retry} loading="Reading proof…" empty="No screenshots or recordings yet." />
       ) : (
         <ChatRuntimeScopeProvider pin={pin} binding={pin} laneId={null} sessionId={null}>
           <div className="pdw-proof-grid" data-expanded={expanded ? "true" : undefined}>
@@ -269,7 +247,7 @@ function memoryPct(stats: MachineStats): number | null {
   return totalBytes > 0 ? ((totalBytes - availableBytes) / totalBytes) * 100 : null;
 }
 
-export function MachineHealthWidget({ item, expanded }: ProjectWidgetProps) {
+export function MachineHealthWidget({ expanded }: ProjectWidgetProps) {
   const { active } = useProjectDashboardData();
   const { machines } = useProjectMachines(active);
   const holders = useMemo(() => machines.filter((machine) => machine.hasRepo !== false), [machines]);
@@ -278,7 +256,7 @@ export function MachineHealthWidget({ item, expanded }: ProjectWidgetProps) {
   const shown = holders.slice(0, expanded ? holders.length : 6);
 
   return (
-    <ProjectWidgetCard item={item} icon={Cpu} title="Machine health" count={holders.length || null} expanded={expanded}>
+    <ProjectWidgetCard icon={Cpu} title="Machine health" count={holders.length || null} expanded={expanded}>
       {shown.length === 0 ? (
         <div className="pd-empty">No machine holds this project yet.</div>
       ) : (

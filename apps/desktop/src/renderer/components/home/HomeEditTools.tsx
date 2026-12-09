@@ -67,7 +67,7 @@ function AppearancePopover({ anchorRef, onClose }: HomePopoverProps) {
   const blur = appearance.cardBlur ?? defaults.blur;
   const customized = appearance.cardOpacity != null || appearance.cardBlur != null;
   return (
-    <HomePopover anchorRef={anchorRef} onClose={onClose} className="ade-home-look" label="Card look">
+    <HomePopover anchorRef={anchorRef} onClose={onClose} className="kit-popover ade-home-look" label="Card look">
       <label className="ade-home-look-row">
         <span>Card opacity</span>
         <input
@@ -112,7 +112,7 @@ function AppsPopover({ anchorRef, onClose }: HomePopoverProps) {
   const hiddenApps = useHomeLayoutStore((s) => s.layout.hiddenApps);
   const setAppShown = useHomeLayoutStore((s) => s.setAppShown);
   return (
-    <HomePopover anchorRef={anchorRef} onClose={onClose} className="ade-home-look" label="Apps">
+    <HomePopover anchorRef={anchorRef} onClose={onClose} className="kit-popover ade-home-look" label="Apps">
       {HOME_APPS.map((app) => {
         const shown = !hiddenApps.includes(app);
         return (
@@ -175,7 +175,7 @@ function LayoutsPopover({ anchorRef, onClose }: HomePopoverProps) {
     <HomePopover
       anchorRef={anchorRef}
       onClose={prompting ? () => {} : onClose}
-      className="ade-home-look ade-home-layouts"
+      className="kit-popover ade-home-look ade-home-layouts"
       label="Saved layouts"
     >
       <div className="ade-home-layouts-list" role="radiogroup" aria-label="Layout">

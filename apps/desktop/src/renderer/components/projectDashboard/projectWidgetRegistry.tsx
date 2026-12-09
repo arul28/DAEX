@@ -1,5 +1,6 @@
 import { Component, lazy, memo, Suspense, type ComponentType, type ErrorInfo, type LazyExoticComponent, type ReactNode } from "react";
 import type { ProjectWidgetType } from "./projectDashboardLayout";
+import { captureError } from "../../../shared/sentry/capture";
 import { PROJECT_WIDGET_CATALOG } from "./projectWidgetCatalog";
 import { ProjectWidgetCard, type ProjectWidgetProps } from "./widgets/ProjectWidgetCard";
 
@@ -33,13 +34,13 @@ class ProjectWidgetErrorBoundary extends Component<{ item: ProjectWidgetProps["i
     return { error };
   }
   componentDidCatch(error: Error, info: ErrorInfo) {
-    console.warn("[project-dashboard] widget failed", this.props.item.type, error, info.componentStack);
+    captureError(error, { tags: { surface: "project-dashboard", widget: this.props.item.type }, extra: { componentStack: info.componentStack }, handled: true });
   }
   render() {
     if (!this.state.error) return this.props.children;
     const meta = PROJECT_WIDGET_CATALOG[this.props.item.type];
     return (
-      <ProjectWidgetCard item={this.props.item} icon={meta.icon} title={meta.title}>
+      <ProjectWidgetCard icon={meta.icon} title={meta.title}>
         <div className="pd-empty">
           <span>This widget stopped working. </span>
           <button type="button" className="kit-btn kit-btn-ghost" data-size="xs" onClick={() => this.setState({ error: null })}>
@@ -54,18 +55,18 @@ class ProjectWidgetErrorBoundary extends Component<{ item: ProjectWidgetProps["i
 function WidgetSkeleton({ item }: { item: ProjectWidgetProps["item"] }) {
   const meta = PROJECT_WIDGET_CATALOG[item.type];
   return (
-    <ProjectWidgetCard item={item} icon={meta.icon} title={meta.title}>
+    <ProjectWidgetCard icon={meta.icon} title={meta.title}>
       <div className="pd-empty" />
     </ProjectWidgetCard>
   );
 }
 
-export const ProjectWidgetRenderer = memo(function ProjectWidgetRenderer({ item, preview, expanded }: ProjectWidgetProps) {
+export const ProjectWidgetRenderer = memo(function ProjectWidgetRenderer({ item, expanded }: ProjectWidgetProps) {
   const Widget = LAZY_PROJECT_WIDGETS[item.type];
   return (
     <ProjectWidgetErrorBoundary item={item}>
       <Suspense fallback={<WidgetSkeleton item={item} />}>
-        <Widget item={item} preview={preview} expanded={expanded} />
+        <Widget item={item} expanded={expanded} />
       </Suspense>
     </ProjectWidgetErrorBoundary>
   );

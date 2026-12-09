@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { BranchRunsResult, BranchWorkflowRun } from "../../../../shared/types";
-import { useAppStore } from "../../../state/appStore";
+import { useCallback, useMemo } from "react";
+import type { BranchRunsResult, BranchWorkflowRun, OpenProjectBinding } from "../../../../shared/types";
 import { CheckCircle, Eye, GitPullRequest, XCircle } from "@phosphor-icons/react";
-import { useActiveRefresh, useProjectDashboardData, type DashboardPr } from "../projectDashboardData";
-import { ProjectWidgetCard, WidgetFilterPills, useWidgetSetting, type ProjectWidgetProps, WidgetList, LIST_RENDER_CAP } from "./ProjectWidgetCard";
-import { AgeChip, AvatarStack, ChecksRing, DiffStat, PrStateTile, RunStrip, formatAge, type RunState } from "./visuals";
+import { relativeTimeShort } from "../../home/widgets/widgetHooks";
+import { usePinnedActiveRead, useProjectDashboardData, type DashboardPr } from "../projectDashboardData";
+import type { DraftContextAttachment } from "../projectDashboardLayout";
+import { ProjectWidgetCard, WidgetFilterPills, WidgetReadState, useWidgetSetting, type ProjectWidgetProps, WidgetList, LIST_RENDER_CAP } from "./ProjectWidgetCard";
+import { AgeChip, AvatarStack, ChecksRing, DiffStat, PrStateTile, RunStrip, type RunState } from "./visuals";
 
 function PrLoadState({ loaded, error, empty }: { loaded: boolean; error: string | null; empty: string }) {
   if (error) return <div className="pd-empty">{error}</div>;
@@ -24,11 +25,10 @@ export function NeedsReviewWidget({ item, expanded }: ProjectWidgetProps) {
 
   return (
     <ProjectWidgetCard
-      item={item}
       icon={Eye}
       title="Needs your review"
       count={queue.length || null}
-      scope={queue.length > 1 && formatAge(now - oldest) !== "now" ? `oldest ${formatAge(now - oldest)}` : null}
+      scope={queue.length > 1 && relativeTimeShort(oldest, now) !== "now" ? `oldest ${relativeTimeShort(oldest, now)}` : null}
       expanded={expanded}
     >
       {shown.length === 0 ? (
@@ -57,9 +57,9 @@ export function NeedsReviewWidget({ item, expanded }: ProjectWidgetProps) {
 
 // ── Pull requests: state tile, the checks ring, and the size of the change ──
 
-export function PullRequestsWidget({ item, preview, expanded }: ProjectWidgetProps) {
+export function PullRequestsWidget({ item, expanded }: ProjectWidgetProps) {
   const { snapshot, actions } = useProjectDashboardData();
-  const [filter, setFilter] = useWidgetSetting<"all" | "mine" | "draft">(item, "filter", "all", preview, expanded);
+  const [filter, setFilter] = useWidgetSetting<"all" | "mine" | "draft">(item, "filter", "all", expanded);
   const open = useMemo(() => snapshot?.prs.open ?? [], [snapshot]);
   const filtered = useMemo(() => {
     if (filter === "mine") return open.filter((pr) => pr.isMine);
@@ -71,7 +71,6 @@ export function PullRequestsWidget({ item, preview, expanded }: ProjectWidgetPro
 
   return (
     <ProjectWidgetCard
-      item={item}
       icon={GitPullRequest}
       title="Pull requests"
       count={open.length || null}
@@ -148,39 +147,73 @@ function commitsOf(runs: readonly BranchWorkflowRun[]): CommitRuns[] {
 const BRANCH_RUNS_LIMIT = 60;
 const COMMITS_SHOWN = 20;
 
-/** The latest runs on the project's default branch, read while the page is in view; main keeps them a minute. */
-function useBranchRuns(branch: string, active: boolean): BranchRunsResult | null {
-  const pin = useAppStore((s) => s.projectBinding);
-  const pinRef = useRef(pin);
-  pinRef.current = pin;
-  const pinKey = pin?.key ?? null;
-  const [result, setResult] = useState<BranchRunsResult | null>(null);
-  const requestRef = useRef(0);
-  useEffect(() => () => {
-    requestRef.current += 1;
-  }, []);
-  const load = useCallback(() => {
-    const read = window.ade?.prs?.getBranchRuns;
-    if (!read) {
-      setResult({ branch, runs: [], unavailableReason: "Runs are unavailable here." });
-      return;
-    }
-    const request = ++requestRef.current;
-    read({ branch, limit: BRANCH_RUNS_LIMIT }, pinRef.current)
-      .then((value) => {
-        if (requestRef.current === request) setResult(value);
-      })
-      .catch((error: unknown) => {
-        if (requestRef.current !== request) return;
-        // A machine on an older DAEX has no such read yet.
-        const old = /unknown|not allowed|unsupported|no handler/i.test(error instanceof Error ? error.message : String(error));
-        setResult((current) => current ?? { branch, runs: [], unavailableReason: old ? "Update DAEX on this project's machine to see its runs." : "GitHub did not return the runs." });
-      });
-  }, [branch]);
-  useEffect(() => setResult(null), [branch, pinKey]);
-  useActiveRefresh(load, active, `${branch}|${pinKey}`);
-  return result;
+/** "Fix": fills the prompt box with a fix request and attaches the failing check. */
+function FixButton({ prompt, context }: { prompt: string; context: DraftContextAttachment }) {
+  const { actions } = useProjectDashboardData();
+  return (
+    <button type="button" className="pd-row-action" onClick={() => actions.fillPrompt(prompt, context)}>
+      Fix
+    </button>
+  );
 }
+
+function WorkflowRow({ name, run, branch }: { name: string; run: BranchWorkflowRun; branch: string }) {
+  const { actions } = useProjectDashboardData();
+  return (
+    <div role="listitem" className="pd-row pdw-check-row">
+      <XCircle size={14} weight="fill" className="pd-tone-danger" aria-label="Failing" />
+      <button type="button" className="pd-row-main pdw-plain" onClick={() => run.htmlUrl && actions.openUrl(run.htmlUrl)}>
+        <span className="pd-row-title">{name}</span>
+        <span className="pdw-sub">
+          <span className="pdw-sub-text">{run.commitTitle ?? run.headSha.slice(0, 7)}</span>
+        </span>
+      </button>
+      <FixButton
+        prompt={`The "${name}" workflow fails on ${branch} (${run.htmlUrl}). Read the failing run, find the cause, and fix it.`}
+        context={{ kind: "ci", label: name, branch, source: run.workflowPath ?? "GitHub Actions", url: run.htmlUrl || undefined }}
+      />
+    </div>
+  );
+}
+
+function PrCheckRow({ pr }: { pr: DashboardPr }) {
+  const { actions } = useProjectDashboardData();
+  return (
+    <div role="listitem" className="pd-row pdw-check-row">
+      <PrStateTile state={pr.state} size={20} />
+      <button type="button" className="pd-row-main pdw-plain" onClick={() => actions.openPr(pr)}>
+        <span className="pd-row-title">{pr.title}</span>
+        <span className="pdw-sub">
+          <span className="pdw-key kit-num">#{pr.number}</span>
+          <span className="pd-tone-danger">Checks failing</span>
+        </span>
+      </button>
+      <FixButton
+        prompt={`Pull request #${pr.number} (${pr.title}) has failing checks. Read the failing checks, find the cause, and fix it.`}
+        context={{ kind: "ci", label: `#${pr.number} checks`, branch: pr.tracked?.headBranch, source: "GitHub checks", url: pr.url ?? undefined }}
+      />
+    </div>
+  );
+}
+
+function CommitRow({ commit, now }: { commit: CommitRuns; now: number }) {
+  const { actions } = useProjectDashboardData();
+  return (
+    <button type="button" role="listitem" className="pd-row pdw-run-line" data-state={commit.state} onClick={() => commit.url && actions.openUrl(commit.url)}>
+      <span className="pdw-run-dot" aria-hidden />
+      <span className="pd-row-main">
+        <span className="pd-row-title">{commit.title}</span>
+        <span className="pdw-sub">
+          <span className="pdw-key kit-num">{commit.sha.slice(0, 7)}</span>
+          <span className="pdw-sub-text">{commit.runs.length === 1 ? commit.runs[0]!.name : `${commit.runs.length} workflows`}</span>
+        </span>
+      </span>
+      <span className="pd-row-ago">{relativeTimeShort(commit.at, now)}</span>
+    </button>
+  );
+}
+
+const COMMIT_STATE_WORD: Record<RunState, string> = { pass: "passed", fail: "failed", running: "running", cancelled: "cancelled" };
 
 type CiRow =
   | { kind: "workflow"; id: string; name: string; run: BranchWorkflowRun }
@@ -190,7 +223,15 @@ type CiRow =
 export function CiHealthWidget({ item, expanded }: ProjectWidgetProps) {
   const { snapshot, actions, active } = useProjectDashboardData();
   const branch = snapshot?.defaultBranch ?? "main";
-  const result = useBranchRuns(branch, active);
+  const read = useCallback(
+    (pin: OpenProjectBinding | null): Promise<BranchRunsResult> => {
+      const getRuns = window.ade?.prs?.getBranchRuns;
+      if (!getRuns) return Promise.resolve({ branch, runs: [], unavailableReason: "Runs are unavailable here." });
+      return getRuns({ branch, limit: BRANCH_RUNS_LIMIT }, pin);
+    },
+    [branch],
+  );
+  const { data: result, failed, retry } = usePinnedActiveRead("ci-health", read, active, branch);
   const runs = useMemo(() => result?.runs ?? [], [result]);
   const commits = useMemo(() => commitsOf(runs).slice(0, COMMITS_SHOWN), [runs]);
   const now = Date.now();
@@ -206,7 +247,7 @@ export function CiHealthWidget({ item, expanded }: ProjectWidgetProps) {
     () => [...commits].reverse().map((commit) => ({
       id: commit.sha,
       state: commit.state,
-      title: `${commit.title} (${commit.runs.length} ${commit.runs.length === 1 ? "run" : "runs"}, ${commit.state === "pass" ? "passed" : commit.state === "fail" ? "failed" : commit.state === "running" ? "running" : "cancelled"})`,
+      title: `${commit.title} (${commit.runs.length} ${commit.runs.length === 1 ? "run" : "runs"}, ${COMMIT_STATE_WORD[commit.state]})`,
       url: commit.url,
     })),
     [commits],
@@ -233,19 +274,12 @@ export function CiHealthWidget({ item, expanded }: ProjectWidgetProps) {
   const failingCount = rows.filter((row) => row.kind !== "commit").length;
   const shown = rows.slice(0, expanded ? rows.length : LIST_RENDER_CAP);
   const tone = rate == null ? "quiet" : rate >= 90 ? "ok" : rate >= 70 ? "warn" : "crit";
+  const unavailable = result?.unavailableReason ?? `No workflow has run on ${branch} yet.`;
 
   return (
-    <ProjectWidgetCard
-      item={item}
-      icon={CheckCircle}
-      title="CI health"
-      scope={<span className="pdw-branch">{branch}</span>}
-      expanded={expanded}
-    >
-      {result == null ? (
-        <div className="pd-empty">Reading the runs on {branch}…</div>
-      ) : commits.length === 0 && failingCount === 0 ? (
-        <div className="pd-empty">{result.unavailableReason ?? `No workflow has run on ${branch} yet.`}</div>
+    <ProjectWidgetCard icon={CheckCircle} title="CI health" scope={<span className="pdw-branch">{branch}</span>} expanded={expanded}>
+      {commits.length === 0 && failingCount === 0 ? (
+        <WidgetReadState data={result} failed={failed} retry={retry} loading={`Reading the runs on ${branch}…`} empty={unavailable} />
       ) : (
         <div className="pdw-checks">
           {commits.length > 0 ? (
@@ -264,7 +298,7 @@ export function CiHealthWidget({ item, expanded }: ProjectWidgetProps) {
                       <span className="pd-tone-warn">{running} running now</span>
                     ) : latest ? (
                       <span>
-                        Last finished {formatAge(now - latest.at)} ago,{" "}
+                        Last finished {relativeTimeShort(latest.at, now)} ago,{" "}
                         <span className={latest.state === "fail" ? "pd-tone-danger" : "pd-tone-ok"}>{latest.state === "fail" ? "failed" : "passed"}</span>
                       </span>
                     ) : null}
@@ -274,7 +308,7 @@ export function CiHealthWidget({ item, expanded }: ProjectWidgetProps) {
               <RunStrip runs={strip} onOpen={actions.openUrl} />
             </>
           ) : (
-            <div className="pdw-checks-note">{result.unavailableReason ?? `No workflow has run on ${branch} yet.`}</div>
+            <div className="pdw-checks-note">{unavailable}</div>
           )}
           {failingCount === 0 && commits.length > 0 ? (
             <div className="pdw-checks-clear">
@@ -282,72 +316,20 @@ export function CiHealthWidget({ item, expanded }: ProjectWidgetProps) {
               Nothing is failing on {branch}.
             </div>
           ) : null}
-          {shown.length === 0 ? null : (
+          {shown.length > 0 ? (
             <WidgetList item={item} expanded={expanded} total={rows.length}>
-              {shown.map((row) =>
-                row.kind === "workflow" ? (
-                  <div key={row.id} role="listitem" className="pd-row pdw-check-row">
-                    <XCircle size={14} weight="fill" className="pd-tone-danger" aria-label="Failing" />
-                    <button type="button" className="pd-row-main pdw-plain" onClick={() => row.run.htmlUrl && actions.openUrl(row.run.htmlUrl)}>
-                      <span className="pd-row-title">{row.name}</span>
-                      <span className="pdw-sub">
-                        <span className="pdw-sub-text">{row.run.commitTitle ?? row.run.headSha.slice(0, 7)}</span>
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      className="pd-row-action"
-                      onClick={() =>
-                        actions.fillPrompt(
-                          `The "${row.name}" workflow fails on ${branch} (${row.run.htmlUrl}). Read the failing run, find the cause, and fix it.`,
-                          { kind: "ci", label: row.name, branch, source: row.run.workflowPath ?? "GitHub Actions", url: row.run.htmlUrl || undefined },
-                        )
-                      }
-                    >
-                      Fix
-                    </button>
-                  </div>
-                ) : row.kind === "commit" ? (
-                  <button key={row.id} type="button" role="listitem" className="pd-row pdw-run-line" data-state={row.commit.state} onClick={() => row.commit.url && actions.openUrl(row.commit.url)}>
-                    <span className="pdw-run-dot" aria-hidden />
-                    <span className="pd-row-main">
-                      <span className="pd-row-title">{row.commit.title}</span>
-                      <span className="pdw-sub">
-                        <span className="pdw-key kit-num">{row.commit.sha.slice(0, 7)}</span>
-                        <span className="pdw-sub-text">
-                          {row.commit.runs.length === 1 ? row.commit.runs[0]!.name : `${row.commit.runs.length} workflows`}
-                        </span>
-                      </span>
-                    </span>
-                    <span className="pd-row-ago">{formatAge(now - row.commit.at)}</span>
-                  </button>
-                ) : (
-                  <div key={row.id} role="listitem" className="pd-row pdw-check-row">
-                    <PrStateTile state={row.pr.state} size={20} />
-                    <button type="button" className="pd-row-main pdw-plain" onClick={() => actions.openPr(row.pr)}>
-                      <span className="pd-row-title">{row.pr.title}</span>
-                      <span className="pdw-sub">
-                        <span className="pdw-key kit-num">#{row.pr.number}</span>
-                        <span className="pd-tone-danger">Checks failing</span>
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      className="pd-row-action"
-                      onClick={() =>
-                        actions.fillPrompt(
-                          `Pull request #${row.pr.number} (${row.pr.title}) has failing checks. Read the failing checks, find the cause, and fix it.`,
-                          { kind: "ci", label: `#${row.pr.number} checks`, branch: row.pr.tracked?.headBranch, source: "GitHub checks", url: row.pr.url ?? undefined },
-                        )
-                      }
-                    >
-                      Fix
-                    </button>
-                  </div>
-                ),
-              )}
+              {shown.map((row) => {
+                switch (row.kind) {
+                  case "workflow":
+                    return <WorkflowRow key={row.id} name={row.name} run={row.run} branch={branch} />;
+                  case "pr":
+                    return <PrCheckRow key={row.id} pr={row.pr} />;
+                  case "commit":
+                    return <CommitRow key={row.id} commit={row.commit} now={now} />;
+                }
+              })}
             </WidgetList>
-          )}
+          ) : null}
         </div>
       )}
     </ProjectWidgetCard>

@@ -40,7 +40,12 @@ export const PROJECT_WIDGET_CATEGORIES: ReadonlyArray<{ id: ProjectWidgetCategor
 /** The words people see for the Home grid's size classes. */
 export const SIZE_LABEL: Record<HomeSizeClass, string> = { compact: "Small", regular: "Medium", large: "Large" };
 
-export type DataDomain = "lanes" | "chats" | "prs" | "issues" | "ci" | "scouts" | "running" | "proof" | "usage" | "machines" | "feed";
+/**
+ * The page-level reads a widget needs. Lanes and chats are always in memory;
+ * widgets with reads of their own (CI runs, scouts, servers, proof, machine
+ * load) make them themselves, so they list none here.
+ */
+export type DataDomain = "prs" | "usage" | "issues" | "feed";
 
 export type ProjectWidgetMeta = WidgetShape & {
   type: ProjectWidgetType;
@@ -48,7 +53,7 @@ export type ProjectWidgetMeta = WidgetShape & {
   description: string;
   category: ProjectWidgetCategory;
   icon: Icon;
-  /** Data the widget reads; a domain no widget on the page needs is never fetched. */
+  /** Page-level reads the widget needs; one no widget on the page needs is not made. */
   dataDomains: readonly DataDomain[];
 };
 
@@ -93,21 +98,21 @@ export const PROJECT_WIDGET_CATALOG: Record<ProjectWidgetType, ProjectWidgetMeta
     description: "Chats running or waiting on you.",
     category: "code",
     icon: Pulse,
-    dataDomains: ["chats"],
+    dataDomains: [],
   }),
   lanes: widget("lanes", LIST, {
     title: "Lanes",
     description: "What is happening in each lane: its chat, its pull request, and work not saved yet.",
     category: "code",
     icon: GitBranch,
-    dataDomains: ["lanes", "chats", "prs"],
+    dataDomains: ["prs"],
   }),
   issues: widget("issues", LIST, {
     title: "Issues",
     description: "Linear, GitHub, and Jira issues, without duplicates.",
     category: "code",
     icon: ListChecks,
-    dataDomains: ["issues", "lanes"],
+    dataDomains: ["issues"],
   }),
   "needs-review": widget("needs-review", LIST, {
     title: "Needs your review",
@@ -128,35 +133,35 @@ export const PROJECT_WIDGET_CATALOG: Record<ProjectWidgetType, ProjectWidgetMeta
     description: "Recent runs on main, the workflows failing now, and your pull requests with failing checks.",
     category: "reviews",
     icon: CheckCircle,
-    dataDomains: ["ci", "prs"],
+    dataDomains: ["prs"],
   }),
   scouts: widget("scouts", LIST, {
     title: "Scouts",
     description: "This project's scouts: working, waiting on you, or done.",
     category: "ops",
     icon: Robot,
-    dataDomains: ["scouts"],
+    dataDomains: [],
   }),
   "running-here": widget("running-here", LIST, {
     title: "Running here",
     description: "Dev servers, previews, and simulators.",
     category: "ops",
     icon: TerminalWindow,
-    dataDomains: ["running"],
+    dataDomains: [],
   }),
   "machine-health": widget("machine-health", LIST, {
     title: "Machine health",
     description: "Load, memory and disk of each machine with this project.",
     category: "ops",
     icon: Cpu,
-    dataDomains: ["machines"],
+    dataDomains: [],
   }),
   "latest-proof": widget("latest-proof", WIDE, {
     title: "Latest proof",
     description: "Newest screenshots and recordings from chats.",
     category: "ops",
     icon: Camera,
-    dataDomains: ["proof"],
+    dataDomains: [],
   }),
   feed: widget("feed", LIST, {
     title: "Feed",
@@ -177,7 +182,7 @@ export const PROJECT_WIDGET_CATALOG: Record<ProjectWidgetType, ProjectWidgetMeta
     description: "Pull requests merged since Monday, and the lines they changed.",
     category: "insights",
     icon: RocketLaunch,
-    dataDomains: ["prs", "usage"],
+    dataDomains: ["prs"],
   }),
   contributions: widget("contributions", WIDE, {
     title: "Contributions",
@@ -188,22 +193,6 @@ export const PROJECT_WIDGET_CATALOG: Record<ProjectWidgetType, ProjectWidgetMeta
   }),
 };
 
-export const PROJECT_GALLERY_ORDER: readonly ProjectWidgetType[] = [
-  "working-now",
-  "lanes",
-  "issues",
-  "needs-review",
-  "pull-requests",
-  "ci-health",
-  "scouts",
-  "running-here",
-  "machine-health",
-  "latest-proof",
-  "feed",
-  "activity-usage",
-  "shipped-week",
-  "contributions",
-];
 
 export function projectWidgetShape(type: ProjectWidgetType): WidgetShape {
   return PROJECT_WIDGET_CATALOG[type];

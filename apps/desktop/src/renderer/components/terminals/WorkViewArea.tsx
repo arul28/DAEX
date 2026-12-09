@@ -1588,7 +1588,7 @@ export function WorkViewArea({
           }
           onSelectSessionId={onSelectItem}
           onSelectLaneId={onGoToLane}
-          renderStartSurface={({ aboveComposer }) => (
+          renderStartSurface={({ aboveComposer, inline }) => (
             <WorkStartSurface
               draftKind={draftKind}
               draftLaneId={draftLaneId}
@@ -1609,6 +1609,7 @@ export function WorkViewArea({
               suppressDraftLaunchNavigation={suppressDraftLaunchNavigation}
               composerHandleRef={draftBoxRef}
               aboveComposer={aboveComposer}
+              inline={inline}
             />
           )}
         />

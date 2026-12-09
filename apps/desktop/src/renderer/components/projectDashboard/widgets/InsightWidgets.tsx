@@ -1,5 +1,6 @@
 import { useMemo } from "react";
 import { ChartBar, CheckCircle, ClockCounterClockwise, GitMerge, RocketLaunch, SquaresFour, WarningCircle, XCircle, type Icon } from "@phosphor-icons/react";
+import { relativeTimeShort, startOfLocalWeek } from "../../home/widgets/widgetHooks";
 import { formatCompact } from "../../../lib/format";
 import { localDayKey } from "../../../lib/localDay";
 import ContributionSkyline, { type ContributionDay } from "../../ui/ContributionSkyline";
@@ -7,7 +8,6 @@ import { openAttentionItem } from "../../projects/ProjectWelcomeSidePanels";
 import type { HomeFeedEvent, HomeFeedKind } from "../../home/homeFeed";
 import { useProjectDashboardData, type DashboardUsageDay } from "../projectDashboardData";
 import { ProjectWidgetCard, useProjectWidgetPreview, type ProjectWidgetProps, WidgetList, LIST_RENDER_CAP } from "./ProjectWidgetCard";
-import { formatAge } from "./visuals";
 
 /** The last `count` calendar days, oldest first, with empty days filled in. */
 function lastDays(days: readonly DashboardUsageDay[], count: number): DashboardUsageDay[] {
@@ -27,13 +27,14 @@ function shortDate(key: string): string {
   return new Date(y, (m ?? 1) - 1, d ?? 1).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }
 
-function UsageLoad({ usage }: { usage: DashboardUsageDay[] | null }) {
+function UsageLoad({ usage, failed }: { usage: DashboardUsageDay[] | null; failed: boolean }) {
+  if (failed && usage == null) return <div className="pd-empty">Could not read this project's activity.</div>;
   return <div className="pd-empty">{usage == null ? "Reading this project's activity…" : "No activity in this project yet."}</div>;
 }
 
 // ── Activity and usage: two weeks of tokens as bars, with the totals above ──
 
-export function ActivityUsageWidget({ item, expanded }: ProjectWidgetProps) {
+export function ActivityUsageWidget({ expanded }: ProjectWidgetProps) {
   const { snapshot } = useProjectDashboardData();
   const usage = snapshot?.usage ?? null;
   const days = useMemo(() => lastDays(usage ?? [], 14), [usage]);
@@ -42,9 +43,9 @@ export function ActivityUsageWidget({ item, expanded }: ProjectWidgetProps) {
   const any = totals.tokens > 0 || totals.sessions > 0;
 
   return (
-    <ProjectWidgetCard item={item} icon={ChartBar} title="Activity and usage" scope="14 days" expanded={expanded}>
+    <ProjectWidgetCard icon={ChartBar} title="Activity and usage" scope="14 days" expanded={expanded}>
       {!any ? (
-        <UsageLoad usage={usage} />
+        <UsageLoad usage={usage} failed={snapshot?.usageFailed ?? false} />
       ) : (
         <div className="pdw-usage">
           <div className="pdw-stats">
@@ -92,12 +93,7 @@ const WEEKDAYS = ["M", "T", "W", "T", "F", "S", "S"];
 export function ShippedWeekWidget({ item, expanded }: ProjectWidgetProps) {
   const { snapshot, actions, minute } = useProjectDashboardData();
   // Moves on with the minute clock, so a page left open over Sunday night rolls to the new week.
-  const weekStart = useMemo(() => {
-    const now = new Date(minute * 60_000);
-    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    start.setDate(start.getDate() - ((start.getDay() + 6) % 7));
-    return start.getTime();
-  }, [minute]);
+  const weekStart = useMemo(() => startOfLocalWeek(new Date(minute * 60_000)).getTime(), [minute]);
   const merges = useMemo(
     () => (snapshot?.prs.merged ?? []).filter((pr) => (pr.mergedAt ?? 0) >= weekStart).sort((a, b) => (b.mergedAt ?? 0) - (a.mergedAt ?? 0)),
     [snapshot, weekStart],
@@ -113,7 +109,7 @@ export function ShippedWeekWidget({ item, expanded }: ProjectWidgetProps) {
   const shown = merges.slice(0, expanded ? merges.length : LIST_RENDER_CAP);
 
   return (
-    <ProjectWidgetCard item={item} icon={RocketLaunch} title="Shipped this week" expanded={expanded}>
+    <ProjectWidgetCard icon={RocketLaunch} title="Shipped this week" expanded={expanded}>
       <div className="pdw-shipped">
         <div className="pdw-shipped-top">
           <span className="pdw-shipped-big kit-num">{merges.length}</span>
@@ -142,7 +138,7 @@ export function ShippedWeekWidget({ item, expanded }: ProjectWidgetProps) {
               <button key={pr.id} type="button" role="listitem" className="pd-row pdw-merge-row" onClick={() => actions.openPr(pr)}>
                 <GitMerge size={13} className="pdw-merged-icon" aria-hidden />
                 <span className="pd-row-title">{pr.title}</span>
-                <span className="pd-row-ago">{formatAge(Date.now() - (pr.mergedAt ?? Date.now()))}</span>
+                <span className="pd-row-ago">{relativeTimeShort(pr.mergedAt ?? Date.now())}</span>
               </button>
             ))}
           </WidgetList>
@@ -176,7 +172,7 @@ export function FeedWidget({ item, expanded }: ProjectWidgetProps) {
   };
 
   return (
-    <ProjectWidgetCard item={item} icon={ClockCounterClockwise} title="Feed" count={events.length || null} expanded={expanded}>
+    <ProjectWidgetCard icon={ClockCounterClockwise} title="Feed" count={events.length || null} expanded={expanded}>
       {shown.length === 0 ? (
         <div className="pd-empty">Nothing has happened here yet.</div>
       ) : (
@@ -196,7 +192,7 @@ export function FeedWidget({ item, expanded }: ProjectWidgetProps) {
                     {event.detail ? <span className="pdw-sub-text">{event.detail.split(" · ").filter((part) => part !== snapshot?.projectName).join(" · ")}</span> : null}
                   </div>
                 </div>
-                <span className="pd-row-ago">{formatAge(now - event.at)}</span>
+                <span className="pd-row-ago">{relativeTimeShort(event.at, now)}</span>
               </button>
             );
           })}
@@ -208,7 +204,7 @@ export function FeedWidget({ item, expanded }: ProjectWidgetProps) {
 
 // ── Contributions: this project's days as the app's contribution skyline ──
 
-export function ContributionsWidget({ item, expanded }: ProjectWidgetProps) {
+export function ContributionsWidget({ expanded }: ProjectWidgetProps) {
   const { snapshot, active } = useProjectDashboardData();
   const inPreview = useProjectWidgetPreview();
   const usage = snapshot?.usage ?? null;
@@ -226,9 +222,9 @@ export function ContributionsWidget({ item, expanded }: ProjectWidgetProps) {
   const any = data.some((day) => day.count > 0);
 
   return (
-    <ProjectWidgetCard item={item} icon={SquaresFour} title="Contributions" scope="this project" expanded={expanded}>
+    <ProjectWidgetCard icon={SquaresFour} title="Contributions" scope="this project" expanded={expanded}>
       {!any ? (
-        <UsageLoad usage={usage} />
+        <UsageLoad usage={usage} failed={snapshot?.usageFailed ?? false} />
       ) : (
         <div className="pdw-contrib">
           <ContributionSkyline data={data} defaultView={inPreview ? "2d" : "3d"} showToggle={!inPreview} unit="contribution" maxWeeks={expanded ? 53 : 30} orbit={!inPreview} paused={!active} />

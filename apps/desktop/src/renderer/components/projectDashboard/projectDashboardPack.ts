@@ -22,7 +22,7 @@ export function projectGridMetrics(width: number, height: number): GridMetrics {
 }
 
 /** The Home engine reads widget types as its own; the project catalog answers for them. */
-export const projectShapeOf = (type: HomeWidgetType) => projectWidgetShape(type as unknown as ProjectWidgetType);
+const projectShapeOf = (type: HomeWidgetType) => projectWidgetShape(type as unknown as ProjectWidgetType);
 
 export function packProjectWidgets(items: readonly ProjectWidgetItem[], metrics: GridMetrics): PackResult {
   return fillTrailing(packLayout(layoutCells(asHomeItems(items)), metrics, projectShapeOf));
@@ -80,15 +80,17 @@ function fillTrailing(result: PackResult): PackResult {
 }
 
 /** Room the "N hidden" line takes under the grid when some widgets have no room. */
-export const HIDDEN_NOTE_PX = 26;
+const HIDDEN_NOTE_PX = 26;
 
 /**
  * Packs for the page's box. When widgets have no room, it packs again with
  * room for the "N hidden" line, so the line never sits on a card. (Less room
  * never shows more widgets, so the second pack still hides some.)
  */
-export function packForBox(items: readonly ProjectWidgetItem[], width: number, height: number): PackResult {
-  const full = packProjectWidgets(items, projectGridMetrics(width, height));
-  if (full.hidden.length === 0) return full;
-  return packProjectWidgets(items, projectGridMetrics(width, Math.max(1, height - HIDDEN_NOTE_PX)));
+export function packForBox(items: readonly ProjectWidgetItem[], width: number, height: number): { result: PackResult; metrics: GridMetrics } {
+  const metrics = projectGridMetrics(width, height);
+  const full = packProjectWidgets(items, metrics);
+  if (full.hidden.length === 0) return { result: full, metrics };
+  const tighter = projectGridMetrics(width, Math.max(1, height - HIDDEN_NOTE_PX));
+  return { result: packProjectWidgets(items, tighter), metrics: tighter };
 }

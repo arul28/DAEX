@@ -1125,6 +1125,16 @@ export type GetBranchRunsArgs = {
   limit?: number;
 };
 
+/** Reads `prs.getBranchRuns` arguments from an untrusted payload (a remote command): unknown fields drop out. */
+export function readBranchRunsArgs(payload: unknown): GetBranchRunsArgs {
+  if (!payload || typeof payload !== "object") return {};
+  const raw = payload as Record<string, unknown>;
+  return {
+    ...(typeof raw.branch === "string" ? { branch: raw.branch } : {}),
+    ...(typeof raw.limit === "number" && Number.isFinite(raw.limit) ? { limit: raw.limit } : {}),
+  };
+}
+
 export type BranchWorkflowRun = {
   id: number;
   /** The workflow's name ("CI", "Release"). */

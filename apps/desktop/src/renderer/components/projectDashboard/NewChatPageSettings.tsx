@@ -62,23 +62,13 @@ export function NewChatPageSettings() {
   const { hasProject, machineId, projectKey, projectName } = useActiveDashboardScope();
   const activateScope = useProjectDashboardStore((s) => s.activateScope);
   const config = useProjectDashboardStore((s) => s.config);
-  const setStyle = useProjectDashboardStore((s) => s.setStyle);
-  const setPromptPlacement = useProjectDashboardStore((s) => s.setPromptPlacement);
+  const setLayout = useProjectDashboardStore((s) => s.setLayout);
 
   useEffect(() => {
     if (hasProject) activateScope(machineId, projectKey, projectName);
   }, [hasProject, activateScope, machineId, projectKey, projectName]);
 
   const current: Layout = config.style === "focus" ? "focus" : config.promptPlacement;
-  const choose = (layout: Layout) => {
-    if (layout === "focus") {
-      setStyle("focus");
-      return;
-    }
-    setStyle("widgets");
-    setPromptPlacement(layout);
-  };
-
   if (!hasProject) {
     return <p className="ncp-empty">Open a project to change its new chat page.</p>;
   }
@@ -96,7 +86,7 @@ export function NewChatPageSettings() {
               aria-checked={active}
               className="ade-ap-choice"
               data-active={active}
-              onClick={() => choose(id)}
+              onClick={() => setLayout(id)}
             >
               <LayoutArt layout={id} />
               <div className="ade-ap-choice-foot">

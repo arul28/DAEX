@@ -1,4 +1,5 @@
 import { selectActiveProjectStateKey, useAppStore } from "../../state/appStore";
+import { THIS_MACHINE_SCOPE } from "./projectDashboardLayout";
 
 export type ActiveDashboardScope = {
   /** "this-mac", or the remote machine's target id. */
@@ -19,11 +20,10 @@ export function useActiveDashboardScope(): ActiveDashboardScope {
   const project = useAppStore((s) => s.project);
   const projectBinding = useAppStore((s) => s.projectBinding);
   const stateKey = useAppStore(selectActiveProjectStateKey);
-  const rawName = project?.displayName || "Project";
   return {
-    machineId: projectBinding?.kind === "remote" ? projectBinding.targetId : "this-mac",
+    machineId: projectBinding?.kind === "remote" ? projectBinding.targetId : THIS_MACHINE_SCOPE,
     projectKey: stateKey ?? project?.rootPath ?? "default",
-    projectName: rawName === "Browser Preview" ? "DAEX Desktop" : rawName,
+    projectName: project?.displayName || "Project",
     // GitHub reads take a bare branch name: "origin/main" and "refs/heads/main" are "main".
     defaultBranch: (project?.baseRef || "main").replace(/^refs\/heads\//, "").replace(/^(?:refs\/remotes\/)?origin\//, "") || "main",
     rootPath: project?.rootPath ?? null,

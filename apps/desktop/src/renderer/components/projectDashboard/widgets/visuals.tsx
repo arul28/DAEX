@@ -1,6 +1,8 @@
 import { memo } from "react";
 import { Check, Cloud, Desktop, GitMerge, GitPullRequest, Laptop, X } from "@phosphor-icons/react";
 import { PrAgentAvatar } from "../../prs/shared/PrAgentAvatar";
+import { relativeTimeShort } from "../../home/widgets/widgetHooks";
+import { formatCompact } from "../../../lib/format";
 
 /**
  * Small pictures the project widgets share, so each widget can show its
@@ -104,7 +106,7 @@ export function DiffStat({ additions, deletions, numbers = true }: { additions: 
     <span className="pdv-diff" title={`+${additions} −${deletions}`}>
       {numbers ? (
         <span className="pdv-diff-num kit-num">
-          <i>+{formatShort(additions)}</i> <b>−{formatShort(deletions)}</b>
+          <i>+{formatCompact(additions)}</i> <b>−{formatCompact(deletions)}</b>
         </span>
       ) : null}
       <span className="pdv-diff-blocks" aria-hidden>
@@ -116,11 +118,6 @@ export function DiffStat({ additions, deletions, numbers = true }: { additions: 
   );
 }
 
-function formatShort(n: number): string {
-  if (n >= 10_000) return `${Math.round(n / 1000)}k`;
-  if (n >= 1_000) return `${(n / 1000).toFixed(1)}k`;
-  return String(n);
-}
 
 // ── people ──
 
@@ -155,21 +152,11 @@ export function AgeChip({ since, now = Date.now() }: { since: number; now?: numb
   const tone = hours >= 72 ? "crit" : hours >= 24 ? "warn" : "quiet";
   return (
     <span className="pdv-age kit-num" data-tone={tone} title={new Date(since).toLocaleString()}>
-      {formatAge(now - since)}
+      {relativeTimeShort(since, now)}
     </span>
   );
 }
 
-export function formatAge(ms: number): string {
-  const minutes = Math.max(0, Math.round(ms / 60_000));
-  if (minutes < 1) return "now";
-  if (minutes < 60) return `${minutes}m`;
-  const hours = Math.round(minutes / 60);
-  if (hours < 24) return `${hours}h`;
-  const days = Math.round(hours / 24);
-  if (days < 30) return `${days}d`;
-  return `${Math.round(days / 30)}mo`;
-}
 
 // ── machines ──
 

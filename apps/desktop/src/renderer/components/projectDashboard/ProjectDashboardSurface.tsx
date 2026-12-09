@@ -2,19 +2,20 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type
 import { useNavigate } from "react-router-dom";
 import { GitBranch, SlidersHorizontal, X, XCircle } from "@phosphor-icons/react";
 import type { LaneSummary } from "../../../shared/types";
-import { rootAppStoreApi, useAppStore } from "../../state/appStore";
+import { useAppStore } from "../../state/appStore";
 import { useProjectLogo } from "./useProjectLogo";
 import { useActiveDashboardScope } from "./useActiveDashboardScope";
-import { noteComposerTypingActivity, subscribeComposerTypingActivity } from "../../lib/composerTypingActivity";
+import { subscribeComposerTypingActivity } from "../../lib/composerTypingActivity";
+import { openLaneInLanesTabPath, openLaneOnMachinePath } from "../../lib/laneNavigation";
 import { openExternalUrl } from "../../lib/openExternal";
 import { findBundledScene, readScreenPixels, sceneSrcForScreen } from "../../scene/sceneLibrary";
 import { Dialog } from "../ui/dialog";
 import type { AgentChatPaneComposerHandle } from "../chat/AgentChatPane";
 import {
+  PROJECT_WIDGET_TYPES,
   isStockFocusConfig,
   useProjectDashboardStore,
   type DraftContextAttachment,
-  type ProjectDashboardConfig,
   type ProjectWidgetItem,
 } from "./projectDashboardLayout";
 import {
@@ -25,7 +26,7 @@ import {
   type ProjectDashboardSnapshot,
   type ProjectHomeIssue,
 } from "./projectDashboardData";
-import { PROJECT_GALLERY_ORDER, PROJECT_WIDGET_CATALOG } from "./projectWidgetCatalog";
+import { PROJECT_WIDGET_CATALOG } from "./projectWidgetCatalog";
 import "./projectDashboard.css";
 
 // Focus (the default) loads none of these until widgets are on or edit mode opens.
@@ -36,7 +37,7 @@ const ProjectWidgetRenderer = lazy(() => import("./projectWidgetRegistry").then(
 
 const TYPING_QUIET_RELEASE_MS = 1_650;
 /** Every widget once, so the gallery's previews have their data. */
-const GALLERY_ITEMS: ProjectWidgetItem[] = PROJECT_GALLERY_ORDER.map((type) => ({ id: `gallery-${type}`, type, size: "s" }));
+const GALLERY_ITEMS: ProjectWidgetItem[] = PROJECT_WIDGET_TYPES.map((type) => ({ id: `gallery-${type}`, type, size: "s" }));
 
 function buildProjectStatusLine(snapshot: ProjectDashboardSnapshot | null): string | null {
   if (!snapshot) return null;
@@ -65,7 +66,8 @@ export type ProjectDashboardSurfaceProps = {
   draftBoxRef: RefObject<AgentChatPaneComposerHandle | null>;
   backdrop: ReactNode;
   startSwitch: ReactNode;
-  renderStartSurface: (opts: { aboveComposer?: ReactNode }) => ReactNode;
+  /** `inline`: the composer sits in the page's flow, sized to its content (the widgets layouts). */
+  renderStartSurface: (opts: { aboveComposer?: ReactNode; inline?: boolean }) => ReactNode;
   onSelectSessionId?: (sessionId: string) => void;
   onSelectLaneId?: (laneId: string) => void;
 };
@@ -119,6 +121,12 @@ export function ProjectDashboardSurface({
   // Data stays loaded while widgets are on; live updates run only while the page is in view.
   const dataEnabled = widgetsOn || galleryOpen;
 
+  // The attached check belongs to this draft: once the page leaves view (the
+  // draft was sent, or another chat opened), it goes with it.
+  useEffect(() => {
+    if (!pageActive) setDraftContext(null);
+  }, [pageActive, setDraftContext]);
+
   useEffect(() => {
     if (!editing) {
       setSettingsOpen(false);
@@ -152,24 +160,6 @@ export function ProjectDashboardSurface({
     };
   }, [pageActive, widgetsOn, editing, clearTypingQuiet]);
 
-  // A handle for the browser demo's screenshots; never in the packaged app.
-  useEffect(() => {
-    if (!pageActive || !(import.meta.env.DEV || import.meta.env.MODE === "demo")) return undefined;
-    const api = {
-      getConfig: (): ProjectDashboardConfig => useProjectDashboardStore.getState().config,
-      setConfig: (next: ProjectDashboardConfig) => useProjectDashboardStore.getState().replaceConfig(next),
-      setEditing: (next: boolean) => useProjectDashboardStore.getState().setEditing(next),
-      setExpandedWidgetId: (id: string | null) => useProjectDashboardStore.getState().setExpandedWidgetId(id),
-      openGallery: (next: boolean) => setGalleryOpen(next),
-      openSettings: (next: boolean) => setSettingsOpen(next),
-      switchProject: (rootPath: string) => rootAppStoreApi.getState().switchProjectToPath(rootPath, { skipWorktreeGate: true }),
-    };
-    (window as unknown as Record<string, unknown>).__daexProjectDashboard = api;
-    return () => {
-      const win = window as unknown as Record<string, unknown>;
-      if (win.__daexProjectDashboard === api) delete win.__daexProjectDashboard;
-    };
-  }, [pageActive]);
 
   const fillPrompt = useCallback(
     (text: string, context?: DraftContextAttachment | null) => {
@@ -185,9 +175,12 @@ export function ProjectDashboardSurface({
         if (pr.tracked || !pr.url) navigate("/prs");
         else openExternalUrl(pr.url);
       },
-      openLane: (laneId: string) => {
-        onSelectLaneId?.(laneId);
-        navigate("/lanes");
+      // A lane on another machine opens on that machine's slot; the Work page's
+      // handler opens a lane here; with neither, the Lanes tab itself.
+      openLane: (laneId: string, machineId?: string | null) => {
+        if (machineId) navigate(openLaneOnMachinePath(laneId, machineId));
+        else if (onSelectLaneId) onSelectLaneId(laneId);
+        else navigate(openLaneInLanesTabPath(laneId));
       },
       openChat: (sessionId: string) => {
         if (onSelectSessionId) onSelectSessionId(sessionId);
@@ -292,13 +285,11 @@ export function ProjectDashboardSurface({
     <div
       className="pd-prompt"
       data-project-dashboard-prompt=""
-      data-in-flow={widgetsOn ? "true" : undefined}
-      onInputCapture={noteComposerTypingActivity}
       onBlurCapture={clearTypingQuiet}
     >
       {switchAtPrompt ? switchNode : null}
       <div className="pd-prompt-box" data-start-content="">
-        {renderStartSurface({ aboveComposer: draftContextNode ?? undefined })}
+        {renderStartSurface({ aboveComposer: draftContextNode ?? undefined, inline: widgetsOn })}
       </div>
     </div>
   );

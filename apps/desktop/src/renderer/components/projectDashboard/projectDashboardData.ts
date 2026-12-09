@@ -1,4 +1,4 @@
-import { createContext, createElement, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, createElement, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type {
   AdeUsageDailyPoint,
   AdeUsageStats,
@@ -10,7 +10,12 @@ import type {
 } from "../../../shared/types";
 import { laneDisplayName, sessionLaneDisplayName } from "../../../shared/laneDisplayName";
 import { providerFromChatToolType } from "../../lib/sessions";
+import { arePathsEqual } from "../../lib/pathUtils";
 import { canonicalInputFromSummary, sessionNeedsYou, sessionStatusBucket } from "../../lib/terminalAttention";
+import { captureError } from "../../../shared/sentry/capture";
+import { isWindowFocused, subscribeWindowFocus } from "../../lib/windowFocus";
+import { isReadStillOwned, useAccountOwnedReadEpoch } from "../../state/accountOwnedCaches";
+import { accountReadStamp } from "../../state/accountScopedStorage";
 import { useActivityStore } from "../../state/activityStore";
 import { useAppStore, useRootAppStore, type CrossMachineMachineLanes } from "../../state/appStore";
 import { feedFromAttention, feedFromProjectPrs, mergeFeed, type HomeFeedEvent } from "../home/homeFeed";
@@ -34,14 +39,13 @@ import type { ChecksSummary, MachineKind, PrVisualState } from "./widgets/visual
  * a timer: the loaders reload on their own change events.
  */
 
-// ── PR #2913 Issue Deduplication (reused verbatim in shape) ─────────
+// ── Issues across machines (the merge from #2913) ─────────────────
 
-export type ProjectHomeReport = {
+/** One machine's copy of the project: its lanes, and the PRs it tracks. */
+type ProjectHomeReport = {
   pin: OpenProjectBinding;
-  lanes: LaneSummary[] | null;
-  chats: null;
-  prs: PrSummary[] | null;
-  asOf: number;
+  lanes: readonly LaneSummary[];
+  prs: readonly PrSummary[];
 };
 
 export type SourceIssue = {
@@ -56,16 +60,12 @@ export type SourceIssue = {
   /** Linear priority: 0 none, 1 urgent … 4 low. */
   priority: number;
   completed: boolean;
-  assignee: string | null;
-  isMine?: boolean;
-  tags?: string[];
   due?: string | null;
-  workspace: string;
   updatedAt: string;
 };
 
-export type IssueLaneLink = { lane: LaneSummary; pin: OpenProjectBinding; machineId: string; key: string };
-export type ProjectHomeIssue = SourceIssue & { lanes: IssueLaneLink[]; prs: PrSummary[] };
+/** An issue, once for every tracker it appears in, with the lanes (on any machine) and PRs linked to it. */
+export type ProjectHomeIssue = SourceIssue & { lanes: LaneSummary[]; prs: PrSummary[] };
 
 function laneIssues(lane: LaneSummary): SourceIssue[] {
   const linear = [...(lane.linearIssue ? [lane.linearIssue] : []), ...(lane.linearIssueLinks ?? []).map(({ issue }) => issue)];
@@ -80,13 +80,11 @@ function laneIssues(lane: LaneSummary): SourceIssue[] {
       stateType: issue.stateType,
       priority: typeof issue.priority === "number" ? issue.priority : 0,
       completed: issue.stateType === "completed" || issue.stateType === "canceled",
-      assignee: issue.assigneeName,
       due: typeof issue.dueDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(issue.dueDate)
         ? issue.dueDate
         : issue.dueDate === null
           ? null
           : undefined,
-      workspace: `Linear / ${issue.teamName ?? issue.teamKey}${issue.projectName ? ` / ${issue.projectName}` : ""}`,
       updatedAt: issue.updatedAt,
     })),
     ...(lane.githubIssueLinks ?? []).map(({ issue }): SourceIssue => ({
@@ -99,8 +97,6 @@ function laneIssues(lane: LaneSummary): SourceIssue[] {
       stateType: issue.state === "open" ? "unstarted" : "completed",
       priority: 0,
       completed: issue.state === "closed",
-      assignee: issue.assignees.join(", ") || null,
-      workspace: `GitHub / ${issue.owner}/${issue.repo}`,
       updatedAt: issue.updatedAt,
     })),
     ...(lane.jiraIssueLinks ?? []).map(({ issue }): SourceIssue => ({
@@ -113,36 +109,26 @@ function laneIssues(lane: LaneSummary): SourceIssue[] {
       stateType: issue.statusCategory === "done" ? "completed" : issue.statusCategory === "indeterminate" ? "started" : "unstarted",
       priority: 0,
       completed: issue.statusCategory === "done",
-      assignee: issue.assigneeName,
-      workspace: `Jira / ${issue.projectKey}`,
       updatedAt: issue.updatedAt,
     })),
   ];
 }
 
-export function mergeProjectHomeIssues(
-  reports: readonly ProjectHomeReport[],
-  machineFor: (pin: OpenProjectBinding) => string,
-  extraIssues: readonly SourceIssue[] = [],
-): ProjectHomeIssue[] {
-  const rows = new Map<string, { issue: SourceIssue; lanes: Map<string, IssueLaneLink>; prs: Map<string, PrSummary> }>();
-  for (const extra of extraIssues) {
-    rows.set(extra.key, { issue: extra, lanes: new Map(), prs: new Map() });
-  }
+function mergeProjectHomeIssues(reports: readonly ProjectHomeReport[]): ProjectHomeIssue[] {
+  const rows = new Map<string, { issue: SourceIssue; lanes: Map<string, LaneSummary>; prs: Map<string, PrSummary> }>();
   for (const { pin, lanes, prs } of reports) {
-    const machineId = machineFor(pin);
     const byLane = new Map<string, PrSummary[]>();
-    for (const pr of prs ?? []) {
+    for (const pr of prs) {
       const matched = byLane.get(pr.laneId);
       if (matched) matched.push(pr);
       else byLane.set(pr.laneId, [pr]);
     }
-    for (const lane of lanes ?? []) {
+    for (const lane of lanes) {
       const key = `${pin.key}:${lane.id}`;
       for (const issue of laneIssues(lane)) {
         const found = rows.get(issue.key) ?? { issue, lanes: new Map(), prs: new Map() };
         if (issue.updatedAt > found.issue.updatedAt) found.issue = { ...found.issue, ...issue };
-        found.lanes.set(key, { lane, pin, machineId, key });
+        found.lanes.set(key, lane);
         for (const pr of byLane.get(lane.id) ?? []) {
           const previous = found.prs.get(pr.githubUrl);
           if (!previous || pr.updatedAt > previous.updatedAt) found.prs.set(pr.githubUrl, pr);
@@ -155,8 +141,6 @@ export function mergeProjectHomeIssues(
     .map(({ issue, lanes, prs }) => ({ ...issue, lanes: [...lanes.values()], prs: [...prs.values()] }))
     .sort((a, b) => Number(a.completed) - Number(b.completed) || (a.due ?? "9999").localeCompare(b.due ?? "9999") || a.label.localeCompare(b.label));
 }
-
-// ── Dashboard View Models ───────────────────────────────────────────
 
 // ── View models ─────────────────────────────────────────────────────
 
@@ -174,7 +158,6 @@ export type DashboardChat = {
   lastActivityAt: number;
   /** When the chat started: the stable sort key, so rows do not jump while a chat prints. */
   startedAt: number;
-  preview: string | null;
   /** True for a chat on this machine (it opens in place). */
   local: boolean;
 };
@@ -188,7 +171,6 @@ export type DashboardPr = {
   isMine: boolean;
   checks: ChecksSummary | null;
   checksStatus: "passing" | "failing" | "pending" | "none";
-  reviewStatus: "none" | "requested" | "approved" | "changes_requested";
   additions: number | null;
   deletions: number | null;
   updatedAt: number;
@@ -215,6 +197,10 @@ export type DashboardLane = {
   primary: boolean;
   lastCommitAt: number | null;
   local: boolean;
+  /** The cross-machine slot of a lane on another machine, for its Lanes tab link; null on the tab's own machine. */
+  machineId: string | null;
+  /** The stored name, to match the pull request a lane is linked to by name (`linkedLaneName`). */
+  storedName: string;
 };
 
 export type DashboardUsageDay = {
@@ -230,16 +216,16 @@ export type DashboardUsageDay = {
 
 export type ProjectDashboardSnapshot = {
   projectName: string;
-  projectRoot: string | null;
   defaultBranch: string;
   chats: DashboardChat[];
   lanes: DashboardLane[];
   issues: ProjectHomeIssue[];
-  prs: { open: DashboardPr[]; merged: DashboardPr[]; viewer: string | null; loaded: boolean; error: string | null };
+  prs: { open: DashboardPr[]; merged: DashboardPr[]; loaded: boolean; error: string | null };
   /** Pull requests waiting on the person's review (the Activity stream's requests, then others' open ones). */
   reviewQueue: DashboardPr[];
   /** Null while the stats load or when this machine cannot give them. */
   usage: DashboardUsageDay[] | null;
+  usageFailed: boolean;
   feed: HomeFeedEvent[];
 };
 
@@ -247,7 +233,8 @@ export type ProjectDashboardSnapshot = {
 
 export type ProjectDashboardActions = {
   openPr: (pr: DashboardPr) => void;
-  openLane: (laneId: string) => void;
+  /** `machineId`: the lane's cross-machine slot, for a lane on another machine. */
+  openLane: (laneId: string, machineId?: string | null) => void;
   openChat: (sessionId: string) => void;
   openIssue: (issue: ProjectHomeIssue) => void;
   openRoute: (route: string) => void;
@@ -266,7 +253,6 @@ export type ProjectDashboardDataContextValue = {
 
 const ProjectDashboardDataContext = createContext<ProjectDashboardDataContextValue | null>(null);
 
-export const ProjectDashboardDataProvider = ProjectDashboardDataContext.Provider;
 
 type SnapshotArgs = Parameters<typeof useProjectDashboardSnapshot>[0];
 
@@ -300,32 +286,85 @@ function useMinuteTick(running: boolean): number {
   return minute;
 }
 
+export type PinnedRead<T> = {
+  /** Null while the first read runs, after a project switch, and after the account's copies are dropped. */
+  data: T | null;
+  /** Set when the read failed; the last good answer, if any, stays in `data`. */
+  failed: boolean;
+  retry: () => void;
+};
+
 /**
- * Runs `load` when a widget with its own read mounts in view, when the page
- * comes back into view, and when the window regains focus, at most once per
- * `minIntervalMs`. Nothing runs while the page is hidden.
+ * One read a widget makes on its own (CI runs, proof, running servers),
+ * through the project tab's pin.
+ *
+ * - Reads when the widget mounts in view, when the page comes back into view,
+ *   and when the window regains focus, at most once per `minIntervalMs`.
+ *   Nothing runs while the page is hidden.
+ * - A late answer for an earlier project, or from before an account switch,
+ *   is dropped. Another machine's answer is account data: it is cleared when
+ *   the account's copies are dropped (sign-out, switch).
+ * - A failure is reported once per read (`captureError`) and keeps the last
+ *   good answer; the widget shows a short "could not load" line with Retry.
  */
-export function useActiveRefresh(load: () => void, active: boolean, key: unknown, minIntervalMs = 30_000): void {
-  const loadRef = useRef(load);
-  loadRef.current = load;
-  const lastRef = useRef<{ at: number; key: unknown } | null>(null);
+export function usePinnedActiveRead<T>(
+  label: string,
+  read: (pin: OpenProjectBinding | null) => Promise<T>,
+  active: boolean,
+  scopeKey: string,
+  minIntervalMs = 30_000,
+): PinnedRead<T> {
+  const pin = useAppStore((s) => s.projectBinding);
+  const pinRef = useRef(pin);
+  pinRef.current = pin;
+  const readRef = useRef(read);
+  readRef.current = read;
+  const copyKey = pin?.key ?? null;
+  const epoch = useAccountOwnedReadEpoch(copyKey);
+  const key = `${copyKey ?? ""}|${scopeKey}|${epoch}`;
+  const [state, setState] = useState<{ key: string; data: T | null; failed: boolean }>({ key, data: null, failed: false });
+  const requestRef = useRef(0);
+  const lastRef = useRef<{ at: number; key: string } | null>(null);
+
+  const run = useCallback((force: boolean) => {
+    const last = lastRef.current;
+    if (!force && last && last.key === key && Date.now() - last.at < minIntervalMs) return;
+    lastRef.current = { at: Date.now(), key };
+    const request = ++requestRef.current;
+    const stamp = accountReadStamp();
+    readRef.current(pinRef.current)
+      .then((data) => {
+        if (requestRef.current !== request || !isReadStillOwned(copyKey, stamp)) return;
+        setState({ key, data, failed: false });
+      })
+      .catch((error: unknown) => {
+        if (requestRef.current !== request) return;
+        captureError(error, { tags: { surface: "project-dashboard", read: label }, handled: true, level: "warning" });
+        setState((current) => ({ key, data: current.key === key ? current.data : null, failed: true }));
+      });
+  }, [key, copyKey, label, minIntervalMs]);
+
   useEffect(() => {
     if (!active) return undefined;
-    const run = () => {
-      const last = lastRef.current;
-      if (last && last.key === key && Date.now() - last.at < minIntervalMs) return;
-      lastRef.current = { at: Date.now(), key };
-      loadRef.current();
-    };
-    run();
-    window.addEventListener("focus", run);
-    return () => window.removeEventListener("focus", run);
-  }, [active, key, minIntervalMs]);
+    run(false);
+    return subscribeWindowFocus(() => {
+      if (isWindowFocused()) run(false);
+    });
+  }, [active, run]);
+
+  // A new project or account: forget the old answer and any read in flight.
+  useEffect(() => () => {
+    requestRef.current += 1;
+  }, [key]);
+
+  const retry = useCallback(() => run(true), [run]);
+  const current = state.key === key ? state : { data: null, failed: false };
+  return { data: current.data, failed: current.failed, retry };
 }
 
 export function useProjectDashboardData(): ProjectDashboardDataContextValue {
   const ctx = useContext(ProjectDashboardDataContext);
-  if (!ctx) throw new Error("useProjectDashboardData must be used inside ProjectDashboardDataProvider");
+  if (!ctx) throw new Error("useProjectDashboardData must be used inside ProjectDashboardDataScope");
   return ctx;
 }
 
@@ -363,19 +402,21 @@ function chatFromSession(
     provider: providerFromChatToolType(session.toolType) ?? null,
     lastActivityAt: epoch(session.lastActivityAt) ?? epoch(session.startedAt) ?? 0,
     startedAt: epoch(session.startedAt) ?? 0,
-    preview: session.lastOutputPreview?.trim() || null,
     local,
   };
 }
 
-function laneFromSummary(lane: LaneSummary, machineName: string, machineKind: MachineKind, local: boolean): DashboardLane | null {
+type LaneMachineRef = { name: string; kind: MachineKind; local: boolean; machineId: string | null };
+
+function laneFromSummary(lane: LaneSummary, machine: LaneMachineRef): DashboardLane | null {
   if (lane.archivedAt) return null;
   return {
     id: lane.id,
     label: laneDisplayName(lane),
+    storedName: lane.name,
     branch: lane.branchRef.replace(/^refs\/heads\//, ""),
-    machineName,
-    machineKind,
+    machineName: machine.name,
+    machineKind: machine.kind,
     ahead: lane.status?.ahead ?? 0,
     behind: lane.status?.behind ?? 0,
     dirty: Boolean(lane.status?.dirty),
@@ -384,7 +425,8 @@ function laneFromSummary(lane: LaneSummary, machineName: string, machineKind: Ma
     color: lane.color,
     primary: lane.laneType === "primary",
     lastCommitAt: epoch(lane.status?.lastCommitAt ?? lane.lastCommitAt ?? null),
-    local,
+    local: machine.local,
+    machineId: machine.machineId,
   };
 }
 
@@ -395,21 +437,20 @@ function checksFrom(status: PrSummary["checksStatus"] | undefined): { summary: C
   return { summary: null, status: "none" };
 }
 
-export function prFromHome(pr: HomePr, viewer: string | null): DashboardPr {
+function prVisualState(pr: HomePr): PrVisualState {
+  if (pr.state === "merged") return "merged";
+  if (pr.state === "closed") return "closed";
+  if (pr.isDraft || pr.state === "draft") return "draft";
+  const review = pr.tracked?.reviewStatus;
+  if (review === "approved") return "approved";
+  if (review === "changes_requested") return "changes";
+  return "open";
+}
+
+function prFromHome(pr: HomePr, viewer: string | null): DashboardPr {
   const tracked = pr.tracked;
-  const review = tracked?.reviewStatus ?? "none";
   const checks = checksFrom(tracked?.checksStatus);
-  const state: PrVisualState = pr.state === "merged"
-    ? "merged"
-    : pr.state === "closed"
-      ? "closed"
-      : pr.isDraft || pr.state === "draft"
-        ? "draft"
-        : review === "approved"
-          ? "approved"
-          : review === "changes_requested"
-            ? "changes"
-            : "open";
+  const state = prVisualState(pr);
   return {
     id: pr.id,
     number: pr.number,
@@ -419,7 +460,6 @@ export function prFromHome(pr: HomePr, viewer: string | null): DashboardPr {
     isMine: tracked != null || (viewer != null && pr.author === viewer),
     checks: checks.summary,
     checksStatus: checks.status,
-    reviewStatus: review,
     additions: pr.additions ?? tracked?.additions ?? null,
     deletions: pr.deletions ?? tracked?.deletions ?? null,
     updatedAt: epoch(pr.updatedAt) ?? 0,
@@ -444,41 +484,62 @@ function usageDays(stats: AdeUsageStats | null): DashboardUsageDay[] | null {
   }));
 }
 
-/** Folds the path so a Windows checkout matches in any case. */
+/** Windows paths match in any case and with either separator (`arePathsEqual`). */
 function samePath(a: string | null | undefined, b: string | null | undefined): boolean {
-  if (!a || !b) return false;
-  const norm = (p: string) => p.replace(/[\\/]+$/, "").replace(/\\/g, "/");
-  const left = norm(a);
-  const right = norm(b);
-  return left === right || (/^[a-z]:/i.test(left) && left.toLowerCase() === right.toLowerCase());
+  return Boolean(a && b && arePathsEqual(a, b));
 }
 
 // ── Loaders ─────────────────────────────────────────────────────────
 
-/** This project's usage, per day: `scope: "project"` keeps only its chats' tokens. Reloads on usage updates. */
-function useProjectUsageStats(active: boolean, projectRoot: string | null): AdeUsageStats | null {
-  const [stats, setStats] = useState<AdeUsageStats | null>(null);
+/**
+ * This project's usage, per day: `scope: "project"` keeps only its chats'
+ * tokens. Reloads on usage updates while the page is in view; an update
+ * while it is hidden waits until it is in view again.
+ */
+function useProjectUsageStats(enabled: boolean, live: boolean, projectRoot: string | null): { stats: AdeUsageStats | null; failed: boolean } {
+  const [state, setState] = useState<{ stats: AdeUsageStats | null; failed: boolean }>({ stats: null, failed: false });
   const requestRef = useRef(0);
+  const liveRef = useRef(live);
+  liveRef.current = live;
+  const staleRef = useRef(false);
+  const loadRef = useRef<() => void>(() => undefined);
   useEffect(() => {
-    setStats(null);
+    setState({ stats: null, failed: false });
+    staleRef.current = false;
     const getStats = window.ade?.usage?.getAdeStats;
-    if (!active || !projectRoot || !getStats) return undefined;
+    if (!enabled || !projectRoot || !getStats) {
+      loadRef.current = () => undefined;
+      return undefined;
+    }
     const load = () => {
       const request = ++requestRef.current;
       getStats({ preset: "all", scope: "project" })
         .then((result) => {
-          if (requestRef.current === request) setStats(result ?? null);
+          if (requestRef.current === request) setState({ stats: result ?? null, failed: false });
         })
-        .catch(() => undefined);
+        .catch((error: unknown) => {
+          if (requestRef.current !== request) return;
+          captureError(error, { tags: { surface: "project-dashboard", read: "usage" }, handled: true, level: "warning" });
+          setState((current) => ({ stats: current.stats, failed: true }));
+        });
     };
+    loadRef.current = load;
     load();
-    const unsubscribe = window.ade?.usage?.onUpdate?.(load);
+    const unsubscribe = window.ade?.usage?.onUpdate?.(() => {
+      if (liveRef.current) load();
+      else staleRef.current = true;
+    });
     return () => {
       requestRef.current += 1;
       unsubscribe?.();
     };
-  }, [active, projectRoot]);
-  return stats;
+  }, [enabled, projectRoot]);
+  useEffect(() => {
+    if (!live || !staleRef.current) return;
+    staleRef.current = false;
+    loadRef.current();
+  }, [live]);
+  return state;
 }
 
 const NO_SESSIONS: readonly TerminalSessionSummary[] = [];
@@ -525,7 +586,10 @@ export function useProjectDashboardSnapshot(args: {
   const activityItems = useActivityStore((s) => (live ? s.itemsById : heldItems.current));
   heldItems.current = activityItems;
   const prs = usePullRequests(domains.has("prs") ? projectRoot : null);
-  const stats = useProjectUsageStats(domains.has("usage"), projectRoot);
+  // Pull requests stay loaded while the page is hidden (the loader reloads on
+  // PR events, debounced and shared with the PRs tab), so coming back shows
+  // them at once instead of an empty card.
+  const usageRead = useProjectUsageStats(domains.has("usage"), live, projectRoot);
 
   const localKind: MachineKind = projectBinding?.kind === "remote" ? "remote" : "local";
   const localName = projectBinding?.kind === "remote" ? projectBinding.runtimeName || "Remote" : thisMachineName;
@@ -538,14 +602,16 @@ export function useProjectDashboardSnapshot(args: {
   const laneRows = useMemo(() => {
     if (!enabled) return [];
     const rows: DashboardLane[] = [];
+    const here: LaneMachineRef = { name: localName, kind: localKind, local: true, machineId: null };
     for (const lane of lanes) {
-      const row = laneFromSummary(lane, localName, localKind, true);
+      const row = laneFromSummary(lane, here);
       if (row) rows.push(row);
     }
     for (const entry of others) {
       const kind: MachineKind = entry.binding && entry.binding.kind === "remote" && /cloud/i.test(entry.machineName) ? "cloud" : "remote";
+      const there: LaneMachineRef = { name: entry.machineName, kind, local: false, machineId: entry.machineId };
       for (const lane of entry.lanes ?? []) {
-        const row = laneFromSummary(lane, entry.machineName, kind, false);
+        const row = laneFromSummary(lane, there);
         if (row) rows.push(row);
       }
     }
@@ -578,12 +644,12 @@ export function useProjectDashboardSnapshot(args: {
   const issues = useMemo(() => {
     if (!enabled || !domains.has("issues")) return [];
     const reports: ProjectHomeReport[] = [];
-    if (projectBinding) reports.push({ pin: projectBinding, lanes: [...lanes], chats: null, prs: null, asOf: Date.now() });
+    if (projectBinding) reports.push({ pin: projectBinding, lanes, prs: [] });
     for (const entry of others) {
       if (!entry.binding || !entry.lanes?.length) continue;
-      reports.push({ pin: entry.binding, lanes: entry.lanes, chats: null, prs: entry.prs?.length ? entry.prs : null, asOf: entry.lastSyncedAtMs ?? Date.now() });
+      reports.push({ pin: entry.binding, lanes: entry.lanes, prs: entry.prs ?? [] });
     }
-    return mergeProjectHomeIssues(reports, (pin) => (pin.kind === "remote" ? pin.targetId : "this-machine")).filter((issue) => !issue.completed);
+    return mergeProjectHomeIssues(reports).filter((issue) => !issue.completed);
   }, [enabled, domains, projectBinding, lanes, others]);
 
   const prRows = useMemo(() => {
@@ -591,7 +657,6 @@ export function useProjectDashboardSnapshot(args: {
     return {
       open: prs.open.map((pr) => prFromHome(pr, viewer)),
       merged: prs.recent.map((pr) => prFromHome(pr, viewer)),
-      viewer,
       loaded: prs.loaded,
       error: prs.error,
     };
@@ -624,13 +689,12 @@ export function useProjectDashboardSnapshot(args: {
     return mergeFeed(feedFromAttention(projectItems), feedFromProjectPrs(prs.recent, projectName, projectRoot)).slice(0, 60);
   }, [domains, projectItems, prs.recent, projectName, projectRoot]);
 
-  const usage = useMemo(() => usageDays(stats), [stats]);
+  const usage = useMemo(() => usageDays(usageRead.stats), [usageRead.stats]);
 
   return useMemo(() => {
     if (!enabled) return null;
     return {
       projectName,
-      projectRoot,
       defaultBranch,
       chats: chatRows,
       lanes: laneRows,
@@ -638,7 +702,8 @@ export function useProjectDashboardSnapshot(args: {
       prs: prRows,
       reviewQueue,
       usage,
+      usageFailed: usageRead.failed,
       feed,
     };
-  }, [enabled, projectName, projectRoot, defaultBranch, chatRows, laneRows, issues, prRows, reviewQueue, usage, feed]);
+  }, [enabled, projectName, defaultBranch, chatRows, laneRows, issues, prRows, reviewQueue, usage, usageRead.failed, feed]);
 }

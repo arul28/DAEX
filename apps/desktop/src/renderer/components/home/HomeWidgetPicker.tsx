@@ -143,10 +143,10 @@ function LivePreview({ type, cls, metrics, stageWidth, stageHeight }: { type: Ho
   );
 }
 
-/** A class's shape as a tiny cell diagram, the way a widget gallery shows it. */
-function SizeGlyph({ span }: { span: Span }) {
+/** A class's shape as a tiny cell diagram, the way a widget gallery shows it. The project page's size menu uses it too. */
+export function SizeGlyph({ span, className = "ade-picker-size-glyph" }: { span: Span; className?: string }) {
   return (
-    <svg viewBox="0 0 22 22" width="22" height="22" aria-hidden className="ade-picker-size-glyph">
+    <svg viewBox="0 0 22 22" width="22" height="22" aria-hidden className={className}>
       {[0, 1].map((row) => [0, 1].map((col) => (
         <rect
           key={`${row}-${col}`}

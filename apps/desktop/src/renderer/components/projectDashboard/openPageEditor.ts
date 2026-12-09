@@ -1,11 +1,12 @@
 import { navigateToAppTarget } from "../../lib/openExternal";
-import { openStartChatDraft } from "../../lib/workDraft";
 import { selectActiveProjectStateKey, useAppStore } from "../../state/appStore";
 import { useProjectDashboardStore } from "./projectDashboardLayout";
 
 /**
  * Opens the current project's new-chat page with edit mode on. The way in from
  * Settings › Appearance and the command palette. False with no project open.
+ *
+ * Only the open chat is set aside: the draft keeps its kind, lane and machine.
  */
 export function openNewChatPageEditor(): boolean {
   const state = useAppStore.getState();
@@ -13,7 +14,7 @@ export function openNewChatPageEditor(): boolean {
   if (!projectKey || !state.project) return false;
   if (state.isNewTabOpen) state.cancelNewTab();
   useProjectDashboardStore.getState().requestEdit();
-  openStartChatDraft(state.setWorkViewState, projectKey, "", null);
+  state.setWorkViewState(projectKey, (prev) => ({ ...prev, activeItemId: null, selectedItemId: null }));
   navigateToAppTarget({ kind: "work" });
   return true;
 }

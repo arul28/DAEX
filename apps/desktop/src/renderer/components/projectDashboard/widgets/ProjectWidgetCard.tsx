@@ -6,7 +6,6 @@ import { useProjectDashboardStore } from "../projectDashboardLayout";
 
 export type ProjectWidgetProps = {
   item: ProjectWidgetItem;
-  preview?: boolean;
   /** The widget's full view, in a dialog: every row, and its filters. */
   expanded?: boolean;
 };
@@ -26,14 +25,8 @@ export const LIST_RENDER_CAP = 14;
  * the card itself always shows the overview, so a filter set earlier never
  * hides rows without a visible control.
  */
-export function useWidgetSetting<T>(
-  item: ProjectWidgetItem,
-  key: string,
-  fallback: T,
-  preview?: boolean,
-  expanded?: boolean,
-): [T, (next: T) => void] {
-  const inPreview = useProjectWidgetPreview() || Boolean(preview);
+export function useWidgetSetting<T>(item: ProjectWidgetItem, key: string, fallback: T, expanded?: boolean): [T, (next: T) => void] {
+  const inPreview = useProjectWidgetPreview();
   const update = useProjectDashboardStore((s) => s.updateWidgetSettings);
   const raw = item.settings?.[key];
   const value = (expanded && raw !== undefined ? raw : fallback) as T;
@@ -56,7 +49,7 @@ export function WidgetFilterPills<T extends string>({
   label: string;
 }) {
   return (
-    <div className="pd-seg" role="radiogroup" aria-label={label}>
+    <div className="kit-seg pd-seg" role="radiogroup" aria-label={label}>
       {options.map((opt) => (
         <button
           key={opt.id}
@@ -110,13 +103,46 @@ export function WidgetList({
 }
 
 /**
+ * What a widget with a read of its own shows before it has rows: reading,
+ * nothing there, or a failed read with Retry (the last good rows stay when
+ * there are some, so this shows only with no rows).
+ */
+export function WidgetReadState({
+  data,
+  failed,
+  retry,
+  loading,
+  empty,
+}: {
+  data: unknown;
+  failed: boolean;
+  retry: () => void;
+  loading: string;
+  empty: string;
+}) {
+  const inPreview = useProjectWidgetPreview();
+  if (failed) {
+    return (
+      <div className="pd-empty pd-empty-failed">
+        <span>Could not load this. </span>
+        {inPreview ? null : (
+          <button type="button" className="kit-btn kit-btn-ghost" data-size="xs" onClick={retry}>
+            Retry
+          </button>
+        )}
+      </div>
+    );
+  }
+  return <div className="pd-empty">{data == null ? loading : empty}</div>;
+}
+
+/**
  * The widget shell: the Home page's own card (`kit-card`, a 40px head with
  * icon, title and count, then the body). It fills its grid cell. In the full
  * view (a dialog with its own title) it drops the card and shows the filters
  * above the rows.
  */
 export function ProjectWidgetCard({
-  item: _item,
   icon: IconGlyph,
   title,
   count,
@@ -126,7 +152,6 @@ export function ProjectWidgetCard({
   className,
   children,
 }: {
-  item: ProjectWidgetItem;
   icon: Icon;
   title: string;
   count?: number | string | null;
@@ -135,7 +160,6 @@ export function ProjectWidgetCard({
   /** Filters: shown only in the full view. */
   headerRight?: ReactNode;
   expanded?: boolean;
-  preview?: boolean;
   className?: string;
   children: ReactNode;
 }) {

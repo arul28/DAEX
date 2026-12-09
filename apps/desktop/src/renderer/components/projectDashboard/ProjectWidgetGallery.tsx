@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, MagnifyingGlass, Plus, SquaresFour, X } from "@phosphor-icons/react";
 import { Dialog } from "../ui/dialog";
-import { useProjectDashboardStore, type ProjectWidgetItem, type ProjectWidgetType } from "./projectDashboardLayout";
-import { PROJECT_GALLERY_ORDER, PROJECT_WIDGET_CATALOG, PROJECT_WIDGET_CATEGORIES, type ProjectWidgetCategory } from "./projectWidgetCatalog";
+import { PROJECT_WIDGET_TYPES, useProjectDashboardStore, type ProjectWidgetItem, type ProjectWidgetType } from "./projectDashboardLayout";
+import { PROJECT_WIDGET_CATALOG, PROJECT_WIDGET_CATEGORIES, type ProjectWidgetCategory } from "./projectWidgetCatalog";
 import { ProjectWidgetRenderer } from "./projectWidgetRegistry";
 import { ProjectWidgetPreviewContext } from "./widgets/ProjectWidgetCard";
 
@@ -38,7 +38,7 @@ function LivePreview({ type }: { type: ProjectWidgetType }) {
     <div ref={ref} className="pd-gallery-preview" aria-hidden>
       {visible ? (
         <ProjectWidgetPreviewContext.Provider value>
-          <ProjectWidgetRenderer item={item} preview />
+          <ProjectWidgetRenderer item={item} />
         </ProjectWidgetPreviewContext.Provider>
       ) : null}
     </div>
@@ -60,7 +60,7 @@ export function ProjectWidgetGallery({ open, onOpenChange }: { open: boolean; on
   const onPage = useMemo(() => new Set(items.map((item) => item.type)), [items]);
   const counts = useMemo(() => {
     const map = new Map<ProjectWidgetCategory, number>();
-    for (const type of PROJECT_GALLERY_ORDER) {
+    for (const type of PROJECT_WIDGET_TYPES) {
       const cat = PROJECT_WIDGET_CATALOG[type].category;
       map.set(cat, (map.get(cat) ?? 0) + 1);
     }
@@ -68,7 +68,7 @@ export function ProjectWidgetGallery({ open, onOpenChange }: { open: boolean; on
   }, []);
 
   const needle = query.trim().toLowerCase();
-  const visible = PROJECT_GALLERY_ORDER.filter((type) => {
+  const visible = PROJECT_WIDGET_TYPES.filter((type) => {
     const meta = PROJECT_WIDGET_CATALOG[type];
     if (category !== "all" && meta.category !== category) return false;
     return !needle || `${meta.title} ${meta.description}`.toLowerCase().includes(needle);
@@ -96,7 +96,7 @@ export function ProjectWidgetGallery({ open, onOpenChange }: { open: boolean; on
             <button type="button" aria-current={category === "all" ? "true" : undefined} onClick={() => setCategory("all")}>
               <SquaresFour size={14} aria-hidden />
               <span>All widgets</span>
-              <span className="pd-gallery-cat-count kit-num">{PROJECT_GALLERY_ORDER.length}</span>
+              <span className="pd-gallery-cat-count kit-num">{PROJECT_WIDGET_TYPES.length}</span>
             </button>
             {PROJECT_WIDGET_CATEGORIES.map((cat) => (
               <button key={cat.id} type="button" aria-current={category === cat.id ? "true" : undefined} onClick={() => setCategory(cat.id)}>

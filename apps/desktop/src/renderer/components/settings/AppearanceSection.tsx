@@ -975,4 +975,3 @@ function subscribeHiDpi(onChange: () => void): () => void {
 function readHiDpi(): boolean {
   return window.matchMedia?.(HI_DPI_QUERY).matches ?? true;
 }
-

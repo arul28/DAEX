@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { captureError } from "../../../shared/sentry/capture";
 import { moveCell as moveHomeCell, nudgeCell as nudgeHomeCell, type HomeLayoutItem } from "../home/homeLayout";
 
 /**
@@ -10,8 +11,8 @@ import { moveCell as moveHomeCell, nudgeCell as nudgeHomeCell, type HomeLayoutIt
  * box at the top or the bottom.
  */
 
-export const PROJECT_DASHBOARD_STORAGE_PREFIX = "ade.projectDashboard.v1";
-export const PROJECT_DASHBOARD_INDEX_KEY = "ade.projectDashboard.index.v1";
+const STORAGE_PREFIX = "ade.projectDashboard.v1";
+const INDEX_KEY = "ade.projectDashboard.index.v1";
 
 export type ProjectDashboardStyle = "focus" | "widgets";
 /** Where the prompt box sits when widgets are on. */
@@ -28,21 +29,25 @@ export type ProjectDashboardLook = {
   accentColor: string | null;
 };
 
-export type ProjectWidgetType =
-  | "working-now"
-  | "pull-requests"
-  | "activity-usage"
-  | "shipped-week"
-  | "feed"
-  | "machine-health"
-  | "contributions"
-  | "lanes"
-  | "issues"
-  | "needs-review"
-  | "ci-health"
-  | "scouts"
-  | "running-here"
-  | "latest-proof";
+/** Every project widget, in the order the Add widget gallery lists them. */
+export const PROJECT_WIDGET_TYPES = [
+  "working-now",
+  "lanes",
+  "issues",
+  "needs-review",
+  "pull-requests",
+  "ci-health",
+  "scouts",
+  "running-here",
+  "machine-health",
+  "latest-proof",
+  "feed",
+  "activity-usage",
+  "shipped-week",
+  "contributions",
+] as const;
+
+export type ProjectWidgetType = (typeof PROJECT_WIDGET_TYPES)[number];
 
 export type DraftContextAttachment = {
   kind: "ci" | "chat" | "pr";
@@ -54,7 +59,7 @@ export type DraftContextAttachment = {
 
 /** The Home page's stored sizes: S is Small, M (tall) and W (wide) are Medium, L is Large. */
 export type ProjectWidgetSize = "s" | "m" | "w" | "l";
-export const PROJECT_WIDGET_SIZES: readonly ProjectWidgetSize[] = ["s", "m", "w", "l"];
+const WIDGET_SIZES: readonly ProjectWidgetSize[] = ["s", "m", "w", "l"];
 
 export type ProjectWidgetItem = {
   id: string;
@@ -65,7 +70,7 @@ export type ProjectWidgetItem = {
 };
 
 export type ProjectDashboardConfig = {
-  version: 2;
+  version: 1;
   style: ProjectDashboardStyle;
   promptPlacement: PromptPlacement;
   switchPlacement: SwitchPlacement;
@@ -80,10 +85,7 @@ export type SavedProjectDashboardEntry = {
   projectKey: string;
   machineId: string;
   projectName: string;
-  style: ProjectDashboardStyle;
   widgetCount: number;
-  accentColor: string | null;
-  updatedAt: number;
 };
 
 export const PROJECT_ACCENT_SWATCHES: ReadonlyArray<{ id: string; label: string; hex: string }> = [
@@ -95,26 +97,11 @@ export const PROJECT_ACCENT_SWATCHES: ReadonlyArray<{ id: string; label: string;
   { id: "cyan", label: "Cyan", hex: "#06B6D4" },
 ];
 
-const VALID_WIDGET_TYPES = new Set<ProjectWidgetType>([
-  "working-now",
-  "pull-requests",
-  "activity-usage",
-  "shipped-week",
-  "feed",
-  "machine-health",
-  "contributions",
-  "lanes",
-  "issues",
-  "needs-review",
-  "ci-health",
-  "scouts",
-  "running-here",
-  "latest-proof",
-]);
+const VALID_WIDGET_TYPES: ReadonlySet<string> = new Set(PROJECT_WIDGET_TYPES);
 
 export function defaultProjectDashboardConfig(): ProjectDashboardConfig {
   return {
-    version: 2,
+    version: 1,
     style: "focus",
     promptPlacement: "top",
     switchPlacement: "prompt",
@@ -147,6 +134,9 @@ export function isStockFocusConfig(config: ProjectDashboardConfig): boolean {
   );
 }
 
+/** The scope's machine for a project on this computer (`useActiveDashboardScope`). */
+export const THIS_MACHINE_SCOPE = "this-mac";
+
 export function projectDashboardScopeKey(machineId: string | null | undefined, projectKey: string | null | undefined): string {
   const machine = (machineId || "this-mac").trim() || "this-mac";
   const project = (projectKey || "default").trim() || "default";
@@ -154,7 +144,7 @@ export function projectDashboardScopeKey(machineId: string | null | undefined, p
 }
 
 function storageKeyForScope(scopeKey: string): string {
-  return `${PROJECT_DASHBOARD_STORAGE_PREFIX}::${scopeKey}`;
+  return `${STORAGE_PREFIX}::${scopeKey}`;
 }
 
 function clamp(value: unknown, min: number, max: number, fallback: number): number {
@@ -162,21 +152,16 @@ function clamp(value: unknown, min: number, max: number, fallback: number): numb
   return Math.round(Math.min(max, Math.max(min, value)));
 }
 
-/** Reads a stored page, including the first preview's shape (four styles, prompt settings). */
-export function normalizeProjectDashboardConfig(raw: unknown): ProjectDashboardConfig {
+/** Reads a stored page. Anything unknown or out of range falls back to the default. */
+function normalizeProjectDashboardConfig(raw: unknown): ProjectDashboardConfig {
   const fallback = defaultProjectDashboardConfig();
   if (!raw || typeof raw !== "object") return fallback;
   const obj = raw as Record<string, unknown>;
-  const oldPrompt = (obj.prompt && typeof obj.prompt === "object" ? obj.prompt : {}) as Record<string, unknown>;
 
-  const style: ProjectDashboardStyle = obj.style === "focus" || obj.style == null ? "focus" : "widgets";
-  const promptPlacement: PromptPlacement =
-    obj.promptPlacement === "top" || obj.promptPlacement === "bottom"
-      ? obj.promptPlacement
-      : obj.style === "dashboard" || oldPrompt.position === "bottom" ? "bottom" : "top";
-  const rawSwitch = obj.switchPlacement ?? oldPrompt.switchPlacement;
+  const style: ProjectDashboardStyle = obj.style === "widgets" ? "widgets" : "focus";
+  const promptPlacement: PromptPlacement = obj.promptPlacement === "bottom" ? "bottom" : "top";
   const switchPlacement: SwitchPlacement =
-    rawSwitch === "page" || rawSwitch === "prompt" || rawSwitch === "hidden" ? rawSwitch : "prompt";
+    obj.switchPlacement === "page" || obj.switchPlacement === "hidden" ? obj.switchPlacement : "prompt";
 
   const seen = new Set<string>();
   const items: ProjectWidgetItem[] = [];
@@ -184,16 +169,14 @@ export function normalizeProjectDashboardConfig(raw: unknown): ProjectDashboardC
     for (const entry of obj.items) {
       if (!entry || typeof entry !== "object") continue;
       const item = entry as Record<string, unknown>;
-      const type = item.type as ProjectWidgetType;
+      const type = item.type;
       const id = typeof item.id === "string" && item.id.trim() ? item.id.trim().slice(0, 64) : null;
-      if (!id || !VALID_WIDGET_TYPES.has(type) || seen.has(id)) continue;
+      if (!id || typeof type !== "string" || !VALID_WIDGET_TYPES.has(type) || seen.has(id)) continue;
       seen.add(id);
-      const size: ProjectWidgetSize = item.size === "t"
-        ? "m"
-        : PROJECT_WIDGET_SIZES.includes(item.size as ProjectWidgetSize) ? (item.size as ProjectWidgetSize) : "s";
+      const size: ProjectWidgetSize = WIDGET_SIZES.includes(item.size as ProjectWidgetSize) ? (item.size as ProjectWidgetSize) : "s";
       items.push({
         id,
-        type,
+        type: type as ProjectWidgetType,
         size,
         ...(item.settings && typeof item.settings === "object" ? { settings: item.settings as Record<string, unknown> } : {}),
       });
@@ -202,9 +185,7 @@ export function normalizeProjectDashboardConfig(raw: unknown): ProjectDashboardC
 
   const rawLook = (obj.look && typeof obj.look === "object" ? obj.look : {}) as Record<string, unknown>;
   const look: ProjectDashboardLook = {
-    wallpaperId: typeof rawLook.wallpaperId === "string" && rawLook.wallpaperId.trim() && rawLook.wallpaperId !== "plain"
-      ? rawLook.wallpaperId.trim()
-      : null,
+    wallpaperId: typeof rawLook.wallpaperId === "string" && rawLook.wallpaperId.trim() ? rawLook.wallpaperId.trim() : null,
     wallpaperDim: clamp(rawLook.wallpaperDim, 0, 80, 25),
     accentColor: typeof rawLook.accentColor === "string" && /^#[0-9a-fA-F]{6}$/.test(rawLook.accentColor.trim())
       ? rawLook.accentColor.trim()
@@ -212,7 +193,7 @@ export function normalizeProjectDashboardConfig(raw: unknown): ProjectDashboardC
   };
 
   return {
-    version: 2,
+    version: 1,
     style,
     promptPlacement,
     switchPlacement,
@@ -228,7 +209,9 @@ function readStoredConfig(scopeKey: string): ProjectDashboardConfig {
     const raw = window.localStorage.getItem(storageKeyForScope(scopeKey));
     if (!raw) return defaultProjectDashboardConfig();
     return normalizeProjectDashboardConfig(JSON.parse(raw));
-  } catch {
+  } catch (error) {
+    // A saved page that no longer parses: start from the default page.
+    captureError(error, { tags: { surface: "project-dashboard", read: "stored-layout" }, handled: true, level: "warning" });
     return defaultProjectDashboardConfig();
   }
 }
@@ -236,7 +219,7 @@ function readStoredConfig(scopeKey: string): ProjectDashboardConfig {
 function readSavedIndex(): SavedProjectDashboardEntry[] {
   if (typeof window === "undefined") return [];
   try {
-    const raw = window.localStorage.getItem(PROJECT_DASHBOARD_INDEX_KEY);
+    const raw = window.localStorage.getItem(INDEX_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? (parsed as SavedProjectDashboardEntry[]) : [];
@@ -253,19 +236,19 @@ function writeStoredConfig(
   if (typeof window === "undefined") return [];
   try {
     window.localStorage.setItem(storageKeyForScope(scopeKey), JSON.stringify(config));
+    // The index ("Copy the layout of") names this computer's projects only:
+    // another machine's project name is account data, not a local preference.
+    if (meta.machineId !== THIS_MACHINE_SCOPE) return readSavedIndex();
     const current = readSavedIndex().filter((entry) => entry.scopeKey !== scopeKey);
     const nextEntry: SavedProjectDashboardEntry = {
       scopeKey,
       projectKey: meta.projectKey,
       machineId: meta.machineId,
       projectName: meta.projectName,
-      style: config.style,
       widgetCount: config.items.length,
-      accentColor: config.look.accentColor,
-      updatedAt: Date.now(),
     };
     const next = [nextEntry, ...current].slice(0, 40);
-    window.localStorage.setItem(PROJECT_DASHBOARD_INDEX_KEY, JSON.stringify(next));
+    window.localStorage.setItem(INDEX_KEY, JSON.stringify(next));
     return next;
   } catch {
     // localStorage can be full or unavailable; the page still works this session.
@@ -310,8 +293,8 @@ export type ProjectDashboardStore = {
   consumeEditRequest: () => boolean;
   setExpandedWidgetId: (id: string | null) => void;
   setDraftContext: (ctx: DraftContextAttachment | null) => void;
-  setStyle: (style: ProjectDashboardStyle) => void;
-  setPromptPlacement: (placement: PromptPlacement) => void;
+  /** Focus, or widgets with the prompt box at the top or the bottom. One save. */
+  setLayout: (layout: "focus" | PromptPlacement) => void;
   setSwitchPlacement: (placement: SwitchPlacement) => void;
   setShowTitle: (show: boolean) => void;
   setLook: (patch: Partial<ProjectDashboardLook>) => void;
@@ -322,7 +305,6 @@ export type ProjectDashboardStore = {
   nudgeWidget: (id: string, delta: -1 | 1) => void;
   updateWidgetSettings: (id: string, patch: Record<string, unknown>) => void;
   copyLayoutFromScope: (sourceScopeKey: string) => boolean;
-  replaceConfig: (next: ProjectDashboardConfig) => void;
   reset: () => void;
 };
 
@@ -373,11 +355,14 @@ export const useProjectDashboardStore = create<ProjectDashboardStore>((set, get)
     setExpandedWidgetId: (expandedWidgetId) => set({ expandedWidgetId }),
     setDraftContext: (draftContext) => set({ draftContext }),
 
-    setStyle: (style) => {
+    setLayout: (layout) => {
+      if (layout === "focus") {
+        patch({ style: "focus" });
+        return;
+      }
       const current = get().config;
-      patch({ style, items: style === "widgets" && current.items.length === 0 ? starterWidgets() : current.items });
+      patch({ style: "widgets", promptPlacement: layout, items: current.items.length === 0 ? starterWidgets() : current.items });
     },
-    setPromptPlacement: (promptPlacement) => patch({ promptPlacement }),
     setSwitchPlacement: (switchPlacement) => patch({ switchPlacement }),
     setShowTitle: (showTitle) => patch({ showTitle }),
     setLook: (lookPatch) => patch({ look: { ...get().config.look, ...lookPatch } }),
@@ -410,7 +395,6 @@ export const useProjectDashboardStore = create<ProjectDashboardStore>((set, get)
       commit({ ...source, look: get().config.look });
       return true;
     },
-    replaceConfig: (next) => commit(normalizeProjectDashboardConfig(next)),
     reset: () => commit(defaultProjectDashboardConfig()),
   };
 });

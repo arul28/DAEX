@@ -1382,7 +1382,7 @@ const USE_ADE_DB_SNAPSHOT = Boolean(ADE_DB_SNAPSHOT?.project);
  * `demo: true`. The preview then starts like a real, settled install: no
  * welcome video, no archive reminder, no attached App Control app.
  */
-const BROWSER_MOCK_DEMO = ADE_DB_SNAPSHOT?.demo === true || import.meta.env.MODE === "demo";
+const BROWSER_MOCK_DEMO = ADE_DB_SNAPSHOT?.demo === true;
 /**
  * The website's film capture (`?demoFilm=1`): the story starts on the New Chat
  * page, so the finished chat with the same prompt is left out, and prepared
@@ -1520,27 +1520,7 @@ const MOCK_PROJECT =
         createdAt:
           ADE_DB_SNAPSHOT.project.createdAt ?? BUILTIN_MOCK_PROJECT.createdAt,
       }
-    : {
-        ...BUILTIN_MOCK_PROJECT,
-        name: "DAEX Desktop",
-        displayName: "DAEX Desktop",
-      };
-
-const MOCK_STOREFRONT_PROJECT = {
-  id: "browser-mock-storefront",
-  name: "storefront",
-  displayName: "storefront",
-  rootPath: "/Users/ada/Projects/storefront",
-  gitRemoteUrl: "https://github.com/acme-labs/storefront",
-  gitDefaultBranch: "main",
-  createdAt: BUILTIN_MOCK_PROJECT.createdAt,
-};
-
-let activeMockProject = MOCK_PROJECT;
-function resolveMockProjectByPath(rootPath?: string | null) {
-  if (rootPath && rootPath.toLowerCase().includes("storefront")) return MOCK_STOREFRONT_PROJECT;
-  return MOCK_PROJECT;
-}
+    : BUILTIN_MOCK_PROJECT;
 
 // ── Timestamps ────────────────────────────────────────────────
 const now = new Date().toISOString();
@@ -8258,22 +8238,22 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         publishedAt: new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString(),
         updateAvailable: false,
       }),
-      getProject: async () => (browserMockFreshComputer() ? null : activeMockProject),
-      getWindowSession: async () => (browserMockFreshComputer() ? {
+      getProject: resolved(browserMockFreshComputer() ? null : MOCK_PROJECT),
+      getWindowSession: resolved(browserMockFreshComputer() ? {
         windowId: 1,
         project: null,
         binding: null,
         openProjectTabs: [],
       } : {
         windowId: 1,
-        project: activeMockProject,
+        project: MOCK_PROJECT,
         binding: {
           kind: "local",
-          key: `local:${activeMockProject.rootPath}`,
-          rootPath: activeMockProject.rootPath,
-          displayName: activeMockProject.name,
+          key: `local:${MOCK_PROJECT.rootPath}`,
+          rootPath: MOCK_PROJECT.rootPath,
+          displayName: MOCK_PROJECT.name,
         },
-        openProjectTabs: [MOCK_PROJECT, MOCK_STOREFRONT_PROJECT],
+        openProjectTabs: [MOCK_PROJECT],
         ...(browserMockFlag("mockManyTabs")
           ? {
               openProjectTabRoots: [
@@ -8713,9 +8693,8 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           ? { rootPath: MOCK_PROJECT.rootPath, displayName: MOCK_PROJECT.displayName }
           : null,
       closeCurrent: resolved(undefined),
-      // The demo build shows the app's own logo for its project.
-      resolveIcon: async (rootPath?: string) => ({
-        dataUrl: import.meta.env.MODE === "demo" && rootPath === MOCK_PROJECT.rootPath ? "/logo.png" : null,
+      resolveIcon: resolvedArg({
+        dataUrl: null,
         sourcePath: null,
         mimeType: null,
       }),
@@ -8739,11 +8718,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         }
         return { saved: projectRecordScope(args.gitOriginUrl ?? null) ? "account" as const : "this-computer" as const, name };
       },
-      switchToPath: async (rootPath?: string | { rootPath?: string }) => {
-        const target = typeof rootPath === "string" ? rootPath : rootPath?.rootPath;
-        activeMockProject = resolveMockProjectByPath(target);
-        return activeMockProject;
-      },
+      switchToPath: resolvedArg(MOCK_PROJECT),
       forgetRecent: resolvedArg([]),
       retryOpen: resolvedArg(true),
       reorderRecent: resolvedArg([]),
@@ -9512,39 +9487,10 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       attachProof: resolvedArg(false),
     },
     computerUse: {
-      // The demo build lists a few pictures it serves itself, so the project page's proof card has some.
-      listArtifacts: async () => (import.meta.env.MODE === "demo"
-        ? [
-            ["Dashboard, prompt on top", 1],
-            ["Edit mode", 2],
-            ["Page settings", 3],
-            ["Widget gallery", 4],
-            ["Narrow window", 5],
-            ["Settings, New chat page", 6],
-          ].map(([title, n], index) => ({
-            id: `demo-proof-${n}`,
-            kind: "screenshot",
-            backendStyle: "external_cli",
-            backendName: "daex",
-            sourceToolName: null,
-            originalType: null,
-            title,
-            description: null,
-            uri: `/mock-proof/${n}.png`,
-            storageKind: "file",
-            mimeType: "image/png",
-            metadata: {},
-            laneId: null,
-            createdAt: new Date(Date.now() - (index + 1) * 47 * 60_000).toISOString(),
-            links: [],
-            reviewState: "pending",
-            workflowState: "evidence_only",
-            reviewNote: null,
-          }))
-        : []),
+      listArtifacts: resolvedArg([]),
       getOwnerSnapshot: resolvedArg({} as any),
       updateArtifactReview: resolvedArg({} as any),
-      readArtifactPreview: async (args?: { uri?: string }) => (import.meta.env.MODE === "demo" && args?.uri?.startsWith("/mock-proof/") ? args.uri : null),
+      readArtifactPreview: resolvedArg(null),
       mediaBaseUrl: resolved(null),
       // The drawer calls these directly; without them the standalone web
       // renderer throws a TypeError on the delete and recover controls.

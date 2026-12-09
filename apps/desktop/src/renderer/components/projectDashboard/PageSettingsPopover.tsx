@@ -6,7 +6,6 @@ import { BUNDLED_SCENES } from "../../scene/sceneLibrary";
 import {
   PROJECT_ACCENT_SWATCHES,
   useProjectDashboardStore,
-  type PromptPlacement,
   type SwitchPlacement,
 } from "./projectDashboardLayout";
 
@@ -68,8 +67,7 @@ export function PageSettingsPopover({ anchorRef, onClose }: { anchorRef: RefObje
   const config = useProjectDashboardStore((s) => s.config);
   const scopeKey = useProjectDashboardStore((s) => s.scopeKey);
   const savedProjects = useProjectDashboardStore((s) => s.savedProjects);
-  const setStyle = useProjectDashboardStore((s) => s.setStyle);
-  const setPromptPlacement = useProjectDashboardStore((s) => s.setPromptPlacement);
+  const setLayout = useProjectDashboardStore((s) => s.setLayout);
   const setSwitchPlacement = useProjectDashboardStore((s) => s.setSwitchPlacement);
   const setShowTitle = useProjectDashboardStore((s) => s.setShowTitle);
   const setLook = useProjectDashboardStore((s) => s.setLook);
@@ -85,17 +83,17 @@ export function PageSettingsPopover({ anchorRef, onClose }: { anchorRef: RefObje
   const others = savedProjects.filter((entry) => entry.scopeKey !== scopeKey && entry.widgetCount > 0);
 
   return (
-    <AnchoredMenu open anchorRef={anchorRef} onClose={onClose} placement="bottom-end" offset={8} zIndex={Z_LAYERS.popover} className="pd-pop pd-settings" role="dialog" aria-label="Page settings">
+    <AnchoredMenu open anchorRef={anchorRef} onClose={onClose} placement="bottom-end" offset={8} zIndex={Z_LAYERS.popover} className="kit-popover pd-settings" role="dialog" aria-label="Page settings">
       <section className="pd-set">
         <span className="pd-set-label">Layout and prompt box</span>
         <div className="pd-choices" role="radiogroup" aria-label="Layout">
-          <PictureChoice checked={!widgets} label="Focus" onSelect={() => setStyle("focus")}>
+          <PictureChoice checked={!widgets} label="Focus" onSelect={() => setLayout("focus")}>
             <PagePicture prompt="middle" widgets={false} switchAt={switchAt} />
           </PictureChoice>
-          <PictureChoice checked={widgets && config.promptPlacement === "top"} label="Top" onSelect={() => { setStyle("widgets"); setPromptPlacement("top"); }}>
+          <PictureChoice checked={widgets && config.promptPlacement === "top"} label="Top" onSelect={() => setLayout("top")}>
             <PagePicture prompt="top" widgets switchAt={switchAt} />
           </PictureChoice>
-          <PictureChoice checked={widgets && config.promptPlacement === "bottom"} label="Bottom" onSelect={() => { setStyle("widgets"); setPromptPlacement("bottom" satisfies PromptPlacement); }}>
+          <PictureChoice checked={widgets && config.promptPlacement === "bottom"} label="Bottom" onSelect={() => setLayout("bottom")}>
             <PagePicture prompt="bottom" widgets switchAt={switchAt} />
           </PictureChoice>
         </div>

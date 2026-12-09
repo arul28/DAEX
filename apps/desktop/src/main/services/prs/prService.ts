@@ -7977,7 +7977,7 @@ export function createPrService({
    * `unavailableReason`.
    */
   const BRANCH_RUNS_TTL_MS = 60_000;
-  const getBranchRunsCached = async (args: GetBranchRunsArgs | undefined): Promise<BranchRunsResult> => {
+  const getBranchRuns = async (args?: GetBranchRunsArgs): Promise<BranchRunsResult> => {
     const branch = asString(args?.branch).trim().replace(/^refs\/heads\//, "") || "main";
     const limit = Math.max(1, Math.min(100, Math.floor(Number(args?.limit) || 20)));
     let repo: GitHubRepoRef;
@@ -12832,9 +12832,7 @@ export function createPrService({
       return await getActionRunsByCoords(coords);
     },
 
-    async getBranchRuns(args?: GetBranchRunsArgs): Promise<BranchRunsResult> {
-      return await getBranchRunsCached(args);
-    },
+    getBranchRuns,
 
     /**
      * Reconstructed CI pipeline graph for a PR's head SHA. Never throws on a

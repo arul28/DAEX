@@ -1,11 +1,12 @@
 import { useMemo } from "react";
 import { ArrowDown, ArrowUp, GitBranch, GithubLogo, GitPullRequest, ListChecks, Pulse, TerminalWindow } from "@phosphor-icons/react";
+import { relativeTimeShort } from "../../home/widgets/widgetHooks";
 import { laneDisplayName } from "../../../../shared/laneDisplayName";
 import { ProviderLogo } from "../../shared/ProviderLogos";
 import { LinearMark, LinearPriorityIcon, LinearStateIcon } from "../../lanes/linearBrand";
 import { useProjectDashboardData, type DashboardChat, type DashboardLane, type DashboardPr, type ProjectHomeIssue } from "../projectDashboardData";
 import { ProjectWidgetCard, WidgetFilterPills, useWidgetSetting, type ProjectWidgetProps, WidgetList, LIST_RENDER_CAP } from "./ProjectWidgetCard";
-import { ChecksRing, MachineGlyph, PrStateTile, formatAge } from "./visuals";
+import { ChecksRing, MachineGlyph, PrStateTile } from "./visuals";
 
 // ── Working now: who is working, on which machine, and who waits on you ──
 
@@ -18,9 +19,9 @@ function ChatGlyph({ chat }: { chat: DashboardChat }) {
   );
 }
 
-export function WorkingNowWidget({ item, preview, expanded }: ProjectWidgetProps) {
+export function WorkingNowWidget({ item, expanded }: ProjectWidgetProps) {
   const { snapshot, actions } = useProjectDashboardData();
-  const [filter, setFilter] = useWidgetSetting<"all" | "needs_you" | "running">(item, "filter", "all", preview, expanded);
+  const [filter, setFilter] = useWidgetSetting<"all" | "needs_you" | "running">(item, "filter", "all", expanded);
   const rows = useMemo(() => snapshot?.chats ?? [], [snapshot]);
   const waiting = rows.filter((row) => row.state === "needs_you").length;
   const filtered = useMemo(() => (filter === "all" ? rows : rows.filter((row) => row.state === filter)), [rows, filter]);
@@ -29,7 +30,6 @@ export function WorkingNowWidget({ item, preview, expanded }: ProjectWidgetProps
 
   return (
     <ProjectWidgetCard
-      item={item}
       icon={Pulse}
       title="Working now"
       count={rows.length || null}
@@ -75,7 +75,7 @@ export function WorkingNowWidget({ item, preview, expanded }: ProjectWidgetProps
                   ) : null}
                 </div>
               </div>
-              <span className="pd-row-ago">{formatAge(now - chat.lastActivityAt)}</span>
+              <span className="pd-row-ago">{relativeTimeShort(chat.lastActivityAt, now)}</span>
             </button>
           ))}
         </WidgetList>
@@ -85,7 +85,7 @@ export function WorkingNowWidget({ item, preview, expanded }: ProjectWidgetProps
 }
 
 function committedAgo(at: number): string {
-  const age = formatAge(Date.now() - at);
+  const age = relativeTimeShort(at);
   return age === "now" ? "Committed just now" : `Committed ${age} ago`;
 }
 
@@ -104,7 +104,8 @@ function laneRows(lanes: readonly DashboardLane[], chats: readonly DashboardChat
   return lanes.map((lane) => {
     const own = chats.filter((chat) => chat.laneId === lane.id && chat.machineName === lane.machineName);
     const chat = own.find((c) => c.state === "needs_you") ?? own[0] ?? null;
-    const pr = prs.find((p) => (p.tracked?.laneId ? p.tracked.laneId === lane.id : p.laneName != null && p.laneName === lane.label)) ?? null;
+    // By the tracked lane's id; an untracked PR by its linked lane's stored name, on this machine only.
+    const pr = prs.find((p) => (p.tracked?.laneId ? p.tracked.laneId === lane.id : lane.local && p.laneName != null && p.laneName === lane.storedName)) ?? null;
     const rank = chat?.state === "needs_you" ? 0
       : chat ? 1
         : pr?.checksStatus === "failing" ? 2
@@ -123,9 +124,9 @@ function laneRows(lanes: readonly DashboardLane[], chats: readonly DashboardChat
 
 // ── Lanes: what is happening in each lane ──
 
-export function LanesWidget({ item, preview, expanded }: ProjectWidgetProps) {
+export function LanesWidget({ item, expanded }: ProjectWidgetProps) {
   const { snapshot, actions } = useProjectDashboardData();
-  const [filter, setFilter] = useWidgetSetting<"all" | "active" | "attention">(item, "filter", "all", preview, expanded);
+  const [filter, setFilter] = useWidgetSetting<"all" | "active" | "attention">(item, "filter", "all", expanded);
   const rows = useMemo(
     () => laneRows(snapshot?.lanes ?? [], snapshot?.chats ?? [], snapshot?.prs.open ?? []),
     [snapshot],
@@ -142,7 +143,6 @@ export function LanesWidget({ item, preview, expanded }: ProjectWidgetProps) {
 
   return (
     <ProjectWidgetCard
-      item={item}
       icon={GitBranch}
       title="Lanes"
       count={rows.length || null}
@@ -173,7 +173,7 @@ export function LanesWidget({ item, preview, expanded }: ProjectWidgetProps) {
               className="pd-row pdw-lane-row"
               data-idle={idle ? "true" : undefined}
               data-needs={chat?.state === "needs_you" ? "true" : undefined}
-              onClick={() => (chat ? actions.openChat(chat.sessionId) : actions.openLane(lane.id))}
+              onClick={() => (chat ? actions.openChat(chat.sessionId) : actions.openLane(lane.id, lane.machineId))}
             >
               <span className="pdw-lane-bar" style={lane.color ? { background: lane.color } : undefined} aria-hidden />
               <div className="pd-row-main">
@@ -236,7 +236,7 @@ export function LanesWidget({ item, preview, expanded }: ProjectWidgetProps) {
                     {lane.ahead}
                   </span>
                 ) : null}
-                {chat ? <span className="pd-row-ago">{formatAge(now - chat.lastActivityAt)}</span> : null}
+                {chat ? <span className="pd-row-ago">{relativeTimeShort(chat.lastActivityAt, now)}</span> : null}
               </span>
             </button>
           ))}
@@ -254,9 +254,9 @@ function TrackerMark({ tracker }: { tracker: ProjectHomeIssue["tracker"] }) {
   return <span className="pdw-tracker" data-tracker="jira" title="Jira">J</span>;
 }
 
-export function IssuesWidget({ item, preview, expanded }: ProjectWidgetProps) {
+export function IssuesWidget({ item, expanded }: ProjectWidgetProps) {
   const { snapshot, actions } = useProjectDashboardData();
-  const [stateFilter, setStateFilter] = useWidgetSetting<"all" | "started" | "todo">(item, "state", "all", preview, expanded);
+  const [stateFilter, setStateFilter] = useWidgetSetting<"all" | "started" | "todo">(item, "state", "all", expanded);
   const issues = useMemo(() => snapshot?.issues ?? [], [snapshot]);
   const filtered = useMemo(() => {
     if (stateFilter === "started") return issues.filter((issue) => issue.stateType === "started");
@@ -267,7 +267,6 @@ export function IssuesWidget({ item, preview, expanded }: ProjectWidgetProps) {
 
   return (
     <ProjectWidgetCard
-      item={item}
       icon={ListChecks}
       title="Issues"
       count={issues.length || null}
@@ -301,9 +300,9 @@ export function IssuesWidget({ item, preview, expanded }: ProjectWidgetProps) {
                   <TrackerMark tracker={issue.tracker} />
                   <span className="pdw-key kit-num">{issue.label}</span>
                   {issue.lanes[0] ? (
-                    <span className="pdw-link-chip" title={`Lane: ${laneDisplayName(issue.lanes[0].lane)}`}>
+                    <span className="pdw-link-chip" title={`Lane: ${laneDisplayName(issue.lanes[0])}`}>
                       <GitBranch size={10} aria-hidden />
-                      {laneDisplayName(issue.lanes[0].lane)}
+                      {laneDisplayName(issue.lanes[0])}
                     </span>
                   ) : null}
                   {issue.prs.length > 0 ? (

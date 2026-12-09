@@ -4,40 +4,16 @@ import { ArrowsOutSimple, Check, EyeSlash, Minus, Plus, X } from "@phosphor-icon
 import { toLayoutPx } from "../../lib/webZoom";
 import { AnchoredMenu } from "../ui/AnchoredMenu";
 import { Z_LAYERS } from "../ui/zLayers";
-import { GRID_GAP, itemSizeClass, shapeClasses, storedSizeFor, type HomeSizeClass, type Span } from "../home/homeGridPack";
+import { GRID_GAP, itemSizeClass, shapeClasses, storedSizeFor, type HomeSizeClass } from "../home/homeGridPack";
 import { dropLanding, type HomeDropTarget } from "../home/homeLayout";
+import { SizeGlyph } from "../home/HomeWidgetPicker";
 import { asHomeItems, useProjectDashboardStore, type ProjectWidgetItem } from "./projectDashboardLayout";
-import { HIDDEN_NOTE_PX, packForBox, packProjectWidgets, projectGridMetrics } from "./projectDashboardPack";
+import { packForBox, packProjectWidgets } from "./projectDashboardPack";
 import { PROJECT_WIDGET_CATALOG, SIZE_LABEL } from "./projectWidgetCatalog";
 import { ProjectWidgetRenderer } from "./projectWidgetRegistry";
 
 const WIDGET_DRAG_MIME = "application/x-daex-project-widget";
 const REFLOW = { type: "spring", stiffness: 460, damping: 38, mass: 0.9 } as const;
-
-/** A size's footprint: filled cells out of a 2×2 block. */
-export function SizeGlyph({ span }: { span: Span }) {
-  const cells = [
-    [0, 0],
-    [1, 0],
-    [0, 1],
-    [1, 1],
-  ] as const;
-  return (
-    <svg className="pd-size-glyph" width="22" height="22" viewBox="0 0 22 22" aria-hidden>
-      {cells.map(([x, y]) => (
-        <rect
-          key={`${x}${y}`}
-          x={1 + x * 11}
-          y={1 + y * 11}
-          width="9"
-          height="9"
-          rx="2"
-          data-on={x < span.w && y < span.h ? "true" : undefined}
-        />
-      ))}
-    </svg>
-  );
-}
 
 /** The widget's own content: inert while editing, so a drag never opens a pull request. */
 function InertWhile({ editing, children }: { editing: boolean; children: React.ReactNode }) {
@@ -58,7 +34,7 @@ function SizeMenu({ item, onClose, anchorRef }: { item: ProjectWidgetItem; onClo
   const shape = PROJECT_WIDGET_CATALOG[item.type];
   const current = itemSizeClass(item, shape);
   return (
-    <AnchoredMenu open anchorRef={anchorRef} onClose={onClose} placement="bottom-end" offset={6} zIndex={Z_LAYERS.popover} className="pd-pop pd-size-menu" role="menu" aria-label={`${shape.title} size`}>
+    <AnchoredMenu open anchorRef={anchorRef} onClose={onClose} placement="bottom-end" offset={6} zIndex={Z_LAYERS.popover} className="kit-popover pd-size-menu" role="menu" aria-label={`${shape.title} size`}>
       {shapeClasses(shape).map((cls: HomeSizeClass) => {
         const span = shape.classes[cls]!;
         return (
@@ -74,7 +50,7 @@ function SizeMenu({ item, onClose, anchorRef }: { item: ProjectWidgetItem; onClo
             }}
           >
             <span>
-              <SizeGlyph span={span} />
+              <SizeGlyph className="pd-size-glyph" span={span} />
               {SIZE_LABEL[cls]}
             </span>
             {cls === current ? <Check size={13} weight="bold" aria-hidden /> : null}
@@ -152,12 +128,10 @@ export function ProjectWidgetGrid({
     return () => observer.disconnect();
   }, []);
 
-  const packed = useMemo(() => (box && box.width >= 1 && box.height >= 1 ? packForBox(items, box.width, box.height) : null), [items, box]);
+  const packedBox = useMemo(() => (box && box.width >= 1 && box.height >= 1 ? packForBox(items, box.width, box.height) : null), [items, box]);
+  const packed = packedBox?.result ?? null;
   // The metrics the result was packed at, for drop landings during a drag.
-  const metrics = useMemo(() => {
-    if (!box || !packed) return null;
-    return projectGridMetrics(box.width, packed.hidden.length > 0 ? Math.max(1, box.height - HIDDEN_NOTE_PX) : box.height);
-  }, [box, packed]);
+  const metrics = packedBox?.metrics ?? null;
 
   useEffect(() => {
     if (!editing) {
