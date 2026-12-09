@@ -20,6 +20,7 @@ import { CloudIphoneSheet, useCloudIphoneSheetAnchor } from "../app/CloudIphoneS
 import { useCloudPhoneMarkOnScreen } from "../../state/cloudPhoneLive";
 import { useTabCopyPin } from "../../state/repositoryScope";
 import { workToolDefinition } from "./workTools";
+import { requestWorkTool } from "./workToolRequests";
 import { BrandMark, osBrandForPlatform } from "./workToolBrandMarks";
 import { CloudIphoneMark, IosSimulatorMark } from "./workToolTileMarks";
 
@@ -372,7 +373,14 @@ function CloudIphoneMarkButton({
       {sheet.pos ? (
         // The sheet is portalled, but its events still bubble through the row: keep them out of it.
         <span className="contents" onClick={stop} {...handlers}>
-          <CloudIphoneSheet pos={sheet.pos} pin={pin} inUseBy={inUseBy} onClose={sheet.close} />
+          <CloudIphoneSheet
+            pos={sheet.pos}
+            pin={pin}
+            inUseBy={inUseBy}
+            onClose={sheet.close}
+            // Only the active chat's header: that chat already drives this phone, so the viewer can't open another one.
+            onViewPhone={header ? () => requestWorkTool("ios") : undefined}
+          />
         </span>
       ) : null}
     </>

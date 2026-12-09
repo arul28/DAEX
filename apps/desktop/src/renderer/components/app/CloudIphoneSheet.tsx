@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowSquareOut, Check, Clock, Minus, Stop, Warning } from "@phosphor-icons/react";
+import { ArrowSquareOut, Check, Clock, DeviceMobile, Minus, Stop, Warning } from "@phosphor-icons/react";
 import type { OpenProjectBinding } from "../../../shared/types";
 import {
   CLOUD_PHONE_MAX_MINUTES,
@@ -126,11 +126,14 @@ export function CloudIphoneSheet({
   pin,
   onClose,
   inUseBy = null,
+  onViewPhone,
 }: {
   pos: CloudIphoneSheetPos;
   pin: OpenProjectBinding | null;
   onClose: () => void;
   inUseBy?: string | null;
+  /** Opens this chat's phone in the Work tools pane. Only the active chat's header passes it, so it never opens another phone. */
+  onViewPhone?: () => void;
 }) {
   const live = useCloudPhoneLive();
   const liveStatus = live.status;
@@ -185,7 +188,7 @@ export function CloudIphoneSheet({
       onClose={onClose}
     >
       <div className="adecm-popover adecm-sheet" style={{ maxHeight: pos.maxHeight, width: "100%" }}>
-        <CloudIphoneCard now={now} warn={warn} stopAt={stopAt} pin={pin} inUseBy={inUseBy} reading={reading} onRefresh={refresh} onDone={onClose} />
+        <CloudIphoneCard now={now} warn={warn} stopAt={stopAt} pin={pin} inUseBy={inUseBy} reading={reading} onRefresh={refresh} onDone={onClose} onViewPhone={onViewPhone} />
       </div>
     </HeaderSheet>
   );
@@ -203,6 +206,7 @@ function CloudIphoneCard({
   reading,
   onRefresh,
   onDone,
+  onViewPhone,
 }: {
   now: number;
   warn: boolean;
@@ -212,6 +216,7 @@ function CloudIphoneCard({
   reading: SheetRead;
   onRefresh: () => void;
   onDone: () => void;
+  onViewPhone?: () => void;
 }) {
   const live = useCloudPhoneLive();
   const status = live.status;
@@ -383,6 +388,9 @@ function CloudIphoneCard({
         ) : null}
         {status ? <PhoneInspector status={status} now={now} /> : null}
         <ActionDock>
+          {onViewPhone && !starting ? (
+            <CardButton variant="primary" onClick={() => { onDone(); onViewPhone(); }}><DeviceMobile size={12} aria-hidden="true" />View iPhone</CardButton>
+          ) : null}
           {!starting ? (
             <CardButton disabled={busy != null} onClick={() => act("keep")} title="Restarts the idle count">
               <Clock size={12} aria-hidden="true" />{busy === "keep" ? "Keeping on…" : "Keep on"}
