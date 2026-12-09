@@ -42,7 +42,7 @@ export function cloudComputerComingUp(
   computer: Pick<CloudInstance, "id" | "status" | "awakeSince">,
   now: number = Date.now(),
 ): boolean {
-  if (computer.status === "starting" || computer.status === "waking") return true;
+  if (computer.status === "starting" || computer.status === "waking" || computer.status === "updating") return true;
   return computer.status === "running" && computer.awakeSince != null
     && now - computer.awakeSince < wokenMachineConnectWaitMs(isCloudMacInstanceId(computer.id));
 }

@@ -12649,16 +12649,18 @@ export function AgentChatPane({
     [chatCloudLaneComputers, chatCloudLaneId],
   );
   const chatCloudComputerAwake = chatCloudComputer?.state === "running";
+  const chatCloudComputerUpdating = chatCloudComputer?.updating === true;
   // While queued messages wait, the working line under the chat says for what.
   const cloudQueueWait = useMemo(() => (scopeComputerResting ? null : cloudQueueWaitLine(cloudQueuedBubbles.open, {
     laneChange: chatLaneChangeKind,
     wake: cloudQueue.wake?.state,
     waking: cloudQueue.waking,
     computerAwake: chatCloudComputerAwake,
+    computerUpdating: chatCloudComputerUpdating,
     isMac: chatCloudComputer?.os === "mac",
     connected: Boolean(chatConnectionMark),
     agentLabel: providerDisplayLabel(selectedSession?.provider, "the agent"),
-  })), [chatCloudComputer?.os, chatCloudComputerAwake, chatConnectionMark, chatLaneChangeKind, cloudQueue.wake?.state, cloudQueue.waking, cloudQueuedBubbles.open, scopeComputerResting, selectedSession?.provider]);
+  })), [chatCloudComputer?.os, chatCloudComputerAwake, chatCloudComputerUpdating, chatConnectionMark, chatLaneChangeKind, cloudQueue.wake?.state, cloudQueue.waking, cloudQueuedBubbles.open, scopeComputerResting, selectedSession?.provider]);
   const lastChatConnectionMarkRef = useRef(chatConnectionMark);
   useEffect(() => {
     const previous = lastChatConnectionMarkRef.current;
@@ -26724,11 +26726,13 @@ export function AgentChatPane({
                           ? cloudQueueWait.label
                           : chatConnectionMark
                             ? `Starting ${providerDisplayLabel(selectedSession?.provider, "the agent")}…`
-                            : chatCloudComputerAwake
-                              ? "Computer is awake · connecting…"
-                              : chatCloudComputer?.os === "mac"
-                                ? "Starting the Mac…"
-                                : null}
+                            : chatCloudComputerUpdating
+                              ? "Updating and waking the computer…"
+                              : chatCloudComputerAwake
+                                ? "Computer is awake · connecting…"
+                                : chatCloudComputer?.os === "mac"
+                                  ? "Starting the Mac…"
+                                  : null}
                         usageLimitResumeActive={usageLimitResume != null}
                         usageLimitResumeTurnId={usageLimitLive ? usageLimitResume?.turnId ?? null : null}
                         usageLimitResumeResetAtMs={usageLimitPausedResetAtMs}

@@ -38,10 +38,17 @@ daex_json_string() {
 }
 
 # The channel's newest release (1.2.3 or 1.2.3-beta.4) for a running version,
-# or nothing when the feed can't be read.
+# or nothing when the feed can't be read. `ADE_CLOUD_CHANNEL` (passed by the
+# server at boot after following the account's track) takes precedence so a
+# Beta Mac stays on Beta even across stable-numbered releases and a Stable Mac
+# whose account moved to Beta switches immediately.
 daex_channel_newest() {
   local url="$DAEX_STABLE_FEED_URL" tag
-  case "$1" in *-beta*) url="$DAEX_BETA_FEED_URL" ;; esac
+  case "${ADE_CLOUD_CHANNEL:-}" in
+    beta) url="$DAEX_BETA_FEED_URL" ;;
+    stable) url="$DAEX_STABLE_FEED_URL" ;;
+    *) case "$1" in *-beta*) url="$DAEX_BETA_FEED_URL" ;; esac ;;
+  esac
   tag=$(curl -fsSL --max-time 20 "$url" 2>/dev/null | daex_json_string tag)
   tag=${tag#v}
   printf '%s\n' "$tag" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'

@@ -30,7 +30,7 @@ export async function patchCloudMetadata(
 const WAKE_TRANSIENT_CODES = new Set(["try_again", "wake_failed", "wake_timeout", "host_mesh_not_ready", "http_524", "timeout"]);
 /** Codes that can arrive after a slow (~120 s) proxy/request timeout where the provider may have already started waking the box. */
 const WAKE_TIMEOUT_RECOVERY_CODES = new Set(["try_again", "http_524", "timeout"]);
-const WAKE_AWAKE_STATUSES = new Set(["running", "starting", "waking"]);
+const WAKE_AWAKE_STATUSES = new Set(["running", "starting", "waking", "updating"]);
 /** A machine put to sleep a moment ago can take a few seconds to finish going to sleep; kept under the 30 s an IPC call may wait. */
 const WAKE_RETRY_DEADLINE_MS = CLOUD_WAKE_RETRY_MS;
 const WAKE_RETRY_DELAY_MS = 500;

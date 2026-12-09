@@ -686,11 +686,16 @@ export const STARTING_STATUS_PRESENTATION: SessionStatusPresentation = { ...WAKI
 /** The computer is already awake (`running`), and the chat is connecting to DAEX on it. */
 export const CONNECTING_STATUS_PRESENTATION: SessionStatusPresentation = { ...WAKING_STATUS_PRESENTATION, label: "Connecting" };
 
+/** The computer is updating its image as part of waking. */
+export const UPDATING_STATUS_PRESENTATION: SessionStatusPresentation = { ...WAKING_STATUS_PRESENTATION, label: "Updating" };
+
 /** Status presentation while a send is waking/connecting to its cloud computer. */
 export function wakingStatusPresentation(
   computerState: string | undefined,
   os: string | undefined,
+  updating?: boolean,
 ): SessionStatusPresentation {
+  if (updating) return UPDATING_STATUS_PRESENTATION;
   if (computerState === "running") return CONNECTING_STATUS_PRESENTATION;
   if (os === "mac") return STARTING_STATUS_PRESENTATION;
   return WAKING_STATUS_PRESENTATION;

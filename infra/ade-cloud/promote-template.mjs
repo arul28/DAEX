@@ -307,22 +307,31 @@ async function test(build, minVersion, expectVersion) {
 // `cloud_settings` holds the server's settings (apps/account-directory/src/cloud/).
 // The channel's image key, and auto_update_<channel>: the image a passed check
 // lets that channel's computers update to on their own. Stable also writes
-// template_version, the one setting older Workers read.
-function setVersion(env, build, channel) {
+// template_version, the one setting older Workers read. When the promoted
+// release version is known (`releaseVersion`), `mac_min_version_<channel>` moves
+// with it so even existing DAEX Cloud Macs still running older drive scripts
+// (`daex_floor_at_start`) update to the promoted release on their next wake.
+const MAC_VERSION_SHAPE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?$/;
+
+function setVersion(env, build, channel, releaseVersion = null) {
   const database = DATABASES[env];
   if (!database) fail("--env must be production, development or local.");
   const version = `${TEMPLATE}@${build}`;
-  const keys = channel === "stable"
+  const entries = (channel === "stable"
     ? ["template_version_stable", "template_version", "auto_update_stable"]
-    : ["template_version_beta", "auto_update_beta"];
+    : ["template_version_beta", "auto_update_beta"]).map((name) => [name, version]);
+  const cleanRelease = releaseVersion ? bareVersion(releaseVersion) : "";
+  if (cleanRelease && MAC_VERSION_SHAPE.test(cleanRelease)) {
+    entries.push([`mac_min_version_${channel}`, cleanRelease]);
+  }
   const now = Date.now();
-  const sql = keys.map((name) => `INSERT INTO cloud_settings (key, value, updated_at) VALUES ('${name}', '${version}', ${now}) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at;`).join(" ");
+  const sql = entries.map(([name, value]) => `INSERT INTO cloud_settings (key, value, updated_at) VALUES ('${name}', '${value}', ${now}) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at;`).join(" ");
   const location = env === "local" ? "--local" : "--remote";
   execFileSync("npx", ["--yes", "wrangler", "d1", "execute", database, location, "--command", sql, ...(env === "production" ? ["--env", "production"] : [])], {
     cwd: DIRECTORY_APP,
     stdio: "inherit",
   });
-  console.log(`${env}: ${keys.join(", ")} now ${version}`);
+  console.log(`${env}: ${entries.map(([name, value]) => `${name}=${value}`).join(", ")}`);
 }
 
 const args = parseArgs(process.argv.slice(2));
@@ -354,6 +363,6 @@ if (args.moveBack != null) {
   if (args.move) {
     // What the computer really ran, too: a build of a prerelease never becomes stable.
     if (args.channel === "stable" && isPrerelease(version)) fail(`${TEMPLATE}@${args.build} runs ${version}, a prerelease; stable never moves to one.`);
-    setVersion(args.env, args.build, args.channel);
+    setVersion(args.env, args.build, args.channel, args.expectVersion ?? version);
   }
 }

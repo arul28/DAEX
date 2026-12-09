@@ -195,6 +195,7 @@ import {
   readUpdateTargets,
   recordBootReport,
   startCloudUpdate,
+  updateBootStatements,
   updateCheckOf,
   withUpdateFacts,
 } from "./updates";
@@ -744,8 +745,7 @@ async function eventWakeComputer(env: CloudEnv, computer: ComputerRow, now: numb
   if (await awakeRoom(env, computer, now)) return "refused:too_many_awake";
   // A delete holds it (an idle cleanup's, or a move from its saved copy): a wake now would put work after the save.
   if (!await takeFromDeletes(env, computer.instance_id, now)) return "refused:computer_deleting";
-  const status = await startInstanceResilient(provider, computer.instance_id, reason);
-  await recordStatus(env, computer, status, now, reason);
+  await wakeOrUpdateComputer(env, provider, computer, now, reason);
   return "woken";
 }
 
@@ -1020,14 +1020,14 @@ const providerMadeNothing = (error: unknown): boolean =>
 const isOriginTimeoutError = (error: unknown): error is CloudProviderError =>
   error instanceof CloudProviderError && (error.status === 524 || error.code === "timeout");
 
-const AWAKE_OR_WAKING_STATUSES = new Set(["running", "starting", "waking"]);
+const AWAKE_OR_WAKING_STATUSES = new Set(["running", "starting", "waking", "updating"]);
 
 /**
  * Starts or wakes a computer, reconciling Cloudflare `524` / request timeouts
  * against `getInstance` before surfacing a failure. If the provider already
- * transitioned the computer to `running`/`starting`/`waking`, return that
- * status cleanly; otherwise surface a retryable `try_again` (503) so clients
- * retry instead of hard-failing with `http_524`.
+ * transitioned the computer to `running`/`starting`/`waking`/`updating`, return
+ * that status cleanly; otherwise surface a retryable `try_again` (503) so
+ * clients retry instead of hard-failing with `http_524`.
  */
 async function startInstanceResilient(
   provider: CloudProvider,
@@ -1051,6 +1051,69 @@ async function startInstanceResilient(
     }
     throw new CloudProviderError(cloudErrorMessage(TRY_AGAIN_CODE, 503), TRY_AGAIN_CODE, 503);
   }
+}
+
+/**
+ * Wakes a computer, updating a resting Linux computer to its channel's checked
+ * automatic image (`auto_update_<channel>`) first when behind. Updating on
+ * wake keeps computers current even if an older brain's idle updater could not
+ * run, rides a free billing window until the boot report arrives, and falls
+ * back to a normal wake on any provider update failure so wakes never break.
+ * Macs update themselves on boot in `supervise.sh`.
+ */
+async function wakeOrUpdateComputer(
+  env: CloudEnv,
+  provider: CloudProvider,
+  computer: ComputerRow,
+  now: number,
+  wakeReason: string,
+): Promise<{ status: string; updated: boolean }> {
+  // Already mid-update on the provider: don't issue a competing start against it.
+  if (computer.update_state === "updating" && computer.status === "updating") {
+    return { status: "updating", updated: true };
+  }
+  const restingLinux = !isMacRow(computer) && (computer.status === "sleeping" || computer.status === "stopped");
+  if (restingLinux) {
+    await followAccountTrack(env, computer, now);
+    const targets = await readUpdateTargets(env);
+    if (isBehindAutomatic(computer, targets, now)) {
+      const target = automaticTemplate(targets, channelOfComputer(computer));
+      if (target) {
+        try {
+          const started = await startCloudUpdate(env, provider, computer, { reason: "wake", target, expectsReport: true, now });
+          let status = started.status;
+          // Some providers swap the image while leaving a sleeping instance asleep:
+          // start it right away so this wake actually boots it, keeping the free window.
+          if (!isMeteredStatus(status) && status !== "starting" && status !== "waking") {
+            status = await startInstanceResilient(provider, computer.instance_id, wakeReason);
+            const bootStmts = updateBootStatements(env, computer, status, now);
+            if (bootStmts?.length) await env.DB.batch(bootStmts);
+            else await recordStatus(env, computer, status, now, wakeReason);
+          }
+          return { status, updated: true };
+        } catch (error) {
+          if (error instanceof CloudProviderError && error.code === "instance_suspended") throw error;
+          if (error instanceof CloudUpdateInProgressError || isOriginTimeoutError(error)) {
+            const seen = await provider.getInstance(computer.instance_id).catch(() => null);
+            if (seen && AWAKE_OR_WAKING_STATUSES.has(seen.status)) {
+              if (!(error instanceof CloudUpdateInProgressError)) {
+                await recordStatus(env, computer, seen.status, now, wakeReason);
+              }
+              return { status: seen.status, updated: seen.status === "updating" || error instanceof CloudUpdateInProgressError };
+            }
+          }
+          logCloud("cloud.wake_update_fallback", {
+            instanceId: computer.instance_id,
+            wakeReason,
+            code: error instanceof CloudProviderError ? error.code : error instanceof CloudUpdateInProgressError ? "update_in_progress" : "unknown",
+          });
+        }
+      }
+    }
+  }
+  const status = await startInstanceResilient(provider, computer.instance_id, wakeReason);
+  await recordStatus(env, computer, status, now, wakeReason);
+  return { status, updated: false };
 }
 
 /** The create's tags: its request id (the client's, or a new one) and this server's environment, which no client sets. */
@@ -1771,9 +1834,10 @@ async function rewakeForQueuedMessage(env: CloudEnv, computer: ComputerRow, prov
       await new Promise((resolve) => setTimeout(resolve, REWAKE_STATE_WAIT_MS));
     }
   }
-  await recordStatus(env, current, await provider.startInstance(current.instance_id, IDLE_REWOKEN_ACTION), now, IDLE_REWOKEN_ACTION);
+  const woken = await wakeOrUpdateComputer(env, provider, current, now, IDLE_REWOKEN_ACTION);
   // The brain drains at the wake too; this covers an image whose brain doesn't.
-  if (!mac) await provider.exec(current.instance_id, CLOUD_COMPUTER_COMMANDS.drainMessages, DRAIN_EXEC_TIMEOUT_MS);
+  // When an image update started on wake, the freshly booted brain drains on start.
+  if (!mac && !woken.updated) await provider.exec(current.instance_id, CLOUD_COMPUTER_COMMANDS.drainMessages, DRAIN_EXEC_TIMEOUT_MS);
 }
 
 async function handleStart(request: Request, env: CloudEnv, computer: ComputerRow, provider: CloudProvider, { now, waitUntil }: CloudRequestContext): Promise<Response> {
@@ -1808,13 +1872,12 @@ async function handleStart(request: Request, env: CloudEnv, computer: ComputerRo
   const reason = body.cause === "machine_call" ? "machine_call" : "user";
   let status: string;
   try {
-    status = await startInstanceResilient(provider, computer.instance_id, reason);
+    ({ status } = await wakeOrUpdateComputer(env, provider, computer, now, reason));
   } catch (error) {
     // The provider holds a computer whose plan payment failed: the server's sentence (CONTRACTS 5), not the provider's.
     if (error instanceof CloudProviderError && error.code === "instance_suspended") return fail("plan_past_due", CLOUD_PLAN_PAST_DUE_SENTENCE, 402);
     throw error;
   }
-  await recordStatus(env, computer, status, now, reason);
   return json({ status });
 }
 
@@ -2350,7 +2413,9 @@ const instanceRoutes: Record<string, (request: Request, env: CloudEnv, computer:
     const body = await readJson(request);
     if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
     const adeVersion = shortText(body.adeVersion, 64);
-    const { sleepWhenIdle } = await recordBootReport(env, computer, adeVersion, now);
+    const { sleepWhenIdle, closedFreeWindow } = await recordBootReport(env, computer, adeVersion, now);
+    // Pricing v3: when an automatic update's free window just closed, metering begins now on the current price.
+    if (closedFreeWindow) await syncComputerPrice(env as GravityEnv, computer, now);
     // A DAEX Cloud Mac asks for no update: its next session starts on the channel written here.
     await followAccountTrack(env, computer, now);
     // The message queue reads the features (`chatWakeFor`). Every report replaces them: an older image sends none.
@@ -2870,7 +2935,8 @@ function chatWakeFor(request: Request, env: CloudEnv, userId: string, provider: 
     check: async (computer, { outsideAgent, message }) => {
       const planRefused = await planRefusal(computer, outsideAgent, computer.multiplier_milli, message);
       if (planRefused) return planRefused;
-      if (computer.update_state === "updating") return fail("update_in_progress", new CloudUpdateInProgressError().message, 409);
+      const wakeUpdating = computer.update_state === "updating" && computer.update_reason === "wake";
+      if (computer.update_state === "updating" && !wakeUpdating) return fail("update_in_progress", new CloudUpdateInProgressError().message, 409);
       // A computer whose boot report didn't list `chat_queue` can't drain, and the image a
       // wake would update it to may have no drain either: the client wakes it and sends.
       // No report yet (a slow first boot, or a report that failed and retries) is not known
@@ -2890,22 +2956,33 @@ function chatWakeFor(request: Request, env: CloudEnv, userId: string, provider: 
       if (capped) return capped.response;
       const refused = await idleUseRefusal(env, computer, now);
       if (refused) return refused;
-      return { state: awake && computer.idle_claimed_at == null ? "awake" : "waking" };
+      return { state: awake && !wakeUpdating && computer.idle_claimed_at == null ? "awake" : "waking" };
     },
     wakeAndDrain: async (computer) => {
       if (!provider) {
         reportCloudFailure("cloud.no_provider_key");
         return;
       }
-      const wasAwake = isMeteredStatus(computer.status) && computer.idle_claimed_at == null;
-      if (!wasAwake) {
-        await recordStatus(env, computer, await startInstanceResilient(provider, computer.instance_id, "chat_message"), now, "chat_message");
+      if (computer.update_state === "updating" && computer.update_reason === "wake") {
+        // Already waking via an image update: once running, ask it to drain in case
+        // its startup drain ran just before this message arrived; while still updating,
+        // the freshly booted brain drains the queue on start.
+        if (computer.status === "running" && !isMacRow(computer)) {
+          await provider.exec(computer.instance_id, CLOUD_COMPUTER_COMMANDS.drainMessages, DRAIN_EXEC_TIMEOUT_MS).catch(() => undefined);
+        }
+        return;
       }
-      // A Mac that just started (`starting`/`waking`) drains the queue when its brain boots;
-      // calling exec while NoMac is still booting fails with `try_again`. A Mac that is already
-      // running (including one that was idle-claimed and kept its brain across `startInstance`)
-      // and any Linux computer (which may resume from RAM without restarting its brain) gets exec.
-      if (!isMacRow(computer) || isMeteredStatus(computer.status)) {
+      const wasAwake = isMeteredStatus(computer.status) && computer.idle_claimed_at == null;
+      let updated = false;
+      if (!wasAwake) {
+        ({ updated } = await wakeOrUpdateComputer(env, provider, computer, now, "chat_message"));
+      }
+      // A Mac that just started (`starting`/`waking`) or a Linux computer that just
+      // started an image update on wake drains the queue when its brain boots; calling
+      // exec while it is still booting/updating fails. A Mac that is already running
+      // (including one that was idle-claimed and kept its brain across `startInstance`)
+      // and a Linux computer resumed without an image update gets exec.
+      if (!updated && (!isMacRow(computer) || isMeteredStatus(computer.status))) {
         await provider.exec(computer.instance_id, CLOUD_COMPUTER_COMMANDS.drainMessages, DRAIN_EXEC_TIMEOUT_MS);
       }
     },

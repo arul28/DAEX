@@ -81,6 +81,7 @@ function runUpdate(root, { beta, stable, env = {} }) {
 const cases = [
   { name: "a beta drive moves to the Beta feed's newest", template: "1.2.138-beta.7", beta: "v1.2.138-beta.21", stable: "v1.2.137", want: { rc: 0, running: "1.2.138-beta.21", installs: ["1.2.138-beta.21"] } },
   { name: "a stable drive follows the stable feed, never the beta one", template: "1.2.137", beta: "v1.2.139-beta.3", stable: "v1.2.138", want: { rc: 0, running: "1.2.138", installs: ["1.2.138"] } },
+  { name: "ADE_CLOUD_CHANNEL=beta moves a stable-numbered drive onto the beta feed", template: "1.2.138", beta: "v1.2.139-beta.3", stable: "v1.2.138", env: { ADE_CLOUD_CHANNEL: "beta" }, want: { rc: 0, running: "1.2.139-beta.3", installs: ["1.2.139-beta.3"] } },
   { name: "a beta drive moves to the stable release of its version", template: "1.2.138-beta.21", beta: "v1.2.138", stable: "v1.2.138", want: { rc: 0, running: "1.2.138", installs: ["1.2.138"] } },
   { name: "the channel's newest already runs: nothing is installed", template: "1.2.138-beta.21", beta: "v1.2.138-beta.21", want: { rc: 0, running: "1.2.138-beta.21", installs: [] } },
   { name: "a feed that names an older build never moves the drive back", template: "1.2.138-beta.7", home: "1.2.138-beta.21", beta: "v1.2.138-beta.9", env: { ADE_MIN_VERSION: "1.2.138-beta.20" }, want: { rc: 0, running: "1.2.138-beta.21", installs: [] } },

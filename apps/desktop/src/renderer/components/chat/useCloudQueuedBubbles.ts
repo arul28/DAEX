@@ -105,6 +105,8 @@ export function cloudQueueWaitLine(
     waking: boolean;
     /** The computer already reports `running` (matches the header popover's "Awake"). */
     computerAwake?: boolean;
+    /** The computer is updating its image as part of waking. */
+    computerUpdating?: boolean;
     /** A DAEX Cloud Mac starts rather than wakes. */
     isMac?: boolean;
     /** The chat's connection to its computer is up again. */
@@ -119,6 +121,7 @@ export function cloudQueueWaitLine(
   else if (state.laneChange === "resize") label = "Changing the computer's size…";
   else if (state.wake === "launching" || open.some((message) => message.launchId)) label = "Starting a new computer…";
   else if (state.connected || open.some((message) => message.state === "sending" || message.state === "delivered")) label = `Starting ${state.agentLabel}…`;
+  else if (state.computerUpdating) label = "Updating and waking the computer…";
   else if (state.computerAwake) label = "Computer is awake · connecting…";
   else label = state.waking ? (state.isMac ? "Starting the Mac…" : null) : "Waiting for the computer…";
   return { sinceMs, label };

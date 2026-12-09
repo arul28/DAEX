@@ -227,8 +227,8 @@ struct CloudServerInstance: Decodable, Equatable {
   /// The lane's project (`github.com/owner/repo`).
   var projectOrigin: String? { fact("ade_project_origin")?.lowercased() }
   var isAwake: Bool { status == "running" && !idleSaving }
-  /// Already starting: its ADE answers soon, with no wake of its own.
-  var isComingUp: Bool { status == "starting" || status == "waking" }
+  /// Already starting or updating: its ADE answers soon, with no wake of its own.
+  var isComingUp: Bool { status == "starting" || status == "waking" || status == "updating" }
   var isGone: Bool { status == "deleted" }
   /// Asleep or stopped: not running, not coming up, not deleted. A computer
   /// going to sleep counts too (nothing dials it), see `isStopping`.

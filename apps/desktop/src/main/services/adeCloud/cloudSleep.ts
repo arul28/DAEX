@@ -189,9 +189,9 @@ export async function wakeCloudMachineForUse(
       ? { state: "woken", instanceId: instance.id, wakeMs: 0 }
       : { state: "awake", instanceId: instance.id };
   }
-  // Already coming up (another wake, or the provider's own): its ADE answers in a
-  // few seconds, so the caller waits for it the same as after our wake.
-  if ((instance.status === "starting" || instance.status === "waking") && !idleSaving) {
+  // Already coming up (another wake, an update-on-wake, or the provider's own): its ADE answers
+  // soon, so the caller waits for it the same as after our wake.
+  if ((instance.status === "starting" || instance.status === "waking" || instance.status === "updating") && !idleSaving) {
     return { state: "woken", instanceId: instance.id, wakeMs: 0 };
   }
   if (instance.pastDue) {
@@ -215,7 +215,7 @@ export async function wakeCloudMachineForUse(
     // The start's answer can be lost (a timeout, "busy changing state") while
     // the computer comes up all the same: then it is waited for, not failed.
     const after = instance.status === "running" ? null : await client.getInstance(instance.id).catch(() => null);
-    if (after?.status !== "starting" && after?.status !== "waking" && after?.status !== "running") throw error;
+    if (after?.status !== "starting" && after?.status !== "waking" && after?.status !== "updating" && after?.status !== "running") throw error;
     options.logger?.info?.("cloud.wake_answer_lost_but_starting", { instanceId: instance.id, status: after.status, error: getErrorMessage(error) });
     return { state: "woken", instanceId: instance.id, wakeMs: now() - started };
   }

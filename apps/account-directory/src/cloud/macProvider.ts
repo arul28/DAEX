@@ -91,6 +91,7 @@ import { CloudProviderError, TRY_AGAIN_CODE, type CloudCreateInput, type CloudPr
 import { syncComputerPrice } from "./adPrice";
 import type { GravityEnv } from "./gravity";
 import { earnedLeftForLimits, extraActiveForLimits, includedMilliOf, logCloud, readSetting, reportCloudFailure, statusChangeStatements, type CloudEnv, type ComputerRow, type StatusGuard } from "./store";
+import { followAccountTrack } from "./updates";
 import { sha256Hex } from "../sinkUtils";
 
 /* ---- Numbers ---- */
@@ -763,17 +764,20 @@ export async function bootMac(env: CloudEnv, row: ComputerRow, sessionId: string
   const claimed = await env.DB.prepare("update cloud_computers set mac_booted_session = ?, mac_boot_job_id = ? where instance_id = ? and mac_session_id = ? and coalesce(mac_booted_session, '') <> ?")
     .bind(sessionId, `${MAC_BOOT_PENDING}${now}`, row.instance_id, sessionId, sessionId).run();
   if ((claimed.meta?.changes ?? 0) !== 1) return "taken";
+  await followAccountTrack(env, row, now);
+  const channel = row.channel === "beta" ? "beta" : "stable";
   const bootEnv: Record<string, string> = {
     ...bootEnvOf(row),
     ADE_HOST_INSTANCE_ID: `cloud:${row.instance_id}`,
     ADE_CLOUD_INSTANCE_ID: row.instance_id,
+    ADE_CLOUD_CHANNEL: channel,
     // The run the brain reports from (its drive's use is kept only for this session: `recordMacLiveDrive`).
     ADE_CLOUD_MAC_SESSION: sessionId,
     ...testWorkerAccountEnv(env),
   };
   const launchId = bootEnv.ADE_LAUNCH_ID;
   const [rawMinVersion, code] = await Promise.all([
-    readSetting(env, `mac_min_version_${row.channel === "beta" ? "beta" : "stable"}`),
+    readSetting(env, `mac_min_version_${channel}`),
     launchId ? macBootJoinCode(env, launchId, row.instance_id, now) : Promise.resolve(null),
   ]);
   const minVersion = rawMinVersion?.trim();
