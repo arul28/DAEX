@@ -1705,7 +1705,10 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   or when a turn or CLI launch targets an opted-in Claude pass account.
 - Sign-ins also come down to the person's own computers that have none for that
   provider, never replacing a local one; Claude OAuth tokens never come down
-  (only an opted-in verified Claude pass). Copilot has no copy
+  (only an opted-in verified Claude pass). A login the person removed
+  from DAEX ("Remove login", account setting `providerLogins.removedOwn`,
+  one-way codes) is never captured from any computer, and a copy of it the
+  sync down wrote is taken away (`removedOwnLogins.ts`). Copilot has no copy
   of its own: on DAEX Cloud it uses the account's GitHub login
   (`integration/github-cli`), which Settings › Integrations manages.
 - **OpenCode** (`providerLoginCarry.ts`, `openCodeCarryWriter.ts`): only the

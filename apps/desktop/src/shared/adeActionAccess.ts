@@ -816,8 +816,8 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "list", "loginStatus", "getSettings",
     ],
     write: [
-      "create", "remove", "signOut", "rename", "setDefault", "setAccent", "dismissReplaced", "loginStart",
-      "loginSubmitCode", "loginCancel", "setSettings", "loginCommand", "refresh",
+      "create", "remove", "signOut", "rename", "setDefault", "setAccent", "dismissReplaced", "removeOwnLogin",
+      "restoreOwnLogin", "loginStart", "loginSubmitCode", "loginCancel", "setSettings", "loginCommand", "refresh",
     ],
   },
   provider_logins: {

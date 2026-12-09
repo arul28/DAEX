@@ -3120,6 +3120,8 @@ export const PROVIDER_ACCOUNT_REMOTE_COMMANDS = {
   rename: "controller",
   setDefault: "controller",
   dismissReplaced: "controller",
+  removeOwnLogin: "controller",
+  restoreOwnLogin: "controller",
   setSettings: "controller",
   loginStart: "controller",
   loginSubmitCode: "controller",

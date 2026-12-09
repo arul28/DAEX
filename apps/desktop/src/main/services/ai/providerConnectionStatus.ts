@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { isOwnLoginRemovedHere } from "../providerLogins/removedOwnLogins";
 import type { AiProviderConnectionStatus, AiProviderConnections, AiProviderSignInState } from "../../../shared/types";
 import { droidSavedLoginVerdict, type CliAuthStatus } from "./authDetector";
 import { checkKimiWindowsPrerequisites, type CopilotSdkRuntimeResolution } from "./acpExecutables";
@@ -282,6 +283,12 @@ export async function buildProviderConnections(
      * report the provider as signed in.
      */
     brokenDefaultProviders?: ReadonlySet<string> | null;
+    /**
+     * Providers whose own login on this machine the person removed from DAEX
+     * ("Remove login"): it is someone else's, so it says nothing about whether
+     * the person is signed in. Only their DAEX accounts (and env keys) count.
+     */
+    removedDefaultProviders?: ReadonlySet<string> | null;
     /** The open project, whose `.claude` settings can name an `apiKeyHelper`. */
     projectRoot?: string | null;
   },
@@ -300,8 +307,12 @@ export async function buildProviderConnections(
     claudeApiKeyHelperConfigured(process.env, options?.projectRoot),
   ]);
   const signedInAccounts = options?.signedInAccountProviders ?? null;
-  const brokenDefaultProviders = options?.brokenDefaultProviders ?? null;
+  const removedDefault = options?.removedDefaultProviders ?? null;
+  const brokenDefaultProviders = removedDefault?.size
+    ? new Set([...(options?.brokenDefaultProviders ?? []), ...removedDefault])
+    : options?.brokenDefaultProviders ?? null;
   const claudeDefaultCreds = brokenDefaultProviders?.has("claude") ? null : claudeLocalCreds;
+  const codexDefaultCreds = brokenDefaultProviders?.has("codex") ? null : codexLocalCreds;
   // A login item the secret read could not parse, or could not read now
   // (a locked keychain): its attributes still say whether one is there — except
   // when the default account's login is already known broken on this machine.
@@ -314,7 +325,7 @@ export async function buildProviderConnections(
   // key works, so the tile reads "Unknown" until a chat or a Re-check runs it.
   const claudeHelperOnly = claudeApiKeyHelper && !claudeSavedLogin;
   const claudeDiskEvidence = claudeSavedLogin || claudeApiKeyHelper;
-  const codexDiskEvidence = codexAuthFile || signedInAccounts?.has("codex") === true;
+  const codexDiskEvidence = (codexAuthFile && !removedDefault?.has("codex")) || signedInAccounts?.has("codex") === true;
   const claudeRuntimeHealth = getProviderRuntimeHealth("claude");
   const codexRuntimeHealth = getProviderRuntimeHealth("codex");
   const cursorRuntimeHealth = getProviderRuntimeHealth("cursor");
@@ -331,8 +342,10 @@ export async function buildProviderConnections(
     const runtimeDetected = pinnedRuntimeReadyDespiteSnapshot(provider, cli) || Boolean(cli?.installed);
     // Only a CLI that answered counts. A status read does not ask it, and
     // then reports "installed, not checked", which says nothing about a login.
-    const cliAuthenticated = Boolean(cli?.installed && cli.authenticated && cli.verified);
-    const cliExplicitlyUnauthenticated = Boolean(cli?.installed && cli.verified && !cli.authenticated);
+    // It reads the machine's own login, so a removed one tells nothing either way.
+    const ownLoginRemoved = removedDefault?.has(provider) === true;
+    const cliAuthenticated = !ownLoginRemoved && Boolean(cli?.installed && cli.authenticated && cli.verified);
+    const cliExplicitlyUnauthenticated = !ownLoginRemoved && Boolean(cli?.installed && cli.verified && !cli.authenticated);
     const localCredsDetected = Boolean(localCreds);
     const authAvailable = Boolean(localCreds || cliAuthenticated || otherEvidence);
     // Local credential artifacts are only a fallback signal. If the CLI itself
@@ -343,8 +356,8 @@ export async function buildProviderConnections(
   };
 
   const claudeFlags = deriveProviderFlags("claude", claudeCli, claudeDefaultCreds, claudeDiskEvidence);
-  const codexFlags = deriveProviderFlags("codex", codexCli, codexLocalCreds, codexDiskEvidence);
-  const codexUsageAvailable = Boolean(codexLocalCreds && !isCodexTokenStale(codexLocalCreds));
+  const codexFlags = deriveProviderFlags("codex", codexCli, codexDefaultCreds, codexDiskEvidence);
+  const codexUsageAvailable = Boolean(codexDefaultCreds && !isCodexTokenStale(codexDefaultCreds));
 
   function resolveBlocker(
     provider: "claude" | "codex",
@@ -378,6 +391,8 @@ export async function buildProviderConnections(
     health: ReturnType<typeof getProviderRuntimeHealth> | null,
   ): void {
     if (!health) return;
+    // A check of a removed login says nothing about the person's own accounts.
+    if (health.state === "ready" && removedDefault?.has(status.provider) && !signedInAccounts?.has(status.provider)) return;
     // What a chat or a sign-in check proved outranks what the disk says.
     if (health.state === "auth-failed") status.signInState = "signed-out";
     if (health.state === "ready") status.signInState = "signed-in";
@@ -443,10 +458,14 @@ export async function buildProviderConnections(
     // account across a config that exists but could not be read, and already
     // clears it on a real sign-out, so Settings > Providers and the Limits
     // cards cannot name different accounts for one provider.
-    const account: ProviderAccountIdentity | undefined =
+    const read: ProviderAccountIdentity | undefined =
       args.provider === "claude" || args.provider === "codex"
         ? accountIdentities.identities[args.provider]
         : undefined;
+    // A login the person removed from DAEX here ("Remove login"): DAEX never names it.
+    const account = read && (args.provider === "claude" || args.provider === "codex") && isOwnLoginRemovedHere(args.provider, read)
+      ? undefined
+      : read;
     if (account?.email) status.accountEmail = account.email;
     if (account?.plan) status.accountPlan = account.plan;
     applyRuntimeHealth(status, args.health);
@@ -456,21 +475,21 @@ export async function buildProviderConnections(
   const claude = buildStatus({
     provider: "claude",
     flags: claudeFlags,
-    usageAvailable: Boolean(claudeLocalCreds),
+    usageAvailable: Boolean(claudeDefaultCreds),
     cli: claudeCli,
-    localCreds: claudeLocalCreds,
+    localCreds: claudeDefaultCreds,
     label: "Claude",
     loginHint: "claude auth login or set ANTHROPIC_API_KEY",
     health: claudeRuntimeHealth,
   });
 
-  const codexTokenStale = Boolean(codexLocalCreds && isCodexTokenStale(codexLocalCreds));
+  const codexTokenStale = Boolean(codexDefaultCreds && isCodexTokenStale(codexDefaultCreds));
   const codex = buildStatus({
     provider: "codex",
     flags: codexFlags,
     usageAvailable: codexUsageAvailable,
     cli: codexCli,
-    localCreds: codexLocalCreds,
+    localCreds: codexDefaultCreds,
     credentialExtras: { stale: codexTokenStale },
     label: "Codex",
     loginHint: "codex login",

@@ -897,6 +897,7 @@ import type {
   ProviderInstanceLoginCommand,
   ProviderInstanceProvider,
   ProviderInstanceRemoveResult,
+  ProviderInstanceRemoveOwnLoginResult,
   ProviderInstanceSettings,
   ProviderInstanceSettingsPatch,
   ProviderLoginStatus,
@@ -7983,6 +7984,15 @@ export function registerIpc({
 
   handle(IPC.providerInstancesDismissReplaced, async (_event, arg: unknown): Promise<ProviderInstance> => {
     return getMachineProviderInstanceStore().dismissReplaced(providerInstanceId(arg));
+  });
+
+  handle(IPC.providerInstancesRemoveOwnLogin, async (_event, arg: unknown): Promise<ProviderInstanceRemoveOwnLoginResult> => {
+    const input = providerInstanceArgs(arg);
+    return await getMachineProviderInstanceStore().removeOwnLogin({ provider: providerInstanceProvider(input.provider), email: input.email });
+  });
+
+  handle(IPC.providerInstancesRestoreOwnLogin, async (_event, arg: unknown): Promise<ProviderInstance[]> => {
+    return await getMachineProviderInstanceStore().restoreOwnLogin({ provider: providerInstanceProvider(providerInstanceArgs(arg).provider) });
   });
 
   handle(IPC.providerInstancesLoginStart, async (_event, arg: unknown): Promise<ProviderLoginStatus> => {

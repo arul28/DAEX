@@ -24,7 +24,7 @@
  * as a promise.
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowsClockwise } from "@phosphor-icons/react";
+import { ArrowsClockwise, EyeSlash } from "@phosphor-icons/react";
 import { COLORS, SANS_FONT, outlineButton } from "../../../lanes/laneDesignTokens";
 import { ProviderPanel } from "../../providerSectionPrimitives";
 import { SettingsToggle } from "../../primitives/SettingsControls";
@@ -55,6 +55,7 @@ import { AccountPlaces, AccountRows, AddAccountButton, AskComputersButton, type 
 import { picksComputers } from "../computers/AccountComputersMenu";
 import { answerChange, confirmStopClaudePass, STOP_CLAUDE_PASS_IN_USE_LABEL } from "../computers/useAccountComputers";
 import { ElsewhereAccountCard } from "./ElsewhereAccountCard";
+import { pageRemoveLoginTarget, removeLoginTargets, removeOwnLoginFlow, type RemoveLoginTarget } from "../computers/removeOwnLogin";
 import { accountOfInstance, countedAccounts, signsInOnEach, type ProviderAccount, type SignInComputer } from "../computers/computerSignInsModel";
 
 export const SMART_BALANCE_HINT =
@@ -488,6 +489,38 @@ export function ProviderAccountsPanel({
     };
   };
 
+  const runRemoveLogin = (email: string, targets: RemoveLoginTarget[]) => void removeOwnLoginFlow({
+    provider,
+    email,
+    targets,
+    onDone: () => {
+      void reload();
+      where?.refresh();
+    },
+  });
+  /** "Remove login" from this computer's card: every computer the account is on, or the page's one. */
+  const removeLoginOf = (instance: ProviderInstance) => {
+    const email = instance.account?.email?.trim();
+    if (!email) return;
+    const account = whereOf.get(instance.id);
+    const targets = where && account ? removeLoginTargets(where, account, provider, email) : [];
+    runRemoveLogin(email, targets.length ? targets : [pageRemoveLoginTarget({ instances, provider, email, pin, isThisMachine, machineName })]);
+  };
+  /** An account only on other computers: offered where one of them has it as its own login. */
+  const removeLoginOfElsewhere = (account: ProviderAccount): (() => void) | null => {
+    if (!where || !account.title.includes("@")) return null;
+    const targets = removeLoginTargets(where, account, provider, account.title);
+    return targets.some((target) => !target.blocked) ? () => runRemoveLogin(account.title, targets) : null;
+  };
+  const restoreOwnLogin = () => {
+    const api = pinnedProviderInstances(pin);
+    if (!api) return;
+    void run(async () => {
+      await api.restoreOwnLogin({ provider });
+      where?.refresh();
+    });
+  };
+
   return (
     <>
       <ProviderPanel
@@ -622,7 +655,7 @@ export function ProviderAccountsPanel({
                 nowMs={nowMs}
                 reducedMotion={reducedMotion}
                 onSelect={() => void selectAccount(instance)}
-                onAction={onAction}
+                onAction={(action, target) => (action === "removeLogin" ? removeLoginOf(target) : onAction(action, target))}
                 onSignIn={(target) => openSheet({ existing: target })}
                 replacedNote={replacedNote}
                 places={state.kind !== "copy" && whereOf.has(instance.id)
@@ -642,8 +675,22 @@ export function ProviderAccountsPanel({
               places={<AccountPlaces provider={provider} account={account.title} places={account.places} choose={chooseFor(account)} />}
               nowMs={nowMs}
               reducedMotion={reducedMotion}
+              onRemoveLogin={removeLoginOfElsewhere(account)}
             />
           ))}
+          {settings.ownLoginRemoved ? (
+            <div style={{ display: "flex", alignItems: "center", gap: 6, padding: "2px 4px", fontSize: 11, fontFamily: SANS_FONT, color: COLORS.textDim, whiteSpace: "nowrap" }}>
+              <EyeSlash size={12} aria-hidden />
+              <span>A removed login is hidden</span>
+              <button
+                type="button"
+                onClick={restoreOwnLogin}
+                style={{ padding: 0, border: "none", background: "transparent", font: "inherit", color: COLORS.textMuted, textDecoration: "underline", textUnderlineOffset: 2, cursor: "pointer" }}
+              >
+                Use again
+              </button>
+            </div>
+          ) : null}
         </div>
 
         {where ? (

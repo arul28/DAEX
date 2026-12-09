@@ -46,6 +46,7 @@ import {
   shortHash,
   type ProviderLoginMachine,
 } from "./providerLoginPayload";
+import { REMOVED_OWN_LOGINS_SETTING, ownLoginCodeOf, removedOwnLoginCodes, withRemovedOwnLoginCode } from "./removedOwnLogins";
 import { sameMarks, writeProviderLoginState, type FileMark, type ProviderLoginStateFile } from "./providerLoginState";
 import {
   ABSENT_REMOVE_MS,
@@ -77,6 +78,42 @@ export function createCapture(s: SyncShared) {
    * sign-in made here again comes back under the same key, and the card says
    * the picked sign-in left (adeCloudSignInModel.ts, T14/T15).
    */
+  /**
+   * "Remove login" across the account. A login removed from DAEX on this
+   * computer puts its code on the account's list; a code "Use it again" lifted
+   * here comes off it. A login on the list is never copied into the account
+   * from any computer, and the sync down takes its copies away
+   * (`providerLoginApplyPass.ts`).
+   */
+  function removedOwnCodes(provider: ProviderLoginProvider): ReadonlySet<string> {
+    return removedOwnLoginCodes(deps.settings()?.get(ACCOUNT_SCOPE_ALL, REMOVED_OWN_LOGINS_SETTING), provider);
+  }
+
+  function liftRestoredOwnCodes(provider: ProviderLoginProvider): void {
+    const restored = deps.ownLogins?.restoredCodes(provider) ?? [];
+    if (!restored.length) return;
+    const settings = deps.settings();
+    const raw = settings?.get(ACCOUNT_SCOPE_ALL, REMOVED_OWN_LOGINS_SETTING);
+    const listed = removedOwnLoginCodes(raw, provider);
+    const lifted = [...listed].filter((code) => !restored.includes(code));
+    const written = lifted.length === listed.size
+      || settings?.set?.(ACCOUNT_SCOPE_ALL, REMOVED_OWN_LOGINS_SETTING, { v: 1, codes: { ...(isRecord(raw) && isRecord(raw.codes) ? raw.codes : {}), [provider]: lifted } }) === true;
+    if (written) deps.ownLogins?.forgetRestored(provider, restored);
+  }
+
+  /** This computer's own login of `provider` is a removed one: here, or anywhere in the account. */
+  function isRemovedOwn(provider: ProviderLoginProvider, account: LoginMemo["account"]): boolean {
+    const code = ownLoginCodeOf(provider, account);
+    if (!code) return false;
+    if (deps.ownLogins?.isRemoved(provider, account)) {
+      const settings = deps.settings();
+      const next = withRemovedOwnLoginCode(settings?.get(ACCOUNT_SCOPE_ALL, REMOVED_OWN_LOGINS_SETTING), provider, code);
+      if (next) settings?.set?.(ACCOUNT_SCOPE_ALL, REMOVED_OWN_LOGINS_SETTING, next);
+      return true;
+    }
+    return removedOwnCodes(provider).has(code);
+  }
+
   function movePickOffLeavingCopy(vault: ProviderLoginVault, row: VaultRow, provider: ProviderLoginProvider, slot: string): void {
     const settings = deps.settings();
     if (!settings?.set) return;
@@ -400,6 +437,7 @@ export function createCapture(s: SyncShared) {
       if (row.carry !== "carried" || !row.locate || !row.parse) continue;
       if (providers && !providers.has(row.provider)) continue;
       localStates.set(row.provider, new Map());
+      liftRestoredOwnCodes(row.provider);
       const bundles = row.locate(ctx);
       // Not looked at here (Antigravity on a Mac, read only on the person's
       // Allow): its sign-in is not "gone from this computer".
@@ -430,8 +468,12 @@ export function createCapture(s: SyncShared) {
         for (const skipped of observation.skipped) setLocal(row.provider, `${bundle.id}:${skipped.slot}`, skipped.state, null);
         // A slot ADE could not read may still hold a login: only a positive "no login" counts toward the absence rule.
         if (observation.skipped.some((skipped) => skipped.state === "unreadable")) uncertain.add(row.provider);
+        // A removed own login ("Remove login"): never copied, and left out of
+        // `seenKeys`, so the absence rule takes this computer's old copy out of
+        // the account and its signed-out mark keeps it out.
+        const removedHere = (memo: LoginMemo): boolean => bundle.id === `${row.provider}/base` && isRemovedOwn(row.provider, memo.account);
         // A login that must go up but came from the memo is read again, in full.
-        const needsFull = observation.logins.some((login) => !login.full
+        const needsFull = observation.logins.some((login) => !login.full && !removedHere(login.memo)
           && (decide(login.memo, vault, rows, state, machine).push || (!deps.cloudComputer && isOffHere(rows.get(login.memo.key)))));
         if (needsFull) {
           observation = await observeLogins(row, bundle, state, origin12, true, vault, rows);
@@ -442,6 +484,10 @@ export function createCapture(s: SyncShared) {
           }
         }
         for (const { memo: observed, full } of observation.logins) {
+          if (removedHere(observed)) {
+            setLocal(row.provider, `${bundle.id}:${observed.slot}`, "not_signed_in", null);
+            continue;
+          }
           if (s.appliedLoginHashes.has(observed.contentHash)) {
             // The account's sign-in that apply wrote here: never captured back. On
             // a cloud computer the sign-in it replaced (made here) is not "signed

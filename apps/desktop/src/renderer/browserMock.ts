@@ -12244,6 +12244,8 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         delete instance.replacedAccount;
         return instance;
       },
+      removeOwnLogin: async (args: { provider: string }) => ({ defaultId: args.provider }),
+      restoreOwnLogin: async () => [],
       setAccent: async (args: { id: string; accentColor: string | null }) => {
         const instance = mockProviderInstanceById(args.id);
         if (args.accentColor) instance.accentColor = args.accentColor;

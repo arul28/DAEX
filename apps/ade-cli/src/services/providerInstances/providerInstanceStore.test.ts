@@ -702,4 +702,69 @@ describe("providerInstanceStore", () => {
     expect(store.list("claude").find((instance) => instance.isDefault)?.id).toBe(own.id);
     expect(store.removedAccount("claude", pass.id)).toBeNull();
   });
+
+  it("removes someone else's login from the machine's own account without keeping a trace or using it", async () => {
+    let baseLogin: { email?: string; plan?: string } = { email: "coworker@example.com", plan: "Claude Max" };
+    const { store } = makeStore({
+      readAccount: async (_provider, configHome) => (configHome.includes("provider-homes")
+        ? { email: "me@example.com", plan: "Claude Pro" }
+        : baseLogin),
+    });
+
+    const mine = store.create({ provider: "claude" }).instance;
+    await store.refreshAccounts("claude");
+    // The person's own account may need a new sign-in: chats then ask for it, never for the removed login.
+    store.setLoginBroken(mine.id, true);
+    // A login that changed since the person looked is never removed by mistake.
+    await expect(store.removeOwnLogin({ provider: "claude", email: "someone@example.com" })).rejects.toThrow(/changed/);
+
+    const chatOnBase = store.resolve("claude", "claude");
+    expect(chatOnBase.fellBack).toBe(false);
+    expect(await store.removeOwnLogin({ provider: "claude", email: "Coworker@Example.com" })).toEqual({ defaultId: mine.id });
+
+    // Not listed, not the default, and a chat that ran on it moves off it.
+    expect(store.list("claude").map((instance) => instance.id)).toEqual([mine.id]);
+    expect(store.getDefault("claude").id).toBe(mine.id);
+    expect(store.resolve("claude", "claude")).toMatchObject({ fellBack: true, instance: { id: mine.id } });
+    expect(store.resolve("claude", undefined).instance.id).toBe(mine.id);
+    expect(store.removedAccount("claude", "claude")?.label).toBe("this computer's own login");
+    store.setLoginBroken(mine.id, false);
+    expect(() => store.setDefault("claude")).toThrow(/Use it again/);
+    expect(store.getProviderSettings("claude").ownLoginRemoved).toBe(true);
+    expect(store.isOwnLoginRemoved("claude", { email: "coworker@example.com" })).toBe(true);
+    expect(store.isOwnLoginRemoved("codex", { email: "coworker@example.com" })).toBe(false);
+
+    // Re-reading the same login keeps it out, and the file never names it.
+    await store.refreshAccounts("claude");
+    expect(store.list("claude").map((instance) => instance.id)).toEqual([mine.id]);
+    expect(fs.readFileSync(store.registryPath, "utf8")).not.toMatch(/coworker/i);
+
+    // Another login there is listed as usual.
+    baseLogin = { email: "other@example.com" };
+    await store.refreshAccounts("claude");
+    expect(store.list("claude").find((instance) => instance.id === "claude")?.account?.email).toBe("other@example.com");
+    expect(store.getProviderSettings("claude").ownLoginRemoved).toBeUndefined();
+
+    // The removed one coming back stays out; "Use it again" brings it back.
+    baseLogin = { email: "coworker@example.com" };
+    await store.refreshAccounts("claude");
+    expect(store.list("claude").some((instance) => instance.id === "claude")).toBe(false);
+    const restored = await store.restoreOwnLogin({ provider: "claude" });
+    expect(restored.find((instance) => instance.id === "claude")?.account?.email).toBe("coworker@example.com");
+    expect(store.isOwnLoginRemoved("claude", { email: "coworker@example.com" })).toBe(false);
+  });
+
+  it("removes the machine's own login when it is the only account, and chats there ask for a new sign-in instead", async () => {
+    const { store } = makeStore({
+      readAccount: async (_provider, configHome) => (configHome.includes("provider-homes") ? {} : { email: "coworker@example.com" }),
+    });
+    await store.refreshAccounts("claude");
+    const { defaultId } = await store.removeOwnLogin({ provider: "claude", email: "coworker@example.com" });
+
+    // An empty account of the person's takes new chats, and any chat on the removed login moves to it.
+    expect(defaultId).not.toBe("claude");
+    expect(store.list("claude")).toEqual([expect.objectContaining({ id: defaultId, isDefault: true, signedIn: false })]);
+    expect(store.resolve("claude", "claude")).toMatchObject({ fellBack: true, instance: { id: defaultId } });
+    expect(store.resolve("claude", undefined).instance.configHome).not.toBe(store.get("claude")?.configHome);
+  });
 });

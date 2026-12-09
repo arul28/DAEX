@@ -867,7 +867,7 @@ providers have one identity per machine.
   (`<provider>-<n>`, what `--instance` takes).
 - **Action domain `provider_instances`** (`list`, `create`, `remove`,
   `setDefault`, `getSettings`, `setSettings`, `loginStart`, `signOut`,
-  `refresh`, …), agent tier, no CTO gate. Also `daex providers accounts
+  `removeOwnLogin`, `restoreOwnLogin`, `refresh`, …), agent tier, no CTO gate. Also `daex providers accounts
   list|add|remove|default`.
 - **Removing** signs the account out first and forgets it; its folder stays.
   The machine's own login and the current default refuse removal.
@@ -886,6 +886,23 @@ providers have one identity per machine.
   show `Copy`, add no quota and are skipped by balance.
 - **Replaced login**: when a home's email changes, the card says the old email
   is signed out here and offers **Sign it back in** or **Dismiss**.
+- **Remove login** (⋯ menu of a computer's own login, and of a card for an
+  account only on other computers): for someone else's login on a shared
+  computer. On each computer the person checks (one computer: a plain
+  confirm), `provider_instances.removeOwnLogin({provider, email})` keeps a
+  one-way code of the login (`removedOwnLogins.ts`), never its email, and
+  the base account then holds no email, is left out of `list()` (Settings,
+  pickers, smart balance, usage, other computers), never becomes the default
+  (a chat on it moves off it like a chat on a removed account), and its files
+  and sign-in stay. New chats go to another account of the person's there;
+  with none, an empty account is added and becomes the default, so chats
+  there ask for a sign-in. Refused only when the login there changed. A
+  different login in that home is listed as usual. **Use again** (a one-line
+  note under that computer's Accounts list, `restoreOwnLogin`) undoes it. For Codex, the
+  account setting `providerLogins.removedOwn` (codes only) keeps any computer
+  from copying it into the account, the origin's old copy leaves by the
+  absence rule, and copies the sync down wrote on other computers are
+  removed.
 - **Add account** creates the account and runs `provider_instances.loginStart`;
   the sheet polls `loginStatus`. For another machine and hosted web, Codex
   uses `--device-auth` so the browser need not reach a localhost port.

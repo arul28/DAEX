@@ -23,7 +23,7 @@ import type { OpenProjectBinding } from "../../../../../shared/types/core";
 import { accountIdentityLine } from "./accountPresentation";
 import { BRAND } from "../../../../../shared/brand";
 
-export type RowMenuAction = "signIn" | "signOut" | "remove";
+export type RowMenuAction = "signIn" | "signOut" | "remove" | "removeLogin";
 
 /** Why a card is shown the way it is; one state per card, decided by the panel. */
 export type CardState =
@@ -162,6 +162,9 @@ export function AccountCard({
   );
   const item = (action: RowMenuAction, text: string, danger = false) => menuButton(action, text, () => onAction(action, instance), danger);
   const localPass = pass?.local ?? null;
+  // The computer's own login, signed in to someone's email: it can be taken out of DAEX here without signing it out.
+  const removesLogin = isBaseProviderInstance(instance) && !pass && Boolean(instance.account?.email?.trim())
+    && (instance.signedIn || instance.loginBroken === true);
   const menuRuleStyle: React.CSSProperties = { height: 1, margin: "4px 0", background: COLORS.borderMuted };
   const topMenuAction = localPass
     ? menuButton("signInHere", `Sign in ${localPass.place}`, localPass.onSignInHere)
@@ -178,6 +181,12 @@ export function AccountCard({
       <div style={menuRuleStyle} />
       {instance.signedIn || instance.loginBroken ? item("signOut", "Sign out", true) : null}
       {isBaseProviderInstance(instance) ? null : item("remove", "Remove", true)}
+      {removesLogin ? item("removeLogin", "Remove login…", true) : null}
+    </>
+  ) : removesLogin ? (
+    <>
+      <div style={menuRuleStyle} />
+      {item("removeLogin", "Remove login…", true)}
     </>
   ) : null;
 

@@ -89,6 +89,14 @@ export type ProviderInstance = {
    */
   sameLoginAs?: string;
   /**
+   * The machine's own login (the base account) holds a login the person
+   * removed from DAEX on this computer ("Remove login"): someone else's, on a
+   * shared computer. The login stays in its files; DAEX doesn't list it, read
+   * its email or start a chat on it. `list()` leaves such an account out, so
+   * only a lookup by id sees this.
+   */
+  ownLoginRemoved?: boolean;
+  /**
    * The login this config home held before a different one replaced it — a
    * sign-in outside ADE, such as `claude /login` in a shell for the default
    * account. Absent once any account holds that email again, or once dismissed.
@@ -197,6 +205,11 @@ export type ProviderInstanceSettings = {
    * operating system.
    */
   autoStartWindows: boolean;
+  /**
+   * Read-only, set by the host: this computer's own login holds a login the
+   * person removed from DAEX here, so its Accounts list offers "Use it again".
+   */
+  ownLoginRemoved?: boolean;
 };
 
 /**
@@ -281,6 +294,26 @@ export type ProviderInstanceSetDefaultArgs = {
 
 export type ProviderInstanceDismissReplacedArgs = {
   id: string;
+};
+
+/**
+ * "Remove login" for the machine's own login (the base account): DAEX stops
+ * listing and using it on this computer and leaves its files alone. `email`
+ * is the login the person saw; a different login there now is refused.
+ */
+export type ProviderInstanceRemoveOwnLoginArgs = {
+  provider: ProviderInstanceProvider;
+  email: string;
+};
+
+export type ProviderInstanceRemoveOwnLoginResult = {
+  /** The account new chats start on here now. */
+  defaultId: string;
+};
+
+/** "Use it again": undo every "Remove login" of this provider on this computer. */
+export type ProviderInstanceRestoreOwnLoginArgs = {
+  provider: ProviderInstanceProvider;
 };
 
 export type ProviderInstanceSetAccentArgs = {
