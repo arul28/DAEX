@@ -471,8 +471,6 @@ import { bootedUsageScopeRoot } from "./services/usage/bootedUsageScope";
 import { createMuseQuotaStore } from "./services/usage/museLiveQuota";
 import { createBudgetCapService } from "./services/usage/budgetCapService";
 import { createWeeklyQuotaReader } from "./services/usage/usageAccountId";
-import { isProviderInstanceProvider } from "../shared/types/providerInstances";
-import { getMachineProviderInstanceStore } from "../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 import {
   markMachineStateMigrationComplete,
   readMachineRegistryRecentProjects,
@@ -6402,22 +6400,8 @@ app.whenReady().then(async () => {
         agentChatService,
         prService,
         readWeeklyQuota: createWeeklyQuotaReader(() => usageTrackingService?.getUsageSnapshot(), {
-          resolveDefaultInstanceId: (provider) => {
-            if (!isProviderInstanceProvider(provider)) return null;
-            try {
-              return getMachineProviderInstanceStore().resolve(provider, undefined).instance.id;
-            } catch {
-              return null;
-            }
-          },
-          instanceExists: (provider, instanceId) => {
-            if (!isProviderInstanceProvider(provider)) return true;
-            try {
-              return !getMachineProviderInstanceStore().resolve(provider, instanceId).fellBack;
-            } catch {
-              return true;
-            }
-          },
+          resolveDefaultInstanceId: (provider) => agentChatService.resolveDefaultProviderInstanceId(provider),
+          instanceExists: (provider, instanceId) => agentChatService.providerInstanceExists(provider, instanceId),
         }),
         readOwnActorLogins: () => githubService.getCachedActorLogins(),
         onEvent: (event) =>

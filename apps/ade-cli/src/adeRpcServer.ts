@@ -8285,34 +8285,42 @@ async function runTool(args: {
     let laneCreateAdmission: AgentLaneCreateReservation | null = null;
     if (
       (domain === "lane" && (action === "create" || action === "importBranch"))
-      || (domain === "chat" && action === "startLaunch")
+      || (domain === "chat" && (action === "startLaunch" || action === "retryLaunch"))
     ) {
       const creator = await callerLaneCreator(runtime, session);
       const firstArg = dispatchArgsList ? dispatchArgsList[0] : hasScalarArg ? dispatchScalarArg : scopedObjectArgs;
-      const existingLaunchId = domain === "chat" && action === "startLaunch" && isRecord(firstArg) && typeof firstArg.launchId === "string"
+      const launchIdArg = domain === "chat" && isRecord(firstArg) && typeof firstArg.launchId === "string"
         ? firstArg.launchId.trim()
         : "";
-      let isExistingLaunchReplay = false;
-      if (existingLaunchId && runtime.chatLaunchService?.get) {
+      let existingLaunch: { laneCreated?: boolean } | null = null;
+      if (launchIdArg && runtime.chatLaunchService?.get) {
         try {
-          isExistingLaunchReplay = Boolean(runtime.chatLaunchService.get({ launchId: existingLaunchId }));
+          existingLaunch = runtime.chatLaunchService.get({ launchId: launchIdArg });
         } catch {
-          isExistingLaunchReplay = false;
+          existingLaunch = null;
         }
       }
-      if (!isExistingLaunchReplay) {
+      // Re-using an existing startLaunch id creates no new lane; retrying a
+      // failed launch that never created its lane DOES create one and must
+      // re-acquire admission capacity first.
+      const needsLaneAdmission = domain !== "chat"
+        || (action === "startLaunch" && !existingLaunch)
+        || (action === "retryLaunch" && Boolean(existingLaunch) && existingLaunch?.laneCreated !== true);
+      if (needsLaneAdmission) {
         laneCreateAdmission = await reserveAgentLaneCreate(runtime, creator);
       }
-      if (dispatchArgsList) {
-        if (isRecord(dispatchArgsList[0])) {
-          dispatchArgsList = [{ ...dispatchArgsList[0], createdBy: creator }, ...dispatchArgsList.slice(1)];
+      if (domain !== "chat" || action === "startLaunch") {
+        if (dispatchArgsList) {
+          if (isRecord(dispatchArgsList[0])) {
+            dispatchArgsList = [{ ...dispatchArgsList[0], createdBy: creator }, ...dispatchArgsList.slice(1)];
+          }
+        } else if (hasScalarArg) {
+          if (isRecord(dispatchScalarArg)) {
+            dispatchScalarArg = { ...dispatchScalarArg, createdBy: creator };
+          }
+        } else {
+          scopedObjectArgs = { ...scopedObjectArgs, createdBy: creator };
         }
-      } else if (hasScalarArg) {
-        if (isRecord(dispatchScalarArg)) {
-          dispatchScalarArg = { ...dispatchScalarArg, createdBy: creator };
-        }
-      } else {
-        scopedObjectArgs = { ...scopedObjectArgs, createdBy: creator };
       }
     }
     // Last, on the very object dispatched (positional args were refused above).
@@ -8379,7 +8387,7 @@ async function runTool(args: {
       if (
         laneCreateAdmission
         && domain === "chat"
-        && action === "startLaunch"
+        && (action === "startLaunch" || action === "retryLaunch")
         && isRecord(result)
         && typeof result.launchId === "string"
         && result.laneCreated !== true
@@ -8665,23 +8673,37 @@ async function runTool(args: {
     const laneWorktreePath = resolveLaneWorktreePath(runtime, laneId);
 
     // A named account wins; otherwise a new CLI session starts where a new
-    // chat would. A preset or a stored key brings its own sign-in.
-    const pickedInstanceId = !instanceId && !presetId && !credentialId && provider !== "shell"
-      ? runtime.agentChatService?.pickNewCliSessionAccount(provider, model ?? null) ?? null
-      : null;
-    const launchInstance = resolveProviderInstanceForLaunch(provider, instanceId || pickedInstanceId);
-    // Reserve agent spawn capacity synchronously before any async launch setup.
+    // Reserve agent spawn capacity synchronously before any async launch setup
+    // or smart-balance mutation, checking the preset/credential's own source
+    // when one is supplied instead of substituting a native login.
     const cliSpawnCallerId = isCliProvider(provider) && callerActor?.kind === "agent"
       ? callerActor.chatSessionId?.trim() || null
       : null;
     let cliSpawnReservation: { commit: () => void; release: () => void } | null = null;
+    let preflightNativeInstanceId: string | null = null;
     if (cliSpawnCallerId && typeof runtime.agentChatService?.reserveAgentSpawn === "function") {
-      try {
-        cliSpawnReservation = runtime.agentChatService.reserveAgentSpawn(cliSpawnCallerId, {
-          target: {
+      const quotaTarget = typeof runtime.agentChatService.resolveCliLaunchQuotaTarget === "function"
+        ? runtime.agentChatService.resolveCliLaunchQuotaTarget({
+            provider,
+            model: model ?? null,
+            instanceId: instanceId ?? null,
+            presetId: presetId ?? null,
+            credentialId: credentialId ?? null,
+          })
+        : {
+            checkQuota: !credentialId,
             provider,
             modelId: model ?? null,
-            instanceId: launchInstance?.id ?? null,
+            instanceId: instanceId || null,
+          };
+      if (quotaTarget.pinNativeInstanceId) preflightNativeInstanceId = quotaTarget.pinNativeInstanceId;
+      try {
+        cliSpawnReservation = runtime.agentChatService.reserveAgentSpawn(cliSpawnCallerId, {
+          checkQuota: quotaTarget.checkQuota,
+          target: {
+            provider: quotaTarget.provider,
+            modelId: quotaTarget.modelId,
+            instanceId: quotaTarget.instanceId,
           },
         });
       } catch (error) {
@@ -8691,6 +8713,11 @@ async function runTool(args: {
         );
       }
     }
+    const pickedInstanceId = preflightNativeInstanceId
+      || (!instanceId && !presetId && !credentialId && provider !== "shell"
+        ? runtime.agentChatService?.pickNewCliSessionAccount(provider, model ?? null) ?? null
+        : null);
+    const launchInstance = resolveProviderInstanceForLaunch(provider, instanceId || pickedInstanceId);
     let created: Awaited<ReturnType<typeof ptyService.create>>;
     let launchFields: Partial<TrackedCliLaunchCommand>;
     try {

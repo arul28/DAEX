@@ -1242,17 +1242,29 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
       const spawnCallerId = args?.runtimeActor?.kind === "agent"
         ? args.runtimeActor.chatSessionId?.trim() || null
         : null;
-      // Resolve the effective account once before admission so quota checks and
-      // the launched CLI always use the exact same account.
-      const resolvedInstanceId = args.instanceId?.trim()
-        || (spawnCallerId ? agentChatService.pickNewCliSessionAccount(args.provider, args.model ?? null)?.trim() || undefined : undefined);
-      const launchArgs = resolvedInstanceId ? { ...args, instanceId: resolvedInstanceId } : args;
-      const reservation = spawnCallerId
+      // Resolve the effective authentication source before admission so presets
+      // and stored keys check their own source (and never pick a native account
+      // that the preset or key overrides), while native launches check and pin
+      // the exact same account once without mutating smart-balance state early.
+      const quotaTarget = spawnCallerId
+        ? agentChatService.resolveCliLaunchQuotaTarget({
+            provider: args.provider,
+            model: args.model ?? null,
+            instanceId: args.instanceId ?? null,
+            presetId: args.presetId ?? null,
+            credentialId: args.credentialId ?? null,
+          })
+        : null;
+      const launchArgs = quotaTarget?.pinNativeInstanceId
+        ? { ...args, instanceId: quotaTarget.pinNativeInstanceId }
+        : args;
+      const reservation = spawnCallerId && quotaTarget
         ? agentChatService.reserveAgentSpawn(spawnCallerId, {
+            checkQuota: quotaTarget.checkQuota,
             target: {
-              provider: launchArgs.provider,
-              modelId: launchArgs.model ?? null,
-              instanceId: launchArgs.instanceId ?? null,
+              provider: quotaTarget.provider,
+              modelId: quotaTarget.modelId,
+              instanceId: quotaTarget.instanceId,
             },
           })
         : null;

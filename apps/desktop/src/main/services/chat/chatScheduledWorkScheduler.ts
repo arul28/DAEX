@@ -690,6 +690,30 @@ export function createChatScheduledWorkScheduler(
     else unattendedLedgers.set(sessionId, ledger);
   };
 
+  /** Adopts a newer shared unattended ledger persisted by another brain for `sessionId`. */
+  const adoptSharedUnattendedLedger = (
+    sessionId: string,
+    loaded: ReturnType<typeof normalizeState>,
+  ): void => {
+    const remote = loaded.unattended?.[sessionId];
+    if (!remote) return;
+    const local = unattendedLedgers.get(sessionId);
+    const remoteNewer = !local
+      || (remote.lastFiredAt ?? -1) > (local.lastFiredAt ?? -1)
+      || (
+        remote.lastFiredAt === local.lastFiredAt
+        && (remote.fires > local.fires || remote.rapidFires > local.rapidFires)
+      );
+    if (remoteNewer) {
+      setLedger(sessionId, {
+        ...remote,
+        autoResumes: Math.max(remote.autoResumes, local?.autoResumes ?? 0),
+      });
+    } else if (local && remote.autoResumes > local.autoResumes) {
+      setLedger(sessionId, { ...local, autoResumes: remote.autoResumes });
+    }
+  };
+
   /** Records one unattended fire; returns the ledger it replaced, for an undo. */
   const recordUnattendedFire = (
     schedule: ChatScheduledWorkRecord,
@@ -911,6 +935,22 @@ export function createChatScheduledWorkScheduler(
           ...(run.exitCode !== undefined ? { exitCode: run.exitCode } : {}),
         };
       }
+      // In multi-brain setups, sync the shared unattended ledger before the
+      // final rapid-cap check so a surviving brain taking over a chat sees
+      // fires another brain already delivered.
+      if (options.claimFire && countsTowardUnattendedCap(schedule)) {
+        try {
+          adoptSharedUnattendedLedger(schedule.sessionId, normalizeState(await options.loadState()));
+        } catch {
+          // Best-effort refresh; fall back to local ledger if shared state cannot be read.
+        }
+        if (disposed || schedules.get(scheduleId) !== schedule || schedule.status !== "scheduled") {
+          setCheckState(schedule, previousCheck);
+          options.releaseFire?.(cloneSchedule(schedule));
+          inFlight.delete(scheduleId);
+          return;
+        }
+      }
       // Re-evaluate both quota and the rapid unattended cap right before
       // committing the wake (synchronously after `runCheck` and delivery guards)
       // so a quota rise during `runCheck` or two concurrent due routines at 11
@@ -1089,8 +1129,9 @@ export function createChatScheduledWorkScheduler(
     clearTimer(schedule.id);
     let persisted: ChatScheduledWorkRecord | undefined;
     try {
-      persisted = normalizeState(await options.loadState()).schedules
-        .find((candidate) => candidate.id === schedule.id);
+      const loaded = normalizeState(await options.loadState());
+      adoptSharedUnattendedLedger(schedule.sessionId, loaded);
+      persisted = loaded.schedules.find((candidate) => candidate.id === schedule.id);
     } catch {
       // Unreadable shared state: look again at the next check.
     }

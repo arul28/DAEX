@@ -13851,7 +13851,7 @@ export const CHAT_EVENT_HISTORY_BUFFER_MAX_SESSIONS = 64;
 
 /** What chat creation and the usage-limit switch read from the usage tracker. */
 export type ChatAccountUsage = {
-  getUsageSnapshot: () => Pick<UsageSnapshot, "windows" | "accounts">;
+  getUsageSnapshot: () => Pick<UsageSnapshot, "windows" | "accounts" | "balanceNext">;
   resolveBalancedInstance: (provider: "claude" | "codex", modelId?: string | null) => AccountBalanceResult | null;
   /** Preview the upcoming account without placing a chat on it. */
   peekBalancedInstance: (provider: "claude" | "codex") => AccountBalanceResult | null;
@@ -15240,6 +15240,108 @@ export function createAgentChatService(args: {
     } catch {
       return undefined;
     }
+  };
+
+  /** Non-committing account peek for preflight quota checks (never mutates smart-balance load counters). */
+  const peekNewSessionAccount = (
+    provider: string,
+    _modelId?: string | null,
+  ): string | undefined => {
+    if (provider === "claude" || provider === "codex") {
+      const balanced = getAccountUsage()?.getUsageSnapshot()?.balanceNext
+        ?.find((next) => next.provider === provider)?.instanceId?.trim();
+      if (balanced) return balanced;
+    }
+    return currentDefaultInstanceId(provider);
+  };
+
+  /** Whether a named provider instance exists on this machine (false only when confirmed stale/removed). */
+  const providerInstanceExists = (provider: string, instanceId: string): boolean => {
+    if (!isProviderInstanceProvider(provider)) return true;
+    try {
+      return !getMachineProviderInstanceStore().resolve(provider, instanceId).fellBack;
+    } catch {
+      return true;
+    }
+  };
+
+  /**
+   * Resolves the effective authentication source for a tracked CLI launch
+   * before quota admission: presets and stored API credentials check their own
+   * source (never substituting a native account), while native launches peek
+   * and pin the exact launch account once without mutating smart balance.
+   */
+  const resolveCliLaunchQuotaTarget = (args: {
+    provider: string;
+    model?: string | null;
+    instanceId?: string | null;
+    presetId?: string | null;
+    credentialId?: string | null;
+  }): {
+    checkQuota: boolean;
+    provider: string;
+    modelId: string | null;
+    instanceId: string | null;
+    pinNativeInstanceId?: string;
+  } => {
+    const credentialId = args.credentialId?.trim() || "";
+    if (credentialId) {
+      return {
+        checkQuota: false,
+        provider: args.provider,
+        modelId: args.model ?? null,
+        instanceId: null,
+      };
+    }
+    const presetId = args.presetId?.trim() || "";
+    if (presetId) {
+      let target: ReturnType<typeof readPresetLaunchTarget> = null;
+      try {
+        target = readPresetLaunchTarget(presetId, resolveMachineAdeDir());
+      } catch {
+        target = null;
+      }
+      if (!target) {
+        return {
+          checkQuota: false,
+          provider: args.provider,
+          modelId: args.model ?? null,
+          instanceId: null,
+        };
+      }
+      if (target.source.kind === "account") {
+        return {
+          checkQuota: true,
+          provider: target.source.provider,
+          modelId: target.model || args.model || null,
+          instanceId: target.source.instanceId?.trim() || null,
+        };
+      }
+      if (target.source.kind === "subscription") {
+        return {
+          checkQuota: true,
+          provider: target.source.provider,
+          modelId: target.model || args.model || null,
+          instanceId: null,
+        };
+      }
+      // API-key or external opencode sources do not draw from native subscription weekly quota.
+      return {
+        checkQuota: false,
+        provider: args.provider,
+        modelId: target.model || args.model || null,
+        instanceId: null,
+      };
+    }
+    const explicit = args.instanceId?.trim() || "";
+    const resolved = explicit || peekNewSessionAccount(args.provider, args.model ?? null)?.trim() || "";
+    return {
+      checkQuota: true,
+      provider: args.provider,
+      modelId: args.model ?? null,
+      instanceId: resolved || null,
+      ...(resolved ? { pinNativeInstanceId: resolved } : {}),
+    };
   };
 
   /**
@@ -33943,21 +34045,32 @@ export function createAgentChatService(args: {
     forgetActiveProviderCron(runtime, aliasId);
     const kind = storedSchedule?.kind ?? runtime.scheduledWorkKindById.get(id) ?? "cron";
     // When Claude executes `CronDelete` in response to an automatic quota or
-    // unattended-cap pause, preserve the paused ADE routine (clearing only the
-    // native provider schedule id) so it remains visible and resumable rather
-    // than being terminally deleted.
-    if (storedSchedule?.pausedFlag && storedSchedule.autoPauseReason) {
+    // unattended-cap cleanup request (tracked separately from the routine's
+    // mutable pause fields so a human reply during cleanup never turns teardown
+    // into a terminal deletion), preserve the ADE routine and clear only its
+    // native provider schedule id.
+    const isAutoPauseCleanup = Boolean(
+      storedSchedule
+      && (
+        pendingAutoPauseNativeCleanupIds.delete(storedSchedule.id)
+        || (storedSchedule.pausedFlag && storedSchedule.autoPauseReason)
+      ),
+    );
+    if (isAutoPauseCleanup && storedSchedule) {
+      const preservedStatus = storedSchedule.pausedFlag ? "paused" : "scheduled";
       emitClaudeScheduledWorkUpdate(managed, runtime, {
         type: "scheduled_work_update",
         id,
         kind,
-        status: "paused",
+        status: preservedStatus,
         origin: kind === "wakeup" ? "schedule_wakeup" : "cron",
-        title: kind === "wakeup" ? "Wakeup paused" : "Cron paused",
+        title: preservedStatus === "paused"
+          ? (kind === "wakeup" ? "Wakeup paused" : "Cron paused")
+          : (kind === "wakeup" ? "Wakeup scheduled" : "Cron scheduled"),
         sourceToolUseId: input.tool_use_id,
         ...(turnId ? { turnId } : {}),
       });
-      durableScheduleUiStatusById.set(id, "paused");
+      durableScheduleUiStatusById.set(id, preservedStatus);
       if (scheduledWorkScheduler) {
         await scheduledWorkScheduler.markNativeProviderStopped(storedSchedule.id);
       }
@@ -60345,6 +60458,12 @@ export function createAgentChatService(args: {
       scheduleHeldCtoChildReportFlush(ctoSessionId, delayMs);
       return;
     }
+    // Never start an unattended CTO wake (including after restart) while the
+    // CTO's provider account has crossed the weekly/monthly quota floor.
+    if (!isChatBusyForWake(ctoSessionId) && checkSessionWeeklyQuotaGuard(ctoSessionId)?.block) {
+      scheduleHeldCtoChildReportFlush(ctoSessionId, 15 * 60_000);
+      return;
+    }
     const snapshot = [...currentHeld];
     const lead = snapshot[0]!;
     const batchedText = snapshot.length === 1
@@ -78468,7 +78587,7 @@ export function createAgentChatService(args: {
     let args = expandedArgs;
     const throwForScheduledWakeRefusal = (reason: string, retryable = false): void => {
       if (options?.releasingHeldSteer) throw new Error(reason);
-      if (args.metadata?.scheduledWake) {
+      if (args.metadata?.scheduledWake || args.metadata?.hostContinuation?.reason === "cto_child_report") {
         if (retryable) throw new ScheduledWakeRetryableRefusalError(reason);
         throw new Error(reason);
       }
@@ -78550,6 +78669,7 @@ export function createAgentChatService(args: {
         if (signedOut) {
           logger.info("agent_chat.claude_send_refused_signed_out", { sessionId: managed.session.id });
           emitLaunchRouteSendFailure(managed, args, signedOut);
+          throwForScheduledWakeRefusal(signedOut);
           return;
         }
         capCheckDue = true;
@@ -87838,6 +87958,14 @@ export function createAgentChatService(args: {
     };
   };
 
+  /**
+   * Native Claude schedule ids whose teardown was triggered by an automatic
+   * quota or unattended-cap pause, tracked independently of mutable pause
+   * fields so a person resuming mid-cleanup never turns `CronDelete` into a
+   * terminal deletion.
+   */
+  const pendingAutoPauseNativeCleanupIds = new Set<string>();
+
   const requestClaudeScheduledWorkCancellation = async (
     schedules: ChatScheduledWorkRecord[],
     options: { awaitConfirmation: boolean; preserveAutoPause?: boolean },
@@ -87927,6 +88055,9 @@ export function createAgentChatService(args: {
         : null,
       "Do not perform any other work.",
     ].filter((part): part is string => Boolean(part)).join(" ");
+    if (preserveAutoPause) {
+      for (const schedule of providerSchedules) pendingAutoPauseNativeCleanupIds.add(schedule.id);
+    }
     try {
       // Housekeeping, not a directive: a subagent asked to clean up legacy
       // provider schedules must not lose its parent's mission ownership.
@@ -87937,6 +88068,9 @@ export function createAgentChatService(args: {
         metadata: { hostContinuation: { reason: "provider_schedule_cleanup" } },
       });
     } catch (error) {
+      if (preserveAutoPause) {
+        for (const schedule of providerSchedules) pendingAutoPauseNativeCleanupIds.delete(schedule.id);
+      }
       if (!confirmedOwnerSchedules.length) {
         await forgetStaleOwnerSchedules();
         logger.warn("agent_chat.claude_legacy_scheduled_work_cancel_request_failed", {
@@ -89364,6 +89498,8 @@ export function createAgentChatService(args: {
       bots: botHost ? buildScoutBotToolDeps(id, selfBotId, botHost) : null,
       spawnGuard: ctoKitFor(ctoKitKeyOfCtoSession(id))?.host.spawnGuard ?? null,
       personAskedThisTurn: () => managedSessions.get(id)?.turnPersonTyped === true,
+      resolveDefaultProviderInstanceId: (provider) => currentDefaultInstanceId(provider) ?? null,
+      providerInstanceExists,
     };
   };
 
@@ -93355,6 +93491,7 @@ export function createAgentChatService(args: {
     ctoChildReportWakes.dispose();
     for (const timer of ctoHeldChildReportTimers.values()) clearTimeout(timer);
     ctoHeldChildReportTimers.clear();
+    pendingAutoPauseNativeCleanupIds.clear();
     ctoHeldChildReports.clear();
   };
 
@@ -101862,6 +101999,14 @@ ${schedule.prompt}`
     /** The account a new CLI session starts on when none is named; see `pickNewSessionAccount`. */
     pickNewCliSessionAccount: (provider: string, modelId?: string | null) =>
       pickNewSessionAccount(provider, modelId, "cli.account_balance_pick"),
+    /** Non-committing account peek for preflight quota checks (never mutates smart-balance state). */
+    peekNewSessionAccount,
+    /** Resolves this machine's configured default provider instance id, or null. */
+    resolveDefaultProviderInstanceId: (provider: string) => currentDefaultInstanceId(provider) ?? null,
+    /** Checks whether an explicit provider instance id still exists on this machine. */
+    providerInstanceExists,
+    /** Resolves the effective auth/quota target for a tracked CLI launch without mutating smart balance. */
+    resolveCliLaunchQuotaTarget,
     suggestLaneNameFromPrompt,
     generateAutoLaneIdentity,
     resolveBranchVars,

@@ -547,7 +547,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     if (options.persist !== false) store.persist(record);
     emit({ type: "launch-updated", launch: cloneSnapshot(snapshot) });
     if (snapshot.laneCreated) settleLaneWaiters(snapshot.launchId, true);
-    else if (isChatLaunchTerminal(snapshot.phase)) settleLaneWaiters(snapshot.launchId, false);
+    else if (snapshot.phase === "failed" || isChatLaunchTerminal(snapshot.phase)) settleLaneWaiters(snapshot.launchId, false);
     reportOutcome(record);
     if (isChatLaunchTerminal(snapshot.phase)) scheduleExpiry(record);
     void transcriptCard.sync(record);
@@ -2019,7 +2019,7 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     const record = trimmed ? records.get(trimmed) : undefined;
     if (!record) return Promise.resolve(false);
     if (record.snapshot.laneCreated) return Promise.resolve(true);
-    if (isChatLaunchTerminal(record.snapshot.phase)) return Promise.resolve(false);
+    if (record.snapshot.phase === "failed" || isChatLaunchTerminal(record.snapshot.phase)) return Promise.resolve(false);
     return new Promise<boolean>((resolve) => {
       const existing = laneSettledWaiters.get(trimmed);
       if (existing) existing.push(resolve);

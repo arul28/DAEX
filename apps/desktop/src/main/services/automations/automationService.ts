@@ -3840,6 +3840,7 @@ export function createAutomationService({
     action: AutomationAction,
     trigger: TriggerContext,
     runId: string,
+    preResolvedInstanceId?: string | null,
   ): Promise<AutomationActionOutcome> => {
     const raw = (action.condition ?? "").trim();
     if (raw === "false") return { status: "skipped", output: "Condition evaluated false." };
@@ -4126,7 +4127,7 @@ export function createAutomationService({
         ?? rule.execution?.session?.reasoningEffort
         ?? rule.modelConfig?.thinkingLevel
         ?? null;
-      const legacyInstanceId = pickAutomationLaunchInstance(resolvedChat.provider, modelId);
+      const legacyInstanceId = preResolvedInstanceId?.trim() || pickAutomationLaunchInstance(resolvedChat.provider, modelId);
       try {
         const session = await agentChatServiceRef.createSession({
           laneId,
@@ -4215,19 +4216,22 @@ export function createAutomationService({
 
   const pickAutomationLaunchInstance = (provider: string, modelId?: string | null): string | null => {
     try {
-      return agentChatServiceRef?.pickNewCliSessionAccount?.(provider, modelId ?? null)?.trim() || null;
+      // Non-committing peek so preflight quota checks never mutate smart-balance load counters.
+      return agentChatServiceRef?.peekNewSessionAccount?.(provider, modelId ?? null)?.trim() || null;
     } catch {
       return null;
     }
   };
 
-  /** The weekly brake's refusal for a built-in rule's agent steps (`handoff`, `agent-session`), or null. */
+  /** The weekly brake's refusal for a built-in rule's agent steps (`handoff`, `agent-session`), plus the peeked account per action index. */
   const legacyRuleQuotaRefusal = (
     rule: AutomationRule,
     actions: AutomationAction[],
     trigger: TriggerContext,
-  ): string | null => {
-    for (const action of actions) {
+  ): { refusal: string | null; instanceByAction: Map<number, string> } => {
+    const instanceByAction = new Map<number, string>();
+    for (let index = 0; index < actions.length; index += 1) {
+      const action = actions[index]!;
       let provider: string | null = null;
       let targetModelId: string | null = null;
       try {
@@ -4246,16 +4250,18 @@ export function createAutomationService({
         provider = null;
       }
       const instanceId = provider ? pickAutomationLaunchInstance(provider, targetModelId) : null;
+      if (instanceId) instanceByAction.set(index, instanceId);
       const refusal = provider ? weeklyQuotaRefusal(provider, trigger, instanceId) : null;
-      if (refusal) return refusal;
+      if (refusal) return { refusal, instanceByAction };
     }
-    return null;
+    return { refusal: null, instanceByAction };
   };
 
   const runLegacyRule = async (
     rule: AutomationRule,
     trigger: TriggerContext,
-    budget: RunBudgetReservation,
+    budget: RunBudgetReservation | null,
+    options?: { preFlightQuotaRefusal?: string | null; quotaChecked?: boolean; resolvedInstances?: Map<number, string> },
   ): Promise<AutomationRun> => {
     const actions = rule.execution?.kind === "built-in"
       ? rule.execution.builtIn?.actions ?? []
@@ -4281,9 +4287,14 @@ export function createAutomationService({
     let heldByQuota = false;
     let completedActionBeforeOrAfterHold = false;
     try {
-      // The weekly brake, before any step makes a lane or a chat: every step
-      // that starts an agent asks for its own model's provider.
-      const quotaRefusal = legacyRuleQuotaRefusal(rule, actions, trigger);
+      // The weekly brake, before any step makes a lane or a chat: reuse the
+      // preflight check when runRuleNow already evaluated it so smart-balance
+      // peeks never run twice.
+      const quotaRefusal = options?.preFlightQuotaRefusal !== undefined
+        ? options.preFlightQuotaRefusal
+        : options?.quotaChecked
+          ? null
+          : legacyRuleQuotaRefusal(rule, actions, trigger).refusal;
       if (quotaRefusal) {
         runStatus = "failed";
         runError = quotaRefusal;
@@ -4319,7 +4330,7 @@ export function createAutomationService({
           const maxRetry = Number.isFinite(action.retry) ? Math.max(0, Math.min(5, Math.floor(action.retry ?? 0))) : 0;
           for (let attempt = 0; attempt <= maxRetry; attempt += 1) {
             try {
-              const result = await runLegacyAction(rule, action, trigger, run.id);
+              const result = await runLegacyAction(rule, action, trigger, run.id, options?.resolvedInstances?.get(index));
               lastOutput = result.output ?? null;
               if (result.handoffSessionId) handoffSessionId = result.handoffSessionId;
               if (result.heldForMovedChat) heldForMovedChat = true;
@@ -4367,20 +4378,22 @@ export function createAutomationService({
         runId: run.id,
         ...(handoffSessionId ? { handoffSessionId } : {}),
       });
-      if (
-        (heldForMovedChat && runStatus === "succeeded" && !completedActionBeforeOrAfterHold)
-        || (heldByQuota && !completedActionBeforeOrAfterHold)
-      ) {
-        // A step was held (moved chat or weekly-quota brake) before any step
-        // ran: return the attempt to `maxRuns` so a one-shot rule is not retired
-        // without having executed.
-        logger.info(
-          heldByQuota ? "automations.rule_budget.released_for_quota_hold" : "automations.rule_budget.released_for_moved_chat",
-          { automationId: rule.id, runId: run.id },
-        );
-        budget.release();
-      } else {
-        budget.settle({ succeeded: runStatus === "succeeded" });
+      if (budget) {
+        if (
+          (heldForMovedChat && runStatus === "succeeded" && !completedActionBeforeOrAfterHold)
+          || (heldByQuota && !completedActionBeforeOrAfterHold)
+        ) {
+          // A step was held (moved chat or weekly-quota brake) before any step
+          // ran: return the attempt to `maxRuns` so a one-shot rule is not retired
+          // without having executed.
+          logger.info(
+            heldByQuota ? "automations.rule_budget.released_for_quota_hold" : "automations.rule_budget.released_for_moved_chat",
+            { automationId: rule.id, runId: run.id },
+          );
+          budget.release();
+        } else {
+          budget.settle({ succeeded: runStatus === "succeeded" });
+        }
       }
     }
     return toRun(loadRunRow(run.id) ?? {
@@ -5439,26 +5452,32 @@ export function createAutomationService({
           });
           updateRun(heldRun.id, { ended_at: nowIso(), status: "failed", error_message: refusal });
           emit({ type: "runs-updated", automationId: rule.id, runId: heldRun.id });
+          if (trigger.linearAgent) {
+            linearAgentHooksRef?.onRunFinished?.({
+              rule,
+              trigger,
+              runId: heldRun.id,
+              sessionId: null,
+              status: "failed",
+              error: refusal,
+            });
+          }
           throw new Error(refusal);
         }
       }
-    } else if (executionKind === "built-in") {
+    }
+    let preResolvedLegacyInstances: Map<number, string> | undefined;
+    if (executionKind === "built-in") {
       const actions = rule.execution?.kind === "built-in"
         ? rule.execution.builtIn?.actions ?? []
         : rule.legacy?.actions ?? [];
-      const refusal = legacyRuleQuotaRefusal(rule, actions, trigger);
-      if (refusal) {
-        const heldRun = insertRun({
-          rule,
-          trigger,
-          actionsTotal: actions.length,
-          queueStatus: "pending-review",
-          confidence: computeConfidence(rule),
-          summary: summarizeLegacyActions(actions),
-        });
-        updateRun(heldRun.id, { ended_at: nowIso(), status: "failed", error_message: refusal });
-        emit({ type: "runs-updated", automationId: rule.id, runId: heldRun.id });
-        return toRun(loadRunRow(heldRun.id)!);
+      const legacyQuota = legacyRuleQuotaRefusal(rule, actions, trigger);
+      preResolvedLegacyInstances = legacyQuota.instanceByAction;
+      if (legacyQuota.refusal) {
+        // Route through runLegacyRule without reserving a durable budget so
+        // account-homed maxRuns rules never publish a spent attempt while
+        // non-agent `alwaysRun` cleanup/notification steps still execute.
+        return await runLegacyRule(rule, trigger, null, { preFlightQuotaRefusal: legacyQuota.refusal });
       }
     }
     const budget = reserveRunBudget(rule);
@@ -5483,7 +5502,12 @@ export function createAutomationService({
       if (executionKind === "agent-session") {
         return await dispatchAgentSessionRun({ rule, trigger, budget, launchInstanceId: preResolvedLaunchInstanceId });
       }
-      if (executionKind === "built-in") return await runLegacyRule(rule, trigger, budget);
+      if (executionKind === "built-in") {
+        return await runLegacyRule(rule, trigger, budget, {
+          quotaChecked: true,
+          resolvedInstances: preResolvedLegacyInstances,
+        });
+      }
       throw new Error(`Unsupported automation execution kind: ${executionKind}`);
     } finally {
       // A no-op once either path settled; a refund when nothing ran at all.

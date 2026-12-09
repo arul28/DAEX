@@ -43,7 +43,6 @@ import {
 } from "../../cto/ctoProofShare";
 import { CLOUD_TIER_IDS, type CloudTierId } from "../../../../shared/cloudTiers";
 import { defaultProviderInstanceId, isProviderInstanceProvider } from "../../../../shared/types/providerInstances";
-import { getMachineProviderInstanceStore } from "../../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 import type { ArmChatWaitArgs, ChatWaiter } from "../../../../shared/chatWait";
 import { z } from "zod";
 import { getModelById, resolveModelDescriptor, resolveChatProviderForDescriptor } from "../../../../shared/modelRegistry";
@@ -447,6 +446,10 @@ export interface CtoOperatorToolDeps {
   spawnGuard?: CtoSpawnGuard | null;
   /** True only while this turn answers a message the person typed. Falls back to `bots.personAskedThisTurn`. */
   personAskedThisTurn?: (() => boolean) | null;
+  /** Resolves this machine's configured default provider instance id, when available. */
+  resolveDefaultProviderInstanceId?: ((provider: string) => string | null) | null;
+  /** Checks whether an explicit provider instance id still exists on this machine. */
+  providerInstanceExists?: ((provider: string, instanceId: string) => boolean) | null;
 }
 
 /**
@@ -457,7 +460,14 @@ export interface CtoOperatorToolDeps {
  */
 export type CtoScoutToolDeps = Pick<
   CtoOperatorToolDeps,
-  "hasRuntimeProject" | "runtimeProjectOrigin" | "scoutProject" | "bots" | "spawnGuard" | "personAskedThisTurn"
+  | "hasRuntimeProject"
+  | "runtimeProjectOrigin"
+  | "scoutProject"
+  | "bots"
+  | "spawnGuard"
+  | "personAskedThisTurn"
+  | "resolveDefaultProviderInstanceId"
+  | "providerInstanceExists"
 >;
 
 /** What the scout tools need from the host (the chat service and the scouts registry). */
@@ -1464,14 +1474,10 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
       let resolvedDefaultInstanceId: string | null = null;
       let resolvedInstanceExists: boolean | null = null;
       if (!isRemote && isProviderInstanceProvider(resolved.provider)) {
-        try {
-          const store = getMachineProviderInstanceStore();
-          resolvedDefaultInstanceId = store.resolve(resolved.provider, undefined).instance.id;
-          if (instanceId?.trim()) {
-            resolvedInstanceExists = !store.resolve(resolved.provider, instanceId.trim()).fellBack;
-          }
-        } catch {
-          resolvedDefaultInstanceId = defaultProviderInstanceId(resolved.provider);
+        resolvedDefaultInstanceId = deps.resolveDefaultProviderInstanceId?.(resolved.provider)
+          ?? defaultProviderInstanceId(resolved.provider);
+        if (instanceId?.trim() && deps.providerInstanceExists) {
+          resolvedInstanceExists = deps.providerInstanceExists(resolved.provider, instanceId.trim());
         }
       }
       return await guardedSpawn({
