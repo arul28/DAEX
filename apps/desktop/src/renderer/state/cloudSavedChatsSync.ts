@@ -63,14 +63,17 @@ export type SavedChatsContext = {
   projectKey: string | null;
   /** Optional resting cloud computer key when `projectKey` is null (a repo-less sleeping cloud folder). */
   machineKey?: string | null;
+  /** The folder's project id on that computer when `projectKey` is null, to exclude chats from other projects. */
+  projectId?: string | null;
   /** False once the window hid, or moved to another project: an answer for this read is then dropped. */
   isActive: () => boolean;
 };
 
-function savedChatsScopeKey(context: Pick<SavedChatsContext, "projectKey" | "machineKey">): string | null {
+function savedChatsScopeKey(context: Pick<SavedChatsContext, "projectKey" | "machineKey" | "projectId">): string | null {
   if (context.projectKey) return context.projectKey;
   const key = context.machineKey?.trim();
-  return key ? `machine:${key.toLowerCase()}` : null;
+  const projectId = context.projectId?.trim();
+  return key && projectId ? `machine:${key.toLowerCase()}:${projectId}` : null;
 }
 
 let timer: ReturnType<typeof setTimeout> | null = null;
@@ -315,8 +318,12 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
     // keeps its chats under each address it had (a computer cloned after the
     // rename saves under the new one), and the server answers every address of
     // it, so the check joins addresses the same way.
-    const projectChats = list.chats.filter((row) => (!row.projectKey || !context.projectKey || sameRepositoryNow(row.projectKey, context.projectKey))
-      && !deletedAfter(startTick, row.laneId, row.chatId));
+    const projectChats = list.chats.filter((row) =>
+      (context.projectKey
+        ? (!row.projectKey || sameRepositoryNow(row.projectKey, context.projectKey))
+        : (context.projectId != null && row.projectId === context.projectId))
+      && !deletedAfter(startTick, row.laneId, row.chatId),
+    );
     for (const row of routeSavedChatsToLaneComputers(projectChats)) {
       const rows = byMachine.get(row.machineKey);
       if (rows) rows.push(row);

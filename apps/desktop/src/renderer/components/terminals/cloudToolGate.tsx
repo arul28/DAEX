@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObjec
 import type { CloudGitChangedFile, CloudGitSummary, CloudGitSummaryCounts, CloudSessionRow } from "../../../../../account-directory/src/cloud/contract";
 import { cloudCatalogOf, cloudOutOfHours, cloudSmallUsesHours, type CloudMachine } from "../../../shared/adeCloud";
 import { isAccountAnsweredPin } from "../../../shared/adeCloud/binding";
+import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { cloudTierOfMachine, cloudTiers, cloudTierUsesHours } from "../../../shared/cloudTiers";
 import type { FileChange, GitCommitSummary, OpenProjectBinding } from "../../../shared/types";
 import { stripAnsi } from "../../../shared/ansiStrip";
@@ -252,6 +253,7 @@ function RestingCloudToolSavedPreview({
       captureError(error, { level: "warning", handled: true, fingerprint: ["cloud-tool-resting", step] });
     };
 
+    const normalizedOrigin = normalizeGitRemoteIdentity(origin) ?? origin;
     // Direct zero-wake saved Git summary (includes changed files with +added / -removed);
     // fall back to `projectOverview` only when `gitSummary` is unavailable or returns null.
     const summaryRead: Promise<{ direct: CloudGitSummary | null; fallback: CloudGitSummaryCounts | null }> = (async () => {
@@ -265,9 +267,9 @@ function RestingCloudToolSavedPreview({
         }
       }
       if (direct) return { direct, fallback: null };
-      if (origin && typeof overviewFn === "function") {
+      if (normalizedOrigin && typeof overviewFn === "function") {
         try {
-          const overview = await overviewFn({ origin });
+          const overview = await overviewFn({ origin: normalizedOrigin });
           const fallback =
             overview?.git.find((entry) => entry.laneId === laneId && (!machineKey || entry.machineKey === machineKey))
             ?? overview?.git.find((entry) => entry.laneId === laneId)
@@ -291,8 +293,8 @@ function RestingCloudToolSavedPreview({
 
     // Saved file tree index from the resting lane's mention snapshot (zero wake).
     const mentionFilesRead: Promise<{ files: string[]; truncated: boolean }> =
-      isFiles && machineKey && origin && typeof accountCall === "function"
-        ? accountCall({ call: "mentionSnapshot", machineKey, projectKey: origin, laneId })
+      isFiles && machineKey && normalizedOrigin && typeof accountCall === "function"
+        ? accountCall({ call: "mentionSnapshot", machineKey, projectKey: normalizedOrigin, laneId })
             .then((answer) => {
               if (!answer?.ok || !answer.result || ("unchanged" in answer.result && answer.result.unchanged)) {
                 return { files: [], truncated: false };

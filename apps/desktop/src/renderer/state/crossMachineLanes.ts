@@ -3560,13 +3560,19 @@ function connectionsReadSignature(connections: readonly RemoteRuntimeConnectionS
 function savedChatsContext(): SavedChatsContext {
   const projectKeyOf = () => normalizeGitRemoteIdentity(runtime.scope.repoOriginUrl ?? resolveBoundRepoOriginUrl(runtime.scope));
   const machineKeyOf = () => savedChatsMachineKey(runtime.scope.boundTargetId);
+  const projectIdOf = () => runtime.scope.boundProjectId;
   const projectKey = projectKeyOf();
   const machineKey = projectKey ? null : machineKeyOf();
+  const projectId = projectKey ? null : projectIdOf();
   return {
     connections: runtime.connections,
     projectKey,
     machineKey,
-    isActive: () => runtime.refCount > 0 && isDocumentVisible() && projectKeyOf() === projectKey && (projectKey != null || machineKeyOf() === machineKey),
+    projectId,
+    isActive: () => runtime.refCount > 0
+      && isDocumentVisible()
+      && projectKeyOf() === projectKey
+      && (projectKey != null || (machineKeyOf() === machineKey && projectIdOf() === projectId)),
   };
 }
 
