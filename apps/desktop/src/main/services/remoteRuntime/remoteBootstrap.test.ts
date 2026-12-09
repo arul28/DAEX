@@ -1,3 +1,4 @@
+import type * as ChildProcess from "node:child_process";
 import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
@@ -17,6 +18,7 @@ import {
   resolveWindowsRemoteRuntimeLayout,
   validateRemoteRuntimeInitializeResult,
   cleanWindowsPowerShellStderr,
+  WINDOWS_FINALIZE_FILE_SCRIPT,
   windowsPowerShellCommand,
   windowsRuntimeRpcCommand,
   windowsSftpPath,
@@ -172,6 +174,63 @@ describe("Windows remote runtime bootstrap contracts", () => {
     expect(cleanWindowsPowerShellStderr(withError)).toBe(
       "Move-Item : Cannot create a file when that file already exists.\nPath <C:\\ade.exe>",
     );
+  });
+
+  it.skipIf(process.platform !== "win32")("executes WINDOWS_FINALIZE_FILE_SCRIPT rename-aside replacement and rollback in Windows PowerShell", async () => {
+    const { spawnSync } = await vi.importActual<typeof ChildProcess>("node:child_process");
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-win-finalize-[lab]-"));
+    const runFinalize = (failCalls: number[], payload: Record<string, unknown>) => {
+      const shim = [
+        "$script:moveCalls = 0",
+        `$script:failMoveCalls = @(${failCalls.join(", ")})`,
+        "function Move-Item {",
+        "  param([string]$LiteralPath, [string]$Destination, [switch]$Force, [string]$ErrorAction)",
+        "  $script:moveCalls += 1",
+        "  if ($script:failMoveCalls -contains $script:moveCalls) {",
+        "    throw [IO.IOException]::new('Cannot create a file when that file already exists.')",
+        "  }",
+        "  $params = @{ LiteralPath = $LiteralPath; Destination = $Destination; Force = [bool]$Force }",
+        "  if ($ErrorAction) { $params.ErrorAction = $ErrorAction }",
+        "  Microsoft.PowerShell.Management\\Move-Item @params",
+        "}",
+        WINDOWS_FINALIZE_FILE_SCRIPT,
+      ].join("\n");
+      const encoded = windowsPowerShellCommand(shim).split(" ").at(-1) ?? "";
+      return spawnSync(
+        "powershell.exe",
+        ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
+        { input: JSON.stringify(payload), encoding: "utf8", windowsHide: true },
+      );
+    };
+
+    try {
+      const dest = path.join(root, "ade.exe");
+      const temp = path.join(root, "ade.exe.tmp-1");
+      const marker = path.join(root, "ade.version");
+      const newBytes = Buffer.from("new-binary");
+      const sha256 = crypto.createHash("sha256").update(newBytes).digest("hex");
+
+      // 1. First Move-Item fails (running binary) -> rename-aside replaces destination and cleans .old-*.
+      fs.writeFileSync(dest, "old-binary");
+      fs.writeFileSync(temp, newBytes);
+      const replaced = runFinalize([1], { temp, destination: dest, size: newBytes.length, sha256, markerPath: marker, markerValue: "1.2.142" });
+      expect(replaced.status, replaced.stderr).toBe(0);
+      expect(cleanWindowsPowerShellStderr(replaced.stderr)).toBe("");
+      expect(fs.readFileSync(dest, "utf8")).toBe("new-binary");
+      expect(fs.readFileSync(marker, "utf8").trim()).toBe("1.2.142");
+      expect(fs.readdirSync(root).filter((name) => name.includes(".old-"))).toEqual([]);
+
+      // 2. First and replacement Move-Item fail -> rollback restores original destination intact.
+      fs.writeFileSync(dest, "original-binary");
+      fs.writeFileSync(temp, newBytes);
+      const rolledBack = runFinalize([1, 3], { temp, destination: dest, size: newBytes.length, sha256, markerPath: marker, markerValue: "1.2.143" });
+      expect(rolledBack.status).not.toBe(0);
+      expect(cleanWindowsPowerShellStderr(rolledBack.stderr)).toContain("Cannot create a file when that file already exists.");
+      expect(fs.readFileSync(dest, "utf8")).toBe("original-binary");
+      expect(fs.readdirSync(root).filter((name) => name.includes(".old-"))).toEqual([]);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 

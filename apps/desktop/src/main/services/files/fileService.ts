@@ -549,7 +549,7 @@ function ensureSafePath(
     // itself refused to resolve (UV_UNKNOWN from realpath).
     if (code === "UNKNOWN") {
       throw markExpected(
-        new Error(`Cannot resolve path on this filesystem (${normalizedRel}): the link or folder could not be read by the OS.`, { cause: error }),
+        new Error(`Cannot resolve path on this filesystem (${normalizedRel || "."}): the link or folder could not be read by the OS.`, { cause: error }),
         "environment",
       );
     }

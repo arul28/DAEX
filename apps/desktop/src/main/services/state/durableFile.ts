@@ -37,6 +37,16 @@ export function existingFileMode(filePath: string): number | undefined {
   }
 }
 
+async function existingFileModeAsync(filePath: string): Promise<number | undefined> {
+  if (process.platform === "win32") return undefined;
+  try {
+    const stat = await fs.promises.stat(filePath);
+    return stat.mode & 0o777;
+  } catch {
+    return undefined;
+  }
+}
+
 function bestEffortUnlink(filePath: string): void {
   try {
     fs.unlinkSync(filePath);
@@ -329,8 +339,9 @@ export async function writeFileAtomicAsync(
   data: string | Buffer,
   opts: AtomicWriteOptions = {},
 ): Promise<void> {
+  const dir = path.dirname(filePath);
   const tempPath = siblingTempPath(filePath);
-  const mode = opts.mode ?? existingFileMode(filePath);
+  const mode = opts.mode ?? await existingFileModeAsync(filePath);
   let handle: fs.promises.FileHandle | null = null;
   try {
     handle = mode != null
@@ -346,6 +357,20 @@ export async function writeFileAtomicAsync(
     await handle.close();
     handle = null;
     await replaceViaRenameAsync(tempPath, filePath, mode, opts.renameOnly);
+
+    if (opts.fsync && process.platform !== "win32") {
+      let dirHandle: fs.promises.FileHandle | null = null;
+      try {
+        dirHandle = await fs.promises.open(dir, "r");
+        await dirHandle.sync().catch(() => {});
+      } catch {
+        // Parent-directory durability is unavailable on some platforms.
+      } finally {
+        if (dirHandle !== null) {
+          await dirHandle.close().catch(() => {});
+        }
+      }
+    }
   } catch (error) {
     if (handle !== null) {
       await handle.close().catch(() => {});

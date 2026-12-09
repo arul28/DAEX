@@ -360,7 +360,7 @@ export function cleanWindowsPowerShellStderr(raw: string): string {
   if (!raw.includes("#< CLIXML") && !/<Objs\b/i.test(raw)) return raw.trim();
   const cleaned = raw
     .replace(/(?:^|\r?\n)#<\s*CLIXML\r?\n?/g, "\n")
-    .replace(/<Objs\b[^>]*>[\s\S]*?<\/Objs>/gi, (block) => {
+    .replace(/<Objs\b[^>]*>[\s\S]*?(?:<\/Objs>|$)/gi, (block) => {
       const withoutProgress = block.replace(/<Obj\b[^>]*\bS="progress"[^>]*>[\s\S]*?<\/Obj>/gi, "");
       const streams: string[] = [];
       for (const match of withoutProgress.matchAll(/<S\b[^>]*\bS="(?:Error|warning)"[^>]*>([\s\S]*?)<\/S>/gi)) {
@@ -2307,7 +2307,7 @@ if ($selected) {
 } | ConvertTo-Json -Compress
 `;
 
-const WINDOWS_FINALIZE_FILE_SCRIPT = String.raw`
+export const WINDOWS_FINALIZE_FILE_SCRIPT = String.raw`
 $ErrorActionPreference = 'Stop'
 $p = [Console]::In.ReadToEnd() | ConvertFrom-Json
 $file = Get-Item -LiteralPath $p.temp -ErrorAction Stop
@@ -2316,11 +2316,12 @@ $hash = (Get-FileHash -LiteralPath $p.temp -Algorithm SHA256).Hash.ToLowerInvari
 if ($hash -ne ([string]$p.sha256).ToLowerInvariant()) { throw "Uploaded file checksum mismatch." }
 $dest = [string]$p.destination
 $destDir = [IO.Path]::GetDirectoryName($dest)
+$destName = [IO.Path]::GetFileName($dest)
 [IO.Directory]::CreateDirectory($destDir) | Out-Null
 try {
   Move-Item -LiteralPath $p.temp -Destination $dest -Force
 } catch {
-  if (-not (Test-Path -LiteralPath $dest -PathType Leaf)) { throw }
+  if (-not (Test-Path -LiteralPath $p.temp -PathType Leaf) -or -not (Test-Path -LiteralPath $dest -PathType Leaf)) { throw }
   $old = "$dest.old-$([Guid]::NewGuid().ToString('N').Substring(0, 8))"
   Move-Item -LiteralPath $dest -Destination $old -Force
   try {
@@ -2331,7 +2332,8 @@ try {
   }
   Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
 }
-Get-ChildItem -LiteralPath $destDir -Filter "$([IO.Path]::GetFileName($dest)).old-*" -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+$oldPrefix = "$destName.old-"
+Get-ChildItem -LiteralPath $destDir -File -ErrorAction SilentlyContinue | Where-Object { $_.Name.StartsWith($oldPrefix, [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
 if ($p.markerPath) { [IO.File]::WriteAllText([string]$p.markerPath, [string]$p.markerValue + [Environment]::NewLine) }
 @{ ok = $true; sha256 = $hash } | ConvertTo-Json -Compress
 `;
