@@ -38,6 +38,7 @@ import {
   type CloudChatProofSource,
   cloudChatMessagesPath,
   cloudChatMovePath,
+  cloudChatWakeMessagePath,
   cloudGitPath,
   cloudMentionsPath,
   cloudInstanceMessagesPath,
@@ -68,6 +69,7 @@ import {
   type CloudChatMessageAddResult,
   type CloudChatMessageReport,
   type CloudChatMessageRequest,
+  type CloudChatWakeMessageRequest,
   type CloudChatMoveRequest,
   type CloudChatMoveResult,
   type CloudChatQueuedMessage,
@@ -849,6 +851,21 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
      */
     sendChatMessage: (machineKey: string, chatId: string, message: CloudChatMessageRequest) =>
       request<CloudChatMessageAddResult>("POST", cloudChatMessagesPath(machineKey, chatId), { body: message, timeoutMs: LIFECYCLE_TIMEOUT_MS }),
+    /**
+     * Hands an undelivered remote child/scout completion wake to the target
+     * cloud chat's message queue before the sender rests. Returns 404 when the
+     * target is not a cloud chat or the server does not support wake handoffs.
+     */
+    sendChatWakeMessage: (
+      machineKey: string,
+      chatId: string,
+      message: CloudChatWakeMessageRequest,
+      options?: { timeoutMs?: number },
+    ) =>
+      request<CloudChatMessageAddResult>("POST", cloudChatWakeMessagePath(machineKey, chatId), {
+        body: message,
+        timeoutMs: options?.timeoutMs ?? LIFECYCLE_TIMEOUT_MS,
+      }),
     /** Open and recent messages of one chat; null from an older server. */
     chatMessages: (machineKey: string, chatId: string) =>
       orNullOn404(async () => (await request<{ messages: CloudChatQueuedMessage[] }>("GET", cloudChatMessagesPath(machineKey, chatId))).messages),

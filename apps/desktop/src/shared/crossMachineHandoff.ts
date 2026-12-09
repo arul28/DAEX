@@ -489,6 +489,7 @@ export function decodeAcceptCrossMachineHandoffResult(
       ? { scheduledWorkIds: requireStringList(record.scheduledWorkIds, "Destination scheduled work ids") }
       : {}),
     ...(record.cli != null ? { cli: decodeCrossMachineCliArrival(record.cli) } : {}),
+    ...(record.childReportForwardingSupported === true ? { childReportForwardingSupported: true } : {}),
   };
 }
 

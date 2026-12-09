@@ -25,6 +25,7 @@ import {
   type CloudTierId,
   type CloudWakeOutcome,
   type CloudBotAskEnvelope,
+  type CloudRemoteWakeEnvelope,
   CLOUD_BOT_COMPUTER_GONE_CODE,
 } from "./contract";
 import { BOT_ASK_MAX_HOPS, isBotId } from "../../../desktop/src/shared/types/bots";
@@ -79,6 +80,9 @@ const OPEN_STATES = "('queued', 'sending', 'waiting_for_sign_in')";
  * chat's access level, and only a computer with `chat_controls` applies them.
  */
 const CONTROLS_FEATURE = "chat_controls";
+const REMOTE_WAKE_FEATURE = "remote_wake";
+const REMOTE_WAKE_MAX_BYTES = 32_000;
+const REMOTE_WAKE_UPDATE_NEEDED_MESSAGE = "This computer runs an older DAEX that can't accept queued child wakes yet.";
 const CONTROLS_NOT_CARRIED_MESSAGE = "DAEX Cloud can't carry the access level you picked with a queued message.";
 const CONTROLS_UPDATE_NEEDED_MESSAGE = "This computer runs an older DAEX that can't change a chat's access level while it sleeps.";
 const CONTROLS_DRAIN_FAILED_MESSAGE = "This computer's DAEX is too old to change the chat's access level, so the message wasn't sent. Send it again: it goes straight to the computer now.";
@@ -155,7 +159,13 @@ const bodyAad = (row: Pick<ChatMessageRow, "user_id" | "message_id">): string =>
  * The sealed body: the text, its files, the chat settings picked with it, and a bot ask's envelope (`origin: "bot"`).
  * Only the chat's computer reads the settings and the envelope.
  */
-type MessageBody = { text: string; attachments: CloudChatMessageAttachment[]; settings: CloudChatMessageSettings | null; botAsk?: CloudBotAskEnvelope | null };
+type MessageBody = {
+  text: string;
+  attachments: CloudChatMessageAttachment[];
+  settings: CloudChatMessageSettings | null;
+  botAsk?: CloudBotAskEnvelope | null;
+  remoteWake?: CloudRemoteWakeEnvelope | null;
+};
 
 const boundedId = (value: unknown, max = 200): string | null =>
   typeof value === "string" && value.length > 0 && value.length <= max && /^[A-Za-z0-9._:@/-]+$/.test(value) ? value : null;
@@ -196,6 +206,38 @@ export function parseBotAsk(raw: unknown): CloudBotAskEnvelope | null {
   };
 }
 
+const REMOTE_WAKE_STATUSES = new Set(["completed", "failed", "stopped"]);
+
+/**
+ * A remote child/scout completion wake (`CloudRemoteWakeEnvelope`), validated
+ * strictly for shape and bounded size. The receiving computer verifies
+ * `wakeToken` and parses `wake` through `readExternalParentWake`.
+ */
+export function parseRemoteWake(raw: unknown): CloudRemoteWakeEnvelope | null {
+  const record = raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : null;
+  if (!record) return null;
+  const parentChatSessionId = boundedId(record.parentChatSessionId, 200);
+  const wakeToken = boundedId(record.wakeToken, 500);
+  const wake = record.wake && typeof record.wake === "object" && !Array.isArray(record.wake)
+    ? record.wake as Record<string, unknown>
+    : null;
+  if (!parentChatSessionId || !wakeToken || !wake) return null;
+  const childSessionId = typeof wake.childSessionId === "string" ? wake.childSessionId.trim() : "";
+  const completion = wake.spawnCompletion && typeof wake.spawnCompletion === "object" && !Array.isArray(wake.spawnCompletion)
+    ? wake.spawnCompletion as Record<string, unknown>
+    : null;
+  if (!childSessionId || childSessionId.length > 200) return null;
+  if (wake.spawnKind !== "subagent" && wake.spawnKind !== "peer") return null;
+  if (typeof wake.resultStatus !== "string" || !REMOTE_WAKE_STATUSES.has(wake.resultStatus)) return null;
+  if (!completion || completion.childSessionId !== childSessionId) return null;
+  try {
+    if (JSON.stringify(wake).length > REMOTE_WAKE_MAX_BYTES) return null;
+  } catch {
+    return null;
+  }
+  return { parentChatSessionId, wakeToken, wake };
+}
+
 async function openBody(keys: UserKeys, row: ChatMessageRow): Promise<MessageBody> {
   const value = await openJson(keys, bodyAad(row), row.body_sealed);
   const record = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
@@ -205,6 +247,7 @@ async function openBody(keys: UserKeys, row: ChatMessageRow): Promise<MessageBod
     attachments: Array.isArray(record?.attachments) ? record.attachments as CloudChatMessageAttachment[] : [],
     settings: cloudChatMessageSettingsOf(record?.settings),
     botAsk: record?.origin === "bot" ? parseBotAsk(record.botAsk) : null,
+    remoteWake: record?.origin === "wake" ? parseRemoteWake(record.remoteWake) : null,
   };
 }
 
@@ -576,6 +619,10 @@ export async function routeChatMessages(
     if (request.method === "POST") return await handleSend(request, env, userId, machineKey, chatId, deps);
     return notFound();
   }
+  if (rest.length === 1 && rest[0] === "wake") {
+    if (request.method === "POST") return await handleSendWake(request, env, userId, machineKey, chatId, deps);
+    return notFound();
+  }
   const messageId = rest[0]!;
   if (rest.length !== 1 || !LAUNCH_MESSAGE_ID.test(messageId)) return notFound();
   if (request.method === "DELETE") return await handleCancel(env, userId, machineKey, chatId, messageId, deps);
@@ -594,7 +641,14 @@ async function handleList(env: CloudEnv, userId: string, machineKey: string, cha
       order by case when state in ${OPEN_STATES} then 0 else 1 end, seq desc limit ?
     ) order by seq
   `).bind(userId, chat.machine_key, chat.chat_id, CLOUD_CHAT_MESSAGES_LIST_MAX).all<ChatMessageRow>()).results ?? [];
-  return json({ messages: await Promise.all(rows.map((row) => messageOf(env, keys, row))) });
+  const visible: CloudChatQueuedMessage[] = [];
+  for (const row of rows) {
+    const body = await openBody(keys, row);
+    // Internal remote child wakes are drained by the computer and never shown as user chat bubbles.
+    if (body.remoteWake) continue;
+    visible.push(await messageOf(env, keys, row, body));
+  }
+  return json({ messages: visible });
 }
 
 function parseChatAttachments(value: unknown): CloudChatMessageAttachment[] | string {
@@ -704,6 +758,8 @@ type SendInput = {
   outsideAgent?: boolean;
   /** A bot ask (`origin: "bot"`): never a person's act (no proof, no Free Models meter start over). */
   botAsk?: CloudBotAskEnvelope | null;
+  /** A remote child/scout completion wake (`origin: "wake"`): drained via `acceptRemoteWake`, never a person's act. */
+  remoteWake?: CloudRemoteWakeEnvelope | null;
   /** The app sends `X-ADE-Pricing: 3`: a new computer with no size named is the lane's last size. */
   restoresLastSize?: boolean;
 };
@@ -741,7 +797,7 @@ async function insertRow(
     text: input.text,
     attachments: input.attachments,
     ...(input.settings ? { settings: input.settings } : {}),
-    ...(input.botAsk ? { origin: "bot", botAsk: input.botAsk } : {}),
+    ...(input.remoteWake ? { origin: "wake", remoteWake: input.remoteWake } : input.botAsk ? { origin: "bot", botAsk: input.botAsk } : {}),
   });
   const copyHere = where.copyAt === "cli"
     ? "where exists (select 1 from cloud_session_copies where user_id = ? and machine_key = ? and session_id = ? and kind = 'cli')"
@@ -908,6 +964,86 @@ async function handleSend(request: Request, env: CloudEnv, userId: string, machi
   // A bot ask never gets here (checked above); a launch's start is a person's message's (`startServerLaunch`).
   if (input.botAsk) return fail(CLOUD_BOT_COMPUTER_GONE_CODE, `This ${BRAND.BOT_NOUN}'s ${BRAND.CLOUD_NAME} computer isn't there. Start it, then ask again.`, 409);
   return await sendThroughLaunch(env, keys, userId, chat, input, deps);
+}
+
+/**
+ * `POST /cloud/chats/:m/:c/messages/wake`: hands an undelivered remote child
+ * or scout completion wake to the target cloud chat's message queue before the
+ * child's computer rests. Never starts a new continue-launch computer, never
+ * counts as a person's ad-price proof, and refuses older target computers that
+ * have not advertised `remote_wake`.
+ */
+async function handleSendWake(request: Request, env: CloudEnv, userId: string, machineKey: string, chatId: string, deps: ChatMessageDeps): Promise<Response> {
+  const { now } = deps;
+  const body = await readJson(request);
+  if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
+  const messageId = typeof body.messageId === "string" && LAUNCH_MESSAGE_ID.test(body.messageId) ? body.messageId : null;
+  const remoteWake = parseRemoteWake(body.remoteWake);
+  if (!messageId || !remoteWake) return badRequest("A remote wake needs its id and a valid wake envelope.");
+  if (remoteWake.parentChatSessionId !== chatId) return badRequest("The wake's parent chat must match the route.");
+
+  const chat = await resolveTarget(env, userId, machineKey, chatId);
+  if (!chat || chat.kind !== "chat") return notFound();
+
+  const [keys, repeat] = await Promise.all([
+    userKeys(env, userId, now),
+    readRow(env, userId, chat.machine_key, chat.chat_id, messageId),
+  ]);
+  if (!keys) return unavailable();
+
+  if (repeat) {
+    const routed = repeat.via_launch ? null : await queueComputerOf(env, userId, chat);
+    const wake: CloudWakeOutcome = repeat.via_launch
+      ? { state: "launching", launchId: repeat.launch_id }
+      : routed?.held
+        ? { state: "moving" }
+        : { state: routed?.computer && routed.computer.status === "running" ? "awake" : "waking" };
+    return json({ message: await messageOf(env, keys, repeat), wake } satisfies CloudChatMessageAddResult, 200);
+  }
+
+  const capped = await capsRefusal(env, userId, chat, now);
+  if (capped) return capped;
+  if (!deps.wake) return fail("unavailable", "DAEX Cloud can't wake computers right now. Try again soon.", 503);
+
+  const { computer, held, landsOn } = await queueComputerOf(env, userId, chat);
+  if (held && !computer) return fail("computer_busy", "This chat's computer is moving to a new one. Send the message again in a minute.", 409);
+  if (!computer) return fail("computer_deleted", "This chat's computer is gone.", 409);
+  if (!held && computer.ade_version_at != null && !namesFeature(computer.ade_features, REMOTE_WAKE_FEATURE)) {
+    return fail("update_needed", REMOTE_WAKE_UPDATE_NEEDED_MESSAGE, 409);
+  }
+
+  const asker = { outsideAgent: false };
+  const checked = held
+    ? (await deps.wake.heldCheck(computer, asker, landsOn)) ?? { state: "moving" as const }
+    : await deps.wake.check(computer, asker);
+  if (checked instanceof Response) return checked;
+
+  const input: SendInput = {
+    messageId,
+    text: "",
+    attachments: [],
+    provider: null,
+    modelId: null,
+    settings: null,
+    remoteWake,
+  };
+  const where: InsertWhere = { instanceId: computer.instance_id, launchId: null, viaLaunch: false };
+  const inserted = chat.bare
+    ? await insertRow(env, keys, userId, chat, input, where, now)
+    : await insertRow(env, keys, userId, chat, input, { ...where, copyAt: chat.kind }, now);
+  if (!inserted) return fail("chat_moved", "This chat moved to another machine just as the wake was queued.", 409);
+  const { row, created } = inserted;
+  const askTo = held ? await computerAfterHold(env, userId, chat, computer, now) : computer;
+  if (askTo) {
+    const work = deps.wake.wakeAndDrain(askTo).catch((error: unknown) => {
+      logCloud("cloud.chat_message_wake_failed", { userId, instanceId: askTo.instance_id, error: error instanceof Error ? error.message : "unknown" });
+    });
+    if (deps.waitUntil) deps.waitUntil(work);
+    else await work;
+  }
+  const wake: CloudWakeOutcome = { state: held && askTo ? "awake" : checked.state };
+  logCloud("cloud.chat_remote_wake_queued", { userId, instanceId: computer.instance_id, wake: wake.state });
+  return json({ message: await messageOf(env, keys, row), wake } satisfies CloudChatMessageAddResult, created ? 201 : 200);
 }
 
 /**
@@ -1103,7 +1239,11 @@ async function computerMessageOf(env: CloudEnv, keys: UserKeys, row: ChatMessage
     laneId: target?.lane_id ?? null,
     clientSendId: row.message_id,
     targetKind: target?.kind ?? "chat",
-    ...(body.botAsk ? { origin: "bot" as const, botAsk: body.botAsk } : {}),
+    ...(body.remoteWake
+      ? { origin: "wake" as const, remoteWake: body.remoteWake }
+      : body.botAsk
+        ? { origin: "bot" as const, botAsk: body.botAsk }
+        : {}),
   };
 }
 
@@ -1130,25 +1270,46 @@ export async function routeComputerMessages(request: Request, env: CloudEnv, com
   const keys = await userKeys(env, computer.user_id, now);
   if (!keys) return unavailable();
   // This read's own word, not the last boot report: an image rolled back since then names none.
-  const appliesControls = namesFeature(request.headers.get(CLOUD_COMPUTER_FEATURES_HEADER), CONTROLS_FEATURE);
+  const featuresHeader = request.headers.get(CLOUD_COMPUTER_FEATURES_HEADER);
+  const appliesControls = namesFeature(featuresHeader, CONTROLS_FEATURE);
+  const handlesRemoteWakes = namesFeature(featuresHeader, REMOTE_WAKE_FEATURE);
   // A message whose controls this reader can't apply. Queued, it fails (the person sends it again). Claimed (a newer
   // DAEX here took it, then the computer went back to an older one), it is neither listed nor claimed again: it may
   // have been sent already, so only its own claim's report ends it, or the unsent-message cleanup.
   const needsControls = (body: MessageBody): boolean => !appliesControls && body.settings?.controlsRequired === true;
+  const needsRemoteWake = (body: MessageBody): boolean => !handlesRemoteWakes && body.remoteWake != null;
   if (rest.length === 0) {
     if (request.method !== "GET") return messageNotFound();
     // Queued messages and ones this computer claimed but never finished (a restart mid-send), oldest first.
     // A move of this computer holds its queued ones: the new computer sends them (`moves.ts`).
-    const rows = (await env.DB.prepare(`
+    const page = async (offset: number): Promise<ChatMessageRow[]> => (await env.DB.prepare(`
       select * from cloud_chat_messages where instance_id = ? and user_id = ? and via_launch = 0 and state in ${OPEN_STATES}
         and not (state = 'queued' and ${MOVE_HOLDS_MESSAGES_SQL})
-      order by created_at, seq limit ?
-    `).bind(computer.instance_id, computer.user_id, CLOUD_CHAT_MESSAGES_LIST_MAX).all<ChatMessageRow>()).results ?? [];
+      order by created_at, seq limit ? offset ?
+    `).bind(computer.instance_id, computer.user_id, CLOUD_CHAT_MESSAGES_LIST_MAX, offset).all<ChatMessageRow>()).results ?? [];
+    const rows = await page(0);
+    // Wakes an older DAEX here can't take stay queued (below): page past them, a few pages at most,
+    // so the person's own messages behind them still reach this computer.
+    if (!handlesRemoteWakes) {
+      for (let pages = 1, last = rows.length; pages < 5 && last === CLOUD_CHAT_MESSAGES_LIST_MAX; pages += 1) {
+        const more = await page(pages * CLOUD_CHAT_MESSAGES_LIST_MAX);
+        rows.push(...more);
+        last = more.length;
+      }
+    }
     const sendable: Array<{ row: ChatMessageRow; body: MessageBody }> = [];
     for (const row of rows) {
+      if (sendable.length >= CLOUD_CHAT_MESSAGES_LIST_MAX) break;
       const body = await openBody(keys, row);
-      if (!needsControls(body)) sendable.push({ row, body });
-      else if (row.state === "queued") await failForControls(env, computer, row, now);
+      if (needsControls(body)) {
+        if (row.state === "queued") await failForControls(env, computer, row, now);
+      } else if (needsRemoteWake(body)) {
+        // Left queued, never failed: the sender already handed it over, so a DAEX
+        // here that takes wakes (after an update) still delivers it, and the
+        // unsent-message cleanup ends it if none ever does. Not logged: every list read sees it.
+      } else {
+        sendable.push({ row, body });
+      }
     }
     return json({ messages: await Promise.all(sendable.map(({ row, body }) => computerMessageOf(env, keys, row, body))) });
   }
@@ -1160,11 +1321,18 @@ export async function routeComputerMessages(request: Request, env: CloudEnv, com
   if (rest.length === 2) {
     if (rest[1] !== "claim" || request.method !== "POST") return messageNotFound();
     // A claim from a list read before this computer's DAEX changed: the same refusal as the list's.
-    const before = appliesControls ? null : await computerRow(env, computer, messageId);
-    if (before && needsControls(await openBody(keys, before))) {
-      if (before.state !== "queued") return fail("message_taken", CONTROLS_UPDATE_NEEDED_MESSAGE, 409, { state: before.state });
-      await failForControls(env, computer, before, now);
-      return fail("message_taken", CONTROLS_DRAIN_FAILED_MESSAGE, 409, { state: "failed" });
+    const before = appliesControls && handlesRemoteWakes ? null : await computerRow(env, computer, messageId);
+    if (before) {
+      const opened = await openBody(keys, before);
+      if (needsControls(opened)) {
+        if (before.state !== "queued") return fail("message_taken", CONTROLS_UPDATE_NEEDED_MESSAGE, 409, { state: before.state });
+        await failForControls(env, computer, before, now);
+        return fail("message_taken", CONTROLS_DRAIN_FAILED_MESSAGE, 409, { state: "failed" });
+      }
+      if (needsRemoteWake(opened)) {
+        // Refused but kept queued for a DAEX that takes wakes (see the list above).
+        return fail("message_taken", REMOTE_WAKE_UPDATE_NEEDED_MESSAGE, 409, { state: before.state });
+      }
     }
     // One conditional write: a message is claimed once; the same claim again gets it back.
     // A queued one a move of this computer holds is not its to take (a list read before the move began).

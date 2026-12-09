@@ -2,7 +2,6 @@ import { findRemoteWorkCopyForLane, isRemoteWorkLaneId, onRemoteWorkCopyReleased
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
 import { externalChatContext } from "../chat/externalChats";
 import { markFeatureFound } from "../onboarding/featureFound";
-import { IOS_SIMULATOR_XCODEBUILD_TIMEOUT_MS } from "../localRuntime/localRuntimeTimeoutPolicy";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { execFile as execFileCallback, spawn, type ChildProcess } from "node:child_process";
@@ -167,6 +166,7 @@ import { commandExistsCached } from "../ai/utils";
 import type { Logger } from "../logging/logger";
 import { pngDimensions } from "../shared/imageDimensions";
 import { isPathInside } from "../shared/pathCompare";
+import { terminateProcessTree } from "../shared/processExecution";
 import { getErrorMessage, isPathEscapeError, isRecord, resolvePathWithinRoot, signalChildProcessTree } from "../shared/utils";
 import { createIosDeviceHub, isSecureField, type IosDeviceHub } from "./iosDeviceHub";
 import { buildElementRef, describeElement } from "./iosSemanticActions";
@@ -369,7 +369,18 @@ const APPLE_SCROLL_DELTAS: Record<AppleScrollDirection, (amount: number) => { de
   left: (amount) => ({ deltaX: -amount, deltaY: 0 }),
 };
 
-type RunCommand = (command: string, args: string[], options?: { cwd?: string; timeoutMs?: number; env?: NodeJS.ProcessEnv }) => Promise<{ stdout: string; stderr: string }>;
+type RunCommand = (command: string, args: string[], options?: {
+  cwd?: string;
+  timeoutMs?: number;
+  env?: NodeJS.ProcessEnv;
+  /**
+   * A long command (a build) that may run as long as it keeps printing: it is
+   * stopped only after this long with no output, never at a fixed total time.
+   */
+  stallTimeoutMs?: number;
+  /** Every line the command prints is written here too, for the person or the agent to read in full. */
+  logPath?: string;
+}) => Promise<{ stdout: string; stderr: string }>;
 type SpawnProcess = typeof spawn;
 type CommandExistsProbe = (command: string) => boolean;
 
@@ -716,25 +727,52 @@ function buildFailureSummary(output: string): string {
     .map((line) => line.trim())
     .filter(Boolean);
   const important = lines.filter((line) => (
-    /\berror:|fatal error:|BUILD FAILED|The following build commands failed|Provisioning profile|No such module|CodeSign|Signing for|Command SwiftCompile failed|Command CompileSwiftSources failed/i.test(line)
+    // `CodeSign` alone matches the progress line every bundle prints, which
+    // pushed the real error out of the summary; only a failed signing counts.
+    /\berror:|fatal error:|BUILD FAILED|The following build commands failed|Provisioning profile|No such module|CodeSign failed|Command CodeSign failed|Signing for|Command SwiftCompile failed|Command CompileSwiftSources failed/i.test(line)
   ));
   const selected = important.length ? important : lines.slice(-30);
   return selected.slice(-40).join("\n").slice(0, 4000);
 }
 
+/**
+ * A simulator build runs as long as it keeps printing, and is stopped only
+ * after this long with no output (a hang): a fixed total cut off healthy
+ * cold Release builds, which take over 10 minutes (10.4 on a Mac Studio, 2026-12-08).
+ */
+const XCODEBUILD_STALL_MS = 10 * 60_000;
+/** How many full build logs a project keeps, newest first (`.ade/cache/ios-simulator/build-logs`). */
+const XCODEBUILD_LOGS_KEPT = 5;
+
+/** A new full-log path for one build, keeping only the newest few. */
+function xcodebuildLogPath(derivedDataPath: string): string {
+  const dir = path.join(path.dirname(derivedDataPath), "build-logs");
+  try {
+    const old = fs.readdirSync(dir).filter((name) => name.endsWith(".log")).sort().reverse();
+    for (const name of old.slice(XCODEBUILD_LOGS_KEPT - 1)) fs.rmSync(path.join(dir, name), { force: true });
+  } catch {
+    // No folder yet.
+  }
+  return path.join(dir, `xcodebuild-${new Date().toISOString().replace(/[:.]/g, "-")}.log`);
+}
+
 function formatXcodeBuildFailure(error: unknown, context: { projectPath: string; scheme: string; deviceName: string }): Error {
-  if (isTerminatedByTimeout(error)) {
-    // Stopped by the cap, not failed: the tail of its output is whatever step
-    // was running (often CodeSign), which reads like an error when it is not.
-    const minutes = Math.round(IOS_SIMULATOR_XCODEBUILD_TIMEOUT_MS / 60_000);
+  const output = commandFailureOutput(error);
+  // Stopped as stuck, not failed: the tail of its output is whatever step was
+  // running (often CodeSign), which reads like an error when it is not.
+  const failure = error && typeof error === "object" ? error as { logPath?: unknown } : null;
+  const logPath = typeof failure?.logPath === "string" ? failure.logPath : null;
+  if (error instanceof StalledCommandError) {
     return new Error([
-      `The build of ${context.scheme} for ${context.deviceName} was stopped after ${minutes} minutes before it finished.`,
+      `Building ${context.scheme} for ${context.deviceName} printed nothing for ${Math.round(XCODEBUILD_STALL_MS / 60_000)} minutes, so ${BRAND.NAME} stopped it as stuck.`,
       `Project: ${context.projectPath}`,
       `Scheme: ${context.scheme}`,
-      "Next action: launch again; Xcode keeps what it already compiled, so the next build is shorter. On a busy or low-memory Mac, close other builds first.",
-    ].join("\n"));
+      logPath ? `Full build log: ${logPath}` : null,
+      // No log could be written: the end of what it printed, here instead.
+      !logPath && output.trim() ? `Last output:\n${output.trim().split("\n").slice(-20).join("\n")}` : null,
+      `Next action: Read ${logPath ? "the end of the full build log" : "the last output"} for the step it stopped on, then launch again (what compiled is kept).`,
+    ].filter(Boolean).join("\n"));
   }
-  const output = commandFailureOutput(error);
   const summary = buildFailureSummary(output);
   const resultBundle = /Writing error result bundle to\s+([^\n]+\.xcresult)/i.exec(output)?.[1]?.trim() ?? null;
   const schemeMissing = /does not contain a scheme named/i.test(output);
@@ -746,6 +784,7 @@ function formatXcodeBuildFailure(error: unknown, context: { projectPath: string;
     `Project: ${context.projectPath}`,
     `Scheme: ${context.scheme}`,
     resultBundle ? `Result bundle: ${resultBundle}` : null,
+    logPath ? `Full build log: ${logPath}` : null,
     summary ? `Build output:\n${summary}` : null,
     `Next action: ${nextAction}`,
   ].filter(Boolean).join("\n"));
@@ -769,7 +808,105 @@ function namedSimctlFailure(error: unknown, what: string): unknown {
   ));
 }
 
+/** What a streamed command keeps in memory of each stream for its error summary; the log file has all of it. */
+const STREAMED_OUTPUT_KEEP_CHARS = 2_000_000;
+const STALL_CHECK_MS = 15_000;
+
+/** A streamed command stopped because it printed nothing for its stall limit. */
+class StalledCommandError extends Error {
+  readonly stalled = true;
+}
+
+/**
+ * Runs a long command, streaming its output to `logPath`, and stops it only
+ * when it printed nothing for `stallTimeoutMs`. Fails like `execFile` does
+ * (`code`, `stdout`, `stderr`); a stop fails with a `StalledCommandError`.
+ */
+function runStreamedCommand(command: string, args: string[], options: { cwd?: string; env?: NodeJS.ProcessEnv; stallTimeoutMs?: number; logPath?: string }): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    let log: fs.WriteStream | null = null;
+    // A log that could not be written is never named in the error: its output tail is shown instead.
+    let logFailed = false;
+    if (options.logPath) {
+      try {
+        fs.mkdirSync(path.dirname(options.logPath), { recursive: true });
+        log = fs.createWriteStream(options.logPath, { flags: "w" });
+        log.on("error", () => { log = null; logFailed = true; });
+      } catch {
+        log = null;
+        logFailed = true;
+      }
+    }
+    // Its own process group on macOS/Linux, so a stop reaches every tool the
+    // build started (a compiler or script can outlive xcodebuild). Not
+    // detached in effect: nothing here unrefs it, and the brain still waits on it.
+    const ownGroup = process.platform !== "win32";
+    const child = spawn(command, args, { cwd: options.cwd, env: options.env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, detached: ownGroup });
+    const stopAll = (signal: NodeJS.Signals): void => {
+      if (ownGroup && typeof child.pid === "number") {
+        try {
+          process.kill(-child.pid, signal);
+          return;
+        } catch {
+          // The group is gone already, or the platform refused: the child alone.
+        }
+      }
+      terminateProcessTree(child, signal);
+    };
+    // UTF-8 decoded across chunks: a character split between two reads stays whole.
+    child.stdout?.setEncoding("utf8");
+    child.stderr?.setEncoding("utf8");
+    let stdout = "";
+    let stderr = "";
+    let lastOutputAt = Date.now();
+    let stalled = false;
+    // Trimmed only past twice the keep size, so a verbose build does not re-copy 2 MB per chunk.
+    const keep = (text: string, chunk: string) => {
+      const next = text + chunk;
+      return next.length > STREAMED_OUTPUT_KEEP_CHARS * 2 ? next.slice(-STREAMED_OUTPUT_KEEP_CHARS) : next;
+    };
+    child.stdout?.on("data", (chunk: string) => { lastOutputAt = Date.now(); stdout = keep(stdout, chunk); log?.write(chunk); });
+    child.stderr?.on("data", (chunk: string) => { lastOutputAt = Date.now(); stderr = keep(stderr, chunk); log?.write(chunk); });
+    const stallTimer = options.stallTimeoutMs
+      ? setInterval(() => {
+        if (Date.now() - lastOutputAt < options.stallTimeoutMs!) return;
+        if (stalled) return;
+        stalled = true;
+        stopAll("SIGTERM");
+        // The whole group again, even when xcodebuild itself is gone: a leftover tool must not keep running.
+        setTimeout(() => stopAll("SIGKILL"), 10_000).unref?.();
+        // A tool xcodebuild left behind can hold its output pipes open, so
+        // `close` never comes: end the command anyway, or its launch lock and
+        // DerivedData claim stay held.
+        setTimeout(() => {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          finish(Object.assign(new StalledCommandError(`Command failed: ${command} ${args.join(" ")}`), { code: child.exitCode, signal: child.signalCode, killed: true }));
+        }, 20_000).unref?.();
+      }, STALL_CHECK_MS)
+      : null;
+    stallTimer?.unref?.();
+    let finished = false;
+    const finish = (error: Error | null) => {
+      if (finished) return;
+      finished = true;
+      if (stallTimer) clearInterval(stallTimer);
+      log?.end();
+      const logPath = options.logPath && !logFailed ? { logPath: options.logPath } : {};
+      if (error) reject(Object.assign(error, { stdout: stdout.slice(-STREAMED_OUTPUT_KEEP_CHARS), stderr: stderr.slice(-STREAMED_OUTPUT_KEEP_CHARS), ...logPath }));
+      else resolve({ stdout, stderr });
+    };
+    child.on("error", (error) => finish(error));
+    child.on("close", (code, signal) => {
+      if (code === 0 && !stalled) return finish(null);
+      const message = `Command failed: ${command} ${args.join(" ")}`;
+      finish(Object.assign(stalled ? new StalledCommandError(message) : new Error(message), { code, signal, killed: stalled || signal !== null }));
+    });
+  });
+}
+
 const defaultRunCommand: RunCommand = async (command, args, options = {}) => {
+  if (options.stallTimeoutMs || options.logPath) return runStreamedCommand(command, args, options);
   const result = await execFile(command, args, {
     cwd: options.cwd,
     env: options.env,
@@ -5040,6 +5177,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       // A DerivedData copied from another folder (an older project move)
       // names the old paths; drop that package state so the build resolves.
       healMovedDerivedData(derivedDataPath, projectRoot, args.logger);
+      const buildLogPath = xcodebuildLogPath(derivedDataPath);
       args.logger.info("ios_simulator.build.start", {
         projectRoot,
         projectPath: relativeProjectPath,
@@ -5065,7 +5203,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
             "-derivedDataPath",
             derivedDataPath,
             "build",
-          ], { cwd: projectRoot, timeoutMs: IOS_SIMULATOR_XCODEBUILD_TIMEOUT_MS });
+          ], { cwd: projectRoot, stallTimeoutMs: XCODEBUILD_STALL_MS, logPath: buildLogPath });
         } finally {
           releaseBuildPath();
         }
@@ -5083,7 +5221,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         });
         throw formatted;
       }
-      args.logger.info("ios_simulator.build.complete", { projectPath: relativeProjectPath, scheme: target.scheme, derivedDataPath });
+      args.logger.info("ios_simulator.build.complete", { projectPath: relativeProjectPath, scheme: target.scheme, derivedDataPath, buildLogPath });
     }
     // A named configuration's products only: a lane that has built both
     // Debug and Release has two apps with one bundle id, and a configuration
@@ -5382,8 +5520,14 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         buildStepExtra,
       );
 
-      const bundleId = target.bundleId
-        ?? (appBundle ? await readPlistValue(path.join(appBundle, "Info.plist"), "CFBundleIdentifier") : null);
+      // The app just built names its own bundle id: a configuration can change it
+      // (the project's Beta builds com.ade.ios.beta), and the target's scanned id
+      // (its default configuration's) launched the other, older app instead.
+      const builtBundleId = target.shouldBuild && appBundle
+        ? await readPlistValue(path.join(appBundle, "Info.plist"), "CFBundleIdentifier")
+        : null;
+      const bundleId = launchArgs.bundleId?.trim() || builtBundleId || target.bundleId
+        || (appBundle ? await readPlistValue(path.join(appBundle, "Info.plist"), "CFBundleIdentifier") : null);
       if (!bundleId) {
         throw new Error(`Could not determine the bundle identifier for ${target.target.name}. Select a built app bundle or pass --bundle-id.`);
       }
@@ -7977,7 +8121,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
           "user",
         );
       }
-      const bundleId = target.bundleId ?? await readPlistValue(path.join(appBundle, "Info.plist"), "CFBundleIdentifier");
+      // The built app's own id first: a configuration can change it (see launch).
+      const bundleId = await readPlistValue(path.join(appBundle, "Info.plist"), "CFBundleIdentifier") ?? target.bundleId;
       if (!bundleId) throw new Error(`Could not read the bundle identifier of ${appBundle}.`);
       await installTracked(device.udid, bundleId, () => installAppOnSimulator(device, appBundle));
       maintenance?.touch(device.udid);

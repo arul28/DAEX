@@ -1827,7 +1827,7 @@ extension SyncService {
     if fleetKey.hasPrefix(ADECloudMachine.savedFleetKeyPrefix) {
       return String(fleetKey.dropFirst(ADECloudMachine.savedFleetKeyPrefix.count))
     }
-    if let machineKey = AccountService.shared.machine(forFleetKey: fleetKey)?.machineKey {
+    if let machineKey = AccountService.shared.accountMachineKey(forFleetKey: fleetKey) {
       if cloudMachineFleetKeys.contains(fleetKey), cloudAccountKeyByFleetKey[fleetKey] != machineKey {
         cloudAccountKeyByFleetKey[fleetKey] = machineKey
       }
@@ -1881,7 +1881,15 @@ extension SyncService {
   func cloudFollowedInstance(accountMachineKey: String) -> CloudServerInstance? {
     let key = accountMachineKey.lowercased()
     return cloudServerInstances.first { $0.machineKey?.lowercased() == key && !$0.isGone }
-      ?? cloudLaneReplacementInstance(savedAccountKey: key, chats: cloudSavedChats, instances: cloudServerInstances)
+      ?? ADE.cloudLaneReplacementInstance(savedAccountKey: key, chats: cloudSavedChats, instances: cloudServerInstances)
+  }
+
+  /// The live computer that took over the lane of a deleted computer's saved
+  /// fleet key (`ADECloudMachine.savedFleetKeyPrefix`); nil for any other key.
+  func cloudLaneReplacementInstance(fleetKey: String?) -> CloudServerInstance? {
+    guard let fleetKey, fleetKey.hasPrefix(ADECloudMachine.savedFleetKeyPrefix),
+          let accountKey = cloudAccountMachineKey(fleetKey: fleetKey) else { return nil }
+    return ADE.cloudLaneReplacementInstance(savedAccountKey: accountKey, chats: cloudSavedChats, instances: cloudServerInstances)
   }
 
   /// The account server's row for the computer behind a fleet key.

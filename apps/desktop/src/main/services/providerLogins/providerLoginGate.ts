@@ -73,8 +73,9 @@ export function createGate(s: SyncShared) {
     const gated = PROVIDER_LOGIN_CARRY.some((row) => row.provider === providerId && row.carry === "carried")
       || SAVED_KEYS.some((spec) => spec.provider === providerId);
     if (!gated) {
-      // Claude's pass check (a registered check, after this gate) reads the vault and settings: fresh after a cold start.
-      const pulled = cold ? pullAccount() : pullSettings();
+      // Claude's pass check (a registered check, after this gate) reads the vault and settings:
+      // pull both after a cold start or before the vault has completed its first ready sync.
+      const pulled = cold || deps.vault()?.health?.().syncReady === false ? pullAccount() : pullSettings();
       if (pulled) await withTimeout(pulled, GATE_LIMIT_MS);
       return { result: "ok" };
     }

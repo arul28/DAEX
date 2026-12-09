@@ -23,6 +23,7 @@ import {
   waitForEvent,
   writePersistedChatState,
 } from "./agentChatService.testHarness";
+import { installProviderLoginGate } from "../providerLogins/providerLoginHooks";
 import { describe, expect, it, test, vi } from "vitest";
 
 describe("createAgentChatService", () => {
@@ -1365,6 +1366,121 @@ describe("createAgentChatService", () => {
       expect(delivered.event.turnId).toBeTruthy();
       expect(delivered.event.turnId).not.toBe(activeTurnId);
       expect(send).toHaveBeenCalledWith(expect.stringContaining("Check PR CI"));
+    });
+
+    it("queues a wake and steers an auto message behind a restart resume waiting on providerLoginGate instead of failing Turn already active", async () => {
+      const events: AgentChatEventEnvelope[] = [];
+      const send = vi.fn().mockResolvedValue(undefined);
+      let streamCall = 0;
+      let finishResumeTurn!: () => void;
+      const resumeTurnGate = new Promise<void>((resolve) => { finishResumeTurn = resolve; });
+      const stream = vi.fn(() => (async function* () {
+        streamCall += 1;
+        if (streamCall === 1) {
+          yield { type: "system", subtype: "init", session_id: "sdk-restart-race", slash_commands: [] };
+          return;
+        }
+        if (streamCall === 2) {
+          yield {
+            type: "assistant",
+            message: { content: [{ type: "text", text: "Resuming after restart" }], usage: { input_tokens: 1, output_tokens: 1 } },
+          };
+          await resumeTurnGate;
+        }
+        yield { type: "result", usage: { input_tokens: 1, output_tokens: 1 } };
+      })());
+      vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue({
+        send,
+        stream,
+        close: vi.fn(),
+        sessionId: "sdk-restart-race",
+        setPermissionMode: vi.fn().mockResolvedValue(undefined),
+      } as any);
+
+      let gateEntered!: () => void;
+      const onGateEntered = new Promise<void>((resolve) => { gateEntered = resolve; });
+      let releaseLoginGate!: () => void;
+      const loginGatePromise = new Promise<void>((resolve) => { releaseLoginGate = resolve; });
+      let gateCalls = 0;
+      installProviderLoginGate(async () => {
+        gateCalls += 1;
+        if (gateCalls === 1) {
+          gateEntered();
+          await loginGatePromise;
+        }
+      });
+
+      try {
+        const { service } = createService({
+          onEvent: (event: AgentChatEventEnvelope) => events.push(event),
+        });
+        const session = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
+
+        // Sender 1: restart auto-resume wake enters sendMessage(awaitDispatch: false)
+        // and suspends on providerLoginGate before Claude marks the session active.
+        const resumeResult = await service.messageSession({
+          sessionId: session.id,
+          text: "The computer restarted at 4:28 AM UTC while you were working.",
+          kind: "wake",
+          metadata: {
+            scheduledWake: {
+              scheduleId: `update-resume:${session.id}`,
+              kind: "wakeup",
+              firedAt: "2026-12-08T04:28:31.119Z",
+              reason: "Resume after DAEX restarted",
+              late: true,
+            },
+          },
+        });
+        expect(resumeResult).toMatchObject({ routedAction: "sendMessage", delivery: "sent" });
+        await onGateEntered;
+
+        // Sender 2 (tier_request_answer wake) and Sender 3 (auto message) arrive while
+        // Sender 1 is still waiting on providerLoginGate and the chat still reads idle.
+        const cardWakePromise = service.messageSession({
+          sessionId: session.id,
+          text: "Launch DAEX iOS Cloud Simulator is on X-Large now.",
+          kind: "wake",
+          metadata: { hostContinuation: { reason: "card_answer" } },
+        });
+        const autoFollowUpPromise = service.messageSession({
+          sessionId: session.id,
+          text: "Continue with the typecheck once ready.",
+          kind: "auto",
+        });
+
+        releaseLoginGate();
+
+        const [cardWakeResult, autoFollowUpResult] = await Promise.all([cardWakePromise, autoFollowUpPromise]);
+        expect(cardWakeResult).toMatchObject({ routedAction: "sendMessage", delivery: "queued", queued: true });
+        expect(autoFollowUpResult).toMatchObject({ routedAction: "steer" });
+
+        const resumeText = await waitForEvent(events, (event): event is AgentChatEventEnvelope & {
+          event: Extract<AgentChatEventEnvelope["event"], { type: "text" }>;
+        } => event.event.type === "text" && event.event.text.includes("Resuming after restart"));
+        const resumeTurnId = resumeText.event.turnId;
+
+        finishResumeTurn();
+
+        const deliveredCardWake = await waitForEvent(events, (event): event is AgentChatEventEnvelope & {
+          event: Extract<AgentChatEventEnvelope["event"], { type: "user_message" }>;
+        } =>
+          event.event.type === "user_message"
+          && event.event.deliveryState !== "queued"
+          && event.event.text.includes("Launch DAEX iOS Cloud Simulator is on X-Large now."));
+        expect(deliveredCardWake.event.turnId).toBeTruthy();
+        expect(deliveredCardWake.event.turnId).not.toBe(resumeTurnId);
+        expect(send.mock.calls.map(([payload]) => JSON.stringify(payload)).join("\n"))
+          .toContain("Launch DAEX iOS Cloud Simulator is on X-Large now.");
+
+        // Neither competing sender may produce a failed turn or "Turn already active" error.
+        expect(events.filter((e) => e.event.type === "error")).toEqual([]);
+        expect(events.filter((e) => e.event.type === "status" && e.event.turnStatus === "failed")).toEqual([]);
+        expect(events.filter((e) => e.event.type === "done" && e.event.status === "failed")).toEqual([]);
+      } finally {
+        releaseLoginGate();
+        installProviderLoginGate(null);
+      }
     });
 
     it("never queues a scheduled wake on the CTO thread — its steer queue cap is zero", async () => {

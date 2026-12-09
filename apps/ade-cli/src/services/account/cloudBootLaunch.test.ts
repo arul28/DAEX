@@ -6,6 +6,7 @@ import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shar
 import type { CloudLaunchStagesUpdate } from "../../../../account-directory/src/cloud/contract";
 import type { ChatLaunchEvent } from "../../../../desktop/src/shared/types";
 import { runCloudBootLaunch, takeCloudLaunch, type CloudBootLaunchDeps } from "./cloudBootLaunch";
+import { waitForSignIn } from "./cloudLaunchSignInWait";
 
 const logger = { info: () => {}, warn: () => {} };
 const LAUNCH = "2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e";
@@ -614,5 +615,73 @@ describe("runCloudBootLaunch: background setup and snapshot timing", () => {
     expect(reports.map((r) => r.state)).toEqual(["joined", "done"]);
     expect(reports.at(-1)?.stages?.find((s) => s.id === "environment")?.status).toBe("warning");
     expect(refreshes).toHaveLength(0);
+  });
+});
+
+describe("waitForSignIn: waits for initial provider-login sync before showing a sign-in card", () => {
+  it("skips the sign-in card when the initial provider-login sync supplies the login", async () => {
+    let synced = false;
+    const shown: unknown[] = [];
+    const started: string[] = [];
+
+    const outcome = await waitForSignIn(
+      {
+        logger,
+        providerReady: async () => (synced ? "ready" : "missing"),
+        waitForProviderLoginSync: async () => {
+          synced = true;
+        },
+        remoteSignIn: {
+          start: async (provider) => {
+            started.push(provider);
+            return { jobId: "job-1", state: "pending", url: "https://example.com", userCode: null, needsPastedCode: true, reason: null, codeSent: false, verdict: null };
+          },
+          status: async () => ({ jobId: "job-1", state: "pending", url: "https://example.com", userCode: null, needsPastedCode: true, reason: null, codeSent: false, verdict: null }),
+        },
+      },
+      "claude",
+      {
+        show: async (signIn) => {
+          shown.push(signIn);
+          return true;
+        },
+        logMeta: { chatId: "chat-1" },
+      },
+      async () => {},
+    );
+
+    expect(outcome).toEqual({ kind: "ready", waited: false });
+    expect(shown).toHaveLength(0);
+    expect(started).toHaveLength(0);
+  });
+
+  it("shows the sign-in card once the bounded sync wait expires and the provider is still missing", async () => {
+    const shown: unknown[] = [];
+    let checks = 0;
+
+    const outcome = await waitForSignIn(
+      {
+        logger,
+        providerReady: async () => {
+          checks += 1;
+          return checks >= 3 ? "ready" : "missing";
+        },
+        // Never settles on its own: the bounded initial wait must still let sign-in proceed.
+        waitForProviderLoginSync: () => new Promise<void>(() => {}),
+      },
+      "claude",
+      {
+        show: async (signIn) => {
+          shown.push(signIn);
+          return true;
+        },
+        initialSyncWaitMs: 0,
+        logMeta: { chatId: "chat-2" },
+      },
+      async () => {},
+    );
+
+    expect(outcome).toEqual({ kind: "ready", waited: true });
+    expect(shown).toHaveLength(1);
   });
 });

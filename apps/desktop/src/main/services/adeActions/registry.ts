@@ -147,6 +147,7 @@ import type {
   AgentChatFileSearchResult,
   AgentChatGetTurnFileDiffArgs,
   AgentChatLaunchCliArgs,
+  AgentChatEventEnvelope,
   AgentChatLaunchCliResult,
   AgentChatParallelLaunchState,
   AgentChatSetParallelLaunchStateArgs,
@@ -5263,6 +5264,15 @@ const CLOUD_PHONE_CHAT_RUNTIMES_LIMIT = 20;
 // Shared across every `run_ade_action` invocation on this brain so parallel
 // Cloud iPhone calls from the same chat serialize through a single start card.
 const cloudPhoneApprovalLocks = new Map<string, Promise<void>>();
+/**
+ * A chat whose person said No to the start card: that No holds, with no new
+ * card, until the person sends the chat another message (`userSeq`, from
+ * `getUserMessageSequence`). Where the chat's messages can't be read (null),
+ * it holds `CLOUD_PHONE_DECLINE_HOLD_MS`. A timeout or a closed card is not a No.
+ */
+const cloudPhoneDeclines = new Map<string, { at: number; userSeq: number | null }>();
+const CLOUD_PHONE_DECLINE_HOLD_MS = 30 * 60_000;
+const CLOUD_PHONE_DECLINES_LIMIT = 200;
 function rememberCloudPhoneChat(args: unknown, runtime: AccountDomainRuntime): void {
   const id = cloudPhoneCallerChat(args);
   if (!id) return;
@@ -5294,6 +5304,18 @@ function cloudPhoneServiceFor(runtime: AccountDomainRuntime): CloudPhoneService 
  */
 export function cloudPhoneHolder(): { chatSessionId: string; phoneId: string; since: string } | null {
   return cloudPhoneServiceSingleton?.holder() ?? null;
+}
+
+/**
+ * A chat's turn started or ended (its `status` started or `done` event): an
+ * agent's cloud iPhone with nobody at its controls stops shortly after its
+ * turn ends (`agentTurnEnded`). No phone service yet: nothing to stop.
+ */
+export function noteCloudPhoneChatTurn(event: Pick<AgentChatEventEnvelope, "sessionId" | "event">): void {
+  const service = cloudPhoneServiceSingleton;
+  if (!service) return;
+  if (event.event.type === "done") service.agentTurnEnded(event.sessionId);
+  else if (event.event.type === "status" && event.event.turnStatus === "started") service.agentTurnStarted(event.sessionId);
 }
 
 /**
@@ -5350,6 +5372,8 @@ const CLOUD_PHONE_EXPECTED_CODES: ReadonlySet<string> = new Set([
   // The phone can't do what was asked (`cloudPhoneLacks`), or this DAEX is too
   // old to drive it: an answer with its own sentence, not a defect.
   "phone_lacks", "phone_needs_update",
+  // A call cut short because its phone was stopped (by the person, an agent, its time limit or the credits).
+  "phone_stopped",
 ]);
 /** Waiting on a provider (its phone limit, the account's one build at a time, a slow call): a warning, not an error. */
 const CLOUD_PHONE_WARNING_CODES: ReadonlySet<string> = new Set([
@@ -5502,6 +5526,20 @@ function cloudPhoneStartGateFor(
     const device = startDevice ?? requestedDevice;
     // Already running: never ask on taps, screenshots, launches, or follow-up calls.
     if (await service.isSessionActive(device)) return null;
+    const userSeq = (): number | null => (chatSessionId ? chats?.getUserMessageSequence?.(chatSessionId) ?? null : null);
+    const heldNo = (): boolean => {
+      const no = chatSessionId ? cloudPhoneDeclines.get(chatSessionId) : undefined;
+      if (!no) return false;
+      const now = userSeq();
+      const holds = no.userSeq !== null && now !== null ? now === no.userSeq : Date.now() - no.at < CLOUD_PHONE_DECLINE_HOLD_MS;
+      if (!holds) cloudPhoneDeclines.delete(chatSessionId!);
+      return holds;
+    };
+    const heldNoRefusal = (): CloudPhoneError => new CloudPhoneError(
+      `Start the ${BRAND.CLOUD_NAME} iPhone: the person already said no in this chat, so ${BRAND.NAME} didn't ask again. Ask them in your reply; a new message from them lets the card show once more.`,
+      "declined",
+    );
+    if (heldNo()) throw heldNoRefusal();
     const lockKey = `${chatSessionId ?? "unbound"}:${device ?? "any"}`;
     // Serialize concurrent calls across all RPC invocations on this brain from
     // check through approval AND phone start, with no `await` between exiting
@@ -5524,6 +5562,8 @@ function cloudPhoneStartGateFor(
         unlock();
         return null;
       }
+      // A sibling call that waited on the lock behind a card the person just answered No.
+      if (heldNo()) throw heldNoRefusal();
       const slot = await approvePhoneStart({ approval, device });
       // Keep the lock held while `ensure()` boots the phone so a queued
       // sibling sees `isSessionActive(device) === true` when released.
@@ -5539,6 +5579,11 @@ function cloudPhoneStartGateFor(
       };
     } catch (error) {
       unlock();
+      if (error instanceof CloudDeclined && error.saidNo && chatSessionId) {
+        cloudPhoneDeclines.delete(chatSessionId);
+        cloudPhoneDeclines.set(chatSessionId, { at: Date.now(), userSeq: userSeq() });
+        if (cloudPhoneDeclines.size > CLOUD_PHONE_DECLINES_LIMIT) cloudPhoneDeclines.delete(cloudPhoneDeclines.keys().next().value as string);
+      }
       if (error instanceof CloudDeclined) throw new CloudPhoneError(error.message, "declined");
       throw error;
     }
@@ -6067,6 +6112,9 @@ function savedChatReads(credentials: CloudAccessDeps): {
  */
 const composioWarmSyncByHome = new Map<string, number>();
 const COMPOSIO_WARM_SYNC_TTL_MS = 5 * 60_000;
+/** After the brain builds the domain: soon, then again for an account still loading its sign-in. */
+const COMPOSIO_STARTUP_WARM_DELAYS_MS = [5_000, 60_000];
+const composioStartupWarmScheduled = new Set<string>();
 
 function buildComposioAppsDomainService(runtime: AccountDomainRuntime): OpaqueService | null {
   const layout = resolveMachineAdeLayout();
@@ -6100,6 +6148,15 @@ function buildComposioAppsDomainService(runtime: AccountDomainRuntime): OpaqueSe
         });
     }
   };
+  // A chat attaches the connected-apps bridge only when this cache already
+  // names an app, and the cache otherwise fills only on a bridge call or a
+  // Settings read: a computer nobody opened Settings on (a DAEX Cloud
+  // computer) never got one. Warmed shortly after the brain builds this,
+  // once per computer, and again for an account still loading its sign-in.
+  if (!composioStartupWarmScheduled.has(layout.adeDir)) {
+    composioStartupWarmScheduled.add(layout.adeDir);
+    for (const delay of COMPOSIO_STARTUP_WARM_DELAYS_MS) setTimeout(warmActiveCache, delay).unref?.();
+  }
   return toService(buildComposioAppsDomain({
     adeHome: layout.adeDir,
     client,

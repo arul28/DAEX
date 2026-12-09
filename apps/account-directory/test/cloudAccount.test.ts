@@ -6310,6 +6310,55 @@ describe("ADE Cloud without a computer", () => {
     ]);
   });
 
+  it("remote child wake handoff (/messages/wake) requires remote_wake support, stays hidden from UI message lists, and drains only on computers advertising remote_wake", async () => {
+    seedAccount(harness, OWNER);
+    seedComputer(harness, { machine_key: "key-a", status: "sleeping", awake_since: null });
+    provide(harness, INSTANCE, "sleeping");
+    expect((await savePart(INSTANCE, "key-a", 1, "{}\n")).status).toBe(200);
+    const wakeUrl = "/cloud/chats/key-a/c1/messages/wake";
+    const remoteWake = {
+      parentChatSessionId: "c1",
+      wakeToken: "tok-wake-123",
+      wake: {
+        childSessionId: "child-9",
+        childTitle: "Worker",
+        childProvider: "claude",
+        spawnKind: "subagent",
+        resultStatus: "completed",
+        summary: "done",
+        wakeText: "Worker finished",
+        spawnCompletion: { childSessionId: "child-9", childTitle: "Worker", spawnKind: "subagent", status: "completed", childTurnId: "t1" },
+      },
+    };
+
+    // An older image without `remote_wake` is refused before storing or waking.
+    expect((await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/booted`, { adeVersion: "1.2.140", features: ["chat_queue", "chat_controls"] })).status).toBe(200);
+    const refused = await harness.send(OWNER, "POST", wakeUrl, { messageId: "wake_1", remoteWake });
+    expect([refused.status, ((await refused.json()) as { error?: { code?: string } }).error?.code]).toEqual([409, "update_needed"]);
+    expect(harness.rows("select message_id from cloud_chat_messages")).toEqual([]);
+    expect(providerCalls(harness, /POST .*\/start$/)).toHaveLength(0);
+
+    // An updated image advertising `remote_wake` accepts the wake, hides it from the chat's UI message list,
+    // and exposes `origin: "wake"` + `remoteWake` to computers advertising `remote_wake`.
+    expect((await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/booted`, { adeVersion: "1.2.150", features: ["chat_queue", "chat_controls", "remote_wake"] })).status).toBe(200);
+    const queued = await harness.send(OWNER, "POST", wakeUrl, { messageId: "wake_1", remoteWake });
+    expect(queued.status).toBe(201);
+    expect(((await (await harness.send(OWNER, "GET", "/cloud/chats/key-a/c1/messages")).json()) as { messages: unknown[] }).messages).toEqual([]);
+    const forComputer = (await (await harness.send(OWNER, "GET", `/cloud/instances/${INSTANCE}/messages`, undefined, { "x-ade-computer-features": "chat_queue,chat_controls,remote_wake" })).json()) as {
+      messages: Array<{ messageId: string; origin?: string; remoteWake?: { parentChatSessionId: string; wakeToken: string } }>;
+    };
+    expect(forComputer.messages).toHaveLength(1);
+    expect(forComputer.messages[0]).toMatchObject({
+      messageId: "wake_1",
+      origin: "wake",
+      remoteWake: { parentChatSessionId: "c1", wakeToken: "tok-wake-123" },
+    });
+
+    // A computer reading without `remote_wake` never receives the wake as plain chat text.
+    expect((await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/messages/wake_1/claim`, { claimId: "claim-bbbbbbbbbbbbbbbb" })).status).toBe(409);
+    expect(((await (await harness.send(OWNER, "GET", `/cloud/instances/${INSTANCE}/messages`)).json()) as { messages: unknown[] }).messages).toEqual([]);
+  });
+
   it("a fork restore moves a saved chat to the new computer with its full history, settings and lane color: it lists once, old names still read it, nothing is uploaded again", async () => {
     seedAccount(harness, OWNER);
     seedComputer(harness, { machine_key: "key-old" });

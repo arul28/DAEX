@@ -29,9 +29,11 @@ struct CloudIphoneStatus: Decodable, Equatable {
     let endReason: String?
     /// A sentence about its coming stop, in the last 15 minutes.
     let stopNotice: String?
+    /// Its idle stop in seconds (NoMac 120, Revyl 300); nil from an older server.
+    let idleSeconds: Int?
 
     private enum CodingKeys: String, CodingKey {
-      case id, state, device, readyAt, queueUntil, endReason, stopNotice
+      case id, state, device, readyAt, queueUntil, endReason, stopNotice, idleSeconds
     }
 
     init(from decoder: Decoder) throws {
@@ -43,6 +45,7 @@ struct CloudIphoneStatus: Decodable, Equatable {
       queueUntil = try? c.decodeIfPresent(Double.self, forKey: .queueUntil)
       endReason = try? c.decodeIfPresent(String.self, forKey: .endReason)
       stopNotice = try? c.decodeIfPresent(String.self, forKey: .stopNotice)
+      idleSeconds = (try? c.decodeIfPresent(Int.self, forKey: .idleSeconds)).flatMap { $0 }
     }
   }
 

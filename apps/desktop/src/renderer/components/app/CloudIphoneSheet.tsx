@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { DeviceMobile } from "@phosphor-icons/react";
 import type { OpenProjectBinding } from "../../../shared/types";
-import { CLOUD_PHONE_IDLE_MINUTES, CLOUD_PHONE_MODELS, CLOUD_PHONE_MAX_MINUTES, cloudPhoneDeviceOf } from "../../../shared/cloudPhone";
+import { CLOUD_PHONE_MODELS, cloudPhoneIdleMinutesOf, CLOUD_PHONE_MAX_MINUTES, cloudPhoneDeviceOf } from "../../../shared/cloudPhone";
 import { ipcErrorMessage } from "../../lib/format";
 import { navigateToAppTarget } from "../../lib/openExternal";
 import { fixedFrameOf, fixedRect, fixedViewport } from "../../lib/webZoom";
@@ -200,7 +200,7 @@ function CloudIphoneDetails({
             </>
           ) : null}
         </dl>
-        <p className="font-sans text-[11px] leading-snug text-muted-fg">{cloudPhoneEndedWords(phone.endReason)}</p>
+        <p className="font-sans text-[11px] leading-snug text-muted-fg">{cloudPhoneEndedWords(phone.endReason, phone)}</p>
         {readFailed}
       </div>
     );
@@ -248,7 +248,7 @@ function CloudIphoneDetails({
       </dl>
       {phone.stopNotice ? <p className="font-sans text-[11px] text-warning">{phone.stopNotice}</p> : null}
       <p className="font-sans text-[11px] leading-snug text-muted-fg">
-        One phone for the account: every chat that uses ios@cloud drives this one. It stops after {CLOUD_PHONE_IDLE_MINUTES} minutes with no command or input.
+        One phone for the account: every chat that uses ios@cloud drives this one. It stops after {cloudPhoneIdleMinutesOf(phone)} minutes with no command or input.
       </p>
       {readFailed}
       {error ? (
