@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import type { OpenProjectBinding } from "../../shared/types";
 import type { AdeCardToolHold } from "../../shared/adeCard";
-import type { ToolHold, ToolHoldChangedEvent, ToolHoldKind } from "../../shared/types/toolHolds";
+import { holdAppliesToChat, type ToolHold, type ToolHoldChangedEvent, type ToolHoldKind } from "../../shared/types/toolHolds";
 
 /**
  * The renderer's copy of which chat tools a person holds (`shared/types/toolHolds.ts`).
@@ -60,13 +60,13 @@ export function noteToolHoldEnded(chatSessionId: string, kind: ToolHoldKind, hol
   setChat(chatSessionId, next);
 }
 
-export function applyToolHoldEvent(event: ToolHoldChangedEvent): void {
+function applyToolHoldEvent(event: ToolHoldChangedEvent): void {
   if (event.hold) noteToolHold(event.hold);
   else noteToolHoldEnded(event.chatSessionId, event.kind, event.ended?.hold.holdId ?? null);
 }
 
 /** A whole read of one chat's holds replaces what this copy had for it. */
-export function replaceChatToolHolds(chatSessionId: string, holds: readonly ToolHold[]): void {
+function replaceChatToolHolds(chatSessionId: string, holds: readonly ToolHold[]): void {
   const next = new Map<ToolHoldKind, ToolHold>();
   for (const hold of holds) {
     if (hold.chatSessionId !== chatSessionId || endedHoldIds.has(hold.holdId)) continue;
@@ -82,7 +82,7 @@ export function noteToolHoldCard(chatSessionId: string, card: AdeCardToolHold): 
     return;
   }
   // A browser sign-in hand-off lives on the desktop's tab, not in the brain's table.
-  if (card.holdId.startsWith("browser-login-handoff:")) return;
+  if (card.tabId != null) return;
   noteToolHold({
     holdId: card.holdId,
     kind: card.kind,
@@ -120,7 +120,7 @@ export function useChatToolHolds(chatSessionId: string | null, laneId: string | 
     for (const [chatId, holds] of snapshot) {
       if (chatId === chatSessionId) continue;
       for (const [kind, hold] of holds) {
-        if (kind === "browser" || hold.laneId !== laneId || own.has(kind) || merged?.has(kind)) continue;
+        if (own.has(kind) || merged?.has(kind) || !holdAppliesToChat(hold, chatSessionId, laneId)) continue;
         merged ??= new Map(own);
         merged.set(kind, hold);
       }
@@ -169,9 +169,3 @@ export function useToolHoldFeed(
   }, [chatSessionId, enabled, laneId, pinKey]);
 }
 
-/** Test seam. */
-export function resetToolHoldStoreForTests(): void {
-  holdsByChat = new Map();
-  endedHoldIds.clear();
-  listeners.clear();
-}

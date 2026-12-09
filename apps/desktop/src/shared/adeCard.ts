@@ -27,6 +27,7 @@
 
 import { buildDeeplink, type DeeplinkTarget } from "./deeplinks";
 import type { AppNavigationTarget } from "./types/core";
+import type { ToolHoldEndedBy, ToolHoldKind, ToolHoldOrigin, ToolHoldPhase } from "./types/toolHolds";
 
 /** No `danger`. Failure is amber. See the module comment. */
 export type AdeCardTone = "neutral" | "accent" | "success" | "warning";
@@ -153,23 +154,23 @@ export type AdeCardPayload = {
   stale?: boolean;
   /** Rows the emitter dropped to keep the card short. Rendered as `+N more`. */
   rowsTruncated?: number;
-  /** Set only on `tool_handoff`: which hold the card is, so a surface can take it over or hand it back. */
+  /** On `tool_handoff` and `browser_login_handoff`: which hold the card is, so a surface can take it over or hand it back. */
   toolHold?: AdeCardToolHold | null;
 };
 
 /** A `tool_handoff` card's hold (`./types/toolHolds.ts`), flat so every client decodes it without that module. */
 export type AdeCardToolHold = {
   holdId: string;
-  kind: "browser" | "screen" | "ios" | "android";
-  origin: "person" | "agent";
+  kind: ToolHoldKind;
+  origin: ToolHoldOrigin;
   /** `ended` once the card is terminal. */
-  phase: "waiting" | "held" | "ended";
+  phase: ToolHoldPhase | "ended";
   reason: string | null;
   laneId: string | null;
   startedAt: string;
   takenAt: string | null;
   expiresAt: string;
-  endedBy: "hand-back" | "timeout" | "released" | null;
+  endedBy: ToolHoldEndedBy | null;
   note: string | null;
   /** A browser sign-in hand-off's tab (`browser_login_handoff`): its hand back is the desktop's own. */
   tabId?: string | null;

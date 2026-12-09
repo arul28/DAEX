@@ -6787,6 +6787,8 @@ function registerWorkToolsRemoteCommands({ args, register }: RemoteCommandRegist
       chatSessionId: requireString(payload.chatSessionId, "workTools.handBack requires chatSessionId."),
       kind: requireString(payload.kind, "workTools.handBack requires kind."),
       note: typeof payload.note === "string" ? payload.note : null,
+      // The web client let go (it closed the tool or left the chat): not a hand-back.
+      released: payload.released === true,
     }),
   );
   register(

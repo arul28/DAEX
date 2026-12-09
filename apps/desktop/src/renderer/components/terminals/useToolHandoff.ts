@@ -25,9 +25,8 @@ const TOUCH_HOLD_MS = 60_000;
  * Whether a person's note reaches this chat's agent while it works: its
  * provider's profile joins a note to the live turn (`steer.inline`). A
  * queue-only provider (Qwen, Antigravity, Kimi, Droid) holds a note until the
- * turn ends. Only the machine-switch ask below still depends on it: a take-over
- * no longer does, because the brain refuses the agent's actions on a held tool
- * whichever provider runs it.
+ * turn ends. A take-over does not depend on it: the brain refuses the agent's
+ * actions on a held tool whichever provider runs it.
  */
 function agentTakesNotesMidTurn(session: TerminalSessionSummary | null): boolean {
   const provider = session ? providerFromChatToolType(session.toolType) : null;
@@ -78,8 +77,11 @@ export function useToolHandoff(args: {
   const holds = useChatToolHolds(sessionId, laneId);
   const holdsRef = useRef(holds);
   holdsRef.current = holds;
-  /** Holds this window took: only those are handed back when their tab, the pane or the chat goes. */
-  /** `sessionId` owns the hold; `from` is the chat this window showed (a lane-mate's hold differs). */
+  /**
+   * Holds this window took: only those are handed back when their tab, the
+   * pane or the chat goes. `sessionId` owns the hold; `from` is the chat this
+   * window showed (a lane-mate's hold differs).
+   */
   const takenHereRef = useRef(new Map<ToolHoldKind, { sessionId: string; from: string; holdId: string | null; pin: OpenProjectBinding | null }>());
 
   const noteToAgent = useCallback(async (
@@ -175,10 +177,7 @@ export function useToolHandoff(args: {
     // A lane-mate's hold on the lane's screen or device is handed back as that chat's.
     const chatId = taken?.sessionId ?? holdsRef.current.get(kind)?.chatSessionId ?? sessionId;
     if (!chatId) return;
-    void handBackChatTool({ chatSessionId: chatId, kind, note: note ?? null, pin: taken?.pin ?? pinRef.current, released })
-      .catch((error: unknown) => {
-        showToast({ tone: "error", title: "Couldn't hand it back", message: deviceSourceErrorText(error), report: false });
-      });
+    void handBackChatTool({ chatSessionId: chatId, kind, note: note ?? null, pin: taken?.pin ?? pinRef.current, released });
   }, [sessionId]);
 
   const takeOver = useCallback((tile: CatalogCardView) => {
@@ -189,23 +188,22 @@ export function useToolHandoff(args: {
     // One hold at a time from this window: the tool held before is handed back
     // first, so the agent is never left waiting on a tool nobody watches.
     // A lane-mate's ask for the lane's screen or device is taken as that chat's.
-    const chatId = holdsRef.current.get(kind)?.chatSessionId ?? sessionId;
+    const asked = holdsRef.current.get(kind);
+    const chatId = asked?.chatSessionId ?? sessionId;
     for (const [heldKind, taken] of takenHereRef.current) {
       if (heldKind !== kind || taken.sessionId !== chatId) handBackKind(heldKind, null, true);
     }
-    takenHereRef.current.set(kind, { sessionId: chatId, from: sessionId, holdId: null, pin: pinRef.current });
+    // The agent's own hand-off is not this window's to let go of: it stays
+    // the person's until they press Done, wherever they go meanwhile.
+    const ownTake = asked?.origin !== "agent";
+    if (ownTake) takenHereRef.current.set(kind, { sessionId: chatId, from: sessionId, holdId: null, pin: pinRef.current });
     void takeOverChatTool({ chatSessionId: chatId, kind, laneId, pin: pinRef.current })
       .then((hold) => {
         const taken = takenHereRef.current.get(kind);
-        if (hold && taken && taken.sessionId === chatId) taken.holdId = hold.holdId;
-        if (!hold) {
-          takenHereRef.current.delete(kind);
-          showToast({ tone: "warning", title: "Couldn't take over", message: "The computer that runs this chat isn't connected.", report: false });
-        }
-      })
-      .catch((error: unknown) => {
-        takenHereRef.current.delete(kind);
-        showToast({ tone: "error", title: "Couldn't take over", message: deviceSourceErrorText(error), report: false });
+        if (!taken || taken.sessionId !== chatId) return;
+        // Not taken, or it turned out to be the agent's hand-off (this window had not heard of it yet).
+        if (!hold || hold.origin === "agent") takenHereRef.current.delete(kind);
+        else taken.holdId = hold.holdId;
       });
   }, [endTouchHold, handBackKind, laneId, sessionId]);
 
@@ -273,7 +271,6 @@ export function useToolHandoff(args: {
     heldTool,
     /** The hold behind a tool's tab: the person's, or a hand-off waiting for them. */
     holdFor,
-    canTellAgent,
     askMachine,
     askAgent,
     takeOver,

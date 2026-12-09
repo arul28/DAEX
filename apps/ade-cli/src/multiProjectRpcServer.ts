@@ -238,7 +238,7 @@ import { readInstalledDesktopAppVersion } from "../../desktop/src/main/services/
 import { brainStartedAgoMs, readMachineUpdateBlock } from "./lib/hostUpdateFacts";
 import { readDesktopUpdateInstallMode } from "../../desktop/src/main/services/native/desktopUpdateInstallMode";
 import { resolveProjectAdeDir } from "../../desktop/src/shared/adeDirNames";
-import { HUMAN_HOLD_ACTIVE_CODE, humanHoldActiveMessage, toolHoldKindForDomain } from "../../desktop/src/shared/types/toolHolds";
+import { humanHoldActiveData, humanHoldActiveMessage, toolHoldKindForAction } from "../../desktop/src/shared/types/toolHolds";
 import { machineToolHoldBlocking } from "./services/workTools/toolHolds";
 import type { SnapshotDeltaSyncResult, SnapshotSyncInput } from "../../desktop/src/main/services/projects/cloudPartialClone";
 
@@ -1916,7 +1916,7 @@ function remoteWorkCallKind(
 function forwardedToolAction(method: string, params: Record<string, unknown>): { domain: string; action: string } | null {
   if (method !== "ade/actions/call" || params.name !== "run_ade_action" || !isRecord(params.arguments)) return null;
   const { domain, action } = params.arguments;
-  if (typeof domain !== "string" || typeof action !== "string" || !toolHoldKindForDomain(domain)) return null;
+  if (typeof domain !== "string" || typeof action !== "string" || !toolHoldKindForAction(domain, action)) return null;
   return { domain, action };
 }
 
@@ -5144,13 +5144,7 @@ export function createMultiProjectRpcRequestHandler(
         const laneId = located?.runtime.sessionService.get(callerChat)?.laneId ?? null;
         const hold = machineToolHoldBlocking({ ...toolCall, chatSessionId: callerChat, laneId });
         if (hold) {
-          throw new JsonRpcError(JsonRpcErrorCode.policyDenied, humanHoldActiveMessage(hold), {
-            code: HUMAN_HOLD_ACTIVE_CODE,
-            kind: hold.kind,
-            origin: hold.origin,
-            holdId: hold.holdId,
-            expiresAt: hold.expiresAt,
-          });
+          throw new JsonRpcError(JsonRpcErrorCode.policyDenied, humanHoldActiveMessage(hold), humanHoldActiveData(hold));
         }
       }
       const parentSlot = childParentSlot(forwardMethod, forwardParams);

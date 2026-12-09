@@ -71,9 +71,9 @@ import { externalChatContext, externalChatLatestTurn } from "../../desktop/src/m
 import path from "node:path";
 import { EXTERNAL_SESSION_PROVIDERS } from "../../desktop/src/shared/types/externalSessions";
 import {
-  HUMAN_HOLD_ACTIVE_CODE,
+  humanHoldActiveData,
   humanHoldActiveMessage,
-  toolHoldKindForDomain,
+  toolHoldKindForAction,
 } from "../../desktop/src/shared/types/toolHolds";
 import {
   desktopProductName,
@@ -8434,28 +8434,21 @@ async function runTool(args: {
     // agent here, whichever provider runs it, because every agent command on a
     // tool passes this line. Not the person's own desktop, which drives the tool
     // it holds through these same actions.
-    if (!mayUseUserOnlyActions(session) && toolHoldKindForDomain(domain)) {
+    if (!mayUseUserOnlyActions(session) && toolHoldKindForAction(domain, action)) {
       const dispatched = dispatchArgsList ? dispatchArgsList[0] : hasScalarArg ? dispatchScalarArg : scopedObjectArgs;
       const record = isRecord(dispatched) ? dispatched : {};
-      const callerChat = asOptionalTrimmedString(record.chatSessionId)
-        ?? asOptionalTrimmedString(session.identity.chatSessionId);
-      const callerLane = asOptionalTrimmedString(record.laneId)
-        ?? (callerChat ? resolveChatSessionLaneId(runtime, session) ?? null : null);
-      const hold = runtime.workToolsStateService?.blockingToolHold({
-        domain,
-        action,
-        chatSessionId: callerChat ?? null,
-        laneId: callerLane,
-      }) ?? null;
-      if (hold) {
-        throw new JsonRpcError(JsonRpcErrorCode.policyDenied, humanHoldActiveMessage(hold), {
-          code: HUMAN_HOLD_ACTIVE_CODE,
-          kind: hold.kind,
-          origin: hold.origin,
-          holdId: hold.holdId,
-          expiresAt: hold.expiresAt,
-        });
-      }
+      // The shell's own chat and lane first: an agent cannot name another
+      // chat to get past its own hold. The ones it names are checked too, so
+      // driving another lane's device runs into that lane's hold.
+      const ownChat = asOptionalTrimmedString(session.identity.chatSessionId);
+      const ownLane = ownChat ? resolveChatSessionLaneId(runtime, session) ?? null : null;
+      const namedChat = asOptionalTrimmedString(record.chatSessionId);
+      const namedLane = asOptionalTrimmedString(record.laneId);
+      const blocking = (chatSessionId: string | null, laneId: string | null) =>
+        runtime.workToolsStateService?.blockingToolHold({ domain, action, chatSessionId, laneId }) ?? null;
+      const hold = blocking(ownChat ?? namedChat, ownLane ?? namedLane)
+        ?? (namedChat || namedLane ? blocking(namedChat ?? ownChat, namedLane ?? ownLane) : null);
+      if (hold) throw new JsonRpcError(JsonRpcErrorCode.policyDenied, humanHoldActiveMessage(hold), humanHoldActiveData(hold));
     }
     if (domain === "work_tools" && (action === "handoff" || action === "waitForHandBack")) {
       // Set here, never taken from the caller: a killed `daex ui wait` stops waiting.

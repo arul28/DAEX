@@ -24,7 +24,7 @@ export function toolNoun(tile: Pick<CatalogCardView, "kind" | "label">): string 
   return tile.kind ? DEVICE_KINDS[tile.kind].noun : tile.label;
 }
 
-export type PanelBarMode = "agent" | "waiting" | "held" | "free";
+export type PanelBarMode = "agent" | "free";
 
 /**
  * The rows above an open tool.
@@ -33,8 +33,8 @@ export type PanelBarMode = "agent" | "waiting" | "held" | "free";
  *   machine menu ASKS the agent: a pick sends it a note ("Please switch the
  *   Apple simulator to …") on the chat's own send path, and changes nothing
  *   itself. The agent keeps its turn.
- * - The agent handed it over (`waiting`) or the person took it (`held`): the
- *   hold row (`ToolHoldBar`). A hold lives on the brain that runs the chat,
+ * - The agent handed it over or the person took it (`hold`): the hold row
+ *   (`ToolHoldBar`). A hold lives on the brain that runs the chat,
  *   which refuses the agent's actions on the tool until the hand back,
  *   whichever provider runs the agent.
  * - Nobody is (`free`): for a device, the machine it runs on, switched in
@@ -60,7 +60,7 @@ export function WorkToolPanelBar({
 }: {
   tile: CatalogCardView;
   mode: PanelBarMode;
-  /** The hold behind `waiting` and `held`. */
+  /** The person holds the tool, or the agent handed it over: outranks `mode`. */
   hold: ToolHold | null;
   machines: readonly ToolMachine[];
   /** The account's ADE Cloud iPhone (`useToolMachines`): listed only when it is on; "update" says to update the chat's machine. */
@@ -82,15 +82,14 @@ export function WorkToolPanelBar({
   // A hands-on tool offers Take over while it is open, idle or not: the
   // person may want it before the agent reaches for it.
   const holdable = holdKindForWorkTool(tile.tool) != null && onTakeOver != null;
-  const head = mode === "free" && !holdable ? null : (
+  const idleLine = mode === "free" ? `not using the ${noun} now` : null;
+  const head = !hold && mode === "free" && !holdable ? null : (
     <ToolHoldBar
       noun={noun}
       color={tile.color}
-      hold={mode === "agent" || mode === "free" ? null : hold}
-      agentActivity={mode === "agent"
-        ? tile.activity?.text ?? null
-        : mode === "free" ? `not using the ${noun} now` : null}
-      agentIdle={mode === "free"}
+      hold={hold}
+      agentActivity={hold ? null : mode === "agent" ? tile.activity?.text ?? null : idleLine}
+      agentIdle={!hold && mode === "free"}
       onTakeOver={onTakeOver}
       onHandBack={onHandBack}
     />
@@ -98,7 +97,7 @@ export function WorkToolPanelBar({
   const style = { ["--tool-color" as string]: tile.color } as CSSProperties;
 
   const kind = tile.kind;
-  const machineRow = kind && mode !== "held" ? (
+  const machineRow = kind && hold?.phase !== "held" ? (
     <MachineRow
       tile={tile}
       kind={kind}

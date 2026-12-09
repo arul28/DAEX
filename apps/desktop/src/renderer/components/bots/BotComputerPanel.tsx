@@ -382,7 +382,6 @@ function BotScreenSection({
 
 /* ── The live pane ── */
 
-/** The Work tool that shows a tool use, and the device kind a work copy on another machine is chosen by. */
 /** The tool mark of a held browser or device; the screen has its own section. */
 const HELD_USE_TOOL: Partial<Record<ToolHoldKind, SessionToolUse["tool"]>> = {
   browser: "browser",
@@ -390,6 +389,7 @@ const HELD_USE_TOOL: Partial<Record<ToolHoldKind, SessionToolUse["tool"]>> = {
   android: "android-emulator",
 };
 
+/** The Work tool that shows a tool use, and the device kind a work copy on another machine is chosen by. */
 function workToolFor(use: SessionToolUse): { tool: WorkSidebarTab; kind: DeviceKind | null } | null {
   switch (use.tool) {
     case "browser": return { tool: "browser", kind: null };

@@ -1,37 +1,16 @@
-import { createContext, useContext, useState, type CSSProperties, type ReactNode } from "react";
-import { HandGrabbing, HandPalm, HandWaving } from "@phosphor-icons/react";
+import type { CSSProperties, ReactNode } from "react";
+import { HandGrabbing, HandWaving } from "@phosphor-icons/react";
 import type { ToolHold } from "../../../shared/types/toolHolds";
 import { toolHoldNoun } from "../../../shared/types/toolHolds";
 import type { OpenProjectBinding } from "../../../shared/types";
 import type { WorkSidebarTab } from "../../state/appStore";
 import { useChatToolHolds } from "../../state/toolHoldStore";
 import { handBackChatTool, holdKindForWorkTool, takeOverChatTool } from "../../lib/toolHoldActions";
-import { showToast } from "../app/toast/toastStore";
+import { HandBackNote, heldFrameStyle, holdElapsedText, holdTint } from "./toolHoldUi";
 import { workToolDefinition } from "./workTools";
 import { useTicker } from "../../lib/ticker";
 import { cn } from "../ui/cn";
 import { WORK_TOOL_CHROME_CHIP, WORK_TOOL_CHROME_ROW } from "./workToolChrome";
-
-/** `m:ss`, then `h:mm:ss`: how long the person has had the tool (or the agent has waited). */
-export function holdElapsedText(sinceIso: string | null | undefined, nowMs: number): string {
-  const since = sinceIso ? Date.parse(sinceIso) : NaN;
-  if (!Number.isFinite(since)) return "0:00";
-  const total = Math.max(0, Math.floor((nowMs - since) / 1000));
-  const hours = Math.floor(total / 3600);
-  const minutes = Math.floor((total % 3600) / 60);
-  const seconds = String(total % 60).padStart(2, "0");
-  return hours ? `${hours}:${String(minutes).padStart(2, "0")}:${seconds}` : `${minutes}:${seconds}`;
-}
-
-/** The tool colour, mixed: the held row's tint and the frame around the tool. */
-export function holdTint(color: string, percent: number): string {
-  return `color-mix(in srgb, ${color} ${percent}%, transparent)`;
-}
-
-/** The frame a held tool sits in, so "the person has it" reads at a glance from across the pane. */
-export function heldFrameStyle(color: string): CSSProperties {
-  return { boxShadow: `inset 0 0 0 2px ${holdTint(color, 70)}, inset 0 0 24px ${holdTint(color, 14)}` };
-}
 
 /**
  * The row above a tool that is, or could be, in a person's hands.
@@ -66,15 +45,9 @@ export function ToolHoldBar({
 }) {
   const phase = hold?.phase ?? null;
   const nowMs = useTicker(1_000, phase != null);
-  const [note, setNote] = useState("");
   const style = { ["--tool-color" as string]: color } as CSSProperties;
 
   if (phase === "held") {
-    const handBack = () => {
-      const text = note.trim();
-      setNote("");
-      onHandBack(text || null);
-    };
     return (
       <div
         className={cn(WORK_TOOL_CHROME_ROW, "h-auto min-h-10 flex-wrap gap-x-2 gap-y-1 px-3 py-1.5")}
@@ -101,32 +74,13 @@ export function ToolHoldBar({
         </span>
         {/* Wraps under the status in a narrow pane; the button never leaves the row. */}
         <div className="flex min-w-0 flex-[1_1_17rem] items-center gap-1.5">
-          <input
-            value={note}
-            onChange={(event) => setNote(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" && !event.nativeEvent.isComposing) {
-                event.preventDefault();
-                handBack();
-              }
-            }}
-            maxLength={500}
-            placeholder="Note for the agent (optional)"
-            aria-label="Note for the agent"
-            className="h-7 min-w-0 flex-1 rounded-[7px] border border-fg/[0.10] bg-bg/60 px-2 font-sans text-[12px] text-fg placeholder:text-fg/38 focus:border-[color:var(--tool-color)] focus:outline-none"
-            data-testid={`${testIdPrefix}-hand-back-note`}
-          />
-          <button
-            type="button"
-            onClick={handBack}
-            className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[7px] px-2.5 font-sans text-[12px] font-semibold text-white shadow-sm transition-[filter] duration-[120ms] hover:brightness-110"
-            style={{ background: color }}
+          <HandBackNote
+            onHandBack={onHandBack}
+            size="bar"
+            accent={color}
             title={`Give the ${noun} back to the agent`}
-            data-testid={`${testIdPrefix}-hand-back`}
-          >
-            <HandPalm size={13} weight="fill" aria-hidden="true" />
-            Done — hand back
-          </button>
+            testIdPrefix={`${testIdPrefix}-hand-back`}
+          />
         </div>
       </div>
     );
@@ -194,16 +148,6 @@ export function ToolHoldBar({
 }
 
 /**
- * The brain a chat surface's hand-off card takes a hold on when the chat pane
- * itself names none: a scout's home, a personal chat's runtime.
- */
-export const ToolHoldPinContext = createContext<OpenProjectBinding | null>(null);
-
-export function useToolHoldPin(fallback: OpenProjectBinding | null): OpenProjectBinding | null {
-  return useContext(ToolHoldPinContext) ?? fallback;
-}
-
-/**
  * The hold row and frame for one open tool of a chat, outside the Work
  * sidebar (a scout's Computer tab, a personal chat's browser): the same
  * presses, on the brain `pin` names.
@@ -233,9 +177,8 @@ export function ChatToolHoldStrip({
   const color = workToolDefinition(tool)?.color ?? "#8b8bf5";
   if (!kind || !chatSessionId) return <>{children}</>;
   const noun = toolHoldNoun(kind);
-  const fail = (title: string) => (error: unknown) => {
-    showToast({ tone: "error", title, message: error instanceof Error ? error.message : String(error), report: false });
-  };
+  // A lane-mate's hold on the lane's screen or device is that chat's to take and end.
+  const holdChat = hold?.chatSessionId ?? chatSessionId;
   return (
     <div className="flex h-full min-h-0 flex-col">
       <ToolHoldBar
@@ -244,17 +187,8 @@ export function ChatToolHoldStrip({
         hold={hold}
         agentActivity={agentActivity ?? `It can use the ${noun}. Take over to use it yourself.`}
         agentIdle={!agentActivity}
-        onTakeOver={() => {
-          void takeOverChatTool({ chatSessionId: hold?.chatSessionId ?? chatSessionId, kind, laneId, pin })
-            .then((taken) => {
-              if (!taken) showToast({ tone: "warning", title: "Couldn't take over", message: "The computer that runs this chat isn't connected.", report: false });
-            })
-            .catch(fail("Couldn't take over"));
-        }}
-        onHandBack={(note) => {
-          // A lane-mate's hold on the lane's screen or device is that chat's to end.
-          void handBackChatTool({ chatSessionId: hold?.chatSessionId ?? chatSessionId, kind, note, pin }).catch(fail("Couldn't hand it back"));
-        }}
+        onTakeOver={() => void takeOverChatTool({ chatSessionId: holdChat, kind, laneId, pin })}
+        onHandBack={(note) => void handBackChatTool({ chatSessionId: holdChat, kind, note, pin })}
         testIdPrefix={testIdPrefix}
       />
       <div className="min-h-0 flex-1" style={hold?.phase === "held" ? heldFrameStyle(color) : undefined} data-tool-held={hold?.phase === "held" ? "" : undefined}>

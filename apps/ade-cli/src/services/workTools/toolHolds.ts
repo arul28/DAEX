@@ -9,7 +9,9 @@ import {
   TOOL_HANDOFF_CARD_VARIANT,
   TOOL_HOLD_CHANGED_EVENT,
   TOOL_HOLD_NOTE_MAX_CHARS,
+  TOOL_HOLD_KINDS,
   blockingToolHold,
+  holdAppliesToChat,
   isToolHoldKind,
   normalizeToolHoldMs,
   toolHoldNoun,
@@ -17,7 +19,9 @@ import {
   type ToolHoldChangedEvent,
   type ToolHoldEnded,
   type ToolHoldEndedBy,
+  type ToolHoldHandoffResult,
   type ToolHoldKind,
+  type ToolHoldListResult,
   type ToolHoldWaitResult,
 } from "../../../../desktop/src/shared/types/toolHolds";
 
@@ -189,12 +193,7 @@ export function createToolHolds(deps: {
 
   /** Holds that stop this chat: its own, and a lane-mate's on a screen or device of the lane. */
   const holdsBlocking = (chatSessionId: string, laneId: string | null, kind: ToolHoldKind | null): HoldEntry[] =>
-    [...entries.values()].filter((entry) => {
-      const hold = entry.hold;
-      if (kind && hold.kind !== kind) return false;
-      if (hold.chatSessionId === chatSessionId) return true;
-      return hold.kind !== "browser" && Boolean(laneId) && hold.laneId === laneId;
-    });
+    [...entries.values()].filter((entry) => (!kind || entry.hold.kind === kind) && holdAppliesToChat(entry.hold, chatSessionId, laneId));
 
   return {
     list(input: { chatSessionId?: string | null; laneId?: string | null } = {}): ToolHold[] {
@@ -202,8 +201,7 @@ export function createToolHolds(deps: {
       const lane = trimmed(input.laneId);
       return [...entries.values()]
         .map((entry) => entry.hold)
-        .filter((hold) => (!chat || hold.chatSessionId === chat || (lane != null && hold.laneId === lane && hold.kind !== "browser")))
-        .filter((hold) => (chat ? true : !lane || hold.laneId === lane));
+        .filter((hold) => (chat ? holdAppliesToChat(hold, chat, lane) : !lane || hold.laneId === lane));
     },
 
     /** The hold an agent action runs into, or null. Read before every agent dispatch on a tool domain. */
@@ -278,7 +276,7 @@ export function createToolHolds(deps: {
     /** The tool or the chat went away, or the agent withdrew its own hand-off. */
     release(input: { chatSessionId: string; kind?: ToolHoldKind | null }): ToolHoldEnded[] {
       const ended: ToolHoldEnded[] = [];
-      for (const kind of input.kind ? [input.kind] : (["browser", "screen", "ios", "android"] as const)) {
+      for (const kind of input.kind ? [input.kind] : TOOL_HOLD_KINDS) {
         const result = end(keyOf(input.chatSessionId, kind), "released", null);
         if (result) ended.push(result);
       }
@@ -387,6 +385,137 @@ function waitResult(ended: ToolHoldEnded | null, stillHeld: ToolHold | null): To
   };
 }
 
+/* ── The actions the runtime serves (`workTools.*`) ── */
+
+/**
+ * Whether the chat has the tool it hands over open (the lane's screen or
+ * device, or a screen it drives). False refuses the hand-off: the person would
+ * get a card for a tool there is nothing of. Null: can't tell, so it goes.
+ */
+export type ToolOpenForHandoff = (input: { kind: ToolHoldKind; chatSessionId: string; laneId: string | null }) => Promise<boolean | null>;
+
+/** The refusal of a hand-off with nothing to hand: what to open first. */
+const START_COMMAND: Readonly<Record<Exclude<ToolHoldKind, "browser">, string>> = {
+  screen: "`daex screen start`",
+  ios: "`daex apple start`",
+  android: "`daex android start`",
+};
+
+function handoffNothingOpenMessage(kind: Exclude<ToolHoldKind, "browser">): string {
+  return `You have no ${toolHoldNoun(kind)} open, so there is nothing to hand the person. `
+    + `Open it first (${START_COMMAND[kind]}) and get to the step they must do, then hand it over. `
+    + "If they must act somewhere else, ask them in the chat instead.";
+}
+
+function argsRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+/** The caller's connection, stamped by the RPC server: a killed `daex ui wait` stops waiting. */
+function connectionSignalOf(record: Record<string, unknown>): AbortSignal | null {
+  const signal = record.connectionSignal;
+  return signal instanceof AbortSignal ? signal : null;
+}
+
+export type ToolHoldActions = ReturnType<typeof createToolHoldActions>;
+
+/** Take over and hand back as the runtime's `workTools` actions, over the machine's hold table. */
+export function createToolHoldActions(
+  holds: ToolHolds,
+  toolOpenForHandoff: ToolOpenForHandoff | null,
+  logger?: Logger | null,
+) {
+  return {
+    /** The holds on a chat's tools (its own, and its lane's screen and devices). */
+    listHolds(input: unknown): ToolHoldListResult {
+      const record = argsRecord(input);
+      return {
+        holds: holds.list({
+          chatSessionId: typeof record.chatSessionId === "string" ? record.chatSessionId : null,
+          laneId: typeof record.laneId === "string" ? record.laneId : null,
+        }),
+      };
+    },
+
+    /** A person takes a chat's tool. User clients only (adeRpcServer). */
+    takeOver(input: unknown): { hold: ToolHold } {
+      return { hold: holds.takeOver(argsRecord(input)) };
+    },
+
+    /** A person hands it back, with an optional one-line note. User clients only. */
+    handBack(input: unknown): { ended: ToolHoldEnded | null } {
+      return { ended: holds.handBack(argsRecord(input)) };
+    },
+
+    /** The agent hands its tool to the person, and by default waits for the hand back. */
+    async handoff(input: unknown): Promise<ToolHoldHandoffResult> {
+      const record = argsRecord(input);
+      const chatSessionId = trimmed(record.chatSessionId);
+      if (isToolHoldKind(record.kind) && record.kind !== "browser" && chatSessionId && toolOpenForHandoff) {
+        const laneId = trimmed(record.laneId);
+        // Unreadable: the hand-off goes ahead rather than refusing a tool that may well be open.
+        const open = await toolOpenForHandoff({ kind: record.kind, chatSessionId, laneId }).catch((error: unknown) => {
+          logger?.warn("tool_holds.open_check_failed", {
+            kind: record.kind,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          return null;
+        });
+        if (open === false) throw new Error(handoffNothingOpenMessage(record.kind));
+      }
+      const started = holds.handoff(record);
+      if (record.wait === false) {
+        return {
+          started,
+          ended: false,
+          endedBy: null,
+          note: null,
+          durationMs: null,
+          hold: started,
+          next: "Handed over. Run `daex ui wait` before you use the tool again.",
+        };
+      }
+      const result = await holds.wait({
+        chatSessionId: started.chatSessionId,
+        laneId: started.laneId,
+        kind: started.kind,
+        timeoutMs: record.waitMs,
+        signal: connectionSignalOf(record),
+      });
+      return { started, ...result };
+    },
+
+    /** The agent waits until nothing holds its tool. */
+    waitForHandBack(input: unknown): Promise<ToolHoldWaitResult> {
+      const record = argsRecord(input);
+      return holds.wait({
+        chatSessionId: record.chatSessionId,
+        laneId: record.laneId,
+        kind: record.kind ?? null,
+        timeoutMs: record.timeoutMs,
+        signal: connectionSignalOf(record),
+      });
+    },
+
+    /** The agent withdraws its own hand-off (it found another way). A person's take-over is theirs to end. */
+    cancelHandoff(input: unknown): { ended: ToolHoldEnded[] } {
+      const record = argsRecord(input);
+      const chatSessionId = trimmed(record.chatSessionId);
+      if (!chatSessionId) return { ended: [] };
+      const own = holds.list({ chatSessionId })
+        // Still waiting for the person: once they took it, it is theirs to hand back.
+        .filter((hold) => hold.chatSessionId === chatSessionId && hold.origin === "agent" && hold.phase === "waiting")
+        .filter((hold) => !record.kind || hold.kind === record.kind);
+      return { ended: own.flatMap((hold) => holds.release({ chatSessionId, kind: hold.kind })) };
+    },
+
+    /** The hold an agent action runs into, or null. Not an action: the RPC server asks it before dispatch. */
+    blockingToolHold(input: { domain: string; action: string; chatSessionId: string | null; laneId: string | null }): ToolHold | null {
+      return holds.blocking(input);
+    },
+  };
+}
+
 /* ── The chat side: card, hand-raise, and a note only into a running turn ── */
 
 export type ToolHoldChatServices = {
@@ -406,11 +535,11 @@ export type ToolHoldChatServices = {
   publish(event: ToolHoldChangedEvent): void;
 };
 
-export function toolHoldCardId(hold: Pick<ToolHold, "holdId">): string {
+function toolHoldCardId(hold: Pick<ToolHold, "holdId">): string {
   return `tool-hold:${hold.holdId}`;
 }
 
-export function buildToolHoldCard(input: { hold: ToolHold; ended?: ToolHoldEnded | null }): AdeCardPayload {
+function buildToolHoldCard(input: { hold: ToolHold; ended?: ToolHoldEnded | null }): AdeCardPayload {
   const { hold } = input;
   const ended = input.ended ?? null;
   const noun = toolHoldNoun(hold.kind);
@@ -656,8 +785,9 @@ export function joinMachineToolHolds(
           for (const runtime of machineHolds.runtimes) {
             try {
               runtime().publish(event);
-            } catch {
+            } catch (error) {
               // One runtime's stream closing does not stop the others'.
+              logger?.warn("tool_holds.publish_failed", { error: error instanceof Error ? error.message : String(error) });
             }
           }
         },

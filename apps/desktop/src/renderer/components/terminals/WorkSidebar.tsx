@@ -62,7 +62,7 @@ import { WorkToolPanelBar, type PanelBarMode } from "./WorkToolPanelBar";
 import { agentActivityLine, useWorkToolCatalog } from "./useWorkToolCatalog";
 import { useWorkToolCatalogState } from "./useWorkToolCatalogState";
 import { useToolHandoff } from "./useToolHandoff";
-import { heldFrameStyle } from "./ToolHoldBar";
+import { heldFrameStyle } from "./toolHoldUi";
 import {
   DEVICE_KIND_ORDER,
   DEVICE_KINDS,
@@ -718,10 +718,9 @@ export function WorkSidebar({
   // and the take-over are `useToolHandoff`'s.
   const openTile = effectiveTool ? tiles.find((tile) => tile.tool === effectiveTool) ?? null : null;
   const openHold = handoff.holdFor(openTile?.tool);
-  let barMode: PanelBarMode = "free";
-  if (openHold?.phase === "held") barMode = "held";
-  else if (openHold?.phase === "waiting") barMode = "waiting";
-  else if (openTile?.agentNow) barMode = "agent";
+  // A hold outranks what the agent does: the row is the hold's, the machine menu the person's.
+  const barMode: PanelBarMode = !openHold && openTile?.agentNow ? "agent" : "free";
+  const openHeld = openHold?.phase === "held";
   const { takeOver, touch } = handoff;
   // A simulator answers the first tap, scroll or key, and from then on the agent waits.
   const onDeviceTouch = (event: SyntheticEvent<HTMLElement>) => {
@@ -756,8 +755,8 @@ export function WorkSidebar({
       <div
         className="min-h-0 flex-1"
         // The person has it: the tool sits in a frame of its own colour.
-        style={barMode === "held" && openTile ? heldFrameStyle(openTile.color) : undefined}
-        data-tool-held={barMode === "held" ? "" : undefined}
+        style={openHeld && openTile ? heldFrameStyle(openTile.color) : undefined}
+        data-tool-held={openHeld ? "" : undefined}
         onPointerDownCapture={onDeviceTouch}
         onWheelCapture={onDeviceTouch}
         // Tab only moves the focus past the picture.

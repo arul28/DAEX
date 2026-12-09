@@ -6,7 +6,6 @@ import {
   DeviceMobile,
   Globe,
   HandGrabbing,
-  HandPalm,
   HandWaving,
   Monitor,
   type Icon as PhosphorIcon,
@@ -15,9 +14,10 @@ import { adeCardFallbackText, type AdeCardPayload, type AdeCardToolHold } from "
 import { toolHoldNoun, type ToolHoldKind } from "../../../shared/types/toolHolds";
 import { useTicker } from "../../lib/ticker";
 import { handBackChatTool, openHeldTool, takeOverChatTool } from "../../lib/toolHoldActions";
-import { noteToolHoldCard, useChatToolHolds } from "../../state/toolHoldStore";
+import { ipcErrorMessage } from "../../lib/format";
+import { noteToolHoldCard, noteToolHoldEnded, useChatToolHolds } from "../../state/toolHoldStore";
 import { showToast } from "../app/toast/toastStore";
-import { holdElapsedText, useToolHoldPin } from "../terminals/ToolHoldBar";
+import { HandBackNote, formatHoldDuration, holdElapsedText, useToolHoldPin } from "../terminals/toolHoldUi";
 import { cn } from "../ui/cn";
 import { CHAT_CARD_BODY_TEXT, CHAT_CARD_MICRO_TEXT, CHAT_CARD_WIDTH_CLASS } from "./chatCardPrimitives";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
@@ -29,31 +29,25 @@ const KIND_ICON: Record<ToolHoldKind, PhosphorIcon> = {
   android: AndroidLogo,
 };
 
-type Status = { label: string; tone: "waiting" | "held" | "done" | "warn" | "idle" };
+const WAITING_TILE_CLASS = "border-amber-300/35 bg-amber-300/[0.10] text-amber-200";
+const WAITING_FRAME_CLASS = "border-amber-300/30 bg-[linear-gradient(135deg,rgb(252_211_77/0.07),transparent_60%)]";
+const HELD_TILE_CLASS = "border-[color:color-mix(in_srgb,var(--chat-accent)_45%,transparent)] bg-[color:color-mix(in_srgb,var(--chat-accent)_14%,transparent)] text-[color:var(--chat-accent)]";
+const HELD_FRAME_CLASS = "border-[color:color-mix(in_srgb,var(--chat-accent)_40%,transparent)] bg-[linear-gradient(135deg,color-mix(in_srgb,var(--chat-accent)_9%,transparent),transparent_60%)] shadow-[0_0_0_3px_color-mix(in_srgb,var(--chat-accent)_8%,transparent)]";
 
-function statusOf(hold: AdeCardToolHold): Status {
-  if (hold.phase === "waiting") return { label: "Waiting for you", tone: "waiting" };
-  if (hold.phase === "held") return { label: "You have control", tone: "held" };
-  if (hold.endedBy === "hand-back") return { label: "Handed back", tone: "done" };
-  if (hold.endedBy === "timeout") return { label: "Timed out", tone: "warn" };
-  return { label: "Back with the agent", tone: "idle" };
+/** A live card's hold as the brain knows it now: gone (ended), moved on (its phase), or as the card says. */
+function effectiveHold(hold: AdeCardToolHold, goneHoldId: string | null, brainHold: { holdId: string; phase: "waiting" | "held"; takenAt: string | null; expiresAt: string } | undefined): AdeCardToolHold {
+  if (hold.phase === "ended") return hold;
+  if (goneHoldId === hold.holdId) return { ...hold, phase: "ended", endedBy: "released" };
+  if (brainHold?.holdId === hold.holdId) return { ...hold, phase: brainHold.phase, takenAt: brainHold.takenAt, expiresAt: brainHold.expiresAt };
+  return hold;
 }
 
-const TONE_CLASS: Record<Status["tone"], string> = {
-  waiting: "border-amber-300/35 bg-amber-300/[0.10] text-amber-200",
-  held: "border-[color:color-mix(in_srgb,var(--chat-accent)_45%,transparent)] bg-[color:color-mix(in_srgb,var(--chat-accent)_14%,transparent)] text-[color:var(--chat-accent)]",
-  done: "border-emerald-300/30 bg-emerald-300/[0.08] text-emerald-200",
-  warn: "border-amber-300/30 bg-amber-300/[0.08] text-amber-200",
-  idle: "border-fg/[0.10] bg-fg/[0.04] text-fg/55",
-};
-
-const FRAME_CLASS: Record<Status["tone"], string> = {
-  waiting: "border-amber-300/30 bg-[linear-gradient(135deg,rgb(252_211_77/0.07),transparent_60%)]",
-  held: "border-[color:color-mix(in_srgb,var(--chat-accent)_40%,transparent)] bg-[linear-gradient(135deg,color-mix(in_srgb,var(--chat-accent)_9%,transparent),transparent_60%)] shadow-[0_0_0_3px_color-mix(in_srgb,var(--chat-accent)_8%,transparent)]",
-  done: "border-fg/[0.08] bg-fg/[0.025]",
-  warn: "border-amber-300/20 bg-fg/[0.025]",
-  idle: "border-fg/[0.08] bg-fg/[0.025]",
-};
+/** The receipt's words for how the tool went back. */
+function endedText(noun: string, endedBy: AdeCardToolHold["endedBy"]): string {
+  if (endedBy === "timeout") return `${noun} went back to the agent: nobody handed it back`;
+  if (endedBy === "released") return `${noun} is the agent's again`;
+  return `${noun} handed back to the agent`;
+}
 
 /**
  * A chat's tool in a person's hands, in the chat itself (`tool_handoff`, and
@@ -69,9 +63,9 @@ export function ToolHandoffCard({ card, sessionId }: { card: AdeCardPayload; ses
   const hold = card.toolHold ?? null;
   const chatSessionId = sessionId ?? scope.sessionId;
   const liveHolds = useChatToolHolds(chatSessionId);
-  const [note, setNote] = useState("");
-  const [busy, setBusy] = useState<"take" | "back" | null>(null);
-  const isBrowserSignIn = card.variant === "browser_login_handoff";
+  const [busy, setBusy] = useState(false);
+  // A browser sign-in's tab is the desktop's own, not a hold in the brain's table.
+  const isBrowserSignIn = hold?.tabId != null;
 
   // The card is a feed of the store: every surface, the web client included, hears a hold through it.
   useEffect(() => {
@@ -86,28 +80,27 @@ export function ToolHandoffCard({ card, sessionId }: { card: AdeCardPayload; ses
   pinRef.current = pin;
   const [goneHoldId, setGoneHoldId] = useState<string | null>(null);
   const openHoldId = hold && hold.phase !== "ended" && card.state === "live" && !isBrowserSignIn ? hold.holdId : null;
+  const openKind = hold?.kind ?? null;
   useEffect(() => {
     const api = window.ade?.workTools;
-    if (!openHoldId || !chatSessionId || !api?.listHolds) return undefined;
+    if (!openHoldId || !openKind || !chatSessionId || !api?.listHolds) return undefined;
     let cancelled = false;
     void api.listHolds({ chatSessionId }, pinRef.current)
       .then((result) => {
         const holds = result?.holds;
-        if (!cancelled && Array.isArray(holds) && !holds.some((entry) => entry.holdId === openHoldId)) setGoneHoldId(openHoldId);
+        if (cancelled || !Array.isArray(holds) || holds.some((entry) => entry.holdId === openHoldId)) return;
+        setGoneHoldId(openHoldId);
+        // The tool bar reads the same store: it must not offer this hold either.
+        noteToolHoldEnded(chatSessionId, openKind, openHoldId);
       })
+      // Unreadable now (the brain is away): the card keeps what it says, and the next open reads again.
       .catch(() => {});
     return () => { cancelled = true; };
-  }, [chatSessionId, openHoldId]);
+  }, [chatSessionId, openHoldId, openKind]);
 
   // A live card whose hold the brain says has ended (a newer read) shows as ended, not stuck live.
   const brainHold = hold && !isBrowserSignIn ? liveHolds.get(hold.kind) : undefined;
-  const effective: AdeCardToolHold | null = hold
-    ? hold.phase !== "ended" && goneHoldId === hold.holdId
-      ? { ...hold, phase: "ended", endedBy: "released" }
-      : hold.phase !== "ended" && brainHold && brainHold.holdId === hold.holdId
-        ? { ...hold, phase: brainHold.phase, takenAt: brainHold.takenAt, expiresAt: brainHold.expiresAt }
-        : hold
-    : null;
+  const effective = hold ? effectiveHold(hold, goneHoldId, brainHold) : null;
   const live = card.state === "live" && effective?.phase !== "ended";
   const nowMs = useTicker(1_000, live);
 
@@ -119,7 +112,6 @@ export function ToolHandoffCard({ card, sessionId }: { card: AdeCardPayload; ses
     );
   }
 
-  const status = card.state === "terminal" ? statusOf({ ...effective, phase: "ended" }) : statusOf(effective);
   const noun = toolHoldNoun(effective.kind);
   const Icon = KIND_ICON[effective.kind];
   const canAct = Boolean(chatSessionId);
@@ -130,31 +122,20 @@ export function ToolHandoffCard({ card, sessionId }: { card: AdeCardPayload; ses
 
   const takeOver = () => {
     if (!chatSessionId) return;
-    setBusy("take");
+    setBusy(true);
     openHeldTool(chatSessionId, effective.kind, effective.laneId);
-    void takeOverChatTool({ chatSessionId, kind: effective.kind, laneId: effective.laneId, pin })
-      .then((taken) => {
-        if (!taken) showToast({ tone: "warning", title: "Couldn't take over", message: "The computer that runs this chat isn't connected.", report: false });
-      })
-      .catch((error: unknown) => {
-        showToast({ tone: "error", title: "Couldn't take over", message: error instanceof Error ? error.message : String(error), report: false });
-      })
-      .finally(() => setBusy(null));
+    void takeOverChatTool({ chatSessionId, kind: effective.kind, laneId: effective.laneId, pin }).finally(() => setBusy(false));
   };
 
-  const handBack = () => {
+  const handBack = (note: string | null) => {
     if (!chatSessionId) return;
-    const text = note.trim() || null;
-    setBusy("back");
+    setBusy(true);
     const done = isBrowserSignIn
-      ? handBackBrowserSignIn(effective.tabId ?? null)
-      : handBackChatTool({ chatSessionId, kind: effective.kind, note: text, pin }).then(() => undefined);
-    void done
-      .then(() => setNote(""))
-      .catch((error: unknown) => {
-        showToast({ tone: "error", title: "Couldn't hand it back", message: error instanceof Error ? error.message : String(error), report: false });
+      ? handBackBrowserSignIn(effective.tabId ?? null).catch((error: unknown) => {
+        showToast({ tone: "error", title: "Couldn't hand it back", message: ipcErrorMessage(error), report: false });
       })
-      .finally(() => setBusy(null));
+      : handBackChatTool({ chatSessionId, kind: effective.kind, note, pin });
+    void done.finally(() => setBusy(false));
   };
 
   const elapsedSince = effective.phase === "held" ? effective.takenAt ?? effective.startedAt : effective.startedAt;
@@ -165,12 +146,8 @@ export function ToolHandoffCard({ card, sessionId }: { card: AdeCardPayload; ses
   // Ended: a receipt in the transcript, one line — what came back, how long the person had it, their note.
   if (ended) {
     const timedOut = effective.endedBy === "timeout";
-    const heldFor = typeof card.durationMs === "number" ? holdElapsedText(new Date(0).toISOString(), card.durationMs) : null;
-    const what = timedOut
-      ? `${Noun} went back to the agent: nobody handed it back`
-      : effective.endedBy === "released"
-        ? `${Noun} is the agent's again`
-        : `${Noun} handed back to the agent`;
+    const heldFor = typeof card.durationMs === "number" ? formatHoldDuration(card.durationMs) : null;
+    const what = endedText(Noun, effective.endedBy);
     return (
       <div
         className={cn("flex min-w-0 items-center gap-2 py-0.5 font-sans text-fg/55", CHAT_CARD_WIDTH_CLASS, CHAT_CARD_BODY_TEXT)}
@@ -195,13 +172,13 @@ export function ToolHandoffCard({ card, sessionId }: { card: AdeCardPayload; ses
     const ask = effective.reason?.trim() || card.title;
     return (
       <div
-        className={cn("rounded-[12px] border py-2.5 pl-3 pr-2.5", CHAT_CARD_WIDTH_CLASS, FRAME_CLASS.waiting)}
+        className={cn("rounded-[12px] border py-2.5 pl-3 pr-2.5", CHAT_CARD_WIDTH_CLASS, WAITING_FRAME_CLASS)}
         data-testid="tool-handoff-card"
         data-hold-phase="waiting"
         role="status"
       >
         <div className="flex min-w-0 items-center gap-3">
-          <span className={cn("grid h-9 w-9 shrink-0 place-items-center rounded-[10px] border", TONE_CLASS.waiting)} aria-hidden="true">
+          <span className={cn("grid h-9 w-9 shrink-0 place-items-center rounded-[10px] border", WAITING_TILE_CLASS)} aria-hidden="true">
             <Icon size={18} weight="duotone" />
           </span>
           <div className="min-w-0 flex-1">
@@ -223,7 +200,7 @@ export function ToolHandoffCard({ card, sessionId }: { card: AdeCardPayload; ses
             <button
               type="button"
               onClick={takeOver}
-              disabled={busy != null}
+              disabled={busy}
               title={`Opens the live ${noun}. The agent stays paused until you hand it back.`}
               className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-[9px] bg-amber-300 px-3.5 font-sans text-[13px] font-semibold text-black shadow-sm transition-[filter] duration-[120ms] hover:brightness-110 disabled:opacity-60"
               data-testid="tool-handoff-take-over"
@@ -242,26 +219,27 @@ export function ToolHandoffCard({ card, sessionId }: { card: AdeCardPayload; ses
     );
   }
 
+  // Held: the person has it.
   const subtitle = card.subtitle?.trim() || null;
   return (
     <div
-      className={cn("rounded-[12px] border px-3.5 py-3", CHAT_CARD_WIDTH_CLASS, FRAME_CLASS[status.tone])}
+      className={cn("rounded-[12px] border px-3.5 py-3", CHAT_CARD_WIDTH_CLASS, HELD_FRAME_CLASS)}
       data-testid="tool-handoff-card"
-      data-hold-phase={effective.phase}
+      data-hold-phase="held"
       role="status"
     >
       <div className="flex min-w-0 items-start gap-3">
-        <span className={cn("mt-0.5 grid h-8 w-8 shrink-0 place-items-center rounded-[9px] border", TONE_CLASS.held)} aria-hidden="true">
+        <span className={cn("mt-0.5 grid h-8 w-8 shrink-0 place-items-center rounded-[9px] border", HELD_TILE_CLASS)} aria-hidden="true">
           <Icon size={17} weight="duotone" />
         </span>
         <div className="min-w-0 flex-1">
           <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-            <span className={cn("inline-flex items-center gap-1.5 rounded-full border px-2 py-px font-sans font-semibold", CHAT_CARD_MICRO_TEXT, TONE_CLASS.held)}>
+            <span className={cn("inline-flex items-center gap-1.5 rounded-full border px-2 py-px font-sans font-semibold", CHAT_CARD_MICRO_TEXT, HELD_TILE_CLASS)}>
               <span aria-hidden="true" className="relative inline-flex h-1.5 w-1.5">
                 <span className="absolute inline-flex h-full w-full rounded-full bg-current opacity-60 motion-safe:animate-ping" />
                 <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-current" />
               </span>
-              {status.label}
+              You have control
             </span>
             <span className={cn("font-sans text-fg/45", CHAT_CARD_MICRO_TEXT)}>{Noun}</span>
             <span className={cn("ml-auto font-mono tabular-nums text-fg/50", CHAT_CARD_MICRO_TEXT)} title="How long you've had it">
@@ -283,33 +261,14 @@ export function ToolHandoffCard({ card, sessionId }: { card: AdeCardPayload; ses
                 <ArrowSquareOut size={13} weight="bold" aria-hidden="true" />
                 Open {noun}
               </button>
-              {!isBrowserSignIn ? (
-                <input
-                  value={note}
-                  onChange={(event) => setNote(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter" && !event.nativeEvent.isComposing) {
-                      event.preventDefault();
-                      handBack();
-                    }
-                  }}
-                  maxLength={500}
-                  placeholder="Note for the agent (optional)"
-                  aria-label="Note for the agent"
-                  className="h-8 min-w-[10rem] flex-1 rounded-[8px] border border-fg/[0.10] bg-bg/50 px-2.5 font-sans text-[12px] text-fg placeholder:text-fg/38 focus:border-[color:var(--chat-accent)] focus:outline-none"
-                  data-testid="tool-handoff-note"
-                />
-              ) : null}
-              <button
-                type="button"
-                onClick={handBack}
-                disabled={busy != null}
-                className="inline-flex h-8 items-center gap-1.5 rounded-[8px] bg-[color:var(--chat-accent)] px-3 font-sans text-[12.5px] font-semibold text-white shadow-sm transition-[filter] duration-[120ms] hover:brightness-110 disabled:opacity-60"
-                data-testid="tool-handoff-hand-back"
-              >
-                <HandPalm size={14} weight="fill" aria-hidden="true" />
-                Done — hand back
-              </button>
+              <HandBackNote
+                onHandBack={handBack}
+                disabled={busy}
+                withNote={!isBrowserSignIn}
+                size="card"
+                accent="var(--chat-accent)"
+                testIdPrefix="tool-handoff-hand-back"
+              />
             </div>
           ) : (
             <div className={cn("mt-2 flex items-center gap-1.5 text-fg/45", CHAT_CARD_MICRO_TEXT)}>

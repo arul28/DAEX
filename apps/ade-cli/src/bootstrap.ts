@@ -354,7 +354,7 @@ import {
   type WorkToolsStateService,
 } from "./services/workTools/workToolsStateService";
 import { createWorkToolShowRequests } from "./services/workTools/workToolShowRequests";
-import { joinMachineToolHolds } from "./services/workTools/toolHolds";
+import { joinMachineToolHolds, type ToolHolds } from "./services/workTools/toolHolds";
 import { supportsActiveTurnDispatchMode, type AgentChatProvider } from "../../desktop/src/shared/types/chat";
 import { devServerRegistry } from "../../desktop/src/main/services/devServers/devServerRegistry";
 import { createDevServerWatcher } from "../../desktop/src/main/services/devServers/devServerWatcher";
@@ -2205,8 +2205,11 @@ export async function createAdeRuntime(args: {
     // browser's prompt, and detaching a chat that never attached is a no-op.
     // The attach service is built further down; hence the holder.
     let userBrowserAttachServiceForRelease: UserBrowserAttachService | null = null;
+    // Its tools in a person's hands go back too: nobody is left to hand them back for.
+    let toolHoldsForRelease: ToolHolds | null = null;
     const releaseChatBrowser = (chatSessionId: string): void => {
       chatBrowserLifecycleHolder.current?.(chatSessionId, "ended");
+      toolHoldsForRelease?.release({ chatSessionId });
       const attachService = userBrowserAttachServiceForRelease;
       if (!attachService) return;
       void Promise.resolve()
@@ -3267,6 +3270,17 @@ export async function createAdeRuntime(args: {
       }), logger);
     teardown.push(() => machineToolHolds.leave());
     const toolHolds = machineToolHolds.holds;
+    toolHoldsForRelease = toolHolds;
+    if (macDesktopService) {
+      // The lane's screen went away: there is nothing left of it to hand back.
+      const unsubscribeScreenHolds = macDesktopService.subscribe((event) => {
+        if (event.type !== "display-destroyed" || !event.laneId) return;
+        for (const hold of toolHolds.list({ laneId: event.laneId })) {
+          if (hold.kind === "screen") toolHolds.release({ chatSessionId: hold.chatSessionId, kind: "screen" });
+        }
+      });
+      teardown.push(() => unsubscribeScreenHolds());
+    }
     const workToolsStateService = createWorkToolsStateService({
       projectRoot,
       toolHolds,
@@ -3284,6 +3298,8 @@ export async function createAdeRuntime(args: {
             || androidEmulatorService.deviceLeaseHoldingChats().some((lease) => lease.chat === chatSessionId);
         }
         if (kind === "ios") {
+          // The DAEX Cloud iPhone this chat is driving (the machine's one holder).
+          if (cloudPhoneHolder()?.chatSessionId === chatSessionId) return true;
           if (!iosSimulatorService) return null;
           const status = await iosSimulatorService.getStatus({ laneId, chatSessionId });
           return /booted/i.test(status.activeDevice?.state ?? "")

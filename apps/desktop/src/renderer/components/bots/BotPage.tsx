@@ -29,7 +29,7 @@ import { botPath } from "./BotsPage";
 import { noteBotPageOpen } from "../../hooks/useBotAttention";
 import { registerBotCaptureTarget } from "./botCaptureTarget";
 import { rememberAdeCloudChatAddress } from "../../state/adeCloudChatQueue";
-import { ToolHoldPinContext } from "../terminals/ToolHoldBar";
+import { ToolHoldPinContext } from "../terminals/toolHoldUi";
 import { useWorkToolShowHandler } from "../../lib/workToolShowRequests";
 import type { WorkToolShowSurface } from "../../../shared/types/workToolShow";
 import "../cto/ctoPage.css";

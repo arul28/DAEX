@@ -120,22 +120,6 @@ export type ToolHoldHandBackArgs = {
   released?: boolean;
 };
 
-export type ToolHoldHandoffArgs = {
-  chatSessionId: string;
-  kind: ToolHoldKind;
-  reason: string;
-  laneId?: string | null;
-  timeoutMs?: number | null;
-  /** Block until the person hands back (the default for the CLI). */
-  wait?: boolean;
-};
-
-export type ToolHoldWaitArgs = {
-  chatSessionId: string;
-  kind?: ToolHoldKind | null;
-  timeoutMs?: number | null;
-};
-
 export type ToolHoldWaitResult = {
   /** No hold is open now: the tool is the agent's again. */
   ended: boolean;
@@ -158,7 +142,7 @@ export function toolHoldNoun(kind: ToolHoldKind): string {
     case "screen":
       return "screen";
     case "ios":
-      return "Apple simulator";
+      return "iOS Simulator";
     case "android":
       return "Android emulator";
   }
@@ -175,6 +159,23 @@ const DOMAIN_KINDS: Readonly<Record<string, ToolHoldKind>> = {
 
 export function toolHoldKindForDomain(domain: string): ToolHoldKind | null {
   return Object.hasOwn(DOMAIN_KINDS, domain) ? DOMAIN_KINDS[domain] ?? null : null;
+}
+
+/** App Control's input: it lands on the app's window, which runs on the lane's screen. */
+const APP_CONTROL_SCREEN_INPUT = new Set([
+  "click", "typeText", "scroll", "dispatchKey", "selectPoint", "focusWindow", "minimizeWindow", "switchWindow",
+  "agentClick", "agentHover", "agentFill", "agentClear", "agentType", "agentPress", "agentScroll",
+]);
+
+/**
+ * The tool an agent action works through, when a person can hold it: a tool
+ * domain, a saved login typed into the chat's browser tab, or App Control's
+ * input on the lane's screen.
+ */
+export function toolHoldKindForAction(domain: string, action: string): ToolHoldKind | null {
+  if (domain === "passwords") return action === "signin" || action === "signup" ? "browser" : null;
+  if (domain === "app_control") return APP_CONTROL_SCREEN_INPUT.has(action) ? "screen" : null;
+  return toolHoldKindForDomain(domain);
 }
 
 /**
@@ -197,7 +198,7 @@ const ALWAYS_ALLOWED_WHILE_HELD = new Set([
   "waitForHandoff",
 ]);
 
-export function toolHoldAllowsAgentAction(action: string): boolean {
+function toolHoldAllowsAgentAction(action: string): boolean {
   return ALWAYS_ALLOWED_WHILE_HELD.has(action);
 }
 
@@ -209,14 +210,30 @@ export function blockingToolHold(
   holds: Iterable<ToolHold>,
   input: { domain: string; action: string; chatSessionId: string | null; laneId: string | null },
 ): ToolHold | null {
-  const kind = toolHoldKindForDomain(input.domain);
+  const kind = toolHoldKindForAction(input.domain, input.action);
   if (!kind || toolHoldAllowsAgentAction(input.action)) return null;
   for (const hold of holds) {
-    if (hold.kind !== kind) continue;
-    if (input.chatSessionId && hold.chatSessionId === input.chatSessionId) return hold;
-    if (kind !== "browser" && input.laneId && hold.laneId && hold.laneId === input.laneId) return hold;
+    if (hold.kind === kind && holdAppliesToChat(hold, input.chatSessionId, input.laneId)) return hold;
   }
   return null;
+}
+
+/**
+ * Whether a hold stops this chat: its own hold, or a lane-mate's on the lane's
+ * screen or a device of the lane. A browser is each chat's own.
+ */
+export function holdAppliesToChat(
+  hold: Pick<ToolHold, "kind" | "chatSessionId" | "laneId">,
+  chatSessionId: string | null,
+  laneId: string | null,
+): boolean {
+  if (chatSessionId && hold.chatSessionId === chatSessionId) return true;
+  return hold.kind !== "browser" && Boolean(laneId) && hold.laneId === laneId;
+}
+
+/** The refusal's data, beside {@link humanHoldActiveMessage}: what a caller branches on. */
+export function humanHoldActiveData(hold: ToolHold): Record<string, unknown> {
+  return { code: HUMAN_HOLD_ACTIVE_CODE, kind: hold.kind, origin: hold.origin, holdId: hold.holdId, expiresAt: hold.expiresAt };
 }
 
 /** The refusal's words: the code first (callers branch on it), then what to do. */

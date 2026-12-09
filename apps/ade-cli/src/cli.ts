@@ -485,6 +485,7 @@ import { DEFAULT_BUILT_IN_BROWSER_HANDOFF_TIMEOUT_MS } from "../../desktop/src/m
 import {
   DEFAULT_AGENT_TOOL_HANDOFF_MS,
   MAX_TOOL_HOLD_MS,
+  isToolHoldKind,
   toolHoldNoun,
   type ToolHoldKind,
 } from "../../desktop/src/shared/types/toolHolds";
@@ -20964,6 +20965,21 @@ const TOOL_HOLD_KIND_ALIASES: Record<string, ToolHoldKind> = {
   emulator: "android",
 };
 
+/** The tool commands with their own `handoff` (`daex screen|apple|android handoff`). */
+const TOOL_COMMAND_HOLD_KIND: Record<string, ToolHoldKind> = {
+  apple: "ios",
+  "ios-sim": "ios",
+  ios: "ios",
+  simulator: "ios",
+  android: "android",
+  screen: "screen",
+  "mac-desktop": "screen",
+  "mac-desk": "screen",
+  desk: "screen",
+  "windows-desktop": "screen",
+  "windows-desk": "screen",
+};
+
 function readToolHoldKind(args: string[], fallback: ToolHoldKind | null): ToolHoldKind | null {
   const raw = (readValue(args, ["--tool", "--kind"]) ?? "").trim().toLowerCase();
   if (raw) {
@@ -20994,8 +21010,12 @@ function requireHoldChat(scope: ToolClaimArgs, what: string): string {
  * polling. The browser keeps its own `daex browser handoff`, which also stops
  * the tab's recording and network capture while the person signs in.
  */
-export function buildToolHandoffPlan(args: string[], fallbackKind: ToolHoldKind | null): CliPlan {
-  const scope = readToolClaimArgs(args);
+export function buildToolHandoffPlan(
+  args: string[],
+  fallbackKind: ToolHoldKind | null,
+  /** `daex ui` reads the chat and lane before its subcommand, which splices those flags out. */
+  scope: ToolClaimArgs = readToolClaimArgs(args),
+): CliPlan {
   const kindFlag = readToolHoldKind(args, null);
   const noWait = readFlag(args, ["--no-wait", "--nowait", "--async"]);
   const timeoutValue = readValue(args, ["--timeout", "--for"]);
@@ -21007,7 +21027,16 @@ export function buildToolHandoffPlan(args: string[], fallbackKind: ToolHoldKind 
     kind = Object.hasOwn(TOOL_HOLD_KIND_ALIASES, raw) ? TOOL_HOLD_KIND_ALIASES[raw]! : null;
     if (!kind) throw new CliUsageError("ui handoff needs a tool: browser, screen, apple or android (\"daex ui handoff screen --reason …\").");
   }
-  if (kind === "browser") return buildBrowserHandoffPlan(explicitReason ? ["--reason", explicitReason, ...args] : args);
+  if (kind === "browser") {
+    // The flags read above are spliced out of `args`: give the browser's own plan them back.
+    return buildBrowserHandoffPlan([
+      ...(explicitReason ? ["--reason", explicitReason] : []),
+      ...(noWait ? ["--no-wait"] : []),
+      ...(timeoutValue ? ["--timeout", timeoutValue] : []),
+      ...(timeoutMsValue != null ? ["--timeout-ms", String(timeoutMsValue)] : []),
+      ...args,
+    ]);
+  }
   const flagLike = explicitReason == null ? args.find((token) => token.startsWith("-") && token !== "--") : undefined;
   if (flagLike != null) {
     throw new CliUsageError(`handoff read ${flagLike} as a flag, not as part of the reason. Pass --reason "…".`);
@@ -21033,16 +21062,24 @@ export function buildToolHandoffPlan(args: string[], fallbackKind: ToolHoldKind 
         reason,
         timeoutMs,
         wait: !noWait,
+        // Wait as long as the hand-off is open, not the bare wait's shorter default.
+        ...(noWait ? {} : { waitMs: timeoutMs }),
       }),
     ],
     minTimeoutMs: noWait ? undefined : timeoutMs + 30_000,
     progressNotice: noWait ? undefined : `Handed the ${toolHoldNoun(kind)} to the person: ${reason}. Waiting for them to hand it back…`,
+    // Still held when the wait gave up: not a success.
+    exitCodeFromResult: noWait ? undefined : toolHoldWaitExitCode,
   };
 }
 
+function toolHoldWaitExitCode(result: unknown): number {
+  const record = firstRecord(result, ["result"]) ?? (isRecord(result) ? result : {});
+  return record.ended === true ? 0 : 1;
+}
+
 /** `daex ui wait`: block until the person hands this chat's tools back. */
-function buildToolHoldWaitPlan(args: string[]): CliPlan {
-  const scope = readToolClaimArgs(args);
+function buildToolHoldWaitPlan(args: string[], scope: ToolClaimArgs): CliPlan {
   const kind = readToolHoldKind(args, null);
   const timeoutValue = readValue(args, ["--timeout", "--for"]);
   const timeoutMs = timeoutValue ? Math.min(MAX_TOOL_HOLD_MS, parseSnoozeDurationMs(timeoutValue)) : null;
@@ -21061,10 +21098,7 @@ function buildToolHoldWaitPlan(args: string[]): CliPlan {
     ],
     minTimeoutMs: timeoutMs ? timeoutMs + 30_000 : undefined,
     progressNotice: "Waiting for the person to hand the tool back…",
-    exitCodeFromResult: (result) => {
-      const record = firstRecord(result, ["result"]) ?? (isRecord(result) ? result : {});
-      return record.ended === true ? 0 : 1;
-    },
+    exitCodeFromResult: toolHoldWaitExitCode,
   };
 }
 
@@ -21076,8 +21110,8 @@ function buildUiPlan(args: string[]): CliPlan {
   const rawSurfaceFlag = readValue(args, ["--surface"]);
   const sub = firstPositional(args) ?? "help";
   if (sub === "help") return { kind: "help", text: HELP_BY_COMMAND.ui };
-  if (sub === "handoff" || sub === "hand-off") return buildToolHandoffPlan(args, null);
-  if (sub === "wait" || sub === "wait-hand-back") return buildToolHoldWaitPlan(args);
+  if (sub === "handoff" || sub === "hand-off") return buildToolHandoffPlan(args, null, scope);
+  if (sub === "wait" || sub === "wait-hand-back") return buildToolHoldWaitPlan(args, scope);
   if (sub === "holds" || sub === "held") {
     const chatSessionId = requireHoldChat(scope, "ui holds");
     return {
@@ -27438,14 +27472,7 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
   }
   // `daex screen|apple|android handoff`: the tool's own spelling of `daex ui handoff <tool>`.
   {
-    const handoffKind: ToolHoldKind | null = primary === "apple" || primary === "ios-sim" || primary === "ios" || primary === "simulator"
-      ? "ios"
-      : primary === "android"
-        ? "android"
-        : primary === "screen" || primary === "mac-desktop" || primary === "mac-desk" || primary === "desk"
-          || primary === "windows-desktop" || primary === "windows-desk"
-          ? "screen"
-          : null;
+    const handoffKind = Object.hasOwn(TOOL_COMMAND_HOLD_KIND, primary) ? TOOL_COMMAND_HOLD_KIND[primary]! : null;
     const sub = args.find((arg) => arg !== "--" && !arg.startsWith("-"));
     if (handoffKind && (sub === "handoff" || sub === "hand-off")) {
       args.splice(args.indexOf(sub), 1);
@@ -43654,7 +43681,7 @@ function formatToolHold(value: unknown): string {
 }
 
 function toolHoldNounOf(kind: unknown): string {
-  return typeof kind === "string" && TOOL_HOLD_KIND_ALIASES[kind] ? toolHoldNoun(TOOL_HOLD_KIND_ALIASES[kind]!) : "tool";
+  return isToolHoldKind(kind) ? toolHoldNoun(kind) : "tool";
 }
 
 function formatWorkToolShow(value: unknown): string {

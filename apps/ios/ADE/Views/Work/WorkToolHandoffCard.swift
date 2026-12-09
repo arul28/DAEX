@@ -43,7 +43,7 @@ struct WorkToolHoldFacts: Hashable {
     takenAt = nonEmptyTrimmed(raw.takenAt)
     endedBy = nonEmptyTrimmed(raw.endedBy)
     note = nonEmptyTrimmed(raw.note)
-    isBrowserSignIn = holdId.hasPrefix("browser-login-handoff:")
+    isBrowserSignIn = nonEmptyTrimmed(raw.tabId) != nil
   }
 
   /// The tool in plain words (`toolHoldNoun`).
@@ -80,6 +80,23 @@ final class WorkToolHoldRuns: ObservableObject {
   }
 
   @Published private(set) var runs: [String: Run] = [:]
+  /// Holds a card says are live that the chat's brain no longer has (it restarted, or they ended unseen).
+  @Published private(set) var gone: Set<String> = []
+  private var checked: Set<String> = []
+
+  /// One read of the chat's brain for a card that says its hold is live: a
+  /// hold it no longer has is over, so the card never offers Take over on it.
+  func checkStillOpen(_ facts: WorkToolHoldFacts, sessionId: String) async {
+    guard facts.phase != "ended", !facts.isBrowserSignIn, !sessionId.isEmpty,
+          !checked.contains(facts.holdId), let sync = SyncService.shared else { return }
+    checked.insert(facts.holdId)
+    guard let open = await sync.openChatToolHoldIds(chatSessionId: sessionId) else {
+      // Unreadable now: the card keeps what it says, and the next open reads again.
+      checked.remove(facts.holdId)
+      return
+    }
+    if !open.contains(facts.holdId) { gone.insert(facts.holdId) }
+  }
 
   func takeOver(_ facts: WorkToolHoldFacts, sessionId: String) async {
     guard runs[facts.holdId] != .working, let sync = SyncService.shared else { return }
@@ -123,6 +140,9 @@ struct WorkToolHandoffCard: View {
   var body: some View {
     if let facts = card.toolHold {
       content(facts)
+        .task(id: facts.holdId) {
+          if !card.isTerminal { await runs.checkStillOpen(facts, sessionId: sessionId) }
+        }
     } else {
       Text(card.fallbackText)
         .font(.system(size: 12.5))
@@ -133,6 +153,7 @@ struct WorkToolHandoffCard: View {
 
   /// The phase after this phone's own press, until the card says so itself.
   private func phase(_ facts: WorkToolHoldFacts) -> String {
+    if runs.gone.contains(facts.holdId) { return "ended" }
     switch runs.runs[facts.holdId] {
     case .taken? where facts.phase == "waiting": return "held"
     case .handedBack?: return "ended"
@@ -156,10 +177,12 @@ struct WorkToolHandoffCard: View {
   /// Ended: one line in the transcript — what came back, how long the person had it, their note.
   private func receipt(_ facts: WorkToolHoldFacts) -> some View {
     let noun = facts.noun.prefix(1).uppercased() + facts.noun.dropFirst()
-    let timedOut = facts.endedBy == "timeout"
+    // A hold the brain no longer has went back without anyone pressing Done.
+    let endedBy = runs.gone.contains(facts.holdId) ? "released" : facts.endedBy
+    let timedOut = endedBy == "timeout"
     let what = timedOut
       ? "\(noun) went back to the agent: nobody handed it back"
-      : facts.endedBy == "released" ? "\(noun) is the agent's again" : "\(noun) handed back to the agent"
+      : endedBy == "released" ? "\(noun) is the agent's again" : "\(noun) handed back to the agent"
     return HStack(alignment: .firstTextBaseline, spacing: 6) {
       Image(systemName: timedOut ? facts.symbol : "checkmark.circle.fill")
         .font(.system(size: 12, weight: .semibold))
@@ -350,6 +373,28 @@ extension SyncService {
     try await sendToolHoldCommand("workTools.handBack", chatSessionId: chatSessionId, args: args)
   }
 
+  /// The hold ids open on the chat's brain now, or nil when it can't say (an older brain, no connection).
+  func openChatToolHoldIds(chatSessionId: String) async -> Set<String>? {
+    guard supportsRemoteAction("workTools.listHolds") else { return nil }
+    let scope = chatCommandScope(for: chatSessionId)
+    do {
+      let list = try await sendDecodableCommand(
+        action: "workTools.listHolds",
+        args: ["chatSessionId": chatSessionId],
+        disconnectOnTimeout: false,
+        timeoutNanoseconds: 10 * 1_000_000_000,
+        targetProjectId: scope.projectId,
+        targetProjectRootPath: scope.rootPath,
+        queueWhenOffline: false,
+        as: WorkToolHoldList.self
+      )
+      return Set(list.holds.compactMap { nonEmptyTrimmed($0.holdId) })
+    } catch {
+      toolHoldLog.notice("tool_hold list failed error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
+      return nil
+    }
+  }
+
   private func sendToolHoldCommand(_ action: String, chatSessionId: String, args: [String: Any]) async throws {
     guard supportsRemoteAction(action) else {
       throw NSError(
@@ -373,4 +418,10 @@ extension SyncService {
       as: CloudPhoneAck.self
     )
   }
+}
+
+/// `workTools.listHolds`: only the ids matter here.
+private struct WorkToolHoldList: Decodable {
+  struct Entry: Decodable { let holdId: String? }
+  let holds: [Entry]
 }
