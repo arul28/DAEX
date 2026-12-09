@@ -4807,9 +4807,10 @@ function latestMockDoneEvent(events: any[]): any | null {
 }
 
 function fallbackMockModelForProvider(
-  provider: "claude" | "codex" | "cursor" | "droid" | "muse" | "opencode",
+  provider: "claude" | "codex" | "copilot" | "cursor" | "droid" | "muse" | "opencode",
 ): string {
   if (provider === "claude") return "sonnet";
+  if (provider === "copilot") return "auto";
   if (provider === "codex") return DEFAULT_BROWSER_MOCK_CODEX_MODEL;
   if (provider === "cursor") return "auto";
   if (provider === "droid") return "claude-opus-4-6";
@@ -4818,9 +4819,10 @@ function fallbackMockModelForProvider(
 }
 
 function fallbackMockModelIdForProvider(
-  provider: "claude" | "codex" | "cursor" | "droid" | "muse" | "opencode",
+  provider: "claude" | "codex" | "copilot" | "cursor" | "droid" | "muse" | "opencode",
 ): string {
   if (provider === "claude") return DEFAULT_BROWSER_MOCK_CLAUDE_MODEL;
+  if (provider === "copilot") return "github-copilot/auto";
   if (provider === "codex") return DEFAULT_BROWSER_MOCK_CODEX_MODEL;
   if (provider === "cursor") return "cursor/auto";
   if (provider === "droid") return "droid/claude-opus-4-6";
