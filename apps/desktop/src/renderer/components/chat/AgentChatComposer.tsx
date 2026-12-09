@@ -169,6 +169,7 @@ import { getSharedRuntimeCatalog, runtimeCatalogScopeNeedsRefresh } from "../sha
 import { useRuntimeCatalogVersion } from "../shared/ModelPicker/useRuntimeCatalogVersion";
 import { DEFAULT_RUNTIME_CATALOG_SCOPE } from "../shared/ModelPicker/runtimeCatalogCache";
 import { ReasoningEffortPicker } from "../shared/ModelPicker/ReasoningEffortPicker";
+import { copilotContextTierLabel, toggledCopilotContextTier } from "../shared/ModelPicker/modelFacts";
 import {
   addUltrathinkKeyword,
   hasUltrathinkKeyword,
@@ -2639,6 +2640,7 @@ function AgentChatComposerImpl({
   builtInBrowserContextItems = [],
   modelSelectionLocked = false,
   effortSelectionLocked,
+  contextTierSelectionLocked,
   modelPickerOpenRequestKey,
   onModelPickerOpenRequestHandled,
   onOpenModelPickerRequest,
@@ -2964,6 +2966,11 @@ function AgentChatComposerImpl({
   modelSelectionLocked?: boolean;
   /** Effort's own lock; defaults to the model lock. A running turn locks the model, not effort. */
   effortSelectionLocked?: boolean;
+  /**
+   * Copilot's context window has its own lock, like effort: a running turn
+   * locks the model, not the window (Copilot applies it from the next turn).
+   */
+  contextTierSelectionLocked?: boolean;
   modelPickerOpenRequestKey?: number;
   onModelPickerOpenRequestHandled?: () => void;
   /** Open the model picker from outside the control (a quick slot). */
@@ -8559,6 +8566,25 @@ function AgentChatComposerImpl({
     // The tick: the runtime catalog for this machine loaded or changed.
     // eslint-disable-next-line react-hooks/exhaustive-deps -- the revision is the catalog's arrival
   }, [modelCatalogScopeKey, modelId, runtimeCatalogTick]);
+  // While a turn runs the model picker (which holds the context chip) is
+  // locked, but Copilot's window is not: it shows beside the picker then.
+  const liveContextTier = useMemo(() => (
+    turnActive
+    && modelSelectionLocked
+    && contextTierSelectionLocked === false
+    && hintContextChoice
+    && onCopilotContextTierChange
+    && modelId
+      ? {
+          displayName: hintContextChoice.displayName,
+          tier: copilotContextTier ?? "default",
+          label: copilotContextTierLabel(copilotContextTier ?? "default", {
+            contextWindow: hintContextChoice.defaultWindow,
+            longContextWindow: hintContextChoice.longWindow,
+          }),
+        }
+      : null
+  ), [contextTierSelectionLocked, copilotContextTier, hintContextChoice, modelId, modelSelectionLocked, onCopilotContextTierChange, turnActive]);
   const modelHint = useComposerModelHint({
     draft,
     attachments,
@@ -9367,6 +9393,28 @@ function AgentChatComposerImpl({
             {...(onCopilotContextTierChange ? { onCopilotContextTierChange } : {})}
           />
           </PaneTooltip>
+          {liveContextTier ? (
+            <SmartTooltip content={{
+              label: "Context window",
+              description: `${liveContextTier.label} now. A change applies from the next turn; long context may cost more.`,
+            }}>
+              <button
+                type="button"
+                data-composer-context-tier="true"
+                aria-label={`Context window for ${liveContextTier.displayName}`}
+                aria-pressed={liveContextTier.tier === "long_context"}
+                onClick={() => onCopilotContextTierChange?.(modelId, toggledCopilotContextTier(liveContextTier.tier))}
+                className={cn(
+                  COMPOSER_PERMISSION_TRIGGER_CLASS,
+                  "font-medium",
+                  // The footer draws its controls as plain text, so "on" is the color.
+                  liveContextTier.tier === "long_context" && "text-violet-300",
+                )}
+              >
+                {liveContextTier.label} context
+              </button>
+            </SmartTooltip>
+          ) : null}
           <ReasoningEffortPicker
             modelId={reasoningModelId}
             reasoningTiers={reasoningTiers}
@@ -9412,7 +9460,7 @@ function AgentChatComposerImpl({
         />
       ) : null}
     </div>
-  ), [activeHarnessPreset, activeHarnessPresetId, adeCloudLane, allowCliOnlyModels, availableModelIds, composerMachineName, constrainModelSelection, copilotAutoTier, copilotAutoTierPending, copilotContextTier, cursorAvailabilityMode, cursorCloudServiceTier, cursorCloudSessionActive, cursorRuntime, daybreakControl, effectiveFastTier, effortSelectionLocked, fastModeActive, fastModeAllowed, fastModeSupported, fastModeUnavailableReason, fastTier, fixedModelLabel, handleReasoningEffortPickerChange, hideModelControls, laneMove, modelAccessory, listsHarnessPresets, machineChipAction, modelCatalogScopeKey, modelEmptyLabel, modelHint.chip, modelId, modelPickerOpenRequestKey, modelRuntimePin, modelSelectionLocked, nativeControlPanel, offersAdeFreeModels, adeFreeModelsBlockedInChat, openCodeAssumed, onCopilotAutoTierChange, onCopilotContextTierChange, onCursorCloudServiceTierChange, onFastModeChange, onFastModeLocked, onModelChange, onModelPickerOpenRequestHandled, onOpenAiSettings, onOpenHarnessSettings, onParallelSlotExecutionModeChange, onParallelSlotFastModeChange, onParallelSlotModelChange, onParallelSlotReasoningChange, parallelChatMode, parallelConfiguringIndex, parallelLaunchBusy, parallelModelSlots, parallelSlotExecutionMode, parallelSlotExecutionModeOptions, providerAuthStatus, providerRuntimeMissing, reasoningEffort, reasoningModelId, reasoningTiers, runtimeCatalogTick, sessionId, skipRuntimeCatalogFilter, turnActive, ultrathinkControl]);
+  ), [activeHarnessPreset, activeHarnessPresetId, adeCloudLane, allowCliOnlyModels, availableModelIds, composerMachineName, constrainModelSelection, copilotAutoTier, copilotAutoTierPending, copilotContextTier, cursorAvailabilityMode, cursorCloudServiceTier, cursorCloudSessionActive, cursorRuntime, daybreakControl, effectiveFastTier, effortSelectionLocked, fastModeActive, fastModeAllowed, fastModeSupported, fastModeUnavailableReason, fastTier, fixedModelLabel, handleReasoningEffortPickerChange, hideModelControls, laneMove, liveContextTier, modelAccessory, listsHarnessPresets, machineChipAction, modelCatalogScopeKey, modelEmptyLabel, modelHint.chip, modelId, modelPickerOpenRequestKey, modelRuntimePin, modelSelectionLocked, nativeControlPanel, offersAdeFreeModels, adeFreeModelsBlockedInChat, openCodeAssumed, onCopilotAutoTierChange, onCopilotContextTierChange, onCursorCloudServiceTierChange, onFastModeChange, onFastModeLocked, onModelChange, onModelPickerOpenRequestHandled, onOpenAiSettings, onOpenHarnessSettings, onParallelSlotExecutionModeChange, onParallelSlotFastModeChange, onParallelSlotModelChange, onParallelSlotReasoningChange, parallelChatMode, parallelConfiguringIndex, parallelLaunchBusy, parallelModelSlots, parallelSlotExecutionMode, parallelSlotExecutionModeOptions, providerAuthStatus, providerRuntimeMissing, reasoningEffort, reasoningModelId, reasoningTiers, runtimeCatalogTick, sessionId, skipRuntimeCatalogFilter, turnActive, ultrathinkControl]);
   const contextUsageDial = useMemo(() => (!parallelChatMode && usageViewModel ? (
 
       <ContextUsageDial

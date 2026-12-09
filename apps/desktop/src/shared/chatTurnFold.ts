@@ -51,6 +51,7 @@
 import { isHostSleepNoticeEvent } from "./hostSleepNotice";
 import { isLegacyProviderRetryNotice, type LegacyProviderRetryNotice } from "./providerRetryPresentation";
 import { pluralCount } from "./formatting";
+import { isQuietCompactionEnd } from "./contextCompaction";
 
 export { pluralCount } from "./formatting";
 
@@ -166,6 +167,7 @@ export type TurnFoldEventProjection =
   | { type: "task_list" }
   | { type: "turn_health_card"; resumable: boolean }
   | { type: "auto_approval_review"; blocked: boolean }
+  | { type: "context_compact" | "codex_context_compaction"; failed: boolean }
   | { type: HistoryEventType }
   | { type: "unknown" };
 
@@ -228,7 +230,10 @@ const HISTORY_EVENT_TYPE_LIST = [
   "goal_updated",
   "goal_cleared",
 ] as const;
-type HistoryEventType = Exclude<typeof HISTORY_EVENT_TYPE_LIST[number], "reasoning" | "auto_approval_review">;
+type HistoryEventType = Exclude<
+  typeof HISTORY_EVENT_TYPE_LIST[number],
+  "reasoning" | "auto_approval_review" | "context_compact" | "codex_context_compaction"
+>;
 const HISTORY_EVENT_TYPES: ReadonlySet<string> = new Set(HISTORY_EVENT_TYPE_LIST);
 
 /** Status and diagnostics receipts: a fold of only these hides nothing worth opening. */
@@ -301,6 +306,12 @@ function projectTurnFoldEvent(input: TurnFoldEventInput): TurnFoldEventProjectio
     case "auto_approval_review":
       // A blocked action is what the person acts on ("Approve anyway").
       return { type: "auto_approval_review", blocked: string("reviewStatus") === "completed" && string("verdict") === "denied" };
+    case "context_compact":
+    case "codex_context_compaction":
+      return {
+        type: input.type,
+        failed: string("state") === "failed" && !isQuietCompactionEnd(string("failReason")),
+      };
     default:
       if (HISTORY_EVENT_TYPES.has(input.type)) return { type: input.type as HistoryEventType };
       return { type: "unknown" };
@@ -402,6 +413,11 @@ function classifyTurnFoldProjection(event: TurnFoldEventProjection): TurnFoldRow
       return event.resumable ? "keep" : "history";
     case "auto_approval_review":
       return event.blocked ? "keep" : "history";
+    case "context_compact":
+    case "codex_context_compaction":
+      // A failed compaction stays: the chat's row keeps saying "Compaction
+      // failed" after the turn, so the thread must show it too, with Retry.
+      return event.failed ? "keep" : "history";
     case "ade_card": {
       // A new-lane setup record folds once setup has finished; every other
       // card (PR/CI/review/merge/conflict, proof, quota, unknown) stays.

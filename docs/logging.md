@@ -333,6 +333,16 @@ coarse provider family only, never the chat, the turn or the message; Resume
 reports as `turn_resumed` instead. The card shows at most once per silence, so
 the volume stays far under the `ade_feature_used` daily budget.
 
+**Compaction.** A chat's compaction ending is `ade_feature_used` with
+`feature: "chat"`, `action` `compaction` (or `compact_first`, the Compact
+first button), `mode` `manual` or `automatic`, the coarse provider, and
+`outcome` `completed`, `failed`, or `cancelled` for an end that is not a
+failure (a Stop, nothing to compact yet, a provider's own cancel). Captured in
+the chat service through `onCompactionOutcome`
+(`captureChatCompactionAnalytics`), never the summary, the failure text or the
+account. A ten-minute dedupe per chat, action, outcome and mode keeps it under
+the existing `ade_feature_used` daily budget.
+
 **Fast-path launch dimensions.** `ade_feature_used` for `chat` /
 `new_lane_launch` carries three closed-enum dimensions (zero extra events):
 `hot_spare` (`hit` | `miss` | `fallback` | `off`), `background_setup` (`steps` |

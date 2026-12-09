@@ -4661,6 +4661,8 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
   /// resume row clears.
   var apiErrorStatus: Int?
   var compactionFailDetail: String? = nil
+  /// Why a compaction ended without a summary (`interrupted`, `nothing_to_compact`, …).
+  var compactionFailReason: String? = nil
   var compactionSummary: String? = nil
   var compactionAccountLabel: String? = nil
   /// True when the wire type was the legacy `subagent.completed` twin rather
@@ -4819,6 +4821,7 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     var readOnly: Bool?
     var accountLabel: String?
     var failDetail: String?
+    var failReason: String?
     var summary: String?
     var metadataMarksAdeAuthor = false
     var metadataMarksSideChat = false
@@ -4885,6 +4888,7 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
       case resumed
       case readOnly
       case failDetail
+      case failReason
       case accountLabel
       case summary
       case clientSendId
@@ -4915,6 +4919,7 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
       readOnly = try? container.decodeIfPresent(Bool.self, forKey: .readOnly)
       accountLabel = try? container.decodeIfPresent(String.self, forKey: .accountLabel)
       failDetail = try? container.decodeIfPresent(String.self, forKey: .failDetail)
+      failReason = try? container.decodeIfPresent(String.self, forKey: .failReason)
       summary = try? container.decodeIfPresent(String.self, forKey: .summary)
       clientSendId = (try? container.decodeIfPresent(String.self, forKey: .clientSendId)).flatMap { $0 }
       messageId = (try? container.decodeIfPresent(String.self, forKey: .messageId)).flatMap { $0 }
@@ -5013,6 +5018,7 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     apiErrorStatus = rawEvent?.apiErrorStatus
     compactionAccountLabel = rawEvent?.accountLabel
     compactionFailDetail = rawEvent?.failDetail
+    compactionFailReason = rawEvent?.failReason
     compactionSummary = rawEvent?.summary
     isLegacySubagentCompletedFrame = rawEvent?.type == "subagent.completed"
     stopSource = rawEvent?.stopSource

@@ -145,7 +145,7 @@ Read `AgentChatEvent` in `shared/types/chat.ts` for fields. Notes per type:
 | `session_meta_updated` | Title, mode or model fields changed elsewhere; re-seeds composer controls live. |
 | `turn_diff_summary` | Git before/after SHAs and per-file stats for a turn on a lane. |
 | `context_usage` | Occupancy samples (`origin`: `live`, `snapshot`, `compact`, `command`); `state` other than `measured` hides the old percentage. `/context` renders its breakdown card. |
-| `context_compact` | Compaction lifecycle per `compactionId`: `started` once, `completed` (tokens, summary) or `failed` (`failReason`). Open compactions close as failed when their turn ends. |
+| `context_compact` | Compaction lifecycle per `compactionId`: `started` once, `completed` (tokens, summary) or `failed` (`failReason`). Open compactions close as failed when their turn ends, except Copilot's background ones, which end on their own event (between turns too) or close quietly when the session goes away. |
 | `web_search`, `sources` | Search/fetch lifecycle; data-only citations. |
 | `codex_image_generation` / `codex_image_view` | Generated / viewed images for every provider (legacy prefix). |
 | `codex_*` runtime events | Safety buffering, moderation, `codex_thread_deleted`. `codex_turn_stalled` is the legacy twin of a Codex quiet card, for older iPhones; desktop draws `turn_health`. `codex_sleep` is legacy. |
@@ -181,9 +181,11 @@ Read `AgentChatEvent` in `shared/types/chat.ts` for fields. Notes per type:
 
 One line per `compactionId` (`ContextCompactDivider.tsx`; iOS
 `WorkContextCompactDivider.swift`): Running (`compacting` æ-morph glyph, tokens, elapsed from the
-first `started`), Done (`481k → 6k`, a summary button), Cancelled (Stop or the
-provider cancelled; **Retry**), Failed (with weekly/usage limit and account when
-known; **Retry**). A compaction-only turn draws just that line.
+first `started`), Done (`481k → 6k`, a summary button), Cancelled or Nothing to
+compact yet (a quiet note, no **Retry**: `isQuietCompactionEnd`), Failed (with
+weekly/usage limit and account when known; **Retry**). A compaction-only turn
+draws just that line. A real failure stays visible after its turn folds, like
+the `compaction_failed` row it matches; every other compaction folds.
 `sessionActivityDetector` shows `compacting` and `compaction_failed` on the Work
 row.
 
