@@ -45,6 +45,7 @@ import {
   writeSavedUpdateTrack,
 } from "../services/runtime/updateTrackStore";
 import {
+  assertUpdatePolicyReadable,
   findCrossTrackRollback,
   findDeniedUpdateVersion,
   formatSkippedVersionRefusal,
@@ -440,7 +441,7 @@ async function assertTargetDbCompatSafe(args: {
 
   const shippedCurrent = shippedVersionOrNull(args.currentVersion);
   const isDowngrade = Boolean(shippedCurrent && compareUpdateVersions(normalizedTarget, shippedCurrent) < 0);
-  const policy = readUpdatePolicy(args.env);
+  const policy = assertUpdatePolicyReadable(args.env);
   const policyElevated = (policy.minCompatLevel ?? 0) > LEGACY_DB_COMPAT_LEVEL;
   const policyNewerLkg = Boolean(
     policy.lastKnownGoodVersion && compareUpdateVersions(normalizedTarget, policy.lastKnownGoodVersion) < 0,
@@ -511,6 +512,11 @@ async function assertTargetDbCompatSafe(args: {
       if (!manifest) {
         throw new Error(
           `Release manifest for ${normalizedTarget} could not be parsed, so ${BRAND.NAME} cannot verify database compatibility for this downgrade.`,
+        );
+      }
+      if (compareUpdateVersions(manifest.version, normalizedTarget) !== 0) {
+        throw new Error(
+          `Release manifest for ${normalizedTarget} declares version ${manifest.version}, so ${BRAND.NAME} cannot verify database compatibility for this downgrade.`,
         );
       }
     }
@@ -1646,15 +1652,26 @@ async function applyStagedBrainUpdate(
 
     // Keep previous binary + native runtime backups intact until the restarted
     // brain proves it answers on `manifest.version` cleanly.
-    await writeStatus("restarting", `Verifying ${BRAND.NAME} ${manifest.version} brain service health.`);
+    // Intermediate progress writes are best-effort so a disk hiccup never skips
+    // verification or rollback; verifier rejections route through the same rollback path.
+    await writeStatus("restarting", `Verifying ${BRAND.NAME} ${manifest.version} brain service health.`).catch(() => undefined);
     const verifyHealth = deps.verifyHealth ?? verifyPostRestartBrainHealth;
-    const health = await verifyHealth({
-      expectedVersion: manifest.version,
-      adeHome: manifest.adeHome,
-      env: baseEnv,
-      platform,
-      restartStartedAt,
-    });
+    let health: BrainHealthCheckResult;
+    try {
+      health = await verifyHealth({
+        expectedVersion: manifest.version,
+        adeHome: manifest.adeHome,
+        env: baseEnv,
+        platform,
+        restartStartedAt,
+      });
+    } catch (error) {
+      health = {
+        ok: false,
+        reason: "timeout",
+        detail: `health verification threw (${error instanceof Error ? error.message : String(error)})`,
+      };
+    }
     if (!health.ok) {
       clearAcceptedUpdateStop();
       await announceInstallCalledOff();
@@ -1698,6 +1715,30 @@ async function applyStagedBrainUpdate(
               rollbackRestart,
               `${BRAND.NAME} brain service rollback restart failed.`,
             );
+          }
+        }
+        // If this was a cross-track attempt whose new brain settled
+        // `update-track.json` while `restarting` before failing health,
+        // revert the saved track back to the restored build's track without
+        // clobbering any newer deliberate user choice.
+        if (manifest.previousVersion) {
+          const previousTrack = updateTrackOfVersion(manifest.previousVersion);
+          const failedTrack = updateTrackOfVersion(manifest.version);
+          if (previousTrack !== failedTrack) {
+            const savedTrack = readSavedUpdateTrack(policyEnv);
+            const failedAtMs = (deps.now?.() ?? new Date()).getTime();
+            const savedAtMs = savedTrack?.updatedAt ? Date.parse(savedTrack.updatedAt) : Number.NaN;
+            if (
+              savedTrack
+              && savedTrack.track === failedTrack
+              && (!Number.isFinite(savedAtMs) || savedAtMs <= failedAtMs)
+            ) {
+              try {
+                writeSavedUpdateTrack(previousTrack, policyEnv, deps.now);
+              } catch {
+                // Best effort; the skip record also reconciles cross-track on next check.
+              }
+            }
           }
         }
       }
@@ -2010,8 +2051,28 @@ async function runBrainUpdateGoBack(
         kind: "cleared",
         budgetMs: UPDATE_ANNOUNCE_BUDGET_MS,
       }).catch(() => undefined);
-      const errorMessage = stopResult.stderr || stopResult.stdout || `${BRAND.NAME} brain service could not be stopped for rollback.`;
-      await writeStatus("failed", errorMessage, errorMessage);
+      let recoveryNote = "";
+      if (windowsServiceWasInstalled) {
+        // Reconcile Windows service state: if uninstall removed the registration
+        // before failing on launcher cleanup, restore the original registration.
+        // If it remained installed (stop refused untouched), leave it alone.
+        const postStopStatus = requestBrainServiceStatus(
+          { command: rollback.binaryPath, commandArgs: ["serve"], env: serviceEnv() },
+          deps.runCommand ?? runCommand,
+        );
+        if (postStopStatus.status === 0 && postStopStatus.installed === false) {
+          const restored = requestBrainServiceRestart(
+            { command: rollback.binaryPath, commandArgs: ["serve"], env: serviceEnv() },
+            deps.runCommand ?? runCommand,
+          );
+          recoveryNote = restored.status === 0
+            ? " Restored original Windows service registration."
+            : ` Restoring original Windows service registration also failed (${serviceCommandFailure(restored, `exit ${restored.status}`)}).`;
+        }
+      }
+      const baseError = stopResult.stderr || stopResult.stdout || `${BRAND.NAME} brain service could not be stopped for rollback.`;
+      const errorMessage = `${baseError}${recoveryNote}`;
+      await writeStatus("failed", errorMessage, errorMessage).catch(() => undefined);
       return { ok: false, action: "go-back", applied: false, restarted: false, version: targetVersion, message: errorMessage };
     }
     windowsServiceStopped = true;
@@ -2123,7 +2184,7 @@ async function runBrainUpdateGoBack(
   }
 
   if (options.restartService) {
-    await writeStatus("restarting", `Restarting ${BRAND.NAME} brain service on previous runtime.`);
+    await writeStatus("restarting", `Restarting ${BRAND.NAME} brain service on previous runtime.`).catch(() => undefined);
     await announceUpdateTransition(intentTarget.socketPath, {
       kind: "installing",
       targetVersion: targetVersion ?? null,
@@ -2144,18 +2205,27 @@ async function runBrainUpdateGoBack(
       const undoError = await undoGoBack({ restartRestoredService: true });
       const baseError = serviceCommandFailure(restart, `${BRAND.NAME} brain service restart failed during --go-back.`);
       const message = `${baseError} Restored previous runtime.${undoError ? ` Undo warnings: ${undoError}` : ""}`;
-      await writeStatus("failed", message, message);
+      await writeStatus("failed", message, message).catch(() => undefined);
       return { ok: false, action: "go-back", applied: false, restarted: false, rolledBack: !undoError, version: targetVersion, message };
     }
     if (targetVersion) {
       const verifyHealth = deps.verifyHealth ?? verifyPostRestartBrainHealth;
-      const health = await verifyHealth({
-        expectedVersion: targetVersion,
-        adeHome: rollback.adeHome,
-        env,
-        platform,
-        restartStartedAt,
-      });
+      let health: BrainHealthCheckResult;
+      try {
+        health = await verifyHealth({
+          expectedVersion: targetVersion,
+          adeHome: rollback.adeHome,
+          env,
+          platform,
+          restartStartedAt,
+        });
+      } catch (error) {
+        health = {
+          ok: false,
+          reason: "timeout",
+          detail: `health verification threw (${error instanceof Error ? error.message : String(error)})`,
+        };
+      }
       if (!health.ok) {
         clearBrainStopIntent(intentTarget);
         await announceUpdateTransition(intentTarget.socketPath, {
@@ -2394,10 +2464,28 @@ export async function runBrainUpdateCommand(
         throw new Error(formatSkippedVersionRefusal(stagedVersion, denied));
       }
     }
-    if (options.version === "latest") {
+    let destinationPreviousVersion = currentVersion;
+    if (options.installDir && !deps.execFile && await pathExists(binaryPath)) {
+      try {
+        const destVersionResult = await execFileAsync(binaryPath, ["--version"], {
+          env: {
+            ...runtimeSidecarEnv(env, runtimeTargetDir),
+            ADE_CLI_VERSION: "",
+          },
+          timeout: 10_000,
+        });
+        const detected = stripCliNamePrefix(String(destVersionResult.stdout ?? "").trim());
+        if (detected) destinationPreviousVersion = detected;
+      } catch {
+        // Fall back to the running CLI version if the destination binary cannot be probed.
+      }
+    }
+    const stagedDiffersFromRequested = options.version === "latest"
+      || compareUpdateVersions(stagedVersion, options.version) !== 0;
+    if (stagedDiffersFromRequested || destinationPreviousVersion !== currentVersion) {
       await assertTargetDbCompatSafe({
         targetVersion: stagedVersion,
-        currentVersion,
+        currentVersion: destinationPreviousVersion,
         repo: options.repo,
         env,
         platform,
@@ -2407,7 +2495,7 @@ export async function runBrainUpdateCommand(
     }
     const manifest: BrainUpdateManifest = {
       version: stagedVersion,
-      previousVersion: currentVersion,
+      previousVersion: destinationPreviousVersion,
       repo: options.repo,
       target,
       adeHome: layout.adeDir,

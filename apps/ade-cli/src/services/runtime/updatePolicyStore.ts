@@ -7,8 +7,8 @@ import { updateTrackOfVersion, type UpdateTrack } from "../../../../desktop/src/
 import { compareUpdateVersions } from "../../../../desktop/src/shared/updateVersions";
 import {
   readJsonWithRecovery,
+  readValidJson,
   writeFileAtomic,
-  writeJsonWithPrevious,
 } from "../../../../desktop/src/main/services/state/durableFile";
 import { captureError } from "../../../../desktop/src/shared/sentry/capture";
 import { DEFAULT_ADE_RELEASE_REPO, releaseTagForVersion } from "../../lib/releaseAssets";
@@ -213,6 +213,95 @@ function normalizeRawPolicy(raw: Record<string, unknown>): UpdatePolicy {
   };
 }
 
+const POLICY_LOCK_STALE_MS = 15_000;
+const POLICY_LOCK_TIMEOUT_MS = 2_000;
+const POLICY_LOCK_POLL_MS = 15;
+const POLICY_LOCK_WAIT_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+
+export class UpdatePolicyUnrecoverableError extends Error {
+  readonly filePath: string;
+  constructor(filePath: string) {
+    super(
+      `Both ${filePath} and ${filePath}.lkg are unreadable or corrupt, so ${BRAND.NAME} cannot verify this machine's update skip list or compatibility floor. Repair or remove those files, or pass --force to override.`,
+    );
+    this.name = "UpdatePolicyUnrecoverableError";
+    this.filePath = filePath;
+  }
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
+
+function tryBreakStalePolicyLock(lockPath: string): boolean {
+  try {
+    const stat = fs.statSync(lockPath);
+    const ageMs = Date.now() - stat.mtimeMs;
+    let ownerDead = false;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(lockPath, "utf8")) as { pid?: unknown };
+      if (typeof parsed.pid === "number" && Number.isInteger(parsed.pid) && parsed.pid !== process.pid) {
+        ownerDead = !isProcessAlive(parsed.pid);
+      }
+    } catch {
+      // Lock file may be mid-write or corrupt; fall back to mtime age.
+    }
+    if (ageMs < POLICY_LOCK_STALE_MS && !ownerDead) return false;
+    fs.unlinkSync(lockPath);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === "ENOENT";
+  }
+}
+
+/**
+ * Serializes cross-process read-modify-write operations on `<ADE_HOME>/update-policy.json`
+ * so concurrent updaters never drop skipped versions or lower `minCompatLevel`.
+ */
+function withUpdatePolicyLock<T>(env: NodeJS.ProcessEnv | undefined, fn: () => T): T {
+  const filePath = updatePolicyFilePath(env);
+  const lockPath = `${filePath}.lock`;
+  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  const deadline = Date.now() + POLICY_LOCK_TIMEOUT_MS;
+  let acquired = false;
+  while (true) {
+    try {
+      const fd = fs.openSync(lockPath, "wx", 0o600);
+      try {
+        fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }), "utf8");
+      } finally {
+        fs.closeSync(fd);
+      }
+      acquired = true;
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") throw error;
+      if (tryBreakStalePolicyLock(lockPath)) continue;
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out waiting for machine update policy lock (${lockPath}).`);
+      }
+      Atomics.wait(POLICY_LOCK_WAIT_BUFFER, 0, 0, POLICY_LOCK_POLL_MS);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    if (acquired) {
+      try {
+        fs.unlinkSync(lockPath);
+      } catch {
+        // Best-effort unlock.
+      }
+    }
+  }
+}
+
 /**
  * Reads `<ADE_HOME>/update-policy.json`, falling back automatically to its
  * `.lkg` backup if the primary file is corrupt or torn.
@@ -228,19 +317,36 @@ export function readUpdatePolicyWithSource(
   return { policy: defaultUpdatePolicy(), source: result.source };
 }
 
+/**
+ * Reads `<ADE_HOME>/update-policy.json` for safety guards. Allows first-run
+ * `missing`, recovers from valid `.lkg`, and throws `UpdatePolicyUnrecoverableError`
+ * when both primary and `.lkg` are corrupt instead of treating them as empty.
+ */
+export function assertUpdatePolicyReadable(
+  env: NodeJS.ProcessEnv = process.env,
+): UpdatePolicy {
+  const result = readUpdatePolicyWithSource(env);
+  if (result.source === "unrecoverable") {
+    throw new UpdatePolicyUnrecoverableError(updatePolicyFilePath(env));
+  }
+  return result.policy;
+}
+
 export function readUpdatePolicy(env: NodeJS.ProcessEnv = process.env): UpdatePolicy {
   return readUpdatePolicyWithSource(env).policy;
 }
 
-/**
- * Atomically writes `<ADE_HOME>/update-policy.json`, keeping the previous valid
- * copy at `<ADE_HOME>/update-policy.json.lkg`.
- */
-export function writeUpdatePolicy(
+function writeUpdatePolicyUnlocked(
   policy: Omit<UpdatePolicy, "schema" | "updatedAt"> & { updatedAt?: string },
   env: NodeJS.ProcessEnv = process.env,
   now: () => Date = () => new Date(),
+  options: { allowOverwriteCorrupt?: boolean } = {},
 ): UpdatePolicy {
+  const filePath = updatePolicyFilePath(env);
+  const existingState = readUpdatePolicyWithSource(env);
+  if (existingState.source === "unrecoverable" && !options.allowOverwriteCorrupt) {
+    throw new UpdatePolicyUnrecoverableError(filePath);
+  }
   const updatedAt = policy.updatedAt?.trim() || now().toISOString();
   const normalized = normalizeRawPolicy({
     schema: UPDATE_POLICY_SCHEMA_VERSION,
@@ -250,13 +356,36 @@ export function writeUpdatePolicy(
     recentlyInstalledUpdate: policy.recentlyInstalledUpdate ?? null,
     updatedAt,
   });
-  const filePath = updatePolicyFilePath(env);
   fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-  writeJsonWithPrevious(filePath, normalized, {
-    validate: isValidRawUpdatePolicy,
-    fsync: true,
-  });
+  // Only rotate the existing primary into `.lkg` when it is valid JSON matching
+  // the schema — repairing a corrupt primary must preserve the valid `.lkg`.
+  // Publish `.lkg` via atomic rename so concurrent readers never see a partial backup.
+  const existingValidPrimary = fs.existsSync(filePath)
+    ? readValidJson(filePath, isValidRawUpdatePolicy)
+    : null;
+  if (existingValidPrimary !== null) {
+    try {
+      writeFileAtomic(`${filePath}.lkg`, `${JSON.stringify(existingValidPrimary, null, 2)}\n`, { fsync: true });
+    } catch {
+      // The primary atomic write can still succeed when the backup write fails.
+    }
+  }
+  writeFileAtomic(filePath, `${JSON.stringify(normalized, null, 2)}\n`, { fsync: true });
   return normalized;
+}
+
+/**
+ * Atomically writes `<ADE_HOME>/update-policy.json`, keeping the previous valid
+ * copy at `<ADE_HOME>/update-policy.json.lkg`. Refuses to overwrite an
+ * unrecoverable policy unless `allowOverwriteCorrupt: true` is passed.
+ */
+export function writeUpdatePolicy(
+  policy: Omit<UpdatePolicy, "schema" | "updatedAt"> & { updatedAt?: string },
+  env: NodeJS.ProcessEnv = process.env,
+  now: () => Date = () => new Date(),
+  options: { allowOverwriteCorrupt?: boolean } = {},
+): UpdatePolicy {
+  return withUpdatePolicyLock(env, () => writeUpdatePolicyUnlocked(policy, env, now, options));
 }
 
 export function recordSkippedUpdateVersion(args: {
@@ -279,7 +408,6 @@ export function recordSkippedUpdateVersion(args: {
   }
   const now = args.now ?? (() => new Date());
   const timestamp = now().toISOString();
-  const current = readUpdatePolicy(args.env);
   const toVersion = normalizePolicyVersion(args.toVersion);
   const nextEntry: SkippedUpdateVersionEntry = {
     version: normalizedVersion,
@@ -287,16 +415,19 @@ export function recordSkippedUpdateVersion(args: {
     recordedAt: timestamp,
     ...(toVersion ? { toVersion } : {}),
   };
-  const skippedVersions = deduplicateSkippedEntries([...current.skippedVersions, nextEntry]);
-  const saved = writeUpdatePolicy(
-    {
-      ...current,
-      skippedVersions,
-      updatedAt: timestamp,
-    },
-    args.env,
-    now,
-  );
+  const saved = withUpdatePolicyLock(args.env, () => {
+    const current = assertUpdatePolicyReadable(args.env);
+    const skippedVersions = deduplicateSkippedEntries([...current.skippedVersions, nextEntry]);
+    return writeUpdatePolicyUnlocked(
+      {
+        ...current,
+        skippedVersions,
+        updatedAt: timestamp,
+      },
+      args.env,
+      now,
+    );
+  });
   if (args.syncDesktopState === true) {
     syncSkippedVersionToDesktopState({
       entry: nextEntry,
@@ -313,20 +444,22 @@ export function clearSkippedUpdateVersion(
   now: () => Date = () => new Date(),
 ): UpdatePolicy {
   const normalizedVersion = normalizePolicyVersion(version);
-  const current = readUpdatePolicy(env);
-  if (!normalizedVersion) return current;
-  const skippedVersions = current.skippedVersions.filter(
-    (entry) => compareUpdateVersions(entry.version, normalizedVersion) !== 0,
-  );
-  return writeUpdatePolicy(
-    {
-      ...current,
-      skippedVersions,
-      updatedAt: now().toISOString(),
-    },
-    env,
-    now,
-  );
+  if (!normalizedVersion) return readUpdatePolicy(env);
+  return withUpdatePolicyLock(env, () => {
+    const current = assertUpdatePolicyReadable(env);
+    const skippedVersions = current.skippedVersions.filter(
+      (entry) => compareUpdateVersions(entry.version, normalizedVersion) !== 0,
+    );
+    return writeUpdatePolicyUnlocked(
+      {
+        ...current,
+        skippedVersions,
+        updatedAt: now().toISOString(),
+      },
+      env,
+      now,
+    );
+  });
 }
 
 export function recordLastKnownGoodVersion(args: {
@@ -337,27 +470,29 @@ export function recordLastKnownGoodVersion(args: {
   now?: () => Date;
 }): UpdatePolicy {
   const normalizedVersion = normalizePolicyVersion(args.version);
-  const current = readUpdatePolicy(args.env);
-  if (!normalizedVersion) return current;
+  if (!normalizedVersion) return readUpdatePolicy(args.env);
   const now = args.now ?? (() => new Date());
-  const nextCompat = typeof args.minCompatLevel === "number"
-    && Number.isInteger(args.minCompatLevel)
-    && args.minCompatLevel >= 1
-    ? Math.max(current.minCompatLevel ?? 0, args.minCompatLevel)
-    : current.minCompatLevel ?? null;
-  return writeUpdatePolicy(
-    {
-      ...current,
-      lastKnownGoodVersion: normalizedVersion,
-      minCompatLevel: nextCompat,
-      recentlyInstalledUpdate: args.recentlyInstalledUpdate !== undefined
-        ? args.recentlyInstalledUpdate
-        : current.recentlyInstalledUpdate ?? null,
-      updatedAt: now().toISOString(),
-    },
-    args.env,
-    now,
-  );
+  return withUpdatePolicyLock(args.env, () => {
+    const current = assertUpdatePolicyReadable(args.env);
+    const nextCompat = typeof args.minCompatLevel === "number"
+      && Number.isInteger(args.minCompatLevel)
+      && args.minCompatLevel >= 1
+      ? Math.max(current.minCompatLevel ?? 0, args.minCompatLevel)
+      : current.minCompatLevel ?? null;
+    return writeUpdatePolicyUnlocked(
+      {
+        ...current,
+        lastKnownGoodVersion: normalizedVersion,
+        minCompatLevel: nextCompat,
+        recentlyInstalledUpdate: args.recentlyInstalledUpdate !== undefined
+          ? args.recentlyInstalledUpdate
+          : current.recentlyInstalledUpdate ?? null,
+        updatedAt: now().toISOString(),
+      },
+      args.env,
+      now,
+    );
+  });
 }
 
 /**
@@ -450,6 +585,7 @@ function syncSkippedVersionToDesktopState(args: {
   }
   const existingPrefs = isRecord(state.autoUpdatePreferences) ? state.autoUpdatePreferences : {};
   const wasAutomaticInstallOn = existingPrefs.automaticInstall === true;
+  const previouslyPaused = isRecord(state.wentBackFrom) && state.wentBackFrom.pausedAutomaticInstall === true;
   const onlyWhenIdle = typeof existingPrefs.onlyWhenIdle === "boolean" ? existingPrefs.onlyWhenIdle : true;
   const nextState: Record<string, unknown> = {
     ...state,
@@ -461,7 +597,7 @@ function syncSkippedVersionToDesktopState(args: {
       version: args.entry.version,
       toVersion: args.entry.toVersion ?? args.entry.version,
       at: args.entry.recordedAt,
-      pausedAutomaticInstall: wasAutomaticInstallOn,
+      pausedAutomaticInstall: wasAutomaticInstallOn || previouslyPaused,
     },
   };
   try {
@@ -542,25 +678,27 @@ export function recordRecentlyInstalledUpdate(args: {
   const now = args.now ?? (() => new Date());
   const normalized = normalizeRecentlyInstalled(args.update);
   if (!normalized) return readUpdatePolicy(args.env);
-  const current = readUpdatePolicy(args.env);
-  const nextCompat = typeof args.minCompatLevel === "number"
-    && Number.isInteger(args.minCompatLevel)
-    && args.minCompatLevel >= 1
-    ? Math.max(current.minCompatLevel ?? 0, args.minCompatLevel)
-    : current.minCompatLevel ?? null;
-  const saved = writeUpdatePolicy(
-    {
-      ...current,
-      lastKnownGoodVersion: normalized.verified
-        ? normalized.version
-        : current.lastKnownGoodVersion ?? null,
-      minCompatLevel: nextCompat,
-      recentlyInstalledUpdate: normalized,
-      updatedAt: now().toISOString(),
-    },
-    args.env,
-    now,
-  );
+  const saved = withUpdatePolicyLock(args.env, () => {
+    const current = assertUpdatePolicyReadable(args.env);
+    const nextCompat = typeof args.minCompatLevel === "number"
+      && Number.isInteger(args.minCompatLevel)
+      && args.minCompatLevel >= 1
+      ? Math.max(current.minCompatLevel ?? 0, args.minCompatLevel)
+      : current.minCompatLevel ?? null;
+    return writeUpdatePolicyUnlocked(
+      {
+        ...current,
+        lastKnownGoodVersion: normalized.verified
+          ? normalized.version
+          : current.lastKnownGoodVersion ?? null,
+        minCompatLevel: nextCompat,
+        recentlyInstalledUpdate: normalized,
+        updatedAt: now().toISOString(),
+      },
+      args.env,
+      now,
+    );
+  });
   if (args.syncDesktopState !== false) {
     syncRecentlyInstalledToDesktopState({
       update: normalized,
@@ -576,6 +714,9 @@ export function recordRecentlyInstalledUpdate(args: {
  * Checks whether `targetVersion` is on this machine's skip/rollback deny-list
  * (`update-policy.json`, plus legacy desktop `ade-state.json` `wentBackFrom`).
  * Compares versions semantically with `compareUpdateVersions`.
+ *
+ * Fails closed (`UpdatePolicyUnrecoverableError`) if both `update-policy.json`
+ * and its `.lkg` backup are corrupt/unreadable.
  */
 export function findDeniedUpdateVersion(
   targetVersion: string | null | undefined,
@@ -584,7 +725,7 @@ export function findDeniedUpdateVersion(
 ): DeniedUpdateVersionMatch | null {
   const normalized = normalizePolicyVersion(targetVersion);
   if (!normalized) return null;
-  const policy = readUpdatePolicy(env);
+  const policy = assertUpdatePolicyReadable(env);
   const match = policy.skippedVersions.find(
     (entry) => compareUpdateVersions(entry.version, normalized) === 0,
   );

@@ -63,6 +63,23 @@ describe("updatePolicyStore", () => {
         toVersion: "1.2.127",
       },
     ]);
+
+    // Repairing a corrupt primary preserves the valid `.lkg` rather than overwriting it with corrupt bytes.
+    const lkgBeforeRepair = fs.readFileSync(`${policyPath}.lkg`, "utf8");
+    recordLastKnownGoodVersion({ version: "1.2.129", minCompatLevel: 2, env });
+    expect(fs.readFileSync(`${policyPath}.lkg`, "utf8")).toBe(lkgBeforeRepair);
+    expect(readUpdatePolicyWithSource(env)).toMatchObject({
+      source: "primary",
+      policy: { lastKnownGoodVersion: "1.2.129", minCompatLevel: 2 },
+    });
+
+    // When BOTH primary and `.lkg` are corrupt, guards and writes fail closed instead of treating policy as empty.
+    fs.writeFileSync(policyPath, "{corrupt-primary", "utf8");
+    fs.writeFileSync(`${policyPath}.lkg`, "{corrupt-lkg", "utf8");
+    expect(() => findDeniedUpdateVersion("1.2.128-beta.3", env)).toThrow(/unreadable or corrupt/i);
+    expect(() => recordSkippedUpdateVersion({ version: "1.2.130", reason: "manual", env })).toThrow(
+      /unreadable or corrupt/i,
+    );
   });
 
   it("matches skipped versions semantically, preserves monotonic minCompatLevel, and clears entries", () => {

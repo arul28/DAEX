@@ -13,8 +13,10 @@ import { DB_COMPAT_LEVEL } from "../../../desktop/src/shared/releaseCompat";
 import { captureError } from "../../../desktop/src/shared/sentry/capture";
 import { resolveMachineAdeDir } from "../services/projects/machineLayout";
 import {
+  clearSkippedUpdateVersion,
   findDeniedUpdateVersion,
   formatSkippedVersionRefusal,
+  readUpdatePolicy,
   recordRecentlyInstalledUpdate,
   recordSkippedUpdateVersion,
 } from "../services/runtime/updatePolicyStore";
@@ -336,15 +338,24 @@ export async function runWindowsDesktopRescue(
         message: `Installed ${BRAND.NAME} ${plan.targetVersion}, but its background service did not start (${started.detail}). Open ${BRAND.NAME} on this PC to start it.`,
       };
     }
-    await args.onStep(`Verifying ${BRAND.NAME} ${plan.targetVersion} background service health.`);
+    await args.onStep(`Verifying ${BRAND.NAME} ${plan.targetVersion} background service health.`).catch(() => undefined);
     const verifyHealth = args.verifyHealth ?? defaultVerifyWindowsBrainHealth;
-    const health = await verifyHealth({
-      expectedVersion: plan.targetVersion,
-      adeHome: resolveMachineAdeDir(args.env),
-      env: args.env,
-      platform: "win32",
-      restartStartedAt,
-    });
+    let health: BrainHealthCheckResult;
+    try {
+      health = await verifyHealth({
+        expectedVersion: plan.targetVersion,
+        adeHome: resolveMachineAdeDir(args.env),
+        env: args.env,
+        platform: "win32",
+        restartStartedAt,
+      });
+    } catch (error) {
+      health = {
+        ok: false,
+        reason: "timeout",
+        detail: `health verification threw (${error instanceof Error ? error.message : String(error)})`,
+      };
+    }
     if (!health.ok) {
       saveInstalledRecord(false);
       saveFailedHealthSkip();
@@ -471,6 +482,88 @@ export async function applyWindowsDesktopUpdate(args: {
   const decision = planWindowsDesktopRescue({ env: args.env, targetVersion: args.targetVersion });
   if ("skipped" in decision) {
     if (decision.reason === "no_app") return { runtimeOnly: decision.skipped };
+    if (decision.reason === "app_current" && args.force) {
+      const policy = readUpdatePolicy(args.env);
+      const hasFailedHealthOnTarget =
+        (policy.recentlyInstalledUpdate?.verified === false
+          && compareUpdateVersions(policy.recentlyInstalledUpdate.version, args.targetVersion) === 0)
+        || policy.skippedVersions.some(
+          (entry) =>
+            entry.reason === "health_check_failed"
+            && compareUpdateVersions(entry.version, args.targetVersion) === 0,
+        );
+      const installedApp = hasFailedHealthOnTarget ? locateStableDesktopApp(args.env) : null;
+      if (
+        hasFailedHealthOnTarget
+        && installedApp?.version
+        && compareUpdateVersions(installedApp.version, args.targetVersion) === 0
+      ) {
+        const repairPlan: WindowsDesktopRescuePlan = {
+          appExe: installedApp.appExe,
+          installDir: installedApp.installDir,
+          installedVersion: installedApp.version,
+          targetVersion: args.targetVersion,
+        };
+        await args.writeStatus("applying", `Repairing and verifying ${BRAND.NAME} ${args.targetVersion} background service.`).catch(() => undefined);
+        const restartStartedAt = Date.now();
+        const started = startAppService(repairPlan, args.env);
+        if (!started.ok) {
+          const message = `${BRAND.NAME} ${args.targetVersion} is installed, but starting its background service failed (${started.detail}).`;
+          await args.writeStatus("failed", message, message);
+          return { finished: { ok: false, applied: false, message } };
+        }
+        const verifyHealth = args.verifyHealth ?? defaultVerifyWindowsBrainHealth;
+        let health: BrainHealthCheckResult;
+        try {
+          health = await verifyHealth({
+            expectedVersion: args.targetVersion,
+            adeHome: resolveMachineAdeDir(args.env),
+            env: args.env,
+            platform: "win32",
+            restartStartedAt,
+          });
+        } catch (error) {
+          health = {
+            ok: false,
+            reason: "timeout",
+            detail: `health verification threw (${error instanceof Error ? error.message : String(error)})`,
+          };
+        }
+        if (!health.ok) {
+          const message = `${BRAND.NAME} ${args.targetVersion} is installed, but its background service still failed health verification (${health.detail}).`;
+          await args.writeStatus("failed", message, message);
+          return { finished: { ok: false, applied: false, message } };
+        }
+        const verifiedAt = new Date().toISOString();
+        try {
+          recordRecentlyInstalledUpdate({
+            update: {
+              version: args.targetVersion,
+              fromVersion: policy.recentlyInstalledUpdate?.fromVersion ?? null,
+              installedAt: policy.recentlyInstalledUpdate?.installedAt ?? verifiedAt,
+              source: "windows_rescue",
+              verified: true,
+              verifiedAt,
+            },
+            minCompatLevel: DB_COMPAT_LEVEL,
+            env: args.env,
+            platform: "win32",
+            repo: args.repo,
+          });
+          clearSkippedUpdateVersion(args.targetVersion, args.env);
+        } catch (error) {
+          captureError(error, {
+            handled: true,
+            level: "warning",
+            fingerprint: ["updater", "windows_rescue", "record_repair_verified_failed"],
+            tags: { surface: "updater", platform: "win32" },
+          });
+        }
+        const message = `Started and verified the ${BRAND.NAME} ${args.targetVersion} background service.`;
+        await args.writeStatus("succeeded", message);
+        return { finished: { ok: true, applied: true, message } };
+      }
+    }
     const ok = decision.reason === "app_current";
     const message = ok
       ? `Nothing to install: ${decision.skipped}.`

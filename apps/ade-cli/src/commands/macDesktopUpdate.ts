@@ -449,15 +449,24 @@ async function installOverClosedApp(args: {
     return { ok: false, applied: false, message: `${BRAND.NAME} ${targetVersion} installed, but its background service did not start (${started.detail}). ${restored}` };
   }
 
-  await step(`Verifying ${BRAND.NAME} ${targetVersion} background service health.`);
+  await step(`Verifying ${BRAND.NAME} ${targetVersion} background service health.`).catch(() => undefined);
   const verifyHealth = args.verifyHealth ?? defaultVerifyMacBrainHealth;
-  const health = await verifyHealth({
-    expectedVersion: targetVersion,
-    adeHome: resolveMachineAdeDir(args.env),
-    env: args.env,
-    platform: "darwin",
-    restartStartedAt,
-  });
+  let health: BrainHealthCheckResult;
+  try {
+    health = await verifyHealth({
+      expectedVersion: targetVersion,
+      adeHome: resolveMachineAdeDir(args.env),
+      env: args.env,
+      platform: "darwin",
+      restartStartedAt,
+    });
+  } catch (error) {
+    health = {
+      ok: false,
+      reason: "timeout",
+      detail: `health verification threw (${error instanceof Error ? error.message : String(error)})`,
+    };
+  }
   if (!health.ok) {
     // Stop the newly started brain service BEFORE deleting `app.appPath` and
     // restoring the previous bundle so the unhealthy process cannot keep the
