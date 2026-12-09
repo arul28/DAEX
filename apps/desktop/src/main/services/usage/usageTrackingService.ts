@@ -5570,7 +5570,8 @@ export function createUsageTrackingService({
    * Without this, ten chats created in one minute all see the same idle
    * snapshot and all choose the same account.
    */
-  const pendingAssignments = new Map<string, Array<{ atMs: number; weight: number }>>();
+  let nextPendingAssignmentToken = 1;
+  const pendingAssignments = new Map<string, Array<{ token: number; atMs: number; weight: number }>>();
   let chatLoadCache: { atMs: number; byInstanceId: ReadonlyMap<string, ProviderAccountChatLoad> } | null = null;
 
   function providerTitle(provider: ProviderInstanceProvider): string {
@@ -5662,13 +5663,15 @@ export function createUsageTrackingService({
     return { weekly, fiveHour };
   }
 
-  /** Remember a chat this process just placed, so the next one sees it. */
-  function recordBalanceAssignment(instanceId: string, modelWeight: number): void {
+  /** Remember a chat this process just placed, so the next one sees it. Returns a rollback token. */
+  function recordBalanceAssignment(instanceId: string, modelWeight: number): number {
     const nowMs = Date.now();
+    const token = nextPendingAssignmentToken++;
     const assignments = (pendingAssignments.get(instanceId) ?? [])
       .filter((assignment) => nowMs - assignment.atMs <= PENDING_ASSIGNMENT_TTL_MS);
-    assignments.push({ atMs: nowMs, weight: Math.max(0, modelWeight) });
+    assignments.push({ token, atMs: nowMs, weight: Math.max(0, modelWeight) });
     pendingAssignments.set(instanceId, assignments);
+    return token;
   }
 
   function readChatLoad(): ReadonlyMap<string, ProviderAccountChatLoad> {
@@ -7349,7 +7352,7 @@ export function createUsageTrackingService({
   function resolveBalancedInstance(
     provider: ProviderInstanceProvider,
     modelId?: string | null,
-  ): AccountBalanceResult | null {
+  ): (AccountBalanceResult & { assignmentToken?: number }) | null {
     try {
       const result = balancedPick(provider, quotaForPicking(lastSnapshot), firstTurnFiveHourBurnForModel(modelId));
       if (!result) return null;
@@ -7363,10 +7366,10 @@ export function createUsageTrackingService({
       // sees that commitment before the poll does; without it, ten chats created
       // in one minute all read the same idle snapshot and choose one account.
       // Record before publishing so the preview it emits already includes it.
-      recordBalanceAssignment(result.instanceId, accountBalanceModelWeight(modelId));
+      const assignmentToken = recordBalanceAssignment(result.instanceId, accountBalanceModelWeight(modelId));
       applyBalancedPickDiagnostics(provider, result);
       publishBalanceIndicators();
-      return result;
+      return { ...result, assignmentToken };
     } catch (error) {
       const message = getErrorMessage(error);
       // The Error itself, so `logBridge` lifts it into the Sentry event and the
@@ -7385,30 +7388,23 @@ export function createUsageTrackingService({
     }
   }
 
-  /** Undo one pending smart-balance assignment when its launch fails before starting. */
+  /** Undo the specific pending smart-balance assignment identified by `assignmentToken` when a launch fails. */
   function releaseBalancedInstance(
     provider: ProviderInstanceProvider,
     instanceId: string,
-    modelId?: string | null,
+    assignmentToken: number,
   ): void {
     const trimmed = instanceId.trim();
-    if (!trimmed) return;
+    if (!trimmed || !Number.isFinite(assignmentToken)) return;
     const nowMs = Date.now();
     const assignments = (pendingAssignments.get(trimmed) ?? [])
       .filter((assignment) => nowMs - assignment.atMs <= PENDING_ASSIGNMENT_TTL_MS);
-    if (assignments.length === 0) {
-      pendingAssignments.delete(trimmed);
+    const removeIdx = assignments.findIndex((assignment) => assignment.token === assignmentToken);
+    if (removeIdx < 0) {
+      if (assignments.length > 0) pendingAssignments.set(trimmed, assignments);
+      else pendingAssignments.delete(trimmed);
       return;
     }
-    const targetWeight = Math.max(0, accountBalanceModelWeight(modelId));
-    let removeIdx = -1;
-    for (let i = assignments.length - 1; i >= 0; i -= 1) {
-      if (Math.abs(assignments[i].weight - targetWeight) < 1e-9) {
-        removeIdx = i;
-        break;
-      }
-    }
-    if (removeIdx < 0) removeIdx = assignments.length - 1;
     assignments.splice(removeIdx, 1);
     if (assignments.length > 0) pendingAssignments.set(trimmed, assignments);
     else pendingAssignments.delete(trimmed);

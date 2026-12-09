@@ -13851,9 +13851,9 @@ export const CHAT_EVENT_HISTORY_BUFFER_MAX_SESSIONS = 64;
 /** What chat creation and the usage-limit switch read from the usage tracker. */
 export type ChatAccountUsage = {
   getUsageSnapshot: () => Pick<UsageSnapshot, "windows" | "accounts" | "balanceNext">;
-  resolveBalancedInstance: (provider: "claude" | "codex", modelId?: string | null) => AccountBalanceResult | null;
-  /** Undo one pending smart-balance assignment when its launch fails before starting. */
-  releaseBalancedInstance?: (provider: "claude" | "codex", instanceId: string, modelId?: string | null) => void;
+  resolveBalancedInstance: (provider: "claude" | "codex", modelId?: string | null) => (AccountBalanceResult & { assignmentToken?: number }) | null;
+  /** Undo the specific pending smart-balance assignment when its launch fails before starting. */
+  releaseBalancedInstance?: (provider: "claude" | "codex", instanceId: string, assignmentToken: number) => void;
   /** Preview the upcoming account without placing a chat on it. */
   peekBalancedInstance: (provider: "claude" | "codex", modelId?: string | null) => AccountBalanceResult | null;
   /** Measured burn and open-chat reservations, for the usage-limit rescue. */
@@ -15261,16 +15261,20 @@ export function createAgentChatService(args: {
       const accountUsage = getAccountUsage();
       if (accountUsage) {
         const balanced = accountUsage.resolveBalancedInstance(provider, modelId);
-        if (balanced) logger.info(logEvent, { provider, ...balanced });
+        if (balanced) {
+          const { assignmentToken: _assignmentToken, ...logFields } = balanced;
+          logger.info(logEvent, { provider, ...logFields });
+        }
         if (balanced?.instanceId) {
           const balancedInstanceId = balanced.instanceId;
+          const assignmentToken = balanced.assignmentToken;
           let released = false;
           return {
             instanceId: balancedInstanceId,
             release: () => {
-              if (released) return;
+              if (released || assignmentToken === undefined) return;
               released = true;
-              accountUsage.releaseBalancedInstance?.(provider, balancedInstanceId, modelId);
+              accountUsage.releaseBalancedInstance?.(provider, balancedInstanceId, assignmentToken);
             },
           };
         }
@@ -17359,23 +17363,19 @@ export function createAgentChatService(args: {
     exhaustedLongWindow: (sessionId) => {
       const managed = managedSessions.get(sessionId);
       if (!managed) return null;
-      // Only key-backed and OpenCode-internal presets bypass native subscription
-      // quotas; account-backed and subscription-backed presets still spend their
-      // source account's weekly/monthly quota.
+      // Only native sessions and explicit account-backed presets map directly
+      // to a known local account's weekly/monthly quota; key, OpenCode, and
+      // proxy-signed-in subscription presets may draw from a different login,
+      // so never inherit the native default account's exhausted window for them.
       let provider: string = managed.session.provider;
       let instanceId: string | null = managed.session.instanceId?.trim() || null;
       const presetId = managed.session.presetId?.trim() || null;
       if (presetId) {
         const presetTarget = readPresetLaunchTarget(presetId, resolveMachineAdeDir());
         if (presetTarget) {
-          if (presetTarget.source.kind === "key" || presetTarget.source.kind === "opencode") return null;
-          if (presetTarget.source.kind === "account") {
-            provider = presetTarget.source.provider;
-            instanceId = presetTarget.source.instanceId.trim() || null;
-          } else if (presetTarget.source.kind === "subscription") {
-            provider = presetTarget.source.provider;
-            instanceId = null;
-          }
+          if (presetTarget.source.kind !== "account") return null;
+          provider = presetTarget.source.provider;
+          instanceId = presetTarget.source.instanceId.trim() || null;
         } else if (managed.session.credentialId?.trim()) {
           return null;
         }
