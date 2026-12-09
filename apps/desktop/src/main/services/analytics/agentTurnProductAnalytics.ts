@@ -178,7 +178,7 @@ export function captureChatCompactionAnalytics(args: {
   event: {
     sessionId: string;
     action: "compaction" | "compact_first";
-    outcome: "completed" | "failed";
+    outcome: "completed" | "failed" | "cancelled";
     mode: "manual" | "automatic";
     provider: string;
   };

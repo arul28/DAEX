@@ -1742,6 +1742,7 @@ import { CURSOR_CLOUD_RENAME_BLOCKED_MESSAGE, cursorOwnsSessionName } from "../.
 import {
   COMPACT_BLOCKED_TURN_ACTIVE,
   isManualCompactCommand,
+  isQuietCompactionEnd,
   manualCompactDependsOnChat,
   manualCompactInstructions,
   providerSupportsManualCompact,
@@ -14352,7 +14353,8 @@ export function createAgentChatService(args: {
   onCompactionOutcome?: (event: {
     sessionId: string;
     action: "compaction" | "compact_first";
-    outcome: "completed" | "failed";
+    /** `cancelled`: a quiet end (a Stop, nothing to compact yet), not a failure. */
+    outcome: "completed" | "failed" | "cancelled";
     mode: "manual" | "automatic";
     provider: AgentChatProvider;
   }) => void;
@@ -31339,7 +31341,7 @@ export function createAgentChatService(args: {
         onCompactionOutcome?.({
           sessionId: managed.session.id,
           action: "compaction",
-          outcome: event.state === "failed" ? "failed" : "completed",
+          outcome: event.state !== "failed" ? "completed" : isQuietCompactionEnd(event.failReason) ? "cancelled" : "failed",
           mode: event.trigger === "manual" ? "manual" : "automatic",
           provider: managed.session.provider,
         });
