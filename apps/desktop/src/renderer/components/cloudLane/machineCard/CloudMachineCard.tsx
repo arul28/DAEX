@@ -171,8 +171,14 @@ const diskPartName = (part: DiskSegment) => DISK_PART_SHORT[part.kind] ?? part.l
 /** The 3-up strip, and under it what uses the disk: one even column per part, Clear on the caches. */
 function CloudMachineStrip({ facts, gauges, now, diskParts, onClearCaches }: { facts: CloudMachineFacts; gauges: TelemetryGauge[]; now: number; diskParts: boolean; onClearCaches: (() => void) | null }) {
   const disk = gauges.find((gauge) => gauge.key === "disk");
-  const parts = diskParts ? (disk?.segments ?? []).slice(0, 4) : [];
-  const clearable = parts.filter((part) => part.clearable).reduce((total, part) => total + part.gb, 0);
+  const segments = diskParts ? disk?.segments ?? [] : [];
+  const parts = segments.slice(0, 4);
+  // Clear lives on the caches' column: when bigger parts push every clearable part past the fourth, the largest takes the last column.
+  if (onClearCaches && parts.length === 4 && !parts.some((part) => part.clearable)) {
+    const biggestClearable = segments.filter((part) => part.clearable).sort((a, b) => b.gb - a.gb)[0];
+    if (biggestClearable) parts[3] = biggestClearable;
+  }
+  const clearable = segments.filter((part) => part.clearable).reduce((total, part) => total + part.gb, 0);
   return (
     <div className="adecm-body-block adecm-strip-block">
       <TelemetryStrip gauges={gauges} />

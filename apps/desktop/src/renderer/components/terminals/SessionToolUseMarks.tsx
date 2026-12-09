@@ -1,4 +1,5 @@
 import { useMemo, useRef, useState, type ReactNode, type SyntheticEvent } from "react";
+import { useLocation } from "react-router-dom";
 import { AppWindow, Globe, Monitor } from "@phosphor-icons/react";
 import type { AgentChatRemoteWorkUse } from "../../../shared/types/chat";
 import type { WorkSidebarTab } from "../../state/appStore";
@@ -350,6 +351,9 @@ function CloudIphoneMarkButton({
   const pin = useTabCopyPin();
   const sheet = useCloudIphoneSheetAnchor();
   useCloudPhoneMarkOnScreen(sheet.buttonRef);
+  // Only Work's tools pane answers `requestWorkTool`; the same header elsewhere (an automation run) offers no viewer.
+  const { pathname } = useLocation();
+  const onWork = pathname === "/work" || pathname.startsWith("/work/");
   const handlers = useMemo(() => ({ onPointerDown: stop, onMouseDown: stop, onKeyDown: stop }), []);
   return (
     <>
@@ -378,8 +382,8 @@ function CloudIphoneMarkButton({
             pin={pin}
             inUseBy={inUseBy}
             onClose={sheet.close}
-            // Only the active chat's header: that chat already drives this phone, so the viewer can't open another one.
-            onViewPhone={header ? () => requestWorkTool("ios") : undefined}
+            // Only the active chat's header on Work: that chat already drives this phone, so the viewer can't open another one.
+            onViewPhone={header && onWork ? () => requestWorkTool("ios") : undefined}
           />
         </span>
       ) : null}
