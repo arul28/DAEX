@@ -378,7 +378,12 @@ gained (`teamBoard/teamBoardTail.ts`). A member is retired when `killed` (or a
 remote board's `desired_state`/`phase` says KILLED). Otherwise its own log's
 newest steps say whether its run stopped (a closing reply, or a turn that ended
 in `swarm_wait`); with no log, `wake_mode` `mentions`/`anything` means it waits.
-Mentions follow agy's `board/mentions.go`.
+Mentions follow agy's `board/mentions.go`. A plan task counts as done once its
+owner posted agy's `[done]` tag on the board; the reader keeps who posted it per
+board file, read on from where it stopped, so a `[done]` older than the posts a
+view holds still counts. A retired owner alone does not make a task done. The
+cursor names the team it was read for: a cursor from another team is ignored
+and the new team is read fresh.
 
 The desktop reads only while the team board or the chat actions pane is open,
 every 2 s; the iPhone reads only while its board is on screen. A worker's
@@ -402,7 +407,8 @@ teammates' transcripts and `.meta.json` files under the lead session's
 `tasks/<team>/` for the task list. Each `SendMessage` call is a post. A
 team's `config.json` counts as its live roster only when its `leadSessionId`
 is this chat's Claude session: Claude Code leaves old team folders behind, and
-a name can repeat.
+a name can repeat. The lead's transcript holds every team the chat ran, so its
+messages from before the newest team's first teammate joined are left out.
 
 ### Session log
 

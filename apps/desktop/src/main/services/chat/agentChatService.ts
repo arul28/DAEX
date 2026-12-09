@@ -98213,10 +98213,10 @@ export function createAgentChatService(args: {
     const managed = managedSessions.get(normalizedSessionId);
     const persisted = readPersistedState(normalizedSessionId);
     const provider = chatProviderFor(managed, persisted, managed ? null : sessionService.get(normalizedSessionId));
-    const offsets = decodeTeamBoardCursor(cursor);
+    const boardCursor = decodeTeamBoardCursor(cursor);
     if (provider === "antigravity") {
       const coordinatorId = antigravityConversationIdFor(normalizedSessionId);
-      return coordinatorId ? readAntigravitySwarmBoard({ coordinatorId, offsets }) : null;
+      return coordinatorId ? readAntigravitySwarmBoard({ coordinatorId, cursor: boardCursor }) : null;
     }
     if (provider !== "claude") return null;
     const pointer = getClaudeSessionPointerForChat(normalizedSessionId);
@@ -98229,7 +98229,7 @@ export function createAgentChatService(args: {
       claudeSessionId,
       cwd,
       configHomes: managed ? [sessionConfigHome(managed)] : claudeConfigRoots(),
-      offsets,
+      cursor: boardCursor,
     });
   };
 

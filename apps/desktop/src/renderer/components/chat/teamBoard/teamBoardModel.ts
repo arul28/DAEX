@@ -1,4 +1,4 @@
-import type { TeamBoardMember, TeamBoardPost, TeamBoardProvider, TeamBoardSnapshot, TeamBoardTask } from "../../../../shared/types/teamBoard";
+import type { TeamBoardMember, TeamBoardPost, TeamBoardProvider, TeamBoardSnapshot } from "../../../../shared/types/teamBoard";
 
 /**
  * Member colours. One member keeps one colour everywhere on the board (feed,
@@ -108,23 +108,6 @@ export function groupTeamMembers(members: readonly TeamBoardMember[]): TeamMembe
   const groups: TeamMemberGroups = { working: [], waiting: [], retired: [] };
   for (const member of members) groups[member.state].push(member);
   return groups;
-}
-
-const DONE_TAG = /\[done\]/i;
-
-/**
- * Tasks with agy's `[done]` convention applied: a swarm worker posts
- * `[done]` when its piece is finished, and the plan file never carries status,
- * so a task whose owner posted it reads as done. A Claude team's task list
- * carries its own status, so it is left as it is. The iPhone does the same
- * (`WorkTeamBoardPlan.tasks`).
- */
-export function tasksWithDonePosts(board: Pick<TeamBoardSnapshot, "provider" | "tasks" | "posts">): TeamBoardTask[] {
-  const { tasks, posts } = board;
-  if (board.provider !== "antigravity") return tasks as TeamBoardTask[];
-  const done = new Set<string>();
-  for (const post of posts) if (!post.system && DONE_TAG.test(post.text)) done.add(post.author);
-  return tasks.map((task) => (task.owner && done.has(task.owner) && task.status !== "completed" ? { ...task, status: "completed" } : task));
 }
 
 /** Each member's newest post, for the member cards. */

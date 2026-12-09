@@ -34,12 +34,14 @@ import { compareTextNatural } from "../../../../shared/formatting";
 import { resolveClaudeSdkTranscriptPathAsync } from "../claudeThinkingTranscriptRepair";
 import {
   createFileCache,
+  cursorOffsetsFor,
   encodeTeamBoardCursor,
   readJsonlDelta,
   readSmallJsonObject,
   readSmallJsonObjectCached,
   str,
   textField,
+  type TeamBoardCursor,
 } from "./teamBoardTail";
 
 const LEAD_NAME = "team-lead";
@@ -60,6 +62,8 @@ const TASK_MAX_BYTES = 64 * 1024;
 const MAX_TEAMMATES = 200;
 const MAX_TASKS = 300;
 const POST_TEXT_LIMIT = 16_000;
+/** A lead's message this close before its first teammate's start still belongs to the team. */
+const TEAM_START_SLACK_MS = 5_000;
 const SHORT_TEXT_LIMIT = 400;
 
 type Teammate = {
@@ -323,7 +327,7 @@ export async function readClaudeTeamBoard(args: {
   claudeSessionId: string;
   cwd: string | null;
   configHomes: ReadonlyArray<string | null>;
-  offsets: Record<string, number> | null;
+  cursor: TeamBoardCursor | null;
 }): Promise<TeamBoardSnapshot | null> {
   for (const configHome of args.configHomes) {
     const leadTranscript = await resolveClaudeSdkTranscriptPathAsync(args.claudeSessionId, args.cwd, configHome);
@@ -354,7 +358,12 @@ export async function readClaudeTeamBoard(args: {
         initialBytes: TEAMMATE_INITIAL_BYTES,
       })),
     ];
-    const { offsets, posts, truncatedBefore, reset } = await readFeeds(feeds, args.offsets);
+    const read = await readFeeds(feeds, cursorOffsetsFor(args.cursor, teamName));
+    const { offsets, truncatedBefore, reset } = read;
+    // The lead's transcript holds every team the chat ran: its messages from
+    // before this team's first teammate joined belong to an earlier team.
+    const teamSinceMs = Math.min(...teammates.map((mate) => mate.joinedAtMs));
+    const posts = read.posts.filter((post) => post.author !== LEAD_NAME || !post.at || post.seq >= teamSinceMs - TEAM_START_SLACK_MS);
 
     const members: TeamBoardMember[] = [{
       name: LEAD_NAME,
@@ -403,7 +412,7 @@ export async function readClaudeTeamBoard(args: {
       posts,
       tasks: await readTeamTasks(home, teamName, args.claudeSessionId),
       groups: [],
-      cursor: encodeTeamBoardCursor(offsets),
+      cursor: encodeTeamBoardCursor(teamName, offsets),
       truncatedBefore,
       reset,
       cliConversationId: null,

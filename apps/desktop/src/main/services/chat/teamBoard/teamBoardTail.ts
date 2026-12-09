@@ -148,25 +148,36 @@ export function readSmallJsonObjectCached(file: string, maxBytes: number): Promi
 }
 
 /** The per-file offsets a Team Board cursor carries. Unknown shapes read as no cursor. */
-export function decodeTeamBoardCursor(cursor: string | null | undefined): Record<string, number> | null {
+/** A decoded board cursor: the team it was read for, and each feed's byte offset. */
+export type TeamBoardCursor = { team: string; files: Record<string, number> };
+
+export function decodeTeamBoardCursor(cursor: string | null | undefined): TeamBoardCursor | null {
   if (!cursor) return null;
   try {
     const value = JSON.parse(cursor) as unknown;
     if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-    const files = (value as { v?: unknown; files?: unknown }).files;
-    if ((value as { v?: unknown }).v !== 1 || !files || typeof files !== "object" || Array.isArray(files)) return null;
+    const { v, team, files } = value as { v?: unknown; team?: unknown; files?: unknown };
+    if (v !== 2 || typeof team !== "string" || !files || typeof files !== "object" || Array.isArray(files)) return null;
     const out: Record<string, number> = {};
     for (const [key, offset] of Object.entries(files)) {
       if (typeof offset === "number" && Number.isSafeInteger(offset) && offset >= 0) out[key] = offset;
     }
-    return out;
+    return { team, files: out };
   } catch {
     return null;
   }
 }
 
-export function encodeTeamBoardCursor(files: Record<string, number>): string {
-  return JSON.stringify({ v: 1, files });
+export function encodeTeamBoardCursor(team: string, files: Record<string, number>): string {
+  return JSON.stringify({ v: 2, team, files });
+}
+
+/**
+ * The offsets to read on from: the cursor's, when it was read for this team.
+ * A chat that starts another team reads that team fresh, from its newest posts.
+ */
+export function cursorOffsetsFor(cursor: TeamBoardCursor | null, team: string): Record<string, number> | null {
+  return cursor?.team === team ? cursor.files : null;
 }
 
 /** A trimmed string field of a JSON record; "" for anything else. */

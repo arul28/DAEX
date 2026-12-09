@@ -18,7 +18,6 @@ import {
   groupTeamMembers,
   latestPostByAuthor,
   memberColorFn,
-  tasksWithDonePosts,
   splitMentions,
   teamBoardTitle,
   teamMentionEdges,
@@ -491,7 +490,7 @@ function TaskRow({ task, colorOf }: { task: TeamBoardTask; colorOf: TeamMemberCo
 }
 
 function PlanPanel({ board, colorOf }: { board: TeamBoardSnapshot; colorOf: TeamMemberColorFn }) {
-  const tasks = useMemo(() => tasksWithDonePosts(board), [board]);
+  const tasks = board.tasks;
   const grouped = new Set(board.groups.flatMap((group) => group.taskIds));
   const byId = new Map(tasks.map((task) => [task.id, task]));
   const loose = tasks.filter((task) => !grouped.has(task.id));

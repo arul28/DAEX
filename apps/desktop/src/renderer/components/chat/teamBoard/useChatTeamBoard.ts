@@ -12,7 +12,7 @@ export type TeamMemberTranscriptView = {
   agentType: null;
   status: "running" | "completed" | "stopped";
   background: true;
-  teamMember: { name: string; working: boolean };
+  teamMember: { name: string };
 };
 
 export type ChatTeamBoard = {
@@ -99,7 +99,7 @@ export function useChatTeamBoard({
       agentType: null,
       status: member.state === "working" ? "running" : member.state === "retired" ? "stopped" : "completed",
       background: true,
-      teamMember: { name: member.name, working: member.state === "working" },
+      teamMember: { name: member.name },
     });
   }, []);
 

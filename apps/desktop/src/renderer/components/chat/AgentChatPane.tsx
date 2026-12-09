@@ -6070,7 +6070,7 @@ export function AgentChatPane({
     status: "running" | "completed" | "failed" | "stopped";
     background: boolean;
     /** Opened from the team board: a team member, which need not be one of the chat's subagents. */
-    teamMember?: { name: string; working: boolean } | null;
+    teamMember?: { name: string } | null;
   } | null>(null);
   const [rewindConfirmDialog, setRewindConfirmDialog] = useState<RewindFilesConfirmDialogState | null>(null);
   /** One cloud launch at a time: lane creation and the remote push are not idempotent. */
@@ -8026,7 +8026,10 @@ export function AgentChatPane({
 
     let cancelled = false;
     let tickInFlight = false;
-    const isRunning = subagentViewSnapshot?.status === "running" || subagentView.teamMember?.working === true;
+    // A team member's transcript keeps reading while it is open: a member
+    // standing by can wake at any time, and nothing else tells this view. The
+    // backoff below slows the reads while nothing changes.
+    const isRunning = subagentViewSnapshot?.status === "running" || subagentView.teamMember != null;
     // The transcript is append-only, so its last message plus its length says
     // whether a re-read brought anything new. Unchanged reads back the poll off.
     let lastSignature: string | null = null;

@@ -40,9 +40,11 @@ import {
   encodeTeamBoardCursor,
   readJsonlDelta,
   createFileCache,
+  cursorOffsetsFor,
   readSmallJsonObjectCached,
   str,
   textField,
+  type TeamBoardCursor,
 } from "../../teamBoard/teamBoardTail";
 import {
   antigravityConversationFile,
@@ -253,7 +255,56 @@ async function memberOf(name: string, raw: RawMember, coordinatorId: string, cli
   };
 }
 
-function planOf(plan: Record<string, unknown> | null, members: readonly TeamBoardMember[]): {
+const DONE_TAG = /\[done\]/i;
+/** Board bytes the `[done]` scan reads per poll; the rest is read on the next. */
+const DONE_SCAN_BYTES = 1024 * 1024;
+const DONE_SCAN_READS_PER_POLL = 8;
+const DONE_TRACKER_LIMIT = 64;
+
+/**
+ * Who has posted `[done]` on a board, kept per board file and read on from
+ * where the last scan stopped. agy's workers post `[done]` when their piece
+ * is finished and the plan file carries no status, so this is what marks a
+ * task done, also when that post is older than the posts the view holds.
+ */
+const doneTrackers = new Map<string, { offset: number; authors: Set<string> }>();
+
+async function doneAuthors(boardFile: string): Promise<Set<string>> {
+  let tracker = doneTrackers.get(boardFile) ?? { offset: 0, authors: new Set<string>() };
+  for (let read = 0; read < DONE_SCAN_READS_PER_POLL; read++) {
+    const delta = await readJsonlDelta(boardFile, tracker.offset, { initialBytes: DONE_SCAN_BYTES, maxBytes: DONE_SCAN_BYTES });
+    if (!delta) {
+      doneTrackers.delete(boardFile);
+      return new Set();
+    }
+    // A rewritten board is scanned again from its start.
+    if (delta.reset) {
+      tracker = { offset: 0, authors: new Set() };
+      continue;
+    }
+    for (const line of delta.lines) {
+      if (!DONE_TAG.test(line)) continue;
+      try {
+        const post = JSON.parse(line) as { agent?: unknown; text?: unknown; control?: unknown };
+        if (!post.control && typeof post.text === "string" && DONE_TAG.test(post.text)) {
+          const author = str(post.agent);
+          if (author) tracker.authors.add(author);
+        }
+      } catch {
+        // A torn line is read again after the writer finishes it.
+      }
+    }
+    const caughtUp = delta.nextOffset === tracker.offset;
+    tracker.offset = delta.nextOffset;
+    if (caughtUp || !delta.lines.length) break;
+  }
+  doneTrackers.delete(boardFile);
+  doneTrackers.set(boardFile, tracker);
+  if (doneTrackers.size > DONE_TRACKER_LIMIT) doneTrackers.delete(doneTrackers.keys().next().value!);
+  return tracker.authors;
+}
+
+function planOf(plan: Record<string, unknown> | null, members: readonly TeamBoardMember[], done: ReadonlySet<string>): {
   goal: TeamBoardSnapshot["goal"];
   tasks: TeamBoardTask[];
   groups: TeamBoardGroup[];
@@ -271,8 +322,9 @@ function planOf(plan: Record<string, unknown> | null, members: readonly TeamBoar
       return {
         id: owner,
         title: textField(title, SHORT_TEXT_LIMIT),
-        // The board, not the plan, carries status: the owner's state stands in.
-        status: state === "working" ? "in_progress" : state === "retired" ? "completed" : "other",
+        // The board, not the plan, carries status: the owner's `[done]` post,
+        // else its run. A retired owner did not necessarily finish.
+        status: done.has(owner) ? "completed" : state === "working" ? "in_progress" : "other",
         owner,
       };
     });
@@ -302,11 +354,11 @@ export async function antigravitySwarmMemberIds(coordinatorId: string): Promise<
 
 /**
  * The swarm this Antigravity conversation coordinates; null when it has none.
- * `offsets` is the decoded cursor of an earlier read.
+ * `cursor` is the decoded cursor of an earlier read.
  */
 export async function readAntigravitySwarmBoard(args: {
   coordinatorId: string;
-  offsets: Record<string, number> | null;
+  cursor: TeamBoardCursor | null;
   cliDir?: string;
 }): Promise<TeamBoardSnapshot | null> {
   const cliDir = args.cliDir ?? antigravityCliDir();
@@ -315,7 +367,7 @@ export async function readAntigravitySwarmBoard(args: {
   const [membersFile, planFile, board] = await Promise.all([
     readSmallJsonObjectCached(path.join(dir, "members.json"), MEMBERS_MAX_BYTES),
     readSmallJsonObjectCached(path.join(dir, "plan.json"), PLAN_MAX_BYTES),
-    readJsonlDelta(path.join(dir, BOARD_FILE), args.offsets?.[BOARD_FILE], {
+    readJsonlDelta(path.join(dir, BOARD_FILE), cursorOffsetsFor(args.cursor, args.coordinatorId)?.[BOARD_FILE], {
       initialBytes: BOARD_INITIAL_BYTES,
       maxBytes: BOARD_MAX_BYTES,
     }),
@@ -328,7 +380,7 @@ export async function readAntigravitySwarmBoard(args: {
   const posts = (board?.lines ?? [])
     .map((line) => boardPost(line, names))
     .filter((post): post is TeamBoardPost => post !== null);
-  const plan = planOf(planFile, members);
+  const plan = planOf(planFile, members, await doneAuthors(path.join(dir, BOARD_FILE)));
   return {
     provider: "antigravity",
     teamId: args.coordinatorId,
@@ -338,7 +390,7 @@ export async function readAntigravitySwarmBoard(args: {
     posts,
     tasks: plan.tasks,
     groups: plan.groups,
-    cursor: encodeTeamBoardCursor({ [BOARD_FILE]: board?.nextOffset ?? 0 }),
+    cursor: encodeTeamBoardCursor(args.coordinatorId, { [BOARD_FILE]: board?.nextOffset ?? 0 }),
     truncatedBefore: board?.truncatedBefore ?? false,
     reset: board?.reset ?? false,
     cliConversationId: args.coordinatorId,

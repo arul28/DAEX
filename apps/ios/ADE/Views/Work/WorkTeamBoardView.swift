@@ -476,7 +476,6 @@ private struct WorkTeamPostRow: View {
           Text(post.text)
             .font(.footnote)
             .foregroundStyle(ADEColor.textSecondary)
-            .lineLimit(8)
             .textSelection(.enabled)
         }
       }
@@ -607,17 +606,9 @@ private struct WorkTeamBoardPlan: View {
   let board: TeamBoardSnapshot
   let colors: TeamBoardColors
 
-  /// agy's `[done]` convention (desktop `tasksWithDonePosts`): a task whose
-  /// owner posted `[done]` reads as done; the plan file carries no status. A
-  /// Claude team's task list carries its own status and is left as it is.
-  private var tasks: [TeamBoardTask] {
-    guard board.provider == "antigravity" else { return board.tasks }
-    let done = Set(board.posts.filter { !$0.system && $0.text.range(of: "[done]", options: .caseInsensitive) != nil }.map(\.author))
-    return board.tasks.map { task in
-      guard let owner = task.owner, done.contains(owner), task.status != "completed" else { return task }
-      return TeamBoardTask(id: task.id, title: task.title, status: "completed", owner: task.owner)
-    }
-  }
+  /// Each task's status comes from the host (agy's `[done]` posts, a Claude
+  /// team's task list).
+  private var tasks: [TeamBoardTask] { board.tasks }
 
   var body: some View {
     List {
@@ -803,7 +794,7 @@ enum WorkTeamBoardPreviewData {
     ],
     tasks: [
       TeamBoardTask(id: "checkout-api", title: "Coupon endpoint with refusal reasons", status: "in_progress", owner: "checkout-api"),
-      TeamBoardTask(id: "fixtures", title: "Coupon fixtures", status: "other", owner: "fixtures"),
+      TeamBoardTask(id: "fixtures", title: "Coupon fixtures", status: "completed", owner: "fixtures"),
       TeamBoardTask(id: "cart-ui", title: "Code field and total row", status: "in_progress", owner: "cart-ui"),
       TeamBoardTask(id: "verifier", title: "Check both themes", status: "other", owner: "verifier"),
     ],
