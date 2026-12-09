@@ -519,16 +519,14 @@ export function createAgentLedgerAccount(deps: AgentLedgerAccountDeps): AgentLed
     if (input.severity !== undefined && !isAgentLedgerSeverity(input.severity)) {
       return { ok: false, code: "invalid", message: "Invalid ledger severity." };
     }
-    const category: AgentLedgerCategory = input.category ?? "other";
-    const source: AgentLedgerSource = input.source ?? "agent_friction";
-    const status: AgentLedgerStatus = input.status ?? "open";
-    const severity: AgentLedgerSeverity = input.severity ?? "papercut";
-
     const rawSurface = typeof input.surface === "string" ? input.surface.trim() : "";
-    const surface = rawSurface ? scrubAgentLedgerText(rawSurface, AGENT_LEDGER_SURFACE_MAX, scrubCtx) : "daex";
+    const explicitSurface = rawSurface ? scrubAgentLedgerText(rawSurface, AGENT_LEDGER_SURFACE_MAX, scrubCtx) : null;
+    if (rawSurface && !explicitSurface) {
+      return { ok: false, code: "invalid", message: "Invalid --surface after scrubbing." };
+    }
     const summary = scrubAgentLedgerText(input.summary, AGENT_LEDGER_SUMMARY_MAX, scrubCtx);
-    if (!surface || !summary) {
-      return { ok: false, code: "invalid", message: "Summary (and --surface when provided) must be non-empty after scrubbing." };
+    if (!summary) {
+      return { ok: false, code: "invalid", message: "Summary must be non-empty after scrubbing." };
     }
 
     // Scrub local repo/branch/user/host identifiers out of explicit `--key`
@@ -543,7 +541,7 @@ export function createAgentLedgerAccount(deps: AgentLedgerAccountDeps): AgentLed
         return { ok: false, code: "invalid", message: "Invalid --key slug." };
       }
     } else {
-      key = deriveScrubbedLedgerKey(surface, summary);
+      key = deriveScrubbedLedgerKey(explicitSurface ?? "daex", summary);
     }
 
     const wish = scrubAgentLedgerText(input.wish, AGENT_LEDGER_WISH_MAX, scrubCtx);
@@ -565,6 +563,14 @@ export function createAgentLedgerAccount(deps: AgentLedgerAccountDeps): AgentLed
         };
       }
     }
+
+    // Preserve previously recorded classification fields when updating an existing
+    // key with omitted optional flags; apply defaults only for new entries.
+    const category: AgentLedgerCategory = input.category ?? existing?.category ?? "other";
+    const source: AgentLedgerSource = input.source ?? existing?.source ?? "agent_friction";
+    const status: AgentLedgerStatus = input.status ?? existing?.status ?? "open";
+    const severity: AgentLedgerSeverity = input.severity ?? existing?.severity ?? "papercut";
+    const surface = explicitSurface ?? existing?.surface ?? "daex";
 
     const ts = now();
     const next: KeptLedgerEntry = {

@@ -173,6 +173,19 @@ describe("createAgentLedgerAccount", () => {
     expect(rec1.ok).toBe(true);
     if (rec1.ok) {
       expect(rec1.key).not.toContain("secret-repo");
+      // Updating the same key without repeating --category/--surface preserves saved classifications
+      const rec1Update = ledger.record({
+        sessionId: "s1",
+        key: rec1.key,
+        status: "resolved",
+        summary: "Found the right flag after checking help",
+      });
+      expect(rec1Update.ok).toBe(true);
+      const updatedEntry = ledger.listSession("s1").find((e) => e.key === rec1.key);
+      expect(updatedEntry?.category).toBe("cli");
+      expect(updatedEntry?.surface).toBe("daex");
+      expect(updatedEntry?.status).toBe("resolved");
+      expect(updatedEntry?.hitCount).toBe(2);
     }
     expect(ledger.listSession("s1")[0]?.summary).not.toContain("secret-repo");
 

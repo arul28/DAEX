@@ -74,6 +74,18 @@ export type LedgerCliPlanResult =
     steps: Array<{ key: string; method: string; params: Record<string, unknown> }>;
   };
 
+function findOptionTerminatorIndex(args: string[]): number {
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i]!;
+    if (token === "--") return i;
+    if (token.startsWith("-") && !token.includes("=") && LEDGER_VALUE_CARRIER_FLAGS.has(token)) {
+      // Skip this value-carrying flag's argument even if its literal value is "--".
+      i += 1;
+    }
+  }
+  return -1;
+}
+
 export function buildLedgerCliPlan(args: string[], helpers: LedgerPlanHelpers): LedgerCliPlanResult {
   const subRaw = (helpers.firstStandalonePositional(args, LEDGER_VALUE_CARRIER_FLAGS) ?? "").toLowerCase();
   if (!subRaw || subRaw === "help") {
@@ -123,7 +135,7 @@ export function buildLedgerCliPlan(args: string[], helpers: LedgerPlanHelpers): 
     };
   }
   if (subRaw === "record" || subRaw === "log" || subRaw === "add" || subRaw === "update") {
-    const sepIdx = args.indexOf("--");
+    const sepIdx = findOptionTerminatorIndex(args);
     const flagArgs = sepIdx >= 0 ? args.slice(0, sepIdx) : [...args];
     const literalRest = sepIdx >= 0 ? args.slice(sepIdx + 1) : [];
 
