@@ -1385,23 +1385,21 @@ private func workStreamingTextTailRemovingAdjacentRepeats(_ text: String) -> Str
   return result
 }
 
-func workChatEnvelopeOrderedBefore(_ lhs: WorkChatEnvelope, _ rhs: WorkChatEnvelope) -> Bool {
-  // Strict weak ordering: sequenced host events always sort by `(sequence, timestamp)`
-  // ahead of unsequenced local/optimistic events (which sort by `timestamp`),
-  // preventing non-transitive sorting cycles when clocks skew.
-  switch (lhs.sequence, rhs.sequence) {
-  case let (lhsSequence?, rhsSequence?):
-    if lhsSequence != rhsSequence {
-      return lhsSequence < rhsSequence
-    }
-    return lhs.timestamp < rhs.timestamp
-  case (.some, .none):
-    return true
-  case (.none, .some):
-    return false
-  case (.none, .none):
-    return lhs.timestamp < rhs.timestamp
+private func workChatEnvelopeSortKey(_ envelope: WorkChatEnvelope) -> (Int, Int, String) {
+  if let seq = envelope.sequence {
+    return (seq, 0, envelope.timestamp)
   }
+  if let anchor = envelope.omittedRowAnchorSequence {
+    return (anchor, 1, envelope.timestamp)
+  }
+  return (Int.max, 2, envelope.timestamp)
+}
+
+func workChatEnvelopeOrderedBefore(_ lhs: WorkChatEnvelope, _ rhs: WorkChatEnvelope) -> Bool {
+  // Total-order key guarantees strict weak ordering (no sorting cycles when
+  // clocks skew) while keeping omitted-history warnings anchored beside their
+  // missing row and unsequenced local sends after sequenced history.
+  workChatEnvelopeSortKey(lhs) < workChatEnvelopeSortKey(rhs)
 }
 
 /// An older brain's "Still waiting on you" (an open card, nothing to recover):
@@ -1489,6 +1487,7 @@ func makeWorkChatEnvelope(from entry: AgentChatEventEnvelope) -> WorkChatEnvelop
     envelope.threadCommentMessageKey = workThreadCommentMessageKey(messageId: messageId, turnId: turnId, itemId: itemId)
   }
   envelope.omittedRowOffset = entry.omittedRowOffset
+  envelope.omittedRowAnchorSequence = entry.omittedRowAnchorSequence
   if case .systemNotice(_, _, let detail, _, _) = entry.event {
     envelope.continuityNotice = workContinuityNotice(from: detail)
   }
@@ -1818,15 +1817,7 @@ func appendWorkChatTranscriptsTracked(
 }
 
 func workChatEnvelopeSortPrecedesOrMatches(_ lhs: WorkChatEnvelope, _ rhs: WorkChatEnvelope) -> Bool {
-  if let lhsSequence = lhs.sequence,
-     let rhsSequence = rhs.sequence,
-     lhsSequence != rhsSequence {
-    return lhsSequence < rhsSequence
-  }
-  if lhs.timestamp != rhs.timestamp {
-    return lhs.timestamp < rhs.timestamp
-  }
-  return (lhs.sequence ?? 0) <= (rhs.sequence ?? 0)
+  !workChatEnvelopeOrderedBefore(rhs, lhs)
 }
 
 private func mergedWorkChatEnvelope(existing: WorkChatEnvelope, incoming: WorkChatEnvelope) -> WorkChatEnvelope {

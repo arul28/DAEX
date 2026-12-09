@@ -4810,6 +4810,9 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
   /// stand-ins can match in every shown field, so this keeps each one's own
   /// identity through the transcript merge.
   var omittedRowOffset: Int?
+  /// Display-only neighbor sequence anchor stamped by `ChatThreadLog` so an
+  /// omitted-history notice sorts right beside its missing row without cycles.
+  var omittedRowAnchorSequence: Int? = nil
 
   init(
     sessionId: String,
@@ -7781,21 +7784,26 @@ struct LaneTemplate: Codable, Equatable, Identifiable {
   /// `dependencies`, `mountPoints`, `copyPaths`, `portRange`, or `envVars`.
   var rawFields: [String: RemoteJSONValue]
 
-  var setupScriptCommand: String? {
-    guard case .object(let script) = rawFields["setupScript"] else { return nil }
+  var setupScriptCommands: [String] {
+    guard case .object(let script) = rawFields["setupScript"] else { return [] }
     if case .array(let list) = script["commands"] {
-      let lines: [String] = list.compactMap { item in
-        guard case .string(let line) = item else { return nil }
-        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+      let commands: [String] = list.compactMap { item in
+        guard case .string(let command) = item else { return nil }
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
       }
-      if !lines.isEmpty { return lines.joined(separator: "\n") }
+      if !commands.isEmpty { return commands }
     }
     if case .string(let command) = script["command"] {
       let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
-      return trimmed.isEmpty ? nil : trimmed
+      return trimmed.isEmpty ? [] : [trimmed]
     }
-    return nil
+    return []
+  }
+
+  var setupScriptCommand: String? {
+    let commands = setupScriptCommands
+    return commands.isEmpty ? nil : commands.joined(separator: "\n")
   }
 
   init(id: String, name: String, description: String? = nil, rawFields: [String: RemoteJSONValue] = [:]) {

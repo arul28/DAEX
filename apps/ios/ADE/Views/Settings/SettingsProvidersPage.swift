@@ -294,9 +294,9 @@ final class SettingsEverywhereProvidersModel: ObservableObject {
     readKey = key
     loadGeneration &+= 1
     let gen = loadGeneration
-    if reprobe { reprobing = true }
+    reprobing = reprobe
     defer {
-      if reprobe, loadGeneration == gen { reprobing = false }
+      if loadGeneration == gen { reprobing = false }
     }
     await withTaskGroup(of: Void.self) { group in
       for computer in live {
@@ -1629,19 +1629,31 @@ struct SettingsProviderDetailPage: View {
     savingProject = true
     let id = provider.id
     let label = provider.label
+    let expectedMachineKey = syncService.focusedMachineKey
+    let expectedProjectId = syncService.activeProjectId
+    let targetName = focusedName
     Task {
       defer { savingProject = false }
       let result = await SettingsPageCopy.commit(
         failure: enabled ? "Couldn't turn \(label) on." : "Couldn't turn \(label) off.",
-        on: focusedName,
+        on: targetName,
         revert: { _ in model.setDisabled(previous) }
       ) {
         // Re-read the freshest disabled list immediately before writing so
-        // concurrent changes to sibling providers are preserved.
+        // concurrent changes to sibling providers are preserved, and abort if
+        // automatic failover moved focus away from the computer the user tapped.
         let latestDisabled = (try? await syncService.fetchProjectChatConfig())?.disabledProviders ?? previous
+        guard syncService.focusedMachineKey == expectedMachineKey,
+              syncService.activeProjectId == expectedProjectId else {
+          throw NSError(
+            domain: "ADESettings",
+            code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "Active computer changed before saving. Try again."]
+          )
+        }
         return try await syncService.setProjectProviderDisabled(id, disabled: !enabled, currentDisabled: latestDisabled)
       }
-      toast = result ?? ADEToastMessage(text: enabled ? "\(label) is on for \(focusedName)" : "\(label) is off for \(focusedName)")
+      toast = result ?? ADEToastMessage(text: enabled ? "\(label) is on for \(targetName)" : "\(label) is off for \(targetName)")
     }
   }
 

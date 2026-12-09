@@ -286,12 +286,22 @@ extension ChatThreadEngine {
     }
     // A stand-in for a row too large to page has no sequence, so the rule
     // above would drop it and the reader would scroll past the hole unwarned.
-    // Kept in memory only, at its row's place in time.
-    for event in page.events where chatThreadIsOmittedHistoryRowNotice(event) {
+    // Kept in memory only, anchored to its immediate sequenced neighbour so it
+    // stays at its row's exact position in strict weak order.
+    for (idx, event) in page.events.enumerated() where chatThreadIsOmittedHistoryRowNotice(event) {
       let noticeKey = chatThreadOmittedHistoryRowKey(event)
       guard omittedRowNoticeKeys.insert(noticeKey).inserted else { continue }
       var envelope = event.envelope
       envelope.omittedRowOffset = chatThreadOmittedHistoryRowOffset(event)
+      let prevSeq = page.events[..<idx].reversed().compactMap { $0.envelope.sequence }.first
+      let nextSeq = page.events[(idx + 1)...].compactMap { $0.envelope.sequence }.first
+      if let prevSeq {
+        envelope.omittedRowAnchorSequence = prevSeq
+      } else if let nextSeq {
+        envelope.omittedRowAnchorSequence = nextSeq - 1
+      } else {
+        envelope.omittedRowAnchorSequence = sequenced.last(where: { $0.envelope.timestamp <= envelope.timestamp })?.sequence
+      }
       omittedRowNotices.append(LogEntry(envelope: envelope, raw: event.raw, sequence: nil))
       outcomes.append(.rewritten)
     }

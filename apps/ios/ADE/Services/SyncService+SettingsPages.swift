@@ -473,7 +473,7 @@ extension SyncService {
     id: String,
     name: String,
     description: String?,
-    setupScript: String?
+    setupCommands: [String]
   ) async throws -> SettingsWriteOutcome {
     var template: [String: Any] = (existing?.rawFields ?? [:]).mapValues(\.jsonObjectValue)
     template["id"] = id
@@ -483,15 +483,17 @@ extension SyncService {
     } else {
       template.removeValue(forKey: "description")
     }
-    let trimmedScript = (setupScript ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-    let existingScript = (existing?.setupScriptCommand ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-    if existing == nil || trimmedScript != existingScript {
+    let cleanedCommands = setupCommands
+      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+      .filter { !$0.isEmpty }
+    let existingCommands = existing?.setupScriptCommands ?? []
+    if existing == nil || cleanedCommands != existingCommands {
       var scriptObj = template["setupScript"] as? [String: Any] ?? [:]
       scriptObj.removeValue(forKey: "command")
-      if !trimmedScript.isEmpty {
-        // Keep the script as one intact shell command entry so multiline shell
-        // blocks (e.g. `if ...; then\n...\nfi`) are never split across shells.
-        scriptObj["commands"] = [trimmedScript]
+      if !cleanedCommands.isEmpty {
+        // Each array element runs as an individual fail-fast shell invocation
+        // while keeping multiline shell blocks intact inside their own element.
+        scriptObj["commands"] = cleanedCommands
         template["setupScript"] = scriptObj
       } else {
         scriptObj.removeValue(forKey: "commands")

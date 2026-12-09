@@ -48,7 +48,7 @@ struct SettingsLanesPage: View {
     let id: String
     var name: String
     var description: String
-    var setupScript: String
+    var setupCommands: [String]
     let existing: LaneTemplate?
     var isNew: Bool { existing == nil }
   }
@@ -351,7 +351,7 @@ struct SettingsLanesPage: View {
         id: "tpl-\(UUID().uuidString.prefix(8).lowercased())",
         name: "",
         description: "",
-        setupScript: "",
+        setupCommands: [],
         existing: nil
       )
     }
@@ -379,7 +379,7 @@ struct SettingsLanesPage: View {
                     id: template.id,
                     name: template.name,
                     description: template.description ?? "",
-                    setupScript: template.setupScriptCommand ?? "",
+                    setupCommands: template.setupScriptCommands,
                     existing: template
                   )
                 } label: {
@@ -428,7 +428,7 @@ struct SettingsLanesPage: View {
         id: draft.id,
         name: draft.name,
         description: draft.description,
-        setupScript: draft.setupScript
+        setupCommands: draft.setupCommands
       )
       await loadTemplates(projectId)
       toast = ADEToastMessage(text: draft.isNew ? "Template created" : "Template saved")
@@ -875,10 +875,15 @@ private struct SettingsLaneTemplateEditorSheet: View {
   let onSave: (SettingsLanesPage.LaneTemplateDraft) async -> String?
   let onDelete: (String) async -> String?
 
+  private struct CommandRow: Identifiable {
+    let id = UUID()
+    var text: String
+  }
+
   @Environment(\.dismiss) private var dismiss
   @State private var name: String
   @State private var description: String
-  @State private var setupScript: String
+  @State private var commandRows: [CommandRow]
   @State private var saving = false
   @State private var confirmDelete = false
   @State private var errorMessage: String?
@@ -895,7 +900,8 @@ private struct SettingsLaneTemplateEditorSheet: View {
     self.onDelete = onDelete
     _name = State(initialValue: draft.name)
     _description = State(initialValue: draft.description)
-    _setupScript = State(initialValue: draft.setupScript)
+    let initialCommands = draft.setupCommands.isEmpty ? [""] : draft.setupCommands
+    _commandRows = State(initialValue: initialCommands.map { CommandRow(text: $0) })
   }
 
   private var canSubmit: Bool {
@@ -916,12 +922,35 @@ private struct SettingsLaneTemplateEditorSheet: View {
           TextField("Name (e.g. Web + DB)", text: $name)
           TextField("Description (optional)", text: $description)
         }
-        Section("Setup script") {
-          TextField("Optional shell command (e.g. npm ci)", text: $setupScript, axis: .vertical)
-            .font(.adeMono(13))
-            .textInputAutocapitalization(.never)
-            .autocorrectionDisabled()
-            .lineLimit(2...5)
+        Section {
+          ForEach($commandRows) { $row in
+            HStack(alignment: .top, spacing: 8) {
+              TextField("Shell command (e.g. npm ci)", text: $row.text, axis: .vertical)
+                .font(.adeMono(13))
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .lineLimit(1...5)
+              if commandRows.count > 1 {
+                Button {
+                  commandRows.removeAll { $0.id == row.id }
+                } label: {
+                  Image(systemName: "minus.circle.fill")
+                    .foregroundStyle(ADEColor.textMuted)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Remove command")
+              }
+            }
+          }
+          Button {
+            commandRows.append(CommandRow(text: ""))
+          } label: {
+            Label("Add command", systemImage: "plus")
+          }
+        } header: {
+          Text("Setup commands")
+        } footer: {
+          Text("Each command runs in order and stops setup if it fails.")
         }
         if canDelete {
           Section {
@@ -947,7 +976,7 @@ private struct SettingsLaneTemplateEditorSheet: View {
               id: initial.id,
               name: name.trimmingCharacters(in: .whitespacesAndNewlines),
               description: description,
-              setupScript: setupScript,
+              setupCommands: commandRows.map(\.text),
               existing: initial.existing
             )
             Task {

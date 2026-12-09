@@ -119,7 +119,10 @@ final class PushNotificationService: ObservableObject {
     private var accountDeviceDeliveryEnabled = true
     /// Coalesced account-scope preference changes queued while a write is in flight.
     private var pendingAccountPreferencePatch: AccountAttentionAccountPatch?
-    private var accountPreferenceWriteInFlight = false
+    private var accountPreferenceEpoch = 0
+    private var lastCompletedAccountPreferenceEpoch = 0
+    private var lastAccountPreferenceBatchSucceeded = true
+    private var accountPreferenceFlushTask: Task<Void, Never>?
 
     /// Delivery stays paused at the account scope (not just this phone).
     var accountDeliveryPausedAccountWide: Bool {
@@ -290,7 +293,11 @@ final class PushNotificationService: ObservableObject {
         accountDesktopFirstDelaySeconds = 120
         accountDeviceDeliveryEnabled = true
         pendingAccountPreferencePatch = nil
-        accountPreferenceWriteInFlight = false
+        accountPreferenceEpoch &+= 1
+        lastCompletedAccountPreferenceEpoch = accountPreferenceEpoch
+        lastAccountPreferenceBatchSucceeded = false
+        accountPreferenceFlushTask?.cancel()
+        accountPreferenceFlushTask = nil
         isUpdatingAccountPreferences = false
         setAccountMutedSessions([], ownerId: nil)
         // Delivered notifications name the account's chats and quote them:
@@ -615,26 +622,43 @@ final class PushNotificationService: ObservableObject {
         guard AccountService.shared.isSignedIn,
               let ownerId = AccountService.shared.identity?.userId else { return false }
         applyOptimisticAccountPatch(patch, ownerId: ownerId)
+        accountPreferenceEpoch &+= 1
+        let targetEpoch = accountPreferenceEpoch
         pendingAccountPreferencePatch = Self.mergeAccountPatch(pendingAccountPreferencePatch, with: patch)
-        if accountPreferenceWriteInFlight {
-            return true
+        if accountPreferenceFlushTask == nil {
+            accountPreferenceFlushTask = Task { @MainActor [weak self] in
+                await self?.drainPendingAccountPreferences(ownerId: ownerId)
+            }
         }
-        accountPreferenceWriteInFlight = true
+        // Always await the actual flush covering `targetEpoch` so callers like
+        // Resume observe the real server outcome rather than queue acceptance.
+        while lastCompletedAccountPreferenceEpoch < targetEpoch,
+              let task = accountPreferenceFlushTask {
+            await task.value
+        }
+        return lastCompletedAccountPreferenceEpoch >= targetEpoch && lastAccountPreferenceBatchSucceeded
+    }
+
+    private func drainPendingAccountPreferences(ownerId: String) async {
         isUpdatingAccountPreferences = true
         defer {
-            accountPreferenceWriteInFlight = false
             isUpdatingAccountPreferences = false
+            accountPreferenceFlushTask = nil
         }
-        var allSucceeded = true
         while let nextPatch = pendingAccountPreferencePatch {
+            let drainedEpoch = accountPreferenceEpoch
             pendingAccountPreferencePatch = nil
-            guard AccountService.shared.isSignedIn,
+            guard !Task.isCancelled,
+                  AccountService.shared.isSignedIn,
                   AccountService.shared.identity?.userId == ownerId else {
-                return false
+                lastAccountPreferenceBatchSucceeded = false
+                lastCompletedAccountPreferenceEpoch = max(lastCompletedAccountPreferenceEpoch, drainedEpoch)
+                return
             }
             guard let updated = await AccountService.shared.updateAttentionAccountPreferences(nextPatch),
                   AccountService.shared.identity?.userId == ownerId else {
-                allSucceeded = false
+                lastAccountPreferenceBatchSucceeded = false
+                lastCompletedAccountPreferenceEpoch = max(lastCompletedAccountPreferenceEpoch, drainedEpoch)
                 if AccountService.shared.identity?.userId == ownerId {
                     // Reconcile against the relay so partial failures never leave stale UI.
                     await refreshAccountMutedSessions()
@@ -645,11 +669,12 @@ final class PushNotificationService: ObservableObject {
                 continue
             }
             applyAccountDeliveryPreferences(updated, ownerId: ownerId)
+            lastAccountPreferenceBatchSucceeded = true
+            lastCompletedAccountPreferenceEpoch = max(lastCompletedAccountPreferenceEpoch, drainedEpoch)
             if let queued = pendingAccountPreferencePatch {
                 applyOptimisticAccountPatch(queued, ownerId: ownerId)
             }
         }
-        return allSucceeded
     }
 
     private func applyOptimisticAccountPatch(_ patch: AccountAttentionAccountPatch, ownerId: String) {
