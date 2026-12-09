@@ -28,7 +28,10 @@ import {
   PushPinSlash,
   Sparkle,
   SquaresFour,
+  Stack,
   Stop,
+  Plus,
+  X,
   Tag,
   TextT,
   Trash,
@@ -77,6 +80,8 @@ import {
   MenuSubmenu,
 } from "../ui/MenuSubmenu";
 import { LaneActionsSubmenu } from "./LaneActionsSubmenu";
+import { WorkGroupGlyph } from "./WorkGroupUi";
+import type { SessionWorkGroup } from "../../../shared/workGroups";
 import { useSessionNotificationMute } from "../activity/useSessionNotificationMute";
 import { WorkManageLaneDialogHost } from "./WorkManageLaneDialogHost";
 import { OpenInSubmenu } from "../ui/OpenInSubmenu";
@@ -162,10 +167,18 @@ export type SessionContextMenuState = {
   session: TerminalSessionSummary;
   binding?: OpenProjectBinding | null;
   machineName?: string | null;
+  /** Owning foreign machine slot id when opened from another machine's slice. */
+  machineId?: string | null;
   openIn?: SessionContextMenuOpenIn | null;
   laneType?: LaneType | null;
   /** Why the board files this row under Waiting, when the opening surface knows it. */
   waitingReason?: WorkBoardWaitingReason | null;
+  /**
+   * Present when the row's machine cannot take live mutations right now
+   * (asleep, reconnecting, unavailable, or deleting its lane). The menu still
+   * opens with safe local actions (Copy session ID, Copy deep link, Pin, Open in web).
+   */
+  readOnlyReason?: string | null;
   /** Present only for a singleton lane's card (see the type above). */
   laneActions?: SessionContextMenuLaneActions | null;
   x: number;
@@ -222,6 +235,17 @@ type SessionContextMenuProps = {
   onCopySessionDeepLink?: (session: TerminalSessionSummary, binding?: OpenProjectBinding | null) => void;
   onOpenSessionInWeb?: (session: TerminalSessionSummary, binding?: OpenProjectBinding | null) => void;
   onTogglePinned?: (session: TerminalSessionSummary) => void;
+  /** Available workstream groups across machines for the Group submenu. */
+  workGroups?: readonly SessionWorkGroup[];
+  onAssignWorkGroup?: (
+    session: TerminalSessionSummary,
+    group: SessionWorkGroup | null,
+    binding?: OpenProjectBinding | null,
+  ) => void;
+  onCreateWorkGroupForSession?: (
+    session: TerminalSessionSummary,
+    binding?: OpenProjectBinding | null,
+  ) => void;
   /**
    * Move a row between the Work-board columns it can actually be in.
    *
@@ -342,6 +366,9 @@ function SessionContextMenuPanel({
   onCopySessionDeepLink,
   onOpenSessionInWeb,
   onTogglePinned,
+  workGroups = [],
+  onAssignWorkGroup,
+  onCreateWorkGroupForSession,
   onChangeStatus,
   statusWaitingReason,
   onOpenChatHandoff,
@@ -387,6 +414,7 @@ function SessionContextMenuPanel({
     laneActions = null,
     openIn = null,
     laneType = null,
+    readOnlyReason = null,
     x,
     y,
   } = menu;
@@ -426,8 +454,9 @@ function SessionContextMenuPanel({
   useEffect(() => {
     // Bail before the await when there is no automations surface at all, so a
     // window without it never schedules a state write it cannot answer.
-    // A chat still being set up has no rules yet, and its menu has no Auto handoff row.
-    if (!isChat || launchPending || !automationRulesReadable()) {
+    // A chat still being set up or on a read-only/unavailable machine has no
+    // live rules read yet, and its menu shows only safe local actions.
+    if (!isChat || launchPending || Boolean(readOnlyReason) || !automationRulesReadable()) {
       setScopedHandoffRules(null);
       return undefined;
     }
@@ -441,7 +470,7 @@ function SessionContextMenuPanel({
       setScopedHandoffRules(rules);
     });
     return () => { cancelled = true; };
-  }, [binding, isChat, launchPending, session.id]);
+  }, [binding, isChat, launchPending, readOnlyReason, session.id]);
   const canonicalPhase = sessionCanonicalUiState(session).phase;
   const isActivelyRunning = sessionIsMidFlight(session);
   // Snooze is a visibility overlay, so it is read from the shared snooze
@@ -806,6 +835,66 @@ function SessionContextMenuPanel({
     );
   }
 
+  if (readOnlyReason) {
+    // Pin writes to the owning runtime (`sessions.updateMeta`), so omit it while
+    // the computer is asleep/offline/reconnecting; keep only local/read-only actions.
+    const inGrid = Boolean(onRemoveFromGrid && (gridSessionIds ?? []).includes(session.id));
+    const hasTopItems = inGrid || Boolean(onOpenSessionInWeb);
+    return (
+      <ContextMenuSurface
+        menuRef={menuRef}
+        left={menuPosition.left}
+        top={menuPosition.top}
+        positioned={Boolean(clampedPosition)}
+        onClose={onClose}
+        className="min-w-[180px]"
+      >
+        <MenuSectionLabel>{readOnlyReason}</MenuSectionLabel>
+        {inGrid && onRemoveFromGrid ? (
+          <button
+            type="button"
+            className={MENU_ITEM_CLASS}
+            onClick={() => { onRemoveFromGrid(session); onClose(); }}
+          >
+            <MenuRowIcon icon={SquaresFour} />
+            Remove from grid
+          </button>
+        ) : null}
+        {onOpenSessionInWeb ? (
+          <button
+            type="button"
+            className={MENU_ITEM_CLASS}
+            onClick={() => { onOpenSessionInWeb(session, binding); onClose(); }}
+          >
+            <MenuRowIcon icon={Globe} />
+            Open in web
+          </button>
+        ) : null}
+        {hasTopItems ? <MenuSeparator /> : null}
+        <button
+          type="button"
+          data-testid="session-menu-copy-id"
+          className={MENU_ITEM_CLASS}
+          onClick={() => { onCopySessionId(session.id); onClose(); }}
+        >
+          <MenuRowIcon icon={Hash} />
+          Copy session ID
+        </button>
+        {onCopySessionDeepLink ? (
+          <button
+            type="button"
+            data-testid="session-menu-copy-deep-link"
+            className={MENU_ITEM_CLASS}
+            onClick={() => { onCopySessionDeepLink(session, binding); onClose(); }}
+          >
+            <MenuRowIcon icon={Link} />
+            Copy session deep link
+          </button>
+        ) : null}
+      </ContextMenuSurface>
+    );
+  }
+
   return (
     <ContextMenuSurface
       menuRef={menuRef}
@@ -921,6 +1010,64 @@ function SessionContextMenuPanel({
         >
           {statusMenuContent}
         </MenuSubmenu>
+
+        {onAssignWorkGroup || onCreateWorkGroupForSession ? (
+          <MenuSubmenu
+            label="Workstream group"
+            hint={session.workGroup?.name}
+            icon={<MenuRowIcon icon={Stack} />}
+            className={MENU_ITEM_CLASS}
+            data-testid="session-menu-work-group"
+          >
+            {workGroups.map((group) => {
+              const inGroup = session.workGroup?.id === group.id;
+              return (
+                <button
+                  key={group.id}
+                  type="button"
+                  className={MENU_ITEM_CLASS}
+                  onClick={() => {
+                    onAssignWorkGroup?.(session, inGroup ? null : group, binding);
+                    onClose();
+                  }}
+                >
+                  <WorkGroupGlyph icon={group.icon} color={group.color} size={13} />
+                  <span className="min-w-0 flex-1 truncate">{group.name}</span>
+                  {inGroup ? <Check size={11} weight="bold" className="ml-auto shrink-0 text-[var(--color-accent)]" /> : null}
+                </button>
+              );
+            })}
+            {workGroups.length > 0 ? <MenuSeparator /> : null}
+            {onCreateWorkGroupForSession ? (
+              <button
+                type="button"
+                className={MENU_ITEM_CLASS}
+                data-testid="session-menu-work-group-new"
+                onClick={() => {
+                  onCreateWorkGroupForSession(session, binding);
+                  onClose();
+                }}
+              >
+                <MenuRowIcon icon={Plus} />
+                New group…
+              </button>
+            ) : null}
+            {session.workGroup && onAssignWorkGroup ? (
+              <button
+                type="button"
+                className={MENU_ITEM_CLASS}
+                data-testid="session-menu-work-group-remove"
+                onClick={() => {
+                  onAssignWorkGroup(session, null, binding);
+                  onClose();
+                }}
+              >
+                <MenuRowIcon icon={X} />
+                Remove from group
+              </button>
+            ) : null}
+          </MenuSubmenu>
+        ) : null}
 
         {/* Handoff. One submenu, the same three destinations the Chat actions →
             Handoff tab offers: a fresh chat here, one of your other machines, or

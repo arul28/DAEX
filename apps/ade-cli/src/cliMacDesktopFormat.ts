@@ -564,7 +564,8 @@ export function formatMacDesktopSetup(value: unknown): string {
   const result = isRecord(value) ? value : {};
   const message = asString(result.message)
     ?? (result.needsUser === true ? "Setup needs a step only the user can do." : "Setup finished.");
-  const command = asString(result.command)?.trim();
+  // Once the install ran, the command is history, not a next step.
+  const command = result.installed === true ? null : asString(result.command)?.trim();
   return command ? `${message}\n\ninstall with  ${command}` : message;
 }
 

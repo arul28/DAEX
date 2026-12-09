@@ -7,7 +7,7 @@ import { originUrlForBinding } from "../lanes/laneMachines";
 import { useLocalDeviceId } from "./botHome";
 
 /** The open project as a scout's project note names it; null until it can be named. */
-function useOpenProjectNote(): BotProjectNote {
+export function useOpenProjectNote(): BotProjectNote {
   const origin = useAppStore((s) => originUrlForBinding(s.projectBinding));
   const name = useAppStore((s) => s.project?.displayName ?? "");
   const targetId = useAppStore((s) => (s.projectBinding?.kind === "remote" ? s.projectBinding.targetId : null));

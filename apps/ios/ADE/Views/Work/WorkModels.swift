@@ -298,6 +298,24 @@ struct WorkAgentCardModel: Hashable {
   var allowForChatLabel: String? = nil
   /// `approve`: the subject's short form (the masked command, the file, the tool).
   var subjectLabel: String? = nil
+  /// `approve`: the provider's other choices (ACP's reject always, Copilot's
+  /// whole-site allow, Muse's and Droid's own). Nil from an older host, whose
+  /// approvals with choices stay on the question card.
+  var choices: [WorkAgentCardChoice]? = nil
+  /// `approve`: where a choice's value goes back (`answers[choiceQuestionId]`).
+  var choiceQuestionId: String? = nil
+  /// `approve`: Deny can carry a typed reason (sent as `responseText`).
+  var denyNote: Bool = false
+  /// `false` when no provider option fits a plain Allow (Droid's spec
+  /// choices): the strip draws only the choices and Deny.
+  var allow: Bool = true
+}
+
+/// One of an approval's own choices (`AgentCardApproveChoice` in agentCard.ts).
+struct WorkAgentCardChoice: Hashable {
+  let label: String
+  let value: String
+  let decision: AgentChatApprovalDecision
 }
 
 /// `AGENT_CARD_LABELS` in `apps/desktop/src/shared/agentCard.ts`.
@@ -312,6 +330,8 @@ enum WorkAgentCardLabels {
   static func linkHeadline(_ asker: String) -> String { "\(asker) wants you to sign in" }
   static let notNow = "Not now"
   static let deny = "Deny"
+  static let denyWithNote = "Add a reason to Deny"
+  static let denyNotePlaceholder = "Why not? The agent reads this."
   static let allow = "Allow"
   static let allowCommandForChat = "Allow this command for this chat"
   static func allowToolForChat(_ tool: String) -> String { "Allow \(tool) for this chat" }
@@ -336,7 +356,6 @@ enum WorkAgentCardLabels {
   static let answeredElsewhere = "Answered elsewhere"
   static func waking(_ machine: String) -> String { "Waking \(machine)…" }
   static let endedOnRestart = "This request ended when \(Brand.name) restarted"
-  static let stillWaitingOnYou = "Still waiting on you"
 }
 
 struct WorkPendingQuestionOption: Hashable {
@@ -501,10 +520,23 @@ enum WorkQuestionAnswerBuilder {
 ///   droid/factory → "Droid", opencode → "OpenCode", pi → "Pi", else Title-case the source.
 /// Distinct from `providerLabel(_:)` (which says "Anthropic" / "Cursor Composer"
 /// / "OpenAI") so the question/plan header verbs read with the short brand name.
+/// The provider a card names (desktop `cardAskerFamily`). Every ACP agent
+/// (Grok, Qwen, Kimi, Devin, Antigravity) raises its cards under the one
+/// source "acp", so for those the chat's own provider is the agent that asked.
+func workCardAskerProvider(source: String?, fallbackProvider: String?) -> String? {
+  let raw = source?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+  let fallback = fallbackProvider?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+  if raw.isEmpty || (raw.lowercased() == "acp" && !fallback.isEmpty) {
+    return fallback.isEmpty ? nil : fallback
+  }
+  return raw
+}
+
 func workChatSurfaceProviderName(_ source: String?) -> String {
   let raw = (source ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
   guard !raw.isEmpty else { return "Agent" }
   switch raw {
+  case "acp": return "Agent"
   case "claude", "anthropic": return "Claude"
   case "codex", "openai": return "Codex"
   case "cursor": return "Cursor"
@@ -560,9 +592,7 @@ func workChatPendingInputHeaderVerb(
   kind: String,
   blocking: Bool = true
 ) -> String {
-  let rawSource = source?.trimmingCharacters(in: .whitespacesAndNewlines)
-  let provider = rawSource?.isEmpty == false ? rawSource : fallbackProvider
-  let name = workChatSurfaceProviderName(provider)
+  let name = workChatSurfaceProviderName(workCardAskerProvider(source: source, fallbackProvider: fallbackProvider))
   if kind == "plan_approval" { return "\(name) · \(WorkAgentCardLabels.planHeadline)" }
   if !blocking { return "\(name) has a question" }
   return "\(name) asks"
@@ -1238,6 +1268,9 @@ struct WorkCodexStallContext: Hashable {
   var provider: String? = nil
   var recoveryCount: Int = 0
   var providerNeutral: Bool = false
+  /// Set on a Resume offer (`turn_resumable`): why the turn stopped
+  /// (`stopped`, `failed`, `worker_exit`). Nil on a quiet card.
+  var resumableReason: String? = nil
 }
 
 struct WorkUserMessageResolution: Equatable {
@@ -1255,6 +1288,8 @@ struct WorkCodexRecoveryReceipt: Hashable {
   var provider: String? = nil
   var recoveryCount: Int = 0
   var providerNeutral: Bool = false
+  /// The host's words for this step (why it failed), when a card shows it.
+  var message: String? = nil
 }
 
 struct WorkCommandCardModel: Identifiable, Hashable {
@@ -2337,7 +2372,12 @@ struct WorkEventCardModel: Identifiable, Hashable {
   let recoveryTurnId: String?
   let recoverySessionId: String?
   let recoveryContext: WorkCodexStallContext?
-  let recoveryReceipt: WorkCodexRecoveryReceipt?
+  /// On a turn-health card: the progress of the action taken on it
+  /// (`recovering`, `failed`), so the card shows it in place.
+  var recoveryReceipt: WorkCodexRecoveryReceipt?
+  /// A quiet card whose own turn already ended in this transcript: its
+  /// actions no longer apply (desktop `turnEnded`).
+  var recoveryTurnEnded = false
   /// Aggregated, low-noise diagnostics disclosed from "Turn details" instead
   /// of rendering each routine moderation or optional integration event.
   let diagnosticModerationChecks: Int
@@ -2750,6 +2790,9 @@ struct WorkChatEnvelope: Identifiable, Equatable {
   /// byte offset (`AgentChatEventEnvelope.omittedRowOffset`). Part of `id` and
   /// of the merge key, so two stand-ins that read the same both stay.
   var omittedRowOffset: Int?
+  /// Display-only neighbor sequence anchor copied from `AgentChatEventEnvelope`
+  /// so omitted-history warnings stay beside their missing row in strict weak order.
+  var omittedRowAnchorSequence: Int? = nil
   /// Set on an `error` whose `errorInfo.agentCli` says the chat's agent is
   /// signed out (category `unauthenticated`): the agent id, e.g. `claude`.
   /// The event keeps only the presented text; the sign-in card reads this.

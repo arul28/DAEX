@@ -89,6 +89,7 @@ const LocationPage = React.lazy(() => import("./location/LocationPage").then((m)
 const IntegrationsHome = React.lazy(() => import("./integrations/IntegrationsHome").then((m) => ({ default: m.IntegrationsHome })));
 const ComposioAppPage = React.lazy(() => import("./integrations/ComposioAppPage").then((m) => ({ default: m.ComposioAppPage })));
 const VendorMcpAppPageById = React.lazy(() => import("./integrations/VendorMcpAppPage").then((m) => ({ default: m.VendorMcpAppPageById })));
+const CustomMcpAppPage = React.lazy(() => import("./integrations/CustomMcpAppPage").then((m) => ({ default: m.CustomMcpAppPage })));
 const MacAppDetailPage = React.lazy(() => import("./integrations/MacAppDetailPage").then((m) => ({ default: m.MacAppDetailPage })));
 const UnifiedGitHubPage = React.lazy(() => import("./integrations/UnifiedBuiltInPages").then((m) => ({ default: m.UnifiedGitHubPage })));
 const UnifiedProjectTrackerPage = React.lazy(() => import("./integrations/UnifiedBuiltInPages").then((m) => ({ default: m.UnifiedProjectTrackerPage })));
@@ -253,6 +254,7 @@ function AgentsTabContent() {
 const MAC_PAGE_PREFIX = "mac-";
 const COMPOSIO_PAGE_PREFIX = "app-";
 const VENDOR_PAGE_PREFIX = "vendor-";
+const CUSTOM_PAGE_PREFIX = "custom-";
 
 function isMacAppPageId(value: string | null | undefined): value is `mac-${MacAppId}` {
   if (!value || !value.startsWith(MAC_PAGE_PREFIX)) return false;
@@ -268,6 +270,10 @@ const VENDOR_MCP_IDS: ReadonlySet<string> = new Set(MCP_CATALOGUE_SETTINGS_INDEX
 function isVendorMcpPageId(value: string | null | undefined): value is `vendor-${string}` {
   if (!value || !value.startsWith(VENDOR_PAGE_PREFIX) || value.length <= VENDOR_PAGE_PREFIX.length) return false;
   return VENDOR_MCP_IDS.has(value.slice(VENDOR_PAGE_PREFIX.length));
+}
+
+function isCustomMcpPageId(value: string | null | undefined): value is `custom-${string}` {
+  return Boolean(value && value.startsWith(CUSTOM_PAGE_PREFIX) && value.length > CUSTOM_PAGE_PREFIX.length);
 }
 
 function IntegrationRoute({ onBack, children }: { onBack: () => void; children: React.ReactNode }) {
@@ -290,13 +296,14 @@ function isIntegrationsPageId(value: string | null | undefined): value is Integr
     || isMacAppPageId(value)
     || isComposioAppPageId(value)
     || isVendorMcpPageId(value)
+    || isCustomMcpPageId(value)
   );
 }
 
 /**
  * The Integrations page a settings anchor or `#hash` deeplink belongs to:
- * exact app anchors (`app-<slug>`, `vendor-<id>`, `mac-<id>`), integration
- * anchors (`github-connection`, `jira-projects`, `#github`), and `mcp`.
+ * exact app anchors (`app-<slug>`, `vendor-<id>`, `custom-<name>`, `mac-<id>`),
+ * integration anchors (`github-connection`, `jira-projects`, `#github`), and `mcp`.
  */
 export function integrationPageForAnchor(anchorOrHash: string): IntegrationsPageId | null {
   const decoded = decodeSettingsHash(anchorOrHash);
@@ -318,8 +325,14 @@ export function openIntegrationFromUrl(searchParams: URLSearchParams, hash: stri
     if (entry) return `vendor-${entry[0]}`;
     return null;
   }
-  const param = searchParams.get("integration")?.trim().toLowerCase();
-  return integrationPageForAnchor(hash) ?? (isIntegrationsPageId(param) ? param : null);
+  const fromHash = integrationPageForAnchor(hash);
+  if (fromHash) return fromHash;
+  const rawParam = searchParams.get("integration")?.trim() ?? "";
+  if (/^custom-.+/i.test(rawParam)) {
+    return `${CUSTOM_PAGE_PREFIX}${rawParam.slice(CUSTOM_PAGE_PREFIX.length)}`;
+  }
+  const param = rawParam.toLowerCase();
+  return isIntegrationsPageId(param) ? param : null;
 }
 
 /**
@@ -377,6 +390,20 @@ function IntegrationsTabContent({
     }
   }
 
+  if (requested && isCustomMcpPageId(requested)) {
+    return (
+      <IntegrationRoute onBack={onBack}>
+        <CustomMcpAppPage
+          serverName={requested.slice(CUSTOM_PAGE_PREFIX.length)}
+          registry={registry}
+          scopes={scopes}
+          onRemoved={onBack}
+          onOpenAllMcp={() => open("mcp")}
+        />
+      </IntegrationRoute>
+    );
+  }
+
   if (requested && isMacAppPageId(requested)) {
     return (
       <IntegrationRoute onBack={onBack}>
@@ -395,7 +422,10 @@ function IntegrationsTabContent({
     return (
       <IntegrationRoute onBack={onBack}>
         <WebSettingsSection entryIds={entryIds}>
-          {builtInSection.render({ standalone })}
+          {builtInSection.render({
+            standalone,
+            mcp: { registry, scopes, onOpenServer: open },
+          })}
         </WebSettingsSection>
       </IntegrationRoute>
     );
@@ -448,7 +478,14 @@ function WebAiAccountsPage() {
  */
 type TabSection = {
   entryIds: readonly string[] | "tab";
-  render: (ctx?: { standalone?: boolean }) => React.ReactNode;
+  render: (ctx?: {
+    standalone?: boolean;
+    mcp?: {
+      registry: ReturnType<typeof useMcpRegistry>;
+      scopes: ReturnType<typeof useIntegrationScopes>;
+      onOpenServer: (page: IntegrationsPageId) => void;
+    };
+  }) => React.ReactNode;
   /** For pages under Machines: how the section reaches its machine. */
   machine?: MachineSectionKind;
   /**
@@ -706,7 +743,12 @@ const TAB_SECTIONS: Partial<Record<SettingsTabId, readonly TabSection[]>> = {
     { entryIds: ["integrations.github", "integrations.github-issues-top-bar"], render: () => <UnifiedGitHubPage />, title: "GitHub", group: "github" },
     { entryIds: ["integrations.linear", "integrations.linear-top-bar"], render: (ctx) => <UnifiedProjectTrackerPage kind="linear" standalone={ctx?.standalone ?? false} />, title: "Linear", group: "linear" },
     { entryIds: ["integrations.jira", "integrations.jira-projects", "integrations.jira-top-bar"], render: (ctx) => <UnifiedProjectTrackerPage kind="jira" standalone={ctx?.standalone ?? false} />, title: "Jira", group: "jira" },
-    { entryIds: ["mcp.servers", "mcp.found"], render: () => <McpServersSection />, title: "MCP servers", group: "mcp" },
+    {
+      entryIds: ["mcp.servers", "mcp.found"],
+      render: (ctx) => (ctx?.mcp ? <McpServersSection {...ctx.mcp} /> : null),
+      title: "MCP servers",
+      group: "mcp",
+    },
   ],
   // Account-wide: the plan, hours and computers are the account's, so the page
   // asks this desktop's own main process with no pin and carries no machine kind.

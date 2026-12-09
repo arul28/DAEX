@@ -23,6 +23,7 @@ import type { BuiltInBrowserSaveLoginOffer } from "../shared/types/builtInBrowse
 import type { AccountProjectChangeResult, AccountProjectListResult } from "../shared/accountProject";
 import type { SavedWindowRepositoryTabs } from "../shared/windowRepositoryTabs";
 import type { ProjectDisplayNames, ProjectDisplayNameSetArgs, ProjectDisplayNameSetResult } from "../shared/types/projectDisplayName";
+import type { SessionWorkGroup, WorkGroupSummary } from "../shared/workGroups";
 import type { RemoteWorkCopyListing } from "../shared/types/remoteWork";
 import type { MachineAddress, MachineConnectOptions, MachineConnectResult } from "../shared/machineAddress";
 import type { LaneComputer, LaneFollowResult, LaneMovedEvent } from "../shared/laneComputer";
@@ -47,7 +48,7 @@ import type {
   LaneShareUpdateRightsResult,
 } from "../shared/types/laneShare";
 import type { ProviderLoginProvider, ProviderLoginStatus as ProviderLoginSyncStatus } from "../shared/types/providerLogins";
-import type { WhereScope } from "../shared/whereScope";
+import type { ProjectsScope, WhereScope } from "../shared/whereScope";
 import type {
   PasswordImportResult,
   PasswordItemSummary,
@@ -363,6 +364,9 @@ import type {
   ProviderInstanceRemoveResult,
   ProviderInstanceSetAccentArgs,
   ProviderInstanceDismissReplacedArgs,
+  ProviderInstanceRemoveOwnLoginArgs,
+  ProviderInstanceRemoveOwnLoginResult,
+  ProviderInstanceRestoreOwnLoginArgs,
   ProviderLoginRefArgs,
   ProviderLoginStartArgs,
   ProviderLoginStatus,
@@ -768,6 +772,8 @@ import type {
   PrFile,
   PrCommit,
   PrActionRun,
+  BranchRunsResult,
+  GetBranchRunsArgs,
   PrActivityEvent,
   PrWorkflowGraph,
   GetPrWorkflowGraphArgs,
@@ -1165,6 +1171,8 @@ import type {
   GithubContributionCalendar,
   GetAdeUsageStatsArgs,
   GetAdeUsageCostBreakdownArgs,
+  GetTurnUsageSummaryArgs,
+  AdeTurnUsageLedgerSummary,
   GetAdeUsageModelDetailArgs,
   SetAdeUsageModelPriceArgs,
   AdeUsageCostBreakdown,
@@ -8764,6 +8772,16 @@ const adeBridge = {
       callPinnedOrBoundRuntimeActionOr<{ catalog: UserModelCatalog } | null>(
         pin, "usage", "getModelCatalog", { args }, async () => null,
       ),
+    // Where a provider's tokens went: the ledger grouped by chat, provider,
+    // or model, plus each computer's share. No local IPC: the ledger lives in
+    // the runtime, so without one there is nothing to read.
+    getTurnUsageSummary: async (
+      args: GetTurnUsageSummaryArgs = {},
+      pin?: OpenProjectBinding | null,
+    ): Promise<AdeTurnUsageLedgerSummary | null> =>
+      callPinnedOrBoundRuntimeActionOr<AdeTurnUsageLedgerSummary | null>(
+        pin, "usage", "getTurnUsageSummary", { args }, async () => null,
+      ),
     // Machine-level (this computer's `gh` login), so main answers it directly.
     getGithubContributions: async (): Promise<GithubContributionCalendar | null> =>
       ipcRenderer.invoke(IPC.usageGetGithubContributions),
@@ -9868,6 +9886,60 @@ const adeBridge = {
         () => ipcRenderer.invoke(IPC.sessionsSetSettleOverride, args),
       );
       return sessionLifecycleApplied(result);
+    },
+    setWorkGroup: async (
+      sessionId: string,
+      group: SessionWorkGroup | null,
+      pin?: OpenProjectBinding | null,
+    ): Promise<boolean> => {
+      const args = { sessionId, group };
+      const result = await callPinnedOrBoundRuntimeActionOr<unknown>(
+        pin,
+        "session",
+        "setWorkGroup",
+        { args },
+        () => ipcRenderer.invoke(IPC.sessionsSetWorkGroup, args),
+      );
+      return sessionLifecycleApplied(result);
+    },
+    updateWorkGroup: async (
+      groupId: string,
+      patch: { name?: string | null; icon?: string | null; color?: string | null },
+      pin?: OpenProjectBinding | null,
+    ): Promise<{ updated: number; group: SessionWorkGroup | null }> => {
+      const args = { groupId, ...patch };
+      return callPinnedOrBoundRuntimeActionOr<{ updated: number; group: SessionWorkGroup | null }>(
+        pin,
+        "session",
+        "updateWorkGroup",
+        { args },
+        () => ipcRenderer.invoke(IPC.sessionsUpdateWorkGroup, args),
+      );
+    },
+    dissolveWorkGroup: async (
+      groupId: string,
+      pin?: OpenProjectBinding | null,
+    ): Promise<number> => {
+      const args = { groupId };
+      const result = await callPinnedOrBoundRuntimeActionOr<number | { updated?: number }>(
+        pin,
+        "session",
+        "dissolveWorkGroup",
+        { args },
+        () => ipcRenderer.invoke(IPC.sessionsDissolveWorkGroup, args),
+      );
+      return typeof result === "number" ? result : (result?.updated ?? 0);
+    },
+    listWorkGroups: async (
+      pin?: OpenProjectBinding | null,
+    ): Promise<WorkGroupSummary[]> => {
+      return callPinnedOrBoundRuntimeActionOr<WorkGroupSummary[]>(
+        pin,
+        "session",
+        "listWorkGroups",
+        { args: {} },
+        () => ipcRenderer.invoke(IPC.sessionsListWorkGroups),
+      );
     },
     /**
      * Move a chat between Work-board columns. Resolves with the move id and the
@@ -13944,6 +14016,28 @@ const adeBridge = {
         { args: { ...args } },
         () => ipcRenderer.invoke(IPC.providerInstancesDismissReplaced, args),
       ).then(normalizeProviderInstanceResult),
+    removeOwnLogin: async (
+      args: ProviderInstanceRemoveOwnLoginArgs,
+      pin?: OpenProjectBinding | null,
+    ): Promise<ProviderInstanceRemoveOwnLoginResult> =>
+      callPinnedOrBoundRuntimeActionOr<ProviderInstanceRemoveOwnLoginResult>(
+        pin,
+        "provider_instances",
+        "removeOwnLogin",
+        { args: { ...args } },
+        () => ipcRenderer.invoke(IPC.providerInstancesRemoveOwnLogin, args),
+      ),
+    restoreOwnLogin: async (
+      args: ProviderInstanceRestoreOwnLoginArgs,
+      pin?: OpenProjectBinding | null,
+    ): Promise<ProviderInstance[]> =>
+      callPinnedOrBoundRuntimeActionOr<ProviderInstance[] | { instances: ProviderInstance[] }>(
+        pin,
+        "provider_instances",
+        "restoreOwnLogin",
+        { args: { ...args } },
+        () => ipcRenderer.invoke(IPC.providerInstancesRestoreOwnLogin, args),
+      ).then((result) => (Array.isArray(result) ? result : result.instances)),
     getSettings: async (
       args: ProviderInstanceGetSettingsArgs,
       pin?: OpenProjectBinding | null,
@@ -15846,15 +15940,17 @@ const adeBridge = {
     /** A real handshake with each HTTP / SSE server that is on; `force` skips the five-minute reuse. */
     connections: (args: { names: string[]; force?: boolean }): Promise<McpRegistryResult<McpRegistryConnections>> =>
       ipcRenderer.invoke(IPC.mcpRegistryConnections, args),
-    setSecret: (args: McpRegistrySecretRef & { value: string }): Promise<McpRegistryResult<null>> =>
+    setSecret: (args: McpRegistrySecretRef & { value: string; where?: WhereScope | null }): Promise<McpRegistryResult<null>> =>
       ipcRenderer.invoke(IPC.mcpRegistrySetSecret, args),
     removeSecret: (args: McpRegistrySecretRef): Promise<McpRegistryResult<null>> =>
       ipcRenderer.invoke(IPC.mcpRegistryRemoveSecret, args),
+    syncWhere: (args: { server: string; where: WhereScope | null }): Promise<McpRegistryResult<null>> =>
+      ipcRenderer.invoke(IPC.mcpRegistrySyncWhere, args),
     pruneSecrets: (args: { server: string; keep: McpRegistryServer | null }): Promise<McpRegistryResult<null>> =>
       ipcRenderer.invoke(IPC.mcpRegistryPruneSecrets, args),
     scan: (args: { projectRoot: string | null }): Promise<McpRegistryScan> =>
       ipcRenderer.invoke(IPC.mcpRegistryScan, args),
-    import: (args: { name: string; projectRoot: string | null }): Promise<McpRegistryImportResult> =>
+    import: (args: { name: string; projectRoot: string | null; where?: WhereScope | null; projects?: ProjectsScope | null }): Promise<McpRegistryImportResult> =>
       ipcRenderer.invoke(IPC.mcpRegistryImport, args),
     signIn: (args: { server: McpRegistryServer }): Promise<McpRegistrySignInResult> =>
       ipcRenderer.invoke(IPC.mcpRegistrySignIn, args),
@@ -16315,6 +16411,10 @@ const adeBridge = {
     getActionRunsByGithub: async (coords: PrGithubCoords, pin?: OpenProjectBinding | null): Promise<PrActionRun[]> =>
       callPrReadRuntimeActionOr(pin, "getActionRunsByGithub", { arg: coords }, () =>
         ipcRenderer.invoke(IPC.prsGetActionRunsByGithub, coords),
+      ),
+    getBranchRuns: async (args: GetBranchRunsArgs | undefined, pin?: OpenProjectBinding | null): Promise<BranchRunsResult> =>
+      callPrReadRuntimeActionOr(pin, "getBranchRuns", { arg: args ?? {} }, () =>
+        ipcRenderer.invoke(IPC.prsGetBranchRuns, args ?? {}),
       ),
     getActivityByGithub: async (coords: PrGithubCoords, pin?: OpenProjectBinding | null): Promise<PrActivityEvent[]> =>
       callPrReadRuntimeActionOr(pin, "getActivityByGithub", { arg: coords }, () =>

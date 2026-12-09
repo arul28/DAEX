@@ -89,6 +89,25 @@ function heldBySignIn(open: readonly CloudChatQueuedMessage[], index: number): b
 }
 
 /**
+ * Shared wake/connect status label used by both `cloudQueueWaitLine` and
+ * `AgentChatPane`'s waking indicator. Returns null for the default Linux
+ * "Waking the computer…" label.
+ */
+export function cloudWakeWaitLabel(state: {
+  connected: boolean;
+  computerUpdating?: boolean;
+  computerAwake?: boolean;
+  isMac?: boolean;
+  agentLabel: string;
+}): string | null {
+  if (state.connected) return `Starting ${state.agentLabel}…`;
+  if (state.computerUpdating) return "Updating and waking the computer…";
+  if (state.computerAwake) return "Computer is awake · connecting…";
+  if (state.isMac) return "Starting the Mac…";
+  return null;
+}
+
+/**
  * What the working line says while queued messages wait, and since when (the
  * oldest). Null while none waits, or while a sign-in holds the chat (one
  * message waits for it, and every later one behind it): that needs the
@@ -103,6 +122,12 @@ export function cloudQueueWaitLine(
     wake: CloudWakeOutcome["state"] | null | undefined;
     /** The computer wakes for a queued message (`useAdeCloudChatQueue().waking`). */
     waking: boolean;
+    /** The computer already reports `running` (matches the header popover's "Awake"). */
+    computerAwake?: boolean;
+    /** The computer is updating its image as part of waking. */
+    computerUpdating?: boolean;
+    /** A DAEX Cloud Mac starts rather than wakes. */
+    isMac?: boolean;
     /** The chat's connection to its computer is up again. */
     connected: boolean;
     agentLabel: string;
@@ -115,6 +140,16 @@ export function cloudQueueWaitLine(
   else if (state.laneChange === "resize") label = "Changing the computer's size…";
   else if (state.wake === "launching" || open.some((message) => message.launchId)) label = "Starting a new computer…";
   else if (state.connected || open.some((message) => message.state === "sending" || message.state === "delivered")) label = `Starting ${state.agentLabel}…`;
-  else label = state.waking ? null : "Waiting for the computer…";
+  else if (state.computerUpdating || state.computerAwake || state.waking) {
+    label = cloudWakeWaitLabel({
+      connected: false,
+      computerUpdating: state.computerUpdating,
+      computerAwake: state.computerAwake,
+      isMac: state.isMac,
+      agentLabel: state.agentLabel,
+    });
+  } else {
+    label = "Waiting for the computer…";
+  }
   return { sinceMs, label };
 }

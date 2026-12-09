@@ -36,6 +36,12 @@ import {
   isCloudRefusalCode,
   type CloudSponsoredIndexAnswer,
   type CloudSponsoredIndexRequest,
+  CLOUD_SURVEY_REWARD_REASONS,
+  CLOUD_SURVEY_REWARD_STATUSES,
+  type CloudSurveyRewardReason,
+  type CloudSurveyRewardRequest,
+  type CloudSurveyRewardResult,
+  type CloudSurveyRewardStatus,
 } from "../../../../../account-directory/src/cloud/contract";
 import {
   CLOUD_ACCESS_REFUSED,
@@ -634,6 +640,27 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       const referral = readCloudReferralSummary(body?.referral);
       if (body?.result !== "accepted" || !referral) throw new CloudProviderError(BAD_RESPONSE, "bad_response", 200);
       return { result: "accepted", rewarded: body.rewarded === true, referral };
+    },
+
+    async claimSurveyReward(input: CloudSurveyRewardRequest): Promise<CloudSurveyRewardResult> {
+      const body = record(await request("POST", CLOUD_PATHS.surveysReward, { body: input, timeoutMs: 8_000 }));
+      const rawStatus = body?.status;
+      const status = typeof rawStatus === "string"
+        && (CLOUD_SURVEY_REWARD_STATUSES as readonly string[]).includes(rawStatus)
+        ? rawStatus as CloudSurveyRewardStatus
+        : null;
+      if (!status) {
+        throw new CloudProviderError(BAD_RESPONSE, "bad_response", 200);
+      }
+      if (status === "granted") bumpSharedCloudWriteEpoch();
+      const milli = typeof body?.milli === "number" && Number.isFinite(body.milli) ? body.milli : 0;
+      const hours = typeof body?.hours === "number" && Number.isFinite(body.hours) ? body.hours : milli / 1_000;
+      const rawReason = body?.reason;
+      const reason = typeof rawReason === "string"
+        && (CLOUD_SURVEY_REWARD_REASONS as readonly string[]).includes(rawReason)
+        ? rawReason as CloudSurveyRewardReason
+        : undefined;
+      return { status, milli, hours, ...(reason ? { reason } : {}) };
     },
 
     async listSavedChats(args): Promise<CloudSavedChatList> {

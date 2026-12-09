@@ -169,6 +169,7 @@ import { getSharedRuntimeCatalog, runtimeCatalogScopeNeedsRefresh } from "../sha
 import { useRuntimeCatalogVersion } from "../shared/ModelPicker/useRuntimeCatalogVersion";
 import { DEFAULT_RUNTIME_CATALOG_SCOPE } from "../shared/ModelPicker/runtimeCatalogCache";
 import { ReasoningEffortPicker } from "../shared/ModelPicker/ReasoningEffortPicker";
+import { copilotContextTierLabel, toggledCopilotContextTier } from "../shared/ModelPicker/modelFacts";
 import {
   addUltrathinkKeyword,
   hasUltrathinkKeyword,
@@ -2639,6 +2640,7 @@ function AgentChatComposerImpl({
   builtInBrowserContextItems = [],
   modelSelectionLocked = false,
   effortSelectionLocked,
+  contextTierSelectionLocked,
   modelPickerOpenRequestKey,
   onModelPickerOpenRequestHandled,
   onOpenModelPickerRequest,
@@ -2964,6 +2966,11 @@ function AgentChatComposerImpl({
   modelSelectionLocked?: boolean;
   /** Effort's own lock; defaults to the model lock. A running turn locks the model, not effort. */
   effortSelectionLocked?: boolean;
+  /**
+   * Copilot's context window has its own lock, like effort: a running turn
+   * locks the model, not the window (Copilot applies it from the next turn).
+   */
+  contextTierSelectionLocked?: boolean;
   modelPickerOpenRequestKey?: number;
   onModelPickerOpenRequestHandled?: () => void;
   /** Open the model picker from outside the control (a quick slot). */
@@ -8559,6 +8566,25 @@ function AgentChatComposerImpl({
     // The tick: the runtime catalog for this machine loaded or changed.
     // eslint-disable-next-line react-hooks/exhaustive-deps -- the revision is the catalog's arrival
   }, [modelCatalogScopeKey, modelId, runtimeCatalogTick]);
+  // While a turn runs the model picker (which holds the context chip) is
+  // locked, but Copilot's window is not: it shows beside the picker then.
+  const liveContextTier = useMemo(() => (
+    turnActive
+    && modelSelectionLocked
+    && contextTierSelectionLocked === false
+    && hintContextChoice
+    && onCopilotContextTierChange
+    && modelId
+      ? {
+          displayName: hintContextChoice.displayName,
+          tier: copilotContextTier ?? "default",
+          label: copilotContextTierLabel(copilotContextTier ?? "default", {
+            contextWindow: hintContextChoice.defaultWindow,
+            longContextWindow: hintContextChoice.longWindow,
+          }),
+        }
+      : null
+  ), [contextTierSelectionLocked, copilotContextTier, hintContextChoice, modelId, modelSelectionLocked, onCopilotContextTierChange, turnActive]);
   const modelHint = useComposerModelHint({
     draft,
     attachments,
@@ -9002,7 +9028,7 @@ function AgentChatComposerImpl({
   // the same one derived here for a host too old to send it.
   const pendingAgentCard = !pendingInput || pendingInput.kind === "plan_approval"
     ? null
-    : agentCardForRequest(pendingInput) ?? fallbackAgentCard(pendingInput);
+    : agentCardForRequest(pendingInput, sessionProvider) ?? fallbackAgentCard(pendingInput);
 
   // The composer renders on every keystroke (the draft is a prop). Everything
   // below reads no draft text, or only a fact about it, so each block keeps its
@@ -9367,6 +9393,28 @@ function AgentChatComposerImpl({
             {...(onCopilotContextTierChange ? { onCopilotContextTierChange } : {})}
           />
           </PaneTooltip>
+          {liveContextTier ? (
+            <SmartTooltip content={{
+              label: "Context window",
+              description: `${liveContextTier.label} now. A change applies from the next turn; long context may cost more.`,
+            }}>
+              <button
+                type="button"
+                data-composer-context-tier="true"
+                aria-label={`Context window for ${liveContextTier.displayName}`}
+                aria-pressed={liveContextTier.tier === "long_context"}
+                onClick={() => onCopilotContextTierChange?.(modelId, toggledCopilotContextTier(liveContextTier.tier))}
+                className={cn(
+                  COMPOSER_PERMISSION_TRIGGER_CLASS,
+                  "font-medium",
+                  // The footer draws its controls as plain text, so "on" is the color.
+                  liveContextTier.tier === "long_context" && "text-violet-300",
+                )}
+              >
+                {liveContextTier.label} context
+              </button>
+            </SmartTooltip>
+          ) : null}
           <ReasoningEffortPicker
             modelId={reasoningModelId}
             reasoningTiers={reasoningTiers}
@@ -9412,7 +9460,7 @@ function AgentChatComposerImpl({
         />
       ) : null}
     </div>
-  ), [activeHarnessPreset, activeHarnessPresetId, adeCloudLane, allowCliOnlyModels, availableModelIds, composerMachineName, constrainModelSelection, copilotAutoTier, copilotAutoTierPending, copilotContextTier, cursorAvailabilityMode, cursorCloudServiceTier, cursorCloudSessionActive, cursorRuntime, daybreakControl, effectiveFastTier, effortSelectionLocked, fastModeActive, fastModeAllowed, fastModeSupported, fastModeUnavailableReason, fastTier, fixedModelLabel, handleReasoningEffortPickerChange, hideModelControls, laneMove, modelAccessory, listsHarnessPresets, machineChipAction, modelCatalogScopeKey, modelEmptyLabel, modelHint.chip, modelId, modelPickerOpenRequestKey, modelRuntimePin, modelSelectionLocked, nativeControlPanel, offersAdeFreeModels, adeFreeModelsBlockedInChat, openCodeAssumed, onCopilotAutoTierChange, onCopilotContextTierChange, onCursorCloudServiceTierChange, onFastModeChange, onFastModeLocked, onModelChange, onModelPickerOpenRequestHandled, onOpenAiSettings, onOpenHarnessSettings, onParallelSlotExecutionModeChange, onParallelSlotFastModeChange, onParallelSlotModelChange, onParallelSlotReasoningChange, parallelChatMode, parallelConfiguringIndex, parallelLaunchBusy, parallelModelSlots, parallelSlotExecutionMode, parallelSlotExecutionModeOptions, providerAuthStatus, providerRuntimeMissing, reasoningEffort, reasoningModelId, reasoningTiers, runtimeCatalogTick, sessionId, skipRuntimeCatalogFilter, turnActive, ultrathinkControl]);
+  ), [activeHarnessPreset, activeHarnessPresetId, adeCloudLane, allowCliOnlyModels, availableModelIds, composerMachineName, constrainModelSelection, copilotAutoTier, copilotAutoTierPending, copilotContextTier, cursorAvailabilityMode, cursorCloudServiceTier, cursorCloudSessionActive, cursorRuntime, daybreakControl, effectiveFastTier, effortSelectionLocked, fastModeActive, fastModeAllowed, fastModeSupported, fastModeUnavailableReason, fastTier, fixedModelLabel, handleReasoningEffortPickerChange, hideModelControls, laneMove, liveContextTier, modelAccessory, listsHarnessPresets, machineChipAction, modelCatalogScopeKey, modelEmptyLabel, modelHint.chip, modelId, modelPickerOpenRequestKey, modelRuntimePin, modelSelectionLocked, nativeControlPanel, offersAdeFreeModels, adeFreeModelsBlockedInChat, openCodeAssumed, onCopilotAutoTierChange, onCopilotContextTierChange, onCursorCloudServiceTierChange, onFastModeChange, onFastModeLocked, onModelChange, onModelPickerOpenRequestHandled, onOpenAiSettings, onOpenHarnessSettings, onParallelSlotExecutionModeChange, onParallelSlotFastModeChange, onParallelSlotModelChange, onParallelSlotReasoningChange, parallelChatMode, parallelConfiguringIndex, parallelLaunchBusy, parallelModelSlots, parallelSlotExecutionMode, parallelSlotExecutionModeOptions, providerAuthStatus, providerRuntimeMissing, reasoningEffort, reasoningModelId, reasoningTiers, runtimeCatalogTick, sessionId, skipRuntimeCatalogFilter, turnActive, ultrathinkControl]);
   const contextUsageDial = useMemo(() => (!parallelChatMode && usageViewModel ? (
 
       <ContextUsageDial
@@ -9918,7 +9966,8 @@ function AgentChatComposerImpl({
             runtimePin={chatRuntimePin ?? null}
             responding={approvalResponding ?? false}
             error={pendingInputError ?? null}
-            onAnswer={(decision, answers) => onApproval(decision, null, answers, undefined, pendingInput.itemId ?? pendingInput.requestId)}
+            restoredNote={pendingInputRestoredDraft?.decision === "decline" ? pendingInputRestoredDraft.responseText ?? null : null}
+            onAnswer={(decision, answers, note) => onApproval(decision, note ?? null, answers, undefined, pendingInput.itemId ?? pendingInput.requestId)}
           />
         ) : null}
         </>
@@ -10499,8 +10548,9 @@ function AgentChatComposerImpl({
                     <PromptSuggestionHint text={offeredPromptSuggestion} />
                   ) : (
                     <div className={cn(
-                      "pointer-events-none absolute left-4 top-2.5 font-sans text-[length:calc(var(--chat-font-size)*13/14)] leading-[1.6] text-muted-fg/30",
-                      answer ? "left-0 top-1" : null,
+                      "pointer-events-none absolute font-sans text-[length:calc(var(--chat-font-size)*13/14)] leading-[1.6]",
+                      // Inside an answer card the hint is the field's only label, so it reads at 4.5:1.
+                      answer ? "left-0 top-1 text-fg/58" : "left-4 top-2.5 text-muted-fg/30",
                     )}>
                       {answer
                         ? answer.placeholder

@@ -38,11 +38,15 @@ type AgentCardV1 = {
 };
 type AgentCardBody =
   | { kind: "approve"; subject?: { label: string; verbatim?: string | null } | null;
-      allowForChat?: { label: string; scope: "command" | "tool" | "server_session" | "server_always" } | null }
+      allowForChat?: { label: string; scope: "command" | "tool" | "server_session" | "server_always" } | null;
+      choices?: Array<{ label: string; value: string; decision: "accept" | "accept_for_session" | "decline" }>;
+      choiceQuestionId?: string | null; // where a choice's value goes back
+      denyNote?: boolean;               // Deny can carry a typed reason
+      allow?: false }                   // no option fits a plain Allow: none is drawn
   | { kind: "answer" }     // fields = request.questions (unchanged)
   | { kind: "link"; url: string; host: string; openable: boolean; retriesOnAccept: boolean }
   | { kind: "plan"; handoffSupported: boolean }
-  | { kind: "turn_health" }; // reserved
+  | { kind: "turn_health" }; // drawn from turn_health / turn_resumable events
 ```
 
 - **Why `providerMetadata`:** `readPendingInputRequest` drops unknown top-level
@@ -62,8 +66,17 @@ type AgentCardBody =
     Codex (plan item and plan text) and Copilot (exit plan mode). Every
     provider reads `plan_decision: approve | reject` (`planAnswerApproves`).
   - `buildToolApprovalAgentCard`: `approve` with the subject (the exact
-    command, the file, or the tool) and `allowForChat` only when the provider
-    can honour a chat-wide answer for this ask.
+    command, the file, or the tool), `allowForChat` only when the provider
+    can honour a chat-wide answer for this ask, and `approveChoicesFor`: the
+    provider's other options (`choices`, read through the shared chooser, so
+    an option Allow, Allow for this chat or Deny already sends is never
+    repeated) and whether Deny takes a typed reason (`denyNote`: Claude,
+    Copilot, Cursor, and Muse when the choice Deny sends accepts feedback). When no option
+    the provider offers fits a plain Allow (Droid's spec choices, an ACP
+    request offering only refusals), the body says `allow: false` and drops
+    `allowForChat`: desktop and the iPhone strip draw only the choices and
+    Deny, so no Allow goes out as a cancel. A host that knows the choices
+    always sends `choices`, even empty; its absence marks an older host.
   - `deriveAgentCard`: applied once in `emitPendingInputRequest`, so every
     provider-raised card carries a descriptor even when no specific builder
     ran.
@@ -79,14 +92,21 @@ type AgentCardBody =
     elicitation URL included), so every card still gets the frame.
   - The approve body shows the provider's words, then the exact subject,
     masked, with every character a screen would not draw named
-    (`ApprovalText`); both scroll. Copilot's whole-site option ("Allow
-    `*.example.com` for this session") stays a second choice.
+    (`ApprovalText`); both scroll. The provider's own `choices` are extra
+    buttons (ACP's "Reject always", Copilot's whole-site "Allow
+    `*.example.com` for this chat", Droid's and Muse's own), and
+    "Add a reason to Deny" opens a field when `denyNote` is set. An old
+    host's descriptor without `choices` gets them read from the request
+    (`agentCardForRequest`).
   - **A card answers its own item id** (`onApproval(..., targetItemId)`), so
     a second card that takes focus while a click is on its way is never the
     one answered.
   - Questions (`AskQuestionComposer`) keep their editor and pages and wear
     the frame's header: the provider, the subagent and the MCP server, then
-    the headline. Their decline says **Not now**; Esc in a field only leaves
+    the headline. Every ACP agent's question arrives here: an
+    `elicitation/create` form (Devin, Antigravity), or Grok's own
+    `_x.ai/ask_user_question`, which the host turns into the same form
+    (`grokAskUserQuestion.ts`). A server named like the asker is not repeated. Their decline says **Not now**; Esc in a field only leaves
     the field.
   - The plan card (`ChatProposedPlanCard`) is the `plan` body: **Implement**,
     **Keep planning**, **Implement in a new chat** when offered, and Copy
@@ -99,11 +119,18 @@ type AgentCardBody =
   questions use it; an answered question keeps its expandable answers and
   goes live (Sent, `<agent>` continuing) while the agent picks the answer
   up. DAEX's own cards keep their own receipts.
-- **iPhone** (`WorkAgentCardStrip`): any provider's choice-less approval or
-  permission with an `approve` or `link` descriptor; Details opens the whole
-  request. An approval that offers its own choices (Claude's Deny with
-  feedback, ACP's reject always, Copilot's whole-site allow) stays on the
-  question card, because the strip sends only a decision. An older host keeps
+- **Turn health** (`TurnHealthCard.tsx`, the iPhone's
+  `WorkTurnHealthCardView`): the same frame in the transcript, with no close
+  button; see [Turn health](#turn-health).
+- **iPhone** (`WorkAgentCardStrip`): any provider's approval or permission
+  with an `approve` or `link` descriptor; Details opens the whole request.
+  The strip draws the descriptor's `choices` and, with `denyNote`, "Add a
+  reason to Deny"; a choice or a reason goes out on `chat.respondToInput`
+  (`answers[choiceQuestionId]` / `responseText`), a plain decision as
+  before. So Claude's approvals (Deny with a reason included), ACP's reject
+  always and Copilot's whole-site allow are on the strip. From an older host
+  (no `choices`), an approval that offers its own choices stays on the
+  question card, and one with no descriptor keeps
   `WorkApprovalComposerStrip` and `WorkPermissionCard`. The question card's header shows the headline and
   the server, its decline says Not now, and the plan strip says Implement /
   Keep planning under "Plan ready for review". `WorkAgentCardLabels` copies
@@ -121,6 +148,63 @@ type AgentCardBody =
   - Other tools: the tool, labelled honestly, "Allow `<tool>` for this chat".
   - The grant semantics belong to the session-grant code; the card only draws
     `allowForChat.label`.
+
+## Which option an answer sends (`shared/providerOptionChooser.ts`)
+
+Every provider that answers an approval with one of its own options goes
+through one chooser: ACP agents, Muse, Droid, Pi, OpenCode, Cursor, Copilot
+and Claude. Each provider's options are normalized to `allow_once`,
+`allow_always`, `reject_once` and `reject_always`, in the order the provider
+prefers them (`*ProviderOptions`, or `optionKinds` on the ACP and Muse cards),
+then `chooseProviderOption(options, decision, picked)`:
+
+- An explicit pick of an offered option wins, but a decline never selects an
+  allow, and a reject pick beside an accept refuses (a contradiction fails
+  closed). An allow pick wins over the decision it came with too: a "once"
+  pick sent with `accept_for_session` allows once and grants nothing (owner
+  decision: the narrower thing the person named stands).
+- Otherwise `accept_for_session` prefers an "always" allow, `accept` a "once"
+  allow, `decline` a "once" reject.
+- Nothing fits: null, and the caller cancels or denies. Never a silent
+  approve, and never an allow the provider did not offer.
+- `explicitOnly` options (Copilot's whole-site allow, Droid's spec choices,
+  Muse's abort) are sent only when picked.
+- **A mode switch is never an answer** (owner decision, 2026-12-08). An
+  approval allows or denies the one call; modes change in the picker. Devin's
+  "Yes, switch to bypass mode" (`switch_bypass`) is dropped by the ACP bridge
+  before any card, chooser or full-access answer sees it, and the bridge
+  answers any id it did not offer with a cancel (`isModeSwitchOption`). The
+  desktop and iPhone clients drop one an older host still sends.
+
+The receipt and the chat-wide grant follow the option chosen, so a "Reject
+once" sent with an accept reads Declined and grants nothing.
+
+**Full access** is one gate (`fullAccessAutoAllow` → `chatRunsAtFullAccess` +
+`fullAccessAllowOption`): DAEX answers a tool approval itself only with an
+allow option (a "once" allow first), never a reject or the first option
+blindly; a request with no allow option shows its card. When the provider
+offers only an "always" allow (Droid without `proceed_once`), full access
+sends that one (owner decision: full access means no prompts). For an ACP agent the
+chat's mode now and the mode its runtime opened with must both be full access
+(Devin's own `bypass` included), so lowering access takes effect on the next
+request. Each provider's native full-access setting (OpenCode's `"*": allow`,
+Pi's empty `approvalTools`, Claude's bypass, Copilot's full-auto) stays the
+provider's own.
+
+## Answers the provider refuses
+
+A card whose answer has to reach a provider that can refuse it delivers first
+and closes after (`localPendingInputs[].deliver`, OpenCode's permission
+reply): Muse's `approval/decide` and `userInput/answer`/`cancel`, OpenCode's
+question replies and permission replies. A refusal keeps the card open and
+fails the answer call with the reason ("Muse didn't take this answer: …"), so
+the client shows the card's error (desktop) or `reportCardAnswerError` (iPhone)
+and the person can answer again; nothing closes over an agent that is still
+parked. A decision the provider settled meanwhile closes the card on its own
+event. OpenCode announces a reply (`form.replied`, `permission.replied`) before
+its own call returns, so while DAEX's reply is on its way that event leaves
+the card to the reply: it closes as answered, or, when OpenCode refuses ours
+because someone answered elsewhere, on that other answer.
 
 ## Link flow (every provider that sends links)
 
@@ -165,12 +249,12 @@ tools pane when the chat is on Work, otherwise in the system browser.
 - **Copilot has its own source**, `"copilot"`, on every card it raises.
 - **Cards wait for the person; there is no cutoff.** Claude's 5-minute MCP
   cutoff is gone.
-- **"Still waiting on you":** a quiet turn that waits on an open card no longer
-  stays silent. After the normal quiet threshold the quiet watch posts a
-  `turn_health` with `reason: "waiting_on_input"`, `supportedActions: []` (no
-  Restart: the agent is not stuck) and `pendingItemId` pointing at the card,
-  and raises the chat's Needs-you attention once (cleared when the chat owes no
-  answer).
+- **A turn quiet on an open card:** after the normal quiet threshold the
+  quiet watch raises the chat's Needs-you attention once (cleared when the
+  chat owes no answer). It posts no card: the open card already says it
+  waits. Older brains posted a "Still waiting on you" `turn_health`
+  (`reason: "waiting_on_input"`, no actions); desktop, web and the iPhone
+  skip it.
 - Automation runs that nobody can answer still decline
   (`refuseCardNobodyCanAnswer`).
 - **Restored cards are honest.** An answer to a card whose waiter a restart cut
@@ -180,10 +264,68 @@ tools pane when the chat is on Work, otherwise in the system browser.
 
 ## Turn health
 
-One contract: the `turn_health` event with `supportedActions` from
-`wait | nudge | retry_same_runtime | restart_resume | resume_turn`. The legacy
-`codex_turn_stalled` is derived in one place. Cursor's Resume, Restart / Keep
-waiting and "Still waiting on you" use the same frame and receipt.
+One card body, `turn_health` (`TurnHealthCard.tsx`, the iPhone's
+`WorkTurnHealthCardView`): **one compact row in a box**, as wide as its
+content. The provider's logo, the model ("Claude Haiku 5.5"; the provider's
+name when the model is unknown or the card is a subagent's), what happened in
+a few words ("No reply for 2 min", "Stopped mid-turn"), and the buttons:
+Keep waiting, then the main one (Restart or Resume) in the provider's own
+colour (`readableAccentOnAgentCard` / `ADEColor.readableAccentFill`, which
+fall back to the card's ink when a brand colour such as Cursor's near-black
+cannot be seen). Codex's nudge and retry sit behind More. A failure shows on
+a small line under the row. On a narrow iPhone the buttons move under the
+text and share its width. It draws two things:
+
+- **The quiet card** (`turn_health`): Restart / Keep waiting for every
+  provider, plus Codex's Send nudge and Retry same server. The quiet watch
+  (`chatQuietTurn.ts`) posts it.
+- **Resume** (`turn_resumable`, ADE-350): a local Cursor turn that stopped,
+  failed or lost its worker after Cursor started its run. Not offered after an
+  auth or usage-limit failure.
+
+Rules:
+
+- **`supportedActions` is the only source of the buttons**, from
+  `wait | nudge | retry_same_runtime | restart_resume | resume_turn`.
+  `quietCardActions(provider)` decides the quiet card's list in one place.
+- **`turn_resumable { turnId, reason, supportedActions, at }`** is a new event
+  older clients ignore (a `turn_health` would draw a broken quiet card on
+  iPhones in the field). The chat service announces it on every save
+  (`announceResumableTurnIfChanged`): offered while the chat keeps a resumable
+  record and no turn runs, withdrawn (empty `supportedActions`) when a later
+  turn starts or the record goes. A newer offer replaces an older one; the
+  offer is persisted, so a reload neither repeats it nor misses one a crash
+  left unsaid.
+- **The action** is `chat.recoverTurn { sessionId, turnId, action }`. Every
+  provider emits `turn_recovery` `recovering` before doing any work, then
+  `recovered` or `failed`; Keep waiting emits `recovered` at once. The card
+  shows the in-progress label on the click (`runTurnRecoveryClick` in
+  `closingPendingInputs.ts`, which survives scrolling and remounts), follows
+  the `turn_recovery` events, shows a failure on the card, and becomes its
+  own receipt once the action went through. A resumed turn's `status:
+  started` carries `resumedFromTurnId`; the answer says `continued` or
+  `re_asked`.
+- **The legacy `codex_turn_stalled`** is built in one place on the host
+  (`legacyCodexStallFor`) and still sent beside a Codex quiet card for
+  iPhones that draw only it. Current clients ignore it.
+- **A frozen Codex app-server:** when the app-server answers neither stall
+  probe (`thread/read` and `thread/turns/list` both time out; an error reply
+  counts as an answer), DAEX's own record of open
+  work (a command it saw start) no longer holds the card off, since a frozen
+  app-server never reports that work ending. The card goes up with `reason:
+  "runtime_state_unknown"` ("Not responding for N min").
+- **Codex's dead watch:** when Codex reports `waitingOnApproval` /
+  `waitingOnUserInput` but no card is open, the watch re-arms once; still no
+  card a threshold later, and the quiet card goes up (`reason:
+  "waiting_on_approval" | "waiting_on_input"`, with Restart).
+- **Scoped chats** (personal chats, scouts) act on the card through their
+  scope's `recoverTurn`; a lane-share guest's adapter refuses with its
+  reason, which the card shows.
+- A quiet card nobody clicked becomes a receipt (in the chat and in an
+  orchestration parent's copy) once the agent answers again or its turn
+  ends, so it stops offering Restart on a working turn. A deadline the machine
+  slept through starts the wait again instead of posting a card.
+- The quiet card folds with its turn; a Resume card stays visible after it.
 
 ## Edge cases
 
@@ -218,6 +360,8 @@ waiting and "Still waiting on you" use the same frame and receipt.
 | `linkHeadline` | `<asker>` wants you to sign in |
 | `notNow` | Not now |
 | `deny` | Deny |
+| `denyWithNote` | Add a reason to Deny |
+| `denyNotePlaceholder` | Why not? The agent reads this. |
 | `allow` | Allow |
 | `allowCommandForChat` | Allow this command for this chat |
 | `allowToolForChat` | Allow `<tool>` for this chat |
@@ -242,4 +386,31 @@ waiting and "Still waiting on you" use the same frame and receipt.
 | `answeredElsewhere` | Answered elsewhere |
 | `waking` | Waking `<machine>`… |
 | `endedOnRestart` | This request ended when DAEX restarted |
-| `stillWaitingOnYou` | Still waiting on you |
+| `healthRestart` | Restart `<agent>` |
+| `healthRestartShort` | Restart |
+| `healthNoReplyShort` | No reply for `<n>` min |
+| `healthQuietShort` | Quiet for `<n>` min |
+| `healthNotRespondingShort` | Not responding for `<n>` min |
+| `healthStuckWaitingShort` | Stuck waiting on a card that never came |
+| `healthNoReplyNoTime` | No reply (iPhone, an older event with no timing) |
+| `healthQuietNoTime` | Gone quiet (iPhone, as above) |
+| `healthNotRespondingNoTime` | Not responding (iPhone, as above) |
+| `resumeStoppedShort` | Stopped mid-turn |
+| `resumeFailedShort` | Turn failed |
+| `resumeWorkerExitShort` | Quit mid-turn |
+| `healthKeepWaiting` | Keep waiting |
+| `healthNudge` | Send nudge |
+| `healthNudging` | Nudging… |
+| `healthRetry` | Retry same server |
+| `healthRetrying` | Retrying… |
+| `healthResume` | Resume |
+| `healthResuming` | Resuming… |
+| `healthSlowHeadline` | `<agent>` is slow to answer |
+| `healthQuietHeadline` | `<agent>` has gone quiet |
+| `healthWaitingApprovalHeadline` | `<agent>` is waiting for approval |
+| `healthWaitingInputHeadline` | `<agent>` is waiting for your input |
+| `healthTurnEnded` | This turn ended. |
+| `resumeStoppedHeadline` | `<agent>` stopped mid-turn |
+| `resumeFailedHeadline` | `<agent>`'s turn failed |
+| `resumeWorkerExitHeadline` | `<agent>` quit mid-turn |
+| `resumeDetail` | Resume picks the turn up from its last saved step. |

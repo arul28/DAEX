@@ -1,6 +1,7 @@
 import { accountRepoScopeKey as repoScopeKeyOf } from "../../desktop/src/shared/accountSettingsScope";
 import { pickLiveCheckout } from "../../desktop/src/shared/crossMachineHandoff";
 import { BRAND } from "../../desktop/src/shared/brand";
+import { handleAgentLedgerRpc } from "./services/usage/agentLedgerRpc";
 import { BotCallError, readBotsCallParams, type BotHostRouter } from "./services/bots/botHostRouter";
 import { BOTS_SUBSCRIBE_CHAT_EVENTS_METHOD, BOTS_UNSUBSCRIBE_CHAT_EVENTS_METHOD, subscribeBotChatEvents } from "./services/bots/botChatEventRpc";
 import { BOTS_SCOPE_PROJECT_ID, botsScopePersonScreenRefusal, botsScopeProjectCommandRefusal, isBotsScopeRoot } from "./services/bots/botsScopeRouting";
@@ -20,7 +21,7 @@ import { isInsideTempFolder } from "../../desktop/src/main/services/shared/pathC
 import { checkHostReachability } from "./services/sync/hostReachabilityCheck";
 import { ACTION_NOT_CALLABLE_CODE, encodeCodedErrorMessage } from "../../desktop/src/shared/codedError";
 import { captureError } from "../../desktop/src/shared/sentry/capture";
-import { markExpected } from "../../desktop/src/shared/expectedError";
+import { expectedErrorKind, markExpected } from "../../desktop/src/shared/expectedError";
 import { createAdeRpcRequestHandler } from "./adeRpcServer";
 import { conditionalActionResult } from "./conditionalActionResult";
 import { CONDITIONAL_ACTION_IF_NONE_MATCH_PARAM, CONDITIONAL_ACTION_PARAM } from "../../desktop/src/shared/conditionalActionResult";
@@ -3563,7 +3564,10 @@ export function createMultiProjectRpcRequestHandler(
       : error.kind === "policy" || error.kind === "role"
         ? JsonRpcErrorCode.policyDenied
         : JsonRpcErrorCode.toolFailed;
-    return new JsonRpcError(code, error.message, { code: error.code });
+    const rpcError = new JsonRpcError(code, error.message, { code: error.code });
+    const expected = expectedErrorKind(error);
+    if (expected) markExpected(rpcError, expected);
+    return rpcError;
   };
 
   /**
@@ -4251,10 +4255,25 @@ export function createMultiProjectRpcRequestHandler(
         : null;
       // One run per process: a phone's sync command joins this run too
       // (`machineUpdateInFlight.ts`).
-      return await joinOrStartMachineUpdate(async () => {
+      const updateOnly = params.updateOnly === true;
+      const result = await joinOrStartMachineUpdate(async () => {
         const { runMachineUpdateAndRestart } = await import("./services/runtime/machineUpdateAndRestart");
-        return await runMachineUpdateAndRestart(controls, targetVersion, requestedBy);
+        return await runMachineUpdateAndRestart(controls, targetVersion, requestedBy, { updateOnly });
       });
+      // `daex update` (only it sends `updateOnly`): how often people update a
+      // machine from its terminal, and how often that fails. The phone's and
+      // browser's count is in `setMachineUpdateRemoteCommands`.
+      if (updateOnly) {
+        const outcome = isRecord(result) && result.ok === true ? "completed" : "failed";
+        options.productAnalyticsService?.capture?.({
+          event: "ade_feature_used",
+          surface: "cli",
+          properties: { feature: "updates", action: "remote_machine_update", outcome },
+          dedupeKey: `cli_machine_update:${outcome}`,
+          minimumIntervalMs: 60 * 60_000,
+        });
+      }
+      return result;
     }
 
     // The desktop's pre-suspend beat, forwarded to the brain that publishes
@@ -4453,6 +4472,26 @@ export function createMultiProjectRpcRequestHandler(
         default:
           throw new JsonRpcError(JsonRpcErrorCode.invalidParams, `Unknown keep-awake action "${action}".`);
       }
+    }
+
+    // Opt-in Agent Friction & Feedback Ledger (`daex ledger ...`): machine-wide,
+    // local to this machine (never callable over a paired remote-agent link).
+    if (method.startsWith("ledger.")) {
+      if (isRemoteBrainCallerClientName(callerClientName()) || options.peerDeviceId) {
+        throw new JsonRpcError(
+          JsonRpcErrorCode.invalidRequest,
+          "Agent feedback ledger is local to each machine and cannot be called remotely.",
+        );
+      }
+      return await handleAgentLedgerRpc({
+        method,
+        params,
+        callerHasRoleAtLeast: (role) => callerHasRoleAtLeast(callerRole(), role),
+        callerIsAgentIdentity: () => callerIdentityIsAgent(callerIdentity()),
+        callerChatSessionId,
+        findProjectByRootPath: (rootPath) => projectRegistry.findByRootPath(rootPath),
+        getBootedScope: (projectId) => scopeRegistry.getIfBooted(projectId),
+      });
     }
 
     // `ade notify`: machine-wide, so it neither needs nor registers the
@@ -5557,7 +5596,7 @@ export function createMultiProjectRpcRequestHandler(
           "projects.touch requires projectId.",
         );
       }
-      return publicProjectRecord(projectRegistry.touch(projectId));
+      return publicProjectRecord(await projectRegistry.touchAsync(projectId));
     }
 
     if (method === "projects.checkOpen") {

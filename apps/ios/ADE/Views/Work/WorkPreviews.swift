@@ -684,6 +684,20 @@ enum WorkProviderRowsPreviewData {
     at(3, 3, .assistantText(text: "I matched Stopped and Ready on the phone's rows. Two rows still read Done after a stop, so I'm checking the restart path next.", turnId: "turn-2", itemId: "a1")),
   ]
 
+  /// `chat-compaction-ends`: a Copilot chat with each way a compaction can end
+  /// without a summary: a real failure (amber, the reason on its line), a
+  /// cancel and nothing to compact yet (quiet notes, no Retry).
+  static let compactionEndsTranscript: [WorkChatEnvelope] = [
+    at(14, 1, .userMessage(text: "Add a retry to the checkout payment call", attachments: nil, turnId: "turn-1", steerId: nil, deliveryState: nil, processed: true)),
+    at(13, 2, .contextCompact(summary: "state:failed\nprovider:copilot\nAuto\nfailReason:timed_out\nfailure:summarizer exceeded its deadline", isInProgress: false, postTokens: nil, turnId: "turn-1", compactionId: "compact-failed")),
+    at(12, 3, .assistantText(text: "The payment call now retries twice with backoff, and only on a timeout or a 5xx.", turnId: "turn-1", itemId: "a1")),
+    at(9, 4, .userMessage(text: "Also log each retry", attachments: nil, turnId: "turn-2", steerId: nil, deliveryState: nil, processed: true)),
+    at(8, 5, .contextCompact(summary: "state:failed\nprovider:copilot\nAuto\nfailReason:interrupted\nfailure:Compaction Cancelled", isInProgress: false, postTokens: nil, turnId: "turn-2", compactionId: "compact-cancelled")),
+    at(7, 6, .assistantText(text: "Each retry now logs the attempt number and the status it got.", turnId: "turn-2", itemId: "a2")),
+    at(3, 7, .userMessage(text: "/compact", attachments: nil, turnId: "turn-3", steerId: nil, deliveryState: nil, processed: true)),
+    at(3, 8, .contextCompact(summary: "state:failed\nprovider:copilot\nManual\nfailReason:nothing_to_compact", isInProgress: false, postTokens: nil, turnId: "turn-3", compactionId: "compact-empty")),
+  ]
+
   /// `chat-run-in-background`: a Claude turn with long commands still running.
   static let runInBackgroundTranscript: [WorkChatEnvelope] = [
     at(4, 1, .userMessage(text: "Run the desktop tests and build the image", attachments: nil, turnId: "turn-1", steerId: nil, deliveryState: nil, processed: true)),
@@ -1701,6 +1715,9 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// The agent card's buttons in light and dark for the palest (Codex) and
   /// darkest (Cursor) provider accents beside Claude's.
   case agentCardsContrast = "agent-cards-contrast"
+  /// Turn-health cards: quiet (Cursor, Codex), restarting, failed, "Still
+  /// waiting on you", and Cursor's Resume.
+  case turnHealth = "turn-health"
   /// The real Work tab list seeded with lanes, subagents, CLI rows and PR
   /// badges. See `WorkListPreviewHost`.
   case workList = "work-list"
@@ -1715,6 +1732,9 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// compact yet; `-adePreviewOpenGoal` opens the goal sheet with Pause, Mark
   /// blocked, Mark reached and Clear.
   case chatGoalCodex = "chat-goal-codex"
+  /// A Copilot chat with a failed, a cancelled and an empty compaction: only
+  /// the failure is amber.
+  case chatCompactionEnds = "chat-compaction-ends"
   /// A Claude chat in a turn: two finished reads and a running `npm test` in
   /// one cluster: Run in background on its folded header, and on the row
   /// once the cluster is open.
@@ -1845,6 +1865,8 @@ enum ADEPreviewScreen: String, CaseIterable {
   case accountSignInClaude = "account-signin-claude"
   case accountSignInCodex = "account-signin-codex"
   case accountSignInDone = "account-signin-done"
+  case accountRemoveLogin = "account-remove-login"
+  case accountsRemovedLogin = "accounts-removed-login"
   /// "Continue on another machine" with fixture machines and blockers. See
   /// `WorkCrossMachineHandoffPreviewHost`.
   case handoffSheet = "handoff-sheet"
@@ -1947,6 +1969,9 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// closed, where the destination's rule (`workCardIsOpen`) drops the error.
   case cardAnswerErrorOpen = "card-answer-error-open"
   case cardAnswerErrorClosed = "card-answer-error-closed"
+  case settingsIntegrationsMcp = "settings-integrations-mcp"
+  case settingsMcpDetail = "settings-mcp-detail"
+  case settingsMcpAdd = "settings-mcp-add"
 
   /// `-adePreviewScreen <value>`. Matches the shape `simctl launch` and the
   /// Xcode scheme editor both use for launch arguments.
@@ -1993,6 +2018,8 @@ struct ADEPreviewScreenHost: View {
       WorkAgentCardPreviewGallery()
     case .agentCardsContrast:
       WorkAgentCardContrastGallery()
+    case .turnHealth:
+      WorkTurnHealthPreviewGallery()
     case .proofAnswer:
       // Hosted the way the transcript hosts a row, so anything a
       // `UIHostingConfiguration` cell cannot draw shows up here too.
@@ -2111,6 +2138,10 @@ struct ADEPreviewScreenHost: View {
       ProviderAccountsPreviewHost(screen: .signInCodex)
     case .accountSignInDone:
       ProviderAccountsPreviewHost(screen: .signInDone)
+    case .accountRemoveLogin:
+      ProviderAccountsPreviewHost(screen: .removeLogin)
+    case .accountsRemovedLogin:
+      ProviderAccountsPreviewHost(screen: .removedLogin)
     case .chatScroll:
       WorkChatScrollBenchScreen(options: .fromLaunchArguments())
     case .chatInfo:
@@ -2247,6 +2278,15 @@ struct ADEPreviewScreenHost: View {
             status: "active",
             tokensUsed: 182_000
           )
+        )
+      }
+      .environmentObject(WorkPreviewData.syncService)
+      .environmentObject(WorkPreviewData.dictationController)
+    case .chatCompactionEnds:
+      NavigationStack {
+        workPreviewChatSessionView(
+          transcript: WorkProviderRowsPreviewData.compactionEndsTranscript,
+          provider: "copilot"
         )
       }
       .environmentObject(WorkPreviewData.syncService)
@@ -2470,6 +2510,12 @@ struct ADEPreviewScreenHost: View {
       }
       .environmentObject(WorkPreviewData.syncService)
       .environmentObject(WorkPreviewData.dictationController)
+    case .settingsIntegrationsMcp:
+      SettingsMcpPreviewHost(kind: .integrations)
+    case .settingsMcpDetail:
+      SettingsMcpPreviewHost(kind: .detail)
+    case .settingsMcpAdd:
+      SettingsMcpPreviewHost(kind: .addSheet)
     }
   }
 }
@@ -3840,6 +3886,8 @@ enum WorkRestartResumePreviewData {
       (12, #"{"type":"scheduled_work_update","id":"wake-ci","kind":"wakeup","status":"fired","reason":"Check CI","prompt":"Check whether CI passed.","firedAt":"\#(at(12))","turnId":"t-3"}"#),
       (12, #"{"type":"user_message","text":"Check whether CI passed.","metadata":{"scheduledWake":{"scheduleId":"wake-ci","kind":"wakeup","firedAt":"\#(at(12))","reason":"Check CI"}},"turnId":"t-3"}"#),
       (11, #"{"type":"text","text":"CI passed on all shards.","turnId":"t-3","itemId":"a-3"}"#),
+      // An older brain's "Still waiting on you": both paths skip it.
+      (11, #"{"type":"turn_health","provider":"claude","turnId":"t-3","state":"stalled","reason":"waiting_on_input","message":"Still waiting on you. Claude is paused until you answer the open card.","turnStartedAt":"\#(at(12))","lastProgressAt":"\#(at(12))","detectedAt":"\#(at(11))","recoveryCount":0,"supportedActions":[],"automaticRecoveryAttempted":false,"pendingItemId":"q-1"}"#),
       (11, #"{"type":"done","turnId":"t-3","status":"completed"}"#),
     ]
     return events.enumerated().map { index, entry in
@@ -4897,9 +4945,49 @@ private struct WorkAgentCardPreviewGallery: View {
     subjectLabel: "npm test -- --watch=false rm -rf build"
   )
 
+  /// Claude's approval: Deny takes a typed reason.
+  private let claudeDeny = WorkAgentCardModel(
+    kind: .approve,
+    headline: "Allow Bash?",
+    detail: nil,
+    serverName: nil,
+    subjectVerbatim: "rm -rf build",
+    allowForChatLabel: "Allow this command for this chat",
+    subjectLabel: "rm -rf build",
+    choices: [],
+    denyNote: true
+  )
+
+  /// An ACP agent's own extra choice (Reject always) beside the plain answers.
+  private let acpChoices = WorkAgentCardModel(
+    kind: .approve,
+    headline: "Allow Write src/index.ts?",
+    detail: nil,
+    serverName: nil,
+    subjectVerbatim: "src/index.ts",
+    allowForChatLabel: "Allow edit for this chat",
+    subjectLabel: "src/index.ts",
+    choices: [WorkAgentCardChoice(label: "Reject always", value: "reject-always", decision: .decline)],
+    choiceQuestionId: "decision"
+  )
+
   var body: some View {
     ScrollView {
       VStack(spacing: 14) {
+        WorkAgentCardStrip(
+          itemId: "claude-deny",
+          card: claudeDeny,
+          busy: false,
+          fallbackProvider: "claude",
+          onAnswer: { _, _, _ in }
+        ) { _ in }
+        WorkAgentCardStrip(
+          itemId: "acp-choices",
+          card: acpChoices,
+          busy: false,
+          fallbackProvider: "grok",
+          onAnswer: { _, _, _ in }
+        ) { _ in }
         WorkAgentCardStrip(itemId: "link", card: link, busy: false, fallbackProvider: "claude") { _ in }
         WorkAgentCardStrip(itemId: "blocked", card: blocked, busy: false, fallbackProvider: "codex") { _ in }
         WorkAgentCardStrip(itemId: "approve", card: approve, busy: false, fallbackProvider: "codex") { _ in }
@@ -4953,6 +5041,109 @@ private struct WorkAgentCardContrastGallery: View {
       }
     }
     .ignoresSafeArea(edges: .bottom)
+  }
+}
+#endif
+
+#if DEBUG
+/// `-adePreviewScreen turn-health`: the turn-health card's states over fixtures.
+private struct WorkTurnHealthPreviewGallery: View {
+  private static func quiet(
+    _ id: String,
+    provider: String,
+    reason: String = "no_progress",
+    options: [String],
+    body: String,
+    receipt: WorkCodexRecoveryReceipt? = nil
+  ) -> WorkEventCardModel {
+    WorkEventCardModel(
+      id: id,
+      kind: "codexRecovery",
+      title: "Recovery",
+      icon: "hourglass",
+      tint: .warning,
+      timestamp: "2026-12-07T12:10:00.000Z",
+      body: body,
+      bullets: [],
+      metadata: [],
+      recoveryOptions: options,
+      recoveryTurnId: "turn-\(id)",
+      recoverySessionId: "chat-1",
+      recoveryContext: WorkCodexStallContext(
+        reason: reason,
+        detectedAt: "2026-12-07T12:10:00.000Z",
+        turnStartedAt: "2026-12-07T12:00:00.000Z",
+        lastProgressAt: "2026-12-07T12:05:00.000Z",
+        automaticRecoveryAttempted: false,
+        provider: provider,
+        providerNeutral: true
+      ),
+      recoveryReceipt: receipt
+    )
+  }
+
+  private static func resume(_ id: String, reason: String, receipt: WorkCodexRecoveryReceipt? = nil) -> WorkEventCardModel {
+    WorkEventCardModel(
+      id: id,
+      kind: "codexRecovery",
+      title: "Recovery",
+      icon: "arrow.clockwise",
+      tint: .accent,
+      timestamp: "2026-12-07T12:10:00.000Z",
+      body: WorkAgentCardLabels.resumeDetail,
+      bullets: [],
+      metadata: [],
+      recoveryOptions: ["resume_turn"],
+      recoveryTurnId: "turn-\(id)",
+      recoverySessionId: "chat-1",
+      recoveryContext: WorkCodexStallContext(
+        reason: "resumable",
+        detectedAt: "2026-12-07T12:10:00.000Z",
+        turnStartedAt: nil,
+        lastProgressAt: nil,
+        automaticRecoveryAttempted: false,
+        provider: "cursor",
+        providerNeutral: true,
+        resumableReason: reason
+      ),
+      recoveryReceipt: receipt
+    )
+  }
+
+  private static let modelLabels = ["cursor": "Composer 2.5", "codex": "GPT-5.6 Sol", "claude": "Claude Haiku 5.5"]
+
+  private let cards: [WorkEventCardModel] = [
+    Self.resume("resume", reason: "stopped"),
+    Self.resume("resuming", reason: "worker_exit", receipt: WorkCodexRecoveryReceipt(
+      action: "resume_turn", state: "recovering", automatic: false, at: "2026-12-07T12:11:00.000Z", provider: "cursor", providerNeutral: true
+    )),
+    Self.quiet("cursor", provider: "cursor", options: ["wait", "restart_resume_thread"],
+          body: "Cursor hasn't answered in 5 minutes. Restart Cursor, or keep waiting."),
+    Self.quiet("codex", provider: "codex", reason: "no_output", options: ["wait", "restart_resume_thread", "steer", "interrupt_retry_same_thread"],
+          body: "Codex hasn't answered in 2 minutes. Restart Codex, or keep waiting."),
+    Self.quiet("failed", provider: "claude", options: ["wait", "restart_resume_thread"],
+          body: "Claude hasn't answered in 10 minutes. Restart Claude, or keep waiting.",
+          receipt: WorkCodexRecoveryReceipt(
+            action: "restart_resume", state: "failed", automatic: false, at: "2026-12-07T12:11:00.000Z",
+            provider: "claude", providerNeutral: true, message: "Claude couldn't start: the CLI exited."
+          )),
+  ]
+
+  var body: some View {
+    ScrollView {
+      VStack(spacing: 14) {
+        ForEach(cards, id: \.id) { card in
+          WorkTurnHealthCardView(
+            card: card,
+            sessionId: "chat-1",
+            enabled: true,
+            modelLabel: Self.modelLabels[card.recoveryContext?.provider ?? ""]
+          ) { _, _, _ in "" }
+        }
+      }
+      .padding(16)
+    }
+    .background(ADEColor.pageBackground.ignoresSafeArea())
   }
 }
 #endif

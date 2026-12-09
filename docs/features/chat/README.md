@@ -17,7 +17,10 @@ Detail docs: [agent routing](agent-routing.md) (providers, models, permissions),
 [ACP providers](acp-providers-spec.md) and [Antigravity](antigravity-provider.md).
 The card a provider raises when the agent needs the person (approve, answer,
 link, plan) follows [agent cards](agent-cards.md), the shared contract and
-label table for desktop and iPhone.
+label table for desktop and iPhone. Which provider option an answer sends, and
+what full access answers on its own, is one shared chooser
+(`shared/providerOptionChooser.ts`, see
+[agent cards](agent-cards.md#which-option-an-answer-sends-sharedprovideroptionchooserts)).
 
 ## Source file map
 
@@ -64,6 +67,7 @@ files are listed in the provider docs; renderer chat files in
 | `main/services/chat/chatTranscriptEntries.ts`, `chatTranscriptHistoryPager.ts`, `chatTextBatching.ts`, `shared/chatEventCompaction.ts`, `shared/markdownUnclosedCode.ts` | Transcript text, paging, batching, compaction, mid-code-span boundary detection ([transcript doc](transcript-and-turns.md)). |
 | `main/services/chat/runtimeEvents.ts`, `contextCompactionEmitter.ts`, `turnDiffSummary.ts`, `turnFileDiff.ts` | Canonical events, compaction events, turn diffs. |
 | `main/services/chat/pendingInputRecovery.ts`, `shared/pendingInputRequest.ts`, `sessionApprovalGrants.ts`, `mcpElicitation.ts`, `codexMcpToolApproval.ts` | Pending input after restart, untyped reader, session grants, the shared MCP elicitation card, Codex's MCP tool approval. |
+| `shared/providerOptionChooser.ts` | The one decision → provider option chooser (every provider's options as four kinds) and the full-access allow pick. |
 | `main/services/chat/turnEndQuestionCheck.ts`, `turnEndAsk.ts`, `awaitingOwnWorkTracker.ts`, `statusLineStaleCheck.ts`, `settleNudgeSweep.ts` | Jev checks on chats. |
 | `main/services/jev/*`, `shared/jevSettings.ts` | Jev decisions. |
 | `main/services/chat/nextPromptSuggestion.ts` | Next-prompt suggestions. |
@@ -1882,8 +1886,11 @@ crash: the SDK only needs the old process to be gone.
   resume starts cancels it without the fallback.
 - Progress is `turn_recovery` with `action: "resume_turn"`; the answer's
   `resume` is `continued` (with the new turn id) or `re_asked` (with the
-  refusal). No event yet tells clients a turn can be resumed; the card comes
-  with the shared card frame.
+  refusal).
+- Clients learn a turn can be resumed from `turn_resumable` (offered once the
+  turn is over; withdrawn with empty `supportedActions` when a later turn
+  starts or the record goes), and draw Resume on the shared turn-health card.
+  See [agent-cards.md](agent-cards.md#turn-health).
 
 ### Cursor thread recycling and the first-event watchdog
 
@@ -1927,9 +1934,11 @@ steered (amber, with actions), Sent after turn, Steer failed, Couldn't send.
 - **Turn health:** stalls use provider-neutral `turn_health` and
   `chat.recoverTurn` (`wait`, `nudge`, `retry_same_runtime`, `restart_resume`;
   `resume_turn` continues an interrupted Cursor turn, see above);
-  progress is recorded as `turn_recovery`.
+  progress is recorded as `turn_recovery`, `recovering` first for every
+  provider. One card draws all of it; see
+  [agent-cards.md](agent-cards.md#turn-health).
 - **The shared quiet watchdog** (`chatQuietWatchdog.ts`) covers every provider:
-  2 min to first event, 10 min mid-turn (Cursor first event 90 s). Explainable
+  2 min to first event, 5 min mid-turn (Cursor first event 90 s). Explainable
   silences (pending approval, open tool) are watched again; anything else posts
   one "<Provider> hasn't answered" card with **Restart** / **Keep waiting**. It
   never restarts or re-sends by itself; restart is the user's, sent with the
@@ -1938,10 +1947,9 @@ steered (amber, with actions), Sent after turn, Steer failed, Couldn't send.
   state is not progress and is not shown again. An answer counts as shown only
   when its text arrived live, so lost text is restored. An async question has
   no text; its live card counts as shown, so a dismissed card stays dismissed.
-- **The stall banner:** no progress for 5 min (`TURN_STALL_AFTER_MS`,
-  `shared/sessionStatusPresentation.ts`) with no open work shows "No new
-  activity for 5m" with **Interrupt**. Progress is `isTurnProgressEvent`
-  (`shared/turnInFlight.ts`); DAEX's own rows never count.
+  An unclicked card becomes a receipt when the agent answers again or the
+  turn ends; a deadline the machine slept through restarts the wait. It is
+  the chat's only quiet warning.
 
 ### When the host machine sleeps
 
@@ -2345,7 +2353,7 @@ request in `runtime.approvals` for restart recovery and uses the same card and
 translation. A deny-by-fallback host policy declines with a receipt. Forms are
 never filled for the person (full-auto included); an automation run declines
 through `refuseCardNobodyCanAnswer`. Cards wait for the person with no
-cutoff; a quiet turn says "Still waiting on you" ([agent cards](agent-cards.md)).
+cutoff; a turn quiet on an open card raises Needs you ([agent cards](agent-cards.md)).
 Every card carries its descriptor in `providerMetadata.agentCard`. A form's enum is the server's own
 choice list, so a persistent option (`ALLOW_RESOURCE_ALWAYS`) is reachable and
 sent as picked; only Codex adds a session scope (`_meta.persist`).

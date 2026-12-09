@@ -426,11 +426,7 @@ func chatThreadTranscriptIsTimeSorted(_ transcript: [WorkChatEnvelope], from: In
   guard transcript.count > 1 else { return true }
   var index = max(from, 1)
   while index < transcript.count {
-    let lhs = transcript[index - 1]
-    let rhs = transcript[index]
-    if lhs.timestamp == rhs.timestamp {
-      if (lhs.sequence ?? 0) > (rhs.sequence ?? 0) { return false }
-    } else if lhs.timestamp > rhs.timestamp {
+    if !workChatEnvelopeSortPrecedesOrMatches(transcript[index - 1], transcript[index]) {
       return false
     }
     index += 1

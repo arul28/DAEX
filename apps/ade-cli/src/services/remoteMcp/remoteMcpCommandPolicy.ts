@@ -42,6 +42,7 @@ const BLOCKED_COMMANDS: ReadonlyMap<string, string> = new Map([
   ["rpc", "The raw RPC stream is not available remotely."],
   ["desktop", "Opening the desktop app is done on the machine itself."],
   ["account", "Account tokens outlive DAEX MCP, so they are created on the machine itself."],
+  ["ledger", "The internal DAEX feedback ledger is managed on this machine and is not available remotely."],
 ]);
 
 /**
@@ -52,7 +53,7 @@ const FULL_ACCESS_COMMANDS: ReadonlySet<string> = new Set([
   "action", "actions", "ade-browser", "cloud", "android", "app", "app-control", "apple", "apps", "archive", "archived", "artifact",
   "artifacts", "auth", "auto-update", "automation", "automations", "browser", "built-in-browser",
   "builtin-browser", "calendar", "chat", "chats", "computer", "computer-use", "config", "contacts", "cursor", "desk", "diff", "diffs",
-  "code", "codes", "device", "devices", "disk", "doctor", "drafts", "electron", "file", "files", "gh", "git", "github", "harness", "harnesses",
+  "code", "codes", "device", "devices", "disk", "doctor", "drafts", "electron", "file", "files", "gh", "git", "github", "group", "groups", "harness", "harnesses",
   "health", "help", "history", "imessage", "init", "integration", "integrations", "ios", "ios-sim", "issue", "jira", "lane", "lanes", "linear", "link", "location",
   "mac-desk", "mac-desktop", "machine", "machines", "mail", "messages", "models", "new", "notes", "notify", "open", "operation",
   "operations", "password", "passwords", "pr", "project", "projects", "proof", "provider", "providers", "proxy", "prs", "pty", "quota",
@@ -127,6 +128,8 @@ const READ_ONLY_COMMANDS: ReadonlyMap<string, ReadonlySet<string> | true> = new 
   ["terminal", new Set(["list", "read", "active"])],
   ["history", new Set(["list", "show", "commits"])],
   ["drafts", new Set(["list", "show"])],
+  ["groups", new Set(["list", "ls", "show"])],
+  ["group", new Set(["list", "ls", "show"])],
   // DAEX Scouts: the list, one scout and its status. Asking one is a turn of work (full access).
   ["scouts", new Set(["list", "ls", "show", "status"])],
   ["scout", new Set(["list", "ls", "show", "status"])],
@@ -269,6 +272,9 @@ export function checkRemoteAdeCommand(
   }
   if (command === "apps" && words[0] === "mcp") {
     return { ok: false, reason: "`daex apps mcp` is a local stdio MCP bridge for agents on this machine and is not available remotely." };
+  }
+  if (command === "mcp" && words[0] === "stdio-bridge") {
+    return { ok: false, reason: "`daex mcp stdio-bridge` is a local stdio MCP bridge for agents on this machine and is not available remotely." };
   }
   if (isServiceSignInCommand(command, words)) {
     return { ok: false, reason: `\`daex ${command} ${words.slice(0, 2).join(" ")}\` is not available remotely. ${SERVICE_SIGN_IN_REASON}` };

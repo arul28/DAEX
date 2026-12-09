@@ -20,6 +20,7 @@ import type {
   AdeUsageRangePreset,
   AdeUsageScope,
   AdeUsageStats,
+  GetTurnUsageSummaryArgs,
 } from "../../../shared/types";
 import { formatCompact, formatDayShort, formatSpend, formatTokens, relativeTimeCompact } from "../../lib/format";
 import { useAppStore } from "../../state/appStore";
@@ -51,6 +52,14 @@ import { isAdeAvailable } from "../../lib/adeAvailability";
 import { BRAND } from "../../../shared/brand";
 import { UsageMonthCard } from "../usage/UsageMonthCard";
 import { useRecentStats } from "../projects/ProjectWelcomeHome";
+import {
+  formatTurnUsageShare,
+  openTurnUsageSession,
+  turnUsageRowTokens,
+  turnUsageSessionLabel,
+  turnUsageSessionMarks,
+  useTurnUsageSummary,
+} from "../usage/turnUsageRows";
 
 const SCOPE_STORAGE_KEY = "ade.stats.scope.v1";
 const RANGE_STORAGE_KEY = "ade.stats.range.v1";
@@ -622,6 +631,173 @@ function MachineList({ machines }: { machines: readonly AdeUsageMachineContribut
         </div>
       ))}
     </dl>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Top sessions
+// ---------------------------------------------------------------------------
+
+const TOP_SESSIONS_LIMIT = 10;
+/** The per-turn ledger keeps three months; a longer range reads what it holds. */
+const TURN_LEDGER_DAYS = 90;
+
+/** The page's range as a ledger window: today from local midnight, the long presets capped at the ledger's three months. */
+function turnUsageWindow(preset: AdeUsageRangePreset): Pick<GetTurnUsageSummaryArgs, "days" | "sinceMs"> {
+  if (preset === "today") {
+    const midnight = new Date();
+    midnight.setHours(0, 0, 0, 0);
+    return { sinceMs: midnight.getTime() };
+  }
+  if (preset === "7d") return { days: 7 };
+  if (preset === "30d") return { days: 30 };
+  return { days: TURN_LEDGER_DAYS };
+}
+
+/**
+ * The chats, scouts, subagents and automations that used the most, from this
+ * computer's per-turn ledger, with a note when another computer did most of it.
+ */
+function TopSessionsCard({
+  preset,
+  providers,
+  reloadKey,
+}: {
+  preset: AdeUsageRangePreset;
+  providers: readonly AdeUsageProviderSummary[];
+  reloadKey: unknown;
+}) {
+  const machineName = useUsageMachineName();
+  const [provider, setProvider] = React.useState<string>("all");
+  const [ledgerProviders, setLedgerProviders] = React.useState<string[]>([]);
+
+  const providerOptions = React.useMemo(() => {
+    const seen = new Set<string>();
+    const merged: Array<{ value: string; label: string }> = [];
+    const add = (id: string) => {
+      if (!id || seen.has(id) || merged.length >= 8) return;
+      seen.add(id);
+      merged.push({ value: id, label: humanizeProvider(id) });
+    };
+    for (const id of ledgerProviders) add(id);
+    const scanned = [...providers]
+      .filter((entry) => entry.totalTokens > 0)
+      .sort((a, b) => b.totalTokens - a.totalTokens);
+    for (const entry of scanned) add(entry.provider);
+    return [{ value: "all", label: "All" }, ...merged];
+  }, [ledgerProviders, providers]);
+  const activeProvider = providerOptions.some((option) => option.value === provider) ? provider : "all";
+  const windowArgs = turnUsageWindow(preset);
+  const { canRead, summary, loading, failed } = useTurnUsageSummary({
+    ...windowArgs,
+    groupBy: "session",
+    limit: TOP_SESSIONS_LIMIT,
+    ...(activeProvider !== "all" ? { provider: activeProvider } : {}),
+  }, reloadKey);
+
+  React.useEffect(() => {
+    if (summary?.available) {
+      setLedgerProviders(summary.providers ?? []);
+    }
+  }, [summary]);
+
+  if (!canRead) return null;
+  const rows = summary?.available ? summary.rows : [];
+  const elsewhere = (summary?.machines ?? []).find((machine) => !machine.isLocal && machine.shareOfTokens >= 0.5) ?? null;
+  const providerLabel = activeProvider === "all" ? "usage" : `${humanizeProvider(activeProvider)} usage`;
+
+  return (
+    <section className="kit-card" aria-label="Top sessions">
+      <div className="kit-card-head">
+        <span>Top sessions</span>
+        <span className="usage-card-sub">Chats, scouts, subagents and automations on this computer</span>
+      </div>
+      <div className="kit-card-body flex flex-col gap-3">
+        {providerOptions.length > 1 ? (
+          <UsageSegmented
+            ariaLabel="Provider"
+            labelCase="sentence"
+            options={providerOptions}
+            value={activeProvider}
+            onChange={setProvider}
+          />
+        ) : null}
+        {elsewhere ? (
+          <p className="usage-footnote">
+            {`Most ${providerLabel} in this range ran on ${machineName(elsewhere.machineKey, elsewhere.machineName)} (${formatTurnUsageShare(elsewhere.shareOfTokens)}). The chats below are this computer's.`}
+          </p>
+        ) : null}
+        {loading && rows.length === 0 ? (
+          <p className="usage-footnote py-6 text-center">Loading…</p>
+        ) : failed ? (
+          <p className="usage-footnote py-6 text-center">Couldn&apos;t load top sessions.</p>
+        ) : summary && !summary.available ? (
+          <p className="usage-footnote py-6 text-center">This host does not keep a per-turn ledger.</p>
+        ) : rows.length === 0 ? (
+          <p className="usage-footnote py-6 text-center">{`No ${BRAND.NAME} chat turns in this range.`}</p>
+        ) : (
+          <table className="usage-table">
+            <thead>
+              <tr>
+                <th className="w-full">Session</th>
+                <th className="whitespace-nowrap" style={{ textAlign: "right" }}>Turns</th>
+                <th className="whitespace-nowrap" style={{ textAlign: "right" }}>Tokens</th>
+                <th className="whitespace-nowrap" style={{ textAlign: "right" }}>Value</th>
+                <th className="whitespace-nowrap" style={{ textAlign: "right" }}>Share</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row) => {
+                const label = turnUsageSessionLabel(row);
+                const openable = Boolean(row.inProject && row.sessionId);
+                const longTurns = row.longContextTurns ?? 0;
+                return (
+                  <tr
+                    key={row.sessionId ?? label}
+                    onClick={openable ? () => openTurnUsageSession(row) : undefined}
+                    onKeyDown={(event) => {
+                      if (openable && (event.key === "Enter" || event.key === " ")) {
+                        event.preventDefault();
+                        openTurnUsageSession(row);
+                      }
+                    }}
+                    tabIndex={openable ? 0 : undefined}
+                    role={openable ? "button" : undefined}
+                    title={openable ? `Open ${label}` : undefined}
+                  >
+                    <td className="w-full max-w-0">
+                      <span className="flex min-w-0 items-center gap-2">
+                        <span className="flex-none"><ProviderLogo family={row.provider} size={14} /></span>
+                        <span className="flex min-w-0 flex-1 flex-col">
+                          <span className="flex min-w-0 items-center gap-1.5">
+                            <span className="min-w-0 truncate text-[12px] text-fg" title={label}>{label}</span>
+                            {turnUsageSessionMarks(row).map((mark) => (
+                              <span key={mark.key} className="kit-tag flex-none" data-tone={mark.tone} title={mark.title}>{mark.label}</span>
+                            ))}
+                          </span>
+                          {row.model ? (
+                            <span className="truncate font-mono text-[10.5px] text-muted-fg" title={row.model}>{row.model}</span>
+                          ) : null}
+                        </span>
+                      </span>
+                    </td>
+                    <td className="usage-num whitespace-nowrap text-muted-fg" title={longTurns > 0 ? `${longTurns} past the long-context tier` : undefined}>
+                      {longTurns > 0 ? `${row.turns} · ${longTurns} long` : row.turns}
+                    </td>
+                    <td className="usage-num whitespace-nowrap text-fg">{formatTokens(turnUsageRowTokens(row))}</td>
+                    <td className="usage-num whitespace-nowrap text-muted-fg" title="At API list prices">{row.pricedTurns > 0 ? formatSpend(row.apiEquivalentUsd) : "—"}</td>
+                    <td className="usage-num whitespace-nowrap text-fg">{formatTurnUsageShare(row.shareOfTokens)}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        )}
+        {(preset === "year" || preset === "all") && rows.length > 0 ? (
+          <p className="usage-footnote">The per-turn ledger keeps the last three months.</p>
+        ) : null}
+      </div>
+    </section>
   );
 }
 
@@ -1258,6 +1434,8 @@ export function AdeUsageSection() {
                 </section>
               </div>
             ) : breakdown}
+
+            <TopSessionsCard preset={preset} providers={stats?.providers ?? []} reloadKey={stats} />
 
             <ActivityModule
               stats={stats}

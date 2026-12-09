@@ -327,6 +327,37 @@ describe("Windows Desktop seats, consent and window verbs", () => {
     }
   });
 
+  it("opens a page on a private screen only: with no private screen it starts nothing and never takes the main desktop", async () => {
+    // A page a lane's agent opens lands on the lane's own screen. When Windows
+    // cannot open a private one, the caller gets null and sends the person a
+    // consent card; this path must never fall back to the person's desktop.
+    for (const blocked of [{ passwordSaved: false }, { state: "setup_required", childSessionsEnabled: false }]) {
+      const host = { ...readyHost, ...blocked };
+      const card = answering({ decision: "accept", picked: ["allow"] });
+      const { service, driver } = windowsService({
+        requestChatInput: card.requestChatInput,
+        ops: {
+          [MAC_DESKTOP_DRIVER_OPS.windowsStatus]: () => host,
+          [MAC_DESKTOP_DRIVER_OPS.health]: () => ({ version: "1.0.0", windowsDesktop: host }),
+        },
+      });
+      try {
+        await expect(service.openOnLaneScreen({ laneId: "lane-1", url: "http://localhost:3000", chatSessionId: "chat-1" })).resolves.toBeNull();
+        expect(driver.calls.some((call) => call.op === MAC_DESKTOP_DRIVER_OPS.createDisplay)).toBe(false);
+        expect(card.asked).toEqual([]);
+        expect((await service.getStatus({ laneId: "lane-1" })).display).toBeNull();
+      } finally { service.dispose(); }
+    }
+
+    // A host that can open a private screen gets one, with the page on it.
+    const { service } = windowsService();
+    try {
+      await expect(service.openOnLaneScreen({ laneId: "lane-1", url: "localhost:3000", chatSessionId: "chat-1" }))
+        .resolves.toMatchObject({ laneId: "lane-1" });
+      expect((await service.getStatus({ laneId: "lane-1" })).display?.seatMode).toBe("private");
+    } finally { service.dispose(); }
+  });
+
   it("withdraws the real-input card at its deadline, so a caller that gave up cannot block the chat", async () => {
     // The owner's 2026-10-24 run: an agent asked for the lease, its CLI call
     // timed out, and the card stayed open for hours, refusing every later

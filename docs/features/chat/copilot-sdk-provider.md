@@ -141,7 +141,9 @@ renderer or iOS.
   one notice per served model ("Copilot used <served>, not <picked>…"), or the
   switch reason from `session.model_change.cause`. Never for Auto.
 - **Context tier** (`copilotContextTier`: `default` | `long_context`) is kept
-  only on rows listing `long_context`. The chip toggles it.
+  only on rows listing `long_context`. The chip toggles it. While a turn runs
+  the model picker is locked, so the same chip shows beside it; Copilot takes
+  the change at once and uses it from the next message.
 - **Auto profile: Copilot Fusion** (`copilotAutoTier`: `standard`, `high`,
   `max` or `intelligence`; `shared/copilotAutoTier.ts`) replaces the effort
   picker on Auto. Auto and Fusion are two engines in one picker slot: Auto
@@ -267,7 +269,7 @@ renderer or iOS.
 | DAEX level | Copilot behavior |
 |---|---|
 | Plan | Session mode `plan`, approvals manual. Leaving plan shows DAEX's plan-approval card; approving picks Copilot's recommended action (never Autopilot) and moves the chat to Ask. |
-| Ask (default) | Every request → approval card: Allow once / Allow for this session / Deny. |
+| Ask (default) | Every request → approval card: Allow once / Allow for this chat / Deny. |
 | Assisted | Copilot's safety model attaches a recommendation; DAEX auto-approves only `approve`, everything else goes to the card. Unavailable plan → Ask, with a notice. When the reviewer itself fails (`recommendation: "error"`; intermittent on runtime 1.0.117, the next session's reviewer answered), the request goes to the card and the chat says so once per session. |
 | Auto-edit | Reads and writes inside the lane worktree approved; everything else asks. |
 | Full-auto | Approved once each; `managedApprovalRequired` still asks. |
@@ -300,10 +302,11 @@ takes paths (`Get-Content paths.txt | Get-Item`).
 - **Allow for this session** appears only when Copilot can remember it
   (`canOfferSessionApproval` plus a `promptRequest` to scope the rule). The
   label names the scope, since `read`/`write`/`memory` rules cover the whole
-  kind.
+  kind, and says "for this chat" like every other card's chat-wide answer
+  ("Allow these commands for this chat").
 - A URL prompt can also offer the whole site when Copilot sends a
   `parentDomainPattern` (`copilotParentDomainApproval`): one more button, "Allow
-  *.example.com for this session", which approves the registrable domain and its
+  *.example.com for this chat", which approves the registrable domain and its
   subdomains for this session only. Copilot leaves it out for IP addresses,
   private names, public suffixes and sandbox bypass, and so does DAEX. From the
   CLI, `daex chat pending --text` lists the card's choices and `daex chat
@@ -491,7 +494,14 @@ server in the user's Copilot config (fail closed if unlistable),
   allows then run (as a notice).
 - Compaction: Compact and `/compact` run Copilot's own; Settings › Compaction
   "Compact at" sets `backgroundCompactionThreshold` (10–90%, default 80%) for
-  the next session open (Auto keeps the default).
+  the next session open (Auto keeps the default). The share is of the window
+  the chat runs (the long one on `long_context`), so a context tier change
+  also reopens the session before the next turn.
+- A background compaction often ends after its turn: DAEX keeps it open past
+  `done`, takes `session.compaction_*` events between turns (matched by
+  `compactionAttemptId`), and closes it quietly only when the session goes
+  away. `success: false` with `outcome: "not_applicable"` or `"cancelled"` is
+  not a failure ("Nothing to compact yet", "Compaction cancelled").
 
 ## Usage and quota
 

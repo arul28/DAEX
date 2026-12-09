@@ -282,7 +282,10 @@ the tab back to another checkout; only a repo that lives nowhere else closes.
 4. **SSH fallback** happens only for a paired target that came from an Advanced
    SSH route; Nearby routes are never reinterpreted as SSH.
 5. **SSH (Advanced)**: host, user, port, optional key (else ssh-agent and
-   `~/.ssh/config`). Unknown host keys need **Trust & connect**. Each alternate
+   `~/.ssh/config`). A default `~/.ssh` key with a passphrase is skipped, so
+   ssh-agent (on Windows the OpenSSH Authentication Agent pipe) signs; a chosen
+   one with no agent gets a message, not an ssh2 parse error. The host-key scan
+   reads no private key. Unknown host keys need **Trust & connect**. Each alternate
    route goes as `-o HostName=<route>` so the saved `Host` alias still applies;
    `StrictHostKeyChecking=yes` always. One 45-second startup deadline covers
    account resolution, paired dials and the SSH probe matrix.
@@ -290,7 +293,13 @@ the tab back to another checkout; only a repo that lives nowhere else closes.
    native deps, PTY worker and agent skills into the channel home when missing
    or stale, then asks the runtime to authorize this desktop as a paired device
    and upgrades the target to paired-first. Windows clients need the OpenSSH
-   Client (`Add-WindowsCapability` is named when missing).
+   Client (`Add-WindowsCapability` is named when missing). On a Windows host
+   the platform probe reports each machine-home name (folder, link, file,
+   missing, holds state), and the bootstrap uses `.daex` (`.daex-alpha`), or
+   the old `.ade` only when that is the real folder
+   (`chooseWindowsRemoteHomeName`). It never names the `.ade` junction the
+   folder move leaves: Windows refuses to create folders through it over SSH
+   ("untrusted mount point").
 7. Pick or register a remote project (`projects.add { rootPath }`).
 
 Targets persist `autoConnect` (Connect turns it on, Disconnect off) and this
@@ -422,7 +431,11 @@ and Windows Server are not.
 
 A headless machine is reachable as an SSH target, or published to the account
 with `daex connect` (`--headless` over SSH); no project is needed. It updates with
-`daex brain update --text` (staged under `$ADE_HOME/runtime/updates/`, verified,
+`daex update` on the machine: the same `machine.updateAndRestart` as the
+phone's button, with `updateOnly` so nothing newer restarts nothing. `daex
+update --machine` is refused, because the agent bridge cannot run a `cto`
+method on another machine. `daex brain update --text` is the
+fallback with no brain (staged under `$ADE_HOME/runtime/updates/`, verified,
 promoted, service restarted).
 
 ### What a standalone brain finds without an app
@@ -486,8 +499,20 @@ changes where `localhost` points and which desktop answers.
   forward. The first use of a new pair needs a person's yes ("Always for this
   lane" is remembered).
 - **A brain with no browser.** `daex browser open` on a headless brain returns
-  `forwarded_to_desktop`; a desktop holding a pin for that lane runs it and
-  acknowledges. `remoteRequestClaims.ts` lets only the first panel answer.
+  `forwarded_to_desktop` when a desktop holding a pin for that lane runs it and
+  acknowledges. `remoteRequestClaims.ts` lets only the first panel answer. When
+  no desktop takes a chat's open, the brain opens the URL on that chat's
+  lane's own screen (`openOnOwnScreen` in `remoteBrowserForwarder.ts`, then
+  `openOnLaneScreen` in `macDesktopService.ts`, starting a private screen if
+  needed) and answers `opened_on_lane_screen`. A scout, a personal chat and a
+  caller with no chat (placed by its folder, which only `daex screen` sees)
+  keep the next step, `daex screen open <url>`. On Windows it starts only a
+  private screen that can start now: with no saved password, a host that
+  cannot open one, or host facts the helper did not report, it starts
+  nothing, because the private seat waits for a password typed on that PC
+  and nobody is there; the next step tells the agent to ask
+  for the main desktop with the consent card (`daex screen start --shared
+  --reason "…"`), since only the person's yes may start that seat.
 - **The browser where the user sits.** Agent `daex browser` commands run in the
   desktop that sent the chat's last message, when that is not the agent's
   machine. `BUILT_IN_BROWSER_METHOD_ROUTES` (`desktopBridgeMethods.ts`) gives
@@ -673,7 +698,8 @@ guests) update and restart a machine from anywhere. One run per process
 (`machineUpdateInFlight.ts`); never automatic.
 
 - The client sends `targetVersion`; a machine already on it restarts nothing. No
-  version means "fix a stuck machine" and restarts.
+  version means "fix a stuck machine" and restarts, unless the call sets
+  `updateOnly` (`daex update`): then nothing newer restarts nothing.
 - **Which updater.** The brain first asks this machine's desktop app
   (`app_update.install` via `desktopAppUpdateBridge.ts`; app side
   `apps/desktop/src/main/services/updates/remoteUpdateInstall.ts`). With no app,
@@ -686,8 +712,9 @@ guests) update and restart a machine from anywhere. One run per process
   "Still on Y" after 5 minutes (35 for a download).
 - **Where.** Settings › General update rows, **Update other machines** on the
   Account page, `MachinesBehindBanner`, and this computer's restart dialog; all
-  share `components/remoteTargets/machineUpdates.ts`. The web client cannot
-  update a machine.
+  share `components/remoteTargets/machineUpdates.ts`. The web client sends the
+  same sync command as the phone (`webclient/adapter/federated.ts`), and the
+  CLI runs `daex update` on its own machine only.
 - A brain update this app did not start writes
   `<ade home>/runtime/update-status.json`, which pauses the desktop's service
   repair so it cannot put an older runtime back.

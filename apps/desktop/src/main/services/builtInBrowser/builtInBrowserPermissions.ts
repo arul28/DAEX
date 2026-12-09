@@ -1,12 +1,12 @@
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
 import { dialog } from "electron";
 import type { BrowserWindow, Session, WebContents } from "electron";
 import type { BuiltInBrowserAutoGrant, BuiltInBrowserPermissionDecision } from "../../../shared/types";
 import type { Logger } from "../logging/logger";
 import { isRecord } from "../shared/utils";
+import { writeFileAtomicAsync } from "../state/durableFile";
 
 const PERMISSION_STORE_VERSION = 1;
 const MAX_PERMISSION_DECISIONS = 500;
@@ -477,12 +477,5 @@ function normalizedString(value: unknown): string | null {
 
 async function writeJsonAtomically(filePath: string, value: unknown): Promise<void> {
   await fs.mkdir(path.dirname(filePath), { recursive: true });
-  const tempPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
-  try {
-    await fs.writeFile(tempPath, `${JSON.stringify(value, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-    await fs.rename(tempPath, filePath);
-    await fs.chmod(filePath, 0o600).catch(() => {});
-  } finally {
-    await fs.rm(tempPath, { force: true }).catch(() => {});
-  }
+  await writeFileAtomicAsync(filePath, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
 }

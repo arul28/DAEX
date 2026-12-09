@@ -259,7 +259,11 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
         setStep(session ? { kind: "choose", session } : { kind: "form" });
       } catch (cause) {
         if (cancelled) return;
-        reportUnavailable("load_failed", cause);
+        // Cross-origin FAPI calls (`origin_invalid`) intentionally degrade to
+        // Clerk's hosted sign-in page without raising a Sentry issue.
+        if (!(cause instanceof ClerkApiError && cause.code === "origin_invalid")) {
+          reportUnavailable("load_failed", cause);
+        }
         setStep({ kind: "unavailable" });
       }
     })();

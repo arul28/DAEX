@@ -3,7 +3,7 @@ import {
   type DeviceAuthorizationRequestOptions,
 } from "./deviceAuthorization";
 import { handleDeviceAppApprovalRequest, type DeviceAppApprovalOptions } from "./deviceAppApproval";
-import { authenticate, type CallerTokenEnv } from "./callerToken";
+import { authenticate, verifyCallerIdTokenSessionId, type CallerTokenEnv } from "./callerToken";
 import {
   callActivityRelay,
   signOutRelayMachine,
@@ -42,6 +42,7 @@ import {
   MAX_REFRESH_TOKEN_CHARS,
   refuseSignedOutMachine,
   requestMachineKey,
+  revokeEarlySessionGrant,
   revokeMachineGrants,
   storeMachineGrant,
   type GrantRevocationSummary,
@@ -198,14 +199,17 @@ type MachineRevocationRow = {
   revoked_at: number;
   /** The removal also signed the computer out; its refusals say `signOut: true`. */
   signOut: boolean;
+  /** Revocation cause (`removed`, `cloud_deleted`, `session_revoked`, etc.). */
+  reason?: string | null;
 };
 
 type MachineGateRow = {
   machine_key: string | null;
   device_id: string | null;
   revoked_at: number | null;
-  /** 1 for a removal that also signed the computer out (`reason` 'removed' or 'cloud_deleted'). */
+  /** 1 for a removal that also signed the computer out (`reason` 'removed', 'cloud_deleted', or 'session_revoked'). */
   sign_out: number | null;
+  reason?: string | null;
   /** Set while the person has hidden this machine from the list (`forgotten_machines`). */
   forgotten_at: number | null;
   /** Set while the account's deletion still runs again (`account_erasures`). */
@@ -711,7 +715,7 @@ async function machineGate(
   wipePending: boolean;
 }> {
   const row = await env.DB.prepare(`
-    select r.machine_key, r.device_id, r.revoked_at, r.sign_out, f.forgotten_at,
+    select r.machine_key, r.device_id, r.revoked_at, r.sign_out, r.reason, f.forgotten_at,
            (select e.deleted_at from account_erasures e where e.user_id = ?1) as account_deleted_at,
            (select 1 from machine_wipes w where w.user_id = ?1 and w.machine_key = ?2 and w.confirmed_at is null) as wipe_pending
       from (select 1) as one
@@ -719,7 +723,13 @@ async function machineGate(
       left join forgotten_machines f on f.user_id = ?1 and f.machine_key = ?2
   `).bind(userId, machineKey).first<MachineGateRow>();
   const revocation = row?.machine_key != null && row.revoked_at != null
-    ? { machine_key: row.machine_key, device_id: row.device_id, revoked_at: row.revoked_at, signOut: Number(row.sign_out) === 1 }
+    ? {
+      machine_key: row.machine_key,
+      device_id: row.device_id,
+      revoked_at: row.revoked_at,
+      signOut: Number(row.sign_out) === 1,
+      reason: row.reason ?? null,
+    }
     : null;
   return {
     revocation,
@@ -824,7 +834,9 @@ async function enforceRevocationGate(
   // not in the documented default claim set for that token shape. If they are
   // absent in production, claim-only freshness would make every removal
   // permanent — the original Blocker wearing a different hat.
-  const proof = await args.pairingProof.prove();
+  const proof = await args.pairingProof.prove(
+    revocation.reason === "session_revoked" ? { minIssuedAtMs: revocation.revoked_at } : undefined,
+  );
   if (proof.kind === "none") {
     refuse(
       "directory.register_refused",
@@ -897,9 +909,11 @@ async function completeRepair(
   // Still proof for anything later in this request, never spendable again.
   await args.pairingProof.consume();
   // A re-pair is a deliberate reconnect: the machine is listed again too.
+  // Also drop any pending relay sign-out queued before this re-pair.
   await env.DB.batch([
     env.DB.prepare("delete from revoked_machines where user_id = ? and machine_key = ?").bind(userId, input.machineKey),
     env.DB.prepare("delete from forgotten_machines where user_id = ? and machine_key = ?").bind(userId, input.machineKey),
+    env.DB.prepare("delete from pending_relay_sign_outs where user_id = ? and machine_key = ?").bind(userId, input.machineKey),
   ]);
   return null;
 }
@@ -1288,6 +1302,7 @@ async function handleRegister(
   correlationId: string,
   relayOptions: ActivityRelayOptions,
   freshInteractiveAuthentication: boolean,
+  authenticatedAtMs: number | null,
 ): Promise<Response> {
   if (request.method !== "POST") return text("method not allowed", 405);
   let raw: unknown;
@@ -1320,6 +1335,7 @@ async function handleRegister(
     pairing: input.pairing,
     pairingGrant: input.pairingGrant,
     freshInteractiveAuthentication,
+    authenticatedAtMs,
     nowMs,
   });
 
@@ -2214,8 +2230,24 @@ async function handleRequestCore(
       ...args,
       nowMs: (options.now ?? Date.now)(),
     })),
-    // The new grant is kept so a later Remove can end it (`machineGrants.ts`).
+    // The new grant is kept so a later Remove or session cleanup can end it (`machineGrants.ts`).
     escrowGrant: options.escrowGrant ?? ((args) => escrowDeviceGrant(env, {
+      ...args,
+      nowMs: (options.now ?? Date.now)(),
+      ...(env.ACTIVITY_RELAY && env.DIRECTORY_AUTH_SECRET?.trim() && env.PUSH_RELAY_URL?.trim()
+        ? {
+          syncRelaySignOut: async (entry) => {
+            const relay = await signOutRelayMachine(env, entry.userId, entry.machineKey, {
+              upsert: true,
+              revokedAtMs: entry.revokedAtMs,
+            });
+            return relay.ok;
+          },
+        }
+        : {}),
+    })),
+    extractSessionId: options.extractSessionId ?? ((args) => verifyCallerIdTokenSessionId(args, env)),
+    revokeEarlySessionGrant: options.revokeEarlySessionGrant ?? ((args) => revokeEarlySessionGrant(env, {
       ...args,
       nowMs: (options.now ?? Date.now)(),
     })),
@@ -2276,6 +2308,7 @@ async function handleRequestCore(
       correlationId,
       relayOptions,
       authentication.freshInteractiveAuthentication,
+      authentication.authenticatedAtMs,
     );
   }
   if (route.kind === "list") return await handleList(request, env, userId, authDurationMs);

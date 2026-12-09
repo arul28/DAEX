@@ -534,13 +534,15 @@ actor ChatThreadEngine {
       rowEndedAtCandidates: summary.rowEndedAtCandidates,
       latestTranscriptAt: snapshot.latestTranscriptTimestamp
     )
+    let optimisticSendInFlight = overlays.localEchoMessages.contains { $0.deliveryState == "sending" }
     let isStreaming = workChatIsStreaming(
       sessionStatus: sessionStatus,
       isLive: summary.isLive,
       transcriptIndicatesActiveTurn: snapshot.transcriptIndicatesActiveTurn,
       liveTurnActiveHint: effectiveHint,
       transcriptLatestTurnEnded: snapshot.transcriptLatestTurnEnded,
-      rowEndedAfterLatestTranscript: rowEnded
+      rowEndedAfterLatestTranscript: rowEnded,
+      optimisticSendInFlight: optimisticSendInFlight
     )
     let streamingAssistantMessageId = (isStreaming && snapshot.transcriptHasInterruptibleActivity)
       ? snapshot.latestMessageAssistantId
@@ -613,12 +615,19 @@ actor ChatThreadEngine {
 
     let activity: WorkActivityIndicator.Presentation?
     if isStreaming {
+      let derived: WorkActivityIndicator.Presentation?
       if let cached = activityPresentationCache, cached.revision == transcriptRevision {
-        activity = cached.value
+        derived = cached.value
       } else {
-        activity = chatThreadActivityPresentation(transcript)
-        activityPresentationCache = (transcriptRevision, activity)
+        derived = chatThreadActivityPresentation(transcript)
+        activityPresentationCache = (transcriptRevision, derived)
       }
+      activity = derived ?? WorkActivityIndicator.Presentation(
+        label: "Working",
+        detail: nil,
+        tint: ADEColor.accent,
+        kind: .working
+      )
     } else {
       activity = nil
     }

@@ -47,11 +47,14 @@ import {
   escapeHtml,
   FONT,
   FROM_ADDRESS,
+  isExampleAddress,
   LOGO_URL,
   lookupClerkUser,
+  readResendRefusal,
   REQUEST_TIMEOUT_MS,
   type ClerkUserLookup,
   RESEND_URL,
+  type ResendRefusal,
   SITE_URL,
 } from "./cloud/email";
 import { logCloud, reportCloudFailure, warnCloud } from "./cloud/store";
@@ -215,12 +218,12 @@ async function sendOne(env: WelcomeEmailEnv, db: D1Database, row: DueRow, sender
   if ((claim.meta?.changes ?? 0) !== 1) return;
   const attempt = row.attempts + 1;
   /** Try again next run, or end as failed after the last try. The owner hears of either. */
-  const retryLater = async (code: string) => {
+  const retryLater = async (code: string, refusal?: ResendRefusal) => {
     if (attempt >= MAX_ATTEMPTS) {
-      reportCloudFailure("welcome_email.failed", { code }, "welcome_email");
+      reportCloudFailure("welcome_email.failed", { code }, "welcome_email", refusal);
       return finish(db, row.user_id, "failed");
     }
-    reportCloudFailure("welcome_email.retrying", { code }, "welcome_email");
+    reportCloudFailure("welcome_email.retrying", { code }, "welcome_email", refusal);
     await db.prepare("update welcome_emails set claimed_at = null where user_id = ? and finished_at is null").bind(row.user_id).run();
   };
 
@@ -253,7 +256,8 @@ async function sendOne(env: WelcomeEmailEnv, db: D1Database, row: DueRow, sender
   if (lookup.kind !== "found") return retryLater(`clerk_${lookup.kind}`);
   const { user } = lookup;
   if (user.internal) return finish(db, row.user_id, "skipped_internal");
-  if (!user.email) return finish(db, row.user_id, "skipped_no_address");
+  // An example.com address is a test account's: Resend refuses it.
+  if (!user.email || isExampleAddress(user.email)) return finish(db, row.user_id, "skipped_no_address");
 
   // Any computer counts: one of the person's own, or an ADE Cloud one.
   const machine = await db.prepare(`
@@ -294,9 +298,10 @@ async function sendOne(env: WelcomeEmailEnv, db: D1Database, row: DueRow, sender
   // 409: an earlier try under the same idempotency key already reached
   // Resend (its answer was lost), so that email is the one that went.
   if (!response.ok && response.status !== 409) {
-    warnCloud("welcome_email.refused", { variant, status: response.status, attempt });
-    if (retryableResendStatus(response.status)) return retryLater(`resend_${response.status}`);
-    reportCloudFailure("welcome_email.failed", { code: `resend_${response.status}` }, "welcome_email");
+    const refusal = await readResendRefusal(response);
+    warnCloud("welcome_email.refused", { variant, status: response.status, attempt, ...refusal });
+    if (retryableResendStatus(response.status)) return retryLater(`resend_${response.status}`, refusal);
+    reportCloudFailure("welcome_email.failed", { code: `resend_${response.status}` }, "welcome_email", refusal);
     return finish(db, row.user_id, "failed", variant);
   }
   await finish(db, row.user_id, "sent", variant);

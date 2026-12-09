@@ -69,7 +69,7 @@ import {
   useAdeCloudTabsTakeTheirOrigin,
 } from "../../state/adeCloudTabs";
 import { isHostedRepositoryOrigin, normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
-import { useActiveRepositoryReader, useTabCopyPin } from "../../state/repositoryScope";
+import { useActiveRepositoryReader } from "../../state/repositoryScope";
 import { WorkToolPickerBackdrop } from "../terminals/WorkToolPickerBackdrop";
 import { useGithubProjectRemote } from "../../lib/useGithubProjectRemote";
 import { isWebClientMode } from "../../lib/webClientMode";
@@ -176,7 +176,7 @@ import { fixedFrameOf, fixedRect, fixedViewport } from "../../lib/webZoom";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { useProjectTabStripOverflow } from "./useProjectTabStripOverflow";
 import { AdeWordmark } from "../ui/AdeWordmark";
-import { isAdeCloudComputer, machineLabelForMachine, useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
+import { isAdeCloudComputer, useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import { connectedPersonRemoteCount } from "../../state/laneMachineRouting";
 import { ADE_CLOUD_MACHINE_ID, isAdeCloudBinding } from "../../../shared/adeCloud/binding";
 import { BRAND } from "../../../shared/brand";
@@ -734,7 +734,6 @@ export function TopBar({
   const usageHeaderPreferences = useUsageHeaderPreferences();
   const hasProject = Boolean(project?.rootPath);
   const projectBinding = useAppStore((s) => s.projectBinding);
-  const tabCopyPin = useTabCopyPin();
   const projectHydrated = useAppStore((s) => s.projectHydrated);
   const showWelcome = useAppStore((s) => s.showWelcome);
   const terminalAttention = useAppStore((s) => s.terminalAttention);
@@ -796,12 +795,17 @@ export function TopBar({
       // A machine that froze says so when it is reached again; once per freeze.
       for (const connection of snapshot.connections) {
         if (!connection.hostStorageWait && !connection.hostStall) continue;
-        const machineName = machineLabelForMachine({ hostname: connection.target.hostname, name: connection.target.name?.trim() || connection.target.hostname });
+        const machineIdentity = {
+          machineKey: connection.target.pairedMachine?.machineKey ?? connection.target.id,
+          targetId: connection.target.id,
+          hostname: connection.target.hostname,
+          machineName: connection.target.name?.trim() || connection.target.hostname,
+        };
         if (connection.hostStorageWait) {
-          announceHostStorageWait({ wait: connection.hostStorageWait, machineKey: connection.target.id, machineName });
+          announceHostStorageWait({ wait: connection.hostStorageWait, ...machineIdentity });
         }
         if (connection.hostStall) {
-          announceHostStall({ stall: connection.hostStall, machineKey: connection.target.id, machineName });
+          announceHostStall({ stall: connection.hostStall, ...machineIdentity });
         }
       }
     },
@@ -1701,60 +1705,6 @@ export function TopBar({
     };
   }, [openConnections, webMode]);
 
-  const checkForActiveWorkloads = useCallback(
-    async (projectRootPath: string): Promise<boolean> => {
-      if (project?.rootPath !== projectRootPath) return true;
-      // The work that stops is the work on the copy this tab closes.
-      const closingPin = tabCopyPin;
-      if (!closingPin) return true;
-
-      try {
-        const [runningSessions, agentChats] =
-          await Promise.all([
-            window.ade.sessions.list({ status: "running" }, closingPin),
-            window.ade.agentChat.list(undefined, closingPin),
-          ]);
-
-        const activeSessionCount = runningSessions.filter(
-          (session) => session.status === "running",
-        ).length;
-        const activeChatCount = agentChats.filter(
-          (chat) => chat.status === "active",
-        ).length;
-
-        const warnings: string[] = [];
-        if (activeSessionCount > 0) {
-          warnings.push(
-            `${activeSessionCount} running terminal session${activeSessionCount === 1 ? "" : "s"}`,
-          );
-        }
-        if (activeChatCount > 0) {
-          warnings.push(
-            `${activeChatCount} active chat${activeChatCount === 1 ? "" : "s"}`,
-          );
-        }
-        if (warnings.length === 0) return true;
-
-        const message = [
-          "The following active work items will be terminated:",
-          ...warnings.map((line) => `- ${line}`),
-          "",
-          "Do you want to continue?",
-        ].join("\n");
-
-        return await confirmDialog({
-          title: "You are about to close this project.",
-          message,
-          confirmLabel: "Continue",
-          destructive: true,
-        });
-      } catch {
-        return true;
-      }
-    },
-    [project?.rootPath, tabCopyPin],
-  );
-
   const handleOpenNew = useCallback(() => {
     if (isPressBlocked) return;
     openNewTab();
@@ -1916,7 +1866,6 @@ export function TopBar({
     openProjectTabRootsRef,
     openRemoteProjectTabsRef,
     setTabOrder,
-    checkForActiveWorkloads,
     isProjectBusy,
     tabSwitchRef,
     noteTabMove,
@@ -2378,7 +2327,7 @@ export function TopBar({
           .filter((entry) => entry.id === groupId || entry.machines.some((machine) => removedKeys.has(machine.bindingKey)))
           .map((entry) => entry.id);
         if (closing.length > 0) {
-          await closeTabGroups(closing, { confirm: false, checkWorkloads: false, forgetState: true });
+          await closeTabGroups(closing, { confirm: false, forgetState: true });
         }
       }
       const removed = new Set(result.removedBindingKeys);
@@ -2484,7 +2433,7 @@ export function TopBar({
         const removedRemote = openRemote.find((entry) => removedOpen.some((machine) => machine.bindingKey === entry.key)) ?? null;
         const adeCloud = remaining.length > 0 && removedRemote ? adeCloudTabFor(removedRemote) : null;
         if (!adeCloud) {
-          await closeTabGroups([groupId], { confirm: false, checkWorkloads: false, forgetState: true });
+          await closeTabGroups([groupId], { confirm: false, forgetState: true });
           return;
         }
         const store = useAppStore.getState();
@@ -2512,7 +2461,7 @@ export function TopBar({
       } catch (error) {
         // The switch failed: the tab closes rather than pointing at a removed copy.
         captureError(error, { fingerprint: ["repository-tabs", "remove-fallback-open"], level: "warning", handled: true });
-        await closeTabGroups([groupId], { confirm: false, checkWorkloads: false, forgetState: true });
+        await closeTabGroups([groupId], { confirm: false, forgetState: true });
         return;
       }
       const nextRemote = [
@@ -2649,13 +2598,13 @@ export function TopBar({
     );
     const otherIds = tabGroups.filter((entry) => entry.id !== group.id).map((entry) => entry.id);
     const rightIds = tabGroups.slice(index + 1).map((entry) => entry.id);
-    // Closing a tab on this machine asks first and checks for running work;
-    // a project on another machine keeps running there, so it closes at once.
+    // Closing a tab asks once per install (the close notice); a project on
+    // another machine keeps running there, so that tab closes at once.
     const closeOptions = machine.isLocal
-      ? { confirm: true, checkWorkloads: true, forgetState: true }
-      : { confirm: false, checkWorkloads: false, forgetState: true };
+      ? { confirm: true, forgetState: true }
+      : { confirm: false, forgetState: true };
     const closeMany = (ids: string[]) =>
-      void closeTabGroups(ids, { confirm: true, checkWorkloads: true, forgetState: true });
+      void closeTabGroups(ids, { confirm: true, forgetState: true });
     const entries: Array<ContextMenuEntry | null> = [
       !webMode && tabGroups.length > 1
         ? {

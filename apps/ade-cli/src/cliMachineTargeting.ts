@@ -291,7 +291,7 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
         throw new CliUsageError("Put --machine or --all-machines after the command: daex chat list --machine <name>.");
       }
       throw new CliUsageError(
-        `ade ${typed} runs on this machine only; --machine and --all-machines don't apply to it. `
+        `${BRAND.CLI} ${typed} runs on this machine only; --machine and --all-machines don't apply to it. `
         + "Commands that run on another machine: chat, lanes, shell, terminal, projects, usage, drafts, apple, android, screen (mac-desktop, windows-desktop), app-control, files push|pull, providers status, secrets list|copy.",
       );
     }

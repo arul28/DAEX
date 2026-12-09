@@ -1,4 +1,5 @@
 import type { McpRegistryServer } from "../../../../shared/mcpRegistry";
+import { matchMcpCatalogue } from "../../../../shared/mcpCatalogue";
 import { missingMcpSecrets, type McpRegistryApi } from "./useMcpRegistry";
 
 /**
@@ -103,3 +104,32 @@ export const MCP_STATUS_RANK: Record<McpServerStatus["kind"], number> = {
   connected: 8,
   off: 9,
 };
+
+/**
+ * Display line for an MCP server's endpoint or command (`compact: true` drops
+ * the scheme for list rows and cards).
+ */
+export function mcpServerTargetLine(
+  server: Pick<McpRegistryServer, "transport" | "url" | "command" | "args">,
+  options?: { compact?: boolean },
+): string {
+  if (server.transport === "stdio") {
+    return [server.command ?? "", ...(server.args ?? [])].filter(Boolean).join(" ");
+  }
+  const url = server.url ?? "";
+  if (!options?.compact) return url;
+  try {
+    const parsed = new URL(url);
+    return `${parsed.host}${parsed.pathname === "/" ? "" : parsed.pathname}`;
+  } catch {
+    return url;
+  }
+}
+
+/** Integrations detail page id for a registry server (`vendor-<id>` or `custom-<name>`). */
+export function mcpServerPageId(
+  server: Pick<McpRegistryServer, "name" | "transport" | "url" | "command" | "args" | "catalogueId">,
+): `vendor-${string}` | `custom-${string}` {
+  const vendor = matchMcpCatalogue(server);
+  return vendor ? `vendor-${vendor.id}` : `custom-${server.name}`;
+}

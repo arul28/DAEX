@@ -43,6 +43,7 @@ export type StoredDeviceAuthorization = {
   oauth_state_hash: string | null;
   access_token: string | null;
   refresh_token: string | null;
+  clerk_session_id: string | null;
   token_type: string | null;
   expires_in: number | null;
   error_message: string | null;
@@ -87,6 +88,7 @@ export type StoredRevocation = {
   user_id: string;
   machine_key: string;
   device_id: string | null;
+  reason?: string | null;
   revoked_at: number;
 };
 
@@ -513,15 +515,23 @@ export class FakeD1Database {
         machine_key: revocation?.machine_key ?? null,
         device_id: revocation?.device_id ?? null,
         revoked_at: revocation?.revoked_at ?? null,
+        reason: revocation?.reason ?? null,
         // No deletion here: the gate's deleted-account half runs on real SQL in cloudAccount.test.ts.
         account_deleted_at: null,
       } as T;
     }
     if (normalized.includes("from revoked_machines")) {
-      const [userId, machineKey] = values;
-      return (this.revocations.find((row) =>
+      const [userId, machineKey, staleFrom] = values;
+      const matched = this.revocations.find((row) =>
         row.user_id === userId && row.machine_key === machineKey
-      ) ?? null) as T | null;
+      ) ?? null;
+      if (normalized.includes("as stale")) {
+        const stale = staleFrom != null && this.revocations.some((row) =>
+          row.user_id === userId && row.revoked_at >= Number(staleFrom)
+        ) ? 1 : 0;
+        return { revoked_at: matched?.revoked_at ?? null, stale } as T;
+      }
+      return matched as T | null;
     }
     if (normalized.includes("count(*) as total") && normalized.includes("from machines")) {
       const [machineKey, userId] = values;
@@ -697,12 +707,13 @@ export class FakeD1Database {
       // User, machine, and expiry are all in the WHERE clause, plus "not held
       // by another in-flight registration", so a worker that loosens any of
       // them fails here instead of being absorbed.
-      const [reservedAt, grantHash, userId, machineKey, nowMs, staleBefore] = values;
+      const [reservedAt, grantHash, userId, machineKey, nowMs, minIssuedAtMs, staleBefore] = values;
       const row = this.pairingGrants.find((entry) =>
         entry.grant_hash === grantHash
         && entry.user_id === userId
         && entry.machine_key === machineKey
         && entry.expires_at > Number(nowMs)
+        && entry.created_at >= Number(minIssuedAtMs)
         && (entry.reserved_at === null || entry.reserved_at <= Number(staleBefore))
       );
       if (!row) return 0;
@@ -755,6 +766,9 @@ export class FakeD1Database {
         revoked_at: Number(revokedAt),
       });
       return 1;
+    }
+    if (normalized.includes("delete from pending_relay_sign_outs")) {
+      return 0;
     }
     if (normalized.includes("delete from revoked_machines")) {
       const [userId, machineKey] = values;
@@ -901,6 +915,7 @@ export class FakeD1Database {
         oauth_state_hash: null,
         access_token: null,
         refresh_token: null,
+        clerk_session_id: null,
         token_type: null,
         expires_in: null,
         error_message: null,
@@ -943,6 +958,7 @@ export class FakeD1Database {
           row.oauth_state_hash = null;
           row.access_token = null;
           row.refresh_token = null;
+          row.clerk_session_id = null;
           changes += 1;
         }
         return changes;
@@ -972,9 +988,9 @@ export class FakeD1Database {
       }
       if (normalized.includes("set status = 'approved'")) {
         const row = this.deviceRows.find((entry) =>
-          entry.device_code === values[5]
+          entry.device_code === values[6]
           && entry.status === "pending"
-          && entry.expires_at > Number(values[6])
+          && entry.expires_at > Number(values[7])
         );
         if (!row) return 0;
         row.status = "approved";
@@ -983,6 +999,7 @@ export class FakeD1Database {
         row.token_type = String(values[2]);
         row.expires_in = Number(values[3]);
         row.approved_at = Number(values[4]);
+        row.clerk_session_id = values[5] == null ? null : String(values[5]);
         row.code_verifier = null;
         row.oauth_state_hash = null;
         return 1;
@@ -998,6 +1015,7 @@ export class FakeD1Database {
         row.consumed_at = Number(values[0]);
         row.access_token = null;
         row.refresh_token = null;
+        if (normalized.includes("clerk_session_id = null")) row.clerk_session_id = null;
         return 1;
       }
       if (normalized.includes("set status = 'error'")) {
@@ -1021,6 +1039,7 @@ export class FakeD1Database {
         row.oauth_state_hash = null;
         row.access_token = null;
         row.refresh_token = null;
+        if (normalized.includes("clerk_session_id = null")) row.clerk_session_id = null;
         return 1;
       }
       if (normalized.includes("set last_polled_at = ?, poll_interval_seconds = ?")) {

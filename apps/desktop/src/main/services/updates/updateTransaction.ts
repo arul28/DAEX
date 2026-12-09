@@ -4,6 +4,7 @@ import type {
   UpdateTransactionStepId,
 } from "../../../shared/types";
 import { BRAND } from "../../../shared/brand";
+import { scrubFreeTextThenCut } from "../../../shared/sentry/scrub";
 
 export type {
   UpdateTransactionResult,
@@ -43,8 +44,13 @@ export type UpdateTransactionDeps = {
   expectedVersion?: string | null;
   /** Reinstall the per-user background service so it points at the new app. */
   reinstallService: () => Promise<UpdateTransactionStepOutcome>;
-  /** Restart the background service and wait for it to come back. */
-  restartService: () => Promise<UpdateTransactionStepOutcome>;
+  /**
+   * Restart the background service and wait for it to come back.
+   * `serviceReinstallFailed`: the reinstall before it failed, so the restart
+   * must really happen (it reinstalls the service); a brain that already
+   * answers on the new version (the app's own fallback, say) proves nothing.
+   */
+  restartService: (options: { serviceReinstallFailed: boolean }) => Promise<UpdateTransactionStepOutcome>;
   /** Side-effect-free probe: is the service answering, on compatible code? */
   checkHealth: () => Promise<UpdateTransactionStepOutcome & { version: string | null }>;
 };
@@ -66,10 +72,15 @@ function step(
  * result. Pure apart from the injected dependencies: no Electron, no timers, no
  * globals, so the whole matrix is testable.
  *
- * Every step runs at most once. The first failure stops the sequence and every
- * later step is recorded as `skipped`, because a service that could not be
- * installed cannot meaningfully be restarted or pinged. A dependency that
- * throws becomes a `failed` step — this never rejects.
+ * Every step runs at most once. A failure stops the sequence and every later
+ * step is recorded as `skipped`, with one exception: a failed service
+ * reinstall still goes on to the restart, because the restart reinstalls the
+ * service itself. A Windows install that failed for a moment (a lock, a file an
+ * antivirus held) then gets its second try there instead of failing the whole
+ * update (ADE-DESKTOP-5M). When the restart and the health check then pass,
+ * the update is done and the service step says it was recovered; when they do
+ * not, the service step stays the reported failure. A dependency that throws
+ * becomes a `failed` step — this never rejects.
  */
 export async function runUpdateTransaction(
   deps: UpdateTransactionDeps,
@@ -110,25 +121,23 @@ export async function runUpdateTransaction(
   try {
     serviceOutcome = await deps.reinstallService();
   } catch (error) {
-    steps.push(step("service", "failed", failureDetail(error)));
-    return finish("service");
+    serviceOutcome = { ok: false, detail: failureDetail(error) };
   }
-  if (!serviceOutcome.ok) {
-    steps.push(step("service", "failed", serviceOutcome.detail ?? ""));
-    return finish("service");
-  }
-  steps.push(step("service", "ok", serviceOutcome.detail ?? ""));
+  const serviceFailed = !serviceOutcome.ok;
+  const serviceIndex = steps.push(step("service", serviceFailed ? "failed" : "ok", serviceOutcome.detail ?? "")) - 1;
+  /** The step to report: a failed reinstall stays the cause of any later failure. */
+  const failAt = (id: UpdateTransactionStepId): UpdateTransactionResult => finish(serviceFailed ? "service" : id);
 
   let restartOutcome: UpdateTransactionStepOutcome;
   try {
-    restartOutcome = await deps.restartService();
+    restartOutcome = await deps.restartService({ serviceReinstallFailed: serviceFailed });
   } catch (error) {
     steps.push(step("restart", "failed", failureDetail(error)));
-    return finish("restart");
+    return failAt("restart");
   }
   if (!restartOutcome.ok) {
     steps.push(step("restart", "failed", restartOutcome.detail ?? ""));
-    return finish("restart");
+    return failAt("restart");
   }
   steps.push(step("restart", "ok", restartOutcome.detail ?? ""));
 
@@ -137,15 +146,28 @@ export async function runUpdateTransaction(
     healthOutcome = await deps.checkHealth();
   } catch (error) {
     steps.push(step("health", "failed", failureDetail(error)));
-    return finish("health");
+    return failAt("health");
   }
   const healthDetail = healthOutcome.detail
     ?? (healthOutcome.version ? `Background service is running ${healthOutcome.version}.` : "");
   if (!healthOutcome.ok) {
     steps.push(step("health", "failed", healthDetail));
-    return finish("health");
+    return failAt("health");
   }
   steps.push(step("health", "ok", healthDetail));
+  if (serviceFailed) {
+    // The restart reinstalled the service and the new build answers.
+    steps[serviceIndex] = step("service", "ok", `Recovered by the restart. The first reinstall failed: ${steps[serviceIndex]!.detail}`);
+  }
 
   return finish(null);
+}
+
+/**
+ * The steps as a report may carry them: each detail scrubbed of paths under
+ * the home folder, emails and secrets, and cut short. Step details quote the
+ * runtime socket, the service launcher and installer output.
+ */
+export function scrubbedTransactionSteps(steps: readonly UpdateTransactionStep[]): UpdateTransactionStep[] {
+  return steps.map((entry) => ({ ...entry, detail: entry.detail ? scrubFreeTextThenCut(entry.detail, 300) : entry.detail }));
 }

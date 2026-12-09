@@ -59,7 +59,7 @@ describe("day-2 welcome email", () => {
         if (clerkStatus[account]) return new Response("{}", { status: clerkStatus[account] });
         return Response.json({
           primary_email_address_id: "e1",
-          email_addresses: [{ id: "e1", email_address: `${account}@example.com` }],
+          email_addresses: [{ id: "e1", email_address: `${account}@example.test` }],
           private_metadata: account === "flagged_later" ? { ade_internal: true } : {},
         });
       }

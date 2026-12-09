@@ -34,7 +34,7 @@ export function createComputerUseNamespace(infra: AdapterInfra): AdeNamespace<"c
     throw new Error(`The proof list needs the ${BRAND.NAME} machine that owns this chat, and it did not answer.`);
   };
 
-  const listArtifacts = (args: ComputerUseArtifactListArgs, pin?: RuntimePinArg): Promise<ComputerUseArtifactView[]> => {
+  const listArtifacts = async (args: ComputerUseArtifactListArgs, pin?: RuntimePinArg): Promise<ComputerUseArtifactView[]> => {
     assertWebRuntimePinRoutable("computerUse.listArtifacts", pin, scope);
     return commands.call<ComputerUseArtifactView[]>("computerUse.listArtifacts", {
       artifactId: args.artifactId,

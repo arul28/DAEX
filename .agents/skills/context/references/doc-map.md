@@ -71,6 +71,7 @@ Folder names keep `ade` (`docs/features/ade-cloud/`, `docs/features/ade-mcp/`,
 | `apps/desktop/src/renderer/components/chat/**`, Work tab panes (Tools, Git, Files, iOS, App Control, Browser) | `docs/features/chat/README.md` + relevant feature | `ade-perf-work` |
 | `apps/desktop/src/renderer/components/issues/**`, `apps/desktop/src/renderer/lib/issueNavigation.ts`, `apps/desktop/src/shared/issueRefs.ts` (keywords: issue viewer, Issues tool, issue sheet, Linear link, GitHub issue) | `docs/features/issues/README.md` + `docs/features/linear-integration/README.md` | `ade-perf-work` |
 | `apps/desktop/src/renderer/components/personalChats/**` | `docs/features/personal-chats/README.md` + `docs/features/chat/README.md` | `ade-perf-work` |
+| `apps/desktop/src/renderer/components/projectDashboard/**` (keywords: new chat page, project page, project widgets, CI health, getBranchRuns) | `docs/features/terminals-and-sessions/new-chat-page.md` | `ade-perf-work` |
 | `apps/desktop/src/renderer/components/home/**` | `docs/features/music/README.md` for the Now Playing widget | — |
 | `apps/desktop/src/renderer/components/music/**` | `docs/features/music/README.md` | — |
 | `apps/desktop/src/renderer/components/browser/**` (the Browser top tab) | `docs/features/chat/README.md` ("The Browser top tab") | `ade-perf-work` |

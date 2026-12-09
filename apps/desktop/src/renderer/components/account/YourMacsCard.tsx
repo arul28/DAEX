@@ -59,6 +59,7 @@ import {
 import {
   accountSessionState,
   invalidateAccountMachines,
+  accountMachinesGeneration,
   publishAccountMachines,
   useAccountStatus,
   type AdeAccountMachine,
@@ -527,12 +528,13 @@ export function YourMacsCard({
       setLoading(false);
       return unavailable;
     }
+    const startedFor = accountMachinesGeneration();
     try {
       const next = await api.listMachines();
       setResult(next);
       // Warm the shared cache so the Connections popover opens with this list
       // instead of racing its own cold fetch.
-      publishAccountMachines(next);
+      publishAccountMachines(next, startedFor);
       return next;
     } catch {
       setResult(unavailable);

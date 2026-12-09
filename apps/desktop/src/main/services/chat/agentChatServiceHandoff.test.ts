@@ -2067,7 +2067,8 @@ describe("createAgentChatService", () => {
       const lifecycleRequest = mockState.codexRequestPayloads.find((payload) => payload.method === expectedMethod);
       expect(lifecycleRequest).toBeDefined();
       if (expectedMethod === "thread/fork") {
-        // The rewound thread is still this chat's: its shell keeps naming it.
+        // The rewound thread is still this chat's: its shell keeps naming it
+        // and it preserves the below-2x-tier Auto compaction limit.
         expect(lifecycleRequest?.params).toEqual({
           threadId: "source-thread-1",
           beforeTurnId: "turn-target",
@@ -2075,6 +2076,7 @@ describe("createAgentChatService", () => {
             shell_environment_policy: {
               set: expect.objectContaining({ ADE_CHAT_SESSION_ID: source.id, ADE_LANE_ID: "lane-1" }),
             },
+            model_auto_compact_token_limit: 240_000,
           },
         });
         expect(mockState.codexRequestPayloads.some((payload) => payload.method === "thread/rollback")).toBe(false);

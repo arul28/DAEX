@@ -36,6 +36,13 @@ Accounts (an email, or a Clerk user id that starts with user_):
   reset <account>                        back to the real plan: every test field cleared
   ads-reset <account> [free-models]      its ads choice as a new account's: no answer, the notice not delivered,
                                          no first proof, no open ads windows; free-models: its Free Models answer too
+  ledger <account> [on|off] [--note ""]  turn the background Agent Friction Ledger on or off for one account
+                                         (omit on|off to inspect); takes effect across all repos & machines
+  ledger-accounts                        list accounts with Agent Friction Ledger access rows
+  ledger-pull [--days N] [--since <iso>] [--category C] [--status S] [--source S] [--severity S]
+              [--provider P] [--os O] [--account <email|user_...>] [--limit N] [--all] [--json]
+                                         pull cross-machine agent ledger entries for analysis/consolidation
+  ledger-delete <user_id>                delete all stored ledger entries for one Clerk user id
 
   Options for act-as and limits: --days N (how long the test lasts, default 7, at most 90),
   --note "why" (kept in the change log).
@@ -112,9 +119,11 @@ const COMMAND_OPTIONS = {
   "mac-template": ["drive", "min-version"],
   winback: ["confirm"],
   "launch-live": ["confirm", "ph-link", "offset"],
+  ledger: ["note"],
+  "ledger-pull": ["days", "since", "category", "status", "source", "severity", "provider", "os", "account", "limit", "all", "json"],
 };
 /** Options that take no value. */
-const FLAG_OPTIONS = new Set(["confirm"]);
+const FLAG_OPTIONS = new Set(["confirm", "all", "json"]);
 
 function readOptions(command, args) {
   const allowed = COMMAND_OPTIONS[command] ?? [];
@@ -414,6 +423,88 @@ switch (command) {
       if (open) fail(`${open} accounts did not get it yet (failed or waiting). Run the same command again in 10 minutes; nobody gets it twice.`);
       console.log("Done: every eligible account has the email.");
     }
+    break;
+  }
+  case "ledger": {
+    if (!rest[0]) fail(`ledger takes an account and optional on|off.\n\n${USAGE}`);
+    const toggle = rest[1];
+    if (toggle !== undefined && toggle !== "on" && toggle !== "off") {
+      fail(`ledger toggle must be on or off.\n\n${USAGE}`);
+    }
+    const result = await call("ledger", {
+      action: "set_account",
+      ...accountRef(rest[0]),
+      ...(toggle !== undefined ? { enabled: toggle === "on" } : {}),
+      ...(options.note ? { note: options.note } : {}),
+    });
+    for (const row of result.accounts ?? []) {
+      console.log(`${row.userId}  ledger=${row.enabled ? "on" : "off"}  updated=${when(row.updatedAt)}${row.note ? `  note="${row.note}"` : ""}`);
+    }
+    break;
+  }
+  case "ledger-accounts": {
+    const result = await call("ledger", { action: "list_accounts" });
+    const rows = result.accounts ?? [];
+    if (!rows.length) {
+      console.log("No accounts have ledger rows yet.");
+    } else {
+      for (const row of rows) {
+        console.log(`${row.userId}  ${row.enabled ? "on " : "off"}  updated=${when(row.updatedAt)}${row.note ? `  note="${row.note}"` : ""}`);
+      }
+    }
+    break;
+  }
+  case "ledger-pull": {
+    let since;
+    if (options.since) {
+      const parsed = /^\d+$/.test(options.since) ? Number(options.since) : Date.parse(options.since);
+      if (!Number.isFinite(parsed) || parsed <= 0) fail(`--since must be an ISO timestamp or epoch ms: ${options.since}`);
+      since = parsed;
+    }
+    const days = options.days !== undefined ? whole("days", options.days) : (since === undefined ? 7 : undefined);
+    const limit = options.limit !== undefined ? whole("limit", options.limit) : 100;
+    const baseBody = {
+      action: "pull",
+      ...(since !== undefined ? { since } : {}),
+      ...(days !== undefined ? { days } : {}),
+      ...(options.category ? { category: options.category } : {}),
+      ...(options.status ? { status: options.status } : {}),
+      ...(options.source ? { source: options.source } : {}),
+      ...(options.severity ? { severity: options.severity } : {}),
+      ...(options.provider ? { provider: options.provider } : {}),
+      ...(options.os ? { os: options.os } : {}),
+      ...(options.account ? accountRef(options.account) : {}),
+      limit,
+    };
+    const allEntries = [];
+    let cursor = null;
+    do {
+      const page = await call("ledger", { ...baseBody, ...(cursor ? { cursor } : {}) });
+      allEntries.push(...(page.entries ?? []));
+      cursor = options.all === true ? (page.nextCursor ?? null) : null;
+    } while (cursor);
+    if (options.json === true) {
+      console.log(JSON.stringify({ entries: allEntries, count: allEntries.length }, null, 2));
+    } else if (!allEntries.length) {
+      console.log("No ledger entries matched.");
+    } else {
+      for (const entry of allEntries) {
+        const meta = [entry.category, entry.severity, entry.status, entry.provider, entry.os, entry.daexVersion].filter(Boolean).join(" · ");
+        console.log(`[${when(entry.updatedAt)}] (${meta}) ${entry.surface} — ${entry.key} (x${entry.hitCount})`);
+        console.log(`  ${entry.summary}`);
+        if (entry.wish) console.log(`  wish: ${entry.wish}`);
+        if (entry.userSentiment) console.log(`  sentiment: ${entry.userSentiment}`);
+        if (entry.commandOrError) console.log(`  cmd/err: ${entry.commandOrError}`);
+        console.log(`  user=${entry.userId} session=${entry.sessionId}${entry.machineKey ? ` machine=${entry.machineKey}` : ""}`);
+      }
+      console.log(`\nTotal: ${allEntries.length} entries`);
+    }
+    break;
+  }
+  case "ledger-delete": {
+    if (!rest[0]) fail(`ledger-delete takes a Clerk user id.\n\n${USAGE}`);
+    const result = await call("ledger", { action: "delete_account", userId: rest[0] });
+    console.log(`Deleted ${result.deleted ?? 0} ledger entries for ${result.userId}.`);
     break;
   }
   case "set":

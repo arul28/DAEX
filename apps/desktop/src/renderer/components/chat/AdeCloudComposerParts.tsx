@@ -16,6 +16,8 @@ import { cloudLaneChangesAvailable, cloudLaneLifeAvailable, cloudLaneMovesAvaila
 import { cloudLaneWithoutComputerForBinding, useCloudLanesWithoutComputer } from "../cloudLane/cloudLaneStores";
 import { CloudMark, CloudSizeIcon } from "../remoteTargets/cloudBrand";
 import { cn } from "../ui/cn";
+import { noticeTone } from "../ui/notice/noticeTones";
+import { ComposerStrip } from "./ProviderSignInSlot";
 import { MENU_ITEM_CLASS, MENU_SCROLL_CLASS, POPOVER_SURFACE_CLASS } from "../ui/paneMenuTokens";
 import { usePortalContainer } from "../ui/portalContainer";
 import { SmartTooltip } from "../ui/SmartTooltip";
@@ -577,5 +579,27 @@ export function AdeCloudMachineChip({
       </SmartTooltip>
       {sizeDialog}
     </>
+  );
+}
+
+/**
+ * Calm warning strip above the composer when a cloud chat's last reply ended
+ * mid-turn without a terminal event (its computer slept or restarted mid-turn).
+ */
+export function CloudTurnCutShortStrip({ kind }: { kind: "slept" | "stopped" }) {
+  const tone = noticeTone("warning");
+  return (
+    <ComposerStrip
+      accent={tone.color}
+      logo={<Warning size={13} weight="fill" style={{ color: tone.color }} />}
+      long={kind === "slept"
+        ? "This computer went to sleep before the last reply finished. Send a message to continue."
+        : "The last reply stopped before finishing. Send a message to continue."}
+      short={kind === "slept"
+        ? "Computer slept mid-reply. Send a message to continue."
+        : "Last reply stopped early. Send a message to continue."}
+      testId="cloud-turn-cut-short-note"
+      announce
+    />
   );
 }

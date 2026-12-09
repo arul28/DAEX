@@ -43,6 +43,7 @@ function catalogReasoningTiersFor(
 export function readPresetLaunchTarget(presetId: string, adeHome: string): {
   harness: AgentChatProvider;
   model: string;
+  source: HarnessPresetSource;
   reasoningEffort?: string;
   reasoningTiers?: string[];
 } | null {
@@ -59,6 +60,7 @@ export function readPresetLaunchTarget(presetId: string, adeHome: string): {
   return {
     harness: spec.harness,
     model,
+    source: spec.source,
     ...(spec.reasoningEffort?.trim() ? { reasoningEffort: spec.reasoningEffort.trim() } : {}),
     ...(reasoningTiers?.length ? { reasoningTiers } : {}),
   };

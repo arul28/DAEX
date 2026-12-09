@@ -1055,6 +1055,45 @@ extension RemoteJSONValue {
       return nil
     }
   }
+
+  /// Lossless conversion to a Foundation JSON object for `JSONSerialization` / RPC args.
+  var jsonObjectValue: Any {
+    switch self {
+    case .string(let value): return value
+    case .number(let value):
+      if let exactInt = Int(exactly: value) {
+        return exactInt
+      }
+      return value
+    case .bool(let value): return value
+    case .object(let dict): return dict.mapValues(\.jsonObjectValue)
+    case .array(let array): return array.map(\.jsonObjectValue)
+    case .null: return NSNull()
+    }
+  }
+
+  static func fromJSONObject(_ raw: Any) -> RemoteJSONValue? {
+    if raw is NSNull { return .null }
+    if let number = raw as? NSNumber {
+      // Distinguish Bool from numeric NSNumber via CFBooleanGetTypeID.
+      if CFGetTypeID(number) == CFBooleanGetTypeID() {
+        return .bool(number.boolValue)
+      }
+      return .number(number.doubleValue)
+    }
+    if let value = raw as? String { return .string(value) }
+    if let dict = raw as? [String: Any] {
+      var mapped: [String: RemoteJSONValue] = [:]
+      for (k, v) in dict {
+        if let converted = fromJSONObject(v) { mapped[k] = converted }
+      }
+      return .object(mapped)
+    }
+    if let array = raw as? [Any] {
+      return .array(array.compactMap(fromJSONObject))
+    }
+    return nil
+  }
 }
 
 struct LaneRuntimeSummary: Codable, Equatable {
@@ -2640,6 +2679,8 @@ struct CtoIdentity: Codable, Hashable, Identifiable {
   /// The person's IANA time zone. Routines run on it, so they keep their hour
   /// when the CTO lives on a computer in another zone. Older hosts omit it.
   var timeZone: String? = nil
+  /// Whether the scout/CTO may reach the account's other signed-in machines.
+  var crossMachineEnabled: Bool? = nil
   var updatedAt: String?
 
   /// Flat accessor used by UI code.
@@ -3215,6 +3256,20 @@ struct CtoLearnedChangeLossy: Decodable {
 struct CtoRefreshContextResult: Codable, Hashable {
   var refreshed: Bool
   var reason: String?
+}
+
+/// One section of `cto.previewSystemPrompt` / `bots.call` `previewSystemPrompt`.
+struct CtoSystemPromptPreviewSection: Decodable, Hashable, Identifiable {
+  var id: String
+  var title: String
+  var content: String
+}
+
+/// Returned by `previewSystemPrompt`: the assembled system prompt and its parts.
+struct CtoSystemPromptPreview: Decodable, Hashable {
+  var prompt: String
+  var tokenEstimate: Int?
+  var sections: [CtoSystemPromptPreviewSection]?
 }
 
 /// What `chat.runScheduledWorkNow` answered. Not fired (the chat is busy, the
@@ -4661,6 +4716,8 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
   /// resume row clears.
   var apiErrorStatus: Int?
   var compactionFailDetail: String? = nil
+  /// Why a compaction ended without a summary (`interrupted`, `nothing_to_compact`, …).
+  var compactionFailReason: String? = nil
   var compactionSummary: String? = nil
   var compactionAccountLabel: String? = nil
   /// True when the wire type was the legacy `subagent.completed` twin rather
@@ -4753,6 +4810,9 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
   /// stand-ins can match in every shown field, so this keeps each one's own
   /// identity through the transcript merge.
   var omittedRowOffset: Int?
+  /// Display-only neighbor sequence anchor stamped by `ChatThreadLog` so an
+  /// omitted-history notice sorts right beside its missing row without cycles.
+  var omittedRowAnchorSequence: Int? = nil
 
   init(
     sessionId: String,
@@ -4819,6 +4879,7 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     var readOnly: Bool?
     var accountLabel: String?
     var failDetail: String?
+    var failReason: String?
     var summary: String?
     var metadataMarksAdeAuthor = false
     var metadataMarksSideChat = false
@@ -4885,6 +4946,7 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
       case resumed
       case readOnly
       case failDetail
+      case failReason
       case accountLabel
       case summary
       case clientSendId
@@ -4915,6 +4977,7 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
       readOnly = try? container.decodeIfPresent(Bool.self, forKey: .readOnly)
       accountLabel = try? container.decodeIfPresent(String.self, forKey: .accountLabel)
       failDetail = try? container.decodeIfPresent(String.self, forKey: .failDetail)
+      failReason = try? container.decodeIfPresent(String.self, forKey: .failReason)
       summary = try? container.decodeIfPresent(String.self, forKey: .summary)
       clientSendId = (try? container.decodeIfPresent(String.self, forKey: .clientSendId)).flatMap { $0 }
       messageId = (try? container.decodeIfPresent(String.self, forKey: .messageId)).flatMap { $0 }
@@ -5013,6 +5076,7 @@ struct AgentChatEventEnvelope: Decodable, Identifiable, Equatable {
     apiErrorStatus = rawEvent?.apiErrorStatus
     compactionAccountLabel = rawEvent?.accountLabel
     compactionFailDetail = rawEvent?.failDetail
+    compactionFailReason = rawEvent?.failReason
     compactionSummary = rawEvent?.summary
     isLegacySubagentCompletedFrame = rawEvent?.type == "subagent.completed"
     stopSource = rawEvent?.stopSource
@@ -5843,6 +5907,15 @@ enum AgentChatEvent: Decodable, Equatable {
     supportedActions: [String],
     automaticRecoveryAttempted: Bool,
     sourceSessionId: String?
+  )
+  /// An interrupted turn the host can resume (`turn_resumable`, ADE-350);
+  /// empty `supportedActions` withdraws the offer.
+  case turnResumable(
+    provider: String,
+    turnId: String,
+    reason: String,
+    supportedActions: [String],
+    at: String
   )
   case codexTurnRecovery(
     turnId: String,
@@ -6726,6 +6799,14 @@ extension AgentChatEvent {
         automaticRecoveryAttempted: try container.decodeIfPresent(Bool.self, forKey: .automaticRecoveryAttempted) ?? false,
         sourceSessionId: try container.decodeIfPresent(String.self, forKey: .sourceSessionId)
       )
+    case "turn_resumable":
+      self = .turnResumable(
+        provider: try container.decodeIfPresent(String.self, forKey: .provider) ?? "cursor",
+        turnId: try container.decode(String.self, forKey: .turnId),
+        reason: try container.decodeIfPresent(String.self, forKey: .reason) ?? "stopped",
+        supportedActions: try container.decodeIfPresent([String].self, forKey: .supportedActions) ?? [],
+        at: try container.decodeIfPresent(String.self, forKey: .at) ?? ""
+      )
     case "codex_turn_recovery":
       self = .codexTurnRecovery(
         turnId: try container.decode(String.self, forKey: .turnId),
@@ -6976,6 +7057,7 @@ extension AgentChatEvent {
     case .codexSleep: return "codex_sleep"
     case .codexTurnStalled: return "codex_turn_stalled"
     case .turnHealth: return "turn_health"
+    case .turnResumable: return "turn_resumable"
     case .codexTurnRecovery: return "codex_turn_recovery"
     case .turnRecovery: return "turn_recovery"
     case .codexThreadDeleted: return "codex_thread_deleted"
@@ -7697,6 +7779,73 @@ struct LaneTemplate: Codable, Equatable, Identifiable {
   var id: String
   var name: String
   var description: String?
+  /// Full raw JSON fields returned by `lanes.listTemplates` so editing a
+  /// template on iOS never strips desktop-configured `envFiles`, `docker`,
+  /// `dependencies`, `mountPoints`, `copyPaths`, `portRange`, or `envVars`.
+  var rawFields: [String: RemoteJSONValue]
+
+  var setupScriptCommands: [String] {
+    guard case .object(let script) = rawFields["setupScript"] else { return [] }
+    if case .array(let list) = script["commands"] {
+      let commands: [String] = list.compactMap { item in
+        guard case .string(let command) = item else { return nil }
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+      }
+      if !commands.isEmpty { return commands }
+    }
+    if case .string(let command) = script["command"] {
+      let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+      return trimmed.isEmpty ? [] : [trimmed]
+    }
+    return []
+  }
+
+  var setupScriptCommand: String? {
+    let commands = setupScriptCommands
+    return commands.isEmpty ? nil : commands.joined(separator: "\n")
+  }
+
+  init(id: String, name: String, description: String? = nil, rawFields: [String: RemoteJSONValue] = [:]) {
+    self.id = id
+    self.name = name
+    self.description = description
+    var merged = rawFields
+    merged["id"] = .string(id)
+    merged["name"] = .string(name)
+    if let description { merged["description"] = .string(description) }
+    self.rawFields = merged
+  }
+
+  init(from decoder: Decoder) throws {
+    let raw = try [String: RemoteJSONValue](from: decoder)
+    guard case .string(let id) = raw["id"],
+          case .string(let name) = raw["name"] else {
+      throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "LaneTemplate missing id or name"))
+    }
+    let description: String?
+    if case .string(let text) = raw["description"] {
+      description = text
+    } else {
+      description = nil
+    }
+    self.id = id
+    self.name = name
+    self.description = description
+    self.rawFields = raw
+  }
+
+  func encode(to encoder: Encoder) throws {
+    var payload = rawFields
+    payload["id"] = .string(id)
+    payload["name"] = .string(name)
+    if let description {
+      payload["description"] = .string(description)
+    } else {
+      payload.removeValue(forKey: "description")
+    }
+    try payload.encode(to: encoder)
+  }
 }
 
 struct SyncRemoteCommandPolicy: Codable, Equatable {
@@ -10027,6 +10176,124 @@ struct MobileAdeUsageCostBreakdown: Decodable, Equatable {
     rows = (try? container.decode(ADELossyArray<MobileAdeUsageCostBreakdownRow>.self, forKey: .rows))?.wrappedValue ?? []
     other = try? container.decodeIfPresent(MobileAdeUsageCostBreakdownOther.self, forKey: .other)
     totals = try container.decode(MobileAdeUsageCostBreakdownTotals.self, forKey: .totals)
+  }
+}
+
+/// One row from `usage.getTurnUsageSummary` (`groupBy: "session"`).
+struct MobileAdeTurnUsageSummaryRow: Decodable, Equatable, Identifiable {
+  var id: String { sessionId ?? "\(provider):\(model ?? "unknown"):\(turns):\(inputTokens):\(outputTokens)" }
+  var provider: String
+  var model: String?
+  var turns: Int
+  var inputTokens: Int
+  var outputTokens: Int
+  var cacheReadTokens: Int
+  var cacheWriteTokens: Int
+  var apiEquivalentUsd: Double
+  var pricedTurns: Int
+  var sessionId: String?
+  var laneId: String?
+  var sessionTitle: String?
+  var inProject: Bool
+  var surface: String?
+  var identityKey: String?
+  var isSubagent: Bool
+  var longContextTurns: Int
+  var shareOfTokens: Double?
+  var lastAt: String?
+
+  private enum CodingKeys: String, CodingKey {
+    case provider, model, turns, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens
+    case apiEquivalentUsd, pricedTurns, sessionId, laneId, sessionTitle, inProject, surface
+    case identityKey, isSubagent, longContextTurns, shareOfTokens, lastAt
+  }
+
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    provider = try container.decode(String.self, forKey: .provider)
+    model = try container.decodeIfPresent(String.self, forKey: .model)
+    turns = try container.decodeIfPresent(Int.self, forKey: .turns) ?? 0
+    inputTokens = try container.decodeIfPresent(Int.self, forKey: .inputTokens) ?? 0
+    outputTokens = try container.decodeIfPresent(Int.self, forKey: .outputTokens) ?? 0
+    cacheReadTokens = try container.decodeIfPresent(Int.self, forKey: .cacheReadTokens) ?? 0
+    cacheWriteTokens = try container.decodeIfPresent(Int.self, forKey: .cacheWriteTokens) ?? 0
+    apiEquivalentUsd = try container.decodeIfPresent(Double.self, forKey: .apiEquivalentUsd) ?? 0
+    pricedTurns = try container.decodeIfPresent(Int.self, forKey: .pricedTurns) ?? 0
+    sessionId = try container.decodeIfPresent(String.self, forKey: .sessionId)
+    laneId = try container.decodeIfPresent(String.self, forKey: .laneId)
+    sessionTitle = try container.decodeIfPresent(String.self, forKey: .sessionTitle)
+    inProject = try container.decodeIfPresent(Bool.self, forKey: .inProject) ?? false
+    surface = try container.decodeIfPresent(String.self, forKey: .surface)
+    identityKey = try container.decodeIfPresent(String.self, forKey: .identityKey)
+    isSubagent = try container.decodeIfPresent(Bool.self, forKey: .isSubagent) ?? false
+    longContextTurns = try container.decodeIfPresent(Int.self, forKey: .longContextTurns) ?? 0
+    shareOfTokens = try container.decodeIfPresent(Double.self, forKey: .shareOfTokens)
+    lastAt = try container.decodeIfPresent(String.self, forKey: .lastAt)
+  }
+
+  var totalTokens: Int {
+    inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens
+  }
+
+  var displayTitle: String {
+    if let title = sessionTitle, !title.isEmpty { return title }
+    let shortId = String((sessionId ?? "").prefix(8))
+    let kind: String
+    if identityKey == "cto" {
+      kind = "CTO chat"
+    } else if isSubagent {
+      kind = "Subagent"
+    } else if surface == "automation" {
+      kind = "Automation run"
+    } else if inProject {
+      kind = "Untitled chat"
+    } else {
+      kind = "Chat in another project"
+    }
+    return shortId.isEmpty ? kind : "\(kind) · \(shortId)"
+  }
+
+  var isLongContextHeavy: Bool {
+    turns > 0 && Double(longContextTurns) / Double(turns) > 0.25
+  }
+}
+
+/// One computer's share of tokens in a `usage.getTurnUsageSummary` window.
+struct MobileAdeTurnUsageMachineShare: Decodable, Equatable, Identifiable {
+  var id: String { machineKey }
+  var machineKey: String
+  var machineName: String
+  var isLocal: Bool
+  var totalTokens: Int
+  var apiEquivalentUsd: Double
+  var shareOfTokens: Double
+}
+
+/// `usage.getTurnUsageSummary`: per-session usage attribution and cross-machine share.
+struct MobileAdeTurnUsageLedgerSummary: Decodable, Equatable {
+  var available: Bool
+  var since: String
+  var until: String
+  var turns: Int
+  var groupBy: String
+  var rows: [MobileAdeTurnUsageSummaryRow]
+  var machines: [MobileAdeTurnUsageMachineShare]
+  var omittedRows: Int?
+
+  private enum CodingKeys: String, CodingKey {
+    case available, since, until, turns, groupBy, rows, machines, omittedRows
+  }
+
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    available = try container.decodeIfPresent(Bool.self, forKey: .available) ?? false
+    since = try container.decodeIfPresent(String.self, forKey: .since) ?? ""
+    until = try container.decodeIfPresent(String.self, forKey: .until) ?? ""
+    turns = try container.decodeIfPresent(Int.self, forKey: .turns) ?? 0
+    groupBy = try container.decodeIfPresent(String.self, forKey: .groupBy) ?? "session"
+    rows = (try? container.decode(ADELossyArray<MobileAdeTurnUsageSummaryRow>.self, forKey: .rows))?.wrappedValue ?? []
+    machines = (try? container.decode(ADELossyArray<MobileAdeTurnUsageMachineShare>.self, forKey: .machines))?.wrappedValue ?? []
+    omittedRows = try container.decodeIfPresent(Int.self, forKey: .omittedRows)
   }
 }
 

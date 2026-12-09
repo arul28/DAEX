@@ -139,7 +139,10 @@ output, file contents and diffs, terminal output, clipboard, secrets.
   of the new-device sign-in email the account server sends itself
   (`cloud.new_device_email_*`, `apps/account-directory/src/newDeviceEmail.ts`;
   it never sends the address or the device), and feature-specific warnings
-  with a stable `fingerprint`.
+  with a stable `fingerprint`. A refused Resend send (new-device, welcome and
+  lifecycle emails) carries Resend's error name and message as extra data
+  (`readResendRefusal`, `apps/account-directory/src/cloud/email.ts`), with every
+  address in the message replaced by `<address>`.
 
 **What is a Sentry Log, not an issue.** Things the user is shown or can fix:
 
@@ -283,6 +286,15 @@ is `ade_feature_used` with `feature: "issues"`, `action:
 `renderer/components/app/linear/linearDisplayPreferences.ts`. No value, view,
 team, project or issue crosses; a per-control one-hour dedupe key bounds it.
 
+**New-chat page.** The Work tab's per-project new-chat page records two
+renderer facts as `ade_feature_used` with `feature: "work"`
+(`renderer/components/projectDashboard/projectDashboardAnalytics.ts`, at the
+layout store's one writer): `project_page_layout` with `outcome`
+`layout_focus`, `layout_top` or `layout_bottom`, and `project_widget_added`
+with `pw_<widget type>` (closed to `PROJECT_WIDGET_TYPES`). Never a project,
+machine, lane or widget setting. A per-value 24-hour dedupe holds it to at most
+17 a day per installation, under the existing `ade_feature_used` budget.
+
 **Scouts.** The brain records two content-free facts as `ade_feature_used`
 with `feature: "cto"` (`ctoHomeProductAnalytics.ts`): `scout_hosted`
 (`started`, `mode: "automatic"`) when its bots scope makes a scout's chat ready
@@ -319,6 +331,26 @@ service through `onTurnResumed`, with the coarse provider family only, never
 the chat, the turn or why it stopped. One event per resume (a local-only
 per-attempt dedupe key), so the continued-to-re-asked ratio is real; each is a
 person's click, under the existing `ade_feature_used` daily budget.
+
+**Turn-health actions.** A user acting on a quiet or stalled turn's card is
+`ade_feature_used` with `feature: "chat"` and `action` `turn_restarted`
+(Restart), `turn_kept_waiting` (Keep waiting), `turn_nudged` or
+`turn_retried` (Codex's Send nudge and Retry same server), with `outcome`
+`completed` or `failed`. Captured once per click in the quiet-turn handler
+(`chatQuietTurn.ts`, through `onTurnRecovered`) when the action ends, with the
+coarse provider family only, never the chat, the turn or the message; Resume
+reports as `turn_resumed` instead. The card shows at most once per silence, so
+the volume stays far under the `ade_feature_used` daily budget.
+
+**Compaction.** A chat's compaction ending is `ade_feature_used` with
+`feature: "chat"`, `action` `compaction` (or `compact_first`, the Compact
+first button), `mode` `manual` or `automatic`, the coarse provider, and
+`outcome` `completed`, `failed`, or `cancelled` for an end that is not a
+failure (a Stop, nothing to compact yet, a provider's own cancel). Captured in
+the chat service through `onCompactionOutcome`
+(`captureChatCompactionAnalytics`), never the summary, the failure text or the
+account. A ten-minute dedupe per chat, action, outcome and mode keeps it under
+the existing `ade_feature_used` daily budget.
 
 **Fast-path launch dimensions.** `ade_feature_used` for `chat` /
 `new_lane_launch` carries three closed-enum dimensions (zero extra events):

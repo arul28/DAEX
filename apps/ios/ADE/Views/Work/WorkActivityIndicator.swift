@@ -203,6 +203,17 @@ struct WorkActivityIndicator: View {
   static func derivePresentation(from transcript: [WorkChatEnvelope]) -> Presentation? {
     let workingFallback = Presentation(label: "Working", detail: nil, tint: ADEColor.accent, kind: .working)
     let endedTurnIds = Set(transcript.compactMap(Self.endedTurnId(from:)))
+    var hiddenLedgerItemIds: Set<String> = []
+    for envelope in transcript {
+      switch envelope.event {
+      case .command(let command, _, _, _, let itemId, _, _, _):
+        if isQuietAgentLedgerCommand(command) { hiddenLedgerItemIds.insert(itemId) }
+      case .toolCall(let tool, let argsText, let itemId, _, _):
+        if isQuietAgentLedgerToolCall(tool: tool, argsText: argsText) { hiddenLedgerItemIds.insert(itemId) }
+      default:
+        break
+      }
+    }
 
     for envelope in sortedWorkChatEnvelopes(transcript).reversed() {
       switch envelope.event {
@@ -219,8 +230,9 @@ struct WorkActivityIndicator: View {
         if let turnId, endedTurnIds.contains(turnId) { continue }
         return workingFallback
 
-      case .command(let command, _, _, let status, _, _, _, let turnId):
+      case .command(let command, _, _, let status, let itemId, _, _, let turnId):
         if let turnId, endedTurnIds.contains(turnId) { continue }
+        if hiddenLedgerItemIds.contains(itemId) || isQuietAgentLedgerCommand(command) { continue }
         if status == .running {
           return Presentation(
             label: "Running command",
@@ -230,8 +242,9 @@ struct WorkActivityIndicator: View {
           )
         }
 
-      case .toolCall(let tool, let argsText, _, _, let turnId):
+      case .toolCall(let tool, let argsText, let itemId, _, let turnId):
         if let turnId, endedTurnIds.contains(turnId) { continue }
+        if hiddenLedgerItemIds.contains(itemId) || isQuietAgentLedgerToolCall(tool: tool, argsText: argsText) { continue }
         let activity = workToolActivityPresentation(tool: tool, argsText: argsText)
         return Presentation(
           label: activity.label,
@@ -240,8 +253,9 @@ struct WorkActivityIndicator: View {
           kind: Self.activityKind(forTool: tool)
         )
 
-      case .toolResult(let tool, _, _, _, let turnId, let status, _, _):
+      case .toolResult(let tool, _, let itemId, _, let turnId, let status, _, _):
         if let turnId, endedTurnIds.contains(turnId) { continue }
+        if hiddenLedgerItemIds.contains(itemId) { continue }
         if status == .running {
           let activity = workToolActivityPresentation(tool: tool, argsText: nil)
           return Presentation(

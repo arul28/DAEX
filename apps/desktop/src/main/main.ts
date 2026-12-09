@@ -150,6 +150,7 @@ import {
 } from "./services/analytics/productAnalyticsService";
 import { detectInstallSource } from "./services/analytics/installSource";
 import { createSurveyService, defaultSurveyStateFile } from "./services/analytics/surveyService";
+import { cloudAccessDepsFor, cloudServerFor, DESKTOP_CLOUD_TOKEN_WAIT_MS } from "./services/adeCloud/cloudAccess";
 import { registerSurveyIpc } from "./services/analytics/registerSurveyIpc";
 import { registerSessionReplayIpc, sessionReplayConnectSources } from "./services/analytics/registerSessionReplayIpc";
 import {
@@ -167,7 +168,7 @@ import {
   captureSessionMetadataRegeneratedAnalytics,
 } from "./services/analytics/agentTurnProductAnalytics";
 import { reportCtoMessageReaction, reportScoutAsk } from "./services/analytics/ctoHomeProductAnalytics";
-import { captureChatAccountSwitchedAnalytics, captureFallbackChainAnalytics, captureFeatureUsedAnalytics, capturePendingInputDismissedAnalytics, captureSessionImportAnalytics, captureTurnResumedAnalytics } from "./services/analytics/featureProductAnalytics";
+import { captureChatAccountSwitchedAnalytics, captureFallbackChainAnalytics, captureFeatureUsedAnalytics, capturePendingInputDismissedAnalytics, captureSessionImportAnalytics, captureTurnResumedAnalytics, captureTurnRecoveryAnalytics } from "./services/analytics/featureProductAnalytics";
 import { initPerfRunFromEnv } from "./services/perf/perfLog";
 import { startMetricsSampler } from "./services/perf/metricsSampler";
 import { registerPerfIpcHandlers } from "./services/perf/perfIpc";
@@ -563,7 +564,7 @@ import { checkTrackSwitch } from "./services/updates/trackSwitchGuard";
 import { createKeepAwakeService } from "./services/power/keepAwakeService";
 import { getPowerStateService } from "./services/power/powerStateService";
 import { createMachinePowerBrainBridge } from "./services/power/machinePowerBrainBridge";
-import { runUpdateTransaction } from "./services/updates/updateTransaction";
+import { runUpdateTransaction, scrubbedTransactionSteps } from "./services/updates/updateTransaction";
 import { createInstallOnQuitController, type InstallOnQuitDecision } from "./services/updates/installOnQuit";
 import { recordInstalledDesktopApp } from "./services/native/nativeHelperPaths";
 import { isSecureStorageAvailable, isSecureStorageCheckPending, onSecureStorageAnswered, startSecureStorageCheck } from "./services/shared/secureStorage";
@@ -3142,10 +3143,23 @@ app.whenReady().then(async () => {
   // In-app surveys: this computer's own usage days, kept only while analytics
   // is on. A launch is counted a moment after startup, and a window focus
   // records the day once (no I/O for any later focus that day).
+  const surveyCloudCredentials = cloudAccessDepsFor({
+    account: () => getSharedAccountAuthService({ secretsDir: machineAdeLayout.secretsDir }),
+    directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ secretsDir: machineAdeLayout.secretsDir }),
+    logger: localRuntimeLogger,
+    onDirectoryUnavailable: (error) => localRuntimeLogger.warn("product_surveys.reward_directory_unavailable", { error: error instanceof Error ? error.name : "unknown" }),
+    tokenWaitMs: DESKTOP_CLOUD_TOKEN_WAIT_MS,
+  });
   const surveyService = createSurveyService({
     stateFilePath: defaultSurveyStateFile(productAnalyticsStateFile),
     analytics: productAnalyticsService,
     logger: localRuntimeLogger,
+    claimReward: async (input) => {
+      const server = cloudServerFor(surveyCloudCredentials);
+      if (!server?.claimSurveyReward) return null;
+      const result = await server.claimSurveyReward(input);
+      return { status: result.status, hours: result.hours, ...(result.reason ? { reason: result.reason } : {}) };
+    },
   });
   setTimeout(() => surveyService.noteLaunch(), 5_000).unref?.();
   app.on("browser-window-focus", () => surveyService.noteActive());
@@ -4427,7 +4441,17 @@ app.whenReady().then(async () => {
     // so its account is read a little later, once it has closed itself.
     setTimeout(() => {
       const report = takeWindowsInstallProgressReport(normalizeAdePackageChannel(process.env.ADE_PACKAGE_CHANNEL));
-      if (report) updateLogger.info("autoUpdate.install_progress_report", { lines: report });
+      if (!report) return;
+      // After an install that did not land, the report is the only account of
+      // why, and it exists only on that PC: send it to Sentry (warn), with
+      // home paths and secrets scrubbed.
+      if (autoUpdateService.getSnapshot().lastInstallFailed) {
+        updateLogger.warn("autoUpdate.install_progress_report", {
+          lines: report.map((line) => scrubFreeTextThenCut(line, 300)),
+        });
+      } else {
+        updateLogger.info("autoUpdate.install_progress_report", { lines: report });
+      }
     }, 30_000).unref();
   }
   remoteUpdateInstaller = createRemoteUpdateInstaller({
@@ -4712,11 +4736,16 @@ app.whenReady().then(async () => {
       .catch(() => undefined);
   };
 
+  const installedUpdate = autoUpdateService.getSnapshot().recentlyInstalled;
   const shouldRefreshRuntimeServiceAfterUpdate =
     app.isPackaged
     && process.env.NODE_ENV !== "test"
     && process.env.ADE_DISABLE_RUNTIME_SERVICE_INSTALL !== "1"
-    && autoUpdateService.getSnapshot().recentlyInstalled != null;
+    && installedUpdate != null
+    // Once per install. Without this mark, every launch until "What's new" is
+    // closed ran the service install and checks again and waited for them.
+    // A failed run sets no mark, so the next launch retries it.
+    && installedUpdate.serviceUpdatedAt == null;
   // The person quit ADE and the quit installed this update. When this is the
   // updater's own relaunch, it only finishes the install: the transaction below
   // moves the background service to the new build with no window and no Dock
@@ -4749,18 +4778,15 @@ app.whenReady().then(async () => {
     // did. Platform-agnostic: both the install and the restart dispatch through
     // the ade-cli service manager, which picks launchd or the Windows
     // per-user service itself.
-    const recentlyInstalledVersion =
-      autoUpdateService.getSnapshot().recentlyInstalled?.version ?? null;
-    // What the service must be answering as once this transaction finishes. The
-    // installed version is the fallback for an update that did not name one.
-    const expectedRuntimeVersion = recentlyInstalledVersion ?? app.getVersion();
+    // What the service must be answering as once this transaction finishes.
+    const expectedRuntimeVersion = installedUpdate.version;
     // The post-relaunch half of the same update. The pool's own repair path
     // would otherwise race these steps: it reinstalls and restarts the service
     // this transaction is already reinstalling and restarting.
     localRuntimePool.beginUpdateWindow("post_update_transaction");
     postUpdateTransactionDone = runUpdateTransaction({
       installedVersion: app.getVersion(),
-      expectedVersion: recentlyInstalledVersion,
+      expectedVersion: expectedRuntimeVersion,
       reinstallService: async () => {
         // Read who is serving this machine BEFORE the service is replaced. A
         // pre-update brain that outlives the reinstall can only be recognised
@@ -4773,10 +4799,12 @@ app.whenReady().then(async () => {
           markMachineStateMigrationComplete({ layout: machineAdeLayout });
         }
         // "skipped" is a legitimate no-op (a protocol-compatible newer brain is
-        // already running); only a real failure is a failed step.
+        // already running); only a real failure is a failed step. The
+        // installer's own step leads the detail, so a report says where it failed.
+        const message = status.message?.trim() ?? "";
         return {
           ok: status.state !== "failed",
-          detail: status.message?.trim() ?? "",
+          detail: status.state === "failed" && status.failureStep ? `[${status.failureStep}] ${message}` : message,
         };
       },
       // The app and the brain move together on an update, so restarting is the
@@ -4786,8 +4814,9 @@ app.whenReady().then(async () => {
       // "something answered": the pre-update brain can survive the service
       // reinstall, let a replacement bind the socket, and keep the machine-wide
       // sync lease — which is exactly what a green "restart not needed" hid.
-      restartService: () => runVerifiedRuntimeRestart({
+      restartService: ({ serviceReinstallFailed }) => runVerifiedRuntimeRestart({
         expectedVersion: expectedRuntimeVersion,
+        requireRestart: serviceReinstallFailed,
         probeIdentity: () => localRuntimePool.probeMachineRuntimeIdentity(),
         restartService: () => machineRecoveryService.restartBrain(),
         readStaleRuntime: () => localRuntimePool.getStaleMismatchedRuntime(),
@@ -4797,6 +4826,9 @@ app.whenReady().then(async () => {
         // that is still progressing, and a brain that never answers still
         // lets the window expire.
         onAttemptStart: () => localRuntimePool.beginUpdateWindow("post_update_transaction"),
+        // A service the reinstall left starting gets time to answer before the
+        // first check, so a brain still booting is not restarted mid-boot.
+        serviceStarting: localRuntimePool.getStatus().serviceInstall.starting === true,
         log: (event, meta) => updateLogger.info(event, meta),
       }),
       checkHealth: async () => {
@@ -4817,7 +4849,7 @@ app.whenReady().then(async () => {
         if (result.ok) {
           updateLogger.info("autoUpdate.transaction_completed", {
             version: result.version,
-            steps: result.steps,
+            steps: scrubbedTransactionSteps(result.steps),
           });
           return;
         }
@@ -4831,7 +4863,9 @@ app.whenReady().then(async () => {
           // levels of `extra`, so inside `steps` it arrived as "[Object]".
           // Scrubbed of paths, emails and secrets, and cut short.
           failedReason: failed?.detail ? scrubFreeTextThenCut(failed.detail, 300) : null,
-          steps: result.steps,
+          // Step details carry paths under the home folder (the socket, the
+          // launcher) and installer output: scrubbed like the reason.
+          steps: scrubbedTransactionSteps(result.steps),
         });
         // The new brain did not come up: when it also recorded a crash during
         // this launch, the "ADE could not start" window offers going back.
@@ -5881,6 +5915,7 @@ app.whenReady().then(async () => {
       projectId,
       adeDir: adePaths.adeDir,
       ctoMemoryService,
+      onIdentityFileDrift: ({ changedFields }) => logger.warn("cto.identity_file_drift_ignored", { changedFields }),
       // Resolved on every refresh, not captured here: the chat service does not
       // exist yet at this point in boot, and the live block must not be pinned
       // to whatever was null when the CTO service was constructed.
@@ -6208,6 +6243,13 @@ app.whenReady().then(async () => {
         outcome,
         provider,
       }),
+      onTurnRecovered: ({ provider, action, outcome }) => captureTurnRecoveryAnalytics({
+        analytics: productAnalyticsService,
+        surface: "api",
+        action,
+        outcome,
+        provider,
+      }),
       onUsageLimitAutoResumed: ({ sessionId, title }) => {
         if (!computerNoticeAllowed("agent_usage_limit_resumed", { projectIds: chatNoticeProjectIds() }, sessionId)) return;
         showChatOsNotification({
@@ -6368,6 +6410,7 @@ app.whenReady().then(async () => {
         testService,
         agentChatService,
         prService,
+        readOwnActorLogins: () => githubService.getCachedActorLogins(),
         onEvent: (event) =>
           emitProjectEvent(projectRoot, IPC.automationsEvent, event),
       });
@@ -7314,6 +7357,7 @@ app.whenReady().then(async () => {
       projectConfigService,
       usageTrackingService,
     });
+    automationService?.bindRuntime({ budgetCapService });
 
     scheduleBackgroundProjectTask(
       "prs.polling_start",
@@ -10753,11 +10797,15 @@ app.whenReady().then(async () => {
   };
 
   const closeWindowWithoutPrompt = (win: BrowserWindow): void => {
-    closeWindowWithoutQuitPrompt.add(win.id);
+    // The window can be gone already (closed while the close warning was
+    // open, or by another path): reading `win.id` then throws in the main process.
+    if (win.isDestroyed()) return;
+    const windowId = win.id;
+    closeWindowWithoutQuitPrompt.add(windowId);
     win.close();
-    if (!win.isDestroyed()) {
-      closeWindowWithoutQuitPrompt.delete(win.id);
-    }
+    // A close that did not happen (a handler kept the window) must not leave
+    // the next close of this window unprompted.
+    if (!win.isDestroyed()) closeWindowWithoutQuitPrompt.delete(windowId);
   };
 
   const handleMainWindowCloseRequested = (

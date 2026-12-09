@@ -17,6 +17,8 @@
  * card falls back to Clerk's own hosted page.
  */
 
+import { markExpected } from "../../../shared/expectedError";
+
 const CLERK_API_VERSION = "2025-11-10";
 const DEV_BROWSER_KEY = "ade-web:clerk-dev-browser";
 const DEV_BROWSER_PARAM = "__clerk_db_jwt";
@@ -93,6 +95,11 @@ export class ClerkApiError extends Error {
     this.code = args.code;
     this.status = args.status;
     this.meta = args.meta ?? {};
+    // Production Clerk FAPI rejects cross-domain origins (`origin_invalid`);
+    // callers fall back to Clerk's hosted OAuth page instead of filing an error.
+    if (args.code === "origin_invalid") {
+      markExpected(this, "environment");
+    }
   }
 }
 
@@ -214,6 +221,33 @@ function parseEnvironment(value: unknown): ClerkEnvironment {
 export function isClerkDevelopmentHost(fapiBase: string): boolean {
   try {
     return new URL(fapiBase).hostname.endsWith(".accounts.dev");
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether `pageOrigin` may call Clerk's Frontend API directly from the browser.
+ *
+ * Development instances (`*.accounts.dev`) use `__clerk_db_jwt` and accept any
+ * origin. Production instances (`https://clerk.<domain>`) enforce that the
+ * request's `Origin` host equals `<domain>` or is a subdomain of it — otherwise
+ * `/v1/client` rejects with `origin_invalid`. On any other host (e.g.
+ * `app.daex.dev` before its own Clerk domain is live, or Cloudflare Pages
+ * preview domains `*.ade-web-client.pages.dev`), the web client skips direct
+ * FAPI calls and uses Clerk's hosted OAuth page cleanly.
+ */
+export function canUseClerkFrontendApiFromOrigin(fapiBase: string, pageOrigin: string): boolean {
+  try {
+    const fapiUrl = new URL(fapiBase);
+    const originUrl = new URL(pageOrigin);
+    if (isClerkDevelopmentHost(fapiBase)) return true;
+    if (fapiUrl.protocol !== "https:" || originUrl.protocol !== "https:") return false;
+    const fapiHost = fapiUrl.hostname.toLowerCase();
+    const originHost = originUrl.hostname.toLowerCase();
+    const rootDomain = fapiHost.startsWith("clerk.") ? fapiHost.slice("clerk.".length) : fapiHost;
+    if (!rootDomain) return false;
+    return originHost === rootDomain || originHost.endsWith(`.${rootDomain}`);
   } catch {
     return false;
   }

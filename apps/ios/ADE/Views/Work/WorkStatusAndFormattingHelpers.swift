@@ -17,16 +17,45 @@ func workPendingChatCreationCommandId(_ session: TerminalSessionSummary) -> Stri
   String(session.id.dropFirst(workPendingChatCreationIdPrefix.count))
 }
 
-/// Builds the optimistic row for an offline chat creation. Buckets as a running
-/// chat (top of the list) and carries the user's chosen title/model/lane.
+/// Strips composite fleet prefixes (`fleet|<machine>|<lane>` or fleet-marked
+/// project ids) so raw internal ids never appear in orphan headers or lane chips.
+func workSanitizedOrphanLaneLabel(_ name: String?, fallback laneId: String) -> String {
+  func clean(_ raw: String?) -> String? {
+    guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+      return nil
+    }
+    if let parsed = workParseRemoteLaneId(trimmed) {
+      let plain = parsed.laneId.trimmingCharacters(in: .whitespacesAndNewlines)
+      return plain.isEmpty ? nil : plain
+    }
+    if let marked = syncFleetParseMarkedProjectId(trimmed) {
+      let plain = marked.projectId.trimmingCharacters(in: .whitespacesAndNewlines)
+      return plain.isEmpty ? nil : plain
+    }
+    if trimmed.hasPrefix("fleet|") {
+      let parts = trimmed.split(separator: "|", omittingEmptySubsequences: true)
+      if let last = parts.last, parts.count >= 2 {
+        let plain = String(last).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !plain.isEmpty { return plain }
+      }
+      return nil
+    }
+    return trimmed
+  }
+  return clean(name) ?? clean(laneId) ?? "Unknown lane"
+}
+
+/// Builds the optimistic row for an offline chat creation. Carries a calm
+/// idle/ready state (never `"running"`, so it never renders a fake "Working Xm"
+/// spinner/timer) along with the user's saved prompt text/model/lane.
 func workPendingChatCreationOptimisticSession(
   _ creation: PendingChatCreation,
   lane: LaneSummary?
 ) -> TerminalSessionSummary {
   TerminalSessionSummary(
     id: workPendingChatCreationIdPrefix + creation.id,
-    laneId: creation.laneId,
-    laneName: lane?.name ?? creation.laneId,
+    laneId: lane?.id ?? creation.laneId,
+    laneName: lane?.displayName ?? workSanitizedOrphanLaneLabel(nil, fallback: creation.laneId),
     ptyId: nil,
     tracked: true,
     pinned: false,
@@ -34,7 +63,7 @@ func workPendingChatCreationOptimisticSession(
     goal: nil,
     toolType: toolTypeForProvider(creation.provider),
     title: creation.name,
-    status: "running",
+    status: "idle",
     startedAt: creation.queuedAt,
     endedAt: nil,
     exitCode: nil,
@@ -43,7 +72,7 @@ func workPendingChatCreationOptimisticSession(
     headShaEnd: nil,
     lastOutputPreview: nil,
     summary: nil,
-    runtimeState: "running",
+    runtimeState: "idle",
     resumeCommand: nil,
     resumeMetadata: nil,
     chatIdleSinceAt: nil
@@ -1309,9 +1338,15 @@ func formattedSessionDuration(startedAt: String, endedAt: String?) -> String {
   return "\(seconds)s"
 }
 
+private let workRelativeDateFormatterLock = NSLock()
+private let workRelativeDateFormatter = RelativeDateTimeFormatter()
+
 func relativeTimestamp(_ value: String) -> String {
   guard let date = workParsedDate(value) else { return value }
-  return RelativeDateTimeFormatter().localizedString(for: date, relativeTo: Date())
+  let now = Date()
+  workRelativeDateFormatterLock.lock()
+  defer { workRelativeDateFormatterLock.unlock() }
+  return workRelativeDateFormatter.localizedString(for: date, relativeTo: now)
 }
 
 /// Ultra-compact relative-time label for sidebar rows: "now", "12m", "3h", "2d". Mirrors

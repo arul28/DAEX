@@ -4424,6 +4424,7 @@ func syncProviderNeutralRecoveryAction(_ legacyAction: String) -> String? {
   case "steer": return "nudge"
   case "interrupt_retry_same_thread": return "retry_same_runtime"
   case "restart_resume_thread": return "restart_resume"
+  case "resume_turn": return "resume_turn"
   default: return nil
   }
 }
@@ -4577,8 +4578,23 @@ final class SyncService: ObservableObject {
   /// Whether this phone currently holds a Tailscale-assigned address on a
   /// tunnel interface. Drives the "iPhone isn't on Tailscale" connection hint.
   @Published private(set) var phoneHasTailnetInterface = false
+  /// True while the post-init background Keychain warm-up is still running on a
+  /// returning launch so `ContentView` never invokes synchronous Keychain IPC
+  /// on the main thread during initial render (`ADE-IOS-27` / `ADE-IOS-3D`).
+  @Published private(set) var launchCredentialWarmupPending = false
+  /// Cached result of `pairedHostCredentialState` keyed by `(profile,
+  /// keychain.cacheGeneration)` so SwiftUI body evaluations never repeat
+  /// synchronous Keychain IPC and any Keychain write/delete/clear invalidates
+  /// the cache automatically (`ADE-IOS-27`).
+  private var cachedPairedHostCredentialState: (
+    profile: HostConnectionProfile?,
+    keychainGeneration: Int,
+    state: PairedHostCredentialState
+  )?
+
   @Published private(set) var activeHostProfile: HostConnectionProfile? {
     didSet {
+      cachedPairedHostCredentialState = nil
       // Another machine may be another account: its ADE Cloud access is unknown.
       if cloudAvailable, activeHostProfile?.hostIdentity != oldValue?.hostIdentity { cloudAvailable = false }
     }
@@ -5229,6 +5245,8 @@ final class SyncService: ObservableObject {
   /// front): the start of its reconnect window. Nil while connected.
   private var focusedNotLiveSince: Date? = Date()
   private var focusedListWindowTask: Task<Void, Never>?
+  private var offlineFailoverTask: Task<Void, Never>?
+  private var lastOfflineFailoverAt: Date?
   /// False once the focused machine has been off past the reconnect window,
   /// or the user disconnected it: its chats, sessions and lanes leave the
   /// project's lists until it is back (`fleetMachineListsWork`).
@@ -7965,25 +7983,44 @@ final class SyncService: ObservableObject {
     // unlock). Never write a new id over one the keychain may still hold:
     // every computer binds its pairing to this id. A provisional id is read
     // again when protected data becomes available (`recheckProvisionalDeviceId`).
-    let storedDeviceId = keychain.readDeviceId()
-    let deviceIdChoice = syncResolveDeviceId(
-      keychain: storedDeviceId,
-      saved: UserDefaults.standard.string(forKey: legacyDeviceIdKey),
-      makeFresh: { UUID().uuidString.lowercased() }
-    )
-    deviceId = deviceIdChoice.id
-    deviceIdIsProvisional = deviceIdChoice.provisional
-    if deviceIdChoice.writeSaved { UserDefaults.standard.set(deviceIdChoice.id, forKey: legacyDeviceIdKey) }
-    if deviceIdChoice.writeKeychain { keychain.saveDeviceId(deviceIdChoice.id) }
-    if case .failed(let status) = storedDeviceId {
-      syncServiceDeviceIdLog.error("device_id.keychain_read_failed status=\(status, privacy: .public) provisional=\(deviceIdChoice.provisional, privacy: .public)")
-      let context = ["area": "device_id", "step": "keychain_read", "provisional": String(deviceIdChoice.provisional)]
-      if status == errSecInteractionNotAllowed {
-        // A launch before the first unlock (ADE-IOS-2Y): the expected case the
-        // provisional id exists for, read again on unlock. Not a defect.
-        CrashReporting.breadcrumb("device_id", message: "keychain locked at launch", data: context)
-      } else {
-        CrashReporting.capture(NSError(domain: NSOSStatusErrorDomain, code: Int(status)), context: context)
+    //
+    // Returning launches already have the device id in UserDefaults. Using it
+    // immediately avoids synchronous Keychain IPC during `ADEApp.init`
+    // (`ADE-IOS-3D`), while a background utility task reconciles with Keychain
+    // right after init so the Keychain copy remains authoritative.
+    let savedDeviceId = UserDefaults.standard.string(forKey: legacyDeviceIdKey)?
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    let reconcileDeviceIdOffMain: Bool
+    if let savedDeviceId, !savedDeviceId.isEmpty {
+      // `syncResolveDeviceId` always treats a non-empty saved UserDefaults
+      // device id as non-provisional across all Keychain outcomes (.value,
+      // .absent, .failed). Background reconciliation still confirms with
+      // Keychain and reconnects if the Keychain copy differs.
+      deviceId = savedDeviceId
+      deviceIdIsProvisional = false
+      reconcileDeviceIdOffMain = true
+    } else {
+      reconcileDeviceIdOffMain = false
+      let storedDeviceId = keychain.readDeviceId()
+      let deviceIdChoice = syncResolveDeviceId(
+        keychain: storedDeviceId,
+        saved: savedDeviceId,
+        makeFresh: { UUID().uuidString.lowercased() }
+      )
+      deviceId = deviceIdChoice.id
+      deviceIdIsProvisional = deviceIdChoice.provisional
+      if deviceIdChoice.writeSaved { UserDefaults.standard.set(deviceIdChoice.id, forKey: legacyDeviceIdKey) }
+      if deviceIdChoice.writeKeychain { keychain.saveDeviceId(deviceIdChoice.id) }
+      if case .failed(let status) = storedDeviceId {
+        syncServiceDeviceIdLog.error("device_id.keychain_read_failed status=\(status, privacy: .public) provisional=\(deviceIdChoice.provisional, privacy: .public)")
+        let context = ["area": "device_id", "step": "keychain_read", "provisional": String(deviceIdChoice.provisional)]
+        if status == errSecInteractionNotAllowed {
+          // A launch before the first unlock (ADE-IOS-2Y): the expected case the
+          // provisional id exists for, read again on unlock. Not a defect.
+          CrashReporting.breadcrumb("device_id", message: "keychain locked at launch", data: context)
+        } else {
+          CrashReporting.capture(NSError(domain: NSOSStatusErrorDomain, code: Int(status)), context: context)
+        }
       }
     }
     MobileTrustResetPolicy.applyIfNeeded(keychain: keychain)
@@ -8002,7 +8039,11 @@ final class SyncService: ObservableObject {
     activeProjectId = UserDefaults.standard.string(forKey: activeProjectIdKey)
     activeProjectRootPath = normalizedProjectRoot(UserDefaults.standard.string(forKey: activeProjectRootPathKey))
     activeProjectHostIdentity = UserDefaults.standard.string(forKey: activeProjectHostIdentityKey)
-    activeHostProfile = loadProfile()
+    // Skip synchronous Keychain token migration inside `init()` (`ADE-IOS-3D`);
+    // after `finishInterruptedSignOutIfNeeded()` completes at the end of init,
+    // a strictly read-only background task reconciles device id and warms the
+    // pairing credential state off the main thread.
+    activeHostProfile = loadProfile(migrateToken: false)
     setHostName(activeHostProfile?.hostName)
     database.setActiveProjectId(activeProjectId)
     loadProjectVisibilityKeys()
@@ -8143,15 +8184,130 @@ final class SyncService: ObservableObject {
     // A sign-out an app kill stopped finishes before anything connects or
     // shows the account's data (`AccountSignOutProgress`).
     AccountService.shared.finishInterruptedSignOutIfNeeded()
+    scheduleLaunchKeychainWarmup(reconcileDeviceIdOffMain: reconcileDeviceIdOffMain)
     // A restored user pause means the focused computer lists no work; the
     // `connectionState` observer does not run for its first value.
     updateFocusedMachineListing()
     refreshActiveSessionsAndSnapshot()
   }
 
+  /// Warms device id and pairing credential state off the main thread after
+  /// `finishInterruptedSignOutIfNeeded()` completes. Background work is
+  /// strictly read-only (`migrate: false`); any Keychain writes happen on
+  /// `MainActor` only after verifying `pairingSignOutGeneration` is unchanged
+  /// so sign-out can never be raced or undone.
+  private func scheduleLaunchKeychainWarmup(reconcileDeviceIdOffMain: Bool) {
+    let launchProfile = activeHostProfile ?? loadProfile(migrateToken: false)
+    guard reconcileDeviceIdOffMain || launchProfile != nil else { return }
+    let signOutGenerationAtStart = pairingSignOutGeneration
+    let launchProfileKey = launchProfile.flatMap { profileStorageKey($0) }
+    let launchLegacyKeys = launchProfile.map { legacyProfileStorageKeys($0) } ?? []
+    let launchKeychain = keychain
+    if launchProfile != nil {
+      launchCredentialWarmupPending = true
+    }
+    Task.detached(priority: .utility) { [weak self] in
+      let storedDeviceId: KeychainService.StoredRead? = reconcileDeviceIdOffMain
+        ? launchKeychain.readDeviceId()
+        : nil
+
+      let keychainGenBeforeSecretRead = launchKeychain.cacheGeneration
+      var warmedSecret: String?
+      var warmedSecretReadFailed = false
+      var needsLegacyMigration = false
+      if launchProfile != nil {
+        let primaryRead = launchKeychain.readPairedSecret(
+          key: launchProfileKey,
+          legacyKeys: launchLegacyKeys,
+          migrate: false,
+          fallbackToLastPaired: false
+        )
+        switch primaryRead {
+        case .value(let token):
+          warmedSecret = token
+        case .failed:
+          warmedSecretReadFailed = true
+        case .absent:
+          if launchProfileKey != nil {
+            switch launchKeychain.readToken(hostKey: nil, migrate: false) {
+            case .value(let lastPaired):
+              warmedSecret = lastPaired
+              needsLegacyMigration = true
+            case .failed:
+              warmedSecretReadFailed = true
+            case .absent:
+              break
+            }
+          }
+        }
+      }
+
+      await MainActor.run { [weak self] in
+        guard let self else { return }
+        self.launchCredentialWarmupPending = false
+        let secretReadStillCurrent = self.keychain.cacheGeneration == keychainGenBeforeSecretRead
+
+        if let storedDeviceId {
+          let previousDeviceId = self.deviceId
+          let saved = UserDefaults.standard.string(forKey: self.legacyDeviceIdKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+          let choice = syncResolveDeviceId(
+            keychain: storedDeviceId,
+            saved: saved,
+            makeFresh: { previousDeviceId }
+          )
+          self.deviceId = choice.id
+          self.deviceIdIsProvisional = choice.provisional
+          if choice.writeSaved { UserDefaults.standard.set(choice.id, forKey: self.legacyDeviceIdKey) }
+          if choice.writeKeychain { self.keychain.saveDeviceId(choice.id) }
+          if case .failed(let status) = storedDeviceId {
+            syncServiceDeviceIdLog.error("device_id.keychain_read_failed status=\(status, privacy: .public) provisional=\(choice.provisional, privacy: .public)")
+            let context = ["area": "device_id", "step": "keychain_read", "provisional": String(choice.provisional)]
+            if status == errSecInteractionNotAllowed {
+              CrashReporting.breadcrumb("device_id", message: "keychain locked at launch", data: context)
+            } else {
+              CrashReporting.capture(NSError(domain: NSOSStatusErrorDomain, code: Int(status)), context: context)
+            }
+          }
+          if !choice.provisional,
+             choice.id != previousDeviceId,
+             self.helloSentWithProvisionalDeviceId || self.connectionState == .connected || self.connectionState == .connecting {
+            Task { await self.reconnectIfPossible() }
+          }
+        }
+
+        guard let profile = launchProfile,
+              secretReadStillCurrent,
+              self.pairingSignOutGeneration == signOutGenerationAtStart,
+              (self.activeHostProfile ?? self.loadProfile(migrateToken: false)) == profile else {
+          self.objectWillChange.send()
+          return
+        }
+        if needsLegacyMigration {
+          self.migrateTokenIfNeeded(for: profile)
+        }
+        if warmedSecretReadFailed {
+          self.pairingSecretReadFailed = true
+        }
+        let warmedState = syncPairedHostCredentialState(profile: profile) { _ in warmedSecret }
+        self.cachedPairedHostCredentialState = (
+          profile: profile,
+          keychainGeneration: self.keychain.cacheGeneration,
+          state: warmedState
+        )
+        self.objectWillChange.send()
+      }
+    }
+  }
+
   /// After a keychain read failed: take the stored device id, and connect
   /// again with the pairing secret that could not be read.
   private func recheckKeychainAfterFailedRead() {
+    let wasUnreadable = cachedPairedHostCredentialState?.state == .credentialUnreadable
+    cachedPairedHostCredentialState = nil
+    if wasUnreadable {
+      objectWillChange.send()
+    }
     recheckProvisionalDeviceId()
     guard pairingSecretReadFailed, !deviceIdIsProvisional else { return }
     pairingSecretReadFailed = false
@@ -8443,10 +8599,10 @@ final class SyncService: ObservableObject {
     }
   }
 
-  func loadProfile() -> HostConnectionProfile? {
+  func loadProfile(migrateToken: Bool = true) -> HostConnectionProfile? {
     if let data = UserDefaults.standard.data(forKey: profileKey),
        let profile = try? decoder.decode(HostConnectionProfile.self, from: data) {
-      migrateTokenIfNeeded(for: profile)
+      if migrateToken { migrateTokenIfNeeded(for: profile) }
       return profile
     }
     if let data = UserDefaults.standard.data(forKey: legacyDraftKey),
@@ -11300,6 +11456,10 @@ final class SyncService: ObservableObject {
   }
 
   func handleForegroundTransition() async {
+    if cachedPairedHostCredentialState?.state == .credentialUnreadable {
+      cachedPairedHostCredentialState = nil
+      objectWillChange.send()
+    }
     refreshPhoneTailnetInterfaceState()
     let resumeAction = syncForegroundResumeAction(
       backgroundGapSeconds: backgroundedAtUptime.map { ProcessInfo.processInfo.systemUptime - $0 }
@@ -11902,6 +12062,7 @@ final class SyncService: ObservableObject {
     // Also a secret no saved profile names (a direct pairing whose first hello
     // failed): signing out leaves no connection secret behind.
     _ = keychain.clearAllConnectionTokens()
+    cachedPairedHostCredentialState = nil
   }
 
   /// Reconcile saved account-adopted pairings with the current account.
@@ -15768,7 +15929,7 @@ final class SyncService: ObservableObject {
   /// when supplied). Newer hosts return the real registry; callers must keep a
   /// static fallback for an older host or an offline failure.
   func getSlashCommands(provider: String, laneId: String? = nil) async throws -> [HostSlashCommand] {
-    try requireInvokableRemoteAction("chat.getSlashCommands")
+    try requireInvokableRemoteAction("chat.getSlashCommands", laneId: laneId)
     var args: [String: Any] = ["provider": provider]
     if let laneId, !laneId.isEmpty {
       args["laneId"] = laneId
@@ -17176,17 +17337,33 @@ final class SyncService: ObservableObject {
     laneDeletionFailure = nil
   }
 
-  func fetchLaneTemplates(disconnectOnTimeout: Bool = true) async throws -> [LaneTemplate] {
+  func fetchLaneTemplates(
+    disconnectOnTimeout: Bool = true,
+    targetProjectId: String? = nil,
+    targetProjectRootPath: String? = nil
+  ) async throws -> [LaneTemplate] {
     try await sendDecodableCommand(
       action: "lanes.listTemplates",
       args: [:],
       disconnectOnTimeout: disconnectOnTimeout,
+      targetProjectId: targetProjectId,
+      targetProjectRootPath: targetProjectRootPath,
       as: [LaneTemplate].self
     )
   }
 
-  func fetchDefaultLaneTemplateId(disconnectOnTimeout: Bool = true) async throws -> String? {
-    let raw = try await sendCommand(action: "lanes.getDefaultTemplate", args: [:], disconnectOnTimeout: disconnectOnTimeout)
+  func fetchDefaultLaneTemplateId(
+    disconnectOnTimeout: Bool = true,
+    targetProjectId: String? = nil,
+    targetProjectRootPath: String? = nil
+  ) async throws -> String? {
+    let raw = try await sendCommand(
+      action: "lanes.getDefaultTemplate",
+      args: [:],
+      disconnectOnTimeout: disconnectOnTimeout,
+      targetProjectId: targetProjectId,
+      targetProjectRootPath: targetProjectRootPath
+    )
     if raw is NSNull { return nil }
     return raw as? String
   }
@@ -17763,8 +17940,15 @@ final class SyncService: ObservableObject {
     // so the Work list shows a "Pending sync" row until the queued command
     // drains after reconnect. `chat.create` is not queued by the generic
     // offline path (it's not host-advertised as queueable while disconnected),
-    // so enqueue it explicitly here.
-    if !canSendLiveRequests() {
+    // so enqueue it explicitly here. Commands targeting a non-focused fleet
+    // machine check that machine's liveness and never enqueue into the focused
+    // machine's offline queue.
+    if !canSendLiveCommand(targetProjectId: targetProjectId, laneId: laneId),
+       syncFleetTargetMachineKey(
+         targetProjectId: targetProjectId,
+         laneId: laneId,
+         focusedMachineKey: focusedMachineKey
+       ) == nil {
       let commandId = requestedCommandId ?? makeRequestId()
       try enqueueOperation(
         kind: "command",
@@ -17864,7 +18048,12 @@ final class SyncService: ObservableObject {
     )
     args["kickoffText"] = kickoffText
 
-    if !canSendLiveRequests() {
+    if !canSendLiveCommand(targetProjectId: targetProjectId, laneId: laneId),
+       syncFleetTargetMachineKey(
+         targetProjectId: targetProjectId,
+         laneId: laneId,
+         focusedMachineKey: focusedMachineKey
+       ) == nil {
       let commandId = makeRequestId()
       try enqueueOperation(
         kind: "command",
@@ -18043,8 +18232,8 @@ final class SyncService: ObservableObject {
   /// The app a tool call produced: its page, already bounded by the machine,
   /// and the policy the machine built for it.
   func fetchMcpApp(sessionId: String, itemId: String) async throws -> WorkMcpAppFetch {
-    try requireInvokableRemoteAction("chat.getMcpApp")
     let scope = chatCommandScope(for: sessionId)
+    try requireInvokableRemoteAction("chat.getMcpApp", targetProjectId: scope.projectId)
     let response = try await sendCommand(
       action: "chat.getMcpApp",
       args: ["sessionId": sessionId, "itemId": itemId],
@@ -18068,15 +18257,15 @@ final class SyncService: ObservableObject {
     userActivated: Bool
   ) async -> Result<Any, WorkMcpAppRefusal> {
     do {
-      try requireInvokableRemoteAction("chat.mcpAppRequest")
-      guard canSendLiveRequests() else {
+      let scope = chatCommandScope(for: sessionId)
+      try requireInvokableRemoteAction("chat.mcpAppRequest", targetProjectId: scope.projectId)
+      guard canSendLiveCommand(targetProjectId: scope.projectId, laneId: nil) else {
         return .failure(WorkMcpAppRefusal(message: "This phone is not connected to the machine right now."))
       }
       // Never send a call with its arguments dropped: a tool that changes data would run on nothing.
       guard JSONSerialization.isValidJSONObject(params) else {
         return .failure(WorkMcpAppRefusal(message: "The app sent a request that could not be encoded."))
       }
-      let scope = chatCommandScope(for: sessionId)
       let response = try await sendCommand(
         action: "chat.mcpAppRequest",
         args: [
@@ -18932,6 +19121,8 @@ final class SyncService: ObservableObject {
       "steer",
       "interrupt_retry_same_thread",
       "restart_resume_thread",
+      // Resume an interrupted turn (`turn_resumable`); `chat.recoverTurn` only.
+      "resume_turn",
     ])
     guard supportedActions.contains(action) else {
       throw NSError(
@@ -18978,6 +19169,14 @@ final class SyncService: ObservableObject {
         action: action,
         turnId: result.turnId,
         status: result.status
+      )
+    }
+    // A host with only the legacy Codex call has no Resume.
+    guard action != "resume_turn" else {
+      throw NSError(
+        domain: "ADE",
+        code: 17,
+        userInfo: [NSLocalizedDescriptionKey: "Resume is not available on this machine version. Update \(Brand.name) on the machine and reconnect."]
       )
     }
     return try await sendDecodableChatCommand(
@@ -19127,7 +19326,7 @@ final class SyncService: ObservableObject {
     // A chat's own computer (an ADE Cloud chat's) may not be the focused one:
     // its live link decides, else the focused machine's.
     if chatSessionId.map({ botChatId(for: $0) == nil && !canInvokeChatRemoteAction("chat.saveTempAttachment", sessionId: $0) }) ?? true {
-      try requireInvokableRemoteAction("chat.saveTempAttachment")
+      try requireInvokableRemoteAction("chat.saveTempAttachment", targetProjectId: targetProjectId)
     }
     var args: [String: Any] = ["dataUrl": dataUrl]
     let trimmedFilename = filename.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -19177,7 +19376,7 @@ final class SyncService: ObservableObject {
     targetProjectId: String? = nil,
     targetProjectRootPath: String? = nil
   ) async throws -> String {
-    try requireInvokableRemoteAction("chat.getImageDataUrl")
+    try requireInvokableRemoteAction("chat.getImageDataUrl", targetProjectId: targetProjectId)
     let payload = try await sendDecodableCommand(
       action: "chat.getImageDataUrl",
       args: ["path": path],
@@ -19197,13 +19396,13 @@ final class SyncService: ObservableObject {
     excludeSessionId: String?
   ) async throws -> [ChatMentionSuggestionRow] {
     let action = "chat.listMentionSuggestions"
-    try requireInvokableRemoteAction(action)
     var args: [String: Any] = ["query": query]
     var scope: (projectId: String?, rootPath: String?) = (nil, nil)
     if let excludeSessionId, !excludeSessionId.isEmpty {
       args["excludeSessionId"] = excludeSessionId
       scope = chatCommandScope(for: excludeSessionId)
     }
+    try requireInvokableRemoteAction(action, targetProjectId: scope.projectId)
     let result = try await sendDecodableCommand(
       action: action,
       args: args,
@@ -19218,7 +19417,7 @@ final class SyncService: ObservableObject {
     targetProjectId: String? = nil,
     targetProjectRootPath: String? = nil
   ) async throws -> [DraftEntry] {
-    try requireInvokableRemoteAction("chat.listDrafts")
+    try requireInvokableRemoteAction("chat.listDrafts", targetProjectId: targetProjectId)
     return try await sendDecodableCommand(
       action: "chat.listDrafts",
       args: [:],
@@ -19238,7 +19437,7 @@ final class SyncService: ObservableObject {
     targetProjectId: String? = nil,
     targetProjectRootPath: String? = nil
   ) async throws -> DraftEntry {
-    try requireInvokableRemoteAction("chat.createDraft")
+    try requireInvokableRemoteAction("chat.createDraft", targetProjectId: targetProjectId)
     var args: [String: Any] = ["text": text]
     if !attachments.isEmpty {
       args["attachments"] = chatAttachmentArgs(attachments)
@@ -19261,7 +19460,7 @@ final class SyncService: ObservableObject {
     targetProjectId: String? = nil,
     targetProjectRootPath: String? = nil
   ) async throws -> Bool {
-    try requireInvokableRemoteAction("chat.deleteDraft")
+    try requireInvokableRemoteAction("chat.deleteDraft", targetProjectId: targetProjectId)
     return try await sendDecodableCommand(
       action: "chat.deleteDraft",
       args: ["id": id],
@@ -19281,7 +19480,7 @@ final class SyncService: ObservableObject {
     targetProjectId: String? = nil,
     targetProjectRootPath: String? = nil
   ) async throws -> DraftEntry? {
-    try requireInvokableRemoteAction("chat.updateDraft")
+    try requireInvokableRemoteAction("chat.updateDraft", targetProjectId: targetProjectId)
     var args: [String: Any] = ["id": id]
     if let text { args["text"] = text }
     if unschedule {
@@ -19307,7 +19506,7 @@ final class SyncService: ObservableObject {
     targetProjectId: String? = nil,
     targetProjectRootPath: String? = nil
   ) async throws -> DraftEntry? {
-    try requireInvokableRemoteAction("chat.claimDraft")
+    try requireInvokableRemoteAction("chat.claimDraft", targetProjectId: targetProjectId)
     return try await sendDecodableCommand(
       action: "chat.claimDraft",
       args: ["id": id],
@@ -19765,8 +19964,8 @@ final class SyncService: ObservableObject {
     sessionId: String,
     itemId: String
   ) async throws {
-    try requireInvokableRemoteAction("chat.dismissPendingInput")
     let scope = chatCommandScope(for: sessionId)
+    try requireInvokableRemoteAction("chat.dismissPendingInput", targetProjectId: scope.projectId)
     _ = try await sendChatCommand(
       action: chatActionName("chat.dismissPendingInput", sessionId: sessionId),
       payload: AgentChatDismissPendingInputRequest(sessionId: sessionId, itemId: itemId),
@@ -21338,6 +21537,7 @@ final class SyncService: ObservableObject {
       activeProjectHostIdentity = nil
       UserDefaults.standard.removeObject(forKey: activeProjectHostIdentityKey)
     }
+    cachedPairedHostCredentialState = nil
     if activeHostStorageKey() != previousHostKey {
       personalChatSessions = loadCachedPersonalChats()
       personalChatsRevision &+= 1
@@ -22045,7 +22245,47 @@ final class SyncService: ObservableObject {
     return canSendLiveRequests() || isRemoteActionQueueable(action)
   }
 
-  func requireInvokableRemoteAction(_ action: String) throws {
+  func requireInvokableRemoteAction(
+    _ action: String,
+    targetProjectId: String? = nil,
+    laneId: String? = nil
+  ) throws {
+    if let machineKey = syncFleetTargetMachineKey(
+      targetProjectId: targetProjectId,
+      laneId: laneId,
+      focusedMachineKey: focusedMachineKey
+    ) {
+      guard let connection = machineFleet?.connection(for: machineKey) else {
+        throw NSError(
+          domain: "ADE",
+          code: 14,
+          userInfo: [NSLocalizedDescriptionKey: "That machine is not paired with this phone any more."]
+        )
+      }
+      guard connection.isLive else {
+        let name = connection.hostName ?? "That machine"
+        throw NSError(
+          domain: "ADE",
+          code: 14,
+          userInfo: [NSLocalizedDescriptionKey: "Can’t reach \(name) right now."]
+        )
+      }
+      guard connection.supportsAction(action) else {
+        throw NSError(
+          domain: "ADE",
+          code: 15,
+          userInfo: [NSLocalizedDescriptionKey: "This action is not available for \(connection.hostName ?? "that machine"). Reconnect to refresh capabilities."]
+        )
+      }
+      if let descriptor = connection.commandDescriptor(for: action), !descriptor.policy.allowsPhone {
+        throw NSError(
+          domain: "ADE",
+          code: 15,
+          userInfo: [NSLocalizedDescriptionKey: "This action is not available from a viewer device."]
+        )
+      }
+      return
+    }
     guard supportsRemoteAction(action) else {
       throw NSError(
         domain: "ADE",
@@ -25746,6 +25986,18 @@ final class SyncService: ObservableObject {
     socket != nil && (connectionState == .connected)
   }
 
+  /// Fleet-aware live check for commands that may route to another paired
+  /// machine via a fleet-marked `targetProjectId` or remote-namespaced `laneId`.
+  func canSendLiveCommand(targetProjectId: String?, laneId: String?) -> Bool {
+    syncCanSendLiveCommand(
+      targetProjectId: targetProjectId,
+      laneId: laneId,
+      focusedMachineKey: focusedMachineKey,
+      focusedCanSendLive: canSendLiveRequests(),
+      isFleetMachineLive: { self.machineFleet?.isLive($0) == true }
+    )
+  }
+
   private func receiveLoop(for task: URLSessionWebSocketTask) {
     Task { @MainActor in
       while self.socket === task {
@@ -27472,7 +27724,7 @@ final class SyncService: ObservableObject {
   /// identity to bypass the account fan-out's rate floor, so it is omitted
   /// rather than sent as `false` on ordinary loads — and older hosts, which
   /// only read the keys they know, ignore it.
-  func fetchAdeUsageStats(preset: String, force: Bool = false) async throws -> MobileAdeUsageStats {
+  func fetchAdeUsageStats(preset: String, force: Bool = false, scope: String? = nil) async throws -> MobileAdeUsageStats {
     guard supportsRemoteAction("usage.getAdeStats") else {
       throw NSError(
         domain: "ADE",
@@ -27487,7 +27739,7 @@ final class SyncService: ObservableObject {
     let fallback = machineWideTarget
     return try await sendDecodableCommand(
       action: "usage.getAdeStats",
-      args: adeUsageStatsCommandArgs(preset: preset, force: force),
+      args: adeUsageStatsCommandArgs(preset: preset, force: force, scope: scope),
       disconnectOnTimeout: false,
       timeoutNanoseconds: 8_000_000_000,
       targetProjectId: fallback?.id,
@@ -27508,6 +27760,32 @@ final class SyncService: ObservableObject {
       disconnectOnTimeout: false,
       timeoutNanoseconds: 8_000_000_000,
       as: MobileAdeUsageCostBreakdown.self
+    )
+  }
+
+  var canReadTurnUsageSummary: Bool { supportsRemoteAction("usage.getTurnUsageSummary") }
+
+  /// Top sessions and cross-machine usage share from the host's per-turn ledger (`usage.getTurnUsageSummary`).
+  /// Nil when the host predates it.
+  func fetchTurnUsageSummary(
+    days: Int? = nil,
+    sinceMs: Int? = nil,
+    groupBy: String = "session",
+    provider: String? = nil,
+    limit: Int? = nil
+  ) async throws -> MobileAdeTurnUsageLedgerSummary? {
+    guard canReadTurnUsageSummary else { return nil }
+    var args: [String: Any] = ["groupBy": groupBy]
+    if let days { args["days"] = days }
+    if let sinceMs { args["sinceMs"] = sinceMs }
+    if let provider { args["provider"] = provider }
+    if let limit { args["limit"] = limit }
+    return try await sendDecodableCommand(
+      action: "usage.getTurnUsageSummary",
+      args: args,
+      disconnectOnTimeout: false,
+      timeoutNanoseconds: 8_000_000_000,
+      as: MobileAdeTurnUsageLedgerSummary.self
     )
   }
 
@@ -28224,9 +28502,22 @@ final class SyncService: ObservableObject {
   /// still be read. A pairing whose credential is gone is not the same thing as
   /// no pairing, and the difference is what the user is told.
   var pairedHostCredentialState: PairedHostCredentialState {
-    syncPairedHostCredentialState(profile: activeHostProfile ?? loadProfile()) { profile in
+    let profile = activeHostProfile ?? loadProfile(migrateToken: false)
+    let currentGen = keychain.cacheGeneration
+    if let cached = cachedPairedHostCredentialState,
+       cached.profile == profile,
+       cached.keychainGeneration == currentGen {
+      return cached.state
+    }
+    let state = syncPairedHostCredentialState(profile: profile) { profile in
       tokenForProfile(profile)
     }
+    cachedPairedHostCredentialState = (
+      profile: profile,
+      keychainGeneration: keychain.cacheGeneration,
+      state: state
+    )
+    return state
   }
 
   var hasPairedHost: Bool {
@@ -31534,9 +31825,10 @@ extension SyncService {
 /// host normalizes a missing scope to `machine`. Sending an explicit
 /// `"account"` would hard-fail against a brain predating that value, and no
 /// capability bit exists to detect one.
-func adeUsageStatsCommandArgs(preset: String, force: Bool) -> [String: Any] {
+func adeUsageStatsCommandArgs(preset: String, force: Bool, scope: String? = nil) -> [String: Any] {
   var args: [String: Any] = ["preset": preset]
   if force { args["force"] = true }
+  if let scope, !scope.isEmpty { args["scope"] = scope }
   return args
 }
 
@@ -32763,7 +33055,7 @@ extension SyncService {
 
   /// Open a project that lives on another machine: focus that machine, then
   /// select the project from its catalog.
-  func openProject(_ project: MobileProjectSummary, onMachine machineKey: String) async {
+  func openProject(_ project: MobileProjectSummary, onMachine machineKey: String, accountProjectId: String? = nil) async {
     // The machine being left stays connected, like a Settings switch: its
     // projects stay on the hub and opening one again needs no new pairing.
     guard await switchFocusKeepingPrevious(toMachineKey: machineKey) else { return }
@@ -32772,7 +33064,7 @@ extension SyncService {
       candidate.id == project.id
         || (root != nil && normalizedProjectRoot(candidate.rootPath) == root)
     }
-    selectProject(match ?? project)
+    selectProject(match ?? project, accountProjectId: accountProjectId)
   }
 
   /// Focus another machine, open a project there, and wait until it is ready
@@ -33168,6 +33460,8 @@ extension SyncService {
     let isLive = connectionState == .connected
     if isLive {
       focusedNotLiveSince = nil
+      offlineFailoverTask?.cancel()
+      offlineFailoverTask = nil
     } else if focusedNotLiveSince == nil {
       focusedNotLiveSince = now
     }
@@ -33184,6 +33478,7 @@ extension SyncService {
       now: now,
       window: MachineFleet.workListReconnectWindow
     )
+    let stoppedListing = focusedMachineListsWork && !lists
     if lists != focusedMachineListsWork {
       focusedMachineListsWork = lists
       // Activity, the widgets and the Live Activity follow the lists.
@@ -33191,12 +33486,69 @@ extension SyncService {
     }
     focusedListWindowTask?.cancel()
     focusedListWindowTask = nil
+    if stoppedListing {
+      attemptOfflineFailoverIfNeeded(now: now)
+    }
     guard lists, !isLive, !isCloud, let since = focusedNotLiveSince else { return }
     let delay = max(0.1, since.addingTimeInterval(MachineFleet.workListReconnectWindow).timeIntervalSince(now) + 0.1)
     focusedListWindowTask = Task { @MainActor [weak self] in
       try? await Task.sleep(for: .seconds(delay))
       guard !Task.isCancelled else { return }
       self?.updateFocusedMachineListing()
+    }
+  }
+
+  /// Automatically shifts focus to a live fleet machine holding the same
+  /// repository/project when the focused machine drops offline past its
+  /// reconnect window (or is disconnected) while the user is inside a project.
+  func attemptOfflineFailoverIfNeeded(now: Date = Date()) {
+    guard offlineFailoverTask == nil, let activeProject else { return }
+    let target = syncOfflineFailoverTarget(
+      inActiveProject: !shouldShowProjectHub,
+      isAccountProjectScope: isAccountProjectScope,
+      isProjectSwitching: isProjectSwitching,
+      focusedMachineListsWork: focusedMachineListsWork,
+      focusedMachineKey: focusedMachineKey,
+      candidateRepos: remoteReposForActiveProject(),
+      isLive: { self.machineFleet?.isLive($0) == true },
+      isCloud: { self.isCloudFleetKey($0) },
+      displayName: { repo in
+        self.machineFleet?.machine(for: repo.machineKey)?.projects
+          .first(where: { $0.projectId == repo.projectId })?.displayName
+          ?? activeProject.displayName
+      },
+      lastFailoverAt: lastOfflineFailoverAt,
+      now: now
+    )
+    guard let target else { return }
+    let rosterSummary = machineFleet?.machine(for: target.machineKey)?.projects
+      .first(where: { $0.projectId == target.projectId })?
+      .asRemoteMachineProjectSummary
+    let summary = rosterSummary ?? MobileProjectSummary(
+      id: target.projectId,
+      displayName: target.displayName,
+      rootPath: target.rootPath,
+      lastOpenedAt: nil,
+      laneCount: 0,
+      isAvailable: true,
+      isCached: false
+    )
+    let accountProjectId = activeAccountProjectId ?? accountProjectForActiveProject()?.id
+    let fromMachineKey = focusedMachineKey
+    let selectionGeneration = projectSelectionGeneration
+    lastOfflineFailoverAt = now
+    offlineFailoverTask = Task { @MainActor [weak self] in
+      defer { self?.offlineFailoverTask = nil }
+      guard let self,
+            !Task.isCancelled,
+            !self.shouldShowProjectHub,
+            self.projectSelectionGeneration == selectionGeneration,
+            self.focusedMachineKey == fromMachineKey,
+            !self.focusedMachineListsWork,
+            self.connectionState != .connected,
+            self.machineFleet?.isLive(target.machineKey) == true
+      else { return }
+      await self.openProject(summary, onMachine: target.machineKey, accountProjectId: accountProjectId)
     }
   }
 

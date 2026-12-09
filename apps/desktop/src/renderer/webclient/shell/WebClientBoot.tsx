@@ -116,7 +116,7 @@ export function WebClientBoot() {
       const signInRoute = path === WEB_CLIENT_SIGN_IN_PATH || path === WEB_CLIENT_SIGN_IN_RETURN_PATH;
       const handoff = signInRoute ? accountClient.signInHandoff(window.location.search) : null;
       const handoffFapiBase = handoff ? accountClient.clerkFrontendApiBase() : null;
-      if (handoff && handoffFapiBase) {
+      if (handoff) {
         const { WebSignInScreen } = await import("../../components/onboarding/WebSignInGate");
         if (disposed) return;
         const account = createAccountNamespace(accountClient);
@@ -134,16 +134,18 @@ export function WebClientBoot() {
           },
         });
         const handoffSurface = handoffSignupSurface(window.location.search);
-        const setup: ClerkSignInSetup = {
-          fapiBase: handoffFapiBase,
-          fresh: handoff.fresh,
-          oauthReturnUrl: `${window.location.origin}${WEB_CLIENT_SIGN_IN_RETURN_PATH}?continue=${encodeURIComponent(handoff.continueUrl)}${handoffSurface ? `&surface=${handoffSurface}` : ""}`,
-          resumeOAuth: path === WEB_CLIENT_SIGN_IN_RETURN_PATH,
-          ...(handoffSurface ? { signupOrigin: { surface: handoffSurface, source: webSignupSource(), entry: webSignupEntry() } } : {}),
-          finish: (decorate) => {
-            window.location.assign(decorate(handoff.continueUrl));
-          },
-        };
+        const setup: ClerkSignInSetup | undefined = handoffFapiBase
+          ? {
+              fapiBase: handoffFapiBase,
+              fresh: handoff.fresh,
+              oauthReturnUrl: `${window.location.origin}${WEB_CLIENT_SIGN_IN_RETURN_PATH}?continue=${encodeURIComponent(handoff.continueUrl)}${handoffSurface ? `&surface=${handoffSurface}` : ""}`,
+              resumeOAuth: path === WEB_CLIENT_SIGN_IN_RETURN_PATH,
+              ...(handoffSurface ? { signupOrigin: { surface: handoffSurface, source: webSignupSource(), entry: webSignupEntry() } } : {}),
+              finish: (decorate) => {
+                window.location.assign(decorate(handoff.continueUrl));
+              },
+            }
+          : undefined;
         setPhase({
           kind: "signed-out",
           SignIn: function ComputerSignIn() {

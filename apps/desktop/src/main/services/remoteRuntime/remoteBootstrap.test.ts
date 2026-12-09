@@ -1,3 +1,4 @@
+import type * as ChildProcess from "node:child_process";
 import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
@@ -16,6 +17,8 @@ import {
   resolveRemoteRuntimeLayout,
   resolveWindowsRemoteRuntimeLayout,
   validateRemoteRuntimeInitializeResult,
+  cleanWindowsPowerShellStderr,
+  WINDOWS_FINALIZE_FILE_SCRIPT,
   windowsPowerShellCommand,
   windowsRuntimeRpcCommand,
   windowsSftpPath,
@@ -110,6 +113,34 @@ describe("Windows remote runtime bootstrap contracts", () => {
     expect(windowsSftpPath(layout.binary)).toBe("/C:/Users/Ada Dev/.ade-alpha/bin/ade.exe");
   });
 
+  it("uses the moved .daex home, never the .ade junction, and the old .ade only when it is the real folder", () => {
+    const profile = "C:\\Users\\Ada Dev";
+    const home = (kind: string, holdsState = false) => ({ kind, holdsState });
+    const homeOf = (homes: Record<string, unknown>, env: Record<string, string> = {}) => {
+      const platform = parseWindowsRemoteDetection(detection({ homeKinds: homes }));
+      return resolveWindowsRemoteRuntimeLayout(profile, env as NodeJS.ProcessEnv, platform.homeKinds).adeHome;
+    };
+    // After the rename: `.daex` is the folder and `.ade` a junction to it.
+    // Creating folders through the junction fails ("untrusted mount point").
+    const moved = parseWindowsRemoteDetection(detection({ homeKinds: { ".daex": home("dir", true), ".ade": home("link"), ".daex-alpha": home("missing"), ".ade-alpha": home("missing") } }));
+    const movedLayout = resolveWindowsRemoteRuntimeLayout(profile, {} as NodeJS.ProcessEnv, moved.homeKinds);
+    expect(movedLayout.adeHome).toBe("C:\\Users\\Ada Dev\\.daex");
+    expect(movedLayout.binary).toBe("C:\\Users\\Ada Dev\\.daex\\bin\\ade.exe");
+    const script = Buffer.from(windowsRuntimeRpcCommand({ layout: movedLayout, nativeDepsReady: false, ptyHostWorkerReady: false }).split(" ").at(-1) ?? "", "base64").toString("utf16le");
+    expect(script).toContain("$env:ADE_HOME = 'C:\\Users\\Ada Dev\\.daex'");
+
+    // A host not moved yet keeps its real `.ade` folder, also beside an empty `.daex`.
+    expect(homeOf({ ".daex": home("missing"), ".ade": home("dir", true) })).toBe("C:\\Users\\Ada Dev\\.ade");
+    expect(homeOf({ ".daex": home("dir"), ".ade": home("dir", true) })).toBe("C:\\Users\\Ada Dev\\.ade");
+    expect(homeOf({ ".daex": home("link"), ".ade": home("dir", true) })).toBe("C:\\Users\\Ada Dev\\.ade");
+    // A new host, or a junction with nothing behind it, gets `.daex`.
+    expect(homeOf({ ".daex": home("missing"), ".ade": home("missing") })).toBe("C:\\Users\\Ada Dev\\.daex");
+    expect(homeOf({ ".daex": home("missing"), ".ade": home("link") })).toBe("C:\\Users\\Ada Dev\\.daex");
+    // Alpha follows the same rule with its own names.
+    expect(homeOf({ ".daex-alpha": home("dir", true), ".ade-alpha": home("link") }, { ADE_PACKAGE_CHANNEL: "alpha" }))
+      .toBe("C:\\Users\\Ada Dev\\.daex-alpha");
+  });
+
   it("encodes PowerShell so profile spaces and metacharacters never appear in the SSH command", () => {
     const profile = "C:\\Users\\Ada Dev & Ops's [lab]";
     const layout = resolveWindowsRemoteRuntimeLayout(profile, {} as NodeJS.ProcessEnv);
@@ -132,7 +163,84 @@ describe("Windows remote runtime bootstrap contracts", () => {
     const command = windowsPowerShellCommand("Write-Output 'ok'");
     expect(command).toMatch(/^powershell.exe .* -EncodedCommand [A-Za-z0-9+/=]+$/);
     expect(Buffer.from(command.split(" ").at(-1) ?? "", "base64").toString("utf16le"))
-      .toBe("Write-Output 'ok'");
+      .toBe("$ProgressPreference = 'SilentlyContinue'\nWrite-Output 'ok'");
+  });
+
+  it("strips PowerShell CLIXML progress records and decodes real stderr errors", () => {
+    const progressOnly = `#< CLIXML\r\n<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><Obj S="progress" RefId="0"><MS><PR N="Record"><AV>Preparing modules for first use.</AV></PR></MS></Obj></Objs>`;
+    expect(cleanWindowsPowerShellStderr(progressOnly)).toBe("");
+
+    const withError = `#< CLIXML\r\n<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><Obj S="progress" RefId="0"><MS><PR N="Record"><AV>Preparing modules for first use.</AV></PR></MS></Obj><S S="Error">Move-Item : Cannot create a file when that file already exists._x000D__x000A_</S><S S="Error">Path &lt;C:\\ade.exe&gt;_x000D__x000A_</S></Objs>`;
+    expect(cleanWindowsPowerShellStderr(withError)).toBe(
+      "Move-Item : Cannot create a file when that file already exists.\nPath <C:\\ade.exe>",
+    );
+  });
+
+  it.skipIf(process.platform !== "win32")("executes WINDOWS_FINALIZE_FILE_SCRIPT rename-aside replacement and rollback in Windows PowerShell", async () => {
+    const { spawnSync } = await vi.importActual<typeof ChildProcess>("node:child_process");
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-win-finalize-[lab]-"));
+    const runFinalize = (failCalls: number[], payload: Record<string, unknown>) => {
+      const shim = [
+        "$script:moveCalls = 0",
+        `$script:failMoveCalls = @(${failCalls.join(", ")})`,
+        "function Move-Item {",
+        "  param([string]$LiteralPath, [string]$Destination, [switch]$Force, [string]$ErrorAction)",
+        "  $script:moveCalls += 1",
+        "  if ($script:failMoveCalls -contains $script:moveCalls) {",
+        "    throw [IO.IOException]::new('Cannot create a file when that file already exists.')",
+        "  }",
+        "  $params = @{ LiteralPath = $LiteralPath; Destination = $Destination; Force = [bool]$Force }",
+        "  if ($ErrorAction) { $params.ErrorAction = $ErrorAction }",
+        "  Microsoft.PowerShell.Management\\Move-Item @params",
+        "}",
+        WINDOWS_FINALIZE_FILE_SCRIPT,
+      ].join("\n");
+      const encoded = windowsPowerShellCommand(shim).split(" ").at(-1) ?? "";
+      return spawnSync(
+        "powershell.exe",
+        ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
+        { input: JSON.stringify(payload), encoding: "utf8", windowsHide: true },
+      );
+    };
+
+    try {
+      const dest = path.join(root, "ade.exe");
+      const temp = path.join(root, "ade.exe.tmp-1");
+      const marker = path.join(root, "ade.version");
+      const newBytes = Buffer.from("new-binary");
+      const sha256 = crypto.createHash("sha256").update(newBytes).digest("hex");
+
+      // 1. First Move-Item fails (running binary) -> rename-aside replaces destination and cleans .old-*.
+      fs.writeFileSync(dest, "old-binary");
+      fs.writeFileSync(temp, newBytes);
+      const replaced = runFinalize([1], { temp, destination: dest, size: newBytes.length, sha256, markerPath: marker, markerValue: "1.2.142" });
+      expect(replaced.status, replaced.stderr).toBe(0);
+      expect(cleanWindowsPowerShellStderr(replaced.stderr)).toBe("");
+      expect(fs.readFileSync(dest, "utf8")).toBe("new-binary");
+      expect(fs.readFileSync(marker, "utf8").trim()).toBe("1.2.142");
+      expect(fs.readdirSync(root).filter((name) => name.includes(".old-"))).toEqual([]);
+
+      // 2. First and replacement Move-Item fail -> rollback restores original destination intact.
+      fs.writeFileSync(dest, "original-binary");
+      fs.writeFileSync(temp, newBytes);
+      const rolledBack = runFinalize([1, 3], { temp, destination: dest, size: newBytes.length, sha256, markerPath: marker, markerValue: "1.2.143" });
+      expect(rolledBack.status).not.toBe(0);
+      expect(cleanWindowsPowerShellStderr(rolledBack.stderr)).toContain("Cannot create a file when that file already exists.");
+      expect(fs.readFileSync(dest, "utf8")).toBe("original-binary");
+      expect(fs.readdirSync(root).filter((name) => name.includes(".old-"))).toEqual([]);
+
+      // 3. Replacement and rollback Move-Item both fail -> preserves .old-* backup and reports its path.
+      fs.writeFileSync(dest, "original-binary");
+      fs.writeFileSync(temp, newBytes);
+      const rollbackFailed = runFinalize([1, 3, 4], { temp, destination: dest, size: newBytes.length, sha256, markerPath: marker, markerValue: "1.2.144" });
+      expect(rollbackFailed.status).not.toBe(0);
+      const backups = fs.readdirSync(root).filter((name) => name.startsWith("ade.exe.old-"));
+      expect(backups).toHaveLength(1);
+      expect(fs.readFileSync(path.join(root, backups[0]!), "utf8")).toBe("original-binary");
+      expect(cleanWindowsPowerShellStderr(rollbackFailed.stderr)).toContain(backups[0]!);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 

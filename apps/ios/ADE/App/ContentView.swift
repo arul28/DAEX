@@ -115,34 +115,29 @@ struct ContentView: View {
   // chain exceeds the Swift type-checker's budget; each stage stays bounded.
   var body: some View {
     rootWithChrome
+      // Every deep link below leaves the Hub and picks a tab. Both writes go in
+      // ONE non-animated transaction (`landDeepLink`): taken separately and
+      // animated, a tap showed the Hub cross-fading out, then the landing tab
+      // settling, then whatever that tab pushes — the "flashing through
+      // screens" a notification tap used to do. One transaction is one frame.
       .onChange(of: syncService.requestedLinearIssueNavigation?.id) { _, requestId in
         guard requestId != nil else { return }
         // A linear-issue deep link opens the global pane (it consumes the
         // request once presented). Only reached when a project is active — the
         // router bounces the link to the computer otherwise.
-        syncService.closeProjectHub()
-        syncService.linearPanePresented = true
+        landDeepLink { syncService.linearPanePresented = true }
       }
       .onChange(of: syncService.requestedFilesNavigation?.id) { _, requestId in
         guard requestId != nil else { return }
-        syncService.closeProjectHub()
-        if selectedTab != .files {
-          selectedTab = .files
-        }
+        landDeepLink(on: .files)
       }
       .onChange(of: syncService.requestedLaneNavigation?.id) { _, requestId in
         guard requestId != nil else { return }
-        syncService.closeProjectHub()
-        if selectedTab != .lanes {
-          selectedTab = .lanes
-        }
+        landDeepLink(on: .lanes)
       }
       .onChange(of: syncService.requestedWorkLaneNavigation?.id) { _, requestId in
         guard requestId != nil else { return }
-        syncService.closeProjectHub()
-        if selectedTab != .work {
-          selectedTab = .work
-        }
+        landDeepLink(on: .work)
       }
       .task(id: syncService.requestedPrNavigation?.id) {
         guard let request = syncService.requestedPrNavigation,
@@ -150,10 +145,7 @@ struct ContentView: View {
                 request.accountMachineKey
               ),
               syncService.requestedPrNavigation?.id == request.id else { return }
-        syncService.closeProjectHub()
-        if selectedTab != .prs {
-          selectedTab = .prs
-        }
+        landDeepLink(on: .prs)
       }
       // `daex://bot/<id>` with a project open: the Scouts tab (its list opens the scout).
       .onChange(of: bots.openRequest?.id) { _, _ in openScoutsForLink() }
@@ -172,8 +164,22 @@ struct ContentView: View {
   private func openScoutsForLink() {
     guard bots.openRequest?.target == .projectTab else { return }
     bots.openRequest = nil
-    syncService.closeProjectHub()
-    if selectedTab != .cto { selectedTab = .cto }
+    landDeepLink(on: .cto)
+  }
+
+  /// Leaves the Hub and lands on `tab`, in one update with no motion.
+  ///
+  /// The point is atomicity, not speed: `closeProjectHub()` swaps the root from
+  /// the Hub to the tabs and the tab write moves the selection, so applied in
+  /// two transactions (or in one that animates) the user watches the app travel
+  /// to where the link pointed. `then` rides along for a link that also opens
+  /// a pane.
+  private func landDeepLink(on tab: RootTab? = nil, then extra: () -> Void = {}) {
+    adeWithoutAnimation {
+      syncService.closeProjectHub()
+      if let tab, selectedTab != tab { selectedTab = tab }
+      extra()
+    }
   }
 
   private var rootWithChrome: some View {
@@ -220,12 +226,16 @@ struct ContentView: View {
     // mounted: if the hub stays alive under the project tabs it continues
     // rebuilding roster cards while the user scrolls Work chat detail.
     if !hasMobileAccess {
+      let warmingCredentials = syncService.launchCredentialWarmupPending
+      let credentialState: PairedHostCredentialState = warmingCredentials
+        ? .notPaired
+        : syncService.pairedHostCredentialState
       MobileAccessGateView(
         accountConfigured: accountService.isConfigured,
-        accountLoading: accountService.phase == .loading,
+        accountLoading: accountService.phase == .loading || warmingCredentials,
         accountSignedIn: accountService.isSignedIn,
-        hasPairedHost: syncService.hasPairedHost,
-        credentialUnreadable: syncService.pairedHostCredentialState == .credentialUnreadable,
+        hasPairedHost: credentialState.isUsable,
+        credentialUnreadable: credentialState == .credentialUnreadable,
         onContinue: {
           mobileLaunchAccess.grantAccess()
           if syncService.hasPairedHost, syncService.connectionState.isHostUnreachable {
@@ -782,10 +792,20 @@ private struct WorkSessionNavigationModifier: ViewModifier {
     // changes; onChange alone misses the initial value before this root mounts.
     content.task(id: syncService.requestedWorkSessionNavigation?.id) {
       guard let request = syncService.requestedWorkSessionNavigation else { return }
+      // Before anything that awaits: fold the chat's transcript in from disk
+      // now, so it overlaps the machine check, the root swap and the tab
+      // change instead of starting when the destination mounts. A warm engine
+      // is what lets the thread paint its bottom rows on its first frame.
+      // Only with a project open, where the chat's scope — and so its engine's
+      // key — is the one the destination will attach to.
+      if syncService.activeProjectId != nil,
+         let key = syncService.chatThreadKey(for: request.sessionId) {
+        syncService.chatThreadRegistry.model(for: key)
+      }
       // A chat another live machine already streams opens in the Hub through
       // that machine's roster connection: no focus switch, no socket teardown.
       if request.origin == .external, syncService.fleetChatTarget(for: request) != nil {
-        syncService.showProjectHub()
+        adeWithoutAnimation { syncService.showProjectHub() }
         return
       }
       // The session id is what lets the guard recover the owning machine of a
@@ -799,19 +819,26 @@ private struct WorkSessionNavigationModifier: ViewModifier {
         // The owner is offline, unknown, or the user said "Not now" to Wake &
         // open. An outside tap must still land somewhere: the Hub, with why.
         if request.origin == .external {
-          syncService.landOnHub(notice: syncService.unresolvedNavigationNotice(for: request))
+          adeWithoutAnimation {
+            syncService.landOnHub(notice: syncService.unresolvedNavigationNotice(for: request))
+          }
         }
         return
       }
       // A scoped or roster-resolved session may belong to any project. Keep
       // the machine-wide Hub mounted so it can activate and hydrate the target.
       if syncService.navigationDestination(request) == .hub {
-        syncService.showProjectHub()
+        adeWithoutAnimation { syncService.showProjectHub() }
         return
       }
-      syncService.closeProjectHub()
-      if selectedTab != .work {
-        selectedTab = .work
+      // One transaction, no motion: the root leaves the Hub and the Work tab
+      // becomes the selection together, so the Work list is never a screen the
+      // user watches on the way to the chat.
+      adeWithoutAnimation {
+        syncService.closeProjectHub()
+        if selectedTab != .work {
+          selectedTab = .work
+        }
       }
     }
   }

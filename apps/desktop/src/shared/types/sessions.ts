@@ -27,6 +27,9 @@ import type { SessionActivePrWatch } from "../prWatch";
 import type { ModelId } from "./core";
 import type { LaneLinearIssue, LaneType } from "./lanes";
 import type { SessionBackgroundWork } from "../sessionCanonicalState";
+import type { SessionPrFollowUpVerdict, SessionWorkGroup, WorkGroupSummary } from "../workGroups";
+
+export type { SessionPrFollowUpVerdict, SessionWorkGroup, WorkGroupSummary };
 
 /**
  * Fixed activity labels for a live turn. ADE detects them from the turn's tool
@@ -442,6 +445,10 @@ export type TerminalSessionSummary = {
    */
   settledAt?: string | null;
   statusNote?: string | null;
+  /** Optional cross-lane / cross-machine workstream group metadata (`terminal_sessions.work_group_json`). */
+  workGroup?: SessionWorkGroup | null;
+  /** Optional in-memory Jev verdict for merged-PR follow-up triage (falls back to deterministic cues). */
+  prFollowUpVerdict?: SessionPrFollowUpVerdict | null;
   /** Optional for older peers and project databases that predate this report. */
   activityStatus?: SessionActivityReport | null;
   /** Host timestamp of the latest activity report set or explicit clear. */

@@ -42,6 +42,7 @@ import path from "node:path";
 import { BRAND } from "../../../shared/brand";
 import type { CallerMcpServers } from "../../../shared/callerMcpServers";
 import { mcpPlainTextSecretFindings } from "../../../shared/mcpServerImport";
+import { registryBridgeLaunch } from "../chat/mcpRegistryLaunch";
 
 /** The workspace file, relative to the lane folder. */
 export const ANTIGRAVITY_WORKSPACE_MCP_RELATIVE = ".agents/mcp_config.json";
@@ -140,29 +141,69 @@ export function mergeAntigravityWorkspaceMcp(
 /** Why a server is not written into the workspace file. */
 export type AntigravityWorkspaceSkip = "secret" | "sse";
 
+export type AntigravityWorkspaceBridgeSpec = {
+  /** DAEX CLI executable path for `daex mcp stdio-bridge registry <serverName>`. */
+  command: string;
+  /** Registry server name to bridge. */
+  serverName: string;
+  adeHome?: string | null;
+  projectRoot?: string | null;
+};
+
+export type AntigravityWorkspaceEntryOptions = {
+  /**
+   * When set, registry HTTP/SSE servers that carry secrets (or use SSE) are
+   * bridged through DAEX's secret-free stdio bridge instead of being skipped.
+   */
+  bridge?: AntigravityWorkspaceBridgeSpec;
+};
+
 /**
  * One DAEX server as agy's workspace file names it, or why it cannot go. A
  * stdio server is not for this file (it rides ACP `session/new`): null.
  */
 export function antigravityWorkspaceEntry(
   server: CallerMcpServers[string],
+  options?: AntigravityWorkspaceEntryOptions,
 ): { entry: AntigravityMcpEntry } | { skip: AntigravityWorkspaceSkip } | null {
   if (server.type === "stdio") return null;
-  if (server.type === "sse") return { skip: "sse" };
-  if (Object.keys(server.headers ?? {}).length || server.headerNames?.length) return { skip: "secret" };
+  const toolFilters = {
+    ...(server.allowedTools?.length ? { enabledTools: [...server.allowedTools] } : {}),
+    ...(server.disallowedTools?.length ? { disabledTools: [...server.disallowedTools] } : {}),
+  };
+  const bridged = (): { entry: AntigravityMcpEntry } | null => {
+    const spec = options?.bridge;
+    if (!spec?.command || !spec.serverName) return null;
+    const launch = registryBridgeLaunch(spec.serverName, {
+      cliCommand: spec.command,
+      adeHome: spec.adeHome,
+      projectRoot: spec.projectRoot,
+    });
+    return {
+      entry: {
+        command: launch.command,
+        args: launch.args,
+        ...(Object.keys(launch.env).length ? { env: launch.env } : {}),
+        ...toolFilters,
+      },
+    };
+  };
+  if (server.type === "sse") return bridged() ?? { skip: "sse" };
+  if (Object.keys(server.headers ?? {}).length || server.headerNames?.length) return bridged() ?? { skip: "secret" };
   let url: URL;
   try {
     url = new URL(server.url);
   } catch {
-    return { skip: "secret" };
+    return bridged() ?? { skip: "secret" };
   }
-  if (url.username || url.password || url.search || url.hash) return { skip: "secret" };
-  if (mcpPlainTextSecretFindings({ url: server.url }).some((finding) => finding.kind === "value")) return { skip: "secret" };
+  if (url.username || url.password || url.search || url.hash) return bridged() ?? { skip: "secret" };
+  if (mcpPlainTextSecretFindings({ url: server.url }).some((finding) => finding.kind === "value")) {
+    return bridged() ?? { skip: "secret" };
+  }
   return {
     entry: {
       url: server.url,
-      ...(server.allowedTools?.length ? { enabledTools: [...server.allowedTools] } : {}),
-      ...(server.disallowedTools?.length ? { disabledTools: [...server.disallowedTools] } : {}),
+      ...toolFilters,
     },
   };
 }

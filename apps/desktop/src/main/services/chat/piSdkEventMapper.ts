@@ -16,6 +16,7 @@ import {
 import { finiteNumberOrNull, toOptionalString } from "../shared/utils";
 import { parseMcpToolName } from "../../../shared/permissionPolicy";
 import { resolveProviderRemediation } from "../../../shared/providerRemediation";
+import { chooseProviderOption, isAllowOptionKind, PI_APPROVAL_OPTIONS, pickedOptionCandidates } from "../../../shared/providerOptionChooser";
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -456,9 +457,9 @@ export function piExtensionLoadNotice(
 /** The single question id every Pi card uses; answers come back keyed by it. */
 export const PI_UI_ANSWER_ID = "answer";
 
-/** Values `createPiApprovalGate` recognizes; shared so the two cannot drift. */
-export const PI_APPROVAL_ALLOW = "allow";
-export const PI_APPROVAL_ALLOW_SESSION = "allow_session";
+/** Values `createPiApprovalGate` recognizes; the chooser's `PI_APPROVAL_OPTIONS` ids, so the two cannot drift. */
+export const PI_APPROVAL_ALLOW = PI_APPROVAL_OPTIONS[0]!.id;
+export const PI_APPROVAL_ALLOW_SESSION = PI_APPROVAL_OPTIONS[1]!.id;
 
 /** Turn a blocking worker request into the ADE card that answers it. */
 export function piUiRequestToPendingInput(
@@ -521,10 +522,9 @@ export function piUiResponseFromAnswer(
     ? picked
     : typeof response.responseText === "string" ? response.responseText : "";
   if (payload.origin !== "approval" && payload.approval !== true) return { ok: true, value };
-  // An approval card carries its verdict in the decision, not in text — a
-  // surface that attaches a comment to an accept must still read as an allow
-  // rather than as an unrecognized value the gate would deny.
-  if (response.decision === "accept_for_session") return { ok: true, value: PI_APPROVAL_ALLOW_SESSION };
-  if (response.decision === "accept") return { ok: true, value: PI_APPROVAL_ALLOW };
-  return value ? { ok: true, value } : { ok: false };
+  // An approval card carries its verdict in the decision (a comment beside an
+  // accept still reads as an allow), read by the shared chooser: a picked
+  // option wins, and an answer with no allow in it denies.
+  const chosen = chooseProviderOption(PI_APPROVAL_OPTIONS, response.decision, pickedOptionCandidates({ answers: response.answers }));
+  return chosen && isAllowOptionKind(chosen.kind) ? { ok: true, value: chosen.id } : { ok: false };
 }

@@ -385,8 +385,13 @@ function LaneGitActionsPaneOnMachine({
   const listScope = laneGitListScope(projectStateKey, laneId);
   const listBranchRef = lane?.branchRef ?? null;
 
+  const normalizeChanges = (value: DiffChanges | null | undefined): DiffChanges => ({
+    staged: Array.isArray(value?.staged) ? value.staged : [],
+    unstaged: Array.isArray(value?.unstaged) ? value.unstaged : [],
+  });
+
   const [loading, setLoading] = useState(false);
-  const [changes, setChanges] = useState<DiffChanges>(initialCachedGitState?.changes ?? EMPTY_CHANGES);
+  const [changes, setChanges] = useState<DiffChanges>(() => normalizeChanges(initialCachedGitState?.changes));
   // The lane whose `changes` are a real read (cached or fetched), not the empty
   // placeholder a lane opens with. The branch diff waits for it.
   const [changesReadyForLane, setChangesReadyForLane] = useState<string | null>(
@@ -525,7 +530,7 @@ function LaneGitActionsPaneOnMachine({
     if (isViewingLane(targetLaneId) && !hasCachedState) setLoading(true);
     const epochAtStart = laneGitListEpoch();
     try {
-      const next = await window.ade.diff.getChanges({ laneId: targetLaneId }, pin);
+      const next = normalizeChanges(await window.ade.diff.getChanges({ laneId: targetLaneId }, pin));
       // A mutation that started while this read was in flight may have
       // cleared the lane's cache after the read began: that result is not cached.
       if (epochAtStart === laneGitListEpoch()) {
@@ -840,7 +845,7 @@ function LaneGitActionsPaneOnMachine({
     const cached = readLaneGitActionsCachedState(projectStateKey, laneId);
     const cachedList = readLaneGitListCache(listScope, listBranchRef);
     setLoading(false);
-    setChanges(cached?.changes ?? EMPTY_CHANGES);
+    setChanges(normalizeChanges(cached?.changes));
     setChangesReadyForLane(cached?.changes ? laneId : null);
     // The cached Branch diff paints in a transition, so the first commit of a
     // revisit is the same cheap shell a cold mount paints. Fresh data is queued

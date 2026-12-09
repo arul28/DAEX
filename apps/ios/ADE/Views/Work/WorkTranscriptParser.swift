@@ -394,6 +394,20 @@ func workCompactSummaryHeader(_ summary: String) -> String {
   return lines[..<end].joined(separator: "\n")
 }
 
+/// One structured field of a compaction summary (`key:value` in the header).
+func workCompactSummaryField(_ summary: String, _ key: String) -> String? {
+  workCompactSummaryHeader(summary)
+    .components(separatedBy: "\n")
+    .first(where: { $0.hasPrefix(key + ":") })
+    .map { String($0.dropFirst(key.count + 1)) }
+}
+
+/// Desktop `isQuietCompactionEnd`: a compaction that ended without a summary
+/// for a reason that asks nothing of anyone (a Stop, or nothing to compact yet).
+func workCompactionEndIsQuiet(_ failReason: String?) -> Bool {
+  failReason == "interrupted" || failReason == "nothing_to_compact"
+}
+
 func workContextCompactMergeId(from eventDict: [String: Any], turnId: String?) -> String? {
   if let compactionId = optionalString(eventDict["compactionId"]) {
     return compactionId
@@ -970,6 +984,10 @@ func parseWorkChatTranscript(_ raw: String) -> [WorkChatEnvelope] {
           turnId: turnId
         )
       case "codex_turn_stalled":
+        // An older brain's "Still waiting on you" (an open card, nothing to
+        // recover): the open card already waits, and the chat says Needs you.
+        if optionalString(eventDict["reason"]) == "waiting_on_input",
+           (eventDict["recoveryOptions"] as? [String] ?? []).isEmpty { return nil }
         event = .codexTurnStalled(
           message: stringValue(eventDict["message"]),
           recoveryOptions: eventDict["recoveryOptions"] as? [String] ?? [],
@@ -985,6 +1003,8 @@ func parseWorkChatTranscript(_ raw: String) -> [WorkChatEnvelope] {
         )
       case "turn_health":
         let supportedActions = eventDict["supportedActions"] as? [String] ?? []
+        // "Still waiting on you" from an older brain: see `codex_turn_stalled`.
+        if optionalString(eventDict["reason"]) == "waiting_on_input", supportedActions.isEmpty { return nil }
         event = .codexTurnStalled(
           message: stringValue(eventDict["message"]),
           recoveryOptions: supportedActions.compactMap(workLegacyRecoveryAction),
@@ -1000,6 +1020,14 @@ func parseWorkChatTranscript(_ raw: String) -> [WorkChatEnvelope] {
             recoveryCount: max(0, optionalWorkInt(eventDict["recoveryCount"]) ?? 0),
             providerNeutral: true
           )
+        )
+      case "turn_resumable":
+        event = workTurnResumableEvent(
+          provider: optionalString(eventDict["provider"]) ?? "cursor",
+          turnId: turnId ?? "",
+          reason: optionalString(eventDict["reason"]) ?? "stopped",
+          supportedActions: eventDict["supportedActions"] as? [String] ?? [],
+          at: optionalString(eventDict["at"]) ?? timestamp
         )
       case "codex_turn_recovery":
         event = .codexTurnRecovery(

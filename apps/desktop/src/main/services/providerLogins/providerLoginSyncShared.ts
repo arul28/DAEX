@@ -436,6 +436,19 @@ export type ProviderLoginSyncDeps = {
   rotatingVault?: () => RotatingCredentialVault | null;
   /** This computer's Codex accounts besides its base login. Absent: only the base login is copied. */
   codexAccounts?: CodexAccountStore;
+  /**
+   * "Remove login" in this computer's account registry (`removedOwnLogins.ts`).
+   * Absent: no login is removed here.
+   */
+  ownLogins?: {
+    /** This computer's own login of the provider is one the person removed from DAEX here. */
+    isRemoved(provider: ProviderLoginProvider, account: ParsedLogin["account"]): boolean;
+    /** Codes of the logins removed here, for capture to put on the account's list. */
+    removedCodes(provider: ProviderLoginProvider): readonly string[];
+    /** Codes "Use again" lifted here, for capture to take out of the account's list. */
+    restoredCodes(provider: ProviderLoginProvider): readonly string[];
+    forgetRestored(provider: ProviderLoginProvider, codes: readonly string[]): void;
+  };
   /** End one Codex login at OpenAI ("Sign out everywhere"), from its `auth.json`. False when that failed. */
   endCodexLogin?: (authJson: Buffer) => Promise<boolean>;
   /** Sign out here of a login DAEX doesn't copy (`providerOwnSignOut.ts`). */

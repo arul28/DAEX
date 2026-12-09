@@ -981,4 +981,24 @@ describe("BrowserAccountClient", () => {
     }, lease);
     expect(client.getSnapshot().machines).toEqual([]);
   });
+
+  it("gates Clerk Frontend API to same-site origins and drops partial bootstrap account payloads lacking hours", async () => {
+    const { canUseClerkFrontendApiFromOrigin } = await import("./clerkFrontendApi");
+    expect(canUseClerkFrontendApiFromOrigin("https://clerk.ade-app.dev", "https://app.ade-app.dev")).toBe(true);
+    expect(canUseClerkFrontendApiFromOrigin("https://clerk.ade-app.dev", "https://ade-app.dev")).toBe(true);
+    expect(canUseClerkFrontendApiFromOrigin("https://clerk.ade-app.dev", "https://app.daex.dev")).toBe(false);
+    expect(canUseClerkFrontendApiFromOrigin("https://clerk.ade-app.dev", "https://ade-web-client.pages.dev")).toBe(false);
+    expect(canUseClerkFrontendApiFromOrigin("https://happy-cat-1.clerk.accounts.dev", "http://localhost:5173")).toBe(true);
+
+    const { parseBootstrapPayload } = await import("./bootstrapSeed");
+    const parsed = parseBootstrapPayload({
+      machines: { machines: [] },
+      account: { plan: "free", blocked: false },
+    });
+    expect(parsed.seed?.account).toBeNull();
+
+    const { cloudHoursLeftMilli, cloudOutOfHours } = await import("../../../shared/adeCloud");
+    expect(cloudHoursLeftMilli({ hours: undefined as never, earnedHours: undefined })).toBe(0);
+    expect(cloudOutOfHours({ hours: undefined as never })).toBe(false);
+  });
 });

@@ -165,7 +165,7 @@ function OptionRow({
         <span
           className={cn(
             "text-right font-mono text-[length:calc(var(--chat-font-size)*11/14)] font-semibold",
-            checked ? "text-fg/62" : "text-fg/26",
+            checked ? "text-fg/62" : "text-fg/58",
           )}
         >
           {index + 1}
@@ -180,14 +180,14 @@ function OptionRow({
             {option.label}
           </span>
           {option.description ? (
-            <span className="mt-0.5 line-clamp-2 block text-[length:calc(var(--chat-font-size)*12/14)] leading-[1.5] text-fg/40">
+            <span className="mt-0.5 line-clamp-2 block text-[length:calc(var(--chat-font-size)*12/14)] leading-[1.5] text-fg/62">
               {option.description}
             </span>
           ) : null}
         </span>
         <span className="flex items-center gap-2">
           {option.recommended && !checked ? (
-            <span className="whitespace-nowrap text-[length:calc(var(--chat-font-size)*10.5/14)] text-fg/40">
+            <span className="whitespace-nowrap text-[length:calc(var(--chat-font-size)*10.5/14)] text-fg/62">
               Recommended
             </span>
           ) : null}
@@ -210,7 +210,7 @@ function OptionRow({
               event.stopPropagation();
               onTogglePreview();
             }}
-            className="rounded px-1.5 py-1 font-mono text-[length:calc(var(--chat-font-size)*9/14)] font-bold uppercase tracking-[0.12em] text-fg/26 transition-colors hover:bg-fg/[0.05] hover:text-fg/62 disabled:pointer-events-none disabled:opacity-45"
+            className="rounded px-1.5 py-1 font-mono text-[length:calc(var(--chat-font-size)*9/14)] font-bold uppercase tracking-[0.12em] text-fg/58 transition-colors hover:bg-fg/[0.05] hover:text-fg/80 disabled:pointer-events-none disabled:opacity-45"
           >
             {expanded ? "▾ hide preview" : "▸ preview"}
           </button>
@@ -559,7 +559,7 @@ export function AskQuestionComposer({
   const askerMark = scoutName
     ? <CtoAvatar look={scoutLook} state="idle" size={22} />
     : <ProviderLogo family={askerFamily} size={10} />;
-  const answerCard = agentCardForRequest(request);
+  const answerCard = agentCardForRequest(request, chatProvider);
   // An older host's MCP form names its server only in its metadata.
   const metadataServer = request.providerMetadata?.mcpElicitation === true && typeof request.providerMetadata.serverName === "string"
     ? request.providerMetadata.serverName.trim()
@@ -567,10 +567,12 @@ export function AskQuestionComposer({
   const via = [
     { role: "subagent", name: request.subagent?.name },
     { role: "server", name: answerCard?.asker?.serverName ?? (metadataServer || null) },
-  ].filter((entry): entry is { role: string; name: string } => Boolean(entry.name));
+  ].filter((entry): entry is { role: string; name: string } => Boolean(entry.name))
+    // An ACP agent's form names the agent as its server: one name, said once.
+    .filter((entry) => entry.name.toLowerCase() !== providerDisplayName(askerFamily).toLowerCase());
   const askerLabel = scoutName
     ? `${scoutName} ${request.blocking === false ? "has a question" : "asks"}`
-    : answerCard?.headline ?? pendingInputHeaderLabel(request.source, request.kind, { blocking: request.blocking });
+    : answerCard?.headline ?? pendingInputHeaderLabel(askerFamily, request.kind, { blocking: request.blocking });
 
   /* FOLDED. The gate is still open and still blocking — it has just collapsed
      to one line so the transcript gets the screen back. Deliberately NOT a
@@ -640,7 +642,7 @@ export function AskQuestionComposer({
           </span>
         ) : (
           <span className="flex min-w-0 flex-col gap-0.5" data-testid="ask-question-asker">
-            <span className="flex min-w-0 items-center gap-1.5 text-[length:calc(var(--chat-font-size)*11/14)] text-fg/50">
+            <span className="flex min-w-0 items-center gap-1.5 text-[length:calc(var(--chat-font-size)*11/14)] text-fg/62">
               <span className="flex-none">{providerDisplayName(askerFamily)}</span>
               {via.map(({ role, name }) => (
                 <span key={role} className="min-w-0 truncate rounded-[5px] bg-black/25 px-1.5 py-px font-mono text-[length:calc(var(--chat-font-size)*10.5/14)]">
@@ -690,7 +692,7 @@ export function AskQuestionComposer({
           aria-label="Minimize question"
           data-testid="ask-question-minimize"
           onClick={() => setFolded(true)}
-          className="rounded px-1 py-0.5 text-fg/26 transition-colors hover:bg-fg/[0.05] hover:text-fg/62"
+          className="rounded px-1 py-0.5 text-fg/45 transition-colors hover:bg-fg/[0.05] hover:text-fg/80"
         >
           <CaretDown size={13} weight="bold" />
         </button>
@@ -701,14 +703,14 @@ export function AskQuestionComposer({
           disabled={responding}
           data-testid={onDismiss ? "ask-question-dismiss-x" : "ask-question-decline-x"}
           onClick={onDismiss ?? onDecline}
-          className="rounded px-1 py-0.5 text-fg/26 transition-colors hover:bg-fg/[0.05] hover:text-fg/62 disabled:pointer-events-none disabled:opacity-40"
+          className="rounded px-1 py-0.5 text-fg/45 transition-colors hover:bg-fg/[0.05] hover:text-fg/80 disabled:pointer-events-none disabled:opacity-40"
         >
           <X size={13} weight="bold" />
         </button>
       </div>
 
       {question.header && !(answerButtons && scoutName) ? (
-        <div className="px-3.5 pt-3 font-mono text-[length:calc(var(--chat-font-size)*9.5/14)] font-bold uppercase tracking-[0.17em] text-fg/26">
+        <div className="px-3.5 pt-3 font-mono text-[length:calc(var(--chat-font-size)*9.5/14)] font-bold uppercase tracking-[0.17em] text-fg/62">
           {question.header}
         </div>
       ) : null}
@@ -729,12 +731,12 @@ export function AskQuestionComposer({
         </div>
       ) : null}
       {question.defaultAssumption ? (
-        <div data-testid="ask-question-default-assumption" className="-mt-1 px-3.5 pb-2.5 text-[length:calc(var(--chat-font-size)*10.5/14)] text-fg/40">
+        <div data-testid="ask-question-default-assumption" className="-mt-1 px-3.5 pb-2.5 text-[length:calc(var(--chat-font-size)*10.5/14)] text-fg/62">
           Default: {question.defaultAssumption}
         </div>
       ) : null}
       {question.multiSelect ? (
-        <div className={cn("mx-3.5 mb-2.5 inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 font-sans text-[length:calc(var(--chat-font-size)*10.5/14)] font-medium text-fg/40", HAIRLINE)}>
+        <div className={cn("mx-3.5 mb-2.5 inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 font-sans text-[length:calc(var(--chat-font-size)*10.5/14)] font-medium text-fg/62", HAIRLINE)}>
           <ListChecks size={10} weight="bold" /> Pick all that apply
         </div>
       ) : null}
@@ -767,7 +769,7 @@ export function AskQuestionComposer({
               type="button"
               data-testid="ask-question-cloud-limits-link"
               onClick={() => navigateToAppTarget({ kind: "settings", entryId: "integrations.ade-cloud-agent-limits" })}
-              className="text-[length:calc(var(--chat-font-size)*11.5/14)] font-medium text-fg/45 underline decoration-fg/25 underline-offset-2 transition-colors hover:text-fg/80 hover:decoration-fg/60"
+              className="text-[length:calc(var(--chat-font-size)*11.5/14)] font-medium text-fg/62 underline decoration-fg/25 underline-offset-2 transition-colors hover:text-fg/80 hover:decoration-fg/60"
             >
               What agents may do
             </button>
@@ -837,7 +839,7 @@ export function AskQuestionComposer({
                   >
                     {comparePair.map((option) => (
                       <div key={option.value} className="min-w-0 bg-black/[0.28]">
-                        <div className={cn("truncate border-b px-2.5 py-1.5 font-mono text-[length:calc(var(--chat-font-size)*9/14)] font-bold uppercase tracking-[0.13em] text-fg/26", HAIRLINE)}>
+                        <div className={cn("truncate border-b px-2.5 py-1.5 font-mono text-[length:calc(var(--chat-font-size)*9/14)] font-bold uppercase tracking-[0.13em] text-fg/58", HAIRLINE)}>
                           {option.label}
                         </div>
                         <div className="max-h-[140px] overflow-auto px-2.5 py-2">
@@ -857,7 +859,7 @@ export function AskQuestionComposer({
                     top: optionsRef.current.clientHeight - 40,
                     behavior: "smooth",
                   })}
-                  className={cn("block w-full flex-none border-t py-1.5 pl-[50px] pr-3.5 text-left font-mono text-[length:calc(var(--chat-font-size)*9.5/14)] font-bold uppercase tracking-[0.14em] text-fg/26 transition-colors hover:bg-fg/[0.03] hover:text-fg/62", HAIRLINE)}
+                  className={cn("block w-full flex-none border-t py-1.5 pl-[50px] pr-3.5 text-left font-mono text-[length:calc(var(--chat-font-size)*9.5/14)] font-bold uppercase tracking-[0.14em] text-fg/58 transition-colors hover:bg-fg/[0.03] hover:text-fg/80", HAIRLINE)}
                 >
                   ⌄ {hiddenBelow} more {hiddenBelow === 1 ? "option" : "options"}
                 </button>
@@ -906,7 +908,7 @@ export function AskQuestionComposer({
                     event.preventDefault();
                     if (isLast ? canSend : canProceed) advance();
                   }}
-                  className="w-full bg-transparent py-2.5 text-[length:calc(var(--chat-font-size)*12.5/14)] text-fg/85 outline-none placeholder:text-fg/26"
+                  className="w-full bg-transparent py-2.5 text-[length:calc(var(--chat-font-size)*12.5/14)] text-fg/85 outline-none placeholder:text-fg/58"
                 />
                 ) : (
                 /* A textarea, not an input: an answer is regularly a paragraph, a
@@ -944,7 +946,7 @@ export function AskQuestionComposer({
                     event.preventDefault();
                     if (isLast ? canSend : canProceed) advance();
                   }}
-                  className="w-full resize-none bg-transparent py-2.5 text-[length:calc(var(--chat-font-size)*12.5/14)] leading-[1.5] text-fg/85 outline-none placeholder:text-fg/26"
+                  className="w-full resize-none bg-transparent py-2.5 text-[length:calc(var(--chat-font-size)*12.5/14)] leading-[1.5] text-fg/85 outline-none placeholder:text-fg/58"
                 />
                 )}
                 {/* A pending question locks TEXT, not files. Attaching while you
@@ -961,7 +963,7 @@ export function AskQuestionComposer({
                     title={attachBlockedReason ?? "Attach a file — it rides your next message"}
                     aria-label="Attach a file"
                     onClick={onAttachFiles}
-                    className="mt-[7px] inline-flex h-6 w-6 items-center justify-center rounded-lg text-fg/26 transition-colors hover:bg-fg/[0.05] hover:text-fg/62 disabled:pointer-events-none disabled:opacity-40"
+                    className="mt-[7px] inline-flex h-6 w-6 items-center justify-center rounded-lg text-fg/45 transition-colors hover:bg-fg/[0.05] hover:text-fg/80 disabled:pointer-events-none disabled:opacity-40"
                   >
                     <Paperclip size={13} weight="bold" />
                   </button>
@@ -995,7 +997,7 @@ export function AskQuestionComposer({
               disabled={responding}
               data-testid="ask-question-decline"
               onClick={onDecline}
-              className="rounded-lg px-3 py-1.5 font-mono text-[length:calc(var(--chat-font-size)*10/14)] font-bold uppercase tracking-[0.11em] text-fg/40 transition-colors hover:bg-fg/[0.05] hover:text-fg/62 disabled:pointer-events-none disabled:opacity-40"
+              className="rounded-lg px-3 py-1.5 font-mono text-[length:calc(var(--chat-font-size)*10/14)] font-bold uppercase tracking-[0.11em] text-fg/62 transition-colors hover:bg-fg/[0.05] hover:text-fg/85 disabled:pointer-events-none disabled:opacity-40"
             >
               {AGENT_CARD_LABELS.notNow}
             </button>
@@ -1005,7 +1007,7 @@ export function AskQuestionComposer({
                 disabled={responding}
                 data-testid="ask-question-compare-toggle"
                 onClick={() => setComparing((prev) => !prev)}
-                className="rounded-lg px-3 py-1.5 font-mono text-[length:calc(var(--chat-font-size)*10/14)] font-bold uppercase tracking-[0.11em] text-fg/40 transition-colors hover:bg-fg/[0.05] hover:text-fg/62 disabled:pointer-events-none disabled:opacity-40"
+                className="rounded-lg px-3 py-1.5 font-mono text-[length:calc(var(--chat-font-size)*10/14)] font-bold uppercase tracking-[0.11em] text-fg/62 transition-colors hover:bg-fg/[0.05] hover:text-fg/85 disabled:pointer-events-none disabled:opacity-40"
               >
                 {comparing ? "⇄ Single" : "⇄ Compare"}
               </button>
@@ -1015,17 +1017,17 @@ export function AskQuestionComposer({
                 type="button"
                 data-testid="ask-question-cloud-limits-link"
                 onClick={() => navigateToAppTarget({ kind: "settings", entryId: "integrations.ade-cloud-agent-limits" })}
-                className="text-[length:calc(var(--chat-font-size)*11/14)] font-medium text-fg/45 underline decoration-fg/25 underline-offset-2 transition-colors hover:text-fg/80 hover:decoration-fg/60"
+                className="text-[length:calc(var(--chat-font-size)*11/14)] font-medium text-fg/62 underline decoration-fg/25 underline-offset-2 transition-colors hover:text-fg/80 hover:decoration-fg/60"
               >
                 What agents may do
               </button>
             ) : null}
             <span className="flex-1" />
-            <span className="hidden font-mono text-[length:calc(var(--chat-font-size)*10/14)] tracking-[0.04em] text-fg/26 sm:inline">
-              <kbd className="text-fg/40">1-9</kbd> pick · <kbd className="text-fg/40">↵</kbd> {isLast ? "send" : "next"} · <kbd className="text-fg/40">esc</kbd> not now
+            <span className="hidden font-mono text-[length:calc(var(--chat-font-size)*10/14)] tracking-[0.04em] text-fg/58 sm:inline">
+              <kbd className="text-fg/62">1-9</kbd> pick · <kbd className="text-fg/62">↵</kbd> {isLast ? "send" : "next"} · <kbd className="text-fg/62">esc</kbd> not now
             </span>
             {questions.length > 1 ? (
-              <span className="font-mono text-[length:calc(var(--chat-font-size)*10/14)] tracking-[0.1em] text-fg/26">
+              <span className="font-mono text-[length:calc(var(--chat-font-size)*10/14)] tracking-[0.1em] text-fg/58">
                 {safePage + 1} / {questions.length}
               </span>
             ) : null}

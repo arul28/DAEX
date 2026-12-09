@@ -306,13 +306,35 @@ bypassPermissions`; `auto` uses the SDK's automatic gate. Changes mid-session vi
 - **What asks** (`claudeToolNeedsApproval`, `claudeToolGate.ts`; chats with no
   host permission policy). Claude's own allow rules (the person's
   `permissions.allow`) and permission mode answer first; `canUseTool` only
-  hears what Claude would ask about. In `default` and `acceptEdits` every MCP
-  tool call then gets a card, as the Claude CLI does, except DAEX's own servers
-  by exact name: `daex-cto` (only as the host's in-process `sdk` server) and
-  `daex-apps` (it raises its own approval card per action). Both shells
-  (`Bash`, `PowerShell`) ask in both modes; `default` also asks for writes,
-  edits and subagents. Claude's read-only built-ins never ask, `plan` has its
-  own fence, and `bypassPermissions` never asks.
+  hears what Claude would ask about. Manual (`default`) asks for every tool not
+  on `CLAUDE_NO_APPROVAL_TOOLS`, an exact-name allowlist built from the pinned
+  CLI's tool list (reads, Claude's own task and to-do bookkeeping, `Skill`,
+  `ToolSearch`, subagent spawns (`Agent` / `Task`, whose own calls are gated),
+  the `/loop` wake-up `ScheduleWakeup`, and the plan and question tools, which
+  keep their own cards; `CronCreate` and `CronDelete` still ask);
+  each entry says why in the code. A tool Claude adds later asks until it is
+  added there. Accept edits also runs the file-edit tools (`Write`, `Edit`,
+  `MultiEdit`, `NotebookEdit`); everything else off the list asks, like the
+  shells. Every MCP tool call gets a card in both modes, as the Claude CLI
+  does, except DAEX's own servers by exact name: `daex-cto` (only as the
+  host's in-process `sdk` server) and `daex-apps` (it raises its own approval
+  card per action). `auto` keeps the older rule (shells, writes, edits and
+  agents ask), `plan` has its own fence, and `bypassPermissions` never asks.
+- **Built-ins the CLI runs unasked.** The CLI never calls `canUseTool` for
+  most built-ins (measured on CLI 2.1.332: `CronCreate`, `PushNotification`,
+  `RemoteTrigger`, `SendMessage`, `EnterWorktree`, and `Agent` and
+  `ScheduleWakeup`, which are on the list), so a lane chat's PreToolUse hook answers "ask" for any
+  tool `claudeToolNeedsHostAsk` names: Manual or Accept edits, off the
+  allowlist, and not a shell, file edit or MCP tool (the CLI already routes
+  those through its own check). A hook's "ask" outranks the person's allow
+  rules in the CLI, so the hook first reads the `permissions.allow` rules of
+  the layers the chat's `settingSources` load (`readClaudeAllowRules`: `user`
+  is the Claude config dir's `settings.json`, `project` and `local` the working
+  folder's `.claude/settings.json` and `.claude/settings.local.json`; the CLI
+  reads no ancestor folder's) and lets a bare-name or `Name(*)` rule run the
+  tool. The read is asynchronous and gives up after 2 s, which shows the card.
+  Managed (enterprise) settings are not read, so their allow rules still get a
+  card.
 - **Allow for this chat** remembers a shell call by its exact command
   (`toolSessionApprovalKey`, `sessionApprovalGrants.ts`) and passes Claude no
   suggested rule for it (that rule can be a whole prefix); any other tool is
@@ -665,7 +687,13 @@ The stale-session auto-approve branch must not be widened.
 readers, git and `gh` reads, and DAEX's own reads (`daex linear issue`, `daex prs
 show`, `daex help`, any `--help`; the `ade` alias too), joined by pipes or `&&`,
 with output only to the null device. Anything else is refused, so a wrong
-answer refuses a read rather than letting a write through. Claude applies it in
+answer refuses a read rather than letting a write through. A read that names
+the data folder (`.daex`, `.ade`) is refused, and so is a recursive read that
+can walk into it without naming it: `grep -r` unless `--exclude-dir` skips both
+`.daex` and `.ade` (or `.*`), any `grep -R` (it follows links), `rg --hidden`,
+`-.`, `-uu` or a glob that matches the folder (`-g '*'`), `git grep --no-index`,
+and a PowerShell listing piped into `Select-String`. Long options match by any
+prefix the program accepts (`--recur`). Claude applies it in
 the `canUseTool` fence; Codex's plan guard accepts a read once when its
 programs are only the CLI, `gh` and `cd` (on Windows the sandbox user cannot
 open the brain's pipe, so every CLI command must leave the sandbox); Cursor's

@@ -33,7 +33,7 @@
  */
 
 import { sendAnalyticsEvent } from "../cloud/analytics";
-import { CLERK_USERS_URL, lookupClerkUser, REQUEST_TIMEOUT_MS, RESEND_URL, SITE_URL } from "../cloud/email";
+import { CLERK_USERS_URL, isExampleAddress, lookupClerkUser, readResendRefusal, REQUEST_TIMEOUT_MS, RESEND_URL, SITE_URL, type ResendRefusal } from "../cloud/email";
 import { logCloud, reportCloudFailure, warnCloud } from "../cloud/store";
 import { constantTimeEqual } from "../githubApp/seal";
 import { accountDistinctId, sha256Hex, uuidFromSeed } from "../sinkUtils";
@@ -239,7 +239,8 @@ export async function processRecipient(
   if (lookup.kind !== "found") return { userId, result: "retry_later", reason: `clerk_${lookup.kind}` };
   const { user } = lookup;
   if (user.internal) return skip("internal");
-  if (!user.email) return skip("no_address");
+  // An example.com address is a test account's: Resend refuses it.
+  if (!user.email || isExampleAddress(user.email)) return skip("no_address");
 
   const phLink = options.phLink ?? null;
   const prepared = await campaign.prepare({ db, userId, occurrence: candidate.occurrence, firstName: user.firstName?.trim() || null, now, phLink });
@@ -273,8 +274,8 @@ export async function processRecipient(
     unsubscribeUrl: unsubscribe,
     homeUrl: campaignUrl(`${SITE_URL}/`, campaign.utmCampaign),
   });
-  const failed = async (code: string): Promise<RecipientResult> => {
-    reportCloudFailure("lifecycle_email.failed", { campaign: campaign.id, code }, "lifecycle_email");
+  const failed = async (code: string, refusal?: ResendRefusal): Promise<RecipientResult> => {
+    reportCloudFailure("lifecycle_email.failed", { campaign: campaign.id, code }, "lifecycle_email", refusal);
     await finishRow(db, campaign, candidate, "failed", Date.now());
     return { userId, result: "failed", reason: code };
   };
@@ -306,8 +307,9 @@ export async function processRecipient(
   }
   // 409: an earlier try under the same idempotency key reached Resend; that email is the one that went.
   if (!response.ok && response.status !== 409) {
-    warnCloud("lifecycle_email.refused", { campaign: campaign.id, status: response.status, retryable: retryableResendStatus(response.status) });
-    return failed(`resend_${response.status}`);
+    const refusal = await readResendRefusal(response);
+    warnCloud("lifecycle_email.refused", { campaign: campaign.id, status: response.status, retryable: retryableResendStatus(response.status), ...refusal });
+    return failed(`resend_${response.status}`, refusal);
   }
   await finishRow(db, campaign, candidate, "sent", Date.now());
   logCloud("lifecycle_email.sent", { campaign: campaign.id });

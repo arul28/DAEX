@@ -7,6 +7,7 @@ import {
   buildCursorSdkLocalRunOptions,
   cursorProjectSlugForPath,
   CURSOR_SDK_ONESHOT_POLICY,
+  cursorSdkSettingSources,
   denyCursorHook,
   cursorSdkSessionApprovalKey,
   evaluateCursorSdkHook,
@@ -370,5 +371,11 @@ describe("Cursor SDK policy", () => {
 
       expect(decide("agent", "read", { path: "linked-outside/secret.txt" }, { laneRoot }).decision).toBe("deny");
     });
+  });
+
+  it("omits Cursor marketplace plugins by default while preserving project/user/team/mdm layers (ADE-351)", () => {
+    expect(cursorSdkSettingSources({ strictMcpConfig: false }, {})).toEqual(["project", "user", "team", "mdm"]);
+    expect(cursorSdkSettingSources({ strictMcpConfig: false }, { ADE_CURSOR_SDK_LOAD_PLUGINS: "1" })).toEqual(["all"]);
+    expect(cursorSdkSettingSources({ strictMcpConfig: true }, { ADE_CURSOR_SDK_LOAD_PLUGINS: "1" })).toEqual(["user", "team", "mdm"]);
   });
 });

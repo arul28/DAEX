@@ -42,11 +42,30 @@ export function ensureMode600(filePath: string): void {
   }
 }
 
+async function ensureMode600Async(filePath: string): Promise<void> {
+  if (process.platform === "win32") return;
+  try {
+    await fs.promises.chmod(filePath, 0o600);
+  } catch {
+    // Best effort; some filesystems do not support chmod.
+  }
+}
+
 export function ensureDirMode700(dirPath: string): void {
   fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
   if (process.platform === "win32") return;
   try {
     fs.chmodSync(dirPath, 0o700);
+  } catch {
+    // Best effort; some filesystems do not support chmod.
+  }
+}
+
+async function ensureDirMode700Async(dirPath: string): Promise<void> {
+  await fs.promises.mkdir(dirPath, { recursive: true, mode: 0o700 });
+  if (process.platform === "win32") return;
+  try {
+    await fs.promises.chmod(dirPath, 0o700);
   } catch {
     // Best effort; some filesystems do not support chmod.
   }
@@ -81,7 +100,26 @@ function syncParentDirectory(dirPath: string): void {
   }
 }
 
-export function writeFileAtomic(filePath: string, contents: string | Buffer): void {
+async function syncParentDirectoryAsync(dirPath: string): Promise<void> {
+  if (process.platform === "win32") return;
+  let handle: fs.promises.FileHandle | null = null;
+  try {
+    handle = await fs.promises.open(dirPath, "r");
+    await handle.sync();
+  } catch {
+    // Directory fsync is unavailable on some filesystems.
+  } finally {
+    if (handle !== null) {
+      await handle.close().catch(() => undefined);
+    }
+  }
+}
+
+export function writeFileAtomic(
+  filePath: string,
+  contents: string | Buffer,
+  options: { retryOnWindows?: boolean } = {},
+): void {
   ensureDirMode700(path.dirname(filePath));
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
   const fd = fs.openSync(tmpPath, "w", 0o600);
@@ -101,13 +139,76 @@ export function writeFileAtomic(filePath: string, contents: string | Buffer): vo
   }
   ensureMode600(tmpPath);
   try {
-    renameRetryingOnWindows(tmpPath, filePath);
+    if (options.retryOnWindows === false) {
+      fs.renameSync(tmpPath, filePath);
+    } else {
+      renameRetryingOnWindows(tmpPath, filePath);
+    }
   } catch (error) {
     try { fs.rmSync(tmpPath, { force: true }); } catch { /* the rename error is the one to report */ }
     throw error;
   }
   ensureMode600(filePath);
   syncParentDirectory(path.dirname(filePath));
+}
+
+/**
+ * Writes and fsyncs `contents` to a unique sibling temp file off the event loop
+ * so callers can publish it with a single atomic `fs.renameSync` under a short
+ * synchronous lock without running `writeFileSync`/`fsyncSync` on the main loop.
+ */
+export async function stageFileAtomicAsync(
+  filePath: string,
+  contents: string | Buffer,
+): Promise<string> {
+  await ensureDirMode700Async(path.dirname(filePath));
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+  const handle = await fs.promises.open(tmpPath, "w", 0o600);
+  try {
+    await handle.writeFile(contents);
+    try {
+      await handle.sync();
+    } catch {
+      // Some filesystems do not support fsync; the rename still stands.
+    }
+  } catch (error) {
+    await handle.close().catch(() => undefined);
+    await fs.promises.rm(tmpPath, { force: true }).catch(() => undefined);
+    throw error;
+  }
+  try {
+    await handle.close();
+  } catch (error) {
+    await fs.promises.rm(tmpPath, { force: true }).catch(() => undefined);
+    throw error;
+  }
+  await ensureMode600Async(tmpPath);
+  return tmpPath;
+}
+
+/** Post-rename durability and mode tightening off the event loop. */
+export async function finishFileAtomicAsync(filePath: string): Promise<void> {
+  await ensureMode600Async(filePath);
+  await syncParentDirectoryAsync(path.dirname(filePath));
+}
+
+/**
+ * Async counterpart to {@link writeFileAtomic} so credential writes on the
+ * brain or desktop event loop never freeze during Windows antivirus/indexer
+ * rename contention (`ADE-BRAIN-AB`).
+ */
+export async function writeFileAtomicAsync(
+  filePath: string,
+  contents: string | Buffer,
+): Promise<void> {
+  const tmpPath = await stageFileAtomicAsync(filePath, contents);
+  try {
+    await renameRetryingOnWindowsAsync(tmpPath, filePath);
+  } catch (error) {
+    await fs.promises.rm(tmpPath, { force: true }).catch(() => undefined);
+    throw error;
+  }
+  await finishFileAtomicAsync(filePath);
 }
 
 /**
@@ -119,14 +220,59 @@ export function writeFileAtomic(filePath: string, contents: string | Buffer): vo
  */
 const WINDOWS_RENAME_RETRY_WAITS_MS = [0, 5, 10, 25, 50, 100, 150, 250, 300, 400];
 
+/**
+ * True when a Windows rename failed because antivirus or the search indexer
+ * temporarily opened the file (EPERM, EACCES, EBUSY).
+ */
+export function isWindowsRenameContention(error: unknown): boolean {
+  return isLockContention(error) && !isEexist(error);
+}
+
+/**
+ * Retries a locked write operation asynchronously when a single non-blocking
+ * Windows rename hits antivirus/indexer contention (`ADE-BRAIN-AB`).
+ *
+ * The callback acquires and releases the file lock synchronously (never holding
+ * `lockPath` across an `await`, so concurrent in-process sync callers cannot
+ * self-deadlock on the lock). Backoff sleeps happen only after the lock is
+ * released, then the next attempt re-acquires the lock and re-reads fresh file
+ * contents before writing.
+ */
+export async function retryWindowsRenameAsync<T>(attemptFn: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await attemptFn();
+    } catch (error) {
+      if (!isWindowsRenameContention(error) || attempt >= WINDOWS_RENAME_RETRY_WAITS_MS.length) {
+        throw error;
+      }
+      const waitMs = WINDOWS_RENAME_RETRY_WAITS_MS[attempt]!;
+      await new Promise<void>((resolve) => setTimeout(resolve, waitMs));
+    }
+  }
+}
+
 function renameRetryingOnWindows(tmpPath: string, filePath: string): void {
   for (let attempt = 0; ; attempt += 1) {
     try {
       fs.renameSync(tmpPath, filePath);
       return;
     } catch (error) {
-      if (!isLockContention(error) || isEexist(error) || attempt >= WINDOWS_RENAME_RETRY_WAITS_MS.length) throw error;
+      if (!isWindowsRenameContention(error) || attempt >= WINDOWS_RENAME_RETRY_WAITS_MS.length) throw error;
       sleepSync(WINDOWS_RENAME_RETRY_WAITS_MS[attempt]!);
+    }
+  }
+}
+
+async function renameRetryingOnWindowsAsync(tmpPath: string, filePath: string): Promise<void> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await fs.promises.rename(tmpPath, filePath);
+      return;
+    } catch (error) {
+      if (!isWindowsRenameContention(error) || attempt >= WINDOWS_RENAME_RETRY_WAITS_MS.length) throw error;
+      const waitMs = WINDOWS_RENAME_RETRY_WAITS_MS[attempt]!;
+      await new Promise<void>((resolve) => setTimeout(resolve, waitMs));
     }
   }
 }
@@ -532,31 +678,64 @@ export function withCredentialFileLock<T>(
   }
 }
 
-/** Acquire the same cross-process lock without blocking the calling event loop. */
+async function removeStaleLockAsync(lockPath: string): Promise<void> {
+  let originalStat: fs.Stats;
+  let originalRaw: string;
+  try {
+    originalStat = await fs.promises.stat(lockPath);
+    if (Date.now() - originalStat.mtimeMs <= LOCK_STALE_MS) return;
+    originalRaw = await fs.promises.readFile(lockPath, "utf8");
+  } catch {
+    return;
+  }
+
+  const metadata = parseLockMetadata(originalRaw);
+  if (metadata.pid && isProcessRunning(metadata.pid)) return;
+
+  try {
+    const currentStat = await fs.promises.stat(lockPath);
+    if (!isSameLockStat(currentStat, originalStat)) return;
+    if (await fs.promises.readFile(lockPath, "utf8") !== originalRaw) return;
+    await fs.promises.unlink(lockPath);
+  } catch {
+    // Another process won the lock race or removed the stale file first.
+  }
+}
+
+/**
+ * Acquire the same cross-process lock without blocking the calling event loop
+ * while waiting for contention. Once acquired, the lock is held only across
+ * synchronous `fn()` and released immediately without yielding, so concurrent
+ * in-process `withCredentialFileLock` callers can never self-deadlock on the
+ * same lock file.
+ */
 export async function withCredentialFileLockAsync<T>(
   lockPath: string,
   fn: () => T | Promise<T>,
   options: { timeoutMs?: number } = {},
 ): Promise<T> {
-  await fs.promises.mkdir(path.dirname(lockPath), { recursive: true, mode: 0o700 });
+  await ensureDirMode700Async(path.dirname(lockPath));
   const deadline = Date.now() + (options.timeoutMs ?? LOCK_TIMEOUT_MS);
-  let handle: fs.promises.FileHandle | null = null;
+  let fd: number | null = null;
 
-  while (handle === null) {
+  while (fd === null) {
     try {
-      handle = await fs.promises.open(lockPath, "wx", 0o600);
+      const candidateFd = fs.openSync(lockPath, "wx", 0o600);
       try {
-        await handle.writeFile(JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() }));
+        fs.writeFileSync(
+          candidateFd,
+          JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() }),
+        );
+        fd = candidateFd;
       } catch (error: unknown) {
-        await handle.close().catch(() => undefined);
-        handle = null;
-        await fs.promises.unlink(lockPath).catch(() => undefined);
+        try { fs.closeSync(candidateFd); } catch { /* ignore */ }
+        try { fs.unlinkSync(lockPath); } catch { /* ignore */ }
         throw error;
       }
       ensureMode600(lockPath);
     } catch (error: unknown) {
       if (!isLockContention(error)) throw error;
-      removeStaleLock(lockPath);
+      await removeStaleLockAsync(lockPath);
       if (Date.now() >= deadline) {
         throw new Error(`Timed out waiting for ${BRAND.NAME} credential store lock.`, { cause: error });
       }
@@ -565,10 +744,19 @@ export async function withCredentialFileLockAsync<T>(
   }
 
   try {
-    return await fn();
+    const result = fn();
+    if (
+      result !== null
+      && (typeof result === "object" || typeof result === "function")
+      && "then" in result
+      && typeof (result as PromiseLike<T>).then === "function"
+    ) {
+      return await result;
+    }
+    return result;
   } finally {
-    await handle.close().catch(() => undefined);
-    await fs.promises.unlink(lockPath).catch(() => undefined);
+    try { fs.closeSync(fd); } catch { /* ignore */ }
+    try { fs.unlinkSync(lockPath); } catch { /* ignore */ }
   }
 }
 

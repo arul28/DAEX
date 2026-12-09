@@ -3,9 +3,15 @@ import { sameRepositoryNow } from "../../state/accountProjectListStore";
 import { parseGithubRemoteUrl } from "../../../shared/githubRemote";
 import { THIS_MACHINE_ID, THIS_MACHINE_NAME } from "../../../shared/machineIdentity";
 import type {
+  AdeAccountMachine,
   RecentProjectSummary,
   RemoteRuntimeConnectionSnapshot,
+  RemoteRuntimeProjectRecord,
 } from "../../../shared/types";
+import { accountMachinePresence } from "../../../shared/machinePresence";
+import { accountMachineForTarget, unconnectedAwakeAccountMachines } from "../remoteTargets/remoteMachineModel";
+import { accountMachineDisplayName } from "../../../shared/accountDirectory";
+import type { AdeCloudIndexState } from "../../state/adeCloudLaneIndex";
 import { cachedGitRemoteIdentity } from "../lanes/laneMachines";
 import { forwardSignalToSentry } from "../../../shared/sentry/logBridge";
 import { BRAND } from "../../../shared/brand";
@@ -39,7 +45,27 @@ export type CopyMachine = {
   userDisconnected?: boolean;
   /** ADE Web: not connected only because the tab holds its limit of connections. */
   waitingForSlot?: boolean;
+  /** The machine's account key, when the account directory lists it. */
+  machineKey?: string | null;
+  /**
+   * The account directory sees it awake now (`accountMachinePresence`). A
+   * machine that is not connected but is awake connects when it is chosen.
+   */
+  accountOnline?: boolean;
 };
+
+/** What the account directory says, for `copyMachines` to list awake machines that are not connected. */
+export type CopyMachineAccountSource = {
+  machines: readonly AdeAccountMachine[];
+  /** This computer's account key: never listed as another machine. */
+  thisMachineKey: string | null;
+  /** The ADE Cloud computers, which never list as the person's own. */
+  cloudIndex: Pick<AdeCloudIndexState, "computers" | "cloudComputers">;
+};
+
+function accountMachineAwake(machine: AdeAccountMachine | null | undefined): boolean {
+  return machine != null && accountMachinePresence(machine) === "online";
+}
 
 /** A copy of the repository that a machine already has. */
 export type ExistingCopy = {
@@ -143,10 +169,14 @@ export function repoNameForUrl(url: string): string {
  * Every machine that can hold a copy, from the connection snapshot the app
  * already holds: this computer first (not in the hosted web client, which has
  * no computer of its own), then every saved machine, connected or not.
+ *
+ * With `opts.account`, each saved machine says whether the account sees it
+ * awake, and every awake account machine this app has no saved connection to
+ * follows as its own row (`targetId` null, `machineId` `account:<key>`).
  */
 export function copyMachines(
   snapshot: RemoteRuntimeConnectionSnapshot | null | undefined,
-  opts: { includeLocal: boolean },
+  opts: { includeLocal: boolean; account?: CopyMachineAccountSource | null },
 ): CopyMachine[] {
   const machines: CopyMachine[] = [];
   if (opts.includeLocal) {
@@ -158,7 +188,12 @@ export function copyMachines(
       online: true,
     });
   }
+  const account = opts.account ?? null;
+  const accountMachines = account?.machines ?? [];
+  const claimed = new Set<AdeAccountMachine>();
   for (const connection of snapshot?.connections ?? []) {
+    const accountMachine = account ? accountMachineForTarget(accountMachines, connection.target) : null;
+    if (accountMachine) claimed.add(accountMachine);
     machines.push({
       machineId: connection.target.id,
       name: connection.target.name?.trim() || connection.target.hostname,
@@ -167,6 +202,25 @@ export function copyMachines(
       online: connection.state === "connected",
       userDisconnected: connection.reconnectBlocked === "disconnected",
       ...(connection.waitingForSlot === true ? { waitingForSlot: true } : {}),
+      ...(accountMachine
+        ? { machineKey: accountMachine.machineKey, accountOnline: accountMachineAwake(accountMachine) }
+        : {}),
+    });
+  }
+  const unconnected = account
+    ? unconnectedAwakeAccountMachines(accountMachines, snapshot, { thisMachineKey: account.thisMachineKey, cloudIndex: account.cloudIndex })
+    : [];
+  for (const machine of unconnected) {
+    // A saved connection that is not up is already its own row.
+    if (claimed.has(machine)) continue;
+    machines.push({
+      machineId: `account:${machine.machineKey}`,
+      name: accountMachineDisplayName(machine) ?? machine.machineKey,
+      targetId: null,
+      isLocal: false,
+      online: false,
+      machineKey: machine.machineKey,
+      accountOnline: true,
     });
   }
   return machines;
@@ -199,18 +253,28 @@ export function existingCopiesForRepo(
     });
   }
   for (const connection of sources.snapshot?.connections ?? []) {
-    const project = pickLiveCheckout((connection.projects ?? []).filter(
-      (entry) => entry.exists !== false && sameRepositoryNow(repoKeyForUrl(entry.gitOriginUrl), repoKey),
-    ));
-    if (!project) continue;
-    copies.set(connection.target.id, {
-      machineId: connection.target.id,
-      rootPath: project.rootPath,
-      displayName: project.displayName,
-      projectId: project.projectId,
-    });
+    const copy = existingCopyInProjects(repoKey, connection.target.id, connection.projects ?? []);
+    if (copy) copies.set(connection.target.id, copy);
   }
   return copies;
+}
+
+/** The copy of `repoKey` among one machine's projects (`targetId`), or null. */
+export function existingCopyInProjects(
+  repoKey: string,
+  targetId: string,
+  projects: readonly RemoteRuntimeProjectRecord[],
+): ExistingCopy | null {
+  const project = pickLiveCheckout(projects.filter(
+    (entry) => entry.exists !== false && sameRepositoryNow(repoKeyForUrl(entry.gitOriginUrl), repoKey),
+  ));
+  if (!project) return null;
+  return {
+    machineId: targetId,
+    rootPath: project.rootPath,
+    displayName: project.displayName,
+    projectId: project.projectId,
+  };
 }
 
 /**
@@ -296,6 +360,7 @@ export type CopyFailureKind =
   | "no_access"
   | "invalid_url"
   | "unsupported"
+  | "git_missing"
   | "web"
   | "unknown";
 
@@ -349,6 +414,17 @@ export function describeCopyFailure(error: unknown, online: boolean): CopyFailur
     return failure("no_access", "Repo not found or no access");
   }
   if (text.includes("invalid_github_url")) return failure("invalid_url", "Not a GitHub repo");
+  if (
+    /spawn git(\.exe)? enoent/.test(text)
+    || text.includes("'git' is not recognized")
+    || text.includes("git: command not found")
+    || text.includes("git: not found")
+    || text.includes("git is not installed")
+    // DAEX's own words when it finds no git to run (`gitCommandError`).
+    || text.includes("git executable not found")
+  ) {
+    return failure("git_missing", `Git isn't installed there. Run ${BRAND.CLI} setup on that computer`);
+  }
   if (
     text.startsWith("copy_unsupported")
     || text.includes("unknown method")

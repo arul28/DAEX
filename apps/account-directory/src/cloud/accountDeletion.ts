@@ -171,6 +171,8 @@ export async function deleteCloudAccount(
     env.DB.prepare("update cloud_earned_hours set user_id = ? where user_id = ?").bind(gone, userId),
     // A referral grant's reference is the friend's account.
     env.DB.prepare(`update cloud_earned_hours set reference = ? where reference = ? and reason in ('${CLOUD_REFERRAL_REFERRER_REASON}', '${CLOUD_REFERRAL_FRIEND_REASON}')`).bind(gone, userId),
+    // Keep computer_hash on survey reward claims so deleting and recreating an account cannot re-claim on the same computer.
+    env.DB.prepare("update cloud_survey_rewards set user_id = ? where user_id = ?").bind(gone, userId),
   ]);
 
   await forgetDeletedAccountComputers(env, userId);

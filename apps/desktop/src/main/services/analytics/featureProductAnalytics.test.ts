@@ -8,6 +8,7 @@ import {
   captureFallbackChainAnalytics,
   captureFeatureUsedAnalytics,
   captureTurnResumedAnalytics,
+  captureTurnRecoveryAnalytics,
   captureNewLaneLaunchAnalytics,
   captureSecretRequestedAnalytics,
   captureAgentCardAnalytics,
@@ -293,6 +294,11 @@ describe("webhook, secret-card, provider CLI update, and custom notification ana
     ["fallback chain cleared", (analytics: FeatureAnalytics) => captureFallbackChainAnalytics({ analytics, surface: "api", action: "fallback_chain_set", outcome: "disabled", provider: "codex" }), "chat", "fallback_chain_set", "disabled", "codex"],
     ["turn resumed", (analytics: FeatureAnalytics) => captureTurnResumedAnalytics({ analytics, surface: "api", outcome: "completed", provider: "cursor" }), "chat", "turn_resumed", "completed", "cursor"],
     ["turn resume refused, re-asked", (analytics: FeatureAnalytics) => captureTurnResumedAnalytics({ analytics, surface: "api", outcome: "re_asked", provider: "cursor" }), "chat", "turn_resumed", "re_asked", "cursor"],
+    ["quiet turn restarted", (analytics: FeatureAnalytics) => captureTurnRecoveryAnalytics({ analytics, surface: "api", action: "restart_resume", outcome: "completed", provider: "claude" }), "chat", "turn_restarted", "completed", "claude"],
+    ["quiet turn restart failed", (analytics: FeatureAnalytics) => captureTurnRecoveryAnalytics({ analytics, surface: "api", action: "restart_resume", outcome: "failed", provider: "codex" }), "chat", "turn_restarted", "failed", "codex"],
+    ["quiet turn kept waiting", (analytics: FeatureAnalytics) => captureTurnRecoveryAnalytics({ analytics, surface: "api", action: "wait", outcome: "completed", provider: "cursor" }), "chat", "turn_kept_waiting", "completed", "cursor"],
+    ["stalled Codex turn nudged", (analytics: FeatureAnalytics) => captureTurnRecoveryAnalytics({ analytics, surface: "api", action: "nudge", outcome: "completed", provider: "codex" }), "chat", "turn_nudged", "completed", "codex"],
+    ["stalled Codex turn retried", (analytics: FeatureAnalytics) => captureTurnRecoveryAnalytics({ analytics, surface: "api", action: "retry_same_runtime", outcome: "completed", provider: "codex" }), "chat", "turn_retried", "completed", "codex"],
   ] as const)("%s survives the allowlist with only closed values", (_label, capture, feature, action, outcome, provider?: string) => {
     const { analytics, captured } = recorder();
     capture(analytics);

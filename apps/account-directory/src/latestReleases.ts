@@ -3,6 +3,7 @@ import { createLatestByTrackReader } from "../../desktop/src/shared/latestByTrac
 import { authenticate, type CallerTokenEnv } from "./callerToken";
 import { fail, json } from "./cloud/http";
 import { LATEST_RELEASES_PATH, type LatestReleasesResponse } from "./latestReleasesContract";
+import { refuseSignedOutMachine } from "./machineGrants";
 import { matchTrustedWebClientOrigin, type WebClientOriginEnv } from "./trustedOrigin";
 
 /**
@@ -20,7 +21,7 @@ import { matchTrustedWebClientOrigin, type WebClientOriginEnv } from "./trustedO
  * the last value that track had.
  */
 
-export type LatestReleasesEnv = CallerTokenEnv & WebClientOriginEnv;
+export type LatestReleasesEnv = CallerTokenEnv & WebClientOriginEnv & { DB?: D1Database };
 
 const READ_INTERVAL_MS = 10 * 60_000;
 const FETCH_TIMEOUT_MS = 8_000;
@@ -56,6 +57,14 @@ export async function handleLatestReleasesRequest(request: Request, env: LatestR
   const requestOrigin = request.headers.get("origin");
   const corsOrigin = matchTrustedWebClientOrigin(requestOrigin, env);
 
+  const withCors = (response: Response): Response => {
+    if (!corsOrigin) return response;
+    const headers = new Headers(response.headers);
+    headers.set("access-control-allow-origin", corsOrigin);
+    headers.set("vary", "Origin");
+    return new Response(response.body, { status: response.status, headers });
+  };
+
   if (request.method === "OPTIONS") {
     if (!corsOrigin) return fail("origin_not_allowed", "This origin can't read DAEX releases.", 403);
     return new Response(null, {
@@ -70,16 +79,19 @@ export async function handleLatestReleasesRequest(request: Request, env: LatestR
     });
   }
   if (requestOrigin && !corsOrigin) return fail("origin_not_allowed", "This origin can't read DAEX releases.", 403);
-  if (request.method !== "GET") return fail("bad_request", "That method isn't allowed here.", 405);
+  if (request.method !== "GET") return withCors(fail("bad_request", "That method isn't allowed here.", 405));
 
   const caller = await authenticate(request, env);
-  if (!caller.ok) return fail("unauthorized", "Sign in to DAEX to read releases.", 401);
+  if (!caller.ok) {
+    return withCors(
+      caller.reason === "authentication unavailable"
+        ? fail("unavailable", "DAEX can't check your sign-in right now. Try again soon.", 503)
+        : fail("unauthorized", "Sign in to DAEX to read releases.", 401),
+    );
+  }
+  const signedOut = env.DB ? await refuseSignedOutMachine(request, caller.userId, { DB: env.DB }) : null;
+  if (signedOut) return withCors(signedOut);
 
   const latest: LatestReleasesResponse = await reader.refresh();
-  const response = json(latest);
-  if (!corsOrigin) return response;
-  const headers = new Headers(response.headers);
-  headers.set("access-control-allow-origin", corsOrigin);
-  headers.set("vary", "Origin");
-  return new Response(response.body, { status: response.status, headers });
+  return withCors(json(latest));
 }

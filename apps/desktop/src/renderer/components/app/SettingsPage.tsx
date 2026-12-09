@@ -33,7 +33,7 @@ import {
 } from "../settings/settingsManifest";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { useAppStore } from "../../state/appStore";
-import { THIS_MACHINE_ID, THIS_MACHINE_NAME } from "../../../shared/machineIdentity";
+import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
 import { COLORS, SANS_FONT } from "../lanes/laneDesignTokens";
 import { ProjectSidebarSlot, useHasProjectSidebar } from "./projectSidebar/ProjectSidebarSlot";
 import {
@@ -582,18 +582,7 @@ export function SettingsPage({
                   <ArrowLeft size={18} weight="bold" />
                 </button>
               ) : null}
-              <h1
-                style={{
-                  margin: 0,
-                  fontFamily: SANS_FONT,
-                  fontSize: 20,
-                  lineHeight: "32px",
-                  fontWeight: 600,
-                  letterSpacing: "-0.02em",
-                  color: COLORS.textPrimary,
-                  whiteSpace: "nowrap",
-                }}
-              >
+              <h1 className="ade-settings-page-title">
                 {providersPlace === "computer" && pageMachine
                   ? (
                     <>

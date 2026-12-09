@@ -16,6 +16,12 @@ struct ConnectionSettingsView: View {
   @EnvironmentObject private var machineFleet: MachineFleet
   @ObservedObject private var account = AccountService.shared
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
+  // Observed only so the root rows' trailing values stay live. Each one is
+  // state these services already publish; the list asks for nothing new.
+  @ObservedObject private var push = PushNotificationService.shared
+  @ObservedObject private var vault = PasswordsVault.shared
+  @ObservedObject private var cloudStore = AccountCloudStore.shared
+  @ObservedObject private var accountProjects = AccountProjectStore.shared
   @State private var signInPresented = false
   /// The root row whose page is open (nil: the list), when the caller does
   /// not keep it (`openPageStore`).
@@ -46,133 +52,141 @@ struct ConnectionSettingsView: View {
     // The Duo's inner display gets Apple Settings' two columns: this list on
     // the left, the page a row opens on the right. It opens on the first row,
     // Machines. Everywhere else it is one pushed stack.
-    if duo.isWide && !pairingOnly {
-      DuoSettingsSplit(onClose: { dismiss() }, landingTitle: SettingsRoute.machines.title, openPage: openPage) {
-        settingsChrome(settingsList)
-      } landing: {
-        machinesPage
-      } page: { title in
-        page(SettingsRoute.allCases.first { $0.title == title } ?? .general)
-      }
-    } else {
-      NavigationStack(path: Binding(
-        get: { pairingOnly ? [] : (openPage.wrappedValue.map { [$0] } ?? []) },
-        set: { openPage.wrappedValue = $0.first }
-      )) {
-        settingsChrome(
-          Group {
-            if pairingOnly {
-              ScrollView {
-                pairingOnlyGroup
-                  .padding(.horizontal, 16)
-                  .padding(.top, 8)
-                  .padding(.bottom, 36)
-              }
-              .background(ADEColor.pageBackground.ignoresSafeArea())
-            } else {
-              settingsList
-                .environment(\.settingsRootPush, SettingsRootPushAction { openPage.wrappedValue = $0 })
-            }
-          }
-        )
-        .navigationDestination(for: String.self) { title in
+    Group {
+      if duo.isWide && !pairingOnly {
+        DuoSettingsSplit(onClose: { dismiss() }, landingTitle: SettingsRoute.machines.title, openPage: openPage) {
+          settingsRootBar(settingsList)
+        } landing: {
+          machinesPage
+        } page: { title in
           page(SettingsRoute.allCases.first { $0.title == title } ?? .general)
-            .environment(\.settingsRootPush, nil)
         }
+      } else {
+        NavigationStack(path: Binding(
+          get: { pairingOnly ? [] : (openPage.wrappedValue.map { [$0] } ?? []) },
+          set: { openPage.wrappedValue = $0.first }
+        )) {
+          settingsRootBar(
+            Group {
+              if pairingOnly {
+                ScrollView {
+                  pairingOnlyGroup
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+                    .padding(.bottom, 36)
+                }
+                .background(ADEColor.pageBackground.ignoresSafeArea())
+              } else {
+                settingsList
+                  .environment(\.settingsRootPush, SettingsRootPushAction { openPage.wrappedValue = $0 })
+              }
+            }
+          )
+          .navigationDestination(for: String.self) { title in
+            page(SettingsRoute.allCases.first { $0.title == title } ?? .general)
+              .environment(\.settingsRootPush, nil)
+          }
+        }
+        .environment(\.settingsClose, { dismiss() })
+        // On the Duo's outer display the bar stays across the top, as the
+        // Hub's does, instead of a rail that costs the list its width.
+        .hubHeaderStaysOnTop()
       }
-      .environment(\.settingsClose, { dismiss() })
-      // On the Duo's outer display the bar stays across the top, as the
-      // Hub's does, instead of a rail that costs the list its width.
-      .hubHeaderStaysOnTop()
     }
-  }
-
-  /// The title, close button, sheets and observers the settings root carries,
-  /// whichever column layout hosts it. Close shows where the stack sets
-  /// `settingsClose`: not on the Duo's list column, whose page column has it.
-  private func settingsChrome<Content: View>(_ content: Content) -> some View {
-    content
-      .adeNavigationGlass()
-      .navigationTitle(pairingOnly ? "Connect a computer" : "Settings")
-      .settingsPageClose()
-      .sheet(item: $presentedSheet) { route in
-        presentedPairingSheet(route)
+    // Keep lifecycle binding, sheets, toasts, and alerts outside the stack root:
+    // when Settings opens deep-linked to a subpage (e.g. Machines from the Hub
+    // menu), NavigationStack pushes the destination immediately and the root
+    // list's `onAppear` does not run until the user pops back.
+    .sheet(item: $presentedSheet) { route in
+      presentedPairingSheet(route)
+    }
+    .sheet(item: $pinPreset) { preset in
+      SettingsPinSheet(
+        preset: preset,
+        syncService: syncService,
+        onNeedsPinSetup: { route in
+          pinPreset = nil
+          pinSetupRoute = route
+        }
+      )
+      .presentationDetents([.large])
+    }
+    .sheet(item: $pinSetupRoute) { route in
+      SettingsPinSetupSheet(
+        route: route,
+        onTryAgain: { preset in
+          pinSetupRoute = nil
+          pinPreset = preset
+        }
+      )
+      .presentationDetents([.large])
+    }
+    .preferredColorScheme(colorSchemeChoice.preferredColorScheme)
+    .overlay(alignment: .top) {
+      if let label = syncService.accountConnectSuccessLabel {
+        AccountConnectStatusToast(label: label)
+          .padding(.horizontal, 20)
+          .padding(.top, 12)
+          .transition(.move(edge: .top).combined(with: .opacity))
       }
-      .sheet(item: $pinPreset) { preset in
-        SettingsPinSheet(
-          preset: preset,
-          syncService: syncService,
-          onNeedsPinSetup: { route in
-            pinPreset = nil
-            pinSetupRoute = route
-          }
-        )
-        .presentationDetents([.large])
-      }
-      .sheet(item: $pinSetupRoute) { route in
-        SettingsPinSetupSheet(
-          route: route,
-          onTryAgain: { preset in
-            pinSetupRoute = nil
-            pinPreset = preset
-          }
-        )
-        .presentationDetents([.large])
-      }
-      .preferredColorScheme(colorSchemeChoice.preferredColorScheme)
-      .overlay(alignment: .top) {
-        if let label = syncService.accountConnectSuccessLabel {
-          AccountConnectStatusToast(label: label)
-            .padding(.horizontal, 20)
-            .padding(.top, 12)
-            .transition(.move(edge: .top).combined(with: .opacity))
+    }
+    .animation(.spring(response: 0.35, dampingFraction: 0.86), value: syncService.accountConnectSuccessLabel)
+    .adeToast($machineController.toast)
+    .sheet(isPresented: $signInPresented) {
+      AccountSignInView(onConnect: connectToAccountMachine)
+    }
+    .confirmationDialog(
+      machineController.limitPrompt.map { "Connect \($0.target.name)?" } ?? "",
+      isPresented: Binding(
+        get: { machineController.limitPrompt != nil },
+        set: { if !$0 { machineController.limitPrompt = nil } }
+      ),
+      titleVisibility: .visible,
+      presenting: machineController.limitPrompt
+    ) { prompt in
+      ForEach(prompt.candidates, id: \.key) { candidate in
+        Button("Disconnect \(candidate.name)") {
+          machineController.resolveLimit(disconnecting: candidate.key, then: prompt.target)
         }
       }
-      .animation(.spring(response: 0.35, dampingFraction: 0.86), value: syncService.accountConnectSuccessLabel)
-      .adeToast($machineController.toast)
-      .sheet(isPresented: $signInPresented) {
-        AccountSignInView(onConnect: connectToAccountMachine)
-      }
-      .confirmationDialog(
-        machineController.limitPrompt.map { "Connect \($0.target.name)?" } ?? "",
-        isPresented: Binding(
-          get: { machineController.limitPrompt != nil },
-          set: { if !$0 { machineController.limitPrompt = nil } }
-        ),
-        titleVisibility: .visible,
-        presenting: machineController.limitPrompt
-      ) { prompt in
-        ForEach(prompt.candidates, id: \.key) { candidate in
-          Button("Disconnect \(candidate.name)") {
-            machineController.resolveLimit(disconnecting: candidate.key, then: prompt.target)
-          }
-        }
-        Button("Cancel", role: .cancel) {}
-      } message: { _ in
-        Text("The phone keeps \(MachineFleet.liveMachineLimit) computers live at a time. Pick one to disconnect.")
-      }
-      // Ask again whether the account has ADE Cloud each time Settings opens
-      // or the connection comes back: the phone may now be on a machine of
-      // another account. Until the answer, the ADE Cloud row stays hidden
-      // (`SyncService` clears `cloudAvailable` whenever the phone leaves a machine).
-      .task(id: syncService.connectionState == .connected) {
-        guard syncService.connectionState == .connected else { return }
-        await syncService.refreshCloudAvailability()
-      }
-      .onAppear {
-        machineController.bind(syncService: syncService, fleet: machineFleet)
-        MachineUpdateStore.shared.bind(syncService: syncService, fleet: machineFleet)
-        presentationModel.bind(to: syncService)
-        if let request = syncService.requestedPairingQrNavigation {
-          syncService.requestedPairingQrNavigation = nil
-          handleScannedPairingCode(request.raw)
-        }
-      }
-      .onChange(of: syncService.requestedPairingQrNavigation?.id) { _, _ in
-        guard let request = syncService.requestedPairingQrNavigation else { return }
+      Button("Cancel", role: .cancel) {}
+    } message: { _ in
+      Text("The phone keeps \(MachineFleet.liveMachineLimit) computers live at a time. Pick one to disconnect.")
+    }
+    // Ask again whether the account has ADE Cloud each time Settings opens
+    // or the connection comes back: the phone may now be on a machine of
+    // another account. Until the answer, the ADE Cloud row stays hidden
+    // (`SyncService` clears `cloudAvailable` whenever the phone leaves a machine).
+    .task(id: syncService.connectionState == .connected) {
+      guard syncService.connectionState == .connected else { return }
+      await syncService.refreshCloudAvailability()
+    }
+    .onAppear {
+      machineController.bind(syncService: syncService, fleet: machineFleet)
+      MachineUpdateStore.shared.bind(syncService: syncService, fleet: machineFleet)
+      presentationModel.bind(to: syncService)
+      if let request = syncService.requestedPairingQrNavigation {
         syncService.requestedPairingQrNavigation = nil
         handleScannedPairingCode(request.raw)
       }
+    }
+    .onChange(of: syncService.requestedPairingQrNavigation?.id) { _, _ in
+      guard let request = syncService.requestedPairingQrNavigation else { return }
+      syncService.requestedPairingQrNavigation = nil
+      handleScannedPairingCode(request.raw)
+    }
+  }
+
+  /// The title and close button the settings root carries, whichever column
+  /// layout hosts it. Close shows where the stack sets `settingsClose`: not on
+  /// the Duo's list column, whose page column has it.
+  private func settingsRootBar<Content: View>(_ content: Content) -> some View {
+    content
+      .adeNavigationGlass()
+      .navigationTitle(pairingOnly ? "Connect a computer" : "Settings")
+      // Inline, as on every settings page: a large title spent ~90pt on the name.
+      .navigationBarTitleDisplayMode(.inline)
+      .settingsPageClose()
   }
 
   /// Pairing-only entry point (from the no-account gate): connection status +
@@ -209,44 +223,121 @@ struct ConnectionSettingsView: View {
   }
 
   /// The root list, as the desktop's settings sidebar lays it out: who you
-  /// are, then each group in turn. On the Duo's
-  /// inner display held landscape this is the left column and each row's page
-  /// fills the right one (`DuoSettingsSplit`).
+  /// are, then each group in turn.
+  ///
+  /// Two shapes for two windows. Beside a page column (the Duo's inner
+  /// display held landscape) this is a split view's list column, so it wears
+  /// the flat sidebar rows iPadOS and macOS give one and the picked row keeps
+  /// its accent plane. Alone on the screen — every iPhone, the Duo's outer
+  /// display, its inner display held upright — it wears Apple Settings' own
+  /// shape: each group's rows in one inset-grouped card under a quiet
+  /// heading.
   private var settingsList: some View {
-    ScrollView {
-      VStack(alignment: .leading, spacing: 2) {
-        accountHeader
-          .padding(.bottom, 8)
-        ForEach(SettingsRouteGroup.allCases, id: \.self) { group in
-          let routes = visibleRoutes.filter { $0.group == group }
-          if !routes.isEmpty {
-            if let title = groupTitle(group) {
-              ADESettingsSidebarGroupLabel(text: title)
+    // Grouped once per pass, not once per group: the filter reads the account
+    // and the connection, and the list has five groups.
+    let grouped = Dictionary(grouping: visibleRoutes, by: \.group)
+    return ScrollView {
+      SettingsRootShape(
+        sidebar: { sidebarColumnList(grouped) },
+        grouped: { groupedCardList(grouped) }
+      )
+    }
+    .background(ADEColor.pageBackground.ignoresSafeArea())
+  }
+
+  /// The split view's list column: flat rows, no cards.
+  private func sidebarColumnList(_ grouped: [SettingsRouteGroup: [SettingsRoute]]) -> some View {
+    VStack(alignment: .leading, spacing: 2) {
+      accountHeader
+        .padding(.bottom, 8)
+      ForEach(SettingsRouteGroup.allCases, id: \.self) { group in
+        let routes = grouped[group] ?? []
+        if !routes.isEmpty {
+          if let title = groupTitle(group) {
+            ADESettingsSidebarGroupLabel(text: title)
+          }
+          ForEach(routes) { route in
+            ADESettingsSidebarLink(title: route.title, symbol: route.symbol, tint: route.tint, value: rowValue(route)) {
+              page(route)
             }
-            ForEach(routes) { route in
-              ADESettingsSidebarLink(title: route.title, symbol: route.symbol, tint: route.tint, value: rowValue(route)) {
-                page(route)
+          }
+        }
+      }
+    }
+    .padding(.horizontal, 10)
+    .padding(.top, 4)
+    .padding(.bottom, 36)
+  }
+
+  /// The phone's own Settings root: the profile header on its own card, then
+  /// one inset-grouped card per group, each under its heading.
+  private func groupedCardList(_ grouped: [SettingsRouteGroup: [SettingsRoute]]) -> some View {
+    VStack(alignment: .leading, spacing: ADEKit.sectionGap) {
+      // A build with no account directory draws no header at all, so the
+      // card would be an empty box.
+      if account.isConfigured {
+        accountHeader
+          // Apple's own profile row stands taller than the rows under it.
+          .padding(.vertical, 3)
+          .adeKitCard(padding: nil)
+      }
+      ForEach(SettingsRouteGroup.allCases, id: \.self) { group in
+        let routes = grouped[group] ?? []
+        if !routes.isEmpty {
+          VStack(alignment: .leading, spacing: 8) {
+            if let title = groupTitle(group) {
+              Text(title)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(ADEColor.textMuted)
+                .lineLimit(1)
+                .padding(.horizontal, 4)
+                .accessibilityAddTraits(.isHeader)
+            }
+            ADESettingsRows {
+              ForEach(routes) { route in
+                SettingsRootRowLink(title: route.title, symbol: route.symbol, tint: route.tint, value: rowValue(route)) {
+                  page(route)
+                }
               }
             }
           }
         }
       }
-      .padding(.horizontal, 10)
-      .padding(.top, 4)
-      .padding(.bottom, 36)
     }
-    .background(ADEColor.pageBackground.ignoresSafeArea())
+    .padding(.horizontal, 16)
+    .padding(.top, 12)
+    .padding(.bottom, 36)
   }
 
   /// The project pages act on the open project, so they show only while the
   /// phone has one, as the desktop shows them only with a project open.
   /// ADE Cloud shows only for an account with access, on a machine that can
-  /// run the page: unknown or no is hidden.
+  /// run the page: unknown or no is hidden. Account shows as a row only where
+  /// the profile header cannot draw itself, so the list never offers the same
+  /// page twice. Spend cap is reached from Usage, which is where the desktop's
+  /// own description puts it, so it takes no line of its own; it stays a real
+  /// route so every link ever made to it still lands.
+  /// Passwords & Secrets needs the account's vault, so it needs a sign-in.
   private var visibleRoutes: [SettingsRoute] {
-    SettingsRoute.allCases.filter { route in
-      if route == .adeCloud { return syncService.cloudSettingsOffered }
-      return route.group != .projects || syncService.activeProject != nil
+    let headerShows = accountHeaderShows
+    return SettingsRoute.allCases.filter { route in
+      switch route {
+      case .adeCloud: return syncService.cloudSettingsOffered
+      case .account: return !headerShows
+      case .agents: return false
+      case .passwords: return account.isSignedIn
+      case .projects: return account.isSignedIn
+      default: return route.group != .projects || syncService.activeProject != nil
+      }
     }
+  }
+
+  /// Whether the profile header at the top of the list draws a row. It is the
+  /// way to the Account page, so the list leaves that page's own row out.
+  private var accountHeaderShows: Bool {
+    guard account.isConfigured else { return false }
+    if account.phase == .signedIn { return account.identity != nil }
+    return true
   }
 
   /// The desktop names the project group after the open project
@@ -257,12 +348,33 @@ struct ConnectionSettingsView: View {
     return "Project: \(project.displayName)"
   }
 
+  /// The quiet value on a root row's right. Every one of these is state the
+  /// list already holds or a service already publishes, so the root costs no
+  /// request to draw: a row with nothing to say shows nothing.
   private func rowValue(_ route: SettingsRoute) -> String? {
     switch route {
     case .appearance: return colorSchemeChoice.label
     case .machines:
-      let live = machineController.liveCount(machines)
-      return live > 0 ? "\(live) live" : nil
+      // Folded once: `machines` rebuilds the whole list on each read.
+      let list = machines
+      let live = machineController.liveCount(list)
+      if live > 0 { return "\(live) live" }
+      // "Offline" only where there is a computer to be offline from.
+      guard !list.isEmpty, syncService.connectionState != .connected else { return nil }
+      return "Offline"
+    case .notifications:
+      if push.accountDeliveryPaused { return "Paused" }
+      return push.permissionStatus == .denied ? "Off" : nil
+    case .passwords:
+      let count = vault.items.count
+      return count > 0 ? "\(count)" : nil
+    case .projects:
+      let count = AccountProjectStore.shared.liveProjects.count
+      return count > 0 ? "\(count)" : nil
+    case .adeCloud:
+      // The plan only once the account has been read; the row never waits on it.
+      guard let cloudAccount = cloudStore.account else { return nil }
+      return cloudPlanLabel(cloudAccount.currentPlanId)
     default: return nil
     }
   }
@@ -276,11 +388,17 @@ struct ConnectionSettingsView: View {
     case .chat: SettingsChatPage(syncService: syncService)
     case .providers: SettingsProvidersPage(syncService: syncService)
     case .integrations: SettingsIntegrationsPage(syncService: syncService)
+    case .passwords:
+      // A stale link from before a sign-out still lands on the page, which
+      // says it needs an account rather than showing an empty vault.
+      PasswordsListPage()
     case .adeCloud:
       // A stale link from before access changed still lands on nothing.
       if syncService.cloudSettingsOffered {
         CloudSettingsPage(syncService: syncService)
       }
+    case .projects:
+      SettingsProjectsPage()
     case .notifications:
       ADESettingsPage(route: .notifications) {
         SettingsPushDeliverySection(
@@ -311,6 +429,7 @@ struct ConnectionSettingsView: View {
       providersPage: { AnyView(page(.providers)) },
       machinesPage: { AnyView(machinesPage) },
       advancedPage: { AnyView(advancedPage) },
+      integrationsPage: { AnyView(page(.integrations)) },
       connection: { machineShownAbove in AnyView(connectionStatus(machineShownAbove: machineShownAbove)) }
     )
   }
@@ -352,10 +471,11 @@ struct ConnectionSettingsView: View {
   }
 
   /// Advanced: how the phone reaches its machine, why a notification did or
-  /// did not arrive, and this phone's build and ids.
+  /// did not arrive, live host diagnostics, and this phone's build and ids.
   private var advancedPage: some View {
     ADESettingsPage(route: .advanced) {
       SettingsDiagnosticsSection(snapshot: presentationModel.diagnosticsSnapshot, content: .connection)
+      SettingsHostDiagnosticsSection(syncService: syncService)
       ADESettingsSection("Notifications", symbol: "bell.badge", tint: .red) {
         ADESettingsRows {
           ADESettingsLink(title: "Delivery diagnostics", symbol: "stethoscope") {
@@ -492,6 +612,28 @@ struct ConnectionSettingsView: View {
       } else {
         pinPreset = .qr(payload)
       }
+    }
+  }
+}
+
+/// Picks the root list's shape from the window it is actually in.
+///
+/// Not from `duoLayout.isWide`: the Duo's inner display is wide held either
+/// way, and held upright Settings is one pushed stack there, where a flat
+/// sidebar would be a list column with no page column beside it. The one
+/// signal that says "this list is a sidebar" is the split view handing it a
+/// way to show a page beside itself (`duoSettingsShow`), and only a view
+/// inside the list can read the environment the split sets on it.
+private struct SettingsRootShape<Sidebar: View, Grouped: View>: View {
+  @ViewBuilder let sidebar: () -> Sidebar
+  @ViewBuilder let grouped: () -> Grouped
+  @Environment(\.duoSettingsShow) private var splitShow
+
+  var body: some View {
+    if splitShow != nil {
+      sidebar()
+    } else {
+      grouped()
     }
   }
 }
@@ -718,7 +860,7 @@ private final class SettingsConnectionPresentationModel: ObservableObject {
           routeKind: syncService.lastConnectedRouteKind
         ),
         pairedMachineIdentity: activeProfile?.hostIdentity.map(Self.shortIdentity),
-        lastSyncDescription: syncService.lastSyncAt.map(Self.relativeSyncDescription),
+        lastSyncDescription: syncService.lastSyncAt.map(adeShortRelativeTime),
         deviceIdentity: activeProfile?.pairedDeviceId.map(Self.shortIdentity)
       )
     )
@@ -787,14 +929,6 @@ private final class SettingsConnectionPresentationModel: ObservableObject {
     return value
   }
 
-  private static func relativeSyncDescription(_ date: Date) -> String {
-    let age = abs(Date().timeIntervalSince(date))
-    guard age >= 5 else { return "just now" }
-    let formatter = RelativeDateTimeFormatter()
-    formatter.unitsStyle = .short
-    return formatter.localizedString(for: date, relativeTo: Date())
-  }
-
   private static func shortIdentity(_ raw: String) -> String {
     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     guard trimmed.count > 12 else { return trimmed }
@@ -840,4 +974,58 @@ func settingsMachineRowErrorsRetiring<Failure>(
   var remaining = existing
   remaining.removeValue(forKey: attachedEntryId)
   return remaining
+}
+
+// MARK: - Settings › Projects
+
+/// Synced account projects and where their checkouts live across computers.
+/// Tapping a project opens `ProjectLocationScreen` to inspect folders, clone
+/// onto another machine, or change the main checkout used for new lanes.
+private struct SettingsProjectsPage: View {
+  @ObservedObject private var store = AccountProjectStore.shared
+  @ObservedObject private var account = AccountService.shared
+
+  private var projects: [AccountProject] {
+    store.liveProjects.sorted { lhs, rhs in
+      lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+    }
+  }
+
+  var body: some View {
+    ADESettingsPage(route: .projects) {
+      if account.phase != .signedIn {
+        ADESettingsNotice(message: "Sign in to manage projects across your computers.", tone: .neutral)
+      } else if projects.isEmpty {
+        ADESettingsNotice(message: "No synced projects yet. Open a repository in \(Brand.name) on a computer to sync it.", tone: .neutral)
+      } else {
+        ADESettingsSection("Synced repositories", symbol: "folder", tint: .teal) {
+          ADESettingsRows {
+            ForEach(projects) { project in
+              NavigationLink {
+                ProjectLocationScreen(projectId: project.id)
+              } label: {
+                let machineCount = Set(project.copies.map(\.machineKey)).count
+                let subtitle = "\(project.owner)/\(project.name) · \(machineCount == 1 ? "1 computer" : "\(machineCount) computers")"
+                ADESettingsRow(
+                  title: project.name,
+                  hint: subtitle,
+                  symbol: "folder",
+                  tint: .teal
+                ) {
+                  ADESettingsChevron()
+                }
+              }
+              .buttonStyle(ADEKitRowButtonStyle())
+            }
+          }
+        }
+      }
+    }
+    .refreshable { await store.refresh() }
+    .task(id: account.phase == .signedIn) {
+      if account.phase == .signedIn && store.liveProjects.isEmpty {
+        await store.refresh()
+      }
+    }
+  }
 }

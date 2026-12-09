@@ -202,6 +202,7 @@ private struct WorkSessionRowRenderSignature: Equatable {
   /// The providers a handed-off chat ran on, current last; empty otherwise.
   let providerStack: [String]
   let laneName: String
+  let laneArchived: Bool
   let laneColor: String?
   /// The lane's glyph, which line 1 actually draws. Without it in the signature
   /// a lane icon changed from the manage sheet leaves every row of that lane
@@ -320,8 +321,11 @@ private struct WorkSessionRowRenderSignature: Equatable {
     self.provider = chatSummary?.provider ?? session.toolType
     self.symbolProvider = chatSummary?.provider
     // The lane's shown name: the main checkout reads "Main checkout", never
-    // its stored "Primary".
-    self.laneName = lane?.displayName ?? session.laneName
+    // its stored "Primary". Archived lanes carry their "· Archived" suffix on
+    // headerless singleton cards just as on section headers.
+    let baseLaneName = lane?.displayName ?? session.laneName
+    self.laneArchived = lane?.archivedAt != nil
+    self.laneName = self.laneArchived ? "\(baseLaneName) · Archived" : baseLaneName
     self.laneColor = lane?.color
     self.laneIcon = lane?.icon
     self.laneEmoji = lane?.emoji
@@ -620,18 +624,48 @@ struct WorkSessionRow: View, Equatable {
       .lineLimit(1)
   }
 
-  /// Three lines with fixed roles: line 1 is *where and what state*, line 2 is
-  /// *what it is*, line 3 is *the latest word*. The line count is fixed on
-  /// purpose — a column of rows whose shape is identical is scannable — but the
-  /// HEIGHT deliberately is not, so Dynamic Type can grow it.
+  /// Whether `lineOne` has any leading metadata or tool-use marks to show.
+  /// Under a lane header (`showsLaneIdentity == false`), a plain row with none
+  /// of these omits `lineOne` completely and places `lineOneTrailingSlot` on
+  /// `lineTwo` beside the title — eliminating both the awkward blank gap under
+  /// the lane header and an entire `HStack` per grouped row.
+  private var showsLineOne: Bool {
+    showsLaneIdentity
+      || renderSignature.pinned
+      || renderSignature.isMuted
+      || renderSignature.activeGoal != nil
+      || renderSignature.hasSideChat
+      || renderSignature.isSubagent
+      || renderSignature.isCtoChild
+      || renderSignature.subagentMark != nil
+      || !renderSignature.toolUse.isEmpty
+  }
+
+  /// Fixed semantic roles: optional meta/lane line 1, title line 2 (which owns
+  /// the trailing status slot when line 1 is omitted), and preview/brand line 3.
   private var standardBody: some View {
     sessionCardSurface {
       VStack(alignment: .leading, spacing: 3) {
-        lineOne
+        if showsLineOne {
+          lineOne
+        }
         lineTwo
         lineThree
         launchRailLine
       }
+    }
+  }
+
+  @ViewBuilder
+  private var lineOneTrailingSlot: some View {
+    if boardCard {
+      // The board's column is the status; the card says when.
+      Text(relativeTimestampCompact(renderSignature.activityTimestamp))
+        .font(.caption2.monospacedDigit())
+        .foregroundStyle(ADEColor.textMuted)
+        .fixedSize()
+    } else {
+      statusSlot(wraps: false)
     }
   }
 
@@ -644,7 +678,7 @@ struct WorkSessionRow: View, Equatable {
   /// long name to starve the status word.
   private var lineOne: some View {
     HStack(spacing: 5) {
-      if session.pinned {
+      if renderSignature.pinned {
         // Muted, matching desktop: pinning is an ordering fact, not a state, and
         // accent belongs to interaction.
         Image(systemName: "pin.fill")
@@ -682,15 +716,7 @@ struct WorkSessionRow: View, Equatable {
       if !renderSignature.toolUse.isEmpty {
         WorkSessionToolUseMarks(uses: renderSignature.toolUse)
       }
-      if boardCard {
-        // The board's column is the status; the card says when.
-        Text(relativeTimestampCompact(renderSignature.activityTimestamp))
-          .font(.caption2.monospacedDigit())
-          .foregroundStyle(ADEColor.textMuted)
-          .fixedSize()
-      } else {
-        statusSlot(wraps: false)
-      }
+      lineOneTrailingSlot
     }
   }
 
@@ -754,7 +780,7 @@ struct WorkSessionRow: View, Equatable {
   }
 
   private var lineTwo: some View {
-    HStack(spacing: 6) {
+    HStack(alignment: .firstTextBaseline, spacing: 6) {
       titleView(lineLimit: boardCard ? 2 : 1)
 
       // Only on a headerless row. Under a lane header the PR already sits on the
@@ -765,6 +791,10 @@ struct WorkSessionRow: View, Equatable {
         WorkLanePrIndicator(tag: pullRequest)
           .fixedSize()
       }
+
+      if !showsLineOne {
+        lineOneTrailingSlot
+      }
     }
   }
 
@@ -772,20 +802,17 @@ struct WorkSessionRow: View, Equatable {
     HStack(spacing: 6) {
       if renderSignature.previewText != nil {
         previewView(lineLimit: 1)
+      } else if isPendingSyncCreation {
+        Text("Tap to view or copy prompt")
+          .font(.caption2)
+          .foregroundStyle(ADEColor.textMuted)
+          .lineLimit(1)
+          .frame(maxWidth: .infinity, alignment: .leading)
       } else {
         Spacer()
       }
 
-      if isPendingSyncCreation {
-        HStack(spacing: 3) {
-          Image(systemName: "clock.arrow.circlepath")
-            .font(.caption2)
-          Text("Pending sync")
-            .font(.caption2.weight(.semibold))
-        }
-        .foregroundStyle(ADEColor.textMuted)
-        .fixedSize()
-      } else if isArchived {
+      if !isPendingSyncCreation, isArchived {
         // Neutral, not amber. Archived is true but not actionable, and amber is
         // spent exclusively on "your move" — an amber chip here would compete
         // with the one status word that is allowed to claim a human.
@@ -995,7 +1022,8 @@ struct WorkSessionRow: View, Equatable {
   }
 
   private var laneTint: Color {
-    LaneColorPalette.color(forHex: lane?.color) ?? ADEColor.textSecondary
+    if renderSignature.laneArchived { return ADEColor.textMuted }
+    return LaneColorPalette.color(forHex: lane?.color) ?? ADEColor.textSecondary
   }
 
   /// Whether a title changing under the reader deserves the flash.

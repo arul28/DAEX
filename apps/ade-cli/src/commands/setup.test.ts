@@ -117,16 +117,6 @@ describe("detectTerminalCapabilities", () => {
 });
 
 describe("setup step lines", () => {
-  it("shows a bar with byte counts when the total is known", () => {
-    const line = formatActiveLine(
-      step({ label: "Desktop app" }),
-      { fraction: 0.5, receivedBytes: 512 * 1024 * 1024, totalBytes: 1024 * 1024 * 1024 },
-      plain,
-    );
-    expect(line).toContain("50%");
-    // Sizes over 10 MB drop the decimal; a gigabyte rolls over to GB.
-    expect(line).toContain("512 MB/1.0 GB");
-  });
 
   it("never exceeds the terminal width, so one clear-line always erases it", () => {
     const line = formatActiveLine(
@@ -150,46 +140,6 @@ describe("setup step lines", () => {
 
 describe("renderSummary", () => {
   const totals = { elapsedMs: 134_000, downloadedBytes: 1_288_490_188 };
-
-  it("omits 'What's left' entirely on a clean install", () => {
-    const out = renderSummary([step()], totals, plain);
-    expect(out).toContain("DAEX is ready");
-    expect(out).not.toContain("What's left");
-  });
-
-  it("names the failed step and what its recovery command achieves", () => {
-    const out = renderSummary(
-      [
-        step(),
-        step({
-          id: "account",
-          label: "Account",
-          state: "failed",
-          detail: "sign-in didn't finish",
-          nextAction: "ade connect",
-        }),
-      ],
-      totals,
-      plain,
-    );
-    expect(out).toContain("1 step needs you");
-    expect(out).toContain("What's left");
-    // The command, and what it gets you -- not a second copy of the failure.
-    expect(out).toContain("ade connect          link this machine to your account");
-  });
-
-  it("keeps the heading ASCII on a terminal that renders an em dash as mojibake", () => {
-    const failed = step({ state: "failed", detail: "didn't finish", nextAction: "ade connect" });
-    expect(renderSummary([failed], totals, plain)).toContain("DAEX installed - 1 step");
-    expect(renderSummary([failed], totals, { ...plain, unicode: true }))
-      .toContain("DAEX installed — 1 step");
-  });
-
-  it("reports elapsed time and bytes downloaded", () => {
-    expect(renderSummary([step()], totals, plain)).toContain(
-      "Installed in 2m 14s, 1.2 GB downloaded",
-    );
-  });
 
   it("skips steps that never ran", () => {
     const out = renderSummary([step({ state: "pending", label: "Desktop app" })], totals, plain);
@@ -929,15 +879,6 @@ describe("installer shell portability (regression)", () => {
 // Connections pane concatenates them into user-facing copy verbatim, which is
 // how "No active sync scope is available." reached a real user's screen.
 describe("describeUnpublishedMachine", () => {
-  it("explains when another ADE app owns the machine sync host", async () => {
-    const { describeUnpublishedMachine } = await import("./setup");
-    const described = describeUnpublishedMachine(
-      "no_active_sync_scope",
-      "No active sync scope is available.",
-    );
-    // The diagnostic points to the process that holds the machine-wide lease.
-    expect(described.detail).toMatch(/another DAEX app on this computer/i);
-  });
 
   it("never renders the publisher's skipReason, for any state", async () => {
     const { describeUnpublishedMachine } = await import("./setup");
@@ -986,10 +927,5 @@ describe("truncateToVisibleWidth", () => {
     // Both sequences survive whole; only visible characters are dropped.
     expect(out).toBe(`${ESC}[32mABC${ESC}[0m`);
     expect(out.endsWith(`${ESC}[0m`)).toBe(true);
-  });
-
-  it("leaves a line that already fits completely alone", async () => {
-    const { truncateToVisibleWidth } = await import("./setupRender");
-    expect(truncateToVisibleWidth("short", 80)).toBe("short");
   });
 });

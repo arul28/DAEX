@@ -35,7 +35,8 @@ class RdpSession {
   RdpSession();
   ~RdpSession();
   // Starts connecting inside `hostWindow`. Must run on the UI thread.
-  bool begin(HWND hostWindow, int width, int height, std::string* error, const WindowsCredential* credential = nullptr);
+  // Signs in with `credential`; Remote Desktop never prompts for one itself.
+  bool begin(HWND hostWindow, int width, int height, std::string* error, const WindowsCredential& credential);
   // Disconnects (waiting, while pumping messages, up to `disconnectWaitMs` for
   // the control's OnDisconnected), then closes the control. Must run on the UI
   // thread. Re-entrant calls (WM_CLOSE during the pump) return at once. The
@@ -63,7 +64,6 @@ class RdpSession {
   State state_ = State::Idle;
   int reason_ = 0, extendedReason_ = 0;
   bool passwordRejected_ = false;
-  bool suppliedCredential_ = false;
   bool disconnectedEvent_ = false;
   bool ending_ = false;  // UI thread only
 };

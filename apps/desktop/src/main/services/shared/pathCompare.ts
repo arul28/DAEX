@@ -2,7 +2,9 @@
 // (`piSessionLease.ts` imports `pathCompare.ts` by explicit source
 // extension). Extensionless specifiers fail that load with empty stdout and
 // exit 1, which is the CI failure this comment exists to prevent.
+import fs from "node:fs";
 import os from "node:os";
+import path from "node:path";
 // @ts-expect-error TS5097: the strip-types child loader requires the source extension.
 import { foldsCase, type ContainmentPlatform } from "../../../shared/pathCase.ts";
 // @ts-expect-error TS5097: the strip-types child loader requires the source extension.
@@ -111,4 +113,53 @@ export function isInsideTempFolder(candidate: string, platform: NodeJS.Platform 
     ...(platform === "win32" ? [] : ["/tmp", "/private/tmp", "/var/folders", "/private/var/folders"]),
   ];
   return temps.some((temp) => isPathInside(candidate, temp, platform));
+}
+
+/**
+ * Canonicalizes a POSIX path through any symlinks in its existing ancestor
+ * directories (such as `~/.ade -> .daex` after the DAEX home migration), even
+ * before the leaf file exists. On Windows, returns `path.resolve`.
+ */
+export function canonicalizePosixPath(target: string): string {
+  const resolved = path.resolve(target);
+  if (process.platform === "win32") return resolved;
+  const realpath = fs.realpathSync.native ?? fs.realpathSync;
+  const trailing: string[] = [];
+  let current = resolved;
+  for (;;) {
+    try {
+      const canonical = realpath(current);
+      return trailing.length > 0 ? path.join(canonical, ...trailing.reverse()) : canonical;
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) return resolved;
+      trailing.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+function isNamedPipeEndpoint(value: string): boolean {
+  return /^[\\/]{2}[.?][\\/]pipe[\\/]/i.test(value.trim());
+}
+
+/**
+ * Canonical key for a runtime socket or Windows named pipe endpoint: folds
+ * pipe separators/case and resolves POSIX ancestor symlinks (`~/.ade -> .daex`).
+ */
+export function canonicalizeSocketEndpoint(socketPath: string): string {
+  if (isNamedPipeEndpoint(socketPath)) {
+    return socketPath.trim().replace(/\//g, "\\").toLowerCase();
+  }
+  return canonicalizePosixPath(socketPath);
+}
+
+/** True when two runtime socket / named pipe spellings name the same endpoint. */
+export function sameSocketEndpoint(a: string, b: string): boolean {
+  const leftPipe = isNamedPipeEndpoint(a);
+  const rightPipe = isNamedPipeEndpoint(b);
+  if (leftPipe || rightPipe) {
+    return leftPipe && rightPipe && canonicalizeSocketEndpoint(a) === canonicalizeSocketEndpoint(b);
+  }
+  return pathsEqual(canonicalizePosixPath(a), canonicalizePosixPath(b));
 }

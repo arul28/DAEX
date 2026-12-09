@@ -1277,6 +1277,32 @@ extension WorkSessionDestinationView {
     }
   }
 
+  /// An agent card's answer with a picked provider choice (ACP's reject
+  /// always, Copilot's whole-site allow) and/or a Deny's typed reason, on the
+  /// question wire (`answers` / `responseText`), which every host already reads.
+  @MainActor
+  func answerAgentCard(
+    itemId: String,
+    decision: AgentChatApprovalDecision,
+    answers: [String: AgentChatInputAnswerValue]?,
+    note: String?
+  ) async {
+    do {
+      let trimmed = note?.trimmingCharacters(in: .whitespacesAndNewlines)
+      try await syncService.respondToChatInput(
+        sessionId: sessionId,
+        itemId: itemId,
+        decision: decision,
+        answers: answers?.isEmpty == false ? answers : nil,
+        responseText: (trimmed?.isEmpty ?? true) ? nil : trimmed
+      )
+      await refreshChatStateAfterAction(forceRemote: true)
+      errorMessage = nil
+    } catch {
+      reportCardAnswerError(error, itemId: itemId)
+    }
+  }
+
   @MainActor
   func respondToPermission(itemId: String, decision: AgentChatApprovalDecision) async {
     do {

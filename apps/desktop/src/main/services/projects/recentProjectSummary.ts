@@ -622,3 +622,22 @@ export function toShallowRecentProjectSummary(entry: RecentProjectEntry): Recent
 export function toRecentProjectSummary(entry: RecentProjectEntry): RecentProjectSummary {
   return inspectRecentProject(entry).summary;
 }
+
+/**
+ * The main checkout of a git worktree whose `.git` file points at
+ * `<main>/.git/worktrees/<name>`. Null for a main checkout or anything unreadable.
+ * Case-insensitive `"worktrees"` check preserves Windows parity.
+ */
+export function mainCheckoutOf(cwd: string): string | null {
+  let text: string;
+  try {
+    text = fs.readFileSync(path.join(cwd, ".git"), "utf8");
+  } catch {
+    return null; // A main checkout has a `.git` folder, not a file.
+  }
+  const gitdir = text.match(/^gitdir:\s*(.+)$/m)?.[1]?.trim();
+  if (!gitdir) return null;
+  const worktrees = path.dirname(path.resolve(cwd, gitdir));
+  if (path.basename(worktrees).toLowerCase() !== "worktrees") return null;
+  return path.resolve(path.dirname(path.dirname(worktrees)));
+}

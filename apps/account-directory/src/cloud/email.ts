@@ -84,6 +84,31 @@ ${button}
 </body></html>`;
 }
 
+/**
+ * An address at a name RFC 2606 keeps for examples (`example.com`, `.net`,
+ * `.org`, or a subdomain of one). Resend refuses these with a 422, and no
+ * person reads them: they are test and smoke accounts. Every send skips them.
+ */
+export function isExampleAddress(address: string): boolean {
+  const domain = address.slice(address.lastIndexOf("@") + 1).trim().toLowerCase().replace(/\.+$/, "");
+  return /(?:^|\.)example\.(?:com|net|org)$/.test(domain);
+}
+
+/** Resend's refusal for a log line: its error name and message, cut short, with any address replaced. */
+export type ResendRefusal = { resendError: string | null; resendMessage: string | null };
+
+/**
+ * Reads the body of a refused Resend send. The message can name the address
+ * it refused, so every address in it becomes `<address>`. Never throws: an
+ * unreadable body gives nulls.
+ */
+export async function readResendRefusal(response: Response): Promise<ResendRefusal> {
+  const body = await response.json().catch(() => null) as { name?: unknown; message?: unknown } | null;
+  const clean = (value: unknown, max: number): string | null =>
+    typeof value === "string" && value.trim() ? value.trim().slice(0, 1_000).replace(/[^\s<>"'`@]+@[^\s<>"'`@]+/g, "<address>").slice(0, max) : null;
+  return { resendError: clean(body?.name, 48), resendMessage: clean(body?.message, 300) };
+}
+
 function logEmail(event: string, meta: Record<string, unknown>): void {
   console.log(JSON.stringify({ ts: new Date().toISOString(), svc: "ade-account-directory", kind: event, ...meta }));
 }
@@ -195,14 +220,22 @@ export async function sendCloudEmail(env: CloudEmailEnv, email: CloudEmail): Pro
       warnEmailSkipped({ ...meta, reason: target === "owner" ? "no_alert_address" : "no_recipient" });
       return "skipped";
     }
+    if (isExampleAddress(to)) {
+      logEmail("cloud.email_skipped", { ...meta, reason: "example_address" });
+      return "skipped";
+    }
     const response = await fetch(RESEND_URL, {
       method: "POST",
       headers: { authorization: `Bearer ${resendKey}`, "content-type": "application/json" },
       body: JSON.stringify({ from: FROM_ADDRESS, to: [to], subject: email.subject, text: email.text, html: renderCloudEmail(email) }),
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
-    logEmail(response.ok ? "cloud.email_sent" : "cloud.email_refused", { ...meta, status: response.status });
-    return response.ok ? "sent" : "failed";
+    if (!response.ok) {
+      logEmail("cloud.email_refused", { ...meta, status: response.status, ...await readResendRefusal(response) });
+      return "failed";
+    }
+    logEmail("cloud.email_sent", { ...meta, status: response.status });
+    return "sent";
   } catch {
     logEmail("cloud.email_failed", meta);
     return "failed";
@@ -273,7 +306,8 @@ export type DirectEmailOutcome = "sent" | "not_configured" | "failed";
 /**
  * A lane share invite to the address the giver typed. Returns what happened,
  * so the invite can say whether the email went out; it never throws. The log
- * line carries the kind and status only: no address, no names, no subject.
+ * line carries the kind, the status and Resend's refusal (`readResendRefusal`):
+ * no address, no names, no subject.
  */
 export async function sendLaneShareInviteEmail(env: CloudEmailEnv, invite: LaneShareInviteEmail): Promise<DirectEmailOutcome> {
   const resendKey = env.RESEND_API_KEY?.trim();
@@ -307,8 +341,12 @@ export async function sendLaneShareInviteEmail(env: CloudEmailEnv, invite: LaneS
       }),
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
-    logEmail(response.ok ? "lane_share.email_sent" : "lane_share.email_refused", { status: response.status });
-    return response.ok ? "sent" : "failed";
+    if (!response.ok) {
+      logEmail("lane_share.email_refused", { status: response.status, ...await readResendRefusal(response) });
+      return "failed";
+    }
+    logEmail("lane_share.email_sent", { status: response.status });
+    return "sent";
   } catch {
     logEmail("lane_share.email_failed", {});
     return "failed";

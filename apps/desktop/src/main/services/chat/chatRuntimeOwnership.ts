@@ -1,9 +1,16 @@
 import { markExpected } from "../../../shared/expectedError";
 import os from "node:os";
 import path from "node:path";
-import { pathsEqual } from "../shared/pathCompare";
+import { pathComparisonKey, pathsEqual } from "../shared/pathCompare";
 import { BRAND } from "../../../shared/brand";
-import { resolveDefaultAdeHome } from "../../../shared/adeDirNames";
+import {
+  ADE_ALPHA_HOME_NAME,
+  ADE_DIR_NAME,
+  isSameHomeAcrossRename,
+  LEGACY_ADE_ALPHA_HOME_NAME,
+  LEGACY_ADE_DIR_NAME,
+  resolveDefaultAdeHome,
+} from "../../../shared/adeDirNames";
 
 /**
  * Which brain instance owns a chat's provider runtime.
@@ -96,7 +103,38 @@ function trimmedOrNull(value: unknown): string | null {
   return typeof value === "string" && value.trim().length ? value.trim() : null;
 }
 
-/** The ADE home this process runs against — the same rule `crsqliteExtension` uses. */
+const HOME_RENAME_PAIRS: ReadonlyArray<readonly [string, string]> = [
+  [ADE_DIR_NAME, LEGACY_ADE_DIR_NAME],
+  [ADE_ALPHA_HOME_NAME, LEGACY_ADE_ALPHA_HOME_NAME],
+];
+
+/**
+ * Whether two ADE/DAEX home paths name the same home, including across the
+ * default home `.ade` -> `.daex` (and `.ade-alpha` -> `.daex-alpha`) rename.
+ * Explicit non-default homes (e.g. `/scratch/.ade` vs `/scratch/.daex`) stay
+ * distinct so separate scratch/test homes cannot cross-claim each other's chats.
+ */
+export function sameAdeHome(
+  left: string,
+  right: string,
+  platform: NodeJS.Platform = process.platform,
+  homeDir: string = os.homedir(),
+): boolean {
+  if (pathsEqual(left, right, platform)) return true;
+  if (platform === process.platform && isSameHomeAcrossRename(left, right, homeDir)) return true;
+  const pathOps = platform === "win32" ? path.win32 : path.posix;
+  const leftParent = pathOps.dirname(left);
+  const rightParent = pathOps.dirname(right);
+  if (!pathsEqual(leftParent, homeDir, platform) || !pathsEqual(rightParent, homeDir, platform)) return false;
+  const leftBase = pathComparisonKey(pathOps.basename(left), platform);
+  const rightBase = pathComparisonKey(pathOps.basename(right), platform);
+  return HOME_RENAME_PAIRS.some(
+    ([current, legacy]) =>
+      (leftBase === current && rightBase === legacy) || (leftBase === legacy && rightBase === current),
+  );
+}
+
+/** The ADE home this process runs against — matches `resolveMachineAdeDir` and `crsqliteExtension`. */
 export function resolveAdeHomeForOwnership(env: NodeJS.ProcessEnv = process.env): string {
   const fromEnv = trimmedOrNull(env.ADE_HOME);
   return path.resolve(fromEnv ?? resolveDefaultAdeHome(null));
@@ -137,6 +175,7 @@ export function decideChatRuntimeOwnership(args: {
   self: ChatRuntimeOwnerSelf;
   isProcessIdentityLive: (pid: number, startedAt: string | null) => boolean;
   platform?: NodeJS.Platform;
+  homeDir?: string;
 }): ChatRuntimeOwnershipDecision {
   const owner = args.owner ?? null;
   // Missing ownership is a legacy record, not a claim. Every chat written
@@ -148,7 +187,7 @@ export function decideChatRuntimeOwnership(args: {
   if (
     owner.pid === args.self.pid
     && (owner.startedAt == null || args.self.startedAt == null || owner.startedAt === args.self.startedAt)
-    && (!owner.adeHome || !args.self.adeHome || pathsEqual(owner.adeHome, args.self.adeHome, args.platform))
+    && (!owner.adeHome || !args.self.adeHome || sameAdeHome(owner.adeHome, args.self.adeHome, args.platform, args.homeDir))
   ) {
     return { adoptable: true, verdict: "self" };
   }
@@ -161,7 +200,7 @@ export function decideChatRuntimeOwnership(args: {
   if (args.isProcessIdentityLive(owner.pid, owner.startedAt ?? null)) {
     return { adoptable: false, verdict: "live-foreign-brain" };
   }
-  if (owner.adeHome && args.self.adeHome && !pathsEqual(owner.adeHome, args.self.adeHome, args.platform)) {
+  if (owner.adeHome && args.self.adeHome && !sameAdeHome(owner.adeHome, args.self.adeHome, args.platform, args.homeDir)) {
     return { adoptable: true, verdict: "foreign-home" };
   }
   return { adoptable: true, verdict: "dead-owner" };

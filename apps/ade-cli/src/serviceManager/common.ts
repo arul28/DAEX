@@ -6,6 +6,7 @@ import { computeRuntimeBuildHash } from "../services/runtime/runtimeBuildIdentit
 import { execFile, spawnSync, type SpawnSyncOptions } from "node:child_process";
 import { resolveTrustedWindowsTool } from "../lib/trustedWindowsTools";
 import {
+  isMachineEndpointName,
   resolveMachineAdeDir,
   resolveMachineAdeLayout,
   resolveReachableMachineRuntimeSocketPath,
@@ -920,26 +921,13 @@ export function resolveAdeServeCliScriptPath(command: AdeServiceCommand): string
   return command.command;
 }
 
-function isWindowsNamedPipePath(value: string): boolean {
-  return /^\\\\[.?]\\pipe\\/i.test(value.trim().replace(/\//g, "\\"));
-}
-
 /**
- * Whether two `--socket` values name the same endpoint.
- *
- * A Windows brain's endpoint is a named pipe, and both halves of that name are
- * case-insensitive: the kernel's pipe namespace is, and so is the filesystem
- * whose paths ADE hashes into the name. `===` on the resolved strings therefore
- * rejects genuine matches on Windows. POSIX socket paths ARE case-sensitive, so
- * that branch keeps the exact comparison it has always had.
+ * Whether two `--socket` values name the same endpoint: case-insensitive for
+ * Windows named pipes and platform-aware with ancestor symlink canonicalization
+ * (e.g. `~/.ade -> .daex`) for POSIX socket paths.
  */
 export function isSameServeSocketPath(left: string, right: string): boolean {
-  if (isWindowsNamedPipePath(left) || isWindowsNamedPipePath(right)) {
-    const normalize = (value: string): string =>
-      value.trim().replace(/\//g, "\\").toLowerCase();
-    return normalize(left) === normalize(right);
-  }
-  return path.resolve(left) === path.resolve(right);
+  return isMachineEndpointName(left, [right]);
 }
 
 /** The `--socket` a serve command line names, or null when it names none. */

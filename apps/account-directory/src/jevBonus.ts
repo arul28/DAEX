@@ -1,6 +1,7 @@
 import * as Sentry from "@sentry/cloudflare";
 import { authenticate, type CallerTokenEnv, type CallerTokenFailureReason } from "./callerToken";
 import { logJevBonusRequest } from "./logging";
+import { refuseSignedOutMachine } from "./machineGrants";
 import { readBoundedBody, utcDayKey } from "./sinkUtils";
 
 /**
@@ -111,6 +112,7 @@ async function countFor(env: JevBonusEnv, day: string, userId: string): Promise<
 /** Every reason a call ends without TypeSafe's answer, as logged on `jev_bonus_request`. */
 type JevBonusReason =
   | CallerTokenFailureReason
+  | "machine_signed_out"
   | "method_not_allowed"
   | "not_configured"
   | "too_large"
@@ -225,6 +227,8 @@ export async function handleJevBonusRequest(
     const status = authentication.reason === "authentication unavailable" ? 503 : 401;
     return finish(json({ error: authentication.reason }, status), authentication.reason);
   }
+  const signedOut = await refuseSignedOutMachine(request, authentication.userId, env);
+  if (signedOut) return finish(signedOut, "machine_signed_out");
   const key = env.JEV_API_KEY?.trim();
   if (!key) return finish(json({ error: JEV_BONUS_ERRORS.unavailable }, 503), "not_configured");
 

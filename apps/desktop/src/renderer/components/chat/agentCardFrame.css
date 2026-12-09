@@ -76,6 +76,34 @@
   color: color-mix(in srgb, var(--color-fg) 86%, transparent);
 }
 .ade-acf-note { -webkit-line-clamp: unset; color: color-mix(in srgb, var(--color-fg) 62%, transparent); }
+/* A Deny's typed reason: a quiet link until asked for, then a small field. */
+.ade-acf-note-toggle {
+  align-self: flex-start;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  color: color-mix(in srgb, var(--color-fg) 55%, transparent);
+}
+.ade-acf-note-toggle:hover:not(:disabled) { color: color-mix(in srgb, var(--color-fg) 80%, transparent); }
+.ade-acf-note-input {
+  width: 100%;
+  resize: vertical;
+  min-height: 2.6em;
+  max-height: 8em;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.25);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-fg) 10%, transparent);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--color-fg);
+}
+.ade-acf-note-input:focus { outline: none; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ig-accent) 55%, transparent); }
 .ade-acf-url {
   display: block;
   max-height: 4.5em;
@@ -130,3 +158,9 @@
 .ade-acf-secondary:disabled { cursor: default; opacity: 0.45; }
 .ade-acf-secondary:focus-visible { outline: 2px solid var(--ig-accent); outline-offset: 2px; }
 .ade-acf .ade-icc-link:disabled { opacity: 0.4; cursor: default; text-decoration: none; }
+
+/* A receipt's done and declined words on a light page: the light theme's
+   emerald and red are tuned for fills, so the receipt's text takes a darker
+   ink to read at 4.5:1 (`CardAnswerReceipt`). Dark pages keep the utility. */
+:where([data-theme="light"]) .ade-receipt-ok { color: oklch(42% 0.11 165); }
+:where([data-theme="light"]) .ade-receipt-bad { color: oklch(47% 0.19 27); }

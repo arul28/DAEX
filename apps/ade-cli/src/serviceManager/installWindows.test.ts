@@ -42,6 +42,7 @@ import {
   resolveWindowsStartTaskName,
   resolveWindowsTaskName,
   resolveWindowsTaskUser,
+  resolveWindowsUserSidAsync,
   uninstallWindowsService,
   windowsPowerShellCommand,
   windowsRegCommand,
@@ -50,6 +51,7 @@ import {
   buildWindowsRuntimeQueryArgs,
   renderWindowsServiceLauncher,
   resolveWindowsBrainOutputLogPath,
+  writeWindowsLauncherScript,
 } from "./installWindows";
 import {
   BRAIN_HEARTBEAT_INTERVAL_MS,
@@ -348,6 +350,21 @@ describe("Windows background service helpers", () => {
     expect(resolveWindowsTaskUser({ USERDOMAIN: "WORKGROUP", USERNAME: "arul" })).toBe(desktop);
     expect(resolveWindowsTaskUser({ USERDOMAIN: "ADEBOX", USERNAME: "ADEBOX\\arul" })).toBe(desktop);
     if (process.platform !== "win32") expect(desktop).toBe("arul");
+  });
+
+  it("resolves the Windows user SID asynchronously with bounded timeout and rejects malformed output", async () => {
+    const valid = await resolveWindowsUserSidAsync(
+      async (_cmd, _args, opts) => {
+        expect(opts.windowsHide).toBe(true);
+        expect(opts.timeout).toBeGreaterThan(0);
+        return { status: 0, stdout: "S-1-5-21-3623811015-3361044348-30300820-1013\r\n" };
+      },
+      "win32",
+    );
+    expect(valid).toBe("S-1-5-21-3623811015-3361044348-30300820-1013");
+    expect(await resolveWindowsUserSidAsync(async () => ({ status: 0, stdout: "not-a-sid" }), "win32")).toBeNull();
+    expect(await resolveWindowsUserSidAsync(async () => ({ status: 1, stdout: "S-1-5-21-1" }), "win32")).toBeNull();
+    expect(await resolveWindowsUserSidAsync(async () => ({ status: 0, stdout: "S-1-5-21-1" }), "darwin")).toBeNull();
   });
 
   it.each([
@@ -1865,6 +1882,26 @@ describe("Windows background service helpers", () => {
       env: { ADE_HOME: "C:\\Users\\arul\\.ade-alpha" },
       serviceName,
     })).toMatch(/^C:\\Users\\arul\\\.ade-alpha\\runtime\\brain-service-[a-f0-9]{12}\.ps1$/i);
+  });
+});
+
+// `ADE-DESKTOP-GA`: a repair rewrote the launcher in place and failed with
+// EPERM when the old copy was read-only or held open by a reader.
+describe("Windows brain launcher write", () => {
+  it("replaces a read-only launcher, and a reader holding the old copy, without EPERM", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-launcher-"));
+    const launcherPath = path.join(dir, "runtime", "brain-service-abc.ps1");
+    writeWindowsLauncherScript(launcherPath, "old launcher\n");
+    fs.chmodSync(launcherPath, 0o400);
+    const reader = fs.openSync(launcherPath, "r");
+    try {
+      writeWindowsLauncherScript(launcherPath, "new launcher\n");
+    } finally {
+      fs.closeSync(reader);
+    }
+    expect(fs.readFileSync(launcherPath, "utf8")).toBe("new launcher\n");
+    // No temp file is left beside it.
+    expect(fs.readdirSync(path.dirname(launcherPath))).toEqual(["brain-service-abc.ps1"]);
   });
 });
 

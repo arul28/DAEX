@@ -176,6 +176,37 @@ describe("runVerifiedRuntimeRestart", () => {
     expect(onAttemptStart).not.toHaveBeenCalled();
   });
 
+  // ADE-DESKTOP-5M: a service the reinstall left starting does not answer
+  // yet; restarting it then killed a brain that was still booting.
+  it("waits for a starting service to answer instead of restarting it mid-boot", async () => {
+    const restartService = vi.fn(async () => {});
+    const noAnswer = identity({ ok: false, version: null, pid: null, buildHash: null, detail: "No answer from the background service." });
+    const answers = [noAnswer, noAnswer, identity()];
+    const outcome = await runVerifiedRuntimeRestart({
+      expectedVersion: "1.2.63",
+      probeIdentity: async () => answers.shift() ?? identity(),
+      restartService,
+      serviceStarting: true,
+      startingPollMs: 1,
+    });
+    expect(restartService).not.toHaveBeenCalled();
+    expect(outcome).toMatchObject({ ok: true });
+  });
+
+  // A brain on the new version can answer after a failed reinstall (the app's
+  // own fallback); only a real restart reinstalls the service.
+  it("restarts even a matching runtime when the service reinstall failed", async () => {
+    const restartService = vi.fn(async () => {});
+    const outcome = await runVerifiedRuntimeRestart({
+      expectedVersion: "1.2.63",
+      probeIdentity: async () => identity(),
+      restartService,
+      requireRestart: true,
+    });
+    expect(restartService).toHaveBeenCalledTimes(1);
+    expect(outcome.detail).toMatch(/Restarted and verified/);
+  });
+
   it("treats a probe that throws as an unreachable runtime", async () => {
     const restartService = vi.fn(async () => {});
     const outcome = await runVerifiedRuntimeRestart({

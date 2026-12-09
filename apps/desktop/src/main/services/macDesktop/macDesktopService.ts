@@ -94,6 +94,8 @@ import {
   type WindowsDesktopTakeoverArgs,
   MAC_DESKTOP_ANSWER_CODES,
   type LinuxDesktopHostFacts,
+  type LinuxDesktopHostReport,
+  type LaneScreenOpenResult,
   type LinuxDesktopSetupResult,
 } from "../../../shared/types/macDesktop";
 import type {
@@ -101,6 +103,7 @@ import type {
   ComputerUseArtifactIngestionResult,
 } from "../../../shared/types/computerUseArtifacts";
 import { resolveAdeSigningState, resolveMacDesktopDriverBinary } from "../native/nativeHelperPaths";
+import { normalizeBrowserUrl } from "../builtInBrowser/builtInBrowserNavigation";
 import {
   MAC_DESKTOP_DRIVER_RETIRED_REASON,
   MacDesktopDriverError,
@@ -145,6 +148,7 @@ import {
 import { isBotId } from "../../../shared/types/bots";
 import {
   installLinuxDesktopPackages,
+  linuxBrowserMissing,
   linuxDesktopInstallCommand,
   LINUX_DESKTOP_ENCODER_MESSAGE,
 } from "../linuxDesktop/linuxDesktopSetup";
@@ -197,6 +201,9 @@ function withDeadline<T>(promise: Promise<T>, ms: number, fallback: T): Promise<
  * cannot stick — this only makes the release immediate instead of eventual.
  */
 const SLEEP_JUMP_FACTOR = 4;
+
+/** An unattended private start refused because it would wait for a sign-in at the PC. Internal: never leaves this file. */
+const UNATTENDED_SIGN_IN_CODE = "WINDOWS_DESKTOP_UNATTENDED_SIGN_IN";
 
 export class MacDesktopError extends Error {
   readonly code: string;
@@ -396,6 +403,20 @@ export type MacDesktopRuntimeService = MacDesktopServiceApi & {
    * over CDP): the screen is in use, so the idle sweep keeps it.
    */
   noteLaneScreenUse?(laneId: string): void;
+  /**
+   * An agent's `browser open` that no DAEX Desktop took: the page on the
+   * lane's own screen instead, starting a private screen when the lane has
+   * none. Only the browser forwarder calls it, after the RPC scope pinned
+   * `laneId` and `chatSessionId` to the calling chat, so it is the same
+   * `start` + `open` the chat could run itself (`daex screen open <url>`).
+   *
+   * It never starts the main desktop (Windows' shared seat): only the
+   * person's answer on the consent card may. A Windows private screen with no
+   * saved password waits for someone to sign in at the PC, and nobody is
+   * there when no desktop took the page, so it starts nothing and answers
+   * null; the caller says how to ask for the main desktop instead.
+   */
+  openOnLaneScreen(args: { laneId: string; url: string; chatSessionId: string | null }): Promise<LaneScreenOpenResult | null>;
   readonly resolutionSettingKey: string;
   setResolution(preset: MacDesktopResolutionPreset): void;
   getResolution(): MacDesktopResolutionPreset;
@@ -1091,12 +1112,31 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
    * depend on package management); the command is derived here, where the
    * status is built, because that is the string the status and the setup verb
    * hand to a person.
+   *
+   * Status is a poll path. A helper that reports `browserMissing` itself
+   * (current builds) is believed, so no file check runs. For an older helper
+   * the PATH walk runs at most once a minute; setup drops that answer.
    */
+  let browserCheck: { missing: boolean; checkedAt: number } | null = null;
+  const browserMissingNow = (report: LinuxDesktopHostReport): boolean => {
+    if (typeof report.browserMissing === "boolean") return report.browserMissing;
+    const nowMs = Date.now();
+    if (!browserCheck || nowMs - browserCheck.checkedAt > 60_000) {
+      browserCheck = { missing: linuxBrowserMissing(), checkedAt: nowMs };
+    }
+    return browserCheck.missing;
+  };
+  let loggedReport: LinuxDesktopHostReport | null = null;
   const linuxDesktopStatusFacts = (): LinuxDesktopHostFacts | null => {
     const report = driverLifecycle.linuxHostReport();
     if (!report) return null;
-    logLinuxHostReport(report);
-    return { ...report, installCommand: linuxDesktopInstallCommand(report.missing) };
+    // Once per helper report: the log line looks up the package manager.
+    if (report !== loggedReport) {
+      loggedReport = report;
+      logLinuxHostReport(report);
+    }
+    const browserMissing = browserMissingNow(report);
+    return { ...report, installCommand: linuxDesktopInstallCommand(report.missing, browserMissing), browserMissing };
   };
 
   const supportsLaneDisplaySync = (): boolean => {
@@ -1230,6 +1270,8 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
   const startInternal = async (
     args: MacDesktopStartArgs,
     restoreSize: { width: number; height: number } | null = null,
+    /** Nobody asked at the PC (a page open): a private start may not wait for a sign-in there. */
+    opts: { unattended?: boolean } = {},
   ): Promise<MacDesktopStatus> => {
     const laneId = args.laneId.trim();
     if (!laneId) throw new MacDesktopError("MAC_DESKTOP_NO_DISPLAY", "start needs a laneId.");
@@ -1285,6 +1327,11 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
     }
     if (isWindowsSeat) {
       seatMode = args.seatMode ?? "private";
+      // Read again here, inside the lane's lifecycle lock: a password
+      // forgotten since the caller looked would make the helper ask for one.
+      if (opts.unattended && seatMode === "private" && (!windows || windows.passwordSaved === false)) {
+        throw new MacDesktopError(UNATTENDED_SIGN_IN_CODE, "This lane's private screen needs a sign-in at the PC.");
+      }
       if (seatMode === "private") {
         // The derived reason is the one place the state becomes a refusal, so
         // the code and the message cannot disagree.
@@ -1690,7 +1737,13 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
       }
       const missing = facts.missing;
       const encoderProblem = missing.includes(LINUX_DESKTOP_ENCODER_REQUIREMENT);
-      if (!missing.length) {
+      // A screen with no browser cannot open a page, the first thing a person
+      // or an agent asks of it; setup installs Chromium with the packages.
+      // Read fresh (a person may have installed one since the last report),
+      // and the status drops its cached answer for an older helper.
+      const browserMissing = linuxBrowserMissing();
+      browserCheck = null;
+      if (!missing.length && !browserMissing) {
         return {
           installed: true,
           alreadyInstalled: true,
@@ -1701,7 +1754,7 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
       }
       if (!args.allowPrompt) {
         const installable = missing.filter((name) => name !== LINUX_DESKTOP_ENCODER_REQUIREMENT);
-        if (!installable.length) {
+        if (!installable.length && !browserMissing) {
           // Only the encoder is missing. No package install adds it, so there
           // is no command to offer and no install to run.
           return {
@@ -1712,13 +1765,14 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
             message: LINUX_DESKTOP_ENCODER_MESSAGE,
           };
         }
-        const command = linuxDesktopInstallCommand(installable);
+        const command = linuxDesktopInstallCommand(installable, browserMissing);
+        const names = [...installable, ...(browserMissing ? ["a browser"] : [])];
         return {
           installed: false,
           alreadyInstalled: false,
           command,
           needsUser: false,
-          message: `Missing: ${installable.join(", ")}. Run ade screen setup --allow-prompt to install, or on this machine: ${command}${encoderProblem ? ` ${LINUX_DESKTOP_ENCODER_MESSAGE}` : ""}`,
+          message: `Missing: ${names.join(", ")}. Run ${BRAND.CLI} screen setup --allow-prompt to install, or on this machine: ${command}${encoderProblem ? ` ${LINUX_DESKTOP_ENCODER_MESSAGE}` : ""}`,
         };
       }
       const result = await installLinuxDesktopPackages(missing);
@@ -2229,6 +2283,49 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
         );
       }
       return launchEnv;
+    },
+    /** See {@link MacDesktopRuntimeService.openOnLaneScreen}. */
+    async openOnLaneScreen(args: { laneId: string; url: string; chatSessionId: string | null }): Promise<LaneScreenOpenResult | null> {
+      assertSupported();
+      const laneId = args.laneId.trim();
+      const target = normalizeBrowserUrl(args.url);
+      const chat = args.chatSessionId ? { chatSessionId: args.chatSessionId } : {};
+      const status = await api.getStatus({ laneId, ...chat });
+      if (!status.display) {
+        // Windows: start only a private screen that can start now. With no
+        // saved password, or a host that cannot open one (not the console
+        // session, setup not done, locked, held), the caller gets the next
+        // step instead: ask the person for the main desktop with a card.
+        // Facts still unknown (the helper did not answer) count as "cannot
+        // start": a private start with no saved password asks for one on the
+        // person's screen.
+        if (isWindowsSeat) {
+          const windows = status.windowsDesktop ?? null;
+          if (!windows || windows.passwordSaved === false || windows.privateUnavailableReason != null) return null;
+        }
+        const tail = lifecycleTails.get(laneId);
+        try {
+          if (tail?.kind === "start") await tail.done;
+          else await runLifecycle(laneId, "start", () => startInternal({ laneId, ...chat }, null, { unattended: true }));
+        } catch (error) {
+          if (error instanceof MacDesktopError && error.code === UNATTENDED_SIGN_IN_CODE) return null;
+          throw error;
+        }
+      }
+      const opened = await api.open({ laneId, target, ...chat });
+      // Windows: the browser passed the page to one already running outside
+      // this lane's screen, so no window opens here. Said, not "opened".
+      if (opened.handedOff) {
+        throw new MacDesktopError(
+          "MAC_DESKTOP_OPEN_HANDED_OFF",
+          opened.message ?? "The page went to a browser already running outside this lane's screen; no window opened here.",
+        );
+      }
+      return {
+        laneId,
+        appName: opened.appName ?? null,
+        windows: (opened.windows ?? []).map((window) => ({ id: window.id, title: window.title ?? null })),
+      };
     },
     noteLaneScreenUse(laneId: string): void {
       const trimmed = laneId?.trim();

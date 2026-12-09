@@ -26,7 +26,7 @@
  * the local list.
  */
 
-import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { remoteProjectBindingKey } from "../../shared/projectIdentity";
 import { decorateLifecycleSlices, useLifecycleRowDecorator } from "./sessionLifecycleOptimism";
 import { forwardSignalToSentry } from "../../shared/sentry/logBridge";
@@ -949,6 +949,46 @@ export function useSessionsForPin(
     (pinStateKey ? state.sessionsCacheByProject[pinStateKey] ?? null : null));
   if (!pinKey) return null;
   return entrySessions ?? cachedSessions ?? EMPTY_SESSIONS;
+}
+
+const NOOP_STORE_SUBSCRIBE = () => () => {};
+
+/** Look up a session by id across all cross-machine / DAEX Cloud project slices. */
+export function findCrossMachineSessionById(
+  sessionId: string,
+  byMachineId: Record<string, CrossMachineMachineLanes> = rootAppStoreApi.getState().crossMachineLanesByMachineId,
+): TerminalSessionSummary | null {
+  const target = sessionId.toLowerCase();
+  for (const machineId in byMachineId) {
+    const entry = byMachineId[machineId];
+    const match = entry?.sessions.find((candidate) => candidate.id.toLowerCase() === target);
+    if (match) return match;
+  }
+  return null;
+}
+
+/** Subscribe to a single cross-machine / cloud session by id (zero subscriptions when null). */
+export function useCrossMachineSessionById(sessionId: string | null): TerminalSessionSummary | null {
+  const cacheRef = useRef<{
+    id: string | null;
+    byMachineId: Record<string, CrossMachineMachineLanes> | null;
+    value: TerminalSessionSummary | null;
+  }>({ id: null, byMachineId: null, value: null });
+  const subscribe = useCallback(
+    (listener: () => void) => (sessionId && rootAppStoreApi?.subscribe ? rootAppStoreApi.subscribe(listener) : NOOP_STORE_SUBSCRIBE()),
+    [sessionId],
+  );
+  const getSnapshot = useCallback((): TerminalSessionSummary | null => {
+    if (!sessionId || !rootAppStoreApi?.getState) return null;
+    const byMachineId = rootAppStoreApi.getState().crossMachineLanesByMachineId;
+    if (cacheRef.current.id === sessionId && cacheRef.current.byMachineId === byMachineId) {
+      return cacheRef.current.value;
+    }
+    const value = findCrossMachineSessionById(sessionId, byMachineId);
+    cacheRef.current = { id: sessionId, byMachineId, value };
+    return value;
+  }, [sessionId]);
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 
 /**

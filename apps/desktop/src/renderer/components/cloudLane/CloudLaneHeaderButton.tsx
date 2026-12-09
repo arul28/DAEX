@@ -82,7 +82,7 @@ export function CloudLaneHeaderButton({ laneId, turnRunning, runningKind = "chat
   });
   // While it moves between states, the account's list reads again until it rests (bounded in `useCloudMachines`).
   const settling = power === "waking" || power === "stopping";
-  const powerText = computer.unavailable && power === "trouble" ? CLOUD_COMPUTER_UNAVAILABLE_LABEL : cloudLanePowerText(power, computer.macPhase);
+  const powerText = computer.unavailable && power === "trouble" ? CLOUD_COMPUTER_UNAVAILABLE_LABEL : cloudLanePowerText(power, computer.macPhase, computer.updating);
   const noun = computer.os === "mac" ? CLOUD_MAC_NAME : `${BRAND.CLOUD_NAME} computer`;
   const title = [
     `${noun} · ${powerText}`,
@@ -408,7 +408,7 @@ function CloudLaneStatusMenu({
           {power === "waking" ? (
             <button type="button" role="menuitem" className="ade-cx-menu-item" disabled>
               <span className="ade-cx-menu-icon"><SunHorizon size={13} /></span>
-              {mac ? `${cloudLanePowerText(power, macPhase)}…` : "Waking…"}
+              {`${cloudLanePowerText(power, macPhase, box?.update?.state === "updating" || box?.status === "updating")}…`}
             </button>
           ) : null}
           {job && model.job ? (

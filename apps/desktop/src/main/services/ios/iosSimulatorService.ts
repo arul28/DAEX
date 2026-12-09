@@ -758,7 +758,8 @@ function xcodebuildLogPath(derivedDataPath: string): string {
 
 function formatXcodeBuildFailure(error: unknown, context: { projectPath: string; scheme: string; deviceName: string }): Error {
   const output = commandFailureOutput(error);
-  // Killed at its time limit: the output ends mid-build with no error, so say so instead of showing it as one.
+  // Stopped as stuck, not failed: the tail of its output is whatever step was
+  // running (often CodeSign), which reads like an error when it is not.
   const failure = error && typeof error === "object" ? error as { logPath?: unknown } : null;
   const logPath = typeof failure?.logPath === "string" ? failure.logPath : null;
   if (error instanceof StalledCommandError) {

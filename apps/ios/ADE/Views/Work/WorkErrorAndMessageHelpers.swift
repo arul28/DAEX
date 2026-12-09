@@ -814,11 +814,12 @@ private func workStreamingMergeResult(
   // The replay checks below only need the trimmed bounds.
   let normalizedExisting = workStreamingTrimmedView(existing)
   let normalizedIncoming = workStreamingTrimmedView(incoming)
-  if !normalizedIncoming.isEmpty,
+  if normalizedIncoming.count >= workStreamingMergeMinimumReplayAnchorLength,
+     workStreamingTextHasMultiwordReplayShape(String(normalizedIncoming)),
      normalizedExisting.hasSuffix(normalizedIncoming) {
     return .unchanged
   }
-  if !normalizedExisting.isEmpty,
+  if normalizedExisting.count >= workStreamingMergeMinimumReplayAnchorLength,
      normalizedIncoming.hasPrefix(normalizedExisting) {
     return .replaced(incoming)
   }
@@ -867,13 +868,16 @@ private func workStreamingMergeResult(
     incomingEnds.append(incomingCursor)
   }
   let maxOverlap = incomingEnds.count
-  guard maxOverlap > 0 else {
+  // Require a full replay anchor (>= 24 chars) before stripping a suffix/prefix
+  // overlap. Scanning down to 1 character corrupts ordinary streamed tokens
+  // like `}}`, `\n\n`, `**`, `100`, or `null` split across adjacent deltas.
+  guard maxOverlap >= workStreamingMergeMinimumReplayAnchorLength else {
     return .appended(incoming)
   }
 
   // The hasPrefix checks above handle the common streaming-duplication cases, so this
   // overlap scan is capped to keep long transcript rebuilds bounded.
-  for length in stride(from: maxOverlap, through: 1, by: -1) {
+  for length in stride(from: maxOverlap, through: workStreamingMergeMinimumReplayAnchorLength, by: -1) {
     let existingSuffix = existingOverlapWindow[windowStarts[length - 1]...]
     let incomingPrefix = incoming[..<incomingEnds[length - 1]]
     if existingSuffix == incomingPrefix {
@@ -1381,23 +1385,41 @@ private func workStreamingTextTailRemovingAdjacentRepeats(_ text: String) -> Str
   return result
 }
 
+private func workChatEnvelopeSortKey(_ envelope: WorkChatEnvelope) -> (Int, Int, String) {
+  if let seq = envelope.sequence {
+    return (seq, 0, envelope.timestamp)
+  }
+  if let anchor = envelope.omittedRowAnchorSequence {
+    return (anchor, 1, envelope.timestamp)
+  }
+  return (Int.max, 2, envelope.timestamp)
+}
+
 func workChatEnvelopeOrderedBefore(_ lhs: WorkChatEnvelope, _ rhs: WorkChatEnvelope) -> Bool {
-  if let lhsSequence = lhs.sequence,
-     let rhsSequence = rhs.sequence,
-     lhsSequence != rhsSequence {
-    return lhsSequence < rhsSequence
+  // Total-order key guarantees strict weak ordering (no sorting cycles when
+  // clocks skew) while keeping omitted-history warnings anchored beside their
+  // missing row and unsequenced local sends after sequenced history.
+  workChatEnvelopeSortKey(lhs) < workChatEnvelopeSortKey(rhs)
+}
+
+/// An older brain's "Still waiting on you" (an open card, nothing to recover):
+/// the open card already waits and the chat says Needs you, so it is not drawn.
+func isWaitingOnYouReminder(_ event: AgentChatEvent) -> Bool {
+  switch event {
+  case .turnHealth(_, _, _, let reason, _, _, _, _, _, let supportedActions, _, _):
+    return reason == "waiting_on_input" && supportedActions.isEmpty
+  case .codexTurnStalled(_, _, let reason, _, let recoveryOptions, _, _, _, _, _):
+    return reason == "waiting_on_input" && (recoveryOptions ?? []).isEmpty
+  default:
+    return false
   }
-  if lhs.timestamp != rhs.timestamp {
-    return lhs.timestamp < rhs.timestamp
-  }
-  return (lhs.sequence ?? 0) < (rhs.sequence ?? 0)
 }
 
 func makeWorkChatTranscript(from entries: [AgentChatEventEnvelope]) -> [WorkChatEnvelope] {
   let parentItemIds = workSubagentParentItemIds(from: entries)
   let childItemIds = workSubagentChildItemIds(from: entries, parentItemIds: parentItemIds)
   return entries.compactMap { entry in
-    guard !isSubagentTranscriptEnvelope(entry) else { return nil }
+    guard !isSubagentTranscriptEnvelope(entry), !isWaitingOnYouReminder(entry.event) else { return nil }
     guard !isSubagentChildWorkEvent(entry.event, parentItemIds: parentItemIds, childItemIds: childItemIds) else {
       return nil
     }
@@ -1411,8 +1433,9 @@ func makeWorkChatTranscript(from entries: [AgentChatEventEnvelope]) -> [WorkChat
 func makeWorkChatEnvelope(from entry: AgentChatEventEnvelope) -> WorkChatEnvelope {
   var event = makeWorkChatEvent(from: entry.event)
   if case .contextCompact(let summary, let running, let post, let turn, let id) = event {
-    // Same flattening as workContextCompactSummary(from:): a failure message must not start a fake structured line.
-    let details = [entry.compactionAccountLabel.map { "account:\($0)" }, entry.compactionFailDetail.map { "failure:" + $0.components(separatedBy: .newlines).joined(separator: " ") }, entry.compactionSummary.map { "summary:\($0)" }].compactMap { $0 }
+    // Same fields, order and flattening as workContextCompactSummary(from:): a
+    // failure message must not start a fake structured line, and `summary:` stays last.
+    let details = [entry.compactionAccountLabel.map { "account:\($0)" }, entry.compactionFailReason.map { "failReason:\($0)" }, entry.compactionFailDetail.map { "failure:" + $0.components(separatedBy: .newlines).joined(separator: " ") }, entry.compactionSummary.map { "summary:\($0)" }].compactMap { $0 }
     event = .contextCompact(summary: ([summary].compactMap { $0 } + details).joined(separator: "\n"), isInProgress: running, postTokens: post, turnId: turn, compactionId: id)
   }
   var envelope = WorkChatEnvelope(
@@ -1464,6 +1487,7 @@ func makeWorkChatEnvelope(from entry: AgentChatEventEnvelope) -> WorkChatEnvelop
     envelope.threadCommentMessageKey = workThreadCommentMessageKey(messageId: messageId, turnId: turnId, itemId: itemId)
   }
   envelope.omittedRowOffset = entry.omittedRowOffset
+  envelope.omittedRowAnchorSequence = entry.omittedRowAnchorSequence
   if case .systemNotice(_, _, let detail, _, _) = entry.event {
     envelope.continuityNotice = workContinuityNotice(from: detail)
   }
@@ -1511,7 +1535,7 @@ struct WorkSubagentTranscriptFilter {
     var admitted: [AgentChatEventEnvelope] = []
     admitted.reserveCapacity(entries.count)
     for entry in entries {
-      guard !isSubagentTranscriptEnvelope(entry) else { continue }
+      guard !isSubagentTranscriptEnvelope(entry), !isWaitingOnYouReminder(entry.event) else { continue }
       guard !isSubagentChildWorkEvent(entry.event, parentItemIds: parentItemIds, childItemIds: childItemIds) else {
         continue
       }
@@ -1706,12 +1730,7 @@ func mergeWorkChatTranscripts(base: [WorkChatEnvelope], live: [WorkChatEnvelope]
     }
   }
 
-  return merged.sorted { lhs, rhs in
-    if lhs.timestamp == rhs.timestamp {
-      return (lhs.sequence ?? 0) < (rhs.sequence ?? 0)
-    }
-    return lhs.timestamp < rhs.timestamp
-  }
+  return merged.sorted(by: workChatEnvelopeOrderedBefore)
 }
 
 func appendWorkChatTranscripts(base: [WorkChatEnvelope], live: [WorkChatEnvelope]) -> [WorkChatEnvelope] {
@@ -1793,20 +1812,12 @@ func appendWorkChatTranscriptsTracked(
     return (merged, firstChangedIndex)
   }
   keyIndex = nil
-  let sorted = merged.sorted { lhs, rhs in
-    if lhs.timestamp == rhs.timestamp {
-      return (lhs.sequence ?? 0) < (rhs.sequence ?? 0)
-    }
-    return lhs.timestamp < rhs.timestamp
-  }
+  let sorted = merged.sorted(by: workChatEnvelopeOrderedBefore)
   return (sorted, 0)
 }
 
-private func workChatEnvelopeSortPrecedesOrMatches(_ lhs: WorkChatEnvelope, _ rhs: WorkChatEnvelope) -> Bool {
-  if lhs.timestamp == rhs.timestamp {
-    return (lhs.sequence ?? 0) <= (rhs.sequence ?? 0)
-  }
-  return lhs.timestamp <= rhs.timestamp
+func workChatEnvelopeSortPrecedesOrMatches(_ lhs: WorkChatEnvelope, _ rhs: WorkChatEnvelope) -> Bool {
+  !workChatEnvelopeOrderedBefore(rhs, lhs)
 }
 
 private func mergedWorkChatEnvelope(existing: WorkChatEnvelope, incoming: WorkChatEnvelope) -> WorkChatEnvelope {
@@ -2021,10 +2032,52 @@ func workReadAgentCard(detail: String?) -> WorkAgentCardModel? {
     model.subjectLabel = optionalString(subject?["label"])
     model.subjectVerbatim = optionalString(subject?["verbatim"])
     model.allowForChatLabel = optionalString((body["allowForChat"] as? [String: Any])?["label"])
+    if let rawChoices = body["choices"] as? [Any] {
+      model.choices = rawChoices.compactMap { entry -> WorkAgentCardChoice? in
+        guard let choice = entry as? [String: Any],
+              let label = optionalString(choice["label"]),
+              let value = choice["value"] as? String, !value.isEmpty,
+              // A mode switch an older host still offered is no answer (desktop `isModeSwitchOption`).
+              !workIsModeSwitchOption(value: value, label: label)
+        else { return nil }
+        let decision: AgentChatApprovalDecision
+        switch optionalString(choice["decision"]) {
+        case "accept": decision = .accept
+        case "accept_for_session": decision = .acceptForSession
+        case "decline": decision = .decline
+        default: return nil
+        }
+        return WorkAgentCardChoice(label: label, value: value, decision: decision)
+      }
+      model.choiceQuestionId = optionalString(body["choiceQuestionId"])
+    }
+    model.denyNote = workBoolValue(body["denyNote"]) == true
+    if workBoolValue(body["allow"]) == false {
+      model.allow = false
+      model.allowForChatLabel = nil
+    }
   case .answer, .plan:
     break
   }
   return model
+}
+
+/// An option that switches the agent's mode instead of answering this call
+/// (Devin's `switch_bypass`, "Yes, switch to bypass mode"). Mirrors desktop
+/// `isModeSwitchOption`: modes change in the picker, never from a card. A
+/// command the label quotes in backticks is the call, so it never counts.
+func workIsModeSwitchOption(value: String, label: String) -> Bool {
+  func words(_ text: String) -> [String] {
+    text.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+  }
+  let idWords = words(value)
+  if idWords.first == "switch" || idWords.first == "change" || idWords.contains("bypass") || idWords.contains("yolo") {
+    return true
+  }
+  let unquoted = label.replacingOccurrences(of: "`[^`]*`", with: " ", options: .regularExpression)
+  let labelWords = words(unquoted)
+  guard labelWords.contains("mode") else { return false }
+  return labelWords.contains { ["switch", "change", "bypass", "yolo"].contains($0) }
 }
 
 /// The descriptor on an MCP card only (`providerMetadata.mcpElicitation`).
@@ -2200,10 +2253,16 @@ func pendingWorkQuestionFromApproval(
   if let request = detailObject["request"] as? [String: Any] {
     let kind = optionalString(request["kind"])?.lowercased() ?? ""
     let rawQuestions = request["questions"] as? [[String: Any]] ?? []
-    // An approval that offers its own choices (ACP's reject always, Copilot's
-    // whole-site allow, Claude's feedback for a Deny) stays a question, so every
-    // choice can still be picked; the agent card strip sends only a decision.
-    // The choice-less approvals and permissions below draw on that strip.
+    // An approval whose descriptor lists its choices (a host that sends
+    // `choices`, even none) draws on the agent card strip, which sends the
+    // picked choice and a Deny's typed reason: Claude's approvals, ACP's
+    // reject always, Copilot's whole-site allow. From an older host, an
+    // approval that offers its own choices stays a question, so every choice
+    // can still be picked.
+    if kind == "approval" || kind == "permissions",
+       let card = workReadApproveAgentCard(detail: detail), card.kind == .approve, card.choices != nil {
+      return nil
+    }
     // An `approval` request whose questions offer nothing to pick is a verdict,
     // not a question: Pi's bash/edit/write gate ships exactly one freeform entry
     // and expects accept / accept-for-session / decline back. Rendering it as a
@@ -3013,21 +3072,11 @@ func workPendingInputSweepState(from transcript: [WorkChatEnvelope]) -> WorkPend
 func sortedWorkChatEnvelopes(_ transcript: [WorkChatEnvelope]) -> [WorkChatEnvelope] {
   guard transcript.count > 1 else { return transcript }
   let isAlreadySorted = transcript.indices.dropFirst().allSatisfy { index in
-    let lhs = transcript[transcript.index(before: index)]
-    let rhs = transcript[index]
-    if lhs.timestamp == rhs.timestamp {
-      return (lhs.sequence ?? 0) <= (rhs.sequence ?? 0)
-    }
-    return lhs.timestamp <= rhs.timestamp
+    workChatEnvelopeSortPrecedesOrMatches(transcript[transcript.index(before: index)], transcript[index])
   }
   guard !isAlreadySorted else { return transcript }
 
-  return transcript.sorted { lhs, rhs in
-    if lhs.timestamp == rhs.timestamp {
-      return (lhs.sequence ?? 0) < (rhs.sequence ?? 0)
-    }
-    return lhs.timestamp < rhs.timestamp
-  }
+  return transcript.sorted(by: workChatEnvelopeOrderedBefore)
 }
 
 func workChatEnvelopeMergeKey(_ envelope: WorkChatEnvelope) -> String {
@@ -3178,13 +3227,15 @@ func workChatEventMergeKey(_ event: WorkChatEvent) -> String {
     return ["codex_state", turnId ?? "", title, message].joined(separator: "|")
   case .turnDiagnostics(_, _, let turnId):
     return ["turn_diagnostics", turnId ?? ""].joined(separator: "|")
-  case .codexTurnStalled(let message, _, let turnId, let sourceSessionId, let context):
+  case .codexTurnStalled(let message, let recoveryOptions, let turnId, let sourceSessionId, let context):
     return [
       "codex_turn_stalled",
       context.providerNeutral ? "provider_neutral" : "legacy",
       sourceSessionId ?? "",
       turnId ?? "",
       message,
+      // A Resume offer, its withdrawal and a later offer again are three events.
+      context.resumableReason.map { "\($0):\(recoveryOptions.isEmpty ? "withdrawn" : "offered"):\(context.detectedAt ?? "")" } ?? "",
     ].joined(separator: "|")
   case .codexTurnRecovery(_, let receipt, let turnId):
     return [

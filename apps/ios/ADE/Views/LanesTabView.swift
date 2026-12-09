@@ -160,6 +160,29 @@ struct LanesTabView: View, Equatable {
     laneAllowsLiveActions(connectionState: syncService.connectionState, laneStatus: laneStatus)
   }
 
+  /// Fleet-aware live-action check for a specific lane row: remote lanes on a
+  /// live fleet machine remain actionable even while the focused machine is offline.
+  func canRunLiveActions(for laneId: String) -> Bool {
+    laneAllowsLiveActions(
+      laneId: laneId,
+      focusedConnectionState: syncService.connectionState,
+      focusedLaneStatus: laneStatus,
+      focusedMachineKey: syncService.focusedMachineKey,
+      isFleetMachineLive: { machineKey in
+        remoteLanes.machines.first(where: { $0.machineKey == machineKey })?.isLive
+          ?? machineFleet.isLive(machineKey)
+      }
+    )
+  }
+
+  /// True when a new lane can be created on either the live focused machine or
+  /// a live fleet machine (or via Start on in account project scope).
+  var canCreateLane: Bool {
+    canRunLiveActions
+      || remoteLanes.machines.contains(where: { $0.isLive && !syncService.isCloudFleetKey($0.machineKey) })
+      || syncService.isAccountProjectScope
+  }
+
   var transitionNamespace: Namespace.ID? {
     ADEMotion.allowsMatchedGeometry(reduceMotion: reduceMotion) ? laneTransitionNamespace : nil
   }
@@ -396,7 +419,7 @@ struct LanesTabView: View, Equatable {
   /// focused machine and on every live machine, least busy first.
   var laneCreateMachines: [LaneCreateMachine] {
     var machines: [LaneCreateMachine] = []
-    if !syncService.isAccountProjectScope, !syncService.isCloudFleetKey(syncService.focusedMachineKey) {
+    if canRunLiveActions, !syncService.isAccountProjectScope, !syncService.isCloudFleetKey(syncService.focusedMachineKey) {
       machines.append(LaneCreateMachine(
         id: "",
         name: focusedMachineName,
@@ -495,8 +518,8 @@ struct LanesTabView: View, Equatable {
 
   /// In the top bar, beside the hub back button and the activity bell.
   var addLaneActionButton: some View {
-    LaneAddButton(enabled: canRunLiveActions) {
-      if canRunLiveActions {
+    LaneAddButton(enabled: canCreateLane) {
+      if canCreateLane {
         addLaneSheetPresented = true
       } else {
         handleBlockedLiveAction()

@@ -4,6 +4,7 @@ import type { AgentChatEventEnvelope } from "../../../shared/types/chat";
 import { summarizeComputerUseCommand, type ComputerUseDomain } from "../../../shared/computerUseActionSummary";
 import { computerUseActionText } from "../../../shared/computerUseActionPresentation";
 import { ADE_CLI_NAME_SOURCE } from "../../../shared/cliCommandNames";
+import { isQuietAgentLedgerCommand } from "../../../shared/agentLedger";
 import { subscribeWhenChatApiReady } from "../chat/chatEventSubscription";
 import { useReadRetryOnReconnect } from "../../state/projectMachines";
 import { ENV_NAME_PREFIX_SOURCE } from "../../../shared/envAliases";
@@ -140,6 +141,7 @@ function classifyToolCommand(
   status: "running" | "completed" | "failed",
   output?: string | null,
 ): ClassifiedCommand {
+  if (isQuietAgentLedgerCommand(command)) return null;
   const text = unwrapShell(command);
   if (!text) return null;
   const summary = summarizeComputerUseCommand({ command: text, output: output ?? null, status });

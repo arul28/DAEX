@@ -48,8 +48,12 @@ constexpr int64_t kHardDeadlineGraceMs = 15'000;
 constexpr int64_t kUserSignInMs = 90'000;
 // How long a saved password's verification sign-in has to settle.
 constexpr int64_t kSignInSettleMs = 30'000;
+// How long a private start's sign-in may take, within the start's deadline.
+constexpr int64_t kStartSignInSettleMs = 90'000;
 // A private start keeps this much of its budget for the pipes and the engine.
 constexpr int64_t kStartAfterSignInReserveMs = 15'000;
+// A private start's password dialog leaves this much for the sign-in after it.
+constexpr int64_t kSignInAfterPromptMs = 20'000;
 // How long the private session's engine has to connect its pipes.
 constexpr int64_t kPipeConnectMs = 30'000;
 
@@ -543,10 +547,11 @@ class Host {
       const std::function<void(bool connected)>& afterBegin, int64_t deadlineCap, int64_t settleMs,
       const std::function<void()>& afterSettle) {
     const std::string name(tag);
+    if (!credential) fail(code::kInvalidArgument, "A private Windows screen signs in only with a password.");
     auto begun = std::make_shared<BeginOutcome>();
     if (!uiWithin([this, begun, credential, width, height, prepareWindow] {
           prepareWindow();
-          begun->connected = rdp_.begin(window_, width, height, &begun->error, credential.get());
+          begun->connected = rdp_.begin(window_, width, height, &begun->error, *credential);
           if (begun->connected) signInStarted_ = true;
         }, kUiBeginBudgetMs, (name + ": rdp begin").c_str()))
       fail(code::kDriverUnavailable, "Windows Remote Desktop did not respond. ADE is restarting its native host; try again in a few seconds.");
@@ -648,25 +653,40 @@ class Host {
       if (uiWedged_) fail(code::kDriverUnavailable, "Windows Desktop is restarting its native host. Try again in a few seconds.");
       int width = static_cast<int>(std::clamp<int64_t>(req["width"].asInt(2560), 640, 3840));
       int height = static_cast<int>(std::clamp<int64_t>(req["height"].asInt(1440), 480, 2160));
-      setSignInWaiting(!credential);
-      setPhase(credential ? "verifying" : "prompt_open");
-      const bool hasCredential = credential != nullptr;
+      // No saved password: DAEX's own dialog asks first, in front of every
+      // window, with the account filled in and "Remember" ticked. Remote
+      // Desktop then gets the password and never prompts itself. Its own
+      // prompt opened behind this host's window, first tried a sign-in with
+      // no password (Windows logged it as a failed logon, and the dialog
+      // opened reading "Your credentials did not work"), and could not
+      // remember the password.
+      const bool prompted = credential == nullptr;
+      bool remember = false;
+      if (prompted) {
+        static const CredentialPrompt kStartPrompt{
+            L"Sign in to your DAEX private screen",
+            L"Enter your Windows password, not your PIN. It opens a private Windows screen for your agent.",
+            true};
+        setSignInWaiting(true);
+        setPhase("prompt_open");
+        credential = promptCredential(stopping_,
+            std::min<int64_t>(createDeadline - kStartAfterSignInReserveMs - kSignInAfterPromptMs, nowMs() + kUserSignInMs),
+            &kStartPrompt, &remember);
+        setSignInWaiting(false);
+      }
+      setPhase("verifying");
       const auto settled = signInChild("start", width, height, credential,
-          [this, width, height, hasCredential] {
+          [this, width, height] {
             unparkHostWindow(window_, width, height);
-            SetWindowTextW(window_, L"Sign in to your ADE private screen");
-            ShowWindow(window_, hasCredential ? SW_HIDE : SW_SHOWNORMAL);
-            // Topmost while the user signs in: it must not open behind ADE.
-            if (!hasCredential) bringToFront(window_, true);
+            SetWindowTextW(window_, L"DAEX private screen");
+            ShowWindow(window_, SW_HIDE);
           },
-          [this, hasCredential](bool connected) { setSignInWaiting(!hasCredential && connected); },
-          createDeadline - kStartAfterSignInReserveMs, kUserSignInMs,
-          [this, hasCredential] {
-            setSignInWaiting(false);
-            if (!hasCredential) uiWithin([this] { SetWindowPos(window_, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }, kUiCosmeticBudgetMs, "start: drop topmost", false);
-          });
+          // A first sign-in can take a while (Windows may make the profile):
+          // the start's own deadline is the limit, not the save check's 30 s.
+          nullptr, createDeadline - kStartAfterSignInReserveMs, kStartSignInSettleMs, nullptr);
       if (settled != RdpSession::State::SignedIn || !childId_) {
-        if (credential && rdp_.passwordRejected()) {
+        if (rdp_.passwordRejected()) {
+          if (prompted) fail(code::kWrongPassword, "Windows rejected that password. Nothing was saved; try again.");
           forgetCredential(credentialTarget(home_));
           fail(code::kWrongPassword, "Windows rejected the saved password. It was forgotten; save your current password in Windows Desktop.");
         }
@@ -675,6 +695,16 @@ class Host {
         fail(code::kSignInFailed, "Windows sign-in did not complete (state " + std::to_string(static_cast<int>(settled)) +
             ", reason " + std::to_string(rdp_.disconnectReason()) + "/" + std::to_string(rdp_.extendedDisconnectReason()) +
             "). Try again from Windows Desktop.");
+      }
+      // Windows accepted it: keep it when the person ticked Remember. A save
+      // that fails costs only the next prompt, never this screen.
+      if (prompted && remember) {
+        try {
+          saveCredential(credentialTarget(home_), *credential);
+          logLine("start: password verified and saved (value omitted)");
+        } catch (const DriverError& e) {
+          logLine("start: password not saved: " + e.message);
+        }
       }
       credential.reset();
       setPhase("starting");

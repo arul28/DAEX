@@ -27,6 +27,8 @@ export type CloudLaneLaunchRecord = {
     cloneUrl: string;
     repoName: string;
   };
+  /** The pre-rename identity this app started with when the server canonicalized a renamed repository's origin. */
+  originalProjectIdentity?: string;
   /** The size, read from the catalog once the `computer` stage starts (for the row's words). */
   tier: CloudTier | null;
   /** The computer's name on ADE Cloud and in the account. */

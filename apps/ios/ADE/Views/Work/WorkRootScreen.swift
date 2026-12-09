@@ -108,8 +108,12 @@ func workPendingChatCreationMatchesProject(
 ) -> Bool {
   let creationId = creation.projectId?.trimmingCharacters(in: .whitespacesAndNewlines)
   let activeId = projectId?.trimmingCharacters(in: .whitespacesAndNewlines)
-  if let creationId, !creationId.isEmpty, let activeId, !activeId.isEmpty, creationId == activeId {
-    return true
+  let plainCreationId = syncFleetParseMarkedProjectId(creationId)?.projectId ?? creationId
+  let plainActiveId = syncFleetParseMarkedProjectId(activeId)?.projectId ?? activeId
+  if let creationId, !creationId.isEmpty, let activeId, !activeId.isEmpty {
+    if creationId == activeId || plainCreationId == plainActiveId {
+      return true
+    }
   }
   let creationRoot = syncNormalizedProjectRootScope(creation.projectRootPath)
   let activeRoot = syncNormalizedProjectRootScope(projectRootPath)
@@ -561,6 +565,7 @@ struct WorkRootListScreen: View, Equatable {
   @State var cloudRestingMoveTarget: WorkCloudRestingMoveTarget?
   /// The saved copy of an ADE Cloud CLI or shell session, opened read-only.
   @State var cloudSessionCopyRow: CloudSessionRow?
+  @State var pendingSyncPromptTarget: TerminalSessionSummary?
   /// Auto-handoff rule ids scoped to each chat, read once per list load so the
   /// menu can say "Edit auto handoff…" / "Remove auto handoff" without
   /// waiting on the host when it opens. Absent key = unknown.
@@ -798,7 +803,11 @@ struct WorkRootListScreen: View, Equatable {
       projectId: syncService.activeProjectId,
       projectRootPath: syncService.activeProjectRootPath
     ) {
+      let plainLaneId = workParseRemoteLaneId(creation.laneId)?.laneId
       let lane = lanes.first(where: { $0.id == creation.laneId })
+        ?? plainLaneId.flatMap { plain in
+          lanes.first(where: { $0.id == plain || workParseRemoteLaneId($0.id)?.laneId == plain })
+        }
       let session = workPendingChatCreationOptimisticSession(creation, lane: lane)
       result[session.id] = session
     }
@@ -1094,18 +1103,20 @@ struct WorkRootListScreen: View, Equatable {
     }
     .onChange(of: duoLayout.isWide, initial: true) { old, wide in
       guard old, !wide else {
-        handleDuoWidthChange(wide)
+        adeWithoutAnimation { handleDuoWidthChange(wide) }
         return
       }
       // Folded: the wide columns stay one moment longer, unseen and with no
       // bar items, so the edge bar's items leave with them. Torn down with
       // their items still on the bar, the outer display's tab bar kept them
       // as an empty glass capsule over the composer.
-      duoRetiringWide = true
+      adeWithoutAnimation { duoRetiringWide = true }
       Task { @MainActor in
         try? await Task.sleep(for: .milliseconds(120))
-        handleDuoWidthChange(false)
-        duoRetiringWide = false
+        adeWithoutAnimation {
+          handleDuoWidthChange(false)
+          duoRetiringWide = false
+        }
       }
     }
     // Here, not on the list: a `.task` on the list is cancelled while a chat
@@ -1197,23 +1208,25 @@ struct WorkRootListScreen: View, Equatable {
       }
       .animation(DuoWorkMetrics.paneMotion(reduceMotion: reduceMotion), value: path.isEmpty)
       .environment(\.duoWorkFamily, family)
+      // Every one of these four is the hardware moving, never the user, so
+      // none of them animates: a spring started here is still running when the
+      // next frame of the rotation arrives, and the layout ends up chasing two
+      // targets at once. The column is simply where the new posture puts it.
       .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
-        if duoWideSize != size { duoWideSize = size }
+        if duoWideSize != size { adeWithoutAnimation { duoWideSize = size } }
       }
       .onChange(of: fold) { _, next in
-        if duoWideFold != next { duoWideFold = next }
+        if duoWideFold != next { adeWithoutAnimation { duoWideFold = next } }
       }
       .onChange(of: family, initial: true) { _, next in
-        handleDuoFamilyChange(next, listFits: listFits)
+        adeWithoutAnimation { handleDuoFamilyChange(next, listFits: listFits) }
       }
       // Turning the open display upright narrows the screen: the chat keeps a
       // readable width and the sessions column steps aside (and comes back
       // when the room does).
       .onChange(of: listFits, initial: true) { _, fits in
         guard family == .wide, !duoPane.isOpen else { return }
-        withAnimation(DuoWorkMetrics.paneMotion(reduceMotion: reduceMotion)) {
-          duoShowsSessionList = fits
-        }
+        adeWithoutAnimation { duoShowsSessionList = fits }
       }
       // Opening the tools pane cedes the sessions column, exactly like the
       // desktop sidebar; closing it hands the column back (held landscape
@@ -1222,8 +1235,10 @@ struct WorkRootListScreen: View, Equatable {
       // list then goes in the same transaction as the pane arrives, instead of
       // a beat later with the pane pushed half off-screen meanwhile.
       .onAppear {
-        duoWideFold = fold
-        duoWideSize = proxy.size
+        adeWithoutAnimation {
+          duoWideFold = fold
+          duoWideSize = proxy.size
+        }
         duoPane.willChangeOpen = { [duoWorkFamilyBox = $duoWorkFamily, list = $duoShowsSessionList, reduceMotion] open in
           guard duoWorkFamilyBox.wrappedValue == .wide else { return }
           withAnimation(DuoWorkMetrics.paneMotion(reduceMotion: reduceMotion)) {
@@ -1314,7 +1329,12 @@ struct WorkRootListScreen: View, Equatable {
       duoDetailColumn
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
-    .animation(DuoWorkMetrics.paneMotion(reduceMotion: reduceMotion), value: listShown)
+    // No `.animation(_:value: listShown)` here: `duoShowsSessionList` is
+    // written by the posture as well as by the user, and the modifier animated
+    // both — a fold or a rotation sprang the column in and out while the window
+    // was still resizing. Every write the user makes (the sidebar button, the
+    // tools pane ceding the column, a new-chat page, Import) carries its own
+    // `withAnimation`, so those still slide.
   }
 
   /// Held portrait: the detail full width, and the list as an overlay column
@@ -1602,6 +1622,10 @@ struct WorkRootListScreen: View, Equatable {
   /// A width change is the one moment the two layouts disagree about where the
   /// open chat lives. Carrying it over keeps unfolding from dumping the reader
   /// back on the list.
+  ///
+  /// Call it inside `adeWithoutAnimation`: it pushes and pops the stack, and
+  /// animated, closing the Duo showed the phone's list for a beat and then slid
+  /// the chat in over it. The chat has to simply already be there.
   private func handleDuoWidthChange(_ wide: Bool) {
     guard wide else {
       // Folding back to the phone layout carries the open chat (or the
@@ -2760,6 +2784,22 @@ struct WorkRootListScreen: View, Equatable {
       }
       .sheet(item: $cloudSessionCopyRow) { row in
         CloudSessionCopyScreen(row: row, fleetKey: syncService.cloudFleetKey(accountMachineKey: row.machineKey))
+      }
+      .sheet(item: $pendingSyncPromptTarget) { session in
+        let commandId = workPendingChatCreationCommandId(session)
+        let creation = syncService.pendingChatCreations.first(where: { $0.id == commandId })
+        WorkPendingSyncPromptSheet(
+          promptText: creation?.name ?? session.title,
+          laneName: laneById[session.laneId]?.displayName
+            ?? workSanitizedOrphanLaneLabel(session.laneName, fallback: session.laneId),
+          provider: creation?.provider ?? session.toolType ?? "",
+          model: creation?.model,
+          queuedAt: creation?.queuedAt ?? session.startedAt,
+          onDiscard: {
+            syncService.cancelPendingChatCreation(id: commandId)
+            pendingSyncPromptTarget = nil
+          }
+        )
       }
       // Once per project (and when the host starts advertising the rules): the
       // menu only needs "does this chat have rules", and the editor re-reads.

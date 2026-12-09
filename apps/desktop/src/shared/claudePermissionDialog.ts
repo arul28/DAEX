@@ -1,5 +1,4 @@
-import { ownQuestionValue } from "./pendingInputAnswers";
-import type { AgentChatApprovalDecision, PendingInputOption, PendingInputQuestion } from "./types/chat";
+import type { PendingInputOption } from "./types/chat";
 
 /** The approval values that answer the decision question. */
 const CLAUDE_APPROVAL_ALLOW_VALUE = "allow";
@@ -81,50 +80,4 @@ export function buildClaudeToolApprovalOptions(
     { label: sessionLabel?.trim() || "Allow for this chat", value: CLAUDE_APPROVAL_ALLOW_SESSION_VALUE },
     { label: "Deny", value: CLAUDE_APPROVAL_DENY_VALUE },
   ];
-}
-
-/**
- * The decision one of the approval's own option values stands for, or null for
- * a value this module does not mint.
- *
- * The single interpreter of the option vocabulary, so the builder, the
- * session-choice check, and the answer mapping cannot drift apart.
- */
-function claudeApprovalDecisionForOptionValue(value: string): AgentChatApprovalDecision | null {
-  if (value === CLAUDE_APPROVAL_DENY_VALUE) return "decline";
-  if (value === CLAUDE_APPROVAL_ALLOW_SESSION_VALUE) return "accept_for_session";
-  if (value === CLAUDE_APPROVAL_ALLOW_VALUE) return "accept";
-  return null;
-}
-
-/**
- * The decision an option-chip answer implies for a Claude approval.
- *
- * Question-card clients render the approval's options as chips and answer with
- * `accept` plus the chosen option value in `answers` (iOS does; the desktop
- * renderer sends the decision itself). The host reads `decision`, so without
- * this a chip labeled "Deny" would allow the tool. Membership is exact against
- * the request's own option values — an answer that names no option, or names a
- * future one, keeps the client's decision.
- *
- * Only tool approvals reach this: `runtime.approvals` also holds
- * `AskUserQuestion` (kind `question`, model-authored option values) and the
- * plan approval (kind `plan_approval`, vocabulary `approve`/`reject`), so the
- * caller guards on the request kind.
- */
-export function claudeApprovalDecisionFromOptionAnswers(
-  questions: readonly PendingInputQuestion[] | null | undefined,
-  answers: Readonly<Record<string, string | string[]>> | null | undefined,
-): AgentChatApprovalDecision | null {
-  if (!questions?.length || !answers) return null;
-  for (const question of questions) {
-    const raw = ownQuestionValue(answers, question.id);
-    const selected = Array.isArray(raw) ? raw[0] : raw;
-    if (typeof selected !== "string") continue;
-    const option = (question.options ?? []).find((candidate) => candidate.value === selected);
-    if (!option) continue;
-    const decision = claudeApprovalDecisionForOptionValue(option.value);
-    if (decision) return decision;
-  }
-  return null;
 }

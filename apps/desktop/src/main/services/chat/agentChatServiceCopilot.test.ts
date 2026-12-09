@@ -24,12 +24,15 @@ import { collapseChatTranscriptEvents } from "../../../renderer/components/chat/
 // through `bridge.onPermissionRequest`, and the answer goes straight back to
 // Copilot: an approval mapped the wrong way silently denies or silently runs.
 
-type CopilotLevel = "ask" | "assisted" | "auto-edit" | "full-auto";
+type CopilotLevel = "ask" | "assisted" | "auto-edit" | "full-auto" | "plan";
 
 /** The harness's fake pool, read before any test resets the mock. */
 const openCopilotPool = vi.mocked(acquireCopilotSdkConnection).getMockImplementation()!;
 
-async function openCopilotChat(level: CopilotLevel) {
+async function openCopilotChat(
+  level: CopilotLevel,
+  options: { permissionPolicy?: Record<string, unknown> } = {},
+) {
   const events: AgentChatEventEnvelope[] = [];
   const harness = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
   const session = await harness.service.createSession({
@@ -38,6 +41,7 @@ async function openCopilotChat(level: CopilotLevel) {
     model: "auto",
     modelId: "github-copilot/auto",
     copilotPermissionMode: level,
+    ...(options.permissionPolicy ? { surface: "personal", permissionPolicy: options.permissionPolicy } : {}),
   } as never);
   // A first turn opens the runtime, which wires the bridge Copilot calls.
   await harness.service.sendMessage({ sessionId: session.id, text: "hi" });
@@ -105,6 +109,142 @@ describe("copilot chat runtime", () => {
       envelope.event.type === "pending_input_resolved" && envelope.event.itemId === card.itemId);
     expect(receipts.map((envelope) => (envelope.event as { resolution: string }).resolution)).toEqual(["cancelled"]);
     await expect(chat.harness.service.getSessionSummary(chat.session.id)).resolves.not.toMatchObject({ awaitingInput: true });
+  });
+
+  it("enforces host permissionPolicy pre-approvals, MCP auto-approvals, denies, managed override, and plan-mode safety", async () => {
+    const allowedChat = await openCopilotChat("ask", {
+      permissionPolicy: {
+        allowedTools: ["shell"],
+        autoApproveMcpServers: ["linear"],
+        deniedTools: ["mcp:linear:delete_issue"],
+        fallback: "ask",
+      },
+    });
+    // Pre-approved shell and MCP server run without an approval card.
+    await expect(allowedChat.ask({ kind: "shell", fullCommandText: "npm test" })).resolves.toEqual({
+      kind: "approve-once",
+      approvedInteractively: false,
+    });
+    await expect(
+      allowedChat.ask({ kind: "mcp", serverName: "linear", toolName: "list_issues" }),
+    ).resolves.toEqual({
+      kind: "approve-once",
+      approvedInteractively: false,
+    });
+    // Explicit deny beats autoApproveMcpServers.
+    await expect(
+      allowedChat.ask({ kind: "mcp", serverName: "linear", toolName: "delete_issue" }),
+    ).resolves.toMatchObject({ kind: "reject" });
+    expect(allowedChat.cards()).toHaveLength(0);
+
+    // Managed approval is never bypassed by permissionPolicy.
+    const managedAnswer = allowedChat.ask({ kind: "shell", fullCommandText: "npm test", managedApprovalRequired: true });
+    await waitFor(() => allowedChat.cards().length === 1);
+    const managedCard = allowedChat.cards()[0]!.event as { itemId: string };
+    await allowedChat.harness.service.respondToInput({
+      sessionId: allowedChat.session.id,
+      itemId: managedCard.itemId,
+      decision: "decline",
+    } as never);
+    await expect(managedAnswer).resolves.toMatchObject({ copilotPersonAnswer: true, answer: { kind: "reject" } });
+
+    // Explicit deny beats full-auto.
+    const deniedFullAuto = await openCopilotChat("full-auto", {
+      permissionPolicy: { deniedTools: ["shell"], fallback: "ask" },
+    });
+    await expect(deniedFullAuto.ask({ kind: "shell", fullCommandText: "rm -rf build" })).resolves.toMatchObject({
+      kind: "reject",
+    });
+
+    // Plan mode never auto-approves mutating writes even when permissionPolicy allows them.
+    const planChat = await openCopilotChat("plan", {
+      permissionPolicy: { allowedTools: ["write"], fallback: "ask" },
+    });
+    const planWrite = planChat.ask({ kind: "write", fileName: "src/a.ts" });
+    await waitFor(() => planChat.cards().length === 1);
+    const planCard = planChat.cards()[0]!.event as { itemId: string };
+    await planChat.harness.service.respondToInput({
+      sessionId: planChat.session.id,
+      itemId: planCard.itemId,
+      decision: "decline",
+    } as never);
+    await expect(planWrite).resolves.toMatchObject({ copilotPersonAnswer: true, answer: { kind: "reject" } });
+
+    // `fallback: "ask"` is never bypassed by `full-auto` mode, `requestSandboxBypass`,
+    // symlink targets escaping `sandboxRoot`, or `toolName` shadowing `kind`.
+    const sandboxDir = fs.realpathSync(fs.mkdtempSync(path.join(tmpHomeRoot, "copilot-sandbox-")));
+    const insideFile = path.join(sandboxDir, "src", "a.ts");
+    const escapeLink = path.join(sandboxDir, "escape-link");
+    const outsideTarget = path.join(tmpHomeRoot, "copilot-outside.txt");
+    fs.writeFileSync(outsideTarget, "secret");
+    fs.symlinkSync(outsideTarget, escapeLink);
+    const strictChat = await openCopilotChat("full-auto", {
+      permissionPolicy: {
+        deniedTools: ["shell"],
+        sandboxRoot: sandboxDir,
+        fallback: "ask",
+      },
+    });
+    // `toolName: "bash"` cannot shadow `deniedTools: ["shell"]`.
+    await expect(strictChat.ask({ kind: "shell", toolName: "bash", fullCommandText: "ls" })).resolves.toMatchObject({
+      kind: "reject",
+    });
+    // Relative file with canonical `resolvedPath` inside `sandboxRoot` is auto-allowed.
+    await expect(strictChat.ask({ kind: "write", fileName: "src/a.ts", resolvedPath: insideFile })).resolves.toEqual({
+      kind: "approve-once",
+      approvedInteractively: false,
+    });
+    // Real symlink inside `sandboxRoot` pointing outside must prompt instead of auto-approving.
+    const symlinkEscape = strictChat.ask({ kind: "write", fileName: escapeLink });
+    await waitFor(() => strictChat.cards().length === 1);
+    const symlinkCard = strictChat.cards()[0]!.event as { itemId: string };
+    await strictChat.harness.service.respondToInput({
+      sessionId: strictChat.session.id,
+      itemId: symlinkCard.itemId,
+      decision: "decline",
+    } as never);
+    await expect(symlinkEscape).resolves.toMatchObject({ copilotPersonAnswer: true, answer: { kind: "reject" } });
+    // Explicit `requestSandboxBypass: true` must prompt even when `resolvedPath` is inside `sandboxRoot`.
+    const bypassAsk = strictChat.ask({
+      kind: "write",
+      fileName: "src/a.ts",
+      resolvedPath: insideFile,
+      requestSandboxBypass: true,
+    });
+    await waitFor(() => strictChat.cards().length === 2);
+    const bypassCard = strictChat.cards()[1]!.event as { itemId: string };
+    await strictChat.harness.service.respondToInput({
+      sessionId: strictChat.session.id,
+      itemId: bypassCard.itemId,
+      decision: "decline",
+    } as never);
+    await expect(bypassAsk).resolves.toMatchObject({ copilotPersonAnswer: true, answer: { kind: "reject" } });
+    // Relative file without `resolvedPath` is resolved from the lane worktree,
+    // not from a subfolder `sandboxRoot`, so `config.json` outside `sandboxDir` still prompts.
+    const relativeOutside = strictChat.ask({ kind: "write", fileName: "config.json" });
+    await waitFor(() => strictChat.cards().length === 3);
+    const relativeCard = strictChat.cards()[2]!.event as { itemId: string };
+    await strictChat.harness.service.respondToInput({
+      sessionId: strictChat.session.id,
+      itemId: relativeCard.itemId,
+      decision: "decline",
+    } as never);
+    await expect(relativeOutside).resolves.toMatchObject({ copilotPersonAnswer: true, answer: { kind: "reject" } });
+    // Capability report for Copilot reports `best-effort` rather than `unsupported`.
+    expect(strictChat.session.permissionCapability?.level).toBe("best-effort");
+
+    // Under `fallback: "deny"`, an explicit allow on `toolName` (`bash`) is not
+    // rejected just because `kind` (`shell`) didn't match `allowedTools`.
+    const denyFallbackChat = await openCopilotChat("ask", {
+      permissionPolicy: { allowedTools: ["bash"], fallback: "deny" },
+    });
+    await expect(denyFallbackChat.ask({ kind: "shell", toolName: "bash", fullCommandText: "echo hi" })).resolves.toEqual({
+      kind: "approve-once",
+      approvedInteractively: false,
+    });
+    await expect(denyFallbackChat.ask({ kind: "shell", toolName: "zsh", fullCommandText: "echo hi" })).resolves.toMatchObject({
+      kind: "reject",
+    });
   });
 
   // Who answered decides whether Copilot records the decision as the
@@ -267,6 +407,58 @@ describe("copilot chat runtime", () => {
     expect(updated.copilotContextTier).toBe("long_context");
     expect(pooled.setModel).toHaveBeenCalledTimes(1);
     expect(pooled.setModel).toHaveBeenCalledWith(session.id, "claude-long", undefined, { contextTier: "long_context" });
+  });
+
+  it("takes a context window picked mid-turn and compacts at the setting on the window it runs", async () => {
+    replaceDynamicCopilotModelDescriptors(copilotSdkModelDescriptors([{
+      id: "claude-long",
+      name: "Claude Long",
+      billing: { tokenPrices: { maxPromptTokens: 128_000, longContext: { maxPromptTokens: 1_000_000 } } },
+    }]));
+    const events: AgentChatEventEnvelope[] = [];
+    const harness = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+    const config = harness.projectConfigService.get();
+    harness.projectConfigService.get.mockReturnValue({
+      ...config,
+      effective: { ...config.effective, ai: { ...config.effective.ai, compaction: { copilot: { atTokens: 100_000 } } } },
+    });
+    const session = await harness.service.createSession({
+      laneId: "lane-1", provider: "copilot", model: "claude-long", modelId: "github-copilot/claude-long",
+    } as never);
+    const dones = () => events.filter((envelope) => envelope.event.type === "done");
+    await harness.service.sendMessage({ sessionId: session.id, text: "start" });
+    await waitFor(() => dones().length === 1);
+    const pooled = mockState.copilotPooled;
+    // The turn stays open until Copilot goes idle.
+    let idle: (() => void) | null = null;
+    const holdTurn = async (chatId: string) => {
+      idle = () => pooled.bridge.onEvent?.(chatId, { type: "session.idle", data: {} });
+      return "copilot-message";
+    };
+    // A reopen acquires a fresh pooled worker: read every one this chat used.
+    const pools = new Set([pooled]);
+    const opens = () => [...pools.add(mockState.copilotPooled)].flatMap((pool) => pool.openSession.mock.calls.map(([openConfig]: [Record<string, unknown>]) => openConfig));
+    const opened = () => opens().map((openConfig) => openConfig.backgroundCompactionThreshold);
+    expect(opened()).toEqual([100_000 / 128_000]);
+
+    pooled.send.mockImplementation(holdTurn);
+    await harness.service.sendMessage({ sessionId: session.id, text: "long task" });
+    await waitFor(() => idle !== null);
+    pooled.setModel.mockClear();
+    const updated = await harness.service.updateSession({ sessionId: session.id, copilotContextTier: "long_context" });
+    expect(updated.copilotContextTier).toBe("long_context");
+    // Copilot takes it now and uses it from the next message; the turn runs on.
+    expect(pooled.setModel).toHaveBeenCalledWith(session.id, "claude-long", undefined, { contextTier: "long_context" });
+    expect(dones()).toHaveLength(1);
+    idle!();
+    await waitFor(() => dones().length === 2);
+
+    // "Compact at" 100k is a smaller share of the long window: the next turn
+    // reopens Copilot with it, on the same conversation.
+    await harness.service.sendMessage({ sessionId: session.id, text: "next" });
+    await waitFor(() => dones().length === 3);
+    expect(opened()).toEqual([100_000 / 128_000, 0.1]);
+    expect(opens().at(-1)).toMatchObject({ contextTier: "long_context" });
   });
 
   // An eligible rate limit is held while Copilot offers Auto. When no one says
@@ -440,6 +632,87 @@ describe("copilot chat runtime", () => {
     expect(captured[0]).toMatchObject({ title: expected.title, fingerprint: [...expected.fingerprint] });
     expect(captured[0]!.tags).toMatchObject({ provider: "copilot" });
     expect(captured[0]!.title).not.toContain("login bug");
+  });
+
+  it("lets a Copilot background compaction finish after its turn instead of calling it failed", async () => {
+    const events: AgentChatEventEnvelope[] = [];
+    const harness = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+    const session = await harness.service.createSession({
+      laneId: "lane-1", provider: "copilot", model: "auto", modelId: "github-copilot/auto",
+    } as never);
+    const dones = () => events.filter((envelope) => envelope.event.type === "done");
+    const compactions = (id: string) => events
+      .map((envelope) => envelope.event as Record<string, unknown>)
+      .filter((event) => event.type === "context_compact" && event.compactionId === id);
+    await harness.service.sendMessage({ sessionId: session.id, text: "warm up" });
+    await waitFor(() => dones().length === 1);
+    const pooled = mockState.copilotPooled;
+    // The order a live Copilot session sends: the compaction starts in the
+    // turn, the turn ends, and the compaction ends about two seconds later.
+    pooled.send.mockImplementation(async (chatId: string) => {
+      queueMicrotask(() => {
+        pooled.bridge.onEvent?.(chatId, { type: "session.compaction_start", data: { compactionAttemptId: "bg-1", trigger: "threshold", currentTokens: 14000 } });
+        pooled.bridge.onEvent?.(chatId, { type: "session.idle", data: {} });
+      });
+      return "copilot-message-2";
+    });
+    await harness.service.sendMessage({ sessionId: session.id, text: "keep going" });
+    await waitFor(() => dones().length === 2);
+    const turnId = (dones()[1]!.event as { turnId?: string }).turnId;
+    expect(compactions("bg-1").map((event) => event.state)).toEqual(["started"]);
+
+    pooled.bridge.onEvent?.(session.id, { type: "session.compaction_complete", data: {
+      compactionAttemptId: "bg-1", success: true, outcome: "applied", trigger: "threshold", preCompactionTokens: 14000, postCompactionTokens: 3000,
+    } });
+    await waitFor(() => compactions("bg-1").length === 2);
+    expect(compactions("bg-1")[1]).toMatchObject({ state: "completed", turnId, postTokens: 3000 });
+
+    // The SDK marks the attempt id optional: one without it still ends on its
+    // own turn, which also names it.
+    pooled.send.mockImplementation(async (chatId: string) => {
+      queueMicrotask(() => {
+        pooled.bridge.onEvent?.(chatId, { type: "session.compaction_start", data: { trigger: "threshold" } });
+        pooled.bridge.onEvent?.(chatId, { type: "session.idle", data: {} });
+      });
+      return "copilot-message-unnamed";
+    });
+    await harness.service.sendMessage({ sessionId: session.id, text: "once more" });
+    await waitFor(() => dones().length === 3);
+    const unnamedTurn = (dones()[2]!.event as { turnId: string }).turnId;
+    const unnamed = () => compactions(unnamedTurn);
+    pooled.bridge.onEvent?.(session.id, { type: "session.compaction_complete", data: { success: true, outcome: "applied", trigger: "threshold" } });
+    await waitFor(() => unnamed().length === 2);
+    expect(unnamed().map((event) => [event.state, event.turnId])).toEqual([["started", unnamedTurn], ["completed", unnamedTurn]]);
+
+    // Copilot reports a cancel and "nothing to compact" as success: false too.
+    // Only a real failure is one, with a warning.
+    const warnings = () => events.filter((envelope) => {
+      const event = envelope.event as Record<string, unknown>;
+      return event.type === "system_notice" && String(event.message).startsWith("Copilot could not compact");
+    }).length;
+    const ends = [
+      { compactionAttemptId: "bg-cancel", success: false, outcome: "cancelled", outcomeReason: "host_cancelled", error: "Compaction Cancelled" },
+      { compactionAttemptId: "bg-empty", success: false, outcome: "not_applicable", outcomeReason: "nothing_to_compact", error: "Nothing to compact." },
+      { compactionAttemptId: "bg-deadline", success: false, outcome: "failed", failureReason: "compaction_deadline", error: "summarizer exceeded its deadline" },
+    ];
+    for (const data of ends) pooled.bridge.onEvent?.(session.id, { type: "session.compaction_complete", data: { trigger: "threshold", ...data } });
+    await waitFor(() => compactions("bg-deadline").length === 1);
+    expect(ends.map((data) => compactions(data.compactionAttemptId)[0]?.failReason)).toEqual(["interrupted", "nothing_to_compact", "timed_out"]);
+    expect(warnings()).toBe(1);
+
+    // One still open when the worker goes away closes quietly, not as a failure.
+    pooled.send.mockImplementation(async (chatId: string) => {
+      queueMicrotask(() => {
+        pooled.bridge.onEvent?.(chatId, { type: "session.compaction_start", data: { compactionAttemptId: "bg-2", trigger: "threshold" } });
+        pooled.bridge.onEvent?.(chatId, { type: "session.idle", data: {} });
+      });
+      return "copilot-message-3";
+    });
+    await harness.service.sendMessage({ sessionId: session.id, text: "and more" });
+    await waitFor(() => dones().length === 4);
+    pooled.bridge.onWorkerExit(session.id, new Error("worker crashed"));
+    await waitFor(() => compactions("bg-2").length === 2);
+    expect(compactions("bg-2")[1]).toMatchObject({ state: "failed", failReason: "interrupted" });
   });
 
   // A command's password prompt (`onShellAuthenticationRequest`). Copilot

@@ -19,6 +19,7 @@ import {
   type CloudPhoneMinutes,
   type CloudPhoneProvider,
 } from "../../../../../account-directory/src/cloud/contract";
+import { markExpected } from "../../../shared/expectedError";
 import type { CloudProvider } from "./cloudProvider";
 import type { CloudPhoneRunEnd } from "./cloudPhoneRun";
 
@@ -85,6 +86,9 @@ export class CloudPhoneError extends Error {
   constructor(message: string, readonly code: string) {
     super(withoutPhoneProviderNames(message));
     this.name = "CloudPhoneError";
+    if (code === "phone_lacks") {
+      markExpected(this, "environment");
+    }
   }
 }
 

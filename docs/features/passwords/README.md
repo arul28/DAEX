@@ -25,7 +25,7 @@ DAEX's own account data.
 | `apps/desktop/src/main/services/secrets/projectSecretService.ts`, `secretExec.ts`, `projectSecretEnv.ts` | A project's view of secrets and the old-store move; `daex secrets exec`; `.env` parsing and export. |
 | `apps/desktop/src/main/services/messages/`, `messagesIntegration/` | Messages reader, sender, code finder, `messages` domain. |
 | `apps/desktop/src/renderer/components/settings/passwords/`, `chat/PasswordLoginCard.tsx`, `chat/SavedValuePicker.tsx`, `chat/browser/BrowserPasswordsButton.tsx` | Settings, the sign-in card, the cards' key button, the browser key button. |
-| `apps/ios/ADE/Services/PasswordsVault.swift`, `Views/Account/PasswordsViews.swift` | The iPhone's read-only view. |
+| `apps/ios/ADE/Services/PasswordsVault.swift`, `Views/Account/PasswordsViews.swift` | The iPhone vault: open, seal, add/edit/delete, and key-access activity. |
 
 ## Gotchas
 
@@ -195,10 +195,13 @@ the person. Verification uses SimpleWebAuthn.
 
 ## On the iPhone
 
-Settings › Account › Passwords & Secrets lists logins and secrets read-only. The
-phone fetches sealed items and the key from the relay and opens them with
-CryptoKit; the key stays in the Keychain (this device only) and is deleted on
-sign-out. Reveal and Copy ask for Face ID. Passkeys are not listed.
+Settings › Agents › Passwords & Secrets lists, adds, edits, and deletes logins
+and secrets, and shows recent vault key-access activity. The phone fetches
+sealed items and the key from the relay and opens or seals them on-device with
+CryptoKit (AES-256-GCM, fresh random nonces, matching `passwordCrypto.ts` AAD
+and wire schema); the key stays in the Keychain (this device only) and is
+deleted on sign-out. Reveal, Copy, Edit, and Delete ask for Face ID or passcode.
+Passkeys are not listed.
 
 ## Import
 

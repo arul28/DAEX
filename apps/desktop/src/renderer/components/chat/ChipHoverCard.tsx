@@ -62,7 +62,11 @@ import { issueRefFromUrl } from "../../../shared/issueRefs";
 import { LinearStateIcon } from "../lanes/linearBrand";
 import { MachineChipCardBody } from "./MachineChipCard";
 import { relativeWhen } from "../../lib/format";
-import { useLanesForPin, useSessionsForPin } from "../../state/crossMachineLanes";
+import {
+  findCrossMachineSessionById,
+  useLanesForPin,
+  useSessionsForPin,
+} from "../../state/crossMachineLanes";
 import { computeTooltipPosition, type TooltipPlacement } from "../ui/tooltipPosition";
 import { ViewportOverlayHost } from "../ui/ViewportOverlayHost";
 import { ContextMenuRows, type ContextMenuEntry } from "../ui/ContextMenu";
@@ -79,7 +83,7 @@ import { McpMentionCardBody } from "./McpMentionCardBody";
 import { settingsEntryById, settingsEntryLabel, settingUnavailableReason } from "../settings/settingsManifest";
 import { settingAgentAccess, settingIsProtected } from "../../../shared/settingsAgentAccess";
 import { withChatPin } from "./chatMachinePin";
-import { sessionLaneDisplayName } from "../../../shared/laneDisplayName";
+import { laneDisplayName, sessionLaneDisplayName } from "../../../shared/laneDisplayName";
 import { BRAND } from "../../../shared/brand";
 
 /** Everything a card may read, all of it belonging to the CHAT's machine. */
@@ -331,11 +335,12 @@ export async function loadChipCardData(
   if (target.kind === "lane") {
     const lane = sources.lanes.find((candidate) => candidate.id === target.laneId);
     return lane
-      ? { kind: "lane", name: lane.name, branch: lane.branchRef || null, archived: Boolean(lane.archivedAt) }
+      ? { kind: "lane", name: laneDisplayName(lane), branch: lane.branchRef || null, archived: Boolean(lane.archivedAt) }
       : null;
   }
   if (target.kind === "chat") {
-    const session = sources.sessions.find((candidate) => candidate.id === target.sessionId);
+    const session = sources.sessions.find((candidate) => candidate.id === target.sessionId)
+      ?? findCrossMachineSessionById(target.sessionId);
     if (!session) return null;
     return {
       kind: "chat",

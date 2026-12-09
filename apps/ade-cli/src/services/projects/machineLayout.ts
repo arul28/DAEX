@@ -2,8 +2,11 @@ import os from "node:os";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { pathsEqual } from "../../../../desktop/src/main/services/shared/pathCompare";
+import { canonicalizePosixPath, pathsEqual, sameSocketEndpoint } from "../../../../desktop/src/main/services/shared/pathCompare";
+import { isAdeRuntimeNamedPipePath } from "../../../../desktop/src/shared/adeRuntimeIpc";
 import { ADE_ALPHA_HOME_NAME, ADE_DIR_NAME, defaultHomeSpellings, isRealDirectory, isSameHomeAcrossRename, LEGACY_ADE_ALPHA_HOME_NAME, LEGACY_ADE_DIR_NAME, onForgetResolvedAdeDirs, resolveDefaultAdeHome } from "../../../../desktop/src/shared/adeDirNames";
+
+export { canonicalizePosixPath };
 
 export type MachineAdeLayout = {
   adeDir: string;
@@ -437,16 +440,16 @@ function windowsPipeKey(value: string): string {
 
 /**
  * Whether `socketPath` is one of `names` (a `resolveMachineEndpointNames`
- * list). A socket path is compared as a file path, by the platform's case
- * rules; a named pipe has no file to resolve and is compared by name.
+ * list). A socket path is compared as a canonicalized file path (resolving
+ * ancestor symlinks like `~/.ade -> .daex`), by the platform's case rules; a
+ * named pipe has no file to resolve and is compared by name.
  */
 export function isMachineEndpointName(socketPath: string, names: readonly string[]): boolean {
-  if (!/^[\\/]{2}[.?][\\/]pipe[\\/]/i.test(socketPath.trim())) {
-    const resolved = path.resolve(socketPath);
-    return names.some((name) => pathsEqual(path.resolve(name), resolved));
+  if (!isAdeRuntimeNamedPipePath(socketPath)) {
+    const resolved = canonicalizePosixPath(socketPath);
+    return names.some((name) => !isAdeRuntimeNamedPipePath(name) && pathsEqual(canonicalizePosixPath(name), resolved));
   }
-  const key = windowsPipeKey(socketPath);
-  return names.some((name) => windowsPipeKey(name) === key);
+  return names.some((name) => sameSocketEndpoint(socketPath, name));
 }
 
 /**

@@ -69,7 +69,7 @@ import {
 } from "./contract";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, badRequest, clippedText, fail, githubOriginOf, json, readJson, shortString } from "./http";
 export { githubOriginOf };
-import { projectKeysOf } from "./repositoryAddresses";
+import { cloneOriginOf, projectKeysOf } from "./repositoryAddresses";
 import { WAKE_PORT, cloudSizeFor, cloudSizeForTier, isMeteredStatus, type CloudSize } from "./plans";
 import { CloudProviderError, TRY_AGAIN_CODE, type CloudProvider } from "./provider";
 import { requestNetwork } from "./sponsoredConsent";
@@ -212,6 +212,8 @@ export type LaunchRouteDeps = {
   provider: CloudProvider | null;
   now: number;
   createComputer: (userId: string, provider: CloudProvider, extras: CreateComputerExtras) => Promise<CreateComputerOutcome>;
+  /** Best-effort adoption of a `making` launch whose create timed out at the upstream proxy. Returns the adopted instance id, if any. */
+  adoptMakingLaunch?: (launchId: string) => Promise<string | null>;
   /**
    * C4 on the server: refuses a start for a repository a new computer couldn't
    * clone (`serverGitCheck`). Left out, nothing is checked (an automation's run
@@ -960,11 +962,21 @@ async function handleStart(request: Request, env: CloudEnv, userId: string, deps
   if (project?.accountProjectId != null) {
     const origin = await accountProjectOrigin(env, userId, project.accountProjectId);
     if (!origin) return badRequest("That project isn't one of your GitHub projects.");
-    if (project.origin != null && githubOriginOf(project.origin) !== origin) return badRequest("The project and its origin don't match.");
+    if (project.origin != null) {
+      const askedOrigin = githubOriginOf(project.origin);
+      const known = await projectKeysOf(env.DB, userId, origin);
+      if (!askedOrigin || !known.includes(askedOrigin)) return badRequest("The project and its origin don't match.");
+    }
     body.project = { origin };
   }
   const parsed = parseLaunchRequest(body);
   if (typeof parsed === "string") return badRequest(parsed);
+  // A renamed repository's old remote URL (e.g. another machine's tab binding) still clones, loads
+  // templates for, and hits warm snapshots under its current canonical GitHub address.
+  const canonicalOrigin = await cloneOriginOf(env.DB, userId, parsed.project.origin);
+  if (canonicalOrigin && canonicalOrigin !== parsed.project.origin) {
+    parsed.project = { origin: canonicalOrigin };
+  }
   // A person's chat on an ADE Free Model: the launch says they watch it until the chat reports itself (`freeModels.ts`).
   if (parsed.chat && isAdeFreeModelId(parsed.chat.modelId) && (!parsed.madeBy || parsed.madeBy.kind === "person")) {
     await noteFreeModelLaunch(env, userId, request, parsed.launchId, deps.now).catch((error: unknown) => {
@@ -1342,10 +1354,37 @@ export async function startServerLaunch(
         : null;
       return [
         env.DB.prepare(`
-          update cloud_launches set instance_id = ?, join_hash = ?, join_expires_at = ?, join_used_at = null, join_rejoins = 0, join_user_code = null,
-            snapshot_info_json = ?, state = case when state = 'making' then 'joining' else state end, updated_at = ?
-          where launch_id = ?
-        `).bind(instance.id, joinHash, joinExpiresAt, finalSnapshotInfo ? JSON.stringify(finalSnapshotInfo) : null, now, launchId),
+          update cloud_launches
+             set instance_id = ?,
+                 join_hash = case when instance_id = ? and join_used_at is not null then join_hash else ? end,
+                 join_expires_at = case
+                   when instance_id = ? and join_used_at is not null then coalesce(join_expires_at, ?)
+                   when instance_id = ? and join_expires_at is not null and join_expires_at > ? then join_expires_at
+                   else ?
+                 end,
+                 join_used_at = case when instance_id = ? and join_used_at is not null then join_used_at else null end,
+                 join_rejoins = case when instance_id = ? and join_used_at is not null then join_rejoins else 0 end,
+                 join_user_code = case when instance_id = ? and join_used_at is not null then join_user_code else null end,
+                 snapshot_info_json = ?,
+                 state = case when state = 'making' then 'joining' else state end,
+                 updated_at = ?
+           where launch_id = ?
+        `).bind(
+          instance.id,
+          instance.id,
+          joinHash,
+          instance.id,
+          joinExpiresAt,
+          instance.id,
+          joinExpiresAt,
+          joinExpiresAt,
+          instance.id,
+          instance.id,
+          instance.id,
+          finalSnapshotInfo ? JSON.stringify(finalSnapshotInfo) : null,
+          now,
+          launchId,
+        ),
       ];
     },
   });
@@ -1515,10 +1554,35 @@ export async function startMachineLaunch(env: CloudEnv, userId: string, input: M
     serverEnv: { [CLOUD_LAUNCH_ENV.launchId]: launchId, [CLOUD_LAUNCH_ENV.join]: joinCode, ADE_MIN_VERSION: minVersion },
     onMade: (instance) => [
       env.DB.prepare(`
-        update cloud_launches set instance_id = ?, join_hash = ?, join_expires_at = ?, join_used_at = null, join_rejoins = 0, join_user_code = null,
-          state = case when state = 'making' then 'joining' else state end, updated_at = ?
-        where launch_id = ?
-      `).bind(instance.id, joinHash, joinExpiresAt, now, launchId),
+        update cloud_launches
+           set instance_id = ?,
+               join_hash = case when instance_id = ? and join_used_at is not null then join_hash else ? end,
+               join_expires_at = case
+                 when instance_id = ? and join_used_at is not null then coalesce(join_expires_at, ?)
+                 when instance_id = ? and join_expires_at is not null and join_expires_at > ? then join_expires_at
+                 else ?
+               end,
+               join_used_at = case when instance_id = ? and join_used_at is not null then join_used_at else null end,
+               join_rejoins = case when instance_id = ? and join_used_at is not null then join_rejoins else 0 end,
+               join_user_code = case when instance_id = ? and join_used_at is not null then join_user_code else null end,
+               state = case when state = 'making' then 'joining' else state end,
+               updated_at = ?
+         where launch_id = ?
+      `).bind(
+        instance.id,
+        instance.id,
+        joinHash,
+        instance.id,
+        joinExpiresAt,
+        instance.id,
+        joinExpiresAt,
+        joinExpiresAt,
+        instance.id,
+        instance.id,
+        instance.id,
+        now,
+        launchId,
+      ),
     ],
   });
   if (outcome.kind === "replayed") {
@@ -1617,8 +1681,11 @@ async function handleBotStart(env: CloudEnv, userId: string, body: Record<string
   const bot = body.bot && typeof body.bot === "object" ? body.bot as Record<string, unknown> : null;
   const botId = typeof bot?.botId === "string" ? bot.botId : "";
   if (!isBotId(botId)) return badRequest(`A ${BRAND.BOT_NOUN}'s computer needs its id.`);
-  const projectOrigin = botProjectOriginOf(bot?.projectOrigin);
-  if (projectOrigin === undefined) return badRequest("That project isn't a repository DAEX can read.");
+  const rawProjectOrigin = botProjectOriginOf(bot?.projectOrigin);
+  if (rawProjectOrigin === undefined) return badRequest("That project isn't a repository DAEX can read.");
+  const projectOrigin = rawProjectOrigin
+    ? (await cloneOriginOf(env.DB, userId, rawProjectOrigin)) ?? rawProjectOrigin
+    : null;
   if (bot?.name != null && !shortString(bot.name, 60)) return badRequest("That name isn't valid.");
   const name = shortString(bot?.name, 60) ?? BRAND.BOT_NOUN;
   const size = body.sizeId == null ? cloudSizeForTier("small") : cloudSizeForTier(body.sizeId);
@@ -1692,10 +1759,35 @@ async function handleBotStart(env: CloudEnv, userId: string, body: Record<string
     bot: { botId, projectOrigin: projectOrigin ?? null },
     onMade: (instance) => [
       env.DB.prepare(`
-        update cloud_launches set instance_id = ?, join_hash = ?, join_expires_at = ?, join_used_at = null, join_rejoins = 0, join_user_code = null,
-          state = case when state = 'making' then 'joining' else state end, updated_at = ?
-        where launch_id = ?
-      `).bind(instance.id, joinHash, joinExpiresAt, now, launchId),
+        update cloud_launches
+           set instance_id = ?,
+               join_hash = case when instance_id = ? and join_used_at is not null then join_hash else ? end,
+               join_expires_at = case
+                 when instance_id = ? and join_used_at is not null then coalesce(join_expires_at, ?)
+                 when instance_id = ? and join_expires_at is not null and join_expires_at > ? then join_expires_at
+                 else ?
+               end,
+               join_used_at = case when instance_id = ? and join_used_at is not null then join_used_at else null end,
+               join_rejoins = case when instance_id = ? and join_used_at is not null then join_rejoins else 0 end,
+               join_user_code = case when instance_id = ? and join_used_at is not null then join_user_code else null end,
+               state = case when state = 'making' then 'joining' else state end,
+               updated_at = ?
+         where launch_id = ?
+      `).bind(
+        instance.id,
+        instance.id,
+        joinHash,
+        instance.id,
+        joinExpiresAt,
+        instance.id,
+        joinExpiresAt,
+        joinExpiresAt,
+        instance.id,
+        instance.id,
+        instance.id,
+        now,
+        launchId,
+      ),
     ],
   });
   if (outcome.kind === "replayed") {
@@ -2563,8 +2655,25 @@ export async function routeLaunches(request: Request, path: string, env: CloudEn
   if (!row) return notFound();
   if (action === undefined) {
     if (request.method === "GET") {
-      const record = recordOf(row, deps.now);
-      await withSignInFacts(env, [{ row, answer: record }], deps);
+      let current = row;
+      if (current.state === "making" && !current.instance_id && deps.now - current.updated_at >= 10_000 && deps.adoptMakingLaunch) {
+        const adoptedInstanceId = await deps.adoptMakingLaunch(current.launch_id);
+        if (adoptedInstanceId) {
+          // `lostStartLinkStatement` links `chat`/`lane` launches inside the adoption batch;
+          // also link `machine`/`bot` launches that hit an upstream create timeout.
+          await env.DB.prepare(`
+            update cloud_launches
+               set instance_id = coalesce(instance_id, ?),
+                   join_expires_at = coalesce(join_expires_at, ?),
+                   state = case when state = 'making' then 'joining' else state end,
+                   updated_at = ?
+             where launch_id = ? and state = 'making' and instance_id is null
+          `).bind(adoptedInstanceId, deps.now + CLOUD_LAUNCH_JOIN_TTL_MS, deps.now, current.launch_id).run();
+        }
+        current = (await ownLaunch(env, userId, launchId)) ?? current;
+      }
+      const record = recordOf(current, deps.now);
+      await withSignInFacts(env, [{ row: current, answer: record }], deps);
       return json(await withMacFacts(env, record, userId));
     }
     if (request.method === "DELETE") return await followedBy(await handleCancel(env, row, deps, request), env, launchId, deps);

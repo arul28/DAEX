@@ -20,19 +20,48 @@ import { BRAND } from "./brand";
 import { claudeApprovalOptionsOfferSession } from "./claudePermissionDialog";
 import { readNativeInputCard } from "./nativeInputCards";
 import { sessionAllowButtonLabel } from "./sessionAllowLabel";
-import { providerDisplayName } from "./pendingInputLabels";
+import { cardAskerFamily, providerDisplayName } from "./pendingInputLabels";
 import { redactCommandLine } from "./secretRedaction";
+import { chooseProviderOption, decisionForOptionKind, isModeSwitchOption, requestProviderOptions } from "./providerOptionChooser";
 import type { PendingInputOption, PendingInputQuestion, PendingInputRequest, PendingInputSource, PendingInputSubagent } from "./types/chat";
 
 export const AGENT_CARD_METADATA_KEY = "agentCard";
 
 export type AgentCardAllowScope = "command" | "tool" | "server_session" | "server_always";
 
+/**
+ * One of the provider's own options beyond Allow / Allow for this chat / Deny
+ * (ACP's "Reject always", Copilot's whole-site allow, Droid's and Muse's own).
+ * Sent back as `answers[choiceQuestionId] = [value]` with `decision`.
+ */
+export type AgentCardApproveChoice = {
+  label: string;
+  value: string;
+  decision: "accept" | "accept_for_session" | "decline";
+};
+
 export type AgentCardBody =
   | {
       kind: "approve";
       subject?: { label: string; verbatim?: string | null } | null;
       allowForChat?: { label: string; scope: AgentCardAllowScope } | null;
+      /**
+       * The provider's other choices. Always an array from a host that knows
+       * them (maybe empty); absent from an older host, whose clients keep
+       * drawing an approval with choices as a question.
+       */
+      choices?: AgentCardApproveChoice[];
+      /** Where a choice's value goes back (`answers[choiceQuestionId]`). */
+      choiceQuestionId?: string | null;
+      /** Deny can carry the person's reason, sent as `responseText`. */
+      denyNote?: boolean;
+      /**
+       * `false` when no option the provider offers fits a plain Allow (Droid's
+       * spec choices, an ACP request offering only refusals): the card draws
+       * only the provider's own choices and Deny, never an Allow that would
+       * be sent as a cancel.
+       */
+      allow?: false;
     }
   /** The fields are `request.questions`, unchanged. */
   | { kind: "answer" }
@@ -78,6 +107,8 @@ export const AGENT_CARD_LABELS = {
   linkHeadline: (asker: string) => `${asker} wants you to sign in`,
   notNow: "Not now",
   deny: "Deny",
+  denyWithNote: "Add a reason to Deny",
+  denyNotePlaceholder: "Why not? The agent reads this.",
   allow: "Allow",
   allowCommandForChat: "Allow this command for this chat",
   allowToolForChat: (tool: string) => `Allow ${tool} for this chat`,
@@ -102,7 +133,33 @@ export const AGENT_CARD_LABELS = {
   answeredElsewhere: "Answered elsewhere",
   waking: (machine: string) => `Waking ${machine}…`,
   endedOnRestart: `This request ended when ${BRAND.NAME} restarted`,
-  stillWaitingOnYou: "Still waiting on you",
+  // Turn health (`turn_health`, `turn_resumable`).
+  healthRestart: (agent: string) => `Restart ${agent}`,
+  healthKeepWaiting: "Keep waiting",
+  healthNudge: "Send nudge",
+  healthNudging: "Nudging…",
+  healthRetry: "Retry same server",
+  healthRetrying: "Retrying…",
+  healthResume: "Resume",
+  healthResuming: "Resuming…",
+  healthSlowHeadline: (agent: string) => `${agent} is slow to answer`,
+  healthQuietHeadline: (agent: string) => `${agent} has gone quiet`,
+  healthWaitingApprovalHeadline: (agent: string) => `${agent} is waiting for approval`,
+  healthWaitingInputHeadline: (agent: string) => `${agent} is waiting for your input`,
+  healthTurnEnded: "This turn ended.",
+  resumeStoppedHeadline: (agent: string) => `${agent} stopped mid-turn`,
+  resumeFailedHeadline: (agent: string) => `${agent}'s turn failed`,
+  resumeWorkerExitHeadline: (agent: string) => `${agent} quit mid-turn`,
+  resumeDetail: "Resume picks the turn up from its last saved step.",
+  // The compact card's words: the model's name comes first, then these.
+  healthRestartShort: "Restart",
+  healthNoReplyShort: (minutes: number) => `No reply for ${minutes} min`,
+  healthQuietShort: (minutes: number) => `Quiet for ${minutes} min`,
+  healthNotRespondingShort: (minutes: number) => `Not responding for ${minutes} min`,
+  healthStuckWaitingShort: "Stuck waiting on a card that never came",
+  resumeStoppedShort: "Stopped mid-turn",
+  resumeFailedShort: "Turn failed",
+  resumeWorkerExitShort: "Quit mid-turn",
 } as const;
 
 function readRecord(value: unknown): Record<string, unknown> | null {
@@ -124,10 +181,24 @@ function readBody(value: unknown): AgentCardBody | null {
       const allow = readRecord(record.allowForChat);
       const allowLabel = readText(allow?.label);
       const allowScope = typeof allow?.scope === "string" && ALLOW_SCOPES.has(allow.scope) ? allow.scope as AgentCardAllowScope : null;
+      const choices = Array.isArray(record.choices)
+        ? record.choices.flatMap((entry): AgentCardApproveChoice[] => {
+            const choice = readRecord(entry);
+            const label = readText(choice?.label);
+            const value = typeof choice?.value === "string" && choice.value.length ? choice.value : null;
+            const decision = choice?.decision === "accept" || choice?.decision === "accept_for_session" || choice?.decision === "decline"
+              ? choice.decision
+              : null;
+            return label && value && decision ? [{ label, value, decision }] : [];
+          })
+        : undefined;
       return {
         kind: "approve",
         subject: subjectLabel ? { label: subjectLabel, verbatim: readText(subject?.verbatim) } : null,
         allowForChat: allowLabel && allowScope ? { label: allowLabel, scope: allowScope } : null,
+        ...(choices ? { choices, choiceQuestionId: readText(record.choiceQuestionId) } : {}),
+        ...(record.denyNote === true ? { denyNote: true } : {}),
+        ...(record.allow === false ? { allow: false as const } : {}),
       };
     }
     case "answer":
@@ -365,7 +436,7 @@ function toolOf(meta: Record<string, unknown> | undefined): string | null {
 }
 
 export type ToolApprovalAgentCardInput = {
-  request: Pick<PendingInputRequest, "source" | "title" | "description" | "providerMetadata" | "questions">;
+  request: Pick<PendingInputRequest, "source" | "title" | "description" | "providerMetadata" | "questions" | "options" | "allowsFreeform">;
   /**
    * Whether this card offers "Allow for this chat". Only modes that ask show
    * an approve card at all (full access answers it), so this says whether the
@@ -424,11 +495,70 @@ export function buildToolApprovalAgentCard(input: ToolApprovalAgentCardInput): A
     ?? (subject ? AGENT_CARD_LABELS.approveHeadline(tool ?? (command ? "this command" : subject.label)) : "Approval needed");
   return {
     v: 1,
-    body: { kind: "approve", subject, allowForChat },
+    body: withApproveChoices({ kind: "approve", subject, allowForChat }, input.request),
     ...(tool ? { asker: { toolName: tool } } : {}),
     headline,
     detail: readText(input.detail),
   };
+}
+
+/** Providers that hand a Deny's typed reason to the agent. */
+function takesDenyNote(request: Pick<PendingInputRequest, "source" | "questions" | "allowsFreeform" | "providerMetadata">): boolean {
+  switch (request.source) {
+    case "claude":
+      return request.questions[0]?.allowsFreeform === true;
+    case "copilot":
+    case "cursor":
+      return true;
+    case "muse":
+      return request.providerMetadata?.denyTakesFeedback === true;
+    default:
+      return false;
+  }
+}
+
+/**
+ * The approve body's own choices: every option the provider offers that the
+ * card's Allow, Allow for this chat and Deny do not already send (the shared
+ * chooser decides what those send), and whether Deny takes a note.
+ */
+export function approveChoicesFor(
+  request: Pick<PendingInputRequest, "source" | "options" | "questions" | "providerMetadata" | "allowsFreeform">,
+  offersAllowForChat: boolean,
+): { choices: AgentCardApproveChoice[]; choiceQuestionId: string | null; denyNote?: true; allow?: false } {
+  const { questionId, options } = requestProviderOptions(request);
+  const accept = chooseProviderOption(options, "accept");
+  const covered = new Set(
+    [
+      accept,
+      offersAllowForChat ? chooseProviderOption(options, "accept_for_session") : null,
+      chooseProviderOption(options, "decline"),
+    ].flatMap((option) => (option ? [option.id] : [])),
+  );
+  // A mode switch from an older host that still offered it is no answer.
+  const choices = options
+    .filter((option) => !covered.has(option.id) && !isModeSwitchOption(option.id, option.label))
+    .map((option) => ({ label: option.label, value: option.id, decision: decisionForOptionKind(option.kind) as AgentCardApproveChoice["decision"] }));
+  return {
+    choices,
+    choiceQuestionId: choices.length ? questionId : null,
+    ...(takesDenyNote(request) ? { denyNote: true as const } : {}),
+    ...(options.length && !accept ? { allow: false as const } : {}),
+  };
+}
+
+type ApproveBody = Extract<AgentCardBody, { kind: "approve" }>;
+
+/**
+ * An approve body with the request's own choices. With no option that fits a
+ * plain Allow, Allow and Allow for this chat are dropped (`allow: false`).
+ */
+function withApproveChoices(
+  body: ApproveBody,
+  request: Parameters<typeof approveChoicesFor>[0],
+): ApproveBody {
+  const extra = approveChoicesFor(request, body.allowForChat != null);
+  return { ...body, ...extra, ...(extra.allow === false ? { allowForChat: null } : {}) };
 }
 
 /**
@@ -438,11 +568,11 @@ export function buildToolApprovalAgentCard(input: ToolApprovalAgentCardInput): A
  * native cards (`nativeInputCards.ts`), which keep their own frames, and for a
  * request that already has one.
  */
-export function deriveAgentCard(request: PendingInputRequest): AgentCardV1 | null {
+export function deriveAgentCard(request: PendingInputRequest, chatProvider?: string | null): AgentCardV1 | null {
   if (readAgentCard(request)) return null;
   if (readNativeInputCard(request)) return null;
   const meta = request.providerMetadata;
-  const asker = providerDisplayName(request.source);
+  const asker = providerDisplayName(cardAskerFamily(request.source, chatProvider));
   switch (request.kind) {
     case "plan_approval":
       return {
@@ -490,7 +620,20 @@ export function deriveAgentCard(request: PendingInputRequest): AgentCardV1 | nul
  * derived here, so an old host's card still gets the shared frame. Null for
  * DAEX's own native cards.
  */
-export function agentCardForRequest(request: PendingInputRequest | null | undefined): AgentCardV1 | null {
+export function agentCardForRequest(
+  request: PendingInputRequest | null | undefined,
+  chatProvider?: string | null,
+): AgentCardV1 | null {
   if (!request) return null;
-  return readAgentCard(request) ?? deriveAgentCard(request);
+  const card = readAgentCard(request) ?? deriveAgentCard(request, chatProvider);
+  // An older host's approve descriptor names no choices: they are read from
+  // the request here, so every choice it offers is still on the card.
+  if (card?.body.kind === "approve" && card.body.choices === undefined && request.providerMetadata?.mcpElicitation !== true) {
+    return { ...card, body: withApproveChoices(card.body, request) };
+  }
+  // A mode switch an older host already put on the card is never drawn.
+  if (card?.body.kind === "approve" && card.body.choices?.some((choice) => isModeSwitchOption(choice.value, choice.label))) {
+    return { ...card, body: { ...card.body, choices: card.body.choices.filter((choice) => !isModeSwitchOption(choice.value, choice.label)) } };
+  }
+  return card;
 }

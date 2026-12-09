@@ -244,7 +244,20 @@ the open scout.
 
 In a narrow window (under 768 px) the rail overlays the pane. Opening a scout
 or one of its chats puts the rail away, and a button in the page's top-left
-corner brings it back (`PersonalChatsPage`, `.ade-bots-content-list-btn`).
+corner brings it back (`PersonalChatsShell`, `.ade-bots-content-list-btn`).
+
+A scout's Settings are the CTO's Settings page (`BotSettings.tsx` around
+`CtoSettingsPage`; see [CTO › Settings](../cto/README.md#settings)) with the
+scout's Workspace sections (`botSettingsSections.tsx`: Computer, Project,
+Notifications, Delete). The Scouts shell mounts its own sidebar slot
+provider, so the settings rail replaces the Scouts rail while it is open (the
+rail stays mounted, hidden, and its sponsored card stops). Name, look and
+personality are one registry record; each write is built from the newest
+copy in the store, so two quick changes do not undo each other. On the
+iPhone, `BotSettingsScreen.swift` and one file per page (`BotLookPage`,
+`BotBrainPage`, `BotMemoryPage`, `BotRoutinesPage`, `BotInstructionsPage`,
+`BotWorkspacePages`) reuse the CTO's memory editors, routine rows and
+instructions editor through `CtoMemoryHost` and `CtoRoutineActions`.
 
 The new-scout sheet, with DAEX Cloud picked, says how many of the plan's cloud
 computers are in use (`cloudAccountComputers` on the account as already

@@ -204,14 +204,29 @@ export const CURSOR_SDK_ONESHOT_POLICY: CursorSdkPermissionPolicy = Object.freez
  * enforcement point for every Cursor denial. The residual is recorded in
  * CALLER_MCP_SUPPORT.cursor: user layer servers still load, because the `user`
  * layer cannot be dropped.
+ *
+ * ADE-351: `@cursor/sdk` expands `["all"]` to include `"plugins"`, which runs
+ * `local-plugins-bootstrap` and git-clones `cursor-public` marketplace plugins
+ * into a fresh worker/lane home — hitting HTTP 429s and stalling the first
+ * local turn for 90–275 s with no output. Listing `project`, `user`, `team`,
+ * and `mdm` explicitly preserves every rule, skill (including DAEX's bundled
+ * skill shim via `local.dirs`), hook (tool gate + `preCompact`), and MCP
+ * config while skipping marketplace plugin clones by default. Set
+ * `ADE_CURSOR_SDK_LOAD_PLUGINS=1` to opt back into `"plugins"`.
  */
+const DEFAULT_CURSOR_SETTING_SOURCES = ["project", "user", "team", "mdm"] as const;
 const STRICT_MCP_CURSOR_SETTING_SOURCES = ["user", "team", "mdm"] as const;
 
 export function cursorSdkSettingSources(
   policy: Pick<CursorSdkPermissionPolicy, "strictMcpConfig">,
+  env: NodeJS.ProcessEnv = process.env,
 ): CursorSdkSettingSource[] {
-  if (policy.strictMcpConfig !== true) return ["all"];
-  return [...STRICT_MCP_CURSOR_SETTING_SOURCES];
+  if (policy.strictMcpConfig === true) return [...STRICT_MCP_CURSOR_SETTING_SOURCES];
+  const loadPlugins = env.ADE_CURSOR_SDK_LOAD_PLUGINS?.trim().toLowerCase();
+  if (loadPlugins === "1" || loadPlugins === "true" || loadPlugins === "yes") {
+    return ["all"];
+  }
+  return [...DEFAULT_CURSOR_SETTING_SOURCES];
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {

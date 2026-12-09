@@ -69,6 +69,14 @@ final class ChatThreadRegistry {
 
   /// The model for a chat, creating its engine and starting the disk load at
   /// `.userInitiated` when it is not warm yet.
+  ///
+  /// Discardable so a navigation that knows which chat it is about to open can
+  /// pre-warm it by asking for the model early (a notification tap does, before
+  /// it has even left the Hub). Idempotent, and at the same priority the
+  /// destination's own `init` would use — `warm(_:priority:)` is the list
+  /// prefetch and folds at `.utility`, which would make an open the user is
+  /// waiting on queue behind background work.
+  @discardableResult
   func model(for key: ChatThreadKey) -> ChatThreadModel {
     touch(key)
     if let existing = models[key] { return existing }

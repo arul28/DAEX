@@ -42,7 +42,7 @@ export function cloudComputerComingUp(
   computer: Pick<CloudInstance, "id" | "status" | "awakeSince">,
   now: number = Date.now(),
 ): boolean {
-  if (computer.status === "starting" || computer.status === "waking") return true;
+  if (computer.status === "starting" || computer.status === "waking" || computer.status === "updating") return true;
   return computer.status === "running" && computer.awakeSince != null
     && now - computer.awakeSince < wokenMachineConnectWaitMs(isCloudMacInstanceId(computer.id));
 }
@@ -109,6 +109,48 @@ export async function waitForStartedMac(
         throw new Error(`${BRAND.NAME} started the Mac, but couldn't read its state for ${minutes} minutes, so nothing was run. Check the Mac in ${BRAND.CLOUD_NAME}, then try again.`);
       }
       throw new Error(`${BRAND.NAME} started the Mac, but it didn't finish starting within ${minutes} minutes, so nothing was run. It is still starting: try again in a minute.`);
+    }
+    await sleep(MAC_RUNNING_POLL_MS);
+  }
+}
+
+const TRANSITIONAL_WAKE_STATUSES = new Set(["updating", "starting", "waking"]);
+
+/**
+ * Waits for a woken computer to reach `running` before running `exec`:
+ * - For a DAEX Cloud Mac, delegates to `waitForStartedMac`.
+ * - For Linux, returns immediately when `wakeStatus` is already `running`,
+ *   or polls until `running` when the wake triggered an image update or
+ *   returned a transitional status (`updating` / `starting` / `waking`).
+ */
+export async function waitForStartedComputer(
+  instanceId: string,
+  wakeStatus: string | null | undefined,
+  read: () => Promise<Pick<CloudInstance, "status" | "mac">>,
+  deps: { now?: () => number; sleep?: (ms: number) => Promise<void> } = {},
+): Promise<void> {
+  if (isCloudMacInstanceId(instanceId)) {
+    await waitForStartedMac(instanceId, read, deps);
+    return;
+  }
+  if (!wakeStatus || !TRANSITIONAL_WAKE_STATUSES.has(wakeStatus)) return;
+  const now = deps.now ?? (() => Date.now());
+  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const deadline = now() + WOKEN_MACHINE_CONNECT_WAIT_MS;
+  const minutes = Math.round(WOKEN_MACHINE_CONNECT_WAIT_MS / 60_000);
+  let everRead = false;
+  for (;;) {
+    const instance = await Promise.resolve().then(read).catch(() => null);
+    if (instance) everRead = true;
+    if (instance?.status === "running") return;
+    if (instance?.status === "failed") {
+      throw new Error(`The computer failed to start, so nothing was run.`);
+    }
+    if (now() >= deadline) {
+      if (!everRead) {
+        throw new Error(`${BRAND.NAME} started the computer, but couldn't read its state for ${minutes} minutes, so nothing was run. Try again in a minute.`);
+      }
+      throw new Error(`${BRAND.NAME} started the computer, but it didn't finish updating within ${minutes} minutes, so nothing was run. ${WOKEN_MACHINE_STILL_STARTING}`);
     }
     await sleep(MAC_RUNNING_POLL_MS);
   }

@@ -103,6 +103,9 @@ export function workToolFamilyLabel(family: WorkToolFamily): string {
   return TOOL_FAMILY_LABELS[family];
 }
 
+import { UNGROUPED_WORK_GROUP_KEY } from "../../../shared/workGroups";
+export const UNGROUPED_WORK_GROUP_FILTER_KEY = UNGROUPED_WORK_GROUP_KEY;
+
 export type WorkSessionFilters = {
   status: SessionFilingBucket[];
   tool: WorkToolFamily[];
@@ -112,6 +115,8 @@ export type WorkSessionFilters = {
   dirtyLane: boolean;
   /** Machine ids (`THIS_MACHINE_ID` or a remote target id). Empty means all machines. */
   machine: string[];
+  /** Workstream group ids (or `UNGROUPED_WORK_GROUP_FILTER_KEY`). Empty means all groups. */
+  group?: string[];
 };
 
 export const EMPTY_WORK_SESSION_FILTERS: WorkSessionFilters = {
@@ -120,6 +125,7 @@ export const EMPTY_WORK_SESSION_FILTERS: WorkSessionFilters = {
   hasPr: false,
   dirtyLane: false,
   machine: [],
+  group: [],
 };
 
 export function isWorkSessionFilterEmpty(filters: WorkSessionFilters): boolean {
@@ -127,7 +133,8 @@ export function isWorkSessionFilterEmpty(filters: WorkSessionFilters): boolean {
     && filters.tool.length === 0
     && !filters.hasPr
     && !filters.dirtyLane
-    && filters.machine.length === 0;
+    && filters.machine.length === 0
+    && (filters.group?.length ?? 0) === 0;
 }
 
 export function normalizeWorkSessionFilters(value: unknown): WorkSessionFilters {
@@ -142,12 +149,16 @@ export function normalizeWorkSessionFilters(value: unknown): WorkSessionFilters 
   const machine = Array.isArray(candidate.machine)
     ? [...new Set(candidate.machine.filter((id): id is string => typeof id === "string" && id.trim().length > 0))]
     : [];
+  const group = Array.isArray(candidate.group)
+    ? [...new Set(candidate.group.filter((id): id is string => typeof id === "string" && id.trim().length > 0))]
+    : [];
   return {
     status,
     tool,
     hasPr: candidate.hasPr === true,
     dirtyLane: candidate.dirtyLane === true,
     machine,
+    group,
   };
 }
 
@@ -183,6 +194,11 @@ export function matchesWorkSessionFilters(
 
   if (filters.machine.length > 0 && !filters.machine.includes(ctx.machineId)) return false;
 
+  if ((filters.group?.length ?? 0) > 0) {
+    const groupKey = session.workGroup?.id ?? UNGROUPED_WORK_GROUP_FILTER_KEY;
+    if (!filters.group!.includes(groupKey)) return false;
+  }
+
   if (filters.hasPr && !ctx.laneHasPr(session.laneId)) return false;
   if (filters.dirtyLane && !ctx.laneIsDirty(session.laneId)) return false;
 
@@ -193,6 +209,7 @@ export function matchesWorkSessionFilters(
 export function activeWorkSessionFilterLabels(
   filters: WorkSessionFilters,
   machineName: (machineId: string) => string = (machineId) => machineId,
+  groupName: (groupId: string) => string = (groupId) => groupId,
 ): string[] {
   const labels: string[] = [];
   for (const bucket of WORK_STATUS_FILTERS) {
@@ -204,5 +221,8 @@ export function activeWorkSessionFilterLabels(
   if (filters.hasPr) labels.push("Has PR");
   if (filters.dirtyLane) labels.push("Dirty");
   for (const machineId of filters.machine) labels.push(machineName(machineId));
+  for (const groupId of filters.group ?? []) {
+    labels.push(groupId === UNGROUPED_WORK_GROUP_FILTER_KEY ? "Ungrouped" : groupName(groupId));
+  }
   return labels;
 }

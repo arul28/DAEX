@@ -38,7 +38,9 @@ describe("createAgentChatService", () => {
         });
 
         expect(result).toEqual({ action: "wait", turnId: "turn-1", status: "waiting" });
-        expect(events.some((event) => event.event.type === "system_notice"
+        expect(events.some((event) => event.event.type === "turn_recovery"
+          && event.event.action === "wait"
+          && event.event.state === "recovered"
           && event.event.message === "Continuing to wait for Codex output.")).toBe(true);
         expect(mockState.codexRequestPayloads.some((payload) => payload.method === "turn/interrupt")).toBe(false);
 
@@ -63,6 +65,25 @@ describe("createAgentChatService", () => {
       const steerRequest = mockState.codexRequestPayloads.find((payload) => payload.method === "turn/steer");
       expect(steerRequest?.params).toMatchObject({ threadId: "thread-1", expectedTurnId: "turn-1" });
       expect(JSON.stringify(steerRequest?.params)).toContain("briefly report your current progress");
+    });
+
+    it("counts a click refused as busy and the failing action it raced, once each", async () => {
+      const recovered: Array<{ outcome: string }> = [];
+      const { service } = createService({ onTurnRecovered: (event: { outcome: string }) => recovered.push(event) });
+      const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.6-sol" });
+      await service.sendMessage({ sessionId: session.id, text: "Keep working." }, { awaitDispatch: true });
+      mockState.codexResponseOverrides.set("turn/steer", () => ({ error: { code: -32000, message: "steer refused" } }));
+
+      // Two devices nudge the same stalled turn at once: the second is refused
+      // as busy while the first is still running, and then the first fails.
+      const [first, second] = await Promise.allSettled([
+        service.recoverTurn({ sessionId: session.id, turnId: "turn-1", action: "nudge" }),
+        service.recoverTurn({ sessionId: session.id, turnId: "turn-1", action: "nudge" }),
+      ]);
+
+      expect(first.status).toBe("rejected");
+      expect(second.status).toBe("rejected");
+      expect(recovered.map((event) => event.outcome)).toEqual(["failed", "failed"]);
     });
 
     it("finalizes the adopted Codex turn before retrying recovery", async () => {
@@ -95,7 +116,19 @@ describe("createAgentChatService", () => {
 
     it("restarts app-server, resumes the Codex thread, and retries stalled work", async () => {
       mockState.codexInitializeResult = { userAgent: "codex_app_server/0.162.1" };
-      const { service } = createService();
+      // The card's progress, and how many interrupts Codex had been sent when each step was said.
+      const progress: Array<{ state: string; interruptsSent: number }> = [];
+      const recovered: unknown[] = [];
+      const { service } = createService({
+        onTurnRecovered: (event: unknown) => recovered.push(event),
+        onEvent: (envelope: AgentChatEventEnvelope) => {
+          if (envelope.event.type !== "turn_recovery") return;
+          progress.push({
+            state: envelope.event.state,
+            interruptsSent: mockState.codexRequestPayloads.filter((payload) => payload.method === "turn/interrupt").length,
+          });
+        },
+      });
       const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.6-sol" });
       await service.sendMessage({ sessionId: session.id, text: "Keep working." }, { awaitDispatch: true });
 
@@ -106,6 +139,15 @@ describe("createAgentChatService", () => {
       });
 
       expect(result.status).toBe("resumed");
+      // Every client draws "Restarting…" before Codex is touched, then the outcome.
+      expect(progress.map((step) => step.state)).toEqual(["recovering", "recovered"]);
+      expect(progress[0]?.interruptsSent).toBe(0);
+      // One content-free analytics outcome per click, with the provider only.
+      expect(recovered).toEqual([{ provider: "codex", action: "restart_resume", outcome: "completed" }]);
+      // A click the host refuses before any progress (the turn is over) still counts, as failed.
+      await expect(service.recoverTurn({ sessionId: session.id, turnId: "turn-1", action: "restart_resume" })).rejects.toThrow();
+      expect(recovered.at(-1)).toEqual({ provider: "codex", action: "restart_resume", outcome: "failed" });
+      expect(recovered).toHaveLength(2);
       expect(mockState.codexRequestPayloads.some((payload) => payload.method === "turn/interrupt")).toBe(true);
       expect(mockState.codexRequestPayloads.some((payload) => payload.method === "thread/resume"
         && (payload.params as any)?.threadId === "thread-1")).toBe(true);
@@ -167,7 +209,7 @@ describe("createAgentChatService", () => {
         const card = events.find((event) => event.event.type === "turn_health")?.event;
         expect(card).toMatchObject({
           state: "stalled",
-          supportedActions: ["wait", "restart_resume"],
+          supportedActions: ["wait", "restart_resume", "nudge", "retry_same_runtime"],
           automaticRecoveryAttempted: false,
         });
         expect(card?.type === "turn_health" ? card.message : "").toContain("2 minutes");
@@ -179,12 +221,93 @@ describe("createAgentChatService", () => {
         expect(events.some((event) => event.event.type === "user_message"
           && event.event.metadata?.hostContinuation)).toBe(false);
         expect(events.some((event) => event.event.type === "turn_recovery" || event.event.type === "codex_turn_recovery")).toBe(false);
+
+        // The agent answers again: the card nobody clicked becomes a receipt,
+        // so it stops offering Restart on a working turn.
+        mockState.emitCodexPayload({ method: "item/agentMessage/delta", params: { turnId: "turn-1", itemId: "late-1", delta: "Back." } });
+        await waitForFakeTimers(() => {
+          expect(events.map((event) => event.event)).toContainEqual(expect.objectContaining({
+            type: "turn_recovery",
+            turnId: "turn-1",
+            action: "wait",
+            state: "recovered",
+            automatic: true,
+          }));
+        });
       } finally {
         vi.useRealTimers();
       }
     });
 
-    it("waits on open work, then warns without killing a Codex turn after ten silent minutes", async () => {
+    it("keeps watching a Codex turn that says it waits on an approval no card brought, then posts the quiet card", async () => {
+      vi.useFakeTimers();
+      try {
+        // Codex reports the turn blocked on an approval, but no card ever
+        // reached this chat (lost on a reconnect).
+        mockState.codexResponseOverrides.set("thread/read", () => ({
+          thread: { id: "thread-1", status: { type: "active", activeFlags: ["waitingOnApproval"] } },
+        }));
+        const events: AgentChatEventEnvelope[] = [];
+        const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+        const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.5" });
+        await service.sendMessage({ sessionId: session.id, text: "Keep working." }, { awaitDispatch: true });
+
+        // The first silence is explained by the flag: no card yet, but the
+        // watch goes on.
+        await vi.advanceTimersByTimeAsync(120_000);
+        await waitForFakeTimers(() => {
+          expect(mockState.codexRequestPayloads.some((payload) => payload.method === "thread/read")).toBe(true);
+        });
+        expect(events.some((event) => event.event.type === "turn_health")).toBe(false);
+
+        // Still no card a whole threshold later: the person gets the quiet card.
+        await vi.advanceTimersByTimeAsync(120_000);
+        await waitForFakeTimers(() => {
+          expect(events.some((event) => event.event.type === "turn_health" && event.event.turnId === "turn-1")).toBe(true);
+        });
+        const card = events.find((event) => event.event.type === "turn_health")?.event;
+        expect(card).toMatchObject({ reason: "waiting_on_approval", supportedActions: expect.arrayContaining(["restart_resume", "wait"]) });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("posts the quiet card when a frozen app-server leaves a command open and answers nothing", async () => {
+      vi.useFakeTimers();
+      try {
+        const events: AgentChatEventEnvelope[] = [];
+        const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+        const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.5" });
+        await service.sendMessage({ sessionId: session.id, text: "Run the tests." }, { awaitDispatch: true });
+        mockState.emitCodexPayload({
+          method: "item/started",
+          params: { turnId: "turn-1", item: { id: "cmd-1", type: "commandExecution", command: "npm test", status: "inProgress" } },
+        });
+        await Promise.resolve();
+        // An app-server that answers, even with an error (an older Codex
+        // refusing `thread/turns/list`), is alive: the running command holds
+        // the card off.
+        mockState.codexResponseOverrides.set("thread/turns/list", () => ({ error: { code: -32601, message: "method not found" } }));
+        await vi.advanceTimersByTimeAsync(11 * 60_000);
+        expect(events.some((event) => event.event.type === "turn_health")).toBe(false);
+
+        // Then it freezes mid-command: it answers neither probe, and never
+        // reports the command ending either.
+        mockState.delayedCodexMethods.add("thread/read");
+        mockState.delayedCodexMethods.add("thread/turns/list");
+
+        await vi.advanceTimersByTimeAsync(11 * 60_000);
+        await waitForFakeTimers(() => {
+          expect(events.some((event) => event.event.type === "turn_health" && event.event.turnId === "turn-1")).toBe(true);
+        });
+        const card = events.find((event) => event.event.type === "turn_health")?.event;
+        expect(card).toMatchObject({ reason: "runtime_state_unknown", supportedActions: expect.arrayContaining(["restart_resume", "wait"]) });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("waits on open work, then warns without killing a silent Codex turn", async () => {
       vi.useFakeTimers();
       try {
         const events: AgentChatEventEnvelope[] = [];

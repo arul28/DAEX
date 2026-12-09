@@ -149,6 +149,196 @@ const WRITING_OPTIONS = /^(--ou|--pre|-o)/;
 const SORT_WRITING_OPTIONS = /^(-[A-Za-z]*o|--o|--co)/;
 /** `find` options that write, delete or run something. */
 const FIND_WRITING_OPTIONS = /^-(delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls)$/;
+/**
+ * A read that walks folders and opens the files it finds reaches DAEX's data
+ * folder (`.daex/secrets`) from any root above it, though no argument names
+ * it: `grep -r token .` from the main checkout, or `grep -r token ../..` from a
+ * lane. The literal-path guard cannot see that (nor where a `cd` before it
+ * moved the working folder), so these reads are refused (ADE-308) unless the
+ * walk itself skips the data folder: `grep -r` with `--exclude-dir` for both
+ * `.daex` and `.ade` (or `.*`). `grep -R` follows links anywhere and is always
+ * refused. Reads that skip hidden folders stay allowed: `rg` without `--hidden`
+ * or a glob that matches the data folder, and `git grep` over tracked files.
+ * Listings (`ls -R`, `find`, `tree`) show names only, not contents.
+ * Long options are matched by any prefix the program accepts (`--recur`).
+ */
+const DATA_FOLDER_NAMES = [".daex", ".ade"] as const;
+const GREP_PROGRAMS: ReadonlySet<string> = new Set(["grep", "egrep", "fgrep"]);
+/**
+ * grep options whose value is the next word (or the rest of a short cluster).
+ * Long options with an optional value (`--color[=WHEN]`, `--context[=NUM]`)
+ * take it only after `=`, so they are not here.
+ */
+const GREP_VALUE_SHORT = new Set(["e", "f", "m", "A", "B", "C", "D", "d"]);
+const GREP_VALUE_LONG = ["regexp", "file", "max-count", "after-context", "before-context", "devices", "directories", "include", "exclude", "exclude-dir", "exclude-from", "label", "binary-files"];
+/** rg short options whose value is the next word (or the rest of the cluster). */
+const RG_VALUE_SHORT = new Set(["A", "B", "C", "d", "E", "e", "f", "g", "j", "M", "m", "r", "T", "t"]);
+/** PowerShell programs that list folders; a later `Select-String` in the pipe opens every file listed. */
+const POWERSHELL_LISTING_PROGRAMS: ReadonlySet<string> = new Set(["get-childitem", "gci", "ls", "dir", "childitem"]);
+const POWERSHELL_FILE_SEARCH_PROGRAMS: ReadonlySet<string> = new Set(["select-string", "sls"]);
+
+/** Whether `word` is `--<name>` or a prefix of it at least `min` letters long (`--recur`). */
+function longOptionMatches(word: string, name: string, min = 3): boolean {
+  const given = word.split("=")[0]!.slice(2);
+  return word.startsWith("--") && given.length >= min && name.startsWith(given);
+}
+
+/** Whether an `--exclude-dir` value skips a data folder name (`.daex`, `.*`, `{.daex,.ade}`). */
+function excludeDirSkips(value: string, name: string): boolean {
+  const options = /^\{(.*)\}$/.exec(value)?.[1]?.split(",") ?? [value];
+  return options.some((option) => option === name || option === ".*");
+}
+
+/**
+ * The arguments with grep's `--exclude-dir` values left out: naming the data
+ * folder there keeps a read out of it, so the literal-path guard must not
+ * refuse it.
+ */
+function withoutGrepExclusions(program: string, args: string[]): string[] {
+  if (!GREP_PROGRAMS.has(program)) return args;
+  const kept: string[] = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const word = args[i]!;
+    if (word === "--") {
+      kept.push(...args.slice(i));
+      break;
+    }
+    if (!word.startsWith("-") || word.length < 2) {
+      kept.push(word);
+      continue;
+    }
+    if (word.startsWith("--")) {
+      const valueName = GREP_VALUE_LONG.find((name) => longOptionMatches(word, name));
+      const takesNext = Boolean(valueName) && !word.includes("=");
+      if (valueName === "exclude-dir") {
+        if (takesNext) i += 1;
+        continue;
+      }
+      kept.push(word);
+      // Another option's value (`--regexp --exclude-dir`) is kept and judged.
+      if (takesNext && i + 1 < args.length) kept.push(args[++i]!);
+      continue;
+    }
+    kept.push(word);
+    // A short cluster whose last letter takes a value (`-e`, `-ve`): the next word is that value, not an option.
+    const valueAt = [...word.slice(1)].findIndex((letter) => GREP_VALUE_SHORT.has(letter));
+    if (valueAt === word.length - 2 && i + 1 < args.length) kept.push(args[++i]!);
+  }
+  return kept;
+}
+
+/** grep: recursive, without `--exclude-dir` for every data folder name, or following links (`-R`). */
+function grepRecursionReachesDataFolder(args: string[]): boolean {
+  let recursive = false;
+  const excluded: string[] = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const word = args[i]!;
+    if (word === "--") break;
+    if (word.startsWith("--")) {
+      // `-R` and `--dereference-recursive` follow links out of any folder.
+      if (longOptionMatches(word, "dereference-recursive")) return true;
+      if (longOptionMatches(word, "recursive")) recursive = true;
+      const valueName = GREP_VALUE_LONG.find((name) => longOptionMatches(word, name));
+      if (!valueName) continue;
+      const value = word.includes("=") ? word.slice(word.indexOf("=") + 1) : args[++i] ?? "";
+      if (valueName === "directories" && value && "recurse".startsWith(value)) recursive = true;
+      if (valueName === "exclude-dir") excluded.push(value);
+      continue;
+    }
+    if (word.startsWith("-") && word.length > 1) {
+      for (let j = 1; j < word.length; j += 1) {
+        const letter = word[j]!;
+        if (letter === "R") return true;
+        if (letter === "r") recursive = true;
+        if (!GREP_VALUE_SHORT.has(letter)) continue;
+        const value = j + 1 < word.length ? word.slice(j + 1) : args[++i] ?? "";
+        if (letter === "d" && value && "recurse".startsWith(value)) recursive = true;
+        break;
+      }
+    }
+  }
+  if (!recursive) return false;
+  return !DATA_FOLDER_NAMES.every((name) => excluded.some((value) => excludeDirSkips(value, name)));
+}
+
+/** An rg glob (shell-style) as a regular expression; null when it cannot be read. */
+function rgGlobRegExp(glob: string, ignoreCase: boolean): RegExp | null {
+  let source = "";
+  for (let i = 0; i < glob.length; i += 1) {
+    const char = glob[i]!;
+    if (char === "*") {
+      if (glob[i + 1] === "*") {
+        source += glob[i + 2] === "/" ? "(?:.*/)?" : ".*";
+        i += glob[i + 2] === "/" ? 2 : 1;
+      } else source += "[^/]*";
+    } else if (char === "?") source += "[^/]";
+    else if (char === "[") {
+      const close = glob.indexOf("]", i + 1);
+      if (close < 0) return null;
+      source += `[${glob.slice(i + 1, close).replace(/^!/, "^").replace(/\\/g, "\\\\")}]`;
+      i = close;
+    } else if (char === "{") {
+      const close = glob.indexOf("}", i + 1);
+      if (close < 0) return null;
+      source += `(?:${glob.slice(i + 1, close).split(",").map((part) => part.replace(/[.+^$()|\\]/g, "\\$&").replace(/\*/g, "[^/]*").replace(/\?/g, "[^/]")).join("|")})`;
+      i = close;
+    } else source += char.replace(/[.+^$()|\\]/g, "\\$&");
+  }
+  try {
+    // A glob with no `/` matches a name anywhere; one with a `/` matches the path.
+    return new RegExp(glob.includes("/") ? `^(?:.*/)?${source}$` : `^${source}$`, ignoreCase ? "i" : "");
+  } catch {
+    return null;
+  }
+}
+
+/** Whether an rg glob admits the data folder (`*`, `**`, `?*`): rg then walks into it, hidden or not. */
+function rgGlobAdmitsDataFolder(glob: string, ignoreCase: boolean): boolean {
+  if (glob.startsWith("!")) return false;
+  const pattern = rgGlobRegExp(glob, ignoreCase);
+  if (!pattern) return true;
+  return DATA_FOLDER_NAMES.some((name) => pattern.test(name) || pattern.test(`${name}/secrets`) || pattern.test(`a/${name}`));
+}
+
+/** rg: hidden folders searched (`--hidden`, `-.`, `-uu`), or a glob that admits the data folder. */
+function rgRecursionReachesDataFolder(args: string[]): boolean {
+  let unrestricted = 0;
+  for (let i = 0; i < args.length; i += 1) {
+    const word = args[i]!;
+    if (word === "--") break;
+    if (word.startsWith("--")) {
+      if (longOptionMatches(word, "hidden") || longOptionMatches(word, "unrestricted")) return true;
+      if (longOptionMatches(word, "glob", 4) || longOptionMatches(word, "iglob", 4)) {
+        const value = word.includes("=") ? word.slice(word.indexOf("=") + 1) : args[++i] ?? "";
+        if (rgGlobAdmitsDataFolder(value, word.startsWith("--i"))) return true;
+      }
+      continue;
+    }
+    if (!word.startsWith("-") || word.length < 2) continue;
+    for (let j = 1; j < word.length; j += 1) {
+      const letter = word[j]!;
+      if (letter === ".") return true;
+      if (letter === "u") unrestricted += 1;
+      if (!RG_VALUE_SHORT.has(letter)) continue;
+      const value = j + 1 < word.length ? word.slice(j + 1) : args[++i] ?? "";
+      if (letter === "g" && rgGlobAdmitsDataFolder(value, false)) return true;
+      break;
+    }
+  }
+  return unrestricted >= 2;
+}
+
+function recursiveReadReachesDataFolder(program: string, args: string[]): boolean {
+  if (GREP_PROGRAMS.has(program)) return grepRecursionReachesDataFolder(args);
+  if (program === "rg") return rgRecursionReachesDataFolder(args);
+  return false;
+}
+
+/** `git grep` options that search files git does not track, ignored ones too (any accepted prefix). */
+function gitGrepSearchesUntracked(args: string[]): boolean {
+  return args.some((word) => longOptionMatches(word, "no-index", 4) || longOptionMatches(word, "no-exclude-standard", 4));
+}
+
 /** Null-device targets a redirection may name. */
 const NULL_TARGETS: Readonly<Record<ReadOnlyShellDialect, ReadonlySet<string>>> = {
   bash: new Set(["/dev/null"]),
@@ -420,6 +610,7 @@ function gitCommandIsReadOnly(args: string[]): boolean {
   }
   if (rest.some((word) => GIT_RUNNING_OPTIONS.test(word))) return false;
   const sub = rest[0] ?? "";
+  if (sub === "grep" && gitGrepSearchesUntracked(rest.slice(1))) return false;
   if (READ_ONLY_GIT.has(sub)) return true;
   const firstWords = GIT_READ_ONLY_FIRST_WORD[sub];
   if (firstWords && !firstWords.has(rest[1] ?? "")) return false;
@@ -446,7 +637,8 @@ function segmentIsReadOnly(words: Segment, dialect: ReadOnlyShellDialect, option
   if (args.some((word) => PROGRAM_RUNNING_OPTIONS.test(word))) return false;
   // ADE's own folder holds the project's secrets; a read that names it, or a
   // path through it (`grep -r . ./.ade`), is refused rather than judged.
-  if (args.some(namesAdeData)) return false;
+  if (withoutGrepExclusions(program, args).some(namesAdeData)) return false;
+  if (recursiveReadReachesDataFolder(program, args)) return false;
   if (dialect === "powershell" && !POWERSHELL_NATIVE_PROGRAMS.has(program) && args.some(mayNamePowerShellProviderPath)) return false;
   if (dialect === "powershell" && words.piped && !POWERSHELL_NATIVE_PROGRAMS.has(program) && !POWERSHELL_PIPE_TARGETS.has(program)) return false;
   if (program === "ade") return !args.some((word) => WRITING_OPTIONS.test(word)) && adeCommandIsReadOnly(args);
@@ -470,7 +662,23 @@ export function shellCommandIsReadOnly(
   if (typeof command !== "string" || !command.trim()) return false;
   const segments = splitCommand(command, dialect);
   if (!segments || segments.length === 0) return false;
+  if (dialect === "powershell" && listingPipedIntoFileSearch(segments)) return false;
   return segments.every((words) => segmentIsReadOnly(words, dialect, options));
+}
+
+/**
+ * `gci -Recurse | Select-String token`: the search opens every file the
+ * listing names, also through pass-through stages (`| select -First 5 | sls`).
+ */
+function listingPipedIntoFileSearch(segments: Segment[]): boolean {
+  let listed = false;
+  for (const words of segments) {
+    if (!words.piped) listed = false;
+    const program = programName(words[0]) ?? "";
+    if (listed && POWERSHELL_FILE_SEARCH_PROGRAMS.has(program)) return true;
+    if (POWERSHELL_LISTING_PROGRAMS.has(program)) listed = true;
+  }
+  return false;
 }
 
 /**

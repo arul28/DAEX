@@ -589,26 +589,35 @@ struct LaneCreateSheet: View {
       start = snapshot.defaults.start
       showsBranchList = snapshot.defaults.start.from == .branch
     }
-    do {
-      let loadedTemplates = try await syncService.fetchLaneTemplates()
+    // Templates are optional: load from the selected fleet machine independently
+    // so an optional template failure never skips loading branches or blocks Create.
+    if let loadedTemplates = try? await syncService.fetchLaneTemplates(
+      targetProjectId: target?.projectId,
+      targetProjectRootPath: target?.rootPath
+    ) {
       templates = loadedTemplates
       let defaultTemplateId: String?
       if let snapshot {
         defaultTemplateId = snapshot.defaults.templateId
       } else {
-        defaultTemplateId = try? await syncService.fetchDefaultLaneTemplateId()
+        defaultTemplateId = try? await syncService.fetchDefaultLaneTemplateId(
+          targetProjectId: target?.projectId,
+          targetProjectRootPath: target?.rootPath
+        )
       }
       if let defaultTemplateId, loadedTemplates.contains(where: { $0.id == defaultTemplateId }) {
         selectedTemplateId = defaultTemplateId
       } else {
         selectedTemplateId = nil
       }
-      if let branchListLaneId {
+    }
+    if let branchListLaneId {
+      do {
         branches = try await syncService.listBranches(laneId: branchListLaneId)
+      } catch {
+        ADEHaptics.error()
+        errorMessage = error.localizedDescription
       }
-    } catch {
-      ADEHaptics.error()
-      errorMessage = error.localizedDescription
     }
   }
 

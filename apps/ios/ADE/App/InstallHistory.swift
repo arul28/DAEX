@@ -16,10 +16,16 @@ enum InstallHistory {
   /// (a launch before the first unlock, when defaults read empty as well):
   /// that launch can decide nothing, and a later one does.
   static func ranBefore(_ defaults: UserDefaults = .standard, keychain: KeychainService = KeychainService()) -> Bool? {
+    // Returning launches already have a device id in UserDefaults; answering
+    // from defaults avoids a synchronous Keychain IPC during `ADEApp.init`
+    // (`ADE-IOS-3D`) while still falling back to the Keychain on reinstalls.
+    if let saved = defaults.string(forKey: deviceIdKey), !saved.isEmpty {
+      return true
+    }
     switch keychain.readDeviceId() {
     case .failed: return nil
     case .value: return true
-    case .absent: return defaults.string(forKey: deviceIdKey) != nil
+    case .absent: return false
     }
   }
 }

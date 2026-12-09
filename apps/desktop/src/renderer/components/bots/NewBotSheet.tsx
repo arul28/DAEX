@@ -26,6 +26,7 @@ import { botLookTintVar } from "./botTheme";
 import { useBotProjectOptions } from "./botProjectOptions";
 import { useBotWhereOptions } from "./botWhereOptions";
 import { BotBrainPicker, useBotHomeModelOptions } from "./BotBrainPicker";
+import "./botPill.css";
 
 /**
  * Making a scout: a name, a look (from the name until the person picks one),

@@ -115,7 +115,9 @@ function start(): void {
     return;
   }
   const early = (window as Window & { __daexSiteOffer?: Promise<unknown> }).__daexSiteOffer;
-  const answer: Promise<unknown> = early ?? fetch(`${ACCOUNT_DIRECTORY}${CLOUD_PUBLIC_PRICING_PATH}`, { credentials: "omit" }).then((response) => (response.ok ? response.json() : null));
+  const answer: Promise<unknown> = (
+    early ?? fetch(`${ACCOUNT_DIRECTORY}${CLOUD_PUBLIC_PRICING_PATH}`, { credentials: "omit" }).then((response) => (response.ok ? response.json() : null))
+  ).catch(() => null);
   const giveUp = new Promise<null>((resolve) => window.setTimeout(() => resolve(null), GIVE_UP_MS));
   window.setTimeout(() => {
     if (!state.settled) update({ settled: true });

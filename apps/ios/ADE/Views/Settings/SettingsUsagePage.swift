@@ -1,4 +1,7 @@
+import os
 import SwiftUI
+
+private let settingsUsageLog = Logger(subsystem: "com.ade.ios", category: "SettingsUsage")
 
 /// The single Usage page — one scroll, no tab split between "limits" and
 /// "activity". Mirrors the desktop composition exactly:
@@ -195,6 +198,11 @@ struct SettingsUsagePage: View {
   @State private var billing: MobileAdeUsageCostBreakdownTotals?
   @State private var ledgerAvailable = false
   @State private var breakdownFailed = false
+  @State private var topSessionsProvider = "all"
+  @State private var topSessions: MobileAdeTurnUsageLedgerSummary?
+  @State private var topSessionsLoading = false
+  @State private var topSessionsFailed = false
+  @State private var topSessionsReloadTick = 0
 
   init(syncService: SyncService) {
     self.syncService = syncService
@@ -213,15 +221,16 @@ struct SettingsUsagePage: View {
   var body: some View {
     ScrollView {
       LazyVStack(alignment: .leading, spacing: 14) {
-        if let subtitle = SettingsRoute.usage.subtitle {
-          ADESettingsPageIntro(text: subtitle)
-        }
         rangeControl
         costBand
         chartBand
         limitsBand
+        spendCapsBand
         metricStrip
         breakdownBand
+        if syncService.canReadTurnUsageSummary {
+          topSessionsBand
+        }
         if let error = store.statsErrorMessage ?? store.errorMessage {
           ADESettingsNotice(message: error, tone: .warn)
         }
@@ -278,6 +287,35 @@ struct SettingsUsagePage: View {
         breakdownFailed = true
       }
     }
+    .task(id: "\(syncService.connectionState.rawValue):\(syncService.canReadTurnUsageSummary):\(rangeRaw):\(activeTopSessionsProvider):\(topSessionsReloadTick)") {
+      guard syncService.canReadTurnUsageSummary else {
+        topSessions = nil
+        topSessionsLoading = false
+        topSessionsFailed = false
+        return
+      }
+      topSessionsLoading = true
+      topSessionsFailed = false
+      let window = turnUsageWindow(for: rangeRaw)
+      do {
+        let fetched = try await syncService.fetchTurnUsageSummary(
+          days: window.days,
+          sinceMs: window.sinceMs,
+          groupBy: "session",
+          provider: activeTopSessionsProvider == "all" ? nil : activeTopSessionsProvider,
+          limit: 10
+        )
+        guard !Task.isCancelled else { return }
+        topSessions = fetched
+        topSessionsFailed = false
+      } catch {
+        if Task.isCancelled || error is CancellationError { return }
+        settingsUsageLog.error("Failed to fetch top sessions usage summary: \(error.localizedDescription, privacy: .public)")
+        topSessions = nil
+        topSessionsFailed = true
+      }
+      topSessionsLoading = false
+    }
     .refreshable { await refresh() }
     .sheet(isPresented: $estimationSheetPresented) {
       SettingsUsageEstimationSheet(providers: model.providers, ratesNote: model.ratesNote)
@@ -288,6 +326,30 @@ struct SettingsUsagePage: View {
   private func refresh() async {
     await store.load(using: syncService, refresh: true)
     await store.loadStats(range: rangeRaw, using: syncService, force: true)
+    topSessionsReloadTick += 1
+  }
+
+  private var topSessionProviderOptions: [(value: String, title: String)] {
+    let used = model.providers
+      .filter { $0.totalTokens > 0 }
+      .sorted { $0.totalTokens > $1.totalTokens }
+      .prefix(3)
+      .map { (value: $0.id, title: $0.label) }
+    return [(value: "all", title: "All")] + used
+  }
+
+  private var activeTopSessionsProvider: String {
+    topSessionProviderOptions.contains { $0.value == topSessionsProvider } ? topSessionsProvider : "all"
+  }
+
+  private func turnUsageWindow(for preset: String) -> (days: Int?, sinceMs: Int?) {
+    if preset == "today" {
+      let startOfDay = Calendar.current.startOfDay(for: Date())
+      return (nil, Int(startOfDay.timeIntervalSince1970 * 1000))
+    }
+    if preset == "7d" { return (7, nil) }
+    if preset == "30d" { return (30, nil) }
+    return (90, nil)
   }
 
   // MARK: Range
@@ -431,6 +493,44 @@ struct SettingsUsagePage: View {
     return ordered
   }
 
+  // MARK: Spend caps
+
+  /// The other half of what the desktop says this page is: "what you use and
+  /// spend, and the most agents may spend". The cap itself follows the
+  /// account, so it is reachable from here whether or not a project is open —
+  /// the sidebar's Project group is not, and used to be the only way in.
+  private var spendCapsBand: some View {
+    // One row, flush, so the card's own surface is the row's: an
+    // `ADESettingsRows` panel in here would draw a second card inside this one.
+    ADEKitCard(title: "Spend caps", symbol: SettingsRoute.agents.symbol, flush: true) {
+      NavigationLink {
+        SettingsAgentsPage(syncService: syncService)
+      } label: {
+        HStack(spacing: 12) {
+          ADESettingsIconTile(symbol: "dollarsign.circle", tint: .green, size: 28)
+          VStack(alignment: .leading, spacing: 2) {
+            Text("Spend caps")
+              .font(.system(size: 15))
+              .foregroundStyle(ADEColor.textPrimary)
+            Text("Warn or stop agents at a daily, weekly, or window limit.")
+              .font(.system(size: 12.5))
+              .foregroundStyle(ADEColor.textSecondary)
+              .fixedSize(horizontal: false, vertical: true)
+          }
+          .layoutPriority(1)
+          Spacer(minLength: 8)
+          ADESettingsChevron()
+        }
+        .padding(.horizontal, ADEKit.inset)
+        .padding(.bottom, 12)
+        .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(ADEKitRowButtonStyle())
+      .accessibilityElement(children: .combine)
+    }
+  }
+
   // MARK: Metric strip
 
   private var metricStrip: some View {
@@ -566,6 +666,144 @@ struct SettingsUsagePage: View {
     } else {
       ProgressView().frame(maxWidth: .infinity)
     }
+  }
+
+  // MARK: Top sessions
+
+  private var topSessionsBand: some View {
+    let options = topSessionProviderOptions
+    let rows = topSessions?.available == true ? (topSessions?.rows ?? []) : []
+    let elsewhere = topSessions?.machines.first { !$0.isLocal && $0.shareOfTokens >= 0.5 }
+    let providerName = activeTopSessionsProvider == "all"
+      ? "usage"
+      : "\(providerLabel(activeTopSessionsProvider)) usage"
+    return ADEKitCard(
+      title: "Top sessions",
+      symbol: "flame",
+      hint: "Chats, scouts, subagents and automations on \(syncService.machineDisplayName)"
+    ) {
+      VStack(alignment: .leading, spacing: 12) {
+        if options.count > 1 {
+          ADEKitSegmented(
+            selection: Binding(
+              get: { activeTopSessionsProvider },
+              set: { topSessionsProvider = $0 }
+            ),
+            options: options
+          )
+          .accessibilityLabel("Top sessions provider")
+        }
+
+        if let elsewhere {
+          Text("Most \(providerName) in this range ran on \(elsewhere.machineName) (\(adeTurnUsageShare(elsewhere.shareOfTokens))). The chats below are \(syncService.machineDisplayName)'s.")
+            .font(.system(size: 12))
+            .foregroundStyle(ADEColor.textMuted)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+
+        if topSessionsLoading && rows.isEmpty {
+          ProgressView().frame(maxWidth: .infinity)
+        } else if topSessionsFailed {
+          Text("Couldn't load top sessions.")
+            .font(ADEUsageType.detailFont())
+            .foregroundStyle(ADEColor.textSecondary)
+        } else if let topSessions, !topSessions.available {
+          Text("This host does not keep a per-turn ledger.")
+            .font(ADEUsageType.detailFont())
+            .foregroundStyle(ADEColor.textSecondary)
+        } else if rows.isEmpty {
+          Text("No \(Brand.name) chat turns in this range.")
+            .font(ADEUsageType.detailFont())
+            .foregroundStyle(ADEColor.textSecondary)
+        } else {
+          VStack(spacing: 0) {
+            ForEach(rows) { row in
+              SettingsUsageTopSessionRowView(row: row)
+            }
+          }
+          if rangeRaw == "year" || rangeRaw == "all" {
+            Text("The per-turn ledger keeps the last three months.")
+              .font(.system(size: 12))
+              .foregroundStyle(ADEColor.textMuted)
+          }
+        }
+      }
+    }
+  }
+}
+
+private func adeTurnUsageShare(_ share: Double?) -> String {
+  guard let share, share.isFinite, share > 0 else { return "0%" }
+  let pct = Int((share * 100).rounded())
+  if pct < 1 { return "<1%" }
+  return "\(min(100, pct))%"
+}
+
+struct SettingsUsageTopSessionRowView: View {
+  let row: MobileAdeTurnUsageSummaryRow
+
+  private var detailLine: String {
+    var parts: [String] = []
+    if row.longContextTurns > 0 {
+      parts.append("\(row.turns) turns · \(row.longContextTurns) long")
+    } else {
+      parts.append(row.turns == 1 ? "1 turn" : "\(row.turns) turns")
+    }
+    if let model = row.model, !model.isEmpty {
+      parts.append(model)
+    }
+    return parts.joined(separator: " · ")
+  }
+
+  var body: some View {
+    HStack(alignment: .center, spacing: 10) {
+      if let assetName = providerAssetName(row.provider) {
+        ADEProviderMark(assetName: assetName, size: 15)
+      }
+      VStack(alignment: .leading, spacing: 3) {
+        HStack(spacing: 5) {
+          Text(row.displayTitle)
+            .font(.system(size: 14, weight: .medium))
+            .foregroundStyle(ADEColor.textPrimary)
+            .lineLimit(1)
+          if row.identityKey == "cto" {
+            ADEKitTag(text: "CTO", keepsCase: true)
+          }
+          if row.isSubagent {
+            ADEKitTag(text: "Subagent")
+          }
+          if row.surface == "automation" {
+            ADEKitTag(text: "Automation")
+          }
+          if row.isLongContextHeavy {
+            ADEKitTag(text: "2× ctx", tone: .warn, keepsCase: true)
+          }
+        }
+        Text(detailLine)
+          .font(.system(size: 12))
+          .foregroundStyle(ADEColor.textMuted)
+          .lineLimit(1)
+      }
+      Spacer(minLength: 8)
+      VStack(alignment: .trailing, spacing: 2) {
+        HStack(spacing: 6) {
+          Text(adeTurnUsageShare(row.shareOfTokens))
+            .font(.adeMono(11.5))
+            .foregroundStyle(ADEColor.textMuted)
+          Text(adeUsageCompact(row.totalTokens))
+            .font(.adeMono(13, weight: .medium))
+            .foregroundStyle(ADEColor.textPrimary)
+        }
+        if row.pricedTurns > 0 {
+          Text(adeUsageCost(row.apiEquivalentUsd))
+            .font(.adeMono(11))
+            .foregroundStyle(ADEColor.textMuted)
+        }
+      }
+    }
+    .frame(minHeight: 48)
+    .contentShape(Rectangle())
+    .accessibilityElement(children: .combine)
   }
 }
 

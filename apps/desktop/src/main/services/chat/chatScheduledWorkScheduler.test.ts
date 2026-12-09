@@ -1718,3 +1718,97 @@ describe("a cron's check", () => {
     scheduler.dispose();
   });
 });
+
+/**
+ * Runaway protection: a forgotten sub-5-minute loop eventually auto-pauses
+ * after the unattended cap (and stays stopped across a restart) until a person
+ * answers, while Run now always goes through.
+ */
+describe("unattended scheduled-work runaway cap", () => {
+  const twoMinuteCron = (): ChatScheduledWorkRecord => wakeup({
+    id: "cron-loop",
+    kind: "cron",
+    cron: "*/2 * * * *",
+    fireAt: START + 2 * 60_000,
+    durable: true,
+  });
+
+  it("pauses a forgotten rapid loop at the cap, keeps it paused after a restart, and a reply lifts it", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(START);
+    let state: ChatScheduledWorkState | null = storedState([twoMinuteCron()]);
+    const fire = createFireMock();
+    const options = {
+      loadState: () => cloneState(state),
+      saveState: (next: ChatScheduledWorkState) => { state = structuredClone(next); },
+      isGlobalPaused: () => false,
+      sessionState: () => "active" as const,
+      fire,
+    };
+    const scheduler = createChatScheduledWorkScheduler(options);
+    await scheduler.start();
+    await vi.advanceTimersByTimeAsync(3 * 60 * 60_000);
+
+    expect(fire).toHaveBeenCalledTimes(60);
+    expect(requireState(state).schedules[0]).toEqual(expect.objectContaining({
+      status: "paused",
+      pausedFlag: true,
+      autoPauseReason: "unattended_cap",
+      outcomeSummary: "Paused after consecutive unattended runs; resume or reply to continue",
+    }));
+    // Run now is a person: it always goes through, and starts the streak over.
+    await expect(scheduler.runNow("cron-loop")).resolves.toEqual({ fired: true });
+    expect(fire).toHaveBeenCalledTimes(61);
+    scheduler.dispose();
+
+    // A restart neither un-pauses the row nor hands the chat a fresh budget.
+    const restarted = createChatScheduledWorkScheduler(options);
+    await restarted.start();
+    await vi.advanceTimersByTimeAsync(60 * 60_000);
+    expect(fire).toHaveBeenCalledTimes(61);
+
+    await restarted.noteHumanActivity("session-1");
+    expect(restarted.list()[0]).toEqual(expect.objectContaining({ status: "scheduled", pausedFlag: false }));
+    expect(restarted.list()[0]?.autoPauseReason).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(2 * 60_000);
+    expect(fire).toHaveBeenCalledTimes(62);
+    restarted.dispose();
+  });
+
+  it("auto-pauses a native Claude cron at the unattended runaway cap and requests native provider cancellation", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(START);
+    let state: ChatScheduledWorkState | null = storedState([
+      wakeup({
+        ...twoMinuteCron(),
+        id: "native-1",
+        provider: "claude",
+        providerScheduleId: "native-1",
+        fireAt: START + 500,
+      }),
+    ]);
+    state.unattended = { "session-1": { fires: 59, rapidFires: 59, lastFiredAt: START - 60_000, autoResumes: 0 } };
+    const onNativeCronAutoPaused = vi.fn();
+    const scheduler = createChatScheduledWorkScheduler({
+      loadState: () => cloneState(state),
+      saveState: (next) => { state = structuredClone(next); },
+      isGlobalPaused: () => false,
+      sessionState: () => "active",
+      onNativeCronAutoPaused,
+      fire: createFireMock(),
+    });
+    await scheduler.start();
+    const claimed = scheduler.claimNativeFire("session-1", "turn-1", "native-1");
+    expect(claimed?.id).toBe("native-1");
+    await vi.waitFor(() => expect(onNativeCronAutoPaused).toHaveBeenCalledTimes(1));
+    expect(requireState(state).schedules[0]).toEqual(expect.objectContaining({
+      status: "paused",
+      pausedFlag: true,
+      autoPauseReason: "unattended_cap",
+    }));
+    // If Claude's native cron fires again after auto-pause, claim rejects it and re-requests cancellation.
+    expect(scheduler.claimNativeFire("session-1", "turn-2", "native-1")).toBeNull();
+    await vi.waitFor(() => expect(onNativeCronAutoPaused).toHaveBeenCalledTimes(2));
+    scheduler.dispose();
+  });
+});

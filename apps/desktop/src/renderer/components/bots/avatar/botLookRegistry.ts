@@ -1,6 +1,6 @@
 import { ctoBotIdFor, ctoBotScopeFor, normalizeBotName } from "../../../../shared/botRegistry";
 import type { BotId, BotLook, BotRecord, BotSummary } from "../../../../shared/types/bots";
-import { useBot, writeBotPart } from "../../../state/botsStore";
+import { botsSnapshot, useBot, writeBotPart } from "../../../state/botsStore";
 
 /**
  * The account's scouts as the avatar needs them: each one's record (look,
@@ -39,25 +39,47 @@ export function useCtoBot(origin: string | null | undefined): BotSummary | null 
  * write puts the old record back and throws.
  */
 export async function writeBotLook(bot: BotSummary, look: BotLook): Promise<void> {
-  await writeBotPart({ part: "bot", botId: bot.id, value: botRecordOf(bot, { look }) });
+  const latest = latestBot(bot);
+  await writeBotPart({ part: "bot", botId: latest.id, value: botRecordOf(latest, { look }) });
+}
+
+/**
+ * The scout as the store holds it now. A registry write copies the whole
+ * record, and the store applies each write at once, so a write built from the
+ * store keeps a change another write made since the caller's last render.
+ */
+function latestBot(bot: BotSummary): BotSummary {
+  return botsSnapshot().byId.get(bot.id) ?? bot;
 }
 
 /** Saves a scout's name in its registry record: every client draws it from there. */
 export async function renameBot(bot: BotSummary, name: string): Promise<void> {
-  const trimmed = normalizeBotName(name);
-  if (!trimmed || trimmed === bot.name) return;
-  await writeBotPart({ part: "bot", botId: bot.id, value: botRecordOf(bot, { name: trimmed }) });
+  await updateBotRecord(bot, { name });
+}
+
+/** Writes a scout's name and/or personality to the registry; a no-op when neither changes. */
+export async function updateBotRecord(
+  bot: BotSummary,
+  change: { name?: string | null; personality?: BotRecord["personality"] | null },
+): Promise<void> {
+  const latest = latestBot(bot);
+  const name = change.name ? normalizeBotName(change.name) : "";
+  const nextName = name && name !== latest.name ? name : undefined;
+  const nextPersonality = change.personality && change.personality !== latest.personality ? change.personality : undefined;
+  if (!nextName && !nextPersonality) return;
+  await writeBotPart({ part: "bot", botId: latest.id, value: botRecordOf(latest, { name: nextName, personality: nextPersonality }) });
 }
 
 /** A scout's registry record, with a change. */
-export function botRecordOf(bot: BotSummary, change: Partial<Pick<BotRecord, "name" | "look" | "deletedAt">> = {}): BotRecord {
+export function botRecordOf(bot: BotSummary, change: Partial<Pick<BotRecord, "name" | "look" | "personality" | "deletedAt">> = {}): BotRecord {
+  const personality = change.personality ?? bot.personality;
   return {
     v: 1,
     id: bot.id,
     kind: bot.kind,
     name: change.name ?? bot.name,
     look: change.look ?? bot.look,
-    ...(bot.personality ? { personality: bot.personality } : {}),
+    ...(personality ? { personality } : {}),
     createdAt: bot.createdAt,
     createdBy: bot.createdBy,
     deletedAt: change.deletedAt !== undefined ? change.deletedAt : bot.deletedAt ?? null,

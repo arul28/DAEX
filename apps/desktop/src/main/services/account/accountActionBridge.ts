@@ -1,3 +1,4 @@
+import type { WhereScope } from "../../../shared/whereScope";
 import {
   createAccountStoreResultHelpers,
   type AccountStoreResult,
@@ -114,6 +115,8 @@ type CallOptions = AccountStoreWriteOptions & {
   refreshOwner?: string | null;
   /** The vault revision a write replaces; see `AccountVaultWriteOptions`. */
   expectedRevision?: string;
+  /** Computer sync scope for vault items (null clears restriction). */
+  where?: WhereScope | null;
 };
 
 function writeOptionsArg(callOptions: CallOptions): Record<string, unknown> | undefined {
@@ -126,6 +129,9 @@ function writeOptionsArg(callOptions: CallOptions): Record<string, unknown> | un
   }
   if (callOptions.expectedRevision !== undefined) {
     extra.expectedRevision = callOptions.expectedRevision;
+  }
+  if (callOptions.where !== undefined) {
+    extra.where = callOptions.where;
   }
   return Object.keys(extra).length > 0 ? extra : undefined;
 }
@@ -174,7 +180,7 @@ export function createAccountActionBridge<TRow>(options: AccountActionBridgeOpti
       }
       const raw = unwrap(await withDeadline(
         send,
-        action === "sync" ? ACCOUNT_ACTION_SYNC_TIMEOUT_MS : ACCOUNT_ACTION_TIMEOUT_MS,
+        action === "sync" || action === "setWhere" ? ACCOUNT_ACTION_SYNC_TIMEOUT_MS : ACCOUNT_ACTION_TIMEOUT_MS,
       ));
       if (callOptions.rejectFalse && raw === false) return rejected<T>();
       return { ok: true, value: decode(raw) };

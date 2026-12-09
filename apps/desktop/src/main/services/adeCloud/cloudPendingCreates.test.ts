@@ -6,6 +6,7 @@ import { CloudProviderError } from "./cloudProvider";
 const createProvider = ({ fetch }: { fetch: (url: string, init?: RequestInit) => Promise<Response> }) =>
   createCloudServerProvider({ accessToken: async () => "account-token", baseUrl: () => "https://directory.invalid", account: "https://directory.invalid|account", fetch });
 import { createCloudMachine, type CloudMachineCreatorDeps } from "./cloudMachineCreator";
+import { wakeThroughTransition } from "./cloudInstanceOps";
 import { createCloudMachines } from "./cloudMachines";
 import {
   createCloudPendingCreateStore,
@@ -437,5 +438,36 @@ describe("a push on a Mac it just started", () => {
       expect(ran).toEqual([instanceId]);
       if (reads.length === 0) expect(reading).toBe(0);
     }
+  });
+
+  it("recovers slow wakes past the 15 s window via getInstance or one bounded follow-up retry", async () => {
+    let clock = 1_000_000;
+    let starts = 0;
+    const providerRunning = {
+      startInstance: async () => {
+        starts += 1;
+        clock += 120_000;
+        throw new CloudProviderError("timeout", "http_524", 524);
+      },
+      getInstance: async () => ({ id: "inst-1", status: "running", metadata: {} }),
+    } as never;
+    await wakeThroughTransition(providerRunning, "inst-1", () => clock, undefined, noWait);
+    expect(starts).toBe(1);
+
+    // Still sleeping on status check -> performs one bounded follow-up start attempt.
+    let retries = 0;
+    const providerRetry = {
+      startInstance: async () => {
+        retries += 1;
+        if (retries === 1) {
+          clock += 120_000;
+          throw new CloudProviderError("busy", "try_again", 503);
+        }
+        return "running";
+      },
+      getInstance: async () => ({ id: "inst-2", status: "sleeping", metadata: {} }),
+    } as never;
+    await wakeThroughTransition(providerRetry, "inst-2", () => clock, undefined, noWait);
+    expect(retries).toBe(2);
   });
 });

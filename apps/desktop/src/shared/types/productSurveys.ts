@@ -9,8 +9,16 @@
  * machine, so none of these calls take a runtime pin.
  */
 
+import {
+  CLOUD_SURVEY_REWARD_KEYS,
+  CLOUD_SURVEY_REWARD_MILLI,
+  CLOUD_SURVEY_REWARD_MIN_FEEDBACK_CHARS,
+  type CloudSurveyRewardReason,
+  type CloudSurveyRewardStatus,
+} from "../../../../account-directory/src/cloud/contract";
+
 /** The name prefixes ADE recognises, e.g. `[ade:pmf] Sean Ellis PMF`. */
-export const ADE_SURVEY_KEYS = ["pmf", "returning", "early"] as const;
+export const ADE_SURVEY_KEYS = CLOUD_SURVEY_REWARD_KEYS;
 export type AdeSurveyKey = (typeof ADE_SURVEY_KEYS)[number];
 
 /** The PostHog event names for a survey's life cycle (exact spelling matters). */
@@ -19,6 +27,11 @@ export type ProductSurveyEventName = (typeof PRODUCT_SURVEY_EVENTS)[number];
 
 /** Cap on one typed answer. Longer text is cut, never rejected. */
 export const SURVEY_RESPONSE_MAX_LENGTH = 2_000;
+
+/** Free DAEX Cloud hours awarded for a genuine completed in-app survey. */
+export const SURVEY_REWARD_HOURS = CLOUD_SURVEY_REWARD_MILLI / 1_000;
+/** Minimum characters of open feedback required to qualify for the cloud-hours reward. */
+export const SURVEY_REWARD_MIN_FEEDBACK_CHARS = CLOUD_SURVEY_REWARD_MIN_FEEDBACK_CHARS;
 
 type QuestionBase = {
   id: string;
@@ -62,7 +75,16 @@ export type ProductSurveyEventInput =
   | { kind: "dismissed"; surveyId: string; partiallyCompleted?: boolean; shownForMs?: number }
   | { kind: "sent"; surveyId: string; answers: Record<string, ProductSurveyAnswer>; shownForMs?: number };
 
-export type ProductSurveyEventResult = { accepted: boolean };
+export type ProductSurveyRewardOutcome = {
+  status: CloudSurveyRewardStatus | "unavailable";
+  hours: number;
+  reason?: CloudSurveyRewardReason;
+};
+
+export type ProductSurveyEventResult = {
+  accepted: boolean;
+  reward?: ProductSurveyRewardOutcome;
+};
 
 /** Desktop-only preload bridge. Absent on the hosted web client, which shows no surveys. */
 export type ProductSurveyBridge = {

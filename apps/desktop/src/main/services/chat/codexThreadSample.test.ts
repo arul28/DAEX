@@ -19,6 +19,7 @@ function harness(maxPromptBytes = 4_000) {
     effort: "low",
     maxPromptBytes,
     isCurrent: () => true,
+    contextTokens: 4_000 as number | null,
   };
   const sample = (overrides: Partial<Parameters<typeof sampler.sample>[0]> = {}) => sampler.sample({
     sessionId: "session-1",
@@ -30,7 +31,7 @@ function harness(maxPromptBytes = 4_000) {
     prepare: () => target,
     ...overrides,
   });
-  return { sample, request };
+  return { sample, request, target };
 }
 
 describe("codex thread sample", () => {
@@ -84,5 +85,23 @@ describe("codex thread sample", () => {
     // Another account has its own budget.
     expect((await sample({ turnId: "turn-4", accountKey: "account-3" })).kind).toBe("answered");
     expect(request).toHaveBeenCalledTimes(2);
+  });
+
+  it("never forks a large or unknown-size thread on the main model", async () => {
+    const { sample, request, target } = harness();
+    // A 450k-token chat: the helper's failure means no answer, not a main-model call.
+    target.contextTokens = 450_000;
+    expect((await sample()).kind).toBe("unsupported");
+    target.contextTokens = null;
+    expect((await sample({ turnId: "turn-2" })).kind).toBe("unsupported");
+    expect(request).not.toHaveBeenCalled();
+
+    // A small thread samples; a sample that billed past the ceiling stops the next
+    // one even while the caller's own reading is stale.
+    target.contextTokens = 4_000;
+    request.mockResolvedValueOnce({ text: "ok", inputTokens: 60_000, cachedInputTokens: 50_000, outputTokens: 5 });
+    expect(await sample({ turnId: "turn-3" })).toMatchObject({ kind: "answered", usage: { inputTokens: 60_000 } });
+    expect((await sample({ turnId: "turn-4" })).kind).toBe("unsupported");
+    expect(request).toHaveBeenCalledTimes(1);
   });
 });

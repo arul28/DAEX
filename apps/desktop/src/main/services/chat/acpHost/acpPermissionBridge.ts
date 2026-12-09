@@ -16,6 +16,14 @@
  * all, and with ids such as `enable-always-approve`. The bridge therefore
  * derives a kind from the option id and name when the wire omits it, so the
  * host always knows which option means "allow" and which means "reject".
+ *
+ * ## Mode switches are not answers
+ *
+ * A card answers this one call. An option that changes the agent's mode
+ * instead (Devin's "Yes, switch to bypass mode", `switch_bypass`) is dropped
+ * before any card, chooser or automatic answer sees it, and `select` refuses
+ * an id that was not offered, so no client, old or new, can pick it. Modes
+ * change in the mode picker.
  */
 
 import type { PendingInputOption, PendingInputRequest } from "../../../../shared/types";
@@ -26,6 +34,7 @@ import type {
   AcpToolCallUpdate,
 } from "./acpProtocolTypes";
 import { normalizeAcpPermissionRequest } from "./acpProtocolTypes";
+import { isModeSwitchOption } from "../../../../shared/providerOptionChooser";
 
 export type AcpNormalizedPermissionOption = {
   optionId: string;
@@ -106,6 +115,14 @@ function classifyPermissionOption(text: string): AcpPermissionOptionKind | null 
   if (!family) return null;
   if (family === "allow") return persistent ? "allow_always" : "allow_once";
   return persistent ? "reject_always" : "reject_once";
+}
+
+/**
+ * An option that switches the agent's mode rather than answering this call
+ * (Devin 3000.15's `switch_bypass`, "Yes, switch to bypass mode").
+ */
+export function isModeSwitchPermissionOption(option: Pick<AcpPermissionOption, "optionId" | "name">): boolean {
+  return isModeSwitchOption(option.optionId, option.name);
 }
 
 /** Derive a permission option kind when the agent did not send one. */
@@ -192,13 +209,21 @@ export function createAcpPermissionBridge(args: CreateAcpPermissionBridgeArgs): 
         }
         const requestId = nextId();
         open.set(requestId, { settle: resolve, fail: reject, settled: false });
+        const options = request.options.filter((option) => !isModeSwitchPermissionOption(option)).map(normalizePermissionOption);
+        const offered = new Set(options.map((option) => option.optionId));
         const pending: AcpPendingPermission = {
           requestId,
           sessionId: request.sessionId,
           toolCall: request.toolCall,
-          options: request.options.map(normalizePermissionOption),
+          options,
           turnId,
           select: (optionId: string) => {
+            // Only an offered option answers the agent: a mode switch, or any
+            // id the card never showed, fails closed as a cancel.
+            if (!offered.has(optionId)) {
+              settleWith(requestId, { outcome: { outcome: "cancelled" } }, "cancelled");
+              return;
+            }
             settleWith(requestId, { outcome: { outcome: "selected", optionId } }, "selected");
           },
           cancel: () => {

@@ -69,6 +69,9 @@ Source dev launches use the temp dev endpoint and the `ade-desktop-dev` Electron
 
    - Downloads the pinned agent CLIs this machine shows signs of using (a login file, a token, or the vendor CLI on the PATH) into the machine cache. This is not fatal: the brain retries on every `ade serve`, and other pins download on first use. ADE always runs its own pinned copies, never a CLI on the PATH.
    - Handles the account: a linked machine gets keep / switch / skip.
+   - Installs git when the machine has none (a project is a git clone, and a fresh Windows or server image often ships without it): winget on Windows (`--source winget`, up to 10 minutes), the package manager on Linux (`installLinuxPackages`, the lane screen's table); on macOS it checks `xcode-select -p` (never Apple's `git` shim, which opens a dialog) and with a terminal starts the Command Line Tools install, which a person accepts. A git that is present but cannot run is reported, not reinstalled.
+   - On Linux, sets up the lane screen: Xvfb, openbox, the accessibility bus, ffmpeg and Chromium, so the web app, the phone and agents can open apps on the machine at once ([Linux Desktop](../../docs/features/linux-desktop/README.md#setup)). With a terminal it asks for the sudo password once; with none it needs root or passwordless sudo.
+   - The git and lane screen steps never stop the rest of setup; one that does not finish is marked failed and leaves its command under "What's left".
    - Installs the desktop app (macOS `.zip` via `ditto`, Windows NSIS `/S` per-user), verified against the base64 SHA-512 in `latest-mac.yml` / `latest.yml` (`SHA256SUMS` covers only the runtime assets). The download resumes with a Range request, is skipped when that version is installed, and the app starts detached.
    - Ends with a check (brain reachable, machine linked) and a summary. A failed step prints its fix inline and under "What's left". Prompts read `/dev/tty` on POSIX; with no terminal both scripts pass `--no-prompt` and print the follow-up commands (`install.ps1 -NoPrompt` too). Re-run `ade setup` at any time.
 
@@ -134,6 +137,7 @@ ade brain stop                     # disable/unload the login service
 ade brain status --text            # endpoint, service, sync, project-host readiness
 ade brain status --scan-listeners  # plus a native port scan for an orphaned sync listener
 ade brain restart                  # re-exec after an app update
+ade update                         # update this machine: the open app installs its update, else the runtime; nothing newer = no restart
 ade brain update --text            # stage/apply the latest standalone brain and restart (macOS also moves the ADE app to that version)
 ade brain update status --text     # last headless update state
 ade brain repair-credentials       # fix a credential store the brain cannot read
@@ -334,6 +338,8 @@ ade tools ensure --text                           # fetch the pinned tools this 
 ade tools ensure --all --text                     # fetch every tool this build pins (well over 1 GB)
 ade tools ensure codex --text                     # one tool; an unknown name is a usage error listing the pinned set
 ade tools gc --dry-run --text                     # drop cached versions this build no longer pins (keeps the newest superseded one)
+ade providers accounts remove-login --provider claude --email them@example.com --text  # someone else's login on this computer: hidden, never used, still signed in
+ade providers accounts use-again --provider claude --text   # undo remove-login
 ade providers opencode accounts list --text       # OpenCode logins saved on this machine
 ade providers opencode accounts activate --id <id> --text
 ade providers opencode accounts rename --id <id> --label Work --text
@@ -569,9 +575,7 @@ The device and app commands have their own docs; `ade help <command>` lists ever
 | `ade browser …`, `ade work-tools …` | [Chat](../../docs/features/chat/README.md), [Computer use](../../docs/features/computer-use/README.md) |
 
 ```bash
-ade --socket update status --text
-ade --socket update check --text
-ade --socket update install --text
+ade update status --text                           # this machine's version and last update, and the open app's updater
 ade sync security status --text                    # machine sync security posture (require-DPoP)
 ade sync security require-dpop on                  # reject paired hellos from devices without a Secure Enclave key
 ade sync web --text                                # print the browser web-client pairing link + code (app.ade-app.dev)
@@ -610,6 +614,7 @@ ade usage stats --scope account --force --text     # skip the account fan-out ra
 ade usage stats --since 2026-08-01T00:00:00Z --until 2026-08-08T00:00:00Z --text
 ade usage turns --days 14 --text                   # per-turn ledger (action usage.getTurnUsageSummary): cost and cache by provider, account, model, plus quota burn rates
 ade usage turns --group-by provider --recent 20 --text  # group by provider (default provider_account_model); add this project's 20 newest turns
+ade usage turns --group-by session --provider codex --days 7 --limit 10 --text  # top chats/scouts/subagents/automations with 2x-context flags and cross-machine split (also accepts --account)
 ade router routes --provider codex --limit 20 --text  # rated routes (harness × model × effort) with score, cost, and who bills it
 ade router pick "fix the parser bug" --provider codex --model gpt-6-sol --kind light_edit --text  # dry-run the route the router would pick for one task
 ade router shadow --days 7 --text                     # what the shadow router would have changed for recent subagents (changes no turn)

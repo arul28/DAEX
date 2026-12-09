@@ -1,16 +1,132 @@
 /* Settings › Integrations › MCP servers, in the modern settings look. Layout only: every
    surface, colour and control here is the kit's or settingsModern.css's. */
 
-.ade-mcp-row {
+/* Compact account server list */
+.ade-mcp-list-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding-right: 12px;
+}
+.ade-mcp-list-row + .ade-mcp-list-row {
+  border-top: 1px solid color-mix(in srgb, var(--color-fg) 7%, transparent);
+}
+.ade-mcp-list-hit {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  padding: 11px 4px 11px 14px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background 120ms ease;
+}
+.ade-mcp-list-hit:hover {
+  background: color-mix(in srgb, var(--color-fg) 4%, transparent);
+}
+.ade-mcp-list-hit:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: -2px;
+}
+.ade-mcp-list-icon {
+  flex: none;
+  border-radius: 8px;
+}
+.ade-mcp-list-text {
+  flex: 1 1 auto;
+  min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  min-width: 0;
-  padding: 14px;
+  gap: 2px;
 }
-.ade-mcp-row + .ade-mcp-row { border-top: 1px solid color-mix(in srgb, var(--color-fg) 7%, transparent); }
-.ade-mcp-row[data-state="off"] .ade-mcp-name,
-.ade-mcp-row[data-state="off"] .ade-mcp-target { opacity: 0.6; }
+.ade-mcp-list-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.ade-mcp-list-sub {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--color-muted-fg);
+}
+.ade-mcp-list-status {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--color-muted-fg);
+  white-space: nowrap;
+}
+.ade-mcp-list-status[data-tone="ok"] { color: var(--color-success, #22c55e); }
+.ade-mcp-list-status[data-tone="warn"] { color: var(--color-warning, #f59e0b); }
+.ade-mcp-list-caret {
+  flex: none;
+  color: var(--color-muted-fg);
+  opacity: 0.55;
+  transition: transform 120ms ease, opacity 120ms ease;
+}
+.ade-mcp-list-row:hover .ade-mcp-list-caret {
+  opacity: 0.9;
+  transform: translateX(1px);
+}
+.ade-mcp-list-open-caret {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  cursor: pointer;
+}
+.ade-mcp-list-signin {
+  flex: none;
+}
+.ade-mcp-hero-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.ade-mcp-hero-heading h2 {
+  margin: 0;
+}
+.ade-mcp-list-row[data-state="off"] .ade-mcp-list-icon,
+.ade-mcp-list-row[data-state="off"] .ade-mcp-name,
+.ade-mcp-list-row[data-state="off"] .ade-mcp-list-sub {
+  opacity: 0.58;
+}
+
+/* Found on this computer rows */
+.ade-mcp-found-row {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 12px 14px;
+}
+.ade-mcp-found-row + .ade-mcp-found-row {
+  border-top: 1px solid color-mix(in srgb, var(--color-fg) 7%, transparent);
+}
+.ade-mcp-found-main {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
 
 .ade-mcp-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .ade-mcp-name {
@@ -22,7 +138,7 @@
   font-weight: 500;
   color: var(--color-fg);
 }
-.ade-mcp-head-end { display: flex; align-items: center; gap: 4px; margin-left: auto; flex: none; }
+.ade-mcp-head-end { display: flex; align-items: center; gap: 8px; margin-left: auto; flex: none; }
 .ade-mcp-target {
   min-width: 0;
   overflow: hidden;
@@ -32,17 +148,19 @@
   font-size: 11.5px;
   color: var(--color-muted-fg);
 }
+.ade-mcp-hero-target {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .ade-mcp-from { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--color-muted-fg); flex: none; }
 
-/* The three places a server can be switched off, side by side. */
-.ade-mcp-levels { display: flex; flex-wrap: wrap; gap: 8px 22px; }
-.ade-mcp-level { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; color: var(--kit-text-2); }
-/* A switch that cannot be used right now: the shared toggle already halves its
-   own opacity, and dimming the pair takes the label with it. */
-.ade-mcp-level[data-disabled="true"] { opacity: 0.55; cursor: not-allowed; }
-
 .ade-mcp-secret { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.ade-mcp-secret > .ade-modern-field { flex: 1 1 160px; }
+.ade-mcp-secret > .ade-modern-field,
+.ade-mcp-secret > .kit-input { flex: 1 1 160px; }
+.ade-mcp-inline-actions { display: inline-flex; align-items: center; gap: 6px; }
 
 .ade-mcp-empty {
   padding: 14px;
@@ -52,6 +170,144 @@
   font-size: 12.5px;
   line-height: 1.45;
   color: var(--color-muted-fg);
+}
+
+/* Provider-style "Use it on" computer tiles (mirrors computerSignIns.css) */
+.ade-mcp-useon {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.ade-mcp-useon-card {
+  padding: 14px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--kit-panel-edge);
+  background: var(--kit-panel-bg);
+}
+.ade-mcp-useon-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+.ade-mcp-useon-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--color-fg);
+}
+.ade-mcp-useon-meta {
+  font-size: 11.5px;
+  color: var(--color-muted-fg);
+  white-space: nowrap;
+}
+.ade-mcp-useon-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+@media (max-width: 460px) {
+  .ade-mcp-useon-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.ade-mcp-tile {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--color-border);
+  border-radius: 10px;
+  background: transparent;
+  color: var(--color-fg);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+.ade-mcp-tile:disabled { cursor: default; opacity: 0.6; }
+.ade-mcp-tile:not(:disabled):hover {
+  background: var(--kit-hover, color-mix(in srgb, var(--color-fg) 4%, transparent));
+}
+.ade-mcp-tile[data-checked="true"] {
+  border-color: color-mix(in srgb, var(--color-accent) 45%, var(--color-border));
+  background: color-mix(in srgb, var(--color-accent) 6%, transparent);
+}
+.ade-mcp-tile:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 1px;
+}
+.ade-mcp-tile-icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+}
+.ade-mcp-tile-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.ade-mcp-tile-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--color-fg);
+}
+.ade-mcp-tile-sub {
+  font-size: 11px;
+  color: var(--color-muted-fg);
+}
+.ade-mcp-tile-check {
+  flex: none;
+  width: 17px;
+  height: 17px;
+  border-radius: 5px;
+  border: 1.5px solid color-mix(in srgb, var(--color-fg) 24%, transparent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--color-accent-fg, #0b0d12);
+  transition: background 120ms ease, border-color 120ms ease;
+}
+.ade-mcp-tile-check[data-on="true"] {
+  background: var(--color-accent);
+  border-color: var(--color-accent);
+}
+.ade-mcp-useon-hint {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--color-muted-fg);
+}
+.ade-mcp-useon-hint[data-warn="true"] {
+  color: var(--color-warning, #f59e0b);
+}
+
+.ade-mcp-dialog-scope {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 4px;
+  border-top: 1px solid color-mix(in srgb, var(--color-fg) 8%, transparent);
+}
+.ade-mcp-import-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--kit-panel-edge);
+  background: var(--kit-panel-bg);
 }
 
 /* The add / edit form. */
@@ -87,4 +343,26 @@
 .ade-mcp-head-actions .ade-ix-search {
   width: 200px;
   margin-left: 0;
+}
+
+@media (max-width: 560px) {
+  .ade-mcp-head-actions {
+    width: 100%;
+    flex-wrap: wrap;
+  }
+  .ade-mcp-head-actions .ade-ix-search {
+    flex: 1 1 160px;
+    width: auto;
+    min-width: 0;
+  }
+  .ade-mcp-list-hit {
+    padding: 10px 4px 10px 12px;
+    gap: 10px;
+  }
+  .ade-mcp-list-status {
+    font-size: 11px;
+  }
+  .ade-mcp-pair {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }

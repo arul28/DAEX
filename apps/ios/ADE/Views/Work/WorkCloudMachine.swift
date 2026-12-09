@@ -187,12 +187,15 @@ struct CloudLaneComputerWords: Hashable {
   var unavailable: String? = nil
   /// A Linux computer going to sleep (`stopping`): no wake until it rests.
   var stopping = false
+  /// A Linux computer updating its image (including on wake).
+  var updating = false
 
-  init(macPhase: CloudMacPhase? = nil, macSentence: String? = nil, unavailable: String? = nil, stopping: Bool = false) {
+  init(macPhase: CloudMacPhase? = nil, macSentence: String? = nil, unavailable: String? = nil, stopping: Bool = false, updating: Bool = false) {
     self.macPhase = macPhase
     self.macSentence = macSentence
     self.unavailable = unavailable
     self.stopping = stopping
+    self.updating = updating
   }
 
   init(_ instance: CloudServerInstance?) {
@@ -202,6 +205,7 @@ struct CloudLaneComputerWords: Hashable {
       macSentence = CloudMacWords.sentence(instance.mac)
     } else {
       stopping = instance.isStopping
+      updating = instance.isUpdating
     }
     unavailable = instance.unavailable
   }
@@ -377,7 +381,7 @@ struct CloudLaneStateLinesContent: View {
           title: computer.macPhase?.label ?? "",
           detail: computer.macSentence ?? CloudMacWords.stateSentence("stopped") ?? ""
         )
-      case .waking? where computer.macPhase != nil:
+      case .waking? where showsRestingState && computer.macPhase != nil:
         wakingLine(
           title: computer.wakingTitle(isStartingReplacement: isStartingReplacement),
           detail: computer.wakingDetail,
@@ -402,10 +406,11 @@ struct CloudLaneStateLinesContent: View {
           title: "Going to sleep",
           detail: "You're reading the saved copy. Sending a message wakes this lane's computer."
         )
-      case .waking?:
+      case .waking? where showsRestingState:
         CloudComputerWakeBanner(
           machineName: isStartingReplacement ? "a new \(Brand.cloudName) computer" : "your \(Brand.cloudName) computer",
           titleOverride: isStartingReplacement ? "Starting a new \(Brand.cloudName) computer…" : nil,
+          updating: computer.updating,
           onCheckStatus: onCheckStatus
         )
       case .wakeFailed(let message)?:
@@ -426,7 +431,7 @@ struct CloudLaneStateLinesContent: View {
         )
       case .deleted?:
         deletedLine
-      case .awake?, .asleep?, nil:
+      case .awake?, .asleep?, .waking?, nil:
         EmptyView()
       }
       if let held {

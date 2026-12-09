@@ -24,7 +24,7 @@
  * as a promise.
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowsClockwise } from "@phosphor-icons/react";
+import { ArrowsClockwise, EyeSlash } from "@phosphor-icons/react";
 import { COLORS, SANS_FONT, outlineButton } from "../../../lanes/laneDesignTokens";
 import { ProviderPanel } from "../../providerSectionPrimitives";
 import { SettingsToggle } from "../../primitives/SettingsControls";
@@ -36,6 +36,7 @@ import {
   countProviderLogins,
   isBaseProviderInstance,
   providerAccountName,
+  providerInstanceHasAccount,
   type ProviderInstance,
   type ProviderInstanceProvider,
 } from "../../../../../shared/types/providerInstances";
@@ -55,6 +56,7 @@ import { AccountPlaces, AccountRows, AddAccountButton, AskComputersButton, type 
 import { picksComputers } from "../computers/AccountComputersMenu";
 import { answerChange, confirmStopClaudePass, STOP_CLAUDE_PASS_IN_USE_LABEL } from "../computers/useAccountComputers";
 import { ElsewhereAccountCard } from "./ElsewhereAccountCard";
+import { pageRemoveLoginTarget, removeLoginTargets, removeOwnLoginFlow, type RemoveLoginTarget } from "../computers/removeOwnLogin";
 import { accountOfInstance, countedAccounts, signsInOnEach, type ProviderAccount, type SignInComputer } from "../computers/computerSignInsModel";
 
 export const SMART_BALANCE_HINT =
@@ -130,6 +132,7 @@ export function ProviderAccountsPanel({
   provider,
   providerLabel,
   signIn = null,
+  signInAnchorRef = null,
   where = null,
   onAddOpened = null,
   focusInstanceId = null,
@@ -139,6 +142,8 @@ export function ProviderAccountsPanel({
   providerLabel: string;
   /** The provider's own sign-in on the page's machine. Never folded: it can hold an open sheet. */
   signIn?: React.ReactNode;
+  /** Where the page's "Sign in" goes: the empty default account's card while it stands in for `signIn`. */
+  signInAnchorRef?: React.MutableRefObject<HTMLElement | null> | null;
   /** The computers each account is on. */
   where?: AccountsWhere | null;
   /** Set when the link here asks to add an account: the sheet opens once, then this runs. */
@@ -267,7 +272,9 @@ export function ProviderAccountsPanel({
         });
         return;
       }
-      const signedIn = instance.signedIn || instance.loginBroken === true;
+      // "Remove login" has its own flow (`removeLoginOf`); nothing else removes an account.
+      if (action !== "remove") return;
+      const signedIn = providerInstanceHasAccount(instance);
       void confirmDialog({
         title: "Remove account",
         message: signedIn
@@ -488,6 +495,43 @@ export function ProviderAccountsPanel({
     };
   };
 
+  const runRemoveLogin = (email: string, targets: RemoveLoginTarget[]) => void removeOwnLoginFlow({
+    provider,
+    email,
+    targets,
+    onDone: () => {
+      void reload();
+      where?.refresh();
+    },
+  });
+  /** "Remove login" from this computer's card: every computer the account is on, or the page's one. */
+  const removeLoginOf = (instance: ProviderInstance) => {
+    const email = instance.account?.email?.trim();
+    if (!email) return;
+    const account = whereOf.get(instance.id);
+    const targets = where && account ? removeLoginTargets(where, account, provider, email) : [];
+    runRemoveLogin(email, targets.length ? targets : [pageRemoveLoginTarget({ instances, provider, email, pin, isThisMachine, machineName })]);
+  };
+  /** An account only on other computers: offered where one of them has it as its own login. */
+  const removeLoginOfElsewhere = (account: ProviderAccount): (() => void) | null => {
+    if (!where || !account.title.includes("@")) return null;
+    const targets = removeLoginTargets(where, account, provider, account.title);
+    return targets.some((target) => !target.blocked) ? () => runRemoveLogin(account.title, targets) : null;
+  };
+  const restoreOwnLogin = () => {
+    const api = pinnedProviderInstances(pin);
+    if (!api) return;
+    void run(async () => {
+      await api.restoreOwnLogin({ provider });
+      where?.refresh();
+    });
+  };
+
+  // An empty default account's card has its own Sign in, for the same
+  // account: the page's sign-in row would only say it twice while it shows.
+  const defaultCard = instances.find((instance) => instance.isDefault);
+  const cardSignsIn = Boolean(defaultCard && !providerInstanceHasAccount(defaultCard));
+
   return (
     <>
       <ProviderPanel
@@ -495,6 +539,7 @@ export function ProviderAccountsPanel({
         count={where ? countedAccounts(where.accounts).length : loginCount}
         bodyStyle={{ gap: 12 }}
         lead={signIn}
+        hideLeadWhenOpen={cardSignsIn}
         actions={
           <>
             {where ? <AskComputersButton where={where} /> : null}
@@ -608,8 +653,13 @@ export function ProviderAccountsPanel({
                 key={instance.id}
                 instance={instance}
                 cardRef={(node) => {
+                  const previous = cardRefs.current.get(instance.id);
                   if (node) cardRefs.current.set(instance.id, node);
                   else cardRefs.current.delete(instance.id);
+                  if (!signInAnchorRef) return;
+                  // Points the page's "Sign in" here only while the row is hidden; clears only its own node.
+                  if (node && cardSignsIn && instance.id === defaultCard?.id) signInAnchorRef.current = node;
+                  else if (!node && previous && signInAnchorRef.current === previous) signInAnchorRef.current = null;
                 }}
                 highlighted={highlightedInstanceId === instance.id}
                 compactionControl={instances.length > 1 ? <CompactionSettings provider={provider} account value={instance.compaction} onChange={async (compaction) => { await window.ade.providerInstances.setSettings({ provider, instanceId: instance.id, settings: { compaction } }, pin); await reload(); }} /> : null}
@@ -622,7 +672,7 @@ export function ProviderAccountsPanel({
                 nowMs={nowMs}
                 reducedMotion={reducedMotion}
                 onSelect={() => void selectAccount(instance)}
-                onAction={onAction}
+                onAction={(action, target) => (action === "removeLogin" ? removeLoginOf(target) : onAction(action, target))}
                 onSignIn={(target) => openSheet({ existing: target })}
                 replacedNote={replacedNote}
                 places={state.kind !== "copy" && whereOf.has(instance.id)
@@ -642,8 +692,18 @@ export function ProviderAccountsPanel({
               places={<AccountPlaces provider={provider} account={account.title} places={account.places} choose={chooseFor(account)} />}
               nowMs={nowMs}
               reducedMotion={reducedMotion}
+              onRemoveLogin={removeLoginOfElsewhere(account)}
             />
           ))}
+          {settings.ownLoginRemoved ? (
+            <div style={{ display: "flex", alignItems: "center", gap: 6, padding: "2px 4px", fontSize: 11, fontFamily: SANS_FONT, color: COLORS.textDim, whiteSpace: "nowrap" }}>
+              <EyeSlash size={12} aria-hidden />
+              <span>A removed login is hidden</span>
+              <button type="button" className="kit-btn kit-btn-ghost" data-size="xs" onClick={restoreOwnLogin}>
+                Use again
+              </button>
+            </div>
+          ) : null}
         </div>
 
         {where ? (

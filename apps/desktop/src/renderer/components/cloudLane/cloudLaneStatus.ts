@@ -110,7 +110,8 @@ export function cloudLanePowerOfState(state: CloudMachineState): CloudLanePower 
  * The mark's words. A DAEX Cloud Mac never sleeps: it stops (only its drive is
  * kept) and starts again, or waits in the queue for a free Mac.
  */
-export function cloudLanePowerText(power: CloudLanePower, macPhase?: CloudMacPhase | null): string {
+export function cloudLanePowerText(power: CloudLanePower, macPhase?: CloudMacPhase | null, updating?: boolean): string {
+  if (power === "waking" && updating) return "Updating";
   if (!macPhase) return CLOUD_LANE_POWER_TEXT[power];
   switch (power) {
     case "awake":
@@ -235,7 +236,8 @@ export function cloudLaneStatusModel(input: {
 
   // Its state, with the setup: a computer that is on but still cloning is not ready yet.
   const setup = input.setup && (power === "awake" || power === "waking") ? input.setup : null;
-  const powerWord = box?.unavailable ? CLOUD_COMPUTER_UNAVAILABLE_LABEL : cloudLanePowerText(power, macPhase);
+  const updating = box?.update?.state === "updating" || box?.status === "updating";
+  const powerWord = box?.unavailable ? CLOUD_COMPUTER_UNAVAILABLE_LABEL : cloudLanePowerText(power, macPhase, updating);
   const stateText = setup ? "Setting up" : power === "waking" ? `${powerWord}…` : powerWord;
 
   const alerts: CloudLaneStatusLine[] = [];

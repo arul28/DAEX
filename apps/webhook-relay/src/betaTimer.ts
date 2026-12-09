@@ -18,15 +18,28 @@ export type BetaTimerEnv = {
 const WORKFLOW_URL = "https://api.github.com/repos/arul28/DAEX/actions/workflows/beta.yml";
 
 // A 4xx means the token or the workflow is wrong, which only a person can fix,
-// so it throws and reaches Sentry. A 5xx is GitHub having a bad moment; the
-// next tick tries again.
-function checkResponse(response: Response, step: string): boolean {
+// so it throws and reaches Sentry with GitHub's own reason ("Resource not
+// accessible by personal access token", "Bad credentials"): a 403 alone does
+// not say whether the token lost its access or expired. A 5xx, or a 403/429
+// for a spent rate limit, is GitHub having a bad moment; the next tick tries again.
+async function checkResponse(response: Response, step: string): Promise<boolean> {
   if (response.ok) return true;
-  if (response.status >= 500) {
-    console.warn("beta_timer.github_unavailable", { step, status: response.status });
+  // A spent primary limit says `x-ratelimit-remaining: 0`; a secondary limit sends `retry-after`.
+  const rateLimited = response.status === 429
+    || (response.status === 403
+      && (response.headers.get("x-ratelimit-remaining") === "0" || response.headers.has("retry-after")));
+  if (response.status >= 500 || rateLimited) {
+    console.warn("beta_timer.github_unavailable", { step, status: response.status, rateLimited });
     return false;
   }
-  throw new Error(`beta timer: GitHub answered ${response.status} to ${step}`);
+  let reason = "";
+  try {
+    const body = (await response.json()) as { message?: unknown };
+    if (typeof body.message === "string") reason = body.message.replace(/\s+/g, " ").slice(0, 160);
+  } catch {
+    // No JSON body: the status alone.
+  }
+  throw new Error(`beta timer: GitHub answered ${response.status} to ${step}${reason ? `: ${reason}` : ""}`);
 }
 
 export async function runBetaTimer(env: BetaTimerEnv): Promise<void> {
@@ -46,7 +59,7 @@ export async function runBetaTimer(env: BetaTimerEnv): Promise<void> {
   // beta.yml`). A dispatch to a disabled workflow is a 4xx, which would reach
   // Sentry every tick, so read its state first and stand down quietly.
   const workflow = await fetch(WORKFLOW_URL, { headers });
-  if (!checkResponse(workflow, "read the workflow")) return;
+  if (!await checkResponse(workflow, "read the workflow")) return;
   const { state } = (await workflow.json()) as { state?: string };
   if (state !== "active") {
     console.log("beta_timer.paused", { state: state ?? null });
@@ -58,7 +71,7 @@ export async function runBetaTimer(env: BetaTimerEnv): Promise<void> {
   // Previews have their own group (beta.yml's run-name marks them), so they
   // never hold a beta back.
   const runs = await fetch(`${WORKFLOW_URL}/runs?per_page=10`, { headers });
-  if (!checkResponse(runs, "list runs")) return;
+  if (!await checkResponse(runs, "list runs")) return;
   const { workflow_runs: recent = [] } = (await runs.json()) as {
     workflow_runs?: Array<{ status?: string; display_title?: string }>;
   };
@@ -72,6 +85,6 @@ export async function runBetaTimer(env: BetaTimerEnv): Promise<void> {
     headers,
     body: JSON.stringify({ ref: "main" }),
   });
-  if (!checkResponse(dispatch, "start the workflow")) return;
+  if (!await checkResponse(dispatch, "start the workflow")) return;
   console.log("beta_timer.dispatched");
 }

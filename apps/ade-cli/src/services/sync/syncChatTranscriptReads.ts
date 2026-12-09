@@ -4,7 +4,7 @@ import type {
   AgentChatEventEnvelope,
   AgentChatEventHistoryPage,
 } from "../../../../desktop/src/shared/types";
-import { parseAgentChatTranscript } from "../../../../desktop/src/shared/chatTranscript";
+import { parseAgentChatTranscriptAsync } from "../../../../desktop/src/shared/chatTranscript";
 import {
   readHistoryFileRange,
   readHistoryFileSize,
@@ -109,7 +109,7 @@ export async function readTranscriptTailSnapshot(
     const raw = out.subarray(sliceStart).toString("utf8");
     const tailStartOffset = start + sliceStart;
     return {
-      events: parseAgentChatTranscript(raw),
+      events: await parseAgentChatTranscriptAsync(raw, { signal }),
       transcriptSize: size,
       truncated: tailStartOffset > 0,
       tailStartOffset,
@@ -355,7 +355,7 @@ export async function readChatTranscriptEventsSince(
           };
         }
         return {
-          events: parseAgentChatTranscript(completeSlice.toString("utf8")),
+          events: await parseAgentChatTranscriptAsync(completeSlice.toString("utf8")),
           nextOffset: durableStart + completeSlice.length,
           nextScanOffset: null,
           droppedOversizedRecordBytes: null,
@@ -369,7 +369,7 @@ export async function readChatTranscriptEventsSince(
       const completeSlice = readSlice.subarray(firstCompleteOffset, lastNewline + 1);
       return {
         events: completeSlice.length > 0
-          ? parseAgentChatTranscript(completeSlice.toString("utf8"))
+          ? await parseAgentChatTranscriptAsync(completeSlice.toString("utf8"))
           : [],
         nextOffset: readStart + lastNewline + 1,
         nextScanOffset: null,
@@ -395,7 +395,7 @@ export async function readChatTranscriptEventsSince(
     const completeSlice = readSlice.subarray(0, lastNewline + 1);
     const raw = completeSlice.toString("utf8");
     return {
-      events: parseAgentChatTranscript(raw),
+      events: await parseAgentChatTranscriptAsync(raw),
       nextOffset: durableStart + completeSlice.length,
       nextScanOffset: null,
       droppedOversizedRecordBytes: null,

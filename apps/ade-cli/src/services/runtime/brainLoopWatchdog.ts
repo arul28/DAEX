@@ -1261,6 +1261,7 @@ export function startBrainLoopWatchdog(args: {
     try {
       worker.postMessage({
         type: "heartbeat",
+        sentAtMonotonicMs: nowMonotonicMs,
         lastCommand: currentCommandName(),
         diagnostics,
       });

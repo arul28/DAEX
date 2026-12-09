@@ -20,5 +20,7 @@ export function readLinuxHostFacts(value: unknown): LinuxDesktopHostReport | nul
   return {
     missing,
     encoder: typeof record.encoder === "string" ? record.encoder : null,
+    // The helper's own browser check (`BROWSERS` in its launch.rs); absent from an older helper.
+    ...(typeof record.browserMissing === "boolean" ? { browserMissing: record.browserMissing } : {}),
   };
 }

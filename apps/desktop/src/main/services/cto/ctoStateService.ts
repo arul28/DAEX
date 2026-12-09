@@ -38,7 +38,7 @@ import {
 import { AGENT_CHAT_PERMISSION_MODE_VALUES, providerSupportsLiveRedirect } from "../../../shared/types/chat";
 import { isProviderInstanceProvider } from "../../../shared/types/providerInstances";
 import type { AdeDb } from "../state/kvDb";
-import { nowIso, parseIsoToEpoch, safeJsonParse, uniqueStrings, writeTextAtomic } from "../shared/utils";
+import { nowIso, safeJsonParse, uniqueStrings, writeTextAtomic } from "../shared/utils";
 import { buildCtoCapabilityManifest } from "./ctoPromptContent";
 import { BRAND } from "../../../shared/brand";
 import { isKnownTimeZone } from "../../../shared/timeZones";
@@ -109,6 +109,12 @@ type CtoStateServiceArgs = {
    * scout's, not a project CTO's. Left out: a project's CTO, unchanged.
    */
   scoutIdentity?: (() => CtoScoutIdentity) | null;
+  /**
+   * Told when identity.yaml no longer matches the database copy (someone wrote
+   * the file outside DAEX). The database copy stays in use; the file is not
+   * adopted. Called once for each new file content.
+   */
+  onIdentityFileDrift?: ((detail: { changedFields: string[] }) => void) | null;
 };
 
 /** Who a scout is, from its registry record (`bots.bot.<id>` and its project note). */
@@ -134,11 +140,6 @@ function scoutDoctrineOpening(scout: CtoScoutIdentity): string[] {
     `Answer identity questions as ${scout.name}, one of the person's ${BRAND.BOTS_NOUN}. Do not reframe yourself as Codex, Claude, a detached chatbot, or a project's CTO.`,
   ];
 }
-
-type PersistedDoc<T> = {
-  payload: T;
-  updatedAt: string;
-};
 
 /** Provider groups named in the model-selection knowledge, for the chats the CTO starts. */
 const CTO_MODEL_PROVIDER_GROUPS: ModelProviderGroup[] = ["claude", "codex", "cursor", "droid", "opencode", "copilot"];
@@ -1085,7 +1086,7 @@ export function renderCtoLiveStateBlock(
 
 /**
  * The seed leaves `modelPreferences` null on purpose. This value is what a
- * brand-new project reconciles to, and it never passes through
+ * brand-new project is seeded with, and it never passes through
  * `normalizeModelPreferences` (only file and DB reads do), so a hard-coded
  * provider here cannot be validated away — it simply becomes the user's pick
  * without the user picking. A null seed is what puts `ModelPickCard` (desktop)
@@ -1113,15 +1114,12 @@ export function createCtoStateService(args: CtoStateServiceArgs) {
 
   fs.mkdirSync(ctoDir, { recursive: true });
 
-  const readIdentityFromFile = (): PersistedDoc<CtoIdentity> | null => {
+  const readIdentityFromFile = (): CtoIdentity | null => {
     if (!fs.existsSync(identityPath)) return null;
-    const parsed = safeYamlParse<unknown>(fs.readFileSync(identityPath, "utf8"));
-    const payload = normalizeIdentity(parsed);
-    if (!payload) return null;
-    return { payload, updatedAt: payload.updatedAt };
+    return normalizeIdentity(safeYamlParse<unknown>(fs.readFileSync(identityPath, "utf8")));
   };
 
-  const readIdentityFromDb = (): PersistedDoc<CtoIdentity> | null => {
+  const readIdentityFromDb = (): CtoIdentity | null => {
     const row = args.db.get<{ payload_json: string; updated_at: string }>(
       `select payload_json, updated_at from cto_identity_state where project_id = ? limit 1`,
       [args.projectId]
@@ -1129,13 +1127,11 @@ export function createCtoStateService(args: CtoStateServiceArgs) {
     if (!row?.payload_json) return null;
     const payload = normalizeIdentity(safeJsonParse(row.payload_json, null));
     if (!payload) return null;
-    const updatedAt = row.updated_at?.trim() || payload.updatedAt;
-    return { payload: { ...payload, updatedAt }, updatedAt };
+    return { ...payload, updatedAt: row.updated_at?.trim() || payload.updatedAt };
   };
 
-  // Every read reconciles both halves, so an unchanged half is left alone: a
-  // rewrite renamed a temp file over identity.yaml, and an upsert made a synced
-  // database version, on every identity read (each CTO operator action).
+  // A write leaves an unchanged half alone: a rewrite renames a temp file over
+  // identity.yaml, and an upsert makes a synced database version.
   // The record never carries the sidecar keys (see `CtoPreferencesDoc`), so
   // every writer can hand over the full overlaid identity.
   const writeIdentityToFile = (identity: CtoIdentity): void => {
@@ -1170,29 +1166,52 @@ export function createCtoStateService(args: CtoStateServiceArgs) {
     );
   };
 
-  const chooseCanonical = <T extends { updatedAt: string }>(
-    fromFile: PersistedDoc<T> | null,
-    fromDb: PersistedDoc<T> | null,
-    defaultFactory: () => T,
-  ): T => {
-    if (!fromFile && !fromDb) return defaultFactory();
-    if (fromFile && !fromDb) return fromFile.payload;
-    if (!fromFile && fromDb) return fromDb.payload;
-
-    const fileUpdated = parseIsoToEpoch(fromFile!.updatedAt);
-    const dbUpdated = parseIsoToEpoch(fromDb!.updatedAt);
-
-    if (Number.isFinite(fileUpdated) && Number.isFinite(dbUpdated)) {
-      if (fileUpdated > dbUpdated) return fromFile!.payload;
-      if (dbUpdated > fileUpdated) return fromDb!.payload;
-    } else if (Number.isFinite(fileUpdated)) {
-      return fromFile!.payload;
-    } else if (Number.isFinite(dbUpdated)) {
-      return fromDb!.payload;
+  /**
+   * The database copy is the identity. identity.yaml is a copy for people to
+   * read: a file written outside DAEX (an agent's shell, say) must not change
+   * the CTO's instructions, even with a newer `updatedAt`. The file is read only
+   * when the database has no copy yet (a project from before the row, or a new
+   * scaffold), and that one time it seeds the row.
+   */
+  let lastReportedDriftText: string | null = null;
+  const reportFileDrift = (record: CtoIdentity): void => {
+    if (!args.onIdentityFileDrift) return;
+    let text: string;
+    try {
+      text = fs.readFileSync(identityPath, "utf8");
+    } catch {
+      return;
     }
+    if (text === lastReportedDriftText) return;
+    const fromFile = normalizeIdentity(safeYamlParse<unknown>(text));
+    if (!fromFile) return;
+    // A file older than the row is a copy that fell behind (the row arrived by
+    // sync), not an edit: it is refreshed when the service starts. An edit in
+    // place keeps the row's `updatedAt`, so the same time still counts.
+    if (Date.parse(fromFile.updatedAt) < Date.parse(record.updatedAt)) return;
+    const stored = stripPreferenceKeys(record) as Record<string, unknown>;
+    const onDisk = stripPreferenceKeys(fromFile) as Record<string, unknown>;
+    const changedFields = [...new Set([...Object.keys(stored), ...Object.keys(onDisk)])]
+      .filter((key) => key !== "updatedAt" && key !== "version")
+      .filter((key) => JSON.stringify(stored[key] ?? null) !== JSON.stringify(onDisk[key] ?? null))
+      .sort();
+    if (!changedFields.length) return;
+    lastReportedDriftText = text;
+    try {
+      args.onIdentityFileDrift({ changedFields });
+    } catch {
+      // A report must never break a read.
+    }
+  };
 
-    // Tied timestamps or both invalid: prefer file source.
-    return fromFile!.payload;
+  /** The stored identity record, read only: nothing is written back. */
+  const readIdentityRecord = (defaultFactory: () => CtoIdentity): CtoIdentity => {
+    const fromDb = readIdentityFromDb();
+    if (fromDb) {
+      reportFileDrift(fromDb);
+      return fromDb;
+    }
+    return readIdentityFromFile() ?? defaultFactory();
   };
 
   /* ── v2 preferences sidecar (.ade/cto/preferences.json) ── */
@@ -1312,15 +1331,12 @@ export function createCtoStateService(args: CtoStateServiceArgs) {
     };
   };
 
-  const reconcileIdentity = (): CtoIdentity => {
+  /** The identity every API sees. A read only: it writes neither the file nor the row. */
+  const getIdentity = (): CtoIdentity => {
     const scout = readScout();
-    const record = chooseCanonical(readIdentityFromFile(), readIdentityFromDb(), () => makeDefaultIdentity(scout));
-    writeIdentityToFile(record);
-    writeIdentityToDb(record);
+    const record = readIdentityRecord(() => makeDefaultIdentity(scout));
     return overlayScout(overlayPreferences(record, readPreferences()), scout);
   };
-
-  const getIdentity = (): CtoIdentity => reconcileIdentity();
 
   // `recentSessions` stays on the wire for older clients; there is one CTO
   // conversation now, so there is no list of past ones to send.
@@ -1690,9 +1706,7 @@ export function createCtoStateService(args: CtoStateServiceArgs) {
 
   /** The cross-machine switch, as the brain's bridge reads it on every call. */
   const getCrossMachineAccess = (): { enabled: boolean } => {
-    // A read only: `getIdentity` also rewrites the file and the row, which is
-    // too much for a check made on every cross-machine call and every turn.
-    const identity = chooseCanonical(readIdentityFromFile(), readIdentityFromDb(), makeDefaultIdentity);
+    const identity = readIdentityRecord(makeDefaultIdentity);
     return { enabled: identity.crossMachineEnabled !== false };
   };
 
@@ -1768,8 +1782,22 @@ export function createCtoStateService(args: CtoStateServiceArgs) {
     };
   };
 
-  // Ensure the state is initialized as soon as the service is created.
-  reconcileIdentity();
+  // Set up the state once, when the service is created. A missing row is
+  // seeded from a file that predates it (or the default), so a later edit of
+  // the file cannot replace the identity; a missing file is written from the
+  // row. A file that differs from the row is left alone and only reported.
+  let seededRecord = readIdentityFromDb();
+  if (!seededRecord) {
+    seededRecord = readIdentityFromFile() ?? makeDefaultIdentity(readScout());
+    writeIdentityToDb(seededRecord);
+  }
+  const fileRecord = readIdentityFromFile();
+  // A missing file, or one strictly behind the row (a synced change), is
+  // written from the row. Any other difference is left alone and reported on
+  // read: someone edited the file.
+  if (!fileRecord || Date.parse(fileRecord.updatedAt) < Date.parse(seededRecord.updatedAt)) {
+    writeIdentityToFile(seededRecord);
+  }
 
   return {
     getIdentity,

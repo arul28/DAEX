@@ -1,0 +1,49 @@
+---
+title: "v1.2.141"
+description: "Release notes for DAEX v1.2.141, December 8, 2026"
+---
+
+DAEX 1.2.141 brings persistent tool pre-approvals for GitHub Copilot chats, a unified agent card frame across providers, faster brain and iOS responsiveness, stronger CTO and plan-mode security, and fixes for Windows SSH, web client crashes, and onboarding.
+
+## New
+
+- GitHub Copilot chats now honor persistent tool pre-approval rules so pre-approved tools run without repeated prompts while plan mode and organization gates stay protected (#3116).
+- Approval, question, plan, secret, MCP sign-in, and turn-health cards now share one consistent agent card frame across providers with live receipts and 4.5:1 text contrast (#3088, #3096, #3100, #3102, #3106, #3109, #3111).
+- Side chats can now be found, refreshed, and switched to another model directly inside the conversation (#3084).
+- Cursor local turns that get interrupted can now be resumed in place, and an early Stop is preserved cleanly (#3090, #3106).
+- Sharing feedback through an in-app DAEX survey now grants 5 free DAEX Cloud hours once per eligible account (#3116).
+- An opt-in account-linked friction ledger lets you share structured agent friction summaries when you turn it on (#3110).
+- Added a dedicated iPhone app landing page at daex.dev/ios (#3099).
+
+## Improved
+
+- The brain stays responsive under load by moving credential saves, project registry updates, and watcher work off the hot path, avoiding Cursor plugin clone hangs, and giving slow remote IPC calls proper timeout headroom (#3113).
+- Desktop first-run setup now lets you skip setup and the guided tour in one step and fits comfortably on shorter screens, while the web Get Started card clarifies public repository access (#3116).
+- DAEX Cloud ad cards prefetch on open with an updated sidebar card, Why modal, and iOS parity (#3087).
+- Claude Manual and Accept edits modes now ask before running any tool off the known-safe list, Grok asks consistently, ACP cards name their agent, and approvals never switch permission modes (#3095, #3111).
+- DAEX Cloud launches now canonicalize renamed repository origins so existing projects reconnect cleanly (#3105).
+- Web analytics exclude automated bots and track hosted onboarding stages and OpenCode turn sources more accurately (#3114, #3116).
+
+## Fixed
+
+- CTO and scout identity settings can now only be changed by you from DAEX, and plan-mode file reads can no longer recursively read `.ade/secrets` (#3112).
+- Fixed web client crashes in the Lanes git pane when a machine is unreachable, in the DAEX Cloud meter on empty payloads, and on stale machine pins (#3114).
+- Fixed brain repair permission errors, socket startup races, SSH key detection, and updater edge cases (#3112).
+- Stopped showing a duplicate "Still waiting on you" card above an already-open prompt card (#3107).
+- Fixed lifecycle email error logging and prevented sends to placeholder addresses (#3103).
+- Quieted expected PR, Git, and marketing iframe errors in diagnostics (#3114, #3116).
+
+## Windows
+
+- Fixed SSH remote attach on Windows hosts migrated to `.daex` where `.ade` is a directory junction (#3112).
+- The Windows private screen now asks for your password in front once and can remember it (#3104).
+- Windows stable releases now test the in-app updater path against the previous stable build (#3097).
+
+## Linux
+
+- Headless Linux machines driven from the web now get a working screen and browser (#3085).
+
+## iOS
+
+- Fixed main-thread hangs during Keychain, device identity, and sync startup, and ensured iOS dSYMs upload for symbolicated crash reports (#3113).
+- Brought the unified agent card frame, turn-health cards, and DAEX Cloud ad card parity to the iPhone app (#3087, #3096, #3106, #3109, #3111).

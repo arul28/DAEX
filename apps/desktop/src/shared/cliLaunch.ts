@@ -2264,6 +2264,8 @@ export type MuseCliMcpServer = {
   name: string;
   command: string;
   args?: readonly string[];
+  /** Non-secret literal env pairs (e.g. DAEX bridge runtime context such as `ADE_HOME`). */
+  env?: Readonly<Record<string, string>>;
   /**
    * Names of environment variables the server needs. Muse starts stdio
    * servers with only a small allowlist of the caller's environment, and its
@@ -2290,10 +2292,15 @@ export function museMcpServerConfigFlags(servers: readonly MuseCliMcpServer[] | 
     const command = server.command?.trim() ?? "";
     if (!MUSE_MCP_SERVER_NAME.test(name) || !command) continue;
     const envVars = (server.envVars ?? []).filter((key) => ENV_VAR_NAME.test(key));
+    const mergedEnv: Record<string, string> = {};
+    for (const [key, val] of Object.entries(server.env ?? {})) {
+      if (ENV_VAR_NAME.test(key) && typeof val === "string") mergedEnv[key] = val;
+    }
+    for (const key of envVars) mergedEnv[key] = `\${${key}}`;
     const value: Record<string, unknown> = {
       command,
       args: [...(server.args ?? [])],
-      ...(envVars.length ? { env: Object.fromEntries(envVars.map((key) => [key, `\${${key}}`])) } : {}),
+      ...(Object.keys(mergedEnv).length ? { env: mergedEnv } : {}),
       mode: "optional",
     };
     flags.push("-c", `mcpServers.${name}=${JSON.stringify(value)}`);

@@ -117,7 +117,7 @@ function SecretValueField({
           event.preventDefault();
           onSubmit();
         }}
-        className="min-w-0 flex-1 bg-transparent font-mono text-[length:calc(var(--chat-font-size)*12.5/14)] text-fg/88 outline-none placeholder:font-sans placeholder:text-fg/26"
+        className="min-w-0 flex-1 bg-transparent font-mono text-[length:calc(var(--chat-font-size)*12.5/14)] text-fg/88 outline-none placeholder:font-sans placeholder:text-fg/58"
       />
       {tools?.(mask)}
       <button
@@ -171,7 +171,7 @@ function WhereItGoes({ className, delivery = "secrets" }: { className?: string; 
     <div
       data-testid="project-secret-where"
       data-delivery={delivery}
-      className={cn("flex items-start gap-1.5 text-[length:calc(var(--chat-font-size)*11/14)] leading-[1.45] text-fg/40", className)}
+      className={cn("flex items-start gap-1.5 text-[length:calc(var(--chat-font-size)*11/14)] leading-[1.45] text-fg/62", className)}
     >
       <Icon size={11} weight="regular" className="mt-[2px] flex-none" />
       {delivery === "file" ? PROJECT_SECRET_FILE_WHERE_IT_GOES : PROJECT_SECRET_WHERE_IT_GOES}
@@ -216,7 +216,7 @@ function DeliveryChoice({
             onClick={() => onChange(option.value)}
             className={cn(
               "rounded-[5px] px-2 py-0.5 text-[length:calc(var(--chat-font-size)*11/14)] transition-colors disabled:opacity-40",
-              selected ? "bg-fg/[0.09] text-fg/85" : "text-fg/40 hover:text-fg/70",
+              selected ? "bg-fg/[0.09] text-fg/85" : "text-fg/62 hover:text-fg/80",
             )}
           >
             {option.value === "file" ? "Temporary file" : `${BRAND.NAME} secrets`}

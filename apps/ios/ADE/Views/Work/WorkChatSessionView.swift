@@ -266,6 +266,9 @@ struct CloudComputerWakeBanner: View {
   let machineName: String
   var titleOverride: String? = nil
   var subtitleOverride: String? = nil
+  var updating: Bool = false
+  /// False inside a list that already insets its cards (the Hub).
+  var insetsFromEdges = true
   var onCheckStatus: (() -> Void)? = nil
   @State private var isSlowWake = false
 
@@ -274,13 +277,13 @@ struct CloudComputerWakeBanner: View {
       ProgressView()
         .controlSize(.small)
       VStack(alignment: .leading, spacing: 1) {
-        Text(titleOverride ?? "Waking \(machineName)…")
+        Text(titleOverride ?? (updating ? "Updating and waking \(machineName)…" : "Waking \(machineName)…"))
           .font(.subheadline.weight(.semibold))
           .foregroundStyle(ADEColor.textPrimary)
           .lineLimit(1)
         Text(isSlowWake
           ? "Still starting — sometimes takes up to 2 minutes."
-          : (subtitleOverride ?? "A cloud computer can take a minute to start."))
+          : (subtitleOverride ?? (updating ? "It is installing an update before starting." : "A cloud computer can take a minute to start.")))
           .font(.caption)
           .foregroundStyle(ADEColor.textSecondary)
           .lineLimit(2)
@@ -297,8 +300,8 @@ struct CloudComputerWakeBanner: View {
     .padding(.horizontal, 14)
     .padding(.vertical, 10)
     .workChatGlass(in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-    .padding(.horizontal, 12)
-    .padding(.top, 6)
+    .padding(.horizontal, insetsFromEdges ? 12 : 0)
+    .padding(.top, insetsFromEdges ? 6 : 0)
     .accessibilityElement(children: isSlowWake && onCheckStatus != nil ? .contain : .combine)
     .accessibilityAddTraits(.updatesFrequently)
     .adeInspectable("CloudComputer.Waking")
@@ -1077,6 +1080,8 @@ struct WorkChatSessionView: View {
   /// that cannot dismiss, which is why the card hides the button when it is nil.
   var onDismissQuestion: (@MainActor (String) async -> Void)? = nil
   let onRespondToPermission: @MainActor (String, AgentChatApprovalDecision) async -> Void
+  /// An agent card's answer with a picked choice and/or a Deny's typed reason.
+  var onAnswerAgentCard: (@MainActor (String, AgentChatApprovalDecision, [String: AgentChatInputAnswerValue]?, String?) async -> Void)? = nil
   let onRetryLoad: @MainActor () async -> Void
   let onOpenFile: @MainActor (String) async -> Void
   let onOpenPr: @MainActor (Int) async -> Void

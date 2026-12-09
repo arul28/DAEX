@@ -12,6 +12,83 @@ pub struct LaunchPlan {
     pub bundle_id: String,
     pub profile_dir: Option<PathBuf>,
     pub env: Vec<(String, String)>,
+    /// The snap the program runs as (`chromium` for `/snap/bin/chromium`).
+    pub snap: Option<String>,
+}
+
+/// The snap a program is a command of: `/snap/bin/chromium` (a link to
+/// `/usr/bin/snap`) is the `chromium` snap, `/snap/bin/chromium.chromedriver`
+/// too. Ubuntu ships its browsers only as snaps, and puts a shell wrapper at
+/// `/usr/bin/firefox` (and `/usr/bin/chromium-browser`) that runs the snap.
+pub fn snap_name(program: &Path) -> Option<String> {
+    let file = program.file_name()?.to_str()?;
+    let runs_snap = std::fs::canonicalize(program)
+        .map(|real| real.file_name().map(|n| n == "snap").unwrap_or(false))
+        .unwrap_or(false);
+    if !(program.starts_with("/snap/bin") || (runs_snap && file != "snap")) {
+        return wrapped_snap(program);
+    }
+    file.split('.').next().filter(|name| !name.is_empty()).map(String::from)
+}
+
+/// A small `#!` script that runs `/snap/bin/<name>`: that snap.
+fn wrapped_snap(program: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut head = [0u8; 4096];
+    let read = std::fs::File::open(program).ok()?.read(&mut head).ok()?;
+    let text = std::str::from_utf8(&head[..read]).ok()?;
+    if !text.starts_with("#!") {
+        return None;
+    }
+    let after = &text[text.find("/snap/bin/")? + "/snap/bin/".len()..];
+    let command: String = after
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .collect();
+    if command.is_empty() || !Path::new("/snap/bin").join(&command).exists() {
+        return None;
+    }
+    command.split('.').next().filter(|name| !name.is_empty()).map(String::from)
+}
+
+/// Where a lane keeps an app's profiles. A snap's sandbox cannot reach hidden
+/// folders in the home folder (the lane's own folder is under `~/.daex`), so a
+/// snap gets its lane profiles in its own `~/snap/<name>/common` instead.
+fn profiles_root(lane_dir: &Path, snap: Option<&str>) -> PathBuf {
+    match (snap, std::env::var_os("HOME")) {
+        (Some(name), Some(home)) => PathBuf::from(home)
+            .join("snap")
+            .join(name)
+            .join("common")
+            .join("daex-lanes")
+            .join(lane_folder_key(lane_dir)),
+        _ => lane_dir.join("profiles"),
+    }
+}
+
+/// The lane's folder name plus a short hash of its full path, so two DAEX
+/// homes (Stable and Beta) that each have a lane with this id never share one
+/// folder outside them. FNV-1a: the same on every build.
+fn lane_folder_key(lane_dir: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in lane_dir.as_os_str().as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let name = lane_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    format!("{name}-{:010x}", hash & 0xff_ffff_ffff)
+}
+
+/// A profile folder only this user can open: it holds the browser's cookies
+/// and sign-ins. The snap's own folder is readable by others; the lane's
+/// folder under `~/.daex` was private, and its profiles stay so.
+fn create_private_dir(dir: &Path) {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir);
+    if let Some(root) = dir.parent() {
+        let _ = std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700));
+    }
 }
 
 const BROWSERS: [&str; 8] = [
@@ -199,6 +276,11 @@ fn find_browser() -> Option<PathBuf> {
     BROWSERS.iter().find_map(|b| which(b))
 }
 
+/// No browser a lane screen opens is installed (`ping` reports it).
+pub fn browser_missing() -> bool {
+    find_browser().is_none()
+}
+
 pub fn plan(target: &str, extra: &[String], lane_dir: &Path, width: u16, height: u16) -> DResult<LaunchPlan> {
     let target = target.trim();
     if target.is_empty() {
@@ -261,6 +343,8 @@ pub fn plan(target: &str, extra: &[String], lane_dir: &Path, width: u16, height:
         ("QT_LINUX_ACCESSIBILITY_ALWAYS_ON".into(), "1".into()),
     ];
     let root = unsafe { libc::geteuid() } == 0;
+    let snap = snap_name(&program);
+    let profiles = profiles_root(lane_dir, snap.as_deref());
     let mut profile_dir = None;
     let mut prefix: Vec<String> = Vec::new();
     if is_chromium(&program) || is_electron(&program) {
@@ -283,8 +367,8 @@ pub fn plan(target: &str, extra: &[String], lane_dir: &Path, width: u16, height:
         // A lane-private profile: the agent's browsing never touches the
         // user's own profile, and a second lane's Chrome is a separate
         // instance instead of a tab in the first one.
-        let dir = lane_dir.join("profiles").join(program.file_name().unwrap().to_string_lossy().to_string());
-        let _ = std::fs::create_dir_all(&dir);
+        let dir = profiles.join(program.file_name().unwrap().to_string_lossy().to_string());
+        create_private_dir(&dir);
         clear_stale_chromium_lock(&dir);
         prefix.extend([
             format!("--user-data-dir={}", dir.display()),
@@ -301,8 +385,8 @@ pub fn plan(target: &str, extra: &[String], lane_dir: &Path, width: u16, height:
         ]);
         profile_dir = Some(dir);
     } else if is_firefox(&program) {
-        let dir = lane_dir.join("profiles").join("firefox");
-        let _ = std::fs::create_dir_all(&dir);
+        let dir = profiles.join("firefox");
+        create_private_dir(&dir);
         prefix.extend(["--new-instance".into(), "--profile".into(), dir.display().to_string()]);
         profile_dir = Some(dir);
         env.push(("GNOME_ACCESSIBILITY".into(), "1".into()));
@@ -315,7 +399,7 @@ pub fn plan(target: &str, extra: &[String], lane_dir: &Path, width: u16, height:
     }
     prefix.append(&mut args);
     prefix.extend(extra.iter().cloned());
-    Ok(LaunchPlan { program, args: prefix, app_name, bundle_id, profile_dir, env })
+    Ok(LaunchPlan { program, args: prefix, app_name, bundle_id, profile_dir, env, snap })
 }
 
 /// Chromium locks its profile with a `SingletonLock` symlink naming

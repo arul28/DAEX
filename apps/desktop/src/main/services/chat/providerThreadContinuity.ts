@@ -240,3 +240,50 @@ export function armIfStale(
   if (contentKey !== undefined) staged.contentKey = contentKey;
   if (threadMoved || contentMoved) staged.pending = true;
 }
+
+/**
+ * A staged section as written to the chat's state file: the thread it was
+ * staged for, by provider and ref, without the live runtime handle (which
+ * never outlives the brain that held it).
+ */
+export type PersistedStagedSection = {
+  provider: ThreadPointerLedgerEntry["provider"];
+  ref: string;
+  contentKey: string | null;
+  pending: boolean;
+};
+
+/**
+ * What to save for a staged section, or null when it has never been staged on
+ * a known thread (nothing to remember; a fresh section behaves the same).
+ */
+export function snapshotStagedSection(staged: StagedSection): PersistedStagedSection | null {
+  const key = staged.threadKey;
+  if (!key || key.ref === UNOPENED_PROVIDER_THREAD_REF) return null;
+  return { provider: key.provider, ref: key.ref, contentKey: staged.contentKey, pending: staged.pending };
+}
+
+/**
+ * A staged section read back after a brain restart or update.
+ *
+ * Without this every once-per-thread section was in memory only, so the first
+ * send after a restart re-sent the CTO's whole prefix (static block, memory,
+ * conversation tail: ~110 KB) into the very thread that already held it.
+ *
+ * It is restored only when it was staged for the thread the chat will resume:
+ * the provider and ref must match the pointer persisted beside it. Anything
+ * else — no pointer, another thread, another provider, a malformed or missing
+ * record from an older build — reads as a section that was never staged, which
+ * arms on the next send exactly as before.
+ */
+export function restoreStagedSection(raw: unknown, pointer: PersistedPointerState | null): StagedSection {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw) || !pointer?.pointer) return newStagedSection();
+  const record = raw as Record<string, unknown>;
+  const ref = normalizedPersistedPointer(record.ref);
+  if (record.provider !== pointer.provider || !ref || ref !== pointer.pointer) return newStagedSection();
+  return {
+    threadKey: { provider: pointer.provider, ref },
+    contentKey: typeof record.contentKey === "string" ? record.contentKey : null,
+    pending: record.pending === true,
+  };
+}

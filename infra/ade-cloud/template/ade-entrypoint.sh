@@ -113,8 +113,11 @@ newest_version() {
 }
 pick_ade() {
   bin=$image_ade runtime=$image_runtime
-  version=$(ade_version "$image_ade" "$image_runtime")
+  version=
+  # Avoid spawning the image binary just to read its version when no
+  # persistent-disk update exists (saves tens of seconds after a VM wake).
   [ -x "$home_ade" ] && [ -d "$home_runtime/node_modules" ] || return 0
+  version=$(ade_version "$image_ade" "$image_runtime")
   home_version=$(ade_version "$home_ade" "$home_runtime")
   [ -n "$home_version" ] || return 0
   if [ "$(newest_version "$version" "$home_version")" = "$home_version" ]; then
@@ -131,12 +134,15 @@ log="$ADE_HOME/logs/brain-entrypoint.log"
 # starts: no restart, and the machine joins on the person's version.
 pick_ade
 need_pick=0
-if [ -n "${ADE_MIN_VERSION:-}" ] && [ "$(newest_version "$version" "$ADE_MIN_VERSION")" != "$version" ]; then
-  echo "$(date -u +%FT%TZ) installing ADE $ADE_MIN_VERSION (this machine has ${version:-none})" >> "$log"
-  ADE_RUNTIME_ROOT="$runtime" ADE_RUNTIME_NODE_MODULES="$runtime/node_modules" NODE_PATH="$runtime/node_modules" \
-    "$bin" brain update --version "$ADE_MIN_VERSION" --no-restart --foreground >> "$log" 2>&1 \
-    || echo "$(date -u +%FT%TZ) installing ADE $ADE_MIN_VERSION failed; starting ${version:-the image ADE}" >> "$log"
-  need_pick=1
+if [ -n "${ADE_MIN_VERSION:-}" ]; then
+  [ -n "$version" ] || version=$(ade_version "$bin" "$runtime")
+  if [ "$(newest_version "$version" "$ADE_MIN_VERSION")" != "$version" ]; then
+    echo "$(date -u +%FT%TZ) installing ADE $ADE_MIN_VERSION (this machine has ${version:-none})" >> "$log"
+    ADE_RUNTIME_ROOT="$runtime" ADE_RUNTIME_NODE_MODULES="$runtime/node_modules" NODE_PATH="$runtime/node_modules" \
+      "$bin" brain update --version "$ADE_MIN_VERSION" --no-restart --foreground >> "$log" 2>&1 \
+      || echo "$(date -u +%FT%TZ) installing ADE $ADE_MIN_VERSION failed; starting ${version:-the image ADE}" >> "$log"
+    need_pick=1
+  fi
 fi
 # `daex` beside the persistent-disk `ade`: the `--foreground` update above runs
 # in the old process, which only replaces `ade`. Anything already named `daex`

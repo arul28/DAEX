@@ -76,7 +76,8 @@ export type IntegrationsPageId =
   | "mcp"
   | `mac-${MacAppId}`
   | `app-${string}`
-  | `vendor-${string}`;
+  | `vendor-${string}`
+  | `custom-${string}`;
 
 const CHECKING: IntegrationSummary = { tone: "checking", label: "Checking…" };
 const UNKNOWN: IntegrationSummary = { tone: "neutral", label: "Couldn't check" };
@@ -632,6 +633,16 @@ export function IntegrationsHome({
               <DownloadSimple size={14} weight="bold" />
               Import {registry.found.length} from your other tools
             </button>
+          ) : servers.length > 0 ? (
+            <button
+              type="button"
+              className="ade-ca-footer-btn"
+              data-testid="integrations-manage-mcp"
+              onClick={() => onOpen("mcp")}
+            >
+              <Plugs size={14} weight="bold" />
+              Manage MCP servers ({servers.length})
+            </button>
           ) : null}
           <button
             type="button"
@@ -651,11 +662,12 @@ export function IntegrationsHome({
           editing={null}
           existingNames={servers.map((server) => server.name)}
           heldSecretKeys={registry.check?.heldSecretKeys ?? null}
+          scopes={scopes}
           onClose={() => setAddingOwn(false)}
           onSave={async (server, secrets) => {
             const error = await registry.saveServer(server, secrets, "create");
             if (error) return error;
-            showToast({ tone: "success", title: `Added ${server.name}`, message: "New chats get it from now on." });
+            showToast({ tone: "success", title: `Added ${server.name}`, message: "New chats get it within the scope you chose." });
             setAddingOwn(false);
             return null;
           }}

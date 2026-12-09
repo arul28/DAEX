@@ -71,6 +71,8 @@ Agent-focused command-line interface for DAEX.
                                                     Drafts and scheduled sends
     $ daex session show | move | snooze | wake | clear-woke
                                                     A chat or CLI session on the Work board: file it, snooze it until a deadline
+    $ daex groups list | add | remove | rename | dissolve
+                                                    Organize chats and lanes into Workstream Groups in the Work sidebar & board
     $ daex linear create | edit | comment | set-state | assign | issue | graphql
                                                     Create, read, and edit Linear issues
     $ daex jira status | connect | projects | list | issue | create | edit
@@ -115,7 +117,7 @@ Agent-focused command-line interface for DAEX.
     $ daex settings list <words>                    Settings you can change by name, and what each accepts
     $ daex settings get|set|reset <id> [value]      Read or change one; --on "<computer>" where it can differ per computer
     $ daex settings find <words>                    Where a DAEX setting or page is, as a link the chat shows as a chip
-    $ daex update status | check | install | dismiss Read auto-update state and drive install
+    $ daex update                                   Update DAEX on this machine and restart its brain
     $ daex tools status | ensure | gc               Inspect and populate the pinned agent-CLI cache
     $ daex actions list | describe | run | status | wait  Escape hatch for every DAEX service action
     $ daex cursor cloud agents | runs | artifacts | repos | models | me
@@ -1041,6 +1043,8 @@ Agent-focused command-line interface for DAEX.
                                                     Drafts and scheduled sends
     $ daex session show | move | snooze | wake | clear-woke
                                                     A chat or CLI session on the Work board: file it, snooze it until a deadline
+    $ daex groups list | add | remove | rename | dissolve
+                                                    Organize chats and lanes into Workstream Groups in the Work sidebar & board
     $ daex linear create | edit | comment | set-state | assign | issue | graphql
                                                     Create, read, and edit Linear issues
     $ daex jira status | connect | projects | list | issue | create | edit
@@ -1085,7 +1089,7 @@ Agent-focused command-line interface for DAEX.
     $ daex settings list <words>                    Settings you can change by name, and what each accepts
     $ daex settings get|set|reset <id> [value]      Read or change one; --on "<computer>" where it can differ per computer
     $ daex settings find <words>                    Where a DAEX setting or page is, as a link the chat shows as a chip
-    $ daex update status | check | install | dismiss Read auto-update state and drive install
+    $ daex update                                   Update DAEX on this machine and restart its brain
     $ daex tools status | ensure | gc               Inspect and populate the pinned agent-CLI cache
     $ daex actions list | describe | run | status | wait  Escape hatch for every DAEX service action
     $ daex cursor cloud agents | runs | artifacts | repos | models | me
@@ -1362,6 +1366,8 @@ Agent-focused command-line interface for DAEX.
                                                     Drafts and scheduled sends
     $ daex session show | move | snooze | wake | clear-woke
                                                     A chat or CLI session on the Work board: file it, snooze it until a deadline
+    $ daex groups list | add | remove | rename | dissolve
+                                                    Organize chats and lanes into Workstream Groups in the Work sidebar & board
     $ daex linear create | edit | comment | set-state | assign | issue | graphql
                                                     Create, read, and edit Linear issues
     $ daex jira status | connect | projects | list | issue | create | edit
@@ -1406,7 +1412,7 @@ Agent-focused command-line interface for DAEX.
     $ daex settings list <words>                    Settings you can change by name, and what each accepts
     $ daex settings get|set|reset <id> [value]      Read or change one; --on "<computer>" where it can differ per computer
     $ daex settings find <words>                    Where a DAEX setting or page is, as a link the chat shows as a chip
-    $ daex update status | check | install | dismiss Read auto-update state and drive install
+    $ daex update                                   Update DAEX on this machine and restart its brain
     $ daex tools status | ensure | gc               Inspect and populate the pinned agent-CLI cache
     $ daex actions list | describe | run | status | wait  Escape hatch for every DAEX service action
     $ daex cursor cloud agents | runs | artifacts | repos | models | me
@@ -2483,38 +2489,35 @@ DAEX settings
     $ daex settings actions --text                   Raw settings service actions
 
 ## daex update --help
-Auto-update
+Update
 
-  Auto-update commands query and drive DAEX desktop's auto-updater. The desktop
-  app owns the updater process; CLI parity exists so agents can read state and,
-  when explicitly requested by the user, trigger a check, install, or dismiss
-  the post-install notice. quitAndInstall relaunches the desktop app and only
-  succeeds when status is "ready".
+  Update DAEX on this machine. It is the "Update & restart" the phone
+  and the desktop offer: an open DAEX app installs its own update; a
+  machine with no app (a server, a CLI-only install) updates its runtime. The
+  brain then restarts, and the chats it was running continue after the
+  restart. With nothing newer on the machine's track (Stable or Beta), nothing
+  installs and nothing restarts.
 
-    $ daex --socket update status --text            Read AutoUpdateSnapshot (status, version, progress, last failed install)
-    $ daex --socket update check --text             Trigger a background update check
-    $ daex --socket update install --text           Refresh latest, restore a vanished staged installer if needed, then quit and install when ready
-    $ daex --socket update dismiss --text           Clear the recently-installed banner
-    $ daex --socket update actions --text           List callable update actions
+    $ daex update                                   Update this machine
+    $ daex update --version v1.2.140                Install that release (on the machine's own track)
+    $ daex update status                            This machine's version and last update, and the open app's updater
+    $ daex update check                             Whether this machine's release is there (changes nothing)
 
-  Snapshot status values: idle, checking, downloading, ready, installing, error.
-  "installing" appears between quitAndInstall and the desktop relaunch. That
-  window is deliberately long — the OS installer stages the new bundle in
-  process on macOS, so the app is only force-quit after a hard bound of several
-  minutes (about a minute on Windows/Linux, where staging is external). Do NOT
-  read a few slow minutes in "installing" as a hang, and do not kill the desktop
-  app to "unstick" it: that is exactly what makes an install fail to land.
+  To update another machine, run `daex update` on it, or press Update &
+  restart for it in the DAEX app or on the phone.
 
-  If quitAndInstall fails before the native handoff, status returns to ready
-  with parked.reason and the pending-install record is cleared. If the staged
-  ZIP or NSIS installer is gone from the updater cache, install re-downloads it
-  before uninstalling the background service or handing off to the OS. If the
-  app quits but relaunches on the OLD version, the install did not land: the
-  next snapshot carries "lastInstallFailed": { targetVersion, attempt }, which
-  survives the restart.
-  Check that field before re-offering the same update — the first failure keeps
-  the downloaded archive so a retry is just another install, and only a second
-  failure discards the download and forces a fresh one.
+  If the brain on this machine does not start, run `daex brain update`: it
+  updates the runtime without the brain. Agents: update a machine only when the
+  person asks, because the restart stops its running turns until they continue.
+
+  On a machine with the DAEX app open, `daex update status` also shows the
+  app's updater: idle, checking, downloading (with progress), ready,
+  installing or error. "installing" lasts several minutes on macOS (about a
+  minute on Windows and Linux) while the installer stages the new app. Do not
+  read it as a hang, and do not kill the app to "unstick" it: that is what
+  makes an install fail to land. "last install failed" means the app came back
+  on the old version; `daex update` retries it, and a second failure
+  downloads the update again.
 
 ## daex actions --help
 DAEX actions

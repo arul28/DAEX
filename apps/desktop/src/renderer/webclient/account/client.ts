@@ -17,6 +17,7 @@ import type { CloudApiClientOptions } from "../../../shared/cloudApiClient";
 import { cloudClientHeaders } from "../../../shared/cloudClientHeaders";
 import { ConditionalEtagCache, type ConditionalEtagLookup } from "../../../shared/conditionalEtagCache";
 import { BootstrapCloudSeedStore, parseBootstrapPayload, type WebBootstrapCloudSeedData } from "./bootstrapSeed";
+import { canUseClerkFrontendApiFromOrigin } from "./clerkFrontendApi";
 import {
   ACCOUNT_MACHINE_CLOUD_COMPUTER_CODE,
   ACCOUNT_MACHINE_CLOUD_COMPUTER_ERROR,
@@ -674,9 +675,17 @@ export class BrowserAccountClient {
     }
   }
 
-  /** Clerk's Frontend API origin (the OAuth issuer), for ADE's own sign-in card. */
+  /**
+   * Clerk's Frontend API origin (the OAuth issuer), for ADE's own sign-in card.
+   * Returns null when this page's origin is not same-site with a production
+   * Clerk FAPI host (e.g. `app.daex.dev` or preview `*.pages.dev` calling
+   * `clerk.ade-app.dev`), so the card falls back directly to Clerk's hosted
+   * OAuth page instead of triggering `origin_invalid`.
+   */
   clerkFrontendApiBase(): string | null {
-    return this.config?.issuer ?? null;
+    const issuer = this.config?.issuer ?? null;
+    if (!issuer) return null;
+    return canUseClerkFrontendApiFromOrigin(issuer, this.location.origin) ? issuer : null;
   }
 
   /**

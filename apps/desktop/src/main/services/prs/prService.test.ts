@@ -5921,4 +5921,25 @@ describe("unlinkChatSession tombstones", () => {
       expect.objectContaining({ prId: "pr-1", sessionId: "chat-1" }),
     );
   });
+
+  it("rejects missing prId/args in retargetBase, rerunChecks, getWorkflowGraph, and getCheckLog before SQLite lookup", async () => {
+    const { expectedErrorKind } = await import("../../../shared/expectedError");
+    const db = makeMockDb();
+    const { service } = buildService({ db });
+
+    for (const call of [
+      () => service.retargetBase(undefined as never, "main"),
+      () => service.retargetBase("pr-1", undefined as never),
+      () => service.rerunChecks(undefined as never),
+      () => service.rerunChecks({ prId: "" }),
+      () => service.getWorkflowGraph(undefined as never),
+      () => service.getCheckLog(undefined as never),
+    ]) {
+      const err = await call().catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(Error);
+      expect((err as Error).name).not.toBe("TypeError");
+      expect(expectedErrorKind(err)).toBe("user");
+    }
+    expect(db.get).not.toHaveBeenCalled();
+  });
 });

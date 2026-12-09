@@ -42,6 +42,11 @@ export type AcpRuntimeState<TSteer = unknown> = {
   session: AcpSession;
   /** Permission posture latched into this provider runtime. */
   permissionMode: AgentChatAcpPermissionMode;
+  /**
+   * DAEX's mode value the session was opened with, before the dialect's own
+   * spelling (Devin's own mode, `bypass`; every other agent's ACP ladder value).
+   */
+  openedModeValue?: string;
   /** Identity of the spawn this session was opened on. A change forces a restart. */
   invocationKey: string;
   /**
@@ -172,6 +177,7 @@ export type CreateAcpRuntimeArgs<TSteer> = {
   supervisionPreflight: { ok: boolean; detail?: string } | null;
   supervisionAlreadyNotified: boolean;
   mcpServers?: OpenAcpSessionArgs["mcpServers"];
+  registryMcpBridge?: OpenAcpSessionArgs["registryMcpBridge"];
   daexHttpMcpLeases?: OpenAcpSessionArgs["daexHttpMcpLeases"];
   privateProcess?: OpenAcpSessionArgs["privateProcess"];
   /**
@@ -181,6 +187,7 @@ export type CreateAcpRuntimeArgs<TSteer> = {
    */
   resolveMcpServers?: () => Promise<{
     mcpServers?: OpenAcpSessionArgs["mcpServers"];
+    registryMcpBridge?: OpenAcpSessionArgs["registryMcpBridge"];
     daexHttpMcpLeases?: OpenAcpSessionArgs["daexHttpMcpLeases"];
     privateProcess?: boolean;
   }>;
@@ -565,6 +572,7 @@ export async function createAcpRuntime<TSteer>(
   try {
     const resolvedMcp = args.resolveMcpServers ? await args.resolveMcpServers() : null;
     const mcpServers = resolvedMcp?.mcpServers ?? args.mcpServers ?? [];
+    const registryMcpBridge = resolvedMcp?.registryMcpBridge ?? args.registryMcpBridge;
     const daexHttpMcpLeases = resolvedMcp?.daexHttpMcpLeases ?? args.daexHttpMcpLeases;
     const privateProcess = resolvedMcp?.privateProcess ?? args.privateProcess;
     session = await openAcpSession({
@@ -579,6 +587,7 @@ export async function createAcpRuntime<TSteer>(
       supervisionPreflight: args.supervisionPreflight,
       supervisionAlreadyNotified: args.supervisionAlreadyNotified,
       mcpServers,
+      ...(registryMcpBridge ? { registryMcpBridge } : {}),
       ...(daexHttpMcpLeases?.length ? { daexHttpMcpLeases } : {}),
       ...(privateProcess ? { privateProcess: true } : {}),
       ...(args.systemPromptAppend ? { systemPromptAppend: args.systemPromptAppend } : {}),
@@ -620,6 +629,7 @@ export async function createAcpRuntime<TSteer>(
     dialect: args.dialect,
     session,
     permissionMode: args.permissionMode,
+    openedModeValue: args.nativeModeValue,
     invocationKey: args.invocationKey,
     invocationKeyWithoutEffortFlag: acpInvocationKeyWithout(args.spawnPlan, args.dialect.reasoningEffortOption?.spawnFlag),
     activeTurnId: null,

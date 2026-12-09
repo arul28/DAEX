@@ -23,6 +23,7 @@ import type {
   UserInputRequestParams,
 } from "@muse-code/sdk/dist/src/msp.js";
 import { buildAcpPromptBlocks, type AcpResolvedAttachment } from "./acpHost/acpPromptBlocks";
+import { chooseProviderOption, museProviderOptions, pickedOptionCandidates } from "../../../shared/providerOptionChooser";
 
 const MUSE_REASONING_EFFORTS: readonly ReasoningEffort[] = [
   "none",
@@ -262,6 +263,16 @@ export function buildMuseApprovalCard(request: ApprovalRequestParams, cardId: st
     })),
     providerMetadata: {
       muse: true,
+      // Whether the choice Deny sends takes the person's reason: only then
+      // does the card offer one (another choice taking feedback is not enough).
+      denyTakesFeedback: museChoiceForAnswer(request.availableChoices, { decision: "decline" })?.acceptsFeedback === true,
+      // Each choice's kind, so every client can draw Muse's own choices and
+      // send one back by id (`requestProviderOptions`).
+      optionKinds: museProviderOptions(request.availableChoices).map((option) => ({
+        optionId: option.id,
+        kind: option.kind,
+        ...(option.explicitOnly ? { explicitOnly: true } : {}),
+      })),
       approvalId: request.approvalId,
       toolName: request.toolName,
       subject: request.subject,
@@ -272,38 +283,19 @@ export function buildMuseApprovalCard(request: ApprovalRequestParams, cardId: st
 }
 
 /**
- * Which Muse choice an ADE answer means. An explicit option pick wins; the
- * generic accept / accept-for-session / decline buttons map onto the choice
- * with the matching decision and scope. Never fails open: no deny choice and
- * a decline means "no choice" (the caller interrupts instead). A decline never
- * takes an approve pick sent beside it (`--deny --answers-json`).
+ * Which Muse choice an ADE answer means, read by the shared chooser
+ * (`providerOptionChooser.ts`): an explicit option pick wins, the generic
+ * accept / accept-for-session / decline buttons map onto the choice with the
+ * matching decision and scope, a decline never takes an approve pick sent
+ * beside it (`--deny --answers-json`), and an accept with a deny pick denies.
+ * Never fails open: no fitting choice is null (the caller stops the turn).
  */
 export function museChoiceForAnswer(
   choices: readonly ApprovalChoice[],
   answer: { decision?: AgentChatApprovalDecision; responseText?: string | null; answers?: Record<string, string | string[]> },
 ): ApprovalChoice | null {
-  const decision = answer.decision ?? "decline";
-  const allowing = decision === "accept" || decision === "accept_for_session";
-  const explicit = [
-    answer.responseText?.trim(),
-    ...Object.values(answer.answers ?? {}).flat(),
-  ].find((value): value is string => typeof value === "string"
-    && choices.some((choice) => choice.choiceId === value && (allowing || !isApprove(choice))));
-  if (explicit) return choices.find((choice) => choice.choiceId === explicit) ?? null;
-  if (decision === "accept_for_session") {
-    return choices.find((choice) => isApprove(choice) && choice.scope === "session")
-      ?? choices.find((choice) => isApprove(choice) && choice.scope === "localPersistent")
-      ?? choices.find((choice) => isApprove(choice))
-      ?? null;
-  }
-  if (decision === "accept") {
-    return choices.find((choice) => isApprove(choice) && choice.scope === "once")
-      ?? choices.find((choice) => isApprove(choice))
-      ?? null;
-  }
-  return choices.find((choice) => String(choice.decision) === "denied" && choice.scope === "once")
-    ?? choices.find((choice) => String(choice.decision).startsWith("denied"))
-    ?? null;
+  const chosen = chooseProviderOption(museProviderOptions(choices), answer.decision ?? "decline", pickedOptionCandidates(answer));
+  return chosen ? choices.find((choice) => choice.choiceId === chosen.id) ?? null : null;
 }
 
 /** A Muse `request_user_input` prompt as an ADE question card. */

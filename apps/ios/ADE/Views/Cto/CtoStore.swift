@@ -805,6 +805,8 @@ final class CtoStore: ObservableObject {
       }
       archiveError = nil
     } catch {
+      // A newer search cancelled this one; it shows its own result.
+      if error is CancellationError || Task.isCancelled { return }
       guard generation == archiveGeneration else { return }
       archiveError = ctoShortError(error, fallback: "Couldn't read the archive")
     }
@@ -841,6 +843,11 @@ final class CtoStore: ObservableObject {
 
   // MARK: Notes
 
+  func noteSaved() { savedTick += 1 }
+
+  /// The CTO and its home: a change re-reads the archive.
+  var archiveHomeKey: String { "\(sessionId ?? "")|\(homeMachineKey ?? "")" }
+
   func saveNotes(_ scope: NotesScope, text: String, baseHash: String?) async -> NotesSaveResult {
     if isFixture {
       switch scope {
@@ -855,9 +862,7 @@ final class CtoStore: ObservableObject {
       memory = try await sync.updateCtoNotes(scope: scope.rawValue, text: text, baseHash: baseHash)
       return .saved
     } catch {
-      let message = (error as NSError).localizedDescription
-      if message.contains(ctoNotesChangedError) { return .conflict }
-      return .failed(ctoShortError(error, fallback: "Couldn't save"))
+      return ctoNotesSaveResult(error)
     }
   }
 
@@ -898,9 +903,7 @@ final class CtoStore: ObservableObject {
       writtenSkills[name] = written.skill
       return .saved
     } catch {
-      let message = (error as NSError).localizedDescription
-      if message.contains(ctoNotesChangedError) { return .conflict }
-      return .failed(ctoShortError(error, fallback: "Couldn't save"))
+      return ctoNotesSaveResult(error)
     }
   }
 
@@ -1210,3 +1213,5 @@ func ctoSkillDescription(_ text: String) -> String? {
   }
   return nil
 }
+
+extension CtoStore: CtoMemoryHost {}

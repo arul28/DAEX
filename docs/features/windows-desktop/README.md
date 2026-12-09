@@ -30,7 +30,7 @@ Windows-specific files only; the shared files are in the
 | `…/capture.cpp/.h`, `video.cpp/.h` | GDI `BitBlt` (private) and `PrintWindow` (shared) frames; Media Foundation H.264 for live view and MP4. |
 | `…/credentials.cpp/.h`, `setup.cpp` | The saved Windows password in Credential Manager (never on the wire); the bounded admin prompt that starts `setup-elevated`. |
 | `…/common.cpp/.h`, `json.cpp/.h` | Error codes, logging, line writer, JSON value. |
-| `apps/desktop/scripts/build-windows-desktop-driver.mjs` | Builds the `.exe` into `resources/native`. |
+| `apps/desktop/scripts/build-windows-desktop-driver.mjs` | Builds the `.exe` into `resources/native`. The release's win32 runtime job also packs it into the runtime archive (`copyWindowsNativeHelpers` in `apps/ade-cli/scripts/package-native-deps.mjs`), so a Windows machine with only the CLI has `daex screen`; the same step packs `ade-cli-launcher.exe` (the native launcher behind `gh` in agent shells), which `resolveWindowsCliLauncherSource` finds there. |
 | `apps/desktop/src/main/services/native/nativeHelperPaths.ts` | `resolveWindowsDesktopDriverBinary`. |
 | `apps/desktop/src/main/services/windowsDesktop/windowsDesktopSeatProvider.ts` | The Windows `DesktopSeatProvider`: Mac ops plus `windows.status` / `windows.setup` and `seatMode` + consent on `display.create`. |
 | `apps/desktop/src/main/services/windowsDesktop/windowsDesktopDriverClient.ts` | NDJSON client; reuses `macDesktopDriverClient.ts` for protocol, backoff, health, and the retire (exit 75) restart that replays queued requests. |
@@ -171,6 +171,12 @@ The pane's first card is the wizard; an agent asks with an ask card.
    renderer, RPC, logs or sync. A rejected saved password is forgotten. CLI:
    `daex screen setup --allow-prompt --save-password` /
    `--forget-password`; password text is never an argument.
+   With no saved password, a private start asks with the same DAEX dialog
+   (in front of every window, account filled in, "Remember" ticked), signs in
+   with it, and saves it only after Windows accepts it and only when Remember
+   stays ticked. Remote Desktop never prompts by itself. A typed password
+   Windows rejects is not saved (`WINDOWS_DESKTOP_WRONG_PASSWORD`, "Nothing
+   was saved").
 3. **Keep the PC unlocked.** A locked PC pauses the agent
    (`WINDOWS_DESKTOP_LOCKED`).
 

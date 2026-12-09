@@ -181,7 +181,7 @@ struct CloudLaneHeaderStateButton: View {
     case .asleep, .stopping: dotColor = ADEColor.textMuted
     case .waking, .trouble: dotColor = ADEColor.warning
     }
-    let word = computer.unavailable != nil && power == .trouble ? CloudMacWords.unavailableLabel : power.text(macPhase: computer.macPhase)
+    let word = computer.unavailable != nil && power == .trouble ? CloudMacWords.unavailableLabel : power.text(macPhase: computer.macPhase, updating: computer.updating)
     return Shown(
       word: word,
       symbol: symbol,
@@ -779,7 +779,7 @@ struct CloudLaneStatusSheet: View {
       return PowerAction(title: title, symbol: mac ? "play.circle" : "sun.max", secondary: power == .asleep) { wake() }
     }
     if power == .waking {
-      return PowerAction(title: mac ? "\(power.text(macPhase: macPhase))…" : "Waking…", symbol: "sun.horizon", busy: true) {}
+      return PowerAction(title: "\(power.text(macPhase: macPhase, updating: instance.isUpdating))…", symbol: "sun.horizon", busy: true) {}
     }
     // A Mac also stops on its own a few minutes after work ends; "Stop now" saves its drive at once.
     if power == .awake, !model.changing {

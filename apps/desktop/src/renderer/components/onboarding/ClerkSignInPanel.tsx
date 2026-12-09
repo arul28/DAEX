@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useRef, useState, type FormEvent, type React
 import { AppleLogo, ArrowRight, CircleNotch, GithubLogo } from "@phosphor-icons/react";
 import { CLERK_CAPTCHA_ELEMENT_ID } from "../../webclient/account/clerkCaptcha";
 import { useClerkSignIn, type ClerkSignInSetup } from "../../webclient/account/useClerkSignIn";
+import { noteWebClientHumanInteraction } from "../../webclient/preConnectAnalytics";
 import { BRAND } from "../../../shared/brand";
 
 const PROVIDER_ORDER = ["oauth_google", "oauth_github", "oauth_apple"] as const;
@@ -88,10 +89,12 @@ export function ClerkSignInPanel({
 
   const onSubmitEmail = (event: FormEvent) => {
     event.preventDefault();
+    noteWebClientHumanInteraction();
     void flow.submitEmail(email);
   };
   const onSubmitCode = (event: FormEvent) => {
     event.preventDefault();
+    noteWebClientHumanInteraction();
     void flow.submitCode(code);
   };
 
@@ -127,7 +130,7 @@ export function ClerkSignInPanel({
             {step.session.email ? <span>{step.session.email}</span> : null}
           </span>
         </div>
-        <button type="button" className="ade-glass-primary" disabled={anyBusy} onClick={flow.continueAsCurrent}>
+        <button type="button" className="ade-glass-primary" disabled={anyBusy} onClick={() => { noteWebClientHumanInteraction(); flow.continueAsCurrent(); }}>
           {/* The row above names the account; a long email would wrap the button. */}
           {step.session.name ? `Continue as ${step.session.name.split(" ")[0]}` : "Continue"}
           <ArrowRight size={16} weight="bold" className="ade-glass-primary-arrow" />
@@ -191,7 +194,7 @@ export function ClerkSignInPanel({
                 type="button"
                 className="ade-glass-secondary ade-clerk-provider"
                 disabled={anyBusy}
-                onClick={() => void flow.continueWithProvider(strategy)}
+                onClick={() => { noteWebClientHumanInteraction(); void flow.continueWithProvider(strategy); }}
               >
                 {busy === `oauth_${strategy}` ? (
                   <CircleNotch size={16} weight="bold" className="animate-spin" />

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { AgentChatUsageLimitResume } from "../../../shared/types/chat";
 import { createChatAutoResumeCoordinator } from "./chatAutoResumeCoordinator";
-import type { ChatAutoResumeAnalyticsProperties } from "./chatAutoResumeCoordinator";
+import type { ChatAutoResumeAnalyticsProperties, ChatAutoResumeCoordinatorDeps } from "./chatAutoResumeCoordinator";
 import type { ChatScheduledWorkRecord } from "./chatScheduledWorkScheduler";
 
 /**
@@ -10,7 +10,13 @@ import type { ChatScheduledWorkRecord } from "./chatScheduledWorkScheduler";
  * scheduler-fired resume can advance it and only these direct calls can show
  * that a record was dropped rather than merely reset.
  */
-function createHarness() {
+function createHarness(
+  options: {
+    deps?: Partial<ChatAutoResumeCoordinatorDeps>;
+    /** The scheduler's durable unattended ledger, shared across coordinators to model a restart. */
+    ledger?: Map<string, { autoResumes: number; autoResumeFailures: number }>;
+  } = {},
+) {
   const rows = new Map<string, ChatScheduledWorkRecord>();
   const notices: Array<{ sessionId: string; message: string }> = [];
   const captures: ChatAutoResumeAnalyticsProperties[] = [];
@@ -30,6 +36,11 @@ function createHarness() {
       const row = rows.get(id);
       if (row) row.status = "cancelled";
       return row ?? null;
+    },
+    unattendedAutoResumes: (sessionId: string) => options.ledger?.get(sessionId)?.autoResumes ?? null,
+    unattendedAutoResumeFailures: (sessionId: string) => options.ledger?.get(sessionId)?.autoResumeFailures ?? null,
+    setUnattendedAutoResumes: (sessionId: string, count: number, consecutiveFailures = 0) => {
+      options.ledger?.set(sessionId, { autoResumes: count, autoResumeFailures: consecutiveFailures });
     },
   };
   const resumeStates: Array<AgentChatUsageLimitResume | null> = [];
@@ -62,6 +73,7 @@ function createHarness() {
       resumeStates.push(resume);
     },
     logger: { info: vi.fn(), warn: vi.fn(), debug: vi.fn(), error: vi.fn() } as never,
+    ...options.deps,
   });
 
   /** One usage-limit failure against an exact reset instant. */
@@ -290,16 +302,16 @@ describe("auto-resume arm ordering and state exposure", () => {
       scheduleId: "auto-resume:chat-1",
       attempts: 1,
     });
-    expect(coordinator.streakState("chat-1")).toEqual({ attempts: 1, paused: false });
+    expect(coordinator.streakState("chat-1")).toEqual({ attempts: 1, unattendedResumes: 1, paused: false });
 
     await failAtUsageLimit("chat-1", 90);
     await failAtUsageLimit("chat-1", 150);
     expect(resumeStates.at(-1)).toMatchObject({ state: "paused", attempts: 2 });
-    expect(coordinator.streakState("chat-1")).toEqual({ attempts: 2, paused: true });
+    expect(coordinator.streakState("chat-1")).toEqual({ attempts: 2, unattendedResumes: 2, paused: true });
 
     coordinator.cancelForSession("chat-1", "user_message");
     expect(resumeStates.at(-1)).toBeNull();
-    expect(coordinator.streakState("chat-1")).toEqual({ attempts: 0, paused: false });
+    expect(coordinator.streakState("chat-1")).toEqual({ attempts: 0, unattendedResumes: 0, paused: false });
   });
 
   it("reports no_reset when the limit is live but the provider published no reset", async () => {
@@ -451,19 +463,19 @@ describe("auto-resume arm ordering and state exposure", () => {
     await failAtUsageLimit("chat-1", 90);
     await failAtUsageLimit("chat-1", 150);
     const capped = coordinator.streakState("chat-1");
-    expect(capped).toEqual({ attempts: 2, paused: true });
+    expect(capped).toEqual({ attempts: 2, unattendedResumes: 2, paused: true });
 
     await coordinator.cancelForSession("chat-1", "manual_resume");
-    expect(coordinator.streakState("chat-1")).toEqual({ attempts: 0, paused: false });
+    expect(coordinator.streakState("chat-1")).toEqual({ attempts: 0, unattendedResumes: 0, paused: false });
     const epochAtDispatch = coordinator.cancelEpochFor("chat-1");
 
     // A stale epoch means someone newer already decided what this streak
     // means — Turn on, a user message, an opt-out.
     coordinator.restoreStreak("chat-1", { ...capped, epochAtDispatch: epochAtDispatch - 1 });
-    expect(coordinator.streakState("chat-1")).toEqual({ attempts: 0, paused: false });
+    expect(coordinator.streakState("chat-1")).toEqual({ attempts: 0, unattendedResumes: 0, paused: false });
 
     coordinator.restoreStreak("chat-1", { ...capped, epochAtDispatch });
-    expect(coordinator.streakState("chat-1")).toEqual({ attempts: 2, paused: true });
+    expect(coordinator.streakState("chat-1")).toEqual({ attempts: 2, unattendedResumes: 2, paused: true });
   });
 
   it("noteRowStatusChanged projects the row's pause onto the stored state", async () => {
@@ -604,5 +616,120 @@ describe("auto-resume arm ordering and state exposure", () => {
 
     expect(resumeStates.at(-1)).toBeNull();
     expect(rows.get("auto-resume:chat-1")?.status).toBe("cancelled");
+  });
+});
+
+/**
+ * Runaway protection: a long unattended chat eventually pauses after
+ * `AUTO_RESUME_MAX_UNATTENDED_RESUMES` (persisted across brain restarts), and
+ * a limit that is itself a multi-day weekly/monthly limit never arms unattended.
+ */
+describe("auto-resume runaway caps", () => {
+  it("caps unattended resumes after the loosened ceiling even when resumed turns finish cleanly", async () => {
+    const { coordinator, notices, resumeStates, failAtUsageLimit } = createHarness();
+
+    for (let i = 0; i < 8; i += 1) {
+      await failAtUsageLimit("chat-1", 30 + i * 30);
+      coordinator.noteResumeTurnStarted("chat-1");
+      coordinator.noteTurnFinished("chat-1");
+    }
+    notices.length = 0;
+    await failAtUsageLimit("chat-1", 280);
+
+    expect(resumeStates.at(-1)).toMatchObject({ state: "paused" });
+    expect(notices.map((notice) => notice.message)).toEqual(["Auto-resume paused"]);
+
+    // Only a person clears it.
+    coordinator.cancelForSession("chat-1", "user_message");
+    await failAtUsageLimit("chat-1", 260);
+    expect(resumeStates.at(-1)).toMatchObject({ state: "armed", attempts: 1 });
+  });
+
+  it("keeps the unattended count across a brain restart", async () => {
+    const ledger = new Map<string, { autoResumes: number; autoResumeFailures: number }>();
+    const before = createHarness({ ledger });
+    for (let i = 0; i < 8; i += 1) {
+      await before.failAtUsageLimit("chat-1", 30 + i * 30);
+      before.coordinator.noteResumeTurnStarted("chat-1");
+      before.coordinator.noteTurnFinished("chat-1");
+    }
+    await Promise.resolve();
+    expect(ledger.get("chat-1")).toEqual({ autoResumes: 8, autoResumeFailures: 0 });
+
+    const after = createHarness({ ledger });
+    await after.failAtUsageLimit("chat-1", 150);
+    expect(after.resumeStates.at(-1)).toMatchObject({ state: "paused" });
+    expect(after.rows.size).toBe(0);
+  });
+
+  it("keeps the two-failure brake across a brain restart and clears it after a completed resume", async () => {
+    const ledger = new Map<string, { autoResumes: number; autoResumeFailures: number }>();
+    const before = createHarness({ ledger });
+    await before.failAtUsageLimit("chat-1", 30);
+    await before.failAtUsageLimit("chat-1", 90);
+    expect(ledger.get("chat-1")).toEqual({ autoResumes: 2, autoResumeFailures: 2 });
+
+    // A restart does not reset the back-to-back failure streak.
+    const afterRestart = createHarness({ ledger });
+    await afterRestart.failAtUsageLimit("chat-1", 150);
+    expect(afterRestart.resumeStates.at(-1)).toMatchObject({ state: "paused", attempts: 2 });
+    expect(afterRestart.rows.size).toBe(0);
+
+    // If a resumed turn fires after a restart and completes cleanly, the failure
+    // streak clears on disk while the total unattended count stays intact.
+    const afterCleanResume = createHarness({ ledger });
+    afterCleanResume.coordinator.noteResumeTurnStarted("chat-1");
+    afterCleanResume.coordinator.noteTurnFinished("chat-1");
+    await Promise.resolve();
+    expect(ledger.get("chat-1")).toEqual({ autoResumes: 2, autoResumeFailures: 0 });
+  });
+
+  it("preserves unattendedResumes across failed manual-resume restore including after restart", async () => {
+    const ledger = new Map<string, { autoResumes: number; autoResumeFailures: number }>();
+    const before = createHarness({ ledger });
+    for (let i = 0; i < 5; i += 1) {
+      await before.failAtUsageLimit("chat-1", 30 + i * 30);
+      before.coordinator.noteResumeTurnStarted("chat-1");
+      before.coordinator.noteTurnFinished("chat-1");
+    }
+    await before.failAtUsageLimit("chat-1", 210);
+    expect(ledger.get("chat-1")).toEqual({ autoResumes: 6, autoResumeFailures: 1 });
+
+    // After a restart, cold streakState reports failure attempts separately from unattendedResumes.
+    const after = createHarness({ ledger });
+    const snapshot = after.coordinator.streakState("chat-1");
+    expect(snapshot).toEqual({ attempts: 1, unattendedResumes: 6, paused: false });
+
+    await after.coordinator.cancelForSession("chat-1", "manual_resume");
+    const epochAtDispatch = after.coordinator.cancelEpochFor("chat-1");
+    after.coordinator.restoreStreak("chat-1", { ...snapshot, epochAtDispatch });
+    await Promise.resolve();
+
+    expect(after.coordinator.streakState("chat-1")).toEqual({ attempts: 1, unattendedResumes: 6, paused: false });
+    expect(ledger.get("chat-1")).toEqual({ autoResumes: 6, autoResumeFailures: 1 });
+  });
+
+  it("pauses instead of arming when the limit itself is a weekly/monthly window", async () => {
+    const weekly = createHarness();
+    await weekly.failAtUsageLimit("chat-2", 3 * 24 * 60);
+    expect(weekly.rows.size).toBe(0);
+    expect(weekly.resumeStates.at(-1)).toMatchObject({ state: "paused" });
+  });
+
+  it("pauses instead of arming when the account weekly window is already exhausted even if the error says session", async () => {
+    const { coordinator, rows, resumeStates } = createHarness({
+      deps: { exhaustedLongWindow: () => "weekly" },
+    });
+    coordinator.maybeArmAfterUsageLimit({
+      sessionId: "chat-3",
+      provider: "claude",
+      resetAtMs: Date.now() + 30 * 60_000,
+      limitKind: "session",
+      error: { message: "You've hit your usage limit.", errorInfo: "usageLimitReached" },
+    });
+    await coordinator.whenArmed("chat-3");
+    await Promise.resolve();
+    expect(rows.size).toBe(0);
+    expect(resumeStates.at(-1)).toMatchObject({ state: "paused" });
   });
 });

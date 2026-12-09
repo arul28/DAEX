@@ -16,6 +16,7 @@ import {
   MCP_TRANSPORT_LABEL,
   type McpRegistryServer,
 } from "../../../../shared/mcpRegistry";
+import { mcpServerPageId } from "../mcp/mcpServerStatus";
 import {
   MAC_APPS_META,
   macAppNeedsAttention,
@@ -100,7 +101,7 @@ export function connectedAppsForMachine(args: {
         : (MCP_TRANSPORT_LABEL[server.transport] ?? null),
       side: projectsScopeSideLabel(server.projects),
       icon: { kind: "mcp" },
-      openAnchor: entry ? `vendor-${entry.id}` : "mcp",
+      openAnchor: mcpServerPageId(server),
     });
   }
 

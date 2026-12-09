@@ -7,11 +7,12 @@ import type {
   AgentChatTurnRecoveryAction,
 } from "../../../shared/types";
 import { CODEX_RECOVERY_ACTION_BY_TURN_ACTION } from "../../../shared/types";
+import { BRAND } from "../../../shared/brand";
 import { providerDisplayLabel } from "../../../shared/pendingInputLabels";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import type { Logger } from "../logging/logger";
 import { nowIso } from "../shared/utils";
-import { createChatQuietWatchdog, formatQuietMinutes, type ChatQuietWatchdog, type QuietInfo } from "./chatQuietWatchdog";
+import { createChatQuietWatchdog, formatQuietMinutes, type ChatQuietWatchdog, type QuietInfo, type QuietResolution } from "./chatQuietWatchdog";
 
 /**
  * What ADE does when a chat's turn goes quiet, for every provider: the
@@ -25,10 +26,55 @@ import { createChatQuietWatchdog, formatQuietMinutes, type ChatQuietWatchdog, ty
  */
 
 type TurnHealthEvent = Extract<AgentChatEvent, { type: "turn_health" }>;
-type CodexTurnStalledEvent = Extract<AgentChatEvent, { type: "codex_turn_stalled" }>;
 
-export type QuietTurnReason = "no_output" | "no_progress" | "runtime_state_unknown";
+export type QuietTurnReason =
+  | "no_output"
+  | "no_progress"
+  | "runtime_state_unknown"
+  /** The provider says it waits on the person, but no card ever opened here (Codex). */
+  | "waiting_on_approval"
+  | "waiting_on_input";
+
+/**
+ * The quiet card's actions. The card draws exactly these (`supportedActions`
+ * is the only source of its buttons), so a provider offers only what its
+ * `recoverTurn` answers: Codex can also nudge and retry on the same server.
+ */
+export function quietCardActions(provider: string): AgentChatTurnRecoveryAction[] {
+  return provider === "codex"
+    ? ["wait", "restart_resume", "nudge", "retry_same_runtime"]
+    : ["wait", "restart_resume"];
+}
+
+/**
+ * The legacy `codex_turn_stalled` for a quiet card, derived in this one place
+ * and sent beside `turn_health` while iPhones that draw only it are in use.
+ * Current clients ignore it.
+ */
+export function legacyCodexStallFor(
+  health: Extract<AgentChatEvent, { type: "turn_health" }>,
+  args: { threadId?: string | null; parentSessionId?: string | null },
+): Extract<AgentChatEvent, { type: "codex_turn_stalled" }> {
+  const recoveryOptions = health.supportedActions.flatMap((action) =>
+    action === "resume_turn" ? [] : [CODEX_RECOVERY_ACTION_BY_TURN_ACTION[action]]);
+  return {
+    type: "codex_turn_stalled",
+    turnId: health.turnId,
+    ...(args.threadId ? { threadId: args.threadId } : {}),
+    reason: health.reason === "runtime_state_unknown" ? "app_server_state_unknown" : health.reason,
+    message: health.message,
+    recoveryOptions,
+    ...(health.sourceSessionId ? { sourceSessionId: health.sourceSessionId } : {}),
+    ...(args.parentSessionId ? { parentSessionId: args.parentSessionId } : {}),
+    detectedAt: health.detectedAt,
+    turnStartedAt: health.turnStartedAt,
+    lastProgressAt: health.lastProgressAt,
+    automaticRecoveryAttempted: health.automaticRecoveryAttempted,
+  };
+}
 export type TurnRecoveryState = "recovering" | "recovered" | "failed";
+/** A turn-health card's actions other than Resume (which reports on its own). */
+export type TurnHealthCardAction = Exclude<AgentChatTurnRecoveryAction, "resume_turn">;
 
 /** The part of the chat service's session this module reads. */
 export type QuietTurnSession = {
@@ -60,6 +106,12 @@ export type QuietTurnHandlerDeps<TManaged extends QuietTurnSession> = {
    * turn that has waited on the person past the quiet threshold.
    */
   raiseWaitingAttention?: (managed: TManaged, message: string) => void;
+  /**
+   * A person's action on a turn-health card went through or failed (never
+   * Resume, never the parent's mirrored copy). For product analytics: no
+   * chat, turn, or message.
+   */
+  onRecoveryOutcome?: (managed: TManaged, event: { action: TurnHealthCardAction; outcome: "completed" | "failed" }) => void;
   /**
    * A provider with its own reading of the silence (Codex's app-server).
    * Returns true when it handled the silence itself.
@@ -94,24 +146,62 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
   const cardTurnIds = new Map<string, Set<string>>();
   /** Card actions running, keyed `sessionId:turnId`, for every provider. */
   const recoveriesInFlight = new Set<string>();
+  /**
+   * Clicks running through `recoverTurn`, per `sessionId:turnId`, oldest
+   * first. Each call owns its own entry (whether its progress already
+   * reported its analytics outcome) and removes only that entry, so a click
+   * refused as busy never touches the click that is running.
+   */
+  const clicksInFlight = new Map<string, Array<{ reported: boolean }>>();
+
+  /** A person's click the host refused before it ran: one `failed` outcome. */
+  const noteRefusedClick = (managed: TManaged, action: AgentChatTurnRecoveryAction): void => {
+    if (action === "resume_turn") return;
+    deps.onRecoveryOutcome?.(managed, { action, outcome: "failed" });
+  };
 
   const watchdog: ChatQuietWatchdog = createChatQuietWatchdog({
     onQuiet: (info) => handleQuiet(info),
-    // The agent came back after its card: a later silence in the same turn
-    // gets a card of its own.
-    onActivityAfterQuiet: (sessionId, turnId) => dropCard(sessionId, turnId),
+    onQuietResolved: (sessionId, turnId, how) => resolveCard(sessionId, turnId, how),
+    onSleptThrough: (sessionId, turnId, lateMs) =>
+      logger.info("agent_chat.quiet_watch_slept_through", { sessionId, turnId, lateMs }),
   });
 
   /** The key a card's "Still waiting on you" is posted under, apart from its turn's quiet card; once per card. */
   const waitingKey = (turnId: string, pendingItemId: string): string => `${turnId}#waiting_on_you#${pendingItemId}`;
 
-  const dropCard = (sessionId: string, turnId: string): void => {
+  /** Forget this turn's posted keys; true when its quiet card was up. */
+  const dropCard = (sessionId: string, turnId: string): boolean => {
     const posted = cardTurnIds.get(sessionId);
-    if (!posted) return;
+    if (!posted) return false;
+    const hadCard = posted.has(turnId);
     for (const key of [...posted]) {
       if (key === turnId || key.startsWith(`${turnId}#waiting_on_you#`)) posted.delete(key);
     }
     if (posted.size === 0) cardTurnIds.delete(sessionId);
+    return hadCard;
+  };
+
+  /**
+   * The silence behind a card nobody acted on is over. A later silence in the
+   * same turn gets a card of its own, and this one becomes a receipt (here and
+   * in an orchestration parent) that no longer offers Restart on a working
+   * turn.
+   */
+  const resolveCard = (sessionId: string, turnId: string, how: QuietResolution): void => {
+    if (!dropCard(sessionId, turnId)) return;
+    const managed = deps.getManaged(sessionId);
+    if (!managed || managed.deleted) return;
+    logger.info("agent_chat.turn_quiet_resolved", { sessionId, turnId, how });
+    const name = providerDisplayLabel(managed.session.provider, "The agent");
+    emitTurnRecovery(managed, {
+      turnId,
+      state: "recovered",
+      message: how === "activity" ? `${name} is answering again.` : `${name}'s turn ended.`,
+      automatic: true,
+      action: "wait",
+    });
+    deps.persistChatState(managed);
   };
 
   /** Remember a posted key for this chat; false when it was already posted. */
@@ -130,14 +220,14 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
 
   /**
    * The turn is quiet because the agent waits on the person (an open card).
-   * The agent is not stuck, so this offers no Restart: it says "Still waiting
-   * on you", points at the open card, and raises the chat's Needs-you
-   * attention once. Posted once per silence; an answer that brings the agent
-   * back clears it, so a later real silence still gets the quiet card.
+   * The agent is not stuck, and the open card already says it waits, so no
+   * card goes in the transcript: this raises the chat's Needs-you attention
+   * once. Once per silence; an answer that brings the agent back clears it,
+   * so a later real silence still gets the quiet card.
    */
   const postWaitingOnYou = (
     managed: TManaged,
-    args: { turnId: string; pendingItemId: string; turnStartedAt: number; lastProgressAt: number; silentMs: number },
+    args: { turnId: string; pendingItemId: string; silentMs: number },
   ): void => {
     const sessionId = managed.session.id;
     if (!markPosted(sessionId, waitingKey(args.turnId, args.pendingItemId))) return;
@@ -150,28 +240,10 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
       turnId: args.turnId,
       silentMs: args.silentMs,
     });
-    deps.emitChatEvent(managed, {
-      type: "turn_health",
-      provider,
-      turnId: args.turnId,
-      state: "stalled",
-      reason: "waiting_on_input",
-      message,
-      turnStartedAt: new Date(args.turnStartedAt).toISOString(),
-      lastProgressAt: new Date(args.lastProgressAt).toISOString(),
-      detectedAt: nowIso(),
-      recoveryCount: 0,
-      // Nothing to recover: the agent is waiting on the person, not stuck.
-      supportedActions: [],
-      automaticRecoveryAttempted: false,
-      sourceSessionId: sessionId,
-      pendingItemId: args.pendingItemId,
-    });
-    deps.persistChatState(managed);
     try {
       deps.raiseWaitingAttention?.(managed, message);
     } catch (error) {
-      // The reminder is posted; a failed Needs-you flag must not stop the watch.
+      // A failed Needs-you flag must not stop the watch.
       logger.warn("agent_chat.turn_waiting_attention_failed", {
         sessionId,
         error: error instanceof Error ? error.message : String(error),
@@ -194,7 +266,9 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
     if (!markPosted(sessionId, args.turnId)) return;
     const provider = managed.session.provider;
     const name = providerDisplayLabel(provider, "The agent");
-    const message = `${name} hasn't answered in ${formatQuietMinutes(args.silentMs)}. Restart ${name}, or keep waiting.`;
+    const message = args.reason === "waiting_on_approval" || args.reason === "waiting_on_input"
+      ? `${name} says it's waiting for ${args.reason === "waiting_on_approval" ? "an approval" : "your answer"}, but no card reached ${BRAND.NAME} in ${formatQuietMinutes(args.silentMs)}. Restart ${name}, or keep waiting.`
+      : `${name} hasn't answered in ${formatQuietMinutes(args.silentMs)}. Restart ${name}, or keep waiting.`;
     const detectedAt = nowIso();
     const turnStartedAt = new Date(args.turnStartedAt).toISOString();
     const lastProgressAt = new Date(args.lastProgressAt).toISOString();
@@ -217,26 +291,14 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
       lastProgressAt,
       detectedAt,
       recoveryCount: 0,
-      supportedActions: ["wait", "restart_resume"],
+      supportedActions: quietCardActions(provider),
       // Kept on the wire for older clients; ADE never restarts on its own.
       automaticRecoveryAttempted: false,
       sourceSessionId: sessionId,
     };
-    // Older Codex clients draw only the Codex-specific card.
-    const legacyCodexStall = (parentSessionId?: string): CodexTurnStalledEvent => ({
-      type: "codex_turn_stalled",
-      turnId: args.turnId,
-      ...(managed.session.threadId ? { threadId: managed.session.threadId } : {}),
-      reason: args.reason === "runtime_state_unknown" ? "app_server_state_unknown" : args.reason,
-      message,
-      recoveryOptions: ["wait", "restart_resume_thread"],
-      sourceSessionId: sessionId,
-      ...(parentSessionId ? { parentSessionId } : {}),
-      detectedAt,
-      turnStartedAt,
-      lastProgressAt,
-      automaticRecoveryAttempted: false,
-    });
+    // Older Codex iPhones draw only the Codex-specific card.
+    const legacyCodexStall = (parentSessionId?: string) =>
+      legacyCodexStallFor(health, { threadId: managed.session.threadId, parentSessionId });
     deps.emitChatEvent(managed, health);
     if (provider === "codex") deps.emitChatEvent(managed, legacyCodexStall(managed.session.orchestrationParentSessionId ?? undefined));
     const parentSessionId = managed.session.orchestrationParentSessionId;
@@ -283,13 +345,11 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
       return;
     }
     if (pendingItemId) {
-      // Not a stall: say so, once, and keep watching. The card waits for the
-      // person with no cutoff.
+      // Not a stall: raise Needs you once and keep watching. The card waits
+      // for the person with no cutoff.
       postWaitingOnYou(managed, {
         turnId: info.turnId,
         pendingItemId,
-        turnStartedAt: info.startedAt,
-        lastProgressAt: info.lastActivityAt,
         silentMs: info.silentMs,
       });
       watchdog.keepWaiting(info.sessionId, info.turnId);
@@ -325,21 +385,26 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
     }
   };
 
-  /** Keep waiting: watch the same turn again from now; if it stays silent, the card comes back. */
+  /**
+   * Keep waiting: watch the same turn again from now; if it stays silent, a
+   * new card comes up. The answered card becomes its receipt.
+   */
   const waitAgain = (managed: TManaged, turnId: string, waitingFor: string): void => {
     const sessionId = managed.session.id;
     if (!watchdog.keepWaiting(sessionId, turnId)) {
       watchdog.arm({ sessionId, provider: managed.session.provider, turnId });
     }
-    deps.emitChatEvent(managed, {
-      type: "system_notice",
-      noticeKind: "info",
-      message: `Continuing to wait for ${waitingFor}.`,
+    emitTurnRecovery(managed, {
       turnId,
+      state: "recovered",
+      message: `Continuing to wait for ${waitingFor}.`,
+      automatic: false,
+      action: "wait",
     });
+    deps.persistChatState(managed);
   };
 
-  /** A user-started restart's progress, plus the legacy Codex event older Codex clients draw. */
+  /** A card action's progress or receipt, plus the legacy Codex event older Codex clients draw. */
   const emitTurnRecovery = (
     managed: TManaged,
     args: {
@@ -353,27 +418,54 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
   ): void => {
     const at = nowIso();
     const action = args.action ?? "restart_resume";
-    deps.emitChatEvent(managed, {
-      type: "turn_recovery",
-      provider: managed.session.provider,
-      turnId: args.turnId,
-      action,
-      state: args.state,
-      message: args.message,
-      automatic: args.automatic,
-      at,
-      recoveryCount: 1,
-    });
-    if (managed.session.provider !== "codex" || action !== "restart_resume") return;
-    deps.emitChatEvent(managed, {
-      type: "codex_turn_recovery",
-      turnId: args.turnId,
-      action: "restart_resume_thread",
-      state: args.state,
-      message: args.message,
-      automatic: args.automatic,
-      at,
-    });
+    const emitTo = (target: TManaged): void => {
+      deps.emitChatEvent(target, {
+        type: "turn_recovery",
+        provider: managed.session.provider,
+        turnId: args.turnId,
+        action,
+        state: args.state,
+        message: args.message,
+        automatic: args.automatic,
+        at,
+        recoveryCount: 1,
+      });
+      if (managed.session.provider !== "codex" || action !== "restart_resume") return;
+      deps.emitChatEvent(target, {
+        type: "codex_turn_recovery",
+        turnId: args.turnId,
+        action: "restart_resume_thread",
+        state: args.state,
+        message: args.message,
+        automatic: args.automatic,
+        at,
+      });
+    };
+    emitTo(managed);
+    if (args.state !== "recovering" && action !== "resume_turn" && !args.automatic) {
+      // The running click is the oldest one not yet reported: a refused click
+      // never emits progress.
+      const running = clicksInFlight.get(`${managed.session.id}:${args.turnId.trim()}`)?.find((click) => !click.reported);
+      if (running) running.reported = true;
+      deps.onRecoveryOutcome?.(managed, { action, outcome: args.state === "recovered" ? "completed" : "failed" });
+    }
+    // A quiet card is mirrored into the orchestration parent (`postCard`), so
+    // its progress is too: the parent's copy shows "Restarting…" and becomes
+    // its receipt like the child's. A Resume card lives only in the child.
+    const parentSessionId = managed.session.orchestrationParentSessionId;
+    if (action === "resume_turn" || !parentSessionId || parentSessionId === managed.session.id) return;
+    try {
+      const parent = deps.resolveParent(parentSessionId);
+      if (!parent) return;
+      emitTo(parent);
+      deps.persistChatState(parent);
+    } catch (error) {
+      logger.warn("agent_chat.turn_recovery_parent_notice_failed", {
+        sessionId: managed.session.id,
+        parentSessionId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   };
 
   /**
@@ -437,15 +529,30 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
       }
       return await deps.resumeTurn(managed, args);
     }
-    if (managed.session.provider === "codex") {
-      const result = await deps.recoverCodexTurn({
-        sessionId: args.sessionId,
-        turnId: args.turnId,
-        action: CODEX_RECOVERY_ACTION_BY_TURN_ACTION[args.action],
-      });
-      return { action: args.action, turnId: result.turnId, status: result.status };
+    const action = args.action;
+    // A click refused before any progress (the turn ended meanwhile, another
+    // action runs) is still one click: counted as failed, once.
+    const clickKey = `${managed.session.id}:${args.turnId.trim()}`;
+    const click = { reported: false };
+    clicksInFlight.set(clickKey, [...(clicksInFlight.get(clickKey) ?? []), click]);
+    try {
+      if (managed.session.provider === "codex") {
+        const result = await deps.recoverCodexTurn({
+          sessionId: args.sessionId,
+          turnId: args.turnId,
+          action: CODEX_RECOVERY_ACTION_BY_TURN_ACTION[action],
+        });
+        return { action, turnId: result.turnId, status: result.status };
+      }
+      return await recoverQuietTurn(managed, args);
+    } catch (error) {
+      if (!click.reported) noteRefusedClick(managed, action);
+      throw error;
+    } finally {
+      const remaining = (clicksInFlight.get(clickKey) ?? []).filter((entry) => entry !== click);
+      if (remaining.length) clicksInFlight.set(clickKey, remaining);
+      else clicksInFlight.delete(clickKey);
     }
-    return await recoverQuietTurn(managed, args);
   };
 
   return {
@@ -456,6 +563,7 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
     waitAgain,
     emitTurnRecovery,
     recoverTurn,
+    noteRefusedClick,
     /** The chat is gone: drop its watch and its card bookkeeping. */
     forget: (sessionId: string): void => {
       watchdog.clear(sessionId);
@@ -465,6 +573,7 @@ export function createQuietTurnHandler<TManaged extends QuietTurnSession>(deps: 
       watchdog.dispose();
       cardTurnIds.clear();
       recoveriesInFlight.clear();
+      clicksInFlight.clear();
     },
   };
 }

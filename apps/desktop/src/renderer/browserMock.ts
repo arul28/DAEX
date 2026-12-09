@@ -1897,9 +1897,15 @@ function browserMockFlag(name: string): boolean {
 }
 
 /**
- * `?mockCopilotModels`: a Copilot model list with Copilot's own GPT-5.5 and
- * an organization's custom model of the same name, so the picker's
- * custom-model source can be seen in the preview.
+ * `?mockConnectableMachine`, read once at load: the hash route bridge drops
+ * the query on its first navigation, and build-box must stay listed after it.
+ */
+const MOCK_CONNECTABLE_MACHINE = browserMockFlag("mockConnectableMachine");
+
+/**
+ * `?mockCopilotModels`: a Copilot model list with Copilot's own GPT-5.5,
+ * an organization's custom model of the same name (the picker's custom-model
+ * source), and a model with a long context window (the context chip).
  */
 function browserMockCopilotModelCatalog() {
   const row = (runtimeModelId: string, displayName: string, extra: Record<string, unknown> = {}) => ({
@@ -1934,7 +1940,7 @@ function browserMockCopilotModelCatalog() {
         key: "github-copilot",
         displayName: "GitHub Copilot",
         badgeColor: "#8250df",
-        modelCount: 3,
+        modelCount: 4,
         subsections: [{
           key: "default",
           label: "GitHub Copilot",
@@ -1942,6 +1948,7 @@ function browserMockCopilotModelCatalog() {
             row("auto", "Auto"),
             row("gpt-5.5", "GPT-5.5", { copilotCategory: "versatile", costTier: "high" }),
             row("contoso-gpt-5.5", "GPT-5.5", { copilotCategory: "versatile", copilotCustomSource: "Contoso · Azure OpenAI" }),
+            row("claude-opus-5.5", "Claude Opus 5.5", { copilotCategory: "powerful", longContextWindow: 1_000_000, supportedContextTiers: ["default", "long_context"] }),
           ],
         }],
       }],
@@ -2202,6 +2209,12 @@ async function browserMockConnectMachine(machineKey: string): Promise<any> {
   }
   if (machineKey === "mk_studio_mac") {
     return { ok: true, address: { kind: "remote", machineKey, targetId: "mock-remote", name: "Studio Mac" } };
+  }
+  // `?mockConnectableMachine`: build-box answers like a machine that connects.
+  // The preview lists no connection for it after, so the picker then says it
+  // is not ready yet; `?mockRemoteConnect=hang` holds the "Connecting…" state.
+  if (machineKey === "mk_build_box" && MOCK_CONNECTABLE_MACHINE) {
+    return { ok: true, address: { kind: "remote", machineKey, targetId: "mock-build-box", name: "build-box" } };
   }
   return { ok: false, reason: "not_in_account", machineKey, message: "That machine is not on this account." };
 }
@@ -4128,13 +4141,14 @@ function isMockChatToolType(toolType: unknown): boolean {
 
 function inferMockChatProvider(
   session: any,
-): "claude" | "codex" | "cursor" | "droid" | "muse" | "opencode" {
+): "claude" | "codex" | "copilot" | "cursor" | "droid" | "muse" | "opencode" {
   const metadataProvider = String(session?.resumeMetadata?.provider ?? "")
     .trim()
     .toLowerCase();
   if (
     metadataProvider === "claude" ||
     metadataProvider === "codex" ||
+    metadataProvider === "copilot" ||
     metadataProvider === "cursor" ||
     metadataProvider === "droid" ||
     metadataProvider === "muse" ||
@@ -4150,6 +4164,7 @@ function inferMockChatProvider(
   if (toolType === "cursor" || toolType.startsWith("cursor")) return "cursor";
   if (toolType === "droid-chat" || toolType.startsWith("droid")) return "droid";
   if (toolType.startsWith("muse")) return "muse";
+  if (toolType.startsWith("copilot")) return "copilot";
   return "opencode";
 }
 
@@ -4281,8 +4296,32 @@ function browserMockQuestionEvents(sessionId: string): any[] {
         },
       },
     },
+    // What an older brain posts 10 minutes into the wait. The open card
+    // already waits, so the transcript skips it (no second card above it).
+    {
+      sessionId,
+      timestamp: at,
+      sequence: 990_003,
+      event: {
+        type: "turn_health",
+        provider: "codex",
+        turnId: "mock-question-turn",
+        state: "stalled",
+        reason: "waiting_on_input",
+        message: "Still waiting on you. Codex is paused until you answer the open card.",
+        turnStartedAt: at,
+        lastProgressAt: at,
+        detectedAt: at,
+        recoveryCount: 0,
+        supportedActions: [],
+        automaticRecoveryAttempted: false,
+        sourceSessionId: sessionId,
+        pendingItemId: "mock-question-blocking",
+      },
+    },
   ];
-  return previewMode ? events.slice(0, 2) : events;
+  // The preview modes keep the diff row, the blocking card and its reminder.
+  return previewMode ? [...events.slice(0, 2), events[events.length - 1]] : events;
 }
 
 function getMockChatTranscriptEvents(sessionId: string): any[] {
@@ -4768,9 +4807,10 @@ function latestMockDoneEvent(events: any[]): any | null {
 }
 
 function fallbackMockModelForProvider(
-  provider: "claude" | "codex" | "cursor" | "droid" | "muse" | "opencode",
+  provider: "claude" | "codex" | "copilot" | "cursor" | "droid" | "muse" | "opencode",
 ): string {
   if (provider === "claude") return "sonnet";
+  if (provider === "copilot") return "auto";
   if (provider === "codex") return DEFAULT_BROWSER_MOCK_CODEX_MODEL;
   if (provider === "cursor") return "auto";
   if (provider === "droid") return "claude-opus-4-6";
@@ -4779,9 +4819,10 @@ function fallbackMockModelForProvider(
 }
 
 function fallbackMockModelIdForProvider(
-  provider: "claude" | "codex" | "cursor" | "droid" | "muse" | "opencode",
+  provider: "claude" | "codex" | "copilot" | "cursor" | "droid" | "muse" | "opencode",
 ): string {
   if (provider === "claude") return DEFAULT_BROWSER_MOCK_CLAUDE_MODEL;
+  if (provider === "copilot") return "github-copilot/auto";
   if (provider === "codex") return DEFAULT_BROWSER_MOCK_CODEX_MODEL;
   if (provider === "cursor") return "cursor/auto";
   if (provider === "droid") return "droid/claude-opus-4-6";
@@ -4971,6 +5012,8 @@ function mockAgentChatSummaryFromSession(session: any): any | null {
       session.resumeMetadata?.droidPermissionMode ?? undefined,
     musePermissionMode:
       session.resumeMetadata?.musePermissionMode ?? undefined,
+    copilotPermissionMode: session.resumeMetadata?.copilotPermissionMode ?? undefined,
+    copilotContextTier: session.resumeMetadata?.copilotContextTier ?? undefined,
     instanceId: session.resumeMetadata?.instanceId ?? undefined,
     presetId: session.resumeMetadata?.presetId ?? undefined,
     credentialId: session.resumeMetadata?.credentialId ?? undefined,
@@ -7660,6 +7703,18 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
                 online: false,
               },
               ...browserMockOfflineMacAccountMachines(),
+              // `?mockConnectableMachine`: a Linux box online on the account
+              // and not connected here, so "Run on" and Add project offer it.
+              ...(MOCK_CONNECTABLE_MACHINE ? [{
+                machineKey: "mk_build_box",
+                deviceId: "dev_build_box",
+                name: "build-box",
+                platform: "linux",
+                deviceType: "desktop",
+                reachableEndpoints: [{ kind: "relay" as const, url: `${DEFAULT_ADE_TUNNEL_RELAY_URL.replace(/^https:/, "wss:")}/connect/mk_build_box` }],
+                lastSeenAt: Date.now() - 20_000,
+                online: true,
+              }] : []),
             ] as AdeAccountMachine[]).filter(
               (machine) => !mockMachineWipes.has(machine.machineKey) && !mockRemovedMachines.has(machine.machineKey),
             ),
@@ -7748,6 +7803,43 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         seed("features.found.m-mockcloud", { "ade-cloud": now - 7 * day, phone: now - 4 * day, lanes: now - 12 * day });
         seed("features.found.w-mockwindow", { "home-widgets": now - 10 * day, "grid-view": now - 2 * day });
       }
+      if (new URLSearchParams(window.location.search).get("mockMcpShowcase")) {
+        const at = new Date().toISOString();
+        rows.set(rowKey("all", "mcp.servers"), {
+          scope: "all",
+          key: "mcp.servers",
+          value: [
+            {
+              name: "HIGGSFIELD",
+              transport: "http",
+              url: "https://mcp.higgsfield.ai/mcp",
+              envNames: [],
+              headerNames: [],
+              enabled: true,
+            },
+            {
+              name: "ProductHunt",
+              transport: "http",
+              url: "https://mcp.producthunt.com/mcp",
+              envNames: [],
+              headerNames: [],
+              enabled: true,
+            },
+            {
+              name: "InternalDocs",
+              transport: "http",
+              url: "https://mcp.internal.dev/mcp",
+              envNames: [],
+              headerNames: ["Authorization"],
+              where: { mode: "only", machines: ["mk_studio"] },
+              enabled: true,
+            },
+          ],
+          updatedAt: at,
+          changedAt: at,
+          writerDeviceId: "browser-mock",
+        });
+      }
       return {
         list: async (args?: { scope?: string | null }) => ({
           ok: true as const,
@@ -7779,26 +7871,42 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
     // Settings > Integrations > MCP servers, in memory. Values given to `setSecret` are kept
     // only as "held" flags, as the real bridge never hands one back either.
     mcpRegistry: (() => {
-      const held = new Set<string>();
-      const signedIn = new Map<string, string>();
+      const showcase = Boolean(new URLSearchParams(window.location.search).get("mockMcpShowcase"));
+      const held = new Set<string>(showcase ? [mcpSecretVaultKey("InternalDocs", "header", "Authorization")] : []);
+      const signedIn = new Map<string, string>(
+        showcase ? [["HIGGSFIELD", new Date(Date.now() + 9 * 60 * 60 * 1000).toISOString()]] : [],
+      );
       const secretKey = (ref: { server: string; field: string; name: string }) =>
         mcpSecretVaultKey(ref.server, ref.field === "header" ? "header" : "env", ref.name);
-      const found = [
-        { name: "linear", transport: "http" as const, url: "https://mcp.linear.app/mcp", envNames: [], headerNames: [], providers: ["codex" as const, "droid" as const] },
-        {
-          name: "posthog",
-          transport: "stdio" as const,
-          command: "npx",
-          args: ["-y", "mcp-remote@latest", "https://mcp.posthog.com/sse"],
-          envNames: ["POSTHOG_AUTH_HEADER"],
-          headerNames: [],
-          providers: ["codex" as const],
-        },
-      ];
+      const found = showcase
+        ? [
+            { name: "context7", transport: "stdio" as const, command: "npx", args: ["-y", "@upstash/context7-mcp@latest"], envNames: [], headerNames: [], providers: ["claude" as const, "antigravity" as const] },
+            { name: "figma", transport: "http" as const, url: "https://mcp.figma.com/mcp", envNames: [], headerNames: [], providers: ["claude" as const] },
+            { name: "graphite", transport: "stdio" as const, command: "gt", args: ["mcp"], envNames: [], headerNames: [], providers: ["claude" as const] },
+            { name: "linear", transport: "http" as const, url: "https://mcp.linear.app/mcp", envNames: [], headerNames: [], providers: ["codex" as const] },
+          ]
+        : [
+            { name: "linear", transport: "http" as const, url: "https://mcp.linear.app/mcp", envNames: [], headerNames: [], providers: ["codex" as const, "droid" as const] },
+            {
+              name: "posthog",
+              transport: "stdio" as const,
+              command: "npx",
+              args: ["-y", "mcp-remote@latest", "https://mcp.posthog.com/sse"],
+              envNames: ["POSTHOG_AUTH_HEADER"],
+              headerNames: [],
+              providers: ["codex" as const],
+            },
+          ];
       return {
         // `?mockNewIntegration`: every chat's agent started before this integration was added.
         chatStatus: async () => ({ missing: browserMockFlag("mockNewIntegration") ? ["Notion"] : [], changed: [], removed: [] }),
-        context: async () => ({ deviceOffKey: "device.browser-mock.mcp.off", repoScope: "repo:github.com/ade/browser-preview", cached: null }),
+        context: async () => ({
+          deviceOffKey: "device.browser-mock.mcp.off",
+          machineKey: "mk_studio",
+          isCloud: false,
+          repoScope: "repo:github.com/ade/browser-preview",
+          cached: null,
+        }),
         check: async (args: { servers: Array<{ name: string; transport: string; command?: string; envNames: string[]; headerNames: string[] }> }) => ({
           ok: true as const,
           value: {
@@ -7822,10 +7930,18 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           ok: true as const,
           value: {
             repaired: [],
-            connections: args.names.map((name) => (signedIn.has(name) || [...held].some((key) =>
-              key.startsWith(`${mcpSecretVaultKeyPrefix(name)}header/`) && isMcpAuthHeaderName(key.slice(`${mcpSecretVaultKeyPrefix(name)}header/`.length)))
-              ? { server: name, state: "connected" as const, transport: "http" as const, toolCount: 12, signInOffered: false, toolsNeedingSignIn: null, turnedAway: false, checkedAt: new Date().toISOString() }
-              : { server: name, state: "needs-sign-in" as const, transport: "http" as const, checkedAt: new Date().toISOString() })),
+            connections: args.names.map((name) => {
+              if (showcase && name === "HIGGSFIELD" && signedIn.has(name)) {
+                return { server: name, state: "connected" as const, transport: "http" as const, toolCount: 272, signInOffered: false, toolsNeedingSignIn: null, turnedAway: false, checkedAt: new Date().toISOString() };
+              }
+              if (showcase && name === "ProductHunt" && !signedIn.has(name)) {
+                return { server: name, state: "connected" as const, transport: "http" as const, toolCount: 34, signInOffered: true, toolsNeedingSignIn: 25, turnedAway: false, checkedAt: new Date().toISOString() };
+              }
+              return signedIn.has(name) || [...held].some((key) =>
+                key.startsWith(`${mcpSecretVaultKeyPrefix(name)}header/`) && isMcpAuthHeaderName(key.slice(`${mcpSecretVaultKeyPrefix(name)}header/`.length)))
+                ? { server: name, state: "connected" as const, transport: "http" as const, toolCount: name === "InternalDocs" ? 18 : 12, signInOffered: false, toolsNeedingSignIn: null, turnedAway: false, checkedAt: new Date().toISOString() }
+                : { server: name, state: "needs-sign-in" as const, transport: "http" as const, checkedAt: new Date().toISOString() };
+            }),
           },
         }),
         signIn: async (args: { server: { name: string } }) => {
@@ -7846,6 +7962,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           held.delete(secretKey(args));
           return { ok: true as const, value: null };
         },
+        syncWhere: async () => ({ ok: true as const, value: null }),
         pruneSecrets: async (args: { server: string; keep: { envNames: string[]; headerNames: string[] } | null }) => {
           const keep = new Set([
             ...(args.keep?.envNames ?? []).map((name) => secretKey({ server: args.server, field: "env", name })),
@@ -7857,11 +7974,19 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           return { ok: true as const, value: null };
         },
         scan: async () => ({ servers: found, skipped: [] }),
-        import: async (args: { name: string }) => {
+        import: async (args: { name: string; where?: { mode: string; machines: string[] } | null; projects?: { mode: string; projects: string[]; includePersonal: boolean } | null }) => {
           const server = found.find((entry) => entry.name === args.name);
           if (!server) return { ok: false as const, rejected: true as const, message: "That server is no longer in a provider's settings on this computer." };
           const { providers: _providers, ...definition } = server;
-          return { ok: true as const, value: { ...definition, enabled: true } };
+          return {
+            ok: true as const,
+            value: {
+              ...definition,
+              enabled: true,
+              ...(args.where && args.where.mode !== "everywhere" ? { where: args.where as never } : {}),
+              ...(args.projects && args.projects.mode !== "all" ? { projects: args.projects as never } : {}),
+            },
+          };
         },
       };
     })(),
@@ -9188,6 +9313,137 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
     },
     usage: {
       getAdeStats: getBrowserAdeUsageStats,
+      getTurnUsageSummary: async (args?: { provider?: string; limit?: number; days?: number; groupBy?: string }) => {
+        const now = new Date();
+        const since = new Date(now.getTime() - (args?.days ?? 7) * 86_400_000).toISOString();
+        const until = now.toISOString();
+        const allRows = [
+          {
+            provider: "codex",
+            accountKey: "codex:default",
+            model: "openai/gpt-5.4",
+            turns: 28,
+            inputTokens: 1_420_000,
+            outputTokens: 185_000,
+            cacheReadTokens: 16_800_000,
+            cacheWriteTokens: 0,
+            reasoningTokens: 410_000,
+            cacheHitRatio: 0.92,
+            apiEquivalentUsd: 18.42,
+            pricedTurns: 28,
+            providerCostUsd: 0,
+            planUsage: [],
+            medianContextTokens: 292_000,
+            maxContextTokens: 348_000,
+            servedModelMismatches: 0,
+            sessionId: "mock-cto-session",
+            laneId: null,
+            sessionTitle: "Project CTO",
+            inProject: true,
+            surface: "work",
+            identityKey: "cto",
+            isSubagent: false,
+            longContextTurns: 19,
+            shareOfTokens: 0.56,
+            shareOfUsd: 0.58,
+            lastAt: until,
+          },
+          {
+            provider: "codex",
+            accountKey: "codex:default",
+            model: "openai/gpt-5.4",
+            turns: 14,
+            inputTokens: 640_000,
+            outputTokens: 92_000,
+            cacheReadTokens: 7_200_000,
+            cacheWriteTokens: 0,
+            reasoningTokens: 160_000,
+            cacheHitRatio: 0.91,
+            apiEquivalentUsd: 8.15,
+            pricedTurns: 14,
+            providerCostUsd: 0,
+            planUsage: [],
+            medianContextTokens: 184_000,
+            maxContextTokens: 235_000,
+            servedModelMismatches: 0,
+            sessionId: "mock-subagent-1",
+            laneId: null,
+            sessionTitle: "Fix weekly quota brake",
+            inProject: true,
+            surface: "work",
+            identityKey: null,
+            isSubagent: true,
+            longContextTurns: 0,
+            shareOfTokens: 0.24,
+            shareOfUsd: 0.25,
+            lastAt: until,
+          },
+          {
+            provider: "claude",
+            accountKey: "claude:default",
+            model: "anthropic/claude-opus-4-6",
+            turns: 11,
+            inputTokens: 310_000,
+            outputTokens: 74_000,
+            cacheReadTokens: 4_850_000,
+            cacheWriteTokens: 420_000,
+            reasoningTokens: 0,
+            cacheHitRatio: 0.87,
+            apiEquivalentUsd: 5.44,
+            pricedTurns: 11,
+            providerCostUsd: 0,
+            planUsage: [],
+            medianContextTokens: 142_000,
+            maxContextTokens: 215_000,
+            servedModelMismatches: 0,
+            sessionId: "mock-auto-1",
+            laneId: null,
+            sessionTitle: "PR review watcher",
+            inProject: true,
+            surface: "automation",
+            identityKey: null,
+            isSubagent: false,
+            longContextTurns: 1,
+            shareOfTokens: 0.2,
+            shareOfUsd: 0.17,
+            lastAt: until,
+          },
+        ];
+        const providerFilter = args?.provider?.trim().toLowerCase() || "";
+        const filtered = providerFilter
+          ? allRows.filter((row) => row.provider === providerFilter)
+          : allRows;
+        const limit = typeof args?.limit === "number" && args.limit > 0 ? args.limit : filtered.length;
+        const rows = filtered.slice(0, limit);
+        return {
+          available: true,
+          since,
+          until,
+          turns: filtered.reduce((sum, row) => sum + row.turns, 0),
+          groupBy: (args?.groupBy ?? "session") as "provider" | "provider_model" | "provider_account_model" | "session",
+          rows,
+          burnRates: [],
+          machines: [
+            {
+              machineKey: "local-mac",
+              machineName: "MacBook Pro",
+              isLocal: true,
+              totalTokens: 22_400_000,
+              apiEquivalentUsd: 24.5,
+              shareOfTokens: 0.68,
+            },
+            {
+              machineKey: "studio-mac",
+              machineName: "Mac Studio",
+              isLocal: false,
+              totalTokens: 10_500_000,
+              apiEquivalentUsd: 11.2,
+              shareOfTokens: 0.32,
+            },
+          ],
+          ...(filtered.length > rows.length ? { omittedRows: filtered.length - rows.length } : {}),
+        };
+      },
       getSnapshot: resolved(BROWSER_USAGE_SNAPSHOT),
       refresh: resolved(BROWSER_USAGE_SNAPSHOT),
       refreshHistory: resolved(BROWSER_USAGE_SNAPSHOT),
@@ -10998,7 +11254,13 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       archive: resolvedArg(undefined),
       unarchive: resolvedArg(undefined),
       delete: resolvedArg(undefined),
-      updateSession: resolvedArg({ id: "mock" }),
+      // Keep the change on the chat and return it, like the real service: the
+      // pane reads its controls back from this answer and the next summary.
+      updateSession: async ({ sessionId, ...patch }: Record<string, unknown>) => {
+        const row = MOCK_SESSIONS.find((entry) => entry.id === sessionId);
+        if (row) row.resumeMetadata = { ...(row.resumeMetadata ?? {}), ...patch };
+        return { id: sessionId ?? "mock", ...patch };
+      },
       regenerateSessionMetadata: resolvedArg({
         sessionId: "mock",
         applied: [],
@@ -12196,6 +12458,8 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         delete instance.replacedAccount;
         return instance;
       },
+      removeOwnLogin: async (args: { provider: string }) => ({ defaultId: args.provider }),
+      restoreOwnLogin: async () => [],
       setAccent: async (args: { id: string; accentColor: string | null }) => {
         const instance = mockProviderInstanceById(args.id);
         if (args.accentColor) instance.accentColor = args.accentColor;
@@ -12826,6 +13090,33 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       getFilesByGithub: async (args: any) => getAdeDbPrSnapshotByGithubCoordinates(args)?.files ?? [],
       getCommitsByGithub: async (args: any) => getAdeDbPrSnapshotByGithubCoordinates(args)?.commits ?? [],
       getActionRunsByGithub: async (args: any) => getAdeDbPrSnapshotByGithubCoordinates(args)?.actionRuns ?? [],
+      // The latest runs on main, for the project page's CI card: a made-up but steady history.
+      getBranchRuns: async (args?: { branch?: string | null; limit?: number }) => {
+        const branch = args?.branch?.trim() || "main";
+        const limit = Math.max(1, Math.min(100, args?.limit ?? 20));
+        const titles = ["Merge #188: automatic lane naming", "Fix flaky e2e on Windows", "Bump provider pins", "Polish Work header", "Merge #184: scout handoff images", "Speed up session list", "Release 1.2.141", "Merge #179: cloud chat cache"];
+        const pattern = "rssfsssssssfssssssss".split("");
+        const runs = Array.from({ length: limit }, (_, i) => {
+          const kind = pattern[i % pattern.length];
+          const at = Date.now() - (i * 3 + 1) * 46 * 60_000;
+          const name = i % 4 === 3 ? "Release checks" : "CI";
+          return {
+            id: 9000 - i,
+            name,
+            workflowPath: name === "CI" ? ".github/workflows/ci.yml" : ".github/workflows/release-checks.yml",
+            status: kind === "r" ? "in_progress" : "completed",
+            conclusion: kind === "r" ? null : kind === "f" ? "failure" : "success",
+            headSha: (0xabc1230 + i).toString(16),
+            commitTitle: titles[i % titles.length],
+            event: "push",
+            runNumber: 4200 - i,
+            htmlUrl: `https://github.com/acme-labs/daex-desktop/actions/runs/${9000 - i}`,
+            createdAt: new Date(at - 11 * 60_000).toISOString(),
+            updatedAt: new Date(at).toISOString(),
+          };
+        });
+        return { branch, runs, unavailableReason: null };
+      },
       getActivityByGithub: async (args: any) => getAdeDbPrSnapshotByGithubCoordinates(args)?.activity ?? [],
       getStatusByGithub: async (args: any) => getAdeDbPrSnapshotByGithubCoordinates(args)?.status ?? null,
       getChecksByGithub: async (args: any) => getAdeDbPrSnapshotByGithubCoordinates(args)?.checks ?? [],

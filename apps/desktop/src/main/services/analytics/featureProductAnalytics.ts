@@ -43,6 +43,8 @@ export type FeatureAnalyticsAction =
   | "subagent_cache_changed"
   | "main_cache_changed"
   | "extra_usage_stop_changed"
+  | "own_login_removed"
+  | "own_login_restored"
   | "credential_stored"
   | "credential_removed"
   | "preset_created"
@@ -58,6 +60,10 @@ export type FeatureAnalyticsAction =
   | "fallback_chain_set"
   | "fallback_chain_moved"
   | "turn_resumed"
+  | "turn_restarted"
+  | "turn_kept_waiting"
+  | "turn_nudged"
+  | "turn_retried"
   | "new_lane_launch"
   | "voice_conversation_started"
   | "session_continue_chat"
@@ -192,6 +198,8 @@ type ProviderAccountAnalyticsAction = Extract<
   | "subagent_cache_changed"
   | "extra_usage_stop_changed"
   | "main_cache_changed"
+  | "own_login_removed"
+  | "own_login_restored"
 >;
 
 type ProviderAccountAnalyticsOutcome = Extract<
@@ -492,6 +500,40 @@ export function captureTurnResumedAnalytics(args: {
   // One event per resume: the product question is the share Cursor really
   // continues, which an hourly dedupe would flatten. The suffix is local only.
   captureFeatureUsedAnalytics({ ...args, feature: "chat", action: "turn_resumed", dedupeSuffix: randomUUID() });
+}
+
+/** The analytics action for each turn-health card action (Resume has its own capture). */
+const TURN_RECOVERY_ANALYTICS_ACTION = {
+  restart_resume: "turn_restarted",
+  wait: "turn_kept_waiting",
+  nudge: "turn_nudged",
+  retry_same_runtime: "turn_retried",
+} as const satisfies Record<string, FeatureAnalyticsAction>;
+
+/**
+ * A person acted on a turn-health card (a quiet or stalled turn): Restart,
+ * Keep waiting, or Codex's nudge or same-server retry, and it went through
+ * (`completed`) or failed. Never the chat, the turn, or the message. Each is a
+ * person's click on a card that appears at most once per silence, so its
+ * volume stays far under the `ade_feature_used` daily budget.
+ */
+export function captureTurnRecoveryAnalytics(args: {
+  analytics: FeatureAnalytics | null | undefined;
+  surface: ProductAnalyticsSurface;
+  action: keyof typeof TURN_RECOVERY_ANALYTICS_ACTION;
+  outcome: Extract<FeatureAnalyticsOutcome, "completed" | "failed">;
+  provider: unknown;
+}): void {
+  captureFeatureUsedAnalytics({
+    analytics: args.analytics,
+    surface: args.surface,
+    outcome: args.outcome,
+    provider: args.provider,
+    feature: "chat",
+    action: TURN_RECOVERY_ANALYTICS_ACTION[args.action],
+    // One event per click: how often Restart is needed, and whether it works.
+    dedupeSuffix: randomUUID(),
+  });
 }
 
 /**

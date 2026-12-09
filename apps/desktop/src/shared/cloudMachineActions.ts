@@ -86,7 +86,11 @@ export async function runCloudMachineLifecycleAction(
       return {
         ok: true,
         blocker: null,
-        message: status === "running" ? `Awake. ${BRAND.NAME} on it is starting.` : `Waking. ${BRAND.CLOUD_NAME} is moving it to a host with room.`,
+        message: status === "running"
+          ? `Awake. ${BRAND.NAME} on it is starting.`
+          : status === "updating"
+            ? `Updating and waking. ${BRAND.NAME} on it will be back in a few minutes.`
+            : `Waking. ${BRAND.CLOUD_NAME} is moving it to a host with room.`,
       };
     }
     case "backup":

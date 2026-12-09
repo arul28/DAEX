@@ -2,8 +2,10 @@
 
 Packaged builds check for and download updates on their own; installing is
 manual unless the person turns on automatic installs. One `quitAndInstall()`
-path serves the top-bar control, the restart banner, Settings, `daex update
-install`, remote "Update & restart", idle auto-apply and install-on-quit.
+path serves the top-bar control, the restart banner, Settings, `daex update`
+(through the brain's "Update & restart"), remote "Update & restart", idle
+auto-apply and install-on-quit. `daex update status` reads this app's
+`AutoUpdateSnapshot` over the desktop bridge (`app_update.status`).
 
 ## Source file map
 
@@ -204,11 +206,24 @@ Beta builds come from `.github/workflows/beta.yml`.
   elsewhere). Escalation logs `autoUpdate.quit_escalated` and calls
   `logger.flushSync()` before force-quitting. A single short bound would kill
   Squirrel mid-staging.
+  - **The bounds count awake time only.** A check runs every 5 s and adds at
+    most a third of the bound (15 s for the long bounds, 5 s for the 15 s
+    post-staging one), so a sleep between two checks does not use up the
+    bound. The awake time and the blocked time both cover the whole quit.
+    A main thread that blocks longer than one step at a time also counts only
+    that step, so a wedged quit is force-quit later, not never.
+    Before this, a plain timer counted sleep (macOS timers do). A lid closed
+    during staging then force-quit a healthy install when the Mac woke.
+  - **The pending record keeps the evidence.** An escalation saves
+    `handoffBlockedMs` (wall time to the force-quit) and `handoffAwakeMs` in
+    it, and the next launch's `install_did_not_land` reports both.
 - **An install that does not land**: relaunching on the old version with a
   pending marker records `failedInstallAttempts`, logs
   `autoUpdate.install_did_not_land` and sets `lastInstallFailed` ("Retry install
   vX"). The first failure keeps the archive; a second on the same version clears
-  the cache.
+  the cache. On Windows, the update window's progress report is the only record
+  of why. After a failed install it is logged at warn level (scrubbed, so it
+  reaches Sentry). After a good install it stays at info level.
 
 ## Checking while an update is staged
 
@@ -251,9 +266,14 @@ as "Installed" once it is `ready` or `parked`.
 Replacing the app bundle does not restart the background service, so the
 relaunch after an update runs one transaction: `swap` → `service` → `restart`
 → `health` (`runUpdateTransaction`, `updateTransaction.ts`; pure, dependencies
-injected). `main.ts` runs it once when the snapshot has `recentlyInstalled` and
+injected). `main.ts` runs it when the snapshot has `recentlyInstalled` and
 shares one `ProjectRecoveryService` with `registerIpc`, so repair and this
-restart exclude each other.
+restart exclude each other. A transaction that succeeds sets
+`recentlyInstalled.serviceUpdatedAt` in global state, and later launches of the
+same version skip it. Without that mark, each launch until the person closed
+"What's new" ran the service install and the identity checks again, and waited
+for them before it opened projects. A failed transaction sets no mark, so the
+next launch runs it again.
 
 - **The restart step checks identity, not `ok`.** An old brain answers `ok`.
   `verifyRuntimeIdentity` returns `matches`, `unreachable`, `incompatible`,
@@ -268,8 +288,18 @@ restart exclude each other.
   (2 minutes).
 - **That launch waits for the transaction** (up to 30 s) before opening
   projects, since the pool refuses them meanwhile.
-- **Failures**: the first failed step stops the sequence (later ones
-  `skipped`). A failed `swap` is a warning in `AutoUpdateBanner`; any other
+- **A service that is starting gets time.** When the reinstall leaves the
+  service `starting`, the restart step re-checks for up to 30 s while nothing
+  answers, before it restarts anything.
+- **A failed reinstall goes on to the restart**, which reinstalls the service
+  itself (a Windows reinstall that failed for a moment: a lock, a file an
+  antivirus held). After a failed reinstall the restart is never skipped. When
+  the restart and health then pass, the service step reads "Recovered by the
+  restart"; when they do not, `service` stays the reported step.
+- **Failures**: any other failed step stops the sequence (later ones
+  `skipped`). Step details in `autoUpdate.transaction_*` logs are scrubbed of
+  home paths (`scrubbedTransactionSteps`); the service step's detail starts with
+  the installer's `failureStep`. A failed `swap` is a warning in `AutoUpdateBanner`; any other
   failed step means the service is down and `BrainDownNotice` owns it
   ([the brain-down notice](../storage-and-recovery/README.md#the-recovery-screen-and-the-brain-down-notice)).
 

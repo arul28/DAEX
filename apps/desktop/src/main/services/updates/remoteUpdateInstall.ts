@@ -41,6 +41,8 @@ export type RemoteUpdateInstaller = {
    * `install` answers.
    */
   switchTrack(request: DesktopAppTrackSwitchRequest): Promise<DesktopAppUpdateInstallResult>;
+  /** This app's updater snapshot, for `daex update status` on this machine. Null with no updater. */
+  status(): AutoUpdateSnapshot | null;
   dispose(): void;
 };
 
@@ -387,6 +389,9 @@ export function createRemoteUpdateInstaller(args: {
         service.cancelTrackSwitch(target);
       }
       return answer;
+    },
+    status() {
+      return disposed ? null : args.getService()?.getSnapshot() ?? null;
     },
     dispose() {
       disposed = true;

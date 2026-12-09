@@ -438,18 +438,22 @@ export class AdeSyncClient {
       // A brain that answers a hello is back: only an install it still reports stays.
       this.setHostUpdating(hostUpdatingFromHealth(payload.hostHealth, Date.now()));
       applyProjectHostHello(payload.projectHost ?? null, this);
+      const hostIdentity = {
+        machineKey: payload.brain?.deviceId,
+        targetId: this.selectedEnvId ?? payload.brain?.deviceId,
+        hostname: payload.brain?.deviceName,
+        machineName: payload.brain?.deviceName,
+      };
       // The host froze just before this reconnect: say so, or the drop reads
       // as this browser's network.
       announceHostStall({
         stall: hostStallFromHello(payload, Date.now()),
-        machineKey: payload.brain?.deviceId,
-        machineName: payload.brain?.deviceName,
+        ...hostIdentity,
       });
       // A project folder there is waiting on a permission prompt: say where.
       announceHostStorageWait({
         wait: hostStorageWaitFromHealth(payload.hostHealth, Date.now()),
-        machineKey: payload.brain?.deviceId,
-        machineName: payload.brain?.deviceName,
+        ...hostIdentity,
       });
       this.beginRestoration(payload);
     });
@@ -478,6 +482,8 @@ export class AdeSyncClient {
       announceHostStorageWait({
         wait: hostStorageWaitFromHealth(payload, Date.now()),
         machineKey: this.hostIdentity?.deviceId,
+        targetId: this.selectedEnvId ?? this.hostIdentity?.deviceId,
+        hostname: this.hostIdentity?.deviceName,
         machineName: this.hostIdentity?.deviceName,
       });
     });

@@ -232,6 +232,8 @@ import {
 } from "../../desktop/src/main/services/usage/usageTrackingService";
 import { linkAccountPriceOverrides, syncAccountPriceOverrides } from "../../desktop/src/main/services/usage/usagePriceOverrides";
 import { createBudgetCapService } from "../../desktop/src/main/services/usage/budgetCapService";
+import { isProviderInstanceProvider } from "../../desktop/src/shared/types/providerInstances";
+import { getMachineProviderInstanceStore } from "./services/providerInstances/providerInstanceStore";
 import { installedSpendCapAccount } from "../../desktop/src/main/services/usage/spendCapAccount";
 import { getSharedTurnUsageLedger } from "../../desktop/src/main/services/usage/turnUsageLedger";
 import {
@@ -277,6 +279,7 @@ import {
   captureChatAccountSwitchedAnalytics,
   captureFallbackChainAnalytics,
   captureTurnResumedAnalytics,
+  captureTurnRecoveryAnalytics,
   captureNewLaneLaunchAnalytics,
   capturePendingInputDismissedAnalytics,
   captureSessionImportAnalytics,
@@ -2558,6 +2561,10 @@ export async function createAdeRuntime(args: {
       adeDir: paths.adeDir,
       ctoMemoryService,
       capabilities: { crossMachine: true },
+      // The database copy stays in use; say so, so a file edit is not a silent no-op.
+      onIdentityFileDrift: ({ changedFields }) => {
+        logger.warn("cto.identity_file_drift_ignored", { changedFields });
+      },
       // Resolved on every refresh, not captured here: the chat and automation
       // services are constructed further down, so the live block must read
       // them through a thunk rather than pin whatever was null at this point.
@@ -3093,6 +3100,21 @@ export async function createAdeRuntime(args: {
               ? `No ${BRAND.NAME} Desktop is attached to this computer. Open the page on your own screen instead: daex screen start --text, then daex screen open ${url} --text (then daex screen observe --text).`
               : `Or open the page on this lane's own screen: daex screen open ${url} --text (then daex screen observe --text).`
             : null),
+          // A machine driven from the web or the phone has no desktop to take
+          // an agent's page; its lane screen does. A scout's screen is the
+          // scout's own to start, so it keeps the next step instead. The
+          // forwarder calls this only for a chat with its own lane.
+          openOnOwnScreen: scoutSeats ? null : async ({ url, laneId, chatSessionId }) => {
+            if (!macDesktopService?.supportsLaneDisplaySync()) return null;
+            const opened = await macDesktopService.openOnLaneScreen({ laneId, url, chatSessionId });
+            // Null: a Windows private screen that would wait for a sign-in at
+            // the PC. The main desktop is the person's to give, on a card.
+            return opened ?? {
+              nextStep: `This lane's own screen on this PC cannot start with nobody at the PC (no saved password, setup not finished, or the PC is locked or busy). `
+                + `Ask the user for the main desktop instead, with a card in this chat: ${BRAND.CLI} screen start --shared --reason "<what for>" --text, `
+                + `then ${BRAND.CLI} screen open ${url} --text (then ${BRAND.CLI} screen observe --text).`,
+            };
+          },
           machineName: resolveBrowserMachineName,
           describeOwners: async ({ chatSessionIds, laneIds }) => {
             const chats: Record<string, string> = {};
@@ -3885,7 +3907,44 @@ export async function createAdeRuntime(args: {
             appVersion: process.env.ADE_CLI_VERSION?.trim() || BUNDLED_ADE_VERSION || "0.0.0",
             directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => [projectRoot] }),
           }).listMachines({ timeoutMs: 4_000 }),
-          getAccountActivity: () => pushPublisherService.getAttentionSnapshot(0),
+          getAccountActivity: async () => {
+            const first = await pushPublisherService.getAttentionSnapshot(0);
+            if (!first || !first.itemsTruncated) return first;
+            const byId = new Map(first.items.map((item) => [item.id, item]));
+            let latest = first;
+            let since = first.revision;
+            for (let page = 0; page < 7 && latest.itemsTruncated; page += 1) {
+              const next = await pushPublisherService.getAttentionSnapshot(since, first.streamId ?? null);
+              if (!next || next.streamId !== first.streamId) break;
+              for (const item of next.items) byId.set(item.id, item);
+              latest = next;
+              if (next.revision <= since) break;
+              since = next.revision;
+            }
+            return { ...latest, items: [...byId.values()], itemsTruncated: latest.itemsTruncated };
+          },
+          listSavedCloudChats: async () => {
+            const baseUrl = () => getSharedAccountDirectoryBaseUrl({ projectRoots: () => [projectRoot] }) || null;
+            const userId = accountAuthService.getStatus().userId ?? null;
+            if (!userId) return [];
+            const token = await getAccountAccessToken().catch(() => null);
+            if (!token) return [];
+            const client = createCloudServerProvider({
+              accessToken: async () => token,
+              baseUrl,
+              account: cloudAccessKey(baseUrl(), userId),
+              logger,
+            });
+            const chats: Awaited<ReturnType<typeof client.listSavedChats>>["chats"] = [];
+            let cursor: string | undefined;
+            for (let page = 0; page < 3; page += 1) {
+              const listed = await client.listSavedChats({ limit: 200, cursor });
+              chats.push(...listed.chats);
+              if (!listed.nextCursor) break;
+              cursor = listed.nextCursor;
+            }
+            return chats;
+          },
           getLocalMachineKey: () => cloudRelayStore.getMachineIdentity().machineKey,
         },
         onSessionMetadataRegenerated: (event) => captureSessionMetadataRegeneratedAnalytics({
@@ -3954,6 +4013,13 @@ export async function createAdeRuntime(args: {
         onTurnResumed: ({ provider, outcome }) => captureTurnResumedAnalytics({
           analytics: productAnalyticsService,
           surface: "api",
+          outcome,
+          provider,
+        }),
+        onTurnRecovered: ({ provider, action, outcome }) => captureTurnRecoveryAnalytics({
+          analytics: productAnalyticsService,
+          surface: "api",
+          action,
           outcome,
           provider,
         }),
@@ -4460,6 +4526,7 @@ export async function createAdeRuntime(args: {
         testService,
         agentChatService: agentChatService ?? undefined,
         prService: headlessLinearServices.prService,
+        readOwnActorLogins: () => githubServiceRef?.getCachedActorLogins() ?? [],
         onEvent: (event) => pushEvent("runtime", { ...event, source: "automations" }),
         onRunOnChanged: () => captureAutomationRunOnChangedAnalytics({ analytics: productAnalyticsService, surface: "api" }),
         // Read when a rule is listed, after both secret services exist.
@@ -4772,7 +4839,6 @@ export async function createAdeRuntime(args: {
       return status.state !== "error" || Boolean(status.webhookId);
     });
     teardown.push(() => cursorCloudIngressService.stop());
-    cursorCloudIngressService.start();
     const cursorCloudFleetService = createCursorCloudFleetService({
       projectRoot,
       logger,
@@ -5024,26 +5090,6 @@ export async function createAdeRuntime(args: {
     prWatchService?.start();
     prPollingServiceForIngress = prPollingService;
     prPollingServiceForHotRefresh = prPollingService;
-    void automationIngressService.start().catch((error) => {
-      logger.warn("automations.ingress_start_failed", {
-        error: error instanceof Error ? error.message : String(error),
-      });
-    });
-    // A repaired or removed GitHub App credential ends the relay's auth-pending
-    // cooldown at once, the way the desktop app's `onAppUserAuthChanged` does.
-    // The brain has no such callback — the credential is written by whichever
-    // process ran the device flow — so it watches the shared machine file
-    // instead. Best-effort: a store with no watcher leaves the behaviour as it
-    // was, and the cooldown expires on its own after five minutes.
-    //
-    // Installed AFTER `start()`, which marks the service started synchronously: a
-    // credential change during startup would otherwise poll the relay through a
-    // service that has not started, and the poll `start()` runs supersedes it.
-    stopCredentialWatch = watchCredentialsForRelayRepair({
-      logger,
-      pollNow: () => automationIngressService.pollNow(),
-    });
-    teardown.push(() => stopCredentialWatch?.());
 
     // Brain → Cloudflare push relay publisher. Owns push registration (from the
     // paired phone via `push.*` sync commands) and fans agent/PR state transitions
@@ -5243,6 +5289,23 @@ export async function createAdeRuntime(args: {
       },
     );
     usageTrackingServiceRef = usageTrackingService;
+    // Start automation ingress (GitHub + Cursor) AFTER usageTrackingServiceRef
+    // is attached so the weekly-quota brake sees the cached snapshot from the
+    // very first delivery.
+    cursorCloudIngressService.start();
+    void automationIngressService.start().catch((error) => {
+      logger.warn("automations.ingress_start_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+    // A repaired or removed GitHub App credential ends the relay's auth-pending
+    // cooldown at once, the way the desktop app's `onAppUserAuthChanged` does.
+    // Installed AFTER `start()`, which marks the service started synchronously.
+    stopCredentialWatch = watchCredentialsForRelayRepair({
+      logger,
+      pollNow: () => automationIngressService.pollNow(),
+    });
+    teardown.push(() => stopCredentialWatch?.());
     // Model prices a person typed follow the account.
     if (accountSettingsStore) {
       const store = accountSettingsStore;
@@ -5342,6 +5405,7 @@ export async function createAdeRuntime(args: {
       ledger: getSharedTurnUsageLedger(resolveMachineAdeLayout().adeDir, logger).store,
     });
     spendCapServiceRef = budgetCapService;
+    automationService?.bindRuntime({ budgetCapService });
     // The rules' sync above moves the old cap once the account answered; it
     // may have answered before this service existed, so ask once more here.
     if (accountSettingsStore) {

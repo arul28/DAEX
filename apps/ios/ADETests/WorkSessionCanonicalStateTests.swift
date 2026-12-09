@@ -1136,4 +1136,244 @@ final class WorkSessionCanonicalStateTests: XCTestCase {
     let snapshot = try JSONDecoder().decode(MobileUsageQuotaSnapshot.self, from: Data(json.utf8))
     XCTAssertNil(snapshot.spendControlReached)
   }
+
+  // MARK: - Pending sync rows, orphan sanitization, and archived singletons
+
+  func testPendingChatCreationRowNeverRendersRunningOrOrphaned() {
+    let remoteLaneId = workRemoteLaneId(machineKey: "machine:27abc", laneId: "lane-42")
+    let markedProjectId = syncFleetMarkedProjectId(machineKey: "machine:27abc", projectId: "proj-ade")
+    let creation = PendingChatCreation(
+      id: "cmd-1",
+      projectId: markedProjectId,
+      projectRootPath: "/Users/dev/ADE",
+      laneId: remoteLaneId,
+      name: "Long saved prompt that must remain recoverable",
+      provider: "claude",
+      model: "claude-opus-4-6",
+      queuedAt: iso(now.addingTimeInterval(-300))
+    )
+
+    // Matches plain project id after failover as well as fleet-marked id.
+    XCTAssertTrue(workPendingChatCreationMatchesProject(
+      creation,
+      projectId: "proj-ade",
+      projectRootPath: nil
+    ))
+
+    let optimistic = workPendingChatCreationOptimisticSession(creation, lane: nil)
+    XCTAssertEqual(optimistic.status, "idle")
+    XCTAssertEqual(optimistic.runtimeState, "idle")
+    XCTAssertEqual(optimistic.laneName, "lane-42")
+    XCTAssertFalse(optimistic.laneName.contains("fleet|"))
+
+    let presentation = workSessionRowPresentation(session: optimistic, summary: nil, now: now)
+    XCTAssertEqual(presentation.phase, .ready)
+    XCTAssertEqual(presentation.status?.label, "Pending sync")
+    XCTAssertEqual(presentation.status?.showsElapsed, false)
+    XCTAssertEqual(presentation.status?.prominent, true)
+
+    // Unmatched pending creation must NOT land in an orphaned section with raw fleet id.
+    let groups = workSessionGroups(
+      organization: .byLane,
+      sessions: [optimistic],
+      chatSummaries: [:],
+      archivedSessionIds: [],
+      orderedLanes: [],
+      now: now
+    )
+    XCTAssertEqual(groups.count, 1)
+    XCTAssertEqual(groups[0].id, workPendingSyncSectionId)
+    XCTAssertEqual(groups[0].label, "Pending sync")
+    XCTAssertFalse(groups[0].isOrphaned)
+
+    // By-status grouping and the Duo Kanban board must never file a pending-sync row under Done.
+    let byStatusGroups = workSessionGroups(
+      organization: .byStatus,
+      sessions: [optimistic],
+      chatSummaries: [:],
+      archivedSessionIds: [],
+      orderedLanes: [],
+      now: now
+    )
+    XCTAssertEqual(byStatusGroups.count, 1)
+    XCTAssertEqual(byStatusGroups[0].id, workPendingSyncSectionId)
+    XCTAssertEqual(byStatusGroups[0].label, "Pending sync")
+
+    let board = duoWorkBoardColumns(
+      sessions: [optimistic],
+      chatSummaries: [:],
+      archivedSessionIds: [],
+      laneWaitingReasonByLaneId: [:],
+      busySubagentParentIds: [],
+      now: now
+    )
+    XCTAssertEqual(board.columns.first(where: { $0.filter == .waiting })?.sessions.map(\.id), [optimistic.id])
+    XCTAssertEqual(board.waitingReasons[optimistic.id], .pendingSync)
+    XCTAssertTrue(board.columns.first(where: { $0.filter == .done })?.sessions.isEmpty ?? true)
+
+    // Orphan lane label sanitizer strips composite fleet prefixes while keeping real names.
+    XCTAssertEqual(workSanitizedOrphanLaneLabel(nil, fallback: remoteLaneId), "lane-42")
+    XCTAssertEqual(workSanitizedOrphanLaneLabel(remoteLaneId, fallback: remoteLaneId), "lane-42")
+    XCTAssertEqual(workSanitizedOrphanLaneLabel("My Feature", fallback: remoteLaneId), "My Feature")
+  }
+
+  func testArchivedSingleSessionLaneUsesHeaderlessSingletonWhenAwakeAndFoldsWhenQuiet() {
+    let archivedLane = LaneSummary(
+      id: "lane-arch-1",
+      name: "Pricing v3 integration",
+      description: nil,
+      laneType: "feature",
+      baseRef: "main",
+      branchRef: "feat/pricing-v3",
+      worktreePath: "/tmp/pricing-v3",
+      attachedRootPath: nil,
+      isEditProtected: false,
+      status: LaneStatus(dirty: false, ahead: 0, behind: 0, remoteBehind: 0, rebaseInProgress: false),
+      color: nil,
+      icon: nil,
+      emoji: nil,
+      tags: [],
+      folder: nil,
+      linearIssue: nil,
+      linearIssueLinks: nil,
+      createdAt: iso(now.addingTimeInterval(-3600)),
+      archivedAt: iso(now.addingTimeInterval(-600)),
+      devicesOpen: nil
+    )
+    let awakeSession = TerminalSessionSummary(
+      id: "chat-arch-1",
+      laneId: archivedLane.id,
+      laneName: archivedLane.name,
+      ptyId: nil,
+      tracked: true,
+      pinned: false,
+      manuallyNamed: nil,
+      goal: nil,
+      toolType: "claude-chat",
+      title: "Pricing v3 integration lane",
+      status: "idle",
+      startedAt: iso(now.addingTimeInterval(-1200)),
+      endedAt: nil,
+      exitCode: nil,
+      transcriptPath: "",
+      headShaStart: nil,
+      headShaEnd: nil,
+      lastOutputPreview: nil,
+      summary: nil,
+      runtimeState: "idle",
+      resumeCommand: nil,
+      resumeMetadata: nil,
+      chatIdleSinceAt: nil
+    )
+
+    let awakePresentation = buildWorkRootSessionPresentation(
+      sessions: [awakeSession],
+      optimisticSessions: [:],
+      chatSummaries: [:],
+      archivedSessionIds: [],
+      selectedStatus: .all,
+      selectedLaneId: "all",
+      searchText: "",
+      outputSearchBySessionId: [:],
+      organization: .byLane,
+      orderedLanes: [],
+      archivedLanes: [archivedLane],
+      pullRequests: [],
+      githubPrs: [],
+      deletingLaneIds: [],
+      now: now
+    )
+    XCTAssertEqual(awakePresentation.sessionGroups.count, 1)
+    guard let awakeGroup = awakePresentation.sessionGroups.first else { return }
+    XCTAssertTrue(awakeGroup.isHeaderless)
+    XCTAssertFalse(awakeGroup.isQuiet)
+
+    let quietPresentation = buildWorkRootSessionPresentation(
+      sessions: [awakeSession],
+      optimisticSessions: [:],
+      chatSummaries: [:],
+      archivedSessionIds: [awakeSession.id],
+      selectedStatus: .archived,
+      selectedLaneId: "all",
+      searchText: "",
+      outputSearchBySessionId: [:],
+      organization: .byLane,
+      orderedLanes: [],
+      archivedLanes: [archivedLane],
+      pullRequests: [],
+      githubPrs: [],
+      deletingLaneIds: [],
+      now: now
+    )
+    XCTAssertEqual(quietPresentation.sessionGroups.count, 1)
+    let quietGroup = quietPresentation.sessionGroups.first!
+    XCTAssertTrue(quietGroup.isQuiet)
+    XCTAssertFalse(quietGroup.isHeaderless)
+  }
+
+  func testStreamingTextMergePreservesShortRepeatedTokensAndSequenceOrder() {
+    // Adjacent tokens in JSON/JS scenes and Markdown must never have 1-char overlaps eaten.
+    XCTAssertEqual(mergeWorkStreamingText("{\"a\": 1}", "\n}"), "{\"a\": 1}\n}")
+    XCTAssertEqual(mergeWorkStreamingText("foo}", "}"), "foo}}")
+    XCTAssertEqual(mergeWorkStreamingText("line 1\n", "\nline 2"), "line 1\n\nline 2")
+    XCTAssertEqual(mergeWorkStreamingText("How does the *", "*PR follow"), "How does the **PR follow")
+    XCTAssertEqual(mergeWorkStreamingText("waiting: nul", "l"), "waiting: null")
+    XCTAssertEqual(mergeWorkStreamingText("count: 10", "0"), "count: 100")
+
+    // Genuine >=24-char multi-word replay suffix still collapses without duplicating.
+    let repeatedSentence = "This is a repeated streaming sentence from a replay."
+    XCTAssertEqual(
+      mergeWorkStreamingText("Intro. " + repeatedSentence, repeatedSentence),
+      "Intro. " + repeatedSentence
+    )
+
+    // Sequence-first transcript merge never lets timestamp skew splice scene JS into prose.
+    let sceneChunk = WorkChatEnvelope(
+      sessionId: "s-1",
+      timestamp: "2026-12-08T20:32:01.900Z",
+      sequence: 10,
+      event: .assistantText(text: "```scene\n{ prState: null }\n```\n", turnId: "t-1", itemId: nil)
+    )
+    let proseChunk = WorkChatEnvelope(
+      sessionId: "s-1",
+      timestamp: "2026-12-08T20:32:01.100Z",
+      sequence: 11,
+      event: .assistantText(text: "2. How does the **PR follow-up** feel?", turnId: "t-1", itemId: nil)
+    )
+    let merged = mergeWorkChatTranscripts(base: [], live: [proseChunk, sceneChunk])
+    XCTAssertEqual(merged.map(\.sequence), [10, 11])
+  }
+
+  func testOptimisticSendImmediatelyActivatesStreamingEvenWhenHostHintWasFalse() {
+    XCTAssertTrue(
+      workChatIsStreaming(
+        sessionStatus: "idle",
+        isLive: true,
+        transcriptIndicatesActiveTurn: false,
+        liveTurnActiveHint: false,
+        transcriptLatestTurnEnded: true,
+        rowEndedAfterLatestTranscript: true,
+        optimisticSendInFlight: true
+      )
+    )
+    XCTAssertFalse(
+      workChatIsStreaming(
+        sessionStatus: "ended",
+        isLive: true,
+        transcriptIndicatesActiveTurn: false,
+        liveTurnActiveHint: false,
+        optimisticSendInFlight: true
+      )
+    )
+  }
+
+  func testAntigravityChatAccentMatchesDesktopBlueInsteadOfNeutralGrey() {
+    let agy = ADEColor.chatSurfaceAccent(modelId: "antigravity/gemini-4-neon", provider: "antigravity")
+    let neutral = ADEColor.chatSurfaceAccent(modelId: nil, provider: "unknown-provider")
+    XCTAssertNotEqual(
+      ADEColor.chatAccentLuminance(agy),
+      ADEColor.chatAccentLuminance(neutral),
+      accuracy: 0.001
+    )
+  }
 }

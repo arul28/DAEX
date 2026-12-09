@@ -26,7 +26,7 @@
  * Log lines never carry the address, the recipient or the device.
  */
 
-import { escapeHtml, FONT, FROM_ADDRESS, REQUEST_TIMEOUT_MS, RESEND_URL } from "./cloud/email";
+import { escapeHtml, FONT, FROM_ADDRESS, isExampleAddress, readResendRefusal, REQUEST_TIMEOUT_MS, RESEND_URL } from "./cloud/email";
 import { logCloud, reportCloudFailure } from "./cloud/store";
 
 const NEW_DEVICE_TEMPLATE = "new_device_sign_in";
@@ -233,6 +233,12 @@ export async function handleClerkEmailCreated(env: NewDeviceEmailEnv, email: Cle
     reportCloudFailure("cloud.new_device_email_no_recipient", {});
     return json(200, { delivered: "none", reason: "no_recipient" });
   }
+  // A test or smoke account (`ade-push-relay-ci-smoke@example.com`): Resend
+  // refuses the address with a 422, and nobody reads it.
+  if (isExampleAddress(to)) {
+    logCloud("cloud.new_device_email", { outcome: "example_address", cloudComputer: false });
+    return json(200, { delivered: "none", reason: "example_address" });
+  }
   const resendKey = env.RESEND_API_KEY?.trim();
   if (!resendKey) {
     // Clerk delivers it again while this lasts (about three days of retries).
@@ -248,7 +254,8 @@ export async function handleClerkEmailCreated(env: NewDeviceEmailEnv, email: Cle
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
     if (!response.ok) {
-      reportCloudFailure("cloud.new_device_email_refused", { status: response.status });
+      const refusal = await readResendRefusal(response);
+      reportCloudFailure("cloud.new_device_email_refused", { status: response.status, reason: refusal.resendError ?? undefined }, "cloud", refusal);
       return json(502, { error: "send_failed" });
     }
   } catch {

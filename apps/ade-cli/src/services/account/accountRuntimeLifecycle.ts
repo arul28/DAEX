@@ -130,6 +130,16 @@ export function createHeadlessAccountVaultBridge(
       if (!store) return unavailable();
       return { ok: true, value: store.pendingKeys(scope, kind as AccountVaultItemKind) };
     },
+    async setWhere(items, change) {
+      const store = getStore();
+      if (!store) return unavailable();
+      const mapped = items.map((item) => ({
+        scope: item.scope,
+        kind: item.kind as AccountVaultItemKind,
+        key: item.key,
+      }));
+      return { ok: true, value: await store.setWhere(mapped, change) };
+    },
   };
 }
 

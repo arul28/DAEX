@@ -4663,10 +4663,20 @@ async function handleAccountMachinePairingRestore(
     return json({ ok: false, error: "invalid machine key" }, { status: 400 });
   }
   const revokedAt = await accountMachineRevokedAt(env, userId, machineKey);
-  await env.DB
-    .prepare("delete from attention_revoked_machines where user_id = ? and machine_key = ?")
-    .bind(userId, machineKey)
-    .run();
+  const now = new Date().toISOString();
+  await env.DB.batch([
+    env.DB
+      .prepare("delete from attention_revoked_machines where user_id = ? and machine_key = ?")
+      .bind(userId, machineKey),
+    env.DB
+      .prepare(`
+        insert into attention_machine_restores(user_id, machine_key, restored_at)
+        values (?, ?, ?)
+        on conflict(user_id, machine_key) do update set
+          restored_at = max(attention_machine_restores.restored_at, excluded.restored_at)
+      `)
+      .bind(userId, machineKey, now),
+  ]);
   return json({ ok: true, machineKey, restored: revokedAt !== null });
 }
 
@@ -4730,6 +4740,7 @@ export async function handleDirectoryAccountPurge(
     ["attentionRevisions", "delete from attention_revisions where user_id = ?"],
     ["machineLinks", "delete from attention_machine_links where user_id = ?"],
     ["revokedMachines", "delete from attention_revoked_machines where user_id = ?"],
+    ["machineRestores", "delete from attention_machine_restores where user_id = ?"],
     ["devices", "delete from attention_devices where user_id = ?"],
     ["deviceOwnership", "delete from attention_device_ownership where user_id = ?"],
     ["activityTokens", "delete from attention_activity_tokens where user_id = ?"],
@@ -4772,11 +4783,36 @@ async function handleDirectoryMachineSignOut(
   const accountKeys = await relayAccountKeysForClerkUser(env, clerkUserId);
   if (accountKeys.length === 0) return json({ ok: false, error: "account sign-in is not configured" }, { status: 503 });
   const now = new Date().toISOString();
+  const url = new URL(request.url);
+  const upsert = url.searchParams.get("upsert") === "1";
+  const atRaw = url.searchParams.get("at");
+  const atMs = atRaw && /^\d+$/.test(atRaw) ? Number(atRaw) : Number.NaN;
+  const effectiveAt = Number.isFinite(atMs) && atMs > 0 ? new Date(atMs).toISOString() : now;
+  const accountPlaceholders = accountKeys.map((_, index) => `?${index + 4}`).join(", ");
   await env.DB.batch(accountKeys.map((accountKey) =>
-    env.DB.prepare(`
-      update attention_revoked_machines set revoked_at = ?, sign_out = ${SIGNED_OUT}
-      where user_id = ? and machine_key = ?
-    `).bind(now, accountKey, machineKey)));
+    upsert
+      ? env.DB.prepare(`
+          insert into attention_revoked_machines(user_id, machine_key, revoked_at, sign_out)
+          select ?1, ?2, ?3, ${SIGNED_OUT}
+           where (
+             exists (select 1 from machines where machine_key = ?2 and account_user_id in (${accountPlaceholders}))
+             or exists (select 1 from attention_machine_links where machine_key = ?2 and user_id in (${accountPlaceholders}))
+             or exists (select 1 from attention_revoked_machines where machine_key = ?2 and user_id in (${accountPlaceholders}))
+           )
+             and not exists (
+               select 1 from machines where machine_key = ?2 and account_user_id is not null and account_user_id not in (${accountPlaceholders})
+             )
+             and not exists (
+               select 1 from attention_machine_restores where machine_key = ?2 and user_id in (${accountPlaceholders}) and restored_at > ?3
+             )
+          on conflict(user_id, machine_key) do update set
+            revoked_at = max(attention_revoked_machines.revoked_at, excluded.revoked_at),
+            sign_out = max(attention_revoked_machines.sign_out, excluded.sign_out)
+        `).bind(accountKey, machineKey, effectiveAt, ...accountKeys)
+      : env.DB.prepare(`
+          update attention_revoked_machines set revoked_at = ?, sign_out = ${SIGNED_OUT}
+          where user_id = ? and machine_key = ?
+        `).bind(now, accountKey, machineKey)));
   return json({ ok: true, machineKey });
 }
 

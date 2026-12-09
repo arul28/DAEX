@@ -183,7 +183,7 @@ import {
 } from "./accountUsageRollup";
 import { createPeerLiveQuota, type AccountLiveQuotaFetcher } from "./peerLiveQuota";
 import type { AccountResetCreditSpender } from "./accountUsageLiveRefresh";
-import { buildTranscriptSource, type UsageSourceFsApi } from "./accountUsageSource";
+import { buildTranscriptSource, isSameTranscriptSource, type UsageSourceFsApi } from "./accountUsageSource";
 import { addCostSplit, emptyCostSplit, finalizeCostSplit, parseCostSplit } from "../../../shared/usageCostSplit";
 import { buildCostBreakdown } from "./usageCostBreakdown";
 import type { ProductAnalyticsCapture } from "../../../shared/types/productAnalytics";
@@ -235,7 +235,7 @@ import { createMuseQuotaStore, type MuseQuotaStore } from "./museLiveQuota";
 import { createAntigravityQuotaReader } from "./antigravityLiveQuota";
 import { PROVIDER_DISPLAY_NAME } from "../../../shared/providers";
 import { localDayKey, localDayOffset, localDayStart } from "./localDay";
-import { buildTurnUsageLedgerSummary, repriceTurnForUserPrices, type TurnUsageLedger } from "./turnUsageLedger";
+import { buildTurnUsageLedgerSummary, repriceTurnForUserPrices, turnUsageSummarySinceMs, type TurnUsageLedger } from "./turnUsageLedger";
 import type { ModelCatalogArgs, ModelRouterService, RouterPreviewArgs, RouterRoutesArgs } from "../router/modelRouterService";
 import { usageAccountId, usageAccountIdForInstance } from "./usageAccountId";
 import {
@@ -5570,7 +5570,8 @@ export function createUsageTrackingService({
    * Without this, ten chats created in one minute all see the same idle
    * snapshot and all choose the same account.
    */
-  const pendingAssignments = new Map<string, Array<{ atMs: number; weight: number }>>();
+  let nextPendingAssignmentToken = 1;
+  const pendingAssignments = new Map<string, Array<{ token: number; atMs: number; weight: number }>>();
   let chatLoadCache: { atMs: number; byInstanceId: ReadonlyMap<string, ProviderAccountChatLoad> } | null = null;
 
   function providerTitle(provider: ProviderInstanceProvider): string {
@@ -5662,13 +5663,15 @@ export function createUsageTrackingService({
     return { weekly, fiveHour };
   }
 
-  /** Remember a chat this process just placed, so the next one sees it. */
-  function recordBalanceAssignment(instanceId: string, modelWeight: number): void {
+  /** Remember a chat this process just placed, so the next one sees it. Returns a rollback token. */
+  function recordBalanceAssignment(instanceId: string, modelWeight: number): number {
     const nowMs = Date.now();
+    const token = nextPendingAssignmentToken++;
     const assignments = (pendingAssignments.get(instanceId) ?? [])
       .filter((assignment) => nowMs - assignment.atMs <= PENDING_ASSIGNMENT_TTL_MS);
-    assignments.push({ atMs: nowMs, weight: Math.max(0, modelWeight) });
+    assignments.push({ token, atMs: nowMs, weight: Math.max(0, modelWeight) });
     pendingAssignments.set(instanceId, assignments);
+    return token;
   }
 
   function readChatLoad(): ReadonlyMap<string, ProviderAccountChatLoad> {
@@ -5809,8 +5812,30 @@ export function createUsageTrackingService({
   }
 
   /** Preview the next account without placing a chat on it. */
-  function peekBalancedInstance(provider: ProviderInstanceProvider): AccountBalanceResult | null {
-    return balancedPick(provider, quotaForPicking(lastSnapshot));
+  function peekBalancedInstance(
+    provider: ProviderInstanceProvider,
+    modelId?: string | null,
+  ): AccountBalanceResult | null {
+    return balancedPick(provider, quotaForPicking(lastSnapshot), firstTurnFiveHourBurnForModel(modelId));
+  }
+
+  function applyBalancedPickDiagnostics(
+    provider: ProviderInstanceProvider,
+    result: AccountBalanceResult | null,
+  ): void {
+    if (result?.skip === "no_usage_data") {
+      logger.warn("usage.account_balance_skipped", { provider, ...result });
+      setBalancePickIssue(provider, {
+        provider,
+        kind: "no_usage_data",
+        title: `${providerTitle(provider)} balance has no usage data`,
+        detail: `The last new ${providerTitle(provider)} chat stayed on the default account because ${BRAND.NAME} has no quota readings for your accounts. Open the Usage panel and refresh it.`,
+        at: nowIso(),
+      });
+      return;
+    }
+    if (result?.skip) logger.info("usage.account_balance_skipped", { provider, ...result });
+    setBalancePickIssue(provider, null);
   }
 
   /**
@@ -5908,13 +5933,73 @@ export function createUsageTrackingService({
    * The totals are machine-level like the quota poller, so every scope answers
    * the same; the `recent` rows are the calling scope's project only.
    */
-  function getTurnUsageSummary(
+  async function getTurnUsageSummary(
     args: GetTurnUsageSummaryArgs = {},
     forScope: AttachedScope = defaultScope,
   ): Promise<AdeTurnUsageLedgerSummary> {
-    return buildTurnUsageLedgerSummary(dependencies?.turnUsageLedger ?? null, args, Date.now(), {
+    const nowMs = Date.now();
+    const db = forScope.db;
+    const summary = await buildTurnUsageLedgerSummary(dependencies?.turnUsageLedger ?? null, args, nowMs, {
       projectRoot: forScope.projectRoot,
+      // Titles live in the calling project's database; another project's chat
+      // reads back as null and the caller shows a fallback.
+      sessionInfo: (sessionId) => {
+        const row = db ? safeUsageRow<{ title: string | null; lane_id: string | null }>(db, "select title, lane_id from terminal_sessions where id = ?", [sessionId]) : null;
+        return row ? { title: row.title ?? null, laneId: row.lane_id ?? null } : null;
+      },
     });
+    if (!summary.available || args.accountId?.trim()) return summary;
+    try {
+      const machines = turnUsageMachineShares(turnUsageSummarySinceMs(args, nowMs), args.provider ?? null, nowMs);
+      return machines.length > 0 ? { ...summary, machines } : summary;
+    } catch (error) {
+      // The split is extra context; the ledger answer stands without it.
+      logger.warn("usage.turn_summary.machines_failed", { error: getErrorMessage(error) });
+      return summary;
+    }
+  }
+
+  /**
+   * Each computer's part of the tokens since `sinceMs`, from the account's
+   * synced transcript rollups (durable copies only; this never wakes a peer).
+   * A peer reading the same transcript folder as this machine is the same
+   * usage, so it is left out rather than counted twice.
+   */
+  function turnUsageMachineShares(
+    sinceMs: number,
+    provider: string | null,
+    nowMs: number,
+  ): NonNullable<AdeTurnUsageLedgerSummary["machines"]> {
+    const sinceDay = localDayKey(new Date(sinceMs)) ?? "";
+    const wanted = provider?.trim().toLowerCase() || null;
+    const contributions = collectAccountContributions(nowMs);
+    const localSource = contributions.find((entry) => entry.isLocal)?.rollup?.source ?? null;
+    const totals: Array<{ machineKey: string; machineName: string; isLocal: boolean; totalTokens: number; apiEquivalentUsd: number }> = [];
+    for (const contribution of contributions) {
+      const rollup = contribution.rollup;
+      if (!rollup) continue;
+      if (!contribution.isLocal && isSameTranscriptSource(localSource, rollup.source)) continue;
+      let totalTokens = 0;
+      let apiEquivalentUsd = 0;
+      for (const row of rollup.rows) {
+        if (row.date < sinceDay) continue;
+        if (wanted && row.provider.toLowerCase() !== wanted) continue;
+        totalTokens += row.totalTokens;
+        apiEquivalentUsd += row.costUsd;
+      }
+      if (totalTokens <= 0 && apiEquivalentUsd <= 0) continue;
+      totals.push({
+        machineKey: contribution.machineKey,
+        machineName: contribution.label,
+        isLocal: contribution.isLocal,
+        totalTokens,
+        apiEquivalentUsd: Math.round(apiEquivalentUsd * 1_000_000) / 1_000_000,
+      });
+    }
+    const sum = totals.reduce((acc, entry) => acc + entry.totalTokens, 0);
+    return totals
+      .map((entry) => ({ ...entry, shareOfTokens: sum > 0 ? Math.round((entry.totalTokens / sum) * 10_000) / 10_000 : 0 }))
+      .sort((a, b) => b.totalTokens - a.totalTokens);
   }
 
   /**
@@ -6669,6 +6754,15 @@ export function createUsageTrackingService({
     return snapshot;
   }
 
+  function noteProviderTurnActivity(provider: string): void {
+    if (provider !== "antigravity") return;
+    const nowMs = Date.now();
+    antigravityQuota.noteActivity(nowMs);
+    if (!extraPollsDisabled() && antigravityQuota.wantsRead(nowMs)) {
+      void poll({ reason: "automatic" }).catch(() => {});
+    }
+  }
+
   /**
    * The cross-machine quota surface that both the machine-level service and
    * each project scope expose, as one object so the two can never route it
@@ -6680,6 +6774,7 @@ export function createUsageTrackingService({
    */
   const accountQuotaReads = {
     getUsageSnapshot,
+    noteProviderTurnActivity,
     async forceRefresh(options: { allowInteractiveAuth?: boolean } = {}): Promise<UsageSnapshot> {
       peerQuota.refresh({ force: true });
       return quotaForDisplay(await forceRefresh(options));
@@ -7257,7 +7352,7 @@ export function createUsageTrackingService({
   function resolveBalancedInstance(
     provider: ProviderInstanceProvider,
     modelId?: string | null,
-  ): AccountBalanceResult | null {
+  ): (AccountBalanceResult & { assignmentToken?: number }) | null {
     try {
       const result = balancedPick(provider, quotaForPicking(lastSnapshot), firstTurnFiveHourBurnForModel(modelId));
       if (!result) return null;
@@ -7271,22 +7366,10 @@ export function createUsageTrackingService({
       // sees that commitment before the poll does; without it, ten chats created
       // in one minute all read the same idle snapshot and choose one account.
       // Record before publishing so the preview it emits already includes it.
-      recordBalanceAssignment(result.instanceId, accountBalanceModelWeight(modelId));
-      if (result.skip === "no_usage_data") {
-        logger.warn("usage.account_balance_skipped", { provider, ...result });
-        setBalancePickIssue(provider, {
-          provider,
-          kind: "no_usage_data",
-          title: `${providerTitle(provider)} balance has no usage data`,
-          detail: `The last new ${providerTitle(provider)} chat stayed on the default account because ${BRAND.NAME} has no quota readings for your accounts. Open the Usage panel and refresh it.`,
-          at: nowIso(),
-        });
-      } else {
-        if (result.skip) logger.info("usage.account_balance_skipped", { provider, ...result });
-        setBalancePickIssue(provider, null);
-      }
+      const assignmentToken = recordBalanceAssignment(result.instanceId, accountBalanceModelWeight(modelId));
+      applyBalancedPickDiagnostics(provider, result);
       publishBalanceIndicators();
-      return result;
+      return { ...result, assignmentToken };
     } catch (error) {
       const message = getErrorMessage(error);
       // The Error itself, so `logBridge` lifts it into the Sentry event and the
@@ -7303,6 +7386,30 @@ export function createUsageTrackingService({
       publishBalanceIndicators();
       return null;
     }
+  }
+
+  /** Undo the specific pending smart-balance assignment identified by `assignmentToken` when a launch fails. */
+  function releaseBalancedInstance(
+    provider: ProviderInstanceProvider,
+    instanceId: string,
+    assignmentToken: number,
+  ): void {
+    const trimmed = instanceId.trim();
+    if (!trimmed || !Number.isFinite(assignmentToken)) return;
+    const nowMs = Date.now();
+    const assignments = (pendingAssignments.get(trimmed) ?? [])
+      .filter((assignment) => nowMs - assignment.atMs <= PENDING_ASSIGNMENT_TTL_MS);
+    const removeIdx = assignments.findIndex((assignment) => assignment.token === assignmentToken);
+    if (removeIdx < 0) {
+      if (assignments.length > 0) pendingAssignments.set(trimmed, assignments);
+      else pendingAssignments.delete(trimmed);
+      return;
+    }
+    assignments.splice(removeIdx, 1);
+    if (assignments.length > 0) pendingAssignments.set(trimmed, assignments);
+    else pendingAssignments.delete(trimmed);
+    publishBalanceIndicators();
+    logger.debug("usage.account_balance_released", { provider, instanceId: trimmed });
   }
 
   function refreshStatsInBackground(
@@ -7432,6 +7539,7 @@ export function createUsageTrackingService({
       refreshModelRegistry,
       getUsageRollup,
       resolveBalancedInstance,
+      releaseBalancedInstance,
       peekBalancedInstance,
       getAccountBalanceLoad,
       getAutoStartState: autoStartScheduler.getAutoStartState,
@@ -7477,6 +7585,7 @@ export function createUsageTrackingService({
     refreshModelRegistry,
     getUsageRollup,
     resolveBalancedInstance,
+    releaseBalancedInstance,
     peekBalancedInstance,
     getAccountBalanceLoad,
     getAutoStartState: autoStartScheduler.getAutoStartState,

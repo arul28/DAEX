@@ -177,7 +177,9 @@
   //
   // OPTIONAL SECRETS — CLERK_WEBHOOK_SIGNING_SECRET, POSTHOG_PROJECT_TOKEN
   // `/webhooks/clerk` records one `ade_signed_up` PostHog event per new account
-  // (src/signupAnalytics.ts). Create a Clerk webhook for `user.created`, `user.deleted` and `email.created` pointing
+  // (src/signupAnalytics.ts) and cleans up device grants on session lifecycle
+  // events. Create a Clerk webhook for `user.created`, `user.deleted`,
+  // `email.created`, `session.revoked` and `session.removed` pointing
   // at https://<this worker>/webhooks/clerk, then set its `whsec_…` signing
   // secret and the public `phc_…` project token. Unset, the route answers 503 (a `user.deleted` needs only the signing secret).
   // `email.created` carries Clerk's "Sign in from new device" email, which ADE sends itself through RESEND_API_KEY

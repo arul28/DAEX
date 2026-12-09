@@ -31,6 +31,8 @@ import {
   codexStandardSpeedFlags,
 } from "../../../shared/backgroundUtilityModel";
 import { usageAccountId } from "./usageAccountId";
+import { codexDisableConfiguredMcpArgs } from "../mcp/codexMcpOff";
+import { extractClaudeCliUsage, extractCodexExecUsage, type CliTokenUsage } from "../ai/cliUsage";
 
 const AUTOSTART_DELAY_MS = 5_000;
 const AUTOSTART_TIMEOUT_MS = 60_000;
@@ -47,6 +49,11 @@ const RESET_DRIFT_SLACK_MS = 2 * 60_000;
  * poll into another CLI launch.
  */
 const EARLY_START_COOLDOWN_MS = 15 * 60_000;
+/** Enough of stdout to hold the CLI's final usage line; the reply is one word. */
+const MAX_CAPTURED_STDOUT_CHARS = 256_000;
+
+/** Tokens one window-opening request spent, logged on `usage.window_autostart`. */
+export type WindowAutoStartUsage = CliTokenUsage;
 
 export type AutoStartTimerState = {
   provider: ProviderInstanceProvider;
@@ -86,7 +93,7 @@ type AutoStartTimer = AutoStartTimerState & {
 type WindowOpener = {
   model: string;
   resolveExecutable: (env: NodeJS.ProcessEnv) => { path: string };
-  args: (model: string) => string[];
+  args: (model: string, env: NodeJS.ProcessEnv, cwd: string) => string[];
 };
 
 /** Every window of this account in the snapshot. */
@@ -160,14 +167,18 @@ export function createWindowAutoStartScheduler({
     claude: {
       model: BACKGROUND_UTILITY_CLAUDE_CLI_MODEL,
       resolveExecutable: (env) => resolveClaudeExecutable({ env }),
+      // JSON so the result's `usage` can be logged on `usage.window_autostart`.
       args: (model) => ["-p", "Reply with OK.", "--model", model, "--effort", BACKGROUND_UTILITY_CLAUDE_REASONING_EFFORT,
-        "--output-format", "text", ...claudeBackgroundUtilityFlags(), "--no-session-persistence"],
+        "--output-format", "json", ...claudeBackgroundUtilityFlags(), "--no-session-persistence"],
     },
     codex: {
       model: BACKGROUND_UTILITY_CODEX_CLI_MODEL,
       resolveExecutable: (env) => resolveCodexExecutableFn({ env }),
-      args: (model) => ["exec", "-m", model, "-c", `model_reasoning_effort=${BACKGROUND_UTILITY_CODEX_REASONING_EFFORT}`,
-        ...codexStandardSpeedFlags(), "--ephemeral", "--skip-git-repo-check", "Reply with OK."],
+      // MCP off: a one-word ping must not boot the user's configured servers.
+      // `--json` prints the JSONL events whose `turn.completed` carries usage.
+      args: (model, env, cwd) => ["exec", "-m", model, "-c", `model_reasoning_effort=${BACKGROUND_UTILITY_CODEX_REASONING_EFFORT}`,
+        ...codexStandardSpeedFlags(), ...codexDisableConfiguredMcpArgs(env, cwd),
+        "--ephemeral", "--skip-git-repo-check", "--json", "Reply with OK."],
     },
   };
   const timers = new Map<string, AutoStartTimer>();
@@ -242,7 +253,10 @@ export function createWindowAutoStartScheduler({
     });
   };
 
-  const runRequest = async (state: AutoStartTimer, opener: WindowOpener): Promise<boolean> => {
+  const runRequest = async (
+    state: AutoStartTimer,
+    opener: WindowOpener,
+  ): Promise<{ ok: boolean; usage: WindowAutoStartUsage | null }> => {
     const accountEnv = {
       ...process.env,
       ...providerInstanceEnvPatch({
@@ -255,20 +269,23 @@ export function createWindowAutoStartScheduler({
     const env = state.provider === "claude" ? withClaudePassEnv({ ...accountEnv, ...claudeBackgroundUtilityEnv() }) : accountEnv;
     try {
       const resolved = opener.resolveExecutable(env);
-      const invocation = resolveCliSpawnInvocation(resolved.path, opener.args(opener.model), env);
+      const cwd = os.tmpdir();
+      const invocation = resolveCliSpawnInvocation(resolved.path, opener.args(opener.model, env, cwd), env);
       const options: SpawnOptions = {
         env,
-        cwd: os.tmpdir(),
-        stdio: "ignore",
+        cwd,
+        stdio: ["ignore", "pipe", "ignore"],
         windowsHide: true,
         ...(invocation.windowsVerbatimArguments !== undefined
           ? { windowsVerbatimArguments: invocation.windowsVerbatimArguments }
           : {}),
       };
       const child = spawnProcess(invocation.command, invocation.args, options);
-      return await waitForChild(child);
+      const { ok, stdout } = await waitForChild(child);
+      const usage = state.provider === "codex" ? extractCodexExecUsage(stdout) : extractClaudeCliUsage(stdout);
+      return { ok, usage };
     } catch {
-      return false;
+      return { ok: false, usage: null };
     }
   };
 
@@ -308,8 +325,9 @@ export function createWindowAutoStartScheduler({
     const runState = instance.configHome === state.configHome
       ? state
       : { ...state, configHome: instance.configHome };
-    const ok = await runRequest(runState, opener);
+    const { ok, usage } = await runRequest(runState, opener);
     const durationMs = Math.max(0, nowMs() - startedAt);
+    const tokens: WindowAutoStartUsage = usage ?? { inputTokens: null, outputTokens: null, cacheReadTokens: null };
     logger.info("usage.window_autostart", {
       provider: state.provider,
       instanceId: state.instanceId,
@@ -317,6 +335,7 @@ export function createWindowAutoStartScheduler({
       ok,
       early: state.early,
       durationMs,
+      ...tokens,
     });
     try {
       await requestQuotaRefresh?.();
@@ -429,9 +448,15 @@ export function createWindowAutoStartScheduler({
   return { onSnapshot, onWindowReset, getAutoStartState, dispose };
 }
 
-function waitForChild(child: ChildProcess): Promise<boolean> {
+function waitForChild(child: ChildProcess): Promise<{ ok: boolean; stdout: string }> {
   return new Promise((resolve) => {
     let settled = false;
+    let stdout = "";
+    child.stdout?.setEncoding?.("utf8");
+    child.stdout?.on("data", (chunk: string | Buffer) => {
+      if (stdout.length >= MAX_CAPTURED_STDOUT_CHARS) return;
+      stdout += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+    });
     const timeout = setTimeout(() => {
       terminateProcessTree(child);
       finish(false);
@@ -441,7 +466,7 @@ function waitForChild(child: ChildProcess): Promise<boolean> {
       if (settled) return;
       settled = true;
       clearTimeout(timeout);
-      resolve(ok);
+      resolve({ ok, stdout });
     };
     child.once("error", () => finish(false));
     child.once("close", (code) => finish(code === 0));

@@ -34,6 +34,7 @@ import {
   resolveWindowsBrainOutputLogPath,
   resolveWindowsSupervisorLogPath,
   resolveWindowsTaskName,
+  resolveWindowsUserSidAsync,
   windowsPowerShellCommand,
 } from "../../serviceManager/installWindows";
 import { BRAND } from "../../../../desktop/src/shared/brand";
@@ -906,6 +907,12 @@ export async function collectMachineDiagnosticSourcesAsync(
   const env = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
   const homeDir = options.homeDir ?? os.homedir();
+  // Warm the memoized Windows SID off the event loop before
+  // `windowsScheduledTaskPlan` -> `resolveWindowsTaskName` reads it
+  // synchronously (ADE-BRAIN-9Q).
+  if (platform === "win32") {
+    await resolveWindowsUserSidAsync();
+  }
   const runCommand = options.runCommand
     ? options.runCommand
     : await prefetchDiagnosticCommands({ env, platform, homeDir, run: options.runCommandAsync });

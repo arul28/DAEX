@@ -344,13 +344,16 @@ Dev servers you start are found on their own, even in the background:
 `daex browser dev-servers stop <port>` stops one this chat started
 (it refuses anything else on the port).
 
-On a machine without DAEX Desktop, and with no desktop connected to this chat,
-only `open`, `new-tab`, and `panel` can still land on a Desktop with this lane
-pinned; page actions such as `observe`, `click`, `fill`, `signin`, and
-`screenshot` have no browser to run in. Do not retry a page action after that
-failure: open the page on your own screen instead (`daex screen open <url>
---text`, the lane's screen, or a scout's own screen; see
-**daex-computer-use**). The `next:` line of an `open` nobody took says so.
+On a machine without DAEX Desktop, and with no desktop connected to this chat
+(a headless machine the user drives from the web app or the phone), `open`
+puts the page on the lane's own screen when no desktop takes it: it starts the
+screen if needed, opens the URL in the screen's browser, and prints `opened:
+on this lane's own screen`. The user watches that screen in the Tools pane.
+From there, work the page with `daex screen observe --text` and `daex screen
+click` / `type` / `press` (see **daex-computer-use**); the page actions of
+`daex browser` (`observe`, `click`, `fill`, `signin`, `screenshot`) have no
+browser to run in there, so do not retry them. A scout's `open` keeps the
+`next:` line instead, because only the scout starts its own screen.
 
 ```bash
 daex browser open localhost:5173 --new-tab --text
@@ -360,8 +363,10 @@ For a forwarded response, recognize `status: "forwarded_to_desktop"`. When
 `awaitingApproval: true`, `--text` says `waiting for approval on <desktop> —
 reaching this port needs a yes in DAEX`; the command exits 0 because the request
 is waiting for the human, so do not open it again. Success says `on <desktop>
-via tunnel`. If nobody answers, it says `no desktop is attached to this
-machine; open DAEX Desktop with this lane pinned`; that also exits 0.
+via tunnel`. If nobody answers and the lane screen took the page, the status is
+`opened_on_lane_screen`. If neither took it, it says `no desktop is attached to
+this machine; open DAEX Desktop with this lane pinned`, with a `screen:` line
+that says why the lane screen could not; that also exits 0.
 
 ### 8. Record only when a video helps
 

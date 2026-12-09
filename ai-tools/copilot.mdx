@@ -41,7 +41,7 @@ GitHub Copilot's coding agent runs in DAEX on the official Copilot SDK and the C
 | **Auto-edit** | **Accept edits** | Reads and writes inside the lane are approved; everything else asks. |
 | **Full-auto** | **Full access** | Everything is approved, except what your organization requires a person to approve. |
 
-The Copilot CLI has no **Auto** mode and no config passthrough. On Windows, even read-only commands ask in Ask mode. See [Permissions](/configuration/permissions).
+The Copilot CLI has no **Auto** mode and no config passthrough. Copilot chats also honor persistent tool pre-approval rules (`permissionPolicy`), while keeping plan mode and organization-required approvals enforced. On Windows, even read-only commands ask in Ask mode. See [Permissions](/configuration/permissions).
 
 ## Models
 

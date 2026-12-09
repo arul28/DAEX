@@ -1,52 +1,66 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { ArrowClockwise, CaretLeft, CaretRight, CheckCircle, Key, MagnifyingGlass, PencilSimple, Plus, Trash, Warning } from "@phosphor-icons/react";
+import { ArrowClockwise, CaretLeft, CaretRight, MagnifyingGlass, Plugs, Plus } from "@phosphor-icons/react";
 import { REGISTRY_MCP_PROVIDER_IDS, registryMcpSupport } from "../../../../shared/callerMcpServers";
-import { flashRowHighlight } from "../../../lib/flashRowHighlight";
+import { matchMcpCatalogue } from "../../../../shared/mcpCatalogue";
 import {
   MCP_TRANSPORT_LABEL,
   mcpRegistryState,
   type McpRegistryServer,
   type McpRegistryState,
-  type McpSecretField,
 } from "../../../../shared/mcpRegistry";
-import type { McpConfigProvider, McpFoundServer, McpServerSignIn } from "../../../../shared/types/mcpRegistry";
-import { useCurrentProject } from "../../../lib/useCurrentProject";
-import { showToast } from "../../app/toast/toastStore";
+import {
+  DEFAULT_PROJECTS_SCOPE,
+  DEFAULT_WHERE_SCOPE,
+  formatProjectsLabel,
+  formatWhereLabel,
+  normalizeProjectsScope,
+  normalizeWhereScope,
+  type ProjectsScope,
+  type WhereScope,
+} from "../../../../shared/whereScope";
+import type { McpConfigProvider, McpFoundServer } from "../../../../shared/types/mcpRegistry";
+import { BRAND } from "../../../../shared/brand";
+import { flashRowHighlight } from "../../../lib/flashRowHighlight";
+import { plainErrorText } from "../../../lib/plainError";
+import { READABLE_TOAST_DURATION_MS, showToast } from "../../app/toast/toastStore";
 import { ProviderLogo } from "../../shared/ProviderLogos";
-import { confirmDialog } from "../../ui/dialog";
+import { Button } from "../../ui/Button";
+import { Dialog } from "../../ui/dialog";
 import { Banner } from "../../ui/notice";
-import { SettingsToggle } from "../primitives/SettingsControls";
 import { ModernPage, ModernRow, ModernRows, ModernSection } from "../primitives/SettingsModern";
+import { SolidLogo } from "../providers/ProviderHero";
+import { ProjectScopeRow } from "../integrations/integrationAppShared";
+import type { IntegrationsPageId } from "../integrations/IntegrationsHome";
+import type { IntegrationScopesState } from "../integrations/useIntegrationScopes";
+import { mcpCatalogueBrand } from "./mcpCatalogueBrand";
+import { McpComputersGrid } from "./McpComputersGrid";
 import { McpSecretWarnings, mcpServerHoldsPlainSecret } from "./McpSecretWarnings";
 import { McpServerDialog } from "./McpServerDialog";
 import { useMcpSignIn } from "./mcpSignIn";
-import { missingMcpSecrets, useMcpRegistry, type McpRegistryApi, type McpRegistryLevel } from "./useMcpRegistry";
-import { mcpServerStatus, mcpServerStatusView, mcpStatusWantsSignIn, type McpServerStatus, type McpSignInStatus } from "./mcpServerStatus";
+import { launchScopeFromContext, type McpRegistryApi } from "./useMcpRegistry";
+import {
+  mcpServerPageId,
+  mcpServerStatus,
+  mcpServerStatusView,
+  mcpServerTargetLine,
+  mcpStatusWantsSignIn,
+} from "./mcpServerStatus";
 import "./mcpServers.css";
 import "../integrations/integrationPage.css";
-import { isImeComposing } from "../../../lib/imeComposition";
-import { plainErrorText } from "../../../lib/plainError";
-import { BRAND } from "../../../../shared/brand";
+import "../integrations/connectApps.css";
 
 /**
  * Settings › Integrations › MCP servers.
  *
- * Three views of one list:
- *
- * - **In your account** — every server in the registry, where it is on or off
- *   (your account, this computer, this project), and what this computer is
- *   missing to run it.
- * - **Found on this computer, not in ADE** — servers the provider CLIs have in
- *   their own settings here, each one click from being in the registry.
- * - **Who gets them** — which agents the registry reaches, read off the same
- *   table the launch path uses, so the page cannot promise more than a chat
- *   will get.
+ * Compact list of every MCP server in the account (clicking any row opens its
+ * unified detail page with Computers + Projects pickers and credentials), plus
+ * the filtered "Found on this computer" import flow and "Who gets them".
  */
 
 const STATE_LABEL: Record<McpRegistryState, string> = {
   on: "On",
-  "off-account": "Off everywhere",
+  "off-account": "Turned off",
   "off-machine": "Off on this computer",
   "off-project": "Off in this project",
 };
@@ -76,28 +90,23 @@ function list(names: readonly string[]): string {
   return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
 }
 
-/** What a server runs or where it answers, as one line. */
-function targetLine(server: Pick<McpRegistryServer, "transport" | "command" | "args" | "url">): string {
-  if (server.transport !== "stdio") return server.url ?? "";
-  return [server.command ?? "", ...(server.args ?? [])].join(" ");
-}
-
-/** Rows per page in each list: a long registry stays one screen, not a scroll. */
 const MCP_PAGE_SIZE = 10;
 
-function matchesQuery(needle: string, server: Pick<McpRegistryServer, "name" | "transport" | "command" | "args" | "url">): boolean {
+function matchesQuery(needle: string, server: Pick<McpRegistryServer, "name" | "transport" | "command" | "args" | "url"> & { label?: string }): boolean {
   if (!needle) return true;
-  return server.name.toLowerCase().includes(needle) || targetLine(server).toLowerCase().includes(needle);
+  return (
+    server.name.toLowerCase().includes(needle)
+    || (server.label?.toLowerCase().includes(needle) ?? false)
+    || mcpServerTargetLine(server).toLowerCase().includes(needle)
+  );
 }
 
-/** The page of `items` to show, with the page clamped to what exists. */
 function pageOf<T>(items: readonly T[], page: number): { rows: T[]; page: number; pages: number } {
   const pages = Math.max(1, Math.ceil(items.length / MCP_PAGE_SIZE));
   const current = Math.min(Math.max(0, page), pages - 1);
   return { rows: items.slice(current * MCP_PAGE_SIZE, (current + 1) * MCP_PAGE_SIZE), page: current, pages };
 }
 
-/** "11–20 of 34" with Previous and Next; nothing when everything fits on one page. */
 function McpPager({ total, page, pages, onPage, label }: {
   total: number;
   page: number;
@@ -121,16 +130,25 @@ function McpPager({ total, page, pages, onPage, label }: {
   );
 }
 
-export function McpServersSection() {
-  const registry = useMcpRegistry();
+export function McpServersSection({
+  registry,
+  scopes,
+  onOpenServer,
+}: {
+  registry: McpRegistryApi;
+  scopes: IntegrationScopesState;
+  onOpenServer: (page: IntegrationsPageId) => void;
+}) {
   const [searchParams] = useSearchParams();
   const focusServer = searchParams.get("mcpServer")?.trim() ?? "";
   const focusRequest = useRef<{ name: string; pageSelected: boolean; highlighted: boolean } | null>(null);
-  const { name: projectName } = useCurrentProject();
-  const [dialog, setDialog] = useState<{ editing: McpRegistryServer | null } | null>(null);
-  const [busy, setBusy] = useState<string | null>(null);
-  // A sign-in waits on the browser for minutes, so it is not `busy`: the rest
-  // of the page stays usable while it runs.
+  const [adding, setAdding] = useState(false);
+  const [importing, setImporting] = useState<McpFoundServer | null>(null);
+  const [importWhere, setImportWhere] = useState<WhereScope>(DEFAULT_WHERE_SCOPE);
+  const [importProjects, setImportProjects] = useState<ProjectsScope>(DEFAULT_PROJECTS_SCOPE);
+  const [importBusy, setImportBusy] = useState(false);
+  const [importError, setImportError] = useState<string | null>(null);
+
   const { signingIn, signIn: handleSignIn } = useMcpSignIn({ signIn: registry.signIn });
   const ready = registry.phase === "ready";
   const [query, setQuery] = useState("");
@@ -139,16 +157,15 @@ export function McpServersSection() {
   const [foundPage, setFoundPage] = useState(0);
   const filteredServers = useMemo(() => registry.servers.filter((server) => matchesQuery(needle, server)), [needle, registry.servers]);
   const filteredFound = useMemo(() => registry.found.filter((server) => matchesQuery(needle, server)), [needle, registry.found]);
-  // A new search starts both lists at their first page.
+
   useEffect(() => {
     setServerPage(0);
     setFoundPage(0);
   }, [needle]);
+
   const serversShown = pageOf(filteredServers, serverPage);
   const foundShown = pageOf(filteredFound, foundPage);
 
-  // Each new link gets one page selection and highlight, even if it returns
-  // to a previously shown server. Reloads keep the page the person chose.
   useEffect(() => {
     if (focusRequest.current?.name !== focusServer) {
       focusRequest.current = focusServer ? { name: focusServer, pageSelected: false, highlighted: false } : null;
@@ -169,49 +186,37 @@ export function McpServersSection() {
     return flashRowHighlight(row);
   }, [filteredServers, focusServer, ready, serverPage]);
 
-  /** Runs one change on one row, and says so when it did not take. */
-  const run = useCallback(async (key: string, failed: string, change: () => Promise<string | null>): Promise<boolean> => {
-    setBusy(key);
-    const error = await change();
-    setBusy(null);
-    if (error) showToast({ tone: "error", title: failed, message: error });
-    return error == null;
-  }, []);
+  const openImportDialog = (server: McpFoundServer) => {
+    setImportError(null);
+    setImportWhere(scopes.defaultWhereForNewConnection());
+    setImportProjects(DEFAULT_PROJECTS_SCOPE);
+    setImporting(server);
+  };
 
-  const handleRemove = useCallback(async (server: McpRegistryServer) => {
-    const confirmed = await confirmDialog({
-      title: `Remove ${server.name}?`,
-      message: "It is removed from your account, on every computer, with its saved values. Chats that are already running keep it.",
-      confirmLabel: "Remove",
-      destructive: true,
+  const confirmImport = async () => {
+    if (!importing || importBusy) return;
+    setImportBusy(true);
+    setImportError(null);
+    const err = await registry.importFound(importing.name, {
+      where: importWhere,
+      projects: importProjects,
     });
-    if (!confirmed) return;
-    if (await run(server.name, `Could not remove ${server.name}`, () => registry.removeServer(server.name))) {
-      showToast({ tone: "success", title: `Removed ${server.name}` });
+    setImportBusy(false);
+    if (err) {
+      setImportError(err);
+      return;
     }
-  }, [registry, run]);
-
-  const handleCancelSignIn = useCallback((name: string) => registry.cancelSignIn(name), [registry]);
-
-  const handleSignOut = useCallback(async (server: McpRegistryServer) => {
-    if (await run(server.name, `Could not sign out of ${server.name}`, () => registry.signOut(server.name))) {
-      showToast({ tone: "success", title: `Signed out of ${server.name}`, message: "New chats start it signed out. Revoke the key on the server's own site to end it there too." });
-    }
-  }, [registry, run]);
-
-  const handleImport = useCallback(async (server: McpFoundServer) => {
-    if (await run(`found:${server.name}`, `Could not import ${server.name}`, () => registry.importFound(server.name))) {
-      showToast(mcpServerHoldsPlainSecret(server)
-        ? {
-            tone: "warning",
-            title: `Imported ${server.name}`,
-            message: "Its arguments or URL look like they hold a secret. That part syncs as plain text. Edit it to move the secret.",
-            // A message to read, not a passing event (docs/design/notices.md, Toast timing).
-            durationMs: 18_000,
-          }
-        : { tone: "success", title: `Imported ${server.name}`, message: "New chats get it from now on." });
-    }
-  }, [registry, run]);
+    const importedServer = importing;
+    setImporting(null);
+    showToast(mcpServerHoldsPlainSecret(importedServer)
+      ? {
+          tone: "warning",
+          title: `Imported ${importedServer.name}`,
+          message: "Its arguments or URL look like they hold a secret. That part syncs as plain text. Edit it to move the secret.",
+          durationMs: READABLE_TOAST_DURATION_MS,
+        }
+      : { tone: "success", title: `Imported ${importedServer.name}`, message: "New chats get it within the scope you chose." });
+  };
 
   return (
     <>
@@ -223,8 +228,6 @@ export function McpServersSection() {
               id: "mcp-registry-unavailable",
               tone: "warning",
               title: "MCP servers can't be changed right now",
-              // The real cause in plain words (`plainError` replaces text
-              // written for logs, such as "Domain 'account_settings' ...").
               detail: `${plainErrorText(registry.message, `${BRAND.NAME}'s background service did not answer.`)} The list below is the copy saved on this computer.`,
               actions: [{
                 label: registry.reloading ? "Trying again…" : "Try again",
@@ -238,8 +241,8 @@ export function McpServersSection() {
         <ModernSection
           group="In your account"
           anchor="mcp-servers"
-          title="In your account"
-          hint={`Every ${BRAND.NAME} agent gets these, on every computer you sign in on.`}
+          title="MCP servers"
+          hint={`Saved to your ${BRAND.NAME} account. Select any server to manage computers, projects, and credentials.`}
           actions={(
             <span className="ade-mcp-head-actions">
               {registry.servers.length > 0 || registry.found.length > 0 || needle ? (
@@ -260,7 +263,7 @@ export function McpServersSection() {
                 className="ade-modern-btn"
                 data-tone="primary"
                 disabled={!ready}
-                onClick={() => setDialog({ editing: null })}
+                onClick={() => setAdding(true)}
                 data-mcp-add=""
               >
                 <Plus size={12} weight="bold" /> Add
@@ -281,22 +284,15 @@ export function McpServersSection() {
           ) : (
             <div className="ade-modern-rows" data-mcp-server-list="">
               {serversShown.rows.map((server) => (
-                <ServerRow
+                <CompactServerRow
                   key={server.name}
                   server={server}
                   registry={registry}
-                  projectName={projectName}
-                  busy={busy === server.name}
+                  scopes={scopes}
                   readOnly={!ready}
-                  onLevel={(level, on) => void run(server.name, `Could not change ${server.name}`, () => registry.setLevel(server.name, level, on))}
-                  onSecret={(field, name, value) => run(server.name, `Could not save ${name}`, () => registry.setSecret(server.name, field, name, value))}
-                  onEdit={() => setDialog({ editing: server })}
-                  onRemove={() => void handleRemove(server)}
                   signingIn={signingIn === server.name}
+                  onOpen={() => onOpenServer(mcpServerPageId(server))}
                   onSignIn={() => void handleSignIn(server)}
-                  onCancelSignIn={() => handleCancelSignIn(server.name)}
-                  onSignOut={() => void handleSignOut(server)}
-                  onRecheck={() => void registry.recheck(server.name)}
                 />
               ))}
             </div>
@@ -308,7 +304,7 @@ export function McpServersSection() {
           group="Found on this computer"
           anchor="mcp-found"
           title={`Found on this computer, not in ${BRAND.NAME}`}
-          hint="From your provider tools' own settings. Import one to give it to every agent."
+          hint="From your provider tools' own settings. Choose which computers get each server when importing."
           actions={(
             <button type="button" className="ade-modern-btn" data-variant="ghost" disabled={registry.phase === "loading"} onClick={() => void registry.reload()}>
               <ArrowClockwise size={13} /> Check again
@@ -326,25 +322,27 @@ export function McpServersSection() {
           ) : (
             <div className="ade-modern-rows" data-mcp-found-list="">
               {foundShown.rows.map((server) => (
-                <div key={server.name} className="ade-mcp-row" data-mcp-found={server.name}>
-                  <div className="ade-mcp-head">
-                    <span className="ade-mcp-name">{server.name}</span>
-                    <span className="kit-tag">{MCP_TRANSPORT_LABEL[server.transport]}</span>
-                    <span className="ade-mcp-head-end">
-                      <FoundFrom providers={server.providers} />
-                      <button
-                        type="button"
-                        className="ade-modern-btn"
-                        disabled={busy != null || !ready}
-                        aria-label={`Import ${server.name}`}
-                        onClick={() => void handleImport(server)}
-                      >
-                        Import
-                      </button>
-                    </span>
+                <div key={server.name} className="ade-mcp-found-row" data-mcp-found={server.name}>
+                  <div className="ade-mcp-found-main">
+                    <div className="ade-mcp-head">
+                      <span className="ade-mcp-name">{server.name}</span>
+                      <span className="kit-tag">{MCP_TRANSPORT_LABEL[server.transport]}</span>
+                      <span className="ade-mcp-head-end">
+                        <FoundFrom providers={server.providers} />
+                        <button
+                          type="button"
+                          className="ade-modern-btn"
+                          disabled={!ready}
+                          aria-label={`Import ${server.name}`}
+                          onClick={() => openImportDialog(server)}
+                        >
+                          Import
+                        </button>
+                      </span>
+                    </div>
+                    <div className="ade-mcp-target" title={mcpServerTargetLine(server)}>{mcpServerTargetLine(server)}</div>
+                    <McpSecretWarnings server={server} compact />
                   </div>
-                  <div className="ade-mcp-target" title={targetLine(server)}>{targetLine(server)}</div>
-                  <McpSecretWarnings server={server} />
                 </div>
               ))}
             </div>
@@ -352,7 +350,7 @@ export function McpServersSection() {
           <McpPager total={filteredFound.length} page={foundShown.page} pages={foundShown.pages} onPage={setFoundPage} label="Servers found on this computer" />
           {registry.skipped.length > 0 ? (
             <p className="ade-modern-muted">
-              Not offered, because {BRAND.NAME} can't hold a server with this name or shape: {list(registry.skipped)}.
+              Not offered, because {BRAND.NAME} can&apos;t hold a server with this name or shape: {list(registry.skipped)}.
             </p>
           ) : null}
         </ModernSection>
@@ -360,25 +358,87 @@ export function McpServersSection() {
         <WhoGetsThem />
       </ModernPage>
 
-      {dialog ? (
+      {adding ? (
         <McpServerDialog
-          editing={dialog.editing}
+          editing={null}
           existingNames={registry.servers.map((server) => server.name)}
           heldSecretKeys={registry.check?.heldSecretKeys ?? null}
-          onClose={() => setDialog(null)}
+          scopes={scopes}
+          onClose={() => setAdding(false)}
           onSave={async (server, secrets) => {
-            const error = await registry.saveServer(server, secrets, dialog.editing ? "edit" : "create");
+            const error = await registry.saveServer(server, secrets, "create");
             if (error) return error;
             showToast({
               tone: "success",
-              title: `${dialog.editing ? "Saved" : "Added"} ${server.name}`,
-              message: "New chats get it from now on.",
+              title: `Added ${server.name}`,
+              message: "New chats get it within the scope you chose.",
             });
-            setDialog(null);
+            setAdding(false);
             return null;
           }}
         />
       ) : null}
+
+      <Dialog
+        open={Boolean(importing)}
+        onOpenChange={(next) => {
+          if (!next && !importBusy) setImporting(null);
+        }}
+        title={importing ? `Import ${importing.name}` : "Import MCP server"}
+        description={importing ? `Choose which computers and projects should receive ${importing.name} and its credentials.` : undefined}
+        size="sm"
+        dismissible={!importBusy}
+        testId="mcp-import-dialog"
+        footer={(
+          <>
+            <Button size="md" variant="ghost" casing="sentence" disabled={importBusy} onClick={() => setImporting(null)}>
+              Cancel
+            </Button>
+            <Button size="md" variant="primary" casing="sentence" disabled={importBusy || !importing} onClick={() => void confirmImport()}>
+              {importBusy ? "Importing…" : "Import"}
+            </Button>
+          </>
+        )}
+      >
+        {importing ? (
+          <div className="ade-mcp-form">
+            <div className="ade-mcp-import-summary">
+              <div className="ade-mcp-head">
+                <span className="ade-mcp-name">{importing.name}</span>
+                <span className="kit-tag">{MCP_TRANSPORT_LABEL[importing.transport]}</span>
+                <span className="ade-mcp-head-end">
+                  <FoundFrom providers={importing.providers} />
+                </span>
+              </div>
+              <div className="ade-mcp-target" title={mcpServerTargetLine(importing)}>{mcpServerTargetLine(importing)}</div>
+              <McpSecretWarnings server={importing} compact />
+            </div>
+
+            <McpComputersGrid
+              value={importWhere}
+              machines={scopes.machines}
+              loading={scopes.machinesLoading}
+              disabled={importBusy}
+              onChange={setImportWhere}
+            />
+
+            <ModernRows>
+              <ProjectScopeRow
+                projects={importProjects}
+                scopes={scopes}
+                inDialog
+                hidePersonalChats
+                disabled={importBusy}
+                onChangeProjects={setImportProjects}
+              />
+            </ModernRows>
+
+            {importError ? (
+              <Banner layout="inline" model={{ id: "mcp-import-error", tone: "error", title: importError }} />
+            ) : null}
+          </div>
+        ) : null}
+      </Dialog>
     </>
   );
 }
@@ -392,352 +452,106 @@ function FoundFrom({ providers }: { providers: readonly McpConfigProvider[] }) {
   );
 }
 
-function ServerRow({
+function CompactServerRow({
   server,
   registry,
-  projectName,
-  busy,
+  scopes,
   readOnly,
-  onLevel,
-  onSecret,
-  onEdit,
-  onRemove,
   signingIn,
+  onOpen,
   onSignIn,
-  onCancelSignIn,
-  onSignOut,
-  onRecheck,
 }: {
   server: McpRegistryServer;
   registry: McpRegistryApi;
-  projectName: string | null;
-  busy: boolean;
-  /** The list is this computer's saved copy and cannot be changed right now. */
+  scopes: IntegrationScopesState;
   readOnly: boolean;
-  onLevel: (level: McpRegistryLevel, on: boolean) => void;
-  onSecret: (field: McpSecretField, name: string, value: string) => Promise<boolean>;
-  onEdit: () => void;
-  onRemove: () => void;
   signingIn: boolean;
+  onOpen: () => void;
   onSignIn: () => void;
-  onCancelSignIn: () => void;
-  onSignOut: () => void;
-  onRecheck: () => void;
 }) {
-  const state = mcpRegistryState(server, registry.off, {
-    ...(registry.context.machineKey || registry.context.isCloud
-      ? { machineKey: registry.context.machineKey ?? null, isCloud: registry.context.isCloud === true }
-      : {}),
-    ...(registry.context.projectKeys?.length ? { projectKeys: registry.context.projectKeys } : {}),
-  });
-  const signIn = registry.check?.signIns.get(server.name) ?? null;
-  const missingSecrets = registry.check ? missingMcpSecrets(server, registry.check.heldSecretKeys) : [];
-  const commandMissing = registry.check?.missingCommands.has(server.name) === true;
-  const hasComputer = registry.context.deviceOffKey != null;
-  const hasProject = registry.context.repoScope != null;
-  const target = targetLine(server);
+  const catalogue = matchMcpCatalogue(server);
+  const brand = catalogue ? mcpCatalogueBrand(catalogue) : null;
+  const where = normalizeWhereScope(server.where ?? DEFAULT_WHERE_SCOPE);
+  const projects = normalizeProjectsScope(server.projects ?? DEFAULT_PROJECTS_SCOPE);
+
+  const state = mcpRegistryState(server, registry.off, launchScopeFromContext(registry.context));
   const remote = server.transport !== "stdio";
   const status = mcpServerStatus(server, registry);
   const statusView = mcpServerStatusView(status);
-  // A remote server that is on says what a real handshake found, not just "On".
-  const showStatus = remote && state === "on" && status.kind !== "missing-key";
+  const wantsSignIn = state === "on" && mcpStatusWantsSignIn(status);
+
+  const badge = useMemo(() => {
+    if (signingIn) return { tone: "checking" as const, label: "Waiting for sign-in…" };
+    if (state !== "on") return { tone: state === "off-account" ? "warn" as const : "neutral" as const, label: STATE_LABEL[state] };
+    if (remote && status.kind !== "missing-key") {
+      return { tone: status.kind === "checking" ? "checking" as const : statusView.tone, label: statusView.label };
+    }
+    return { tone: "ok" as const, label: STATE_LABEL.on };
+  }, [remote, signingIn, state, status.kind, statusView.label, statusView.tone]);
+
+  const scopeSummary = useMemo(() => {
+    const parts: string[] = [mcpServerTargetLine(server, { compact: true })];
+    parts.push(formatWhereLabel(where, scopes.machines));
+    if (projects.mode !== "all") {
+      parts.push(formatProjectsLabel(projects, scopes.projects));
+    }
+    return parts.filter(Boolean).join(" · ");
+  }, [projects, scopes.machines, scopes.projects, server, where]);
 
   return (
-    <div className="ade-mcp-row" data-mcp-server={server.name} data-state={state === "on" ? "on" : "off"} data-mcp-status={status.kind}>
-      <div className="ade-mcp-head">
-        <span className="ade-mcp-name">{server.name}</span>
-        <span className="kit-tag">{MCP_TRANSPORT_LABEL[server.transport]}</span>
-        {showStatus ? (
-          <span className="kit-tag" data-tone={statusView.tone === "neutral" ? undefined : statusView.tone} data-mcp-connection={status.kind}>
-            {statusView.label}
+    <div
+      className="ade-mcp-list-row"
+      data-mcp-server={server.name}
+      data-state={state === "on" ? "on" : "off"}
+      data-mcp-status={status.kind}
+    >
+      <button type="button" className="ade-mcp-list-hit" onClick={onOpen}>
+        {brand ? (
+          <span className="ade-ca-mark ade-mcp-list-icon" style={{ ...brand.banner, width: 32, height: 32 }} aria-hidden>
+            <SolidLogo spec={{ ...brand.logo, size: 18 }} straight />
           </span>
         ) : (
-          <span className="kit-tag" data-tone={state === "on" ? "ok" : undefined} data-mcp-state={state}>
-            {STATE_LABEL[state]}
+          <span className="ade-ca-mark ade-mcp-list-icon" data-plain="true" style={{ width: 32, height: 32 }} aria-hidden>
+            <Plugs size={16} weight="duotone" />
           </span>
         )}
-        {signIn?.state === "valid" ? (
-          <span className="kit-tag" data-tone="ok" data-mcp-sign-in-state="valid">Signed in</span>
-        ) : null}
-        <span className="ade-mcp-head-end">
-          {remote && state === "on" ? (
-            <button
-              type="button"
-              className="ade-modern-btn"
-              data-variant="ghost"
-              data-icon="true"
-              aria-label={`Check ${server.name} again`}
-              title="Check the connection again"
-              disabled={status.kind === "checking"}
-              onClick={onRecheck}
-            >
-              <ArrowClockwise size={13} weight="bold" />
-            </button>
-          ) : null}
-          <button type="button" className="ade-modern-btn" data-variant="ghost" data-icon="true" aria-label={`Edit ${server.name}`} title="Edit" disabled={readOnly} onClick={onEdit}>
-            <PencilSimple size={13} weight="bold" />
-          </button>
-          <button type="button" className="ade-modern-btn" data-variant="ghost" data-icon="true" aria-label={`Remove ${server.name}`} title="Remove" disabled={readOnly} onClick={onRemove}>
-            <Trash size={13} weight="bold" />
-          </button>
+        <span className="ade-mcp-list-text">
+          <span className="ade-mcp-list-title">
+            <span className="ade-mcp-name">{server.label || server.name}</span>
+            <span className="kit-tag">{MCP_TRANSPORT_LABEL[server.transport]}</span>
+          </span>
+          <span className="ade-mcp-list-sub" title={scopeSummary}>{scopeSummary}</span>
         </span>
-      </div>
-      <div className="ade-mcp-target" title={target}>{target}</div>
-
-      <div className="ade-mcp-levels">
-        <LevelSwitch
-          label="Your account"
-          hint="Every computer you sign in on"
-          checked={server.enabled}
-          busy={busy}
-          unavailable={readOnly}
-          onChange={(on) => onLevel("account", on)}
-        />
-        <LevelSwitch
-          label="This computer"
-          hint={hasComputer ? "Only this computer" : "This computer has no sync identity yet"}
-          checked={!registry.off.machine.includes(server.name)}
-          busy={busy}
-          unavailable={readOnly || !hasComputer}
-          onChange={(on) => onLevel("machine", on)}
-        />
-        <LevelSwitch
-          label={projectName ? `This project (${projectName})` : "This project"}
-          hint={hasProject ? "This repository, on every computer" : "Needs an open project with a git remote"}
-          checked={hasProject && !registry.off.project.includes(server.name)}
-          busy={busy}
-          unavailable={readOnly || !hasProject}
-          onChange={(on) => onLevel("project", on)}
-        />
-      </div>
-
-      {state === "on" && status.kind === "failed" ? (
-        // A wrong address or key is the person's to fix, not a DAEX failure to report.
-        <Banner
-          layout="inline"
-          testId={`mcp-connection-failed-${server.name}`}
-          model={{
-            id: `mcp-connection-failed-${server.name}`,
-            tone: "warning",
-            title: "Can't connect",
-            detail: status.reason,
-            report: false,
-            actions: [
-              { label: "Retry", onClick: onRecheck },
-              { label: "Edit", onClick: onEdit, disabled: readOnly },
-            ],
-          }}
-        />
+        <span className="ade-mcp-list-status" data-tone={badge.tone}>
+          <i className="ade-ig-dot" data-tone={badge.tone} aria-hidden />
+          <span>{badge.label}</span>
+        </span>
+      </button>
+      {wantsSignIn ? (
+        <button
+          type="button"
+          className="ade-modern-btn ade-mcp-list-signin"
+          data-tone="primary"
+          disabled={readOnly || signingIn}
+          onClick={onSignIn}
+        >
+          {signingIn ? "Waiting…" : "Sign in"}
+        </button>
       ) : null}
-      {signingIn || signIn?.state === "valid" || (state === "on" && mcpStatusWantsSignIn(status)) ? (
-        <SignInNote
-          name={server.name}
-          signIn={signIn}
-          status={status}
-          signingIn={signingIn}
-          disabled={busy || readOnly}
-          onSignIn={onSignIn}
-          onCancel={onCancelSignIn}
-          onSignOut={onSignOut}
-        />
-      ) : null}
-      {commandMissing ? (
-        <div className="ade-modern-note" data-tone="warn" data-mcp-command-missing="">
-          <Warning size={14} weight="fill" />
-          <div className="ade-modern-note-body">
-            <span><span className="ade-modern-code">{server.command}</span> was not found on this computer. Install it here, or switch this server off on this computer.</span>
-          </div>
-        </div>
-      ) : null}
-      <McpSecretWarnings server={server} compact />
-      {missingSecrets.map((secret) => (
-        <MissingSecret
-          key={`${secret.field}:${secret.name}`}
-          name={secret.name}
-          disabled={busy || readOnly}
-          onSave={(value) => onSecret(secret.field, secret.name, value)}
-        />
-      ))}
-    </div>
-  );
-}
-
-function LevelSwitch({
-  label,
-  hint,
-  checked,
-  busy,
-  unavailable,
-  onChange,
-}: {
-  label: string;
-  hint: string;
-  checked: boolean;
-  /** A change to this row is being saved: not pressable, but not dimmed, so the row does not flicker. */
-  busy: boolean;
-  /** This level cannot be changed here at all. Dimmed, label included. */
-  unavailable: boolean;
-  onChange: (on: boolean) => void;
-}) {
-  return (
-    <span className="ade-mcp-level" title={hint} data-disabled={unavailable ? "true" : undefined}>
-      <SettingsToggle checked={checked} disabled={unavailable} onChange={(on) => { if (!busy) onChange(on); }} label={label} />
-      {label}
-    </span>
-  );
-}
-
-function expiresLine(expiresAt: string | null): string {
-  if (!expiresAt) return `Every ${BRAND.NAME} agent uses this sign-in, on every computer you use.`;
-  const ms = Date.parse(expiresAt) - Date.now();
-  const days = Math.floor(ms / 86_400_000);
-  const when = days >= 2 ? `in ${days} days` : ms > 3_600_000 ? `in ${Math.round(ms / 3_600_000)} hours` : "soon";
-  return `Every ${BRAND.NAME} agent uses this sign-in, on every computer you use. It runs out ${when}.`;
-}
-
-/** A server's browser sign-in: the ask, the wait on the browser, or who is signed in. */
-function SignInNote({
-  name,
-  signIn,
-  status,
-  signingIn,
-  disabled,
-  onSignIn,
-  onCancel,
-  onSignOut,
-}: {
-  name: string;
-  signIn: McpServerSignIn | null;
-  status: McpServerStatus;
-  signingIn: boolean;
-  disabled: boolean;
-  onSignIn: () => void;
-  onCancel: () => void;
-  onSignOut: () => void;
-}) {
-  if (signingIn) {
-    return (
-      <div className="ade-modern-note" data-mcp-sign-in="waiting">
-        <Key size={14} weight="fill" />
-        <div className="ade-modern-note-body">
-          <span>Finish signing in to {name} in your browser. {BRAND.NAME} is waiting for it.</span>
-          <div className="ade-mcp-secret">
-            <button type="button" className="ade-modern-btn" onClick={onCancel}>Cancel</button>
-          </div>
-        </div>
-      </div>
-    );
-  }
-  if (signIn?.state === "valid") {
-    return (
-      <div className="ade-modern-note" data-tone="ok" data-mcp-sign-in="valid">
-        <CheckCircle size={14} weight="fill" />
-        <div className="ade-modern-note-body">
-          <span>{expiresLine(signIn.expiresAt)}</span>
-          <div className="ade-mcp-secret">
-            <button type="button" className="ade-modern-btn" disabled={disabled} onClick={onSignIn}>Sign in again</button>
-            <button type="button" className="ade-modern-btn" data-variant="ghost" disabled={disabled} onClick={onSignOut}>Sign out</button>
-          </div>
-        </div>
-      </div>
-    );
-  }
-  if (!mcpStatusWantsSignIn(status)) return null;
-  return (
-    <div className="ade-modern-note" data-tone="warn" data-mcp-sign-in={status.kind === "sign-in-expired" ? "expired" : status.kind}>
-      <Warning size={14} weight="fill" />
-      <div className="ade-modern-note-body">
-        <span>{signInAsk(name, status)}</span>
-        <div className="ade-mcp-secret">
-          <button type="button" className="ade-modern-btn" data-tone="primary" disabled={disabled} onClick={onSignIn}>
-            Sign in
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-/** Why this server wants a sign-in, in the person's words. */
-function signInAsk(name: string, status: McpSignInStatus): string {
-  const everyone = `Sign in once here and every ${BRAND.NAME} agent can use it, on every computer.`;
-  switch (status.kind) {
-    case "sign-in-expired":
-      return `Your sign-in to ${name} ran out, so it is held back from agents until you sign in again.`;
-    case "sign-in-to-use": {
-      let open = "";
-      if (status.openTools === 0) open = " None of them work without it.";
-      else if (status.openTools != null) open = ` ${status.openTools} of its ${status.toolCount} tools work without it.`;
-      return `${name} answers, but its tools need you to sign in.${open} ${everyone}`;
-    }
-    case "needs-sign-in":
-      return status.heldBack
-        ? `${name} needs you to sign in. Until you do, it is held back from agents. ${everyone}`
-        : `An agent's tool call to ${name} was turned away because nobody has signed in. ${everyone}`;
-  }
-}
-
-/** One value this computer does not hold, with the box to give it one. */
-function MissingSecret({
-  name,
-  disabled,
-  onSave,
-}: {
-  name: string;
-  disabled: boolean;
-  onSave: (value: string) => Promise<boolean>;
-}) {
-  const [value, setValue] = useState("");
-  const submit = () => {
-    if (!value || disabled) return;
-    void onSave(value).then((saved) => {
-      if (saved) setValue("");
-    });
-  };
-  return (
-    <div className="ade-modern-note" data-tone="warn" data-mcp-secret-missing={name}>
-      <Warning size={14} weight="fill" />
-      <div className="ade-modern-note-body">
-        <span><span className="ade-modern-code">{name}</span> has no value on this computer. The server starts without it.</span>
-        <div className="ade-mcp-secret">
-          <input
-            className="ade-modern-field"
-            data-mono="true"
-            type="password"
-            autoComplete="off"
-            aria-label={`Value of ${name}`}
-            placeholder="Value"
-            value={value}
-            onChange={(event) => setValue(event.target.value)}
-            onKeyDown={(event) => {
-              if (isImeComposing(event)) return;
-              if (event.key === "Enter") submit();
-            }}
-          />
-          <button type="button" className="ade-modern-btn" disabled={disabled || !value} onClick={submit}>
-            Save
-          </button>
-        </div>
-      </div>
+      <button type="button" className="ade-mcp-list-open-caret" aria-label={`Open ${server.label || server.name}`} onClick={onOpen}>
+        <CaretRight size={13} className="ade-mcp-list-caret" aria-hidden />
+      </button>
     </div>
   );
 }
 
 /**
- * The agents ADE does not hand registry servers to yet. Written by hand: it
+ * The agents DAEX does not hand registry servers to yet. Written by hand: it
  * is the one row here that `REGISTRY_MCP_PROVIDER_IDS` does not drive, so it changes
  * only when someone edits it.
  */
 const NOT_SERVED_YET = "Devin Cloud chats and personal chats";
 
-/**
- * Which agents the registry reaches.
- *
- * The shipped providers are read off `registryMcpSupport`, which the launch
- * path itself consults, so a provider that gains or loses a transport changes
- * this page without an edit here. The last row is {@link NOT_SERVED_YET}, which
- * no table knows.
- */
 function WhoGetsThem() {
   const groups = useMemo(() => {
     const all: string[] = [];
@@ -754,7 +568,7 @@ function WhoGetsThem() {
   }, []);
 
   const logos = (ids: readonly string[]) => (
-    <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+    <span style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
       <span style={{ display: "inline-flex", gap: 4 }}>
         {ids.map((id) => <ProviderLogo key={id} family={id} size={14} />)}
       </span>
@@ -765,7 +579,7 @@ function WhoGetsThem() {
   return (
     <ModernSection group="In your account" title="Who gets them" hint="Chats started after a change. A chat that is already running keeps what it started with.">
       <ModernRows>
-        {groups.all.length ? <ModernRow title={logos(groups.all)} hint="Every server that is on." /> : null}
+        {groups.all.length ? <ModernRow title={logos(groups.all)} hint="Every server that is on (stdio, HTTP, and SSE, including signed-in servers)." /> : null}
         {groups.partial.map((entry) => (
           <ModernRow
             key={entry.id}

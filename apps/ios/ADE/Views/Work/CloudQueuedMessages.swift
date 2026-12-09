@@ -133,7 +133,11 @@ struct CloudQueuedMessagesView: View {
   private func statusText(_ message: CloudChatQueuedMessage, heldBySignIn: Bool) -> String {
     switch message.state {
     case "queued":
-      return heldBySignIn ? "Queued · waits for a sign-in on the computer" : "Queued · waking your \(Brand.cloudName) computer…"
+      if heldBySignIn { return "Queued · waits for a sign-in on the computer" }
+      let updating = syncService.cloudServerInstances.first { $0.machineKey?.lowercased() == accountMachineKey.lowercased() }?.isUpdating == true
+      return updating
+        ? "Queued · updating and waking your \(Brand.cloudName) computer…"
+        : "Queued · waking your \(Brand.cloudName) computer…"
     case "sending": return "Sending to the agent…"
     case "waiting_for_sign_in": return "Waiting for a sign-in"
     case "failed":

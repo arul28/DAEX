@@ -51,7 +51,8 @@ import {
   type AgentChatCodexApprovalPolicy,
   type AgentChatCodexConfigSource,
   type AgentChatCodexSandbox,
-  type AgentChatRecoverCodexTurnArgs,
+  type AgentChatRecoverTurnArgs,
+  type AgentChatRecoverTurnResult,
   type AgentChatRecoverContinuityArgs,
   type AgentChatCursorConfigValue,
   type AgentChatDroidPermissionMode,
@@ -109,13 +110,11 @@ import {
 import type { CursorCloudServiceTier } from "../../../shared/types/config";
 import type { LaneJiraIssue } from "../../../shared/types/jira";
 import { mergeReasoningFragment } from "../../../shared/chatActivityPhase";
-import { formatWorkingDuration, turnStallSilenceMs } from "../../../shared/sessionStatusPresentation";
-import { latestTurnProgressAt, turnHasOpenWork } from "../../../shared/turnInFlight";
 import {
   DEFAULT_ATTACHMENT_ONLY_PROMPT,
   hasPastedTextPromptAttachment,
   isUnsupportedAgentChatRecoveryActionError,
-  TURN_RECOVERY_ACTION_BY_CODEX_ACTION,
+  CODEX_RECOVERY_ACTION_BY_TURN_ACTION,
   providerForkReplaysTranscript,
   supportsActiveTurnDispatchMode,
   cursorSessionRunsInCloud,
@@ -218,6 +217,7 @@ import {
   type ParallelComposerControlSlot,
 } from "./AgentChatComposer";
 import {
+  countCommentsForNextSend,
   countThreadCommentsReadyToSend,
   currentThreadComments,
   guestCommentsForNextSend,
@@ -465,6 +465,7 @@ import {
   parentUserMessageAt,
   resolveTurnActive,
   rowSaysTurnEnded,
+  transcriptHasUnfinishedTurn,
 } from "./chatTurnState";
 import { clearChatSendStart, noteChatSendAccepted, noteChatSendStarting } from "./chatSendStarts";
 import {
@@ -590,7 +591,7 @@ import { chatAccountQueueRoute } from "./chatAccountQueueRoute";
 import { CloudLaneHeaderButton } from "../cloudLane/CloudLaneHeaderButton";
 import { CloudLaneDeletingSoonBand } from "../cloudLane/CloudLaneDeletingSoonBand";
 import { newerLaunchDefaults, publishLaunchDefaults, readAccountLaunchDefaults } from "./accountLaunchDefaults";
-import { AdeCloudTray, CloudSizeButton, useCloudLaneWithoutComputerForChat } from "./AdeCloudComposerParts";
+import { AdeCloudTray, CloudSizeButton, CloudTurnCutShortStrip, useCloudLaneWithoutComputerForChat } from "./AdeCloudComposerParts";
 import { useChatLaneMoveSource } from "../laneMove/useChatLaneMoveSource";
 import { cloudLaneRestartBranchRef, cloudLaneRestartOs, cloudLaneRestartProblem, cloudLaneRestartTier } from "../cloudLane/CloudLaneWithoutComputer";
 import type { CloudAccountState } from "../../../shared/adeCloud";
@@ -645,7 +646,7 @@ import { prepareDeviceHeldForSend } from "./deviceHeldSend";
 import { newClientSendId, queuedMessageOpen } from "../../../shared/adeCloud/chatQueue";
 import { adeCloudQueueHoldsMessage, markAdeCloudQueuedMessageDelivered, noteAdeCloudQueuedSend, peekNewComputerSize, pickNewComputerSize, useAdeCloudChatQueue, useNewComputerSize } from "../../state/adeCloudChatQueue";
 import { CloudQueuedBubbleContext, CloudQueuedBubbleNoteContext, CloudQueuedMessages, draftWithPutBack } from "./CloudQueuedMessages";
-import { cloudQueueWaitLine, useCloudQueuedBubbles } from "./useCloudQueuedBubbles";
+import { cloudQueueWaitLine, cloudWakeWaitLabel, useCloudQueuedBubbles } from "./useCloudQueuedBubbles";
 import { chatMentionMenu } from "./chatMentionClientRows";
 import { restingMentionSnapshot } from "./cloudMentionSnapshotCache";
 import { cloudMentionSnapshotFiles } from "../../../shared/cloudMentionSnapshot";
@@ -5145,6 +5146,7 @@ export function AgentChatPane({
   emptyStateHero = null,
   emptyTranscript = null,
   aboveComposer = null,
+  inlineDraftLayout = false,
   ambientTurnContext,
 }: {
   laneId: string | null;
@@ -5290,6 +5292,12 @@ export function AgentChatPane({
   emptyTranscript?: React.ReactNode;
   /** A host's card above the composer, under ADE's own (the CTO's "Waiting on you"). */
   aboveComposer?: React.ReactNode;
+  /**
+   * The draft sits in its host's flow (the project page's widgets layout):
+   * sized to its content, with no logo, usage strip or import hint and no
+   * centring box of its own.
+   */
+  inlineDraftLayout?: boolean;
   ambientTurnContext?: () => string | null;
 }) {
   const onDraftLaunched = popupHost?.onDraftLaunched;
@@ -6264,6 +6272,7 @@ export function AgentChatPane({
   const [optimisticOutgoingMessage, setOptimisticOutgoingMessage] = useState<{
     sessionId: string;
     envelope: AgentChatEventEnvelope;
+    preSend?: boolean;
   } | null>(() => {
     // A launch that opened this chat after creating it hands over its first
     // message, so the bubble is on the first frame (see `chatLaunchDock`).
@@ -6474,7 +6483,7 @@ export function AgentChatPane({
   // The chats this pane is sending to, each with its send's bubble. One pane
   // shows many chats, and a send that wakes a cloud computer can take minutes:
   // only its own chat waits for it, and shows its bubble again on return.
-  const sendingByChatRef = useRef(new Map<string, { sessionId: string; envelope: AgentChatEventEnvelope } | null>());
+  const sendingByChatRef = useRef(new Map<string, { sessionId: string; envelope: AgentChatEventEnvelope; preSend?: boolean } | null>());
   const [sendingChatIds, setSendingChatIds] = useState<ReadonlySet<string>>(() => new Set());
   const setChatSending = useCallback((sessionId: string, sending: boolean) => {
     if (sending) sendingByChatRef.current.set(sessionId, null);
@@ -6551,12 +6560,9 @@ export function AgentChatPane({
   const detachedSponsoredTailBySessionRef = useRef<Record<string, AgentChatEventEnvelope[]>>({});
   const [detachedSponsoredTailVersion, setDetachedSponsoredTailVersion] = useState(0);
   /**
-   * Reactive mirror of `detachedHistorySessionsRef`, read only by the stall
-   * banner. A detached view's resident window is a historical slice, and live
-   * events buffer in `detachedLiveEventsBySessionRef` instead — so the window's
-   * newest progress timestamp stops moving and the banner would report silence
-   * over work that is still running. The ref stays the hot-path source; this
-   * state exists so the suppression re-renders when detachment changes.
+   * Reactive mirror of `detachedHistorySessionsRef`, so the sponsored slot and
+   * newer-history paging re-render when a chat detaches from the live tail.
+   * The ref stays the hot-path source.
    */
   const [detachedHistorySessionIds, setDetachedHistorySessionIds] = useState<ReadonlySet<string>>(
     () => new Set(),
@@ -7577,7 +7583,7 @@ export function AgentChatPane({
     const shouldRenderOptimistic =
       optimisticOutgoingMessage
       && optimisticOutgoingMessage.sessionId === renderedSessionId
-      && !hasMatchingCommittedUserMessage(events, optimisticOutgoingMessage.envelope)
+      && (optimisticOutgoingMessage.preSend === true || !hasMatchingCommittedUserMessage(events, optimisticOutgoingMessage.envelope))
       && !queued.some((envelope) => envelope.timestamp === optimisticOutgoingMessage.envelope.timestamp);
     const baseEvents = shouldRenderOptimistic
       ? [...withQueued, optimisticOutgoingMessage.envelope]
@@ -8532,65 +8538,6 @@ export function AgentChatPane({
     )),
     [sponsoredSlotHidden, chatCloudInstanceId, renderedSessionId, sponsoredEvents, turnActive, isTileVisible, selectedDetachedFromTail, freeModelChat, adPhoneId, sponsoredChatTitle],
   );
-  // A live turn that has gone quiet is worth saying out loud (see
-  // `turnStallSilenceMs`). The tick runs only while a turn is active, so a
-  // silent stream still re-renders and surfaces the stall — there may never be
-  // another provider event to re-render on.
-  const [stallNowMs, setStallNowMs] = useState(() => Date.now());
-  useEffect(() => {
-    if (!turnActive || !isTileVisible || !documentVisible) return;
-    setStallNowMs(Date.now());
-    const intervalId = window.setInterval(() => setStallNowMs(Date.now()), 15_000);
-    return () => window.clearInterval(intervalId);
-  }, [documentVisible, isTileVisible, turnActive]);
-  // A quiet turn is only a STALL when it owns no work. A command, tool or
-  // subagent still running is the agent deliberately waiting, and saying "stuck"
-  // there would be a false alarm on every long build — the exact failure the
-  // removed wall-clock watchdog died of. `turnHasOpenWork` folds the same events
-  // the main-process watchdogs use, so the two cannot disagree.
-  //
-  // Ask only once the turn is already past the silence bar. The fold walks the
-  // session's whole resident event window (up to 60k events), and an actively
-  // streaming turn — the hot render path — is never past it. Gating here keeps
-  // that fold off every streamed event and runs it only when a turn looks quiet.
-  //
-  // Silence is measured from the transcript's newest progress event, not the
-  // session summary alone: the summary only refreshes on lifecycle edges, so
-  // its `lastActivityAt` freezes through a whole turn of thinking and tool
-  // calls. `latestTurnProgressAt` stops at the first hit from the end, so on a
-  // streaming turn it costs one step. A turn waiting on the user is not silent.
-  // The live list: streamed text can be ahead of `eventsBySession` (see flushQueuedEvents).
-  const selectedSessionEvents = composerSessionId
-    ? (eventsBySessionRef.current[composerSessionId] ?? eventsBySession[composerSessionId])
-    : undefined;
-  // A detached view (older-history paging hit the resident cap) shows a
-  // historical window; its newest progress event predates the live tail, so the
-  // banner would report silence while a live tool still runs. Stay quiet until
-  // the tail is restored, and fold the same detached state the flush path uses.
-  const selectedSessionHistoryDetached = composerSessionId
-    ? detachedHistorySessionIds.has(composerSessionId)
-    : false;
-  const turnSilenceMs = turnActive && selectedSession && !selectedSessionAwaitingInput
-    && !selectedSessionHistoryDetached
-    ? turnStallSilenceMs(
-        selectedSession,
-        stallNowMs,
-        selectedSessionEvents ? latestTurnProgressAt(selectedSessionEvents) : null,
-      )
-    : null;
-  const selectedTurnHasOpenWork = turnSilenceMs !== null && selectedSessionEvents
-    ? turnHasOpenWork(selectedSessionEvents.map((envelope) => envelope.event))
-    : false;
-  const stalledTurnSilenceMs = turnSilenceMs !== null && !selectedTurnHasOpenWork
-    ? turnSilenceMs
-    : null;
-  // Dismissal is per turn: the next turn must be able to raise the alarm again,
-  // and dismissing one chat's turn must not hide another chat's. The key carries
-  // both so a session switch always re-evaluates against the new chat.
-  const [stalledTurnDismissedKey, setStalledTurnDismissedKey] = useState<string | null>(null);
-  const stalledTurnKey = `${composerSessionId ?? ""}\u0000${selectedSession?.currentTurnStartedAt ?? ""}`;
-  const stalledTurnVisible = stalledTurnSilenceMs !== null
-    && stalledTurnDismissedKey !== stalledTurnKey;
   const selectedGoalPending = composerSessionId ? (goalPendingBySession[composerSessionId] === true) : false;
   const settleGoalPending = useCallback((sessionId: string) => setGoalPendingBySession((prev) => {
     if (!prev[sessionId]) return prev;
@@ -12701,14 +12648,26 @@ export function AgentChatPane({
   // another window or the CLI started. The first connection needs none: the
   // read above covers it.
   const chatConnectionMark = useRemoteConnectionMark(chatRuntimePin?.kind === "remote" ? chatRuntimePin.targetId : null);
+  // Same cloud-computer record the header's cloud button reads, so the chat's
+  // wake line never says "Waking the computer…" while the header already says "Awake".
+  const chatCloudLaneId = selectedSession?.laneId ?? laneId ?? null;
+  const chatCloudComputer = useMemo(
+    () => (chatCloudLaneId ? chatCloudLaneComputers.find((entry) => entry.laneId === chatCloudLaneId) ?? null : null),
+    [chatCloudLaneComputers, chatCloudLaneId],
+  );
+  const chatCloudComputerAwake = chatCloudComputer?.state === "running";
+  const chatCloudComputerUpdating = chatCloudComputer?.updating === true;
   // While queued messages wait, the working line under the chat says for what.
   const cloudQueueWait = useMemo(() => (scopeComputerResting ? null : cloudQueueWaitLine(cloudQueuedBubbles.open, {
     laneChange: chatLaneChangeKind,
     wake: cloudQueue.wake?.state,
     waking: cloudQueue.waking,
+    computerAwake: chatCloudComputerAwake,
+    computerUpdating: chatCloudComputerUpdating,
+    isMac: chatCloudComputer?.os === "mac",
     connected: Boolean(chatConnectionMark),
     agentLabel: providerDisplayLabel(selectedSession?.provider, "the agent"),
-  })), [chatConnectionMark, chatLaneChangeKind, cloudQueue.wake?.state, cloudQueue.waking, cloudQueuedBubbles.open, scopeComputerResting, selectedSession?.provider]);
+  })), [chatCloudComputer?.os, chatCloudComputerAwake, chatCloudComputerUpdating, chatConnectionMark, chatLaneChangeKind, cloudQueue.wake?.state, cloudQueue.waking, cloudQueuedBubbles.open, scopeComputerResting, selectedSession?.provider]);
   const lastChatConnectionMarkRef = useRef(chatConnectionMark);
   useEffect(() => {
     const previous = lastChatConnectionMarkRef.current;
@@ -12955,7 +12914,7 @@ export function AgentChatPane({
   // a stale (null) ref when the backend's real `user_message` envelope arrives
   // in the same microtask as the send IPC resolving — producing a duplicate
   // bubble that only clears on tab unmount.
-  const setOptimisticOutgoingMessageSynced = useCallback((next: { sessionId: string; envelope: AgentChatEventEnvelope } | null) => {
+  const setOptimisticOutgoingMessageSynced = useCallback((next: { sessionId: string; envelope: AgentChatEventEnvelope; preSend?: boolean } | null) => {
     optimisticOutgoingMessageRef.current = next;
     setOptimisticOutgoingMessage(next);
   }, []);
@@ -12968,7 +12927,7 @@ export function AgentChatPane({
 
   useEffect(() => {
     const optimistic = optimisticOutgoingMessageRef.current;
-    if (!optimistic) return;
+    if (!optimistic || optimistic.preSend === true) return;
     const committedEvents = eventsBySession[optimistic.sessionId] ?? [];
     if (!hasMatchingCommittedUserMessage(committedEvents, optimistic.envelope)) return;
     setOptimisticOutgoingMessageSynced(null);
@@ -14041,12 +14000,14 @@ export function AgentChatPane({
   // never wake it: its saved chats, lanes and PRs come from its Work slice.
   const searchMentions = useCallback(async (query: string): Promise<ChatMentionSuggestion[]> => {
     const pin = selectedSessionId ? chatRuntimePinRef.current : draftExecutionBindingRef.current;
+    const allCrossMachine = Object.values(rootAppStoreApi.getState().crossMachineLanesByMachineId);
     if (!pin) {
       // A chat with no project machine (a project-less chat, a scout's chat):
       // the window's own rows, the account's machines and scouts (no pin).
       const suggestions = await chatMentionMenu({
         query,
         away: null,
+        otherMachines: allCrossMachine,
         excludeSessionId: selectedSessionId,
         localMachineKey: null,
         machineRows: async () => [],
@@ -14057,9 +14018,14 @@ export function AgentChatPane({
     const away = selectedSessionId != null && chatComputerAwayRef.current
       ? chatMachineEntryRef.current ?? NO_WORK_SLICE
       : null;
+    const otherMachines = allCrossMachine.filter((entry) => (
+      entry !== chatMachineEntryRef.current
+      && entry.binding?.key !== pin.key
+    ));
     const suggestions = await chatMentionMenu({
       query,
       away,
+      otherMachines,
       restingSnapshot: selectedSessionId
         ? async () => (await restingMentionSnapshot(selectedSessionId))?.snapshot ?? null
         : undefined,
@@ -20097,7 +20063,49 @@ export function AgentChatPane({
         || box.builtInBrowserContextItems !== builtInBrowserContextItems
       ));
     };
+    const resolveOptimisticDisplayText = (
+      nextAttachments: typeof attachments,
+      nextContextAttachments: typeof contextAttachmentsSnapshot,
+      nextThreadCommentCount: number,
+    ): string => {
+      if (composedWithVisualContext.displayText != null) return composedWithVisualContext.displayText;
+      if (nextAttachments.length) {
+        return hasPastedTextPromptAttachment(nextAttachments) ? text : DEFAULT_PARALLEL_ATTACHMENT_REQUEST;
+      }
+      if (nextContextAttachments.length) return ISSUE_CONTEXT_ONLY_DISPLAY_TEXT;
+      if (!text.length && nextThreadCommentCount > 0) return threadReviewCountLabel(nextThreadCommentCount);
+      return text;
+    };
+    const buildOptimisticUserEnvelope = (
+      targetSessionId: string,
+      displayText: string,
+      nextAttachments: typeof attachments,
+      nextContextAttachments: typeof contextAttachmentsSnapshot,
+      timestamp: string = new Date().toISOString(),
+    ): AgentChatEventEnvelope => ({
+      sessionId: targetSessionId,
+      timestamp,
+      event: {
+        type: "user_message",
+        text: displayText,
+        ...(nextAttachments.length ? { attachments: nextAttachments } : {}),
+        ...(nextContextAttachments.length ? { contextAttachments: nextContextAttachments } : {}),
+        deliveryState: "queued",
+      },
+    });
     let waitedForThreadCommentSaves = false;
+    let preWaitOptimistic: { sessionId: string; envelope: AgentChatEventEnvelope; preSend?: boolean } | null = null;
+    const clearPreWaitOptimistic = () => {
+      if (!preWaitOptimistic || !threadCommentsSessionAtSend) return;
+      const target = preWaitOptimistic;
+      preWaitOptimistic = null;
+      if (sendingByChatRef.current.get(threadCommentsSessionAtSend) === target) {
+        sendingByChatRef.current.set(threadCommentsSessionAtSend, null);
+      }
+      if (optimisticOutgoingMessageRef.current?.sessionId === threadCommentsSessionAtSend) {
+        setOptimisticOutgoingMessageSynced(null);
+      }
+    };
     if (
       threadCommentsSessionAtSend
       && !isWorkCliLaunchDraft
@@ -20106,7 +20114,26 @@ export function AgentChatPane({
     ) {
       waitedForThreadCommentSaves = true;
       setChatSending(threadCommentsSessionAtSend, true);
+      // Paint the outgoing bubble immediately before awaiting comment saves
+      // (which can wait on waking a sleeping cloud computer) so comment-only
+      // sends give instant visual confirmation instead of looking dropped.
+      if (!turnActiveBySession[threadCommentsSessionAtSend] && !(sessionProvider === "codex" && isCodexGoalSlashInput(text))) {
+        const pendingCommentCount = countCommentsForNextSend(currentThreadComments(threadCommentsSessionAtSend));
+        const preWaitDisplayText = resolveOptimisticDisplayText(attachments, contextAttachmentsSnapshot, pendingCommentCount);
+        if (preWaitDisplayText.length > 0 || attachments.length > 0 || contextAttachmentsSnapshot.length > 0) {
+          preWaitOptimistic = {
+            sessionId: threadCommentsSessionAtSend,
+            envelope: buildOptimisticUserEnvelope(threadCommentsSessionAtSend, preWaitDisplayText, attachments, contextAttachmentsSnapshot),
+            preSend: true,
+          };
+          sendingByChatRef.current.set(threadCommentsSessionAtSend, preWaitOptimistic);
+          if (renderSelectedSessionIdRef.current === threadCommentsSessionAtSend) {
+            setOptimisticOutgoingMessageSynced(preWaitOptimistic);
+          }
+        }
+      }
       const commentWakeMark = isCloudSendTarget ? markCloudWakeForSend(threadCommentsSessionAtSend, chatPinAtSend) : null;
+      let preWaitCompleted = false;
       try {
         await waitForThreadCommentSaves(
           threadCommentsSessionAtSend,
@@ -20114,14 +20141,17 @@ export function AgentChatPane({
             ? wokenMachineConnectWaitMs(isCloudMacSendTarget) + CLOUD_THREAD_COMMENT_SAVE_SEND_MARGIN_MS
             : THREAD_COMMENT_SAVE_SEND_WAIT_MS,
         );
+        preWaitCompleted = true;
       } finally {
         commentWakeMark?.settle();
         setChatSending(threadCommentsSessionAtSend, false);
+        if (!preWaitCompleted) clearPreWaitOptimistic();
       }
       if (
         renderSelectedSessionIdRef.current === selectedSessionId
         && (stripPendingAttachmentTokens(liveDraftRef.current) !== draft || composerAttachmentsOrContextChanged())
       ) {
+        clearPreWaitOptimistic();
         setError({ message: "Your message changed while a comment was saving, so nothing was sent. Send it again.", kind: "status", sessionId: selectedSessionId });
         return;
       }
@@ -20142,6 +20172,7 @@ export function AgentChatPane({
       || attachments.some((attachment) => attachment.type === "file"),
     );
     if (!hasSendablePayload || (!laneId && !isBoundScopePane)) {
+      clearPreWaitOptimistic();
       if (!hasSendablePayload && waitedForThreadCommentSaves && selectedSessionId) {
         if (renderSelectedSessionIdRef.current === selectedSessionId) {
           setError({
@@ -20162,15 +20193,20 @@ export function AgentChatPane({
     if (selectedSessionId && settingsUpdates.length) {
       // Held, so a second Enter during the wait does not send the same text twice.
       setChatSending(selectedSessionId, true);
+      if (preWaitOptimistic?.sessionId === selectedSessionId) {
+        sendingByChatRef.current.set(selectedSessionId, preWaitOptimistic);
+      }
       try {
         for (const update of settingsUpdates) await update;
       } catch {
+        clearPreWaitOptimistic();
         return;
       } finally {
         setChatSending(selectedSessionId, false);
       }
       // Something attached during the wait is not in this send, and the clear below would drop it.
       if (renderSelectedSessionIdRef.current === selectedSessionId && composerAttachmentsOrContextChanged()) {
+        clearPreWaitOptimistic();
         setError({ message: "Your message changed while a setting was saving, so nothing was sent. Send it again.", kind: "status", sessionId: selectedSessionId });
         return;
       }
@@ -20184,6 +20220,7 @@ export function AgentChatPane({
       hasExtras: attachments.length > 0 || contextAttachmentsSnapshot.length > 0 || visualContextPrefix.length > 0,
     });
     if (localCommand === "claude-usage" && selectedSessionId) {
+      clearPreWaitOptimistic();
       // Claude Code's usage report as a sheet; nothing reaches the transcript.
       setError(null);
       setDraft("");
@@ -20192,6 +20229,7 @@ export function AgentChatPane({
       return;
     }
     if (localCommand === "claude-context" && selectedSessionId) {
+      clearPreWaitOptimistic();
       setBusy(true);
       setError(null);
       setDraft("");
@@ -20215,6 +20253,7 @@ export function AgentChatPane({
       && !contextAttachmentsSnapshot.length
       && !visualContextPrefix.length
     ) {
+      clearPreWaitOptimistic();
       setBusy(true);
       setError(null);
       setDraft("");
@@ -20236,6 +20275,7 @@ export function AgentChatPane({
       return;
     }
     if (localCommand === "codex-memory-reset" && selectedSessionId) {
+      clearPreWaitOptimistic();
       const ok = await confirmDialog({
         title: "Reset Codex memory?",
         message: "Deletes every memory file under this Codex home, not just this chat.",
@@ -20268,31 +20308,36 @@ export function AgentChatPane({
       submitInFlightRef.current = true;
       setBusy(true);
       setError(null);
+      let declineChecksCompleted = false;
       try {
-        if ((await Promise.all(closingAnswers)).includes(false)) return;
+        if ((await Promise.all(closingAnswers)).includes(false)) {
+          clearPreWaitOptimistic();
+          return;
+        }
         for (const entry of pendingToDecline) {
           // Each answer goes to the open chat's machine: stop once that is another chat.
           if (renderSelectedSessionIdRef.current !== selectedSessionId) break;
-          if (!(await handleApproval(entry.itemId, "decline"))) return;
+          if (!(await handleApproval(entry.itemId, "decline"))) {
+            clearPreWaitOptimistic();
+            return;
+          }
         }
+        declineChecksCompleted = true;
       } finally {
         submitInFlightRef.current = false;
         setBusy(false);
+        if (!declineChecksCompleted) clearPreWaitOptimistic();
       }
       // The user may have switched chats, edited the text, or changed the
       // attachments while the declines were in flight: send nothing then.
       if (renderSelectedSessionIdRef.current !== selectedSessionId) {
+        clearPreWaitOptimistic();
         noteUnsentElsewhere();
         return;
       }
       // Context added meanwhile is not in this send either, and the clear below would drop it.
-      const box = latestComposerDraftSnapshotRef.current?.snapshot;
-      if (stripPendingAttachmentTokens(liveDraftRef.current) !== draft || attachmentsRef.current !== attachments || (box && (
-        box.contextAttachments !== contextAttachments
-        || box.iosContextItems !== iosElementContextItems
-        || box.appControlContextItems !== appControlContextItems
-        || box.builtInBrowserContextItems !== builtInBrowserContextItems
-      ))) {
+      if (stripPendingAttachmentTokens(liveDraftRef.current) !== draft || composerAttachmentsOrContextChanged()) {
+        clearPreWaitOptimistic();
         setError({ message: "Your message changed while your answer to the card was sending, so the message wasn't sent. Send it again.", kind: "status" });
         return;
       }
@@ -20376,18 +20421,11 @@ export function AgentChatPane({
     // message does, so the two match and the bubble gives way to it.
     let selectedAttachmentsForOptimistic = isLiteralSlashCommand ? [] : attachmentsSnapshot;
     const selectedContextAttachmentsForOptimistic = isLiteralSlashCommand ? [] : contextAttachmentsSnapshot;
-    let optimisticDisplayText = composedWithVisualContext.displayText;
-    if (optimisticDisplayText == null) {
-      if (attachmentsSnapshot.length) {
-        optimisticDisplayText = hasPastedPrompt ? text : DEFAULT_PARALLEL_ATTACHMENT_REQUEST;
-      } else if (contextAttachmentsSnapshot.length) {
-        optimisticDisplayText = ISSUE_CONTEXT_ONLY_DISPLAY_TEXT;
-      } else if (!text.length && includeThreadComments) {
-        optimisticDisplayText = threadReviewCountLabel(threadCommentCountForSend);
-      } else {
-        optimisticDisplayText = text;
-      }
-    }
+    const optimisticDisplayText = resolveOptimisticDisplayText(
+      attachmentsSnapshot,
+      contextAttachmentsSnapshot,
+      includeThreadComments ? threadCommentCountForSend : 0,
+    );
     // Kept for the queued bubble that may take this bubble's place (`useCloudQueuedBubbles`).
     let optimisticTimestamp: string | null = null;
     if (selectedSessionId && !turnActiveBySession[selectedSessionId] && !suppressOptimisticOutgoing) {
@@ -20396,18 +20434,17 @@ export function AgentChatPane({
       optimisticTimestamp = new Date().toISOString();
       showOutgoing({
         sessionId: selectedSessionId,
-        envelope: {
-          sessionId: selectedSessionId,
-          timestamp: optimisticTimestamp,
-          event: {
-            type: "user_message",
-            text: optimisticDisplayText,
-            ...(selectedAttachmentsForOptimistic.length ? { attachments: selectedAttachmentsForOptimistic } : {}),
-            ...(selectedContextAttachmentsForOptimistic.length ? { contextAttachments: selectedContextAttachmentsForOptimistic } : {}),
-            deliveryState: "queued",
-          },
-        },
+        envelope: buildOptimisticUserEnvelope(
+          selectedSessionId,
+          optimisticDisplayText,
+          selectedAttachmentsForOptimistic,
+          selectedContextAttachmentsForOptimistic,
+          optimisticTimestamp,
+        ),
       });
+      preWaitOptimistic = null;
+    } else {
+      clearPreWaitOptimistic();
     }
 
     // Set once the message is handed to the chat, so a transport timeout can
@@ -20487,17 +20524,8 @@ export function AgentChatPane({
       const selectedReasoningChanged = deferredUpdate?.reasoningChanged === true;
       const selectedAttachments = isLiteralSlashCommand ? [] : attachmentsSnapshot;
       const selectedContextAttachments = isLiteralSlashCommand ? [] : contextAttachmentsSnapshot;
-      const optimisticEnvelope = (nextSessionId: string): AgentChatEventEnvelope => ({
-        sessionId: nextSessionId,
-        timestamp: new Date().toISOString(),
-        event: {
-          type: "user_message",
-          text: optimisticDisplayText,
-          ...(selectedAttachmentsForOptimistic.length ? { attachments: selectedAttachmentsForOptimistic } : {}),
-          ...(selectedContextAttachments.length ? { contextAttachments: selectedContextAttachments } : {}),
-          deliveryState: "queued",
-        },
-      });
+      const optimisticEnvelope = (nextSessionId: string): AgentChatEventEnvelope =>
+        buildOptimisticUserEnvelope(nextSessionId, optimisticDisplayText, selectedAttachmentsForOptimistic, selectedContextAttachments);
       const setOptimisticIfAllowed = (nextSessionId: string) => {
         if (suppressOptimisticOutgoing) return;
         sendTiming.attach(nextSessionId);
@@ -21300,22 +21328,25 @@ export function AgentChatPane({
     },
     [handleApproval],
   );
+  /**
+   * A turn-health card's action (Restart, Keep waiting, Codex's nudge and
+   * retry, Resume), for project and scoped chats alike: a scope's adapter
+   * routes `recoverTurn` to where the chat runs, or refuses with the reason,
+   * which the card shows. A project host too old for `recoverTurn` answers
+   * the quiet card's actions through the legacy Codex call.
+   */
   const handleQuietTurnRecovery = useCallback(
-    async (args: AgentChatRecoverCodexTurnArgs) => {
-      const action = TURN_RECOVERY_ACTION_BY_CODEX_ACTION[args.action];
+    async (args: AgentChatRecoverTurnArgs): Promise<AgentChatRecoverTurnResult> => {
+      const pin = chatApiPin(chatRuntimePinRef.current, isBoundScopePaneRef.current);
       try {
-        const result = await withChatPin(chatApiPin(chatRuntimePinRef.current, isBoundScopePaneRef.current), (chatPin) => agentChatApiRef.current.recoverTurn({
-          sessionId: args.sessionId,
-          turnId: args.turnId,
-          action,
-        }, chatPin));
-        return {
-          ...result,
-          action: args.action,
-        };
+        return await withChatPin(pin, (chatPin) => agentChatApiRef.current.recoverTurn(args, chatPin));
       } catch (error) {
-        if (!isUnsupportedAgentChatRecoveryActionError(error)) throw error;
-        return withChatPin(chatApiPin(chatRuntimePinRef.current, isBoundScopePaneRef.current), (chatPin) => agentChatApiRef.current.recoverCodexTurn(args, chatPin));
+        const legacy = args.action === "resume_turn" || isBoundScopePaneRef.current
+          ? null
+          : CODEX_RECOVERY_ACTION_BY_TURN_ACTION[args.action];
+        if (!legacy || !isUnsupportedAgentChatRecoveryActionError(error)) throw error;
+        const result = await withChatPin(pin, (chatPin) => agentChatApiRef.current.recoverCodexTurn({ ...args, action: legacy }, chatPin));
+        return { action: args.action, turnId: result.turnId, status: result.status };
       }
     },
     [],
@@ -22643,6 +22674,10 @@ export function AgentChatPane({
     ? `Loading lanes for ${draftMachineDisplayName ?? "the selected machine"}\u2026`
     : null;
   draftLaneCatalogLoadingMessageRef.current = draftLaneCatalogLoadingMessage;
+  // An account computer picked in Run on that is still connecting: Send waits
+  // for it, so nothing launches on the machine picked before.
+  const [draftMachineConnectingName, setDraftMachineConnectingName] = useState<string | null>(null);
+  const draftMachineConnectingMessage = draftMachineConnectingName ? `Connecting to ${draftMachineConnectingName}\u2026` : null;
   draftBoundLaneCatalogLoadedRef.current = draftBoundLaneCatalogLoaded;
   draftExecutionMachineIdRef.current = selectedDraftMachineId;
   draftBoundMachineIdRef.current = boundLaneMachineId;
@@ -23209,6 +23244,7 @@ export function AgentChatPane({
   const signInMachineName = selectedSessionId ? chatMachineName : draftMachineDisplayName;
   const signInRunsHere = !isWebClientMode()
     && machineIdForBinding(activeComposerRuntimeBinding ?? projectBinding ?? null) === THIS_MACHINE_ID;
+  const composerCloudInstanceId = useAdeCloudInstanceIdForBinding(activeComposerRuntimeBinding);
   const handleProviderSignedIn = useCallback(() => {
     const need = providerSignInShown;
     if (!need) return;
@@ -23314,6 +23350,11 @@ export function AgentChatPane({
   const composerModelLocked = modelSelectionLocked || sideChatModelFixed
     || sessionMutationKind === "model" || turnActive
     || projectTransitionBlocksChat || Boolean(subagentView);
+  // Copilot's context window: every model lock except the running turn. The
+  // CTO's controls also wait for its other setting change in flight.
+  const composerContextTierLocked = modelSelectionLocked || sideChatModelFixed
+    || sessionMutationKind === "model" || projectTransitionBlocksChat || Boolean(subagentView)
+    || (isPersistentIdentitySurface && Boolean(sessionMutationKind));
   // A newer version of the composer's model (ADE-300): offered, never applied
   // by ADE. Only a model this composer can pick on the chat's machine.
   // Not a parallel or Devin Cloud draft: they launch their slots' models or
@@ -23372,26 +23413,79 @@ export function AgentChatPane({
     person?: (modelId: string, options?: ModelPickerSelection) => boolean;
     picker?: (modelId: string, options?: ModelPickerSelection) => boolean | "pending";
   }>({});
+  // A cloud chat whose transcript ended mid-turn without a terminal event
+  // (e.g. its cloud computer went to sleep or restarted mid-reply): surface a
+  // calm strip inside `ComposerNoticeStack` so a cut-short reply never reads as finished.
+  const cloudTurnCutShort = useMemo(() => {
+    if (
+      !selectedSessionId
+      || renderedSessionId !== selectedSessionId
+      || subagentView
+      || turnActive
+      || sendStarting
+      || launchStartingFirstTurn
+      || cloudWakingSince
+      || cloudQueueWait
+      || selectedSessionAwaitingInput
+      || chatComputerGone
+      || selectedChatCold
+      || selectedDetachedFromTail
+      || cloudConversationPending
+      || sendingChatIds.has(selectedSessionId)
+      || optimisticOutgoingMessage?.sessionId === selectedSessionId
+      || selectedEvents.length === 0
+    ) {
+      return null;
+    }
+    if (!chatComputerResting && !chatCloudComputer && !chatCloudInstanceId && !isCloudChatPin(chatRuntimePin)) return null;
+    if (!transcriptHasUnfinishedTurn(selectedEvents)) return null;
+    return chatComputerResting ? "slept" : "stopped";
+  }, [
+    chatCloudComputer,
+    chatCloudInstanceId,
+    chatComputerGone,
+    chatComputerResting,
+    chatRuntimePin,
+    cloudConversationPending,
+    cloudQueueWait,
+    cloudWakingSince,
+    launchStartingFirstTurn,
+    optimisticOutgoingMessage?.sessionId,
+    renderedSessionId,
+    selectedChatCold,
+    selectedDetachedFromTail,
+    selectedEvents,
+    selectedSessionAwaitingInput,
+    selectedSessionId,
+    sendStarting,
+    sendingChatIds,
+    subagentView,
+    turnActive,
+  ]);
   // Sits above the prompt box, which stays mounted: typed text never hides.
   const providerSignInSlot = useMemo(() => {
+    const cutShortStrip = cloudTurnCutShort ? <CloudTurnCutShortStrip key="cut-short" kind={cloudTurnCutShort} /> : null;
     if (!providerSignInShown && accountSwitchShown) {
       const { notice, eventKey } = accountSwitchShown;
       return (
-        <ProviderSignInCardHolder key={`switch:${eventKey}`} openedFromStrip={false} onReturnFocus={returnFocusToComposer}>
-          <AccountSwitchRecoveryCard
-            provider={notice.provider}
-            fromLabel={notice.from?.label ?? "the old account"}
-            toLabel={notice.to.label}
-            canChangeBack={notice.place === "chat" && Boolean(notice.from?.instanceId)}
-            onNewThread={continueSwitchInNewThread}
-            onChangeBack={changeSwitchBack}
-            onDismiss={() => setDismissedSwitchKey(eventKey)}
-          />
-        </ProviderSignInCardHolder>
+        <>
+          <ProviderSignInCardHolder key={`switch:${eventKey}`} openedFromStrip={false} onReturnFocus={returnFocusToComposer}>
+            <AccountSwitchRecoveryCard
+              provider={notice.provider}
+              fromLabel={notice.from?.label ?? "the old account"}
+              toLabel={notice.to.label}
+              canChangeBack={notice.place === "chat" && Boolean(notice.from?.instanceId)}
+              onNewThread={continueSwitchInNewThread}
+              onChangeBack={changeSwitchBack}
+              onDismiss={() => setDismissedSwitchKey(eventKey)}
+            />
+          </ProviderSignInCardHolder>
+          {cutShortStrip ? <ComposerNoticeStack>{cutShortStrip}</ComposerNoticeStack> : null}
+        </>
       );
     }
     if (!providerSignInShown) {
-      if (!adeCloudSignInNeed && !modelUpgradeStrip) return null;
+      if (!adeCloudSignInNeed && !modelUpgradeStrip && !cutShortStrip) return null;
       return (
         <ComposerNoticeStack>
           {adeCloudSignInNeed ? (
@@ -23405,12 +23499,13 @@ export function AgentChatPane({
             />
           ) : null}
           {modelUpgradeStrip}
+          {cutShortStrip}
         </ComposerNoticeStack>
       );
     }
     const openedFromStrip = providerSignInShown.key === signInCardKey;
     if (providerSignInShown.reason === "no-login" && !openedFromStrip) {
-      // The sign-in first (it blocks the send), then a newer version, as one tab.
+      // The sign-in first (it blocks the send), then a newer version / cut-short notice, as one tab.
       return (
         <ComposerNoticeStack>
           <ProviderSignInStrip
@@ -23418,36 +23513,43 @@ export function AgentChatPane({
             provider={providerSignInShown.provider}
             machineName={signInMachineName}
             runsHere={signInRunsHere}
+            adeCloudPass={providerSignInShown.provider === "claude" && !signInRunsHere && !isWebClientMode() && Boolean(composerCloudInstanceId)}
             onSignIn={() => setSignInCardKey(providerSignInShown.key)}
             {...(offerFreeModel ? { onUseFreeModel: handleUseFreeModel } : {})}
           />
           {modelUpgradeStrip}
+          {cutShortStrip}
         </ComposerNoticeStack>
       );
     }
     return (
-      <ProviderSignInCardHolder
-        key={providerSignInShown.key}
-        openedFromStrip={openedFromStrip}
-        onReturnFocus={returnFocusToComposer}
-      >
-        <ChatSignInCard
-          need={providerSignInShown}
-          pin={composerRuntimePin}
-          runsHere={signInRunsHere}
-          machineName={signInMachineName}
-          instanceId={selectedSession?.instanceId ?? null}
-          accountEmail={signInAccountEmail}
-          onSignedIn={handleProviderSignedIn}
-          onDismiss={() => setDismissedSignInKey(providerSignInShown.key)}
-          onOpenSettings={openSignInSettings}
-        />
-      </ProviderSignInCardHolder>
+      <>
+        <ProviderSignInCardHolder
+          key={providerSignInShown.key}
+          openedFromStrip={openedFromStrip}
+          onReturnFocus={returnFocusToComposer}
+        >
+          <ChatSignInCard
+            need={providerSignInShown}
+            pin={composerRuntimePin}
+            runsHere={signInRunsHere}
+            machineName={signInMachineName}
+            instanceId={selectedSession?.instanceId ?? null}
+            accountEmail={signInAccountEmail}
+            onSignedIn={handleProviderSignedIn}
+            onDismiss={() => setDismissedSignInKey(providerSignInShown.key)}
+            onOpenSettings={openSignInSettings}
+          />
+        </ProviderSignInCardHolder>
+        {cutShortStrip ? <ComposerNoticeStack>{cutShortStrip}</ComposerNoticeStack> : null}
+      </>
     );
   }, [
     accountSwitchShown,
     adeCloudSignInNeed,
     changeSwitchBack,
+    cloudTurnCutShort,
+    composerCloudInstanceId,
     composerRuntimePin,
     continueSwitchInNewThread,
     handleProviderSignedIn,
@@ -25635,6 +25737,7 @@ export function AgentChatPane({
             builtInBrowserContextItems={builtInBrowserContextItems}
             executionModeOptions={launchModeEditable ? executionModeOptions : EMPTY_EXECUTION_MODE_OPTIONS}
             modelSelectionLocked={composerModelLocked}
+            contextTierSelectionLocked={composerContextTierLocked}
             // Effort can change mid-turn: the service applies it when the turn ends.
             effortSelectionLocked={modelSelectionLocked || effortSelectionLocked || sessionMutationKind === "model" || projectTransitionBlocksChat || Boolean(subagentView)}
             permissionModeLocked={permissionModeLocked || Boolean(permissionModeLockReason) || identitySessionSettingsBusy || projectTransitionBlocksChat}
@@ -25678,7 +25781,7 @@ export function AgentChatPane({
             onRemoveBuiltInBrowserContext={removeBuiltInBrowserContext}
             onOpenAiSettings={openProviderSignIn}
             aboveComposerSlot={composerAboveSlot}
-            sendBlockedReason={sendBlockedReason ?? continuityRecoverySendBlockReason ?? signInSendBlockReason ?? adeCloudSignInBlockReason ?? adeCloudNotice?.message ?? deletedComputerFacts?.blocked?.message ?? null}
+            sendBlockedReason={sendBlockedReason ?? continuityRecoverySendBlockReason ?? signInSendBlockReason ?? adeCloudSignInBlockReason ?? adeCloudNotice?.message ?? deletedComputerFacts?.blocked?.message ?? draftMachineConnectingMessage ?? null}
             onSendBlocked={handleSendBlocked}
             sendBlockExempt={sendRunsWithoutSignIn}
             onOpenLinearSettings={openLinearSettings}
@@ -26035,33 +26138,8 @@ export function AgentChatPane({
   const restorableErrorDraftLaunchJob = error
     ? visibleDraftLaunchJobs.find((job) => job.status === "failed" && job.error === error) ?? null
     : null;
-  // The stall banner sits directly above the composer — where the user is
-  // looking while a turn runs — and is dismissable, so a quiet stretch the user
-  // has already judged is not a nag. Dismissal is per turn, so the next turn can
-  // still raise the alarm.
-  const stalledTurnBanner = stalledTurnVisible && stalledTurnSilenceMs !== null ? (
-    <Banner
-      layout="inline"
-      // Same width rule as the composer (see the takeover banner), so the two
-      // share an edge instead of the banner spanning the whole pane.
-      style={layoutVariant === "grid-tile"
-        ? { width: "100%", marginBottom: 6 }
-        : { width: "100%", maxWidth: "var(--chat-column,52rem)", margin: "0 auto 6px" }}
-      model={{
-        id: "chat-turn-stalled",
-        tone: "warning",
-        title: `No new activity for ${formatWorkingDuration(stalledTurnSilenceMs)}`,
-        detail: "No thinking, tool use or reply from this turn, and nothing is running. Interrupt to stop it, or dismiss and keep waiting.",
-        actions: [{ label: "Interrupt", onClick: () => { void interrupt("stop_and_clear"); } }],
-        dismiss: {
-          onDismiss: () => setStalledTurnDismissedKey(stalledTurnKey),
-          label: "Dismiss",
-        },
-      }}
-    />
-  ) : null;
   // This chat's move to another machine (source side), and where it came from
-  // (destination side). Same column and spacing as the stall banner.
+  // (destination side), in the composer's column.
   const composerBannerStyle = layoutVariant === "grid-tile"
     ? { width: "100%", marginBottom: 6 }
     : { width: "100%", maxWidth: "var(--chat-column,52rem)", margin: "0 auto 6px" };
@@ -26207,7 +26285,6 @@ export function AgentChatPane({
       })}
       {composerStatusStrip}
       {takeoverBanner}
-      {stalledTurnBanner}
       {crossMachineMoveBanner}
       {laneShareMoveCard}
       {crossMachineBatchApprovalBanner}
@@ -26654,10 +26731,19 @@ export function AgentChatPane({
                         // queue holds for it (their bubbles sit just above).
                         wakingSinceMs={subagentView ? null : cloudWakingSince ? Date.parse(cloudWakingSince) : cloudQueueWait?.sinceMs ?? null}
                         // Connected again: the computer is awake (the header
-                        // says so too), and the send waits on the agent.
+                        // says so too), and the send waits on the agent. If the
+                        // computer already reports `running` before our tunnel
+                        // reconnects, say it's awake and connecting rather than
+                        // contradicting the header popover with "Waking…".
                         wakingLabel={!cloudWakingSince && cloudQueueWait
                           ? cloudQueueWait.label
-                          : chatConnectionMark ? `Starting ${providerDisplayLabel(selectedSession?.provider, "the agent")}…` : null}
+                          : cloudWakeWaitLabel({
+                              connected: Boolean(chatConnectionMark),
+                              computerUpdating: chatCloudComputerUpdating,
+                              computerAwake: chatCloudComputerAwake,
+                              isMac: chatCloudComputer?.os === "mac",
+                              agentLabel: providerDisplayLabel(selectedSession?.provider, "the agent"),
+                            })}
                         usageLimitResumeActive={usageLimitResume != null}
                         usageLimitResumeTurnId={usageLimitLive ? usageLimitResume?.turnId ?? null : null}
                         usageLimitResumeResetAtMs={usageLimitPausedResetAtMs}
@@ -26670,6 +26756,8 @@ export function AgentChatPane({
                           : selectedChatCold}
                         emptyTranscript={subagentView ? null : emptyTranscript}
                         sessionEnded={selectedSession?.status === "ended"}
+                        // The chat's committed model; a pick still waiting for Send is not it.
+                        sessionModelLabel={subagentView ? null : (selectedSession?.modelId ? getModelById(selectedSession.modelId)?.displayName : null) ?? selectedSession?.model ?? null}
                         sessionProvider={transcriptSessionProvider}
                         resolveSpawnedChatProvider={resolveSpawnedChatProvider}
                         runtimePin={chatRuntimePin}
@@ -26746,7 +26834,7 @@ export function AgentChatPane({
                         onCancelQueuedMessage={!subagentView && selectedSessionId ? listCancelQueuedMessage : undefined}
                         onRestoreCancelledQueue={!subagentView && selectedSessionId ? listRestoreCancelledQueue : undefined}
                         onApproval={handleListApproval}
-                        onQuietTurnRecovery={chatScope ? undefined : handleQuietTurnRecovery}
+                        onQuietTurnRecovery={handleQuietTurnRecovery}
                         onRecoverContinuity={chatScope ? undefined : recoverContinuity}
                         isScoutContinuity={isScoutContinuity}
                         onRunUnprocessedMessage={handleRunUnprocessedMessage}
@@ -26778,7 +26866,6 @@ export function AgentChatPane({
                       <div className="shrink-0 border-t border-fg/[0.06]">
                         {composerStatusStrip}
                         {takeoverBanner}
-                        {stalledTurnBanner}
                         {crossMachineMoveBanner}
                         {laneShareMoveCard}
                         {crossMachineBatchApprovalBanner}
@@ -26810,23 +26897,23 @@ export function AgentChatPane({
                   data-chat-empty-state=""
                   initial={{ opacity: 1, scale: 1 }}
                   exit={{ opacity: 0, scale: 0.95, transition: { duration: 0.2, ease: "easeIn" } }}
-                  className="absolute inset-0 flex min-h-0 overflow-hidden"
+                  className={inlineDraftLayout ? "relative flex min-h-0" : "absolute inset-0 flex min-h-0 overflow-hidden"}
                 >
                   <div
                     style={splitChatColStyle}
-                    className="flex min-w-0 min-h-0 flex-1 basis-0 flex-col overflow-hidden"
+                    className={cn("flex min-w-0 min-h-0 flex-1 basis-0 flex-col", inlineDraftLayout ? null : "overflow-hidden")}
                   >
                     <div className={cn(
-                      "flex min-h-0 flex-1 justify-center overflow-hidden",
+                      "flex min-h-0 flex-1 justify-center",
                       // Optical lift: 100px keeps the stack slightly below the
                       // old 136px rest, so the prompt and usage sit a little lower.
-                      popupDraftLayout ? "items-start px-6 pt-4" : appPanelOpen ? "items-center px-3" : "items-center px-6 pb-[100px]",
+                      inlineDraftLayout ? null : cn("overflow-hidden", popupDraftLayout ? "items-start px-6 pt-4" : appPanelOpen ? "items-center px-3" : "items-center px-6 pb-[100px]"),
                     )}>
                       <div className={cn(
                         "flex max-h-full w-full flex-col items-center gap-3 text-center",
-                        appPanelOpen ? null : "max-w-[680px]",
+                        appPanelOpen || inlineDraftLayout ? null : "max-w-[680px]",
                       )}>
-                        {popupDraftLayout ? null : <motion.div
+                        {popupDraftLayout || inlineDraftLayout ? null : <motion.div
                           data-draft-depart="fade"
                           className={cn(
                             // The logo is the only flexible row: in a short window it absorbs the
@@ -26905,6 +26992,8 @@ export function AgentChatPane({
                                 onPointerClose={returnFocusToComposer}
                                 side="bottom"
                                 menuLabel="Run on"
+                                connectAccountMachines
+                                onConnectingChange={setDraftMachineConnectingName}
                                 showWhenSingle
                               />
                               <LaneCombobox
@@ -27039,7 +27128,7 @@ export function AgentChatPane({
                           </motion.div>
                         ) : null}
 
-                        {isWorkDraftComposer && !appPanelOpen && !popupDraftLayout ? (
+                        {isWorkDraftComposer && !appPanelOpen && !popupDraftLayout && !inlineDraftLayout ? (
                           <motion.div
                             className="flex w-full shrink-0 justify-center"
                             initial={{ opacity: 0, y: 8 }}
@@ -27058,7 +27147,7 @@ export function AgentChatPane({
                             the shelf's row and overlapped it in a narrow window;
                             at the bottom it is a hint below everything it can
                             act on rather than a band cutting the stack in two. */}
-                        {onImportedSession && !appPanelOpen ? (
+                        {onImportedSession && !appPanelOpen && !inlineDraftLayout ? (
                           <ImportFloatingBadge
                             projectRoot={projectRoot}
                             disabled={!importTargetLane}

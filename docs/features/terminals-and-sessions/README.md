@@ -24,6 +24,7 @@ Detail docs:
 
 - [pty-and-sessions.md](./pty-and-sessions.md): PTY lifecycle, tool-type detection, transcripts, titles, resume, reconcile, activity detection.
 - [ui-surfaces.md](./ui-surfaces.md): renderer and iOS surfaces.
+- [new-chat-page.md](./new-chat-page.md): the new-chat page's widgets layout, its data and `prs.getBranchRuns`.
 - [runtime-isolation.md](./runtime-isolation.md): how a session stays in one lane worktree.
 - [external-session-import.md](./external-session-import.md): importing provider-native CLI sessions.
 - [settle-teardown-design.md](./settle-teardown-design.md): the settle writer, the settling window, peer writes.

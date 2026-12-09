@@ -249,6 +249,22 @@ describe("createLocalProject", () => {
 
     expect(fs.existsSync(rootPath)).toBe(true);
   });
+
+  it("fails fast with a Git timeout error instead of spending a second timeout on fallback git init", async () => {
+    runGitMock.mockResolvedValueOnce({ exitCode: 124, stdout: "", stderr: "", timedOut: true, stalled: true });
+
+    const parentDir = makeTempDir("ade-scaffold-git-timeout-");
+    const service = createProjectScaffoldService({
+      logger: makeLogger(),
+      githubService: makeGithubServiceStub(),
+    });
+
+    await expect(
+      service.createLocalProject({ name: "slow-disk", parentDir }),
+    ).rejects.toThrow(/timed out/i);
+    expect(runGitMock).toHaveBeenCalledTimes(1);
+    expect(fs.existsSync(path.join(parentDir, "slow-disk"))).toBe(false);
+  });
 });
 
 describe("cloneRepository", () => {

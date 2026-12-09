@@ -66,6 +66,14 @@ export function readRuntimeActionRequest(
 const CLOUD_MACHINE_ACTION_IPC_TIMEOUT_MS = 16 * 60_000;
 /** The machine list: the access check, then the machines and the usage together. Two request budgets. */
 const CLOUD_LIST_MACHINES_IPC_TIMEOUT_MS = 50_000;
+/**
+ * Saved-chat account reads/writes: token wait (10 s) + request timeout (20 s)
+ * + computer-id probe and retry margin, so the inner request's own timeout or
+ * `null` fallback always wins over an opaque 30 s IPC timeout (`ADE-DESKTOP-GY`).
+ */
+const CLOUD_SAVED_CHATS_IPC_TIMEOUT_MS = 50_000;
+/** Built-in browser saved-login lookup runs two sequential brain `passwords.call` RPCs (`ADE-DESKTOP-GG`). */
+const BUILT_IN_BROWSER_SAVED_LOGINS_CALL_BUDGET_MS = 60_000;
 
 const RUNTIME_ACTION_CHANNEL: Record<string, Record<string, string>> = {
   ai: {
@@ -260,7 +268,24 @@ export function ipcInvokeTimeoutMs(channel: string, args: readonly unknown[] = [
     channel === IPC.personalChatsCall
     || channel === IPC.accountStartDeviceLogin
     || channel === IPC.accountPollDeviceLogin
+    || channel === IPC.remoteRuntimeGetLocalPairingInfo
   ) return LOCAL_RUNTIME_IPC_SYNC_TIMEOUT_MS;
+  // Scout (`bots.call` / `bots.adoptChat`) routes either to this computer's
+  // brain (`callSync` — needs cold-start + 30 s sync headroom), a connected
+  // remote machine (retryable action budget), or a resting DAEX Cloud scout
+  // whose home must wake and pair first (`REMOTE_RUNTIME_BOOTSTRAP_TIMEOUT_MS`).
+  if (channel === IPC.botsCall) {
+    const target = args[1];
+    const isCloudHome = isRecord(target)
+      && typeof target.cloudInstanceId === "string"
+      && target.cloudInstanceId.trim().length > 0;
+    return isCloudHome
+      ? REMOTE_RUNTIME_BOOTSTRAP_TIMEOUT_MS
+      : Math.max(LOCAL_RUNTIME_IPC_SYNC_TIMEOUT_MS, REMOTE_RUNTIME_RETRYABLE_ACTION_TIMEOUT_MS);
+  }
+  if (channel === IPC.botsAdoptChat) {
+    return Math.max(LOCAL_RUNTIME_IPC_SYNC_TIMEOUT_MS, REMOTE_RUNTIME_RETRYABLE_ACTION_TIMEOUT_MS);
+  }
   if (channel === IPC.localRuntimeListActionRegistry) return LOCAL_RUNTIME_IPC_ACTION_REGISTRY_TIMEOUT_MS;
   if (channel === IPC.localRuntimeStreamEvents) return LOCAL_RUNTIME_IPC_EVENT_POLL_TIMEOUT_MS;
   // A command from an agent on another machine: a `wait` or a sign-in handoff
@@ -371,6 +396,16 @@ export function ipcInvokeTimeoutMs(channel: string, args: readonly unknown[] = [
       return CLOUD_WOKEN_PUSH_WORK_MS;
     case IPC.cloudListMachines:
       return CLOUD_LIST_MACHINES_IPC_TIMEOUT_MS;
+    case IPC.cloudSavedChatsList:
+    case IPC.cloudSavedChatsRead:
+    case IPC.cloudSavedChatsReadProof:
+    case IPC.cloudSavedChatsDelete:
+    case IPC.cloudSavedChatsDeleteLane:
+    case IPC.cloudSavedChatsSettle:
+      return CLOUD_SAVED_CHATS_IPC_TIMEOUT_MS;
+    case IPC.builtInBrowserSavedLogins:
+    case IPC.builtInBrowserFillSavedLogin:
+      return localRuntimeCallIpcTimeoutMs(BUILT_IN_BROWSER_SAVED_LOGINS_CALL_BUDGET_MS);
     case IPC.filesDelete:
       return localRuntimeActionIpcTimeoutMs("file", "deletePath");
     // Checkout, `worktree add` and `worktree remove`; see

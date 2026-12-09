@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import {
+  checkLinuxBrowserLists,
   checkNoSubAppSelfInstall,
   checkRootInstructions,
   checkWorkArtifacts,
@@ -70,6 +71,24 @@ describe("check-repo-invariants", () => {
       fs.writeFileSync(path.join(dir, "AGENTS.md"), "x".repeat(20_000));
       const over = checkRootInstructions(dir);
       assert.ok(over.some((e) => e.includes("exceeding the")));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("requires the Linux helper's and the desktop's browser lists to match", () => {
+    const dir = makeTempDir();
+    try {
+      const rust = path.join(dir, "apps/desktop/native/ADEDesktopDriverLinux/src/launch.rs");
+      const ts = path.join(dir, "apps/desktop/src/main/services/linuxDesktop/linuxDesktopSetup.ts");
+      fs.mkdirSync(path.dirname(rust), { recursive: true });
+      fs.mkdirSync(path.dirname(ts), { recursive: true });
+      fs.writeFileSync(rust, 'const BROWSERS: [&str; 2] = [\n    "chromium",\n    "firefox",\n];\n');
+      fs.writeFileSync(ts, 'const LINUX_BROWSER_BINARIES = [\n  "chromium",\n  "firefox",\n] as const;\n');
+      assert.deepEqual(checkLinuxBrowserLists(dir), []);
+
+      fs.writeFileSync(ts, 'const LINUX_BROWSER_BINARIES = [\n  "firefox",\n  "chromium",\n] as const;\n');
+      assert.ok(checkLinuxBrowserLists(dir).some((e) => e.includes("same order")));
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

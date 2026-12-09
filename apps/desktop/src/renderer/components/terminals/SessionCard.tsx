@@ -1,5 +1,5 @@
 import React from "react";
-import { adeCloudLaneForBinding } from "../../state/adeCloudLaneIndex";
+import { adeCloudLaneForBinding, useCloudLaneComputerWhen } from "../../state/adeCloudLaneIndex";
 import { laneDisplayName, sessionLaneDisplayName } from "../../../shared/laneDisplayName";
 import { stripDefaultLaneBranchPrefix } from "../../../shared/laneBranchName";
 import { sessionToolUseOf } from "../../../shared/chatRemoteWork";
@@ -79,8 +79,15 @@ import { lanePrStateColor, lanePrStateLabel, openLanePr } from "../../lib/lanePr
 import {
   SessionHoverCard,
   useSessionHoverCard,
+  type SessionHoverCardBrief,
   type SessionHoverCardRow,
 } from "./SessionHoverCard";
+import {
+  buildSessionLivingBrief,
+  classifyMergedPrFollowUp,
+  isLaneStatusDirty,
+} from "../../../shared/workGroups";
+import { WORK_GROUP_SESSION_DND_MIME } from "./WorkGroupUi";
 import { ToolLogo } from "./ToolLogos";
 import { useTurnStallClock } from "../../lib/useTurnStallClock";
 import { HarnessLogo } from "../shared/HarnessLogo";
@@ -118,10 +125,9 @@ import {
   SESSION_TONE_TEXT_CLASS,
   formatFutureDuration,
   sessionElapsedAnchor,
-  STARTING_STATUS_PRESENTATION,
-  WAKING_STATUS_PRESENTATION,
   sessionTurnLive,
   wakingSessionView,
+  wakingStatusPresentation,
 } from "../../../shared/sessionStatusPresentation";
 import { LaneNamingLabel, NamingPendingLabel } from "./LaneNamingLabel";
 import { PinnedMark } from "./PinnedMark";
@@ -624,6 +630,15 @@ type SessionCardProps = {
   machineMarker?: CrossMachineLaneMarker | null;
   /** A headerless lane that lives on a cloud: its card carries the cloud mark. */
   laneCloud?: "devin" | "cursor" | null;
+  /** Optional nested subagent summaries for the Living Brief canvas hover card. */
+  nestedSubagents?: ReadonlyArray<{
+    id: string;
+    title: string;
+    tone: "running" | "needs_you" | "done" | "muted";
+    note?: string | null;
+  }>;
+  /** Quick triage callback offered inside the Living Brief hover card on clean merged PRs. */
+  onQuickSettle?: () => void;
   /**
    * Drop the status WORD from the row face, keeping the slot's hover actions.
    *
@@ -718,6 +733,8 @@ function SessionCardInner({
   subagentBusy = false,
   laneNote = null,
   laneNoteTitle = null,
+  nestedSubagents,
+  onQuickSettle,
   activeProjectRoot,
   projectBinding,
 }: SessionCardInnerProps) {
@@ -840,9 +857,14 @@ function SessionCardInner({
   // stall bar or its wake turns overdue.
   const statusClockSessions = React.useMemo(() => [session], [session]);
   const statusClockMs = useTurnStallClock(statusClockSessions);
-  // A Mac starts; it never sleeps. Read once while waking (no subscription per row).
+  // Subscribe to the cloud computer's live power state ONLY while this row is
+  // waking: non-waking rows pay zero subscriptions, and a waking row flips to
+  // "Connecting" the instant the computer reports `running` (matching "Awake"
+  // in the header popover so the two surfaces never contradict each other).
+  const wakingCloudComputer = useCloudLaneComputerWhen(session.laneId, Boolean(wakingSince));
+  const wakingCloudOs = wakingCloudComputer?.os ?? (wakingSince ? adeCloudLaneForBinding(runtimePin)?.os : undefined);
   const presentation = wakingSince
-    ? adeCloudLaneForBinding(runtimePin)?.os === "mac" ? STARTING_STATUS_PRESENTATION : WAKING_STATUS_PRESENTATION
+    ? wakingStatusPresentation(wakingCloudComputer?.state, wakingCloudOs, wakingCloudComputer?.updating)
     : sessionStatusDisplay(sessionAttentionInput, {
     snoozed,
     woke: !snoozed && Boolean(wokeMarker),
@@ -1850,6 +1872,40 @@ function SessionCardInner({
             )}
 
             {!launchPending ? <SessionBackgroundSetup sessionId={session.id} /> : null}
+            {!settled && lanePr?.state === "merged" ? (() => {
+              const fu = classifyMergedPrFollowUp({
+                prState: lanePr.state,
+                prNumber: lanePr.githubPrNumber,
+                laneIsDirty: isLaneStatusDirty(lane),
+                hasActiveWork: canonicalPhase === "running" || subagentBusy || Boolean(session.activePrWatch),
+                attentionRequestedAt: session.attentionRequestedAt ?? null,
+                attentionMessage: session.attentionMessage ?? null,
+                statusNote: session.statusNote ?? null,
+                lastOutputPreview: session.lastOutputPreview ?? null,
+                jevVerdict: session.prFollowUpVerdict ?? null,
+              });
+              if (fu.kind === "optional_followup") {
+                return (
+                  <span
+                    className="shrink-0 rounded px-1 py-px text-[9.5px] font-medium text-[var(--color-accent)] bg-[color-mix(in_srgb,var(--color-accent)_10%,transparent)]"
+                    title={fu.label ?? "Optional follow-up detected after PR merge"}
+                  >
+                    follow-up?
+                  </span>
+                );
+              }
+              if (fu.kind === "required_followup") {
+                return (
+                  <span
+                    className="shrink-0 rounded px-1 py-px text-[9.5px] font-medium text-amber-400/90 bg-amber-400/10"
+                    title={fu.label ?? "Post-merge step pending"}
+                  >
+                    post-merge
+                  </span>
+                );
+              }
+              return null;
+            })() : null}
 
             {showClaudeCacheTimer ? (
               <ClaudeCacheTtlBadge idleSinceAt={session.chatIdleSinceAt} cache={session.chatPromptCache} />
@@ -1935,21 +1991,24 @@ function SessionCardInner({
          enter/leave carry no click, drag or context-menu semantics, so the
          row's own interactions are untouched. */
       {...hoverCard.triggerProps}
-      onContextMenu={
-        disabledReason || readOnly
-          ? undefined
-          : (event) => {
-            // The context menu is the other thing that opens next to this row;
-            // two floating panels over the same spot is one too many.
-            hoverCard.close();
-            onContextMenu(event);
-          }
-      }
+      onContextMenu={(event) => {
+        // The context menu is the other thing that opens next to this row;
+        // two floating panels over the same spot is one too many. Even when
+        // the row's machine is reconnecting, asleep or unavailable, right-click
+        // still opens the read-only menu (Copy session ID, deep link, Pin).
+        hoverCard.close();
+        onContextMenu(event);
+      }}
       draggable={!disabledReason}
       onDragStart={(event) => {
         // Source for the Cursor-style work grid: drop onto a session / the work
         // area to add this chat or CLI session to a grid.
         event.dataTransfer.setData(GRID_SESSION_DND_MIME, session.id);
+        // Source for Workstream Group drop targets in the sidebar.
+        event.dataTransfer.setData(WORK_GROUP_SESSION_DND_MIME, JSON.stringify({
+          sessionId: session.id,
+          currentGroupId: session.workGroup?.id ?? null,
+        }));
         // Dropped on a composer, the row becomes an @-mention of itself.
         event.dataTransfer.setData(CHAT_MENTION_DND_MIME, JSON.stringify({
           kind: isChatToolType(session.toolType) ? "chat" : "terminal",
@@ -1960,14 +2019,40 @@ function SessionCardInner({
       }}
     >
       {row}
-      {hoverCard.anchor ? (
-        <SessionHoverCard
-          anchor={hoverCard.anchor}
-          title={primaryText}
-          rows={hoverRows}
-          cardProps={hoverCard.cardProps}
-        />
-      ) : null}
+      {hoverCard.anchor ? (() => {
+        const livingBrief = buildSessionLivingBrief({
+          session,
+          lane,
+          primaryPr: lanePr,
+          nestedSubagents,
+          hasActiveWork: canonicalPhase === "running" || subagentBusy || Boolean(session.activePrWatch),
+        });
+        const hoverBrief: SessionHoverCardBrief = {
+          brief: livingBrief,
+          statusLabel: presentation?.label ?? null,
+          statusToneClass: presentation ? SESSION_TONE_TEXT_CLASS[presentation.tone] : null,
+          statusDotClass: presentation ? SESSION_TONE_DOT_CLASS[presentation.tone] : null,
+          workGroup: session.workGroup ?? null,
+          delta: delta
+            ? { additions: delta.insertions, deletions: delta.deletions }
+            : null,
+          onSettle: onQuickSettle
+            ? () => {
+                hoverCard.close();
+                onQuickSettle();
+              }
+            : null,
+        };
+        return (
+          <SessionHoverCard
+            anchor={hoverCard.anchor}
+            title={primaryText}
+            rows={hoverRows}
+            brief={hoverBrief}
+            cardProps={hoverCard.cardProps}
+          />
+        );
+      })() : null}
     </div>
   );
 }

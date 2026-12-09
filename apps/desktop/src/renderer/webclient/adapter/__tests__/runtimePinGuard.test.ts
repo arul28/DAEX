@@ -7,6 +7,7 @@ import { TerminalRegistry } from "../infra/registries";
 import type { AdapterEvents, AdapterInfra } from "../types";
 import { assertWebRuntimePinRoutable } from "../runtimePinGuard";
 import { createGitNamespaces } from "../git";
+import { createJiraNamespace } from "../jira";
 import { createLanesNamespace } from "../lanes";
 import { createMacDesktopNamespace } from "../macDesktop";
 import { createSessionsPtyNamespaces } from "../sessionsPty";
@@ -153,6 +154,46 @@ describe("git namespace pin guard", () => {
       remotePin(OWN_ENV, OWN_PROJECT),
     );
     expect(call.mock.calls.map((entry) => entry[0])).toEqual(["git.commit", "git.getFile"]);
+  });
+
+  it("uses { staged: [], unstaged: [] } as diff.getChanges fallback so LaneGitActionsPane never crashes", async () => {
+    const call = vi.fn(async (_action: string, _args: unknown, opts?: { fallback?: unknown }) => opts?.fallback);
+    const infra = {
+      client: { getStatus: () => ({ selectedEnvId: OWN_ENV }) } as unknown as AdeSyncClient,
+      state: { getProjectId: () => OWN_PROJECT },
+      commands: { call } as unknown as CommandCaller,
+    } as unknown as AdapterInfra;
+    const { diff } = createGitNamespaces(infra);
+    const changes = await diff.getChanges!({ laneId: "lane-1" }, remotePin(OWN_ENV, OWN_PROJECT));
+    expect(changes).toEqual({ staged: [], unstaged: [] });
+  });
+});
+
+describe("jira namespace pin guard", () => {
+  it("handles machine-scope pins and returns disconnected fallback for stale remote pins without throwing synchronously", async () => {
+    const { infra, call } = scopeFixture(OWN_ENV, OWN_PROJECT);
+    const jira = createJiraNamespace(infra);
+
+    // Same-machine pin on machine scope (or another project) forwards with requireProject: false.
+    await jira.getConnectionStatus!(remotePin(OWN_ENV, "ade-machine-scope"));
+    expect(call).toHaveBeenCalledTimes(1);
+    call.mockClear();
+
+    // Stale remote machine pin degrades cleanly without hitting the wrong machine or throwing synchronously.
+    const staleResult = await jira.getConnectionStatus!(remotePin("env-stale", "project-2"));
+    expect(staleResult).toEqual({
+      connected: false,
+      siteUrl: null,
+      email: null,
+      account: null,
+      error: null,
+      checkedAt: null,
+    });
+    expect(call).not.toHaveBeenCalled();
+
+    // Mutations still reject asynchronously rather than throwing synchronously.
+    await expect(jira.disconnect!(remotePin("env-stale", "project-2"))).rejects.toThrow(/jira\.disconnect/);
+    expect(call).not.toHaveBeenCalled();
   });
 });
 

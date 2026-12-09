@@ -1221,6 +1221,19 @@ jobs:
           ADE_DESKTOP_DRIVER_ARCHS="$arch" node apps/desktop/scripts/build-mac-desktop-driver.mjs
           echo "ADE_REQUIRE_DARWIN_NATIVE_HELPERS=1" >> "$GITHUB_ENV"
 
+      # The Windows lane-screen helper ships inside the win32 runtime's native
+      # archive, so a Windows machine with only the CLI (no DAEX app) still has
+      # `daex screen`. The brain already looks for it there
+      # (nativeHelperPaths.resolveWindowsDesktopDriverBinary).
+      - name: Build the brain's Windows helpers
+        if: ${{ matrix.target == 'win32-x64' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node apps/desktop/scripts/build-windows-desktop-driver.mjs
+          node apps/desktop/scripts/build-cli-launcher-win.mjs
+          echo "ADE_REQUIRE_WINDOWS_DESKTOP_DRIVER=1" >> "$GITHUB_ENV"
+
       - name: Build ADE runtime binary
         env:
           ADE_POSTHOG_PROJECT_TOKEN: ${{ secrets.ADE_POSTHOG_PROJECT_TOKEN }}

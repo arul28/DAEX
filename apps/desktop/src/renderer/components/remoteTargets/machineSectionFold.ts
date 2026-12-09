@@ -98,3 +98,59 @@ export function machineSectionFold(
   if (!foldable) return { foldable, open: true };
   return { foldable, open: openOverride ?? rows.some((row) => machineRowNeedsAttention(row, ctx)) };
 }
+
+/** A not-connected computer not seen for longer than this lists under "Older". */
+export const OLDER_MACHINE_AFTER_MS = 7 * 24 * 60 * 60_000;
+
+/**
+ * Whether the account sees a row's computer awake, and when it was last seen:
+ * the account directory's time when it lists the computer, else the end of
+ * this app's last connection to it, else the start of that connection (the
+ * same time the row's "Last seen" line says). A computer found nearby
+ * answered just now.
+ */
+function rowPresence(row: MachineRow, ctx: MachineFoldContext): { online: boolean; lastSeenAt: number | null } {
+  if (row.kind === "account") {
+    return { online: accountMachinePresence(row.machine) === "online", lastSeenAt: row.machine.lastSeenAt };
+  }
+  if (row.kind === "saved") {
+    const accountMachine = ctx.accountMachineForTarget(row.target);
+    return {
+      online: accountMachine != null && accountMachinePresence(accountMachine) === "online",
+      lastSeenAt: accountMachine?.lastSeenAt ?? row.status?.disconnectedAt ?? row.target.lastConnectedAt ?? null,
+    };
+  }
+  return { online: true, lastSeenAt: null };
+}
+
+/**
+ * The not-connected list in the order a person looks for a computer: the ones
+ * the account sees awake first, then by when each was last seen (never seen
+ * last). A computer not seen for `OLDER_MACHINE_AFTER_MS` goes to `older`,
+ * which the list folds under one "Older" line, unless it has something to say
+ * (`machineRowNeedsAttention`).
+ */
+export function orderNotConnectedRows(
+  rows: readonly MachineRow[],
+  ctx: MachineFoldContext,
+  now: number = Date.now(),
+): { recent: MachineRow[]; older: MachineRow[] } {
+  const ranked = rows.map((row, index) => ({ row, index, ...rowPresence(row, ctx) }));
+  ranked.sort((left, right) => {
+    if (left.online !== right.online) return left.online ? -1 : 1;
+    const leftSeen = left.lastSeenAt ?? Number.NEGATIVE_INFINITY;
+    const rightSeen = right.lastSeenAt ?? Number.NEGATIVE_INFINITY;
+    if (leftSeen !== rightSeen) return rightSeen - leftSeen;
+    return left.index - right.index;
+  });
+  const recent: MachineRow[] = [];
+  const older: MachineRow[] = [];
+  for (const entry of ranked) {
+    const stale = !entry.online
+      && entry.lastSeenAt != null
+      && now - entry.lastSeenAt > OLDER_MACHINE_AFTER_MS
+      && !machineRowNeedsAttention(entry.row, ctx);
+    (stale ? older : recent).push(entry.row);
+  }
+  return { recent, older };
+}

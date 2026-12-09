@@ -208,11 +208,17 @@ export function savedChatComputerGone(pin: OpenProjectBinding | null | undefined
 }
 
 /** The synthetic row for a chat on a computer not currently connected. */
-export function savedChatSession(row: CloudSavedChatRow, computerGone = false): TerminalSessionSummary {
+export function savedChatSession(row: CloudSavedChatRow, computerGone = false, computerResting = computerGone): TerminalSessionSummary {
   const activity = row.lastActivityAt ?? new Date(row.updatedAt).toISOString();
-  // A deleted computer took its card with it: that turn was stopped.
+  // A deleted computer took its card with it: that turn was stopped. A saved
+  // row still marked active when we have evidence its computer rests or was
+  // deleted means it slept or stopped mid-turn before uploading a terminal
+  // status (terminal_sessions.status stays "running" for idle chats, and an
+  // awake computer can upload "active" while a turn is still live).
   const waiting = row.status === SAVED_CHAT_WAITING_STATUS;
-  const stopped = row.status === SAVED_CHAT_STOPPED_STATUS || (waiting && computerGone);
+  const stopped = row.status === SAVED_CHAT_STOPPED_STATUS
+    || (row.status === "active" && computerResting)
+    || (waiting && computerGone);
   return {
     id: row.chatId,
     laneId: row.laneId ?? "unknown",
@@ -751,6 +757,9 @@ export function withSavedChatReads(
 ): AgentChatApi {
   if (!bridge) return api;
   const locate = (sessionId: string, pin?: OpenProjectBinding | null) => savedChatLocation(pin, sessionId, machineOnline);
+  const locateOrOfflineCloud = (sessionId: string, pin?: OpenProjectBinding | null): SavedChatLocation | null =>
+    (sessionId ? locate(sessionId, pin) : null)
+    ?? (isCloudChatPin(pin) && !machineOnline(pin.targetId) ? fallbackSavedLocation(sessionId, pin) : null);
   /**
    * Short-lived cache of the live pin just returned by `reach.pinFor`, keyed by
    * machine key. A comment/file hand-over (`forSend`) and the `send` that
@@ -1050,8 +1059,7 @@ export function withSavedChatReads(
         }
         return snapshot;
       };
-      const location = locate(args.sessionId, pin)
-        ?? (isCloudPin(pin) && !machineOnline(pin.targetId) ? fallbackSavedLocation(args.sessionId, pin) : null);
+      const location = locateOrOfflineCloud(args.sessionId, pin);
       return location ? saved(location) : readOr(args.sessionId, pin, () => api.getEventHistory(args, pin), saved);
     },
     getEventHistoryPage: async (args, pin) => {
@@ -1074,8 +1082,7 @@ export function withSavedChatReads(
         console.warn("[cloud] no saved copy to page this chat's older history from", { chatId: args.sessionId });
         return unavailable;
       }
-      const location = locate(args.sessionId, pin)
-        ?? (isCloudPin(pin) && !machineOnline(pin.targetId) ? fallbackSavedLocation(args.sessionId, pin) : null);
+      const location = locateOrOfflineCloud(args.sessionId, pin);
       return location ? saved(location) : readOr(args.sessionId, pin, () => api.getEventHistoryPage(args, pin), saved);
     },
     getSummary: async (args, pin) => {
@@ -1086,8 +1093,7 @@ export function withSavedChatReads(
         const disk = peekCloudTranscriptDiskCache(args.sessionId);
         return (disk ? fallbackSessionSummaryFromDiskCache(disk) : null) ?? savedChatSummary(location);
       };
-      const location = locate(args.sessionId, pin)
-        ?? (isCloudPin(pin) && !machineOnline(pin.targetId) ? fallbackSavedLocation(args.sessionId, pin) : null);
+      const location = locateOrOfflineCloud(args.sessionId, pin);
       return location
         ? savedOrCachedSummary(location)
         : readOr(args.sessionId, pin, () => api.getSummary(args, pin), async (gone) => savedOrCachedSummary(gone));
@@ -1180,8 +1186,7 @@ export function withSavedChatReads(
     run: (pin: P | OpenProjectBinding) => Promise<T>,
     repeatable = true,
   ): Promise<T> => {
-    const location = (sessionId ? locate(sessionId, pin) : null)
-      ?? (isCloudChatPin(pin) && !machineOnline(pin.targetId) ? fallbackSavedLocation(sessionId, pin) : null);
+    const location = locateOrOfflineCloud(sessionId, pin);
     if (location?.computerGone) throw new Error(SAVED_CHAT_COMPUTER_GONE_MESSAGE);
     if (location && reach && (isSavedChatsMachineId(location.machineId) || isCloudConnectionTarget(location.machineId))) {
       const reachedPin = await reachPinFor(location);

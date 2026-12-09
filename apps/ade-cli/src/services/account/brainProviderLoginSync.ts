@@ -61,7 +61,7 @@ export async function installBrainProviderLoginSync(args: {
     { OPENCODE_RENEW_AHEAD_MS, createOpenCodeCarryWriter, renewOpenCodeLogin },
     { setOpenCodeCredentialWriter },
     { getMachineProviderInstanceStore: accountStore },
-    { isBaseProviderInstance },
+    { isBaseProviderInstance, isProviderInstanceProvider },
   ] = await Promise.all([
     import("../../../../desktop/src/main/services/providerLogins/providerLoginSync"),
     import("../../../../desktop/src/main/services/adeCloud/cloudAccess"),
@@ -191,6 +191,14 @@ export async function installBrainProviderLoginSync(args: {
       },
       remove: (id) => void accountStore().remove(id),
       changed: () => void accountStore().refreshAccounts("codex").catch(() => undefined),
+    },
+    ownLogins: {
+      isRemoved: (provider, account) => isProviderInstanceProvider(provider) && accountStore().isOwnLoginRemoved(provider, account),
+      removedCodes: (provider) => (isProviderInstanceProvider(provider) ? accountStore().removedHereCodes(provider) : []),
+      restoredCodes: (provider) => (isProviderInstanceProvider(provider) ? accountStore().restoredOwnLoginCodes(provider) : []),
+      forgetRestored: (provider, codes) => {
+        if (isProviderInstanceProvider(provider)) accountStore().forgetRestoredOwnLoginCodes(provider, codes);
+      },
     },
     signOutOfOwnLogin: async (provider) =>
       await (await import("../../../../desktop/src/main/services/ai/providerOwnSignOut")).signOutOfOwnLogin(provider),

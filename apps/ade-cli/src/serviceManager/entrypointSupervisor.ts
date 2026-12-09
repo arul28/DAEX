@@ -23,6 +23,7 @@ import {
 } from "./serviceHandover";
 import { BRAND } from "../../../desktop/src/shared/brand";
 import { resolveDefaultAdeHome } from "../../../desktop/src/shared/adeDirNames";
+import { canonicalizePosixPath, pathsEqual } from "../../../desktop/src/main/services/shared/pathCompare";
 
 /**
  * A brain whose supervisor is the machine's own entrypoint: ADE's cloud
@@ -78,6 +79,10 @@ export type EntrypointSupervisorDeps = {
   sleep?: (ms: number) => Promise<void>;
   /** The platform whose process table is read; defaults to this host's. */
   platform?: NodeJS.Platform;
+  /** Override `/proc` root (Linux tests). */
+  procRoot?: string;
+  /** Override entrypoint script path (tests). */
+  entrypointPath?: string;
 };
 
 /** What a restart reads of the machine's processes. */
@@ -118,15 +123,41 @@ function readExecutable(procRoot: string, pid: number): string | null {
   }
 }
 
+/** Read one environment variable from Linux `/proc/<pid>/environ`, or null when unreadable. */
+function readProcessEnvVar(procRoot: string, pid: number, name: string): string | null {
+  try {
+    const prefix = `${name}=`;
+    const match = fs.readFileSync(path.join(procRoot, String(pid), "environ"), "utf8")
+      .split("\0")
+      .find((entry) => entry.startsWith(prefix));
+    return match ? match.slice(prefix.length).trim() || null : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Whether a process runs with the entrypoint's mark in its environment. */
 function hasSupervisorMark(procRoot: string, pid: number): boolean {
-  try {
-    return fs.readFileSync(path.join(procRoot, String(pid), "environ"), "utf8")
-      .split("\0")
-      .includes(`${ENTRYPOINT_SUPERVISOR_ENV}=entrypoint`);
-  } catch {
-    return false;
+  return readProcessEnvVar(procRoot, pid, ENTRYPOINT_SUPERVISOR_ENV) === "entrypoint";
+}
+
+function isSameAdeHomePath(a: string, b: string): boolean {
+  return pathsEqual(canonicalizePosixPath(a), canonicalizePosixPath(b));
+}
+
+function resolveSupervisorAdeHome(args: {
+  platform: NodeJS.Platform;
+  procRoot: string;
+  supervisorPid: number | null;
+  homeDir: string;
+}): string {
+  if (args.platform === "linux" && args.supervisorPid != null) {
+    const explicit = readProcessEnvVar(args.procRoot, args.supervisorPid, "ADE_HOME");
+    if (explicit) return explicit;
+    const supervisorHome = readProcessEnvVar(args.procRoot, args.supervisorPid, "HOME");
+    if (supervisorHome) return resolveDefaultAdeHome(null, supervisorHome);
   }
+  return resolveDefaultAdeHome(null, args.homeDir);
 }
 
 /** Reads one variable from a Linux process's `/proc/<pid>/environ`, or null. */
@@ -255,6 +286,114 @@ function servePidsOnSocket(table: ProcessTable, socketPath: string, exclude: Rea
   return pids;
 }
 
+/**
+ * Whether a process command line is actually running the entrypoint supervisor
+ * script (not an unrelated `grep`/`cat` mentioning the script name, and not
+ * `ade-entrypoint.sh --root-setup`).
+ */
+function isEntrypointSupervisorCommandLine(line: string, platform: NodeJS.Platform): boolean {
+  const tokens = line.trim().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return false;
+  if (tokens.includes("--root-setup")) return false;
+  const isScript = (token: string): boolean => (
+    platform === "darwin"
+      ? token.endsWith(`/${MAC_SUPERVISOR}`) || token === MAC_SUPERVISOR
+      : token === `/usr/local/bin/${TEMPLATE_ENTRYPOINT}` || token.endsWith(`/${TEMPLATE_ENTRYPOINT}`)
+  );
+  if (isScript(tokens[0])) return true;
+  // Invoked via shell (`sh`, `bash`, `dash`).
+  const exe = path.posix.basename(tokens[0]);
+  if (exe === "sh" || exe === "bash" || exe === "dash") {
+    if (tokens.includes("-c")) return false;
+    return tokens.slice(1).some(isScript);
+  }
+  return false;
+}
+
+/** Live supervisor loop processes (`ade-entrypoint.sh` on Linux, `drive/.daex/supervise.sh` on Cloud Mac). */
+function findEntrypointSupervisorPids(
+  table: ProcessTable,
+  platform: NodeJS.Platform,
+  exclude: ReadonlySet<number>,
+): number[] {
+  const pids: number[] = [];
+  for (const { pid, line } of table.list()) {
+    if (exclude.has(pid)) continue;
+    if (line && isEntrypointSupervisorCommandLine(line, platform)) pids.push(pid);
+  }
+  return pids;
+}
+
+function entrypointScriptHasSupervisorMark(entrypointPath: string): boolean {
+  try {
+    return fs.readFileSync(entrypointPath, "utf8").includes(`${ENTRYPOINT_SUPERVISOR_ENV}=entrypoint`);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether this machine's brain for the requested `ADE_HOME` / socket is
+ * supervised by a cloud entrypoint loop (`ade-entrypoint.sh` on Linux or
+ * `~/drive/.daex/supervise.sh` on Cloud Mac).
+ *
+ * Checked before `ade` CLI auto-spawns a detached `ade serve`: when the
+ * supervised brain crashes or restarts and enters its backoff sleep, a CLI
+ * command run outside the entrypoint (for example via provider exec without
+ * `ADE_CLOUD_INSTANCE_ID`) must NEVER spawn a rogue detached brain that steals
+ * `ade.sock`, puts the entrypoint into a 60s CPU-burning crash loop, and runs
+ * without cloud env vars. Isolated `ADE_HOME` runs targeting a different home
+ * still return false so tests and scratch runtimes spawn normally.
+ */
+export function isEntrypointSupervisedMachine(options: {
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  homeDir?: string;
+  procRoot?: string;
+  entrypointPath?: string;
+  adeHome?: string;
+  socketPath?: string;
+} = {}): boolean {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const homeDir = options.homeDir ?? os.homedir();
+  const procRoot = options.procRoot ?? "/proc";
+  const requestedAdeHome = options.adeHome?.trim()
+    || (options.socketPath?.trim() ? path.dirname(path.dirname(path.resolve(options.socketPath))) : "")
+    || env.ADE_HOME?.trim()
+    || resolveDefaultAdeHome(null, homeDir);
+  if (platform === "linux") {
+    const entrypoint = options.entrypointPath ?? `/usr/local/bin/${TEMPLATE_ENTRYPOINT}`;
+    if (!fs.existsSync(entrypoint)) return false;
+    const table = procTable(procRoot);
+    const supervisorPids = findEntrypointSupervisorPids(table, platform, new Set([process.pid]));
+    if (supervisorPids.length > 0) {
+      return supervisorPids.some((pid) => isSameAdeHomePath(
+        requestedAdeHome,
+        resolveSupervisorAdeHome({ platform, procRoot, supervisorPid: pid, homeDir }),
+      ));
+    }
+    return env[ENTRYPOINT_SUPERVISOR_ENV]?.trim() === "entrypoint"
+      && isSameAdeHomePath(requestedAdeHome, resolveDefaultAdeHome(null, homeDir));
+  }
+  if (platform === "darwin") {
+    const supervisor = options.entrypointPath ?? path.join(homeDir, MAC_SUPERVISOR);
+    if (!fs.existsSync(supervisor)) return false;
+    if (!isSameAdeHomePath(requestedAdeHome, resolveDefaultAdeHome(null, homeDir))) return false;
+    if (env[ENTRYPOINT_SUPERVISOR_ENV]?.trim() === "entrypoint") return true;
+    try {
+      const pidText = fs.readFileSync(path.join(homeDir, ".daex-boot", "supervise.pid"), "utf8").trim();
+      const pid = Number.parseInt(pidText, 10);
+      if (Number.isInteger(pid) && pid > 0 && isPidAlive(pid)) return true;
+    } catch {
+      // Fall through to non-running check; env.sh exports ADE_BRAIN_SUPERVISOR=entrypoint
+      // for every command on a live Cloud Mac.
+    }
+    return false;
+  }
+  return false;
+}
+
 function result(ok: boolean, scriptPath: string | null, message: string, extra: Partial<ServiceManagerResult> = {}): ServiceManagerResult {
   return { ok, serviceName: ADE_RUNTIME_SERVICE_NAME, action: "install", path: scriptPath, message, ...extra };
 }
@@ -268,23 +407,37 @@ export async function restartEntrypointSupervisedBrain(deps: EntrypointSuperviso
   const env = deps.env ?? process.env;
   const platform = deps.platform ?? process.platform;
   const mac = platform === "darwin";
-  const table = mac ? psTable(deps.spawnSync ?? spawnSync) : procTable("/proc");
+  const procRoot = deps.procRoot ?? "/proc";
+  const table = mac ? psTable(deps.spawnSync ?? spawnSync) : procTable(procRoot);
   const homeDir = deps.homeDir ?? os.homedir();
   const adeHome = deps.command.env?.ADE_HOME?.trim() || env.ADE_HOME?.trim() || resolveDefaultAdeHome(null, homeDir);
   const socketPath = path.join(adeHome, "sock", "ade.sock");
   const self = new Set([process.pid]);
   const running = servePidsOnSocket(table, socketPath, self);
-  // The brain's helpers inherit the mark; a command run another way (the provider
-  // exec) reads it from the brain the loop started.
-  const marked = env[ENTRYPOINT_SUPERVISOR_ENV]?.trim() === "entrypoint"
-    || running.some((pid) => table.hasMark(pid));
   const loop = mac ? MAC_SUPERVISOR : TEMPLATE_ENTRYPOINT;
-  const underTemplateLoop = running.some((pid) => {
+  const entrypoint = deps.entrypointPath ?? (mac ? path.join(homeDir, MAC_SUPERVISOR) : `/usr/local/bin/${TEMPLATE_ENTRYPOINT}`);
+  const supervisorPids = fs.existsSync(entrypoint)
+    ? findEntrypointSupervisorPids(table, platform, self).filter((pid) => isSameAdeHomePath(
+      adeHome,
+      resolveSupervisorAdeHome({ platform, procRoot, supervisorPid: pid, homeDir }),
+    ))
+    : [];
+  // Only trust inherited ADE_BRAIN_SUPERVISOR when this request actually targets
+  // the supervisor's own ADE_HOME (or its running brain on this socket); an
+  // isolated ADE_HOME on a cloud machine must still reach the detached fallback.
+  const targetsDefaultHome = isSameAdeHomePath(adeHome, resolveDefaultAdeHome(null, homeDir));
+  // The brain's helpers inherit the mark; a command run another way (the provider
+  // exec) reads it from the brain the loop started — or, while the loop is in
+  // its backoff sleep between restarts (`running` is empty), from the live
+  // supervisor script itself.
+  const marked = (env[ENTRYPOINT_SUPERVISOR_ENV]?.trim() === "entrypoint" && (running.length > 0 || supervisorPids.length > 0 || targetsDefaultHome))
+    || running.some((pid) => table.hasMark(pid))
+    || (supervisorPids.length > 0 && entrypointScriptHasSupervisorMark(entrypoint));
+  const underTemplateLoop = supervisorPids.length > 0 || running.some((pid) => {
     const parent = table.parentPid(pid);
     return parent != null && (table.commandLine(parent) ?? "").includes(loop);
   });
   if (!marked && !underTemplateLoop) return null;
-  const entrypoint = mac ? path.join(homeDir, MAC_SUPERVISOR) : `/usr/local/bin/${TEMPLATE_ENTRYPOINT}`;
   const processPlatform = mac ? "darwin" : "linux";
   if (!marked) {
     // An older template's loop starts the image's `ade` every time, so a

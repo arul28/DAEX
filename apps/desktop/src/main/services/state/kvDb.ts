@@ -3558,6 +3558,7 @@ function migrate(baseDb: MigrationDb, rawDb: DatabaseSyncType) {
       archived_at text,
       settled_at text,
       status_note text,
+      work_group_json text,
       activity_status_json text,
       activity_status_changed_at text,
       attention_requested_at text,
@@ -3592,6 +3593,7 @@ function migrate(baseDb: MigrationDb, rawDb: DatabaseSyncType) {
   safeAddColumn(db, "alter table terminal_sessions add column archived_at text");
   safeAddColumn(db, "alter table terminal_sessions add column settled_at text");
   safeAddColumn(db, "alter table terminal_sessions add column status_note text");
+  safeAddColumn(db, "alter table terminal_sessions add column work_group_json text");
   safeAddColumn(db, "alter table terminal_sessions add column activity_status_json text");
   safeAddColumn(db, "alter table terminal_sessions add column activity_status_changed_at text");
   safeAddColumn(db, "alter table terminal_sessions add column attention_requested_at text");
@@ -5425,7 +5427,33 @@ export type OpenKvDbOptions = {
    * tools), neither happens.
    */
   appVersion?: string | null;
+  /** Internal: set by `ensureProjectLocalDatabase` so it does not wait on itself. */
+  isWarmup?: boolean;
 };
+
+const inFlightDbWarmups = new Map<string, Promise<void>>();
+
+/**
+ * Tracks an in-flight local database warm-up so a subsequent `openKvDb` on the
+ * same path joins it instead of racing schema initialization.
+ */
+export function trackDbWarmup(dbPath: string, run: () => Promise<void>): Promise<void> {
+  const key = path.resolve(dbPath);
+  const existing = inFlightDbWarmups.get(key);
+  if (existing) return existing;
+  let promise: Promise<void> | undefined;
+  promise = (async () => {
+    try {
+      await run();
+    } finally {
+      if (inFlightDbWarmups.get(key) === promise) {
+        inFlightDbWarmups.delete(key);
+      }
+    }
+  })();
+  inFlightDbWarmups.set(key, promise);
+  return promise;
+}
 
 function sqliteFootprintBytes(dbPath: string): number {
   let total = 0;
@@ -5458,6 +5486,12 @@ export async function openKvDb(
   logger: Logger,
   options: OpenKvDbOptions = {},
 ): Promise<AdeDb> {
+  if (!options.isWarmup) {
+    const pendingWarmup = inFlightDbWarmups.get(path.resolve(dbPath));
+    if (pendingWarmup) {
+      await pendingWarmup.catch(() => undefined);
+    }
+  }
   for (let attempt = 1; ; attempt += 1) {
     try {
       const db = await openKvDbOnce(dbPath, logger, options);

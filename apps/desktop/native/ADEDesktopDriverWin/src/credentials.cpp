@@ -87,7 +87,7 @@ void raisePrompt(HWND dialog) {
     FLASHWINFO flash{sizeof(flash), dialog, FLASHW_ALL | FLASHW_TIMERNOFG, 0, 0};
     FlashWindowEx(&flash);
   }
-  logLine(std::string("save: prompt raised activated=") + (activated ? "1" : "0"));
+  logLine(std::string("password dialog: raised activated=") + (activated ? "1" : "0"));
 }
 
 void CALLBACK cancelPrompt(HWND, UINT, UINT_PTR, DWORD) {
@@ -96,7 +96,7 @@ void CALLBACK cancelPrompt(HWND, UINT, UINT_PTR, DWORD) {
     if (HWND dialog = promptDialog(promptWait->owner)) { raisePrompt(dialog); ++promptWait->raised; }
   }
   if (!promptWait || (!promptWait->stopping->load() && nowMs() < promptWait->deadline)) return;
-  if (!promptWait->cancelled) logLine("save: prompt deadline/cancellation; closing owned dialog");
+  if (!promptWait->cancelled) logLine("password dialog: deadline/cancellation; closing owned dialog");
   promptWait->cancelled = true;
   EnumThreadWindows(GetCurrentThreadId(), [](HWND window, LPARAM owner) -> BOOL {
     if (GetWindow(window, GW_OWNER) == reinterpret_cast<HWND>(owner)) {
@@ -129,7 +129,10 @@ HWND createPromptOwner() {
 }
 }  // namespace
 
-std::unique_ptr<WindowsCredential> promptCredential(const std::atomic<bool>& stopping, int64_t deadline) {
+std::unique_ptr<WindowsCredential> promptCredential(const std::atomic<bool>& stopping, int64_t deadline,
+    const CredentialPrompt* prompt, bool* remember) {
+  // The log names the flow: a private start's sign-in or a password save.
+  const char* tag = prompt ? "start" : "save";
   wchar_t username[CREDUI_MAX_USERNAME_LENGTH + 1] = {};
   ULONG size = ARRAYSIZE(username);
   if (!GetUserNameExW(NameSamCompatible, username, &size)) username[0] = 0;
@@ -140,7 +143,7 @@ std::unique_ptr<WindowsCredential> promptCredential(const std::atomic<bool>& sto
   LPBYTE account = nullptr;
   const NET_API_STATUS identityResult = GetUserNameW(localName, &localSize)
       ? NetUserGetInfo(nullptr, localName, 24, &account) : ERROR_INVALID_NAME;
-  logLine("save: account resolution result=" + std::to_string(identityResult));
+  logLine(std::string(tag) + ": account resolution result=" + std::to_string(identityResult));
   if (identityResult == NERR_Success) {
     auto* identity = reinterpret_cast<USER_INFO_24*>(account);
     HANDLE token = nullptr;
@@ -155,7 +158,7 @@ std::unique_ptr<WindowsCredential> promptCredential(const std::atomic<bool>& sto
               reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid);
       CloseHandle(token);
     }
-    logLine("save: identity microsoft=" + std::to_string(identity->usri24_internet_provider_name && _wcsicmp(identity->usri24_internet_provider_name, L"MicrosoftAccount") == 0) +
+    logLine(std::string(tag) + ": identity microsoft=" + std::to_string(identity->usri24_internet_provider_name && _wcsicmp(identity->usri24_internet_provider_name, L"MicrosoftAccount") == 0) +
         " connected=" + std::to_string(identity->usri24_internet_identity) + " matchesCurrentSid=" + std::to_string(sameUser));
     if (sameUser && identity->usri24_internet_identity && identity->usri24_internet_provider_name &&
         _wcsicmp(identity->usri24_internet_provider_name, L"MicrosoftAccount") == 0 &&
@@ -171,24 +174,32 @@ std::unique_ptr<WindowsCredential> promptCredential(const std::atomic<bool>& sto
   HWND owner = createPromptOwner();
   struct Owner { HWND value; ~Owner() { if (value) DestroyWindow(value); } } ownedOwner{owner};
   info.hwndParent = owner;
-  info.pszCaptionText = L"Save your Windows password for ADE";
-  info.pszMessageText = L"Enter your Windows password, not your PIN. ADE checks it before saving it on this PC.";
-  BOOL save = FALSE;
+  info.pszCaptionText = prompt ? prompt->caption : L"Save your Windows password for DAEX";
+  info.pszMessageText = prompt ? prompt->message
+      : L"Enter your Windows password, not your PIN. DAEX checks it before saving it on this PC.";
+  const bool offerRemember = prompt && prompt->offerRemember;
+  // Ticked at first: one password, then the private screen opens with no prompt.
+  BOOL save = offerRemember ? TRUE : FALSE;
   PromptWait wait{owner, deadline, &stopping};
   promptWait = &wait;
   UINT_PTR timer = SetTimer(nullptr, 0, 250, cancelPrompt);
   if (!timer) { promptWait = nullptr; fail(code::kDriverUnavailable, "Windows could not open a cancellable password dialog."); }
   struct Timer { UINT_PTR value; ~Timer() { KillTimer(nullptr, value); promptWait = nullptr; } } cleanup{timer};
-  logLine("save: prompt opened accountPresent=" + std::to_string(*username != 0) + " accountKind=" + credentialAccountKind(username));
-  DWORD result = CredUIPromptForCredentialsW(&info, L"ADE private Windows screen", nullptr, 0,
+  logLine(std::string(tag) + ": prompt opened accountPresent=" + std::to_string(*username != 0) + " accountKind=" + credentialAccountKind(username));
+  // DO_NOT_PERSIST keeps CredUI from saving anything itself: DAEX saves a
+  // password only after Windows accepted it (`saveCredential`).
+  DWORD flags = CREDUI_FLAGS_GENERIC_CREDENTIALS | CREDUI_FLAGS_ALWAYS_SHOW_UI | CREDUI_FLAGS_DO_NOT_PERSIST | CREDUI_FLAGS_EXCLUDE_CERTIFICATES;
+  if (offerRemember) flags |= CREDUI_FLAGS_SHOW_SAVE_CHECK_BOX;
+  DWORD result = CredUIPromptForCredentialsW(&info, L"DAEX private Windows screen", nullptr, 0,
       username, ARRAYSIZE(username), credential->password.data(), static_cast<ULONG>(credential->password.size()), &save,
-      CREDUI_FLAGS_GENERIC_CREDENTIALS | CREDUI_FLAGS_ALWAYS_SHOW_UI | CREDUI_FLAGS_DO_NOT_PERSIST | CREDUI_FLAGS_EXCLUDE_CERTIFICATES);
-  logLine("save: prompt result=" + std::to_string(result) + " cancelled=" + std::to_string(wait.cancelled));
+      flags);
+  logLine(std::string(tag) + ": prompt result=" + std::to_string(result) + " cancelled=" + std::to_string(wait.cancelled));
   if (wait.cancelled || stopping) fail(code::kCancelled, "The Windows password dialog timed out or was cancelled.");
-  if (result == ERROR_CANCELLED) fail(code::kCancelled, "Saving the Windows password was cancelled.");
+  if (result == ERROR_CANCELLED) fail(code::kCancelled, prompt ? "The Windows sign-in was cancelled." : "Saving the Windows password was cancelled.");
   if (result != NO_ERROR) fail(code::kDriverUnavailable, "Windows could not open the password dialog.");
   credential->username = username;
-  logLine("save: submitted accountPresent=" + std::to_string(!credential->username.empty()) + " accountKind=" + credentialAccountKind(credential->username));
+  if (remember) *remember = offerRemember && save != FALSE;
+  logLine(std::string(tag) + ": submitted accountPresent=" + std::to_string(!credential->username.empty()) + " accountKind=" + credentialAccountKind(credential->username));
   size_t length = wcslen(credential->password.data());
   if (!length || credential->username.empty()) fail(code::kInvalidArgument, "Enter a Windows user name and password.");
   // Preserve the allocated buffer so its entire capacity is wiped on destruction.

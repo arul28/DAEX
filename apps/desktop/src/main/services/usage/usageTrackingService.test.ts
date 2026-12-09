@@ -22,8 +22,10 @@ const mockState = vi.hoisted(() => ({
 }));
 
 vi.mock("node:child_process", async () => {
+  const actual = await vi.importActual<typeof import("node:child_process")>("node:child_process");
   const { EventEmitter } = await import("node:events");
   return {
+    ...actual,
     spawn: (...args: unknown[]) => {
       // Claude's keychain login read: exit 44 by default (no such item, so the
       // file login is used), or a test-configured code (e.g. 0 = metadata present,

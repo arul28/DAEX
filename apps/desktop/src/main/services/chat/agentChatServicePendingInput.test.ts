@@ -21,6 +21,102 @@ import {
 
 describe("createAgentChatService", () => {
   describe("pending input", () => {
+    // OpenCode stays parked on its ask until it takes the reply. A reply it
+    // refuses must not close the card: the answer call fails with why, the card
+    // stays open, and answering again reaches OpenCode.
+    // The shared delivery path (`localPendingInputs[].deliver`), which Muse's
+    // and OpenCode's question cards ride: a reply the provider refuses keeps
+    // the card open with why, never a closed card over a parked agent.
+    it("keeps an OpenCode question open when OpenCode refuses its answer, and a second answer reaches it", async () => {
+      const events: AgentChatEventEnvelope[] = [];
+      const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+      const session = await service.createSession({
+        laneId: "lane-1",
+        provider: "opencode",
+        model: "",
+        modelId: "opencode/openai/gpt-5.4",
+      });
+      await service.sendMessage({ sessionId: session.id, text: "hello" }, { awaitDispatch: true });
+      await vi.waitFor(() => {
+        expect(events.some((entry) => entry.event.type === "done")).toBe(true);
+      });
+      const { client, publish } = mockState.openCodeServer!;
+      const openCodeSessionId = (await client.session.create.mock.results[0]!.value).id as string;
+      publish({
+        type: "form.created",
+        data: {
+          form: {
+            id: "form-1",
+            sessionID: openCodeSessionId,
+            fields: [{ key: "scope", type: "string", title: "Scope", options: [{ label: "UI", value: "ui" }, { label: "API", value: "api" }] }],
+          },
+        },
+      });
+      let itemId = "";
+      await vi.waitFor(() => {
+        const open = service.listPendingInputs({ sessionId: session.id }).requests;
+        expect(open).toHaveLength(1);
+        itemId = open[0]!.itemId ?? open[0]!.requestId;
+      });
+
+      client.session.form.reply.mockRejectedValueOnce(new Error("form expired"));
+      await expect(service.respondToInput({ sessionId: session.id, itemId, decision: "accept", answers: { scope: "ui" } }))
+        .rejects.toThrow(/OpenCode didn't take this answer: form expired/);
+      expect(service.listPendingInputs({ sessionId: session.id }).requests.map((request) => request.itemId)).toEqual([itemId]);
+      expect(events.filter((entry) => entry.event.type === "pending_input_resolved")).toEqual([]);
+
+      // OpenCode announces the reply before its own call returns: that event
+      // must not cancel the card the reply is about to close as answered.
+      client.session.form.reply.mockImplementationOnce(async () => {
+        publish({ type: "form.replied", data: { id: "form-1", sessionID: openCodeSessionId } });
+        return {};
+      });
+      await service.respondToInput({ sessionId: session.id, itemId, decision: "accept", answers: { scope: "ui" } });
+      expect(client.session.form.reply).toHaveBeenCalledTimes(2);
+      expect(client.session.form.reply).toHaveBeenLastCalledWith(expect.objectContaining({ formID: "form-1", answer: { scope: "ui" } }));
+      expect(client.session.form.cancel).not.toHaveBeenCalled();
+      expect(service.listPendingInputs({ sessionId: session.id }).requests).toEqual([]);
+      expect(events.filter((entry) => entry.event.type === "pending_input_resolved").map((entry) => entry.event))
+        .toEqual([expect.objectContaining({ itemId, resolution: "accepted" })]);
+    });
+
+    it("keeps an OpenCode approval open when OpenCode refuses the reply, and a second answer reaches it", async () => {
+      const events: AgentChatEventEnvelope[] = [];
+      const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+      const session = await service.createSession({
+        laneId: "lane-1",
+        provider: "opencode",
+        model: "",
+        modelId: "opencode/openai/gpt-5.4",
+      });
+      await service.sendMessage({ sessionId: session.id, text: "hello" }, { awaitDispatch: true });
+      await vi.waitFor(() => {
+        expect(events.some((entry) => entry.event.type === "done")).toBe(true);
+      });
+      const { client, publish } = mockState.openCodeServer!;
+      const openCodeSessionId = (await client.session.create.mock.results[0]!.value).id as string;
+      publish({
+        type: "permission.asked",
+        data: { id: "perm-1", sessionID: openCodeSessionId, action: "shell", resources: ["rm -rf build"], message: "Run rm -rf build" },
+      });
+      await vi.waitFor(() => {
+        expect(service.listPendingInputs({ sessionId: session.id }).requests.map((request) => request.itemId)).toEqual(["perm-1"]);
+      });
+
+      client.permission.reply.mockRejectedValueOnce(new Error("socket hang up"));
+      await expect(service.respondToInput({ sessionId: session.id, itemId: "perm-1", decision: "accept" }))
+        .rejects.toThrow(/socket hang up/);
+      expect(service.listPendingInputs({ sessionId: session.id }).requests.map((request) => request.itemId)).toEqual(["perm-1"]);
+      expect(events.filter((entry) => entry.event.type === "pending_input_resolved")).toEqual([]);
+
+      await service.respondToInput({ sessionId: session.id, itemId: "perm-1", decision: "accept" });
+      expect(client.permission.reply).toHaveBeenCalledTimes(2);
+      expect(client.permission.reply).toHaveBeenLastCalledWith(expect.objectContaining({ requestID: "perm-1", decision: "once" }));
+      expect(service.listPendingInputs({ sessionId: session.id }).requests).toEqual([]);
+      expect(events.filter((entry) => entry.event.type === "pending_input_resolved").map((entry) => entry.event))
+        .toEqual([expect.objectContaining({ itemId: "perm-1", resolution: "accepted" })]);
+    });
+
     // The answer Claude receives is what it acts on: picks verbatim, a typed
     // reply marked as the user talking back, and a decline as "stop and ask",
     // never as licence to pick for them.

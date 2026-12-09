@@ -154,6 +154,29 @@ export type SetupDeps = {
   fetchImpl?: typeof fetch;
   installDesktop?: typeof installDesktopArtifact;
   launchDesktop?: typeof launchDesktopApp;
+  /**
+   * Installs git when the machine has none: a project is a git clone, and a
+   * fresh Windows or server image often ships without it. Optional and never
+   * fatal; a machine where it cannot run gets the command to run later.
+   */
+  ensureGit?: (args: {
+    interactive: boolean;
+    onProgress: (progress: SetupProgress) => void;
+    /** Prints a whole line (a sudo password prompt must start on its own). */
+    line: (text: string) => void;
+  }) => Promise<SetupStepResult>;
+  /**
+   * Linux only: installs what a lane screen needs (Xvfb, a window manager, the
+   * accessibility bus, ffmpeg and a browser), so the web app, the phone and
+   * agents can open apps on this machine with no further setup. Optional and
+   * never fatal: a machine where it cannot run gets the command to run later.
+   */
+  setupLaneScreen?: (args: {
+    interactive: boolean;
+    onProgress: (progress: SetupProgress) => void;
+    /** Prints a whole line (a sudo password prompt must start on its own). */
+    line: (text: string) => void;
+  }) => Promise<SetupStepResult>;
   /** Final end-to-end check; its failure downgrades the summary heading. */
   verify: () => Promise<SetupStepResult>;
 };
@@ -272,6 +295,8 @@ const STEP_LABELS: Record<string, string> = {
   native: "Native dependencies",
   tools: "Agent CLIs",
   account: "Account",
+  git: "Git",
+  screen: "Lane screen",
   desktop: "Desktop app",
 };
 
@@ -317,8 +342,10 @@ export async function runSetupCommand(
 
   const toolsStep = makeStep("tools");
   const accountStep = makeStep("account");
+  const gitStep = deps.ensureGit ? makeStep("git") : null;
+  const screenStep = platform === "linux" && deps.setupLaneScreen ? makeStep("screen") : null;
   const desktopStep = makeStep("desktop");
-  const steps = [runtimeStep, nativeStep, toolsStep, accountStep, desktopStep];
+  const steps = [runtimeStep, nativeStep, toolsStep, accountStep, ...(gitStep ? [gitStep] : []), ...(screenStep ? [screenStep] : []), desktopStep];
   let downloadedBytes = options.downloadedBytes;
 
   // --- step: agent CLIs ------------------------------------------------------
@@ -381,6 +408,45 @@ export async function runSetupCommand(
     accountStep.nextAction = "daex connect";
   }
   reporter.completeStep(accountStep);
+
+  // --- optional installs ------------------------------------------------------
+  // Each is non-fatal to the rest of setup. One that does not finish is
+  // `failed`, like the tools step, so its command to run later is printed.
+  const runOptionalStep = async (
+    step: SetupStep,
+    run: (onProgress: (progress: SetupProgress) => void) => Promise<SetupStepResult>,
+    fallbackNextAction: string,
+  ): Promise<void> => {
+    step.state = "active";
+    reporter.beginStep(step);
+    try {
+      applyStepResult(step, await run((progress) => reporter.updateStep(step, progress)), fallbackNextAction);
+    } catch (error) {
+      step.state = "failed";
+      step.detail = describeError(error);
+      step.nextAction = fallbackNextAction;
+    }
+    reporter.completeStep(step);
+  };
+
+  // --- step: git ------------------------------------------------------------
+  const ensureGit = deps.ensureGit;
+  if (gitStep && ensureGit) {
+    await runOptionalStep(gitStep, (onProgress) => ensureGit({ interactive, onProgress, line: (text) => reporter.line(text) }), `${BRAND.CLI} setup`);
+  }
+
+  // --- step: lane screen (Linux) ----------------------------------------------
+  // A headless Linux box is driven from another computer's browser or desktop
+  // app, and its lane screen is where apps and pages open. Installing it here
+  // means the first "Open app" works instead of asking for a terminal.
+  const setupLaneScreen = deps.setupLaneScreen;
+  if (screenStep && setupLaneScreen) {
+    await runOptionalStep(
+      screenStep,
+      (onProgress) => setupLaneScreen({ interactive, onProgress, line: (text) => reporter.line(text) }),
+      `${BRAND.CLI} screen setup --allow-prompt`,
+    );
+  }
 
   // --- step: desktop app -----------------------------------------------------
   if (!options.desktop) {

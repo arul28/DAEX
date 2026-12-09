@@ -200,41 +200,75 @@ private struct QRScannerView: UIViewRepresentable {
 
   final class Coordinator: NSObject, AVCaptureMetadataOutputObjectsDelegate {
     private let onCode: (String) -> Void
-    private let session = AVCaptureSession()
-    private let sessionQueue = DispatchQueue(label: "ade.pairing.qr.session")
+    /// Created and configured off the main thread so `mediaserverd` XPC never
+    /// blocks the UI when opening the QR scanner (`ADE-IOS-3F`).
+    private var session: AVCaptureSession?
+    private weak var previewLayer: AVCaptureVideoPreviewLayer?
+    private let sessionQueue = DispatchQueue(label: "ade.pairing.qr.session", qos: .userInitiated)
+    private var isStopped = false
+    private var mainStopped = false
+    private var lastTorchOn: Bool?
 
     init(onCode: @escaping (String) -> Void) {
       self.onCode = onCode
     }
 
     func configure(previewView: PreviewView) {
-      previewView.previewLayer.session = session
       previewView.previewLayer.videoGravity = .resizeAspectFill
+      let previewLayer = previewView.previewLayer
+      self.previewLayer = previewLayer
+      self.mainStopped = false
 
       sessionQueue.async { [weak self] in
-        guard let self else { return }
-        self.session.beginConfiguration()
+        guard let self, !self.isStopped else { return }
+        let captureSession = AVCaptureSession()
+        captureSession.beginConfiguration()
         guard let device = AVCaptureDevice.default(for: .video),
               let input = try? AVCaptureDeviceInput(device: device),
-              self.session.canAddInput(input) else {
-          self.session.commitConfiguration()
+              captureSession.canAddInput(input) else {
+          captureSession.commitConfiguration()
           return
         }
-        self.session.addInput(input)
+        captureSession.addInput(input)
 
         let output = AVCaptureMetadataOutput()
-        if self.session.canAddOutput(output) {
-          self.session.addOutput(output)
+        if captureSession.canAddOutput(output) {
+          captureSession.addOutput(output)
           output.setMetadataObjectsDelegate(self, queue: DispatchQueue.main)
           output.metadataObjectTypes = output.availableMetadataObjectTypes.contains(.qr) ? [.qr] : []
         }
-        self.session.commitConfiguration()
-        self.session.startRunning()
+        captureSession.commitConfiguration()
+        self.session = captureSession
+
+        // Attach via `setSessionWithNoConnection` on main so UIKit/CoreAnimation
+        // binds the layer without triggering synchronous AVFoundation connection
+        // negotiation on the main thread, then wire the connection and start
+        // running back on `sessionQueue`.
+        let videoPort = input.ports.first(where: { $0.mediaType == .video })
+        DispatchQueue.main.async { [weak self, weak previewLayer] in
+          guard let self, !self.mainStopped, let previewLayer else { return }
+          previewLayer.setSessionWithNoConnection(captureSession)
+          self.sessionQueue.async { [weak self, weak previewLayer] in
+            guard let self, !self.isStopped, let previewLayer else { return }
+            if let videoPort {
+              captureSession.beginConfiguration()
+              let connection = AVCaptureConnection(inputPort: videoPort, videoPreviewLayer: previewLayer)
+              if captureSession.canAddConnection(connection) {
+                captureSession.addConnection(connection)
+              }
+              captureSession.commitConfiguration()
+            }
+            captureSession.startRunning()
+          }
+        }
       }
     }
 
     func setTorch(_ on: Bool) {
-      sessionQueue.async {
+      guard lastTorchOn != on else { return }
+      lastTorchOn = on
+      sessionQueue.async { [weak self] in
+        guard let self, !self.isStopped else { return }
         guard let device = AVCaptureDevice.default(for: .video), device.hasTorch else { return }
         // Only mutate/unlock if the lock was actually acquired — unlocking
         // without a lock throws an NSGenericException.
@@ -245,8 +279,18 @@ private struct QRScannerView: UIViewRepresentable {
     }
 
     func stop() {
-      sessionQueue.async { [session] in
-        if session.isRunning { session.stopRunning() }
+      mainStopped = true
+      previewLayer?.session = nil
+      previewLayer = nil
+      // Capture `self` strongly so `stopRunning()` always executes on
+      // `sessionQueue` even after SwiftUI releases the Coordinator during
+      // `dismantleUIView`.
+      sessionQueue.async {
+        self.isStopped = true
+        if let session = self.session, session.isRunning {
+          session.stopRunning()
+        }
+        self.session = nil
       }
     }
 

@@ -33,6 +33,8 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { AdeRuntime, BufferedEvent } from "../../bootstrap";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import { markExpected } from "../../../../desktop/src/shared/expectedError";
+import { ctoIdentityPatchPersonOnlyFields } from "../../../../desktop/src/shared/adeActionAccess";
 import { accountRepoScopeKey } from "../../../../desktop/src/shared/accountSettingsScope";
 import { BOT_SETTING_SCOPE, botSettingKey, botLookToLegacyAvatar, ctoBotIdFor } from "../../../../desktop/src/shared/botRegistry";
 import {
@@ -123,6 +125,9 @@ export class BotCallError extends Error {
   constructor(message: string, readonly code: string, readonly kind: "policy" | "role" | "params" | "route" = "route") {
     super(message);
     this.name = "BotCallError";
+    if (code === "no_session") {
+      markExpected(this, "user");
+    }
   }
 }
 
@@ -534,6 +539,12 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
         return host.set.state.getSnapshot();
       case "updateIdentity": {
         const raw = isRecord(args.patch) ? (args.patch as Partial<CtoIdentity>) : {};
+        // The instructions, persona and voice are the person's alone, on this
+        // route too (see `CTO_IDENTITY_PERSON_ONLY_FIELDS`). The switch is dropped below.
+        const personOnly = ctoIdentityPatchPersonOnlyFields(raw).filter((field) => field !== "crossMachineEnabled");
+        if (!caller.userClient && personOnly.length) {
+          throw new BotCallError(`Only the user can change ${personOnly.join(", ")} (the ${BRAND.BOT_NOUN}'s settings).`, "policy_refused", "policy");
+        }
         // The cross-machine switch is the desktop's alone (see `CtoIdentity`).
         const { crossMachineEnabled: _enabled, ...patch } = raw;
         // A scout's name lives in the registry (its identity reads it from

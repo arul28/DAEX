@@ -1,3 +1,7 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
 import { shellCommandIsReadOnly, type ReadOnlyShellDialect } from "./readOnlyShellCommand";
 
 /**
@@ -14,9 +18,10 @@ import { shellCommandIsReadOnly, type ReadOnlyShellDialect } from "./readOnlyShe
  * difference between cards a user reads and cards a user learns to click
  * through.
  *
- * `claudeToolNeedsApproval` is the pre-policy heuristic, substring tests
- * included for the built-ins. It is the thing a structured permission policy
- * REPLACES; a policy session never calls it.
+ * `claudeToolNeedsApproval` is the pre-policy rule: an exact-name allowlist
+ * in Manual and Accept edits, the older substring test in Auto. It is the
+ * thing a structured permission policy REPLACES; a policy session never calls
+ * it.
  */
 
 /**
@@ -238,18 +243,96 @@ function isDaexOwnClaudeMcpServer(server: string, mcpServer: ClaudeMcpServerInfo
 }
 
 /**
- * ADE's own pre-policy prompting heuristic.
+ * Claude built-ins that never ask in Manual (`default`) or Accept edits, in
+ * normalized form. Every other tool asks there, including a built-in the
+ * pinned CLI adds later: an unknown tool is not assumed harmless.
  *
- * Substring tests on a normalized name for the built-ins, which is exactly as
- * coarse as it looks: it prompts for a read-only `list_agents` because the
- * name contains "agent". That imprecision is the reason structured permission
- * policies exist. A session WITH a policy never reaches it — `canUseTool`
- * answers from the policy instead.
+ * Built from the tools the pinned CLI exposes (CLI 2.1.332, Agent SDK
+ * 0.3.332: the `init` message's tool list plus `sdk-tools.d.ts`). Each entry
+ * only reads, or only changes Claude's own in-session state. Exact names
+ * only, never substrings, and an MCP tool keeps its `mcp_<server>_` prefix
+ * when normalized, so none can match one. Re-check it when the SDK pin moves.
  *
- * Two cases are not guessed from a name. An MCP tool always asks in default and
- * acceptEdits, as the Claude CLI does (the user's own allow rules answer before
- * `canUseTool` is ever called), except DAEX's own servers above. Both shells,
- * `Bash` and `PowerShell`, ask in both modes.
+ * Kept apart from `CLAUDE_READ_ONLY_TOOLS`, which is also the host policy's
+ * `fallback: "ask"` exemption and stays as narrow as it was.
+ */
+export const CLAUDE_NO_APPROVAL_TOOLS: ReadonlySet<string> = new Set([
+  // Read, Glob, Grep, ToolSearch, TaskList, TaskGet, WebFetch, WebSearch:
+  // file and web reads, deferred-tool lookup, reading Claude's own task list.
+  ...CLAUDE_READ_ONLY_TOOLS,
+  // Reads a notebook; the older CLIs' read-only counterpart of NotebookEdit.
+  "notebookread",
+  // Code intelligence (definitions, references, hover): reads only.
+  "lsp",
+  // Reads an MCP server's resources. MCP resources are read-only by protocol;
+  // the server's tools stay gated as MCP tools.
+  "listmcpresourcestool",
+  "readmcpresourcetool",
+  "readmcpresourcedirtool",
+  // Claude's own to-do and task list: in-session bookkeeping.
+  "todowrite",
+  "taskcreate",
+  "taskupdate",
+  // Reads the output of a background shell or task Claude itself started.
+  "taskoutput",
+  "bashoutput",
+  // Stops a background shell, subagent or task Claude itself started.
+  "taskstop",
+  // Status of Claude's own background MCP task: reads only.
+  "mcptaskcheck",
+  // Lists the agents Claude could message: reads only (sending asks).
+  "listagents",
+  // Lists Claude's scheduled jobs: reads only (creating or deleting asks).
+  "cronlist",
+  // Reads Claude's own notifications.
+  "readnotifications",
+  // Loads a skill's instructions into the chat; whatever it then runs is
+  // gated as its own tool call.
+  "skill",
+  // Starts a subagent (`Agent`, listed by the CLI as `Task`). Owner decision
+  // 2026-12-07: a spawn runs without a card, because every tool call the
+  // subagent then makes goes through this same gate.
+  "agent",
+  "task",
+  // Schedules this chat's own `/loop` wake-up: a prompt back into this chat,
+  // which DAEX mirrors into its scheduler (owner decision 2026-12-07).
+  // `CronCreate` and `CronDelete` still ask.
+  "schedulewakeup",
+  // Hands code-review findings to the host to render in this chat.
+  "reportfindings",
+  // The final structured answer of a run that asked for one.
+  "structuredoutput",
+  // Plan mode and questions. `canUseTool` intercepts these by exact name
+  // before this gate, each with its own card; listed so the gate can never
+  // put a second card in front of them.
+  "enterplanmode",
+  "exitplanmode",
+  "askuserquestion",
+]);
+
+/** Claude's file-edit tools: the ones Accept edits runs without asking. */
+export const CLAUDE_FILE_EDIT_TOOLS: ReadonlySet<string> = new Set([
+  "write",
+  "edit",
+  "multiedit",
+  "notebookedit",
+]);
+
+/**
+ * ADE's own pre-policy prompting rule. A session WITH a host permission
+ * policy never reaches it — `canUseTool` answers from the policy instead.
+ *
+ * - Bypass (`bypassPermissions`) never asks; Plan mode is fenced by
+ *   `claudeToolAllowedInPlanMode` in `canUseTool`, so neither asks here.
+ * - Manual (`default`) asks for every tool not on `CLAUDE_NO_APPROVAL_TOOLS`.
+ * - Accept edits also runs `CLAUDE_FILE_EDIT_TOOLS`; everything else not on
+ *   the list asks, the same as the shells.
+ * - Auto keeps the older substring rule: shells, writes, edits and agents ask.
+ *
+ * An MCP tool asks in every mode that asks, as the Claude CLI does, except
+ * DAEX's own servers above. The user's own Claude allow rules answer before
+ * `canUseTool` is ever called, and "Allow `<tool>` for this chat" covers a
+ * tool this list misses.
  */
 export function claudeToolNeedsApproval(
   toolName: string,
@@ -258,23 +341,107 @@ export function claudeToolNeedsApproval(
   mcpServer?: ClaudeMcpServerInfo,
 ): boolean {
   const normalized = normalizeToolNameForApproval(toolName);
-  // bypassPermissions → never prompt
   if (permissionMode === "bypassPermissions") return false;
-  // plan mode → the canUseTool fence enforces claudeToolAllowedInPlanMode
   if (permissionMode === "plan") return false;
-  // Read-only tools never need approval
   if (CLAUDE_READ_ONLY_TOOLS.has(normalized)) return false;
   const server = claudeMcpServerOfTool(toolName, mcpServer);
   if (server !== null) return !isDaexOwnClaudeMcpServer(server, mcpServer);
-  // acceptEdits → only prompt for the shells
+  if (permissionMode === "default") return !CLAUDE_NO_APPROVAL_TOOLS.has(normalized);
   if (permissionMode === "acceptEdits") {
-    return normalized.includes("bash") || claudeShellDialect(toolName) !== null;
+    return !CLAUDE_NO_APPROVAL_TOOLS.has(normalized) && !CLAUDE_FILE_EDIT_TOOLS.has(normalized);
   }
-  // default → prompt for mutating tools (Bash, PowerShell, Write, Edit, NotebookEdit, Agent, etc.)
-  if (normalized.includes("bash") || normalized.includes("write") || normalized.includes("edit")
-    || normalized.includes("agent") || normalized.includes("notebookedit")
-    || claudeShellDialect(toolName) !== null) {
-    return true;
+  // Auto: the older substring rule, unchanged.
+  return normalized.includes("bash") || normalized.includes("write") || normalized.includes("edit")
+    || normalized.includes("agent") || claudeShellDialect(toolName) !== null;
+}
+
+/**
+ * Whether DAEX must make the CLI ask before this call: Manual or Accept edits,
+ * a tool the rule above asks for, and one the CLI would otherwise run without
+ * consulting the host.
+ *
+ * The CLI only calls `canUseTool` when its own check wants to ask. It routes
+ * the shells, file edits and MCP tools through that check (and the user's
+ * allow rules) itself, but it runs most other built-ins outright: measured on
+ * CLI 2.1.332, `Agent`, `CronCreate`, `ScheduleWakeup`, `PushNotification`,
+ * `RemoteTrigger`, `SendMessage` and `EnterWorktree` never reached
+ * `canUseTool` in `default` mode. A PreToolUse hook answering "ask" is what
+ * routes them there. Those three families are left to the CLI, so a read-only
+ * `ls` or a write inside the lane is not turned into a card.
+ */
+export function claudeToolNeedsHostAsk(
+  toolName: string,
+  permissionMode: string,
+  mcpServer?: ClaudeMcpServerInfo,
+): boolean {
+  if (permissionMode !== "default" && permissionMode !== "acceptEdits") return false;
+  if (claudeShellDialect(toolName) !== null) return false;
+  if (CLAUDE_FILE_EDIT_TOOLS.has(normalizeToolNameForApproval(toolName))) return false;
+  if (claudeMcpServerOfTool(toolName, mcpServer) !== null) return false;
+  return claudeToolNeedsApproval(toolName, {}, permissionMode, mcpServer);
+}
+
+/**
+ * Whether one of the user's Claude `permissions.allow` rules covers every call
+ * of this tool: the bare name, or `Name(*)`. A hook's "ask" outranks the
+ * user's allow rules in the CLI, so DAEX checks them itself before asking. A
+ * rule scoped to some inputs (`Agent(Explore)`), or with an empty specifier
+ * (`CronCreate()`), does not count: the card still shows, which is the safe
+ * side.
+ */
+export function claudeAllowRulesCoverTool(rules: readonly unknown[], toolName: string): boolean {
+  const wanted = normalizeToolNameForApproval(toolName);
+  return rules.some((rule) => {
+    if (typeof rule !== "string") return false;
+    const match = /^\s*([^()\s]+)\s*(?:\(\s*\*\s*\))?\s*$/.exec(rule);
+    return match !== null && normalizeToolNameForApproval(match[1]!) === wanted;
+  });
+}
+
+/** How long the hook waits for the settings files before it asks anyway. */
+export const CLAUDE_ALLOW_RULES_READ_TIMEOUT_MS = 2_000;
+
+/**
+ * The `permissions.allow` rules of the setting layers the chat loads (its
+ * `settingSources`): `user` is the Claude config dir's `settings.json`,
+ * `project` and `local` the working folder's `.claude/settings.json` and
+ * `.claude/settings.local.json` (the CLI reads no ancestor folder's, measured
+ * on 2.1.332). A layer the chat does not load is not read, so its rules cannot
+ * skip a card. A missing or malformed file adds nothing.
+ *
+ * Asynchronous and bounded: a stalled drive must not hold the brain, and a
+ * read that has not answered in time counts as no rules, which shows the card.
+ */
+export async function readClaudeAllowRules(args: {
+  configDir?: string | null;
+  cwd: string;
+  settingSources: readonly string[];
+}): Promise<string[]> {
+  const configDir = args.configDir?.trim() || path.join(os.homedir(), ".claude");
+  const layerFiles: Record<string, string> = {
+    user: path.join(configDir, "settings.json"),
+    project: path.join(args.cwd, ".claude", "settings.json"),
+    local: path.join(args.cwd, ".claude", "settings.local.json"),
+  };
+  const files = args.settingSources.map((source) => layerFiles[source]).filter((file): file is string => Boolean(file));
+  const readRules = async (file: string): Promise<string[]> => {
+    try {
+      const parsed = JSON.parse(await fs.promises.readFile(file, "utf8")) as { permissions?: { allow?: unknown } } | null;
+      const allow = parsed?.permissions?.allow;
+      return Array.isArray(allow) ? allow.filter((rule): rule is string => typeof rule === "string") : [];
+    } catch {
+      // Missing or malformed: Claude itself would load no rules from it.
+      return [];
+    }
+  };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), CLAUDE_ALLOW_RULES_READ_TIMEOUT_MS);
+  });
+  try {
+    const layers = await Promise.race([Promise.all(files.map(readRules)), timedOut]);
+    return layers ? layers.flat() : [];
+  } finally {
+    clearTimeout(timer);
   }
-  return false;
 }

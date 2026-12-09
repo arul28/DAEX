@@ -9,7 +9,7 @@ import {
   recordCliSessionsToReopen,
   type CliReopenEntry,
 } from "../pty/cliReopenAfterRestart";
-import { brainRunEndpointKey, pidRuns } from "./brainUnplannedRestart";
+import { brainRunEndpointKey, brainRunEndpointKeys, pidRuns } from "./brainUnplannedRestart";
 
 /**
  * The projects in which a chat turn or an agent CLI turn is running in this
@@ -221,8 +221,12 @@ export function enableLiveTurnProjectsRecord(args: { runtimeDir: string; socketP
   if (state.turns.size > 0) void flush();
 }
 
+function forGoodPathForKey(runtimeDir: string, key: string): string {
+  return path.join(recordDir(runtimeDir), `${key}${FOR_GOOD_SUFFIX}`);
+}
+
 function forGoodPath(runtimeDir: string, socketPath: string): string {
-  return path.join(recordDir(runtimeDir), `${brainRunEndpointKey(socketPath)}${FOR_GOOD_SUFFIX}`);
+  return forGoodPathForKey(runtimeDir, brainRunEndpointKey(socketPath));
 }
 
 /** Saves the stops for good still owed (or removes the file when none are). False when it could not. */
@@ -256,28 +260,36 @@ function writeForGood(state: Holder): boolean {
  * the lists' 6 h bound, and tries each rewrite again; what still fails stays.
  */
 function loadForGood(state: Holder, runtimeDir: string, socketPath: string, nowMs: number): void {
-  state.forGoodPath = forGoodPath(runtimeDir, socketPath);
-  let parsed: Partial<ForGoodFile> | null = null;
-  try {
-    parsed = JSON.parse(fs.readFileSync(state.forGoodPath, "utf8")) as Partial<ForGoodFile>;
-  } catch {
-    // None owed.
-  }
+  const keys = brainRunEndpointKeys(socketPath);
+  state.forGoodPath = forGoodPathForKey(runtimeDir, keys[0]!);
+  let sawAnyFile = false;
+  const legacyPathsToClean: string[] = [];
   const before = state.forGood.size;
-  for (const [root, entry] of Object.entries(parsed?.version === 1 ? parsed.projects ?? {} : {})) {
-    const atMs = typeof entry?.at === "string" ? Date.parse(entry.at) : Number.NaN;
-    const pids = Array.isArray(entry?.pids)
-      ? entry.pids.filter((pid): pid is number => Number.isInteger(pid) && pid > 0)
-      : [];
-    if (!root.trim() || pids.length === 0 || !Number.isFinite(atMs)) continue;
-    const resolved = path.resolve(root);
-    const known = state.forGood.get(resolved);
-    state.forGood.set(resolved, {
-      pids: [...new Set([...(known?.pids ?? []), ...pids])],
-      atMs: Math.max(known?.atMs ?? 0, atMs),
-    });
+  for (let i = 0; i < keys.length; i += 1) {
+    const candidatePath = forGoodPathForKey(runtimeDir, keys[i]!);
+    let parsed: Partial<ForGoodFile> | null = null;
+    try {
+      parsed = JSON.parse(fs.readFileSync(candidatePath, "utf8")) as Partial<ForGoodFile>;
+    } catch {
+      continue;
+    }
+    sawAnyFile = true;
+    if (i > 0) legacyPathsToClean.push(candidatePath);
+    for (const [root, entry] of Object.entries(parsed?.version === 1 ? parsed.projects ?? {} : {})) {
+      const atMs = typeof entry?.at === "string" ? Date.parse(entry.at) : Number.NaN;
+      const pids = Array.isArray(entry?.pids)
+        ? entry.pids.filter((pid): pid is number => Number.isInteger(pid) && pid > 0)
+        : [];
+      if (!root.trim() || pids.length === 0 || !Number.isFinite(atMs)) continue;
+      const resolved = path.resolve(root);
+      const known = state.forGood.get(resolved);
+      state.forGood.set(resolved, {
+        pids: [...new Set([...(known?.pids ?? []), ...pids])],
+        atMs: Math.max(known?.atMs ?? 0, atMs),
+      });
+    }
   }
-  let changed = state.forGood.size !== before;
+  let changed = state.forGood.size !== before || legacyPathsToClean.length > 0;
   for (const [root, entry] of [...state.forGood]) {
     if (nowMs - entry.atMs > RESTART_RESUME_MAX_AGE_MS
       || neutralizeCliSessionsToReopen(root, new Set(entry.pids)).held) {
@@ -285,7 +297,9 @@ function loadForGood(state: Holder, runtimeDir: string, socketPath: string, nowM
       changed = true;
     }
   }
-  if (changed || parsed) writeForGood(state);
+  if ((changed || sawAnyFile) && writeForGood(state)) {
+    for (const legacyPath of legacyPathsToClean) removeQuietly(legacyPath);
+  }
 }
 
 /**
@@ -307,8 +321,12 @@ export function settleStoppedForGood(projectRoot: string): void {
   writeForGood(state);
 }
 
+function stopIntentPathForKey(runtimeDir: string, key: string): string {
+  return path.join(recordDir(runtimeDir), `${STOP_INTENT_PREFIX}${key}.json`);
+}
+
 function stopIntentPath(runtimeDir: string, socketPath: string): string {
-  return path.join(recordDir(runtimeDir), `${STOP_INTENT_PREFIX}${brainRunEndpointKey(socketPath)}.json`);
+  return stopIntentPathForKey(runtimeDir, brainRunEndpointKey(socketPath));
 }
 
 /**
@@ -336,7 +354,9 @@ export function noteBrainStopIntent(
 
 /** The stop the caller announced did not happen (the stop or uninstall failed). */
 export function clearBrainStopIntent(args: { runtimeDir: string; socketPath: string }): void {
-  removeQuietly(stopIntentPath(args.runtimeDir, args.socketPath));
+  for (const key of brainRunEndpointKeys(args.socketPath)) {
+    removeQuietly(stopIntentPathForKey(args.runtimeDir, key));
+  }
 }
 
 /**
@@ -344,18 +364,21 @@ export function clearBrainStopIntent(args: { runtimeDir: string; socketPath: str
  * names another pid is for another brain on this endpoint, and stays.
  */
 function takeBrainStopIntent(runtimeDir: string, socketPath: string, nowMs: number): BrainStopIntent | null {
-  const filePath = stopIntentPath(runtimeDir, socketPath);
-  let parsed: { intent?: unknown; at?: unknown; pid?: unknown } | null = null;
-  try {
-    parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as { intent?: unknown; at?: unknown; pid?: unknown };
-  } catch {
-    return null;
+  for (const key of brainRunEndpointKeys(socketPath)) {
+    const filePath = stopIntentPathForKey(runtimeDir, key);
+    let parsed: { intent?: unknown; at?: unknown; pid?: unknown } | null = null;
+    try {
+      parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as { intent?: unknown; at?: unknown; pid?: unknown };
+    } catch {
+      continue;
+    }
+    if (typeof parsed?.pid === "number" && parsed.pid !== process.pid) continue;
+    removeQuietly(filePath);
+    const atMs = typeof parsed?.at === "string" ? Date.parse(parsed.at) : Number.NaN;
+    if (!Number.isFinite(atMs) || nowMs - atMs > STOP_INTENT_MAX_AGE_MS || atMs - nowMs > STOP_INTENT_MAX_AGE_MS) continue;
+    if (parsed?.intent === "stop_for_good" || parsed?.intent === "accepted_update") return parsed.intent;
   }
-  if (typeof parsed?.pid === "number" && parsed.pid !== process.pid) return null;
-  removeQuietly(filePath);
-  const atMs = typeof parsed?.at === "string" ? Date.parse(parsed.at) : Number.NaN;
-  if (!Number.isFinite(atMs) || nowMs - atMs > STOP_INTENT_MAX_AGE_MS || atMs - nowMs > STOP_INTENT_MAX_AGE_MS) return null;
-  return parsed?.intent === "stop_for_good" || parsed?.intent === "accepted_update" ? parsed.intent : null;
+  return null;
 }
 
 /**
@@ -723,7 +746,8 @@ export function takeLiveTurnProjectsFromStoppedBrains(args: {
 }): string[] {
   const state = holder();
   const dir = recordDir(args.runtimeDir);
-  const prefix = `${brainRunEndpointKey(args.socketPath)}.`;
+  const prefixes = brainRunEndpointKeys(args.socketPath).map((key) => `${key}.`);
+  const prefix = prefixes[0]!;
   const nowMs = args.nowMs ?? Date.now();
   loadForGood(state, args.runtimeDir, args.socketPath, nowMs);
   let names: string[];
@@ -737,8 +761,9 @@ export function takeLiveTurnProjectsFromStoppedBrains(args: {
   const listPids = new Set<number>();
   const claimedPaths: string[] = [];
   for (const name of names) {
-    if (!name.startsWith(prefix)) continue;
-    const match = RECORD_NAME.exec(name.slice(prefix.length));
+    const matchedPrefix = prefixes.find((prefix) => name.startsWith(prefix));
+    if (!matchedPrefix) continue;
+    const match = RECORD_NAME.exec(name.slice(matchedPrefix.length));
     if (!match) continue;
     const stopped = match[2] === ".stopped";
     // The process that may still act on the file: its reader, else its

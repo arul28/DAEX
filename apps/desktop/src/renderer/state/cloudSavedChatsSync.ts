@@ -322,7 +322,7 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
     const cloud = watchedCloudMachines();
     // A list whose computers the server did not give (`computersUnread`) says nothing about them.
     const cloudBoxes = cloud?.state === "ok" && !cloud.computersUnread ? cloud.machines : null;
-    const machineFacts = new Map<string, { connection: RemoteRuntimeConnectionStatus | null; gone: boolean; name: string | null; laneComputer: boolean }>();
+    const machineFacts = new Map<string, { connection: RemoteRuntimeConnectionStatus | null; gone: boolean; resting: boolean; name: string | null; laneComputer: boolean }>();
     // Machines whose copies moved there with their lane (lowercase keys): no
     // ADE Cloud computer, so their saved CLI copies list nowhere either.
     const notCloudMachineKeys = new Set<string>();
@@ -355,9 +355,11 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
       const gone = goneMachineKeys.has(machineKey.toLowerCase())
         || (told?.state === "deleted" && !box)
         || (told?.state !== "exists" && (cloudBoxes != null ? !box : !told && !connection && cloudLaneIndexFresh() && !laneComputer));
+      const knownState = box?.state ?? laneComputer?.state ?? null;
+      const resting = gone || (knownState != null && knownState !== "running");
       // A lane's own computer reads as ADE Cloud, asleep or awake, as the live
       // list names it; its connection keeps the lane name it was made with.
-      machineFacts.set(machineKey, { connection, gone, name: laneComputer ? ADE_CLOUD_NAME : box?.name ?? null, laneComputer: laneComputer != null });
+      machineFacts.set(machineKey, { connection, gone, resting, name: laneComputer ? ADE_CLOUD_NAME : box?.name ?? null, laneComputer: laneComputer != null });
     }
     const cloudTargets = new Map<string, string>();
     for (const [machineKey, facts] of machineFacts) {
@@ -399,7 +401,7 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
     // Each slice's lane colors from its saved chats, for the terminal pass below.
     const chatLaneColorsByMachineId = new Map<string, Map<string, SavedLaneColor>>();
     for (const [machineKey, machineRows] of byMachine) {
-      const { connection, gone, name, laneComputer } = machineFacts.get(machineKey)!;
+      const { connection, gone, resting, name, laneComputer } = machineFacts.get(machineKey)!;
       const rows = machineRows.filter((row) => {
         const owner = ownerByChatId.get(row.chatId);
         return owner ? owner.machineKey === machineKey : gone;
@@ -444,7 +446,7 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
         const name = row.laneId ? laneNow.get(row.laneId)?.trim() : null;
         return name && name !== row.laneName ? { ...row, laneName: name } : row;
       };
-      const sessions = rows.map((row) => savedChatSession(current(row), gone));
+      const sessions = rows.map((row) => savedChatSession(current(row), gone, resting));
       const retained = (previous?.sessions ?? []).filter((session) => !session.cloudSavedCopy && !rows.some((row) => row.chatId === session.id));
       // A deleted computer's lanes are only its chats: a lane none of them is on
       // any more (its chats were deleted) leaves, instead of staying for good.

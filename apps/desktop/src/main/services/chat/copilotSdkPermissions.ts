@@ -2,6 +2,13 @@ import type { PermissionRequestResult } from "@microsoft/copilot-sdk";
 import { asRecord as record, toOptionalString as text } from "../shared/utils";
 import { shellCommandIsReadOnly } from "./readOnlyShellCommand";
 import { QUESTION_DECLINED_MODEL_MESSAGE, QUESTION_UNANSWERED_MODEL_MESSAGE } from "../../../shared/pendingInputAnswers";
+import {
+  evaluateMcpToolApprovalPolicy,
+  evaluatePermissionPolicy,
+  type PermissionPolicyDecision,
+  type PermissionPolicyPlatform,
+} from "../../../shared/permissionPolicy";
+import type { AgentChatPermissionPolicy } from "../../../shared/types/chat";
 
 /**
  * Copilot's reply to its `ask_user` tool from one card answer. Copilot's
@@ -112,26 +119,27 @@ export function copilotParentDomainApproval(promptRequest: unknown): SessionAppr
 /**
  * The option label for a session approval, naming what it covers: Copilot's
  * `read`, `write` and `memory` rules cover every request of that kind for the
- * rest of the session, not only the one on the card.
+ * rest of the session, not only the one on the card. A Copilot session is the
+ * chat, so the label says "for this chat", as every card's chat-wide answer does.
  */
 export function copilotSessionApprovalLabel(approval: SessionApproval): string {
   // A parent-domain pattern reads without its default `https://`.
-  if (approval.domain) return `Allow ${approval.domain.replace(/^https:\/\//, "")} for this session`;
+  if (approval.domain) return `Allow ${approval.domain.replace(/^https:\/\//, "")} for this chat`;
   const rule = approval.approval;
   switch (rule?.kind) {
     case "commands":
-      return "Allow these commands for this session";
+      return "Allow these commands for this chat";
     case "write":
-      return "Allow all file edits for this session";
+      return "Allow all file edits for this chat";
     case "read":
-      return "Allow all file reads for this session";
+      return "Allow all file reads for this chat";
     case "memory":
-      return "Allow memory updates for this session";
+      return "Allow memory updates for this chat";
     case "mcp":
     case "custom-tool":
-      return rule.toolName ? `Allow ${rule.toolName} for this session` : "Allow for this session";
+      return rule.toolName ? `Allow ${rule.toolName} for this chat` : "Allow for this chat";
     default:
-      return "Allow for this session";
+      return "Allow for this chat";
   }
 }
 
@@ -152,4 +160,134 @@ export function copilotShellRequestReadsOnly(request: Record<string, unknown>, p
   if (request.kind !== "shell" || request.hasWriteFileRedirection === true) return false;
   if (!planMode && (request.readOnly === true || record(request.promptRequest)?.readOnly === true)) return true;
   return request.shellType === "powershell" && shellCommandIsReadOnly(request.fullCommandText, "powershell");
+}
+
+function isAbsoluteAnyPlatform(candidate: string): boolean {
+  return candidate.startsWith("/") || candidate.startsWith("\\\\") || /^[A-Za-z]:[\\/]/.test(candidate);
+}
+
+function copilotRequestPaths(request: Record<string, unknown>, prompt: Record<string, unknown> | null): string[] {
+  const paths: string[] = [];
+  const push = (value: unknown): void => {
+    const candidate = text(value);
+    if (candidate && !paths.includes(candidate)) paths.push(candidate);
+  };
+  const resolved = text(request.resolvedPath) ?? text(prompt?.resolvedPath);
+  if (resolved) push(resolved);
+  // Keep absolute fileName/path alongside resolvedPath so a symlink inside
+  // sandboxRoot pointing outside fails containment; drop a relative fileName
+  // when resolvedPath already gives its canonical location (no cwd is passed).
+  for (const raw of [request.fileName, request.path, prompt?.fileName, prompt?.path]) {
+    const candidate = text(raw);
+    if (!candidate) continue;
+    if (!resolved || isAbsoluteAnyPlatform(candidate)) push(candidate);
+  }
+  for (const list of [request.paths, prompt?.paths]) {
+    if (!Array.isArray(list)) continue;
+    for (const entry of list) push(entry);
+  }
+  for (const edits of [request.fileEdits, prompt?.fileEdits]) {
+    if (!Array.isArray(edits)) continue;
+    for (const entry of edits) {
+      const edit = record(entry);
+      push(record(edit?.before)?.path);
+      push(record(edit?.after)?.path);
+    }
+  }
+  return paths;
+}
+
+/**
+ * Evaluates a host `permissionPolicy` (pre-approved tools, auto-approved MCP
+ * servers, denied tools, and `sandboxRoot` file containment) for a Copilot
+ * permission request.
+ *
+ * Mirrors Claude's `canUseTool` rules:
+ * - Never passes `cwd` to `sandboxRoot`, so a shell command inside the lane
+ *   worktree is not silently allowed unless explicitly named in `allowedTools`.
+ * - Includes `resolvedPath` and `fileEdits` targets so symlink and rename
+ *   escapes cannot bypass `sandboxRoot`, and never auto-approves an explicit
+ *   `requestSandboxBypass` escalation.
+ * - For MCP requests without a tool name, delegates to
+ *   `evaluateMcpToolApprovalPolicy` so partial denies stay on the refusing side
+ *   and single-tool rules never over-allow the whole server.
+ * - For non-MCP requests carrying a `toolName` distinct from `kind`, evaluates
+ *   both names with deny-takes-precedence so `deniedTools: ["shell"]` cannot
+ *   be shadowed by a tool name like `"bash"`.
+ * - In `plan` mode, never turns a mutating request into `"allow"` (only reads
+ *   and DAEX-verified read-only shell commands may auto-approve).
+ */
+export function evaluateCopilotPermissionPolicy(
+  policy: AgentChatPermissionPolicy,
+  request: Record<string, unknown>,
+  prompt: Record<string, unknown> | null,
+  options: {
+    planMode?: boolean;
+    platform?: PermissionPolicyPlatform;
+    /** Real-filesystem path resolver (symlink-aware). Returns canonical path inside `sandboxRoot` or null on escape. */
+    resolvePath?: (sandboxRoot: string, candidate: string) => string | null;
+  } = {},
+): PermissionPolicyDecision {
+  const kind = text(request.kind) ?? text(prompt?.kind) ?? "tool";
+  const rawToolName = text(request.toolName) ?? text(prompt?.toolName) ?? null;
+  const rawPaths = copilotRequestPaths(request, prompt);
+  let effectivePolicy = policy;
+  let paths = rawPaths;
+  if (policy.sandboxRoot && options.resolvePath && rawPaths.length > 0) {
+    const resolved: string[] = [];
+    let escaped = false;
+    for (const candidate of rawPaths) {
+      const real = options.resolvePath(policy.sandboxRoot, candidate);
+      if (!real) {
+        escaped = true;
+        break;
+      }
+      resolved.push(real);
+    }
+    if (escaped) {
+      // Symlink or unresolvable target escapes sandboxRoot: drop sandboxRoot
+      // containment so only explicit allowedTools/deniedTools/fallback decide.
+      effectivePolicy = { ...policy, sandboxRoot: undefined };
+      paths = [];
+    } else {
+      paths = resolved;
+    }
+  }
+  const evalOne = (toolName: string, activePolicy: AgentChatPermissionPolicy = effectivePolicy): PermissionPolicyDecision =>
+    evaluatePermissionPolicy(activePolicy, {
+      toolName,
+      provider: "copilot",
+      paths,
+      ...(options.platform ? { platform: options.platform } : {}),
+    });
+
+  let decision: PermissionPolicyDecision;
+  if (kind === "mcp") {
+    const serverName = text(request.serverName) ?? text(prompt?.serverName);
+    decision = serverName
+      ? (rawToolName ? evalOne(`mcp:${serverName}:${rawToolName}`) : evaluateMcpToolApprovalPolicy(effectivePolicy, serverName, null))
+      : evalOne(rawToolName ?? "mcp");
+  } else if (rawToolName && rawToolName.toLowerCase() !== kind.toLowerCase()) {
+    // Evaluate explicit deny/allow rules across both `toolName` and `kind`
+    // without letting `fallback: "deny"` on the secondary alias reject a tool
+    // explicitly allowed under the primary name; apply `fallback` only when
+    // neither name matched an explicit rule.
+    const explicitPolicy: AgentChatPermissionPolicy = { ...effectivePolicy, fallback: "ask" };
+    const verdicts = [rawToolName, kind].map((name) => evalOne(name, explicitPolicy));
+    if (verdicts.includes("deny")) decision = "deny";
+    else if (verdicts.includes("allow")) decision = "allow";
+    else decision = effectivePolicy.fallback === "deny" ? "deny" : "ask";
+  } else {
+    decision = evalOne(rawToolName ?? kind);
+  }
+
+  if (decision === "allow" && (request.requestSandboxBypass === true || prompt?.requestSandboxBypass === true)) {
+    return "ask";
+  }
+  if (decision === "allow" && options.planMode) {
+    const readOnly = kind === "read" || copilotShellRequestReadsOnly(request, true);
+    if (!readOnly) return "ask";
+  }
+
+  return decision;
 }

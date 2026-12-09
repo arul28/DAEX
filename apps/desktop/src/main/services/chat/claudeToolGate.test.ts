@@ -1,14 +1,22 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 
 import {
+  CLAUDE_FILE_EDIT_TOOLS,
+  CLAUDE_NO_APPROVAL_TOOLS,
   CLAUDE_READ_ONLY_TOOLS,
   claudeBuiltInIsReadOnly,
   claudeToolAllowedInPlanMode,
   claudeToolCallAllowedInPlanMode,
   claudeToolCallAllowedInSideChat,
   claudeToolInputPaths,
+  claudeAllowRulesCoverTool,
   claudeToolNeedsApproval,
+  claudeToolNeedsHostAsk,
   normalizeToolNameForApproval,
+  readClaudeAllowRules,
 } from "./claudeToolGate";
 import { HOST_TOOL_APPROVAL_NAMES } from "../../../shared/__fixtures__/hostToolApprovalNames";
 
@@ -86,25 +94,69 @@ describe("claudeToolInputPaths", () => {
 });
 
 describe("claudeToolNeedsApproval", () => {
-  // ADE's pre-policy heuristic, kept verbatim because it is the behavior of
-  // every chat that supplies no permission policy.
-  it("never prompts under bypassPermissions or plan", () => {
-    for (const mode of ["bypassPermissions", "plan"]) {
-      expect(claudeToolNeedsApproval("Write", { file_path: "a" }, mode)).toBe(false);
-      expect(claudeToolNeedsApproval("Bash", { command: "ls" }, mode)).toBe(false);
+  // ADE's pre-policy rule: the behavior of every chat that supplies no
+  // permission policy.
+  // Built-ins outside the allowlist, plus a name no CLI has shipped yet.
+  const UNLISTED_TOOLS = [
+    "CronCreate", "CronDelete", "PushNotification", "RemoteTrigger", "Monitor",
+    "Workflow", "SendMessage", "EnterWorktree", "SomeFutureTool",
+  ];
+
+  it("asks for a tool not on the allowlist in Manual and Accept edits", () => {
+    for (const mode of ["default", "acceptEdits"]) {
+      for (const tool of UNLISTED_TOOLS) {
+        expect(claudeToolNeedsApproval(tool, {}, mode), `${tool} in ${mode}`).toBe(true);
+      }
     }
   });
 
-  it("prompts only for Bash under acceptEdits", () => {
-    expect(claudeToolNeedsApproval("Bash", {}, "acceptEdits")).toBe(true);
-    expect(claudeToolNeedsApproval("Write", {}, "acceptEdits")).toBe(false);
-    expect(claudeToolNeedsApproval("Edit", {}, "acceptEdits")).toBe(false);
+  it("never asks for an allowlisted tool in Manual or Accept edits", () => {
+    for (const mode of ["default", "acceptEdits"]) {
+      for (const tool of CLAUDE_NO_APPROVAL_TOOLS) {
+        expect(claudeToolNeedsApproval(tool, {}, mode), `${tool} in ${mode}`).toBe(false);
+      }
+    }
+    // The CLI's own spellings, not just the normalized keys.
+    for (const tool of ["TodoWrite", "TaskCreate", "ListMcpResourcesTool", "ListAgents", "CronList", "ExitPlanMode", "Agent", "Task", "ScheduleWakeup"]) {
+      expect(claudeToolNeedsApproval(tool, {}, "default"), tool).toBe(false);
+    }
   });
 
-  it("prompts for the mutating built-ins under default", () => {
-    for (const tool of ["Bash", "Write", "Edit", "NotebookEdit", "Agent"]) {
+  it("never asks under Bypass, whatever the tool", () => {
+    for (const tool of [...UNLISTED_TOOLS, "Bash", "PowerShell", "Write", "mcp__db__drop_table"]) {
+      expect(claudeToolNeedsApproval(tool, {}, "bypassPermissions"), tool).toBe(false);
+    }
+  });
+
+  it("leaves Plan mode to its own fence and Auto on the substring rule", () => {
+    for (const tool of [...UNLISTED_TOOLS, "Bash", "Write", "Edit"]) {
+      expect(claudeToolNeedsApproval(tool, {}, "plan"), tool).toBe(false);
+    }
+    for (const tool of ["Bash", "PowerShell", "Write", "Edit", "MultiEdit", "NotebookEdit", "Agent", "ListAgents"]) {
+      expect(claudeToolNeedsApproval(tool, {}, "auto"), tool).toBe(true);
+    }
+    for (const tool of ["CronCreate", "PushNotification", "Task", "SomeFutureTool"]) {
+      expect(claudeToolNeedsApproval(tool, {}, "auto"), tool).toBe(false);
+    }
+  });
+
+  it("runs the file-edit tools on their own under Accept edits, and asks for the shells", () => {
+    for (const tool of CLAUDE_FILE_EDIT_TOOLS) {
+      expect(claudeToolNeedsApproval(tool, {}, "acceptEdits"), tool).toBe(false);
+    }
+    expect(claudeToolNeedsApproval("MultiEdit", {}, "acceptEdits")).toBe(false);
+    expect(claudeToolNeedsApproval("Bash", {}, "acceptEdits")).toBe(true);
+  });
+
+  it("asks for the mutating built-ins under Manual", () => {
+    for (const tool of ["Bash", "Write", "Edit", "MultiEdit", "NotebookEdit"]) {
       expect(claudeToolNeedsApproval(tool, {}, "default")).toBe(true);
     }
+  });
+
+  it("matches the allowlist by exact name, never a substring", () => {
+    expect(claudeToolNeedsApproval("TodoWriteAndDeploy", {}, "default")).toBe(true);
+    expect(claudeToolNeedsApproval("mcp__srv__todowrite", {}, "default")).toBe(true);
   });
 
   it("never prompts for a read-only built-in in any mode", () => {
@@ -141,6 +193,57 @@ describe("claudeToolNeedsApproval", () => {
   it("asks for PowerShell as it does for Bash", () => {
     expect(claudeToolNeedsApproval("PowerShell", {}, "default")).toBe(true);
     expect(claudeToolNeedsApproval("PowerShell", {}, "acceptEdits")).toBe(true);
+  });
+});
+
+describe("claudeToolNeedsHostAsk", () => {
+  // The PreToolUse hook's question: the CLI runs most built-ins without ever
+  // calling `canUseTool` (measured on CLI 2.1.332), so DAEX must say "ask".
+  it("asks for an unlisted built-in in Manual and Accept edits only", () => {
+    for (const tool of ["CronCreate", "PushNotification", "SendMessage", "SomeFutureTool"]) {
+      expect(claudeToolNeedsHostAsk(tool, "default"), tool).toBe(true);
+      expect(claudeToolNeedsHostAsk(tool, "acceptEdits"), tool).toBe(true);
+      for (const mode of ["bypassPermissions", "plan", "auto"]) {
+        expect(claudeToolNeedsHostAsk(tool, mode), `${tool} in ${mode}`).toBe(false);
+      }
+    }
+  });
+
+  it("leaves allowlisted tools, shells, file edits and MCP tools to the CLI", () => {
+    // The CLI routes the last three through its own check and the user's allow
+    // rules; forcing an ask would card a read-only `ls`.
+    for (const tool of ["Read", "TodoWrite", "AskUserQuestion", "ExitPlanMode", "Agent", "ScheduleWakeup", "Bash", "PowerShell", "Write", "Edit", "mcp__db__drop_table"]) {
+      expect(claudeToolNeedsHostAsk(tool, "default"), tool).toBe(false);
+    }
+  });
+});
+
+describe("claude allow rules", () => {
+  it("covers a tool named bare or with (*), and nothing narrower", () => {
+    expect(claudeAllowRulesCoverTool(["PushNotification"], "PushNotification")).toBe(true);
+    expect(claudeAllowRulesCoverTool(["CronCreate(*)"], "CronCreate")).toBe(true);
+    expect(claudeAllowRulesCoverTool(["Agent(Explore)"], "Agent")).toBe(false);
+    expect(claudeAllowRulesCoverTool(["CronCreate()"], "CronCreate")).toBe(false);
+    expect(claudeAllowRulesCoverTool(["Push", "PushNotificationX", 42], "PushNotification")).toBe(false);
+  });
+
+  it("reads only the layers the chat loads, and skips a malformed file", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "daex-claude-rules-"));
+    try {
+      const configDir = path.join(root, "config");
+      const cwd = path.join(root, "lane");
+      fs.mkdirSync(configDir, { recursive: true });
+      fs.mkdirSync(path.join(cwd, ".claude"), { recursive: true });
+      fs.writeFileSync(path.join(configDir, "settings.json"), JSON.stringify({ permissions: { allow: ["CronCreate"] } }));
+      fs.writeFileSync(path.join(cwd, ".claude", "settings.json"), "{ not json");
+      fs.writeFileSync(path.join(cwd, ".claude", "settings.local.json"), JSON.stringify({ permissions: { allow: ["Monitor", 7] } }));
+      expect(await readClaudeAllowRules({ configDir, cwd, settingSources: ["user", "project", "local"] }))
+        .toEqual(["CronCreate", "Monitor"]);
+      // A chat that loads only the user layer: a project rule must not skip its card.
+      expect(await readClaudeAllowRules({ configDir, cwd, settingSources: ["user"] })).toEqual(["CronCreate"]);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 

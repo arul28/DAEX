@@ -111,7 +111,7 @@ func adeUsageCompact(_ value: Int) -> String {
 /// sub-cent amounts keep three decimals rather than collapsing to "$0.00".
 func adeUsageCost(_ value: Double) -> String {
   guard value.isFinite, value > 0 else { return "$0" }
-  if value >= 1_000 { return String(format: "$%.0f", value) }
+  if value >= 1_000 { return "$\(Int(value.rounded()).formatted(.number.grouping(.automatic)))" }
   if value >= 10 { return String(format: "$%.2f", value) }
   if value >= 0.01 { return String(format: "$%.2f", value) }
   return String(format: "$%.3f", value)

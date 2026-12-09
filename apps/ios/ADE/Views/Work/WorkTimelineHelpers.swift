@@ -740,10 +740,12 @@ func workChatIsStreaming(
   transcriptIndicatesActiveTurn: Bool,
   liveTurnActiveHint: Bool? = nil,
   transcriptLatestTurnEnded: Bool = false,
-  rowEndedAfterLatestTranscript: Bool = false
+  rowEndedAfterLatestTranscript: Bool = false,
+  optimisticSendInFlight: Bool = false
 ) -> Bool {
   guard isLive else { return false }
   if sessionStatus == "ended" { return false }
+  if optimisticSendInFlight { return true }
   if rowEndedAfterLatestTranscript { return false }
   if liveTurnActiveHint == false { return false }
   if transcriptIndicatesActiveTurn { return true }
@@ -2561,6 +2563,11 @@ private func workTurnFoldRow(for entry: WorkTimelineEntry) -> WorkTurnFoldFacts 
     if card.kind == "notice" {
       return WorkTurnFoldFacts(role: workTurnFoldNoticeRole(card), turnId: turnId, trivial: false)
     }
+    if card.kind == "contextCompact", workContextCompactCardFailedLoudly(card.body) {
+      // Desktop keeps a failed compaction too: the chat's row keeps saying
+      // "Compaction failed" after the turn, so the thread shows it, with Retry.
+      return WorkTurnFoldFacts(role: .keep, turnId: turnId, trivial: false)
+    }
     let role: WorkTurnFoldRole = workTurnFoldHistoryEventKinds.contains(card.kind) ? .history : .keep
     return WorkTurnFoldFacts(role: role, turnId: turnId, trivial: trivial)
   case .backgroundJob(let job):
@@ -2577,6 +2584,12 @@ private func workTurnFoldRow(for entry: WorkTimelineEntry) -> WorkTurnFoldFacts 
        .pendingQuestion, .pendingPermission, .pendingPlanApproval, .pendingModelSelection:
     return WorkTurnFoldFacts(role: .keep, turnId: turnId, trivial: false)
   }
+}
+
+/// A compaction that failed for a reason the person should see (not a quiet end).
+private func workContextCompactCardFailedLoudly(_ body: String?) -> Bool {
+  guard let body, workCompactSummaryField(body, "state") == "failed" else { return false }
+  return !workCompactionEndIsQuiet(workCompactSummaryField(body, "failReason"))
 }
 
 /// Distinct subagents a row shows (desktop `subagentIdentity`).
@@ -3762,8 +3775,15 @@ func workLocalEchoDedupeKey(text: String, attachments: [AgentChatFileRef]?) -> S
 func buildWorkCommandCards(from transcript: [WorkChatEnvelope]) -> [WorkCommandCardModel] {
   var byId: [String: WorkCommandCardModel] = [:]
   var order: [String] = []
+  var hiddenLedgerItemIds: Set<String> = []
   for envelope in transcript {
     guard case .command(let command, let cwd, let output, let status, let itemId, let exitCode, let durationMs, let turnId) = envelope.event else {
+      continue
+    }
+    if hiddenLedgerItemIds.contains(itemId) || isQuietAgentLedgerCommand(command) {
+      hiddenLedgerItemIds.insert(itemId)
+      byId.removeValue(forKey: itemId)
+      order.removeAll { $0 == itemId }
       continue
     }
     if byId[itemId] == nil { order.append(itemId) }
@@ -3894,14 +3914,61 @@ func buildWorkEventCards(
   // them (desktop `dropTodoRowsCoveredByPlan`).
   var todoCardIdsByTurn: [String: [String]] = [:]
   let terminalDoneTurnIds = workTerminalDoneTurnIds(from: transcript)
-  let recoveredCodexTurnIds = Set(transcript.compactMap { envelope -> String? in
-    guard case .codexTurnRecovery(_, let receipt, let turnId) = envelope.event,
-          receipt.state.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "recovered"
-    else {
-      return nil
+  // A turn-health card an action already settled (`recovered`) gives way to
+  // its receipt; a card the turn raised after that (Keep waiting, then quiet
+  // again) is a new one and stays.
+  var lastRecoveredIndexByTurn: [String: Int] = [:]
+  // An open card (a question or an approval) after a quiet card of its turn:
+  // the agent is not stuck, so a quiet card nobody acted on goes and its
+  // Restart cannot end a turn that only waits on the person (desktop
+  // `dropUnansweredQuietCard`). An action under way or done keeps it; one
+  // whose latest receipt failed does not.
+  var lastOpenCardIndexByTurn: [String: Int] = [:]
+  var openItemsByTurn: [String: [(itemId: String, index: Int)]] = [:]
+  var resolvedIndexByItemId: [String: Int] = [:]
+  var latestRecoveryByTurn: [String: (index: Int, failed: Bool)] = [:]
+  // The chat's one live Resume offer (`turn_resumable`): a newer offer
+  // replaces it, a withdrawal ends it.
+  var liveResumableTurnId: String? = nil
+  // A resume under way or failed keeps its card (busy, or with the reason)
+  // after the host withdrew the offer, as desktop does.
+  var resumeProgressByTurn: [String: String] = [:]
+  for (index, envelope) in transcript.enumerated() {
+    if case .codexTurnRecovery(_, let receipt, let turnId) = envelope.event,
+       receipt.action == "resume_turn",
+       let turnId = normalizedWorkTurnId(turnId) {
+      resumeProgressByTurn[turnId] = receipt.state.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
-    return normalizedWorkTurnId(turnId)
-  })
+    if case .codexTurnRecovery(_, let receipt, let turnId) = envelope.event,
+       receipt.state.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "recovered",
+       let turnId = normalizedWorkTurnId(turnId) {
+      lastRecoveredIndexByTurn[turnId] = index
+    }
+    if case .codexTurnRecovery(_, let receipt, let turnId) = envelope.event,
+       let turnId = normalizedWorkTurnId(turnId) {
+      latestRecoveryByTurn[turnId] = (index, receipt.state.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "failed")
+    }
+    switch envelope.event {
+    case .approvalRequest(_, _, let itemId, let turnId), .structuredQuestion(_, _, let itemId, let turnId):
+      if let turnId = normalizedWorkTurnId(turnId) {
+        lastOpenCardIndexByTurn[turnId] = index
+        openItemsByTurn[turnId, default: []].append((itemId, index))
+      }
+    case .pendingInputResolved(let itemId, _, _):
+      if resolvedIndexByItemId[itemId] == nil { resolvedIndexByItemId[itemId] = index }
+    default:
+      break
+    }
+    if case .codexTurnStalled(_, let recoveryOptions, let turnId, _, let context) = envelope.event,
+       context.resumableReason != nil,
+       let turnId = normalizedWorkTurnId(turnId) {
+      if !recoveryOptions.isEmpty {
+        liveResumableTurnId = turnId
+      } else if liveResumableTurnId == turnId {
+        liveResumableTurnId = nil
+      }
+    }
+  }
   // Join `pending_input_resolved` events onto the question / plan / approval
   // card they resolve so those cards can show the outcome inline. Any resolved
   // itemId that lands on such a card gets its standalone "Input resolved" ribbon
@@ -3923,7 +3990,7 @@ func buildWorkEventCards(
   // `chatTranscriptRows.ts`): a provider that reports the same failure twice
   // draws it once. Errors with no turn are never merged.
   var errorKeysByTurn = Set<String>()
-  for envelope in transcript {
+  for (envelopeIndex, envelope) in transcript.enumerated() {
     if case .error(let message, let detail, let category, let turnId, let title, let nextAction) = envelope.event,
        let turnKey = normalizedWorkTurnId(turnId) {
       let key = [
@@ -3964,10 +4031,24 @@ func buildWorkEventCards(
         continue
       }
     }
-    if case .codexTurnStalled(_, _, let turnId, _, _) = envelope.event,
-       let turnId = normalizedWorkTurnId(turnId),
-       recoveredCodexTurnIds.contains(turnId) {
-      continue
+    if case .codexTurnStalled(_, _, let turnId, _, let context) = envelope.event,
+       let turnId = normalizedWorkTurnId(turnId) {
+      if let recoveredAt = lastRecoveredIndexByTurn[turnId], recoveredAt > envelopeIndex { continue }
+      if context.resumableReason == nil,
+         let openAt = lastOpenCardIndexByTurn[turnId], openAt > envelopeIndex {
+        let latest = latestRecoveryByTurn[turnId]
+        let unacted = latest.map { $0.index < envelopeIndex } ?? true
+        // A failed restart: before the open card came, or while a question of
+        // the turn was open at that moment (its receipt stays as its own row).
+        let failedWhileWaiting = latest.map { failure in
+          failure.failed && (failure.index < openAt || (openItemsByTurn[turnId] ?? []).contains { item in
+            item.index < failure.index && (resolvedIndexByItemId[item.itemId].map { $0 > failure.index } ?? true)
+          })
+        } ?? false
+        if unacted || failedWhileWaiting { continue }
+      }
+      if context.resumableReason != nil, turnId != liveResumableTurnId,
+         resumeProgressByTurn[turnId] != "recovering", resumeProgressByTurn[turnId] != "failed" { continue }
     }
     guard var card = eventCard(
       for: envelope,
@@ -3975,6 +4056,12 @@ func buildWorkEventCards(
       signInRecovered: signInRecoveredIds.contains(envelope.id)
     ) else { continue }
     card.turnId = card.turnId ?? workTurnId(for: envelope.event)
+    if card.kind == "codexRecovery", card.recoveryContext?.resumableReason == nil,
+       let turnId = normalizedWorkTurnId(card.recoveryTurnId) {
+      // Its own turn's end, from this transcript; a subagent's turn never
+      // ends here, so its mirrored card keeps its actions.
+      card.recoveryTurnEnded = terminalDoneTurnIds.contains(turnId)
+    }
     if let existing = byId[card.id], let merged = mergedWorkEventCard(existing, with: card) {
       var merged = merged
       merged.turnId = merged.turnId ?? card.turnId ?? existing.turnId
@@ -4007,6 +4094,7 @@ func buildWorkEventCards(
       break
     }
   }
+  workAttachTurnRecoveryProgress(order: &order, byId: &byId)
   var cards = foldingWorkDiagnosticCards(order.compactMap { byId[$0] })
   // The chat's ONE task list sits where the list last changed (desktop
   // `upsertTaskListRow` re-appends it at each plan or todo update), not at
@@ -5311,7 +5399,7 @@ func eventCard(
         return WorkEventCardModel(
           id: envelope.id,
           kind: "notice",
-          title: "\(name) signed in again",
+          title: "\(name) signed in",
           icon: "checkmark.circle",
           tint: .success,
           timestamp: envelope.timestamp,
@@ -5325,11 +5413,11 @@ func eventCard(
         id: envelope.id,
         kind: "error",
         // The card below fixes it: a sign-in on the computer, or on ADE Cloud the account's Claude pass.
-        title: "\(name) couldn't sign in",
+        title: "\(name) isn't signed in",
         icon: "person.crop.circle.badge.exclamationmark",
         tint: .warning,
         timestamp: envelope.timestamp,
-        body: "Fix the sign-in below, and your message sends again.",
+        body: "Sign in below, and your message sends.",
         bullets: [],
         metadata: [],
         technicalDetail: detail ?? message,
@@ -5436,7 +5524,9 @@ func eventCard(
       )
     case .codexTurnStalled(let message, let recoveryOptions, let turnId, let sourceSessionId, let context):
       return WorkEventCardModel(
-        id: "turn-health:\(envelope.sessionId):\(turnId ?? "unknown")",
+        id: context.resumableReason != nil
+          ? "turn-resumable:\(envelope.sessionId):\(turnId ?? "unknown")"
+          : "turn-health:\(envelope.sessionId):\(turnId ?? "unknown")",
         kind: "codexRecovery",
         title: "Recovery",
         icon: "exclamationmark.triangle",
@@ -5458,11 +5548,7 @@ func eventCard(
       return WorkEventCardModel(
         id: "codex-recovery-receipt:\(envelope.sessionId):\(turnId ?? "unknown")",
         kind: "codexRecoveryReceipt",
-        title: normalizedState == "recovered"
-          ? "\(providerName) connection recovered"
-          : normalizedState == "failed"
-            ? "\(providerName) recovery failed"
-            : "Recovering \(providerName) connection",
+        title: workTurnRecoveryReceiptTitle(action: receipt.action, state: normalizedState, providerName: providerName),
         icon: normalizedState == "recovered"
           ? "checkmark.circle.fill"
           : normalizedState == "failed"
@@ -5858,6 +5944,55 @@ func workClaudeGoal(
     }
   }
   return current
+}
+
+/// The receipt a turn-health action leaves (desktop `TurnHealthCard`).
+func workTurnRecoveryReceiptTitle(action: String, state: String, providerName: String) -> String {
+  if state == "failed" { return "\(providerName) recovery failed" }
+  if state != "recovered" {
+    switch action {
+    case "resume_turn": return WorkAgentCardLabels.healthResuming
+    case "nudge", "steer": return WorkAgentCardLabels.healthNudging
+    case "retry_same_runtime", "interrupt_retry_same_thread": return WorkAgentCardLabels.healthRetrying
+    default: return WorkAgentCardLabels.restarting
+    }
+  }
+  switch action {
+  case "resume_turn": return "Resumed"
+  case "wait": return "Kept waiting"
+  case "nudge", "steer": return "Nudge sent"
+  case "retry_same_runtime", "interrupt_retry_same_thread": return "Retried in this thread"
+  default: return "Restarted \(providerName)"
+  }
+}
+
+/// A turn-health card shows the progress of the action taken on it in place
+/// ("Restarting…", or why it failed), as desktop's `turn_health_card` row
+/// does; only a finished action keeps a receipt row of its own.
+func workAttachTurnRecoveryProgress(order: inout [String], byId: inout [String: WorkEventCardModel]) {
+  var attached = Set<String>()
+  for id in order {
+    guard let receiptCard = byId[id],
+          receiptCard.kind == "codexRecoveryReceipt",
+          var receipt = receiptCard.recoveryReceipt,
+          let turnId = normalizedWorkTurnId(receiptCard.recoveryTurnId) else { continue }
+    let state = receipt.state.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard state == "recovering" || state == "failed" else { continue }
+    let resume = receipt.action == "resume_turn"
+    guard let cardId = order.last(where: { candidate in
+      guard let card = byId[candidate],
+            card.kind == "codexRecovery",
+            normalizedWorkTurnId(card.recoveryTurnId) == turnId else { return false }
+      return (card.recoveryContext?.resumableReason != nil) == resume
+    }), var card = byId[cardId] else { continue }
+    receipt.message = receiptCard.body
+    card.recoveryReceipt = receipt
+    byId[cardId] = card
+    attached.insert(id)
+  }
+  guard !attached.isEmpty else { return }
+  order.removeAll { attached.contains($0) }
+  for id in attached { byId[id] = nil }
 }
 
 func normalizedWorkTurnId(_ turnId: String?) -> String? {

@@ -1560,12 +1560,11 @@ describe("createAgentChatService", () => {
     });
 
     /**
-     * A restart wipes the in-memory staging, and the resumed chat may or may
-     * not land on the same provider thread. Re-sending ~21 KB once after a
-     * restart is the cheap side of that bet; leaving a thread believing it was
-     * told its own doctrine is not.
+     * The staging is saved with the chat, so a restarted brain that resumes
+     * the SAME provider thread knows the thread already holds the prefix.
+     * Re-sending it there doubled a live CTO thread's context in one turn.
      */
-    it("re-stages the CTO's immutable prefix on a resume after a restart", async () => {
+    it("keeps the CTO's immutable prefix off the same thread after a restart", async () => {
       const send = mockClaudeCtoSdk();
       const { db, ctoStateService, ctoMemoryService } = await createCtoServices();
       const { service } = createService({ ctoStateService, ctoMemoryService });
@@ -1591,8 +1590,9 @@ describe("createAgentChatService", () => {
       send.mockClear();
       await resumed.runSessionTurn({ sessionId: session.id, text: "After the restart.", timeoutMs: 15_000 });
       const afterResume = String(send.mock.calls.at(-1)?.[0] ?? "");
-      expect(afterResume).toContain("CTO Runtime Identity");
-      expect(afterResume).toContain("CTO Context");
+      expect(afterResume).toContain("After the restart.");
+      expect(afterResume).not.toContain("CTO Runtime Identity");
+      expect(afterResume).not.toContain("CTO Context");
 
       resumed.forceDisposeAll();
       db.close();

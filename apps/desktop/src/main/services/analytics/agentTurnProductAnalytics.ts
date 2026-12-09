@@ -11,7 +11,8 @@ import type { MacDesktopAnalyticsProperties } from "../macDesktop/macDesktopServ
 import type { ProductAnalyticsService } from "./productAnalyticsService";
 import { derivedEventId } from "./analyticsEventId";
 import { detectInstallSource } from "./installSource";
-import { isFreeModelId } from "../../../shared/freeModels";
+import { freeModelEntry, isFreeModelId } from "../../../shared/freeModels";
+import { ADE_FREE_MODELS_SOURCE_ID, ADE_FREE_OPENCODE_PROVIDER_ID } from "../../../shared/adeFreeModels";
 import { isRestartResumeScheduleId } from "../../../shared/chatScheduledWork";
 import type { AgentChatEventMetadata } from "../../../shared/types/chat";
 import { turnErrorCategoryKind, type TurnFailureKind } from "../chat/turnFailure";
@@ -177,7 +178,7 @@ export function captureChatCompactionAnalytics(args: {
   event: {
     sessionId: string;
     action: "compaction" | "compact_first";
-    outcome: "completed" | "failed";
+    outcome: "completed" | "failed" | "cancelled";
     mode: "manual" | "automatic";
     provider: string;
   };
@@ -477,6 +478,53 @@ export const TURN_TRIGGERS = ["user", "restart_resume", "scheduled_wake", "autom
 export type TurnTrigger = (typeof TURN_TRIGGERS)[number];
 
 /**
+ * Closed upstream bucket for multi-source harnesses (OpenCode) on `$ai_generation`,
+ * so failures and usage separate DAEX Free Models (ad-supported Gravity), OpenCode
+ * Zen free tier, OpenCode Go plan, OpenCode Zen paid, and BYO/other OpenCode keys.
+ */
+export const AI_PROVIDER_SOURCES = [
+  "daex_free",
+  "opencode_zen_free",
+  "opencode_go",
+  "opencode_zen",
+  "byo",
+] as const;
+export type AiProviderSource = (typeof AI_PROVIDER_SOURCES)[number];
+
+/**
+ * Classifies an OpenCode turn's upstream source from its provider and model id.
+ * Handles both registry ids (`opencode/<provider>/<model>`) and OpenCode's own
+ * `<provider>/<model>` wire format. Returns null for non-OpenCode providers or
+ * missing model ids.
+ */
+export function openCodeProviderSource(provider: string, model: string | null | undefined): AiProviderSource | null {
+  if (provider.trim().toLowerCase() !== "opencode") return null;
+  const id = model?.trim();
+  if (!id) return null;
+
+  const hasRegistryPrefix = id.startsWith("opencode/") && id.indexOf("/", "opencode/".length) > "opencode/".length;
+  const rest = hasRegistryPrefix ? id.slice("opencode/".length) : id;
+  const slash = rest.indexOf("/");
+  const openCodeProviderId = slash > 0 && slash < rest.length - 1 ? rest.slice(0, slash) : null;
+  const openCodeModelId = openCodeProviderId ? rest.slice(slash + 1) : null;
+
+  const free = freeModelEntry(
+    openCodeProviderId && openCodeModelId
+      ? { id, openCodeProviderId, openCodeModelId }
+      : { id },
+  );
+  if (free?.source === ADE_FREE_MODELS_SOURCE_ID) return "daex_free";
+  if (free?.source === "opencode-zen") return "opencode_zen_free";
+
+  const bucket = openCodeProviderId?.toLowerCase() ?? null;
+  if (!bucket) return null;
+  if (bucket === ADE_FREE_OPENCODE_PROVIDER_ID) return "daex_free";
+  if (bucket === "opencode-go") return "opencode_go";
+  if (bucket === "opencode") return "opencode_zen";
+  return "byo";
+}
+
+/**
  * The trigger of the turn a `user_message` starts, from its host-set metadata.
  * `personAuthored` is the chat service's own reading of the same metadata
  * (`isPersonAuthoredUserMessage`).
@@ -534,6 +582,7 @@ export function captureAgentTurnSettledAnalytics(args: {
       durationMs: event.durationMs ?? null,
       errorKind: event.status === "failed" ? failedTurnKind(event) : null,
       trigger,
+      providerSource: openCodeProviderSource(event.provider, event.model),
     },
   });
 
