@@ -144,6 +144,7 @@ export async function showWorkToolSurfaceLocally(
     chatSessionId,
     laneId,
     auto: false,
+    byPerson: true,
     requestedAt: new Date(nowMs()).toISOString(),
     targetClientId: null,
   };
