@@ -561,15 +561,29 @@ describe("cross-scope chat wakes", () => {
       spawnCompletion: expect.objectContaining({ childMachineName: "Cloud Box" }),
     }));
 
-    // A child with its own wake token (a scout ask the moved parent made from
-    // here) still sends that token, never the move's: the destination knows the
-    // ask by it and would refuse, and drop, the move token for it.
+    // A child the moved parent started on the source machine after the move (a
+    // scout ask) has its own token there, but the source names the moved parent
+    // by the move and sends the move's token: the destination, which knows that
+    // child by its own token, accepts the move token from the grant's machine
+    // instead of refusing and dropping the answer.
+    destAfter.service.recordRemoteChild({
+      parentChatSessionId: "moved-parent-dest",
+      parentScope: null,
+      childSessionId: "child-own-token",
+      machineKey: "cloud-source",
+      machineName: "Cloud Box",
+      wakeToken: "ask-tok-9",
+    });
     rememberChildWakeToken("child-own-token", "ask-tok-9");
     expect(source.service.router.route(wake(foreignTarget, "turn-ask-1", "child-own-token"))).toBe(true);
     await source.service.pump();
     expect(sourceDelivered).toHaveLength(2);
-    expect(sourceDelivered[1]?.machineKey).toBe("dest-box");
-    expect((sourceDelivered[1]?.payload as { wakeToken?: string }).wakeToken).toBe("ask-tok-9");
+    expect((sourceDelivered[1]?.payload as { wakeToken?: string }).wakeToken).toBe("move-tok-123");
+    expect(destProject.chats.deliverExternalChildCompletion).toHaveBeenCalledTimes(2);
+    expect(destProject.chats.deliverExternalChildCompletion).toHaveBeenLastCalledWith(expect.objectContaining({
+      parentSessionId: "moved-parent-dest",
+      childSessionId: "child-own-token",
+    }));
 
     // A token matching no grant is held, not delivered: it may be the moved
     // parent's own new remote child whose create has not returned yet.
@@ -579,7 +593,7 @@ describe("cross-scope chat wakes", () => {
       wake: (({ parentSessionId: _p, childProjectRoot: _r, ...rest }) => rest)(wake(foreignTarget, "turn-forged", "child-other")),
     };
     await expect(destAfter.service.acceptRemoteWake(forgedPayload)).resolves.toBe("pending");
-    expect(destProject.chats.deliverExternalChildCompletion).toHaveBeenCalledTimes(1);
+    expect(destProject.chats.deliverExternalChildCompletion).toHaveBeenCalledTimes(2);
   });
 
   it("hands undelivered waking remote outbox entries to the account queue before rest, keeps non-cloud targets for rest-wake retry, and drains origin:wake on the receiver", async () => {

@@ -564,7 +564,14 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       // runs out with the sender's 24 h limit.
       return "pending";
     }
-    if (!wake || !child || !wakeToken || !tokensMatch(child.wakeToken, wakeToken)) {
+    // A child of a parent that moved here may report with the move's forwarding
+    // token instead of its own (its machine names the moved parent that way):
+    // a grant from that same machine vouches for it.
+    const tokenOk = Boolean(child && wakeToken && (tokensMatch(child.wakeToken, wakeToken)
+      || movedParentGrants.some((grant) => grant.parentChatSessionId === parentChatSessionId
+        && grant.sourceMachineKey === child.machineKey
+        && tokensMatch(grant.wakeToken, wakeToken))));
+    if (!wake || !child || !wakeToken || !tokenOk) {
       logger?.warn("cross_scope_chats.remote_wake_refused", {
         parentChatSessionId,
         childSessionId: wake?.childSessionId ?? null,
@@ -655,7 +662,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     if (!deps.deliverRemote) return "failed";
     // No token yet: the create that brings it may not have returned here, while
     // the child's first turn already ended. Try again later.
-    const token = childWakeToken(entry.wake.childSessionId) ?? forwardedParentWakeToken(entry.wake.parentSessionId);
+    const token = forwardedParentWakeToken(entry.wake.parentSessionId) ?? childWakeToken(entry.wake.childSessionId);
     if (!token) return "pending";
     return await deps.deliverRemote(entry.target.machineKey, {
       parentChatSessionId: entry.target.parentChatSessionId,
@@ -856,7 +863,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
         remaining += 1;
         continue;
       }
-      const token = childWakeToken(entry.wake.childSessionId) ?? forwardedParentWakeToken(entry.wake.parentSessionId);
+      const token = forwardedParentWakeToken(entry.wake.parentSessionId) ?? childWakeToken(entry.wake.childSessionId);
       if (!token) {
         remaining += 1;
         continue;
@@ -902,14 +909,15 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
   };
 
   /**
-   * Earliest retry timestamp among undelivered waking remote outbox entries
-   * (non-cloud targets like an offline laptop, or entries that could not yet
-   * be handed off to the account queue). Null when none remain.
+   * Earliest retry timestamp among undelivered waking outbox entries: remote
+   * ones (non-cloud targets like an offline laptop, or entries that could not
+   * yet be handed off to the account queue) and local ones past the awake hold
+   * (`LOCAL_DELIVERY_HOLD_MS`), so a computer that sleeps still wakes to retry
+   * them. Null when none remain.
    */
   const nextRemoteRetryAt = (): number | null => {
     let earliest: number | null = null;
     for (const entry of outbox) {
-      if (entry.target.kind !== "remote") continue;
       if (entry.wake.spawnKind === "peer" || entry.wake.routeQuietly === true) continue;
       if (now() - entry.firstQueuedAt >= GIVE_UP_AFTER_MS) continue;
       if (earliest == null || entry.nextAttemptAt < earliest) earliest = entry.nextAttemptAt;
