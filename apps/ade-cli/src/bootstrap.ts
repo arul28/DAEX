@@ -167,6 +167,7 @@ import { createCtoStateService } from "../../desktop/src/main/services/cto/ctoSt
 import { createCtoMemoryService } from "../../desktop/src/main/services/cto/ctoMemoryService";
 import { createCtoAccountCopyService, type CtoAccountCopyService } from "../../desktop/src/main/services/cto/ctoAccountCopyService";
 import { reportCtoHomeMove, reportCtoMessageReaction, reportScoutAsk } from "../../desktop/src/main/services/analytics/ctoHomeProductAnalytics";
+import { reportToolHold } from "../../desktop/src/main/services/analytics/toolHoldProductAnalytics";
 import { reportCtoWorkAutoClosed } from "../../desktop/src/main/services/analytics/ctoLearningProductAnalytics";
 import { accountRepoScopeKey } from "../../desktop/src/shared/accountSettingsScope";
 import type { RepositoryKeys } from "../../desktop/src/shared/repositoryAliases";
@@ -354,6 +355,8 @@ import {
   type WorkToolsStateService,
 } from "./services/workTools/workToolsStateService";
 import { createWorkToolShowRequests } from "./services/workTools/workToolShowRequests";
+import { joinMachineToolHolds, type ToolHolds } from "./services/workTools/toolHolds";
+import { supportsActiveTurnDispatchMode, type AgentChatProvider } from "../../desktop/src/shared/types/chat";
 import { devServerRegistry } from "../../desktop/src/main/services/devServers/devServerRegistry";
 import { createDevServerWatcher } from "../../desktop/src/main/services/devServers/devServerWatcher";
 import { stopChatDevServer } from "../../desktop/src/main/services/devServers/devServerStop";
@@ -2204,8 +2207,23 @@ export async function createAdeRuntime(args: {
     // browser's prompt, and detaching a chat that never attached is a no-op.
     // The attach service is built further down; hence the holder.
     let userBrowserAttachServiceForRelease: UserBrowserAttachService | null = null;
+    // Its tools in a person's hands go back too: nobody is left to hand them back for.
+    let toolHoldsForRelease: ToolHolds | null = null;
     const releaseChatBrowser = (chatSessionId: string): void => {
       chatBrowserLifecycleHolder.current?.(chatSessionId, "ended");
+      // Its tool holds end quietly (nothing writes into a chat that ended), but an
+      // agent's hand-off raised the chat's hand: lower it, a database write only.
+      const releasedHolds = toolHoldsForRelease?.release({ chatSessionId, cause: "chat-gone" }) ?? [];
+      if (releasedHolds.some((ended) => ended.hold.origin === "agent")) {
+        try {
+          sessionService.clearAttentionRequest(chatSessionId);
+        } catch (error) {
+          logger.warn("tool_holds.attention_clear_failed", {
+            chatSessionId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
       const attachService = userBrowserAttachServiceForRelease;
       if (!attachService) return;
       void Promise.resolve()
@@ -3248,8 +3266,72 @@ export async function createAdeRuntime(args: {
       });
       teardown.push(() => unsubscribeToolHolds());
     }
+    // Take over and hand back: the brain's one copy of which chat's tool is in
+    // a person's hands. The RPC server refuses agent actions on a held tool;
+    // the chat sees a card, its hand goes up for an agent's hand-off, and the
+    // agent hears the hand back without a turn being started for it.
+    const machineToolHolds = joinMachineToolHolds(() => ({
+        agentChat: agentChatService,
+        requestAttention: (request) => {
+          if (runtimeForCtoActions) requestSessionAttentionForRuntime(runtimeForCtoActions, request);
+          else sessionService.requestAttention(request.sessionId, request.message);
+        },
+        clearAttention: (sessionId) => {
+          sessionService.clearAttentionRequest(sessionId);
+        },
+        takesNotesMidTurn: (provider) => supportsActiveTurnDispatchMode(provider as AgentChatProvider, "inline"),
+        publish: (event) => pushEvent("runtime", event),
+        recordUsage: (fact) => reportToolHold(productAnalyticsService, fact),
+      }), logger);
+    teardown.push(() => machineToolHolds.leave());
+    const toolHolds = machineToolHolds.holds;
+    toolHoldsForRelease = toolHolds;
+    if (macDesktopService) {
+      // The lane's screen went away: there is nothing left of it to hand back.
+      const unsubscribeScreenHolds = macDesktopService.subscribe((event) => {
+        if (event.type !== "display-destroyed" || !event.laneId) return;
+        for (const hold of toolHolds.list({ laneId: event.laneId })) {
+          if (hold.kind === "screen") toolHolds.release({ chatSessionId: hold.chatSessionId, kind: "screen", cause: "tool-gone" });
+        }
+      });
+      teardown.push(() => unsubscribeScreenHolds());
+    }
     const workToolsStateService = createWorkToolsStateService({
       projectRoot,
+      toolHolds,
+      // A hand-off names a tool the chat has open: the lane's screen, or a
+      // screen or device lease it holds. A host without the service can't tell.
+      toolOpenForHandoff: async ({ kind, chatSessionId, laneId }) => {
+        // The chat uses this tool on another machine (`daex devices use …@<machine>`,
+        // or the DAEX Cloud iPhone): this brain can't see it, so it can't refuse.
+        if (cloudPhoneHolder()?.chatSessionId === chatSessionId && kind === "ios") return true;
+        try {
+          // The browser is always this machine's; a stored choice is another machine or the cloud ("here" clears it).
+          const choice = kind === "browser"
+            ? null
+            : agentChatServiceHolder.current?.getDeviceSources({ sessionId: chatSessionId }).sources[kind] ?? null;
+          if (choice) return null;
+        } catch {
+          // Not a chat with a device choice (an agent CLI): its tools are this machine's.
+        }
+        if (kind === "screen") {
+          if (!macDesktopService) return null;
+          return macDesktopService.hasDisplaySync(laneId) || macDesktopService.agentLeaseHolders().includes(chatSessionId);
+        }
+        if (kind === "android") {
+          if (!androidEmulatorService || !laneId) return null;
+          const state = (await androidEmulatorService.getStatus({ laneId })).lane?.state ?? "none";
+          return state === "booted" || state === "starting"
+            || androidEmulatorService.deviceLeaseHoldingChats().some((lease) => lease.chat === chatSessionId);
+        }
+        if (kind === "ios") {
+          if (!iosSimulatorService) return null;
+          const status = await iosSimulatorService.getStatus({ laneId, chatSessionId });
+          return /booted/i.test(status.activeDevice?.state ?? "")
+            || iosSimulatorService.deviceLeaseHoldingChats().some((lease) => lease.chat === chatSessionId);
+        }
+        return null;
+      },
       // Deliberately `getStatusForRuntime`, not `getStatus`: the aggregator
       // needs the project-scoped, read-only projection, not one chat's view.
       getBrowserStatus: builtInBrowserBridge

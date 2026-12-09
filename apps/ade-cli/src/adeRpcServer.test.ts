@@ -10,6 +10,8 @@ import {
 } from "./adeRpcServer";
 import { JsonRpcErrorCode } from "./jsonrpc";
 import { USER_BROWSER_ROUTE_PARAM } from "./services/builtInBrowser/userBrowserRouting";
+import { createToolHolds } from "./services/workTools/toolHolds";
+import { createWorkToolsStateService } from "./services/workTools/workToolsStateService";
 import { getSessionInputOrigin } from "../../desktop/src/main/services/chat/sessionInputOrigins";
 import { noteExternalChatTurn } from "../../desktop/src/main/services/chat/externalChats";
 
@@ -3407,6 +3409,113 @@ describe("adeRpcServer", () => {
     });
     expect(humanShow?.isError).toBeUndefined();
     expect(show).toHaveBeenLastCalledWith({ surface: "browser", chatSessionId: "chat-b" });
+  });
+
+  it("refuses every agent's actions on a tool the person holds, until the hand back", async () => {
+    const fixture = createRuntime();
+    fixture.runtime.sessionService.get.mockImplementation((sessionId: string) => (
+      sessionId === "chat-a" || sessionId === "chat-b" ? { id: sessionId, laneId: "lane-a" } : null
+    ));
+    const tap = vi.fn(async () => ({ ok: true }));
+    const getStatus = vi.fn(async () => ({ supported: true }));
+    fixture.runtime.iosSimulatorService = { tap, getStatus };
+    const navigate = vi.fn(async (args: unknown) => args);
+    fixture.runtime.builtInBrowserService = { navigate };
+    const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-tool-holds-"));
+    const toolHolds = createToolHolds();
+    fixture.runtime.workToolsStateService = createWorkToolsStateService({ projectRoot, toolHolds });
+    try {
+      const desktop = createAdeRpcRequestHandler({ runtime: fixture.runtime, serverVersion: "test" });
+      await initialize(desktop, { callerId: "desktop-1", role: "cto" }, { clientInfo: { name: "ade-desktop-local" } });
+      // The role does not matter: a queue-only provider's agent is refused at the same line.
+      const agentA = createAdeRpcRequestHandler({ runtime: fixture.runtime, serverVersion: "test" });
+      await initialize(agentA, { callerId: "agent-a", role: "agent", chatSessionId: "chat-a" });
+      const agentB = createAdeRpcRequestHandler({ runtime: fixture.runtime, serverVersion: "test" });
+      await initialize(agentB, { callerId: "agent-b", role: "agent", chatSessionId: "chat-b" });
+      const tapAs = (handler: typeof agentA) => callTool(handler, "run_ade_action", {
+        domain: "ios_simulator",
+        action: "tap",
+        args: { x: 10, y: 20 },
+      });
+
+      // An agent cannot take its own tool from itself, or end a person's hold.
+      const forged = await callTool(agentA, "run_ade_action", {
+        domain: "work_tools",
+        action: "takeOver",
+        args: { chatSessionId: "chat-a", kind: "ios" },
+      });
+      expect(forged.isError).toBe(true);
+      expect(toolHolds.list()).toEqual([]);
+
+      const taken = await callTool(desktop, "run_ade_action", {
+        domain: "work_tools",
+        action: "takeOver",
+        args: { chatSessionId: "chat-a", kind: "ios", laneId: "lane-a" },
+      });
+      expect(taken?.isError).toBeUndefined();
+
+      // Held: the chat's agent and its lane-mate are refused, with the typed code; nothing reached the device.
+      for (const agent of [agentA, agentB]) {
+        const refused = await tapAs(agent);
+        expect(refused.isError).toBe(true);
+        expect(JSON.stringify(refused.error)).toContain("human_hold_active");
+      }
+      expect(tap).not.toHaveBeenCalled();
+      // A status read still answers.
+      const status = await callTool(agentA, "run_ade_action", { domain: "ios_simulator", action: "getStatus", args: {} });
+      expect(status?.isError).toBeUndefined();
+      const endedByAgent = await callTool(agentA, "run_ade_action", {
+        domain: "work_tools",
+        action: "handBack",
+        args: { chatSessionId: "chat-a", kind: "ios" },
+      });
+      expect(endedByAgent.isError).toBe(true);
+      expect(toolHolds.list()).toHaveLength(1);
+
+      // The agent's wait is answered by the hand back, with the person's note.
+      const spoofed = await callTool(agentA, "run_ade_action", {
+        domain: "work_tools",
+        action: "waitForHandBack",
+        args: { kind: "ios", chatSessionId: "chat-b" },
+      });
+      expect(spoofed.isError).toBe(true);
+      const waiting = callTool(agentA, "run_ade_action", {
+        domain: "work_tools",
+        action: "waitForHandBack",
+        args: { kind: "ios" },
+      });
+      await vi.waitFor(() => expect(toolHolds.list()).toHaveLength(1));
+      const handed = await callTool(desktop, "run_ade_action", {
+        domain: "work_tools",
+        action: "handBack",
+        args: { chatSessionId: "chat-a", kind: "ios", note: "Signed in, go ahead" },
+      });
+      expect(handed?.isError).toBeUndefined();
+      const waited = await waiting;
+      expect(waited?.isError).toBeUndefined();
+      expect(waited.structuredContent.result).toMatchObject({ ended: true, endedBy: "hand-back", note: "Signed in, go ahead" });
+
+      expect((await tapAs(agentA))?.isError).toBeUndefined();
+      expect(tap).toHaveBeenCalledTimes(1);
+
+      // A browser is the chat's own: holding chat-a's leaves chat-b's agent browsing.
+      await callTool(desktop, "run_ade_action", {
+        domain: "work_tools",
+        action: "takeOver",
+        args: { chatSessionId: "chat-a", kind: "browser", laneId: "lane-a" },
+      });
+      const browse = (handler: typeof agentA) => callTool(handler, "run_ade_action", {
+        domain: "built_in_browser",
+        action: "navigate",
+        args: { url: "https://example.test" },
+      });
+      expect((await browse(agentA)).isError).toBe(true);
+      expect((await browse(agentB))?.isError).toBeUndefined();
+      expect(navigate).toHaveBeenCalledTimes(1);
+    } finally {
+      fixture.runtime.workToolsStateService.dispose();
+      fs.rmSync(projectRoot, { recursive: true, force: true });
+    }
   });
 
   it("lets only user clients delete an installed simulator", async () => {

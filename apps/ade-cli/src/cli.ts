@@ -483,6 +483,13 @@ import {
 } from "../../desktop/src/main/services/ai/apiKeyStore";
 import { DEFAULT_BUILT_IN_BROWSER_HANDOFF_TIMEOUT_MS } from "../../desktop/src/main/services/builtInBrowser/builtInBrowserHandoff";
 import {
+  DEFAULT_AGENT_TOOL_HANDOFF_MS,
+  MAX_TOOL_HOLD_MS,
+  isToolHoldKind,
+  toolHoldNoun,
+  type ToolHoldKind,
+} from "../../desktop/src/shared/types/toolHolds";
+import {
   BUILT_IN_BROWSER_APPROVAL_PENDING_CODE,
   BUILT_IN_BROWSER_APPROVAL_WAIT_MS,
   httpAuthChallengeTarget,
@@ -1250,6 +1257,7 @@ export type FormatterId =
   | "browser-trace"
   | "work-tools-state"
   | "work-tool-show"
+  | "tool-hold"
   | "pty-create"
   | "terminal-list"
   | "terminal-read"
@@ -5094,6 +5102,26 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   is "ui show floating-apple". "daex mac-desktop show [--floating]" is the same
   for the Mac Desktop, "daex app-control show [--floating]" for App Control, and
   "daex android show [--floating]" for the Android emulator.
+
+  Take over and hand back (the person holding one of this chat's tools):
+    $ daex ui handoff screen --reason "approve the macOS permission prompt"
+    $ daex ui handoff apple --reason "sign in to App Store Connect" --timeout 20m
+    $ daex ui handoff android --reason "solve the CAPTCHA" --no-wait
+    $ daex ui wait                 Block until the person hands the tool back;
+                                   prints their note. Exits 1 if they still have it.
+    $ daex ui holds                Which of this chat's tools a person holds
+    $ daex ui cancel-handoff       Withdraw your own hand-off (you found another way)
+
+  "daex screen handoff", "daex apple handoff" and "daex android handoff" are the
+  same as "daex ui handoff <tool>"; "daex ui handoff browser" is
+  "daex browser handoff" (a sign-in, with the tab's capture paused).
+
+  While a person holds a tool, every agent action on it fails with
+  human_hold_active: the person pressed Take over, or you handed it to them. Do
+  not retry. Run "daex ui wait" (no turn, no tokens while it waits), then look
+  at the tool again before you act: the person may have changed it. A hand-off
+  raises the chat's hand ("Needs you", a phone alert) and puts a card in the
+  chat with Take over; the person presses "Done — hand back", with a note.
 `,
   "work-tools": `${ADE_BANNER}
   ${BRAND.NAME} work tools
@@ -20921,6 +20949,159 @@ export function workToolShowPlan(scope: ToolClaimArgs, surface: WorkToolShowSurf
   };
 }
 
+/** The words a tool goes by in `daex ui handoff <tool>` and `--tool`. */
+const TOOL_HOLD_KIND_ALIASES: Record<string, ToolHoldKind> = {
+  browser: "browser",
+  screen: "screen",
+  desktop: "screen",
+  "mac-desktop": "screen",
+  "windows-desktop": "screen",
+  "linux-desktop": "screen",
+  ios: "ios",
+  apple: "ios",
+  simulator: "ios",
+  iphone: "ios",
+  android: "android",
+  emulator: "android",
+};
+
+/** The tool commands with their own `handoff` (`daex screen|apple|android handoff`). */
+const TOOL_COMMAND_HOLD_KIND: Record<string, ToolHoldKind> = {
+  apple: "ios",
+  "ios-sim": "ios",
+  ios: "ios",
+  simulator: "ios",
+  android: "android",
+  screen: "screen",
+  "mac-desktop": "screen",
+  "mac-desk": "screen",
+  desk: "screen",
+  "windows-desktop": "screen",
+  "windows-desk": "screen",
+};
+
+function readToolHoldKind(args: string[], fallback: ToolHoldKind | null): ToolHoldKind | null {
+  const raw = (readValue(args, ["--tool", "--kind"]) ?? "").trim().toLowerCase();
+  if (raw) {
+    const kind = Object.hasOwn(TOOL_HOLD_KIND_ALIASES, raw) ? TOOL_HOLD_KIND_ALIASES[raw] : undefined;
+    if (!kind) throw new CliUsageError(`Unknown tool "${raw}". Use browser, screen, apple or android.`);
+    return kind;
+  }
+  return fallback;
+}
+
+function requireHoldChat(scope: ToolClaimArgs, what: string): string {
+  if (!scope.chatSessionId) {
+    throw new CliUsageError(
+      `${what} needs the chat whose tool it is, and this shell has no ${BRAND.NAME} chat identity. From a terminal, pass --session <chat-session-id>.`,
+    );
+  }
+  return scope.chatSessionId;
+}
+
+/**
+ * `daex ui handoff <tool> --reason "…"` (also `daex screen|apple|android handoff`):
+ * the agent hands the person its screen, simulator or emulator for something
+ * only a person can do, and waits for the hand back.
+ *
+ * The brain refuses the agent's own actions on that tool until the person
+ * presses Done (`human_hold_active`), raises the chat's hand and puts a card
+ * in the chat with Take over. The wait is one blocking call: no turn, no
+ * polling. The browser keeps its own `daex browser handoff`, which also stops
+ * the tab's recording and network capture while the person signs in.
+ */
+export function buildToolHandoffPlan(
+  args: string[],
+  fallbackKind: ToolHoldKind | null,
+  /** `daex ui` reads the chat and lane before its subcommand, which splices those flags out. */
+  scope: ToolClaimArgs = readToolClaimArgs(args),
+): CliPlan {
+  const kindFlag = readToolHoldKind(args, null);
+  const noWait = readFlag(args, ["--no-wait", "--nowait", "--async"]);
+  const timeoutValue = readValue(args, ["--timeout", "--for"]);
+  const timeoutMsValue = readNumberOption(args, ["--timeout-ms"]);
+  const explicitReason = readValue(args, ["--reason", "--message", "--why"]);
+  let kind = kindFlag ?? fallbackKind;
+  if (!kind) {
+    const raw = (firstPositional(args) ?? "").toLowerCase();
+    kind = Object.hasOwn(TOOL_HOLD_KIND_ALIASES, raw) ? TOOL_HOLD_KIND_ALIASES[raw]! : null;
+    if (!kind) throw new CliUsageError("ui handoff needs a tool: browser, screen, apple or android (\"daex ui handoff screen --reason …\").");
+  }
+  if (kind === "browser") {
+    // The flags read above are spliced out of `args`: give the browser's own plan them back.
+    return buildBrowserHandoffPlan([
+      ...(explicitReason ? ["--reason", explicitReason] : []),
+      ...(noWait ? ["--no-wait"] : []),
+      ...(timeoutValue ? ["--timeout", timeoutValue] : []),
+      ...(timeoutMsValue != null ? ["--timeout-ms", String(timeoutMsValue)] : []),
+      ...args,
+    ]);
+  }
+  const flagLike = explicitReason == null ? args.find((token) => token.startsWith("-") && token !== "--") : undefined;
+  if (flagLike != null) {
+    throw new CliUsageError(`handoff read ${flagLike} as a flag, not as part of the reason. Pass --reason "…".`);
+  }
+  const reason = (explicitReason ?? args.filter((token) => token !== "--").join(" ")).trim();
+  if (!reason) {
+    throw new CliUsageError(`handoff needs --reason, so the person knows what to do with the ${toolHoldNoun(kind)} ("approve the permission prompt").`);
+  }
+  const chatSessionId = requireHoldChat(scope, "handoff");
+  const timeoutMs = Math.min(
+    MAX_TOOL_HOLD_MS,
+    timeoutValue ? parseSnoozeDurationMs(timeoutValue) : timeoutMsValue ?? DEFAULT_AGENT_TOOL_HANDOFF_MS,
+  );
+  return {
+    kind: "execute",
+    label: "handoff",
+    formatter: "tool-hold",
+    steps: [
+      actionStep("result", "work_tools", "handoff", {
+        chatSessionId,
+        ...(scope.laneId ? { laneId: scope.laneId } : {}),
+        kind,
+        reason,
+        timeoutMs,
+        wait: !noWait,
+        // Wait as long as the hand-off is open, not the bare wait's shorter default.
+        ...(noWait ? {} : { waitMs: timeoutMs }),
+      }),
+    ],
+    minTimeoutMs: noWait ? undefined : timeoutMs + 30_000,
+    progressNotice: noWait ? undefined : `Handed the ${toolHoldNoun(kind)} to the person: ${reason}. Waiting for them to hand it back…`,
+    // Still held when the wait gave up: not a success.
+    exitCodeFromResult: noWait ? undefined : toolHoldWaitExitCode,
+  };
+}
+
+function toolHoldWaitExitCode(result: unknown): number {
+  const record = firstRecord(result, ["result"]) ?? (isRecord(result) ? result : {});
+  return record.ended === true ? 0 : 1;
+}
+
+/** `daex ui wait`: block until the person hands this chat's tools back. */
+function buildToolHoldWaitPlan(args: string[], scope: ToolClaimArgs): CliPlan {
+  const kind = readToolHoldKind(args, null);
+  const timeoutValue = readValue(args, ["--timeout", "--for"]);
+  const timeoutMs = timeoutValue ? Math.min(MAX_TOOL_HOLD_MS, parseSnoozeDurationMs(timeoutValue)) : null;
+  const chatSessionId = requireHoldChat(scope, "ui wait");
+  return {
+    kind: "execute",
+    label: "ui wait",
+    formatter: "tool-hold",
+    steps: [
+      actionStep("result", "work_tools", "waitForHandBack", {
+        chatSessionId,
+        ...(scope.laneId ? { laneId: scope.laneId } : {}),
+        ...(kind ? { kind } : {}),
+        ...(timeoutMs ? { timeoutMs } : {}),
+      }),
+    ],
+    minTimeoutMs: timeoutMs ? timeoutMs + 30_000 : undefined,
+    progressNotice: "Waiting for the person to hand the tool back…",
+    exitCodeFromResult: toolHoldWaitExitCode,
+  };
+}
+
 /** `ade ui show <surface>` — put a surface of this chat on the user's screen. */
 function buildUiPlan(args: string[]): CliPlan {
   // Before any positional: the flags are spliced out, and a positional read
@@ -20929,8 +21110,32 @@ function buildUiPlan(args: string[]): CliPlan {
   const rawSurfaceFlag = readValue(args, ["--surface"]);
   const sub = firstPositional(args) ?? "help";
   if (sub === "help") return { kind: "help", text: HELP_BY_COMMAND.ui };
+  if (sub === "handoff" || sub === "hand-off") return buildToolHandoffPlan(args, null, scope);
+  if (sub === "wait" || sub === "wait-hand-back") return buildToolHoldWaitPlan(args, scope);
+  if (sub === "holds" || sub === "held") {
+    const chatSessionId = requireHoldChat(scope, "ui holds");
+    return {
+      kind: "execute",
+      label: "ui holds",
+      formatter: "tool-hold",
+      steps: [actionStep("result", "work_tools", "listHolds", {
+        chatSessionId,
+        ...(scope.laneId ? { laneId: scope.laneId } : {}),
+      })],
+    };
+  }
+  if (sub === "cancel-handoff" || sub === "withdraw") {
+    const chatSessionId = requireHoldChat(scope, "ui cancel-handoff");
+    const kind = readToolHoldKind(args, null);
+    return {
+      kind: "execute",
+      label: "ui cancel-handoff",
+      formatter: "tool-hold",
+      steps: [actionStep("result", "work_tools", "cancelHandoff", { chatSessionId, ...(kind ? { kind } : {}) })],
+    };
+  }
   if (sub !== "show" && sub !== "open" && sub !== "reveal") {
-    throw new CliUsageError(`Unknown ui command: ${sub}. Use "daex ui show <surface>".`);
+    throw new CliUsageError(`Unknown ui command: ${sub}. Use "daex ui show <surface>", "daex ui handoff <tool>" or "daex ui wait".`);
   }
   const raw = asString(rawSurfaceFlag ?? firstPositional(args))?.toLowerCase() ?? null;
   const surface = raw && Object.hasOwn(WORK_TOOL_SHOW_SURFACE_ALIASES, raw)
@@ -27264,6 +27469,15 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     primary === "artifact"
   ) {
     return buildProofPlan(args, options.projectRoot ?? null);
+  }
+  // `daex screen|apple|android handoff`: the tool's own spelling of `daex ui handoff <tool>`.
+  {
+    const handoffKind = Object.hasOwn(TOOL_COMMAND_HOLD_KIND, primary) ? TOOL_COMMAND_HOLD_KIND[primary]! : null;
+    const sub = args.find((arg) => arg !== "--" && !arg.startsWith("-"));
+    if (handoffKind && (sub === "handoff" || sub === "hand-off")) {
+      args.splice(args.indexOf(sub), 1);
+      return buildToolHandoffPlan(args, handoffKind);
+    }
   }
   if (
     primary === "apple"
@@ -43537,6 +43751,43 @@ function formatBrowserDevServerStop(value: unknown): string {
   return `Stopped the server on port ${String(port)} (${stopped} process${stopped === 1 ? "" : "es"}${result.forced === true ? ", forced after it ignored SIGTERM" : ""}).`;
 }
 
+/** `daex ui handoff`, `ui wait`, `ui holds`, `ui cancel-handoff`. */
+function formatToolHold(value: unknown): string {
+  const result = isRecord(value) ? value : {};
+  if (Array.isArray(result.holds)) {
+    if (!result.holds.length) return "Nothing is held: every tool of this chat is the agent's.";
+    return result.holds.map((hold) => {
+      const record = isRecord(hold) ? hold : {};
+      const kind = typeof record.kind === "string" ? record.kind : "tool";
+      const who = record.origin === "agent" ? `handed over: ${String(record.reason ?? "")}` : "taken over by the person";
+      const phase = record.phase === "waiting" ? "waiting for the person" : "the person has it";
+      return `${kind}: ${who} (${phase}, until ${String(record.expiresAt ?? "?")})`;
+    }).join("\n");
+  }
+  if (Array.isArray(result.ended)) {
+    return result.ended.length ? "Withdrew the hand-off: the tool is yours again." : "No hand-off of yours was open.";
+  }
+  const lines: string[] = [];
+  const started = isRecord(result.started) ? result.started : null;
+  if (started) {
+    lines.push(`Handed the ${toolHoldNounOf(started.kind)} to the person: ${String(started.reason ?? "")}`);
+  }
+  if (result.ended === true) {
+    if (result.endedBy === "hand-back") lines.push("The person handed it back.");
+    else if (result.endedBy === "timeout") lines.push("Nobody handed it back in time.");
+    else if (result.endedBy === "released") lines.push("The hold was released.");
+    if (typeof result.note === "string" && result.note) lines.push(`Their note: “${result.note}”`);
+  } else if (isRecord(result.hold)) {
+    lines.push(`Still in the person's hands (until ${String(result.hold.expiresAt ?? "?")}).`);
+  }
+  if (typeof result.next === "string") lines.push(result.next);
+  return lines.join("\n");
+}
+
+function toolHoldNounOf(kind: unknown): string {
+  return isToolHoldKind(kind) ? toolHoldNoun(kind) : "tool";
+}
+
 function formatWorkToolShow(value: unknown): string {
   const result = isRecord(value) ? value : {};
   return renderKeyValues(`${BRAND.NAME} show`, [
@@ -45431,6 +45682,8 @@ function formatTextOutput(
       return formatWorkToolsState(value);
     case "work-tool-show":
       return formatWorkToolShow(value);
+    case "tool-hold":
+      return formatToolHold(value);
     case "browser-sessions":
       return formatBrowserSessions(value);
     case "browser-observation":

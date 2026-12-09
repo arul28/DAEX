@@ -240,6 +240,8 @@ import { readInstalledDesktopAppVersion } from "../../desktop/src/main/services/
 import { brainStartedAgoMs, readMachineUpdateBlock } from "./lib/hostUpdateFacts";
 import { readDesktopUpdateInstallMode } from "../../desktop/src/main/services/native/desktopUpdateInstallMode";
 import { resolveProjectAdeDir } from "../../desktop/src/shared/adeDirNames";
+import { humanHoldActiveData, humanHoldActiveMessage, toolHoldKindForAction } from "../../desktop/src/shared/types/toolHolds";
+import { machineToolHoldBlocking } from "./services/workTools/toolHolds";
 import type { SnapshotDeltaSyncResult, SnapshotSyncInput } from "../../desktop/src/main/services/projects/cloudPartialClone";
 
 type HandlerEntry = {
@@ -1924,6 +1926,14 @@ function remoteWorkCallKind(
   if (call.domain === "mac_desktop") return "desktop";
   if (call.domain === "app_control") return "app_control";
   return null;
+}
+
+/** The tool action an `ade/actions/call` sent to another machine runs, when its domain is one a person can hold. */
+function forwardedToolAction(method: string, params: Record<string, unknown>): { domain: string; action: string } | null {
+  if (method !== "ade/actions/call" || params.name !== "run_ade_action" || !isRecord(params.arguments)) return null;
+  const { domain, action } = params.arguments;
+  if (typeof domain !== "string" || typeof action !== "string" || !toolHoldKindForAction(domain, action)) return null;
+  return { domain, action };
 }
 
 /** The tool mark each kind of work on another machine lights (`sessionToolUseRecord.ts`). */
@@ -5143,6 +5153,16 @@ export function createMultiProjectRpcRequestHandler(
         ? await options.crossScopeChats?.locateChat(callerChat, { boot: false }).catch(() => null) ?? null
         : null;
       const forwardParams = isRecord(requestParams.params) ? omitProjectId(requestParams.params) : {};
+      // Take over / hand back: a tool the person holds is refused to the
+      // chat's agent on another machine too, before the call leaves here.
+      const toolCall = callerChat ? forwardedToolAction(forwardMethod, forwardParams) : null;
+      if (callerChat && toolCall) {
+        const laneId = located?.runtime.sessionService.get(callerChat)?.laneId ?? null;
+        const hold = machineToolHoldBlocking({ ...toolCall, chatSessionId: callerChat, laneId });
+        if (hold) {
+          throw new JsonRpcError(JsonRpcErrorCode.policyDenied, humanHoldActiveMessage(hold), humanHoldActiveData(hold));
+        }
+      }
       const parentSlot = childParentSlot(forwardMethod, forwardParams);
       // A child this chat starts there gets a token that machine must hand
       // back with every report; only that report is accepted here.

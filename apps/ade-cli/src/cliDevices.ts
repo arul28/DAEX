@@ -237,6 +237,8 @@ export async function withChatDeviceChoice(parsed: ParsedCli): Promise<{ parsed:
   if (hasHelpFlag([...parsed.command])) return asTyped;
   const sub = firstStandalonePositional(parsed.command.slice(1))?.toLowerCase() ?? "";
   if (!sub || sub === "help") return asTyped;
+  // A hand-off is the chat's, on the brain that runs it, whichever device the chat uses.
+  if (sub === "handoff" || sub === "hand-off") return asTyped;
   let sources: ChatDeviceSources;
   try {
     sources = await withTimeout(callChatDeviceAction(options, "getDeviceSources", {}, CHOICE_READ_TIMEOUT_MS), CHOICE_READ_TIMEOUT_MS + 1_000, `This machine's ${BRAND.NAME}`);

@@ -1203,6 +1203,13 @@ function createWorkToolsNamespace(call: MiscCall): AdeNamespace<"workTools"> {
     readBrowserTabFrame: (args: unknown) => call("workTools.readBrowserTabFrame", args, null),
     sendBrowserTabInput: (args: unknown) => call("workTools.sendBrowserTabInput", args, { ok: false }),
     noteWatching: async (_pin: unknown, tool?: string) => { await call("workTools.noteWatching", { tool }, null); },
+    // Take over and hand back, through the same commands the phone uses. The
+    // web client hears a hold change through the chat's hand-off card, so it
+    // subscribes to no runtime stream here.
+    listHolds: (args: unknown) => call("workTools.listHolds", args, { holds: [] }),
+    takeOver: (args: unknown) => call("workTools.takeOver", args, null),
+    handBack: (args: unknown) => call("workTools.handBack", args, null),
+    onHoldChanged: () => () => {},
     // The web client has no browser to light up.
     listDevServers: async () => ({ servers: [] }),
     onDevServer: () => () => {},

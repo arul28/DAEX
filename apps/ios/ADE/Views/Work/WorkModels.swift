@@ -1417,6 +1417,7 @@ struct WorkAdeCardModel: Identifiable, Hashable {
     "pr_watch_wake",
     "cloud_disk_grow",
     "cloud_disk_limit",
+    "tool_handoff",
   ]
 
   let id: String
@@ -1447,6 +1448,9 @@ struct WorkAdeCardModel: Identifiable, Hashable {
   /// `user_message` the user did not write, so it renders as this card with the
   /// text folded underneath. Nil for every ordinary card.
   var wakeText: String? = nil
+  /// A person's hold on one of the chat's tools (`tool_handoff`,
+  /// `browser_login_handoff`); nil for every other card.
+  var toolHold: WorkToolHoldFacts? = nil
 
   var isKnownVariant: Bool {
     Self.knownVariants.contains(variant.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -1495,7 +1499,8 @@ struct WorkAdeCardModel: Identifiable, Hashable {
       fallbackText: incoming.fallbackText.isEmpty ? fallbackText : incoming.fallbackText,
       turnId: incoming.turnId ?? turnId,
       timestamp: timestamp,
-      wakeText: incoming.wakeText ?? wakeText
+      wakeText: incoming.wakeText ?? wakeText,
+      toolHold: incoming.toolHold ?? toolHold
     )
   }
 }

@@ -57,6 +57,12 @@ export type WorkToolShowRequest = {
    * held, and the per-chat "Show preview when minimized" choice can refuse it.
    */
   auto: boolean;
+  /**
+   * The person asked from this window (a hand-off card's Take over or Open).
+   * They mean to work in the tool, so a closed tools pane opens rather than a
+   * view-only floating card. Never set on the wire.
+   */
+  byPerson?: boolean;
   requestedAt: string;
   /**
    * The desktop that sent this chat its last message. Only that desktop acts

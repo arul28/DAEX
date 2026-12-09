@@ -11544,6 +11544,10 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       sendBrowserTabInput: resolvedArg({ ok: false }),
       onShowRequest: noop,
       acknowledgeShow: resolvedArg({ ok: false }),
+      listHolds: resolvedArg({ holds: [] }),
+      takeOver: resolvedArg(null),
+      handBack: resolvedArg({ ended: null }),
+      onHoldChanged: noop,
     },
     iosSimulator: {
       /*

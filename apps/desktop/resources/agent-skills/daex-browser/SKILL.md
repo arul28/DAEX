@@ -263,6 +263,14 @@ is open, actions fail with `handoff_active`: do not retry or open a second tab,
 and never hand the tab back yourself. DAEX stops recording and network logging
 for the handoff; re-arm them explicitly after hand-back if still needed.
 
+The person can also press **Take over** on the chat's browser at any time
+(Work, Chats, a scout's Computer tab, the web client or the phone). Then every
+browser action of this chat fails with `human_hold_active`: do not retry, and
+do not open another tab to get around it. Run `daex ui wait --text` (no turn,
+no tokens while it waits); it prints the person's hand-back note. Observe the
+tab again before acting: they may have changed it. `daex ui holds --text`
+says what a person holds right now.
+
 A local HTTPS page with a self-signed certificate fails to load, and the tab's
 `loadError.certificate` names the host and fingerprint. Only the person can
 trust it (DAEX shows **Trust and reload** above the page); agents cannot. Hand

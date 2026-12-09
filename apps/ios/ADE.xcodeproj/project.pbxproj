@@ -45,6 +45,7 @@
 		C15C00000000000000B00006 /* WorkSponsoredWhySheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = C15C00000000000000A00006 /* WorkSponsoredWhySheet.swift */; };
 		C15C00000000000000B00003 /* WorkSponsoredPickCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = C15C00000000000000A00003 /* WorkSponsoredPickCard.swift */; };
 		C15C00000000000000B00099 /* WorkCloudTierRequestCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = C15C00000000000000A00099 /* WorkCloudTierRequestCard.swift */; };
+		C15C0000000000000DA0B001 /* WorkToolHandoffCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = C15C0000000000000DA0A001 /* WorkToolHandoffCard.swift */; };
 		C1AE00000000000000B00001 /* CloudServerClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1AE00000000000000A00001 /* CloudServerClient.swift */; };
 		C1AE00000000000000B0000A /* CloudPushWorkTally.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1AE00000000000000A0000A /* CloudPushWorkTally.swift */; };
 		C1AD000000000000000B0003 /* SettingsCloudAccountProviders.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1AD000000000000000A0003 /* SettingsCloudAccountProviders.swift */; };
@@ -712,6 +713,7 @@
 		C15C00000000000000A00006 /* WorkSponsoredWhySheet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkSponsoredWhySheet.swift; path = ADE/Views/Work/WorkSponsoredWhySheet.swift; sourceTree = "<group>"; };
 		C15C00000000000000A00003 /* WorkSponsoredPickCard.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkSponsoredPickCard.swift; path = ADE/Views/Work/WorkSponsoredPickCard.swift; sourceTree = "<group>"; };
 		C15C00000000000000A00099 /* WorkCloudTierRequestCard.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkCloudTierRequestCard.swift; path = ADE/Views/Work/WorkCloudTierRequestCard.swift; sourceTree = "<group>"; };
+		C15C0000000000000DA0A001 /* WorkToolHandoffCard.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkToolHandoffCard.swift; path = ADE/Views/Work/WorkToolHandoffCard.swift; sourceTree = "<group>"; };
 		C1AE00000000000000A00001 /* CloudServerClient.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudServerClient.swift; path = ADE/Services/CloudServerClient.swift; sourceTree = "<group>"; };
 		C1AE00000000000000A0000A /* CloudPushWorkTally.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudPushWorkTally.swift; path = ADE/Services/CloudPushWorkTally.swift; sourceTree = "<group>"; };
 		C1AD000000000000000A0003 /* SettingsCloudAccountProviders.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsCloudAccountProviders.swift; path = ADE/Views/Settings/SettingsCloudAccountProviders.swift; sourceTree = "<group>"; };
@@ -1749,6 +1751,7 @@
 				C15C00000000000000A00006 /* WorkSponsoredWhySheet.swift */,
 				C15C00000000000000A00003 /* WorkSponsoredPickCard.swift */,
 				C15C00000000000000A00099 /* WorkCloudTierRequestCard.swift */,
+				C15C0000000000000DA0A001 /* WorkToolHandoffCard.swift */,
 				C1AE00000000000000A00031 /* WorkCloudLaunchViews.swift */,
 				CB3C00000000000000000009 /* CloudComputerChoice.swift */,
 				D30000000000000000000041 /* WorkUsageActivityCarousel.swift */,
@@ -2929,6 +2932,7 @@
 				C15C00000000000000B00006 /* WorkSponsoredWhySheet.swift in Sources */,
 				C15C00000000000000B00003 /* WorkSponsoredPickCard.swift in Sources */,
 				C15C00000000000000B00099 /* WorkCloudTierRequestCard.swift in Sources */,
+				C15C0000000000000DA0B001 /* WorkToolHandoffCard.swift in Sources */,
 				C1AE00000000000000B00031 /* WorkCloudLaunchViews.swift in Sources */,
 				CB3C0000000000000000000A /* CloudComputerChoice.swift in Sources */,
 				E30000000000000000000041 /* WorkUsageActivityCarousel.swift in Sources */,

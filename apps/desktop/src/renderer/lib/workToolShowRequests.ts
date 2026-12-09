@@ -129,6 +129,31 @@ export async function answerWorkToolShowRequest(request: WorkToolShowRequest): P
 }
 
 /**
+ * A person's own ask to see a chat's surface (a hand-off card's Take over),
+ * answered by this window's handlers the same way an agent's `daex ui show`
+ * is. Nobody showing that chat yet: held, so it opens when they go to it.
+ */
+export async function showWorkToolSurfaceLocally(
+  chatSessionId: string,
+  surface: WorkToolShowSurface,
+  laneId: string | null = null,
+): Promise<WorkToolShowOutcome> {
+  const request: WorkToolShowRequest = {
+    requestId: `local-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+    surface,
+    chatSessionId,
+    laneId,
+    auto: false,
+    byPerson: true,
+    requestedAt: new Date(nowMs()).toISOString(),
+    targetClientId: null,
+  };
+  const outcome = await offer(request);
+  if (outcome === "declined") hold(request);
+  return outcome;
+}
+
+/**
  * Wait for the surface under `key` to be on screen: "shown" when it is, else
  * "opened" (the handler opened it but the user may not see it).
  */

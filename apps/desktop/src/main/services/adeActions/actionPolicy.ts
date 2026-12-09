@@ -505,7 +505,9 @@ export const ADE_ACTION_USER_ONLY: Partial<Record<AdeActionDomain, readonly stri
   // account, or moves a chat to or from the other person (`move*`).
   // Watching or driving a browser tab on another machine is a person's view:
   // it skips the ownership and access checks agent browser commands keep.
-  work_tools: ["readBrowserTabFrame", "sendBrowserTabInput"],
+  // Taking a chat's tool from its agent and handing it back are the person's
+  // presses (Take over, Done — hand back); an agent hands over with `handoff`.
+  work_tools: ["readBrowserTabFrame", "sendBrowserTabInput", "takeOver", "handBack"],
   lane_share: [
     "updateRights", "resendInvite", "listReceived", "leave",
     "moveStart", "moveRespond", "moveCancel", "moveList", "moveReceivePrepare", "moveReceiveBegin", "moveReceiveChunk", "moveReceiveLand", "moveReceiveStatus", "moveReceiveCancel", "movePackStart", "movePackStatus", "movePackChunk", "movePackRelease",
@@ -1761,6 +1763,16 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     // their input when they take control. User clients only (adeRpcServer).
     "readBrowserTabFrame",
     "sendBrowserTabInput",
+    // Take over and hand back (`shared/types/toolHolds.ts`). The person's two
+    // presses are user-only; an agent hands its own chat's tool over, waits
+    // for it, withdraws its hand-off and reads its holds (adeRpcServer pins it
+    // to its own chat).
+    "takeOver",
+    "handBack",
+    "handoff",
+    "waitForHandBack",
+    "cancelHandoff",
+    "listHolds",
   ],
   // `ingest` is intentionally absent. Proof-drawer entries are created only by
   // the `ingest_computer_use_artifacts` RPC tool and the `ade proof` commands

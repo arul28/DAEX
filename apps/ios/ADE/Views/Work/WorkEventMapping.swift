@@ -820,7 +820,7 @@ func makeWorkAdeCardModel(from payload: AgentChatAdeCardPayload) -> WorkAdeCardM
   )
 
   let cardId = payload.cardId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-  return WorkAdeCardModel(
+  var model = WorkAdeCardModel(
     id: cardId.isEmpty
       ? "ade-card-\(workStableDigest([variant, title, fallbackText].joined(separator: "|")))"
       : cardId,
@@ -840,6 +840,8 @@ func makeWorkAdeCardModel(from payload: AgentChatAdeCardPayload) -> WorkAdeCardM
     fallbackText: fallbackText,
     turnId: payload.turnId
   )
+  model.toolHold = WorkToolHoldFacts(payload.toolHold)
+  return model
 }
 
 private func makeWorkAdeCardNavTarget(from target: AgentChatAdeCardNavTarget?) -> WorkAdeCardNavTarget? {

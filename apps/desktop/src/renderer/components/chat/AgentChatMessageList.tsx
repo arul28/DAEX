@@ -254,6 +254,8 @@ import { SUBAGENT_RUN_HEADER_MIN } from "./SubagentActivityCards";
 import { workflowRunShape } from "./SubagentWorkflowRunView";
 import { PrWatchWakeLine } from "./PrWatchWakeLine";
 import { AdeCard } from "./AdeCard";
+import { ToolHandoffCard } from "./ToolHandoffCard";
+import { TOOL_HANDOFF_CARD_VARIANT } from "../../../shared/types/toolHolds";
 import { LaneSetupTranscriptCard } from "./launch/LaneSetupCard";
 import { CloudTierRequestCard } from "../cloudLane/CloudLaneChatCards";
 import { CLOUD_TIER_REQUEST_CARD_VARIANT } from "../../../shared/cloudTierRequest";
@@ -5135,6 +5137,11 @@ function renderEvent(
     // An agent's Sponsored recommendation from Gravity's Index: inert until the person acts.
     if (event.variant === SPONSORED_PICK_CARD_VARIANT) {
       return <SponsoredPickCard card={event} />;
+    }
+    // A chat's tool in the person's hands: the agent's hand-off or their own
+    // take-over, with Take over / Done — hand back right here in the chat.
+    if (event.variant === TOOL_HANDOFF_CARD_VARIANT || (event.variant === "browser_login_handoff" && event.toolHold)) {
+      return <ToolHandoffCard card={event} sessionId={options?.sessionId ?? null} />;
     }
     // An MCP App: the page a server ships with a tool, run in the scene
     // sandbox. Where this build cannot host one (the web client) the card

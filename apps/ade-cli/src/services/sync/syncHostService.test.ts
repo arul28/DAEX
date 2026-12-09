@@ -6229,6 +6229,9 @@ describe("CTO-gated Linear sync commands", () => {
         "macDesktop.input",
         // Closing a browser tab changes the desktop: the owner's phone only.
         "workTools.closeBrowserTab",
+        // Take over / hand back pause and resume an agent: the owner's, never a viewer's.
+        "workTools.takeOver",
+        "workTools.handBack",
         // So does opening a lane's dev server in a desktop tab.
         "workTools.openBrowserTab",
         // Clicking and typing into a desktop's tab is driving it, not viewing.
@@ -6328,6 +6331,9 @@ describe("CTO-gated Linear sync commands", () => {
         "macDesktop.renewLease",
         "macDesktop.input",
         "workTools.closeBrowserTab",
+        // Take over / hand back pause and resume an agent: the owner's, never a viewer's.
+        "workTools.takeOver",
+        "workTools.handBack",
         "chat.mcpAppRequest",
         // The phone's Chat Info account row moves a chat to another account.
         "chat.switchAccount",

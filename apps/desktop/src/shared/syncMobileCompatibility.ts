@@ -346,6 +346,11 @@ export const MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS = [
   // A person watching a screen here keeps a DAEX Cloud computer awake. Optional:
   // an older brain omits it and stops by its own idle rule.
   "workTools.noteWatching",
+  // Take over and hand back a chat's tool from the phone. Optional: an older
+  // brain omits them and the hand-off card shows its text without buttons.
+  "workTools.listHolds",
+  "workTools.takeOver",
+  "workTools.handBack",
   // Edit your own PR comment. Optional: the phone hides Edit against an older brain.
   "prs.updateComment",
   // A skill chip's SKILL.md, read from the chat's machine. Optional: an older
