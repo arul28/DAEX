@@ -122,6 +122,8 @@ jobs:
           # Public phc_ token for the steps before a computer connects
           # (src/renderer/webclient/preConnectAnalytics.ts); empty keeps them off.
           VITE_POSTHOG_PROJECT_TOKEN: ${{ secrets.ADE_POSTHOG_PROJECT_TOKEN }}
+          # X ads "Sign up" conversion tag id (webclient/account/xSignupConversion.ts); empty keeps it off.
+          VITE_X_PIXEL_SIGNUP: ${{ vars.VITE_X_PIXEL_SIGNUP }}
         run: cd apps/desktop && npm run build:webclient
       - name: Inject Sentry debug ids
         # Local only, no token: ties each shipped file to its map by content.
