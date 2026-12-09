@@ -417,7 +417,10 @@ struct CloudIphoneSheet: View {
 
   /// What the phone costs a minute now: the server's price, else the account's rate.
   private var phoneRateMilliPerMinute: Double {
-    if let price = accountStore.account?.pricing?.phone { return Double(price.rateMilli) }
+    // The server's price only when it is this phone's (or names none).
+    if let price = accountStore.account?.pricing?.phone, price.phoneId == nil || price.phoneId == model.status?.phone?.id {
+      return Double(price.rateMilli)
+    }
     return Double(words.phoneMilliPerMinute)
   }
 
@@ -793,13 +796,18 @@ final class CloudIphoneModel: ObservableObject {
     actionError = nil
     defer { keeping = false }
     do {
-      try await service.keepCloudIphoneOn(sessionId: sessionId)
-      ADEHaptics.success()
-      await refreshStatus()
+      if try await service.keepCloudIphoneOn(sessionId: sessionId) {
+        ADEHaptics.success()
+      } else {
+        actionError = "Couldn't keep it on: the phone isn't ready any more."
+        ADEHaptics.error()
+      }
     } catch {
       actionError = "Couldn't keep it on: \(Self.message(for: error))"
       ADEHaptics.error()
     }
+    // Either way the status is read again, so a phone that ended clears at once.
+    await refreshStatus()
   }
 
   /// Try again drops a failed page or link so the loop reads a fresh one.

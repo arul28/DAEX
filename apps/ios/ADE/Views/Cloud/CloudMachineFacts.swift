@@ -13,13 +13,16 @@ struct CloudMachineFacts: View {
   /// the app is in front and the computer is awake. It never wakes it. Nil
   /// (no meters) on a server older than the route or any failed read.
   @State private var live: CloudComputerLiveStatus?
+  /// When the status was last read: live durations ("Up 18m") count to it, so
+  /// they move with each 12 s read and not only with a list reload.
+  @State private var observedAt: Date?
   /// The phone's own read carries what this computer costs now (Pricing v3).
   @ObservedObject private var accountStore = AccountCloudStore.shared
 
   var body: some View {
     let tier = cloudPhoneTier(of: machine, in: store.tiers)
     let instance = store.serverInstance(machine.instanceId)
-    let now = store.now.timeIntervalSince1970 * 1000
+    let now = max(store.now, observedAt ?? store.now).timeIntervalSince1970 * 1000
     let meters = machine.isAwake ? cloudTelemetryMeters(live: live, instance: instance, isMac: machine.isMac) : []
     let price = priceNow
     VStack(alignment: .leading, spacing: 12) {
@@ -46,13 +49,17 @@ struct CloudMachineFacts: View {
     .cloudLiveStatusPoll(id: machine.instanceId, active: machine.isAwake, immediate: true) {
       guard let client = await SyncService.shared?.cloudServerClient() else { return .again }
       do {
-        let read = try await client.computerStatus(instanceId: machine.instanceId)
-        if !Task.isCancelled, read != live { live = read }
+        let instanceId = machine.instanceId
+        let read = try await client.computerStatus(instanceId: instanceId)
+        guard !Task.isCancelled else { return .again }
+        if read != live { live = read }
+        observedAt = Date()
         // It went to rest while the page was open: read the lists again so the
-        // page follows, and stop asking (the page's state ends this poll).
+        // page follows. Stop asking only once the lists agree; a failed reload
+        // tries again on the next read.
         if let status = read.status, ["sleeping", "asleep", "stopped", "stopping", "deleted"].contains(status) {
           await store.reload()
-          return .stop
+          return store.machine(instanceId)?.isAwake == true ? .again : .stop
         }
       } catch CloudServerClient.Failure.noAccess {
         // An older server has no status route: no meters, and no point asking again.
@@ -64,6 +71,12 @@ struct CloudMachineFacts: View {
     }
     .onChange(of: machine.isAwake) { _, awake in
       if !awake { live = nil }
+    }
+    // Another computer in the same view (the wide layout's right pane): never
+    // show the last one's readings.
+    .onChange(of: machine.instanceId) { _, _ in
+      live = nil
+      observedAt = nil
     }
   }
 

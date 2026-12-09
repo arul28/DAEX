@@ -1743,11 +1743,17 @@ extension CloudServerClient {
     }
   }
 
-  /// Clears a computer's caches (`clearCloudDiskCaches`). It wakes a resting
-  /// computer, which uses hours. Answers how much it freed.
-  func clearCaches(instanceId: String) async -> CloudComputerOutcome {
+  /// Clears a computer's caches (`clearCloudDiskCaches`). With `wake`, it wakes
+  /// a resting computer first, which uses credits (the computer page says so in
+  /// its confirm); without it, a computer that is not running is left asleep and
+  /// nothing is cleared. Answers how much it freed.
+  func clearCaches(instanceId: String, wake: Bool = true) async -> CloudComputerOutcome {
     do {
-      try await wakeThroughTransition(instanceId: instanceId)
+      if wake {
+        try await wakeThroughTransition(instanceId: instanceId)
+      } else if try await instance(instanceId).status != "running" {
+        return CloudComputerOutcome(ok: false, message: "It went to sleep, so nothing was cleared. Wake it first.")
+      }
       let ran = try await exec(instanceId: instanceId, command: cloudClearCachesCommand, timeoutMs: 5 * 60_000)
       guard ran.exitCode == 0 else { return CloudComputerOutcome(ok: false, message: "\(Brand.name) couldn't clear this computer's caches. Try again.") }
       let line = ran.stdout.split(separator: "\n").last.map(String.init) ?? ""

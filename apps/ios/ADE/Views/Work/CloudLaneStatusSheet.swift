@@ -818,7 +818,7 @@ struct CloudLaneStatusSheet: View {
     clearing = true
     Task { @MainActor in
       defer { clearing = false }
-      guard let outcome = await CloudComputerActions.shared.run(instanceId: instanceId, using: sync, { await $0.clearCaches(instanceId: instanceId) }) else { return }
+      guard let outcome = await CloudComputerActions.shared.run(instanceId: instanceId, using: sync, { await $0.clearCaches(instanceId: instanceId, wake: false) }) else { return }
       if outcome.ok { ADEHaptics.success() } else { ADEHaptics.error() }
       CloudLaneActions.shared.toast = ADEToastMessage(
         text: outcome.ok ? "Cleared caches on \(name)" : "Couldn't clear caches on \(name)",

@@ -276,14 +276,17 @@ extension SyncService {
   }
 
   /// "Keep on": one cheap call to the live phone, which counts as use, so its
-  /// idle stop starts over. It never starts a phone.
-  func keepCloudIphoneOn(sessionId: String) async throws {
-    _ = try await sendCloudIphoneCommand(
+  /// idle stop starts over. It never starts a phone. False when the host
+  /// answered `ok: false` (the phone is no longer ready); an older answer with
+  /// no `ok` counts as done.
+  func keepCloudIphoneOn(sessionId: String) async throws -> Bool {
+    let answer = try await sendCloudIphoneCommand(
       "cloudPhone.keepAlive",
       args: [:],
       sessionId: sessionId,
       timeoutNanoseconds: Self.cloudIphoneRequestTimeoutNanoseconds
     )
+    return ((answer as? [String: Any])?["ok"] as? Bool) ?? true
   }
 
   /// Takes a full-size screenshot and files it in the chat's proof drawer.
