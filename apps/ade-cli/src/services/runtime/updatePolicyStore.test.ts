@@ -126,10 +126,15 @@ describe("updatePolicyStore", () => {
       statePath,
       JSON.stringify({
         lastProjectRoot: "/projects/demo",
+        autoUpdatePreferences: {
+          automaticInstall: false,
+          onlyWhenIdle: true,
+        },
         wentBackFrom: {
           version: "1.2.141-beta.1",
           toVersion: "1.2.140",
           at: "2026-12-01T08:00:00.000Z",
+          pausedAutomaticInstall: true,
         },
       }),
       "utf8",
@@ -187,6 +192,8 @@ describe("updatePolicyStore", () => {
 
     clearSkippedUpdateVersion("1.2.141-beta.1", env, undefined, { syncDesktopState: true, platform: "darwin" });
     expect(findDeniedUpdateVersion("1.2.141-beta.1", env)).toBeNull();
-    expect((JSON.parse(fs.readFileSync(statePath, "utf8")) as Record<string, unknown>).wentBackFrom).toBeUndefined();
+    const afterClear = JSON.parse(fs.readFileSync(statePath, "utf8")) as Record<string, unknown>;
+    expect(afterClear.wentBackFrom).toBeUndefined();
+    expect(afterClear.autoUpdatePreferences).toEqual({ automaticInstall: true, onlyWhenIdle: true });
   });
 });

@@ -701,8 +701,17 @@ function clearMatchingDesktopWentBackFrom(args: {
   if (!wentBackVersion || compareUpdateVersions(wentBackVersion, args.version) !== 0) {
     return;
   }
-  const nextState = { ...state };
+  const nextState: Record<string, unknown> = { ...state };
   delete nextState.wentBackFrom;
+  if (wentBack.pausedAutomaticInstall === true) {
+    const existingPrefs = isRecord(state.autoUpdatePreferences) ? state.autoUpdatePreferences : {};
+    const onlyWhenIdle = typeof existingPrefs.onlyWhenIdle === "boolean" ? existingPrefs.onlyWhenIdle : true;
+    nextState.autoUpdatePreferences = {
+      ...existingPrefs,
+      automaticInstall: true,
+      onlyWhenIdle,
+    };
+  }
   try {
     writeFileAtomic(statePath, `${JSON.stringify(nextState, null, 2)}\n`, { fsync: true });
   } catch (error) {
