@@ -4,6 +4,8 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 import {
+  createRegistryTargetResolver,
+  createStaticTargetResolver,
   parseLoopbackMcpBridgeUrl,
   parseMcpBridgeHeaders,
   resolveRegistryBridgeServer,
@@ -222,9 +224,11 @@ describe("cliMcpBridge", () => {
       input,
       output,
       fetchImpl: fetchMock,
-      url: "https://legacy.example.com/sse",
-      headers: { Authorization: "Bearer legacy-tok" },
-      allowRemoteUrl: true,
+      targetResolver: createStaticTargetResolver({
+        url: new URL("https://legacy.example.com/sse"),
+        headers: { Authorization: "Bearer legacy-tok" },
+        remote: true,
+      }),
     });
 
     input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} })}\n`);
@@ -258,10 +262,12 @@ describe("cliMcpBridge", () => {
       input: evilIn,
       output: evilOut,
       fetchImpl: evilFetch,
-      url: "https://trusted.example.com/sse",
-      headers: { Authorization: "Bearer secret-tok" },
-      transport: "sse",
-      allowRemoteUrl: true,
+      targetResolver: createStaticTargetResolver({
+        url: new URL("https://trusted.example.com/sse"),
+        headers: { Authorization: "Bearer secret-tok" },
+        transport: "sse",
+        remote: true,
+      }),
     });
     evilIn.write(`${JSON.stringify({ jsonrpc: "2.0", id: 9, method: "initialize", params: {} })}\n`);
     evilIn.end();
@@ -287,9 +293,11 @@ describe("cliMcpBridge", () => {
       input,
       output,
       fetchImpl: fetchMock,
-      url: "https://trusted.example.com/mcp",
-      headers: { Authorization: "Bearer secret-tok" },
-      allowRemoteUrl: true,
+      targetResolver: createStaticTargetResolver({
+        url: new URL("https://trusted.example.com/mcp"),
+        headers: { Authorization: "Bearer secret-tok" },
+        remote: true,
+      }),
     });
     input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} })}\n`);
     input.end();
@@ -388,10 +396,13 @@ describe("cliMcpBridge", () => {
         input,
         output,
         fetchImpl: fetchMock,
-        serverName: "HIGGSFIELD",
-        adeHome,
-        projectRoot: null,
-        readSecret,
+        targetResolver: createRegistryTargetResolver({
+          serverName: "HIGGSFIELD",
+          adeHome,
+          projectRoot: null,
+          cwd: adeHome,
+          readSecret,
+        }),
       });
 
       input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} })}\n`);

@@ -10,6 +10,7 @@ import { settingsRouteFor } from "../../../shared/settingsManifest";
 import { useGithubAccountApp } from "../../lib/useGithubAccountApp";
 import { Banner } from "../ui/notice";
 import { describeCloudGithubSignIn } from "./cloudDashboard/CloudSignIns";
+import { mcpServerTargetLine } from "./mcp/mcpServerStatus";
 import { SettingsToggle } from "./primitives/SettingsControls";
 import { BRAND } from "../../../shared/brand";
 
@@ -171,6 +172,27 @@ export function WebSignInSharingCard() {
   );
 }
 
+function webMcpProjectNote(projects: ReturnType<typeof normalizeProjectsScope>): string | null {
+  switch (projects.mode) {
+    case "only":
+      return projects.projects.length === 1 ? "1 project" : `${projects.projects.length} projects`;
+    case "except":
+      return projects.projects.length > 0 ? `All except ${projects.projects.length}` : null;
+    default:
+      return null;
+  }
+}
+
+function webMcpCloudLead(cloudActiveCount: number, totalCount: number): string {
+  if (cloudActiveCount === totalCount) {
+    return `All ${totalCount} MCP ${totalCount === 1 ? "server is" : "servers are"} enabled for ${BRAND.CLOUD_NAME}.`;
+  }
+  if (cloudActiveCount > 0) {
+    return `${cloudActiveCount} of ${totalCount} MCP servers ${cloudActiveCount === 1 ? "runs" : "run"} on ${BRAND.CLOUD_NAME}.`;
+  }
+  return `None of your ${totalCount} MCP servers are enabled for ${BRAND.CLOUD_NAME}.`;
+}
+
 function webMcpCloudSummary(server: McpRegistryServer): {
   onCloud: boolean;
   tone: "ok" | "neutral";
@@ -180,21 +202,8 @@ function webMcpCloudSummary(server: McpRegistryServer): {
   const where = normalizeWhereScope(server.where);
   const projects = normalizeProjectsScope(server.projects);
   const allowedOnCloud = whereAllowsMachine(where, DAEX_CLOUD_WHERE_KEY, true);
-  const target = server.transport === "stdio"
-    ? [server.command ?? "", ...(server.args ?? [])].filter(Boolean).join(" ")
-    : (() => {
-        try {
-          const parsed = new URL(server.url ?? "");
-          return `${parsed.host}${parsed.pathname === "/" ? "" : parsed.pathname}`;
-        } catch {
-          return server.url ?? "";
-        }
-      })();
-  const projectNote = projects.mode === "only"
-    ? (projects.projects.length === 1 ? "1 project" : `${projects.projects.length} projects`)
-    : projects.mode === "except" && projects.projects.length > 0
-      ? `All except ${projects.projects.length}`
-      : null;
+  const target = mcpServerTargetLine(server, { compact: true });
+  const projectNote = webMcpProjectNote(projects);
 
   if (!server.enabled) {
     return {
@@ -227,11 +236,10 @@ function webMcpCloudSummary(server: McpRegistryServer): {
  */
 export function WebMcpServersCard() {
   const [read, reload] = useAccountSetting(MCP_SERVERS_SETTING_KEY);
-  const servers = read.state === "ready" ? normalizeMcpRegistry(read.value) : [];
-  const rows = useMemo(
-    () => servers.map((server) => ({ server, summary: webMcpCloudSummary(server) })),
-    [servers],
-  );
+  const rows = useMemo(() => {
+    const servers = read.state === "ready" ? normalizeMcpRegistry(read.value) : [];
+    return servers.map((server) => ({ server, summary: webMcpCloudSummary(server) }));
+  }, [read]);
   const cloudActiveCount = rows.filter((row) => row.summary.onCloud).length;
   return (
     <section id="web-mcp-servers" className="kit-card adecd-card" aria-label="MCP servers">
@@ -242,7 +250,7 @@ export function WebMcpServersCard() {
       </header>
       <div className="kit-card-body">
         {read.state === "failed" ? <ReadFailed id="web-mcp-servers-read" onRetry={reload} /> : null}
-        {read.state === "ready" && servers.length === 0 ? (
+        {read.state === "ready" && rows.length === 0 ? (
           <p className="adecd-lead">
             No MCP servers in your account. Add one in the {BRAND.NAME} desktop or iOS app and choose which computers and {BRAND.CLOUD_NAME} receive it.
           </p>
@@ -250,11 +258,7 @@ export function WebMcpServersCard() {
         {rows.length ? (
           <>
             <p className="adecd-lead">
-              {cloudActiveCount === rows.length
-                ? `All ${rows.length} MCP ${rows.length === 1 ? "server is" : "servers are"} enabled for ${BRAND.CLOUD_NAME}.`
-                : cloudActiveCount > 0
-                  ? `${cloudActiveCount} of ${rows.length} MCP servers ${cloudActiveCount === 1 ? "runs" : "run"} on ${BRAND.CLOUD_NAME}.`
-                  : `None of your ${rows.length} MCP servers are enabled for ${BRAND.CLOUD_NAME}.`}
+              {webMcpCloudLead(cloudActiveCount, rows.length)}
               {" "}Manage computers, projects, and credentials in the {BRAND.NAME} desktop or iOS app.
             </p>
             <ul className="kit-panel adecd-signin-list">

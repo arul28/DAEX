@@ -42,6 +42,7 @@ import path from "node:path";
 import { BRAND } from "../../../shared/brand";
 import type { CallerMcpServers } from "../../../shared/callerMcpServers";
 import { mcpPlainTextSecretFindings } from "../../../shared/mcpServerImport";
+import { registryBridgeLaunch } from "../chat/mcpRegistryLaunch";
 
 /** The workspace file, relative to the lane folder. */
 export const ANTIGRAVITY_WORKSPACE_MCP_RELATIVE = ".agents/mcp_config.json";
@@ -137,19 +138,24 @@ export function mergeAntigravityWorkspaceMcp(
   return { kind: "write", text: `${bom}${JSON.stringify(next, null, 2)}\n`, owned: nextOwned, collisions };
 }
 
-import { resolveDaexCliSpawn } from "../chat/mcpRegistryLaunch";
-
 /** Why a server is not written into the workspace file. */
 export type AntigravityWorkspaceSkip = "secret" | "sse";
 
+export type AntigravityWorkspaceBridgeSpec = {
+  /** DAEX CLI executable path for `daex mcp stdio-bridge registry <serverName>`. */
+  command: string;
+  /** Registry server name to bridge. */
+  serverName: string;
+  adeHome?: string | null;
+  projectRoot?: string | null;
+};
+
 export type AntigravityWorkspaceEntryOptions = {
   /**
-   * When set alongside `serverName`, registry HTTP/SSE servers that carry
-   * secrets (or use SSE) are bridged through DAEX's secret-free stdio bridge
-   * (`daex mcp stdio-bridge registry <name>`) instead of being skipped.
+   * When set, registry HTTP/SSE servers that carry secrets (or use SSE) are
+   * bridged through DAEX's secret-free stdio bridge instead of being skipped.
    */
-  bridgeCommand?: string;
-  serverName?: string;
+  bridge?: AntigravityWorkspaceBridgeSpec;
 };
 
 /**
@@ -166,12 +172,18 @@ export function antigravityWorkspaceEntry(
     ...(server.disallowedTools?.length ? { disabledTools: [...server.disallowedTools] } : {}),
   };
   const bridged = (): { entry: AntigravityMcpEntry } | null => {
-    if (!options?.bridgeCommand || !options?.serverName) return null;
-    const spawn = resolveDaexCliSpawn(options.bridgeCommand);
+    const spec = options?.bridge;
+    if (!spec?.command || !spec.serverName) return null;
+    const launch = registryBridgeLaunch(spec.serverName, {
+      cliCommand: spec.command,
+      adeHome: spec.adeHome,
+      projectRoot: spec.projectRoot,
+    });
     return {
       entry: {
-        command: spawn.command,
-        args: [...spawn.prefixArgs, "mcp", "stdio-bridge", "registry", options.serverName],
+        command: launch.command,
+        args: launch.args,
+        ...(Object.keys(launch.env).length ? { env: launch.env } : {}),
         ...toolFilters,
       },
     };

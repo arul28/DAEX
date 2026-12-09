@@ -34,8 +34,14 @@ import { SettingsToggle } from "../primitives/SettingsControls";
 import { McpSecretWarnings } from "../mcp/McpSecretWarnings";
 import { McpServerDialog } from "../mcp/McpServerDialog";
 import { useMcpSignIn } from "../mcp/mcpSignIn";
-import { missingMcpSecrets, type McpRegistryApi } from "../mcp/useMcpRegistry";
-import { mcpServerStatus, mcpServerStatusView, mcpStatusWantsSignIn, type McpSignInStatus } from "../mcp/mcpServerStatus";
+import { launchScopeFromContext, missingMcpSecrets, type McpRegistryApi } from "../mcp/useMcpRegistry";
+import {
+  mcpServerStatus,
+  mcpServerStatusView,
+  mcpServerTargetLine,
+  mcpStatusWantsSignIn,
+  type McpSignInStatus,
+} from "../mcp/mcpServerStatus";
 import type { IntegrationScopesState } from "./useIntegrationScopes";
 import {
   IntegrationAccountHeader,
@@ -46,11 +52,6 @@ import {
 import "./integrationPage.css";
 import "./connectApps.css";
 import "../mcp/mcpServers.css";
-
-function targetLine(server: Pick<McpRegistryServer, "transport" | "command" | "args" | "url">): string {
-  if (server.transport !== "stdio") return server.url ?? "";
-  return [server.command ?? "", ...(server.args ?? [])].join(" ");
-}
 
 function expiresLine(expiresAt: string | null, where: WhereScope): string {
   const scopeText = where.mode === "everywhere"
@@ -197,12 +198,8 @@ export function CustomMcpAppPage({
 
   const state = useMemo(() => {
     if (!server) return "off-account" as const;
-    return mcpRegistryState(server, registry.off, {
-      machineKey: registry.context.machineKey ?? null,
-      isCloud: registry.context.isCloud === true,
-      ...(registry.context.projectKeys?.length ? { projectKeys: registry.context.projectKeys } : {}),
-    });
-  }, [registry.context.isCloud, registry.context.machineKey, registry.context.projectKeys, registry.off, server]);
+    return mcpRegistryState(server, registry.off, launchScopeFromContext(registry.context));
+  }, [registry.context, registry.off, server]);
 
   const status = useMemo(
     () => (server ? mcpServerStatus(server, registry) : null),
@@ -251,7 +248,23 @@ export function CustomMcpAppPage({
 
   const ready = !isWeb && registry.phase === "ready";
   const remote = server.transport !== "stdio";
-  const target = targetLine(server);
+  const target = mcpServerTargetLine(server);
+  const legacyMachineOff = registry.off.machine.includes(server.name);
+  const legacyProjectOff = registry.off.project.includes(server.name);
+
+  const handleClearLegacyOff = async (level: "machine" | "project") => {
+    setBusy(true);
+    try {
+      const err = await registry.setLevel(server.name, level, true);
+      if (err) {
+        showToast({ tone: "error", title: `Couldn't turn on ${server.label || server.name}`, message: err });
+      } else {
+        notifyScopeUpdated();
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const savePatch = async (patch: Partial<McpRegistryServer>, notifyScope = false) => {
     setBusy(true);
@@ -260,7 +273,18 @@ export function CustomMcpAppPage({
       const err = await registry.saveServer(next, [], "edit");
       if (err) {
         showToast({ tone: "error", title: `Couldn't update ${server.label || server.name}`, message: err });
-      } else if (notifyScope) {
+        return;
+      }
+      // Also clear any legacy per-computer / per-project off-list entry when
+      // the user explicitly saves Computers or Projects here (even if the new
+      // picker value matched the already-saved scope).
+      if ("where" in patch && legacyMachineOff) {
+        await registry.setLevel(server.name, "machine", true);
+      }
+      if ("projects" in patch && legacyProjectOff) {
+        await registry.setLevel(server.name, "project", true);
+      }
+      if (notifyScope) {
         notifyScopeUpdated();
       }
     } finally {
@@ -395,6 +419,38 @@ export function CustomMcpAppPage({
             actions: [
               { label: "Retry", onClick: () => void registry.recheck(server.name) },
               ...(!isWeb ? [{ label: "Edit", onClick: () => setEditingDialog(true), disabled: !ready }] : []),
+            ],
+          }}
+        />
+      ) : null}
+
+      {!isWeb && server.enabled && legacyMachineOff ? (
+        <Banner
+          layout="inline"
+          model={{
+            id: `mcp-legacy-machine-off-${server.name}`,
+            tone: "warning",
+            title: "Turned off on this computer",
+            detail: `This server was switched off on this computer in an earlier version of ${BRAND.NAME}. Turn it back on to follow the Computers setting below.`,
+            report: false,
+            actions: [
+              { label: "Turn on here", onClick: () => void handleClearLegacyOff("machine"), disabled: busy || !ready },
+            ],
+          }}
+        />
+      ) : null}
+
+      {!isWeb && server.enabled && !legacyMachineOff && legacyProjectOff ? (
+        <Banner
+          layout="inline"
+          model={{
+            id: `mcp-legacy-project-off-${server.name}`,
+            tone: "warning",
+            title: "Turned off in this project",
+            detail: `This server was switched off for this project in an earlier version of ${BRAND.NAME}. Turn it back on to follow the Projects setting below.`,
+            report: false,
+            actions: [
+              { label: "Turn on in this project", onClick: () => void handleClearLegacyOff("project"), disabled: busy || !ready },
             ],
           }}
         />

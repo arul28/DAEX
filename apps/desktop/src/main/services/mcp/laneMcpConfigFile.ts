@@ -53,8 +53,8 @@ import {
 } from "./antigravityWorkspaceMcp";
 import {
   NON_SECRET_MCP_BRIDGE_ENV_KEYS,
-  isDaexMcpRegistryBridgeArgs,
-  resolveDaexCliSpawn,
+  isDaexMcpRegistryBridgeEntry,
+  registryBridgeLaunch,
 } from "../chat/mcpRegistryLaunch";
 import { excludeLaneFileFromGit, laneFileExcludeRule, laneFileTrackedByGit, removeLaneFileExcludeRule } from "./laneFileGit";
 import { isPathEnvKey } from "./pathEnvKey";
@@ -97,7 +97,10 @@ export function laneMcpEntry(
   };
   if (server.type === "stdio") {
     const args = [...(server.args ?? [])];
-    const isRegistryBridge = isDaexMcpRegistryBridgeArgs(args);
+    const isRegistryBridge = isDaexMcpRegistryBridgeEntry(
+      { command: server.command, args },
+      options?.bridge?.command,
+    );
     const env = Object.entries(server.env ?? {});
     if (env.some(([key]) => !isPathEnvKey(key) && !(isRegistryBridge && NON_SECRET_MCP_BRIDGE_ENV_KEYS.has(key)))) {
       return { skip: "secret" };
@@ -118,13 +121,19 @@ export function laneMcpEntry(
   // Antigravity's check for a web server: no headers, nothing secret in the URL.
   const web = antigravityWorkspaceEntry({ ...server, type: "http" });
   if (!web || "skip" in web) {
-    if (options?.bridgeCommand && options?.serverName) {
-      const spawn = resolveDaexCliSpawn(options.bridgeCommand);
+    const spec = options?.bridge;
+    if (spec?.command && spec.serverName) {
+      const launch = registryBridgeLaunch(spec.serverName, {
+        cliCommand: spec.command,
+        adeHome: spec.adeHome,
+        projectRoot: spec.projectRoot,
+      });
       return {
         entry: {
           ...(provider === "kimi" ? { transport: "stdio" } : {}),
-          command: spawn.command,
-          args: [...spawn.prefixArgs, "mcp", "stdio-bridge", "registry", options.serverName],
+          command: launch.command,
+          args: launch.args,
+          ...(Object.keys(launch.env).length ? { env: launch.env } : {}),
           ...filters,
         },
       };
@@ -533,13 +542,14 @@ export function syncLaneMcpFile(args: {
    * entries instead of being skipped.
    */
   bridgeCommand?: string;
+  projectRoot?: string | null;
 }): Promise<LaneMcpFileResult> {
   const folder = path.resolve(args.folder);
   const key = `${args.provider}\0${pathKey(folder)}`;
   const previous = queues.get(key) ?? Promise.resolve();
   const run = previous
     .catch(() => undefined)
-    .then(() => syncNow(args.provider, folder, args.servers, args.homeDir ?? os.homedir(), args.bridgeCommand));
+    .then(() => syncNow(args.provider, folder, args.servers, args.homeDir ?? os.homedir(), args.bridgeCommand, args.projectRoot));
   queues.set(key, run);
   void run.finally(() => {
     if (queues.get(key) === run) queues.delete(key);
@@ -553,6 +563,7 @@ async function syncNow(
   servers: CallerMcpServers | null,
   homeDir: string,
   bridgeCommand?: string,
+  projectRoot?: string | null,
 ): Promise<LaneMcpFileResult> {
   const spec = LANE_MCP_SPECS[provider];
   const relative = spec.relative;
@@ -561,7 +572,10 @@ async function syncNow(
   const taken = spec.extraCollisions?.(homeDir) ?? null;
   const desired: Record<string, Entry> = {};
   for (const [name, server] of Object.entries(servers ?? {})) {
-    const mapped = spec.mapEntry(server, bridgeCommand ? { bridgeCommand, serverName: name } : undefined);
+    const mapped = spec.mapEntry(
+      server,
+      bridgeCommand ? { bridge: { command: bridgeCommand, serverName: name, projectRoot: projectRoot ?? folder } } : undefined,
+    );
     if (!mapped) continue;
     if ("skip" in mapped) {
       result[mapped.skip].push(name);

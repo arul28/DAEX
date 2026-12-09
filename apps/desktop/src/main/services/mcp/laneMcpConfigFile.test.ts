@@ -106,11 +106,16 @@ describe("syncLaneMcpFile", () => {
       const agyRaw = fs.readFileSync(path.join(lane, ".agents", "mcp_config.json"), "utf8");
       expect(agyRaw).not.toContain("super-secret-token");
       expect(agyRaw).not.toContain("secret-key");
-      expect(JSON.parse(agyRaw)).toEqual({
-        mcpServers: {
-          higgsfield: { command: "/opt/daex/bin/daex", args: ["mcp", "stdio-bridge", "registry", "higgsfield"] },
-          legacy: { command: "/opt/daex/bin/daex", args: ["mcp", "stdio-bridge", "registry", "legacy"] },
-        },
+      const agyParsed = JSON.parse(agyRaw) as { mcpServers: Record<string, { command: string; args: string[]; env?: Record<string, string> }> };
+      expect(agyParsed.mcpServers.higgsfield).toMatchObject({
+        command: "/opt/daex/bin/daex",
+        args: ["mcp", "stdio-bridge", "registry", "higgsfield"],
+        env: expect.objectContaining({ DAEX_MCP_BRIDGE_PROJECT_ROOT: lane }),
+      });
+      expect(agyParsed.mcpServers.legacy).toMatchObject({
+        command: "/opt/daex/bin/daex",
+        args: ["mcp", "stdio-bridge", "registry", "legacy"],
+        env: expect.objectContaining({ DAEX_MCP_BRIDGE_PROJECT_ROOT: lane }),
       });
 
       const kimi = await syncLaneMcpFile({
@@ -124,11 +129,18 @@ describe("syncLaneMcpFile", () => {
       expect(kimi.secret).toEqual([]);
       const kimiRaw = fs.readFileSync(path.join(lane, ".kimi-code", "mcp.json"), "utf8");
       expect(kimiRaw).not.toContain("super-secret-token");
-      expect(JSON.parse(kimiRaw)).toEqual({
-        mcpServers: {
-          higgsfield: { transport: "stdio", command: "/opt/daex/bin/daex", args: ["mcp", "stdio-bridge", "registry", "higgsfield"] },
-          legacy: { transport: "stdio", command: "/opt/daex/bin/daex", args: ["mcp", "stdio-bridge", "registry", "legacy"] },
-        },
+      const kimiParsed = JSON.parse(kimiRaw) as { mcpServers: Record<string, { transport: string; command: string; args: string[]; env?: Record<string, string> }> };
+      expect(kimiParsed.mcpServers.higgsfield).toMatchObject({
+        transport: "stdio",
+        command: "/opt/daex/bin/daex",
+        args: ["mcp", "stdio-bridge", "registry", "higgsfield"],
+        env: expect.objectContaining({ DAEX_MCP_BRIDGE_PROJECT_ROOT: lane }),
+      });
+      expect(kimiParsed.mcpServers.legacy).toMatchObject({
+        transport: "stdio",
+        command: "/opt/daex/bin/daex",
+        args: ["mcp", "stdio-bridge", "registry", "legacy"],
+        env: expect.objectContaining({ DAEX_MCP_BRIDGE_PROJECT_ROOT: lane }),
       });
     } finally {
       fs.rmSync(root, { recursive: true, force: true });

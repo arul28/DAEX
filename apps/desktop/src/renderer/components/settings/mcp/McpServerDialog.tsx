@@ -13,7 +13,6 @@ import {
 import { parseMcpServerSnippet, type McpServerDefinition } from "../../../../shared/mcpServerImport";
 import {
   DEFAULT_PROJECTS_SCOPE,
-  DEFAULT_WHERE_SCOPE,
   normalizeProjectsScope,
   normalizeWhereScope,
   type ProjectsScope,
@@ -21,10 +20,10 @@ import {
 } from "../../../../shared/whereScope";
 import { Dialog } from "../../ui/dialog";
 import { Banner, noticeKindModel, type NoticeKind } from "../../ui/notice";
-import { ModernRow, ModernRows } from "../primitives";
+import { ModernRows } from "../primitives";
 import { SettingsSegmented } from "../primitives/SettingsControls";
-import { ProjectScopePicker } from "../integrations/ProjectScopePicker";
-import { projectsScopeHint, type IntegrationScopesState } from "../integrations/useIntegrationScopes";
+import { ProjectScopeRow } from "../integrations/integrationAppShared";
+import type { IntegrationScopesState } from "../integrations/useIntegrationScopes";
 import { McpComputersGrid } from "./McpComputersGrid";
 import { McpSecretWarnings } from "./McpSecretWarnings";
 import type { McpSecretValue } from "./useMcpRegistry";
@@ -120,7 +119,7 @@ export function McpServerDialog({
   /** Vault keys this computer holds, so an edit can say which values are saved. Null when unknown. */
   heldSecretKeys: ReadonlySet<string> | null;
   /** Account computers and projects, so new servers pick where they run before saving secrets. */
-  scopes?: IntegrationScopesState;
+  scopes: IntegrationScopesState;
   onClose: () => void;
   /** Resolves to null when saved, or a sentence to show in the dialog. */
   onSave: (server: McpRegistryServer, secrets: McpSecretValue[]) => Promise<string | null>;
@@ -129,7 +128,7 @@ export function McpServerDialog({
   const [where, setWhere] = useState<WhereScope>(() =>
     editing?.where
       ? normalizeWhereScope(editing.where)
-      : scopes?.defaultWhereForNewConnection() ?? DEFAULT_WHERE_SCOPE,
+      : scopes.defaultWhereForNewConnection(),
   );
   const [projects, setProjects] = useState<ProjectsScope>(() =>
     editing?.projects
@@ -443,7 +442,7 @@ export function McpServerDialog({
           </div>
         </div>
 
-        {!editing && scopes ? (
+        {!editing ? (
           <div className="ade-ap-field ade-mcp-dialog-scope">
             <McpComputersGrid
               value={where}
@@ -453,21 +452,13 @@ export function McpServerDialog({
               onChange={setWhere}
             />
             <ModernRows>
-              <ModernRow
-                title="Projects"
-                hint={projectsScopeHint(projects)}
-                control={(
-                  <ProjectScopePicker
-                    value={projects}
-                    projects={scopes.projects}
-                    loading={scopes.projectsLoading}
-                    error={scopes.projectsError}
-                    inDialog
-                    hidePersonalChats
-                    disabled={saving}
-                    onChange={setProjects}
-                  />
-                )}
+              <ProjectScopeRow
+                projects={projects}
+                scopes={scopes}
+                inDialog
+                hidePersonalChats
+                disabled={saving}
+                onChangeProjects={setProjects}
               />
             </ModernRows>
           </div>

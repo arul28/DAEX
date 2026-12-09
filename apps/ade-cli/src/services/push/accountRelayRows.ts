@@ -244,11 +244,9 @@ export function readWhereScope(value: unknown): WhereScope | null {
   return { mode: value.mode, machines: [...value.machines] };
 }
 
-/** One change of where: one computer on or off, a full machine scope, or signed out everywhere. */
-export type AccountVaultWhereChange =
-  | { machine: string; on: boolean }
-  | { end: true }
-  | { where: WhereScope | null };
+import type { AccountVaultWhereChange } from "../../../../desktop/src/shared/types/accountVault";
+
+export type { AccountVaultWhereChange };
 
 export type AccountVaultWrite = {
   scope: string;

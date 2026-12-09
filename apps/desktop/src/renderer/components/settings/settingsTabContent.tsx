@@ -328,7 +328,7 @@ export function openIntegrationFromUrl(searchParams: URLSearchParams, hash: stri
   const fromHash = integrationPageForAnchor(hash);
   if (fromHash) return fromHash;
   const rawParam = searchParams.get("integration")?.trim() ?? "";
-  if (rawParam.slice(0, CUSTOM_PAGE_PREFIX.length).toLowerCase() === CUSTOM_PAGE_PREFIX && rawParam.length > CUSTOM_PAGE_PREFIX.length) {
+  if (/^custom-.+/i.test(rawParam)) {
     return `${CUSTOM_PAGE_PREFIX}${rawParam.slice(CUSTOM_PAGE_PREFIX.length)}`;
   }
   const param = rawParam.toLowerCase();
@@ -404,20 +404,6 @@ function IntegrationsTabContent({
     );
   }
 
-  if (requested === "mcp") {
-    return (
-      <IntegrationRoute onBack={onBack}>
-        <WebSettingsSection entryIds={["mcp.servers", "mcp.found"]}>
-          <McpServersSection
-            registry={registry}
-            scopes={scopes}
-            onOpenServer={(page) => open(page)}
-          />
-        </WebSettingsSection>
-      </IntegrationRoute>
-    );
-  }
-
   if (requested && isMacAppPageId(requested)) {
     return (
       <IntegrationRoute onBack={onBack}>
@@ -436,7 +422,10 @@ function IntegrationsTabContent({
     return (
       <IntegrationRoute onBack={onBack}>
         <WebSettingsSection entryIds={entryIds}>
-          {builtInSection.render({ standalone })}
+          {builtInSection.render({
+            standalone,
+            mcp: { registry, scopes, onOpenServer: open },
+          })}
         </WebSettingsSection>
       </IntegrationRoute>
     );
@@ -489,7 +478,14 @@ function WebAiAccountsPage() {
  */
 type TabSection = {
   entryIds: readonly string[] | "tab";
-  render: (ctx?: { standalone?: boolean }) => React.ReactNode;
+  render: (ctx?: {
+    standalone?: boolean;
+    mcp?: {
+      registry: ReturnType<typeof useMcpRegistry>;
+      scopes: ReturnType<typeof useIntegrationScopes>;
+      onOpenServer: (page: IntegrationsPageId) => void;
+    };
+  }) => React.ReactNode;
   /** For pages under Machines: how the section reaches its machine. */
   machine?: MachineSectionKind;
   /**
@@ -747,7 +743,12 @@ const TAB_SECTIONS: Partial<Record<SettingsTabId, readonly TabSection[]>> = {
     { entryIds: ["integrations.github", "integrations.github-issues-top-bar"], render: () => <UnifiedGitHubPage />, title: "GitHub", group: "github" },
     { entryIds: ["integrations.linear", "integrations.linear-top-bar"], render: (ctx) => <UnifiedProjectTrackerPage kind="linear" standalone={ctx?.standalone ?? false} />, title: "Linear", group: "linear" },
     { entryIds: ["integrations.jira", "integrations.jira-projects", "integrations.jira-top-bar"], render: (ctx) => <UnifiedProjectTrackerPage kind="jira" standalone={ctx?.standalone ?? false} />, title: "Jira", group: "jira" },
-    { entryIds: ["mcp.servers", "mcp.found"], render: () => <McpServersSection />, title: "MCP servers", group: "mcp" },
+    {
+      entryIds: ["mcp.servers", "mcp.found"],
+      render: (ctx) => (ctx?.mcp ? <McpServersSection {...ctx.mcp} /> : null),
+      title: "MCP servers",
+      group: "mcp",
+    },
   ],
   // Account-wide: the plan, hours and computers are the account's, so the page
   // asks this desktop's own main process with no pin and carries no machine kind.

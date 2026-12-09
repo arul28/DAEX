@@ -23,7 +23,7 @@ struct SettingsMcpComputersGrid: View {
   }
 
   private var allSelected: Bool {
-    !machines.isEmpty && selectedCount == machines.count
+    scope.isAllDefault(in: machines)
   }
 
   private var includesCloud: Bool {
@@ -33,7 +33,7 @@ struct SettingsMcpComputersGrid: View {
   private var selectionBadge: String {
     if allSelected { return "All computers" }
     if selectedCount == 0 { return "None" }
-    if selectedCount == 1, let single = machines.first(where: { scope.allowsMachine($0.key) }) {
+    if selectedCount == 1, let single = machines.first(where: { scope.allowsMachine($0) }) {
       return "Only \(single.name)"
     }
     return "\(selectedCount) of \(machines.count)"
@@ -80,7 +80,7 @@ struct SettingsMcpComputersGrid: View {
 
       LazyVGrid(columns: columns, spacing: 8) {
         ForEach(machines) { machine in
-          let checked = scope.allowsMachine(machine.key)
+          let checked = scope.allowsMachine(machine)
           Button {
             onChange(scope.toggling(machine.key, allOptions: machines))
           } label: {

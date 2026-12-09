@@ -1843,30 +1843,25 @@ function CompactWarningNoticeRow({
   const summary = text.replace(/\s+/g, " ");
   const hasDetail = Boolean(detail);
   const isMultiLine = text.includes("\n");
-  if (!hasDetail && !isMultiLine) {
-    return (
-      <div data-testid="compact-warning-notice" className="rounded-lg px-1.5 py-1">
-        <div className="flex min-w-0 items-start gap-2 font-sans text-[length:calc(var(--chat-font-size)*10/14)] leading-relaxed text-amber-200/70">
-          <Warning size={11} weight="duotone" className="mt-0.5 shrink-0 text-amber-300/75" aria-hidden />
-          <span className="min-w-0 whitespace-pre-wrap break-words">{text}</span>
-        </div>
-      </div>
-    );
-  }
+  const expandable = hasDetail || isMultiLine;
   return (
     <div data-testid="compact-warning-notice">
       <InlineDisclosureRow
         summary={(
           <div className="flex min-w-0 items-center gap-2 font-sans text-[length:calc(var(--chat-font-size)*10/14)] text-amber-200/60">
             <Warning size={11} weight="duotone" className="shrink-0 text-amber-300/70" aria-hidden />
-            <span className="min-w-0 truncate" title={summary}>{summary}</span>
+            <span className={expandable ? "min-w-0 truncate" : "min-w-0 whitespace-pre-wrap break-words"} title={expandable ? summary : undefined}>
+              {expandable ? summary : text}
+            </span>
           </div>
         )}
       >
-        <div className="space-y-2 font-sans text-[length:calc(var(--chat-font-size)*10.5/14)] leading-relaxed text-fg/60">
-          {isMultiLine ? <div className="whitespace-pre-wrap break-words">{text}</div> : null}
-          {detail ? renderNoticeDetail(detail) : null}
-        </div>
+        {expandable ? (
+          <div className="space-y-2 font-sans text-[length:calc(var(--chat-font-size)*10.5/14)] leading-relaxed text-fg/60">
+            {isMultiLine ? <div className="whitespace-pre-wrap break-words">{text}</div> : null}
+            {detail ? renderNoticeDetail(detail) : null}
+          </div>
+        ) : undefined}
       </InlineDisclosureRow>
     </div>
   );

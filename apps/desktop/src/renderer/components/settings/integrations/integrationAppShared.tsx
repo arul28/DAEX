@@ -170,6 +170,48 @@ export function useNewAccountDraft({
   };
 }
 
+/** Shared Projects `ModernRow` + `ProjectScopePicker` pair reused across pre-connect, add/import dialogs, and detail pages. */
+export function ProjectScopeRow({
+  projects,
+  scopes,
+  disabled,
+  inDialog = false,
+  hidePersonalChats = false,
+  defaultScopeKind,
+  appName,
+  readOnlyHint,
+  onChangeProjects,
+}: {
+  projects: ProjectsScope;
+  scopes: IntegrationScopesState;
+  disabled?: boolean;
+  inDialog?: boolean;
+  hidePersonalChats?: boolean;
+  defaultScopeKind?: DefaultAppProjectScope;
+  appName?: string;
+  readOnlyHint?: string | null;
+  onChangeProjects: (next: ProjectsScope) => void;
+}) {
+  return (
+    <ModernRow
+      title="Projects"
+      hint={readOnlyHint ?? projectsScopeHint(projects, defaultScopeKind, appName)}
+      control={(
+        <ProjectScopePicker
+          value={projects}
+          projects={scopes.projects}
+          loading={scopes.projectsLoading}
+          error={scopes.projectsError}
+          inDialog={inDialog}
+          hidePersonalChats={hidePersonalChats}
+          disabled={disabled}
+          onChange={onChangeProjects}
+        />
+      )}
+    />
+  );
+}
+
 /** Shared Computers + Projects `ModernRow` pair for account cards, pre-connect, and dialogs. */
 export function IntegrationScopeRows({
   where,
@@ -214,21 +256,16 @@ export function IntegrationScopeRows({
           />
         )}
       />
-      <ModernRow
-        title="Projects"
-        hint={readOnlyHint ?? projectsScopeHint(projects, defaultScopeKind, appName)}
-        control={(
-          <ProjectScopePicker
-            value={projects}
-            projects={scopes.projects}
-            loading={scopes.projectsLoading}
-            error={scopes.projectsError}
-            inDialog={inDialog}
-            hidePersonalChats={hidePersonalChats}
-            disabled={disabled}
-            onChange={onChangeProjects}
-          />
-        )}
+      <ProjectScopeRow
+        projects={projects}
+        scopes={scopes}
+        disabled={disabled}
+        inDialog={inDialog}
+        hidePersonalChats={hidePersonalChats}
+        defaultScopeKind={defaultScopeKind}
+        appName={appName}
+        readOnlyHint={readOnlyHint}
+        onChangeProjects={onChangeProjects}
       />
     </>
   );

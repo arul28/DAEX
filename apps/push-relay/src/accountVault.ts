@@ -778,11 +778,28 @@ const SAME_ROW = (row: string, item: string): string =>
 
 type WhereChange =
   /** One computer (a machine key, or DAEX Cloud's) on or off. */
-  | { machine: string; on: boolean }
+  | { kind: "machine"; machine: string; on: boolean }
   /** Signed out everywhere: no computer keeps a copy, and the value is gone. */
-  | { end: true }
-  /** Replace the full machine scope on these rows (everywhere clears restrictions). */
-  | { where: WhereScope };
+  | { kind: "end" }
+  /** Replace the full machine scope on these rows (null or everywhere clears restrictions). */
+  | { kind: "where"; where: WhereScope };
+
+/** Parse the single change mode (`end`, `machine`+`on`, or `where`) from a `PUT vault/where` body. */
+function parseWhereChange(body: Record<string, unknown>): WhereChange | null {
+  const hasEnd = body.end === true;
+  const hasMachine = body.machine !== undefined || body.on !== undefined;
+  const hasWhere = "where" in body;
+  if ([hasEnd, hasMachine, hasWhere].filter(Boolean).length !== 1) return null;
+  if (hasEnd) return { kind: "end" };
+  if (hasMachine) {
+    const machine = requiredString(body.machine, MAX_MACHINE_KEY_LENGTH);
+    return machine && typeof body.on === "boolean" ? { kind: "machine", machine, on: body.on } : null;
+  }
+  if (body.where === null) return { kind: "where", where: { mode: "everywhere", machines: [] } };
+  const parsed = parseWhere(body.where);
+  if (!parsed) return null;
+  return { kind: "where", where: parsed.mode === "everywhere" ? { mode: "everywhere", machines: [] } : parsed };
+}
 
 /** `current` with one computer on or off; null (no choice yet, and none needed) stays null. */
 function nextWhere(current: WhereScope | null, change: { machine: string; on: boolean }): WhereScope | null {
@@ -792,6 +809,17 @@ function nextWhere(current: WhereScope | null, change: { machine: string; on: bo
   if (scope.mode === "only") return { mode: "only", machines: change.on ? [...others, change.machine] : others };
   if (change.on) return others.length && scope.mode === "except" ? { mode: "except", machines: others } : { mode: "everywhere", machines: [] };
   return { mode: "except", machines: [...(scope.mode === "except" ? others : []), change.machine] };
+}
+
+function nextWhereFor(current: WhereScope | null, change: WhereChange): WhereScope | null {
+  switch (change.kind) {
+    case "end":
+      return { mode: "only", machines: [] };
+    case "where":
+      return change.where;
+    case "machine":
+      return nextWhere(current, change);
+  }
 }
 
 /**
@@ -813,28 +841,7 @@ async function handleWhereWrite(request: Request, env: VaultEnv, userId: string)
   if (!isRecord(body) || !Array.isArray(body.items) || !body.items.length || body.items.length > MAX_WHERE_ITEMS) {
     return json({ ok: false, error: "items array required" }, { status: 400 });
   }
-  const hasEnd = body.end === true;
-  const hasMachine = body.machine !== undefined || body.on !== undefined;
-  const hasWhere = "where" in body;
-  if ([hasEnd, hasMachine, hasWhere].filter(Boolean).length !== 1) {
-    return json({ ok: false, error: "invalid where" }, { status: 400 });
-  }
-  let change: WhereChange | null = null;
-  if (hasEnd) {
-    change = { end: true };
-  } else if (hasMachine) {
-    const machine = requiredString(body.machine, MAX_MACHINE_KEY_LENGTH);
-    change = machine && typeof body.on === "boolean" ? { machine, on: body.on } : null;
-  } else if (hasWhere) {
-    if (body.where === null) {
-      change = { where: { mode: "everywhere", machines: [] } };
-    } else {
-      const parsed = parseWhere(body.where);
-      if (parsed) {
-        change = { where: parsed.mode === "everywhere" ? { mode: "everywhere", machines: [] } : parsed };
-      }
-    }
-  }
+  const change = parseWhereChange(body);
   if (!change) return json({ ok: false, error: "invalid where" }, { status: 400 });
   const refs: Array<{ scope: string; kind: string; key: string }> = [];
   for (const value of body.items) {
@@ -847,7 +854,7 @@ async function handleWhereWrite(request: Request, env: VaultEnv, userId: string)
     if (!scope || !key || (!isProviderLogin && !isMcpSecret)) {
       return json({ ok: false, error: "invalid item" }, { status: 400 });
     }
-    if ("end" in change && !isProviderLogin) {
+    if (change.kind === "end" && !isProviderLogin) {
       return json({ ok: false, error: "invalid item" }, { status: 400 });
     }
     refs.push({ scope, kind, key });
@@ -858,28 +865,24 @@ async function handleWhereWrite(request: Request, env: VaultEnv, userId: string)
       const row = await readVaultRow(env, userId, ref);
       if (!row || row.deleted) continue;
       const current = storedWhere(row.where_scope);
-      const next: WhereScope | null = "end" in change
-        ? { mode: "only", machines: [] }
-        : "where" in change
-          ? change.where
-          : nextWhere(current, change);
+      const next = nextWhereFor(current, change);
       if (!next) continue;
       if (next.machines.length > MAX_WHERE_MACHINES) return json({ ok: false, error: "invalid where" }, { status: 400 });
-      if ("where" in change && current === null && next.mode === "everywhere") continue;
+      if (change.kind === "where" && current === null && next.mode === "everywhere") continue;
       const where = JSON.stringify(next);
-      if (!("end" in change) && where === JSON.stringify(current)) continue;
+      if (change.kind !== "end" && where === JSON.stringify(current)) continue;
       writes.set(`${ref.scope} ${ref.kind} ${ref.key}`, { ...ref, was: row.updated_at, where });
     }
     if (!writes.size) return json({ ok: true, changed: 0 });
     const items = JSON.stringify([...writes.values()]);
     const at = new Date().toISOString();
     const releaseMcpOwner =
-      "where" in change && change.where.mode !== "everywhere"
+      change.kind === "where" && change.where.mode !== "everywhere"
         ? ", refresh_owner = case when item_kind = 'secret' and refresh_owner is not null then 'released' else refresh_owner end"
         : "";
     const result = await env.DB.prepare(`
       update account_vault_items
-      set where_scope = json_extract(item.value, '$.where'), where_at = ?, updated_at = ${NEXT_UPDATED_AT}${"end" in change ? ", deleted = 1, ciphertext = '', refresh_owner = null" : releaseMcpOwner}
+      set where_scope = json_extract(item.value, '$.where'), where_at = ?, updated_at = ${NEXT_UPDATED_AT}${change.kind === "end" ? ", deleted = 1, ciphertext = '', refresh_owner = null" : releaseMcpOwner}
       from json_each(?) as item
       where user_id = ? and ${SAME_ROW("account_vault_items", "item")}
         and (

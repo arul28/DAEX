@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import { ArrowClockwise, CaretLeft, CaretRight, MagnifyingGlass, Plugs, Plus } from "@phosphor-icons/react";
 import { REGISTRY_MCP_PROVIDER_IDS, registryMcpSupport } from "../../../../shared/callerMcpServers";
 import { matchMcpCatalogue } from "../../../../shared/mcpCatalogue";
@@ -23,27 +23,29 @@ import type { McpConfigProvider, McpFoundServer } from "../../../../shared/types
 import { BRAND } from "../../../../shared/brand";
 import { flashRowHighlight } from "../../../lib/flashRowHighlight";
 import { plainErrorText } from "../../../lib/plainError";
-import { showToast } from "../../app/toast/toastStore";
+import { READABLE_TOAST_DURATION_MS, showToast } from "../../app/toast/toastStore";
 import { ProviderLogo } from "../../shared/ProviderLogos";
 import { Button } from "../../ui/Button";
 import { Dialog } from "../../ui/dialog";
 import { Banner } from "../../ui/notice";
 import { ModernPage, ModernRow, ModernRows, ModernSection } from "../primitives/SettingsModern";
 import { SolidLogo } from "../providers/ProviderHero";
-import { ProjectScopePicker } from "../integrations/ProjectScopePicker";
+import { ProjectScopeRow } from "../integrations/integrationAppShared";
 import type { IntegrationsPageId } from "../integrations/IntegrationsHome";
-import {
-  projectsScopeHint,
-  useIntegrationScopes,
-  type IntegrationScopesState,
-} from "../integrations/useIntegrationScopes";
+import type { IntegrationScopesState } from "../integrations/useIntegrationScopes";
 import { mcpCatalogueBrand } from "./mcpCatalogueBrand";
 import { McpComputersGrid } from "./McpComputersGrid";
 import { McpSecretWarnings, mcpServerHoldsPlainSecret } from "./McpSecretWarnings";
 import { McpServerDialog } from "./McpServerDialog";
 import { useMcpSignIn } from "./mcpSignIn";
-import { useMcpRegistry, type McpRegistryApi } from "./useMcpRegistry";
-import { mcpServerStatus, mcpServerStatusView, mcpStatusWantsSignIn } from "./mcpServerStatus";
+import { launchScopeFromContext, type McpRegistryApi } from "./useMcpRegistry";
+import {
+  mcpServerPageId,
+  mcpServerStatus,
+  mcpServerStatusView,
+  mcpServerTargetLine,
+  mcpStatusWantsSignIn,
+} from "./mcpServerStatus";
 import "./mcpServers.css";
 import "../integrations/integrationPage.css";
 import "../integrations/connectApps.css";
@@ -88,22 +90,6 @@ function list(names: readonly string[]): string {
   return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
 }
 
-function targetLine(server: Pick<McpRegistryServer, "transport" | "command" | "args" | "url">): string {
-  if (server.transport !== "stdio") return server.url ?? "";
-  return [server.command ?? "", ...(server.args ?? [])].join(" ");
-}
-
-function compactTarget(server: Pick<McpRegistryServer, "transport" | "command" | "args" | "url">): string {
-  if (server.transport !== "stdio" && server.url) {
-    try {
-      return new URL(server.url).host;
-    } catch {
-      return server.url;
-    }
-  }
-  return targetLine(server);
-}
-
 const MCP_PAGE_SIZE = 10;
 
 function matchesQuery(needle: string, server: Pick<McpRegistryServer, "name" | "transport" | "command" | "args" | "url"> & { label?: string }): boolean {
@@ -111,7 +97,7 @@ function matchesQuery(needle: string, server: Pick<McpRegistryServer, "name" | "
   return (
     server.name.toLowerCase().includes(needle)
     || (server.label?.toLowerCase().includes(needle) ?? false)
-    || targetLine(server).toLowerCase().includes(needle)
+    || mcpServerTargetLine(server).toLowerCase().includes(needle)
   );
 }
 
@@ -144,33 +130,7 @@ function McpPager({ total, page, pages, onPage, label }: {
   );
 }
 
-export function McpServersSection(props: {
-  registry?: McpRegistryApi;
-  scopes?: IntegrationScopesState;
-  onOpenServer?: (page: IntegrationsPageId) => void;
-} = {}) {
-  if (props.registry && props.scopes && props.onOpenServer) {
-    return <McpServersView registry={props.registry} scopes={props.scopes} onOpenServer={props.onOpenServer} />;
-  }
-  return <McpServersStandalone />;
-}
-
-function McpServersStandalone() {
-  const registry = useMcpRegistry();
-  const scopes = useIntegrationScopes();
-  const location = useLocation();
-  const navigate = useNavigate();
-  const [searchParams] = useSearchParams();
-  const onOpenServer = useCallback((page: IntegrationsPageId) => {
-    const next = new URLSearchParams(searchParams);
-    next.set("integration", page);
-    next.delete("mcpServer");
-    navigate({ pathname: location.pathname, search: `?${next.toString()}`, hash: "" }, { replace: true });
-  }, [location.pathname, navigate, searchParams]);
-  return <McpServersView registry={registry} scopes={scopes} onOpenServer={onOpenServer} />;
-}
-
-function McpServersView({
+export function McpServersSection({
   registry,
   scopes,
   onOpenServer,
@@ -253,7 +213,7 @@ function McpServersView({
           tone: "warning",
           title: `Imported ${importedServer.name}`,
           message: "Its arguments or URL look like they hold a secret. That part syncs as plain text. Edit it to move the secret.",
-          durationMs: 18_000,
+          durationMs: READABLE_TOAST_DURATION_MS,
         }
       : { tone: "success", title: `Imported ${importedServer.name}`, message: "New chats get it within the scope you chose." });
   };
@@ -331,10 +291,7 @@ function McpServersView({
                   scopes={scopes}
                   readOnly={!ready}
                   signingIn={signingIn === server.name}
-                  onOpen={() => {
-                    const catalogue = matchMcpCatalogue(server);
-                    onOpenServer(catalogue ? `vendor-${catalogue.id}` : `custom-${server.name}`);
-                  }}
+                  onOpen={() => onOpenServer(mcpServerPageId(server))}
                   onSignIn={() => void handleSignIn(server)}
                 />
               ))}
@@ -383,7 +340,7 @@ function McpServersView({
                         </button>
                       </span>
                     </div>
-                    <div className="ade-mcp-target" title={targetLine(server)}>{targetLine(server)}</div>
+                    <div className="ade-mcp-target" title={mcpServerTargetLine(server)}>{mcpServerTargetLine(server)}</div>
                     <McpSecretWarnings server={server} compact />
                   </div>
                 </div>
@@ -453,7 +410,7 @@ function McpServersView({
                   <FoundFrom providers={importing.providers} />
                 </span>
               </div>
-              <div className="ade-mcp-target" title={targetLine(importing)}>{targetLine(importing)}</div>
+              <div className="ade-mcp-target" title={mcpServerTargetLine(importing)}>{mcpServerTargetLine(importing)}</div>
               <McpSecretWarnings server={importing} compact />
             </div>
 
@@ -466,21 +423,13 @@ function McpServersView({
             />
 
             <ModernRows>
-              <ModernRow
-                title="Projects"
-                hint={projectsScopeHint(importProjects)}
-                control={(
-                  <ProjectScopePicker
-                    value={importProjects}
-                    projects={scopes.projects}
-                    loading={scopes.projectsLoading}
-                    error={scopes.projectsError}
-                    inDialog
-                    hidePersonalChats
-                    disabled={importBusy}
-                    onChange={setImportProjects}
-                  />
-                )}
+              <ProjectScopeRow
+                projects={importProjects}
+                scopes={scopes}
+                inDialog
+                hidePersonalChats
+                disabled={importBusy}
+                onChangeProjects={setImportProjects}
               />
             </ModernRows>
 
@@ -525,12 +474,7 @@ function CompactServerRow({
   const where = normalizeWhereScope(server.where ?? DEFAULT_WHERE_SCOPE);
   const projects = normalizeProjectsScope(server.projects ?? DEFAULT_PROJECTS_SCOPE);
 
-  const state = mcpRegistryState(server, registry.off, {
-    ...(registry.context.machineKey || registry.context.isCloud
-      ? { machineKey: registry.context.machineKey ?? null, isCloud: registry.context.isCloud === true }
-      : {}),
-    ...(registry.context.projectKeys?.length ? { projectKeys: registry.context.projectKeys } : {}),
-  });
+  const state = mcpRegistryState(server, registry.off, launchScopeFromContext(registry.context));
   const remote = server.transport !== "stdio";
   const status = mcpServerStatus(server, registry);
   const statusView = mcpServerStatusView(status);
@@ -546,7 +490,7 @@ function CompactServerRow({
   }, [remote, signingIn, state, status.kind, statusView.label, statusView.tone]);
 
   const scopeSummary = useMemo(() => {
-    const parts: string[] = [compactTarget(server)];
+    const parts: string[] = [mcpServerTargetLine(server, { compact: true })];
     parts.push(formatWhereLabel(where, scopes.machines));
     if (projects.mode !== "all") {
       parts.push(formatProjectsLabel(projects, scopes.projects));

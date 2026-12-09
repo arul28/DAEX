@@ -2279,6 +2279,7 @@ import {
   callerMcpDeliveryProblem,
   callerMcpMissingHeadersNotice,
   callerMcpClaudeDisallowedTools,
+  callerMcpSupport,
   describeCallerMcpDeliveryProblem,
   codexConfiguredMcpServerNames,
   codexDisabledMcpServerOverrides,
@@ -14899,6 +14900,32 @@ export function createAgentChatService(args: {
   };
 
   /**
+   * Caller MCP servers for `managed` with any remote (`http`/`sse`) registry
+   * servers whose transport `provider` lacks natively rewritten into DAEX's
+   * secret-free `daex mcp stdio-bridge registry <name>` stdio server.
+   */
+  const bridgedCallerServersFor = (
+    managed: ManagedChatSession,
+    provider: AgentChatProvider,
+  ): CallerMcpServers | null => {
+    const raw = callerMcpServersForLaunch(managed);
+    const nativeUnsupported = (callerMcpSupport(provider)?.unsupportedTransports ?? [])
+      .filter((t): t is "http" | "sse" => t === "http" || t === "sse");
+    if (!nativeUnsupported.length) return raw;
+    const personal = isPersonalSession(managed.session);
+    return bridgeRegistryRemoteServers(
+      raw,
+      registryRemoteServerNamesFor(managed, raw),
+      {
+        transports: nativeUnsupported,
+        adeHome: args.machineAdeHome,
+        projectRoot: personal ? null : args.projectRoot,
+        isPersonalChat: personal,
+      },
+    );
+  };
+
+  /**
    * Thread-level Codex config for one session. A session keeps the user's Codex
    * config untouched unless an external embedder injected servers or asked for
    * strict mode.
@@ -14907,18 +14934,7 @@ export function createAgentChatService(args: {
     managed: ManagedChatSession,
     reasoningEffort: string | null | undefined,
   ): Promise<{ config: Record<string, unknown> }> => {
-    const rawCallerServers = callerMcpServersForLaunch(managed);
-    // Codex has no native SSE client; bridge registry SSE servers over stdio
-    // via `daex mcp stdio-bridge registry <name>` without writing secrets.
-    const callerServers = bridgeRegistryRemoteServers(
-      rawCallerServers,
-      registryRemoteServerNamesFor(managed, rawCallerServers),
-      {
-        transports: ["sse"],
-        adeHome: args.machineAdeHome,
-        projectRoot: isPersonalSession(managed.session) ? null : args.projectRoot,
-      },
-    );
+    const callerServers = bridgedCallerServersFor(managed, "codex");
     // A side chat is strict: approval `never` means no card could stop an MCP
     // call, and an MCP tool can change anything.
     const sideChat = Boolean(managed.session.sideChatParentSessionId);
@@ -24102,16 +24118,7 @@ export function createAgentChatService(args: {
     mode: Pick<PiSdkMcpInit, "approval" | "userConfig">,
   ): Promise<PiSdkMcpInit> => {
     const leases = await ensureHttpMcpLeases(managed);
-    const rawCallerServers = callerMcpServersForLaunch(managed);
-    const callerServers = bridgeRegistryRemoteServers(
-      rawCallerServers,
-      registryRemoteServerNamesFor(managed, rawCallerServers),
-      {
-        transports: ["sse"],
-        adeHome: args.machineAdeHome,
-        projectRoot: isPersonalSession(managed.session) ? null : args.projectRoot,
-      },
-    );
+    const callerServers = bridgedCallerServersFor(managed, "pi");
     const servers = {
       ...piSdkMcpServersFromCaller(callerServers),
       ...Object.fromEntries(leases.map((lease) => [
@@ -43874,7 +43881,7 @@ export function createAgentChatService(args: {
     runtimeEnv: NodeJS.ProcessEnv,
   ): Promise<{
     mcpServers: AcpMcpServer[];
-    registryMcpBridge?: { names: ReadonlySet<string>; command: string; env?: Record<string, string> };
+    registryMcpBridge?: NonNullable<Parameters<typeof openAcpSession>[0]["registryMcpBridge"]>;
     daexHttpMcpLeases: Array<{
       name: string;
       url: string;
@@ -43906,9 +43913,11 @@ export function createAgentChatService(args: {
       ...(lease.headers ? { headers: lease.headers } : {}),
       stdioBridgeCommand: cliCommand,
     }));
+    const personal = isPersonalSession(managed.session);
     const bridgeEnv = buildRegistryBridgeContextEnv({
       adeHome: args.machineAdeHome,
-      projectRoot: isPersonalSession(managed.session) ? null : args.projectRoot,
+      projectRoot: personal ? null : args.projectRoot,
+      isPersonalChat: personal,
     });
     return {
       mcpServers: callerServers,
@@ -45250,16 +45259,7 @@ export function createAgentChatService(args: {
 
   const museMcpServersFor = async (managed: ManagedChatSession) => {
     const leases = await ensureHttpMcpLeases(managed);
-    const rawCaller = callerMcpServersForLaunch(managed);
-    const caller = bridgeRegistryRemoteServers(
-      rawCaller,
-      registryRemoteServerNamesFor(managed, rawCaller),
-      {
-        transports: ["sse"],
-        adeHome: args.machineAdeHome,
-        projectRoot: isPersonalSession(managed.session) ? null : args.projectRoot,
-      },
-    );
+    const caller = bridgedCallerServersFor(managed, "muse");
     // ADE's own servers last, so a caller reusing an ADE server name cannot
     // displace the lease (the same rule the Droid path follows).
     return toMuseSessionMcpServers({

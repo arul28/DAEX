@@ -43,14 +43,14 @@ import { McpComputersGrid } from "../mcp/McpComputersGrid";
 import { useMcpSignIn } from "../mcp/mcpSignIn";
 import type { McpRegistryApi, McpSecretValue } from "../mcp/useMcpRegistry";
 import { mcpServerStatus, mcpServerStatusView, mcpStatusWantsSignIn } from "../mcp/mcpServerStatus";
-import { ProjectScopePicker } from "./ProjectScopePicker";
-import { projectsScopeHint, type IntegrationScopesState } from "./useIntegrationScopes";
+import type { IntegrationScopesState } from "./useIntegrationScopes";
 import "./integrationPage.css";
 import "./connectApps.css";
 import "../mcp/mcpServers.css";
 import {
   IntegrationAccountHeader,
   IntegrationScopeRows,
+  ProjectScopeRow,
   notifyScopeUpdated,
   useNewAccountDraft,
   type IntegrationStatusTone,
@@ -414,20 +414,15 @@ export function VendorMcpAppPage({
               />
             </div>
             <ModernRows>
-              <ModernRow
-                title="Projects"
-                hint={isWeb ? "Set on your computer." : projectsScopeHint(draft.preProjects, defaultScopeKind, entry.name)}
-                control={(
-                  <ProjectScopePicker
-                    value={draft.preProjects}
-                    projects={scopes.projects}
-                    loading={scopes.projectsLoading}
-                    error={scopes.projectsError}
-                    hidePersonalChats
-                    disabled={busy || isWeb}
-                    onChange={draft.setPreProjects}
-                  />
-                )}
+              <ProjectScopeRow
+                projects={draft.preProjects}
+                scopes={scopes}
+                hidePersonalChats
+                defaultScopeKind={defaultScopeKind}
+                appName={entry.name}
+                readOnlyHint={isWeb ? "Set on your computer." : null}
+                disabled={busy || isWeb}
+                onChangeProjects={draft.setPreProjects}
               />
               <ModernRow
                 title="Permissions"
@@ -564,21 +559,15 @@ export function VendorMcpAppPage({
                 />
               )}
             />
-            <ModernRow
-              title="Projects"
-              hint={projectsScopeHint(draft.addProjects, defaultScopeKind, entry.name)}
-              control={(
-                <ProjectScopePicker
-                  value={draft.addProjects}
-                  projects={scopes.projects}
-                  loading={scopes.projectsLoading}
-                  error={scopes.projectsError}
-                  inDialog
-                  hidePersonalChats
-                  disabled={busy}
-                  onChange={draft.setAddProjects}
-                />
-              )}
+            <ProjectScopeRow
+              projects={draft.addProjects}
+              scopes={scopes}
+              inDialog
+              hidePersonalChats
+              defaultScopeKind={defaultScopeKind}
+              appName={entry.name}
+              disabled={busy}
+              onChangeProjects={draft.setAddProjects}
             />
             {secretSpecs.map((spec) => (
               <ModernRow

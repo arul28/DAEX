@@ -1,0 +1,344 @@
+/**
+ * MCP OAuth token renewal and runtime auth lookup shared by the desktop app
+ * (`mcpRegistryService.startRenewal`) and the long-lived headless brain
+ * (`daex serve`, including DAEX Cloud Linux/macOS computers).
+ */
+
+import path from "node:path";
+
+import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
+import {
+  MCP_SECRET_VAULT_KIND,
+  mcpOAuthRequiredVaultKey,
+  mcpOAuthTokenState,
+  mcpOAuthVaultKey,
+  mcpRegistryState,
+  mcpServerAllowedOnMachine,
+  parseMcpOAuthToken,
+  sameMcpServerUrl,
+  type McpOAuthToken,
+  type McpRegistryServer,
+} from "../../../shared/mcpRegistry";
+import {
+  CredentialRenewalLockTimeoutError,
+  credentialRenewalLockFileName,
+  withCredentialRenewalLock,
+} from "../account/credentialRenewalLock";
+import {
+  decideRotatingRenewal,
+  type RotatingCredentialVault,
+} from "../account/rotatingCredentialOwner";
+import { safeVault } from "../account/accountVaultRead";
+import { describeVaultFailure } from "../account/vaultWrite";
+import { readCachedMcpRegistry, readLocalDeviceId } from "./mcpRegistryCache";
+import type { McpRegistryContext } from "../../../shared/types/mcpRegistry";
+import { refreshMcpOAuthToken, type McpFetch } from "./mcpOAuth";
+
+/**
+ * Renew a sign-in this close to running out, or after it has, when the server
+ * gave a refresh token. Many servers issue one-hour tokens, so this is what
+ * keeps agents signed in.
+ */
+export const REFRESH_WITHIN_MS = 15 * 60 * 1000;
+/** How often this computer looks for sign-ins to renew while DAEX runs. */
+export const RENEW_EVERY_MS = 5 * 60 * 1000;
+/** The refresh call times out at 10 s; a lock older than this is a crashed holder's. */
+const RENEW_LOCK_STALE_MS = 60 * 1000;
+const RENEW_LOCK_TIMEOUT_MS = 20 * 1000;
+const renewingMcpOAuthTokens = new Map<string, Promise<McpOAuthToken>>();
+
+export type McpTokenStore = {
+  read: (key: string) => Promise<string | null>;
+  write: (key: string, value: string, refreshOwner: string | null) => Promise<boolean>;
+  vault: RotatingCredentialVault | null;
+};
+
+export type McpRenewalLogger = {
+  warn: (event: string, meta?: Record<string, unknown>) => void;
+  info?: (event: string, meta?: Record<string, unknown>) => void;
+};
+
+export function mcpTokenDue(token: McpOAuthToken): boolean {
+  return Boolean(token.refreshToken && token.expiresAt && Date.parse(token.expiresAt) - Date.now() < REFRESH_WITHIN_MS);
+}
+
+/**
+ * Enabled remote (`http`/`sse`) registry servers that are allowed to run on
+ * this computer, shared by both desktop and headless renewal loops.
+ */
+export function renewableServersHere(context: McpRegistryContext): Array<McpRegistryServer & { url: string }> {
+  const servers = context.cached?.servers ?? [];
+  const scope = { machineKey: context.machineKey ?? null, isCloud: context.isCloud === true };
+  const out: Array<McpRegistryServer & { url: string }> = [];
+  for (const server of servers) {
+    if (server.transport === "stdio" || !server.url || !server.enabled) continue;
+    if (!mcpServerAllowedOnMachine(server, scope)) continue;
+    out.push({ ...server, url: server.url });
+  }
+  return out;
+}
+
+/**
+ * Renew one due sign-in, if this machine is the one that renews it.
+ *
+ * One owner renews, everyone else reads (see `rotatingCredentialOwner.ts`). A
+ * machine that is not the owner returns whatever the vault holds now, which is
+ * the owner's latest token once it has published. On the owner, the desktop
+ * app and the brain take a file lock, and whoever gets it second finds the
+ * token already renewed and uses it.
+ */
+export async function renewDueMcpToken(args: {
+  key: string;
+  raw: string;
+  token: McpOAuthToken;
+  store: McpTokenStore;
+  adeHome: string;
+  fetchImpl: McpFetch;
+  logger?: McpRenewalLogger | null;
+  server: string;
+}): Promise<McpOAuthToken> {
+  const { key, token, store } = args;
+  if (!mcpTokenDue(token)) return token;
+  const existing = renewingMcpOAuthTokens.get(key);
+  if (existing) return await existing;
+  const deviceId = readLocalDeviceId(args.adeHome);
+  const readLatest = async (): Promise<{ raw: string | null; token: McpOAuthToken | null }> => {
+    const raw = await store.read(key);
+    return { raw, token: parseMcpOAuthToken(raw) };
+  };
+  const pending = (async (): Promise<McpOAuthToken> => {
+    const verdict = await decideRotatingRenewal({
+      vault: store.vault,
+      deviceId,
+      ref: { scope: ACCOUNT_SCOPE_ALL, kind: MCP_SECRET_VAULT_KIND, key },
+      expiresAtMs: token.expiresAt ? Date.parse(token.expiresAt) : null,
+      currentValue: args.raw,
+      logger: args.logger,
+      logContext: { source: "mcp_oauth", server: args.server },
+    });
+    if (!verdict.renew) {
+      // Another machine renews this one. Its latest token, when it has published.
+      const latest = await readLatest();
+      return latest.token ?? token;
+    }
+    const renewUnderLock = async (): Promise<McpOAuthToken> => {
+      const latest = await readLatest();
+      // A sibling process on this machine renewed while this one waited.
+      if (latest.raw !== args.raw) return latest.token ?? token;
+      const renewed = await refreshMcpOAuthToken(token, args.fetchImpl);
+      // The sign-in keeps working until it runs out, and the row then asks for
+      // a new one, so a failed renewal is logged rather than shown.
+      if (typeof renewed === "string") {
+        args.logger?.warn("mcp_registry.oauth_refresh_failed", { reason: renewed });
+        return token;
+      }
+      if (await store.write(key, JSON.stringify(renewed), deviceId)) return renewed;
+      args.logger?.warn("mcp_registry.oauth_refresh_not_saved", { server: args.server });
+      return token;
+    };
+    try {
+      return await withCredentialRenewalLock(
+        path.join(args.adeHome, "secrets"),
+        credentialRenewalLockFileName("mcp-oauth-renew", key),
+        renewUnderLock,
+        { timeoutMs: RENEW_LOCK_TIMEOUT_MS, staleMs: RENEW_LOCK_STALE_MS },
+      );
+    } catch (error) {
+      if (!(error instanceof CredentialRenewalLockTimeoutError)) throw error;
+      // Another process on this machine is still renewing; use what is stored.
+      return (await readLatest()).token ?? token;
+    }
+  })().finally(() => renewingMcpOAuthTokens.delete(key));
+  renewingMcpOAuthTokens.set(key, pending);
+  return await pending;
+}
+
+/**
+ * What the registry holds for a server URL a provider wants a sign-in for.
+ * `serverName` is the registry's name for it (the provider may call it
+ * something else); `off` means it is switched off here, so no token is handed over.
+ */
+export type McpRegistryAuthLookup = {
+  accessToken?: string;
+  expiresIn?: number;
+  registryConfigured: boolean;
+  serverName?: string;
+  off?: boolean;
+};
+
+export type McpRegistryAuthLookupContext = {
+  serverName?: string | null;
+  projectRoot?: string | null;
+  isPersonalChat?: boolean;
+};
+
+export function createMcpRegistryAuthTokenResolver(args: {
+  adeHome: string;
+  readSecret: (key: string) => string | null | Promise<string | null>;
+  /** `refreshOwner` is this machine's device id when it renewed the token. */
+  writeSecret: (key: string, value: string, refreshOwner: string | null) => boolean | Promise<boolean>;
+  /**
+   * The account vault, for who-renews. Without it this resolver renews as a
+   * single machine would (still under the machine-local lock).
+   */
+  getVault?: () => RotatingCredentialVault | null | undefined;
+  logger?: { warn: (event: string, meta?: Record<string, unknown>) => void } | null;
+  fetch?: McpFetch;
+}): (serverUrl: string, lookupContext?: McpRegistryAuthLookupContext) => Promise<McpRegistryAuthLookup> {
+  const fetchImpl = args.fetch ?? fetch;
+  const resolveVault = (): RotatingCredentialVault | null => safeVault(args.getVault, (error) => {
+    args.logger?.warn("mcp_registry.account_vault_unavailable", { error: describeVaultFailure(error) });
+  });
+  return async (serverUrl, lookupContext) => {
+    const url = serverUrl.trim();
+    if (!url) return { registryConfigured: false };
+    try {
+      const projectRoot = lookupContext?.projectRoot?.trim() || null;
+      const context = readCachedMcpRegistry(args.adeHome, projectRoot);
+      const { cached } = context;
+      if (!cached) return { registryConfigured: false };
+      const allMatches = cached.servers.filter((candidate) => sameMcpServerUrl(candidate.url, url));
+      if (!allMatches.length) return { registryConfigured: false };
+      const requestedName = lookupContext?.serverName?.trim() || null;
+      const exactMatch = requestedName ? allMatches.find((candidate) => candidate.name === requestedName) : null;
+      const matches = exactMatch ? [exactMatch] : allMatches;
+      const scope = {
+        machineKey: context.machineKey ?? null,
+        isCloud: context.isCloud === true,
+        ...(projectRoot || lookupContext?.isPersonalChat
+          ? {
+              projectKeys: context.projectKeys ?? [],
+              isPersonalChat: lookupContext?.isPersonalChat === true,
+            }
+          : {}),
+      };
+      const activeMatches = matches.filter(
+        (candidate) => mcpRegistryState(candidate, { machine: cached.off.machine, project: cached.off.project }, scope) === "on",
+      );
+      if (!activeMatches.length) {
+        return { registryConfigured: true, serverName: matches[0]!.name, off: true };
+      }
+      let server = activeMatches[0]!;
+      let raw: string | null = null;
+      let token: McpOAuthToken | null = null;
+      for (const candidate of activeMatches) {
+        const candidateRaw = await args.readSecret(mcpOAuthVaultKey(candidate.name));
+        const candidateToken = parseMcpOAuthToken(candidateRaw);
+        if (candidateToken && mcpOAuthTokenState(candidateToken, candidate) !== "none") {
+          server = candidate;
+          raw = candidateRaw;
+          token = candidateToken;
+          break;
+        }
+      }
+      const key = mcpOAuthVaultKey(server.name);
+      const markRequired = async () => {
+        const requiredKey = mcpOAuthRequiredVaultKey(server.name);
+        if (!server.url || sameMcpServerUrl(await args.readSecret(requiredKey), server.url)) return;
+        if (!(await args.writeSecret(requiredKey, server.url, null))) {
+          args.logger?.warn("mcp_registry.oauth_required_not_saved", { server: server.name });
+        }
+      };
+      if (!token || mcpOAuthTokenState(token, server) === "none") {
+        await markRequired();
+        return { registryConfigured: true, serverName: server.name };
+      }
+      const current = raw ? await renewDueMcpToken({
+        key,
+        raw,
+        token,
+        store: {
+          read: async (readKey) => await args.readSecret(readKey),
+          write: async (writeKey, value, refreshOwner) => await args.writeSecret(writeKey, value, refreshOwner),
+          vault: resolveVault(),
+        },
+        adeHome: args.adeHome,
+        fetchImpl,
+        logger: args.logger,
+        server: server.name,
+      }) : token;
+      if (mcpOAuthTokenState(current, server) !== "valid") {
+        await markRequired();
+        return { registryConfigured: true, serverName: server.name };
+      }
+      const expiresIn = current.expiresAt
+        ? Math.max(0, Math.ceil((Date.parse(current.expiresAt) - Date.now()) / 1000))
+        : 3600;
+      return { accessToken: current.accessToken, expiresIn, registryConfigured: true };
+    } catch (error) {
+      args.logger?.warn("mcp_registry.oauth_chat_lookup_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return { registryConfigured: false };
+    }
+  };
+}
+
+/**
+ * Headless background OAuth token renewal loop for the long-lived brain
+ * (`daex serve`, including DAEX Cloud Linux/macOS computers). Started once per
+ * brain process — never inside one-shot CLI fallback commands or per-project
+ * runtimes — so rotating refresh tokens are never cut off mid-exchange.
+ */
+export function startHeadlessMcpOAuthRenewal(args: {
+  adeHome: string;
+  getVault: () => RotatingCredentialVault | null | undefined;
+  logger?: McpRenewalLogger | null;
+  fetch?: McpFetch;
+}): () => void {
+  const fetchImpl = args.fetch ?? fetch;
+  let stopped = false;
+  const runPass = async () => {
+    if (stopped) return;
+    const vault = safeVault(args.getVault, (error) => {
+      args.logger?.warn("mcp_registry.headless_vault_unavailable", { error: describeVaultFailure(error) });
+    });
+    if (!vault) return;
+    const context = readCachedMcpRegistry(args.adeHome, null);
+    for (const server of renewableServersHere(context)) {
+      if (stopped) return;
+      const key = mcpOAuthVaultKey(server.name);
+      try {
+        const stored = await vault.get(ACCOUNT_SCOPE_ALL, MCP_SECRET_VAULT_KIND, key);
+        if (!stored.ok || !stored.value) continue;
+        const token = parseMcpOAuthToken(stored.value);
+        if (!token || mcpOAuthTokenState(token, server) === "none" || !mcpTokenDue(token)) continue;
+        await renewDueMcpToken({
+          key,
+          raw: stored.value,
+          token,
+          store: {
+            read: async (readKey) => {
+              const res = await vault.get(ACCOUNT_SCOPE_ALL, MCP_SECRET_VAULT_KIND, readKey);
+              return res.ok ? res.value : null;
+            },
+            write: async (writeKey, value, refreshOwner) => (await vault.set(
+              ACCOUNT_SCOPE_ALL,
+              MCP_SECRET_VAULT_KIND,
+              writeKey,
+              value,
+              refreshOwner ? { refreshOwner } : undefined,
+            )).ok,
+            vault,
+          },
+          adeHome: args.adeHome,
+          fetchImpl,
+          logger: args.logger,
+          server: server.name,
+        });
+      } catch (error) {
+        args.logger?.warn("mcp_registry.headless_oauth_renewal_failed", {
+          server: server.name,
+          reason: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+  };
+  const timer = setInterval(() => void runPass(), RENEW_EVERY_MS);
+  timer.unref?.();
+  void runPass();
+  return () => {
+    stopped = true;
+    clearInterval(timer);
+  };
+}

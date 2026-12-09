@@ -38,11 +38,13 @@ import { mcpPlainTextSecretFindings } from "../../../shared/mcpServerImport";
 import { callerMcpServersToOpenCodeConfig, type CallerMcpServers, type OpenCodeMcpServerConfig } from "../../../shared/callerMcpServers";
 import {
   NON_SECRET_MCP_BRIDGE_ENV_KEYS,
-  isDaexMcpRegistryBridgeArgs,
+  isDaexMcpRegistryBridgeEntry,
   mcpRegistryBridgeServer,
+  registryBridgeLaunch,
   resolveDaexCliCommand,
   resolveMcpRegistryForLaunch,
 } from "../chat/mcpRegistryLaunch";
+import { mainCheckoutOf } from "../projects/recentProjectSummary";
 import { createChatUserMcp } from "./chatUserMcp";
 import { cursorMcpPluginRoot, cursorMcpPluginSessionDirName } from "./cursorMcpPluginDir";
 import { captureError } from "../../../shared/sentry/capture";
@@ -52,25 +54,6 @@ import { isRecord } from "./mcpProviderConfigScan";
 import { mergeClaudeLaunchServers, resolveClaudeUserServers, resolveCodexUserServers } from "./mcpUserServersForLaunch";
 import { sharedNpxDirectLauncher } from "./npxDirectLaunch";
 import { isPathEnvKey } from "./pathEnvKey";
-
-/**
- * The main checkout of a git worktree (its `.git` file reads
- * `gitdir: <main>/.git/worktrees/<name>`), which Claude keys a project's
- * local-scope servers by. Null for a main checkout or anything unreadable.
- */
-function mainCheckoutOf(cwd: string): string | null {
-  let text: string;
-  try {
-    text = fs.readFileSync(path.join(cwd, ".git"), "utf8");
-  } catch {
-    return null; // A main checkout has a `.git` folder, not a file.
-  }
-  const gitdir = text.match(/^gitdir:\s*(.+)$/m)?.[1]?.trim();
-  if (!gitdir) return null;
-  const worktrees = path.dirname(path.resolve(cwd, gitdir));
-  if (path.basename(worktrees) !== "worktrees") return null;
-  return path.dirname(path.dirname(worktrees));
-}
 
 /** npx's own switches, which take no value. */
 const NPX_SWITCHES = new Set(["-y", "--yes", "-q", "--quiet", "--silent", "--"]);
@@ -84,10 +67,11 @@ const CREDENTIAL_FLAG = /^--?[\w-]*(token|key|secret|pass|cookie|session|auth|be
  * user configured it (or, on an ADE account, not at all), never with its
  * secret in the terminal.
  */
-function codexEntryCarriesSecret(entry: Record<string, unknown>): boolean {
+function codexEntryCarriesSecret(entry: Record<string, unknown>, cliCommand?: string | null): boolean {
   const args = Array.isArray(entry.args) ? entry.args.filter((arg): arg is string => typeof arg === "string") : [];
+  const command = typeof entry.command === "string" ? entry.command : "";
   const url = typeof entry.url === "string" ? entry.url : undefined;
-  const isRegistryBridge = !url && isDaexMcpRegistryBridgeArgs(args);
+  const isRegistryBridge = !url && isDaexMcpRegistryBridgeEntry({ command, args }, cliCommand);
   // The only env a re-pointed server may carry is the PATH ADE built, plus
   // non-secret runtime context (`ADE_HOME`, `ADE_CLOUD_INSTANCE_ID`, project
   // root) for DAEX's own stdio bridge.
@@ -306,16 +290,20 @@ export async function resolveTrackedCliUserMcp(args: {
       const effectiveProjectRoot = projectRoot ?? cwd;
       const servers = Object.entries(launchRegistry()).flatMap(([name, server]) => {
         if (server.type !== "stdio") {
-          const bridged = mcpRegistryBridgeServer({
-            serverName: name,
+          const bridged = registryBridgeLaunch(name, {
             cliCommand,
             projectRoot: effectiveProjectRoot,
           });
-          return [{ name, command: bridged.command, args: bridged.args ?? [] }];
+          return [{
+            name,
+            command: bridged.command,
+            args: bridged.args,
+            ...(Object.keys(bridged.env).length ? { env: bridged.env } : {}),
+          }];
         }
         if (Object.keys(server.env ?? {}).length) return [];
         const serverArgs = [...(server.args ?? [])];
-        return codexEntryCarriesSecret({ command: server.command, args: serverArgs })
+        return codexEntryCarriesSecret({ command: server.command, args: serverArgs }, cliCommand)
           ? []
           : [{ name, command: server.command, args: serverArgs }];
       });
@@ -332,13 +320,13 @@ export async function resolveTrackedCliUserMcp(args: {
             return [name, codexOverlayServer(mcpRegistryBridgeServer({ serverName: name, cliCommand, projectRoot: effectiveProjectRoot }))];
           }
           const entry = codexOverlayServer(server);
-          if (server.type === "http" && codexEntryCarriesSecret(entry)) {
+          if (server.type === "http" && codexEntryCarriesSecret(entry, cliCommand)) {
             return [name, codexOverlayServer(mcpRegistryBridgeServer({ serverName: name, cliCommand, projectRoot: effectiveProjectRoot }))];
           }
           return [name, entry];
         }));
       const merged = { ...overlay, ...registry };
-      const safe = Object.fromEntries(Object.entries(merged).filter(([, entry]) => !codexEntryCarriesSecret(entry)));
+      const safe = Object.fromEntries(Object.entries(merged).filter(([, entry]) => !codexEntryCarriesSecret(entry, cliCommand)));
       return Object.keys(safe).length ? { codex: safe } : null;
     }
     const registry = Object.fromEntries(Object.entries(launchRegistry()).map(([name, server]) => [name, claudeFileServer(server)]));
@@ -406,6 +394,7 @@ export async function syncAntigravityTerminalMcp(args: { cwd: string; projectRoo
       folder: args.cwd.trim(),
       servers: registry,
       bridgeCommand: resolveDaexCliCommand(),
+      projectRoot: args.projectRoot ?? mainCheckoutOf(args.cwd.trim()) ?? args.cwd.trim(),
     });
   } catch (error) {
     return registryServersFailed("antigravity", error);
@@ -432,6 +421,7 @@ export async function syncLaneTerminalMcp(args: {
       folder: args.cwd.trim(),
       servers: registry,
       bridgeCommand: resolveDaexCliCommand(),
+      projectRoot: args.projectRoot ?? mainCheckoutOf(args.cwd.trim()) ?? args.cwd.trim(),
     });
   } catch (error) {
     return registryServersFailed(args.provider, error);
@@ -674,8 +664,12 @@ export function writePiMcpExtension(args: { cwd: string; projectRoot?: string | 
         const headers = literals(server.headers);
         servers[name] = { url: server.url, ...(headers ? { headers } : {}) };
       } else if (server.type === "sse") {
-        const bridged = mcpRegistryBridgeServer({ serverName: name, cliCommand });
-        servers[name] = { command: bridged.command, args: bridged.args ?? [] };
+        const bridged = registryBridgeLaunch(name, {
+          cliCommand,
+          projectRoot: args.projectRoot ?? mainCheckoutOf(args.cwd.trim()) ?? args.cwd.trim(),
+        });
+        const env = literals(bridged.env);
+        servers[name] = { command: bridged.command, args: bridged.args, ...(env ? { env } : {}) };
       }
     }
     if (!Object.keys(servers).length) return null;

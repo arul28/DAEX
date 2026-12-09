@@ -36549,6 +36549,7 @@ async function runServe(
   startSyncHostOnDemand = () => startSyncHost();
   // Stops the account project sync of the brain (set where that sync is built).
   let stopAccountProjectSync: (() => void) | null = null;
+  let stopMcpOAuthRenewal: (() => void) | null = null;
   // Set first thing in shutdown: the projects-after-crash opens stop, so no
   // project opens after `disposeAll` took its list of open scopes.
   let serveShutdownStarted = false;
@@ -36571,6 +36572,8 @@ async function runServe(
     // so no copy is sent or written once shutdown has begun.
     stopAccountProjectSync?.();
     stopAccountProjectSync = null;
+    stopMcpOAuthRenewal?.();
+    stopMcpOAuthRenewal = null;
     accountMachinePublisher?.dispose();
     accountMachinePublisher = null;
     brainRelayTunnelGate?.dispose();
@@ -37021,6 +37024,18 @@ async function runServe(
   }
 
   if (syncEnabled) {
+    // One machine-wide MCP OAuth renewal timer per long-lived brain process
+    // (never started in one-shot CLI commands or duplicated per project).
+    const [{ startHeadlessMcpOAuthRenewal }, { createHeadlessAccountVaultBridge }] = await Promise.all([
+      import("../../desktop/src/main/services/mcp/mcpOAuthRenewal"),
+      import("./services/account/accountRuntimeLifecycle"),
+    ]);
+    const mcpVaultBridge = createHeadlessAccountVaultBridge(() => machineAccountStoresForRecords().vault);
+    stopMcpOAuthRenewal = startHeadlessMcpOAuthRenewal({
+      adeHome: layout.adeDir,
+      getVault: () => mcpVaultBridge,
+      logger: headlessProjectLogger,
+    });
     const { createBrainAccountMachinePublisherService } = await import(
       "./services/account/accountMachinePublisherService"
     );

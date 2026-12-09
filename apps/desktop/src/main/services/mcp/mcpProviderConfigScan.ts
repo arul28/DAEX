@@ -23,6 +23,7 @@ import { isValidMcpRegistryName, normalizeMcpRegistryServer } from "../../../sha
 import { mcpServerDefinitionFromConfig, type McpServerDefinition } from "../../../shared/mcpServerImport";
 import { parseJsonc } from "../../../shared/theme/jsonc";
 import type { McpConfigProvider, McpFoundServer, McpRegistryScan } from "../../../shared/types/mcpRegistry";
+import { isDaexStdioBridgeArgs } from "../chat/mcpRegistryLaunch";
 import { pathsEqual } from "../shared/pathCompare";
 import { daexOwnedLaneMcpNames } from "./laneMcpConfigFile";
 import {
@@ -427,8 +428,7 @@ function isDaexSelfRemoteMcpUrl(rawUrl: string): boolean {
 function isInternalOrSelfMcpDefinition(name: string, provider: string, definition: McpServerDefinition): boolean {
   if (definition.transport === "stdio") {
     const args = definition.args ?? [];
-    if (args.length >= 2 && args[0] === "mcp" && args[1] === "stdio-bridge") return true;
-    if (args.length >= 2 && args[0] === "apps" && args[1] === "mcp") return true;
+    if (isDaexStdioBridgeArgs(args)) return true;
     const command = definition.command ?? "";
     if (/SkyComputerUseClient|Codex Computer Use\.app/i.test(command)) return true;
     // Codex's bundled `node_repl` / `computer-use` internal helper definitions.
