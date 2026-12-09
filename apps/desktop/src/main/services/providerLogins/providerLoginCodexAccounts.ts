@@ -226,9 +226,12 @@ export function createCodexAccounts(s: SyncShared) {
       }
 
       if (isRemovedLogin(login.account)) {
-        // A copy the sync down made of it leaves this computer, card and all.
-        // One signed in here stays where it is and is never put in the account.
-        if (!mark?.copy) continue;
+        // A copy the sync down made of it leaves this computer, card and all,
+        // while the file is still the one DAEX wrote. One signed in here (also
+        // over an old copy) stays where it is and is never put in the account.
+        const ourCopy = mark?.copy === true && loginContentHash(login) === mark.localContent
+          && accountIdentityOf("codex", mark.account) === identity;
+        if (!mark || !ourCopy) continue;
         const entry = entryOfLocalLogin("codex", mark.key, login, ctxFor(account.configHome), now());
         if (!entry || (await removeWholeLogin(entry)).kept) continue;
         memos.delete(account.id);
