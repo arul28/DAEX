@@ -3273,14 +3273,24 @@ export async function createAdeRuntime(args: {
       toolHolds,
       // A hand-off names a tool the chat has open: the lane's screen, or a
       // screen or device lease it holds. A host without the service can't tell.
-      toolOpenForHandoff: ({ kind, chatSessionId, laneId }) => {
+      toolOpenForHandoff: async ({ kind, chatSessionId, laneId }) => {
         if (kind === "screen") {
           if (!macDesktopService) return null;
           return macDesktopService.hasDisplaySync(laneId) || macDesktopService.agentLeaseHolders().includes(chatSessionId);
         }
-        const device = kind === "ios" ? iosSimulatorService : kind === "android" ? androidEmulatorService : null;
-        if (!device) return null;
-        return device.deviceLeaseHoldingChats().some((lease) => lease.chat === chatSessionId);
+        if (kind === "android") {
+          if (!androidEmulatorService || !laneId) return null;
+          const state = (await androidEmulatorService.getStatus({ laneId })).lane?.state ?? "none";
+          return state === "booted" || state === "starting"
+            || androidEmulatorService.deviceLeaseHoldingChats().some((lease) => lease.chat === chatSessionId);
+        }
+        if (kind === "ios") {
+          if (!iosSimulatorService) return null;
+          const status = await iosSimulatorService.getStatus({ laneId, chatSessionId });
+          return /booted/i.test(status.activeDevice?.state ?? "")
+            || iosSimulatorService.deviceLeaseHoldingChats().some((lease) => lease.chat === chatSessionId);
+        }
+        return null;
       },
       // Deliberately `getStatusForRuntime`, not `getStatus`: the aggregator
       // needs the project-scoped, read-only projection, not one chat's view.

@@ -214,11 +214,11 @@ export type WorkToolsStateServiceArgs = {
    */
   toolHolds?: ToolHolds | null;
   /**
-   * Whether the chat has the tool it hands over open (the lane's screen, or
-   * a screen or device it holds). False refuses the hand-off: the person would
-   * get a card for a tool there is nothing of. Null: can't tell, so it goes.
+   * Whether the chat has the tool it hands over open (the lane's screen or
+   * device, or a screen it drives). False refuses the hand-off: the person
+   * would get a card for a tool there is nothing of. Null: can't tell, so it goes.
    */
-  toolOpenForHandoff?: ((input: { kind: string; chatSessionId: string; laneId: string | null }) => boolean | null) | null;
+  toolOpenForHandoff?: ((input: { kind: string; chatSessionId: string; laneId: string | null }) => Promise<boolean | null>) | null;
   /**
    * Dev servers this runtime's lanes are running. Read by every desktop on the
    * project, including one on another machine, which has no other way to know.
@@ -1191,7 +1191,8 @@ export function createWorkToolsStateService(
       const kind = typeof record.kind === "string" ? record.kind : null;
       const chatSessionId = typeof record.chatSessionId === "string" ? record.chatSessionId.trim() : "";
       if (kind && chatSessionId && kind !== "browser") {
-        const open = args.toolOpenForHandoff?.({ kind, chatSessionId, laneId: typeof record.laneId === "string" ? record.laneId : null }) ?? null;
+        const laneId = typeof record.laneId === "string" ? record.laneId : null;
+        const open = await (args.toolOpenForHandoff?.({ kind, chatSessionId, laneId }) ?? null)?.catch(() => null) ?? null;
         if (open === false) throw new Error(handoffNothingOpenMessage(kind));
       }
       const started = holds.handoff(record);

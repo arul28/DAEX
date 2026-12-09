@@ -38,7 +38,7 @@ import { RemoteOrLaneTool } from "../terminals/remoteWorkToolPanels";
 import { ChatToolHoldStrip } from "../terminals/ToolHoldBar";
 import { useChatToolHolds, useToolHoldFeed } from "../../state/toolHoldStore";
 import { holdKindForWorkTool } from "../../lib/toolHoldActions";
-import { toolHoldNoun } from "../../../shared/types/toolHolds";
+import { toolHoldNoun, type ToolHoldKind } from "../../../shared/types/toolHolds";
 
 /** What `bots.call({ method: "computerView" })` answers (`screen` from homes that know it). */
 type BotComputerView = { botId: string; sessionId: string | null; laneId: string | null; toolUse: SessionToolUse[]; screen?: BotComputerScreen | null };
@@ -107,13 +107,6 @@ export function BotComputerPanel({ bot, home, turnsFinished }: { bot: BotSummary
   // A home that names its screen shows it in its own section, so its desktop use is not listed twice.
   const knowsScreen = view != null && "screen" in view;
   const screen = knowsScreen ? view!.screen ?? null : null;
-  const uses = useMemo(
-    () => [...(Array.isArray(view?.toolUse) ? view!.toolUse : [])]
-      .filter((use) => !(knowsScreen && use.tool === "desktop" && !use.machineKey?.trim()))
-      .sort(compareSessionToolUse),
-    [knowsScreen, view],
-  );
-  const pickedUse = uses.find((use) => sessionToolUseKey(use) === picked) ?? null;
   const homePin = useBotHomeProjectPin(bot, home);
   const screenPin = useBotScreenPin(home, screen, homePin);
   const chatSessionId = view?.sessionId ?? null;
@@ -121,6 +114,20 @@ export function BotComputerPanel({ bot, home, turnsFinished }: { bot: BotSummary
   // resting or offline home is never asked; its chat's card still says.
   useToolHoldFeed(chatSessionId, homePin, home.live && !home.offline);
   const holds = useChatToolHolds(chatSessionId);
+  const uses = useMemo(() => {
+    const listed = [...(Array.isArray(view?.toolUse) ? view!.toolUse : [])]
+      .filter((use) => !(knowsScreen && use.tool === "desktop" && !use.machineKey?.trim()));
+    // A browser or device in the person's hands is shown even when this turn's
+    // marks don't list it (handed over between turns): it is what they hand back.
+    for (const [kind, hold] of holds) {
+      const tool = HELD_USE_TOOL[kind];
+      if (!tool || listed.some((use) => use.tool === tool && !use.machineKey?.trim())) continue;
+      const since = hold.takenAt ?? hold.startedAt;
+      listed.push({ tool, since, lastUsedAt: since, held: true });
+    }
+    return listed.sort(compareSessionToolUse);
+  }, [holds, knowsScreen, view]);
+  const pickedUse = uses.find((use) => sessionToolUseKey(use) === picked) ?? null;
   // A tool the scout hands over (or the person takes from a card) is opened here.
   const heldUseKey = useMemo(() => {
     for (const use of uses) {
@@ -375,6 +382,13 @@ function BotScreenSection({
 /* ── The live pane ── */
 
 /** The Work tool that shows a tool use, and the device kind a work copy on another machine is chosen by. */
+/** The tool mark of a held browser or device; the screen has its own section. */
+const HELD_USE_TOOL: Partial<Record<ToolHoldKind, SessionToolUse["tool"]>> = {
+  browser: "browser",
+  ios: "ios-simulator",
+  android: "android-emulator",
+};
+
 function workToolFor(use: SessionToolUse): { tool: WorkSidebarTab; kind: DeviceKind | null } | null {
   switch (use.tool) {
     case "browser": return { tool: "browser", kind: null };
