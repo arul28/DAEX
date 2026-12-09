@@ -448,18 +448,6 @@
   color: var(--kit-text-3);
   margin-left: 3px;
 }
-.ade-bot-pill {
-  display: inline-flex;
-  align-items: center;
-  padding: 1px 6px;
-  border-radius: 999px;
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: 0.01em;
-  color: var(--kit-text-2);
-  background: color-mix(in srgb, var(--color-fg) 7%, transparent);
-  white-space: nowrap;
-}
 .ade-bot-where.is-selected {
   border-color: color-mix(in srgb, var(--scout-tint, var(--color-accent)) 48%, transparent);
   background: color-mix(in srgb, var(--scout-tint, var(--color-accent)) 9%, var(--kit-panel-bg));

@@ -40,10 +40,7 @@
 }
 
 .ade-scout-settings-idcard-av {
-  position: relative;
   display: inline-flex;
-  align-items: center;
-  justify-content: center;
   flex-shrink: 0;
 }
 
@@ -74,22 +71,13 @@
   color: var(--kit-text-3);
 }
 
+/* The base pill is `.ade-bot-pill` (botPill.css); this only places it and adds the tones. */
 .ade-scout-settings-idcard-badge {
-  display: inline-flex;
-  align-items: center;
   align-self: flex-start;
-  gap: 5px;
   margin-top: 4px;
-  padding: 1px 7px;
-  border-radius: 999px;
-  font-size: 10px;
-  font-weight: 600;
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--kit-text-2);
-  background: color-mix(in srgb, var(--color-fg) 7%, transparent);
 }
 
 .ade-scout-settings-idcard-badge[data-tone="cloud"] {
@@ -108,13 +96,14 @@
   border-top: 1px solid var(--shell-sidebar-separator);
 }
 
-.ade-scout-settings-nav-row--danger {
-  color: var(--kit-crit) !important;
+.ade-settings-nav .ade-scout-settings-nav-row--danger,
+.ade-settings-nav .ade-scout-settings-nav-row--danger:hover {
+  color: var(--kit-crit);
 }
 
-.ade-scout-settings-nav-row--danger[aria-current="page"] {
-  background: color-mix(in srgb, var(--kit-crit) 11%, transparent) !important;
-  color: var(--kit-crit) !important;
+.ade-settings-nav .ade-scout-settings-nav-row--danger[aria-current="page"] {
+  background: color-mix(in srgb, var(--kit-crit) 11%, transparent);
+  color: var(--kit-crit);
 }
 
 /* ── Main scrolling pane & centred column (matches Main Settings) ── */
@@ -139,24 +128,6 @@
   margin-bottom: 24px;
 }
 
-.ade-scout-settings-header-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  min-height: 32px;
-}
-
-.ade-scout-settings-header h1 {
-  margin: 0;
-  font-family: var(--font-sans);
-  font-size: 20px;
-  line-height: 32px;
-  font-weight: 600;
-  letter-spacing: -0.02em;
-  color: var(--color-fg);
-}
-
 .ade-scout-settings-header p {
   margin: 2px 0 0;
   font-family: var(--font-sans);
@@ -176,10 +147,6 @@
   text-align: center;
   background:
     radial-gradient(ellipse 56% 72% at 50% 42%, color-mix(in srgb, var(--scout-tint, var(--color-accent)) 14%, transparent), transparent 72%);
-}
-
-.ade-scout-look-hero > :not(.ade-look-halo) {
-  position: relative;
 }
 
 .ade-scout-look-animals {
@@ -293,19 +260,6 @@
   flex-shrink: 0;
   color: var(--scout-tint, var(--color-accent));
   background: color-mix(in srgb, var(--scout-tint, var(--color-accent)) 14%, transparent);
-}
-
-.ade-scout-settings-pill {
-  display: inline-flex;
-  align-items: center;
-  padding: 1px 7px;
-  border-radius: 999px;
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: 0.01em;
-  color: var(--kit-text-2);
-  background: color-mix(in srgb, var(--color-fg) 7%, transparent);
-  white-space: nowrap;
 }
 
 /* ── Personality cards active checkmark ── */

@@ -168,3 +168,15 @@
 @media (pointer: coarse) {
   .ade-settings-nav-row { height: 40px; }
 }
+
+/* The page title of Settings and Scout Settings. */
+.ade-settings-page-title {
+  margin: 0;
+  font-family: var(--font-sans);
+  font-size: 20px;
+  line-height: 32px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--color-fg);
+  white-space: nowrap;
+}

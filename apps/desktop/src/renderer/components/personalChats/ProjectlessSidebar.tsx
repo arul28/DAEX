@@ -11,9 +11,13 @@ import { cn } from "../ui/cn";
 import { ToolLogo } from "../terminals/ToolLogos";
 import { providerChatAccent } from "../chat/chatSurfaceTheme";
 import { SponsoredSidebarCard } from "../chat/sponsored/SponsoredSidebarCard";
+import { useProjectSidebarOverlayActive } from "../app/projectSidebar/ProjectSidebarSlot";
 import { providerToolType, relativeTime, sessionRowDetail, sessionRowStatus, sessionTitle } from "./sessionHelpers";
 import type { SessionStatusTone } from "../../../shared/sessionStatusPresentation";
 import { isImeComposing } from "../../lib/imeComposition";
+
+/** The rail as a drawer over the page at phone width (the Scouts rail, Scout Settings). */
+export const PERSONAL_RAIL_DRAWER_CLASS = "max-md:absolute max-md:inset-y-0 max-md:left-0 max-md:z-40 max-md:shadow-2xl";
 
 /** Status word colours: blue is work, amber is your move, red is broken. */
 const STATUS_TONE_CLASS: Record<SessionStatusTone, string> = {
@@ -349,11 +353,14 @@ export function ProjectlessSidebar({
     </>
   );
   const isWideRail = useIsWideSidebarRail();
+  // Scout Settings replaces this rail (it stays mounted, hidden): the sponsored card must not run unseen.
+  const railReplaced = useProjectSidebarOverlayActive();
   const unreadNames = unreadMachines.map((machine) => (machine.name === THIS_MACHINE_NAME ? "this computer" : machine.name)).join(", ");
   return (
     <aside className={cn(
       "ade-chat-scene-plane relative w-[286px] shrink-0 border-r border-fg/[0.06] bg-black/[0.12]",
-      "max-md:absolute max-md:inset-y-0 max-md:left-0 max-md:z-40 max-md:w-[min(88vw,320px)] max-md:shadow-2xl",
+      PERSONAL_RAIL_DRAWER_CLASS,
+      "max-md:w-[min(88vw,320px)]",
       !mobileListOpen && "max-md:hidden",
     )}>
       <div aria-hidden className="pointer-events-none absolute inset-0 hidden max-md:block" style={{ background: "var(--color-bg)" }} />
@@ -406,7 +413,7 @@ export function ProjectlessSidebar({
             },
           ]}
         />
-        {!showArchived ? <SponsoredSidebarCard visible={isWideRail || mobileListOpen} /> : null}
+        {!showArchived ? <SponsoredSidebarCard visible={!railReplaced && (isWideRail || mobileListOpen)} /> : null}
         {unreadMachines.length ? (
           <div
             role="status"

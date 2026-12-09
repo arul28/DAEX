@@ -11,7 +11,6 @@ import {
   PencilSimple,
   PushPin,
   PushPinSlash,
-  SidebarSimple,
   SpinnerGap,
   Stop,
   TerminalWindow,
@@ -39,7 +38,7 @@ const PersonalTerminalPanel = React.lazy(() =>
   import("./PersonalTerminalPanel").then((m) => ({ default: m.PersonalTerminalPanel })),
 );
 import { ProjectlessSidebar, type RailTop } from "./ProjectlessSidebar";
-import { PersonalSidebarSlotProvider, usePersonalSidebarSlotTarget } from "./PersonalSidebarSlot";
+import { ProjectSidebarSlotProvider } from "../app/projectSidebar/ProjectSidebarSlot";
 import { CHAT_HEADER_BUTTON, sessionPreview, sessionTitle } from "./sessionHelpers";
 import { SuggestionChips } from "./SuggestionChips";
 import { resolvePersonalChatsCatalogTargetKey, usePersonalChatPaneScope } from "./usePersonalChatPaneScope";
@@ -62,7 +61,7 @@ import { useAppStore } from "../../state/appStore";
 import { readLastOpenChat, rememberLastOpenChat } from "../../state/lastOpenChat";
 import { openChatInBrowserTab, openUrlInBrowserTab } from "../browser/browserTab";
 import { useAgentBrowserPresenceSince } from "../terminals/agentBrowserPresence";
-import { ChatSceneBackdrop } from "./ChatSceneBackdrop";
+import { PersonalChatsShell } from "./PersonalChatsShell";
 import { machineScopedId, parseMachineScopedId } from "../../state/foreignMachineReads";
 import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
 import { BRAND } from "../../../shared/brand";
@@ -892,9 +891,8 @@ export function PersonalChatsPage({
   const closeMobileList = useCallback(() => setMobileListOpen(false), []);
 
   return (
-    <PersonalSidebarSlotProvider onCloseMobileDrawer={closeMobileList}>
+    <ProjectSidebarSlotProvider onCloseDrawer={closeMobileList}>
       <PersonalChatsShell
-        standalone={standalone}
         paneTargetKey={paneTargetKey}
         mobileListOpen={mobileListOpen}
         onOpenMobileList={() => setMobileListOpen(true)}
@@ -1076,77 +1074,6 @@ export function PersonalChatsPage({
       </main>
         )}
       />
-    </PersonalSidebarSlotProvider>
-  );
-}
-
-function PersonalChatsShell({
-  standalone: _standalone,
-  paneTargetKey,
-  mobileListOpen,
-  onOpenMobileList,
-  onCloseMobileList,
-  sidebar,
-  contextMenu,
-  content,
-  fallbackMain,
-}: {
-  standalone: boolean;
-  paneTargetKey: string;
-  mobileListOpen: boolean;
-  onOpenMobileList: () => void;
-  onCloseMobileList: () => void;
-  sidebar: React.ReactNode;
-  contextMenu: React.ReactNode;
-  content: React.ReactNode | null;
-  fallbackMain: React.ReactNode;
-}) {
-  const { setSlotTarget, active: sidebarOverridden } = usePersonalSidebarSlotTarget();
-  return (
-    <div className="ade-chat-scene relative flex h-full min-h-0 text-fg" data-testid="personal-chats-page" data-target={paneTargetKey}>
-      <ChatSceneBackdrop />
-      {/* Keep the rail mounted while hidden so search & scroll survive Scout Settings. */}
-      <div className={cn("flex min-h-0 shrink-0", sidebarOverridden && "hidden")}>
-        {sidebar}
-      </div>
-      {sidebarOverridden && mobileListOpen ? (
-        <button
-          type="button"
-          className="hidden max-md:absolute max-md:inset-0 max-md:z-30 max-md:block max-md:bg-black/45"
-          aria-label="Close navigation"
-          tabIndex={-1}
-          onClick={onCloseMobileList}
-        />
-      ) : null}
-      <aside
-        ref={setSlotTarget}
-        hidden={!sidebarOverridden}
-        data-testid="personal-sidebar-override"
-        className={cn(
-          "relative flex h-full min-h-0 w-[232px] shrink-0 flex-col border-r bg-[var(--shell-sidebar-bg)]",
-          "max-md:absolute max-md:inset-y-0 max-md:left-0 max-md:z-40 max-md:w-[min(86vw,296px)] max-md:bg-bg max-md:shadow-2xl",
-          !sidebarOverridden && "hidden",
-          sidebarOverridden && !mobileListOpen && "max-md:hidden",
-        )}
-        style={{
-          borderColor: "var(--shell-sidebar-border)",
-        }}
-      />
-      {contextMenu}
-      {content ? (
-        <main className="ade-chat-scene-plane relative flex min-w-0 flex-1 flex-col" data-testid="bots-content">
-          <button
-            type="button"
-            className="ade-bots-content-list-btn hidden max-md:flex"
-            onClick={onOpenMobileList}
-            aria-label={sidebarOverridden ? "Show settings sections" : `Show ${BRAND.BOTS_TAB_LABEL.toLowerCase()} and chats`}
-            title={sidebarOverridden ? "Show settings sections" : `Show ${BRAND.BOTS_TAB_LABEL.toLowerCase()} and chats`}
-          >
-            <SidebarSimple size={15} />
-          </button>
-          {content}
-        </main>
-      ) : fallbackMain}
-    </div>
+    </ProjectSidebarSlotProvider>
   );
 }

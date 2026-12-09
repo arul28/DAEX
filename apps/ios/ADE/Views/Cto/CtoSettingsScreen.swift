@@ -103,37 +103,24 @@ struct CtoSettingsHome: View {
 
   var body: some View {
     ADESettingsPage(title: "Settings") {
-      HStack(spacing: 14) {
+      ScoutIdentityCard(name: live.name, subtitle: modelLine) {
         CtoAvatarView(look: live.look, state: live.avatarState, size: 52, motion: .lazy)
-        VStack(alignment: .leading, spacing: 2) {
-          Text(live.name)
-            .font(.system(.title3, design: .rounded).weight(.semibold))
-            .foregroundStyle(ADEColor.textPrimary)
-            .lineLimit(1)
-          Text(modelLine)
-            .font(.footnote)
-            .foregroundStyle(ADEColor.textSecondary)
-            .lineLimit(1)
-        }
-        Spacer(minLength: 0)
       }
-      .padding(14)
-      .adeKitCard(padding: nil)
 
       VStack(alignment: .leading, spacing: 4) {
         ADESettingsSidebarGroupLabel(text: "Identity")
         ADESettingsRows {
-          row(.look, title: "Look", symbol: "paintpalette", tint: .pink, value: CtoResolvedLook(live.look).shape.label)
-          row(.instructions, title: "Instructions", symbol: "text.alignleft", tint: .violet, value: nil)
+          row(.look, section: .look, value: CtoResolvedLook(live.look).shape.label)
+          row(.instructions, section: .instructions, value: nil)
         }
       }
 
       VStack(alignment: .leading, spacing: 4) {
         ADESettingsSidebarGroupLabel(text: "Intelligence")
         ADESettingsRows {
-          row(.brain, title: "Brain", symbol: "cpu", tint: .blue, value: shortModel)
-          row(.memory, title: "Memory", symbol: "bookmark", tint: .amber, value: notesValue)
-          row(.routines, title: "Routines", symbol: "arrow.triangle.2.circlepath", tint: .green, value: routinesValue)
+          row(.brain, section: .brain, value: shortModel)
+          row(.memory, section: .memory, value: notesValue)
+          row(.routines, section: .routines, value: routinesValue)
         }
       }
     }
@@ -164,8 +151,9 @@ struct CtoSettingsHome: View {
   }
 
   @ViewBuilder
-  private func row(_ route: CtoSettingsRoute, title: String, symbol: String, tint: ADESettingsTint, value: String?) -> some View {
-    let content = ADESettingsSidebarRow(title: title, symbol: symbol, tint: tint, value: value, showsChevron: true)
+  private func row(_ route: CtoSettingsRoute, section: ScoutSettingsSection, value: String?) -> some View {
+    let title = section.title
+    let content = ADESettingsSidebarRow(title: title, symbol: section.symbol, tint: section.tint, value: value, showsChevron: true)
     if let navigate {
       Button { navigate(route) } label: { content }
         .buttonStyle(ADEKitRowButtonStyle())
@@ -540,8 +528,8 @@ struct CtoMemoryPage: View {
 /// Settings › Memory › Archive (desktop `CtoArchiveList`): what left the
 /// notes, facts from past turns, read discoveries and story versions. A note,
 /// fact or discovery can be pinned again; a story version opens in full.
-struct CtoArchiveSection: View {
-  @ObservedObject var store: CtoStore
+struct CtoArchiveSection<Host: CtoMemoryHost>: View {
+  @ObservedObject var store: Host
   let accent: Color
 
   @State private var expanded: [Int: String] = [:]
@@ -604,11 +592,11 @@ struct CtoArchiveSection: View {
         CtoEmptyLine(symbol: "archivebox", text: "Loading…")
       }
     }
-    .task(id: "\(store.sessionId ?? "")|\(store.homeMachineKey ?? "")|\(store.archiveFilter.rawValue)|\(store.archiveQuery)|\(store.memory?.memoryHash ?? "")|\(store.memory?.userNotesHash ?? "")") {
+    .task(id: "\(store.archiveHomeKey)|\(store.archiveFilter.rawValue)|\(store.archiveQuery)|\(store.memory?.memoryHash ?? "")|\(store.memory?.userNotesHash ?? "")") {
       // A beat after typing stops; a filter or a notes change reads at once.
       if !store.archiveQuery.isEmpty { try? await Task.sleep(nanoseconds: 250_000_000) }
       guard !Task.isCancelled else { return }
-      await store.loadArchive()
+      await store.loadArchive(more: false)
     }
   }
 
@@ -750,8 +738,8 @@ func ctoRebaseDraft(base: String, draft: String, host: String) -> String? {
 /// A notes file (or the rules) in the shared autosaving editor. Over the cap
 /// it still saves when the host makes room (`overflowMovesOut`): the oldest
 /// notes move to the archive and the field shows what was kept.
-struct CtoNotesEditor: View {
-  @ObservedObject var store: CtoStore
+struct CtoNotesEditor<Host: CtoMemoryHost>: View {
+  @ObservedObject var store: Host
   let scope: CtoStore.NotesScope
   let text: String
   let hash: String?
@@ -775,16 +763,19 @@ struct CtoNotesEditor: View {
       save: { text, baseHash in await store.saveNotes(scope, text: text, baseHash: baseHash) },
       saved: {
         guard let memory = store.memory else { return nil }
-        return (CtoNotesEditor.text(of: scope, in: memory), CtoNotesEditor.hash(of: scope, in: memory))
+        return (CtoNotesFile.text(of: scope, in: memory), CtoNotesFile.hash(of: scope, in: memory))
       },
       reload: {
         guard await store.loadMemory(), let memory = store.memory else { return nil }
-        return (CtoNotesEditor.text(of: scope, in: memory), CtoNotesEditor.hash(of: scope, in: memory))
+        return (CtoNotesFile.text(of: scope, in: memory), CtoNotesFile.hash(of: scope, in: memory))
       },
-      onSaved: { store.savedTick += 1 }
+      onSaved: { store.noteSaved() }
     )
   }
+}
 
+/// Which text and hash of the memory a notes scope edits.
+enum CtoNotesFile {
   static func text(of scope: CtoStore.NotesScope, in memory: CtoMemory) -> String {
     switch scope {
     case .project: return memory.memory
@@ -838,10 +829,6 @@ struct CtoInstructionsPage: View {
   @ObservedObject var store: CtoStore
   @ObservedObject var live: CtoLiveModel
 
-  @State private var draft = ""
-  @State private var hydrated = false
-  @State private var dirty = false
-
   var body: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 0) {
@@ -851,21 +838,15 @@ struct CtoInstructionsPage: View {
             .foregroundStyle(ADEColor.textMuted)
             .lineLimit(1)
         }
-        ZStack(alignment: .topLeading) {
-          if draft.isEmpty {
-            Text("Always open PRs as drafts.")
-              .font(.body)
-              .foregroundStyle(ADEColor.textMuted.opacity(0.7))
-              .padding(.horizontal, 13)
-              .padding(.vertical, 16)
-              .allowsHitTesting(false)
-          }
-          TextEditor(text: $draft)
-            .font(.body)
-            .scrollContentBackground(.hidden)
-            .padding(8)
-            .frame(minHeight: 260)
-            .accessibilityLabel("Standing instructions")
+        let store = store
+        CtoInstructionsEditor(
+          source: store.identity?.systemPromptExtension ?? "",
+          placeholder: "Always open PRs as drafts.",
+          minHeight: 260
+        ) { text in
+          var patch = CtoIdentityPatch()
+          patch.systemPromptExtension = text
+          return await store.updateIdentity(patch)
         }
         .background(ADEKit.track, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         Color.clear.frame(height: 32)
@@ -875,29 +856,69 @@ struct CtoInstructionsPage: View {
     .scrollDismissesKeyboard(.interactively)
     .background(ADEColor.pageBackground.ignoresSafeArea())
     .ctoSettingsPage(title: "Instructions", store: store)
-    .onAppear {
-      guard !hydrated else { return }
-      hydrated = true
-      draft = store.identity?.systemPromptExtension ?? ""
+  }
+}
+
+/// The standing instructions field (CTO and scouts): saves a beat after the
+/// last keystroke, and on leaving inside that beat. `source` is the saved
+/// text, nil until it is read; the field fills from it once.
+struct CtoInstructionsEditor: View {
+  let source: String?
+  let placeholder: String
+  var minHeight: CGFloat = 220
+  /// Writes the trimmed text; true when it saved.
+  let save: (String) async -> Bool
+
+  @State private var draft = ""
+  @State private var hydrated = false
+  @State private var dirty = false
+
+  var body: some View {
+    ZStack(alignment: .topLeading) {
+      if draft.isEmpty {
+        Text(placeholder)
+          .font(.body)
+          .foregroundStyle(ADEColor.textMuted.opacity(0.7))
+          .padding(.horizontal, 13)
+          .padding(.vertical, 16)
+          .allowsHitTesting(false)
+      }
+      TextEditor(text: $draft)
+        .font(.body)
+        .scrollContentBackground(.hidden)
+        .padding(8)
+        .frame(minHeight: minHeight)
+        .accessibilityLabel("Standing instructions")
     }
+    .disabled(source == nil)
+    .onAppear(perform: hydrate)
+    .onChange(of: source) { _, _ in hydrate() }
     .onChange(of: draft) { _, next in
-      if next != (store.identity?.systemPromptExtension ?? "") { dirty = true }
+      if hydrated, next != (source ?? "") { dirty = true }
     }
     .onDisappear {
       // Leaving inside the save delay cancels it: save what is left now.
       guard dirty else { return }
-      var patch = CtoIdentityPatch()
-      patch.systemPromptExtension = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-      let store = store
-      Task { await store.updateIdentity(patch) }
+      let save = save, text = Self.clean(draft)
+      Task { _ = await save(text) }
     }
     .task(id: draft) {
       guard dirty else { return }
       try? await Task.sleep(nanoseconds: 1_200_000_000)
       guard !Task.isCancelled else { return }
-      var patch = CtoIdentityPatch()
-      patch.systemPromptExtension = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-      if await store.updateIdentity(patch) { dirty = false }
+      let sent = draft
+      // Keystrokes during the save keep it dirty for the next one.
+      if await save(Self.clean(sent)), draft == sent { dirty = false }
     }
+  }
+
+  private func hydrate() {
+    guard !hydrated, let source else { return }
+    hydrated = true
+    draft = source
+  }
+
+  private static func clean(_ text: String) -> String {
+    text.trimmingCharacters(in: .whitespacesAndNewlines)
   }
 }

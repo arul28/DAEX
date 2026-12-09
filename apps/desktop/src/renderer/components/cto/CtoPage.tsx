@@ -35,10 +35,8 @@ import { resolveModelSelection, useCtoModelOptions } from "./useCtoModelOptions"
 import { CtoAvatar, deriveCtoAvatarState, useCtoAvatarState } from "./avatar/CtoAvatar";
 import { resolveCtoAvatarLook } from "./avatar/ctoAvatarLook";
 import { CtoLookProvider, ctoLookAccent, rememberCtoLook, type CtoDrawnLook } from "./ctoLook";
-import { botRecordOf, renameBot, useCtoBot } from "../bots/avatar/botLookRegistry";
-import { writeBotPart } from "../../state/botsStore";
-import { useBotHome } from "../bots/botHome";
-import { botHomeBadgeFor, useBotWorkspaceExtraSections } from "../bots/BotSettings";
+import { updateBotRecord, useCtoBot } from "../bots/avatar/botLookRegistry";
+import { useScoutWorkspaceSettings } from "../bots/botSettingsSections";
 import { scoutRoute, useMainScout } from "../bots/useMainScout";
 import type { BotSummary } from "../../../shared/types/bots";
 import { DEFAULT_CTO_AVATAR_LOOK } from "../../../shared/types/cto";
@@ -224,19 +222,13 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
   // Scouts tab, the phone) shows here at once. Until it has one (an older
   // build, not carried over yet) the home's identity and shape look draw.
   const ctoBot = useCtoBot(ctoHome.origin);
-  const ctoBotHome = useBotHome(ctoBot, active && settingsOpen);
-  const onCtoDeleted = useCallback(() => setSettingsOpen(false), []);
-  const onCtoMoveOverride = useCallback(() => {
+  const closeSettings = useCallback(() => setSettingsOpen(false), []);
+  /** Closes settings and opens the home chooser (Move, the home row). */
+  const openHomeChooser = useCallback(() => {
     setSettingsOpen(false);
     setChooserOpen(true);
   }, []);
-  const ctoExtraSections = useBotWorkspaceExtraSections(
-    ctoBot,
-    ctoBotHome,
-    onCtoDeleted,
-    onCtoMoveOverride,
-  );
-  const ctoBotHomeBadge = ctoBot ? botHomeBadgeFor(ctoBotHome) : null;
+  const ctoScoutSettings = useScoutWorkspaceSettings(ctoBot, active && settingsOpen, closeSettings, openHomeChooser);
   const ctoDisplayName = ctoBot?.name?.trim() || ctoIdentity?.name?.trim() || copyName || "CTO";
   const look = useMemo(() => resolveCtoAvatarLook(ctoIdentity?.avatar ?? null), [ctoIdentity?.avatar]);
   const botLook = ctoBot?.look ?? null;
@@ -600,24 +592,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
   const handleIdentityChange = useCallback(async (patch: CtoIdentityPatch) => {
     if (!window.ade?.cto || !ctoPin) throw new Error("Home machine unreachable");
     // Name and personality live in the scout registry too: every client reads them there.
-    if (ctoBot) {
-      const nextName = patch.name?.trim() || "";
-      const hasNameChange = Boolean(nextName && nextName !== ctoBot.name);
-      const nextPersonality = patch.personality && patch.personality !== ctoBot.personality ? patch.personality : null;
-      if (hasNameChange && !nextPersonality) {
-        await renameBot(ctoBot, nextName);
-      } else if (hasNameChange || nextPersonality) {
-        await writeBotPart({
-          part: "bot",
-          botId: ctoBot.id,
-          value: {
-            ...botRecordOf(ctoBot),
-            ...(hasNameChange ? { name: nextName } : {}),
-            ...(nextPersonality ? { personality: nextPersonality } : {}),
-          },
-        });
-      }
-    }
+    if (ctoBot) await updateBotRecord(ctoBot, { name: patch.name, personality: patch.personality });
     // Rejects on failure: the settings page says "Couldn't save" itself.
     const snapshot = await window.ade.cto.updateIdentity({ patch }, ctoPin);
     if (isCurrentCto(sessionCacheKey)) setCtoIdentity(snapshot.identity);
@@ -798,11 +773,8 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
     note: homeCrossMachine === false && otherMachineCount > 0 && ctoHome.home?.isThisMachine !== true
       ? `Update ${BRAND.NAME} on ${homeLabel} to reach other machines.`
       : null,
-    onClick: () => {
-      setSettingsOpen(false);
-      setChooserOpen(true);
-    },
-  }), [ctoHome.home?.isThisMachine, ctoHome.status, homeCrossMachine, homeLabel, otherMachineCount]);
+    onClick: openHomeChooser,
+  }), [ctoHome.home?.isThisMachine, ctoHome.status, homeCrossMachine, homeLabel, openHomeChooser, otherMachineCount]);
   const openSettings = useCallback((section: CtoSettingsSection = "look") => {
     setSettingsSection(section);
     setSettingsOpen(true);
@@ -811,13 +783,10 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
     () => (canMoveHome
       ? {
         machineName: homeLabel,
-        onChange: () => {
-          setSettingsOpen(false);
-          setChooserOpen(true);
-        },
+        onChange: openHomeChooser,
       }
       : null),
-    [canMoveHome, homeLabel],
+    [canMoveHome, homeLabel, openHomeChooser],
   );
   const settingsVisible = settingsOpen && homeReady && !showChooser;
   const showWelcome = !bridgeMissing && !showChooser && homeReady && (needsModelPick || welcomeWaking);
@@ -1048,7 +1017,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
             <CtoSettingsPage
               active={active}
               bot={ctoBot}
-              botHomeBadge={ctoBotHomeBadge}
+              botHomeBadge={ctoScoutSettings.homeBadge}
               name={ctoBot?.name ?? null}
               pin={ctoPin}
               identity={ctoIdentity}
@@ -1073,8 +1042,8 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
               onIdentityChange={handleIdentityChange}
               crossMachineAvailable={homeCrossMachine === true}
               home={ctoBot ? null : settingsHome}
-              extraSections={ctoExtraSections}
-              initialSection={settingsSection}
+              extraSections={ctoScoutSettings.extraSections}
+              section={settingsSection}
               onSectionChange={setSettingsSection}
               onBack={() => setSettingsOpen(false)}
             />

@@ -104,8 +104,8 @@ const TOUR_IDS: Partial<Record<SettingsTabId, string>> = {
 
 const MAX_RESULTS = 30;
 
-/** Up and Down move through the rows; from the search box, Down enters them. */
-function moveFocus(event: React.KeyboardEvent<HTMLElement>): void {
+/** Up and Down move through the rows; from the search box, Down enters them. Shared with Scout Settings' rail. */
+export function moveSettingsNavFocus(event: React.KeyboardEvent<HTMLElement>): void {
   if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
   const stops = [...event.currentTarget.querySelectorAll<HTMLElement>("input, [data-settings-nav-row]")];
   const index = stops.indexOf(document.activeElement as HTMLElement);
@@ -167,7 +167,7 @@ export function SettingsSidebar({
   const rows = tabs.filter((tab, index) => !tab.family || tabs.findIndex((other) => other.family === tab.family) === index);
 
   return (
-    <div className="ade-settings-nav" onKeyDown={moveFocus}>
+    <div className="ade-settings-nav" onKeyDown={moveSettingsNavFocus}>
       <div className="ade-settings-nav-top">
         {standalone ? null : (
           <button

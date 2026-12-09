@@ -6,6 +6,10 @@ import { createPortal } from "react-dom";
  * list into that element through `ProjectSidebarSlot`, a portal. The list
  * stays in the page's React tree, so it keeps the page's state, context and
  * callbacks; only its DOM moves into the sidebar.
+ *
+ * The Scouts tab (`PersonalChatsPage`) has no project sidebar; it mounts its
+ * own provider around its rail, so Scout Settings takes over either sidebar
+ * through the same overlay slot.
  */
 
 type ProjectSidebarSlotContextValue = {
@@ -17,11 +21,19 @@ type ProjectSidebarSlotContextValue = {
   /** Overlay slots (e.g. Scout Settings inside Work) that replace every non-overlay slot while active. */
   overlayClaimCount: number;
   claimOverlay: () => () => void;
+  /** Closes the host's phone-width drawer; null when the host has none to close. */
+  closeDrawer: (() => void) | null;
 };
 
 const ProjectSidebarSlotContext = createContext<ProjectSidebarSlotContextValue | null>(null);
 
-export function ProjectSidebarSlotProvider({ children }: { children: React.ReactNode }) {
+export function ProjectSidebarSlotProvider({
+  onCloseDrawer,
+  children,
+}: {
+  onCloseDrawer?: () => void;
+  children: React.ReactNode;
+}) {
   const [slotElement, setSlotElement] = useState<HTMLElement | null>(null);
   const [activeClaimCount, setActiveClaimCount] = useState(0);
   const [overlayClaimCount, setOverlayClaimCount] = useState(0);
@@ -38,8 +50,16 @@ export function ProjectSidebarSlotProvider({ children }: { children: React.React
     };
   }, []);
   const value = useMemo(
-    () => ({ slotElement, setSlotElement, activeClaimCount, claimSidebar, overlayClaimCount, claimOverlay }),
-    [slotElement, activeClaimCount, claimSidebar, overlayClaimCount, claimOverlay],
+    () => ({
+      slotElement,
+      setSlotElement,
+      activeClaimCount,
+      claimSidebar,
+      overlayClaimCount,
+      claimOverlay,
+      closeDrawer: onCloseDrawer ?? null,
+    }),
+    [slotElement, activeClaimCount, claimSidebar, overlayClaimCount, claimOverlay, onCloseDrawer],
   );
   return <ProjectSidebarSlotContext.Provider value={value}>{children}</ProjectSidebarSlotContext.Provider>;
 }
@@ -57,6 +77,11 @@ export function useHasProjectSidebar(): boolean {
 /** True while an overlay slot (such as Scout Settings) currently owns the project sidebar. */
 export function useProjectSidebarOverlayActive(): boolean {
   return (useContext(ProjectSidebarSlotContext)?.overlayClaimCount ?? 0) > 0;
+}
+
+/** Closes the host's phone-width drawer after a pick in an overlay slot; null when there is none. */
+export function useCloseSidebarDrawer(): (() => void) | null {
+  return useContext(ProjectSidebarSlotContext)?.closeDrawer ?? null;
 }
 
 function noopSetSlot(): void {}

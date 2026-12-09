@@ -2666,7 +2666,6 @@ struct CtoIdentityPatch: Codable, Hashable {
   var avatar: CtoAvatarLook?
   var personality: String?
   var timeZone: String? = nil
-  var crossMachineEnabled: Bool? = nil
 }
 
 /// Mirrors desktop `CtoSessionLogEntry`.

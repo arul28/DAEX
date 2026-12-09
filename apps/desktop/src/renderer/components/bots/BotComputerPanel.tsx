@@ -34,6 +34,7 @@ import { BotAvatar } from "./avatar/BotAvatar";
 import { botAnimalLabel } from "./avatar/BotLookPicker";
 import { botLookTintVar } from "./botTheme";
 import { RemoteOrLaneTool } from "../terminals/remoteWorkToolPanels";
+import "./botPill.css";
 
 /** What `bots.call({ method: "computerView" })` answers (`screen` from homes that know it). */
 type BotComputerView = { botId: string; sessionId: string | null; laneId: string | null; toolUse: SessionToolUse[]; screen?: BotComputerScreen | null };
