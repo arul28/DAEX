@@ -44172,6 +44172,15 @@ export function createAgentChatService(args: {
   };
 
   /** Fold a config-option report into the session's snapshot and publish it. */
+  /**
+   * The last config snapshot each agent process reported, as JSON. A resumed
+   * chat replays its history, and with it the same `config_option_update`
+   * thousands of times in one stdout burst; each one saved the chat, told every
+   * window and rebuilt the model registry, which froze a cloud brain for 3 s
+   * (ADE-BRAIN-B9). A report that changes nothing is dropped.
+   */
+  const lastAcpConfigSnapshot = new WeakMap<AcpRuntime, string>();
+
   const applyAcpConfigOptions = (
     managed: ManagedChatSession,
     runtime: AcpRuntime,
@@ -44224,6 +44233,9 @@ export function createAgentChatService(args: {
           : {}),
       })),
     };
+    const nextKey = JSON.stringify(next);
+    if (lastAcpConfigSnapshot.get(runtime) === nextKey) return;
+    lastAcpConfigSnapshot.set(runtime, nextKey);
     managed.session.acpConfigSnapshot = next;
     persistChatState(managed);
     emitChatEvent(managed, { type: "session_meta_updated", acpConfigSnapshot: next });
