@@ -37,6 +37,9 @@ vi.mock("../settings/SyncDevicesSection", () => ({
 vi.mock("../ui/dialog/confirm", async (importOriginal) => ({
   ...(await importOriginal<typeof ModConfirm>()),
   confirmDialog: vi.fn(async () => false),
+  // Closing a project tab asks through the one-time close notice; answer it "no"
+  // here too, so a test that presses a local tab's × never mounts a real dialog.
+  checkboxConfirmDialog: vi.fn(async () => ({ confirmed: false, checked: {} })),
 }));
 
 vi.mock("./AutoUpdateControl", () => ({
