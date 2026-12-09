@@ -10125,8 +10125,9 @@ export function createPrService({
   const GITHUB_PROJECTION_CLOSED_RETAIN_LIMIT = 1_000;
   const GITHUB_WEBHOOK_DELIVERY_RETAIN_LIMIT = 1_000;
   const GITHUB_WEBHOOK_ERROR_DELIVERY_RETAIN_LIMIT = 100;
-  // Delivery writes are the hot path; the retain-limit DELETEs run at most once per interval or write budget.
+  // Delivery and projection writes are hot paths during a webhook burst; retain-limit DELETEs run at most once per interval or write budget.
   const webhookDeliveryPruneGate = createRetentionPruneGate();
+  const githubProjectionPruneGate = createRetentionPruneGate();
   let cachedGithubSnapshot: GitHubPrSnapshot | null = null;
   let cachedGithubSnapshotAt = 0;
   let cachedGithubSnapshotIncludesClosed = false;
@@ -11262,8 +11263,7 @@ export function createPrService({
 
     const receivedAt = nowIso();
     const deliveryRowId = existingDelivery?.id ?? randomUUID();
-    const rawPayloadJson = safeJsonStringify(payload);
-    const payloadHash = createHash("sha256").update(rawPayloadJson).digest("hex");
+    const payloadHash = createHash("sha256").update(safeJsonStringify(payload)).digest("hex");
     if (existingDelivery) {
       db.run(
         `
@@ -11278,19 +11278,19 @@ export function createPrService({
                  reason = null,
                  received_at = ?,
                  processed_at = null,
-                 raw_payload_json = ?
+                 raw_payload_json = null
            where id = ? and project_id = ?
         `,
-        [deliveryId, eventName, payloadHash, "received", receivedAt, rawPayloadJson, deliveryRowId, projectId],
+        [deliveryId, eventName, payloadHash, "received", receivedAt, deliveryRowId, projectId],
       );
     } else {
       db.run(
         `
           insert into github_webhook_deliveries(
             id, project_id, delivery_id, event_name, payload_hash, status, received_at, raw_payload_json
-          ) values (?, ?, ?, ?, ?, ?, ?, ?)
+          ) values (?, ?, ?, ?, ?, ?, ?, null)
         `,
-        [deliveryRowId, projectId, deliveryId, eventName, payloadHash, "received", receivedAt, rawPayloadJson],
+        [deliveryRowId, projectId, deliveryId, eventName, payloadHash, "received", receivedAt],
       );
     }
 
@@ -11325,7 +11325,10 @@ export function createPrService({
         const contradicted = isContradicted(projection, newerState);
         if (listRowNeeds(projection, newer)) {
           upsertGithubPrProjection(projection);
-          pruneGithubPrProjectionsForRepo({ owner: projection.repo_owner, name: projection.repo_name });
+          const projectionPruneKey = `${projectId}:${projection.repo_owner.toLowerCase()}/${projection.repo_name.toLowerCase()}`;
+          if (githubProjectionPruneGate.isDue(projectionPruneKey)) {
+            pruneGithubPrProjectionsForRepo({ owner: projection.repo_owner, name: projection.repo_name });
+          }
         }
         if (newerState) {
           // The linked row is still read from GitHub again (`linkedPrIds`).

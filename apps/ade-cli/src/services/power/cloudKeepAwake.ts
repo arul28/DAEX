@@ -79,6 +79,8 @@ export const CLOUD_UNTOUCHED_IDLE_MS = 60 * 60_000;
 export const CLOUD_EARLY_GROW_QUIET_MS = 5 * 60_000;
 /** A gap this many intervals long between checks means the machine was asleep. */
 const SLEEP_GAP_INTERVALS = 2.5;
+/** First retry wait after a startup boot report fails (before doubling up to {@link BOOT_REPORT_RETRY_MAX_MS}). */
+const BOOT_REPORT_INITIAL_RETRY_MS = 5_000;
 /** The longest wait between boot report tries after failures. */
 const BOOT_REPORT_RETRY_MAX_MS = 30 * 60_000;
 
@@ -527,6 +529,12 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
   /** After a failure the next try waits, doubling up to half an hour. */
   let bootReportFailures = 0;
   let bootReportRetryAt = 0;
+  let bootReportRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearBootReportRetryTimer = (): void => {
+    if (!bootReportRetryTimer) return;
+    clearTimeout(bootReportRetryTimer);
+    bootReportRetryTimer = null;
+  };
   /** Idle this long and the brain asks for the sleep: three minutes, or the computer's own wait from its boot report. */
   let idleSleepAfterMs = CLOUD_IDLE_SLEEP_AFTER_MS;
   /** A DAEX Cloud Mac: no wake URL, a busy report to the server instead. */
@@ -717,12 +725,15 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
   };
 
   /** Once per brain start, beside the checks: a slow server must not hold a busy machine's ping back. */
-  const reportBoot = (): void => {
-    if (bootReported || bootReporting || !options.reportBooted || now() < bootReportRetryAt) return;
+  const reportBoot = (fromRetryTimer = false): void => {
+    const jitterMs = fromRetryTimer ? 50 : 0;
+    if (bootReported || bootReporting || !options.reportBooted || now() + jitterMs < bootReportRetryAt) return;
+    clearBootReportRetryTimer();
     bootReporting = true;
     void options.reportBooted().then(
       ({ sleepWhenIdle, idleMinutes }) => {
         bootReported = true;
+        clearBootReportRetryTimer();
         // A whole number of minutes from 1 to 60; anything else keeps three minutes.
         if (typeof idleMinutes === "number" && Number.isInteger(idleMinutes) && idleMinutes >= 1 && idleMinutes <= 60) idleSleepAfterMs = idleMinutes * 60_000;
         options.logger?.info("cloud.boot_reported", { sleepWhenIdle, idleMinutes: idleSleepAfterMs / 60_000 });
@@ -736,11 +747,22 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
         // A server without the boot report (404) never gets one: stop for this brain's life.
         if ((error as { status?: unknown } | null)?.status === 404) {
           bootReported = true;
+          clearBootReportRetryTimer();
           options.logger?.info("cloud.boot_report_unsupported", {});
           return;
         }
         bootReportFailures += 1;
-        bootReportRetryAt = now() + Math.min(BOOT_REPORT_RETRY_MAX_MS, intervalMs * 2 ** (bootReportFailures - 1));
+        const retryBaseMs = Math.min(intervalMs, BOOT_REPORT_INITIAL_RETRY_MS);
+        const delayMs = Math.min(BOOT_REPORT_RETRY_MAX_MS, retryBaseMs * 2 ** (bootReportFailures - 1));
+        bootReportRetryAt = now() + delayMs;
+        if (!disposed) {
+          clearBootReportRetryTimer();
+          bootReportRetryTimer = setTimeout(() => {
+            bootReportRetryTimer = null;
+            if (!disposed) reportBoot(true);
+          }, delayMs);
+          bootReportRetryTimer.unref?.();
+        }
         if (bootReportFailures === 1 || bootReportFailures % 10 === 0) {
           options.logger?.warn("cloud.boot_report_failed", { error: error instanceof Error ? error.message : String(error), failures: bootReportFailures });
         }
@@ -1169,6 +1191,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
     },
     dispose() {
       disposed = true;
+      clearBootReportRetryTimer();
       if (freeze?.watch) clearInterval(freeze.watch);
       freeze?.leaveAsk?.();
       if (freeze) liftCloudIdleSleepFreeze(now());

@@ -6286,6 +6286,13 @@ export function createAutomationService({
      * returns the existing row.
      */
     resume?: boolean;
+    /**
+     * Whether to persist `args.cursor` into `automation_ingress_cursors`
+     * (default `true`). Paged relay drains that commit one page cursor after
+     * all events in the page finish pass `false` so they do not issue a
+     * cr-sqlite CRR write on every single event mid-page.
+     */
+    advanceCursor?: boolean;
   }): Promise<AutomationIngressEventRecord | null> => {
     const eventKey = args.eventKey.trim();
     if (!eventKey.length) return null;
@@ -6294,6 +6301,18 @@ export function createAutomationService({
     // Every rule this call starts claims the event with the same token, so one
     // event can start several rules while a second dispatch of it starts none.
     const runClaim = `${receivedAt}|${randomUUID()}`;
+    const candidateRules = listRunnableRules()
+      .filter((rule) => rule.enabled)
+      .filter((rule) => !args.automationId || rule.id === args.automationId);
+    const elsewhereCandidates = candidateRules.length === 0
+      ? listRules()
+        .filter((rule) => rule.enabled && !ruleRunsHere(rule))
+        .filter((rule) => !args.automationId || rule.id === args.automationId)
+      : [];
+    const noEnabledRulesAnywhere = candidateRules.length === 0 && elsewhereCandidates.length === 0;
+    const ignoredSummary = args.summary ?? "Ingress delivery did not match any enabled automation rules.";
+    const initialStatus = noEnabledRulesAnywhere ? "ignored" : "received";
+    const initialSummary = noEnabledRulesAnywhere ? ignoredSummary : (args.summary ?? null);
     let existing: AutomationIngressEventRow | null = null;
     db.run("begin immediate");
     try {
@@ -6322,7 +6341,7 @@ export function createAutomationService({
           `
             insert into automation_ingress_events(
               id, project_id, source, event_key, automation_ids_json, trigger_type, event_name, status, summary, error_message, cursor, raw_payload_json, received_at
-            ) values (?, ?, ?, ?, '[]', ?, ?, 'received', ?, null, ?, null, ?)
+            ) values (?, ?, ?, ?, '[]', ?, ?, ?, ?, null, ?, null, ?)
           `,
           [
             eventId,
@@ -6331,7 +6350,8 @@ export function createAutomationService({
             eventKey,
             args.triggerType,
             args.eventName ?? null,
-            args.summary ?? null,
+            initialStatus,
+            initialSummary,
             args.cursor ?? null,
             receivedAt,
           ]
@@ -6357,7 +6377,33 @@ export function createAutomationService({
       eventId = existing.id;
       logger.info("automations.ingress_event_resumed", { source: args.source, eventId, eventKey });
     }
-    if (args.cursor) upsertIngressCursor(args.source, args.cursor);
+    if (args.cursor && args.advanceCursor !== false) upsertIngressCursor(args.source, args.cursor);
+
+    if (noEnabledRulesAnywhere) {
+      if (existing) {
+        updateIngressEvent(eventId, {
+          automation_ids_json: "[]",
+          status: "ignored",
+          summary: ignoredSummary,
+          cursor: args.cursor ?? null,
+        });
+        const updated = loadIngressEventRow(eventId);
+        return updated ? toIngressEvent(updated) : null;
+      }
+      return {
+        id: eventId,
+        source: args.source,
+        eventKey,
+        automationIds: [],
+        triggerType: args.triggerType,
+        eventName: args.eventName ?? null,
+        status: "ignored",
+        summary: ignoredSummary,
+        errorMessage: null,
+        cursor: args.cursor ?? null,
+        receivedAt,
+      };
+    }
 
     const trigger: TriggerContext = {
       triggerType: args.triggerType,
@@ -6388,9 +6434,6 @@ export function createAutomationService({
       ...(args.webhook ? { webhook: args.webhook } : {}),
     };
 
-    const candidateRules = listRunnableRules()
-      .filter((rule) => rule.enabled)
-      .filter((rule) => !args.automationId || rule.id === args.automationId);
     const { laneBranch: ingressLaneBranch, laneName: ingressLaneName } = await resolveTriggerLaneInfo(trigger);
     const matched: AutomationRule[] = [];
     for (const rule of candidateRules) {
@@ -6402,19 +6445,22 @@ export function createAutomationService({
     if (args.linearAgent && matched.length > 1) matched.splice(1);
     if (!matched.length) {
       // Say so when the rule it was for runs on another computer.
-      const elsewhere = listRules()
-        .filter((rule) => rule.enabled && !ruleRunsHere(rule))
-        .filter((rule) => !args.automationId || rule.id === args.automationId)
+      const elsewhere = (elsewhereCandidates.length > 0
+        ? elsewhereCandidates
+        : listRules()
+          .filter((rule) => rule.enabled && !ruleRunsHere(rule))
+          .filter((rule) => !args.automationId || rule.id === args.automationId))
         .find((rule) => rule.triggers.some((candidate) => triggerMatches(candidate, trigger, ingressLaneBranch, ingressLaneName)));
       updateIngressEvent(eventId, {
         automation_ids_json: JSON.stringify([]),
         status: "ignored",
         summary: elsewhere
           ? `Matched '${elsewhere.name}', which ${elsewhere.needsNewerAde ? `needs a newer ${BRAND.NAME} here` : `runs on ${elsewhere.home?.name ?? "another computer"}`}.`
-          : args.summary ?? "Ingress delivery did not match any enabled automation rules.",
+          : ignoredSummary,
         cursor: args.cursor ?? null,
       });
-      return loadIngressEventRow(eventId) ? toIngressEvent(loadIngressEventRow(eventId)!) : null;
+      const updated = loadIngressEventRow(eventId);
+      return updated ? toIngressEvent(updated) : null;
     }
 
     updateIngressEvent(eventId, {
@@ -6449,7 +6495,8 @@ export function createAutomationService({
         error_message: firstError,
       });
     }
-    return loadIngressEventRow(eventId) ? toIngressEvent(loadIngressEventRow(eventId)!) : null;
+    const finalRow = loadIngressEventRow(eventId);
+    return finalRow ? toIngressEvent(finalRow) : null;
   };
 
   scheduledCleanupTimer = setInterval(() => {
