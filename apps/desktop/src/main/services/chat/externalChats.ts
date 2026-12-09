@@ -443,11 +443,15 @@ export function readExternalParentWake(
 export type ExternalParentRouter = {
   /**
    * Take a completion whose parent is not in the reporting chat service.
-   * True when the router owns it from here (queued durably); false when it
-   * cannot (no such chat anywhere it can reach), and the caller notes the
-   * parent as gone.
+   * True when the router owns it from here; false when it cannot (no such
+   * chat anywhere it can reach), and the caller notes the parent as gone.
+   * A queue that could not be saved still tries it from memory, unless
+   * `durable` is set: then true means it is on disk, and false hands it back
+   * so the caller keeps its own copy and tries again (a forward to a moved
+   * chat, acknowledged only once a restart can't lose it). `forwardedFrom`
+   * names that moved chat's old copy here, told if the report never arrives.
    */
-  route(wake: ExternalParentWake): boolean;
+  route(wake: ExternalParentWake, options?: { durable?: boolean; forwardedFrom?: string }): boolean;
   /**
    * Take a completion whose parent is a chat in the reporting service itself,
    * so it survives a restart: queued durably, tried at once, retried from
@@ -458,8 +462,8 @@ export type ExternalParentRouter = {
   /**
    * Destination side of a cross-machine move: authorizes forwarded child
    * completion wakes carrying `grant.wakeToken` for `grant.parentChatSessionId`.
+   * False when the grant was not stored (a field was empty, or the write failed).
    */
-  /** False when the grant was not stored (a field was empty). */
   recordMovedParentGrant?(grant: MovedParentGrant): boolean;
 };
 

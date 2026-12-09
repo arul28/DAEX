@@ -20,6 +20,7 @@ function fakeRuntime(ids: string[], deliver: () => Promise<string> = async () =>
   const chats = {
     deliverExternalChildCompletion: vi.fn(deliver),
     noteExternalParentUnreachable: vi.fn(),
+    noteForwardedReportUndelivered: vi.fn(),
   };
   const runtime = {
     agentChatService: {
@@ -594,6 +595,44 @@ describe("cross-scope chat wakes", () => {
     };
     await expect(destAfter.service.acceptRemoteWake(forgedPayload)).resolves.toBe("pending");
     expect(destProject.chats.deliverExternalChildCompletion).toHaveBeenCalledTimes(2);
+  });
+
+  it("hands a durable forward back when its outbox can't be saved, keeping no copy a restart would lose", async () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cross-scope-"));
+    dirs.push(stateDir);
+    // The outbox file can't be written: its name is taken by a directory.
+    fs.mkdirSync(path.join(stateDir, "external-parent-wakes.json", "taken"), { recursive: true });
+    const deliverRemote = vi.fn(async () => "delivered" as const);
+    const { service } = setup({ deliverRemote, stateDir });
+    const target = "remote:dest-box:moved-parent-dest";
+    rememberExternalChat(target, { scope: null, machineKey: "dest-box", machineName: "Mac Studio", permissionLevel: null });
+    rememberForwardedParentWakeToken(target, "move-tok");
+
+    expect(service.router.route(wake(target, "turn-1", "child-a"), { durable: true })).toBe(false);
+    await service.pump();
+    expect(deliverRemote).not.toHaveBeenCalled();
+
+    // Without `durable` it is still tried from memory, as before.
+    expect(service.router.route(wake(target, "turn-2", "child-a"))).toBe(true);
+    await service.pump();
+    expect(deliverRemote).toHaveBeenCalledTimes(1);
+  });
+
+  it("tells the copy a moved chat left when a report it passed on is refused, since its child may not be here to tell", async () => {
+    const oldCopy = fakeRuntime(["old-copy"]);
+    const { service } = setup({ project: oldCopy, deliverRemote: async () => "refused" });
+    const target = "remote:dest-box:moved-parent-dest";
+    rememberExternalChat(target, { scope: null, machineKey: "dest-box", machineName: "Mac Studio", permissionLevel: null });
+    rememberForwardedParentWakeToken(target, "move-tok");
+
+    expect(service.router.route(wake(target, "turn-1", "child-elsewhere"), { durable: true, forwardedFrom: "old-copy" })).toBe(true);
+    await service.pump();
+    expect(oldCopy.chats.noteForwardedReportUndelivered).toHaveBeenCalledWith({
+      sessionId: "old-copy",
+      machineName: "Mac Studio",
+      wakeText: "Your subagent finished",
+      reason: "refused",
+    });
   });
 
   it("hands undelivered waking remote outbox entries to the account queue before rest, keeps non-cloud targets for rest-wake retry, and drains origin:wake on the receiver", async () => {

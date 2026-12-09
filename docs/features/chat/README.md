@@ -2128,7 +2128,15 @@ written after, since the notice is the dedupe anchor.
   loops. An agent may move only its own chat, adopt an orphan, or release its
   own child (`actingAgentSessionId`).
 - **Cross-machine moves keep the tree:** the capsule carries the parent and
-  kind; the destination relinks local children of the moved chat.
+  kind; the destination relinks local children of the moved chat, on a move
+  back home too.
+- **Reports follow a moved chat:** reports, scout answers and "awaiting you"
+  notices reaching the old copy go on with the move's token
+  (`forwardToMovedParent`, accepted through the destination's moved-parent
+  grant). A forward counts only once the outbox saved it (`route` with
+  `durable`). The old copy's own notice (`spawnCompletionMovedAway`) never
+  counts as delivered. Deliveries wait while the move is `sending`. A forward
+  that never arrives leaves a warning with the report on the old copy.
 
 #### Mission ownership decides the wake
 

@@ -995,6 +995,12 @@ export type AgentChatNoticeDetail = {
    */
   hasInlineCard?: boolean;
   spawnCompletion?: AgentChatSpawnCompletion;
+  /**
+   * The completion was noted on a copy the chat moved away from; the report
+   * itself went on to the moved chat. Not proof the chat got it: a report
+   * that comes back after the chat returns here still wakes it.
+   */
+  spawnCompletionMovedAway?: boolean;
   spawnTakeover?: {
     childSessionId: string;
     childTitle: string;

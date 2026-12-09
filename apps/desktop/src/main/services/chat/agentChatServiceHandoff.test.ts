@@ -38,6 +38,7 @@ import {
 import { describe, expect, it, test, vi } from "vitest";
 import { getMachineProviderInstanceStore } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 import { crossMachineMoveLock } from "../../../shared/crossMachineMoveLock";
+import { setExternalParentRouter, type MovedParentGrant } from "./externalChats";
 import { landHandoffGitBundle } from "./handoffGitBundle";
 import { openFreshKvDb } from "../../../test/freshKvDb";
 import { listDrafts } from "./draftService";
@@ -4445,15 +4446,33 @@ describe("createAgentChatService", () => {
           ...gzipForkContent(returnedSuffix.map((envelope) => JSON.stringify(envelope)).join("\n") + "\n"),
           truncated: false,
         },
+        childReportWakeToken: "tok-return",
       });
       const fingerprint = createHash("sha256").update(stableStringify(capsule), "utf8").digest("hex");
       const transcriptPath = path.join(tmpRoot, ".ade", "transcripts", "chat", `${original.id}.jsonl`);
+      // Home again: the machine the chat left forwards what its copy is still
+      // owed (its children's reports), so the return records the grant for it.
+      const grants: MovedParentGrant[] = [];
+      const clearRouter = setExternalParentRouter({
+        route: () => true,
+        recordMovedParentGrant: (grant) => {
+          grants.push(grant);
+          return true;
+        },
+      });
       const readMessageIds = () => parseAgentChatTranscript(fs.readFileSync(transcriptPath, "utf8"))
         .filter((envelope) => envelope.event.type === "user_message")
         .map((envelope) => envelope.event.type === "user_message" ? envelope.event.messageId : "");
 
-      const first = await service.acceptCrossMachineHandoff({ capsule, capsuleFingerprint: fingerprint });
+      const first = await service.acceptCrossMachineHandoff({ capsule, capsuleFingerprint: fingerprint })
+        .finally(clearRouter);
       expect(first.session.id).toBe(original.id);
+      expect(first.childReportForwardingSupported).toBe(true);
+      expect(grants).toEqual([expect.objectContaining({
+        parentChatSessionId: original.id,
+        sourceMachineKey: "machine-b",
+        wakeToken: "tok-return",
+      })]);
       expect(readMessageIds()).toEqual(["returned-one", "returned-two"]);
       const returnedClaudePointer = sessionService.getClaudeSessionPointerByChatSessionId(original.id);
       expect(returnedClaudePointer).toMatchObject({ chatSessionId: original.id, laneId: "lane-1" });

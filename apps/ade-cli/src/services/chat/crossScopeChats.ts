@@ -118,6 +118,8 @@ type OutboxEntry = {
   attempts: number;
   firstQueuedAt: number;
   nextAttemptAt: number;
+  /** The copy here a moved chat left, which passed this report on: told if it never arrives. */
+  forwardedFrom?: string;
 };
 
 type RemoteChildRecord = {
@@ -205,6 +207,7 @@ function readOutboxEntry(value: unknown): OutboxEntry | null {
     attempts: number("attempts"),
     firstQueuedAt: number("firstQueuedAt"),
     nextAttemptAt: number("nextAttemptAt"),
+    ...(typeof record.forwardedFrom === "string" && record.forwardedFrom ? { forwardedFrom: record.forwardedFrom } : {}),
   };
 }
 
@@ -656,6 +659,27 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     }
   };
 
+  /**
+   * A report a moved chat's old copy passed on never got there: said on that
+   * copy, with the report, since the child is often not here to tell (it ran
+   * on another machine, or it was a scout's answer).
+   */
+  const noteOnForwardingCopy = async (entry: OutboxEntry, reason: "parent_gone" | "gave_up" | "refused"): Promise<void> => {
+    const sessionId = entry.forwardedFrom;
+    if (!sessionId) return;
+    try {
+      const located = await locateChat(sessionId, { boot: true, hint: scopeOfProjectRoot(entry.wake.childProjectRoot) });
+      located?.runtime.agentChatService?.noteForwardedReportUndelivered({
+        sessionId,
+        machineName: externalChatContext(entry.wake.parentSessionId)?.machineName ?? null,
+        wakeText: entry.wake.wakeText,
+        reason,
+      });
+    } catch (error) {
+      logger?.warn("cross_scope_chats.forward_notice_failed", { sessionId, error: errorMessage(error) });
+    }
+  };
+
   const deliver = async (entry: OutboxEntry): Promise<ExternalWakeDeliveryResult> => {
     const { childProjectRoot: _root, parentSessionId: _parent, ...wake } = entry.wake;
     if (entry.target.kind === "local" && entry.target.scope) {
@@ -695,7 +719,9 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       // Kept on disk until the child has handed the report on (a relink to a
       // live ancestor queues its replacement): a save meanwhile, or a restart,
       // must not lose it. Still in flight here, so the pump leaves it alone.
-      await noteOnChild(entry, result === "parent_gone" || result === "refused" ? result : "gave_up");
+      const reason = result === "parent_gone" || result === "refused" ? result : "gave_up";
+      await noteOnChild(entry, reason);
+      await noteOnForwardingCopy(entry, reason);
       forgetEntry(entry.key);
       logger?.info("cross_scope_chats.dropped", { key: entry.key, reason: result });
     }
@@ -790,9 +816,12 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
   };
 
   const router: ExternalParentRouter = {
-    route(wake) {
+    route(wake, options) {
+      const durable = options?.durable === true;
       const key = spawnDeliveryKey(wake.parentSessionId, wake.childSessionId, wake.spawnCompletion.childTurnId);
-      if (outbox.some((entry) => entry.key === key)) return true;
+      // Already queued. A durable caller hears true only once it is on disk:
+      // an earlier save of it may have failed.
+      if (outbox.some((entry) => entry.key === key)) return durable ? saveOutbox() : true;
       const context = externalChatContext(wake.parentSessionId);
       // Only a parent the brain recorded is routed. Any other parent missing
       // from the reporting service was deleted, or never was a chat.
@@ -805,9 +834,23 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       } else {
         target = { kind: "local" };
       }
-      outbox.push({ key, wake, target, attempts: 0, firstQueuedAt: now(), nextAttemptAt: now() });
+      const forwardedFrom = options?.forwardedFrom?.trim();
+      outbox.push({
+        key,
+        wake,
+        target,
+        attempts: 0,
+        firstQueuedAt: now(),
+        nextAttemptAt: now(),
+        ...(forwardedFrom ? { forwardedFrom } : {}),
+      });
       trimOutbox();
-      saveOutbox();
+      if (!saveOutbox() && durable) {
+        // Not on disk: handed back, so the caller's own durable copy (a
+        // forwarding chat's queued report) stays and is tried again.
+        forgetEntry(key);
+        return false;
+      }
       void pump();
       return true;
     },
