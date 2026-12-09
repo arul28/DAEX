@@ -626,10 +626,11 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
     live: "all",
     read: [
       "getLaneState", "readObservationPreview", "listDevServers", "probePort", "noteWatching",
-      "readBrowserTabFrame",
+      "readBrowserTabFrame", "listHolds", "waitForHandBack",
     ],
     write: [
       "setActiveTool", "show", "acknowledgeShow", "stopDevServer", "sendBrowserTabInput",
+      "takeOver", "handBack", "handoff", "cancelHandoff",
     ],
   },
   computer_use_artifacts: {
@@ -911,6 +912,8 @@ const REPLAY_SAFE_WRITES = new Set<string>([
 // remote call gets a 25s budget per attempt, less than these can need.
 const UNREPLAYED_READS = new Set<string>([
   "chat.waitFor",
+  // Blocks until a person hands a tool back.
+  "work_tools.waitForHandBack",
   "chat.suggestLaneNameFromPrompt",
   "chat.generateAutoLaneIdentity",
   // Calls a model, and with `needsTools` a read-only agent task of minutes.

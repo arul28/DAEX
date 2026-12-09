@@ -1,6 +1,7 @@
 import type { AdeCardPayload } from "../../../shared/adeCard";
 import type { BuiltInBrowserHandoffLifecycleEvent } from "./builtInBrowserService";
 import type { Logger } from "../logging/logger";
+import { BRAND } from "../../../shared/brand";
 
 /**
  * The chat-side half of a login handoff.
@@ -38,12 +39,51 @@ export function handoffCardId(tabId: string, startedAt: string): string {
   return `browser-login-handoff:${tabId}:${startedAt}`;
 }
 
+/**
+ * The card while the tab waits for the person: the same shape as a
+ * `tool_handoff` card (`toolHold`), so every surface draws one hand-off card
+ * with Open and Done — hand back.
+ */
+export function buildHandoffStartedCard(input: {
+  tabId: string;
+  startedAt: string;
+  expiresAt: string;
+  reason: string;
+  laneId: string | null;
+}): AdeCardPayload {
+  const title = `Sign in for me: ${input.reason}`;
+  return {
+    cardId: handoffCardId(input.tabId, input.startedAt),
+    variant: "browser_login_handoff",
+    state: "live",
+    title,
+    subtitle: "The browser tab is yours. The agent waits until you hand it back.",
+    fallbackText: `${title}. Open the browser in ${BRAND.NAME} to sign in, then press Hand back.`,
+    toolHold: {
+      holdId: handoffCardId(input.tabId, input.startedAt),
+      kind: "browser",
+      origin: "agent",
+      phase: "held",
+      reason: input.reason,
+      laneId: input.laneId,
+      startedAt: input.startedAt,
+      takenAt: input.startedAt,
+      expiresAt: input.expiresAt,
+      endedBy: null,
+      note: null,
+      tabId: input.tabId,
+    },
+  };
+}
+
 export function buildHandoffHandBackCard(input: {
   tabId: string;
   startedAt: string;
   reason: string;
   endedBy: string;
   durationMs: number;
+  expiresAt?: string | null;
+  laneId?: string | null;
 }): AdeCardPayload {
   const fallbackText = input.endedBy === "timeout"
     ? `Login handoff timed out — nobody signed in for "${input.reason}".`
@@ -58,6 +98,20 @@ export function buildHandoffHandBackCard(input: {
     subtitle: input.reason,
     durationMs: input.durationMs,
     fallbackText,
+    toolHold: {
+      holdId: handoffCardId(input.tabId, input.startedAt),
+      kind: "browser",
+      origin: "agent",
+      phase: "ended",
+      reason: input.reason,
+      laneId: input.laneId ?? null,
+      startedAt: input.startedAt,
+      takenAt: input.startedAt,
+      expiresAt: input.expiresAt ?? input.startedAt,
+      endedBy: input.endedBy === "timeout" ? "timeout" : input.endedBy === "tab-closed" ? "released" : "hand-back",
+      note: null,
+      tabId: input.tabId,
+    },
   };
 }
 
@@ -96,6 +150,23 @@ export function createBuiltInBrowserHandoffSessionListener(args: {
           error: error instanceof Error ? error.message : String(error),
         });
       }
+      void services.agentChatService
+        ?.emitAdeCard({
+          sessionId: chatSessionId,
+          card: buildHandoffStartedCard({
+            tabId: event.tabId,
+            startedAt: event.handoff.startedAt,
+            expiresAt: event.handoff.expiresAt,
+            reason: event.handoff.reason,
+            laneId: event.handoff.requestedByLaneId ?? null,
+          }),
+        })
+        .catch((error: unknown) => {
+          logger?.warn("built_in_browser.handoff_card_failed", {
+            sessionId: chatSessionId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
       return;
     }
     try {
@@ -115,6 +186,8 @@ export function createBuiltInBrowserHandoffSessionListener(args: {
           reason: event.handoff.reason,
           endedBy: event.endedBy,
           durationMs: event.durationMs,
+          expiresAt: event.handoff.expiresAt,
+          laneId: event.handoff.requestedByLaneId ?? null,
         }),
       })
       .catch((error: unknown) => {

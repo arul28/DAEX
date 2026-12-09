@@ -1,0 +1,156 @@
+import { useEffect, useRef, useSyncExternalStore } from "react";
+import type { OpenProjectBinding } from "../../shared/types";
+import type { AdeCardToolHold } from "../../shared/adeCard";
+import type { ToolHold, ToolHoldChangedEvent, ToolHoldKind } from "../../shared/types/toolHolds";
+
+/**
+ * The renderer's copy of which chat tools a person holds (`shared/types/toolHolds.ts`).
+ *
+ * The brain that runs the chat owns the truth. Three feeds keep this copy:
+ * a read when a surface that shows the chat's tools opens (`listHolds`), the
+ * brain's `tool_hold_changed` event (desktop), and the chat's own hand-off
+ * card (every surface, the web client included, which hears no runtime
+ * stream). Nothing here polls.
+ */
+
+type Snapshot = ReadonlyMap<string, ReadonlyMap<ToolHoldKind, ToolHold>>;
+
+let holdsByChat: Snapshot = new Map();
+const listeners = new Set<() => void>();
+/** Hold ids already ended, so a late card or a stale read cannot bring one back. */
+const endedHoldIds = new Set<string>();
+
+function emit(): void {
+  for (const listener of [...listeners]) listener();
+}
+
+function setChat(chatSessionId: string, next: Map<ToolHoldKind, ToolHold>): void {
+  const copy = new Map(holdsByChat);
+  if (next.size) copy.set(chatSessionId, next);
+  else copy.delete(chatSessionId);
+  holdsByChat = copy;
+  emit();
+}
+
+function rememberEnded(holdId: string): void {
+  endedHoldIds.add(holdId);
+  if (endedHoldIds.size > 256) {
+    const oldest = endedHoldIds.values().next().value;
+    if (oldest) endedHoldIds.delete(oldest);
+  }
+}
+
+export function noteToolHold(hold: ToolHold): void {
+  if (endedHoldIds.has(hold.holdId)) return;
+  const current = holdsByChat.get(hold.chatSessionId);
+  const existing = current?.get(hold.kind);
+  if (existing && existing.holdId === hold.holdId && existing.phase === hold.phase && existing.expiresAt === hold.expiresAt) return;
+  const next = new Map(current ?? []);
+  next.set(hold.kind, hold);
+  setChat(hold.chatSessionId, next);
+}
+
+export function noteToolHoldEnded(chatSessionId: string, kind: ToolHoldKind, holdId: string | null): void {
+  if (holdId) rememberEnded(holdId);
+  const current = holdsByChat.get(chatSessionId);
+  const existing = current?.get(kind);
+  if (!existing || (holdId && existing.holdId !== holdId)) return;
+  const next = new Map(current);
+  next.delete(kind);
+  setChat(chatSessionId, next);
+}
+
+export function applyToolHoldEvent(event: ToolHoldChangedEvent): void {
+  if (event.hold) noteToolHold(event.hold);
+  else noteToolHoldEnded(event.chatSessionId, event.kind, event.ended?.hold.holdId ?? null);
+}
+
+/** A whole read of one chat's holds replaces what this copy had for it. */
+export function replaceChatToolHolds(chatSessionId: string, holds: readonly ToolHold[]): void {
+  const next = new Map<ToolHoldKind, ToolHold>();
+  for (const hold of holds) {
+    if (hold.chatSessionId !== chatSessionId || endedHoldIds.has(hold.holdId)) continue;
+    next.set(hold.kind, hold);
+  }
+  setChat(chatSessionId, next);
+}
+
+/** What a chat's hand-off card says about its hold. */
+export function noteToolHoldCard(chatSessionId: string, card: AdeCardToolHold): void {
+  if (card.phase === "ended") {
+    noteToolHoldEnded(chatSessionId, card.kind, card.holdId);
+    return;
+  }
+  // A browser sign-in hand-off lives on the desktop's tab, not in the brain's table.
+  if (card.holdId.startsWith("browser-login-handoff:")) return;
+  noteToolHold({
+    holdId: card.holdId,
+    kind: card.kind,
+    chatSessionId,
+    laneId: card.laneId,
+    origin: card.origin,
+    phase: card.phase,
+    reason: card.reason,
+    startedAt: card.startedAt,
+    takenAt: card.takenAt,
+    expiresAt: card.expiresAt,
+  });
+}
+
+function subscribe(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+const EMPTY: ReadonlyMap<ToolHoldKind, ToolHold> = new Map();
+
+/** The holds on one chat's tools, by tool. */
+export function useChatToolHolds(chatSessionId: string | null): ReadonlyMap<ToolHoldKind, ToolHold> {
+  return useSyncExternalStore(
+    subscribe,
+    () => (chatSessionId ? holdsByChat.get(chatSessionId) ?? EMPTY : EMPTY),
+    () => EMPTY,
+  );
+}
+
+/**
+ * Keep one chat's holds current while a surface that shows its tools is open:
+ * one read, then the brain's events (`pin` null: this window's own brain). `enabled` false reads nothing, so a
+ * resting cloud computer is never asked (its card still carries any hold).
+ */
+export function useToolHoldFeed(
+  chatSessionId: string | null,
+  pin: OpenProjectBinding | null,
+  enabled = true,
+): void {
+  const pinRef = useRef(pin);
+  pinRef.current = pin;
+  const pinKey = pin?.key ?? null;
+  useEffect(() => {
+    // No pin: the chat runs on this window's own brain.
+    if (!enabled || !chatSessionId) return undefined;
+    const pin = pinRef.current;
+    const api = window.ade?.workTools;
+    if (!api?.listHolds) return undefined;
+    let cancelled = false;
+    void api.listHolds({ chatSessionId }, pin)
+      .then((result) => {
+        if (!cancelled) replaceChatToolHolds(chatSessionId, result?.holds ?? []);
+      })
+      .catch(() => {});
+    const stop = api.onHoldChanged?.((event) => {
+      if (event.chatSessionId === chatSessionId || event.laneId) applyToolHoldEvent(event);
+    }, pin);
+    return () => {
+      cancelled = true;
+      stop?.();
+    };
+  }, [chatSessionId, enabled, pinKey]);
+}
+
+/** Test seam. */
+export function resetToolHoldStoreForTests(): void {
+  holdsByChat = new Map();
+  endedHoldIds.clear();
+  listeners.clear();
+}

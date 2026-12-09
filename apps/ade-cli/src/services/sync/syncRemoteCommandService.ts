@@ -6655,6 +6655,33 @@ function registerWorkToolsRemoteCommands({ args, register }: RemoteCommandRegist
       event: payload.event,
     }),
   );
+  // Take over and hand back (`shared/types/toolHolds.ts`). Reading a chat's
+  // holds is a viewer's; taking its tool from the agent and handing it back are
+  // the owner's (a controller), never queued: a take-over replayed after the
+  // person moved on would freeze an agent nobody is watching.
+  register("workTools.listHolds", { viewerAllowed: true }, async (payload) =>
+    workToolsStateService.listHolds({
+      chatSessionId: requireString(payload.chatSessionId, "workTools.listHolds requires chatSessionId."),
+      laneId: typeof payload.laneId === "string" ? payload.laneId : null,
+    }));
+  register(
+    "workTools.takeOver",
+    { viewerAllowed: false, controllerAllowed: true, queueable: false },
+    async (payload) => workToolsStateService.takeOver({
+      chatSessionId: requireString(payload.chatSessionId, "workTools.takeOver requires chatSessionId."),
+      kind: requireString(payload.kind, "workTools.takeOver requires kind."),
+      laneId: typeof payload.laneId === "string" ? payload.laneId : null,
+    }),
+  );
+  register(
+    "workTools.handBack",
+    { viewerAllowed: false, controllerAllowed: true, queueable: false },
+    async (payload) => workToolsStateService.handBack({
+      chatSessionId: requireString(payload.chatSessionId, "workTools.handBack requires chatSessionId."),
+      kind: requireString(payload.kind, "workTools.handBack requires kind."),
+      note: typeof payload.note === "string" ? payload.note : null,
+    }),
+  );
   register(
     "workTools.closeBrowserTab",
     { viewerAllowed: false, controllerAllowed: true, queueable: false },

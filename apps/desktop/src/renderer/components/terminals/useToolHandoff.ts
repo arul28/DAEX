@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 import type { OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
 import type { AgentChatSteerResult } from "../../../shared/types/chat";
 import type { DeviceKind } from "../../../shared/types/deviceSources";
@@ -12,22 +12,22 @@ import { showToast } from "../app/toast/toastStore";
 import { withChatPin } from "../chat/chatMachinePin";
 import { deviceSourceErrorText } from "./chatDeviceSources";
 import { DEVICE_KINDS } from "./workToolCatalog";
-import { toolNoun } from "./WorkToolPanelBar";
+import type { ToolHold, ToolHoldKind } from "../../../shared/types/toolHolds";
+import { useChatToolHolds, useToolHoldFeed } from "../../state/toolHoldStore";
+import { handBackChatTool, holdKindForWorkTool, takeOverChatTool } from "../../lib/toolHoldActions";
 import type { CatalogCardView } from "./useWorkToolCatalog";
 import type { ToolMachine } from "./useToolMachines";
 
 /** A tap on a simulator takes it over; with no more taps for this long, it goes back to the agent. */
 const TOUCH_HOLD_MS = 60_000;
 
-/** A tool the person took over: which chat, which tool, that chat's machine, and whether the agent was told. */
-type HeldTool = { sessionId: string; tool: WorkSidebarTab; noun: string; pin: OpenProjectBinding | null; told: boolean };
-
 /**
  * Whether a person's note reaches this chat's agent while it works: its
- * provider's profile joins a note to the live turn (`steer.inline`; Cursor
- * Cloud included since SDK 1.5.2). A queue-only provider (Qwen, Antigravity,
- * Kimi, Droid) holds a note until the turn ends, when it starts a turn of its
- * own; so does a partial one whose agent refuses the steer at runtime.
+ * provider's profile joins a note to the live turn (`steer.inline`). A
+ * queue-only provider (Qwen, Antigravity, Kimi, Droid) holds a note until the
+ * turn ends. Only the machine-switch ask below still depends on it: a take-over
+ * no longer does, because the brain refuses the agent's actions on a held tool
+ * whichever provider runs it.
  */
 function agentTakesNotesMidTurn(session: TerminalSessionSummary | null): boolean {
   const provider = session ? providerFromChatToolType(session.toolType) : null;
@@ -38,15 +38,17 @@ function agentTakesNotesMidTurn(session: TerminalSessionSummary | null): boolean
  * Take over, hand back, and the machine-switch request of the rows above an
  * open tool (`WorkToolPanelBar`).
  *
- * Notes go on the chat's own path for a person's message (`agentChat.steer`
- * on the chat's pin) with `dispatchMode: "inline"`, which joins the running
- * turn. A plain steer QUEUES for every provider, so a note sent that way
- * arrived after the turn as a new turn. So the take-over and hand-back notes
- * go only inline, only while that chat's own turn runs, and never to a
- * queue-only provider (`canTellAgent` false: the bar says so): a turn is
- * never started just to say them. The machine-switch request still means
- * something next turn, so a queue-only provider gets it queued, and the
- * toast says which happened.
+ * Take over is a hold on the brain that runs the chat
+ * (`shared/types/toolHolds.ts`): from the press until the hand back, every
+ * agent action on that tool is refused there (`human_hold_active`), for every
+ * provider. The brain tells a running turn that takes notes, and leaves the
+ * hand back's note for the chat's next turn otherwise: no turn is ever started
+ * to say either. The hold shows here, on the chat's hand-off card, on the
+ * phone and on the web, whichever of them took it.
+ *
+ * The machine-switch request still goes on the chat's own send path: inline
+ * into a running turn where the provider takes that, else queued for its next
+ * turn, and the toast says which happened.
  *
  * `session` is the chat's row, only when it is the chat the pane serves.
  */
@@ -59,8 +61,11 @@ export function useToolHandoff(args: {
   /** Tabs open in the strip, and the one on screen: closing the held tool's tab hands it back. */
   openTools: readonly WorkSidebarTab[];
   effectiveTool: WorkSidebarTab | null;
+  /** The chat's lane: a screen or a device is the lane's, so its hold names it. */
+  laneId?: string | null;
 }) {
   const { sessionId, pin, session, turnRunning, active, openTools, effectiveTool } = args;
+  const laneId = args.laneId ?? session?.laneId ?? null;
   const canTellAgent = agentTakesNotesMidTurn(session);
   const pinRef = useRef(pin);
   pinRef.current = pin;
@@ -69,13 +74,12 @@ export function useToolHandoff(args: {
   const canTellRef = useRef(canTellAgent);
   canTellRef.current = canTellAgent;
 
-  const [held, setHeld] = useState<HeldTool | null>(null);
-  const heldRef = useRef(held);
-  heldRef.current = held;
-  // The held chat's own turn, as last seen while the pane served it: after a
-  // switch to another chat, that chat's turn says nothing about this one.
-  const heldTurnRunningRef = useRef(false);
-  if (held && held.sessionId === sessionId) heldTurnRunningRef.current = turnRunning;
+  useToolHoldFeed(sessionId, pin, active);
+  const holds = useChatToolHolds(sessionId);
+  const holdsRef = useRef(holds);
+  holdsRef.current = holds;
+  /** Holds this window took: only those are handed back when their tab, the pane or the chat goes. */
+  const takenHereRef = useRef(new Map<ToolHoldKind, { sessionId: string; holdId: string | null; pin: OpenProjectBinding | null }>());
 
   const noteToAgent = useCallback(async (
     chatId: string,
@@ -163,74 +167,107 @@ export function useToolHandoff(args: {
     touchTimerRef.current = null;
   }, []);
 
+  const handBackKind = useCallback((kind: ToolHoldKind, note?: string | null) => {
+    const taken = takenHereRef.current.get(kind);
+    takenHereRef.current.delete(kind);
+    const chatId = taken?.sessionId ?? sessionId;
+    if (!chatId) return;
+    void handBackChatTool({ chatSessionId: chatId, kind, note: note ?? null, pin: taken?.pin ?? pinRef.current })
+      .catch((error: unknown) => {
+        showToast({ tone: "error", title: "Couldn't hand it back", message: deviceSourceErrorText(error), report: false });
+      });
+  }, [sessionId]);
+
   const takeOver = useCallback((tile: CatalogCardView) => {
     if (!sessionId) return;
+    const kind = holdKindForWorkTool(tile.tool);
+    if (!kind) return;
     endTouchHold();
-    // One hold at a time: the tool held before is handed back first (with its
-    // note), so the agent is never left waiting on a tool nobody holds.
-    const previous = heldRef.current;
-    if (previous && (previous.sessionId !== sessionId || previous.tool !== tile.tool)) handBackRef.current();
-    const noun = toolNoun(tile);
-    const tell = canTellRef.current && turnRunningRef.current;
-    setHeld({ sessionId, tool: tile.tool, noun, pin: pinRef.current, told: tell });
-    if (!tell) return;
-    void noteToAgent(
-      sessionId,
-      pinRef.current,
-      `The person took over the ${noun}; leave it alone until they hand it back.`,
-      "inline",
-    ).then((result) => {
-      if (result) return;
-      setHeld((current) => (current && current.sessionId === sessionId && current.tool === tile.tool
-        ? { ...current, told: false }
-        : current));
-    });
-  }, [endTouchHold, noteToAgent, sessionId]);
+    // One hold at a time from this window: the tool held before is handed back
+    // first, so the agent is never left waiting on a tool nobody watches.
+    for (const [heldKind, taken] of takenHereRef.current) {
+      if (heldKind !== kind || taken.sessionId !== sessionId) handBackKind(heldKind);
+    }
+    takenHereRef.current.set(kind, { sessionId, holdId: null, pin: pinRef.current });
+    void takeOverChatTool({ chatSessionId: sessionId, kind, laneId, pin: pinRef.current })
+      .then((hold) => {
+        const taken = takenHereRef.current.get(kind);
+        if (hold && taken && taken.sessionId === sessionId) taken.holdId = hold.holdId;
+        if (!hold) {
+          takenHereRef.current.delete(kind);
+          showToast({ tone: "warning", title: "Couldn't take over", message: "The computer that runs this chat isn't connected.", report: false });
+        }
+      })
+      .catch((error: unknown) => {
+        takenHereRef.current.delete(kind);
+        showToast({ tone: "error", title: "Couldn't take over", message: deviceSourceErrorText(error), report: false });
+      });
+  }, [endTouchHold, handBackKind, laneId, sessionId]);
+
+  const holdFor = useCallback((tool: WorkSidebarTab | null | undefined): ToolHold | null => {
+    const kind = holdKindForWorkTool(tool);
+    return kind ? holds.get(kind) ?? null : null;
+  }, [holds]);
 
   /**
    * The person touched the device's picture. While the agent uses it
    * (`agentUses`) that takes it over, so the two do not work on it at once.
    */
   const touch = useCallback((tile: CatalogCardView, agentUses: boolean) => {
-    if (agentUses && heldRef.current?.tool !== tile.tool) takeOver(tile);
+    const kind = holdKindForWorkTool(tile.tool);
+    if (agentUses && kind && !holdsRef.current.get(kind)) takeOver(tile);
     else if (touchTimerRef.current == null) return;
     endTouchHold();
-    touchTimerRef.current = window.setTimeout(() => handBackRef.current(), TOUCH_HOLD_MS);
-  }, [endTouchHold, takeOver]);
+    touchTimerRef.current = window.setTimeout(() => {
+      touchTimerRef.current = null;
+      if (kind) handBackKind(kind);
+    }, TOUCH_HOLD_MS);
+  }, [endTouchHold, handBackKind, takeOver]);
 
-  const handBack = useCallback(() => {
+  /** Hand back the tool on screen (or the one held), with the person's optional note. */
+  const handBack = useCallback((note?: string | null) => {
     endTouchHold();
-    const current = heldRef.current;
-    if (!current) return;
-    setHeld(null);
-    // Nothing to take back from an agent that was never told, and no turn of
-    // that chat's to tell: a note then would start one.
-    if (!current.told || !heldTurnRunningRef.current) return;
-    void noteToAgent(
-      current.sessionId,
-      current.pin,
-      `The person is done with the ${current.noun}; you can use it again.`,
-      "inline",
-    );
-  }, [endTouchHold, noteToAgent]);
+    const onScreen = holdKindForWorkTool(effectiveTool);
+    const kind = onScreen && holdsRef.current.get(onScreen)
+      ? onScreen
+      : [...holdsRef.current.keys()][0] ?? [...takenHereRef.current.keys()][0] ?? null;
+    if (kind) handBackKind(kind, note);
+  }, [effectiveTool, endTouchHold, handBackKind]);
 
-  // Closing the tool's tab, the pane, or moving to another chat hands it back
-  // (with its note). Looking at the tiles meanwhile keeps the hold.
-  const handBackRef = useRef(handBack);
-  handBackRef.current = handBack;
-  const heldToolOpen = held ? openTools.includes(held.tool) || effectiveTool === held.tool : false;
+  // Closing the tool's tab, the pane, or moving to another chat hands back
+  // what this window took. A hold the agent asked for, or one the phone took,
+  // stays until the person hands it back there.
+  const openKinds = useMemo(() => new Set(
+    [...openTools, effectiveTool].map((tool) => holdKindForWorkTool(tool)).filter(Boolean) as ToolHoldKind[],
+  ), [effectiveTool, openTools]);
   useEffect(() => {
-    if (!held) return;
-    if (!active || !heldToolOpen || sessionId !== held.sessionId) handBackRef.current();
-  }, [active, held, heldToolOpen, sessionId]);
-  useEffect(() => () => { if (heldRef.current) handBackRef.current(); }, []);
+    for (const [kind, taken] of [...takenHereRef.current]) {
+      if (!active || taken.sessionId !== sessionId || !openKinds.has(kind)) handBackKind(kind);
+    }
+  }, [active, handBackKind, openKinds, sessionId]);
+  // The brain ended it (the phone handed back, it timed out): nothing left to hand back from here.
+  useEffect(() => {
+    for (const [kind, taken] of [...takenHereRef.current]) {
+      if (taken.holdId && taken.sessionId === sessionId && holds.get(kind)?.holdId !== taken.holdId) takenHereRef.current.delete(kind);
+    }
+  }, [holds, sessionId]);
+  useEffect(() => () => {
+    for (const kind of [...takenHereRef.current.keys()]) handBackKind(kind);
+  }, [handBackKind]);
 
-  const heldHere = held && held.sessionId === sessionId ? held : null;
+  const heldTool = useMemo<WorkSidebarTab | null>(() => {
+    for (const tool of [effectiveTool, ...openTools]) {
+      const kind = holdKindForWorkTool(tool);
+      if (tool && kind && holds.get(kind)?.phase === "held") return tool;
+    }
+    return null;
+  }, [effectiveTool, holds, openTools]);
+
   return {
     /** The tool the person holds for the chat on screen. */
-    heldTool: heldHere?.tool ?? null,
-    /** The agent was told about that hold. */
-    told: heldHere?.told ?? false,
+    heldTool,
+    /** The hold behind a tool's tab: the person's, or a hand-off waiting for them. */
+    holdFor,
     canTellAgent,
     askMachine,
     askAgent,

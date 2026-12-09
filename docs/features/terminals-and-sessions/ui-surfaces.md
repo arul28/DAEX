@@ -60,7 +60,7 @@ services are in [pty-and-sessions.md](./pty-and-sessions.md).
 | `WorkToolPicker.tsx`, `WorkToolPickerBackdrop.tsx` + `workToolPickerBackdrop*.ts`, `WorkToolHeader.tsx`, `workToolPanels.tsx`, `remoteWorkToolPanels.tsx`, `workToolChrome.tsx` | Picker, backdrop, tab strip, panels, shared chrome. |
 | `useWorkToolCatalog*.ts`, `useToolMachines.ts`, `useRemoteDeviceProbes.ts`, `chatDeviceSources.ts`, `remoteWorkCleanup.ts` | Where each device runs and how it is probed. |
 | `useWorkSidebarTool.ts`, `useWorkToolStatuses.ts`, `workToolRequests.ts`, `workToolErrors.ts`, `workSidebarSplitter.ts` | Open tools per lane, status lines, requests, error dots, splitter clamp. |
-| `useChatToolActivity.ts`, `useToolHandoff.ts`, `WorkToolPanelBar.tsx`, `workToolStartState.tsx` | Agent activity per tool, Take over / Return to agent, start state. |
+| `useChatToolActivity.ts`, `useToolHandoff.ts`, `WorkToolPanelBar.tsx`, `workToolStartState.tsx` | Agent activity per tool, Take over / hand back on the brain's tool holds (`ToolHoldBar.tsx`, see computer-use README), start state. |
 | `useWorkShowRequests.ts`, `renderer/lib/workToolShowRequests.ts` | Work's side of `daex ui show` ([chat](../chat/README.md#agents-open-panes-daex-ui-show)). |
 | `useNativeToolSessions.ts`, `NativeToolFeedsContext.tsx`, `agentBrowserPresence.ts` | Shared browser/App Control/simulator feeds; "Using the browser". |
 | `workTerminalShells.ts`, `useAttachedTerminalShells.ts` | Shell counts per session. |

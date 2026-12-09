@@ -64,11 +64,17 @@ import { useAgentBrowserPresenceSince } from "../terminals/agentBrowserPresence"
 import { ChatSceneBackdrop } from "./ChatSceneBackdrop";
 import { machineScopedId, parseMachineScopedId } from "../../state/foreignMachineReads";
 import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
+import { ChatToolHoldStrip } from "../terminals/ToolHoldBar";
+import { useWorkToolShowHandler } from "../../lib/workToolShowRequests";
+import { useToolHoldFeed } from "../../state/toolHoldStore";
 import { BRAND } from "../../../shared/brand";
 import { botChatPinId } from "../../../shared/botRegistry";
 import { refreshBots, updateBotPins, useBotPins } from "../../state/botsStore";
 import { BotsFrontFaceIcon } from "../bots/BotsCluster";
 import type { BotId } from "../../../shared/types/bots";
+
+/** A hand-off card's Take over opens the browser beside a personal chat. */
+const PERSONAL_SHOW_SURFACES = ["browser"] as const;
 
 /** A plain chat the person asked to turn into a scout: where it lives and what it's called. */
 export type MakeScoutRequest = {
@@ -234,6 +240,13 @@ export function PersonalChatsPage({
     machineId: paneMachineId,
     machineName: machines.find((machine) => machine.id === paneMachineId)?.name ?? null,
     onError: setError,
+  });
+  // Take over and hand back of the browser this window shows for a chat run here.
+  const holdChatId = paneMachineId === THIS_MACHINE_ID && !isWebClientMode() ? selectedSessionId : null;
+  useToolHoldFeed(holdChatId, null, toolPanel === "browser");
+  useWorkToolShowHandler(holdChatId, PERSONAL_SHOW_SURFACES, () => {
+    setToolPanel("browser");
+    return "opened";
   });
   const latestPersonalSession = showArchived ? null : sessions.find((session) => session.machineId === paneMachineId) ?? null;
   const terminalBridge = useMemo(
@@ -1055,6 +1068,7 @@ export function PersonalChatsPage({
           <AgentChatApiProvider scope={chatScope}>
             {toolPanel === "browser" ? (
               <div className="w-[min(44%,560px)] min-w-[340px] border-l border-fg/[0.07] bg-bg max-lg:absolute max-lg:inset-y-0 max-lg:right-0 max-lg:z-30 max-lg:w-[min(92%,560px)] max-lg:shadow-2xl">
+                <ChatToolHoldStrip chatSessionId={holdChatId} tool="browser" pin={null} laneId={null} testIdPrefix="personal-browser">
                 <React.Suspense fallback={null}>
                   <ChatBuiltInBrowserPanel
                     sessionId={selectedSessionId}
@@ -1065,6 +1079,7 @@ export function PersonalChatsPage({
                     onAttachTab={(tab) => insertIntoComposer(formatBrowserTabMentionToken(tab))}
                   />
                 </React.Suspense>
+                </ChatToolHoldStrip>
               </div>
             ) : null}
             {toolPanel === "terminal" ? (

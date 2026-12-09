@@ -364,6 +364,15 @@ inside: you find a booted simulator, the guard tells you another chat owns it,
 and stopping to ask seems polite. It is not. It blocks the work for no reason
 and hands the human a decision they should never have been given.
 
+**A person's hold is the exception.** When the person presses **Take over** on
+the simulator (or the DAEX Cloud iPhone), every `daex apple` action that
+drives it fails with `human_hold_active`. That is not a busy device: do not
+make another one to get around it. Run `daex ui wait --text`, which prints
+their hand-back note, then observe again. When a step is truly theirs (an
+Apple ID password, a passkey), `daex apple handoff --reason "…" --text` hands
+the device over and waits; see `daex-computer-use` ("When the person takes
+over").
+
 ## Tests run on the lane's device
 
 ```bash

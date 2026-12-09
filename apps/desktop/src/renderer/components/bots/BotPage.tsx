@@ -29,7 +29,13 @@ import { botPath } from "./BotsPage";
 import { noteBotPageOpen } from "../../hooks/useBotAttention";
 import { registerBotCaptureTarget } from "./botCaptureTarget";
 import { rememberAdeCloudChatAddress } from "../../state/adeCloudChatQueue";
+import { ToolHoldPinContext } from "../terminals/ToolHoldBar";
+import { useWorkToolShowHandler } from "../../lib/workToolShowRequests";
+import type { WorkToolShowSurface } from "../../../shared/types/workToolShow";
 import "../cto/ctoPage.css";
+
+/** What a scout's Computer tab shows when a card's Take over asks for it. */
+const BOT_SHOW_SURFACES: readonly WorkToolShowSurface[] = ["browser", "apple", "android", "mac-desktop"];
 
 /**
  * One scout's page: the CTO's calm chat, kept exactly as quiet, with a header
@@ -382,6 +388,13 @@ function BotPageBody({
     setPanelOpenState(open);
     writePanelOpen(open);
   }, []);
+  // A hand-off card's Take over opens the Computer tab, where the held tool's
+  // pane comes up with its bar. Only for a live home: a resting one never wakes.
+  useWorkToolShowHandler(home.live ? liveSessionId : null, BOT_SHOW_SURFACES, () => {
+    setPanelTab("computer");
+    setPanelOpen(true);
+    return "opened";
+  });
   const docked = pageWidth === 0 || pageWidth >= CTO_PANEL_DOCK_MIN_WIDTH;
   // A scout with no home still gets the panel: its Computer tab is where it is given one (Move).
   const panelAvailable = !settings;
@@ -518,7 +531,9 @@ function BotPageBody({
               </div>
             ) : null}
             {!settings ? <BotCloudLaunchStrip bot={bot} home={home} /> : null}
-            <div className="ade-cto-stage" hidden={settings}>{stage}</div>
+            <div className="ade-cto-stage" hidden={settings}>
+              <ToolHoldPinContext.Provider value={home.live ? projectPin : null}>{stage}</ToolHoldPinContext.Provider>
+            </div>
           </div>
           {panelShown && docked ? panel(false) : null}
           {panelAvailable && !docked ? (

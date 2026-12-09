@@ -355,6 +355,8 @@ import {
   type WorkToolsStateService,
 } from "./services/workTools/workToolsStateService";
 import { createWorkToolShowRequests } from "./services/workTools/workToolShowRequests";
+import { joinMachineToolHolds } from "./services/workTools/toolHolds";
+import { supportsActiveTurnDispatchMode, type AgentChatProvider } from "../../desktop/src/shared/types/chat";
 import { devServerRegistry } from "../../desktop/src/main/services/devServers/devServerRegistry";
 import { createDevServerWatcher } from "../../desktop/src/main/services/devServers/devServerWatcher";
 import { stopChatDevServer } from "../../desktop/src/main/services/devServers/devServerStop";
@@ -3248,8 +3250,27 @@ export async function createAdeRuntime(args: {
       });
       teardown.push(() => unsubscribeToolHolds());
     }
+    // Take over and hand back: the brain's one copy of which chat's tool is in
+    // a person's hands. The RPC server refuses agent actions on a held tool;
+    // the chat sees a card, its hand goes up for an agent's hand-off, and the
+    // agent hears the hand back without a turn being started for it.
+    const machineToolHolds = joinMachineToolHolds(() => ({
+        agentChat: agentChatService,
+        requestAttention: (request) => {
+          if (runtimeForCtoActions) requestSessionAttentionForRuntime(runtimeForCtoActions, request);
+          else sessionService.requestAttention(request.sessionId, request.message);
+        },
+        clearAttention: (sessionId) => {
+          sessionService.clearAttentionRequest(sessionId);
+        },
+        takesNotesMidTurn: (provider) => supportsActiveTurnDispatchMode(provider as AgentChatProvider, "inline"),
+        publish: (event) => pushEvent("runtime", event),
+      }), logger);
+    teardown.push(() => machineToolHolds.leave());
+    const toolHolds = machineToolHolds.holds;
     const workToolsStateService = createWorkToolsStateService({
       projectRoot,
+      toolHolds,
       // Deliberately `getStatusForRuntime`, not `getStatus`: the aggregator
       // needs the project-scoped, read-only projection, not one chat's view.
       getBrowserStatus: builtInBrowserBridge

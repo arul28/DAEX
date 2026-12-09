@@ -62,6 +62,7 @@ import { WorkToolPanelBar, type PanelBarMode } from "./WorkToolPanelBar";
 import { agentActivityLine, useWorkToolCatalog } from "./useWorkToolCatalog";
 import { useWorkToolCatalogState } from "./useWorkToolCatalogState";
 import { useToolHandoff } from "./useToolHandoff";
+import { heldFrameStyle } from "./ToolHoldBar";
 import {
   DEVICE_KIND_ORDER,
   DEVICE_KINDS,
@@ -474,6 +475,7 @@ export function WorkSidebar({
     active,
     openTools: availableOpenTools,
     effectiveTool,
+    laneId: activeSession && activeSession.id === panelChatSessionId ? activeSession.laneId ?? null : null,
   });
   const heldTool = handoff.heldTool;
   const { askAgent } = handoff;
@@ -715,8 +717,10 @@ export function WorkSidebar({
   // The rows above an open tool (`WorkToolPanelBar`): its notes to the agent
   // and the take-over are `useToolHandoff`'s.
   const openTile = effectiveTool ? tiles.find((tile) => tile.tool === effectiveTool) ?? null : null;
+  const openHold = handoff.holdFor(openTile?.tool);
   let barMode: PanelBarMode = "free";
-  if (openTile?.heldByPerson) barMode = "held";
+  if (openHold?.phase === "held") barMode = "held";
+  else if (openHold?.phase === "waiting") barMode = "waiting";
   else if (openTile?.agentNow) barMode = "agent";
   const { takeOver, touch } = handoff;
   // A simulator answers the first tap, scroll or key, and from then on the agent waits.
@@ -732,18 +736,17 @@ export function WorkSidebar({
     <WorkToolPanelBar
       tile={openTile}
       mode={barMode}
+      hold={openHold}
       machines={toolMachines.machines}
       cloudIphone={toolMachines.cloudIphone}
       canChoose={catalogState.canChoose}
       viewOnly={catalogState.viewOnly}
       chooseUnavailableReason={catalogState.chooseUnavailableReason}
       pendingMachineKey={openTile.kind ? catalogState.pendingMachineKeys[openTile.kind] ?? null : null}
-      canTellAgent={handoff.canTellAgent}
-      told={handoff.told}
       onChooseMachine={catalogState.chooseDeviceMachine}
       onAskMachine={handoff.askMachine}
-      // A desktop's Take over is on its own picture: it also holds the agent's input.
-      onTakeOver={panelChatSessionId && !isDesktopWorkTool(openTile.tool) ? takeOverOpenTile : null}
+      // A screen's picture keeps its own take-control too; this one also stops the agent at the brain.
+      onTakeOver={panelChatSessionId ? takeOverOpenTile : null}
       onHandBack={handoff.handBack}
     />
   ) : null;
@@ -752,6 +755,9 @@ export function WorkSidebar({
       {panelBar}
       <div
         className="min-h-0 flex-1"
+        // The person has it: the tool sits in a frame of its own colour.
+        style={barMode === "held" && openTile ? heldFrameStyle(openTile.color) : undefined}
+        data-tool-held={barMode === "held" ? "" : undefined}
         onPointerDownCapture={onDeviceTouch}
         onWheelCapture={onDeviceTouch}
         // Tab only moves the focus past the picture.

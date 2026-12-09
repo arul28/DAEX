@@ -281,6 +281,15 @@ import {
   type WorkToolShowRequest,
 } from "../shared/types/workToolShow";
 import {
+  TOOL_HOLD_CHANGED_EVENT,
+  type ToolHold,
+  type ToolHoldChangedEvent,
+  type ToolHoldEnded,
+  type ToolHoldHandBackArgs,
+  type ToolHoldListResult,
+  type ToolHoldTakeOverArgs,
+} from "../shared/types/toolHolds";
+import {
   DEV_SERVER_EVENT,
   devServerKey,
   type DevServerEvent,
@@ -4227,6 +4236,11 @@ const remoteWorkToolShowRequestFanout = createRemoteRuntimeFanout<WorkToolShowRe
   label: "work tool show request",
   onSubscribe: () => ensureRemoteRuntimeEventPump(),
 });
+const remoteToolHoldFanout = createRemoteRuntimeFanout<ToolHoldChangedEvent>({
+  eventType: TOOL_HOLD_CHANGED_EVENT,
+  label: "tool hold",
+  onSubscribe: () => ensureRemoteRuntimeEventPump(),
+});
 
 /**
  * The wiring itself. Exported so a test can assert every listed domain reaches
@@ -4269,6 +4283,7 @@ export const REMOTE_RUNTIME_FANOUTS: readonly RemoteRuntimeFanoutEntry[] = [
   remoteBuiltInBrowserRemoteRequestFanout,
   remoteBuiltInBrowserRemoteCallFanout,
   remoteWorkToolShowRequestFanout,
+  remoteToolHoldFanout,
   remoteDevServerEventFanout,
   remoteLaneShareEventFanout,
 ];
@@ -5077,6 +5092,21 @@ function subscribeWorkToolShowRequests(
     "work tool show request",
   );
   return removePinned ?? (() => {});
+}
+
+/** A chat's tool taken over, handed off or handed back. Same routing as show requests. */
+function subscribeToolHoldEvents(
+  cb: (payload: ToolHoldChangedEvent) => void,
+  pin?: OpenProjectBinding | null,
+): () => void {
+  if (!pin) return remoteToolHoldFanout.subscribe(cb);
+  const removePinned = subscribePinnedProjectRuntimeEvents(
+    pin,
+    (payload) => toWrappedEvent<ToolHoldChangedEvent>(payload, TOOL_HOLD_CHANGED_EVENT),
+    cb,
+    "tool hold",
+  );
+  return removePinned ?? remoteToolHoldFanout.subscribe(cb);
 }
 
 /**
@@ -16688,6 +16718,46 @@ const adeBridge = {
       cb: (event: DevServerEvent) => void,
       pin?: OpenProjectBinding | null,
     ): (() => void) => subscribeDevServerEvents(cb, pin),
+    /**
+     * Take over and hand back (`shared/types/toolHolds.ts`), on the brain that
+     * runs the chat (its pin). There the hold stops the agent's actions on
+     * the tool, whichever provider runs it.
+     */
+    listHolds: async (
+      args: { chatSessionId: string; laneId?: string | null },
+      pin?: OpenProjectBinding | null,
+    ): Promise<ToolHoldListResult> => callPinnedOrBoundRuntimeActionOr<ToolHoldListResult>(
+      pin,
+      "work_tools",
+      "listHolds",
+      { args },
+      async () => ({ holds: [] }),
+    ),
+    takeOver: async (
+      args: ToolHoldTakeOverArgs,
+      pin?: OpenProjectBinding | null,
+    ): Promise<{ hold: ToolHold } | null> => {
+      const runtime = await callPinnedOrBoundRuntimeActionIfBound<{ hold: ToolHold }>(pin,
+        "work_tools",
+        "takeOver",
+        { args },
+      );
+      return runtime.handled ? runtime.result : null;
+    },
+    handBack: async (
+      args: ToolHoldHandBackArgs,
+      pin?: OpenProjectBinding | null,
+    ): Promise<{ ended: ToolHoldEnded | null }> => callPinnedOrBoundRuntimeActionOr<{ ended: ToolHoldEnded | null }>(
+      pin,
+      "work_tools",
+      "handBack",
+      { args },
+      async () => ({ ended: null }),
+    ),
+    onHoldChanged: (
+      cb: (event: ToolHoldChangedEvent) => void,
+      pin?: OpenProjectBinding | null,
+    ): (() => void) => subscribeToolHoldEvents(cb, pin),
     /** An agent asking this desktop to show a surface of its chat. */
     onShowRequest: (
       cb: (request: WorkToolShowRequest) => void,

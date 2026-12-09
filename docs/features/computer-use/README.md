@@ -261,6 +261,43 @@ title, windows, scroll, elements, count, focus and a frame hash; element hashes
 ignore reordering, sub-4-point jitter, whitespace and busy indicators, and only
 the shared prefix of capped lists is compared.
 
+## Take over and hand back
+
+A person can take any of a chat's hands-on tools (built-in browser, a lane
+screen on Mac/Windows/Linux, the iOS Simulator or DAEX Cloud iPhone, the
+Android emulator) from Work, Chats, a scout's Computer tab, the web client or
+the phone, and an agent can hand one to them (`daex ui handoff <tool>
+--reason`, also `daex screen|apple|android handoff`).
+
+- **One gate for every provider.** The brain keeps the holds
+  (`apps/ade-cli/src/services/workTools/toolHolds.ts`, contract in
+  `shared/types/toolHolds.ts`). `adeRpcServer.ts` refuses an agent's acting
+  call on a held tool's action domain with `human_hold_active` before it
+  reaches the domain service, so Claude, Codex, Cursor and queue-only
+  providers (Droid, Qwen, Kimi, Antigravity) are stopped alike. Reads and
+  releases stay allowed (`toolHoldAllowsAgentAction`). A browser hold stops
+  one chat; a screen, simulator or emulator hold stops every chat in the lane.
+- **Refusal, not replay.** A queued action replayed after the hand-back would
+  land on a screen the person changed, so the agent gets a typed refusal and
+  waits with `daex ui wait` (a blocking call: no turn, no tokens). It prints the
+  hand-back note; an end in the last 10 minutes still answers a late wait.
+- **No stray turns.** The note reaches the agent through the waiter if one is
+  waiting, else an inline steer naming the running turn (`expectedTurnId`,
+  providers that take notes mid-turn), else `queueAgentNote` for the chat's
+  next turn. Nothing starts a turn (`toolHolds.test.ts`).
+- **Ends.** Hand back (person only), timeout (30 min for a take-over, 15 for an
+  agent's hand-off, 2 h at most), or released (the agent withdrew, the window
+  that took it closed the tool). An agent hand-off raises the chat's hand and a
+  phone alert; every end lowers it.
+- **Surfaces.** The chat gets a `tool_handoff` card (`ToolHandoffCard.tsx`,
+  also drawn for `browser_login_handoff`). The tool's pane shows `ToolHoldBar`
+  ("You're in control", elapsed time, note, Done — hand back) in Work
+  (`WorkToolPanelBar`), scouts (`BotComputerPanel`) and Chats
+  (`ChatToolHoldStrip`). The renderer copy is `state/toolHoldStore.ts`: one
+  `listHolds` read when a pane opens, then `tool_hold_changed` events and the
+  cards; nothing polls, and a resting DAEX Cloud scout is never asked. Phone
+  and web client use `workTools.listHolds|takeOver|handBack` sync commands.
+
 ## Cross-links
 
 - [proof.md](../proof.md): `daex proof` and the drawer contract.

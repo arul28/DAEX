@@ -428,6 +428,9 @@ extension WorkChatSessionView {
         // An MCP App: the page a server ships with a tool, run in a web view
         // of its own. Where this phone cannot run it, its fallback text stands.
         WorkMcpAppCardView(card: card)
+      } else if card.toolHold != nil {
+        // A person's hold on one of the chat's tools: Take over / Done — hand back.
+        WorkToolHandoffCard(card: card, sessionId: session.id, canAct: providerSignInAllowed)
       } else if card.variant == cloudTierRequestVariant {
         // An agent's size request: the person answers it here, on the chat's own machine.
         // A same-machine quick look at another project's chat reads it only, as its sign-in card.

@@ -48,6 +48,14 @@ import {
 } from "../../../../desktop/src/shared/types/workTools";
 import type { WorkToolShowResult } from "../../../../desktop/src/shared/types/workToolShow";
 import type { AgentDeviceActivity, WorkToolShowRequests } from "./workToolShowRequests";
+import type { ToolHolds } from "./toolHolds";
+import type {
+  ToolHold,
+  ToolHoldEnded,
+  ToolHoldHandoffResult,
+  ToolHoldListResult,
+  ToolHoldWaitResult,
+} from "../../../../desktop/src/shared/types/toolHolds";
 import { resolveProjectAdeDir } from "../../../../desktop/src/shared/adeDirNames";
 
 /**
@@ -201,6 +209,11 @@ export type WorkToolsStateServiceArgs = {
    */
   showRequests?: WorkToolShowRequests | null;
   /**
+   * Take over and hand back (`./toolHolds.ts`). Absent on a runtime built
+   * without it, where every hold action says so.
+   */
+  toolHolds?: ToolHolds | null;
+  /**
    * Dev servers this runtime's lanes are running. Read by every desktop on the
    * project, including one on another machine, which has no other way to know.
    */
@@ -299,10 +312,34 @@ export type WorkToolsStateService = {
   noteAgentAppControlActivity(args: AgentDeviceActivity): boolean;
   /** An agent drove this chat's lane Android emulator; see `WorkToolShowRequests`. */
   noteAgentAndroidActivity(args: AgentDeviceActivity): boolean;
+  /** The holds on a chat's tools (its own, and its lane's screen and devices). */
+  listHolds(args: unknown): ToolHoldListResult;
+  /** A person takes a chat's tool. User clients only (adeRpcServer). */
+  takeOver(args: unknown): { hold: ToolHold };
+  /** A person hands it back, with an optional one-line note. User clients only. */
+  handBack(args: unknown): { ended: ToolHoldEnded | null };
+  /** The agent hands its tool to the person, and by default waits for the hand back. */
+  handoff(args: unknown): Promise<ToolHoldHandoffResult>;
+  /** The agent waits until nothing holds its tool. */
+  waitForHandBack(args: unknown): Promise<ToolHoldWaitResult>;
+  /** The agent withdraws its own hand-off (it found another way). */
+  cancelHandoff(args: unknown): { ended: ToolHoldEnded[] };
+  /** The hold an agent action runs into, or null. Not an action: the RPC server asks it before dispatch. */
+  blockingToolHold(input: { domain: string; action: string; chatSessionId: string | null; laneId: string | null }): ToolHold | null;
   /** Test/diagnostic hook: flushes a pending debounced event immediately. */
   flushPendingEvents(): void;
   dispose(): void;
 };
+
+function holdArgs(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+/** The caller's connection, stamped by the RPC server: a killed `daex ui wait` stops waiting. */
+function connectionSignalOf(record: Record<string, unknown>): AbortSignal | null {
+  const signal = record.connectionSignal;
+  return signal instanceof AbortSignal ? signal : null;
+}
 
 type ActiveToolEntry = {
   tool: WorkToolId | null;
@@ -1109,6 +1146,83 @@ export function createWorkToolsStateService(
       return args.showRequests?.noteAgentAndroidActivity(input) ?? false;
     },
 
+    listHolds(input) {
+      const record = holdArgs(input);
+      return {
+        holds: args.toolHolds?.list({
+          chatSessionId: typeof record.chatSessionId === "string" ? record.chatSessionId : null,
+          laneId: typeof record.laneId === "string" ? record.laneId : null,
+        }) ?? [],
+      };
+    },
+
+    takeOver(input) {
+      if (!args.toolHolds) throw new Error("Take over is not available on this runtime.");
+      return { hold: args.toolHolds.takeOver(holdArgs(input)) };
+    },
+
+    handBack(input) {
+      if (!args.toolHolds) return { ended: null };
+      return { ended: args.toolHolds.handBack(holdArgs(input)) };
+    },
+
+    async handoff(input) {
+      const holds = args.toolHolds;
+      if (!holds) throw new Error("Hand-off is not available on this runtime. Ask the person in the chat instead.");
+      const record = holdArgs(input);
+      const started = holds.handoff(record);
+      if (record.wait === false) {
+        return {
+          started,
+          ended: false,
+          endedBy: null,
+          note: null,
+          durationMs: null,
+          hold: started,
+          next: "Handed over. Run `daex ui wait` before you use the tool again.",
+        };
+      }
+      const result = await holds.wait({
+        chatSessionId: started.chatSessionId,
+        laneId: started.laneId,
+        kind: started.kind,
+        timeoutMs: record.waitMs,
+        signal: connectionSignalOf(record),
+      });
+      return { started, ...result };
+    },
+
+    async waitForHandBack(input) {
+      const holds = args.toolHolds;
+      const record = holdArgs(input);
+      if (!holds) {
+        return { ended: true, endedBy: null, note: null, durationMs: null, hold: null, next: "Nothing is held: the tool is yours." };
+      }
+      return await holds.wait({
+        chatSessionId: record.chatSessionId,
+        laneId: record.laneId,
+        kind: record.kind ?? null,
+        timeoutMs: record.timeoutMs,
+        signal: connectionSignalOf(record),
+      });
+    },
+
+    cancelHandoff(input) {
+      const holds = args.toolHolds;
+      const record = holdArgs(input);
+      const chatSessionId = typeof record.chatSessionId === "string" ? record.chatSessionId.trim() : "";
+      if (!holds || !chatSessionId) return { ended: [] };
+      // Only the agent's own hand-off: a person's take-over is theirs to end.
+      const own = holds.list({ chatSessionId })
+        .filter((hold) => hold.chatSessionId === chatSessionId && hold.origin === "agent")
+        .filter((hold) => !record.kind || hold.kind === record.kind);
+      return { ended: own.flatMap((hold) => holds.release({ chatSessionId, kind: hold.kind })) };
+    },
+
+    blockingToolHold(input) {
+      return args.toolHolds?.blocking(input) ?? null;
+    },
+
     flushPendingEvents() {
       for (const [laneId, timer] of [...pendingEventTimers]) {
         clearTimeout(timer);
@@ -1125,6 +1239,7 @@ export function createWorkToolsStateService(
       lastMacDesktopStatusByLane.clear();
       macDesktopDisplayEpochByLane.clear();
       args.showRequests?.dispose();
+      // The hold table is the machine's (`joinMachineToolHolds`): the runtime leaves it, never ends it.
       for (const timer of pendingEventTimers.values()) clearTimeout(timer);
       pendingEventTimers.clear();
       for (const entry of presenceWindowTimers.values()) clearTimeout(entry.timer);

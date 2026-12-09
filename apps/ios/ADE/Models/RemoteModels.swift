@@ -5918,6 +5918,8 @@ struct AgentChatAdeCardPayload: Decodable, Equatable {
   var degradedReason: String? = nil
   var stale: Bool? = nil
   var rowsTruncated: Int? = nil
+  /// `tool_handoff` / `browser_login_handoff`: the hold the card is about.
+  var toolHold: AgentChatAdeCardToolHold? = nil
 
   /// Last-resort body for a payload that could not be decoded at all.
   static let empty = AgentChatAdeCardPayload()
@@ -5925,7 +5927,7 @@ struct AgentChatAdeCardPayload: Decodable, Equatable {
   private enum CodingKeys: String, CodingKey {
     case cardId, variant, state, title, subtitle
     case metrics, rows, progress, navTarget, actions, fallbackText, turnId
-    case durationMs, degradedReason, stale, rowsTruncated
+    case durationMs, degradedReason, stale, rowsTruncated, toolHold
   }
 
   init() {}
@@ -5948,6 +5950,45 @@ struct AgentChatAdeCardPayload: Decodable, Equatable {
     degradedReason = try? container.decodeIfPresent(String.self, forKey: .degradedReason)
     stale = try? container.decodeIfPresent(Bool.self, forKey: .stale)
     rowsTruncated = try? container.decodeIfPresent(Int.self, forKey: .rowsTruncated)
+    toolHold = try? container.decodeIfPresent(AgentChatAdeCardToolHold.self, forKey: .toolHold)
+  }
+}
+
+/// A person's hold on one of the chat's tools (`AdeCardToolHold` in
+/// `shared/adeCard.ts`). Field by field, so a newer host's extra or retyped
+/// field drops that field, never the card.
+struct AgentChatAdeCardToolHold: Decodable, Equatable {
+  var holdId: String?
+  var kind: String?
+  var origin: String?
+  var phase: String?
+  var reason: String?
+  var laneId: String?
+  var startedAt: String?
+  var takenAt: String?
+  var expiresAt: String?
+  var endedBy: String?
+  var note: String?
+  var tabId: String?
+
+  private enum CodingKeys: String, CodingKey {
+    case holdId, kind, origin, phase, reason, laneId, startedAt, takenAt, expiresAt, endedBy, note, tabId
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    holdId = try? c.decodeIfPresent(String.self, forKey: .holdId)
+    kind = try? c.decodeIfPresent(String.self, forKey: .kind)
+    origin = try? c.decodeIfPresent(String.self, forKey: .origin)
+    phase = try? c.decodeIfPresent(String.self, forKey: .phase)
+    reason = try? c.decodeIfPresent(String.self, forKey: .reason)
+    laneId = try? c.decodeIfPresent(String.self, forKey: .laneId)
+    startedAt = try? c.decodeIfPresent(String.self, forKey: .startedAt)
+    takenAt = try? c.decodeIfPresent(String.self, forKey: .takenAt)
+    expiresAt = try? c.decodeIfPresent(String.self, forKey: .expiresAt)
+    endedBy = try? c.decodeIfPresent(String.self, forKey: .endedBy)
+    note = try? c.decodeIfPresent(String.self, forKey: .note)
+    tabId = try? c.decodeIfPresent(String.self, forKey: .tabId)
   }
 }
 
