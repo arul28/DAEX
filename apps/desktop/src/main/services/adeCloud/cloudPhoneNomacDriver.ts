@@ -350,7 +350,8 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       if (answer.status === 404 || answer.status === 410) return "ended";
       if (answer.status !== 200 || !answer.body?.result) return "running";
       return STILL_RUNNING.test(answerOf(answer.body).text) ? "running" : "ended";
-    } catch {
+    } catch (error) {
+      ctx.logger?.warn?.("cloud_phone.previous_job_unread", { error: error instanceof Error ? error.message : String(error) });
       return "running";
     }
   }
