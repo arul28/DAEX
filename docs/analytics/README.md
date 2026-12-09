@@ -71,6 +71,41 @@ the sign-up. Desktop, CLI and iPhone sign-ups that never passed
 through the web app record the surface only. Sign-ups before 2026-12 and
 reconcile backfills read `unknown` for both.
 
+### Gravity advertising conversions
+
+DAEX advertises in other AI apps through Gravity; this is separate from the
+Gravity ads DAEX shows (`docs/features/ade-cloud/README.md`). It is not
+product analytics and never goes to PostHog. The pieces:
+
+- **The click** (`apps/desktop/src/shared/gravityAttribution.ts`): Gravity's
+  click parameters (`grclid`, `grcpid`, `grpuid`, `gradid`, `grsig`, `graid`,
+  `oppref`), plus the pixel's visitor and session ids and device context,
+  checked field by field and carried between DAEX's sites as `?daex_gr=`
+  (base64url JSON, 30 days at most).
+- **daex.dev** (`apps/web/src/lib/gravityPixel.ts`): loads Gravity's pixel
+  through `/gr/` (vercel.json forwards it to `api.trygravity.com/proxy/`),
+  keeps a landing click in local storage, and adds it to links into the web
+  app. Desktop and CLI sign-ins open `daex.dev/continue?to=<sign-in URL>`
+  first (`withSiteAttributionHop`, handled in `apps/web/index.html`), which adds
+  the kept click and forwards only to DAEX Web's `/sign-in`. Nothing runs with
+  website analytics off, Global Privacy Control on, or for a visitor in the
+  EU/EEA, UK or Switzerland (`apps/web/api/region.ts`, asked once per browser
+  session; unknown counts as consent-required), and the pixel never loads on
+  link pages (`/open`, `/pair`, `/invite`, `/device`).
+- **The web app** (`webclient/preConnectAnalytics.ts`): keeps `?daex_gr=` (or
+  Gravity's raw parameters, for an ad that lands there) under its own consent
+  plus GPC and sends it as `unsafe_metadata.daex_gr` with the Clerk sign-up.
+- **The account server** (`apps/account-directory/src/cloud/gravityAdvertiser.ts`):
+  the Clerk webhook keeps a valid click in `ad_attributions` and reports
+  `CompleteRegistration`; the first paid plan (`billing.ts` `applyAndAnnounce`)
+  reports `Subscribe` with the plan's monthly price. Only accounts with a
+  kept click are reported, never one whose ads are off
+  (`cloud_sponsored_consent` declined) or an internal one. Sends go through
+  `ad_conversion_outbox` and the minute cron, retried inside Gravity's 48-hour
+  dedupe window. Switches: `GRAVITY_ADVERTISER` (`on`), the secret
+  `GRAVITY_ADVERTISER_API_KEY`, and `GRAVITY_ADVERTISER_TEST_CODE` for
+  Events Manager's CAPI test.
+
 ## Naming rules
 
 - App events are `ade_` + snake_case, object then verb in the past tense:

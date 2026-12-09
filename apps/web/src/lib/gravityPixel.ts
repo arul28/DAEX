@@ -1,0 +1,268 @@
+/**
+ * DAEX as a Gravity advertiser, on this website: the Gravity Pixel, and the
+ * ad click that brought the visitor here, kept for their sign-up.
+ *
+ * - The Pixel (public pixel id, no key) records page views and the click
+ *   context for Gravity. It loads only while website analytics is on, never
+ *   for a browser that sends Global Privacy Control (the Pixel itself also
+ *   stays quiet then), and through this site's own `/gr/` path (vercel.json
+ *   forwards it to Gravity), as Gravity's docs recommend. It also never loads
+ *   for a visitor in a country where an ad pixel needs a yes first (the EU and
+ *   EEA, the UK, Switzerland, or a country the site can't tell): the site asks
+ *   `/api/region` once per browser session, and this site has no consent
+ *   prompt, so there it stays off. Everywhere else the Pixel runs on every page
+ *   (except link pages), which is what lets Gravity build "visited daex.dev"
+ *   audiences for retargeting.
+ * - The click: when a visitor lands from a Gravity ad, the landing URL carries
+ *   Gravity's click parameters (`grclid`, …). This module keeps them in this
+ *   browser (`daex.gravity.attribution.v1`, the latest click wins, for 30
+ *   days) with the Pixel's visitor and session ids once it has loaded. A link
+ *   into the web app carries them (`?daex_gr=`), and so does the desktop/CLI
+ *   sign-in hop (`/continue` in index.html, which reads the same key), so the
+ *   account server can tell Gravity which sign-up its ad brought. Turning
+ *   analytics off on /privacy deletes the kept click. The click is kept under
+ *   the same rules as the Pixel.
+ *
+ * The wire format and every check are in `gravityAttribution.ts`, shared with
+ * the web app and the account server.
+ */
+import {
+  decodeGravityAttribution,
+  encodeGravityAttribution,
+  GRAVITY_ATTRIBUTION_PARAM,
+  gravityClickFromSearch,
+  sanitizeGravityAttribution,
+  type GravityAttribution,
+} from "../../../desktop/src/shared/gravityAttribution";
+import { isMarketingAnalyticsEnabled } from "./marketingAnalyticsBrowser";
+
+/** DAEX's advertiser pixel (Gravity Events Manager). Public: it can only record page views. */
+export const GRAVITY_PIXEL_ID = "04ab3f30-e2fd-4e3b-9106-c07e9762f27f";
+const PIXEL_SCRIPT_ID = "gravity-pixel";
+const PIXEL_SCRIPT_SRC = "https://code.trygravity.com/gr-pix.js";
+/** This site's forwarding path to Gravity (`/gr/:path*` in vercel.json). */
+const PIXEL_PROXY_PATH = "/gr/";
+/** Read by the sign-in hop in index.html too: keep the name and the `{ v, at }` shape in step. */
+export const GRAVITY_ATTRIBUTION_STORAGE_NAME = "daex.gravity.attribution.v1";
+
+type GravityQueue = ((...args: unknown[]) => void) & { q?: unknown[][]; l?: number };
+type GravityCapiData = {
+  user_data?: Record<string, unknown> | null;
+  client_context?: unknown;
+  event_source_url?: unknown;
+} | null;
+
+declare global {
+  interface Window {
+    gravity?: GravityQueue;
+    GravityPixelObject?: string;
+    GRAVITY_PIXEL_CONFIG?: Record<string, unknown>;
+    gravityPixel?: { getCAPIData?: () => GravityCapiData };
+  }
+  interface Navigator {
+    globalPrivacyControl?: boolean;
+  }
+}
+
+/** `ok`: this visitor's country needs no yes for an ad pixel; `consent`: it does, or the site can't tell. */
+type GravityRegion = "ok" | "consent";
+const REGION_SESSION_NAME = "daex.gravity.region.v1";
+const REGION_URL = "/api/region";
+let region: GravityRegion | null = null;
+let regionLookup: Promise<GravityRegion> | null = null;
+
+/** Local development has no `/api/region` and no real visitors. */
+function isLocalDevelopment(): boolean {
+  return window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1";
+}
+
+/**
+ * Finds out once per browser session whether this visitor's country needs a
+ * yes before an ad pixel runs (`api/region.ts`). Any failure counts as yes
+ * needed, so the Pixel stays off.
+ */
+export function resolveGravityRegion(): Promise<GravityRegion> {
+  if (region) return Promise.resolve(region);
+  if (regionLookup) return regionLookup;
+  regionLookup = (async (): Promise<GravityRegion> => {
+    if (isLocalDevelopment()) return "ok";
+    try {
+      const saved = window.sessionStorage.getItem(REGION_SESSION_NAME);
+      if (saved === "ok" || saved === "consent") return saved;
+    } catch {
+      // Asked again below.
+    }
+    let answer: GravityRegion = "consent";
+    try {
+      const response = await fetch(REGION_URL, { credentials: "omit", cache: "no-store", signal: AbortSignal.timeout(5_000) });
+      const body = response.ok ? ((await response.json()) as { adConsentRequired?: unknown }) : null;
+      if (body?.adConsentRequired === false) answer = "ok";
+    } catch {
+      answer = "consent";
+    }
+    try {
+      window.sessionStorage.setItem(REGION_SESSION_NAME, answer);
+    } catch {
+      // Asked again next page load.
+    }
+    return answer;
+  })().then((answer) => {
+    region = answer;
+    return answer;
+  });
+  return regionLookup;
+}
+
+/**
+ * Ad measurement runs only with website analytics on, no Global Privacy
+ * Control signal, and a country that needs no yes first (known once
+ * `resolveGravityRegion` has answered; until then, off).
+ */
+export function gravityMeasurementAllowed(): boolean {
+  if (typeof window === "undefined") return false;
+  if (navigator.globalPrivacyControl === true) return false;
+  if (region !== "ok") return false;
+  return isMarketingAnalyticsEnabled();
+}
+
+type StoredAttribution = { v: string; at: number };
+
+function readStored(nowMs: number): GravityAttribution | null {
+  try {
+    const parsed = JSON.parse(window.localStorage.getItem(GRAVITY_ATTRIBUTION_STORAGE_NAME) ?? "null") as Partial<StoredAttribution> | null;
+    if (!parsed || typeof parsed.v !== "string") return null;
+    const attribution = decodeGravityAttribution(parsed.v, nowMs);
+    if (!attribution) window.localStorage.removeItem(GRAVITY_ATTRIBUTION_STORAGE_NAME);
+    return attribution;
+  } catch {
+    return null;
+  }
+}
+
+function writeStored(attribution: GravityAttribution): void {
+  try {
+    const stored: StoredAttribution = { v: encodeGravityAttribution(attribution), at: attribution.capturedAt };
+    window.localStorage.setItem(GRAVITY_ATTRIBUTION_STORAGE_NAME, JSON.stringify(stored));
+  } catch {
+    // Without storage the click lives only as long as this page's links carry it.
+  }
+}
+
+/** Deletes the kept click (analytics turned off). */
+export function forgetGravityAttribution(): void {
+  try {
+    window.localStorage.removeItem(GRAVITY_ATTRIBUTION_STORAGE_NAME);
+  } catch {
+    // Nothing kept.
+  }
+}
+
+/**
+ * Keeps the click on this page's address, when it carries one. A newer click
+ * replaces an older one; the same click seen again keeps its first time.
+ */
+export function captureGravityClickFromUrl(
+  landing: { search: string; pathname: string } = window.location,
+  nowMs = Date.now(),
+): void {
+  if (!gravityMeasurementAllowed()) return;
+  const click = gravityClickFromSearch(landing.search);
+  if (!click) return;
+  const existing = readStored(nowMs);
+  if (existing?.click.grclid && existing.click.grclid === click.grclid) return;
+  const attribution = sanitizeGravityAttribution({
+    click,
+    capturedAt: nowMs,
+    landingUrl: `${window.location.origin}${landing.pathname}`,
+  }, nowMs);
+  if (attribution) writeStored(attribution);
+}
+
+/**
+ * Adds the Pixel's visitor and session ids and device context to the kept
+ * click, and adopts the Pixel's own kept click (`_gr_click`, from an earlier
+ * landing) when this module has none. `getCAPIData()` is null before the
+ * Pixel loads and for a visitor it holds no consent for.
+ */
+function refreshFromPixel(nowMs: number): GravityAttribution | null {
+  const existing = readStored(nowMs);
+  let data: GravityCapiData = null;
+  try {
+    data = window.gravityPixel?.getCAPIData?.() ?? null;
+  } catch {
+    data = null;
+  }
+  if (!data || typeof data !== "object") return existing;
+  const userData = data.user_data && typeof data.user_data === "object" ? data.user_data : {};
+  const next = sanitizeGravityAttribution({
+    click: existing?.click ?? userData,
+    capturedAt: existing?.capturedAt ?? nowMs,
+    landingUrl: existing?.landingUrl ?? (typeof data.event_source_url === "string" ? data.event_source_url : undefined),
+    visitorId: userData.visitor_id,
+    sessionId: userData.session_id,
+    clientContext: data.client_context,
+  }, nowMs);
+  if (!next) return existing;
+  writeStored(next);
+  return next;
+}
+
+/**
+ * Link pages carry codes in their address (`/invite/<code>`, `/open?…`,
+ * `/pair`, `/device`) and the Pixel reports page addresses, so it never loads
+ * on one. The site has no link from a marketing page to them, so a Pixel
+ * loaded elsewhere never follows into one.
+ */
+const NO_PIXEL_PATH = /^\/(?:open|pair|invite|device|_og)(?:\/|$)/;
+
+/** Loads the Pixel once, only while ad measurement is allowed and not on a link page. */
+export function loadGravityPixel(): void {
+  if (!gravityMeasurementAllowed() || NO_PIXEL_PATH.test(window.location.pathname)) return;
+  if (document.getElementById(PIXEL_SCRIPT_ID)) return;
+  window.GRAVITY_PIXEL_CONFIG = { ...(window.GRAVITY_PIXEL_CONFIG ?? {}), proxyEndpoint: PIXEL_PROXY_PATH };
+  // Gravity's own snippet, unminified: a queue stub first, so the `init` below waits for the async script.
+  window.GravityPixelObject = "gravity";
+  window.gravity =
+    window.gravity ||
+    Object.assign(
+      function (...args: unknown[]) {
+        (window.gravity!.q = window.gravity!.q || []).push(args);
+      },
+      { l: Date.now() },
+    );
+  const script = document.createElement("script");
+  script.id = PIXEL_SCRIPT_ID;
+  script.async = true;
+  script.src = PIXEL_SCRIPT_SRC;
+  document.head.appendChild(script);
+  window.gravity("init", GRAVITY_PIXEL_ID);
+}
+
+/**
+ * At a click on a link into the web app (`webClientOrigin`): the kept click,
+ * with the Pixel's latest ids, goes along as `?daex_gr=`. Nothing when ad
+ * measurement is off or no click is kept.
+ */
+export function decorateWebClientLinkWithGravity(target: Element, webClientOrigin: string, nowMs = Date.now()): void {
+  if (!gravityMeasurementAllowed()) return;
+  const anchor = target.closest("a[href]");
+  if (!(anchor instanceof HTMLAnchorElement)) return;
+  try {
+    const url = new URL(anchor.href);
+    if (url.origin !== new URL(webClientOrigin).origin) return;
+    const attribution = refreshFromPixel(nowMs);
+    if (!attribution) return;
+    url.searchParams.set(GRAVITY_ATTRIBUTION_PARAM, encodeGravityAttribution(attribution));
+    anchor.href = url.toString();
+  } catch {
+    // The link goes as it was.
+  }
+}
+
+/** Once the Pixel has had time to load, the kept click picks up its ids for the sign-in hop. */
+export function refreshGravityAttributionSoon(): () => void {
+  const id = window.setTimeout(() => {
+    if (gravityMeasurementAllowed()) refreshFromPixel(Date.now());
+  }, 4_000);
+  return () => window.clearTimeout(id);
+}

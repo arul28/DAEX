@@ -104,3 +104,6 @@ bf19c8eb8f9162be096bdf21b226411125c47181:apps/desktop/src/main/services/chat/age
 # working tree now uses a plainly fake placeholder value. Scoped to the commit
 # with the literal so the PR commit-range scan passes; squash merge leaves none.
 23fef5fd52c896ae2c1f88237ca14456e92b5c30:apps/desktop/src/main/services/mcp/laneMcpConfigFile.test.ts:generic-api-key:156
+# A localStorage name in a constant then called GRAVITY_ATTRIBUTION_STORAGE_KEY (PR #3152), not a secret;
+# renamed in 8492b162f. Scoped to that commit so the PR commit-range scan passes.
+560f9da6dea299c664c378ea7334078db774ddef:apps/web/src/lib/gravityPixel.ts:generic-api-key:39

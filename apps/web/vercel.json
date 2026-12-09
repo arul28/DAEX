@@ -5,7 +5,7 @@
       "main": true
     }
   },
-  "ignoreCommand": "git diff --quiet HEAD^ HEAD -- . ../account-directory/src/cloud/plans.ts ../account-directory/src/cloud/contract.ts ../desktop/src/shared/brand.ts",
+  "ignoreCommand": "git diff --quiet HEAD^ HEAD -- . ../account-directory/src/cloud/plans.ts ../account-directory/src/cloud/contract.ts ../desktop/src/shared/brand.ts ../desktop/src/shared/gravityAttribution.ts",
   "headers": [
     {
       "source": "/.well-known/apple-app-site-association",
@@ -71,7 +71,7 @@
       "statusCode": 301
     },
     {
-      "source": "/:path((?!(?:open|pair|device|invite|link-status|download|api|_t)(?:/|$))[^.]+)",
+      "source": "/:path((?!(?:open|pair|device|invite|link-status|download|api|_t|gr)(?:/|$))[^.]+)",
       "has": [{ "type": "host", "value": "(?:www\\.)?ade-app\\.dev" }],
       "destination": "https://daex.dev/:path",
       "statusCode": 301
@@ -102,6 +102,10 @@
     {
       "source": "/_t/:path(.*)",
       "destination": "https://us.i.posthog.com/:path"
+    },
+    {
+      "source": "/gr/:path(.*)",
+      "destination": "https://api.trygravity.com/proxy/:path"
     },
     {
       "source": "/docs",

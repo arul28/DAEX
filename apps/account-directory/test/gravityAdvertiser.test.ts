@@ -1,0 +1,176 @@
+import { createHmac } from "node:crypto";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { encodeGravityAttribution } from "../../desktop/src/shared/gravityAttribution";
+import { deleteGravityAdvertiserAccount, reportGravityConversion, runGravityAdvertiserCron } from "../src/cloud/gravityAdvertiser";
+import { handleSignupAnalyticsRequest, type SignupAnalyticsEnv } from "../src/signupAnalytics";
+import { sqliteD1 } from "./sqliteD1";
+
+/**
+ * DAEX as a Gravity advertiser, through the Clerk webhook and the cron, on the
+ * real migrations. What goes to Gravity is personal data shared for ads, so
+ * these pin who is reported, what each report carries, and that a retry
+ * never counts one conversion twice. Only the network is faked.
+ */
+
+const SECRET_BYTES = Buffer.from("test-signing-secret-bytes-0123456789");
+const NOW = Date.UTC(2026, 11, 9, 12, 0, 0);
+const USER = "user_gravity";
+const GATEWAY = "https://api.trygravity.com/gateway/events";
+const CLICK = {
+  grclid: "3f2b8c1e-5d4a-4b7e-9c1f-2a6d8e0b7c45",
+  grcpid: "camp-1",
+  grpuid: "pub-1",
+  gradid: "ad-1",
+  grsig: "c2lnbmF0dXJl",
+  oppref: "op/ref=1",
+};
+
+function delivery(body: unknown, id = "msg_1"): Request {
+  const text = JSON.stringify(body);
+  const timestamp = String(Math.floor(NOW / 1000));
+  const signature = createHmac("sha256", SECRET_BYTES).update(`${id}.${timestamp}.${text}`).digest("base64");
+  return new Request("https://directory.test/webhooks/clerk", {
+    method: "POST",
+    headers: { "svix-id": id, "svix-timestamp": timestamp, "svix-signature": `v1,${signature}` },
+    body: text,
+  });
+}
+
+function signup(daexGr?: unknown) {
+  return {
+    type: "user.created",
+    event_attributes: { http_request: { client_ip: "203.0.113.7" } },
+    data: {
+      id: USER,
+      created_at: NOW - 5_000,
+      external_accounts: [{ provider: "oauth_github" }],
+      unsafe_metadata: { daex_signup_surface: "web_client", ...(daexGr === undefined ? {} : { daex_gr: daexGr }) },
+    },
+  };
+}
+
+const kept = (overrides: Record<string, unknown> = {}) => encodeGravityAttribution({
+  click: CLICK,
+  visitorId: "vis_1",
+  sessionId: "gr_sess_1",
+  clientContext: { timezone: "America/New_York", screen: { width: 1512, height: 982 } },
+  landingUrl: "https://daex.dev/",
+  capturedAt: NOW - 60_000,
+  ...overrides,
+});
+
+describe("Gravity advertiser conversions", () => {
+  let d1: ReturnType<typeof sqliteD1>;
+  let env: SignupAnalyticsEnv & { DB: D1Database };
+  let sent: Array<Record<string, unknown>>;
+  let gateway: () => Response;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    d1 = sqliteD1();
+    env = {
+      DB: d1.DB,
+      CLERK_WEBHOOK_SIGNING_SECRET: `whsec_${SECRET_BYTES.toString("base64")}`,
+      POSTHOG_PROJECT_TOKEN: "phc_public_project_token",
+      CLERK_SECRET_KEY: "sk_test_clerk",
+      GRAVITY_ADVERTISER: "on",
+      GRAVITY_ADVERTISER_API_KEY: "grav_test_key",
+      WEB_CLIENT_ORIGIN: "https://app.ade-app.dev",
+    };
+    sent = [];
+    gateway = () => Response.json({ results: [{ status: "accepted" }] });
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => {
+      if (url === GATEWAY) {
+        expect(new Headers(init.headers).get("x-api-key")).toBe("grav_test_key");
+        sent.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+        return gateway();
+      }
+      if (url.startsWith("https://api.clerk.com/v1/users/")) {
+        return Response.json({ primary_email_address_id: "e1", email_addresses: [{ id: "e1", email_address: "Person@Example.com" }] });
+      }
+      return new Response("{}", { status: 200 });
+    }));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("reports a sign-up an ad brought once, with every click parameter, email, IP and a one-way id, and nothing else", async () => {
+    expect((await handleSignupAnalyticsRequest(delivery(signup(kept())), env)).status).toBe(200);
+    // Clerk delivers again: the click and the conversion are kept once.
+    expect((await handleSignupAnalyticsRequest(delivery(signup(kept()), "msg_2"), env)).status).toBe(200);
+
+    expect(sent).toHaveLength(1);
+    const body = sent[0] as { data: Array<Record<string, unknown>>; test_event_code?: string };
+    expect(body.test_event_code).toBeUndefined();
+    const [event] = body.data;
+    expect(event).toMatchObject({
+      event_name: "CompleteRegistration",
+      event_time: Math.floor((NOW - 5_000) / 1000),
+      action_source: "website",
+      client_context: { timezone: "America/New_York", screen: { width: 1512, height: 982 } },
+    });
+    const userData = event?.user_data as Record<string, unknown>;
+    expect(userData).toEqual({
+      ...CLICK,
+      visitor_id: "vis_1",
+      session_id: "gr_sess_1",
+      client_ip_address: "203.0.113.7",
+      em: ["Person@Example.com"],
+      external_id: [expect.stringMatching(/^[0-9a-f]{32}$/)],
+    });
+    // The account id never goes out as itself.
+    expect(JSON.stringify(event)).not.toContain(USER);
+    expect(d1.rows("select last_status, sent_at from ad_conversion_outbox")).toEqual([{ last_status: "accepted", sent_at: NOW }]);
+  });
+
+  it("keeps and reports nothing for a sign-up without a valid, fresh click", async () => {
+    for (const [index, daexGr] of [undefined, "not-base64!", kept({ click: { oppref: "only" } }), kept({ capturedAt: NOW - 31 * 24 * 3_600_000 })].entries()) {
+      expect((await handleSignupAnalyticsRequest(delivery(signup(daexGr), `msg_${index}`), env)).status).toBe(200);
+    }
+    expect(sent).toHaveLength(0);
+    expect(d1.rows("select user_id from ad_attributions")).toEqual([]);
+  });
+
+  it("reports only the first paid plan, never after ads are turned off, and retries inside the dedupe window with the same event", async () => {
+    gateway = () => new Response("busy", { status: 429, headers: { "retry-after": "120" } });
+    await handleSignupAnalyticsRequest(delivery(signup(kept())), env);
+    expect(sent).toHaveLength(1);
+
+    // The cron sends it again after Retry-After, unchanged.
+    gateway = () => Response.json({ results: [{ status: "accepted" }] });
+    await runGravityAdvertiserCron(env, NOW + 60_000, NOW + 60_000);
+    expect(sent).toHaveLength(1);
+    await runGravityAdvertiserCron(env, NOW + 121_000, NOW + 121_000);
+    expect(sent).toHaveLength(2);
+    expect(sent[1]).toEqual(sent[0]);
+
+    const subscribe = { userId: USER, eventName: "Subscribe" as const, eventKey: "first-paid-plan", eventTimeMs: NOW, value: 20 };
+    await reportGravityConversion(env, undefined, subscribe, NOW);
+    await reportGravityConversion(env, undefined, { ...subscribe, eventKey: "first-paid-plan-again" }, NOW);
+    const subscribes = sent.map((body) => (body.data as Array<Record<string, unknown>>)[0]).filter((event) => event?.event_name === "Subscribe");
+    expect(subscribes).toHaveLength(1);
+    expect(subscribes[0]?.custom_data).toMatchObject({ value: 20, currency: "USD" });
+
+    // Turning ads off is the account's opt-out: a queued conversion is dropped, not sent.
+    d1.exec("update ad_attributions set subscribed_at = null where user_id = ?", USER);
+    d1.exec("insert into cloud_sponsored_consent (user_id, consent, decided_at) values (?, 'declined', ?)", USER, NOW);
+    await reportGravityConversion(env, undefined, { ...subscribe, eventKey: "after-opt-out" }, NOW);
+    expect(sent.filter((body) => (body.data as Array<Record<string, unknown>>)[0]?.event_name === "Subscribe")).toHaveLength(1);
+  });
+
+  it("gives up on an event Gravity rejects, and account deletion removes the click and its reports", async () => {
+    gateway = () => new Response("{\"detail\":\"bad\"}", { status: 422 });
+    await handleSignupAnalyticsRequest(delivery(signup(kept())), env);
+    await runGravityAdvertiserCron(env, NOW + 3_600_000, NOW + 3_600_000);
+    expect(sent).toHaveLength(1);
+    expect(d1.rows("select last_status, next_attempt_at from ad_conversion_outbox")).toEqual([{ last_status: "rejected_422", next_attempt_at: null }]);
+
+    await deleteGravityAdvertiserAccount(env.DB, USER);
+    expect(d1.rows("select user_id from ad_attributions")).toEqual([]);
+    expect(d1.rows("select user_id from ad_conversion_outbox")).toEqual([]);
+  });
+});

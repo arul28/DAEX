@@ -53,7 +53,7 @@ export default defineConfig(({ mode }) => {
       // The pricing facts come from the account directory's plan files
       // (`src/lib/cloudPricing.ts`), and the product names from the desktop
       // app's brand file, both outside this app's folder.
-      fs: { allow: [searchForWorkspaceRoot(process.cwd()), "../account-directory/src/cloud", "../desktop/src/shared/brand.ts"] },
+      fs: { allow: [searchForWorkspaceRoot(process.cwd()), "../account-directory/src/cloud", "../desktop/src/shared/brand.ts", "../desktop/src/shared/gravityAttribution.ts"] },
     },
     build: { sourcemap: true },
   };

@@ -10,6 +10,7 @@ import { presentsEventWakeSecret } from "./cloud/eventWakes";
 import { fail, json } from "./cloud/http";
 import { reportCloudFailure, type CloudEnv } from "./cloud/store";
 import { deleteWelcomeEmailRows } from "./welcomeEmail";
+import { deleteGravityAdvertiserAccount } from "./cloud/gravityAdvertiser";
 import { deleteAccountUpdateState } from "./updates/rolloutRings";
 import type { SignupAnalyticsEnv } from "./signupAnalytics";
 
@@ -72,6 +73,8 @@ const ERASURE_STEPS: readonly ErasureStep[] = [
   { error: "lane_share_close_failed", event: "lane_share.account_close_failed", namesUser: true, run: (env, userId) => closeLaneSharesForAccount({ DB: env.DB }, userId) },
   // The getting-started email's row and opt-out.
   { error: "welcome_email_delete_failed", event: "welcome_email.account_delete_failed", area: "signup", namesUser: false, run: (env, userId) => deleteWelcomeEmailRows(env.DB, userId) },
+  // The Gravity ad click the account arrived with, and its conversions (`cloud/gravityAdvertiser.ts`).
+  { error: "gravity_advertiser_delete_failed", event: "cloud.gravity_advertiser.account_delete_failed", namesUser: true, run: (env, userId) => deleteGravityAdvertiserAccount(env.DB, userId) },
   // The project list, folder paths included.
   { error: "account_project_delete_failed", event: "account_project.account_delete_failed", area: "account_projects", namesUser: true, run: (env, userId) => deleteAccountProjects(env.DB, userId) },
   // Opt-in Agent Friction & Feedback Ledger entries and access row.
