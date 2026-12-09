@@ -2771,11 +2771,17 @@ function replayDeferredColumnChanges(db: DatabaseSyncType, logger: Logger): void
     }
   }
   const hasColumn = createTableColumnLookup(db);
+  const crrReadyCache = new Map<string, boolean>();
+  const isCrrTableReady = (tableName: string): boolean => {
+    let ready = crrReadyCache.get(tableName);
+    if (ready === undefined) {
+      ready = rawHasTable(db, tableName) && rawHasTable(db, `${tableName}__crsql_clock`);
+      crrReadyCache.set(tableName, ready);
+    }
+    return ready;
+  };
   const ready = candidates.filter(
-    (row) =>
-      rawHasTable(db, row.tableName)
-      && rawHasTable(db, `${row.tableName}__crsql_clock`)
-      && (row.cid === "-1" || hasColumn(row.tableName, row.cid)),
+    (row) => isCrrTableReady(row.tableName) && (row.cid === "-1" || hasColumn(row.tableName, row.cid)),
   );
   if (!ready.length) return;
   let replayed = 0;
@@ -2783,8 +2789,11 @@ function replayDeferredColumnChanges(db: DatabaseSyncType, logger: Logger): void
   try {
     for (const row of ready) {
       runStatement(db, "savepoint ade_replay_deferred_column");
+      let parsed: CrsqlChangeRow | null = null;
+      let failedTombstone = false;
       try {
-        applyCrsqlChange(db, JSON.parse(row.changeJson) as CrsqlChangeRow);
+        parsed = JSON.parse(row.changeJson) as CrsqlChangeRow;
+        applyCrsqlChange(db, parsed);
         replayed += 1;
       } catch (error) {
         // A busy or read-only database is not this row's fault: stop, and
@@ -2792,9 +2801,38 @@ function replayDeferredColumnChanges(db: DatabaseSyncType, logger: Logger): void
         if (isTransientSqliteError(error)) throw error;
         runStatement(db, "rollback to ade_replay_deferred_column");
         dropped += 1;
+        failedTombstone = row.cid === "-1" && parsed != null && parsed.cl % 2 === 0;
         logger.warn("sync.deferred_column_replay_dropped", { table: row.tableName, column: row.cid, err: String(error) });
       }
       runStatement(db, `delete from ${SYNC_DEFERRED_COLUMN_CHANGES_TABLE} where change_key = ?`, [row.changeKey]);
+      // If a deferred tombstone delete (`cid = "-1"` with even `cl`) failed to
+      // apply and was dropped, also purge older deferred column changes for the
+      // same `(table, pk)` (`cl <= tombstone.cl`) so a future upgrade cannot
+      // resurrect a row the peer deleted.
+      if (failedTombstone && parsed) {
+        const pkJson = JSON.stringify(parsed.pk);
+        const siblingRows = allRows<{ changeKey: string; cl: number; changeJson: string }>(
+          db,
+          `select change_key as changeKey, cl, change_json as changeJson
+           from ${SYNC_DEFERRED_COLUMN_CHANGES_TABLE}
+           where table_name = ? and cl <= ?`,
+          [row.tableName, parsed.cl],
+        );
+        for (const sibling of siblingRows) {
+          try {
+            const siblingParsed = JSON.parse(sibling.changeJson) as CrsqlChangeRow;
+            if (JSON.stringify(siblingParsed.pk) === pkJson) {
+              runStatement(
+                db,
+                `delete from ${SYNC_DEFERRED_COLUMN_CHANGES_TABLE} where change_key = ?`,
+                [sibling.changeKey],
+              );
+            }
+          } catch {
+            // Corrupt sibling JSON will be dropped on its own replay turn.
+          }
+        }
+      }
       runStatement(db, "release ade_replay_deferred_column");
     }
   } catch (error) {
@@ -6107,6 +6145,12 @@ async function openKvDbOnce(
       // settle notice and abort.
       const candidateSettleTuple: RemoteSettleTupleChange[] = [];
       const settleTupleBefore = new Map<string, string | null>();
+      const isDeferrableSyncTableName = (tableName: unknown): boolean =>
+        typeof tableName === "string"
+        && /^[A-Za-z_][A-Za-z0-9_]*$/.test(tableName)
+        && !tableName.startsWith("sqlite_")
+        && !tableName.startsWith("crsql_")
+        && !tableName.includes("__crsql_");
       // One table existence check and `pragma table_info` per table per batch, not per change.
       const tableExistsCache = new Map<string, boolean>();
       const hasIncomingTable = (tableName: string): boolean => {
@@ -6121,9 +6165,19 @@ async function openKvDbOnce(
       runStatement(db, "BEGIN IMMEDIATE");
       try {
         for (const rawChange of changes) {
+          // A local-only table still exists as a plain table here (or may not
+          // exist yet on an older build), so cr-sqlite has no schema record for
+          // it and `insert into crsql_changes` would throw and roll back the
+          // whole batch. Skip it up front for both known and unknown tables.
+          if (LOCAL_ONLY_CRR_EXCLUDED_TABLES.has(rawChange.table)) continue;
           if (!hasIncomingTable(rawChange.table)) {
             if (isRetiredIncomingSyncTable(rawChange.table)) continue;
-            if (LOCAL_ONLY_CRR_EXCLUDED_TABLES.has(rawChange.table)) continue;
+            if (!isDeferrableSyncTableName(rawChange.table)) {
+              logger.warn("sync.invalid_unknown_table_skipped", {
+                table: typeof rawChange.table === "string" ? rawChange.table.slice(0, 64) : typeof rawChange.table,
+              });
+              continue;
+            }
             // A table this build does not have yet (a newer peer added it, or
             // this machine rolled back) is kept aside instead of throwing
             // `unknown_sync_table` and halting all sync with that peer. Once a
@@ -6137,18 +6191,6 @@ async function openKvDbOnce(
             }
             continue;
           }
-          // A local-only table still exists as a plain table here, so the check
-          // above passes — but cr-sqlite has no schema record for it and
-          // `insert into crsql_changes` throws "could not find the schema
-          // information". That rolls back the whole BEGIN IMMEDIATE, and a
-          // batch is ordered by db_version, so one usage row would take a
-          // peer's chats, lanes, and commits down with it. The peer then
-          // re-exports the same poisoned range forever, because its outbound
-          // cursor only advances on an ok ack.
-          //
-          // Reachable whenever a table is moved local-only while a paired peer
-          // is still on a build that replicates it — i.e. during every rollout.
-          if (LOCAL_ONLY_CRR_EXCLUDED_TABLES.has(rawChange.table)) continue;
           // A column this build does not have (a newer peer added it) is
           // kept aside, not applied. cr-sqlite rejects the insert with "SQL
           // logic error", which rolls back the whole batch; the peer's outbound

@@ -141,7 +141,7 @@ export type StartupRecoveryDeps = {
    * Reverses `restoreCopies` when the native installer handoff fails right
    * after `beforeInstall` swapped the older databases into place.
    */
-  undoRestore?: (restored: readonly DatabaseRestoreResult[]) => boolean;
+  undoRestore: (restored: readonly DatabaseRestoreResult[]) => boolean;
   /**
    * Saves the version gone back from, updates `update-track.json` and
    * `update-policy.json`, and turns automatic install off until a newer build
@@ -221,6 +221,7 @@ export function createStartupRecovery(deps: StartupRecoveryDeps) {
   let stopWatchingUpdates: (() => void) | null = null;
   let installRequested = false;
   let sawInstallingSnapshot = false;
+  let lastBeforeInstallRollbackOk: boolean | null = null;
   let pendingBeforeInstallRollback: {
     target: GoBackPlan;
     restored: DatabaseRestoreResult[];
@@ -321,20 +322,38 @@ export function createStartupRecovery(deps: StartupRecoveryDeps) {
     armed = null;
     installRequested = false;
     sawInstallingSnapshot = false;
+    lastBeforeInstallRollbackOk = null;
     setPhase({ state: "failed", message, next });
   };
 
   /**
    * Reverts `beforeInstall()` (restored databases, compat records, and
    * `wentBack` state files) if the native installer handoff fails after
-   * `beforeInstall()` already swapped databases back. Idempotent.
+   * `beforeInstall()` already swapped databases back. Idempotent: repeated
+   * calls return the outcome of the rollback attempt (`lastBeforeInstallRollbackOk`)
+   * instead of masking an earlier partial-rollback failure as `true`.
    */
   const rollbackPendingBeforeInstall = (reason: string): boolean => {
     const pending = pendingBeforeInstallRollback;
-    if (!pending) return true;
+    if (!pending) return lastBeforeInstallRollbackOk ?? true;
     pendingBeforeInstallRollback = null;
     let ok = true;
-    if (pending.undoWentBack) {
+    // Put the newer database files back FIRST. Only revert `wentBackFrom`,
+    // `update-track.json`, and `update-policy.json` once the databases are
+    // safely back — otherwise a failed DB undo would leave older DBs in place
+    // with the rollback guardrails already cleared.
+    try {
+      if (!deps.undoRestore(pending.restored)) ok = false;
+    } catch (error) {
+      ok = false;
+      logger.error("startupRecovery.before_install_undo_failed", {
+        reason,
+        fromVersion: runningVersion,
+        toVersion: pending.target.targetVersion,
+        error: errorText(error),
+      });
+    }
+    if (ok && pending.undoWentBack) {
       try {
         pending.undoWentBack();
       } catch (error) {
@@ -347,19 +366,7 @@ export function createStartupRecovery(deps: StartupRecoveryDeps) {
         });
       }
     }
-    if (deps.undoRestore) {
-      try {
-        if (!deps.undoRestore(pending.restored)) ok = false;
-      } catch (error) {
-        ok = false;
-        logger.error("startupRecovery.before_install_undo_failed", {
-          reason,
-          fromVersion: runningVersion,
-          toVersion: pending.target.targetVersion,
-          error: errorText(error),
-        });
-      }
-    }
+    lastBeforeInstallRollbackOk = ok;
     if (ok) {
       logger.info("startupRecovery.before_install_rolled_back", {
         reason,
@@ -484,10 +491,22 @@ export function createStartupRecovery(deps: StartupRecoveryDeps) {
           sawInstallingSnapshot = true;
           return;
         }
-        if (
-          pendingBeforeInstallRollback
-          && (snapshot.status === "error" || snapshot.parked != null || (sawInstallingSnapshot && snapshot.status === "ready"))
-        ) {
+        // `recoverStaleInstallHandoff` in autoUpdateService transitions
+        // `installing` → unparked `ready`, re-downloads, and automatically
+        // retries `quitAndInstall`. Undo `beforeInstall` so the retry starts
+        // clean, but keep `armed` intact so the retry runs `beforeInstall`
+        // again (disarming here would let the retry downgrade onto newer DBs!).
+        if (sawInstallingSnapshot && snapshot.status === "ready" && snapshot.parked == null) {
+          sawInstallingSnapshot = false;
+          if (pendingBeforeInstallRollback) {
+            const rolledBack = rollbackPendingBeforeInstall("stale_handoff_retry");
+            if (!rolledBack) {
+              failAfterHandoffAbort(version, false, { status: snapshot.status });
+            }
+          }
+          return;
+        }
+        if (snapshot.status === "error" || snapshot.parked != null) {
           const reason = `snapshot_${snapshot.parked?.reason ?? snapshot.status}`;
           const rolledBack = rollbackPendingBeforeInstall(reason);
           failAfterHandoffAbort(version, rolledBack, {
@@ -708,6 +727,12 @@ export function createStartupRecovery(deps: StartupRecoveryDeps) {
       if (!target) return;
       const installing = deps.updates.getSnapshot().version;
       if (installing !== target.targetVersion) return;
+      if (lastBeforeInstallRollbackOk === false) {
+        const error = new Error("A previous install rollback did not finish cleanly; refusing to retry go-back restore.");
+        failAfterHandoffAbort(target.targetVersion, false, { error: errorText(error) });
+        throw error;
+      }
+      lastBeforeInstallRollbackOk = null;
       try {
         await deps.releaseDatabases();
         const restored = deps.restoreCopies(target, armedLevel);

@@ -11,6 +11,7 @@ import { resolveAdeLayout } from "../../../shared/adeLayout";
 import { resolveBotsStateRoot, resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import type { AutoUpdateSnapshot } from "../../../shared/types";
 import type { StartupRecoveryWindowState } from "../../../shared/types/startupRecovery";
+import type { Logger } from "../logging/logger";
 import { writeDbCompatRecord, readDbCompatRecord, dbCompatRecordPath, dbCompatLevelOf } from "../state/dbCompatRecord";
 import { readGlobalState, writeGlobalState } from "../state/globalState";
 import { checkTrackSwitch } from "../updates/trackSwitchGuard";
@@ -34,14 +35,14 @@ function makeTempDir(prefix: string): string {
   return dir;
 }
 
-function makeLogger() {
+function makeLogger(): Logger {
   return {
     debug: vi.fn(),
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
     flushSync: vi.fn(),
-  } as any;
+  };
 }
 
 function makeSnapshot(patch: Partial<AutoUpdateSnapshot> = {}): AutoUpdateSnapshot {
@@ -410,7 +411,8 @@ describe("Pruned beta 404 refusal and restore safety", () => {
         },
       ],
       failedDbPath: null,
-    })!;
+    });
+    if (!plan) throw new Error("expected a go-back plan");
 
     let thrown: unknown = null;
     try {
@@ -425,8 +427,10 @@ describe("Pruned beta 404 refusal and restore safety", () => {
       thrown = error;
     }
 
-    expect(thrown).toBeInstanceOf(DatabaseRestoreError);
-    expect((thrown as DatabaseRestoreError).rolledBack).toBe(true);
+    if (!(thrown instanceof DatabaseRestoreError)) {
+      throw new Error(`expected DatabaseRestoreError, got ${String(thrown)}`);
+    }
+    expect(thrown.rolledBack).toBe(true);
     expect(fs.readFileSync(dbPath, "utf8")).toBe("newer-db");
     expect(fs.readFileSync(copyPath, "utf8")).toBe("older-db");
   });
@@ -497,6 +501,29 @@ describe("Pruned beta 404 refusal and restore safety", () => {
     await harness.recovery.handleAction("go_back");
     await harness.recovery.handleAction("confirm_go_back");
     await vi.waitFor(() => expect(harness.getWindowState()?.phase.state).toBe("installing"));
+
+    // Stale-handoff auto-retry (`installing` -> unparked `ready`) rolls back
+    // `beforeInstall` without disarming `armed`, so the retry's `beforeInstall`
+    // swaps DBs cleanly again; a subsequent terminal `parked` abort rolls back
+    // and fails the phase.
+    harness.emitSnapshot(makeSnapshot({
+      currentVersion: "1.2.142-beta.3",
+      status: "ready",
+      version: "1.2.141",
+      parked: null,
+    }));
+    expect(harness.getWindowState()?.phase.state).toBe("installing");
+    expect(fs.readFileSync(harness.dbPath, "utf8")).toBe("newer-db-bytes");
+    expect(readGlobalState(harness.globalStatePath).wentBackFrom).toBeUndefined();
+
+    // Retry re-enters `beforeInstall` while still armed, then fails terminally.
+    await harness.recovery.beforeInstall();
+    expect(fs.readFileSync(harness.dbPath, "utf8")).toBe("older-db-bytes");
+    harness.emitSnapshot(makeSnapshot({
+      currentVersion: "1.2.142-beta.3",
+      status: "installing",
+      version: "1.2.141",
+    }));
 
     // Squirrel/NSIS handoff fails asynchronously and parks the update.
     harness.emitSnapshot(makeSnapshot({

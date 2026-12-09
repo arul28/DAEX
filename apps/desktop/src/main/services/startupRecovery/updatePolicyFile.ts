@@ -1,9 +1,15 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
-import { resolveDefaultAdeHome } from "../../../shared/adeDirNames";
+import {
+  defaultHomeSpellings,
+  isRealDirectory,
+  resolveDefaultAdeHome,
+} from "../../../shared/adeDirNames";
 import { DEFAULT_AUTO_UPDATE_PREFERENCES } from "../../../shared/types/core";
 import {
+  bareSemverOrNull,
   normalizeUpdateTrack,
   parseUpdatePolicy,
   updateTrackOfVersion,
@@ -12,6 +18,7 @@ import {
   type UpdateTrack,
 } from "../../../shared/updateTrack";
 import type { Logger } from "../logging/logger";
+import { pathsEqual } from "../shared/pathCompare";
 import {
   readJsonWithRecovery,
   writeFileAtomic,
@@ -30,33 +37,39 @@ import { readGlobalStateForUpdate, writeGlobalState } from "../state/globalState
 export const UPDATE_POLICY_FILE = "update-policy.json";
 const UPDATE_TRACK_FILE = "update-track.json";
 
-function resolveAdeHomeDir(env: NodeJS.ProcessEnv = process.env, explicitAdeDir?: string): string {
-  if (explicitAdeDir?.trim()) return path.resolve(explicitAdeDir.trim());
+/**
+ * Matches `resolveMachineAdeDir` in `machineLayout.ts` (including mapping an
+ * explicit legacy `~/.ade` / `~/.ade-alpha` `ADE_HOME` onto its moved `~/.daex`
+ * spelling when present), without crossing the desktop → ade-cli import boundary.
+ */
+function resolveAdeHomeDir(env: NodeJS.ProcessEnv = process.env): string {
   const fromEnv = env.ADE_HOME?.trim();
-  if (fromEnv) return path.resolve(fromEnv);
-  return resolveDefaultAdeHome(null);
+  if (!fromEnv) return resolveDefaultAdeHome(null);
+  const explicit = path.resolve(fromEnv);
+  const home = os.homedir();
+  for (const channel of [null, "alpha"] as const) {
+    const [current, legacy] = defaultHomeSpellings(channel, home);
+    if (pathsEqual(explicit, legacy)) {
+      return isRealDirectory(current) ? current : explicit;
+    }
+  }
+  return explicit;
 }
 
-export function updatePolicyFilePath(
-  env: NodeJS.ProcessEnv = process.env,
-  adeDir?: string,
-): string {
-  return path.join(resolveAdeHomeDir(env, adeDir), UPDATE_POLICY_FILE);
+export function updatePolicyFilePath(env: NodeJS.ProcessEnv = process.env): string {
+  return path.join(resolveAdeHomeDir(env), UPDATE_POLICY_FILE);
 }
 
-function updateTrackPath(env: NodeJS.ProcessEnv = process.env, adeDir?: string): string {
-  return path.join(resolveAdeHomeDir(env, adeDir), UPDATE_TRACK_FILE);
+function updateTrackPath(env: NodeJS.ProcessEnv = process.env): string {
+  return path.join(resolveAdeHomeDir(env), UPDATE_TRACK_FILE);
 }
 
 function isPolicyObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === "object" && !Array.isArray(value));
 }
 
-export function readUpdatePolicy(
-  env: NodeJS.ProcessEnv = process.env,
-  adeDir?: string,
-): UpdatePolicyRecord {
-  const recovered = readJsonWithRecovery(updatePolicyFilePath(env, adeDir), isPolicyObject);
+export function readUpdatePolicy(env: NodeJS.ProcessEnv = process.env): UpdatePolicyRecord {
+  const recovered = readJsonWithRecovery(updatePolicyFilePath(env), isPolicyObject);
   if (recovered.value === null) return { schema: 1, skippedVersions: [] };
   return parseUpdatePolicy(recovered.value);
 }
@@ -64,9 +77,8 @@ export function readUpdatePolicy(
 export function writeUpdatePolicy(
   policy: UpdatePolicyRecord,
   env: NodeJS.ProcessEnv = process.env,
-  adeDir?: string,
 ): UpdatePolicyRecord {
-  const filePath = updatePolicyFilePath(env, adeDir);
+  const filePath = updatePolicyFilePath(env);
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   writeJsonWithPrevious(filePath, policy, { fsync: true });
   return policy;
@@ -75,15 +87,14 @@ export function writeUpdatePolicy(
 export function recordWentBackInUpdatePolicy(args: {
   fromVersion: string;
   toVersion: string;
-  minCompatLevel?: number | null;
+  minCompatLevel?: number;
   reason?: string;
   env?: NodeJS.ProcessEnv;
-  adeDir?: string;
   now?: () => Date;
 }): UpdatePolicyRecord {
   const env = args.env ?? process.env;
   const nowIso = (args.now ?? (() => new Date()))().toISOString();
-  const current = readUpdatePolicy(env, args.adeDir);
+  const current = readUpdatePolicy(env);
   const next = upsertSkippedVersionInPolicy(
     current,
     {
@@ -94,11 +105,11 @@ export function recordWentBackInUpdatePolicy(args: {
     },
     {
       lastKnownGoodVersion: args.toVersion,
-      ...(args.minCompatLevel != null ? { minCompatLevel: args.minCompatLevel } : {}),
+      ...(args.minCompatLevel !== undefined ? { minCompatLevel: args.minCompatLevel } : {}),
       updatedAt: nowIso,
     },
   );
-  return writeUpdatePolicy(next, env, args.adeDir);
+  return writeUpdatePolicy(next, env);
 }
 
 type SavedTrackSnapshot = {
@@ -106,17 +117,38 @@ type SavedTrackSnapshot = {
   pendingSwitchFrom?: UpdateTrack;
 };
 
-function readTrackFile(filePath: string): SavedTrackSnapshot | null {
+function readTrackFile(
+  filePath: string,
+  logger: Pick<Logger, "warn">,
+): SavedTrackSnapshot | null {
+  let raw: string;
   try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as Record<string, unknown>;
-    const track = normalizeUpdateTrack(parsed?.track);
+    raw = fs.readFileSync(filePath, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      logger.warn("startupRecovery.update_track_read_failed", {
+        filePath,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const record = parsed as Record<string, unknown>;
+    const track = normalizeUpdateTrack(record.track);
     if (!track) return null;
-    const pendingSwitchFrom = normalizeUpdateTrack(parsed?.pendingSwitchFrom);
+    const pendingSwitchFrom = normalizeUpdateTrack(record.pendingSwitchFrom);
     return {
       track,
       ...(pendingSwitchFrom ? { pendingSwitchFrom } : {}),
     };
-  } catch {
+  } catch (error) {
+    logger.warn("startupRecovery.update_track_read_failed", {
+      filePath,
+      error: error instanceof Error ? error.message : String(error),
+    });
     return null;
   }
 }
@@ -173,19 +205,18 @@ export function recordMachineWentBack(args: {
   globalStatePath: string;
   fromVersion: string;
   toVersion: string;
-  targetLevel?: number | null;
+  targetLevel?: number;
   logger: Pick<Logger, "info" | "warn">;
   env?: NodeJS.ProcessEnv;
-  adeDir?: string;
   now?: () => Date;
 }): () => void {
-  const { globalStatePath, targetLevel, logger, adeDir } = args;
-  const fromVersion = args.fromVersion.trim().replace(/^v/i, "");
-  const toVersion = args.toVersion.trim().replace(/^v/i, "");
+  const { globalStatePath, targetLevel, logger } = args;
+  const fromVersion = bareSemverOrNull(args.fromVersion) ?? args.fromVersion.trim();
+  const toVersion = bareSemverOrNull(args.toVersion) ?? args.toVersion.trim();
   const env = args.env ?? process.env;
   const now = args.now ?? (() => new Date());
-  const trackPath = updateTrackPath(env, adeDir);
-  const policyPath = updatePolicyFilePath(env, adeDir);
+  const trackPath = updateTrackPath(env);
+  const policyPath = updatePolicyFilePath(env);
 
   const modifiedFiles: Array<{ path: string; snapshot: RawFileSnapshot }> = [];
   const captureBeforeWrite = (filePath: string): void => {
@@ -197,7 +228,6 @@ export function recordMachineWentBack(args: {
     const state = readGlobalStateForUpdate(globalStatePath);
     const automaticInstall = state.autoUpdatePreferences?.automaticInstall === true;
     captureBeforeWrite(globalStatePath);
-    captureBeforeWrite(`${globalStatePath}.lkg`);
     writeGlobalState(globalStatePath, {
       ...state,
       autoUpdatePreferences: {
@@ -224,7 +254,7 @@ export function recordMachineWentBack(args: {
   try {
     const targetTrack = updateTrackOfVersion(toVersion);
     const fromTrack = updateTrackOfVersion(fromVersion);
-    const savedTrack = readTrackFile(trackPath);
+    const savedTrack = readTrackFile(trackPath, logger);
     if (
       targetTrack !== fromTrack
       || (savedTrack != null && savedTrack.track !== targetTrack)
@@ -257,7 +287,6 @@ export function recordMachineWentBack(args: {
       toVersion,
       minCompatLevel: targetLevel,
       env,
-      adeDir,
       now,
     });
   } catch (error) {
@@ -274,6 +303,10 @@ export function recordMachineWentBack(args: {
       try {
         restoreRawFile(entry.path, entry.snapshot);
       } catch (error) {
+        logger.warn("startupRecovery.went_back_file_restore_failed", {
+          filePath: entry.path,
+          error: error instanceof Error ? error.message : String(error),
+        });
         if (!firstError) firstError = error;
       }
     }

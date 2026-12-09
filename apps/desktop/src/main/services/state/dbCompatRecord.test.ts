@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { DB_COMPAT_LEVEL } from "../../../shared/releaseCompat";
+import type { Logger } from "../logging/logger";
 import {
   DatabaseRestoreError,
   listDatabaseCopies,
@@ -25,13 +26,13 @@ function makeTempDir(prefix: string): string {
   return dir;
 }
 
-function makeLogger() {
+function makeLogger(): Logger {
   return {
     debug: vi.fn(),
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
-  } as any;
+  };
 }
 
 afterEach(() => {
@@ -100,7 +101,8 @@ describe("dbCompatRecord write failure safety", () => {
         },
       ],
       failedDbPath: null,
-    })!;
+    });
+    if (!plan) throw new Error("expected a go-back plan");
 
     let thrown: unknown = null;
     try {
@@ -115,8 +117,15 @@ describe("dbCompatRecord write failure safety", () => {
       thrown = error;
     }
 
-    expect(thrown).toBeInstanceOf(DatabaseRestoreError);
-    expect((thrown as DatabaseRestoreError).rolledBack).toBe(true);
+    if (!(thrown instanceof DatabaseRestoreError)) {
+      throw new Error(`expected DatabaseRestoreError, got ${String(thrown)}`);
+    }
+    expect(thrown.rolledBack).toBe(true);
+    // Confirm the file moves ran and rollback occurred specifically in the compat-write catch path.
+    expect(logger.error).toHaveBeenCalledWith(
+      "startupRecovery.database_compat_write_failed",
+      expect.objectContaining({ rolledBack: true }),
+    );
     // Original DB and backup copy must be back in place after rollback.
     expect(fs.readFileSync(dbPath, "utf8")).toBe("newer-db");
     expect(fs.readFileSync(copyPath, "utf8")).toBe("older-db");

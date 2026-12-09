@@ -44,8 +44,8 @@ export function createDesktopStartupRecovery(args: {
   const env = args.env ?? process.env;
   const logsFolder = resolveMachineAdeLayout(env).runtimeDir;
   // A clean open, not one "Go back" set up (`firstOpenedAt` stays null until the open).
-  // Also honors in-memory failed clean-open writes so a syncing DB never appears
-  // "never opened on this version".
+  // Also honors in-process failed clean-open writes so a syncing DB opened by
+  // this process never appears "never opened on this version".
   const fileOpenedOnRunningVersion = (dbPath: string): boolean =>
     isDatabaseOpenedOnVersion(dbPath, runningVersion);
   let recovery: StartupRecovery | null = null;
@@ -97,7 +97,6 @@ export function createDesktopStartupRecovery(args: {
         targetLevel,
         logger,
         env,
-        adeDir: resolveMachineAdeLayout(env).adeDir,
       }),
     window,
     relaunch: args.relaunch,

@@ -19,6 +19,7 @@ import {
   readRawDbCompatRecord,
   restoreRawDbCompatRecord,
   writeDbCompatRecord,
+  type RawDbCompatSnapshot,
 } from "../state/dbCompatRecord";
 import { parseDatabaseCopyName, versionLabel, type GoBackPlan } from "./goBackPlan";
 import { BRAND } from "../../../shared/brand";
@@ -217,7 +218,7 @@ export type DatabaseRestoreResult = {
   restoredFrom: string;
   keptAs: string | null;
   /** Captured before swap so a failed installer handoff can undo cleanly. */
-  previousCompatRaw?: string | null;
+  previousCompatRaw: RawDbCompatSnapshot;
 };
 
 /**
@@ -237,7 +238,7 @@ type DoneMove = {
   liveParts: string[];
   keptAs: string | null;
   copyParts: string[];
-  previousCompatRaw: string | null;
+  previousCompatRaw: RawDbCompatSnapshot;
 };
 
 function canonicalPath(filePath: string): string {
@@ -255,7 +256,11 @@ function findLinuxProcHolders(targetPaths: readonly string[]): number[] | null {
   } catch {
     return null;
   }
-  const targets = new Set(targetPaths.map(canonicalPath));
+  const targets = new Set<string>();
+  for (const targetPath of targetPaths) {
+    targets.add(path.resolve(targetPath));
+    targets.add(canonicalPath(targetPath));
+  }
   const holders = new Set<number>();
   for (const entry of entries) {
     if (!/^\d+$/.test(entry)) continue;
@@ -268,8 +273,8 @@ function findLinuxProcHolders(targetPaths: readonly string[]): number[] | null {
     }
     for (const fd of fds) {
       try {
-        const resolved = fs.readlinkSync(`/proc/${entry}/fd/${fd}`);
-        if (targets.has(resolved)) {
+        const rawLink = fs.readlinkSync(`/proc/${entry}/fd/${fd}`).replace(/ \(deleted\)$/, "");
+        if (targets.has(rawLink) || targets.has(canonicalPath(rawLink))) {
           holders.add(pid);
           break;
         }
@@ -281,9 +286,11 @@ function findLinuxProcHolders(targetPaths: readonly string[]): number[] | null {
   return [...holders];
 }
 
-function parseLsofPids(stdout: string): number[] {
+function parseLsofPids(stdout: string | Buffer | null | undefined): number[] {
+  if (!stdout) return [];
+  const text = Buffer.isBuffer(stdout) ? stdout.toString("utf8") : stdout;
   const pids = new Set<number>();
-  for (const line of stdout.split(/\r?\n/)) {
+  for (const line of text.split(/\r?\n/)) {
     const pid = Number(line.trim());
     if (Number.isInteger(pid) && pid > 0) pids.add(pid);
   }
@@ -304,9 +311,13 @@ export function findOpenDatabaseHolders(
   if (platform === "win32") return [];
   const existing = filePaths.filter((filePath) => fs.existsSync(filePath));
   if (existing.length === 0) return [];
+  let procChecked = false;
   if (platform === "linux") {
     const procHolders = findLinuxProcHolders(existing);
-    if (procHolders !== null) return procHolders;
+    if (procHolders !== null) {
+      procChecked = true;
+      if (procHolders.length > 0) return procHolders;
+    }
   }
   const lsofBin = platform === "darwin" ? "/usr/sbin/lsof" : "lsof";
   try {
@@ -318,15 +329,31 @@ export function findOpenDatabaseHolders(
     });
     return parseLsofPids(stdout);
   } catch (error) {
-    const status = (error as { status?: unknown } | null)?.status;
-    // `lsof` exits 1 when no process has any of the listed files open.
-    if (status === 1) return [];
-    logger.warn("startupRecovery.database_holder_check_unavailable", {
-      platform,
-      error: error instanceof Error ? error.message : String(error),
-    });
+    const errObj = error as { status?: unknown; code?: unknown; stdout?: string | Buffer } | null;
+    // `lsof` exits 1 when no process holds any file OR when one file disappeared
+    // between `existsSync` and `lsof` while another IS still held open (in which
+    // case `stdout` still contains the live holder PIDs!). Always parse stdout first.
+    if (errObj?.status === 1) {
+      return parseLsofPids(errObj.stdout);
+    }
+    if (!procChecked || errObj?.code !== "ENOENT") {
+      logger.warn("startupRecovery.database_holder_check_unavailable", {
+        platform,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
     return [];
   }
+}
+
+function findLiveDatabaseHolders(
+  dbPaths: readonly string[],
+  logger: Pick<Logger, "warn">,
+  checkOpenHolders?: (paths: readonly string[]) => readonly number[],
+): { paths: string[]; holders: readonly number[] } {
+  const paths = dbPaths.flatMap((dbPath) => existingParts(dbPath).map((side) => `${dbPath}${side}`));
+  const check = checkOpenHolders ?? ((targets) => findOpenDatabaseHolders(targets, logger));
+  return { paths, holders: check(paths) };
 }
 
 /**
@@ -359,18 +386,18 @@ export function restoreDatabaseCopies(args: {
       throw new DatabaseRestoreError(`The copy of ${entry.label} is gone: ${entry.copy.path}`, true, true);
     }
   }
-  const livePathsToCheck = plan.restores.flatMap((entry) =>
-    existingParts(entry.dbPath).map((side) => `${entry.dbPath}${side}`),
+  const holderCheck = findLiveDatabaseHolders(
+    plan.restores.map((entry) => entry.dbPath),
+    logger,
+    args.checkOpenHolders,
   );
-  const checkHolders = args.checkOpenHolders ?? ((paths) => findOpenDatabaseHolders(paths, logger));
-  const holders = checkHolders(livePathsToCheck);
-  if (holders.length > 0) {
+  if (holderCheck.holders.length > 0) {
     logger.warn("startupRecovery.database_held_open", {
-      pids: holders,
-      paths: livePathsToCheck,
+      pids: holderCheck.holders,
+      paths: holderCheck.paths,
     });
     throw new DatabaseRestoreError(
-      `${BRAND.NAME} couldn't put your data back because another process (PID ${holders.join(", ")}) still has a database open.`,
+      `${BRAND.NAME} couldn't put your data back because another process (PID ${holderCheck.holders.join(", ")}) still has a database open.`,
       true,
     );
   }
@@ -380,9 +407,8 @@ export function restoreDatabaseCopies(args: {
     const liveParts = existingParts(dbPath);
     const copyParts = existingParts(entry.copy.path);
     const keptAs = liveParts.length > 0 ? keepPathFor(dbPath, plan.targetVersion, runningVersion) : null;
-    let previousCompatRaw: string | null = null;
     try {
-      previousCompatRaw = readRawDbCompatRecord(dbPath);
+      const previousCompatRaw = readRawDbCompatRecord(dbPath);
       if (keptAs) moveDatabaseFiles(dbPath, keptAs, liveParts);
       try {
         moveDatabaseFiles(entry.copy.path, dbPath, copyParts);
@@ -463,15 +489,15 @@ export function undoDatabaseRestore(args: {
 }): boolean {
   const { restored, logger } = args;
   if (restored.length === 0) return true;
-  const livePathsToCheck = restored.flatMap((entry) =>
-    existingParts(entry.dbPath).map((side) => `${entry.dbPath}${side}`),
+  const holderCheck = findLiveDatabaseHolders(
+    restored.map((entry) => entry.dbPath),
+    logger,
+    args.checkOpenHolders,
   );
-  const checkHolders = args.checkOpenHolders ?? ((paths) => findOpenDatabaseHolders(paths, logger));
-  const holders = checkHolders(livePathsToCheck);
-  if (holders.length > 0) {
+  if (holderCheck.holders.length > 0) {
     logger.error("startupRecovery.database_undo_held_open", {
-      pids: holders,
-      paths: livePathsToCheck,
+      pids: holderCheck.holders,
+      paths: holderCheck.paths,
     });
     return false;
   }
@@ -485,13 +511,22 @@ export function undoDatabaseRestore(args: {
       if (entry.keptAs) {
         const keptParts = existingParts(entry.keptAs);
         if (keptParts.length > 0) {
-          moveDatabaseFiles(entry.keptAs, entry.dbPath, keptParts);
+          try {
+            moveDatabaseFiles(entry.keptAs, entry.dbPath, keptParts);
+          } catch (moveBackError) {
+            if (restoredParts.length > 0) {
+              try {
+                moveDatabaseFiles(entry.restoredFrom, entry.dbPath, restoredParts);
+              } catch {
+                // Best-effort compensation; outer catch records failure.
+              }
+            }
+            throw moveBackError;
+          }
         }
       }
-      if (entry.previousCompatRaw !== undefined) {
-        if (!restoreRawDbCompatRecord(entry.dbPath, entry.previousCompatRaw, logger)) {
-          ok = false;
-        }
+      if (!restoreRawDbCompatRecord(entry.dbPath, entry.previousCompatRaw, logger)) {
+        ok = false;
       }
       logger.info("startupRecovery.database_restore_rolled_forward", {
         dbPath: entry.dbPath,

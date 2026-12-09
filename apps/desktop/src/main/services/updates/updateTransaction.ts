@@ -58,10 +58,6 @@ export type UpdateTransactionHealthOutcome = UpdateTransactionStepOutcome & {
   databases?: readonly UpdateTransactionDatabaseHealth[];
 };
 
-export type UpdateTransactionDatabaseCheckOutcome = UpdateTransactionStepOutcome & {
-  databases?: readonly UpdateTransactionDatabaseHealth[];
-};
-
 export type UpdateTransactionDeps = {
   /** The app version now running after the swap, i.e. `app.getVersion()`. */
   installedVersion: string | null;
@@ -82,11 +78,11 @@ export type UpdateTransactionDeps = {
   /** Side-effect-free probe: is the service answering, on compatible code, and are databases healthy? */
   checkHealth: () => Promise<UpdateTransactionHealthOutcome>;
   /**
-   * Optional verification that registered project (and machine) databases open
-   * cleanly on the new build. Runs inside `health` right after `checkHealth`
-   * confirms the service answers; any failure fails `health`.
+   * Optional probe returning per-database open results for registered
+   * databases. Merged with any inline `checkHealth().databases` and summarized
+   * once inside the `health` step; any failed entry or thrown error fails `health`.
    */
-  checkDatabases?: () => Promise<UpdateTransactionDatabaseCheckOutcome>;
+  checkDatabases?: () => Promise<readonly UpdateTransactionDatabaseHealth[]>;
 };
 
 function failureDetail(error: unknown): string {
@@ -134,7 +130,7 @@ export async function verifyRegisteredDatabasesHealth(args: {
   probeDatabase: (database: LocalDatabase) => Promise<{ ok: boolean; error?: string | null }>;
   listDatabases?: () => LocalDatabase[];
   exists?: (dbPath: string) => boolean;
-}): Promise<UpdateTransactionDatabaseCheckOutcome> {
+}): Promise<UpdateTransactionDatabaseHealth[]> {
   const list = args.listDatabases ?? listLocalDatabases;
   const exists = args.exists ?? fs.existsSync;
   const databases = list().filter((database) => exists(database.dbPath));
@@ -157,12 +153,7 @@ export async function verifyRegisteredDatabasesHealth(args: {
       });
     }
   }
-  const summary = summarizeDatabaseHealth(results);
-  return {
-    ok: summary.ok,
-    detail: summary.detail,
-    databases: results,
-  };
+  return results;
 }
 
 /**
@@ -259,39 +250,28 @@ export async function runUpdateTransaction(
     return failAt("health");
   }
 
-  // Verify database health reported inline on `checkHealth` or via `checkDatabases`.
-  const dbDetails: string[] = [];
-  if (healthOutcome.databases && healthOutcome.databases.length > 0) {
-    const inlineSummary = summarizeDatabaseHealth(healthOutcome.databases);
-    if (!inlineSummary.ok) {
-      steps.push(step("health", "failed", inlineSummary.detail));
-      return failAt("health", UPDATE_TRANSACTION_DATABASE_HEALTH_FAILURE_COPY);
-    }
-    if (inlineSummary.detail) dbDetails.push(inlineSummary.detail);
-  }
+  const checkedDatabases: UpdateTransactionDatabaseHealth[] = [
+    ...(healthOutcome.databases ?? []),
+  ];
   if (deps.checkDatabases) {
-    let dbOutcome: UpdateTransactionDatabaseCheckOutcome;
     try {
-      dbOutcome = await deps.checkDatabases();
+      checkedDatabases.push(...(await deps.checkDatabases()));
     } catch (error) {
       steps.push(step("health", "failed", `Database health check threw: ${failureDetail(error)}`));
       return failAt("health", UPDATE_TRANSACTION_DATABASE_HEALTH_FAILURE_COPY);
     }
-    const checkSummary = dbOutcome.databases?.length
-      ? summarizeDatabaseHealth(dbOutcome.databases)
-      : null;
-    if (!dbOutcome.ok || (checkSummary && !checkSummary.ok)) {
-      const detail = (checkSummary && !checkSummary.ok ? checkSummary.detail : null)
-        || dbOutcome.detail
-        || "One or more registered databases failed to open.";
-      steps.push(step("health", "failed", detail));
+  }
+  let dbDetail = "";
+  if (checkedDatabases.length > 0) {
+    const summary = summarizeDatabaseHealth(checkedDatabases);
+    if (!summary.ok) {
+      steps.push(step("health", "failed", summary.detail));
       return failAt("health", UPDATE_TRANSACTION_DATABASE_HEALTH_FAILURE_COPY);
     }
-    const detail = dbOutcome.detail || checkSummary?.detail || "";
-    if (detail) dbDetails.push(detail);
+    dbDetail = summary.detail;
   }
 
-  const healthDetail = [baseHealthDetail, ...dbDetails].filter(Boolean).join(" ");
+  const healthDetail = [baseHealthDetail, dbDetail].filter(Boolean).join(" ");
   steps.push(step("health", "ok", healthDetail));
   if (serviceFailed) {
     // The restart reinstalled the service and the new build answers.

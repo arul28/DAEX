@@ -6,8 +6,10 @@ import type { DatabaseSync as DatabaseSyncType } from "node:sqlite";
 import { DB_COMPAT_LEVEL, LEGACY_DB_COMPAT_LEVEL } from "../../../shared/releaseCompat";
 import { compareUpdateVersions } from "../../../shared/updateVersions";
 import type { Logger } from "../logging/logger";
+import { canonicalizePosixPath, pathKey } from "../shared/pathCompare";
 import { readVolumeSpace } from "../storage/volume";
 import { parseDatabaseCopyName } from "../startupRecovery/goBackPlan";
+import { writeFileAtomic } from "./durableFile";
 
 /**
  * What the newest build that opened a database left beside it, in
@@ -44,36 +46,48 @@ function optionalString(value: unknown): string | null {
 }
 
 function compatKey(dbPath: string): string {
-  const resolved = path.resolve(dbPath);
-  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  return pathKey(canonicalizePosixPath(dbPath));
 }
 
 /**
- * Databases that opened cleanly on `appVersion` in this process whose
- * `<db>.compat.json` write failed. Kept in memory so `isDatabaseOpenedOnVersion`
- * and `dbCompatLevelOf` never treat a cleanly-opened syncing DB as "never opened
- * on this version" (which would allow Go back to rewind `cr-sqlite` `db_version`).
+ * Databases opened cleanly on `appVersion` in this process whose
+ * `<db>.compat.json` write failed. Kept in memory so in-process callers
+ * (`isDatabaseOpenedOnVersion`, `dbCompatLevelOf`) never treat a cleanly-opened
+ * syncing DB as "never opened on this version" (which would allow Go back to
+ * rewind `cr-sqlite` `db_version`). Durable `writeFileAtomic` + loud
+ * `logger.error` protect cross-process opens.
  */
 const failedCleanOpenRecords = new Map<string, { appVersion: string; level: number }>();
+
+export type RawDbCompatSnapshot =
+  | { kind: "present"; raw: string }
+  | { kind: "absent" }
+  | { kind: "unreadable" };
 
 export function dbCompatRecordPath(dbPath: string): string {
   return `${dbPath}.compat.json`;
 }
 
-/** Raw contents of `<db>.compat.json`, or `null` when absent. */
-export function readRawDbCompatRecord(dbPath: string): string | null {
+/** Captures `<db>.compat.json` before a restore swap without aborting on an unreadable existing file. */
+export function readRawDbCompatRecord(dbPath: string): RawDbCompatSnapshot {
   try {
-    return fs.readFileSync(dbCompatRecordPath(dbPath), "utf8");
+    return { kind: "present", raw: fs.readFileSync(dbCompatRecordPath(dbPath), "utf8") };
   } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return null;
-    throw error;
+    return (error as NodeJS.ErrnoException)?.code === "ENOENT"
+      ? { kind: "absent" }
+      : { kind: "unreadable" };
   }
 }
 
-/** Restores `<db>.compat.json` to an earlier snapshot (`null` removes it). */
-export function restoreRawDbCompatRecord(dbPath: string, raw: string | null, logger: Logger): boolean {
+/** Restores `<db>.compat.json` to an earlier snapshot. */
+export function restoreRawDbCompatRecord(
+  dbPath: string,
+  snapshot: RawDbCompatSnapshot,
+  logger: Logger,
+): boolean {
+  if (snapshot.kind === "unreadable") return true;
   const target = dbCompatRecordPath(dbPath);
-  if (raw === null) {
+  if (snapshot.kind === "absent") {
     try {
       fs.rmSync(target, { force: true });
       failedCleanOpenRecords.delete(compatKey(dbPath));
@@ -86,7 +100,7 @@ export function restoreRawDbCompatRecord(dbPath: string, raw: string | null, log
       return false;
     }
   }
-  const result = writeRawRecordFile(dbPath, raw, logger, { event: "db.compat_record_restore_failed" });
+  const result = writeRawRecordFile(dbPath, snapshot.raw, logger, { event: "db.compat_record_restore_failed" });
   if (result.ok) failedCleanOpenRecords.delete(compatKey(dbPath));
   return result.ok;
 }
@@ -202,22 +216,6 @@ export function writeDbCompatRecord(
   return null;
 }
 
-let tempFileSeq = 0;
-
-function writeDurableFile(filePath: string, payload: string, flags: "wx" | "w"): void {
-  const fd = fs.openSync(filePath, flags, 0o600);
-  try {
-    fs.writeFileSync(fd, payload, "utf8");
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
-  }
-}
-
-function isRetryableRenameCode(code: string | undefined): boolean {
-  return code === "EPERM" || code === "EACCES" || code === "EBUSY" || code === "EAGAIN";
-}
-
 function writeRawRecordFile(
   dbPath: string,
   payload: string,
@@ -229,25 +227,14 @@ function writeRawRecordFile(
     level?: number;
   },
 ): { ok: true } | { ok: false; error: unknown } {
-  // Written durably (fsync) to a unique temp file and renamed over the target,
-  // never delete-then-rename: between delete and rename the switch guard would
-  // read "no record" and take the level for 1. On Windows a rename onto a file
-  // another process has open fails briefly; it retries, and falls back to a
-  // direct durable write only when a stubborn handle blocks rename-replace.
+  // Uses `durableFile.writeFileAtomic` with `renameOnly: true`: best-effort
+  // fsync, unique temp path in `ABANDONED_TEMP_FILE_PATTERN`, Windows
+  // rename-retry (32 ms cap), and staged copy+rename fallback without ever
+  // unlinking or truncating the live target in place.
   const target = dbCompatRecordPath(dbPath);
-  const temporary = `${target}.${process.pid}.${++tempFileSeq}.tmp`;
   try {
-    writeDurableFile(temporary, payload, "wx");
-    try {
-      renameReplacing(temporary, target);
-    } catch (renameError) {
-      const code = (renameError as NodeJS.ErrnoException)?.code;
-      if (!isRetryableRenameCode(code) || !fs.existsSync(target)) throw renameError;
-      writeDurableFile(target, payload, "w");
-      try { fs.unlinkSync(temporary); } catch { /* best effort */ }
-    }
+    writeFileAtomic(target, payload, { fsync: true, mode: 0o600, renameOnly: true });
   } catch (error) {
-    try { fs.unlinkSync(temporary); } catch { /* best effort */ }
     logger.error(meta.event, {
       dbPath,
       ...(meta.appVersion !== undefined ? { appVersion: meta.appVersion } : {}),
@@ -273,21 +260,6 @@ function writeRecordFile(
     cleanOpen,
     level: record.level,
   });
-}
-
-const RENAME_ATTEMPTS = 8;
-
-function renameReplacing(from: string, to: string): void {
-  for (let attempt = 1; ; attempt += 1) {
-    try {
-      fs.renameSync(from, to);
-      return;
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException)?.code;
-      if (attempt >= RENAME_ATTEMPTS || !isRetryableRenameCode(code)) throw error;
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20 * attempt);
-    }
-  }
 }
 
 const SNAPSHOT_SUFFIX = ".bak";

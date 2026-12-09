@@ -51,7 +51,7 @@ export function createTrackFeedPolicy(args: {
    * Optional machine-level deny-list reader (e.g. `~/.ade/update-policy.json`).
    * Versions listed here are never offered by ordinary checks or track switches.
    */
-  readSkippedVersions?: (() => readonly string[]) | undefined;
+  readSkippedVersions?: () => readonly string[];
   logger: Logger;
 }) {
   const { updater, currentVersion, overrideFeedUrl, logger } = args;

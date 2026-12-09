@@ -129,20 +129,37 @@ export type ReleaseManifest = {
   syncProtocol: { version: number; minSupported: number } | null;
 };
 
+const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
 function finiteInteger(value: unknown): number | null {
   return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : null;
 }
 
+/** Normalizes a semver string to bare form (without leading `v`), or null when invalid. */
+export function bareSemverOrNull(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const normalized = value.trim().replace(/^v/i, "");
+  return SEMVER_RE.test(normalized) ? normalized : null;
+}
+
 /** Null when the value is not a usable manifest. */
 export function parseReleaseManifest(value: unknown): ReleaseManifest | null {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  const record = value as Record<string, unknown>;
-  const version = typeof record.version === "string" ? record.version.trim().replace(/^v/i, "") : "";
-  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) return null;
-  const tag = typeof record.tag === "string" && record.tag.trim() ? record.tag.trim() : `v${version}`;
-  const sync = record.syncProtocol && typeof record.syncProtocol === "object"
-    ? record.syncProtocol as Record<string, unknown>
-    : null;
+  const record = asRecord(value);
+  if (!record) return null;
+  const version = bareSemverOrNull(record.version);
+  if (!version) return null;
+  const tag = nonEmptyString(record.tag) ?? `v${version}`;
+  const sync = asRecord(record.syncProtocol);
   const syncVersion = finiteInteger(sync?.version);
   const syncMin = finiteInteger(sync?.minSupported);
   return {
@@ -167,7 +184,8 @@ export function parseReleaseManifest(value: unknown): ReleaseManifest | null {
  * so its compat level is unknown and its installer assets are unavailable.
  */
 export function isLegacyPreManifestRelease(version: string | null | undefined): boolean {
-  return updateTrackOfVersion(version) === "stable";
+  const bare = bareSemverOrNull(version);
+  return bare !== null && updateTrackOfVersion(bare) === "stable";
 }
 
 /**
@@ -205,30 +223,16 @@ export type UpdatePolicyRecord = {
   updatedAt?: string;
 };
 
-function bareSemverOrNull(value: unknown): string | null {
-  if (typeof value !== "string") return null;
-  const normalized = value.trim().replace(/^v/i, "");
-  return normalized || null;
-}
-
 function parseRecentInstall(value: unknown): UpdatePolicyRecentInstall | undefined {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
-  const record = value as Record<string, unknown>;
+  const record = asRecord(value);
+  if (!record) return undefined;
   const version = bareSemverOrNull(record.version);
   if (!version) return undefined;
   const fromVersion = record.fromVersion === null ? null : bareSemverOrNull(record.fromVersion) ?? undefined;
-  const installedAt = typeof record.installedAt === "string" && record.installedAt.trim()
-    ? record.installedAt.trim()
-    : undefined;
-  const source = typeof record.source === "string" && record.source.trim()
-    ? record.source.trim()
-    : undefined;
+  const installedAt = nonEmptyString(record.installedAt);
+  const source = nonEmptyString(record.source);
   const verified = typeof record.verified === "boolean" ? record.verified : undefined;
-  const verifiedAt = record.verifiedAt === null
-    ? null
-    : typeof record.verifiedAt === "string" && record.verifiedAt.trim()
-      ? record.verifiedAt.trim()
-      : undefined;
+  const verifiedAt = record.verifiedAt === null ? null : nonEmptyString(record.verifiedAt);
   return {
     version,
     ...(fromVersion !== undefined ? { fromVersion } : {}),
@@ -239,49 +243,44 @@ function parseRecentInstall(value: unknown): UpdatePolicyRecentInstall | undefin
   };
 }
 
+function parseSkippedEntry(item: unknown): SkippedVersionEntry | null {
+  if (typeof item === "string") {
+    const version = bareSemverOrNull(item);
+    return version ? { version, reason: "went_back", recordedAt: "" } : null;
+  }
+  const entry = asRecord(item);
+  if (!entry) return null;
+  const version = bareSemverOrNull(entry.version);
+  if (!version) return null;
+  const toVersion = bareSemverOrNull(entry.toVersion) ?? undefined;
+  return {
+    version,
+    reason: nonEmptyString(entry.reason) ?? "went_back",
+    recordedAt: nonEmptyString(entry.recordedAt) ?? "",
+    ...(toVersion ? { toVersion } : {}),
+  };
+}
+
 /**
  * Parses an untrusted JSON value into a normalized `UpdatePolicyRecord`.
  * Tolerates `v`-prefixed versions and plain string entries in `skippedVersions`.
  */
 export function parseUpdatePolicy(value: unknown): UpdatePolicyRecord {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return { schema: 1, skippedVersions: [] };
-  }
-  const record = value as Record<string, unknown>;
+  const record = asRecord(value);
+  if (!record) return { schema: 1, skippedVersions: [] };
   const rawSkipped = Array.isArray(record.skippedVersions) ? record.skippedVersions : [];
   const skippedVersions: SkippedVersionEntry[] = [];
   for (const item of rawSkipped) {
-    if (typeof item === "string") {
-      const version = bareSemverOrNull(item);
-      if (version && !skippedVersions.some((existing) => compareUpdateVersions(existing.version, version) === 0)) {
-        skippedVersions.push({ version, reason: "went_back", recordedAt: "" });
-      }
-      continue;
-    }
-    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-    const entry = item as Record<string, unknown>;
-    const version = bareSemverOrNull(entry.version);
-    if (!version) continue;
-    const reason = typeof entry.reason === "string" && entry.reason.trim() ? entry.reason.trim() : "went_back";
-    const recordedAt = typeof entry.recordedAt === "string" && entry.recordedAt.trim()
-      ? entry.recordedAt.trim()
-      : "";
-    const toVersion = bareSemverOrNull(entry.toVersion) ?? undefined;
-    if (!skippedVersions.some((existing) => compareUpdateVersions(existing.version, version) === 0)) {
-      skippedVersions.push({
-        version,
-        reason,
-        recordedAt,
-        ...(toVersion ? { toVersion } : {}),
-      });
+    const parsed = parseSkippedEntry(item);
+    if (!parsed) continue;
+    if (!skippedVersions.some((existing) => compareUpdateVersions(existing.version, parsed.version) === 0)) {
+      skippedVersions.push(parsed);
     }
   }
   const lastKnownGoodVersion = bareSemverOrNull(record.lastKnownGoodVersion) ?? undefined;
   const minCompatLevel = finiteInteger(record.minCompatLevel) ?? undefined;
   const recentlyInstalledUpdate = parseRecentInstall(record.recentlyInstalledUpdate);
-  const updatedAt = typeof record.updatedAt === "string" && record.updatedAt.trim()
-    ? record.updatedAt.trim()
-    : undefined;
+  const updatedAt = nonEmptyString(record.updatedAt);
   return {
     schema: 1,
     skippedVersions,
@@ -297,7 +296,7 @@ export function isVersionSkippedInPolicy(
   policy: Pick<UpdatePolicyRecord, "skippedVersions"> | null | undefined,
   version: string | null | undefined,
 ): boolean {
-  const candidate = version?.trim() || "";
+  const candidate = bareSemverOrNull(version);
   if (!candidate || !policy?.skippedVersions?.length) return false;
   return policy.skippedVersions.some((entry) => compareUpdateVersions(entry.version, candidate) === 0);
 }
@@ -307,8 +306,8 @@ export function upsertSkippedVersionInPolicy(
   policy: UpdatePolicyRecord,
   entry: SkippedVersionEntry,
   options: {
-    lastKnownGoodVersion?: string | null;
-    minCompatLevel?: number | null;
+    lastKnownGoodVersion?: string;
+    minCompatLevel?: number;
     updatedAt?: string;
   } = {},
 ): UpdatePolicyRecord {
@@ -327,7 +326,7 @@ export function upsertSkippedVersionInPolicy(
     ? (bareSemverOrNull(options.lastKnownGoodVersion) ?? undefined)
     : policy.lastKnownGoodVersion;
   const minCompatLevel = options.minCompatLevel !== undefined
-    ? (options.minCompatLevel != null && Number.isInteger(options.minCompatLevel) && options.minCompatLevel >= 1
+    ? (Number.isInteger(options.minCompatLevel) && options.minCompatLevel >= 1
       ? options.minCompatLevel
       : undefined)
     : policy.minCompatLevel;
