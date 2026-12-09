@@ -5529,11 +5529,11 @@ export type AgentChatRuntimeMode = "interactive" | "print";
  * only: ACP carries no cut point, so "Fork from here" on Kimi replays the kept
  * turns instead.
  *
- * The other ACP providers (qwen, grok, devin, antigravity) are absent: they
- * advertise no `session/fork`, so a fork from one of them replays the
- * transcript.
+ * The other ACP providers (qwen, grok, devin) are absent: they advertise no
+ * `session/fork`, so a fork from one of them replays the transcript.
+ * Antigravity advertises `sessionCapabilities.fork` since 1.5.23.
  */
-export const HANDOFF_FORK_PROVIDERS = ["claude", "codex", "opencode", "droid", "copilot", "cursor", "muse", "pi", "kimi"] as const;
+export const HANDOFF_FORK_PROVIDERS = ["claude", "codex", "opencode", "droid", "copilot", "cursor", "muse", "pi", "kimi", "antigravity"] as const;
 
 export function providerSupportsHandoffFork(provider: AgentChatProvider | null | undefined): boolean {
   return provider != null && (HANDOFF_FORK_PROVIDERS as readonly string[]).includes(provider);

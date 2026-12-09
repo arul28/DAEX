@@ -21,6 +21,7 @@ import {
   antigravityConversationFile,
   readAntigravityConversationMeta,
   readAntigravityStepsBeforeAsync,
+  readAntigravitySwarmRoster,
   type AntigravityStep,
 } from "./antigravitySessionLog";
 
@@ -158,10 +159,16 @@ export async function readAntigravitySubagentTranscript(
   childId: string,
   cliDir?: string,
   signal?: AbortSignal,
+  parentSessionId?: string | null,
 ): Promise<AgentChatSubagentTranscriptMessage[]> {
   const file = antigravityConversationFile(childId, cliDir);
   if (!file) return [];
-  if (readAntigravityConversationMeta(file)?.isSubagent !== true) return [];
+  const isClassicSubagent = readAntigravityConversationMeta(file)?.isSubagent === true;
+  const trimmedParentId = parentSessionId?.trim() || "";
+  const isSwarmWorker = !isClassicSubagent
+    && trimmedParentId !== ""
+    && (readAntigravitySwarmRoster(trimmedParentId, cliDir)?.members.some((m) => m.conversationId === childId) ?? false);
+  if (!isClassicSubagent && !isSwarmWorker) return [];
   const read = await readAntigravityStepsBeforeAsync(file, null, TRANSCRIPT_STEP_LIMIT, TRANSCRIPT_MAX_BYTES, signal);
   if (!read || signal?.aborted) return [];
   const steps = read.rows.map((entry) => entry.step).reverse();
@@ -180,7 +187,7 @@ export async function readAntigravitySubagentTranscript(
   return rows;
 }
 
-export const antigravityStoredSubagentTranscript: AcpStoredSubagentTranscript = async ({ subagentId, signal }) => {
+export const antigravityStoredSubagentTranscript: AcpStoredSubagentTranscript = async ({ subagentId, parentSessionId, signal }) => {
   if (signal?.aborted) return [];
-  return readAntigravitySubagentTranscript(subagentId, undefined, signal);
+  return readAntigravitySubagentTranscript(subagentId, undefined, signal, parentSessionId);
 };

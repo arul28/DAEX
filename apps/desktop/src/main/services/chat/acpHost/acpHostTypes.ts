@@ -33,6 +33,7 @@ import type {
   AcpSessionConfigOption,
   AcpSessionId,
   AcpSessionUpdate,
+  AcpToolCallUpdate,
   AcpUsageUpdate,
 } from "./acpProtocolTypes";
 import type { AcpProviderId } from "../../../../shared/acpProviderMetadata";
@@ -693,6 +694,8 @@ export type AcpSubagentTranscript = (args: {
  */
 export type AcpStoredSubagentTranscript = (args: {
   subagentId: string;
+  /** Parent ACP session id when known (lets Antigravity verify swarm workers via `members.json`). */
+  parentSessionId?: string | null;
   signal?: AbortSignal;
 }) => Promise<AgentChatSubagentTranscriptMessage[]>;
 
@@ -821,6 +824,24 @@ export type AcpDialectBase = {
    * does not keep it) instead of the first user turn.
    */
   readonly systemPromptMeta?: (append: string) => Record<string, unknown>;
+
+  /**
+   * The `_meta` that opts specific client MCP servers into eager tool loading
+   * (e.g. Antigravity 1.5.26+ `_meta.antigravity.eagerMcpServers`, where client
+   * MCP servers default to lazy `call_mcp_tool` loading). Merged with
+   * `systemPromptMeta` on `session/new`, `session/resume`, and `session/load`.
+   */
+  readonly eagerMcpServersMeta?: (serverNames: readonly string[]) => Record<string, unknown>;
+
+  /**
+   * Optional dialect hook to extract a human-readable escalation/reviewer
+   * reason from a permission request's vendor `_meta` (e.g. Antigravity
+   * 1.5.25+ `_meta.antigravity.autoReview`).
+   */
+  readonly permissionDecisionReason?: (pending: {
+    meta?: Readonly<Record<string, unknown>>;
+    toolCall: AcpToolCallUpdate;
+  }) => { reason: string; metadata?: Record<string, unknown> } | null;
 
   /**
    * How this agent loads extra skill folders for one session, for DAEX's
