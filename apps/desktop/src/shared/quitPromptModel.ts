@@ -68,6 +68,13 @@ function updateOnQuitSentence(request: QuitPromptRequest): string {
     : ` ${BRAND.NAME} ${update.version} is downloaded. It installs later, when no agent is running, so quitting doesn't stop them.`;
 }
 
+function unsavedEditorsSentence(request: QuitPromptRequest): string {
+  const unsaved = request.unsavedEditors ?? 0;
+  if (unsaved <= 0) return "";
+  const action = request.relaunch ? "Restarting" : "Quitting";
+  return ` You have ${pluralCount(unsaved, "unsaved file")}. ${action} will discard unsaved edits.`;
+}
+
 /**
  * The quit confirmation: words and buttons, shared by ADE's dialog and the
  * native box main falls back to. The one difference is `canRepair`: false for
@@ -78,6 +85,7 @@ export function quitPromptModel(request: QuitPromptRequest, options: { canRepair
   const verb = request.relaunch ? "Restart" : "Quit";
   const count = request.runningAgents;
   const owned = request.appOwnedService;
+  const unsaved = request.unsavedEditors ?? 0;
   if (owned) {
     const stopping = request.relaunch ? "restarting" : "quitting";
     const stops = count == null
@@ -92,7 +100,7 @@ export function quitPromptModel(request: QuitPromptRequest, options: { canRepair
     return {
       title: `${BRAND.NAME}'s background service isn't running`,
       // Unknown is treated as "something is running": the fix that keeps agents is the safe advice.
-      description: `${stops} ${appOwnedFix(owned.repair, count ?? 1, options.canRepair)}${updateOnQuitSentence(request)}`,
+      description: `${stops} ${appOwnedFix(owned.repair, count ?? 1, options.canRepair)}${unsavedEditorsSentence(request)}${updateOnQuitSentence(request)}`,
       tone: "warning",
       dontAskAgainLabel: null,
       actions: [
@@ -105,6 +113,18 @@ export function quitPromptModel(request: QuitPromptRequest, options: { canRepair
   let description = `Your agents keep running in the background. Open ${BRAND.NAME} any time to check on them.`;
   if (count != null && count > 0) description = `${agentsAre(count)} working and will keep going in the background.`;
   else if (request.relaunch) description = `Your agents keep running in the background while ${BRAND.NAME} restarts.`;
+  if (unsaved > 0) {
+    return {
+      title: `${verb} ${BRAND.NAME} with unsaved changes?`,
+      description: `${unsavedEditorsSentence(request).trimStart()} ${description}${updateOnQuitSentence(request)}`,
+      tone: "warning",
+      dontAskAgainLabel: null,
+      actions: [
+        { choice: "keep", label: `Keep ${BRAND.NAME} open`, primary: true },
+        { choice: "quit", label: `${verb} anyway` },
+      ],
+    };
+  }
   return {
     title: `${verb} ${BRAND.NAME}?`,
     description: `${description}${updateOnQuitSentence(request)}`,

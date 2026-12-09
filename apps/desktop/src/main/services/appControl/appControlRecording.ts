@@ -884,6 +884,13 @@ export function createAppControlRecording(deps: AppControlRecordingDeps) {
       return recordings.get(laneId)?.running === true;
     },
 
+    hasActiveRecording(): boolean {
+      for (const status of recordings.values()) {
+        if (status.running) return true;
+      }
+      return false;
+    },
+
     /** Feeds a screencast frame to the lane's recording, when one is running on that engine. */
     noteFrame(laneId: string, frame: AppControlScreencastFrame): void {
       const backend = screencastBackends.get(laneId);

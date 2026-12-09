@@ -92,6 +92,18 @@ class GlobalVoiceRecorder {
   private startGeneration = 0;
   private readonly errorListeners = new Set<ErrorListener>();
   private readonly insertedListeners = new Set<InsertedListener>();
+  private lastReportedActive = false;
+
+  private reportDictationActiveToMain(active: boolean): void {
+    if (this.lastReportedActive === active) return;
+    this.lastReportedActive = active;
+    if (typeof window === "undefined") return;
+    try {
+      window.ade?.app?.reportVoiceDictationActive?.(active);
+    } catch {
+      // Best-effort sync to main; tests or web renderer may lack the preload bridge.
+    }
+  }
 
   /**
    * Fires once the cleaned transcript went into a composer, with that
@@ -154,6 +166,7 @@ class GlobalVoiceRecorder {
     // Optimistic: open the pill immediately, BEFORE getUserMedia resolves. If
     // permission is denied / capture fails below we reset the session to idle.
     store.setDictationPhase("recording");
+    this.reportDictationActiveToMain(true);
 
     try {
       // On macOS, Electron hands back a silent (all-zero) track instead of
@@ -166,6 +179,7 @@ class GlobalVoiceRecorder {
         if (access.status !== "granted") {
           this.teardown();
           rootAppStoreApi.getState().resetDictationSession();
+          this.reportDictationActiveToMain(false);
           this.emitError(
             access.status === "denied" || access.status === "restricted"
               ? "mic_denied"
@@ -229,6 +243,7 @@ class GlobalVoiceRecorder {
       if (this.startGeneration !== generation) return;
       this.teardown();
       rootAppStoreApi.getState().resetDictationSession();
+      this.reportDictationActiveToMain(false);
       const denied = error instanceof DOMException && error.name === "NotAllowedError";
       this.emitError(denied ? "mic_denied" : "mic_unavailable");
     } finally {
@@ -243,6 +258,7 @@ class GlobalVoiceRecorder {
     this.chunks = [];
     this.elapsed = 0;
     rootAppStoreApi.getState().resetDictationSession();
+    this.reportDictationActiveToMain(false);
   }
 
   private isActiveStart(generation: number): boolean {
@@ -270,6 +286,7 @@ class GlobalVoiceRecorder {
     if (totalLength === 0) {
       this.chunks = [];
       rootAppStoreApi.getState().resetDictationSession();
+      this.reportDictationActiveToMain(false);
       this.emitError("no_audio");
       return;
     }
@@ -332,6 +349,7 @@ class GlobalVoiceRecorder {
       this.emitError(match ? match[1] : "transcribe_failed");
     } finally {
       rootAppStoreApi.getState().resetDictationSession();
+      this.reportDictationActiveToMain(false);
     }
   }
 

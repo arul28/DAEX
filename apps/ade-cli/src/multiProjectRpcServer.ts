@@ -469,7 +469,7 @@ export type MultiProjectRpcHandlerOptions = {
   personalChatScope?: Pick<
     PersonalChatScope,
     "capabilities" | "call" | "streamEvents" | "dispose"
-  > & Partial<Pick<PersonalChatScope, "activitySummary" | "updateImpact" | "subscribeEvents" | "providerAccountsCall" | "credentialsCall" | "presetsCall" | "runtimeForDelivery">>;
+  > & Partial<Pick<PersonalChatScope, "activitySummary" | "bootedRuntime" | "updateImpact" | "subscribeEvents" | "providerAccountsCall" | "credentialsCall" | "presetsCall" | "runtimeForDelivery">>;
   /** Profile of the outer runtime, used to trust the sole embedded host. */
   runtimeProfile?: "full" | "chat" | "embedded";
   /**
@@ -587,6 +587,11 @@ export type MultiProjectRpcHandlerOptions = {
    */
   readContinueAfterRestart?: () => boolean;
   /**
+   * Epoch ms of the most recent remote human interaction (phone/web/paired peer
+   * command, typing, or file write) received by this brain, or null.
+   */
+  readLastRemoteInteractionAtMs?: () => number | null;
+  /**
    * Backs `machine.reportPowerTransition`: the desktop's OS-level pre-suspend
    * beat, forwarded into the brain.
    *
@@ -670,8 +675,9 @@ async function mapBootedProjectRuntimes<T>(
 const SCOUTS_ACTIVITY_READ_MS = 1_000;
 
 export async function readMachineRuntimeActivitySummary(args: BootedRuntimeSources & {
-  personalChatScope: Partial<Pick<PersonalChatScope, "activitySummary">>;
+  personalChatScope: Partial<Pick<PersonalChatScope, "activitySummary" | "bootedRuntime">>;
   botsScope?: { bootedRuntime(): Promise<AdeRuntime | null> } | null;
+  readLastRemoteInteractionAtMs?: () => number | null;
 }): Promise<RuntimeActivitySummary> {
   // A scouts scope still starting has no turns yet: never wait on its startup
   // (it can queue behind a Git read), or the project reads below wait with it.
@@ -689,11 +695,39 @@ export async function readMachineRuntimeActivitySummary(args: BootedRuntimeSourc
     (total, part) => total + (part.activeAgentCliSessions ?? 0),
     0,
   );
+  const laneSetups = parts.reduce((total, part) => total + (part.laneSetups ?? 0), 0);
+  const watchedTerminals = parts.reduce((total, part) => total + (part.watchedTerminals ?? 0), 0);
+  const activePrWatches = parts.reduce((total, part) => total + (part.activePrWatches ?? 0), 0);
+  const lastRemoteInteractionAtMs = args.readLastRemoteInteractionAtMs?.() ?? null;
+  const nextScheduledWakeAtMs = await withTimeout(
+    readMachineNextScheduledWakeAt({
+      projectRegistry: args.projectRegistry,
+      scopeRegistry: args.scopeRegistry,
+      personalChatScope: args.personalChatScope,
+      botsScope: args.botsScope,
+      minAt: Date.now() - 10 * 60_000,
+    }).catch(() => null),
+    SCOUTS_ACTIVITY_READ_MS,
+  );
   return {
-    idle: activeAgentTurns === 0 && activeWorkSessions === 0,
+    idle:
+      activeAgentTurns === 0
+      && activeWorkSessions === 0
+      && laneSetups === 0
+      && watchedTerminals === 0
+      && activePrWatches === 0,
     activeAgentTurns,
     activeWorkSessions,
     ...(activeAgentCliSessions > 0 ? { activeAgentCliSessions } : {}),
+    ...(laneSetups > 0 ? { laneSetups } : {}),
+    ...(watchedTerminals > 0 ? { watchedTerminals } : {}),
+    ...(activePrWatches > 0 ? { activePrWatches } : {}),
+    ...(typeof lastRemoteInteractionAtMs === "number" && Number.isFinite(lastRemoteInteractionAtMs)
+      ? { lastRemoteInteractionAtMs }
+      : {}),
+    ...(typeof nextScheduledWakeAtMs === "number" && Number.isFinite(nextScheduledWakeAtMs)
+      ? { nextScheduledWakeAtMs }
+      : {}),
   };
 }
 
@@ -5310,6 +5344,7 @@ export function createMultiProjectRpcRequestHandler(
         scopeRegistry,
         personalChatScope,
         botsScope: options.botsScopeRuntime,
+        readLastRemoteInteractionAtMs: options.readLastRemoteInteractionAtMs,
       });
     }
 

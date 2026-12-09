@@ -63,6 +63,11 @@ import { createTrackFeedPolicy } from "./updateTrackFeed";
 import type { LatestByTrackReader } from "../../../shared/latestByTrack";
 import type { UpdateTrackSwitchResult } from "../../../shared/types";
 import { InstallOnQuitDeferredError } from "./installOnQuit";
+import {
+  createTrueIdleGate,
+  type IdleBlocker,
+  type PowerSuspendResumeSource,
+} from "./trueIdleGate";
 import { updateBlockCause } from "../../../shared/updateBlock";
 import { RUNTIME_SERVICE_INSTALL_LOCK_WAIT_MS } from "../../../../../ade-cli/src/serviceManager/runtimeServiceBudgets";
 import { BRAND } from "../../../shared/brand";
@@ -337,6 +342,23 @@ type CreateAutoUpdateServiceArgs = {
   relaunchApp?: () => Promise<boolean>;
   forceQuit?: (args: { blockedPhase: string; blockedMs: number }) => void;
   getRuntimeActivitySummary?: () => Promise<{ idle: boolean }>;
+  /** Pluggable blockers evaluated by `TrueIdleGate` when `onlyWhenIdle` is on. */
+  idleBlockers?: readonly IdleBlocker[];
+  /**
+   * Safety blockers (e.g. unsaved editors, active voice dictation) that prevent
+   * automatic installation even when `onlyWhenIdle` is off so unsaved work is
+   * never silently wiped.
+   */
+  criticalAutoApplyBlockers?: readonly IdleBlocker[];
+  /** OS keyboard/mouse user-activity probe (`true` = active, `false` = idle/locked, `null` = unknown). */
+  osUserActiveProvider?: () => boolean | null;
+  /** OS keyboard/mouse idle seconds provider (e.g. `powerMonitor.getSystemIdleTime`). */
+  osIdleSecondsProvider?: () => number | null;
+  minOsIdleSeconds?: number;
+  /** System suspend/resume source (`powerMonitor`) that resets idle tracking on sleep/wake. */
+  suspendResumeSource?: PowerSuspendResumeSource | null;
+  /** Override for sleep-gap detection between polls (`null` disables). */
+  maxIdleTickGapMs?: number | null;
   productAnalyticsService?: Pick<ProductAnalyticsService, "captureInternal">;
   /**
    * The Windows installer's report of what held the install folder's files
@@ -778,6 +800,13 @@ export function createAutoUpdateService({
   relaunchApp,
   forceQuit,
   getRuntimeActivitySummary,
+  idleBlockers,
+  criticalAutoApplyBlockers,
+  osUserActiveProvider,
+  osIdleSecondsProvider,
+  minOsIdleSeconds,
+  suspendResumeSource,
+  maxIdleTickGapMs,
   productAnalyticsService,
   now = () => new Date().toISOString(),
   nowMs = () => Date.now(),
@@ -1065,7 +1094,6 @@ export function createAutoUpdateService({
   let detachNativeStagingListener: (() => void) | null = null;
   let autoApplyScheduleTimer: ReturnType<typeof setTimeout> | null = null;
   let autoApplyDeadlineTimer: ReturnType<typeof setTimeout> | null = null;
-  let idleSinceMs: number | null = null;
   let installQuitArmed = false;
   let backgroundInstallInProgress = false;
   /** Cancels whatever `onInstallHandoff` put on screen for the armed install. */
@@ -2054,10 +2082,66 @@ export function createAutoUpdateService({
     }
   }
 
+  const runtimeActivityBlocker: IdleBlocker | null = getRuntimeActivitySummary
+    ? {
+        id: "runtime_activity",
+        async check() {
+          const activity = await getRuntimeActivitySummary();
+          return activity.idle
+            ? { blocked: false }
+            : { blocked: true, reason: "runtime_busy" };
+        },
+      }
+    : null;
+  const criticalBlockersList: readonly IdleBlocker[] = criticalAutoApplyBlockers ?? [];
+  const allIdleBlockers: IdleBlocker[] = [
+    ...criticalBlockersList,
+    ...(idleBlockers ?? []),
+    ...(runtimeActivityBlocker ? [runtimeActivityBlocker] : []),
+  ];
+  const hasIdleGateSignal = Boolean(
+    allIdleBlockers.length > 0
+    || osUserActiveProvider
+    || osIdleSecondsProvider,
+  );
+  const trueIdleGate = createTrueIdleGate({
+    idleThresholdMs: autoApplyIdleMs,
+    nowMs,
+    osUserActiveProvider,
+    osIdleSecondsProvider,
+    minOsIdleSeconds,
+    suspendResumeSource,
+    maxTickGapMs: maxIdleTickGapMs === undefined
+      ? Math.max(60_000, activityCheckMs * 6, autoApplyCountdownMs * 2)
+      : maxIdleTickGapMs,
+    blockers: allIdleBlockers,
+    onSuspendOrResume: (event) => {
+      clearAutoApplySchedule();
+      clearPendingAutoApply();
+      logger.info("autoUpdate.auto_apply_reset_on_power_event", { event });
+      if (event === "resume") {
+        scheduleAutoApply(activityCheckMs);
+      }
+    },
+  });
+
+  async function isBlockedByCriticalSafety(): Promise<boolean> {
+    if (criticalBlockersList.length === 0) return false;
+    for (const blocker of criticalBlockersList) {
+      try {
+        const result = await blocker.check();
+        if (result.blocked) return true;
+      } catch {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function resetAutoApplyTracking(clearPending: boolean): void {
     clearAutoApplySchedule();
     clearAutoApplyDeadline();
-    idleSinceMs = null;
+    trueIdleGate.reset();
     if (clearPending && snapshot.autoApplyPending) {
       patchSnapshot({ autoApplyPending: null });
     }
@@ -2068,7 +2152,7 @@ export function createAutoUpdateService({
       !autoApplyEnabled
       || !autoUpdatePreferences.automaticInstall
       || !autoUpdatePreferences.onlyWhenIdle
-      || !getRuntimeActivitySummary
+      || !hasIdleGateSignal
       || snapshot.status !== "ready"
       || quitAndInstallPromise != null
       || installQuitArmed
@@ -2109,26 +2193,43 @@ export function createAutoUpdateService({
     }
     autoApplyScheduleTimer = setTimeout(() => {
       autoApplyScheduleTimer = null;
-      if (
-        !autoApplyEnabled
-        || !autoUpdatePreferences.automaticInstall
-        || autoUpdatePreferences.onlyWhenIdle
-        || snapshot.status !== "ready"
-        || quitAndInstallPromise != null
-        || installQuitArmed
-      ) {
-        return;
-      }
-      const suppressedUntil = snapshot.autoApplySuppressedUntil;
-      const currentMs = nowMs();
-      if (suppressedUntil != null && suppressedUntil > currentMs) {
-        scheduleAutoApply(suppressedUntil - currentMs);
-        return;
-      }
-      if (suppressedUntil != null) {
-        patchSnapshot({ autoApplySuppressedUntil: null });
-      }
-      armAutoApplyCountdown();
+      const run = async (): Promise<void> => {
+        if (
+          !autoApplyEnabled
+          || !autoUpdatePreferences.automaticInstall
+          || autoUpdatePreferences.onlyWhenIdle
+          || snapshot.status !== "ready"
+          || quitAndInstallPromise != null
+          || installQuitArmed
+        ) {
+          return;
+        }
+        const suppressedUntil = snapshot.autoApplySuppressedUntil;
+        const currentMs = nowMs();
+        if (suppressedUntil != null && suppressedUntil > currentMs) {
+          scheduleAutoApply(suppressedUntil - currentMs);
+          return;
+        }
+        if (suppressedUntil != null) {
+          patchSnapshot({ autoApplySuppressedUntil: null });
+        }
+        if (await isBlockedByCriticalSafety()) {
+          scheduleAutoApply(activityCheckMs);
+          return;
+        }
+        if (
+          !autoApplyEnabled
+          || !autoUpdatePreferences.automaticInstall
+          || autoUpdatePreferences.onlyWhenIdle
+          || snapshot.status !== "ready"
+          || quitAndInstallPromise != null
+          || installQuitArmed
+        ) {
+          return;
+        }
+        armAutoApplyCountdown();
+      };
+      void run();
     }, Math.max(0, delayMs));
     autoApplyScheduleTimer.unref?.();
   }
@@ -2158,9 +2259,9 @@ export function createAutoUpdateService({
       return;
     }
     try {
-      const activity = autoUpdatePreferences.onlyWhenIdle
-        ? await getRuntimeActivitySummary?.()
-        : { idle: true };
+      const canInstall = autoUpdatePreferences.onlyWhenIdle
+        ? (await trueIdleGate.evaluate()).ready
+        : !(await isBlockedByCriticalSafety());
       if (
         !autoApplyEnabled
         || !autoUpdatePreferences.automaticInstall
@@ -2170,8 +2271,8 @@ export function createAutoUpdateService({
       ) {
         return;
       }
-      if (!activity?.idle) {
-        idleSinceMs = null;
+      if (!canInstall) {
+        trueIdleGate.reset();
         clearPendingAutoApply();
         scheduleAutoApply(activityCheckMs);
         return;
@@ -2187,7 +2288,7 @@ export function createAutoUpdateService({
         surface: "desktop",
       });
     } catch (error) {
-      idleSinceMs = null;
+      trueIdleGate.reset();
       clearPendingAutoApply();
       logger.warn("autoUpdate.deadline_activity_check_failed", {
         message: formatErrorMessage(error),
@@ -2202,7 +2303,7 @@ export function createAutoUpdateService({
       || !autoApplyEnabled
       || !autoUpdatePreferences.automaticInstall
       || !autoUpdatePreferences.onlyWhenIdle
-      || !getRuntimeActivitySummary
+      || !hasIdleGateSignal
       || snapshot.status !== "ready"
       || quitAndInstallPromise != null
       || installQuitArmed
@@ -2212,7 +2313,7 @@ export function createAutoUpdateService({
     const currentMs = nowMs();
     const suppressedUntil = snapshot.autoApplySuppressedUntil;
     if (suppressedUntil != null && suppressedUntil > currentMs) {
-      idleSinceMs = null;
+      trueIdleGate.reset();
       clearPendingAutoApply();
       scheduleAutoApply(suppressedUntil - currentMs);
       return;
@@ -2223,7 +2324,7 @@ export function createAutoUpdateService({
 
     activityCheckInProgress = true;
     try {
-      const activity = await getRuntimeActivitySummary();
+      const evaluation = await trueIdleGate.evaluate();
       if (
         !autoApplyEnabled
         || !autoUpdatePreferences.automaticInstall
@@ -2234,21 +2335,29 @@ export function createAutoUpdateService({
       ) {
         return;
       }
+      if (evaluation.error !== undefined) {
+        clearPendingAutoApply();
+        if (!activityCheckFailed) {
+          activityCheckFailed = true;
+          logger.warn("autoUpdate.activity_check_failed", {
+            blocker: evaluation.blockedBy,
+            message: formatErrorMessage(evaluation.error),
+          });
+        }
+        return;
+      }
       if (activityCheckFailed) {
         activityCheckFailed = false;
         logger.info("autoUpdate.activity_check_recovered");
       }
-      if (!activity.idle) {
-        idleSinceMs = null;
+      if (!evaluation.idleNow) {
         clearPendingAutoApply();
         return;
       }
-      const checkedAt = nowMs();
-      idleSinceMs ??= checkedAt;
-      if (snapshot.autoApplyPending || checkedAt - idleSinceMs < autoApplyIdleMs) return;
-      armAutoApplyCountdown(checkedAt + autoApplyCountdownMs);
+      if (snapshot.autoApplyPending || !evaluation.ready) return;
+      armAutoApplyCountdown(nowMs() + autoApplyCountdownMs);
     } catch (error) {
-      idleSinceMs = null;
+      trueIdleGate.reset();
       clearPendingAutoApply();
       if (!activityCheckFailed) {
         activityCheckFailed = true;
@@ -3180,6 +3289,7 @@ export function createAutoUpdateService({
       clearQuitDeadline();
       clearAutoApplySchedule();
       clearAutoApplyDeadline();
+      trueIdleGate.dispose();
       downloadWatchdog?.stop();
       downloadWatchdog = null;
       listeners.clear();

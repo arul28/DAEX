@@ -1588,6 +1588,10 @@ declare global {
         ) => void;
         /** This window's memory snapshot (`renderer/lib/rendererMemorySnapshot.ts`). */
         reportRendererMemory?: (snapshot: RendererMemorySnapshot) => void;
+        /** Number of unsaved Monaco editor buffers open in this window. */
+        reportDirtyBufferCount?: (count: number) => void;
+        /** Whether live voice dictation capture/transcription is active in this window. */
+        reportVoiceDictationActive?: (active: boolean) => void;
       };
       /**
        * One copy's storage (Settings › Disk space): `pin` names the

@@ -16,7 +16,7 @@ import { createLocalPasswordsAccess, registerBrowserTabPasswordsIpc } from "./se
 import { createMessagesIntegrationService } from "./services/messagesIntegration/messagesIntegrationService";
 import { readMessagesInWorker, sendMessage, terminateMessagesReadWorkers } from "./services/messages";
 import { startMachineWipeWatch } from "./services/account/machineWipeDesktop";
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Notification, powerSaveBlocker, protocol, safeStorage, screen, session, type WebContents, type WebPreferences } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Notification, powerMonitor, powerSaveBlocker, protocol, safeStorage, screen, session, type WebContents, type WebPreferences } from "electron";
 import { initMainSentry, isMainSentryStarted } from "./sentry/initMain";
 import { reportsAsPackagedRelease } from "./sentry/releaseBuild";
 import {
@@ -549,6 +549,12 @@ import {
   startCrossChannelSyncHostConflictCheck,
 } from "./services/sync/packagedSyncHostLaunchGate";
 import { createAutoUpdateService, shouldShowInstalledNotice, WINDOWS_PREPARE_WATCHDOG_MS } from "./services/updates/autoUpdateService";
+import {
+  createRecentInteractionBlocker,
+  createUpcomingScheduleBlocker,
+  type PowerSuspendResumeSource,
+} from "./services/updates/trueIdleGate";
+import { createUserActivityProbe } from "./services/attention/userActivityProbe";
 import { createLatestByTrackReader } from "../shared/latestByTrack";
 import { fetchAdeLatestRelease } from "./services/github/adeReleaseFeed";
 import { fetchReleaseManifestJson } from "../../../ade-cli/src/lib/releaseAssets";
@@ -2937,6 +2943,42 @@ app.whenReady().then(async () => {
     const reveal = pendingWindowRevealByWebContentsId.get(event.sender.id);
     if (reveal) reveal();
   });
+  // Unsaved Monaco editor counts & live voice dictation reported by each
+  // renderer window so `TrueIdleGate`, `quitPrompt`, and `updateImpactProbe`
+  // never silently discard unsaved files or drop an active recording.
+  const dirtyBufferCountByWebContents = new Map<number, number>();
+  const voiceDictationActiveByWebContents = new Map<number, boolean>();
+  const watchedActivityWebContents = new Set<number>();
+  const forgetRendererActivityState = (webContentsId: number): void => {
+    dirtyBufferCountByWebContents.delete(webContentsId);
+    voiceDictationActiveByWebContents.delete(webContentsId);
+    watchedActivityWebContents.delete(webContentsId);
+  };
+  const watchRendererActivitySender = (sender: WebContents): void => {
+    const wcId = sender.id;
+    if (watchedActivityWebContents.has(wcId) || sender.isDestroyed()) return;
+    watchedActivityWebContents.add(wcId);
+    sender.once("destroyed", () => forgetRendererActivityState(wcId));
+  };
+  const getTotalDirtyBufferCount = (): number => {
+    let total = 0;
+    for (const count of dirtyBufferCountByWebContents.values()) total += count;
+    return total;
+  };
+  const hasActiveVoiceDictation = (): boolean => voiceDictationActiveByWebContents.size > 0;
+  ipcMain.on(IPC.appReportDirtyBufferCount, (event, rawCount: unknown) => {
+    if (!isTrustedAdeRendererSender(event)) return;
+    watchRendererActivitySender(event.sender);
+    const count = typeof rawCount === "number" && Number.isFinite(rawCount) ? Math.max(0, Math.floor(rawCount)) : 0;
+    if (count > 0) dirtyBufferCountByWebContents.set(event.sender.id, count);
+    else dirtyBufferCountByWebContents.delete(event.sender.id);
+  });
+  ipcMain.on(IPC.appReportVoiceDictationActive, (event, rawActive: unknown) => {
+    if (!isTrustedAdeRendererSender(event)) return;
+    watchRendererActivitySender(event.sender);
+    if (rawActive === true) voiceDictationActiveByWebContents.set(event.sender.id, true);
+    else voiceDictationActiveByWebContents.delete(event.sender.id);
+  });
   const windowProjectTabRoots = new Map<number, Set<string>>();
   /**
    * Every local project root this window has actually opened during this
@@ -4200,6 +4242,16 @@ app.whenReady().then(async () => {
       resumeRequested,
       closeAfterInstall,
     });
+    // Flush debounced composer drafts before native updater teardown destroys windows.
+    await saveWindowDraftsBeforeQuit(
+      [...adeWindows(), ...BrowserWindow.getAllWindows().filter(isQuickPromptWindow)],
+      (event, meta) => logMachineEvent("warn", event, meta),
+    );
+    try {
+      session.defaultSession.flushStorageData();
+    } catch {
+      // Best-effort flush before native update handoff.
+    }
     // Windows are still open here. The quit that follows closes them, and each
     // closed handler would otherwise save an empty tab list over this snapshot.
     persistUpdateWorkspace();
@@ -4290,6 +4342,38 @@ app.whenReady().then(async () => {
   // The "ADE could not start" window. Built right after the update service,
   // which its "Go back" drives; the install hook below reads it then.
   let startupRecovery: StartupRecovery | null = null;
+  const updaterPowerSuspendResumeSource: PowerSuspendResumeSource = {
+    onSuspend: (listener) => {
+      powerMonitor.on("suspend", listener);
+      return () => {
+        powerMonitor.removeListener("suspend", listener);
+      };
+    },
+    onResume: (listener) => {
+      powerMonitor.on("resume", listener);
+      return () => {
+        powerMonitor.removeListener("resume", listener);
+      };
+    },
+  };
+  const updaterUserActivityProbe = createUserActivityProbe({ powerMonitor });
+  let cachedAutoUpdateActivity: { fetchedAtMs: number; summary: Awaited<ReturnType<typeof localRuntimePool.activitySummary>> } | null = null;
+  const readActivitySummaryForAutoUpdate = async () => {
+    const now = Date.now();
+    if (cachedAutoUpdateActivity && now - cachedAutoUpdateActivity.fetchedAtMs < 1_000) {
+      return cachedAutoUpdateActivity.summary;
+    }
+    cachedAutoUpdateActivity = null;
+    const summary = await localRuntimePool.activitySummary();
+    cachedAutoUpdateActivity = { fetchedAtMs: Date.now(), summary };
+    return summary;
+  };
+  const hasActiveAppControlRecording = (): boolean => {
+    for (const ctx of projectContexts.values()) {
+      if (ctx.appControlService?.hasActiveRecording?.()) return true;
+    }
+    return false;
+  };
   const autoUpdateService = createAutoUpdateService({
     prepareWatchdogMs: process.platform === "win32" ? WINDOWS_PREPARE_WATCHDOG_MS : undefined,
     logger: updateLogger,
@@ -4366,10 +4450,59 @@ app.whenReady().then(async () => {
     // The remedy for a wedged updater session. Same quit warnings as any quit,
     // so running agents are never ended without the user seeing them.
     relaunchApp: () => requestQuitAfterWarnings(null, "relaunch"),
-    getRuntimeActivitySummary: () => localRuntimePool.activitySummary(),
+    getRuntimeActivitySummary: () => readActivitySummaryForAutoUpdate(),
+    osUserActiveProvider: () => updaterUserActivityProbe.read(),
+    osIdleSecondsProvider: () => {
+      try {
+        return powerMonitor.getSystemIdleTime();
+      } catch {
+        return null;
+      }
+    },
+    suspendResumeSource: updaterPowerSuspendResumeSource,
+    criticalAutoApplyBlockers: [
+      {
+        id: "unsaved_editors",
+        check: () => {
+          const count = getTotalDirtyBufferCount();
+          return count > 0 ? { blocked: true, reason: "unsaved_files" } : { blocked: false };
+        },
+      },
+      {
+        id: "voice_dictation",
+        check: () =>
+          hasActiveVoiceDictation()
+            ? { blocked: true, reason: "voice_dictation_active" }
+            : { blocked: false },
+      },
+    ],
+    idleBlockers: [
+      {
+        id: "active_recordings",
+        check: () => {
+          const active = builtInBrowserService.hasActiveRecording() || hasActiveAppControlRecording();
+          return active ? { blocked: true, reason: "recording_active" } : { blocked: false };
+        },
+      },
+      createRecentInteractionBlocker({
+        id: "recent_remote_interaction",
+        windowMs: 3 * 60_000,
+        getLastInteractionAtMs: async () => (await readActivitySummaryForAutoUpdate()).lastRemoteInteractionAtMs ?? null,
+      }),
+      createUpcomingScheduleBlocker({
+        id: "imminent_scheduled_work",
+        leadWindowMs: 3 * 60_000,
+        getNextScheduledAtMs: async () => (await readActivitySummaryForAutoUpdate()).nextScheduledWakeAtMs ?? null,
+      }),
+    ],
     productAnalyticsService,
     releaseRepository: packagedReleaseRepository,
     forceQuit: () => {
+      try {
+        session.defaultSession.flushStorageData();
+      } catch {
+        // Best-effort flush before force exit.
+      }
       for (const win of BrowserWindow.getAllWindows()) {
         try {
           win.destroy();
@@ -10672,6 +10805,7 @@ app.whenReady().then(async () => {
     listOpenProjectChats,
     listConnectedPhones: collectConnectedPhones,
     readContinueAfterRestart: () => resolveContinueAfterRestart(),
+    getUnsavedEditorCount: getTotalDirtyBufferCount,
   });
 
   const confirmNoRunningLaneDeleteForQuit = async (ownerWindow?: BrowserWindow | null): Promise<boolean> => {
@@ -10715,6 +10849,7 @@ app.whenReady().then(async () => {
     collectLiveChats: () => collectLiveChatsOrNull(),
     restartService: () => restartBrainForRepair(machineRecoveryService, productAnalyticsService),
     armResume: (chats) => armResumeForChats(chats),
+    getUnsavedEditorCount: getTotalDirtyBufferCount,
   });
   appHeldSettings.quit = quitPrompt;
   appHeldSettings.updates = autoUpdateService;
@@ -11036,13 +11171,36 @@ app.whenReady().then(async () => {
       at a different entry point. Forgetting the ack here is what keeps ⌘W from
       going dead for the second it takes React to come back.
     */
+    const windowWebContentsId = win.webContents.id;
+    win.webContents.on("will-prevent-unload", (event) => {
+      if (shutdownRequested || quitWarningAcknowledged || autoUpdateService.isInstallQuitArmed() || win.isDestroyed()) {
+        event.preventDefault();
+        return;
+      }
+      const choice = dialog.showMessageBoxSync(win, {
+        type: "warning",
+        buttons: ["Stay", "Discard changes"],
+        defaultId: 0,
+        cancelId: 0,
+        noLink: true,
+        title: "Unsaved changes",
+        message: "Leave with unsaved changes?",
+        detail: "You have unsaved file edits in this window. Leaving or reloading will discard them.",
+      });
+      if (choice === 1) {
+        event.preventDefault();
+      }
+    });
     win.webContents.on("did-navigate", () => {
       windowCommandSubscribers.delete(win.id);
+      forgetRendererActivityState(windowWebContentsId);
     });
     win.webContents.on("render-process-gone", () => {
       windowCommandSubscribers.delete(win.id);
+      forgetRendererActivityState(windowWebContentsId);
     });
     win.on("closed", () => {
+      forgetRendererActivityState(windowWebContentsId);
       const previousRoot = windowProjectRoots.get(win.id) ?? null;
       windowCommandSubscribers.delete(win.id);
       windowProjectRoots.delete(win.id);

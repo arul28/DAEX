@@ -96,19 +96,45 @@ export function createBrainFreshnessMonitor(
     runningHash: string,
     diskHash: string,
   ): Promise<void> => {
-    const deadline = now() + maxIdleWaitMs;
-    let idle = await options.isIdle();
-    while (!stopped && !idle && now() < deadline) {
-      await sleep(Math.min(idlePollMs, Math.max(1, deadline - now())));
-      idle = await options.isIdle();
+    const waitStartedAt = now();
+    let nextWarnAt = waitStartedAt + maxIdleWaitMs;
+    const checkIdleSafely = async (): Promise<boolean> => {
+      try {
+        return await options.isIdle();
+      } catch {
+        // Unknown is busy: never restart over active work on a transient read error.
+        return false;
+      }
+    };
+    let idle = await checkIdleSafely();
+    while (!stopped && !idle) {
+      const currentMs = now();
+      if (maxIdleWaitMs > 0 && currentMs >= nextWarnAt) {
+        options.logger.warn("brain.freshness_restart_deferred", {
+          runningHash,
+          diskHash,
+          waitedMs: Math.max(0, currentMs - waitStartedAt),
+        });
+        nextWarnAt = currentMs + maxIdleWaitMs;
+      }
+      await sleep(idlePollMs);
+      if (stopped) return;
+      idle = await checkIdleSafely();
     }
     if (stopped) return;
-    if (!idle) {
-      options.logger.warn("brain.freshness_restart_forced", {
-        runningHash,
-        diskHash,
-        maxWaitMs: maxIdleWaitMs,
-      });
+    // Re-check the file hash once idle: if a rollback restored the running build
+    // while work was active, skip the now-unnecessary restart.
+    const latestDiskHash = await computeHash(options.filePath);
+    if (stopped) return;
+    if (latestDiskHash && latestDiskHash === runningHash) {
+      restartRequested = false;
+      if (started && !stopped && !timer) {
+        timer = setIntervalFn(() => {
+          void probe();
+        }, intervalMs);
+        timer.unref?.();
+      }
+      return;
     }
     await options.restart();
   };

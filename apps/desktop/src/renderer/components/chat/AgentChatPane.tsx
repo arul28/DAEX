@@ -14948,10 +14948,27 @@ export function AgentChatPane({
       flushPendingComposerDraftWrite();
     };
   }, [composerDraftStorageKeyValue, flushPendingComposerDraftWrite]);
-  // A window that goes away (Quit, a closed window) never unmounts the pane,
-  // so the edit still inside the write debounce was lost: a composer cleared
-  // just before Quit came back with its old text at the next launch.
+  // A window that goes away (Quit, a closed window, an update restart) never
+  // unmounts the pane, so the edit still inside the 350 ms write debounce was
+  // lost: flush synchronously on `beforeunload`, `visibilitychange` (hidden),
+  // `pagehide`, and main's `APP_WILL_QUIT_EVENT`.
   useSaveBeforeQuit(flushPendingComposerDraftWrite);
+  useEffect(() => {
+    const onBeforeUnload = () => {
+      flushPendingComposerDraftWrite();
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        flushPendingComposerDraftWrite();
+      }
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [flushPendingComposerDraftWrite]);
 
   /** Takes text (and any sent attachments/context) its chat now has out of that chat's draft: the box, or the saved draft once the pane shows another chat. */
   const takeSentTextFromDraft = useCallback((

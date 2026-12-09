@@ -35,6 +35,8 @@ export type UpdateImpactProbeDeps = {
    * not carry it (in-process runtimes, an older brain).
    */
   readContinueAfterRestart?: () => boolean;
+  /** Number of unsaved Monaco editor buffers open in desktop windows on this machine. */
+  getUnsavedEditorCount?: () => number;
 };
 
 export type UpdateImpactProbe = {
@@ -128,17 +130,25 @@ export function createUpdateImpactProbe(deps: UpdateImpactProbeDeps): UpdateImpa
         ),
       ]);
       const { failure, ...impact } = work;
+      let unsavedEditors = 0;
+      try {
+        unsavedEditors = Math.max(0, Math.floor(deps.getUnsavedEditorCount?.() ?? 0));
+      } catch {
+        unsavedEditors = 0;
+      }
       if (impact.checked) {
         deps.logger.info("autoUpdate.impact_probe", {
           chats: impact.chats.length,
           cliSessions: impact.cliSessions,
           terminals: impact.terminals,
           busyWithoutDetail: impact.busyWithoutDetail === true,
+          unsavedEditors,
           ms: Date.now() - startedAt,
         });
       } else {
         deps.logger.warn("autoUpdate.impact_probe_unknown", {
           reason: failure ?? "unknown",
+          unsavedEditors,
           timeoutMs,
           ms: Date.now() - startedAt,
         });
@@ -153,6 +163,7 @@ export function createUpdateImpactProbe(deps: UpdateImpactProbeDeps): UpdateImpa
       }
       return {
         ...impact,
+        ...(unsavedEditors > 0 ? { unsavedEditors } : {}),
         ...(continueAfterRestart !== undefined ? { continueAfterRestart } : {}),
         connectedPhones,
       };

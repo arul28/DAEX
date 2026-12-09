@@ -31,10 +31,34 @@ export function summarizeRuntimeActivity(runtime: AdeRuntime): RuntimeActivityCo
   const activeAgentCliSessions = activeWorkSessions.filter(
     (session) => isTrackedAgentCliToolType(session.toolType) && session.runtimeState === "running",
   ).length;
+  let laneSetups = 0;
+  try {
+    laneSetups = runtime.chatLaunchService?.list().filter((launch) => launch.phase === "running").length ?? 0;
+  } catch (error) {
+    // Unknown is busy: never treat a failing launch-list read as idle.
+    laneSetups = 1;
+    runtime.logger?.warn("runtime.lane_setups_read_failed", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+  let watchedTerminals = 0;
+  try {
+    watchedTerminals = runtime.terminalWatchService?.listActiveWatchedTerminalIds?.().length ?? 0;
+  } catch (error) {
+    watchedTerminals = 1;
+    runtime.logger?.warn("runtime.terminal_watches_read_failed", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+  const prWatchRead = readRuntimePrWatchSnapshots(runtime);
+  const activePrWatches = prWatchRead.failed ? 1 : prWatchRead.watches.length;
   return {
     activeAgentTurns: runtime.agentChatService?.hasActiveWorkloads() ? 1 : 0,
     activeWorkSessions: activeWorkSessions.length,
     ...(activeAgentCliSessions > 0 ? { activeAgentCliSessions } : {}),
+    ...(laneSetups > 0 ? { laneSetups } : {}),
+    ...(watchedTerminals > 0 ? { watchedTerminals } : {}),
+    ...(activePrWatches > 0 ? { activePrWatches } : {}),
   };
 }
 

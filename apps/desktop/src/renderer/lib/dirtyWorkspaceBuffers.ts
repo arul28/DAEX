@@ -5,6 +5,19 @@
 import { isPathEqualOrDescendant, isWindowsAbsolutePath, normalizePath, normalizePathForComparison } from "./pathUtils";
 
 const dirtyByAbsPath = new Map<string, string>();
+let lastReportedDirtyCount = 0;
+
+function reportDirtyBufferCountToMain(): void {
+  const count = dirtyByAbsPath.size;
+  if (count === lastReportedDirtyCount) return;
+  lastReportedDirtyCount = count;
+  if (typeof window === "undefined") return;
+  try {
+    window.ade?.app?.reportDirtyBufferCount?.(count);
+  } catch {
+    // Best-effort sync to main; tests or early boot may lack the preload bridge.
+  }
+}
 
 function isAbsolutePath(value: string): boolean {
   const normalized = normalizePath(value);
@@ -58,10 +71,16 @@ export function replaceDirtyBufferValuesForWorkspace(
       : joinDirtyPath(rootNorm, buffer.path);
     dirtyByAbsPath.set(abs, buffer.content);
   }
+  reportDirtyBufferCountToMain();
 }
 
 export function clearDirtyBuffersForWorkspace(rootPath: string): void {
   clearWorkspaceEntries(rootPath);
+  reportDirtyBufferCountToMain();
+}
+
+export function getDirtyFileCountForWindow(): number {
+  return dirtyByAbsPath.size;
 }
 
 /** Called from main via executeJavaScript — must stay synchronous. */

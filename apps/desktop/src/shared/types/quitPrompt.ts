@@ -26,6 +26,8 @@ export type QuitPromptRequest = {
    * no update is waiting, or for a restart.
    */
   updateOnQuit?: { version: string; installs: boolean } | null;
+  /** Number of unsaved Monaco editor buffers across open desktop windows. */
+  unsavedEditors?: number;
 };
 
 /**

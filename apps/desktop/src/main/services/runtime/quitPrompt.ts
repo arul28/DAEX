@@ -32,6 +32,8 @@ export type QuitPromptDeps = {
   restartService: () => Promise<void>;
   /** Queues each chat to continue where it stopped once a brain is back. */
   armResume: (chats: readonly UpdateInterruptedChat[]) => Promise<UpdateInterruptedChat[]>;
+  /** Number of unsaved Monaco editor buffers open across desktop windows. */
+  getUnsavedEditorCount?: () => number;
 };
 
 export type QuitPrompt = {
@@ -228,16 +230,17 @@ export function createQuitPrompt(deps: QuitPromptDeps): QuitPrompt {
 
   const confirm: QuitPrompt["confirm"] = async (ownerWindow, relaunch, extras) => {
     const owned = appOwnedService(deps.getRuntimeStatus());
+    const directUnsavedEditors = Math.max(0, Math.floor(deps.getUnsavedEditorCount?.() ?? 0));
     // A normal quit stops nothing, so "Don't ask again" skips even the probe.
-    // When it would stop agents, ask every time: a probe that timed out
-    // cannot prove that nothing is running, and the prompt says so.
-    if (!owned && !readAskBeforeQuit()) return true;
+    // When it would stop agents or discard unsaved Monaco files, ask every time.
+    if (!owned && directUnsavedEditors === 0 && !readAskBeforeQuit()) return true;
     const impact = await deps.collectImpact();
-    // Nothing would stop and nothing is working: a quit with nothing to say
-    // goes ahead. Unknown (the probe could not check) still asks, and so does
-    // a quit that installs an update.
+    const unsavedEditors = Math.max(directUnsavedEditors, impact.unsavedEditors ?? 0);
+    // Nothing would stop, no unsaved files exist, and nothing is working: a quit
+    // with nothing to say goes ahead. Unknown (the probe could not check) still
+    // asks, and so does a quit that installs an update or discards unsaved edits.
     const nothingRunning = impact.checked && !impact.busyWithoutDetail && impact.chats.length === 0;
-    if (!owned && nothingRunning && !extras?.updateOnQuit) return true;
+    if (!owned && nothingRunning && unsavedEditors === 0 && !extras?.updateOnQuit) return true;
     const request: QuitPromptRequest = {
       requestId: randomUUID(),
       relaunch,
@@ -248,6 +251,7 @@ export function createQuitPrompt(deps: QuitPromptDeps): QuitPrompt {
         : impact.chats.length,
       appOwnedService: owned,
       ...(extras?.updateOnQuit ? { updateOnQuit: extras.updateOnQuit } : {}),
+      ...(unsavedEditors > 0 ? { unsavedEditors } : {}),
     };
     const parentWindow =
       ownerWindow && !ownerWindow.isDestroyed()
@@ -262,7 +266,7 @@ export function createQuitPrompt(deps: QuitPromptDeps): QuitPrompt {
     const answer = (parentWindow ? await askInWindow(parentWindow, request) : null)
       ?? await askNatively(parentWindow && !parentWindow.isDestroyed() ? parentWindow : null, request);
     if (answer.choice !== "quit") return false;
-    if (answer.dontAskAgain && !owned) {
+    if (answer.dontAskAgain && !owned && unsavedEditors === 0) {
       try {
         writeAskBeforeQuit(false);
       } catch (error) {

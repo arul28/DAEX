@@ -25,7 +25,7 @@ export type InstallOnQuitDecision =
   | {
       action: "defer";
       version: string;
-      reason: "agents_running" | "work_unknown";
+      reason: "agents_running" | "unsaved_editors" | "work_unknown";
     };
 
 export function decideInstallOnQuit(args: {
@@ -45,7 +45,9 @@ export function decideInstallOnQuit(args: {
     || impact.cliSessions > 0
     || impact.terminals > 0
     || impact.busyWithoutDetail === true;
-  return busy ? { action: "defer", version, reason: "agents_running" } : { action: "install", version };
+  if (busy) return { action: "defer", version, reason: "agents_running" };
+  if ((impact.unsavedEditors ?? 0) > 0) return { action: "defer", version, reason: "unsaved_editors" };
+  return { action: "install", version };
 }
 
 /**
