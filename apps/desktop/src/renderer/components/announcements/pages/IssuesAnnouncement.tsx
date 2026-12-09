@@ -1,6 +1,6 @@
-import { Ticket } from "@phosphor-icons/react";
+import { Paperclip, Ticket } from "@phosphor-icons/react";
 import type { AnnouncementPageProps } from "../announcementPages";
-import { WhatsNewFeature } from "./WhatsNewFeature";
+import { TINT, WhatsNewFeature } from "./WhatsNewFeature";
 import video from "./assets/issues-attach.mp4";
 import still from "./assets/issues-attach-still.webp";
 import { BRAND } from "../../../../shared/brand";
@@ -10,9 +10,13 @@ export default function IssuesAnnouncement({ close }: AnnouncementPageProps) {
   return (
     <WhatsNewFeature
       close={close}
-      place={{ icon: <Ticket size={17} weight="fill" />, name: "Issues" }}
-      headline={`Your issues, inside ${BRAND.NAME}.`}
+      place={{ icon: <Ticket weight="fill" />, name: "Issues" }}
+      headline={`Your *issues*, inside ${BRAND.NAME}.`}
       sentence="Attach a Jira, Linear or GitHub issue to a chat and the agent starts with all of it."
+      callouts={[
+        { spot: "top-left", icon: <Ticket weight="fill" />, title: "Jira, Linear, GitHub", detail: "Attach one to a chat" },
+        { spot: "bottom-right", icon: <Paperclip weight="bold" />, tint: TINT.sky, title: "The whole issue", detail: "The agent starts with all of it" },
+      ]}
       action={{ tipId: "issues", label: "Connect your tracker" }}
       recording={{
         video,
