@@ -12,6 +12,7 @@ import { parseLaneLinearIssueValue } from "../../desktop/src/shared/laneLinearIs
 import { quoteShellArg } from "../../desktop/src/shared/shell";
 import {
   asIsCodeReport,
+  asIsFailureWarning,
   asksForCopyHead,
   pullFileFromWorkCopy,
   pushFileToWorkCopy,
@@ -747,15 +748,41 @@ export async function createMachineRemoteConnection(
   const callRemote = async (method: string, params?: JsonObject): Promise<unknown> =>
     (await callRemoteAnswer(method, params)).result;
 
+  /** Each `--code as-is` line once, however many calls of this command report it. */
+  const asIsLinesPrinted = new Set<string>();
+  const printAsIsOnce = (line: string): void => {
+    if (asIsLinesPrinted.has(line)) return;
+    asIsLinesPrinted.add(line);
+    process.stderr.write(`${line}\n`);
+  };
+
   /**
    * A call run with `--code as-is`: the answer says which commit the copy
    * there is on, and this end says on stderr (and in `workCopy.asIs`) when
-   * that is not this checkout's code.
+   * that is not this checkout's code. A failed call names no commit, so its
+   * warning says the failure may come from other code.
    */
   const callRemoteCheckingAsIs = async (method: string, params: JsonObject): Promise<unknown> => {
     if (!asksForCopyHead(params)) return await callRemote(method, params);
-    const { result, machineName } = await callRemoteAnswer(method, params);
-    return withAsIsCodeReport(result, roots.workspaceRoot, machineName ?? machine, options.json === true);
+    let answered: Awaited<ReturnType<typeof callRemoteAnswer>>;
+    try {
+      answered = await callRemoteAnswer(method, params);
+    } catch (error) {
+      printAsIsOnce(asIsFailureWarning(machine));
+      throw error;
+    }
+    const where = answered.machineName ?? machine;
+    const { result } = answered;
+    if (isRecord(result) && (result.isError === true || result.ok === false)) {
+      printAsIsOnce(asIsFailureWarning(where));
+      return result;
+    }
+    const record = appleActionResult(result);
+    if (!record || !isRecord(record.workCopy)) return result;
+    const { asIs, note } = asIsCodeReport(record.workCopy, readLocalCodeAtHead(roots.workspaceRoot), where);
+    const line = asIs.warning ?? (options.json === true ? null : note);
+    if (line) printAsIsOnce(line);
+    return withAppleActionResult(result, { ...record, workCopy: { ...record.workCopy, asIs } });
   };
 
   /** The primary lane of the project there (cloned first under --clone, like any call). */
@@ -1383,28 +1410,6 @@ function appleActionResult(answer: unknown): JsonObject | null {
   if (isRecord(value) && "structuredContent" in value) value = value.structuredContent;
   if (isRecord(value) && "result" in value && (asString(value.domain) || asString(value.action))) value = value.result;
   return isRecord(value) ? value : null;
-}
-
-/** Each `--code as-is` line once, however many calls of one command report it. */
-const asIsLinesPrinted = new Set<string>();
-
-/**
- * A `--code as-is` answer with `workCopy.asIs` (the commit there, this
- * checkout's, and the warning) added, and the warning, or with text output a
- * note naming the commit, on stderr. An answer with no work copy is as it was.
- */
-function withAsIsCodeReport(answer: unknown, checkout: string, where: string, json: boolean): unknown {
-  if (isRecord(answer) && (answer.isError === true || answer.ok === false)) return answer;
-  const record = appleActionResult(answer);
-  if (!record || !isRecord(record.workCopy)) return answer;
-  const report = asIsCodeReport(record.workCopy, readLocalCodeAtHead(checkout), where);
-  const line = report.warning ?? (json ? null : report.note);
-  if (line && !asIsLinesPrinted.has(line)) {
-    asIsLinesPrinted.add(line);
-    process.stderr.write(`${line}\n`);
-  }
-  const { note: _note, ...asIs } = report;
-  return withAppleActionResult(answer, { ...record, workCopy: { ...record.workCopy, asIs } });
 }
 
 /** The same answer with the action's record replaced. */

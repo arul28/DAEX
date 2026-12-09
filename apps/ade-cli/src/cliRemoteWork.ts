@@ -7,13 +7,17 @@ import { ANDROID_CODE_SYNC_ACTIONS, ANDROID_LANE_FREE_ACTIONS } from "../../desk
 import { APP_CONTROL_CODE_SYNC_ACTIONS, APP_CONTROL_LANE_FREE_ACTIONS } from "../../desktop/src/shared/types/appControl";
 import { MAC_DESKTOP_LANE_FREE_ACTIONS } from "../../desktop/src/shared/types/macDesktop";
 import {
+  parseRemoteWorkHead,
   REMOTE_WORK_FILE_CHUNK_BYTES,
   REMOTE_WORK_FILE_MAX_BYTES,
+  REMOTE_WORK_HEAD_GIT_ARGS,
   REMOTE_WORK_MAX_PATCH_BYTES,
+  REMOTE_WORK_STATUS_GIT_ARGS,
   remoteWorkFileTooLargeMessage,
+  type RemoteWorkCopyHead,
   type RemoteWorkFileOp,
 } from "../../desktop/src/shared/types/remoteWork";
-import { GIT_HEADLESS_PROMPT_ENV, GIT_READ_ENV } from "../../desktop/src/main/services/git/gitReadEnv";
+import { GIT_CONFIG_OVERRIDE_ARGS, GIT_HEADLESS_PROMPT_ENV, GIT_READ_ENV } from "../../desktop/src/main/services/git/gitReadEnv";
 import { CliUsageError, asString, isRecord, type JsonObject } from "./cli";
 import { fileSha256 } from "./services/tools/download";
 
@@ -117,9 +121,6 @@ function remoteWorkPayload(kind: "machine" | "build" | "head", cwd: string, sync
   return { ...readLocalHead(cwd), sync: "none", ...(sync === "none" ? { reportHead: true } : {}) };
 }
 
-/** A commit and the state of the files on it, here or in the copy there. */
-export type CodeAtHead = { head: string; subject: string | null; uncommitted: boolean | null };
-
 /** Whether this call asked the other machine which commit its copy is on (`--code as-is`). */
 export function asksForCopyHead(params: JsonObject): boolean {
   const toolArgs = isRecord(params.arguments) ? params.arguments : null;
@@ -127,56 +128,42 @@ export function asksForCopyHead(params: JsonObject): boolean {
   return Boolean(args && isRecord(args.remoteWork) && args.remoteWork.reportHead === true);
 }
 
-/**
- * This checkout's commit, its subject, and whether it has uncommitted changes
- * (untracked files count: a sync would send them). Null when git cannot say.
- */
-export function readLocalCodeAtHead(cwd: string): CodeAtHead | null {
-  const run = (args: string[]) => spawnSync("git", args, {
+/** This checkout's commit, its subject, and whether it has uncommitted changes (a sync would send them). Null when git cannot say. */
+export function readLocalCodeAtHead(cwd: string): RemoteWorkCopyHead | null {
+  const run = (args: readonly string[]) => spawnSync("git", [...GIT_CONFIG_OVERRIDE_ARGS, ...args], {
     cwd,
     windowsHide: true,
     timeout: 10_000,
     maxBuffer: 16 * 1024 * 1024,
     env: { ...process.env, ...GIT_READ_ENV },
   });
-  const shown = run(["-c", "log.showSignature=false", "log", "-1", "--no-color", "--format=%H%n%s", "HEAD"]);
-  if (shown.error || shown.status !== 0) return null;
-  const [sha = "", subject = ""] = shown.stdout.toString("utf8").split("\n");
-  if (!/^[0-9a-f]{40}$/i.test(sha.trim())) return null;
-  const status = run(["status", "--porcelain"]);
-  return {
-    head: sha.trim().toLowerCase(),
-    subject: subject.trim() || null,
-    uncommitted: status.error || status.status !== 0 ? null : status.stdout.toString("utf8").trim().length > 0,
-  };
+  const shown = run(REMOTE_WORK_HEAD_GIT_ARGS);
+  const commit = shown.error || shown.status !== 0 ? null : parseRemoteWorkHead(shown.stdout.toString("utf8"));
+  if (!commit) return null;
+  const status = run(REMOTE_WORK_STATUS_GIT_ARGS);
+  return { ...commit, uncommitted: status.error || status.status !== 0 ? null : status.stdout.toString("utf8").trim().length > 0 };
 }
 
-function readCodeAtHead(value: unknown): CodeAtHead | null {
+function readCodeAtHead(value: unknown): RemoteWorkCopyHead | null {
   if (!isRecord(value)) return null;
-  const head = asString(value.head);
-  if (!head || !/^[0-9a-f]{40}$/i.test(head)) return null;
-  return {
-    head: head.toLowerCase(),
-    subject: asString(value.subject),
-    uncommitted: typeof value.uncommitted === "boolean" ? value.uncommitted : null,
-  };
+  const commit = parseRemoteWorkHead(`${asString(value.head) ?? ""}\n${asString(value.subject) ?? ""}`);
+  return commit ? { ...commit, uncommitted: typeof value.uncommitted === "boolean" ? value.uncommitted : null } : null;
 }
 
 /** `abc1234 ("subject")`. */
-function describeCode(code: CodeAtHead): string {
+function describeCode(code: RemoteWorkCopyHead): string {
   const subject = code.subject && code.subject.length > 72 ? `${code.subject.slice(0, 71)}…` : code.subject;
   return `${code.head.slice(0, 7)}${subject ? ` (${JSON.stringify(subject)})` : ""}`;
 }
 
+/** What a `--code as-is` answer's `workCopy.asIs` says. */
 export type AsIsCodeReport = {
-  remoteHead: CodeAtHead | null;
-  localHead: CodeAtHead | null;
+  remoteHead: RemoteWorkCopyHead | null;
+  localHead: RemoteWorkCopyHead | null;
   /** Null when either commit is unknown. */
   sameCommit: boolean | null;
   /** For stderr when the code there may not be this checkout's; null when it is. */
   warning: string | null;
-  /** For stderr when the code there is this checkout's commit, unchanged. */
-  note: string | null;
 };
 
 /**
@@ -184,65 +171,39 @@ export type AsIsCodeReport = {
  * answer's: its `copyHead` is the copy's commit (null when the other machine
  * could not read it, missing when that machine is older than the field).
  * `--code as-is` never sends this checkout's code, so anything but the same
- * commit with no uncommitted changes on either side is a warning.
+ * commit with no uncommitted changes on either side is a warning; `note`
+ * (stderr only, never in the answer) names the commit when it is the same.
  */
-export function asIsCodeReport(workCopy: unknown, local: CodeAtHead | null, where: string): AsIsCodeReport {
+export function asIsCodeReport(workCopy: unknown, local: RemoteWorkCopyHead | null, where: string): { asIs: AsIsCodeReport; note: string | null } {
   const answered = isRecord(workCopy) && Object.hasOwn(workCopy, "copyHead");
   const remote = answered ? readCodeAtHead(workCopy.copyHead) : null;
-  const sync = "Drop --code as-is to sync your code first.";
+  const sameCommit = remote && local ? remote.head === local.head : null;
+  const yours = local ? describeCode(local) : null;
+  let warning: string | null = null;
   if (!remote) {
-    return {
-      remoteHead: null,
-      localHead: local,
-      sameCommit: null,
-      warning: `Warning: couldn't read the commit of ${where}'s copy of your code${answered ? "" : ` (DAEX there is older)`}; `
-        + `--code as-is used whatever code is there, which may not be your local HEAD${local ? ` ${describeCode(local)}` : ""}. ${sync}`,
-      note: null,
-    };
-  }
-  if (!local) {
-    return {
-      remoteHead: remote,
-      localHead: null,
-      sameCommit: null,
-      warning: `Warning: ${where}'s copy is at ${describeCode(remote)}; couldn't read your local HEAD to compare. --code as-is ran on that commit. ${sync}`,
-      note: null,
-    };
-  }
-  const base = { remoteHead: remote, localHead: local };
-  if (remote.head !== local.head) {
-    return {
-      ...base,
-      sameCommit: false,
-      warning: `Warning: ${where}'s copy is at ${describeCode(remote)}, not your local HEAD ${describeCode(local)}. `
-        + `--code as-is ran on that commit, not your lane's files. ${sync}`,
-      note: null,
-    };
-  }
-  if (local.uncommitted) {
-    return {
-      ...base,
-      sameCommit: true,
-      warning: `Warning: ${where}'s copy is at your local HEAD ${describeCode(local)}, but --code as-is never sends uncommitted changes: `
-        + `it ran without yours${remote.uncommitted ? ", on whatever uncommitted changes that copy has (an earlier sync's, or made there)" : ""}. ${sync}`,
-      note: null,
-    };
-  }
-  if (remote.uncommitted) {
-    return {
-      ...base,
-      sameCommit: true,
-      warning: `Warning: ${where}'s copy is at your local HEAD ${describeCode(local)} but has uncommitted changes of its own `
-        + `(an earlier sync's, or made there); --code as-is ran with them. ${sync}`,
-      note: null,
-    };
+    warning = `Warning: couldn't read the commit of ${where}'s copy of your code${answered ? "" : " (DAEX there is older)"}; `
+      + `--code as-is used whatever code is there, which may not be your local HEAD${yours ? ` ${yours}` : ""}.`;
+  } else if (!local) {
+    warning = `Warning: ${where}'s copy is at ${describeCode(remote)}; couldn't read your local HEAD to compare. --code as-is ran on that commit.`;
+  } else if (!sameCommit) {
+    warning = `Warning: ${where}'s copy is at ${describeCode(remote)}, not your local HEAD ${yours}. --code as-is ran on that commit, not your lane's files.`;
+  } else if (local.uncommitted) {
+    warning = `Warning: ${where}'s copy is at your local HEAD ${yours}, but --code as-is never sends uncommitted changes: it ran without yours`
+      + `${remote.uncommitted ? ", on whatever uncommitted changes that copy has (an earlier sync's, or made there)" : ""}.`;
+  } else if (remote.uncommitted) {
+    warning = `Warning: ${where}'s copy is at your local HEAD ${yours} but has uncommitted changes of its own (an earlier sync's, or made there); --code as-is ran with them.`;
   }
   return {
-    ...base,
-    sameCommit: true,
-    warning: null,
-    note: `${where}'s copy is at your local HEAD ${describeCode(local)}; --code as-is ran on that commit.`,
+    asIs: { remoteHead: remote, localHead: local, sameCommit, warning: warning && `${warning} ${AS_IS_SYNC_HINT}` },
+    note: warning ? null : `${where}'s copy is at your local HEAD ${yours}; --code as-is ran on that commit.`,
   };
+}
+
+const AS_IS_SYNC_HINT = "Drop --code as-is to sync your code first.";
+
+/** For an as-is call that failed: its answer carries no commit, and the failure may come from code that isn't yours. */
+export function asIsFailureWarning(where: string): string {
+  return `Warning: --code as-is ran on whatever commit ${where}'s copy is on, which may not be your local HEAD, so this failure may come from other code. ${AS_IS_SYNC_HINT}`;
 }
 
 /**

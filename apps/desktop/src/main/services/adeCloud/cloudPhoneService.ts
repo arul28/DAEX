@@ -836,10 +836,12 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       deps.logger?.warn?.("cloud_phone.builds_on_itself_read_failed", { error: error instanceof Error ? error.message : String(error) });
       return null;
     });
-    if (!state) return held?.provider === "nomac";
+    // Past the line above, a held phone is NoMac's.
+    if (!state) return !!held;
     const lacking = (toolchain: CloudPhoneToolchain | undefined) => builds.some((need) => toolchain?.lacks?.includes(need));
     // A server from before Revyl names no provider: NoMac. A live phone's toolchain is its own.
-    const live = held ? held.provider : state.phone && state.phone.state !== "ended" ? state.phone.provider ?? "nomac" : null;
+    const livePhone = state.phone && state.phone.state !== "ended" ? state.phone : null;
+    const live = held?.provider ?? (livePhone ? livePhone.provider ?? "nomac" : null);
     if (live) return live === "nomac" && !lacking(state.toolchains?.[0]);
     const first = state.toolchains?.find((toolchain) => !lacking(toolchain)) ?? state.toolchains?.[0];
     return first?.buildsBeforePhone !== true;

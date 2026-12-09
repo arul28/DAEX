@@ -3406,6 +3406,16 @@ async function prepareCallerWorkCopy(
 /** How many of the files a sync kept in place an answer names. */
 const REMOTE_WORK_KEPT_FILES_SHOWN = 20;
 
+/** What a prepared copy adds to an answer's `workCopy`: files its sync kept in place, and (`--code as-is`) its commit. */
+type RemoteWorkCopyExtras = { keptFiles?: string[]; copyHead?: RemoteWorkPrepareResult["copyHead"] };
+
+function remoteWorkCopyExtras(prepared: Pick<RemoteWorkPrepareResult, "keptFiles" | "copyHead">): RemoteWorkCopyExtras {
+  return {
+    ...(prepared.keptFiles.length ? { keptFiles: prepared.keptFiles.slice(0, REMOTE_WORK_KEPT_FILES_SHOWN) } : {}),
+    ...(prepared.copyHead !== undefined ? { copyHead: prepared.copyHead } : {}),
+  };
+}
+
 /**
  * A device action (`ios_simulator`, `android_emulator`) from a chat on another
  * machine with no lane here: its work copy here stands in for the lane. Gives
@@ -3424,28 +3434,19 @@ function remoteWorkDeviceScope(
   const { remoteWork, laneId: _laneId, projectRoot: _projectRoot, ...rest } = deviceArgs;
   const laneId = remoteWorkLaneIdFor(workCopyOwner(session));
   const request = { ...(remoteWork as Record<string, unknown>), ...(sync ? { sync } : {}) };
-  // Files made in the copy that its sync kept in place, and (`--code as-is`) its commit, for the answer.
-  let keptFiles: string[] = [];
-  let copyHead: RemoteWorkPrepareResult["copyHead"];
+  // What the prepared copy adds to the answer's `workCopy`.
+  let extras: RemoteWorkCopyExtras = {};
   return {
     rest,
     laneId,
     copyExists: (): boolean => findRemoteWorkCopyForLane(runtime.projectRoot, laneId) !== null,
     prepare: async (): Promise<() => void> => {
       const { prepared } = await prepareCallerWorkCopy(runtime, session, request, prepareOptions);
-      keptFiles = prepared.keptFiles;
-      copyHead = prepared.copyHead;
+      extras = remoteWorkCopyExtras(prepared);
       return prepared.done;
     },
     withWorkCopy: (value: unknown): unknown => (isRecord(value)
-      ? {
-        ...value,
-        workCopy: {
-          laneId,
-          ...(keptFiles.length ? { keptFiles: keptFiles.slice(0, REMOTE_WORK_KEPT_FILES_SHOWN) } : {}),
-          ...(copyHead !== undefined ? { copyHead } : {}),
-        },
-      }
+      ? { ...value, workCopy: { laneId, ...extras } }
       : value),
   };
 }
@@ -3584,15 +3585,7 @@ async function prepareRemoteWorkShell(
   ptyArgs: Record<string, unknown>,
 ): Promise<{
   args: Record<string, unknown>;
-  workCopy: {
-    path: string;
-    created: boolean;
-    synced: boolean;
-    laneId: string;
-    keptFiles?: string[];
-    copyHead?: RemoteWorkPrepareResult["copyHead"];
-    scratch?: true;
-  };
+  workCopy: { path: string; created: boolean; synced: boolean; laneId: string; scratch?: true } & RemoteWorkCopyExtras;
   done: () => void;
   /** A `--scratch` run's temporary folder, removed when its shell ends. */
   scratchDir: string | null;
@@ -3675,8 +3668,7 @@ async function prepareRemoteWorkShell(
       created: prepared.created,
       synced: prepared.synced,
       laneId,
-      ...(prepared.keptFiles.length ? { keptFiles: prepared.keptFiles.slice(0, REMOTE_WORK_KEPT_FILES_SHOWN) } : {}),
-      ...(prepared.copyHead !== undefined ? { copyHead: prepared.copyHead } : {}),
+      ...remoteWorkCopyExtras(prepared),
     },
     done: prepared.done,
     scratchDir: null,

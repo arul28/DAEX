@@ -254,7 +254,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
    * The build or test this brain runs on each phone: one at a time. One left
    * running kept the account's build folder busy, so the next build (even on a
    * fresh phone) started from an empty folder: a new build or a stop cancels it
-   * first. A build takes the phone's slot before its request goes out (two
+   * first. A build takes the phone's slot before its upload and request (two
    * chats share the account's phone), so two at once never both run and one
    * of them untracked: the newer waits for the older's job id, cancels it,
    * then goes.
@@ -269,8 +269,8 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
    * step, so its follower (waiting on this) reads it replaced, never the
    * cancel's own answer as the build's.
    */
-  function cancelSlot(phone: CloudPhoneHeld, slot: BuildSlot & { job: string }): Promise<boolean> {
-    slot.cancelling ??= cancelJob(phone, slot.job).then((cancelled) => {
+  function cancelSlot(phone: CloudPhoneHeld, slot: BuildSlot, job: string): Promise<boolean> {
+    slot.cancelling ??= cancelJob(phone, job).then((cancelled) => {
       slot.cancelling = null;
       if (cancelled && buildSlots.get(phone.phoneId) === slot) buildSlots.delete(phone.phoneId);
       return cancelled;
@@ -288,12 +288,12 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     try {
       await before;
       for (let current = buildSlots.get(id); current; current = buildSlots.get(id)) {
-        // Its request is out: its job id (or its end) comes first.
+        // Its upload or request is out: its job id (or its end) comes first.
         if (!current.job) {
           await current.jobKnown;
           continue;
         }
-        const cancelled = await cancelSlot(phone, current as BuildSlot & { job: string });
+        const cancelled = await cancelSlot(phone, current, current.job);
         ctx.logger?.info?.("cloud_phone.previous_job_cancelled", { tool: name, cancelled });
         // Cancelled, or ended on its own meanwhile: its slot is free.
         if (buildSlots.get(id) !== current) continue;
@@ -368,17 +368,25 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
    * Runs one of the phone's tools to its end: a call past 45 s is read back, a
    * build past 40 s is followed as a job. A phone that ended before the first
    * call answers `CloudPhoneGoneError`, and the service tries a fresh one.
+   * `args` may be made once the build holds the phone (its upload), so a
+   * build that waits, or is refused, never replaces a running build's files.
    */
-  async function tool(phone: CloudPhoneHeld, name: string, args: Record<string, unknown>, doing: string): Promise<CloudPhoneToolAnswer> {
-    // A build holds the phone's slot from before its request until it ends (or a newer build or a stop takes it).
+  async function tool(
+    phone: CloudPhoneHeld,
+    name: string,
+    args: Record<string, unknown> | (() => Promise<Record<string, unknown>>),
+    doing: string,
+  ): Promise<CloudPhoneToolAnswer> {
+    // A build holds the phone's slot from before its upload until it ends (or a newer build or a stop takes it).
     const slot = BUILD_JOB_TOOLS.has(name) ? await claimBuild(phone, name) : null;
-    // Its limits run from its own request: waiting for an older build to stop doesn't count.
-    const by = Date.now() + TOOL_WAIT_MS;
     const replaced = (): boolean => !!slot && buildSlots.get(phone.phoneId) !== slot;
     let job: string | null = null;
     let reported = false;
     try {
-      let answer = await nomac(phone, "POST", `/tools/${name}`, args, newKey());
+      const body = typeof args === "function" ? await args() : args;
+      // Its limits run from its own request: waiting for an older build to stop doesn't count.
+      const by = Date.now() + TOOL_WAIT_MS;
+      let answer = await nomac(phone, "POST", `/tools/${name}`, body, newKey());
       if (isGone(answer)) throw new CloudPhoneGoneError();
       if (answer.status === 200) ctx.touched(phone);
       answer = await calledThrough(phone, answer, doing, by);
@@ -444,7 +452,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
         // that failed keeps the slot, so a stop or the next build tries again.
         if (!replaced()) {
           if (job && slot.job === job) {
-            const cancelled = await cancelSlot(phone, slot as BuildSlot & { job: string });
+            const cancelled = await cancelSlot(phone, slot, job);
             ctx.logger?.warn?.("cloud_phone.job_abandoned", { tool: name, cancelled });
           } else {
             buildSlots.delete(phone.phoneId);
@@ -551,11 +559,11 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     async cancelRunningJob(phone) {
       const slot = buildSlots.get(phone.phoneId);
       if (!slot) return false;
-      // A build whose request is still out names its job first (the service waits a few seconds at most).
+      // A build still uploading or waiting on its request names its job first (the service waits a few seconds at most).
       if (!slot.job) await slot.jobKnown;
       if (!slot.job || buildSlots.get(phone.phoneId) !== slot) return false;
       // Still followed (and cancelled when its follower gives up) unless the cancel went through.
-      return cancelSlot(phone, slot as BuildSlot & { job: string });
+      return cancelSlot(phone, slot, slot.job);
     },
 
     async run(phone, input) {
@@ -566,14 +574,13 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       // Before the upload: env values this phone can't take cost no upload and no build.
       const env = input.env ? phoneEnv(input.env) : null;
       if (env && "refused" in env) return env.refused;
-      const placed = await uploadPacked(phone, input.project, input.name, "the project");
-      return withSavedLog(await tool(phone, "app_run", {
-        path: onPhone(placed.root, input.sub),
+      return withSavedLog(await tool(phone, "app_run", async () => ({
+        path: onPhone((await uploadPacked(phone, input.project, input.name, "the project")).root, input.sub),
         ...(input.scheme ? { scheme: input.scheme } : {}),
         ...(input.configuration ? { configuration: input.configuration } : {}),
         ...(env ? { env: env.env } : {}),
         ...(input.clean ? { clean: true } : {}),
-      }, "Building and running the app"), "build");
+      }), "Building and running the app"), "build");
     },
 
     async install(phone, input) {
@@ -696,12 +703,11 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     },
 
     async test(phone, input) {
-      const placed = await uploadPacked(phone, input.project, input.name, "the project");
-      return withSavedLog(await tool(phone, "tests_run", {
-        path: onPhone(placed.root, input.sub),
+      return withSavedLog(await tool(phone, "tests_run", async () => ({
+        path: onPhone((await uploadPacked(phone, input.project, input.name, "the project")).root, input.sub),
         ...(input.scheme ? { scheme: input.scheme } : {}),
         ...(input.only ? { only: input.only } : {}),
-      }, "Running the tests"), "tests");
+      }), "Running the tests"), "tests");
     },
   };
 }

@@ -86,8 +86,10 @@ survive between runs. A new copy waits up to 20 s, else answers
   the copy's prepare answers `workCopy.copyHead` (`{ head, subject,
   uncommitted }`, null when git could not read it). The CLI adds
   `workCopy.asIs` (both commits, `sameCommit`, `warning`) and warns on stderr
-  when the copy is not at the local HEAD, either side has uncommitted changes,
-  or an older machine sent no `copyHead`.
+  when the copy is not at the local HEAD, either side has uncommitted changes
+  (untracked, non-ignored files count), or an older machine sent no
+  `copyHead`. A failed as-is call names no commit, so it warns that the
+  failure may come from code that isn't the local HEAD.
 - **Files made there stay**: untracked, non-ignored files the last sync did not
   write are kept (`filesMadeHere`, listed as `workCopy.keptFiles`) unless the
   sync would overwrite one.
