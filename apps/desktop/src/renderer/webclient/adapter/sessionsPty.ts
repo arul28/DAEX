@@ -491,6 +491,55 @@ export function createSessionsPtyNamespaces(infra: AdapterInfra): SessionsPtyNam
         appliedToAll,
       ));
     },
+    setWorkGroup: async (
+      sessionId: string,
+      group: import("../../../shared/workGroups").SessionWorkGroup | null,
+      pin?: RuntimePinArg,
+    ) => {
+      assertWebRuntimePinRoutable("sessions.setWorkGroup", pin, infra);
+      const result = await commands.call<unknown>(
+        "session.setWorkGroup",
+        { sessionId, group },
+        mutation,
+      );
+      notifySessionsChanged([sessionId]);
+      return sessionLifecycleApplied(result);
+    },
+    updateWorkGroup: async (
+      groupId: string,
+      patch: { name?: string | null; icon?: string | null; color?: string | null },
+      pin?: RuntimePinArg,
+    ) => {
+      assertWebRuntimePinRoutable("sessions.updateWorkGroup", pin, infra);
+      const result = await commands.call<{ updated: number; group: import("../../../shared/workGroups").SessionWorkGroup | null }>(
+        "session.updateWorkGroup",
+        { groupId, ...patch },
+        mutation,
+      );
+      notifySessionsChanged([]);
+      return result;
+    },
+    dissolveWorkGroup: async (
+      groupId: string,
+      pin?: RuntimePinArg,
+    ) => {
+      assertWebRuntimePinRoutable("sessions.dissolveWorkGroup", pin, infra);
+      const result = await commands.call<{ updated?: number } | number>(
+        "session.dissolveWorkGroup",
+        { groupId },
+        mutation,
+      );
+      notifySessionsChanged([]);
+      return typeof result === "number" ? result : (result?.updated ?? 0);
+    },
+    listWorkGroups: async (pin?: RuntimePinArg) => {
+      assertWebRuntimePinRoutable("sessions.listWorkGroups", pin, infra);
+      return commands.call<import("../../../shared/workGroups").WorkGroupSummary[]>(
+        "session.listWorkGroups",
+        {},
+        { fallback: [], idempotent: true },
+      );
+    },
     /**
      * Work-board drag. No optimistic patch: a move writes several lifecycle
      * columns at once (and one of them raises the attention hand), so the honest

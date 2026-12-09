@@ -34,6 +34,15 @@ import type {
 } from "../../../shared/types";
 import { normalizeSessionStatusNote } from "../../../shared/sessionStatusNote";
 import {
+  createSessionWorkGroupId,
+  normalizeSessionWorkGroup,
+  parseSessionWorkGroupJson,
+  serializeSessionWorkGroup,
+  type SessionPrFollowUpVerdict,
+  type SessionWorkGroup,
+  type WorkGroupSummary,
+} from "../../../shared/workGroups";
+import {
   isSessionActivityValue,
   nextAgentActivityReport,
   nextDetectedActivityReport,
@@ -79,6 +88,7 @@ type SessionRow = {
   archivedAt: string | null;
   settledAt: string | null;
   statusNote: string | null;
+  workGroupJson: string | null;
   activityStatusJson: string | null;
   activityStatusChangedAt: string | null;
   attentionRequestedAt: string | null;
@@ -159,6 +169,7 @@ const SESSION_COLUMNS = `
   s.archived_at as archivedAt,
   s.settled_at as settledAt,
   s.status_note as statusNote,
+  s.work_group_json as workGroupJson,
   s.activity_status_json as activityStatusJson,
   s.activity_status_changed_at as activityStatusChangedAt,
   s.attention_requested_at as attentionRequestedAt,
@@ -754,6 +765,11 @@ export function createSessionService({
    *   - exit code 0 is the SETTLED path — the process declaring it's done — and
    *     must never raise a hand.
    */
+  // In-memory Jev PR follow-up verdicts (fallback cleanly to deterministic cues after restart)
+  // and sessions the user explicitly ungrouped so Jev auto-matching respects their choice.
+  const prFollowUpVerdicts = new Map<string, SessionPrFollowUpVerdict>();
+  const manuallyUngroupedSessionIds = new Set<string>();
+
   const isFailedSessionEnd = (
     exitCode: number | null | undefined,
     status: TerminalSessionStatus,
@@ -1005,6 +1021,8 @@ export function createSessionService({
       archivedAt: row.archivedAt ?? null,
       settledAt: normalizeIsoTimestamp(row.settledAt),
       statusNote: normalizeSessionStatusNote(row.statusNote),
+      workGroup: parseSessionWorkGroupJson(row.workGroupJson),
+      prFollowUpVerdict: prFollowUpVerdicts.get(row.id) ?? null,
       activityStatus,
       activityStatusChangedAt: normalizeIsoTimestamp(row.activityStatusChangedAt) ?? activityStatus?.updatedAt ?? null,
       attentionRequestedAt: normalizeIsoTimestamp(row.attentionRequestedAt),
@@ -3003,6 +3021,257 @@ export function createSessionService({
         );
         statusNoteUpdatedAtById.set(id, new Date().toISOString());
       });
+    },
+
+    setWorkGroup(sessionId: string, group: SessionWorkGroup | null): boolean {
+      const normalized = group ? normalizeSessionWorkGroup(group) : null;
+      if (group && !normalized) {
+        throw new Error("Invalid work group: requires non-empty id and name.");
+      }
+      const trimmed = sessionId.trim();
+      if (!trimmed) return false;
+      const resolvedRow = db.get<{ id: string }>(
+        "select id from terminal_sessions where id = ? or chat_session_id = ? limit 1",
+        [trimmed, trimmed],
+      );
+      if (!resolvedRow) return false;
+      const targetId = resolvedRow.id;
+      const serialized = serializeSessionWorkGroup(normalized);
+      const changed = mutateSessionMeta(targetId, (id) => {
+        db.run(
+          "update terminal_sessions set work_group_json = ? where id = ?",
+          [serialized, id],
+        );
+      });
+      if (changed) {
+        if (normalized) {
+          manuallyUngroupedSessionIds.delete(targetId);
+          manuallyUngroupedSessionIds.delete(trimmed);
+        } else {
+          manuallyUngroupedSessionIds.add(targetId);
+        }
+      }
+      return changed;
+    },
+
+    setLaneWorkGroup(laneId: string, group: SessionWorkGroup | null): string[] {
+      const normalized = group ? normalizeSessionWorkGroup(group) : null;
+      if (group && !normalized) {
+        throw new Error("Invalid work group: requires non-empty id and name.");
+      }
+      const trimmedLane = laneId.trim();
+      if (!trimmedLane) return [];
+      const rows = db.all<{ id: string }>(
+        "select id from terminal_sessions where lane_id = ? and archived_at is null",
+        [trimmedLane],
+      );
+      const updatedIds: string[] = [];
+      const serialized = serializeSessionWorkGroup(normalized);
+      for (const row of rows) {
+        const changed = mutateSessionMeta(row.id, (id) => {
+          db.run(
+            "update terminal_sessions set work_group_json = ? where id = ?",
+            [serialized, id],
+          );
+        });
+        if (changed) {
+          if (normalized) {
+            manuallyUngroupedSessionIds.delete(row.id);
+          } else {
+            manuallyUngroupedSessionIds.add(row.id);
+          }
+          updatedIds.push(row.id);
+        }
+      }
+      return updatedIds;
+    },
+
+    findWorkGroup(idOrName: string): SessionWorkGroup | null {
+      const needle = idOrName.trim();
+      if (!needle) return null;
+      const lower = needle.toLowerCase();
+      const rows = db.all<{ workGroupJson: string | null }>(
+        "select work_group_json as workGroupJson from terminal_sessions where work_group_json is not null and archived_at is null",
+      );
+      let nameMatch: SessionWorkGroup | null = null;
+      for (const row of rows) {
+        const current = parseSessionWorkGroupJson(row.workGroupJson);
+        if (!current) continue;
+        if (current.id === needle) return current;
+        if (!nameMatch && current.name.trim().toLowerCase() === lower) {
+          nameMatch = current;
+        }
+      }
+      return nameMatch;
+    },
+
+    resolveOrCreateWorkGroup(input: {
+      id?: string | null;
+      name?: string | null;
+      icon?: string | null;
+      color?: string | null;
+    }): SessionWorkGroup | null {
+      const rawId = typeof input.id === "string" ? input.id.trim() : "";
+      const rawName = typeof input.name === "string" ? input.name.trim() : "";
+      const existingById = rawId
+        ? (() => {
+            const rows = db.all<{ workGroupJson: string | null }>(
+              "select work_group_json as workGroupJson from terminal_sessions where work_group_json is not null and archived_at is null",
+            );
+            for (const row of rows) {
+              const current = parseSessionWorkGroupJson(row.workGroupJson);
+              if (current && current.id === rawId) return current;
+            }
+            return null;
+          })()
+        : null;
+      const existingByName = !existingById && rawName
+        ? (() => {
+            const lower = rawName.toLowerCase();
+            const rows = db.all<{ workGroupJson: string | null }>(
+              "select work_group_json as workGroupJson from terminal_sessions where work_group_json is not null and archived_at is null",
+            );
+            for (const row of rows) {
+              const current = parseSessionWorkGroupJson(row.workGroupJson);
+              if (current && current.name.trim().toLowerCase() === lower) return current;
+            }
+            return null;
+          })()
+        : null;
+      const existing = existingById ?? existingByName;
+      if (existing) {
+        return normalizeSessionWorkGroup({
+          id: existing.id,
+          name: rawName || existing.name,
+          icon: input.icon !== undefined ? input.icon : (existing.icon ?? null),
+          color: input.color !== undefined ? input.color : (existing.color ?? null),
+        });
+      }
+      const nextName = rawName || rawId;
+      if (!nextName) return null;
+      const nextId = rawId && rawId.startsWith("grp_") ? rawId : createSessionWorkGroupId(nextName);
+      return normalizeSessionWorkGroup({
+        id: nextId,
+        name: nextName,
+        ...(input.icon ? { icon: input.icon } : {}),
+        ...(input.color ? { color: input.color } : {}),
+      });
+    },
+
+    isManuallyUngrouped(sessionId: string): boolean {
+      return manuallyUngroupedSessionIds.has(sessionId);
+    },
+
+    setPrFollowUpVerdict(sessionId: string, verdict: SessionPrFollowUpVerdict | null): void {
+      if (verdict) {
+        prFollowUpVerdicts.set(sessionId, verdict);
+      } else {
+        prFollowUpVerdicts.delete(sessionId);
+      }
+      emitChanged({ sessionId, reason: "meta-updated" });
+    },
+
+    updateWorkGroup(
+      groupId: string,
+      patch: { name?: string | null; icon?: string | null; color?: string | null },
+    ): { updated: number; group: SessionWorkGroup | null } {
+      const needle = groupId.trim();
+      if (!needle) return { updated: 0, group: null };
+      const rows = db.all<{ id: string; workGroupJson: string | null }>(
+        "select id, work_group_json as workGroupJson from terminal_sessions where work_group_json is not null",
+      );
+      const lowerNeedle = needle.toLowerCase();
+      let targetId = needle;
+      const hasExactId = rows.some((row) => parseSessionWorkGroupJson(row.workGroupJson)?.id === needle);
+      if (!hasExactId) {
+        const byName = rows
+          .map((row) => parseSessionWorkGroupJson(row.workGroupJson))
+          .find((g) => g && g.name.trim().toLowerCase() === lowerNeedle);
+        if (byName) targetId = byName.id;
+      }
+      let updated = 0;
+      let latestGroup: SessionWorkGroup | null = null;
+      for (const row of rows) {
+        const current = parseSessionWorkGroupJson(row.workGroupJson);
+        if (!current || current.id !== targetId) continue;
+        const nextCandidate: SessionWorkGroup = {
+          id: current.id,
+          name: patch.name !== undefined && patch.name !== null ? patch.name : current.name,
+          icon: patch.icon !== undefined ? patch.icon : (current.icon ?? null),
+          color: patch.color !== undefined ? patch.color : (current.color ?? null),
+        };
+        const normalized = normalizeSessionWorkGroup(nextCandidate);
+        if (!normalized) {
+          throw new Error("Invalid work group update: name must be non-empty.");
+        }
+        db.run(
+          "update terminal_sessions set work_group_json = ? where id = ?",
+          [serializeSessionWorkGroup(normalized), row.id],
+        );
+        latestGroup = normalized;
+        updated += 1;
+        emitChanged({ sessionId: row.id, reason: "meta-updated" });
+      }
+      return { updated, group: latestGroup };
+    },
+
+    dissolveWorkGroup(groupId: string): number {
+      const needle = groupId.trim();
+      if (!needle) return 0;
+      const rows = db.all<{ id: string; workGroupJson: string | null }>(
+        "select id, work_group_json as workGroupJson from terminal_sessions where work_group_json is not null",
+      );
+      const lowerNeedle = needle.toLowerCase();
+      let targetId = needle;
+      const hasExactId = rows.some((row) => parseSessionWorkGroupJson(row.workGroupJson)?.id === needle);
+      if (!hasExactId) {
+        const byName = rows
+          .map((row) => parseSessionWorkGroupJson(row.workGroupJson))
+          .find((g) => g && g.name.trim().toLowerCase() === lowerNeedle);
+        if (byName) targetId = byName.id;
+      }
+      let updated = 0;
+      for (const row of rows) {
+        const current = parseSessionWorkGroupJson(row.workGroupJson);
+        if (!current || current.id !== targetId) continue;
+        db.run("update terminal_sessions set work_group_json = null where id = ?", [row.id]);
+        updated += 1;
+        emitChanged({ sessionId: row.id, reason: "meta-updated" });
+      }
+      return updated;
+    },
+
+    listWorkGroups(): WorkGroupSummary[] {
+      const rows = db.all<{
+        id: string;
+        workGroupJson: string | null;
+        archivedAt: string | null;
+        settledAt: string | null;
+      }>(
+        "select id, work_group_json as workGroupJson, archived_at as archivedAt, settled_at as settledAt from terminal_sessions where work_group_json is not null and archived_at is null",
+      );
+      const byId = new Map<string, WorkGroupSummary>();
+      for (const row of rows) {
+        const group = parseSessionWorkGroupJson(row.workGroupJson);
+        if (!group) continue;
+        let entry = byId.get(group.id);
+        if (!entry) {
+          entry = { group, sessionIds: [], activeCount: 0, totalCount: 0 };
+          byId.set(group.id, entry);
+        } else {
+          // Prefer whichever member carries icon/color metadata if another omitted it.
+          entry.group = {
+            id: entry.group.id,
+            name: entry.group.name,
+            icon: entry.group.icon ?? group.icon ?? null,
+            color: entry.group.color ?? group.color ?? null,
+          };
+        }
+        entry.sessionIds.push(row.id);
+        entry.totalCount += 1;
+        if (!row.settledAt) entry.activeCount += 1;
+      }
+      return [...byId.values()].sort((a, b) => a.group.name.localeCompare(b.group.name));
     },
 
     /** Store one host-timestamped, fixed-value activity report for this session. */

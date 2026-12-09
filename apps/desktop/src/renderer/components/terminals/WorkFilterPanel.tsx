@@ -20,7 +20,10 @@ import { MenuSettingsFooter } from "../ui/MenuSettingsFooter";
 import { MENU_CONTENT_CLASS, MENU_ITEM_CLASS, MENU_SEPARATOR_CLASS } from "../ui/paneMenuTokens";
 import { LaneCombobox, type LaneComboboxLane } from "./LaneCombobox";
 import { ToolLogo } from "./ToolLogos";
+import type { SessionWorkGroup } from "../../../shared/workGroups";
+import { WorkGroupGlyph } from "./WorkGroupUi";
 import {
+  UNGROUPED_WORK_GROUP_FILTER_KEY,
   WORK_STATUS_FILTERS,
   WORK_TOOL_FAMILIES,
   activeWorkSessionFilterLabels,
@@ -248,6 +251,7 @@ export type WorkFilterPanelProps = {
   filters: WorkSessionFilters;
   onFiltersChange?: (update: (prev: WorkSessionFilters) => WorkSessionFilters) => void;
   machines: readonly WorkFilterMachineOption[];
+  workGroups?: readonly SessionWorkGroup[];
   lanes: LaneComboboxLane[];
   laneId: string;
   onLaneIdChange: (laneId: string) => void;
@@ -264,6 +268,7 @@ export function WorkFilterPanel({
   filters,
   onFiltersChange,
   machines,
+  workGroups = [],
   lanes,
   laneId,
   onLaneIdChange,
@@ -356,6 +361,28 @@ export function WorkFilterPanel({
                   selected={filters.machine}
                   onToggle={(id) => onFiltersChange((prev) => ({ ...prev, machine: toggle(prev.machine, id) }))}
                   onClear={() => onFiltersChange((prev) => ({ ...prev, machine: [] }))}
+                />
+              </FieldRow>
+            ) : null}
+            {workGroups.length > 0 || (filters.group?.length ?? 0) > 0 ? (
+              <FieldRow label="Group">
+                <MultiSelect
+                  label="Group"
+                  options={[
+                    ...workGroups.map((group) => ({
+                      key: group.id,
+                      label: group.name,
+                      icon: <WorkGroupGlyph icon={group.icon} color={group.color} size={11} />,
+                    })),
+                    {
+                      key: UNGROUPED_WORK_GROUP_FILTER_KEY,
+                      label: "Ungrouped",
+                      dim: true,
+                    },
+                  ]}
+                  selected={filters.group ?? []}
+                  onToggle={(id) => onFiltersChange((prev) => ({ ...prev, group: toggle(prev.group ?? [], id) }))}
+                  onClear={() => onFiltersChange((prev) => ({ ...prev, group: [] }))}
                 />
               </FieldRow>
             ) : null}

@@ -1,4 +1,5 @@
 import type { SessionToolUse } from "../sessionToolUse";
+import type { SessionWorkGroup } from "../workGroups";
 import type {
   AgentChatCodexApprovalPolicy,
   AgentChatCodexConfigSource,
@@ -1444,6 +1445,7 @@ export type SyncRosterChat = {
    */
   settledAt?: string | null;
   statusNote?: string | null;
+  workGroup?: SessionWorkGroup | null;
   activityStatus?: SessionActivityReport | null;
   attentionRequestedAt?: string | null;
   attentionMessage?: string | null;
@@ -3246,6 +3248,10 @@ export type SyncRemoteCommandAction =
   | "session.wakeSession"
   | "session.wakeSessions"
   | "session.setSettleOverride"
+  | "session.setWorkGroup"
+  | "session.updateWorkGroup"
+  | "session.dissolveWorkGroup"
+  | "session.listWorkGroups"
   | "session.moveOnBoard"
   | "session.undoBoardMove"
   | "session.clearWokeMarker"

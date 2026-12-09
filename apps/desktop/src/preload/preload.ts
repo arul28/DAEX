@@ -9869,6 +9869,60 @@ const adeBridge = {
       );
       return sessionLifecycleApplied(result);
     },
+    setWorkGroup: async (
+      sessionId: string,
+      group: import("../shared/workGroups").SessionWorkGroup | null,
+      pin?: OpenProjectBinding | null,
+    ): Promise<boolean> => {
+      const args = { sessionId, group };
+      const result = await callPinnedOrBoundRuntimeActionOr<unknown>(
+        pin,
+        "session",
+        "setWorkGroup",
+        { args },
+        () => ipcRenderer.invoke(IPC.sessionsSetWorkGroup, args),
+      );
+      return sessionLifecycleApplied(result);
+    },
+    updateWorkGroup: async (
+      groupId: string,
+      patch: { name?: string | null; icon?: string | null; color?: string | null },
+      pin?: OpenProjectBinding | null,
+    ): Promise<{ updated: number; group: import("../shared/workGroups").SessionWorkGroup | null }> => {
+      const args = { groupId, ...patch };
+      return callPinnedOrBoundRuntimeActionOr<{ updated: number; group: import("../shared/workGroups").SessionWorkGroup | null }>(
+        pin,
+        "session",
+        "updateWorkGroup",
+        { args },
+        () => ipcRenderer.invoke(IPC.sessionsUpdateWorkGroup, args),
+      );
+    },
+    dissolveWorkGroup: async (
+      groupId: string,
+      pin?: OpenProjectBinding | null,
+    ): Promise<number> => {
+      const args = { groupId };
+      const result = await callPinnedOrBoundRuntimeActionOr<number | { updated?: number }>(
+        pin,
+        "session",
+        "dissolveWorkGroup",
+        { args },
+        () => ipcRenderer.invoke(IPC.sessionsDissolveWorkGroup, args),
+      );
+      return typeof result === "number" ? result : (result?.updated ?? 0);
+    },
+    listWorkGroups: async (
+      pin?: OpenProjectBinding | null,
+    ): Promise<import("../shared/workGroups").WorkGroupSummary[]> => {
+      return callPinnedOrBoundRuntimeActionOr<import("../shared/workGroups").WorkGroupSummary[]>(
+        pin,
+        "session",
+        "listWorkGroups",
+        { args: {} },
+        () => ipcRenderer.invoke(IPC.sessionsListWorkGroups),
+      );
+    },
     /**
      * Move a chat between Work-board columns. Resolves with the move id and the
      * instant the undo window closes, or `changed: false` when the card was

@@ -59,3 +59,13 @@ and the message arrives at the next turn boundary. Handle it then.
 
 Snoozing a row is the user's call; do not snooze. To come back to something
 later, use the table under **Waiting for work to finish** in SKILL.md.
+
+## Workstream Groups
+
+Workstream Groups organize related chats and lanes under one heading in the
+Work sidebar and Groups Kanban board (cross-lane and cross-machine).
+
+- **Inspect:** Check `$DAEX_WORK_GROUP_NAME` / `$DAEX_WORK_GROUP_ID` (unset when ungrouped), `daex groups list --text`, `daex groups show <id-or-name> --text`, `daex chat list --text` (shows a `group` column when any chat is grouped), or `daex chat show <session> --text`.
+- **Add / create:** `daex groups add "<name-or-id>" [<session-id...>] [--lane <lane-id>] [--icon <icon>] [--color <color>]` (alias: `daex groups create`). Passing an existing group's name or id always reuses that group — it never creates a duplicate. Omit session ids and `--lane` to group the current chat (`$DAEX_CHAT_SESSION_ID`).
+- **Update / ungroup:** `daex groups rename <id-or-name> "<new-name>"`, `daex groups update <id-or-name> [--name ...] [--icon ...] [--color ...]`, `daex groups remove [<session-id...>] [--lane <lane-id>]` (no group name — membership is 1:1), `daex groups dissolve <id-or-name>`, or shorthand `daex chat group "<name>" | --clear`.
+- **Auto-grouping:** Cross-lane spawns inherit the parent's group (or create one from the parent chat) automatically. Do not move a session out of a group the user explicitly set unless they ask. Run `daex help groups` for valid colors and icons.

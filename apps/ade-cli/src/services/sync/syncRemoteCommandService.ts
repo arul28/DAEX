@@ -4993,6 +4993,32 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
     if (!ok) throw new Error(`Session '${sessionId}' was not found.`);
     return { ok, sessionId, settleOverride: override };
   });
+  register("session.setWorkGroup", { viewerAllowed: true, queueable: true }, async (payload) => {
+    const sessionId = requireString(payload.sessionId, "session.setWorkGroup requires sessionId.");
+    const rawGroup = payload.group ?? null;
+    const group = rawGroup === null
+      ? null
+      : (await import("../../../../desktop/src/shared/workGroups")).normalizeSessionWorkGroup(rawGroup);
+    if (rawGroup !== null && !group) throw new Error("session.setWorkGroup requires a valid group or null.");
+    const ok = args.sessionService.setWorkGroup(sessionId, group);
+    if (!ok) throw new Error(`Session '${sessionId}' was not found.`);
+    return { ok, sessionId, workGroup: group };
+  });
+  register("session.updateWorkGroup", { viewerAllowed: true, queueable: true }, async (payload) => {
+    const groupId = requireString(payload.groupId, "session.updateWorkGroup requires groupId.");
+    return args.sessionService.updateWorkGroup(groupId, {
+      ...(payload.name !== undefined ? { name: typeof payload.name === "string" ? payload.name : null } : {}),
+      ...(payload.icon !== undefined ? { icon: typeof payload.icon === "string" ? payload.icon : null } : {}),
+      ...(payload.color !== undefined ? { color: typeof payload.color === "string" ? payload.color : null } : {}),
+    });
+  });
+  register("session.dissolveWorkGroup", { viewerAllowed: true, queueable: true }, async (payload) => {
+    const groupId = requireString(payload.groupId, "session.dissolveWorkGroup requires groupId.");
+    const updated = args.sessionService.dissolveWorkGroup(groupId);
+    return { ok: true, groupId, updated };
+  });
+  register("session.listWorkGroups", { viewerAllowed: true, queueable: false }, async () =>
+    args.sessionService.listWorkGroups());
   register("session.clearWokeMarker", { viewerAllowed: true, queueable: true }, async (payload) => {
     const sessionId = requireString(payload.sessionId, "session.clearWokeMarker requires sessionId.");
     return { ok: args.sessionService.clearWokeMarker(sessionId), sessionId };

@@ -5,6 +5,7 @@ import { useClampedFixedPosition, type FixedAnchor } from "../../hooks/useClampe
 import { cn } from "../ui/cn";
 import { MONO_FONT } from "../lanes/laneDesignTokens";
 import { isInsideRowHoverSuppress, isPointerOnRowHoverSuppress } from "../ui/rowHoverSuppress";
+import type { SessionLivingBrief, SessionWorkGroup } from "../../../shared/workGroups";
 import { ViewportOverlayHost } from "../ui/ViewportOverlayHost";
 
 /* ──────────────────────────────────────────────────────────────────────────
@@ -30,8 +31,8 @@ import { ViewportOverlayHost } from "../ui/ViewportOverlayHost";
    is the machine tower, an identity mark, exactly as on the row itself.
    ────────────────────────────────────────────────────────────────────────── */
 
-/** How long a pointer must rest on a row before the card appears. */
-export const SESSION_HOVER_CARD_DELAY_MS = 1000;
+/** How long a pointer must rest on a row before the Living Brief canvas card appears. */
+export const SESSION_HOVER_CARD_DELAY_MS = 360;
 /** Grace for crossing the gap from the row into the card. */
 const SESSION_HOVER_CARD_CLOSE_DELAY_MS = 140;
 /** Gap between the sidebar's right edge and the card. */
@@ -391,21 +392,76 @@ export function resetSessionHoverCardGroupForTests(): void {
   releasePointerHold();
 }
 
+export type SessionHoverCardBrief = {
+  brief: SessionLivingBrief;
+  statusLabel?: string | null;
+  statusToneClass?: string | null;
+  statusDotClass?: string | null;
+  workGroup?: SessionWorkGroup | null;
+  delta?: { additions: number; deletions: number; filesChanged: number } | null;
+  onSettle?: (() => void) | null;
+  onStartFollowUp?: (() => void) | null;
+};
+
 export function SessionHoverCard({
   anchor,
   title,
   rows,
+  brief,
   cardProps,
 }: {
   anchor: FixedAnchor;
   title: string;
   rows: SessionHoverCardRow[];
+  brief?: SessionHoverCardBrief | null;
   cardProps?: Pick<React.HTMLAttributes<HTMLElement>, "onMouseEnter" | "onMouseLeave">;
 }) {
-  // `rows.length` as the remeasure key: the card's height changes with its
-  // content, and a stale height would clamp against the wrong box.
-  const { ref, position } = useClampedFixedPosition(anchor, rows.length);
+  const measureKey = `${rows.length}:${brief?.brief.activeTasks.length ?? 0}:${brief?.brief.followUp.kind ?? "none"}`;
+  const { ref, position } = useClampedFixedPosition(anchor, measureKey);
   const reduceMotion = useReducedMotion();
+
+  // Pick at most ONE deduplicated sentence that adds context beyond the title.
+  // Never stack Goal + statusNote + lastOutputPreview + callout boxes.
+  const normalizedTitle = title.trim().toLowerCase();
+
+  const singleContext = React.useMemo<{
+    kind: "waiting" | "followup" | "summary";
+    text: string;
+    canSettle?: boolean;
+  } | null>(() => {
+    if (!brief) return null;
+    const distinctText = (candidate: string | null | undefined): string | null => {
+      const t = candidate?.trim();
+      if (!t || t.toLowerCase() === normalizedTitle) return null;
+      return t;
+    };
+    const b = brief.brief;
+    if (b.waitingOnYou) {
+      return { kind: "waiting", text: b.waitingOnYou };
+    }
+    if (b.followUp.kind === "optional_followup" || b.followUp.kind === "required_followup") {
+      return {
+        kind: "followup",
+        text: b.followUp.label ?? b.latestOutput ?? b.liveNote ?? "Follow-up pending after PR merge",
+        canSettle: b.followUp.kind === "optional_followup" && Boolean(brief.onSettle),
+      };
+    }
+    const text = distinctText(b.asked) ?? distinctText(b.latestOutput) ?? distinctText(b.liveNote);
+    return text ? { kind: "summary", text } : null;
+  }, [brief, normalizedTitle]);
+
+  const activeSummaryLine = React.useMemo<string | null>(() => {
+    if (!brief || brief.brief.activeTasks.length === 0) return null;
+    return brief.brief.activeTasks
+      .slice(0, 2)
+      .map((t) => t.label)
+      .join(" · ");
+  }, [brief]);
+
+  const hasDelta = Boolean(
+    brief?.delta && (brief.delta.additions > 0 || brief.delta.deletions > 0),
+  );
+  const hasSummarySection = Boolean(singleContext || activeSummaryLine);
 
   const card = (
     <motion.div
@@ -413,33 +469,102 @@ export function SessionHoverCard({
       role="tooltip"
       data-testid="session-hover-card"
       data-session-hover-card=""
-      className="ade-liquid-glass ade-liquid-glass-menu pointer-events-auto w-[24rem] max-w-[calc(100vw-2rem)] overflow-hidden rounded-xl border border-fg/[0.08] px-3 py-2.5 shadow-2xl"
+      className="ade-liquid-glass ade-liquid-glass-menu pointer-events-auto w-[20.5rem] max-w-[calc(100vw-2rem)] overflow-hidden rounded-xl border border-fg/[0.08] px-3.5 py-3 shadow-xl"
       initial={false}
       animate={{
         opacity: position ? 1 : 0,
-        x: reduceMotion ? 0 : position ? 0 : -6,
+        x: reduceMotion ? 0 : position ? 0 : -4,
       }}
       transition={{
-        duration: reduceMotion ? 0 : 0.14,
+        duration: reduceMotion ? 0 : 0.12,
         ease: [0.22, 1, 0.36, 1],
       }}
       style={{
-        /* `position` MUST be set inline. `.ade-liquid-glass` declares
-           `position: relative` (index.css), and a class at the same specificity
-           loses to it on source order — the card once laid out as a RELATIVE
-           box below the fold, painting correctly where nobody could see it.
-           The host is a viewport-sized fixed layer, so `absolute` here places
-           the card in viewport coordinates. */
         position: "absolute",
         left: position?.left ?? anchor.x,
         top: position?.top ?? anchor.y,
       }}
       {...cardProps}
     >
-      <div className="mb-1.5 truncate text-[13px] font-semibold leading-snug text-fg/90">
-        {title}
+      {/* Clean title row — no uppercase eyebrows, no pill borders */}
+      <div className="flex items-start justify-between gap-2.5">
+        <div className="line-clamp-2 min-w-0 flex-1 text-[13px] font-medium leading-snug text-fg/95">
+          {title}
+        </div>
+        {brief?.statusLabel ? (
+          <span
+            className={cn(
+              "mt-0.5 inline-flex shrink-0 items-center gap-1.5 text-[11px] font-medium",
+              brief.statusToneClass ?? "text-muted-fg/75",
+            )}
+          >
+            {brief.statusDotClass ? (
+              <span className={cn("h-1.5 w-1.5 rounded-full", brief.statusDotClass)} />
+            ) : null}
+            {brief.statusLabel}
+          </span>
+        ) : null}
       </div>
-      <div className="flex flex-col gap-1">
+
+      {/* Single quiet context sentence (zero boxes, zero labels, zero repetition) */}
+      {hasSummarySection ? (
+        <div className="mt-2 flex flex-col gap-1.5">
+          {singleContext ? (
+            <p
+              className={cn(
+                "line-clamp-3 text-[12px] leading-relaxed",
+                singleContext.kind === "waiting" ? "text-fg/90" : "text-muted-fg/85",
+              )}
+            >
+              {singleContext.kind === "waiting" ? (
+                <span
+                  aria-hidden
+                  className="mr-1.5 inline-block h-1.5 w-1.5 -translate-y-px rounded-full bg-amber-400"
+                />
+              ) : null}
+              {singleContext.text}
+              {singleContext.canSettle && brief?.onSettle ? (
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  onClick={(event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    brief.onSettle?.();
+                  }}
+                  className="ml-2 inline font-medium text-fg/80 underline decoration-fg/25 underline-offset-2 hover:text-fg"
+                >
+                  Settle
+                </button>
+              ) : null}
+            </p>
+          ) : null}
+
+          {activeSummaryLine ? (
+            <div className="flex items-center gap-2 text-[11.5px] text-muted-fg/75">
+              <span aria-hidden className="h-1.5 w-1.5 shrink-0 rounded-full bg-sky-400/90" />
+              <span className="min-w-0 flex-1 truncate">{activeSummaryLine}</span>
+              {hasDelta && brief?.delta ? (
+                <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-muted-fg/65">
+                  +{brief.delta.additions} -{brief.delta.deletions}
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* Quiet icon-led metadata footer */}
+      <div className="mt-2.5 flex flex-col gap-0.5 border-t border-fg/[0.06] pt-2">
+        {brief?.workGroup ? (
+          <div className="flex items-center gap-2 px-1 py-0.5 text-[11.5px] text-muted-fg/75">
+            <span
+              aria-hidden
+              className="mx-1 h-1.5 w-1.5 shrink-0 rounded-full bg-fg/35"
+            />
+            <span className="truncate">{brief.workGroup.name}</span>
+          </div>
+        ) : null}
         {rows.map((row) => (
           <SessionHoverCardFact key={row.id} row={row} />
         ))}

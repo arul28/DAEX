@@ -313,13 +313,13 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
     live: "all",
     read: [
       "get", "getDelta", "getLifecycleSettings", "list",
-      "readTranscriptTail",
+      "listWorkGroups", "readTranscriptTail",
     ],
     write: [
-      "backfillDeltas", "clearWokeMarker", "deleteSession", "moveOnBoard",
+      "backfillDeltas", "clearWokeMarker", "deleteSession", "dissolveWorkGroup", "moveOnBoard",
       "reportCliTurnSignal", "requestSessionAttention", "setSessionActivity", "setSessionStatusNote",
-      "setSettleOverride", "undoBoardMove", "snoozeSession", "snoozeSessions", "settleSession",
-      "settleSessions", "updateLifecycleSettings", "unsettleSession", "unsettleSessions",
+      "setSettleOverride", "setWorkGroup", "undoBoardMove", "snoozeSession", "snoozeSessions", "settleSession",
+      "settleSessions", "updateLifecycleSettings", "updateWorkGroup", "unsettleSession", "unsettleSessions",
       "updateMeta", "wakeSession", "wakeSessions",
     ],
   },
