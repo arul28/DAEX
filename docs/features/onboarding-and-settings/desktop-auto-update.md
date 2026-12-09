@@ -207,7 +207,11 @@ Beta builds come from `.github/workflows/beta.yml`.
   `logger.flushSync()` before force-quitting. A single short bound would kill
   Squirrel mid-staging.
   - **The bounds count awake time only.** A check runs every 5 s and adds at
-    most 15 s, so a sleep between two checks does not use up the bound.
+    most a third of the bound (15 s for the long bounds, 5 s for the 15 s
+    post-staging one), so a sleep between two checks does not use up the
+    bound. The awake time and the blocked time both cover the whole quit.
+    A main thread that blocks longer than one step at a time also counts only
+    that step, so a wedged quit is force-quit later, not never.
     Before this, a plain timer counted sleep (macOS timers do). A lid closed
     during staging then force-quit a healthy install when the Mac woke.
   - **The pending record keeps the evidence.** An escalation saves

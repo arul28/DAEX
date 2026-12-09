@@ -99,7 +99,8 @@ const DEFAULT_QUIT_HARD_DEADLINE_NO_STAGING_MS = 60_000;
 // computer sleeps (macOS timers run on a clock that keeps going in sleep), so a
 // lid closed during staging force-quit a healthy install the moment it woke and
 // killed Squirrel mid-staging. The deadline checks every few seconds and counts
-// at most one bounded step per check: the sleep between two checks adds no more.
+// at most one bounded step per check (a third of the bound, at least one check
+// interval): the sleep between two checks adds no more.
 const QUIT_DEADLINE_CHECK_MS = 5_000;
 const QUIT_DEADLINE_MAX_STEP_MS = 3 * QUIT_DEADLINE_CHECK_MS;
 // Once staging is done the installer is already running and about to replace
@@ -1056,8 +1057,10 @@ export function createAutoUpdateService({
   let escalationTimer: ReturnType<typeof setTimeout> | null = null;
   let stagingSlowWarnTimer: ReturnType<typeof setTimeout> | null = null;
   let quitArmedAtMs: number | null = null;
-  /** Awake time counted toward the escalation deadline now armed (see QUIT_DEADLINE_CHECK_MS). */
+  /** Awake time since the install's quit was armed (see QUIT_DEADLINE_CHECK_MS); `blockedMs` is the wall time. */
   let quitAwakeMs = 0;
+  /** When the last deadline check counted awake time. */
+  let quitLastCheckMs: number | null = null;
   let nativeStagingCompleted = false;
   let detachNativeStagingListener: (() => void) | null = null;
   let autoApplyScheduleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1172,6 +1175,7 @@ export function createAutoUpdateService({
     detachNativeStagingListener = null;
     quitArmedAtMs = null;
     quitAwakeMs = 0;
+    quitLastCheckMs = null;
     nativeStagingCompleted = false;
   }
 
@@ -2516,17 +2520,22 @@ export function createAutoUpdateService({
   // force-quit, and there is only ever one armed at a time.
   function armEscalation(delayMs: number, reason: "hard_deadline" | "post_staging"): void {
     if (escalationTimer) clearTimeout(escalationTimer);
-    quitAwakeMs = 0;
-    let lastCheckMs = nowMs();
+    const maxStepMs = Math.min(QUIT_DEADLINE_MAX_STEP_MS, Math.max(QUIT_DEADLINE_CHECK_MS, delayMs / 3));
+    // Counts the awake time up to now, so the deadline armed next starts from here.
+    const countAwake = () => {
+      const checkedAt = nowMs();
+      quitAwakeMs += Math.min(Math.max(0, checkedAt - (quitLastCheckMs ?? checkedAt)), maxStepMs);
+      quitLastCheckMs = checkedAt;
+    };
+    countAwake();
+    const armedAwakeMs = quitAwakeMs;
     const schedule = () => {
-      escalationTimer = setTimeout(check, Math.min(QUIT_DEADLINE_CHECK_MS, delayMs - quitAwakeMs));
+      escalationTimer = setTimeout(check, Math.min(QUIT_DEADLINE_CHECK_MS, delayMs - (quitAwakeMs - armedAwakeMs)));
       escalationTimer.unref?.();
     };
     const check = () => {
-      const checkedAt = nowMs();
-      quitAwakeMs += Math.min(Math.max(0, checkedAt - lastCheckMs), QUIT_DEADLINE_MAX_STEP_MS);
-      lastCheckMs = checkedAt;
-      if (quitAwakeMs < delayMs) {
+      countAwake();
+      if (quitAwakeMs - armedAwakeMs < delayMs) {
         schedule();
         return;
       }

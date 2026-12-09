@@ -3045,7 +3045,7 @@ describe("createAutoUpdateService", () => {
     service.dispose();
   });
 
-  it("force-quits once staging finished but the process never exited", async () => {
+  it("force-quits once staging finished but the process never exited, counting awake time", async () => {
     vi.useFakeTimers();
     const globalStatePath = makeStatePath();
     const updaterCacheDir = makeUpdaterCacheDir();
@@ -3079,16 +3079,19 @@ describe("createAutoUpdateService", () => {
     nativeUpdater.emit("update-downloaded");
     expect(forceQuit).not.toHaveBeenCalled();
 
-    await vi.advanceTimersByTimeAsync(15_000);
+    // A sleep inside the short window counts one check (5 s), not the window.
+    vi.setSystemTime(Date.now() + 6 * 60_000);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(forceQuit).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(10_000);
 
-    expect(forceQuit).toHaveBeenCalledWith({
-      blockedPhase: "app_quit",
-      blockedMs: 35_000,
-    });
+    // Awake time covers the whole quit, like the blocked time: 20 s staging + 15 s.
+    const blockedMs = 35_000 + 6 * 60_000;
+    expect(forceQuit).toHaveBeenCalledWith({ blockedPhase: "app_quit", blockedMs });
     expect(logger.error).toHaveBeenCalledWith("autoUpdate.quit_escalated", {
       blockedPhase: "app_quit",
-      blockedMs: 35_000,
-      awakeMs: 15_000,
+      blockedMs,
+      awakeMs: 35_000,
       reason: "post_staging",
       nativeStagingCompleted: true,
     });
