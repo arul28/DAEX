@@ -1239,6 +1239,9 @@ struct WorkChatSessionView: View {
   /// Observed ONLY by the leaf `WorkNowLiveFloatingPill` so stream polls NEVER
   /// invalidate `WorkChatSessionView.body` or the transcript.
   var livePillStore: WorkNowLivePillStore? = nil
+  /// False for read-only cross-project chats, personal chats, and side chats
+  /// where Work Tools must not poll or mutate device sources.
+  var workToolsEnabled: Bool = true
   /// Attach a Linear issue to this chat, from the composer's ⋯ (as on
   /// desktop). Nil when the host cannot.
   var onAttachIssue: (() -> Void)? = nil
@@ -3030,7 +3033,7 @@ struct WorkChatSessionView: View {
 
       WorkComposerPillRowVisibilityHost(
         store: activeLivePillStore,
-        allowLivePill: inputLockMessage == nil && !isPersonalChat && !chatSummaryContext.isSideChat,
+        allowLivePill: workToolsEnabled && inputLockMessage == nil && !isPersonalChat && !chatSummaryContext.isSideChat,
         hasOtherRowContent: pillRow.shown
       ) { livePillVisible in
         composerPillRow(noticeInline: pillRow.noticeInline, livePillVisible: livePillVisible)
@@ -3191,8 +3194,15 @@ struct WorkChatSessionView: View {
         }
         .overlay(alignment: .topTrailing) {
           // No row to sit in: the button floats where the row would be, over
-          // the thread, without reserving the band.
-          if !pillRow.shown, jumpToLatestVisible {
+          // the thread, without reserving the band. Uses the isolated leaf host
+          // so it hides whenever the composer pill row is shown solely for a
+          // live stream pill (no duplicate jump button).
+          WorkComposerFloatingJumpOverlayHost(
+            store: activeLivePillStore,
+            allowLivePill: workToolsEnabled && inputLockMessage == nil && !isPersonalChat && !chatSummaryContext.isSideChat,
+            hasOtherRowContent: pillRow.shown,
+            jumpVisible: jumpToLatestVisible
+          ) {
             // An explicit offset rather than an alignment guide: the guide was
             // dropped through the conditional overlay content and left the
             // button sitting on top of the composer's send button.
@@ -4115,7 +4125,7 @@ struct WorkChatSessionView: View {
     WorkLaneToolsIsolatedPoller(
       laneId: session.laneId,
       chatSessionId: session.id,
-      enabled: !isPersonalChat && !chatSummaryContext.isSideChat,
+      enabled: workToolsEnabled && !isPersonalChat && !chatSummaryContext.isSideChat,
       remoteDevices: chatSummaryContext.remoteDevices,
       duoPane: duoPane,
       relay: toolsRelay,
@@ -4126,7 +4136,7 @@ struct WorkChatSessionView: View {
     WorkLaneToolsIsolatedPoller(
       laneId: session.laneId,
       chatSessionId: session.id,
-      enabled: !isPersonalChat && !chatSummaryContext.isSideChat,
+      enabled: workToolsEnabled && !isPersonalChat && !chatSummaryContext.isSideChat,
       remoteDevices: chatSummaryContext.remoteDevices,
       duoPane: duoPane,
       relay: toolsRelay,

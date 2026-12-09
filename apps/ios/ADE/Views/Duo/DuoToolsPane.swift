@@ -446,7 +446,7 @@ struct DuoToolsPane<Content: View>: View {
       Color.clear
         .frame(height: headerInBar || hidesHeader ? 0 : headerHeight
           + (status != nil && !besideChat ? statusHeight - 8 : 0))
-      if !hidesHeader, let tab, let unified = WorkUnifiedToolTab(duoToolTab: tab) {
+      if let tab, let unified = WorkUnifiedToolTab(duoToolTab: tab) {
         DuoPaneUnifiedTabStrip(
           selected: unified,
           livePillStore: livePillStore,

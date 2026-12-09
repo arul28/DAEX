@@ -48,9 +48,14 @@ final class CloudIphoneLiveStore: ObservableObject {
     return Date().timeIntervalSince(personAt) < 12
   }
 
+  /// Monotonic counter incremented on `clear()` (account sign-out/switch) so
+  /// in-flight status polls started before sign-out cannot repopulate state.
+  private(set) var generation: Int = 0
+
   private init() {}
 
-  func noteStatus(_ status: CloudIphoneStatus, readAt: Date = Date()) {
+  func noteStatus(_ status: CloudIphoneStatus, readAt: Date = Date(), generation expectedGeneration: Int? = nil) {
+    if let expectedGeneration, expectedGeneration != generation { return }
     let samePhone = latestStatus?.phone?.id != nil && latestStatus?.phone?.id == status.phone?.id
     latestStatus = status
     self.readAt = readAt
@@ -75,6 +80,7 @@ final class CloudIphoneLiveStore: ObservableObject {
   }
 
   func clear() {
+    generation &+= 1
     latestStatus = nil
     readAt = nil
     if personAt != nil { personAt = nil }
@@ -265,6 +271,7 @@ struct CloudIphoneLiveViewer: View {
               sessionId: sessionId,
               laneId: laneId,
               title: "\(cloudIphoneDeviceName(status?.phone?.device)) · \(Brand.cloudName)",
+              isAgentActive: isAgentDrivingPhone,
               onBeforePick: { menuOpen = false }
             )
             .padding(.top, insets.top + 10)
@@ -637,6 +644,7 @@ struct CloudIphoneLiveViewer: View {
         sessionId: sessionId,
         laneId: laneId,
         currentLabel: "\(Brand.cloudName) iPhone",
+        isAgentActive: isAgentDrivingPhone,
         onMenuDismiss: { menuOpen = false }
       )
 
@@ -730,6 +738,23 @@ struct CloudIphoneLiveViewer: View {
       }
       .accessibilityIdentifier("CloudIphone.Close")
     }
+  }
+
+  /// True when an agent in this chat is actively driving the Cloud iPhone (so
+  /// picking another source asks the agent instead of switching mid-turn).
+  private var isAgentDrivingPhone: Bool {
+    if WorkChatToolHoldsStore.shared.hold(sessionId: sessionId, kind: "ios")?.isWaiting == true {
+      return true
+    }
+    guard status?.isReady == true else { return false }
+    if LiveStage.shared.session?.sourceContext?.isAgentTurnActive == true {
+      return true
+    }
+    if status?.chatSessionId == sessionId, let lastMs = status?.lastActivityAt, lastMs > 0 {
+      let ageSec = Date().timeIntervalSince1970 - (lastMs / 1000.0)
+      if ageSec >= 0 && ageSec < 25 { return true }
+    }
+    return false
   }
 
   private var headerDetail: String {

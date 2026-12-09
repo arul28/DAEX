@@ -687,16 +687,24 @@ PR Watch / Ship (`prs.setChatWatch`), Goals, Stop modes
 (`WorkChatStopCapability`, mirror of `shared/chatStopModes.ts`) and Restart
 agent session (`chat.restartSession`, optional).
 
-### Lane tool chips and the Work tools sheet
+### Unified Work tools drawer, source switching, and Now Live pill
 
-Read-only mirrors of the desktop Work tools, except Mac Desktop (watch, take
-control, start a display). Chips (`WorkLaneToolChips.swift`): the lane's
-simulator, **macOS**, browser, App Control, each gated on its action and asked
-of the lane's machine. The sheet polls `workTools.getLaneState` every 3 s while
-open; chips refresh every 10 s while the chat shows. Frames come from
-`workTools.readObservationPreview`. With `workTools.listDevServers` the browser
-sheet lists dev servers and **Open** (`workTools.openBrowserTab`). The live
-browser card can ask for a phone-size viewport. Mac Desktop streams H.264
+The chat header separates **Chat Actions** (`flowchart`) and **Tools**
+(`sidebar.right`, matching desktop). Tapping Tools opens
+`WorkUnifiedToolsDrawer.swift` / `WorkToolsPickerGrid.swift` (desktop's 2-column
+Bento picker + lazy horizontal tab strip in desktop's order: Git, Files, Proof,
+iOS, Android, Desktop, Browser, App Control; unified with `DuoToolsPane.swift`
+on wide layouts). Device tools share `SyncService+DeviceSources.swift` and
+`WorkToolSourceAndHoldBar.swift` (`chat.getDeviceSources`,
+`chat.setDeviceSource`, `workTools.listHolds`/`takeOver`/`handBack`) so local
+simulators, remote machines, and DAEX Cloud iPhone (`CloudIphoneLiveViewer.swift`
+on `LiveStage.swift`) switch in place. Active visual streams surface as a single
+isolated inline pill (`WorkNowLiveFloatingPill.swift`, backed by
+`WorkLaneToolsModel` in `WorkLaneToolChips.swift`), swipeable into the header
+Tools dot without invalidating the transcript. Browser and fallback panes use
+`WorkToolsSheet.swift` (`workTools.getLaneState` every 3 s while visible,
+`workTools.readObservationPreview`, `workTools.listDevServers`,
+`workTools.openBrowserTab`). Mac Desktop streams H.264
 (`MacDesktopLiveView.swift`); the phone never calls `macDesktop.stop` and sends
 input only after Take control. See
 [Apple device › the phone](../apple-device/README.md#the-phone-watch-and-control).

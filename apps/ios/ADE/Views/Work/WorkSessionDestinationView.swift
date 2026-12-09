@@ -1059,6 +1059,13 @@ struct WorkSessionDestinationView: View {
     shouldSteerActiveTurn || liveTurnActiveHint == true
   }
 
+  /// True when this chat can use Work Tools (Unified Tools Drawer, LiveStage
+  /// streams, and device source switching). Disabled for personal chats, side
+  /// chats, and read-only cross-project chats on the active host.
+  var canUseWorkTools: Bool {
+    !personalChat && sideChatParentSessionId == nil && (!isCrossProject || isRemoteMachineChat)
+  }
+
   /// Trailing nav-bar overflow menu for chat sessions: proof drawer plus lane
   /// shortcuts when the session is lane-backed.
   @ViewBuilder
@@ -1078,7 +1085,7 @@ struct WorkSessionDestinationView: View {
           WorkSideChatHeaderButton(answering: currentSideChatStatus.answering) { openSideChatFromActions() }
         }
         sessionHeaderMenu(session, toolbarLabel: false)
-        if !personalChat && sideChatParentSessionId == nil {
+        if canUseWorkTools {
           WorkToolsHeaderButton(livePillStore: livePillStore) {
             openUnifiedToolsDrawer()
           }
@@ -1099,8 +1106,8 @@ struct WorkSessionDestinationView: View {
       WorkChatRailButtons(
         model: headerMenuModel(session),
         session: session,
-        livePillStore: (!personalChat && sideChatParentSessionId == nil) ? livePillStore : nil,
-        onOpenToolsDrawer: (!personalChat && sideChatParentSessionId == nil) ? { openUnifiedToolsDrawer() } : nil,
+        livePillStore: canUseWorkTools ? livePillStore : nil,
+        onOpenToolsDrawer: canUseWorkTools ? { openUnifiedToolsDrawer() } : nil,
         onShowChatInfo: { showChatInfo() },
         onOpenTool: { openChatTool($0) },
         onOpenCloudIphone: { openCloudIphoneOnLiveStage() },
@@ -1218,6 +1225,7 @@ struct WorkSessionDestinationView: View {
     return LiveStageSourceContext(
       chatLaneId: duoToolLaneId,
       remoteDevices: remoteDevices,
+      isAgentTurnActive: chatTurnRuns,
       onAskAgent: { message in
         Task { _ = await sendMessage(message) }
       }
@@ -1228,6 +1236,7 @@ struct WorkSessionDestinationView: View {
   /// 2-column Bento Tool Grid when `tab == nil`, or directly to `tab`) or
   /// toggles `DuoToolsPane` on iPad/Duo.
   private func openUnifiedToolsDrawer(initial tab: WorkUnifiedToolTab? = nil) {
+    guard canUseWorkTools else { return }
     if let duoPane {
       let picked = tab
         ?? livePillStore.snapshot.primary?.unifiedTab
@@ -1242,6 +1251,7 @@ struct WorkSessionDestinationView: View {
   /// Opens DAEX Cloud iPhone directly onto `LiveStage` (full-screen on iPhone,
   /// beside/above/fullScreen on iPad & foldable Duo — retiring the old modal sheet).
   private func openCloudIphoneOnLiveStage() {
+    guard canUseWorkTools else { return }
     if let duoPane {
       duoPane.open(.cloudIphone)
     } else {
@@ -1697,6 +1707,7 @@ struct WorkSessionDestinationView: View {
     case .cloudIphone:
       openCloudIphoneOnLiveStage()
     case .simulator, .android, .macDesktop, .appControl, .browser:
+      guard canUseWorkTools else { return }
       if let duoPane {
         duoPane.open(tab, origin: origin)
       } else if let chip = toolsRelay.chips.first(where: { $0.duoToolTab == tab }) {
@@ -2276,6 +2287,7 @@ struct WorkSessionDestinationView: View {
           },
           remoteDevices: workRemoteWorkDevices(composerChatSummary?.remoteWork),
           livePillStore: livePillStore,
+          isChatTurnRunning: chatTurnRuns,
           initialTab: request.initialTab,
           onOpenLiveStage: { seed, targetLane in
             LiveStage.shared.open(
@@ -3378,6 +3390,7 @@ struct WorkSessionDestinationView: View {
     )
     chatView.ctoLive = ctoLiveModel
     chatView.livePillStore = livePillStore
+    chatView.workToolsEnabled = canUseWorkTools
     if let cardAnswerError, errorMessage == cardAnswerError.message {
       chatView.errorNoticeTitle = workCardAnswerErrorTitle
     }

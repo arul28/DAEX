@@ -325,8 +325,8 @@ struct WorkDeviceSourceBar: View {
       let result = await sourcesStore.setSource(sessionId: sessionId, kind: kind, option: option, using: syncService)
       if result.ok {
         onSwitchSource?(option)
-      } else {
-        switchError = result.error ?? "Couldn't switch the \(kind.noun)."
+      } else if let err = result.error {
+        switchError = err
       }
     }
   }
@@ -348,6 +348,7 @@ struct LiveStageSourceSwitcherRow: View {
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @ObservedObject private var sourcesStore = WorkChatDeviceSourcesStore.shared
   @ObservedObject private var stage = LiveStage.shared
+  @Environment(\.liveStageEmbeddedInDrawer) private var embeddedInDrawer
   @State private var switching = false
 
   private var syncService: SyncService { syncPublishes.service }
@@ -381,7 +382,7 @@ struct LiveStageSourceSwitcherRow: View {
   }
 
   var body: some View {
-    if options.count > 1, let sessionId {
+    if !embeddedInDrawer, options.count > 1, let sessionId {
       ADEMenu {
         Section(isAgentActive ? "Ask the agent to use" : "Switch \(kind.noun) source") {
           ForEach(options) { option in
@@ -445,6 +446,7 @@ struct LiveStageTopSourcePill: View {
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @ObservedObject private var sourcesStore = WorkChatDeviceSourcesStore.shared
   @ObservedObject private var stage = LiveStage.shared
+  @Environment(\.liveStageEmbeddedInDrawer) private var embeddedInDrawer
 
   private var syncService: SyncService { syncPublishes.service }
   private var remoteDevices: [WorkRemoteWorkDevice] { stage.session?.sourceContext?.remoteDevices ?? [] }
@@ -472,7 +474,7 @@ struct LiveStageTopSourcePill: View {
   }
 
   var body: some View {
-    if options.count > 1, let sessionId {
+    if !embeddedInDrawer, options.count > 1, let sessionId {
       ADEMenu {
         Section(isAgentActive ? "Ask the agent to use" : "Switch \(kind.noun) source") {
           ForEach(options) { option in

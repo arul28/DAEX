@@ -271,7 +271,9 @@ extension SyncService {
   }
 
   /// Full list of open tool holds for this chat (and its lane).
-  func fetchChatToolHolds(chatSessionId: String, laneId: String?) async -> [WorkToolHoldRecord] {
+  /// Returns `nil` on a transient RPC failure so callers preserve any active
+  /// hold UI instead of dropping a Take over / Return to agent bar on timeout.
+  func fetchChatToolHolds(chatSessionId: String, laneId: String?) async -> [WorkToolHoldRecord]? {
     guard supportsChatRemoteAction("workTools.listHolds", sessionId: chatSessionId) else { return [] }
     let scope = chatCommandScope(for: chatSessionId)
     var args: [String: Any] = ["chatSessionId": chatSessionId]
@@ -289,8 +291,8 @@ extension SyncService {
       )
       return list.holds.filter { !$0.holdId.isEmpty && !$0.kind.isEmpty }
     } catch {
-      deviceSourceLog.notice("tool_hold full list failed error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
-      return []
+      deviceSourceLog.warning("tool_hold full list failed error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
+      return nil
     }
   }
 
@@ -438,7 +440,22 @@ final class WorkChatDeviceSourcesStore: ObservableObject {
   }
 
   @Published private(set) var states: [String: SessionState] = [:]
-  private var writeSeq: [String: Int] = [:]
+  /// Per-(session, kind) sequence counter so overlapping writes for different
+  /// device tools (e.g. iOS + Android) never clobber each other or strand a spinner.
+  private var writeSeqByTool: [String: Int] = [:]
+  /// Per-session mutation generation so a slow `refresh` started before a
+  /// `setSource` never overwrites the newer confirmed pick.
+  private var mutationGenBySession: [String: Int] = [:]
+  /// Account-scope generation bumped on sign-out/switch so in-flight responses
+  /// from a previous account are dropped.
+  private var accountGen: Int = 0
+
+  func clearAll() {
+    accountGen &+= 1
+    writeSeqByTool.removeAll()
+    mutationGenBySession.removeAll()
+    if !states.isEmpty { states.removeAll() }
+  }
 
   func state(for sessionId: String) -> SessionState {
     states[sessionId] ?? SessionState()
@@ -448,14 +465,17 @@ final class WorkChatDeviceSourcesStore: ObservableObject {
     states[sessionId]?.sources[kind]
   }
 
+  /// Always refreshes when controls open so external changes (by the agent or
+  /// Desktop) and post-reconnect capability updates are reflected.
   func loadIfNeeded(sessionId: String, using sync: SyncService) async {
     guard !sessionId.isEmpty else { return }
-    if let existing = states[sessionId], existing.loaded || existing.unsupported { return }
     await refresh(sessionId: sessionId, using: sync)
   }
 
   func refresh(sessionId: String, using sync: SyncService) async {
     guard !sessionId.isEmpty else { return }
+    let startAccountGen = accountGen
+    let startMutationGen = mutationGenBySession[sessionId] ?? 0
     guard sync.supportsChatDeviceSources(sessionId: sessionId) else {
       var next = states[sessionId] ?? SessionState()
       next.unsupported = true
@@ -465,18 +485,22 @@ final class WorkChatDeviceSourcesStore: ObservableObject {
     }
     do {
       let fetched = try await sync.fetchChatDeviceSources(sessionId: sessionId)
+      guard accountGen == startAccountGen,
+            (mutationGenBySession[sessionId] ?? 0) == startMutationGen else { return }
       var next = states[sessionId] ?? SessionState()
       next.sources = fetched
       next.unsupported = false
       next.loaded = true
       states[sessionId] = next
     } catch {
-      deviceSourceLog.notice("getDeviceSources failed error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
+      deviceSourceLog.warning("getDeviceSources failed error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
     }
   }
 
   /// Writes the chat's device source choice. On older brains without
   /// `chat.setDeviceSource`, keeps a view-only local selection so the UI still flips cleanly.
+  /// Returns `ok: false` (with `error: nil`) if superseded by a newer pick for the same tool
+  /// or by an account sign-out so callers never flip LiveStage to a stale pick.
   @discardableResult
   func setSource(
     sessionId: String,
@@ -485,11 +509,12 @@ final class WorkChatDeviceSourcesStore: ObservableObject {
     using sync: SyncService
   ) async -> (ok: Bool, error: String?) {
     guard !sessionId.isEmpty else { return (false, nil) }
+    let startAccountGen = accountGen
     var current = states[sessionId] ?? SessionState()
-    let previous = current.sources
+    let previousKindChoice = current.sources[kind]
 
-    // Apply optimistic selection immediately.
-    var optimistic = previous
+    // Apply optimistic selection for this tool immediately.
+    var optimistic = current.sources
     let nowIso = ISO8601DateFormatter().string(from: Date())
     if option.isCloudIphone {
       optimistic[kind] = .cloud(chosenAt: nowIso)
@@ -498,6 +523,8 @@ final class WorkChatDeviceSourcesStore: ObservableObject {
     } else {
       optimistic[kind] = .machine(machineKey: option.key, machineName: option.name, chosenAt: nowIso)
     }
+
+    mutationGenBySession[sessionId] = (mutationGenBySession[sessionId] ?? 0) &+ 1
 
     // View-only fallback for older brains that cannot persist `chat.setDeviceSource`.
     guard sync.supportsChatDeviceSources(sessionId: sessionId) else {
@@ -508,8 +535,9 @@ final class WorkChatDeviceSourcesStore: ObservableObject {
       return (true, nil)
     }
 
-    let seq = (writeSeq[sessionId] ?? 0) + 1
-    writeSeq[sessionId] = seq
+    let toolKey = "\(sessionId)|\(kind.rawValue)"
+    let seq = (writeSeqByTool[toolKey] ?? 0) &+ 1
+    writeSeqByTool[toolKey] = seq
     current.sources = optimistic
     current.pendingKeyByKind[kind] = option.key
     states[sessionId] = current
@@ -525,22 +553,41 @@ final class WorkChatDeviceSourcesStore: ObservableObject {
 
     do {
       let confirmed = try await sync.setChatDeviceSource(sessionId: sessionId, kind: kind, source: target)
-      guard writeSeq[sessionId] == seq else { return (true, nil) }
+      guard accountGen == startAccountGen else { return (false, nil) }
+      guard writeSeqByTool[toolKey] == seq else {
+        // Superseded by a newer pick for this same tool: never report ok: true
+        // (would flip LiveStage to the older machine!).
+        return (false, nil)
+      }
       var settled = states[sessionId] ?? SessionState()
-      settled.sources = confirmed
+      // Merge only this tool's confirmed choice (plus any non-pending siblings) so
+      // an in-flight write on another tool isn't overwritten.
+      if let confirmedKind = confirmed[kind] {
+        settled.sources[kind] = confirmedKind
+      } else {
+        settled.sources.removeValue(forKey: kind)
+      }
+      for (otherKind, otherChoice) in confirmed where otherKind != kind && settled.pendingKeyByKind[otherKind] == nil {
+        settled.sources[otherKind] = otherChoice
+      }
       settled.loaded = true
       settled.unsupported = false
       settled.pendingKeyByKind.removeValue(forKey: kind)
       states[sessionId] = settled
       return (true, nil)
     } catch {
-      guard writeSeq[sessionId] == seq else { return (false, nil) }
+      guard accountGen == startAccountGen else { return (false, nil) }
+      guard writeSeqByTool[toolKey] == seq else { return (false, nil) }
       var rolledBack = states[sessionId] ?? SessionState()
-      rolledBack.sources = previous
+      if let previousKindChoice {
+        rolledBack.sources[kind] = previousKindChoice
+      } else {
+        rolledBack.sources.removeValue(forKey: kind)
+      }
       rolledBack.pendingKeyByKind.removeValue(forKey: kind)
       states[sessionId] = rolledBack
       let msg = SyncUserFacingError.message(for: error)
-      deviceSourceLog.notice("setDeviceSource failed error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
+      deviceSourceLog.warning("setDeviceSource failed error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
       return (false, msg)
     }
   }
@@ -556,6 +603,14 @@ final class WorkChatToolHoldsStore: ObservableObject {
   @Published private(set) var holdsBySession: [String: [WorkToolHoldRecord]] = [:]
   @Published private(set) var busyKeys: Set<String> = []
   @Published var lastError: String?
+  private var accountGen: Int = 0
+
+  func clearAll() {
+    accountGen &+= 1
+    if !holdsBySession.isEmpty { holdsBySession.removeAll() }
+    if !busyKeys.isEmpty { busyKeys.removeAll() }
+    lastError = nil
+  }
 
   func hold(sessionId: String, kind: String) -> WorkToolHoldRecord? {
     holdsBySession[sessionId]?.first { $0.kind == kind && ($0.isHeld || $0.isWaiting) }
@@ -567,7 +622,12 @@ final class WorkChatToolHoldsStore: ObservableObject {
 
   func refresh(sessionId: String, laneId: String?, using sync: SyncService) async {
     guard !sessionId.isEmpty else { return }
-    let fetched = await sync.fetchChatToolHolds(chatSessionId: sessionId, laneId: laneId)
+    let startAccountGen = accountGen
+    guard let fetched = await sync.fetchChatToolHolds(chatSessionId: sessionId, laneId: laneId) else {
+      // Transient fetch failure: preserve existing active holds instead of hiding takeover UI.
+      return
+    }
+    guard accountGen == startAccountGen else { return }
     if holdsBySession[sessionId] != fetched {
       holdsBySession[sessionId] = fetched
     }

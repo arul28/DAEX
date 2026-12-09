@@ -243,6 +243,9 @@ typealias LiveStagePreview = Never
 struct LiveStageSourceContext {
   let chatLaneId: String
   var remoteDevices: [WorkRemoteWorkDevice] = []
+  /// True while the chat's agent turn is actively running (so busy devices ask
+  /// the agent instead of silently switching sources mid-turn).
+  var isAgentTurnActive: Bool = false
   var onAskAgent: ((String) -> Void)? = nil
   var onSwitchSource: ((WorkDeviceKind, WorkToolMachineOption) -> Void)? = nil
 }
@@ -389,20 +392,30 @@ final class LiveStage: ObservableObject {
 
   /// Switches the currently displayed device on `LiveStage` to `option` (local
   /// Mac, remote Mac work copy, or DAEX Cloud iPhone).
+  /// Returns `false` when `option` is a remote computer that has no remote work
+  /// copy lane yet (the source choice was saved, so we close the misleading local
+  /// stream instead of continuing to show the wrong computer).
+  @discardableResult
   func switchDeviceSource(
     kind: WorkDeviceKind,
     to option: WorkToolMachineOption,
     defaultLaneId: String,
     chatSessionId: String?
-  ) {
-    let targetLaneId = option.isChat ? defaultLaneId : (option.remoteLaneId ?? defaultLaneId)
+  ) -> Bool {
+    if option.isCloudIphone {
+      switchInPlace(.cloudIphone(CloudIphoneLiveStore.shared.latestStatus), laneId: defaultLaneId, chatSessionId: chatSessionId)
+      session?.sourceContext?.onSwitchSource?(kind, option)
+      return true
+    }
+    let resolvedLaneId: String? = option.isChat ? defaultLaneId : option.remoteLaneId
+    guard let targetLaneId = resolvedLaneId, !targetLaneId.isEmpty else {
+      session?.sourceContext?.onSwitchSource?(kind, option)
+      close()
+      return false
+    }
     switch kind {
     case .ios:
-      if option.isCloudIphone {
-        switchInPlace(.cloudIphone(CloudIphoneLiveStore.shared.latestStatus), laneId: defaultLaneId, chatSessionId: chatSessionId)
-      } else {
-        switchInPlace(.simulator(nil), laneId: targetLaneId, chatSessionId: chatSessionId)
-      }
+      switchInPlace(.simulator(nil), laneId: targetLaneId, chatSessionId: chatSessionId)
     case .android:
       switchInPlace(.android(nil), laneId: targetLaneId, chatSessionId: chatSessionId)
     case .screen:
@@ -411,6 +424,7 @@ final class LiveStage: ObservableObject {
       switchInPlace(.appControl(nil), laneId: targetLaneId, chatSessionId: chatSessionId)
     }
     session?.sourceContext?.onSwitchSource?(kind, option)
+    return true
   }
 
   /// The person closed the stream: it leaves the stage and its opener (the

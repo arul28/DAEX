@@ -586,9 +586,10 @@ final class CloudIphoneModel: ObservableObject {
   func refreshStatus() async {
     statusRequest += 1
     let request = statusRequest
+    let cloudGen = CloudIphoneLiveStore.shared.generation
     defer { if request == statusRequest { statusReads &+= 1 } }
     guard supported else {
-      await readThroughAccount(request)
+      await readThroughAccount(request, cloudGen: cloudGen)
       return
     }
     do {
@@ -600,23 +601,23 @@ final class CloudIphoneModel: ObservableObject {
         actionError = nil
       }
       computerQuiet = false
-      apply(next)
+      apply(next, cloudGen: cloudGen)
     } catch {
       guard request == statusRequest else { return }
       computerQuiet = true
-      if await readThroughAccount(request) { return }
+      if await readThroughAccount(request, cloudGen: cloudGen) { return }
       if status == nil { loadError = Self.message(for: error) }
     }
   }
 
-  private func apply(_ next: CloudIphoneStatus) {
+  private func apply(_ next: CloudIphoneStatus, cloudGen: Int? = nil) {
     if next.isReady || next.isStarting {
       endedLine = nil
     } else if status?.isReady == true || status?.isStarting == true {
       endedLine = cloudIphoneEndLine(next.phone) ?? "The phone stopped."
     }
     status = next
-    CloudIphoneLiveStore.shared.noteStatus(next)
+    CloudIphoneLiveStore.shared.noteStatus(next, generation: cloudGen)
     loadError = nil
     if !next.isReady || viaAccount {
       link = nil
@@ -629,7 +630,7 @@ final class CloudIphoneModel: ObservableObject {
   /// never saw), so it stops once the phone ended and nothing reads while none lives.
   /// True when the answer was used.
   @discardableResult
-  private func readThroughAccount(_ request: Int) async -> Bool {
+  private func readThroughAccount(_ request: Int, cloudGen: Int? = nil) async -> Bool {
     let showedLive = status?.isReady == true || status?.isStarting == true
     guard showedLive || viaAccount || accountLookLeft else { return false }
     let next: CloudIphoneStatus
@@ -650,7 +651,7 @@ final class CloudIphoneModel: ObservableObject {
     let live = next.isReady || next.isStarting
     if live {
       viaAccount = true
-      apply(next)
+      apply(next, cloudGen: cloudGen)
       return true
     }
     // No live phone: the account is not read again until one is seen or Try again.
@@ -659,7 +660,7 @@ final class CloudIphoneModel: ObservableObject {
     viaAccount = false
     guard showedLive || wasStranded else { return false }
     if supported {
-      apply(next)
+      apply(next, cloudGen: cloudGen)
     } else {
       // On a machine that can't show it, only the notice is left.
       status = nil

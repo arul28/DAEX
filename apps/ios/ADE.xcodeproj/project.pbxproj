@@ -242,6 +242,7 @@
 		E1000000000000000000D403 /* WorkToolSourceAndHoldBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000D403 /* WorkToolSourceAndHoldBar.swift */; };
 		E1000000000000000000D404 /* WorkNowLiveFloatingPill.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000D404 /* WorkNowLiveFloatingPill.swift */; };
 		E1000000000000000000D405 /* WorkUnifiedToolsDrawer.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000D405 /* WorkUnifiedToolsDrawer.swift */; };
+		E1000000000000000000D407 /* WorkToolsPickerGrid.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000D407 /* WorkToolsPickerGrid.swift */; };
 		B37A0000000000000000C0D2 /* CloudMacScreenModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A37A0000000000000000C0D2 /* CloudMacScreenModel.swift */; };
 		B37A0000000000000000C0D1 /* NoMacViewerWebView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A37A0000000000000000C0D1 /* NoMacViewerWebView.swift */; };
 		B80000000000000000000006 /* SyncMachineWake.swift in Sources */ = {isa = PBXBuildFile; fileRef = B80000000000000000000005 /* SyncMachineWake.swift */; };
@@ -1162,6 +1163,7 @@
 		D1000000000000000000D403 /* WorkToolSourceAndHoldBar.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkToolSourceAndHoldBar.swift; path = ADE/Views/Work/WorkToolSourceAndHoldBar.swift; sourceTree = "<group>"; };
 		D1000000000000000000D404 /* WorkNowLiveFloatingPill.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkNowLiveFloatingPill.swift; path = ADE/Views/Work/WorkNowLiveFloatingPill.swift; sourceTree = "<group>"; };
 		D1000000000000000000D405 /* WorkUnifiedToolsDrawer.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkUnifiedToolsDrawer.swift; path = ADE/Views/Work/WorkUnifiedToolsDrawer.swift; sourceTree = "<group>"; };
+		D1000000000000000000D407 /* WorkToolsPickerGrid.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkToolsPickerGrid.swift; path = ADE/Views/Work/WorkToolsPickerGrid.swift; sourceTree = "<group>"; };
 		A37A0000000000000000C0D2 /* CloudMacScreenModel.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CloudMacScreenModel.swift; path = ADE/Views/Cloud/CloudMacScreenModel.swift; sourceTree = "<group>"; };
 		A37A0000000000000000C0D1 /* NoMacViewerWebView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = NoMacViewerWebView.swift; path = ADE/Views/Cloud/NoMacViewerWebView.swift; sourceTree = "<group>"; };
 		B80000000000000000000005 /* SyncMachineWake.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = "SyncMachineWake.swift"; path = "ADE/Services/SyncMachineWake.swift"; sourceTree = "<group>"; };
@@ -1868,6 +1870,7 @@
 				D1000000000000000000D403 /* WorkToolSourceAndHoldBar.swift */,
 				D1000000000000000000D404 /* WorkNowLiveFloatingPill.swift */,
 				D1000000000000000000D405 /* WorkUnifiedToolsDrawer.swift */,
+				D1000000000000000000D407 /* WorkToolsPickerGrid.swift */,
 				D1000000000000000000FE03 /* MacDesktopViewerSupport.swift */,
 				D1000000000000000000FE02 /* LiveStageChrome.swift */,
 				D1000000000000000000AA03 /* WorkQueuedSteerDetailSheet.swift */,
@@ -2757,6 +2760,7 @@
 				E1000000000000000000D403 /* WorkToolSourceAndHoldBar.swift in Sources */,
 				E1000000000000000000D404 /* WorkNowLiveFloatingPill.swift in Sources */,
 				E1000000000000000000D405 /* WorkUnifiedToolsDrawer.swift in Sources */,
+				E1000000000000000000D407 /* WorkToolsPickerGrid.swift in Sources */,
 				B37A0000000000000000C0D2 /* CloudMacScreenModel.swift in Sources */,
 				B37A0000000000000000C0D1 /* NoMacViewerWebView.swift in Sources */,
 				CA1A00000000000000000016 /* SyncService+ChatLaunch.swift in Sources */,

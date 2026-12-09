@@ -653,6 +653,10 @@ private struct LiveStageTransparentBackdropKey: EnvironmentKey {
   static let defaultValue = false
 }
 
+private struct LiveStageEmbeddedInDrawerKey: EnvironmentKey {
+  static let defaultValue = false
+}
+
 extension EnvironmentValues {
   /// True when a viewer is embedded inside the Work Tools Drawer so the
   /// drawer's own violet-indigo mesh backdrop shows cleanly around the device
@@ -660,6 +664,14 @@ extension EnvironmentValues {
   var liveStageTransparentBackdrop: Bool {
     get { self[LiveStageTransparentBackdropKey.self] }
     set { self[LiveStageTransparentBackdropKey.self] = newValue }
+  }
+
+  /// True when a viewer is embedded inside `WorkUnifiedToolsDrawer`, which
+  /// already renders its own `WorkDeviceSourceBar` with live callbacks above
+  /// the viewport (hides duplicate LiveStage-only source controls).
+  var liveStageEmbeddedInDrawer: Bool {
+    get { self[LiveStageEmbeddedInDrawerKey.self] }
+    set { self[LiveStageEmbeddedInDrawerKey.self] = newValue }
   }
 }
 

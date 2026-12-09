@@ -1,318 +1,58 @@
+import OSLog
 import SwiftUI
 
-// MARK: - Unified Work Tool Tab Model (1:1 Desktop Order & Brand Marks)
+private let workToolsDrawerLog = Logger(subsystem: "com.ade.ios", category: "WorkToolsDrawer")
 
-/// The canonical Work Tools tabs in Desktop's exact order (`workToolCatalog.ts` /
-/// `workTools.ts`): Git · Files · Proof · iOS · Android · Desktop · Browser · App Control.
-enum WorkUnifiedToolTab: String, CaseIterable, Identifiable, Hashable {
-  case git
-  case files
-  case proof
-  case ios
-  case android
-  case desktop
-  case browser
-  case appControl
+// MARK: - Target Lane Resolution (Prevents Local Video Bleed on Remote Picks)
 
-  var id: String { rawValue }
-
-  /// Desktop `WorkToolPicker` grid order: devices first, then Browser & code tools.
-  static let pickerOrder: [WorkUnifiedToolTab] = [
-    .ios, .android, .desktop, .appControl,
-    .browser, .git, .files, .proof
-  ]
-
-  var title: String {
-    switch self {
-    case .git: return "Git"
-    case .files: return "Files"
-    case .proof: return "Proof"
-    case .ios: return "iOS"
-    case .android: return "Android"
-    case .desktop: return "Desktop"
-    case .browser: return "Browser"
-    case .appControl: return "App Control"
-    }
-  }
-
-  /// Brand-aligned SF Symbol fallback (custom vector marks for iOS/Android below).
-  var symbolName: String {
-    switch self {
-    case .git: return "arrow.triangle.branch"
-    case .files: return "folder.fill"
-    case .proof: return "photo.on.rectangle.angled"
-    case .ios: return "apple.logo"
-    case .android: return "iphone"
-    case .desktop: return "display"
-    case .browser: return "globe"
-    case .appControl: return "macwindow"
-    }
-  }
-
-  /// Desktop's signature per-tool brand tint (`workToolTileMarks.tsx`).
-  var accentColor: Color {
-    switch self {
-    case .git: return Color(red: 0.94, green: 0.45, blue: 0.25)        // Git orange
-    case .files: return Color(red: 0.46, green: 0.56, blue: 0.96)      // Files indigo
-    case .proof: return Color(red: 0.20, green: 0.78, blue: 0.58)      // Proof emerald
-    case .ios: return Color(red: 0.34, green: 0.65, blue: 1.0)         // Apple blue
-    case .android: return Color(red: 0.24, green: 0.86, blue: 0.52)    // Android green (#3DDC84)
-    case .desktop: return Color(red: 0.38, green: 0.74, blue: 0.98)    // Desktop sky
-    case .browser: return Color(red: 0.24, green: 0.72, blue: 0.96)    // Browser cyan
-    case .appControl: return Color(red: 0.96, green: 0.42, blue: 0.56) // App Control rose
-    }
-  }
-
-  /// Matching `WorkDeviceKind` for tabs that support Desktop-parity Source Switching.
-  var deviceKind: WorkDeviceKind? {
-    switch self {
-    case .ios: return .ios
-    case .android: return .android
-    case .desktop: return .screen
-    case .appControl: return .app
-    case .git, .files, .proof, .browser: return nil
-    }
-  }
-
-  var duoToolTab: DuoToolTab {
-    switch self {
-    case .git: return .git
-    case .files: return .files
-    case .proof: return .proof
-    case .ios: return .simulator
-    case .android: return .android
-    case .desktop: return .macDesktop
-    case .browser: return .browser
-    case .appControl: return .appControl
-    }
-  }
-
-  init?(duoToolTab: DuoToolTab) {
-    switch duoToolTab {
-    case .git: self = .git
-    case .files: self = .files
-    case .proof: self = .proof
-    case .simulator, .cloudIphone: self = .ios
-    case .android: self = .android
-    case .macDesktop: self = .desktop
-    case .browser: self = .browser
-    case .appControl: self = .appControl
-    case .chatInfo, .pr, .createPr: return nil
-    }
-  }
+/// Resolved streaming target for a device tab inside `WorkUnifiedToolsDrawer`.
+enum WorkDrawerTargetResolution: Equatable {
+  /// Ready to poll and render video from this lane id (local or registered remote copy).
+  case lane(String)
+  /// A different remote machine is chosen, but it has no remote work copy lane
+  /// registered yet; render an explicit waiting state instead of local video.
+  case pendingRemote(machineName: String)
 }
 
-/// Sheet presentation payload for `WorkUnifiedToolsDrawer`: `initialTab == nil`
-/// lands on Desktop's vibrant 2-column Bento Tool Grid (`WorkToolPicker`);
-/// non-nil jumps straight into that tool tab.
-struct WorkUnifiedToolsDrawerRequest: Identifiable, Equatable {
-  let id = UUID()
-  let initialTab: WorkUnifiedToolTab?
-}
-
-// MARK: - Brand Mark Views (Matches Desktop's WorkToolTileMarks)
-
-struct WorkToolBrandMarkView: View {
-  let tab: WorkUnifiedToolTab
-  var size: CGFloat = 14
-  var colored: Bool = true
-
-  var body: some View {
-    Group {
-      switch tab {
-      case .android:
-        AndroidHeadBrandShape()
-          .fill(colored ? tab.accentColor : ADEColor.textSecondary)
-          .frame(width: size * 1.15, height: size * 0.85)
-      default:
-        Image(systemName: tab.symbolName)
-          .font(.system(size: size, weight: .semibold))
-          .foregroundStyle(colored ? tab.accentColor : ADEColor.textSecondary)
-      }
-    }
-    .frame(width: size + 2, height: size + 2)
+@MainActor
+private func workDrawerResolveTarget(
+  kind: WorkDeviceKind,
+  chosen: WorkDeviceSourceChoice?,
+  chatLaneId: String,
+  sessionId: String,
+  remoteDevices: [WorkRemoteWorkDevice],
+  syncService: SyncService
+) -> WorkDrawerTargetResolution {
+  guard case .machine(let machineKey, let label, _)? = chosen else {
+    return .lane(chatLaneId)
   }
-}
-
-/// Minimal Android robot-head silhouette matching Desktop's `AndroidMark`.
-struct AndroidHeadBrandShape: Shape {
-  func path(in rect: CGRect) -> Path {
-    var p = Path()
-    let w = rect.width
-    let h = rect.height
-    let domeRect = CGRect(x: w * 0.12, y: h * 0.28, width: w * 0.76, height: h * 1.2)
-    p.addArc(
-      center: CGPoint(x: domeRect.midX, y: h * 0.92),
-      radius: domeRect.width * 0.5,
-      startAngle: .degrees(180),
-      endAngle: .degrees(0),
-      clockwise: false
-    )
-    p.closeSubpath()
-    // Left antenna
-    p.move(to: CGPoint(x: w * 0.30, y: h * 0.38))
-    p.addLine(to: CGPoint(x: w * 0.21, y: h * 0.12))
-    p.addLine(to: CGPoint(x: w * 0.26, y: h * 0.10))
-    p.addLine(to: CGPoint(x: w * 0.35, y: h * 0.36))
-    p.closeSubpath()
-    // Right antenna
-    p.move(to: CGPoint(x: w * 0.70, y: h * 0.38))
-    p.addLine(to: CGPoint(x: w * 0.79, y: h * 0.12))
-    p.addLine(to: CGPoint(x: w * 0.74, y: h * 0.10))
-    p.addLine(to: CGPoint(x: w * 0.65, y: h * 0.36))
-    p.closeSubpath()
-    return p
-  }
-}
-
-// MARK: - Atmospheric DAEX Violet-Indigo Mesh Backdrop (Desktop WorkToolPickerBackdrop)
-
-struct WorkToolsPickerBackdropView: View {
-  @Environment(\.colorScheme) private var colorScheme
-
-  var body: some View {
-    if #available(iOS 18.0, *) {
-      MeshGradient(
-        width: 3,
-        height: 3,
-        points: [
-          SIMD2(0.0, 0.0), SIMD2(0.5, 0.0), SIMD2(1.0, 0.0),
-          SIMD2(0.0, 0.48), SIMD2(0.54, 0.44), SIMD2(1.0, 0.52),
-          SIMD2(0.0, 1.0), SIMD2(0.46, 1.0), SIMD2(1.0, 1.0),
-        ],
-        colors: meshColors
-      )
-      .ignoresSafeArea()
-    } else {
-      LinearGradient(
-        colors: colorScheme == .dark
-          ? [Color(red: 0.08, green: 0.06, blue: 0.14), Color(red: 0.16, green: 0.10, blue: 0.30)]
-          : [Color(red: 0.98, green: 0.97, blue: 0.96), Color(red: 0.91, green: 0.89, blue: 0.99)],
-        startPoint: .topLeading,
-        endPoint: .bottomTrailing
-      )
-      .ignoresSafeArea()
+  let lowered = machineKey.lowercased()
+  // Check whether the chosen key is the chat's own machine.
+  let options = syncService.workToolMachineOptions(
+    for: kind,
+    sessionId: sessionId,
+    laneId: chatLaneId,
+    remoteDevices: remoteDevices,
+    chosen: chosen
+  )
+  if let matched = options.first(where: { $0.key.lowercased() == lowered }) {
+    if matched.isChat {
+      return .lane(chatLaneId)
     }
-  }
-
-  private var meshColors: [Color] {
-    if colorScheme == .dark {
-      return [
-        Color(red: 0.07, green: 0.06, blue: 0.11), Color(red: 0.16, green: 0.10, blue: 0.30), Color(red: 0.09, green: 0.08, blue: 0.18),
-        Color(red: 0.12, green: 0.09, blue: 0.24), Color(red: 0.24, green: 0.14, blue: 0.46), Color(red: 0.11, green: 0.13, blue: 0.28),
-        Color(red: 0.06, green: 0.06, blue: 0.09), Color(red: 0.13, green: 0.09, blue: 0.22), Color(red: 0.07, green: 0.07, blue: 0.12),
-      ]
-    } else {
-      // Mirrors Desktop's light theme palette (#faf8f5 -> #EDE9FE -> #C4B5FD -> #A5B4FC).
-      return [
-        Color(red: 0.98, green: 0.97, blue: 0.96), Color(red: 0.93, green: 0.91, blue: 0.99), Color(red: 0.96, green: 0.95, blue: 0.99),
-        Color(red: 0.94, green: 0.92, blue: 0.99), Color(red: 0.86, green: 0.82, blue: 0.99), Color(red: 0.85, green: 0.88, blue: 0.99),
-        Color(red: 0.97, green: 0.96, blue: 0.97), Color(red: 0.92, green: 0.90, blue: 0.99), Color(red: 0.96, green: 0.96, blue: 0.98),
-      ]
+    if let dev = remoteDevices.first(where: { $0.machineKey.lowercased() == lowered }),
+       let remoteLane = syncService.registerRemoteWorkCopyLane(dev),
+       !remoteLane.isEmpty {
+      return .lane(remoteLane)
     }
+    return .pendingRemote(machineName: matched.name)
   }
-}
-
-// MARK: - Shared Horizontal Tab Strip (Used by Drawer & DuoToolsPane)
-
-struct WorkToolsTabStrip: View {
-  @Binding var selectedTab: WorkUnifiedToolTab
-  var activeTabs: Set<WorkUnifiedToolTab> = []
-  var proofCount: Int = 0
-  var onShowGrid: (() -> Void)? = nil
-  var onSelect: ((WorkUnifiedToolTab) -> Void)? = nil
-
-  var body: some View {
-    HStack(spacing: 6) {
-      if let onShowGrid {
-        Button {
-          ADEHaptics.light()
-          onShowGrid()
-        } label: {
-          Image(systemName: "square.grid.2x2")
-            .font(.system(size: 13.5, weight: .semibold))
-            .foregroundStyle(ADEColor.textPrimary)
-            .frame(width: 30, height: 30)
-            .background(ADEColor.surfaceBackground.opacity(0.85), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(
-              RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(ADEColor.border.opacity(0.5), lineWidth: 1)
-            )
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("All tools grid")
-        .accessibilityIdentifier("WorkToolsDrawer.BackToGrid")
-        .padding(.leading, 12)
-      }
-
-      ScrollViewReader { proxy in
-        ScrollView(.horizontal, showsIndicators: false) {
-          HStack(spacing: 6) {
-            ForEach(WorkUnifiedToolTab.allCases) { tab in
-              let isSelected = selectedTab == tab
-              let isLive = activeTabs.contains(tab)
-              Button {
-                ADEHaptics.light()
-                selectedTab = tab
-                onSelect?(tab)
-              } label: {
-                HStack(spacing: 5) {
-                  WorkToolBrandMarkView(tab: tab, size: 12.5, colored: isSelected || isLive)
-                  Text(tab.title)
-                    .font(.caption.weight(isSelected ? .semibold : .medium))
-                    .foregroundStyle(isSelected ? ADEColor.textPrimary : ADEColor.textSecondary)
-                    .lineLimit(1)
-                  if tab == .proof && proofCount > 0 {
-                    Text("\(proofCount)")
-                      .font(.system(size: 10, weight: .bold).monospacedDigit())
-                      .foregroundStyle(isSelected ? tab.accentColor : ADEColor.textMuted)
-                      .padding(.horizontal, 4)
-                      .padding(.vertical, 1)
-                      .background(tab.accentColor.opacity(0.16), in: Capsule())
-                  } else if isLive {
-                    Circle()
-                      .fill(tab.accentColor)
-                      .frame(width: 6, height: 6)
-                  }
-                }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 6)
-                .background(
-                  isSelected ? tab.accentColor.opacity(0.18) : ADEColor.surfaceBackground.opacity(0.68),
-                  in: Capsule(style: .continuous)
-                )
-                .overlay(
-                  Capsule(style: .continuous)
-                    .strokeBorder(
-                      isSelected ? tab.accentColor.opacity(0.6) : ADEColor.border.opacity(0.4),
-                      lineWidth: 1
-                    )
-                )
-              }
-              .buttonStyle(.plain)
-              .id(tab)
-              .accessibilityLabel(isLive ? "\(tab.title), active" : tab.title)
-              .accessibilityAddTraits(isSelected ? .isSelected : [])
-              .accessibilityIdentifier("WorkToolsDrawer.Tab.\(tab.rawValue)")
-            }
-          }
-          .padding(.leading, onShowGrid == nil ? 12 : 2)
-          .padding(.trailing, 14)
-          .padding(.vertical, 7)
-        }
-        .clipped()
-        .onChange(of: selectedTab) { _, tab in
-          withAnimation(.easeOut(duration: 0.2)) {
-            proxy.scrollTo(tab, anchor: .center)
-          }
-        }
-      }
-    }
-    .background(ADEColor.pageBackground.opacity(0.92))
-    .overlay(alignment: .bottom) {
-      Divider().opacity(0.45)
-    }
+  if let dev = remoteDevices.first(where: { $0.machineKey.lowercased() == lowered }),
+     let remoteLane = syncService.registerRemoteWorkCopyLane(dev),
+     !remoteLane.isEmpty {
+    return .lane(remoteLane)
   }
+  let fallbackName = label.trimmingCharacters(in: .whitespacesAndNewlines)
+  return .pendingRemote(machineName: fallbackName.isEmpty ? machineKey : fallbackName)
 }
 
 // MARK: - Unified Work Tools Drawer (Desktop WorkToolPicker Grid + Live Tool Tabs)
@@ -330,6 +70,7 @@ struct WorkUnifiedToolsDrawer: View {
   let onLoadArtifact: WorkArtifactLoader
   let remoteDevices: [WorkRemoteWorkDevice]
   let livePillStore: WorkNowLivePillStore
+  var isChatTurnRunning: Bool = false
   /// Nil opens Desktop's vibrant 2-column Bento Tool Grid; non-nil opens directly into that tab.
   let initialTab: WorkUnifiedToolTab?
   let onOpenLiveStage: (LiveStage.Seed, String) -> Void
@@ -355,6 +96,7 @@ struct WorkUnifiedToolsDrawer: View {
     onLoadArtifact: @escaping WorkArtifactLoader,
     remoteDevices: [WorkRemoteWorkDevice],
     livePillStore: WorkNowLivePillStore,
+    isChatTurnRunning: Bool = false,
     initialTab: WorkUnifiedToolTab?,
     onOpenLiveStage: @escaping (LiveStage.Seed, String) -> Void,
     onAskAgent: @escaping (String) -> Void
@@ -372,6 +114,7 @@ struct WorkUnifiedToolsDrawer: View {
     self.remoteDevices = remoteDevices
     self.livePillStore = livePillStore
     _pillStoreObserver = ObservedObject(wrappedValue: livePillStore)
+    self.isChatTurnRunning = isChatTurnRunning
     self.initialTab = initialTab
     _activeTab = State(initialValue: initialTab)
     self.onOpenLiveStage = onOpenLiveStage
@@ -447,13 +190,13 @@ struct WorkUnifiedToolsDrawer: View {
     dismiss()
     switch item.kind {
     case .simulator(let targetLane, _):
-      onOpenLiveStage(.simulator(nil), targetLane)
+      onOpenLiveStage(.simulator(nil), targetLane.isEmpty ? laneId : targetLane)
     case .android(let targetLane, _):
-      onOpenLiveStage(.android(nil), targetLane)
+      onOpenLiveStage(.android(nil), targetLane.isEmpty ? laneId : targetLane)
     case .macDesktop(let targetLane, _, _):
-      onOpenLiveStage(.macDesktop(nil), targetLane)
+      onOpenLiveStage(.macDesktop(nil), targetLane.isEmpty ? laneId : targetLane)
     case .appControl(let targetLane):
-      onOpenLiveStage(.appControl(nil), targetLane)
+      onOpenLiveStage(.appControl(nil), targetLane.isEmpty ? laneId : targetLane)
     case .cloudIphone:
       onOpenLiveStage(.cloudIphone(CloudIphoneLiveStore.shared.latestStatus), laneId)
     }
@@ -483,6 +226,7 @@ struct WorkUnifiedToolsDrawer: View {
         sessionId: sessionId,
         remoteDevices: remoteDevices,
         liveStreamHint: pillStoreObserver.snapshot.streams.first(where: { $0.unifiedTab == .ios }),
+        isChatTurnRunning: isChatTurnRunning,
         onOpenLiveStage: { seed, targetLane in
           dismiss()
           onOpenLiveStage(seed, targetLane)
@@ -498,6 +242,7 @@ struct WorkUnifiedToolsDrawer: View {
         sessionId: sessionId,
         remoteDevices: remoteDevices,
         liveStreamHint: pillStoreObserver.snapshot.streams.first(where: { $0.unifiedTab == .android }),
+        isChatTurnRunning: isChatTurnRunning,
         onOpenLiveStage: { seed, targetLane in
           dismiss()
           onOpenLiveStage(seed, targetLane)
@@ -513,6 +258,7 @@ struct WorkUnifiedToolsDrawer: View {
         sessionId: sessionId,
         remoteDevices: remoteDevices,
         liveStreamHint: pillStoreObserver.snapshot.streams.first(where: { $0.unifiedTab == .desktop }),
+        isChatTurnRunning: isChatTurnRunning,
         onOpenLiveStage: { seed, targetLane in
           dismiss()
           onOpenLiveStage(seed, targetLane)
@@ -530,6 +276,7 @@ struct WorkUnifiedToolsDrawer: View {
         sessionId: sessionId,
         remoteDevices: remoteDevices,
         liveStreamHint: pillStoreObserver.snapshot.streams.first(where: { $0.unifiedTab == .appControl }),
+        isChatTurnRunning: isChatTurnRunning,
         onOpenLiveStage: { seed, targetLane in
           dismiss()
           onOpenLiveStage(seed, targetLane)
@@ -543,375 +290,7 @@ struct WorkUnifiedToolsDrawer: View {
   }
 }
 
-// MARK: - Desktop-Parity 2-Column Bento Tool Grid (`WorkToolPicker.tsx`)
-
-private struct WorkToolsPickerGridView: View {
-  let laneId: String
-  let sessionId: String
-  let lanes: [LaneSummary]
-  let proofCount: Int
-  let snapshot: WorkNowLivePillSnapshot
-  let machineName: String
-  let onPickTab: (WorkUnifiedToolTab) -> Void
-  let onLaunchLiveStream: (WorkNowLiveStreamItem) -> Void
-
-  @Environment(\.colorScheme) private var colorScheme
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-  private let columns = [
-    GridItem(.flexible(), spacing: 10),
-    GridItem(.flexible(), spacing: 10),
-  ]
-
-  private var laneBranch: String? {
-    lanes.first(where: { $0.id == laneId })?.branchRef
-  }
-
-  var body: some View {
-    ScrollView(showsIndicators: false) {
-      VStack(alignment: .leading, spacing: 12) {
-        if !snapshot.streams.isEmpty {
-          liveSpotlightBanner
-        }
-
-        LazyVGrid(columns: columns, spacing: 10) {
-          ForEach(WorkUnifiedToolTab.pickerOrder) { tab in
-            let stream = snapshot.streams.first(where: { $0.unifiedTab == tab })
-            let isLive = stream != nil || snapshot.activeToolTabs.contains(tab)
-            WorkToolBentoTile(
-              tab: tab,
-              isLive: isLive,
-              isAgentActive: stream?.isAgentActive == true,
-              statusLine: statusLine(for: tab, stream: stream, isLive: isLive),
-              detailLine: detailLine(for: tab, stream: stream),
-              badgeText: tab == .proof && proofCount > 0 ? "\(proofCount)" : nil,
-              onTap: {
-                ADEHaptics.light()
-                onPickTab(tab)
-              }
-            )
-          }
-        }
-      }
-      .padding(.horizontal, 14)
-      .padding(.top, 10)
-      .padding(.bottom, 24)
-    }
-  }
-
-  /// Quick live-stream spotlight bar at the top of the Bento grid so active
-  /// devices (local Simulator or DAEX Cloud iPhone) are 1-tap to LiveStage.
-  @ViewBuilder
-  private var liveSpotlightBanner: some View {
-    if let primary = snapshot.primary {
-      let accent = primary.unifiedTab.accentColor
-      Button {
-        ADEHaptics.light()
-        onLaunchLiveStream(primary)
-      } label: {
-        HStack(spacing: 10) {
-          ZStack {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-              .fill(accent.opacity(0.22))
-              .frame(width: 34, height: 34)
-            WorkToolBrandMarkView(tab: primary.unifiedTab, size: 16, colored: true)
-          }
-          VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 6) {
-              Circle()
-                .fill(primary.isAgentActive ? ADEColor.accent : ADEColor.success)
-                .frame(width: 7, height: 7)
-              Text(primary.title)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(ADEColor.textPrimary)
-                .lineLimit(1)
-            }
-            Text("\(primary.statusText) · Tap to open full-screen LiveStage")
-              .font(.caption)
-              .foregroundStyle(ADEColor.textSecondary)
-              .lineLimit(1)
-          }
-          Spacer(minLength: 4)
-          Image(systemName: "arrow.up.left.and.arrow.down.right")
-            .font(.caption.weight(.bold))
-            .foregroundStyle(accent)
-            .padding(8)
-            .background(accent.opacity(0.14), in: Circle())
-        }
-        .padding(11)
-        .background(
-          (colorScheme == .dark ? Color.white.opacity(0.08) : Color.white.opacity(0.78)),
-          in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-        )
-        .overlay(
-          RoundedRectangle(cornerRadius: 16, style: .continuous)
-            .strokeBorder(accent.opacity(0.55), lineWidth: 1.25)
-        )
-        .shadow(color: accent.opacity(colorScheme == .dark ? 0.25 : 0.14), radius: 10, y: 4)
-      }
-      .buttonStyle(.plain)
-      .accessibilityIdentifier("WorkToolsDrawer.LiveSpotlight")
-    }
-  }
-
-  private func statusLine(for tab: WorkUnifiedToolTab, stream: WorkNowLiveStreamItem?, isLive: Bool) -> String {
-    if let stream {
-      return "\(stream.title) · \(stream.statusText)"
-    }
-    switch tab {
-    case .ios:
-      return "Simulator & \(Brand.cloudName) iPhone"
-    case .android:
-      return "Android emulator"
-    case .desktop:
-      return "Lane screen"
-    case .appControl:
-      return isLive ? "App running · live" : "Desktop & Electron apps"
-    case .browser:
-      return isLive ? "Active browser tabs" : "Shared browser"
-    case .git:
-      return laneBranch.map { "Branch \($0)" } ?? "Diffs & commits"
-    case .files:
-      return "Browse worktree files"
-    case .proof:
-      return proofCount > 0
-        ? "\(proofCount) artifact\(proofCount == 1 ? "" : "s") filed"
-        : "Screenshots & recordings"
-    }
-  }
-
-  private func detailLine(for tab: WorkUnifiedToolTab, stream: WorkNowLiveStreamItem?) -> String? {
-    if let stream {
-      if case .cloudIphone = stream.kind { return Brand.cloudName }
-      if case .simulator(_, let remote) = stream.kind, let remote { return remote }
-      return machineName
-    }
-    switch tab {
-    case .ios, .android, .desktop, .appControl:
-      return machineName
-    case .browser, .git, .files, .proof:
-      return nil
-    }
-  }
-}
-
-/// One frosted-glass Bento tile matching Desktop's `WorkToolPicker` `.ade-tool-tile`.
-private struct WorkToolBentoTile: View {
-  let tab: WorkUnifiedToolTab
-  let isLive: Bool
-  let isAgentActive: Bool
-  let statusLine: String
-  let detailLine: String?
-  let badgeText: String?
-  let onTap: () -> Void
-
-  @Environment(\.colorScheme) private var colorScheme
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @State private var pulse = false
-
-  private var cardFill: Color {
-    if colorScheme == .dark {
-      return Color.white.opacity(isLive ? 0.10 : 0.06)
-    }
-    return Color.white.opacity(isLive ? 0.88 : 0.74)
-  }
-
-  private var borderStroke: Color {
-    if isLive {
-      return tab.accentColor.opacity(colorScheme == .dark ? 0.65 : 0.55)
-    }
-    return colorScheme == .dark ? Color.white.opacity(0.11) : Color.black.opacity(0.06)
-  }
-
-  private var cardShadowColor: Color {
-    if isLive {
-      return tab.accentColor.opacity(colorScheme == .dark ? 0.22 : 0.14)
-    }
-    return Color.black.opacity(colorScheme == .dark ? 0.2 : 0.04)
-  }
-
-  var body: some View {
-    Button(action: onTap) {
-      VStack(alignment: .leading, spacing: 10) {
-        HStack(alignment: .top, spacing: 8) {
-          ZStack {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-              .fill(tab.accentColor.opacity(colorScheme == .dark ? 0.22 : 0.14))
-              .frame(width: 34, height: 34)
-            WorkToolBrandMarkView(tab: tab, size: 16, colored: true)
-          }
-          Spacer(minLength: 4)
-          if let badgeText {
-            Text(badgeText)
-              .font(.caption2.weight(.bold).monospacedDigit())
-              .foregroundStyle(tab.accentColor)
-              .padding(.horizontal, 7)
-              .padding(.vertical, 3)
-              .background(tab.accentColor.opacity(0.16), in: Capsule())
-          } else if isLive {
-            ZStack {
-              if !reduceMotion {
-                Circle()
-                  .fill(tab.accentColor.opacity(0.38))
-                  .frame(width: 14, height: 14)
-                  .scaleEffect(pulse ? 1.35 : 0.8)
-                  .opacity(pulse ? 0.15 : 0.75)
-                  .onAppear {
-                    withAnimation(.easeInOut(duration: 1.4).repeatForever(autoreverses: true)) {
-                      pulse = true
-                    }
-                  }
-              }
-              Circle()
-                .fill(isAgentActive ? ADEColor.accent : tab.accentColor)
-                .frame(width: 7.5, height: 7.5)
-            }
-            .frame(width: 14, height: 14)
-          }
-        }
-
-        VStack(alignment: .leading, spacing: 3) {
-          Text(tab.title)
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(ADEColor.textPrimary)
-            .lineLimit(1)
-          Text(statusLine)
-            .font(.caption)
-            .foregroundStyle(isLive ? tab.accentColor : ADEColor.textSecondary)
-            .lineLimit(2)
-            .fixedSize(horizontal: false, vertical: true)
-        }
-
-        Spacer(minLength: 0)
-
-        if let detailLine {
-          HStack(spacing: 4) {
-            Image(systemName: detailLine == Brand.cloudName ? "cloud.fill" : "desktopcomputer")
-              .font(.system(size: 9.5, weight: .semibold))
-            Text(detailLine)
-              .font(.caption2.weight(.medium))
-              .lineLimit(1)
-              .truncationMode(.tail)
-          }
-          .foregroundStyle(ADEColor.textMuted)
-        }
-      }
-      .padding(13)
-      .frame(maxWidth: .infinity, minHeight: 124, alignment: .topLeading)
-      .background(cardFill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-      .overlay(
-        RoundedRectangle(cornerRadius: 16, style: .continuous)
-          .strokeBorder(borderStroke, lineWidth: isLive ? 1.4 : 1)
-      )
-      .shadow(color: cardShadowColor, radius: isLive ? 10 : 4, y: isLive ? 4 : 2)
-    }
-    .buttonStyle(.plain)
-    .accessibilityLabel(isLive ? "\(tab.title), \(statusLine)" : tab.title)
-    .accessibilityIdentifier("WorkToolsDrawer.Tile.\(tab.rawValue)")
-  }
-}
-
-// MARK: - Git Tab (Embedded Lane Diffs / Commits)
-
-struct WorkDrawerGitTabView: View {
-  let laneId: String
-  let lanes: [LaneSummary]
-
-  @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
-  private var syncService: SyncService { syncPublishes.service }
-
-  private var snapshot: LaneListSnapshot? {
-    guard let lane = lanes.first(where: { $0.id == laneId }) else { return nil }
-    return LaneListSnapshot(
-      lane: lane,
-      runtime: LaneRuntimeSummary(bucket: "idle", runningCount: 0, awaitingInputCount: 0, endedCount: 0, sessionCount: 0),
-      conflictStatus: nil,
-      stateSnapshot: nil
-    )
-  }
-
-  var body: some View {
-    if let snapshot {
-      LaneDetailScreen(
-        laneId: laneId,
-        initialSnapshot: snapshot,
-        allLaneSnapshots: lanes.map {
-          LaneListSnapshot(
-            lane: $0,
-            runtime: LaneRuntimeSummary(bucket: "idle", runningCount: 0, awaitingInputCount: 0, endedCount: 0, sessionCount: 0),
-            conflictStatus: nil,
-            stateSnapshot: nil
-          )
-        },
-        initialSection: .git,
-        showsBackButton: false,
-        embedded: true,
-        machineName: syncService.laneMachineName(laneId: laneId),
-        onRefreshRoot: {}
-      )
-    } else {
-      ADEEmptyStateView(
-        symbol: "arrow.triangle.branch",
-        title: "No Git lane",
-        message: "This chat has no Git worktree lane attached."
-      )
-    }
-  }
-}
-
 // MARK: - Device Tool Tabs (Source Switcher + Live Embedded Cinema Stage)
-
-/// Compact frosted top bar inside device tabs: Source Switcher + Expand to LiveStage.
-private struct WorkDrawerDeviceHeaderBar: View {
-  let kind: WorkDeviceKind
-  let sessionId: String
-  let laneId: String
-  let agentActivity: String?
-  let deviceLabel: String?
-  let remoteDevices: [WorkRemoteWorkDevice]
-  let accentColor: Color
-  let showExpand: Bool
-  let onExpand: () -> Void
-  let onSwitchSource: (WorkToolMachineOption) -> Void
-  let onAskAgent: (String) -> Void
-
-  var body: some View {
-    VStack(spacing: 6) {
-      HStack(spacing: 8) {
-        WorkDeviceSourceBar(
-          kind: kind,
-          sessionId: sessionId,
-          laneId: laneId,
-          agentActivity: agentActivity,
-          deviceLabel: deviceLabel,
-          remoteDevices: remoteDevices,
-          accentColor: accentColor,
-          onSwitchSource: onSwitchSource,
-          onAskAgent: onAskAgent
-        )
-        if showExpand {
-          Button {
-            ADEHaptics.light()
-            onExpand()
-          } label: {
-            Label("Full screen", systemImage: "arrow.up.left.and.arrow.down.right")
-              .labelStyle(.iconOnly)
-              .font(.caption.weight(.bold))
-              .foregroundStyle(ADEColor.textPrimary)
-              .frame(width: 32, height: 32)
-              .background(ADEColor.surfaceBackground.opacity(0.9), in: Circle())
-              .overlay(Circle().strokeBorder(ADEColor.border.opacity(0.55), lineWidth: 1))
-          }
-          .buttonStyle(.plain)
-          .accessibilityLabel("Expand to full screen")
-          .accessibilityIdentifier("WorkToolsDrawer.ExpandLiveStage")
-        }
-      }
-    }
-    .padding(.horizontal, 12)
-    .padding(.vertical, 8)
-  }
-}
 
 /// iOS tab inside the Unified Work Tools Drawer & Duo pane:
 /// Unified Source Switcher (Local Mac Simulator · Remote Mac Simulators · DAEX Cloud iPhone)
@@ -921,6 +300,7 @@ struct WorkIosDeviceToolTabView: View {
   let sessionId: String
   let remoteDevices: [WorkRemoteWorkDevice]
   var liveStreamHint: WorkNowLiveStreamItem? = nil
+  var isChatTurnRunning: Bool = false
   let onOpenLiveStage: (LiveStage.Seed, String) -> Void
   let onAskAgent: (String) -> Void
 
@@ -928,39 +308,81 @@ struct WorkIosDeviceToolTabView: View {
   @ObservedObject private var sourcesStore = WorkChatDeviceSourcesStore.shared
   @ObservedObject private var accountStore = AccountCloudStore.shared
   @Environment(\.scenePhase) private var scenePhase
-  @Environment(\.colorScheme) private var colorScheme
 
   @State private var appleStatus: AppleDeviceStatus?
   @State private var cloudStatus: CloudIphoneStatus?
   @State private var loading = true
   @State private var startingCloud = false
-  @State private var stoppingCloud = false
   @State private var actionError: String?
 
   private var syncService: SyncService { syncPublishes.service }
   private var chosen: WorkDeviceSourceChoice? { sourcesStore.choice(for: .ios, sessionId: sessionId) }
   private var isCloudSelected: Bool { chosen?.isCloud == true }
-  private var activeTargetLaneId: String {
-    guard case .machine(let machineKey, _, _)? = chosen else { return laneId }
-    if let dev = remoteDevices.first(where: { $0.machineKey.lowercased() == machineKey.lowercased() }),
-       let remoteLane = syncService.registerRemoteWorkCopyLane(dev) {
-      return remoteLane
-    }
-    return laneId
+  private var targetResolution: WorkDrawerTargetResolution {
+    workDrawerResolveTarget(
+      kind: .ios,
+      chosen: chosen,
+      chatLaneId: laneId,
+      sessionId: sessionId,
+      remoteDevices: remoteDevices,
+      syncService: syncService
+    )
   }
 
   private var pollKey: String {
     guard scenePhase == .active else { return "inactive" }
-    return "\(sessionId)|\(activeTargetLaneId)|\(isCloudSelected ? "cloud" : "sim")"
+    if isCloudSelected { return "\(sessionId)|cloud" }
+    switch targetResolution {
+    case .lane(let targetLane): return "\(sessionId)|sim|\(targetLane)"
+    case .pendingRemote(let name): return "\(sessionId)|pending|\(name)"
+    }
   }
 
-  private var hintSimulatorName: String? {
-    guard case .simulator = liveStreamHint?.kind else { return nil }
-    return liveStreamHint?.title
+  private func hintMatchesTarget(_ targetLane: String) -> String? {
+    guard case .simulator(let hintLane, _) = liveStreamHint?.kind else { return nil }
+    let resolvedHint = hintLane.isEmpty ? laneId : hintLane
+    return resolvedHint == targetLane ? liveStreamHint?.title : nil
   }
 
-  private var simulatorIsUp: Bool {
-    appleDeviceRunningName(appleStatus) != nil || hintSimulatorName != nil
+  private var cloudAgentActivity: String? {
+    guard cloudStatus?.isReady == true else { return nil }
+    if isChatTurnRunning { return "Using \(Brand.cloudName) iPhone" }
+    if cloudStatus?.chatSessionId == sessionId, let lastMs = cloudStatus?.lastActivityAt, lastMs > 0 {
+      let ageSec = Date().timeIntervalSince1970 - (lastMs / 1000.0)
+      if ageSec >= 0 && ageSec < 25 { return "Using \(Brand.cloudName) iPhone" }
+    }
+    return nil
+  }
+
+  private var resolvedAgentActivity: String? {
+    if isCloudSelected { return cloudAgentActivity }
+    if let owner = appleDeviceOwnerLabel(appleStatus?.owner) {
+      return "Using simulator (\(owner))"
+    }
+    if case .lane(let targetLane) = targetResolution,
+       hintMatchesTarget(targetLane) != nil,
+       liveStreamHint?.isAgentActive == true {
+      return "Using simulator"
+    }
+    return nil
+  }
+
+  private var resolvedDeviceLabel: String? {
+    if isCloudSelected {
+      return cloudIphoneDeviceName(cloudStatus?.phone?.device)
+    }
+    switch targetResolution {
+    case .lane(let targetLane):
+      return appleDeviceRunningName(appleStatus) ?? hintMatchesTarget(targetLane)
+    case .pendingRemote(let name):
+      return name
+    }
+  }
+
+  private var canExpandToLiveStage: Bool {
+    if isCloudSelected { return cloudStatus?.isReady == true }
+    if case .lane = targetResolution { return true }
+    return false
   }
 
   var body: some View {
@@ -969,21 +391,20 @@ struct WorkIosDeviceToolTabView: View {
         kind: .ios,
         sessionId: sessionId,
         laneId: laneId,
-        agentActivity: appleDeviceOwnerLabel(appleStatus?.owner).map { "Using simulator (\($0))" },
-        deviceLabel: isCloudSelected
-          ? cloudIphoneDeviceName(cloudStatus?.phone?.device)
-          : (appleDeviceRunningName(appleStatus) ?? hintSimulatorName),
+        agentActivity: resolvedAgentActivity,
+        deviceLabel: resolvedDeviceLabel,
         remoteDevices: remoteDevices,
         accentColor: WorkUnifiedToolTab.ios.accentColor,
-        showExpand: isCloudSelected ? (cloudStatus?.isReady == true) : true,
+        showExpand: canExpandToLiveStage,
         onExpand: {
           if isCloudSelected {
             onOpenLiveStage(.cloudIphone(cloudStatus), laneId)
-          } else {
-            onOpenLiveStage(.simulator(appleStatus), activeTargetLaneId)
+          } else if case .lane(let targetLane) = targetResolution {
+            onOpenLiveStage(.simulator(appleStatus), targetLane)
           }
         },
         onSwitchSource: { _ in
+          appleStatus = nil
           loading = true
           actionError = nil
         },
@@ -1016,30 +437,43 @@ struct WorkIosDeviceToolTabView: View {
   /// Embedded live simulator floating cleanly over the violet-indigo mesh backdrop (no black border!).
   @ViewBuilder
   private var simulatorStage: some View {
-    if simulatorIsUp {
-      embeddedSimulatorViewer
-        .environment(\.liveStageTransparentBackdrop, true)
-        .shadow(color: .black.opacity(0.22), radius: 18, y: 8)
-        .padding(.horizontal, 12)
-        .padding(.bottom, 12)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    } else {
+    switch targetResolution {
+    case .pendingRemote(let machineName):
       WorkDrawerEmptyDeviceStage(
         tab: .ios,
-        title: loading && appleStatus == nil ? "Checking simulator…" : "Apple Simulator",
-        subtitle: "No simulator is running on \(syncService.laneMachineName(laneId: activeTargetLaneId)) yet. Ask the agent to boot one, or switch Source above to \(Brand.cloudName) iPhone.",
-        loading: loading && appleStatus == nil,
-        primaryTitle: "Open simulator viewer",
-        primarySymbol: "iphone",
-        onPrimary: {
-          onOpenLiveStage(.simulator(appleStatus), activeTargetLaneId)
-        }
+        title: "Source set to \(machineName)",
+        subtitle: "No simulator is running on \(machineName) for this chat yet. Ask the agent to boot one and it will stream live here.",
+        loading: false
       )
+    case .lane(let targetLane):
+      let isUp = appleDeviceRunningName(appleStatus) != nil || hintMatchesTarget(targetLane) != nil
+      if isUp {
+        embeddedSimulatorViewer(targetLane: targetLane)
+          .id(targetLane)
+          .environment(\.liveStageTransparentBackdrop, true)
+          .environment(\.liveStageEmbeddedInDrawer, true)
+          .shadow(color: .black.opacity(0.22), radius: 18, y: 8)
+          .padding(.horizontal, 12)
+          .padding(.bottom, 12)
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+      } else {
+        WorkDrawerEmptyDeviceStage(
+          tab: .ios,
+          title: loading && appleStatus == nil ? "Checking simulator…" : "Apple Simulator",
+          subtitle: "No simulator is running on \(syncService.laneMachineName(laneId: targetLane)) yet. Ask the agent to boot one, or switch Source above to \(Brand.cloudName) iPhone.",
+          loading: loading && appleStatus == nil,
+          primaryTitle: "Open simulator viewer",
+          primarySymbol: "iphone",
+          onPrimary: {
+            onOpenLiveStage(.simulator(appleStatus), targetLane)
+          }
+        )
+      }
     }
   }
 
   @ViewBuilder
-  private var embeddedSimulatorViewer: some View {
+  private func embeddedSimulatorViewer(targetLane: String) -> some View {
     #if DEBUG
     let preview: AppleDeviceViewerPreview? = {
       if case .simulator(let p)? = WorkSessionDestinationView.fixtureStagePreview(.simulator) {
@@ -1048,7 +482,7 @@ struct WorkIosDeviceToolTabView: View {
       return nil
     }()
     AppleDeviceViewer(
-      laneId: activeTargetLaneId,
+      laneId: targetLane,
       chatSessionId: sessionId,
       initialStatus: appleStatus,
       presentation: .pane(.beside),
@@ -1057,7 +491,7 @@ struct WorkIosDeviceToolTabView: View {
     )
     #else
     AppleDeviceViewer(
-      laneId: activeTargetLaneId,
+      laneId: targetLane,
       chatSessionId: sessionId,
       initialStatus: appleStatus,
       presentation: .pane(.beside),
@@ -1102,7 +536,9 @@ struct WorkIosDeviceToolTabView: View {
         )
         #endif
       }
+      .id("cloud-iphone|\(cloudStatus?.phone?.id ?? sessionId)")
       .environment(\.liveStageTransparentBackdrop, true)
+      .environment(\.liveStageEmbeddedInDrawer, true)
       .shadow(color: .black.opacity(0.22), radius: 18, y: 8)
       .padding(.horizontal, 12)
       .padding(.bottom, 12)
@@ -1131,23 +567,31 @@ struct WorkIosDeviceToolTabView: View {
 
   private func refresh() async {
     if isCloudSelected {
+      let gen = CloudIphoneLiveStore.shared.generation
       do {
         let next = try await syncService.fetchCloudIphoneStatus(sessionId: sessionId)
         cloudStatus = next
-        CloudIphoneLiveStore.shared.noteStatus(next)
+        CloudIphoneLiveStore.shared.noteStatus(next, generation: gen)
         loading = false
       } catch {
+        if !(error is CancellationError) {
+          workToolsDrawerLog.warning("cloud iPhone drawer poll failed: \(CrashReporting.redactedErrorDescription(error), privacy: .public)")
+        }
         loading = false
       }
-    } else {
-      guard !activeTargetLaneId.isEmpty else { loading = false; return }
+    } else if case .lane(let targetLane) = targetResolution, !targetLane.isEmpty {
       do {
-        let next = try await syncService.fetchAppleDeviceStatus(laneId: activeTargetLaneId)
+        let next = try await syncService.fetchAppleDeviceStatus(laneId: targetLane)
         appleStatus = next
         loading = false
       } catch {
+        if !(error is CancellationError) {
+          workToolsDrawerLog.warning("iOS simulator drawer poll failed: \(CrashReporting.redactedErrorDescription(error), privacy: .public)")
+        }
         loading = false
       }
+    } else {
+      loading = false
     }
   }
 
@@ -1172,6 +616,7 @@ struct WorkAndroidDeviceToolTabView: View {
   let sessionId: String
   let remoteDevices: [WorkRemoteWorkDevice]
   var liveStreamHint: WorkNowLiveStreamItem? = nil
+  var isChatTurnRunning: Bool = false
   let onOpenLiveStage: (LiveStage.Seed, String) -> Void
   let onAskAgent: (String) -> Void
 
@@ -1182,77 +627,145 @@ struct WorkAndroidDeviceToolTabView: View {
   @State private var loading = true
 
   private var syncService: SyncService { syncPublishes.service }
-  private var activeTargetLaneId: String {
-    guard case .machine(let machineKey, _, _)? = sourcesStore.choice(for: .android, sessionId: sessionId) else { return laneId }
-    if let dev = remoteDevices.first(where: { $0.machineKey.lowercased() == machineKey.lowercased() }),
-       let remoteLane = syncService.registerRemoteWorkCopyLane(dev) {
-      return remoteLane
-    }
-    return laneId
+  private var targetResolution: WorkDrawerTargetResolution {
+    workDrawerResolveTarget(
+      kind: .android,
+      chosen: sourcesStore.choice(for: .android, sessionId: sessionId),
+      chatLaneId: laneId,
+      sessionId: sessionId,
+      remoteDevices: remoteDevices,
+      syncService: syncService
+    )
   }
 
-  private var isUp: Bool {
-    androidStatus.flatMap { androidDeviceState($0) } == "booted" || liveStreamHint != nil
+  private func hintMatchesTarget(_ targetLane: String) -> Bool {
+    guard case .android(let hintLane, _) = liveStreamHint?.kind else { return false }
+    let resolvedHint = hintLane.isEmpty ? laneId : hintLane
+    return resolvedHint == targetLane
+  }
+
+  private var resolvedAgentActivity: String? {
+    if let owner = androidDeviceOwnerLabel(androidStatus?.owner) {
+      return "Using emulator (\(owner))"
+    }
+    if case .lane(let targetLane) = targetResolution,
+       hintMatchesTarget(targetLane),
+       liveStreamHint?.isAgentActive == true {
+      return "Using emulator"
+    }
+    return nil
+  }
+
+  private var pollTaskId: String {
+    guard scenePhase == .active else { return "inactive" }
+    switch targetResolution {
+    case .lane(let targetLane): return "\(sessionId)|android|\(targetLane)"
+    case .pendingRemote(let name): return "\(sessionId)|pending|\(name)"
+    }
   }
 
   var body: some View {
     VStack(spacing: 0) {
+      let expandLane: String? = {
+        if case .lane(let targetLane) = targetResolution { return targetLane }
+        return nil
+      }()
+      let label: String? = {
+        switch targetResolution {
+        case .lane(let targetLane):
+          return androidStatus.map { androidDeviceDisplayName($0) }
+            ?? (hintMatchesTarget(targetLane) ? liveStreamHint?.title : nil)
+        case .pendingRemote(let name):
+          return name
+        }
+      }()
+
       WorkDrawerDeviceHeaderBar(
         kind: .android,
         sessionId: sessionId,
         laneId: laneId,
-        agentActivity: androidDeviceOwnerLabel(androidStatus?.owner).map { "Using emulator (\($0))" },
-        deviceLabel: androidStatus.map { androidDeviceDisplayName($0) } ?? liveStreamHint?.title,
+        agentActivity: resolvedAgentActivity,
+        deviceLabel: label,
         remoteDevices: remoteDevices,
         accentColor: WorkUnifiedToolTab.android.accentColor,
-        showExpand: true,
-        onExpand: { onOpenLiveStage(.android(androidStatus), activeTargetLaneId) },
-        onSwitchSource: { _ in loading = true },
+        showExpand: expandLane != nil,
+        onExpand: {
+          if let expandLane {
+            onOpenLiveStage(.android(androidStatus), expandLane)
+          }
+        },
+        onSwitchSource: { _ in
+          androidStatus = nil
+          loading = true
+        },
         onAskAgent: onAskAgent
       )
 
-      if isUp {
-        #if DEBUG
-        let preview: AndroidDeviceViewerPreview? = {
-          if case .android(let p)? = WorkSessionDestinationView.fixtureStagePreview(.android) { return p }
-          return nil
-        }()
-        AndroidDeviceViewer(
-          laneId: activeTargetLaneId,
-          chatSessionId: sessionId,
-          initialStatus: androidStatus,
-          presentation: .pane(.beside),
-          chromeInsets: EdgeInsets(),
-          preview: preview
-        )
-        .environment(\.liveStageTransparentBackdrop, true)
-        #else
-        AndroidDeviceViewer(
-          laneId: activeTargetLaneId,
-          chatSessionId: sessionId,
-          initialStatus: androidStatus,
-          presentation: .pane(.beside),
-          chromeInsets: EdgeInsets()
-        )
-        .environment(\.liveStageTransparentBackdrop, true)
-        #endif
-      } else {
+      switch targetResolution {
+      case .pendingRemote(let machineName):
         WorkDrawerEmptyDeviceStage(
           tab: .android,
-          title: loading && androidStatus == nil ? "Checking emulator…" : "Android Emulator",
-          subtitle: "No Android emulator is running on \(syncService.laneMachineName(laneId: activeTargetLaneId)) yet.",
-          loading: loading && androidStatus == nil,
-          primaryTitle: "Open emulator viewer",
-          primarySymbol: "iphone",
-          onPrimary: { onOpenLiveStage(.android(androidStatus), activeTargetLaneId) }
+          title: "Source set to \(machineName)",
+          subtitle: "No Android emulator is running on \(machineName) for this chat yet. Ask the agent to boot one and it will stream live here.",
+          loading: false
         )
+      case .lane(let targetLane):
+        let isUp = androidStatus.flatMap { androidDeviceState($0) } == "booted" || hintMatchesTarget(targetLane)
+        if isUp {
+          #if DEBUG
+          let preview: AndroidDeviceViewerPreview? = {
+            if case .android(let p)? = WorkSessionDestinationView.fixtureStagePreview(.android) { return p }
+            return nil
+          }()
+          AndroidDeviceViewer(
+            laneId: targetLane,
+            chatSessionId: sessionId,
+            initialStatus: androidStatus,
+            presentation: .pane(.beside),
+            chromeInsets: EdgeInsets(),
+            preview: preview
+          )
+          .id(targetLane)
+          .environment(\.liveStageTransparentBackdrop, true)
+          .environment(\.liveStageEmbeddedInDrawer, true)
+          #else
+          AndroidDeviceViewer(
+            laneId: targetLane,
+            chatSessionId: sessionId,
+            initialStatus: androidStatus,
+            presentation: .pane(.beside),
+            chromeInsets: EdgeInsets()
+          )
+          .id(targetLane)
+          .environment(\.liveStageTransparentBackdrop, true)
+          .environment(\.liveStageEmbeddedInDrawer, true)
+          #endif
+        } else {
+          WorkDrawerEmptyDeviceStage(
+            tab: .android,
+            title: loading && androidStatus == nil ? "Checking emulator…" : "Android Emulator",
+            subtitle: "No Android emulator is running on \(syncService.laneMachineName(laneId: targetLane)) yet.",
+            loading: loading && androidStatus == nil,
+            primaryTitle: "Open emulator viewer",
+            primarySymbol: "iphone",
+            onPrimary: { onOpenLiveStage(.android(androidStatus), targetLane) }
+          )
+        }
       }
     }
-    .task(id: "\(sessionId)|\(activeTargetLaneId)|\(scenePhase == .active)") {
-      guard scenePhase == .active, !activeTargetLaneId.isEmpty else { return }
+    .task(id: pollTaskId) {
+      guard scenePhase == .active, case .lane(let targetLane) = targetResolution, !targetLane.isEmpty else {
+        loading = false
+        return
+      }
       while !Task.isCancelled {
-        if let next = try? await syncService.fetchAndroidDeviceStatus(laneId: activeTargetLaneId) {
+        do {
+          let next = try await syncService.fetchAndroidDeviceStatus(laneId: targetLane)
           androidStatus = next
+        } catch {
+          if !(error is CancellationError) {
+            workToolsDrawerLog.warning("Android drawer poll failed: \(CrashReporting.redactedErrorDescription(error), privacy: .public)")
+          }
         }
         loading = false
         try? await Task.sleep(for: .seconds(5))
@@ -1267,6 +780,7 @@ struct WorkDesktopDeviceToolTabView: View {
   let sessionId: String
   let remoteDevices: [WorkRemoteWorkDevice]
   var liveStreamHint: WorkNowLiveStreamItem? = nil
+  var isChatTurnRunning: Bool = false
   let onOpenLiveStage: (LiveStage.Seed, String) -> Void
   let onAskAgent: (String) -> Void
 
@@ -1274,59 +788,105 @@ struct WorkDesktopDeviceToolTabView: View {
   @ObservedObject private var sourcesStore = WorkChatDeviceSourcesStore.shared
 
   private var syncService: SyncService { syncPublishes.service }
-  private var activeTargetLaneId: String {
-    guard case .machine(let machineKey, _, _)? = sourcesStore.choice(for: .screen, sessionId: sessionId) else { return laneId }
-    if let dev = remoteDevices.first(where: { $0.machineKey.lowercased() == machineKey.lowercased() }),
-       let remoteLane = syncService.registerRemoteWorkCopyLane(dev) {
-      return remoteLane
+  private var targetResolution: WorkDrawerTargetResolution {
+    workDrawerResolveTarget(
+      kind: .screen,
+      chosen: sourcesStore.choice(for: .screen, sessionId: sessionId),
+      chatLaneId: laneId,
+      sessionId: sessionId,
+      remoteDevices: remoteDevices,
+      syncService: syncService
+    )
+  }
+
+  private func hintMatchesTarget(_ targetLane: String) -> Bool {
+    guard case .macDesktop(let hintLane, _, _) = liveStreamHint?.kind else { return false }
+    let resolvedHint = hintLane.isEmpty ? laneId : hintLane
+    return resolvedHint == targetLane
+  }
+
+  private var resolvedAgentActivity: String? {
+    if case .lane(let targetLane) = targetResolution,
+       hintMatchesTarget(targetLane),
+       liveStreamHint?.isAgentActive == true {
+      return "Driving desktop"
     }
-    return laneId
+    return isChatTurnRunning ? "Agent turn active" : nil
   }
 
   var body: some View {
     VStack(spacing: 0) {
+      let expandLane: String? = {
+        if case .lane(let targetLane) = targetResolution { return targetLane }
+        return nil
+      }()
+      let label: String = {
+        switch targetResolution {
+        case .lane(let targetLane): return syncService.laneMachineName(laneId: targetLane)
+        case .pendingRemote(let name): return name
+        }
+      }()
+
       WorkDrawerDeviceHeaderBar(
         kind: .screen,
         sessionId: sessionId,
         laneId: laneId,
-        agentActivity: nil,
-        deviceLabel: syncService.laneMachineName(laneId: activeTargetLaneId),
+        agentActivity: resolvedAgentActivity,
+        deviceLabel: label,
         remoteDevices: remoteDevices,
         accentColor: WorkUnifiedToolTab.desktop.accentColor,
-        showExpand: true,
-        onExpand: { onOpenLiveStage(.macDesktop(nil), activeTargetLaneId) },
+        showExpand: expandLane != nil,
+        onExpand: {
+          if let expandLane {
+            onOpenLiveStage(.macDesktop(nil), expandLane)
+          }
+        },
         onSwitchSource: { _ in },
         onAskAgent: onAskAgent
       )
 
-      if liveStreamHint != nil {
-        #if DEBUG
-        let preview: MacDesktopViewerPreview? = {
-          if case .macDesktop(let p)? = WorkSessionDestinationView.fixtureStagePreview(.macDesktop) { return p }
-          return nil
-        }()
-        MacDesktopViewer(
-          laneId: activeTargetLaneId,
-          initialState: nil,
-          chatSessionId: sessionId,
-          presentation: .pane(.beside),
-          chromeInsets: EdgeInsets(),
-          preview: preview
+      switch targetResolution {
+      case .pendingRemote(let machineName):
+        WorkDrawerEmptyDeviceStage(
+          tab: .desktop,
+          title: "Source set to \(machineName)",
+          subtitle: "No desktop screen is running on \(machineName) for this chat yet. Ask the agent to use it and it will stream live here.",
+          loading: false
         )
-        .environment(\.liveStageTransparentBackdrop, true)
-        #else
-        MacDesktopViewer(
-          laneId: activeTargetLaneId,
-          initialState: nil,
-          chatSessionId: sessionId,
-          presentation: .pane(.beside),
-          chromeInsets: EdgeInsets()
-        )
-        .environment(\.liveStageTransparentBackdrop, true)
-        #endif
-      } else {
-        WorkToolsSheet(laneId: activeTargetLaneId, tool: .macDesktop, embedded: true)
-          .id(activeTargetLaneId)
+      case .lane(let targetLane):
+        if hintMatchesTarget(targetLane) {
+          #if DEBUG
+          let preview: MacDesktopViewerPreview? = {
+            if case .macDesktop(let p)? = WorkSessionDestinationView.fixtureStagePreview(.macDesktop) { return p }
+            return nil
+          }()
+          MacDesktopViewer(
+            laneId: targetLane,
+            initialState: nil,
+            chatSessionId: sessionId,
+            presentation: .pane(.beside),
+            chromeInsets: EdgeInsets(),
+            preview: preview
+          )
+          .id(targetLane)
+          .environment(\.liveStageTransparentBackdrop, true)
+          .environment(\.liveStageEmbeddedInDrawer, true)
+          #else
+          MacDesktopViewer(
+            laneId: targetLane,
+            initialState: nil,
+            chatSessionId: sessionId,
+            presentation: .pane(.beside),
+            chromeInsets: EdgeInsets()
+          )
+          .id(targetLane)
+          .environment(\.liveStageTransparentBackdrop, true)
+          .environment(\.liveStageEmbeddedInDrawer, true)
+          #endif
+        } else {
+          WorkToolsSheet(laneId: targetLane, tool: .macDesktop, embedded: true)
+            .id(targetLane)
+        }
       }
     }
   }
@@ -1338,6 +898,7 @@ struct WorkAppControlDeviceToolTabView: View {
   let sessionId: String
   let remoteDevices: [WorkRemoteWorkDevice]
   var liveStreamHint: WorkNowLiveStreamItem? = nil
+  var isChatTurnRunning: Bool = false
   let onOpenLiveStage: (LiveStage.Seed, String) -> Void
   let onAskAgent: (String) -> Void
 
@@ -1345,94 +906,65 @@ struct WorkAppControlDeviceToolTabView: View {
   @ObservedObject private var sourcesStore = WorkChatDeviceSourcesStore.shared
 
   private var syncService: SyncService { syncPublishes.service }
-  private var activeTargetLaneId: String {
-    guard case .machine(let machineKey, _, _)? = sourcesStore.choice(for: .app, sessionId: sessionId) else { return laneId }
-    if let dev = remoteDevices.first(where: { $0.machineKey.lowercased() == machineKey.lowercased() }),
-       let remoteLane = syncService.registerRemoteWorkCopyLane(dev) {
-      return remoteLane
-    }
-    return laneId
+  private var targetResolution: WorkDrawerTargetResolution {
+    workDrawerResolveTarget(
+      kind: .app,
+      chosen: sourcesStore.choice(for: .app, sessionId: sessionId),
+      chatLaneId: laneId,
+      sessionId: sessionId,
+      remoteDevices: remoteDevices,
+      syncService: syncService
+    )
+  }
+
+  private var resolvedAgentActivity: String? {
+    if liveStreamHint?.isAgentActive == true { return "Driving app" }
+    return isChatTurnRunning ? "Agent turn active" : nil
   }
 
   var body: some View {
     VStack(spacing: 0) {
+      let expandLane: String? = {
+        if case .lane(let targetLane) = targetResolution { return targetLane }
+        return nil
+      }()
+      let label: String = {
+        switch targetResolution {
+        case .lane(let targetLane): return syncService.laneMachineName(laneId: targetLane)
+        case .pendingRemote(let name): return name
+        }
+      }()
+
       WorkDrawerDeviceHeaderBar(
         kind: .app,
         sessionId: sessionId,
         laneId: laneId,
-        agentActivity: nil,
-        deviceLabel: syncService.laneMachineName(laneId: activeTargetLaneId),
+        agentActivity: resolvedAgentActivity,
+        deviceLabel: label,
         remoteDevices: remoteDevices,
         accentColor: WorkUnifiedToolTab.appControl.accentColor,
-        showExpand: true,
-        onExpand: { onOpenLiveStage(.appControl(nil), activeTargetLaneId) },
+        showExpand: expandLane != nil,
+        onExpand: {
+          if let expandLane {
+            onOpenLiveStage(.appControl(nil), expandLane)
+          }
+        },
         onSwitchSource: { _ in },
         onAskAgent: onAskAgent
       )
-      WorkToolsSheet(laneId: activeTargetLaneId, tool: .appControl, embedded: true)
+
+      switch targetResolution {
+      case .pendingRemote(let machineName):
+        WorkDrawerEmptyDeviceStage(
+          tab: .appControl,
+          title: "Source set to \(machineName)",
+          subtitle: "No App Control session is running on \(machineName) for this chat yet. Ask the agent to launch an app there.",
+          loading: false
+        )
+      case .lane(let targetLane):
+        WorkToolsSheet(laneId: targetLane, tool: .appControl, embedded: true)
+          .id(targetLane)
+      }
     }
-  }
-}
-
-/// Atmospheric ready/empty stage over the DAEX violet mesh backdrop when a
-/// device isn't booted yet — replaces generic flat white Settings cards.
-private struct WorkDrawerEmptyDeviceStage: View {
-  let tab: WorkUnifiedToolTab
-  let title: String
-  let subtitle: String
-  let loading: Bool
-  let primaryTitle: String
-  let primarySymbol: String
-  let onPrimary: () -> Void
-
-  @Environment(\.colorScheme) private var colorScheme
-
-  var body: some View {
-    VStack(spacing: 18) {
-      Spacer(minLength: 12)
-      ZStack {
-        Circle()
-          .fill(tab.accentColor.opacity(colorScheme == .dark ? 0.22 : 0.14))
-          .frame(width: 72, height: 72)
-          .overlay(Circle().strokeBorder(tab.accentColor.opacity(0.45), lineWidth: 1.5))
-        if loading {
-          ProgressView()
-            .tint(tab.accentColor)
-        } else {
-          WorkToolBrandMarkView(tab: tab, size: 30, colored: true)
-        }
-      }
-      VStack(spacing: 6) {
-        Text(title)
-          .font(.title3.weight(.semibold))
-          .foregroundStyle(ADEColor.textPrimary)
-          .multilineTextAlignment(.center)
-        Text(subtitle)
-          .font(.subheadline)
-          .foregroundStyle(ADEColor.textSecondary)
-          .multilineTextAlignment(.center)
-          .fixedSize(horizontal: false, vertical: true)
-      }
-      .padding(.horizontal, 24)
-
-      Button {
-        ADEHaptics.light()
-        onPrimary()
-      } label: {
-        Label(primaryTitle, systemImage: primarySymbol)
-          .font(.subheadline.weight(.semibold))
-          .foregroundStyle(.white)
-          .padding(.horizontal, 20)
-          .padding(.vertical, 12)
-          .background(tab.accentColor, in: Capsule(style: .continuous))
-          .shadow(color: tab.accentColor.opacity(0.35), radius: 10, y: 4)
-      }
-      .buttonStyle(.plain)
-      .padding(.top, 4)
-
-      Spacer(minLength: 24)
-    }
-    .frame(maxWidth: .infinity, maxHeight: .infinity)
-    .padding(16)
   }
 }

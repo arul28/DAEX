@@ -153,4 +153,39 @@ final class WorkUnifiedToolsContractTests: XCTestCase {
     XCTAssertFalse(store.isPillVisible)
     XCTAssertFalse(store.isTuckedInHeader)
   }
+
+  @MainActor
+  func testCloudIphoneLiveStoreRejectsStaleRepliesAfterAccountClear() throws {
+    let store = CloudIphoneLiveStore.shared
+    store.clear()
+    let beforeClearGen = store.generation
+
+    let accountAStatus = try JSONDecoder().decode(
+      CloudIphoneStatus.self,
+      from: Data(#"{"phone":{"id":"acct-a-phone","device":"iphone16pro","state":"ready","idleSeconds":120}}"#.utf8)
+    )
+    store.noteStatus(accountAStatus, generation: beforeClearGen)
+    XCTAssertEqual(store.badge?.phoneId, "acct-a-phone")
+
+    // Account sign-out clears the live badge and bumps the generation.
+    store.clear()
+    XCTAssertNil(store.badge)
+    XCTAssertNil(store.latestStatus)
+    XCTAssertNotEqual(store.generation, beforeClearGen)
+
+    // An in-flight status poll started under account A must NOT repopulate account B's UI.
+    store.noteStatus(accountAStatus, generation: beforeClearGen)
+    XCTAssertNil(store.badge)
+    XCTAssertNil(store.latestStatus)
+
+    // A fresh status under the new generation lands normally, then clean up.
+    let accountBStatus = try JSONDecoder().decode(
+      CloudIphoneStatus.self,
+      from: Data(#"{"phone":{"id":"acct-b-phone","device":"iphone16pro","state":"ready","idleSeconds":300}}"#.utf8)
+    )
+    store.noteStatus(accountBStatus, generation: store.generation)
+    XCTAssertEqual(store.badge?.phoneId, "acct-b-phone")
+    XCTAssertEqual(store.badge?.idleSeconds, 300)
+    store.clear()
+  }
 }

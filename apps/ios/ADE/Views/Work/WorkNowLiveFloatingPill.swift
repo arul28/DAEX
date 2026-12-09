@@ -69,7 +69,8 @@ struct WorkNowLivePillSnapshot: Equatable {
 func workNowLiveSnapshot(
   chips: [WorkToolChip],
   cloudIphone: CloudIphoneLiveBadge?,
-  appleOwnerActive: Bool = false
+  appleOwnerActive: Bool = false,
+  androidOwnerActive: Bool = false
 ) -> WorkNowLivePillSnapshot {
   var streams: [WorkNowLiveStreamItem] = []
   var activeTabs: Set<WorkUnifiedToolTab> = []
@@ -112,9 +113,9 @@ func workNowLiveSnapshot(
           id: chip.id,
           kind: .android(laneId: chip.remote?.laneId ?? "", remoteMachine: remoteName),
           title: title,
-          statusText: "Live",
+          statusText: androidOwnerActive ? "Agent active" : "Live",
           symbolName: "smartphone",
-          isAgentActive: false,
+          isAgentActive: androidOwnerActive,
           chip: chip
         ))
       }
@@ -354,6 +355,25 @@ struct WorkComposerPillRowVisibilityHost<Content: View>: View {
   }
 }
 
+/// Companion leaf host for the floating jump-to-latest button so it hides when
+/// the composer pill row is already shown solely for a live stream pill (never
+/// rendering two jump buttons at once, without forcing `WorkChatSessionView`
+/// to subscribe to `WorkNowLivePillStore`).
+struct WorkComposerFloatingJumpOverlayHost<Content: View>: View {
+  @ObservedObject var store: WorkNowLivePillStore
+  let allowLivePill: Bool
+  let hasOtherRowContent: Bool
+  let jumpVisible: Bool
+  @ViewBuilder let content: () -> Content
+
+  var body: some View {
+    let pillRowVisible = hasOtherRowContent || (allowLivePill && store.isPillVisible)
+    if !pillRowVisible, jumpVisible {
+      content()
+    }
+  }
+}
+
 /// Isolated background poller host mounted behind `WorkChatSessionView` so
 /// `WorkLaneToolsModel`'s 10 s poll and `CloudIphoneLiveStore` updates NEVER
 /// trigger a body evaluation of `WorkChatSessionView` or its transcript!
@@ -372,6 +392,7 @@ struct WorkLaneToolsIsolatedPoller: View {
   @StateObject private var model = WorkLaneToolsModel()
   @ObservedObject private var cloudLive = CloudIphoneLiveStore.shared
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
+  @Environment(\.scenePhase) private var scenePhase
 
   private var syncService: SyncService { syncPublishes.service }
 
@@ -394,8 +415,17 @@ struct WorkLaneToolsIsolatedPoller: View {
           #endif
         }()
       ))
+      .onChange(of: chatSessionId) { _, _ in
+        livePillStore.update(.empty)
+      }
       .onChange(of: model.chips, initial: true) { _, chips in
         publishPill(chips: chips, cloud: cloudLive.badge)
+      }
+      .onChange(of: model.appleStatus?.owner) { _, _ in
+        publishPill(chips: model.chips, cloud: cloudLive.badge)
+      }
+      .onChange(of: model.androidStatus?.owner) { _, _ in
+        publishPill(chips: model.chips, cloud: cloudLive.badge)
       }
       .onChange(of: cloudLive.badge) { _, cloud in
         publishPill(chips: model.chips, cloud: cloud)
@@ -416,21 +446,41 @@ struct WorkLaneToolsIsolatedPoller: View {
           )
         }
       }
-      .task(id: "\(chatSessionId)|\(enabled)") {
-        guard enabled, !chatSessionId.isEmpty else { return }
-        // One quiet check when opening a chat with Cloud iPhone enabled so an
-        // already-running Cloud iPhone appears in the Now Live pill immediately.
-        guard AccountCloudStore.shared.account?.phoneOn == true,
-              syncService.supportsCloudIphone(sessionId: chatSessionId) else { return }
-        if let status = try? await syncService.fetchCloudIphoneStatus(sessionId: chatSessionId) {
-          CloudIphoneLiveStore.shared.noteStatus(status)
+      .task(id: "\(chatSessionId)|\(enabled)|\(scenePhase == .active)") {
+        guard enabled, !chatSessionId.isEmpty, scenePhase == .active else { return }
+        // Periodically refresh Cloud iPhone status while this chat is foregrounded
+        // so phones started mid-chat appear in the Now Live pill and phones that
+        // idle-stop disappear promptly (paused when backgrounded).
+        while !Task.isCancelled {
+          let hasPhoneFeature = AccountCloudStore.shared.account?.phoneOn == true
+            || CloudIphoneLiveStore.shared.badge != nil
+          if hasPhoneFeature, syncService.supportsCloudIphone(sessionId: chatSessionId) {
+            let gen = CloudIphoneLiveStore.shared.generation
+            if let status = try? await syncService.fetchCloudIphoneStatus(sessionId: chatSessionId) {
+              CloudIphoneLiveStore.shared.noteStatus(status, generation: gen)
+            }
+          }
+          let intervalNs: UInt64 = CloudIphoneLiveStore.shared.badge != nil
+            ? 15_000_000_000
+            : 30_000_000_000
+          do {
+            try await Task.sleep(nanoseconds: intervalNs)
+          } catch {
+            return
+          }
         }
       }
   }
 
   private func publishPill(chips: [WorkToolChip], cloud: CloudIphoneLiveBadge?) {
     let appleOwnerActive = model.appleStatus?.owner != nil
-    let snap = workNowLiveSnapshot(chips: chips, cloudIphone: cloud, appleOwnerActive: appleOwnerActive)
+    let androidOwnerActive = model.androidStatus?.owner != nil
+    let snap = workNowLiveSnapshot(
+      chips: chips,
+      cloudIphone: cloud,
+      appleOwnerActive: appleOwnerActive,
+      androidOwnerActive: androidOwnerActive
+    )
     livePillStore.update(snap)
   }
 

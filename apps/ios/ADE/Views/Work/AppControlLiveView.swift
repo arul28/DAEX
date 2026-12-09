@@ -760,6 +760,7 @@ struct AppControlViewer: View {
         sessionId: chatSessionId,
         laneId: laneId,
         currentLabel: syncService.laneMachineName(laneId: laneId),
+        isAgentActive: LiveStage.shared.session?.sourceContext?.isAgentTurnActive == true,
         onMenuDismiss: { menuOpen = false }
       )
       HStack(spacing: 6) {
