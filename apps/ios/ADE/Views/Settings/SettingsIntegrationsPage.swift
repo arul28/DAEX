@@ -1359,7 +1359,7 @@ private struct SettingsComposioAppDetailPage: View {
       }
 
       if accounts.isEmpty {
-        ADESettingsSection("What agents can do") {
+        ADESettingsSection("What agents can do", symbol: "hand.raised", tint: .amber) {
           ADESettingsRows {
             ADESettingsValueRow(title: "Read", value: "Run automatically")
             ADESettingsValueRow(title: "Write & send", value: "Ask first")

@@ -88,10 +88,20 @@ struct SettingsProviderAccountsPage: View {
   @State private var selectedMachineId: String?
   @StateObject private var directory = ProviderAccountsMachineDirectory()
 
+  /// False leaves the machine picker off: the caller already stands on one
+  /// machine's page, so a second picker for the same thing only confuses.
+  private let showsMachinePicker: Bool
+
   /// `machineKey` opens on that machine (from its machine page); nil opens on
   /// the primary machine.
-  init(syncService: SyncService, provider: ProviderAccountProvider = .claude, machineKey: String? = nil) {
+  init(
+    syncService: SyncService,
+    provider: ProviderAccountProvider = .claude,
+    machineKey: String? = nil,
+    showsMachinePicker: Bool = true
+  ) {
     self.syncService = syncService
+    self.showsMachinePicker = showsMachinePicker
     _provider = State(initialValue: provider)
     _selectedMachineId = State(initialValue: machineKey)
   }
@@ -137,8 +147,10 @@ struct SettingsProviderAccountsPage: View {
           machine: machine,
           store: machine.store(for: provider),
           canChange: selected.host.canChangeProviderAccounts,
-          machines: choices.map(\.option),
-          selectedMachineId: Binding(get: { selected.option.id }, set: { selectedMachineId = $0 })
+          machines: showsMachinePicker ? choices.map(\.option) : [],
+          selectedMachineId: showsMachinePicker
+            ? Binding(get: { selected.option.id }, set: { selectedMachineId = $0 })
+            : nil
         )
         .id(machine.id)
       }
@@ -230,7 +242,7 @@ struct ProviderAccountsScreen: View {
         }
         if showsSmartBalance {
           routingRow(
-            "Smart balance",
+            "Smart switching",
             symbol: "arrow.triangle.branch",
             tint: .teal,
             detail: balanceDetail(enabled: store.settings?.smartBalance ?? false),
@@ -243,7 +255,7 @@ struct ProviderAccountsScreen: View {
             "Auto-start 5-hour windows",
             symbol: "timer",
             tint: .amber,
-            detail: ProviderAccountRoutingCopy.autoStart,
+            detail: ProviderAccountRoutingCopy.autoStartShort,
             isOn: store.settings?.autoStartWindows ?? false
           ) { value in Task { await store.setAutoStartWindows(value) } }
           .adeSettingsListRow()
@@ -401,31 +413,35 @@ struct ProviderAccountsScreen: View {
         Text(title)
           .font(.system(size: 15))
           .foregroundStyle(ADEColor.textPrimary)
+          .fixedSize(horizontal: false, vertical: true)
         Text(detail)
           .font(.system(size: 12.5))
           .foregroundStyle(ADEColor.textSecondary)
           .fixedSize(horizontal: false, vertical: true)
       }
+      // The text takes the row's width before the switch does, and wraps as
+      // far as it needs: nothing here is ever cut to "…".
       .layoutPriority(1)
-      Spacer(minLength: 8)
+      .frame(maxWidth: .infinity, alignment: .leading)
       Toggle(title, isOn: Binding(get: { isOn }, set: set))
         .labelsHidden()
         .tint(ADEColor.accent)
         .disabled(!canChange || store.settings == nil)
     }
     .accessibilityElement(children: .combine)
+    .accessibilityLabel(title)
   }
 
   private func balanceDetail(enabled: Bool) -> String {
     if enabled {
       if store.accounts.filter(\.canTakeChats).count < 2 {
-        return "Add a second signed-in account to spread chats across them."
+        return "Sign in a second account to spread chats across them."
       }
       let next = store.accounts.first(where: isBalanceNext).map { " Next: \($0.displayName)." } ?? ""
-      return ProviderAccountRoutingCopy.smartBalanceOn + next
+      return ProviderAccountRoutingCopy.smartBalanceOnShort + next
     }
     let fallback = store.accounts.first(where: \.isDefault)?.displayName ?? "the account marked New chats"
-    return "New chats use \(fallback). Swipe right on an account to use it instead."
+    return "New chats use \(fallback). Swipe right on another to use it."
   }
 
   private var footerText: String {

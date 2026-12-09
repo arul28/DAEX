@@ -827,19 +827,16 @@ struct SettingsMachineSections: View {
   static let updateOrigin = "settings.machines"
 
   private func row(_ machine: SettingsMachine) -> some View {
-    NavigationLink {
+    SettingsMachineListRow(
+      machine: machine,
+      busy: controller.busyMachineIds.contains(machine.id),
+      error: controller.errors[machine.id],
+      updateOrigin: Self.updateOrigin,
+      onConnect: { controller.connect(machine) },
+      onRetry: { controller.retry(machine) }
+    ) {
       SettingsMachinePage(syncService: syncService, controller: controller, machineId: machine.id)
-    } label: {
-      SettingsMachineRow(
-        machine: machine,
-        busy: controller.busyMachineIds.contains(machine.id),
-        error: controller.errors[machine.id],
-        updateOrigin: Self.updateOrigin,
-        onConnect: { controller.connect(machine) },
-        onRetry: { controller.retry(machine) }
-      )
     }
-    .buttonStyle(ADEKitRowButtonStyle())
   }
 
   private var addMenu: some View {
@@ -900,6 +897,64 @@ struct SettingsForgottenMachinesSection: View {
   }
 }
 
+/// One machine row in the Settings list, with its own tap target for Connect,
+/// Retry or Update.
+///
+/// SwiftUI gives a button nested in another button's label no taps of its own:
+/// the outer one takes them. Inside one `NavigationLink` the row's Connect
+/// needed a long press or a second tap, and VoiceOver read one control where
+/// there were two. So the link covers the machine's name and state, and the
+/// control stands beside it. A row whose control is only a status word
+/// ("Live", "Offline") keeps the whole row as one tap target, since there is
+/// nothing beside the link to press.
+struct SettingsMachineListRow<Destination: View>: View {
+  let machine: SettingsMachine
+  var busy = false
+  var error: SettingsMachineError?
+  /// Where an Update on this row asks from; nil leaves Update off the row.
+  var updateOrigin: String?
+  var onConnect: () -> Void = {}
+  var onRetry: () -> Void = {}
+  @ViewBuilder let destination: () -> Destination
+  @ObservedObject private var updates = MachineUpdateStore.shared
+
+  var body: some View {
+    let control = SettingsMachineRowControl(
+      machine: machine,
+      busy: busy,
+      error: error,
+      updateOrigin: updateOrigin,
+      onConnect: onConnect,
+      onRetry: onRetry
+    )
+    if control.isButton(updates: updates) {
+      HStack(spacing: 10) {
+        NavigationLink(destination: destination) {
+          SettingsMachineRow(machine: machine, busy: busy, error: error, showsControl: false)
+        }
+        .buttonStyle(ADEKitRowButtonStyle())
+        // Its own tap target, outside the link, so one tap connects.
+        control
+          .fixedSize()
+        ADESettingsChevron()
+          .padding(.trailing, ADEKit.inset)
+      }
+    } else {
+      NavigationLink(destination: destination) {
+        SettingsMachineRow(
+          machine: machine,
+          busy: busy,
+          error: error,
+          updateOrigin: updateOrigin,
+          onConnect: onConnect,
+          onRetry: onRetry
+        )
+      }
+      .buttonStyle(ADEKitRowButtonStyle())
+    }
+  }
+}
+
 /// One machine row: icon, computer name, the install, a state
 /// line, and one trailing control (live dot, Connect, Retry or a spinner).
 struct SettingsMachineRow: View {
@@ -910,6 +965,9 @@ struct SettingsMachineRow: View {
   var updateOrigin: String?
   var onConnect: () -> Void = {}
   var onRetry: () -> Void = {}
+  /// False draws the row without its trailing control and chevron, for
+  /// `SettingsMachineListRow`, which puts the control beside the row's link.
+  var showsControl = true
   @ObservedObject private var updates = MachineUpdateStore.shared
 
   var body: some View {
@@ -930,22 +988,68 @@ struct SettingsMachineRow: View {
       }
       .layoutPriority(1)
       Spacer(minLength: 8)
-      // The control keeps its own width; the title truncates instead. Without
-      // this a long title squeezed Connect into an empty pill and wrapped
-      // "Offline" one letter per line.
-      trailing
+      if showsControl {
+        // The control keeps its own width; the title truncates instead. Without
+        // this a long title squeezed Connect into an empty pill and wrapped
+        // "Offline" one letter per line.
+        SettingsMachineRowControl(
+          machine: machine,
+          busy: busy,
+          error: error,
+          updateOrigin: updateOrigin,
+          onConnect: onConnect,
+          onRetry: onRetry
+        )
         .fixedSize()
-      ADESettingsChevron()
+        ADESettingsChevron()
+      }
     }
-    .padding(.horizontal, ADEKit.inset)
+    .padding(.leading, ADEKit.inset)
+    // Without the control the row ends at the inset the control stands in,
+    // so `SettingsMachineListRow` leaves no double gap before it.
+    .padding(.trailing, showsControl ? ADEKit.inset : 0)
     .padding(.vertical, 11)
     .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
     .opacity(machine.isConnectedSet || machine.online || machine.isPaired ? 1 : 0.62)
     .accessibilityElement(children: .combine)
   }
+}
 
-  @ViewBuilder
-  private var trailing: some View {
+/// A machine row's one trailing control: the live dot, a status word, a
+/// spinner, or the Connect / Retry / Update button.
+struct SettingsMachineRowControl: View {
+  let machine: SettingsMachine
+  var busy = false
+  var error: SettingsMachineError?
+  var updateOrigin: String?
+  var onConnect: () -> Void = {}
+  var onRetry: () -> Void = {}
+
+  /// Whether this control is a button, and so needs a tap target of its own
+  /// rather than the row's link. Read before the body draws, with the update
+  /// store the caller already observes.
+  func isButton(updates: MachineUpdateStore) -> Bool {
+    if busy { return false }
+    if updateOrigin != nil, updates.isBusy(machine) { return false }
+    if updateOrigin != nil, updates.target(for: machine) != nil { return true }
+    switch machine.link {
+    case .primary(let live, let connecting):
+      return !live && !connecting
+    case .connected(let state, let gaveUp):
+      switch state {
+      case .live, .connecting: return false
+      case .offline: return gaveUp
+      case .needsUpdate, .needsAttention: return true
+      default: return false
+      }
+    case .available:
+      return machine.online || machine.isPaired
+    }
+  }
+
+  @ObservedObject private var updates = MachineUpdateStore.shared
+
+  var body: some View {
     if busy {
       ProgressView().controlSize(.small)
     } else if let updateOrigin, updates.isBusy(machine) || updates.target(for: machine) != nil {
@@ -971,9 +1075,11 @@ struct SettingsMachineRow: View {
           if error != nil {
             Button("Retry", action: onConnect)
               .buttonStyle(ADEKitButtonStyle(tone: .warn))
+              .accessibilityLabel("Retry connecting to \(machine.title)")
           } else {
             Button("Connect", action: onConnect)
               .buttonStyle(ADEKitButtonStyle())
+              .accessibilityLabel("Connect to \(machine.title)")
           }
         } else {
           Text("Offline")
@@ -988,6 +1094,7 @@ struct SettingsMachineRow: View {
   private var retryButton: some View {
     Button("Retry", action: onRetry)
       .buttonStyle(ADEKitButtonStyle(tone: .warn))
+      .accessibilityLabel("Retry connecting to \(machine.title)")
   }
 }
 
@@ -1093,7 +1200,9 @@ struct SettingsMachinePage: View {
                 SettingsProviderAccountsPage(
                   syncService: syncService,
                   provider: provider,
-                  machineKey: machine.isPrimary ? nil : machine.machineKey
+                  machineKey: machine.isPrimary ? nil : machine.machineKey,
+                  // This page already stands on one machine: no second picker.
+                  showsMachinePicker: false
                 )
               }
               : nil

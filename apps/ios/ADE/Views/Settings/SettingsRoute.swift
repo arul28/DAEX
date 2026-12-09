@@ -2,25 +2,38 @@ import SwiftUI
 
 /// Settings' pages, in the desktop sidebar's order and under its group names
 /// (`SETTINGS_TABS` in `apps/desktop/src/shared/settingsManifest.ts`), so a
-/// person who learns one finds the other in the same place. One exception:
-/// Machines comes first, above General, because on the phone the machines it
-/// works on matter most. A desktop page the
-/// phone cannot reach (Keyboard, the desktop's own Appearance, ADE MCP,
-/// Secrets, Location, Storage) is left out rather than shown empty: the
-/// machine has no command a phone may call for it.
+/// person who learns one finds the other in the same place. Two differences,
+/// both because a phone reaches its work through a computer:
+///
+/// - Machines and DAEX Cloud come first, in the unnamed group right under the
+///   profile header, where Apple Settings puts the thing the rest depends on.
+/// - Account has no row of its own: the profile header at the top of the list
+///   opens it, as Apple Settings' own header does.
+///
+/// A desktop page the phone cannot reach (Keyboard, the desktop's own
+/// Appearance, ADE MCP, Secrets, Location, Storage) is left out rather than
+/// shown empty: the machine has no command a phone may call for it.
+///
+/// The cases are in the order the list draws them, group by group, so adding
+/// one puts it where it reads rather than where the enum happened to end.
 enum SettingsRoute: String, CaseIterable, Identifiable, Hashable {
+  // Connections: what every other page works through.
   case machines
-  case general
   /// The account's ADE Cloud (the desktop's own sidebar tab). Listed only
   /// with access (`cloudAvailable && cloudSupported`).
   case adeCloud
+  // You: the profile header opens this one.
   case account
-  case usage
-  case notifications
+  // App.
+  case general
   case appearance
-  case chat
+  case notifications
+  // Agents.
   case providers
+  case chat
+  case usage
   case integrations
+  // Project.
   case lanes
   /// The lanes of the open project this account shares with other people,
   /// from every live computer with the project (the desktop's Sharing page,
@@ -118,26 +131,33 @@ enum SettingsRoute: String, CaseIterable, Identifiable, Hashable {
 
   var group: SettingsRouteGroup {
     switch self {
-    case .machines, .general, .adeCloud: return .overview
-    case .account, .usage, .notifications, .appearance: return .you
-    case .chat, .providers, .integrations: return .agents
+    case .machines, .adeCloud: return .connections
+    case .account: return .you
+    case .general, .appearance, .notifications: return .app
+    case .providers, .chat, .usage, .integrations: return .agents
     case .lanes, .sharing, .agents, .deletedArchived: return .projects
-    case .advanced: return .computers
+    case .advanced: return .diagnostics
     }
   }
 }
 
-/// The desktop sidebar's groups (`SETTINGS_GROUPS`). The first has no heading.
+/// The settings list's groups, after the desktop sidebar's (`SETTINGS_GROUPS`).
+/// The first has no heading: its two rows are what every other page works
+/// through, so they sit right under the profile header.
+///
+/// `you` holds Account alone. The profile header opens that page, so the list
+/// shows the group only where the header cannot draw itself.
 enum SettingsRouteGroup: CaseIterable {
-  case overview, you, agents, projects, computers
+  case connections, you, app, agents, projects, diagnostics
 
   var title: String? {
     switch self {
-    case .overview: return nil
+    case .connections: return nil
     case .you: return "You"
+    case .app: return "App"
     case .agents: return "Agents"
     case .projects: return "Projects"
-    case .computers: return "Computers"
+    case .diagnostics: return "Diagnostics"
     }
   }
 }

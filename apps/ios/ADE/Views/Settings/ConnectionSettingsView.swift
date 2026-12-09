@@ -219,12 +219,15 @@ struct ConnectionSettingsView: View {
   /// inner display held landscape this is the left column and each row's page
   /// fills the right one (`DuoSettingsSplit`).
   private var settingsList: some View {
-    ScrollView {
+    // Grouped once per pass, not once per group: the filter reads the account
+    // and the connection, and the list has six groups.
+    let grouped = Dictionary(grouping: visibleRoutes, by: \.group)
+    return ScrollView {
       VStack(alignment: .leading, spacing: 2) {
         accountHeader
           .padding(.bottom, 8)
         ForEach(SettingsRouteGroup.allCases, id: \.self) { group in
-          let routes = visibleRoutes.filter { $0.group == group }
+          let routes = grouped[group] ?? []
           if !routes.isEmpty {
             if let title = groupTitle(group) {
               ADESettingsSidebarGroupLabel(text: title)
@@ -247,12 +250,26 @@ struct ConnectionSettingsView: View {
   /// The project pages act on the open project, so they show only while the
   /// phone has one, as the desktop shows them only with a project open.
   /// ADE Cloud shows only for an account with access, on a machine that can
-  /// run the page: unknown or no is hidden.
+  /// run the page: unknown or no is hidden. Account shows as a row only where
+  /// the profile header cannot draw itself, so the list never offers the same
+  /// page twice.
   private var visibleRoutes: [SettingsRoute] {
-    SettingsRoute.allCases.filter { route in
-      if route == .adeCloud { return syncService.cloudSettingsOffered }
-      return route.group != .projects || syncService.activeProject != nil
+    let headerShows = accountHeaderShows
+    return SettingsRoute.allCases.filter { route in
+      switch route {
+      case .adeCloud: return syncService.cloudSettingsOffered
+      case .account: return !headerShows
+      default: return route.group != .projects || syncService.activeProject != nil
+      }
     }
+  }
+
+  /// Whether the profile header at the top of the list draws a row. It is the
+  /// way to the Account page, so the list leaves that page's own row out.
+  private var accountHeaderShows: Bool {
+    guard account.isConfigured else { return false }
+    if account.phase == .signedIn { return account.identity != nil }
+    return true
   }
 
   /// The desktop names the project group after the open project

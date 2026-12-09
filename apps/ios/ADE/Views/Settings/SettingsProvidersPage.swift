@@ -1,28 +1,38 @@
 import SwiftUI
 
-/// Settings › Providers: the coding agents on the connected machine as tiles
-/// (Cloud 4), each with its sign-in word (Signed in, Not signed in, Unknown)
-/// and the account, read with `ai.getStatus`. Mirrors the desktop provider
-/// list (`ProvidersSection.tsx`, `providers/descriptors.tsx`,
-/// `providerSignInView.ts`): the same names, words and order (what works
-/// first, then what asks for something, then what is not set up).
+/// Settings › Providers: the coding agents of one place, as one native
+/// grouped list. The place is picked in the strip at the top — every live
+/// computer of the account, then ADE Cloud — and a row opens that provider's
+/// one page.
 ///
-/// A tile opens the provider: its sign-in runs on that machine from the
-/// phone (`ProviderSignInSheet`), and the account's sign-ins of that
-/// provider show as cards ("In use here"). With ADE Cloud for the account,
-/// ADE Cloud is a second place with the same tiles (`ProviderCloudPlace`).
-/// API keys are added on the computer.
+/// Mirrors the desktop provider list (`ProvidersSection.tsx`,
+/// `providers/descriptors.tsx`, `providerSignInView.ts`): the same names,
+/// words and order (what works first, then what asks for something, then what
+/// is not set up, folded away).
+///
+/// A provider's page holds everything about it in that place: its state, its
+/// sign-in run from the phone (`ProviderSignInSheet`), the account's sign-ins
+/// of that provider, and for Claude and Codex the logins on that computer with
+/// their smart switching. API keys are added on the computer.
 struct SettingsProvidersPage: View {
   let syncService: SyncService
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
+  @ObservedObject private var account = AccountService.shared
+  @EnvironmentObject private var fleet: MachineFleet
   @StateObject private var logins: ProviderLoginsModel
+  @StateObject private var model = SettingsProvidersScopeModel()
 
-  @State private var status: SettingsAiStatus?
-  @State private var disabledProviders: Set<String> = []
-  @State private var loadError: String?
-  @State private var loading = false
-  @State private var place: ProvidersPlace = .machine
+  /// The place on screen. Nil follows the first scope, so a page opened before
+  /// the fleet answered still lands on the phone's own computer.
+  @State private var scopeId: String?
 
+  /// The id the ADE Cloud pill carries: the reserved id every ADE picker uses
+  /// for it, so it can never collide with a machine key.
+  static let cloudScopeId = ADECloudMachine.id
+
+  /// Kept for the fixture screens that name it (`CloudPreviews`). The page
+  /// itself picks a place by id now, so a second computer has a pill of its
+  /// own rather than nowhere to go.
   enum ProvidersPlace: Hashable { case machine, cloud }
 
   init(syncService: SyncService) {
@@ -34,17 +44,18 @@ struct SettingsProvidersPage: View {
   private var machine: String { syncService.machineDisplayName }
   /// ADE Cloud is a place only for an account with access, on a machine that can say.
   private var cloudOffered: Bool { syncService.cloudAvailable && syncService.cloudSupported && logins.supported }
-  private let columns = [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
 
   var body: some View {
+    let scopes = self.scopes
+    let scope = scopes.first { $0.id == scopeId } ?? scopes.first
     ADESettingsPage(route: .providers) {
-      if !connected && !syncService.accountHasOwnComputer(AccountService.shared.machines) && AccountService.shared.identity != nil {
+      if !connected && !syncService.accountHasOwnComputer(account.machines) && account.identity != nil {
         // No computer of the person's own: the providers on ADE Cloud.
         SettingsCloudAccountProviders(syncService: syncService)
       } else if !connected {
         // The account's ADE Cloud providers need no computer of the person's
         // own: with theirs offline, the cloud ones still show and save.
-        if AccountService.shared.identity != nil && syncService.cloudSettingsOffered {
+        if account.identity != nil && syncService.cloudSettingsOffered {
           ADESettingsNotice(message: "Connect a machine to change its own providers.", tone: .neutral)
           SettingsCloudAccountProviders(syncService: syncService)
         } else {
@@ -52,199 +63,419 @@ struct SettingsProvidersPage: View {
         }
       } else if !syncService.supportsRemoteAction("ai.getStatus") {
         ADESettingsNotice(message: SettingsPageCopy.updateADE(on: machine))
-      } else {
-        if cloudOffered {
-          ADEKitSegmented(selection: $place, options: [(ProvidersPlace.machine, machine), (ProvidersPlace.cloud, "\(Brand.cloudName)")])
-        }
-        if place == .cloud && cloudOffered {
+      } else if let scope {
+        SettingsProviderScopeStrip(scopes: scopes, selectedId: Binding(
+          get: { scope.id },
+          set: { scopeId = $0 }
+        ))
+        if scope.kind == .cloud {
           ProviderCloudPlace(syncService: syncService, model: logins)
         } else {
-          providersSections
-          accountsSection
+          SettingsProviderScopeList(
+            syncService: syncService,
+            scope: scope,
+            model: model,
+            logins: logins,
+            accountCounts: accountCounts(scope: scope)
+          )
         }
       }
     }
     .task(id: connected) {
       guard connected else { return }
-      async let ai: Void = load()
-      async let accountSignIns: Void = logins.load()
-      _ = await (ai, accountSignIns)
+      await logins.load()
+    }
+    // One read per place, and again when the link comes back. `.task(id:)`
+    // cancels the last place's read, so switching back and forth cannot leave
+    // one machine's answer on another machine's list.
+    .task(id: taskKey(scope)) {
+      guard connected, let scope, scope.kind == .machine else { return }
+      await model.load(scope: scope, syncService: syncService, fleet: fleet)
     }
     .onChange(of: cloudOffered) { _, offered in
-      if !offered { place = .machine }
+      if !offered, scopeId == Self.cloudScopeId { scopeId = nil }
     }
   }
 
-  // MARK: - Provider tiles
-
-  @ViewBuilder
-  private var providersSections: some View {
-    if let status {
-      let rows = SettingsProviderRow.build(status: status, disabled: disabledProviders)
-      let needsYou = rows.filter { $0.state == .signIn || $0.state == .attention }
-      let ready = rows.filter { $0.state == .connected }
-      summaryCard(rows: rows, ready: ready, needsYou: needsYou)
-      LazyVGrid(columns: columns, spacing: 10) {
-        ForEach(rows) { row in
-          NavigationLink {
-            SettingsProviderDetailPage(syncService: syncService, row: row, logins: logins, onChanged: { Task { await load(force: true) } })
-          } label: {
-            SettingsProviderTile(row: row)
-          }
-          .buttonStyle(.plain)
-        }
-      }
-    } else if let loadError {
-      ADESettingsNotice(
-        message: "Couldn't read the providers on \(machine). \(loadError)",
-        actionTitle: "Retry",
-        action: { Task { await load() } }
-      )
-    } else {
-      ADESettingsRows {
-        ADESettingsLoadingRow(title: "Checking \(machine)…")
-      }
-    }
+  /// `.task(id:)` keys on the place and the link, so one reconnect reads once.
+  private func taskKey(_ scope: SettingsProviderScope?) -> String {
+    "\(scope?.id ?? "-")|\(connected)"
   }
 
-  /// The page's lead: which machine, how many of its agents are signed in,
-  /// and the signed-in ones' logos.
-  private func summaryCard(rows: [SettingsProviderRow], ready: [SettingsProviderRow], needsYou: [SettingsProviderRow]) -> some View {
-    VStack(alignment: .leading, spacing: 14) {
-      HStack(spacing: 12) {
-        ADESettingsIconTile(symbol: "desktopcomputer", tint: .accent, size: 36)
-        VStack(alignment: .leading, spacing: 2) {
-          Text(machine)
-            .font(.system(size: 16, weight: .semibold))
-            .foregroundStyle(ADEColor.textPrimary)
-            .lineLimit(1)
-          Text("\(rows.count) coding agents")
-            .font(.system(size: 13))
-            .foregroundStyle(ADEColor.textSecondary)
-        }
-        Spacer(minLength: 8)
-      }
-      HStack(alignment: .center, spacing: 12) {
-        VStack(alignment: .leading, spacing: 2) {
-          (Text("\(ready.count)").font(.system(size: 28, weight: .semibold, design: .rounded))
-            + Text(" of \(rows.count) signed in").font(.system(size: 15)).foregroundColor(ADEColor.textSecondary))
-            .foregroundStyle(ADEColor.textPrimary)
-          if !needsYou.isEmpty {
-            Text("\(needsYou.count) need\(needsYou.count == 1 ? "s" : "") you")
-              .font(.system(size: 13, weight: .medium))
-              .foregroundStyle(ADEKitTone.warn.color)
-          }
-        }
-        Spacer(minLength: 8)
-        ADEBrandTileStack(brands: ready.map { ADEBrand.provider($0.id) }, size: 30, limit: 4)
-      }
+  // MARK: - The places
+
+  /// Every place this phone can read providers for: the computer it drives,
+  /// each other live computer of the account, then ADE Cloud. The old
+  /// two-segment switch had room for one computer and ADE Cloud, so a Mac
+  /// Studio and a Windows box beside it were simply missing.
+  private var scopes: [SettingsProviderScope] {
+    let primaryId = syncService.focusedMachineKey ?? "primary"
+    var result = [SettingsProviderScope(
+      id: primaryId,
+      name: machine,
+      kind: .machine,
+      live: connected,
+      isPrimary: true
+    )]
+    for other in fleet.machines where other.machineKey != primaryId {
+      guard other.state == .live, !syncService.isCloudFleetKey(other.machineKey) else { continue }
+      guard fleet.connection(for: other.machineKey)?.supportsAction("ai.getStatus") == true else { continue }
+      result.append(SettingsProviderScope(
+        id: other.machineKey,
+        name: other.name,
+        kind: .machine,
+        live: true,
+        isPrimary: false
+      ))
     }
-    .padding(ADEKit.inset)
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .adeKitCard(padding: nil)
-    .accessibilityElement(children: .combine)
+    if cloudOffered {
+      result.append(SettingsProviderScope(
+        id: Self.cloudScopeId,
+        name: Brand.cloudName,
+        kind: .cloud,
+        live: true,
+        isPrimary: false
+      ))
+    }
+    return result
   }
 
-  // MARK: - Accounts
-
-  private var accountsSection: some View {
-    ADESettingsSection("Accounts", hint: "API keys are added on the computer, in Settings › Providers.") {
-      if syncService.supportsRemoteAction("providerAccounts.list") {
-        ADESettingsRows {
-          ADESettingsPageLink(title: "AI accounts") {
-            SettingsProviderAccountsPage(syncService: syncService)
-          } label: { _, pushes in
-            HStack(spacing: 12) {
-              ADEBrandTileStack(brands: [.provider("claude"), .provider("codex")], size: 30)
-              VStack(alignment: .leading, spacing: 2) {
-                Text("AI accounts")
-                  .font(.system(size: 15, weight: .medium))
-                  .foregroundStyle(ADEColor.textPrimary)
-                Text("Claude and Codex logins on each machine")
-                  .font(.system(size: 12.5))
-                  .foregroundStyle(ADEColor.textSecondary)
-                  .lineLimit(2)
-              }
-              Spacer(minLength: 8)
-              if pushes { ADESettingsChevron() }
-            }
-            .padding(.horizontal, ADEKit.inset)
-            .padding(.vertical, 12)
-          }
-        }
-      } else {
-        ADESettingsNotice(message: SettingsPageCopy.updateADE(on: machine))
-      }
+  /// How many logins each provider holds on that computer, from the account
+  /// list's own inventory: the badge needs no extra read.
+  private func accountCounts(scope: SettingsProviderScope) -> [String: Int] {
+    guard let inventory = account.machines.first(where: { $0.machineKey == scope.id })?.inventory else { return [:] }
+    var counts: [String: Int] = [:]
+    for entry in inventory.providers where entry.accounts > 0 {
+      counts[entry.provider] = entry.accounts
     }
-  }
-
-  // MARK: - Loading
-
-  private func load(force: Bool = false) async {
-    guard !loading else { return }
-    loading = true
-    defer { loading = false }
-    loadError = nil
-    do {
-      status = try await syncService.fetchAiSettingsStatus()
-    } catch {
-      if status == nil { loadError = SyncUserFacingError.message(for: error) }
-      return
-    }
-    // The providers switched off for this project read "Off", as on the
-    // desktop. Best effort: without it the list still shows each one's state.
-    if syncService.activeProjectId != nil, syncService.supportsRemoteAction("projectConfig.get"),
-       let config = try? await syncService.fetchProjectChatConfig() {
-      disabledProviders = config.disabledProviders
-    }
-    if force { await logins.load() }
+    return counts
   }
 }
 
-/// One provider's tile on a computer: logo, name, the sign-in word and the account.
-struct SettingsProviderTile: View {
-  let row: SettingsProviderRow
+// MARK: - A place
+
+/// One place Providers can show: a computer of the account, or ADE Cloud.
+struct SettingsProviderScope: Identifiable, Equatable {
+  enum Kind: Equatable { case machine, cloud }
+
+  /// The fleet key of a computer, or `SettingsProvidersPage.cloudScopeId`.
+  let id: String
+  let name: String
+  let kind: Kind
+  /// Live right now: the pill carries a dot.
+  let live: Bool
+  /// The computer this phone drives, read over its own link.
+  let isPrimary: Bool
+
+  var symbol: String {
+    kind == .cloud ? ADECloudMachine.symbol : "desktopcomputer"
+  }
+}
+
+/// The place strip at the top of Providers: one pill per computer, then ADE
+/// Cloud, the one on screen filled in. It scrolls, so the account's eighth
+/// computer is as reachable as its first.
+struct SettingsProviderScopeStrip: View {
+  let scopes: [SettingsProviderScope]
+  @Binding var selectedId: String
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 8) {
+    ScrollView(.horizontal, showsIndicators: false) {
       HStack(spacing: 8) {
-        ADEBrandTile(brand: .provider(row.id), size: 28, dimmed: row.state.isUnset)
-        Text(row.label)
-          .font(.system(size: 14, weight: .semibold))
-          .foregroundStyle(row.state.isUnset ? ADEColor.textSecondary : ADEColor.textPrimary)
-          .lineLimit(1)
-          .minimumScaleFactor(0.85)
+        ForEach(scopes) { scope in
+          pill(scope, selected: scope.id == selectedId)
+        }
       }
-      ADESettingsStatus(text: row.state.label, tone: row.state.tone)
-      if let fact = row.fact {
-        Text(fact)
-          .font(.system(size: 12))
-          .foregroundStyle(ADEColor.textSecondary)
-          .lineLimit(2)
-          .truncationMode(.middle)
-          .fixedSize(horizontal: false, vertical: true)
-      }
-      Spacer(minLength: 0)
+      .padding(.vertical, 2)
     }
-    .padding(12)
-    .frame(maxWidth: .infinity, minHeight: 112, alignment: .topLeading)
-    .adeKitCard(padding: nil)
-    .contentShape(Rectangle())
+    // The pills sit on the page, not in a card: one row of them, nothing else.
+    .scrollClipDisabled()
+    .accessibilityLabel("Where to show providers")
+  }
+
+  private func pill(_ scope: SettingsProviderScope, selected: Bool) -> some View {
+    let shape = Capsule(style: .continuous)
+    return Button {
+      guard !selected else { return }
+      selectedId = scope.id
+      ADEHaptics.light()
+    } label: {
+      HStack(spacing: 7) {
+        Image(systemName: scope.symbol)
+          .font(.system(size: 12, weight: .semibold))
+        Text(scope.name)
+          .font(.system(size: 13.5, weight: selected ? .semibold : .medium))
+          .lineLimit(1)
+        if scope.live {
+          ADEKitDot(tone: .ok, size: 6)
+        }
+      }
+      .foregroundStyle(selected ? ADEColor.accent : ADEColor.textSecondary)
+      .padding(.horizontal, 12)
+      .frame(minHeight: 34)
+      .background(selected ? ADEColor.accent.opacity(0.14) : ADEKit.surface, in: shape)
+      .overlay(shape.strokeBorder(selected ? ADEColor.accent.opacity(0.45) : ADEKit.edge, lineWidth: selected ? 1 : 0.75))
+      .contentShape(shape)
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel("\(scope.name)\(scope.live ? ", live" : "")")
+    .accessibilityAddTraits(selected ? [.isSelected] : [])
+  }
+}
+
+// MARK: - One place's list
+
+/// One computer's providers, grouped as the desktop groups them: what works,
+/// what needs you, and the rest folded under "Not set up".
+struct SettingsProviderScopeList: View {
+  let syncService: SyncService
+  let scope: SettingsProviderScope
+  @ObservedObject var model: SettingsProvidersScopeModel
+  @ObservedObject var logins: ProviderLoginsModel
+  let accountCounts: [String: Int]
+  @EnvironmentObject private var fleet: MachineFleet
+  @State private var unsetShown = false
+
+  var body: some View {
+    if let status = model.status(for: scope.id) {
+      let rows = SettingsProviderRow.build(status: status, disabled: model.disabled(for: scope.id))
+      let ready = rows.filter { $0.state == .connected }
+      let needsYou = rows.filter { $0.state == .signIn || $0.state == .attention || $0.state == .unknown }
+      let unset = rows.filter(\.state.isUnset)
+      if !needsYou.isEmpty {
+        ADESettingsSection(
+          "Needs you",
+          hint: "Sign these in on \(scope.name) and your chats can use them.",
+          symbol: "exclamationmark.circle",
+          tint: .amber
+        ) {
+          ADESettingsRows {
+            ForEach(needsYou) { row in providerRow(row) }
+          }
+        }
+      }
+      if !ready.isEmpty {
+        ADESettingsSection(
+          ready.count == 1 ? "Ready · 1" : "Ready · \(ready.count)",
+          symbol: "checkmark.circle",
+          tint: .green
+        ) {
+          ADESettingsRows {
+            ForEach(ready) { row in providerRow(row) }
+          }
+        }
+      }
+      if !unset.isEmpty {
+        ADESettingsSection(
+          "Not set up · \(unset.count)",
+          symbol: "circle.dashed",
+          tint: .slate,
+          trailing: {
+            Button(unsetShown ? "Hide" : "Show") { unsetShown.toggle() }
+              .buttonStyle(ADEKitButtonStyle())
+              .accessibilityLabel(unsetShown ? "Hide the providers that are not set up" : "Show the providers that are not set up")
+          }
+        ) {
+          if unsetShown {
+            ADESettingsRows {
+              ForEach(unset) { row in providerRow(row) }
+            }
+          }
+        }
+      }
+      if let error = model.error(for: scope.id) {
+        ADESettingsNotice(message: error, tone: .warn)
+      }
+    } else if let error = model.error(for: scope.id) {
+      ADESettingsNotice(
+        message: "Couldn't read the providers on \(scope.name). \(error)",
+        actionTitle: "Retry",
+        action: { Task { await model.load(scope: scope, syncService: syncService, fleet: fleet, force: true) } }
+      )
+    } else {
+      ADESettingsRows {
+        ADESettingsLoadingRow(title: "Checking \(scope.name)…")
+      }
+    }
+  }
+
+  private func providerRow(_ row: SettingsProviderRow) -> some View {
+    NavigationLink {
+      SettingsProviderDetailPage(
+        syncService: syncService,
+        row: row,
+        logins: logins,
+        scope: scope,
+        host: host,
+        onChanged: { Task { await model.load(scope: scope, syncService: syncService, fleet: fleet, force: true) } }
+      )
+    } label: {
+      SettingsProviderListRow(row: row, accountCount: accountCounts[row.id])
+    }
+    .buttonStyle(ADEKitRowButtonStyle())
+  }
+
+  /// The place's own link, for the commands a provider's page runs there.
+  private var host: ProviderAccountsHost? {
+    scope.isPrimary ? syncService : fleet.connection(for: scope.id)
+  }
+}
+
+/// One provider as a native settings row: logo, name, the account or what it
+/// needs, and its state. One scannable line each, instead of the two-column
+/// card grid that cut both the name and the email.
+struct SettingsProviderListRow: View {
+  let row: SettingsProviderRow
+  var accountCount: Int?
+  var showsChevron = true
+
+  var body: some View {
+    HStack(spacing: 12) {
+      ADEBrandTile(brand: .provider(row.id), size: 30, dimmed: row.state.isUnset)
+      VStack(alignment: .leading, spacing: 2) {
+        HStack(spacing: 6) {
+          Text(row.label)
+            .font(.system(size: 15, weight: .medium))
+            .foregroundStyle(row.state.isUnset ? ADEColor.textSecondary : ADEColor.textPrimary)
+            .lineLimit(1)
+          if let accountCount, accountCount > 1 {
+            ADEKitTag(text: "\(accountCount) accounts", keepsCase: true)
+          }
+        }
+        if let fact = row.fact {
+          let isEmail = fact.contains("@")
+          Text(fact)
+            .font(.system(size: 12.5))
+            .foregroundStyle(ADEColor.textSecondary)
+            .lineLimit(isEmail ? 1 : 2)
+            .truncationMode(isEmail ? .middle : .tail)
+        }
+      }
+      .layoutPriority(1)
+      Spacer(minLength: 8)
+      ADESettingsStatus(text: row.state.label, tone: row.state.tone)
+      if showsChevron { ADESettingsChevron() }
+    }
+    .padding(.horizontal, ADEKit.inset)
+    .padding(.vertical, 11)
+    .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
     .accessibilityElement(children: .combine)
     .accessibilityLabel("\(row.label), \(row.state.label)\(row.fact.map { ", \($0)" } ?? "")")
   }
 }
 
-/// One provider on the machine the phone drives: its state, its sign-in
-/// (run there from the phone), and the account's sign-ins as cards.
+// MARK: - Reading a place
+
+/// Each place's `ai.getStatus`, kept apart by place id so switching pills can
+/// never show one computer's providers under another's name.
+///
+/// The computer this phone drives answers over its own link; any other live
+/// computer answers over its roster link, which carries the same action.
+@MainActor
+final class SettingsProvidersScopeModel: ObservableObject {
+  private struct Entry {
+    var status: SettingsAiStatus?
+    var disabled: Set<String> = []
+    var error: String?
+  }
+
+  @Published private var entries: [String: Entry] = [:]
+  private var loading: Set<String> = []
+
+  func status(for scopeId: String) -> SettingsAiStatus? { entries[scopeId]?.status }
+  func disabled(for scopeId: String) -> Set<String> { entries[scopeId]?.disabled ?? [] }
+  func error(for scopeId: String) -> String? { entries[scopeId]?.error }
+
+  func load(
+    scope: SettingsProviderScope,
+    syncService: SyncService,
+    fleet: MachineFleet,
+    force: Bool = false
+  ) async {
+    let key = scope.id
+    if !force, entries[key]?.status != nil { return }
+    if loading.contains(key) { return }
+    loading.insert(key)
+    defer { loading.remove(key) }
+    var entry = entries[key] ?? Entry()
+    entry.error = nil
+    do {
+      entry.status = try await read(scope: scope, syncService: syncService, fleet: fleet)
+    } catch {
+      entry.error = SyncUserFacingError.message(for: error)
+      entries[key] = entry
+      return
+    }
+    // The providers switched off for this project read "Off", as on the
+    // desktop. Best effort, and only for the computer the phone drives: the
+    // open project is that computer's copy.
+    if scope.isPrimary, syncService.activeProjectId != nil, syncService.supportsRemoteAction("projectConfig.get"),
+       let config = try? await syncService.fetchProjectChatConfig() {
+      entry.disabled = config.disabledProviders
+    }
+    entries[key] = entry
+  }
+
+  private func read(
+    scope: SettingsProviderScope,
+    syncService: SyncService,
+    fleet: MachineFleet
+  ) async throws -> SettingsAiStatus {
+    if scope.isPrimary {
+      return try await syncService.fetchAiSettingsStatus()
+    }
+    guard let connection = fleet.connection(for: scope.id) else {
+      throw NSError(
+        domain: "ADE",
+        code: 15,
+        userInfo: [NSLocalizedDescriptionKey: "\(scope.name) is no longer connected."]
+      )
+    }
+    let raw = try await connection.runProviderAccountsCommand("ai.getStatus", args: [:])
+    let data = try JSONSerialization.data(withJSONObject: raw)
+    return try JSONDecoder().decode(SettingsAiStatus.self, from: data)
+  }
+}
+
+// MARK: - One provider's page
+
+/// One provider in one place, on one page: what it is signed in as, the
+/// sign-in the phone can run there, the logins on that computer with their
+/// smart switching (Claude and Codex), and the account's sign-ins of that
+/// provider. The separate "AI accounts" page used to hold half of this.
 struct SettingsProviderDetailPage: View {
   let syncService: SyncService
   let row: SettingsProviderRow
   @ObservedObject var logins: ProviderLoginsModel
+  /// The place this page is about. Nil means the computer the phone drives.
+  var scope: SettingsProviderScope?
   let onChanged: () -> Void
+  @StateObject private var accounts: ProviderAccountsMachine
   @State private var signingIn = false
 
-  private var machine: String { syncService.machineDisplayName }
+  init(
+    syncService: SyncService,
+    row: SettingsProviderRow,
+    logins: ProviderLoginsModel,
+    scope: SettingsProviderScope? = nil,
+    host: ProviderAccountsHost? = nil,
+    onChanged: @escaping () -> Void
+  ) {
+    self.syncService = syncService
+    self.row = row
+    _logins = ObservedObject(wrappedValue: logins)
+    self.scope = scope
+    self.onChanged = onChanged
+    _accounts = StateObject(wrappedValue: ProviderAccountsMachine(
+      id: scope?.id ?? "primary",
+      name: scope?.name ?? syncService.machineDisplayName,
+      host: host ?? (syncService as ProviderAccountsHost)
+    ))
+  }
+
+  private var machine: String { scope?.name ?? syncService.machineDisplayName }
+  /// The computer the phone drives: only there can it start a sign-in itself.
+  private var isPrimary: Bool { scope?.isPrimary ?? true }
   private var kind: WorkProviderSignInKind { workProviderSignInKind(row.id) }
   private var signInAction: String {
     switch kind {
@@ -253,26 +484,16 @@ struct SettingsProviderDetailPage: View {
     default: return "ai.cliLoginStart"
     }
   }
-  private var canSignIn: Bool { kind != .settings && syncService.canInvokeRemoteAction(signInAction) }
+  private var canSignIn: Bool { isPrimary && kind != .settings && syncService.canInvokeRemoteAction(signInAction) }
+  /// Claude and Codex keep several logins on one computer, with one of them
+  /// taking new chats. Every other provider has one.
+  private var multiAccount: ProviderAccountProvider? { ProviderAccountProvider(rawValue: row.id) }
 
   var body: some View {
     ADESettingsPage(title: row.label) {
-      HStack(spacing: 12) {
-        ADEBrandTile(brand: .provider(row.id), size: 44, dimmed: row.state.isUnset)
-        VStack(alignment: .leading, spacing: 3) {
-          Text(row.label)
-            .font(.system(size: 17, weight: .semibold))
-            .foregroundStyle(ADEColor.textPrimary)
-          Text("on \(machine)")
-            .font(.system(size: 13))
-            .foregroundStyle(ADEColor.textSecondary)
-          ADESettingsStatus(text: row.state.label, tone: row.state.tone)
-        }
-        Spacer(minLength: 0)
-      }
-      .adeKitCard()
+      header
 
-      ADESettingsSection("Sign-in") {
+      ADESettingsSection("Sign-in", symbol: "person.badge.key", tint: .violet) {
         ADESettingsRows {
           if let fact = row.fact {
             ADESettingsValueRow(title: row.state == .connected ? "Account" : "State", value: fact)
@@ -290,26 +511,38 @@ struct SettingsProviderDetailPage: View {
             ) {
               signingIn = true
             }
+          } else if !isPrimary {
+            ADESettingsRow("Sign in on \(machine)", hint: "This phone drives \(syncService.machineDisplayName). Switch to \(machine) in the project to sign in there from here.")
           } else {
             ADESettingsRow("Sign in from a phone that controls \(machine)", hint: "This phone only watches \(machine).")
           }
         }
       }
 
-      if row.id == "claude" || row.id == "codex" {
-        ADESettingsRows {
-          ADESettingsLink(title: "AI accounts", hint: "Every \(row.label) login on each machine", symbol: "person.2") {
-            SettingsProviderAccountsPage(syncService: syncService)
-          }
-        }
+      // Claude and Codex keep several logins per computer. The computer says
+      // whether it can list them from here; a brain too old to answer simply
+      // leaves the section out rather than showing an empty one.
+      if let provider = multiAccount, accounts.host?.supportsProviderAccounts == true {
+        ProviderAccountsInlineSection(
+          provider: provider,
+          machine: accounts,
+          store: accounts.store(for: provider),
+          machineName: machine,
+          canChange: accounts.host?.canChangeProviderAccounts == true
+        )
       }
 
-      ProviderMachineSignIns(
-        model: logins,
-        provider: row.id,
-        machineName: machine,
-        cloudOn: syncService.cloudAvailable && syncService.cloudSupported
-      )
+      // The account's sign-ins, with "In use here" on the one this computer
+      // uses. `logins` reads the computer the phone drives, so the mark means
+      // nothing on another computer's page: there the section stays off.
+      if isPrimary {
+        ProviderMachineSignIns(
+          model: logins,
+          provider: row.id,
+          machineName: machine,
+          cloudOn: syncService.cloudAvailable && syncService.cloudSupported
+        )
+      }
     }
     .sheet(isPresented: $signingIn) {
       ProviderSignInSheet(
@@ -326,6 +559,24 @@ struct SettingsProviderDetailPage: View {
       )
       .presentationDetents([.large])
     }
+  }
+
+  private var header: some View {
+    HStack(spacing: 12) {
+      ADEBrandTile(brand: .provider(row.id), size: 44, dimmed: row.state.isUnset)
+      VStack(alignment: .leading, spacing: 3) {
+        Text(row.label)
+          .font(.system(size: 17, weight: .semibold))
+          .foregroundStyle(ADEColor.textPrimary)
+        Text("on \(machine)")
+          .font(.system(size: 13))
+          .foregroundStyle(ADEColor.textSecondary)
+          .lineLimit(1)
+        ADESettingsStatus(text: row.state.label, tone: row.state.tone)
+      }
+      Spacer(minLength: 0)
+    }
+    .adeKitCard()
   }
 }
 
