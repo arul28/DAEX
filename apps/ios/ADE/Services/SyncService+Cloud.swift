@@ -1462,7 +1462,7 @@ extension SyncService {
         case .transport, .server(524, _), .refused("try_again", _): retryable = true
         default: retryable = false
         }
-        if retryable, let after = await Self.cloudOwnRead(client, instanceId: box.id), after.isAwake || after.isComingUp {
+        if retryable, case .found(let after) = await Self.cloudOwnRead(client, instanceId: box.id), after.isAwake || after.isComingUp {
           noteCloudWakeRequested(accountMachineKey: machineKey)
           return .started
         }

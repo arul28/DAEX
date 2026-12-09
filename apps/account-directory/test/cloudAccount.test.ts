@@ -2727,6 +2727,42 @@ describe("ADE Cloud automatic updates", () => {
     expect(computer(harness)).toMatchObject({ status: "running", update_state: "updating", update_reason: "wake" });
     expect(Number(computer(harness).awake_since)).toBeGreaterThan(NOW);
   });
+
+  it("cron never restarts a stranded wake-update on a blocked account or after an intentional stop", async () => {
+    const stoppedId = "stop0000001";
+    seedAccount(harness, OWNER);
+    seedComputer(harness, {
+      status: "stopped",
+      awake_since: null,
+      template_version: "ade@70",
+      previous_template: "ade@60",
+      update_state: "updating",
+      update_reason: "wake",
+      update_started_at: NOW - 60_000,
+    });
+    provide(harness, INSTANCE, "stopped");
+    harness.insert("cloud_blocks", { user_id: OWNER, reason: "abuse", created_at: NOW - 30_000 });
+
+    seedAccount(harness, OTHER);
+    seedComputer(harness, {
+      instance_id: stoppedId,
+      user_id: OTHER,
+      status: "stopped",
+      awake_since: null,
+      template_version: "ade@70",
+      previous_template: "ade@60",
+      update_state: "updating",
+      update_reason: "wake",
+      update_started_at: NOW - 60_000,
+    });
+    provide(harness, stoppedId, "stopped");
+    harness.insert("cloud_power_log", { instance_id: stoppedId, user_id: OTHER, action: "stop", reason: "user", created_at: NOW - 30_000 });
+
+    await harness.tick();
+    expect(providerCalls(harness, /POST .*\/start$/)).toHaveLength(0);
+    expect(computer(harness, INSTANCE).status).toBe("stopped");
+    expect(computer(harness, stoppedId).status).toBe("stopped");
+  });
 });
 
 describe("ADE Cloud earned hours, referrals and the free plan per computer", () => {

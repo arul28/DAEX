@@ -1,4 +1,5 @@
 import type { CloudInstance, CloudUpdateChannel, CloudUpdateCheck, CloudUpdateReason, CloudUpdateState } from "./contract";
+import { isCloudBlocked } from "./blocks";
 import { isMeteredStatus } from "./plans";
 import { CloudProviderError, type CloudProvider } from "./provider";
 import {
@@ -646,14 +647,25 @@ export async function runCloudAutoUpdates(
     }
   }
   // A wake-triggered update that the provider left asleep (e.g. after a
-  // `waitUntil` cut before the follow-up start): finish waking it inside its window.
+  // `waitUntil` cut before the follow-up start): finish waking it inside its
+  // window, unless the account is blocked, idle-claimed for delete, or a stop/
+  // sleep (`account_blocked`, `out_of_hours`, `user`, `idle_request`, etc.)
+  // intentionally ended it at or after `update_started_at`.
   if (provider.startInstance && budget > 0) {
     const strandedWake = waiting.filter((computer) =>
       computer.update_state === "updating" && computer.update_reason === "wake"
+      && computer.idle_claimed_at == null
       && (computer.status === "sleeping" || computer.status === "stopped")
       && now - computer.update_started_at! < UPDATE_FREE_WINDOW_MS);
     for (const computer of strandedWake.slice(0, budget)) {
       try {
+        if (await isCloudBlocked(env, computer.user_id)) continue;
+        const stoppedAfter = await env.DB.prepare(`
+          select 1 as one from cloud_power_log
+          where instance_id = ? and action in ('stop', 'sleep') and coalesce(reason, '') <> 'update' and created_at >= ?
+          limit 1
+        `).bind(computer.instance_id, computer.update_started_at!).first<{ one: number }>();
+        if (stoppedAfter) continue;
         const status = await provider.startInstance(computer.instance_id, "wake");
         const applied = await applyUpdateBootStatements(env, computer, status, now);
         if (!applied) {
