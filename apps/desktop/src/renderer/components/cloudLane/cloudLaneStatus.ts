@@ -1,6 +1,5 @@
 import {
   cloudCatalogOf,
-  cloudHoursLeftMilli,
   type CloudAccountState,
   type CloudComputerStatus,
   type CloudMachineState,
@@ -19,11 +18,9 @@ import {
 } from "../../../shared/cloudAdPriceWords";
 import { cloudUnitWords } from "../../../shared/cloudUnitWords";
 import {
-  CLOUD_COMPUTER_UNAVAILABLE_LABEL,
   CLOUD_MAC_DRIVE_FILLING_NEXT,
   CLOUD_MAC_PHASE_LABEL,
   CLOUD_MAC_START_WORDS,
-  cloudMacDriveSlowWakeHint,
   cloudMacDriveText,
   cloudMacOfferOf,
   cloudMacPhaseOf,
@@ -37,7 +34,6 @@ import {
 import { cloudTierOfMachine, cloudTiers } from "../../../shared/cloudTiers";
 import { formatAgo } from "../../lib/format";
 import { usageLeftLevel } from "../usage/usageDesign";
-import { heroPeriodChip } from "../settings/cloudDashboard/cloudDashboardModel";
 import { cloudLaneJobPresentation } from "./cloudLaneJobPresentation";
 
 /**
@@ -150,18 +146,11 @@ export type CloudLaneStatusLine = {
   detail?: string | null;
 };
 
-/** One labeled fact of a running computer: "This run", "Credits left", "When work stops". */
-export type CloudLaneStatusFact = { key: string; label: string; text: string; tone: CloudLaneStatusTone };
-
 /** The price now: the rate, the other price beside it, and one sentence why. */
 export type CloudLaneStatusPrice = { text: string; other: string | null; why: string | null; reduced: boolean | null };
 
 export type CloudLaneStatusModel = {
   os: "mac" | "linux";
-  /** "Mac · 6 CPU · 8 GB", "Linux · Medium · 4 CPU · 8 GB" ("Now …" while a change runs). */
-  identity: string;
-  /** "On", "Setting up", "Stopped", "Starting…". */
-  stateText: string;
   /** The lane's setup now while a launch still sets it up ("Cloning repository · 62%"), else null. */
   setup: string | null;
   /** The lane's size change or move while it runs or after it failed; null otherwise. */
@@ -172,14 +161,12 @@ export type CloudLaneStatusModel = {
   resting: boolean;
   /** What it costs now, while it is on (or a Mac's "Nothing while it waits"); null when the account says nothing. */
   price: CloudLaneStatusPrice | null;
-  /** While on: this run, credits left, what happens when work stops. */
-  facts: CloudLaneStatusFact[];
+  /** While on and no change runs: what happens when work stops ("Idle. Sleeps in about 4 minutes if nothing starts."). */
+  stops: string | null;
   /** Stopped or asleep: at most four short lines. */
   restingLines: CloudLaneStatusLine[];
   /** Trouble and the server's sentences, always shown. */
   alerts: CloudLaneStatusLine[];
-  /** The rest, behind "Details". */
-  details: CloudLaneStatusLine[];
 };
 
 /** "When on: 4 credits a minute with ads · 5 with no ads", "When on: Free": a label before the rate, never an edit of it. */
@@ -228,20 +215,10 @@ export function cloudLaneStatusModel(input: {
     : null;
   const tier = !isMac && box?.resources ? cloudTierOfMachine(box, cloudTiers(cloudCatalogOf(account))) : null;
 
-  // What it is.
-  const cpu = mac?.resources?.cpu ?? (isMac ? macOffer?.cpu : box?.resources?.cpu) ?? null;
-  const memory = mac?.resources?.memoryGb ?? (isMac ? macOffer?.memoryGb : box?.resources?.memoryGb) ?? null;
-  const shape = [tier?.label ?? null, cpu != null ? `${cpu} CPU` : null, memory != null ? `${memory} GB` : null].filter(Boolean).join(" · ");
-  const identity = [isMac ? "Mac" : "Linux", shape ? (changing ? `now ${shape}` : shape) : null].filter(Boolean).join(" · ");
-
-  // Its state, with the setup: a computer that is on but still cloning is not ready yet.
+  // The setup: a computer that is on but still cloning is not ready yet.
   const setup = input.setup && (power === "awake" || power === "waking") ? input.setup : null;
-  const updating = box?.update?.state === "updating" || box?.status === "updating";
-  const powerWord = box?.unavailable ? CLOUD_COMPUTER_UNAVAILABLE_LABEL : cloudLanePowerText(power, macPhase, updating);
-  const stateText = setup ? "Setting up" : power === "waking" ? `${powerWord}…` : powerWord;
 
   const alerts: CloudLaneStatusLine[] = [];
-  const details: CloudLaneStatusLine[] = [];
   // The server's sentence for a computer it can't wake now; nothing here can start it.
   if (box?.unavailable) alerts.push({ key: "unavailable", text: box.unavailable, tone: "warn" });
   if (mac && macPhase && macPhase !== "running" && macPhase !== "stopped") {
@@ -265,7 +242,7 @@ export function cloudLaneStatusModel(input: {
     }
   }
 
-  // Its disk, behind Details unless it runs low. A running Mac's drive as this run's brain reported it (the
+  // Its disk, only when it runs low (the card's gauge shows it otherwise). A running Mac's drive as this run's brain reported it (the
   // server sends it only from this run: the status read's, else the list's); otherwise as its last stop saved it.
   const macLive = mac && power === "awake"
     ? (status?.disk?.limitBytes ? { usedBytes: status.disk.usedBytes, totalBytes: status.disk.limitBytes } : mac.mac?.drive.live ?? null)
@@ -282,41 +259,12 @@ export function cloudLaneStatusModel(input: {
         tone: usageLeftLevel(Math.max(0, 100 - (usedGb / limitGb) * 100)) ?? null,
       }
     : null;
-  if (disk) (disk.tone === "warn" || disk.tone === "crit" ? alerts : details).push(disk);
+  if (disk && (disk.tone === "warn" || disk.tone === "crit")) alerts.push(disk);
   // A filling Mac drive can't grow: one line on what happens next.
   if (mac && disk && disk.tone) alerts.push({ key: "drive-next", text: CLOUD_MAC_DRIVE_FILLING_NEXT, tone: null });
-  // A big Mac drive that isn't filling: the quiet slow-start hint, under the drive line in Details (the filling line warns instead).
-  // It reads the same measurement as the drive line: this run's live number when there is one.
-  const slowWake = mac && disk && !disk.tone
-    ? cloudMacDriveSlowWakeHint(macLive && mac.mac
-      ? { state: mac.mac.state, drive: { ...mac.mac.drive, live: undefined, usedGb: macLive.usedBytes / GB } }
-      : mac.mac)
-    : null;
-  if (slowWake) details.push({ key: "drive-wake", text: slowWake, tone: null });
-  // What this computer used this period, as the server counted it (absent from an older server).
-  const usedMilli = box?.usedMilli;
-  if (usedMilli != null) details.push({ key: "used", text: `Used this period: ${words.milli(usedMilli)}`, tone: null });
-
-  // Its work on GitHub: not there yet is always shown; all there goes behind Details.
+  // Its work on GitHub: only work not there yet is said.
   const work = box?.laneWork ?? null;
-  if (work) {
-    const checked = `Checked ${formatAgo(work.checkedAt, now)}`;
-    if (work.unpushed) alerts.push({ key: "work", text: "Some work isn't on GitHub yet", tone: "warn", hint: checked });
-    else details.push({ key: "work", text: work.prState === "merged" ? "All work on GitHub · pull request merged" : "All work on GitHub", tone: "ok", hint: checked });
-  }
-
-  const credits: CloudLaneStatusFact | null = account
-    ? (() => {
-        const left = cloudHoursLeftMilli(account);
-        const included = Math.max(1, account.hours.includedMilli);
-        return {
-          key: "credits",
-          label: "Credits left",
-          text: `${words.milli(left)} · ${heroPeriodChip(account).text}`,
-          tone: usageLeftLevel((left / included) * 100) ?? null,
-        };
-      })()
-    : null;
+  if (work?.unpushed) alerts.push({ key: "work", text: "Some work isn't on GitHub yet", tone: "warn", hint: `Checked ${formatAgo(work.checkedAt, now)}` });
 
   // What it costs when on, from the catalog's prices (both under Pricing v3), for a computer that isn't on now:
   // "4 credits a minute with ads · 5 with no ads", "Free with ads · 5 credits an hour with no ads", "Free", "2.5 credits an hour".
@@ -346,8 +294,7 @@ export function cloudLaneStatusModel(input: {
     ];
     const unpushed = alerts.findIndex((line) => line.key === "work");
     if (unpushed >= 0) restingLines.push(alerts.splice(unpushed, 1)[0]!);
-    if (credits) details.unshift({ key: "credits", text: `${credits.label}: ${credits.text}`, tone: credits.tone });
-    return { os: isMac ? "mac" : "linux", identity, stateText, setup: null, job, changing, resting, price: null, facts: [], restingLines, alerts, details };
+    return { os: isMac ? "mac" : "linux", setup: null, job, changing, resting, price: null, stops: null, restingLines, alerts };
   }
 
   // The price now. Pricing v3: the server's price for this computer and its reason. Before it: the size's rate.
@@ -379,34 +326,21 @@ export function cloudLaneStatusModel(input: {
     if (idle) price = { text: idle, other: null, why: rateWhenOn ? whenOnText(rateWhenOn) : null, reduced: null };
   }
 
-  const facts: CloudLaneStatusFact[] = [];
-  const activity = power === "awake" ? status?.activity ?? null : null;
-  if (power === "awake") {
-    const awakeSince = status?.awakeSince ?? box?.awakeSinceMs ?? null;
-    // Busy with no agent: someone used it in the last minutes, setup, a command or a timer due soon (`decideCloudBusy`); the report names none.
-    const run = [
-      awakeSince != null && awakeSince <= now ? `On for ${formatUptime(now - awakeSince)}` : null,
-      activity?.busy ? (activity.runningAgents > 0 ? (activity.runningAgents === 1 ? "1 agent running" : `${activity.runningAgents} agents running`) : "In use") : null,
-    ].filter(Boolean).join(" · ");
-    if (run) facts.push({ key: "run", label: "This run", text: run, tone: null });
-    if (credits) facts.push(credits);
-    if (!changing) {
-      let stops: string | null = null;
-      if (activity && !activity.busy && activity.sleepsAt != null) {
-        const minutes = Math.round((activity.sleepsAt - now) / 60_000);
-        stops = isMac
-          ? (minutes >= 1 ? `Idle. Stops in about ${minutesWords(minutes)} if nothing starts.` : "Idle. Stopping soon.")
-          : minutes >= 1 ? `Idle. Sleeps in about ${minutesWords(minutes)} if nothing starts.` : "Idle. Going to sleep soon.";
-      } else if (isMac) {
-        stops = macOffer ? `Stops ${minutesWords(macOffer.stopAfterIdleMinutes)} after work ends. Its drive is kept.` : "Stops a few minutes after work ends. Its drive is kept.";
-      } else {
-        stops = "Sleeps soon after work ends. Its files are kept.";
-      }
-      facts.push({ key: "stops", label: "When work stops", text: stops, tone: null });
+  // What happens when work stops; a change that runs keeps it on, and its own line says what happens.
+  let stops: string | null = null;
+  if (power === "awake" && !changing) {
+    const activity = status?.activity ?? null;
+    if (activity && !activity.busy && activity.sleepsAt != null) {
+      const minutes = Math.round((activity.sleepsAt - now) / 60_000);
+      stops = isMac
+        ? (minutes >= 1 ? `Idle. Stops in about ${minutesWords(minutes)} if nothing starts.` : "Idle. Stopping soon.")
+        : minutes >= 1 ? `Idle. Sleeps in about ${minutesWords(minutes)} if nothing starts.` : "Idle. Going to sleep soon.";
+    } else if (isMac) {
+      stops = macOffer ? `Stops ${minutesWords(macOffer.stopAfterIdleMinutes)} after work ends. Its drive is kept.` : "Stops a few minutes after work ends. Its drive is kept.";
+    } else {
+      stops = "Sleeps soon after work ends. Its files are kept.";
     }
-  } else if (credits && power !== "trouble") {
-    details.unshift({ key: "credits", text: `${credits.label}: ${credits.text}`, tone: credits.tone });
   }
 
-  return { os: isMac ? "mac" : "linux", identity, stateText, setup, job, changing, resting, price, facts, restingLines: [], alerts, details };
+  return { os: isMac ? "mac" : "linux", setup, job, changing, resting, price, stops, restingLines: [], alerts };
 }

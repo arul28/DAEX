@@ -144,8 +144,6 @@
 
 /* Manage lane's Computer tab for an ADE Cloud lane: a head, then one row per action. */
 .adecl-manage { display: flex; flex-direction: column; gap: 10px; }
-.adecl-manage-head { display: flex; align-items: center; gap: 8px; font-size: 12.5px; font-weight: 600; color: var(--color-fg); }
-.adecl-manage-head .adecl-status-state { margin-left: auto; font-weight: 400; }
 .adecl-manage-rows { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; }
 .adecl-manage-row {
   display: grid;

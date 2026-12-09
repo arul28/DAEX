@@ -138,7 +138,6 @@
 .adecm-head-run { position: relative; z-index: 1; display: flex; align-items: center; gap: 7px; padding-left: 46px; font-size: 11px; color: rgba(236, 232, 255, 0.78); }
 .adecm-lamps { display: inline-flex; gap: 3px; }
 .adecm-lamps i { width: 6px; height: 7px; border-radius: 1.5px; background: var(--adec-lamp); box-shadow: 0 0 6px rgba(255, 210, 122, 0.45); }
-.adecm-head-extra { position: relative; z-index: 1; padding-left: 46px; }
 .adecm-refresh { width: 20px; height: 20px; padding: 0 !important; border-radius: 6px; color: rgba(236, 232, 255, 0.7) !important; }
 .adecm-refresh:hover:not(:disabled) { color: #fff !important; background: rgba(255, 255, 255, 0.1) !important; }
 .adecm-refresh svg[data-busy] { opacity: 0.45; }
@@ -178,13 +177,6 @@
 .adecm-disk > span[data-kind="caches"] { background: #f472b6; }
 .adecm-disk > span[data-kind="other"] { background: #8b8aa3; }
 .adecm-disk[data-tone="crit"] { box-shadow: 0 0 0 1px var(--adecm-crit); }
-.adecm-legend-dot { display: inline-block; width: 6px; height: 6px; margin-right: 4px; border-radius: 2px; vertical-align: 0; }
-.adecm-legend-dot[data-kind="repository"] { background: #a78bfa; }
-.adecm-legend-dot[data-kind="dependencies"] { background: #7c3aed; }
-.adecm-legend-dot[data-kind="docker"] { background: #60a5fa; }
-.adecm-legend-dot[data-kind="android"] { background: #34d399; }
-.adecm-legend-dot[data-kind="caches"] { background: #f472b6; }
-.adecm-legend-dot[data-kind="other"] { background: #8b8aa3; }
 
 .adecm-spark { display: block; width: 100%; height: 18px; overflow: visible; }
 .adecm-spark-line { fill: none; stroke: var(--adec-400); stroke-width: 1.4; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke; }
@@ -366,10 +358,6 @@
 .adecm-pill[data-alert="warn"] .adecm-pill-dot { background: #fbbf24; border: 0; opacity: 1; }
 .adecm-pill[data-alert="crit"] .adecm-pill-dot { background: #f87171; border: 0; opacity: 1; }
 /* Narrow windows: the OS mark and the dot say enough. */
-@media (max-width: 760px) {
-  .adecm-pill { padding: 0 6px; }
-  .adecm-pill-label { display: none; }
-}
 .adecm-pill[data-compact] { padding: 0 6px; }
 .adecm-pill[data-compact] .adecm-pill-label { display: none; }
 /* The top bar's iPhone pill sits in a 20px bar. */

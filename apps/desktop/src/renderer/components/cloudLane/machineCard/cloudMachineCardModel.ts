@@ -1,24 +1,24 @@
-import type { CloudAccountState, CloudComputerStatus, CloudDiskUsage, CloudDiskUsageKind, CloudComputerVerdicts } from "../../../../shared/adeCloud";
+import type { CloudAccountState, CloudComputerStatus, CloudComputerVerdicts, CloudDiskUsage, CloudDiskUsageKind, CloudPrice } from "../../../../shared/adeCloud";
 import { cloudHoursLeftMilli, formatCloudDate } from "../../../../shared/adeCloud";
 import type { CloudLaneMachine } from "../../../../shared/cloudLaneLaunch";
-import { cloudRateNumber } from "../../../../shared/cloudAdPriceWords";
+import { cloudRateNumber, type CloudAdsView } from "../../../../shared/cloudAdPriceWords";
 import type { CloudUnitWords } from "../../../../shared/cloudUnitWords";
-import { CLOUD_MAC_DRIVE_FAST_WAKE_GB, type CloudMacPhase } from "../../../../shared/cloudMac";
-import type { CloudPhoneStatusView } from "../../../../shared/cloudPhone";
-import { formatAgo } from "../../../lib/format";
-import { formatUptime, type CloudLanePower } from "../cloudLaneStatus";
+import { CLOUD_COMPUTER_UNAVAILABLE_LABEL, CLOUD_MAC_DRIVE_FAST_WAKE_GB, type CloudMacPhase } from "../../../../shared/cloudMac";
+import type { CloudPhoneAbility } from "../../../../shared/cloudPhone";
+import { BRAND } from "../../../../shared/brand";
+import { formatAgo, formatDurationMs } from "../../../lib/format";
+import { cloudLanePowerText, formatUptime, type CloudLanePower } from "../cloudLaneStatus";
 
 /**
- * The Dusk machine card's words and numbers, pure. Every number it returns
- * carries its label ("Up 18m", "32 credits/hr", "~9.6 credits this run"), so
- * no surface floats a bare figure. The live telemetry fields come from the
- * status read (`GET .../status`); an older server leaves them out, and every
- * reader here treats them as optional.
+ * The Dusk machine card's words and numbers, pure: every clock is a `now`
+ * the caller passes. Every number it returns carries its label ("Up 18m",
+ * "32 credits/hr", "~9.6 credits this run"), so no surface floats a bare
+ * figure. The live telemetry fields come from the status read
+ * (`GET .../status`); an older server leaves them out, and every reader here
+ * treats them as optional.
  */
 
 type Pressure = NonNullable<CloudComputerVerdicts["overall"]>;
-/** One of the Cloud iPhone's abilities beyond the basics. */
-export type CloudPhoneAbility = NonNullable<CloudPhoneStatusView["abilities"]>[number];
 
 export type CardTone = "ok" | "warn" | "crit" | null;
 
@@ -27,7 +27,8 @@ const GB = 1024 ** 3;
 export const gbNumber = (gb: number) => (gb >= 10 ? String(Math.round(gb)) : String(Math.round(gb * 10) / 10));
 
 const toneOfRatio = (ratio: number | null): CardTone => (ratio == null ? null : ratio >= 0.92 ? "crit" : ratio >= 0.78 ? "warn" : null);
-const toneOfPressure = (pressure: Pressure | null | undefined): CardTone =>
+/** A provider verdict as the card's tone. */
+export const toneOfPressure = (pressure: Pressure | null | undefined): CardTone =>
   pressure === "critical" ? "crit" : pressure === "pressure" ? "warn" : pressure === "healthy" ? "ok" : null;
 /** The worse of two tones (a verdict wins over a ratio only when it says more). */
 const worse = (a: CardTone, b: CardTone): CardTone => {
@@ -35,7 +36,9 @@ const worse = (a: CardTone, b: CardTone): CardTone => {
   return rank(a) >= rank(b) ? a : b;
 };
 
-export const PRESSURE_WORDS: Record<Pressure, string> = { healthy: "Healthy", pressure: "Pressure", critical: "Critical" };
+const PRESSURE_WORDS: Record<Pressure, string> = { healthy: "Healthy", pressure: "Pressure", critical: "Critical" };
+/** "Healthy", "Pressure", "Critical", or null with no verdict. */
+export const pressureText = (pressure: Pressure | null | undefined): string | null => (pressure ? PRESSURE_WORDS[pressure] : null);
 
 /** One part of the disk bar: its kind (its colour), its label and its share of the whole disk. */
 export type DiskSegment = { kind: CloudDiskUsageKind; label: string; gb: number; share: number; clearable: boolean };
@@ -52,7 +55,7 @@ export type TelemetryGauge = {
   /** 0..1 fill for the bar; null draws no bar. */
   ratio: number | null;
   tone: CardTone;
-  /** The last hour, oldest first, for a sparkline. */
+  /** The CPU's last hour, oldest first, for its sparkline (the other tiles draw a bar). */
   history: number[] | null;
   /** A Mac drive's slow-wake mark, as a share of the drive. */
   tick: { at: number; label: string } | null;
@@ -61,95 +64,121 @@ export type TelemetryGauge = {
   title: string;
 };
 
-/**
- * The 3-up live strip: CPU, memory, disk (a Mac's drive). Reads the status
- * first (this run), then the account's list. A Mac's drive bar carries the
- * slow-wake mark (`CLOUD_MAC_DRIVE_FAST_WAKE_GB`).
- */
-export function cloudTelemetryGauges(input: {
-  status: CloudComputerStatus | null;
-  box: CloudLaneMachine | null;
-  mac: boolean;
-  awake: boolean;
-}): TelemetryGauge[] {
-  const { status, box, mac, awake } = input;
-  const verdicts = status?.verdicts ?? null;
+type GaugeInput = { status: CloudComputerStatus | null; box: CloudLaneMachine | null; mac: boolean; awake: boolean; now: number };
 
-  // CPU: this run's reading, with its last hour.
+/** CPU: this run's reading, with its last hour as a sparkline. A Mac's cores are real Apple silicon cores, a Linux box's virtual. */
+function cpuGauge({ status, box, mac, awake }: GaugeInput): TelemetryGauge {
   const cpu = awake ? status?.cpu ?? null : null;
   const cores = cpu?.cores ?? box?.resources?.cpu ?? null;
-  const cpuPercent = cpu ? Math.max(0, Math.min(100, cpu.percent)) : null;
-  const cpuHistory = cpu?.history?.length ? cpu.history.map((sample) => sample.value) : null;
-  const cpuTone = worse(toneOfPressure(verdicts?.cpu), toneOfRatio(cpuPercent != null ? cpuPercent / 100 : null));
-  const cpuGauge: TelemetryGauge = {
+  const coreText = cores != null ? `${cores} ${mac ? "CPU" : "vCPU"}` : null;
+  const percent = cpu ? Math.max(0, Math.min(100, cpu.percent)) : null;
+  const history = cpu?.history && cpu.history.length > 1 ? cpu.history.map((sample) => sample.value) : null;
+  if (percent == null) {
+    const state = awake ? "not reported yet" : "asleep";
+    return {
+      key: "cpu", label: "CPU", value: null, ratio: null, tone: null, history: null, tick: null, segments: null,
+      sub: coreText ? `${coreText} · ${state}` : state[0]!.toUpperCase() + state.slice(1),
+      title: "CPU: no reading from this run yet",
+    };
+  }
+  return {
     key: "cpu",
     label: "CPU",
-    value: cpuPercent != null ? `${Math.round(cpuPercent)}%` : null,
-    sub: cpuPercent != null
-      ? [cores != null ? `${cores} vCPU` : null, cpuHistory && cpuHistory.length > 1 ? "last hour" : null].filter(Boolean).join(" · ") || "now"
-      : awake ? (cores != null ? `${cores} vCPU · not reported yet` : "Not reported yet") : (cores != null ? `${cores} vCPU · asleep` : "Asleep"),
-    ratio: cpuPercent != null ? cpuPercent / 100 : null,
-    tone: cpuPercent != null ? cpuTone : null,
-    history: cpuHistory,
+    value: `${Math.round(percent)}%`,
+    sub: [coreText, history ? "last hour" : null].filter(Boolean).join(" · ") || "now",
+    ratio: percent / 100,
+    tone: worse(toneOfPressure(status?.verdicts?.cpu), toneOfRatio(percent / 100)),
+    history,
     tick: null,
     segments: null,
-    title: cpuPercent != null ? `CPU ${Math.round(cpuPercent)}% busy${cores != null ? ` across ${cores} vCPU` : ""}` : "CPU: no reading from this run yet",
+    title: `CPU ${Math.round(percent)}% busy${coreText ? ` across ${coreText}` : ""}`,
   };
+}
 
-  // Memory: this run's use, else the provider's verdict alone.
+/** Memory: this run's use as a bar, else the provider's verdict alone. */
+function memoryGauge({ status, box, awake }: GaugeInput): TelemetryGauge {
   const memory = awake ? status?.memoryUsage ?? null : null;
   const limitGb = memory?.limitBytes ? memory.limitBytes / GB : box?.resources?.memoryGb ?? null;
   const usedGb = memory ? memory.usedBytes / GB : null;
-  const memRatio = usedGb != null && limitGb ? Math.min(1, usedGb / limitGb) : null;
-  const memVerdict = awake ? verdicts?.memory ?? status?.memory ?? null : null;
-  const memTone = status?.outOfMemory && awake ? "crit" : worse(toneOfPressure(memVerdict), toneOfRatio(memRatio));
-  const memGauge: TelemetryGauge = {
+  const ratio = usedGb != null && limitGb ? Math.min(1, usedGb / limitGb) : null;
+  const verdict = awake ? status?.verdicts?.memory ?? status?.memory ?? null : null;
+  const outOfMemory = awake && status?.outOfMemory === true;
+  const tone = outOfMemory ? "crit" : worse(toneOfPressure(verdict), toneOfRatio(ratio));
+  const restingSub = awake ? "Not reported yet" : limitGb ? `${gbNumber(limitGb)} GB · asleep` : "Asleep";
+  return {
     key: "memory",
     label: "Memory",
-    value: usedGb != null ? (limitGb ? `${gbNumber(usedGb)} / ${gbNumber(limitGb)} GB` : `${gbNumber(usedGb)} GB`) : null,
-    sub: status?.outOfMemory && awake
-      ? "Ran out of memory"
-      : memVerdict ? PRESSURE_WORDS[memVerdict] : awake ? "Not reported yet" : limitGb ? `${gbNumber(limitGb)} GB · asleep` : "Asleep",
-    ratio: memRatio,
-    tone: usedGb != null || memVerdict ? memTone : null,
-    history: memory?.history?.length && limitGb ? memory.history.map((sample) => (sample.value / GB / limitGb) * 100) : null,
+    value: usedGb == null ? null : limitGb ? `${gbNumber(usedGb)} / ${gbNumber(limitGb)} GB` : `${gbNumber(usedGb)} GB`,
+    sub: outOfMemory ? "Ran out of memory" : pressureText(verdict) ?? restingSub,
+    ratio,
+    tone: usedGb != null || verdict ? tone : null,
+    history: null,
     tick: null,
     segments: null,
     title: usedGb != null ? `Memory ${gbNumber(usedGb)} GB used${limitGb ? ` of ${gbNumber(limitGb)} GB` : ""}` : "Memory: no reading from this run yet",
   };
+}
 
-  // Disk: the status read's measure, else the list's; a Mac's drive while it runs, else as its last stop saved it.
-  const macDrive = mac ? box?.mac?.drive ?? null : null;
-  const macLive = mac && awake ? (status?.disk?.limitBytes ? { used: status.disk.usedBytes / GB, total: status.disk.limitBytes / GB } : macDrive?.live ? { used: macDrive.live.usedBytes / GB, total: macDrive.live.totalBytes / GB } : null) : null;
-  const diskLimit = mac
-    ? macLive?.total ?? macDrive?.sizeGb ?? box?.resources?.diskGb ?? null
-    : box?.resources?.diskGb ?? (status?.disk?.limitBytes != null ? status.disk.limitBytes / GB : null);
-  const diskUsed = mac
-    ? macLive?.used ?? macDrive?.usedGb ?? null
-    : status?.disk ? status.disk.usedBytes / GB : box?.diskUsage?.totalGb ?? null;
-  const diskRatio = diskUsed != null && diskLimit ? Math.min(1, diskUsed / diskLimit) : null;
-  const diskTone = worse(awake ? toneOfPressure(verdicts?.disk) : null, toneOfRatio(diskRatio));
-  const segments = !mac && box?.diskUsage && diskLimit ? diskSegmentsOf(box.diskUsage, diskLimit, diskUsed) : null;
-  const driveSaved = mac && !macLive && macDrive?.savedAt ? `saved ${formatAgo(macDrive.savedAt, Date.now())}` : null;
-  const diskGauge: TelemetryGauge = {
+/** A gauge for a disk or drive, from its used and whole size. */
+function storageGauge(input: { label: "Disk" | "Drive"; usedGb: number | null; limitGb: number | null; verdict: CardTone; sub: (tone: CardTone) => string; segments: DiskSegment[] | null; tick: TelemetryGauge["tick"] }): TelemetryGauge {
+  const { label, usedGb, limitGb } = input;
+  const ratio = usedGb != null && limitGb ? Math.min(1, usedGb / limitGb) : null;
+  const tone = worse(input.verdict, toneOfRatio(ratio));
+  const measured = usedGb != null && limitGb != null;
+  return {
     key: "disk",
-    label: mac ? "Drive" : "Disk",
-    value: diskUsed != null && diskLimit ? `${gbNumber(Math.min(diskUsed, diskLimit))} / ${gbNumber(diskLimit)} GB` : null,
-    sub: diskUsed == null
-      ? "Not measured yet"
-      : mac ? (macLive ? "Attached to Mac" : driveSaved ? `Vaulted · ${driveSaved}` : "Vaulted") : diskTone === "crit" ? "Almost full" : segments ? "Hover for parts" : "Used",
-    ratio: diskRatio,
-    tone: diskUsed != null ? diskTone : null,
+    label,
+    value: measured ? `${gbNumber(Math.min(usedGb, limitGb))} / ${gbNumber(limitGb)} GB` : null,
+    sub: usedGb == null ? "Not measured yet" : input.sub(tone),
+    ratio,
+    tone: usedGb != null ? tone : null,
     history: null,
-    tick: mac && diskLimit && diskLimit > CLOUD_MAC_DRIVE_FAST_WAKE_GB
-      ? { at: CLOUD_MAC_DRIVE_FAST_WAKE_GB / diskLimit, label: `Over ${CLOUD_MAC_DRIVE_FAST_WAKE_GB} GB can make the Mac slower to start` }
-      : null,
-    segments,
-    title: diskUsed != null && diskLimit
-      ? `${mac ? "Drive" : "Disk"} ${gbNumber(diskUsed)} GB used of ${gbNumber(diskLimit)} GB`
-      : `${mac ? "Drive" : "Disk"}: not measured yet`,
+    tick: input.tick,
+    segments: input.segments,
+    title: measured ? `${label} ${gbNumber(usedGb)} GB used of ${gbNumber(limitGb)} GB` : `${label}: not measured yet`,
   };
-  return [cpuGauge, memGauge, diskGauge];
+}
+
+/** A Linux disk: the status read's measure, else the list's, with what uses it as segments. */
+function linuxDiskGauge({ status, box, awake }: GaugeInput): TelemetryGauge {
+  const limitGb = box?.resources?.diskGb ?? (status?.disk?.limitBytes != null ? status.disk.limitBytes / GB : null);
+  const usedGb = status?.disk ? status.disk.usedBytes / GB : box?.diskUsage?.totalGb ?? null;
+  const segments = box?.diskUsage && limitGb ? diskSegmentsOf(box.diskUsage, limitGb, usedGb) : null;
+  return storageGauge({
+    label: "Disk",
+    usedGb,
+    limitGb,
+    verdict: awake ? toneOfPressure(status?.verdicts?.disk) : null,
+    sub: (tone) => (tone === "crit" ? "Almost full" : segments ? "Hover for parts" : "Used"),
+    segments,
+    tick: null,
+  });
+}
+
+/** A Mac's drive: this run's measure while it runs, else as its last stop saved it, with the slow-wake mark. */
+function macDriveGauge({ status, box, awake, now }: GaugeInput): TelemetryGauge {
+  const drive = box?.mac?.drive ?? null;
+  const live = awake
+    ? status?.disk?.limitBytes ? { used: status.disk.usedBytes / GB, total: status.disk.limitBytes / GB } : drive?.live ? { used: drive.live.usedBytes / GB, total: drive.live.totalBytes / GB } : null
+    : null;
+  const limitGb = live?.total ?? drive?.sizeGb ?? box?.resources?.diskGb ?? null;
+  const saved = !live && drive?.savedAt ? `saved ${formatAgo(drive.savedAt, now)}` : null;
+  return storageGauge({
+    label: "Drive",
+    usedGb: live?.used ?? drive?.usedGb ?? null,
+    limitGb,
+    verdict: awake ? toneOfPressure(status?.verdicts?.disk) : null,
+    sub: () => (live ? "Attached to Mac" : saved ? `Vaulted · ${saved}` : "Vaulted"),
+    segments: null,
+    tick: limitGb && limitGb > CLOUD_MAC_DRIVE_FAST_WAKE_GB
+      ? { at: CLOUD_MAC_DRIVE_FAST_WAKE_GB / limitGb, label: `Over ${CLOUD_MAC_DRIVE_FAST_WAKE_GB} GB can make the Mac slower to start` }
+      : null,
+  });
+}
+
+/** The 3-up live strip: CPU, memory, and the disk (a Mac's drive). Reads the status first (this run), then the account's list. */
+export function cloudTelemetryGauges(input: GaugeInput): TelemetryGauge[] {
+  return [cpuGauge(input), memoryGauge(input), input.mac ? macDriveGauge(input) : linuxDiskGauge(input)];
 }
 
 /**
@@ -158,7 +187,7 @@ export function cloudTelemetryGauges(input: {
  * parts keep their proportions and fill exactly the used share, so the bar
  * never disagrees with the number beside it.
  */
-export function diskSegmentsOf(usage: CloudDiskUsage, limitGb: number, usedGb: number | null = null): DiskSegment[] {
+function diskSegmentsOf(usage: CloudDiskUsage, limitGb: number, usedGb: number | null): DiskSegment[] {
   const whole = Math.max(limitGb, 0.001);
   const parts = usage.items.filter((item) => item.gb > 0);
   const measured = parts.reduce((total, item) => total + item.gb, 0) || 0.001;
@@ -166,7 +195,7 @@ export function diskSegmentsOf(usage: CloudDiskUsage, limitGb: number, usedGb: n
   return parts.map((item) => ({ kind: item.kind, label: item.label, gb: item.gb, share: (item.gb / measured) * filled, clearable: item.clearable }));
 }
 
-/** The caches a person can clear from the card, in GB. */
+/** The caches a person can clear from the card, in GB (package, build and Docker build caches). */
 export function clearableGbOf(usage: CloudDiskUsage | null | undefined): number {
   return (usage?.items ?? []).filter((item) => item.clearable).reduce((total, item) => total + item.gb, 0);
 }
@@ -193,22 +222,32 @@ export function cloudRunCostMilli(input: {
   return null;
 }
 
-/** "~9.6 credits this run": one decimal under 100, whole above. */
-export function runCostText(milli: number, words: CloudUnitWords): string {
-  const credits = (words.milli(milli).match(/^[\d.,]+/)?.[0] ?? "0");
-  return `~${credits} credits this run`;
+/** "~9.6 credits", "~1 credit": a run's cost so far, to the hundredth (`words.count`), never floored to zero. */
+export function runCostWords(milli: number, words: CloudUnitWords): string {
+  return `~${words.count(Math.max(0, milli) / 1000)}`;
 }
 
-/** "32 credits/hr", "4 credits/min", "Free right now". */
-export function rateShortText(rateMilliPerHour: number, words: CloudUnitWords, unit: "hour" | "minute"): string {
-  if (rateMilliPerHour <= 0) return "Free right now";
-  const milli = unit === "minute" ? rateMilliPerHour / 60 : rateMilliPerHour;
-  return creditsPerText(cloudRateNumber(milli, words), unit === "minute" ? "min" : "hr");
+/** "32 credits/hr", "1 credit/min", "Free right now": a rate in its unit (`milliPerUnit` already per hour or per minute). */
+export function ratePerText(milliPerUnit: number, words: CloudUnitWords, unit: "hr" | "min"): string {
+  return milliPerUnit <= 0 ? "Free right now" : `${words.count(milliPerUnit / 1000)}/${unit}`;
 }
 
-/** "1 credit/min", "2.5 credits/hr": a rate number with its unit. */
-export function creditsPerText(rate: string, unit: "min" | "hr"): string {
-  return `${rate} ${rate === "1" ? "credit" : "credits"}/${unit}`;
+/** The rate strip: the price now in its unit, the other price struck when ads make two, why, and whether the lower one applies. */
+export type RateStripModel = { rate: string; struck: string | null; note: string | null; reduced: boolean };
+export function rateStripOf(
+  price: Pick<CloudPrice, "now" | "rateMilli" | "otherRateMilli">,
+  view: CloudAdsView | null,
+  words: CloudUnitWords,
+  unit: "hr" | "min",
+  note: string | null,
+): RateStripModel {
+  const two = view?.available === true && price.rateMilli !== price.otherRateMilli;
+  return {
+    rate: ratePerText(price.rateMilli, words, unit),
+    struck: two && price.otherRateMilli > price.rateMilli ? cloudRateNumber(price.otherRateMilli, words) : null,
+    note,
+    reduced: two && price.now === "ad",
+  };
 }
 
 /** "~438h left at this rate", "~40 min left at this rate", or null with nothing to burn. */
@@ -220,27 +259,23 @@ export function runwayText(leftMilli: number, rateMilliPerHour: number | null): 
   return `~${Math.round(hours).toLocaleString()}h left at this rate`;
 }
 
-/** The account's credits as the bento shows them. */
+/** The account's credits as the bento shows them: the balance, its share left, and when it renews. */
 export function creditsBentoOf(account: CloudAccountState | null, words: CloudUnitWords): {
-  leftText: string;
-  usedText: string;
+  left: string;
   ratio: number;
   tone: CardTone;
   periodText: string;
   leftMilli: number;
 } | null {
   if (!account) return null;
-  const left = cloudHoursLeftMilli(account);
-  const included = Math.max(1, account.hours.includedMilli);
-  const ratio = Math.max(0, Math.min(1, left / included));
-  const end = formatCloudDate(account.billing.periodEnd);
+  const leftMilli = cloudHoursLeftMilli(account);
+  const ratio = Math.max(0, Math.min(1, leftMilli / Math.max(1, account.hours.includedMilli)));
   return {
-    leftText: `${words.milli(left)} left`,
-    usedText: `${words.milli(account.hours.usedMilli)} this period`,
+    left: words.milli(leftMilli),
     ratio,
     tone: ratio <= 0.1 ? "crit" : ratio <= 0.25 ? "warn" : null,
-    periodText: `${account.plan === "paid" ? "Renews" : "Resets"} ${end}`,
-    leftMilli: left,
+    periodText: `${account.plan === "paid" ? "Renews" : "Resets"} ${formatCloudDate(account.billing.periodEnd)}`,
+    leftMilli,
   };
 }
 
@@ -253,7 +288,7 @@ export function uptimeLine(input: { awakeSince: number | null; now: number; agen
   return parts.length ? parts.join(" · ") : null;
 }
 
-/** "Idle stop in 8m", "Idle stop soon". */
+/** "Idle sleep in 8m", "Idle stop soon". */
 export function idleStopText(sleepsAt: number | null | undefined, now: number, mac: boolean): string | null {
   if (sleepsAt == null) return null;
   const ms = sleepsAt - now;
@@ -261,40 +296,21 @@ export function idleStopText(sleepsAt: number | null | undefined, now: number, m
   return `Idle ${mac ? "stop" : "sleep"} in ${formatUptime(ms)}`;
 }
 
+/** "8m 42s", "42s": an idle countdown, never below a second. */
+export const countdownText = (ms: number): string => formatDurationMs(Math.max(1_000, ms));
+
 /**
- * The header pill's state word: Linux "Awake · Asleep · Waking…", a Mac
- * "On · Starting… · Stopped". Never bare; the pill puts the OS before it.
+ * The state word on the pill and the card: the same words as the lane's
+ * power everywhere (`cloudLanePowerText`), "…" while it moves. Linux "Awake ·
+ * Asleep · Waking…", a Mac "On · Starting… · Stopped".
  */
-export function cloudPillStateWord(input: { os: "linux" | "mac"; power: CloudLanePower; macPhase?: CloudMacPhase | null; updating?: boolean; unavailable?: boolean }): string {
-  const { os, power, macPhase } = input;
-  if (input.unavailable && power === "trouble") return "Unavailable";
-  if (power === "waking" && input.updating) return "Updating…";
-  if (os === "mac") {
-    switch (power) {
-      case "awake":
-        return "On";
-      case "waking":
-        return macPhase === "queued" ? "In line…" : "Starting…";
-      case "stopping":
-        return "Saving drive…";
-      case "asleep":
-        return "Stopped";
-      default:
-        return macPhase === "drive_lost" ? "Drive lost" : macPhase === "start_failed" ? "Couldn't start" : "Needs a look";
-    }
-  }
-  switch (power) {
-    case "awake":
-      return "Awake";
-    case "waking":
-      return "Waking…";
-    case "stopping":
-      return "Going to sleep…";
-    case "asleep":
-      return "Asleep";
-    default:
-      return "Needs a look";
-  }
+export function cloudPillStateWord(input: { os: "linux" | "mac"; power: CloudLanePower; macPhase?: CloudMacPhase | null; updating?: boolean; unavailable?: boolean; deleting?: boolean }): string {
+  if (input.deleting) return "Deleting…";
+  if (input.unavailable && input.power === "trouble") return CLOUD_COMPUTER_UNAVAILABLE_LABEL;
+  // A Mac's words need a phase; one the list hasn't read yet still reads as a Mac.
+  const phase = input.os === "mac" ? input.macPhase ?? "stopped" : null;
+  const word = cloudLanePowerText(input.power, phase, input.updating);
+  return input.power === "waking" || input.power === "stopping" ? `${word}…` : word;
 }
 
 /** A Mac's place on its lifecycle rail (Queue → Booting → On → Drive vaulted), or null off the rail. */
@@ -340,20 +356,6 @@ export function phoneAbilityLine(abilities: readonly CloudPhoneAbility[] | null 
   return [...head, rest > 0 ? `+${rest}` : null].filter(Boolean).join(" · ");
 }
 
-/** "14m", "1h 05m": a phone session's span. */
-export function spanText(ms: number): string {
-  const minutes = Math.max(0, Math.floor(ms / 60_000));
-  if (minutes < 60) return `${minutes}m`;
-  return `${Math.floor(minutes / 60)}h ${String(minutes % 60).padStart(2, "0")}m`;
-}
-
-/** "8m 42s", "42s": an idle countdown. */
-export function countdownText(ms: number): string {
-  const seconds = Math.max(0, Math.round(ms / 1_000));
-  const minutes = Math.floor(seconds / 60);
-  return minutes > 0 ? `${minutes}m ${String(seconds % 60).padStart(2, "0")}s` : `${seconds}s`;
-}
-
 /**
  * The copyable diagnostics block: what support needs to read a machine at a
  * glance (no secrets: ids, specs, region, image, uptime, the live numbers).
@@ -374,7 +376,7 @@ export function machineDiagnosticsText(input: {
   const { box } = input;
   const update = box?.update ?? null;
   const lines = [
-    `DAEX Cloud ${input.os === "mac" ? "Mac" : "Linux"} computer`,
+    `${BRAND.CLOUD_NAME} ${input.os === "mac" ? "Mac" : "Linux"} computer`,
     `Lane: ${input.laneName}`,
     `Machine: ${input.identity}`,
     `State: ${input.stateWord}${input.uptime ? ` · ${input.uptime}` : ""}`,

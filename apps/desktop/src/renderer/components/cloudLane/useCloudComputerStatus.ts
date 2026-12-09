@@ -12,9 +12,11 @@ import type { CloudComputerStatus } from "../../../shared/adeCloud";
  */
 
 const KEEP_MS = 20_000;
-const kept = new Map<string, { at: number; status: CloudComputerStatus | null }>();
+const kept = new Map<string, { at: number; seq: number; status: CloudComputerStatus | null }>();
+/** Every read gets a number; an answer only replaces the kept copy when no later read has landed. */
+let readSeq = 0;
 
-/** Drops the kept read after this window changed the computer (a sleep, a wake), so the next open reads again. */
+/** Drops the kept read after this window changed the computer (a sleep, a wake, cleared caches), so the next open reads again. */
 export function forgetCloudComputerStatus(instanceId: string): void {
   kept.delete(instanceId);
 }
@@ -26,6 +28,7 @@ export type CloudComputerStatusRead = {
   refreshing: boolean;
   /** The last read failed (logged once per read); `retry` asks again. A failure is never kept. */
   failed: boolean;
+  /** Asks again after a failure, past the kept copy. */
   retry: () => void;
   /** Reads again now, past the kept copy. */
   refresh: () => void;
@@ -33,29 +36,24 @@ export type CloudComputerStatusRead = {
 
 type StatusState = { id: string; status: CloudComputerStatus | null; loading: boolean; refreshing: boolean; failed: boolean };
 
-export function useCloudComputerStatus(instanceId: string | null): CloudComputerStatusRead {
-  const id = instanceId ?? "";
-  const fresh = instanceId ? kept.get(instanceId) : undefined;
+export function useCloudComputerStatus(instanceId: string): CloudComputerStatusRead {
+  const fresh = kept.get(instanceId);
   const initial = fresh && Date.now() - fresh.at < KEEP_MS ? fresh : null;
   const [state, setState] = useState<StatusState>(() => ({
-    id,
+    id: instanceId,
     status: initial?.status ?? null,
-    loading: instanceId != null && initial == null,
+    loading: initial == null,
     refreshing: false,
     failed: false,
   }));
   const [attempt, setAttempt] = useState(0);
   const forceRef = useRef(false);
-  const retry = useCallback(() => setAttempt((value) => value + 1), []);
+  // A retry and a refresh both read past the kept copy (it may be the stale answer being retried).
   const refresh = useCallback(() => {
     forceRef.current = true;
     setAttempt((value) => value + 1);
   }, []);
   useEffect(() => {
-    if (!instanceId) {
-      setState({ id: "", status: null, loading: false, refreshing: false, failed: false });
-      return;
-    }
     const force = forceRef.current;
     forceRef.current = false;
     const hit = kept.get(instanceId);
@@ -69,6 +67,7 @@ export function useCloudComputerStatus(instanceId: string | null): CloudComputer
       return;
     }
     let live = true;
+    const seq = ++readSeq;
     setState((current) => {
       const same = current.id === instanceId;
       const status = same ? current.status : null;
@@ -78,11 +77,13 @@ export function useCloudComputerStatus(instanceId: string | null): CloudComputer
     void read(instanceId).then(
       (status) => {
         const next = status ?? null;
-        kept.set(instanceId, { at: Date.now(), status: next });
+        const last = kept.get(instanceId);
+        // A slower, older read (another card's, say) must not replace a newer answer.
+        if (!last || last.seq < seq) kept.set(instanceId, { at: Date.now(), seq, status: next });
         if (live) setState({ id: instanceId, status: next, loading: false, refreshing: false, failed: false });
       },
       (error: unknown) => {
-        // The card still shows what the list and the account say, with a quiet "Try again".
+        // The card still shows what the list and the account say, with "Try again".
         console.warn("[cloud] reading a lane computer's status failed", error);
         if (live) setState((current) => ({ id: instanceId, status: current.id === instanceId ? current.status : null, loading: false, refreshing: false, failed: true }));
       },
@@ -91,9 +92,9 @@ export function useCloudComputerStatus(instanceId: string | null): CloudComputer
       live = false;
     };
   }, [instanceId, attempt]);
-  return state.id === id
-    ? { status: state.status, loading: state.loading, refreshing: state.refreshing, failed: state.failed, retry, refresh }
-    : { status: null, loading: instanceId != null, refreshing: false, failed: false, retry, refresh };
+  return state.id === instanceId
+    ? { status: state.status, loading: state.loading, refreshing: state.refreshing, failed: state.failed, retry: refresh, refresh }
+    : { status: null, loading: true, refreshing: false, failed: false, retry: refresh, refresh };
 }
 
 /** How often an open card reads its machine again. */

@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useState } from "react";
 import { ArrowSquareOut, Broom, CheckCircle, Clock, Cloud, Cpu, Desktop, Moon, Package, SunHorizon, Trash, Warning, WarningOctagon } from "@phosphor-icons/react";
 import {
   cloudCatalogOf,
@@ -12,7 +12,7 @@ import {
 import type { CloudLaneMachine } from "../../../../shared/cloudLaneLaunch";
 import { cloudAdsViewOf, cloudComputerPriceOf } from "../../../../shared/cloudAdPriceWords";
 import { cloudUnitWords, type CloudUnitWords } from "../../../../shared/cloudUnitWords";
-import { CLOUD_MAC_NAME, CLOUD_MAC_START_WORDS, cloudMacOfferOf, type CloudMacPhase } from "../../../../shared/cloudMac";
+import { CLOUD_MAC_NAME, CLOUD_MAC_START_WORDS, cloudMacOfferOf, cloudMacPricePerMinute, type CloudMacPhase } from "../../../../shared/cloudMac";
 import { cloudTierOfMachine, cloudTiers } from "../../../../shared/cloudTiers";
 import { BRAND } from "../../../../shared/brand";
 import { formatAgo } from "../../../lib/format";
@@ -36,11 +36,13 @@ import {
   MAC_RAIL_STEPS,
   machineDiagnosticsText,
   macRailIndex,
-  PRESSURE_WORDS,
-  rateShortText,
-  runCostText,
+  pressureText,
+  rateStripOf,
+  runCostWords,
   runwayText,
+  toneOfPressure,
   uptimeLine,
+  type RateStripModel,
   type TelemetryGauge,
 } from "./cloudMachineCardModel";
 import {
@@ -80,10 +82,17 @@ export type CloudMachineFacts = {
   account: CloudAccountState | null;
   updating?: boolean;
   unavailable?: boolean;
+  /** Its deletion is under way: it reads "Deleting…" and is never read live. */
+  deleting?: boolean;
 };
 
+/** The state word every part of the card shares. */
+function stateWordOf(facts: CloudMachineFacts): string {
+  return cloudPillStateWord({ os: facts.os, power: facts.power, macPhase: facts.macPhase, updating: facts.updating, unavailable: facts.unavailable, deleting: facts.deleting });
+}
+
 /** "X-Large Linux" / "DAEX Cloud Mac", its specs, and the size icon's tier. */
-export function cloudMachineIdentity(facts: CloudMachineFacts) {
+function cloudMachineIdentity(facts: CloudMachineFacts) {
   const { box, account } = facts;
   if (facts.os === "mac") {
     const offer = cloudMacOfferOf(account);
@@ -101,29 +110,29 @@ export function cloudMachineIdentity(facts: CloudMachineFacts) {
   };
 }
 
-/** The card's header and live strip: the shared hero of every surface. */
-export function CloudMachineHero({
+/** The card's header and live strip: the shared hero of every surface. `diskParts`: the hairline of what uses the disk (a surface that shows its own breakdown leaves it out). */
+function CloudMachineHero({
   facts,
   now,
   onRefresh,
   refreshing,
-  extra,
+  diskParts = true,
 }: {
   facts: CloudMachineFacts;
   now: number;
   onRefresh?: () => void;
   refreshing?: boolean;
-  extra?: ReactNode;
+  diskParts?: boolean;
 }) {
   const identity = cloudMachineIdentity(facts);
   const awake = facts.power === "awake";
-  const gauges = cloudTelemetryGauges({ status: facts.status, box: facts.box, mac: facts.os === "mac", awake });
+  const gauges = cloudTelemetryGauges({ status: facts.status, box: facts.box, mac: facts.os === "mac", awake, now });
   const activity = awake ? facts.status?.activity ?? null : null;
   const awakeSince = awake ? facts.status?.awakeSince ?? facts.box?.awakeSinceMs ?? null : null;
   const run = awake
     ? uptimeLine({ awakeSince, now, agents: activity?.runningAgents ?? null, busy: activity?.busy ?? null })
     : facts.box?.lastActiveAtMs ? `Last active ${formatAgo(facts.box.lastActiveAtMs, now)}` : null;
-  const stateWord = cloudPillStateWord({ os: facts.os, power: facts.power, macPhase: facts.macPhase, updating: facts.updating, unavailable: facts.unavailable });
+  const stateWord = stateWordOf(facts);
   return (
     <>
       <DuskHeader
@@ -144,58 +153,75 @@ export function CloudMachineHero({
         stateTone={facts.power}
         onRefresh={onRefresh}
         refreshing={refreshing}
-        extra={extra}
       />
-      <CloudMachineStrip facts={facts} gauges={gauges} />
+      <CloudMachineStrip facts={facts} gauges={gauges} now={now} diskParts={diskParts} />
     </>
   );
 }
 
 /** The 3-up strip, and under it what uses the disk on one hairline line. */
-function CloudMachineStrip({ facts, gauges }: { facts: CloudMachineFacts; gauges: TelemetryGauge[] }) {
+function CloudMachineStrip({ facts, gauges, now, diskParts }: { facts: CloudMachineFacts; gauges: TelemetryGauge[]; now: number; diskParts: boolean }) {
   const disk = gauges.find((gauge) => gauge.key === "disk");
-  const parts = disk?.segments ?? [];
+  const parts = diskParts ? disk?.segments ?? [] : [];
   return (
     <div className="adecm-body-block" style={{ display: "grid", gap: 6 }}>
       <TelemetryStrip gauges={gauges} />
       {parts.length ? (
         <HairlineRow
-          parts={parts.slice(0, 4).map((part) => `${part.label.replace(/^Package and build caches$/, "Caches")} ${gbNumber(part.gb)} GB`)}
+          parts={parts.slice(0, 4).map((part) => `${part.kind === "caches" ? "Caches" : part.label} ${gbNumber(part.gb)} GB`)}
           title={parts.map((part) => `${part.label}: ${gbNumber(part.gb)} GB${part.clearable ? " (safe to clear)" : ""}`).join("\n")}
         />
       ) : null}
       {facts.os === "mac" && facts.power === "asleep" && facts.box?.mac?.drive ? (
-        <HairlineRow parts={[macVaultLine(facts.box.mac.drive)]} />
+        <HairlineRow parts={[macVaultLine(facts.box.mac.drive, now)]} />
       ) : null}
     </div>
   );
 }
 
 /** "Drive vaulted (7.4 / 20 GB saved · 2h ago)". */
-function macVaultLine(drive: NonNullable<CloudLaneMachine["mac"]>["drive"]): string {
+function macVaultLine(drive: NonNullable<CloudLaneMachine["mac"]>["drive"], now: number): string {
   if (drive.usedGb == null) return `Drive vaulted (${drive.sizeGb} GB drive)`;
-  return `Drive vaulted (${gbNumber(drive.usedGb)} / ${drive.sizeGb} GB saved${drive.savedAt ? ` · ${formatAgo(drive.savedAt, Date.now())}` : ""})`;
+  return `Drive vaulted (${gbNumber(drive.usedGb)} / ${drive.sizeGb} GB saved${drive.savedAt ? ` · ${formatAgo(drive.savedAt, now)}` : ""})`;
 }
 
-/** A clock for one live figure, so only it re-renders: every `ms` while `active`. */
-function useCardClock(active: boolean, ms: number): number {
+/**
+ * A clock for a mounted card's live figures, so only they re-render: every
+ * `ms` while the window is visible. Hidden, the timer stops (no wake-ups);
+ * back on screen, it moves on at once.
+ */
+export function useCardClock(ms: number): number {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
-    if (!active) return undefined;
-    const timer = window.setInterval(() => {
-      if (typeof document === "undefined" || !document.hidden) setNow(Date.now());
-    }, ms);
-    return () => window.clearInterval(timer);
-  }, [active, ms]);
+    if (typeof document === "undefined") return undefined;
+    let timer: number | null = null;
+    const start = () => {
+      if (timer == null && !document.hidden) timer = window.setInterval(() => setNow(Date.now()), ms);
+    };
+    const stop = () => {
+      if (timer != null) window.clearInterval(timer);
+      timer = null;
+    };
+    const onVisibility = () => {
+      if (document.hidden) return stop();
+      setNow(Date.now());
+      start();
+    };
+    start();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [ms]);
   return now;
 }
 
 /** "~9.6 credits": this run, ticking gently (5s) while the card is open and the machine is on. */
 function TickingRunCost({ status, awakeSince, rateMilliPerHour, words }: { status: CloudComputerStatus | null; awakeSince: number | null; rateMilliPerHour: number | null; words: CloudUnitWords }) {
-  const now = useCardClock(true, 5_000);
+  const now = useCardClock(5_000);
   const cost = cloudRunCostMilli({ status, awakeSince, rateMilliPerHour, now });
-  if (!cost) return <>—</>;
-  return <>{runCostText(cost.milli, words).replace(/ this run$/, "")}</>;
+  return <>{cost ? runCostWords(cost.milli, words) : "—"}</>;
 }
 
 /** The popover's handlers: every action the caller can take on this machine. Absent: not offered. */
@@ -232,6 +258,7 @@ export function CloudMachineCard({
   startable,
   waking,
   actions,
+  onLayoutChange,
 }: {
   facts: CloudMachineFacts;
   model: CloudLaneStatusModel;
@@ -244,6 +271,8 @@ export function CloudMachineCard({
   startable: boolean;
   waking: boolean;
   actions: CloudMachineCardActions;
+  /** The card grew or shrank on its own (the inspector): an anchored menu places itself again. */
+  onLayoutChange?: () => void;
 }) {
   const { account, box, status } = facts;
   const mac = facts.os === "mac";
@@ -251,7 +280,6 @@ export function CloudMachineCard({
   const words = cloudUnitWords(account);
   const view = cloudAdsViewOf(account);
   const listed = cloudComputerPriceOf(account, facts.instanceId);
-  const unit = mac ? "minute" : "hour";
   const rateMilliPerHour = status?.runCost?.rateMilliPerHour ?? (awake && listed ? listed.rateMilli : null);
   const held = heldIdleEntry(idle);
   const credits = creditsBentoOf(account, words);
@@ -260,16 +288,9 @@ export function CloudMachineCard({
   const clearable = clearableGbOf(box?.diskUsage);
 
   // The price strip: the rate now with its label, the other price struck, why; resting, what it costs now (nothing).
-  const rate = (() => {
-    if (awake && listed) {
-      const two = view?.available === true && listed.rateMilli !== listed.otherRateMilli;
-      return {
-        rate: rateShortText(listed.rateMilli, words, unit),
-        struck: two && listed.otherRateMilli > listed.rateMilli ? rateShortText(listed.otherRateMilli, words, unit).replace(/ credits\/(hr|min)$/, "") : null,
-        note: model.price?.why ?? null,
-        reduced: two && listed.now === "ad",
-      };
-    }
+  const rate = ((): RateStripModel | null => {
+    // A Mac's price comes an hour from the server; it reads a minute.
+    if (awake && listed) return rateStripOf(mac ? cloudMacPricePerMinute(listed) : listed, view, words, mac ? "min" : "hr", model.price?.why ?? null);
     if (awake && model.price) return { rate: model.price.text, struck: null, note: model.price.why, reduced: model.price.reduced === true };
     if (facts.power === "asleep") {
       const whenOn = model.restingLines.find((line) => line.key === "start")?.detail ?? null;
@@ -299,7 +320,7 @@ export function CloudMachineCard({
     tiles.push({
       key: "credits",
       label: "Credits left",
-      value: credits.leftText.replace(/ left$/, ""),
+      value: credits.left,
       ratio: credits.ratio,
       tone: credits.tone,
       sub: [credits.periodText, awake ? runwayText(credits.leftMilli, rateMilliPerHour) : null].filter(Boolean).join(" · "),
@@ -314,22 +335,25 @@ export function CloudMachineCard({
     : [];
   const work = box?.laneWork ?? null;
   const ignored = box?.ignoredFiles ?? null;
-  const diagnostics = () => machineDiagnosticsText({
-    os: facts.os,
-    identity: [cloudMachineIdentity(facts).title, cloudMachineIdentity(facts).specs].filter(Boolean).join(" · "),
-    stateWord: cloudPillStateWord({ os: facts.os, power: facts.power, macPhase: facts.macPhase, updating: facts.updating, unavailable: facts.unavailable }),
-    laneName: facts.laneName,
-    box,
-    instanceId: facts.instanceId,
-    gauges: cloudTelemetryGauges({ status, box, mac, awake }),
-    uptime: uptimeLine({ awakeSince, now, agents: status?.activity?.runningAgents ?? null, busy: status?.activity?.busy ?? null }),
-    runCost: (() => {
-      const cost = cloudRunCostMilli({ status, awakeSince, rateMilliPerHour, now: Date.now() });
-      return cost ? runCostText(cost.milli, words) : null;
-    })(),
-    rate: rate?.rate ?? null,
-    now: Date.now(),
-  });
+  // Built on the click, with the clock of that moment.
+  const diagnostics = () => {
+    const at = Date.now();
+    const identity = cloudMachineIdentity(facts);
+    const cost = cloudRunCostMilli({ status, awakeSince, rateMilliPerHour, now: at });
+    return machineDiagnosticsText({
+      os: facts.os,
+      identity: [identity.title, identity.specs].filter(Boolean).join(" · "),
+      stateWord: stateWordOf(facts),
+      laneName: facts.laneName,
+      box,
+      instanceId: facts.instanceId,
+      gauges: cloudTelemetryGauges({ status, box, mac, awake, now: at }),
+      uptime: uptimeLine({ awakeSince, now: at, agents: status?.activity?.runningAgents ?? null, busy: status?.activity?.busy ?? null }),
+      runCost: cost ? runCostWords(cost.milli, words) : null,
+      rate: rate?.rate ?? null,
+      now: at,
+    });
+  };
 
   return (
     <div className="adecm-card" data-os={facts.os}>
@@ -373,12 +397,8 @@ export function CloudMachineCard({
           </div>
         ) : null}
         {loading && !box ? <p className="adecm-muted" role="status">Reading its status…</p> : null}
-        {statusFailed && !loading ? (
-          <p className="adecm-muted">
-            Couldn&apos;t read its live status.{" "}
-            {actions.onRetryStatus ? <CardButton variant="link" onClick={actions.onRetryStatus}>Try again</CardButton> : null}
-          </p>
-        ) : null}
+        {statusFailed && !loading ? <StatusReadFailed onRetry={actions.onRetryStatus} /> : null}
+        {awake && model.stops ? <HairlineRow parts={[model.stops]} /> : null}
         {restingSummary.length ? <HairlineRow parts={restingSummary} /> : null}
         {rate ? <RateStrip rate={rate.rate} struck={rate.struck} note={rate.note} reduced={rate.reduced} onManageAds={view?.available ? actions.onManageAds ?? null : null} /> : null}
         <Bento tiles={tiles} />
@@ -394,15 +414,13 @@ export function CloudMachineCard({
             <span>All work on GitHub{work.prState ? ` · pull request ${work.prState}` : ""}</span>
           </div>
         ) : null}
-        {ignored && ignored.paths.length ? (
+        {ignored && (ignored.paths.length || ignored.more || ignored.incomplete) ? (
           <div className="adecm-safe" data-tone="warn" title={ignored.paths.join("\n")}>
             <Warning size={13} weight="fill" aria-hidden="true" />
-            <span>
-              {ignored.paths.length + ignored.more === 1 ? "1 gitignored file lives only here" : `${ignored.paths.length + ignored.more} gitignored files live only here`}: {ignored.paths.slice(0, 3).join(", ")}
-            </span>
+            <span>{ignoredFilesLine(ignored)}</span>
           </div>
         ) : null}
-        <Inspector label="Machine inspector">
+        <Inspector label="Machine inspector" onToggle={onLayoutChange}>
           <CloudMachineInspectorGroups facts={facts} now={now} />
           <div className="adecm-tools">
             <CardButton
@@ -466,6 +484,33 @@ export function CloudMachineCard({
   );
 }
 
+/**
+ * "2 gitignored files live only here: .env, prisma/dev.db". When some lanes
+ * couldn't be read (`incomplete`) the count is a floor and the line says so.
+ */
+function ignoredFilesLine(ignored: NonNullable<CloudLaneMachine["ignoredFiles"]>): string {
+  const count = ignored.paths.length + ignored.more;
+  const shown = ignored.paths.slice(0, 3).join(", ");
+  if (!count) return "Couldn't check every lane for gitignored files that live only here";
+  const files = count === 1 ? "1 gitignored file" : `${count} gitignored files`;
+  const head = ignored.incomplete ? `At least ${files} (not every lane could be read)` : files;
+  return `${head} ${count === 1 && !ignored.incomplete ? "lives" : "live"} only here${shown ? `: ${shown}` : ""}`;
+}
+
+/** The status read failed: the card still shows what the list and the account say, with Try again. */
+function StatusReadFailed({ onRetry }: { onRetry?: () => void }) {
+  return (
+    <AlertBanner
+      id="status-read"
+      tone="warn"
+      icon={<Warning size={13} weight="fill" />}
+      title="Couldn't read its live status"
+      detail="The figures below are from its last list read."
+      actions={onRetry ? [{ label: "Try again", onClick: onRetry }] : undefined}
+    />
+  );
+}
+
 /** One of the model's alert lines, promoted to a banner with its action. */
 function StatusAlert({ line, onResize, onClear }: { line: CloudLaneStatusLine; onResize?: () => void; onClear?: () => void }) {
   const tone = line.tone === "crit" ? "crit" : line.tone === "warn" ? "warn" : "info";
@@ -486,15 +531,13 @@ function StatusAlert({ line, onResize, onClear }: { line: CloudLaneStatusLine; o
   );
 }
 
-/** The inspector's groups: health, activity, environment, storage and ids. */
-export function CloudMachineInspectorGroups({ facts, now }: { facts: CloudMachineFacts; now: number }) {
+/** The inspector's groups: health, activity, environment, storage (unless the surface shows its own) and ids. */
+function CloudMachineInspectorGroups({ facts, now, storage = true }: { facts: CloudMachineFacts; now: number; storage?: boolean }) {
   const { box, status } = facts;
   const mac = facts.os === "mac";
   const awake = facts.power === "awake";
   const verdicts = status?.verdicts ?? null;
   const activity = awake ? status?.activity ?? null : null;
-  const pressure = (value: keyof typeof PRESSURE_WORDS | null | undefined) => (value ? PRESSURE_WORDS[value] : null);
-  const toneOf = (value: string | null | undefined) => (value === "critical" ? "crit" as const : value === "pressure" ? "warn" as const : value === "healthy" ? "ok" as const : null);
   const update = box?.update ?? null;
   const offer = mac ? cloudMacOfferOf(facts.account) : null;
   const idleText = activity && !activity.busy ? idleStopText(activity.sleepsAt, now, mac) : null;
@@ -507,13 +550,13 @@ export function CloudMachineInspectorGroups({ facts, now }: { facts: CloudMachin
       <InspectorGroup
         title="Health"
         rows={[
-          awake ? { label: "CPU", value: pressure(verdicts?.cpu) ?? "Not reported", tone: toneOf(verdicts?.cpu) } : null,
-          awake ? { label: "Memory", value: pressure(verdicts?.memory ?? status?.memory) ?? "Not reported", tone: toneOf(verdicts?.memory ?? status?.memory) } : null,
-          awake ? { label: mac ? "Drive" : "Disk", value: pressure(verdicts?.disk) ?? "Not reported", tone: toneOf(verdicts?.disk) } : null,
-          awake ? { label: "Overall", value: pressure(verdicts?.overall) ?? "Not reported", tone: toneOf(verdicts?.overall) } : null,
+          awake ? { label: "CPU", value: pressureText(verdicts?.cpu) ?? "Not reported", tone: toneOfPressure(verdicts?.cpu) } : null,
+          awake ? { label: "Memory", value: pressureText(verdicts?.memory ?? status?.memory) ?? "Not reported", tone: toneOfPressure(verdicts?.memory ?? status?.memory) } : null,
+          awake ? { label: mac ? "Drive" : "Disk", value: pressureText(verdicts?.disk) ?? "Not reported", tone: toneOfPressure(verdicts?.disk) } : null,
+          awake ? { label: "Overall", value: pressureText(verdicts?.overall) ?? "Not reported", tone: toneOfPressure(verdicts?.overall) } : null,
           awake && status ? { label: "Out of memory", value: status.outOfMemory ? "Yes, it was killed for memory" : "No", tone: status.outOfMemory ? "crit" : null } : null,
           awake && status?.restarts != null ? { label: `Restarts since ${mac ? "start" : "wake"}`, value: String(status.restarts), tone: status.restarts > 0 ? "warn" : null } : null,
-          !awake ? { label: "State", value: cloudPillStateWord({ os: facts.os, power: facts.power, macPhase: facts.macPhase, updating: facts.updating, unavailable: facts.unavailable }) } : null,
+          !awake ? { label: "State", value: stateWordOf(facts) } : null,
         ]}
       />
       <InspectorGroup
@@ -536,7 +579,7 @@ export function CloudMachineInspectorGroups({ facts, now }: { facts: CloudMachin
           box?.lastActiveAtMs ? { label: "Last active", value: formatAgo(box.lastActiveAtMs, now) } : null,
         ]}
       />
-      <InspectorGroup
+      {storage ? <InspectorGroup
         title="Storage"
         rows={[
           ...(box?.diskUsage?.items ?? []).map((item) => ({ label: item.label, value: `${gbNumber(item.gb)} GB${item.clearable ? " · safe to clear" : ""}` })),
@@ -544,11 +587,13 @@ export function CloudMachineInspectorGroups({ facts, now }: { facts: CloudMachin
           mac && box?.mac?.drive ? { label: "Drive", value: box.mac.drive.usedGb != null ? `${gbNumber(box.mac.drive.usedGb)} / ${box.mac.drive.sizeGb} GB at last save` : `${box.mac.drive.sizeGb} GB` } : null,
           ignored ? {
             label: "Gitignored files",
-            value: ignored.paths.length ? `${ignored.paths.join(", ")}${ignored.more ? ` +${ignored.more} more` : ""}` : "None",
-            tone: ignored.paths.length ? "warn" : null,
+            value: ignored.paths.length || ignored.more
+              ? `${ignored.paths.join(", ")}${ignored.more ? ` +${ignored.more} more` : ""}${ignored.incomplete ? " (not every lane could be read)" : ""}`
+              : ignored.incomplete ? "Not every lane could be read" : "None",
+            tone: ignored.paths.length || ignored.more || ignored.incomplete ? "warn" : null,
           } : null,
         ]}
-      />
+      /> : null}
       <InspectorGroup
         title="IDs"
         rows={[
@@ -577,8 +622,10 @@ export function CloudMachineHeroLive({
   laneName,
   box: boxHint = null,
   inspector = false,
+  storage = true,
   updating,
   unavailable,
+  deleting = false,
 }: {
   instanceId: string;
   os: "linux" | "mac";
@@ -587,34 +634,40 @@ export function CloudMachineHeroLive({
   laneName: string;
   box?: CloudLaneMachine | null;
   inspector?: boolean;
+  /** Off where the surface shows its own disk breakdown (Settings' look inside). */
+  storage?: boolean;
   updating?: boolean;
   unavailable?: boolean;
+  deleting?: boolean;
 }) {
   const account = useCloudAccount();
   const { result, refresh: refreshList } = useCloudMachines(true, { settle: false });
   const listed = result?.state === "ok" ? (result.machines.find((entry) => entry.instanceId === instanceId) as CloudLaneMachine | undefined) ?? null : null;
   const box = listed ?? boxHint;
   const read = useCloudComputerStatus(instanceId);
-  useOpenOnlyLivePoll(read.refresh, power === "awake" || power === "waking");
-  const now = useCardClock(true, 30_000);
-  const facts: CloudMachineFacts = { instanceId, os, power, macPhase, laneName, box, status: read.status, account, updating, unavailable };
+  useOpenOnlyLivePoll(read.refresh, !deleting && (power === "awake" || power === "waking"));
+  const now = useCardClock(30_000);
+  const facts: CloudMachineFacts = { instanceId, os, power, macPhase, laneName, box, status: read.status, account, updating, unavailable, deleting };
   return (
     <div className="adecm-card adecm-embed" data-os={os}>
       <CloudMachineHero
         facts={facts}
         now={now}
         refreshing={read.refreshing}
+        diskParts={storage}
         onRefresh={() => {
           read.refresh();
           refreshList();
         }}
       />
-      {read.failed ? <p className="adecm-muted adecm-pad">Couldn&apos;t read its live status. <CardButton variant="link" onClick={read.retry}>Try again</CardButton></p> : null}
-      {inspector ? (
+      {read.failed || inspector ? (
         <div className="adecm-body">
-          <Inspector label="Machine inspector">
-            <CloudMachineInspectorGroups facts={facts} now={now} />
-          </Inspector>
+          {read.failed ? <StatusReadFailed onRetry={read.retry} /> : null}
+          {inspector ? (
+            <Inspector label="Machine inspector">
+              <CloudMachineInspectorGroups facts={facts} now={now} storage={storage} />
+            </Inspector>
+          ) : null}
         </div>
       ) : null}
     </div>

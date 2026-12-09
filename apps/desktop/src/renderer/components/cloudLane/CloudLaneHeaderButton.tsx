@@ -21,21 +21,20 @@ import { Z_LAYERS } from "../ui/zLayers";
 import { CloudTierChangeDialog } from "./CloudTierChangeDialog";
 import { clearCloudLaneCaches, cloudLaneChangesAvailable, cloudLaneMovesAvailable } from "./cloudLaneActions";
 import { cloudLaneJobFor, openCloudLaneJobBar, useCloudLaneJobs } from "./cloudLaneStores";
-import { cloudLanePower, cloudLanePowerText, cloudLaneStatusModel, type CloudLanePower } from "./cloudLaneStatus";
+import { cloudLanePower, cloudLaneStatusModel, type CloudLanePower } from "./cloudLaneStatus";
 import { useLaneSetupStatusLine } from "../../state/chatLaunchStore";
-import { CLOUD_COMPUTER_UNAVAILABLE_LABEL, CLOUD_MAC_NAME, cloudMachineAllows, cloudMacPhaseOf, type CloudComputerAction } from "../../../shared/cloudMac";
+import { CLOUD_MAC_NAME, cloudMachineAllows, cloudMacPhaseOf, type CloudComputerAction } from "../../../shared/cloudMac";
 import { deleteCloudLaneWithCheck, freeCloudLaneWithConfirm } from "./deleteCloudLane";
 import { canDeleteIdleComputerAnyway, deleteIdleComputerAnyway, heldIdleEntry, heldIdleSentences } from "./cloudIdleHeld";
 import { forgetCloudComputerStatus, useCloudComputerStatus, useOpenOnlyLivePoll } from "./useCloudComputerStatus";
 import { cloudLanePendingPower, holdCloudLanePendingPower, useCloudLanePendingPower } from "./cloudLanePendingPower";
 import { useCloudLaneAwakeWatch } from "./cloudLaneAwakeWatch";
-import { CloudMachineCard, type CloudMachineCardActions } from "./machineCard/CloudMachineCard";
-import { CardItemRole } from "./machineCard/CloudMachineCardParts";
+import { CloudMachineCard, useCardClock, type CloudMachineCardActions } from "./machineCard/CloudMachineCard";
+import { CardItemRole, DuskPill } from "./machineCard/CloudMachineCardParts";
 import { CloudOsGlyph } from "./machineCard/CloudOsBadge";
 import { clearableGbOf, cloudPillStateWord, gbNumber } from "./machineCard/cloudMachineCardModel";
 import "../remoteTargets/cloudBrand.css";
 import "../remoteTargets/connections.css";
-import "./cloudLaneStatus.css";
 import { BRAND } from "../../../shared/brand";
 import { laneDisplayName } from "../../../shared/laneDisplayName";
 
@@ -86,13 +85,12 @@ export function CloudLaneHeaderButton({ laneId, turnRunning, runningKind = "chat
   // While it moves between states, the account's list reads again until it rests (bounded in `useCloudMachines`).
   const settling = power === "waking" || power === "stopping";
   const os = computer.os === "mac" ? "mac" : "linux";
-  const powerText = computer.unavailable && power === "trouble" ? CLOUD_COMPUTER_UNAVAILABLE_LABEL : cloudLanePowerText(power, computer.macPhase, computer.updating);
   const stateWord = cloudPillStateWord({ os, power, macPhase: computer.macPhase ?? null, updating: computer.updating === true, unavailable: computer.unavailable === true });
   const noun = os === "mac" ? CLOUD_MAC_NAME : `${BRAND.CLOUD_NAME} computer`;
   // An amber or red dot: the idle cleanup plans to delete it (red once it kept it after a failed save).
   const alert = idle ? (held ? "crit" : "warn") : undefined;
   const title = [
-    `${noun} · ${powerText}`,
+    `${noun} · ${stateWord}`,
     idle ? (held ? heldIdleSentences(held, Date.now()) : `It will be ${idleCleanupWhen(idle.deletesAt, Date.now())} because it isn't used`) : null,
   ].filter(Boolean).join(". ");
 
@@ -124,23 +122,16 @@ export function CloudLaneHeaderButton({ laneId, turnRunning, runningKind = "chat
 
   return (
     <>
-      <button
-        {...menu.triggerProps}
-        type="button"
-        className="adecm-pill"
-        data-power={power}
-        data-alert={alert}
-        aria-label={`${noun} of ${name}: ${powerText}${idle ? ". Needs a look" : ""}`}
+      <DuskPill
+        buttonProps={menu.triggerProps}
+        glyph={<CloudOsGlyph os={os} size={13} />}
+        os={os === "mac" ? "Mac" : "Linux"}
+        stateWord={stateWord}
+        power={power}
+        alert={alert}
+        label={`${noun} of ${name}: ${stateWord}${idle ? ". Needs a look" : ""}`}
         title={title}
-      >
-        <span className="adecm-pill-os" aria-hidden="true"><CloudOsGlyph os={os} size={13} /></span>
-        <span className="adecm-pill-label">
-          {os === "mac" ? "Mac" : "Linux"}
-          <span aria-hidden="true">·</span>
-          {stateWord}
-        </span>
-        <i className="adecm-pill-dot" aria-hidden="true" />
-      </button>
+      />
       {menu.open ? (
         <CloudLaneStatusMenu
           menu={menu}
@@ -222,7 +213,7 @@ function SessionWakeFailureToast({ name }: { name: string }) {
   return null;
 }
 
-/** How often the card's relative times ("Up 42m", "Idle sleep in 2m") move while it is open. */
+/** How often the card's relative times ("Up 42m", "Idle sleep in 2m") move while it is open and visible. */
 const MENU_TICK_MS = 30_000;
 
 /** "3:40 PM": when the price with ads ends, on this computer's clock. */
@@ -262,11 +253,9 @@ function CloudLaneStatusMenu({
   const read = useCloudComputerStatus(computer.instanceId);
   // Open-only live: every 12 s while the window is visible and the computer is on or starting. Never a wake.
   useOpenOnlyLivePoll(read.refresh, power === "awake" || power === "waking");
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), MENU_TICK_MS);
-    return () => window.clearInterval(timer);
-  }, []);
+  const now = useCardClock(MENU_TICK_MS);
+  // The inspector opening or closing changes the card's height: the menu places itself again.
+  const [layoutTurn, setLayoutTurn] = useState(0);
   // A size change or move of this lane: its step now, a way to its steps, and no sleep countdown.
   const jobs = useCloudLaneJobs();
   const job = cloudLaneJobFor(jobs, { instanceId: computer.instanceId, laneId: computer.laneId });
@@ -338,7 +327,7 @@ function CloudLaneStatusMenu({
       zIndex={Z_LAYERS.contextMenu}
       onKeyDown={menu.closeOnEscape}
       // Anything that adds or drops a block: a change of state, the reads answering, the price, a change or setup.
-      remeasureKey={`${power}:${startable ? 1 : 0}${box ? 1 : 0}${read.loading ? 1 : 0}${read.failed ? 1 : 0}${read.status ? 1 : 0}:${model.alerts.length}:${model.restingLines.length}${model.price ? 1 : 0}${model.job ? 1 : 0}${model.setup ? 1 : 0}${idle ? 1 : 0}`}
+      remeasureKey={`${power}:${startable ? 1 : 0}${box ? 1 : 0}${read.loading ? 1 : 0}${read.failed ? 1 : 0}${read.status ? 1 : 0}:${model.alerts.length}:${model.restingLines.length}${model.price ? 1 : 0}${model.job ? 1 : 0}${model.setup ? 1 : 0}${idle ? 1 : 0}:${layoutTurn}`}
     >
       <div ref={menu.menuRef} style={{ display: "contents" }}>
         <CardItemRole.Provider value="menuitem">
@@ -368,6 +357,7 @@ function CloudLaneStatusMenu({
             startable={startable}
             waking={power === "waking"}
             actions={actions}
+            onLayoutChange={() => setLayoutTurn((value) => value + 1)}
           />
         </CardItemRole.Provider>
       </div>
@@ -389,6 +379,8 @@ export async function clearLaneComputerCaches(input: { instanceId: string; box: 
   if (!ok) return;
   try {
     const { freedGb } = await clearCloudLaneCaches({ instanceId: input.instanceId, machine: input.box });
+    // Its disk changed: the next status read (the card's own, after this) must not show the kept copy.
+    forgetCloudComputerStatus(input.instanceId);
     showToast({ tone: "success", title: `Cleared caches on ${input.name}`, message: `Freed ${gbNumber(freedGb)} GB.` });
   } catch (error) {
     showToast({ tone: "error", title: `Couldn't clear caches on ${input.name}`, message: error instanceof Error ? error.message : String(error) });

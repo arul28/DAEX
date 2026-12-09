@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
 import { AppleLogo, ArrowLeft, Broom, Cpu, Desktop, MagnifyingGlass, Stop, Trash } from "@phosphor-icons/react";
-import { CLOUD_COMPUTER_UNAVAILABLE_LABEL, CLOUD_MAC_NAME, cloudMacIdlePriceText, cloudMacPhaseOf, cloudMachineAllows, type CloudComputerAction } from "../../../../shared/cloudMac";
+import { CLOUD_COMPUTER_UNAVAILABLE_LABEL, cloudMacIdlePriceText, cloudMacPhaseOf, cloudMachineAllows, type CloudComputerAction } from "../../../../shared/cloudMac";
+import { laneDisplayName } from "../../../../shared/laneDisplayName";
 import {
   CLOUD_FREE_GITHUB_BANNER_ID,
   CLOUD_FREE_REFUSED_BANNER_ID,
@@ -55,7 +56,7 @@ import { CloudIdleCleanupNotices, idleRowTag } from "./CloudIdleCleanupNotice";
 import { CloudSizes } from "./CloudSizes";
 import { CloudAdsBand } from "./CloudAdsBand";
 import { CloudMachineHeroLive } from "../../cloudLane/machineCard/CloudMachineCard";
-import type { CloudLanePower } from "../../cloudLane/cloudLaneStatus";
+import { cloudLanePower, type CloudLanePower } from "../../cloudLane/cloudLaneStatus";
 import { CloudMacExplainer } from "./CloudMacExplainer";
 import { CloudMacRowNote } from "./CloudMacRowNote";
 import { CloudSignIns } from "./CloudSignIns";
@@ -705,7 +706,7 @@ function LaneTable({
               <span className="adecd-name">
                 {lane.isMac ? <AppleLogo size={15} weight="fill" className="adecd-mac-mark" aria-label="Mac" />
                   : lane.tier ? <CloudSizeIcon tier={lane.tier.id} size={16} /> : <CloudMark size={16} brand />}
-                <span className="adecd-name-text">{lane.name}</span>
+                <span className="adecd-name-text">{laneDisplayName(lane)}</span>
                 {/* One mark at most, so the name keeps its room: the idle cleanup's warning, no lane, then unused, then safe to delete. */}
                 {lane.idle ? <IdleTag lane={lane} now={now} />
                   : lane.noLane ? <span className="kit-tag">No lane</span>
@@ -846,9 +847,14 @@ function jobRowStatus(job: CloudLaneJobSnapshot, account: CloudAccountState | nu
   return row ? { ...row, title: stepLine } : null;
 }
 
-/** A dashboard row's state as the machine card's power. */
-function dashLanePower(state: DashLane["state"]): CloudLanePower {
-  return state === "awake" ? "awake" : state === "asleep" || state === "none" ? "asleep" : state === "failed" ? "trouble" : "waking";
+/** The hero's mark, from the machine the list read: an update reads "Updating…", a stop or a deletion under way is never a wake. */
+function dashLanePower(lane: DashLane): CloudLanePower {
+  const machine = lane.machine;
+  if (lane.state === "updating") return "waking";
+  if (!machine) return lane.state === "awake" ? "awake" : lane.state === "failed" ? "trouble" : "asleep";
+  if (machine.state === "deleting") return "stopping";
+  const macPhase = machine.os === "mac" ? cloudMacPhaseOf(machine.mac, machine.status) : null;
+  return cloudLanePower({ state: machine.state, waking: false, resting: false, online: false, macPhase, unavailable: lane.unavailable != null });
 }
 
 /** What uses a lane's disk, as its computer last measured itself while awake. */
@@ -874,10 +880,10 @@ function LookInside({ lane, now, busy, onBack, onClear }: { lane: DashLane; now:
     backRef.current?.focus();
   }, []);
   return (
-    <div className="adecd-inside" role="region" aria-label={`Inside ${lane.name}`}>
+    <div className="adecd-inside" role="region" aria-label={`Inside ${laneDisplayName(lane)}`}>
       <div className="adecd-inside-top">
         <button ref={backRef} type="button" className="kit-btn kit-btn-ghost" data-size="sm" onClick={onBack}><ArrowLeft size={12} />All lanes</button>
-        <b>{lane.name}</b>
+        <b>{laneDisplayName(lane)}</b>
         <span className="adecd-grow" />
         <span className="adecd-hint">{usage ? `Measured ${formatAgo(usage.measuredAt, now)}` : "Not measured yet"}</span>
         {canClear ? (
@@ -889,19 +895,21 @@ function LookInside({ lane, now, busy, onBack, onClear }: { lane: DashLane; now:
         <CloudMachineHeroLive
           instanceId={lane.instanceId}
           os={lane.isMac ? "mac" : "linux"}
-          power={dashLanePower(lane.state)}
+          power={dashLanePower(lane)}
           macPhase={lane.machine?.os === "mac" ? cloudMacPhaseOf(lane.machine.mac, lane.machine.status) : null}
-          laneName={lane.name}
+          laneName={laneDisplayName(lane)}
           box={lane.machine}
           inspector
+          storage={false}
           updating={lane.state === "updating"}
           unavailable={lane.unavailable != null}
+          deleting={lane.machine?.state === "deleting"}
         />
       ) : null}
       {usage && items.length ? (
         <div className="adecd-inside-body">
           <div className="adecd-citycard adecd-inside-city">
-            <CloudCity items={items} selectedKey={selectedPart} onSelect={setSelectedPart} label={`What uses the disk of ${lane.name}`} compact stars={false} />
+            <CloudCity items={items} selectedKey={selectedPart} onSelect={setSelectedPart} label={`What uses the disk of ${laneDisplayName(lane)}`} compact stars={false} />
           </div>
           <ul className="adecd-parts">
             {usage.items.map((part, index) => (

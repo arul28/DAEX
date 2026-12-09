@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowSquareOut, Check, DeviceMobile, Minus, Stop, Warning } from "@phosphor-icons/react";
+import { ArrowSquareOut, Check, Minus, Stop, Warning } from "@phosphor-icons/react";
 import type { OpenProjectBinding } from "../../../shared/types";
 import {
   CLOUD_PHONE_MAX_MINUTES,
@@ -23,11 +23,11 @@ import {
   useCloudPhoneLive,
 } from "../../state/cloudPhoneLive";
 import { useCloudAccount } from "../../state/cloudAccountStore";
-import { cloudAdsViewOf, cloudPhonePriceWords, cloudPricingOf, cloudRateNumber } from "../../../shared/cloudAdPriceWords";
+import { cloudAdsViewOf, cloudPhonePriceWords, cloudPricingOf } from "../../../shared/cloudAdPriceWords";
 import { cloudUnitWords } from "../../../shared/cloudUnitWords";
 import { InlineErrorNotice } from "../ui/notice/InlineErrorNotice";
-import { requestWorkTool } from "../terminals/workToolRequests";
 import { useOpenOnlyLivePoll } from "../cloudLane/useCloudComputerStatus";
+import { formatUptime } from "../cloudLane/cloudLaneStatus";
 import {
   ActionDock,
   AlertBanner,
@@ -46,12 +46,12 @@ import {
 import { PhoneDeviceGlyph } from "../cloudLane/machineCard/CloudOsBadge";
 import {
   countdownText,
-  creditsPerText,
   PHONE_ABILITY_LABELS,
   PHONE_ABILITY_ORDER,
   phoneAbilityLine,
-  runCostText,
-  spanText,
+  ratePerText,
+  rateStripOf,
+  type RateStripModel,
 } from "../cloudLane/machineCard/cloudMachineCardModel";
 import { HeaderSheet } from "./HeaderSheet";
 import { BRAND } from "../../../shared/brand";
@@ -136,12 +136,20 @@ export function CloudIphoneSheet({
   inUseBy?: string | null;
 }) {
   const live = useCloudPhoneLive();
+  const liveStatus = live.status;
   const panelRef = useRef<HTMLDivElement>(null);
   const up = cloudPhoneIsUp(live);
   const { now, stopAt, warn } = useCloudPhoneIdleCountdown(live, up, true);
   // A mark can show before any read in this window knows the phone (a chat
   // just started it): the sheet reads it once as it opens.
   const [reading, setReading] = useState<SheetRead>({ state: "loading" });
+  // A later read (the live poll's, ↻, another surface's) answered after the opening read failed: that error is old news.
+  const failedOnRef = useRef<typeof liveStatus | undefined>(undefined);
+  useEffect(() => {
+    if (reading.state !== "failed") failedOnRef.current = undefined;
+    else if (failedOnRef.current === undefined) failedOnRef.current = liveStatus;
+    else if (liveStatus && liveStatus !== failedOnRef.current) setReading({ state: "done" });
+  }, [reading.state, liveStatus]);
   const pinRef = useRef(pin);
   pinRef.current = pin;
   const pinKey = pin?.key ?? null;
@@ -231,7 +239,9 @@ function CloudIphoneCard({
       )}
     />
   );
-  const sdkWords = toolchain ? `iOS ${toolchain.sdk.replace(/^iOS\s*/i, "")}` : "iOS 27";
+  // The SDK as the phone reports it; none known yet says nothing.
+  const sdkWords = toolchain ? `iOS ${toolchain.sdk.replace(/^iOS\s*/i, "")}` : null;
+  const specs = [model.label, sdkWords].filter(Boolean).join(" · ");
 
   // Nothing known yet, or it ended: a resting header and what the read says.
   if (!phone || phone.state === "ended") {
@@ -242,10 +252,10 @@ function CloudIphoneCard({
           resting
           badge={<PhoneDeviceGlyph device={device} size={22} />}
           title={`${BRAND.CLOUD_NAME} iPhone`}
-          specs={phone ? `${model.label} · ${sdkWords}` : null}
+          specs={phone ? specs : null}
           lane={inUseBy ? `Used by ${inUseBy}` : null}
           run={null}
-          stateWord={reading.state === "loading" && !phone ? "Reading…" : "Off"}
+          stateWord={!phone && reading.state === "loading" ? "Reading…" : !phone && reading.state === "failed" ? "Unknown" : "Off"}
           stateTone="asleep"
           onClose={onDone}
         />
@@ -254,7 +264,7 @@ function CloudIphoneCard({
           {!phone && reading.state === "done" ? <p className="adecm-muted">The phone is off. A chat that uses ios@cloud starts it.</p> : null}
           {phone ? <p className="adecm-muted">{cloudPhoneEndedWords(phone.endReason, phone)}</p> : null}
           {readFailed}
-          {status ? <PhoneInspector status={status} now={now} words={words} /> : null}
+          {status ? <PhoneInspector status={status} now={now} /> : null}
           {footer}
         </div>
       </div>
@@ -270,7 +280,6 @@ function CloudIphoneCard({
   const pricing = cloudPricingOf(account);
   const livePrice = !starting ? pricing?.phone ?? null : null;
   const view = cloudAdsViewOf(account);
-  const perMinuteMilli = livePrice?.rateMilli ?? words.phoneMilliPerMinute;
   const priceWords = cloudPhonePriceWords(account, words, phone.state === "ready");
   // A person opened its controls: they drive it now (an agent's turn end never stops it then).
   const driving = phone.personAt != null && phone.readyAt != null && phone.personAt >= phone.readyAt;
@@ -288,13 +297,8 @@ function CloudIphoneCard({
       .finally(() => setBusy(null));
   };
 
-  const rate = livePrice
-    ? {
-      rate: livePrice.rateMilli <= 0 ? "Free right now" : creditsPerText(cloudRateNumber(livePrice.rateMilli, words), "min"),
-      struck: view?.available && livePrice.otherRateMilli > livePrice.rateMilli ? cloudRateNumber(livePrice.otherRateMilli, words) : null,
-      note: priceWords?.reason ?? null,
-      reduced: view?.available === true && livePrice.now === "ad" && livePrice.otherRateMilli !== livePrice.rateMilli,
-    }
+  const rate: RateStripModel | null = livePrice
+    ? rateStripOf(livePrice, view, words, "min", priceWords?.reason ?? null)
     : priceWords ? { rate: priceWords.text, struck: null, note: starting ? "Charged once the phone is ready." : priceWords.reason, reduced: false } : null;
 
   const tiles: BentoTile[] = [];
@@ -305,11 +309,11 @@ function CloudIphoneCard({
       value: `~${left} min left`,
       ratio: minutes.included > 0 ? Math.max(0, Math.min(1, left / Math.max(1, minutes.included))) : null,
       tone: left <= 10 ? "crit" : left <= 30 ? "warn" : null,
-      sub: `${words.milli(left * words.phoneMilliPerMinute)} left · ${creditsPerText(cloudRateNumber(words.phoneMilliPerMinute, words), "min")}`,
+      sub: `${words.milli(left * words.phoneMilliPerMinute)} left · ${ratePerText(words.phoneMilliPerMinute, words, "min")}`,
     });
   }
   if (status?.chatUse) {
-    tiles.push({ key: "chat", label: "This chat", value: `${spanText(status.chatUse.seconds * 1_000)} in this chat`, sub: status.chatUse.phones === 1 ? "1 phone" : `${status.chatUse.phones} phones` });
+    tiles.push({ key: "chat", label: "This chat", value: `${formatUptime(status.chatUse.seconds * 1_000)} in this chat`, sub: status.chatUse.phones === 1 ? "1 phone" : `${status.chatUse.phones} phones` });
   } else if (minutes) {
     tiles.push({ key: "period", label: "This period", value: `${minutes.used} min used`, sub: `${minutes.included} min with your credits` });
   }
@@ -321,11 +325,11 @@ function CloudIphoneCard({
         resting={false}
         badge={<PhoneDeviceGlyph device={device} size={22} />}
         title={`${BRAND.CLOUD_NAME} iPhone`}
-        specs={`${model.label} · ${sdkWords}`}
+        specs={specs}
         lane={inUseBy ? `In use by ${inUseBy}` : "One phone for the account"}
         run={starting
           ? (phone.queueUntil ? "Waiting for a free phone" : "Starting · ready in under a minute")
-          : [driving ? "You're driving" : null, `Up ${spanText(sessionMs)}`].filter(Boolean).join(" · ")}
+          : [driving ? "You're driving" : null, `Up ${formatUptime(sessionMs)}`].filter(Boolean).join(" · ")}
         runLamps={driving ? 1 : 0}
         stateWord={starting ? "Starting…" : stoppingSoon ? "Stopping soon" : "On"}
         stateTone={starting ? "waking" : stoppingSoon ? "warn" : "awake"}
@@ -345,9 +349,8 @@ function CloudIphoneCard({
         {!starting ? (
           <div className="adecm-bars">
             <div className="adecm-bar" data-tone={phone.stopNotice ? "warn" : undefined} title={`A phone runs ${CLOUD_PHONE_MAX_MINUTES / 60} hours at most; a new one starts after (its workspace stays).`}>
-              <div className="adecm-bar-top"><b className="kit-num" data-face="ui">Session {spanText(sessionMs)} / {CLOUD_PHONE_MAX_MINUTES / 60}h max</b></div>
+              <div className="adecm-bar-top"><b className="kit-num" data-face="ui">Session {formatUptime(sessionMs)} / {CLOUD_PHONE_MAX_MINUTES / 60}h max</b></div>
               <Meter ratio={Math.min(1, sessionMs / maxMs)} tone={phone.stopNotice ? "warn" : null} />
-              <small className="kit-num" data-face="ui">{runCostText((sessionMs / 60_000) * perMinuteMilli, words)}</small>
             </div>
             <div className="adecm-bar" data-tone={warn ? "warn" : undefined} title={`It stops after ${cloudPhoneIdleMinutesOf(phone)} minutes with no command or input.`}>
               <div className="adecm-bar-top">
@@ -368,17 +371,8 @@ function CloudIphoneCard({
         {error ? (
           <InlineErrorNotice id="cloud_iphone.top_bar" message={error} report={error === ALREADY_STOPPED ? false : undefined} onDismiss={() => setError(null)} />
         ) : null}
-        {status ? <PhoneInspector status={status} now={now} words={words} /> : null}
+        {status ? <PhoneInspector status={status} now={now} /> : null}
         <ActionDock>
-          <CardButton
-            variant="primary"
-            onClick={() => {
-              onDone();
-              requestWorkTool("ios");
-            }}
-          >
-            <DeviceMobile size={13} aria-hidden="true" />Open simulator
-          </CardButton>
           <CardButton tone="danger" disabled={busy != null} onClick={() => act("stop")}>
             <Stop size={12} weight="fill" aria-hidden="true" />{busy === "stop" ? "Stopping…" : "Stop phone"}
           </CardButton>
@@ -390,7 +384,7 @@ function CloudIphoneCard({
 }
 
 /** The simulator inspector: the capability matrix, missing build tools, recent runs and the phone's id. */
-function PhoneInspector({ status, now, words }: { status: CloudPhoneStatusView; now: number; words: ReturnType<typeof cloudUnitWords> }) {
+function PhoneInspector({ status, now }: { status: CloudPhoneStatusView; now: number }) {
   const abilities = status.abilities ?? null;
   const toolchain = status.toolchains?.[0] ?? null;
   const recent = (status.recent ?? []).slice(0, 8);
@@ -429,8 +423,8 @@ function PhoneInspector({ status, now, words }: { status: CloudPhoneStatusView; 
             {recent.map((use, index) => (
               <li key={use.id ?? `${use.startedAt}:${index}`}>
                 <span>{CLOUD_PHONE_MODELS[cloudPhoneDeviceOf(use.device)].label} · {formatAgo(use.startedAt, now)}</span>
+                {/* Minutes, as the server counts them: what a run cost depends on the price it ran at, which the server doesn't list. */}
                 <span className="kit-num" data-face="ui">{use.endedAt == null ? `${use.minutes} min · running` : `${use.minutes} min`}</span>
-                <span className="kit-num" data-face="ui">{words.milli(use.minutes * words.phoneMilliPerMinute)}</span>
               </li>
             ))}
           </ul>

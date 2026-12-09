@@ -65,7 +65,7 @@ export function PenguinBadge({ size = 36, title }: { size?: number; title?: stri
 }
 
 /** The penguin as a solid shape for 12–16px: body in `currentColor`, a white belly, gold beak and feet. */
-export function PenguinGlyph({ size = 14 }: { size?: number }) {
+function PenguinGlyph({ size = 14 }: { size?: number }) {
   return (
     <svg width={size} height={size} viewBox="0 0 32 32" aria-hidden="true" focusable="false" style={{ display: "block", flexShrink: 0 }}>
       <rect x="8.6" y="26" width="6.6" height="3.6" rx="1.8" fill="#ffc35c" />

@@ -18,7 +18,6 @@ import { cloudMachineAllows, cloudMacOfferOf } from "../../../shared/cloudMac";
 import { freeCloudLaneWithConfirm } from "./deleteCloudLane";
 import { canDeleteIdleComputerAnyway, deleteIdleComputerAnyway, heldIdleEntry, heldIdleSentences } from "./cloudIdleHeld";
 import "./cloudLane.css";
-import "./cloudLaneStatus.css";
 import { BRAND } from "../../../shared/brand";
 
 /**
@@ -95,6 +94,7 @@ export function CloudLaneComputerPanel({
         instanceId={computer.instanceId}
         os={mac ? "mac" : "linux"}
         power={computer.state === "deleting" ? "stopping" : power}
+        deleting={computer.state === "deleting"}
         macPhase={computer.macPhase ?? null}
         laneName={laneName}
         inspector

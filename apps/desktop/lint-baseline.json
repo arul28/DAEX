@@ -940,9 +940,6 @@
     "apps/desktop/src/renderer/components/settings/SyncDevicesSection.tsx": {
       "ade-ui/no-pin-object-effect-dep": 1
     },
-    "apps/desktop/src/renderer/components/settings/cloudDashboard/CloudDashboard.tsx": {
-      "ade-ui/no-raw-lane-name": 2
-    },
     "apps/desktop/src/renderer/components/settings/cloudDashboard/CloudFreeUpSpace.tsx": {
       "ade-ui/no-raw-lane-name": 1
     },

@@ -804,7 +804,7 @@ export function ManageLaneDialog({
               <CloudLaneComputerPanel
                 pin={runtimePin}
                 laneId={singleLane.id}
-                laneName={singleLane.name}
+                laneName={laneDisplayName(singleLane)}
                 onClose={() => onOpenChange(false)}
                 onDelete={() => setActiveTab("delete")}
               />

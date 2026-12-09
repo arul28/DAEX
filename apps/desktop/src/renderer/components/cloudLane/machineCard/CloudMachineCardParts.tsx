@@ -1,8 +1,10 @@
-import { createContext, useContext, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useRef, useState, type ButtonHTMLAttributes, type MutableRefObject, type ReactNode, type Ref } from "react";
 import { ArrowClockwise, ArrowSquareOut, CaretRight, Check, Copy, X } from "@phosphor-icons/react";
+import { BRAND } from "../../../../shared/brand";
 import { copyTextToClipboard } from "../../../lib/launchPromptClipboard";
 import { Banner, type NoticeAction } from "../../ui/notice";
 import type { NoticeTone } from "../../ui/notice/noticeTones";
+import type { CloudLanePower } from "../cloudLaneStatus";
 import type { CardTone, DiskSegment, TelemetryGauge } from "./cloudMachineCardModel";
 import { gbNumber } from "./cloudMachineCardModel";
 import "./cloudMachineCard.css";
@@ -32,7 +34,7 @@ export function CardButton({ tone, variant = "plain", className, ...props }: But
   );
 }
 
-export type DuskVariant = "linux" | "mac" | "iphone";
+type DuskVariant = "linux" | "mac" | "iphone";
 
 /**
  * The card's header: an OS-specific Dusk backdrop (twilight violet for
@@ -53,7 +55,6 @@ export function DuskHeader({
   stateTone,
   onRefresh,
   refreshing,
-  extra,
   onClose,
 }: {
   variant: DuskVariant;
@@ -66,11 +67,10 @@ export function DuskHeader({
   /** Lit windows: one per agent at work (at most 4 drawn). */
   runLamps?: number;
   stateWord: string;
-  /** awake | asleep | waking | stopping | trouble. */
-  stateTone: string;
+  /** The dot's colour: the machine's power, or `warn` (an iPhone stopping soon). */
+  stateTone: CloudLanePower | "warn";
   onRefresh?: () => void;
   refreshing?: boolean;
-  extra?: ReactNode;
   /** A sheet's own close (an anchored menu closes on Escape and outside clicks). */
   onClose?: () => void;
 }) {
@@ -90,7 +90,8 @@ export function DuskHeader({
             {stateWord}
           </span>
           {onRefresh ? (
-            <CardButton variant="quiet" className="adecm-refresh" aria-label="Read its status again" title="Read its status again" onClick={onRefresh} disabled={refreshing}>
+            // Never disabled while it reads: a disabled button drops the keyboard focus out of the popover.
+            <CardButton variant="quiet" className="adecm-refresh" aria-label="Read its status again" title="Read its status again" aria-busy={refreshing || undefined} onClick={refreshing ? undefined : onRefresh}>
               <ArrowClockwise size={11} weight="bold" aria-hidden="true" data-busy={refreshing || undefined} />
             </CardButton>
           ) : null}
@@ -111,13 +112,12 @@ export function DuskHeader({
           {run ? <span>{run}</span> : null}
         </div>
       ) : null}
-      {extra}
     </div>
   );
 }
 
 /** A static sparkline of the last hour (0..max), drawn once per read. */
-export function Sparkline({ values, max = 100, tone }: { values: readonly number[]; max?: number; tone: CardTone }) {
+function Sparkline({ values, max = 100, tone }: { values: readonly number[]; max?: number; tone: CardTone }) {
   if (values.length < 2) return null;
   const w = 64;
   const h = 18;
@@ -142,7 +142,7 @@ export function Meter({ ratio, tone, tick }: { ratio: number; tone: CardTone; ti
 }
 
 /** What uses the disk, as segments of one bar (the rest is free). Each part says its size on hover. */
-export function DiskBar({ segments, tone }: { segments: readonly DiskSegment[]; tone: CardTone }) {
+function DiskBar({ segments, tone }: { segments: readonly DiskSegment[]; tone: CardTone }) {
   return (
     <span className="adecm-meter adecm-disk" data-tone={tone ?? undefined} role="img" aria-label={segments.map((part) => `${part.label} ${gbNumber(part.gb)} GB`).join(", ")}>
       {segments.map((part, index) => (
@@ -209,7 +209,7 @@ export function RateStrip({
         {struck ? <s className="kit-num" data-face="ui" title="The other price">{struck}</s> : null}
         <span className="adecm-grow" />
         {onManageAds ? (
-          <CardButton variant="link" onClick={onManageAds} aria-label="Manage ads in Settings, DAEX Cloud">
+          <CardButton variant="link" onClick={onManageAds} aria-label={`Manage ads in Settings, ${BRAND.CLOUD_NAME}`}>
             Manage ads <ArrowSquareOut size={10} weight="bold" aria-hidden="true" />
           </CardButton>
         ) : null}
@@ -245,21 +245,32 @@ const ALERT_TONE: Record<"warn" | "crit" | "info" | "ok", NoticeTone> = { warn: 
  * inline. Rendered through the shared inline `Banner` (docs/design/notices.md).
  */
 export function AlertBanner({ id, tone, icon, title, detail, actions }: { id: string; tone: "warn" | "crit" | "info" | "ok"; icon: ReactNode; title: string; detail?: string | null; actions?: NoticeAction[] }) {
+  // Inside the header's menu the banner's buttons are menu items too, so the menu's keys reach Keep and Delete anyway.
+  const role = useContext(CardItemRole);
+  const shown = actions?.length ? (role ? actions.map((action) => ({ ...action, role })) : actions) : undefined;
   return (
     <Banner
       layout="inline"
       announce={tone === "crit"}
-      model={{ id, tone: ALERT_TONE[tone], icon, title, detail: detail ?? undefined, actions: actions?.length ? actions : undefined, report: false }}
+      model={{ id, tone: ALERT_TONE[tone], icon, title, detail: detail ?? undefined, actions: shown, report: false }}
     />
   );
 }
 
-/** The power-user drawer: closed by default, one toggle. */
-export function Inspector({ label, children }: { label: string; children: ReactNode }) {
+/** The power-user drawer: closed by default, one toggle. `onToggle`: the card grew or shrank (an anchored menu places itself again). */
+export function Inspector({ label, children, onToggle }: { label: string; children: ReactNode; onToggle?: (open: boolean) => void }) {
   const [open, setOpen] = useState(false);
   return (
     <div className="adecm-inspector" data-open={open || undefined}>
-      <CardButton variant="quiet" className="adecm-inspector-toggle" aria-expanded={open} onClick={() => setOpen((value) => !value)}>
+      <CardButton
+        variant="quiet"
+        className="adecm-inspector-toggle"
+        aria-expanded={open}
+        onClick={() => {
+          setOpen(!open);
+          onToggle?.(!open);
+        }}
+      >
         <CaretRight size={10} weight="bold" aria-hidden="true" data-open={open || undefined} />
         {label}
       </CardButton>
@@ -324,5 +335,87 @@ export function CardFooter({ left, right }: { left: ReactNode; right?: ReactNode
       <span className="adecm-grow" />
       {right}
     </div>
+  );
+}
+
+/** Below this width the pane's header shows the pill as its OS mark and dot. */
+const PILL_COMPACT_BELOW_PX = 560;
+
+/**
+ * Compact while the pane around the pill is narrow (a chat pane in a split,
+ * not only a narrow window): one resize observer on the nearest wide
+ * ancestor. No timer, no read: it fires only when that pane resizes.
+ */
+function useCompactPill() {
+  const ref = useRef<HTMLButtonElement | null>(null);
+  const [compact, setCompact] = useState(false);
+  useEffect(() => {
+    const pill = ref.current;
+    if (!pill || typeof ResizeObserver === "undefined") return undefined;
+    // The pane is the first ancestor much wider than the header's own button cluster.
+    let pane: HTMLElement | null = pill.parentElement;
+    for (let depth = 0; pane && depth < 8 && pane.offsetWidth < pill.offsetWidth * 4; depth += 1) pane = pane.parentElement;
+    if (!pane) return undefined;
+    const observer = new ResizeObserver(([entry]) => setCompact((entry?.contentRect.width ?? Infinity) < PILL_COMPACT_BELOW_PX));
+    observer.observe(pane);
+    return () => observer.disconnect();
+  }, []);
+  return { ref, compact };
+}
+
+/**
+ * The Dusk status pill: "Linux · Awake", "Mac · On", "iPhone · On" with the
+ * OS mark and a state dot (amber or red while something needs a look), only
+ * the mark and the dot in a narrow pane. `buttonProps`: the trigger's own
+ * (an anchored menu's or a sheet's).
+ */
+export function DuskPill({
+  glyph,
+  os,
+  stateWord,
+  power,
+  alert,
+  size,
+  buttonProps,
+  label,
+  title,
+}: {
+  glyph: ReactNode;
+  os: string;
+  stateWord: string;
+  power: CloudLanePower | "warn";
+  alert?: "warn" | "crit";
+  size?: "bar";
+  buttonProps: ButtonHTMLAttributes<HTMLButtonElement> & { ref?: Ref<HTMLButtonElement> };
+  label: string;
+  title: string;
+}) {
+  const { ref: compactRef, compact } = useCompactPill();
+  const { ref: triggerRef, ...rest } = buttonProps;
+  return (
+    <button
+      {...rest}
+      ref={(node) => {
+        compactRef.current = node;
+        if (typeof triggerRef === "function") triggerRef(node);
+        else if (triggerRef && typeof triggerRef === "object") (triggerRef as MutableRefObject<HTMLButtonElement | null>).current = node;
+      }}
+      type="button"
+      className="adecm-pill"
+      data-power={power}
+      data-alert={alert}
+      data-size={size}
+      data-compact={compact || undefined}
+      aria-label={label}
+      title={title}
+    >
+      <span className="adecm-pill-os" aria-hidden="true">{glyph}</span>
+      <span className="adecm-pill-label">
+        {os}
+        <span aria-hidden="true">·</span>
+        {stateWord}
+      </span>
+      <i className="adecm-pill-dot" aria-hidden="true" />
+    </button>
   );
 }

@@ -11,6 +11,7 @@ import { useTabCopyPin } from "../../state/repositoryScope";
 import { BRAND } from "../../../shared/brand";
 import { CloudIphoneSheet, useCloudIphoneSheetAnchor } from "./CloudIphoneSheet";
 import { PhoneDeviceGlyph } from "../cloudLane/machineCard/CloudOsBadge";
+import { DuskPill } from "../cloudLane/machineCard/CloudMachineCardParts";
 import { cloudPhoneDeviceOf } from "../../../shared/cloudPhone";
 import "../cloudLane/machineCard/cloudMachineCard.css";
 
@@ -49,32 +50,28 @@ export function CloudIphoneTopBarButton({ enabled }: { enabled: boolean }) {
   const phone = live.status?.phone ?? null;
   const stoppingSoon = warn || phone?.stopNotice != null;
   const stateWord = starting ? "Starting…" : stoppingSoon ? "Stopping soon" : "On";
+  const triggerProps = {
+    ref: sheet.buttonRef,
+    "aria-haspopup": "dialog" as const,
+    "aria-expanded": sheet.open,
+    "data-cloud-iphone-button": "",
+    "data-state": starting ? "starting" : warn ? "warn" : "on",
+    style: { WebkitAppRegion: "no-drag" } as React.CSSProperties,
+    onClick: sheet.toggle,
+  };
   return (
     <>
-      <button
-        ref={sheet.buttonRef}
-        type="button"
-        aria-label={`${BRAND.CLOUD_NAME} iPhone: ${stateWord}`}
-        aria-haspopup="dialog"
-        aria-expanded={sheet.open}
+      <DuskPill
+        buttonProps={triggerProps}
+        glyph={<PhoneDeviceGlyph device={cloudPhoneDeviceOf(phone?.device)} size={13} />}
+        os="iPhone"
+        stateWord={stateWord}
+        power={starting ? "waking" : "awake"}
+        alert={stoppingSoon ? "warn" : undefined}
+        size="bar"
+        label={`${BRAND.CLOUD_NAME} iPhone: ${stateWord}`}
         title={title}
-        data-cloud-iphone-button=""
-        data-state={starting ? "starting" : warn ? "warn" : "on"}
-        className="adecm-pill"
-        data-size="bar"
-        data-power={starting ? "waking" : "awake"}
-        data-alert={stoppingSoon ? "warn" : undefined}
-        style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
-        onClick={sheet.toggle}
-      >
-        <span className="adecm-pill-os" aria-hidden="true"><PhoneDeviceGlyph device={cloudPhoneDeviceOf(phone?.device)} size={13} /></span>
-        <span className="adecm-pill-label">
-          iPhone
-          <span aria-hidden="true">·</span>
-          {stateWord}
-        </span>
-        <i className="adecm-pill-dot" aria-hidden="true" />
-      </button>
+      />
       {sheet.pos ? <CloudIphoneSheet pos={sheet.pos} pin={pin} onClose={sheet.close} /> : null}
     </>
   );
