@@ -132,6 +132,7 @@ export function ProviderAccountsPanel({
   provider,
   providerLabel,
   signIn = null,
+  signInAnchorRef = null,
   where = null,
   onAddOpened = null,
   focusInstanceId = null,
@@ -141,6 +142,8 @@ export function ProviderAccountsPanel({
   providerLabel: string;
   /** The provider's own sign-in on the page's machine. Never folded: it can hold an open sheet. */
   signIn?: React.ReactNode;
+  /** Where the page's "Sign in" goes: the empty default account's card while it stands in for `signIn`. */
+  signInAnchorRef?: React.MutableRefObject<HTMLElement | null> | null;
   /** The computers each account is on. */
   where?: AccountsWhere | null;
   /** Set when the link here asks to add an account: the sheet opens once, then this runs. */
@@ -524,13 +527,18 @@ export function ProviderAccountsPanel({
     });
   };
 
+  // An empty default account's card has its own Sign in, for the same
+  // account: the page's sign-in row would only say it twice.
+  const defaultCard = instances.find((instance) => instance.isDefault);
+  const lead = defaultCard && !providerInstanceHasAccount(defaultCard) ? null : signIn;
+
   return (
     <>
       <ProviderPanel
         title="Accounts"
         count={where ? countedAccounts(where.accounts).length : loginCount}
         bodyStyle={{ gap: 12 }}
-        lead={signIn}
+        lead={lead}
         actions={
           <>
             {where ? <AskComputersButton where={where} /> : null}
@@ -646,6 +654,7 @@ export function ProviderAccountsPanel({
                 cardRef={(node) => {
                   if (node) cardRefs.current.set(instance.id, node);
                   else cardRefs.current.delete(instance.id);
+                  if (signInAnchorRef && lead === null && instance.id === defaultCard?.id) signInAnchorRef.current = node;
                 }}
                 highlighted={highlightedInstanceId === instance.id}
                 compactionControl={instances.length > 1 ? <CompactionSettings provider={provider} account value={instance.compaction} onChange={async (compaction) => { await window.ade.providerInstances.setSettings({ provider, instanceId: instance.id, settings: { compaction } }, pin); await reload(); }} /> : null}

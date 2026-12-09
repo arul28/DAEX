@@ -287,7 +287,7 @@ function buildCommandFamilyVerbs(): ReadonlyMap<string, ReadonlySet<string>> {
   add(["proxy"], words("ensure-running login logout show sign-in sign-out start status stop"));
   add(["providers", "provider"], words("status opencode sign-in sign-in-code sign-in-status actions accounts account"));
   add(["providers accounts", "providers account", "provider accounts", "provider account"], words(`
-    add create default delete forget list login login-command ls new refresh remove rename rm set-default use`));
+    add create default delete forget list login login-command ls new refresh remove remove-login rename restore-login rm set-default use use-again`));
   add(["settings"], words("find search where pr-transcript-gists transcript-gists gist-transcripts actions action"));
   add(["operations"], words("log logs show status wait"));
   add(["actions"], words("call describe direct list ls run schema show status tool wait"));

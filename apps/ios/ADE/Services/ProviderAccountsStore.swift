@@ -434,6 +434,8 @@ final class ProviderAccountsStore: ObservableObject {
 
   let provider: ProviderAccountProvider
   private let client: ProviderAccountsClient?
+  /// Fixture screens show every action a current host offers.
+  private var fixture = false
 
   init(provider: ProviderAccountProvider, host: ProviderAccountsHost?) {
     self.provider = provider
@@ -448,6 +450,7 @@ final class ProviderAccountsStore: ObservableObject {
     self.accounts = accounts
     self.settings = settings
     self.loaded = true
+    self.fixture = true
   }
   #endif
 
@@ -476,7 +479,7 @@ final class ProviderAccountsStore: ObservableObject {
   }
 
   /// The machine knows "Remove login" (an older DAEX does not).
-  var canRemoveOwnLogin: Bool { client?.supports("providerAccounts.removeOwnLogin") ?? false }
+  var canRemoveOwnLogin: Bool { client?.supports("providerAccounts.removeOwnLogin") ?? fixture }
 
   @discardableResult
   func removeOwnLogin(_ account: ProviderAccount) async -> Bool {

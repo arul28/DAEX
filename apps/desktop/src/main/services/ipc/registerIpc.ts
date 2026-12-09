@@ -7995,11 +7995,17 @@ export function registerIpc({
 
   handle(IPC.providerInstancesRemoveOwnLogin, async (_event, arg: unknown): Promise<ProviderInstanceRemoveOwnLoginResult> => {
     const input = providerInstanceArgs(arg);
-    return await getMachineProviderInstanceStore().removeOwnLogin({ provider: providerInstanceProvider(input.provider), email: input.email });
+    const provider = providerInstanceProvider(input.provider);
+    const result = await getMachineProviderInstanceStore().removeOwnLogin({ provider, email: input.email });
+    captureProviderAccount("own_login_removed", "completed", provider);
+    return result;
   });
 
   handle(IPC.providerInstancesRestoreOwnLogin, async (_event, arg: unknown): Promise<ProviderInstance[]> => {
-    return await getMachineProviderInstanceStore().restoreOwnLogin({ provider: providerInstanceProvider(providerInstanceArgs(arg).provider) });
+    const provider = providerInstanceProvider(providerInstanceArgs(arg).provider);
+    const instances = await getMachineProviderInstanceStore().restoreOwnLogin({ provider });
+    captureProviderAccount("own_login_restored", "completed", provider);
+    return instances;
   });
 
   handle(IPC.providerInstancesLoginStart, async (_event, arg: unknown): Promise<ProviderLoginStatus> => {

@@ -730,6 +730,9 @@ describe("providerInstanceStore", () => {
     expect(store.removedAccount("claude", "claude")?.label).toBe("this computer's own login");
     store.setLoginBroken(mine.id, false);
     expect(() => store.setDefault("claude")).toThrow(/Use again/);
+    // Signing in or out there would replace or end the coworker's login.
+    expect(() => store.loginCommand("claude")).toThrow(/Use again/);
+    expect(() => store.logoutCommand("claude")).toThrow(/Use again/);
     expect(store.getProviderSettings("claude").ownLoginRemoved).toBe(true);
     expect(store.isOwnLoginRemoved("claude", { email: "coworker@example.com" })).toBe(true);
     expect(store.isOwnLoginRemoved("codex", { email: "coworker@example.com" })).toBe(false);
@@ -755,8 +758,9 @@ describe("providerInstanceStore", () => {
   });
 
   it("removes the machine's own login when it is the only account, and chats there ask for a new sign-in instead", async () => {
+    let baseLogin: { email?: string } = { email: "coworker@example.com" };
     const { store } = makeStore({
-      readAccount: async (_provider, configHome) => (configHome.includes("provider-homes") ? {} : { email: "coworker@example.com" }),
+      readAccount: async (_provider, configHome) => (configHome.includes("provider-homes") ? {} : baseLogin),
     });
     await store.refreshAccounts("claude");
     const { defaultId } = await store.removeOwnLogin({ provider: "claude", email: "coworker@example.com" });
@@ -766,5 +770,23 @@ describe("providerInstanceStore", () => {
     expect(store.list("claude")).toEqual([expect.objectContaining({ id: defaultId, isDefault: true, signedIn: false })]);
     expect(store.resolve("claude", "claude")).toMatchObject({ fellBack: true, instance: { id: defaultId } });
     expect(store.resolve("claude", undefined).instance.configHome).not.toBe(store.get("claude")?.configHome);
+
+    // Another login there, made the default, the stand-in removed, then the
+    // coworker signs in again: the default never falls back onto the removed login.
+    baseLogin = { email: "other@example.com" };
+    await store.refreshAccounts("claude");
+    store.setDefault("claude");
+    store.remove(defaultId);
+    expect(store.list("claude").map((instance) => instance.id)).toEqual(["claude"]);
+    baseLogin = { email: "coworker@example.com" };
+    await store.refreshAccounts("claude");
+    const standIn = store.getDefault("claude");
+    expect(standIn.id).not.toBe("claude");
+    expect(store.resolve("claude", undefined).instance.configHome).toBe(standIn.configHome);
+
+    // "Use again" keeps a stand-in that holds a sign-in whose email isn't read yet.
+    fs.writeFileSync(path.join(standIn.configHome, ".credentials.json"), "{}");
+    await store.restoreOwnLogin({ provider: "claude" });
+    expect(store.get(standIn.id)?.configHome).toBe(standIn.configHome);
   });
 });

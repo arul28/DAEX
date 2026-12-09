@@ -338,6 +338,8 @@ ade tools ensure --text                           # fetch the pinned tools this 
 ade tools ensure --all --text                     # fetch every tool this build pins (well over 1 GB)
 ade tools ensure codex --text                     # one tool; an unknown name is a usage error listing the pinned set
 ade tools gc --dry-run --text                     # drop cached versions this build no longer pins (keeps the newest superseded one)
+ade providers accounts remove-login --provider claude --email them@example.com --text  # someone else's login on this computer: hidden, never used, still signed in
+ade providers accounts use-again --provider claude --text   # undo remove-login
 ade providers opencode accounts list --text       # OpenCode logins saved on this machine
 ade providers opencode accounts activate --id <id> --text
 ade providers opencode accounts rename --id <id> --label Work --text
