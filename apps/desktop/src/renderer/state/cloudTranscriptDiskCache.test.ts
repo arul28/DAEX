@@ -358,6 +358,10 @@ describe("cloudTranscriptDiskCache", () => {
   });
 
   it("degrades gracefully when IndexedDB is unavailable or throws QuotaExceededError", async () => {
+    // Each step loads a fresh module but swaps one global indexedDB. With real
+    // timers, an earlier step's retry timer could fire after the swap and use
+    // up step 4's one-time failure. Only the explicit flushes write here.
+    vi.useFakeTimers();
     // 1. IndexedDB completely absent (Node/hardened browser): hot mirror still works.
     vi.stubGlobal("indexedDB", undefined);
     const noIdb = await freshWindow("user-a");
