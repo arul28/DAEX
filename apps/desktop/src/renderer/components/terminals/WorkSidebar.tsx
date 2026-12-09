@@ -476,6 +476,8 @@ export function WorkSidebar({
     effectiveTool,
   });
   const heldTool = handoff.heldTool;
+  // A quiet touch on a busy agent's device holds it without telling the agent.
+  const heldUntold = !handoff.told && handoff.heldWhileWorking;
   const { askAgent } = handoff;
   const deviceChoice = useMemo(() => ({
     machines: toolMachines.machines,
@@ -513,13 +515,13 @@ export function WorkSidebar({
       const agentNow = Boolean(act?.running);
       const held = heldTool === tool;
       let line = status.line;
-      if (held) line = "You took over; the agent waits";
+      if (held) line = heldUntold ? "You're using it; the agent may too" : "You took over; the agent waits";
       else if (agentNow && act) line = agentActivityLine(act);
       next ??= { ...laneStatuses };
       next[tool] = { line, live: status.running || agentNow || held, errorCount: 0, errored: false };
     }
     return next ?? laneStatuses;
-  }, [activityByTool, chosenRemote, heldTool, laneStatuses, remoteProbes, remoteWork]);
+  }, [activityByTool, chosenRemote, heldTool, heldUntold, laneStatuses, remoteProbes, remoteWork]);
 
   // No lane warning: every tool here is this lane's own. Another lane's App
   // Control session is never shown, so there is nothing to warn about.
@@ -740,6 +742,7 @@ export function WorkSidebar({
       pendingMachineKey={openTile.kind ? catalogState.pendingMachineKeys[openTile.kind] ?? null : null}
       canTellAgent={handoff.canTellAgent}
       told={handoff.told}
+      heldWhileWorking={handoff.heldWhileWorking}
       onChooseMachine={catalogState.chooseDeviceMachine}
       onAskMachine={handoff.askMachine}
       // A desktop's Take over is on its own picture: it also holds the agent's input.

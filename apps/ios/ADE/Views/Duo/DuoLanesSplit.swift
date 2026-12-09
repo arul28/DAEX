@@ -74,7 +74,7 @@ extension LanesTabView {
           machines: ProjectCopyMachine.everyLiveCopy(sync: syncService),
           style: .flat,
           query: searchText,
-          canRunLiveActions: canRunLiveActions,
+          canRunLiveActions: canRunLiveActions || hasLiveFleetLaneMachines,
           reloadToken: "\(refreshFeedbackToken)|\(inputs.laneDeletionsKeptIds.joined(separator: ","))",
           onRestored: { await reload(refreshRemote: true) }
         )
@@ -118,7 +118,7 @@ extension LanesTabView {
         quickFilter != .active || machineFilter != .all
       }
       Button {
-        if canRunLiveActions {
+        if canCreateLane {
           addLaneSheetPresented = true
         } else {
           handleBlockedLiveAction()
@@ -126,7 +126,7 @@ extension LanesTabView {
       } label: {
         Image(systemName: "plus")
           .font(.system(size: 18, weight: .medium))
-          .foregroundStyle(canRunLiveActions ? ADEColor.textPrimary : ADEColor.textMuted)
+          .foregroundStyle(canCreateLane ? ADEColor.textPrimary : ADEColor.textMuted)
           .frame(width: 32, height: 44)
           .contentShape(Rectangle())
       }

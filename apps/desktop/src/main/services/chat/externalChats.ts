@@ -83,6 +83,12 @@ const CHILD_WAKE_TOKEN_UNUSED_MS = 30 * 24 * 60 * 60_000;
 /** How stale a read's timestamp may get before the read is persisted. */
 const CHILD_WAKE_TOKEN_TOUCH_MS = 60 * 60_000;
 const childWakeTokens = new Map<string, { token: string; usedAt: number }>();
+/**
+ * Moved-parent wake tokens persisted on the SOURCE machine (`sourceParent:targetSession`
+ * and `foreignTargetParentId` → token), so children finishing after their parent
+ * moved can forward their completion to the parent's new machine/session.
+ */
+const movedParentWakeTokens = new Map<string, { token: string; usedAt: number }>();
 let storePath: string | null = null;
 let loaded = false;
 
@@ -92,6 +98,7 @@ export function configureExternalChatStore(filePath: string | null): void {
   loaded = false;
   externalChats.clear();
   childWakeTokens.clear();
+  movedParentWakeTokens.clear();
 }
 
 function readContext(value: unknown): ExternalChatContext | null {
@@ -113,7 +120,7 @@ function load(): void {
   try {
     const raw = JSON.parse(fs.readFileSync(storePath, "utf8")) as unknown;
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
-    const stored = raw as { chats?: unknown; childWakeTokens?: unknown };
+    const stored = raw as { chats?: unknown; childWakeTokens?: unknown; movedParentWakeTokens?: unknown };
     for (const [id, value] of Object.entries(stored.chats && typeof stored.chats === "object" ? stored.chats : {})) {
       const context = readContext(value);
       if (context) externalChats.set(id, context);
@@ -125,6 +132,17 @@ function load(): void {
       const record = typeof token === "string" ? { token, usedAt: Date.now() } : token as { token?: unknown; usedAt?: unknown };
       if (typeof record?.token === "string" && record.token) {
         childWakeTokens.set(childId, {
+          token: record.token,
+          usedAt: typeof record.usedAt === "number" ? record.usedAt : Date.now(),
+        });
+      }
+    }
+    for (const [key, token] of Object.entries(
+      stored.movedParentWakeTokens && typeof stored.movedParentWakeTokens === "object" ? stored.movedParentWakeTokens : {},
+    )) {
+      const record = token as { token?: unknown; usedAt?: unknown } | null;
+      if (typeof record?.token === "string" && record.token) {
+        movedParentWakeTokens.set(key, {
           token: record.token,
           usedAt: typeof record.usedAt === "number" ? record.usedAt : Date.now(),
         });
@@ -143,6 +161,7 @@ function save(): void {
     writeFileAtomic(storePath, JSON.stringify({
       chats: Object.fromEntries(externalChats),
       childWakeTokens: Object.fromEntries(childWakeTokens),
+      ...(movedParentWakeTokens.size ? { movedParentWakeTokens: Object.fromEntries(movedParentWakeTokens) } : {}),
     }), { mode: 0o600 });
   } catch {
     // Best effort; the in-memory copy still serves this process.
@@ -243,6 +262,79 @@ export function childWakeToken(childSessionId: string): string | null {
   return entry.token;
 }
 
+const movedParentTokenKey = (sourceParentSessionId: string, targetSessionId: string): string =>
+  `move:${sourceParentSessionId.trim()}:${targetSessionId.trim()}`;
+
+/**
+ * Records the wake token the destination confirmed for a moved parent, keyed
+ * by `(sourceParentSessionId, targetSessionId)`. Used when in-flight children
+ * finish after the parent moved to forward their reports to the new session.
+ */
+export function rememberMovedParentWakeToken(
+  sourceParentSessionId: string,
+  targetSessionId: string,
+  token: string,
+): void {
+  const source = sourceParentSessionId.trim();
+  const target = targetSessionId.trim();
+  if (!source || !target || !token) return;
+  load();
+  const at = Date.now();
+  movedParentWakeTokens.set(movedParentTokenKey(source, target), { token, usedAt: at });
+  for (const [key, entry] of movedParentWakeTokens) {
+    if (at - entry.usedAt > CHILD_WAKE_TOKEN_UNUSED_MS) movedParentWakeTokens.delete(key);
+  }
+  save();
+}
+
+export function movedParentWakeToken(sourceParentSessionId: string, targetSessionId: string): string | null {
+  load();
+  const entry = movedParentWakeTokens.get(movedParentTokenKey(sourceParentSessionId, targetSessionId));
+  if (!entry) return null;
+  const at = Date.now();
+  if (at - entry.usedAt > CHILD_WAKE_TOKEN_TOUCH_MS) {
+    entry.usedAt = at;
+    save();
+  }
+  return entry.token;
+}
+
+/**
+ * Binds a forwarded remote target (`remote:<targetMachine>:<targetSession>`)
+ * to the wake token that authorizes reports forwarded from this machine.
+ */
+export function rememberForwardedParentWakeToken(foreignTargetParentId: string, token: string): void {
+  const id = foreignTargetParentId.trim();
+  if (!id || !token) return;
+  load();
+  const at = Date.now();
+  movedParentWakeTokens.set(`target:${id}`, { token, usedAt: at });
+  for (const [key, entry] of movedParentWakeTokens) {
+    if (at - entry.usedAt > CHILD_WAKE_TOKEN_UNUSED_MS) movedParentWakeTokens.delete(key);
+  }
+  save();
+}
+
+export function forwardedParentWakeToken(foreignTargetParentId: string): string | null {
+  load();
+  const entry = movedParentWakeTokens.get(`target:${foreignTargetParentId.trim()}`);
+  if (!entry) return null;
+  const at = Date.now();
+  if (at - entry.usedAt > CHILD_WAKE_TOKEN_TOUCH_MS) {
+    entry.usedAt = at;
+    save();
+  }
+  return entry.token;
+}
+
+export type MovedParentGrant = {
+  parentChatSessionId: string;
+  parentProjectRoot: string;
+  sourceMachineKey: string;
+  sourceMachineName: string;
+  wakeToken: string;
+};
+
 /** What delivering one child completion to its parent came to. */
 export type ExternalWakeDeliveryResult =
   | "delivered"
@@ -304,7 +396,7 @@ export function readExternalParentWake(
     ? record.spawnCompletion as Record<string, unknown>
     : null;
   const text = (key: string, max: number): string | null =>
-    typeof record[key] === "string" ? (record[key] as string).slice(0, max) : null;
+    typeof record[key] === "string" ? cutTextAtCodePoint(record[key] as string, max) : null;
   const childSessionId = text("childSessionId", 200);
   const spawnKind = record.spawnKind === "subagent" || record.spawnKind === "peer" ? record.spawnKind : null;
   const status = typeof record.resultStatus === "string" && SPAWN_COMPLETION_STATUSES.has(record.resultStatus)
@@ -314,6 +406,9 @@ export function readExternalParentWake(
   if (completion.childSessionId !== childSessionId) return null;
   const childTitle = text("childTitle", 300) ?? "Subagent";
   const summary = text("summary", 4_000) ?? "";
+  const failureKind = typeof completion.failureKind === "string" && completion.failureKind.trim()
+    ? cutTextAtCodePoint(completion.failureKind.trim(), 64)
+    : null;
   return {
     childSessionId,
     childTitle,
@@ -329,8 +424,13 @@ export function readExternalParentWake(
       status,
       ...(typeof completion.childTurnId === "string" ? { childTurnId: completion.childTurnId.slice(0, 200) } : {}),
       ...(typeof completion.summary === "string" ? { summary: cutTextAtCodePoint(completion.summary, 4_000) } : {}),
+      ...(failureKind ? { failureKind } : {}),
       ...(typeof completion.humanMessageCount === "number" ? { humanMessageCount: completion.humanMessageCount } : {}),
       ...(completion.ctoQuiet === "orphan" ? { ctoQuiet: "orphan" as const } : {}),
+      // Where the child ran, when a forwarding machine names a third one.
+      ...(typeof completion.childMachineName === "string" && completion.childMachineName.trim()
+        ? { childMachineName: cutTextAtCodePoint(completion.childMachineName.trim(), 120) }
+        : {}),
     },
     ...(record.notice === "awaiting_user" ? { notice: "awaiting_user" as const } : {}),
     ...(record.routeQuietly === true ? { routeQuietly: true } : {}),
@@ -355,6 +455,12 @@ export type ExternalParentRouter = {
    * directly, as it would with no router at all.
    */
   queueLocal?(wake: ExternalParentWake): boolean;
+  /**
+   * Destination side of a cross-machine move: authorizes forwarded child
+   * completion wakes carrying `grant.wakeToken` for `grant.parentChatSessionId`.
+   */
+  /** False when the grant was not stored (a field was empty). */
+  recordMovedParentGrant?(grant: MovedParentGrant): boolean;
 };
 
 let router: ExternalParentRouter | null = null;

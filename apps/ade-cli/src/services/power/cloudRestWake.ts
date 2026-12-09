@@ -18,6 +18,27 @@ export const CLOUD_PR_WATCH_REST_WAKE_MS = 10 * 60_000;
  */
 export const CLOUD_MAC_PR_WATCH_REST_WAKE_MS = 30 * 60_000;
 
+/** A resting Linux computer with undelivered remote outbox entries that couldn't be handed to the cloud queue wakes after this wait to retry. */
+export const CLOUD_OUTBOX_REST_WAKE_MS = 5 * 60_000;
+/** The same on a DAEX Cloud Mac, matching its PR-watch cadence so short wakes don't churn Mac sessions. */
+export const CLOUD_MAC_OUTBOX_REST_WAKE_MS = 30 * 60_000;
+
+/**
+ * The rest wake (`restWakeAfterMs`) for undelivered remote child/scout wakes
+ * that could not be handed off to the account's message queue (for example,
+ * a parent on an offline laptop or an older cloud computer).
+ */
+export function outboxRestWakeAfterMs(args: {
+  nextRetryAt: number | null;
+  onMac: boolean;
+  now?: number;
+}): number | null {
+  if (args.nextRetryAt == null) return null;
+  const floorMs = args.onMac ? CLOUD_MAC_OUTBOX_REST_WAKE_MS : CLOUD_OUTBOX_REST_WAKE_MS;
+  const delayMs = Math.max(0, args.nextRetryAt - (args.now ?? Date.now()));
+  return Math.max(floorMs, delayMs);
+}
+
 /**
  * The rest wake (`restWakeAfterMs`) for live PR watches: none when there are
  * none or the account server watches them (it wakes the computer on news),

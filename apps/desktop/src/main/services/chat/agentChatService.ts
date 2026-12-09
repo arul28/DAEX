@@ -34,7 +34,7 @@ import { claudeToolProfileOrNull, noteClaudeCodeInit } from "../ai/claudeCodeIni
 import { waitForClaudeAccountSkillSync } from "../ai/claudeAccountSkillSync";
 import { demoTrackRegistry } from "../demoVideo/demoTrackRegistry";
 import { withImportedTurnBoundaries } from "../../../shared/importedTurnBoundaries";
-import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
+import { foreignCallerSessionId, parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { compareTextInsensitive } from "../../../shared/formatting";
 import {
@@ -241,7 +241,7 @@ import {
 import { createCtoFallbackChainAdopt, type LegacyCtoFallbackPlace } from "./ctoFallbackChainAdopt";
 import { createCtoHistoryReader } from "../cto/ctoHistoryReader";
 import type { BotServiceRegistry } from "../cto/botServices";
-import { createBotAskRelay, parseBotAskChildSessionId, type BotAskOutcome, type BotAskRelay } from "./botAskRelay";
+import { createBotAskRelay, foreignMachineSegment, parseBotAskChildSessionId, type BotAskOutcome, type BotAskRelay } from "./botAskRelay";
 import {
   BOT_ASK_MAX_HOPS,
   BOT_ASK_MAX_TEXT_CHARS,
@@ -528,6 +528,9 @@ import { createChildAncestry, relinkedReportNote, type LiveAncestor } from "./ch
 import {
   externalChatContext,
   getExternalParentRouter,
+  movedParentWakeToken,
+  rememberExternalChat,
+  rememberForwardedParentWakeToken,
   spawnDeliveryKey,
   type ExternalParentWake,
   type ExternalWakeDeliveryResult,
@@ -6980,6 +6983,8 @@ type ManagedChatSession = {
   rerunToken?: symbol | null;
   /** The `sequence` of the last `user_message` committed to the transcript. */
   lastUserMessageSequence?: number;
+  /** The last user message a person wrote (not a scout answer, wake or resume): what a declined card waits on. */
+  lastPersonMessageSequence?: number;
   summaryInFlight: boolean;
   activeAssistantMessageId: string | null;
   lastActivitySignature: string | null;
@@ -17768,6 +17773,24 @@ export function createAgentChatService(args: {
    * (`waitForTurnShownBeforeRuntime`).
    */
   const turnsShownBeforeRuntime = new Map<string, ShownTurnBeforeRuntime>();
+  /**
+   * Sends whose pre-turn async work (`prepareSessionLaunch`, `spendCap`,
+   * `providerLoginGate`, effort moves) is still running before the provider
+   * marks the session active or registers `turnsShownBeforeRuntime`. A second
+   * `messageSession`, `sendMessage`, or `steer` waits on this gate so it joins
+   * or queues behind the first turn instead of racing into `"Turn already active"`.
+   */
+  type PendingTurnStart = {
+    token: symbol;
+    settled: Promise<void>;
+    release: () => void;
+  };
+  type PendingTurnStartHandle = {
+    token: symbol;
+    release: () => void;
+    handedOff: boolean;
+  };
+  const pendingTurnStarts = new Map<string, PendingTurnStart>();
   /** Released Pi workers still holding their chat's session-file lease. */
   const piWorkerExits = createPiWorkerExitTracker({ maxWaitMs: PI_WORKER_EXIT_WAIT_MS });
   /** Interrupt arrived while `ensureCursorSdkRuntime` was still acquiring the SDK worker. */
@@ -27748,6 +27771,53 @@ export function createAgentChatService(args: {
     }
   };
 
+  const hasTurnStartInFlight = (sessionId: string, excludeToken?: symbol): boolean => {
+    if (turnsShownBeforeRuntime.has(sessionId)) return true;
+    const pending = pendingTurnStarts.get(sessionId);
+    return Boolean(pending && pending.token !== excludeToken);
+  };
+
+  const waitForTurnStartInFlight = async (sessionId: string, excludeToken?: symbol): Promise<void> => {
+    for (;;) {
+      const shown = turnsShownBeforeRuntime.get(sessionId);
+      if (shown) {
+        logger.info("agent_chat.send_waits_for_turn_start", { sessionId, turnId: shown.turnId });
+        await shown.settled;
+        continue;
+      }
+      const pending = pendingTurnStarts.get(sessionId);
+      if (pending && pending.token !== excludeToken) {
+        logger.info("agent_chat.send_waits_for_turn_start", { sessionId });
+        await pending.settled;
+        continue;
+      }
+      return;
+    }
+  };
+
+  const claimPendingTurnStartHandle = (sessionId: string): PendingTurnStartHandle => {
+    const token = Symbol("pendingTurnStart");
+    let release!: () => void;
+    const own = new Promise<void>((resolve) => { release = resolve; });
+    // Two sends released by one start can both claim: the later entry then also
+    // waits on the earlier one, so a start still before dispatch stays tracked.
+    const earlier = pendingTurnStarts.get(sessionId);
+    const settled = earlier ? Promise.all([earlier.settled, own]).then(() => undefined) : own;
+    pendingTurnStarts.set(sessionId, { token, settled, release });
+    let released = false;
+    return {
+      token,
+      handedOff: false,
+      release: () => {
+        if (released) return;
+        released = true;
+        const current = pendingTurnStarts.get(sessionId);
+        if (current?.token === token) pendingTurnStarts.delete(sessionId);
+        release();
+      },
+    };
+  };
+
   /**
    * A Stop while a shown turn waits for its process: the turn ends here, at
    * once, and the start that is still running sends nothing when it resolves.
@@ -30545,7 +30615,10 @@ export function createAgentChatService(args: {
 
     const timestamp = nowIso();
     const sequence = ++managed.eventSequence;
-    if (storedEvent.type === "user_message") managed.lastUserMessageSequence = sequence;
+    if (storedEvent.type === "user_message") {
+      managed.lastUserMessageSequence = sequence;
+      if (isPersonAuthoredUserMessage(storedEvent.metadata)) managed.lastPersonMessageSequence = sequence;
+    }
     const storedEnvelope: AgentChatEventEnvelope = {
       sessionId: managed.session.id,
       timestamp,
@@ -59757,18 +59830,22 @@ export function createAgentChatService(args: {
     resumed?: boolean;
     /** Started read-only (`permissionMode "plan"`): a background helper. */
     readOnly?: boolean;
+    /** Display name of the remote machine running this child, when spawned elsewhere. */
+    machineName?: string | null;
   }): void => {
+    const remoteMachine = child.machineName?.trim() || null;
     if (!child.resumed) {
       emitChatEvent(parent, {
         type: "system_notice",
         noticeKind: "info",
         status: "subagent_spawned",
-        message: `Subagent spawned: ${child.label}`,
+        message: remoteMachine ? `Subagent spawned on ${remoteMachine}: ${child.label}` : `Subagent spawned: ${child.label}`,
         detail: {
           spawnedSession: {
             sessionId: child.sessionId,
             laneId: child.laneId,
             title: child.label,
+            ...(remoteMachine ? { machineName: remoteMachine } : {}),
           },
           spawnKind: child.spawnKind,
           ...(child.readOnly ? { readOnly: true } : {}),
@@ -59790,6 +59867,7 @@ export function createAgentChatService(args: {
       agentType: child.provider,
       parentToolUseId: null,
       description: child.label,
+      ...(remoteMachine ? { label: `${child.label} · on ${remoteMachine}`, childMachineName: remoteMachine } : {}),
       background: false,
       taskType: "subagent",
       spawnKind: child.spawnKind,
@@ -60944,42 +61022,143 @@ export function createAgentChatService(args: {
     // What the parent already holds for this child turn: the completion row
     // (a notice or a wake carrying `spawnCompletion`), and for a CTO the wake
     // that carries the report, which is sent before its one-line notice.
-    const parentDeliveryState = (parent: ManagedChatSession): { completion: boolean; ctoWake: boolean } => {
-      let completion = false;
-      let ctoWake = false;
-      for (const envelope of mergeEnvelopeStreams(
-        readTranscriptEnvelopes(parent),
-        eventHistoryBySession.get(parent.session.id) ?? [],
-      )) {
-        const event = envelope.event;
-        const found = event.type === "user_message"
-          ? event.metadata?.spawnCompletion
-          : event.type === "system_notice"
-            ? (event.detail as { spawnCompletion?: AgentChatSpawnCompletion } | undefined)?.spawnCompletion
-            : undefined;
-        if (found?.childSessionId === childSessionId && found.childTurnId === childTurnId) completion = true;
-        const continuation = event.type === "user_message" ? event.metadata?.hostContinuation : undefined;
-        if (
-          continuation?.reason === "cto_child_report"
-          && continuation.childSessionId === childSessionId
-          && continuation.childTurnId === childTurnId
-        ) ctoWake = true;
-        if (completion) break;
-      }
-      return { completion, ctoWake };
+    // Read off the main thread from the transcript's last 2 MB (a CTO's
+    // transcript runs to many MB: a whole synchronous read and parse here froze
+    // the brain, ADE-BRAIN-9K). The rows sought are written by this delivery
+    // and its retries seconds apart, so they sit in the tail.
+    const parentDeliveryState = async (parent: ManagedChatSession): Promise<{ completion: boolean; ctoWake: boolean }> => {
+      const scan = (envelopes: readonly AgentChatEventEnvelope[]): { completion: boolean; ctoWake: boolean } => {
+        let completion = false;
+        let ctoWake = false;
+        for (const envelope of envelopes) {
+          const event = envelope.event;
+          const found = event.type === "user_message"
+            ? event.metadata?.spawnCompletion
+            : event.type === "system_notice"
+              ? (event.detail as { spawnCompletion?: AgentChatSpawnCompletion } | undefined)?.spawnCompletion
+              : undefined;
+          if (found?.childSessionId === childSessionId && found.childTurnId === childTurnId) completion = true;
+          const continuation = event.type === "user_message" ? event.metadata?.hostContinuation : undefined;
+          if (
+            continuation?.reason === "cto_child_report"
+            && continuation.childSessionId === childSessionId
+            && continuation.childTurnId === childTurnId
+          ) ctoWake = true;
+          if (completion) break;
+        }
+        return { completion, ctoWake };
+      };
+      const buffered = (eventHistoryBySession.get(parent.session.id) ?? []).filter((entry) => entry.sessionId === parent.session.id);
+      const found = scan(buffered);
+      if (found.completion) return found;
+      const read = await readTranscriptEnvelopesForSessionIdAsync(parent.session.id).catch((error: unknown) => {
+        logger.warn("agent_chat.parent_delivery_read_failed", { parentSessionId: parent.session.id, error: getErrorMessage(error) });
+        return null;
+      });
+      if (!read) return found;
+      const fromFile = scan(read.envelopes.filter((entry) => entry.sessionId === parent.session.id));
+      return { completion: found.completion || fromFile.completion, ctoWake: found.ctoWake || fromFile.ctoWake };
     };
-    const parentAlreadyHasCompletion = (parent: ManagedChatSession): boolean =>
-      parentDeliveryState(parent).completion;
+    const parentAlreadyHasCompletion = async (parent: ManagedChatSession): Promise<boolean> =>
+      (await parentDeliveryState(parent)).completion;
 
-    // The parent continues on another machine: its transcript here gets the
-    // completion as a notice, and nothing wakes it.
-    const noteCompletionOnMovedAwayParent = (parent: ManagedChatSession): void => {
+    const emitSubagentResultCard = (parent: ManagedChatSession): void => {
+      if (spawnResultCardsPosted.has(deliveryKey)) return;
       emitChatEvent(parent, {
-        type: "system_notice",
-        noticeKind: resultStatus === "failed" ? "warning" : "info",
-        status: "spawn_completed",
-        message: spawnCompletedNoticeMessage(childTitle),
-        detail: { spawnCompletion },
+        type: "subagent_result",
+        taskId: `chat:${childSessionId}`,
+        agentId: childSessionId,
+        ...(childTurnId ? { childTurnId } : {}),
+        provider: delivery.childProvider,
+        agentType: delivery.childProvider,
+        parentToolUseId: null,
+        status: resultStatus,
+        summary,
+        finalSummary: summary,
+        taskType: "subagent",
+      });
+      markSpawnResultCardPosted(deliveryKey);
+    };
+
+    // The parent continues on another machine: close its inline card (when it
+    // was a spawned child), leave a completion notice for subagents, and wake
+    // nothing here.
+    const noteCompletionOnMovedAwayParent = (parent: ManagedChatSession, isBotAsk: boolean): void => {
+      if (!isBotAsk) emitSubagentResultCard(parent);
+      if (!isBotAsk && spawnKind !== "peer") {
+        emitChatEvent(parent, {
+          type: "system_notice",
+          noticeKind: resultStatus === "failed" ? "warning" : "info",
+          status: "spawn_completed",
+          message: spawnCompletedNoticeMessage(childTitle),
+          detail: { spawnCompletion },
+        });
+      }
+    };
+
+    // Forward a waking subagent completion to the parent's new machine/session
+    // when the move carried a verified destination wake token. Falls back to
+    // the quiet notice on the old copy alone when no wake token or router is
+    // available (older destination build, pre-upgrade move, or no brain router).
+    const forwardCompletionToMovedParent = (
+      lock: CrossMachineMoveLock,
+      isBotAsk: boolean,
+    ): void => {
+      if (!parentShouldWake || isBotAsk) return;
+      const targetMachineKey = lock.targetMachineKey?.trim() || "";
+      const targetSessionId = lock.targetSessionId?.trim() || "";
+      if (!targetMachineKey || !targetSessionId || targetSessionId === "unknown") {
+        logger.info("agent_chat.moved_parent_forward_skipped", {
+          parentSessionId,
+          childSessionId,
+          childTurnId,
+          reason: "missing_target",
+        });
+        return;
+      }
+      const wakeToken = movedParentWakeToken(parentSessionId, targetSessionId);
+      const router = getExternalParentRouter();
+      if (!wakeToken || !router) {
+        logger.info("agent_chat.moved_parent_forward_skipped", {
+          parentSessionId,
+          childSessionId,
+          childTurnId,
+          targetMachineKey,
+          targetSessionId,
+          reason: !wakeToken ? "missing_wake_token" : "no_router",
+        });
+        return;
+      }
+      const foreignTargetParentId = foreignCallerSessionId(foreignMachineSegment(targetMachineKey), targetSessionId);
+      if (!foreignTargetParentId) return;
+      rememberExternalChat(foreignTargetParentId, {
+        scope: null,
+        machineKey: targetMachineKey,
+        machineName: lock.targetMachineName,
+        permissionLevel: null,
+      });
+      rememberForwardedParentWakeToken(foreignTargetParentId, wakeToken);
+      const routed = router.route({
+        parentSessionId: foreignTargetParentId,
+        childSessionId,
+        childTitle,
+        childProvider: delivery.childProvider,
+        spawnKind,
+        resultStatus,
+        summary,
+        spawnCompletion,
+        wakeText: delivery.wakeText,
+        childProjectRoot: projectRoot,
+        ...(delivery.routeQuietly ? { routeQuietly: true } : {}),
+        ...(delivery.ctoPrNumber != null ? { ctoPrNumber: delivery.ctoPrNumber } : {}),
+      });
+      logger.info("agent_chat.moved_parent_forward_queued", {
+        parentSessionId,
+        childSessionId,
+        childTurnId,
+        targetMachineKey,
+        targetSessionId,
+        routed,
       });
     };
 
@@ -60993,12 +61172,16 @@ export function createAgentChatService(args: {
         try {
           const parent = ensureManagedSession(parentSessionId);
           if (parent.deleted) throw new Error("Parent session was deleted.");
-          if (parentAlreadyHasCompletion(parent)) {
+          if (await parentAlreadyHasCompletion(parent)) {
             delivery.onDelivered?.();
             return;
           }
-          if (getCrossMachineMoveLock(parentSessionId, "subagent_report")) {
-            if (spawnKind !== "peer") noteCompletionOnMovedAwayParent(parent);
+          if (parent.deleted) throw new Error("Parent session was deleted.");
+          const botAsk = parseBotAskChildSessionId(childSessionId);
+          const moveLock = getCrossMachineMoveLock(parentSessionId, "subagent_report");
+          if (moveLock) {
+            noteCompletionOnMovedAwayParent(parent, Boolean(botAsk));
+            forwardCompletionToMovedParent(moveLock, Boolean(botAsk));
             delivery.onDelivered?.();
             return;
           }
@@ -61006,7 +61189,6 @@ export function createAgentChatService(args: {
           // message marked as that scout's, which wakes this chat's agent. No
           // subagent card (the chat never started a child) and no CTO report
           // line, even when the asker is a scout itself.
-          const botAsk = parseBotAskChildSessionId(childSessionId);
           if (botAsk) {
             const name = childTitle.trim() || botAsk.botId;
             const botReply: AgentChatBotReplyMetadata = {
@@ -61055,22 +61237,7 @@ export function createAgentChatService(args: {
                 prNumber: delivery.ctoPrNumber,
               })
             : null;
-          if (!spawnResultCardsPosted.has(deliveryKey)) {
-            emitChatEvent(parent, {
-              type: "subagent_result",
-              taskId: `chat:${childSessionId}`,
-              agentId: childSessionId,
-              ...(childTurnId ? { childTurnId } : {}),
-              provider: delivery.childProvider,
-              agentType: delivery.childProvider,
-              parentToolUseId: null,
-              status: resultStatus,
-              summary,
-              finalSummary: summary,
-              taskType: "subagent",
-            });
-            markSpawnResultCardPosted(deliveryKey);
-          }
+          emitSubagentResultCard(parent);
           if (ctoReportLine) {
             // The wake goes first and the notice (the completion row every
             // retry dedupes on) only after it: a notice written before a wake
@@ -61098,7 +61265,8 @@ export function createAgentChatService(args: {
                 },
               );
             }
-            if (parentShouldWake && !ctoWakeCapped && !parentDeliveryState(parent).ctoWake) {
+            if (parentShouldWake && !ctoWakeCapped && !(await parentDeliveryState(parent)).ctoWake) {
+              if (parent.deleted) throw new Error("Parent session was deleted.");
               // The notice is the one line the person sees; the CTO itself
               // reads the child's report (its final message, kept to a
               // bounded tail with its lines, and the notes about human
@@ -61109,6 +61277,7 @@ export function createAgentChatService(args: {
               // finished.
               if (ctoProofLines === undefined) {
                 ctoProofLines = await ctoChildProofForWakeBounded({ parentSessionId, childSessionId, spawnCompletion });
+                if (parent.deleted) throw new Error("Parent session was deleted.");
               }
               const discoveries = scoutServicesForManaged(parent).memory?.readNewDiscoveries() ?? null;
               // A failed child is a lesson: the CTO fixes its cause (the brief,
@@ -61188,7 +61357,12 @@ export function createAgentChatService(args: {
         } catch (error) {
           if (isMovedAwayChatError(error)) {
             const parent = ensureManagedSession(parentSessionId);
-            if (spawnKind !== "peer" && !parentAlreadyHasCompletion(parent)) noteCompletionOnMovedAwayParent(parent);
+            const isBotAsk = Boolean(parseBotAskChildSessionId(childSessionId));
+            if (!parent.deleted && !(await parentAlreadyHasCompletion(parent)) && !parent.deleted) {
+              noteCompletionOnMovedAwayParent(parent, isBotAsk);
+              const moveLock = getCrossMachineMoveLock(parentSessionId, "subagent_report");
+              if (moveLock) forwardCompletionToMovedParent(moveLock, isBotAsk);
+            }
             delivery.onDelivered?.();
             return;
           }
@@ -65250,6 +65424,10 @@ export function createAgentChatService(args: {
           }
         : {}),
       ...(gitBundle ? { gitBundle } : {}),
+      // Minted only for live cross-machine moves (never cloud rest capsules) so
+      // in-flight children left behind on this machine can forward their
+      // completion reports to the moved parent on the destination machine.
+      ...(!historyOnly ? { childReportWakeToken: randomBytes(24).toString("base64url") } : {}),
     };
     const sanitizedSensitiveContext = (mode === "brief"
       && capsule.brief !== cutTextAtCodePoint(generatedBrief.brief.trim(), 16_000))
@@ -66599,6 +66777,29 @@ export function createAgentChatService(args: {
   // ---- ADE Cloud fork-continue restore: END ----
 
   /**
+   * Stores the move's forwarding token, so reports from children still on the
+   * source machine reach the moved chat here. False when it was not stored
+   * (no token, no router, or no source machine key): the source must not
+   * forward then, or each report waits out 24 h unaccepted.
+   */
+  const recordMovedParentGrantFor = (
+    capsule: AgentChatCrossMachineHandoffCapsule,
+    parentChatSessionId: string,
+    parentProjectRoot: string,
+  ): boolean => {
+    const wakeToken = capsule.childReportWakeToken?.trim();
+    const record = getExternalParentRouter()?.recordMovedParentGrant;
+    if (!wakeToken || !record) return false;
+    return record({
+      parentChatSessionId,
+      parentProjectRoot,
+      sourceMachineKey: capsule.source.machineKey?.trim() || "",
+      sourceMachineName: capsule.source.machineName,
+      wakeToken,
+    });
+  };
+
+  /**
    * A moved chat keeps its place in the chat tree. The chat itself gets its
    * parent back when that parent is reachable here (often it lives here: a
    * child moved to its coordinator's machine). Chats here that reported to the
@@ -66879,6 +67080,7 @@ export function createAgentChatService(args: {
       // A retry after a crash between dispatch and the relink still relinks;
       // the relink only touches links that still point at the old chat.
       relinkAfterCrossMachineArrival(capsule, priorRecord.sessionId);
+      const retryForwardingSupported = recordMovedParentGrantFor(capsule, priorRecord.sessionId, projectRoot);
       if (priorRecord.state === "dispatched") {
         crossMachineDestination.persistHandoffRecord({
           ...priorRecord,
@@ -66895,6 +67097,7 @@ export function createAgentChatService(args: {
         reusedSession: true,
         // Recreated before this record could reach dispatched.
         scheduledWorkIds: crossMachineScheduledWorkIds(capsule),
+        ...(retryForwardingSupported ? { childReportForwardingSupported: true } : {}),
       };
     }
     const alreadyDispatched = priorRecord?.state === "dispatched" || priorRecord?.state === "complete";
@@ -67308,6 +67511,7 @@ export function createAgentChatService(args: {
         persistChatState(destinationManaged);
       }
       relinkAfterCrossMachineArrival(capsule, session.id);
+      const childReportForwardingSupported = recordMovedParentGrantFor(capsule, session.id, projectRoot);
       record = { ...record, state: "complete", updatedAt: nowIso(), lastError: null };
       crossMachineDestination.persistHandoffRecord(record);
       return {
@@ -67318,6 +67522,7 @@ export function createAgentChatService(args: {
         reusedSession,
         ...(capsule.batchMove && batchLaneRecord?.warnings.length ? { warnings: batchLaneRecord.warnings } : {}),
         scheduledWorkIds: crossMachineScheduledWorkIds(capsule),
+        ...(childReportForwardingSupported ? { childReportForwardingSupported: true } : {}),
       };
     } catch (error) {
       if (record.state !== "dispatched" && record.state !== "complete") {
@@ -78205,6 +78410,7 @@ export function createAgentChatService(args: {
     pastedPromptAlreadyMaterialized?: boolean;
     releasingHeldSteer?: boolean;
     rerunToken?: symbol;
+    pendingTurnStart?: PendingTurnStartHandle;
   };
 
   type ThreadReviewIntake<T> = {
@@ -78308,6 +78514,7 @@ export function createAgentChatService(args: {
       pastedPromptAlreadyMaterialized?: boolean;
       releasingHeldSteer?: boolean;
       rerunToken?: symbol;
+      pendingTurnStart?: PendingTurnStartHandle;
     },
   ): Promise<void | AgentChatSteerResult>;
   async function sendMessage(
@@ -78323,6 +78530,7 @@ export function createAgentChatService(args: {
       releasingHeldSteer?: boolean;
       /** `rerunLastTurn`'s token: lets its own resend past its lock. */
       rerunToken?: symbol;
+      pendingTurnStart?: PendingTurnStartHandle;
     },
   ): Promise<void>;
   async function sendMessage(
@@ -78654,6 +78862,21 @@ export function createAgentChatService(args: {
     rawArgs: AgentChatSendArgs,
     options?: SendMessageOptions,
   ): Promise<void | AgentChatSteerResult> {
+    const ownTurnStartSlot: { handle: PendingTurnStartHandle | null } = { handle: null };
+    try {
+      return await sendMessageWithoutReviewInner(rawArgs, options, ownTurnStartSlot);
+    } finally {
+      if (ownTurnStartSlot.handle && !ownTurnStartSlot.handle.handedOff) {
+        ownTurnStartSlot.handle.release();
+      }
+    }
+  }
+
+  async function sendMessageWithoutReviewInner(
+    rawArgs: AgentChatSendArgs,
+    options: SendMessageOptions | undefined,
+    ownTurnStartSlot: { handle: PendingTurnStartHandle | null },
+  ): Promise<void | AgentChatSteerResult> {
     // Its callers (`sendMessage`) already took the chat back and marked the
     // send as activity; this is the same entry point every internal sender
     // uses, so the clock is already right here.
@@ -78699,8 +78922,18 @@ export function createAgentChatService(args: {
     await prepareSessionLaunch(managed);
     // Another send's turn still starting: wait, so a routed send steers into
     // it and any other queues behind it in the provider's runner. Neither
-    // opens a start of its own (Pi's start is not shared).
-    await waitForTurnShownBeforeRuntime(managed.session.id);
+    // opens a start of its own (Pi's start is not shared). Only routed sends
+    // (`routeActiveToSteer`) wait on `pendingTurnStarts`; a plain direct send
+    // during an active turn keeps rejecting immediately so it cannot race
+    // replay restoration.
+    const callerTurnStart = options?.pendingTurnStart ?? null;
+    if (options?.routeActiveToSteer) {
+      if (hasTurnStartInFlight(managed.session.id, callerTurnStart?.token)) {
+        await waitForTurnStartInFlight(managed.session.id, callerTurnStart?.token);
+      }
+    } else {
+      await waitForTurnShownBeforeRuntime(managed.session.id);
+    }
     if (managed.deleted) throw new Error("This chat was deleted.");
     assertUsageLimitReleased(managed, options?.releasingHeldSteer);
     // Empty sends fall through to prepareSendMessage's no-op path instead of
@@ -78735,6 +78968,14 @@ export function createAgentChatService(args: {
         }
       }
       if (!runtimeMidTurn(managed) && managed.session.status !== "active") {
+        // Hold a per-session start gate across the remaining pre-turn awaits
+        // (`claudeKnownSignedOutReason`, `spendCap`, `providerLoginGate`, effort
+        // moves) until the provider marks this turn active or exits, so a second
+        // `messageSession` / routed send joins or queues behind this turn instead
+        // of racing into `"Turn already active"`.
+        if (options?.routeActiveToSteer && !callerTurnStart && !ownTurnStartSlot.handle) {
+          ownTurnStartSlot.handle = claimPendingTurnStartHandle(managed.session.id);
+        }
         const blocked = launchRouteBlockReason(managed, args.metadata);
         // Whatever was built while the route could not be resolved carries the
         // harness's own sign-in; it never serves a turn.
@@ -78792,6 +79033,7 @@ export function createAgentChatService(args: {
       // This literal drops the expansion marker the send path stamped, so
       // re-stamp it: steerWithOptions expands too, and the blocks must not be
       // appended twice.
+      ownTurnStartSlot.handle?.release();
       return steerUserMessage(
         mentionsExpandedHere ? markChatMentionsExpanded(rerouted) : rerouted,
         options.releasingHeldSteer,
@@ -78984,6 +79226,22 @@ export function createAgentChatService(args: {
     }, TURN_ACCEPTED_START_TIMEOUT_MS);
     acceptedStartWatch.unref?.();
     acceptedStartWatches.set(prepared.sessionId, acceptedStartWatch);
+    const activeTurnStart = callerTurnStart ?? ownTurnStartSlot.handle;
+    if (activeTurnStart) {
+      const prevOnDispatched = prepared.onDispatched;
+      prepared.onDispatched = () => {
+        activeTurnStart.release();
+        prevOnDispatched?.();
+      };
+      if (prepared.onBackendDispatched) {
+        const prevOnBackendDispatched = prepared.onBackendDispatched;
+        prepared.onBackendDispatched = () => {
+          activeTurnStart.release();
+          prevOnBackendDispatched();
+        };
+      }
+      activeTurnStart.handedOff = true;
+    }
     void executePreparedSendMessage(prepared).catch((error) => {
       logger.warn("agent_chat.turn_dispatch_failed", {
         sessionId: prepared.sessionId,
@@ -78993,6 +79251,7 @@ export function createAgentChatService(args: {
       rejectDispatch?.(error instanceof Error ? error : new Error(String(error)));
       emitDispatchedSendFailure(prepared, error);
     }).finally(() => {
+      activeTurnStart?.release();
       if (prepared.managed.turnAcceptedAt === turnAcceptedAt) clearTurnAccepted(prepared.managed);
     });
 
@@ -79621,7 +79880,7 @@ export function createAgentChatService(args: {
     }
 
     // A turn still starting has no busy runtime to steer: wait for it.
-    await waitForTurnShownBeforeRuntime(sessionId);
+    if (hasTurnStartInFlight(sessionId)) await waitForTurnStartInFlight(sessionId);
     const managed = ensureManagedSession(sessionId);
     assertUsageLimitReleased(managed, options?.releasingHeldSteer);
     assertContinuityDispatchAllowed(managed);
@@ -80990,7 +81249,7 @@ export function createAgentChatService(args: {
     // funnel), not here: this wrapper only owns the turn-marker bookkeeping.
     // Read once the shown turn's start settles (`steerWithOptions` waits for
     // it too), so `waitsForProviderDispatch` sees the turn that will take it.
-    if (turnsShownBeforeRuntime.has(args.sessionId)) await waitForTurnShownBeforeRuntime(args.sessionId);
+    if (hasTurnStartInFlight(args.sessionId)) await waitForTurnStartInFlight(args.sessionId);
     const managed = ensureManagedSession(args.sessionId);
     const routableMessage = args.text.trim().length > 0
       || (args.attachments?.length ?? 0) > 0
@@ -81254,6 +81513,11 @@ export function createAgentChatService(args: {
     assertPlainPromptText({ text, metadata });
     const takeRuntime = takeChatRuntimeOrRefuse(sessionId, "message");
     if (takeRuntime) await takeRuntime;
+    // Wait for any turn start still in its pre-dispatch awaits (e.g. restart
+    // auto-resume waiting on `providerLoginGate` or `prepareSessionLaunch`) so
+    // this sender observes the active turn and queues/steers behind it instead
+    // of starting a second turn that fails as `"Turn already active"`.
+    if (hasTurnStartInFlight(sessionId)) await waitForTurnStartInFlight(sessionId);
     const managed = ensureManagedSession(sessionId);
     const normalizedKind = normalizeMessageSessionKind(kind);
     const statusBefore = managed.session.status;
@@ -81455,17 +81719,22 @@ export function createAgentChatService(args: {
       };
     }
 
-    await sendMessage(
-      {
-        sessionId,
-        text,
-        attachments,
-        contextAttachments,
-        metadata,
-        ...sentByUserField,
-      },
-      { awaitDispatch: false },
-    );
+    const pendingTurnStart = claimPendingTurnStartHandle(sessionId);
+    try {
+      await sendMessage(
+        {
+          sessionId,
+          text,
+          attachments,
+          contextAttachments,
+          metadata,
+          ...sentByUserField,
+        },
+        { awaitDispatch: false, pendingTurnStart },
+      );
+    } finally {
+      if (!pendingTurnStart.handedOff) pendingTurnStart.release();
+    }
     return {
       sessionId,
       kind: normalizedKind,
@@ -93579,6 +93848,8 @@ export function createAgentChatService(args: {
     cancelledQueueRecoveries.clear();
     // Held parent wakes must not fire into a disposed service.
     parentWakes.dispose();
+    for (const pending of pendingTurnStarts.values()) pending.release();
+    pendingTurnStarts.clear();
     ctoChildReportWakes.dispose();
     for (const timer of ctoHeldChildReportTimers.values()) clearTimeout(timer);
     ctoHeldChildReportTimers.clear();
@@ -93599,6 +93870,7 @@ export function createAgentChatService(args: {
     managed.session.status === "active"
     || managed.turnAcceptedAt != null
     || turnsShownBeforeRuntime.has(managed.session.id)
+    || pendingTurnStarts.has(managed.session.id)
     || sessionTurnCollectors.has(managed.session.id)
     || runtimeMidTurn(managed)
     || hasRuntimeActiveWorkload(managed.runtime)
@@ -102718,6 +102990,16 @@ ${schedule.prompt}`
     releaseIdleStateCaches,
     releaseUnattendedRuntimes,
     getPermissionCeiling: resolvePermissionCeiling,
+    /**
+     * The sequence of the chat's newest message from the person (0 before any),
+     * or null when this service holds no such chat: a caller marks "the person
+     * has spoken since" by comparing two reads.
+     */
+    /** The last message the person wrote (scout answers, wakes and resumes don't count). */
+    getUserMessageSequence: (sessionId: string): number | null => {
+      const managed = managedSessions.get(sessionId);
+      return managed ? managed.lastPersonMessageSequence ?? 0 : null;
+    },
     // A caller's request, never `automatic`: only this service starts those.
     regenerateSessionMetadata: (args: AgentChatRegenerateSessionMetadataArgs) => {
       const cli = agentCliActions.target(args?.sessionId, "name");
@@ -102731,6 +103013,40 @@ ${schedule.prompt}`
     warmupModel,
     prewarmDraft,
     listSubagents,
+    /**
+     * Emits the spawn notice and running `chat:<childId>` card into a parent
+     * chat here after it started a child on another machine (`machines.call`).
+     */
+    notifyRemoteChildSpawned: (input: {
+      parentSessionId: string;
+      childSessionId: string;
+      laneId: string | null;
+      label: string;
+      spawnKind: "subagent" | "peer";
+      provider: string;
+      model?: string | null;
+      reasoningEffort?: string | null;
+      readOnly?: boolean;
+      machineName: string;
+    }): boolean => {
+      const parentId = input.parentSessionId.trim();
+      const childId = input.childSessionId.trim();
+      if (!parentId || !childId || parentId === childId) return false;
+      const parent = resolveLiveOrPersistedParent(parentId);
+      if (!parent) return false;
+      emitSpawnIntoParent(parent, {
+        sessionId: childId,
+        laneId: input.laneId,
+        label: input.label.trim() || defaultChatSessionTitle(input.provider as AgentChatProvider),
+        spawnKind: input.spawnKind,
+        provider: input.provider,
+        model: input.model,
+        reasoningEffort: input.reasoningEffort,
+        readOnly: input.readOnly,
+        machineName: input.machineName,
+      });
+      return true;
+    },
     deliverExternalChildCompletion,
     /**
      * The brain's wake router could not reach this child's parent elsewhere:
@@ -102823,6 +103139,10 @@ ${schedule.prompt}`
         noteUnreachableParent(child, input.parentSessionId, "parent_missing");
         return;
       }
+      // A peer chat does not report back to its parent ("Nobody waits for your
+      // result"); a quiet card close that gave up while the parent's machine
+      // slept needs no warning banner in the peer's transcript.
+      if (child.session.spawnKind === "peer") return;
       const turnId = input.childTurnId ?? "";
       if (turnId && childHasDeliveryFailureNotice(child, turnId)) return;
       emitChatEvent(child, {

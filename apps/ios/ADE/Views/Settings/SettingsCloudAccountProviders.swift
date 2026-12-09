@@ -23,14 +23,22 @@ struct SettingsCloudAccountProviders: View {
   var body: some View {
     ADESettingsSection("Providers on \(Brand.cloudName)", hint: "What each coding agent needs before it runs a chat on \(Brand.cloudName). Keys save to your account, so every cloud computer can use them.") {
       if let error = launches.catalogError, launches.catalog == nil {
-        ADESettingsNotice(message: "Couldn't load the providers. \(error)", tone: .crit, actionTitle: "Try again") {
-          Task { await launches.loadCatalogIfNeeded(using: syncService) }
-        }
+        ADESettingsNotice(
+          message: "Couldn't load the providers. \(error)",
+          tone: .crit,
+          actionTitle: "Try again",
+          // Labelled: an unlabelled trailing closure binds to `dismiss`, so
+          // the Try again button did nothing and an × ran the retry.
+          action: { Task { await launches.loadCatalogIfNeeded(using: syncService) } }
+        )
       }
       if let signInsError {
-        ADESettingsNotice(message: "Couldn't read your saved keys. \(signInsError)", tone: .crit, actionTitle: "Try again") {
-          Task { await loadSignIns() }
-        }
+        ADESettingsNotice(
+          message: "Couldn't read your saved keys. \(signInsError)",
+          tone: .crit,
+          actionTitle: "Try again",
+          action: { Task { await loadSignIns() } }
+        )
       }
       if let catalog = launches.catalog {
         ADESettingsRows {

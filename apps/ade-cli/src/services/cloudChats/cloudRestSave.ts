@@ -152,6 +152,12 @@ export type CloudRestSaveDeps = {
    * computer to wake itself for them.
    */
   onPrWakesSynced?: (serverWatched: boolean) => void;
+  /**
+   * Hands undelivered waking remote outbox entries to the account's message
+   * queue before the computer rests so they arrive without this computer
+   * staying awake. Left out, nothing is handed off.
+   */
+  handoffRemoteWakes?: (api: CloudApiClient, options: { deadline: number; stillIdle: () => boolean }) => Promise<{ queued: number; remaining: number }>;
 };
 
 export type CloudRestSave = {
@@ -1077,6 +1083,23 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
         deps.onPrWakesSynced?.(serverWatched);
       } catch (error) {
         logger.warn("cloud.rest_save_pr_wakes_listener_failed", { error: errorText(error) });
+      }
+    }
+    // 7. Undelivered remote child/scout completions waiting in this brain's
+    // outbox: hand them to the account's message queue before resting so they
+    // wake their target cloud computer without this computer staying awake.
+    if (idle() && deps.handoffRemoteWakes && Date.now() < deadline) {
+      try {
+        const handed = await deps.handoffRemoteWakes(api, { deadline, stillIdle: idle });
+        if (handed.queued > 0 || handed.remaining > 0) {
+          logger.info("cloud.rest_save_remote_wakes", {
+            reason: options.reason,
+            queued: handed.queued,
+            remaining: handed.remaining,
+          });
+        }
+      } catch (error) {
+        logger.warn("cloud.rest_save_remote_wakes_failed", { error: errorText(error) });
       }
     }
     // A terminal gone from the list no longer needs its mark.

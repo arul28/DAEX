@@ -36,18 +36,28 @@ const TEXT_INPUT_TYPES = new Set(["text", "search", "url", "email", "tel", "pass
 
 /**
  * The person may be in the middle of writing: a focused text field that holds
- * text, or a focused terminal (its draft lives on the screen, not in the
- * helper textarea, so a terminal is never "empty"). Opening a modal now would
- * take the keyboard mid-sentence. An empty focused field is not writing: ADE
- * focuses the composer by itself.
+ * text. Opening a modal now would take the keyboard mid-sentence. An empty
+ * focused field is not writing: ADE focuses the composer by itself. A focused
+ * terminal is not judged here (its draft lives on the screen, so it never
+ * looks empty): see `terminalFocused`.
  */
 export function editingTextNow(): boolean {
   const active = document.activeElement;
   if (!(active instanceof HTMLElement)) return false;
-  if (active.closest(".xterm")) return true;
+  if (active.closest(".xterm")) return false;
   if (active instanceof HTMLTextAreaElement) return active.value.trim().length > 0;
   if (active instanceof HTMLInputElement) return TEXT_INPUT_TYPES.has(active.type) && active.value.trim().length > 0;
   return active.isContentEditable && (active.textContent ?? "").trim().length > 0;
+}
+
+/**
+ * A terminal has the keyboard. A terminal often stays focused for hours while
+ * an agent works in it, so this alone does not mean the person is writing;
+ * pair it with when they last typed.
+ */
+export function terminalFocused(): boolean {
+  const active = document.activeElement;
+  return active instanceof HTMLElement && active.closest(".xterm") != null;
 }
 
 /** The launch gate (first-run setup) is up; it is not always marked as a dialog. */

@@ -13,9 +13,17 @@ func providerAccountRoutingBadge(_ account: ProviderAccount, smartBalance: Bool,
 }
 
 /// Desktop `SMART_BALANCE_HINT`, in the two halves the phone shows.
+///
+/// A row's hint has room for about three short lines before iOS cuts it, so
+/// each setting has a phone-length line here as well. The long one belongs in
+/// a section hint, which wraps as far as it needs.
 enum ProviderAccountRoutingCopy {
   static let smartBalanceOn = "New chats go to the account with the most weekly room to use before it resets. A chat at a limit moves to one with room."
   static let autoStart = "When a window ends, one tiny request on the cheapest model starts the next. \(Brand.name) logs each one with its cost."
+  /// One line, for a row beside a switch.
+  static let smartBalanceOnShort = "Chats go to the account with the most room left."
+  /// One line, for a row beside a switch.
+  static let autoStartShort = "One tiny request starts the next window when one ends."
 }
 
 /// The provider has a 5-hour window on this machine, so auto-start means
@@ -138,7 +146,7 @@ struct ProviderAccountCompactionPage: View {
   @FocusState private var codexFieldFocused: Bool
 
   var body: some View {
-    ADESettingsPage(title: "Auto-compact", subtitle: "When \(Brand.name) compacts chats on this account.") {
+    ADESettingsPage(title: "Auto-compact") {
       if let account = store.account(id: accountId) {
         content(account)
           // Each control writes the whole compaction object from the last
@@ -301,5 +309,301 @@ struct ProviderAccountCompactionPage: View {
   private func save(_ account: ProviderAccount, _ next: ProviderAccount.Compaction?) {
     guard next != account.compaction else { return }
     Task { await store.setAccountSetting(id: account.id, .compaction(next)) }
+  }
+}
+
+
+// MARK: - Every login on one computer
+
+/// Every login of one provider on one computer, inside that provider's own
+/// page: the switch that spreads chats over them, each login with its limits,
+/// and one way to add another.
+///
+/// This used to be a page of its own ("AI accounts") with a machine picker of
+/// its own, so Claude's logins were two taps and one more picker away from
+/// Claude's state. Now the provider's page holds both.
+struct ProviderAccountsInlineSection: View {
+  let provider: ProviderAccountProvider
+  @ObservedObject var machine: ProviderAccountsMachine
+  @ObservedObject var store: ProviderAccountsStore
+  let machineName: String
+  /// The phone may change these on that computer right now.
+  var canChange = true
+  @State private var adding = false
+  @State private var signIn: ProviderAccountSignInRoute?
+  @State private var removing: ProviderAccount?
+  @State private var signingOut: ProviderAccount?
+  @State private var toast: ADEToastMessage?
+
+  var body: some View {
+    ADESettingsSection(
+      store.accounts.isEmpty ? "Accounts" : "Accounts · \(providerAccountLoginCount(store.accounts))",
+      hint: "Logins live on \(machineName). A running chat keeps the account it started on.",
+      symbol: "person.2",
+      tint: .violet
+    ) {
+      if let error = store.errorMessage {
+        ADESettingsNotice(
+          message: error,
+          tone: .crit,
+          actionTitle: "Retry",
+          action: { Task { await store.load(refresh: true) } }
+        )
+      }
+      ADESettingsRows {
+        if !store.loaded {
+          ADESettingsLoadingRow(title: "Reading the logins on \(machineName)…")
+        }
+        ForEach(store.accounts) { account in
+          accountRow(account)
+        }
+        if showsSmartBalance {
+          switchRow(
+            "Smart switching",
+            symbol: "arrow.triangle.branch",
+            tint: .teal,
+            hint: smartBalanceHint,
+            isOn: store.settings?.smartBalance ?? false
+          ) { value in Task { await store.setSmartBalance(value) } }
+        }
+        if providerAccountOffersAutoStart(provider, snapshot: machine.quota) {
+          switchRow(
+            "Auto-start 5-hour windows",
+            symbol: "timer",
+            tint: .amber,
+            hint: ProviderAccountRoutingCopy.autoStartShort,
+            isOn: store.settings?.autoStartWindows ?? false
+          ) { value in Task { await store.setAutoStartWindows(value) } }
+        }
+        if store.settings?.ownLoginRemoved == true {
+          ADESettingsRow(
+            title: "Removed login hidden",
+            hint: "Your original login on \(machineName) is hidden from \(Brand.name).",
+            symbol: "eye.slash",
+            tint: .slate
+          ) {
+            if canChange {
+              Button("Use again") {
+                Task {
+                  if await store.restoreOwnLogin() {
+                    ADEHaptics.success()
+                    toast = ADEToastMessage(text: "Restored login on \(machineName)")
+                  }
+                }
+              }
+              .buttonStyle(ADEKitButtonStyle())
+            }
+          }
+        }
+        if canChange, store.loaded {
+          // No name to type: the account shows as the email it signs in with.
+          ADESettingsActionRow(
+            title: "Add a \(provider.title) account",
+            symbol: "plus",
+            disabled: adding,
+            action: { addAccount() }
+          )
+        }
+      }
+    }
+    .task {
+      if !store.loaded { await store.load() }
+      if machine.quota == nil { await machine.loadQuota() }
+    }
+    .animation(.snappy, value: store.accounts)
+    .adeToast($toast)
+    .sheet(item: $signIn) { route in
+      ProviderAccountSignInSheet(account: route.account, host: machine.host) { email in
+        signIn = nil
+        toast = ADEToastMessage(text: email.map { "Signed in as \($0)" } ?? "Signed in")
+        Task { await store.refreshAfterSignIn(id: route.account.id) }
+      }
+      .presentationDetents([.large])
+    }
+    .confirmationDialog(
+      "Remove \(removing?.displayName ?? "account")?",
+      isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
+      titleVisibility: .visible
+    ) {
+      Button("Remove", role: .destructive) {
+        guard let account = removing else { return }
+        removing = nil
+        Task {
+          if await store.remove(id: account.id) {
+            toast = ADEToastMessage(text: "\(account.displayName) removed")
+          }
+        }
+      }
+      Button("Cancel", role: .cancel) { removing = nil }
+    } message: {
+      Text(providerAccountRemoveMessage(hostName: machineName))
+    }
+    .confirmationDialog(
+      "Sign out \(signingOut?.displayName ?? "account")?",
+      isPresented: Binding(get: { signingOut != nil }, set: { if !$0 { signingOut = nil } }),
+      titleVisibility: .visible
+    ) {
+      Button("Sign out", role: .destructive) {
+        guard let account = signingOut else { return }
+        signingOut = nil
+        Task {
+          if await store.signOut(id: account.id) {
+            toast = ADEToastMessage(text: "\(account.displayName) signed out")
+          }
+        }
+      }
+      Button("Cancel", role: .cancel) { signingOut = nil }
+    } message: {
+      Text(signingOut.map { providerAccountSignOutMessage($0, hostName: machineName) } ?? "")
+    }
+  }
+
+  // MARK: Rows
+
+  private func accountRow(_ account: ProviderAccount) -> some View {
+    NavigationLink {
+      ProviderAccountDetailPage(
+        machine: machine,
+        store: store,
+        accountId: account.id,
+        canChange: canChange,
+        routingBadge: routingBadge(account),
+        onSignIn: { signIn = ProviderAccountSignInRoute(account: $0) },
+        onRestoreReplaced: { restoreReplaced(account) }
+      )
+    } label: {
+      HStack(spacing: 10) {
+        ProviderAccountRow(
+          account: account,
+          ownerLabel: ownerLabel(account),
+          windows: providerAccountWindows(account, snapshot: machine.quota),
+          routingBadge: routingBadge(account),
+          busy: store.busyAccountId == account.id
+        )
+        .layoutPriority(1)
+        ADESettingsChevron()
+      }
+      .padding(.horizontal, ADEKit.inset)
+      .padding(.vertical, 12)
+      .frame(maxWidth: .infinity, alignment: .leading)
+    }
+    .buttonStyle(ADEKitRowButtonStyle())
+    .adeContextMenu { contextMenu(account) }
+  }
+
+  /// One switch for every login of this provider on this computer: what it
+  /// does on its own line, then the switch. The text takes the row's width
+  /// before the switch does, so a long line wraps rather than being cut.
+  private func switchRow(
+    _ title: String,
+    symbol: String,
+    tint: ADESettingsTint,
+    hint: String,
+    isOn: Bool,
+    set: @escaping (Bool) -> Void
+  ) -> some View {
+    ADESettingsRow(title: title, hint: hint, symbol: symbol, tint: tint) {
+      Toggle(title, isOn: Binding(get: { isOn }, set: set))
+        .labelsHidden()
+        .tint(ADEColor.accent)
+        .disabled(!canChange || store.settings == nil)
+    }
+    .accessibilityElement(children: .combine)
+    .accessibilityLabel(title)
+  }
+
+  // MARK: State
+
+  /// Smart switching means something with two logins to spread chats over. It
+  /// stays while on, so it can be turned off (desktop `showSmartBalance`).
+  private var showsSmartBalance: Bool {
+    providerAccountLoginCount(store.accounts) >= 2 || store.settings?.smartBalance == true
+  }
+
+  private var smartBalanceHint: String {
+    guard store.settings?.smartBalance == true else {
+      let fallback = store.accounts.first(where: \.isDefault)?.displayName ?? "the account marked New chats"
+      return "New chats use \(fallback)."
+    }
+    if store.accounts.filter(\.canTakeChats).count < 2 {
+      return "Sign in a second account to spread chats across them."
+    }
+    guard let next = store.accounts.first(where: isBalanceNext) else {
+      return ProviderAccountRoutingCopy.smartBalanceOnShort
+    }
+    return "\(ProviderAccountRoutingCopy.smartBalanceOnShort) Next: \(next.displayName)."
+  }
+
+  @ViewBuilder
+  private func contextMenu(_ account: ProviderAccount) -> some View {
+    if canChange {
+      if canUse(account) {
+        Button { useForNewChats(account) } label: { Label("Use for new chats", systemImage: "checkmark.circle") }
+      }
+      Button { signIn = ProviderAccountSignInRoute(account: account) } label: {
+        Label(account.hasLogin ? "Sign in again" : "Sign in", systemImage: "person.badge.key")
+      }
+      // The host refuses both on the default, and Remove on the machine's own login.
+      if !account.isDefault {
+        Divider()
+        if account.hasLogin {
+          Button(role: .destructive) { signingOut = account } label: {
+            Label("Sign out", systemImage: "rectangle.portrait.and.arrow.right")
+          }
+        }
+        if !account.isMachineLogin {
+          Button(role: .destructive) { removing = account } label: { Label("Remove", systemImage: "trash") }
+        }
+      }
+    }
+  }
+
+  private func addAccount() {
+    guard !adding else { return }
+    adding = true
+    Task {
+      let created = await store.create()
+      adding = false
+      if let created { signIn = ProviderAccountSignInRoute(account: created) }
+    }
+  }
+
+  /// The account can become where new chats go, and is not already.
+  private func canUse(_ account: ProviderAccount) -> Bool {
+    account.canTakeChats && (store.settings?.smartBalance == true || !account.isDefault)
+  }
+
+  private func useForNewChats(_ account: ProviderAccount) {
+    Task {
+      if await store.useForNewChats(id: account.id) {
+        ADEHaptics.success()
+        toast = ADEToastMessage(text: "New chats use \(account.displayName)")
+      }
+    }
+  }
+
+  private func routingBadge(_ account: ProviderAccount) -> String? {
+    providerAccountRoutingBadge(account, smartBalance: store.settings?.smartBalance == true, isNext: isBalanceNext(account))
+  }
+
+  /// Brings a replaced login back (desktop `restoreReplaced`). A copy of this
+  /// account is the natural slot: signing it in to the replaced email makes
+  /// two accounts again. Without one, a new account is added for it.
+  private func restoreReplaced(_ account: ProviderAccount) {
+    if let slot = store.accounts.first(where: { $0.sameLoginAs == account.id && !$0.isMachineLogin }) {
+      signIn = ProviderAccountSignInRoute(account: slot)
+    } else {
+      addAccount()
+    }
+  }
+
+  private func isBalanceNext(_ account: ProviderAccount) -> Bool {
+    guard store.settings?.smartBalance == true else { return false }
+    return machine.quota?.balanceNext?.contains { $0.provider == account.provider && $0.instanceId == account.id } == true
+  }
+
+  private func ownerLabel(_ account: ProviderAccount) -> String? {
+    guard let owner = account.sameLoginAs else { return nil }
+    return store.account(id: owner)?.displayName ?? owner
   }
 }

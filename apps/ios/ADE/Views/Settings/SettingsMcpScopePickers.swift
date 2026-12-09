@@ -147,15 +147,13 @@ struct SettingsMcpComputersGrid: View {
 
   @ViewBuilder
   private func tileIcon(machine: IntegrationMachineOption, checked: Bool) -> some View {
-    if machine.isCloud {
-      ADEBrandTile(brand: .cloud, size: 28, dimmed: !checked)
-    } else {
-      ADESettingsIconTile(
-        symbol: machine.symbol,
-        tint: checked ? .accent : .slate,
-        size: 28
-      )
-    }
+    SettingsMachineIdentityTile(
+      colorKey: machine.isCloud ? SettingsProvidersPage.cloudScopeId : machine.key,
+      symbol: machine.symbol,
+      size: 28,
+      dimmed: !checked,
+      isCloud: machine.isCloud
+    )
   }
 }
 
@@ -186,7 +184,7 @@ struct SettingsMcpProjectsPickerPage: View {
   ]
 
   var body: some View {
-    ADESettingsPage(title: title, subtitle: "Choose which projects can use this integration.") {
+    ADESettingsPage(title: title) {
       ADESettingsSection("Availability", symbol: "folder", tint: .blue) {
         ADESettingsRows {
           ForEach(modes, id: \.id) { option in
@@ -313,7 +311,7 @@ struct SettingsComputersPickerPage: View {
   }
 
   var body: some View {
-    ADESettingsPage(title: title, subtitle: "Choose which computers and \(Brand.cloudName) can use this connection.") {
+    ADESettingsPage(title: title) {
       SettingsMcpComputersGrid(
         machines: machines,
         scope: scope,

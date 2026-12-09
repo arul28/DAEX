@@ -208,15 +208,6 @@ struct HubScreen: View {
     .overlay {
       if showConnectBeat { ConnectSuccessBeat() }
     }
-    // A project opened on an ADE Cloud computer that is asleep opens once the
-    // computer is awake; the Hub says so meanwhile.
-    .overlay(alignment: .top) {
-      if openChatTarget == nil, let name = syncService.anyWakingCloudMachineName {
-        CloudComputerWakeBanner(machineName: name)
-          .padding(.top, 52)
-          .transition(.move(edge: .top).combined(with: .opacity))
-      }
-    }
     .sheet(isPresented: $addProjectSheetPresented) {
       RemoteProjectAddSheet().environmentObject(syncService)
     }
@@ -395,12 +386,19 @@ struct HubScreen: View {
     // An in-app request never replaces the open chat.
     guard openChatTarget == nil || request.origin == .external else { return }
     if request.origin == .external, let fleetTarget = syncService.fleetChatTarget(for: request) {
-      openChatTarget = HubChatTarget(
-        project: fleetTarget.project.asRemoteMachineProjectSummary,
-        lane: fleetTarget.lane,
-        chat: fleetTarget.chat,
-        machineKey: fleetTarget.machineKey
-      )
+      // A tap from outside the app has no screen behind it to slide off: the
+      // cover's own presentation animation is what showed the Hub for a beat
+      // and then lifted the chat over it. `adeWithoutAnimation` disables the
+      // presentation too (`Transaction.disablesAnimations`), so the chat is
+      // simply what the app comes up on.
+      adeWithoutAnimation {
+        openChatTarget = HubChatTarget(
+          project: fleetTarget.project.asRemoteMachineProjectSummary,
+          lane: fleetTarget.lane,
+          chat: fleetTarget.chat,
+          machineKey: fleetTarget.machineKey
+        )
+      }
       if request.attentionItemId != nil {
         Task { await AccountService.shared.acknowledgeAttentionNavigation(request.attentionItemId) }
       }
@@ -414,7 +412,7 @@ struct HubScreen: View {
       // Hub is also the cold-launch root. An active/legacy request may already
       // exist before ContentView installs its onChange observer, so hand it to
       // the newly mounted Work root instead of leaving both surfaces waiting.
-      syncService.closeProjectHub()
+      adeWithoutAnimation { syncService.closeProjectHub() }
       return
     }
     guard let target = syncService.rosterNavigationTarget(for: request) else {
@@ -431,11 +429,19 @@ struct HubScreen: View {
       return
     }
     requestedRosterLookupRequestId = nil
-    openChatTarget = HubChatTarget(
+    // An outside tap lands on the chat, not on the Hub with the chat arriving
+    // after it (see the fleet branch above). An in-app request keeps the
+    // cover's slide: there the Hub IS the screen the user is leaving.
+    let opensChat = { openChatTarget = HubChatTarget(
       project: target.project,
       lane: target.lane,
       chat: target.chat
-    )
+    ) }
+    if request.origin == .external {
+      adeWithoutAnimation(opensChat)
+    } else {
+      opensChat()
+    }
     if request.attentionItemId != nil {
       Task {
         await AccountService.shared.acknowledgeAttentionNavigation(
@@ -658,9 +664,12 @@ struct HubScreen: View {
     // switching row carries its own spinner and the others disable, so the list
     // never blanks to a full-screen connecting swap (M12).
     let statusInputs = accountStatusInputs
-    // A failed wake of an ADE Cloud computer stays until it is closed, so it
-    // sits in the list and covers nothing (the wake itself is the overlay).
-    if syncService.anyWakingCloudMachineName == nil, let failure = syncService.anyCloudWakeFailure {
+    // Inline at the top of the list so waking/failed cloud notices push the
+    // Projects header and Select button down cleanly on both phone and wide
+    // layouts without ever overlapping controls.
+    if let name = syncService.anyWakingCloudMachineName {
+      CloudComputerWakeBanner(machineName: name, insetsFromEdges: false)
+    } else if let failure = syncService.anyCloudWakeFailure {
       CloudComputerWakeFailedBanner(
         message: failure.message,
         action: .dismiss { syncService.clearCloudWakeFailure(fleetKey: failure.fleetKey) },
@@ -835,8 +844,34 @@ struct HubScreen: View {
           return
         }
       }
+      if let live = hubFocusedCardLiveFailoverCopy(
+        focusedConnected: syncService.connectionState == .connected,
+        focusedMachineKey: syncService.focusedMachineKey,
+        locations: fleetMerge.projectLocations[project.id] ?? [],
+        isLive: { machineFleet.machine(for: $0)?.state == .live },
+        isCloud: { syncService.isCloudFleetKey($0) }
+      ) {
+        openFleetCopy(live.project, onMachine: live.machineKey, cardId: project.id)
+        return
+      }
       syncService.selectProject(project, accountProjectId: accountJoin.accountIdByCardId[project.id])
       return
+    }
+    // Every copy is on a sleeping ADE Cloud computer: open the project's
+    // account view, whose chats read their saved copies. Focusing the
+    // computer would connect to it, which wakes it and costs credits just for
+    // looking; a message sent from a chat still wakes it.
+    if cloudCopyIsAsleep(owner) {
+      // A connected computer's copy serves it without waking anything.
+      let others = (fleetMerge.projectLocations[project.id] ?? []).filter { $0.machineKey != owner.machineKey }
+      if let live = others.first(where: { machineFleet.machine(for: $0.machineKey)?.state == .live }) {
+        openFleetCopy(live.project, onMachine: live.machineKey, cardId: project.id)
+        return
+      }
+      if let accountId = accountJoin.accountIdByCardId[project.id] {
+        syncService.openAccountProjectScope(accountId)
+        return
+      }
     }
     // Lives only on another machine: focus that machine, then open it there.
     switch hubCardOpenAvoidingGoneComputers(
@@ -857,6 +892,21 @@ struct HubScreen: View {
         detail: "Its \(Brand.cloudName) computers were deleted, and this account doesn't list the project. Its chats are still in Activity, saved."
       )
     }
+  }
+
+  /// An ADE Cloud copy whose computer is asleep (not running and not waking): opening it on that computer would wake it.
+  private func cloudCopyIsAsleep(_ location: HubRemoteOwner) -> Bool {
+    guard syncService.isCloudFleetKey(location.machineKey),
+          machineFleet.machine(for: location.machineKey)?.state != .live
+    else { return false }
+    if let instance = syncService.cloudServerInstance(fleetKey: location.machineKey) {
+      return instance.isResting
+    }
+    if machineFleet.restingCloudMachines.contains(where: { $0.machineKey == location.machineKey }) { return true }
+    // Not read yet (right after sign-in or a cold launch, before the account's
+    // computer list loads): treated as asleep, since opening it on that
+    // computer would wake it and spend credits just for looking.
+    return true
   }
 
   /// A computer the account no longer has: a deleted ADE Cloud computer (its

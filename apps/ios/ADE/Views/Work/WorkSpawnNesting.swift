@@ -437,6 +437,35 @@ struct WorkChatChildRoster: Equatable {
   static let empty = WorkChatChildRoster(filed: [], childrenById: [:], summaries: [:])
 }
 
+/// Parses a cross-machine parent id (`remote:<deviceId>:<chatId | "terminal">`),
+/// mirroring desktop `parseForeignCallerSessionId` in `runtimeClientNames.ts`.
+func workParseForeignCallerSessionId(
+  _ value: String?
+) -> (peerDeviceId: String, chatSessionId: String?)? {
+  guard let raw = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+        raw.hasPrefix("remote:")
+  else { return nil }
+  let parts = raw.dropFirst("remote:".count).split(separator: ":", omittingEmptySubsequences: false)
+  guard parts.count == 2 else { return nil }
+  let device = String(parts[0])
+  let chat = String(parts[1])
+  guard !device.isEmpty, !chat.isEmpty else { return nil }
+  return (peerDeviceId: device, chatSessionId: chat == "terminal" ? nil : chat)
+}
+
+/// The parent chat's own session id, unwrapping `remote:<deviceId>:<chatId>`
+/// when the child was started from another machine. Mirrors desktop
+/// `parentChatRowId`. Nil for empty strings and `"terminal"` callers.
+func workParentChatRowId(_ parentId: String?) -> String? {
+  guard let raw = parentId?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+    return nil
+  }
+  if let foreign = workParseForeignCallerSessionId(raw) {
+    return foreign.chatSessionId
+  }
+  return raw
+}
+
 func workChatChildRoster(
   parentId: String,
   sessions: [TerminalSessionSummary],
@@ -444,8 +473,9 @@ func workChatChildRoster(
   now: Date
 ) -> WorkChatChildRoster {
   guard let parent = sessions.first(where: { $0.id == parentId }) else { return .empty }
-  // The chat's machine only: its children live there, and an id on another
-  // machine is a different session.
+  // Nesting stays scoped to the chat's own machine: cross-machine children stay
+  // top-level rows in the Work list, while `childrenById` below still resolves
+  // them for Chat Info status, titles, and tap-to-open.
   let machineKey = workParseRemoteLaneId(parent.laneId)?.machineKey
   let machineSessions = sessions.filter { workParseRemoteLaneId($0.laneId)?.machineKey == machineKey }
   let filed = workIndexNestedSubagents(
@@ -460,6 +490,14 @@ func workChatChildRoster(
     guard workOrchestrationParentId(session, summary: chatSummaries[session.id]) == parentId
       || launchedBy == parentId
     else { continue }
+    childrenById[session.id] = session
+  }
+  for session in sessions where session.id != parentId
+    && childrenById[session.id] == nil
+    && workParseRemoteLaneId(session.laneId)?.machineKey != machineKey
+  {
+    let rawParent = workOrchestrationParentId(session, summary: chatSummaries[session.id])
+    guard workParseForeignCallerSessionId(rawParent)?.chatSessionId == parentId else { continue }
     childrenById[session.id] = session
   }
   var summaries: [String: AgentChatSessionSummary] = [:]

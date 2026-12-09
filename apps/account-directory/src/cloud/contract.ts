@@ -378,6 +378,9 @@ export const CLOUD_FREE_MODELS_CHAT_HEADER = "X-ADE-Chat-Id";
 /** `/cloud/chats/:machine/:chat/messages[/:msg]`: the person's queue for an existing cloud chat. */
 export const cloudChatMessagesPath = (machineKey: string, chatId: string, messageId?: string): string =>
   `${CLOUD_PATHS.chats}/${encodeURIComponent(machineKey)}/${encodeURIComponent(chatId)}/messages${messageId ? `/${encodeURIComponent(messageId)}` : ""}`;
+/** `/cloud/chats/:machine/:chat/messages/wake`: hands an undelivered remote child wake to the chat's cloud queue. */
+export const cloudChatWakeMessagePath = (machineKey: string, chatId: string): string =>
+  `${cloudChatMessagesPath(machineKey, chatId)}/wake`;
 /** `/cloud/chats/:machine/:chat/move`: from the new computer after a fork restore. */
 export const cloudChatMovePath = (machineKey: string, chatId: string): string =>
   `${CLOUD_PATHS.chats}/${encodeURIComponent(machineKey)}/${encodeURIComponent(chatId)}/move`;
@@ -2541,6 +2544,24 @@ export type CloudBotAskEnvelope = {
 /** Bot asks one account may queue in a day, every bot together. */
 export const CLOUD_BOT_QUEUE_ASKS_PER_ACCOUNT_DAY = 2_000;
 
+/**
+ * A remote child/scout completion wake handed off to the account's queue
+ * before the child's cloud computer rests (`POST /cloud/chats/:m/:c/messages/wake`).
+ * Kept sealed with the user's key and verified on the receiving computer via
+ * `acceptRemoteWake` (constant-time `wakeToken` check).
+ */
+export type CloudRemoteWakeEnvelope = {
+  parentChatSessionId: string;
+  wakeToken: string;
+  wake: Record<string, unknown>;
+};
+
+/** `POST /cloud/chats/:m/:c/messages/wake`. */
+export type CloudChatWakeMessageRequest = {
+  messageId: string;
+  remoteWake: CloudRemoteWakeEnvelope;
+};
+
 export type CloudChatQueuedMessage = {
   messageId: string;
   machineKey: string;
@@ -2583,9 +2604,10 @@ export type CloudComputerQueuedMessage = CloudChatQueuedMessage & {
   targetKind?: "chat" | "cli";
   /** The chat settings picked with the message, applied before it is sent. Older servers leave it out. */
   settings?: CloudChatMessageSettings | null;
-  /** `bot`: a bot ask (`botAsk` names who asked and where the answer goes). Left out: a person's message, or an older server. */
-  origin?: "bot";
+  /** `bot`: a bot ask (`botAsk` names who asked and where the answer goes). `wake`: a remote child completion wake (`remoteWake`). Left out: a person's message, or an older server. */
+  origin?: "bot" | "wake";
   botAsk?: CloudBotAskEnvelope | null;
+  remoteWake?: CloudRemoteWakeEnvelope | null;
 };
 
 /** `PUT /cloud/instances/:id/messages/:msg`, from the computer that claimed it. */
@@ -2635,7 +2657,7 @@ export const CLOUD_COMPUTER_COMMANDS = {
  * image. The computer also names them on each queue read
  * (`CLOUD_COMPUTER_FEATURES_HEADER`), which is what decides that read.
  */
-export const CLOUD_COMPUTER_FEATURES = ["chat_queue", "chat_controls"] as const;
+export const CLOUD_COMPUTER_FEATURES = ["chat_queue", "chat_controls", "remote_wake"] as const;
 export type CloudComputerFeature = typeof CLOUD_COMPUTER_FEATURES[number];
 /** The header a computer names its features in on its queue reads (`GET /cloud/instances/:id/messages`): a comma list. */
 export const CLOUD_COMPUTER_FEATURES_HEADER = "x-ade-computer-features";
@@ -4931,6 +4953,14 @@ export type CloudPhoneSummary = {
   stopNotice: string | null;
   /** Who runs it. Absent from a server before Revyl: NoMac. */
   provider?: CloudPhoneProvider;
+  /**
+   * When a person last opened its controls (ms), from any computer or the
+   * phone app; null while only agents used it. An agent's brain never stops
+   * a phone a person opened after the agent's turn. Absent from an older server.
+   */
+  personAt?: number | null;
+  /** Its idle stop in seconds (NoMac 120, Revyl 300). Absent from an older server: NoMac's. */
+  idleSeconds?: number;
 };
 
 /** `GET /cloud/phone`. */

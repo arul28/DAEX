@@ -31,14 +31,6 @@ struct SettingsSharingPage: View {
 
   var body: some View {
     List {
-      Section {
-        if let subtitle = SettingsRoute.sharing.subtitle {
-          ADESettingsPageIntro(text: subtitle)
-            .listRowBackground(Color.clear)
-            .listRowInsets(EdgeInsets(top: 4, leading: 4, bottom: 4, trailing: 4))
-            .listRowSeparator(.hidden)
-        }
-      }
       EveryMachineStatusRows(
         reads: store.reads,
         syncService: syncService,
@@ -124,7 +116,16 @@ struct SettingsSharingPage: View {
           ADESettingsActionRow(title: "Manage sharing", symbol: "person.2") { open(group) }
             .adeSettingsListRow(insets: EdgeInsets())
         } header: {
-          ADESettingsHeader(group.laneName, hint: group.hint)
+          // The lane's own glyph on the heading, so this page's sections
+          // scan like every other Settings section's.
+          ADESettingsHeader(
+            title: group.laneName,
+            hint: group.hint,
+            symbol: SettingsRoute.lanes.symbol,
+            tint: SettingsRoute.lanes.tint,
+            inList: true,
+            trailing: { EmptyView() }
+          )
         }
       }
     }

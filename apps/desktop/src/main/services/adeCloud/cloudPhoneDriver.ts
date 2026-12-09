@@ -110,7 +110,16 @@ export type CloudPhoneDriverContext = {
   touched(phone: CloudPhoneHeld): void;
   /** The account's ADE Cloud client (Revyl's calls go through it). */
   client(): Promise<CloudProvider>;
+  /**
+   * A build or test job's progress as it runs (its newest line and the full
+   * log's link when it names one), or null when it ended: `daex apple status`
+   * shows it, so a long build reads as working, not stuck.
+   */
+  buildProgress?(phone: CloudPhoneHeld, progress: CloudPhoneBuildProgress | null): void;
 };
+
+/** What a running build last said (`CloudPhoneStatusView.build`). */
+export type CloudPhoneBuildProgress = { tool: string; startedAt: number; line: string | null; logLink: string | null };
 
 export type CloudPhoneRunInput = {
   project: CloudPhonePacked;
@@ -119,7 +128,8 @@ export type CloudPhoneRunInput = {
   /** A folder inside the project to build. */
   sub?: string;
   scheme?: string;
-  configuration?: "Debug" | "Release";
+  /** A build configuration's name (`CLOUD_BUILD_CONFIGURATION`): Debug, Release, or the project's own. */
+  configuration?: string;
   /** Env values for the app's launch: `KEY=VALUE`, several split by spaces, commas or lines. */
   env?: string;
   clean?: boolean;
@@ -153,6 +163,8 @@ export type CloudPhoneDriver = {
   /** The screen as text: one element per line, `kind "label" #id state @x,y` in points. */
   /** `full`: the whole tree (NoMac saves it to a file link; Revyl lists elements off the screen too). */
   look(phone: CloudPhoneHeld, input: { find?: string; screenshot?: boolean; full?: boolean }): Promise<CloudPhoneToolAnswer>;
+  /** Cancels a build or test job this brain still follows on the phone; true when one was cancelled. */
+  cancelRunningJob?(phone: CloudPhoneHeld): Promise<boolean>;
   /** Steps in `look`'s words. */
   act(phone: CloudPhoneHeld, steps: string[]): Promise<CloudPhoneToolAnswer>;
   /** A full-size PNG of the screen, and the provider's link to it (empty when there is none). */

@@ -1,6 +1,8 @@
 import {
   configureExternalChatStore,
+  forwardedParentWakeToken,
   rememberExternalChat,
+  rememberMovedParentWakeToken,
   setExternalParentRouter,
   type ExternalParentWake,
 } from "./externalChats";
@@ -5578,6 +5580,124 @@ describe("createAgentChatService", () => {
           },
         ],
       });
+    });
+
+    it("emits subagent_started with childMachineName for remote children and forwards completions when a parent moved", async () => {
+      const events: AgentChatEventEnvelope[] = [];
+      const routed: ExternalParentWake[] = [];
+      const clearRouter = setExternalParentRouter({
+        route: (wake) => {
+          routed.push(wake);
+          return true;
+        },
+      });
+      try {
+        const kv = new Map<string, unknown>();
+        const db = {
+          getJson: <T>(key: string): T | null => (kv.has(key) ? (kv.get(key) as T) : null),
+          setJson: (key: string, value: unknown) => { kv.set(key, value); },
+          all: () => [],
+        };
+        const { service } = createService({
+          onEvent: (event: AgentChatEventEnvelope) => events.push(event),
+          db,
+        });
+        const parent = await service.createSession({
+          laneId: "lane-1",
+          provider: "claude",
+          model: "sonnet",
+        });
+
+        // Item 2: remote child spawn emits `subagent_started` with `childMachineName` immediately.
+        expect(service.notifyRemoteChildSpawned({
+          parentSessionId: parent.id,
+          childSessionId: "remote-child-1",
+          laneId: "remote-lane-1",
+          label: "Build iOS",
+          spawnKind: "subagent",
+          provider: "claude",
+          model: "sonnet",
+          machineName: "Cloud Mac",
+        })).toBe(true);
+        const started = events.find((entry) => entry.sessionId === parent.id && entry.event.type === "subagent_started");
+        expect(started?.event).toMatchObject({
+          type: "subagent_started",
+          taskId: "chat:remote-child-1",
+          agentId: "remote-child-1",
+          label: "Build iOS · on Cloud Mac",
+          childMachineName: "Cloud Mac",
+        });
+
+        // Item 1: when a local parent moved to another machine, a child's completion
+        // keeps the quiet notice on the old copy AND forwards to the new machine/session
+        // when the move wake token is recorded; without a token it falls back cleanly.
+        const child = await service.createSession({
+          laneId: "lane-1",
+          provider: "claude",
+          model: "sonnet",
+          orchestrationParentSessionId: parent.id,
+          spawnKind: "subagent",
+        });
+        kv.set(`agent-chat-cross-machine-move:v1:${parent.id}`, {
+          request: {
+            sourceSessionId: parent.id,
+            targetMachineKey: "mac-target",
+            targetMachineName: "Mac Studio",
+            mode: "move",
+          },
+          record: {
+            handoffId: "move-1",
+            state: "continued",
+            targetMachineKey: "mac-target",
+            targetMachineName: "Mac Studio",
+            targetSessionId: "dest-parent-1",
+            updatedAt: new Date().toISOString(),
+          },
+        });
+        let streamNum = 0;
+        vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue({
+          send: vi.fn().mockResolvedValue(undefined),
+          stream: vi.fn(() => (async function* () {
+            streamNum += 1;
+            yield { type: "system", subtype: "init", session_id: `child-sdk-${streamNum}`, slash_commands: [] };
+            yield { type: "assistant", message: { id: `m-${streamNum}`, content: [{ type: "text", text: `Done ${streamNum}` }], usage: { input_tokens: 1, output_tokens: 1 } } };
+            yield { type: "result", usage: { input_tokens: 1, output_tokens: 1 } };
+          })()),
+          close: vi.fn(),
+          sessionId: "child-sdk-1",
+          setPermissionMode: vi.fn().mockResolvedValue(undefined),
+        } as any);
+        await service.runSessionTurn({ sessionId: child.id, text: "First turn without token" });
+        await waitForCondition(() => events.some((entry) =>
+          entry.sessionId === parent.id
+          && entry.event.type === "system_notice"
+          && entry.event.status === "spawn_completed",
+        ), "quiet notice on moved parent without token");
+        await flushAllQueuedTranscriptWrites();
+        expect(routed).toHaveLength(0);
+
+        // Now record the move wake token and finish another child turn: must forward to dest-parent-1
+        // AND keep the quiet notice on the old copy.
+        rememberMovedParentWakeToken(parent.id, "dest-parent-1", "tok-move-forward");
+        await service.runSessionTurn({ sessionId: child.id, text: "Second turn with token" });
+        await waitForCondition(() => routed.length === 1, "forwarded completion to moved parent");
+        await flushAllQueuedTranscriptWrites();
+        expect(routed).toHaveLength(1);
+        expect(routed[0]).toMatchObject({
+          parentSessionId: "remote:mac-target:dest-parent-1",
+          childSessionId: child.id,
+          spawnKind: "subagent",
+          resultStatus: "completed",
+        });
+        expect(forwardedParentWakeToken("remote:mac-target:dest-parent-1")).toBe("tok-move-forward");
+        expect(events.some((entry) =>
+          entry.sessionId === parent.id
+          && entry.event.type === "system_notice"
+          && entry.event.status === "spawn_completed",
+        )).toBe(true);
+      } finally {
+        clearRouter();
+      }
     });
   });
 });

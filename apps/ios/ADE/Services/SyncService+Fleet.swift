@@ -27,6 +27,63 @@ struct SyncRemoteMachineChat: Hashable {
   let rootPath: String
 }
 
+/// Where a chat lives in `machineFleet` (live or resting cloud computer roster),
+/// including chats in other projects not listed in `workListRemoteChats`.
+struct SyncFleetChatLocation: Equatable {
+  let machineKey: String
+  let projectId: String
+  let rootPath: String?
+  let chat: RemoteRosterChat
+}
+
+extension SyncService {
+  /// Finds `sessionId` across every machine in `machineFleet` (including
+  /// resting DAEX Cloud computers' synthetic rosters). Checks `preferredMachineKey`
+  /// and `remoteMachineChat(sessionId:)` first, then other non-focused machines,
+  /// then the focused machine.
+  func fleetChatLocation(
+    sessionId: String,
+    preferredMachineKey: String? = nil
+  ) -> SyncFleetChatLocation? {
+    let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, let fleet = machineFleet else { return nil }
+    func find(in machine: MachineFleet.Machine) -> SyncFleetChatLocation? {
+      for project in machine.projects {
+        if let chat = project.chats.first(where: { $0.id == trimmed }) {
+          return SyncFleetChatLocation(
+            machineKey: machine.machineKey,
+            projectId: project.projectId,
+            rootPath: project.rootPath,
+            chat: chat
+          )
+        }
+      }
+      return nil
+    }
+    if let key = preferredMachineKey,
+       let machine = fleet.machine(for: key),
+       let found = find(in: machine) {
+      return found
+    }
+    if let key = remoteMachineChat(sessionId: trimmed)?.machineKey,
+       key != preferredMachineKey,
+       let machine = fleet.machine(for: key),
+       let found = find(in: machine) {
+      return found
+    }
+    // Resting (unpaired) DAEX Cloud rosters too: a sleeping computer's chats live there.
+    for machine in fleet.machines + fleet.restingCloudMachines where machine.machineKey != focusedMachineKey {
+      if let found = find(in: machine) { return found }
+    }
+    if let focusedKey = focusedMachineKey,
+       let machine = fleet.machine(for: focusedKey),
+       let found = find(in: machine) {
+      return found
+    }
+    return nil
+  }
+}
+
 /// Routes the work of one async task to a chat's machine. The chat screen of a
 /// chat on another machine runs its artifact reads inside
 /// `SyncFleetTaskRoute.$chat.withValue(...)`, so calls that carry no session id
@@ -60,6 +117,105 @@ func syncFleetParseMarkedProjectId(_ value: String?) -> (machineKey: String, pro
   let parts = value.split(separator: syncFleetMarkerSeparator, maxSplits: 2, omittingEmptySubsequences: false)
   guard parts.count == 3, !parts[1].isEmpty else { return nil }
   return (String(parts[1]), String(parts[2]))
+}
+
+/// Returns the non-focused fleet machine key targeted by `(targetProjectId, laneId)`,
+/// matching `routeOrStripFleetTarget` precedence (`laneId` remote namespace first,
+/// then fleet-marked `targetProjectId`), or nil when the command targets the focused machine.
+func syncFleetTargetMachineKey(
+  targetProjectId: String?,
+  laneId: String?,
+  focusedMachineKey: String?
+) -> String? {
+  if let laneId,
+     let remote = workParseRemoteLaneId(laneId),
+     remote.machineKey != focusedMachineKey {
+    return remote.machineKey
+  }
+  if let marked = syncFleetParseMarkedProjectId(targetProjectId),
+     marked.machineKey != focusedMachineKey {
+    return marked.machineKey
+  }
+  return nil
+}
+
+/// Pure, zero-allocation check for whether a command targeting `(targetProjectId, laneId)`
+/// can be sent live. Targets pointing at a non-focused fleet machine check that machine's
+/// live state instead of gating on the focused socket.
+func syncCanSendLiveCommand(
+  targetProjectId: String?,
+  laneId: String?,
+  focusedMachineKey: String?,
+  focusedCanSendLive: Bool,
+  isFleetMachineLive: (String) -> Bool
+) -> Bool {
+  if let targetMachineKey = syncFleetTargetMachineKey(
+    targetProjectId: targetProjectId,
+    laneId: laneId,
+    focusedMachineKey: focusedMachineKey
+  ) {
+    return isFleetMachineLive(targetMachineKey)
+  }
+  return focusedCanSendLive
+}
+
+/// Target chosen by automatic offline failover when the focused machine drops
+/// offline past its reconnect window (or is disconnected by the user) while
+/// inside an active project.
+struct SyncOfflineFailoverTarget: Equatable {
+  let machineKey: String
+  let projectId: String
+  let rootPath: String?
+  let displayName: String
+}
+
+/// Pure policy for automatic offline failover while inside an active project,
+/// matching web's `useWebTabsFollowComputers`. Zero timers/polling: called
+/// strictly on `focusedMachineListsWork` transitions. Prefers a non-cloud live
+/// fleet machine holding the same repository/project, never wakes a sleeping
+/// cloud computer, and enforces a cooldown to prevent failover thrashing.
+func syncOfflineFailoverTarget(
+  inActiveProject: Bool,
+  isAccountProjectScope: Bool,
+  isProjectSwitching: Bool,
+  focusedMachineListsWork: Bool,
+  focusedMachineKey: String?,
+  candidateRepos: [WorkRemoteMachineRepo],
+  isLive: (String) -> Bool,
+  isCloud: (String) -> Bool,
+  displayName: (WorkRemoteMachineRepo) -> String,
+  lastFailoverAt: Date?,
+  now: Date,
+  cooldown: TimeInterval = 15
+) -> SyncOfflineFailoverTarget? {
+  guard inActiveProject,
+        !isAccountProjectScope,
+        !isProjectSwitching,
+        !focusedMachineListsWork
+  else { return nil }
+  if let lastFailoverAt, now.timeIntervalSince(lastFailoverAt) < cooldown {
+    return nil
+  }
+  var fallbackCloud: WorkRemoteMachineRepo?
+  for repo in candidateRepos {
+    guard repo.machineKey != focusedMachineKey, isLive(repo.machineKey) else { continue }
+    if !isCloud(repo.machineKey) {
+      return SyncOfflineFailoverTarget(
+        machineKey: repo.machineKey,
+        projectId: repo.projectId,
+        rootPath: repo.rootPath,
+        displayName: displayName(repo)
+      )
+    }
+    if fallbackCloud == nil { fallbackCloud = repo }
+  }
+  guard let cloud = fallbackCloud else { return nil }
+  return SyncOfflineFailoverTarget(
+    machineKey: cloud.machineKey,
+    projectId: cloud.projectId,
+    rootPath: cloud.rootPath,
+    displayName: displayName(cloud)
+  )
 }
 
 enum SyncFleetTargetResolution {

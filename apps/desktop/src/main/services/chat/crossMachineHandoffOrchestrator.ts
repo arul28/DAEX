@@ -47,6 +47,7 @@ import {
 } from "../../../shared/crossMachineHandoff";
 import { gitRemoteIdentity } from "../github/githubSshAlias";
 import { crossMachineMoveLock, MovedAwayChatError } from "../../../shared/crossMachineMoveLock";
+import { rememberMovedParentWakeToken } from "./externalChats";
 import { getModelById, resolveModelAlias, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
 import {
   downgradeFamilyForProvider,
@@ -1237,6 +1238,9 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
         throw new UnreadableAcceptError(persisted.record.targetMachineName);
       }
       const targetProjectId = response.project?.projectId ?? null;
+      if (accepted.childReportForwardingSupported && prepared.capsule.childReportWakeToken) {
+        rememberMovedParentWakeToken(sessionId, accepted.session.id, prepared.capsule.childReportWakeToken);
+      }
       persisted = checkpoint(sessionId, persisted, "accepted", {
         targetLaneId: accepted.laneId,
         targetSessionId: accepted.session.id,

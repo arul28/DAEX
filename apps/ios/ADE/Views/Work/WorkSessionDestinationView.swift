@@ -613,6 +613,9 @@ struct WorkSessionDestinationView: View {
   @State var lastArtifactRefreshAt = Date.distantPast
   @State var initialLoadCompleted = false
   @State var openingLoadInFlight = false
+  /// A load with a live link ended its bounded hydrate with no session row:
+  /// the link names no chat there, so an awake computer shows unavailable.
+  @State var liveSessionLookupFoundNothing = false
   @State var handledOpeningPromptKey: String?
   @State var stagedOpeningPromptKey: String?
   @State var composerDraftRestore: WorkChatComposerDraftRestore?
@@ -889,13 +892,36 @@ struct WorkSessionDestinationView: View {
     session != nil || initialSession != nil
   }
 
-  /// Why a message can't make a new computer for this chat, whose ADE Cloud
-  /// computer was deleted (ADE Cloud refuses work for the account now: read
-  /// only, out of hours); nil when it can, and for every other chat. The
-  /// chat's state line shows the same sentence.
+  /// Why a send to this cloud chat is blocked right now (account refused work,
+  /// deleted computer can't be replaced, computer unavailable, or Mac drive
+  /// lost); nil when sending is allowed, and for every non-cloud chat.
   var cloudNewComputerBlockedReason: String? {
     guard !personalChat else { return nil }
-    return cloudLaneNewComputerProblem(fleetKey: sessionCloudMachineKey, sync: syncService, store: accountCloud)
+    return cloudSendBlockedReason(fleetKey: sessionCloudMachineKey, sync: syncService, store: accountCloud)
+  }
+
+  private var sessionCloudLaneState: CloudLaneState? {
+    guard !personalChat else { return nil }
+    return cloudLaneState(fleetKey: sessionCloudMachineKey, sync: syncService, store: accountCloud)
+  }
+
+  private var sessionCloudReplacementInstance: CloudServerInstance? {
+    guard !personalChat else { return nil }
+    return syncService.cloudLaneReplacementInstance(fleetKey: sessionCloudMachineKey)
+  }
+
+  private var sessionCloudComputerWords: CloudLaneComputerWords {
+    CloudLaneComputerWords(
+      syncService.cloudServerInstance(fleetKey: sessionCloudMachineKey) ?? sessionCloudReplacementInstance
+    )
+  }
+
+  private var sessionCloudWakeAction: (() -> Void)? {
+    guard !personalChat, let fleetKey = sessionCloudMachineKey, syncService.isCloudFleetKey(fleetKey) else { return nil }
+    return {
+      ADEHaptics.light()
+      wakeCloudLaneComputer(fleetKey: fleetKey, sync: syncService)
+    }
   }
 
   var canSendChatMessages: Bool {
@@ -2583,6 +2609,9 @@ struct WorkSessionDestinationView: View {
           sessionId: sessionId,
           unavailableNotice: "This chat loads when its \(Brand.cloudName) computer is up."
         )
+      } else if initialLoadCompleted, let cloudState = sessionCloudLaneState {
+        cloudUnavailableSessionView(state: cloudState)
+          .adeScreenBackground()
       } else if initialLoadCompleted {
         ADEEmptyStateView(
           symbol: "bubble.left.and.bubble.right",
@@ -2592,6 +2621,110 @@ struct WorkSessionDestinationView: View {
         .adeScreenBackground()
       } else {
         connectingFrame
+      }
+    }
+  }
+
+  @ViewBuilder
+  private func cloudUnavailableSessionView(state: CloudLaneState) -> some View {
+    let words = sessionCloudComputerWords
+    let isMac = words.macPhase != nil
+    if syncService.cloudServerLastReadFailed {
+      ADEEmptyStateView(
+        symbol: "wifi.slash",
+        title: "Can't reach \(Brand.cloudName)",
+        message: "Check your connection and try again to load this chat."
+      ) {
+        Button("Try again") {
+          Task {
+            await syncService.refreshCloudServerInstances()
+            await load()
+          }
+        }
+        .buttonStyle(ADEKitButtonStyle())
+      }
+    } else {
+      switch state {
+      case .waking:
+        ADEEmptyStateView(
+          symbol: isMac ? "desktopcomputer" : "cloud",
+          title: isMac ? words.wakingTitle(isStartingReplacement: false) : "Waking computer…",
+          message: isMac
+            ? words.wakingDetail
+            : "This lane's \(Brand.cloudName) computer is starting. The chat will load automatically."
+        ) {
+          ProgressView().controlSize(.regular).padding(.top, 4)
+        }
+      case .asleep:
+        if let unavailable = words.unavailable {
+          ADEEmptyStateView(
+            symbol: "exclamationmark.icloud",
+            title: CloudMacWords.unavailableLabel,
+            message: unavailable
+          )
+        } else if words.macPhase == .driveLost {
+          ADEEmptyStateView(
+            symbol: "exclamationmark.triangle",
+            title: CloudMacPhase.driveLost.label,
+            message: words.macSentence ?? CloudMacWords.stateSentence("drive_lost") ?? "This Mac's drive was lost."
+          )
+        } else {
+          ADEEmptyStateView(
+            symbol: isMac ? "desktopcomputer" : "icloud",
+            title: isMac ? "Mac is stopped" : "Computer is asleep",
+            message: isMac
+              ? "This chat isn't cached on your phone yet. Start the Mac \(CloudMacWords.startWords) to load it."
+              : "This chat isn't cached on your phone yet. Wake this lane's \(Brand.cloudName) computer to load it."
+          ) {
+            if !words.stopping, words.macPhase != .stopping, let wake = sessionCloudWakeAction {
+              Button(isMac ? "Start Mac" : "Wake computer", action: wake)
+                .buttonStyle(ADEKitButtonStyle())
+            }
+          }
+        }
+      case .wakeFailed(let message):
+        ADEEmptyStateView(
+          symbol: "exclamationmark.icloud",
+          title: "Couldn't wake computer",
+          message: message
+        ) {
+          if let wake = sessionCloudWakeAction {
+            Button("Try again", action: wake)
+              .buttonStyle(ADEKitButtonStyle())
+          }
+        }
+      case .refused(let message):
+        ADEEmptyStateView(
+          symbol: "exclamationmark.icloud",
+          title: "Can't start computer",
+          message: message
+        )
+      case .deleted:
+        ADEEmptyStateView(
+          symbol: "icloud.slash",
+          title: "Computer was deleted",
+          message: "This chat wasn't saved to your phone before its \(Brand.cloudName) computer was deleted."
+        )
+      case .awake:
+        if liveSessionLookupFoundNothing, !openingLoadInFlight {
+          // The live computer's bounded lookup ended with no such chat (a stale link).
+          ADEEmptyStateView(
+            symbol: "bubble.left.and.bubble.right",
+            title: "Session unavailable",
+            message: "This session is no longer cached on the phone. Reconnect and refresh Work to restore it."
+          ) {
+            Button("Try again") { Task { await load() } }
+              .buttonStyle(ADEKitButtonStyle())
+          }
+        } else {
+          ADEEmptyStateView(
+            symbol: "icloud",
+            title: "Connecting to computer…",
+            message: "This lane's \(Brand.cloudName) computer is awake. Loading this chat."
+          ) {
+            ProgressView().controlSize(.regular).padding(.top, 4)
+          }
+        }
       }
     }
   }
@@ -2918,8 +3051,9 @@ struct WorkSessionDestinationView: View {
     }
     var summaryContext = WorkChatSummaryRenderContext(
       workSummaryShowingHeldPick(composerChatSummary, heldModelPick(for: sessionId)),
-      parentTitle: composerChatSummary?.orchestrationParentSessionId.flatMap { parentId in
+      parentTitle: workParentChatRowId(composerChatSummary?.orchestrationParentSessionId).flatMap { parentId in
         syncService.chatSummaryCache[parentId]?.title
+          ?? syncService.remoteMachineRosterChat(sessionId: parentId)?.title
       }
     )
     if isSideChatSurface { summaryContext.isSideChat = true }
@@ -3137,6 +3271,11 @@ struct WorkSessionDestinationView: View {
     chatView.modelPickerCloudCatalog = restingCloudModelCatalog
     chatView.loadModelUpgradeCandidates = modelUpgradeCandidatesLoader
     chatView.sendBlockedReason = cloudNewComputerBlockedReason
+    chatView.cloudLaneState = sessionCloudLaneState
+    chatView.cloudComputerWords = sessionCloudComputerWords
+    chatView.isStartingReplacementCloudComputer = sessionCloudReplacementInstance != nil
+    chatView.cloudServerOffline = sessionCloudLaneState != nil && syncService.cloudServerLastReadFailed
+    chatView.onWakeCloudComputer = sessionCloudWakeAction
     // A sleeping ADE Cloud computer kept the card: an answer wakes it first
     // (`SyncService.respondToChatInput`), so the card stays answerable.
     chatView.answersWakeCloudComputer = !personalChat && savedCloudCopyAccountKey != nil
@@ -3258,7 +3397,6 @@ struct WorkSessionDestinationView: View {
     defer { openingLoadInFlight = false }
 
     async let summaryLoad: Void = refreshChatSummaryFromHost()
-    async let artifactLoad: Void = refreshOpeningArtifacts()
     do {
       // Deep links and programmatic navigation do not always carry the Work
       // list's ephemeral roster projection. Seed from the active-project
@@ -3277,6 +3415,8 @@ struct WorkSessionDestinationView: View {
         // Hydrate it from the host instead of flashing "Session unavailable".
         if let hydrated = await syncService.ensureSessionRowHydrated(sessionId: sessionId) {
           session = hydrated
+        } else {
+          liveSessionLookupFoundNothing = true
         }
       }
       lastSessionRowRefreshAt = Date()
@@ -3285,6 +3425,9 @@ struct WorkSessionDestinationView: View {
     } catch {
       errorMessage = error.localizedDescription
     }
+    // Load proof after `session` is hydrated so deep-linked / notification
+    // opens don't bail early on `session == nil` before proof citations render.
+    async let artifactLoad: Void = refreshOpeningArtifacts()
     _ = await (summaryLoad, artifactLoad)
   }
 
@@ -3292,7 +3435,6 @@ struct WorkSessionDestinationView: View {
   /// (`refreshArtifacts`).
   @MainActor
   private func refreshOpeningArtifacts() async {
-    guard !syncService.prefersReducedSyncLoad else { return }
     await refreshArtifacts(force: true)
   }
 
@@ -3589,17 +3731,26 @@ struct WorkSessionDestinationView: View {
   var readsProofFromScoutHome: Bool { syncService.botChatId(for: sessionId) != nil }
 
   /// A citation names proof this chat's list does not hold. Asked once per id:
-  /// a chat of another project or machine asks its host by id (the phone's
-  /// replica cannot know), any other chat re-reads its list (throttled).
+  /// refreshes local proof first for active-project chats, then falls back to
+  /// asking the chat's host by id when the replica hasn't synced the artifact
+  /// yet (or when the chat lives on a remote fleet machine / another project).
   @MainActor
   func resolveMissingProof(_ artifactId: String) async {
     // Held while the ask runs, kept once the host finds the proof. A failed
     // or empty ask (a phone offline, a timeout, a row scrolled away, proof not
     // filed yet) is forgotten, so the citation asks again when it next shows.
+    guard !personalChat else { return }
     guard askedMissingProofIds.insert(artifactId).inserted else { return }
-    guard readsProofFromScoutHome || isRemoteOnlyChat, !personalChat else {
-      await refreshArtifacts(force: false)
-      return
+    let readsRemotely = readsProofFromScoutHome || isRemoteOnlyChat || isRemoteMachineChat || registeredRemoteMachineKey != nil
+    if !readsRemotely {
+      await refreshArtifacts(force: true)
+      if artifacts.contains(where: { $0.id == artifactId }) {
+        return
+      }
+      if let local = syncService.fetchComputerUseArtifact(id: artifactId) {
+        citedProofArtifacts[artifactId] = local
+        return
+      }
     }
     do {
       if let found = try await syncService.fetchRemoteChatComputerUseArtifact(
@@ -3625,9 +3776,10 @@ struct WorkSessionDestinationView: View {
           isChatSession(currentSession)
     else { return }
 
+    let readsRemotely = readsProofFromScoutHome || isRemoteOnlyChat || isRemoteMachineChat || registeredRemoteMachineKey != nil
     let now = Date()
     // A remote list is a round trip to the chat's host, not a replica read.
-    let minimumRefreshInterval = syncService.prefersReducedSyncLoad ? 15.0 : readsProofFromScoutHome || isRemoteOnlyChat ? 4.0 : 0.8
+    let minimumRefreshInterval = syncService.prefersReducedSyncLoad ? 15.0 : readsRemotely ? 4.0 : 0.8
     guard force || now.timeIntervalSince(lastArtifactRefreshAt) >= minimumRefreshInterval else { return }
     guard !artifactRefreshInFlight else { return }
 
@@ -3640,7 +3792,7 @@ struct WorkSessionDestinationView: View {
       // The phone's replica holds the active project only; a chat of another
       // project or machine asks the host that holds its proof.
       let refreshed: [ComputerUseArtifactSummary]
-      if readsProofFromScoutHome || isRemoteOnlyChat {
+      if readsRemotely {
         guard let remote = try await syncService.fetchRemoteChatComputerUseArtifacts(sessionId: sessionId) else { return }
         refreshed = remote
       } else {
@@ -3984,11 +4136,13 @@ struct WorkSessionDestinationView: View {
     let laneId: String?
     if let rowLaneId = chatChildRoster.childrenById[childId]?.laneId {
       laneId = rowLaneId
-    } else if !isRemoteMachineChat, let parentMachineKey = registeredRemoteMachineKey {
-      // A chat this one started runs on this chat's machine; that machine's
-      // roster names its lane.
-      guard let childLaneId = syncService.remoteMachineRosterChat(sessionId: childId)?.laneId else { return false }
-      laneId = workRemoteLaneId(machineKey: parentMachineKey, laneId: childLaneId)
+    } else if let location = syncService.fleetChatLocation(
+      sessionId: childId,
+      preferredMachineKey: registeredRemoteMachineKey ?? syncService.remoteMachineChat(sessionId: sessionId)?.machineKey
+    ) {
+      laneId = location.machineKey == syncService.focusedMachineKey
+        ? location.chat.laneId
+        : workRemoteLaneId(machineKey: location.machineKey, laneId: location.chat.laneId)
     } else if !isRemoteMachineChat,
               syncService.remoteMachineChat(sessionId: sessionId) == nil,
               syncService.remoteMachineChat(sessionId: childId) == nil {

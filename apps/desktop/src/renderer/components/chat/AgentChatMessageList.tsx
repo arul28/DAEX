@@ -4391,7 +4391,7 @@ function renderEvent(
       const detail = (event.detail && typeof event.detail === "object" ? event.detail : {}) as {
         // `peer` is the stored name of a chat that does not report back.
         spawnKind?: "subagent" | "peer";
-        spawnedSession?: { sessionId?: string; laneId?: string | null; title?: string };
+        spawnedSession?: { sessionId?: string; laneId?: string | null; title?: string; machineName?: string };
       };
       const spawned = detail.spawnedSession;
       const childSessionId = typeof spawned?.sessionId === "string" && spawned.sessionId.length ? spawned.sessionId : null;
@@ -4401,7 +4401,7 @@ function renderEvent(
         <button
           type="button"
           disabled={!childSessionId}
-          onClick={() => openSpawnedChat(childSessionId, spawned?.laneId ?? null)}
+          onClick={() => openSpawnedChat(childSessionId, spawned?.machineName ? null : spawned?.laneId ?? null, spawned?.machineName)}
           className={cn(
             "inline-flex max-w-full items-center gap-2 rounded-full border px-3 py-1 text-left font-sans text-[length:calc(var(--chat-font-size)*10/14)] transition-colors",
             isPeer

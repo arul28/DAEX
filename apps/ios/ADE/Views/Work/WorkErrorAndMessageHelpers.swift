@@ -820,11 +820,12 @@ private func workStreamingMergeResult(
   // The replay checks below only need the trimmed bounds.
   let normalizedExisting = workStreamingTrimmedView(existing)
   let normalizedIncoming = workStreamingTrimmedView(incoming)
-  if !normalizedIncoming.isEmpty,
+  if normalizedIncoming.count >= workStreamingMergeMinimumReplayAnchorLength,
+     workStreamingTextHasMultiwordReplayShape(String(normalizedIncoming)),
      normalizedExisting.hasSuffix(normalizedIncoming) {
     return .unchanged
   }
-  if !normalizedExisting.isEmpty,
+  if normalizedExisting.count >= workStreamingMergeMinimumReplayAnchorLength,
      normalizedIncoming.hasPrefix(normalizedExisting) {
     return .replaced(incoming)
   }
@@ -873,13 +874,16 @@ private func workStreamingMergeResult(
     incomingEnds.append(incomingCursor)
   }
   let maxOverlap = incomingEnds.count
-  guard maxOverlap > 0 else {
+  // Require a full replay anchor (>= 24 chars) before stripping a suffix/prefix
+  // overlap. Scanning down to 1 character corrupts ordinary streamed tokens
+  // like `}}`, `\n\n`, `**`, `100`, or `null` split across adjacent deltas.
+  guard maxOverlap >= workStreamingMergeMinimumReplayAnchorLength else {
     return .appended(incoming)
   }
 
   // The hasPrefix checks above handle the common streaming-duplication cases, so this
   // overlap scan is capped to keep long transcript rebuilds bounded.
-  for length in stride(from: maxOverlap, through: 1, by: -1) {
+  for length in stride(from: maxOverlap, through: workStreamingMergeMinimumReplayAnchorLength, by: -1) {
     let existingSuffix = existingOverlapWindow[windowStarts[length - 1]...]
     let incomingPrefix = incoming[..<incomingEnds[length - 1]]
     if existingSuffix == incomingPrefix {
@@ -1387,16 +1391,21 @@ private func workStreamingTextTailRemovingAdjacentRepeats(_ text: String) -> Str
   return result
 }
 
+private func workChatEnvelopeSortKey(_ envelope: WorkChatEnvelope) -> (Int, Int, String) {
+  if let seq = envelope.sequence {
+    return (seq, 0, envelope.timestamp)
+  }
+  if let anchor = envelope.omittedRowAnchorSequence {
+    return (anchor, 1, envelope.timestamp)
+  }
+  return (Int.max, 2, envelope.timestamp)
+}
+
 func workChatEnvelopeOrderedBefore(_ lhs: WorkChatEnvelope, _ rhs: WorkChatEnvelope) -> Bool {
-  if let lhsSequence = lhs.sequence,
-     let rhsSequence = rhs.sequence,
-     lhsSequence != rhsSequence {
-    return lhsSequence < rhsSequence
-  }
-  if lhs.timestamp != rhs.timestamp {
-    return lhs.timestamp < rhs.timestamp
-  }
-  return (lhs.sequence ?? 0) < (rhs.sequence ?? 0)
+  // Total-order key guarantees strict weak ordering (no sorting cycles when
+  // clocks skew) while keeping omitted-history warnings anchored beside their
+  // missing row and unsequenced local sends after sequenced history.
+  workChatEnvelopeSortKey(lhs) < workChatEnvelopeSortKey(rhs)
 }
 
 /// An older brain's "Still waiting on you" (an open card, nothing to recover):
@@ -1485,6 +1494,7 @@ func makeWorkChatEnvelope(from entry: AgentChatEventEnvelope) -> WorkChatEnvelop
     envelope.threadCommentMessageKey = workThreadCommentMessageKey(messageId: messageId, turnId: turnId, itemId: itemId)
   }
   envelope.omittedRowOffset = entry.omittedRowOffset
+  envelope.omittedRowAnchorSequence = entry.omittedRowAnchorSequence
   if case .systemNotice(_, _, let detail, _, _) = entry.event {
     envelope.continuityNotice = workContinuityNotice(from: detail)
   }
@@ -1727,12 +1737,7 @@ func mergeWorkChatTranscripts(base: [WorkChatEnvelope], live: [WorkChatEnvelope]
     }
   }
 
-  return merged.sorted { lhs, rhs in
-    if lhs.timestamp == rhs.timestamp {
-      return (lhs.sequence ?? 0) < (rhs.sequence ?? 0)
-    }
-    return lhs.timestamp < rhs.timestamp
-  }
+  return merged.sorted(by: workChatEnvelopeOrderedBefore)
 }
 
 func appendWorkChatTranscripts(base: [WorkChatEnvelope], live: [WorkChatEnvelope]) -> [WorkChatEnvelope] {
@@ -1814,20 +1819,12 @@ func appendWorkChatTranscriptsTracked(
     return (merged, firstChangedIndex)
   }
   keyIndex = nil
-  let sorted = merged.sorted { lhs, rhs in
-    if lhs.timestamp == rhs.timestamp {
-      return (lhs.sequence ?? 0) < (rhs.sequence ?? 0)
-    }
-    return lhs.timestamp < rhs.timestamp
-  }
+  let sorted = merged.sorted(by: workChatEnvelopeOrderedBefore)
   return (sorted, 0)
 }
 
-private func workChatEnvelopeSortPrecedesOrMatches(_ lhs: WorkChatEnvelope, _ rhs: WorkChatEnvelope) -> Bool {
-  if lhs.timestamp == rhs.timestamp {
-    return (lhs.sequence ?? 0) <= (rhs.sequence ?? 0)
-  }
-  return lhs.timestamp <= rhs.timestamp
+func workChatEnvelopeSortPrecedesOrMatches(_ lhs: WorkChatEnvelope, _ rhs: WorkChatEnvelope) -> Bool {
+  !workChatEnvelopeOrderedBefore(rhs, lhs)
 }
 
 private func mergedWorkChatEnvelope(existing: WorkChatEnvelope, incoming: WorkChatEnvelope) -> WorkChatEnvelope {
@@ -3082,21 +3079,11 @@ func workPendingInputSweepState(from transcript: [WorkChatEnvelope]) -> WorkPend
 func sortedWorkChatEnvelopes(_ transcript: [WorkChatEnvelope]) -> [WorkChatEnvelope] {
   guard transcript.count > 1 else { return transcript }
   let isAlreadySorted = transcript.indices.dropFirst().allSatisfy { index in
-    let lhs = transcript[transcript.index(before: index)]
-    let rhs = transcript[index]
-    if lhs.timestamp == rhs.timestamp {
-      return (lhs.sequence ?? 0) <= (rhs.sequence ?? 0)
-    }
-    return lhs.timestamp <= rhs.timestamp
+    workChatEnvelopeSortPrecedesOrMatches(transcript[transcript.index(before: index)], transcript[index])
   }
   guard !isAlreadySorted else { return transcript }
 
-  return transcript.sorted { lhs, rhs in
-    if lhs.timestamp == rhs.timestamp {
-      return (lhs.sequence ?? 0) < (rhs.sequence ?? 0)
-    }
-    return lhs.timestamp < rhs.timestamp
-  }
+  return transcript.sorted(by: workChatEnvelopeOrderedBefore)
 }
 
 func workChatEnvelopeMergeKey(_ envelope: WorkChatEnvelope) -> String {

@@ -129,6 +129,27 @@ describe("cloud lane life: the work check", () => {
     fs.rmSync(recordsDir, { recursive: true, force: true });
   });
 
+  // A size change the person approved while the computer was still going to sleep: the server's
+  // `try_again` passes on its own, so the job waits it out instead of failing (seen 2026-12-08).
+  it("waits out a computer that is still changing state before it changes the size", async () => {
+    let resizeCalls = 0;
+    run = vi.fn(async (args: { action: string }) => {
+      if (args.action !== "resize") return { ok: true, message: null };
+      resizeCalls += 1;
+      return resizeCalls < 3
+        ? { ok: false, blocker: null, message: "The computer is busy changing state. Try again in a moment.", retryLater: true }
+        : { ok: true, message: null };
+    });
+    const { lane } = build();
+    const started = await lane.changeTier({ instanceId: INSTANCE, sizeId: "medium", timing: "now" } as Parameters<typeof lane.changeTier>[0]);
+    for (let i = 0; i < 5_000 && !["online", "failed"].includes(lane.listJobs().find((job) => job.jobId === started.jobId)?.phase ?? ""); i += 1) {
+      await Promise.resolve();
+    }
+    const job = lane.listJobs().find((entry) => entry.jobId === started.jobId);
+    expect(resizeCalls).toBe(3);
+    expect(job?.phase).toBe("online");
+  });
+
   // A work read that didn't see every project, or an old computer that sends no lane list, is unknown, never "all pushed".
   it.each<[string, PushTally]>([
     ["a project ADE couldn't open", { pushed: 0, failed: 1, skipped: 0, lanes: [] }],

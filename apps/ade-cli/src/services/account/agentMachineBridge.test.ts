@@ -498,4 +498,25 @@ describe("agent machine bridge", () => {
     expect(await callFrom("chat-old")).toEqual({ landedIn: "project-main", asked: 1 });
     expect(await callFrom("chat-old")).toEqual({ landedIn: "project-main", asked: 0 });
   });
+
+  it("does not start a sleeping cloud computer for quiet peer or routeQuietly completions", async () => {
+    const { createAgentMachineBridge } = await import("./agentMachineBridge");
+    delete target.cloud.wokeAt["machine-cloud"];
+    const wakeForUse = vi.fn(async () => true);
+    const bridge = createAgentMachineBridge({ appVersion: "test", projectRoots: () => [], wakeForUse });
+    target.received.length = 0;
+
+    expect(await bridge.deliverWake("machine-cloud", {
+      parentChatSessionId: "chat-a",
+      wakeToken: "wake-token-1",
+      wake: { childSessionId: "peer-1", spawnKind: "peer" },
+    })).toBe("failed");
+    expect(await bridge.deliverWake("machine-cloud", {
+      parentChatSessionId: "chat-a",
+      wakeToken: "wake-token-1",
+      wake: { childSessionId: "child-2", spawnKind: "subagent", routeQuietly: true },
+    })).toBe("failed");
+    expect(wakeForUse).not.toHaveBeenCalled();
+    expect(target.received.filter((entry) => entry.method === "machines.deliverWake")).toHaveLength(0);
+  });
 });

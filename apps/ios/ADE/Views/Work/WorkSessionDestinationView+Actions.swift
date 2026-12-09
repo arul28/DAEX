@@ -1640,14 +1640,38 @@ extension WorkSessionDestinationView {
 
   /// Routes a standalone spawned chat back to its parent through the same
   /// Work navigation request used by deeplinks and cross-surface opens.
+  /// Unwraps `remote:<deviceId>:<chatId>` for cross-machine children and routes
+  /// to the parent's own machine/lane instead of the child's lane.
   func openParentSession() {
-    guard let parentId = composerChatSummary?.orchestrationParentSessionId?
+    guard let rawParentId = composerChatSummary?.orchestrationParentSessionId?
       .trimmingCharacters(in: .whitespacesAndNewlines),
-      !parentId.isEmpty
+      !rawParentId.isEmpty,
+      let parentId = workParentChatRowId(rawParentId)
     else { return }
+    let isForeignParent = workParseForeignCallerSessionId(rawParentId) != nil
+    let laneId: String?
+    if let location = syncService.fleetChatLocation(sessionId: parentId) {
+      laneId = location.machineKey == syncService.focusedMachineKey
+        ? location.chat.laneId
+        : workRemoteLaneId(machineKey: location.machineKey, laneId: location.chat.laneId)
+    } else if let remote = syncService.remoteMachineChat(sessionId: parentId),
+              let rosterChat = syncService.remoteMachineRosterChat(sessionId: parentId) {
+      laneId = workRemoteLaneId(machineKey: remote.machineKey, laneId: rosterChat.laneId)
+    } else if isForeignParent {
+      // Parent lives on another machine not currently in the fleet roster: let
+      // external owner resolution locate its machine rather than opening on the
+      // child's lane.
+      syncService.requestedWorkSessionNavigation = WorkSessionNavigationRequest(
+        sessionId: parentId,
+        origin: .external
+      )
+      return
+    } else {
+      laneId = (session ?? initialSession)?.laneId
+    }
     syncService.requestedWorkSessionNavigation = WorkSessionNavigationRequest(
       sessionId: parentId,
-      laneId: (session ?? initialSession)?.laneId
+      laneId: laneId
     )
   }
 
