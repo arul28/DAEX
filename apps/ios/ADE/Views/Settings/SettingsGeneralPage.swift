@@ -22,6 +22,9 @@ struct SettingsGeneralPage: View {
   let providersPage: () -> AnyView
   let machinesPage: () -> AnyView
   let advancedPage: () -> AnyView
+  /// Integrations, where a GitHub sign-in that ended is fixed. Nil leaves the
+  /// GitHub attention row a statement.
+  var integrationsPage: (() -> AnyView)? = nil
   /// The connection's status and its one action (Disconnect, Reconnect, Wake),
   /// drawn as a row under the machine. Given whether the row above names the
   /// machine, so the status line names it only when that row cannot.
@@ -29,6 +32,9 @@ struct SettingsGeneralPage: View {
 
   @ObservedObject private var account = AccountService.shared
   @ObservedObject private var machineUpdates = MachineUpdateStore.shared
+  /// Read only: the account's GitHub state as the phone already knows it.
+  /// General asks GitHub nothing of its own.
+  @ObservedObject private var github = GitHubAccountConnection.shared
   @EnvironmentObject private var appUpdateAdvisor: AppUpdateAdvisor
   @Environment(\.openURL) private var openURL
   @State private var aiStatus: SettingsAiStatus?
@@ -68,6 +74,7 @@ struct SettingsGeneralPage: View {
       switch target {
       case .providers: providersPage()
       case .machines: machinesPage()
+      case .integrations: integrationsPage?() ?? AnyView(EmptyView())
       // Never set: an app update opens the store, it pushes nothing.
       case .appUpdate: EmptyView()
       }
@@ -81,7 +88,7 @@ struct SettingsGeneralPage: View {
   private func open(_ target: SettingsAttentionTarget) {
     switch target {
     case .appUpdate(let url): openURL(url)
-    case .providers, .machines: attentionTarget = target
+    case .providers, .machines, .integrations: attentionTarget = target
     }
   }
 
@@ -261,6 +268,13 @@ struct SettingsGeneralPage: View {
     if connected, syncService.hostCompatibilityMode == .limited, let name = primary?.name {
       items.append(.init(text: "\(name) runs an older \(Brand.name)", tone: .warn, target: .machines))
     }
+    if case .needsReauth = github.state {
+      items.append(.init(
+        text: "GitHub connection ended",
+        tone: .warn,
+        target: integrationsPage == nil ? nil : .integrations
+      ))
+    }
     if let counts = providerCounts, counts.detected > counts.signedIn {
       let count = counts.detected - counts.signedIn
       items.append(.init(
@@ -341,7 +355,7 @@ struct SettingsGeneralLeadRow<Leading: View, Trailing: View>: View {
       leading()
       VStack(alignment: .leading, spacing: 3) {
         Text(title)
-          .font(.system(size: 17, weight: .semibold))
+          .font(.system(size: 16, weight: .semibold))
           .foregroundStyle(ADEColor.textPrimary)
           .lineLimit(1)
         if let subtitle, !subtitle.isEmpty {
@@ -360,7 +374,7 @@ struct SettingsGeneralLeadRow<Leading: View, Trailing: View>: View {
         .layoutPriority(2)
     }
     .padding(.horizontal, ADEKit.inset)
-    .padding(.vertical, 14)
+    .padding(.vertical, 12)
     .frame(maxWidth: .infinity, alignment: .leading)
     .accessibilityElement(children: .combine)
   }
@@ -447,12 +461,14 @@ struct SettingsSparkline: View {
 enum SettingsAttentionTarget: Hashable, Identifiable {
   case providers
   case machines
+  case integrations
   case appUpdate(URL)
 
   var id: String {
     switch self {
     case .providers: return "providers"
     case .machines: return "machines"
+    case .integrations: return "integrations"
     case .appUpdate(let url): return "app-update:\(url.absoluteString)"
     }
   }

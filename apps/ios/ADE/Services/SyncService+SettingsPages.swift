@@ -31,6 +31,9 @@ enum SettingsChatKey: String, CaseIterable {
   case jevZenCreditEnabled
   case claudePluginUiEnabled
   case scheduledWorkPaused
+  case autoAllowAskUser
+  case piExtensionsEnabled
+  case sendOnEnter
 
   /// On unless saved as false (true), or off unless saved as true (false).
   var defaultOn: Bool {
@@ -132,6 +135,18 @@ struct SettingsAiStatus: Decodable, Equatable {
     var accountEmail: String?
     /// The host's sign-in word (`signed-in`, `signed-out`, `unknown`); an older host sends none.
     var signInState: String?
+    var runtimeVersion: String?
+  }
+
+  struct ModelDescriptor: Decodable, Equatable, Identifiable {
+    var id: String
+    var label: String
+    var description: String?
+    var isDefault: Bool?
+
+    private enum CodingKeys: String, CodingKey {
+      case id, label, description, isDefault = "default"
+    }
   }
 
   struct PiInstallation: Decodable, Equatable {
@@ -141,6 +156,7 @@ struct SettingsAiStatus: Decodable, Equatable {
 
   var availableProviders: AvailableProviders?
   var providerConnections: [String: Connection]?
+  var models: [String: [ModelDescriptor]]?
   var opencodeBinaryInstalled: Bool?
   var opencodeInventoryError: String?
   var piInstallation: PiInstallation?
@@ -193,6 +209,35 @@ struct SettingsJiraStatus: Decodable, Equatable {
   var siteUrl: String?
   /// Present when the saved connection failed its last check.
   var error: RemoteJSONValue?
+}
+
+/// `machine_stats.get`, the fast system readings for Settings › Machines.
+struct SettingsMachineStats: Decodable, Equatable {
+  struct Cpu: Decodable, Equatable {
+    var busyPercent: Double?
+    var cores: Int?
+    var model: String?
+  }
+  struct Memory: Decodable, Equatable {
+    var totalBytes: Double?
+    var availableBytes: Double?
+  }
+  struct Disk: Decodable, Equatable {
+    var freeBytes: Double?
+    var totalBytes: Double?
+  }
+  struct Xcode: Decodable, Equatable {
+    var version: String?
+    var simulators: Int?
+    var bootedSimulators: Int?
+  }
+
+  var osName: String?
+  var arch: String?
+  var cpu: Cpu?
+  var memory: Memory?
+  var disk: Disk?
+  var xcode: Xcode?
 }
 
 // MARK: - SyncService
@@ -249,17 +294,63 @@ extension SyncService {
   /// little longer so the host's own timeout message arrives first.
   ///
   /// The machine files `ai.getStatus` under a project, but the providers it
-  /// reports are the machine's own (`machineWideTarget`).
-  func fetchAiSettingsStatus() async throws -> SettingsAiStatus {
+  /// reports are the machine's own (`machineWideTarget`). Passing `force: true`
+  /// asks the host to re-probe providers instead of returning cached status.
+  func fetchAiSettingsStatus(force: Bool = false) async throws -> SettingsAiStatus {
     let fallback = machineWideTarget
     return try await sendDecodableCommand(
       action: "ai.getStatus",
-      args: [:],
+      args: force ? ["force": true] : [:],
       disconnectOnTimeout: false,
       timeoutNanoseconds: settingsStatusTimeout,
       targetProjectId: fallback?.id,
       targetProjectRootPath: fallback?.rootPath,
       as: SettingsAiStatus.self
+    )
+  }
+
+  /// Turns a provider off or on for the active project (`ai.updateConfig({ disabledProviders })`).
+  func setProjectProviderDisabled(
+    _ providerId: String,
+    disabled: Bool,
+    currentDisabled: Set<String>
+  ) async throws -> SettingsWriteOutcome {
+    var next = currentDisabled
+    let key = providerId.lowercased()
+    if disabled {
+      next.insert(key)
+    } else {
+      next.remove(key)
+    }
+    return try await sendSettingsWrite(
+      action: "ai.updateConfig",
+      args: ["disabledProviders": Array(next).sorted()]
+    )
+  }
+
+  // Machine stats (`machine_stats.get`)
+
+  func fetchMachineStats(fleetKey: String? = nil) async throws -> SettingsMachineStats {
+    if let fleetKey, fleetKey != focusedMachineKey {
+      guard let connection = machineFleet?.connection(for: fleetKey) else {
+        throw NSError(domain: "ADE", code: 15, userInfo: [NSLocalizedDescriptionKey: "Machine is not connected."])
+      }
+      let raw = try await connection.sendCommand(
+        action: "machine_stats.get",
+        args: [:],
+        projectId: nil,
+        projectRootPath: nil,
+        timeoutNanoseconds: 10_000_000_000
+      )
+      let data = try JSONSerialization.data(withJSONObject: raw)
+      return try JSONDecoder().decode(SettingsMachineStats.self, from: data)
+    }
+    return try await sendDecodableCommand(
+      action: "machine_stats.get",
+      args: [:],
+      disconnectOnTimeout: false,
+      timeoutNanoseconds: 10_000_000_000,
+      as: SettingsMachineStats.self
     )
   }
 

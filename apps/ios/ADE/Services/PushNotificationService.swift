@@ -101,6 +101,19 @@ final class PushNotificationService: ObservableObject {
         return AccountService.shared.isSignedIn && AccountService.shared.identity?.userId == ownerId
     }
 
+    /// A Resume from this phone is out.
+    @Published private(set) var isResumingDelivery = false
+    /// The owner whose pause outlived a Resume from this phone: the whole
+    /// account is paused, which only the account-wide switch on a computer
+    /// changes. Nil until a Resume shows it.
+    @Published private var accountWidePauseOwnerId: String?
+
+    /// Delivery stays paused after this phone resumed its own: the account's
+    /// switch is off, not this phone's.
+    var accountDeliveryPausedAccountWide: Bool {
+        accountDeliveryPaused && accountWidePauseOwnerId == accountDeliveryPausedOwnerId
+    }
+
     // MARK: - Internal state
 
     /// Latest APNs device token (hex). Held so a prefs change or Live Activity
@@ -258,6 +271,7 @@ final class PushNotificationService: ObservableObject {
         sessionMuteRetrier.cancel()
         pendingSessionMutes = [:]
         accountDeliveryPausedOwnerId = nil
+        accountWidePauseOwnerId = nil
         setAccountMutedSessions([], ownerId: nil)
         // Delivered notifications name the account's chats and quote them:
         // they leave Notification Center with the account.
@@ -539,6 +553,35 @@ final class PushNotificationService: ObservableObject {
         startSessionMuteSync()
     }
 
+    /// Resumes delivery to this phone: the same device-scope patch the
+    /// computer's "Notifications for this phone" switch sends
+    /// (`PATCH /attention/account/preferences/devices/<id>`, which merges).
+    /// The account-wide switch has only a whole-document PUT, which the phone
+    /// does not send: it could overwrite a computer's change. So when the
+    /// pause outlives this, the account is paused and the page says where to
+    /// resume it. Returns whether delivery is on now.
+    @discardableResult
+    func resumeDeliveryOnThisPhone() async -> Bool {
+        guard !isResumingDelivery,
+              AccountService.shared.isSignedIn,
+              let ownerId = AccountService.shared.identity?.userId else { return false }
+        isResumingDelivery = true
+        defer { isResumingDelivery = false }
+        let saved = await AccountService.shared.updateAttentionDevicePreferences(
+            deviceId: AccountService.shared.attentionDeviceId,
+            devicePreferences: ["deviceDeliveryEnabled": true]
+        )
+        guard AccountService.shared.identity?.userId == ownerId else { return false }
+        guard saved else { return false }
+        await refreshAccountMutedSessions()
+        guard AccountService.shared.identity?.userId == ownerId else { return false }
+        if accountDeliveryPaused {
+            accountWidePauseOwnerId = ownerId
+            return false
+        }
+        return true
+    }
+
     /// Re-read the account mute list, then move any per-device mutes into it
     /// (once: each per-device entry is dropped after the account holds it).
     func refreshAccountMutedSessions() async {
@@ -551,6 +594,9 @@ final class PushNotificationService: ObservableObject {
         guard let delivery = await AccountService.shared.fetchAttentionDeliveryPreferences(),
               AccountService.shared.identity?.userId == ownerId else { return }
         accountDeliveryPausedOwnerId = delivery.notificationsPaused ? ownerId : nil
+        if !delivery.notificationsPaused || accountWidePauseOwnerId != ownerId {
+            accountWidePauseOwnerId = nil
+        }
         applyAccountMutedSessions(delivery.mutedSessionIds, ownerId: ownerId)
         let legacy = Set(prefs.mutedSessionIds).subtracting(accountMutedSessionIds)
         for sessionId in legacy where pendingSessionMutes[sessionId] == nil {

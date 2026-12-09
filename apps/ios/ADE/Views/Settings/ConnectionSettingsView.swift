@@ -183,6 +183,8 @@ struct ConnectionSettingsView: View {
     content
       .adeNavigationGlass()
       .navigationTitle(pairingOnly ? "Connect a computer" : "Settings")
+      // Inline, as on every settings page: a large title spent ~90pt on the name.
+      .navigationBarTitleDisplayMode(.inline)
       .settingsPageClose()
   }
 
@@ -420,6 +422,7 @@ struct ConnectionSettingsView: View {
       providersPage: { AnyView(page(.providers)) },
       machinesPage: { AnyView(machinesPage) },
       advancedPage: { AnyView(advancedPage) },
+      integrationsPage: { AnyView(page(.integrations)) },
       connection: { machineShownAbove in AnyView(connectionStatus(machineShownAbove: machineShownAbove)) }
     )
   }

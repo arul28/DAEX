@@ -45,7 +45,9 @@ struct SettingsProvidersPage: View {
 
   var body: some View {
     let computers = self.computers
-    ADESettingsPage(route: .providers) {
+    // Wider than a reading column: the open Duo lays the providers out two
+    // cards across.
+    ADESettingsPage(route: .providers, maxWidth: 860) {
       if !connected && !syncService.accountHasOwnComputer(account.machines) && account.identity != nil {
         // No computer of the person's own: the providers on the cloud.
         SettingsCloudAccountProviders(syncService: syncService)
@@ -125,7 +127,8 @@ struct SettingsProvidersPage: View {
       ),
       kind: .focused,
       fleetKey: focusedKey,
-      inventory: focusedRow?.inventory
+      inventory: focusedRow?.inventory,
+      colorKey: account.accountMachineKey(forFleetKey: focusedKey)
     ))
     remember(fleetKey: focusedKey, row: focusedRow, name: focusedName)
 
@@ -142,7 +145,8 @@ struct SettingsProvidersPage: View {
         symbol: settingsProviderComputerSymbol(deviceType: row?.deviceType, platform: row?.platform),
         kind: .live,
         fleetKey: other.machineKey,
-        inventory: row?.inventory
+        inventory: row?.inventory,
+        colorKey: account.accountMachineKey(forFleetKey: other.machineKey)
       ))
       remember(fleetKey: other.machineKey, row: row, name: name)
     }
@@ -159,7 +163,8 @@ struct SettingsProvidersPage: View {
         name: row.rowComputerName,
         symbol: settingsProviderComputerSymbol(deviceType: row.deviceType, platform: row.platform),
         kind: .offline,
-        inventory: row.inventory
+        inventory: row.inventory,
+        colorKey: row.machineKey
       ))
     }
 
@@ -201,9 +206,15 @@ struct SettingsProviderComputer: Identifiable, Equatable {
   var fleetKey: String?
   /// What the account directory last heard this computer holds.
   var inventory: AccountMachineInventorySummary?
+  /// The account's key for this computer: the key the desktop picks its
+  /// color from, so "the teal one" is the same computer on every device.
+  var colorKey: String? = nil
 
   /// Reachable right now, so the phone may read it.
   var isLive: Bool { kind == .focused || kind == .live }
+
+  /// The key the machine color comes from (`MachineAvatar`'s `colorKey`).
+  var identityColorKey: String { colorKey ?? fleetKey ?? id }
 }
 
 /// A computer's glyph, with Windows getting its own. `machineDeviceSymbol`
@@ -235,6 +246,11 @@ final class SettingsEverywhereProvidersModel: ObservableObject {
   @Published private(set) var reads: [String: Read] = [:]
   /// The providers switched off for the open project, on the focused computer.
   @Published private(set) var disabled: Set<String> = []
+  /// The project's list was read. A write before that would save an empty
+  /// list over the one the project holds.
+  @Published private(set) var disabledLoaded = false
+  /// A Re-check is asking every live computer to look again.
+  @Published private(set) var reprobing = false
   /// The Custom harness presets the account saved. Nil while unread.
   @Published private(set) var presets: [SyncMachineInventoryPreset]?
   /// Per-provider account counts reported by `account.getMachineInventory`.
@@ -248,11 +264,19 @@ final class SettingsEverywhereProvidersModel: ObservableObject {
 
   func read(for id: String) -> Read? { reads[id] }
 
+  /// The optimistic copy of the project's list, while a write runs (and the
+  /// old one again when the write fails).
+  func setDisabled(_ next: Set<String>) { disabled = next }
+
+  /// `reprobe` asks each computer to look at its providers again
+  /// (`ai.getStatus` with `force: true`) instead of its cached answer: the
+  /// page's Re-check.
   func load(
     computers: [SettingsProviderComputer],
     syncService: SyncService,
     fleet: MachineFleet,
-    force: Bool = false
+    force: Bool = false,
+    reprobe: Bool = false
   ) async {
     let live = computers.filter(\.isLive)
     let key = live.map(\.id).joined(separator: "|")
@@ -260,7 +284,11 @@ final class SettingsEverywhereProvidersModel: ObservableObject {
     if reading, !force { return }
     readKey = key
     reading = true
-    defer { reading = false }
+    if reprobe { reprobing = true }
+    defer {
+      reading = false
+      if reprobe { reprobing = false }
+    }
     // A computer that left the fleet keeps no answer: the list must not show
     // its providers under a computer that is gone.
     reads = reads.filter { entry in live.contains { $0.id == entry.key } }
@@ -268,7 +296,7 @@ final class SettingsEverywhereProvidersModel: ObservableObject {
       for computer in live {
         group.addTask { @MainActor [weak self] in
           guard let self else { return }
-          let read = await self.readStatus(computer, syncService: syncService, fleet: fleet)
+          let read = await self.readStatus(computer, syncService: syncService, fleet: fleet, reprobe: reprobe)
           self.reads[computer.id] = read
         }
       }
@@ -284,11 +312,12 @@ final class SettingsEverywhereProvidersModel: ObservableObject {
   private func readStatus(
     _ computer: SettingsProviderComputer,
     syncService: SyncService,
-    fleet: MachineFleet
+    fleet: MachineFleet,
+    reprobe: Bool
   ) async -> Read {
     do {
       if computer.kind == .focused {
-        return Read(status: try await syncService.fetchAiSettingsStatus())
+        return Read(status: try await syncService.fetchAiSettingsStatus(force: reprobe))
       }
       guard let key = computer.fleetKey, let connection = fleet.connection(for: key) else {
         return Read(error: "\(computer.name) is no longer connected.")
@@ -300,7 +329,7 @@ final class SettingsEverywhereProvidersModel: ObservableObject {
       let targetProject = machineProjects.first(where: \.booted) ?? machineProjects.first
       let raw = try await connection.sendCommand(
         action: "ai.getStatus",
-        args: [:],
+        args: reprobe ? ["force": true] : [:],
         projectId: targetProject?.projectId,
         projectRootPath: targetProject?.rootPath,
         timeoutNanoseconds: 35_000_000_000
@@ -320,6 +349,7 @@ final class SettingsEverywhereProvidersModel: ObservableObject {
           syncService.supportsRemoteAction("projectConfig.get"),
           let config = try? await syncService.fetchProjectChatConfig() else { return }
     disabled = config.disabledProviders
+    disabledLoaded = true
   }
 
   /// Best effort, and silent against a host that never registered the
@@ -378,6 +408,11 @@ struct SettingsEverywhereProvider: Identifiable, Equatable {
   let answeredLive: Int
   /// The cloud's own tile, for the source line on the provider's page.
   let cloud: ProviderCloudTile?
+  /// The models the live computers report for it, the focused one's first,
+  /// each model once.
+  var models: [SettingsAiStatus.ModelDescriptor] = []
+  /// The runtime version a live computer reports, the focused one's first.
+  var runtimeVersion: String? = nil
 
   /// The computers it works on, the cloud included.
   var signedInPlaces: [Place] { places.filter { $0.state == .connected } }
@@ -490,6 +525,9 @@ struct SettingsEverywhereProvider: Identifiable, Equatable {
     var unchecked: [SettingsProviderComputer] = []
     var answeredLive = 0
     var cloudTile: ProviderCloudTile?
+    var models: [SettingsAiStatus.ModelDescriptor] = []
+    var modelIds = Set<String>()
+    var runtimeVersion: String?
 
     for computer in computers {
       let directoryCount = computer.inventory?.providers.first { $0.provider == id }?.accounts
@@ -536,6 +574,15 @@ struct SettingsEverywhereProvider: Identifiable, Equatable {
         let read = model.read(for: computer.id)
         if let status = read?.status {
           answeredLive += 1
+          for descriptor in status.models?[id] ?? [] where modelIds.insert(descriptor.id).inserted {
+            models.append(descriptor)
+          }
+          if runtimeVersion == nil,
+             let version = status.providerConnections?[id]?.runtimeVersion?
+               .trimmingCharacters(in: .whitespacesAndNewlines),
+             !version.isEmpty {
+            runtimeVersion = version
+          }
           if let row = SettingsProviderRow.row(
             provider: id,
             status: status,
@@ -578,7 +625,9 @@ struct SettingsEverywhereProvider: Identifiable, Equatable {
       checking: checking,
       unchecked: unchecked,
       answeredLive: answeredLive,
-      cloud: cloudTile
+      cloud: cloudTile,
+      models: models,
+      runtimeVersion: runtimeVersion
     )
   }
 }
@@ -586,6 +635,9 @@ struct SettingsEverywhereProvider: Identifiable, Equatable {
 // MARK: - The unified list
 
 /// One list of every provider, then the cloud, then the Custom providers.
+///
+/// A narrow screen shows the grouped rows. A wide one (the open Duo, an iPad)
+/// shows the desktop's `EverywhereGrid`: one card per provider, two across.
 struct SettingsEverywhereProvidersList: View {
   let syncService: SyncService
   let computers: [SettingsProviderComputer]
@@ -593,11 +645,25 @@ struct SettingsEverywhereProvidersList: View {
   @ObservedObject var logins: ProviderLoginsModel
   let cloudOffered: Bool
   @EnvironmentObject private var fleet: MachineFleet
+  @Environment(\.duoLayout) private var duo
   @State private var unsetShown = false
   @State private var signingIn: SettingsEverywhereProvider?
+  /// The width the list has, measured, so the grid shows only where two
+  /// cards fit side by side.
+  @State private var listWidth: CGFloat = 0
+
+  /// Two cards across from this width of the column. Below it a card's
+  /// computer tags wrap to more lines than a row's do.
+  static let gridWidth: CGFloat = 540
 
   private var focused: SettingsProviderComputer? {
     computers.first { $0.kind == .focused }
+  }
+
+  /// The open Duo is the case this is for, but the column decides: held
+  /// upright, Settings is one narrow stack even on the inner display.
+  private var showsGrid: Bool {
+    listWidth >= Self.gridWidth || (duo.isWide && listWidth >= Self.gridWidth - 40)
   }
 
   var body: some View {
@@ -613,12 +679,18 @@ struct SettingsEverywhereProvidersList: View {
     // No heading: the page's own line already says "Your accounts, on every
     // computer", and the desktop puts nothing above its grid either.
     ADESettingsSection {
-      ADESettingsRows {
+      Group {
         if set.isEmpty && unset.isEmpty {
-          ADESettingsLoadingRow(title: "Checking your computers…")
+          ADESettingsRows { ADESettingsLoadingRow(title: "Checking your computers…") }
+        } else if showsGrid {
+          grid(set)
+        } else {
+          ADESettingsRows {
+            ForEach(set) { provider in row(provider) }
+          }
         }
-        ForEach(set) { provider in row(provider) }
       }
+      .onGeometryChange(for: CGFloat.self) { $0.size.width.rounded() } action: { listWidth = $0 }
     }
 
     if !unset.isEmpty {
@@ -634,11 +706,15 @@ struct SettingsEverywhereProvidersList: View {
               : "Show the providers that are not set up")
         }
       ) {
-        ADESettingsRows {
-          if unsetShown {
-            ForEach(unset) { provider in row(provider) }
-          } else {
-            SettingsProviderUnsetSummaryRow(providers: unset, unchecked: unchecked)
+        if unsetShown, showsGrid {
+          grid(unset)
+        } else {
+          ADESettingsRows {
+            if unsetShown {
+              ForEach(unset) { provider in row(provider) }
+            } else {
+              SettingsProviderUnsetSummaryRow(providers: unset, unchecked: unchecked)
+            }
           }
         }
       }
@@ -686,6 +762,54 @@ struct SettingsEverywhereProvidersList: View {
     }
   }
 
+  /// Two cards across, each row as tall as its taller card.
+  private func grid(_ providers: [SettingsEverywhereProvider]) -> some View {
+    let pairs = stride(from: 0, to: providers.count, by: 2).map { start in
+      Array(providers[start..<min(start + 2, providers.count)])
+    }
+    return Grid(horizontalSpacing: 12, verticalSpacing: 12) {
+      ForEach(pairs, id: \.first!.id) { pair in
+        GridRow {
+          ForEach(pair) { provider in card(provider) }
+          if pair.count == 1 { Color.clear.gridCellUnsizedAxes(.vertical) }
+        }
+      }
+    }
+  }
+
+  /// One provider as a card: the link to its page, and its one-tap Sign in
+  /// under the link, never inside it.
+  private func card(_ provider: SettingsEverywhereProvider) -> some View {
+    VStack(spacing: 0) {
+      NavigationLink { detail(provider) } label: {
+        SettingsProviderEverywhereCard(provider: provider)
+      }
+      .buttonStyle(ADEKitRowButtonStyle())
+      Spacer(minLength: 0)
+      if canSignIn(provider) {
+        ADESettingsHairline()
+        HStack {
+          if let line = provider.problemLine {
+            Text(line.text)
+              .font(.system(size: 12, weight: .medium))
+              .foregroundStyle(line.tone.color)
+              .lineLimit(1)
+              .truncationMode(.middle)
+          }
+          Spacer(minLength: 8)
+          Button("Sign in") { signingIn = provider }
+            .buttonStyle(ADEKitButtonStyle())
+            .fixedSize()
+            .accessibilityLabel("Sign in to \(provider.label) on \(focused?.name ?? "this computer")")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+      }
+    }
+    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    .adeKitCard(padding: nil, radius: 16)
+  }
+
   /// One row: the link to the provider's page, with its one-tap Sign in beside
   /// the link rather than inside it. SwiftUI gives a button nested in another
   /// button's label no taps of its own, so inside the link Sign in needed a
@@ -720,6 +844,8 @@ struct SettingsEverywhereProvidersList: View {
       syncService: syncService,
       provider: provider,
       logins: logins,
+      model: model,
+      computers: computers,
       cloudOffered: cloudOffered,
       onChanged: { reload() }
     )
@@ -803,9 +929,92 @@ struct SettingsProviderUnsetSummaryRow: View {
   }
 }
 
+/// The name line of a provider, as the desktop's tile draws it
+/// (`ProviderTileView`): the name, a quiet Preview, and the account count in
+/// plain muted text beside it.
+struct SettingsProviderNameLine: View {
+  let provider: SettingsEverywhereProvider
+  var size: CGFloat = 15
+
+  var body: some View {
+    HStack(alignment: .firstTextBaseline, spacing: 7) {
+      Text(provider.label)
+        .font(.system(size: size, weight: .semibold))
+        .foregroundStyle(provider.isUnset ? ADEColor.textSecondary : ADEColor.textPrimary)
+        .lineLimit(1)
+        .layoutPriority(1)
+      if provider.preview {
+        SettingsProviderPreviewBadge()
+      }
+      if let word = provider.accountWord {
+        Text(word)
+          .font(.system(size: 12))
+          .foregroundStyle(ADEColor.textMuted)
+          .lineLimit(1)
+          .fixedSize()
+      }
+    }
+  }
+}
+
+/// The desktop's `PreviewChip`: a whisper of a hairline capsule.
+struct SettingsProviderPreviewBadge: View {
+  var onBanner = false
+  var light = false
+
+  var body: some View {
+    let ink: Color = onBanner
+      ? (light ? Color.black.opacity(0.62) : Color.white.opacity(0.85))
+      : ADEColor.textMuted
+    Text("Preview")
+      .font(.system(size: 10.5, weight: .medium))
+      .foregroundStyle(ink)
+      .padding(.horizontal, 6)
+      .padding(.vertical, 1.5)
+      .background(
+        Capsule(style: .continuous)
+          .fill(onBanner ? (light ? Color.white.opacity(0.5) : Color.white.opacity(0.14)) : Color.clear)
+      )
+      .overlay(
+        Capsule(style: .continuous)
+          .strokeBorder(onBanner ? ink.opacity(0.45) : ADEColor.textMuted.opacity(0.55), lineWidth: 0.5)
+      )
+      .fixedSize()
+  }
+}
+
+/// The line under a provider's name: what the person has to do, or that it
+/// is not set up, or that the computers are still being asked.
+private struct SettingsProviderStateLine: View {
+  let provider: SettingsEverywhereProvider
+
+  var body: some View {
+    if let line = provider.problemLine {
+      Text(line.text)
+        .font(.system(size: 12.5, weight: .medium))
+        .foregroundStyle(line.tone.color)
+        .lineLimit(2)
+        .fixedSize(horizontal: false, vertical: true)
+    } else if provider.isUnset {
+      Text("Not on your computers")
+        .font(.system(size: 12.5))
+        .foregroundStyle(ADEColor.textMuted)
+        .lineLimit(1)
+    } else if provider.answeredLive == 0, !provider.checking.isEmpty, provider.signedInPlaces.isEmpty {
+      HStack(spacing: 5) {
+        ProgressView().controlSize(.mini)
+        Text("Checking your computers…")
+          .font(.system(size: 12.5))
+          .foregroundStyle(ADEColor.textMuted)
+          .lineLimit(1)
+      }
+    }
+  }
+}
+
 /// One provider in the unified list: the maker's tile, the name with its
-/// preview tag and account count, the one thing to do, and a chip for every
-/// computer it is signed in on.
+/// preview tag and quiet account count, the one thing to do, and each
+/// computer it is signed in on, by its colored tile and name.
 struct SettingsProviderEverywhereRow: View {
   let provider: SettingsEverywhereProvider
   /// False leaves the trailing chevron out, for a row whose Sign in button
@@ -815,35 +1024,12 @@ struct SettingsProviderEverywhereRow: View {
   var body: some View {
     HStack(spacing: 12) {
       ADEBrandTile(brand: .provider(provider.id), size: 32, dimmed: provider.isUnset)
-      VStack(alignment: .leading, spacing: 4) {
-        HStack(spacing: 6) {
-          Text(provider.label)
-            .font(.system(size: 15, weight: .medium))
-            .foregroundStyle(provider.isUnset ? ADEColor.textSecondary : ADEColor.textPrimary)
-            .lineLimit(1)
-          if provider.preview { ADEKitTag(text: "Preview") }
-          if let word = provider.accountWord { ADEKitTag(text: word, keepsCase: true) }
-        }
-        if let line = provider.problemLine {
-          Text(line.text)
-            .font(.system(size: 12.5, weight: .medium))
-            .foregroundStyle(line.tone.color)
-            .lineLimit(2)
-            .fixedSize(horizontal: false, vertical: true)
-        } else if provider.isUnset {
-          Text("Not on your computers")
-            .font(.system(size: 12.5))
-            .foregroundStyle(ADEColor.textMuted)
-            .lineLimit(1)
-        }
+      VStack(alignment: .leading, spacing: 5) {
+        SettingsProviderNameLine(provider: provider)
+        SettingsProviderStateLine(provider: provider)
         if !provider.signedInPlaces.isEmpty {
           SettingsProviderComputerChips(places: provider.signedInPlaces)
-        }
-        if provider.answeredLive == 0, !provider.checking.isEmpty, provider.signedInPlaces.isEmpty {
-          Text("Checking your computers…")
-            .font(.system(size: 12.5))
-            .foregroundStyle(ADEColor.textMuted)
-            .lineLimit(1)
+            .padding(.top, 1)
         }
       }
       .layoutPriority(1)
@@ -852,52 +1038,180 @@ struct SettingsProviderEverywhereRow: View {
     }
     .padding(.leading, ADEKit.inset)
     .padding(.trailing, showsTrailing ? ADEKit.inset : 0)
-    .padding(.vertical, 11)
-    .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+    .padding(.vertical, 12)
+    .frame(maxWidth: .infinity, minHeight: 58, alignment: .leading)
     .accessibilityElement(children: .combine)
-    .accessibilityLabel(accessibilityText)
-  }
-
-  private var accessibilityText: String {
-    var parts = [provider.label]
-    if provider.preview { parts.append("preview") }
-    if let word = provider.accountWord { parts.append(word) }
-    if let line = provider.problemLine { parts.append(line.text) }
-    let names = provider.signedInPlaces.map(\.computer.name)
-    if !names.isEmpty { parts.append("Signed in on \(names.joined(separator: ", "))") }
-    return parts.joined(separator: ", ")
+    .accessibilityLabel(settingsProviderAccessibilityText(provider))
   }
 }
 
-/// Every computer a provider is signed in on, as compact chips that wrap: a
-/// device glyph and the computer's name. A narrow iPhone wraps them instead of
-/// cutting a name in half.
+/// One provider as a card of the wide grid (`EverywhereGrid`): the maker tile,
+/// untruncated name + optional Preview badge on line 1, quiet account count
+/// underneath so narrow two-column Duo cards never clip names, and the desktop
+/// computer tiles below.
+struct SettingsProviderEverywhereCard: View {
+  let provider: SettingsEverywhereProvider
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      HStack(alignment: .top, spacing: 10) {
+        ADEBrandTile(brand: .provider(provider.id), size: 34, dimmed: provider.isUnset)
+          .padding(.top, 1)
+        VStack(alignment: .leading, spacing: 3) {
+          HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text(provider.label)
+              .font(.system(size: 15, weight: .semibold))
+              .foregroundStyle(provider.isUnset ? ADEColor.textSecondary : ADEColor.textPrimary)
+              .lineLimit(1)
+              .layoutPriority(1)
+            if provider.preview {
+              SettingsProviderPreviewBadge()
+            }
+          }
+          if let word = provider.accountWord {
+            Text(word)
+              .font(.system(size: 12))
+              .foregroundStyle(ADEColor.textMuted)
+              .lineLimit(1)
+          }
+          SettingsProviderStateLine(provider: provider)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+      }
+      if !provider.signedInPlaces.isEmpty {
+        SettingsProviderComputerChips(places: provider.signedInPlaces)
+      }
+    }
+    .padding(14)
+    .frame(maxWidth: .infinity, alignment: .topLeading)
+    .contentShape(Rectangle())
+    .accessibilityElement(children: .combine)
+    .accessibilityLabel(settingsProviderAccessibilityText(provider))
+  }
+}
+
+private func settingsProviderAccessibilityText(_ provider: SettingsEverywhereProvider) -> String {
+  var parts = [provider.label]
+  if provider.preview { parts.append("preview") }
+  if let word = provider.accountWord { parts.append(word) }
+  if let line = provider.problemLine { parts.append(line.text) }
+  let names = provider.signedInPlaces.map(\.computer.name)
+  if !names.isEmpty { parts.append("Signed in on \(names.joined(separator: ", "))") }
+  return parts.joined(separator: ", ")
+}
+
+/// Every computer a provider is signed in on, as the desktop draws them
+/// (`ComputerTile` in `AccountPlaces.tsx`): the computer's colored tile and
+/// its name in plain text, no box around the name. They wrap on a narrow
+/// iPhone instead of cutting a name in half.
 struct SettingsProviderComputerChips: View {
   let places: [SettingsEverywhereProvider.Place]
 
   var body: some View {
-    LaneChipFlowLayout(spacing: 6, lineSpacing: 5) {
+    LaneChipFlowLayout(spacing: 10, lineSpacing: 5) {
       ForEach(places) { place in
         HStack(spacing: 4) {
-          Image(systemName: place.computer.symbol)
-            .font(.system(size: 9.5, weight: .semibold))
-            .symbolVariant(place.computer.kind == .cloud ? .fill : .none)
+          SettingsMachineIdentityTile(
+            colorKey: place.computer.identityColorKey,
+            symbol: place.computer.symbol,
+            dimmed: place.lastKnown,
+            isCloud: place.computer.kind == .cloud
+          )
           Text(place.computer.name)
             .font(.system(size: 11.5))
+            .foregroundStyle(place.lastKnown ? ADEColor.textMuted : ADEColor.textSecondary)
             .lineLimit(1)
             .truncationMode(.middle)
             .frame(maxWidth: 150, alignment: .leading)
             .fixedSize(horizontal: false, vertical: true)
         }
-        .foregroundStyle(place.lastKnown ? ADEColor.textMuted : ADEColor.textSecondary)
-        .padding(.horizontal, 6)
-        .padding(.vertical, 2.5)
-        .background(
-          ADEColor.textPrimary.opacity(0.06),
-          in: RoundedRectangle(cornerRadius: 5, style: .continuous)
-        )
       }
     }
+    .accessibilityHidden(true)
+  }
+}
+
+// MARK: - Machine identity (desktop `MachineIdentity.tsx`)
+
+/// The desktop's machine colors (`MACHINE_COLORS`): Indigo, Teal, Amber,
+/// Pink, Sky, Lime, Orange. Distinct in dark and light, and none reads as an
+/// error or a warning.
+let settingsMachineColors: [UInt32] = [0x7C83FF, 0x2BC4B4, 0xE8A33D, 0xE26FB1, 0x3AA8E8, 0x8FC93A, 0xF08A4B]
+
+/// A machine's color from its stable key, by the desktop's own FNV-1a hash
+/// (`defaultMachineColor`), so one computer wears one color on every device.
+func settingsMachineColor(_ key: String) -> Color {
+  settingsProviderHexColor(settingsMachineColors[Int(settingsMachineColorHash(key) % UInt32(settingsMachineColors.count))])
+}
+
+/// FNV-1a over the key's UTF-16 code units, as `hashKey` in
+/// `MachineIdentity.tsx` runs it over `charCodeAt`.
+func settingsMachineColorHash(_ key: String) -> UInt32 {
+  var hash: UInt32 = 2_166_136_261
+  for unit in key.utf16 {
+    hash ^= UInt32(unit)
+    hash = hash &* 16_777_619
+  }
+  return hash
+}
+
+func settingsProviderHexColor(_ hex: UInt32, _ alpha: Double = 1) -> Color {
+  Color(
+    red: Double((hex >> 16) & 0xFF) / 255,
+    green: Double((hex >> 8) & 0xFF) / 255,
+    blue: Double(hex & 0xFF) / 255,
+    opacity: alpha
+  )
+}
+
+/// A computer's tile (`MachineAvatar`, `ComputerTile`): its device glyph in
+/// the machine's own color on a faint wash of it. The cloud wears its own
+/// mark: the violet-to-sky gradient cloud.
+struct SettingsMachineIdentityTile: View {
+  let colorKey: String
+  let symbol: String
+  var size: CGFloat = 15
+  var dimmed = false
+  var isCloud = false
+
+  /// The cloud's colors (`CloudMark brand`).
+  static let cloudGradient = LinearGradient(
+    colors: [settingsProviderHexColor(0xA855F7), settingsProviderHexColor(0x6366F1), settingsProviderHexColor(0x38BDF8)],
+    startPoint: .topLeading,
+    endPoint: .bottomTrailing
+  )
+
+  var body: some View {
+    let shape = RoundedRectangle(cornerRadius: size * 0.27, style: .continuous)
+    Group {
+      if isCloud {
+        shape
+          .fill(LinearGradient(
+            colors: [settingsProviderHexColor(0xA855F7, 0.16), settingsProviderHexColor(0x38BDF8, 0.12)],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+          ))
+          .overlay(shape.strokeBorder(settingsProviderHexColor(0x8B5CF6, 0.30), lineWidth: 0.75))
+          .overlay(
+            Image(systemName: "cloud.fill")
+              .font(.system(size: size * 0.58, weight: .semibold))
+              .foregroundStyle(Self.cloudGradient)
+          )
+      } else {
+        let color = settingsMachineColor(colorKey)
+        shape
+          .fill(color.opacity(0.10))
+          .overlay(shape.strokeBorder(color.opacity(0.22), lineWidth: 0.75))
+          .overlay(
+            Image(systemName: symbol)
+              .font(.system(size: size * 0.6, weight: .semibold))
+              .foregroundStyle(color)
+          )
+      }
+    }
+    .frame(width: size, height: size)
+    .saturation(dimmed ? 0.35 : 1)
+    .opacity(dimmed ? 0.55 : 1)
     .accessibilityHidden(true)
   }
 }
@@ -908,10 +1222,10 @@ struct SettingsProviderComputerChips: View {
 struct SettingsCloudProvidersRow: View {
   var body: some View {
     HStack(spacing: 12) {
-      ADESettingsIconTile(symbol: "cloud", tint: .blue, size: 32, solid: true)
+      SettingsMachineIdentityTile(colorKey: SettingsProvidersPage.cloudScopeId, symbol: "cloud", size: 32, isCloud: true)
       VStack(alignment: .leading, spacing: 2) {
         Text(Brand.cloudName)
-          .font(.system(size: 15, weight: .medium))
+          .font(.system(size: 15, weight: .semibold))
           .foregroundStyle(ADEColor.textPrimary)
           .lineLimit(1)
         Text("The accounts its chats use")
@@ -925,8 +1239,8 @@ struct SettingsCloudProvidersRow: View {
       ADESettingsChevron()
     }
     .padding(.horizontal, ADEKit.inset)
-    .padding(.vertical, 11)
-    .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+    .padding(.vertical, 12)
+    .frame(maxWidth: .infinity, minHeight: 58, alignment: .leading)
     .accessibilityElement(children: .combine)
     .accessibilityLabel("\(Brand.cloudName), the accounts its chats use")
   }
@@ -1024,12 +1338,15 @@ struct SettingsCustomProviderRow: View {
 /// with their smart switching, and the account's sign-ins or Claude passes.
 ///
 /// Provider-first, as the desktop's `ProviderDetailPage` is: the page is about
-/// the provider, and the computers are rows inside it. It used to be one
-/// computer's provider, so one Claude was a different page per computer.
+/// the provider, and the computers are rows inside it. The maker's banner
+/// (`ProviderHero`) carries the name, so the bar carries no second copy of it.
 struct SettingsProviderDetailPage: View {
   let syncService: SyncService
   let provider: SettingsEverywhereProvider
   @ObservedObject var logins: ProviderLoginsModel
+  @ObservedObject var model: SettingsEverywhereProvidersModel
+  /// The computers the list reads, so Re-check asks the same ones.
+  var computers: [SettingsProviderComputer] = []
   var cloudOffered = false
   let onChanged: () -> Void
   @EnvironmentObject private var fleet: MachineFleet
@@ -1037,7 +1354,13 @@ struct SettingsProviderDetailPage: View {
   /// Which computer's logins the Accounts section shows. Nil takes the first.
   @State private var accountsComputerId: String?
   @State private var signingIn = false
+  @State private var usage: SettingsProviderHeroUsage?
+  @State private var modelsExpanded = false
+  @State private var modelQuery = ""
+  @State private var savingProject = false
+  @State private var toast: ADEToastMessage?
 
+  private var brand: SettingsProviderBrand { .of(provider.id) }
   private var kind: WorkProviderSignInKind { workProviderSignInKind(provider.id) }
   private var focused: SettingsProviderComputer? {
     provider.places.first { $0.computer.kind == .focused }?.computer
@@ -1052,16 +1375,20 @@ struct SettingsProviderDetailPage: View {
   /// Claude and Codex keep several logins on one computer, with one of them
   /// taking new chats. Every other provider has one.
   private var multiAccount: ProviderAccountProvider? { ProviderAccountProvider(rawValue: provider.id) }
+  private var offForProject: Bool { model.disabled.contains(provider.id) }
 
   var body: some View {
-    ADESettingsPage(title: provider.label) {
+    // The banner carries the name, so the bar shows none: no second, plain
+    // copy of it above the banner. VoiceOver and the back button keep it.
+    ADESettingsPage(title: provider.label, showsBarTitle: false) {
       hero
 
       ADESettingsSection(
         "On your computers",
         hint: "Logins live on each computer. A running chat keeps the one it started on.",
         symbol: "desktopcomputer",
-        tint: .blue
+        tint: .blue,
+        trailing: { recheckButton }
       ) {
         ADESettingsRows {
           if provider.places.isEmpty, provider.unchecked.isEmpty {
@@ -1072,6 +1399,8 @@ struct SettingsProviderDetailPage: View {
         }
       }
 
+      projectSection
+      modelsSection
       accountsSection
 
       // The passes and the account's sign-ins, on the provider's own page:
@@ -1094,6 +1423,9 @@ struct SettingsProviderDetailPage: View {
         )
       }
     }
+    .tint(brand.accent)
+    .adeToast($toast)
+    .task(id: provider.id) { await loadUsage() }
     .sheet(isPresented: $signingIn) {
       ProviderSignInSheet(
         provider: provider.id,
@@ -1115,43 +1447,52 @@ struct SettingsProviderDetailPage: View {
   // MARK: Hero
 
   private var hero: some View {
-    HStack(spacing: 12) {
-      ADEBrandTile(brand: .provider(provider.id), size: 44, dimmed: provider.isUnset)
-      VStack(alignment: .leading, spacing: 4) {
-        HStack(spacing: 6) {
-          Text(provider.label)
-            .font(.system(size: 17, weight: .semibold))
-            .foregroundStyle(ADEColor.textPrimary)
-            .lineLimit(1)
-          if provider.preview { ADEKitTag(text: "Preview") }
-        }
-        Text(summaryLine)
-          .font(.system(size: 13))
-          .foregroundStyle(ADEColor.textSecondary)
-          .fixedSize(horizontal: false, vertical: true)
-        if let line = provider.problemLine {
-          ADESettingsStatus(text: line.text, tone: line.tone, truncates: true)
-        } else if !provider.signedInPlaces.isEmpty {
-          ADESettingsStatus(text: "Ready", tone: .ok)
-        }
-      }
-      Spacer(minLength: 0)
-    }
-    .adeKitCard()
-    .accessibilityElement(children: .combine)
-    .accessibilityLabel("\(provider.label). \(summaryLine)")
+    SettingsProviderHeroBanner(
+      providerId: provider.id,
+      title: provider.label,
+      preview: provider.preview,
+      status: heroStatus,
+      chips: [provider.runtimeVersion.map(settingsProviderVersionLabel)].compactMap { $0 },
+      summary: summaryLine,
+      usage: usage,
+      dimmed: provider.isUnset || offForProject,
+      action: heroAction
+    )
   }
 
-  /// "2 accounts · Ready on 3 computers + DAEX Cloud", or what it needs.
+  /// The one Sign in the banner offers: on the computer this phone drives,
+  /// when that is where the sign-in is missing.
+  private var heroAction: SettingsProviderHeroBanner.Action? {
+    guard canSignIn, let problem = provider.liveProblem, problem.computer.kind == .focused else { return nil }
+    return .init(
+      title: provider.signsInAgain ? "Sign in again" : "Sign in",
+      accessibility: "Sign in to \(provider.label) on \(problem.computer.name)",
+      run: { signingIn = true }
+    )
+  }
+
+  /// The banner's state chip, in the desktop's words.
+  private var heroStatus: (text: String, tone: ADEKitTone, checking: Bool) {
+    if offForProject { return ("Off", .neutral, false) }
+    if let problem = provider.liveProblem {
+      return (provider.signsInAgain ? "Sign in again" : "Sign in needed", problem.state == .attention ? .crit : .warn, false)
+    }
+    if !provider.signedInPlaces.isEmpty { return ("Ready", .ok, false) }
+    if provider.answeredLive == 0 { return ("Checking…", .neutral, true) }
+    if provider.isUnset { return ("Not set up", .neutral, false) }
+    return ("No sign-in found", .warn, false)
+  }
+
+  /// "2 accounts · 3 computers + DAEX Cloud", or what it needs.
   private var summaryLine: String {
     var parts: [String] = []
     if let word = provider.accountWord { parts.append(word) }
     let own = provider.ownSignedInPlaces.count
     if own > 0 {
-      parts.append("Ready on \(own) computer\(own == 1 ? "" : "s")"
+      parts.append("\(own) computer\(own == 1 ? "" : "s")"
         + (provider.readyOnCloud ? " + \(Brand.cloudName)" : ""))
     } else if provider.readyOnCloud {
-      parts.append("Ready on \(Brand.cloudName)")
+      parts.append(Brand.cloudName)
     }
     if let problem = provider.liveProblem {
       parts.append("\(provider.signsInAgain ? "Sign in again" : "Needs sign-in") on \(problem.computer.name)")
@@ -1163,6 +1504,205 @@ struct SettingsProviderDetailPage: View {
         : "No sign-in found on your computers")
     }
     return parts.joined(separator: " · ")
+  }
+
+  /// This provider's slice of the account's last 30 days, from every
+  /// computer. Best effort: a host without the read, or with nothing for
+  /// this provider, leaves the banner without its panel.
+  private func loadUsage() async {
+    guard syncService.supportsRemoteAction("usage.getAdeStats"),
+          let stats = try? await syncService.fetchAdeUsageStats(preset: "30d", scope: "account") else { return }
+    usage = SettingsProviderHeroUsage.from(stats, providerId: provider.id)
+  }
+
+  // MARK: Re-check
+
+  /// Asks every live computer to look at its providers again, not to repeat
+  /// what it last saw (`ai.getStatus` with `force: true`).
+  private var recheckButton: some View {
+    Button {
+      Task {
+        await model.load(computers: computers, syncService: syncService, fleet: fleet, force: true, reprobe: true)
+      }
+    } label: {
+      HStack(spacing: 5) {
+        if model.reprobing {
+          ProgressView().controlSize(.mini)
+        } else {
+          Image(systemName: "arrow.clockwise")
+            .font(.system(size: 11, weight: .bold))
+        }
+        Text(model.reprobing ? "Checking…" : "Re-check")
+      }
+    }
+    .buttonStyle(ADEKitButtonStyle())
+    .disabled(model.reprobing || computers.allSatisfy { !$0.isLive })
+    .accessibilityLabel(model.reprobing ? "Checking each computer" : "Re-check \(provider.label) on each computer")
+  }
+
+  // MARK: Project
+
+  /// The open project's switch for this provider (`ai.updateConfig`
+  /// `disabledProviders`). Only after the project's list was read: a write
+  /// from an unread list would turn every other provider back on.
+  @ViewBuilder
+  private var projectSection: some View {
+    if syncService.activeProjectId != nil,
+       syncService.supportsRemoteAction("ai.updateConfig"),
+       model.disabledLoaded {
+      let name = syncService.activeProject?.displayName ?? "this project"
+      ADESettingsSection("Project", symbol: "folder", tint: .teal) {
+        ADESettingsRows {
+          ADESettingsToggleRow(
+            title: "Enabled in \(name)",
+            hint: offForProject
+              ? "New chats in \(name) can't use \(provider.label). Your other projects keep it."
+              : "Turn off to keep \(provider.label) out of new chats in \(name).",
+            isOn: Binding(get: { !offForProject }, set: { setEnabled($0) }),
+            tint: brand.accent,
+            disabled: savingProject
+          )
+        }
+      }
+    }
+  }
+
+  private func setEnabled(_ enabled: Bool) {
+    let previous = model.disabled
+    guard !savingProject, previous.contains(provider.id) == enabled else { return }
+    var next = previous
+    if enabled { next.remove(provider.id) } else { next.insert(provider.id) }
+    model.setDisabled(next)
+    savingProject = true
+    let id = provider.id
+    let label = provider.label
+    Task {
+      defer { savingProject = false }
+      let result = await SettingsPageCopy.commit(
+        failure: enabled ? "Couldn't turn \(label) on." : "Couldn't turn \(label) off.",
+        on: focusedName,
+        revert: { _ in model.setDisabled(previous) }
+      ) {
+        try await syncService.setProjectProviderDisabled(id, disabled: !enabled, currentDisabled: previous)
+      }
+      toast = result ?? ADEToastMessage(text: enabled ? "\(label) is on for this project" : "\(label) is off for this project")
+    }
+  }
+
+  // MARK: Models
+
+  /// The models the computers report for it (`descriptor.models`). A long
+  /// list folds to its first few, with a search once it is open, so a
+  /// provider with 80 models never turns the page into a list of them.
+  @ViewBuilder
+  private var modelsSection: some View {
+    let models = provider.models
+    if !models.isEmpty {
+      let folds = models.count > Self.modelsFolded
+      let query = modelQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+      let shown: [SettingsAiStatus.ModelDescriptor] = {
+        if folds && !modelsExpanded { return Array(models.prefix(Self.modelsFolded)) }
+        guard !query.isEmpty else { return models }
+        return models.filter {
+          $0.label.localizedCaseInsensitiveContains(query) || $0.id.localizedCaseInsensitiveContains(query)
+        }
+      }()
+      ADESettingsSection(
+        "Models · \(models.count)",
+        symbol: "cpu",
+        tint: .violet,
+        trailing: {
+          if folds {
+            Button(modelsExpanded ? "Show fewer" : "Show all \(models.count)") {
+              withAnimation(.snappy(duration: 0.22)) {
+                modelsExpanded.toggle()
+                if !modelsExpanded { modelQuery = "" }
+              }
+            }
+            .buttonStyle(ADEKitButtonStyle())
+          }
+        }
+      ) {
+        if folds && modelsExpanded { modelSearchField }
+        ADESettingsRows {
+          ForEach(shown) { descriptor in modelRow(descriptor) }
+          if shown.isEmpty {
+            ADESettingsRow("No models match \u{201C}\(query)\u{201D}")
+          }
+        }
+      }
+    }
+  }
+
+  private static let modelsFolded = 6
+
+  private var modelSearchField: some View {
+    HStack(spacing: 8) {
+      Image(systemName: "magnifyingglass")
+        .font(.system(size: 13, weight: .medium))
+        .foregroundStyle(ADEColor.textMuted)
+      TextField("Search \(provider.label) models", text: $modelQuery)
+        .font(.system(size: 14.5))
+        .textInputAutocapitalization(.never)
+        .autocorrectionDisabled()
+        .submitLabel(.search)
+      if !modelQuery.isEmpty {
+        Button {
+          modelQuery = ""
+        } label: {
+          Image(systemName: "xmark.circle.fill")
+            .foregroundStyle(ADEColor.textMuted)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Clear the search")
+      }
+    }
+    .padding(.horizontal, 12)
+    .frame(minHeight: 40)
+    .adeKitCard(padding: nil, radius: 12)
+  }
+
+  private func modelRow(_ descriptor: SettingsAiStatus.ModelDescriptor) -> some View {
+    let isDefault = descriptor.isDefault == true
+    let detail = descriptor.description?.trimmingCharacters(in: .whitespacesAndNewlines)
+    return HStack(alignment: .firstTextBaseline, spacing: 8) {
+      VStack(alignment: .leading, spacing: 2) {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+          Text(descriptor.label)
+            .font(.system(size: 14.5, weight: isDefault ? .semibold : .regular))
+            .foregroundStyle(ADEColor.textPrimary)
+            .lineLimit(1)
+          if isDefault {
+            Image(systemName: "star.fill")
+              .font(.system(size: 10, weight: .semibold))
+              .foregroundStyle(brand.accent)
+              .accessibilityHidden(true)
+          }
+        }
+        if let detail, !detail.isEmpty {
+          Text(detail)
+            .font(.system(size: 12))
+            .foregroundStyle(ADEColor.textMuted)
+            .lineLimit(2)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      }
+      .layoutPriority(1)
+      Spacer(minLength: 8)
+      if descriptor.id != descriptor.label {
+        Text(descriptor.id)
+          .font(.adeMono(11))
+          .foregroundStyle(ADEColor.textMuted)
+          .lineLimit(1)
+          .truncationMode(.middle)
+          .frame(maxWidth: 150, alignment: .trailing)
+      }
+    }
+    .padding(.horizontal, ADEKit.inset)
+    .padding(.vertical, 10)
+    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+    .accessibilityElement(children: .combine)
+    .accessibilityLabel(isDefault ? "\(descriptor.label), default" : descriptor.label)
   }
 
   // MARK: One computer's row
@@ -1202,10 +1742,12 @@ struct SettingsProviderDetailPage: View {
     @ViewBuilder control: () -> Control
   ) -> some View {
     HStack(spacing: 12) {
-      ADESettingsIconTile(
+      SettingsMachineIdentityTile(
+        colorKey: computer.identityColorKey,
         symbol: computer.symbol,
-        tint: computer.isLive ? .accent : .slate,
-        size: 32
+        size: 30,
+        dimmed: !computer.isLive && computer.kind != .cloud,
+        isCloud: computer.kind == .cloud
       )
       VStack(alignment: .leading, spacing: 2) {
         Text(computer.name)
@@ -1324,6 +1866,482 @@ struct SettingsProviderDetailPage: View {
       canChange: picked.host.canChangeProviderAccounts
     )
     .id(machine.id)
+  }
+}
+
+/// "v2.1.4" from what a host reports ("2.1.4", "v2.1.4", "claude 2.1.4").
+func settingsProviderVersionLabel(_ raw: String) -> String {
+  let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+  let last = value.split(separator: " ").last.map(String.init) ?? value
+  return last.lowercased().hasPrefix("v") ? last : "v\(last)"
+}
+
+// MARK: - The maker's banner (desktop `providerBrand.tsx`, `ProviderHero.tsx`)
+
+/// One maker's colors, as the desktop's provider page wears them: the
+/// accent that tints the page, the banner's gradient and its soft lights,
+/// whether the banner is light (dark text), and the side of the standing logo.
+struct SettingsProviderBrand {
+  /// A soft light on the banner (`radial-gradient(… at x y)`).
+  struct Glow {
+    let color: Color
+    let center: UnitPoint
+    /// How far it reaches, as a share of the banner.
+    let reach: CGFloat
+  }
+
+  let accentHex: UInt32
+  /// A black-and-white maker: the accent mixes with the text color, so it
+  /// reads in light and dark alike.
+  var neutral = false
+  let stops: [UInt32]
+  var glows: [Glow] = []
+  var lightBanner = false
+  /// A saturated banner white text reads on without a heavy shade.
+  var softShade = false
+  /// The standing logo's side, a dark shade of the maker's color.
+  let side: UInt32
+
+  /// The page's accent.
+  var accent: Color {
+    guard neutral else { return settingsProviderHexColor(accentHex) }
+    let hex = accentHex
+    return Color(uiColor: UIColor { traits in
+      let mix: CGFloat = 0.45
+      let target: CGFloat = traits.userInterfaceStyle == .dark ? 1 : 0
+      func channel(_ shift: UInt32) -> CGFloat {
+        let value = CGFloat((hex >> shift) & 0xFF) / 255
+        return value * (1 - mix) + target * mix
+      }
+      return UIColor(red: channel(16), green: channel(8), blue: channel(0), alpha: 1)
+    })
+  }
+
+  var ink: Color { lightBanner ? settingsProviderHexColor(0x141414) : .white }
+
+  private static func glow(_ hex: UInt32, _ alpha: Double, _ x: CGFloat, _ y: CGFloat, reach: CGFloat) -> Glow {
+    Glow(color: settingsProviderHexColor(hex, alpha), center: UnitPoint(x: x, y: y), reach: reach)
+  }
+
+  private static func white(_ alpha: Double, _ x: CGFloat, _ y: CGFloat, reach: CGFloat = 0.6) -> Glow {
+    glow(0xFFFFFF, alpha, x, y, reach: reach)
+  }
+
+  static func of(_ providerId: String) -> SettingsProviderBrand {
+    switch ADESharedTheme.providerFamilyKey(for: providerId) {
+    case "claude":
+      return .init(accentHex: 0xD97757, stops: [0xC9653F, 0xD97757, 0xE0896A],
+                   glows: [white(0.16, 0.85, 0)], softShade: true, side: 0x9C3E1C)
+    case "codex":
+      return .init(accentHex: 0x5866F5, stops: [0x3D48D8, 0x5866F5, 0x717DFF],
+                   glows: [white(0.20, 0.88, 0), glow(0x1F2A9C, 0.45, 0.05, 1.1, reach: 0.7)], softShade: true, side: 0x1F2A9C)
+    case "copilot":
+      return .init(accentHex: 0x7448FF, stops: [0x2A00B8, 0x5E35E8, 0x7448FF],
+                   glows: [white(0.18, 0.88, 0)], side: 0x2A0C8F)
+    case "qwen":
+      return .init(accentHex: 0x615CED, stops: [0x3F38D6, 0x615CED, 0x7A4FE8],
+                   glows: [white(0.22, 0.9, 0, reach: 0.55), glow(0x8C50FF, 0.55, 0.1, 1, reach: 0.6)], softShade: true, side: 0x231C8C)
+    case "kimi":
+      return .init(accentHex: 0x1783FF, stops: [0x111214, 0x050506],
+                   glows: [glow(0x1783FF, 0.55, 0.82, 0.2, reach: 0.55), white(0.10, 0.1, 1.2)], side: 0x0E4C9E)
+    case "antigravity":
+      return .init(accentHex: 0x4B8DF8, stops: [0x1B1C20, 0x0E0F12],
+                   glows: [glow(0x4285F4, 0.50, 0.7, 0, reach: 0.6), glow(0x9B72CB, 0.42, 0.88, 1, reach: 0.55),
+                           glow(0x34A853, 0.24, 0.52, 1.1, reach: 0.5)], side: 0x1A3C7A)
+    case "cursor":
+      return .init(accentHex: 0x9A9AA4, neutral: true, stops: [0x1B1B1F, 0x0B0B0D, 0x26262B],
+                   glows: [white(0.16, 0.85, 0.1)], side: 0x3A3A42)
+    case "droid":
+      return .init(accentHex: 0xF98A07, stops: [0xF98A07, 0xFFB300],
+                   glows: [white(0.28, 0.85, 0)], lightBanner: true, side: 0x7A4300)
+    case "muse":
+      return .init(accentHex: 0x0866FF, stops: [0xE9EEF5, 0xD6E1F0],
+                   glows: [white(0.7, 0.85, 0), glow(0x0866FF, 0.10, 0.1, 1.1, reach: 0.6)], lightBanner: true, side: 0x8FA3C0)
+    case "pi":
+      return .init(accentHex: 0x8E8E8E, neutral: true, stops: [0x2B2B2B, 0x0E0E0E],
+                   glows: [white(0.12, 0.85, 0.05), white(0.05, 0.1, 1.1)], side: 0x3A3A3A)
+    case "opencode":
+      return .init(accentHex: 0xA39E9E, neutral: true, stops: [0x1A1717, 0x0F0D0D],
+                   glows: [glow(0xF1ECEC, 0.12, 0.8, 0.5, reach: 0.65)], side: 0x3A3434)
+    case "grok":
+      return .init(accentHex: 0xA8A8A8, neutral: true, stops: [0x0A0A0A, 0x000000],
+                   glows: [white(0.24, 0.78, 0.5, reach: 0.6), white(0.16, 0.78, 0.5, reach: 0.3)], side: 0x45454A)
+    case "devin":
+      return .init(accentHex: 0xB4B4B4, neutral: true, stops: [0x16181D, 0x050505],
+                   glows: [glow(0x7AA8FF, 0.22, 0.86, 0.05, reach: 0.55), white(0.08, 0.1, 1.1)], side: 0x3C3C40)
+    default:
+      return .init(accentHex: 0x7C83FF, stops: [0x2A2A2F, 0x0B0B0D],
+                   glows: [white(0.12, 0.85, 0)], side: 0x2A2A2F)
+    }
+  }
+}
+
+/// This provider's slice of the account's last 30 days (`usageFor` in
+/// `ProviderHero.tsx`).
+struct SettingsProviderHeroUsage: Equatable {
+  struct Model: Equatable, Identifiable {
+    let id: String
+    let label: String
+    let tokens: Int
+  }
+
+  let tokens: Int
+  let costUsd: Double
+  /// The figures add up every computer of the account, not just one.
+  let allMachines: Bool
+  let models: [Model]
+
+  /// Nil when it ran nothing, so the banner stays compact.
+  static func from(_ stats: MobileAdeUsageStats, providerId: String) -> SettingsProviderHeroUsage? {
+    let family = ADESharedTheme.providerFamilyKey(for: providerId)
+    let rows = (stats.providers ?? []).filter { ADESharedTheme.providerFamilyKey(for: $0.provider) == family }
+    let tokens = rows.reduce(0) { $0 + ($1.totalTokens ?? 0) }
+    guard tokens > 0 else { return nil }
+    let cost = rows.reduce(0.0) { $0 + ($1.rangeCostUsd ?? 0) }
+    var byModel: [String: Int] = [:]
+    for row in stats.models ?? [] where ADESharedTheme.providerFamilyKey(for: row.provider) == family {
+      byModel[row.model, default: 0] += row.totalTokens ?? 0
+    }
+    let models = byModel
+      .filter { $0.value > 0 }
+      .sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }
+      .prefix(3)
+      .map { Model(id: $0.key, label: workPrettyModelNameFromId($0.key) ?? $0.key, tokens: $0.value) }
+    return SettingsProviderHeroUsage(
+      tokens: tokens,
+      costUsd: cost,
+      allMachines: stats.scope == "account",
+      models: models
+    )
+  }
+}
+
+/// The top of a provider's page (`ProviderHero`): the maker's banner, its
+/// logo standing on it, the name once, its state, and what the account ran
+/// on it in the last 30 days.
+struct SettingsProviderHeroBanner: View {
+  struct Action {
+    let title: String
+    let accessibility: String
+    let run: () -> Void
+  }
+
+  let providerId: String
+  let title: String
+  /// A line under the name ("On DAEX Cloud").
+  var subtitle: String? = nil
+  var preview = false
+  var status: (text: String, tone: ADEKitTone, checking: Bool)? = nil
+  /// Short facts as chips after the state: the account, the version.
+  var chips: [String] = []
+  var summary: String? = nil
+  var usage: SettingsProviderHeroUsage? = nil
+  /// Not set up, or off for the project: the logo steps back.
+  var dimmed = false
+  var action: Action? = nil
+  @State private var width: CGFloat = 0
+
+  private var brand: SettingsProviderBrand { .of(providerId) }
+  /// Room for the usage panel beside the name rather than under it.
+  private var wide: Bool { width >= 620 }
+
+  var body: some View {
+    let brand = self.brand
+    let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+    Group {
+      if wide, let usage {
+        HStack(alignment: .center, spacing: 22) {
+          identity.frame(maxWidth: .infinity, alignment: .leading)
+          SettingsProviderHeroUsagePanel(usage: usage, light: brand.lightBanner)
+            .frame(width: min(340, width * 0.42))
+        }
+      } else {
+        VStack(alignment: .leading, spacing: 16) {
+          identity
+          if let usage {
+            SettingsProviderHeroUsagePanel(usage: usage, light: brand.lightBanner)
+          }
+        }
+      }
+    }
+    .padding(.horizontal, 18)
+    .padding(.top, 20)
+    .padding(.bottom, 18)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .foregroundStyle(brand.ink)
+    .background { SettingsProviderBannerBackground(brand: brand) }
+    .clipShape(shape)
+    .overlay(shape.strokeBorder(settingsProviderHexColor(brand.accentHex, 0.30), lineWidth: 0.75))
+    .shadow(color: settingsProviderHexColor(brand.accentHex, 0.28), radius: 18, x: 0, y: 12)
+    .onGeometryChange(for: CGFloat.self) { $0.size.width.rounded() } action: { width = $0 }
+    .accessibilityElement(children: .contain)
+  }
+
+  private var identity: some View {
+    let brand = self.brand
+    return VStack(alignment: .leading, spacing: 12) {
+      HStack(alignment: .center, spacing: 16) {
+        SettingsProviderStandingMark(providerId: providerId, side: settingsProviderHexColor(brand.side), dimmed: dimmed)
+        VStack(alignment: .leading, spacing: 5) {
+          HStack(alignment: .center, spacing: 8) {
+            Text(title)
+              .font(.system(size: 24, weight: .bold))
+              .tracking(-0.3)
+              .lineLimit(2)
+              .minimumScaleFactor(0.8)
+              .shadow(color: brand.lightBanner ? .clear : .black.opacity(0.22), radius: 8, y: 1)
+              .accessibilityAddTraits(.isHeader)
+            if preview { SettingsProviderPreviewBadge(onBanner: true, light: brand.lightBanner) }
+          }
+          if let subtitle {
+            Text(subtitle)
+              .font(.system(size: 13, weight: .medium))
+              .opacity(0.85)
+              .lineLimit(1)
+          }
+        }
+        .layoutPriority(1)
+        Spacer(minLength: 0)
+      }
+      if status != nil || !chips.isEmpty {
+        LaneChipFlowLayout(spacing: 6, lineSpacing: 6) {
+          if let status {
+            SettingsProviderHeroChip(light: brand.lightBanner) {
+              HStack(spacing: 6) {
+                if status.checking {
+                  ProgressView().controlSize(.mini).tint(brand.ink)
+                } else {
+                  Circle()
+                    .fill(heroDot(status.tone, light: brand.lightBanner))
+                    .frame(width: 7, height: 7)
+                }
+                Text(status.text)
+              }
+            }
+          }
+          ForEach(chips, id: \.self) { chip in
+            SettingsProviderHeroChip(light: brand.lightBanner) { Text(chip).lineLimit(1).truncationMode(.middle) }
+          }
+        }
+      }
+      if let summary {
+        Text(summary)
+          .font(.system(size: 13))
+          .opacity(0.82)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      if let action {
+        Button(action.title, action: action.run)
+          .font(.system(size: 13.5, weight: .semibold))
+          .foregroundStyle(brand.lightBanner ? Color.white : settingsProviderHexColor(0x141414))
+          .padding(.horizontal, 16)
+          .frame(minHeight: 34)
+          .background(brand.lightBanner ? settingsProviderHexColor(0x141414) : Color.white, in: Capsule(style: .continuous))
+          .buttonStyle(.plain)
+          .accessibilityLabel(action.accessibility)
+      }
+    }
+  }
+
+  /// The state dot, bright enough to read on the banner.
+  private func heroDot(_ tone: ADEKitTone, light: Bool) -> Color {
+    switch tone {
+    case .ok: return settingsProviderHexColor(light ? 0x15803D : 0x4ADE80)
+    case .warn: return settingsProviderHexColor(light ? 0xB45309 : 0xFBBF24)
+    case .crit: return settingsProviderHexColor(light ? 0xB91C1C : 0xF87171)
+    case .accent: return light ? settingsProviderHexColor(0x141414) : .white
+    case .neutral: return light ? Color.black.opacity(0.4) : Color.white.opacity(0.6)
+    }
+  }
+}
+
+/// The banner's paint: the maker's gradient, its soft lights, and a shade so
+/// the text reads on any of them.
+struct SettingsProviderBannerBackground: View {
+  let brand: SettingsProviderBrand
+
+  var body: some View {
+    ZStack {
+      LinearGradient(
+        colors: brand.stops.map { settingsProviderHexColor($0) },
+        startPoint: .topLeading,
+        endPoint: .bottomTrailing
+      )
+      ForEach(Array(brand.glows.enumerated()), id: \.offset) { _, glow in
+        EllipticalGradient(
+          colors: [glow.color, glow.color.opacity(0)],
+          center: glow.center,
+          startRadiusFraction: 0,
+          endRadiusFraction: glow.reach
+        )
+      }
+      shade
+    }
+  }
+
+  @ViewBuilder
+  private var shade: some View {
+    if brand.lightBanner {
+      LinearGradient(
+        colors: [Color.white.opacity(0.42), Color.white.opacity(0.10), Color.white.opacity(0.18)],
+        startPoint: .leading,
+        endPoint: .trailing
+      )
+    } else if brand.softShade {
+      LinearGradient(colors: [Color.black.opacity(0.14), .clear], startPoint: .leading, endPoint: .center)
+      LinearGradient(colors: [Color.black.opacity(0.14), .clear], startPoint: .bottom, endPoint: .center)
+    } else {
+      LinearGradient(
+        colors: [Color.black.opacity(0.34), Color.black.opacity(0.10), Color.black.opacity(0.18)],
+        startPoint: .leading,
+        endPoint: .trailing
+      )
+      LinearGradient(colors: [Color.black.opacity(0.26), .clear], startPoint: .bottom, endPoint: .center)
+    }
+  }
+}
+
+/// A frosted chip on the banner (`.ade-pv-hero-chip`).
+struct SettingsProviderHeroChip<Label: View>: View {
+  var light = false
+  @ViewBuilder var label: () -> Label
+
+  var body: some View {
+    label()
+      .font(.system(size: 11.5, weight: .semibold))
+      .padding(.horizontal, 10)
+      .frame(height: 25)
+      .background(light ? Color.white.opacity(0.55) : Color.white.opacity(0.16), in: Capsule(style: .continuous))
+      .overlay(
+        Capsule(style: .continuous)
+          .strokeBorder(light ? Color.black.opacity(0.10) : Color.white.opacity(0.24), lineWidth: 0.75)
+      )
+      .fixedSize(horizontal: false, vertical: true)
+  }
+}
+
+/// The maker's tile standing on the banner as a solid block: its side in a
+/// dark shade of the maker's color, a gloss across the face, and a shadow
+/// under it (`.ade-pv-logo3d`).
+struct SettingsProviderStandingMark: View {
+  let providerId: String
+  let side: Color
+  var size: CGFloat = 56
+  var dimmed = false
+
+  private static let depth = 6
+
+  var body: some View {
+    let radius = size * 0.27
+    ZStack(alignment: .topLeading) {
+      ForEach((1...Self.depth).reversed(), id: \.self) { layer in
+        RoundedRectangle(cornerRadius: radius, style: .continuous)
+          .fill(side)
+          .brightness(-Double(layer) * 0.025)
+          .frame(width: size, height: size)
+          .offset(x: CGFloat(layer) * 0.7, y: CGFloat(layer) * 0.9)
+      }
+      ADEBrandTile(brand: .provider(providerId), size: size)
+        .overlay {
+          RoundedRectangle(cornerRadius: radius, style: .continuous)
+            .fill(LinearGradient(
+              colors: [Color.white.opacity(0.42), Color.white.opacity(0.08), .clear],
+              startPoint: .topLeading,
+              endPoint: .center
+            ))
+            .blendMode(.softLight)
+        }
+        .overlay {
+          RoundedRectangle(cornerRadius: radius, style: .continuous)
+            .strokeBorder(
+              LinearGradient(colors: [Color.white.opacity(0.5), .clear], startPoint: .top, endPoint: .center),
+              lineWidth: 1
+            )
+        }
+    }
+    .frame(
+      width: size + CGFloat(Self.depth) * 0.7,
+      height: size + CGFloat(Self.depth) * 0.9,
+      alignment: .topLeading
+    )
+    .compositingGroup()
+    .shadow(color: .black.opacity(0.32), radius: 10, x: 4, y: 9)
+    .saturation(dimmed ? 0.25 : 1)
+    .opacity(dimmed ? 0.75 : 1)
+    .accessibilityHidden(true)
+  }
+}
+
+/// The 30-day panel on the banner (`.ade-pv-hero-stats`): tokens, the cost
+/// at list price, and the models it ran most, each with a thin bar.
+struct SettingsProviderHeroUsagePanel: View {
+  let usage: SettingsProviderHeroUsage
+  var light = false
+
+  var body: some View {
+    let top = max(1, usage.models.first?.tokens ?? 1)
+    VStack(alignment: .leading, spacing: 12) {
+      Text(usage.allMachines ? "Last 30 days · All machines" : "Last 30 days · One machine")
+        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+        .tracking(0.9)
+        .textCase(.uppercase)
+        .opacity(0.72)
+      HStack(alignment: .firstTextBaseline, spacing: 22) {
+        figure(adeUsageCompact(usage.tokens), "Tokens")
+        figure(adeUsageCost(usage.costUsd), "At list price")
+        Spacer(minLength: 0)
+      }
+      if !usage.models.isEmpty {
+        VStack(alignment: .leading, spacing: 8) {
+          ForEach(usage.models) { model in
+            VStack(alignment: .leading, spacing: 4) {
+              HStack(spacing: 8) {
+                Text(model.label)
+                  .font(.system(size: 11.5, weight: .medium))
+                  .lineLimit(1)
+                  .truncationMode(.middle)
+                Spacer(minLength: 6)
+                Text(adeUsageCompact(model.tokens))
+                  .font(.system(size: 11, weight: .medium).monospacedDigit())
+                  .opacity(0.75)
+              }
+              Capsule(style: .continuous)
+                .fill(light ? Color.black.opacity(0.10) : Color.white.opacity(0.16))
+                .frame(height: 3)
+                .overlay(alignment: .leading) {
+                  Capsule(style: .continuous)
+                    .fill(.foreground.opacity(0.85))
+                    .scaleEffect(x: max(0.04, Double(model.tokens) / Double(top)), y: 1, anchor: .leading)
+                }
+            }
+            .accessibilityElement(children: .combine)
+          }
+        }
+      }
+    }
+    .padding(14)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(
+      light ? Color.white.opacity(0.50) : Color(red: 10 / 255, green: 10 / 255, blue: 12 / 255).opacity(0.34),
+      in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+    )
+    .overlay(
+      RoundedRectangle(cornerRadius: 14, style: .continuous)
+        .strokeBorder(light ? Color.black.opacity(0.08) : Color.white.opacity(0.14), lineWidth: 0.75)
+    )
+    .accessibilityElement(children: .contain)
+  }
+
+  private func figure(_ value: String, _ label: String) -> some View {
+    VStack(alignment: .leading, spacing: 1) {
+      Text(value)
+        .font(.system(size: 19, weight: .bold).monospacedDigit())
+        .tracking(-0.2)
+      Text(label)
+        .font(.system(size: 10.5))
+        .opacity(0.72)
+    }
+    .accessibilityElement(children: .combine)
   }
 }
 

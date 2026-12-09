@@ -1207,7 +1207,13 @@ struct SettingsMachinePage: View {
               }
               : nil
           ),
-          memoryFleetKey: machine.isPrimary ? (syncService.focusedMachineKey ?? machine.machineKey) : machine.machineKey
+          memoryFleetKey: machine.isPrimary ? (syncService.focusedMachineKey ?? machine.machineKey) : machine.machineKey,
+          loadStats: { [syncService] in
+            // The primary rides the main connection; any other its own.
+            let fleetKey = machine.isPrimary ? nil : machine.machineKey
+            if !machine.isPrimary, fleetKey == nil { return nil }
+            return try? await syncService.fetchMachineStats(fleetKey: fleetKey)
+          }
         )
         .confirmationDialog(AccountMachineActionCopy.localRemoveConfirmTitle(machine.name), isPresented: $confirmForget, titleVisibility: .visible) {
           Button("Remove", role: .destructive) {
@@ -1333,7 +1339,11 @@ struct SettingsMachinePageContent: View {
   var actions = SettingsMachinePageActions()
   /// The fleet key the Memory section reads; nil leaves it off.
   var memoryFleetKey: String?
+  /// Reads the machine's system stats (`machine_stats.get`) while it is live.
+  /// Nil, or a read that fails, leaves the System section off.
+  var loadStats: (() async -> SettingsMachineStats?)?
   @State private var showsAllProjects = false
+  @State private var stats: SettingsMachineStats? = nil
 
   /// Long project lists collapse to the first few and one "Show all" row.
   private static let collapsedProjectCount = 6
@@ -1358,6 +1368,16 @@ struct SettingsMachinePageContent: View {
           ADESettingsRows {
             ForEach(statusFacts, id: \.label) { fact in
               ADESettingsValueRow(title: fact.label, value: fact.value)
+            }
+          }
+        }
+
+        if machine.isLive, let stats, !systemFacts(stats).isEmpty {
+          ADESettingsSection("System", symbol: "cpu", tint: .slate) {
+            ADESettingsRows {
+              ForEach(systemFacts(stats), id: \.label) { fact in
+                ADESettingsValueRow(title: fact.label, value: fact.value, hint: fact.hint, tone: fact.tone)
+              }
             }
           }
         }
@@ -1434,11 +1454,25 @@ struct SettingsMachinePageContent: View {
           }
         }
       }
+      // The same centred reading column as every `ADESettingsPage`.
+      .frame(maxWidth: ADESettingsPageLayout.readingWidth, alignment: .leading)
+      .frame(maxWidth: .infinity)
       .padding(.horizontal, 16)
       .padding(.top, 8)
       .padding(.bottom, 36)
     }
     .background(ADEColor.pageBackground.ignoresSafeArea())
+    // One read per machine while it is live: best effort, and silent when the
+    // machine predates `machine_stats.get` or does not answer.
+    .task(id: "\(machine.id):\(machine.isLive)") {
+      guard machine.isLive, let loadStats else {
+        stats = nil
+        return
+      }
+      let read = await loadStats()
+      guard !Task.isCancelled else { return }
+      stats = read
+    }
   }
 
   private var header: some View {
@@ -1507,6 +1541,61 @@ struct SettingsMachinePageContent: View {
   }
 
   private struct Fact { let label: String; let value: String }
+
+  private struct SystemFact {
+    let label: String
+    let value: String
+    var hint: String?
+    var tone: ADEKitTone?
+  }
+
+  /// The desktop machine page's load rows (`machineSeams.tsx`), from one
+  /// `machine_stats.get` read. A reading the machine has not taken yet is left
+  /// out, never shown as zero.
+  private func systemFacts(_ stats: SettingsMachineStats) -> [SystemFact] {
+    var facts: [SystemFact] = []
+    if let os = nonEmptyTrimmed(stats.osName) {
+      let arch = nonEmptyTrimmed(stats.arch)
+      facts.append(SystemFact(label: "OS", value: arch.map { "\(os) · \($0)" } ?? os))
+    }
+    if let cpu = stats.cpu {
+      var parts: [String] = []
+      if let busy = cpu.busyPercent { parts.append("\(Int(busy.rounded()))%") }
+      if let cores = cpu.cores, cores > 0 { parts.append("\(cores) cores") }
+      if !parts.isEmpty {
+        facts.append(SystemFact(label: "CPU", value: parts.joined(separator: " · "), hint: nonEmptyTrimmed(cpu.model)))
+      }
+    }
+    if let memory = stats.memory, let total = memory.totalBytes, total > 0 {
+      let value = memory.availableBytes.map {
+        "\(Self.bytes($0, style: .memory)) free of \(Self.bytes(total, style: .memory))"
+      } ?? Self.bytes(total, style: .memory)
+      facts.append(SystemFact(label: "Memory", value: value))
+    }
+    if let disk = stats.disk, let total = disk.totalBytes, total > 0, let free = disk.freeBytes {
+      facts.append(SystemFact(
+        label: "Disk",
+        value: "\(Self.bytes(free, style: .file)) free of \(Self.bytes(total, style: .file))",
+        tone: free / total < 0.15 ? .warn : nil
+      ))
+    }
+    if let xcode = stats.xcode, let version = nonEmptyTrimmed(xcode.version) {
+      var value = "Xcode \(version)"
+      if let simulators = xcode.simulators {
+        value += " · \(simulators) simulator\(simulators == 1 ? "" : "s")"
+      }
+      facts.append(SystemFact(
+        label: "Xcode",
+        value: value,
+        hint: (xcode.bootedSimulators ?? 0) > 0 ? "\(xcode.bootedSimulators ?? 0) running" : nil
+      ))
+    }
+    return facts
+  }
+
+  private static func bytes(_ count: Double, style: ByteCountFormatter.CountStyle) -> String {
+    ByteCountFormatter.string(fromByteCount: Int64(max(count, 0)), countStyle: style)
+  }
 
   private var statusFacts: [Fact] {
     var facts: [Fact] = []

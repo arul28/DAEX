@@ -7,14 +7,21 @@ import SwiftUI
 
 // MARK: - Settings page (desktop ModernPage / ModernSection / ModernRows / ModernRow)
 
-/// One calm scrolling column of sections on the page background, under the
-/// page's large title and its one-line description, as the desktop's settings
-/// pages open ("Chat" / "How the chat transcript reads…").
+/// One calm scrolling column of sections on the page background, under a
+/// compact inline bar title and the page's one-line description, as the
+/// desktop's settings pages open ("Chat" / "How the chat transcript reads…").
+///
+/// `maxWidth` keeps the column at a reading width on a wide window (the Duo
+/// open) and centers it; pass `nil` for a page that fills the width, such as a
+/// grid. `showsBarTitle: false` keeps the title for VoiceOver and the back
+/// button but draws nothing in the bar, for a page whose hero shows the name.
 struct ADESettingsPage<Content: View>: View {
   let title: String
   var subtitle: String?
   var scrollToId: String? = nil
   var onScrolled: (() -> Void)? = nil
+  var maxWidth: CGFloat? = ADESettingsPageLayout.readingWidth
+  var showsBarTitle: Bool = true
   @ViewBuilder var content: () -> Content
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -27,15 +34,17 @@ struct ADESettingsPage<Content: View>: View {
           }
           content()
         }
+        .frame(maxWidth: maxWidth ?? .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity)
         .padding(.horizontal, 16)
-        .padding(.top, subtitle == nil ? 12 : 0)
+        .padding(.top, showsBarTitle ? ADESettingsPageLayout.topInset : 2)
         .padding(.bottom, 36)
       }
       .onAppear { scrollIfRequested(proxy) }
       .onChange(of: scrollToId) { _, _ in scrollIfRequested(proxy) }
     }
     .background(ADEColor.pageBackground.ignoresSafeArea())
-    .adeSettingsPageTitle(title)
+    .adeSettingsPageTitle(title, showsBarTitle: showsBarTitle)
   }
 
   private func scrollIfRequested(_ proxy: ScrollViewProxy) {
@@ -53,18 +62,27 @@ struct ADESettingsPage<Content: View>: View {
   }
 }
 
-/// The page's one-line description, in the page under its large title. Not
-/// the bar's subtitle: the bar cut it to "…" once the title collapsed.
+/// The shared measures of a settings page's column.
+enum ADESettingsPageLayout {
+  /// The widest a single-column page reads well; wider windows center it.
+  static let readingWidth: CGFloat = 720
+  /// The gap under the inline bar before the first line of the page.
+  static let topInset: CGFloat = 4
+}
+
+/// The page's one-line description, at the top of the page under the inline
+/// bar title: the desktop's compact muted 13pt line, not a paragraph.
 struct ADESettingsPageIntro: View {
   let text: String
 
   var body: some View {
     Text(text)
-      .font(.system(size: 15))
+      .font(.system(size: 13))
       .foregroundStyle(ADEColor.textSecondary)
       .fixedSize(horizontal: false, vertical: true)
       .frame(maxWidth: .infinity, alignment: .leading)
-      // Sits under the title, so closer to it than to the first section.
+      // Introduces the first section, so it sits closer to it than the gap
+      // between two sections.
       .padding(.bottom, -6)
   }
 }
@@ -75,6 +93,8 @@ extension ADESettingsPage {
     route: SettingsRoute,
     scrollToId: String? = nil,
     onScrolled: (() -> Void)? = nil,
+    maxWidth: CGFloat? = ADESettingsPageLayout.readingWidth,
+    showsBarTitle: Bool = true,
     @ViewBuilder content: @escaping () -> Content
   ) {
     self.init(
@@ -82,47 +102,65 @@ extension ADESettingsPage {
       subtitle: route.subtitle,
       scrollToId: scrollToId,
       onScrolled: onScrolled,
+      maxWidth: maxWidth,
+      showsBarTitle: showsBarTitle,
       content: content
     )
   }
 }
 
 extension View {
-  /// The settings page title bar: the large title, the glass bar, and Close
-  /// where the stack has one. For a page that draws its own scroll view
-  /// instead of `ADESettingsPage`, with `ADESettingsPageIntro` first in it.
-  func adeSettingsPageTitle(_ title: String) -> some View {
+  /// The settings page title bar: a compact inline title, the glass bar, and
+  /// Close where the stack has one. For a page that draws its own scroll view
+  /// or List instead of `ADESettingsPage`, with `ADESettingsPageIntro` first in it.
+  ///
+  /// `showsBarTitle: false` (or an empty title) leaves the bar empty while
+  /// `navigationTitle` still names the page for VoiceOver and the back button.
+  func adeSettingsPageTitle(_ title: String, showsBarTitle: Bool = true) -> some View {
     adeNavigationGlass()
       .navigationTitle(title)
-      .navigationBarTitleDisplayMode(.large)
-      .modifier(ADESettingsWrappingLargeTitle(title: title))
+      .modifier(ADESettingsTitleDisplay(title: title, showsBarTitle: showsBarTitle && !title.isEmpty))
       .settingsPageClose()
   }
 }
 
-/// At the accessibility text sizes the bar's large title cuts a long name to
-/// "Deleted & arc…". There the page draws its own large title, which wraps;
-/// the bar keeps `navigationTitle` for the collapsed title and VoiceOver.
-private struct ADESettingsWrappingLargeTitle: ViewModifier {
+/// Settings titles sit inline in the bar: a large title spent ~90pt of each
+/// page on its name. At the accessibility text sizes the inline title cuts a
+/// long name to "Deleted & arc…", so there the page draws its own large title,
+/// which wraps; the bar keeps `navigationTitle` for the collapsed title.
+private struct ADESettingsTitleDisplay: ViewModifier {
   let title: String
+  let showsBarTitle: Bool
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
   func body(content: Content) -> some View {
-    if dynamicTypeSize.isAccessibilitySize {
-      content.toolbar {
-        ToolbarItem(placement: .largeTitle) {
-          Text(title)
-            .font(.largeTitle.weight(.bold))
-            .foregroundStyle(ADEColor.textPrimary)
-            .lineLimit(3)
-            .minimumScaleFactor(0.75)
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityAddTraits(.isHeader)
-        }
-      }
-    } else {
+    if !showsBarTitle {
       content
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+          // A principal item replaces the bar's title; the page's hero
+          // already shows the name.
+          ToolbarItem(placement: .principal) {
+            Color.clear.frame(width: 1, height: 1).accessibilityHidden(true)
+          }
+        }
+    } else if dynamicTypeSize.isAccessibilitySize {
+      content
+        .navigationBarTitleDisplayMode(.large)
+        .toolbar {
+          ToolbarItem(placement: .largeTitle) {
+            Text(title)
+              .font(.largeTitle.weight(.bold))
+              .foregroundStyle(ADEColor.textPrimary)
+              .lineLimit(3)
+              .minimumScaleFactor(0.75)
+              .fixedSize(horizontal: false, vertical: true)
+              .frame(maxWidth: .infinity, alignment: .leading)
+              .accessibilityAddTraits(.isHeader)
+          }
+        }
+    } else {
+      content.navigationBarTitleDisplayMode(.inline)
     }
   }
 }
@@ -643,9 +681,11 @@ struct ADESettingsHeader<Trailing: View>: View {
 
   var body: some View {
     HStack(alignment: .bottom, spacing: 8) {
-      HStack(alignment: .top, spacing: 12) {
+      // A hint makes the heading two lines: the tile tops the first one.
+      // Without one, the tile centres on the single title line.
+      HStack(alignment: hint == nil ? .center : .top, spacing: 10) {
         if let symbol {
-          ADESettingsIconTile(symbol: symbol, tint: tint, size: 32)
+          ADESettingsIconTile(symbol: symbol, tint: tint, size: 28)
         }
         headingText
       }
@@ -663,7 +703,7 @@ struct ADESettingsHeader<Trailing: View>: View {
     VStack(alignment: .leading, spacing: 2) {
       if let title {
         Text(title)
-          .font(.system(size: symbol == nil ? 15 : 17, weight: .semibold))
+          .font(.system(size: symbol == nil ? 15 : 16, weight: .semibold))
           .foregroundStyle(ADEColor.textPrimary)
       }
       if let hint {

@@ -2,8 +2,8 @@ import Speech
 import SwiftUI
 
 /// Settings › Chat: the chat settings that live on the connected machine, in
-/// the desktop Chat tab's order (`ChatSection.tsx`): Speed & spend, Next
-/// prompt, Smart decisions and Claude mods, then Scheduled work. Fast mode is
+/// the desktop Chat tab's order (`ChatSection.tsx`): Speed & spend, Composer,
+/// Next prompt, Smart decisions, Agents and Claude mods, then Scheduled work. Fast mode is
 /// the account's; the rest is the active project's `.ade/local.yaml` on that
 /// machine, read with `projectConfig.get` and written with `ai.updateConfig`
 /// like the desktop, so a change here shows there. The transcript and
@@ -135,10 +135,12 @@ struct SettingsChatPage: View {
         ADESettingsNotice(message: SettingsPageCopy.updateADE(on: machine))
       }
     } else if let config {
+      composerSection
       nextPromptSection
       if zen != nil {
         smartDecisionsSection(config)
       }
+      agentsSection
       claudeModsSection
       scheduledWorkSection
     } else if let configError {
@@ -154,6 +156,52 @@ struct SettingsChatPage: View {
         ADESettingsRows {
           ADESettingsLoadingRow()
         }
+      }
+    }
+  }
+
+  /// The desktop's Composer section (`LaunchPromptSection.tsx`): only its
+  /// account-wide key. The phone's own composer sends with its button, so
+  /// the hint says where the switch acts.
+  private var composerSection: some View {
+    let sendOnEnter = config?.isOn(.sendOnEnter) ?? SettingsChatKey.sendOnEnter.defaultOn
+    return ADESettingsSection(
+      SettingsChatTopic.composer.title,
+      hint: "How the prompt box sends on your computers.",
+      symbol: SettingsChatTopic.composer.symbol,
+      tint: SettingsChatTopic.composer.tint
+    ) {
+      ADESettingsRows {
+        toggleRow(
+          "Send with Enter",
+          hint: sendOnEnter
+            ? "Shift+Enter adds a line. Also on a hardware keyboard."
+            : "Enter adds a line. ⌘Enter or Ctrl+Enter sends.",
+          key: .sendOnEnter
+        )
+      }
+    }
+  }
+
+  /// The desktop's Agents section (`ChatAgentsSection.tsx`).
+  private var agentsSection: some View {
+    ADESettingsSection(
+      SettingsChatTopic.agents.title,
+      hint: "What agents can use in this project's chats.",
+      symbol: SettingsChatTopic.agents.symbol,
+      tint: SettingsChatTopic.agents.tint
+    ) {
+      ADESettingsRows {
+        toggleRow(
+          "Let agents ask you questions",
+          hint: "Off, Claude and Codex need your approval before they can show a question.",
+          key: .autoAllowAskUser
+        )
+        toggleRow(
+          "Use your Pi extensions",
+          hint: "In Pi chats with full access. Off, they run with Pi's built-in tools only.",
+          key: .piExtensionsEnabled
+        )
       }
     }
   }
@@ -394,10 +442,12 @@ struct SettingsChatPage: View {
 /// The project's chat settings, one per section. The page without a project
 /// lists the same ones, dimmed, so the two never drift apart.
 private enum SettingsChatTopic: CaseIterable {
-  case nextPrompt, smartDecisions, claudeMods, scheduledWork
+  case composer, nextPrompt, smartDecisions, agents, claudeMods, scheduledWork
 
   var title: String {
     switch self {
+    case .composer: return "Composer"
+    case .agents: return "Agents"
     case .nextPrompt: return "Next prompt"
     case .smartDecisions: return "Smart decisions"
     case .claudeMods: return "Claude mods"
@@ -407,6 +457,8 @@ private enum SettingsChatTopic: CaseIterable {
 
   var symbol: String {
     switch self {
+    case .composer: return "keyboard"
+    case .agents: return "sparkles"
     case .nextPrompt: return "text.cursor"
     case .smartDecisions: return "brain"
     case .claudeMods: return "puzzlepiece.extension"
@@ -419,12 +471,16 @@ private enum SettingsChatTopic: CaseIterable {
     case .nextPrompt, .scheduledWork: return .blue
     case .smartDecisions: return .teal
     case .claudeMods: return .orange
+    case .composer: return .slate
+    case .agents: return .violet
     }
   }
 
   /// The short line the dimmed list shows.
   var preview: String {
     switch self {
+    case .composer: return "Send with Enter on your computers"
+    case .agents: return "Questions and Pi extensions"
     case .nextPrompt: return "A guess at your next message"
     case .smartDecisions: return "Quick calls about your chats"
     case .claudeMods: return "Plugins that draw in the chat"

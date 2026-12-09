@@ -314,27 +314,20 @@ struct ProviderCloudProviderPage: View {
   @State private var confirming: ProviderLoginsPhoneStatus.SignIn?
 
   var body: some View {
-    ADESettingsPage(title: workProviderSignInLabel(provider)) {
+    // Once the banner shows, it carries the name: the bar shows no second,
+    // plain copy of it. While the sign-ins load, the bar names the page.
+    ADESettingsPage(title: workProviderSignInLabel(provider), showsBarTitle: model.status == nil) {
       if let status = model.status {
         let tile = providerCloudTile(provider, status: status)
-        HStack(spacing: 12) {
-          ADEBrandTile(brand: .provider(provider), size: 40, dimmed: tile.state != .signedIn)
-          VStack(alignment: .leading, spacing: 3) {
-            Text("\(tile.label) on \(Brand.cloudName)")
-              .font(.system(size: 16, weight: .semibold))
-              .foregroundStyle(ADEColor.textPrimary)
-            if let account = tile.account {
-              Text(account)
-                .font(.system(size: 13))
-                .foregroundStyle(ADEColor.textSecondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-            }
-            ADESettingsStatus(text: tile.word, tone: tile.tone)
-          }
-          Spacer(minLength: 0)
-        }
-        .adeKitCard()
+        SettingsProviderHeroBanner(
+          providerId: provider,
+          title: tile.label,
+          subtitle: "On \(Brand.cloudName)",
+          preview: SettingsEverywhereProvider.previewProviders.contains(provider),
+          status: (text: tile.word, tone: tile.tone, checking: false),
+          chips: [tile.account].compactMap { $0 },
+          dimmed: tile.state != .signedIn
+        )
         // The facts first, so the page says something even where there is no
         // card and no action: what it uses, where that came from, and whether
         // sharing is on at all.
@@ -396,6 +389,7 @@ struct ProviderCloudProviderPage: View {
         ADESettingsRows { ADESettingsLoadingRow(title: "Reading your sign-ins…") }
       }
     }
+    .tint(SettingsProviderBrand.of(provider).accent)
     .confirmationDialog(
       confirming.map { "Use \($0.name) on \(Brand.cloudName)?" } ?? "",
       isPresented: Binding(get: { confirming != nil }, set: { if !$0 { confirming = nil } }),

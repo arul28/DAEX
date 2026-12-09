@@ -27673,7 +27673,7 @@ final class SyncService: ObservableObject {
   /// identity to bypass the account fan-out's rate floor, so it is omitted
   /// rather than sent as `false` on ordinary loads — and older hosts, which
   /// only read the keys they know, ignore it.
-  func fetchAdeUsageStats(preset: String, force: Bool = false) async throws -> MobileAdeUsageStats {
+  func fetchAdeUsageStats(preset: String, force: Bool = false, scope: String? = nil) async throws -> MobileAdeUsageStats {
     guard supportsRemoteAction("usage.getAdeStats") else {
       throw NSError(
         domain: "ADE",
@@ -27688,7 +27688,7 @@ final class SyncService: ObservableObject {
     let fallback = machineWideTarget
     return try await sendDecodableCommand(
       action: "usage.getAdeStats",
-      args: adeUsageStatsCommandArgs(preset: preset, force: force),
+      args: adeUsageStatsCommandArgs(preset: preset, force: force, scope: scope),
       disconnectOnTimeout: false,
       timeoutNanoseconds: 8_000_000_000,
       targetProjectId: fallback?.id,
@@ -31748,9 +31748,10 @@ extension SyncService {
 /// host normalizes a missing scope to `machine`. Sending an explicit
 /// `"account"` would hard-fail against a brain predating that value, and no
 /// capability bit exists to detect one.
-func adeUsageStatsCommandArgs(preset: String, force: Bool) -> [String: Any] {
+func adeUsageStatsCommandArgs(preset: String, force: Bool, scope: String? = nil) -> [String: Any] {
   var args: [String: Any] = ["preset": preset]
   if force { args["force"] = true }
+  if let scope, !scope.isEmpty { args["scope"] = scope }
   return args
 }
 

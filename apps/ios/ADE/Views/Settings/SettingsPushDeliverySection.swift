@@ -55,6 +55,7 @@ struct SettingsPushDeliverySection: View {
     /// Observed for instant toggle / prefs feedback (the snapshot is throttled).
     @ObservedObject var pushService: PushNotificationService
     var content: Content = .controls
+    @State private var resumeFailed = false
 
     var body: some View {
         Group {
@@ -92,12 +93,7 @@ struct SettingsPushDeliverySection: View {
         // a promise ADE is not keeping. It said so in 12pt hint text under one
         // row; said here it reads before the switches do.
         if pushService.accountDeliveryPaused {
-            ADESettingsCallout(
-                symbol: "pause.circle",
-                tone: .warn,
-                title: "Notifications are paused for your account",
-                detail: "Nothing is delivered to any of your devices until you resume them in \(Brand.name) on a computer."
-            )
+            pausedCallout
         }
 
         ADESettingsSection("Push delivery", hint: "Alerts and Live Activities from your computers.", symbol: "bell.badge", tint: .red) {
@@ -212,6 +208,44 @@ struct SettingsPushDeliverySection: View {
                     }
                 }
             }
+        }
+    }
+
+    /// The pause, with the one fix the phone can make. Resume turns this
+    /// phone's delivery back on from here; when that leaves the pause in
+    /// place, the whole account is paused and the callout says where that
+    /// switch is.
+    @ViewBuilder
+    private var pausedCallout: some View {
+        if pushService.accountDeliveryPausedAccountWide {
+            ADESettingsCallout(
+                symbol: "pause.circle",
+                tone: .warn,
+                title: "Notifications are paused for your account",
+                detail: "Nothing is delivered to any of your devices. Resume them in \(Brand.name) on a computer, under Settings › Notifications."
+            )
+        } else {
+            ADESettingsCallout(
+                symbol: "pause.circle",
+                tone: .warn,
+                title: "Notifications are paused",
+                detail: resumeFailed
+                    ? "Couldn't resume them. Check your connection and try again."
+                    : "Nothing is delivered to this phone until you resume them.",
+                actionTitle: pushService.isResumingDelivery ? "Resuming…" : "Resume",
+                action: resume
+            )
+        }
+    }
+
+    private func resume() {
+        guard !pushService.isResumingDelivery else { return }
+        resumeFailed = false
+        Task {
+            let resumed = await pushService.resumeDeliveryOnThisPhone()
+            // An account-wide pause is not a failure: the callout changes to
+            // say where to resume it.
+            resumeFailed = !resumed && !pushService.accountDeliveryPausedAccountWide && pushService.accountDeliveryPaused
         }
     }
 
