@@ -56,6 +56,11 @@ struct WorkToolHoldFacts: Hashable {
     }
   }
 
+  /// The noun at the start of a line: "iOS Simulator" keeps its lowercase i.
+  var title: String {
+    noun.hasPrefix("iOS") ? noun : noun.prefix(1).uppercased() + noun.dropFirst()
+  }
+
   var symbol: String {
     switch kind {
     case "browser": return "globe"
@@ -176,7 +181,7 @@ struct WorkToolHandoffCard: View {
 
   /// Ended: one line in the transcript — what came back, how long the person had it, their note.
   private func receipt(_ facts: WorkToolHoldFacts) -> some View {
-    let noun = facts.noun.prefix(1).uppercased() + facts.noun.dropFirst()
+    let noun = facts.title
     // A hold the brain no longer has went back without anyone pressing Done.
     let endedBy = runs.gone.contains(facts.holdId) ? "released" : facts.endedBy
     let timedOut = endedBy == "timeout"
@@ -276,7 +281,7 @@ struct WorkToolHandoffCard: View {
           .padding(.horizontal, 7)
           .padding(.vertical, 3)
           .background(tone.opacity(0.14), in: Capsule(style: .continuous))
-        Text(facts.noun.prefix(1).uppercased() + facts.noun.dropFirst())
+        Text(facts.title)
           .font(.system(size: 11))
           .foregroundStyle(ADEColor.textMuted)
         Spacer(minLength: 0)
