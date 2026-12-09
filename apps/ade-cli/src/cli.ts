@@ -40468,7 +40468,9 @@ function formatWebhookList(value: unknown): string {
         `${textOr(entry.ruleName)}${entry.enabled === false ? " (off)" : ""}`,
         entry.hookId,
         entry.preset,
-        entry.url ? `${entry.route === "relay" || entry.route === "gateway" ? "" : "[this computer] "}${String(entry.url)}` : "(other machine)",
+        entry.emailAddress
+          ? String(entry.emailAddress)
+          : entry.url ? `${entry.route === "relay" || entry.route === "gateway" ? "" : "[this computer] "}${String(entry.url)}` : "(other machine)",
         entry.signatureRequired === true ? (entry.secretSaved === true ? "ok" : `missing ${textOr(entry.secretName)}`) : "none",
         stats ? `${Number(stats.ran ?? 0)} / ${Number(stats.quiet ?? 0)}${cooldown}` : `-${cooldown}`,
         last ? `${textOr(last.outcome)} ${textOr(last.eventLabel)} ${textOr(last.receivedAt)}`.trim() : "never",

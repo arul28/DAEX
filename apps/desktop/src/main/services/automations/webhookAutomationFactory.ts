@@ -16,7 +16,7 @@ import type {
   AutomationWebhookStats,
   AutomationWebhookTriggerConfig,
 } from "../../../shared/types";
-import { WEBHOOK_FILTER_OPS, WEBHOOK_PRESETS, describeWebhookFilter, webhookPresetDef } from "../../../shared/automationWebhooks";
+import { WEBHOOK_FILTER_OPS, WEBHOOK_PRESETS, describeWebhookFilter, normalizeWebhookCooldownMinutes, webhookPresetDef } from "../../../shared/automationWebhooks";
 
 export type WebhookAutomationCreateArgs = {
   name?: string | null;
@@ -76,15 +76,14 @@ export function parseWebhookFilter(raw: string | AutomationWebhookFilter): Autom
 export function buildWebhookAutomationDraft(args: WebhookAutomationCreateArgs & { hookId: string; defaultModelId: string }): AutomationRuleDraft {
   const preset = webhookPresetDef(args.preset ?? "generic");
   const filters = args.filters == null ? preset.suggestedFilters.map((filter) => ({ ...filter })) : args.filters.map(parseWebhookFilter);
-  const requireSignature = args.requireSignature ?? (preset.value !== "generic" && preset.value !== "email");
+  const requireSignature = args.requireSignature ?? preset.signedByDefault;
+  const cooldownMinutes = normalizeWebhookCooldownMinutes(args.cooldownMinutes);
   const webhook: AutomationWebhookTriggerConfig = {
     hookId: args.hookId,
     preset: preset.value,
     ...(requireSignature ? { signature: { ...preset.signature, secretName: args.secretName?.trim() || preset.secretName } } : {}),
     ...(filters.length ? { filters } : {}),
-    ...(args.cooldownMinutes != null && Number(args.cooldownMinutes) > 0
-      ? { cooldownMinutes: Math.min(24 * 60, Math.max(1, Math.floor(Number(args.cooldownMinutes)))) }
-      : {}),
+    ...(cooldownMinutes != null ? { cooldownMinutes } : {}),
   };
   const trigger = { type: "webhook" as const, webhook };
   const chatSessionId = args.chatSessionId?.trim() || null;
@@ -141,25 +140,19 @@ export function webhookSetupGuide(args: {
   secretSaved: boolean;
 }): WebhookSetupGuide {
   const preset = webhookPresetDef(args.trigger.preset);
-  if (preset.value === "email") {
-    return {
-      url: args.endpoint.emailAddress ?? args.endpoint.url,
-      route: args.endpoint.route,
-      urlWarning: args.endpoint.emailAddress
-        ? null
-        : args.endpoint.route !== "relay"
-          ? args.endpoint.setupError ?? "The address needs this computer signed in to its account."
-          : "Inbound email isn't switched on for this relay yet (a one-time Cloudflare Email Routing setup). The URL works meanwhile.",
-      service: "Email",
-      pasteSteps: preset.steps,
-      signature: { required: false, secretName: null, secretSource: preset.secretSource, secretSaved: false },
-      filters: (args.trigger.filters ?? []).map(describeWebhookFilter),
-    };
-  }
+  // An email trigger is rung at its address once the relay takes mail; its URL works meanwhile.
+  const email = preset.value === "email";
+  const emailWarning = args.endpoint.emailAddress
+    ? null
+    : args.endpoint.route !== "relay"
+      ? args.endpoint.setupError ?? "The address needs this computer signed in to its account."
+      : "Inbound email isn't switched on for this relay yet (a one-time Cloudflare Email Routing setup). The URL works meanwhile.";
   return {
-    url: args.endpoint.url,
+    url: email ? args.endpoint.emailAddress ?? args.endpoint.url : args.endpoint.url,
     route: args.endpoint.route,
-    urlWarning: args.endpoint.route === "relay" || args.endpoint.route === "gateway" ? null : args.endpoint.setupError,
+    urlWarning: email
+      ? emailWarning
+      : args.endpoint.route === "relay" || args.endpoint.route === "gateway" ? null : args.endpoint.setupError,
     service: preset.value === "generic" ? "the service" : preset.label,
     pasteSteps: preset.steps,
     signature: {
@@ -242,8 +235,8 @@ export async function listWebhookAutomations(deps: {
         enabled: rule.enabled,
         hookId: trigger.hookId,
         preset: trigger.preset ?? "generic",
-        // An email trigger is rung at its address; its URL is still in the endpoint.
-        url: trigger.preset === "email" ? endpoint.emailAddress ?? null : endpoint.url,
+        url: endpoint.url,
+        emailAddress: trigger.preset === "email" ? endpoint.emailAddress ?? null : null,
         route: endpoint.route,
         ownedHere: endpoint.ownedHere,
         signatureRequired: Boolean(trigger.signature),

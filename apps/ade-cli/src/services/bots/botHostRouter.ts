@@ -531,10 +531,14 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
   };
 
   /** One of this scout's own triggers, by rule id: the methods below never reach another chat's rules. */
-  const requireScoutTrigger = async (botId: BotId, host: LocalHost, ruleId: string): Promise<AutomationWebhookListEntry> => {
+  /** One of the scout's own triggers, with the services that change it. */
+  const requireScoutTrigger = async (botId: BotId, host: LocalHost, ruleId: string) => {
+    const automations = host.runtime.automationService;
+    const webhooks = host.runtime.automationIngressService?.webhooks;
     const entry = (await scoutEventTriggers(botId, host)).find((candidate) => candidate.ruleId === ruleId);
-    if (!entry) throw new BotCallError(`That trigger doesn't ring this ${BRAND.BOT_NOUN}'s chat.`, "refused", "policy");
-    return entry;
+    // No services means no triggers were listed, so this also covers them.
+    if (!entry || !automations || !webhooks) throw new BotCallError(`That trigger doesn't ring this ${BRAND.BOT_NOUN}'s chat.`, "refused", "policy");
+    return { entry, automations, webhooks };
   };
 
   const memoryOf = (host: LocalHost) => {
@@ -640,19 +644,19 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
       case "listEventTriggers":
         return await scoutEventTriggers(botId, host);
       case "setEventTriggerEnabled": {
-        const entry = await requireScoutTrigger(botId, host, required("ruleId"));
+        const { entry, automations } = await requireScoutTrigger(botId, host, required("ruleId"));
         if (typeof args.enabled !== "boolean") throw new BotCallError("bots.setEventTriggerEnabled needs enabled.", "invalid_params", "params");
-        host.runtime.automationService!.toggle({ id: entry.ruleId, enabled: args.enabled });
+        automations.toggle({ id: entry.ruleId, enabled: args.enabled });
         return await scoutEventTriggers(botId, host);
       }
       case "testEventTrigger": {
-        const entry = await requireScoutTrigger(botId, host, required("ruleId"));
-        return await host.runtime.automationIngressService!.webhooks!.sendTest({ hookId: entry.hookId });
+        const { entry, webhooks } = await requireScoutTrigger(botId, host, required("ruleId"));
+        return await webhooks.sendTest({ hookId: entry.hookId });
       }
       case "deleteEventTrigger": {
         // Person-only (`BOTS_CALL_PERSON_ONLY_METHODS`): deleting retires the URL.
-        const entry = await requireScoutTrigger(botId, host, required("ruleId"));
-        host.runtime.automationService!.deleteRule({ id: entry.ruleId });
+        const { entry, automations } = await requireScoutTrigger(botId, host, required("ruleId"));
+        automations.deleteRule({ id: entry.ruleId });
         return await scoutEventTriggers(botId, host);
       }
       case "searchMemoryArchive":

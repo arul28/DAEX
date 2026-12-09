@@ -3,7 +3,7 @@ import { Alarm, ArrowsClockwise, Binoculars, CalendarBlank, CloudSlash, DotsThre
 import type { AgentChatScheduledWorkItem, OpenProjectBinding } from "../../../shared/types";
 import { isBareSessionMetaNudge } from "../../../shared/sessionMetaEvents";
 import { useMinuteClock } from "../../hooks/useMinuteClock";
-import { ipcErrorMessage } from "../../lib/format";
+import { formatShortAgo, ipcErrorMessage } from "../../lib/format";
 import { SettingsToggle } from "../settings/primitives";
 import { AnchoredMenu } from "../ui/AnchoredMenu";
 import { MENU_SURFACE_CLASS, MENU_WIDTH_CLASS } from "../ui/paneMenuTokens";
@@ -129,21 +129,11 @@ export function describeRoutineSchedule(item: AgentChatScheduledWorkItem, nowMs:
     return next ? `${cadence} · next ${next}` : cadence;
   }
   if (item.status === "fired" || item.status === "completed") {
-    const ago = describeAgo(item.lastRunAt, nowMs);
+    const ago = formatShortAgo(item.lastRunAt, nowMs);
     return ago ? `Ran ${ago}` : "Ran";
   }
   if (item.status === "cancelled") return "Cancelled";
   return describeWhen(item.nextRunAt, nowMs) ?? "Scheduled";
-}
-
-function describeAgo(iso: string | undefined, nowMs: number): string | null {
-  const at = iso ? Date.parse(iso) : Number.NaN;
-  if (!Number.isFinite(at)) return null;
-  const minutes = Math.round((nowMs - at) / 60_000);
-  if (minutes < 1) return "just now";
-  if (minutes < 60) return `${minutes} min ago`;
-  if (minutes < 60 * 24) return `${Math.round(minutes / 60)} h ago`;
-  return new Date(at).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }
 
 /**
@@ -154,7 +144,7 @@ function describeAgo(iso: string | undefined, nowMs: number): string | null {
 function describeRoutineCheck(item: AgentChatScheduledWorkItem, nowMs: number): string | null {
   if (item.checkFailing) return "failing";
   const checkedAt = item.lastCheckedAt ? Date.parse(item.lastCheckedAt) : Number.NaN;
-  const ago = describeAgo(item.lastCheckedAt, nowMs);
+  const ago = formatShortAgo(item.lastCheckedAt, nowMs);
   if (!Number.isFinite(checkedAt) || !ago) return null;
   const ranAt = item.lastRunAt ? Date.parse(item.lastRunAt) : Number.NaN;
   // A check that wakes carries its run's own time; a later one was quiet.
@@ -184,7 +174,7 @@ function routineNote(item: AgentChatScheduledWorkItem, nowMs: number, running: b
   if (running) return { text: "Running now", tone: "accent" };
   const check = item.check?.trim();
   if (check && item.checkFailing) return { text: "Check failing · quiet until it passes", tone: "crit" };
-  const lastRun = describeAgo(item.lastRunAt, nowMs);
+  const lastRun = formatShortAgo(item.lastRunAt, nowMs);
   const outcome = item.outcomeSummary?.trim();
   if (outcome) return { text: lastRun ? `${outcome} · ${lastRun}` : outcome };
   if (check) return { text: lastRun ? `Quiet since it last woke ${lastRun}` : "Nothing new yet" };
@@ -245,7 +235,7 @@ function RoutineRow({
   ].filter(Boolean).join(" · ");
   const note = settings ? routineNote(item, nowMs, running) : running ? { text: "Running now", tone: "accent" as const } : null;
   const checkLine = check ? describeRoutineCheck(item, nowMs) : null;
-  const lastRun = describeAgo(item.lastRunAt, nowMs);
+  const lastRun = formatShortAgo(item.lastRunAt, nowMs);
   const state = running ? "running" : check && item.checkFailing ? "failing" : rowPaused || !pending ? "off" : "on";
   const detailsId = `routine-details-${item.id}`;
 

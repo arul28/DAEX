@@ -16,6 +16,7 @@ import {
 import { ADE_ACCOUNT_DELETE_MACHINE_CONFIRMATION } from "../../../shared/types/account";
 import { PROVIDER_CONTEXT_PROVIDER_IDS } from "../../../shared/types/providerContext";
 import { CTO_LIVE_REDIRECT_PROVIDERS } from "../../../shared/types/chat";
+import { CTO_TIDY_STALE_DAYS } from "../../../shared/types/cto";
 import { fallbackProviderListText } from "../../../shared/chatFallbackChain";
 
 const sessionActivityValueInput = SESSION_ACTIVITY_VALUES.map((value) => `"${value}"`).join(" | ");
@@ -87,7 +88,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex actions run cto_memory.deleteSkill --input-json '{\"name\":\"release-desktop\"}' --json",
     },
     tidy: {
-      description: "Tidy the scout's always-injected memory (rules, notes): fold duplicates, move notes unused for 30 days to the searchable archive, clear long-finished open work. Only ever smaller. No model runs unless consolidate is true (one bounded small-model merge, refused unless it shrinks). Posts a \"Tidied memory\" row with Undo all.",
+      description: `Tidy the scout's always-injected memory (rules, notes): fold duplicates, move notes unused for ${CTO_TIDY_STALE_DAYS} days to the searchable archive, clear long-finished open work. Only ever smaller. No model runs unless consolidate is true (one bounded small-model merge, refused unless it shrinks). Posts a \"Tidied memory\" row with Undo all.`,
       input: "object { consolidate?: boolean }",
       example: "daex actions run cto_memory.tidy --input-json '{}' --json",
     },

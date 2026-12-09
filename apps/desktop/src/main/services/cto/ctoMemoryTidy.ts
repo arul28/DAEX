@@ -1,11 +1,15 @@
 import {
   CTO_PROJECT_NOTES_MAX_BYTES,
   CTO_RULES_MAX_BYTES,
+  CTO_TIDY_AUTO_MIN_PERSON_TURNS,
+  CTO_TIDY_PRESSURE_RATIO,
+  CTO_TIDY_STALE_DAYS,
   CTO_USER_NOTES_MAX_BYTES,
 } from "../../../shared/types/cto";
+import type { CtoLearnedArea } from "../../../shared/types/chat";
 import { ctoNoteKey } from "./ctoMemoryArchive";
 import { coldestFirst } from "./ctoMemoryArchiveOps";
-import { noteSimilarity, parseNoteLines, utf8Bytes } from "./ctoNoteText";
+import { noteSimilarity, noteTerms, parseNoteLines, utf8Bytes } from "./ctoNoteText";
 import { clipText, redactSecrets } from "../shared/utils";
 
 /*
@@ -28,26 +32,22 @@ import { clipText, redactSecrets } from "../shared/utils";
  * Pure: the caller reads the files and heat, and applies the plan.
  */
 
-export type TidyLineArea = "rules" | "project_notes" | "user_notes";
+export type TidyLineArea = Exclude<CtoLearnedArea, "skill">;
 export type TidyAreaText = Record<TidyLineArea, string>;
 
-/** A note untouched (not written, said again or recalled) this long is stale. */
-export const TIDY_STALE_DAYS = 30;
-/** Above this share of its cap, the project notes are crowded. */
-export const TIDY_PRESSURE_RATIO = 0.75;
+const TIDY_STALE_DAYS = CTO_TIDY_STALE_DAYS;
+const TIDY_PRESSURE_RATIO = CTO_TIDY_PRESSURE_RATIO;
 /** Crowded project notes are thinned to this share of their cap. */
-export const TIDY_TARGET_RATIO = 0.6;
+const TIDY_TARGET_RATIO = 0.6;
 /** Two lines this alike are one line said twice. Same bar as a new note's duplicate check. */
-export const TIDY_DUPLICATE_SIMILARITY = 0.8;
-/** The automatic tidy waits for this many turns the person typed since the last tidy. */
-export const TIDY_AUTO_MIN_PERSON_TURNS = 12;
-/** And at least this long since the last tidy of any kind. */
-export const TIDY_AUTO_MIN_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const TIDY_DUPLICATE_SIMILARITY = 0.8;
+/** The automatic tidy also waits at least this long since the last tidy of any kind. */
+const TIDY_AUTO_MIN_INTERVAL_MS = 6 * 60 * 60 * 1000;
 /** A merged line must share at least this much with one line it replaces. */
 const MERGE_TRACE_SIMILARITY = 0.3;
 const MERGE_LINE_MAX_CHARS = 400;
 
-export const TIDY_AREA_LIMIT: Readonly<Record<TidyLineArea, number>> = {
+const TIDY_AREA_LIMIT: Readonly<Record<TidyLineArea, number>> = {
   rules: CTO_RULES_MAX_BYTES,
   project_notes: CTO_PROJECT_NOTES_MAX_BYTES,
   user_notes: CTO_USER_NOTES_MAX_BYTES,
@@ -58,7 +58,7 @@ export const TIDY_AREAS: readonly TidyLineArea[] = ["rules", "project_notes", "u
 export type TidyRemoval = {
   area: TidyLineArea;
   text: string;
-  why: "duplicate" | "stale" | "crowded" | "merged";
+  why: "duplicate" | "stale" | "crowded";
   /** The line it folded into (a duplicate). */
   keptAs?: string;
 };
@@ -72,7 +72,7 @@ export type TidyPlan = {
   afterBytes: number;
 };
 
-export function renderTidyLines(lines: readonly string[]): string {
+function renderTidyLines(lines: readonly string[]): string {
   return lines.length ? `${lines.map((line) => `- ${line}`).join("\n")}\n` : "";
 }
 
@@ -94,11 +94,24 @@ function comparable(area: TidyLineArea, line: string): string {
   return area === "rules" ? rulePart(line) : line;
 }
 
+function isSubset(small: ReadonlySet<string>, big: ReadonlySet<string>): boolean {
+  for (const term of small) if (!big.has(term)) return false;
+  return true;
+}
+
+/**
+ * Two lines are one line said twice when they read alike and neither has a
+ * word the other lacks on both sides: "against staging" / "against production"
+ * are two rules however alike, "Use pnpm" / "Use pnpm here" are one.
+ */
 function sameLine(area: TidyLineArea, a: string, b: string): boolean {
   const left = comparable(area, a);
   const right = comparable(area, b);
   if (left.trim().toLowerCase() === right.trim().toLowerCase()) return true;
-  return noteSimilarity(left, right) >= TIDY_DUPLICATE_SIMILARITY;
+  if (noteSimilarity(left, right) < TIDY_DUPLICATE_SIMILARITY) return false;
+  const leftTerms = noteTerms(left);
+  const rightTerms = noteTerms(right);
+  return isSubset(leftTerms, rightTerms) || isSubset(rightTerms, leftTerms);
 }
 
 /**
@@ -208,19 +221,24 @@ export function planDeterministicTidy(input: {
 }
 
 /**
- * The invariant every tidy plan must hold, checked before anything is
- * written: no area grows, none is over its cap unless it already was (and
- * then only smaller), and the total does not grow. Throws: a plan that breaks
- * it is a bug, and writing it would bloat the prompt.
+ * The invariant every tidy must hold before anything is written: no area
+ * grows, none is over its cap unless it already was (and then only smaller),
+ * and the total does not grow. The broken rule, or null when it holds.
  */
-export function assertSubtractive(plan: TidyPlan, before: TidyAreaText): TidyPlan {
+export function subtractiveViolation(before: TidyAreaText, next: TidyAreaText): string | null {
   for (const area of TIDY_AREAS) {
     const was = utf8Bytes(before[area]);
-    const now = utf8Bytes(plan.next[area]);
-    if (now > was) throw new Error(`Tidy would grow ${area} from ${was} to ${now} bytes.`);
-    if (now > TIDY_AREA_LIMIT[area] && now >= was) throw new Error(`Tidy would leave ${area} over its cap.`);
+    const now = utf8Bytes(next[area]);
+    if (now > was) return `Tidy would grow ${area} from ${was} to ${now} bytes.`;
+    if (now > TIDY_AREA_LIMIT[area] && now >= was) return `Tidy would leave ${area} over its cap.`;
   }
-  if (plan.afterBytes > plan.beforeBytes) throw new Error("Tidy would grow memory.");
+  return tidyHotBytes(next) > tidyHotBytes(before) ? "Tidy would grow memory." : null;
+}
+
+/** A deterministic plan that breaks the invariant is a bug: writing it would bloat the prompt. */
+function assertSubtractive(plan: TidyPlan, before: TidyAreaText): TidyPlan {
+  const violation = subtractiveViolation(before, plan.next);
+  if (violation) throw new Error(violation);
   return plan;
 }
 
@@ -298,6 +316,12 @@ function cleanMergedLines(lines: readonly string[]): string[] {
 export function acceptTidyMerge(
   before: Pick<TidyAreaText, "rules" | "project_notes">,
   answer: { rules: string[]; notes: string[] },
+  guard: {
+    /** The person undid removing this line: the merge must keep it word for word. */
+    isProtected?: (area: TidyLineArea, text: string) => boolean;
+    /** The person undid writing this line: the merge must not bring it back. */
+    isRefusedWrite?: (area: TidyLineArea, text: string) => boolean;
+  } = {},
 ): { ok: true; next: Pick<TidyAreaText, "rules" | "project_notes"> } | { ok: false; reason: string } {
   const inputs = {
     rules: parseNoteLines(before.rules),
@@ -314,9 +338,17 @@ export function acceptTidyMerge(
     const bytes = utf8Bytes(next[area]);
     if (bytes > utf8Bytes(before[area])) return { ok: false, reason: `its ${area === "rules" ? "rules" : "notes"} were longer than before` };
     if (bytes > TIDY_AREA_LIMIT[area]) return { ok: false, reason: "it was over the cap" };
+    if (inputs[area].some((line) => !outputs[area].includes(line) && guard.isProtected?.(area, line))
+      || outputs[area].some((line) => !inputs[area].includes(line) && guard.isRefusedWrite?.(area, line))) {
+      return { ok: false, reason: "it changed a line you had undone" };
+    }
+    // Every word the merge writes (the reason included) was already in this
+    // area, and every line reads like one it replaces: it can only shorten.
+    const known = new Set(inputs[area].flatMap((input) => [...noteTerms(input)]));
     for (const line of outputs[area]) {
       const traced = inputs[area].some((input) => input === line || noteSimilarity(comparable(area, input), comparable(area, line)) >= MERGE_TRACE_SIMILARITY);
-      if (!traced) return { ok: false, reason: `it wrote a line that was not there before: "${clipText(line, 80)}"` };
+      const invented = [...noteTerms(line)].find((term) => !known.has(term));
+      if (!traced || invented) return { ok: false, reason: `it wrote a line that was not there before: "${clipText(line, 80)}"` };
     }
     total += bytes;
     was += utf8Bytes(before[area]);
@@ -333,7 +365,7 @@ export function tidyAutoEligible(input: {
   projectNotesBytes: number;
   now: number;
 }): boolean {
-  if (input.personTurnsSinceTidy < TIDY_AUTO_MIN_PERSON_TURNS) return false;
+  if (input.personTurnsSinceTidy < CTO_TIDY_AUTO_MIN_PERSON_TURNS) return false;
   const last = input.lastTidyAt ? Date.parse(input.lastTidyAt) : Number.NaN;
   if (Number.isFinite(last) && input.now - last < TIDY_AUTO_MIN_INTERVAL_MS) return false;
   return input.hotBytes >= tidyHotLimitBytes() * TIDY_PRESSURE_RATIO

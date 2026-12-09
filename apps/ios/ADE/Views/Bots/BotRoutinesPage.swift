@@ -141,9 +141,9 @@ struct BotRoutinesPage: View {
           if trigger.ownedHere && trigger.preset != "email" {
             Button("Send test", systemImage: "paperplane") { Task { await testTrigger(trigger) } }
           }
-          if let url = trigger.url {
-            Button(trigger.preset == "email" ? "Copy address" : "Copy URL", systemImage: "doc.on.doc") {
-              UIPasteboard.general.string = url
+          if let address = trigger.address {
+            Button(trigger.emailAddress != nil ? "Copy address" : "Copy URL", systemImage: "doc.on.doc") {
+              UIPasteboard.general.string = address
               ADEHaptics.light()
             }
           }
@@ -162,9 +162,17 @@ struct BotRoutinesPage: View {
   @MainActor
   private func loadEventTriggers() async {
     guard home.live, !model.isFixture else { return }
-    // An older home doesn't know the method: it has no event triggers to show.
-    let rows = try? await syncService.botsCall(bot, method: "listEventTriggers", args: [:], as: [BotEventTriggerLossy].self)
-    eventTriggers = rows?.compactMap(\.value) ?? []
+    do {
+      let rows = try await syncService.botsCall(bot, method: "listEventTriggers", args: [:], as: [BotEventTriggerLossy].self)
+      eventTriggers = rows.compactMap(\.value)
+    } catch let failure {
+      eventTriggers = []
+      // An older home doesn't know the method: it has no event triggers to show.
+      let text = failure.localizedDescription
+      if !text.localizedCaseInsensitiveContains("unknown") && !text.localizedCaseInsensitiveContains("not supported") {
+        error = text
+      }
+    }
   }
 
   @MainActor

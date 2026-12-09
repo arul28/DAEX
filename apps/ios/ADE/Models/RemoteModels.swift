@@ -1303,8 +1303,9 @@ struct BotEventTrigger: Decodable, Hashable, Identifiable {
   var enabled: Bool
   var hookId: String
   var preset: String
-  /// The URL, or the email address for an email trigger.
   var url: String?
+  /// An email trigger's address, once the relay takes mail; its URL works meanwhile.
+  var emailAddress: String?
   var ownedHere: Bool
   var cooldownMinutes: Int?
   var ran: Int
@@ -1316,7 +1317,7 @@ struct BotEventTrigger: Decodable, Hashable, Identifiable {
   var id: String { ruleId }
 
   private enum CodingKeys: String, CodingKey {
-    case ruleId, ruleName, enabled, hookId, preset, url, ownedHere, cooldownMinutes, stats, lastDelivery
+    case ruleId, ruleName, enabled, hookId, preset, url, emailAddress, ownedHere, cooldownMinutes, stats, lastDelivery
   }
   private enum StatsKeys: String, CodingKey { case ran, quiet }
   private enum LastKeys: String, CodingKey { case outcome, receivedAt, detail }
@@ -1329,6 +1330,7 @@ struct BotEventTrigger: Decodable, Hashable, Identifiable {
     enabled = ((try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? nil) ?? true
     preset = ((try? c.decodeIfPresent(String.self, forKey: .preset)) ?? nil) ?? "generic"
     url = (try? c.decodeIfPresent(String.self, forKey: .url)) ?? nil
+    emailAddress = (try? c.decodeIfPresent(String.self, forKey: .emailAddress)) ?? nil
     ownedHere = ((try? c.decodeIfPresent(Bool.self, forKey: .ownedHere)) ?? nil) ?? false
     cooldownMinutes = (try? c.decodeIfPresent(Int.self, forKey: .cooldownMinutes)) ?? nil
     let stats = try? c.nestedContainer(keyedBy: StatsKeys.self, forKey: .stats)
@@ -1339,6 +1341,9 @@ struct BotEventTrigger: Decodable, Hashable, Identifiable {
     lastReceivedAt = (try? last?.decodeIfPresent(String.self, forKey: .receivedAt)) ?? nil
     lastDetail = (try? last?.decodeIfPresent(String.self, forKey: .detail)) ?? nil
   }
+
+  /// What rings it: the email address when there is one, else the URL.
+  var address: String? { emailAddress ?? url }
 
   /// "Stripe · Ran 3 · skipped 41, 0 tokens" (desktop `describeEventTriggerCounts`).
   var countsLine: String {

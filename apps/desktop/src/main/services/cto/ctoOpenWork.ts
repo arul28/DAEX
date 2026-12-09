@@ -196,6 +196,29 @@ export function createCtoOpenWork(args: CtoOpenWorkArgs) {
     }
   };
 
+  /**
+   * The open-work file with the items finished before `cutoffIso` cleared,
+   * for a tidy to write; null when none is (or the file is unreadable).
+   */
+  const planPruneFinished = (cutoffIso: string): { before: string; after: string; cleared: number } | null => {
+    const before = readOpenWorkText();
+    if (!before?.trim()) return null;
+    try {
+      const parsed = JSON.parse(before) as { items?: unknown };
+      if (!Array.isArray(parsed?.items)) return null;
+      const kept = parsed.items.filter((item) => {
+        const doneAt = item && typeof item === "object" ? (item as { doneAt?: unknown }).doneAt : null;
+        return !(typeof doneAt === "string" && doneAt && doneAt < cutoffIso);
+      });
+      const cleared = parsed.items.length - kept.length;
+      if (!cleared) return null;
+      return { before, after: `${JSON.stringify({ ...parsed, items: kept }, null, 2)}\n`, cleared };
+    } catch (error) {
+      warn("cto_open_work.prune_parse_failed", error);
+      return null;
+    }
+  };
+
   /** Puts a copy's open-work file in place; null removes this machine's list. */
   const replaceOpenWorkText = (text: string | null): void => {
     if (text == null) {
@@ -385,6 +408,7 @@ export function createCtoOpenWork(args: CtoOpenWorkArgs) {
   return {
     readOpenWork,
     readOpenWorkText,
+    planPruneFinished,
     replaceOpenWorkText,
     trackWork,
     finishWork,

@@ -1,4 +1,5 @@
 import React, { createContext, useContext, useMemo } from "react";
+import { isWebClientMode } from "../../lib/webClientMode";
 import type {
   AgentChatEventEnvelope,
   AutomationWebhookListEntry,
@@ -53,9 +54,14 @@ export type CtoHomeBridge = {
    * keeps the ones bound to its chat.
    */
   listEventTriggers(): Promise<AutomationWebhookListEntry[]>;
-  setEventTriggerEnabled(args: { ruleId: string; enabled: boolean }): Promise<unknown>;
-  testEventTrigger(args: { ruleId: string; hookId: string }): Promise<AutomationWebhookTestResult>;
-  deleteEventTrigger(args: { ruleId: string }): Promise<unknown>;
+  /**
+   * Pause/Resume, Send test and Delete. Absent where this client can't change
+   * the home's triggers (the project CTO from the web client): the rows then
+   * only show them.
+   */
+  setEventTriggerEnabled?(args: { ruleId: string; enabled: boolean }): Promise<unknown>;
+  testEventTrigger?(args: { ruleId: string; hookId: string }): Promise<AutomationWebhookTestResult>;
+  deleteEventTrigger?(args: { ruleId: string }): Promise<unknown>;
   /** The home chat's events; returns the unsubscribe. */
   onEvent(listener: (envelope: AgentChatEventEnvelope) => void): () => void;
 };
@@ -100,9 +106,12 @@ function projectCtoBridge(pin: OpenProjectBinding): CtoHomeBridge {
     cancelScheduledWork: (args) => chat().cancelScheduledWork(args, pin),
     setScheduledWorkPaused: (args) => chat().setScheduledWorkPaused(args, pin),
     listEventTriggers: () => window.ade.automations.webhooks.list(pin),
-    setEventTriggerEnabled: ({ ruleId, enabled }) => window.ade.automations.toggle({ id: ruleId, enabled }, pin),
-    testEventTrigger: ({ hookId }) => window.ade.automations.webhooks.sendTest({ hookId }, pin),
-    deleteEventTrigger: ({ ruleId }) => window.ade.automations.deleteRule({ id: ruleId }, pin),
+    // The host takes no rule toggles, tests or deletes from the web client.
+    ...(isWebClientMode() ? {} : {
+      setEventTriggerEnabled: ({ ruleId, enabled }: { ruleId: string; enabled: boolean }) => window.ade.automations.toggle({ id: ruleId, enabled }, pin),
+      testEventTrigger: ({ hookId }: { ruleId: string; hookId: string }) => window.ade.automations.webhooks.sendTest({ hookId }, pin),
+      deleteEventTrigger: ({ ruleId }: { ruleId: string }) => window.ade.automations.deleteRule({ id: ruleId }, pin),
+    }),
     onEvent: (listener) => chat().onEvent(listener, pin),
   };
 }

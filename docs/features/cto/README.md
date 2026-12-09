@@ -746,7 +746,8 @@ so a tier Copilot refused is not saved.
 ### Memory tidy
 
 The notes, rules and open work only ever get smaller in a tidy
-(`ctoMemoryTidy.ts`, `ctoMemoryService.tidy`). It runs never on a timer:
+(`ctoMemoryTidy.ts` plans it, `ctoMemoryTidier.ts` runs it; one at a time per
+memory, a second caller gets the one in flight). It runs never on a timer:
 
 - **By itself** at the CTO's idle mark, deterministic only (0 tokens), once
   `tidyAutoEligible` holds: at least 12 person-typed messages since the last
@@ -755,14 +756,21 @@ The notes, rules and open work only ever get smaller in a tidy
   lives in `.ade/cto/tidy.json` and moves only on the person's own messages.
 - **On request**: the CTO's `tidyMemory` tool, Settings › Memory › Tidy now,
   or `cto_memory.tidy` (`consolidate: true` adds one bounded cheap-model merge).
+  `cto_memory.tidy` and `bots.call` `tidyMemory` are the person's (user-only);
+  the CTO's own tool runs the merge only on a turn the person typed, so a
+  webhook, routine or wake never spends a model call on it.
 
-The deterministic pass folds near-duplicates (Dice ≥ 0.8; the hotter line,
-else the longer, survives), archives project notes unused for 30 days, and
+The deterministic pass folds near-duplicates (Dice ≥ 0.8 and neither line has
+a word the other lacks on both sides, so "against staging" and "against
+production" stay two rules; the hotter line, else the longer, survives),
+archives project notes unused for 30 days, and
 under pressure archives coldest-first down to 60% of the cap. Undone lines and
 pinned notes are never touched. The model pass is accepted only when every
-area is no longer and no larger, every line traces to an input line, and the
-total is strictly smaller; otherwise the deterministic result stands.
-`assertSubtractive` refuses any plan that grows an area. Project notes that
+area is no longer and no larger, every line traces to an input line and uses
+no word the area did not already have, no undone line changes, memory did not
+change while the model ran, and the total is strictly smaller; otherwise the
+deterministic result stands. `subtractiveViolation` refuses any result that
+grows an area. Project notes that
 leave go to the archive first (one `addMany`), or the tidy is refused.
 
 The result is one `cto_learned` event with `tidy: CtoTidySummary` (bytes

@@ -513,6 +513,8 @@ export type AutomationWebhookListEntry = {
   hookId: string;
   preset: AutomationWebhookPreset;
   url: string | null;
+  /** An email trigger's address, once the relay takes mail; its URL above works meanwhile. */
+  emailAddress: string | null;
   route: AutomationWebhookRoute | null;
   /** True when this machine holds the URL's token. */
   ownedHere: boolean;

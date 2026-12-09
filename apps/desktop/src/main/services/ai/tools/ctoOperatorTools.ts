@@ -70,7 +70,7 @@ import type {
   CostSnapshot,
   UsageSnapshot,
 } from "../../../../shared/types";
-import { CTO_ARCHIVE_KINDS, PROOF_LISTING_ARTIFACT_FILTER } from "../../../../shared/types";
+import { CTO_ARCHIVE_KINDS, CTO_TIDY_STALE_DAYS, PROOF_LISTING_ARTIFACT_FILTER } from "../../../../shared/types";
 import { ctoSentByMetadata } from "../../../../shared/types/chat";
 import { botMayRunOnProvider } from "../../../../shared/botBrain";
 import type {
@@ -4311,9 +4311,9 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
   defineLazyTool(tools, "tidyMemory", () => core({
     description:
       "Tidy your memory when the person asks (\"tidy your memory\", \"clean up your notes\"): folds duplicate rules and notes, "
-      + "moves notes nobody used for 30 days to the archive (searchMemory still finds them) and clears long-finished open work. "
+      + `moves notes nobody used for ${CTO_TIDY_STALE_DAYS} days to the archive (searchMemory still finds them) and clears long-finished open work. `
       + "It only ever makes memory smaller, and the person gets a \"Tidied memory\" row with Undo all. "
-      + "Pass consolidate: true only when the person asks for a deeper merge: one small helper-model pass whose answer is refused unless it shrinks. "
+      + "Pass consolidate: true only when the person asks for a deeper merge: one small helper-model pass whose answer is refused unless it shrinks; it runs only on a turn the person typed. "
       + "Never call it on your own on a wake, a routine or a webhook: DAEX already tidies after enough of the person's own turns.",
     inputSchema: z.object({
       consolidate: z.boolean().optional().describe("Also merge overlapping lines with one small helper-model pass. Default false: no model, no tokens."),

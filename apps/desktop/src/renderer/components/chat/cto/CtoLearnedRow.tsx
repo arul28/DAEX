@@ -9,6 +9,8 @@ import { CTO_UNDO_ALL_CHANGES, type CtoTidySummary } from "../../../../shared/ty
 import { showToast } from "../../app/toast/toastStore";
 import { useChatRuntimeScope } from "../ChatRuntimeScope";
 import { useCtoHomeBridge } from "../../cto/ctoHomeBridge";
+import { describeTidy } from "../../cto/ctoTidyWords";
+import { formatBytes } from "../../../../shared/formatting";
 import "./ctoChat.css";
 
 /** The verb a change reads as, by what it changed and how. */
@@ -24,23 +26,6 @@ function singleLineSummary(text: string): string {
 }
 
 /** "3.8 KB" past a kilobyte, else bytes. */
-function sizeLabel(bytes: number): string {
-  return bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${bytes} bytes`;
-}
-
-/** "Merged 4 duplicates, archived 3 stale notes, cleared 2 finished to-dos." */
-export function describeTidy(tidy: CtoTidySummary): string {
-  const plural = (count: number, one: string, many: string) => `${count} ${count === 1 ? one : many}`;
-  const parts = [
-    tidy.merged ? `merged ${plural(tidy.merged, "duplicate", "duplicates")}` : null,
-    tidy.archived ? `archived ${plural(tidy.archived, "unused note", "unused notes")}` : null,
-    tidy.clearedWork ? `cleared ${plural(tidy.clearedWork, "finished to-do", "finished to-dos")}` : null,
-  ].filter(Boolean) as string[];
-  if (!parts.length) return "";
-  const sentence = parts.join(", ");
-  return `${sentence.charAt(0).toUpperCase()}${sentence.slice(1)}.`;
-}
-
 function changeTitle(change: CtoLearnedChange): string {
   const parts = [change.text];
   if (change.detail) parts.push(change.detail);
@@ -126,7 +111,7 @@ export function CtoLearnedRow({
             <Broom size={12} weight="regular" className="ade-cto-learned-icon" aria-hidden />
             <span className="ade-cto-learned-verb">Tidied memory</span>
             <span className="ade-cto-learned-text">
-              {sizeLabel(tidy.beforeBytes)} → {sizeLabel(tidy.afterBytes)}
+              {formatBytes(tidy.beforeBytes)} → {formatBytes(tidy.afterBytes)}
             </span>
             {detail ? <span className="ade-cto-learned-more">{detail}</span> : null}
           </button>

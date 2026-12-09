@@ -264,7 +264,7 @@ export function createCustomWebhookService(deps: CustomWebhookServiceDeps) {
     const path = `/hooks/${encodeURIComponent(hookId)}/${encodeURIComponent(row.token)}`;
     const localUrl = localBase ? `${localBase}${path}` : null;
     if (row.relay_registered_at) {
-      return { ...base, url: `${relayBaseUrl()}${path}`, route: "relay", localUrl, emailAddress: emailAddressFor(hookId, row.token, true) };
+      return { ...base, url: `${relayBaseUrl()}${path}`, route: "relay", localUrl, emailAddress: emailAddressFor(hookId, row.token) };
     }
     const gateway = deps.getGatewayPublicUrl();
     if (gateway) {
@@ -300,15 +300,16 @@ export function createCustomWebhookService(deps: CustomWebhookServiceDeps) {
       const response = await fetchImpl(`${relayBaseUrl()}/hooks/email-domain`, { signal: AbortSignal.timeout(5_000) });
       const payload = response.ok ? await response.json().catch(() => null) as { domain?: unknown } | null : null;
       emailDomain = { value: typeof payload?.domain === "string" && payload.domain.trim() ? payload.domain.trim().toLowerCase() : null, at: Date.now() };
-    } catch {
+    } catch (error) {
       // An older relay or no network: no address now, asked again next time.
+      deps.logger.warn("automations.webhook_email_domain_failed", { error: errorMessage(error) });
       emailDomain = { value: emailDomain?.value ?? null, at: Date.now() - 9 * 60_000 };
     }
   };
-  const emailAddressFor = (hookId: string, token: string, relayRegistered: boolean): string | null => {
+  /** A relay-registered hook's address; mail reaches only the relay, and a case-folded address keeps only a hex token whole. */
+  const emailAddressFor = (hookId: string, token: string): string | null => {
     const domain = process.env.ADE_INBOUND_EMAIL_DOMAIN?.trim().toLowerCase() || emailDomain?.value || null;
-    // Mail reaches only the relay, and a case-folded address keeps only a hex token whole.
-    if (!domain || !relayRegistered || !/^[0-9a-f]{32,64}$/.test(token)) return null;
+    if (!domain || !/^[0-9a-f]{32,64}$/.test(token)) return null;
     return `${hookId}.${token}@${domain}`;
   };
 
@@ -437,10 +438,13 @@ export function createCustomWebhookService(deps: CustomWebhookServiceDeps) {
       ],
     );
     // Lifetime counts, kept on the URL's row because the log keeps only the last 50.
+    // `last_ran_at` is the cooldown's clock: a Send test does not start it.
     if (row.outcome === "ran") {
       deps.db.run(
-        "update automation_webhook_hooks set ran_count = coalesce(ran_count, 0) + 1, last_ran_at = ? where project_id = ? and hook_id = ?",
-        [row.received_at, deps.projectId, row.hook_id],
+        `update automation_webhook_hooks
+            set ran_count = coalesce(ran_count, 0) + 1, last_ran_at = case when ? then ? else last_ran_at end
+          where project_id = ? and hook_id = ?`,
+        [row.via === "test" ? 0 : 1, row.received_at, deps.projectId, row.hook_id],
       );
     } else if (QUIET_OUTCOMES.has(row.outcome as AutomationWebhookDeliveryOutcome)) {
       deps.db.run(
@@ -635,13 +639,22 @@ export function createCustomWebhookService(deps: CustomWebhookServiceDeps) {
     return `${config.preset && config.preset !== "generic" ? preset.label : "Webhook"}${eventLabel ? `: ${eventLabel}` : ""}`;
   };
 
-  /** A delivery counted as `ran` that started nothing after all: take it back, as quiet when it was skipped on purpose. */
+  /**
+   * A delivery counted as `ran` that started nothing after all: take it back,
+   * as quiet when it was skipped on purpose. Its delivery row is already
+   * rewritten, so the cooldown's clock goes back to the last run that did
+   * start: a failed run must not hold back the sender's retry.
+   */
   const uncountRun = (hookId: string, quiet: boolean): void => {
     deps.db.run(
       `update automation_webhook_hooks
-          set ran_count = max(coalesce(ran_count, 0) - 1, 0), quiet_count = coalesce(quiet_count, 0) + ?
+          set ran_count = max(coalesce(ran_count, 0) - 1, 0), quiet_count = coalesce(quiet_count, 0) + ?,
+              last_ran_at = (
+                select max(received_at) from automation_webhook_deliveries
+                 where project_id = ? and hook_id = ? and outcome = 'ran' and via != 'test'
+              )
         where project_id = ? and hook_id = ?`,
-      [quiet ? 1 : 0, deps.projectId, hookId],
+      [quiet ? 1 : 0, deps.projectId, hookId, deps.projectId, hookId],
     );
   };
 

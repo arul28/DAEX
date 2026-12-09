@@ -1327,8 +1327,6 @@ export function createCtoLearningService(args: CtoLearningServiceArgs) {
       changed();
     },
     readLineArea: (area: LineArea): string => readLineFile(area),
-    /** The person undid removing this line (a tidy must leave it alone). */
-    removalUndone: (area: LineArea, text: string): boolean => undoneRefusal(area, "remove", text) != null,
   };
 }
 

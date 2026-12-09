@@ -23,6 +23,8 @@ export type WebhookPresetDef = {
    * themselves, so you paste theirs into ADE.
    */
   secretSource: "you" | "sender";
+  /** A new trigger requires the signature unless asked not to (no for "anything else", and for email, whose address is the secret). */
+  signedByDefault: boolean;
   signature: Omit<AutomationWebhookSignatureConfig, "secretName">;
   /** Suggested project secret name for the signing secret. */
   secretName: string;
@@ -41,6 +43,7 @@ export const WEBHOOK_PRESETS: readonly WebhookPresetDef[] = [
     value: "github",
     label: "GitHub",
     secretSource: "you",
+    signedByDefault: true,
     signature: { scheme: "hmac", header: "x-hub-signature-256", prefix: "sha256=", encoding: "hex" },
     secretName: "GITHUB_WEBHOOK_SECRET",
     eventPaths: ["headers.x-github-event", "body.action"],
@@ -74,6 +77,7 @@ export const WEBHOOK_PRESETS: readonly WebhookPresetDef[] = [
     value: "stripe",
     label: "Stripe",
     secretSource: "sender",
+    signedByDefault: true,
     signature: { scheme: "stripe", header: "stripe-signature" },
     secretName: "STRIPE_WEBHOOK_SECRET",
     eventPaths: ["body.type"],
@@ -96,6 +100,7 @@ export const WEBHOOK_PRESETS: readonly WebhookPresetDef[] = [
     value: "linear",
     label: "Linear",
     secretSource: "sender",
+    signedByDefault: true,
     signature: { scheme: "hmac", header: "linear-signature", prefix: "", encoding: "hex" },
     secretName: "LINEAR_WEBHOOK_SECRET",
     eventPaths: ["body.type", "body.action"],
@@ -118,6 +123,7 @@ export const WEBHOOK_PRESETS: readonly WebhookPresetDef[] = [
     value: "sentry",
     label: "Sentry",
     secretSource: "sender",
+    signedByDefault: true,
     signature: { scheme: "hmac", header: "sentry-hook-signature", prefix: "", encoding: "hex" },
     secretName: "SENTRY_WEBHOOK_SECRET",
     eventPaths: ["headers.sentry-hook-resource", "body.action"],
@@ -141,12 +147,13 @@ export const WEBHOOK_PRESETS: readonly WebhookPresetDef[] = [
     value: "email",
     label: "Email",
     secretSource: "you",
+    signedByDefault: false,
     signature: { scheme: "hmac", header: "x-signature", prefix: "sha256=", encoding: "hex" },
     secretName: "EMAIL_SECRET",
     eventPaths: ["body.subject"],
     steps: [
       "Send or forward mail to the address. Anyone who has it can ring it, so share it like a password.",
-      "Add a filter such as body.from~@stripe.com to run only for one sender.",
+      "Add a filter such as body.subject~invoice to run only for some mail. A filter on body.from sorts mail, but it is not a check: anyone can write any From line.",
       "Each message arrives as body.from, body.subject and body.text.",
     ],
     sampleHeaders: { "content-type": "application/json", "x-ade-email": "1" },
@@ -163,6 +170,7 @@ export const WEBHOOK_PRESETS: readonly WebhookPresetDef[] = [
     value: "generic",
     label: "Anything else",
     secretSource: "you",
+    signedByDefault: false,
     signature: { scheme: "hmac", header: "x-signature", prefix: "sha256=", encoding: "hex" },
     secretName: "WEBHOOK_SECRET",
     eventPaths: ["body.event", "body.type"],
@@ -220,6 +228,12 @@ export function normalizeWebhookFilters(raw: unknown): AutomationWebhookFilter[]
 }
 
 /** Config read/write: keep only what the runtime understands. */
+/** A burst cooldown in whole minutes, 1 to a day; none for anything else (0, blank, not a number). */
+export function normalizeWebhookCooldownMinutes(raw: unknown): number | undefined {
+  const minutes = Number(raw);
+  return Number.isFinite(minutes) && minutes > 0 ? Math.min(24 * 60, Math.max(1, Math.floor(minutes))) : undefined;
+}
+
 export function normalizeWebhookTriggerConfig(raw: unknown): AutomationWebhookTriggerConfig | undefined {
   if (!isRecord(raw)) return undefined;
   const hookId = trimmed(raw.hookId).toLowerCase();
@@ -233,8 +247,8 @@ export function normalizeWebhookTriggerConfig(raw: unknown): AutomationWebhookTr
   if (filters.length) out.filters = filters;
   const maxAge = Number(raw.maxAgeMinutes);
   if (Number.isFinite(maxAge) && maxAge > 0) out.maxAgeMinutes = Math.min(7 * 24 * 60, Math.floor(maxAge));
-  const cooldown = Number(raw.cooldownMinutes);
-  if (Number.isFinite(cooldown) && cooldown > 0) out.cooldownMinutes = Math.min(24 * 60, Math.max(1, Math.floor(cooldown)));
+  const cooldown = normalizeWebhookCooldownMinutes(raw.cooldownMinutes);
+  if (cooldown != null) out.cooldownMinutes = cooldown;
   return out;
 }
 

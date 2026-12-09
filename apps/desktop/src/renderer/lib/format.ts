@@ -119,6 +119,17 @@ export function formatSubagentDurationMs(value: number | null | undefined): stri
   return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
 }
 
+/** "just now", "4 min ago", "3 h ago", else the day ("Nov 21"); null for no time. */
+export function formatShortAgo(iso: string | null | undefined, nowMs: number): string | null {
+  const at = iso ? Date.parse(iso) : Number.NaN;
+  if (!Number.isFinite(at)) return null;
+  const minutes = Math.round((nowMs - at) / 60_000);
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes} min ago`;
+  if (minutes < 60 * 24) return `${Math.round(minutes / 60)} h ago`;
+  return new Date(at).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+
 /** Format elapsed time since a given ISO timestamp. */
 export function formatElapsedSince(startIso: string): string {
   const ms = Math.max(0, Date.now() - Date.parse(startIso));

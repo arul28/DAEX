@@ -18751,7 +18751,6 @@ export function createAgentChatService(args: {
         postInterimReply: ({ text, replyTo }) => postCtoInterimReply({ sessionId, text, ...(replyTo ? { replyTo } : {}) }),
         setReplyTarget: async ({ target }) => setCtoReplyTarget({ sessionId, target }),
         endTurnQuietly: async () => endCtoTurnQuietly({ sessionId }),
-        tidyMemory: ({ consolidate }) => tidyCtoMemoryFor(managedSessions.get(sessionId) ?? null, { trigger: "agent", consolidate }, scout.memory),
         reactToMessage: async ({ emoji }) => reactToCtoMessage({ sessionId, emoji }),
         setNeed: ({ childSessionId, line, machine }) => setCtoNeed({ ctoSessionId: sessionId, childSessionId, line, machine }),
         noteRemoteChild: (child) => noteCtoRemoteChild({ ctoSessionId: sessionId, ...child }),
@@ -89410,7 +89409,7 @@ export function createAgentChatService(args: {
     scope?: { botId?: string | null } | null,
   ): Promise<CtoTidyMemoryResult> => {
     const memory = scoutServicesFor(scope?.botId).memory;
-    if (!memory) return { tidied: false, note: "The CTO's memory is not available here." };
+    if (!memory) return { tidied: false, note: `This ${BRAND.BOT_NOUN}'s memory is not available here.` };
     const sessionId = (await listBotSessions(scope?.botId))[0]?.sessionId ?? null;
     let managed: ManagedChatSession | null = null;
     try {
@@ -89959,7 +89958,16 @@ export function createAgentChatService(args: {
     // Warm the registry so the first tool call of the turn reads a project note.
     if (readBotRegistry) botRegistryNow();
     return {
-      tidyMemory: ({ consolidate }) => tidyCtoMemory({ consolidate, trigger: "agent" }, { botId: selfBotId() }),
+      // The merge pass is a model call: only on a turn the person typed, so a
+      // webhook, a routine or a wake can't spend one on its own.
+      tidyMemory: async ({ consolidate }) => {
+        const managed = managedSessions.get(id) ?? null;
+        const personAsked = managed?.turnPersonTyped === true;
+        const result = await tidyCtoMemoryFor(managed, { trigger: "agent", consolidate: consolidate && personAsked }, scoutServicesFor(selfBotId()).memory);
+        if (!consolidate || personAsked) return result;
+        const held = "The merge pass runs only when the person asks for it in this turn.";
+        return { ...result, note: result.note ? `${result.note} ${held}` : held };
+      },
       // A machine-hosted scout runs in the bots scope, which serves no project.
       ...(ownSet?.host.kind === "machine" ? { hasRuntimeProject: false } : {}),
       runtimeProjectOrigin: () => (projectSet?.host.kind === "project" ? projectSet.host.origin : null),

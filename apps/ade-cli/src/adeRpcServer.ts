@@ -184,6 +184,7 @@ import {
   type MergeMethod,
   type AppNavigationRequest,
   CTO_ARCHIVE_KINDS,
+  CTO_TIDY_STALE_DAYS,
 } from "../../desktop/src/shared/types";
 import type { PrCheck, PrChecksStatus, PrComment, PrReviewThread } from "../../desktop/src/shared/types/prs";
 import type { LaneEnvInitProgress } from "../../desktop/src/shared/types/config";
@@ -1630,7 +1631,7 @@ const CTO_OPERATOR_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: "tidyMemory",
-    description: "Tidy the CTO's memory when the person asks: fold duplicate rules and notes, move notes unused for 30 days to the archive, clear long-finished open work. Only ever smaller; the person gets a \"Tidied memory\" row with Undo all. consolidate: true adds one small helper-model merge pass, refused unless it shrinks.",
+    description: `Tidy the CTO's memory when the person asks: fold duplicate rules and notes, move notes unused for ${CTO_TIDY_STALE_DAYS} days to the archive, clear long-finished open work. Only ever smaller; the person gets a "Tidied memory" row with Undo all. consolidate: true adds one small helper-model merge pass on a turn the person typed, refused unless it shrinks.`,
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -6276,8 +6277,6 @@ async function runCtoOperatorBridgeTool(
     postInterimReply: ({ text, replyTo }) => agentChatService.postCtoInterimReply({ sessionId: ctoChatSessionId, text, ...(replyTo ? { replyTo } : {}) }),
     setReplyTarget: async ({ target }) => agentChatService.setCtoReplyTarget({ sessionId: ctoChatSessionId, target }),
     endTurnQuietly: async () => agentChatService.endCtoTurnQuietly({ sessionId: ctoChatSessionId }),
-    // A scout's own chat gets its own tidy from `scoutDeps`; this is the project CTO's.
-    ...(scoutDeps?.tidyMemory ? {} : { tidyMemory: ({ consolidate }: { consolidate: boolean }) => agentChatService.tidyCtoMemory({ consolidate, trigger: "agent" }) }),
     reactToMessage: async ({ emoji }) => agentChatService.reactToCtoMessage({ sessionId: ctoChatSessionId, emoji }),
     // Same caller as `replyNow`: the service refuses a chat this CTO did not start.
     setNeed: ({ childSessionId, line }) => agentChatService.setCtoNeed({ ctoSessionId: ctoChatSessionId, childSessionId, line }),

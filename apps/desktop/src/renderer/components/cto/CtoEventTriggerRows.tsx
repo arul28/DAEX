@@ -3,7 +3,7 @@ import { Copy, DotsThree, EnvelopeSimple, PaperPlaneTilt, Plugs, Trash } from "@
 import type { AutomationWebhookListEntry, OpenProjectBinding } from "../../../shared/types";
 import { webhookPresetDef } from "../../../shared/automationWebhooks";
 import { useMinuteClock } from "../../hooks/useMinuteClock";
-import { ipcErrorMessage } from "../../lib/format";
+import { formatShortAgo, ipcErrorMessage } from "../../lib/format";
 import { SettingsToggle } from "../settings/primitives";
 import { AnchoredMenu } from "../ui/AnchoredMenu";
 import { MENU_SURFACE_CLASS, MENU_WIDTH_CLASS } from "../ui/paneMenuTokens";
@@ -27,7 +27,7 @@ import { useCtoHomeBridge } from "./ctoHomeBridge";
  * reloads when the chat finishes a turn (a delivery that ran is one) and
  * after each control.
  */
-export type CtoEventTriggerRowsProps = {
+type CtoEventTriggerRowsProps = {
   sessionId: string | null;
   pin: OpenProjectBinding | null;
   variant: "panel" | "settings";
@@ -36,18 +36,8 @@ export type CtoEventTriggerRowsProps = {
 const RELOAD_DEBOUNCE_MS = 400;
 const MENU_ITEM = "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[12px] text-fg/85 hover:bg-[var(--kit-hover)] disabled:opacity-50";
 
-function ago(iso: string | null | undefined, nowMs: number): string | null {
-  const at = iso ? Date.parse(iso) : Number.NaN;
-  if (!Number.isFinite(at)) return null;
-  const minutes = Math.round((nowMs - at) / 60_000);
-  if (minutes < 1) return "just now";
-  if (minutes < 60) return `${minutes} min ago`;
-  if (minutes < 60 * 24) return `${Math.round(minutes / 60)} h ago`;
-  return new Date(at).toLocaleDateString(undefined, { month: "short", day: "numeric" });
-}
-
 /** "Ran 3 · skipped 41, 0 tokens" — the line that shows a quiet trigger costs nothing. */
-export function describeEventTriggerCounts(entry: Pick<AutomationWebhookListEntry, "stats">): string {
+function describeEventTriggerCounts(entry: Pick<AutomationWebhookListEntry, "stats">): string {
   const ran = entry.stats?.ran ?? 0;
   const quiet = entry.stats?.quiet ?? 0;
   if (!ran && !quiet) return "Waiting for its first event";
@@ -73,9 +63,10 @@ function EventTriggerRow({
   variant: CtoEventTriggerRowsProps["variant"];
   nowMs: number;
   busy: boolean;
-  onToggle: (enabled: boolean) => void;
-  onTest: () => void;
-  onDelete: () => void;
+  /** Each absent where this client can't change the trigger. */
+  onToggle?: (enabled: boolean) => void;
+  onTest?: () => void;
+  onDelete?: () => void;
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [open, setOpen] = useState(false);
@@ -84,16 +75,18 @@ function EventTriggerRow({
   const Icon = entry.preset === "email" ? EnvelopeSimple : Plugs;
   const last = entry.lastDelivery;
   const lastLine = last
-    ? `${outcomeStyle(last.outcome).label}${last.eventLabel ? ` · ${last.eventLabel}` : ""} · ${ago(last.receivedAt, nowMs) ?? ""}`.replace(/ · $/, "")
+    ? `${outcomeStyle(last.outcome).label}${last.eventLabel ? ` · ${last.eventLabel}` : ""} · ${formatShortAgo(last.receivedAt, nowMs) ?? ""}`.replace(/ · $/, "")
     : null;
   const whenLine = [sourceLabel(entry), describeEventTriggerCounts(entry)].join(" · ");
   const detailsId = `event-trigger-details-${entry.ruleId}`;
   const state = !entry.enabled ? "off" : "on";
+  // An email trigger is rung at its address once the relay takes mail; its URL works meanwhile.
+  const address = entry.emailAddress ?? entry.url;
   const copyAddress = async () => {
-    if (!entry.url) return;
+    if (!address) return;
     try {
-      await navigator.clipboard.writeText(entry.url);
-      showToast({ tone: "info", title: entry.preset === "email" ? "Address copied" : "URL copied" });
+      await navigator.clipboard.writeText(address);
+      showToast({ tone: "info", title: entry.emailAddress ? "Address copied" : "URL copied" });
     } catch {
       showToast({ tone: "warning", title: "Couldn't copy it" });
     }
@@ -126,12 +119,16 @@ function EventTriggerRow({
           {settings && lastLine ? <span className="ade-cto-routine-note">Last: {lastLine}</span> : null}
         </button>
         <div className="ade-cto-routine-controls">
-          <SettingsToggle
-            label={entry.enabled ? `Pause ${entry.ruleName}` : `Resume ${entry.ruleName}`}
-            checked={entry.enabled}
-            disabled={busy}
-            onChange={(on) => onToggle(on)}
-          />
+          {onToggle ? (
+            <SettingsToggle
+              label={entry.enabled ? `Pause ${entry.ruleName}` : `Resume ${entry.ruleName}`}
+              checked={entry.enabled}
+              disabled={busy}
+              onChange={(on) => onToggle(on)}
+            />
+          ) : null}
+          {onTest || onDelete || address ? (
+          <>
           <button
             ref={moreRef}
             type="button"
@@ -154,25 +151,29 @@ function EventTriggerRow({
             className={cn(MENU_SURFACE_CLASS, MENU_WIDTH_CLASS)}
             role="menu"
           >
-            {entry.ownedHere && entry.url && entry.preset !== "email" ? (
+            {onTest && entry.ownedHere && entry.url && entry.preset !== "email" ? (
               <button type="button" role="menuitem" className={MENU_ITEM} onClick={() => { setMenuOpen(false); onTest(); }}>
                 <PaperPlaneTilt size={14} /> Send test
               </button>
             ) : null}
-            {entry.url ? (
+            {address ? (
               <button type="button" role="menuitem" className={MENU_ITEM} onClick={() => { setMenuOpen(false); void copyAddress(); }}>
-                <Copy size={14} /> {entry.preset === "email" ? "Copy address" : "Copy URL"}
+                <Copy size={14} /> {entry.emailAddress ? "Copy address" : "Copy URL"}
               </button>
             ) : null}
-            <button
-              type="button"
-              role="menuitem"
-              className={cn(MENU_ITEM, "text-[var(--kit-crit)]")}
-              onClick={() => { setMenuOpen(false); onDelete(); }}
-            >
-              <Trash size={14} /> Delete trigger
-            </button>
+            {onDelete ? (
+              <button
+                type="button"
+                role="menuitem"
+                className={cn(MENU_ITEM, "text-[var(--kit-crit)]")}
+                onClick={() => { setMenuOpen(false); onDelete(); }}
+              >
+                <Trash size={14} /> Delete trigger
+              </button>
+            ) : null}
           </AnchoredMenu>
+          </>
+          ) : null}
         </div>
       </div>
       {settings ? (
@@ -191,7 +192,7 @@ function EventTriggerRow({
                 : "No signature required."}
               {entry.cooldownMinutes ? ` After a run, the rest of a burst waits out a ${entry.cooldownMinutes}-minute cooldown.` : ""}
             </span>
-            {entry.url ? <code className="ade-cto-routine-meta select-all break-all">{entry.url}</code> : null}
+            {address ? <code className="ade-cto-routine-meta select-all break-all">{address}</code> : null}
           </div>
         </div>
       ) : null}
@@ -266,7 +267,9 @@ export function CtoEventTriggerRows({ sessionId, pin, variant }: CtoEventTrigger
   };
 
   if (!entries.length && !error) return null;
-  const target = bridge;
+  const setEnabled = bridge?.setEventTriggerEnabled;
+  const sendTest = bridge?.testEventTrigger;
+  const deleteTrigger = bridge?.deleteEventTrigger;
   return (
     <div className="flex min-w-0 flex-col gap-2" data-testid={`cto-event-triggers-${variant}`}>
       {variant === "panel"
@@ -281,19 +284,19 @@ export function CtoEventTriggerRows({ sessionId, pin, variant }: CtoEventTrigger
               variant={variant}
               nowMs={nowMs}
               busy={busyId === entry.ruleId}
-              onToggle={(enabled) => {
+              onToggle={setEnabled ? (enabled) => {
                 setEntries((current) => current.map((row) => (row.ruleId === entry.ruleId ? { ...row, enabled } : row)));
-                void act(entry, () => target!.setEventTriggerEnabled({ ruleId: entry.ruleId, enabled }), enabled ? "Couldn't resume it." : "Couldn't pause it.");
-              }}
-              onTest={() => void act(entry, async () => {
-                const result = await target!.testEventTrigger({ ruleId: entry.ruleId, hookId: entry.hookId });
+                void act(entry, () => setEnabled({ ruleId: entry.ruleId, enabled }), enabled ? "Couldn't resume it." : "Couldn't pause it.");
+              } : undefined}
+              onTest={sendTest ? () => void act(entry, async () => {
+                const result = await sendTest({ ruleId: entry.ruleId, hookId: entry.hookId });
                 showToast({
                   tone: result.ok ? "info" : "warning",
                   title: result.ok ? "Test sent" : "The test didn't go through",
                   message: result.ok ? "It arrives in this chat like a real event." : result.response,
                 });
-              }, "Couldn't send the test.")}
-              onDelete={() => void (async () => {
+              }, "Couldn't send the test.") : undefined}
+              onDelete={deleteTrigger ? () => void (async () => {
                 const confirmed = await confirmDialog({
                   title: `Delete "${entry.ruleName}"?`,
                   message: entry.preset === "email"
@@ -303,8 +306,8 @@ export function CtoEventTriggerRows({ sessionId, pin, variant }: CtoEventTrigger
                   cancelLabel: "Keep it",
                   destructive: true,
                 });
-                if (confirmed) await act(entry, () => target!.deleteEventTrigger({ ruleId: entry.ruleId }), "Couldn't delete it.");
-              })()}
+                if (confirmed) await act(entry, () => deleteTrigger({ ruleId: entry.ruleId }), "Couldn't delete it.");
+              })() : undefined}
             />
           ))}
         </ul>

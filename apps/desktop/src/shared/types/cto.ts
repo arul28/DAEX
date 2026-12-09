@@ -1099,6 +1099,13 @@ export type CtoGetMemoryArgs = Record<string, never>;
 
 /* ── Tidy ── */
 
+/** The automatic tidy waits for this many turns the person typed since the last tidy… */
+export const CTO_TIDY_AUTO_MIN_PERSON_TURNS = 12;
+/** …and for memory this full (a share of its cap). Crowded project notes are thinned then too. */
+export const CTO_TIDY_PRESSURE_RATIO = 0.75;
+/** A project note nobody wrote, said again or recalled this many days is stale: a tidy archives it. */
+export const CTO_TIDY_STALE_DAYS = 30;
+
 /**
  * Memory health: the bytes that ride every turn (rules, project notes, notes
  * about the person) against their caps, and what a deterministic tidy would
