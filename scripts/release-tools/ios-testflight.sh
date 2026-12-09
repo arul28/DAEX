@@ -37,6 +37,33 @@ retry() {
   echo "$out"; return 1
 }
 
+# with_secrets NAME... -- cmd...: runs cmd with those ADE secrets in its
+# environment. An agent shell cannot `secrets get` (it answers nothing there),
+# so cmd runs under `secrets exec`, given only the names this project has (it
+# refuses a missing one, and the PostHog host and dSYM key are optional). That
+# caps cmd at 60 minutes and exits 0 whatever cmd did, so only the archive and
+# the dSYM upload run under it, never the waits for Apple, and cmd's own exit
+# code is read from its report. Names already in the environment are not asked for.
+secrets_cli() { command -v daex > /dev/null 2>&1 && echo daex || { command -v ade > /dev/null 2>&1 && echo ade; } || true; }
+with_secrets() {
+  local names=() pass=() cli listed name report
+  while [ "$1" != "--" ]; do names+=("$1"); shift; done
+  shift
+  cli="$(secrets_cli)"
+  if [ -n "$cli" ]; then
+    listed="$("$cli" secrets list --json 2> /dev/null | jq -r '.. | objects | .name? // empty' 2> /dev/null || true)"
+    for name in "${names[@]}"; do
+      [ -z "${!name:-}" ] && grep -qxF "$name" <<< "$listed" && pass+=(--env "$name")
+    done
+  fi
+  [ "${#pass[@]}" -eq 0 ] && { "$@"; return; }
+  report="$("$cli" secrets exec --timeout 60m "${pass[@]}" -- "$@")" || return 1
+  jq -j '.stdout // ""' <<< "$report"
+  jq -j '.stderr // ""' <<< "$report" >&2
+  [ "$(jq -r '.timedOut' <<< "$report")" = true ] && log "stopped after 60 minutes under secrets exec: $*"
+  return "$(jq -r '.exitCode // 1' <<< "$report")"
+}
+
 [ "$(uname -s)" = Darwin ] || { echo "iOS releases need a macOS host"; exit 1; }
 [ "$(git rev-parse HEAD)" = "$(git rev-parse "$SHA")" ] || { echo "check out $SHA first"; exit 1; }
 # The Duo layout and the other iOS 27 code sit behind `#if compiler(>=6.4)`.
@@ -74,6 +101,12 @@ if [ -z "$existing" ]; then
     echo "build $BN is below ADE Beta's next build number $beta_next; use the higher of both apps' next numbers"
     exit 1
   fi
+  if [ ! -s "$OUT/ADE.ipa" ] && [ -z "${ADE_POSTHOG_PROJECT_TOKEN:-}" ] && [ -z "${IOS_TESTFLIGHT_ARCHIVE_ONLY:-}" ] && [ -n "$(secrets_cli)" ]; then
+    # Archive and export in a second run of this script, with the PostHog
+    # secrets passed in (see with_secrets); it stops once the IPA is made.
+    with_secrets ADE_POSTHOG_PROJECT_TOKEN ADE_POSTHOG_HOST -- env IOS_TESTFLIGHT_ARCHIVE_ONLY=1 bash "$0" "$MV" "$BN" "$SHA"       || { echo "the archive step failed (logs: $OUT/archive.log, $OUT/export.log)"; exit 1; }
+    [ -s "$OUT/ADE.ipa" ] || { echo "the archive step made no IPA (logs: $OUT/archive.log, $OUT/export.log)"; exit 1; }
+  fi
   if [ ! -s "$OUT/ADE.ipa" ]; then
     # PostHog, the same scheme as ios-testflight-ci.sh: the values stay in
     # environment variables and the xcconfig only names them.
@@ -110,6 +143,7 @@ if [ -z "$existing" ]; then
     asc xcode export --archive-path "$OUT/ADE.xcarchive" --export-options apps/ios/ExportOptions.auto.plist \
       --ipa-path "$OUT/ADE.ipa" --overwrite --output json "${AUTH[@]}" > "$OUT/export.log" 2>&1
   fi
+  [ -n "${IOS_TESTFLIGHT_ARCHIVE_ONLY:-}" ] && exit 0
 
   log "inspecting the IPA"
   T="$OUT/ipa-check"; rm -rf "$T"; mkdir -p "$T"; ditto -x -k "$OUT/ADE.ipa" "$T"
@@ -137,7 +171,7 @@ if [ -z "$existing" ]; then
 fi
 
 # Every rerun uploads again: that is how a failed upload is retried.
-bash scripts/release-tools/upload-ios-dsyms.sh "$OUT/ADE.xcarchive"
+with_secrets SENTRY_AUTH_TOKEN ADE_POSTHOG_FULL_ACCESS_ACCOUNT_TOKEN -- bash scripts/release-tools/upload-ios-dsyms.sh "$OUT/ADE.xcarchive" || true
 
 log "waiting for processing"
 for i in $(seq 1 60); do
