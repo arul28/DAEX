@@ -1164,6 +1164,34 @@ the running thread's reported limit is authoritative. See
   check finds an identity session or a side chat; a row whose check fails
   also stays.
 
+### Audio, video and PDF attachments
+
+The composer takes audio, video and PDF files for every provider; they show
+as tiles beside the image tiles (`MediaAttachmentTile`, thumbnails made in the
+renderer by `mediaAttachmentThumbnails.ts`; the phone has its own tiles). The
+kind and MIME type come from `shared/attachmentMedia.ts`. A file goes inline
+only when the model takes that kind natively, its bytes match the kind, it is
+10 MB or less, and the message holds no more than 20 MB of inline media
+(`decideMediaInline`). Every other file goes as a path hint that names the
+type and the reason, so the agent opens it with its own tools. A media file
+is never dropped.
+
+| Provider | PDF | Audio | Video |
+|---|---|---|---|
+| Claude | `document` block | path | path |
+| ACP (Antigravity 1.5.27+) | resource blob | `audio` block | resource blob |
+| ACP (Qwen, any agent with `promptCapabilities.audio`) | path | `audio` block | path |
+| Droid on a Claude model | native `files` document | path | path |
+| Copilot | Copilot's own file attachment | path | path |
+| OpenCode | file part when the model lists `pdf` | file part when it lists `audio` | file part when it lists `video` |
+| Muse | path | path | `media/upload` (MP4, MOV) |
+| Codex, Cursor, Pi, other ACP agents | path | path | path |
+
+ACP has a capability flag for audio only, so video and PDF go inline only for
+a dialect that lists them in `embeddedMediaKinds`. An agent that refuses a
+media prompt with -32602 gets the same prompt once more with path hints
+(`AcpPromptArgs.pathOnlyBlocks`); the turn had not started.
+
 ### Plan handoff
 
 A Codex plan approval can be implemented here (default) or in a new chat

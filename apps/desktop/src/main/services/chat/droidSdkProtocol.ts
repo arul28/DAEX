@@ -316,6 +316,11 @@ export type DroidSdkUserImage =
 export type DroidSdkSendPrompt = {
   promptText: string;
   images?: DroidSdkUserImage[];
+  /**
+   * PDFs the worker reads and sends as native `files` documents, by path like
+   * images. Only for a model that reads PDFs; the others get path hints.
+   */
+  documents?: Array<{ path: string; rootPath: string }>;
   settings: DroidSdkSessionSettings;
   /**
    * The host's turn id. The worker stamps it on the trailing `context_stats`

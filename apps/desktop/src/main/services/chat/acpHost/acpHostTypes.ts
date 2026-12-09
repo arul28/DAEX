@@ -28,6 +28,7 @@ import type {
   AcpCreateElicitationResponse,
   AcpInitializeResponse,
   AcpMcpServer,
+  AcpPromptCapabilities,
   AcpPromptResponse,
   AcpPromptUsage,
   AcpSessionConfigOption,
@@ -37,6 +38,7 @@ import type {
   AcpUsageUpdate,
 } from "./acpProtocolTypes";
 import type { AcpProviderId } from "../../../../shared/acpProviderMetadata";
+import type { AttachmentMediaKind } from "../../../../shared/attachmentMedia";
 import type {
   AgentChatPlanUsage,
   AgentChatSubagentTranscriptMessage,
@@ -938,8 +940,13 @@ export type AcpDialectBase = {
     emit: (events: AcpBackgroundEvent[]) => void;
   }) => AcpBackgroundWork;
 
-  /** The agent's read tool opens binary files (PDF, video) from a path. */
-  readonly readsBinaryAttachments?: boolean;
+  /**
+   * Media kinds this agent reads from an embedded `resource` blob, given what
+   * it advertised at `initialize`. ACP has a capability flag for audio only,
+   * so video and PDF go inline only for a dialect that lists them here; any
+   * other media file goes as a path hint.
+   */
+  readonly embeddedMediaKinds?: (capabilities: AcpPromptCapabilities) => readonly AttachmentMediaKind[];
 
   /**
    * A message sent while a turn runs that joins the running turn, when this
@@ -1188,12 +1195,6 @@ export type AcpDialectBase = {
    * read at each send, so a switch onto that model shows it then.
    */
   readonly degradationNoteForModel?: (modelToken: string | null) => string | null;
-
-  /**
-   * Optional note for a send that carries an audio file the agent cannot
-   * take, shown only on such a send (never as a first-use note).
-   */
-  readonly audioAttachmentNote?: string;
 
   /** Optional capabilities. Present ones carry their behavior. */
   readonly sessionConfig: AcpCapability<AcpSessionConfigBehavior>;

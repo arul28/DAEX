@@ -67,8 +67,10 @@ capabilities were checked on 2026-12-09. Re-verify when the pin moves.
 - **Scouts / CTO:** Antigravity is eligible for scouts (`CTO_LIVE_REDIRECT_PROVIDERS`),
   using concurrent `session/prompt` mid-turn steering and native HTTP `daex-cto`
   (opted into `_meta.antigravity.eagerMcpServers`).
-- **PDF resources never reach the model**; binary attachments go by path
-  (`readsBinaryAttachments`), which agy's `read_file` can read.
+- **Media goes inline from 1.5.27.** That build advertises
+  `promptCapabilities.audio` and reads audio, video and PDF resource blobs
+  (`embeddedMediaKinds`). Before it a PDF resource never reached the model, so
+  older builds get a path hint, which agy's `read_file` can read.
 - **Failed turns look like answers** over ACP; the session log is the truth
   (below).
 - **The status check never reads the secret or prompts**, and the ACP auth probe

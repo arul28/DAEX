@@ -68,6 +68,7 @@ import {
   type AcpTurnFailure,
   type AcpUsageSample,
 } from "./acpHostTypes";
+import { isAcpInlineMediaBlock } from "./acpPromptBlocks";
 import { createAcpEventTranslator, usageSampleToEvents, type AcpEventTranslator } from "./acpEventTranslator";
 import { createAcpTurnTelemetry, type AcpDoneTelemetry } from "./acpTurnTelemetry";
 import { createAcpMidTurnDelivery, type AcpMidTurnArgs, type AcpMidTurnResult } from "./acpMidTurn";
@@ -82,6 +83,7 @@ import {
 } from "./acpSupervisionGuard";
 import {
   ACP_METHOD,
+  ACP_RPC_INVALID_PARAMS,
   ACP_RPC_RESOURCE_NOT_FOUND,
   hasAcpLoadSessionCapability,
   hasAcpSessionCapability,
@@ -126,7 +128,7 @@ export type AcpSessionEntryMode = "new" | "resume" | "load";
 export function isAcpRejoinSessionMissing(error: unknown): boolean {
   if (!(error instanceof AcpRpcError)) return false;
   if (error.code === ACP_RPC_RESOURCE_NOT_FOUND) return true;
-  if (error.code !== -32602) return false;
+  if (error.code !== ACP_RPC_INVALID_PARAMS) return false;
   // The agent's own words, without ADE's "ACP session/resume failed (…)"
   // prefix: the method name says "session" on every such failure.
   const agentWords = getErrorMessage(error).replace(/^ACP \S+ failed \(-?\d+\):\s*/, "");
@@ -339,6 +341,13 @@ export type AcpPromptArgs = {
    * agent answered.
    */
   isInterrupted?: () => boolean;
+  /**
+   * The same prompt with every audio, video and PDF file as a path hint.
+   * Built only when the agent refused a prompt that carried media with
+   * -32602 (invalid params: a malformed or oversized media block). The turn
+   * never started, so the one resend is safe.
+   */
+  pathOnlyBlocks?: () => Promise<AcpContentBlock[]>;
 };
 
 /**
@@ -1035,12 +1044,38 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
 
     sendMidTurn: (message) => midTurn.send(message),
 
-    prompt: async ({ turnId, blocks, isInterrupted }) => {
+    prompt: async ({ turnId, blocks: givenBlocks, isInterrupted, pathOnlyBlocks }) => {
       // DAEX's `/compact` under the agent's own name (`dialect.compactCommand`).
-      const lead = blocks[0];
-      if (compactCommand && lead?.type === "text" && /^\/compact(?:\s|$)/i.test(lead.text.trim())) {
-        blocks = [{ ...lead, text: lead.text.trim().replace(/^\/compact/i, `/${compactCommand}`) }, ...blocks.slice(1)];
-      }
+      const withAgentCommands = (prompt: AcpContentBlock[]): AcpContentBlock[] => {
+        const lead = prompt[0];
+        if (!compactCommand || lead?.type !== "text" || !/^\/compact(?:\s|$)/i.test(lead.text.trim())) return prompt;
+        return [{ ...lead, text: lead.text.trim().replace(/^\/compact/i, `/${compactCommand}`) }, ...prompt.slice(1)];
+      };
+      const blocks = withAgentCommands(givenBlocks);
+      const sendPrompt = (prompt: AcpContentBlock[]) => connection.request<AcpPromptResponse>(
+        ACP_METHOD.sessionPrompt,
+        { sessionId, prompt },
+        { timeoutMs: ACP_PROMPT_NO_TIMEOUT },
+      );
+      /** The prompt, sent once more with paths when the agent refused its media. */
+      const sendPromptWithMediaFallback = async (): Promise<AcpPromptResponse> => {
+        try {
+          return await sendPrompt(blocks);
+        } catch (error) {
+          if (
+            !pathOnlyBlocks
+            || cancelRequested
+            || !(error instanceof AcpRpcError)
+            || error.code !== ACP_RPC_INVALID_PARAMS
+            || !blocks.some(isAcpInlineMediaBlock)
+          ) throw error;
+          args.logger?.warn("agent_chat.acp_media_prompt_refused_resending_paths", {
+            provider: dialect.providerId,
+            error: getErrorMessage(error),
+          });
+          return await sendPrompt(withAgentCommands(await pathOnlyBlocks()));
+        }
+      };
       cancelRequested = false;
       midTurn.beginTurn();
       translator.beginTurn(turnId);
@@ -1071,11 +1106,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
           if (cancelRequested) {
             interrupted = true;
           } else {
-            response = await midTurn.followSteers(await connection.request<AcpPromptResponse>(
-              ACP_METHOD.sessionPrompt,
-              { sessionId, prompt: blocks },
-              { timeoutMs: ACP_PROMPT_NO_TIMEOUT },
-            ));
+            response = await midTurn.followSteers(await sendPromptWithMediaFallback());
             turnPhase = "answered";
             // The verdict, taken once, the moment the agent answered. Client-side
             // accounting: an agent can report `end_turn` for a turn ADE cancelled,

@@ -35,7 +35,7 @@ import { factoryConfigHome } from "../shared/providerConfigHomes";
 import { settleWithin } from "../shared/utils";
 import { summarizeDroidAskUser } from "./droidSdkAskUser";
 import { ensureDroidSpawnsAreWindowless } from "./droidSdkWindowsHide";
-import { materializeWorkerImages, withOmittedImageHints } from "./workerAttachmentImages";
+import { materializeWorkerImages, materializeWorkerPdfDocuments, withOmittedImageHints } from "./workerAttachmentImages";
 import { cliSignInTransport } from "./droidSdkCliTransport";
 import { withDaexEnvAliases } from "../../../shared/envAliases";
 
@@ -755,9 +755,11 @@ async function sendPrompt(payload: DroidSdkWorkerRequest & { type: "send" }): Pr
       };
     }
     if (!session) throw new Error("Droid SDK worker is not initialized.");
-    const { images: materialized, omittedHints } = await materializeWorkerImages(payload.payload.images, {
+    const { images: materialized, omittedHints: omittedImageHints } = await materializeWorkerImages(payload.payload.images, {
       label: "Droid SDK",
     });
+    const { documents: files, omittedHints: omittedDocumentHints } = materializeWorkerPdfDocuments(payload.payload.documents);
+    const omittedHints = [...omittedImageHints, ...omittedDocumentHints];
     const images = materialized.map((image) => {
       if (!("data" in image)) {
         throw new Error("Droid SDK image URLs are not supported.");
@@ -776,12 +778,14 @@ async function sendPrompt(payload: DroidSdkWorkerRequest & { type: "send" }): Pr
     // discriminated and needs no casts.
     const streamOptions: {
       images?: DroidSdkTypes.Base64ImageSource[];
+      files?: DroidSdkTypes.DocumentSource[];
       abortSignal: AbortSignal;
       includePartialMessages: true;
     } = {
       abortSignal: controller.signal,
       includePartialMessages: true,
       ...(images.length ? { images } : {}),
+      ...(files.length ? { files: files.map((file) => ({ type: "base64" as const, ...file })) } : {}),
     };
     const turnSession = session;
     watchBackgroundProcesses();

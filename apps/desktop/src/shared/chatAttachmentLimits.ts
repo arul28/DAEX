@@ -38,6 +38,14 @@ export const LEGACY_MAX_CHAT_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 export const MAX_PROVIDER_INLINE_FILE_BYTES = 10 * 1024 * 1024;
 
 /**
+ * Ceiling for all audio, video and PDF bytes inlined into one message. Each
+ * file is also held to {@link MAX_PROVIDER_INLINE_FILE_BYTES}. Gemini-backed
+ * agents refuse an inline request over 20 MB, and five 10 MB files would build
+ * a 70 MB base64 line on stdio, so the files after this budget go as paths.
+ */
+export const MAX_PROVIDER_INLINE_MEDIA_TOTAL_BYTES = 20 * 1024 * 1024;
+
+/**
  * The real per-provider image limits, and the one budget ADE inlines to.
  *
  * - **Anthropic** (Claude, and any Claude model behind OpenCode, Pi, Droid or

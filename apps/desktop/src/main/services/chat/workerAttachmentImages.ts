@@ -1,9 +1,19 @@
 import path from "node:path";
 import { getImageAttachmentMediaType } from "../../../shared/types/chat";
 import { sniffImageMimeType } from "../../../shared/imageSniff";
-import { MAX_CHAT_ATTACHMENT_BYTES } from "../../../shared/chatAttachmentLimits";
+import {
+  MAX_CHAT_ATTACHMENT_BYTES,
+  MAX_PROVIDER_INLINE_FILE_BYTES,
+  formatAttachmentSize,
+} from "../../../shared/chatAttachmentLimits";
+import { mediaAttachmentPathHint } from "../../../shared/attachmentMedia";
 import { readFileWithinRootSecure } from "../shared/utils";
-import { imageAttachmentReferenceText, imageNotInlinedText } from "./attachmentInlineGuard";
+import {
+  decideMediaInline,
+  imageAttachmentReferenceText,
+  imageNotInlinedText,
+  newInlineMediaBudget,
+} from "./attachmentInlineGuard";
 import {
   fitImageForProviderInline,
   isProviderImageByteMediaType,
@@ -151,4 +161,47 @@ async function materializeOneWorkerImage(
   }
   const _exhaustive: never = image;
   throw new Error(`${label} image is missing data, path, or url.`);
+}
+
+/** A PDF a worker reads from disk and sends as a native document. */
+export type WorkerPdfDocument = { path: string; rootPath: string };
+
+/**
+ * Reads PDFs for a worker whose SDK takes base64 `application/pdf` documents
+ * (Droid's `files`). A PDF that cannot be read, is not a PDF, or does not fit
+ * the inline limits becomes a path hint in `omittedHints` instead.
+ */
+export function materializeWorkerPdfDocuments(
+  documents: readonly WorkerPdfDocument[] | undefined,
+): { documents: Array<{ data: string; mediaType: "application/pdf" }>; omittedHints: string[] } {
+  const out: Array<{ data: string; mediaType: "application/pdf" }> = [];
+  const omittedHints: string[] = [];
+  const budget = newInlineMediaBudget();
+  for (const document of documents ?? []) {
+    let bytes: Buffer;
+    try {
+      // One byte over the limit is enough to know it does not fit.
+      bytes = readFileWithinRootSecure(document.rootPath, document.path, { maxBytes: MAX_PROVIDER_INLINE_FILE_BYTES + 1 });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      omittedHints.push(/too large/i.test(message)
+        ? mediaAttachmentPathHint(document.path, "application/pdf", `it is over the ${formatAttachmentSize(MAX_PROVIDER_INLINE_FILE_BYTES)} inline limit`)
+        : `Attachment unavailable: ${document.path}`);
+      continue;
+    }
+    const decision = decideMediaInline({
+      agentPath: document.path,
+      mimeType: "application/pdf",
+      kind: "pdf",
+      bytes,
+      modelTakesKind: true,
+      budget,
+    });
+    if (!decision.inline) {
+      omittedHints.push(decision.hint);
+      continue;
+    }
+    out.push({ data: bytes.toString("base64"), mediaType: "application/pdf" });
+  }
+  return { documents: out, omittedHints };
 }

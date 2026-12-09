@@ -750,6 +750,8 @@ export type AcpRpcFrame = AcpRpcRequestFrame | AcpRpcNotificationFrame | AcpRpcR
 export const ACP_RPC_METHOD_NOT_FOUND = -32601;
 /** JSON-RPC "invalid request". Some agents answer an unknown notification with it. */
 export const ACP_RPC_INVALID_REQUEST = -32600;
+/** JSON-RPC "invalid params". A prompt with a malformed or oversized media block gets it. */
+export const ACP_RPC_INVALID_PARAMS = -32602;
 /**
  * ACP "resource not found". Qwen answers `session/load` and
  * `session/resume` with it for a session id they never persisted, such as one

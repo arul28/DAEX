@@ -1,5 +1,6 @@
 import path from "node:path";
 import {
+  attachmentAgentPath,
   attachmentIsReferenceOnly,
   getImageAttachmentMediaType,
   attachmentPathHint,
@@ -16,6 +17,12 @@ import {
 } from "./attachmentInlineGuard";
 import { fitImageForProviderInline, PROVIDER_IMAGE_BYTE_MEDIA_TYPES } from "./providerInlineImage";
 import { labelAttachments } from "../../../shared/attachmentLabels";
+import {
+  attachmentMediaType,
+  mediaAttachmentPathHint,
+  mediaKindOfType,
+  mediaNotSupportedReason,
+} from "../../../shared/attachmentMedia";
 import { basenameCrossPlatform } from "../../../shared/pathDisplay";
 import {
   CLAUDE_RETAINED_MEDIA_MAX_BYTES,
@@ -55,6 +62,20 @@ function isPdfDocumentCandidate(attachment: AgentChatFileRef, budget: ClaudeReta
   return mimeType === "application/pdf" || inferAttachmentMediaType(attachment) === "application/pdf";
 }
 
+/**
+ * The path hint for an attachment Claude gets no bytes for. Claude takes no
+ * audio or video, so those name their type and say why; a PDF that did not
+ * fit the document budget and any other file get the plain hint.
+ */
+function claudePathHint(attachment: ResolvedAgentChatFileRef): string {
+  if (attachment.type !== "file" || attachmentIsReferenceOnly(attachment)) return attachmentPathHint(attachment);
+  const agentPath = attachmentAgentPath(attachment);
+  const mediaType = attachmentMediaType(agentPath, attachment.mimeType);
+  const kind = mediaKindOfType(mediaType);
+  if (!mediaType || (kind !== "audio" && kind !== "video")) return attachmentPathHint(attachment);
+  return mediaAttachmentPathHint(agentPath, mediaType, mediaNotSupportedReason(kind));
+}
+
 /** Non-image extension-to-MIME lookup used by inferAttachmentMediaType. */
 const ATTACHMENT_MEDIA_TYPES: Record<string, string> = {
   ".c": "text/x-c",
@@ -89,6 +110,7 @@ export function inferAttachmentMediaType(attachment: AgentChatFileRef): string {
   const ext = path.extname(attachment.path).toLowerCase();
   return getImageAttachmentMediaType(attachment.path)
     ?? ATTACHMENT_MEDIA_TYPES[ext]
+    ?? attachmentMediaType(attachment.path)
     ?? (attachment.type === "image" ? "image/png" : "application/octet-stream");
 }
 
@@ -197,7 +219,7 @@ export async function buildClaudeV2MessageAsync(
   const labels = labelAttachments(attachments);
   if (!attachments.some(sendsImageBytes) && !pdfCandidates.some(Boolean)) {
     const text = attachments.length
-      ? `${promptText}\n\n${attachments.map((a, index) => `${labelPrefix(labels[index]?.token)}${attachmentPathHint(a)}`).join("\n")}`
+      ? `${promptText}\n\n${attachments.map((a, index) => `${labelPrefix(labels[index]?.token)}${claudePathHint(a)}`).join("\n")}`
       : promptText;
     return options.forceUserMessage ? wrapAsUserMessage(text) : text;
   }
@@ -231,7 +253,7 @@ export async function buildClaudeV2MessageAsync(
       content.push(...built);
       continue;
     }
-    content.push({ type: "text", text: `\n${labelPrefix(labels[index]?.token)}${attachmentPathHint(attachment)}` });
+    content.push({ type: "text", text: `\n${labelPrefix(labels[index]?.token)}${claudePathHint(attachment)}` });
   }
 
   return {
