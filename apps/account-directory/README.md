@@ -405,19 +405,54 @@ wrangler secret put MUSICKIT_PRIVATE_KEY --env production < "<path to AuthKey_�
 ## Latest ADE releases
 
 `GET /releases/latest` returns `{ stable, beta }`: the newest published ADE
-build on each track. It runs the desktop's own reader
-(`apps/desktop/src/shared/latestByTrack.ts`) over the same two release
-manifests (`release-manifest.json` of the latest stable release, and
-`beta.json` on the `beta-feed` release). A track takes only a build of that
-track.
+build on each track. When `DB` is bound, it resolves the signed-in account's
+rollout ring (`update_rings`, `rollout_halts`, `revoked_releases`) first and
+falls back per track to the desktop's own reader
+(`apps/desktop/src/shared/latestByTrack.ts`) over the GitHub release manifests
+(`release-manifest.json` of the latest stable release, and `beta.json` on the
+`beta-feed` release) when no ring pin exists. A track takes only a build of
+that track.
 
 - The phone and ADE Web use it for "Update & restart" on another machine,
   because a browser cannot read GitHub's release downloads itself.
-- It takes the account bearer, answers GET only and allows the web client's
-  exact origin.
-- Each isolate reuses one read for ten minutes. A track whose manifest fails
-  keeps its last value (null until it has one).
+- It takes the account bearer, answers GET only, allows the web client's exact
+  origin, and always responds with `Cache-Control: private, no-store` and
+  `Vary: Authorization` so per-account rings never bleed through shared caches.
+- Each isolate reuses one GitHub fallback read for ten minutes when no D1 pin
+  exists. A track whose manifest fails keeps its last value (null until it has
+  one).
 - Path and shape: `src/latestReleasesContract.ts`.
+
+## Staged update rollout rings and kill switch
+
+App-agnostic Traffic Cop control plane (`src/updates/`, DAEX host adapter in
+`src/daexUpdatesHost.ts`, migration `0112_update_rollout_rings.sql`) for
+per-account staged rollouts (`founder` → `friends` → `default`), account-wide
+Beta/Stable alignment (`account_update_tracks`), and instant halts/revocations
+for both Beta and Stable without waiting on GitHub CDN caching.
+
+| Route | Auth | What it does |
+| --- | --- | --- |
+| `GET/HEAD /updates/feed/:track/:filename` | Optional account bearer | Serves electron-updater YAML (`latest-mac.yml`, `latest.yml`, `latest-linux.yml`, `latest-linux-arm64.yml`) or JSON (`release-manifest.json`, `beta.json`) from D1 for the caller's ring (`default` when signed out), falling back to GitHub with absolutized asset URLs when unpinned. `503 rollout_halted` on halt, `410 release_revoked` on revocation. |
+| `GET /updates/manifest` | Optional account bearer | Structured JSON policy + manifest for `(appId, track, platform)`. |
+| `GET /updates/policy` | Required account bearer | Account's canonical `track`, `ring`, `halted`, `revokedVersions`, and `effectiveTargets`. |
+| `PUT /updates/track` | Required account bearer | Sets the account's canonical `account_update_tracks` (`stable` or `beta`). |
+| `GET /updates/admin/{status,pinned-tags}` | `CLOUD_OWNER_TOKEN` | Rollout overview and distinct pinned versions/tags (for CI prune protection). |
+| `POST /updates/admin/{assign-account,remove-account,pin-release,unpin-release,promote-ring,revoke,unrevoke,halt,resume}` | `CLOUD_OWNER_TOKEN` | Manage ring memberships, release pins, ring promotions, revocations, and halts (`scripts/release-tools/rollout-rings.mjs`). |
+
+- **Caching invariant:** Authenticated responses always set
+  `Cache-Control: private, no-store` + `Vary: Authorization` and never touch a
+  module-level isolate cache. Signed-out `/updates/*` and `/client/minimum`
+  responses use `Cache-Control: no-store` + `Vary: Authorization` so instant
+  kill switches apply immediately.
+- **Fleet version telemetry:** Machine heartbeats (`POST /account/machines/register`)
+  accept optional `runningVersion`, stored on `machines.running_version`.
+- **DAEX Cloud safe return & `/booted` health:** `cloud/updates.ts` reads
+  `account_update_tracks` first (falling back to the 30-day heartbeat heuristic
+  when absent), allows Beta Cloud computers to return to Stable once Stable's
+  version and `dbCompat` (`cloud_computer_update_meta`) catch up, and rolls
+  back unhealthy `/booted` reports (`dbHealthy: false`) only when the previous
+  image is compatible with the disk's recorded `db_compat_level`.
 
 ## Jev bonus
 

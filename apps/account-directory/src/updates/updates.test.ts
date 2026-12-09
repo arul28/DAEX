@@ -14,7 +14,7 @@ import {
   startCloudUpdate,
   UPDATE_BOOT_REPORT_MS,
 } from "../cloud/updates";
-import type { CloudEnv, ComputerRow } from "../cloud/store";
+import { closedComputerStatements, type CloudEnv, type ComputerRow } from "../cloud/store";
 import { ISSUER, jwksEndpoint, mintToken, OAUTH_CLIENT_ID } from "../../test/jwks";
 import { registerBody, request as directoryRequest } from "../../test/helpers";
 import { sqliteD1 } from "../../test/sqliteD1";
@@ -251,7 +251,46 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
     expect(minRegular.headers.get("cache-control")).toBe("private, no-store");
 
     expect((await minAnon.json() as { desktop: unknown }).desktop).toEqual({ stable: "1.2.147", beta: "1.2.148-beta.2" });
+    expect(minAnon.headers.get("cache-control")).toBe("no-store");
     expect(minAnon.headers.get("vary")).toContain("Authorization");
+
+    // Signed-out machine (revoked with sign_out = 1) must NOT see founder's private ring on /client/minimum or /updates/feed.
+    h.exec(
+      "insert into revoked_machines (user_id, machine_key, revoked_at, reason, sign_out) values (?, ?, ?, 'removed', 1)",
+      FOUNDER,
+      "mk-signed-out",
+      NOW,
+    );
+    const minSignedOut = await handleClientMinimumRequest(
+      new Request("https://account.ade-app.dev/client/minimum", {
+        headers: { authorization: `Bearer ${founderToken}`, "x-ade-machine-key": "mk-signed-out" },
+      }),
+      h.env,
+      NOW,
+    );
+    expect((await minSignedOut.json() as { desktop: unknown }).desktop).toEqual({ stable: "1.2.147", beta: "1.2.148-beta.2" });
+    const feedSignedOut = await handleUpdatesRequest(
+      new Request("https://account.ade-app.dev/updates/feed/beta/latest-mac.yml", {
+        headers: { authorization: `Bearer ${founderToken}`, "x-ade-machine-key": "mk-signed-out" },
+      }),
+      h.env,
+      daexUpdatesOptions(h.env, { now: NOW }),
+    );
+    expect(feedSignedOut.status).toBe(403);
+
+    // Wildcard '*' pin on a ring resolves before falling back to default ring's platform row.
+    expect((await h.admin("POST", "/updates/admin/pin-release", {
+      track: "stable",
+      ringName: "friends",
+      targetVersion: "1.2.148",
+      platform: "*",
+      manifestYml: "version: 1.2.148\npath: https://github.com/arul28/DAEX/releases/download/v1.2.148/DAEX-1.2.148.zip\n",
+    })).status).toBe(200);
+    const friendWildcardStable = await h.authed(FRIEND, "GET", "/updates/feed/stable/latest-mac.yml");
+    expect(friendWildcardStable.status).toBe(200);
+    expect(await friendWildcardStable.text()).toContain("version: 1.2.148");
+    expect(friendWildcardStable.headers.get("x-daex-update-resolved-ring")).toBe("friends");
+    expect((await h.admin("POST", "/updates/admin/unpin-release", { track: "stable", ringName: "friends" })).status).toBe(200);
 
     // Promote founder -> friends atomically.
     const promoted = await h.admin("POST", "/updates/admin/promote-ring", {
@@ -287,7 +326,10 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
     expect(anonFeed.status).toBe(200);
     expect(anonFeed.headers.get("x-daex-update-source")).toBe("github");
     expect(anonFeed.headers.get("x-daex-update-version")).toBe("1.2.142-beta.8");
-    expect(await anonFeed.text()).toContain("1.2.142-beta.8");
+    const anonFeedText = await anonFeed.text();
+    expect(anonFeedText).toContain("1.2.142-beta.8");
+    // Relative asset paths in upstream YAML are rewritten to absolute GitHub release URLs.
+    expect(anonFeedText).toContain("path: https://github.com/arul28/DAEX/releases/download/v1.2.142-beta.8/DAEX-1.2.142-beta.8.zip");
 
     // Instant kill switch revokes the GitHub-served build with zero CDN wait.
     expect((await h.admin("POST", "/updates/admin/revoke", { version: "1.2.142-beta.8", reason: "crash on startup" })).status).toBe(200);
@@ -329,6 +371,22 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
     await h.admin("POST", "/updates/admin/revoke", { version: "1.2.151-beta.1", platform: "win32", reason: "nsis installer bug" });
     expect((await h.authed(FOUNDER, "GET", "/updates/feed/beta/latest.yml")).status).toBe(410);
     expect((await h.authed(FOUNDER, "GET", "/updates/feed/beta/latest-mac.yml")).status).toBe(200);
+
+    // /releases/latest without ?platform= conservatively treats platform-specific revocations as blocked,
+    // while ?platform=darwin still offers the unrevoked macOS build.
+    const founderToken = await mintToken({ sub: FOUNDER, audience: OAUTH_CLIENT_ID, azp: OAUTH_CLIENT_ID });
+    const latestAny = await handleLatestReleasesRequest(
+      new Request("https://account.ade-app.dev/releases/latest", { headers: { authorization: `Bearer ${founderToken}` } }),
+      h.env,
+      { readGithubFallback: async () => ({ stable: null, beta: null }) },
+    );
+    expect(await latestAny.json()).toEqual({ stable: null, beta: null });
+    const latestMac = await handleLatestReleasesRequest(
+      new Request("https://account.ade-app.dev/releases/latest?platform=darwin", { headers: { authorization: `Bearer ${founderToken}` } }),
+      h.env,
+      { readGithubFallback: async () => ({ stable: null, beta: null }) },
+    );
+    expect(await latestMac.json()).toEqual({ stable: null, beta: "1.2.151-beta.1" });
 
     // Promoting a ring containing a revoked platform build is refused (409).
     const refusedPromote = await h.admin("POST", "/updates/admin/promote-ring", {
@@ -515,6 +573,82 @@ describe("Cloud /booted database health check and DB-compat rollback guard", () 
     expect(computer.template_version).toBe("ade@60");
     expect(computer.update_state).toBe("failed");
     expect(computer.update_reason).toBe("rollback");
+
+    // If the rollback itself boots with dbHealthy: false, it settles as rollback_failed immediately.
+    const failedRollbackBoot = await recordBootReport(cloudEnv, computer, "1.2.143-beta.5", NOW + 120_000, {
+      health: { dbHealthy: false, dbCompatLevel: 1, dbHealthError: "rollback_db_corrupt" },
+      provider,
+    });
+    expect(failedRollbackBoot.dbHealthy).toBe(false);
+    expect(failedRollbackBoot.rollbackOutcome).toBe("rollback_failed");
+    expect(computer.update_started_at).toBeNull();
+  });
+
+  it("defers unhealthy-boot rollback while provider.updateInstance is in flight and restores meta on provider refusal", async () => {
+    const h = makeHarness();
+    const cloudEnv = { DB: h.DB } as unknown as CloudEnv;
+
+    // 1. Provider refusal restores previous_db_compat_level and clears provider_in_flight.
+    const computerRefused = seedCloudComputer(h, {
+      instance_id: "inst-refused",
+      user_id: FOUNDER,
+      status: "running",
+      channel: "beta",
+      template_version: "ade@60",
+      previous_template: "ade@58",
+    });
+    h.exec(
+      "insert into cloud_computer_update_meta (instance_id, db_compat_level, previous_db_compat_level, provider_in_flight, updated_at) values (?, 2, 1, 0, ?)",
+      computerRefused.instance_id,
+      NOW - 10_000,
+    );
+    await expect(startCloudUpdate(
+      cloudEnv,
+      { updateInstance: async () => { throw new Error("provider refused"); } },
+      computerRefused,
+      { reason: "manual", target: "ade@61", expectsReport: true, now: NOW },
+    )).rejects.toThrow("provider refused");
+    expect(h.rows("select previous_db_compat_level, provider_in_flight from cloud_computer_update_meta where instance_id = ?", computerRefused.instance_id))
+      .toEqual([{ previous_db_compat_level: 1, provider_in_flight: 0 }]);
+
+    // 2. Unhealthy /booted arriving mid-updateInstance runs rollback sequentially AFTER updateInstance resolves.
+    const computerRace = seedCloudComputer(h, {
+      instance_id: "inst-race",
+      user_id: FOUNDER,
+      status: "running",
+      channel: "beta",
+      template_version: "ade@60",
+      previous_template: "ade@58",
+    });
+    const events: string[] = [];
+    let midBootPromise: Promise<unknown> | null = null;
+    const raceProvider = {
+      updateInstance: async (_id: string, target: string) => {
+        events.push(`start:${target}`);
+        if (target === "ade@61") {
+          // Simulate /booted arriving while provider.updateInstance("ade@61") is still in flight.
+          const row = h.rows("select * from cloud_computers where instance_id = ?", computerRace.instance_id)[0] as unknown as ComputerRow;
+          midBootPromise = recordBootReport(cloudEnv, row, "1.2.144-beta.1", NOW + 1_000, {
+            health: { dbHealthy: false, dbCompatLevel: 1, dbHealthError: "early_boot_crash" },
+            provider: raceProvider,
+          });
+          await midBootPromise;
+        }
+        events.push(`end:${target}`);
+        return "running";
+      },
+    };
+    await startCloudUpdate(cloudEnv, raceProvider, computerRace, {
+      reason: "idle",
+      target: "ade@61",
+      expectsReport: true,
+      now: NOW,
+    });
+    expect(await midBootPromise).toMatchObject({ dbHealthy: false, rollbackOutcome: "none" });
+    // Rollback to ade@60 must start strictly AFTER ade@61 finished (no overlapping provider calls).
+    expect(events).toEqual(["start:ade@61", "end:ade@61", "start:ade@60", "end:ade@60"]);
+    expect(computerRace.template_version).toBe("ade@60");
+    expect(computerRace.update_reason).toBe("rollback");
   });
 
   it("refuses unsafe rollback when a failed update already raised persistent-disk dbCompatLevel", async () => {
@@ -635,5 +769,11 @@ describe("Machine heartbeat runningVersion and account erasure", () => {
     );
     expect(h.rows("select * from account_update_rings where user_id = ?", FOUNDER)).toEqual([]);
     expect(h.rows("select * from account_update_tracks where user_id = ?", FOUNDER)).toEqual([]);
+
+    // Closing a DAEX Cloud computer cleans up its cloud_computer_update_meta row.
+    const cloudComp = seedCloudComputer(h, { instance_id: "inst-close-clean", user_id: REGULAR });
+    h.exec("insert into cloud_computer_update_meta (instance_id, db_compat_level, updated_at) values (?, 2, ?)", cloudComp.instance_id, NOW);
+    await h.DB.batch(closedComputerStatements({ DB: h.DB } as unknown as CloudEnv, cloudComp, { who: "user", reason: "deleted", events: null }, NOW + 1000));
+    expect(h.rows("select * from cloud_computer_update_meta where instance_id = ?", cloudComp.instance_id)).toEqual([]);
   });
 });
