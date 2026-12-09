@@ -6,10 +6,11 @@
  * The "Sign up" conversion (`VITE_X_PIXEL_SIGNUP`) is sent by the web app when
  * an account is made (apps/desktop/src/renderer/webclient/account/xSignupConversion.ts).
  *
- * oct.js loads on the first conversion, never before. Consent and the
- * person check are the caller's: `marketingAnalyticsBrowser.ts` calls these
- * only while analytics is on and once the visit is a person's, the same as
- * its PostHog events.
+ * oct.js loads once the visit is a person's and analytics is on (`warmXConversions`,
+ * so a download click finds it ready), or on the first conversion. Consent
+ * and the person check are the caller's (`marketingAnalyticsBrowser.ts`, the
+ * same rules as its PostHog events); `allowed` is asked again just before
+ * each send, so an opt-out while oct.js loads still sends nothing.
  */
 import { MARKETING_CTA_LABELS, type MarketingCtaLabel } from "./marketingAnalytics";
 
@@ -59,9 +60,10 @@ function loadOct(): Promise<TrackPid | null> {
   return octLoad;
 }
 
-function track(id: string | null): void {
+function track(id: string | null, allowed: () => boolean): void {
   if (!id || typeof document === "undefined") return;
   void loadOct().then((trackPid) => {
+    if (!allowed()) return;
     try {
       trackPid?.(id, { tw_sale_amount: 0, tw_order_quantity: 0 });
     } catch {
@@ -74,11 +76,20 @@ export function hasXSiteVisitTag(): boolean {
   return SITE_VISIT_TAG !== null;
 }
 
-export function trackXSiteVisit(): void {
-  track(SITE_VISIT_TAG);
+/** Whether `label` sends X's "Download" conversion (a download button, with its tag set). */
+export function isXDownloadCta(label: MarketingCtaLabel): boolean {
+  return DOWNLOAD_TAG !== null && X_DOWNLOAD_CTAS.has(label);
 }
 
-/** The "Download" conversion, when `label` is one of the download buttons. */
-export function trackXCtaConversion(label: MarketingCtaLabel): void {
-  if (X_DOWNLOAD_CTAS.has(label)) track(DOWNLOAD_TAG);
+/** Loads oct.js ahead of a conversion, when any tag is set. */
+export function warmXConversions(): void {
+  if ((SITE_VISIT_TAG || DOWNLOAD_TAG) && typeof document !== "undefined") void loadOct();
+}
+
+export function trackXSiteVisit(allowed: () => boolean): void {
+  track(SITE_VISIT_TAG, allowed);
+}
+
+export function trackXDownload(allowed: () => boolean): void {
+  track(DOWNLOAD_TAG, allowed);
 }

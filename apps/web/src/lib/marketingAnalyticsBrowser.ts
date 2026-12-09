@@ -16,7 +16,7 @@ import {
   type PostHogCapturePayload,
   type StorageLike,
 } from "./marketingAnalytics";
-import { hasXSiteVisitTag, trackXCtaConversion, trackXSiteVisit } from "./xConversions";
+import { hasXSiteVisitTag, isXDownloadCta, trackXDownload, trackXSiteVisit, warmXConversions } from "./xConversions";
 
 const PREFERENCE_STORAGE_KEY = "ade.analytics.enabled.v1";
 /** Set by `index.html` once ade-app.dev handed an opt-out to daex.dev; a new choice hands over again. */
@@ -393,6 +393,7 @@ export function setMarketingAnalyticsEnabled(enabled: boolean): void {
       analytics?.captureAppOpened(screen);
       analytics?.captureScreen(screen);
     }
+    sendXSiteVisit();
   }
 }
 
@@ -433,23 +434,61 @@ function xConversionsAllowed(): boolean {
   return safePreferenceRead() && isMarketingVisitorVerified();
 }
 
-let xSiteVisitSent = false;
-
-/** X's "Site visit" conversion for this page load, sent once a person shows up. */
-function sendXSiteVisit(): void {
-  if (xSiteVisitSent || !hasXSiteVisitTag() || typeof window === "undefined") return;
+/**
+ * Runs `send` now when X conversions are allowed, or once the visit turns out
+ * to be a person's (like the PostHog events held until then), consent checked
+ * again at that moment; `settled` runs either way once it is decided. Nothing
+ * while analytics is off.
+ */
+function whenXAllowed(send: () => void, settled: () => void = () => {}): void {
+  if (typeof window === "undefined") return settled();
   if (xConversionsAllowed()) {
-    xSiteVisitSent = true;
-    trackXSiteVisit();
-    return;
+    warmXConversions();
+    send();
+    return settled();
   }
-  if (!safePreferenceRead()) return;
+  if (!safePreferenceRead()) return settled();
   const off = onMarketingVisitorVerified(() => {
     off();
-    if (xSiteVisitSent || !xConversionsAllowed()) return;
-    xSiteVisitSent = true;
-    trackXSiteVisit();
+    if (xConversionsAllowed()) {
+      warmXConversions();
+      send();
+    }
+    settled();
   });
+}
+
+let xSiteVisitSent = false;
+let xSiteVisitWaiting = false;
+
+/** X's "Site visit" conversion for this page load, sent once a person shows up (or after a later opt-in). */
+function sendXSiteVisit(): void {
+  if (xSiteVisitSent || xSiteVisitWaiting || !hasXSiteVisitTag()) return;
+  xSiteVisitWaiting = true;
+  whenXAllowed(
+    () => {
+      xSiteVisitSent = true;
+      trackXSiteVisit(xConversionsAllowed);
+    },
+    () => {
+      xSiteVisitWaiting = false;
+    },
+  );
+}
+
+let xDownloadWaiting = false;
+
+/** X's "Download" conversion; clicks before the person check wait for it, as one conversion. */
+function sendXDownload(): void {
+  if (xConversionsAllowed()) return whenXAllowed(() => trackXDownload(xConversionsAllowed));
+  if (xDownloadWaiting) return;
+  xDownloadWaiting = true;
+  whenXAllowed(
+    () => trackXDownload(xConversionsAllowed),
+    () => {
+      xDownloadWaiting = false;
+    },
+  );
 }
 
 export function captureMarketingAppOpened(screen: MarketingScreen): void {
@@ -471,7 +510,7 @@ export function captureMarketingCta(
   position: MarketingCtaPosition,
 ): void {
   analytics?.captureCta(ctaLabel, screen, position);
-  if (xConversionsAllowed()) trackXCtaConversion(ctaLabel);
+  if (isXDownloadCta(ctaLabel)) sendXDownload();
 }
 
 export function captureMarketingError(errorKind: MarketingErrorKind): void {

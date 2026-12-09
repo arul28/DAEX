@@ -430,6 +430,11 @@ export function captureWebPreConnectStep(step: WebPreConnectStep, userId: string
 }
 
 const SIGNUP_SOURCE = /^[a-z]{1,24}$/;
+/** The site's first-touch slugs (`SIGNUP_SOURCES` in apps/account-directory/src/signupAnalytics.ts). */
+const KNOWN_SIGNUP_SOURCES = new Set([
+  "google", "bing", "chatgpt", "perplexity", "claude", "producthunt", "github", "x", "reddit", "hn",
+  "youtube", "linkedin", "direct", "other",
+]);
 
 /**
  * Keeps the marketing site's first-touch slug (`?daex_src=`, the first one this
@@ -458,7 +463,7 @@ export function rememberSignupSourceFromUrl(): void {
   if (!allowed()) return;
   try {
     const store = storage();
-    if (store && source && SIGNUP_SOURCE.test(source) && !store.getItem(SIGNUP_SOURCE_KEY)) {
+    if (store && source && KNOWN_SIGNUP_SOURCES.has(source) && !store.getItem(SIGNUP_SOURCE_KEY)) {
       store.setItem(SIGNUP_SOURCE_KEY, source);
     }
     if (store && entry && SIGNUP_ENTRY.test(entry)) {
@@ -488,8 +493,8 @@ export function signupCampaignSlug(value: string | null | undefined): string | n
 function signupAttributionFromParams(params: URLSearchParams, source: string | null): Record<string, string> {
   const out: Record<string, string> = {};
   // `?daex_src=` is a first-touch source (`x`, `google`) from the site's links;
-  // anything else there, such as an ad's `free-machines-ad`, is a campaign.
-  const srcCampaign = source !== null && !SIGNUP_SOURCE.test(source) ? source : null;
+  // anything else there, such as an ad's `free-machines-ad` or `summer`, is a campaign.
+  const srcCampaign = source !== null && !KNOWN_SIGNUP_SOURCES.has(source) ? source : null;
   const campaign = signupCampaignSlug(params.get(SIGNUP_CAMPAIGN_PARAM))
     ?? signupCampaignSlug(srcCampaign)
     ?? signupCampaignSlug(params.get("utm_campaign"));

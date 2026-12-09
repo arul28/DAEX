@@ -242,4 +242,13 @@ describe("preConnectAnalytics sign-up attribution", () => {
     });
     expect(window.history.replaceState).toHaveBeenCalledWith(null, "", "/?keep=1");
   });
+
+  it("treats a one-word daex_src outside the source list as a campaign", async () => {
+    installFakeBrowser(VALID_UA);
+    (window.location as { href: string }).href = "https://app.ade-app.dev/?daex_src=summer";
+    const mod = await import("./preConnectAnalytics");
+    mod.rememberSignupSourceFromUrl();
+    expect(mod.webSignupSource()).toBeNull();
+    expect(mod.webSignupAttribution()).toEqual({ campaign: "summer" });
+  });
 });
