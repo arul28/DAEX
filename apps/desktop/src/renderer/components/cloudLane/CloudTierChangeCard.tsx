@@ -28,6 +28,9 @@ import { BRAND } from "../../../shared/brand";
  * (`ade cloud resize --request`), with the size the agent asked for and its
  * reason. Account level: the change runs in this app's main process by the
  * computer's ADE Cloud id, with no pin, and goes on with the window closed.
+ *
+ * With `diskOnly` (Grow disk), it grows the disk at the size the computer
+ * has: the same `sizeId` with a bigger `diskGb`, in the size's steps.
  */
 
 export type CloudTierChangeFacts = {
@@ -45,6 +48,16 @@ function waitText(move: boolean): string {
   return move
     ? "About 5 to 10 minutes: a new computer gets the lane's files, then the old one goes. Your files and chats stay."
     : "About 2 minutes: the computer restarts at the new size. Your files and chats stay.";
+}
+
+/**
+ * What a disk-only grow does: the size change's job saves the chats, grows the
+ * disk and starts the computer (a sleeping one too: the person's click wakes it).
+ */
+function diskOnlyWait(resting: boolean): string {
+  return resting
+    ? `A few minutes: ${BRAND.NAME} wakes the computer, grows the disk and starts it again, and it uses credits while it is on. A disk can't shrink later.`
+    : `A few minutes: ${BRAND.NAME} saves the chats, grows the disk and starts again. Chats and agent CLIs that were working continue after it; a command running in a terminal stops. A disk can't shrink later.`;
 }
 
 /** The hours left, the plan's and the earned ones (as the ADE Cloud page counts them); null before the account is read. */
@@ -69,6 +82,8 @@ export function CloudTierChangeCard({
   className,
   headless = false,
   computer = null,
+  diskOnly = false,
+  onShowSizes,
 }: {
   facts: CloudTierChangeFacts;
   account: CloudAccountState | null;
@@ -90,16 +105,26 @@ export function CloudTierChangeCard({
   className?: string;
   /** Inside a dialog whose title already names the change: no heading of its own. */
   headless?: boolean;
+  /**
+   * Grow the disk at the size it has (Grow disk on the machine card, the
+   * lane's Computer tab and Settings › DAEX Cloud): the disk picker up front,
+   * no size to pick. Its owner switches it (`CloudTierChangeDialog`).
+   */
+  diskOnly?: boolean;
+  /** Disk only: "Pick a bigger size" turns the card into the size change (the owner sets `diskOnly` false). */
+  onShowSizes?: (() => void) | null;
 }) {
   const tiers = useMemo(() => cloudTiers(cloudCatalogOf(account)), [account]);
   const words = cloudUnitWords(account);
   const [picked, setPicked] = useState<CloudTierId | null>(facts.toSizeId);
+  const diskMode = diskOnly;
   const [busy, setBusy] = useState<CloudLaneTierTiming | null>(null);
   // One action: by default the change starts once the agent finishes its turn.
   const [stopTurn, setStopTurn] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const from = tiers.find((tier) => tier.id === facts.fromSizeId) ?? null;
-  const to = tiers.find((tier) => tier.id === picked) ?? null;
+  // A disk-only grow stays at the size it has: the same size with a bigger disk is the server's disk grow.
+  const to = tiers.find((tier) => tier.id === (diskMode ? facts.fromSizeId : picked)) ?? null;
   const move = Boolean(from && to && from.type !== to.type);
   const changed = to != null && to.id !== facts.fromSizeId;
   const available = cloudLaneChangesAvailable();
@@ -110,18 +135,20 @@ export function CloudTierChangeCard({
   const diskFits = !to || cloudTierHoldsDisk(to, currentDiskGb);
   const diskLine = to && changed ? tierChangeDiskLine({ to, move, currentGb: currentDiskGb }) : null;
   const diskGrow = useMemo(
-    () => (to && changed && !move ? tierChangeDiskChoices({ account, to, currentGb: currentDiskGb }) : { choices: [], why: null }),
-    [account, changed, currentDiskGb, move, to],
+    () => (to && (diskMode || (changed && !move)) ? tierChangeDiskChoices({ account, to, currentGb: currentDiskGb }) : { choices: [], why: null }),
+    [account, changed, currentDiskGb, diskMode, move, to],
   );
-  // The disk to grow to with the resize: none until the person picks one.
+  // The disk to grow to with the resize: none until the person picks one (a disk-only grow starts at the next step).
   const [growTo, setGrowTo] = useState<number | null>(null);
-  const growDiskGb = growTo != null && diskGrow.choices.includes(growTo) ? growTo : null;
+  const growDiskGb = growTo != null && diskGrow.choices.includes(growTo) ? growTo : diskMode ? diskGrow.choices[0] ?? null : null;
+  // Something to start: a new size, or (disk only) a bigger disk at this size.
+  const startable = diskMode ? growDiskGb != null : changed;
   const android = to && changed && from?.type !== to.type
     ? tierChangeAndroidNote({ account, to, computer: computer ?? { diskGb: null, usedGb: null } })
     : null;
 
   const start = async (timing: CloudLaneTierTiming) => {
-    if (!to || !changed || !diskFits) return;
+    if (!to || !startable || !diskFits) return;
     setBusy(timing);
     setError(null);
     try {
@@ -136,17 +163,18 @@ export function CloudTierChangeCard({
       });
       onStarted?.(job);
     } catch (startError) {
-      setError(ipcErrorMessage(startError) || `${BRAND.NAME} couldn't change the size. Try again in a moment.`);
+      setError(ipcErrorMessage(startError) || `${BRAND.NAME} couldn't ${diskMode ? "grow the disk" : "change the size"}. Try again in a moment.`);
     } finally {
       setBusy(null);
     }
   };
 
-  const title = to && changed
-    ? move
-      ? `Move ${facts.laneName} to a ${to.label} computer?`
-      : `Change ${facts.laneName} to ${to.label}?`
-    : `Change the size of ${facts.laneName}`;
+  const title = diskMode
+    ? `Grow the disk of ${facts.laneName}`
+    : !to || !changed
+    ? `Change the size of ${facts.laneName}`
+    : move ? `Move ${facts.laneName} to a ${to.label} computer?` : `Change ${facts.laneName} to ${to.label}?`;
+  const startLabel = diskMode ? (growDiskGb ? `Grow to ${growDiskGb} GB` : "Grow disk") : move ? "Move it" : "Change size";
 
   return (
     <div className={cn("adecl-tier", className)} data-cloud-tier-card={request?.requestId ?? "person"}>
@@ -157,7 +185,20 @@ export function CloudTierChangeCard({
         </div>
       )}
 
-      {pickable ? (
+      {diskMode ? (
+        <DiskOnlyFacts
+          to={to}
+          read={computer != null}
+          resting={computer?.resting === true}
+          currentDiskGb={currentDiskGb}
+          choices={diskGrow.choices}
+          growDiskGb={growDiskGb}
+          onGrowTo={setGrowTo}
+          onSizes={onShowSizes ?? null}
+        />
+      ) : null}
+
+      {pickable && !diskMode ? (
         <div className="adecl-tier-cards">
           <CloudSizeCards
             tiers={tiers}
@@ -173,7 +214,7 @@ export function CloudTierChangeCard({
         </div>
       ) : null}
 
-      {to ? (
+      {to && !diskMode ? (
         <div className="adecl-tier-path" aria-label={`From ${from?.label ?? "its size"} to ${to.label}`}>
           <span className="adecl-tier-size">
             {from ? <CloudSizeIcon tier={from.id} size={16} /> : null}
@@ -190,7 +231,7 @@ export function CloudTierChangeCard({
         </div>
       ) : null}
 
-      {changed ? (
+      {changed && !diskMode ? (
         <dl className="adecl-tier-facts">
           {facts.reason ? (<><dt>Why</dt><dd>{facts.reason}</dd></>) : null}
           {hours ? (<><dt>{words.Noun}</dt><dd>{hours}</dd></>) : null}
@@ -242,17 +283,77 @@ export function CloudTierChangeCard({
       {!available ? <p className="adecl-muted">{CLOUD_LANE_LIFE_UNAVAILABLE}</p> : null}
 
       <div className="adecl-tier-actions">
-        {changed && !computer?.resting ? (
+        {startable && !computer?.resting ? (
           <label className="adecl-tier-now-check">
             <input type="checkbox" checked={stopTurn} onChange={(event) => setStopTurn(event.target.checked)} />
             <span>Stop the running turn and do it now</span>
           </label>
         ) : <span />}
         <button type="button" className="kit-btn kit-btn-ghost" data-size="sm" disabled={busy != null || notNowBusy} onClick={onNotNow}>{notNowLabel}</button>
-        <button type="button" className="kit-btn adecl-btn-sky" data-size="sm" disabled={!changed || !available || !diskFits || busy != null} onClick={() => void start(stopTurn ? "now" : "idle")}>
-          {busy ? "Starting…" : move ? "Move it" : "Change size"}
+        <button type="button" className="kit-btn adecl-btn-sky" data-size="sm" disabled={!startable || !available || !diskFits || busy != null} onClick={() => void start(stopTurn ? "now" : "idle")}>
+          {busy ? "Starting…" : startLabel}
         </button>
       </div>
     </div>
+  );
+}
+
+/**
+ * A disk-only grow's facts: the disk now, the size it grows to (the size's
+ * steps, up to its maximum), and what the restart does. At the maximum, a
+ * bigger size is the way, and the link goes to the sizes.
+ */
+function DiskOnlyFacts({
+  to,
+  read,
+  resting,
+  currentDiskGb,
+  choices,
+  growDiskGb,
+  onGrowTo,
+  onSizes,
+}: {
+  to: CloudTier | null;
+  /** The computer list has answered for this computer. */
+  read: boolean;
+  resting: boolean;
+  currentDiskGb: number | null;
+  choices: readonly number[];
+  growDiskGb: number | null;
+  onGrowTo: (gb: number) => void;
+  onSizes: (() => void) | null;
+}) {
+  // The list read hasn't answered yet, it gave no disk size, or this computer's size isn't one of the four: nothing to pick.
+  if (!read) return <p className="adecl-muted" role="status">Reading its disk…</p>;
+  if (currentDiskGb == null) return <p className="adecl-muted">{BRAND.CLOUD_NAME} didn&apos;t say how big this computer&apos;s disk is, so {BRAND.NAME} can&apos;t grow it here.</p>;
+  if (!to) return <p className="adecl-muted">{BRAND.NAME} can&apos;t tell this computer&apos;s size, so it can&apos;t grow the disk here.</p>;
+  return (
+    <dl className="adecl-tier-facts">
+      <dt>Disk</dt>
+      <dd>
+        {growDiskGb != null ? (
+          <label className="adecl-tier-grow">
+            <span>{currentDiskGb} GB now. Grow it to</span>
+            <select
+              className="kit-input"
+              data-size="sm"
+              aria-label="New disk size"
+              value={growDiskGb}
+              onChange={(event) => onGrowTo(Number(event.target.value))}
+            >
+              {choices.map((gb) => <option key={gb} value={gb}>{gb} GB</option>)}
+            </select>
+          </label>
+        ) : (
+          <span>{currentDiskGb} GB, the most {to.label} holds.{onSizes ? " A bigger size holds more." : ""}</span>
+        )}
+        {onSizes ? (
+          <button type="button" className="kit-btn kit-btn-ghost adecl-tier-sizes-link" data-size="sm" onClick={onSizes}>
+            {choices.length ? "Pick a bigger size instead" : "Pick a bigger size"}
+          </button>
+        ) : null}
+      </dd>
+      <dt>Wait</dt><dd>{diskOnlyWait(resting)}</dd>
+    </dl>
   );
 }

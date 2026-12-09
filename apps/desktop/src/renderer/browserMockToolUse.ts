@@ -133,11 +133,31 @@ export function applyBrowserMockToolUse(api: AnyApi, deps: { sessions: any[] }):
     },
   };
 
-  // The account's cloud iPhone, on for 25 minutes.
+  // The account's cloud iPhone, on for 25 minutes, opened by a person, with what it builds with, what it can do and
+  // this period's phones (the Dusk card's line, matrix and recent runs). `?mockPhoneStopping=1`: in its last 15 minutes.
+  const stopping = typeof window !== "undefined" && new URLSearchParams(window.location.search).get("mockPhoneStopping") === "1";
   const phone: AnyApi = {
     access: "on",
-    minutes: { included: 300, used: 58, left: 242 },
-    phone: { id: "mock-phone-1", state: "ready", device: "iphone", readyAt: now - 25 * 60_000, queueUntil: null, endReason: null, stopNotice: null },
+    minutes: { included: 300, used: 58, left: 242, usedSeconds: 58 * 60 + 12 },
+    phone: {
+      id: "mock-phone-1",
+      state: "ready",
+      device: "iphone",
+      readyAt: now - (stopping ? 108 : 25) * 60_000,
+      queueUntil: null,
+      endReason: null,
+      stopNotice: stopping ? "This phone stops in 12 minutes (its 2-hour limit). A new one starts on your next command." : null,
+      personAt: now - 4 * 60_000,
+      idleSeconds: 300,
+    },
+    abilities: ["tests", "uninstall", "storekit", "locale", "timezone", "statusBar", "launchEnv", "foldBook"],
+    toolchains: [{ xcode: "27.2", sdk: "iOS 27.2", buildsBeforePhone: true, lacks: ["metal"] }],
+    recent: [
+      { id: "mock-phone-1", startedAt: now - 25 * 60_000, endedAt: null, minutes: 25, device: "iphone", ended: null },
+      { id: "mock-phone-0", startedAt: now - 3 * 3_600_000, endedAt: now - 3 * 3_600_000 + 18 * 60_000, minutes: 18, device: "iphone-pro-max", ended: "idle" },
+      { id: "mock-phone-x", startedAt: now - 26 * 3_600_000, endedAt: now - 26 * 3_600_000 + 15 * 60_000, minutes: 15, device: "ipad", ended: "stopped" },
+    ],
+    chatUse: { minutes: 22, seconds: 22 * 60 + 30, phones: 1 },
     capabilities: [],
     supported: true,
     reason: null,

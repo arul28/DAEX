@@ -38,7 +38,7 @@ export function CloudAdsBand({ account }: { account: CloudAccountState }) {
       .finally(() => setBusy(false));
   };
   return (
-    <div className="adecd-ads" data-on={shownOn || undefined} role="group" aria-label={CLOUD_ADS_WORDS.label}>
+    <div id="cloud-ads" className="adecd-ads" data-on={shownOn || undefined} role="group" aria-label={CLOUD_ADS_WORDS.label}>
       <div className="adecd-ads-switch">
         <span className="adecd-ads-icon" aria-hidden><Megaphone size={15} weight="duotone" /></span>
         <b>{CLOUD_ADS_WORDS.label}</b>

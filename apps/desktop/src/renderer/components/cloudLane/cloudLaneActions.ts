@@ -18,6 +18,8 @@ import { adeCloudLaneComputerForMachine, forgetCloudLaneComputer, type AdeCloudL
 import { resolveAdeCloudLaneBinding } from "../chat/adeCloudLaneBinding";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { BRAND } from "../../../shared/brand";
+import { captureError } from "../../../shared/sentry/capture";
+import { cloudMachineAllows, type CloudComputerAction } from "../../../shared/cloudMac";
 
 /**
  * What ADE does to a cloud lane's computer, from every place that shows one
@@ -67,6 +69,28 @@ export function cloudLaneChangesAvailable(): boolean {
  */
 export function cloudLaneMovesAvailable(): boolean {
   return cloudLaneLifeAvailable();
+}
+
+/**
+ * Grow disk (a disk-only size change) for one lane's computer, one rule for
+ * the chat header, Manage lane's Computer tab and Settings › DAEX Cloud: a
+ * Linux computer the server lets grow (`disk_grow`; a Mac's drive can't),
+ * with no change of it running, and none that failed, is being deleted or
+ * is out of reach (`ready`). `machine` is the computer as a list read it
+ * (what it refuses); null before that read.
+ */
+export function cloudLaneGrowDiskOffered(input: {
+  machine: { unsupported?: readonly CloudComputerAction[] | null } | null;
+  mac: boolean;
+  ready: boolean;
+  changing: boolean;
+}): boolean {
+  return cloudLaneChangesAvailable()
+    && input.machine != null
+    && !input.mac
+    && input.ready
+    && !input.changing
+    && cloudMachineAllows(input.machine, "disk_grow");
 }
 
 /** Whether the computer holds work that isn't on GitHub (null: the check couldn't run). */
@@ -179,23 +203,34 @@ export async function clearCloudLaneCaches(input: { instanceId: string | null; m
   const clear = window.ade?.cloud?.clearCaches;
   const { machine, instanceId } = input;
   if (!isAdeAvailable(clear) || !machine?.lane || !instanceId) throw new Error(CLOUD_LANE_LIFE_UNAVAILABLE);
-  const snapshot = await window.ade.remoteRuntime?.getConnectionSnapshot?.().catch(() => null);
-  const pin = await resolveAdeCloudLaneBinding({
-    lane: {
-      instanceId,
-      machineKey: machine.machineKey,
-      state: machine.state,
-      laneId: machine.lane.laneId,
-      laneName: machine.lane.laneName,
-      projectOrigin: machine.lane.projectOrigin,
-    },
-    originUrl: machine.lane.projectOrigin,
-    connections: snapshot?.connections ?? [],
-    knownBindingFor: (targetId) => rootAppStoreApi.getState().crossMachineLanesByMachineId[targetId]?.binding ?? null,
-    stillWanted: () => true,
-    onWaking: () => {},
-  });
-  return await clear(pin, instanceId);
+  try {
+    const snapshot = await window.ade.remoteRuntime?.getConnectionSnapshot?.().catch(() => null);
+    const pin = await resolveAdeCloudLaneBinding({
+      lane: {
+        instanceId,
+        machineKey: machine.machineKey,
+        state: machine.state,
+        laneId: machine.lane.laneId,
+        laneName: machine.lane.laneName,
+        projectOrigin: machine.lane.projectOrigin,
+      },
+      originUrl: machine.lane.projectOrigin,
+      connections: snapshot?.connections ?? [],
+      knownBindingFor: (targetId) => rootAppStoreApi.getState().crossMachineLanesByMachineId[targetId]?.binding ?? null,
+      stillWanted: () => true,
+      onWaking: () => {},
+    });
+    return await clear(pin, instanceId);
+  } catch (error) {
+    // The person asked for it and sees the toast; Sentry gets every failure (the chat header and the dashboard both clear through here).
+    captureError(error, {
+      tags: { area: "ade-cloud", step: "clear_caches", state: machine.state },
+      fingerprint: ["ade-cloud", "clear-caches"],
+      level: "warning",
+      handled: true,
+    });
+    throw error;
+  }
 }
 
 /** Whether this window can send an answer to an agent's size request to the chat's machine. */
