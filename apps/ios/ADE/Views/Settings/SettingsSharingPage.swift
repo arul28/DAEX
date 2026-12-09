@@ -31,18 +31,6 @@ struct SettingsSharingPage: View {
 
   var body: some View {
     List {
-      Section {
-        if let subtitle = SettingsRoute.sharing.subtitle {
-          ADESettingsPageIntro(text: subtitle)
-            .listRowBackground(Color.clear)
-            // No side inset of its own: the list's own 16pt content margin
-            // already lines it up with the cards below, as it does on every
-            // `ADESettingsPage`. A 4pt row inset put it 4pt further in than
-            // the panels it introduces.
-            .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
-            .listRowSeparator(.hidden)
-        }
-      }
       EveryMachineStatusRows(
         reads: store.reads,
         syncService: syncService,

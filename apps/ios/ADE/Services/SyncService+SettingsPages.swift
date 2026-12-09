@@ -64,14 +64,41 @@ enum SettingsModelHintMode: String, CaseIterable {
   }
 }
 
+/// Per-project auto-compaction preferences for one provider (`ProviderCompactionSettings`).
+struct SettingsProjectCompaction: Equatable {
+  var atTokens: Int?
+  var idleMode: String? // "ask" | "always" | "never"
+
+  init(atTokens: Int? = nil, idleMode: String? = nil) {
+    self.atTokens = atTokens
+    self.idleMode = idleMode
+  }
+
+  init?(raw: Any) {
+    guard let dict = raw as? [String: Any] else { return nil }
+    self.atTokens = dict["atTokens"] as? Int
+    self.idleMode = dict["idleMode"] as? String
+  }
+
+  var commandPayload: [String: Any] {
+    var payload: [String: Any] = [:]
+    if let atTokens { payload["atTokens"] = atTokens }
+    if let idleMode { payload["idleMode"] = idleMode }
+    return payload
+  }
+}
+
 /// The parts of `projectConfig.get` the Settings pages show: `ai.chat` as the
 /// brain sees it (shared, then local) and as this machine's local file has it,
-/// plus the providers switched off for this project.
+/// plus the providers switched off for this project, per-project compaction,
+/// and which providers have a stored API key (names only — never values).
 struct SettingsProjectChatConfig: Equatable {
   var effective: [String: Bool] = [:]
   var local: [String: Bool] = [:]
   var modelHintMode: SettingsModelHintMode = .modelAndEffort
   var disabledProviders: Set<String> = []
+  var compaction: [String: SettingsProjectCompaction] = [:]
+  var apiKeyProviders: Set<String> = []
 
   func isOn(_ key: SettingsChatKey) -> Bool {
     let saved = (key.localOnly ? local : effective)[key.rawValue]
@@ -104,6 +131,21 @@ struct SettingsProjectChatConfig: Equatable {
     modelHintMode = (effectiveChat["modelHintMode"] as? String).flatMap(SettingsModelHintMode.init(rawValue:)) ?? .modelAndEffort
     let ai = (root?["effective"] as? [String: Any])?["ai"] as? [String: Any]
     disabledProviders = Set(((ai?["disabledProviders"] as? [Any]) ?? []).compactMap { ($0 as? String)?.lowercased() })
+    if let rawCompaction = ai?["compaction"] as? [String: Any] {
+      var parsed: [String: SettingsProjectCompaction] = [:]
+      for (key, value) in rawCompaction {
+        if let entry = SettingsProjectCompaction(raw: value) {
+          parsed[key.lowercased()] = entry
+        }
+      }
+      compaction = parsed
+    }
+    if let rawKeys = ai?["apiKeys"] as? [String: Any] {
+      apiKeyProviders = Set(rawKeys.compactMap { key, value in
+        guard let str = value as? String, !str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return key.lowercased()
+      })
+    }
   }
 }
 
@@ -412,5 +454,231 @@ extension SyncService {
       action: "lanes.setDefaultTemplate",
       args: ["templateId": templateId.map { $0 as Any } ?? NSNull()]
     )
+  }
+
+  /// Creates or updates a lane template (`lanes.saveTemplate`).
+  func saveLaneTemplate(
+    id: String,
+    name: String,
+    description: String?,
+    setupScript: String?
+  ) async throws -> SettingsWriteOutcome {
+    var template: [String: Any] = ["id": id, "name": name]
+    if let description = description?.trimmingCharacters(in: .whitespacesAndNewlines), !description.isEmpty {
+      template["description"] = description
+    }
+    if let script = setupScript?.trimmingCharacters(in: .whitespacesAndNewlines), !script.isEmpty {
+      template["setupScript"] = ["command": script]
+    }
+    return try await sendSettingsWrite(
+      action: "lanes.saveTemplate",
+      args: ["template": template]
+    )
+  }
+
+  /// Removes a lane template (`lanes.deleteTemplate`).
+  func deleteLaneTemplate(_ templateId: String) async throws -> SettingsWriteOutcome {
+    try await sendSettingsWrite(
+      action: "lanes.deleteTemplate",
+      args: ["templateId": templateId]
+    )
+  }
+
+  /// Removes a provider API key stored on the connected computer (`ai.deleteApiKey`).
+  func deleteProviderApiKey(_ providerId: String) async throws -> SettingsWriteOutcome {
+    try await sendSettingsWrite(
+      action: "ai.deleteApiKey",
+      args: ["provider": providerId]
+    )
+  }
+
+  /// Updates per-project auto-compaction settings for one provider (`ai.updateConfig({ compaction })`).
+  func setProjectProviderCompaction(
+    _ providerId: String,
+    settings: SettingsProjectCompaction,
+    current: [String: SettingsProjectCompaction]
+  ) async throws -> SettingsWriteOutcome {
+    var next = current
+    next[providerId.lowercased()] = settings
+    var encoded: [String: Any] = [:]
+    for (key, value) in next {
+      encoded[key] = value.commandPayload
+    }
+    return try await sendSettingsWrite(
+      action: "ai.updateConfig",
+      args: ["compaction": encoded]
+    )
+  }
+
+  // Account & Host Diagnostics
+
+  func fetchConnectionRoutes(refresh: Bool = false) async throws -> SettingsConnectionRoutes {
+    try await sendDecodableCommand(
+      action: "account.getConnectionRoutes",
+      args: refresh ? ["refresh": true] : [:],
+      disconnectOnTimeout: false,
+      timeoutNanoseconds: 10_000_000_000,
+      as: SettingsConnectionRoutes.self
+    )
+  }
+
+  func fetchGitHubRequestBudget() async throws -> SettingsGitHubBudget {
+    try await sendDecodableCommand(
+      action: "github.getRequestBudget",
+      args: [:],
+      disconnectOnTimeout: false,
+      timeoutNanoseconds: 10_000_000_000,
+      as: SettingsGitHubBudget.self
+    )
+  }
+
+  func fetchSearchIndexStatus() async throws -> SettingsSearchIndexStatus? {
+    let raw = try await performCommandRequest(
+      action: "search.indexStatus",
+      args: [:],
+      disconnectOnTimeout: false,
+      timeoutNanoseconds: 10_000_000_000
+    )
+    if raw is NSNull { return nil }
+    let data = try JSONSerialization.data(withJSONObject: raw)
+    return try JSONDecoder().decode(SettingsSearchIndexStatus.self, from: data)
+  }
+
+  func fetchProxyStatus() async throws -> SettingsProxyStatus {
+    try await sendDecodableCommand(
+      action: "proxy.status",
+      args: [:],
+      disconnectOnTimeout: false,
+      timeoutNanoseconds: 10_000_000_000,
+      as: SettingsProxyStatus.self
+    )
+  }
+}
+
+// MARK: - Host connection routes & diagnostics models
+
+struct SettingsConnectionRoutes: Decodable, Equatable {
+  struct Tailscale: Decodable, Equatable {
+    var installed: Bool?
+    var running: Bool?
+    var dnsName: String?
+  }
+  struct Tailnet: Decodable, Equatable {
+    var observed: Bool?
+    var published: Bool?
+    var error: String?
+  }
+  struct Relay: Decodable, Equatable {
+    var enabled: Bool?
+    var observed: Bool?
+    var connected: Bool?
+    var error: String?
+  }
+
+  var machineKey: String?
+  var checkedAt: String?
+  var tailscale: Tailscale?
+  var tailnet: Tailnet?
+  var relay: Relay?
+}
+
+struct SettingsGitHubBudget: Decodable, Equatable {
+  var pausedUntil: String?
+  var failureKind: String?
+  var retryAt: String?
+}
+
+struct SettingsSearchIndexStatus: Decodable, Equatable {
+  var ready: Bool?
+  var docCount: Int?
+  var pendingSources: Int?
+  var backfillComplete: Bool?
+  var lastUpdatedAt: String?
+}
+
+struct SettingsProxyStatus: Decodable, Equatable {
+  var installed: Bool?
+  var running: Bool?
+  var port: Int?
+  var version: String?
+}
+
+// MARK: - Generic Account Settings Client (`/attention/account/settings`)
+
+/// Reads and writes account-scoped settings (e.g. `prs.deeplinkFooter`,
+/// `prs.transcriptGists`, `prs.pollIntervalSeconds`, `prs.autoMapByBranch`) on
+/// the same `/attention/account/settings` endpoint desktop & SpendCap use.
+struct AccountSettingsClient {
+  var session: URLSession = .adeAccount
+
+  @MainActor
+  func readAll(scope: String = "all") async throws -> [String: Any] {
+    guard let base = AccountConfig.attentionRelayBaseURL else { return [:] }
+    var components = URLComponents(url: settingsURL(base), resolvingAgainstBaseURL: false)
+    components?.queryItems = [URLQueryItem(name: "scope", value: scope)]
+    guard let url = components?.url else { return [:] }
+    let data = try await send(url: url, method: "GET", body: nil)
+    let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    let rows = (object?["settings"] as? [[String: Any]]) ?? []
+    var out: [String: Any] = [:]
+    for row in rows where (row["deleted"] as? Bool) != true {
+      if let key = row["key"] as? String, let value = row["value"] {
+        out[key] = value
+      }
+    }
+    return out
+  }
+
+  @MainActor
+  func write(scope: String = "all", key: String, value: Any) async throws {
+    guard let base = AccountConfig.attentionRelayBaseURL else { return }
+    let body = try JSONSerialization.data(withJSONObject: [
+      "deviceId": AccountService.shared.attentionDeviceId,
+      "settings": [[
+        "scope": scope,
+        "key": key,
+        "value": value,
+        "changedAt": ISO8601DateFormatter().string(from: Date()),
+      ]],
+    ])
+    _ = try await send(url: settingsURL(base), method: "PUT", body: body)
+  }
+
+  private func settingsURL(_ base: URL) -> URL {
+    base.appendingPathComponent("attention").appendingPathComponent("account").appendingPathComponent("settings")
+  }
+
+  @MainActor
+  private func send(url: URL, method: String, body: Data?) async throws -> Data {
+    let account = AccountService.shared
+    guard account.phase == .signedIn, let pairing = await account.pairingSession() else {
+      throw NSError(domain: "ADE", code: 401, userInfo: [NSLocalizedDescriptionKey: "Sign in to change account settings."])
+    }
+    func request(_ token: String) async throws -> (Data, HTTPURLResponse) {
+      var req = URLRequest(url: url)
+      req.httpMethod = method
+      req.httpBody = body
+      req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+      req.setValue("application/json", forHTTPHeaderField: "Accept")
+      if body != nil { req.setValue("application/json", forHTTPHeaderField: "Content-Type") }
+      req.setValue(UUID().uuidString.lowercased(), forHTTPHeaderField: "X-ADE-Correlation-ID")
+      req.timeoutInterval = 12
+      req.cachePolicy = .reloadIgnoringLocalCacheData
+      let (data, response) = try await session.data(for: req)
+      guard let http = response as? HTTPURLResponse else {
+        throw NSError(domain: "ADE", code: -1, userInfo: [NSLocalizedDescriptionKey: "Network error."])
+      }
+      return (data, http)
+    }
+    var (data, http) = try await request(pairing.token)
+    if http.statusCode == 401,
+       account.isPairingCommitAuthorized(pairing.authorization),
+       let fresh = try? await account.freshRelaySession(expectedAuthorization: pairing.authorization).token {
+      (data, http) = try await request(fresh)
+    }
+    guard (200..<300).contains(http.statusCode) else {
+      throw NSError(domain: "ADE", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "Couldn't save account setting (\(http.statusCode))."])
+    }
+    return data
   }
 }

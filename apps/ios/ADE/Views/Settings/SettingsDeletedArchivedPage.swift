@@ -62,11 +62,6 @@ struct SettingsDeletedArchivedPage: View {
   var body: some View {
     List {
       Section {
-        if let subtitle = SettingsRoute.deletedArchived.subtitle {
-          ADESettingsPageIntro(text: subtitle)
-            .padding(.bottom, 4)
-            .modifier(DeletedArchivedTopRow())
-        }
         ADEKitSegmented(selection: $tab, options: [
           (value: DeletedArchivedTab.recentlyDeleted, title: "Recently deleted"),
           (value: DeletedArchivedTab.archive, title: "Archive"),

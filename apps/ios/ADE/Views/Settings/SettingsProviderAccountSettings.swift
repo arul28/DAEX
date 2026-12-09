@@ -146,7 +146,7 @@ struct ProviderAccountCompactionPage: View {
   @FocusState private var codexFieldFocused: Bool
 
   var body: some View {
-    ADESettingsPage(title: "Auto-compact", subtitle: "When \(Brand.name) compacts chats on this account.") {
+    ADESettingsPage(title: "Auto-compact") {
       if let account = store.account(id: accountId) {
         content(account)
           // Each control writes the whole compaction object from the last

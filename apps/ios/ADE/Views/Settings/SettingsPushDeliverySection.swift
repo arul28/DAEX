@@ -105,7 +105,53 @@ struct SettingsPushDeliverySection: View {
                 )
                 toggleRow("Live Activities", hint: "Agent runs on the Lock Screen", isOn: liveActivitiesBinding)
                 toggleRow("Hide details", hint: "Private Lock Screen previews", isOn: hideDetailsBinding)
+                if AccountService.shared.isSignedIn && pushService.accountPreferencesLoaded {
+                    toggleRow(
+                        "Pause all notifications",
+                        hint: "Applies to every computer and phone on your account",
+                        isOn: Binding(
+                            get: { !pushService.accountNotificationsEnabled },
+                            set: { paused in
+                                Task { _ = await pushService.setAccountNotificationsEnabled(!paused) }
+                            }
+                        )
+                    )
+                    ADESettingsRow(
+                        title: "Wait while at a computer",
+                        hint: "Delay phone push while active on a Mac or PC"
+                    ) {
+                        Menu {
+                            ForEach(Self.escalationChoices, id: \.seconds) { choice in
+                                Button {
+                                    Task { _ = await pushService.setAccountDesktopFirstDelay(choice.seconds) }
+                                } label: {
+                                    if pushService.accountDesktopFirstDelaySeconds == choice.seconds {
+                                        Label(choice.label, systemImage: "checkmark")
+                                    } else {
+                                        Text(choice.label)
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(Self.escalationLabel(for: pushService.accountDesktopFirstDelaySeconds))
+                                    .font(.system(size: 14))
+                                    .foregroundStyle(ADEColor.textSecondary)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(ADEColor.textMuted)
+                            }
+                            .padding(.vertical, 4)
+                            .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("Wait while at a computer")
+                    }
+                }
             }
+        }
+
+        if AccountService.shared.isSignedIn && pushService.accountPreferencesLoaded {
+            eventsSection
         }
 
         mutedChatsSection
@@ -211,31 +257,23 @@ struct SettingsPushDeliverySection: View {
         }
     }
 
-    /// The pause, with the one fix the phone can make. Resume turns this
-    /// phone's delivery back on from here; when that leaves the pause in
-    /// place, the whole account is paused and the callout says where that
-    /// switch is.
+    /// The pause callout: resumes both this phone and account-wide delivery right from iOS.
     @ViewBuilder
     private var pausedCallout: some View {
-        if pushService.accountDeliveryPausedAccountWide {
-            ADESettingsCallout(
-                symbol: "pause.circle",
-                tone: .warn,
-                title: "Notifications are paused for your account",
-                detail: "Nothing is delivered to any of your devices. Resume them in \(Brand.name) on a computer, under Settings › Notifications."
-            )
-        } else {
-            ADESettingsCallout(
-                symbol: "pause.circle",
-                tone: .warn,
-                title: "Notifications are paused",
-                detail: resumeFailed
-                    ? "Couldn't resume them. Check your connection and try again."
-                    : "Nothing is delivered to this phone until you resume them.",
-                actionTitle: pushService.isResumingDelivery ? "Resuming…" : "Resume",
-                action: resume
-            )
-        }
+        ADESettingsCallout(
+            symbol: "pause.circle",
+            tone: .warn,
+            title: pushService.accountDeliveryPausedAccountWide
+                ? "Notifications are paused for your account"
+                : "Notifications are paused",
+            detail: resumeFailed
+                ? "Couldn't resume them. Check your connection and try again."
+                : (pushService.accountDeliveryPausedAccountWide
+                    ? "Nothing is delivered to any device until you resume them."
+                    : "Nothing is delivered to this phone until you resume them."),
+            actionTitle: pushService.isResumingDelivery ? "Resuming…" : "Resume",
+            action: resume
+        )
     }
 
     private func resume() {
@@ -243,9 +281,114 @@ struct SettingsPushDeliverySection: View {
         resumeFailed = false
         Task {
             let resumed = await pushService.resumeDeliveryOnThisPhone()
-            // An account-wide pause is not a failure: the callout changes to
-            // say where to resume it.
-            resumeFailed = !resumed && !pushService.accountDeliveryPausedAccountWide && pushService.accountDeliveryPaused
+            resumeFailed = !resumed && pushService.accountDeliveryPaused
+        }
+    }
+
+    // MARK: - Account event policies (desktop ACTIVITY_EVENT_CATALOG)
+
+    private struct EventRowSpec: Identifiable {
+        let id: String
+        let label: String
+        let defaultPolicy: String
+    }
+
+    private static let agentEvents: [EventRowSpec] = [
+        .init(id: "agent_needs_you", label: "Agent asks a question", defaultPolicy: "notify"),
+        .init(id: "agent_failed", label: "Agent fails", defaultPolicy: "notify"),
+        .init(id: "agent_completed", label: "Agent finishes", defaultPolicy: "ambient"),
+        .init(id: "agent_running", label: "Agent starts working", defaultPolicy: "ambient"),
+        .init(id: "agent_message", label: "Agent message", defaultPolicy: "notify"),
+    ]
+
+    private static let prEvents: [EventRowSpec] = [
+        .init(id: "pr_checks_failing", label: "CI fails", defaultPolicy: "notify"),
+        .init(id: "pr_review_requested", label: "Review requested", defaultPolicy: "ambient"),
+        .init(id: "pr_changes_requested", label: "Changes requested", defaultPolicy: "ambient"),
+        .init(id: "pr_merge_ready", label: "PR ready to merge", defaultPolicy: "ambient"),
+        .init(id: "pr_merged", label: "PR merged", defaultPolicy: "ambient"),
+        .init(id: "pr_opened", label: "PR opened", defaultPolicy: "ambient"),
+        .init(id: "pr_closed", label: "PR closed", defaultPolicy: "off"),
+    ]
+
+    private static let policyChoices: [(value: String, label: String)] = [
+        ("notify", "Notify"),
+        ("ambient", "Activity"),
+        ("off", "Off"),
+    ]
+
+    private static let escalationChoices: [(seconds: Int, label: String)] = [
+        (0, "Immediately"),
+        (30, "30 seconds"),
+        (120, "2 minutes"),
+        (300, "5 minutes"),
+    ]
+
+    private static func escalationLabel(for seconds: Int) -> String {
+        if let exact = escalationChoices.first(where: { $0.seconds == seconds }) {
+            return exact.label
+        }
+        return seconds <= 0 ? "Immediately" : "\(seconds)s"
+    }
+
+    private static func policyLabel(for value: String) -> String {
+        switch value {
+        case "notify": return "Notify"
+        case "ambient": return "Activity"
+        case "off": return "Off"
+        default: return "Activity"
+        }
+    }
+
+    @ViewBuilder
+    private var eventsSection: some View {
+        ADESettingsSection(
+            "Events",
+            hint: "Choose which events push an alert, stay quietly in Activity, or stay off across your account.",
+            symbol: "slider.horizontal.3",
+            tint: .violet
+        ) {
+            ADESettingsRows {
+                ForEach(Self.agentEvents) { spec in
+                    eventPolicyRow(spec)
+                }
+            }
+            ADESettingsRows {
+                ForEach(Self.prEvents) { spec in
+                    eventPolicyRow(spec)
+                }
+            }
+        }
+    }
+
+    private func eventPolicyRow(_ spec: EventRowSpec) -> some View {
+        let current = pushService.accountEventPolicies[spec.id] ?? spec.defaultPolicy
+        return ADESettingsRow(title: spec.label) {
+            Menu {
+                ForEach(Self.policyChoices, id: \.value) { choice in
+                    Button {
+                        Task { _ = await pushService.setAccountEventPolicy(kind: spec.id, policy: choice.value) }
+                    } label: {
+                        if current == choice.value {
+                            Label(choice.label, systemImage: "checkmark")
+                        } else {
+                            Text(choice.label)
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(Self.policyLabel(for: current))
+                        .font(.system(size: 14, weight: current == "notify" ? .medium : .regular))
+                        .foregroundStyle(current == "notify" ? ADEColor.accent : ADEColor.textSecondary)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(ADEColor.textMuted)
+                }
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
+            }
+            .accessibilityLabel("\(spec.label), \(Self.policyLabel(for: current))")
         }
     }
 

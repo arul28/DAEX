@@ -103,15 +103,22 @@ final class PushNotificationService: ObservableObject {
 
     /// A Resume from this phone is out.
     @Published private(set) var isResumingDelivery = false
-    /// The owner whose pause outlived a Resume from this phone: the whole
-    /// account is paused, which only the account-wide switch on a computer
-    /// changes. Nil until a Resume shows it.
+    /// An account-scope preference write (pause, event policy, delay) is in flight.
+    @Published private(set) var isUpdatingAccountPreferences = false
+    /// Whether `/attention/account/preferences` has been read for the signed-in account.
+    @Published private(set) var accountPreferencesLoaded = false
+    /// Account-wide delivery switch (`account.notificationsEnabled`).
+    @Published private(set) var accountNotificationsEnabled = true
+    /// Per-event delivery rules (`off` / `ambient` / `notify`) for the signed-in account.
+    @Published private(set) var accountEventPolicies: [String: String] = [:]
+    /// Seconds to wait while active on a computer before escalating to the phone.
+    @Published private(set) var accountDesktopFirstDelaySeconds = 120
+    /// The owner whose pause outlived a Resume from this phone.
     @Published private var accountWidePauseOwnerId: String?
 
-    /// Delivery stays paused after this phone resumed its own: the account's
-    /// switch is off, not this phone's.
+    /// Delivery stays paused at the account scope (not just this phone).
     var accountDeliveryPausedAccountWide: Bool {
-        accountDeliveryPaused && accountWidePauseOwnerId == accountDeliveryPausedOwnerId
+        accountDeliveryPaused && (accountWidePauseOwnerId == accountDeliveryPausedOwnerId || !accountNotificationsEnabled)
     }
 
     // MARK: - Internal state
@@ -553,13 +560,7 @@ final class PushNotificationService: ObservableObject {
         startSessionMuteSync()
     }
 
-    /// Resumes delivery to this phone: the same device-scope patch the
-    /// computer's "Notifications for this phone" switch sends
-    /// (`PATCH /attention/account/preferences/devices/<id>`, which merges).
-    /// The account-wide switch has only a whole-document PUT, which the phone
-    /// does not send: it could overwrite a computer's change. So when the
-    /// pause outlives this, the account is paused and the page says where to
-    /// resume it. Returns whether delivery is on now.
+    /// Resumes delivery on this phone AND account-wide if paused at the account scope.
     @discardableResult
     func resumeDeliveryOnThisPhone() async -> Bool {
         guard !isResumingDelivery,
@@ -567,36 +568,104 @@ final class PushNotificationService: ObservableObject {
               let ownerId = AccountService.shared.identity?.userId else { return false }
         isResumingDelivery = true
         defer { isResumingDelivery = false }
-        let saved = await AccountService.shared.updateAttentionDevicePreferences(
+        let deviceSaved = await AccountService.shared.updateAttentionDevicePreferences(
             deviceId: AccountService.shared.attentionDeviceId,
             devicePreferences: ["deviceDeliveryEnabled": true]
         )
         guard AccountService.shared.identity?.userId == ownerId else { return false }
-        guard saved else { return false }
+        var accountSaved = true
+        if !accountNotificationsEnabled || accountWidePauseOwnerId == ownerId {
+            if let updated = await AccountService.shared.updateAttentionAccountPreferences(
+                AccountAttentionAccountPatch(notificationsEnabled: true)
+            ) {
+                applyAccountDeliveryPreferences(updated, ownerId: ownerId)
+            } else {
+                accountSaved = false
+            }
+        }
+        guard AccountService.shared.identity?.userId == ownerId else { return false }
         await refreshAccountMutedSessions()
         guard AccountService.shared.identity?.userId == ownerId else { return false }
-        if accountDeliveryPaused {
-            accountWidePauseOwnerId = ownerId
+        return deviceSaved && accountSaved && !accountDeliveryPaused
+    }
+
+    @discardableResult
+    func setAccountNotificationsEnabled(_ enabled: Bool) async -> Bool {
+        await updateAccountPreference(AccountAttentionAccountPatch(notificationsEnabled: enabled))
+    }
+
+    @discardableResult
+    func setAccountEventPolicy(kind: String, policy: String) async -> Bool {
+        await updateAccountPreference(AccountAttentionAccountPatch(eventPolicies: [kind: policy]))
+    }
+
+    @discardableResult
+    func setAccountDesktopFirstDelay(_ seconds: Int) async -> Bool {
+        await updateAccountPreference(AccountAttentionAccountPatch(desktopFirstDelaySeconds: seconds))
+    }
+
+    private func updateAccountPreference(_ patch: AccountAttentionAccountPatch) async -> Bool {
+        guard AccountService.shared.isSignedIn,
+              let ownerId = AccountService.shared.identity?.userId else { return false }
+        let prevEnabled = accountNotificationsEnabled
+        let prevPolicies = accountEventPolicies
+        let prevDelay = accountDesktopFirstDelaySeconds
+        if let enabled = patch.notificationsEnabled {
+            accountNotificationsEnabled = enabled
+            accountDeliveryPausedOwnerId = enabled ? nil : ownerId
+            accountWidePauseOwnerId = enabled ? nil : ownerId
+        }
+        if let updates = patch.eventPolicies {
+            for (k, v) in updates { accountEventPolicies[k] = v }
+        }
+        if let delay = patch.desktopFirstDelaySeconds {
+            accountDesktopFirstDelaySeconds = delay
+        }
+        isUpdatingAccountPreferences = true
+        defer { isUpdatingAccountPreferences = false }
+        guard let updated = await AccountService.shared.updateAttentionAccountPreferences(patch),
+              AccountService.shared.identity?.userId == ownerId else {
+            if AccountService.shared.identity?.userId == ownerId {
+                accountNotificationsEnabled = prevEnabled
+                accountEventPolicies = prevPolicies
+                accountDesktopFirstDelaySeconds = prevDelay
+                accountDeliveryPausedOwnerId = prevEnabled ? nil : ownerId
+                accountWidePauseOwnerId = prevEnabled ? nil : ownerId
+            }
             return false
         }
+        applyAccountDeliveryPreferences(updated, ownerId: ownerId)
         return true
     }
 
-    /// Re-read the account mute list, then move any per-device mutes into it
-    /// (once: each per-device entry is dropped after the account holds it).
+    private func applyAccountDeliveryPreferences(
+        _ delivery: AccountAttentionDeliveryPreferences,
+        ownerId: String
+    ) {
+        accountPreferencesLoaded = true
+        accountNotificationsEnabled = delivery.accountNotificationsEnabled
+        accountEventPolicies = delivery.eventPolicies
+        accountDesktopFirstDelaySeconds = delivery.desktopFirstDelaySeconds
+        accountDeliveryPausedOwnerId = delivery.notificationsPaused ? ownerId : nil
+        accountWidePauseOwnerId = delivery.accountNotificationsEnabled ? nil : ownerId
+    }
+
+    /// Re-read the account mute list and notification policies, then move any
+    /// legacy per-device mutes into the account list.
     func refreshAccountMutedSessions() async {
         guard AccountService.shared.isSignedIn,
               let ownerId = AccountService.shared.identity?.userId else { return }
         if accountMutedOwnerId != ownerId {
             pendingSessionMutes = [:]
             sessionMuteRetrier.cancel()
+            accountPreferencesLoaded = false
+            accountEventPolicies = [:]
+            accountNotificationsEnabled = true
+            accountDesktopFirstDelaySeconds = 120
         }
         guard let delivery = await AccountService.shared.fetchAttentionDeliveryPreferences(),
               AccountService.shared.identity?.userId == ownerId else { return }
-        accountDeliveryPausedOwnerId = delivery.notificationsPaused ? ownerId : nil
-        if !delivery.notificationsPaused || accountWidePauseOwnerId != ownerId {
-            accountWidePauseOwnerId = nil
-        }
+        applyAccountDeliveryPreferences(delivery, ownerId: ownerId)
         applyAccountMutedSessions(delivery.mutedSessionIds, ownerId: ownerId)
         let legacy = Set(prefs.mutedSessionIds).subtracting(accountMutedSessionIds)
         for sessionId in legacy where pendingSessionMutes[sessionId] == nil {

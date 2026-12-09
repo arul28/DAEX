@@ -213,9 +213,6 @@ struct SettingsUsagePage: View {
   var body: some View {
     ScrollView {
       LazyVStack(alignment: .leading, spacing: 14) {
-        if let subtitle = SettingsRoute.usage.subtitle {
-          ADESettingsPageIntro(text: subtitle)
-        }
         rangeControl
         costBand
         chartBand

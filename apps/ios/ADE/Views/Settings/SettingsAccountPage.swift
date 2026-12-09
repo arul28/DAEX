@@ -37,6 +37,9 @@ struct SettingsAccountPage: View {
   @State private var showDeleteAccount = false
   /// The account's invite summary, read only with ADE Cloud (`cloud.read referral`).
   @State private var referral: CloudPhoneReferral?
+  /// The connected computer's live connection routes (`account.getConnectionRoutes`).
+  @State private var connectionRoutes: SettingsConnectionRoutes?
+  @State private var refreshingRoutes = false
 
   /// "Were you invited?" (desktop `AccountInviteFact`): for 30 days after the
   /// account was made, while it has no referrer, and only with ADE Cloud.
@@ -68,6 +71,7 @@ struct SettingsAccountPage: View {
         heroSection(identity)
         githubAccountSection
         computersSection
+        connectionRoutesSection
         // Passwords & Secrets has its own top-level page under Agents, where
         // the desktop keeps it. A second way in from here offered the same
         // page twice in one Settings.
@@ -98,6 +102,14 @@ struct SettingsAccountPage: View {
     // The invite box is part of ADE Cloud: no read, and no box, without access.
     .task(id: syncService.cloudAvailable && syncService.cloudSupported) {
       referral = await syncService.readCloudReferral()
+    }
+    .task(id: "\(syncService.connectionState == .connected):\(syncService.focusedMachineKey ?? "-")") {
+      guard syncService.connectionState == .connected,
+            syncService.supportsRemoteAction("account.getConnectionRoutes") else {
+        connectionRoutes = nil
+        return
+      }
+      connectionRoutes = try? await syncService.fetchConnectionRoutes()
     }
     .sheet(isPresented: $showDeleteAccount) {
       AccountDeleteSheet()
@@ -186,6 +198,54 @@ struct SettingsAccountPage: View {
       }
     }
     .task { await account.loadMachines() }
+  }
+
+  // MARK: Connection routes
+
+  @ViewBuilder
+  private var connectionRoutesSection: some View {
+    if let routes = connectionRoutes, syncService.connectionState == .connected {
+      ADESettingsSection(
+        "Connections",
+        hint: "How \(syncService.machineDisplayName) accepts connections from your devices.",
+        symbol: "antenna.radiowaves.left.and.right",
+        tint: .blue
+      ) {
+        ADESettingsRows {
+          let tailscaleStatus: String = {
+            if routes.tailnet?.published == true { return "Published" }
+            if routes.tailscale?.running == true { return "Running" }
+            return routes.tailscale?.installed == true ? "Stopped" : "Not installed"
+          }()
+          ADESettingsValueRow(
+            title: "Tailscale",
+            value: tailscaleStatus,
+            hint: routes.tailscale?.dnsName
+          )
+          let relayStatus: String = {
+            if routes.relay?.enabled == false { return "Off" }
+            if routes.relay?.connected == true { return "Connected" }
+            return routes.relay?.observed == true ? "Disconnected" : "Enabled"
+          }()
+          ADESettingsValueRow(
+            title: "Cloud relay",
+            value: relayStatus,
+            hint: routes.relay?.error
+          )
+          ADESettingsActionRow(title: refreshingRoutes ? "Refreshing…" : "Refresh routes", symbol: "arrow.clockwise") {
+            guard !refreshingRoutes else { return }
+            refreshingRoutes = true
+            Task {
+              defer { refreshingRoutes = false }
+              if let next = try? await syncService.fetchConnectionRoutes(refresh: true) {
+                connectionRoutes = next
+              }
+            }
+          }
+          .disabled(refreshingRoutes)
+        }
+      }
+    }
   }
 
   // MARK: Account

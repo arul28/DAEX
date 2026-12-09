@@ -246,6 +246,10 @@ final class SettingsEverywhereProvidersModel: ObservableObject {
   @Published private(set) var reads: [String: Read] = [:]
   /// The providers switched off for the open project, on the focused computer.
   @Published private(set) var disabled: Set<String> = []
+  /// Per-project auto-compaction settings by provider id.
+  @Published private(set) var compaction: [String: SettingsProjectCompaction] = [:]
+  /// Providers that have a stored API key on the focused computer (names only).
+  @Published private(set) var apiKeyProviders: Set<String> = []
   /// The project's list was read. A write before that would save an empty
   /// list over the one the project holds.
   @Published private(set) var disabledLoaded = false
@@ -267,6 +271,12 @@ final class SettingsEverywhereProvidersModel: ObservableObject {
   /// The optimistic copy of the project's list, while a write runs (and the
   /// old one again when the write fails).
   func setDisabled(_ next: Set<String>) { disabled = next }
+
+  func setCompaction(_ next: [String: SettingsProjectCompaction]) { compaction = next }
+
+  func removeApiKeyProvider(_ providerId: String) {
+    apiKeyProviders.remove(providerId.lowercased())
+  }
 
   /// `reprobe` asks each computer to look at its providers again
   /// (`ai.getStatus` with `force: true`) instead of its cached answer: the
@@ -349,6 +359,8 @@ final class SettingsEverywhereProvidersModel: ObservableObject {
           syncService.supportsRemoteAction("projectConfig.get"),
           let config = try? await syncService.fetchProjectChatConfig() else { return }
     disabled = config.disabledProviders
+    compaction = config.compaction
+    apiKeyProviders = config.apiKeyProviders
     disabledLoaded = true
   }
 
@@ -1562,7 +1574,93 @@ struct SettingsProviderDetailPage: View {
             tint: brand.accent,
             disabled: savingProject
           )
+          projectCompactionRow
+          if model.apiKeyProviders.contains(provider.id.lowercased()),
+             syncService.supportsRemoteAction("ai.deleteApiKey") {
+            ADESettingsRow(
+              title: "Stored API key",
+              hint: "Saved on \(focusedName) for \(provider.label)"
+            ) {
+              Button("Remove", role: .destructive) { removeApiKey() }
+                .buttonStyle(ADEKitButtonStyle())
+                .disabled(savingProject)
+            }
+          }
         }
+      }
+    }
+  }
+
+  private var projectCompactionRow: some View {
+    let key = provider.id.lowercased()
+    let defaultMode = key == "claude" ? "ask" : "never"
+    let current = model.compaction[key]?.idleMode ?? defaultMode
+    let label: String = {
+      switch current {
+      case "always": return "Always"
+      case "ask": return "Ask first"
+      default: return "Never"
+      }
+    }()
+    return ADESettingsRow(
+      title: "Compact idle chats",
+      hint: "Offer or run context compaction when a chat sits idle"
+    ) {
+      Menu {
+        ForEach([("ask", "Ask first"), ("always", "Always"), ("never", "Never")], id: \.0) { value, title in
+          Button {
+            setIdleCompaction(value)
+          } label: {
+            if current == value {
+              Label(title, systemImage: "checkmark")
+            } else {
+              Text(title)
+            }
+          }
+        }
+      } label: {
+        ADESettingsMenuLabel(text: label)
+      }
+      .disabled(savingProject)
+    }
+  }
+
+  private func setIdleCompaction(_ mode: String) {
+    let key = provider.id.lowercased()
+    let previous = model.compaction
+    var entry = previous[key] ?? SettingsProjectCompaction()
+    entry.idleMode = mode
+    var next = previous
+    next[key] = entry
+    model.setCompaction(next)
+    savingProject = true
+    let id = provider.id
+    Task {
+      defer { savingProject = false }
+      let result = await SettingsPageCopy.commit(
+        failure: "Couldn't save compaction setting.",
+        on: focusedName,
+        revert: { _ in model.setCompaction(previous) }
+      ) {
+        try await syncService.setProjectProviderCompaction(id, settings: entry, current: previous)
+      }
+      if let result { toast = result }
+    }
+  }
+
+  private func removeApiKey() {
+    guard !savingProject else { return }
+    savingProject = true
+    let id = provider.id
+    let label = provider.label
+    Task {
+      defer { savingProject = false }
+      do {
+        _ = try await syncService.deleteProviderApiKey(id)
+        model.removeApiKeyProvider(id)
+        toast = ADEToastMessage(text: "Removed \(label) API key")
+      } catch {
+        toast = ADEToastMessage(text: SyncUserFacingError.message(for: error), kind: .failure)
       }
     }
   }

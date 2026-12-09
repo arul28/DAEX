@@ -12,18 +12,48 @@ import UniformTypeIdentifiers
 // MARK: - List
 
 struct PasswordsListPage: View {
+  enum AddDraft: Identifiable {
+    case login
+    case secret
+    var id: String {
+      switch self {
+      case .login: return "login"
+      case .secret: return "secret"
+      }
+    }
+  }
+
   @ObservedObject private var vault = PasswordsVault.shared
   @ObservedObject private var account = AccountService.shared
   @State private var query = ""
+  @State private var addDraft: AddDraft?
 
   var body: some View {
-    // The route, so the page opens under the same title and line as its row
-    // in Settings ("Agents use these but never see them.").
     ADESettingsPage(route: .passwords) {
       content
     }
     .searchable(text: $query, prompt: "Search logins and secrets")
     .refreshable { await vault.refresh() }
+    .toolbar {
+      if !needsSignIn {
+        ToolbarItem(placement: .topBarTrailing) {
+          Menu {
+            Button { addDraft = .login } label: {
+              Label("New login", systemImage: "person.badge.key")
+            }
+            Button { addDraft = .secret } label: {
+              Label("New secret", systemImage: "curlybraces")
+            }
+          } label: {
+            Image(systemName: "plus")
+              .accessibilityLabel("Add login or secret")
+          }
+        }
+      }
+    }
+    .sheet(item: $addDraft) { draft in
+      PasswordEditorSheet(mode: draft == .login ? .newLogin : .newSecret)
+    }
     .task(id: account.identity?.userId) {
       if account.phase == .signedIn { await vault.refresh() }
     }
@@ -56,8 +86,11 @@ struct PasswordsListPage: View {
       case .notSetUp:
         PasswordsEmptyState(
           title: "Nothing here yet",
-          message: "Open \(Brand.name) on a computer you're signed in to. It sets up your vault, and the logins and secrets you save there show here."
+          message: "Save logins and API secrets to your \(Brand.name) vault. They encrypt on this \(UIDevice.current.model) and sync to every computer.",
+          actionTitle: "Add login",
+          retry: { addDraft = .login }
         )
+        vaultActivitySection
       case .failed(let message) where vault.items.isEmpty:
         PasswordsEmptyState(title: "Couldn't open Passwords & Secrets", message: message, retry: { Task { await vault.refresh() } })
       default:
@@ -133,10 +166,27 @@ struct PasswordsListPage: View {
         .font(.system(size: 12.5))
         .foregroundStyle(ADEColor.textMuted)
     }
-    Text("Read only on this \(UIDevice.current.model). Add or change passwords in \(Brand.name) on a computer.")
-      .font(.system(size: 12.5))
-      .foregroundStyle(ADEColor.textMuted)
-      .fixedSize(horizontal: false, vertical: true)
+    vaultActivitySection
+  }
+
+  private var vaultActivitySection: some View {
+    ADESettingsSection("Vault", symbol: "lock.shield", tint: .slate) {
+      ADESettingsRows {
+        NavigationLink {
+          PasswordsKeyActivityPage()
+        } label: {
+          ADESettingsRow(
+            title: "Key access activity",
+            hint: "Devices and computers that unlocked your vault",
+            symbol: "clock.arrow.circlepath",
+            tint: .slate
+          ) {
+            ADESettingsChevron()
+          }
+        }
+        .buttonStyle(ADEKitRowButtonStyle())
+      }
+    }
   }
 
   private func matches(login: PasswordItemSecret.PasswordLogin) -> Bool {
@@ -156,6 +206,7 @@ struct PasswordsListPage: View {
 private struct PasswordsEmptyState: View {
   let title: String
   let message: String
+  var actionTitle: String = "Try again"
   var retry: (() -> Void)?
 
   var body: some View {
@@ -175,7 +226,7 @@ private struct PasswordsEmptyState: View {
         .multilineTextAlignment(.center)
         .fixedSize(horizontal: false, vertical: true)
       if let retry {
-        Button("Try again", action: retry)
+        Button(actionTitle, action: retry)
           .buttonStyle(ADEKitButtonStyle())
           .padding(.top, 2)
       }
@@ -225,11 +276,16 @@ struct PasswordDetailPage: View {
   let itemId: String
   @ObservedObject private var vault = PasswordsVault.shared
   @Environment(\.scenePhase) private var scenePhase
+  @Environment(\.dismiss) private var dismiss
   /// Face ID / passcode passed once for this appearance of the page.
   @State private var unlocked = false
   @State private var revealed = false
   @State private var copied: String?
   @State private var unlockProblem: String?
+  @State private var editingItem: PasswordsVaultItem?
+  @State private var confirmDelete = false
+  @State private var deleting = false
+  @State private var deleteError: String?
 
   private var item: PasswordsVaultItem? { vault.items.first { $0.id == itemId } }
 
@@ -238,9 +294,15 @@ struct PasswordDetailPage: View {
       if let item {
         switch item.secret {
         case .login(let login):
-          ADESettingsPage(title: PasswordsDisplay.title(login)) { loginContent(login) }
+          ADESettingsPage(title: PasswordsDisplay.title(login)) {
+            loginContent(login)
+            manageSection(item)
+          }
         case .secret(let secret):
-          ADESettingsPage(title: secret.name) { secretContent(secret) }
+          ADESettingsPage(title: secret.name) {
+            secretContent(secret)
+            manageSection(item)
+          }
         }
       } else {
         ADESettingsPage(title: "Passwords") {
@@ -248,12 +310,59 @@ struct PasswordDetailPage: View {
         }
       }
     }
+    .sheet(item: $editingItem) { editing in
+      PasswordEditorSheet(mode: .edit(editing))
+    }
+    .confirmationDialog("Delete this saved item?", isPresented: $confirmDelete, titleVisibility: .visible) {
+      Button("Delete", role: .destructive) { performDelete() }
+      Button("Cancel", role: .cancel) {}
+    } message: {
+      Text("It will be removed from your \(Brand.name) vault on every device.")
+    }
     .onAppear { lock() }
     .onDisappear { lock() }
     // The app switcher's snapshot never shows a revealed value. Not on
     // `.inactive`: the Face ID sheet itself makes the scene inactive.
     .onChange(of: scenePhase) { _, phase in
       if phase == .background { lock() }
+    }
+  }
+
+  @ViewBuilder
+  private func manageSection(_ current: PasswordsVaultItem) -> some View {
+    if let deleteError {
+      ADESettingsNotice(message: deleteError, tone: .warn)
+    }
+    ADESettingsRows {
+      ADESettingsActionRow(title: "Edit", symbol: "pencil") {
+        Task {
+          guard await unlock() else { return }
+          editingItem = current
+        }
+      }
+      ADESettingsActionRow(
+        title: deleting ? "Deleting…" : "Delete",
+        symbol: "trash",
+        destructive: true
+      ) {
+        confirmDelete = true
+      }
+      .disabled(deleting)
+    }
+  }
+
+  private func performDelete() {
+    guard !deleting else { return }
+    deleting = true
+    deleteError = nil
+    Task {
+      defer { deleting = false }
+      do {
+        try await vault.delete(id: itemId)
+        dismiss()
+      } catch {
+        deleteError = error.localizedDescription
+      }
     }
   }
 
@@ -487,6 +596,283 @@ extension PasswordsDisplay {
     guard code.count == 6 || code.count == 8 else { return code }
     let half = code.index(code.startIndex, offsetBy: code.count / 2)
     return "\(code[..<half]) \(code[half...])"
+  }
+}
+
+// MARK: - Create / Edit sheet
+
+private struct PasswordEditorSheet: View {
+  enum Mode {
+    case newLogin
+    case newSecret
+    case edit(PasswordsVaultItem)
+  }
+
+  let mode: Mode
+  @ObservedObject private var vault = PasswordsVault.shared
+  @Environment(\.dismiss) private var dismiss
+
+  @State private var isSecret: Bool
+  @State private var titleText: String
+  @State private var siteText: String
+  @State private var usernameText: String
+  @State private var passwordText: String
+  @State private var totpText: String
+  @State private var scopeText: String
+  @State private var notesText: String
+  @State private var saving = false
+  @State private var errorMessage: String?
+
+  private var existingId: String? {
+    if case .edit(let item) = mode { return item.id }
+    return nil
+  }
+
+  private var sheetTitle: String {
+    switch mode {
+    case .newLogin: return "New login"
+    case .newSecret: return "New secret"
+    case .edit(let item):
+      switch item.secret {
+      case .login: return "Edit login"
+      case .secret: return "Edit secret"
+      }
+    }
+  }
+
+  init(mode: Mode) {
+    self.mode = mode
+    switch mode {
+    case .newLogin:
+      _isSecret = State(initialValue: false)
+      _titleText = State(initialValue: "")
+      _siteText = State(initialValue: "")
+      _usernameText = State(initialValue: "")
+      _passwordText = State(initialValue: "")
+      _totpText = State(initialValue: "")
+      _scopeText = State(initialValue: "")
+      _notesText = State(initialValue: "")
+    case .newSecret:
+      _isSecret = State(initialValue: true)
+      _titleText = State(initialValue: "")
+      _siteText = State(initialValue: "")
+      _usernameText = State(initialValue: "")
+      _passwordText = State(initialValue: "")
+      _totpText = State(initialValue: "")
+      _scopeText = State(initialValue: "")
+      _notesText = State(initialValue: "")
+    case .edit(let item):
+      switch item.secret {
+      case .login(let login):
+        _isSecret = State(initialValue: false)
+        _titleText = State(initialValue: login.title)
+        _siteText = State(initialValue: login.origins.joined(separator: ", "))
+        _usernameText = State(initialValue: login.username)
+        _passwordText = State(initialValue: login.password)
+        _totpText = State(initialValue: login.totpUri ?? "")
+        _scopeText = State(initialValue: "")
+        _notesText = State(initialValue: login.notes)
+      case .secret(let secret):
+        _isSecret = State(initialValue: true)
+        _titleText = State(initialValue: secret.name)
+        _siteText = State(initialValue: "")
+        _usernameText = State(initialValue: "")
+        _passwordText = State(initialValue: secret.value)
+        _totpText = State(initialValue: "")
+        _scopeText = State(initialValue: secret.projectScope ?? "")
+        _notesText = State(initialValue: secret.notes)
+      }
+    }
+  }
+
+  private var canSave: Bool {
+    if saving { return false }
+    if isSecret {
+      return !titleText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        && !passwordText.isEmpty
+    }
+    return (!titleText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      || !siteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+      && !passwordText.isEmpty
+  }
+
+  var body: some View {
+    NavigationStack {
+      Form {
+        if let errorMessage {
+          Section {
+            Text(errorMessage)
+              .font(.system(size: 13))
+              .foregroundStyle(ADEColor.danger)
+          }
+        }
+        if isSecret {
+          Section("Secret") {
+            TextField("Name (e.g. OPENAI_API_KEY)", text: $titleText)
+              .textInputAutocapitalization(.never)
+              .autocorrectionDisabled()
+            SecureField("Value", text: $passwordText)
+              .textInputAutocapitalization(.never)
+              .autocorrectionDisabled()
+            TextField("Project scope (optional)", text: $scopeText)
+              .textInputAutocapitalization(.never)
+              .autocorrectionDisabled()
+          }
+        } else {
+          Section("Login") {
+            TextField("Title", text: $titleText)
+            TextField("Website (e.g. https://github.com)", text: $siteText)
+              .textInputAutocapitalization(.never)
+              .autocorrectionDisabled()
+              .keyboardType(.URL)
+            TextField("Username or email", text: $usernameText)
+              .textInputAutocapitalization(.never)
+              .autocorrectionDisabled()
+            SecureField("Password", text: $passwordText)
+              .textInputAutocapitalization(.never)
+              .autocorrectionDisabled()
+            TextField("Authenticator secret or otpauth:// (optional)", text: $totpText)
+              .textInputAutocapitalization(.never)
+              .autocorrectionDisabled()
+          }
+        }
+        Section("Notes") {
+          TextField("Optional notes", text: $notesText, axis: .vertical)
+            .lineLimit(3...6)
+        }
+      }
+      .navigationTitle(sheetTitle)
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) {
+          Button("Cancel") { dismiss() }
+            .disabled(saving)
+        }
+        ToolbarItem(placement: .confirmationAction) {
+          Button(saving ? "Saving…" : "Save") { saveItem() }
+            .disabled(!canSave)
+        }
+      }
+    }
+  }
+
+  private func saveItem() {
+    guard canSave else { return }
+    saving = true
+    errorMessage = nil
+    let secret: PasswordItemSecret
+    if isSecret {
+      let cleanScope = scopeText.trimmingCharacters(in: .whitespacesAndNewlines)
+      secret = .secret(.init(
+        name: titleText.trimmingCharacters(in: .whitespacesAndNewlines),
+        value: passwordText,
+        projectScope: cleanScope.isEmpty ? nil : cleanScope,
+        notes: notesText
+      ))
+    } else {
+      let origins = siteText
+        .split(separator: ",")
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty }
+      let cleanTotp = totpText.trimmingCharacters(in: .whitespacesAndNewlines)
+      secret = .login(.init(
+        title: titleText.trimmingCharacters(in: .whitespacesAndNewlines),
+        origins: origins,
+        username: usernameText.trimmingCharacters(in: .whitespacesAndNewlines),
+        password: passwordText,
+        notes: notesText,
+        totpUri: cleanTotp.isEmpty ? nil : cleanTotp
+      ))
+    }
+    Task {
+      defer { saving = false }
+      do {
+        _ = try await vault.save(id: existingId, secret: secret)
+        dismiss()
+      } catch {
+        errorMessage = error.localizedDescription
+      }
+    }
+  }
+}
+
+// MARK: - Key access activity
+
+private struct PasswordsKeyActivityPage: View {
+  @ObservedObject private var vault = PasswordsVault.shared
+
+  var body: some View {
+    ADESettingsPage(title: "Key access activity") {
+      if let error = vault.keyReleasesError {
+        ADESettingsNotice(message: error, tone: .warn)
+      }
+      if vault.isLoadingKeyReleases && vault.keyReleases.isEmpty {
+        ADESettingsRows {
+          ADESettingsLoadingRow(title: "Loading key activity…")
+        }
+      } else if vault.keyReleases.isEmpty {
+        PasswordsEmptyState(
+          title: "No key activity yet",
+          message: "When a computer, phone, or \(Brand.cloudName) machine unlocks your vault, it appears here."
+        )
+      } else {
+        ADESettingsSection("Recent key releases", symbol: "key.viewfinder", tint: .blue) {
+          ADESettingsRows {
+            ForEach(vault.keyReleases) { release in
+              ADESettingsRow(
+                title: Self.kindLabel(release.machineKind),
+                hint: Self.deviceLabel(release.deviceId),
+                symbol: Self.kindSymbol(release.machineKind),
+                tint: .slate
+              ) {
+                Text(Self.relativeTime(release.at))
+                  .font(.system(size: 13))
+                  .foregroundStyle(ADEColor.textMuted)
+              }
+            }
+          }
+        }
+      }
+    }
+    .refreshable { await vault.refreshKeyReleases() }
+    .task { await vault.refreshKeyReleases() }
+  }
+
+  private static func kindLabel(_ kind: String) -> String {
+    switch kind.lowercased() {
+    case "desktop": return "Computer"
+    case "phone": return "Phone"
+    case "cloud": return Brand.cloudName
+    case "web": return "Web"
+    case "cli": return "CLI"
+    default: return kind.capitalized
+    }
+  }
+
+  private static func kindSymbol(_ kind: String) -> String {
+    switch kind.lowercased() {
+    case "desktop": return "desktopcomputer"
+    case "phone": return "iphone"
+    case "cloud": return "cloud"
+    case "web": return "globe"
+    case "cli": return "terminal"
+    default: return "key"
+    }
+  }
+
+  private static func deviceLabel(_ id: String) -> String {
+    guard id.count > 16 else { return id }
+    return "\(id.prefix(8))…\(id.suffix(6))"
+  }
+
+  private static func relativeTime(_ iso: String) -> String {
+    let parser = ISO8601DateFormatter()
+    parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    let date = parser.date(from: iso) ?? ISO8601DateFormatter().date(from: iso)
+    guard let date else { return iso }
+    let formatter = RelativeDateTimeFormatter()
+    formatter.unitsStyle = .abbreviated
+    return formatter.localizedString(for: date, relativeTo: Date())
   }
 }
 

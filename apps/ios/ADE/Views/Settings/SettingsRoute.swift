@@ -29,6 +29,8 @@ enum SettingsRoute: String, CaseIterable, Identifiable, Hashable {
   /// The account's ADE Cloud (the desktop's own sidebar tab). Listed only
   /// with access (`cloudAvailable && cloudSupported`).
   case adeCloud
+  /// The account's synced projects and where their checkouts live across machines.
+  case projects
   case general
 
   // You. The profile header opens Account, so its row shows only where the
@@ -76,6 +78,7 @@ enum SettingsRoute: String, CaseIterable, Identifiable, Hashable {
     case .integrations: return "Integrations"
     case .passwords: return "Passwords & Secrets"
     case .adeCloud: return Brand.cloudName
+    case .projects: return "Projects"
     case .notifications: return "Notifications"
     case .appearance: return "Appearance"
     case .lanes: return "Lanes"
@@ -91,7 +94,7 @@ enum SettingsRoute: String, CaseIterable, Identifiable, Hashable {
   /// phone's page covers the same ground. Nil where the desktop has none.
   var subtitle: String? {
     switch self {
-    case .general, .account, .machines: return nil
+    case .general, .account, .machines, .projects: return nil
     case .providers: return "Your accounts, on every computer"
     case .usage: return "What you use and spend, and the most agents may spend."
     case .chat: return "How agents behave in chat, and what they may spend."
@@ -118,6 +121,7 @@ enum SettingsRoute: String, CaseIterable, Identifiable, Hashable {
     case .integrations: return "square.grid.2x2"
     case .passwords: return "key.fill"
     case .adeCloud: return "cloud"
+    case .projects: return "folder"
     case .notifications: return "bell"
     case .appearance: return "circle.lefthalf.filled"
     case .lanes: return "arrow.triangle.branch"
@@ -140,6 +144,7 @@ enum SettingsRoute: String, CaseIterable, Identifiable, Hashable {
     case .integrations: return .orange
     case .passwords: return .amber
     case .adeCloud: return .blue
+    case .projects: return .teal
     case .notifications: return .red
     case .appearance: return .teal
     case .lanes: return .amber
@@ -153,7 +158,7 @@ enum SettingsRoute: String, CaseIterable, Identifiable, Hashable {
 
   var group: SettingsRouteGroup {
     switch self {
-    case .machines, .adeCloud, .general: return .connections
+    case .machines, .adeCloud, .projects, .general: return .connections
     case .account, .usage, .notifications, .appearance: return .you
     case .chat, .providers, .integrations, .passwords: return .agents
     case .lanes, .sharing, .agents, .deletedArchived: return .projects

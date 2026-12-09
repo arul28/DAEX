@@ -81,4 +81,46 @@ final class PasswordsVaultTests: XCTestCase {
       XCTAssertEqual(result.secondsLeft, secondsLeft, input)
     }
   }
+
+  /// Sealing on iOS must match `passwordCrypto.ts` AAD binding, produce fresh
+  /// random nonces every time, and round-trip both logins and secrets cleanly.
+  func testSealAndOpenRoundTripBindsMetadataAndUsesFreshNonces() throws {
+    let key = Data((0..<32).map { UInt8($0) })
+    let accountId = "user_seal_test"
+    let itemId = "pw_item_001"
+    let epoch = 2
+
+    let login = PasswordItemSecret.login(.init(
+      title: "GitHub",
+      origins: ["https://github.com"],
+      username: "octocat",
+      password: "fixture-password-value",
+      notes: "note",
+      totpUri: nil
+    ))
+    let first = try PasswordCrypto.seal(key: key, accountId: accountId, itemId: itemId, epoch: epoch, secret: login)
+    let second = try PasswordCrypto.seal(key: key, accountId: accountId, itemId: itemId, epoch: epoch, secret: login)
+    XCTAssertNotEqual(first.nonce, second.nonce, "every seal must use a fresh random GCM nonce")
+    let raw = try PasswordCrypto.encodeEnvelope(first)
+    let parsed = try XCTUnwrap(PasswordCrypto.parseEnvelope(raw))
+    XCTAssertEqual(
+      try PasswordCrypto.open(key: key, accountId: accountId, itemId: itemId, epoch: epoch, envelope: parsed),
+      login
+    )
+    XCTAssertThrowsError(
+      try PasswordCrypto.open(key: key, accountId: "user_other", itemId: itemId, epoch: epoch, envelope: parsed)
+    )
+
+    let secret = PasswordItemSecret.secret(.init(
+      name: "API_KEY",
+      value: "fixture-secret-value",
+      projectScope: "repo:github.com/acme/app",
+      notes: ""
+    ))
+    let sealedSecret = try PasswordCrypto.seal(key: key, accountId: accountId, itemId: "pw_secret_001", epoch: epoch, secret: secret)
+    XCTAssertEqual(
+      try PasswordCrypto.open(key: key, accountId: accountId, itemId: "pw_secret_001", epoch: epoch, envelope: sealedSecret),
+      secret
+    )
+  }
 }

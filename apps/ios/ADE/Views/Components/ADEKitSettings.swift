@@ -88,7 +88,7 @@ struct ADESettingsPageIntro: View {
 }
 
 extension ADESettingsPage {
-  /// One of Settings' pages, under its sidebar title and description.
+  /// One of Settings' pages, under its compact inline title.
   init(
     route: SettingsRoute,
     scrollToId: String? = nil,
@@ -99,7 +99,7 @@ extension ADESettingsPage {
   ) {
     self.init(
       title: route.title,
-      subtitle: route.subtitle,
+      subtitle: nil,
       scrollToId: scrollToId,
       onScrolled: onScrolled,
       maxWidth: maxWidth,

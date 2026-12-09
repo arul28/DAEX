@@ -325,6 +325,7 @@ struct ConnectionSettingsView: View {
       case .account: return !headerShows
       case .agents: return false
       case .passwords: return account.isSignedIn
+      case .projects: return account.isSignedIn
       default: return route.group != .projects || syncService.activeProject != nil
       }
     }
@@ -366,6 +367,9 @@ struct ConnectionSettingsView: View {
     case .passwords:
       let count = vault.items.count
       return count > 0 ? "\(count)" : nil
+    case .projects:
+      let count = AccountProjectStore.shared.liveProjects.count
+      return count > 0 ? "\(count)" : nil
     case .adeCloud:
       // The plan only once the account has been read; the row never waits on it.
       guard let cloudAccount = cloudStore.account else { return nil }
@@ -392,6 +396,8 @@ struct ConnectionSettingsView: View {
       if syncService.cloudSettingsOffered {
         CloudSettingsPage(syncService: syncService)
       }
+    case .projects:
+      SettingsProjectsPage()
     case .notifications:
       ADESettingsPage(route: .notifications) {
         SettingsPushDeliverySection(
@@ -464,10 +470,11 @@ struct ConnectionSettingsView: View {
   }
 
   /// Advanced: how the phone reaches its machine, why a notification did or
-  /// did not arrive, and this phone's build and ids.
+  /// did not arrive, live host diagnostics, and this phone's build and ids.
   private var advancedPage: some View {
     ADESettingsPage(route: .advanced) {
       SettingsDiagnosticsSection(snapshot: presentationModel.diagnosticsSnapshot, content: .connection)
+      SettingsHostDiagnosticsSection(syncService: syncService)
       ADESettingsSection("Notifications", symbol: "bell.badge", tint: .red) {
         ADESettingsRows {
           ADESettingsLink(title: "Delivery diagnostics", symbol: "stethoscope") {
@@ -981,4 +988,145 @@ func settingsMachineRowErrorsRetiring<Failure>(
   var remaining = existing
   remaining.removeValue(forKey: attachedEntryId)
   return remaining
+}
+
+// MARK: - Settings › Projects
+
+/// Synced account projects and where their checkouts live across computers.
+/// Tapping a project opens `ProjectLocationScreen` to inspect folders, clone
+/// onto another machine, or change the main checkout used for new lanes.
+private struct SettingsProjectsPage: View {
+  @ObservedObject private var store = AccountProjectStore.shared
+  @ObservedObject private var account = AccountService.shared
+
+  private var projects: [AccountProject] {
+    store.liveProjects.sorted { lhs, rhs in
+      lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+    }
+  }
+
+  var body: some View {
+    ADESettingsPage(route: .projects) {
+      if account.phase != .signedIn {
+        ADESettingsNotice(message: "Sign in to manage projects across your computers.", tone: .neutral)
+      } else if projects.isEmpty {
+        ADESettingsNotice(message: "No synced projects yet. Open a repository in \(Brand.name) on a computer to sync it.", tone: .neutral)
+      } else {
+        ADESettingsSection("Synced repositories", symbol: "folder", tint: .teal) {
+          ADESettingsRows {
+            ForEach(projects) { project in
+              NavigationLink {
+                ProjectLocationScreen(projectId: project.id)
+              } label: {
+                let machineCount = Set(project.copies.map(\.machineKey)).count
+                let subtitle = "\(project.owner)/\(project.name) · \(machineCount == 1 ? "1 computer" : "\(machineCount) computers")"
+                ADESettingsRow(
+                  title: project.name,
+                  hint: subtitle,
+                  symbol: "folder",
+                  tint: .teal
+                ) {
+                  ADESettingsChevron()
+                }
+              }
+              .buttonStyle(ADEKitRowButtonStyle())
+            }
+          }
+        }
+      }
+    }
+    .refreshable { await store.refresh() }
+    .task(id: account.phase == .signedIn) {
+      if account.phase == .signedIn && store.liveProjects.isEmpty {
+        await store.refresh()
+      }
+    }
+  }
+}
+
+// MARK: - Advanced › Live host diagnostics
+
+private struct SettingsHostDiagnosticsSection: View {
+  let syncService: SyncService
+  @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
+  @State private var budget: SettingsGitHubBudget?
+  @State private var searchIndex: SettingsSearchIndexStatus?
+  @State private var proxyStatus: SettingsProxyStatus?
+  @State private var loaded = false
+
+  private var connected: Bool { syncService.connectionState == .connected }
+
+  var body: some View {
+    if connected {
+      ADESettingsSection("Host diagnostics", symbol: "waveform.path.ecg", tint: .violet) {
+        ADESettingsRows {
+          if let budget {
+            ADESettingsValueRow(
+              title: "GitHub API budget",
+              value: budgetLabel(budget)
+            )
+          }
+          if let searchIndex {
+            ADESettingsValueRow(
+              title: "Search index",
+              value: searchLabel(searchIndex)
+            )
+          }
+          if let proxyStatus {
+            ADESettingsValueRow(
+              title: "Subscription proxy",
+              value: proxyLabel(proxyStatus)
+            )
+          }
+          if !loaded {
+            ADESettingsLoadingRow(title: "Checking \(syncService.machineDisplayName)…")
+          } else if budget == nil && searchIndex == nil && proxyStatus == nil {
+            ADESettingsRow("No diagnostics reported", hint: "\(syncService.machineDisplayName) did not report extra runtime diagnostics.")
+          }
+        }
+      }
+      .task(id: "\(connected):\(syncService.activeProjectId ?? "-")") {
+        await loadDiagnostics()
+      }
+    }
+  }
+
+  private func loadDiagnostics() async {
+    loaded = false
+    async let b: SettingsGitHubBudget? = syncService.supportsRemoteAction("github.getRequestBudget")
+      ? (try? await syncService.fetchGitHubRequestBudget()) : nil
+    async let s: SettingsSearchIndexStatus? = syncService.supportsRemoteAction("search.indexStatus")
+      ? (try? await syncService.fetchSearchIndexStatus()) : nil
+    async let p: SettingsProxyStatus? = syncService.supportsRemoteAction("proxy.status")
+      ? (try? await syncService.fetchProxyStatus()) : nil
+    budget = await b
+    searchIndex = await s
+    proxyStatus = await p
+    loaded = true
+  }
+
+  private func budgetLabel(_ b: SettingsGitHubBudget) -> String {
+    if let failure = b.failureKind, !failure.isEmpty {
+      return failure.replacingOccurrences(of: "_", with: " ").capitalized
+    }
+    if b.pausedUntil != nil { return "Cooling down" }
+    return "Healthy"
+  }
+
+  private func searchLabel(_ s: SettingsSearchIndexStatus) -> String {
+    let docs = s.docCount ?? 0
+    if s.ready != true { return "Indexing" }
+    if let pending = s.pendingSources, pending > 0 {
+      return "\(docs) docs · \(pending) queued"
+    }
+    return "\(docs) docs · Ready"
+  }
+
+  private func proxyLabel(_ p: SettingsProxyStatus) -> String {
+    if p.running == true {
+      if let port = p.port { return "Running (:\(port))" }
+      return "Running"
+    }
+    return p.installed == true ? "Stopped" : "Not installed"
+  }
 }
