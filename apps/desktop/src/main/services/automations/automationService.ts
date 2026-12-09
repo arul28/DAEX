@@ -3840,7 +3840,10 @@ export function createAutomationService({
     action: AutomationAction,
     trigger: TriggerContext,
     runId: string,
-    preResolvedInstanceId?: string | null,
+    preResolvedInstance?: {
+      instanceId: string | null;
+      balanceResult?: Parameters<NonNullable<NonNullable<typeof agentChatServiceRef>["recordCommittedSessionAccount"]>>[3];
+    } | null,
   ): Promise<AutomationActionOutcome> => {
     const raw = (action.condition ?? "").trim();
     if (raw === "false") return { status: "skipped", output: "Condition evaluated false." };
@@ -4127,7 +4130,9 @@ export function createAutomationService({
         ?? rule.execution?.session?.reasoningEffort
         ?? rule.modelConfig?.thinkingLevel
         ?? null;
-      const legacyInstanceId = preResolvedInstanceId?.trim() || pickAutomationLaunchInstance(resolvedChat.provider, modelId);
+      const pickedLegacy = preResolvedInstance
+        ?? pickAutomationLaunchAccount(resolvedChat.provider, modelId);
+      const legacyInstanceId = pickedLegacy.instanceId;
       try {
         const session = await agentChatServiceRef.createSession({
           laneId,
@@ -4148,7 +4153,12 @@ export function createAutomationService({
           automationRunId: runId,
         });
         if (legacyInstanceId) {
-          agentChatServiceRef.recordCommittedSessionAccount?.(resolvedChat.provider, legacyInstanceId, modelId);
+          agentChatServiceRef.recordCommittedSessionAccount?.(
+            resolvedChat.provider,
+            legacyInstanceId,
+            modelId,
+            pickedLegacy.balanceResult,
+          );
         }
         updateRun(runId, { chat_session_id: session.id });
         recordRunOrigin(rule.id, { sessionId: session.id });
@@ -4217,12 +4227,26 @@ export function createAutomationService({
     return { status: "skipped", output: `Unknown action type '${action.type}'` };
   };
 
-  const pickAutomationLaunchInstance = (provider: string, modelId?: string | null): string | null => {
+  type AutomationAccountPick = {
+    instanceId: string | null;
+    balanceResult?: Parameters<NonNullable<NonNullable<typeof agentChatServiceRef>["recordCommittedSessionAccount"]>>[3];
+  };
+
+  const pickAutomationLaunchAccount = (provider: string, modelId?: string | null): AutomationAccountPick => {
     try {
       // Non-committing peek so preflight quota checks never mutate smart-balance load counters.
-      return agentChatServiceRef?.peekNewSessionAccount?.(provider, modelId ?? null)?.trim() || null;
+      if (agentChatServiceRef?.peekNewSessionAccountPick) {
+        const picked = agentChatServiceRef.peekNewSessionAccountPick(provider, modelId ?? null);
+        return {
+          instanceId: picked.instanceId?.trim() || null,
+          balanceResult: picked.balanceResult,
+        };
+      }
+      return {
+        instanceId: agentChatServiceRef?.peekNewSessionAccount?.(provider, modelId ?? null)?.trim() || null,
+      };
     } catch {
-      return null;
+      return { instanceId: null };
     }
   };
 
@@ -4231,8 +4255,8 @@ export function createAutomationService({
     rule: AutomationRule,
     actions: AutomationAction[],
     trigger: TriggerContext,
-  ): { refusal: string | null; instanceByAction: Map<number, string> } => {
-    const instanceByAction = new Map<number, string>();
+  ): { refusal: string | null; instanceByAction: Map<number, AutomationAccountPick> } => {
+    const instanceByAction = new Map<number, AutomationAccountPick>();
     for (let index = 0; index < actions.length; index += 1) {
       const action = actions[index]!;
       let provider: string | null = null;
@@ -4252,9 +4276,9 @@ export function createAutomationService({
         // An unknown model fails in its own step with its own message.
         provider = null;
       }
-      const instanceId = provider ? pickAutomationLaunchInstance(provider, targetModelId) : null;
-      if (instanceId) instanceByAction.set(index, instanceId);
-      const refusal = provider ? weeklyQuotaRefusal(provider, trigger, instanceId) : null;
+      const picked = provider ? pickAutomationLaunchAccount(provider, targetModelId) : { instanceId: null };
+      if (picked.instanceId) instanceByAction.set(index, picked);
+      const refusal = provider ? weeklyQuotaRefusal(provider, trigger, picked.instanceId) : null;
       if (refusal) return { refusal, instanceByAction };
     }
     return { refusal: null, instanceByAction };
@@ -4264,7 +4288,11 @@ export function createAutomationService({
     rule: AutomationRule,
     trigger: TriggerContext,
     budget: RunBudgetReservation | null,
-    options?: { preFlightQuotaRefusal?: string | null; quotaChecked?: boolean; resolvedInstances?: Map<number, string> },
+    options?: {
+      preFlightQuotaRefusal?: string | null;
+      quotaChecked?: boolean;
+      resolvedInstances?: Map<number, AutomationAccountPick>;
+    },
   ): Promise<AutomationRun> => {
     const actions = rule.execution?.kind === "built-in"
       ? rule.execution.builtIn?.actions ?? []
@@ -4289,6 +4317,8 @@ export function createAutomationService({
     let heldForMovedChat = false;
     let heldByQuota = false;
     let completedActionBeforeOrAfterHold = false;
+    let executedAction = false;
+    let recordedEventSlot = false;
     try {
       // The weekly brake, before any step makes a lane or a chat: reuse the
       // preflight check when runRuleNow already evaluated it so smart-balance
@@ -4306,6 +4336,7 @@ export function createAutomationService({
       } else {
         // Consume an event-run slot only once pre-flight quota admission passes.
         recordEventRunSlot(rule, trigger);
+        recordedEventSlot = true;
       }
       // On ADE Cloud the run's lane comes first, alone on its own computer;
       // the steps after it (ADE actions) run here. No lane, no steps.
@@ -4327,6 +4358,13 @@ export function createAutomationService({
         // Quota holds must never execute agent steps even when marked `alwaysRun`,
         // while keeping non-agent `alwaysRun` cleanup/notification steps eligible.
         if (aborting && (action.alwaysRun !== true || (heldByQuota && isAgentStep))) continue;
+        // If a quota-held rule runs non-agent `alwaysRun` cleanup work, charge
+        // the event-run slot and run budget just like any executed run.
+        if (!recordedEventSlot) {
+          recordEventRunSlot(rule, trigger);
+          recordedEventSlot = true;
+        }
+        executedAction = true;
         const actionId = insertAction(run.id, index, action.type);
         let lastOutput: string | null = null;
         try {
@@ -4384,7 +4422,7 @@ export function createAutomationService({
       if (budget) {
         if (
           (heldForMovedChat && runStatus === "succeeded" && !completedActionBeforeOrAfterHold)
-          || (heldByQuota && !completedActionBeforeOrAfterHold)
+          || (heldByQuota && !executedAction)
         ) {
           // A step was held (moved chat or weekly-quota brake) before any step
           // ran: return the attempt to `maxRuns` so a one-shot rule is not retired
@@ -4740,7 +4778,7 @@ export function createAutomationService({
     trigger: TriggerContext;
     existingRunId?: string | null;
     budget: RunBudgetReservation;
-    launchInstanceId?: string | null;
+    launchAccountPick?: AutomationAccountPick | null;
   }): Promise<AutomationRun> => {
     let succeeded = false;
     let preFlightHeld = false;
@@ -4766,7 +4804,7 @@ export function createAutomationService({
     rule: AutomationRule;
     trigger: TriggerContext;
     existingRunId?: string | null;
-    launchInstanceId?: string | null;
+    launchAccountPick?: AutomationAccountPick | null;
   }): Promise<AutomationRun> => {
     const hooks = args.trigger.linearAgent ? linearAgentHooksRef : null;
     if (!hooks) return await runAgentSessionDispatchInner(args, null);
@@ -4834,7 +4872,7 @@ export function createAutomationService({
       rule: AutomationRule;
       trigger: TriggerContext;
       existingRunId?: string | null;
-      launchInstanceId?: string | null;
+      launchAccountPick?: AutomationAccountPick | null;
     },
     hooks: AutomationLinearAgentHooks | null,
     reportRunId?: (runId: string) => void,
@@ -4862,9 +4900,10 @@ export function createAutomationService({
     const boundChatId = args.trigger.linearAgent ? null : args.rule.execution?.session?.chatSessionId?.trim() || null;
     const chatService = agentChatServiceRef;
     // Resolve the launch account once so quota admission and createSession use the same login.
-    const resolvedLaunchInstanceId = boundChatId
+    const resolvedLaunchAccount = boundChatId
       ? null
-      : (args.launchInstanceId?.trim() || pickAutomationLaunchInstance(resolvedChat.provider, modelId));
+      : (args.launchAccountPick?.instanceId ? args.launchAccountPick : pickAutomationLaunchAccount(resolvedChat.provider, modelId));
+    const resolvedLaunchInstanceId = resolvedLaunchAccount?.instanceId ?? null;
     // The spend cap (account-wide, `budgetCapService.checkSpendCap`): a cap
     // set to block automations stops the run, and the run's history says why;
     // the next run checks again. Returns the refusal, or null.
@@ -5125,7 +5164,12 @@ export function createAutomationService({
         automationRunId: run.id,
       });
       if (resolvedLaunchInstanceId) {
-        agentChatServiceRef.recordCommittedSessionAccount?.(resolvedChat.provider, resolvedLaunchInstanceId, modelId);
+        agentChatServiceRef.recordCommittedSessionAccount?.(
+          resolvedChat.provider,
+          resolvedLaunchInstanceId,
+          modelId,
+          resolvedLaunchAccount?.balanceResult,
+        );
       }
       sessionId = session.id;
       // The rule never hears this chat again (its turn end, its settle).
@@ -5421,7 +5465,7 @@ export function createAutomationService({
     // Evaluate pre-flight weekly quota BEFORE reserving a durable run budget so
     // an account-homed rule (whose synced run counter is monotonic) never
     // publishes a spent attempt when held on weekly quota.
-    let preResolvedLaunchInstanceId: string | null = null;
+    let preResolvedLaunchAccount: AutomationAccountPick | null = null;
     if (executionKind === "agent-session" && agentChatServiceRef) {
       let preProvider: string | null = null;
       let preLocal = false;
@@ -5435,18 +5479,18 @@ export function createAutomationService({
           const boundDescriptor = chatModel ? getModelDescriptorForPermissionMode(chatModel) : undefined;
           preLocal = Boolean(boundDescriptor?.authTypes.length && boundDescriptor.authTypes.every((type) => type === "local"));
           preProvider = chat?.provider ?? resolvedChat?.provider ?? budgetProvider;
-          preResolvedLaunchInstanceId = chat?.instanceId?.trim() || null;
+          preResolvedLaunchAccount = { instanceId: chat?.instanceId?.trim() || null };
         } else {
           preLocal = Boolean(modelDescriptor?.authTypes.length && modelDescriptor.authTypes.every((type) => type === "local"));
           preProvider = resolvedChat?.provider ?? budgetProvider;
-          preResolvedLaunchInstanceId = preProvider ? pickAutomationLaunchInstance(preProvider, modelId) : null;
+          preResolvedLaunchAccount = preProvider ? pickAutomationLaunchAccount(preProvider, modelId) : null;
         }
       } catch {
         // Model or chat lookup failures surface through the normal dispatch path.
         preProvider = null;
       }
       if (preProvider && !preLocal) {
-        const refusal = weeklyQuotaRefusal(preProvider, trigger, preResolvedLaunchInstanceId);
+        const refusal = weeklyQuotaRefusal(preProvider, trigger, preResolvedLaunchAccount?.instanceId ?? null);
         if (refusal) {
           const heldRun = insertRun({
             rule,
@@ -5472,7 +5516,8 @@ export function createAutomationService({
         }
       }
     }
-    let preResolvedLegacyInstances: Map<number, string> | undefined;
+    let preResolvedLegacyInstances: Map<number, AutomationAccountPick> | undefined;
+    let preFlightLegacyQuotaRefusal: string | null = null;
     if (executionKind === "built-in") {
       const actions = rule.execution?.kind === "built-in"
         ? rule.execution.builtIn?.actions ?? []
@@ -5480,10 +5525,17 @@ export function createAutomationService({
       const legacyQuota = legacyRuleQuotaRefusal(rule, actions, trigger);
       preResolvedLegacyInstances = legacyQuota.instanceByAction;
       if (legacyQuota.refusal) {
-        // Route through runLegacyRule without reserving a durable budget so
-        // account-homed maxRuns rules never publish a spent attempt while
-        // non-agent `alwaysRun` cleanup/notification steps still execute.
-        return await runLegacyRule(rule, trigger, null, { preFlightQuotaRefusal: legacyQuota.refusal });
+        const hasNonAgentAlwaysRun = actions.some(
+          (action) => action.alwaysRun === true && action.type !== "agent-session" && action.type !== "handoff",
+        );
+        if (!hasNonAgentAlwaysRun) {
+          // Pure quota hold with no cleanup work to run: keep holds uncharged so
+          // account-homed maxRuns rules never publish a spent attempt.
+          return await runLegacyRule(rule, trigger, null, { preFlightQuotaRefusal: legacyQuota.refusal });
+        }
+        // Non-agent `alwaysRun` cleanup work will execute: proceed through normal
+        // budget admission, run-footprint creation, and event-slot accounting.
+        preFlightLegacyQuotaRefusal = legacyQuota.refusal;
       }
     }
     const budget = reserveRunBudget(rule);
@@ -5506,10 +5558,11 @@ export function createAutomationService({
     const footprint = openRunFootprint(rule, trigger);
     try {
       if (executionKind === "agent-session") {
-        return await dispatchAgentSessionRun({ rule, trigger, budget, launchInstanceId: preResolvedLaunchInstanceId });
+        return await dispatchAgentSessionRun({ rule, trigger, budget, launchAccountPick: preResolvedLaunchAccount });
       }
       if (executionKind === "built-in") {
         return await runLegacyRule(rule, trigger, budget, {
+          ...(preFlightLegacyQuotaRefusal ? { preFlightQuotaRefusal: preFlightLegacyQuotaRefusal } : {}),
           quotaChecked: true,
           resolvedInstances: preResolvedLegacyInstances,
         });

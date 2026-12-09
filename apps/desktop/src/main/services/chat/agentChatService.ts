@@ -656,6 +656,7 @@ import {
   resolveLaunchBrain,
   type HarnessPresetLaunchPlan,
 } from "./harnessPresetLaunch";
+import { readProxySubscriptionLoginSelection } from "./harnessPresetProxyConnection";
 import { prepareHarnessLaunch } from "./harnessLaunchPrepare";
 import {
   ADE_FREE_MODELS_PARENT_MESSAGE_REFUSED,
@@ -13860,7 +13861,12 @@ export type ChatAccountUsage = {
   /** Preview the upcoming account without placing a chat on it. */
   peekBalancedInstance: (provider: "claude" | "codex", modelId?: string | null) => AccountBalanceResult | null;
   /** Records a smart-balance assignment once a preflight-peeked launch is accepted. */
-  commitBalancedAssignment?: (provider: "claude" | "codex", instanceId: string, modelId?: string | null) => void;
+  commitBalancedAssignment?: (
+    provider: "claude" | "codex",
+    instanceId: string,
+    modelId?: string | null,
+    pickResult?: AccountBalanceResult | null,
+  ) => void;
   /** Measured burn and open-chat reservations, for the usage-limit rescue. */
   getAccountBalanceLoad: (provider: "claude" | "codex") => ReadonlyMap<string, AccountBalanceLoad>;
 };
@@ -15248,32 +15254,42 @@ export function createAgentChatService(args: {
     }
   };
 
-  /** Non-committing model-aware account peek for preflight quota checks (never mutates smart-balance load counters). */
-  const peekNewSessionAccount = (
+  /** Non-committing model-aware account peek carrying the picker's result so commit preserves balance diagnostics. */
+  const peekNewSessionAccountPick = (
     provider: string,
     modelId?: string | null,
-  ): string | undefined => {
+  ): { instanceId: string | undefined; balanceResult: AccountBalanceResult | null } => {
     if (provider === "claude" || provider === "codex") {
       const accountUsage = getAccountUsage();
       if (accountUsage) {
         const peeked = accountUsage.peekBalancedInstance(provider, modelId);
         if (peeked && peeked.skip !== "one_account" && peeked.instanceId) {
-          return peeked.instanceId;
+          return { instanceId: peeked.instanceId, balanceResult: peeked };
+        }
+        if (peeked?.skip === "one_account") {
+          return { instanceId: currentDefaultInstanceId(provider), balanceResult: peeked };
         }
       }
     }
-    return currentDefaultInstanceId(provider);
+    return { instanceId: currentDefaultInstanceId(provider), balanceResult: null };
   };
+
+  /** Non-committing model-aware account peek for preflight quota checks (never mutates smart-balance load counters). */
+  const peekNewSessionAccount = (
+    provider: string,
+    modelId?: string | null,
+  ): string | undefined => peekNewSessionAccountPick(provider, modelId).instanceId;
 
   /** Records a smart-balance assignment once a preflight-peeked unpinned launch is accepted. */
   const recordCommittedSessionAccount = (
     provider: string,
     instanceId: string | null | undefined,
     modelId?: string | null,
+    pickResult?: AccountBalanceResult | null,
   ): void => {
     const trimmed = instanceId?.trim();
     if (!trimmed || (provider !== "claude" && provider !== "codex")) return;
-    getAccountUsage()?.commitBalancedAssignment?.(provider, trimmed, modelId);
+    getAccountUsage()?.commitBalancedAssignment?.(provider, trimmed, modelId, pickResult);
   };
 
   /** Whether a named provider instance exists on this machine (false only when confirmed stale/removed). */
@@ -15286,39 +15302,144 @@ export function createAgentChatService(args: {
     }
   };
 
+  /** Whether a caller-supplied API credential id resolves to a usable stored key on this machine. */
+  const hasUsableApiCredential = (provider: string, credentialId: string): boolean => {
+    const trimmed = credentialId.trim();
+    if (!trimmed) return false;
+    try {
+      const custom = provider === "opencode" ? decodeOpenCodeCustomCredentialId(trimmed) : null;
+      const storeProvider = custom?.providerId ?? credentialStoreProviderForHarness(provider);
+      const lookupId = custom?.credentialId ?? trimmed;
+      return Boolean(getApiCredentialSummary(storeProvider, lookupId));
+    } catch {
+      return false;
+    }
+  };
+
   /**
-   * Resolves the effective authentication source for a tracked CLI launch
-   * before quota admission: active presets and stored API credentials check
-   * their own source (never substituting a native account), while stale,
-   * deleted, or gated presets/credentials fall through to native CLI auth
-   * matching `agentChatCliLaunch.ts`.
+   * Resolves the subscription login the proxy will actually route through for
+   * a `subscription` preset: a proxy-signed-in login first, then the default
+   * lent login (`ade_default`), then any usable lent login, falling back to
+   * the provider's default local account before the proxy lends it. Never uses
+   * smart-balance's `balanceNext` because the proxy ignores smart balance.
    */
-  const resolveCliLaunchQuotaTarget = (args: {
+  const resolveSubscriptionPresetQuotaTarget = (
+    provider: Parameters<typeof readProxySubscriptionLoginSelection>[1],
+  ): {
+    checkQuota: boolean;
+    instanceId: string | null;
+    accountId?: string | null;
+    useBalanceNext: false;
+  } => {
+    const selection = readProxySubscriptionLoginSelection(resolveMachineAdeDir(), provider);
+    if (selection.kind === "borrowed") {
+      return { checkQuota: true, instanceId: selection.instanceId, useBalanceNext: false };
+    }
+    if (selection.kind === "proxy-signed-in") {
+      const email = selection.email?.toLowerCase() ?? null;
+      if (email) {
+        const accounts = getAccountUsage()?.getUsageSnapshot()?.accounts ?? [];
+        const matched = accounts.find(
+          (account) => account.provider === provider && account.email?.trim().toLowerCase() === email,
+        );
+        if (matched?.instanceId?.trim()) {
+          return { checkQuota: true, instanceId: matched.instanceId.trim(), useBalanceNext: false };
+        }
+        if (matched?.id?.trim()) {
+          return { checkQuota: true, instanceId: null, accountId: matched.id.trim(), useBalanceNext: false };
+        }
+        return { checkQuota: true, instanceId: null, accountId: `${provider}:${email}`, useBalanceNext: false };
+      }
+      return { checkQuota: true, instanceId: currentDefaultInstanceId(provider) ?? null, useBalanceNext: false };
+    }
+    return { checkQuota: true, instanceId: currentDefaultInstanceId(provider) ?? null, useBalanceNext: false };
+  };
+
+  type LaunchQuotaTarget = {
+    checkQuota: boolean;
+    provider: string;
+    modelId: string | null;
+    instanceId: string | null;
+    accountId?: string | null;
+    useBalanceNext?: boolean;
+    pinNativeInstanceId?: string;
+    pinNativeBalanceResult?: AccountBalanceResult | null;
+  };
+
+  /**
+   * Resolves the effective authentication source for a chat or tracked CLI
+   * launch before quota admission. Follows `resolveLaunchBrain` precedence:
+   * `presetId` wins over `credentialId`; active presets and stored keys check
+   * their own source, while stale, deleted, or gated presets fall through to
+   * native auth matching `agentChatCliLaunch.ts`.
+   */
+  const resolveLaunchQuotaTarget = (args: {
     provider: string;
     model?: string | null;
     instanceId?: string | null;
     presetId?: string | null;
     credentialId?: string | null;
-  }): {
-    checkQuota: boolean;
-    provider: string;
-    modelId: string | null;
-    instanceId: string | null;
-    pinNativeInstanceId?: string;
-  } => {
-    const presetGated = Boolean(cliPresetGateReason(args.provider));
-    const credentialId = args.credentialId?.trim() || "";
-    if (credentialId && !presetGated) {
-      let hasCredential = false;
-      try {
-        const custom = args.provider === "opencode" ? decodeOpenCodeCustomCredentialId(credentialId) : null;
-        const storeProvider = custom?.providerId ?? credentialStoreProviderForHarness(args.provider);
-        const lookupId = custom?.credentialId ?? credentialId;
-        hasCredential = Boolean(getApiCredentialSummary(storeProvider, lookupId));
-      } catch {
-        hasCredential = false;
+    forCli: boolean;
+  }): LaunchQuotaTarget => {
+    const presetGated = args.forCli && Boolean(cliPresetGateReason(args.provider));
+    const presetId = args.presetId?.trim() || "";
+    if (presetId) {
+      if (!presetGated) {
+        let target: ReturnType<typeof readPresetLaunchTarget> = null;
+        try {
+          target = readPresetLaunchTarget(presetId, resolveMachineAdeDir());
+        } catch {
+          target = null;
+        }
+        if (target) {
+          if (target.source.kind === "account") {
+            return {
+              checkQuota: true,
+              provider: target.source.provider,
+              modelId: target.model || args.model || null,
+              instanceId: target.source.instanceId?.trim() || null,
+              useBalanceNext: false,
+            };
+          }
+          if (target.source.kind === "subscription") {
+            return {
+              ...resolveSubscriptionPresetQuotaTarget(target.source.provider),
+              provider: target.source.provider,
+              modelId: target.model || args.model || null,
+            };
+          }
+          if (target.source.kind === "key") {
+            let keyExists = false;
+            try {
+              const storeProvider = target.source.provider?.trim() || credentialStoreProviderForHarness(target.harness);
+              keyExists = Boolean(getApiCredentialSummary(storeProvider, target.source.credentialId));
+            } catch {
+              keyExists = false;
+            }
+            if (keyExists) {
+              return {
+                checkQuota: false,
+                provider: args.provider,
+                modelId: target.model || args.model || null,
+                instanceId: null,
+              };
+            }
+            // Missing stored key: launcher drops the preset and falls back to native auth below.
+          } else {
+            // OpenCode external source does not draw from native subscription weekly quota.
+            return {
+              checkQuota: false,
+              provider: args.provider,
+              modelId: target.model || args.model || null,
+              instanceId: null,
+            };
+          }
+        }
       }
-      if (hasCredential) {
+      // `resolveLaunchBrain` never falls through from a supplied `presetId` to `credentialId`.
+    } else {
+      const credentialId = args.credentialId?.trim() || "";
+      if (credentialId && !presetGated && hasUsableApiCredential(args.provider, credentialId)) {
         return {
           checkQuota: false,
           provider: args.provider,
@@ -15327,70 +15448,28 @@ export function createAgentChatService(args: {
         };
       }
     }
-    const presetId = args.presetId?.trim() || "";
-    if (presetId && !presetGated) {
-      let target: ReturnType<typeof readPresetLaunchTarget> = null;
-      try {
-        target = readPresetLaunchTarget(presetId, resolveMachineAdeDir());
-      } catch {
-        target = null;
-      }
-      if (target) {
-        if (target.source.kind === "account") {
-          return {
-            checkQuota: true,
-            provider: target.source.provider,
-            modelId: target.model || args.model || null,
-            instanceId: target.source.instanceId?.trim() || null,
-          };
-        }
-        if (target.source.kind === "subscription") {
-          return {
-            checkQuota: true,
-            provider: target.source.provider,
-            modelId: target.model || args.model || null,
-            instanceId: null,
-          };
-        }
-        if (target.source.kind === "key") {
-          let keyExists = false;
-          try {
-            const storeProvider = target.source.provider?.trim() || credentialStoreProviderForHarness(target.harness);
-            keyExists = Boolean(getApiCredentialSummary(storeProvider, target.source.credentialId));
-          } catch {
-            keyExists = false;
-          }
-          if (keyExists) {
-            return {
-              checkQuota: false,
-              provider: args.provider,
-              modelId: target.model || args.model || null,
-              instanceId: null,
-            };
-          }
-          // Missing stored key: CLI launcher drops the preset and falls back to native auth below.
-        } else {
-          // OpenCode external source does not draw from native subscription weekly quota.
-          return {
-            checkQuota: false,
-            provider: args.provider,
-            modelId: target.model || args.model || null,
-            instanceId: null,
-          };
-        }
-      }
-      // Deleted, unreadable, or gated preset: CLI launcher falls back to native auth below.
-    }
     const explicit = args.instanceId?.trim() || "";
-    const resolved = explicit || peekNewSessionAccount(args.provider, args.model ?? null)?.trim() || "";
+    const peeked = explicit ? null : peekNewSessionAccountPick(args.provider, args.model ?? null);
+    const resolved = explicit || peeked?.instanceId?.trim() || "";
     return {
       checkQuota: true,
       provider: args.provider,
       modelId: args.model ?? null,
       instanceId: resolved || null,
-      ...(!explicit && resolved ? { pinNativeInstanceId: resolved } : {}),
+      useBalanceNext: true,
+      ...(!explicit && resolved
+        ? { pinNativeInstanceId: resolved, pinNativeBalanceResult: peeked?.balanceResult ?? null }
+        : {}),
     };
   };
+
+  const resolveCliLaunchQuotaTarget = (args: {
+    provider: string;
+    model?: string | null;
+    instanceId?: string | null;
+    presetId?: string | null;
+    credentialId?: string | null;
+  }): LaunchQuotaTarget => resolveLaunchQuotaTarget({ ...args, forCli: true });
 
   /**
    * The account a new session runs on when its caller names none: smart
@@ -60537,6 +60616,12 @@ export function createAgentChatService(args: {
       }, { trustedSpawnCompletion: true });
     } catch (error) {
       ctoHeldChildReportFlushing.delete(ctoSessionId);
+      if (!isChatBusyForWake(ctoSessionId) && checkSessionWeeklyQuotaGuard(ctoSessionId)?.block) {
+        // Weekly quota blocked a fallback new turn; keep the reports held
+        // without spending a failure retry and check again later.
+        scheduleHeldCtoChildReportFlush(ctoSessionId, 15 * 60_000);
+        return;
+      }
       const attempts = (ctoHeldChildReportRetryCount.get(ctoSessionId) ?? 0) + 1;
       logger.warn("agent_chat.cto_held_child_reports_flush_failed", {
         sessionId: ctoSessionId,
@@ -62429,18 +62514,30 @@ export function createAgentChatService(args: {
       : draftWarmupAccount?.provider === effectiveProvider && draftWarmupAccount.instanceId
         ? draftWarmupAccount.instanceId
         : pickNewSessionAccount(effectiveProvider, normalizedModel, "chat.account_balance_pick");
-    if (spawnQuotaCallerId) {
-      assertAgentSpawnQuota(spawnQuotaCallerId, {
-        provider: effectiveProvider,
-        modelId: resolvedModelId,
-        instanceId: selectedInstanceId,
-      });
-    } else if (enforceUnattendedQuota) {
-      assertUnattendedSpawnQuotaForTarget("remote-cto", {
-        provider: effectiveProvider,
-        modelId: resolvedModelId,
-        instanceId: selectedInstanceId,
-      });
+    if (spawnQuotaCallerId || enforceUnattendedQuota) {
+      const createQuotaTarget = (trimmedPresetId || requestedCredentialId?.trim())
+        ? resolveLaunchQuotaTarget({
+            provider: effectiveProvider,
+            model: resolvedModelId ?? normalizedModel,
+            instanceId: selectedInstanceId ?? null,
+            presetId: trimmedPresetId || null,
+            credentialId: requestedCredentialId?.trim() || null,
+            forCli: false,
+          })
+        : {
+            checkQuota: true,
+            provider: effectiveProvider,
+            modelId: resolvedModelId,
+            instanceId: selectedInstanceId ?? null,
+            useBalanceNext: true,
+          };
+      if (createQuotaTarget.checkQuota) {
+        if (spawnQuotaCallerId) {
+          assertAgentSpawnQuota(spawnQuotaCallerId, createQuotaTarget);
+        } else if (enforceUnattendedQuota) {
+          assertUnattendedSpawnQuotaForTarget("remote-cto", createQuotaTarget);
+        }
+      }
     }
 
     /* A Custom provider's thinking level is part of the preset, and the preset
@@ -63134,7 +63231,13 @@ export function createAgentChatService(args: {
    */
   const assertUnattendedSpawnQuotaForTarget = (
     callerLabel: string,
-    target: { provider?: string | null; modelId?: string | null; instanceId?: string | null },
+    target: {
+      provider?: string | null;
+      modelId?: string | null;
+      instanceId?: string | null;
+      accountId?: string | null;
+      useBalanceNext?: boolean;
+    },
     fallbackProvider?: string | null,
     nowMs = Date.now(),
   ): void => {
@@ -63144,7 +63247,9 @@ export function createAgentChatService(args: {
       || (targetDescriptor ? resolveProviderGroupForModel(targetDescriptor) : "")
       || fallbackProvider
       || "";
+    const targetAccountId = target?.accountId?.trim() || "";
     const targetInstanceId = target?.instanceId?.trim() || "";
+    const allowBalanceNext = target?.useBalanceNext !== false;
     const defaultInstanceId = targetProvider ? (currentDefaultInstanceId(targetProvider) ?? null) : null;
     let instanceExists: boolean | null = null;
     if (targetInstanceId && targetProvider && isProviderInstanceProvider(targetProvider)) {
@@ -63159,9 +63264,11 @@ export function createAgentChatService(args: {
     try {
       quotaGuard = evaluateAccountWeeklyQuotaGuard(usage.getUsageSnapshot(), {
         provider: targetProvider,
-        ...(targetInstanceId
-          ? { instanceId: targetInstanceId, defaultInstanceId, instanceExists }
-          : { useBalanceNext: true, defaultInstanceId, ...(defaultInstanceId ? {} : { pick: "emptiest" as const }) }),
+        ...(targetAccountId
+          ? { accountId: targetAccountId }
+          : targetInstanceId
+            ? { instanceId: targetInstanceId, defaultInstanceId, instanceExists }
+            : { useBalanceNext: allowBalanceNext, defaultInstanceId, ...(defaultInstanceId ? {} : { pick: "emptiest" as const }) }),
       }, { nowMs });
     } catch (error) {
       logger.warn("agent_chat.agent_spawn_quota_check_failed", {
@@ -63189,7 +63296,13 @@ export function createAgentChatService(args: {
 
   const assertAgentSpawnQuota = (
     callerSessionId: string,
-    target?: { provider?: string | null; modelId?: string | null; instanceId?: string | null },
+    target?: {
+      provider?: string | null;
+      modelId?: string | null;
+      instanceId?: string | null;
+      accountId?: string | null;
+      useBalanceNext?: boolean;
+    },
     nowMs = Date.now(),
   ): void => {
     const caller = managedSessions.get(callerSessionId);
@@ -63205,7 +63318,13 @@ export function createAgentChatService(args: {
   const reserveAgentSpawn = (
     callerSessionId: string,
     options?: {
-      target?: { provider?: string | null; modelId?: string | null; instanceId?: string | null };
+      target?: {
+        provider?: string | null;
+        modelId?: string | null;
+        instanceId?: string | null;
+        accountId?: string | null;
+        useBalanceNext?: boolean;
+      };
       checkQuota?: boolean;
     },
   ): { commit: () => void; release: () => void } => {
@@ -80526,6 +80645,15 @@ export function createAgentChatService(args: {
         return { steerId, queued: false };
       }
       if (!managed.session.threadId || !runtime.activeTurnId) {
+        if (
+          metadata?.hostContinuation?.reason === "cto_child_report"
+          && checkSessionWeeklyQuotaGuard(sessionId)?.block
+        ) {
+          settleAfterDeadDrop();
+          throw new ScheduledWakeRetryableRefusalError(
+            "Deferred CTO child report because this chat's provider account is at the weekly quota floor.",
+          );
+        }
         await sendAsNewTurn(preparedSteer);
         return { steerId, queued: false };
       }
@@ -89548,6 +89676,7 @@ export function createAgentChatService(args: {
       personAskedThisTurn: () => managedSessions.get(id)?.turnPersonTyped === true,
       resolveDefaultProviderInstanceId: (provider) => currentDefaultInstanceId(provider) ?? null,
       providerInstanceExists,
+      hasUsableApiCredential,
     };
   };
 
@@ -102049,12 +102178,16 @@ ${schedule.prompt}`
       pickNewSessionAccount(provider, modelId, "cli.account_balance_pick"),
     /** Non-committing account peek for preflight quota checks (never mutates smart-balance state). */
     peekNewSessionAccount,
+    /** Non-committing account peek carrying the smart-balance result for diagnostic preservation on commit. */
+    peekNewSessionAccountPick,
     /** Records a smart-balance assignment once a preflight-peeked launch is accepted. */
     recordCommittedSessionAccount,
     /** Resolves this machine's configured default provider instance id, or null. */
     resolveDefaultProviderInstanceId: (provider: string) => currentDefaultInstanceId(provider) ?? null,
     /** Checks whether an explicit provider instance id still exists on this machine. */
     providerInstanceExists,
+    /** Checks whether a caller-supplied API credential id resolves to a usable stored key on this machine. */
+    hasUsableApiCredential,
     /** Resolves the effective auth/quota target for a tracked CLI launch without mutating smart balance. */
     resolveCliLaunchQuotaTarget,
     suggestLaneNameFromPrompt,

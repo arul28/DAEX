@@ -155,6 +155,8 @@ export type CtoSpawnRequest = {
   defaultInstanceId?: string | null;
   /** Whether `instanceId` exists on this machine; prevents valid accounts with no quota reading from inheriting the default's block. */
   instanceExists?: boolean | null;
+  /** True when the launch uses a valid stored API credential rather than a native subscription login (still enforces concurrency, burst, and 24h caps). */
+  skipQuotaCheck?: boolean;
   /** Resolved local destination lane (`spawnChat`), so a worker taking over an already-counted bare lane is neither double-counted nor rejected as a twin. */
   targetLaneId?: string | null;
   /** A read-only helper on the CTO's own lane: no new worktree. */
@@ -380,9 +382,10 @@ export function evaluateCtoSpawn(args: {
       return refuse("autonomous_daily_limit", `You started ${today} chats or lanes on your own in the last 24 hours (limit ${MAX_AUTONOMOUS_SPAWNS_24H}).`);
     }
     // 5. Quota headroom (canonical active long-window reader). Only evaluated
-    //    against this machine's usage snapshot for local spawns: a remote
-    //    machine or cloud launch uses its own account and enforces its own brake.
-    if (request.tool === "spawnChat" && !request.remote && request.provider) {
+    //    against this machine's usage snapshot for native-account local spawns:
+    //    key-backed launches do not spend subscription quota, and a remote
+    //    machine or cloud launch enforces its own brake.
+    if (request.tool === "spawnChat" && !request.remote && !request.skipQuotaCheck && request.provider) {
       const window = readAccountLongWindowQuota(
         facts.usage,
         {

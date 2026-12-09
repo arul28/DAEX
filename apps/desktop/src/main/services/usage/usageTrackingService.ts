@@ -5816,16 +5816,52 @@ export function createUsageTrackingService({
     return balancedPick(provider, quotaForPicking(lastSnapshot), firstTurnFiveHourBurnForModel(modelId));
   }
 
+  function applyBalancedPickDiagnostics(
+    provider: ProviderInstanceProvider,
+    result: AccountBalanceResult | null,
+  ): void {
+    if (result?.skip === "no_usage_data") {
+      logger.warn("usage.account_balance_skipped", { provider, ...result });
+      setBalancePickIssue(provider, {
+        provider,
+        kind: "no_usage_data",
+        title: `${providerTitle(provider)} balance has no usage data`,
+        detail: `The last new ${providerTitle(provider)} chat stayed on the default account because ${BRAND.NAME} has no quota readings for your accounts. Open the Usage panel and refresh it.`,
+        at: nowIso(),
+      });
+      return;
+    }
+    if (result?.skip) logger.info("usage.account_balance_skipped", { provider, ...result });
+    setBalancePickIssue(provider, null);
+  }
+
   /** Records a smart-balance assignment once a preflight-peeked launch is accepted. */
   function commitBalancedAssignment(
     provider: ProviderInstanceProvider,
     instanceId: string,
     modelId?: string | null,
+    pickResult?: AccountBalanceResult | null,
   ): void {
     try {
+      if (!providerInstanceStore.getProviderSettings(provider).smartBalance) return;
+      const effectivePick = pickResult !== undefined
+        ? pickResult
+        : balancedPick(provider, quotaForPicking(lastSnapshot), firstTurnFiveHourBurnForModel(modelId));
+      if (!effectivePick) return;
+      if (effectivePick.skip === "one_account") {
+        setBalancePickIssue(provider, null);
+        publishBalanceIndicators();
+        return;
+      }
       const instances = providerInstanceStore.list(provider);
-      if (instances.length <= 1 || !instances.some((entry) => entry.id === instanceId)) return;
+      if (instances.length <= 1) {
+        setBalancePickIssue(provider, null);
+        publishBalanceIndicators();
+        return;
+      }
+      if (!instances.some((entry) => entry.id === instanceId)) return;
       recordBalanceAssignment(instanceId, accountBalanceModelWeight(modelId));
+      applyBalancedPickDiagnostics(provider, effectivePick);
       publishBalanceIndicators();
     } catch {
       // ignore balance recording errors
@@ -7351,19 +7387,7 @@ export function createUsageTrackingService({
       // in one minute all read the same idle snapshot and choose one account.
       // Record before publishing so the preview it emits already includes it.
       recordBalanceAssignment(result.instanceId, accountBalanceModelWeight(modelId));
-      if (result.skip === "no_usage_data") {
-        logger.warn("usage.account_balance_skipped", { provider, ...result });
-        setBalancePickIssue(provider, {
-          provider,
-          kind: "no_usage_data",
-          title: `${providerTitle(provider)} balance has no usage data`,
-          detail: `The last new ${providerTitle(provider)} chat stayed on the default account because ${BRAND.NAME} has no quota readings for your accounts. Open the Usage panel and refresh it.`,
-          at: nowIso(),
-        });
-      } else {
-        if (result.skip) logger.info("usage.account_balance_skipped", { provider, ...result });
-        setBalancePickIssue(provider, null);
-      }
+      applyBalancedPickDiagnostics(provider, result);
       publishBalanceIndicators();
       return result;
     } catch (error) {

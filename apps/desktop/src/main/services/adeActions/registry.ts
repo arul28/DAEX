@@ -1265,6 +1265,8 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
               provider: quotaTarget.provider,
               modelId: quotaTarget.modelId,
               instanceId: quotaTarget.instanceId,
+              ...(quotaTarget.accountId ? { accountId: quotaTarget.accountId } : {}),
+              ...(quotaTarget.useBalanceNext !== undefined ? { useBalanceNext: quotaTarget.useBalanceNext } : {}),
             },
           })
         : null;
@@ -1281,7 +1283,12 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
           pickAccount: (provider, modelId) => agentChatService.pickNewCliSessionAccount(provider, modelId),
         });
         if (!args.instanceId?.trim() && quotaTarget?.pinNativeInstanceId) {
-          agentChatService.recordCommittedSessionAccount(args.provider, quotaTarget.pinNativeInstanceId, args.model ?? null);
+          agentChatService.recordCommittedSessionAccount(
+            args.provider,
+            quotaTarget.pinNativeInstanceId,
+            args.model ?? null,
+            quotaTarget.pinNativeBalanceResult,
+          );
         }
         reservation?.commit();
         return result;

@@ -450,6 +450,8 @@ export interface CtoOperatorToolDeps {
   resolveDefaultProviderInstanceId?: ((provider: string) => string | null) | null;
   /** Checks whether an explicit provider instance id still exists on this machine. */
   providerInstanceExists?: ((provider: string, instanceId: string) => boolean) | null;
+  /** Checks whether a caller-supplied API credential id resolves to a usable stored key on this machine. */
+  hasUsableApiCredential?: ((provider: string, credentialId: string) => boolean) | null;
 }
 
 /**
@@ -468,6 +470,7 @@ export type CtoScoutToolDeps = Pick<
   | "personAskedThisTurn"
   | "resolveDefaultProviderInstanceId"
   | "providerInstanceExists"
+  | "hasUsableApiCredential"
 >;
 
 /** What the scout tools need from the host (the chat service and the scouts registry). */
@@ -1080,7 +1083,7 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
   ): Promise<Record<string, unknown> | CtoSpawnRefusal> => {
     const guard = deps.spawnGuard;
     if (!guard) return await spawn({ unattended: false });
-    const facts = await spawnGuardFacts(request.tool === "spawnChat" && !request.remote);
+    const facts = await spawnGuardFacts(request.tool === "spawnChat" && !request.remote && !request.skipQuotaCheck);
     const reservation = guard.reserve
       ? guard.reserve({ ctoSessionId: deps.currentSessionId, request, facts })
       : null;
@@ -1471,9 +1474,30 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
         }
       }
       const isRemote = isCloud || Boolean(resolvedRemoteTarget);
+      const trimmedLaneId = laneId?.trim() || "";
+      const trimmedCredentialId = credentialId?.trim() || "";
+      const usesApiCredential = !isRemote && Boolean(trimmedCredentialId)
+        && Boolean(deps.hasUsableApiCredential?.(resolved.provider, trimmedCredentialId));
+      // Classify local read-only helpers from the resolved destination and
+      // execution lane — naming the current machine still routes locally and
+      // reuses the primary lane, so it must hit the helper cap too.
+      const reusesLocalPrimaryForPlan = !isRemote && permissionMode === "plan" && !trimmedLaneId;
+      let isPrimaryHelperTarget = !isRemote && permissionMode === "plan" && (
+        reusesLocalPrimaryForPlan || trimmedLaneId === deps.defaultLaneId
+      );
+      if (!isPrimaryHelperTarget && !isRemote && permissionMode === "plan" && trimmedLaneId) {
+        try {
+          const lanes = await deps.laneService.list({ includeArchived: false, includeStatus: false });
+          if (lanes.find((lane) => lane.id === trimmedLaneId)?.laneType === "primary") {
+            isPrimaryHelperTarget = true;
+          }
+        } catch {
+          // Best-effort primary lookup; defaultLaneId check already ran above.
+        }
+      }
       let resolvedDefaultInstanceId: string | null = null;
       let resolvedInstanceExists: boolean | null = null;
-      if (!isRemote && isProviderInstanceProvider(resolved.provider)) {
+      if (!isRemote && !usesApiCredential && isProviderInstanceProvider(resolved.provider)) {
         resolvedDefaultInstanceId = deps.resolveDefaultProviderInstanceId?.(resolved.provider)
           ?? defaultProviderInstanceId(resolved.provider);
         if (instanceId?.trim() && deps.providerInstanceExists) {
@@ -1488,14 +1512,18 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
         instanceId: instanceId ?? null,
         defaultInstanceId: resolvedDefaultInstanceId,
         instanceExists: resolvedInstanceExists,
-        targetLaneId: !isRemote ? (laneId?.trim() || null) : null,
+        skipQuotaCheck: usesApiCredential,
+        targetLaneId: !isRemote ? (trimmedLaneId || null) : null,
         // A read-only helper in the CTO's own workspace: no new worktree.
-        readOnlyHelper: !isRemote && isLocalReadOnlyHelper && (!laneId?.trim() || laneId.trim() === deps.defaultLaneId),
+        readOnlyHelper: isPrimaryHelperTarget,
         remote: isRemote,
       }, async ({ unattended }) => {
+        let createdLaneId: string | null = null;
+        let createdSessionId: string | null = null;
+        let createdSessionLaneId: string | null = null;
         try {
           if (isCloud) {
-            if (laneId?.trim()) throw new Error("machine \"cloud\" makes a new lane for the chat: leave out laneId.");
+            if (trimmedLaneId) throw new Error("machine \"cloud\" makes a new lane for the chat: leave out laneId.");
             if (instanceId || credentialId) throw new Error("instanceId and credentialId name this machine's accounts. Leave them out for machine \"cloud\".");
             const prompt = initialPrompt?.trim();
             if (!prompt) throw new Error("A chat on DAEX Cloud starts with its first message: pass initialPrompt.");
@@ -1535,7 +1563,7 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
           // primary lane rather than creating a new worktree).
           let executionLaneId: string;
           if (isProjectlessScout() && isLocalReadOnlyHelper) {
-            if (laneId?.trim() && laneId.trim() !== deps.defaultLaneId) {
+            if (trimmedLaneId && trimmedLaneId !== deps.defaultLaneId) {
               throw new Error(
                 "A read-only background helper for a scout without a project runs on your own workspace lane. "
                 + "Omit laneId, or pass project to run inside a repository.",
@@ -1560,17 +1588,20 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
                 checkBackMinutes,
               });
             }
-            executionLaneId = isLocalReadOnlyHelper && !laneId?.trim()
+            executionLaneId = reusesLocalPrimaryForPlan
               ? deps.defaultLaneId
               : await deps.resolveExecutionLane({
-                  requestedLaneId: laneId?.trim() || undefined,
+                  requestedLaneId: trimmedLaneId || undefined,
                   purpose: title?.trim() || "implementation chat",
                   freshLaneName: title?.trim() || "implementation chat",
                   freshLaneDescription: "Dedicated implementation lane launched from the CTO coordinator chat.",
                 });
+            if (!trimmedLaneId && !reusesLocalPrimaryForPlan) {
+              createdLaneId = executionLaneId;
+            }
             // The main checkout takes only a read-only helper; work that may edit goes to a lane of its own.
             // Without a laneId the resolver made a new lane, so only a named one needs the check.
-            if (laneId?.trim() && permissionMode !== "plan") {
+            if (trimmedLaneId && permissionMode !== "plan") {
               const lanes = await deps.laneService.list({ includeArchived: false, includeStatus: false });
               if (lanes.find((lane) => lane.id === executionLaneId)?.laneType === "primary") {
                 throw new Error(
@@ -1605,6 +1636,8 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
             surface: "work",
             sessionProfile: "workflow",
           });
+          createdSessionId = session.id;
+          createdSessionLaneId = session.laneId;
           if (title?.trim()) {
             await deps.updateChatSession({
               sessionId: session.id,
@@ -1643,12 +1676,17 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
               requestedPermissionMode: permissionMode,
               session,
               // Only a named lane can already hold work; a fresh lane is empty.
-              laneChats: laneId?.trim() ? await readOrReport(() => deps.listChats(session.laneId), []) : [],
+              laneChats: trimmedLaneId ? await readOrReport(() => deps.listChats(session.laneId), []) : [],
               newSessionId: session.id,
             })),
           };
         } catch (error) {
-          return { success: false, error: getErrorMessage(error) };
+          return {
+            success: false,
+            error: getErrorMessage(error),
+            ...(createdSessionId ? { sessionId: createdSessionId } : {}),
+            ...(createdSessionLaneId || createdLaneId ? { laneId: createdSessionLaneId ?? createdLaneId } : {}),
+          };
         }
       });
     },

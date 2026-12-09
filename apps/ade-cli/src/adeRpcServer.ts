@@ -6393,10 +6393,29 @@ async function callerLaneCreator(runtime: AdeRuntime, session: SessionState): Pr
  * Never applies to the person (`person`) or an unbound human terminal (`cli`).
  */
 const agentLaneCreateGuard = createAgentLaneCreateGuard();
-/** In-flight lane-create admission promises keyed by launchId so overlapping requests await the same admission decision. */
-const pendingLaunchLaneAdmissions = new Map<string, Promise<void>>();
-/** Launch ids that have passed lane admission and hold an active reservation until checkout settles. */
-const activeLaunchLaneAdmissions = new Set<string>();
+type LaunchLaneAdmissionScope = {
+  /** In-flight lane-create admission promises keyed by normalized launchId so overlapping agent requests await the same decision. */
+  pending: Map<string, Promise<void>>;
+  /** Normalized launch ids that passed lane admission and hold an active reservation until checkout settles. */
+  active: Set<string>;
+};
+/** Launch-lane admission state scoped per project runtime / launch service so multi-project brains never cross-contaminate launch ids. */
+const launchLaneAdmissionsByScope = new WeakMap<object, LaunchLaneAdmissionScope>();
+
+function launchLaneAdmissionsFor(runtime: AdeRuntime): LaunchLaneAdmissionScope {
+  const scopeKey: object = runtime.chatLaunchService ?? runtime;
+  let scope = launchLaneAdmissionsByScope.get(scopeKey);
+  if (!scope) {
+    scope = { pending: new Map(), active: new Set() };
+    launchLaneAdmissionsByScope.set(scopeKey, scope);
+  }
+  return scope;
+}
+
+/** Matches `chatLaunchService`'s UUID normalization so uppercase/lowercase spellings map to the same reservation. */
+function normalizeLaunchAdmissionId(value: unknown): string {
+  return typeof value === "string" ? value.trim().toLowerCase() : "";
+}
 
 async function reserveAgentLaneCreate(
   runtime: AdeRuntime,
@@ -8288,70 +8307,74 @@ async function runTool(args: {
     let dispatchScalarArg: unknown = toolArgs.arg;
     let laneCreateAdmission: AgentLaneCreateReservation | null = null;
     let claimedActiveLaunchId: string | null = null;
+    let claimedAdmissionScope: LaunchLaneAdmissionScope | null = null;
     if (
       (domain === "lane" && (action === "create" || action === "importBranch"))
       || (domain === "chat" && (action === "startLaunch" || action === "retryLaunch"))
     ) {
       const creator = await callerLaneCreator(runtime, session);
       const firstArg = dispatchArgsList ? dispatchArgsList[0] : hasScalarArg ? dispatchScalarArg : scopedObjectArgs;
-      const launchIdArg = domain === "chat" && isRecord(firstArg) && typeof firstArg.launchId === "string"
-        ? firstArg.launchId.trim()
+      const launchIdArg = domain === "chat" && isRecord(firstArg)
+        ? normalizeLaunchAdmissionId(firstArg.launchId)
         : "";
-      // If an overlapping request for the same launchId is currently running
-      // admission, await its decision so a refusal stops both requests instead
-      // of letting the second slip through before `laneService.list` resolves.
-      if (domain === "chat" && launchIdArg) {
-        const inFlight = pendingLaunchLaneAdmissions.get(launchIdArg);
-        if (inFlight) await inFlight;
-      }
-      let existingLaunch: { laneCreated?: boolean; phase?: string } | null = null;
-      if (launchIdArg && runtime.chatLaunchService?.get) {
-        try {
-          existingLaunch = runtime.chatLaunchService.get({ launchId: launchIdArg });
-        } catch {
-          existingLaunch = null;
-        }
-      }
-      // Re-using an existing startLaunch id creates no new lane; retrying only
-      // creates a lane when the launch is currently `failed` before lane creation
-      // and no active approved admission is already tracking that same launch id.
-      const needsLaneAdmission = domain !== "chat"
-        || (action === "startLaunch" && !existingLaunch && (!launchIdArg || !activeLaunchLaneAdmissions.has(launchIdArg)))
-        || (
-          action === "retryLaunch"
-          && existingLaunch?.phase === "failed"
-          && existingLaunch.laneCreated !== true
-          && Boolean(launchIdArg)
-          && !activeLaunchLaneAdmissions.has(launchIdArg)
-        );
-      if (needsLaneAdmission) {
+      // Agent lane admission applies only to agent callers: a person's desktop
+      // request sharing a launchId must never await or inherit an agent refusal.
+      if (creator.kind === "agent") {
+        const admissionScope = launchLaneAdmissionsFor(runtime);
         if (domain === "chat" && launchIdArg) {
-          let resolveAdmission!: () => void;
-          let rejectAdmission!: (err: unknown) => void;
-          const admissionPromise = new Promise<void>((resolve, reject) => {
-            resolveAdmission = resolve;
-            rejectAdmission = reject;
-          });
-          // Suppress unhandledRejection if no overlapping request awaits this promise.
-          admissionPromise.catch(() => undefined);
-          pendingLaunchLaneAdmissions.set(launchIdArg, admissionPromise);
+          const inFlight = admissionScope.pending.get(launchIdArg);
+          if (inFlight) await inFlight;
+        }
+        let existingLaunch: { laneCreated?: boolean; phase?: string } | null = null;
+        if (launchIdArg && runtime.chatLaunchService?.get) {
           try {
-            laneCreateAdmission = await reserveAgentLaneCreate(runtime, creator);
-            if (laneCreateAdmission) {
-              activeLaunchLaneAdmissions.add(launchIdArg);
-              claimedActiveLaunchId = launchIdArg;
-            }
-            resolveAdmission();
-          } catch (error) {
-            rejectAdmission(error);
-            throw error;
-          } finally {
-            if (pendingLaunchLaneAdmissions.get(launchIdArg) === admissionPromise) {
-              pendingLaunchLaneAdmissions.delete(launchIdArg);
-            }
+            existingLaunch = runtime.chatLaunchService.get({ launchId: launchIdArg });
+          } catch {
+            existingLaunch = null;
           }
-        } else {
-          laneCreateAdmission = await reserveAgentLaneCreate(runtime, creator);
+        }
+        // Re-using an existing startLaunch id creates no new lane; retrying only
+        // creates a lane when the launch is currently `failed` before lane creation
+        // and no active approved admission is already tracking that same launch id.
+        const needsLaneAdmission = domain !== "chat"
+          || (action === "startLaunch" && !existingLaunch && (!launchIdArg || !admissionScope.active.has(launchIdArg)))
+          || (
+            action === "retryLaunch"
+            && existingLaunch?.phase === "failed"
+            && existingLaunch.laneCreated !== true
+            && Boolean(launchIdArg)
+            && !admissionScope.active.has(launchIdArg)
+          );
+        if (needsLaneAdmission) {
+          if (domain === "chat" && launchIdArg) {
+            let resolveAdmission!: () => void;
+            let rejectAdmission!: (err: unknown) => void;
+            const admissionPromise = new Promise<void>((resolve, reject) => {
+              resolveAdmission = resolve;
+              rejectAdmission = reject;
+            });
+            // Suppress unhandledRejection if no overlapping request awaits this promise.
+            admissionPromise.catch(() => undefined);
+            admissionScope.pending.set(launchIdArg, admissionPromise);
+            try {
+              laneCreateAdmission = await reserveAgentLaneCreate(runtime, creator);
+              if (laneCreateAdmission) {
+                admissionScope.active.add(launchIdArg);
+                claimedActiveLaunchId = launchIdArg;
+                claimedAdmissionScope = admissionScope;
+              }
+              resolveAdmission();
+            } catch (error) {
+              rejectAdmission(error);
+              throw error;
+            } finally {
+              if (admissionScope.pending.get(launchIdArg) === admissionPromise) {
+                admissionScope.pending.delete(launchIdArg);
+              }
+            }
+          } else {
+            laneCreateAdmission = await reserveAgentLaneCreate(runtime, creator);
+          }
         }
       }
       if (domain !== "chat" || action === "startLaunch") {
@@ -8412,9 +8435,10 @@ async function runTool(args: {
       if (prepareBeforeCall) await prepareBeforeCall();
     } catch (error) {
       laneCreateAdmission?.release();
-      if (claimedActiveLaunchId) {
-        activeLaunchLaneAdmissions.delete(claimedActiveLaunchId);
+      if (claimedActiveLaunchId && claimedAdmissionScope) {
+        claimedAdmissionScope.active.delete(claimedActiveLaunchId);
         claimedActiveLaunchId = null;
+        claimedAdmissionScope = null;
       }
       settleToolUse?.(false);
       throw error;
@@ -8446,12 +8470,15 @@ async function runTool(args: {
         // either creates its lane (commit) or fails/ends without one (release).
         const pendingAdmission = laneCreateAdmission;
         const settledLaunchId = result.launchId;
+        const settledLaunchKey = normalizeLaunchAdmissionId(settledLaunchId);
+        const admissionScope = claimedAdmissionScope ?? launchLaneAdmissionsFor(runtime);
         laneCreateAdmission = null;
-        activeLaunchLaneAdmissions.add(settledLaunchId);
-        if (claimedActiveLaunchId && claimedActiveLaunchId !== settledLaunchId) {
-          activeLaunchLaneAdmissions.delete(claimedActiveLaunchId);
+        if (settledLaunchKey) admissionScope.active.add(settledLaunchKey);
+        if (claimedActiveLaunchId && claimedActiveLaunchId !== settledLaunchKey) {
+          admissionScope.active.delete(claimedActiveLaunchId);
         }
         claimedActiveLaunchId = null;
+        claimedAdmissionScope = null;
         void runtime.chatLaunchService.whenLaneSettled(settledLaunchId).then(
           (laneCreated) => {
             if (laneCreated) pendingAdmission.commit();
@@ -8461,7 +8488,7 @@ async function runTool(args: {
             pendingAdmission.release();
           },
         ).finally(() => {
-          activeLaunchLaneAdmissions.delete(settledLaunchId);
+          if (settledLaunchKey) admissionScope.active.delete(settledLaunchKey);
         });
       } else {
         laneCreateAdmission?.commit();
@@ -8474,9 +8501,10 @@ async function runTool(args: {
       throw error;
     } finally {
       laneCreateAdmission?.release();
-      if (claimedActiveLaunchId) {
-        activeLaunchLaneAdmissions.delete(claimedActiveLaunchId);
+      if (claimedActiveLaunchId && claimedAdmissionScope) {
+        claimedAdmissionScope.active.delete(claimedActiveLaunchId);
         claimedActiveLaunchId = null;
+        claimedAdmissionScope = null;
       }
       afterScopedCall?.();
       // A lease taken or let go, or the cloud iPhone's holder moved: the rows
@@ -8742,6 +8770,9 @@ async function runTool(args: {
       : null;
     let cliSpawnReservation: { commit: () => void; release: () => void } | null = null;
     let preflightNativeInstanceId: string | null = null;
+    let preflightNativeBalanceResult: Parameters<
+      NonNullable<NonNullable<AdeRuntime["agentChatService"]>["recordCommittedSessionAccount"]>
+    >[3];
     if (cliSpawnCallerId && typeof runtime.agentChatService?.reserveAgentSpawn === "function") {
       const quotaTarget = typeof runtime.agentChatService.resolveCliLaunchQuotaTarget === "function"
         ? runtime.agentChatService.resolveCliLaunchQuotaTarget({
@@ -8757,7 +8788,10 @@ async function runTool(args: {
             modelId: model ?? null,
             instanceId: instanceId || null,
           };
-      if (quotaTarget.pinNativeInstanceId) preflightNativeInstanceId = quotaTarget.pinNativeInstanceId;
+      if (quotaTarget.pinNativeInstanceId) {
+        preflightNativeInstanceId = quotaTarget.pinNativeInstanceId;
+        preflightNativeBalanceResult = quotaTarget.pinNativeBalanceResult;
+      }
       try {
         cliSpawnReservation = runtime.agentChatService.reserveAgentSpawn(cliSpawnCallerId, {
           checkQuota: quotaTarget.checkQuota,
@@ -8765,6 +8799,8 @@ async function runTool(args: {
             provider: quotaTarget.provider,
             modelId: quotaTarget.modelId,
             instanceId: quotaTarget.instanceId,
+            ...(quotaTarget.accountId ? { accountId: quotaTarget.accountId } : {}),
+            ...(quotaTarget.useBalanceNext !== undefined ? { useBalanceNext: quotaTarget.useBalanceNext } : {}),
           },
         });
       } catch (error) {
@@ -8774,14 +8810,14 @@ async function runTool(args: {
         );
       }
     }
-    const pickedInstanceId = preflightNativeInstanceId
-      || (!instanceId && !presetId && !credentialId && provider !== "shell"
-        ? runtime.agentChatService?.pickNewCliSessionAccount(provider, model ?? null) ?? null
-        : null);
-    const launchInstance = resolveProviderInstanceForLaunch(provider, instanceId || pickedInstanceId);
     let created: Awaited<ReturnType<typeof ptyService.create>>;
     let launchFields: Partial<TrackedCliLaunchCommand>;
     try {
+      const pickedInstanceId = preflightNativeInstanceId
+        || (!instanceId && !presetId && !credentialId && provider !== "shell"
+          ? runtime.agentChatService?.pickNewCliSessionAccount(provider, model ?? null) ?? null
+          : null);
+      const launchInstance = resolveProviderInstanceForLaunch(provider, instanceId || pickedInstanceId);
       const codexComputerUse = provider === "codex"
         ? await resolveCodexComputerUseMcpConfig()
         : null;
@@ -8886,7 +8922,12 @@ async function runTool(args: {
         ...(isCliProvider(provider) && typeof initialInput === "string" && initialInput.trim() ? { firstPrompt: initialInput } : {}),
       });
       if (preflightNativeInstanceId) {
-        runtime.agentChatService?.recordCommittedSessionAccount?.(provider, preflightNativeInstanceId, model ?? null);
+        runtime.agentChatService?.recordCommittedSessionAccount?.(
+          provider,
+          preflightNativeInstanceId,
+          model ?? null,
+          preflightNativeBalanceResult,
+        );
       }
       cliSpawnReservation?.commit();
     } finally {

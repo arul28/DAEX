@@ -547,7 +547,12 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     if (options.persist !== false) store.persist(record);
     emit({ type: "launch-updated", launch: cloneSnapshot(snapshot) });
     if (snapshot.laneCreated) settleLaneWaiters(snapshot.launchId, true);
-    else if (snapshot.phase === "failed" || isChatLaunchTerminal(snapshot.phase)) settleLaneWaiters(snapshot.launchId, false);
+    else if (
+      snapshot.phase === "failed"
+      || (isChatLaunchTerminal(snapshot.phase) && !runtimes.get(snapshot.launchId)?.pipeline)
+    ) {
+      settleLaneWaiters(snapshot.launchId, false);
+    }
     reportOutcome(record);
     if (isChatLaunchTerminal(snapshot.phase)) scheduleExpiry(record);
     void transcriptCard.sync(record);
@@ -1563,6 +1568,17 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
     runtime.pipeline = run;
     void run.finally(() => {
       if (runtime.pipeline === run) runtime.pipeline = null;
+      if (record.snapshot.laneCreated) {
+        settleLaneWaiters(record.snapshot.launchId, true);
+      } else if (record.snapshot.phase === "failed" || isChatLaunchTerminal(record.snapshot.phase)) {
+        let interruptedLane = false;
+        try {
+          interruptedLane = Boolean(findInterruptedLane(record));
+        } catch {
+          interruptedLane = false;
+        }
+        settleLaneWaiters(record.snapshot.launchId, interruptedLane);
+      }
     });
     return run;
   };
@@ -2015,11 +2031,15 @@ export function createChatLaunchService(deps: ChatLaunchServiceDeps) {
    * `false` if the launch ends/cancels/disposes without creating a lane.
    */
   const whenLaneSettled = (launchId: string): Promise<boolean> => {
-    const trimmed = launchId.trim();
+    const trimmed = launchId.trim().toLowerCase();
     const record = trimmed ? records.get(trimmed) : undefined;
     if (!record) return Promise.resolve(false);
     if (record.snapshot.laneCreated) return Promise.resolve(true);
-    if (record.snapshot.phase === "failed" || isChatLaunchTerminal(record.snapshot.phase)) return Promise.resolve(false);
+    if (disposed) return Promise.resolve(false);
+    const pipelineActive = Boolean(runtimes.get(trimmed)?.pipeline);
+    if (record.snapshot.phase === "failed" || (isChatLaunchTerminal(record.snapshot.phase) && !pipelineActive)) {
+      return Promise.resolve(false);
+    }
     return new Promise<boolean>((resolve) => {
       const existing = laneSettledWaiters.get(trimmed);
       if (existing) existing.push(resolve);

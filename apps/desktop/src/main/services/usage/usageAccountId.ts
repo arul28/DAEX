@@ -59,6 +59,8 @@ export function readAccountLongWindowQuota(
   snapshot: Pick<UsageSnapshot, "windows" | "accounts" | "balanceNext"> | null | undefined,
   args: {
     provider: string;
+    /** Exact usage account id (e.g. `<provider>:<email>` for a proxy-signed-in login) when already resolved. */
+    accountId?: string | null;
     instanceId?: string | null;
     /** Default account the launcher falls back to when smart balance is off or `instanceId` is stale. */
     defaultInstanceId?: string | null;
@@ -71,6 +73,10 @@ export function readAccountLongWindowQuota(
 ): LongWindowQuotaReading | null {
   if (!snapshot?.windows?.length || !args.provider) return null;
   const nowMs = options.nowMs ?? Date.now();
+  const explicitAccountId = args.accountId?.trim() || null;
+  if (explicitAccountId) {
+    return readProviderLongWindowQuota(snapshot, { provider: args.provider, accountId: explicitAccountId }, { nowMs });
+  }
   const readForInstance = (instanceId: string): LongWindowQuotaReading | null => {
     const accountId = usageAccountIdForInstance({
       provider: args.provider,
@@ -141,6 +147,7 @@ export function evaluateAccountWeeklyQuotaGuard(
   snapshot: Pick<UsageSnapshot, "windows" | "accounts" | "balanceNext"> | null | undefined,
   args: {
     provider: string;
+    accountId?: string | null;
     instanceId?: string | null;
     defaultInstanceId?: string | null;
     instanceExists?: boolean | null;
