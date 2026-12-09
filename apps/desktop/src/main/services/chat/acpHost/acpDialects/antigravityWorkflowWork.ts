@@ -53,9 +53,10 @@ import {
 
 export { parseAntigravityWorkflowStep, type ParsedAntigravityWorkflowStep } from "./antigravityWorkflowParser";
 
-const CHILD_READ_BATCH = 200;
-const CHILD_PAGES_PER_POLL = 5;
-const CHILD_PAGES_ON_FINAL_DRAIN = 25;
+const CHILD_READ_BATCH = 16;
+const CHILD_PAGES_PER_POLL = 16;
+const CHILD_PAGES_ON_FINAL_DRAIN = 64;
+const MAX_CHILD_POLL_BYTES = 4 * 1024 * 1024;
 const PARENT_SCAN_BATCH = 100;
 const WORKFLOW_STALE_MS = SESSION_STALE_AFTER_MS;
 const FINAL_CHILD_DRAIN_GRACE_MS = 10_000;
@@ -116,152 +117,169 @@ type ChildPollResult = {
   readOk: boolean;
 };
 
+type RawChildRow = { idx?: unknown; type?: unknown; status?: unknown; payload?: unknown; error?: unknown };
+
+function applyChildRow(child: ChildTrack, row: RawChildRow, nowMs: number): number {
+  if (typeof row.idx !== "number" || typeof row.type !== "number") return 0;
+  const payload = row.payload instanceof Uint8Array ? row.payload : null;
+  const errorBytes = row.error instanceof Uint8Array ? row.error : null;
+  const rowBytes = (payload?.byteLength ?? 0) + (errorBytes?.byteLength ?? 0);
+  const state = stepStatus(row.status);
+  child.cursor = Math.max(child.cursor, row.idx);
+
+  if (state === "running" || state === "waiting") {
+    child.pendingStepIds.add(row.idx);
+  } else {
+    child.pendingStepIds.delete(row.idx);
+  }
+
+  const atMs = payload ? stepTimestampMs(payload, 8, 6, 32, 1) : null;
+  if (atMs !== null) {
+    child.startedAtMs = child.startedAtMs === null ? atMs : Math.min(child.startedAtMs, atMs);
+    child.lastActivityAtMs = child.lastActivityAtMs === null ? atMs : Math.max(child.lastActivityAtMs, atMs);
+  } else if (child.lastActivityAtMs === null) {
+    child.lastActivityAtMs = nowMs;
+  }
+
+  if (row.type === STEP_TYPE_USER) {
+    // A multi-use workflow agent starting a follow-up turn is running again.
+    child.finishedViaFinish = false;
+    child.stoppedTail = null;
+    if (row.idx > 0) {
+      child.errorText = null;
+      child.statusHint = undefined;
+      if (child.emittedTerminal) {
+        child.emittedTerminal = false;
+        child.needsResumeStart = true;
+      }
+    }
+    return rowBytes;
+  }
+
+  if (row.type === STEP_TYPE_REPLY && payload) {
+    const tokens = readStepUsageTokens(payload);
+    if (tokens > 0) child.tokensByStep.set(row.idx, tokens);
+    const reply = sub(payload, 20);
+    let hasToolCall = false;
+    for (const call of allBytes(reply, 7)) {
+      hasToolCall = true;
+      const name = textAt(call, 2).trim();
+      if (name && name !== "finish") child.lastToolName = name;
+    }
+    // A closing summary reply after `finish` (no tool calls) does not reopen
+    // the turn; only a new user turn or a reply issuing tool calls does.
+    if (hasToolCall) {
+      child.finishedViaFinish = false;
+      child.stoppedTail = null;
+    } else if (state === "done" || state === "running") {
+      child.stoppedTail = null;
+    }
+    return rowBytes;
+  }
+
+  if (row.type === STEP_TYPE_ERROR && payload) {
+    const msg = cleanErrorText(payload);
+    if (msg) child.errorText = msg;
+    child.stoppedTail = null;
+    return rowBytes;
+  }
+
+  if (payload) {
+    const call = sub(payload, 5, 4);
+    const toolName = textAt(call, 2).trim();
+    if (!toolName) return rowBytes;
+    if (toolName === "finish") {
+      if (state === "done") {
+        child.finishedViaFinish = true;
+        child.stoppedTail = null;
+        child.finishPreview = formatFinishValue(textAt(call, 3)) ?? child.finishPreview;
+      } else if (state === "failed") {
+        child.errorText = cleanErrorText(errorBytes) || "finish failed";
+      }
+      return rowBytes;
+    }
+    child.toolCallSteps.add(row.idx);
+    child.lastToolName = toolName;
+    const refused = errorBytes !== null && REFUSAL.test(decodeText(errorBytes, MAX_ERROR_BYTES));
+    if (refused) {
+      child.stoppedTail = { refusedTool: toolName };
+    } else if (state === "cancelled") {
+      child.stoppedTail ??= { refusedTool: null };
+    } else {
+      child.stoppedTail = null;
+    }
+  }
+  return rowBytes;
+}
+
 function pollChildLog(child: ChildTrack, nowMs: number, maxPages: number): ChildPollResult {
   const sig = logSignature(child.file);
   // Missing file (`-|-` or null path): nothing to read or retry.
   if (!sig || sig === "-|-") return { changed: false, caughtUp: true, readOk: true };
   if (sig === child.signature && child.caughtUp) return { changed: false, caughtUp: true, readOk: true };
 
-  type RawRow = { idx?: unknown; type?: unknown; status?: unknown; payload?: unknown; error?: unknown };
-  const readBatch = withReadOnlyStepsDb(child.file, (db, errorCol) => {
-    const collected: RawRow[] = [];
+  // Stream page-by-page inside the read callback under a strict byte budget
+  // (MAX_CHILD_POLL_BYTES) so a long child log never buffers hundreds of MiB
+  // or stalls the host event loop; any unread remainder resumes next tick.
+  const outcome = withReadOnlyStepsDb(child.file, (db, errorCol) => {
+    let changed = false;
+    let bytesRead = 0;
     const seen = new Set<number>();
 
     if (child.pendingStepIds.size > 0) {
       const ids = [...child.pendingStepIds];
-      const placeholders = ids.map(() => "?").join(", ");
-      const pendingRows = db
-        .prepare(
-          `SELECT idx, step_type AS type, status, substr(step_payload, 1, ?) AS payload, ${errorCol} AS error FROM steps WHERE idx IN (${placeholders}) ORDER BY idx`,
-        )
-        .all<RawRow>(MAX_CHILD_PAYLOAD_BYTES, ...ids);
-      for (const row of pendingRows) {
-        if (typeof row.idx === "number") seen.add(row.idx);
-        collected.push(row);
+      for (let offset = 0; offset < ids.length; offset += CHILD_READ_BATCH) {
+        const chunk = ids.slice(offset, offset + CHILD_READ_BATCH);
+        const placeholders = chunk.map(() => "?").join(", ");
+        const pendingRows = db
+          .prepare(
+            `SELECT idx, step_type AS type, status, substr(step_payload, 1, ?) AS payload, ${errorCol} AS error FROM steps WHERE idx IN (${placeholders}) ORDER BY idx`,
+          )
+          .all<RawChildRow>(MAX_CHILD_PAYLOAD_BYTES, ...chunk);
+        for (const row of pendingRows) {
+          if (typeof row.idx === "number") seen.add(row.idx);
+          bytesRead += applyChildRow(child, row, nowMs);
+          changed = true;
+        }
+        if (bytesRead >= MAX_CHILD_POLL_BYTES) {
+          return { changed, caughtUp: false };
+        }
       }
     }
 
     const pageStmt = db.prepare(
       `SELECT idx, step_type AS type, status, substr(step_payload, 1, ?) AS payload, ${errorCol} AS error FROM steps WHERE idx > ? ORDER BY idx LIMIT ?`,
     );
-    let cursor = child.cursor;
     let caughtUp = false;
     for (let page = 0; page < maxPages; page += 1) {
-      const pageRows = pageStmt.all<RawRow>(MAX_CHILD_PAYLOAD_BYTES, cursor, CHILD_READ_BATCH);
+      const pageRows = pageStmt.all<RawChildRow>(MAX_CHILD_PAYLOAD_BYTES, child.cursor, CHILD_READ_BATCH);
       for (const row of pageRows) {
         if (typeof row.idx === "number") {
-          cursor = Math.max(cursor, row.idx);
-          if (seen.has(row.idx)) continue;
+          if (seen.has(row.idx)) {
+            child.cursor = Math.max(child.cursor, row.idx);
+            continue;
+          }
           seen.add(row.idx);
         }
-        collected.push(row);
+        bytesRead += applyChildRow(child, row, nowMs);
+        changed = true;
       }
       if (pageRows.length < CHILD_READ_BATCH) {
         caughtUp = true;
         break;
       }
+      if (bytesRead >= MAX_CHILD_POLL_BYTES) {
+        break;
+      }
     }
 
-    return { rows: collected, caughtUp };
+    return { changed, caughtUp };
   });
-  if (!readBatch) return { changed: false, caughtUp: false, readOk: false };
+  if (!outcome) return { changed: false, caughtUp: false, readOk: false };
 
-  child.caughtUp = readBatch.caughtUp;
-  if (readBatch.caughtUp) child.signature = sig;
-
-  let changed = false;
-  for (const row of readBatch.rows) {
-    if (typeof row.idx !== "number" || typeof row.type !== "number") continue;
-    const payload = row.payload instanceof Uint8Array ? row.payload : null;
-    const state = stepStatus(row.status);
-    child.cursor = Math.max(child.cursor, row.idx);
-    changed = true;
-
-    if (state === "running" || state === "waiting") {
-      child.pendingStepIds.add(row.idx);
-    } else {
-      child.pendingStepIds.delete(row.idx);
-    }
-
-    const atMs = payload ? stepTimestampMs(payload, 8, 6, 32, 1) : null;
-    if (atMs !== null) {
-      child.startedAtMs = child.startedAtMs === null ? atMs : Math.min(child.startedAtMs, atMs);
-      child.lastActivityAtMs = child.lastActivityAtMs === null ? atMs : Math.max(child.lastActivityAtMs, atMs);
-    } else if (child.lastActivityAtMs === null) {
-      child.lastActivityAtMs = nowMs;
-    }
-
-    if (row.type === STEP_TYPE_USER) {
-      // A multi-use workflow agent starting a follow-up turn is running again.
-      child.finishedViaFinish = false;
-      child.stoppedTail = null;
-      if (row.idx > 0) {
-        child.errorText = null;
-        child.statusHint = undefined;
-        if (child.emittedTerminal) {
-          child.emittedTerminal = false;
-          child.needsResumeStart = true;
-        }
-      }
-      continue;
-    }
-
-    if (row.type === STEP_TYPE_REPLY && payload) {
-      const tokens = readStepUsageTokens(payload);
-      if (tokens > 0) child.tokensByStep.set(row.idx, tokens);
-      const reply = sub(payload, 20);
-      let hasToolCall = false;
-      for (const call of allBytes(reply, 7)) {
-        hasToolCall = true;
-        const name = textAt(call, 2).trim();
-        if (name && name !== "finish") child.lastToolName = name;
-      }
-      // A closing summary reply after `finish` (no tool calls) does not reopen
-      // the turn; only a new user turn or a reply issuing tool calls does.
-      if (hasToolCall) {
-        child.finishedViaFinish = false;
-        child.stoppedTail = null;
-      } else if (state === "done" || state === "running") {
-        child.stoppedTail = null;
-      }
-      continue;
-    }
-
-    if (row.type === STEP_TYPE_ERROR && payload) {
-      const msg = cleanErrorText(payload);
-      if (msg) child.errorText = msg;
-      child.stoppedTail = null;
-      continue;
-    }
-
-    if (payload) {
-      const call = sub(payload, 5, 4);
-      const toolName = textAt(call, 2).trim();
-      if (!toolName) continue;
-      if (toolName === "finish") {
-        if (state === "done") {
-          child.finishedViaFinish = true;
-          child.stoppedTail = null;
-          child.finishPreview = formatFinishValue(textAt(call, 3)) ?? child.finishPreview;
-        } else if (state === "failed") {
-          child.errorText = cleanErrorText(row.error instanceof Uint8Array ? row.error : null) || "finish failed";
-        }
-        continue;
-      }
-      child.toolCallSteps.add(row.idx);
-      child.lastToolName = toolName;
-      const refused = row.error instanceof Uint8Array && REFUSAL.test(decodeText(row.error, MAX_ERROR_BYTES));
-      if (refused) {
-        child.stoppedTail = { refusedTool: toolName };
-      } else if (state === "cancelled") {
-        child.stoppedTail ??= { refusedTool: null };
-      } else {
-        child.stoppedTail = null;
-      }
-    }
-  }
-
-  return { changed, caughtUp: readBatch.caughtUp, readOk: true };
+  child.caughtUp = outcome.caughtUp;
+  if (outcome.caughtUp) child.signature = sig;
+  return { changed: outcome.changed, caughtUp: outcome.caughtUp, readOk: true };
 }
 
 // ── progress projection ──────────────────────────────────────────────────────
