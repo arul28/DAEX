@@ -35,7 +35,8 @@ import { factoryConfigHome } from "../shared/providerConfigHomes";
 import { settleWithin } from "../shared/utils";
 import { summarizeDroidAskUser } from "./droidSdkAskUser";
 import { ensureDroidSpawnsAreWindowless } from "./droidSdkWindowsHide";
-import { materializeWorkerImages, materializeWorkerPdfDocuments, withOmittedImageHints } from "./workerAttachmentImages";
+import { materializeWorkerImages, withOmittedImageHints } from "./workerAttachmentImages";
+import { materializeWorkerPdfDocuments } from "./workerAttachmentDocuments";
 import { cliSignInTransport } from "./droidSdkCliTransport";
 import { withDaexEnvAliases } from "../../../shared/envAliases";
 
@@ -758,7 +759,10 @@ async function sendPrompt(payload: DroidSdkWorkerRequest & { type: "send" }): Pr
     const { images: materialized, omittedHints: omittedImageHints } = await materializeWorkerImages(payload.payload.images, {
       label: "Droid SDK",
     });
-    const { documents: files, omittedHints: omittedDocumentHints } = materializeWorkerPdfDocuments(payload.payload.documents);
+    const { documents: files, omittedHints: omittedDocumentHints, failures } = materializeWorkerPdfDocuments(payload.payload.documents);
+    for (const failure of failures) {
+      post({ type: "log", level: "warn", message: "Droid PDF attachment could not be read.", detail: failure });
+    }
     const omittedHints = [...omittedImageHints, ...omittedDocumentHints];
     const images = materialized.map((image) => {
       if (!("data" in image)) {

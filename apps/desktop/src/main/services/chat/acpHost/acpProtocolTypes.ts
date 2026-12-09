@@ -128,6 +128,11 @@ export type AcpContentBlock =
   | AcpResourceLinkContentBlock
   | AcpEmbeddedResourceContentBlock;
 
+/** True when a block carries audio, video or PDF bytes (an `audio` block or a resource blob). */
+export function isAcpInlineMediaBlock(block: AcpContentBlock): boolean {
+  return block.type === "audio" || (block.type === "resource" && typeof block.resource.blob === "string");
+}
+
 // ── Tool calls ───────────────────────────────────────────────────────────────
 
 // `ToolKind` lives with the chat event types, which carry it on `tool_call`.

@@ -1,4 +1,5 @@
 import { inflateSync } from "node:zlib";
+import { readFileWithinRootSecure } from "../shared/utils";
 import type { ClaudeRetainedMedia } from "../../../shared/types/chat";
 
 export type { ClaudeRetainedMedia };
@@ -60,6 +61,53 @@ export function remainingInlinePdfFileBytes(budget: ClaudeRetainedMedia): number
   const remainingBase64 = CLAUDE_RETAINED_MEDIA_MAX_BYTES - budget.bytes - BLOCK_OVERHEAD_BYTES;
   if (remainingBase64 <= 0) return 0;
   return Math.min(CLAUDE_INLINE_PDF_MAX_FILE_BYTES, Math.floor((remainingBase64 * 3) / 4));
+}
+
+/** Why a PDF goes as a path instead of a `document` block. */
+export type RetainedPdfSkip = { reason: string; detail?: Record<string, unknown> };
+
+/**
+ * Read a PDF that fits what the session already carries and spend its pages
+ * and bytes, or say why it goes as a path. Claude and Droid on a Claude model
+ * share this check, so neither sends a PDF that would fail every later turn.
+ * `maxFileBytes` lowers the single-file cap for a caller with a smaller limit.
+ * The check and the spend have no await between them.
+ */
+export function readRetainedPdf(args: {
+  rootPath: string;
+  filePath: string;
+  budget: ClaudeRetainedMedia;
+  spent?: ClaudeRetainedMedia;
+  maxFileBytes?: number;
+}): { ok: true; bytes: Buffer } | ({ ok: false } & RetainedPdfSkip) {
+  const { budget } = args;
+  const remainingPages = CLAUDE_RETAINED_PDF_MAX_PAGES - budget.pages;
+  const maxBytes = Math.min(remainingInlinePdfFileBytes(budget), args.maxFileBytes ?? Infinity);
+  if (remainingPages <= 0) return { ok: false, reason: "page_budget_spent", detail: { pages: budget.pages } };
+  if (maxBytes <= 0) return { ok: false, reason: "byte_budget_spent", detail: { bytes: budget.bytes } };
+  let bytes: Buffer;
+  try {
+    bytes = readFileWithinRootSecure(args.rootPath, args.filePath, { maxBytes });
+  } catch (error) {
+    return {
+      ok: false,
+      reason: "unreadable_or_too_large",
+      detail: { maxBytes, error: error instanceof Error ? error.message : String(error) },
+    };
+  }
+  if (!isPdfBytes(bytes)) return { ok: false, reason: "not_a_pdf" };
+  const pages = countPdfPages(bytes);
+  if (pages == null) return { ok: false, reason: "pages_unknown", detail: { byteLength: bytes.length } };
+  if (pages > remainingPages) return { ok: false, reason: "over_page_budget", detail: { pages, remainingPages } };
+  const retainedBytes = retainedBytesForInline(bytes.length);
+  if (budget.bytes + retainedBytes > CLAUDE_RETAINED_MEDIA_MAX_BYTES) {
+    return { ok: false, reason: "over_byte_budget", detail: { retainedBytes, bytes: budget.bytes } };
+  }
+  for (const total of args.spent ? [budget, args.spent] : [budget]) {
+    total.pages += pages;
+    total.bytes += retainedBytes;
+  }
+  return { ok: true, bytes };
 }
 
 export function isPdfBytes(bytes: Buffer): boolean {

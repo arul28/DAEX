@@ -126,13 +126,8 @@ import {
   stripAttachmentTokens,
   type AttachmentLabel,
 } from "../../../shared/attachmentLabels";
-import {
-  attachmentMediaKind,
-  attachmentMediaType,
-  mediaAttachmentPathHint,
-  mediaKindOfType,
-  mediaNotSupportedReason,
-} from "../../../shared/attachmentMedia";
+import { attachmentMedia, mediaNotSupportedHint } from "../../../shared/attachmentMedia";
+import { droidPdfDocuments, openCodeMediaFiles } from "./attachmentMediaRouting";
 import {
   claimScheduledDraft,
   createDraft,
@@ -763,6 +758,8 @@ import type { JevService } from "../jev/jevService";
 import { createNextPromptSuggestion, sanitizePromptSuggestion } from "./nextPromptSuggestion";
 import {
   attachmentTooLargeToInlineText,
+  attachmentUnavailableText,
+  binaryFileHint,
   exceedsInlineFileLimit,
   imageAttachmentReferenceText,
   imageNotInlinedHintPart,
@@ -1887,6 +1884,7 @@ import {
   AcpRuntimeSupersededError,
   acpInlineMedia,
   buildAcpPromptBlocks,
+  type BuildAcpPromptBlocksArgs,
   acpSessionPool,
   createAcpRuntime,
   ensureQwenAdeSkillDefaultsFile,
@@ -2275,6 +2273,7 @@ import { resolveCursorCloudCreateCloudExtras } from "./cursorCloudCreateOptions"
 import type {
   DroidSdkAskUserRequest,
   DroidSdkAskUserResponse,
+  DroidSdkPdfDocument,
   DroidSdkPermissionDecision,
   DroidSdkPermissionRequest,
   DroidSdkReasoningEffort,
@@ -11011,11 +11010,6 @@ function extractReportedModelUsageProvenance(value: unknown): {
 const CLAUDE_MODEL_USAGE_COST_BASES = ["list", "managed", "unknown"] as const;
 type ClaudeModelUsageCostBasis = (typeof CLAUDE_MODEL_USAGE_COST_BASES)[number];
 
-/** Whether a Droid model reads a PDF `document` block: Anthropic's Claude models do. */
-function droidModelReadsPdf(modelId: string | null | undefined): boolean {
-  return /(?:^|[^a-z])claude/i.test(modelId ?? "");
-}
-
 function isClaudeModelUsageCostBasis(value: unknown): value is ClaudeModelUsageCostBasis {
   return typeof value === "string"
     && (CLAUDE_MODEL_USAGE_COST_BASES as readonly string[]).includes(value);
@@ -15168,6 +15162,24 @@ export function createAgentChatService(args: {
       return null;
     }
   };
+  /** What an ACP agent's prompt blocks are built from: its `initialize` answer and its dialect. */
+  const acpPromptBlockArgsFor = (
+    runtime: AcpRuntime,
+    promptText: string,
+    attachments: ResolvedAgentChatFileRef[],
+  ): BuildAcpPromptBlocksArgs => {
+    const promptCapabilities = runtime.session.connection.initializeResult?.agentCapabilities?.promptCapabilities;
+    return {
+      promptText,
+      attachments,
+      agentSupportsImages: promptCapabilities?.image === true,
+      imagePrompt: runtime.dialect.imagePrompts.declared ? runtime.dialect.imagePrompts.behavior : null,
+      readAttachmentBytes: readResolvedAttachmentBytes,
+      attachmentByteSize: resolvedAttachmentDiskSize,
+      inlineMedia: acpInlineMedia(promptCapabilities, runtime.dialect.embeddedMediaKinds),
+    };
+  };
+
   const resolvedAttachmentDiskSize = (attachment: ResolvedAgentChatFileRef): number | null => {
     try {
       const absPath = resolvePathWithinRoot(path.resolve(attachment._rootPath), attachment._resolvedPath, {
@@ -15179,38 +15191,17 @@ export function createAgentChatService(args: {
       return null;
     }
   };
-  /**
-   * Attachments OpenCode gets as file parts, which its server reads and sends
-   * to the model. An audio, video or PDF file the model does not list in its
-   * input (`openCodeMediaInput`), or one over the inline limit, goes as a path
-   * hint instead. A reference-only attachment gets no file part.
-   */
+  /** Attachments OpenCode gets as file parts, and hints for the media it does not (`openCodeMediaFiles`). */
   const openCodeFilesFor = (
     managed: ManagedChatSession,
     resolvedAttachments: readonly ResolvedAgentChatFileRef[],
   ): { files: ReturnType<typeof openCodePromptFiles>; hints: string[] } => {
-    const mediaInput = resolveSessionModelDescriptor(managed.session)?.openCodeMediaInput;
-    const sent: string[] = [];
-    const hints: string[] = [];
-    for (const attachment of resolvedAttachments) {
-      if (attachmentIsReferenceOnly(attachment)) continue;
-      const agentPath = attachmentAgentPath(attachment);
-      const mediaType = attachment.type === "file" ? attachmentMediaType(agentPath, attachment.mimeType) : null;
-      const kind = mediaKindOfType(mediaType);
-      if (mediaType && kind) {
-        if (mediaInput && !mediaInput.includes(kind)) {
-          hints.push(mediaAttachmentPathHint(agentPath, mediaType, mediaNotSupportedReason(kind)));
-          continue;
-        }
-        const size = resolvedAttachmentDiskSize(attachment);
-        if (size != null && exceedsInlineFileLimit(size)) {
-          hints.push(attachmentTooLargeToInlineText(agentPath, size, MAX_PROVIDER_INLINE_FILE_BYTES));
-          continue;
-        }
-      }
-      sent.push(attachment._resolvedPath);
-    }
-    return { files: openCodePromptFiles(sent), hints };
+    const routed = openCodeMediaFiles({
+      attachments: resolvedAttachments,
+      mediaInput: resolveSessionModelDescriptor(managed.session)?.openCodeMediaInput,
+      byteSize: resolvedAttachmentDiskSize,
+    });
+    return { files: openCodePromptFiles(routed.filePaths), hints: routed.hints };
   };
 
 
@@ -45693,23 +45684,8 @@ export function createAgentChatService(args: {
         if (acpLaneGuidance) prompt = `${prompt}\n\n---\n\n${acpLaneGuidance}`;
       }
 
-      const imagePrompt = runtime.dialect.imagePrompts.declared
-        ? runtime.dialect.imagePrompts.behavior
-        : null;
-      const promptBlockArgs = {
-        promptText: prompt,
-        attachments: resolvedAttachments,
-        agentSupportsImages: runtime.session.connection.initializeResult?.agentCapabilities?.promptCapabilities?.image === true,
-        imagePrompt,
-        readAttachmentBytes: readResolvedAttachmentBytes,
-      };
-      const blocks = await buildAcpPromptBlocks({
-        ...promptBlockArgs,
-        inlineMedia: acpInlineMedia(
-          runtime.session.connection.initializeResult?.agentCapabilities?.promptCapabilities,
-          runtime.dialect.embeddedMediaKinds,
-        ),
-      });
+      const promptBlockArgs = acpPromptBlockArgsFor(runtime, prompt, resolvedAttachments);
+      const blocks = await buildAcpPromptBlocks(promptBlockArgs);
       runtime.backgroundTurnId = turnId;
       runtime.backgroundWork?.turnStarting();
       backgroundTurnStarted = true;
@@ -45735,7 +45711,7 @@ export function createAgentChatService(args: {
         // now follow the answer.
         isInterrupted: () => runtime.interrupted,
         // Every media file as a path, for an agent that refused the media.
-        pathOnlyBlocks: () => buildAcpPromptBlocks(promptBlockArgs),
+        pathOnlyBlocks: () => buildAcpPromptBlocks({ ...promptBlockArgs, inlineMedia: undefined }),
       });
       args.onBackendDispatched?.();
       // Live usage, context, compaction and subagent events the dialect folded
@@ -64328,7 +64304,10 @@ export function createAgentChatService(args: {
         prewarmClaudeQuery(createdManaged);
       }
       // A Claude fork keeps the whole history, documents included.
-      if (createdManaged.session.provider === "claude" && managed.claudeRetainedMedia) {
+      // Claude and Droid forks carry the parent's PDFs in their history, so
+      // they carry its retained-media budget too.
+      const forkKeepsRetainedMedia = createdManaged.session.provider === "claude" || createdManaged.session.provider === "droid";
+      if (forkKeepsRetainedMedia && managed.claudeRetainedMedia) {
         createdManaged.claudeRetainedMedia = { ...managed.claudeRetainedMedia };
       }
       await pointAtProviderFork?.(createdManaged);
@@ -71468,8 +71447,8 @@ export function createAgentChatService(args: {
     promptText: string,
     resolvedAttachments: ResolvedAgentChatFileRef[],
     labels: ReadonlyMap<ResolvedAgentChatFileRef, AttachmentLabel> = labelAttachmentsByRef(resolvedAttachments),
-    /** Media files the worker sends beside the prompt; they get no text block. */
-    sentBeside?: ReadonlySet<ResolvedAgentChatFileRef>,
+    /** The text for a media file the worker routed itself: sent beside the prompt, or why not. */
+    mediaText?: ReadonlyMap<ResolvedAgentChatFileRef, string>,
   ): Promise<Array<{ type: "text"; text: string }>> => {
     const blocks: Array<{ type: "text"; text: string }> = [{ type: "text", text: promptText }];
     for (const attachment of resolvedAttachments) {
@@ -71482,23 +71461,22 @@ export function createAgentChatService(args: {
         continue;
       }
       // Audio, video and PDF never go into the prompt text. A worker that
-      // takes a kind natively carries it beside the prompt (`sentBeside`);
-      // every other one gets the path with the reason.
+      // routes a kind itself (`mediaText`: sent beside the prompt, or why
+      // not) names it; every other one gets the path with the reason.
       const agentPath = attachmentAgentPath(attachment);
-      const mediaType = attachment.type === "file" ? attachmentMediaType(agentPath, attachment.mimeType) : null;
-      const mediaKind = mediaKindOfType(mediaType);
-      if (mediaType && mediaKind) {
-        if (sentBeside?.has(attachment)) {
-          // The bytes travel beside the prompt; the label still names them.
-          blocks.push({ type: "text", text: `${labelPrefix}[File attached (${mediaType}): ${agentPath}]` });
-          continue;
-        }
-        blocks.push({
-          type: "text",
-          text: `${labelPrefix}${mediaAttachmentPathHint(agentPath, mediaType, mediaNotSupportedReason(mediaKind))}`,
-        });
+      const media = attachmentMedia(attachment, agentPath);
+      if (media) {
+        const text = mediaText?.get(attachment) ?? mediaNotSupportedHint(agentPath, media);
+        blocks.push({ type: "text", text: `${labelPrefix}${text}` });
         continue;
       }
+      const unavailable = (error?: unknown) => {
+        logger.warn("agent_chat.worker_attachment_unreadable", {
+          path: attachment.path,
+          ...(error ? { error: getErrorMessage(error) } : {}),
+        });
+        blocks.push({ type: "text", text: `${labelPrefix}${attachmentUnavailableText(attachment.path)}` });
+      };
       const tooLargeHint = (byteLength: number) => (
         `${labelPrefix}${attachmentTooLargeToInlineText(agentPath, byteLength, MAX_INLINE_BYTES)}`
       );
@@ -71510,7 +71488,7 @@ export function createAgentChatService(args: {
         } else {
           const fileSize = resolvedAttachmentDiskSize(attachment);
           if (fileSize == null) {
-            blocks.push({ type: "text", text: `${labelPrefix}Attachment unavailable: ${attachment.path}` });
+            unavailable();
             continue;
           }
           if (fileSize > MAX_INLINE_BYTES) {
@@ -71523,19 +71501,15 @@ export function createAgentChatService(args: {
         if (buf.length > MAX_INLINE_BYTES) {
           blocks.push({ type: "text", text: tooLargeHint(buf.length) });
         } else if (hasNullByte(buf)) {
-          // A binary file: the agent opens it from the path with its own tools.
-          blocks.push({
-            type: "text",
-            text: `${labelPrefix}${attachmentPathHint(attachment)} Binary file: open it from that path with your tools if you need it.`,
-          });
+          blocks.push({ type: "text", text: `${labelPrefix}${binaryFileHint(attachmentPathHint(attachment))}` });
         } else {
           blocks.push({
             type: "text",
             text: `${labelPrefix}[File: ${attachment.path}]\n${buf.toString("utf-8")}`,
           });
         }
-      } catch {
-        blocks.push({ type: "text", text: `${labelPrefix}Attachment unavailable: ${attachment.path}` });
+      } catch (error) {
+        unavailable(error);
       }
     }
     return blocks;
@@ -71544,7 +71518,7 @@ export function createAgentChatService(args: {
   const promptTextWithoutInlineImages = async (
     promptText: string,
     resolvedAttachments: ResolvedAgentChatFileRef[],
-    sentBeside?: ReadonlySet<ResolvedAgentChatFileRef>,
+    mediaText?: ReadonlyMap<ResolvedAgentChatFileRef, string>,
   ): Promise<string> => {
     const promptBlocks = await buildAgentPromptTextBlocks(
       promptText,
@@ -71554,7 +71528,7 @@ export function createAgentChatService(args: {
         && (attachment.type !== "image" || attachmentIsReferenceOnly(attachment))
       )),
       labelAttachmentsByRef(resolvedAttachments),
-      sentBeside,
+      mediaText,
     );
     return promptBlocks.map((block) => block.text).join("\n\n");
   };
@@ -71620,9 +71594,9 @@ export function createAgentChatService(args: {
   const buildPathOnlyWorkerPrompt = async (
     promptText: string,
     resolvedAttachments: ResolvedAgentChatFileRef[],
-    sentBeside?: ReadonlySet<ResolvedAgentChatFileRef>,
+    mediaText?: ReadonlyMap<ResolvedAgentChatFileRef, string>,
   ): Promise<{ promptText: string; images: Array<{ path: string; mimeType: string; rootPath: string }> }> => {
-    const text = await promptTextWithoutInlineImages(promptText, resolvedAttachments, sentBeside);
+    const text = await promptTextWithoutInlineImages(promptText, resolvedAttachments, mediaText);
     const labels = labelAttachments(resolvedAttachments);
     // Path images travel beside the prompt, URL images as text. The legend
     // names the path images in the order they are sent; each URL hint carries
@@ -71647,33 +71621,38 @@ export function createAgentChatService(args: {
   const buildPiWorkerPrompt = buildPathOnlyWorkerPrompt;
 
   /**
-   * Droid's SDK takes base64 PDFs as `files` documents. Factory sends them to
-   * the model as Anthropic `document` blocks, which a Claude model reads; for
-   * any other model a PDF stays a path hint. The worker reads the PDFs by path,
-   * like images, and turns any that do not fit into a hint with the reason.
+   * Droid's SDK takes base64 PDFs as `files` documents, which Factory sends to
+   * a Claude model as Anthropic `document` blocks. Each PDF must fit the chat's
+   * retained-media budget (`droidPdfDocuments`), which it spends; the caller
+   * keeps that spend once the prompt is sent. The worker reads the PDFs by
+   * path, like images. Every other PDF stays a path hint.
    */
   const buildDroidWorkerPrompt = async (
+    managed: ManagedChatSession,
     promptText: string,
     resolvedAttachments: ResolvedAgentChatFileRef[],
     modelId: string | null | undefined,
   ): Promise<{
     promptText: string;
     images: Array<{ path: string; mimeType: string; rootPath: string }>;
-    documents: Array<{ path: string; rootPath: string }>;
+    documents: DroidSdkPdfDocument[];
+    retainedSpend: ReturnType<typeof startClaudeRetainedMediaSpend>;
   }> => {
-    const pdfs = droidModelReadsPdf(modelId)
-      ? resolvedAttachments.filter((attachment) => (
-        attachment.type === "file"
-        && !attachmentIsReferenceOnly(attachment)
-        && Boolean(attachment._rootPath?.trim())
-        && attachmentMediaKind(attachmentAgentPath(attachment), attachment.mimeType) === "pdf"
-      ))
-      : [];
-    const built = await buildPathOnlyWorkerPrompt(promptText, resolvedAttachments, new Set(pdfs));
-    return {
-      ...built,
-      documents: pdfs.map((attachment) => ({ path: attachment._resolvedPath, rootPath: attachment._rootPath })),
-    };
+    const retainedSpend = startClaudeRetainedMediaSpend(managed);
+    const { documents, mediaText } = droidPdfDocuments({
+      attachments: resolvedAttachments,
+      modelId,
+      budget: retainedSpend.budget,
+      spent: retainedSpend.spent,
+      byteSize: resolvedAttachmentDiskSize,
+      onSkip: (attachment, skip) => logger.info("agent_chat.droid_pdf_sent_as_path", {
+        path: attachment.path,
+        reason: skip.reason,
+        ...skip.detail,
+      }),
+    });
+    const built = await buildPathOnlyWorkerPrompt(promptText, resolvedAttachments, mediaText);
+    return { ...built, documents, retainedSpend };
   };
 
   const mapChatDecisionToDroidPermission = (
@@ -72989,19 +72968,10 @@ export function createAgentChatService(args: {
     const turnId = runtime.activeTurnId ?? undefined;
     emitSteerUserRow(managed, row, "accepted", turnId);
     persistChatState(managed);
-    const imagePrompt = runtime.dialect.imagePrompts.declared ? runtime.dialect.imagePrompts.behavior : null;
+    // A steer refused for its media (-32602) goes back on DAEX's queue, and
+    // the next turn's send has the path-only fallback.
     const blocks = midTurn?.style === "prompt" || midTurn?.style === "drain"
-      ? await buildAcpPromptBlocks({
-        promptText: prepared.promptText,
-        attachments: prepared.resolvedAttachments,
-        agentSupportsImages: runtime.session.connection.initializeResult?.agentCapabilities?.promptCapabilities?.image === true,
-        imagePrompt,
-        readAttachmentBytes: readResolvedAttachmentBytes,
-        inlineMedia: acpInlineMedia(
-          runtime.session.connection.initializeResult?.agentCapabilities?.promptCapabilities,
-          runtime.dialect.embeddedMediaKinds,
-        ),
-      })
+      ? await buildAcpPromptBlocks(acpPromptBlockArgsFor(runtime, prepared.promptText, prepared.resolvedAttachments))
       : [];
     // A clearing Stop, user cancel, runtime teardown, or turn end may have
     // landed while reading attachments. Refuse before sending so a cancelled
@@ -76819,10 +76789,9 @@ export function createAgentChatService(args: {
         // Copilot's models take no audio or video, so those go as a path the
         // agent can open. A PDF and any other file go as Copilot's own file
         // attachment, which its runtime reads for a model that takes it.
-        const mediaType = attachment.type === "file" ? attachmentMediaType(attachment._resolvedPath, attachment.mimeType) : null;
-        const mediaKind = mediaKindOfType(mediaType);
-        if (mediaType && (mediaKind === "audio" || mediaKind === "video")) {
-          notes.push(mediaAttachmentPathHint(attachment._resolvedPath, mediaType, mediaNotSupportedReason(mediaKind)));
+        const media = attachmentMedia(attachment, attachment._resolvedPath);
+        if (media && media.kind !== "pdf") {
+          notes.push(mediaNotSupportedHint(attachment._resolvedPath, media));
           continue;
         }
         attachments.push({ type: "file", path: attachment._resolvedPath });
@@ -77597,7 +77566,8 @@ export function createAgentChatService(args: {
       const sdkInput = droidLaneGuidance
         ? [droidLaneGuidance, "", "## User Request", composed].join("\n")
         : composed;
-      const { promptText: sdkPromptText, images, documents } = await buildDroidWorkerPrompt(
+      const { promptText: sdkPromptText, images, documents, retainedSpend } = await buildDroidWorkerPrompt(
+        managed,
         sdkInput,
         args.resolvedAttachments,
         runtime.modelId,
@@ -77609,6 +77579,7 @@ export function createAgentChatService(args: {
         settings: buildDroidSdkSessionSettings(managed, runtime.modelId),
         turnId,
       });
+      keepClaudeRetainedMedia(managed, retainedSpend);
       if (runtime.pendingDispatchAck?.turnId === turnId) {
         const pendingDispatchAck = runtime.pendingDispatchAck;
         runtime.pendingDispatchAck = undefined;
@@ -77786,6 +77757,8 @@ export function createAgentChatService(args: {
         ...(customInstructions?.trim() ? { customInstructions: customInstructions.trim() } : {}),
       });
       adoptDroidReplacementSession(managed, runtime, replaced?.newSessionId ?? "");
+      // The summary replaced the history, and the PDFs in it.
+      forgetClaudeRetainedMedia(managed);
       hooks.onBackendDispatched?.();
       emitChatEvent(managed, {
         type: "context_compact", trigger: "manual", state: "completed", provider: "droid", detection: "provider", compactionId,

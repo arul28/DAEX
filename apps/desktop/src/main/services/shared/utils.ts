@@ -931,10 +931,23 @@ export async function readAgentAccessibleFileBytes(args: {
   return readFileWithinRootSecure(root, absPath);
 }
 
+/** A file over the size a secure read allows. The message is the one callers have always matched. */
+export class FileTooLargeError extends Error {
+  constructor(readonly size: number) {
+    super(`File is too large (${size} bytes)`);
+    this.name = "FileTooLargeError";
+  }
+}
+
+/**
+ * Read a regular file inside `root`, refusing symlinks out of it and a path
+ * swapped during the open. `maxBytes` refuses a larger file with
+ * {@link FileTooLargeError}; `headBytes` reads only that many leading bytes.
+ */
 export function readFileWithinRootSecure(
   root: string,
   candidate: string,
-  options?: { maxBytes?: number },
+  options?: { maxBytes?: number; headBytes?: number },
 ): Buffer {
   let expectedPath: string;
   try {
@@ -954,7 +967,7 @@ export function readFileWithinRootSecure(
       throw new Error("Path is not a regular file");
     }
     if (options?.maxBytes != null && openStat.size > options.maxBytes) {
-      throw new Error(`File is too large (${openStat.size} bytes)`);
+      throw new FileTooLargeError(openStat.size);
     }
     const currentPath = resolvePathWithinRoot(root, expectedPath, { allowMissing: false });
     const currentStat = nonAsarFs.statSync(currentPath);
@@ -964,6 +977,11 @@ export function readFileWithinRootSecure(
     const sameDevice = openStat.dev === currentStat.dev || openStat.dev === 0 || currentStat.dev === 0;
     if (!sameDevice || openStat.ino !== currentStat.ino) {
       throw new Error("Path changed during open");
+    }
+    if (options?.headBytes != null) {
+      const head = Buffer.alloc(Math.min(options.headBytes, openStat.size));
+      const read = nonAsarFs.readSync(fd, head, 0, head.length, 0);
+      return head.subarray(0, read);
     }
     return nonAsarFs.readFileSync(fd);
   } finally {

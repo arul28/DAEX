@@ -4,10 +4,10 @@ import {
   formatAttachmentSize,
 } from "../../../shared/chatAttachmentLimits";
 import {
+  MEDIA_KIND_LABEL,
   mediaAttachmentPathHint,
   mediaBytesMatchKind,
-  mediaNotSupportedReason,
-  type AttachmentMediaKind,
+  type AttachmentMedia,
 } from "../../../shared/attachmentMedia";
 
 /**
@@ -24,9 +24,10 @@ import {
  * (`materializeWorkerImages`, `materializeWorkerPdfDocuments`), and the
  * AI-SDK content builder `buildStreamingUserContent` (test harness only).
  * Images there go through `fitImageForProviderInline`, which downscales them
- * to the provider limits. Audio, video and PDF go through
- * {@link decideMediaInline}, held to {@link MAX_PROVIDER_INLINE_FILE_BYTES}
- * per file and `MAX_PROVIDER_INLINE_MEDIA_TOTAL_BYTES` per message. ACP and
+ * to the provider limits. ACP audio, video and PDF and Droid PDFs go through
+ * {@link decideMediaInline}; Claude and Droid PDFs also spend the session's
+ * retained-media budget (`spendRetainedPdf`). OpenCode media file parts get
+ * the same per-file and per-message limits from `openCodeMediaFiles`. ACP and
  * the worker prompt text (`buildAgentPromptTextBlocks`) inline non-image text
  * only up to a 512 KB limit of their own. Whatever does not fit falls back to
  * a text hint naming the path, which every provider can still act on.
@@ -77,9 +78,20 @@ export function imageNotInlinedHintPart(
   return { type: "text", text: `\n${imageNotInlinedText(displayPath, reason)}` };
 }
 
+/** The stand-in for an attachment that could not be read. */
+export function attachmentUnavailableText(displayPath: string): string {
+  return `Attachment unavailable: ${displayPath}`;
+}
+
+/** The stand-in for a binary file that is not audio, video or PDF. */
+export function binaryFileHint(pathHint: string): string {
+  return `${pathHint} Binary file: open it from that path with your tools if you need it.`;
+}
+
 /**
- * The inline budget one message spends on audio, video and PDF bytes. Make one
- * per message and pass it to every {@link decideMediaInline} call for it.
+ * The inline budget one message spends on audio, video and PDF, in base64
+ * bytes. Make one per message and pass it to every {@link decideMediaInline}
+ * call for it.
  */
 export type InlineMediaBudget = { remainingBytes: number };
 
@@ -91,37 +103,46 @@ export type MediaInlineDecision =
   | { inline: true }
   | { inline: false; hint: string };
 
+/** Base64 bytes `rawBytes` raw bytes take in a request. */
+function base64Size(rawBytes: number): number {
+  return 4 * Math.ceil(rawBytes / 3);
+}
+
+/** Spend a file of `rawBytes` from the message's budget; false (nothing spent) when it does not fit. */
+export function spendInlineMediaBudget(budget: InlineMediaBudget, rawBytes: number): boolean {
+  const cost = base64Size(rawBytes);
+  if (cost > budget.remainingBytes) return false;
+  budget.remainingBytes -= cost;
+  return true;
+}
+
 /**
- * Whether an audio, video or PDF file goes inline, or as a path hint that says
- * why not. The file goes inline only when the model takes this kind, the bytes
- * really are this kind, the file fits {@link MAX_PROVIDER_INLINE_FILE_BYTES},
- * and the message's budget still has room. An inline file spends the budget.
+ * Whether an audio, video or PDF file the model takes goes inline, or as a
+ * path hint that says why not. The file goes inline only when it fits
+ * {@link MAX_PROVIDER_INLINE_FILE_BYTES}, its bytes really are this kind, and
+ * the message's budget still has room. An inline file spends the budget.
  */
 export function decideMediaInline(args: {
   agentPath: string;
-  mimeType: string;
-  kind: AttachmentMediaKind;
-  bytes: Uint8Array;
-  modelTakesKind: boolean;
+  media: AttachmentMedia;
+  /** The file's size, known before or after it is read. */
+  byteLength: number;
+  /** The bytes, or null when the size alone already rules the file out. */
+  bytes: Uint8Array | null;
   budget: InlineMediaBudget;
-  /** The per-file limit this call site enforces; defaults to the shared one. */
-  maxFileBytes?: number;
 }): MediaInlineDecision {
   const pathHint = (reason: string): MediaInlineDecision => ({
     inline: false,
-    hint: mediaAttachmentPathHint(args.agentPath, args.mimeType, reason),
+    hint: mediaAttachmentPathHint(args.agentPath, args.media.type, reason),
   });
-  if (!args.modelTakesKind) return pathHint(mediaNotSupportedReason(args.kind));
-  const maxFileBytes = args.maxFileBytes ?? MAX_PROVIDER_INLINE_FILE_BYTES;
-  if (args.bytes.byteLength > maxFileBytes) {
-    return pathHint(`it is ${formatAttachmentSize(args.bytes.byteLength)}, over the ${formatAttachmentSize(maxFileBytes)} inline limit`);
+  if (args.byteLength > MAX_PROVIDER_INLINE_FILE_BYTES) {
+    return pathHint(`it is ${formatAttachmentSize(args.byteLength)}, over the ${formatAttachmentSize(MAX_PROVIDER_INLINE_FILE_BYTES)} inline limit`);
   }
-  if (!mediaBytesMatchKind(args.bytes, args.kind)) {
-    return pathHint(`its bytes are not a readable ${args.kind === "pdf" ? "PDF" : args.kind} file`);
+  if (!args.bytes || !mediaBytesMatchKind(args.bytes, args.media.kind)) {
+    return pathHint(`its bytes are not a readable ${MEDIA_KIND_LABEL[args.media.kind]} file`);
   }
-  if (args.bytes.byteLength > args.budget.remainingBytes) {
+  if (!spendInlineMediaBudget(args.budget, args.byteLength)) {
     return pathHint(`this message already carries the ${formatAttachmentSize(MAX_PROVIDER_INLINE_MEDIA_TOTAL_BYTES)} of inline media one message may hold`);
   }
-  args.budget.remainingBytes -= args.bytes.byteLength;
   return { inline: true };
 }

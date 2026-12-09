@@ -19,7 +19,7 @@ const MEDIA_TYPES_BY_EXTENSION: Readonly<Record<string, string>> = {
   ".mp3": "audio/mpeg",
   ".oga": "audio/ogg",
   ".ogg": "audio/ogg",
-  ".opus": "audio/opus",
+  ".opus": "audio/ogg",
   ".wav": "audio/wav",
   ".weba": "audio/webm",
   ".3gp": "video/3gpp",
@@ -30,6 +30,7 @@ const MEDIA_TYPES_BY_EXTENSION: Readonly<Record<string, string>> = {
   ".mp4": "video/mp4",
   ".mpeg": "video/mpeg",
   ".mpg": "video/mpeg",
+  ".ogv": "video/ogg",
   ".webm": "video/webm",
   ".pdf": "application/pdf",
 };
@@ -58,7 +59,7 @@ function canonicalMediaType(mimeType: string | null | undefined): string | null 
 }
 
 /** The kind of a MIME type, or null when it is not audio, video or PDF. */
-export function mediaKindOfType(mimeType: string | null | undefined): AttachmentMediaKind | null {
+function mediaKindOfType(mimeType: string | null | undefined): AttachmentMediaKind | null {
   const type = canonicalMediaType(mimeType);
   if (!type) return null;
   if (type === "application/pdf") return "pdf";
@@ -80,9 +81,22 @@ export function attachmentMediaType(filePath: string, mimeType?: string | null):
   return extension ? MEDIA_TYPES_BY_EXTENSION[extension] ?? null : null;
 }
 
-/** The media kind of an attachment, or null when it is not audio, video or PDF. */
-export function attachmentMediaKind(filePath: string, mimeType?: string | null): AttachmentMediaKind | null {
-  return mediaKindOfType(attachmentMediaType(filePath, mimeType));
+/** An audio, video or PDF attachment's MIME type and kind. */
+export type AttachmentMedia = { type: string; kind: AttachmentMediaKind };
+
+/**
+ * The media type and kind of a local file attachment, or null for an image, an
+ * image URL, or any other file. `agentPath` is the path the agent is told,
+ * which names the extension when the attachment itself has no `mimeType`.
+ */
+export function attachmentMedia(
+  attachment: { type: string; mimeType?: string | null },
+  agentPath: string,
+): AttachmentMedia | null {
+  if (attachment.type !== "file") return null;
+  const type = attachmentMediaType(agentPath, attachment.mimeType);
+  const kind = mediaKindOfType(type);
+  return type && kind ? { type, kind } : null;
 }
 
 function asciiAt(bytes: Uint8Array, start: number, end: number): string {
@@ -119,11 +133,13 @@ export function mediaBytesMatchKind(bytes: Uint8Array, kind: AttachmentMediaKind
     const form = asciiAt(bytes, 8, 12);
     return kind === "audio" ? form === "WAVE" : form === "AVI ";
   }
+  // An Ogg container carries audio (`.ogg`, `.opus`) or video (`.ogv`).
+  if (head4 === "OggS") return true;
   if (kind === "video") {
     // MPEG program stream or elementary video stream.
     return bytes[0] === 0x00 && bytes[1] === 0x00 && bytes[2] === 0x01 && (bytes[3] === 0xBA || bytes[3] === 0xB3);
   }
-  if (head4 === "OggS" || head4 === "fLaC") return true;
+  if (head4 === "fLaC") return true;
   if (head4 === "FORM") {
     const form = asciiAt(bytes, 8, 12);
     return form === "AIFF" || form === "AIFC";
@@ -133,15 +149,16 @@ export function mediaBytesMatchKind(bytes: Uint8Array, kind: AttachmentMediaKind
   return bytes[0] === 0xFF && (bytes[1]! & 0xE0) === 0xE0;
 }
 
-const KIND_NOUN: Readonly<Record<AttachmentMediaKind, string>> = {
+/** How copy names each kind. */
+export const MEDIA_KIND_LABEL: Readonly<Record<AttachmentMediaKind, string>> = {
   audio: "audio",
   video: "video",
-  pdf: "PDF files",
+  pdf: "PDF",
 };
 
-/** Why a media file goes as a path: the model does not take this kind. */
-export function mediaNotSupportedReason(kind: AttachmentMediaKind): string {
-  return `this model cannot take ${KIND_NOUN[kind]} inline`;
+/** The opening of every media hint: the type and the path the agent opens. */
+export function mediaAttachedText(agentPath: string, mimeType: string): string {
+  return `[File attached (${mimeType}): ${agentPath}]`;
 }
 
 /**
@@ -150,5 +167,10 @@ export function mediaNotSupportedReason(kind: AttachmentMediaKind): string {
  * to open the file itself: a bare omission reads as a bug to the model.
  */
 export function mediaAttachmentPathHint(agentPath: string, mimeType: string, reason: string): string {
-  return `[File attached (${mimeType}): ${agentPath}] Not sent inline: ${reason}. Open it from that path with your tools if you need it.`;
+  return `${mediaAttachedText(agentPath, mimeType)} Not sent inline: ${reason}. Open it from that path with your tools if you need it.`;
+}
+
+/** The path hint for a media file the model does not take at all. */
+export function mediaNotSupportedHint(agentPath: string, media: AttachmentMedia): string {
+  return mediaAttachmentPathHint(agentPath, media.type, `this model cannot take ${MEDIA_KIND_LABEL[media.kind]} inline`);
 }

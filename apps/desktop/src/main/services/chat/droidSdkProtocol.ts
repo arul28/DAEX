@@ -301,6 +301,9 @@ export type DroidSdkWorkerInit = {
   systemPromptAppend?: string | null;
 };
 
+/** A PDF the Droid worker reads by path and sends as a native `files` document. */
+export type DroidSdkPdfDocument = { path: string; rootPath: string };
+
 /**
  * Worker-IPC image reference. Prefer `path` — never put multi-megabyte
  * screenshot bytes on this object. The worker materializes `{ data, mimeType }`
@@ -320,7 +323,7 @@ export type DroidSdkSendPrompt = {
    * PDFs the worker reads and sends as native `files` documents, by path like
    * images. Only for a model that reads PDFs; the others get path hints.
    */
-  documents?: Array<{ path: string; rootPath: string }>;
+  documents?: DroidSdkPdfDocument[];
   settings: DroidSdkSessionSettings;
   /**
    * The host's turn id. The worker stamps it on the trailing `context_stats`

@@ -118,7 +118,7 @@ capabilities were checked on 2026-12-09. Re-verify when the pin moves.
   on its dialect); other ACP providers keep the stored session and fail the
   open. DAEX never passes `--app-data-dir`, so its own chats are never
   "another app's".
-- Images and embedded context; no audio.
+- Images and embedded context. Audio from 1.5.27 (`promptCapabilities.audio`).
 - `_meta.antigravity.systemPrompt.append` carries DAEX's lane guidance on every
   `session/new`, `resume` and `load` (`systemPromptMeta`).
 - Models are the `model` config option; `thought_level` (1.5.19: low, medium,

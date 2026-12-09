@@ -117,7 +117,7 @@ describe("buildAcpPromptBlocks", () => {
       attachment("/lane/demo.mp4", "file"),
       attachment("/lane/spec.pdf", "file"),
     ];
-    const build = (inlineMedia: ReturnType<typeof acpInlineMedia> | null, attachments = media) => buildAcpPromptBlocks({
+    const build = (inlineMedia: ReturnType<typeof acpInlineMedia> | undefined, attachments = media) => buildAcpPromptBlocks({
       promptText: "Look.",
       attachments,
       agentSupportsImages: true,
@@ -127,19 +127,22 @@ describe("buildAcpPromptBlocks", () => {
     });
 
     it("gives an agent without media capabilities a path hint for every media file, never an omission", async () => {
-      const blocks = await build(null);
+      const blocks = await build(undefined);
       const hints = blocks.filter((block) => block.type === "text" && block.text.includes("[File attached ("));
       expect(hints.map((block) => (block as { text: string }).text)).toEqual([
         "\n[File attached (audio/mpeg): /lane/note.mp3] Not sent inline: this model cannot take audio inline. Open it from that path with your tools if you need it.",
         "\n[File attached (video/mp4): /lane/demo.mp4] Not sent inline: this model cannot take video inline. Open it from that path with your tools if you need it.",
-        "\n[File attached (application/pdf): /lane/spec.pdf] Not sent inline: this model cannot take PDF files inline. Open it from that path with your tools if you need it.",
+        "\n[File attached (application/pdf): /lane/spec.pdf] Not sent inline: this model cannot take PDF inline. Open it from that path with your tools if you need it.",
       ]);
       expect(blocks.some((block) => block.type === "audio" || block.type === "resource")).toBe(false);
     });
 
     it("sends audio as an audio block on promptCapabilities.audio, and video and PDF only for the dialect's kinds", async () => {
       const blocks = await build(acpInlineMedia({ audio: true }, (capabilities) => (capabilities.audio ? ["video", "pdf"] : [])));
-      expect(blocks).toContainEqual({ type: "audio", data: mp3.toString("base64"), mimeType: "audio/mpeg" });
+      // The audio block follows its path, so an agent whose model cannot hear can open the file.
+      const audioIndex = blocks.findIndex((block) => block.type === "audio");
+      expect(blocks[audioIndex]).toEqual({ type: "audio", data: mp3.toString("base64"), mimeType: "audio/mpeg" });
+      expect(blocks[audioIndex - 1]).toEqual({ type: "text", text: "\n[File attached (audio/mpeg): /lane/note.mp3]" });
       expect(blocks).toContainEqual({
         type: "resource",
         resource: { uri: "file:///lane/demo.mp4", mimeType: "video/mp4", blob: mp4.toString("base64") },

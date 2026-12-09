@@ -8,7 +8,6 @@ import {
 } from "../../../shared/types/chat";
 import {
   readAgentAccessibleFileBytes,
-  readFileWithinRootSecure,
   type DirtyFileTextLookup,
 } from "../shared/utils";
 import {
@@ -17,22 +16,9 @@ import {
 } from "./attachmentInlineGuard";
 import { fitImageForProviderInline, PROVIDER_IMAGE_BYTE_MEDIA_TYPES } from "./providerInlineImage";
 import { labelAttachments } from "../../../shared/attachmentLabels";
-import {
-  attachmentMediaType,
-  mediaAttachmentPathHint,
-  mediaKindOfType,
-  mediaNotSupportedReason,
-} from "../../../shared/attachmentMedia";
+import { attachmentMedia, attachmentMediaType, mediaNotSupportedHint } from "../../../shared/attachmentMedia";
 import { basenameCrossPlatform } from "../../../shared/pathDisplay";
-import {
-  CLAUDE_RETAINED_MEDIA_MAX_BYTES,
-  CLAUDE_RETAINED_PDF_MAX_PAGES,
-  countPdfPages,
-  isPdfBytes,
-  remainingInlinePdfFileBytes,
-  retainedBytesForInline,
-  type ClaudeRetainedMedia,
-} from "./claudeInlineDocument";
+import { readRetainedPdf, retainedBytesForInline, type ClaudeRetainedMedia } from "./claudeInlineDocument";
 import type { Logger } from "../logging/logger";
 
 type ResolvedAgentChatFileRef = AgentChatFileRef & {
@@ -55,11 +41,8 @@ function sendsImageBytes(attachment: AgentChatFileRef): boolean {
  * session collecting more pages than the API accepts.
  */
 function isPdfDocumentCandidate(attachment: AgentChatFileRef, budget: ClaudeRetainedMedia | undefined): boolean {
-  if (!budget || attachment.type !== "file" || attachmentIsReferenceOnly(attachment)) return false;
-  const mimeType = "mimeType" in attachment && typeof attachment.mimeType === "string"
-    ? attachment.mimeType.split(";", 1)[0]?.trim().toLowerCase()
-    : undefined;
-  return mimeType === "application/pdf" || inferAttachmentMediaType(attachment) === "application/pdf";
+  if (!budget || attachmentIsReferenceOnly(attachment)) return false;
+  return attachmentMedia(attachment, attachment.path)?.kind === "pdf";
 }
 
 /**
@@ -68,12 +51,11 @@ function isPdfDocumentCandidate(attachment: AgentChatFileRef, budget: ClaudeReta
  * fit the document budget and any other file get the plain hint.
  */
 function claudePathHint(attachment: ResolvedAgentChatFileRef): string {
-  if (attachment.type !== "file" || attachmentIsReferenceOnly(attachment)) return attachmentPathHint(attachment);
+  if (attachmentIsReferenceOnly(attachment)) return attachmentPathHint(attachment);
   const agentPath = attachmentAgentPath(attachment);
-  const mediaType = attachmentMediaType(agentPath, attachment.mimeType);
-  const kind = mediaKindOfType(mediaType);
-  if (!mediaType || (kind !== "audio" && kind !== "video")) return attachmentPathHint(attachment);
-  return mediaAttachmentPathHint(agentPath, mediaType, mediaNotSupportedReason(kind));
+  const media = attachmentMedia(attachment, agentPath);
+  if (!media || media.kind === "pdf") return attachmentPathHint(attachment);
+  return mediaNotSupportedHint(agentPath, media);
 }
 
 /** Non-image extension-to-MIME lookup used by inferAttachmentMediaType. */
@@ -90,7 +72,6 @@ const ATTACHMENT_MEDIA_TYPES: Record<string, string> = {
   ".jsx": "text/jsx",
   ".md": "text/markdown",
   ".mjs": "text/javascript",
-  ".pdf": "application/pdf",
   ".py": "text/x-python",
   ".rb": "text/x-ruby",
   ".rs": "text/x-rustsrc",
@@ -170,31 +151,9 @@ function readPdfDocumentBlock(
     return null;
   };
   if (!secureRoot) return skip("no_root");
-  const remainingPages = CLAUDE_RETAINED_PDF_MAX_PAGES - budget.pages;
-  const maxBytes = remainingInlinePdfFileBytes(budget);
-  if (remainingPages <= 0) return skip("page_budget_spent", { pages: budget.pages });
-  if (maxBytes <= 0) return skip("byte_budget_spent", { bytes: budget.bytes });
-  let bytes: Buffer;
-  try {
-    bytes = readFileWithinRootSecure(secureRoot, resolvedPath, { maxBytes });
-  } catch (error) {
-    return skip("unreadable_or_too_large", {
-      maxBytes,
-      error: error instanceof Error ? error.message : String(error),
-    });
-  }
-  if (!isPdfBytes(bytes)) return skip("not_a_pdf");
-  const pages = countPdfPages(bytes);
-  if (pages == null) return skip("pages_unknown", { byteLength: bytes.length });
-  if (pages > remainingPages) return skip("over_page_budget", { pages, remainingPages });
-  const retainedBytes = retainedBytesForInline(bytes.length);
-  if (budget.bytes + retainedBytes > CLAUDE_RETAINED_MEDIA_MAX_BYTES) {
-    return skip("over_byte_budget", { retainedBytes, bytes: budget.bytes });
-  }
-  for (const total of spent ? [budget, spent] : [budget]) {
-    total.pages += pages;
-    total.bytes += retainedBytes;
-  }
+  const read = readRetainedPdf({ rootPath: secureRoot, filePath: resolvedPath, budget, spent });
+  if (!read.ok) return skip(read.reason, read.detail);
+  const bytes = read.bytes;
   return {
     type: "document",
     source: { type: "base64", media_type: "application/pdf", data: bytes.toString("base64") },

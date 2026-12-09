@@ -1,13 +1,12 @@
-import { Suspense, forwardRef, lazy, useEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type PointerEvent, type ReactNode } from "react";
-import { ArrowClockwise, Check, Copy, FilePdf, FilmStrip, GithubLogo, Globe, Image, PencilSimple, Play, WarningCircle, Waveform, X } from "@phosphor-icons/react";
+import { Suspense, forwardRef, useEffect, useRef, useState, type MouseEvent } from "react";
+import { ArrowClockwise, Check, Copy, GithubLogo, Globe, Image, PencilSimple, WarningCircle, X } from "@phosphor-icons/react";
 import type { AgentChatContextAttachment, AgentChatFileRef, ChatSurfaceMode } from "../../../shared/types";
 import type { OpenProjectBinding } from "../../../shared/types/core";
 import { chatContextAttachmentKey } from "../../../shared/chatContextAttachments";
 import { readAttachmentImageDataUrl } from "../../lib/attachmentImage";
 import { attachmentMachine } from "./draftAttachmentSources";
-import { useChatImageReader, useChatPaneScope } from "./agentChatApi";
-import { attachmentMediaType, mediaKindOfType, type AttachmentMediaKind } from "../../../shared/attachmentMedia";
-import { formatMediaDuration, useMediaTilePreview } from "./mediaAttachmentThumbnails";
+import { useChatImageReader } from "./agentChatApi";
+import { attachmentMedia } from "../../../shared/attachmentMedia";
 import { copyPictureToClipboard } from "../ui/MediaLightbox";
 import { formatAttachmentSize } from "../../../shared/chatAttachmentLimits";
 import { githubIssueIdentifier } from "../../../shared/laneGitHubIssue";
@@ -25,53 +24,20 @@ import {
   type ChatAttachmentAnnotateCallbacks,
   type ChatAttachmentAnnotationHandlers,
 } from "./chatAttachmentAnnotationTypes";
-/**
- * The preview popup pulls in the whole Files viewer platform — Monaco, the PDF
- * and document renderers, the CSV grid. That is a large amount of code for a
- * surface most chats never open, and the composer is on the app's hottest
- * render path, so it loads on first open rather than with the tray.
- */
-const ChatAttachmentPreviewModal = lazy(() => import("./ChatAttachmentPreviewModal")
-  .then((module) => ({ default: module.ChatAttachmentPreviewModal })));
+import {
+  ATTACHMENT_TILE_ACTION_CLASS,
+  ATTACHMENT_TILE_CLASS,
+  ChatAttachmentPreviewModal,
+  LINKED_HOVER_CLASS,
+  attachmentName,
+  handleImageAttachmentKeyDown,
+  linkedHoverHandlers,
+  useAttachmentPreview,
+  type LinkedHoverProps,
+} from "./chatAttachmentTileParts";
+import { MediaAttachmentTile } from "./MediaAttachmentTile";
 
-/**
- * The open-on-demand preview popup every attachment chip shares, so one popup
- * renders the whole set rather than each chip growing its own.
- *
- * `fallbackImageDataUrl` is the only thing the two callers differ on: an image
- * thumbnail has already loaded bytes, and those are the only way to render an
- * attachment that lives outside every workspace, where the Files viewers
- * cannot reach it. A file chip has no such bytes and passes nothing.
- *
- * `annotation` is set for a staged image the user may still change; the popup
- * then offers Annotate, and `openAnnotate` opens straight into it.
- */
-export function useAttachmentPreview(args: {
-  path: string;
-  title: string;
-  pin: OpenProjectBinding | null;
-  fallbackImageDataUrl?: string | null;
-  annotation?: ChatAttachmentAnnotateCallbacks | null;
-}): { open: () => void; openAnnotate: () => void; element: ReactNode } {
-  const [expanded, setExpanded] = useState<null | { annotate: boolean }>(null);
-  return {
-    open: () => setExpanded({ annotate: false }),
-    openAnnotate: () => setExpanded({ annotate: true }),
-    element: expanded ? (
-      <Suspense fallback={null}>
-        <ChatAttachmentPreviewModal
-          attachmentPath={args.path}
-          title={args.title}
-          pin={args.pin}
-          fallbackImageDataUrl={args.fallbackImageDataUrl}
-          annotation={args.annotation}
-          initialAnnotate={expanded.annotate}
-          onClose={() => setExpanded(null)}
-        />
-      </Suspense>
-    ) : null,
-  };
-}
+export { CHAT_IMAGE_ATTACHMENT_FOCUS_SELECTOR, useAttachmentPreview } from "./chatAttachmentTileParts";
 
 /**
  * The same preview popup, for a caller that picks the attachment at click time
@@ -105,14 +71,6 @@ export function ChatAttachmentPreviewDialog({
   );
 }
 
-function attachmentName(path: string): string {
-  // Split on both POSIX and Windows separators so a Windows path
-  // like "C:\\Users\\foo\\bar.png" yields "bar.png" instead of the
-  // full path.
-  const segments = path.split(/[/\\]/);
-  return segments.pop() || path;
-}
-
 /**
  * Keep the head and the extension, elide the middle. A file chip's two useful
  * ends are what the user named it and what type it is; truncating from the
@@ -124,28 +82,6 @@ function middleTruncateFilename(name: string, maxLength = 32): string {
   const head = Math.ceil((maxLength - 1) / 2);
   const tail = Math.floor((maxLength - 1) / 2);
   return `${name.slice(0, head)}…${name.slice(name.length - tail)}`;
-}
-
-/**
- * The linked-hover ring: a tray item lit while its inline `[Image #k]` chip in
- * the composer is hovered, and the reverse. Accent-tinted like the tray tone.
- */
-const LINKED_HOVER_CLASS =
-  "ring-1 ring-[color:color-mix(in_srgb,var(--chat-accent)_60%,transparent)] shadow-[0_0_0_3px_color-mix(in_srgb,var(--chat-accent)_18%,transparent)]";
-
-type LinkedHoverProps = {
-  /** True while this item's inline chip is hovered. */
-  highlighted?: boolean;
-  /** Reports pointer enter/leave so the matching inline chip can light up. */
-  onHoverChange?: (hovered: boolean) => void;
-};
-
-function linkedHoverHandlers(onHoverChange: LinkedHoverProps["onHoverChange"]) {
-  if (!onHoverChange) return {};
-  return {
-    onMouseEnter: () => onHoverChange(true),
-    onMouseLeave: () => onHoverChange(false),
-  };
 }
 
 export type ChatAttachmentPendingImage = {
@@ -161,48 +97,6 @@ export type ChatAttachmentPendingImage = {
   /** The failure was the link to the chat's machine: Retry, but nothing for ADE to hear about. */
   connectionTrouble?: boolean;
 };
-
-export const CHAT_IMAGE_ATTACHMENT_FOCUS_SELECTOR = "[data-chat-image-attachment-focus-target='true']";
-
-function focusAdjacentImageAttachment(currentTarget: HTMLElement, delta: -1 | 1): boolean {
-  const root = currentTarget.closest("[data-chat-attachment-tray='true']");
-  if (!(root instanceof HTMLElement)) return false;
-  const targets = Array.from(root.querySelectorAll<HTMLElement>(CHAT_IMAGE_ATTACHMENT_FOCUS_SELECTOR));
-  const currentIndex = targets.findIndex((target) => target === currentTarget || target.contains(currentTarget));
-  if (currentIndex < 0) return false;
-  const next = targets[currentIndex + delta];
-  if (!next) return false;
-  next.focus({ preventScroll: true });
-  return true;
-}
-
-function handleImageAttachmentKeyDown(
-  event: KeyboardEvent<HTMLElement>,
-  args: {
-    onRemove?: () => void;
-    onFocusPrompt?: () => void;
-  },
-): void {
-  if (event.key === "ArrowDown") {
-    if (!args.onFocusPrompt) return;
-    event.preventDefault();
-    event.stopPropagation();
-    args.onFocusPrompt();
-    return;
-  }
-  if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
-    if (!focusAdjacentImageAttachment(event.currentTarget, event.key === "ArrowLeft" ? -1 : 1)) return;
-    event.preventDefault();
-    event.stopPropagation();
-    return;
-  }
-  if (event.key !== "Backspace" && event.key !== "Delete") return;
-  if (!args.onRemove) return;
-  event.preventDefault();
-  event.stopPropagation();
-  args.onRemove();
-  args.onFocusPrompt?.();
-}
 
 function ContextAttachmentChip({
   attachment,
@@ -509,7 +403,7 @@ function ImageAttachmentPreview({
     <>
       <div
         className={cn(
-          "group/image relative h-14 w-14 shrink-0 overflow-hidden rounded-md border p-0 text-left transition-[color,background-color,box-shadow] focus:outline-none focus:ring-1 focus:ring-white/25",
+          ATTACHMENT_TILE_CLASS,
           toneClassName,
           highlighted ? LINKED_HOVER_CLASS : null,
         )}
@@ -565,7 +459,7 @@ function ImageAttachmentPreview({
         <span className="pointer-events-none absolute inset-0 flex items-start justify-end gap-1 bg-black/0 p-1 opacity-0 transition-opacity group-hover/image:bg-black/35 group-hover/image:opacity-100 group-focus-within/image:bg-black/35 group-focus-within/image:opacity-100">
           <button
             type="button"
-            className="pointer-events-auto inline-flex h-5 w-5 items-center justify-center rounded border border-fg/10 bg-black/70 text-white/80 transition-colors hover:bg-black hover:text-white"
+            className={ATTACHMENT_TILE_ACTION_CLASS}
             title={copyTitle}
             aria-label={`Copy ${name}`}
             onClick={copyImage}
@@ -589,7 +483,7 @@ function ImageAttachmentPreview({
           {onRemove ? (
             <button
               type="button"
-              className="pointer-events-auto inline-flex h-5 w-5 items-center justify-center rounded border border-fg/10 bg-black/70 text-white/80 transition-colors hover:bg-black hover:text-white"
+              className={ATTACHMENT_TILE_ACTION_CLASS}
               title={`Remove ${name}`}
               aria-label={`Remove ${name}`}
               onClick={(event) => {
@@ -600,172 +494,6 @@ function ImageAttachmentPreview({
               <X size={11} weight="bold" />
             </button>
           ) : null}
-        </span>
-      </div>
-      {preview.element}
-    </>
-  );
-}
-
-const MEDIA_KIND_ICON = { audio: Waveform, video: FilmStrip, pdf: FilePdf } as const;
-const MEDIA_KIND_NOUN = { audio: "Audio", video: "Video", pdf: "PDF" } as const;
-
-/**
- * A staged audio, video or PDF file as a tile the size of an image tile: a
- * video frame (move the pointer across it to scrub), the first PDF page, or
- * the audio's waveform, with its length or page count. When no thumbnail can
- * be made, the tile shows the kind icon, the name and the size.
- */
-function MediaAttachmentTile({
-  attachment,
-  kind,
-  mimeType,
-  toneClassName,
-  machinePin,
-  onRemove,
-  onFocusPrompt,
-  highlighted,
-  onHoverChange,
-}: {
-  attachment: AgentChatFileRef;
-  kind: AttachmentMediaKind;
-  mimeType: string;
-  toneClassName: string;
-  machinePin: OpenProjectBinding | null;
-  onRemove: (path: string) => void;
-  onFocusPrompt?: () => void;
-} & LinkedHoverProps) {
-  const name = attachmentName(attachment.path);
-  const preview = useAttachmentPreview({ path: attachment.path, title: name, pin: machinePin });
-  const laneId = useChatRuntimeScope().laneId;
-  const personalChat = useChatPaneScope() != null;
-  const { preview: thumbnail, markFailed } = useMediaTilePreview({
-    path: attachment.path,
-    kind,
-    mimeType,
-    pin: machinePin,
-    laneId,
-    disabled: personalChat,
-  });
-  const videoRef = useRef<HTMLVideoElement | null>(null);
-  const posterTimeRef = useRef(0);
-  const [durationSec, setDurationSec] = useState<number | null>(null);
-  const Icon = MEDIA_KIND_ICON[kind];
-
-  let corner: string | null = null;
-  if (thumbnail.state === "pdf") corner = `${thumbnail.pages} pp`;
-  else if (thumbnail.state === "audio" && thumbnail.durationSec != null) corner = formatMediaDuration(thumbnail.durationSec);
-  else if (thumbnail.state === "video" && durationSec != null) corner = formatMediaDuration(durationSec);
-  const sizeLabel = "sizeBytes" in thumbnail && thumbnail.sizeBytes != null ? formatAttachmentSize(thumbnail.sizeBytes) : null;
-  const spoken = [MEDIA_KIND_NOUN[kind], name, corner, sizeLabel].filter(Boolean).join(", ");
-
-  const scrub = (event: PointerEvent<HTMLElement>) => {
-    const video = videoRef.current;
-    if (!video || !Number.isFinite(video.duration) || video.duration <= 0) return;
-    const box = event.currentTarget.getBoundingClientRect();
-    const fraction = Math.min(1, Math.max(0, (event.clientX - box.left) / Math.max(1, box.width)));
-    video.currentTime = fraction * video.duration;
-  };
-
-  return (
-    <>
-      <div
-        className={cn(
-          "group/image relative h-14 w-14 shrink-0 overflow-hidden rounded-md border p-0 text-left transition-[color,background-color,box-shadow] focus:outline-none focus:ring-1 focus:ring-white/25",
-          toneClassName,
-          highlighted ? LINKED_HOVER_CLASS : null,
-        )}
-        data-chat-attachment-path={attachment.path}
-        data-chat-media-kind={kind}
-        {...linkedHoverHandlers(onHoverChange)}
-      >
-        <button
-          type="button"
-          className="block h-full w-full p-0 focus:outline-none focus:ring-1 focus:ring-white/30"
-          title={sizeLabel ? `${name} — ${sizeLabel}` : name}
-          aria-label={`Open ${spoken}`}
-          data-chat-image-attachment-focus-target="true"
-          onKeyDown={(event) => handleImageAttachmentKeyDown(event, {
-            onRemove: () => onRemove(attachment.path),
-            onFocusPrompt,
-          })}
-          onClick={preview.open}
-          onPointerMove={thumbnail.state === "video" ? scrub : undefined}
-          onPointerLeave={thumbnail.state === "video" ? () => {
-            if (videoRef.current) videoRef.current.currentTime = posterTimeRef.current;
-          } : undefined}
-        >
-          {thumbnail.state === "video" ? (
-            <video
-              ref={videoRef}
-              src={thumbnail.url}
-              muted
-              playsInline
-              preload="auto"
-              className="pointer-events-none h-full w-full object-cover"
-              aria-hidden
-              onLoadedMetadata={(event) => {
-                const video = event.currentTarget;
-                const duration = Number.isFinite(video.duration) ? video.duration : null;
-                setDurationSec(duration);
-                // A frame a little way in: the first one is often black.
-                posterTimeRef.current = duration ? Math.min(1, duration * 0.1) : 0;
-                video.currentTime = posterTimeRef.current;
-              }}
-              onError={markFailed}
-            />
-          ) : thumbnail.state === "pdf" ? (
-            <img src={thumbnail.imageUrl} alt="" className="h-full w-full bg-white object-cover object-top" draggable={false} />
-          ) : thumbnail.state === "audio" && thumbnail.peaks ? (
-            <span className="flex h-full w-full items-center justify-center gap-px bg-black/18 px-1.5 pb-3 pt-2" aria-hidden>
-              {thumbnail.peaks.map((peak, index) => (
-                <span
-                  // Bars never reorder; the index is the bar.
-                  key={index}
-                  className="w-[1.5px] rounded-full bg-current opacity-75"
-                  style={{ height: `${Math.max(8, Math.round(peak * 100))}%` }}
-                />
-              ))}
-            </span>
-          ) : thumbnail.state === "loading" ? (
-            <span className="flex h-full w-full animate-pulse items-center justify-center bg-black/18 text-current/45" aria-hidden>
-              <Icon size={18} weight="bold" />
-            </span>
-          ) : (
-            <span className="flex h-full w-full flex-col items-center justify-center gap-0.5 bg-black/18 px-1 text-current/65" aria-hidden>
-              <Icon size={thumbnail.state === "audio" ? 18 : 16} weight="bold" />
-              {thumbnail.state === "fallback" ? (
-                <>
-                  <span className="w-full truncate text-center text-[8px] leading-tight text-current/80">{name}</span>
-                  {sizeLabel ? <span className="text-[7px] leading-none tabular-nums text-current/55">{sizeLabel}</span> : null}
-                </>
-              ) : null}
-            </span>
-          )}
-        </button>
-        {thumbnail.state === "video" ? (
-          <span className="pointer-events-none absolute left-1 top-1 inline-flex h-3.5 w-3.5 items-center justify-center rounded-full bg-black/60 text-white/90" aria-hidden>
-            <Play size={7} weight="fill" />
-          </span>
-        ) : null}
-        {corner ? (
-          <span className="pointer-events-none absolute bottom-0.5 right-0.5 rounded bg-black/65 px-1 py-px text-[8px] font-medium tabular-nums text-white/85" aria-hidden>
-            {corner}
-          </span>
-        ) : null}
-        <span className="pointer-events-none absolute inset-0 flex items-start justify-end p-1 opacity-0 transition-opacity group-focus-within/image:opacity-100 group-hover/image:opacity-100">
-          <button
-            type="button"
-            className="pointer-events-auto inline-flex h-5 w-5 items-center justify-center rounded border border-fg/10 bg-black/70 text-white/80 transition-colors hover:bg-black hover:text-white"
-            title={`Remove ${name}`}
-            aria-label={`Remove ${name}`}
-            onClick={(event) => {
-              event.stopPropagation();
-              onRemove(attachment.path);
-            }}
-          >
-            <X size={11} weight="bold" />
-          </button>
         </span>
       </div>
       {preview.element}
@@ -1185,15 +913,13 @@ export const ChatAttachmentTray = forwardRef<HTMLDivElement, ChatAttachmentTrayP
         }
         // In the composer an audio, video or PDF file is a tile beside the
         // images; a sent message keeps its chip (and its inline audio player).
-        const mediaType = onRemove ? attachmentMediaType(attachment.path, attachment.mimeType) : null;
-        const mediaKind = mediaKindOfType(mediaType);
-        if (onRemove && mediaType && mediaKind) {
+        const media = onRemove ? attachmentMedia(attachment, attachment.path) : null;
+        if (media && onRemove) {
           return (
             <MediaAttachmentTile
               key={itemKey}
               attachment={attachment}
-              kind={mediaKind}
-              mimeType={mediaType}
+              media={media}
               toneClassName={chipTone}
               machinePin={ownerPin}
               onRemove={onRemove}

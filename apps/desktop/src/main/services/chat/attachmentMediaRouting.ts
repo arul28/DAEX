@@ -1,0 +1,157 @@
+import {
+  attachmentMedia,
+  mediaAttachedText,
+  mediaAttachmentPathHint,
+  mediaNotSupportedHint,
+  type AttachmentMediaKind,
+} from "../../../shared/attachmentMedia";
+import { attachmentAgentPath, attachmentIsReferenceOnly, type AgentChatFileRef } from "../../../shared/types/chat";
+import { readFileWithinRootSecure } from "../shared/utils";
+import { decideMediaInline, exceedsInlineFileLimit, newInlineMediaBudget, spendInlineMediaBudget } from "./attachmentInlineGuard";
+import { readRetainedPdf, type ClaudeRetainedMedia, type RetainedPdfSkip } from "./claudeInlineDocument";
+import type { DroidSdkPdfDocument } from "./droidSdkProtocol";
+import { MAX_PROVIDER_INLINE_FILE_BYTES, formatAttachmentSize } from "../../../shared/chatAttachmentLimits";
+
+/**
+ * Which audio, video and PDF attachments a provider gets as native files, and
+ * the path hints for the rest. Each function decides only; the caller sends.
+ */
+
+type RoutedAttachment = AgentChatFileRef & { _resolvedPath: string; _rootPath: string };
+
+/** Enough leading bytes to tell every supported container apart. */
+const MEDIA_SNIFF_BYTES = 4096;
+
+/** The first bytes of a file inside its attachment root, or null when it cannot be read. */
+function readHeadWithinRoot(rootPath: string, filePath: string): Buffer | null {
+  try {
+    return readFileWithinRootSecure(rootPath, filePath, { headBytes: MEDIA_SNIFF_BYTES });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The attachments OpenCode gets as file parts, which its server reads and
+ * sends to the model, and the path hints for the media it does not get. A
+ * media file goes as a file part only when the model lists its kind in
+ * `mediaInput` (absent: OpenCode was never asked, so OpenCode decides), it
+ * fits the per-file and per-message limits, and its first bytes are that kind.
+ * A reference-only attachment gets no file part; its path hint is the caller's.
+ */
+export function openCodeMediaFiles(args: {
+  attachments: readonly RoutedAttachment[];
+  mediaInput: readonly AttachmentMediaKind[] | undefined;
+  byteSize: (attachment: RoutedAttachment) => number | null;
+}): { filePaths: string[]; hints: string[] } {
+  const filePaths: string[] = [];
+  const hints: string[] = [];
+  const budget = newInlineMediaBudget();
+  for (const attachment of args.attachments) {
+    if (attachmentIsReferenceOnly(attachment)) continue;
+    const agentPath = attachmentAgentPath(attachment);
+    const media = attachmentMedia(attachment, agentPath);
+    if (media) {
+      if (args.mediaInput && !args.mediaInput.includes(media.kind)) {
+        hints.push(mediaNotSupportedHint(agentPath, media));
+        continue;
+      }
+      const size = args.byteSize(attachment);
+      if (size != null) {
+        const tooLarge = exceedsInlineFileLimit(size);
+        const decision = decideMediaInline({
+          agentPath,
+          media,
+          byteLength: size,
+          bytes: tooLarge ? null : readHeadWithinRoot(attachment._rootPath, attachment._resolvedPath),
+          budget,
+        });
+        if (!decision.inline) {
+          hints.push(decision.hint);
+          continue;
+        }
+      }
+    }
+    filePaths.push(attachment._resolvedPath);
+  }
+  return { filePaths, hints };
+}
+
+/**
+ * Whether a Droid model reads a PDF `document` block: Anthropic's Claude
+ * models do. A bring-your-own-key `custom:` model may sit behind any proxy,
+ * so its name proves nothing.
+ */
+export function droidModelReadsPdf(modelId: string | null | undefined): boolean {
+  const id = modelId?.trim() ?? "";
+  return !id.toLowerCase().startsWith("custom:") && /(?:^|[^a-z])claude/i.test(id);
+}
+
+/** The words a path hint gives for a PDF that did not fit (`RetainedPdfSkip.reason`). */
+function retainedPdfSkipReason(reason: string): string {
+  switch (reason) {
+    case "not_a_pdf":
+      return "its bytes are not a readable PDF file";
+    case "pages_unknown":
+      return "its pages could not be counted, so it may not fit what this chat can send";
+    case "unreadable_or_too_large":
+      return `it could not be read, or it is over the ${formatAttachmentSize(MAX_PROVIDER_INLINE_FILE_BYTES)} inline limit`;
+    case "over_message_budget":
+      return "this message already carries as much inline media as one message may hold";
+    default:
+      return "this chat already carries as many PDF pages and bytes as it can resend";
+  }
+}
+
+/**
+ * The PDFs Droid sends as native documents. Factory resends a session's
+ * history on every turn like Claude Code does, so each PDF must fit the
+ * session's retained budget (`readRetainedPdf`), which it then spends. It
+ * must first fit the message's own inline budget, which the worker holds it
+ * to again, so no budget is spent on a PDF the worker would leave out. The
+ * rest go as the path hints the prompt text already gives.
+ */
+export function droidPdfDocuments(args: {
+  attachments: readonly RoutedAttachment[];
+  modelId: string | null | undefined;
+  budget: ClaudeRetainedMedia;
+  spent: ClaudeRetainedMedia;
+  byteSize: (attachment: RoutedAttachment) => number | null;
+  onSkip: (attachment: RoutedAttachment, skip: RetainedPdfSkip) => void;
+}): { documents: DroidSdkPdfDocument[]; mediaText: Map<RoutedAttachment, string> } {
+  const documents: DroidSdkPdfDocument[] = [];
+  const mediaText = new Map<RoutedAttachment, string>();
+  if (!droidModelReadsPdf(args.modelId)) return { documents, mediaText };
+  const messageBudget = newInlineMediaBudget();
+  for (const attachment of args.attachments) {
+    if (attachmentIsReferenceOnly(attachment) || !attachment._rootPath?.trim()) continue;
+    const agentPath = attachmentAgentPath(attachment);
+    if (attachmentMedia(attachment, agentPath)?.kind !== "pdf") continue;
+    const skip = (skipped: RetainedPdfSkip) => {
+      args.onSkip(attachment, skipped);
+      mediaText.set(attachment, mediaAttachmentPathHint(agentPath, "application/pdf", retainedPdfSkipReason(skipped.reason)));
+    };
+    // Tried on a copy: the message budget is spent only once the session's is.
+    const size = args.byteSize(attachment);
+    const afterThis = { ...messageBudget };
+    if (size == null || !spendInlineMediaBudget(afterThis, size)) {
+      skip({ reason: size == null ? "unreadable_or_too_large" : "over_message_budget", detail: { size } });
+      continue;
+    }
+    const read = readRetainedPdf({
+      rootPath: attachment._rootPath,
+      filePath: attachment._resolvedPath,
+      budget: args.budget,
+      spent: args.spent,
+      maxFileBytes: MAX_PROVIDER_INLINE_FILE_BYTES,
+    });
+    if (!read.ok) {
+      skip(read);
+      continue;
+    }
+    messageBudget.remainingBytes = afterThis.remainingBytes;
+    documents.push({ path: attachment._resolvedPath, rootPath: attachment._rootPath });
+    mediaText.set(attachment, mediaAttachedText(agentPath, "application/pdf"));
+  }
+  return { documents, mediaText };
+}

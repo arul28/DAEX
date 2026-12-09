@@ -1168,13 +1168,16 @@ the running thread's reported limit is authoritative. See
 
 The composer takes audio, video and PDF files for every provider; they show
 as tiles beside the image tiles (`MediaAttachmentTile`, thumbnails made in the
-renderer by `mediaAttachmentThumbnails.ts`; the phone has its own tiles). The
-kind and MIME type come from `shared/attachmentMedia.ts`. A file goes inline
-only when the model takes that kind natively, its bytes match the kind, it is
-10 MB or less, and the message holds no more than 20 MB of inline media
-(`decideMediaInline`). Every other file goes as a path hint that names the
-type and the reason, so the agent opens it with its own tools. A media file
-is never dropped.
+renderer by `mediaAttachmentThumbnails.ts` for files up to 25 MB, 15 MB for a
+PDF; the phone has its own tiles in `WorkChatMediaTile.swift`). The kind and
+MIME type come from `shared/attachmentMedia.ts`. A file goes inline only when
+the model takes that kind natively, its bytes match the kind, it is 10 MB or
+less, and the message holds no more than 20 MB of inline media as base64
+(`decideMediaInline`; OpenCode checks the same in `openCodeMediaFiles`). A
+Claude or Droid PDF must also fit the session's retained-media budget
+(`readRetainedPdf`, reset on compaction). Every other file goes as a path hint
+that names the type and the reason, so the agent opens it with its own tools.
+An inline audio block also carries its path. A media file is never dropped.
 
 | Provider | PDF | Audio | Video |
 |---|---|---|---|
@@ -1183,7 +1186,7 @@ is never dropped.
 | ACP (Qwen, any agent with `promptCapabilities.audio`) | path | `audio` block | path |
 | Droid on a Claude model | native `files` document | path | path |
 | Copilot | Copilot's own file attachment | path | path |
-| OpenCode | file part when the model lists `pdf` | file part when it lists `audio` | file part when it lists `video` |
+| OpenCode | file part when the model lists `pdf` (or OpenCode never reported its inputs) | same, for `audio` | same, for `video` |
 | Muse | path | path | `media/upload` (MP4, MOV) |
 | Codex, Cursor, Pi, other ACP agents | path | path | path |
 

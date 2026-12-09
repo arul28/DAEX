@@ -49,6 +49,9 @@ import type {
 import type { SkillDeliveryMechanism } from "../../skills/skillDelivery";
 export { ACP_PROVIDER_IDS, type AcpProviderId } from "../../../../shared/acpProviderMetadata";
 
+/** Media kinds an ACP agent reads from an embedded `resource` blob. Audio has its own block. */
+export type AcpResourceMediaKind = Exclude<AttachmentMediaKind, "audio">;
+
 /** Settings shows a preview label. Pickers show every provider the same way. */
 export type AcpProviderTier = "first_class" | "preview";
 
@@ -946,7 +949,7 @@ export type AcpDialectBase = {
    * so video and PDF go inline only for a dialect that lists them here; any
    * other media file goes as a path hint.
    */
-  readonly embeddedMediaKinds?: (capabilities: AcpPromptCapabilities) => readonly AttachmentMediaKind[];
+  readonly embeddedMediaKinds?: (capabilities: AcpPromptCapabilities) => readonly AcpResourceMediaKind[];
 
   /**
    * A message sent while a turn runs that joins the running turn, when this

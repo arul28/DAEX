@@ -68,7 +68,6 @@ import {
   type AcpTurnFailure,
   type AcpUsageSample,
 } from "./acpHostTypes";
-import { isAcpInlineMediaBlock } from "./acpPromptBlocks";
 import { createAcpEventTranslator, usageSampleToEvents, type AcpEventTranslator } from "./acpEventTranslator";
 import { createAcpTurnTelemetry, type AcpDoneTelemetry } from "./acpTurnTelemetry";
 import { createAcpMidTurnDelivery, type AcpMidTurnArgs, type AcpMidTurnResult } from "./acpMidTurn";
@@ -85,6 +84,7 @@ import {
   ACP_METHOD,
   ACP_RPC_INVALID_PARAMS,
   ACP_RPC_RESOURCE_NOT_FOUND,
+  isAcpInlineMediaBlock,
   hasAcpLoadSessionCapability,
   hasAcpSessionCapability,
   normalizeAcpConfigOptions,
@@ -1073,7 +1073,11 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
             provider: dialect.providerId,
             error: getErrorMessage(error),
           });
-          return await sendPrompt(withAgentCommands(await pathOnlyBlocks()));
+          const fallback = withAgentCommands(await pathOnlyBlocks());
+          // A Stop while the fallback was built: the agent has no prompt to
+          // cancel, so none is sent, and the turn ends as stopped.
+          if (cancelRequested || isInterrupted?.() === true) return { stopReason: "cancelled" };
+          return await sendPrompt(fallback);
         }
       };
       cancelRequested = false;

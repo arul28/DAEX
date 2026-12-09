@@ -429,9 +429,9 @@ export const antigravityDialect = defineAcpDialect({
   // Edit paths, a new file's text and command output (antigravitySessionUpdates.ts).
   normalizeSessionUpdate: normalizeAntigravitySessionUpdate,
   // 1.5.27 added media prompts and advertises `promptCapabilities.audio`; it
-  // reads audio, video and PDF resource blobs. Before it a resource never
-  // reached the model (1.5.6), so older builds get path hints.
-  embeddedMediaKinds: (capabilities) => (capabilities.audio === true ? ["audio", "video", "pdf"] : []),
+  // reads video and PDF resource blobs (audio has its own block). Before it a
+  // resource never reached the model (1.5.6), so older builds get path hints.
+  embeddedMediaKinds: (capabilities) => (capabilities.audio === true ? ["video", "pdf"] : []),
   // A session agy cannot read fails every `session/load` with -32603, and one
   // that takes agy down does so on every try: either opens a new session.
   loadFailureOpensNewSession: true,

@@ -1,15 +1,30 @@
 import { useEffect, useState } from "react";
 import type { AttachmentMediaKind } from "../../../shared/attachmentMedia";
-import { MAX_CHAT_ATTACHMENT_BYTES } from "../../../shared/chatAttachmentLimits";
 import type { OpenProjectBinding } from "../../../shared/types/core";
 import { createPinnedFilesApi } from "../files/v2/pinnedFilesApi";
-import { streamFileBytes } from "../files/v2/streamBytes";
+import { FileTooLargeToStreamError, streamFileBytes } from "../files/v2/streamBytes";
 import { loadPdfjs } from "../files/v2/viewers/pdfLoader";
 import { requireChatPin } from "./chatMachinePin";
 import { classifyMediaPath } from "./chatWorkspacePaths";
 
-/** Audio over this size gets no waveform: decoding it would hold too much memory. */
-const MAX_WAVEFORM_AUDIO_BYTES = 25 * 1024 * 1024;
+/**
+ * The largest file each kind reads for its thumbnail. A larger one shows the
+ * kind icon, name and size: a 56 px picture is not worth moving 50 MB over a
+ * remote link and holding it in the window. Audio past its cap also gets no
+ * waveform, because decoding it would hold too much memory.
+ */
+const THUMBNAIL_MAX_BYTES: Readonly<Record<AttachmentMediaKind, number>> = {
+  audio: 25 * 1024 * 1024,
+  video: 25 * 1024 * 1024,
+  pdf: 15 * 1024 * 1024,
+};
+/**
+ * The rate the decoded waveform is kept at: Chromium's lowest. 24 peak bars
+ * need no more, and the kept buffer is 16 times smaller than at 48 kHz. The
+ * decode itself still runs at the file's rate, so the audio cap is the guard
+ * on peak memory.
+ */
+const WAVEFORM_SAMPLE_RATE = 3000;
 /** Bars in a tile's waveform. */
 const WAVEFORM_BARS = 24;
 /** Longest side of a PDF page thumbnail: twice the 56 px tile, for sharp pixels. */
@@ -25,7 +40,7 @@ export type MediaTilePreview =
   | { state: "fallback"; sizeBytes: number | null }
   | { state: "video"; url: string; sizeBytes: number }
   | { state: "pdf"; imageUrl: string; pages: number; sizeBytes: number }
-  | { state: "audio"; peaks: number[] | null; durationSec: number | null; sizeBytes: number };
+  | { state: "audio"; peaks: number[]; durationSec: number | null; sizeBytes: number };
 
 /** Peak level of each slice of the first channel, scaled so the loudest bar is 1. */
 function waveformPeaks(samples: Float32Array, bars: number): number[] {
@@ -44,39 +59,15 @@ function waveformPeaks(samples: Float32Array, bars: number): number[] {
   return loudest > 0 ? peaks.map((peak) => peak / loudest) : peaks;
 }
 
-async function decodeAudio(bytes: Uint8Array<ArrayBuffer>): Promise<{ peaks: number[] | null; durationSec: number | null }> {
-  if (bytes.byteLength > MAX_WAVEFORM_AUDIO_BYTES) {
-    return { peaks: null, durationSec: await mediaDuration(bytes, "audio") };
-  }
-  const context = new AudioContext();
-  try {
-    // `decodeAudioData` detaches the buffer it gets, so it gets a copy.
-    const buffer = await context.decodeAudioData(bytes.slice().buffer);
-    return {
-      peaks: buffer.numberOfChannels ? waveformPeaks(buffer.getChannelData(0), WAVEFORM_BARS) : null,
-      durationSec: Number.isFinite(buffer.duration) ? buffer.duration : null,
-    };
-  } finally {
-    void context.close().catch(() => {});
-  }
-}
-
-/** The duration from the media element's metadata, or null when it cannot play the file. */
-function mediaDuration(bytes: Uint8Array<ArrayBuffer>, kind: "audio" | "video"): Promise<number | null> {
-  return new Promise((resolve) => {
-    const url = URL.createObjectURL(new Blob([bytes]));
-    const element = document.createElement(kind);
-    const finish = (value: number | null) => {
-      element.removeAttribute("src");
-      element.load();
-      URL.revokeObjectURL(url);
-      resolve(value);
-    };
-    element.preload = "metadata";
-    element.onloadedmetadata = () => finish(Number.isFinite(element.duration) ? element.duration : null);
-    element.onerror = () => finish(null);
-    element.src = url;
-  });
+async function decodeAudio(bytes: Uint8Array<ArrayBuffer>): Promise<{ peaks: number[]; durationSec: number | null }> {
+  // Decoding resamples to the context's rate; the one frame of length is unused.
+  const context = new OfflineAudioContext(1, 1, WAVEFORM_SAMPLE_RATE);
+  // `decodeAudioData` detaches the buffer it gets; the bytes are not used after.
+  const buffer = await context.decodeAudioData(bytes.buffer);
+  return {
+    peaks: waveformPeaks(buffer.getChannelData(0), WAVEFORM_BARS),
+    durationSec: Number.isFinite(buffer.duration) ? buffer.duration : null,
+  };
 }
 
 async function renderPdfFirstPage(bytes: Uint8Array<ArrayBuffer>): Promise<{ imageUrl: string; pages: number }> {
@@ -134,7 +125,7 @@ export function useMediaTilePreview(args: {
           createPinnedFilesApi(requireChatPin(pin)),
           media.target.workspaceId,
           media.target.relativePath,
-          { maxBytes: MAX_CHAT_ATTACHMENT_BYTES, isCancelled: () => cancelled },
+          { refuseOverBytes: THUMBNAIL_MAX_BYTES[kind], isCancelled: () => cancelled },
         );
         if (cancelled) return;
         sizeBytes = bytes.byteLength;
@@ -148,7 +139,9 @@ export function useMediaTilePreview(args: {
           const audio = await decodeAudio(bytes);
           if (!cancelled) setPreview({ state: "audio", ...audio, sizeBytes });
         }
-      } catch {
+      } catch (error) {
+        // A file over its cap, or one this computer cannot decode: the plain tile.
+        if (error instanceof FileTooLargeToStreamError) sizeBytes = error.totalSize;
         if (!cancelled) setPreview({ state: "fallback", sizeBytes });
       }
     })();
@@ -168,13 +161,4 @@ export function useMediaTilePreview(args: {
       sizeBytes: "sizeBytes" in current ? current.sizeBytes : null,
     })),
   };
-}
-
-/** `m:ss`, or `h:mm:ss` from an hour. */
-export function formatMediaDuration(totalSeconds: number): string {
-  const whole = Math.max(0, Math.round(totalSeconds));
-  const hours = Math.floor(whole / 3600);
-  const minutes = Math.floor((whole % 3600) / 60);
-  const seconds = String(whole % 60).padStart(2, "0");
-  return hours ? `${hours}:${String(minutes).padStart(2, "0")}:${seconds}` : `${minutes}:${seconds}`;
 }

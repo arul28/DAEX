@@ -21,15 +21,16 @@ import {
 } from "../../../../shared/types/chat";
 import { labelAttachments } from "../../../../shared/attachmentLabels";
 import {
-  attachmentMediaType,
-  mediaAttachmentPathHint,
-  mediaKindOfType,
-  mediaNotSupportedReason,
-  type AttachmentMediaKind,
+  attachmentMedia,
+  mediaAttachedText,
+  mediaNotSupportedHint,
 } from "../../../../shared/attachmentMedia";
 import { hasNullByte } from "../../shared/utils";
 import {
+  attachmentUnavailableText,
+  binaryFileHint,
   decideMediaInline,
+  exceedsInlineFileLimit,
   imageAttachmentReferenceText,
   imageNotInlinedHintPart,
   imageNotInlinedText,
@@ -42,7 +43,7 @@ import {
   declaredImageMediaType,
 } from "../providerInlineImage";
 import { sniffImageMimeType } from "../../../../shared/imageSniff";
-import type { AcpImagePromptBehavior } from "./acpHostTypes";
+import type { AcpImagePromptBehavior, AcpResourceMediaKind } from "./acpHostTypes";
 import type { AcpContentBlock, AcpPromptCapabilities } from "./acpProtocolTypes";
 
 export type AcpResolvedAttachment = AgentChatFileRef & {
@@ -58,22 +59,24 @@ function textBlock(text: string): AcpTextBlock {
   return { type: "text", text };
 }
 
-function attachmentUnavailableText(attachment: AcpResolvedAttachment): AcpTextBlock {
-  return textBlock(`\nAttachment unavailable: ${attachment.path}`);
+function unavailableBlock(attachment: AcpResolvedAttachment): AcpTextBlock {
+  return textBlock(`\n${attachmentUnavailableText(attachment.path)}`);
 }
+
+const IMAGES_NOT_TAKEN = "this model cannot take images inline";
 
 /** The audio, video and PDF bytes an agent takes inline. */
 export type AcpInlineMedia = {
   /** `promptCapabilities.audio`: audio goes as an `audio` block. */
   readonly audio: boolean;
   /** Kinds that go as an embedded `resource` blob (`AcpDialect.embeddedMediaKinds`). */
-  readonly resourceKinds: ReadonlySet<AttachmentMediaKind>;
+  readonly resourceKinds: ReadonlySet<AcpResourceMediaKind>;
 };
 
 /** What the agent advertised at `initialize`, plus what its dialect adds. */
 export function acpInlineMedia(
   promptCapabilities: AcpPromptCapabilities | null | undefined,
-  embeddedMediaKinds: ((capabilities: AcpPromptCapabilities) => readonly AttachmentMediaKind[]) | undefined,
+  embeddedMediaKinds: ((capabilities: AcpPromptCapabilities) => readonly AcpResourceMediaKind[]) | undefined,
 ): AcpInlineMedia {
   const capabilities = promptCapabilities ?? {};
   return {
@@ -88,14 +91,14 @@ export type BuildAcpPromptBlocksArgs = {
   agentSupportsImages: boolean;
   imagePrompt: AcpImagePromptBehavior | null;
   readAttachmentBytes: (attachment: AcpResolvedAttachment) => Promise<Buffer>;
-  /** Absent or null: every audio, video and PDF file goes as a path hint. */
-  inlineMedia?: AcpInlineMedia | null;
+  /**
+   * The file's size on disk, or null when unknown. A media file over the
+   * inline limit then goes as a path hint without its bytes being read.
+   */
+  attachmentByteSize?: (attachment: AcpResolvedAttachment) => number | null;
+  /** Absent: every audio, video and PDF file goes as a path hint. */
+  inlineMedia?: AcpInlineMedia;
 };
-
-/** True when a block carries audio, video or PDF bytes (an `audio` block or a resource blob). */
-export function isAcpInlineMediaBlock(block: AcpContentBlock): boolean {
-  return block.type === "audio" || (block.type === "resource" && typeof block.resource.blob === "string");
-}
 
 export async function buildAcpPromptBlocks(
   args: BuildAcpPromptBlocksArgs,
@@ -112,7 +115,7 @@ export async function buildAcpPromptBlocks(
     if (attachment.type === "image-url") {
       const url = attachment.url?.trim();
       if (!url) {
-        blocks.push(attachmentUnavailableText(attachment));
+        blocks.push(unavailableBlock(attachment));
       } else if (args.agentSupportsImages && args.imagePrompt) {
         const mimeType = declaredImageMediaType(url);
         if (mimeType && !isProviderImageByteMediaType(mimeType)) {
@@ -129,7 +132,7 @@ export async function buildAcpPromptBlocks(
           uri: url,
         }));
       } else {
-        blocks.push(textBlock(`\n${imageNotInlinedText(url, "this model cannot take images inline")}`));
+        blocks.push(textBlock(`\n${imageNotInlinedText(url, IMAGES_NOT_TAKEN)}`));
       }
       continue;
     }
@@ -153,11 +156,18 @@ export async function buildAcpPromptBlocks(
     // An audio, video or PDF file the agent cannot take inline goes as a path
     // hint before its bytes are read: a 50 MB video is never loaded for nothing.
     const agentPath = attachmentAgentPath(attachment);
-    const mediaType = attachment.type === "file" ? attachmentMediaType(agentPath, attachment.mimeType) : null;
-    const mediaKind = mediaKindOfType(mediaType);
-    const asAudioBlock = mediaKind === "audio" && args.inlineMedia?.audio === true;
-    if (mediaType && mediaKind && !asAudioBlock && args.inlineMedia?.resourceKinds.has(mediaKind) !== true) {
-      blocks.push(textBlock(`\n${mediaAttachmentPathHint(agentPath, mediaType, mediaNotSupportedReason(mediaKind))}`));
+    const media = attachmentMedia(attachment, agentPath);
+    const asAudioBlock = media?.kind === "audio" && args.inlineMedia?.audio === true;
+    const asResource = media != null && media.kind !== "audio" && args.inlineMedia?.resourceKinds.has(media.kind) === true;
+    if (media && !asAudioBlock && !asResource) {
+      blocks.push(textBlock(`\n${mediaNotSupportedHint(agentPath, media)}`));
+      continue;
+    }
+    // Over the inline limit by its size on disk: its bytes are never read.
+    const knownSize = media ? args.attachmentByteSize?.(attachment) ?? null : null;
+    if (media && knownSize != null && exceedsInlineFileLimit(knownSize)) {
+      const tooLarge = decideMediaInline({ agentPath, media, byteLength: knownSize, bytes: null, budget: mediaBudget });
+      if (!tooLarge.inline) blocks.push(textBlock(`\n${tooLarge.hint}`));
       continue;
     }
 
@@ -171,7 +181,7 @@ export async function buildAcpPromptBlocks(
         if (!mimeType || !isProviderImageByteMediaType(mimeType)) {
           blocks.push(textBlock(`\n${imageAttachmentReferenceText(attachmentAgentPath(attachment), mimeType ?? "unknown type")}`));
         } else if (!args.agentSupportsImages || !args.imagePrompt) {
-          blocks.push(textBlock(`\n${imageNotInlinedText(attachmentAgentPath(attachment), "this model cannot take images inline")}`));
+          blocks.push(textBlock(`\n${imageNotInlinedText(attachmentAgentPath(attachment), IMAGES_NOT_TAKEN)}`));
         } else {
           // ACP agents may route to an Anthropic model, which rejects an image
           // over 5 MB of base64, so images are fitted before they are inlined.
@@ -186,23 +196,19 @@ export async function buildAcpPromptBlocks(
         continue;
       }
 
-      if (mediaType && mediaKind) {
-        const decision = decideMediaInline({
-          agentPath,
-          mimeType: mediaType,
-          kind: mediaKind,
-          bytes,
-          modelTakesKind: true,
-          budget: mediaBudget,
-        });
+      if (media) {
+        const decision = decideMediaInline({ agentPath, media, byteLength: bytes.byteLength, bytes, budget: mediaBudget });
         if (!decision.inline) {
           blocks.push(textBlock(`\n${decision.hint}`));
         } else if (asAudioBlock) {
-          blocks.push({ type: "audio", data: bytes.toString("base64"), mimeType: mediaType });
+          // The path goes with the audio: an agent whose model cannot hear
+          // (Qwen transcribes it, or says it is unavailable) can open the file.
+          blocks.push(textBlock(`\n${mediaAttachedText(agentPath, media.type)}`));
+          blocks.push({ type: "audio", data: bytes.toString("base64"), mimeType: media.type });
         } else {
           blocks.push({
             type: "resource",
-            resource: { uri: pathToFileURL(agentPath).href, mimeType: mediaType, blob: bytes.toString("base64") },
+            resource: { uri: pathToFileURL(agentPath).href, mimeType: media.type, blob: bytes.toString("base64") },
           });
         }
         continue;
@@ -211,13 +217,12 @@ export async function buildAcpPromptBlocks(
       if (bytes.byteLength > MAX_INLINE_TEXT_BYTES) {
         blocks.push(inlineAttachmentHintPart(attachment.path, bytes.byteLength, MAX_INLINE_TEXT_BYTES));
       } else if (hasNullByte(bytes)) {
-        // A binary file: the agent opens it from the path with its own tools.
-        blocks.push(textBlock(`\n${attachmentPathHint(attachment)} Binary file: open it from that path with your tools if you need it.`));
+        blocks.push(textBlock(`\n${binaryFileHint(attachmentPathHint(attachment))}`));
       } else {
         blocks.push(textBlock(`\n[File: ${attachment.path}]\n${bytes.toString("utf8")}`));
       }
     } catch {
-      blocks.push(attachmentUnavailableText(attachment));
+      blocks.push(unavailableBlock(attachment));
     }
   }
 
