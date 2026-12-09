@@ -7,7 +7,7 @@ import { cloudAccountReady, useCloudAccount } from "../../state/cloudAccountStor
 import { bundledReleaseNotes } from "../../../shared/bundledReleaseNotes";
 import type { UpdateInterruptedChat } from "../../../shared/types";
 import { onboardingSettledBeforeThisLaunch } from "../../onboarding/onboardingProgress";
-import { unaskedAllowed } from "../../onboarding/unaskedBudget";
+import { holdUnasked, unaskedAllowed } from "../../onboarding/unaskedBudget";
 import { editingTextNow, floatingLayerBusy, launchGateOpen, terminalFocused } from "../ui/overlayState";
 import type { AnnouncementPageDef } from "./announcementPages";
 import {
@@ -138,8 +138,9 @@ export function AnnouncementsHost() {
       const detail = (event as CustomEvent<AfterUpdateDetail>).detail;
       if (!detail) return;
       // The release notes always come after an update; the feature pages only within the unasked budget,
-      // with the account's quiet days once known. Only a showing with pages spends it: the first pick
-      // that finds pages claims it, so nothing else unasked takes the day while the showing waits.
+      // with the account's quiet days once known. Only a showing with pages spends it, when it opens: the
+      // first pick that finds pages holds it, so nothing else unasked takes the day while the showing waits,
+      // and a quit before it opens spends nothing.
       setShownThisLaunch(true);
       cancelArrival();
       const inputWatch = watchInput();
@@ -149,20 +150,19 @@ export function AnnouncementsHost() {
       // The page likely to show first loads while the splash plays too.
       const loader = firstPageLoader();
       void loader.prepare(dueAnnouncements());
-      let claimed = false;
+      let release: (() => void) | null = null;
       const pick = () => {
-        if (!claimed && !unaskedAllowed()) return [];
+        if (!release && !unaskedAllowed()) return [];
         const pages = dueAnnouncements();
-        if (pages.length > 0 && !claimed) {
-          claimed = true;
-          markShowing();
-        }
+        if (pages.length > 0) release ??= holdUnasked();
         return pages;
       };
       let cancelled = false;
       let quietTimer: number | null = null;
       const show = (pages: readonly AnnouncementPageDef[], fromSplash: boolean) => {
         inputWatch.stop();
+        if (pages.length > 0) markShowing();
+        release?.();
         // Read now, not when the splash went: after a long wait the box is stale, and the logo rises in the middle.
         const from = fromSplash ? bootSplashLogoBox() : null;
         setShowing({
@@ -207,6 +207,7 @@ export function AnnouncementsHost() {
         cancelled = true;
         cancelSplash();
         inputWatch.stop();
+        release?.();
         if (quietTimer != null) window.clearInterval(quietTimer);
       };
     };

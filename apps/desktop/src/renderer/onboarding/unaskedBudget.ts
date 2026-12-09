@@ -31,6 +31,15 @@ const lastShownStore = createLocalStore({
   parse: (stored) => finiteNumber(stored) ?? 0,
 });
 
+/**
+ * Showings waiting to open that keep the budget without spending it yet
+ * ("What's new" after an update, waiting for a quiet moment). Held only in this
+ * window's memory: a quit before it opens spends nothing.
+ */
+let holds = 0;
+/** While held, the time something else asks again (a release asks at once). */
+const HOLD_RECHECK_MS = 60_000;
+
 /** When the signed-in account was created; null when signed out or unknown. */
 let accountCreatedAt: number | null = null;
 
@@ -63,6 +72,7 @@ export function replaceLastUnaskedAt(at: number | undefined): void {
 
 /** The earliest time something unasked may show (0: now). */
 export function nextUnaskedAt(): number {
+  if (holds > 0) return Date.now() + HOLD_RECHECK_MS;
   const last = lastShownStore.get();
   const afterGap = last ? last + UNASKED_GAP_MS : 0;
   const afterQuiet = accountCreatedAt != null ? accountCreatedAt + NEW_ACCOUNT_QUIET_MS : 0;
@@ -70,7 +80,25 @@ export function nextUnaskedAt(): number {
 }
 
 export function unaskedAllowed(now = Date.now()): boolean {
-  return now >= nextUnaskedAt();
+  return holds === 0 && now >= nextUnaskedAt();
+}
+
+/**
+ * Keeps the budget for a showing that will open: nothing else unasked shows
+ * until the returned release runs. The showing spends the budget
+ * (`markUnaskedShown`) when it opens, then releases; one that never opens only
+ * releases.
+ */
+export function holdUnasked(): () => void {
+  holds += 1;
+  lastShownStore.notify();
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    holds -= 1;
+    lastShownStore.notify();
+  };
 }
 
 /** Something unasked showed: nothing else unasked for a day. */

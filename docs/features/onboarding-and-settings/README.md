@@ -482,7 +482,9 @@ stepped transforms only and stop while the window is behind others.
   unasked budget allows. A page older than the account or than 21 days never
   shows by itself. After an update this computer installed, up to two unseen
   pages then the release notes show after the splash. Only a showing with
-  pages spends the unasked budget; the release notes alone do not.
+  pages spends the unasked budget, when it opens; the release notes alone do
+  not. While it waits for a quiet moment it holds the budget in memory
+  (`holdUnasked`), so no tip takes the day first and a quit spends nothing.
 - **Not over writing**: it waits while a focused field holds text, an IME
   composition is open, or a focused terminal was typed in within the last
   minute. A terminal an agent works in stays focused for hours, so focus alone
