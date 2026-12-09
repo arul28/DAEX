@@ -104,7 +104,8 @@ export function useWorkLaneReorder(
         else if (fromBottom < 48) setLaneAutoScrollVelocity(ramp(fromBottom));
         else setLaneAutoScrollVelocity(0);
       },
-      onDragLeave: () => {
+      onDragLeave: (event: React.DragEvent<HTMLDivElement>) => {
+        if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
         setLaneDrop((previous) => (previous?.laneId === laneId ? null : previous));
         setLaneAutoScrollVelocity(0);
       },

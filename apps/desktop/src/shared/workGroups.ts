@@ -50,6 +50,11 @@ export function workGroupCanonicalKey(
   return normalizedId ? `id:${normalizedId}` : null;
 }
 
+/** Non-null canonical key for a Workstream Group (falls back to raw `group.id`). */
+export function workGroupKey(group: Pick<SessionWorkGroup, "id" | "name">): string {
+  return workGroupCanonicalKey(group) ?? group.id;
+}
+
 export function sameWorkGroup(
   a: Pick<SessionWorkGroup, "id" | "name"> | null | undefined,
   b: Pick<SessionWorkGroup, "id" | "name"> | null | undefined,
@@ -293,10 +298,26 @@ export function evaluateWorkGroupFocus(
     return { folds: false, busyCount, runningCount };
   }
 
+  const byId = new Map<string, WorkGroupMemberFocusInput>();
+  for (const member of members) byId.set(member.id, member);
+
   for (const member of members) {
     if (member.isRunning || member.isWaiting) continue;
-    const parentId = member.parentSessionId?.trim() || null;
-    if (!parentId || parentId === member.id || !busyIds.has(parentId)) {
+    // Walk multi-hop parent chains within the group (cycle-safe) so a cleanly
+    // finished grandchild under a cleanly finished child still defers to a
+    // running/waiting root coordinator.
+    let cursor = member.parentSessionId?.trim() || null;
+    const seen = new Set<string>([member.id]);
+    let deferred = false;
+    while (cursor && !seen.has(cursor)) {
+      if (busyIds.has(cursor)) {
+        deferred = true;
+        break;
+      }
+      seen.add(cursor);
+      cursor = byId.get(cursor)?.parentSessionId?.trim() || null;
+    }
+    if (!deferred) {
       return { folds: false, busyCount, runningCount };
     }
   }
@@ -623,28 +644,5 @@ export function buildSessionLivingBrief(args: {
     waitingOnYou,
     activeTasks,
     followUp,
-  };
-}
-
-/**
- * Differential traits across members of a Workstream Group so rows inside a
- * group hide repeated machine/lane metadata and highlight only what differs.
- */
-export type WorkGroupDifferences = {
-  diffMachine: boolean;
-  singleMachineLabel: string | null;
-};
-
-export function computeWorkGroupDifferences<T extends { machineKey: string; machineLabel: string | null }>(
-  members: readonly T[],
-): WorkGroupDifferences {
-  if (members.length === 0) {
-    return { diffMachine: false, singleMachineLabel: null };
-  }
-  const first = members[0]!;
-  const diffMachine = members.some((m) => m.machineKey !== first.machineKey);
-  return {
-    diffMachine,
-    singleMachineLabel: diffMachine ? null : first.machineLabel,
   };
 }

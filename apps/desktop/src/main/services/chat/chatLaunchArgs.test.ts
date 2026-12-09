@@ -36,6 +36,7 @@ describe("chatLaunchArgs (desktop action + sync host share this parser)", () => 
         presetId: " preset-1 ",
         instanceId: " account-2 ",
         codexSandbox: "workspace-write",
+        workGroup: { id: "grp_daex-cloud-machine-cards", name: "  DAEX Cloud Machine Cards ", icon: "cloud", color: "violet" },
         laneId: "ignored",
         identityKey: "cto",
       },
@@ -59,7 +60,14 @@ describe("chatLaunchArgs (desktop action + sync host share this parser)", () => 
       presetId: "preset-1",
       instanceId: "account-2",
       codexSandbox: "workspace-write",
+      workGroup: { id: "grp_daex-cloud-machine-cards", name: "DAEX Cloud Machine Cards", icon: "cloud", color: "violet" },
     });
+    // Malformed workGroup payloads are dropped at the untrusted launch boundary.
+    const badGroup = parseChatLaunchArgs(rawLaunch({
+      create: { provider: "codex", workGroup: { id: "bad id with spaces", name: "Test" } },
+      message: { text: "go" },
+    }));
+    expect(badGroup.chat?.create).not.toHaveProperty("workGroup");
     // Fields a launch must not set from outside are dropped.
     expect(parsed.chat?.create).not.toHaveProperty("laneId");
     expect(parsed.chat?.create).not.toHaveProperty("identityKey");
@@ -177,21 +185,5 @@ describe("parseAgentChatFileRefs", () => {
     expect(parseAgentChatFileRefs([
       { path: "/tmp/ordinary.txt", type: "file", intent: "other" },
     ])).toEqual([{ path: "/tmp/ordinary.txt", type: "file" }]);
-  });
-
-  it("preserves a valid workGroup on chat.create through startLaunch so remote children inherit their parent group", () => {
-    const launched = parseChatLaunchArgs(rawLaunch({
-      create: {
-        provider: "claude",
-        workGroup: { id: "grp_daex-cloud-machine-cards", name: "DAEX Cloud Machine Cards", icon: "cloud", color: "violet" },
-      },
-      message: { text: "go" },
-    }));
-    expect(launched.chat?.create.workGroup).toEqual({
-      id: "grp_daex-cloud-machine-cards",
-      name: "DAEX Cloud Machine Cards",
-      icon: "cloud",
-      color: "violet",
-    });
   });
 });

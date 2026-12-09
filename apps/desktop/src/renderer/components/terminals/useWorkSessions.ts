@@ -409,6 +409,8 @@ export function appendForeignMachinesToBoard(args: {
     filingBuckets: ReadonlyMap<string, ReturnType<typeof sessionFilingBucket>>;
     laneWaitingReason: (laneId: string) => WorkBoardWaitingReason | null;
   }[];
+  /** Optional combined cross-machine busy-subagent parent set (local + all foreign rosters). */
+  busySubagentParentIds?: ReadonlySet<string>;
   nowMs: number;
 }): {
   buckets: WorkBoardBuckets;
@@ -421,6 +423,23 @@ export function appendForeignMachinesToBoard(args: {
     done: [...args.buckets.done],
   };
   const waitingReasons = new Map(args.waitingReasons);
+  const combinedBusyParents = args.busySubagentParentIds;
+  // Promote local resting rows in Done whose subagent is running on another machine.
+  if (combinedBusyParents && combinedBusyParents.size > 0) {
+    const remainingDone: TerminalSessionSummary[] = [];
+    for (const session of buckets.done) {
+      if (combinedBusyParents.has(session.id)) {
+        const phase = sessionCanonicalUiState(canonicalInputFromSummary(session)).phase;
+        if (phase === "ready" || phase === "idle") {
+          buckets.waiting.push(session);
+          waitingReasons.set(session.id, "subagent");
+          continue;
+        }
+      }
+      remainingDone.push(session);
+    }
+    buckets.done = remainingDone;
+  }
   for (const machine of args.machines) {
     if (machine.sessions.length === 0) continue;
     const partitioned = partitionRosterForBoard(
@@ -436,7 +455,7 @@ export function appendForeignMachinesToBoard(args: {
       settledFiltered: partitioned.settledFiltered,
       snoozedFiltered: partitioned.snoozedFiltered,
       laneWaitingReason: machine.laneWaitingReason,
-      busySubagentParentIds: parentsWithAnyBusySubagents(machine.rosterSessions, args.nowMs),
+      busySubagentParentIds: combinedBusyParents ?? parentsWithAnyBusySubagents(machine.rosterSessions, args.nowMs),
       nowMs: args.nowMs,
     });
     for (const column of Object.keys(buckets) as WorkBoardColumn[]) {

@@ -47,7 +47,9 @@ export function useWorkFocusQueueReport({
   filingBucketsFor,
   foreignNesting,
   seenAtBySessionId,
+  busySubagentParentIds,
   excludedSessionIds,
+  unfoldedGroupSessionIds,
   nowMs,
   onChange,
 }: {
@@ -67,8 +69,12 @@ export function useWorkFocusQueueReport({
   foreignNesting: ReadonlyMap<string, { excludedTopLevelIds: ReadonlySet<string> }>;
   /** The leave stamps that acknowledge a failure, shared by every machine's rows. */
   seenAtBySessionId: Readonly<Record<string, string>>;
+  /** Pre-computed cross-machine busy-subagent parent set (unfiltered roster). */
+  busySubagentParentIds?: ReadonlySet<string>;
   /** Sessions folded intact inside a Working Workstream Group (never shown in the Focus queue). */
   excludedSessionIds?: ReadonlySet<string>;
+  /** Sessions anchored upstairs inside an unfolded Workstream Group (keep in Focus even if their lane folded). */
+  unfoldedGroupSessionIds?: ReadonlySet<string>;
   nowMs: number;
   onChange?: (items: readonly WorkFocusQueueItem[]) => void;
 }): number {
@@ -77,20 +83,24 @@ export function useWorkFocusQueueReport({
     const urgent: WorkFocusQueueItem[] = [];
     const done: WorkFocusQueueItem[] = [];
     const localById = new Map(localSessions.map((session) => [session.id, session] as const));
-    // Busy parents come from the combined cross-machine roster so a coordinator
-    // waiting on cross-lane or cross-machine subagents gets no Focus tile.
-    const allRosterSessions = [
-      ...localSessions,
-      ...foreignRows.flatMap((row) => row.sessions),
-    ];
-    const busyParents = parentsWithAnyBusySubagents(allRosterSessions, nowMs);
+    const busyParents = busySubagentParentIds ?? parentsWithAnyBusySubagents(
+      [...localSessions, ...foreignRows.flatMap((row) => row.sessions)],
+      nowMs,
+    );
     pushQueueItems(localBuckets.urgent, localById, null, true, urgent);
     pushQueueItems(localBuckets.done, localById, null, false, done);
     for (const row of foreignRows) {
+      if (!row.binding) continue;
       const compositeLaneId = `${row.machineId}:${row.lane.id}`;
-      if (foldedForeignLaneIds.has(compositeLaneId) || !row.binding) continue;
+      const laneFolded = foldedForeignLaneIds.has(compositeLaneId);
+      const sessionsToEvaluate = laneFolded
+        ? (unfoldedGroupSessionIds && unfoldedGroupSessionIds.size > 0
+            ? row.sessions.filter((s) => unfoldedGroupSessionIds.has(s.id))
+            : [])
+        : row.sessions;
+      if (sessionsToEvaluate.length === 0) continue;
       const buckets = workFocusQueueBuckets({
-        sessions: row.sessions,
+        sessions: sessionsToEvaluate,
         filingBuckets: filingBucketsFor(row.sessions),
         foldedLaneIds: EMPTY_ID_SET,
         laneWaiting: () => false,
@@ -106,7 +116,7 @@ export function useWorkFocusQueueReport({
     const combined = [...urgent, ...done];
     if (!excludedSessionIds || excludedSessionIds.size === 0) return combined;
     return combined.filter((item) => !excludedSessionIds.has(item.session.id));
-  }, [active, excludedSessionIds, filingBucketsFor, foldedForeignLaneIds, foreignNesting, foreignRows, localBuckets, localSessions, nowMs, seenAtBySessionId]);
+  }, [active, busySubagentParentIds, excludedSessionIds, filingBucketsFor, foldedForeignLaneIds, foreignNesting, foreignRows, localBuckets, localSessions, nowMs, seenAtBySessionId, unfoldedGroupSessionIds]);
   // Every field a tile's header reads, plus the machine it routes to and its urgency tier.
   const key = items
     .map(({ session, binding, urgent }) => [

@@ -72,6 +72,25 @@ function notifyActiveDragListeners(): void {
   for (const listener of activeDragListeners) listener();
 }
 
+function subscribeActiveWorkGroupDrag(listener: () => void): () => void {
+  activeDragListeners.add(listener);
+  return () => {
+    activeDragListeners.delete(listener);
+  };
+}
+
+function getNullServerSnapshot(): null {
+  return null;
+}
+
+function getHasDraggedGroupedSession(): boolean {
+  return activeWorkGroupDrag?.currentGroupId != null;
+}
+
+function getFalseServerSnapshot(): boolean {
+  return false;
+}
+
 function ensureGlobalDragCleanup(): void {
   if (globalDragCleanupInstalled || typeof window === "undefined") return;
   globalDragCleanupInstalled = true;
@@ -83,8 +102,15 @@ function ensureGlobalDragCleanup(): void {
   };
   const clearAfterDispatch = () => {
     // Defer past the synchronous `drop` dispatch so target `onDrop` handlers
-    // still see `activeWorkGroupDrag` before cleanup runs.
-    window.setTimeout(clear, 0);
+    // still see `activeWorkGroupDrag` before cleanup runs. Capture the active
+    // drag reference so a new drag started before the macrotask is not wiped.
+    const captured = activeWorkGroupDrag;
+    window.setTimeout(() => {
+      if (activeWorkGroupDrag === captured && activeWorkGroupDrag !== null) {
+        activeWorkGroupDrag = null;
+        notifyActiveDragListeners();
+      }
+    }, 0);
   };
   window.addEventListener("dragend", clear, true);
   window.addEventListener("drop", clearAfterDispatch, true);
@@ -111,14 +137,18 @@ export function getActiveWorkGroupDrag(): ActiveWorkGroupDrag | null {
 
 export function useActiveWorkGroupDrag(): ActiveWorkGroupDrag | null {
   return useSyncExternalStore(
-    (listener) => {
-      activeDragListeners.add(listener);
-      return () => {
-        activeDragListeners.delete(listener);
-      };
-    },
+    subscribeActiveWorkGroupDrag,
     getActiveWorkGroupDrag,
-    () => null,
+    getNullServerSnapshot,
+  );
+}
+
+/** True only while a session or lane that already belongs to a group is being dragged. */
+export function useHasDraggedGroupedSession(): boolean {
+  return useSyncExternalStore(
+    subscribeActiveWorkGroupDrag,
+    getHasDraggedGroupedSession,
+    getFalseServerSnapshot,
   );
 }
 

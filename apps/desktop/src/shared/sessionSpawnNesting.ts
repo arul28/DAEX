@@ -407,13 +407,21 @@ export function parentsWithAnyBusySubagents<T extends CrossLaneSpawnSession>(
   sessions: readonly T[],
   nowMs: number = Date.now(),
 ): Set<string> {
-  const parents = parentsWithBusySubagents(sessions, nowMs);
+  const parents = new Set<string>();
   if (sessions.length === 0) return parents;
-  const byId = new Map(sessions.map((session) => [session.id, session] as const));
+  const byId = new Map<string, T>();
+  for (const session of sessions) byId.set(session.id, session);
   for (const session of sessions) {
+    const directParentId = session.spawnKind === "subagent"
+      ? unwrapParentSessionId(session.orchestrationParentSessionId)
+      : null;
+    const launcherId = sessionParentOrLauncherId(session);
+    if ((!directParentId || directParentId === session.id) && (!launcherId || launcherId === session.id)) {
+      continue;
+    }
     if (!subagentKeepsParentBusy(session, nowMs)) continue;
-    if (session.spawnKind === "subagent") {
-      let cursor = unwrapParentSessionId(session.orchestrationParentSessionId);
+    if (directParentId && directParentId !== session.id) {
+      let cursor: string | null = directParentId;
       const seen = new Set<string>([session.id]);
       while (cursor && !seen.has(cursor)) {
         seen.add(cursor);
@@ -425,7 +433,6 @@ export function parentsWithAnyBusySubagents<T extends CrossLaneSpawnSession>(
           : null;
       }
     }
-    const launcherId = sessionParentOrLauncherId(session);
     if (launcherId && launcherId !== session.id) {
       const launcher = byId.get(launcherId);
       if (launcher && isChatToolType(launcher.toolType) && launcher.awaitingOwnWorkAt) {

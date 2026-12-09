@@ -5173,14 +5173,25 @@ export function createMultiProjectRpcRequestHandler(
       // cross-machine spawn) so parent and remote child share the exact same
       // group id instead of splitting into duplicate groups.
       const workGroupSlot = startsOwnChild ? childWorkGroupSlot(forwardMethod, forwardParams) : null;
-      const plannedRemoteWorkGroup =
+      const callerRuntimeForWorkGroup =
         startsOwnChild && callerChat && workGroupSlot && !workGroupSlot.read()
-          ? (located?.runtime.agentChatService?.planWorkGroupForRemoteChild?.(callerChat)
-              ?? (() => {
-                const existingGroup = located?.runtime.sessionService.get(callerChat)?.workGroup ?? null;
-                return existingGroup ? { group: existingGroup, createdForParent: false } : null;
-              })())
+          ? (located?.runtime ?? await locateSessionRuntime(callerChat).catch((error: unknown) => {
+              captureError(error, {
+                level: "warning",
+                tags: { area: "work_groups", step: "locate_remote_parent" },
+                fingerprint: ["work_groups", "locate_remote_parent"],
+              });
+              return null;
+            }))
           : null;
+      const plannedRemoteWorkGroup = (() => {
+        if (!callerChat || !callerRuntimeForWorkGroup) return null;
+        if (typeof callerRuntimeForWorkGroup.agentChatService?.planWorkGroupForRemoteChild === "function") {
+          return callerRuntimeForWorkGroup.agentChatService.planWorkGroupForRemoteChild(callerChat);
+        }
+        const existingGroup = callerRuntimeForWorkGroup.sessionService.get(callerChat)?.workGroup ?? null;
+        return existingGroup ? { group: existingGroup, createdForParent: false } : null;
+      })();
       if (plannedRemoteWorkGroup && workGroupSlot) {
         forwardParams = workGroupSlot.write(plannedRemoteWorkGroup.group);
       }
@@ -5279,8 +5290,19 @@ export function createMultiProjectRpcRequestHandler(
         // A child this chat started there: remember it, so that machine's
         // report of its finished turns is accepted here and nowhere else.
         const childSessionId = startsOwnChild ? createdChatSessionId(answer.result) : null;
-        if (callerChat && childSessionId && plannedRemoteWorkGroup?.createdForParent) {
-          located?.runtime.sessionService.setWorkGroup(callerChat, plannedRemoteWorkGroup.group);
+        if (callerChat && childSessionId && plannedRemoteWorkGroup?.createdForParent && callerRuntimeForWorkGroup) {
+          try {
+            const parentSessions = callerRuntimeForWorkGroup.sessionService;
+            if (!parentSessions.get(callerChat)?.workGroup && !parentSessions.isManuallyUngrouped?.(callerChat)) {
+              parentSessions.setWorkGroup(callerChat, plannedRemoteWorkGroup.group);
+            }
+          } catch (error) {
+            captureError(error, {
+              level: "warning",
+              tags: { area: "work_groups", step: "persist_remote_parent" },
+              fingerprint: ["work_groups", "persist_remote_parent"],
+            });
+          }
         }
         if (callerChat && wakeToken && childSessionId) {
           options.crossScopeChats?.recordRemoteChild({

@@ -87,7 +87,7 @@ import {
   buildSessionLivingBrief,
   classifyMergedPrFollowUp,
   isLaneStatusDirty,
-  workGroupCanonicalKey,
+  workGroupKey,
 } from "../../../shared/workGroups";
 import {
   WORK_GROUP_SESSION_DND_MIME,
@@ -641,6 +641,13 @@ type SessionCardProps = {
   machineMarker?: CrossMachineLaneMarker | null;
   /** A headerless lane that lives on a cloud: its card carries the cloud mark. */
   laneCloud?: "devin" | "cursor" | null;
+  /** Optional lazy nested subagent summaries for the Living Brief hover card (preserves memoization). */
+  getNestedSubagents?: () => ReadonlyArray<{
+    id: string;
+    title: string;
+    tone: "running" | "needs_you" | "done" | "muted";
+    note?: string | null;
+  }> | undefined;
   /** Optional nested subagent summaries for the Living Brief canvas hover card. */
   nestedSubagents?: ReadonlyArray<{
     id: string;
@@ -746,6 +753,7 @@ function SessionCardInner({
   subagentBusy = false,
   laneNote = null,
   laneNoteTitle = null,
+  getNestedSubagents,
   nestedSubagents,
   onQuickSettle,
   onWorkGroupDrop,
@@ -753,6 +761,16 @@ function SessionCardInner({
   projectBinding,
 }: SessionCardInnerProps) {
   const [groupDropKind, setGroupDropKind] = React.useState<"create" | "add" | null>(null);
+  React.useEffect(() => {
+    if (groupDropKind === null) return undefined;
+    const clear = () => setGroupDropKind(null);
+    window.addEventListener("dragend", clear, true);
+    window.addEventListener("drop", clear, true);
+    return () => {
+      window.removeEventListener("dragend", clear, true);
+      window.removeEventListener("drop", clear, true);
+    };
+  }, [groupDropKind]);
   // Set while a send wakes this chat's sleeping cloud computer: when the wake
   // started (ISO). A string per card, so a mark on another row re-renders nothing here.
   const markedWakingSince = useRootAppStore((state) => state.cloudWakingSinceBySessionId[sessionProp.id] ?? null);
@@ -2022,7 +2040,7 @@ function SessionCardInner({
         // Source for the Cursor-style work grid: drop onto a session / the work
         // area to add this chat or CLI session to a grid.
         event.dataTransfer.setData(GRID_SESSION_DND_MIME, session.id);
-        const currentGroupKey = workGroupCanonicalKey(session.workGroup) ?? session.workGroup?.id ?? null;
+        const currentGroupKey = session.workGroup ? workGroupKey(session.workGroup) : null;
         // Source for Workstream Group drop targets in the sidebar.
         event.dataTransfer.setData(WORK_GROUP_SESSION_DND_MIME, JSON.stringify({
           sessionId: session.id,
@@ -2046,7 +2064,7 @@ function SessionCardInner({
       }}
       onDragOver={(event) => {
         if (!onWorkGroupDrop || disabledReason || !hasWorkGroupDragMime(event.dataTransfer)) return;
-        const targetGroupKey = workGroupCanonicalKey(session.workGroup) ?? session.workGroup?.id ?? null;
+        const targetGroupKey = session.workGroup ? workGroupKey(session.workGroup) : null;
         const kind = resolveWorkGroupDropKind(
           getActiveWorkGroupDrag(),
           [session.id],
@@ -2069,7 +2087,7 @@ function SessionCardInner({
       onDrop={(event) => {
         if (!onWorkGroupDrop || disabledReason || !hasWorkGroupDragMime(event.dataTransfer)) return;
         const payload = readWorkGroupDropPayload(event.dataTransfer) ?? getActiveWorkGroupDrag();
-        const targetGroupKey = workGroupCanonicalKey(session.workGroup) ?? session.workGroup?.id ?? null;
+        const targetGroupKey = session.workGroup ? workGroupKey(session.workGroup) : null;
         const kind = resolveWorkGroupDropKind(
           payload,
           [session.id],
@@ -2107,7 +2125,7 @@ function SessionCardInner({
           session,
           lane,
           primaryPr: lanePr,
-          nestedSubagents,
+          nestedSubagents: getNestedSubagents ? getNestedSubagents() : nestedSubagents,
           hasActiveWork: canonicalPhase === "running" || subagentBusy || Boolean(session.activePrWatch),
         });
         const hoverBrief: SessionHoverCardBrief = {

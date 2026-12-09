@@ -62308,6 +62308,31 @@ export function createAgentChatService(args: {
     return managed;
   };
 
+  const planAutoWorkGroupForParent = (
+    parentId: string,
+    opts: { allowCreateForCrossLane: boolean; childLaneId: string | null },
+  ): { group: import("../../../shared/workGroups").SessionWorkGroup; createdForParent: boolean } | null => {
+    const parentSession = managedSessions.get(parentId)?.session ?? readPersistedState(parentId);
+    if (parentSession?.identityKey || parentSession?.surface === "automation") {
+      return null;
+    }
+    const parentRow = sessionService.get(parentId);
+    if (!parentRow) return null;
+    if (parentRow.workGroup) return { group: parentRow.workGroup, createdForParent: false };
+    if (!opts.allowCreateForCrossLane) return null;
+    const isCrossLaneOrRemote = opts.childLaneId === null
+      ? true
+      : Boolean(parentRow.laneId && parentRow.laneId !== opts.childLaneId);
+    if (!isCrossLaneOrRemote || sessionService.isManuallyUngrouped?.(parentRow.id)) return null;
+    const groupName = (parentRow.title || parentRow.laneName || "Workstream").trim().slice(0, 80);
+    const autoGroup = normalizeSessionWorkGroup({
+      id: createSessionWorkGroupId(groupName),
+      name: groupName,
+      icon: "layers",
+    });
+    return autoGroup ? { group: autoGroup, createdForParent: true } : null;
+  };
+
   const createSessionInternal = async ({
     laneId,
     provider,
@@ -63052,32 +63077,15 @@ export function createAgentChatService(args: {
         const lineageParentId =
           requestedOrchestrationParentSessionId?.trim() || requestedLaunchedBySessionId?.trim() || "";
         if (lineageParentId) {
-          const parentManaged = managedSessions.get(lineageParentId);
-          const parentIsIdentityOrAutomation = Boolean(
-            parentManaged?.session.identityKey
-            || parentManaged?.session.surface === "automation",
-          );
-          const parentRow = !parentIsIdentityOrAutomation ? sessionService.get(lineageParentId) : null;
-          if (parentRow) {
-            if (parentRow.workGroup) {
-              sessionService.setWorkGroup(sessionId, parentRow.workGroup);
-            } else if (
-              parentRow.laneId
-              && parentRow.laneId !== laneId
-              && !sessionService.isManuallyUngrouped?.(parentRow.id)
-            ) {
-              // Auto-group cross-lane agent spawns under a shared workstream named after the parent.
-              const groupName = (parentRow.title || parentRow.laneName || "Workstream").trim().slice(0, 80);
-              const autoGroup = normalizeSessionWorkGroup({
-                id: createSessionWorkGroupId(groupName),
-                name: groupName,
-                icon: "layers",
-              });
-              if (autoGroup) {
-                sessionService.setWorkGroup(parentRow.id, autoGroup);
-                sessionService.setWorkGroup(sessionId, autoGroup);
-              }
+          const planned = planAutoWorkGroupForParent(lineageParentId, {
+            allowCreateForCrossLane: true,
+            childLaneId: laneId,
+          });
+          if (planned) {
+            if (planned.createdForParent) {
+              sessionService.setWorkGroup(lineageParentId, planned.group);
             }
+            sessionService.setWorkGroup(sessionId, planned.group);
           }
         }
       }
@@ -103190,23 +103198,8 @@ ${schedule.prompt}`
      */
     planWorkGroupForRemoteChild: (
       sessionId: string,
-    ): { group: import("../../../shared/workGroups").SessionWorkGroup; createdForParent: boolean } | null => {
-      const parentManaged = managedSessions.get(sessionId);
-      if (parentManaged?.session.identityKey || parentManaged?.session.surface === "automation") {
-        return null;
-      }
-      const parentRow = sessionService.get(sessionId);
-      if (!parentRow) return null;
-      if (parentRow.workGroup) return { group: parentRow.workGroup, createdForParent: false };
-      if (sessionService.isManuallyUngrouped?.(parentRow.id)) return null;
-      const groupName = (parentRow.title || parentRow.laneName || "Workstream").trim().slice(0, 80);
-      const autoGroup = normalizeSessionWorkGroup({
-        id: createSessionWorkGroupId(groupName),
-        name: groupName,
-        icon: "layers",
-      });
-      return autoGroup ? { group: autoGroup, createdForParent: true } : null;
-    },
+    ): { group: import("../../../shared/workGroups").SessionWorkGroup; createdForParent: boolean } | null =>
+      planAutoWorkGroupForParent(sessionId, { allowCreateForCrossLane: true, childLaneId: null }),
     getSessionCapabilities,
     reserveAgentSpawn,
     releaseAllDraftWarmups,

@@ -331,6 +331,7 @@ export function useSessionHoverCard(options?: { disabled?: boolean; rowId?: stri
       // Still waiting: a leave cancels outright, with no close grace.
       window.clearTimeout(openTimerRef.current);
       openTimerRef.current = null;
+      setPendingOpen(false);
     }
     if (closeTimerRef.current != null) window.clearTimeout(closeTimerRef.current);
     closeTimerRef.current = window.setTimeout(() => {
@@ -358,7 +359,7 @@ export function useSessionHoverCard(options?: { disabled?: boolean; rowId?: stri
     const cancel = () => close();
     const cancelOnAncestorScroll = (event: Event) => {
       const target = event.target;
-      const trigger = triggerElementRef.current;
+      const trigger = resolveTriggerElement();
       if (!trigger || !trigger.isConnected) {
         close();
         return;
@@ -391,9 +392,15 @@ export function useSessionHoverCard(options?: { disabled?: boolean; rowId?: stri
       window.removeEventListener("keydown", yieldToAction, true);
       window.removeEventListener("pointerdown", yieldToAction, true);
     };
-  }, [anchor, close, pendingOpen]);
+  }, [anchor, close, pendingOpen, resolveTriggerElement]);
 
-  React.useEffect(() => clearTimers, [clearTimers]);
+  React.useEffect(() => () => {
+    clearTimers();
+    if (hoveredRow?.element === triggerElementRef.current) setHoveredRow(null);
+    if (activeHoverCard && (activeHoverCard.rowId === rowId || activeHoverCard.trigger === triggerElementRef.current)) {
+      activeHoverCard = null;
+    }
+  }, [clearTimers, rowId]);
 
   return {
     anchor,
