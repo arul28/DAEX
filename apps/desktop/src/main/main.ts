@@ -11665,6 +11665,10 @@ app.whenReady().then(async () => {
       ?? (args.projectRoot || openWindows.length > 0
         ? null
         : readLastRemoteProjectBinding());
+    const normalizedRequestedLocal = args.projectRoot ? normalizeProjectRoot(args.projectRoot) : null;
+    const prewarmedLocalRoot = normalizedRequestedLocal && projectForRoot(normalizedRequestedLocal)
+      ? normalizedRequestedLocal
+      : null;
     const win = await createWindow({
       logger: getActiveContext().logger,
       bounds: args.bounds,
@@ -11678,9 +11682,9 @@ app.whenReady().then(async () => {
       onRendererGaveUp: (kind, detail) => startupRecovery?.noteWindowFailed(kind, detail),
       onCreated: (createdWindow) => {
         attachWheelZoom(createdWindow);
-        registerWindowSession(createdWindow, null, restoredRemoteBinding);
+        registerWindowSession(createdWindow, prewarmedLocalRoot, restoredRemoteBinding);
         if (args.localTabRoots && args.localTabRoots.length > 0) {
-          const authorizedRoots = new Set<string>();
+          const authorizedRoots = new Set<string>(prewarmedLocalRoot ? [prewarmedLocalRoot] : []);
           for (const root of args.localTabRoots) {
             const normalized = normalizeProjectRoot(root);
             if (!normalized || !projectForRoot(normalized)) continue;
@@ -11703,7 +11707,15 @@ app.whenReady().then(async () => {
       onCloseRequested: handleMainWindowCloseRequested,
     });
     builtInBrowserService.attachToWindow(win);
-    if (args.projectRoot) {
+    if (prewarmedLocalRoot) {
+      bindWindowToProject(win.id, prewarmedLocalRoot, {
+        emit: true,
+        foreground: !args.restoreState,
+      });
+      if (args.localTabRoots && args.localTabRoots.length > 0) {
+        rememberWindowProjectTabs(win.id, [...args.localTabRoots]);
+      }
+    } else if (args.projectRoot) {
       await ipcWindowScope.run(win.id, async () => {
         await switchProjectFromDialog(args.projectRoot!);
       });

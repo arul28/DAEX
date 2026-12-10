@@ -682,11 +682,13 @@ export async function installLaunchdService(
   let kickstartMode: ServiceManagerResult["kickstartMode"] = undefined;
   let usedFastKickstartRestart = false;
 
-  if (plistUnchanged && loaded != null) {
-    // Intentional restart when the plist is unchanged and launchd already owns
-    // the job: reap any stale siblings, then run `launchctl kickstart -k` so
-    // launchd replaces the running instance immediately without hitting the
-    // plist's 10s `ThrottleInterval` crash-loop floor.
+  if (plistUnchanged && loaded != null && (forceRestart || !loaded.running)) {
+    // Intentional restart (or waking a loaded-but-stopped job) when the plist
+    // is unchanged: reap any stale siblings, then run `launchctl kickstart -k`
+    // so launchd replaces the running instance immediately without hitting the
+    // plist's 10s `ThrottleInterval` crash-loop floor. An unresponsive/wedged
+    // running brain (`!forceRestart && loaded.running`) takes the unload +
+    // graceful/SIGKILL termination path below before `kickstart -k` restarts it.
     await reapStaleSiblings();
     const immediate = kickstartLaunchdServiceImmediate(run);
     if (immediate.ok) {
