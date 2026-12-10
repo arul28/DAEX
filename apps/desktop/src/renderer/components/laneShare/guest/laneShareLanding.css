@@ -1,0 +1,243 @@
+/*
+ * The share link landing (`/shared?link=`): one calm card in the middle of
+ * the page. Who invites you and to what, what you could do there, then one
+ * action. Every state (loading, the ask, waiting, a dead link, signed out,
+ * your own link) uses the same card. Kit tokens only, so light and dark match.
+ */
+
+.ade-lsl {
+  display: flex;
+  min-height: 100%;
+  align-items: flex-start;
+  justify-content: center;
+  padding: max(48px, 13vh) 20px 32px;
+}
+
+.ade-lsl-card {
+  display: flex;
+  width: 100%;
+  max-width: 420px;
+  flex-direction: column;
+  gap: 18px;
+  padding: 24px;
+  border: 1px solid var(--kit-panel-edge);
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--color-fg) 2%, var(--color-bg));
+  box-shadow:
+    0 1px 0 color-mix(in srgb, white 4%, transparent) inset,
+    0 1px 2px rgb(0 0 0 / 8%),
+    0 16px 40px -20px rgb(0 0 0 / 35%);
+}
+[data-theme="light"] .ade-lsl-card {
+  background: var(--color-bg);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 5%), 0 12px 32px -18px rgb(0 0 0 / 18%);
+}
+
+/* ── Who and what ───────────────────────────────────────────────────────── */
+.ade-lsl-head { display: flex; min-width: 0; align-items: center; gap: 14px; }
+.ade-lsl-head > .ade-ls-avatar { flex: none; }
+.ade-lsl-head-text { display: flex; min-width: 0; flex-direction: column; gap: 2px; }
+.ade-lsl-kicker {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--kit-text-3);
+}
+.ade-lsl-title {
+  margin: 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 22px;
+  letter-spacing: -0.01em;
+  color: var(--color-fg);
+}
+.ade-lsl-meta {
+  display: inline-flex;
+  max-width: 100%;
+  align-self: flex-start;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  padding: 0 8px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--color-fg) 5%, transparent);
+  font-size: 11px;
+  line-height: 20px;
+  white-space: nowrap;
+  color: var(--kit-text-2);
+}
+.ade-lsl-meta-part { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.ade-lsl-meta-sep { flex: none; opacity: 0.5; }
+
+/* ── What you could do: a quiet inset row ───────────────────────────────── */
+.ade-lsl-access {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--kit-rule);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--color-fg) 2.5%, transparent);
+}
+.ade-lsl-access-glyph {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--color-accent) 12%, transparent);
+  color: var(--color-accent);
+}
+.ade-lsl-access[data-role="collaborate"] .ade-lsl-access-glyph {
+  background: color-mix(in srgb, var(--kit-warn) 14%, transparent);
+  color: var(--kit-warn);
+}
+.ade-lsl-access-text { display: flex; min-width: 0; flex-direction: column; gap: 1px; }
+.ade-lsl-access-name { font-size: 13px; font-weight: 600; color: var(--color-fg); }
+.ade-lsl-access-hint { font-size: 12px; line-height: 1.4; color: var(--kit-text-2); }
+
+/* ── The ask ────────────────────────────────────────────────────────────── */
+.ade-lsl-field { display: flex; min-width: 0; flex-direction: column; gap: 6px; }
+.ade-lsl-label { font-size: 12px; font-weight: 500; color: var(--kit-text-2); }
+.ade-lsl-optional { margin-left: 4px; font-weight: 400; color: var(--kit-text-3); }
+.ade-lsl-textarea {
+  width: 100%;
+  min-height: 52px;
+  resize: none;
+  padding: 8px 10px;
+  border: 1px solid var(--kit-panel-edge);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--color-fg) 2%, transparent);
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--color-fg);
+  transition: border-color 100ms ease, box-shadow 100ms ease;
+}
+.ade-lsl-textarea::placeholder { color: var(--kit-text-3); }
+.ade-lsl-textarea:focus {
+  outline: none;
+  border-color: color-mix(in srgb, var(--color-accent) 55%, transparent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-accent) 16%, transparent);
+}
+
+.ade-lsl-foot { display: flex; min-width: 0; align-items: center; gap: 12px; }
+.ade-lsl-as {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  color: var(--kit-text-3);
+}
+.ade-lsl-as strong { font-weight: 500; color: var(--kit-text-2); }
+.ade-lsl-cta { flex: none; height: 30px; padding: 0 14px; border-radius: 8px; font-size: 12.5px; }
+
+/* ── Waiting for the owner ──────────────────────────────────────────────── */
+.ade-lsl-wait {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 10px 12px 14px;
+  border: 1px solid var(--kit-rule);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--color-fg) 2.5%, transparent);
+}
+.ade-lsl-wait-text { display: flex; min-width: 0; flex: 1 1 auto; flex-direction: column; gap: 2px; }
+.ade-lsl-wait-title { font-size: 13px; font-weight: 500; color: var(--color-fg); }
+.ade-lsl-wait-sub { font-size: 12px; line-height: 1.4; color: var(--kit-text-3); }
+.ade-lsl-wait > .kit-btn { flex: none; }
+
+/* A soft breathing dot: something is on its way, nothing is wrong. */
+.ade-lsl-pulse {
+  position: relative;
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--color-accent);
+}
+.ade-lsl-pulse::after {
+  content: "";
+  position: absolute;
+  inset: -4px;
+  border-radius: inherit;
+  background: var(--color-accent);
+  opacity: 0;
+  animation: ade-lsl-breathe 2.2s ease-out infinite;
+}
+@keyframes ade-lsl-breathe {
+  0% { transform: scale(0.5); opacity: 0.45; }
+  80%, 100% { transform: scale(1.6); opacity: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ade-lsl-pulse::after { animation: none; }
+}
+
+.ade-lsl-problem { margin-top: -6px; font-size: 12px; line-height: 1.45; color: var(--kit-crit); }
+
+/* ── Loading, and the notice card (dead link, signed out, your own link) ── */
+.ade-lsl-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  font-size: 12.5px;
+  color: var(--kit-text-3);
+}
+
+.ade-lsl-card[data-variant="notice"] { gap: 14px; }
+.ade-lsl-notice-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--color-fg) 6%, transparent);
+  color: var(--kit-text-2);
+}
+.ade-lsl-notice-text { display: flex; min-width: 0; flex-direction: column; gap: 4px; }
+.ade-lsl-notice-title { margin: 0; font-size: 15px; font-weight: 600; line-height: 21px; letter-spacing: -0.01em; color: var(--color-fg); }
+.ade-lsl-notice-detail { margin: 0; font-size: 12.5px; line-height: 1.5; color: var(--kit-text-2); }
+.ade-lsl-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding-top: 2px; }
+
+/* The page that holds a link landing when there is no sidebar: Back sits above the card. */
+.ade-lsl-back {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 10px 0 8px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  font-size: 12px;
+  color: var(--kit-text-2);
+  cursor: pointer;
+}
+.ade-lsl-back:hover { background: var(--kit-hover); color: var(--color-fg); }
+.ade-lsl-back:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 1px; }
+
+@media (max-width: 480px) {
+  .ade-lsl { padding-top: 56px; }
+  .ade-lsl-card { padding: 20px; }
+  .ade-lsl-foot { flex-wrap: wrap; }
+  .ade-lsl-cta { width: 100%; justify-content: center; }
+}

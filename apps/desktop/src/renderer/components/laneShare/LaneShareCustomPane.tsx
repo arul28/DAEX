@@ -92,16 +92,16 @@ export function LaneShareCustomPane({
     <div className="ade-ls-panel ade-ls-custom" data-testid="lane-share-custom-pane">
       <header className="ade-ls-custom-head">
         <button type="button" className="ade-ls-icon-btn" aria-label="Back to people" title="Back" onClick={onBack}>
-          <ArrowLeft size={15} />
+          <ArrowLeft size={14} />
         </button>
-        <LaneShareAvatar person={person} here={entry.connectedDevices > 0} size={28} />
-        <div className="min-w-0">
-          <h2 className="ade-ls-panel-title">{person.name}</h2>
-          <p className="ade-ls-panel-sub">{laneSharePresenceText(entry, now)}</p>
+        <LaneShareAvatar person={person} here={entry.connectedDevices > 0} size={22} />
+        <div className="ade-ls-custom-who">
+          <h2 className="ade-ls-custom-name" title={person.handle ? `${person.name} · ${person.handle}` : person.name}>{person.name}</h2>
+          <p className="ade-ls-custom-sub">{laneSharePresenceText(entry, now)}</p>
         </div>
       </header>
 
-      <div className="kit-seg ade-ls-preset" data-case="sentence" role="group" aria-label={`Start from a role for ${person.name}`}>
+      <div className="kit-seg ade-ls-preset ade-ls-level-seg" data-case="sentence" role="group" aria-label={`Start from a role for ${person.name}`}>
         {LANE_SHARE_ROLES.map((option) => (
           <button
             key={option.role}

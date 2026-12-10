@@ -301,6 +301,15 @@ export function loadLaneShareRequests(key: string, pin: OpenProjectBinding | nul
   return request;
 }
 
+/**
+ * Reads the requests again now: the open Share panel on mount and while it
+ * stays open, and after this window answered or changed a share. Never
+ * announced: the panel that asks already shows them.
+ */
+export function reloadLaneShareRequests(key: string | null, pin: OpenProjectBinding | null | undefined): Promise<void> {
+  return key ? loadLaneShareRequests(key, pin ?? null, { announce: false }) : Promise.resolve();
+}
+
 /** One machine's open requests, read with its share list (`useLaneShareList` loads and listens). */
 export function useLaneShareRequests(key: string | null): LaneShareGiverRequestView[] {
   return useLaneShareStore((s) => (key ? s.requests[key]?.requests ?? EMPTY_REQUESTS : EMPTY_REQUESTS));

@@ -45,6 +45,7 @@ type OpenTarget =
   | { kind: "linear-issue"; issueIdentifier: string; branch?: string }
   | { kind: "settings"; entryId: string; machineId?: string }
   | { kind: "lane-share"; grantId: string }
+  | { kind: "lane-share-link"; token: string }
   | { kind: "unknown" };
 
 /** The computer and project a link belongs to (`shared/deeplinks.ts` DeeplinkOwnership). */
@@ -63,6 +64,10 @@ const CANONICAL_OPEN_ORIGIN = "https://ade-app.dev";
 const SETTINGS_ENTRY_ID_RE = /^[a-z0-9][a-z0-9.-]{0,95}$/;
 // A lane share invite names its grant only; the account directory decides who may see it.
 const LANE_SHARE_GRANT_ID_RE = /^ls_[0-9a-f]{32}$/;
+// A lane share link (knock link `lk_…` or single-use `lo_…`), the account
+// directory's `LANE_SHARE_LINK_ID_PATTERN` / `LANE_SHARE_ONCE_TOKEN_PATTERN`.
+const LANE_SHARE_LINK_ID_RE = /^lk_[0-9a-f]{32}$/;
+const LANE_SHARE_ONCE_TOKEN_RE = /^lo_[A-Za-z0-9_-]{43}$/;
 const MACHINE_ID_BAD_RE = /[\x00-\x1f\x7f]/;
 
 function positiveInteger(raw: string | null): number | undefined {
@@ -208,6 +213,12 @@ function parseQuery(search: string): OpenTarget {
     const grantId = (params.get("id") ?? "").trim();
     if (LANE_SHARE_GRANT_ID_RE.test(grantId)) return { kind: "lane-share", grantId };
   }
+  if (type === "lane-share-link") {
+    const token = (params.get("id") ?? "").trim();
+    if (LANE_SHARE_LINK_ID_RE.test(token) || LANE_SHARE_ONCE_TOKEN_RE.test(token)) {
+      return { kind: "lane-share-link", token };
+    }
+  }
   if (type === "settings") {
     const entryId = (params.get("id") ?? "").toLowerCase();
     if (SETTINGS_ENTRY_ID_RE.test(entryId)) {
@@ -286,6 +297,8 @@ function buildAdeUrl(target: OpenTarget): string | null {
       return appendQuery(`${LINK_SCHEME}://settings/${encodeURIComponent(target.entryId)}`, [["machine", target.machineId]]);
     case "lane-share":
       return `${LINK_SCHEME}://lane-share/${encodeURIComponent(target.grantId)}`;
+    case "lane-share-link":
+      return `${LINK_SCHEME}://lane-share-link/${encodeURIComponent(target.token)}`;
     case "unknown":
       return null;
   }
@@ -389,6 +402,11 @@ function describeTarget(target: OpenTarget): { title: string; summary: string; v
       return {
         title: `Open a shared lane in ${BRAND.NAME}`,
         summary: `Someone shared a lane with you. Sign in to ${BRAND.NAME} with the email the invite went to, then accept it.`,
+      };
+    case "lane-share-link":
+      return {
+        title: `Open a shared lane in ${BRAND.NAME}`,
+        summary: `Someone shared a lane link with you. Open ${BRAND.NAME} to request access or join.`,
       };
     case "unknown":
       return {
@@ -857,6 +875,7 @@ const KIND_ICONS: Record<OpenTarget["kind"], LucideIcon> = {
   pr: GitPullRequest,
   "linear-issue": CircleDot,
   "lane-share": Users,
+  "lane-share-link": Users,
   settings: Settings,
   unknown: Link2Off,
 };

@@ -51,6 +51,8 @@ import {
   COLUMNS,
   effectiveState,
   giverView,
+  GITHUB_RECEIVER_PREFIX,
+  isSyntheticAccountEmail,
   isUniqueViolation,
   type LaneShareEnv,
   LIVE_STATES,
@@ -321,6 +323,225 @@ async function insertActiveGrant(
 const guestLimit = () => fail("guest_limit", `A lane can have at most ${LANE_SHARE_MAX_GUESTS_PER_LANE} guests. Remove one first.`, 409);
 
 // ---------------------------------------------------------------------------
+// One person, one state per lane: an invite and a knock from the same person
+// meet instead of living side by side.
+
+/** Who an owner's invite names: a bound account (share back), an address, or a GitHub account. */
+export type InviteReceiverMatch = {
+  userId: string | null;
+  email: string | null;
+  github: { id: string; login: string } | null;
+};
+
+/** The lane's open join asks, newest first. */
+async function openJoinRequests(env: LaneShareEnv, giverUserId: string, laneId: string, now: number): Promise<RequestRow[]> {
+  const rows = await env.DB.prepare(`
+    select ${REQUEST_COLUMNS} from lane_share_requests
+    where giver_user_id = ? and lane_id = ? and kind = 'join' and state = 'pending' and created_at > ?
+    order by created_at desc limit ?
+  `).bind(giverUserId, laneId, now - LANE_SHARE_REQUEST_TTL_MS, LANE_SHARE_MAX_OPEN_REQUESTS_PER_LANE).all<RequestRow>();
+  return rows.results ?? [];
+}
+
+/**
+ * The verified addresses `lane_share_clerk_cache` holds for some accounts,
+ * written after `since`. No Clerk call: an account the cache doesn't know
+ * matches by the address its ask recorded only.
+ */
+async function cachedVerifiedEmails(env: LaneShareEnv, userIds: string[], since: number): Promise<Map<string, string[]>> {
+  const found = new Map<string, string[]>();
+  const ids = [...new Set(userIds)];
+  if (!ids.length) return found;
+  try {
+    const rows = await env.DB.prepare(`
+      select user_id, verified_emails_json from lane_share_clerk_cache where user_id in (${ids.map(() => "?").join(", ")}) and updated_at > ?
+    `).bind(...ids, since).all<{ user_id: string; verified_emails_json: string }>();
+    for (const row of rows.results ?? []) {
+      try {
+        const emails = JSON.parse(row.verified_emails_json) as unknown;
+        if (Array.isArray(emails)) found.set(row.user_id, emails.filter((entry): entry is string => typeof entry === "string"));
+      } catch {
+        // A row that doesn't parse matches nothing.
+      }
+    }
+  } catch {
+    // No cache table: the recorded addresses still match.
+  }
+  return found;
+}
+
+/** The open join ask of the person an invite names, if they already knocked on the lane. */
+async function knockOfInvitee(env: LaneShareEnv, grant: ShareRow, match: InviteReceiverMatch, now: number): Promise<RequestRow | null> {
+  const requests = (await openJoinRequests(env, grant.giver_user_id, grant.lane_id, now))
+    .filter((request) => request.requester_user_id !== grant.giver_user_id);
+  if (!requests.length) return null;
+  if (match.userId) return requests.find((request) => request.requester_user_id === match.userId) ?? null;
+  if (match.email) {
+    const email = match.email;
+    const recorded = requests.find((request) => request.requester_email === email);
+    if (recorded) return recorded;
+    // Another verified address of theirs, as fresh as the addresses asks record.
+    const cached = await cachedVerifiedEmails(env, requests.map((request) => request.requester_user_id), now - LANE_SHARE_REQUEST_TTL_MS);
+    return requests.find((request) => cached.get(request.requester_user_id)?.includes(email)) ?? null;
+  }
+  if (match.github) {
+    const login = match.github.login.toLowerCase();
+    const candidate = requests.find((request) => request.requester_github_login?.toLowerCase() === login);
+    if (!candidate) return null;
+    // A login can change hands: only the GitHub id Clerk verified for the requester counts.
+    const profile = await budgetedClerkProfile(env, candidate.requester_user_id, now);
+    return profile && profile !== "over_budget" && profile.githubIds.includes(match.github.id) ? candidate : null;
+  }
+  return null;
+}
+
+/**
+ * The owner just invited someone who already knocked on this lane: both
+ * sides have said yes, so the invite turns active for the requester and their
+ * ask is approved with it, in one transaction. False leaves the invite
+ * pending (no knock from them, an ask answered meanwhile, or the person
+ * already holds the lane through another grant).
+ */
+export async function fulfillKnockWithInvite(env: LaneShareEnv, grant: ShareRow, match: InviteReceiverMatch, now: number): Promise<boolean> {
+  if (grant.state !== "pending") return false;
+  const request = await knockOfInvitee(env, grant, match, now);
+  if (!request) return false;
+  try {
+    const [activated] = await env.DB.batch([
+      env.DB.prepare(`
+        update lane_shares set state = 'active', receiver_user_id = ?, receiver_label = coalesce(?, receiver_label),
+          accepted_at = ?, updated_at = ?, version = version + 1
+        where id = ? and giver_user_id = ? and state = 'pending' and (receiver_user_id is null or receiver_user_id = ?)
+          and invite_expires_at > ? and (ends_at is null or ends_at > ?)
+          and exists (select 1 from lane_share_requests where id = ? and state = 'pending' and created_at > ?)
+      `).bind(
+        request.requester_user_id, request.requester_label, now, now, grant.id, grant.giver_user_id, request.requester_user_id,
+        now, now, request.id, now - LANE_SHARE_REQUEST_TTL_MS,
+      ),
+      env.DB.prepare(`
+        update lane_share_requests set state = 'approved', decided_at = ?, updated_at = ?, result_grant_id = ?
+        where giver_user_id = ? and lane_id = ? and requester_user_id = ? and kind = 'join' and state = 'pending'
+          and exists (select 1 from lane_shares where id = ? and state = 'active' and receiver_user_id = ?)
+      `).bind(now, now, grant.id, grant.giver_user_id, grant.lane_id, request.requester_user_id, grant.id, request.requester_user_id),
+    ]);
+    if ((activated?.meta?.changes ?? 0) !== 1) return false;
+  } catch (error) {
+    // They already hold the lane through another grant: the invite stays as it was.
+    if (isUniqueViolation(error)) return false;
+    throw error;
+  }
+  logLaneShare({ event: "lane_share.request_approved", userId: grant.giver_user_id, grantId: grant.id, code: "invite" });
+  return true;
+}
+
+/**
+ * The caller knocks on a lane whose owner already invited them: the invite
+ * is accepted on the spot (the owner said yes by inviting, the caller by
+ * knocking) and any older join ask of theirs is approved with it. Null when
+ * no pending invite names them. Clerk is asked only when the lane has a
+ * pending invite to an address or a GitHub account, and a Clerk failure only
+ * means the knock goes on as an ask.
+ */
+async function acceptInviteOnKnock(
+  env: LaneShareEnv,
+  userId: string,
+  link: LinkRow,
+  now: number,
+): Promise<{ joined: ShareRow } | { alreadyShared: string } | null> {
+  const rows = await env.DB.prepare(`
+    select ${COLUMNS} from lane_shares
+    where giver_user_id = ? and lane_id = ? and state = 'pending' and invite_expires_at > ? and (ends_at is null or ends_at > ?)
+      and (receiver_user_id is null or receiver_user_id = ?)
+    order by created_at desc limit ?
+  `).bind(link.giver_user_id, link.lane_id, now, now, userId, 2 * LANE_SHARE_MAX_GUESTS_PER_LANE).all<ShareRow>();
+  const pending = rows.results ?? [];
+  if (!pending.length) return null;
+  let invite = pending.find((row) => row.receiver_user_id === userId) ?? null;
+  let label: string | null = null;
+  const byAddress = pending.filter((row) => row.receiver_user_id === null && !isSyntheticAccountEmail(row.receiver_email)
+    && !row.receiver_email.startsWith(GITHUB_RECEIVER_PREFIX));
+  if (!invite && byAddress.length) {
+    const account = await budgetedClerkAccount(env, userId, now);
+    if (account && account !== "over_budget") {
+      invite = byAddress.find((row) => account.verifiedEmails.includes(row.receiver_email)) ?? null;
+      label = account.displayName;
+    }
+  }
+  const byGithub = pending.filter((row) => row.receiver_user_id === null && row.receiver_email.startsWith(GITHUB_RECEIVER_PREFIX));
+  if (!invite && byGithub.length) {
+    const profile = await budgetedClerkProfile(env, userId, now);
+    if (profile && profile !== "over_budget") {
+      invite = byGithub.find((row) => profile.githubIds.includes(row.receiver_email.slice(GITHUB_RECEIVER_PREFIX.length))) ?? null;
+      label = profile.displayName;
+    }
+  }
+  if (!invite) return null;
+  await settleLane(env, link.giver_user_id, link.lane_id, now);
+  try {
+    const [accepted] = await env.DB.batch([
+      env.DB.prepare(`
+        update lane_shares set state = 'active', receiver_user_id = ?, receiver_label = coalesce(?, receiver_label),
+          accepted_at = ?, updated_at = ?, version = version + 1
+        where id = ? and state = 'pending' and (receiver_user_id is null or receiver_user_id = ?) and giver_user_id <> ?
+          and invite_expires_at > ? and (ends_at is null or ends_at > ?)
+      `).bind(userId, boundedDisplayText(label, MAX_GIVER_LABEL), now, now, invite.id, userId, userId, now, now),
+      env.DB.prepare(`
+        update lane_share_requests set state = 'approved', decided_at = ?, updated_at = ?, result_grant_id = ?
+        where giver_user_id = ? and lane_id = ? and requester_user_id = ? and kind = 'join' and state = 'pending'
+          and exists (select 1 from lane_shares where id = ? and state = 'active' and receiver_user_id = ?)
+      `).bind(now, now, invite.id, link.giver_user_id, link.lane_id, userId, invite.id, userId),
+    ]);
+    if ((accepted?.meta?.changes ?? 0) !== 1) {
+      // Accepted from another device meanwhile, or closed: answer with what is there now.
+      const current = await reload(env, invite.id);
+      return current.receiver_user_id === userId && current.state === "active" ? { joined: current } : null;
+    }
+  } catch (error) {
+    if (!isUniqueViolation(error)) throw error;
+    const existing = await activeGrantOf(env, link.giver_user_id, link.lane_id, userId);
+    return existing ? { alreadyShared: existing.id } : null;
+  }
+  logLaneShare({ event: "lane_share.accepted", userId, grantId: invite.id, code: "knock" });
+  return { joined: await reload(env, invite.id) };
+}
+
+/**
+ * The open asks a revoke closes with its grant, as statements for the
+ * revoke's own batch: asks about the grant (an upgrade, a wake, a join
+ * through it), the guest's other asks on the lane, and, for an invite nobody
+ * accepted yet, the invitee's knock (by the address or GitHub login their ask
+ * recorded, or a cached verified address). Each closes only when this batch's
+ * revoke wrote `closed_at = now`, so a repeated revoke never closes a newer ask.
+ */
+export async function laneShareRevokeRequestStatements(env: LaneShareEnv, grant: ShareRow, now: number): Promise<D1PreparedStatement[]> {
+  const address = grant.receiver_user_id === null && !isSyntheticAccountEmail(grant.receiver_email)
+    && !grant.receiver_email.startsWith(GITHUB_RECEIVER_PREFIX)
+    ? grant.receiver_email
+    : null;
+  const githubLogin = grant.receiver_user_id === null && grant.receiver_email.startsWith(GITHUB_RECEIVER_PREFIX)
+    ? grant.receiver_github_login
+    : null;
+  let cachedIds: string[] = [];
+  if (address) {
+    const requests = await openJoinRequests(env, grant.giver_user_id, grant.lane_id, now);
+    const cached = await cachedVerifiedEmails(env, requests.map((request) => request.requester_user_id), now - LANE_SHARE_REQUEST_TTL_MS);
+    cachedIds = requests.filter((request) => cached.get(request.requester_user_id)?.includes(address)).map((request) => request.id);
+  }
+  const byCache = cachedIds.length ? ` or id in (${cachedIds.map(() => "?").join(", ")})` : "";
+  return [
+    env.DB.prepare(`
+      update lane_share_requests set state = 'denied', decided_at = ?, updated_at = ?
+      where giver_user_id = ? and lane_id = ? and state = 'pending'
+        and (grant_id = ? or requester_user_id = ?
+          or (kind = 'join' and (requester_email = ? or lower(requester_github_login) = lower(?)${byCache})))
+        and exists (select 1 from lane_shares where id = ? and state = 'revoked' and closed_at = ?)
+    `).bind(
+      now, now, grant.giver_user_id, grant.lane_id, grant.id, grant.receiver_user_id, address, githubLogin, ...cachedIds, grant.id, now,
+    ),
+  ];
+}
+
+// ---------------------------------------------------------------------------
 // Routing
 
 /** Paths this module serves, besides `/:grantId/knock` and `/:grantId/wake` (routed by `routes.ts`). */
@@ -534,6 +755,9 @@ async function handleVisitLink(env: LaneShareEnv, userId: string, token: string,
     preset: row.preset,
     request: request ? requestView(request, now) : null,
     grantId: grant && effectiveState(grant, now) === "active" ? grant.id : null,
+    // The owner's own click jumps to the lane; nobody else learns where it lives.
+    ownerLaneId: isOwner ? row.lane_id : null,
+    ownerMachineKey: isOwner ? row.machine_key : null,
   };
   return json(response);
 }
@@ -554,6 +778,12 @@ async function handleJoinLink(request: Request, env: LaneShareEnv, userId: strin
     return json({ outcome: "already_shared", grantId: existing.id } satisfies LaneShareLinkJoinResponse);
   }
   if (row.kind === "knock") {
+    // Already invited to this lane: the knock accepts the invite instead of asking twice.
+    const invited = await acceptInviteOnKnock(env, userId, row, now);
+    if (invited && "alreadyShared" in invited) {
+      return json({ outcome: "already_shared", grantId: invited.alreadyShared } satisfies LaneShareLinkJoinResponse);
+    }
+    if (invited) return json({ outcome: "joined", grant: receiverView(invited.joined, now) } satisfies LaneShareLinkJoinResponse, 201);
     const made = await openRequest(env, userId, row, { kind: "join", linkId: row.id, grantId: null, wantedPreset: row.preset, note }, now);
     if (made instanceof Response) return made;
     return json({ outcome: "requested", request: requestView(made, now) } satisfies LaneShareLinkJoinResponse, 201);

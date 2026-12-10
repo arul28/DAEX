@@ -1,23 +1,46 @@
 import React from "react";
-import { ArrowSquareOut, ArrowsClockwise, DotsThree, GitBranch, PencilSimple, Robot, SignOut, UserMinus, UsersThree, Tray } from "@phosphor-icons/react";
+import {
+  ArrowSquareOut,
+  ArrowsClockwise,
+  DotsThree,
+  LinkSimple,
+  PencilSimple,
+  Robot,
+  SignOut,
+  Tray,
+  UserMinus,
+  UsersThree,
+} from "@phosphor-icons/react";
 import { useNavigate } from "react-router-dom";
 import {
   laneSharePresetRights,
   type LaneSharePresetName,
 } from "../../../shared/laneShareRights";
 import type { LaneShareGivenEntry, LaneShareGiverRequestView, LaneShareReceivedEntry } from "../../../shared/types/laneShare";
-import type { OpenProjectBinding } from "../../../shared/types";
+import type { OpenProjectBinding, RemoteRuntimeConnectionStatus } from "../../../shared/types";
+import type { AccountProjectView } from "../../../shared/accountProject";
 import { BRAND } from "../../../shared/brand";
 import { LANE_SHARING_UNAVAILABLE } from "../../../shared/laneShareDirectory";
-import { useAppStore, useRootAppStore } from "../../state/appStore";
-import { requirePin, useActiveRepositoryReader } from "../../state/repositoryScope";
+import { accountRepoScopeKey } from "../../../shared/accountSettingsScope";
+import { sameRepository } from "../../../shared/repositoryAliases";
+import { sameMachineKey } from "../../../shared/machineAddress";
+import { remoteProjectBindingKey } from "../../../shared/projectIdentity";
+import { isAdeCloudBinding } from "../../../shared/adeCloud/binding";
+import { THIS_MACHINE_NAME } from "../../../shared/machineIdentity";
+import { localProjectBindingForRoot, rootAppStoreApi, useAppStore, useRootAppStore } from "../../state/appStore";
+import { useActiveRepositoryReader } from "../../state/repositoryScope";
+import { useAccountProjectList, useThisMachineKey } from "../../state/accountProjectListStore";
+import { useRemoteConnectionSnapshot } from "../../state/projectMachines";
+import { originUrlForBinding } from "../lanes/laneMachines";
 import { ModernPage, ModernRows, ModernSection } from "../settings/primitives";
 import { ContextMenu, type ContextMenuEntry, type ContextMenuState } from "../ui/ContextMenu";
 import { Banner } from "../ui/notice";
 import { confirmDialog } from "../ui/dialog";
 import { showToast } from "../app/toast/toastStore";
 import { logRendererDebugEvent } from "../../lib/debugLog";
-import { LaneSharePresetPicker, LaneShareRightsPanel, LaneShareRiskSummary } from "./LaneShareRightsPanel";
+import { copyTextToClipboard } from "../../lib/launchPromptClipboard";
+import { formatAgo } from "../../lib/format";
+import { LaneShareRightsPanel, LaneShareRiskSummary } from "./LaneShareRightsPanel";
 import { LaneShareRiskWord, LaneShareState } from "./laneShareUi";
 import { revokeGivenShares, revokeLaneShares } from "./laneShareActions";
 import { useLaneShareDefaults, writeLaneShareDefaults, type LaneShareDefaults } from "./laneShareDefaults";
@@ -37,8 +60,17 @@ import {
   type LaneShareProblem,
 } from "./laneShareModel";
 import { forgetLaneShareRequest, laneShareListKey, openLaneShareSheet, useLaneShareStore } from "./laneShareStore";
-import { RequestRow } from "./LaneSharePanel";
-import { LANE_SHARE_ROLES, laneSharePerson, laneShareRequester, type LaneShareRole } from "./laneShareIdentity";
+import { RolePicker } from "./LaneSharePanel";
+import {
+  LANE_SHARE_ROLES,
+  LaneShareAvatar,
+  laneSharePerson,
+  laneSharePresenceText,
+  laneShareRequester,
+  laneShareRoleLabel,
+  laneShareRoleOf,
+  type LaneShareRole,
+} from "./laneShareIdentity";
 import {
   acceptLaneShare,
   laneShareGuestProblem,
@@ -53,7 +85,10 @@ import "./sharingSettings.css";
 /**
  * Settings › Sharing (account level), one page:
  *
- * - "Requests": open asks for your lanes (to join, for more access, to wake), shown only when there are some.
+ * - "Requests": open asks for your lanes (to join, for more access, to wake),
+ *   shown only when there are some. Each is answered through the computer
+ *   that holds its lane: any open tab, any connected computer or this
+ *   computer's own copy of the project, not only the tab this window shows.
  * - "Lanes you shared": every share the account gave, on any machine, grouped
  *   by project, one row per person. Rows of the machine and project this
  *   window is bound to carry rights and usage and can be changed; a share on
@@ -62,10 +97,6 @@ import "./sharingSettings.css";
  * - "Lanes shared with you": the shares given to this account (an account
  *   call, no project needed), with Accept, Open and Leave.
  * - "Default access": where the share sheet starts for a new person.
- *
- * Every lane call goes to the open repository's reader copy (the tab's copy
- * while it has one): these lists are the account's, and that runtime asks the
- * account directory. With no copy online, nothing is sent to a machine.
  */
 
 type ListState<T> = { status: "loading" | "ready" | "error"; data: T | null; problem: LaneShareProblem | null };
@@ -96,6 +127,10 @@ function peopleCount(rows: readonly LaneShareGivenEntry[]): number {
   return new Set(rows.map((row) => row.receiverEmail ?? row.grantId)).size;
 }
 
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 function useBoundRuntimeReady(): { boundKey: string | null; active: boolean; pin: OpenProjectBinding | null } {
   const boundKey = useAppStore((s) => s.projectBinding?.key ?? null);
   const activeKey = useRootAppStore((s) => s.projectBinding?.key ?? null);
@@ -115,18 +150,48 @@ function GroupHead({ title, count, action }: { title: string; count: string; act
   );
 }
 
-/** An empty list: a glyph, what is missing, and how to change it. */
-function EmptyList({ icon, title, hint }: { icon: React.ReactNode; title: string; hint: string }) {
+/** An empty list: one quiet row, a glyph and a sentence. */
+function EmptyRow({ icon, title, hint }: { icon: React.ReactNode; title: string; hint: string }) {
   return (
     <ModernRows>
       <div className="ade-shr-empty">
-        <span className="ade-modern-glyph" aria-hidden>{icon}</span>
-        <div className="ade-ap-rowtitle">{title}</div>
-        <div className="ade-ap-rowhint">{hint}</div>
+        <span className="ade-shr-empty-glyph" aria-hidden>{icon}</span>
+        <span className="ade-shr-empty-text">
+          <span className="ade-shr-empty-title">{title}</span>
+          <span className="ade-shr-empty-hint">{hint}</span>
+        </span>
       </div>
     </ModernRows>
   );
 }
+
+/** Facts on one line, separated by a quiet dot. Empty parts are skipped. */
+function Facts({ parts, className }: { parts: Array<React.ReactNode | null | false | undefined>; className?: string }) {
+  const shown = parts.filter((part): part is React.ReactNode => part != null && part !== false && part !== "");
+  if (shown.length === 0) return null;
+  return (
+    <span className={className ? `ade-shr-facts ${className}` : "ade-shr-facts"}>
+      {shown.map((part, index) => (
+        <React.Fragment key={index}>
+          {index > 0 ? <span className="ade-shr-sep" aria-hidden>·</span> : null}
+          <span className="ade-shr-fact">{part}</span>
+        </React.Fragment>
+      ))}
+    </span>
+  );
+}
+
+function RiskDot({ level }: { level: "low" | "medium" | "high" | null | undefined }) {
+  if (level !== "medium" && level !== "high") return null;
+  return (
+    <span className="ade-shr-risk" data-tone={level === "high" ? "crit" : "warn"} title={level === "high" ? "High risk" : "Medium risk"}>
+      <span className="kit-dot" data-state={level === "high" ? "crit" : "warn"} aria-hidden />
+      <LaneShareRiskWord level={level} />
+    </span>
+  );
+}
+
+// ── Lanes you shared ─────────────────────────────────────────────────────
 
 function LanesYouShared() {
   const { boundKey, active, pin } = useBoundRuntimeReady();
@@ -153,7 +218,7 @@ function LanesYouShared() {
         return;
       } catch (error) {
         if (seq !== loadSeq.current) return;
-        logRendererDebugEvent("lane_share.by_me_runtime_list_failed", { error: error instanceof Error ? error.message : String(error) });
+        logRendererDebugEvent("lane_share.by_me_runtime_list_failed", { error: errorText(error) });
       }
     }
     const [account, runtime] = await Promise.allSettled([
@@ -166,7 +231,7 @@ function LanesYouShared() {
       return;
     }
     if (runtime.status === "rejected") {
-      logRendererDebugEvent("lane_share.by_me_runtime_list_failed", { error: runtime.reason instanceof Error ? runtime.reason.message : String(runtime.reason) });
+      logRendererDebugEvent("lane_share.by_me_runtime_list_failed", { error: errorText(runtime.reason) });
     }
     const enriched = runtime.status === "fulfilled" && runtime.value ? runtime.value.shares ?? [] : [];
     const byId = new Map<string, LaneShareGivenEntry>();
@@ -224,6 +289,12 @@ function LanesYouShared() {
     }
   };
 
+  const copyInvite = async (entry: LaneShareGivenEntry) => {
+    if (!entry.link) return;
+    const copied = await copyTextToClipboard(entry.link);
+    showToast(copied ? { tone: "success", title: "Invite link copied" } : { tone: "error", title: "Couldn't copy the invite link" });
+  };
+
   const revoke = async (
     entries: LaneShareGivenEntry[],
     dialog: { title: string; message: string; confirmLabel: string },
@@ -249,24 +320,33 @@ function LanesYouShared() {
     const live = isLiveLaneShare(entry);
     const pending = revokePending[entry.grantId] === true;
     const who = laneShareGuestLabel(entry, "this person");
+    const invited = entry.state === "pending";
     return [
       {
         kind: "item",
         key: "edit",
-        label: "Change access…",
+        label: "Customize access…",
         icon: PencilSimple,
         disabled: !entry.local || !live || pending,
         ...(entry.local ? {} : { title: "You can change this from the lane's menu while its computer is online." }),
         onSelect: () => edit(entry),
       },
+      ...(invited && entry.link ? [{
+        kind: "item" as const,
+        key: "copy",
+        label: "Copy invite link",
+        icon: LinkSimple,
+        onSelect: () => { void copyInvite(entry); },
+      }] : []),
       {
         kind: "item",
         key: "resend",
         label: "Re-send invite",
         icon: ArrowsClockwise,
-        disabled: !entry.local || entry.state !== "pending" || pending,
+        disabled: !entry.local || !invited || pending,
         onSelect: () => { void resend(entry); },
       },
+      { kind: "separator", key: "sep" },
       {
         kind: "item",
         key: "revoke",
@@ -290,9 +370,9 @@ function LanesYouShared() {
     body = <p className="ade-modern-muted">Loading…</p>;
   } else if (groups.length === 0 && state.status === "ready") {
     body = (
-      <EmptyList
-        icon={<UsersThree size={16} weight="duotone" />}
-        title="You haven't shared a lane"
+      <EmptyRow
+        icon={<UsersThree size={15} weight="duotone" />}
+        title="You haven't shared a lane yet"
         hint="Press Share in a lane or chat header to invite someone."
       />
     );
@@ -307,13 +387,13 @@ function LanesYouShared() {
               <GroupHead
                 title={group.title}
                 count={countText(people, "person", "people")}
-                action={(
+                action={live.length > 0 ? (
                   <button
                     type="button"
-                    className="ade-modern-btn"
+                    className="ade-modern-btn ade-shr-quiet"
                     data-variant="ghost"
                     data-size="sm"
-                    disabled={live.length === 0 || busyGroup != null}
+                    disabled={busyGroup != null}
                     onClick={() => {
                       void revoke(live, {
                         title: `Stop sharing every lane in ${group.title}?`,
@@ -324,7 +404,7 @@ function LanesYouShared() {
                   >
                     Stop sharing all
                   </button>
-                )}
+                ) : null}
               />
               <ModernRows>
                 {group.rows.map((entry) => (
@@ -369,53 +449,54 @@ function LanesYouShared() {
   );
 }
 
-/** One person you shared a lane with: who, which lane, how much, and how it stands now. */
+/** One person you shared a lane with: who and which lane on the left, what they hold under it, actions on the right. */
 function SharedByMeRow({ entry, revokePending, onMenu }: {
   entry: LaneShareGivenEntry;
   revokePending: boolean;
   onMenu: (point: ContextMenuState) => void;
 }) {
+  const now = Date.now();
   const state = revokePending
     ? { label: "Removed here", tone: "warn" as const, title: "Removed on this computer. The account directory has not confirmed it yet; retry from the menu." }
-    : { ...laneShareStateLabel(entry), title: undefined };
+    : { ...laneShareStateLabel(entry, now), title: undefined };
   const risk = entry.risk?.level ?? entry.directoryRisk;
   const usage = laneShareUsageText(entry);
-  const who = laneSharePerson(entry).name;
+  const person = laneSharePerson(entry);
+  const pending = entry.state === "pending";
+  const here = entry.state === "active" && entry.connectedDevices > 0;
+  // The second line names where the share stands; a warning state (lane
+  // deleted, paused, needs rights) shows on the right instead, so it reads.
+  const flagged = state.tone === "warn" || state.tone === "crit";
+  const presence = flagged ? null : laneSharePresenceText(entry, now);
   return (
-    <div className="ade-shr-row" data-list="by-me">
-      <div className="ade-shr-cell ade-shr-main">
-        <span className="ade-shr-title" title={entry.receiverEmail ?? entry.receiverGithubLogin ?? undefined}>{who}</span>
-        {entry.createdBy === "agent" ? (
-          <span className="ade-shr-sub" data-testid="lane-share-made-by-agent">
-            <Robot size={11} aria-hidden />
-            Made by an agent
-          </span>
-        ) : null}
-      </div>
-      <div className="ade-shr-cell ade-shr-lane">
-        <span className="ade-shr-text" title={entry.laneLabel ?? undefined}>
-          <GitBranch size={12} aria-hidden />
-          <span>{entry.laneLabel ?? "Lane"}</span>
-        </span>
-      </div>
-      <div className="ade-shr-cell ade-shr-access">
-        <span className="ade-shr-text">
-          <span>{laneShareAccessText(entry)}</span>
-          {risk === "medium" || risk === "high" ? <LaneShareRiskWord level={risk} /> : null}
-        </span>
-        {entry.endsAt != null ? <span className="ade-shr-sub">{formatLaneShareEnd(entry.endsAt)}</span> : null}
-      </div>
-      <div className="ade-shr-cell ade-shr-state">
-        <LaneShareState label={state.label} tone={state.tone ?? (entry.connectedDevices > 0 ? "ok" : null)} title={state.title} />
-        {usage ? <span className="ade-shr-sub kit-num">{usage}</span> : null}
+    <div className="ade-shr-row" data-list="by-me" data-testid="sharing-by-me-row">
+      <LaneShareAvatar person={person} size={26} pending={pending} here={here} />
+      <div className="ade-shr-main">
+        <div className="ade-shr-line">
+          <span className="ade-shr-title" title={person.handle ?? person.name}>{person.name}</span>
+          <span className="ade-shr-lane" title={entry.laneLabel ?? undefined}>{entry.laneLabel ?? "Lane"}</span>
+        </div>
+        <Facts
+          parts={[
+            laneShareAccessText(entry),
+            presence,
+            entry.endsAt != null ? formatLaneShareEnd(entry.endsAt) : null,
+            usage ? <span className="kit-num">{usage}</span> : null,
+            entry.createdBy === "agent" ? (
+              <span className="ade-shr-agent" data-testid="lane-share-made-by-agent"><Robot size={11} aria-hidden />Made by an agent</span>
+            ) : null,
+          ]}
+        />
       </div>
       <div className="ade-shr-end">
+        <RiskDot level={risk} />
+        {flagged ? <LaneShareState label={state.label} tone={state.tone} title={state.title} /> : null}
         <button
           type="button"
-          className="ade-modern-btn"
+          className="ade-modern-btn ade-shr-more"
           data-variant="ghost"
           data-icon="true"
-          aria-label={`Actions for ${who}`}
+          aria-label={`Actions for ${person.name}`}
           title="Actions"
           onClick={(event) => {
             const rect = event.currentTarget.getBoundingClientRect();
@@ -428,6 +509,8 @@ function SharedByMeRow({ entry, revokePending, onMenu }: {
     </div>
   );
 }
+
+// ── Lanes shared with you ────────────────────────────────────────────────
 
 function LanesSharedWithYou() {
   // Account level: the guest calls go from this device to the account
@@ -480,10 +563,10 @@ function LanesSharedWithYou() {
     body = <p className="ade-modern-muted">Loading…</p>;
   } else if (status === "ready" && rows.length === 0) {
     body = (
-      <EmptyList
-        icon={<Tray size={16} weight="duotone" />}
-        title="No lanes shared with you yet"
-        hint="When someone shares a lane with you, it shows up here."
+      <EmptyRow
+        icon={<Tray size={15} weight="duotone" />}
+        title="Nothing shared with you yet"
+        hint="Lanes people share with you show up here."
       />
     );
   } else if (groups.length > 0) {
@@ -538,7 +621,7 @@ function LanesSharedWithYou() {
   );
 }
 
-/** One lane someone shared with you: the lane and who shared it, how much, its state, and what you can do. */
+/** One lane someone shared with you: the owner's face, the lane, what you hold, and what you can do. */
 function SharedWithMeRow({ entry, busy, onAccept, onLeave }: {
   entry: LaneShareReceivedEntry;
   busy: boolean;
@@ -554,23 +637,25 @@ function SharedWithMeRow({ entry, busy, onAccept, onLeave }: {
     : paused ? { label: "Paused", tone: "warn" as const }
       : laneShareGrantStateLabel(entry);
   const expired = laneShareInviteExpired(entry);
+  const owner = entry.giverLabel ?? "another account";
   return (
-    <div className="ade-shr-row" data-list="with-me">
-      <div className="ade-shr-cell ade-shr-main">
-        <span className="ade-shr-title" title={laneName}>{laneName}</span>
-        <span className="ade-shr-sub">From {entry.giverLabel ?? "another account"}</span>
-      </div>
-      <div className="ade-shr-cell ade-shr-access">
-        <span className="ade-shr-text">
-          <span>{laneSharePresetText(entry.preset)}</span>
-          {entry.risk === "medium" || entry.risk === "high" ? <LaneShareRiskWord level={entry.risk} /> : null}
-        </span>
-        {entry.endsAt != null ? <span className="ade-shr-sub">{formatLaneShareEnd(entry.endsAt)}</span> : null}
-      </div>
-      <div className="ade-shr-cell ade-shr-state">
-        <LaneShareState label={state.label} tone={state.tone ?? null} />
+    <div className="ade-shr-row" data-list="with-me" data-testid="sharing-with-me-row">
+      <LaneShareAvatar person={{ name: owner, seed: owner.toLowerCase() }} size={26} pending={entry.state === "pending"} />
+      <div className="ade-shr-main">
+        <div className="ade-shr-line">
+          <span className="ade-shr-title" title={laneName}>{laneName}</span>
+          <span className="ade-shr-role">{laneSharePresetText(entry.preset)}</span>
+        </div>
+        <Facts
+          parts={[
+            `From ${owner}`,
+            entry.state === "active" && !offline && !paused ? null : state.label,
+            entry.endsAt != null ? formatLaneShareEnd(entry.endsAt) : null,
+          ]}
+        />
       </div>
       <div className="ade-shr-end">
+        <RiskDot level={entry.risk} />
         {entry.state === "pending" && !expired ? (
           <button type="button" className="ade-modern-btn" data-tone="primary" data-size="sm" disabled={busy} onClick={onAccept}>
             Accept
@@ -583,12 +668,46 @@ function SharedWithMeRow({ entry, busy, onAccept, onLeave }: {
           </button>
         ) : null}
         {entry.state !== "expired" ? (
-          <button type="button" className="ade-modern-btn" data-size="sm" onClick={onLeave}>
+          <button
+            type="button"
+            className="ade-modern-btn ade-shr-quiet"
+            data-variant="ghost"
+            data-size="sm"
+            onClick={onLeave}
+            title={entry.state === "pending" ? "Decline the invite" : "Leave this lane"}
+          >
             {entry.state === "pending" ? null : <SignOut size={12} aria-hidden />}
             {entry.state === "pending" ? "Decline" : "Leave"}
           </button>
         ) : null}
       </div>
+    </div>
+  );
+}
+
+// ── Default access ───────────────────────────────────────────────────────
+
+/** The three roles of the share popover, as one segmented control. An older Comment default reads as Feedback. */
+function RoleSegments({ value, onChange }: { value: LaneSharePresetName | "custom"; onChange: (preset: LaneSharePresetName) => void }) {
+  const current = laneShareRoleOf(value);
+  return (
+    <div className="ade-shr-seg" role="radiogroup" aria-label="Default access" data-testid="lane-share-preset">
+      {LANE_SHARE_ROLES.map((role) => {
+        const selected = current === role.role;
+        return (
+          <button
+            key={role.role}
+            type="button"
+            role="radio"
+            aria-checked={selected}
+            title={role.hint}
+            // A selected role still answers a click: it resets custom rights to the role's own.
+            onClick={() => onChange(role.preset)}
+          >
+            {role.label}
+          </button>
+        );
+      })}
     </div>
   );
 }
@@ -607,6 +726,12 @@ function DefaultAccess() {
     setNote(null);
   };
   const pickPreset = (preset: LaneSharePresetName) => change({ preset, rights: laneSharePresetRights(preset) });
+  const role = draft ? laneShareRoleOf(draft.preset) : null;
+  const roleHint = role && role !== "custom" ? LANE_SHARE_ROLES.find((entry) => entry.role === role)?.hint ?? null : null;
+  // The older fourth level, kept as saved until a role is picked.
+  const legacy = draft?.preset === "comment"
+    ? "Starts as the older Comment level: Feedback without drafts. Pick Feedback to include them."
+    : draft?.preset === "custom" ? "Custom rights, set below. Pick a level to start from it instead." : null;
 
   return (
     <ModernSection
@@ -617,8 +742,14 @@ function DefaultAccess() {
     >
       {!draft ? <p className="ade-modern-muted">Loading…</p> : (
         <div className="ade-shr-defaults" data-testid="sharing-defaults">
-          <LaneSharePresetPicker value={draft.preset} label="Default access" onChange={pickPreset} />
-          <LaneShareRiskSummary rights={draft.rights} />
+          <div className="ade-shr-defaults-pick">
+            <RoleSegments value={draft.preset} onChange={pickPreset} />
+            {roleHint ? <span className="ade-shr-defaults-hint">{roleHint}</span> : null}
+          </div>
+          {legacy ? <p className="ade-shr-defaults-note">{legacy}</p> : null}
+          <div className="ade-shr-defaults-risk">
+            <LaneShareRiskSummary rights={draft.rights} />
+          </div>
           <LaneShareRightsPanel
             rights={draft.rights}
             endsAt={null}
@@ -629,10 +760,14 @@ function DefaultAccess() {
             onEndsAtChange={() => {}}
           />
           <div className="ade-shr-save">
+            {note ? (
+              <span className="ade-shr-save-note" data-tone={note.failed ? "crit" : undefined} role="status">{note.text}</span>
+            ) : dirty ? <span className="ade-shr-save-note">Unsaved changes</span> : null}
             <button
               type="button"
               className="ade-modern-btn"
               data-tone="primary"
+              data-size="sm"
               disabled={!dirty || saving}
               onClick={() => {
                 setSaving(true);
@@ -646,9 +781,6 @@ function DefaultAccess() {
             >
               {saving ? "Saving…" : "Save default access"}
             </button>
-            {note ? (
-              <span className="ade-shr-save-note" data-tone={note.failed ? "crit" : undefined} role="status">{note.text}</span>
-            ) : null}
           </div>
         </div>
       )}
@@ -656,69 +788,293 @@ function DefaultAccess() {
   );
 }
 
+// ── Requests ─────────────────────────────────────────────────────────────
+
+/** A project this window can reach now, and the computer and repository it is on. */
+type ReachablePin = {
+  pin: OpenProjectBinding;
+  /** The account machine key of its computer, when known. */
+  machineKey: string | null;
+  /** The repository it holds (`repo:<host>/<owner>/<name>`), when known. */
+  repoKey: string | null;
+};
+
+type RequestTopology = {
+  activePin: OpenProjectBinding | null;
+  thisMachineKey: string | null;
+  connections: readonly RemoteRuntimeConnectionStatus[];
+  projects: readonly AccountProjectView[] | null;
+  machineNames: Readonly<Record<string, string>>;
+};
+
+function connectionOf(connections: readonly RemoteRuntimeConnectionStatus[], targetId: string): RemoteRuntimeConnectionStatus | null {
+  return connections.find((entry) => entry.target.id === targetId) ?? null;
+}
+
+function connectionForMachine(connections: readonly RemoteRuntimeConnectionStatus[], machineKey: string): RemoteRuntimeConnectionStatus | null {
+  return connections.find((entry) => sameMachineKey(entry.target.pairedMachine?.machineKey, machineKey)) ?? null;
+}
+
+/** This window's open projects (every tab, local and remote) whose computer answers now. */
+function openTabPins(topology: RequestTopology): ReachablePin[] {
+  const root = rootAppStoreApi.getState();
+  const bindings: OpenProjectBinding[] = [];
+  if (topology.activePin) bindings.push(topology.activePin);
+  if (root.projectBinding) bindings.push(root.projectBinding);
+  bindings.push(...root.openRemoteProjectTabs);
+  for (const rootPath of root.openProjectTabRoots) {
+    const info = root.projectInfoByRoot[rootPath];
+    const binding = localProjectBindingForRoot(rootPath, info?.displayName ?? rootPath.split(/[\\/]/).filter(Boolean).pop() ?? rootPath);
+    const origin = originUrlForBinding(binding);
+    bindings.push(origin ? { ...binding, gitOriginUrl: origin } : binding);
+  }
+  const pins: ReachablePin[] = [];
+  for (const binding of bindings) {
+    // DAEX Cloud's tab answers through the account, not a computer's lane store.
+    if (isAdeCloudBinding(binding)) continue;
+    if (pins.some((entry) => entry.pin.key === binding.key)) continue;
+    if (binding.kind === "local") {
+      pins.push({ pin: binding, machineKey: topology.thisMachineKey, repoKey: accountRepoScopeKey(originUrlForBinding(binding)) });
+      continue;
+    }
+    const connection = connectionOf(topology.connections, binding.targetId);
+    if (connection?.state !== "connected") continue;
+    const project = connection.projects.find((entry) => entry.projectId === binding.projectId);
+    pins.push({
+      pin: binding,
+      machineKey: connection.target.pairedMachine?.machineKey ?? null,
+      repoKey: accountRepoScopeKey(originUrlForBinding(binding) ?? project?.gitOriginUrl ?? null),
+    });
+  }
+  return pins;
+}
+
+/**
+ * A pin to the project of `request` on its computer when no open tab holds
+ * it: this computer's copy of the project, or the project as a connected
+ * computer lists it. Null when the computer is not reachable.
+ */
+function pinForRequest(request: LaneShareGiverRequestView, topology: RequestTopology): ReachablePin | null {
+  const projects = topology.projects;
+  const project = projects?.find((entry) => sameRepository(entry.repoKey, request.repoKey, projects)) ?? null;
+  if (topology.thisMachineKey && sameMachineKey(request.machineKey, topology.thisMachineKey)) {
+    const copies = (project?.copies ?? []).filter((copy) => sameMachineKey(copy.machineKey, topology.thisMachineKey));
+    const copy = copies.find((entry) => entry.isMain) ?? copies[0] ?? null;
+    if (!copy) return null;
+    return {
+      pin: localProjectBindingForRoot(copy.rootPath, project?.name ?? request.projectLabel ?? "Project"),
+      machineKey: topology.thisMachineKey,
+      repoKey: project?.repoKey ?? request.repoKey,
+    };
+  }
+  const connection = connectionForMachine(topology.connections, request.machineKey);
+  if (connection?.state !== "connected") return null;
+  const candidates = connection.projects.filter((entry) => entry.exists !== false && (
+    (project != null && entry.accountProjectId === project.id)
+    || sameRepository(accountRepoScopeKey(entry.gitOriginUrl), request.repoKey, projects)
+  ));
+  const found = candidates.find((entry) => entry.isMain) ?? candidates[0] ?? null;
+  if (!found) return null;
+  const target = connection.target;
+  return {
+    pin: {
+      kind: "remote",
+      key: remoteProjectBindingKey(target.id, found.projectId),
+      targetId: target.id,
+      runtimeName: target.name,
+      transport: target.transport ?? "paired",
+      ...(target.hostname ? { hostname: target.hostname } : {}),
+      projectId: found.projectId,
+      rootPath: found.rootPath,
+      displayName: found.displayName,
+      gitOriginUrl: found.gitOriginUrl,
+    },
+    machineKey: target.pairedMachine?.machineKey ?? request.machineKey,
+    repoKey: accountRepoScopeKey(found.gitOriginUrl) ?? request.repoKey,
+  };
+}
+
+/** The name of a computer of the account, for a sentence. */
+function machineNameOf(machineKey: string, topology: RequestTopology): string {
+  if (topology.thisMachineKey && sameMachineKey(machineKey, topology.thisMachineKey)) return THIS_MACHINE_NAME;
+  const connection = connectionForMachine(topology.connections, machineKey);
+  if (connection?.target.name) return connection.target.name;
+  const named = Object.entries(topology.machineNames).find(([key]) => sameMachineKey(key, machineKey));
+  return named?.[1] ?? "Its computer";
+}
+
+/**
+ * How well a pin can answer a request: its own project on its own computer
+ * is best; a wake ask can go through any computer of the owner's; a pin on
+ * the right computer with no known repository may hold the lane.
+ */
+function answerScore(request: LaneShareGiverRequestView, route: ReachablePin, projects: readonly AccountProjectView[] | null): number {
+  const sameMachine = route.machineKey != null && sameMachineKey(route.machineKey, request.machineKey);
+  if (sameMachine && route.repoKey && sameRepository(route.repoKey, request.repoKey, projects)) return 3;
+  if (request.kind === "wake") return sameMachine ? 2 : 1;
+  if (sameMachine && !route.repoKey) return 0.5;
+  return 0;
+}
+
+type RequestAnswer =
+  | { kind: "here"; pin: OpenProjectBinding }
+  /** Its computer can't be reached: say which, and let a no go through any computer of the owner's. */
+  | { kind: "away"; text: string; denyPin: OpenProjectBinding | null };
+
 /**
  * People asking for a lane of yours (a knock link, an upgrade, a wake), on
- * any computer: the account directory's list. A request this window's
- * computer holds can be answered here; another computer's says where to go.
+ * any computer: the account directory's list. Each is answered through the
+ * computer that holds its lane, wherever this window reaches it: an open
+ * tab, a connected computer, or this computer's own copy of the project.
  */
 function RequestsForYou() {
   const { boundKey, active, pin } = useBoundRuntimeReady();
-  const pinKey = pin?.key ?? null;
-  const pinRef = React.useRef(pin);
-  pinRef.current = pin;
+  const activePin = active ? pin : null;
+  const thisMachineKey = useThisMachineKey(true);
+  const { snapshot } = useRemoteConnectionSnapshot(true);
+  const accountList = useAccountProjectList();
+  const tabKeys = useRootAppStore((s) => [
+    s.projectBinding?.key ?? "",
+    ...s.openRemoteProjectTabs.map((tab) => tab.key),
+    ...s.openProjectTabRoots,
+  ].join("|"));
+
+  const connections = React.useMemo(() => snapshot?.connections ?? [], [snapshot]);
+  const topology = React.useMemo<RequestTopology>(() => ({
+    activePin,
+    thisMachineKey,
+    connections,
+    projects: accountList.state === "ready" ? accountList.projects : null,
+    machineNames: accountList.machineNames ?? {},
+  }), [accountList, activePin, connections, thisMachineKey]);
+  const topologyRef = React.useRef(topology);
+  topologyRef.current = topology;
+  // Read again only when a computer comes or goes, a tab opens or closes, or the account list changes.
+  const topologyKey = [
+    activePin?.key ?? "",
+    thisMachineKey ?? "",
+    tabKeys,
+    connections.filter((entry) => entry.state === "connected").map((entry) => `${entry.target.id}:${entry.projects.length}`).join(","),
+    accountList.state,
+    accountList.projects.length,
+  ].join("\n");
+
   const [requests, setRequests] = React.useState<LaneShareGiverRequestView[] | null>(null);
-  const [answerable, setAnswerable] = React.useState<ReadonlySet<string>>(() => new Set());
+  const [routes, setRoutes] = React.useState<ReadonlyMap<string, OpenProjectBinding>>(() => new Map());
+  const [listened, setListened] = React.useState<readonly OpenProjectBinding[]>([]);
   const [busy, setBusy] = React.useState<string | null>(null);
   const [line, setLine] = React.useState<{ text: string; tone: "ok" | "crit" | null } | null>(null);
 
   const loadSeq = React.useRef(0);
   const load = React.useCallback(async () => {
     const seq = ++loadSeq.current;
-    const listPin = active ? pinRef.current : null;
-    const [account, runtime] = await Promise.allSettled([
-      window.ade.laneShareGuest.givenRequests(),
-      listPin ? window.ade.laneShare.listRequests(listPin) : Promise.resolve(null),
-    ]);
-    if (seq !== loadSeq.current) return;
-    if (account.status === "rejected") {
-      logRendererDebugEvent("lane_share.requests_account_list_failed", { error: account.reason instanceof Error ? account.reason.message : String(account.reason) });
+    const current = topologyRef.current;
+    let account: LaneShareGiverRequestView[] | null = null;
+    try {
+      account = await window.ade.laneShareGuest.givenRequests();
+    } catch (error) {
+      logRendererDebugEvent("lane_share.requests_account_list_failed", { error: errorText(error) });
     }
-    const local = runtime.status === "fulfilled" && runtime.value ? runtime.value.requests : [];
+    if (seq !== loadSeq.current) return;
+    const pending = (account ?? []).filter((request) => request.state === "pending");
+
+    // Every project this window reaches, then this computer's and the
+    // connected computers' copies of a project a request names that no tab holds.
+    const reachable = openTabPins(current);
+    for (const request of pending) {
+      if (reachable.some((route) => answerScore(request, route, current.projects) >= 3)) continue;
+      const extra = pinForRequest(request, current);
+      if (extra && !reachable.some((route) => route.pin.key === extra.pin.key)) reachable.push(extra);
+    }
+    // Ask the computers that hold a request (and the tab's own, which also
+    // shows requests the account list missed). With no account list, ask the tabs.
+    const askedMachines = pending.map((request) => request.machineKey);
+    const asked = account == null
+      ? reachable
+      : reachable.filter((route) => route.pin.key === current.activePin?.key
+        || (route.machineKey != null && askedMachines.some((key) => sameMachineKey(key, route.machineKey)))
+        || pending.some((request) => request.kind === "wake" && answerScore(request, route, current.projects) > 0));
+    const answers = await Promise.allSettled(asked.map((route) => window.ade.laneShare.listRequests(route.pin)));
+    if (seq !== loadSeq.current) return;
+
     const byId = new Map<string, LaneShareGiverRequestView>();
-    for (const request of account.status === "fulfilled" ? account.value : []) byId.set(request.id, request);
-    for (const request of local) byId.set(request.id, request);
-    setAnswerable(new Set(local.map((request) => request.id)));
-    setRequests([...byId.values()].filter((request) => request.state === "pending").sort((a, b) => b.createdAt - a.createdAt));
-    // `pinKey` carries the pin's identity.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, pinKey]);
+    for (const request of pending) byId.set(request.id, request);
+    const best = new Map<string, { pin: OpenProjectBinding; score: number }>();
+    answers.forEach((answer, index) => {
+      const route = asked[index]!;
+      if (answer.status === "rejected") {
+        logRendererDebugEvent("lane_share.requests_runtime_list_failed", { kind: route.pin.kind, error: errorText(answer.reason) });
+        return;
+      }
+      for (const request of answer.value?.requests ?? []) {
+        if (request.state !== "pending") continue;
+        byId.set(request.id, request);
+        // The computer listed it, so it is that computer's: its project scores by repository.
+        const score = answerScore(request, { ...route, machineKey: route.machineKey ?? request.machineKey }, current.projects);
+        const held = best.get(request.id);
+        if (score > 0 && (!held || score > held.score)) best.set(request.id, { pin: route.pin, score });
+      }
+    });
+    setRoutes(new Map([...best].map(([id, entry]) => [id, entry.pin])));
+    setListened(asked.map((route) => route.pin));
+    setRequests([...byId.values()].sort((a, b) => b.createdAt - a.createdAt));
+  }, []);
 
   React.useEffect(() => {
     void load();
-    const subscribedPin = active ? pinRef.current : null;
-    if (!subscribedPin) return () => { loadSeq.current += 1; };
-    const off = window.ade.laneShare.onEvent((event) => {
-      if (event.type === "lane_share_requests_changed") void load();
-    }, subscribedPin);
-    return () => {
-      loadSeq.current += 1;
-      off();
-    };
-  }, [active, boundKey, load]);
+    return () => { loadSeq.current += 1; };
+  }, [load, topologyKey]);
 
-  const decide = async (request: LaneShareGiverRequestView, approve: boolean, role?: LaneShareRole) => {
+  // New or answered requests on any computer asked: read again (once per burst).
+  const listenKey = listened.map((entry) => entry.key).sort().join("|");
+  React.useEffect(() => {
+    if (listened.length === 0) return undefined;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const offs = listened.map((target) => window.ade.laneShare.onEvent((event) => {
+      if (event.type !== "lane_share_requests_changed" || timer) return;
+      timer = setTimeout(() => {
+        timer = null;
+        void load();
+      }, 300);
+    }, target));
+    return () => {
+      for (const off of offs) off();
+      if (timer) clearTimeout(timer);
+    };
+    // `listenKey` carries the pins' identity.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [listenKey, load]);
+
+  const answerOf = (request: LaneShareGiverRequestView): RequestAnswer => {
+    const routed = routes.get(request.id);
+    if (routed) return { kind: "here", pin: routed };
+    const name = machineNameOf(request.machineKey, topology);
+    const connection = connectionForMachine(topology.connections, request.machineKey);
+    const reachable = name === THIS_MACHINE_NAME || connection?.state === "connected";
+    const text = request.kind === "wake"
+      ? "No computer of yours is online to wake it"
+      : reachable ? `Open ${request.projectLabel ?? "its project"} on ${name === THIS_MACHINE_NAME ? "this computer" : name} to answer`
+        : `${name} is offline`;
+    // A no needs no lane: any computer of this account can send it. This
+    // computer's own copies share the account; a remote one may not.
+    const sameMachine = listened.find((entry) => entry.kind === "remote" && sameMachineKey(connectionOf(topology.connections, entry.targetId)?.target.pairedMachine?.machineKey, request.machineKey));
+    const denyPin = sameMachine ?? listened.find((entry) => entry.kind === "local") ?? null;
+    return { kind: "away", text, denyPin };
+  };
+
+  const decide = async (request: LaneShareGiverRequestView, approve: boolean, target: OpenProjectBinding, role?: LaneShareRole) => {
     setBusy(request.id);
     setLine(null);
     try {
-      const p = requirePin(pinRef.current, "Open this lane's project to answer.");
       let wake: string | null = null;
       if (approve) {
         const preset = role ? LANE_SHARE_ROLES.find((entry) => entry.role === role)?.preset : request.wantedPreset ?? undefined;
-        wake = (await window.ade.laneShare.approveRequest({ requestId: request.id, ...(preset ? { preset } : {}) }, p)).wake ?? null;
+        wake = (await window.ade.laneShare.approveRequest({ requestId: request.id, ...(preset ? { preset } : {}) }, target)).wake ?? null;
       } else {
-        await window.ade.laneShare.denyRequest({ requestId: request.id }, p);
+        await window.ade.laneShare.denyRequest({ requestId: request.id }, target);
       }
-      forgetLaneShareRequest(laneShareListKey(pinRef.current, boundKey), request.id);
+      forgetLaneShareRequest(laneShareListKey(target, boundKey), request.id);
+      if (target.key !== boundKey) forgetLaneShareRequest(laneShareListKey(pin, boundKey), request.id);
       setRequests((current) => (current ?? []).filter((entry) => entry.id !== request.id));
       const who = laneShareRequester(request).name;
       if (approve && wake === "refused") {
@@ -729,7 +1085,7 @@ function RequestsForYou() {
         setLine(approve ? { text: request.kind === "wake" ? `Waking the computer for ${who}.` : `${who} is in.`, tone: "ok" } : { text: `Denied. ${who} can ask again tomorrow.`, tone: null });
       }
     } catch (error) {
-      setLine({ text: laneShareProblem(error).message, tone: "crit" });
+      setLine({ text: laneShareProblem(error, { pin: target }).message, tone: "crit" });
     } finally {
       setBusy(null);
     }
@@ -744,25 +1100,92 @@ function RequestsForYou() {
       hint="People asking to join one of your lanes, or for more access. Nothing changes until you say so."
     >
       <div className="ade-modern-stack" data-testid="sharing-requests">
-        {line ? <div className="ade-ls-line" data-tone={line.tone ?? undefined} role={line.tone === "crit" ? "alert" : "status"}>{line.text}</div> : null}
+        {line ? <div className="ade-shr-line-note" data-tone={line.tone ?? undefined} role={line.tone === "crit" ? "alert" : "status"}>{line.text}</div> : null}
         <ModernRows>
-          <ul className="ade-ls-rows ade-shr-requests">
-            {requests.map((request) => (
-              <RequestRow
-                key={request.id}
-                request={request}
-                disabled={busy != null}
-                busy={busy === request.id}
-                context={`${request.laneLabel ?? "A lane"}${request.projectLabel ? ` in ${request.projectLabel}` : ""}`}
-                elsewhere={answerable.has(request.id) ? null : "This lane is on another computer. Answer there, or on your phone."}
-                onApprove={(role) => { void decide(request, true, role); }}
-                onDeny={() => { void decide(request, false); }}
-              />
-            ))}
-          </ul>
+          {requests.map((request) => (
+            <RequestItem
+              key={request.id}
+              request={request}
+              answer={answerOf(request)}
+              disabled={busy != null}
+              busy={busy === request.id}
+              onDecide={(approve, target, role) => { void decide(request, approve, target, role); }}
+            />
+          ))}
         </ModernRows>
       </div>
     </ModernSection>
+  );
+}
+
+/** One ask: who, for which lane, and its answer on the right. */
+function RequestItem({ request, answer, disabled, busy, onDecide }: {
+  request: LaneShareGiverRequestView;
+  answer: RequestAnswer;
+  disabled: boolean;
+  busy: boolean;
+  onDecide: (approve: boolean, target: OpenProjectBinding, role?: LaneShareRole) => void;
+}) {
+  const person = laneShareRequester(request);
+  const wanted = laneShareRoleOf(request.wantedPreset);
+  const [role, setRole] = React.useState<LaneShareRole>(wanted === "custom" ? "feedback" : wanted);
+  const ask = request.kind === "wake" ? "Asks you to wake its computer"
+    : request.kind === "upgrade" ? `Asks for ${laneShareRoleLabel(wanted)}`
+      : "Wants to join";
+  const giving = request.kind === "join" ? role : request.kind === "upgrade" ? wanted : null;
+  const approveLabel = request.kind === "wake" ? "Wake"
+    : request.kind === "upgrade" ? (wanted !== "custom" ? `Give ${laneShareRoleLabel(wanted)}` : "Allow")
+      : "Approve";
+  return (
+    <div className="ade-shr-row ade-shr-req" data-list="requests" data-testid="lane-share-request-row">
+      <LaneShareAvatar person={person} size={28} />
+      <div className="ade-shr-main">
+        <div className="ade-shr-line">
+          <span className="ade-shr-title" title={person.handle ?? person.name}>{person.name}</span>
+          {person.handle ? <span className="ade-shr-handle" title={person.handle}>{person.handle}</span> : null}
+        </div>
+        <Facts parts={[ask, request.laneLabel ?? "A lane", request.projectLabel, formatAgo(request.createdAt, Date.now())]} />
+        {request.note ? <q className="ade-shr-note">{request.note}</q> : null}
+        {giving === "collaborate" && answer.kind === "here" ? (
+          <span className="ade-shr-caution">Collaborate can send messages to this lane's agents and start chats.</span>
+        ) : null}
+      </div>
+      <div className="ade-shr-end ade-shr-req-actions">
+        {answer.kind === "here" ? (
+          <>
+            {request.kind === "join" ? (
+              <RolePicker value={role} onChange={(next) => { if (next !== "custom") setRole(next); }} disabled={disabled} compact />
+            ) : null}
+            <button type="button" className="ade-modern-btn ade-shr-quiet" data-variant="ghost" data-size="sm" disabled={disabled} onClick={() => onDecide(false, answer.pin)}>
+              Deny
+            </button>
+            <button
+              type="button"
+              className="ade-modern-btn"
+              data-tone="primary"
+              data-size="sm"
+              disabled={disabled}
+              onClick={() => onDecide(true, answer.pin, request.kind === "join" ? role : undefined)}
+              aria-label={request.kind === "join" ? `Approve ${person.name} as ${laneShareRoleLabel(role)}` : undefined}
+            >
+              {busy ? "…" : approveLabel}
+            </button>
+          </>
+        ) : (
+          <>
+            <span className="ade-shr-pill" title="Answer it there, or on your phone.">
+              <span className="kit-dot" aria-hidden />
+              {answer.text}
+            </span>
+            {answer.denyPin ? (
+              <button type="button" className="ade-modern-btn ade-shr-quiet" data-variant="ghost" data-size="sm" disabled={disabled} onClick={() => onDecide(false, answer.denyPin!)}>
+                Deny
+              </button>
+            ) : null}
+          </>
+        )}
+      </div>
+    </div>
   );
 }
 

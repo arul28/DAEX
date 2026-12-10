@@ -1,21 +1,26 @@
 import React from "react";
 import { useNavigate } from "react-router-dom";
-import { Check, Hourglass } from "@phosphor-icons/react";
+import { ChatCircleText, Check, Eye, LinkBreak, SignIn, SlidersHorizontal, UsersThree } from "@phosphor-icons/react";
 import type { LaneShareLinkVisitResponse, LaneShareRequestView } from "../../../../shared/types/laneShare";
 import { settingsRouteFor } from "../../../../shared/settingsManifest";
 import { BRAND } from "../../../../shared/brand";
 import { showToast } from "../../app/toast/toastStore";
 import { useAccountStatus } from "../../../lib/account";
-import { LaneShareAvatar, laneShareRoleGuestHint, laneShareRoleLabel, laneShareRoleOf } from "../laneShareIdentity";
+import { readOtherMachines } from "../../../lib/otherMachineNavigation";
+import { openLaneInLanesTabPath, openLaneOnMachinePath } from "../../../lib/laneNavigation";
+import { useAppStore, useRootAppStore } from "../../../state/appStore";
+import { LaneShareAvatar, laneShareRoleGuestHint, laneShareRoleLabel, laneShareRoleOf, type LaneShareRole } from "../laneShareIdentity";
 import { laneShareGuestProblem, loadLaneShareReceived, openLaneShareTab, type LaneShareGuestProblem } from "./laneShareGuestStore";
 import { laneShareGuestPath } from "./laneShareGuestRoute";
+import "./laneShareLanding.css";
 
 /**
  * Where a share link lands (`/shared?link=<token>`). A knock link asks the
  * owner first: the visitor adds an optional note and waits for an approve. A
  * one-use link lets the first account that opens it in. The page says what
  * the lane is, who shares it and what the visitor would be able to do; it
- * never shows anything of the lane itself before access.
+ * never shows anything of the lane itself before access. The owner opening
+ * their own link goes straight to the lane.
  */
 
 type State =
@@ -26,6 +31,29 @@ type State =
 const NOTE_MAX = 280;
 /** How often a waiting ask is read again, to open the lane on approve or show a no. */
 const ASKED_REFRESH_MS = 15_000;
+/** How long the owner's own link looks for its lane (lanes and other computers may still be loading). */
+const OWN_LANE_LOOKUP_MS = 4_000;
+
+/** The lane of the owner's own link, when the directory names it (newer directories do). */
+function ownerLaneOf(visit: LaneShareLinkVisitResponse): string | null {
+  const laneId = (visit as { ownerLaneId?: string | null }).ownerLaneId;
+  return typeof laneId === "string" && laneId.trim() ? laneId.trim() : null;
+}
+
+/** "Arul" from "Arul Sharma"; an address or a handle stays whole. */
+function firstName(name: string): string {
+  if (name.includes("@")) return name;
+  return name.trim().split(/\s+/)[0] || name;
+}
+
+function RoleGlyph({ role }: { role: LaneShareRole | "custom" }) {
+  switch (role) {
+    case "view": return <Eye size={15} weight="duotone" />;
+    case "feedback": return <ChatCircleText size={15} weight="duotone" />;
+    case "collaborate": return <UsersThree size={15} weight="duotone" />;
+    default: return <SlidersHorizontal size={15} weight="duotone" />;
+  }
+}
 
 export function LaneShareLinkLanding({ token }: { token: string }) {
   const navigate = useNavigate();
@@ -91,7 +119,7 @@ export function LaneShareLinkLanding({ token }: { token: string }) {
 
   // Already in: straight to the lane.
   React.useEffect(() => {
-    if (state.kind === "visit" && state.visit.grantId) openGrant(state.visit.grantId);
+    if (state.kind === "visit" && state.visit.grantId && !state.visit.isOwner) openGrant(state.visit.grantId);
   }, [openGrant, state]);
 
   const join = async () => {
@@ -123,62 +151,70 @@ export function LaneShareLinkLanding({ token }: { token: string }) {
     }
   };
 
-  if (state.kind === "loading") return <div className="p-6 text-[12px] text-fg/50">Opening the link…</div>;
+  if (state.kind === "loading") return <LandingStatus text="Opening the link…" />;
   if (state.kind === "problem") {
     const signedOut = state.problem.code === "signed_out" || state.problem.code === "no_directory";
     return (
-      <LandingCard title={signedOut ? `Sign in to ${BRAND.NAME} to open this link` : "This link can't be opened"} detail={signedOut ? "Shared lanes are tied to your account. Sign in, then open the link again." : state.problem.message}>
+      <LandingCard
+        icon={signedOut ? <SignIn size={18} /> : <LinkBreak size={18} />}
+        title={signedOut ? `Sign in to ${BRAND.NAME} to open this link` : "This link can't be opened"}
+        detail={signedOut ? "Shared lanes are tied to your account. Sign in, then open the link again." : state.problem.message}
+      >
         {signedOut ? <button type="button" className="kit-btn kit-btn-primary" data-size="sm" onClick={() => navigate("/account")}>Sign in</button> : null}
       </LandingCard>
     );
   }
   const { visit } = state;
+  if (visit.isOwner) return <OwnLinkJump visit={visit} />;
   const owner = visit.giverLabel ?? "The owner";
   const lane = visit.laneLabel ?? "a lane";
   const role = laneShareRoleOf(visit.preset);
-  const roleHint = laneShareRoleGuestHint(role, owner);
-  if (visit.isOwner) {
-    return (
-      <LandingCard title="This is your own share link" detail="People who open it ask you to join. You see their asks in the lane's Share panel.">
-        <button type="button" className="kit-btn" data-size="sm" onClick={() => navigate(settingsRouteFor("sharing.by-me"))}>Open Sharing settings</button>
-      </LandingCard>
-    );
-  }
+  const roleHint = laneShareRoleGuestHint(role, firstName(owner));
   if (visit.state !== "open") {
     const why = visit.state === "used" ? "Someone already used this one-time link." : visit.state === "expired" ? "This link expired." : "The owner turned this link off.";
-    return <LandingCard title="This link no longer works" detail={`${why} Ask ${owner} for a new one.`} />;
+    return <LandingCard icon={<LinkBreak size={18} />} title="This link no longer works" detail={`${why} Ask ${owner} for a new one.`} />;
   }
-  if (visit.grantId) return <div className="p-6 text-[12px] text-fg/50">Opening the lane…</div>;
+  if (visit.grantId) return <LandingStatus text="Opening the lane…" />;
 
   return (
-    <div className="ade-ls-landing" data-testid="lane-share-link-landing">
-      <div className="ade-ls-landing-card">
-        <div className="ade-ls-landing-who">
-          <LaneShareAvatar person={{ name: owner, seed: owner.toLowerCase() }} size={36} />
-          <div className="min-w-0">
-            <h1 className="ade-ls-landing-title">{owner} shared <span className="ade-ls-landing-lane">{lane}</span></h1>
-            <p className="ade-ls-landing-sub">{visit.projectLabel ? `In ${visit.projectLabel}. ` : ""}The lane stays on {owner}'s computer.</p>
+    <div className="ade-lsl" data-testid="lane-share-link-landing">
+      <div className="ade-lsl-card">
+        <header className="ade-lsl-head">
+          <LaneShareAvatar person={{ name: owner, seed: owner.toLowerCase() }} size={40} />
+          <div className="ade-lsl-head-text">
+            <span className="ade-lsl-kicker">{owner} invited you to</span>
+            <h1 className="ade-lsl-title" title={lane}>{lane}</h1>
+            <span className="ade-lsl-meta">
+              {visit.projectLabel ? <span className="ade-lsl-meta-part">{visit.projectLabel}</span> : null}
+              {visit.projectLabel ? <span className="ade-lsl-meta-sep" aria-hidden>·</span> : null}
+              <span className="ade-lsl-meta-part">Hosted on {firstName(owner)}'s computer</span>
+            </span>
           </div>
+        </header>
+
+        <div className="ade-lsl-access" data-role={role}>
+          <span className="ade-lsl-access-glyph" aria-hidden><RoleGlyph role={role} /></span>
+          <span className="ade-lsl-access-text">
+            <span className="ade-lsl-access-name">{laneShareRoleLabel(role)} access</span>
+            {roleHint ? <span className="ade-lsl-access-hint">{roleHint}</span> : null}
+          </span>
         </div>
-        <div className="ade-ls-landing-role">
-          <span className="ade-ls-landing-role-name">{laneShareRoleLabel(role)} access</span>
-          {roleHint ? <span className="ade-ls-landing-role-hint">{roleHint}</span> : null}
-        </div>
+
         {asked ? (
-          <div className="ade-ls-landing-asked" role="status" data-testid="lane-share-link-asked">
-            <Hourglass size={16} aria-hidden />
-            <div className="min-w-0 flex-1">
-              <div className="ade-ls-landing-asked-title">Asked {owner} to let you in</div>
-              <div className="ade-ls-landing-sub">The lane opens here, and under Shared with me, once {owner} approves.</div>
-            </div>
+          <div className="ade-lsl-wait" role="status" data-testid="lane-share-link-asked">
+            <span className="ade-lsl-pulse" aria-hidden />
+            <span className="ade-lsl-wait-text">
+              <span className="ade-lsl-wait-title">Waiting for {owner} to approve</span>
+              <span className="ade-lsl-wait-sub">This lane will open automatically once approved.</span>
+            </span>
             <button type="button" className="kit-btn kit-btn-ghost" data-size="sm" disabled={busy} onClick={() => { void withdraw(); }}>Withdraw</button>
           </div>
         ) : visit.kind === "knock" ? (
           <>
-            <label className="ade-ls-landing-note">
-              <span className="ade-ls-landing-sub">Add a note for {owner} (optional)</span>
+            <label className="ade-lsl-field">
+              <span className="ade-lsl-label">Note for {firstName(owner)} <span className="ade-lsl-optional">optional</span></span>
               <textarea
-                className="kit-input"
+                className="ade-lsl-textarea"
                 rows={2}
                 maxLength={NOTE_MAX}
                 value={note}
@@ -186,37 +222,95 @@ export function LaneShareLinkLanding({ token }: { token: string }) {
                 onChange={(event) => setNote(event.target.value)}
               />
             </label>
-            <div className="ade-ls-landing-actions">
-              <span className="ade-ls-landing-sub">
-                {account.email ? <>Asking as <strong className="font-medium text-fg/80">{account.email}</strong>. </> : null}
-                {owner} approves each person.
+            <div className="ade-lsl-foot">
+              <span className="ade-lsl-as" title={account.email ?? undefined}>
+                {account.email ? <>Asking as <strong>{account.email}</strong></> : `${firstName(owner)} approves each person`}
               </span>
-              <button type="button" className="kit-btn kit-btn-primary" disabled={busy} onClick={() => { void join(); }} data-testid="lane-share-link-ask">
-                {busy ? "Asking…" : `Ask ${owner} to join`}
+              <button type="button" className="kit-btn kit-btn-primary ade-lsl-cta" disabled={busy} onClick={() => { void join(); }} data-testid="lane-share-link-ask">
+                {busy ? "Requesting…" : "Request access"}
               </button>
             </div>
           </>
         ) : (
-          <div className="ade-ls-landing-actions">
-            <span className="ade-ls-landing-sub">One-time link: it lets in the first account that uses it.</span>
-            <button type="button" className="kit-btn kit-btn-primary" disabled={busy} onClick={() => { void join(); }} data-testid="lane-share-link-join">
+          <div className="ade-lsl-foot">
+            <span className="ade-lsl-as">One-time link: it lets in the first account that uses it.</span>
+            <button type="button" className="kit-btn kit-btn-primary ade-lsl-cta" disabled={busy} onClick={() => { void join(); }} data-testid="lane-share-link-join">
               <Check size={13} weight="bold" aria-hidden />{busy ? "Joining…" : "Join the lane"}
             </button>
           </div>
         )}
-        {problem ? <div className="ade-ls-line" data-tone="crit" role="alert">{problem.message}</div> : null}
+        {problem ? <div className="ade-lsl-problem" role="alert">{problem.message}</div> : null}
       </div>
     </div>
   );
 }
 
-function LandingCard({ title, detail, children }: { title: string; detail: string; children?: React.ReactNode }) {
+/**
+ * The owner opened their own link: open the lane where it lives, on this
+ * window's project or on a connected computer. Only when neither holds it
+ * (its project is not open here) does a card say where to go instead.
+ */
+function OwnLinkJump({ visit }: { visit: LaneShareLinkVisitResponse }) {
+  const navigate = useNavigate();
+  const laneId = ownerLaneOf(visit);
+  const lanes = useAppStore((s) => s.lanes);
+  const binding = useAppStore((s) => s.projectBinding);
+  // Other computers' lanes fill in after the page opens; follow them.
+  const otherLanes = useRootAppStore((s) => s.crossMachineLanesByMachineId);
+  const [gaveUp, setGaveUp] = React.useState(laneId == null);
+  const done = React.useRef(false);
+
+  React.useEffect(() => {
+    if (!laneId || done.current) return;
+    const here = lanes.some((lane) => lane.id === laneId);
+    const machineId = here ? null : readOtherMachines(binding, lanes).machineIdForLane(laneId);
+    if (!here && !machineId) return;
+    done.current = true;
+    navigate(machineId ? openLaneOnMachinePath(laneId, machineId) : openLaneInLanesTabPath(laneId), { replace: true });
+  }, [binding, laneId, lanes, navigate, otherLanes]);
+
+  React.useEffect(() => {
+    if (!laneId) return undefined;
+    const timer = window.setTimeout(() => { if (!done.current) setGaveUp(true); }, OWN_LANE_LOOKUP_MS);
+    return () => window.clearTimeout(timer);
+  }, [laneId]);
+
+  if (!gaveUp) return <LandingStatus text="Opening your lane…" />;
+  const lane = visit.laneLabel ?? "This lane";
   return (
-    <div className="ade-ls-landing">
-      <div className="ade-ls-landing-card">
-        <h1 className="ade-ls-landing-title">{title}</h1>
-        <p className="ade-ls-landing-sub">{detail}</p>
-        {children ? <div className="ade-ls-landing-actions">{children}</div> : null}
+    <LandingCard
+      icon={<UsersThree size={18} />}
+      title="This is your own share link"
+      detail={`${lane}${visit.projectLabel ? ` (${visit.projectLabel})` : ""} isn't open in this window. Open its project to work in it. People who open the link ask you to join, and you answer in Settings › Sharing.`}
+    >
+      <button type="button" className="kit-btn kit-btn-ghost" data-size="sm" onClick={() => (window.history.length > 1 ? navigate(-1) : navigate("/"))}>Go back</button>
+      <button type="button" className="kit-btn kit-btn-primary" data-size="sm" onClick={() => navigate(settingsRouteFor("sharing.by-me"), { replace: true })}>Open Sharing settings</button>
+    </LandingCard>
+  );
+}
+
+/** A quiet line while something loads, centred where the card will be. */
+function LandingStatus({ text }: { text: string }) {
+  return (
+    <div className="ade-lsl" role="status">
+      <div className="ade-lsl-status">
+        <span className="ade-lsl-pulse" aria-hidden />
+        {text}
+      </div>
+    </div>
+  );
+}
+
+function LandingCard({ icon, title, detail, children }: { icon?: React.ReactNode; title: string; detail: string; children?: React.ReactNode }) {
+  return (
+    <div className="ade-lsl">
+      <div className="ade-lsl-card" data-variant="notice">
+        {icon ? <span className="ade-lsl-notice-glyph" aria-hidden>{icon}</span> : null}
+        <div className="ade-lsl-notice-text">
+          <h1 className="ade-lsl-notice-title">{title}</h1>
+          <p className="ade-lsl-notice-detail">{detail}</p>
+        </div>
+        {children ? <div className="ade-lsl-actions">{children}</div> : null}
       </div>
     </div>
   );

@@ -44,8 +44,8 @@ import { BRAND } from "../../../../desktop/src/shared/brand";
 
 const LINK_ID = /^lk_[0-9a-f]{32}$/;
 const REQUEST_ID = /^lr_[0-9a-f]{32}$/;
-/** How often the open requests are read while this machine has shares or links. */
-export const LANE_SHARE_REQUEST_POLL_MS = 60_000;
+/** How often the open requests are read while this machine has shares or links: a knock shows within seconds. */
+export const LANE_SHARE_REQUEST_POLL_MS = 15_000;
 /** How often they are read when it has no shares and no live links. */
 export const LANE_SHARE_REQUEST_IDLE_POLL_MS = 10 * 60_000;
 /** The first read after start: soon, so a lane's live links are known before the idle pace sets in. */
@@ -135,6 +135,10 @@ export function createLaneShareHostLinks(deps: LaneShareHostLinksDeps) {
   const knownLanes = new Set<string>();
   const announced = new Set<string>();
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
+  /** When the scheduled read runs (epoch ms), so a sooner one is never pushed back. */
+  let pollDueAt = 0;
+  /** The open request ids of the last read, so one answered elsewhere (another device, an invite) also refreshes the lists. */
+  let lastOpen = new Set<string>();
   let stopped = false;
   /**
    * Approvals run one at a time on this computer: a second answer to the same
@@ -185,19 +189,32 @@ export function createLaneShareHostLinks(deps: LaneShareHostLinksDeps) {
     }
   };
 
-  /** Reads the open requests; announces the new ones once. */
+  /**
+   * Reads the open requests. Any change to the open set (a new ask, or one
+   * answered elsewhere) tells the lists to refresh; a new ask is pushed to
+   * the phone and the desktop once, unless it is older than a restart's window.
+   */
   const poll = async (): Promise<LaneShareGiverRequestView[]> => {
     const requests = await ownRequests();
     const fresh = requests.filter((request) => !announced.has(request.id));
+    const open = new Set(requests.map((request) => request.id));
+    const gone = [...lastOpen].filter((id) => !open.has(id));
+    lastOpen = open;
     for (const request of requests) {
       // Another computer's wake ask (its lane's computer is asleep) is
       // announced and answered here, but does not set this computer's pace.
       if (deps.store.laneState(request.laneId) !== "missing") knownLanes.add(request.laneId);
       announced.add(request.id);
     }
+    if (fresh.length || gone.length) {
+      emit({
+        type: "lane_share_requests_changed",
+        laneId: fresh.length === 1 && !gone.length ? fresh[0]!.laneId : null,
+        requestIds: [...fresh.map((request) => request.id), ...gone],
+      });
+    }
     const announce = fresh.filter((request) => deps.now() - request.createdAt < ANNOUNCE_WINDOW_MS);
     if (announce.length) {
-      emit({ type: "lane_share_requests_changed", laneId: announce[0]!.laneId, requestIds: announce.map((request) => request.id) });
       for (const request of announce) {
         try {
           deps.notifyRequest?.(request);
@@ -212,6 +229,8 @@ export function createLaneShareHostLinks(deps: LaneShareHostLinksDeps) {
   const schedule = (delayMs?: number): void => {
     if (stopped) return;
     const busy = knownLanes.size > 0 || deps.store.list().length > 0;
+    const delay = delayMs ?? (busy ? LANE_SHARE_REQUEST_POLL_MS : LANE_SHARE_REQUEST_IDLE_POLL_MS);
+    pollDueAt = deps.now() + delay;
     pollTimer = setTimeout(() => {
       pollTimer = null;
       void poll()
@@ -219,9 +238,27 @@ export function createLaneShareHostLinks(deps: LaneShareHostLinksDeps) {
           // Signed out, offline or a directory without links: the next tick reads again.
           deps.logger?.info("lane_share.request_poll_failed", { code: (error as { code?: unknown })?.code ?? null });
         })
-        .finally(schedule);
-    }, delayMs ?? (busy ? LANE_SHARE_REQUEST_POLL_MS : LANE_SHARE_REQUEST_IDLE_POLL_MS));
+        .finally(() => {
+          // A fast read scheduled while this one ran stays.
+          if (!pollTimer) schedule();
+        });
+    }, delay);
     pollTimer.unref?.();
+  };
+
+  /**
+   * A lane just got a live link: the next read comes at the busy pace, not
+   * after the rest of an idle wait (up to 10 minutes before the first knock showed).
+   * A read already due sooner stays as it is.
+   */
+  const rescheduleFast = (): void => {
+    if (stopped) return;
+    if (pollTimer) {
+      if (pollDueAt <= deps.now() + LANE_SHARE_REQUEST_POLL_MS) return;
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+    schedule(LANE_SHARE_REQUEST_POLL_MS);
   };
 
   /** One approve (`approveRequest` queues them). */
@@ -338,7 +375,10 @@ export function createLaneShareHostLinks(deps: LaneShareHostLinksDeps) {
       const body = asRecord(await deps.request("GET", `/lane-shares/links?laneId=${encodeURIComponent(laneId)}`));
       const once = Array.isArray(body.once) ? body.once.map(linkOf).filter((link): link is LaneShareLinkView => Boolean(link)) : [];
       const knock = linkOf(body.knock);
-      if (knock || once.length) knownLanes.add(laneId);
+      if (knock || once.length) {
+        knownLanes.add(laneId);
+        rescheduleFast();
+      }
       return { knock, once };
     },
 
@@ -384,7 +424,7 @@ export function createLaneShareHostLinks(deps: LaneShareHostLinksDeps) {
       knownLanes.add(laneId);
       deps.logger?.info("lane_share.link_created", { kind, reset: args.reset === true });
       markFeatureFound("share-lane");
-      startRequestWatch();
+      rescheduleFast();
       return { link, url };
     },
 

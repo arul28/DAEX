@@ -4,6 +4,7 @@ import type { LaneShareGiverView, LaneShareHostResponse } from "../src/laneShare
 import type {
   LaneShareLinkCreateResponse,
   LaneShareLinkJoinResponse,
+  LaneShareLinkVisitResponse,
   LaneShareRequestDecision,
   LaneShareRequestsResponse,
   LaneShareWakeResponse,
@@ -235,5 +236,63 @@ describe("guest wakes", () => {
     expect([stranger.status, wakes]).toEqual([400, ["ins_1"]]);
     const approved = await (await send(GIVER, "POST", `/lane-shares/requests/${wakeAsk.id}/approve`, { machineKey: LAPTOP })).json() as { wake: string };
     expect([approved.wake, wakes]).toEqual(["woken", ["ins_1", "ins_1"]]);
+  });
+});
+
+describe("one person, one state per lane", () => {
+  const invite = async (receiverEmail: string) => {
+    const response = await send(GIVER, "POST", "/lane-shares", { receiverEmail, ...LINK_BASE, preset: "comment", risk: "low" });
+    return { status: response.status, body: await response.json() as { grant: LaneShareGiverView; emailSent: boolean } };
+  };
+  const openRequests = async () =>
+    ((await (await send(GIVER, "GET", `/lane-shares/requests?machineKey=${MACHINE}`)).json()) as LaneShareRequestsResponse).requests;
+
+  it("turns an invite active for someone who already knocked, and approves their knock with it", async () => {
+    const link = await makeLink("knock");
+    expect((await send(KNOCKER, "POST", `/lane-shares/links/${tokenOf(link.url)}/join`, {})).status).toBe(201);
+    const invited = await invite("knocker@example.com");
+    expect([invited.status, invited.body.grant.state, invited.body.grant.receiverUserId, invited.body.emailSent])
+      .toEqual([201, "active", KNOCKER, false]);
+    expect(await openRequests()).toEqual([]);
+    expect(data.rows("select state, result_grant_id from lane_share_requests where requester_user_id = ?", KNOCKER))
+      .toEqual([{ state: "approved", result_grant_id: invited.body.grant.id }]);
+    expect((await hostRead()).grants.map((grant) => [grant.id, grant.receiverUserId, grant.state]))
+      .toEqual([[invited.body.grant.id, KNOCKER, "active"]]);
+  });
+
+  it("accepts a pending invite when its invitee knocks, instead of opening a second ask", async () => {
+    const link = await makeLink("knock");
+    const invited = await invite("knocker@example.com");
+    expect(invited.body.grant.state).toBe("pending");
+    const joined = await send(KNOCKER, "POST", `/lane-shares/links/${tokenOf(link.url)}/join`, {});
+    const join = await joined.json() as LaneShareLinkJoinResponse;
+    expect([joined.status, join.outcome, join.outcome === "joined" ? join.grant.id : null]).toEqual([201, "joined", invited.body.grant.id]);
+    expect(await openRequests()).toEqual([]);
+    // Someone the invite doesn't name still only asks.
+    const other = await (await send(SECOND, "POST", `/lane-shares/links/${tokenOf(link.url)}/join`, {})).json() as LaneShareLinkJoinResponse;
+    expect(other.outcome).toBe("requested");
+  });
+
+  it("closes the person's open knock when the owner removes their invite", async () => {
+    const invited = await invite("knocker@example.com");
+    // A knock left over from before invites and knocks met (the live duplicate).
+    data.exec(`insert into lane_share_requests (id, kind, giver_user_id, machine_key, repo_key, lane_id, requester_user_id,
+      requester_email, state, created_at, updated_at) values (?, 'join', ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+    `lr_${"a".repeat(32)}`, GIVER, MACHINE, LINK_BASE.repoKey, LANE, KNOCKER, "knocker@example.com", NOW, NOW);
+    data.exec(`insert into lane_share_requests (id, kind, giver_user_id, machine_key, repo_key, lane_id, requester_user_id,
+      requester_email, state, created_at, updated_at) values (?, 'join', ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+    `lr_${"b".repeat(32)}`, GIVER, MACHINE, LINK_BASE.repoKey, LANE, SECOND, "second@example.com", NOW, NOW);
+    expect((await send(GIVER, "POST", `/lane-shares/${invited.body.grant.id}/revoke`)).status).toBe(200);
+    expect((await openRequests()).map((request) => request.requesterUserId)).toEqual([SECOND]);
+  });
+
+  it("tells only the owner which lane and computer a link opens", async () => {
+    const link = await makeLink("knock");
+    const visit = async (caller: string) =>
+      (await (await send(caller, "GET", `/lane-shares/links/${tokenOf(link.url)}`)).json()) as LaneShareLinkVisitResponse;
+    const owner = await visit(GIVER);
+    expect([owner.isOwner, owner.ownerLaneId, owner.ownerMachineKey]).toEqual([true, LANE, MACHINE]);
+    const visitor = await visit(KNOCKER);
+    expect([visitor.isOwner, visitor.ownerLaneId ?? null, visitor.ownerMachineKey ?? null]).toEqual([false, null, null]);
   });
 });

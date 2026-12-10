@@ -58,6 +58,7 @@ import {
   isLaneShareLinkPath,
   laneShareLinkMethods,
   laneShareLinkMoveStatements,
+  laneShareRevokeRequestStatements,
   routeLaneShareLinkRequest,
   type LaneShareLinkOptions,
 } from "./links";
@@ -391,11 +392,16 @@ async function handleAccept(env: LaneShareEnv, userId: string, id: string, now: 
 async function handleRevoke(env: LaneShareEnv, userId: string, id: string, now: number): Promise<Response> {
   const row = await loadRow(env, id);
   if (!row || row.giver_user_id !== userId) return notFound();
-  const result = await env.DB.prepare(`
-    update lane_shares set state = 'revoked', closed_at = ?, updated_at = ?, version = version + 1
-    where id = ? and giver_user_id = ? and state in ${LIVE_STATES}
-  `).bind(now, now, id, userId).run();
-  if ((result.meta?.changes ?? 0) === 1) logLaneShare({ event: "lane_share.revoked", userId, grantId: id });
+  // One batch: the person's open asks on the lane (a knock, more access, a
+  // wake) close with their grant, so removing someone leaves nothing of them.
+  const [result] = await env.DB.batch([
+    env.DB.prepare(`
+      update lane_shares set state = 'revoked', closed_at = ?, updated_at = ?, version = version + 1
+      where id = ? and giver_user_id = ? and state in ${LIVE_STATES}
+    `).bind(now, now, id, userId),
+    ...(await laneShareRevokeRequestStatements(env, row, now)),
+  ]);
+  if ((result?.meta?.changes ?? 0) === 1) logLaneShare({ event: "lane_share.revoked", userId, grantId: id });
   return json({ grant: giverView(await reload(env, id), now) });
 }
 
