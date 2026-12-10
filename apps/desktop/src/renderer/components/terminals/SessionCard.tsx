@@ -1597,7 +1597,7 @@ function SessionCardInner({
     <LanePrBadge
       pr={lanePr}
       prs={lanePrList}
-      pin={runtimePin}
+      pin={lanePrForeign && !runtimePin ? undefined : runtimePin}
       onOpen={(target) => openLanePr(target, { foreign: lanePrForeign, navigate })}
       onOpenPill={onOpenLanePrInChat}
       onOpenList={onOpenLanePrs}
