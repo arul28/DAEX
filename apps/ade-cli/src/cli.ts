@@ -32774,8 +32774,13 @@ async function runNativeRpcStdio(options: GlobalOptions): Promise<void> {
         void (stop?.waitForIdle() ?? Promise.resolve()).finally(finish);
       };
       client?.onClose(finishAfterActiveDispatches);
+      // Input ending is a half-close: a piped client still reads the answers.
       process.stdin.once("end", finishAfterActiveDispatches);
       process.stdin.once("close", finishAfterActiveDispatches);
+      // Output gone means nobody reads them: finish now, and closing the
+      // brain connection below cancels the reads still running for it.
+      process.stdout.once("error", finish);
+      process.stdout.once("close", finish);
     });
   } finally {
     unsubscribeNotifications?.();
