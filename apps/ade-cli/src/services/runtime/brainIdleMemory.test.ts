@@ -122,7 +122,8 @@ describe("unattended agent release", () => {
   });
 
   it("gives nothing back for two minutes after a cloud computer wakes, then releases as usual", async () => {
-    vi.useFakeTimers();
+    // The hold runs on the monotonic clock, so it is faked too.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance"] });
     const releaseQuietChatHistory = vi.fn();
     const releaseMemory = vi.fn();
     const releaseAllDraftWarmups = vi.fn();

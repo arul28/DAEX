@@ -97,14 +97,18 @@ let lastIdleReleaseAtMs = Number.NEGATIVE_INFINITY;
 let desktopLeftSinceIdleRelease = false;
 let wakeHoldUntilMs = 0;
 
-/** A cloud computer woke (or shows a sign of it): no idle release for {@link WAKE_HOLD_MS}. */
+/**
+ * A cloud computer woke (or shows a sign of it): no idle release for
+ * {@link WAKE_HOLD_MS}. Measured on the monotonic clock: a wake often steps
+ * the wall clock, and a step back must not stretch the hold.
+ */
 export function holdIdleReleaseAfterWake(): void {
-  wakeHoldUntilMs = Math.max(wakeHoldUntilMs, Date.now() + WAKE_HOLD_MS);
+  wakeHoldUntilMs = Math.max(wakeHoldUntilMs, performance.now() + WAKE_HOLD_MS);
 }
 
-/** How long a release due now waits for a wake's hold; 0 when none holds. Never more than the hold, if the wall clock steps back. */
+/** How long a release due now waits for a wake's hold; 0 when none holds. */
 function wakeHoldLeftMs(): number {
-  return Math.min(WAKE_HOLD_MS, Math.max(0, wakeHoldUntilMs - Date.now()));
+  return Math.max(0, wakeHoldUntilMs - performance.now());
 }
 
 export type UserClientKind = "desktop" | "remote";
