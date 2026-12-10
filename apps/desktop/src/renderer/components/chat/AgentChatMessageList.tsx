@@ -6508,9 +6508,10 @@ export function estimateTranscriptRowHeight(
     case "plan":
     case "error":
     case "todo_update":
+      return 96;
     case "subagent_spawn_anchor":
     case "subagent_result_card":
-      return 96;
+      return 56;
     case "background_job_line":
     case "background_job_group":
     case "codex_image_view":
@@ -6530,11 +6531,11 @@ export function estimateTranscriptRowHeight(
         const rows = event.members.length - 1;
         return (workflow.queued > 0 ? 22 : 0) + 30 + blocks * 22 + rows * 60 + workflow.foreign.length * 60;
       }
-      // Cards in one grid row share its height; rows stack with an 8px gap.
+      // Cards in one grid row share its height; rows stack with a 6px gap.
       const gridRows = Math.ceil(event.members.length / subagentCardGridColumns(event.members.length, width));
       // A long run leads with the rollup line (SubagentRunHeader) above its cards.
-      const headRow = event.members.length >= SUBAGENT_RUN_HEADER_MIN ? 26 : 0;
-      return headRow + gridRows * 96 + (gridRows - 1) * 8;
+      const headRow = event.members.length >= SUBAGENT_RUN_HEADER_MIN ? 24 : 0;
+      return headRow + gridRows * 56 + (gridRows - 1) * 6;
     }
     default:
       return ESTIMATED_ROW_HEIGHT;

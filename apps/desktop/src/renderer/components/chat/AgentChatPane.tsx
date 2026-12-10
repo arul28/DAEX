@@ -517,6 +517,8 @@ const ChatHandoffDialogs = lazy(() =>
   import("./ChatHandoffDialogs").then((m) => ({ default: m.ChatHandoffDialogs })),
 );
 import { ChatSourcesPanel } from "./ChatSourcesPanel";
+import { GoalFooterRow } from "./GoalCard";
+import { chatGoalIsLive } from "../../../shared/chatGoals";
 import { deriveChatSources } from "../../../shared/chatSources";
 import {
   CrossMachineArrivalBanner,
@@ -6036,8 +6038,10 @@ export function AgentChatPane({
   // The thread's "N sources" chip opens the drawer with Sources narrowed to
   // that turn; the section's "Show all" clears it.
   const [sourcesTurnFilter, setSourcesTurnFilter] = useState<string | null>(null);
+  const [sourcesRevealNonce, setSourcesRevealNonce] = useState(0);
   const openTurnSources = useCallback((turnId: string) => {
     setSourcesTurnFilter(turnId);
+    setSourcesRevealNonce((current) => current + 1);
     setChatActionsOpen(true);
   }, []);
   const clearSourcesTurnFilter = useCallback(() => setSourcesTurnFilter(null), []);
@@ -9629,10 +9633,16 @@ export function AgentChatPane({
     if (!parentId || parentId === selectedSession?.sessionId) return null;
     // The pane's list holds this lane's chats; the Work list's titles cover a
     // parent it has not loaded.
-    const parentTitle = sessions.find((s) => s.sessionId === parentId)?.title?.trim()
+    const parentSession = sessions.find((s) => s.sessionId === parentId);
+    const parentTitle = parentSession?.title?.trim()
       || sessionTitleById?.get(parentId)?.trim()
       || null;
-    return { parentId, parentTitle, spawnKind: selectedSession?.spawnKind ?? null };
+    return {
+      parentId,
+      parentTitle,
+      parentProvider: parentSession?.provider ?? null,
+      spawnKind: selectedSession?.spawnKind ?? null,
+    };
   }, [selectedSession?.orchestrationParentSessionId, selectedSession?.sessionId, selectedSession?.spawnKind, sessions, sessionTitleById]);
   // A spawned chat's actions pane leads with its parent's roster (this chat
   // and its siblings), the pane you clicked it in. The parent's own events
@@ -24218,7 +24228,8 @@ export function AgentChatPane({
       capability={selectedSubagentCapability}
       selectedTaskId={subagentView?.taskId ?? null}
       sessionModelLabel={selectedModelDesc?.displayName ?? selectedSession?.model ?? null}
-      goalCard={selectedGoalControls && selectedSessionId ? {
+      sessionProvider={selectedSession?.provider ?? sessionProvider}
+      goalCard={selectedGoalControls && selectedSessionId && chatGoalIsLive(selectedChatGoal) ? {
         goal: selectedChatGoal,
         controls: selectedGoalControls,
         providerLabel: providerDisplayLabel(selectedSession?.provider, "The agent"),
@@ -24594,6 +24605,7 @@ export function AgentChatPane({
           childChatStatuses={knownChatStatusesById}
           resolveSpawnedChatTitle={resolveSpawnedChatTitle}
           selectedChildSessionId={selectedSessionId}
+          sessionProvider={spawnLineage.parentProvider}
           onClearSelectedSubagent={backToSpawnParent}
           shellsPin={chatRuntimePin}
         />
@@ -24614,9 +24626,18 @@ export function AgentChatPane({
         onOpen={openSideChatFromActions}
       />
     ) : null;
+  const goalFooterRow = selectedGoalControls && selectedSession && selectedSession.sessionId === renderedSessionId && !chatGoalIsLive(selectedChatGoal) ? (
+    <GoalFooterRow
+      key={selectedSession.sessionId}
+      providerLabel={providerDisplayLabel(selectedSession.provider, "The agent")}
+      locked={selectedGoalControls.betweenTurns && turnActive}
+      pending={selectedGoalPending}
+      onSet={(objective) => { void runGoalAction(selectedSession.sessionId, "set", objective); }}
+    />
+  ) : null;
   const chatActionsPanelContent = (
     <ChatActionsDrawerPanel
-      footer={sideChatRow || fallbackChainRow || chatAccountNote ? <>{sideChatRow}{fallbackChainRow}{chatAccountNote}</> : null}
+      footer={goalFooterRow || sideChatRow || fallbackChainRow || chatAccountNote ? <>{goalFooterRow}{sideChatRow}{fallbackChainRow}{chatAccountNote}</> : null}
       sections={[
         spawnParentRosterContent && { key: "parent", content: spawnParentRosterContent },
         { key: "agents", content: agentsTabContent },
@@ -24637,8 +24658,10 @@ export function AgentChatPane({
           key: "sources",
           content: (
             <ChatSourcesPanel
+              key={selectedSessionId ?? "none"}
               sources={selectedChatSources}
               turnId={sourcesTurnFilter}
+              revealNonce={sourcesRevealNonce}
               onShowAll={clearSourcesTurnFilter}
             />
           ),

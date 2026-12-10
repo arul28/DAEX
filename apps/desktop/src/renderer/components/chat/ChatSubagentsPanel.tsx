@@ -54,10 +54,12 @@ import type {
   AgentChatSessionStatus,
 } from "../../../shared/types";
 import { chatGoalIsLive } from "../../../shared/chatGoals";
+import { providerDisplayLabel } from "../../../shared/pendingInputLabels";
 import type { SubagentCapability } from "../../../shared/subagentCapabilities";
 import { BottomDrawerSection } from "./BottomDrawerSection";
 import { GoalCard, type GoalCardProps } from "./GoalCard";
-import { ChatSubagentGlyph, chatSubagentColor, chatSubagentDisplayName } from "./chatSubagentIdentity";
+import { ChatSubagentGlyph, chatSubagentColor, chatSubagentDisplayName, resolveKnownSubagentProvider } from "./chatSubagentIdentity";
+import { chatToolProvider } from "../../../shared/sessionSpawnNesting";
 import { selfHealBackgroundSnapshots } from "./chatPaneSelfHeal";
 import { navigateToSpawnedChat } from "./spawnNavigation";
 import { requestChatActionsPane } from "./chatActionsPaneRequests";
@@ -1009,6 +1011,33 @@ function BackgroundCommandRow({
   );
 }
 
+/**
+ * Compact model label for the narrow subagents sidebar row: strips a leading
+ * provider word that the row's glyph/title already conveys (e.g. "Claude Opus 4.6"
+ * on a Claude row -> "Opus 4.6") so it never clips to "Cla...".
+ */
+function compactSidebarModelLabel(
+  rawLabel: string,
+  provider: string | null,
+  rowName: string,
+): string | null {
+  let label = rawLabel.trim();
+  if (!label) return null;
+  const providerWord = provider ? providerDisplayLabel(provider, provider).trim() : "";
+  if (providerWord) {
+    const prefixRe = new RegExp(`^${providerWord.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:\\s+|-)`, "i");
+    const stripped = label.replace(prefixRe, "").trim();
+    // Only drop the provider prefix when a named sub-family remains (e.g.
+    // "Claude Opus 4.6" -> "Opus 4.6", "Kimi K2.5" -> "K2.5"); keep full names
+    // like "Grok 4" or "Qwen 3 Coder" rather than leaving a bare digit.
+    if (stripped && /^[A-Za-z]/.test(stripped)) label = stripped;
+  }
+  const lower = label.toLowerCase();
+  if (providerWord && lower === providerWord.toLowerCase()) return null;
+  if (lower === rowName.trim().toLowerCase()) return null;
+  return label;
+}
+
 function SubagentRow({
   snapshot,
   selected,
@@ -1022,8 +1051,10 @@ function SubagentRow({
   collapsedDescendantCount = 0,
   onToggleCollapsedSubtree,
   spawnedChatTitle = null,
+  childProvider = null,
   needsYou = false,
   sessionModelLabel = null,
+  sessionProvider = null,
   onStop,
   stopsSpawnedChat = false,
   onMessage,
@@ -1046,10 +1077,14 @@ function SubagentRow({
   /** Live title of the spawned child chat this row navigates to, when resolved.
    * Non-null marks this as a spawned-chat row (navigates on click). */
   spawnedChatTitle?: string | null;
+  /** Provider resolved from the spawned child's own session record, when known. */
+  childProvider?: string | null;
   /** The spawned chat behind this row is waiting on the user. */
   needsYou?: boolean;
   /** Parent session model label used only when the envelope has no model. */
   sessionModelLabel?: string | null;
+  /** Parent session provider used as fallback for the row's glyph. */
+  sessionProvider?: string | null;
   onClick: () => void;
   onStop?: (snapshot: ChatSubagentSnapshot) => void;
   /** `onStop` also stops a spawned child session (a CLI parent's pane). */
@@ -1060,18 +1095,38 @@ function SubagentRow({
   const isSpawnedChat = snapshot.childSessionId != null;
   // Spawned-chat rows read as the chat they open: prefer the resolved live
   // session title, then the snapshot description ("Codex Chat") — never the bare
-  // agentType ("codex"), which becomes the small chip instead.
+  // agentType ("codex"), which becomes the glyph instead.
   const name = isSpawnedChat
     ? (spawnedChatTitle?.trim() || snapshot.description?.trim() || chatSubagentDisplayName(snapshot))
     : chatSubagentDisplayName(snapshot);
-  // Spawned-chat rows surface the runtime as the small chip (reusing the
-  // kindBadge chip idiom); other rows keep their taskType kind chip.
-  const kindLabel = isSpawnedChat ? (snapshot.agentType?.trim() || null) : kindBadge(snapshot);
+  // Keep a spawned child's own raw provider before checking for a known logo so
+  // a custom-provider child never falls through to the parent's logo.
+  const rawRowProvider = isSpawnedChat
+    ? (snapshot.provider?.trim() || childProvider?.trim() || snapshot.agentType?.trim() || null)
+    : (snapshot.provider?.trim() || sessionProvider?.trim() || null);
+  const rowProvider = resolveKnownSubagentProvider(rawRowProvider);
+  // Suppress redundant provider/type chips when the glyph or row name already
+  // carries that information (prevents "Claude chat [Claude] Cla...").
+  const rawKindLabel = isSpawnedChat ? (snapshot.agentType?.trim() || null) : kindBadge(snapshot);
+  const kindLabel = rawKindLabel && !(
+    (isSpawnedChat && rowProvider && (
+      rawKindLabel.toLowerCase() === rowProvider.toLowerCase()
+      || resolveKnownSubagentProvider(rawKindLabel) === rowProvider
+    ))
+    || name.toLowerCase().includes(rawKindLabel.toLowerCase())
+  )
+    ? rawKindLabel
+    : null;
+  // Never attribute the parent chat's model as "inherited" onto a spawned child
+  // chat, which can run on a completely different provider.
   const modelAttribution = subagentModelAttribution({
     snapshotModel: snapshot.model,
-    sessionModelLabel,
+    sessionModelLabel: isSpawnedChat ? null : sessionModelLabel,
     reasoningEffort: snapshot.reasoningEffort,
   });
+  const compactModelLabel = modelAttribution
+    ? compactSidebarModelLabel(modelAttribution.label, rowProvider, name)
+    : null;
   const color = chatSubagentColor(snapshot.agentId ?? snapshot.taskId);
   const isRunning = snapshot.status === "running";
   const isCompleted = snapshot.status === "completed";
@@ -1167,7 +1222,16 @@ function SubagentRow({
             && "bg-[color:color-mix(in_srgb,var(--color-accent)_10%,transparent)] ring-1 ring-inset ring-[color:color-mix(in_srgb,var(--color-accent)_30%,transparent)]",
         )}
       >
-        <ChatSubagentGlyph id={snapshot.agentId ?? snapshot.taskId} color={color} status={snapshot.status} needsYou={needsYou} emphasis />
+        <ChatSubagentGlyph
+          id={snapshot.agentId ?? snapshot.taskId}
+          color={color}
+          status={snapshot.status}
+          needsYou={needsYou}
+          provider={rowProvider}
+          agentType={snapshot.agentType}
+          spawnedChat={isSpawnedChat}
+          emphasis
+        />
 
         <span
           className={cn(
@@ -1194,10 +1258,9 @@ function SubagentRow({
               {sentenceCase(kindLabel)}
             </span>
           ) : null}
-          {modelAttribution ? (
+          {modelAttribution && (compactModelLabel || modelAttribution.effortLabel) ? (
             <span className="ml-1.5 font-sans text-[11px] tracking-[0.01em] text-fg/45">
-              {modelAttribution.label}
-              {modelAttribution.effortLabel ? ` · ${modelAttribution.effortLabel}` : null}
+              {[compactModelLabel, modelAttribution.effortLabel].filter(Boolean).join(" · ")}
               {modelAttribution.inherited ? (
                 <span className="text-fg/28"> · inherited</span>
               ) : null}
@@ -1453,6 +1516,7 @@ export function ChatSubagentsPanel({
   onMessageSubagent,
   onStopSpawnedChild,
   sessionModelLabel = null,
+  sessionProvider = null,
   runtimeAlive,
   childChatStatuses,
   waitingSubagentKeys,
@@ -1531,6 +1595,7 @@ export function ChatSubagentsPanel({
    */
   onStopSpawnedChild?: (childSessionId: string) => void;
   sessionModelLabel?: string | null;
+  sessionProvider?: string | null;
   /**
    * Whether the host still holds a provider runtime for this chat. `false`
    * heals every "running" row in this pane; `undefined` (older host) heals
@@ -2043,8 +2108,14 @@ export function ChatSubagentsPanel({
           ? resolveSpawnedChatTitle?.(snap.childSessionId) ?? null
           : null
       }
+      childProvider={
+        snap.childSessionId != null
+          ? chatToolProvider(childById.get(snap.childSessionId)?.session.toolType) ?? null
+          : null
+      }
       needsYou={subagentNeedsYou(snap)}
       sessionModelLabel={sessionModelLabel}
+      sessionProvider={sessionProvider}
       onStop={snap.childSessionId != null && onStopSpawnedChild
         ? () => onStopSpawnedChild(snap.childSessionId!)
         : onStopSubagent}

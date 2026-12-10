@@ -17,18 +17,26 @@ import type {
 
 export const SUBAGENT_CARD_GRID_MAX_COLUMNS = 3;
 export const SUBAGENT_CARD_MIN_WIDTH_PX = 232;
-export const SUBAGENT_CARD_GRID_GAP_PX = 8;
+export const SUBAGENT_CARD_GRID_GAP_PX = 6;
 export const SUBAGENT_CARD_GRID_TRACKS = 6;
 
 export function subagentCardGridColumns(count: number, widthPx: number): number {
   const fit = Math.floor((widthPx + SUBAGENT_CARD_GRID_GAP_PX) / (SUBAGENT_CARD_MIN_WIDTH_PX + SUBAGENT_CARD_GRID_GAP_PX));
-  return Math.max(1, Math.min(count, SUBAGENT_CARD_GRID_MAX_COLUMNS, fit));
+  const maxCols = count === 4 ? 2 : SUBAGENT_CARD_GRID_MAX_COLUMNS;
+  return Math.max(1, Math.min(count, maxCols, fit));
 }
 
 export function subagentCardGridSpan(index: number, count: number, columns: number): number {
   const perRow = Math.max(1, Math.min(columns, SUBAGENT_CARD_GRID_MAX_COLUMNS));
+  if (perRow === 1) return SUBAGENT_CARD_GRID_TRACKS;
+  // A lone card stays compact (half width on wide panes) instead of stretching edge-to-edge.
+  if (count === 1) return 3;
+  // Four cards form a balanced 2 × 2 grid rather than 3 + 1 full-width orphan.
+  if (count === 4) return 3;
   const remainder = count % perRow;
   const inShortLastRow = remainder > 0 && index >= count - remainder;
+  // Never stretch a single trailing card across the entire width; keep normal column width.
+  if (inShortLastRow && remainder === 1) return SUBAGENT_CARD_GRID_TRACKS / perRow;
   return SUBAGENT_CARD_GRID_TRACKS / (inShortLastRow ? remainder : perRow);
 }
 
