@@ -6,8 +6,12 @@ import { createCtoThreadSettle, type CtoSettleSession } from "./ctoThreadSettle"
 type Done = Extract<AgentChatEvent, { type: "done" }>;
 
 describe("CTO overflow resend", () => {
-  beforeEach(() => vi.useFakeTimers());
-  afterEach(() => vi.useRealTimers());
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
 
   it("keeps a newer overflow's deferred resend when an older overflow finishes waiting after it", async () => {
     const sessionId = "cto-1";

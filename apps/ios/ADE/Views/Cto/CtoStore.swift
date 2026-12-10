@@ -969,6 +969,8 @@ final class CtoStore: ObservableObject {
   /// end reads the identity again instead of trusting a single answer.
   private var identityWritesInFlight = 0
   private var identityWritesOverlapped = false
+  /// Bumps when an identity save starts: a read begun before it is older than the page.
+  private var identityWriteSerial = 0
 
   /// Writes one identity change on the CTO's home. The look and the name
   /// show at once; the host's answer replaces them. A refused save puts the
@@ -978,6 +980,7 @@ final class CtoStore: ObservableObject {
   @discardableResult
   func updateIdentity(_ patch: CtoIdentityPatch, announcesSaved: Bool = true) async -> Bool {
     let before = snapshot
+    identityWriteSerial += 1
     if identityWritesInFlight > 0 { identityWritesOverlapped = true }
     if var identity = snapshot?.identity {
       if let avatar = patch.avatar { identity.avatar = avatar }
@@ -1026,7 +1029,9 @@ final class CtoStore: ObservableObject {
     guard let sync else { return }
     let generation = homeGeneration
     let home = sync.ctoHomeMachineKey
-    if let next = try? await sync.fetchCtoState(), stillHome(generation, home) { snapshot = next }
+    let serial = identityWriteSerial
+    // A save that started while this read ran answers for itself (and reads again if it must).
+    if let next = try? await sync.fetchCtoState(), stillHome(generation, home), serial == identityWriteSerial { snapshot = next }
   }
 
   // MARK: Fallback chain
