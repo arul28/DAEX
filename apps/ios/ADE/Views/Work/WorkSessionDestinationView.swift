@@ -510,7 +510,15 @@ struct WorkSessionDestinationView: View {
   @State var artifacts: [ComputerUseArtifactSummary] = []
   /// The lane tool chips the chat view polls, handed up for the header's
   /// Tools menus (phone ⋯, Duo rail, iPad toolbar).
+  /// Tools relay connecting the background poller, header buttons, and LiveStage.
   @StateObject var toolsRelay = WorkChatToolsRelay()
+  /// Non-observed store for the "Now Live" floating pill and header Tools dot.
+  /// Stored via `@State` (not `@StateObject`) so stream ticks NEVER invalidate
+  /// `WorkSessionDestinationView.body`.
+  @State private var livePillStore = WorkNowLivePillStore()
+  /// Request presenting the unified Work Tools Drawer sheet on iPhone
+  /// (`initialTab == nil` lands on Desktop's 2-column Bento Tool Grid).
+  @State var unifiedToolsDrawerRequest: WorkUnifiedToolsDrawerRequest? = nil
   @State var localEchoMessages: [WorkLocalEchoMessage] = []
   /// Picks held while a turn ran (`heldModelPick`).
   @ObservedObject var heldPicks = WorkHeldModelPickStore.shared
@@ -530,8 +538,6 @@ struct WorkSessionDestinationView: View {
   @State var scheduledWorkSnapshots: [WorkScheduledWorkSnapshot] = []
   @State var scheduledWorkSnapshotsRenderSignature = 0
   @State var chatInfoPresented = false
-  /// The ADE Cloud iPhone, from the chat's Tools menu.
-  @State var cloudIphonePresented = false
   @State var makeScoutPresented = false
   /// The GitHub issue picker opened from the composer's Issue context menu.
   @State var githubIssueAttachPresented = false
@@ -1053,6 +1059,13 @@ struct WorkSessionDestinationView: View {
     shouldSteerActiveTurn || liveTurnActiveHint == true
   }
 
+  /// True when this chat can use Work Tools (Unified Tools Drawer, LiveStage
+  /// streams, and device source switching). Disabled for personal chats, side
+  /// chats, and read-only cross-project chats on the active host.
+  var canUseWorkTools: Bool {
+    !personalChat && sideChatParentSessionId == nil && (!isCrossProject || isRemoteMachineChat)
+  }
+
   /// Trailing nav-bar overflow menu for chat sessions: proof drawer plus lane
   /// shortcuts when the session is lane-backed.
   @ViewBuilder
@@ -1072,11 +1085,16 @@ struct WorkSessionDestinationView: View {
           WorkSideChatHeaderButton(answering: currentSideChatStatus.answering) { openSideChatFromActions() }
         }
         sessionHeaderMenu(session, toolbarLabel: false)
+        if canUseWorkTools {
+          WorkToolsHeaderButton(livePillStore: livePillStore) {
+            openUnifiedToolsDrawer()
+          }
+        }
       }
     }
   }
 
-  /// The same three parts as the ⋯, as rail buttons (the Duo's outer display).
+  /// The same controls as rail buttons (the Duo's outer display).
   @ViewBuilder
   var sessionRailControls: some View {
     CloudLaneHeaderStateButton(fleetKey: sessionCloudMachineKey, inToolbar: true, turnRunning: chatTurnRuns)
@@ -1088,9 +1106,11 @@ struct WorkSessionDestinationView: View {
       WorkChatRailButtons(
         model: headerMenuModel(session),
         session: session,
+        livePillStore: canUseWorkTools ? livePillStore : nil,
+        onOpenToolsDrawer: canUseWorkTools ? { openUnifiedToolsDrawer() } : nil,
         onShowChatInfo: { showChatInfo() },
         onOpenTool: { openChatTool($0) },
-        onOpenCloudIphone: { cloudIphonePresented = true },
+        onOpenCloudIphone: { openCloudIphoneOnLiveStage() },
         onCreatePullRequest: { presentCreateLanePr() },
         onOpenLane: { openSessionLane() },
         onRename: { presentSessionRename() },
@@ -1104,14 +1124,14 @@ struct WorkSessionDestinationView: View {
     }
   }
 
-  /// The phone's ⋯: Chat Info, Tools ▸, then the chat's actions.
+  /// Chat Actions & Info menu (Desktop `flowchart` icon, strictly Chat Info + Chat Actions).
   func sessionHeaderMenu(_ session: TerminalSessionSummary, toolbarLabel: Bool) -> some View {
     WorkChatHeaderMenu(
       model: headerMenuModel(session),
       session: session,
       onShowChatInfo: { showChatInfo() },
       onOpenTool: { openChatTool($0) },
-      onOpenCloudIphone: { cloudIphonePresented = true },
+      onOpenCloudIphone: { openCloudIphoneOnLiveStage() },
       onCreatePullRequest: { presentCreateLanePr() },
       onOpenLane: { openSessionLane() },
       onRename: { presentSessionRename() },
@@ -1149,7 +1169,7 @@ struct WorkSessionDestinationView: View {
   @ViewBuilder
   private var duoToolsPane: some View {
     if let duoPane {
-      DuoToolsPane(model: duoPane) { tab, seed in
+      DuoToolsPane(model: duoPane, livePillStore: livePillStore, proofCount: artifacts.count) { tab, seed in
         duoToolContent(tab, seed: seed)
       }
     }
@@ -1158,8 +1178,14 @@ struct WorkSessionDestinationView: View {
   @ViewBuilder
   private func duoToolContent(_ tab: DuoToolTab, seed: DuoToolSeed) -> some View {
     switch tab {
+    case .git:
+      WorkDrawerGitTabView(laneId: duoToolLaneId, lanes: lanes)
+    case .files:
+      FilesRootScreen(isTabActive: true, preferredLaneId: duoToolLaneId.isEmpty ? nil : duoToolLaneId, embeddedInPane: true)
     case .simulator:
       duoLiveStageSlot(.simulator(seed.appleStatus))
+    case .cloudIphone:
+      duoLiveStageSlot(.cloudIphone(seed.cloudIphoneStatus ?? CloudIphoneLiveStore.shared.latestStatus))
     case .android:
       duoLiveStageSlot(.android(seed.androidStatus))
     case .macDesktop:
@@ -1193,7 +1219,61 @@ struct WorkSessionDestinationView: View {
     WorkToolsSheet(laneId: duoToolLaneId, tool: tool, embedded: true)
   }
 
-  /// A live stream (the simulator, the Android emulator, the lane's screen,
+  /// Builds the source-switching and ask-agent context shared by `LiveStage`.
+  private func makeLiveStageSourceContext() -> LiveStageSourceContext {
+    let remoteDevices = workRemoteWorkDevices(composerChatSummary?.remoteWork)
+    return LiveStageSourceContext(
+      chatLaneId: duoToolLaneId,
+      remoteDevices: remoteDevices,
+      isAgentTurnActive: chatTurnRuns,
+      onAskAgent: { message in
+        Task { _ = await sendMessage(message) }
+      }
+    )
+  }
+
+  /// Opens the Unified Work Tools Drawer on iPhone (defaulting to Desktop's
+  /// 2-column Bento Tool Grid when `tab == nil`, or directly to `tab`) or
+  /// toggles `DuoToolsPane` on iPad/Duo.
+  private func openUnifiedToolsDrawer(initial tab: WorkUnifiedToolTab? = nil) {
+    guard canUseWorkTools else { return }
+    if let duoPane {
+      let picked = tab
+        ?? livePillStore.snapshot.primary?.unifiedTab
+        ?? WorkUnifiedToolTab.allCases.first(where: { livePillStore.snapshot.activeToolTabs.contains($0) })
+        ?? .git
+      duoPane.open(picked.duoToolTab)
+    } else {
+      unifiedToolsDrawerRequest = WorkUnifiedToolsDrawerRequest(initialTab: tab)
+    }
+  }
+
+  /// Opens DAEX Cloud iPhone directly onto `LiveStage` (full-screen on iPhone,
+  /// beside/above/fullScreen on iPad & foldable Duo — retiring the old modal sheet).
+  private func openCloudIphoneOnLiveStage() {
+    guard canUseWorkTools else { return }
+    if let duoPane {
+      duoPane.open(.cloudIphone)
+    } else {
+      var stagePreview: LiveStagePreview?
+      #if DEBUG
+      if WorkRootPreviewFixture.active != nil {
+        stagePreview = Self.liveStagePreview(.cloudIphone)
+      }
+      #endif
+      LiveStage.shared.open(
+        .cloudIphone(CloudIphoneLiveStore.shared.latestStatus),
+        laneId: duoToolLaneId,
+        chatSessionId: sessionId,
+        fromPane: false,
+        onClose: nil,
+        preview: stagePreview,
+        sourceContext: makeLiveStageSourceContext()
+      )
+    }
+  }
+
+  /// A live stream (the simulator, Cloud iPhone, the Android emulator, the lane's screen,
   /// App Control frames) puts itself on stage over the pane, seeded with the state the chip was
   /// already showing; the pane only holds its place. Watching stays the
   /// default, and Control is the viewer's own deliberate act.
@@ -1203,7 +1283,8 @@ struct WorkSessionDestinationView: View {
       chatSessionId: sessionId,
       seed: seed,
       onClose: { [weak pane = duoPane] in pane?.close() },
-      preview: Self.fixtureStagePreview(seed.kind)
+      preview: Self.fixtureStagePreview(seed.kind),
+      sourceContext: makeLiveStageSourceContext()
     )
   }
 
@@ -1229,6 +1310,11 @@ struct WorkSessionDestinationView: View {
       return .appControl(AppControlViewerPreview())
     case .android:
       return .android(.running)
+    case .cloudIphone:
+      let json = #"{"access":"on","supported":true,"capabilities":["screenshot","tap","type"],"minutes":{"included":300,"used":42,"left":258},"phone":{"id":"preview-phone","state":"ready","device":"iphone","idleSeconds":120}}"#
+      let decoded = (try? JSONDecoder().decode(CloudIphoneStatus.self, from: Data(json.utf8)))
+        ?? (try! JSONDecoder().decode(CloudIphoneStatus.self, from: Data("{}".utf8)))
+      return .cloudIphone(decoded)
     }
   }
   #endif
@@ -1614,11 +1700,20 @@ struct WorkSessionDestinationView: View {
       showChatInfo(origin: origin)
     case .proof:
       showProof()
+    case .git:
+      openUnifiedToolsDrawer(initial: .git)
+    case .files:
+      openUnifiedToolsDrawer(initial: .files)
+    case .cloudIphone:
+      openCloudIphoneOnLiveStage()
     case .simulator, .android, .macDesktop, .appControl, .browser:
+      guard canUseWorkTools else { return }
       if let duoPane {
         duoPane.open(tab, origin: origin)
       } else if let chip = toolsRelay.chips.first(where: { $0.duoToolTab == tab }) {
         toolsRelay.open(chip)
+      } else if let unified = WorkUnifiedToolTab(duoToolTab: tab) {
+        openUnifiedToolsDrawer(initial: unified)
       }
     }
   }
@@ -1715,7 +1810,7 @@ struct WorkSessionDestinationView: View {
         onToggleSidebar: onDuoToggleSidebar,
         onChatInfo: { showChatInfo() },
         onOpenTool: { openChatTool($0) },
-        onOpenCloudIphone: { cloudIphonePresented = true },
+        onOpenCloudIphone: { openCloudIphoneOnLiveStage() },
         onCreatePullRequest: { presentCreateLanePr() },
         onOpenLane: { openSessionLane() },
         onRename: { presentSessionRename() },
@@ -2176,10 +2271,44 @@ struct WorkSessionDestinationView: View {
       .sheet(item: $laneMoveSheetSource) { source in
         LaneMoveSheet(source: source)
       }
-      .sheet(isPresented: $cloudIphonePresented) {
-        CloudIphoneSheet(sessionId: sessionId, syncService: syncService)
-          .presentationDetents([.large])
-          .presentationDragIndicator(.visible)
+      .sheet(item: $unifiedToolsDrawerRequest) { request in
+        WorkUnifiedToolsDrawer(
+          laneId: duoToolLaneId,
+          sessionId: sessionId,
+          lanes: lanes,
+          artifacts: artifacts,
+          transcript: transcript,
+          artifactContent: $artifactContent,
+          artifactRefreshInFlight: artifactRefreshInFlight,
+          artifactRefreshError: artifactRefreshError,
+          onRefreshArtifacts: { await refreshArtifacts(force: true) },
+          onLoadArtifact: { artifact, intent in
+            await loadThisChatArtifact(artifact, intent)
+          },
+          remoteDevices: workRemoteWorkDevices(composerChatSummary?.remoteWork),
+          livePillStore: livePillStore,
+          isChatTurnRunning: chatTurnRuns,
+          initialTab: request.initialTab,
+          onOpenLiveStage: { seed, targetLane in
+            LiveStage.shared.open(
+              seed,
+              laneId: targetLane,
+              chatSessionId: sessionId,
+              fromPane: false,
+              onClose: nil,
+              preview: Self.fixtureStagePreview(seed.kind),
+              sourceContext: makeLiveStageSourceContext()
+            )
+          },
+          onAskAgent: { message in
+            Task { _ = await sendMessage(message) }
+          }
+        )
+        .presentationDetents([.large])
+        .presentationDragIndicator(.visible)
+      }
+      .onAppear {
+        toolsRelay.makeSourceContext = { makeLiveStageSourceContext() }
       }
       .sheet(isPresented: $createPrPresented) {
         chatCreatePrWizardSheet
@@ -3260,6 +3389,8 @@ struct WorkSessionDestinationView: View {
       onOpenSideChat: openSideChatAction
     )
     chatView.ctoLive = ctoLiveModel
+    chatView.livePillStore = livePillStore
+    chatView.workToolsEnabled = canUseWorkTools
     if let cardAnswerError, errorMessage == cardAnswerError.message {
       chatView.errorNoticeTitle = workCardAnswerErrorTitle
     }

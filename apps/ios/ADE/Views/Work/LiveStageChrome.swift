@@ -649,14 +649,45 @@ struct LiveStagePlacementMenu: View {
 
 /// The stage's backdrop in the app's own colours (the viewer above it is
 /// drawn dark).
+private struct LiveStageTransparentBackdropKey: EnvironmentKey {
+  static let defaultValue = false
+}
+
+private struct LiveStageEmbeddedInDrawerKey: EnvironmentKey {
+  static let defaultValue = false
+}
+
+extension EnvironmentValues {
+  /// True when a viewer is embedded inside the Work Tools Drawer so the
+  /// drawer's own violet-indigo mesh backdrop shows cleanly around the device
+  /// instead of black letterbox bars.
+  var liveStageTransparentBackdrop: Bool {
+    get { self[LiveStageTransparentBackdropKey.self] }
+    set { self[LiveStageTransparentBackdropKey.self] = newValue }
+  }
+
+  /// True when a viewer is embedded inside `WorkUnifiedToolsDrawer`, which
+  /// already renders its own `WorkDeviceSourceBar` with live callbacks above
+  /// the viewport (hides duplicate LiveStage-only source controls).
+  var liveStageEmbeddedInDrawer: Bool {
+    get { self[LiveStageEmbeddedInDrawerKey.self] }
+    set { self[LiveStageEmbeddedInDrawerKey.self] = newValue }
+  }
+}
+
 struct LiveStageBackdrop: View {
   let presentation: LiveStagePresentation
   @Environment(\.liveStageHostColorScheme) private var hostScheme
+  @Environment(\.liveStageTransparentBackdrop) private var transparentBackdrop
   @Environment(\.colorScheme) private var scheme
 
   var body: some View {
-    presentation.backdrop
-      .environment(\.colorScheme, presentation.isPane ? (hostScheme ?? scheme) : scheme)
+    if transparentBackdrop {
+      Color.clear
+    } else {
+      presentation.backdrop
+        .environment(\.colorScheme, presentation.isPane ? (hostScheme ?? scheme) : scheme)
+    }
   }
 }
 

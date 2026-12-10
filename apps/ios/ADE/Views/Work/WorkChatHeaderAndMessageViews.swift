@@ -259,16 +259,96 @@ struct WorkChatActionsMenuItems: View {
   }
 }
 
-/// The chat's ⋯ on the phone (and any compact width): there is room for one
-/// button, so it holds all three of the chat's buckets — Chat info, Tools ▸
-/// (the running tools and the PR), then the chat's actions, which are the
-/// Work list row's own menu.
+/// Dedicated Work Tools button matching Desktop's exact `WorkHeaderToolsToggle`
+/// right-sidebar glyph (`sidebar.right`). Observes ONLY the narrow
+/// `WorkNowLivePillStore` so live-stream dots and tucked-pill glow never
+/// invalidate the chat header or transcript.
+struct WorkToolsHeaderButton: View {
+  @ObservedObject var livePillStore: WorkNowLivePillStore
+  var inToolbar = false
+  let onOpen: () -> Void
+
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @State private var glow = false
+
+  private var isTucked: Bool { livePillStore.isTuckedInHeader }
+  private var isLive: Bool { livePillStore.snapshot.hasVisualStream }
+  private var hasAnyActive: Bool { livePillStore.hasActiveIndicator }
+  private var dotColor: Color {
+    if isTucked { return ADEColor.accent }
+    if isLive { return ADEColor.success }
+    return ADEColor.accent.opacity(0.85)
+  }
+
+  var body: some View {
+    if inToolbar {
+      // Standard native toolbar button (no custom ZStack or .plain style) so
+      // iPhone Duo's vertical side rail places Tools cleanly INSIDE the rail
+      // capsule right above Chat Actions instead of ejecting it to the top bar.
+      Button {
+        ADEHaptics.light()
+        if isTucked {
+          livePillStore.revealFromHeader()
+        }
+        onOpen()
+      } label: {
+        Label("Tools", systemImage: "sidebar.right")
+      }
+      .foregroundStyle(isTucked ? ADEColor.accent : (isLive ? ADEColor.success : ADEColor.textPrimary))
+      .tint(isTucked ? ADEColor.accent : (isLive ? ADEColor.success : nil))
+      .accessibilityLabel(isTucked ? "Work tools, live stream tucked" : (isLive ? "Work tools, live stream active" : "Work tools"))
+      .accessibilityIdentifier("Work.Chat.Header.Tools")
+    } else {
+      Button {
+        ADEHaptics.light()
+        if isTucked {
+          livePillStore.revealFromHeader()
+        }
+        onOpen()
+      } label: {
+        ZStack(alignment: .topTrailing) {
+          WorkChatGlassCircleLabel(
+            systemName: "sidebar.right",
+            glyphSize: 16,
+            tint: isTucked ? ADEColor.accent : ADEColor.textPrimary
+          )
+          if hasAnyActive {
+            ZStack {
+              if isTucked && !reduceMotion {
+                Circle()
+                  .fill(dotColor.opacity(0.45))
+                  .frame(width: 14, height: 14)
+                  .scaleEffect(glow ? 1.3 : 0.8)
+                  .opacity(glow ? 0.15 : 0.75)
+                  .onAppear {
+                    withAnimation(.easeInOut(duration: 1.3).repeatForever(autoreverses: true)) {
+                      glow = true
+                    }
+                  }
+              }
+              Circle()
+                .fill(dotColor)
+                .frame(width: 8, height: 8)
+                .overlay(Circle().stroke(ADEColor.pageBackground, lineWidth: 1.5))
+            }
+            .offset(x: -4, y: 4)
+            .accessibilityHidden(true)
+          }
+        }
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel(isTucked ? "Work tools, live stream tucked" : (isLive ? "Work tools, live stream active" : "Work tools"))
+      .accessibilityIdentifier("Work.Chat.Header.Tools")
+    }
+  }
+}
+
+/// Strictly Chat Info + Chat Actions (matching Desktop's `TreeStructure` /
+/// `flowchart` trigger). Tools NEVER live here — they have their own dedicated
+/// `WorkToolsHeaderButton` (`sidebar.right`).
 ///
-/// Compared via `.equatable()` on `model` only. The destination re-renders
-/// continuously while a chat streams; every re-evaluation of an open `Menu`
-/// rebuilds the presented UIMenu, which makes the glass menu flicker and
-/// dismisses an open submenu. Gating on `model` rebuilds it only when
-/// something the menu displays changed.
+/// Compared via `.equatable()` on `model` only so a streaming chat never
+/// rebuilds an open UIMenu.
 struct WorkChatHeaderMenu: View, Equatable {
   var model: WorkChatHeaderMenuModel
   /// The session the actions act on. Not compared: `model.actionsKey` stands
@@ -303,28 +383,24 @@ struct WorkChatHeaderMenu: View, Equatable {
             Text("\(model.chatInfoCount) agent\(model.chatInfoCount == 1 ? "" : "s") and jobs")
           }
         }
-        ADEMenu {
-          WorkChatToolsMenuItems(
-            tools: model.tools,
-            hasPullRequest: model.hasPullRequest,
-            canCreatePullRequest: model.canCreatePullRequest,
-            showsCloudIphone: model.showsCloudIphone,
-            onOpen: onOpenTool,
-            onOpenCloudIphone: onOpenCloudIphone,
-            onCreatePullRequest: onCreatePullRequest
-          )
-        } label: {
-          Label("Tools", systemImage: "wrench.and.screwdriver")
-          if !model.tools.isEmpty {
-            Text("\(model.tools.count) running")
-          }
-        }
         if let status = model.sideChatStatus, let onOpenSideChat {
           Button(action: onOpenSideChat) {
             Label("Side chat", systemImage: workSideChatSymbol)
             Text(status)
           }
           .accessibilityIdentifier("Work.Chat.Menu.SideChat")
+        }
+        if model.hasPullRequest {
+          Button {
+            ADEHaptics.light()
+            onOpenTool(.pr)
+          } label: {
+            Label("Pull Request", systemImage: DuoToolTab.pr.symbolName)
+          }
+        } else if model.canCreatePullRequest {
+          Button(action: onCreatePullRequest) {
+            Label("Create Pull Request", systemImage: "plus")
+          }
         }
       }
       WorkChatActionsMenuItems(
@@ -339,20 +415,33 @@ struct WorkChatHeaderMenu: View, Equatable {
         onRestartAgent: onRestartAgent
       )
     } label: {
-      WorkChatGlassCircleLabel(systemName: "ellipsis", glyphSize: 17)
+      ZStack(alignment: .topTrailing) {
+        WorkChatGlassCircleLabel(systemName: DuoToolTab.chatInfo.symbolName, glyphSize: 16)
+        if model.chatInfoCount > 0 {
+          Text("\(min(model.chatInfoCount, 99))")
+            .font(.system(size: 9, weight: .bold).monospacedDigit())
+            .foregroundStyle(.black)
+            .padding(.horizontal, 4)
+            .frame(minWidth: 15, minHeight: 15)
+            .background(ADEColor.warning, in: Capsule())
+            .offset(x: 1, y: -1)
+            .accessibilityHidden(true)
+        }
+      }
     }
     .buttonStyle(.plain)
-    .accessibilityLabel("Chat actions")
+    .accessibilityLabel("Chat actions and info")
+    .accessibilityIdentifier("Work.Chat.Header.Actions")
   }
 }
 
-/// The ⋯ menu's three parts as separate rail buttons: Chat Info, Tools ▸ and ⋯
-/// with the chat's actions. The Duo's outer display held upright puts them at
-/// the top of its edge rail, as the inner display does, instead of in one ⋯
-/// in the header. Same items and actions as `WorkChatHeaderMenu`.
+/// The Duo outer display's rail buttons: dedicated Tools (`sidebar.right`),
+/// Chat Info (`flowchart`), and Chat Actions (strictly chat actions, no tools).
 struct WorkChatRailButtons: View {
   var model: WorkChatHeaderMenuModel
   var session: TerminalSessionSummary?
+  var livePillStore: WorkNowLivePillStore? = nil
+  var onOpenToolsDrawer: (() -> Void)? = nil
   var onShowChatInfo: () -> Void
   var onOpenTool: (DuoToolTab) -> Void
   var onOpenCloudIphone: () -> Void
@@ -367,30 +456,34 @@ struct WorkChatRailButtons: View {
   var onOpenSideChat: (() -> Void)? = nil
 
   var body: some View {
-    Button("Chat Info", systemImage: DuoToolTab.chatInfo.symbolName, action: onShowChatInfo)
-      .badge(model.chatInfoCount)
-      .accessibilityIdentifier("Work.Chat.Rail.ChatInfo")
     ADEMenu {
-      WorkChatToolsMenuItems(
-        tools: model.tools,
-        hasPullRequest: model.hasPullRequest,
-        canCreatePullRequest: model.canCreatePullRequest,
-        showsCloudIphone: model.showsCloudIphone,
-        onOpen: onOpenTool,
-        onOpenCloudIphone: onOpenCloudIphone,
-        onCreatePullRequest: onCreatePullRequest
-      )
-    } label: {
-      Label("Tools", systemImage: "wrench.and.screwdriver")
-    }
-    .badge(model.tools.count)
-    .accessibilityIdentifier("Work.Chat.Rail.Tools")
-    if let status = model.sideChatStatus, let onOpenSideChat {
-      Button("Side chat", systemImage: workSideChatSymbol, action: onOpenSideChat)
-        .accessibilityValue(status)
-        .accessibilityIdentifier("Work.Chat.Rail.SideChat")
-    }
-    ADEMenu {
+      Section {
+        Button(action: onShowChatInfo) {
+          Label("Chat Info", systemImage: DuoToolTab.chatInfo.symbolName)
+          if model.chatInfoCount > 0 {
+            Text("\(model.chatInfoCount) agent\(model.chatInfoCount == 1 ? "" : "s") and jobs")
+          }
+        }
+        if let status = model.sideChatStatus, let onOpenSideChat {
+          Button(action: onOpenSideChat) {
+            Label("Side chat", systemImage: workSideChatSymbol)
+            Text(status)
+          }
+          .accessibilityIdentifier("Work.Chat.Rail.SideChat")
+        }
+        if model.hasPullRequest {
+          Button {
+            ADEHaptics.light()
+            onOpenTool(.pr)
+          } label: {
+            Label("Pull Request", systemImage: DuoToolTab.pr.symbolName)
+          }
+        } else if model.canCreatePullRequest {
+          Button(action: onCreatePullRequest) {
+            Label("Create Pull Request", systemImage: "plus")
+          }
+        }
+      }
       WorkChatActionsMenuItems(
         session: session,
         model: model,
@@ -403,9 +496,16 @@ struct WorkChatRailButtons: View {
         onRestartAgent: onRestartAgent
       )
     } label: {
-      Label("Chat actions", systemImage: "ellipsis")
+      Label("Chat actions", systemImage: DuoToolTab.chatInfo.symbolName)
     }
     .accessibilityIdentifier("Work.Chat.Rail.Actions")
+    if let livePillStore, let onOpenToolsDrawer {
+      WorkToolsHeaderButton(livePillStore: livePillStore, inToolbar: true, onOpen: onOpenToolsDrawer)
+        .accessibilityIdentifier("Work.Chat.Rail.Tools")
+    } else if let onOpenToolsDrawer {
+      Button("Tools", systemImage: "sidebar.right", action: onOpenToolsDrawer)
+        .accessibilityIdentifier("Work.Chat.Rail.Tools")
+    }
   }
 }
 

@@ -12325,6 +12325,10 @@ final class SyncService: ObservableObject {
     // Starts this phone runs name the account's machines, lanes and chats.
     WorkPhoneLaunches.shared.removeAll(store: chatLaunchStore)
     WorkHeldModelPickStore.shared.removeAll()
+    // And any live Cloud iPhone badge, device source choices, or tool holds.
+    CloudIphoneLiveStore.shared.clear()
+    WorkChatDeviceSourcesStore.shared.clearAll()
+    WorkChatToolHoldsStore.shared.clearAll()
     // The Hub composer's kept destination names them too.
     HubComposerLiveSelection.shared.reset()
     remoteCursorProfilePersistTask?.cancel()

@@ -1141,6 +1141,9 @@ extension SyncService {
     AccountCloudLaunchStore.shared.reset()
     // And its ADE Cloud account state, held messages and saved transcripts.
     AccountCloudStore.shared.reset()
+    CloudIphoneLiveStore.shared.clear()
+    WorkChatDeviceSourcesStore.shared.clearAll()
+    WorkChatToolHoldsStore.shared.clearAll()
     // And its saved Git summaries, CLI and shell copies, and Linear answers.
     CloudAtRestStore.shared.reset()
     AccountLinearCache.shared.reset()

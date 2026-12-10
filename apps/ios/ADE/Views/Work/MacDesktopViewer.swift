@@ -459,6 +459,29 @@ struct MacDesktopViewer: View {
         recording: desktop?.recording?.running == true
       )
 
+      LiveStageSourceSwitcherRow(
+        kind: .screen,
+        sessionId: chatSessionId,
+        laneId: laneId,
+        currentLabel: syncService.laneMachineName(laneId: laneId),
+        isAgentActive: desktop?.lease?.holder == "agent",
+        onMenuDismiss: { menuOpen = false }
+      )
+
+      LiveStageHoldMenuRow(
+        holdKind: "screen",
+        sessionId: chatSessionId,
+        laneId: laneId,
+        onHandBack: {
+          if cloudMac.inUse {
+            cloudMac.setControl(false)
+          } else if controlling {
+            returnControl()
+          }
+        },
+        onActionDone: { menuOpen = false }
+      )
+
       controlRows
 
       HStack(spacing: 6) {
@@ -522,6 +545,7 @@ struct MacDesktopViewer: View {
         LiveStageMenuRow(title: cloudMac.switching ? "Returning…" : "Return to agent", systemImage: "arrow.uturn.backward", disabled: cloudMac.switching) {
           menuOpen = false
           cloudMac.setControl(false)
+          releaseServerToolHoldIfHeld(sessionId: chatSessionId, kind: "screen", laneId: laneId, using: syncService)
         }
         .accessibilityIdentifier("MacDesktopViewer.CloudMacWatchOnly")
       } else if cloudMac.phase == .ready {
@@ -540,6 +564,7 @@ struct MacDesktopViewer: View {
       LiveStageMenuRow(title: "Return to agent", systemImage: "arrow.uturn.backward", detail: "Esc") {
         menuOpen = false
         returnControl()
+        releaseServerToolHoldIfHeld(sessionId: chatSessionId, kind: "screen", laneId: laneId, using: syncService)
       }
       .accessibilityIdentifier("MacDesktopViewer.ReturnControl")
     } else if showsControl {

@@ -641,6 +641,13 @@ final class WorkChatToolsRelay: ObservableObject {
   @Published private(set) var chips: [WorkToolChip] = []
   /// Opens a chip's tool exactly as tapping the chip does (phone layout).
   var openChip: ((WorkToolChip) -> Void)?
+  /// Opens a live visual stream item from the "Now Live" floating pill.
+  var openLiveStream: ((WorkNowLiveStreamItem) -> Void)?
+  /// Reads the poller's latest cached snapshots on demand without observing the model.
+  var latestSeed: (() -> DuoToolSeed)?
+  /// Builds the `LiveStageSourceContext` for the open chat so `LiveStage`'s
+  /// floating Source Switcher can switch sources or ask an active agent.
+  var makeSourceContext: (() -> LiveStageSourceContext)?
 
   func publish(_ next: [WorkToolChip]) {
     if chips != next { chips = next }
@@ -648,6 +655,10 @@ final class WorkChatToolsRelay: ObservableObject {
 
   func open(_ chip: WorkToolChip) {
     openChip?(chip)
+  }
+
+  func openStream(_ item: WorkNowLiveStreamItem) {
+    openLiveStream?(item)
   }
 }
 
@@ -747,7 +758,8 @@ struct WorkLaneToolsPresenter: ViewModifier {
             chatSessionId: chatSessionId,
             fromPane: false,
             onClose: nil,
-            preview: nil
+            preview: nil,
+            sourceContext: relay?.makeSourceContext?()
           )
           return
         }
@@ -773,7 +785,8 @@ struct WorkLaneToolsPresenter: ViewModifier {
           chatSessionId: chatSessionId,
           fromPane: false,
           onClose: nil,
-          preview: stagePreview
+          preview: stagePreview,
+          sourceContext: relay?.makeSourceContext?()
         )
       }
   }

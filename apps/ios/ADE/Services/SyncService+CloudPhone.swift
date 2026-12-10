@@ -198,6 +198,10 @@ private struct CloudIphoneStopAnswer: Decodable {
   let stopped: Bool
 }
 
+private struct CloudIphoneKeepAliveAnswer: Decodable {
+  let ok: Bool
+}
+
 private struct CloudIphoneScreenshotAnswer: Decodable {
   let artifactId: String?
 }
@@ -216,6 +220,26 @@ extension SyncService {
   /// The machine the chat runs on advertises the ADE Cloud iPhone.
   func supportsCloudIphone(sessionId: String) -> Bool {
     supportsChatRemoteAction("cloudPhone.status", sessionId: sessionId)
+  }
+
+  /// The machine the chat runs on advertises `cloudPhone.keepAlive`.
+  func supportsCloudIphoneKeepAlive(sessionId: String) -> Bool {
+    supportsChatRemoteAction("cloudPhone.keepAlive", sessionId: sessionId)
+  }
+
+  /// Resets the provider's idle clock without starting a phone. Returns false
+  /// when the phone had already stopped.
+  @discardableResult
+  func keepCloudIphoneAlive(sessionId: String) async throws -> Bool {
+    try decode(
+      try await sendCloudIphoneCommand(
+        "cloudPhone.keepAlive",
+        args: [:],
+        sessionId: sessionId,
+        timeoutNanoseconds: Self.cloudIphoneRequestTimeoutNanoseconds
+      ),
+      as: CloudIphoneKeepAliveAnswer.self
+    ).ok
   }
 
   /// The phone's state, the minutes left, and what agents can do with it.
