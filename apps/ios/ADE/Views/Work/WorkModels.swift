@@ -1065,6 +1065,16 @@ func ctoRuntimeProvider(for option: WorkModelOption) -> String {
   ctoRuntimeProvider(modelId: option.id, provider: option.provider)
 }
 
+/// The runtime a picker reported for its pick (`onSelect`), else the entry's own.
+func ctoRuntimeProvider(for option: WorkModelOption, picked runtime: String?) -> String {
+  nonEmptyTrimmed(runtime).map(providerFamilyKey) ?? ctoRuntimeProvider(for: option)
+}
+
+/// Whether the CTO can run on a catalog entry: its runtime takes a message mid-turn.
+func ctoCanRunOn(_ option: WorkModelOption) -> Bool {
+  providerSupportsLiveRedirect(ctoRuntimeProvider(for: option))
+}
+
 /// `ctoRuntimeProvider(for:)` for a saved pick (its id can be missing on an older one).
 func ctoRuntimeProvider(modelId: String?, provider: String) -> String {
   workResolveCliProvider(for: modelId ?? "", provider: provider) ?? providerFamilyKey(provider)

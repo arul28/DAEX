@@ -213,10 +213,22 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
    * read started before one is older than what the page shows, and is dropped.
    */
   const sessionWriteVersionRef = useRef(0);
-  const noteSessionWrite = () => {
+  const noteSessionWrite = useCallback(() => {
     sessionWriteVersionRef.current += 1;
-  };
-  const isCurrentCto = (key: string) => lastCacheKeyRef.current === key;
+  }, []);
+  const isCurrentCto = useCallback((key: string) => lastCacheKeyRef.current === key, []);
+  /**
+   * A session a write from this page answered for the CTO under `key`: cached
+   * for that key, shown only while the page still shows that CTO. False when
+   * the CTO moved home meanwhile.
+   */
+  const applyWrittenSession = useCallback((key: string, next: AgentChatSession): boolean => {
+    ctoPrimarySessions.set(key, next);
+    if (!isCurrentCto(key)) return false;
+    noteSessionWrite();
+    setSession(next);
+    return true;
+  }, [isCurrentCto, noteSessionWrite]);
 
   const [session, setSession] = useState<AgentChatSession | null>(() => ctoPrimarySessions.get(sessionCacheKey) ?? null);
   const [error, setError] = useState<string | null>(null);
@@ -330,21 +342,32 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
   // The session too: a chain saved from the composer, or a move down the
   // chain, since this page read it (the settings page's chain and its
   // "Change the main model?" check read it).
-  useEffect(() => {
-    if (!active) return;
-    void loadSummary();
-    if (!settingsOpen || !ctoPin || !window.ade?.cto || !ctoPrimarySessions.has(sessionCacheKey)) return;
-    const key = sessionCacheKey;
+  /**
+   * Reads the whole session again in the background. Dropped when the page
+   * moved to another CTO, or wrote the session, while the read ran.
+   */
+  const rereadSession = useCallback((key: string, pin: NonNullable<typeof ctoPin>) => {
+    const ctoApi = window.ade?.cto;
+    if (!ctoApi) return;
     const writeVersion = sessionWriteVersionRef.current;
-    void window.ade.cto.ensureSession({}, ctoPin)
+    void ctoApi.ensureSession({}, pin)
       .then((next) => {
         if (!isCurrentCto(key) || sessionWriteVersionRef.current !== writeVersion) return;
         ctoPrimarySessions.set(key, next);
         setSession(next);
       })
-      .catch(() => {});
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- isCurrentCto reads a ref; keyed on the pin's key
-  }, [active, ctoPin?.key, loadSummary, sessionCacheKey, settingsOpen]);
+      .catch((err: unknown) => {
+        console.warn("[cto] session re-read failed", err);
+      });
+  }, [isCurrentCto]);
+
+  useEffect(() => {
+    if (!active) return;
+    void loadSummary();
+    if (!settingsOpen || !ctoPin || !ctoPrimarySessions.has(sessionCacheKey)) return;
+    rereadSession(sessionCacheKey, ctoPin);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on the pin's key
+  }, [active, ctoPin?.key, loadSummary, rereadSession, sessionCacheKey, settingsOpen]);
 
   // The CTO keeps the person's clock: routines and "now" use this zone even
   // when it lives on a computer in another one (ADE Cloud runs on UTC). Written
@@ -427,13 +450,8 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
     if (!window.ade?.cto || !primaryLaneId || !ctoPin) return null;
     const key = sessionCacheKey;
     const next = await window.ade.cto.ensureSession({}, ctoPin);
-    ctoPrimarySessions.set(key, next);
-    if (!isCurrentCto(key)) return null;
-    noteSessionWrite();
-    setSession(next);
-    return next;
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- isCurrentCto reads a ref
-  }, [ctoPin, primaryLaneId, sessionCacheKey]);
+    return applyWrittenSession(key, next) ? next : null;
+  }, [applyWrittenSession, ctoPin, primaryLaneId, sessionCacheKey]);
 
   /**
    * Settings owns model selection for the CTO.
@@ -503,10 +521,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
           ...(contextTier ? { copilotContextTier: contextTier } : {}),
           ...(autoTier ? { copilotAutoTier: autoTier } : {}),
         }, ctoPin);
-        ctoPrimarySessions.set(key, updated);
-        if (!isCurrentCto(key)) return false;
-        noteSessionWrite();
-        setSession(updated);
+        if (!applyWrittenSession(key, updated)) return false;
       } else {
         await refreshSession();
         if (!isCurrentCto(key)) return false;
@@ -519,8 +534,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
     } finally {
       setSwitchingModel(false);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- isCurrentCto reads a ref
-  }, [ctoIdentity, ctoPin, currentFastMode, refreshSession, session, sessionCacheKey, switchingModel]);
+  }, [applyWrittenSession, ctoIdentity, ctoPin, currentFastMode, isCurrentCto, noteSessionWrite, refreshSession, session, sessionCacheKey, switchingModel]);
 
   /** The chain editor in settings saved: this page's copy of the CTO session shows it at once. */
   const handleFallbackChainSaved = useCallback((view: AgentChatFallbackChainView) => {
@@ -535,7 +549,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
       ctoPrimarySessions.set(sessionCacheKey, next);
       return next;
     });
-  }, [sessionCacheKey]);
+  }, [noteSessionWrite, sessionCacheKey]);
 
   /**
    * Settings read the chain live (before "Change the main model?"). A read is
@@ -556,17 +570,8 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
       });
       return;
     }
-    if (!window.ade?.cto || !ctoPin) return;
-    const writeVersion = sessionWriteVersionRef.current;
-    void window.ade.cto.ensureSession({}, ctoPin)
-      .then((next) => {
-        if (!isCurrentCto(key) || sessionWriteVersionRef.current !== writeVersion) return;
-        ctoPrimarySessions.set(key, next);
-        setSession(next);
-      })
-      .catch(() => {});
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- isCurrentCto reads a ref
-  }, [ctoPin, sessionCacheKey]);
+    if (ctoPin) rereadSession(key, ctoPin);
+  }, [ctoPin, rereadSession, sessionCacheKey]);
 
   /**
    * Which account runs the main model (null: the provider's default). Saved
@@ -595,8 +600,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
     } finally {
       setSwitchingModel(false);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- isCurrentCto reads a ref
-  }, [ctoIdentity, ctoPin, refreshSession, sessionCacheKey, switchingModel]);
+  }, [ctoIdentity, ctoPin, isCurrentCto, noteSessionWrite, refreshSession, sessionCacheKey, switchingModel]);
 
   /**
    * A Copilot setting of the main model (its context window, or Auto's Fusion
@@ -614,6 +618,8 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
     if (!current) return;
     // A home change mid-save must not write this home's answers onto the new one.
     const key = sessionCacheKey;
+    // A session read already in flight predates this change.
+    noteSessionWrite();
     setSwitchingModel(true);
     try {
       const saved = await window.ade.cto.updateIdentity({
@@ -632,13 +638,8 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
         : Boolean(session?.fallbackChainState?.origin);
       if (!isCurrentCto(key)) return;
       if (session?.provider === "copilot" && !onBackupNow && (session.modelId ?? current.modelId) === current.modelId) {
-        noteSessionWrite();
         const updated = await window.ade.agentChat.updateSession({ sessionId: session.id, ...change }, ctoPin);
-        ctoPrimarySessions.set(key, updated);
-        if (isCurrentCto(key)) {
-          noteSessionWrite();
-          setSession(updated);
-        }
+        applyWrittenSession(key, updated);
       }
     } catch (err) {
       // Settings cover the thread's error pane, so the failure is a toast.
@@ -653,8 +654,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
     } finally {
       setSwitchingModel(false);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- isCurrentCto reads a ref
-  }, [ctoIdentity, ctoPin, session, sessionCacheKey, switchingModel]);
+  }, [applyWrittenSession, ctoIdentity, ctoPin, isCurrentCto, noteSessionWrite, session, sessionCacheKey, switchingModel]);
 
   /** The welcome's pick: save the model, then let the avatar wake before the thread shows. */
   const handleWelcomePick = useCallback((modelId: string) => {
@@ -694,17 +694,13 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
         sessionId: targetSession.id,
         fastMode: enabled,
       }, ctoPin);
-      ctoPrimarySessions.set(key, updated);
-      if (!isCurrentCto(key)) return;
-      noteSessionWrite();
-      setSession(updated);
+      applyWrittenSession(key, updated);
     } catch (err) {
       if (isCurrentCto(key)) setError(err instanceof Error ? err.message : "Couldn't update Fast mode.");
     } finally {
       setSwitchingModel(false);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- isCurrentCto reads a ref
-  }, [ctoPin, refreshSession, session, sessionCacheKey, switchingModel]);
+  }, [applyWrittenSession, ctoPin, isCurrentCto, noteSessionWrite, refreshSession, session, sessionCacheKey, switchingModel]);
 
   // Behind the new-chat page (`warm`) the chat only gets read: opening a
   // session, or even the identity, writes on its machine and can start work.

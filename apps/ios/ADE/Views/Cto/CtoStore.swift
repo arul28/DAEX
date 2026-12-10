@@ -905,9 +905,10 @@ final class CtoStore: ObservableObject {
     guard let sync else { return .failed("Not connected") }
     do {
       let generation = homeGeneration
+      let home = sync.ctoHomeMachineKey
       let written = try await sync.writeCtoSkill(name: name, text: text, baseHash: baseHash)
       // The old home's answer never lands on the store bound to the new one.
-      guard generation == homeGeneration else { return .failed("The CTO moved; reopen the skill") }
+      guard stillHome(generation, home) else { return .failed("The CTO moved; reopen the skill") }
       memory = written.memory
       writtenSkills[name] = written.skill
       return .saved
@@ -946,9 +947,6 @@ final class CtoStore: ObservableObject {
     return value.isEmpty ? "CTO" : value
   }
 
-  /// The CTO's home as sync knows it now (nil in a fixture).
-  var ctoHomeKeyNow: String? { sync?.ctoHomeMachineKey }
-
   /// An answer to a call started at `generation` on `home` is still this
   /// page's: neither the store's binding nor sync's home moved meanwhile.
   private func stillHome(_ generation: Int, _ home: String?) -> Bool {
@@ -979,8 +977,10 @@ final class CtoStore: ObservableObject {
     let home = sync.ctoHomeMachineKey
     do {
       let saved = try await sync.updateCtoIdentity(patch: patch)
-      // The old home's answer is not the new home's identity.
+      // The old home's answer is not the new home's identity, and the edit
+      // shown at once was saved only there.
       guard stillHome(generation, home) else {
+        if snapshot == optimistic { snapshot = before }
         errorText = "The CTO moved to another home while this saved. Check it there."
         ADEHaptics.error()
         return false
@@ -1041,7 +1041,7 @@ final class CtoStore: ObservableObject {
     let home = sync.ctoHomeMachineKey
     let session = try await sync.ensureCtoSession()
     // The CTO moved while this waited: the old home's chat is not this one's.
-    guard generation == homeGeneration, home == sync.ctoHomeMachineKey else { throw CancellationError() }
+    guard stillHome(generation, home) else { throw CancellationError() }
     ctoSession = session
     return session.sessionId
   }
@@ -1055,7 +1055,7 @@ final class CtoStore: ObservableObject {
     let home = sync.ctoHomeMachineKey
     let session = try await sync.ensureCtoSession()
     // The home can move by sync before this store rebinds: compare it too.
-    guard generation == homeGeneration, home == sync.ctoHomeMachineKey else { return nil }
+    guard stillHome(generation, home) else { return nil }
     ctoSession = session
     return session
   }

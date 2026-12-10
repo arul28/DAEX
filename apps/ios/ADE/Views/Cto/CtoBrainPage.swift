@@ -147,7 +147,7 @@ struct CtoBrainPage: View {
         isBusy: modelBusy,
         // By the runtime the model runs on (an OpenCode route of a Claude
         // model is OpenCode), as the host checks it.
-        modelFilter: { providerSupportsLiveRedirect(ctoRuntimeProvider(for: $0)) },
+        modelFilter: ctoCanRunOn,
         cloudCatalog: ctoFixtureModelCatalog(isFixture: store.isFixture),
         catalogMachine: ctoModelCatalogMachine(),
         onSelect: { option, reasoning, runtime, fastMode in
@@ -438,7 +438,7 @@ struct CtoBrainPage: View {
     // Fast is the thread's, not the preference's: on a backup it is not sent.
     // A pick that changes only Fast saves nothing (no "Saved" for a dropped
     // change); one that also changes the thinking level saves that.
-    let fastRejected = !store.isFixture && mainFastLocked
+    let fastRejected = mainFastLocked
       && workModelIdsEquivalent(option.id, previousMainId)
       && store.ctoSession.map { pick.fastMode != $0.effectiveFastMode } == true
     if fastRejected, reasoning == nonEmptyTrimmed(previous?.reasoningEffort) {
@@ -447,8 +447,8 @@ struct CtoBrainPage: View {
       return
     }
 
-    // Both writes go to one home: a move while the first runs stops the second.
-    let home = store.ctoHomeKeyNow
+    // Refused, too, when the CTO moved home while it saved: the chat update
+    // below then never goes to another home than the preference.
     guard await store.updateIdentity(patch, announcesSaved: false) else { return }
     if store.isFixture {
       applyFixtureMainPick(option, previousMainId: previousMainId)
@@ -457,13 +457,9 @@ struct CtoBrainPage: View {
       return
     }
     guard let sync = SyncService.shared else { return }
-    guard store.ctoHomeKeyNow == home else {
-      store.errorText = "The CTO moved to another home while this saved. Pick the model again there."
-      ADEHaptics.error()
-      return
-    }
-    // Set while the chat switch runs: a failure there leaves the preference saved.
-    var switchingChat = false
+    // True until the chat is switched (or found and left on its backup): a
+    // failure before then leaves only the preference saved.
+    var switchingChat = true
     do {
       let session: AgentChatSessionSummary
       if let existing = store.ctoSession {
@@ -478,7 +474,6 @@ struct CtoBrainPage: View {
       if !keepsChainStep {
         let sameModel = workModelIdsEquivalent(option.id, session.modelId)
         let nextReasoning = reasoning ?? ""
-        switchingChat = true
         _ = try await sync.updateChatSession(
           sessionId: session.sessionId,
           modelId: option.id,
@@ -486,8 +481,8 @@ struct CtoBrainPage: View {
           reasoningEffort: sameModel && nextReasoning != (session.reasoningEffort ?? "") ? nextReasoning : nil,
           codexFastMode: pick.fastMode == session.effectiveFastMode ? nil : pick.fastMode
         )
-        switchingChat = false
       }
+      switchingChat = false
       try await store.ensureCurrentCtoSession()
       await store.reloadIdentity()
       // A model change removes the chain, a move to its backup clears the return: read it again.
@@ -600,7 +595,7 @@ struct CtoMainModelPick {
 
   init(option: WorkModelOption, runtime: String?, reasoning: String?, fastMode: Bool) {
     self.option = option
-    self.runtime = nonEmptyTrimmed(runtime).map(providerFamilyKey) ?? ctoRuntimeProvider(for: option)
+    self.runtime = ctoRuntimeProvider(for: option, picked: runtime)
     self.reasoning = reasoning
     self.fastMode = fastMode
   }

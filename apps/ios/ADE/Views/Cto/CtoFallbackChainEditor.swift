@@ -387,8 +387,7 @@ struct CtoFallbackChainEditor: View {
               return
             }
             let effort = nonEmptyTrimmed(reasoning)
-            let stepProvider = nonEmptyTrimmed(runtime).map(providerFamilyKey) ?? ctoRuntimeProvider(for: option)
-            var step = AgentChatFallbackStep(modelId: option.id, provider: stepProvider, reasoningEffort: effort)
+            var step = AgentChatFallbackStep(modelId: option.id, provider: ctoRuntimeProvider(for: option, picked: runtime), reasoningEffort: effort)
             // The CTO's own model goes in on another account (the row's menu changes it).
             if workModelIdsEquivalent(option.id, topModelId), let account = ownModelOnOtherAccount(option) {
               step.account = .account(instanceId: account.id)
@@ -569,7 +568,7 @@ struct CtoFallbackChainEditor: View {
       }
       // Also with one usable account that is not the default: with the default
       // signed out, it is the only account this backup can run on.
-      if takesAccount && (usable.count >= 2 || step.account != nil || usable.contains { !$0.isDefault }) {
+      if takesAccount && (step.account != nil || usable.contains { !$0.isDefault }) {
         ADEMenu {
           if !defaultIsOwn {
             accountButton(row: row, rule: nil, title: "Default account", checked: step.account == nil, takenBy: takenBy(nil))

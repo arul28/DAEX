@@ -13912,7 +13912,7 @@ export type CtoAccountCopyHooks = {
   applyCarriedRoutines: () => Promise<void>;
   save: (reason: string) => Promise<void>;
   /** Whether this machine's copy of the account names it the CTO's home, read now with no sync. */
-  homeIsHereNow?: () => boolean;
+  homeIsHereNow: () => boolean;
   /** Why no CTO chat may start here (it lives in another folder of this repository), or null. */
   noNewChatReason?: () => string | null;
 };
@@ -104509,10 +104509,16 @@ ${schedule.prompt}`
       // chain saved here would never reach the new home. Refused before the
       // write, read the way the copy's save reads it (synchronously, so no
       // copy runs between this check and the write).
-      if (ctoHooks?.homeIsHereNow && !ctoHooks.homeIsHereNow()) {
+      if (ctoHooks && !ctoHooks.homeIsHereNow()) {
         const name = scoutServicesForSessionId(sessionId).state?.getIdentity().name?.trim() || "The CTO";
-        throw new AdeExpectedError(`${name} lives on another computer now. Change its fallback chain there.`, "user");
+        throw new AdeExpectedError(
+          `${name} lives on another computer now, or this computer has not heard of a move here yet. Change its fallback chain there, or try again in a moment.`,
+          "user",
+        );
       }
+      // A chain a home move left waiting is taken first: the copy save below
+      // would take it after this save and put it over the person's chain.
+      if (ctoHooks) adoptCtoFallbackChain(ensureManagedSession(sessionId));
       const view = chatFallbackChains.set(fallbackArgs);
       // The account copy carries the chain to the next home: written now, so
       // a move right after this save does not leave it behind.

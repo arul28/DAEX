@@ -485,16 +485,18 @@ export function FallbackChainEditor({ sessionId, pin, api, chatTitle, onClose, o
                 // left with fewer than two usable accounts (one signed out) still shows.
                 // So does one usable account that is not the default: with the
                 // default signed out, it is the only account the step can run on.
-                const showAccounts = providerAccounts.length >= 2
-                  || providerAccounts.some((instance) => !instance.isDefault)
+                const showAccounts = providerAccounts.some((instance) => !instance.isDefault)
                   || step.account != null
                   || missingEmail != null;
-                // The host refuses a step that repeats another's model and account
-                // rule: such a choice shows greyed, naming the backup that has it.
+                // The host refuses a step that repeats another's model (by its
+                // resolved id, as the host keys it) and account rule: such a
+                // choice shows greyed, naming the backup that has it.
+                const stepModelKey = (modelId: string) => resolveModelDescriptorWithRuntimeCatalog(modelId, pinKey)?.id ?? modelId;
                 const ruleTakenBy = (value: string): number | null => {
                   if (value === accountRuleValue(step.account)) return null;
+                  const own = stepModelKey(step.modelId);
                   const other = steps.findIndex((candidate) => candidate.key !== step.key
-                    && candidate.modelId === step.modelId
+                    && stepModelKey(candidate.modelId) === own
                     && accountRuleValue(candidate.account) === value);
                   return other >= 0 ? other + 1 : null;
                 };
