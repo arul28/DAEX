@@ -38,7 +38,7 @@ describe("scout wake chain", () => {
     expect(createScoutWakeChain({ db }).depth("scout-a")).toBe(1);
   });
 
-  it("still counts a new thread when the store is full of paused ones", () => {
+  it("never lifts a pause to make room: a store full of paused threads refuses a new one", () => {
     const db = memoryKv();
     // Depth 2: two wakes pause a thread. Fill the store past its 500-thread cap.
     const chain = createScoutWakeChain({ db, maxDepth: 2 });
@@ -46,12 +46,15 @@ describe("scout wake chain", () => {
       chain.admit(`old-${index}`);
       chain.admit(`old-${index}`);
     }
-    // A new thread's first wake is kept, not dropped to make room...
+    // Every stored pause holds, the oldest included, across a restart too.
+    expect(chain.paused("old-0")).toBe(true);
+    expect(createScoutWakeChain({ db, maxDepth: 2 }).paused("old-0")).toBe(true);
+    // A new thread is refused (fails closed) rather than counted from zero.
+    expect(chain.admit("new")).toBe(false);
+    expect(chain.depth("new")).toBe(0);
+    // A deleted chat's count leaves (`reset`), and the new thread is counted.
+    chain.reset("old-0");
     expect(chain.admit("new")).toBe(true);
     expect(chain.depth("new")).toBe(1);
-    // ...so it pauses at its depth like any other, across a restart too.
-    expect(chain.admit("new")).toBe(true);
-    expect(chain.admit("new")).toBe(false);
-    expect(createScoutWakeChain({ db, maxDepth: 2 }).paused("new")).toBe(true);
   });
 });

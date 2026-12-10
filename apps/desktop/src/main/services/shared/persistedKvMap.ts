@@ -8,13 +8,16 @@ export type JsonKv = {
  * A bounded map of id to value, kept under one kv key so an app restart or
  * auto-update keeps it. Read once at creation, written on every change.
  * Insertion-ordered: `set` makes an id the newest, and past `max` the oldest
- * go first (the oldest `evictable` ones first, when given), never the entry
- * just set. Without a store it is memory only.
+ * go first. With `evictable`, only evictable entries go, and a map full of
+ * the others refuses new ids. Without a store it is memory only.
  */
 export type PersistedKvMap<V> = {
   get: (id: string) => V | undefined;
-  /** Stores `value` as the newest entry for `id`. */
-  set: (id: string, value: V) => void;
+  /**
+   * Stores `value` as the newest entry for `id`. False (nothing stored) for a
+   * new id when the map is full of entries that must stay (`evictable`).
+   */
+  set: (id: string, value: V) => boolean;
   /** Forgets `id`; true when it was there. */
   delete: (id: string) => boolean;
   /** Writes the map after a caller changed a stored value in place. */
@@ -27,14 +30,17 @@ export function createPersistedKvMap<V>(args: {
   max: number;
   /** A stored value, or null to drop it. */
   parse: (raw: unknown) => V | null;
-  /** False for entries that must outlive newer ones when the map is full. */
+  /**
+   * False for entries that must outlive newer ones: they are never evicted to
+   * make room, and a full map of them refuses new ids instead.
+   */
   evictable?: (value: V) => boolean;
   onError?: (operation: "read" | "write", error: unknown) => void;
 }): PersistedKvMap<V> {
   const { db, key, max } = args;
   const byId = new Map<string, V>();
 
-  /** Never drops `keepId`, the entry just written: a full map must not swallow it. */
+  /** Never drops `keepId`, the entry just written. */
   const evict = (keepId?: string): void => {
     if (byId.size <= max) return;
     if (args.evictable) {
@@ -42,13 +48,21 @@ export function createPersistedKvMap<V>(args: {
         if (byId.size <= max) return;
         if (id !== keepId && args.evictable(value)) byId.delete(id);
       }
+      // Only must-keep entries left: `set` refuses new ids, so this is a
+      // stored map over a lowered `max` at load; it stays as stored.
+      return;
     }
-    // Still over with only entries that should stay: the oldest of them go
-    // (most likely from deleted chats), still never the one just written.
     for (const id of byId.keys()) {
       if (byId.size <= max) return;
       if (id !== keepId) byId.delete(id);
     }
+  };
+  const fullOfKeepers = (id: string): boolean => {
+    if (!args.evictable || byId.has(id) || byId.size < max) return false;
+    for (const [other, value] of byId) {
+      if (other !== id && args.evictable(value)) return false;
+    }
+    return true;
   };
 
   try {
@@ -76,10 +90,12 @@ export function createPersistedKvMap<V>(args: {
   return {
     get: (id) => byId.get(id),
     set: (id, value) => {
+      if (fullOfKeepers(id)) return false;
       byId.delete(id);
       byId.set(id, value);
       evict(id);
       save();
+      return true;
     },
     delete: (id) => {
       if (!byId.delete(id)) return false;

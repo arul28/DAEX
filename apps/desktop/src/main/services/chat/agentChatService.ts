@@ -95373,6 +95373,8 @@ export function createAgentChatService(args: {
       throw new Error("Chat session id is required.");
     }
     warmIdleCompaction.clear(trimmedSessionId);
+    // A deleted chat's wake-chain count goes with it, so it never fills the store.
+    scoutWakeChain.reset(trimmedSessionId);
     // A turn shown before its process answered ends with this chat: mark it
     // stopped so an in-flight start sends nothing, and leave the record for
     // that start's settle to remove. Removing it here would turn the Stop into

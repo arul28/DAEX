@@ -12,7 +12,7 @@ export const MAX_UNATTENDED_SCOUT_WAKES = 30;
 
 /** kv key of the per-thread counts, so a restart or update keeps them. */
 export const SCOUT_WAKE_CHAIN_KV_KEY = "cto:wake-chain:v1";
-/** Threads kept; the least recently woken go first, paused threads last. */
+/** Threads kept; the least recently woken go first, and paused threads never go. */
 const MAX_TRACKED_THREADS = 500;
 
 type ChainEntry = { depth: number; noticed: boolean; at: number };
@@ -24,7 +24,8 @@ export type ScoutWakeChain = {
   paused: (sessionId: string) => boolean;
   /**
    * One automatic wake is about to start a turn. False (and nothing counted)
-   * when the thread is already paused.
+   * when the thread is already paused, or is new while the store is full of
+   * paused threads.
    */
   admit: (sessionId: string) => boolean;
   /** True the first time it is asked for a pause, so the notice is written once. */
@@ -69,8 +70,9 @@ export function createScoutWakeChain(args: {
     admit: (sessionId) => {
       if (paused(sessionId)) return false;
       const previous = entries.get(sessionId);
-      entries.set(sessionId, { depth: (previous?.depth ?? 0) + 1, noticed: false, at: now() });
-      return true;
+      // A store full of paused threads refuses a new one rather than lift an
+      // old pause to make room (deleted chats are pruned, `reset`).
+      return entries.set(sessionId, { depth: (previous?.depth ?? 0) + 1, noticed: false, at: now() });
     },
     claimPauseNotice: (sessionId) => {
       const entry = entries.get(sessionId);

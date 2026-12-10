@@ -582,7 +582,8 @@ one-shot wake-ups and other crons: they stay scheduled and go out after the
 person replies, never "Not delivered". Follow news waits the same way, and its
 wake slot is given back. DAEX's own upkeep wake (provider schedule cleanup)
 neither counts nor waits. A paused thread is never dropped from the kv for
-newer ones. The hourly child-report wake count (`cto:child-report-wakes:v1`)
+newer ones: with the store full of paused threads (500), a new thread's
+automatic wake is refused instead, and deleting a chat removes its count. The hourly child-report wake count (`cto:child-report-wakes:v1`)
 is kept in the kv too.
 - **This machine only**: the hub holds this machine's events. Reading another
   machine's would need a forwarded read on a schedule (the one `events_poll`
