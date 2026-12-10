@@ -348,6 +348,18 @@ export function WebClientRoot({
   // `applyAccountPrivacy` is declared.
   useEffect(() => accountClient.onMachinesChanged(() => setAccount(accountClient.getSnapshot())), [accountClient]);
   useEffect(() => accountClient.onProfileChanged?.(() => setAccount(accountClient.getSnapshot())), [accountClient]);
+  useEffect(() => accountClient.onSessionCleared(() => {
+    // Only reset/rotate when leaving a signed-in session (sign-out, expiry, or
+    // account switch). Initial anonymous -> signed-in bootstrap also clears
+    // caches and must preserve pre-sign-in anonymous IDs for `$identify` stitching.
+    if (browserAccountIsSignedIn(accountRef.current.state)) {
+      resetWebClientAnalyticsIdentity();
+    }
+  }), [accountClient]);
+  useEffect(() => {
+    const signedInUserId = browserAccountIsSignedIn(account.state) ? account.userId : null;
+    if (signedInUserId) void identifyWebClientAccount(signedInUserId);
+  }, [account.state, account.userId]);
   // Every surface's "Updating <machine>…" follows the directory's install
   // announcements from this list too (a machine updated from the phone).
   // Loaded after the first screen: the module brings the account and machine

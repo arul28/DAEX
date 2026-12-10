@@ -9,7 +9,7 @@ import { installScrollingIndicator } from "../lib/scrollingIndicator";
 import { installAnimationPhaseAlignment } from "../lib/animationPhaseAlignment";
 import { isAdeUnavailableError } from "../lib/adeAvailability";
 import { installStaleChunkReload, reloadForStaleChunk } from "../lib/staleChunkReload";
-import { rememberSignupSourceFromUrl, webAnalyticsAllowed } from "./preConnectAnalytics";
+import { rememberSignupSourceFromUrl } from "./preConnectAnalytics";
 
 // Mark web-client mode before any renderer module loads, so desktop-only chrome
 // (extra tabs, onboarding tour, native window controls, updater) hides cleanly.
@@ -80,11 +80,11 @@ createRoot(document.getElementById("root") as HTMLElement).render(
 );
 
 // Error tracking and privacy-masked session replay after the first paint, as their own chunks.
+// `startSessionReplay` always installs consent/identity listeners while `getWebClientReplayConfig`
+// prevents loading `posthog-js` or recording until analytics is enabled and human-verified.
 const startDeferredTelemetry = () => {
   void import("./sentry").then((module) => module.initWebClientSentry()).catch(() => undefined);
-  if (webAnalyticsAllowed()) {
-    void import("../lib/sessionReplay").then((module) => module.startSessionReplay()).catch(() => undefined);
-  }
+  void import("../lib/sessionReplay").then((module) => module.startSessionReplay()).catch(() => undefined);
 };
 if ("requestIdleCallback" in window) window.requestIdleCallback(startDeferredTelemetry, { timeout: 3_000 });
 else setTimeout(startDeferredTelemetry, 1_000);

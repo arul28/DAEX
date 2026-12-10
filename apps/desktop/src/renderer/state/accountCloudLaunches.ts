@@ -248,6 +248,7 @@ async function readInProgress(): Promise<boolean> {
         // with files back to `draft`: that start ended, so its error and Retry.
         if (entry.answerLost && !entry.record && record.state === "draft") {
           changed = true;
+          captureCloudComputerCreate({ outcome: "failed", reason: "unavailable" });
           patchEntry(entry.launchId, { startError: entry.answerLost, answerLost: null });
           continue;
         }
@@ -255,6 +256,9 @@ async function readInProgress(): Promise<boolean> {
         const current = snapshot.entries.find((candidate) => candidate.launchId === entry.launchId);
         if (current?.record === entry.record && !startsInFlight.has(entry.launchId) && signatureOf(record) !== signatureOf(entry.record)) {
           changed = true;
+          if (entry.startedHere && record.state === "failed" && entry.record?.state !== "failed") {
+            captureCloudComputerCreate({ outcome: "failed", reason: "start_failed" });
+          }
           patchEntry(entry.launchId, { record, answerLost: null });
         }
       }
@@ -274,6 +278,7 @@ async function readInProgress(): Promise<boolean> {
       // A start whose answer was lost and that the server doesn't have never landed: its error and Retry.
       if (read === "status" && entry.answerLost && !entry.record && statusOf(error) === 404) {
         changed = true;
+        captureCloudComputerCreate({ outcome: "failed", reason: "network" });
         patchEntry(entry.launchId, { startError: entry.answerLost, answerLost: null });
         continue;
       }
@@ -514,7 +519,6 @@ async function runStart(launchId: string, request: CloudLaunchStartRequest, retr
     patchEntry(launchId, { record, startError: null, answerLost: null });
   } catch (error) {
     startsInFlight.delete(launchId);
-    captureCloudComputerCreate({ outcome: "failed", ...classifyCloudCreateFailure(error) });
     const message = error instanceof Error ? error.message : String(error);
     // No answer, or a server error (a tab that went away, a gateway timeout): the
     // server may have kept the start and makes the computer without this tab.
@@ -523,6 +527,7 @@ async function runStart(launchId: string, request: CloudLaunchStartRequest, retr
     if (status !== null && (status === 0 || status >= 500)) {
       patchEntry(launchId, { answerLost: message, startError: null });
     } else {
+      captureCloudComputerCreate({ outcome: "failed", ...classifyCloudCreateFailure(error) });
       patchEntry(launchId, { startError: message, answerLost: null });
     }
   }

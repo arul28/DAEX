@@ -267,10 +267,15 @@ export function peekFreePlanGithubHoldFlow(): FreePlanGithubHoldFlow | null {
   return readFreePlanGithubHoldFlow();
 }
 
-/** Settles an active free-plan hold GitHub connect as returned or failed. No-op outside the hold flow. */
-export function settleFreePlanGithubHold(outcome: "returned" | "failed", reason?: string | null): void {
+/** Settles an active free-plan hold GitHub connect as returned or failed. No-op outside the hold flow or if superseded. */
+export function settleFreePlanGithubHold(
+  outcome: "returned" | "failed",
+  reason?: string | null,
+  expectedSignInId?: string | null,
+): void {
   const active = readFreePlanGithubHoldFlow();
   if (!active) return;
+  if (expectedSignInId && active.signInId !== expectedSignInId) return;
   writeFreePlanGithubHoldFlow(null);
   const safeReason = outcome === "failed" ? normalizeFailureReason(reason) ?? "other" : undefined;
   emitActivationFeature({
