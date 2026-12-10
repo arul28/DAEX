@@ -19,7 +19,10 @@ import { DAEX_UI_ORIGIN_MIGRATE_URL } from "./daexUiProtocol";
 
 export const ORIGIN_MIGRATION_MARKER_FILENAME = "daex-ui-origin-migrated.json";
 export const ORIGIN_MIGRATION_ATTEMPTS_FILENAME = "daex-ui-origin-migration-attempts.json";
+/** Per-phase inactivity/stall timeout before aborting a hung hidden migration window. */
 export const DEFAULT_ORIGIN_MIGRATION_TIMEOUT_MS = 15_000;
+/** Hard wall-clock cap for actively streaming large profiles (scales on retry). */
+export const DEFAULT_ORIGIN_MIGRATION_MAX_TOTAL_MS = 60_000;
 export const MAX_ORIGIN_MIGRATION_ATTEMPTS = 3;
 
 let activeOriginMigrationCount = 0;
@@ -245,6 +248,7 @@ export type LegacyOriginTransferRunner = (args: {
   targetPageUrl: string;
   preloadPath: string;
   timeoutMs: number;
+  maxTotalMs?: number;
   logger?: Pick<Logger, "info" | "warn">;
 }) => Promise<LegacyOriginTransferStats>;
 
@@ -314,11 +318,13 @@ export async function executeElectronOriginStorageTransfer(args: {
   targetPageUrl: string;
   preloadPath: string;
   timeoutMs: number;
+  maxTotalMs?: number;
   logger?: Pick<Logger, "info" | "warn">;
 }): Promise<LegacyOriginTransferStats> {
   const runId = crypto.randomBytes(16).toString("hex");
   const channels = originMigrateChannels(runId);
-  const deadlineMs = Date.now() + args.timeoutMs;
+  const maxTotalMs = Math.max(args.timeoutMs * 2, args.maxTotalMs ?? DEFAULT_ORIGIN_MIGRATION_MAX_TOTAL_MS);
+  const hardDeadlineMs = Date.now() + maxTotalMs;
 
   let localStorageEntries: Array<[string, string]> = [];
   const databases: SerializedIdbDatabaseMeta[] = [];
@@ -328,6 +334,7 @@ export async function executeElectronOriginStorageTransfer(args: {
   let activeWindow: BrowserWindow | null = null;
   let activeWebContentsId: number | null = null;
   let activeReject: ((error: Error) => void) | null = null;
+  let activeTouchProgress: (() => void) | null = null;
   let exportResolve: ((stats: LegacyOriginTransferStats) => void) | null = null;
   let importResolve: ((stats: LegacyOriginTransferStats) => void) | null = null;
 
@@ -347,6 +354,7 @@ export async function executeElectronOriginStorageTransfer(args: {
     registeredChannels.push(channel);
     ipcMain.handle(channel, (event, payload) => {
       assertAuthorizedSender(event);
+      activeTouchProgress?.();
       return handler(event, payload);
     });
   };
@@ -357,25 +365,52 @@ export async function executeElectronOriginStorageTransfer(args: {
     url: string,
     setupPromise: Promise<T>,
   ): Promise<T> => {
-    const remainingMs = deadlineMs - Date.now();
-    if (remainingMs <= 0) {
-      return Promise.reject(new OriginMigrationTimeoutError(args.timeoutMs));
+    const initialHardRemainingMs = hardDeadlineMs - Date.now();
+    if (initialHardRemainingMs <= 0) {
+      return Promise.reject(new OriginMigrationTimeoutError(maxTotalMs));
     }
     return new Promise<T>((resolve, reject) => {
       let settled = false;
+      let inactivityTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const clearTimers = (): void => {
+        if (inactivityTimer !== null) {
+          clearTimeout(inactivityTimer);
+          inactivityTimer = null;
+        }
+        clearTimeout(hardCapTimer);
+      };
+
       const finish = (fn: () => void): void => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
+        clearTimers();
         activeReject = null;
+        activeTouchProgress = null;
         fn();
       };
 
-      activeReject = (error: Error) => finish(() => reject(error));
+      const resetInactivityTimer = (): void => {
+        if (settled) return;
+        if (inactivityTimer !== null) clearTimeout(inactivityTimer);
+        const remainingHardMs = hardDeadlineMs - Date.now();
+        if (remainingHardMs <= 0) {
+          finish(() => reject(new OriginMigrationTimeoutError(maxTotalMs)));
+          return;
+        }
+        const waitMs = Math.min(args.timeoutMs, remainingHardMs);
+        inactivityTimer = setTimeout(() => {
+          finish(() => reject(new OriginMigrationTimeoutError(args.timeoutMs)));
+        }, waitMs);
+      };
 
-      const timer = setTimeout(() => {
-        finish(() => reject(new OriginMigrationTimeoutError(args.timeoutMs)));
-      }, remainingMs);
+      activeReject = (error: Error) => finish(() => reject(error));
+      activeTouchProgress = resetInactivityTimer;
+
+      const hardCapTimer = setTimeout(() => {
+        finish(() => reject(new OriginMigrationTimeoutError(maxTotalMs)));
+      }, initialHardRemainingMs);
+      resetInactivityTimer();
 
       win.webContents.once("render-process-gone", (_event, details) => {
         finish(() => reject(new Error(`Origin migration ${phaseName} renderer gone (${details.reason})`)));
@@ -633,13 +668,20 @@ export async function runLegacyOriginMigration(
   const legacyPageUrl = pathToFileURL(legacyPagePath).toString();
   const transferRunner = options.transferRunner ?? executeElectronOriginStorageTransfer;
 
+  // Scale both stall and hard-total budgets on retry attempts so large profiles
+  // with many scene Blobs or held attachments succeed instead of timing out repeatedly.
+  const retryScale = previousAttempts && previousAttempts.attempts > 0 ? 2 : 1;
+  const effectiveTimeoutMs = timeoutMs * retryScale;
+  const effectiveMaxTotalMs = Math.max(effectiveTimeoutMs * 2, DEFAULT_ORIGIN_MIGRATION_MAX_TOTAL_MS * retryScale);
+
   activeOriginMigrationCount += 1;
   try {
     const stats = await transferRunner({
       legacyPageUrl,
       targetPageUrl: DAEX_UI_ORIGIN_MIGRATE_URL,
       preloadPath: options.preloadPath,
-      timeoutMs,
+      timeoutMs: effectiveTimeoutMs,
+      maxTotalMs: effectiveMaxTotalMs,
       logger: options.logger,
     });
 
