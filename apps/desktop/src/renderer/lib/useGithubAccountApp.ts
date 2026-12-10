@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useSyncExternalStore } from "react";
 import type { GitHubAccountAppAccountStatus } from "../../shared/types";
 import { registerAccountOwnedCache } from "../state/accountOwnedCaches";
+import { refreshCloudAccount } from "../state/cloudAccountStore";
+import { clearGithubCloudConnectIntent, hasGithubCloudConnectIntent, setGithubCloudReady } from "./githubCloudReturn";
+import { showToast } from "../components/app/toast/toastStore";
 import { BRAND } from "../../shared/brand";
 
 /**
@@ -181,6 +184,16 @@ function schedulePoll(signInId: string, until: number, onDone: () => void): void
       const generation = store.generation;
       await refreshGithubAccountApp();
       if (store.generation !== generation) return;
+      refreshCloudAccount();
+      if (hasGithubCloudConnectIntent()) {
+        clearGithubCloudConnectIntent();
+        setGithubCloudReady(true);
+        showToast({
+          tone: "success",
+          title: "GitHub connected — your free cloud computer is ready",
+          message: `Open any project to start your free ${BRAND.CLOUD_NAME} computer.`,
+        });
+      }
       onDone();
       return;
     }
@@ -206,24 +219,25 @@ function schedulePoll(signInId: string, until: number, onDone: () => void): void
   }, SIGN_IN_POLL_MS);
 }
 
-/** Opens GitHub's sign-in in the browser and follows it until it ends. */
-export async function startGithubAccountAppSignIn(onDone: () => void): Promise<void> {
+/** Opens GitHub's sign-in in the browser and follows it until it ends. Returns whether sign-in started. */
+export async function startGithubAccountAppSignIn(onDone: () => void): Promise<boolean> {
   const api = accountAppApi();
-  if (!api || store.phase.kind === "starting" || store.phase.kind === "waiting") return;
+  if (!api || store.phase.kind === "starting" || store.phase.kind === "waiting") return false;
   const generation = store.generation;
   setPhase({ kind: "starting" });
   const result = await api.start().catch(() => ({ ok: false as const, error: "unavailable", message: null }));
-  if (store.generation !== generation) return;
+  if (store.generation !== generation) return false;
   if (!result.ok) {
     const reason = result.error === "unsupported" || result.error === "signed_out" || result.error === "rate_limited"
       ? result.error
       : "error";
     setPhase({ kind: "failed", reason, message: result.message });
-    return;
+    return false;
   }
   const until = Date.now() + SIGN_IN_MAX_MS;
   setPhase({ kind: "waiting", signInId: result.signInId, until });
   schedulePoll(result.signInId, until, onDone);
+  return true;
 }
 
 /** Stops following a sign-in (the person closed the browser tab and gave up). */

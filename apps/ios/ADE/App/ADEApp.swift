@@ -210,6 +210,7 @@ struct ADEApp: App {
           }
         }
         .onOpenURL { url in
+          if accountService.handleOAuthCallbackURL(url) { return }
           DeepLinkRouter.shared.handle(url)
         }
         .onContinueUserActivity(NSUserActivityTypeBrowsingWeb) { activity in

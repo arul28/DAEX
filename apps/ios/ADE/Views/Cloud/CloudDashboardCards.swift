@@ -34,7 +34,7 @@ struct CloudDashboardScreen: View {
     }
     // Pricing v3: the one ads switch, under the credits, because it changes every price below it.
     CloudAdsCard()
-    CloudNotices(store: store)
+    CloudNotices(store: store, onClose: onClose)
   }
 
   /// The computers, then the sizes and their prices.
@@ -625,10 +625,25 @@ struct CloudMiniMeter: View {
 /// failure (the desktop's `PlanNotices`, in its words).
 struct CloudNotices: View {
   @ObservedObject var store: CloudPaneStore
+  var onClose: (() -> Void)? = nil
   @ObservedObject private var github = GitHubAccountConnection.shared
 
   var body: some View {
     VStack(spacing: 8) {
+      if github.cloudLaunchReadyAfterConnect,
+         github.state.isConnected,
+         store.account.map({ cloudFreeGithubHoldLine($0) == nil }) ?? true {
+        ADESettingsNotice(
+          message: "GitHub connected — your free cloud computer is ready.",
+          tone: .ok,
+          actionTitle: "Start free cloud computer",
+          action: {
+            onClose?()
+            github.requestHubCloudLaunch()
+          },
+          dismiss: { github.dismissCloudLaunchReady() }
+        )
+      }
       if let account = store.account {
         if account.billing?.notice == "past_due" {
           ADESettingsNotice(message: "A payment didn't go through, so your plan follows the free plan's limits until it's paid.", tone: .crit)
@@ -642,7 +657,7 @@ struct CloudNotices: View {
               actionTitle: github.connecting ? "Connecting…" : "Connect GitHub"
             ) {
               Task { @MainActor in
-                await github.connect()
+                await github.connect(forCloudLaunch: true)
                 if github.state.isConnected { await store.refresh() }
               }
             }

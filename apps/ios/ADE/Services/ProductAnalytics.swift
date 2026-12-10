@@ -1201,6 +1201,14 @@ final class ProductAnalytics {
     errorCode: String? = nil,
     errorDetail: String? = nil
   ) {
+    // Never emit or spend daily budget on a failure without a known provider
+    // and reason (prevents spurious `provider=null, outcome=failure` events).
+    if outcome == .failed {
+      guard let provider, ADEAnalyticsSignInProvider(rawValue: provider) != nil,
+            let reason, ADEAnalyticsSignInFailureReason(rawValue: reason) != nil else {
+        return
+      }
+    }
     var properties: [String: Any] = ["outcome": outcome.rawValue]
     if let provider { properties["provider"] = provider }
     if let reason { properties["reason"] = reason }

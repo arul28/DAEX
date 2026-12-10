@@ -1,8 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
-import { GithubLogo, Laptop, Lock, X } from "@phosphor-icons/react";
+import { CheckCircle, Cloud, DownloadSimple, GithubLogo, Laptop, Lock, X } from "@phosphor-icons/react";
 import { SetupSteps, type SetupStep } from "./SetupSteps";
 import { githubSignInFailureDetail, startGithubAccountAppSignIn, useGithubAccountApp } from "../../lib/useGithubAccountApp";
+import { markGithubCloudConnectIntent, setGithubCloudReady, useGithubCloudReady } from "../../lib/githubCloudReturn";
 import { useAccountGithubRepositories } from "../../lib/useAccountGithubReads";
+import { useCloudAccount } from "../../state/cloudAccountStore";
+import { freePlanGithubHold } from "../settings/cloudDashboard/CloudFreeGithubNotice";
 import { useAccountProjectList } from "../../state/useRepositoryCopies";
 import { accountProjectListUserId } from "../../state/accountProjectListClient";
 import { useAccountCloudLaunches } from "../../state/accountCloudLaunches";
@@ -145,7 +148,10 @@ export function GetStartedCard({
           className="kit-btn kit-btn-primary"
           data-size="sm"
           disabled={connecting}
-          onClick={() => void startGithubAccountAppSignIn(() => void github.refresh())}
+          onClick={() => {
+            markGithubCloudConnectIntent();
+            void startGithubAccountAppSignIn(() => void github.refresh());
+          }}
         >
           <GithubLogo size={13} aria-hidden />
           {connecting ? "Waiting for GitHub…" : "Connect GitHub"}
@@ -198,6 +204,171 @@ export function GetStartedCard({
       <header className="kit-card-head">Get started with {BRAND.NAME}</header>
       <div className="kit-card-body" style={{ paddingTop: 4 }}>
         <SetupSteps steps={steps} label={`Get started with ${BRAND.NAME}`} />
+      </div>
+    </section>
+  );
+}
+
+/**
+ * Shown on Home immediately after a user connects GitHub to unlock their free
+ * cloud computer: confirms GitHub is linked and offers a 1-click primary CTA
+ * to launch their free Small cloud computer (or pick a repo and launch).
+ */
+export function GithubCloudReadyCard({
+  state,
+  onAddProject,
+}: {
+  state: ReturnType<typeof useGetStartedState>;
+  onAddProject: () => void;
+}) {
+  const ready = useGithubCloudReady();
+  const account = useCloudAccount(ready);
+  const hold = freePlanGithubHold(account);
+  const { projects, githubDone, projectDone } = state;
+  const repos = useAccountGithubRepositories(ready && githubDone && !projectDone);
+  const [addingRepo, setAddingRepo] = useState<string | null>(null);
+  const recentRepos = useMemo(() => repos.repositories.slice(0, 3), [repos.repositories]);
+
+  // Only show once GitHub is connected and no policy hold (too_new / used) blocks free credits.
+  if (!ready || !githubDone) return null;
+  if (hold && hold.reason !== "no_github" && hold.reason !== "checking") return null;
+
+  const firstProject = projects[0] ?? null;
+
+  const launchRepo = async (repo: { fullName: string; htmlUrl: string | null; owner: string; name: string }) => {
+    if (typeof window.ade?.project?.accountAdd !== "function") {
+      setGithubCloudReady(false);
+      onAddProject();
+      return;
+    }
+    setAddingRepo(repo.fullName);
+    try {
+      const { answer, accountChanged } = await addRepoToAccount(repo.htmlUrl ?? `https://github.com/${repo.owner}/${repo.name}`);
+      if (accountChanged) return;
+      if (!answer.ok) {
+        showToast({ tone: "error", title: `Couldn't add ${repo.name}`, message: answer.message });
+        return;
+      }
+      setGithubCloudReady(false);
+      openAddedAccountProject(answer.project);
+    } catch (error) {
+      showToast({ tone: "error", title: `Couldn't add ${repo.name}`, message: extractError(error) });
+    } finally {
+      setAddingRepo(null);
+    }
+  };
+
+  return (
+    <section
+      className="kit-card ade-get-started"
+      aria-label="GitHub connected — your free cloud computer is ready"
+      data-testid="ade-github-cloud-ready"
+    >
+      <div className="kit-card-body flex flex-col gap-3">
+        <div className="flex items-start gap-2.5">
+          <CheckCircle size={18} weight="fill" aria-hidden style={{ color: "var(--kit-ok, #22c55e)", flex: "none", marginTop: 1 }} />
+          <div className="min-w-0 flex-1">
+            <div className="text-[13.5px] font-semibold" style={{ color: "var(--kit-text-1)" }}>
+              GitHub connected — your free cloud computer is ready
+            </div>
+            <p className="m-0 mt-0.5 text-[12px]" style={{ color: "var(--kit-text-2)" }}>
+              {firstProject
+                ? `Open ${firstProject.name} to start a free Small ${BRAND.CLOUD_NAME} computer right away.`
+                : `Pick a repository below to launch your free Small ${BRAND.CLOUD_NAME} computer right away.`}
+            </p>
+          </div>
+          <button
+            type="button"
+            className="kit-icon-btn"
+            aria-label="Dismiss"
+            onClick={() => setGithubCloudReady(false)}
+          >
+            <X size={13} aria-hidden />
+          </button>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          {firstProject ? (
+            <button
+              type="button"
+              className="kit-btn kit-btn-primary"
+              data-size="sm"
+              data-testid="ade-github-cloud-ready-launch"
+              onClick={() => {
+                setGithubCloudReady(false);
+                openAccountProject(firstProject);
+              }}
+            >
+              <Cloud size={14} weight="fill" aria-hidden />
+              Start your free cloud computer
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="kit-btn kit-btn-primary"
+              data-size="sm"
+              data-testid="ade-github-cloud-ready-launch"
+              onClick={() => {
+                setGithubCloudReady(false);
+                onAddProject();
+              }}
+            >
+              <Cloud size={14} weight="fill" aria-hidden />
+              Start your free cloud computer
+            </button>
+          )}
+        </div>
+        {!firstProject && recentRepos.length > 0 ? (
+          <div className="ade-get-started-chips" aria-label="Quick-start repositories">
+            {recentRepos.map((repo) => (
+              <button
+                key={repo.fullName}
+                type="button"
+                className="ade-repo-chip"
+                disabled={addingRepo != null}
+                title={`Add and start ${repo.fullName} on ${BRAND.CLOUD_NAME}`}
+                onClick={() => void launchRepo(repo)}
+              >
+                {repo.private ? <Lock size={11} aria-hidden /> : <GithubLogo size={11} aria-hidden />}
+                <span>{addingRepo === repo.fullName ? `Opening ${repo.name}…` : repo.fullName}</span>
+              </button>
+            ))}
+          </div>
+        ) : null}
+      </div>
+    </section>
+  );
+}
+
+/**
+ * Equal, clean Desktop option on empty Web Home (`machines.length === 0`) so
+ * desktop visitors who landed on web can run locally with no cloud needed.
+ */
+export function DesktopDownloadCard() {
+  return (
+    <section
+      className="kit-card ade-get-started"
+      aria-label={`Or install ${BRAND.NAME} Desktop`}
+      data-testid="ade-desktop-download-card"
+    >
+      <div className="kit-card-body flex flex-wrap items-center gap-3">
+        <Laptop size={18} aria-hidden style={{ color: "var(--kit-text-2)", flex: "none" }} />
+        <div className="min-w-0 flex-1">
+          <div className="text-[13px] font-semibold" style={{ color: "var(--kit-text-1)" }}>
+            Or install {BRAND.NAME} Desktop
+          </div>
+          <div className="text-[12px]" style={{ color: "var(--kit-text-2)" }}>
+            Run locally on your own computer — no cloud needed.
+          </div>
+        </div>
+        <button
+          type="button"
+          className="kit-btn"
+          data-size="sm"
+          onClick={() => openExternalUrl(ADE_DOWNLOAD_PAGE_URL)}
+        >
+          <DownloadSimple size={13} aria-hidden />
+          Download {BRAND.NAME} Desktop
+        </button>
       </div>
     </section>
   );

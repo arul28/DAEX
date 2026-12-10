@@ -266,6 +266,17 @@ struct SettingsIntegrationsPage: View {
           symbol: "checkmark.circle",
           tint: .green
         )
+        if accountGitHub.cloudLaunchReadyAfterConnect {
+          ADESettingsNotice(
+            message: "GitHub connected — your free cloud computer is ready.",
+            tone: .ok,
+            actionTitle: "Start free cloud computer",
+            action: { accountGitHub.requestHubCloudLaunch() },
+            dismiss: { accountGitHub.dismissCloudLaunchReady() }
+          )
+          .padding(.horizontal, ADEKit.inset)
+          .padding(.vertical, 8)
+        }
       case .notConnected, .needsReauth:
         // The account's GitHub sign-in serves every cloud computer and phone directly.
         ADESettingsRow(

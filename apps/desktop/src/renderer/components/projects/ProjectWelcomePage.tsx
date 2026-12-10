@@ -68,7 +68,7 @@ import type {
 import "./ProjectWelcomePage.css";
 import { RECENT_PROJECTS_CHANGED_EVENT } from "../../lib/recentProjectsEvents";
 import { useDesktopFirstAccountTab, useHomeAccountProjects } from "./useHomeAccountProjects";
-import { GetStartedCard, InstallAdeChip, useGetStartedState } from "./GetStartedCard";
+import { DesktopDownloadCard, GetStartedCard, GithubCloudReadyCard, InstallAdeChip, useGetStartedState } from "./GetStartedCard";
 import { useHasOwnComputer, useOwnWebComputers } from "../../state/ownComputers";
 import { homeRowRecordScope, withHomeDisplayNames, type HomeWebComputer } from "./homeProjectRows";
 import { useProjectRecords } from "../../lib/useProjectRecords";
@@ -966,10 +966,14 @@ export function ProjectWelcomePage() {
           )}
         />
 
+        {!editingHome ? (
+          <GithubCloudReadyCard state={getStarted} onAddProject={() => setProjectBrowserOpen(true)} />
+        ) : null}
         {getStarted.show && !editingHome ? (
           <GetStartedCard state={getStarted} onAddProject={() => setProjectBrowserOpen(true)} />
         ) : null}
-        {webMode && !hasOwnComputer && getStarted.finished && !editingHome ? <InstallAdeChip /> : null}
+        {webMode && !hasOwnComputer && webMachines.length === 0 && !editingHome ? <DesktopDownloadCard /> : null}
+        {webMode && !hasOwnComputer && webMachines.length > 0 && getStarted.finished && !editingHome ? <InstallAdeChip /> : null}
         {/* Above the recents list, not inside it: "Chat without a project"
             reports its failures here too, and that button works with zero
             recents — where a banner scoped to the list rendered nothing. */}

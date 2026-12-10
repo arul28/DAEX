@@ -19,8 +19,8 @@ import { refreshCloudAccount, useCloudAccount } from "../../state/cloudAccountSt
 import {
   CloudFreeGithubHold,
   cloudFreeCreditsHoldActions,
+  connectGithubForCloud,
   freePlanGithubHold,
-  openGithubSettings,
   useCloudFreeUnlock,
 } from "../settings/cloudDashboard/CloudFreeGithubNotice";
 import { openUrlInAdeBrowser } from "../../lib/openExternal";
@@ -168,7 +168,7 @@ function CloudBoxOutOfHours({ error, onDismissError, onOpenSettings }: {
       actions={cloudFreeCreditsHoldActions(hold, {
         addCard: () => void addCard(),
         cardBusy: busy,
-        connectGithub: openGithubSettings,
+        connectGithub: () => connectGithubForCloud(),
         seePlans: () => onOpenSettings?.(),
         checkAgain: refreshCloudAccount,
       })}

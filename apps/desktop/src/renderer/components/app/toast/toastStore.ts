@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { forwardLogToSentry } from "../../../../shared/sentry/logBridge";
+import { recordStarPillRecentError } from "../../../lib/starPill";
 import type { NoticeTone } from "../../ui/notice/noticeTones";
 import type { ToastCardAction, ToastCardModel, ToastChip } from "../../ui/notice/ToastCard";
 
@@ -193,6 +194,7 @@ export function showToast(input: ToastInput): string {
   // only when it is plain text (a rendered node can hold anything).
   // `report: false` is an error the person fixes (a field left empty): not ADE's to hear about.
   if (input.report !== false && (input.tone === "error" || input.report)) {
+    if (input.tone === "error") recordStarPillRecentError();
     const group = input.report ? input.report.surface : toastGroupKey(input.title);
     // Toast text is UI copy plus an error message, but an error message can
     // quote what it failed on; a short prefix is enough to recognise it.

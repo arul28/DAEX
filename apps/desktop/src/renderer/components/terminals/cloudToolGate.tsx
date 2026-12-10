@@ -18,8 +18,8 @@ import { savedAgoLabel } from "../../lib/adeCloudAccountRead";
 import {
   CloudFreeGithubHold,
   cloudFreeCreditsHoldActions,
+  connectGithubForCloud,
   freePlanGithubHold,
-  openGithubSettings,
   useCloudFreeUnlock,
 } from "../settings/cloudDashboard/CloudFreeGithubNotice";
 import { effectiveRuntimeBinding } from "../../lib/chatMachineRouting";
@@ -707,7 +707,7 @@ export function CloudToolGate({
         actions={cloudFreeCreditsHoldActions(hold, {
           addCard: () => void addCard(),
           cardBusy,
-          connectGithub: openGithubSettings,
+          connectGithub: () => connectGithubForCloud(),
           seePlans: openCloudPlanSettings,
           checkAgain: refresh,
         })}

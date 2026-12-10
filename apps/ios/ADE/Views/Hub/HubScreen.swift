@@ -19,6 +19,8 @@ struct HubScreen: View {
   var syncService: SyncService { syncPublishes.service }
   @EnvironmentObject var machineFleet: MachineFleet
   @ObservedObject var bots = BotsStore.shared
+  @ObservedObject private var accountGitHub = GitHubAccountConnection.shared
+  @ObservedObject private var accountCloud = AccountCloudStore.shared
   // Every other machine's projects, lanes and chats folded into this one list
   // (one list of projects, chats from all machines inside).
   @State var fleetMerge = HubFleetMerge()
@@ -271,6 +273,18 @@ struct HubScreen: View {
     }
     .task(id: workSessionDeepLinkKey) {
       handleRequestedWorkSessionNavigation()
+    }
+    .onChange(of: accountGitHub.hubCloudLaunchTrigger) { _, _ in
+      launchFreeCloudFromHub()
+    }
+  }
+
+  private func launchFreeCloudFromHub() {
+    accountGitHub.dismissCloudLaunchReady()
+    if hubProjectPresentations.isEmpty && accountProjects.liveProjects.isEmpty {
+      addProjectSheetPresented = true
+    } else {
+      composerExpanded = true
     }
   }
 
@@ -667,6 +681,17 @@ struct HubScreen: View {
     // Inline at the top of the list so waking/failed cloud notices push the
     // Projects header and Select button down cleanly on both phone and wide
     // layouts without ever overlapping controls.
+    if accountGitHub.cloudLaunchReadyAfterConnect,
+       accountGitHub.state.isConnected,
+       accountCloud.account.map({ cloudFreeGithubHoldLine($0) == nil }) ?? true {
+      ADESettingsNotice(
+        message: "GitHub connected — your free cloud computer is ready.",
+        tone: .ok,
+        actionTitle: "Start free cloud computer",
+        action: { launchFreeCloudFromHub() },
+        dismiss: { accountGitHub.dismissCloudLaunchReady() }
+      )
+    }
     if let name = syncService.anyWakingCloudMachineName {
       CloudComputerWakeBanner(machineName: name, insetsFromEdges: false)
     } else if let failure = syncService.anyCloudWakeFailure {

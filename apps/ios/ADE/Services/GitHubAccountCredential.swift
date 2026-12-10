@@ -215,6 +215,14 @@ final class GitHubAccountConnection: ObservableObject {
   /// Bumps when the App's installations may have changed (the person came
   /// back from GitHub's install page): direct reads drop what they know.
   @Published private(set) var installationsRevision = 0
+  /// True right after GitHub finishes connecting to lift a free-plan cloud hold,
+  /// so the app can immediately confirm readiness and offer 1-tap cloud launch.
+  @Published private(set) var cloudLaunchReadyAfterConnect = false
+  /// Increments when the user taps "Start your free cloud computer" from Settings
+  /// or the Cloud sheet so Hub opens the composer / project picker automatically.
+  @Published private(set) var hubCloudLaunchTrigger = 0
+
+  private var pendingCloudLaunchIntent = false
 
   private var userId: String?
   private var record: GitHubAccountTokenRecord?
@@ -366,6 +374,8 @@ final class GitHubAccountConnection: ObservableObject {
     lastStatusAt = nil
     problem = nil
     state = .unknown
+    pendingCloudLaunchIntent = false
+    cloudLaunchReadyAfterConnect = false
     GitHubDirectClient.shared.clear()
   }
 
@@ -531,11 +541,27 @@ final class GitHubAccountConnection: ObservableObject {
 
   // MARK: Connect and disconnect
 
+  func dismissCloudLaunchReady() {
+    cloudLaunchReadyAfterConnect = false
+  }
+
+  /// Called from Settings / Cloud dashboard after GitHub connects to land the
+  /// user back on Hub with the cloud launch drawer / project picker ready.
+  func requestHubCloudLaunch() {
+    cloudLaunchReadyAfterConnect = false
+    SyncService.shared?.settingsPresented = false
+    hubCloudLaunchTrigger &+= 1
+  }
+
   /// Starts the GitHub sign-in in the web sheet and waits for its end.
-  func connect() async {
+  func connect(forCloudLaunch: Bool = false) async {
     guard !connecting else { return }
     connecting = true
     problem = nil
+    let hadFreePlanHold = AccountCloudStore.shared.account?.freePlan?.github?.state == "no_github"
+    if forCloudLaunch || hadFreePlanHold {
+      pendingCloudLaunchIntent = true
+    }
     defer { connecting = false }
     let requestedUserId = userId
     let authorizeURL: URL
@@ -607,10 +633,23 @@ final class GitHubAccountConnection: ObservableObject {
         githubAccountLog.info("github_account.connected")
         ProductAnalytics.shared.captureFeature(.githubConnect, outcome: .completed)
         await refreshStatus(force: true)
+        let shouldPromptCloudLaunch = pendingCloudLaunchIntent
+          || AccountCloudStore.shared.account?.freePlan?.github?.state == "no_github"
+        pendingCloudLaunchIntent = false
+        await SyncService.shared?.refreshCloudServerInstances()
+        if shouldPromptCloudLaunch {
+          let holdState = AccountCloudStore.shared.account?.freePlan?.github?.state
+          let blockedByPolicy = holdState == "too_new" || holdState == "used"
+          if !blockedByPolicy {
+            cloudLaunchReadyAfterConnect = true
+          }
+        }
       case "failed":
+        pendingCloudLaunchIntent = false
         problem = read?.resultCode == "denied" ? nil : "GitHub did not finish the sign-in. Try again."
         ProductAnalytics.shared.captureFeature(.githubConnect, outcome: read?.resultCode == "denied" ? .cancelled : .failed)
       case "expired":
+        pendingCloudLaunchIntent = false
         problem = "The GitHub sign-in ran out of time. Try again."
       default:
         // Pending: the sheet closed before GitHub sent the person back.

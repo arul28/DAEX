@@ -720,7 +720,7 @@ import {
   type ChatLaunchCliParams,
 } from "../../state/chatLaunchStore";
 import { queueChatLaunchMessage, startChatLaunch } from "./launch/chatLaunchActions";
-import { recordNudgeMessageSent } from "../../lib/nudgePillActivity";
+import { recordNudgeMessageSent, recordStarPillError, recordStarPillTurnCompleted } from "../../lib/nudgePillActivity";
 import { noteChatSendForSuggestions } from "../app/suggestions/chatSendSignals";
 import {
   COMPOSER_DRAFT_STORAGE_KEY_PREFIX,
@@ -13524,6 +13524,18 @@ export function AgentChatPane({
         || pendingSelectedSessionIdRef.current === envelope.sessionId;
       if (!acceptsEvent) return;
       noteCardAnswerChatEvent(envelope.sessionId, envelope.event.type);
+      if (envelope.event.type === "done") {
+        if (envelope.event.status === "completed") {
+          recordStarPillTurnCompleted();
+        } else if (envelope.event.status === "failed") {
+          recordStarPillError();
+        }
+      } else if (
+        envelope.event.type === "error"
+        || (envelope.event.type === "status" && envelope.event.turnStatus === "failed")
+      ) {
+        recordStarPillError();
+      }
 
       // A move to another machine: the record rides on the session summary,
       // which drives the banner above the composer. The live-only state notice

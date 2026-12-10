@@ -399,6 +399,15 @@ struct SettingsAccountPage: View {
       ) {
         ADESettingsRows {
           githubAccountRow
+          if github.cloudLaunchReadyAfterConnect, github.state.isConnected {
+            SettingsInlineNotice(
+              message: "GitHub connected — your free cloud computer is ready.",
+              tone: .ok,
+              actionTitle: "Start free cloud computer",
+              action: { github.requestHubCloudLaunch() },
+              dismiss: { github.dismissCloudLaunchReady() }
+            )
+          }
           if let githubRevokeURL, github.state == .notConnected {
             SettingsInlineNotice(
               message: "GitHub is disconnected from \(Brand.name). To also remove \(Brand.name)'s access on GitHub, revoke it there.",

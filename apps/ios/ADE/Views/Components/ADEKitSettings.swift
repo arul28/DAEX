@@ -651,6 +651,7 @@ struct ADESettingsNotice: View {
   private static func symbol(for tone: ADEKitTone) -> String {
     switch tone {
     case .crit: return "exclamationmark.octagon.fill"
+    case .ok: return "checkmark.circle.fill"
     case .neutral: return "info.circle.fill"
     default: return "exclamationmark.triangle.fill"
     }

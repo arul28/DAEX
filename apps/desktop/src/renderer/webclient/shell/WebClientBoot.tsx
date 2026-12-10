@@ -12,6 +12,7 @@ import type { ClerkSignInSetup } from "../account/useClerkSignIn";
 import { createAccountNamespace } from "../adapter/account";
 import { captureWebClientOpened, captureWebPreConnectStep, webSignupAttribution, webSignupEntry, webSignupSource } from "../preConnectAnalytics";
 import { cloudLinkFromSearch, peekCloudLink, stashCloudLink, stripCloudLinkParams } from "./cloudPlanLink";
+import { githubReturnFromSearch, stashGithubReturn, stripGithubReturnParams } from "../../lib/githubCloudReturn";
 import { readPendingTarget, stashPendingTarget } from "./pendingTarget";
 import { ProgressScreen, ScreenShell } from "./ScreenShell";
 import { primaryButton } from "./shellTokens";
@@ -108,6 +109,9 @@ export function WebClientBoot() {
       const cloudLinkInUrl = cloudLinkFromSearch(window.location.search);
       if (cloudLinkInUrl) stashCloudLink(cloudLinkInUrl);
       stripCloudLinkParams();
+      const githubReturnInUrl = githubReturnFromSearch(window.location.search);
+      if (githubReturnInUrl) stashGithubReturn(githubReturnInUrl);
+      stripGithubReturnParams();
       if (LEGACY_PATHS.has(window.location.pathname)) {
         window.history.replaceState(null, "", "/");
       }
