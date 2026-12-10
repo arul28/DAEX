@@ -901,10 +901,10 @@ export async function readEnvelopesBackToSequence(args: {
       reachedSince = true;
       break;
     }
-    // Only non-imported (live) envelopes have monotonic timestamps; imported rows can carry
-    // older source timestamps appended after live events, so never stop early on them alone.
+    // Only non-imported (live) envelopes have monotonic timestamps; imported rows and omitted-row
+    // stand-ins (which drop provenance while keeping old timestamps) must not stop the scan early.
     if (sinceAtMs !== null && page.envelopes.some((entry) => {
-      if (entry.provenance) return false;
+      if (entry.provenance || isOmittedHistoryRowNotice(entry)) return false;
       const at = typeof entry.timestamp === "string" ? Date.parse(entry.timestamp) : Number.NaN;
       return Number.isFinite(at) && at < sinceAtMs;
     })) {

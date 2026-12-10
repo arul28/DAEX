@@ -691,20 +691,24 @@ describe("ADE MCP across the account's computers", () => {
       const homeBEvents = readMcpHub({ after: { boot: "other", seq: 0 }, match: (e) => e.projectId === "proj_hub_a", max: 10 });
       expect(homeBEvents.entries).toHaveLength(0);
 
-      // Reloading clean-shutdown home A preserves the event and keeps full coverage.
+      // Reloading clean-shutdown home A preserves the event and keeps full coverage for the previous run.
+      const savedClean = JSON.parse(fs.readFileSync(fileA, "utf8")) as { startedAt: number; savedAt: number };
+      const inRunAt = Math.max(savedClean.startedAt, savedClean.savedAt - 1);
       configureMcpEventHubStorage(fileA);
       const cleanReload = readMcpHub({ after: { boot: "other", seq: 0 }, match: (e) => e.sessionId === "sess_hub_a", max: 10 });
       expect(cleanReload.entries.length).toBeGreaterThanOrEqual(1);
-      expect(mcpHubCovers(Date.now())).toBe(true);
+      expect(mcpHubCovers(inRunAt)).toBe(true);
 
-      // Simulate an unclean crash (cleanShutdown: false) and reload: saved events still return, but coverage reports a gap.
-      const raw = JSON.parse(fs.readFileSync(fileA, "utf8")) as Record<string, unknown>;
-      fs.writeFileSync(fileA, JSON.stringify({ ...raw, cleanShutdown: false, savedAt: Date.now() + 500 }), "utf8");
+      // Switch away first so flushing fileA doesn't overwrite our simulated crash file, then mark cleanShutdown: false.
       configureMcpEventHubStorage(fileB);
+      const raw = JSON.parse(fs.readFileSync(fileA, "utf8")) as Record<string, unknown>;
+      const crashSavedAt = Math.max(inRunAt + 100, Date.now());
+      fs.writeFileSync(fileA, JSON.stringify({ ...raw, cleanShutdown: false, savedAt: crashSavedAt }), "utf8");
       configureMcpEventHubStorage(fileA);
       const crashReload = readMcpHub({ after: { boot: "other", seq: 0 }, match: (e) => e.sessionId === "sess_hub_a", max: 10 });
       expect(crashReload.entries.length).toBeGreaterThanOrEqual(1);
-      expect(mcpHubCovers(startedAt + 1_000)).toBe(false);
+      expect(mcpHubCovers(inRunAt)).toBe(false);
+      expect(mcpHubCovers(crashSavedAt + 1)).toBe(true);
     } finally {
       configureMcpEventHubStorage(null);
     }
