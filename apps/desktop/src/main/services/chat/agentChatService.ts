@@ -14159,6 +14159,16 @@ function askModelGoalCommand(
   return parseGoalCommand(args.text);
 }
 
+/**
+ * Whether a turn's end finished work, for the effects that mean "the agent is
+ * done" (a snoozed row waking, side-chat forwards, a scout's reply, next-step
+ * suggestions). A restart that closes a turn waiting on the person's answer
+ * (`done.waitedOnPerson`) ends it as completed, but the chat still waits.
+ */
+function doneFinishedWork(event: { status: string; waitedOnPerson?: true }): boolean {
+  return event.status === "completed" && event.waitedOnPerson !== true;
+}
+
 export function createAgentChatService(args: {
   projectRoot: string;
   /**
@@ -28734,17 +28744,23 @@ export function createAgentChatService(args: {
     if (unsettled) {
       const row = sessionService.get(managed.session.id);
       // A turn that waited for the user's answer or approval is not resumed:
-      // the question died with the process that asked it, and "continue"
-      // would let the agent go on without the answer (T3 #18461).
+      // the process waiting on the card died, and "continue" would let the
+      // agent go on without the answer (T3 #18461). The card still takes it.
       const hold = holdFor(row);
       resumeHold = hold;
       const willContinue = hold === null;
       const cancelledLine = cancelled.length
         ? ` ${cancelled.length === 1 ? "1 background job was" : `${cancelled.length} background jobs were`} stopped; the agent is told which.`
         : "";
-      // A turn that waited on the person says nothing: its card still takes
-      // the answer, and the answer goes on (`settleUnclaimedPendingInput`).
-      const notice = restartInterruptedNotice({ announceThisTurn, hold, cancelledLine });
+      // A turn that waited on the person says nothing about the restart: its
+      // card still takes the answer, and the answer goes on
+      // (`settleUnclaimedPendingInput`). Only background work it lost is news.
+      const waitedOnPerson = hold === "awaiting_user";
+      const notice = !waitedOnPerson
+        ? restartInterruptedNotice({ announceThisTurn, hold, cancelledLine })
+        : cancelled.length
+          ? `${BRAND.NAME} restarted and stopped ${cancelled.length === 1 ? "1 background job" : `${cancelled.length} background jobs`}; the agent is told which.`
+          : null;
       if (notice) {
         emitChatEvent(managed, {
           type: "system_notice",
@@ -28757,7 +28773,7 @@ export function createAgentChatService(args: {
       const status = emitMissingTurnTerminalPair(managed, unsettled, {
         model: managed.session.model,
         ...(managed.session.modelId ? { modelId: managed.session.modelId } : {}),
-      }, { waitedOnPerson: hold === "awaiting_user" });
+      }, { waitedOnPerson });
       logger.warn("agent_chat.restart_orphan_turn_terminalized", {
         sessionId: managed.session.id,
         provider: managed.session.provider,
@@ -30955,9 +30971,12 @@ export function createAgentChatService(args: {
         onCtoTurnSettled(managed, storedEvent, {
           occupancyPct: readTurnOccupancyPct(managed, storedEvent),
         });
-        // A scout's reply counts for the list, and an ask's turn answers its asker.
-        noteScoutTurnDone(managed, storedEvent, { personTyped: turnWasPersonTyped });
-        if (storedEvent.status === "completed") {
+        // A scout's reply counts for the list, and an ask's turn answers its
+        // asker. A turn that only waits on the person replied to nobody yet.
+        if (storedEvent.waitedOnPerson !== true) {
+          noteScoutTurnDone(managed, storedEvent, { personTyped: turnWasPersonTyped });
+        }
+        if (doneFinishedWork(storedEvent)) {
           managed.ctoFreshThreadUnused = false;
           noteCtoTurnForStory(managed);
         }
@@ -31267,7 +31286,7 @@ export function createAgentChatService(args: {
       turnEndQuestion.onTurnDone({
         sessionId: managed.session.id,
         turnId: event.turnId,
-        completed: event.status === "completed",
+        completed: doneFinishedWork(event),
         isSubagentWithParent: managed.session.spawnKind === "subagent"
           && Boolean(managed.session.orchestrationParentSessionId?.trim()),
         backgroundWorkCount: totalBackgroundWork(runtimeBackgroundWork(managed.runtime)),
@@ -31292,7 +31311,7 @@ export function createAgentChatService(args: {
       nextPromptSuggestion.onTurnDone({
         sessionId: managed.session.id,
         turnId: event.turnId,
-        completed: event.status === "completed",
+        completed: doneFinishedWork(event),
         suppress,
         isEnabled: () => {
           const chatConfig = projectConfigService.get().effective.ai?.chat;
@@ -32496,9 +32515,14 @@ export function createAgentChatService(args: {
       // notice; a chat that does not report back (`peer`) only closes its card.
       // Causality and dedupe are derived from persisted
       // transcript metadata, so process restarts do not sever the channel.
-      reportChildSpawnEnded(managed.session.id, normalizedEvent.status, "done", normalizedEvent.turnId);
+      // A turn a restart closed while it waited on the person reports nothing:
+      // the parent already heard that the child waits on the user, and it
+      // goes on when the person answers.
+      if (normalizedEvent.waitedOnPerson !== true) {
+        reportChildSpawnEnded(managed.session.id, normalizedEvent.status, "done", normalizedEvent.turnId);
+      }
       managed.lastTurnInterrupted = normalizedEvent.status === "interrupted";
-      if (managed.session.sideChatParentSessionId && normalizedEvent.status === "completed") {
+      if (managed.session.sideChatParentSessionId && doneFinishedWork(normalizedEvent)) {
         forwardSideChatSendsToMain(managed, normalizedEvent.turnId);
       }
       // A main chat's finished turn is one its side chat (or the one being
@@ -32546,7 +32570,7 @@ export function createAgentChatService(args: {
         if (normalizedEvent.status === "completed" || managed.turnFailureMarked) {
           managed.turnFailureMarked = false;
           writeTurnVerdict(() => sessionService.clearLastTurnFailed(managed.session.id, {
-            wakeSnoozed: normalizedEvent.status === "completed",
+            wakeSnoozed: doneFinishedWork(normalizedEvent),
           }));
         }
       }
@@ -35630,6 +35654,8 @@ export function createAgentChatService(args: {
       ...(typeof args.turnId === "string" && args.turnId.trim().length ? { turnId: args.turnId.trim() } : {}),
     });
     managed.pendingInputSettlementResolvedIds?.add(args.itemId);
+    // Every card close ends a wait a restart left open (`awaitingInputAtLoad`).
+    managed.awaitingInputAtLoad = false;
     clearWaitingOnYouAttention(managed);
     persistChatState(managed);
   };
@@ -92427,7 +92453,6 @@ export function createAgentChatService(args: {
     decision: AgentChatApprovalDecision,
     message = "That request is no longer active.",
   ): void => {
-    managed.awaitingInputAtLoad = false;
     emitPendingInputResolved(managed, {
       itemId,
       decision: decision === "accept" || decision === "accept_for_session" ? "cancel" : decision,
@@ -92494,6 +92519,7 @@ export function createAgentChatService(args: {
       // receipt with a cancellation that reads as "unanswered", and must not
       // re-send the same answer as a message either.
       logger.info("agent_chat.pending_input_already_answered", { sessionId, itemId, decision });
+      managed.awaitingInputAtLoad = false;
       return;
     }
     const accepted = decision === "accept" || decision === "accept_for_session";
@@ -92625,19 +92651,28 @@ export function createAgentChatService(args: {
       persistChatState(managed);
       return;
     }
+    // A plan card a restart cut off (Claude keeps its plan waiter in memory
+    // only). Its answer changes the chat's mode, so DAEX does not guess it
+    // from a message: it says how to go on.
+    const planCutByRestart = managed.awaitingInputAtLoad === true
+      && resolvedAs === null
+      && latestWork
+      && request?.kind === "plan_approval";
     settleDeadPendingInput(
       managed,
       itemId,
       decision,
-      secretCard && accepted
-        ? `The agent that asked for ${secretCard.name} stopped waiting, so ${BRAND.NAME} did not save it. Add it with Add secret… in the composer, or ask the agent again.`
-        : connectLabel && accepted
-          ? connectSignedIn
-            ? `${connectLabel} is signed in, but the agent that asked stopped waiting. Tell it to go on.`
-            : `The agent that asked to connect ${connectLabel} stopped waiting, so ${BRAND.NAME} did not save the key. Connect it in Settings › Integrations, or ask the agent again.`
-          : mcpServerCard && accepted
-            ? `The agent that asked to add the MCP server ${mcpServerCard.server.name} stopped waiting, so ${BRAND.NAME} did not add it. Add it in Settings › Integrations › MCP servers, or ask the agent again.`
-            : undefined,
+      planCutByRestart
+        ? `${AGENT_CARD_LABELS.endedOnRestart}. Send a message to go on, for example "Implement the plan" or what to change.`
+        : secretCard && accepted
+          ? `The agent that asked for ${secretCard.name} stopped waiting, so ${BRAND.NAME} did not save it. Add it with Add secret… in the composer, or ask the agent again.`
+          : connectLabel && accepted
+            ? connectSignedIn
+              ? `${connectLabel} is signed in, but the agent that asked stopped waiting. Tell it to go on.`
+              : `The agent that asked to connect ${connectLabel} stopped waiting, so ${BRAND.NAME} did not save the key. Connect it in Settings › Integrations, or ask the agent again.`
+            : mcpServerCard && accepted
+              ? `The agent that asked to add the MCP server ${mcpServerCard.server.name} stopped waiting, so ${BRAND.NAME} did not add it. Add it in Settings › Integrations › MCP servers, or ask the agent again.`
+              : undefined,
     );
   };
 

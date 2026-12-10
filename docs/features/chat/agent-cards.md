@@ -265,14 +265,17 @@ tools pane when the chat is on Work, otherwise in the system browser.
   iPhone `userMessageIsCardAnswer`), and no notice is written. The card keeps
   the person's choice (an allowed tool: the agent runs it again). Only a key
   that was not saved reads `cancelled`, with "This request ended when DAEX
-  restarted, so nothing was saved". Codex async questions use the same hidden
-  message.
+  restarted, so nothing was saved". A Claude plan card says to send a message
+  to go on, because its answer changes the chat's mode. Codex async questions
+  use the same hidden message.
 - **A turn that waited on the person is not "Interrupted".** Restart recovery
-  closes it as `completed` with `done.waitedOnPerson` (no chime) and writes no
-  restart notice. The chat stays "Needs you" across any number of restarts:
+  closes it as `completed` with `done.waitedOnPerson` and writes no restart
+  notice (only a line for background jobs the restart stopped). That end
+  finishes no work (`doneFinishedWork`): no chime, no report to a parent chat,
+  no snoozed-row wake, no side-chat forward, no scout reply, no next-step
+  suggestion. The chat stays "Needs you" across any number of restarts:
   persists keep `awaitingInput` while `awaitingInputAtLoad` is set, and that
-  clears when the card is answered or closed, the chat is settled, or a new
-  turn starts.
+  clears when any card is resolved, the chat is settled, or a new turn starts.
 
 ## Turn health
 

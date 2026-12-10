@@ -18,6 +18,13 @@ import {
   LIVE_QUESTION_DECLINED_MODEL_MESSAGE,
   QUESTION_DECLINED_MODEL_MESSAGE,
 } from "../../../shared/pendingInputAnswers";
+import { isRestartInterruptedNotice } from "../../../shared/chatAutoResume";
+
+/** Notices about the card or the restart: what the person must not see after answering. */
+const cardOrRestartNotices = (events: AgentChatEventEnvelope[]) => events.filter((envelope) =>
+  envelope.event.type === "system_notice"
+  && (isRestartInterruptedNotice(envelope.event.message)
+    || /request|answer|restarted/i.test(envelope.event.message)));
 
 describe("createAgentChatService", () => {
   describe("pending input", () => {
@@ -750,7 +757,7 @@ describe("createAgentChatService", () => {
       expect(after).toContainEqual(expect.objectContaining({
         event: expect.objectContaining({ type: "pending_input_resolved", itemId: "cut-off-approval", resolution }),
       }));
-      expect(after.filter((event) => event.event.type === "system_notice")).toEqual([]);
+      expect(cardOrRestartNotices(after)).toEqual([]);
       // The turn that waited on the person ends as done, not "Interrupted", and without a chime.
       expect(after).toContainEqual(expect.objectContaining({
         event: expect.objectContaining({ type: "done", turnId: "turn-1", status: "completed", waitedOnPerson: true }),
@@ -783,6 +790,12 @@ describe("createAgentChatService", () => {
       await flushAllQueuedTranscriptWrites();
       installRealTranscriptParser();
 
+      // Two restarts in a row (a cloud computer that sleeps twice): the chat
+      // still waits on the person after each, until they answer the card.
+      first.sessionService.end({ sessionId: session.id, status: "detached" });
+      const between = createService({ laneService: first.laneService, sessionService: first.sessionService }).service;
+      await between.getChatTranscript({ sessionId: session.id });
+      await expect(between.getSessionSummary(session.id)).resolves.toMatchObject({ awaitingInput: true });
       first.sessionService.end({ sessionId: session.id, status: "detached" });
       const after: AgentChatEventEnvelope[] = [];
       const restarted = createService({
@@ -790,8 +803,6 @@ describe("createAgentChatService", () => {
         sessionService: first.sessionService,
         onEvent: (event: AgentChatEventEnvelope) => after.push(event),
       }).service;
-      // Still "Needs you" after the restart, and after a second one: the card
-      // waits on the person until they answer it.
       await restarted.getChatTranscript({ sessionId: session.id });
       await expect(restarted.getSessionSummary(session.id)).resolves.toMatchObject({ awaitingInput: true });
       expect(readPersistedChatState(session.id).awaitingInput).toBe(true);
@@ -810,10 +821,11 @@ describe("createAgentChatService", () => {
       expect(after).toContainEqual(expect.objectContaining({
         event: expect.objectContaining({ type: "pending_input_resolved", itemId: card.event.itemId, resolution: "accepted" }),
       }));
-      expect(after.filter((event) => event.event.type === "system_notice")).toEqual([]);
+      expect(cardOrRestartNotices(after)).toEqual([]);
       // Answered: the chat no longer waits on the person.
       await expect(restarted.getSessionSummary(session.id)).resolves.not.toMatchObject({ awaitingInput: true });
       restarted.forceDisposeAll();
+      between.forceDisposeAll();
       first.service.forceDisposeAll();
     });
 

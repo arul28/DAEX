@@ -270,7 +270,7 @@ export function createCrossMachineCarriedWork<TManaged extends CarriedWorkSessio
     if (!held.length) return null;
     if (!held.every(isPersonsOwnHeldMessage)) {
       throw new Error(
-        "Some of this chat's queued messages can't move to another machine: they have files, or came from an agent, a scout or a guest. Remove them, or wait until they're sent, then move the chat.",
+        "Some of this chat's queued messages can't move to another machine: they have files, answer a card, or came from an agent, a scout or a guest. Remove them, or wait until they're sent, then move the chat.",
       );
     }
     const bytes = held.reduce((total, steer) => total + Buffer.byteLength(steer.text) + Buffer.byteLength(steer.displayText ?? ""), 0);

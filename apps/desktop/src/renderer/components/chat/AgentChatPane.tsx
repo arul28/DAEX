@@ -23507,7 +23507,7 @@ export function AgentChatPane({
       || selectedSessionAwaitingInput
       // An answer to a card is on its way (it wakes the computer): the chat
       // goes on from it, so nothing was cut short.
-      || closingPendingInputsOf(closingInputs, selectedSessionId).length > 0
+      || closingInputStartedAtMs != null
       || chatComputerGone
       || selectedChatCold
       || selectedDetachedFromTail
@@ -23527,7 +23527,7 @@ export function AgentChatPane({
     chatComputerGone,
     chatComputerResting,
     chatRuntimePin,
-    closingInputs,
+    closingInputStartedAtMs,
     cloudConversationPending,
     cloudQueueWait,
     cloudWakingSince,

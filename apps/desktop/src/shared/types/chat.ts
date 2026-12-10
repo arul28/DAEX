@@ -1761,7 +1761,9 @@ export type AgentChatEventMetadata = Record<string, unknown> & {
    * the agent as a message because nothing waited on the card any more (its
    * computer slept, or the brain restarted) or because the card is answered
    * by sending (Codex async questions). The answered card already shows the
-   * answer, so no client draws this as a bubble.
+   * answer, so no client draws this as a bubble. Its own key, not a
+   * `hostContinuation` with reason `card_answer`: those are DAEX's words, draw
+   * a DAEX row and do not clear attention, while this is the person's answer.
    */
   pendingInputAnswer?: { itemId: string };
   /**

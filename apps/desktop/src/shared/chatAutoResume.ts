@@ -669,8 +669,8 @@ export function restartResumeHold(args: {
   archived: boolean;
 }): RestartResumeHold | null {
   if (args.archived) return "archived";
-  // Before the setting and the age: the notice must ask for the answer, not
-  // offer a generic "retry or continue".
+  // Before the setting and the age: a chat never resumes past an open card;
+  // the person's answer continues it.
   if (args.awaitingUser) return "awaiting_user";
   if (!args.continueEnabled) return "disabled";
   if (!args.recent) return "stale";
@@ -688,23 +688,16 @@ export function isRestartInterruptedNotice(message: string | null | undefined): 
 }
 
 /**
- * The notice for a turn a restart cut short, by what happens next. Null for a
- * turn that waited on the person: its card still takes the answer and the
- * answer continues the chat, so there is nothing to tell them (a cloud
- * computer that slept while the card waited is the common case).
+ * The notice for a turn a restart cut short, by what happens next. A turn that
+ * waited on the person gets none from here (`awaiting_user`): its card still
+ * takes the answer, and the answer continues the chat.
  */
-type RestartInterruptedNoticeArgs = {
+export function restartInterruptedNotice(args: {
   announceThisTurn: boolean;
-  hold: RestartResumeHold | null;
+  hold: Exclude<RestartResumeHold, "awaiting_user"> | null;
   cancelledLine: string;
-};
-export function restartInterruptedNotice(
-  args: RestartInterruptedNoticeArgs & { hold: Exclude<RestartResumeHold, "awaiting_user"> | null },
-): string;
-export function restartInterruptedNotice(args: RestartInterruptedNoticeArgs): string | null;
-export function restartInterruptedNotice(args: RestartInterruptedNoticeArgs): string | null {
+}): string {
   const { hold, cancelledLine } = args;
-  if (hold === "awaiting_user") return null;
   if (args.announceThisTurn) {
     return `${BRAND.NAME} restarted while this response was running. The interrupted turn was closed; the agent is told on this turn.${cancelledLine}`;
   }

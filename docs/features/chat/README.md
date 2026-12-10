@@ -161,8 +161,11 @@ files are listed in the provider docs; renderer chat files in
   because the opposite bias wedges a chat with no card while sends are refused.
   iOS mirrors this split (`workPendingInputSweepState`); change both together.
 - **Answering a card whose asker is gone still writes a receipt**
-  (`settleUnclaimedPendingInput`: `pending_input_resolved` plus "That request is
-  no longer active."), recorded as `cancel`.
+  (`settleUnclaimedPendingInput`). A question's answer, and any answer to a
+  card a restart cut off, goes to the agent as a hidden message
+  (`metadata.pendingInputAnswer`) with no notice, and the card keeps the
+  person's choice ([agent cards](agent-cards.md)). Only a card nothing can
+  act on gets "That request is no longer active.", recorded as `cancel`.
 - **An unanswered `approval_request` is never trimmed out of history**
   (`shared/chatPendingInputRetention.ts`, applied in main and renderer).
 - **A Codex async question is a card, not a waiter** (`managed.asyncQuestions`);
