@@ -584,8 +584,10 @@ struct CloudPhoneAccount: Decodable, Equatable {
     let freeSmallMilli: Int?
     /// The DAEX Cloud Mac offer; nil (or a rate of 0) shows no Mac anywhere.
     let mac: CloudMacOffer?
+    /// A disk grows in steps of this many GB. Nil from an older server.
+    let diskStepGb: Int?
 
-    private enum CodingKeys: String, CodingKey { case plans, sizes, creditScale, phone, freeSmallMilli, mac }
+    private enum CodingKeys: String, CodingKey { case plans, sizes, creditScale, phone, freeSmallMilli, mac, diskStepGb }
 
     init(from decoder: Decoder) throws {
       let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -595,6 +597,7 @@ struct CloudPhoneAccount: Decodable, Equatable {
       phone = try c.decodeIfPresent(PhoneRates.self, forKey: .phone)
       freeSmallMilli = try c.decodeIfPresent(Int.self, forKey: .freeSmallMilli)
       mac = c.lenient(CloudMacOffer.self, forKey: .mac).flatMap { $0.creditMilliPerMinute > 0 ? $0 : nil }
+      diskStepGb = c.lenient(Int.self, forKey: .diskStepGb).flatMap { $0 > 0 ? $0 : nil }
     }
   }
 

@@ -60,10 +60,14 @@ Deployment target iOS 26+. iPhone, iPad and iPhone Duo share one design.
   made during a turn until the next send.
 - `ADE/Views/Work/NewChatCloudPick.swift`, `CloudComputerChoice.swift` — what
   picking DAEX Cloud means for one new chat, and the computer (Linux size or a
-  Mac) a new cloud lane starts. `CloudLaneStatusSheet.swift` (wording in
-  `CloudLaneStatusModel.swift`), `CloudQueuedMessages.swift` and
+  Mac) a new cloud lane starts. `CloudLaneHeaderStateButton.swift`,
+  `CloudLaneStatusSheet.swift` (wording in `CloudLaneStatusModel.swift`, rows
+  in `CloudLaneStatusRows.swift`), `CloudQueuedMessages.swift` and
   `CloudSignInSteps.swift` are a cloud lane's header button and sheet, its
-  held messages, and its sign-in step.
+  held messages, and its sign-in step. The sheet's machine card is shared with
+  the computer page: `ADE/Views/Cloud/CloudMachineCard.swift`,
+  `CloudMachineTelemetry.swift`, `CloudComputerActions.swift`,
+  `CloudMachineFacts.swift` and `CloudMacScreenSheet.swift`.
 - `ADE/Services/PushNotificationService.swift`, `LiveActivityService.swift`,
   `MachineUpdateStore.swift`, `MobileUsageQuotaStore.swift`,
   `ProviderAccountsStore.swift`, `AppUpdateAdvisor.swift`.

@@ -2534,9 +2534,13 @@ struct ADEPreviewScreenHost: View {
     case .cloudLaneStates:
       CloudLaneStatesPreviewHost()
     case .cloudIphoneIdleNoMac:
-      CloudIphoneIdlePreviewHost(phone: #"{"id":"preview-phone-nomac","state":"ready","device":"iphone","readyAt":1765280000000,"idleSeconds":120}"#)
+      // Up 14 minutes, a person opened its controls 40 s ago; the newer brain's builds, abilities and recent runs.
+      CloudIphoneIdlePreviewHost(
+        phone: #"{"id":"preview-phone-nomac","state":"ready","device":"iphone","readyAt":@UP,"idleSeconds":120,"personAt":@PERSON}"#,
+        extra: #","lastActivityAt":@PERSON,"abilities":["tests","uninstall","storekit","locale","timezone","statusBar","launchEnv","foldBook"],"lacks":["perf","shake","orientation","pinch"],"toolchains":[{"xcode":"27.2","sdk":"iOS 27.2","buildsBeforePhone":false,"lacks":[]}],"chatUse":{"minutes":14.2,"seconds":852,"phones":1},"recent":[{"id":"preview-phone-nomac","startedAt":@UP,"endedAt":null,"minutes":14,"device":"iphone"},{"id":"p0","startedAt":@EARLIER,"endedAt":@EARLIER_END,"minutes":22,"device":"iphone-pro-max","ended":"idle"}]"#
+      )
     case .cloudIphoneIdleRevyl:
-      CloudIphoneIdlePreviewHost(phone: #"{"id":"preview-phone-revyl","state":"ready","device":"iphone","readyAt":1765280000000,"idleSeconds":300}"#)
+      CloudIphoneIdlePreviewHost(phone: #"{"id":"preview-phone-revyl","state":"ready","device":"iphone","readyAt":@UP,"idleSeconds":300}"#)
     case .cloudIphoneIdleEnded:
       CloudIphoneIdlePreviewHost(phone: #"{"id":"preview-phone-revyl","state":"ended","device":"iphone","endReason":"idle","idleSeconds":300}"#)
     }
@@ -5268,8 +5272,11 @@ private struct CloudLaneStatesPreviewHost: View {
 /// presents it, over a model seeded with one decoded `cloudPhone.status`
 /// answer. No machine or account is read.
 private struct CloudIphoneIdlePreviewHost: View {
-  /// The status answer's `phone`, as the brain sends it.
+  /// The status answer's `phone`, as the brain sends it. `@UP`, `@PERSON`,
+  /// `@EARLIER` and `@EARLIER_END` become times relative to now.
   let phone: String
+  /// More of the status answer's fields, each after a leading comma.
+  var extra = ""
 
   @State private var model: CloudIphoneModel?
 
@@ -5284,7 +5291,12 @@ private struct CloudIphoneIdlePreviewHost: View {
         }
       }
       .task {
-        let json = #"{"access":"on","supported":true,"capabilities":["screenshot","tap","type"],"minutes":{"included":300,"used":42,"left":258},"phone":\#(phone)}"#
+        let now = Date().timeIntervalSince1970 * 1000
+        let json = #"{"access":"on","supported":true,"capabilities":["screenshot","tap","type"],"minutes":{"included":300,"used":42,"left":258},"phone":\#(phone)\#(extra)}"#
+          .replacingOccurrences(of: "@UP", with: String(Int(now - 840_000)))
+          .replacingOccurrences(of: "@PERSON", with: String(Int(now - 40_000)))
+          .replacingOccurrences(of: "@EARLIER_END", with: String(Int(now - 7_200_000)))
+          .replacingOccurrences(of: "@EARLIER", with: String(Int(now - 8_520_000)))
         guard let status = try? JSONDecoder().decode(CloudIphoneStatus.self, from: Data(json.utf8)) else { return }
         let seeded = CloudIphoneModel(sessionId: "preview-cloud-iphone", syncService: WorkPreviewData.syncService)
         seeded.seedPreview(status)

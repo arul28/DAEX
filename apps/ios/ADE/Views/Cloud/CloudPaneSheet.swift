@@ -575,7 +575,7 @@ final class CloudPaneStore: ObservableObject {
   func freeComputer(_ machine: CloudPhoneMachine) async {
     let name = machine.displayName
     var reason: String?
-    let worked = await act(on: machine, title: "Freed \(name)'s computer", failureTitle: "Kept \(name)'s computer", gone: true) { client in
+    let worked = await act(on: machine, title: CloudComputerActionWords.freed(name, mac: machine.isMac), failureTitle: CloudComputerActionWords.kept(name, mac: machine.isMac), gone: true) { client in
       let outcome = await client.freeLane(instanceId: machine.instanceId)
       if !outcome.ok { reason = cloudPhoneWords(outcome.message) }
       return outcome
@@ -608,6 +608,13 @@ final class CloudPaneStore: ObservableObject {
   func changeSize(_ machine: CloudPhoneMachine, to tier: CloudPhoneTier) async {
     await act(on: machine, title: "Changing \(machine.displayName) to \(tier.label)") { client in
       await client.changeSize(instanceId: machine.instanceId, to: tier)
+    }
+  }
+
+  /// Grows the disk of a Linux computer; it restarts on the bigger disk.
+  func growDisk(_ machine: CloudPhoneMachine, toGb: Int) async {
+    await act(on: machine, title: "Growing \(machine.displayName)'s disk to \(toGb) GB") { client in
+      await client.growDisk(instanceId: machine.instanceId, toGb: toGb)
     }
   }
 
@@ -670,28 +677,23 @@ final class CloudPaneStore: ObservableObject {
     guard !busy.contains(instanceId) else { return false }
     busy.insert(instanceId)
     actionError = nil
-    var background = UIBackgroundTaskIdentifier.invalid
-    background = UIApplication.shared.beginBackgroundTask(withName: "ade.cloud.computer-action") {
-      UIApplication.shared.endBackgroundTask(background)
-      background = .invalid
+    // One action per computer across every screen (the lane status sheet too),
+    // kept running in the background until it ends.
+    let outcome = await CloudComputerActions.shared.run(instanceId: instanceId, using: syncService) { client in
+      try await body(client) ?? CloudComputerOutcome(ok: true, message: "")
     }
-    var worked = false
-    if let client = await syncService.cloudServerClient() {
-      do {
-        let outcome = try await body(client)
-        worked = outcome?.ok ?? true
-        if let outcome, !outcome.ok {
-          // The phone never points at a purchase (App Store rule).
-          actionError = cloudPhoneWords(outcome.message) ?? "\(Brand.cloudName) couldn't do that."
-          if let failureTitle { CloudLaneActions.shared.toast = ADEToastMessage(text: failureTitle, kind: .failure, detail: actionError) }
-        } else if let title {
-          CloudLaneActions.shared.toast = ADEToastMessage(text: title, detail: outcome.flatMap { cloudPhoneWords($0.message) })
-        }
-      } catch {
-        actionError = cloudPhoneWords(cloudServerFailureMessage(error)) ?? "\(Brand.cloudName) couldn't do that."
-      }
-    } else {
-      actionError = "Sign in to \(Brand.name), then try again."
+    guard let outcome else {
+      busy.remove(instanceId)
+      actionError = "Another action is still running on this computer."
+      return false
+    }
+    let worked = outcome.ok
+    if !worked {
+      // The phone never points at a purchase (App Store rule).
+      actionError = cloudPhoneWords(outcome.message) ?? "\(Brand.cloudName) couldn't do that."
+      if let failureTitle { CloudLaneActions.shared.toast = ADEToastMessage(text: failureTitle, kind: .failure, detail: actionError) }
+    } else if let title {
+      CloudLaneActions.shared.toast = ADEToastMessage(text: title, detail: cloudPhoneWords(outcome.message))
     }
     if worked { ADEHaptics.success() } else { ADEHaptics.error() }
     busy.remove(instanceId)
@@ -700,10 +702,6 @@ final class CloudPaneStore: ObservableObject {
       await syncService.refreshCloudServerInstances()
     }
     await reload()
-    if background != .invalid {
-      UIApplication.shared.endBackgroundTask(background)
-      background = .invalid
-    }
     return worked
   }
 

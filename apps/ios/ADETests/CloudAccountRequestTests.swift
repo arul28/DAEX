@@ -15,6 +15,9 @@ import XCTest
 /// - "Delete anyway" on a computer the idle cleanup kept (ADE-223): it must
 ///   keep the lane (the server takes its branch from its own row), or the
 ///   lane and its chats are lost with the computer.
+/// - The computer's status read and the cloud iPhone's status from an older
+///   server still decode (the new meters, run cost and phone fields are nil),
+///   and one bad field or history entry never drops the whole answer.
 /// - A start at 0 credits: the phone must send it while a Small still runs
 ///   free (Pricing v3), and refuse it before any call otherwise, so a refusal
 ///   never hides a free Small and a paid size never starts against no credits.
@@ -850,5 +853,43 @@ extension CloudAccountRequestTests {
     XCTAssertEqual(answer.routed?.chatId, "chat-lane")
     XCTAssertEqual(cloudSponsoredLaneDisplayName(answer.routed?.laneName), "Main checkout")
     XCTAssertNotNil(answer.shownAd)
+  }
+
+  func testLiveStatusAndPhoneStatusDecodeFromOlderAndNewerServers() throws {
+    let older = try JSONDecoder().decode(CloudComputerLiveStatus.self, from: Data(#"{"status":"running","awakeSince":1,"activity":{"busy":true,"runningAgents":1},"memory":"healthy","disk":{"usedBytes":10,"limitBytes":20}}"#.utf8))
+    XCTAssertEqual(older.activity?.runningAgents, 1)
+    XCTAssertNil(older.cpu)
+    XCTAssertNil(older.memoryUsage)
+    XCTAssertNil(older.runCost)
+    XCTAssertNil(older.verdicts)
+
+    let newer = try JSONDecoder().decode(CloudComputerLiveStatus.self, from: Data(#"""
+    {"status":"running","verdicts":{"cpu":"healthy","memory":"pressure","disk":7,"overall":"healthy"},
+     "cpu":{"percent":24.5,"cores":4,"at":3,"history":[{"at":2,"value":30},{"at":1,"value":"bad"},{"at":1,"value":18.2}]},
+     "memoryUsage":{"usedBytes":6871947673,"limitBytes":17179869184,"at":3,"history":[]},
+     "runCost":{"accruedMilli":9600,"rateMilliPerHour":32000,"computedAt":3,"estimated":true},
+     "restarts":"two"}
+    """#.utf8))
+    XCTAssertEqual(newer.verdicts?.memory, "pressure")
+    XCTAssertNil(newer.verdicts?.disk, "an odd verdict drops alone")
+    XCTAssertEqual(newer.cpu?.percent, 24.5)
+    XCTAssertEqual(newer.cpu?.history.map(\.value), [18.2, 30], "a bad entry drops alone; the rest stay, oldest first")
+    XCTAssertEqual(newer.memoryUsage?.limitBytes, 17179869184)
+    XCTAssertEqual(newer.runCost?.accruedMilli, 9600)
+    XCTAssertEqual(newer.runCost?.estimated, true)
+    XCTAssertNil(newer.restarts)
+
+    let olderPhone = try JSONDecoder().decode(CloudIphoneStatus.self, from: Data(#"{"access":"on","supported":true,"capabilities":[],"phone":{"id":"p1","state":"ready","device":"iphone","idleSeconds":120}}"#.utf8))
+    XCTAssertNil(olderPhone.phone?.personAt)
+    XCTAssertTrue(olderPhone.toolchains.isEmpty)
+    XCTAssertNil(olderPhone.chatUse)
+
+    let newerPhone = try JSONDecoder().decode(CloudIphoneStatus.self, from: Data(#"{"access":"on","supported":true,"capabilities":[],"phone":{"id":"p1","state":"ready","device":"iphone","personAt":5},"lastActivityAt":4,"abilities":["tests"],"toolchains":[{"xcode":"27.2","sdk":"iOS 27.2","buildsBeforePhone":true,"lacks":["metal"]}],"chatUse":{"minutes":14.2,"seconds":852,"phones":1},"recent":[null,{"startedAt":1,"endedAt":null,"minutes":14,"device":"iphone"},7]}"#.utf8))
+    XCTAssertEqual(newerPhone.phone?.personAt, 5)
+    XCTAssertEqual(newerPhone.lastActivityAt, 4)
+    XCTAssertEqual(newerPhone.toolchains.first?.buildsBeforePhone, true)
+    XCTAssertEqual(newerPhone.toolchains.first?.lacks, ["metal"])
+    XCTAssertEqual(newerPhone.chatUse?.phones, 1)
+    XCTAssertEqual(newerPhone.recent.map(\.minutes), [14], "odd entries drop alone; the valid run stays")
   }
 }

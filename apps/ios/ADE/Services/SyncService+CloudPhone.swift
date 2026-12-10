@@ -31,9 +31,11 @@ struct CloudIphoneStatus: Decodable, Equatable {
     let stopNotice: String?
     /// Its idle stop in seconds (NoMac 120, Revyl 300); nil from an older server.
     let idleSeconds: Int?
+    /// When a person last opened its controls (ms); nil while only agents used it.
+    let personAt: Double?
 
     private enum CodingKeys: String, CodingKey {
-      case id, state, device, readyAt, queueUntil, endReason, stopNotice, idleSeconds
+      case id, state, device, readyAt, queueUntil, endReason, stopNotice, idleSeconds, personAt
     }
 
     init(from decoder: Decoder) throws {
@@ -46,6 +48,64 @@ struct CloudIphoneStatus: Decodable, Equatable {
       endReason = try? c.decodeIfPresent(String.self, forKey: .endReason)
       stopNotice = try? c.decodeIfPresent(String.self, forKey: .stopNotice)
       idleSeconds = (try? c.decodeIfPresent(Int.self, forKey: .idleSeconds)).flatMap { $0 }
+      personAt = c.lenient(Double.self, forKey: .personAt)
+    }
+  }
+
+  /// What the phone's builds use (`CloudPhoneToolchain`), with no provider in it.
+  struct Toolchain: Decodable, Equatable {
+    let xcode: String?
+    let sdk: String?
+    /// A build runs before any phone starts, so a failed build costs no phone minutes.
+    let buildsBeforePhone: Bool
+    /// Build tools its hosts were found without lately (`metal`).
+    let lacks: [String]
+
+    private enum CodingKeys: String, CodingKey { case xcode, sdk, buildsBeforePhone, lacks }
+
+    init(from decoder: Decoder) throws {
+      let c = try decoder.container(keyedBy: CodingKeys.self)
+      xcode = c.lenient(String.self, forKey: .xcode)
+      sdk = c.lenient(String.self, forKey: .sdk)
+      buildsBeforePhone = c.lenient(Bool.self, forKey: .buildsBeforePhone) ?? false
+      lacks = c.lossyList(String.self, forKey: .lacks)
+    }
+  }
+
+  /// One phone of this period, as its credits count it (`CloudPhoneUse`).
+  struct Use: Decodable, Equatable {
+    let id: String?
+    let startedAt: Double?
+    let endedAt: Double?
+    let minutes: Int
+    let device: String?
+
+    private enum CodingKeys: String, CodingKey { case id, startedAt, endedAt, minutes, device }
+
+    init(from decoder: Decoder) throws {
+      let c = try decoder.container(keyedBy: CodingKeys.self)
+      id = c.lenient(String.self, forKey: .id)
+      startedAt = c.lenient(Double.self, forKey: .startedAt).flatMap { $0 > 0 ? $0 : nil }
+      endedAt = c.lenient(Double.self, forKey: .endedAt)
+      minutes = c.lenient(Int.self, forKey: .minutes) ?? 0
+      device = c.lenient(String.self, forKey: .device)
+    }
+  }
+
+  /// What the phones this chat drove used this period (`chatUse`).
+  struct ChatUse: Decodable, Equatable {
+    let minutes: Double
+    let phones: Int
+    /// Some of its phones are older than the listed ones: the minutes are a floor.
+    let partial: Bool
+
+    private enum CodingKeys: String, CodingKey { case minutes, phones, partial }
+
+    init(from decoder: Decoder) throws {
+      let c = try decoder.container(keyedBy: CodingKeys.self)
+      minutes = c.lenient(Double.self, forKey: .minutes) ?? 0
+      phones = c.lenient(Int.self, forKey: .phones) ?? 0
+      partial = c.lenient(Bool.self, forKey: .partial) ?? false
     }
   }
 
@@ -61,6 +121,17 @@ struct CloudIphoneStatus: Decodable, Equatable {
   /// that chat holds it (Pricing v3's ad price follows it). Nil before any call, once it
   /// ended, from a brain that doesn't drive it, or from an older brain.
   let chatSessionId: String?
+  /// What the live phone (or the next one) can do beyond the basics, and what it can't.
+  /// Empty from an older brain.
+  let abilities: [String]
+  let lacks: [String]
+  /// What builds use, first stop first. Empty from an older brain.
+  let toolchains: [Toolchain]
+  /// This period's phones, newest first. Empty from an older brain.
+  let recent: [Use]
+  let chatUse: ChatUse?
+  /// When this brain last sent the live phone a call (ms): the idle clock runs from it.
+  let lastActivityAt: Double?
 
   var isOn: Bool { access == "on" }
   var isStarting: Bool { phone?.state == "starting" }
@@ -68,6 +139,7 @@ struct CloudIphoneStatus: Decodable, Equatable {
 
   private enum CodingKeys: String, CodingKey {
     case access, minutes, phone, capabilities, supported, reason, chatSessionId
+    case abilities, lacks, toolchains, recent, chatUse, lastActivityAt
   }
 
   init(from decoder: Decoder) throws {
@@ -79,6 +151,13 @@ struct CloudIphoneStatus: Decodable, Equatable {
     supported = (try? c.decode(Bool.self, forKey: .supported)) ?? false
     reason = try? c.decodeIfPresent(String.self, forKey: .reason)
     chatSessionId = try? c.decodeIfPresent(String.self, forKey: .chatSessionId)
+    // Each entry alone: one odd entry drops by itself, never the whole list.
+    abilities = c.lossyList(String.self, forKey: .abilities)
+    lacks = c.lossyList(String.self, forKey: .lacks)
+    toolchains = c.lossyList(Toolchain.self, forKey: .toolchains)
+    recent = c.lossyList(Use.self, forKey: .recent)
+    chatUse = c.lenient(ChatUse.self, forKey: .chatUse)
+    lastActivityAt = c.lenient(Double.self, forKey: .lastActivityAt)
   }
 }
 
@@ -97,6 +176,21 @@ struct CloudIphoneViewLink: Decodable, Equatable {
     url = try c.decode(String.self, forKey: .url)
     expiresAt = (try? c.decode(Double.self, forKey: .expiresAt)) ?? 0
     control = (try? c.decode(Bool.self, forKey: .control)) ?? true
+  }
+}
+
+/// One list entry, nil when it is shaped differently (a `null`, a newer shape).
+private struct CloudLossyEntry<T: Decodable>: Decodable {
+  let value: T?
+  init(from decoder: Decoder) throws {
+    value = try? T(from: decoder)
+  }
+}
+
+extension KeyedDecodingContainer {
+  /// A list read entry by entry: a bad entry drops alone; a missing list is empty.
+  func lossyList<T: Decodable>(_ type: T.Type, forKey key: Key) -> [T] {
+    (lenient([CloudLossyEntry<T>].self, forKey: key) ?? []).compactMap(\.value)
   }
 }
 
@@ -174,6 +268,25 @@ extension SyncService {
       ),
       as: CloudIphoneStopAnswer.self
     ).stopped
+  }
+
+  /// The chat's brain has "Keep on" for the phone (`cloudPhone.keepAlive`).
+  func supportsCloudIphoneKeepOn(sessionId: String) -> Bool {
+    supportsChatRemoteAction("cloudPhone.keepAlive", sessionId: sessionId)
+  }
+
+  /// "Keep on": one cheap call to the live phone, which counts as use, so its
+  /// idle stop starts over. It never starts a phone. False when the host
+  /// answered `ok: false` (the phone is no longer ready); an older answer with
+  /// no `ok` counts as done.
+  func keepCloudIphoneOn(sessionId: String) async throws -> Bool {
+    let answer = try await sendCloudIphoneCommand(
+      "cloudPhone.keepAlive",
+      args: [:],
+      sessionId: sessionId,
+      timeoutNanoseconds: Self.cloudIphoneRequestTimeoutNanoseconds
+    )
+    return ((answer as? [String: Any])?["ok"] as? Bool) ?? true
   }
 
   /// Takes a full-size screenshot and files it in the chat's proof drawer.

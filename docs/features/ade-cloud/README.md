@@ -358,8 +358,23 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
   level, so it works from any machine. A CLI or shell header mounts it through
   `SessionCloudLaneButton`, scoped to the Work row's pin so Wake connects the
   session's machine. The phone's chat header and terminal screen show
-  `CloudLaneHeaderStateButton` and its status sheet
-  (`CloudLaneStatusSheet.swift`, wording in `CloudLaneStatusModel.swift`).
+  `CloudLaneHeaderStateButton.swift` (a glass "Linux · Awake" pill on a wide
+  header, the round mark on a narrow one) and its status sheet
+  (`CloudLaneStatusSheet.swift`, wording in `CloudLaneStatusModel.swift`,
+  shared rows and state cards in `CloudLaneStatusRows.swift`). The sheet and
+  the phone's computer page (`CloudMachineFacts.swift`) draw the same Dusk
+  machine card as desktop: the hero, an equal dock (Linux: Resize, Grow disk,
+  Sleep or Wake; a Mac: View screen, Stop or Start), the meters, the cost
+  tiles (Rate now, This run, Credits left), what uses the disk with Clear,
+  and the inspector. The views are in `CloudMachineCard.swift`; the numbers,
+  words and the one status poll (every 12 s, only while a card is open, the
+  app is in front and the computer is on) are in `CloudMachineTelemetry.swift`.
+  Clear caches and Free computer run through `CloudComputerActions.swift`
+  (one action per computer across both screens). A Mac's View screen
+  (`CloudMacScreenSheet.swift`) is watch-only; taking control stays in the
+  lane's Tools viewer, which holds the control lease. Grow disk on the phone
+  offers whole disk steps up to the size's maximum and runs the server's
+  disk-grow save, so running turns continue.
 - **CLI**: `daex cloud` (`daex help cloud`), `daex chat create --machine cloud`.
 - **Phone**: the `cloud.read` / `cloud.write` sync commands.
 - `BringYourOwnCloudCard.tsx` is layout only behind

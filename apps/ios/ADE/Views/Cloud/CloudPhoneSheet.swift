@@ -19,6 +19,7 @@ struct CloudIphoneSheet: View {
   @ObservedObject private var accountStore = AccountCloudStore.shared
   @Environment(\.dismiss) private var dismiss
   @Environment(\.scenePhase) private var scenePhase
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
   /// Bumped by Try again, and after Start or Stop, to restart the read loop.
   @State private var pollGeneration = 0
 
@@ -222,6 +223,7 @@ struct CloudIphoneSheet: View {
           CloudPhoneProviderPicker(account: account, syncService: model.syncService)
             .adeKitCard()
         }
+        CloudIphoneInspector(status: status, words: words)
         Spacer(minLength: 0)
       }
       .padding(16)
@@ -234,16 +236,12 @@ struct CloudIphoneSheet: View {
     VStack(spacing: 10) {
       header(status)
         .padding(.horizontal, 16)
-      Text(cloudIphoneIdleRule(status.phone))
-        .font(.system(size: 12))
-        .foregroundStyle(ADEColor.textMuted)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .fixedSize(horizontal: false, vertical: true)
-        .padding(.horizontal, 16)
       if let notice = cloudIphoneStopNotice(status) {
-        Text(notice)
-          .font(.system(size: 12))
+        // One quiet warning line, not a banner (desktop's sheet).
+        Label(notice, systemImage: "exclamationmark.triangle.fill")
+          .font(.caption)
           .foregroundStyle(ADEColor.warning)
+          .frame(maxWidth: .infinity, alignment: .leading)
           .fixedSize(horizontal: false, vertical: true)
           .padding(.horizontal, 16)
       }
@@ -270,6 +268,9 @@ struct CloudIphoneSheet: View {
         .fill(Color.black)
       if let link = model.link, let url = cloudIphoneViewURL(link.url), model.linkError == nil {
         NoMacViewerWebView(url: url, allowsNavigation: cloudIphoneAllowsNavigation, onLoadError: { model.pageFailed($0) })
+      } else if model.isPreview {
+        // A DEBUG preview has no live page: a clean stand-in screen, not a spinner.
+        CloudIphonePreviewScreen()
       } else if model.linkLoading {
         ProgressView().tint(.white)
       } else if let error = model.linkError {
@@ -295,21 +296,40 @@ struct CloudIphoneSheet: View {
   }
 
   private var controls: some View {
-    HStack(spacing: 8) {
+    // Side by side; stacked at the largest text sizes, where three don't fit.
+    let layout = dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))
+    return layout {
       Button {
         ADEHaptics.light()
         Task { await model.screenshot() }
       } label: {
         if model.screenshotting {
           ProgressView()
+        } else if model.keepsOn {
+          // Three buttons share the row: the camera alone, named for VoiceOver.
+          Label("Screenshot", systemImage: "camera").labelStyle(.iconOnly)
         } else {
           Label("Screenshot", systemImage: "camera")
         }
       }
       .buttonStyle(ADEKitButtonStyle())
       .disabled(model.screenshotting || model.stopping)
+      .accessibilityLabel("Screenshot")
 
-      Spacer(minLength: 8)
+      if !dynamicTypeSize.isAccessibilitySize { Spacer(minLength: 8) }
+
+      if model.keepsOn {
+        // One cheap call to the phone, which counts as use: its idle stop starts over.
+        Button {
+          ADEHaptics.light()
+          Task { await model.keepOn() }
+        } label: {
+          Label(model.keeping ? "Keeping on" : "Keep on", systemImage: "hand.tap")
+        }
+        .buttonStyle(ADEKitButtonStyle())
+        .disabled(model.keeping || model.stopping)
+        .accessibilityHint("Starts the idle stop over. It never starts a phone.")
+      }
 
       stopButton(wide: false)
     }
@@ -328,7 +348,7 @@ struct CloudIphoneSheet: View {
       if model.stopping {
         ProgressView()
       } else {
-        Label("Stop", systemImage: "stop.fill")
+        Label("Stop phone", systemImage: "stop.fill")
       }
     }
     .buttonStyle(ADEKitButtonStyle(tone: .crit, wide: wide))
@@ -371,44 +391,37 @@ struct CloudIphoneSheet: View {
 
   // MARK: - Shared pieces
 
+  /// The Midnight-glass hero: the device, its state and the run, with why it
+  /// has its price; while it runs, desktop's even 2x2 grid under it.
   private func header(_ status: CloudIphoneStatus) -> some View {
-    VStack(alignment: .leading, spacing: 4) {
-      headerRow(status)
-      // Why the live phone has the full price, as desktop's sheet says it.
-      if status.phone != nil, let reason = phonePriceNow?.reason {
-        Text(reason)
-          .font(.system(size: 12))
-          .foregroundStyle(ADEColor.textMuted)
-          .fixedSize(horizontal: false, vertical: true)
+    VStack(alignment: .leading, spacing: 10) {
+      let reason = status.phone != nil ? phonePriceNow?.reason : nil
+      let creditsLeft = status.minutes.map { words.phoneLeft($0).text }
+      if !status.isReady {
+        CloudMachineHeroCard(hero: cloudIphoneHero(status, reason: reason, creditsLeft: creditsLeft))
+      }
+      if status.isReady, let phone = status.phone {
+        // A clock for the grid only, while the phone runs and the sheet is up:
+        // every second in the idle stop's last 90 seconds, else every 15.
+        let idleLeft = cloudIphoneIdleLeft(status: status, phone: phone, now: Date())
+        TimelineView(CloudIdleCountdownSchedule(deadline: idleLeft.map { Date().addingTimeInterval($0) })) { context in
+          // The hero's "Up …" and the grid share one clock.
+          VStack(alignment: .leading, spacing: 10) {
+            CloudMachineHeroCard(hero: cloudIphoneHero(status, reason: reason, creditsLeft: creditsLeft, perMinuteMilli: phoneRateMilliPerMinute, words: words, now: context.date))
+            CloudIphoneRunGrid(status: status, phone: phone, now: context.date, perMinuteMilli: phoneRateMilliPerMinute, creditsLeft: accountStore.account.map { words.amount($0.hoursLeftMilli) }, words: words)
+          }
+        }
       }
     }
   }
 
-  private func headerRow(_ status: CloudIphoneStatus) -> some View {
-    HStack(spacing: 8) {
-      ADEKitDot(tone: status.isReady ? .ok : (status.isStarting ? .warn : .neutral), size: 7)
-      Text(cloudIphoneDeviceName(status.phone?.device))
-        .font(.system(size: 13, weight: .semibold))
-        .foregroundStyle(ADEColor.textPrimary)
-        .lineLimit(1)
-      if status.phone != nil, let price = phonePriceNow {
-        Text(price.short)
-          .font(.system(size: 12))
-          .foregroundStyle(ADEColor.textSecondary)
-          .lineLimit(1)
-          .fixedSize()
-      }
-      Spacer(minLength: 8)
-      if let minutes = status.minutes {
-        let left = words.phoneLeft(minutes)
-        Text(left.text)
-          .font(.adeMono(12.5))
-          .foregroundStyle(minutes.left > 0 ? ADEColor.textSecondary : ADEColor.danger)
-          .lineLimit(1)
-          .fixedSize()
-          .accessibilityLabel(left.spoken)
-      }
+  /// What the phone costs a minute now: the server's price, else the account's rate.
+  private var phoneRateMilliPerMinute: Double {
+    // The server's price only when it is this phone's (or names none).
+    if let price = accountStore.account?.pricing?.phone, price.phoneId == nil || price.phoneId == model.status?.phone?.id {
+      return Double(price.rateMilli)
     }
+    return Double(words.phoneMilliPerMinute)
   }
 
   private func failedContent(_ message: String) -> some View {
@@ -455,6 +468,7 @@ final class CloudIphoneModel: ObservableObject {
   @Published private(set) var starting = false
   @Published private(set) var stopping = false
   @Published private(set) var screenshotting = false
+  @Published private(set) var keeping = false
   @Published private(set) var actionError: String?
   /// Why the phone on screen went away, once the sheet sees it end: a phone
   /// that ended by itself is no longer in the status, so its reason is kept here.
@@ -508,6 +522,15 @@ final class CloudIphoneModel: ObservableObject {
     if previewSeeded { return true }
     #endif
     return service.supportsCloudIphone(sessionId: sessionId)
+  }
+
+  /// A DEBUG preview's seeded model: no live page behind it.
+  var isPreview: Bool {
+    #if DEBUG
+    previewSeeded
+    #else
+    false
+    #endif
   }
 
   #if DEBUG
@@ -761,6 +784,32 @@ final class CloudIphoneModel: ObservableObject {
     }
   }
 
+  /// The chat's brain has Keep on, and the phone runs.
+  var keepsOn: Bool {
+    status?.isReady == true && !viaAccount && (isPreview || service.supportsCloudIphoneKeepOn(sessionId: sessionId))
+  }
+
+  /// "Keep on": the phone's idle stop starts over; then the status is read again.
+  func keepOn() async {
+    guard !keeping else { return }
+    keeping = true
+    actionError = nil
+    defer { keeping = false }
+    do {
+      if try await service.keepCloudIphoneOn(sessionId: sessionId) {
+        ADEHaptics.success()
+      } else {
+        actionError = "Couldn't keep it on: the phone isn't ready any more."
+        ADEHaptics.error()
+      }
+    } catch {
+      actionError = "Couldn't keep it on: \(Self.message(for: error))"
+      ADEHaptics.error()
+    }
+    // Either way the status is read again, so a phone that ended clears at once.
+    await refreshStatus()
+  }
+
   /// Try again drops a failed page or link so the loop reads a fresh one.
   func prepareToRetry() {
     actionError = nil
@@ -849,94 +898,6 @@ func cloudIphoneEndLine(_ phone: CloudIphoneStatus.Phone?) -> String? {
   // credits keeps its minutes: one line that is true for both.
   case "spend_cap": return "It reached its spend limit."
   default: return "It ended."
-  }
-}
-
-// MARK: - Tester provider pick
-
-/// "Cloud iPhone provider (testers)": a tester's pick of who runs their ADE
-/// Cloud iPhones, Auto (the server's order), NoMac or Revyl. Shown only in
-/// ADE's Beta and Debug builds, and only to an account the server sends
-/// `phone.providerChoice` to (the iPhone's beta list). The pick is the
-/// account's, so it goes to the account server with the account's own
-/// sign-in and no machine; the next phone starts there, a running one keeps
-/// its own. A refusal shows the server's sentence.
-struct CloudPhoneProviderPicker: View {
-  let account: CloudPhoneAccount
-  let syncService: SyncService
-  /// After a save: a page whose account came through a computer reads it again.
-  var onSaved: () async -> Void = {}
-  /// The pick while it saves, and until the account read shows it.
-  @State private var pending: String?
-  @State private var saving = false
-  @State private var error: String?
-
-  static let choices: [(value: String, title: String)] = [("auto", "Auto"), ("nomac", "NoMac"), ("revyl", "Revyl")]
-
-  /// Only ADE's Beta and Debug builds offer the pick; the App Store build never does.
-  static var buildOffersPick: Bool {
-    #if ADE_BETA_APP || DEBUG
-    true
-    #else
-    false
-    #endif
-  }
-
-  static func shows(_ account: CloudPhoneAccount?) -> Bool {
-    buildOffersPick && account?.phone?.providerChoice != nil
-  }
-
-  private var choice: String { account.phone?.providerChoice ?? "auto" }
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: 8) {
-      HStack(spacing: 8) {
-        Text("Cloud iPhone provider (testers)")
-          .font(.system(size: 13, weight: .semibold))
-          .foregroundStyle(ADEColor.textPrimary)
-          .fixedSize(horizontal: false, vertical: true)
-        Spacer(minLength: 0)
-        if saving { ProgressView().controlSize(.small) }
-      }
-      ADEKitSegmented(
-        selection: Binding(get: { pending ?? choice }, set: { save($0) }),
-        options: Self.choices
-      )
-      .disabled(saving)
-      .accessibilityLabel("Cloud iPhone provider")
-      Text("The next phone starts there. A phone that's running keeps its own.")
-        .font(.system(size: 12))
-        .foregroundStyle(ADEColor.textMuted)
-        .fixedSize(horizontal: false, vertical: true)
-      if let error {
-        Text(error)
-          .font(.system(size: 12.5))
-          .foregroundStyle(ADEColor.danger)
-          .fixedSize(horizontal: false, vertical: true)
-      }
-    }
-    .onChange(of: choice) { _, now in
-      if now == pending { pending = nil }
-    }
-  }
-
-  private func save(_ provider: String) {
-    guard !saving, provider != (pending ?? choice) else { return }
-    saving = true
-    error = nil
-    pending = provider
-    ADEHaptics.light()
-    Task {
-      if let failure = await AccountCloudStore.shared.setPhoneProvider(provider, using: syncService) {
-        error = failure
-        pending = nil
-        ADEHaptics.error()
-      } else {
-        await onSaved()
-        if choice == provider { pending = nil }
-      }
-      saving = false
-    }
   }
 }
 
