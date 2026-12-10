@@ -189,13 +189,17 @@ function SourceGroup({
 export function ChatSourcesPanel({
   sources,
   turnId = null,
+  revealNonce = 0,
   onShowAll,
 }: {
   sources: ChatSources;
   turnId?: string | null;
+  /** Incremented each time a turn's "N sources" chip is clicked, so clicking the active turn chip again re-expands Sources. */
+  revealNonce?: number;
   onShowAll?: () => void;
 }) {
   const turnSources = turnId ? sources.byTurn.get(turnId) ?? null : null;
+  const hasTurnSources = turnSources !== null;
   const list = turnSources ?? sources.sources;
   const rootRef = useRef<HTMLElement | null>(null);
   // Expanded groups, per view: the whole chat and each turn keep their own.
@@ -203,13 +207,16 @@ export function ChatSourcesPanel({
   const viewKey = turnSources ? `turn:${turnId}` : "all";
   const [collapsed, setCollapsed] = useState(false);
 
-  // Opened from a turn's chip: expand if collapsed and bring the section into view.
+  // Opened from a turn's chip: expand if collapsed and bring the section into
+  // view. Depend on `hasTurnSources` + `revealNonce` rather than the
+  // `turnSources` array reference so streaming events do not re-expand after a
+  // user collapse, while clicking the active turn chip again still expands it.
   useEffect(() => {
-    if (turnSources) {
+    if (hasTurnSources) {
       setCollapsed(false);
       rootRef.current?.scrollIntoView?.({ block: "start" });
     }
-  }, [turnId, turnSources]);
+  }, [turnId, hasTurnSources, revealNonce]);
 
   if (list.length === 0) return null;
   const grouped = new Map<ChatSourceGroup, ChatSource[]>();

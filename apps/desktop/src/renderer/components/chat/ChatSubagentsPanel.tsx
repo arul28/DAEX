@@ -1258,10 +1258,9 @@ function SubagentRow({
               {sentenceCase(kindLabel)}
             </span>
           ) : null}
-          {modelAttribution && compactModelLabel ? (
+          {modelAttribution && (compactModelLabel || modelAttribution.effortLabel) ? (
             <span className="ml-1.5 font-sans text-[11px] tracking-[0.01em] text-fg/45">
-              {compactModelLabel}
-              {modelAttribution.effortLabel ? ` · ${modelAttribution.effortLabel}` : null}
+              {[compactModelLabel, modelAttribution.effortLabel].filter(Boolean).join(" · ")}
               {modelAttribution.inherited ? (
                 <span className="text-fg/28"> · inherited</span>
               ) : null}

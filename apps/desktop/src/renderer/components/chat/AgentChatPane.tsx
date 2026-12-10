@@ -6038,8 +6038,10 @@ export function AgentChatPane({
   // The thread's "N sources" chip opens the drawer with Sources narrowed to
   // that turn; the section's "Show all" clears it.
   const [sourcesTurnFilter, setSourcesTurnFilter] = useState<string | null>(null);
+  const [sourcesRevealNonce, setSourcesRevealNonce] = useState(0);
   const openTurnSources = useCallback((turnId: string) => {
     setSourcesTurnFilter(turnId);
+    setSourcesRevealNonce((current) => current + 1);
     setChatActionsOpen(true);
   }, []);
   const clearSourcesTurnFilter = useCallback(() => setSourcesTurnFilter(null), []);
@@ -24659,6 +24661,7 @@ export function AgentChatPane({
               key={selectedSessionId ?? "none"}
               sources={selectedChatSources}
               turnId={sourcesTurnFilter}
+              revealNonce={sourcesRevealNonce}
               onShowAll={clearSourcesTurnFilter}
             />
           ),

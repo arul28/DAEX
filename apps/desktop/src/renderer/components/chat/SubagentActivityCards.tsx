@@ -616,17 +616,18 @@ export function SubagentResultCard({
  * grid, a lone card stays half-width on wide panes, and a single trailing card
  * keeps normal column width rather than stretching across all six tracks
  * (`subagentCardGridSpan`). Breakpoints match `subagentCardGridColumns` (two
- * columns from 472px, three from 712px). Literal strings keep Tailwind happy.
+ * columns from 470px, three from 708px with 232px min card width + 6px gap).
+ * Literal strings keep Tailwind happy.
  */
 const SPAN_ONE_COLUMN = "col-span-6";
 const SPAN_AT_TWO_COLUMNS: Record<number, string> = {
-  3: "@min-[472px]:col-span-3",
-  6: "@min-[472px]:col-span-6",
+  3: "@min-[470px]:col-span-3",
+  6: "@min-[470px]:col-span-6",
 };
 const SPAN_AT_THREE_COLUMNS: Record<number, string> = {
-  2: "@min-[712px]:col-span-2",
-  3: "@min-[712px]:col-span-3",
-  6: "@min-[712px]:col-span-6",
+  2: "@min-[708px]:col-span-2",
+  3: "@min-[708px]:col-span-3",
+  6: "@min-[708px]:col-span-6",
 };
 
 /** The span classes for card `index` of `count` at every column count. */
@@ -811,6 +812,22 @@ export function SubagentCardGrid<Member extends { key: string }>({
   );
 }
 
+const COLLAPSED_SUBAGENT_RUN_KEYS = new Set<string>();
+const MAX_COLLAPSED_SUBAGENT_RUN_KEYS = 250;
+
+function setRunCollapsedMemory(runKey: string, collapsed: boolean): void {
+  if (!runKey) return;
+  if (!collapsed) {
+    COLLAPSED_SUBAGENT_RUN_KEYS.delete(runKey);
+    return;
+  }
+  if (COLLAPSED_SUBAGENT_RUN_KEYS.size >= MAX_COLLAPSED_SUBAGENT_RUN_KEYS) {
+    const oldest = COLLAPSED_SUBAGENT_RUN_KEYS.values().next().value;
+    if (oldest !== undefined) COLLAPSED_SUBAGENT_RUN_KEYS.delete(oldest);
+  }
+  COLLAPSED_SUBAGENT_RUN_KEYS.add(runKey);
+}
+
 /** Collapsible run group: status header above the grid for runs of 4+ agents. */
 export function SubagentRunGroup({
   members,
@@ -819,13 +836,20 @@ export function SubagentRunGroup({
   members: readonly SubagentCardGridMember[];
   renderCard: (member: SubagentCardGridMember) => React.ReactNode;
 }) {
-  const [collapsed, setCollapsed] = useState(false);
+  // Stable key of the run (same first-member key `groupSubagentCardGrids` uses)
+  // so collapse state survives virtualized row unmount/remount in long threads.
+  const runKey = members[0]?.key ?? "";
+  const [collapsed, setCollapsed] = useState(() => (runKey ? COLLAPSED_SUBAGENT_RUN_KEYS.has(runKey) : false));
   return (
     <>
       <SubagentRunHeader
         members={members}
         collapsed={collapsed}
-        onToggleCollapse={() => setCollapsed((current) => !current)}
+        onToggleCollapse={() => {
+          const next = !collapsed;
+          setRunCollapsedMemory(runKey, next);
+          setCollapsed(next);
+        }}
       />
       {collapsed ? null : (
         <SubagentCardGrid members={members} renderCard={renderCard} />
