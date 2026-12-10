@@ -71,6 +71,7 @@ function createService(options?: {
   remoteCommandResultMaxBytes?: number;
   workToolsStateService?: Record<string, unknown>;
   builtInBrowserService?: Record<string, unknown>;
+  cloudPhoneActions?: () => Record<string, unknown> | null;
 }) {
   const ptyService = {
     resumeSession: vi.fn().mockResolvedValue({
@@ -135,6 +136,7 @@ function createService(options?: {
     ...(options?.attachmentUploads ? { attachmentUploads: options.attachmentUploads } : {}),
     ...(options?.workToolsStateService ? { workToolsStateService: options.workToolsStateService } : {}),
     ...(options?.builtInBrowserService ? { builtInBrowserService: options.builtInBrowserService } : {}),
+    ...(options?.cloudPhoneActions ? { cloudPhoneActions: options.cloudPhoneActions } : {}),
     ...(options?.remoteCommandResultMaxBytes != null
       ? { remoteCommandResultMaxBytes: options.remoteCommandResultMaxBytes }
       : {}),
@@ -898,6 +900,26 @@ describe("machine_stats remote commands", () => {
     await expect(service.execute(makePayload("machine_stats.stopProcessGroup", {}))).rejects.toThrow(/groupKey/);
     await expect(service.execute(makePayload("machine_stats.stopProcessGroup", { groupKey: "user_app:chrome", force: "yes" })))
       .rejects.toThrow(/force/);
+  });
+});
+
+describe("cloudPhone.status", () => {
+  // The phone's "In this chat" tile is `chatUse`, which `getStatus` answers only
+  // for a call stamped with a chat. The asking chat must reach it; an older
+  // caller with no chat must still get the account's status.
+  it("forwards the asking chat to getStatus and still answers without one", async () => {
+    const getStatus = vi.fn(async (args: unknown) => ({ access: "on", args }));
+    const { service } = createService({ cloudPhoneActions: () => ({ getStatus }) });
+
+    await service.execute(makePayload("cloudPhone.status", { chatSessionId: " chat-1 " }));
+    await service.execute(makePayload("cloudPhone.status", { sessionId: "chat-2" }));
+    await service.execute(makePayload("cloudPhone.status", {}));
+
+    expect(getStatus.mock.calls.map(([args]) => args)).toEqual([
+      { approval: { chatSessionId: "chat-1" } },
+      { approval: { chatSessionId: "chat-2" } },
+      {},
+    ]);
   });
 });
 

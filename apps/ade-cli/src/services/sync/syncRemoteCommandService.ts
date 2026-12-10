@@ -7626,7 +7626,15 @@ function registerCloudPhoneRemoteCommands({ args, register }: RemoteCommandRegis
     return await (handler as (values: unknown) => Promise<unknown>).call(service, input);
   };
 
-  register("cloudPhone.status", { viewerAllowed: true }, async () => await call("getStatus", {}));
+  // The asking chat (`chatSessionId`, or the envelope's `sessionId`) gets its own
+  // phone use back (`chatUse`, the "In this chat" tile). `getStatus` reads it from
+  // the same `approval` stamp an agent's call carries; it is a read, so a
+  // paired viewer naming a chat only learns what that chat's phones used.
+  // Older callers send `{}` and get the account's status alone.
+  register("cloudPhone.status", { viewerAllowed: true }, async (payload) => {
+    const chatSessionId = asTrimmedString(payload.chatSessionId) ?? asTrimmedString(payload.sessionId);
+    return await call("getStatus", chatSessionId ? { approval: { chatSessionId } } : {});
+  });
   register("cloudPhone.view", { viewerAllowed: false, controllerAllowed: true }, async (payload) =>
     await call("view", payload.control === undefined ? {} : { control: payload.control }));
   register("cloudPhone.start", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) =>

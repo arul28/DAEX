@@ -143,7 +143,7 @@ function CloudMachineHero({
       <DuskHeader
         variant={facts.os}
         resting={facts.power === "asleep"}
-        badge={facts.os === "mac" ? <AppleGlyph size={17} /> : <LinuxGlyph size={19} />}
+        badge={facts.os === "mac" ? <AppleGlyph size={17} /> : <LinuxGlyph size={24} />}
         title={identity.title}
         specs={identity.tier ? (
           <span className="adecm-head-spec">

@@ -223,7 +223,8 @@ extension SyncService {
     try decode(
       try await sendCloudIphoneCommand(
         "cloudPhone.status",
-        args: [:],
+        // The chat asking: its brain answers what this chat's phones used (`chatUse`).
+        args: ["chatSessionId": sessionId],
         sessionId: sessionId,
         timeoutNanoseconds: Self.cloudIphoneRequestTimeoutNanoseconds
       ),
