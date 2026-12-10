@@ -245,6 +245,7 @@ import {
 } from "./prCommentMutations";
 import { redactGitOutput } from "../../utils/redaction";
 import { BRAND } from "../../../shared/brand";
+import { runWithCaller } from "../runtime/callerScope";
 
 type CreatePrFromLaneInternalArgs = CreatePrFromLaneArgs & {
   skipBranchPush?: boolean;
@@ -11852,11 +11853,27 @@ export function createPrService({
   // TTL-cached + single-flighted primitives; every phase is wrapped so a
   // failure never throws out of reconcile.
   // -------------------------------------------------------------------------
+  /**
+   * A focus catch-up is background work: nobody pressed anything, and it can
+   * refresh up to 25 PRs (about 150 requests). It waits out the quota reserve
+   * like the poller (`getBackgroundRequestPauseUntilMs`) and spends under the
+   * background ceiling (`githubRequestGate.ts`). `force` is the person's
+   * "Reconcile now", which is exempt from both.
+   */
   const reconcileOnFocus = async (
     opts: { force?: boolean } = {},
   ): Promise<{ open: number; healed: number; closedSwept: boolean }> => {
-    const zero = { open: 0, healed: 0, closedSwept: false };
     const force = opts?.force === true;
+    if (!force && (await githubService.getBackgroundRequestPauseUntilMs?.() ?? 0) > Date.now()) {
+      return { open: 0, healed: 0, closedSwept: false };
+    }
+    return await runWithCaller({ background: !force }, () => reconcileOnFocusRun(force));
+  };
+
+  const reconcileOnFocusRun = async (
+    force: boolean,
+  ): Promise<{ open: number; healed: number; closedSwept: boolean }> => {
+    const zero = { open: 0, healed: 0, closedSwept: false };
     // Single-flight: a reconcile already in progress wins.
     if (reconcileRunning) return zero;
     const startedMs = Date.now();

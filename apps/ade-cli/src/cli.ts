@@ -217,6 +217,8 @@ import {
 import { projectRegistryDiagnosticAttachment } from "./services/projects/projectRegistryJournal";
 import { initBrainSentry } from "./sentry/initBrain";
 import { startBrainClientUpdateCheck } from "./services/runtime/brainClientUpdateCheck";
+import { treatUnscopedWorkAsBackground } from "../../desktop/src/main/services/runtime/callerScope";
+import { keepGithubConditionalRequestsIn } from "../../desktop/src/main/services/github/githubConditionalRequestStore";
 import { cloudChatSessionUpdate, type ApplyChatSettings } from "./services/cloudChats/queuedChatSettings";
 import { brainReportsAsRelease } from "./sentry/brainBuild";
 import { setSentryEventMirror, setSentryUserResolver } from "../../desktop/src/shared/sentry/eventFilter";
@@ -32831,6 +32833,19 @@ async function runServe(
   // A brain starts with the desktop app on a cold launch: its background
   // provider CLI work waits out the launch (`launchQuiet.ts`).
   armLaunchQuiet();
+  // Work outside any client's request is the brain's own (pollers, timers):
+  // its GitHub requests share the background ceiling (`githubRequestGate.ts`).
+  treatUnscopedWorkAsBackground();
+  // ETags outlive a brain start, so its first reads are free 304s, not a
+  // counted re-read of everything (`githubConditionalRequestStore.ts`).
+  keepGithubConditionalRequestsIn(path.join(resolveMachineAdeLayout().adeDir, "cache"), {
+    warn: (event, meta) => {
+      try {
+        process.stderr.write(`${event} ${JSON.stringify(meta ?? {})}
+`);
+      } catch {}
+    },
+  });
   // Below the owner's minimum: one stderr line, and no Sentry errors from
   // this build. Never blocks the brain (a cloud computer's account updates it).
   startBrainClientUpdateCheck({ version: BUNDLED_VERSION || null });

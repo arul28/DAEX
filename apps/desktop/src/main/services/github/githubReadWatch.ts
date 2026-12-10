@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { callerIsBackground, currentCallerScope, runInCallerScope } from "../runtime/callerScope";
 import type { GithubCredentialKeys } from "./githubCredentialHealth";
 import type { GitHubRateLimitError } from "./githubRateLimit";
 
@@ -75,6 +76,74 @@ export function passGithubReadSeen(seen: GithubReadSeen): void {
 }
 
 /**
+ * Everyone waiting on one shared read. The read runs under its own caller
+ * scope (`callerScope.ts`), not the scope of whoever happened to start it:
+ *
+ * - it is cancelled only when every caller waiting on it has stopped waiting
+ *   (one window closing must not fail the same read for another window), and
+ *   never while a caller with no way to cancel waits;
+ * - it is background work only while nobody but background work waits on it,
+ *   so a person who opens a PR a poller is reading lifts the read out of the
+ *   background ceiling at its next request.
+ */
+type SharedReadCallers = {
+  controller: AbortController;
+  /** Callers still waiting that can stop waiting. */
+  cancellable: number;
+  /** A caller with no signal waits: the read is never cancelled. */
+  pinned: boolean;
+  /** People waiting (callers not background). */
+  people: number;
+};
+
+/** By the promise every caller of one shared read is handed. */
+const sharedReadCallers = new WeakMap<Promise<unknown>, SharedReadCallers>();
+
+function startSharedRead<T>(read: () => Promise<T>): { callers: SharedReadCallers; run: () => Promise<GithubWatchedRead<T>> } {
+  const callers: SharedReadCallers = { controller: new AbortController(), cancellable: 0, pinned: false, people: 0 };
+  return {
+    callers,
+    run: () => runInCallerScope(
+      { signal: callers.controller.signal, background: () => callers.people === 0 },
+      () => watchGithubRead(read),
+    ),
+  };
+}
+
+/** Counts the current caller in; returns how it leaves once it has its answer. */
+function joinSharedReadCallers(callers: SharedReadCallers): () => void {
+  const signal = currentCallerScope()?.signal ?? null;
+  const person = !callerIsBackground();
+  let present = true;
+  if (person) callers.people += 1;
+  const leave = (): void => {
+    if (!present) return;
+    present = false;
+    if (person) callers.people -= 1;
+  };
+  if (!signal) {
+    callers.pinned = true;
+    return leave;
+  }
+  callers.cancellable += 1;
+  const onAbort = (): void => {
+    leave();
+    callers.cancellable -= 1;
+    if (callers.cancellable === 0 && !callers.pinned) callers.controller.abort(signal.reason);
+  };
+  if (signal.aborted) {
+    onAbort();
+    return () => {};
+  }
+  signal.addEventListener("abort", onAbort, { once: true });
+  return () => {
+    signal.removeEventListener("abort", onAbort);
+    if (present) callers.cancellable -= 1;
+    leave();
+  };
+}
+
+/**
  * One caller's turn at a read that may be shared. `share` either starts the
  * read (`start` runs `read` inside its own watch) or returns the watched read
  * already in flight or kept; either way this caller is handed what it saw, or
@@ -85,15 +154,32 @@ export async function joinGithubRead<T>(
   read: () => Promise<T>,
 ): Promise<T> {
   let watched: GithubWatchedRead<T>;
+  let started = null as SharedReadCallers | null;
+  let leave: () => void = () => {};
   try {
-    watched = await share(() => watchGithubRead(read));
+    const shared = share(() => {
+      const start = startSharedRead(read);
+      started = start.callers;
+      // Counted before the read runs: it may start a nested shared read
+      // before its first await, and that one must see a person waiting.
+      leave = joinSharedReadCallers(start.callers);
+      return start.run();
+    });
+    if (started) sharedReadCallers.set(shared, started);
+    else {
+      const callers = sharedReadCallers.get(shared);
+      if (callers) leave = joinSharedReadCallers(callers);
+    }
+    watched = await shared;
   } catch (error) {
+    leave();
     // Only a `GitHubRateLimitError` was noted (`noteGithubRefusal`).
     if (error !== null && typeof error === "object" && refusedByOfRefusal.has(error)) {
       passGithubReadSeen({ refusals: [error as GitHubRateLimitError], answeredBy: [], refusedBy: [...githubRefusedBy(error)] });
     }
     throw error;
   }
+  leave();
   passGithubReadSeen(watched.seen);
   return watched.value;
 }

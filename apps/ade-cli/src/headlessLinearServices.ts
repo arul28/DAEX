@@ -87,7 +87,8 @@ import {
   type GithubRequestAccountingContext,
   type GithubRequestTokenSource,
 } from "../../desktop/src/main/services/github/githubRequestAccounting";
-import { acquireGithubRequestSlot } from "../../desktop/src/main/services/github/githubRequestGate";
+import { acquireGithubRequestSlot, githubRequestSignal } from "../../desktop/src/main/services/github/githubRequestGate";
+import { callerStoppedWaitingError, isCallerStoppedWaiting, runWithCaller } from "../../desktop/src/main/services/runtime/callerScope";
 import {
   GITHUB_REST_ISSUE_PR_LIST_MAX_PAGES,
   collectGithubRestPages,
@@ -147,7 +148,7 @@ import {
 } from "../../desktop/src/shared/githubApiPath";
 import { codedError } from "../../desktop/src/shared/codedError";
 import { markExpected } from "../../desktop/src/shared/expectedError";
-import { createGithubConditionalRequestCache } from "../../desktop/src/shared/githubConditionalRequestCache";
+import { githubConditionalRequestKey, sharedGithubConditionalRequestCache } from "../../desktop/src/main/services/github/githubConditionalRequestStore";
 import {
   clearGithubCredentialHealth,
   githubBackgroundRequestPauseUntilMs,
@@ -914,11 +915,18 @@ async function fetchGitHub(
   fetchImpl: typeof fetch = fetch,
   accounting?: GithubRequestAccountingContext,
 ): Promise<Response> {
+  // A read stops when the caller waiting on it has gone (`callerScope.ts`).
+  const upstreamSignal = githubRequestSignal(input, init);
   // Waiting for a slot happens before the timeout starts: the timeout is for
   // GitHub's answer, not for ADE's own queue.
-  const releaseSlot = await acquireGithubRequestSlot(init.signal);
+  let releaseSlot: Awaited<ReturnType<typeof acquireGithubRequestSlot>>;
+  try {
+    releaseSlot = await acquireGithubRequestSlot(upstreamSignal);
+  } catch (error) {
+    if (upstreamSignal?.aborted) throw callerStoppedWaitingError(upstreamSignal.reason);
+    throw error;
+  }
   const controller = new AbortController();
-  const upstreamSignal = init.signal;
   const abortFromUpstream = (): void => controller.abort(upstreamSignal?.reason);
   if (upstreamSignal?.aborted) abortFromUpstream();
   else upstreamSignal?.addEventListener("abort", abortFromUpstream, { once: true });
@@ -929,6 +937,8 @@ async function fetchGitHub(
   let response: Response;
   try {
     response = await fetchImpl(input, { ...init, signal: controller.signal });
+    // GitHub does not charge a 304: its place under the background ceiling goes back.
+    releaseSlot({ uncounted: response.status === 304 });
     recordGithubRequestResponse({
       url: input,
       context: accounting,
@@ -937,7 +947,11 @@ async function fetchGitHub(
     });
   } catch (error) {
     release();
+    // No answer: GitHub may never have seen it, so it does not hold a place under the ceiling.
+    releaseSlot({ uncounted: true });
     recordGithubRequestTransportFailure({ url: input, context: accounting });
+    // The caller stopped waiting: say so, not "timed out".
+    if (upstreamSignal?.aborted) throw callerStoppedWaitingError(upstreamSignal.reason);
     if (error instanceof Error && error.name === "AbortError") {
       throw githubTimeoutError("request");
     }
@@ -1599,7 +1613,9 @@ export function createHeadlessGitHubService(
     });
   };
 
-  const conditionalRequestCache = createGithubConditionalRequestCache();
+  // One per process, shared by every project's service and every credential
+  // of one GitHub user; the brain keeps it across starts (`githubConditionalRequestStore.ts`).
+  const conditionalRequestCache = sharedGithubConditionalRequestCache();
 
   const requestRawWithCredentialFallback = async (
     args: GithubRawRequestArgs,
@@ -1711,7 +1727,7 @@ export function createHeadlessGitHubService(
         firstUnavailable ??= cooldown;
         continue;
       }
-      const cacheKey = `${githubCredentialTokenDigest(candidate.token)}:${accept}:${url.toString()}`;
+      const cacheKey = githubConditionalRequestKey(candidate, accept, url.toString());
       const headers: Record<string, string> = {
         accept,
         authorization: `Bearer ${candidate.token}`,
@@ -1719,11 +1735,15 @@ export function createHeadlessGitHubService(
         ...(args.body == null ? {} : { "content-type": "application/json" }),
       };
       let releaseConditionalRequest: (() => void) | null = null;
+      // What a 304 answers with: the entry whose ETag was sent, this
+      // credential's own or one borrowed from another credential.
+      let conditionalEntry: { data: unknown; linkHeader: string | null } | null = null;
       if (args.method === "GET") {
         const conditional = conditionalRequestCache.begin(cacheKey);
         if (conditional) {
           headers["if-none-match"] = conditional.entry.etag;
           releaseConditionalRequest = conditional.release;
+          conditionalEntry = conditional.entry;
         }
       }
       // A request that never got an answer from GitHub — a hang, a timeout, a
@@ -1736,6 +1756,8 @@ export function createHeadlessGitHubService(
       // carry no cooldown, so it can never park a credential the user's next
       // action needs.
       const recordTransportFailure: (error: unknown) => never = (error) => {
+        // The caller stopped waiting: GitHub did nothing wrong.
+        if (isCallerStoppedWaiting(error)) throw error;
         recordGithubOperationFailure(
           candidate,
           classifyGitHubAuthFailure({
@@ -1763,7 +1785,7 @@ export function createHeadlessGitHubService(
         releaseConditionalRequest?.();
       }
       if (response.status === 304) {
-        const cached = conditionalRequestCache.get(cacheKey);
+        const cached = conditionalEntry;
         if (cached) {
           recordGithubCredentialSuccess(candidate, response.headers);
           repositoryFallback.recordSuccess(candidate);
@@ -1907,7 +1929,7 @@ export function createHeadlessGitHubService(
       if (args.method === "GET") {
         const etag = response.headers.get("etag");
         if (etag) {
-          conditionalRequestCache.store(cacheKey, { etag, data, linkHeader }, text.length);
+          conditionalRequestCache.store(cacheKey, { etag, data, linkHeader }, text);
         }
       }
       return { data: data as T, response, linkHeader };
@@ -2588,14 +2610,16 @@ export function createHeadlessGitHubService(
     if (forcedStatusLookupInFlight?.generation === statusLookupGeneration) {
       return await forcedStatusLookupInFlight.promise;
     }
+    // Shared and cached: the lookup runs to its end whoever stopped waiting
+    // (`callerScope.ts`), so an abandoned caller never caches a failure.
     if (!forceRefresh) {
-      return await performStatusLookup(false, statusLookupGeneration);
+      return await runWithCaller({ signal: null }, () => performStatusLookup(false, statusLookupGeneration));
     }
 
     invalidateStatusCache();
     accountApp.clearNegative();
     const generation = statusLookupGeneration;
-    const lookup = performStatusLookup(true, generation);
+    const lookup = runWithCaller({ signal: null }, () => performStatusLookup(true, generation));
     forcedStatusLookupInFlight = { generation, promise: lookup };
     try {
       return await lookup;

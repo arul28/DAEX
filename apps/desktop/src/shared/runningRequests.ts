@@ -50,6 +50,18 @@ export const RUNNING_REQUEST_MAX_EXTENSION_MS = 30 * 60_000;
  */
 export const RUNNING_REQUEST_NOT_RUNNING_REASON = "it stopped working on it without an answer";
 
+/**
+ * A notification a client sends for calls it stopped waiting on (its budget
+ * ran out, the brain said it was not running them, it gave up after waiting
+ * while they ran). Answered by the JSON-RPC server itself, like the status
+ * check: it aborts the caller signal those requests run under
+ * (`callerScope.ts`), so the GitHub reads they started stop instead of
+ * draining the quota for an answer nobody reads. Same params as the status
+ * check. A brain from before it ignores the notification, as JSON-RPC does
+ * with any notification it does not know.
+ */
+export const REQUEST_CANCEL_METHOD = "ade/requests/cancel";
+
 export type RequestStatusParams = { ids: Array<string | number> };
 export type RequestStatusReply = { running: Array<string | number> };
 

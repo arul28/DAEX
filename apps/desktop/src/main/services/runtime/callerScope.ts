@@ -1,0 +1,114 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+
+/**
+ * Who is waiting on the work in progress: the request a client sent, and
+ * whether that client still wants the answer.
+ *
+ * The brain answers a client's call with work that fans out far from the RPC
+ * layer (a PR read is a dozen GitHub requests, several of them shared with
+ * other callers). When the client stopped waiting (its 30 s deadline, a closed
+ * window, a machine that dropped off), nothing told that work, and it kept
+ * spending the account's GitHub quota for minutes: one window sent 3,805
+ * requests with no PRs page open.
+ *
+ * The RPC server runs each request inside a scope whose `signal` aborts when
+ * the client sends `ade/requests/cancel` for it or its connection closes
+ * (`apps/ade-cli/src/jsonrpc.ts`); the sync host does the same for a phone's
+ * or a paired machine's command. The GitHub layer reads it for every read it
+ * sends (`callerSignal`), so abandoned reads stop at the next request.
+ * Writes never read it: a write the person asked for runs to its real outcome.
+ *
+ * `background`: the work is not something a person is waiting on (a timer in
+ * the brain, a client's own poll). Background GitHub requests share a
+ * per-minute ceiling (`githubRequestGate.ts`); everything else is exempt.
+ *
+ * Work with no scope at all, in the brain, comes from the brain itself (its
+ * pollers and timers), which is background by definition: the brain says so
+ * at start (`treatUnscopedWorkAsBackground`). Elsewhere (the desktop's main
+ * process, a one-shot CLI command) no scope means a person's own action.
+ */
+export type CallerScope = {
+  signal: AbortSignal | null;
+  /** Read at each request, so a person joining shared work lifts it out of the ceiling. */
+  background: () => boolean;
+  /**
+   * False once the request that opened the scope has been answered. A timer
+   * or poller started inside a request inherits its scope (that is how
+   * `AsyncLocalStorage` works); after the answer it is the brain's own work,
+   * neither cancelled with that request nor exempt from the ceiling.
+   */
+  live?: () => boolean;
+};
+
+const scopes = new AsyncLocalStorage<CallerScope>();
+let unscopedIsBackground = false;
+
+/** Called once by a long-running brain: work outside any caller's scope is its own, so background. */
+export function treatUnscopedWorkAsBackground(value = true): void {
+  unscopedIsBackground = value;
+}
+
+export function runInCallerScope<T>(scope: CallerScope, run: () => T): T {
+  return scopes.run(scope, run);
+}
+
+/** Runs `run` with the given signal and/or background flag, keeping the rest of the current scope. */
+export function runWithCaller<T>(
+  options: { signal?: AbortSignal | null; background?: boolean },
+  run: () => T,
+): T {
+  const current = scopes.getStore();
+  const background = options.background;
+  const live = current ? liveScope(current) : null;
+  return scopes.run({
+    signal: options.signal !== undefined ? options.signal : live?.signal ?? null,
+    background: background !== undefined ? () => background : live?.background ?? (() => unscopedIsBackground),
+  }, run);
+}
+
+function liveScope(scope: CallerScope | undefined): CallerScope | null {
+  if (!scope) return null;
+  return !scope.live || scope.live() ? scope : null;
+}
+
+/** The scope of the work in progress, or null for the brain's own work. */
+export function currentCallerScope(): CallerScope | null {
+  return liveScope(scopes.getStore());
+}
+
+/** The signal of the caller waiting on the work in progress, or null. */
+export function callerSignal(): AbortSignal | null {
+  return currentCallerScope()?.signal ?? null;
+}
+
+/** True when no person waits on the work in progress. */
+export function callerIsBackground(): boolean {
+  const scope = currentCallerScope();
+  return scope ? scope.background() : unscopedIsBackground;
+}
+
+const CALLER_STOPPED_WAITING = Symbol.for("ade.callerStoppedWaiting");
+
+/**
+ * The error a read fails with when its caller stopped waiting. Not a GitHub
+ * failure: nothing that records GitHub's health (credential health, the PR
+ * read backoff ladder) may count it, or a closed window would make the next
+ * caller's reads replay an abort for minutes.
+ */
+export function callerStoppedWaitingError(reason: unknown): Error {
+  const message = reason instanceof Error && reason.message
+    ? reason.message
+    : "The caller stopped waiting for this request.";
+  const error = new Error(message, reason instanceof Error ? { cause: reason } : undefined);
+  error.name = "AbortError";
+  Object.defineProperty(error, CALLER_STOPPED_WAITING, { value: true, enumerable: false });
+  return error;
+}
+
+export function isCallerStoppedWaiting(error: unknown): boolean {
+  return Boolean(
+    error
+    && typeof error === "object"
+    && (error as Record<PropertyKey, unknown>)[CALLER_STOPPED_WAITING] === true,
+  );
+}

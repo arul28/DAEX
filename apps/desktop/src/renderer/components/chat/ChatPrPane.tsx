@@ -26,6 +26,7 @@ import { selectPrsForChatInLane } from "../../../shared/prChatScope";
 import { isMergeReady, PrDetails, type RelayState } from "./ChatPrDetails";
 import { selectChatPrs, selectGithubLanePrTags } from "../lanes/lanePageModel";
 import { Banner } from "../ui/notice";
+import { GithubRateLimitLine } from "../prs/shared/GithubRateLimitNotice";
 import { openLaneOnMachinePath } from "../../lib/laneNavigation";
 import { isImeComposing } from "../../lib/imeComposition";
 import { requireChatPin, withChatPin } from "./chatMachinePin";
@@ -792,6 +793,7 @@ const ChatPrPaneLive = React.memo(function ChatPrPaneLive({
           <p className="px-1 py-6 text-center text-[12px] text-fg/40">Loading…</p>
         ) : pr ? (
           <>
+          <GithubRateLimitLine pin={runtimePin} className="mb-2 block px-1 text-[11px] leading-snug" />
           <PrDetails
             pr={pr}
             checks={checks}
