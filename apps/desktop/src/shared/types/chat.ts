@@ -8512,6 +8512,8 @@ export type AgentChatTurnFileDiff = FileDiff;
 
 /** One turning point of a chat, for a caller that polls (`ade chat events`, ADE MCP's `chat_events`). */
 export type ChatLifecycleEvent = {
+  /** Stable unique id for deduping overlapping polls. */
+  eventId?: string;
   sequence: number;
   at: string;
   kind: "turn_started" | "turn_completed" | "turn_failed" | "turn_interrupted" | "input_needed" | "input_resolved" | "error";
@@ -8519,16 +8521,16 @@ export type ChatLifecycleEvent = {
   message?: string;
 };
 
-/** `chat.getChatEvents`: what happened since a cursor. */
+/** `chat.getChatEvents`: what happened since an ISO time or sequence cursor. */
 export type ChatEventsResult = {
   sessionId: string;
-  /** Pass back as `since`. */
+  /** Pass back as `cursor` (or legacy integer `since`). */
   cursor: number;
   phase: string;
   events: ChatLifecycleEvent[];
   /** More events follow: call again with `cursor`. */
   truncated: boolean;
-  /** Events between `since` and the first one returned were too far back to read. */
+  /** Events between `since`/`cursor` and the first one returned were too far back to read. */
   gap?: true;
 };
 

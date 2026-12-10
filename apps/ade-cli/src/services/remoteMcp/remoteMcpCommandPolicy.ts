@@ -415,8 +415,12 @@ const CLOUD_LANE_SUBCOMMANDS: ReadonlyMap<string, ReadonlySet<string>> = new Map
  * trims and lowercases), but this policy admits only the one spelling, so an
  * unusual one from an outside app is refused rather than reasoned about.
  */
+export function isCloudLaneSubcommand(command: string, subcommand: string): boolean {
+  return CLOUD_LANE_SUBCOMMANDS.get(command)?.has(subcommand) ?? false;
+}
+
 function isCloudLaneMachineUse(command: string, args: readonly string[]): boolean {
-  if (!CLOUD_LANE_SUBCOMMANDS.get(command)?.has(args[1] ?? "")) return false;
+  if (!isCloudLaneSubcommand(command, args[1] ?? "")) return false;
   let named = false;
   for (let index = 2; index < args.length; index += 1) {
     const word = args[index]!;

@@ -176,9 +176,11 @@ computer holding the pending sign-in.
   control socket); a machine still listed on an account it has left refuses.
   When the machine object refuses **before** the brain could see the request
   (`503 offline`: no control socket or the send failed; `404 ade_mcp_off`: off
-  there; `404` with `not_member`: not on this account), it marks the answer with
+  there; `404` with `not_member`: not on this account), or when the brain
+  refuses pre-auth because its account vault could not sync (`503` with
+  `vault_unavailable`), it marks the answer with
   the internal `x-ade-mcp-undelivered` header (`offline`, `ade_mcp_off`,
-  `not_member`) and the Worker tries the next machine. A machine that leaves an
+  `not_member`, `vault_unavailable`) and the Worker tries the next machine. A machine that leaves an
   account with ADE MCP off says `reason: "off"`; it leaves with `moved` for
   anything else, and joining a different account later tells the one it was
   off on that it moved (the machine object keeps `mcpAccountLeftOff` for that). The

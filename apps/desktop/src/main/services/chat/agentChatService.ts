@@ -88215,22 +88215,57 @@ export function createAgentChatService(args: {
    * as `since`, so no transition is missed between calls. Answers at once;
    * null when there is no such chat.
    */
-  const getChatEvents = async (args: { sessionId: string; since?: number | null; limit?: number | null }): Promise<ChatEventsResult | null> => {
+  const getChatEvents = async (args: { sessionId: string; since?: number | string | null; cursor?: number | null; limit?: number | null }): Promise<ChatEventsResult | null> => {
     const sessionId = String(args?.sessionId ?? "").trim();
     const status = sessionId ? await getTurnStatus(sessionId) : null;
     if (!status) return null;
-    const since = typeof args.since === "number" && Number.isFinite(args.since) ? args.since : null;
+    const hasCursor = args.cursor !== undefined && args.cursor !== null;
+    const hasSince = args.since !== undefined && args.since !== null && !(typeof args.since === "string" && !args.since.trim());
+    if (hasCursor && hasSince) {
+      throw new Error("Pass since or cursor, not both.");
+    }
+    let sinceSeq: number | null = null;
+    if (hasCursor) {
+      if (typeof args.cursor !== "number" || !Number.isFinite(args.cursor) || args.cursor < 0) {
+        throw new Error("cursor must be a non-negative integer.");
+      }
+      sinceSeq = Math.floor(args.cursor);
+    }
+    let sinceAtMs: number | null = null;
+    if (hasSince) {
+      if (typeof args.since === "number") {
+        if (!Number.isFinite(args.since) || args.since < 0) {
+          throw new Error("since must be an ISO 8601 timestamp or a non-negative integer cursor.");
+        }
+        sinceSeq = Math.floor(args.since);
+      } else if (typeof args.since === "string") {
+        const trimmed = args.since.trim();
+        if (/^\d+$/.test(trimmed)) {
+          sinceSeq = Number(trimmed);
+        } else {
+          const hasTz = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed);
+          const parsed = hasTz ? Date.parse(trimmed) : Number.NaN;
+          if (!Number.isFinite(parsed)) {
+            throw new Error("since must be an ISO 8601 timestamp with timezone (e.g. 2026-12-09T22:30:00Z) or a non-negative integer cursor.");
+          }
+          sinceAtMs = parsed;
+        }
+      } else {
+        throw new Error("since must be an ISO 8601 timestamp or a non-negative integer cursor.");
+      }
+    }
     const limit = typeof args.limit === "number" && Number.isFinite(args.limit) ? Math.max(1, Math.min(200, Math.floor(args.limit))) : 50;
     const transcriptPath = await resolveTranscriptPathForSessionId(sessionId);
     const read = transcriptPath
       ? await readEnvelopesBackToSequence({
         transcriptPath,
         sessionId,
-        since,
+        since: sinceSeq,
+        sinceAtMs,
         onPageError: (error) => logger.warn("agent_chat.events_page_failed", { sessionId, error: getErrorMessage(error) }),
       })
       : { envelopes: [], reachedSince: true };
-    return { sessionId, phase: status.phase, ...chatEventsPage(read.envelopes, since, limit, read.reachedSince) };
+    return { sessionId, phase: status.phase, ...chatEventsPage(read.envelopes, sinceSeq, limit, read.reachedSince, sinceAtMs, sessionId) };
   };
 
   /**

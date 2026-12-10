@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import {
   readSpawnCompletedNotice,
@@ -10,6 +12,8 @@ import type { PrChecksStatus, PrEventPayload, PrReviewStatus, PrState, PrSummary
 import type { TrackedCliTurnEndedEvent } from "../../../../desktop/src/main/services/pty/cliTurnSignals";
 import { readPendingInputRequest } from "../../../../desktop/src/shared/pendingInputRequest";
 import { redactOutgoingChatText } from "../../../../desktop/src/main/utils/redaction";
+import { getErrorMessage, isEnoentError, writeTextAtomic } from "../../../../desktop/src/main/services/shared/utils";
+import { ensurePrivateDirectory } from "../../lib/trustedWindowsTools";
 import { isQuietEndingTool, mcpTurnTriggerOf, type McpTurnTrigger } from "./remoteMcpEventSignals";
 
 /**
@@ -93,14 +97,164 @@ const MAX_TEXT_CHARS = 500;
 const MAX_TRACKED_SESSIONS = 2_000;
 
 const bootId = randomBytes(6).toString("base64url");
-/** When this brain run began: what happened before it is not kept. */
-const bootAt = Date.now();
+/** Earliest timestamp this hub covers without a restart gap (lowered when persisted history loads). */
+let coveredSinceAt = Date.now();
 let lastSeq = 0;
 /** The newest event's time: the next is never older, even when the wall clock goes back. */
 let lastAt = 0;
 let ring: McpHubEntry[] = [];
 /** When the newest event that fell out of the ring happened. */
 let droppedThroughAt: number | null = null;
+/** Optional rolling disk file so stateless `since` polls survive brain restarts/auto-updates. */
+let persistPath: string | null = null;
+let persistWarn: ((event: string, data?: Record<string, unknown>) => void) | null = null;
+let persistTimer: ReturnType<typeof setTimeout> | null = null;
+let exitFlushRegistered = false;
+const PERSIST_DEBOUNCE_MS = 1_000;
+const EVENT_NAME_SET = new Set<string>(MCP_EVENT_NAMES);
+const isRecord = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === "object" && !Array.isArray(value);
+const isEventName = (value: unknown): value is McpEventName => typeof value === "string" && EVENT_NAME_SET.has(value);
+
+function flushHubToDisk(cleanShutdown = false): void {
+  if (!persistPath) return;
+  if (persistTimer) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+  }
+  const target = persistPath;
+  try {
+    ensurePrivateDirectory(path.dirname(target));
+    const payload = JSON.stringify({
+      v: 1,
+      cleanShutdown,
+      savedAt: Date.now(),
+      startedAt: coveredSinceAt,
+      droppedThroughAt,
+      entries: ring,
+    });
+    writeTextAtomic(target, payload, { mode: 0o600 });
+  } catch (error) {
+    persistWarn?.("remote_mcp.events_persist_failed", { error: getErrorMessage(error) });
+  }
+}
+
+/** Flushes any pending hub events to disk with a clean-shutdown marker. */
+export function flushMcpEventHubToDisk(): void {
+  flushHubToDisk(true);
+}
+
+function scheduleHubPersist(): void {
+  if (!persistPath || persistTimer) return;
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    flushHubToDisk(false);
+  }, PERSIST_DEBOUNCE_MS);
+  persistTimer.unref?.();
+}
+
+function resetHubForHomeSwitch(): void {
+  ring = [];
+  lastSeq = 0;
+  lastAt = 0;
+  coveredSinceAt = Date.now();
+  droppedThroughAt = null;
+  turnErrors.clear();
+  endedTurns.clear();
+  turnStarts.clear();
+  for (const held of heldEnds.values()) clearTimeout(held.timer);
+  heldEnds.clear();
+  deletedChats.clear();
+  runningTriggers.clear();
+  pendingTriggers.clear();
+  prNotifiedPolls.clear();
+}
+
+function parsePersistedEntry(raw: unknown): McpHubEntry | null {
+  if (!isRecord(raw)) return null;
+  if (typeof raw.eventId !== "string" || !raw.eventId) return null;
+  if (!isEventName(raw.name)) return null;
+  if (typeof raw.at !== "number" || !Number.isFinite(raw.at)) return null;
+  if (typeof raw.projectId !== "string" || !raw.projectId) return null;
+  if (!isRecord(raw.data)) return null;
+  return {
+    seq: 0,
+    eventId: raw.eventId,
+    name: raw.name,
+    at: raw.at,
+    projectId: raw.projectId,
+    sessionId: typeof raw.sessionId === "string" ? raw.sessionId : null,
+    turnId: typeof raw.turnId === "string" ? raw.turnId : null,
+    turnStartedAt: typeof raw.turnStartedAt === "number" && Number.isFinite(raw.turnStartedAt) ? raw.turnStartedAt : null,
+    nextTurnStartedAt: typeof raw.nextTurnStartedAt === "number" && Number.isFinite(raw.nextTurnStartedAt) ? raw.nextTurnStartedAt : null,
+    ...(raw.quietIfNoReply === true ? { quietIfNoReply: true as const } : {}),
+    data: raw.data,
+  };
+}
+
+/**
+ * Attaches a rolling file for the machine's MCP event hub so stateless `since`
+ * polls keep seeing recent events across brain restarts and auto-updates.
+ */
+export function configureMcpEventHubStorage(
+  filePath: string,
+  logger?: { warn?: (event: string, data?: Record<string, unknown>) => void },
+): void {
+  if (persistPath === filePath) return;
+  if (persistPath !== null) {
+    // Switching ADE homes in the same process: flush the old home and reset memory so events never leak across homes.
+    flushHubToDisk(true);
+    resetHubForHomeSwitch();
+  }
+  persistPath = filePath;
+  persistWarn = logger?.warn ? (event, data) => logger.warn?.(event, data) : null;
+  if (!exitFlushRegistered) {
+    exitFlushRegistered = true;
+    process.on("exit", () => {
+      flushHubToDisk(true);
+    });
+  }
+  try {
+    const parsed: unknown = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    if (!isRecord(parsed) || parsed.v !== 1 || !Array.isArray(parsed.entries)) return;
+    const loaded = parsed.entries
+      .map(parsePersistedEntry)
+      .filter((entry): entry is McpHubEntry => entry !== null);
+    const cleanShutdown = parsed.cleanShutdown === true;
+    const savedAt = typeof parsed.savedAt === "number" && Number.isFinite(parsed.savedAt) ? parsed.savedAt : null;
+    if (typeof parsed.startedAt === "number" && Number.isFinite(parsed.startedAt)) {
+      coveredSinceAt = Math.min(coveredSinceAt, parsed.startedAt);
+    }
+    if (typeof parsed.droppedThroughAt === "number" && Number.isFinite(parsed.droppedThroughAt)) {
+      droppedThroughAt = droppedThroughAt === null ? parsed.droppedThroughAt : Math.max(droppedThroughAt, parsed.droppedThroughAt);
+    }
+    if (!cleanShutdown) {
+      // Previous run exited without a clean flush (e.g. SIGKILL/crash): events between the last flush
+      // and restart may have been lost, so mark a gap at `savedAt` rather than claiming complete coverage.
+      const gapAt = savedAt ?? loaded[loaded.length - 1]?.at ?? null;
+      if (gapAt !== null) {
+        droppedThroughAt = droppedThroughAt === null ? gapAt : Math.max(droppedThroughAt, gapAt);
+      }
+    }
+    if (loaded.length === 0) return;
+    const existingIds = new Set(ring.map((entry) => entry.eventId));
+    const merged = [...loaded.filter((entry) => !existingIds.has(entry.eventId)), ...ring]
+      .sort((left, right) => left.at - right.at);
+    const trimmed = merged.length > MCP_HUB_RING_MAX ? merged.slice(merged.length - MCP_HUB_RING_MAX) : merged;
+    if (merged.length > MCP_HUB_RING_MAX) {
+      const dropped = merged[merged.length - MCP_HUB_RING_MAX - 1]!.at;
+      droppedThroughAt = droppedThroughAt === null ? dropped : Math.max(droppedThroughAt, dropped);
+    }
+    // Mutate `seq` in place so existing in-memory entries stay identity-linked with `endedTurns` and WeakMaps.
+    lastSeq = 0;
+    for (const entry of trimmed) {
+      entry.seq = ++lastSeq;
+    }
+    ring = trimmed;
+    lastAt = Math.max(lastAt, ring[ring.length - 1]!.at);
+  } catch (error) {
+    if (!isEnoentError(error)) persistWarn?.("remote_mcp.events_load_failed", { error: getErrorMessage(error) });
+  }
+}
 const sources = new Map<string, McpChatSource>();
 const listeners = new Set<(entry: McpHubEntry) => void>();
 /** The newest error of each running turn, told with the turn's end. */
@@ -170,6 +324,7 @@ const push = (entry: Omit<McpHubEntry, "seq" | "eventId" | "at" | "turnStartedAt
     droppedThroughAt = ring[dropped - 1]!.at;
     ring = ring.slice(dropped);
   }
+  scheduleHubPersist();
   for (const listener of listeners) {
     try {
       listener(full);
@@ -603,32 +758,39 @@ export type McpPrChange = {
   previousState: PrState | null;
   previousChecksStatus: PrChecksStatus | null;
   previousReviewStatus: PrReviewStatus | null;
+  previousMergeConflicts?: boolean | null;
 };
 
 /**
  * The PR poller's changes, after it sent its notifications for the same poll.
  * A PR notification is sent only for some changes (a draft's checks passing is
- * none), so a change of state, checks or review that no notification of this
- * poll told is told here, once: `checks_changed`, `review_changed` or
- * `state_changed`, with what it was before. A PR seen for the first time is
- * not a change.
+ * none), so a change of state, checks, review or conflicts that no notification
+ * of this poll told is told here, once: `checks_changed`, `review_changed`,
+ * `conflicts_changed` or `state_changed`, with what it was before. A PR seen
+ * for the first time is not a change.
  */
 export function notePrChangesForMcp(projectId: string, polledAt: string, changes: readonly McpPrChange[]): void {
-  for (const { pr, previousState, previousChecksStatus, previousReviewStatus } of changes) {
+  for (const { pr, previousState, previousChecksStatus, previousReviewStatus, previousMergeConflicts } of changes) {
     if (previousState === null) continue;
     const told = prNotifiedPolls.get(pr.id);
     const toldNow = told && told.polledAt === polledAt ? told.fields : null;
     const stateMoved = previousState !== pr.state && !toldNow?.has("state");
     const checksMoved = previousChecksStatus !== pr.checksStatus && !toldNow?.has("checks");
     const reviewMoved = previousReviewStatus !== pr.reviewStatus && !toldNow?.has("review");
-    if (!stateMoved && !checksMoved && !reviewMoved) continue;
+    const conflictsMoved = typeof previousMergeConflicts === "boolean" && typeof pr.mergeConflicts === "boolean"
+      && previousMergeConflicts !== pr.mergeConflicts;
+    if (!stateMoved && !checksMoved && !reviewMoved && !conflictsMoved) continue;
+    let kind: "state_changed" | "checks_changed" | "review_changed" | "conflicts_changed" = "conflicts_changed";
+    if (stateMoved) kind = "state_changed";
+    else if (checksMoved) kind = "checks_changed";
+    else if (reviewMoved) kind = "review_changed";
     push({
       name: "pr.changed",
       projectId,
       sessionId: null,
       turnId: null,
       data: {
-        kind: stateMoved ? "state_changed" : checksMoved ? "checks_changed" : "review_changed",
+        kind,
         prId: pr.id,
         prNumber: pr.githubPrNumber,
         title: clip(pr.title ?? "", 300),
@@ -638,9 +800,11 @@ export function notePrChangesForMcp(projectId: string, polledAt: string, changes
         state: pr.state,
         checksStatus: pr.checksStatus,
         reviewStatus: pr.reviewStatus,
+        ...(typeof pr.mergeConflicts === "boolean" ? { mergeConflicts: pr.mergeConflicts } : {}),
         ...(stateMoved ? { previousState } : {}),
         ...(checksMoved ? { previousChecksStatus } : {}),
         ...(reviewMoved ? { previousReviewStatus } : {}),
+        ...(conflictsMoved ? { previousMergeConflicts } : {}),
       },
     });
   }
@@ -738,12 +902,19 @@ export function mcpHubPositionAt(ms: number): McpHubPosition {
 }
 
 /**
- * True when this machine still has every event since `ms`: this brain run
- * began before it, and none since then fell out of the 1,000 kept. Reading
- * from a time it doesn't cover is a gap.
+ * True when this machine still has every event since `ms`: its retained
+ * history began before it, and none since then fell out of the 1,000 kept.
+ * Reading from a time it doesn't cover is a gap.
  */
 export function mcpHubCovers(ms: number): boolean {
-  return ms >= bootAt && (droppedThroughAt === null || droppedThroughAt < ms);
+  return ms >= coveredSinceAt && (droppedThroughAt === null || droppedThroughAt < ms);
+}
+
+/** Fast O(1) check for idle polls: false when no event in the ring is after `after`. */
+export function mcpHubHasEventsAfter(after: McpHubPosition | null): boolean {
+  if (!after || ring.length === 0) return false;
+  if (after.boot !== bootId) return true;
+  return after.seq < lastSeq;
 }
 
 export type McpHubPage = {

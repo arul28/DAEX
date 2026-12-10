@@ -92,7 +92,7 @@ const USER_SETTING_WRITES = {
   // Sharing a gh login with the account or opting a computer out is changed in Settings › Integrations › GitHub.
   github: { actions: ["setGhAccountSharing", "setAccountCredentialOnComputer"], entryId: "integrations.github" },
   remote_mcp: {
-    actions: ["setEnabled", "setMachineIncluded", "createToken", "updateConnection", "removeConnection"],
+    actions: ["setEnabled", "setMachineIncluded", "createToken", "updateConnection", "setConnectionWebhook", "removeConnection"],
     entryId: "ade-mcp.server",
   },
 } as const satisfies Partial<Record<AdeActionDomain, { actions: readonly string[]; entryId: string | null }>>;
@@ -496,6 +496,7 @@ export const ADE_ACTION_USER_ONLY: Partial<Record<AdeActionDomain, readonly stri
     "setMachineIncluded",
     "createToken",
     "updateConnection",
+    "setConnectionWebhook",
     "removeConnection",
   ],
   // Sharing a lane with another account, and what that person may do in it,
@@ -860,6 +861,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "setMachineIncluded",
     "createToken",
     "updateConnection",
+    "setConnectionWebhook",
     "removeConnection",
   ],
   lane: [

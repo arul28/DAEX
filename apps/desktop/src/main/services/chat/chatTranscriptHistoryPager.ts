@@ -872,13 +872,16 @@ export async function readEnvelopesBackToSequence(args: {
   transcriptPath: string;
   sessionId: string;
   since: number | null;
+  sinceAtMs?: number | null;
   onPageError: (error: unknown) => void;
 }): Promise<{ envelopes: AgentChatEventEnvelope[]; reachedSince: boolean }> {
   const { since } = args;
+  const sinceAtMs = args.sinceAtMs ?? null;
+  const hasFilter = since !== null || sinceAtMs !== null;
   const pages: AgentChatEventEnvelope[][] = [];
   let cursor = await readHistoryFileSize(args.transcriptPath);
-  let reachedSince = since === null;
-  const maxPages = since === null ? 2 : 16;
+  let reachedSince = !hasFilter;
+  const maxPages = hasFilter ? 16 : 2;
   for (let count = 0; cursor > 0 && count < maxPages; count += 1) {
     let page: TranscriptHistoryPageRead;
     try {

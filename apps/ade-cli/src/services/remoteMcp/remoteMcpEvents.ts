@@ -7,6 +7,7 @@ import {
   mcpChatSource,
   mcpDeletedChat,
   mcpHubCovers,
+  mcpHubHasEventsAfter,
   mcpHubHead,
   mcpHubPositionAt,
   onMcpEvent,
@@ -33,6 +34,7 @@ import {
   isRecord,
   listMcpEventTypes,
   parseFilter,
+  parseSinceIso,
   EVENTS_HERE_TOOL_NAME,
   EVENTS_POLL_TOOL_NAME,
   eventsPollText,
@@ -67,6 +69,9 @@ const NEXT_POLL_MS = 15_000;
 const FORWARD_TIMEOUT_MS = 12_000;
 /** A reply read finds nothing this soon after the turn: read again next time instead of keeping "no reply". */
 const REPLY_RETRY_WINDOW_MS = 5_000;
+/** In stateless `since` mode, when more than this many turn_ended events return at once, keep full replies on the newest few so fixed-`since` watchers never snowball context tokens. */
+const STATELESS_FULL_REPLY_THRESHOLD = 5;
+const STATELESS_FULL_REPLY_TAIL = 3;
 
 export type McpEventsDeps = {
   machines: RemoteMcpMachineRouter;
@@ -208,8 +213,14 @@ export function createRemoteMcpEvents(deps: McpEventsDeps) {
   const readHere = async (args: ReadHereArgs): Promise<MachineRead> => {
     const given = decodePosition(args.part);
     const after = given ?? (args.sinceMs !== null ? mcpHubPositionAt(args.sinceMs) : null);
-    // No position here yet: a start before this brain run (or before the oldest event kept) is a gap.
+    // No position here yet: a start before our retained history is a gap.
     const sinceGap = !given && args.sinceMs !== null && !mcpHubCovers(args.sinceMs);
+    // Fast zero-I/O path: when nothing new is in the ring, skip reading the project registry and git config.
+    if (!mcpHubHasEventsAfter(after)) {
+      const head = mcpHubHead();
+      const sameRun = given === null || given.boot === head.boot;
+      return { events: [], part: encodePosition(head), truncated: sinceGap || !sameRun, hasMore: false };
+    }
     // One project list per read: it reads the registry and git config.
     const projectList = deps.listProjects();
     const projectNames = new Map(projectList.map((project) => [project.projectId, { name: project.displayName, accountProjectId: project.accountProjectId ?? null }]));
@@ -309,20 +320,39 @@ export function createRemoteMcpEvents(deps: McpEventsDeps) {
     });
   };
 
-  /** Every machine's matching events after the cursor, oldest first. */
+  /** Caps full `reply` payloads on large stateless `since` batches so fixed-`since` pollers never snowball tokens. */
+  const boundStatelessReplies = (events: McpOccurrence[]): McpOccurrence[] => {
+    const turnEndedIndexes: number[] = [];
+    for (let index = 0; index < events.length; index += 1) {
+      const event = events[index]!;
+      if (event.name === "chat.turn_ended" && event.data.reply !== undefined) turnEndedIndexes.push(index);
+    }
+    if (turnEndedIndexes.length <= STATELESS_FULL_REPLY_THRESHOLD) return events;
+    const keepReplies = new Set(turnEndedIndexes.slice(-STATELESS_FULL_REPLY_TAIL));
+    return events.map((event, index) => {
+      if (event.name !== "chat.turn_ended" || event.data.reply === undefined || keepReplies.has(index)) return event;
+      const { reply: _reply, ...rest } = event.data;
+      return { ...event, data: { ...rest, replyOmitted: true } };
+    });
+  };
+
+  /** Every machine's matching events after `cursor` or ISO `since`, oldest first. */
   const pollAccount = async (
     connection: RemoteMcpConnectionSummary,
     context: RemoteMcpCallContext,
-    request: { names: McpEventName[]; arguments: unknown; cursor: unknown; maxEvents: unknown; maxAgeMs: unknown },
+    request: { names: McpEventName[]; arguments: unknown; cursor: unknown; since?: unknown; maxEvents: unknown; maxAgeMs: unknown; skipReplyCap?: boolean },
   ) => {
     const filter = parseFilter(request.names, request.arguments);
     const max = boundedInteger(request.maxEvents, "maxEvents", DEFAULT_MAX_EVENTS, 1, MAX_EVENTS);
     const maxAgeMs = boundedInteger(request.maxAgeMs, "maxAgeMs", null, 0, Number.MAX_SAFE_INTEGER);
     const cursor = decodeCursor(request.cursor);
+    const sinceMs = parseSinceIso(request.since);
+    if (cursor && sinceMs !== null) throw invalid("Pass `since` or `cursor`, not both.");
     const targets = await targetsFor(connection, filter.machine);
     const argumentsForward = isRecord(request.arguments) ? { ...request.arguments } : {};
     delete argumentsForward.machine;
-    if (!cursor) {
+    const baseSinceMs = cursor?.t ?? sinceMs;
+    if (baseSinceMs === null) {
       // Null starts now. Each machine it reaches gives its own position now (a read from the
       // far future is its newest), so a machine whose clock is behind this one's misses
       // nothing. One it can't reach starts from this machine's time when it is back.
@@ -336,15 +366,21 @@ export function createRemoteMcpEvents(deps: McpEventsDeps) {
       }));
       return { events: [] as McpOccurrence[], cursor: encodeCursor({ t: startAt, m: parts }), truncated: false, hasMore: false, unread: [] as Array<{ key: string; name: string; reason: string }> };
     }
+    const stateless = !cursor;
     const reads = await Promise.all(targets.map(async (target) => {
-      const part = cursor.m[target.key] ?? null;
+      const part = cursor ? cursor.m[target.key] ?? null : null;
       const read = target.here
-        ? await readHere({ filter, part, sinceMs: cursor.t, max, maxAgeMs })
-        : await readThere(target, context, { names: request.names, arguments: argumentsForward, part, since: cursor.t, max, maxAgeMs });
+        ? await readHere({ filter, part, sinceMs: baseSinceMs, max, maxAgeMs })
+        : await readThere(target, context, { names: request.names, arguments: argumentsForward, part, since: baseSinceMs, max, maxAgeMs });
       return { target, read };
     }));
-    const merged = reads.flatMap(({ target, read }) => (read?.events ?? []).map((event, index) => ({ ...event, key: target.key, index })))
-      .sort((left, right) => left.occurrence.timestamp.localeCompare(right.occurrence.timestamp));
+    const merged = reads.flatMap(({ target, read }) => (read?.events ?? []).map((event, index) => ({
+      ...event,
+      key: target.key,
+      index,
+    }))).sort((left, right) => left.occurrence.timestamp.localeCompare(right.occurrence.timestamp)
+      || (left.key === right.key ? left.index - right.index : left.key.localeCompare(right.key))
+      || left.occurrence.eventId.localeCompare(right.occurrence.eventId));
     // A page keeps the first events of each machine in that machine's own order, so no
     // machine's cursor moves past an event the page left out.
     const cut = merged.slice(0, max);
@@ -356,7 +392,7 @@ export function createRemoteMcpEvents(deps: McpEventsDeps) {
       keptCount.set(target.key, count);
     }
     const kept = cut.filter((event) => event.index < (keptCount.get(event.key) ?? 0));
-    const parts: Record<string, string> = { ...cursor.m };
+    const parts: Record<string, string> = { ...(cursor?.m ?? {}) };
     let hasMore = merged.length > kept.length;
     for (const { target, read } of reads) {
       // Unreachable now: its position stays, and it catches up when it is back.
@@ -371,9 +407,14 @@ export function createRemoteMcpEvents(deps: McpEventsDeps) {
       }
       if (read.hasMore) hasMore = true;
     }
+    const rawEvents = kept.map((event) => event.occurrence);
+    const events = stateless && !request.skipReplyCap ? boundStatelessReplies(rawEvents) : rawEvents;
+    // In stateless `since` mode with no remaining page, omit `cursor` so unrelated
+    // activity on other chats never mutates the response and wakes a diff-based poller.
+    const nextCursor = stateless && !hasMore ? undefined : encodeCursor({ t: baseSinceMs, m: parts });
     return {
-      events: kept.map((event) => event.occurrence),
-      cursor: encodeCursor({ t: cursor.t, m: parts }),
+      events,
+      ...(nextCursor ? { cursor: nextCursor } : {}),
       truncated: reads.some(({ read }) => read?.truncated === true),
       hasMore,
       // Offline, asleep, or on an ADE without Events: their events come on a later poll.
@@ -470,10 +511,13 @@ export function createRemoteMcpEvents(deps: McpEventsDeps) {
         return answer;
       }
       const followed = await follows.pollFollowed(connection, input, (names, readArgs) =>
-        pollAccount(connection, context, { names, arguments: readArgs, cursor: input.cursor, maxEvents: input.max, maxAgeMs: undefined }));
+        pollAccount(connection, context, { names, arguments: readArgs, cursor: input.cursor, since: input.since, maxEvents: input.max, maxAgeMs: undefined, skipReplyCap: true }));
       if (followed) {
         record(connection, name, { command: "", outcome: "ok", startedAt });
-        const { following, ended, ...page } = followed;
+        const { following, ended, ...rawPage } = followed;
+        const page = parseSinceIso(input.since) !== null && !input.cursor
+          ? { ...rawPage, events: boundStatelessReplies(rawPage.events) }
+          : rawPage;
         const text = [
           `What you follow (${following}):`,
           eventsPollText(page),
@@ -485,8 +529,8 @@ export function createRemoteMcpEvents(deps: McpEventsDeps) {
       const names = input.names === undefined || input.names === null
         ? [...MCP_EVENT_NAMES]
         : Array.isArray(input.names) ? input.names.map(eventName) : [eventName(input.names)];
-      const { cursor, names: _names, max, ...rest } = input;
-      const page = await pollAccount(connection, context, { names, arguments: rest, cursor, maxEvents: max, maxAgeMs: undefined });
+      const { cursor, since, names: _names, max, ...rest } = input;
+      const page = await pollAccount(connection, context, { names, arguments: rest, cursor, since, maxEvents: max, maxAgeMs: undefined });
       record(connection, name, { command: "", outcome: "ok", startedAt });
       return { content: [{ type: "text", text: eventsPollText(page) }], structuredContent: { view: EVENTS_POLL_TOOL_NAME, ...page }, isError: false };
     } catch (error) {
@@ -525,7 +569,7 @@ export function createRemoteMcpEvents(deps: McpEventsDeps) {
       structuredContent: {
         ...structured,
         ...(followed && !answer.isError
-          ? { follow: followed.follow, ...(followed.cursor ? { cursor: followed.cursor } : {}), next: followed.next }
+          ? { follow: followed.follow, ...(followed.since ? { since: followed.since } : {}), ...(followed.cursor ? { cursor: followed.cursor } : {}), next: followed.next }
           : { follow: { error: followText } }),
       },
     };
@@ -592,6 +636,10 @@ export function createRemoteMcpEvents(deps: McpEventsDeps) {
     toolCall,
     followAfterChatCall,
     rpc,
+    /** Public summary of a connection's saved push webhook, or null. */
+    connectionWebhook: webhooks.follows.callbackSummary,
+    /** Saves or clears a connection's push webhook from Settings / `daex mcp webhook`. */
+    setConnectionWebhook: webhooks.follows.setOwnerCallback,
     /** The service's periodic refresh: subscriptions from other machines, expiry and revocation. */
     refresh: webhooks.refresh,
   };
