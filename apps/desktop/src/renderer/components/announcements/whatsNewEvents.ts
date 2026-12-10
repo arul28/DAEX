@@ -21,6 +21,12 @@ export type AfterUpdateDetail = {
   githubReleaseUrl: string | null;
   /** True when the update applied silently/automatically: never pop mid-work. */
   silent?: boolean;
+  /**
+   * True when the user explicitly clicked the quiet automatic-update What's New
+   * pill: opens immediately on demand, bypassing unasked rate-limits and quiet
+   * input waits.
+   */
+  requestedByUser?: boolean;
   /** Called once the modal closes, so the update record can be put away. */
   onClose: () => void;
 };

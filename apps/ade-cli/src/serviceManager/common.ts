@@ -81,6 +81,12 @@ export type ServiceManagerResult = {
    * `ok`.
    */
   restarted?: boolean;
+  /**
+   * macOS launchd intentional-restart mechanism used by `installLaunchdService`:
+   * `kickstart_k` bypassed `ThrottleInterval` via `launchctl kickstart -k`,
+   * while `kickstart_k_fallback` fell back to unload/load after `-k` failed.
+   */
+  kickstartMode?: "kickstart_k" | "kickstart_k_fallback";
 };
 
 // Re-exported so the many existing `from "./common"` importers keep working;

@@ -50,6 +50,8 @@ import {
 } from "../services/sync/syncHostSingleton";
 import { BRAND } from "../../../desktop/src/shared/brand";
 import { resolveDefaultAdeHome } from "../../../desktop/src/shared/adeDirNames";
+import { captureError } from "../../../desktop/src/shared/sentry/capture";
+import { scrubFreeTextThenCut } from "../../../desktop/src/shared/sentry/scrub";
 
 type LaunchdServiceManagerDeps = {
   command?: AdeServiceCommand;
@@ -356,6 +358,72 @@ function handoverFailure(
   };
 }
 
+export type LaunchdKickstartRestartResult = {
+  ok: boolean;
+  /** Launchd domain that accepted `kickstart -k` (e.g. `gui/501`), or null on failure. */
+  domain: string | null;
+  /** Launchctl error text when both `gui/<uid>` and `user/<uid>` failed. */
+  error: string | null;
+};
+
+const LAUNCHD_KICKSTART_ASYNC_TIMEOUT_MS = 10_000;
+
+/**
+ * Intentionally restarts a loaded launchd service immediately using
+ * `launchctl kickstart -k <domain>/<label>`.
+ *
+ * The plist keeps `<key>ThrottleInterval</key><integer>10</integer>` as
+ * crash-loop protection during `.app` swaps. Stopping the old brain and
+ * waiting for `KeepAlive` hits that 10s cooldown; `kickstart -k` stops any
+ * running instance and spawns the replacement immediately with zero cooldown
+ * while leaving `ThrottleInterval` intact for unexpected crashes.
+ */
+export function kickstartLaunchdServiceImmediate(
+  run: ServiceManagerSpawnSync = spawnSync,
+  options: { label?: string } = {},
+): LaunchdKickstartRestartResult {
+  const uid = currentUid();
+  const label = options.label ?? ADE_RUNTIME_SERVICE_NAME;
+  let firstError: string | null = null;
+  for (const domain of [`gui/${uid}`, `user/${uid}`]) {
+    const result = run("launchctl", ["kickstart", "-k", `${domain}/${label}`], { encoding: "utf8" });
+    if (result.status === 0) return { ok: true, domain, error: null };
+    firstError ??= serviceManagerResultText(result) || `launchctl kickstart -k exited with status ${result.status ?? "unknown"}.`;
+  }
+  return { ok: false, domain: null, error: firstError };
+}
+
+/** Non-blocking variant of `kickstartLaunchdServiceImmediate` for callers on Electron's main thread. */
+export async function kickstartLaunchdServiceImmediateAsync(
+  options: {
+    label?: string;
+    timeoutMs?: number;
+    runAsync?: typeof runServiceCommandAsync;
+  } = {},
+): Promise<LaunchdKickstartRestartResult> {
+  const uid = currentUid();
+  const label = options.label ?? ADE_RUNTIME_SERVICE_NAME;
+  const timeoutMs = options.timeoutMs ?? LAUNCHD_KICKSTART_ASYNC_TIMEOUT_MS;
+  const runAsync = options.runAsync ?? runServiceCommandAsync;
+  let firstError: string | null = null;
+  for (const domain of [`gui/${uid}`, `user/${uid}`]) {
+    const result = await runAsync("launchctl", ["kickstart", "-k", `${domain}/${label}`], timeoutMs);
+    if (result.status === 0) return { ok: true, domain, error: null };
+    firstError ??= serviceManagerResultText(result) || `launchctl kickstart -k exited with status ${result.status ?? "unknown"}.`;
+  }
+  return { ok: false, domain: null, error: firstError };
+}
+
+function captureLaunchdKickstartFallback(step: "install_fast_restart" | "install_post_load", detail: string | null): void {
+  const scrubbed = scrubFreeTextThenCut(detail ?? "launchctl kickstart -k failed", 200);
+  captureError(new Error(`launchd kickstart -k fallback (${step}): ${scrubbed}`), {
+    handled: true,
+    level: "warning",
+    fingerprint: ["service_manager", "launchd_kickstart_k_fallback", step],
+    tags: { area: "service_manager", platform: "darwin", step },
+  });
+}
+
 /**
  * Asks launchd to start the service now. `kickstart` without `-k` is a no-op
  * for a job that is already running, so this only ever starts a stopped one.
@@ -589,45 +657,82 @@ export async function installLaunchdService(
   if (!plistUnchanged) {
     fs.writeFileSync(servicePath, plist, "utf8");
   }
-  run("launchctl", ["unload", servicePath], { stdio: "ignore" });
-  // launchctl unload does not reliably terminate a wedged child, and an
-  // orphaned brain keeps the channel socket and sync lock hostage. Reap the
-  // previous service child plus any stale same-channel serve processes
-  // before loading the replacement.
-  await terminatePidGracefullyAsync(loaded?.pid ?? null, launchdTerminateDeps(deps.terminateDeps, socketPath));
-  // Scanned again rather than reusing the list above: a POSIX kill has no
-  // identity check, and a pid from before the stops may name another process
-  // by now. A failed scan is not "nothing to reap"; on macOS `ps` is part of
-  // the base system, so a failure here means the host is broken in a way this
-  // install cannot repair. Reaping nothing preserves the pre-existing behaviour.
-  // This scan ran after the refusal, so a brain it finds that the refusal did
-  // not see (the first scan failed, or the brain started since) is checked here.
-  const staleScan = listStaleChannelServePids(run, staleMatch, "darwin");
-  const reapable = withoutOwnAncestors(staleScan.ok ? staleScan.pids : [], {
-    env,
-    run,
-    platform: "darwin",
-    currentPid: deps.currentPid,
-    parentPid: deps.parentPid,
-  });
-  for (const pid of reapable) {
-    await terminatePidGracefullyAsync(pid, launchdTerminateDeps(deps.terminateDeps, socketPath));
+  const reapStaleSiblings = async (): Promise<void> => {
+    // Scanned again rather than reusing the list above: a POSIX kill has no
+    // identity check, and a pid from before the stops may name another process
+    // by now. A failed scan is not "nothing to reap"; on macOS `ps` is part of
+    // the base system, so a failure here means the host is broken in a way this
+    // install cannot repair. Reaping nothing preserves the pre-existing behaviour.
+    // This scan ran after the refusal, so a brain it finds that the refusal did
+    // not see (the first scan failed, or the brain started since) is checked here.
+    const staleScan = listStaleChannelServePids(run, staleMatch, "darwin");
+    const reapable = withoutOwnAncestors(staleScan.ok ? staleScan.pids : [], {
+      env,
+      run,
+      platform: "darwin",
+      currentPid: deps.currentPid,
+      parentPid: deps.parentPid,
+    });
+    for (const pid of reapable) {
+      await terminatePidGracefullyAsync(pid, launchdTerminateDeps(deps.terminateDeps, socketPath));
+    }
+  };
+
+  let kickstartError: string | null = null;
+  let kickstartMode: ServiceManagerResult["kickstartMode"] = undefined;
+  let usedFastKickstartRestart = false;
+
+  if (plistUnchanged && loaded != null) {
+    // Intentional restart when the plist is unchanged and launchd already owns
+    // the job: reap any stale siblings, then run `launchctl kickstart -k` so
+    // launchd replaces the running instance immediately without hitting the
+    // plist's 10s `ThrottleInterval` crash-loop floor.
+    await reapStaleSiblings();
+    const immediate = kickstartLaunchdServiceImmediate(run);
+    if (immediate.ok) {
+      usedFastKickstartRestart = true;
+      kickstartMode = "kickstart_k";
+    } else {
+      kickstartMode = "kickstart_k_fallback";
+      captureLaunchdKickstartFallback("install_fast_restart", immediate.error);
+    }
   }
-  let load = loadLaunchAgent(servicePath, ADE_RUNTIME_SERVICE_NAME, run);
-  if (!load.ok) {
-    // A bootout launchd has not finished tearing down refuses the same label
-    // for a moment; one retry covers it without hiding a job that never loads.
-    await sleep(LAUNCHD_REGISTER_RETRY_MS);
-    load = loadLaunchAgent(servicePath, ADE_RUNTIME_SERVICE_NAME, run);
+
+  if (!usedFastKickstartRestart) {
+    run("launchctl", ["unload", servicePath], { stdio: "ignore" });
+    // launchctl unload does not reliably terminate a wedged child, and an
+    // orphaned brain keeps the channel socket and sync lock hostage. Reap the
+    // previous service child plus any stale same-channel serve processes
+    // before loading the replacement.
+    await terminatePidGracefullyAsync(loaded?.pid ?? null, launchdTerminateDeps(deps.terminateDeps, socketPath));
+    await reapStaleSiblings();
+    let load = loadLaunchAgent(servicePath, ADE_RUNTIME_SERVICE_NAME, run);
+    if (!load.ok) {
+      // A bootout launchd has not finished tearing down refuses the same label
+      // for a moment; one retry covers it without hiding a job that never loads.
+      await sleep(LAUNCHD_REGISTER_RETRY_MS);
+      load = loadLaunchAgent(servicePath, ADE_RUNTIME_SERVICE_NAME, run);
+    }
+    if (!load.ok) {
+      return handoverFailure(
+        servicePath,
+        "launchd_register",
+        `launchd did not register the ${BRAND.NAME} background service. ${load.detail}`,
+      );
+    }
+    if (forceRestart || loaded?.running === true) {
+      const immediate = kickstartLaunchdServiceImmediate(run);
+      if (immediate.ok) {
+        kickstartMode ??= "kickstart_k";
+      } else {
+        kickstartMode = "kickstart_k_fallback";
+        captureLaunchdKickstartFallback("install_post_load", immediate.error);
+        kickstartError = kickstartLaunchdService(run) ?? immediate.error;
+      }
+    } else {
+      kickstartError = kickstartLaunchdService(run);
+    }
   }
-  if (!load.ok) {
-    return handoverFailure(
-      servicePath,
-      "launchd_register",
-      `launchd did not register the ${BRAND.NAME} background service. ${load.detail}`,
-    );
-  }
-  const kickstartError = kickstartLaunchdService(run);
   const oldPid = loaded?.pid ?? null;
   // A fresh full budget: the young-brain wait above may have spent all of its
   // own, and the real handover is the one whose outcome decides whether this
@@ -673,6 +778,7 @@ export async function installLaunchdService(
         ok: true,
         starting: true,
         restarted: true,
+        ...(kickstartMode ? { kickstartMode } : {}),
         serviceName: ADE_RUNTIME_SERVICE_NAME,
         action: "install",
         path: servicePath,
@@ -696,6 +802,7 @@ export async function installLaunchdService(
   return {
     ok: true,
     restarted: true,
+    ...(kickstartMode ? { kickstartMode } : {}),
     serviceName: ADE_RUNTIME_SERVICE_NAME,
     action: "install",
     path: servicePath,

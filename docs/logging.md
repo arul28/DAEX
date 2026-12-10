@@ -409,6 +409,14 @@ closed `ade_feature_used` actions under `feature: "updates"`:
 - `brain_quiet_auto_update` (`mode: "automatic"`, `cli`): `completed`,
   `failed`, `skipped_compat`, `skipped_halted` or `skipped_revoked` from
   `brainQuietAutoUpdater.ts` on always-on closed-app machines, four-hour dedupe.
+- `brain_kickstart_restart` (`mode: "automatic"`, `desktop`): `completed`
+  (instant macOS `launchctl kickstart -k` bypassed `ThrottleInterval`),
+  `fallback` (`kickstart -k` failed and fell back to unload/load or KeepAlive),
+  or `failed`, one-hour dedupe.
+- `automatic_whats_new` (`desktop`): `suppressed` (`mode: "automatic"`, full
+  What's New overlay stayed quiet after an automatic install), `opened`
+  (`mode: "manual"`, user clicked the quiet pill), or `dismissed`
+  (`mode: "manual"`), one-hour dedupe.
 Never versions, URLs, ring notes, paths or raw errors.
 
 **Budgets.** Capture is lazy and batched, with a hard installation-wide budget

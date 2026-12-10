@@ -81,7 +81,12 @@ playbook](../../playbooks/update-gate.md).
 DAEX can preflight size and free space first; differential downloads are off.
 After download, Squirrel.Mac fetches the ZIP through a loopback server and
 ShipIt replaces and relaunches the app. Volume checks: the updater cache before
-download, `process.execPath` before install.
+download, `process.execPath` before install. The launchd plist keeps
+`ThrottleInterval` at 10 s as crash-loop protection during `.app` swaps, while
+intentional updates and takeovers use `launchctl kickstart -k`
+(`kickstartLaunchdServiceImmediate` / `kickstartLaunchdServiceImmediateAsync`
+in `apps/ade-cli/src/serviceManager/installLaunchd.ts`, falling back cleanly to
+unload/load on error) so Brain handovers restart immediately without waiting 10 s.
 
 **Windows**: per-user NSIS with `latest.yml` + blockmap. `app-update.yml` comes
 from the build's publish config and must match `ADE_RELEASE_REPOSITORY` (default
@@ -374,3 +379,18 @@ changes, and applies quiet updates only after two consecutive truly-quiet
 observations (zero active turns/PTYs/lane setups/watched terminals/PR
 watches/recordings, no recent remote phone/web interaction, no imminent
 scheduled wake, and Desktop window closed), keeping strictly one Brain running.
+
+- **Automatic updates stay quiet on launch**: True Idle auto-apply,
+  Install-on-Quit, and closed-app quiet Brain updates mark
+  `PendingInstallUpdate.automatic` / `RecentlyInstalledUpdate.automatic = true`
+  (propagated through `reconcilePersistedUpdateState` and `updatePolicyStore.ts`).
+  Instead of auto-opening the full What's New overlay, `AutoUpdateControl.tsx`
+  shows a quiet, dismissible **"Updated to vX · What's new"** pill for 24 hours
+  that opens What's New on demand.
+- **Multi-window and remote/SSH restart continuity**: `updateWorkspace.ts` and
+  `withUpdateWorkspace` persist all open desktop windows (normal bounds,
+  maximized/full-screen flags, focus, and ordered local + remote/SSH + cloud
+  tabs) while keeping `localRoots` / `activeLocalRoot` populated for legacy
+  downgrade compatibility. `restoreUpdateWorkspaceOnLaunch` restores all
+  windows and tabs identically on macOS and Windows, and falls back gracefully
+  on legacy `localRoots`-only snapshots.
