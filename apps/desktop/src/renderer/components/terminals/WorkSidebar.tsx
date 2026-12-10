@@ -56,6 +56,7 @@ import {
 import { useDeviceMachinePin } from "../apple/useDeviceMachinePin";
 import { useToolMachines } from "./useToolMachines";
 import { useChatToolActivity } from "./useChatToolActivity";
+import { useAgentBrowserPresenceSince } from "./agentBrowserPresence";
 import { useRemoteShellCount } from "./useRemoteShellCount";
 import { useRemoteDeviceProbes } from "./useRemoteDeviceProbes";
 import { WorkToolPanelBar, type PanelBarMode } from "./WorkToolPanelBar";
@@ -276,6 +277,7 @@ export function WorkSidebar({
   const { remoteMacDesktopPlatform, hasRemoteWindowsDesktop } = remoteDesktopToolContext(chosenRemote.screen?.platform);
   const hasRemoteAppControl = Boolean(chosenRemote.app);
   const toolActivity = useChatToolActivity(panelChatSessionId, chatPin, active, catalogState.refreshDeviceSources);
+  const browserAgentPresenceActive = Boolean(useAgentBrowserPresenceSince(panelChatSessionId));
   const remoteShellCount = useRemoteShellCount({
     active,
     remoteWork: activeSession && activeSession.id === panelChatSessionId ? activeSession.remoteWork : null,
@@ -501,6 +503,7 @@ export function WorkSidebar({
     appControlSession: feedsAppControlSession,
     iosSession: feedsIosSession,
     browserStatus: feedsBrowserStatus,
+    browserAgentPresenceActive,
     heldTool,
   });
   // The header's dots say what the cards say for a device on another machine.
