@@ -566,7 +566,10 @@ describe("bootShim", () => {
       effectiveVersion: "1.2.105",
       exports: { source: "layer-worker" },
     });
-    // Successful brain entry load ratchets floor so older brain layers cannot be downgraded.
+    // Helper/worker entry loads must NOT prematurely raise floor or clear serve strikes.
+    expect(createLayerStore({ layersRootDir, component: "brain" }).readState().floor).toBe(0);
+    // Explicit Brain service readiness callback ratchets floor so older layers cannot downgrade.
+    fromLayer.markHealthy();
     expect(createLayerStore({ layersRootDir, component: "brain" }).readState().floor).toBe(5);
 
     // Dormant (empty keys) -> executes built-in fallback
