@@ -58,9 +58,16 @@ capabilities were checked on 2026-12-09. Re-verify when the pin moves.
   natively over HTTP; legacy SSE servers still bridge through
   `daex mcp stdio-bridge registry <name>`. Because 1.5.26+ loads client MCP
   tools lazily through `call_mcp_tool` by default, DAEX passes
-  `_meta.antigravity.eagerMcpServers` for its own lease servers (`daex-cto`) so
-  scouts see their control tools immediately while user/registry servers keep
-  lazy loading. Chats leave `.agents/mcp_config.json` untouched so they neither
+  `_meta.antigravity.eagerMcpServers` for its own servers: the lease servers
+  (`daex-cto`) and `daex-apps` (connected apps) whenever the session has it.
+  User/registry servers keep lazy loading. Eager tools share one token budget
+  (about 60 KB of tool JSON in 1.5.27), filled smallest schema first, and a
+  dropped eager tool has no `call_mcp_tool` fallback. `daex-apps` is safe
+  there only because `composioMcpCompact.ts` shrinks Composio's 1.4–7.4 KB
+  meta tools to about 900 B or less each (scouts' `daex-cto` already fills the budget
+  at about 990 B per tool). Builds before 1.5.26 (DAEX pinned 1.5.20) load
+  every client tool eagerly under that budget, so a large server such as
+  HIGGSFIELD pushed the uncompacted `daex-apps` out entirely. Chats leave `.agents/mcp_config.json` untouched so they neither
   double-inject HTTP servers nor clobber Antigravity terminals in the same lane;
   Antigravity terminals still sync `.agents/mcp_config.json` via
   `trackedCliUserMcp.ts`.
