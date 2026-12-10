@@ -316,7 +316,7 @@ import { contextCompactMergeKey, isManualCompactCommand, providerSupportsManualC
 import { terminalReasonLabel, formatTimedOutAfter, formatGrepTotalsPrefix } from "./chatEventDisplay";
 import { peekPendingSessionAnchor, takePendingSessionAnchor } from "../terminals/pendingSessionAnchors";
 import { ChatTurnFileChangesPanel, aggregateFiles } from "./ChatFileChangesPanel";
-import { formatTurnFoldHead, formatTurnFoldJobCount, formatTurnFoldLabel } from "../../../shared/chatTurnFold";
+import { formatTurnFoldHead, formatTurnFoldJobCount, formatTurnFoldLabel, TURN_FOLD_INTERRUPTED_FALLBACK } from "../../../shared/chatTurnFold";
 import { pluralCount } from "../../../shared/formatting";
 import { sameKeyList, sameMapContents, sameSetContents, useLatestCallback, useStableIdentity } from "../../lib/stableIdentity";
 import {
@@ -5855,10 +5855,10 @@ function TurnFoldRow({
   ].filter((count): count is { key: string; text: string; icon: React.ReactElement; tone?: string } => count !== null);
   // A restart notice below already says this turn was cut off: the head is the
   // counts only, not a second "Stopped after …". With no count to carry the
-  // line (a fold over one thought row), it falls back to the bare fact.
+  // line (a fold over one thought row), say the bare fact once.
   const restartNoticeShown = event.restartNotice === true;
   const head = formatTurnFoldHead({ duration, status: event.status, restartNoticeShown })
-    || (counts.length > 0 ? "" : formatTurnFoldHead({ duration, status: event.status }));
+    || (counts.length > 0 ? "" : TURN_FOLD_INTERRUPTED_FALLBACK);
   const label = formatTurnFoldLabel({
     duration,
     status: event.status,

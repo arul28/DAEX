@@ -751,8 +751,17 @@ function foldTurn(
     if (folds && row.role === "text") {
       // A word-for-word repeat of the answer folds however long it is; other
       // substantive prose and proof stay visible.
-      if (answerText && isSameProse(row.text, answerText)) duplicateAnswerKeys.add(row.key);
-      else if (proseStaysVisible(row)) folds = false;
+      if (answerText && isSameProse(row.text, answerText)) {
+        duplicateAnswerKeys.add(row.key);
+      } else if (index > answerIndex) {
+        // Prose AFTER the answer is content the answer does not repeat (a
+        // closing correction), not trailing work: keep it visible. Only the
+        // exact repeat above folds. Work (reasoning, tools, receipts) still
+        // folds.
+        folds = false;
+      } else if (proseStaysVisible(row)) {
+        folds = false;
+      }
     }
     if (folds) {
       hiddenKeys.add(row.key);
@@ -879,6 +888,12 @@ export function formatTurnFoldJobCount(jobCount: number, failedJobCount = 0): st
   return failedJobCount > 0 ? `${base} (${failedJobCount} failed)` : base;
 }
 
+/**
+ * The one word a fold row falls back to when a restart notice suppresses its
+ * head and it has no count (tools, files, jobs, sources) to carry the line.
+ */
+export const TURN_FOLD_INTERRUPTED_FALLBACK = "Interrupted";
+
 /** The fold label's lead: `Worked for 4m 12s`, or `Stopped after …` for an interrupted turn. */
 export function formatTurnFoldHead(input: {
   duration: string | null;
@@ -927,6 +942,6 @@ export function formatTurnFoldLabel(input: {
   if ((input.sourceCount ?? 0) > 0) parts.push(pluralCount(input.sourceCount!, "source"));
   // A suppressed head with no count to carry the line (a fold over one thought
   // row) still needs the one word that says why it is there.
-  if (parts.length === 0) parts.push("Interrupted");
+  if (parts.length === 0) parts.push(TURN_FOLD_INTERRUPTED_FALLBACK);
   return parts.join(" · ");
 }

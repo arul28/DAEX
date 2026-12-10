@@ -98,15 +98,22 @@ function patchRow(row: GroupedRow, patch: RowPatch): GroupedRow {
  */
 export function foldTurnFailureRows(rows: GroupedRow[]): GroupedRow[] {
   // A restart notice explains its turn as surely as an error row does, and a
-  // turn cut short by one usually has no error at all.
+  // turn cut short by one usually has no error at all. A notice written before
+  // turn ids names no turn: it explains the next turn that ends after it.
   const restartInterruptedTurns = new Set<string>();
+  let hasUntaggedRestartNotice = false;
   for (const row of rows) {
     const event = row.event;
     if (event.type !== "system_notice" || !isRestartInterruptedNotice(event.message)) continue;
     const turnId = rowTurnId(event);
     if (turnId) restartInterruptedTurns.add(turnId);
+    else hasUntaggedRestartNotice = true;
   }
-  if (!rows.some((row) => row.event.type === "error") && restartInterruptedTurns.size === 0) return rows;
+  if (
+    !rows.some((row) => row.event.type === "error")
+    && restartInterruptedTurns.size === 0
+    && !hasUntaggedRestartNotice
+  ) return rows;
 
   // Each turn's error messages, so a notice of that turn that repeats one can
   // drop out whichever came first.
@@ -142,9 +149,20 @@ export function foldTurnFailureRows(rows: GroupedRow[]): GroupedRow[] {
     done: GroupedRow | null;
     replay: GroupedRow | null;
   } | null = null;
+  // An untagged restart notice explains the next turn that ends after it.
+  let pendingUntaggedNotice = false;
 
   for (const row of rows) {
     const event = row.event;
+    if (event.type === "system_notice" && isRestartInterruptedNotice(event.message) && !rowTurnId(event)) {
+      pendingUntaggedNotice = true;
+    }
+    const quietRestartDone = event.type === "done"
+      && event.status !== "completed"
+      && (restartInterruptedTurns.has(rowTurnId(event) ?? "") || pendingUntaggedNotice);
+    // A notice explains only the turn that ends right after it: a new user
+    // message (or the end itself) closes that window.
+    if (event.type === "done" || event.type === "user_message") pendingUntaggedNotice = false;
     if (event.type === "error") {
       const turnId = rowTurnId(event);
       const line = turnId ? lineByTurn.get(turnId) : undefined;
@@ -211,7 +229,7 @@ export function foldTurnFailureRows(rows: GroupedRow[]): GroupedRow[] {
       if (open.count > 1) patchOf(row).repeatCount = open.count;
       continue;
     }
-    if (event.type === "done" && event.status !== "completed" && restartInterruptedTurns.has(rowTurnId(event) ?? "")) {
+    if (quietRestartDone) {
       // The turn's restart notice already says it was cut off: the turn-end
       // line goes quiet instead of adding an amber "Interrupted".
       patchOf(row).failureShown = true;

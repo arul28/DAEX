@@ -379,7 +379,7 @@ private func cuParseInvocation(_ tokens: [String], aliasVars: Set<String>) -> CU
     index += 1
     if let eq = flag.firstIndex(of: "="), eq != flag.startIndex {
       if String(flag[..<eq]) == "--machine" {
-        let value = String(flag[flag.index(after: eq)...])
+        let value = String(flag[flag.index(after: eq)...]).trimmingCharacters(in: .whitespacesAndNewlines)
         machine = value.isEmpty ? nil : value
       }
       continue
@@ -389,7 +389,10 @@ private func cuParseInvocation(_ tokens: [String], aliasVars: Set<String>) -> CU
       let takesValue = cuGlobalValueFlags.contains(flag)
         || (flag == "--socket" && cuDomainAliases[next.lowercased()] == nil)
       if takesValue {
-        if flag == "--machine" { machine = next }
+        if flag == "--machine" {
+          let trimmed = next.trimmingCharacters(in: .whitespacesAndNewlines)
+          machine = trimmed.isEmpty ? nil : trimmed
+        }
         index += 1
       }
     }

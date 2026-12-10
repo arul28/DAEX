@@ -511,10 +511,10 @@ export async function installLaunchdService(
   const env = deps.env ?? process.env;
   const homeDir = deps.homeDir ?? os.homedir();
   const servicePath = launchAgentPath(homeDir);
-  // The real installer restarts (and can boot out) the machine's service: a
-  // caller that did not inject its own runner must not reach it from a test.
+  // A test run must not reach a supervised brain or the launch agent. Refuse
+  // before the entrypoint branch; the install hint alone is narrower (below).
   // `process.env`, not `deps.env`: the check is about this process.
-  if (!deps.spawnSync && runtimeServiceMutationsDisabled()) {
+  if (!deps.spawnSync && runtimeServiceMutationsDisabledByTestRunner()) {
     return runtimeServiceMutationRefusal({ action: "install", path: servicePath });
   }
   const command = deps.command ?? resolveAdeServeCommand();
@@ -536,6 +536,12 @@ export async function installLaunchdService(
       platform: "darwin",
     });
     if (underEntrypoint) return underEntrypoint;
+  }
+  // The install hint is about the machine's launch agent. Everything below
+  // writes and reloads it, so a process told not to manage a login service
+  // stops here; the entrypoint branch above never touches launchd.
+  if (!deps.spawnSync && runtimeServiceMutationsDisabled()) {
+    return runtimeServiceMutationRefusal({ action: "install", path: servicePath });
   }
   fs.mkdirSync(path.dirname(servicePath), { recursive: true });
   const plist = renderLaunchdPlist(command, homeDir);

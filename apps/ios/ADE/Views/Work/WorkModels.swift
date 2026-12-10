@@ -1904,6 +1904,10 @@ struct WorkTurnEndMarker: Hashable {
   /// The turn folded: its tool and file counts moved up to the fold row, so
   /// the line keeps only time, usage, proof and sources. Set by presentation.
   var workSummaryInFold: Bool = false
+  /// The turn shows a restart-interrupted notice, which already says why it
+  /// stopped: the line goes quiet (desktop `DoneFooter`'s `failureShown`).
+  /// Set by presentation.
+  var restartNotice: Bool = false
 }
 
 struct WorkBackgroundJobModel: Identifiable, Hashable {

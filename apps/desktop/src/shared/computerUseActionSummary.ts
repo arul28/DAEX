@@ -407,7 +407,7 @@ function parseInvocation(tokens: readonly string[], aliasVars: ReadonlySet<strin
     index += 1;
     const eq = flag.indexOf("=");
     if (eq > 0) {
-      if (flag.slice(0, eq) === "--machine") machine = flag.slice(eq + 1) || null;
+      if (flag.slice(0, eq) === "--machine") machine = flag.slice(eq + 1).trim() || null;
       continue;
     }
     const next = tokens[index];
@@ -415,7 +415,7 @@ function parseInvocation(tokens: readonly string[], aliasVars: ReadonlySet<strin
       const takesValue = GLOBAL_VALUE_FLAGS.has(flag)
         || (flag === "--socket" && !(next.toLowerCase() in DOMAIN_ALIASES));
       if (takesValue) {
-        if (flag === "--machine") machine = next;
+        if (flag === "--machine") machine = next.trim() || null;
         index += 1;
       }
     }
