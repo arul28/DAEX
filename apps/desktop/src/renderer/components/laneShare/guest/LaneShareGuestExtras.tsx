@@ -117,11 +117,14 @@ export function LaneShareAskForMore({
   // read again (and when the access changes), so the chip goes once the
   // owner answers, yes or no.
   const waiting = asked !== null;
+  // A read that started before an ask was sent can't undo it.
+  const readSeq = React.useRef(0);
   React.useEffect(() => {
     let alive = true;
     const check = () => {
+      const seq = ++readSeq.current;
       void window.ade.laneShareGuest.myRequests().then((requests) => {
-        if (!alive) return;
+        if (!alive || seq !== readSeq.current) return;
         const open = requests.find((request) => request.grantId === entry.grantId && request.kind === "upgrade" && request.state === "pending");
         const wanted = open ? laneShareRoleOf(open.wantedPreset) : null;
         setAsked(wanted ? { role: wanted === "custom" ? "collaborate" : wanted } : null);
@@ -154,6 +157,7 @@ export function LaneShareAskForMore({
     setProblem(null);
     try {
       await window.ade.laneShareGuest.knock({ grantId: entry.grantId, wantedPreset: preset });
+      readSeq.current += 1;
       setAsked({ role: next });
     } catch (error) {
       setProblem(laneShareGuestProblem(error).message);

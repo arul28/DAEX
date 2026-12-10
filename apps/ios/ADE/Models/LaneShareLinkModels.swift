@@ -23,7 +23,7 @@ enum LaneShareRole: String, CaseIterable, Identifiable {
 
   var hint: String {
     switch self {
-    case .view: return "Sees the chats, terminals and changes. Can't type."
+    case .view: return "Sees the chats and terminals. Can't type."
     case .feedback: return "Comments and drafts messages for you to send."
     case .collaborate: return "Sends messages and starts chats, within your limits."
     }
@@ -243,5 +243,9 @@ extension LaneShareGivenEntry {
   var monogramSeed: String { (receiverEmail ?? receiverGithubLogin ?? grantId).lowercased() }
 
   /// The role their rights read as, or nil (custom, comment).
-  var role: LaneShareRole? { LaneShareRole(preset: rights?.matchingPreset?.rawValue ?? preset) }
+  var role: LaneShareRole? {
+    // Rights here are the truth (custom ones read as nil); the stored preset only stands in when there are none.
+    if let rights { return LaneShareRole(preset: rights.matchingPreset?.rawValue) }
+    return LaneShareRole(preset: preset)
+  }
 }

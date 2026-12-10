@@ -31,19 +31,25 @@ struct SettingsSharingPage: View {
     }
   }
 
+  /// Requests come from every live computer, DAEX Cloud ones too: a lane on a
+  /// cloud computer gets asks (`loadRequests` skips a host too old for them).
+  private var requestMachines: [ProjectCopyMachine] {
+    fixtureMachines ?? ProjectCopyMachine.everyLiveCopy(sync: syncService)
+  }
+
   /// The request push's anchor (`daex://lane-share-request/<id>`).
   static let requestsAnchor = "sharing-requests"
 
   var body: some View {
     ScrollViewReader { proxy in
       page
-        .task(id: "\(refreshToken)|\(machines.map(\.id).joined(separator: ","))") {
-          await store.loadRequests(machines: machines, sync: syncService)
+        .task(id: "\(refreshToken)|\(requestMachines.map(\.id).joined(separator: ","))") {
+          await store.loadRequests(machines: requestMachines, sync: syncService)
           scrollToRequestsIfAsked(proxy)
         }
         .onChange(of: syncService.settingsRequestedAnchor) { _, _ in
           Task {
-            await store.loadRequests(machines: machines, sync: syncService)
+            await store.loadRequests(machines: requestMachines, sync: syncService)
             scrollToRequestsIfAsked(proxy)
           }
         }
@@ -73,6 +79,8 @@ struct SettingsSharingPage: View {
     .sheet(item: $sheetTarget, onDismiss: {
       // A change in the sheet: read the lane's computer again.
       if let machineId = store.lastOpenedMachineId { store.reads.reload(machineId, sync: syncService) }
+      // Requests answered in the sheet go from the list here too.
+      Task { await store.loadRequests(machines: requestMachines, sync: syncService) }
     }) { target in
       LaneShareSheet(target: target)
     }
@@ -236,6 +244,8 @@ final class SharingEverywhereStore {
   let reads: EveryMachineReads<LaneShareListResult>
   private(set) var groups: [LaneGroup] = []
   private(set) var requests: [RequestRow] = []
+  /// Requests answered here: a read that started before the answer can't bring them back.
+  @ObservationIgnored private var answeredRequestIds = Set<String>()
   var running: String?
   /// A preview's requests stay as given.
   @ObservationIgnored private let requestsFrozen: Bool
@@ -304,7 +314,7 @@ final class SharingEverywhereStore {
       }
     }
     // A wake ask comes from every live computer with the project (its own computer is asleep): once.
-    var seen = Set<String>()
+    var seen = answeredRequestIds
     next = next.filter { seen.insert($0.request.id).inserted }
     next.sort { ($0.request.createdAt ?? 0) > ($1.request.createdAt ?? 0) }
     if next != requests { requests = next }
@@ -317,16 +327,17 @@ final class SharingEverywhereStore {
     defer { running = nil }
     let who = row.request.who
     do {
+      var wake: String?
       if approve {
-        try await sync.approveLaneShareRequest(row.request.id, role: role, on: row.machine)
+        wake = try await sync.approveLaneShareRequest(row.request.id, role: role, on: row.machine)
       } else {
         try await sync.denyLaneShareRequest(row.request.id, on: row.machine)
       }
       ADEHaptics.success()
-      requests.removeAll { $0.id == row.id }
-      toast = approve
-        ? ADEToastMessage(text: row.request.kind == "wake" ? "Waking it for \(who)" : "\(who) is in", kind: .success)
-        : ADEToastMessage(text: "Denied", kind: .info, detail: "\(who) can ask again tomorrow.")
+      // Every computer's copy of it goes. A refused wake stays open on the directory, to approve again.
+      if wake != "refused" { answeredRequestIds.insert(row.request.id) }
+      requests.removeAll { $0.request.id == row.request.id }
+      toast = laneShareDecisionToast(row.request, approve: approve, wake: wake)
       reads.reload(row.machine.id, sync: sync)
     } catch {
       ADEHaptics.error()

@@ -340,13 +340,14 @@ export function createLaneShareRightsStore(options: {
         [args.linkId],
       );
       if (!link || link.lane_id !== args.laneId || now() - Number(link.created_at) > LANE_SHARE_LINK_RIGHTS_MAX_AGE_MS) return null;
-      db.run(`delete from ${LANE_SHARE_LINK_RIGHTS_TABLE} where link_id = ?`, [args.linkId]);
       const at = now();
+      // The grant row first: a failed insert keeps the link's rights for the next try.
       db.run(
         `insert into ${LANE_SHARE_RIGHTS_TABLE} (grant_id, lane_id, receiver_email, rights_json, created_at, updated_at, created_by)
          values (?, ?, ?, ?, ?, ?, 'person') on conflict(grant_id) do nothing`,
         [args.grantId, args.laneId, args.receiverEmail ?? null, link.rights_json, at, at],
       );
+      db.run(`delete from ${LANE_SHARE_LINK_RIGHTS_TABLE} where link_id = ?`, [args.linkId]);
       return toRecord(row(args.grantId)!);
     },
 

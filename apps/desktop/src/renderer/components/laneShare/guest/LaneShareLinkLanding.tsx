@@ -65,7 +65,8 @@ export function LaneShareLinkLanding({ token }: { token: string }) {
           return;
         }
         const request = visit.request;
-        if (request?.id === askedId && request.state === "pending") return;
+        // Approved but its grant isn't readable yet: keep reading.
+        if (request?.id === askedId && (request.state === "pending" || request.state === "approved")) return;
         setAsked(null);
         if (request?.id === askedId && request.state === "denied") {
           setProblem({ code: "denied", message: `${visit.giverLabel ?? "The owner"} said no for now. You can ask again tomorrow.` });

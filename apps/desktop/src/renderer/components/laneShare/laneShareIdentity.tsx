@@ -108,7 +108,7 @@ export function LaneShareFaces({ people, max = 3, size = 18 }: { people: Array<{
 export type LaneShareRole = "view" | "feedback" | "collaborate";
 
 export const LANE_SHARE_ROLES: ReadonlyArray<{ role: LaneShareRole; preset: LaneSharePresetName; label: string; hint: string }> = [
-  { role: "view", preset: "watch", label: "View", hint: "Sees the chats, terminals and changes. Can't type." },
+  { role: "view", preset: "watch", label: "View", hint: "Sees the chats and terminals. Can't type." },
   { role: "feedback", preset: "suggest", label: "Feedback", hint: "Comments and drafts messages for you to send." },
   { role: "collaborate", preset: "collaborate", label: "Collaborate", hint: "Sends messages and starts chats, within your limits." },
 ];
@@ -116,7 +116,7 @@ export const LANE_SHARE_ROLES: ReadonlyArray<{ role: LaneShareRole; preset: Lane
 /** What a role lets the GUEST do, in the guest's words (`owner` sends their drafts). */
 export function laneShareRoleGuestHint(role: LaneShareRole | "custom", owner: string): string | null {
   switch (role) {
-    case "view": return "See the chats, terminals and changes. You can't type in it.";
+    case "view": return "See the chats and terminals. You can't type in it.";
     case "feedback": return `Comment, and draft messages for ${owner} to send.`;
     case "collaborate": return `Send messages and start chats, within ${owner}'s limits.`;
     default: return null;

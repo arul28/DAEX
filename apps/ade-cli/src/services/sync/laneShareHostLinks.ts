@@ -245,6 +245,8 @@ export function createLaneShareHostLinks(deps: LaneShareHostLinksDeps) {
       return { request: { ...request, ...asRecord(body.request) } as LaneShareGiverRequestView, grantId: null, risk: null, wake: typeof body.wake === "string" ? body.wake : null };
     }
 
+    // Another checkout of the same repo can list this request: not_found lets the caller try the one holding the lane.
+    if (deps.store.laneState(request.laneId) === "missing") throw fail("not_found", "That lane isn't in this project.");
     deps.assertShareableLane(request.laneId);
     const current = request.kind === "upgrade" && request.grantId ? deps.store.get(request.grantId) : null;
     if (request.kind === "upgrade" && !current) {

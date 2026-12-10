@@ -813,6 +813,8 @@ const LANE_SHARE_LIST_FLAGS: ReadonlyMap<string, boolean> = new Map([
   ["--lane", true],
   ["--lane-id", true],
   ["--project-root", true],
+  ["--requests", false],
+  ["--link", false],
   ["--text", false],
   ["--json", false],
   ["--pretty", false],

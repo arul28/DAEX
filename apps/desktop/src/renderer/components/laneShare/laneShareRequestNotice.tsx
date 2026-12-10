@@ -1,4 +1,5 @@
 import { UserPlus } from "@phosphor-icons/react";
+import { BRAND } from "../../../shared/brand";
 import type { OpenProjectBinding } from "../../../shared/types";
 import type { LaneShareGiverRequestView } from "../../../shared/types/laneShare";
 import { dismissToast, showToast } from "../app/toast/toastStore";
@@ -39,7 +40,7 @@ function showRequestNotice(request: LaneShareGiverRequestView, listKey: string, 
           showToast({
             tone: "warning",
             title: "The computer didn't wake",
-            message: "DAEX Cloud refused the wake (credits or the awake limit). Wake it from the DAEX Cloud page.",
+            message: `${BRAND.CLOUD_NAME} refused the wake (credits or the awake limit). Wake it from the ${BRAND.CLOUD_NAME} page.`,
             report: false,
           });
         }

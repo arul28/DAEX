@@ -34,6 +34,8 @@ final class LaneShareSheetModel {
   private(set) var links: LaneShareLinks?
   /// The machine has links and requests (a newer host).
   private(set) var linksSupported = false
+  /// The last read of the link or the requests failed: the sheet keeps what it had and says so.
+  private(set) var linksReadFailed = false
   /// Unsaved changes per person.
   private(set) var edits: [String: Edit] = [:]
   /// A high-risk invite or change waiting for "I trust them".
@@ -218,7 +220,11 @@ final class LaneShareSheetModel {
         detail: detail.isEmpty ? nil : detail
       )
       email = ""
-      newRights = newRights.withPreset((newRole ?? .feedback).preset)
+      // The next person starts fresh: the same role, no end date or privacy left from this invite.
+      var next = newRights.withPreset((newRole ?? .feedback).preset)
+      next.limits.endsAt = nil
+      next.privacy = LaneSharePreset.suggest.rights.privacy
+      newRights = next
       await load(sync: sync)
     } catch {
       fail(error)
@@ -338,6 +344,7 @@ final class LaneShareSheetModel {
     let (nextLinks, nextRequests) = await (readLinks, readRequests)
     guard generation == loadGeneration else { return }
     linksSupported = true
+    linksReadFailed = nextLinks == nil || nextRequests == nil
     if let nextLinks { links = nextLinks }
     if let nextRequests {
       requests = nextRequests
@@ -353,16 +360,15 @@ final class LaneShareSheetModel {
     formError = nil
     defer { busy = nil }
     do {
+      var wake: String?
       if approve {
-        try await sync.approveLaneShareRequest(request.id, role: role, on: target.machine)
+        wake = try await sync.approveLaneShareRequest(request.id, role: role, on: target.machine)
       } else {
         try await sync.denyLaneShareRequest(request.id, on: target.machine)
       }
       ADEHaptics.success()
       requests.removeAll { $0.id == request.id }
-      toast = approve
-        ? ADEToastMessage(text: request.kind == "wake" ? "Waking it for \(request.who)" : "\(request.who) is in", kind: .success)
-        : ADEToastMessage(text: "Denied", kind: .info, detail: "\(request.who) can ask again tomorrow.")
+      toast = laneShareDecisionToast(request, approve: approve, wake: wake)
       await load(sync: sync)
     } catch {
       fail(error)
@@ -592,8 +598,21 @@ struct LaneShareSheet: View {
 
   @ViewBuilder
   private var requestsSection: some View {
-    if !model.requests.isEmpty {
+    if !model.requests.isEmpty || model.linksReadFailed {
       Section {
+        if model.linksReadFailed {
+          // The last read of requests or the link failed: what shows may be old.
+          Button {
+            Task { await model.load(sync: syncService) }
+          } label: {
+            Label("Couldn’t read requests and the link. Tap to try again.", systemImage: "exclamationmark.triangle")
+              .font(.subheadline)
+              .foregroundStyle(ADEColor.warning)
+          }
+          .buttonStyle(.plain)
+          .disabled(model.isBusy)
+          .adeSettingsListRow()
+        }
         ForEach(model.requests) { request in
           LaneShareRequestRow(
             request: request,

@@ -395,9 +395,9 @@ async function handleListLinks(env: LaneShareEnv, userId: string, url: URL, now:
   if (!laneId) return badRequest(UNREADABLE_REQUEST_MESSAGE);
   const rows = await env.DB.prepare(`
     select * from lane_share_links where giver_user_id = ? and lane_id = ? and revoked_at is null
-      and (kind = 'knock' or (claimed_at is null and expires_at > ?))
+      and (kind = 'knock' or (claimed_at is null and expires_at > ? and (ends_at is null or ends_at > ?)))
     order by created_at desc limit ?
-  `).bind(userId, laneId, now, LIST_LIMIT).all<LinkRow>();
+  `).bind(userId, laneId, now, now, LIST_LIMIT).all<LinkRow>();
   const views = (rows.results ?? []).map((row) => linkView(row, now));
   const response: LaneShareLinksResponse = {
     knock: views.find((view) => view.kind === "knock") ?? null,
@@ -450,8 +450,8 @@ async function handleCreateLink(request: Request, env: LaneShareEnv, userId: str
   if (kind === "once") {
     const live = await env.DB.prepare(`
       select count(*) as n from lane_share_links where giver_user_id = ? and lane_id = ? and kind = 'once'
-        and revoked_at is null and claimed_at is null and expires_at > ?
-    `).bind(userId, laneId, now).first<{ n: number }>();
+        and revoked_at is null and claimed_at is null and expires_at > ? and (ends_at is null or ends_at > ?)
+    `).bind(userId, laneId, now, now).first<{ n: number }>();
     if ((live?.n ?? 0) >= LANE_SHARE_MAX_ONCE_LINKS_PER_LANE) return onceLimit();
   }
 
@@ -466,11 +466,11 @@ async function handleCreateLink(request: Request, env: LaneShareEnv, userId: str
       lane_label, preset, risk, ends_at, expires_at, created_at, updated_at)
     select ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
     where ? = 'knock' or (select count(*) from lane_share_links where giver_user_id = ? and lane_id = ? and kind = 'once'
-      and revoked_at is null and claimed_at is null and expires_at > ?) < ?
+      and revoked_at is null and claimed_at is null and expires_at > ? and (ends_at is null or ends_at > ?)) < ?
   `).bind(
     id, kind, token ? await sha256Hex(token) : null, userId, machineKey, repoKey, laneId, giverLabel, projectLabel, laneLabel,
     preset, risk, kind === "once" ? endsAt ?? null : null, kind === "once" ? now + LANE_SHARE_ONCE_LINK_TTL_MS : null, now, now,
-    kind, userId, laneId, now, LANE_SHARE_MAX_ONCE_LINKS_PER_LANE,
+    kind, userId, laneId, now, now, LANE_SHARE_MAX_ONCE_LINKS_PER_LANE,
   );
   try {
     // A reset is one transaction: the old link stays on if the new one can't be made.
@@ -521,8 +521,9 @@ async function handleVisitLink(env: LaneShareEnv, userId: string, token: string,
   const row = await loadLink(env, token);
   if (!row) return notFound();
   const isOwner = row.giver_user_id === userId;
-  const grant = isOwner ? null : await activeGrantOf(env, row.giver_user_id, row.lane_id, userId);
+  // The request is read before the grant: an approve that lands between the reads shows its grant.
   const request = isOwner || row.kind !== "knock" ? null : await latestJoinRequest(env, row, userId);
+  const grant = isOwner ? null : await activeGrantOf(env, row.giver_user_id, row.lane_id, userId);
   const response: LaneShareLinkVisitResponse = {
     kind: row.kind,
     state: linkState(row, now),
@@ -571,8 +572,13 @@ async function claimOnceLink(env: LaneShareEnv, userId: string, row: LinkRow, no
   if ((claimed.meta?.changes ?? 0) !== 1) {
     return fail("share_closed", "Someone already used this one-time link. Ask the owner for a new one.", 410);
   }
-  const unclaim = () => env.DB.prepare("update lane_share_links set claimed_at = null, claimed_by = null where id = ? and claimed_by = ? and grant_id is null")
-    .bind(row.id, userId).run();
+  // A link the lane moved away from meanwhile turns off (its rights are on the old computer); else it opens again.
+  const unclaim = () => env.DB.batch([
+    env.DB.prepare("update lane_share_links set revoked_at = ?, updated_at = ? where id = ? and claimed_by = ? and grant_id is null and machine_key <> ? and revoked_at is null")
+      .bind(now, now, row.id, userId, row.machine_key),
+    env.DB.prepare("update lane_share_links set claimed_at = null, claimed_by = null where id = ? and claimed_by = ? and grant_id is null and revoked_at is null")
+      .bind(row.id, userId),
+  ]);
   let made: Awaited<ReturnType<typeof insertActiveGrant>>;
   try {
     made = await insertActiveGrant(
@@ -594,7 +600,12 @@ async function claimOnceLink(env: LaneShareEnv, userId: string, row: LinkRow, no
     if (made.reason === "already_shared" && made.existing) return json({ outcome: "already_shared", grantId: made.existing } satisfies LaneShareLinkJoinResponse);
     return guestLimit();
   }
-  await env.DB.prepare("update lane_share_links set grant_id = ? where id = ?").bind(made.id, row.id).run();
+  await env.DB.batch([
+    env.DB.prepare("update lane_share_links set grant_id = ? where id = ?").bind(made.id, row.id),
+    // The lane moved while this claim ran: the grant follows the link.
+    env.DB.prepare("update lane_shares set machine_key = (select machine_key from lane_share_links where id = ?) where id = ? and machine_key <> (select machine_key from lane_share_links where id = ?)")
+      .bind(row.id, made.id, row.id),
+  ]);
   logLaneShare({ event: "lane_share.link_claimed", userId, grantId: made.id });
   return json({ outcome: "joined", grant: receiverView(await reload(env, made.id), now) } satisfies LaneShareLinkJoinResponse, 201);
 }
@@ -704,6 +715,12 @@ async function openRequest(
         ])
       : [await insert.run()];
     if ((results[results.length - 1]?.meta?.changes ?? 0) !== 1) {
+      // The new ask wasn't made: the one it replaced stays open.
+      if (replaces && (results[0]?.meta?.changes ?? 0) === 1) {
+        await env.DB.prepare("update lane_share_requests set state = 'pending', decided_at = null where id = ? and state = 'withdrawn' and decided_at = ?")
+          .bind(replaces, now).run()
+          .catch(() => logLaneShare({ event: "lane_share.recovery_failed", userId, code: "reopen" }));
+      }
       const last = await env.DB.prepare(`
         select state from lane_share_requests where giver_user_id = ? and lane_id = ? and requester_user_id = ? and kind = ?
         order by coalesce(decided_at, created_at) desc limit 1
@@ -733,19 +750,23 @@ async function handleGiverRequests(env: LaneShareEnv, userId: string, url: URL, 
   const machineKey = url.searchParams.get("machineKey");
   const machine = machineKey === null ? null : parseMachineKey(machineKey);
   if (machineKey !== null && !machine) return badRequest(UNREADABLE_REQUEST_MESSAGE);
-  const rows = await env.DB.prepare(`
+  const list = (where: string, ...binds: unknown[]) => env.DB.prepare(`
     select ${REQUEST_COLUMNS} from lane_share_requests
-    where giver_user_id = ? and state = 'pending' and created_at > ? ${machine ? "and (machine_key = ? or kind = 'wake')" : ""}
+    where giver_user_id = ? and state = 'pending' and created_at > ? ${where}
     order by created_at desc limit ?
-  `).bind(...[userId, now - LANE_SHARE_REQUEST_TTL_MS, ...(machine ? [machine] : []), LIST_LIMIT]).all<RequestRow>();
-  const requests = (rows.results ?? []).map((row) => giverRequestView(row, now));
+  `).bind(userId, now - LANE_SHARE_REQUEST_TTL_MS, ...binds, LIST_LIMIT).all<RequestRow>();
+  // This machine's own requests get their own page: wakes of other computers can't push them off it.
+  const pages = machine
+    ? await Promise.all([list("and machine_key = ?", machine), list("and kind = 'wake' and machine_key <> ?", machine)])
+    : [await list("")];
+  const requests = pages.flatMap((page) => page.results ?? []).map((row) => giverRequestView(row, now));
   if (!machine) return json({ requests });
   const linked = await env.DB.prepare(`
     select distinct lane_id from lane_share_links
     where giver_user_id = ? and machine_key = ? and revoked_at is null
-      and (kind = 'knock' or (claimed_at is null and expires_at > ?))
+      and (kind = 'knock' or (claimed_at is null and expires_at > ? and (ends_at is null or ends_at > ?)))
     limit ?
-  `).bind(userId, machine, now, LIST_LIMIT).all<{ lane_id: string }>();
+  `).bind(userId, machine, now, now, LIST_LIMIT).all<{ lane_id: string }>();
   return json({ requests, linkLaneIds: (linked.results ?? []).map((row) => row.lane_id) });
 }
 
@@ -835,18 +856,35 @@ async function handleApprove(
         await env.DB.prepare("update lane_share_requests set state = 'expired' where id = ?").bind(row.id).run();
         return shareClosed();
       }
-      await env.DB.prepare(`
+      const changed = await env.DB.prepare(`
         update lane_shares set preset = ?, risk = ?, ends_at = case when ? then ? else ends_at end, updated_at = ?, version = version + 1
         where id = ? and state = 'active'
       `).bind(preset, risk, endsAt !== undefined ? 1 : 0, endsAt ?? null, now, grant.id).run();
+      if ((changed.meta?.changes ?? 0) !== 1) {
+        // The guest left while this ran.
+        await env.DB.prepare("update lane_share_requests set state = 'expired' where id = ?").bind(row.id).run();
+        return shareClosed();
+      }
       grantId = grant.id;
     } else {
       const grant = row.grant_id && GRANT_ID.test(row.grant_id) ? await loadRow(env, row.grant_id) : null;
-      const computer = grant ? await cloudComputerOf(env, grant) : null;
-      wake = !computer ? "not_cloud" : await wakeFor(options, grant!.giver_user_id, computer, now);
+      if (!grant || grant.receiver_user_id !== row.requester_user_id || effectiveState(grant, now) !== "active") {
+        // The guest left the lane since asking: nothing to wake for.
+        await env.DB.prepare("update lane_share_requests set state = 'expired' where id = ?").bind(row.id).run();
+        return shareClosed();
+      }
+      const computer = await cloudComputerOf(env, grant);
+      wake = !computer ? "not_cloud" : await wakeFor(options, grant.giver_user_id, computer, now);
+      // A refusal (credits, too many computers awake) can pass: the ask stays open to try again.
+      if (wake === "refused") await reopen(env, row.id);
     }
     if (grantId) {
-      await env.DB.prepare("update lane_share_requests set result_grant_id = ? where id = ?").bind(grantId, row.id).run();
+      await env.DB.batch([
+        env.DB.prepare("update lane_share_requests set result_grant_id = ? where id = ?").bind(grantId, row.id),
+        // The lane moved while this approve ran (the move updates in-flight approvals): the grant follows.
+        env.DB.prepare("update lane_shares set machine_key = (select machine_key from lane_share_requests where id = ?) where id = ? and machine_key <> (select machine_key from lane_share_requests where id = ?)")
+          .bind(row.id, grantId, row.id),
+      ]);
     }
   } catch (error) {
     // A failed write must not use up the request: it opens again, so the owner can approve it once more.
@@ -1066,8 +1104,11 @@ export function laneShareLinkMoveStatements(env: LaneShareEnv, userId: string, l
     `).bind(now, now, userId, laneId, machineKey),
     env.DB.prepare("update lane_share_links set machine_key = ?, updated_at = ? where giver_user_id = ? and lane_id = ? and revoked_at is null")
       .bind(machineKey, now, userId, laneId),
-    env.DB.prepare("update lane_share_requests set machine_key = ?, updated_at = ? where giver_user_id = ? and lane_id = ? and state = 'pending'")
-      .bind(machineKey, now, userId, laneId),
+    // Pending asks, and approvals still making their grant (it follows them).
+    env.DB.prepare(`
+      update lane_share_requests set machine_key = ?, updated_at = ?
+      where giver_user_id = ? and lane_id = ? and (state = 'pending' or (state = 'approved' and result_grant_id is null))
+    `).bind(machineKey, now, userId, laneId),
   ];
 }
 

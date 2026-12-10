@@ -244,11 +244,14 @@ extension SyncService {
   }
 
   /// Lets the person in (a join with the role picked here), gives the upgrade, or wakes the computer.
-  func approveLaneShareRequest(_ requestId: String, role: LaneShareRole?, on machine: ProjectCopyMachine) async throws {
+  /// Returns a wake's outcome (`woken`, `awake`, `refused`, `not_cloud`), nil for a join or an upgrade.
+  @discardableResult
+  func approveLaneShareRequest(_ requestId: String, role: LaneShareRole?, on machine: ProjectCopyMachine) async throws -> String? {
     var args: [String: Any] = ["requestId": requestId]
     if let role { args["preset"] = role.preset.rawValue }
-    _ = try await sendLaneShareCommand("laneShare.approveRequest", args: args, on: machine, as: LaneShareIgnored.self)
+    let result = try await sendLaneShareCommand("laneShare.approveRequest", args: args, on: machine, as: LaneShareApproveOutcome.self)
     ProductAnalytics.shared.captureFeature(.laneShare, outcome: .completed)
+    return result.wake
   }
 
   /// Says no. They can ask again the next day.
@@ -451,6 +454,11 @@ extension View {
 }
 
 /// A command answer whose body the phone does not read.
+/// `laneShare.approveRequest`'s answer, as far as the phone reads it.
+struct LaneShareApproveOutcome: Decodable {
+  let wake: String?
+}
+
 struct LaneShareIgnored: Decodable {
   init(from decoder: Decoder) throws {}
 }

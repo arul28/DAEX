@@ -253,7 +253,11 @@ struct LaneSharePersonRow: View {
   private var statusLine: String {
     if revokePending { return "Removed here. Remove again to finish." }
     var parts: [String] = []
-    if entry.isHereNow {
+    // The lane's own state (deleted, paused) and missing rights come before presence or an invite's time.
+    let label = entry.stateLabel()
+    if entry.laneState == "missing" || (entry.laneState == "archived" && entry.isLive) || entry.needsRights {
+      parts.append(label.text)
+    } else if entry.isHereNow {
       parts.append("Here now")
     } else if entry.state == "pending", let expires = entry.inviteExpiresAt {
       let hours = max(1, Int(((expires / 1000) - Date().timeIntervalSince1970) / 3600))
@@ -261,7 +265,7 @@ struct LaneSharePersonRow: View {
     } else if let seen = entry.lastSeenAt {
       parts.append("Last seen \(Date(timeIntervalSince1970: seen / 1000).formatted(.relative(presentation: .named)))")
     } else {
-      parts.append(entry.stateLabel().text)
+      parts.append(label.text)
     }
     // The end date and messages left are on the person's page; the row stays one line.
     if entry.createdBy == "agent" { parts.append("Made by an agent") }
@@ -378,5 +382,24 @@ struct LaneShareMoreOptionsLink: View {
       rights.privacy.hideModels ? "models hidden" : nil,
       "every right",
     ].compactMap { $0 }.joined(separator: ", ")
+  }
+}
+
+/// The toast after a request is answered. A wake the cloud refused (credits,
+/// the awake limit) is said as such: the request is answered, the computer stays asleep.
+func laneShareDecisionToast(_ request: LaneShareRequest, approve: Bool, wake: String?) -> ADEToastMessage {
+  guard approve else {
+    return ADEToastMessage(text: "Denied", kind: .info, detail: "\(request.who) can ask again tomorrow.")
+  }
+  guard request.kind == "wake" else { return ADEToastMessage(text: "\(request.who) is in", kind: .success) }
+  switch wake {
+  case "refused":
+    return ADEToastMessage(text: "The computer didn’t wake", kind: .failure, detail: "\(Brand.name) Cloud refused the wake (credits or the awake limit).")
+  case "awake":
+    return ADEToastMessage(text: "It’s already awake", kind: .info)
+  case "not_cloud":
+    return ADEToastMessage(text: "Not a cloud computer", kind: .info, detail: "Turn it on yourself; \(request.who) gets in when it’s back.")
+  default:
+    return ADEToastMessage(text: "Waking it for \(request.who)", kind: .success)
   }
 }

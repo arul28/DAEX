@@ -1354,7 +1354,10 @@ handlers: `src/laneShares/links.ts`.
   requester's name, verified address and GitHub login from Clerk.
 - **Approve** goes through the lane's machine (`approve` needs the caller's
   `machineKey`): that machine stores the rights first, then the directory makes
-  or changes the grant (`origin: "request"` or `"link"`). A `wake` stores no
+  or changes the grant (`origin: "request"`, also for an ask made through a
+  knock link). `origin: "link"` is a one-time link claimed with no approve. An
+  upgrade that finds the guest gone, or a wake for a guest who left, answers
+  `410`; a wake the cloud refused stays open to approve again. A `wake` stores no
   rights and its lane's computer is the one asleep: `?machineKey=` lists every
   wake ask of the account, and any machine of the owner may approve one.
   Deny needs no machine.

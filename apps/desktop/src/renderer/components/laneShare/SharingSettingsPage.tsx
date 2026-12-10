@@ -7,6 +7,7 @@ import {
 } from "../../../shared/laneShareRights";
 import type { LaneShareGivenEntry, LaneShareGiverRequestView, LaneShareReceivedEntry } from "../../../shared/types/laneShare";
 import type { OpenProjectBinding } from "../../../shared/types";
+import { BRAND } from "../../../shared/brand";
 import { LANE_SHARING_UNAVAILABLE } from "../../../shared/laneShareDirectory";
 import { useAppStore, useRootAppStore } from "../../state/appStore";
 import { requirePin, useActiveRepositoryReader } from "../../state/repositoryScope";
@@ -529,7 +530,7 @@ function LanesSharedWithYou() {
           />
         ) : null}
         {pendingInvitesUnavailable ? (
-          <p className="ade-modern-muted">Invites can't be loaded right now. Lanes you already accepted still show.</p>
+          <p className="ade-modern-muted">Some invites may be missing right now. Lanes you already accepted still show.</p>
         ) : null}
         {body}
       </div>
@@ -710,16 +711,23 @@ function RequestsForYou() {
     setLine(null);
     try {
       const p = requirePin(pinRef.current, "Open this lane's project to answer.");
+      let wake: string | null = null;
       if (approve) {
         const preset = role ? LANE_SHARE_ROLES.find((entry) => entry.role === role)?.preset : request.wantedPreset ?? undefined;
-        await window.ade.laneShare.approveRequest({ requestId: request.id, ...(preset ? { preset } : {}) }, p);
+        wake = (await window.ade.laneShare.approveRequest({ requestId: request.id, ...(preset ? { preset } : {}) }, p)).wake ?? null;
       } else {
         await window.ade.laneShare.denyRequest({ requestId: request.id }, p);
       }
       forgetLaneShareRequest(laneShareListKey(pinRef.current, boundKey), request.id);
       setRequests((current) => (current ?? []).filter((entry) => entry.id !== request.id));
       const who = laneShareRequester(request).name;
-      setLine(approve ? { text: request.kind === "wake" ? `Waking the computer for ${who}.` : `${who} is in.`, tone: "ok" } : { text: `Denied. ${who} can ask again tomorrow.`, tone: null });
+      if (approve && wake === "refused") {
+        // The cloud said no (credits, the awake limit): the ask stays open to approve again.
+        setLine({ text: `${BRAND.CLOUD_NAME} refused the wake (credits or the awake limit). The request stays open.`, tone: "crit" });
+        void load();
+      } else {
+        setLine(approve ? { text: request.kind === "wake" ? `Waking the computer for ${who}.` : `${who} is in.`, tone: "ok" } : { text: `Denied. ${who} can ask again tomorrow.`, tone: null });
+      }
     } catch (error) {
       setLine({ text: laneShareProblem(error).message, tone: "crit" });
     } finally {
