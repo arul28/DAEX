@@ -300,6 +300,8 @@ jobs:
       - run: node apps/desktop/scripts/generate-ios-scene-shell.mjs --check
       # The iOS settings-chip labels are a copy of the settings manifest.
       - run: node apps/desktop/scripts/generate-ios-settings-catalog.mjs --check
+      # The iPhone's per-message actions are a copy of the composer's table.
+      - run: node apps/desktop/scripts/generate-ios-message-actions.mjs --check
 
   # The desktop and ade-cli suites run in shards. Each vitest.config.ts sets a
   # sequencer (scripts/ci/test-shards.mjs) that splits the files Vitest finds

@@ -603,6 +603,9 @@ struct WorkChatSummaryRenderContext: Equatable {
   /// provider, so the composer shows no access controls and its model picker
   /// offers only that provider's models.
   var isSideChat = false
+  /// The chat runs a custom harness (`presetId`): it reads "ultrathink" only
+  /// when its source model is a Claude one (desktop `sourceReadsUltrathink`).
+  var runsHarness = false
   /// A side chat whose model is fixed: it answers through the main chat's own
   /// session (Copilot opened mid-turn), or runs on a Custom provider, which
   /// picks the model. Desktop `sideChatModelFixed`.
@@ -708,6 +711,7 @@ struct WorkChatSummaryRenderContext: Equatable {
       .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
     self.sideChatModelFixed = self.isSideChat
       && (summary.sideChatAsksMain == true || summary.presetId?.isEmpty == false)
+    self.runsHarness = summary.presetId?.isEmpty == false
     self.remoteDevices = workRemoteWorkDevices(summary.remoteWork)
   }
 
@@ -4019,7 +4023,11 @@ struct WorkChatSessionView: View {
           WorkModelPickerSheet(
             currentModelId: currentModelId,
             currentProvider: chatSummaryContext.provider,
-            messageActionsDraft: chatSummaryContext.isSideChat ? nil : composerDraftRef.state,
+            messageActionsDraft: composerDraftRef.state,
+            // A side chat is a read-only helper: Ultrathink only (as on desktop).
+            messageActionsUltrathinkOnly: chatSummaryContext.isSideChat,
+            messageActionsReadsUltrathink: !chatSummaryContext.runsHarness
+              || chatSummaryContext.currentModelId.range(of: "(^|[/\\s_-])claude($|[/\\s_.-])", options: [.regularExpression, .caseInsensitive]) != nil,
             currentReasoningEffort: chatSummaryContext.reasoningEffort,
             currentCodexFastMode: chatSummaryContext.effectiveFastMode,
             fastModeAllowed: chatSummaryContext.fastModeAllowed,

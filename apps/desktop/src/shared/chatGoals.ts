@@ -275,6 +275,18 @@ export function parseGoalCommand(text: string): GoalCommand | null {
   return { kind: "set", objective: argument };
 }
 
+/** The goal change a typed `/goal …` asks for; null for a bare `/goal` (it only shows the goal). */
+export function goalOpForCommand(command: GoalCommand, current: ChatGoal | null | undefined): ChatGoalOp | null {
+  switch (command.kind) {
+    case "show":
+      return null;
+    case "set":
+      return chatGoalIsLive(current) ? "edit" : "set";
+    default:
+      return command.kind;
+  }
+}
+
 /** The `/goal …` text that asks a command-driven provider for `op`. */
 export function goalCommandText(op: ChatGoalOp, objective?: string | null): string {
   switch (op) {

@@ -88,11 +88,16 @@ struct WorkModelPickerSheet: View {
   /// The chat composer's draft: its picker footer offers the agent's actions
   /// for this message. Nil everywhere else (a new chat's setup, a handoff).
   let messageActionsDraft: WorkChatComposerDraftState?
+  let messageActionsUltrathinkOnly: Bool
+  /// False when the chat's harness runs a model that does not read "ultrathink".
+  let messageActionsReadsUltrathink: Bool
 
   init(
     currentModelId: String,
     currentProvider: String,
     messageActionsDraft: WorkChatComposerDraftState? = nil,
+    messageActionsUltrathinkOnly: Bool = false,
+    messageActionsReadsUltrathink: Bool = true,
     currentReasoningEffort: String = "",
     currentCodexFastMode: Bool = false,
     fastModeAllowed: Bool = true,
@@ -118,6 +123,8 @@ struct WorkModelPickerSheet: View {
     onSelect: @escaping (WorkModelOption, String?, String, Bool) -> Void
   ) {
     self.messageActionsDraft = messageActionsDraft
+    self.messageActionsUltrathinkOnly = messageActionsUltrathinkOnly
+    self.messageActionsReadsUltrathink = messageActionsReadsUltrathink
     self.cloudCatalog = cloudCatalog
     self.freeModelsMachine = freeModelsMachine
     self.catalogMachine = catalogMachine
@@ -842,7 +849,9 @@ struct WorkModelPickerSheet: View {
       provider: selectedModel.map(runtimeProvider(for:)) ?? selectedRuntimeProvider,
       reasoningEffort: selectedReasoningEffort,
       fastModeEnabled: selectedCodexFastMode,
-      messageActionsDraft: messageActionsDraft
+      messageActionsDraft: messageActionsDraft,
+      messageActionsUltrathinkOnly: messageActionsUltrathinkOnly,
+      messageActionsReadsUltrathink: messageActionsReadsUltrathink
     )
     .padding(.horizontal, 14)
     .padding(.vertical, 10)
@@ -2431,6 +2440,8 @@ struct ModelPickerCurrentModelBar: View {
   let reasoningEffort: String
   let fastModeEnabled: Bool
   var messageActionsDraft: WorkChatComposerDraftState? = nil
+  var messageActionsUltrathinkOnly = false
+  var messageActionsReadsUltrathink = true
 
   private var logoProvider: String {
     model?.provider ?? provider
@@ -2445,7 +2456,10 @@ struct ModelPickerCurrentModelBar: View {
     HStack(spacing: 8) {
       info
       if let messageActionsDraft {
-        WorkMessageActionsMenuButton(provider: logoProvider, draftState: messageActionsDraft)
+        // The chat's agent, not the model's maker: a Cursor chat on a Claude
+        // model offers Cursor's actions.
+        WorkMessageActionsMenuButton(provider: provider, effort: reasoningEffort, ultrathinkOnly: messageActionsUltrathinkOnly,
+                                     readsUltrathink: messageActionsReadsUltrathink, draftState: messageActionsDraft)
       }
     }
   }

@@ -1,6 +1,6 @@
 import { forwardRef, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as Popover from "@radix-ui/react-popover";
-import { Brain, CaretDown, FlowArrow, Handshake, Lightning, MagnifyingGlass, RocketLaunch, Stack, Target, UsersThree, type Icon } from "@phosphor-icons/react";
+import { CaretDown, Lightning } from "@phosphor-icons/react";
 import { usesCodexNamedEffortLabels, type ModelDescriptor } from "../../../../shared/modelRegistry";
 import { harnessEffortTiers, type HarnessPresetBody } from "../../../../shared/harnessPresets";
 import { cn } from "../../ui/cn";
@@ -14,6 +14,14 @@ import { useReasoningByFamily } from "./useReasoningByFamily";
 import type { AgentChatCopilotAutoTier } from "../../../../shared/types/chat";
 import { copilotAutoTierIsMultiPass, copilotAutoTierLabel, copilotAutoTierPickerOptions, normalizeCopilotAutoTier } from "../../../../shared/copilotAutoTier";
 import { openExternalUrl } from "../../../lib/openExternal";
+import {
+  MESSAGE_ACTION_ICONS,
+  MessageActionChips,
+  messageActionTextColor,
+  namedMessageAction,
+  type MessageActionChipId,
+  type PickerMessageActions,
+} from "./MessageActionChips";
 
 export type ReasoningEffortPickerProps = {
   modelId: string;
@@ -59,20 +67,11 @@ export type ReasoningEffortPickerProps = {
    */
   catalogRevision?: number;
   /**
-   * Claude's per-message "ultrathink" switch, shown under the levels. It is
-   * separate from the level because Claude Code reads it as a one-turn nudge
-   * that stacks on any level. Omitted for providers that do not read it.
+   * The agent's per-message actions (`shared/composerMessageActions.ts`,
+   * with Claude's Ultrathink first): chips under the levels. Each adds its
+   * command or keyword to the draft, so the draft is their only state.
    */
-  ultrathink?: { active: boolean; onChange: (active: boolean) => void } | null;
-  /**
-   * The agent's per-message actions (`shared/composerMessageActions.ts`):
-   * chips under the levels, beside Ultrathink. Each adds its command or
-   * keyword to the draft, so the draft is their only state.
-   */
-  messageActions?: {
-    items: readonly PickerMessageAction[];
-    onToggle: (id: string, active: boolean) => void;
-  } | null;
+  messageActions?: PickerMessageActions | null;
   /**
    * Codex Daybreak (broader access for authorized cybersecurity work), shown
    * under the levels only for a model the signed-in account may use it on.
@@ -97,18 +96,6 @@ export type ReasoningEffortPickerProps = {
    * composer the trigger shows only its bars and caret, no level name.
    */
   squeezed?: boolean;
-};
-
-/** One chip of `messageActions`. */
-export type PickerMessageAction = {
-  id: string;
-  label: string;
-  description: string;
-  active: boolean;
-  /** Shown but not usable here: the reason, in place of the description. */
-  unavailableReason: string | null;
-  /** On for the whole chat by another control: why it cannot be switched off here. */
-  lockedReason?: string | null;
 };
 
 export function reasoningChipLabel(
@@ -318,7 +305,6 @@ export const ReasoningEffortPicker = memo(function ReasoningEffortPicker({
   triggerClassName,
   catalogScopeKey,
   catalogRevision = 0,
-  ultrathink,
   messageActions,
   daybreak,
   copilotAutoTier,
@@ -618,8 +604,11 @@ export const ReasoningEffortPicker = memo(function ReasoningEffortPicker({
       }
     };
     return (
-      <Popover.Root open={open} onOpenChange={(next) => setOpen(disabled ? false : next)}>
-        <Popover.Trigger asChild>
+      <PickerPopover
+        open={open}
+        onOpenChange={(next) => setOpen(disabled ? false : next)}
+        portalContainer={portalContainer}
+        trigger={
           <ReasoningEffortTrigger
             label={selectedLabel}
             shortLabel={selectedLabel}
@@ -635,21 +624,11 @@ export const ReasoningEffortPicker = memo(function ReasoningEffortPicker({
             aria-label="Copilot Fusion profile"
             title={selectedMultiPass ? "Several passes per message; each counts toward your Copilot usage." : "Copilot Fusion profile"}
           />
-        </Popover.Trigger>
-        <Popover.Portal container={portalContainer ?? undefined}>
-          <Popover.Content
-            side="top"
-            align="start"
-            sideOffset={6}
-            collisionPadding={8}
-            avoidCollisions
-            className="outline-none"
-            style={{ zIndex: Z_LAYERS.popover }}
-            onCloseAutoFocus={keepFocusMovedElsewhere}
-          >
+        }
+      >
             <div
               data-copilot-fusion-picker-content="true"
-              className="ade-reasoning-effort-content relative isolate flex w-[288px] flex-col overflow-hidden rounded-2xl border border-fg/[0.08] bg-(color:--work-popover-bg) p-2.5 shadow-[0_18px_48px_rgba(0,0,0,0.58)] backdrop-blur-md"
+              className={cn("ade-reasoning-effort-content w-[288px]", PICKER_BOX_CLASS)}
               role="radiogroup"
               aria-label="Copilot Fusion profile"
               style={{ "--reasoning-fill-rgb": copilotTone.rgb } as React.CSSProperties}
@@ -721,72 +700,48 @@ export const ReasoningEffortPicker = memo(function ReasoningEffortPicker({
                 </p>
               ) : null}
             </div>
-          </Popover.Content>
-        </Popover.Portal>
-      </Popover.Root>
+      </PickerPopover>
     );
   }
-  if (tiers.length === 0 && (messageActions?.items.length || ultrathink) && !(savedEffortOffLadder && ladderUnknown)) {
-    // A model with no levels (Antigravity puts effort in the model's name)
-    // still gets its agent's actions: the same box, without the levels.
-    const onAction = messageActions?.items.find((item) => item.active && !item.lockedReason) ?? null;
-    const onRgb = onAction ? MESSAGE_ACTION_TONES[onAction.id] ?? DEFAULT_MESSAGE_ACTION_RGB : null;
+  // A model with no levels (Antigravity puts effort in the model's name)
+  // still gets its agent's actions: the same box, without the levels. Only
+  // when one of them can be used: a lone greyed Goal is not worth a button.
+  const usableActions = Boolean(messageActions?.items.some((item) => !item.unavailableReason));
+  const namedAction = namedMessageAction(messageActions);
+  if (tiers.length === 0 && messageActions && usableActions && !(savedEffortOffLadder && ladderUnknown)) {
+    const ActionIcon = namedAction ? MESSAGE_ACTION_ICONS[namedAction.id] : Lightning;
     return (
-      <Popover.Root open={open} onOpenChange={(next) => setOpen(disabled ? false : next)}>
-        <Popover.Trigger asChild>
-          <button
-            type="button"
+      <PickerPopover
+        open={open}
+        onOpenChange={(next) => setOpen(disabled ? false : next)}
+        portalContainer={portalContainer}
+        trigger={
+          <ReasoningEffortTrigger
             data-reasoning-actions-trigger="true"
-            data-state={open ? "open" : "closed"}
+            label={namedAction?.label ?? "Actions"}
+            shortLabel={namedAction?.label ?? "Actions"}
+            labelColor={namedAction ? messageActionTextColor(namedAction.id) : undefined}
+            leading={<ActionIcon size={compact ? 10 : 12} weight={namedAction ? "fill" : "regular"} aria-hidden className="shrink-0" />}
+            tone={activeTone}
+            tiers={meterTiers}
+            activeIndex={meterIndex}
+            compact={compact}
             disabled={disabled}
+            open={open}
+            ultra={false}
+            squeezed={squeezed}
             aria-label="Actions for this message"
-            aria-haspopup="dialog"
-            aria-expanded={open}
-            className={cn(
-              "inline-flex min-w-0 items-center rounded-md border font-sans transition-colors duration-150",
-              compact ? "h-6 gap-1.5 px-1.5 text-[9px]" : "h-8 gap-2 px-2.5 text-[11px] sm:text-[12px]",
-              "border-fg/[0.06] bg-fg/[0.03] text-fg/70 hover:border-fg/[0.12] hover:bg-fg/[0.06]",
-              open && "border-fg/[0.12] bg-fg/[0.06]",
-              disabled && "cursor-not-allowed opacity-60",
-              triggerClassName,
-              className,
-            )}
-            style={onRgb ? { color: `color-mix(in srgb, rgb(${onRgb}) 62%, var(--color-fg))` } : undefined}
-          >
-            {(() => {
-              const TriggerIcon = (onAction && MESSAGE_ACTION_ICONS[onAction.id]) || Lightning;
-              return <TriggerIcon size={compact ? 10 : 12} weight={onAction ? "fill" : "regular"} aria-hidden className="shrink-0" />;
-            })()}
-            <span className={cn("shrink-0 font-medium leading-none", compact ? "text-[9px]" : "text-[11px] sm:text-[12px]")}>
-              {onAction ? onAction.label : "Actions"}
-            </span>
-            <CaretDown size={compact ? 9 : 10} weight="bold" className={cn("shrink-0 text-muted-fg/60 transition-transform duration-150", open && "rotate-180 text-fg/80")} />
-          </button>
-        </Popover.Trigger>
-        <Popover.Portal container={portalContainer ?? undefined}>
-          <Popover.Content
-            side="top"
-            align="start"
-            sideOffset={6}
-            collisionPadding={8}
-            avoidCollisions
-            className="outline-none"
-            style={{ zIndex: Z_LAYERS.popover }}
-            onCloseAutoFocus={keepFocusMovedElsewhere}
-          >
-            <div
-              data-reasoning-effort-picker-content="true"
-              className={cn(
-                "relative isolate flex flex-col overflow-hidden rounded-2xl border border-fg/[0.08] bg-(color:--work-popover-bg) p-2.5 pt-0 shadow-[0_18px_48px_rgba(0,0,0,0.58)] backdrop-blur-md",
-                // Three across needs the room the five-level box has.
-                (messageActions?.items.length ?? 0) + (ultrathink ? 1 : 0) >= 5 ? "w-[328px]" : "w-[288px]",
-              )}
-            >
-              <MessageActionChips ultrathink={ultrathink ?? null} actions={messageActions ?? null} disabled={disabled} bare />
-            </div>
-          </Popover.Content>
-        </Popover.Portal>
-      </Popover.Root>
+            className={cn(triggerClassName, className)}
+          />
+        }
+      >
+        <div
+          data-reasoning-effort-picker-content="true"
+          className={cn(PICKER_BOX_CLASS, messageActions.items.length >= 5 ? "w-[328px]" : "w-[288px]")}
+        >
+          <MessageActionChips actions={messageActions} disabled={disabled} bare />
+        </div>
+      </PickerPopover>
     );
   }
   if (tiers.length === 0) {
@@ -812,25 +767,14 @@ export const ReasoningEffortPicker = memo(function ReasoningEffortPicker({
   }
 
   const shortLabel = reasoningChipLabel(savedEffortOffLadder ?? displayedEffort, useCodex56Labels) ?? "Auto";
-  // The trigger names an action that is on ("High · Swarm"), so it shows
-  // without opening the box. Ultrathink already colours the composer itself.
-  const activeAction = messageActions?.items.find((item) => item.active && !item.lockedReason) ?? null;
-  const triggerAction = activeAction
-    ? { label: activeAction.label, rgb: MESSAGE_ACTION_TONES[activeAction.id] ?? DEFAULT_MESSAGE_ACTION_RGB }
-    : null;
-
   return (
-    <Popover.Root
+    // Inside a dialog, portal into it: a modal dialog blocks pointer events
+    // and focus everywhere outside its content.
+    <PickerPopover
       open={open}
-      onOpenChange={(next) => {
-        if (disabled) {
-          setOpen(false);
-          return;
-        }
-        setOpen(next);
-      }}
-    >
-      <Popover.Trigger asChild>
+      onOpenChange={(next) => setOpen(disabled ? false : next)}
+      portalContainer={portalContainer}
+      trigger={
         <ReasoningEffortTrigger
           label={activeLabel}
           shortLabel={shortLabel}
@@ -842,29 +786,17 @@ export const ReasoningEffortPicker = memo(function ReasoningEffortPicker({
           open={open}
           ultra={isUltraActive}
           squeezed={squeezed}
-          action={triggerAction}
+          action={namedAction}
           className={cn(triggerClassName, className)}
         />
-      </Popover.Trigger>
-      {/* Inside a dialog, portal into it: a modal dialog blocks pointer
-          events and focus everywhere outside its content. */}
-      <Popover.Portal container={portalContainer ?? undefined}>
-        <Popover.Content
-          side="top"
-          align="start"
-          sideOffset={6}
-          collisionPadding={8}
-          avoidCollisions
-          className="outline-none"
-          style={{ zIndex: Z_LAYERS.popover }}
-          onCloseAutoFocus={keepFocusMovedElsewhere}
-        >
+      }
+    >
           <div
             data-reasoning-effort-picker-content="true"
             className={cn(
-              "ade-reasoning-effort-content relative isolate flex flex-col overflow-hidden rounded-2xl border border-fg/[0.08]",
-              tiers.length > 4 || (messageActions?.items.length ?? 0) + (ultrathink ? 1 : 0) >= 5 ? "w-[328px]" : "w-[288px]",
-              "bg-(color:--work-popover-bg) p-2.5 shadow-[0_18px_48px_rgba(0,0,0,0.58)] backdrop-blur-md",
+              "ade-reasoning-effort-content",
+              PICKER_BOX_CLASS,
+              tiers.length > 4 || (messageActions?.items.length ?? 0) >= 5 ? "w-[328px]" : "w-[288px]",
               isUltraActive && "ade-reasoning-effort-content-ultra",
             )}
             data-reasoning-ultra={isUltraActive ? "true" : undefined}
@@ -954,14 +886,9 @@ export const ReasoningEffortPicker = memo(function ReasoningEffortPicker({
                 Automatically delegates work across multiple agents and can consume task limits faster.
               </p>
             ) : null}
-            {ultrathink || messageActions?.items.length ? (
-              <MessageActionChips ultrathink={ultrathink ?? null} actions={messageActions ?? null} disabled={disabled} />
-            ) : null}
+            {messageActions?.items.length ? <MessageActionChips actions={messageActions} disabled={disabled} /> : null}
             {daybreak ? (
-              <PickerSwitchRow
-                tone="daybreak"
-                label="Daybreak"
-                labelClassName="text-fg/85"
+              <DaybreakSwitchRow
                 description={daybreak.blocked?.reason === "enrollmentRequired"
                   ? "Your OpenAI account needs to enroll in Daybreak before this chat can use it."
                   : daybreak.blocked?.reason === "unavailableForModel"
@@ -982,155 +909,58 @@ export const ReasoningEffortPicker = memo(function ReasoningEffortPicker({
               </button>
             ) : null}
           </div>
+    </PickerPopover>
+  );
+});
+
+/** The box every picker popover draws. */
+const PICKER_BOX_CLASS =
+  "relative isolate flex flex-col overflow-hidden rounded-2xl border border-fg/[0.08] bg-(color:--work-popover-bg) p-2.5 shadow-[0_18px_48px_rgba(0,0,0,0.58)] backdrop-blur-md";
+
+/** A picker's trigger and its popover above it, portalled into a dialog when inside one. */
+function PickerPopover({
+  open,
+  onOpenChange,
+  portalContainer,
+  trigger,
+  children,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  portalContainer: HTMLElement | null | undefined;
+  trigger: React.ReactElement;
+  children: React.ReactNode;
+}) {
+  return (
+    <Popover.Root open={open} onOpenChange={onOpenChange}>
+      <Popover.Trigger asChild>{trigger}</Popover.Trigger>
+      <Popover.Portal container={portalContainer ?? undefined}>
+        <Popover.Content
+          side="top"
+          align="start"
+          sideOffset={6}
+          collisionPadding={8}
+          avoidCollisions
+          className="outline-none"
+          style={{ zIndex: Z_LAYERS.popover }}
+          onCloseAutoFocus={keepFocusMovedElsewhere}
+        >
+          {children}
         </Popover.Content>
       </Popover.Portal>
     </Popover.Root>
   );
-});
-
-const DEFAULT_MESSAGE_ACTION_RGB = "161 161 170";
-
-/** Each action's colour, as `r g b`: only a chip that is on shows it. */
-const MESSAGE_ACTION_TONES: Record<string, string> = {
-  swarm: "56 189 248",
-  boost: "251 146 60",
-  teamwork: "45 212 191",
-  workflow: "192 132 252",
-  batch: "129 140 248",
-  review: "163 230 53",
-  goal: "52 211 153",
-};
-
-const MESSAGE_ACTION_ICONS: Record<string, Icon> = {
-  ultrathink: Brain,
-  swarm: UsersThree,
-  boost: RocketLaunch,
-  teamwork: Handshake,
-  workflow: FlowArrow,
-  batch: Stack,
-  review: MagnifyingGlass,
-  goal: Target,
-};
-
-const ULTRATHINK_DESCRIPTION = "Reasons extra hard on this message.";
-const MESSAGE_ACTIONS_HINT = "Changes how the agent works on this message.";
-
-/** How many of six columns chip `index` of `count` spans. */
-function chipSpan(index: number, count: number): number {
-  const perRow = count <= 3 ? count : count === 4 ? 2 : 3;
-  const lastRowStart = Math.floor((count - 1) / perRow) * perRow;
-  const inRow = index >= lastRowStart ? count - lastRowStart : perRow;
-  return 6 / inRow;
-}
-
-/** An "on" chip in its action's colour (Ultrathink draws its rainbow in CSS). */
-function chipToneStyle(item: PickerMessageAction): React.CSSProperties | null {
-  if (!item.active || item.id === "ultrathink") return null;
-  const rgb = MESSAGE_ACTION_TONES[item.id] ?? DEFAULT_MESSAGE_ACTION_RGB;
-  return {
-    borderColor: `rgb(${rgb} / 0.42)`,
-    backgroundColor: `rgb(${rgb} / 0.13)`,
-    // Mixed with the theme's text colour: deeper on a light theme, lighter on a dark one.
-    color: `color-mix(in srgb, rgb(${rgb}) 62%, var(--color-fg))`,
-  };
 }
 
 /**
- * Ultrathink and the agent's per-message actions as one wrap of chips, with a
- * single line under them that explains the chip pointed at (or the one that is
- * on). A long list stays one compact block instead of a row per action.
+ * Codex's Daybreak under the effort levels: a chat setting that stacks on any
+ * level rather than being one.
  */
-function MessageActionChips({
-  ultrathink,
-  actions,
-  disabled,
-  bare = false,
-}: {
-  ultrathink: { active: boolean; onChange: (active: boolean) => void } | null;
-  actions: { items: readonly PickerMessageAction[]; onToggle: (id: string, active: boolean) => void } | null;
-  disabled: boolean;
-  /** The whole box (a model with no levels): no divider above. */
-  bare?: boolean;
-}) {
-  const [pointed, setPointed] = useState<string | null>(null);
-  const items: PickerMessageAction[] = [
-    ...(ultrathink ? [{ id: "ultrathink", label: "Ultrathink", description: ULTRATHINK_DESCRIPTION, active: ultrathink.active, unavailableReason: null }] : []),
-    ...(actions?.items ?? []),
-  ];
-  const explain = (item: PickerMessageAction) => item.unavailableReason ?? item.lockedReason ?? item.description;
-  const shown = items.find((item) => item.id === pointed) ?? items.find((item) => item.active) ?? null;
-  const toggle = (item: PickerMessageAction) => {
-    if (item.id === "ultrathink") ultrathink?.onChange(!item.active);
-    else actions?.onToggle(item.id, !item.active);
-  };
-  return (
-    <>
-      {bare ? null : <div className="mx-0.5 mt-2.5 h-px bg-fg/[0.06]" />}
-      <div className={cn("px-1 font-sans text-[10px] leading-none text-muted-fg/55", bare ? "mt-3" : "mt-2")}>For this message</div>
-      {/* Six columns: rows of up to three, 2×2 for four, and the chips of a
-          short last row stretch so every row reaches both edges. */}
-      <div className="mt-2 grid grid-cols-6 gap-1.5 px-0.5" data-reasoning-message-actions="true">
-        {items.map((item, index) => {
-          const ChipIcon = MESSAGE_ACTION_ICONS[item.id] ?? Target;
-          const blocked = disabled || Boolean(item.unavailableReason) || Boolean(item.lockedReason);
-          const isUltrathink = item.id === "ultrathink";
-          return (
-            <button
-              key={item.id}
-              type="button"
-              role="switch"
-              aria-checked={item.active}
-              aria-disabled={blocked || undefined}
-              aria-label={`${item.label}: ${explain(item)}`}
-              data-message-action={item.id}
-              data-on={item.active ? "true" : "false"}
-              style={{ gridColumn: `span ${chipSpan(index, items.length)}`, ...(chipToneStyle(item) ?? {}) }}
-              onClick={() => {
-                if (!blocked) toggle(item);
-              }}
-              onPointerEnter={() => setPointed(item.id)}
-              onPointerLeave={() => setPointed((current) => (current === item.id ? null : current))}
-              onFocus={() => setPointed(item.id)}
-              onBlur={() => setPointed((current) => (current === item.id ? null : current))}
-              className={cn(
-                "ade-message-action-chip inline-flex h-7 pointer-coarse:h-9 min-w-0 items-center gap-1.5 rounded-lg border px-2 font-sans text-[11px] font-medium leading-none outline-none transition-colors duration-150",
-                "focus-visible:ring-1 focus-visible:ring-fg/25",
-                item.active
-                  ? "text-fg"
-                  : "border-fg/[0.07] bg-fg/[0.025] text-fg/70 hover:border-fg/[0.14] hover:bg-fg/[0.05] hover:text-fg/90",
-                blocked && !item.active && "cursor-not-allowed opacity-45 hover:border-fg/[0.07] hover:bg-fg/[0.025] hover:text-fg/70",
-                blocked && item.active && "cursor-default",
-              )}
-            >
-              <ChipIcon size={12} weight={item.active ? "fill" : "regular"} aria-hidden className={cn("shrink-0", isUltrathink && item.active && "text-fuchsia-300")} />
-              <span className={cn("truncate", isUltrathink && "ade-ultrathink-text")}>{item.label}</span>
-            </button>
-          );
-        })}
-      </div>
-      <p className="mt-1.5 truncate px-1 font-sans text-[10px] leading-4 text-muted-fg/60" aria-live="polite">
-        {shown ? explain(shown) : MESSAGE_ACTIONS_HINT}
-      </p>
-    </>
-  );
-}
-
-/**
- * An on/off row under the effort levels (Codex's Daybreak): a setting that
- * stacks on any level rather than being one.
- * `data-reasoning-<tone>-switch` lets tests and tooling find each row.
- */
-function PickerSwitchRow({
-  tone,
-  label,
-  labelClassName,
+function DaybreakSwitchRow({
   description,
   control,
   disabled,
 }: {
-  tone: "daybreak";
-  label: string;
-  labelClassName: string;
   description: string;
   control: { active: boolean; onChange: (active: boolean) => void };
   disabled: boolean;
@@ -1143,15 +973,15 @@ function PickerSwitchRow({
         role="switch"
         aria-checked={control.active}
         disabled={disabled}
-        {...{ [`data-reasoning-${tone}-switch`]: "true" }}
+        data-reasoning-daybreak-switch="true"
         onClick={() => control.onChange(!control.active)}
         className="mt-1.5 flex w-full items-center justify-between gap-3 rounded-lg px-1 py-1.5 text-left outline-none focus-visible:ring-1 focus-visible:ring-fg/25"
       >
         <span className="flex min-w-0 flex-col gap-1">
-          <span className={`${labelClassName} self-start font-sans text-[12px] font-semibold leading-none`}>{label}</span>
+          <span className="self-start font-sans text-[12px] font-semibold leading-none text-fg/85">Daybreak</span>
           <span className="font-sans text-[10px] leading-4 text-muted-fg/60">{description}</span>
         </span>
-        <span aria-hidden className="ade-picker-switch" data-tone={tone} data-on={control.active ? "true" : "false"} />
+        <span aria-hidden className="ade-picker-switch" data-tone="daybreak" data-on={control.active ? "true" : "false"} />
       </button>
     </>
   );
@@ -1169,14 +999,18 @@ type TriggerProps = {
   ultra: boolean;
   squeezed: boolean;
   /** A per-message action that is on, named after the level in its colour. */
-  action?: { label: string; rgb: string } | null;
+  action?: { id: MessageActionChipId; label: string } | null;
+  /** In place of the effort bars (the actions-only trigger's icon). */
+  leading?: React.ReactNode;
+  /** The label's colour when it is not the effort's tone. */
+  labelColor?: string;
   className?: string;
 };
 
 const ReasoningEffortTrigger = memo(
   forwardRef<HTMLButtonElement, TriggerProps & React.ButtonHTMLAttributes<HTMLButtonElement>>(
     function ReasoningEffortTrigger(
-      { label, shortLabel, tone, tiers, activeIndex, compact, disabled, open, ultra, squeezed, action, className, "aria-label": ariaLabel, title, ...rest },
+      { label, shortLabel, tone, tiers, activeIndex, compact, disabled, open, ultra, squeezed, action, leading, labelColor, className, "aria-label": ariaLabel, title, ...rest },
       ref,
     ) {
       const name = ariaLabel ?? "Reasoning effort";
@@ -1205,14 +1039,14 @@ const ReasoningEffortTrigger = memo(
             className,
           )}
         >
-          <EffortMeter tiers={tiers} activeIndex={activeIndex} color={tone.color} compact={compact} />
+          {leading ?? <EffortMeter tiers={tiers} activeIndex={activeIndex} color={tone.color} compact={compact} />}
           <span
             data-reasoning-chip="true"
             className={cn(
               "shrink-0 font-medium leading-none",
               compact ? "text-[9px]" : "text-[11px] sm:text-[12px]",
             )}
-            style={{ color: toneText(tone.color) }}
+            style={{ color: labelColor ?? toneText(tone.color) }}
           >
             {squeezed ? (
               <span className="hidden @3xl:inline">{label}</span>
@@ -1228,13 +1062,13 @@ const ReasoningEffortTrigger = memo(
             <span
               data-reasoning-action={action.label}
               className={cn("shrink-0 font-medium leading-none", compact ? "text-[9px]" : "text-[11px] sm:text-[12px]")}
-              style={{ color: `color-mix(in srgb, rgb(${action.rgb}) 62%, var(--color-fg))` }}
+              style={{ color: messageActionTextColor(action.id) }}
             >
               <span className={squeezed ? "hidden @3xl:inline" : "hidden @sm:inline"}>· {action.label}</span>
               <span
                 aria-hidden
                 className={cn("inline-block h-1.5 w-1.5 rounded-full align-middle", squeezed ? "@3xl:hidden" : "@sm:hidden")}
-                style={{ backgroundColor: `rgb(${action.rgb})` }}
+                style={{ backgroundColor: messageActionTextColor(action.id) }}
               />
             </span>
           ) : null}

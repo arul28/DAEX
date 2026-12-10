@@ -5999,7 +5999,7 @@ button, [role="button"] {
 .ade-ultrathink-letter-6 { color: #c084fc; }
 ::highlight(ade-ultrathink-6) { color: #c084fc; }
 
-/* The Ultrathink label and switch in the effort popover. */
+/* The Ultrathink label in the effort popover, and the popover's switches (Daybreak). */
 .ade-ultrathink-text {
   background: linear-gradient(120deg, #f87171, #fb923c 18%, #facc15 34%, #4ade80 50%, #2dd4bf 64%, #60a5fa 80%, #c084fc);
   -webkit-background-clip: text;
@@ -6035,10 +6035,6 @@ button, [role="button"] {
   border-radius: 999px;
   background: rgba(228, 228, 231, 0.85);
   transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), background-color 160ms ease;
-}
-
-.ade-picker-switch[data-tone="ultrathink"][data-on="true"] {
-  background: linear-gradient(120deg, #f87171, #facc15, #4ade80, #60a5fa, #c084fc);
 }
 
 .ade-picker-switch[data-tone="daybreak"][data-on="true"] {

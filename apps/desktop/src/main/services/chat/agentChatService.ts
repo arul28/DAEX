@@ -1748,6 +1748,7 @@ import {
   chatGoalFromCodexGoal,
   chatGoalFromSnapshot,
   chatGoalIsLive,
+  goalOpForCommand,
   parseGoalCommand,
   chatGoalStatusFromProvider,
   goalCommandText,
@@ -14100,6 +14101,15 @@ type TrackedCliTurnSignals = {
 
 /** How often a launch whose OpenCode model is unknown may force a fresh inventory read. */
 const OPENCODE_LAUNCH_REFRESH_FLOOR_MS = 30_000;
+
+/**
+ * `/goal …` for an agent with no `/goal` command (`goals.askModel`, Cursor:
+ * its model owns the goal): DAEX sends it as a goal change, not as text.
+ */
+function askModelGoalCommand(provider: string | null | undefined, text: string) {
+  const goals = chatProfileFor(provider).goals;
+  return goals.level !== "none" && goals.askModel ? parseGoalCommand(text) : null;
+}
 
 export function createAgentChatService(args: {
   projectRoot: string;
@@ -79441,16 +79451,13 @@ export function createAgentChatService(args: {
     // `/goal …` to an agent with no `/goal` command (Cursor: its model owns
     // the goal, `goals.askModel`) goes through DAEX's goal path, which asks
     // the model in words. Typed, or added by the composer's Goal chip.
-    const goalProfile = chatProfileFor(managed.session.provider).goals;
-    const goalCommand = !options?.preparedMessage && goalProfile.level !== "none" && goalProfile.askModel
+    const goalCommand = !options?.preparedMessage && !isPlainPromptMessage(args.metadata)
       && !args.attachments?.length && !args.contextAttachments?.length
-      ? parseGoalCommand(args.text)
+      ? askModelGoalCommand(managed.session.provider, args.text)
       : null;
-    if (goalCommand && goalCommand.kind !== "show") {
-      const op: ChatGoalOp = goalCommand.kind === "set"
-        ? (chatGoalIsLive(managed.session.chatGoal) ? "edit" : "set")
-        : goalCommand.kind;
-      await controlGoal(op, { sessionId: args.sessionId, ...(goalCommand.kind === "set" ? { objective: goalCommand.objective } : {}) });
+    const goalOp = goalCommand ? goalOpForCommand(goalCommand, managed.session.chatGoal) : null;
+    if (goalCommand && goalOp) {
+      await controlGoal(goalOp, { sessionId: args.sessionId, ...(goalCommand.kind === "set" ? { objective: goalCommand.objective } : {}) });
       return;
     }
     args = withSideChatRole(managed, args);
@@ -80231,6 +80238,14 @@ export function createAgentChatService(args: {
     // A steer feeds a turn too: refused before the thread comments are taken.
     const refusedTurn = turnStartRefusal?.() ?? null;
     if (refusedTurn) throw new Error(refusedTurn);
+    // A goal change for an agent whose model owns the goal (Cursor) is a
+    // prompt DAEX sends between turns; as a steer the model would get the
+    // bare `/goal …` text it has no command for.
+    const steeredGoal = askModelGoalCommand(managedSessions.get(steerArgs.sessionId)?.session.provider, steerArgs.text);
+    if (steeredGoal && steeredGoal.kind !== "show") {
+      const label = providerDisplayLabel(managedSessions.get(steerArgs.sessionId)?.session.provider ?? "", "This agent");
+      throw new AdeExpectedError(`${label} takes goal changes between turns. Send the goal when this turn ends.`, "user");
+    }
     const reviewed = takeThreadReviewForSend(steerArgs);
     try {
       const result = await steerWithOptionsWithoutReview(reviewed.args, options);
