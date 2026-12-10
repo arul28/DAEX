@@ -265,7 +265,7 @@ function removeStagedOriginMigratePage(
 
 /**
  * Removes `.daex-origin-migrate-*.html` copies left in `userData` by a run that
- * crashed or was killed before its own cleanup. Never throws.
+ * crashed, was killed, or could not remove its own copy. Never throws.
  */
 function removeStaleStagedOriginMigratePages(
   userDataDir: string,
@@ -787,6 +787,11 @@ export async function runLegacyOriginMigration(
   const timeoutMs = options.timeoutMs ?? DEFAULT_ORIGIN_MIGRATION_TIMEOUT_MS;
   const maxAttempts = options.maxAttempts ?? MAX_ORIGIN_MIGRATION_ATTEMPTS;
 
+  // Sweep before every early return: a copy whose removal failed after a
+  // successful run would otherwise stay once the done marker exists. One
+  // `readdirSync` of `userData`; the single-instance lock keeps it to one run.
+  removeStaleStagedOriginMigratePages(options.userDataDir, options.logger);
+
   const existingMarker = readOriginMigrationMarker(options.userDataDir);
   if (existingMarker) {
     return { outcome: "already_migrated", marker: existingMarker };
@@ -847,7 +852,6 @@ export async function runLegacyOriginMigration(
   activeOriginMigrationCount += 1;
   let stagedPagePath: string | null = null;
   try {
-    removeStaleStagedOriginMigratePages(options.userDataDir, options.logger);
     stagedPagePath = stageOriginMigratePage({
       rendererRoot: options.rendererRoot,
       userDataDir: options.userDataDir,

@@ -601,6 +601,18 @@ describe("runLegacyOriginMigration", () => {
     expect(ok.outcome).toBe("migrated");
     expect(stagedPages(userDataDir)).toEqual([]);
 
+    // A copy whose removal failed after the done marker is still swept on the next start.
+    fs.writeFileSync(stale, "left after a successful run");
+    const again = await runLegacyOriginMigration({
+      userDataDir,
+      rendererRoot,
+      preloadPath: path.join(userDataDir, "originMigrate.cjs"),
+      appVersion: "1.2.145",
+      transferRunner: vi.fn(),
+    });
+    expect(again.outcome).toBe("already_migrated");
+    expect(stagedPages(userDataDir)).toEqual([]);
+
     expect(seen).toHaveLength(2);
     expect(seen[0]!.url).not.toBe(seen[1]!.url);
     for (const run of seen) {
