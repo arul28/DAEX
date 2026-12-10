@@ -98,6 +98,7 @@ import {
 import type { AutomationCapabilities } from "../../../shared/types/config";
 import type {
   AutomationManualTriggerRequest,
+  AutomationRunRequester,
   AutomationTestCleanupResult,
   AutomationTestPlan,
   AutomationTestRequest,
@@ -518,7 +519,7 @@ type AutomationsDomainService = {
   webhookRotateEndpoint(args: { hookId: string }): Promise<AutomationWebhookEndpoint>;
   webhookListDeliveries(args: { hookId: string; limit?: number }): AutomationWebhookDeliverySummary[];
   webhookGetDelivery(args: { id: string }): AutomationWebhookDelivery | null;
-  webhookReplayDelivery(args: { id: string }): Promise<AutomationWebhookDeliverySummary | null>;
+  webhookReplayDelivery(args: { id: string; requestedBy?: AutomationRunRequester | null }): Promise<AutomationWebhookDeliverySummary | null>;
   webhookSendTest(args: AutomationWebhookTestRequest & { config?: AutomationWebhookTriggerConfig | null }): Promise<AutomationWebhookTestResult>;
   webhookCreateAutomation(args: WebhookAutomationCreateArgs & { callerChatSessionId?: string | null }): Promise<{
     rule: AutomationRuleSummary | null;
@@ -607,7 +608,17 @@ function buildAutomationsDomainService(runtime: AdeRuntime): AutomationsDomainSe
     webhookRotateEndpoint: (args) => requireWebhooks(runtime).rotateEndpoint(args),
     webhookListDeliveries: (args) => requireWebhooks(runtime).listDeliveries(args),
     webhookGetDelivery: (args) => requireWebhooks(runtime).getDelivery(args),
-    webhookReplayDelivery: (args) => requireWebhooks(runtime).replayDelivery(args),
+    webhookReplayDelivery: async (args) => {
+      const webhooks = requireWebhooks(runtime);
+      const requestedBy = args?.requestedBy ?? null;
+      // An agent replaying a delivery starts the rule as surely as Run now:
+      // never from the rule's own chats (`automationService.assertAgentMayStart`).
+      if (requestedBy?.by !== "person") {
+        const ruleId = webhooks.getDelivery({ id: args.id })?.ruleId ?? null;
+        if (ruleId) automationService.assertAgentMayStart({ ruleId, requestedBy });
+      }
+      return await webhooks.replayDelivery({ id: args.id });
+    },
     webhookSendTest: (args) => requireWebhooks(runtime).sendTest(args),
     webhookCreateAutomation: async (args) => {
       const webhooks = requireWebhooks(runtime);
@@ -1834,6 +1845,9 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
       return agentChatService.runScheduledWorkNow({
         sessionId: requireNonEmptyString(record.sessionId, "sessionId"),
         scheduleId: requireNonEmptyString(record.scheduleId, "scheduleId"),
+        // Stamped by the RPC server (`adeRpcServer`) or the automation scope;
+        // anything else is an agent.
+        requestedBy: record.requestedBy === "person" ? "person" : "agent",
       });
     };
   }

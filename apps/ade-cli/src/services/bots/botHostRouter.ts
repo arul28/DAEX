@@ -824,7 +824,12 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
       case "setScheduledWorkItemPaused":
         return await chat.setScheduledWorkItemPaused({ sessionId, scheduleId: requiredArg(args, "scheduleId", name), paused: args.paused === true });
       case "runScheduledWorkNow":
-        return await chat.runScheduledWorkNow({ sessionId, scheduleId: requiredArg(args, "scheduleId", name) });
+        // The person's own client pressing Run now is the person; anything else is an agent.
+        return await chat.runScheduledWorkNow({
+          sessionId,
+          scheduleId: requiredArg(args, "scheduleId", name),
+          requestedBy: caller.userClient ? "person" : "agent",
+        });
       case "cancelScheduledWork":
         return await chat.cancelScheduledWork({ sessionId, scheduleId: requiredArg(args, "scheduleId", name) });
       case "setScheduledWorkPaused":

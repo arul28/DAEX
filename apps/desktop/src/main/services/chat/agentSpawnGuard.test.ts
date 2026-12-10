@@ -2,12 +2,14 @@ import { describe, expect, it } from "vitest";
 import {
   AGENT_SPAWN_WINDOW_MS,
   MAX_AGENT_ACTIVE_FEATURE_LANES,
+  MAX_AGENT_LANES_PER_HOUR,
   MAX_AGENT_SPAWN_DEPTH,
   MAX_AGENT_SPAWNS_PER_HOUR,
   MAX_LIVE_CHILDREN_PER_PARENT,
   MAX_LIVE_CHILDREN_PER_ROOT,
   checkAgentSpawn,
   createAgentLaneCreateGuard,
+  createAgentSpawnBurstTracker,
   type AgentSpawnNode,
 } from "./agentSpawnGuard";
 
@@ -92,5 +94,29 @@ describe("checkAgentSpawn", () => {
       expect(retry.reservation.checkProjectCapacity(MAX_AGENT_ACTIVE_FEATURE_LANES - 1)).toEqual({ ok: true });
       retry.reservation.release();
     }
+  });
+
+  it("keeps the hour's spawn and lane counts across a restart over the same store", () => {
+    const values = new Map<string, unknown>();
+    const db = {
+      getJson: (key: string) => structuredClone(values.get(key) ?? null),
+      setJson: (key: string, value: unknown) => { values.set(key, structuredClone(value)); },
+    };
+    const tracker = createAgentSpawnBurstTracker({ db });
+    for (let index = 0; index < MAX_AGENT_SPAWNS_PER_HOUR; index += 1) tracker.note("chat-a", nowMs - index * 1_000);
+    const lanes = createAgentLaneCreateGuard({ db });
+    for (let index = 0; index < MAX_AGENT_LANES_PER_HOUR; index += 1) {
+      const reserved = lanes.reserve({ projectKey: "/repo", callerKey: "/repo\0chat-a", nowMs });
+      if (!reserved.ok) throw new Error(reserved.message);
+      reserved.reservation.commit(nowMs);
+    }
+
+    // An app restart or update re-creates both over the same kv.
+    const restartedTracker = createAgentSpawnBurstTracker({ db });
+    expect(check("chat-a", [], restartedTracker.recent("chat-a", nowMs))).toMatchObject({ ok: false, reason: "burst" });
+    expect(createAgentLaneCreateGuard({ db }).reserve({ projectKey: "/repo", callerKey: "/repo\0chat-a", nowMs }))
+      .toMatchObject({ ok: false, reason: "lane_burst" });
+    // The window still rolls: an hour later both are free again.
+    expect(restartedTracker.recent("chat-a", nowMs + AGENT_SPAWN_WINDOW_MS)).toEqual([]);
   });
 });

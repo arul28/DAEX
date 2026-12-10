@@ -7381,6 +7381,13 @@ export type AgentChatSetScheduledWorkItemPausedResult = {
 export type AgentChatRunScheduledWorkNowArgs = {
   sessionId: string;
   scheduleId: string;
+  /**
+   * Who asked, stamped by the host, never taken from a caller: the desktop and
+   * a paired phone are the person; anything else (an agent on its own chat, a
+   * scout, a shell) is an agent, whose Run now counts toward a scout's wake
+   * chain. Absent reads as an agent.
+   */
+  requestedBy?: "person" | "agent";
 };
 
 export type AgentChatRunScheduledWorkNowResult = {

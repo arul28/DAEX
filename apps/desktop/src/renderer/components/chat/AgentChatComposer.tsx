@@ -171,6 +171,7 @@ import { useRuntimeCatalogVersion } from "../shared/ModelPicker/useRuntimeCatalo
 import { DEFAULT_RUNTIME_CATALOG_SCOPE } from "../shared/ModelPicker/runtimeCatalogCache";
 import { ReasoningEffortPicker } from "../shared/ModelPicker/ReasoningEffortPicker";
 import { copilotContextTierLabel, toggledCopilotContextTier } from "../shared/ModelPicker/modelFacts";
+import { useComposerControlsFit } from "./useComposerControlsFit";
 import {
   addUltrathinkKeyword,
   hasUltrathinkKeyword,
@@ -1084,7 +1085,7 @@ function ComposerMachineChip({
             style={{ whiteSpace: "nowrap" }}
           >
             <DesktopTower size={11} weight="duotone" className="shrink-0 text-amber-400/85" aria-hidden />
-            <span className="min-w-0 max-w-24 truncate">{machineName}</span>
+            <span className="ade-chat-composer-machine-label min-w-0 max-w-24 truncate">{machineName}</span>
             {action.offline ? (
               <span aria-hidden className="h-1.5 w-1.5 shrink-0 rounded-full bg-muted-fg/40" />
             ) : null}
@@ -1126,7 +1127,7 @@ function ComposerMachineChip({
               style={{ whiteSpace: "nowrap" }}
             >
               <DesktopTower size={11} weight="duotone" className="shrink-0 text-amber-400/85" aria-hidden />
-              <span className="min-w-0 max-w-24 truncate">{machineName}</span>
+              <span className="ade-chat-composer-machine-label min-w-0 max-w-24 truncate">{machineName}</span>
             </button>
           </SmartTooltip>
         )}
@@ -1162,7 +1163,7 @@ function ComposerMachineChip({
         ) : (
           <DesktopTower size={11} weight="duotone" className="shrink-0 text-amber-400/85" aria-hidden />
         )}
-        <span className="min-w-0 max-w-24 truncate">{machineName}</span>
+        <span className="ade-chat-composer-machine-label min-w-0 max-w-24 truncate">{machineName}</span>
       </span>
     </SmartTooltip>
   );
@@ -9312,8 +9313,12 @@ function AgentChatComposerImpl({
       </div>
 
   ) : null), [onParallelAddModel, onParallelChatModeChange, onParallelConfiguringIndexChange, onParallelRemoveModel, parallelChatMode, parallelConfiguringIndex, parallelLaunchBusy, parallelLaunchStatus, parallelModelSlots]);
+  // Collapses permission and thinking-level labels before the model name when
+  // the row runs out of room (`data-composer-fit` in index.css).
+  const composerControlsRowRef = useComposerControlsFit();
   const modelControls = useMemo(() => (
     <div
+      ref={composerControlsRowRef}
       data-onboarding-anchor="composer-controls"
       data-onboarding-anchor-fit="content"
       className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto overflow-y-hidden [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
@@ -9428,9 +9433,16 @@ function AgentChatComposerImpl({
             label="Model is locked while a turn runs"
             side="top"
             disabled={!(modelSelectionLocked && turnActive)}
-            className="min-w-0 shrink [&_button:disabled]:pointer-events-none"
+            // `ade-chat-composer-model-slot` (index.css) keeps the slot no
+            // narrower than the trigger itself, so a crowded footer truncates
+            // the name instead of drawing the next chip over it.
+            className="ade-chat-composer-model-slot shrink [&_button:disabled]:pointer-events-none"
           >
           <ModelPicker
+            // The picker's own box shrinks with the slot; without this it keeps
+            // the whole name's width and spills under Copilot's mid-turn
+            // context chip.
+            className="min-w-0"
             value={modelId}
             emptyLabel={modelEmptyLabel}
             onChange={onModelChange}
@@ -9473,7 +9485,9 @@ function AgentChatComposerImpl({
           />
           </PaneTooltip>
           {liveContextTier ? (
-            <SmartTooltip content={{
+            // The wrapper is the flex item: without `shrink-0` it narrows to
+            // "context" and the chip spills onto the effort meter beside it.
+            <SmartTooltip wrapperClassName="shrink-0" content={{
               label: "Context window",
               description: `${liveContextTier.label} now. A change applies from the next turn; long context may cost more.`,
             }}>
@@ -9490,7 +9504,7 @@ function AgentChatComposerImpl({
                   liveContextTier.tier === "long_context" && "text-violet-300",
                 )}
               >
-                {liveContextTier.label} context
+                {liveContextTier.label}<span className="ade-chat-composer-context-word">context</span>
               </button>
             </SmartTooltip>
           ) : null}
@@ -9539,7 +9553,7 @@ function AgentChatComposerImpl({
         />
       ) : null}
     </div>
-  ), [activeHarnessPreset, activeHarnessPresetId, adeCloudLane, allowCliOnlyModels, availableModelIds, composerMachineName, constrainModelSelection, copilotAutoTier, copilotAutoTierPending, copilotContextTier, cursorAvailabilityMode, cursorCloudServiceTier, cursorCloudSessionActive, cursorRuntime, daybreakControl, effectiveFastTier, effortSelectionLocked, fastModeActive, fastModeAllowed, fastModeSupported, fastModeUnavailableReason, fastTier, fixedModelLabel, handleReasoningEffortPickerChange, hideModelControls, laneMove, liveContextTier, modelAccessory, listsHarnessPresets, machineChipAction, modelCatalogScopeKey, modelEmptyLabel, modelHint.chip, modelId, modelPickerOpenRequestKey, modelRuntimePin, modelSelectionLocked, nativeControlPanel, offersAdeFreeModels, adeFreeModelsBlockedInChat, openCodeAssumed, onCopilotAutoTierChange, onCopilotContextTierChange, onCursorCloudServiceTierChange, onFastModeChange, onFastModeLocked, onModelChange, onModelPickerOpenRequestHandled, onOpenAiSettings, onOpenHarnessSettings, onParallelSlotExecutionModeChange, onParallelSlotFastModeChange, onParallelSlotModelChange, onParallelSlotReasoningChange, parallelChatMode, parallelConfiguringIndex, parallelLaunchBusy, parallelModelSlots, parallelSlotExecutionMode, parallelSlotExecutionModeOptions, providerAuthStatus, providerRuntimeMissing, reasoningEffort, reasoningModelId, reasoningTiers, runtimeCatalogTick, sessionId, skipRuntimeCatalogFilter, turnActive, messageActionsControl]);
+  ), [activeHarnessPreset, activeHarnessPresetId, adeCloudLane, composerControlsRowRef, allowCliOnlyModels, availableModelIds, composerMachineName, constrainModelSelection, copilotAutoTier, copilotAutoTierPending, copilotContextTier, cursorAvailabilityMode, cursorCloudServiceTier, cursorCloudSessionActive, cursorRuntime, daybreakControl, effectiveFastTier, effortSelectionLocked, fastModeActive, fastModeAllowed, fastModeSupported, fastModeUnavailableReason, fastTier, fixedModelLabel, handleReasoningEffortPickerChange, hideModelControls, laneMove, liveContextTier, modelAccessory, listsHarnessPresets, machineChipAction, modelCatalogScopeKey, modelEmptyLabel, modelHint.chip, modelId, modelPickerOpenRequestKey, modelRuntimePin, modelSelectionLocked, nativeControlPanel, offersAdeFreeModels, adeFreeModelsBlockedInChat, openCodeAssumed, onCopilotAutoTierChange, onCopilotContextTierChange, onCursorCloudServiceTierChange, onFastModeChange, onFastModeLocked, onModelChange, onModelPickerOpenRequestHandled, onOpenAiSettings, onOpenHarnessSettings, onParallelSlotExecutionModeChange, onParallelSlotFastModeChange, onParallelSlotModelChange, onParallelSlotReasoningChange, parallelChatMode, parallelConfiguringIndex, parallelLaunchBusy, parallelModelSlots, parallelSlotExecutionMode, parallelSlotExecutionModeOptions, providerAuthStatus, providerRuntimeMissing, reasoningEffort, reasoningModelId, reasoningTiers, runtimeCatalogTick, sessionId, skipRuntimeCatalogFilter, turnActive, messageActionsControl]);
   const contextUsageDial = useMemo(() => (!parallelChatMode && usageViewModel ? (
 
       <ContextUsageDial

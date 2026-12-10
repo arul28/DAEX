@@ -25,16 +25,15 @@ import { humanizeProvider } from "./usageProviderNames";
 import { openProviderSettings, providerSourceLine } from "./UsageProviderTile";
 import type { UsageRefreshOutcome } from "./useUsageSnapshot";
 import { formatUpdatedAge } from "./usageWindowFormat";
-import { formatTokens } from "../../lib/format";
+import { formatSpend } from "../../lib/format";
 import {
   formatTurnUsageShare,
-  openTurnUsageSession,
   turnUsageMachineSplitLine,
-  turnUsageRowTokens,
-  turnUsageSessionLabel,
-  turnUsageSessionMarks,
+  turnUsageRowNumbersTitle,
+  useTurnUsageRowTargets,
   useTurnUsageSummary,
 } from "./turnUsageRows";
+import { TurnUsageCopyLink } from "./TurnUsageCopyLink";
 
 const STALE_READING_MS = 10 * 60_000;
 
@@ -242,10 +241,13 @@ const TRAY_TOP_SESSIONS = 4;
 
 /**
  * The tray's "Top usage · 7d": which computers and which chats used this
- * provider. Read once when the tray opens, never on a collapsed popover.
+ * provider. Read once when the tray opens, never on a collapsed popover. The
+ * chats are this computer's (the per-turn ledger is machine-local), ranked
+ * and shared by API-equivalent dollars so the order and the percent agree.
  */
 function ProviderUsageAttribution({ provider, onNavigate }: { provider: UsageProvider; onNavigate?: () => void }) {
   const machineName = useUsageMachineName();
+  const targetOf = useTurnUsageRowTargets();
   const projectBindingKey = useAppStore(
     (state) => `${state.project?.rootPath ?? ""}:${state.projectBinding?.rootPath ?? ""}`,
   );
@@ -258,56 +260,57 @@ function ProviderUsageAttribution({ provider, onNavigate }: { provider: UsagePro
 
   if (!summary?.available) return null;
   const machineLine = turnUsageMachineSplitLine(summary.machines, machineName);
-  const rows = summary.rows.filter((row) => row.turns > 0).slice(0, TRAY_TOP_SESSIONS);
+  const rows = summary.rows.filter((row) => row.turns > 0 || (row.helperCalls ?? 0) > 0).slice(0, TRAY_TOP_SESSIONS);
   if (!machineLine && rows.length === 0) return null;
   return (
-    <div className="mx-1.5 mt-1 flex min-w-0 flex-col gap-px border-t border-[color:var(--kit-rule)] pt-1.5" data-usage-attribution={provider}>
+    <div className="mx-1.5 mt-1 flex min-w-0 flex-col gap-0.5 border-t border-[color:var(--kit-rule)] pt-1.5" data-usage-attribution={provider}>
       <div className="flex min-w-0 items-baseline gap-2 px-1.5">
         <span className={cn(USAGE_TEXT.micro, "font-medium text-fg")}>Top usage · 7d</span>
+        <span className="flex-none text-[10.5px] text-[color:var(--kit-text-3)]">This computer</span>
         {machineLine ? (
-          <span className="min-w-0 truncate text-[10.5px] text-[color:var(--kit-text-3)]" title={machineLine}>{machineLine}</span>
+          <span className="min-w-0 truncate text-[10.5px] text-[color:var(--kit-text-3)]" title={machineLine}>· {machineLine}</span>
         ) : null}
       </div>
       {rows.length === 0 ? (
         <div className="usage-footnote px-1.5">No {BRAND.NAME} chats on this computer used {humanizeProvider(provider)} in the last 7 days.</div>
       ) : rows.map((row) => {
-        const label = turnUsageSessionLabel(row);
-        const openable = Boolean(row.inProject && row.sessionId);
+        const target = targetOf(row);
+        const numbersTitle = turnUsageRowNumbersTitle(row);
         const content = (
           <>
-            <span className="flex min-w-0 items-center gap-1.5">
-              <span className="min-w-0 truncate text-[11.5px] text-fg">{label}</span>
-              {turnUsageSessionMarks(row).map((mark) => (
-                <span key={mark.key} className="kit-tag flex-none" data-tone={mark.tone} title={mark.title}>{mark.label}</span>
-              ))}
+            <span className="flex min-w-0 flex-col">
+              <span className="min-w-0 truncate text-[12px] text-fg">{target.label}</span>
+              <span className="min-w-0 truncate text-[10.5px] text-[color:var(--kit-text-3)]" title={target.subtitle || undefined}>{target.kind}</span>
             </span>
-            <span className={cn(USAGE_NUMERIC_CLASS, "flex-none text-right text-[10.5px] text-[color:var(--kit-text-3)]")}>
-              {row.turns} {row.turns === 1 ? "turn" : "turns"}
+            <span className={cn(USAGE_NUMERIC_CLASS, "flex-none text-right text-[11.5px] text-[color:var(--kit-text-2)]")}>
+              {row.pricedTurns > 0 ? formatSpend(row.apiEquivalentUsd) : "—"}
             </span>
-            <span className={cn(USAGE_NUMERIC_CLASS, "flex-none text-right text-[11px] text-[color:var(--kit-text-2)]")}>
-              {formatTokens(turnUsageRowTokens(row))}
-            </span>
-            <span className={cn(USAGE_NUMERIC_CLASS, "w-8 flex-none text-right text-[11px] text-fg")}>
-              {formatTurnUsageShare(row.shareOfTokens)}
+            <span className={cn(USAGE_NUMERIC_CLASS, "w-9 flex-none text-right text-[11.5px] text-fg")}>
+              {formatTurnUsageShare(row.shareOfUsd)}
             </span>
           </>
         );
-        const rowClass = "grid min-w-0 grid-cols-[minmax(0,1fr)_auto_auto_auto] items-center gap-2 rounded-md px-1.5 py-[3px] text-left";
-        return openable ? (
-          <button
-            key={row.sessionId ?? label}
-            type="button"
-            className={cn(rowClass, "transition-colors duration-100 hover:bg-[color:var(--kit-hover)]")}
-            title={`Open ${label}`}
-            onClick={() => {
-              onNavigate?.();
-              openTurnUsageSession(row);
-            }}
-          >
-            {content}
-          </button>
-        ) : (
-          <div key={row.sessionId ?? label} className={rowClass}>{content}</div>
+        const rowClass = "grid min-w-0 flex-1 grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-2 rounded-md px-1.5 py-1 text-left";
+        const open = target.open;
+        return (
+          <div key={row.sessionId ?? target.label} className="group flex min-w-0 items-center gap-0.5">
+            {open ? (
+              <button
+                type="button"
+                className={cn(rowClass, "transition-colors duration-100 hover:bg-[color:var(--kit-hover)]")}
+                title={`Open ${target.label}\n${numbersTitle}`}
+                onClick={() => {
+                  onNavigate?.();
+                  open();
+                }}
+              >
+                {content}
+              </button>
+            ) : (
+              <div className={rowClass} title={numbersTitle}>{content}</div>
+            )}
+            {target.link ? <TurnUsageCopyLink link={target.link} label={target.label} /> : <span className="size-6 flex-none" aria-hidden />}
+          </div>
         );
       })}
     </div>

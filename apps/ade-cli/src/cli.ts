@@ -472,7 +472,14 @@ import {
   ADE_TURN_USAGE_MAX_RECENT,
   isAdeTurnUsageGroupBy,
 } from "../../desktop/src/shared/types/turnUsage";
-import { formatTurnUsageShare, turnUsageRowTokens } from "../../desktop/src/shared/turnUsagePresentation";
+import {
+  clipTurnUsageText,
+  formatTurnUsageShare,
+  turnUsageRowRole,
+  turnUsageRowTokens,
+  turnUsageSessionLabel,
+  turnUsageTokenSplit,
+} from "../../desktop/src/shared/turnUsagePresentation";
 import { PERSONAL_CHAT_ACTIONS } from "../../desktop/src/shared/types/personalChats";
 import {
   isWorkToolId,
@@ -33168,7 +33175,7 @@ async function runServe(
   const removeRuntimeProcessErrorBoundary = installRuntimeProcessErrorBoundary(`${BRAND.NAME} brain`);
   const [
     { brainLogPath, resolveMachineAdeLayout, isSyncCapableAdeHome },
-    { ProjectRegistry },
+    { ProjectRegistry, setMachineProjectReader },
     { ProjectScopeRegistry, SYNC_HOST_ADOPT_TIMEOUT_MS, describeSyncHostBlocker, getSyncHostBlocker },
     {
       createMultiProjectRpcRequestHandler,
@@ -33561,6 +33568,9 @@ async function runServe(
   // `--profile` was read at the top of the function, before the identity notes.
   const projectRegistry = new ProjectRegistry(layout);
   projectRegistry.setFolderReadSkip((projectId) => projectOpenStrikes.blocked(projectId) !== null);
+  // Machine-wide readers (the usage list's chat titles) use this list, with
+  // refused projects left out, never a registry of their own.
+  setMachineProjectReader(() => projectRegistry.list().filter((record) => projectOpenStrikes.blocked(record.projectId) === null));
   // A refused project's folder is not read for account settings, nor counted
   // for this cloud computer's disk report.
   const refusedRoot = (rootPath: string): boolean => {
@@ -39661,17 +39671,18 @@ export function formatUsageCostBreakdown(value: unknown): string {
   ].join("\n");
 }
 
-/** The role a `usage turns --group-by session` row ran as. */
+/** The facts of a session row the shared usage presentation reads. */
+type TurnUsageRowFacts = Parameters<typeof turnUsageSessionLabel>[0];
+
+/** The role a `usage turns --group-by session` row ran as, with the chat a subagent works for. */
 function turnUsageRoleText(row: Record<string, unknown>): string {
-  const roles: string[] = [];
-  if (row.identityKey === "cto") roles.push("cto");
-  if (row.isSubagent === true) {
-    const parent = asString(row.parentSessionTitle);
-    roles.push(parent ? `subagent (by ${parent})` : "subagent");
-  }
-  const surface = asString(row.surface);
-  if (surface && surface !== "work") roles.push(surface);
-  return roles.join(", ") || surface || "chat";
+  const role = turnUsageRowRole(row as TurnUsageRowFacts);
+  const parts: string[] = [role === "scout" ? BRAND.BOT_NOUN : role];
+  const via = asString(row.rootSessionTitle) ?? asString(row.parentSessionTitle);
+  if (role === "subagent" && via) parts.push(`via ${clipTurnUsageText(via, 32)}`);
+  const helpers = Number(row.helperCalls) || 0;
+  if (helpers > 0) parts.push(`+${helpers} helper ${helpers === 1 ? "call" : "calls"}`);
+  return parts.join(", ");
 }
 
 /** `daex usage turns --text`: the per-turn ledger grouped, with each computer's share. */
@@ -39698,18 +39709,25 @@ export function formatUsageTurns(value: unknown): string {
   lines.push("");
   if (groupBy === "session") {
     lines.push(renderTable(
-      ["session", "role", "model", "turns", "tokens", "2x ctx", "value", "share"],
+      ["session", "project", "role", "model", "turns", "fresh", "cached", "2x ctx", "value", "share"],
       rows.map((row) => {
-        const id = asString(row.sessionId) ?? "";
+        const split = turnUsageTokenSplit({
+          inputTokens: Number(row.inputTokens) || 0,
+          outputTokens: Number(row.outputTokens) || 0,
+          cacheReadTokens: Number(row.cacheReadTokens) || 0,
+          cacheWriteTokens: Number(row.cacheWriteTokens) || 0,
+        });
         return [
-          asString(row.sessionTitle) ?? (id ? `${id.slice(0, 8)}${row.inProject === true ? "" : " (other project)"}` : "?"),
+          turnUsageSessionLabel(row as TurnUsageRowFacts),
+          asString(row.projectName) ?? "-",
           turnUsageRoleText(row),
           asString(row.model) ?? "-",
           String(row.turns ?? 0),
-          tokensText(tokensOf(row)),
+          tokensText(split.fresh),
+          tokensText(split.cached),
           Number(row.longContextTurns) > 0 ? String(row.longContextTurns) : "-",
           Number(row.pricedTurns) > 0 ? usdText(row.apiEquivalentUsd) : "-",
-          shareText(row.shareOfTokens),
+          shareText(row.shareOfUsd ?? row.shareOfTokens),
         ];
       }),
       `No ${BRAND.NAME} chat turns in this range.`,
@@ -39736,7 +39754,9 @@ export function formatUsageTurns(value: unknown): string {
   if (priced.length) {
     lines.push("", ...priced.map((rate) => `${asString(rate.provider) ?? ""} ${asString(rate.windowType) ?? ""}: ${usdText(rate.usdPerPercent)} per 1% · ${asString(rate.confidence) ?? "low"} confidence`));
   }
-  lines.push("", `Value is at API list prices. Turns are this computer's ${BRAND.NAME} chats; the computer split also counts work outside ${BRAND.NAME}.`);
+  lines.push("", groupBy === "session"
+    ? `Value is at API list prices; share is of the value. Fresh is new input, cache writes and output; cached is input read back from the cache. Turns are this computer's ${BRAND.NAME} chats (helper calls count toward their chat); the computer split also counts work outside ${BRAND.NAME}. Each row's link is in --json.`
+    : `Value is at API list prices. Turns are this computer's ${BRAND.NAME} chats; the computer split also counts work outside ${BRAND.NAME}.`);
   return lines.join("\n");
 }
 

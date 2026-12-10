@@ -426,6 +426,33 @@ does.
   (accepts `--provider`, `--account`, and `--limit`; the same top-usage
   attribution renders inside the top-bar Usage provider tray, desktop/web
   Settings › Usage, and iPhone Settings › Usage).
+- **Side calls**: a chat's background helper requests (titles, next-prompt
+  suggestions, turn-end checks, continuity and handoff summaries, the scout
+  memory merge, Codex thread samples) are written with `recordSideCall` as rows
+  with `helperTask` set and `sessionId` = the chat they ran for. They count
+  toward that chat's dollars and tokens but not its `turns` (`helperCalls`,
+  `helperUsd` on session rows). No turn count anywhere includes them (summary,
+  cost breakdown, burn rates' `observedTurns`/`turnsPerPercent`, router trust
+  and efficiency threads, first-turn context); burn rates and cost breakdowns
+  do count their dollars; the daily research upload leaves them out entirely.
+  Their cache split is often unknown. Lane naming
+  before a chat exists is not recorded. New rows also carry the scout's
+  `botId`.
+- **Top chats (`--group-by session`)**: ranked by `apiEquivalentUsd`, and the
+  share shown is `shareOfUsd`, so order and percent agree; tokens show split
+  into fresh (input, cache writes, output) and cached (cache reads). Each row is
+  named from its own project's database (`turnUsageSessionDirectory.ts` opens
+  each listed project's database read-only, plus the scouts' and personal
+  chats' homes; a project no longer listed or a missing database leaves the
+  title empty), with `projectName`, `role` (chat, scout, subagent, automation,
+  personal), the scout (`botId`; the renderer adds its name from the scouts
+  list), and for a subagent the chat at the top of its parent chain
+  (`rootSessionTitle`, walked through the ledger's own rows). `link` opens the
+  row where it lives: the scout's page, or an owned session link (this
+  computer's machine key and the project's id). Rows are this computer's
+  ledger; the tray says "This computer". Clicking opens a chat of the open
+  project in Work, anything else through its link; every row with a link has
+  Copy link (desktop/web hover icon, iPhone long-press).
 
 ## Spend cap
 

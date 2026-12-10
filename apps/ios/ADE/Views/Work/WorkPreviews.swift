@@ -2002,6 +2002,8 @@ enum ADEPreviewScreen: String, CaseIterable {
   case settingsIntegrationsMcp = "settings-integrations-mcp"
   case settingsMcpDetail = "settings-mcp-detail"
   case settingsMcpAdd = "settings-mcp-add"
+  /// Settings › Usage › Top sessions rows, the first one opened.
+  case settingsUsageTopSessions = "settings-usage-top-sessions"
   /// The cloud lane status sheet's four state cards (`CloudLaneStateCard`):
   /// a failed wake, a refusal, a deleted computer, no answer from DAEX Cloud.
   case cloudLaneStates = "cloud-lane-states"
@@ -2574,6 +2576,8 @@ struct ADEPreviewScreenHost: View {
       SettingsMcpPreviewHost(kind: .detail)
     case .settingsMcpAdd:
       SettingsMcpPreviewHost(kind: .addSheet)
+    case .settingsUsageTopSessions:
+      SettingsUsageTopSessionsPreviewHost()
     case .cloudLaneStates:
       CloudLaneStatesPreviewHost()
     case .cloudIphoneIdleNoMac:

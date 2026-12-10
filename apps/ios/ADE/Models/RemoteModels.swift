@@ -10459,6 +10459,36 @@ struct MobileAdeUsageCostBreakdown: Decodable, Equatable {
   }
 }
 
+/// Where a summarized chat ran (desktop `AdeTurnUsageProjectKind`).
+enum ADETurnUsageProjectKind: Equatable {
+  case project, scouts, personal, unknown
+
+  init(wireValue: String) {
+    switch wireValue {
+    case "project": self = .project
+    case "scouts": self = .scouts
+    case "personal": self = .personal
+    default: self = .unknown
+    }
+  }
+}
+
+/// What kind of chat a summarized row is (desktop `AdeTurnUsageSessionRole`).
+enum ADETurnUsageSessionRole: Equatable {
+  case chat, scout, subagent, automation, personal, unknown
+
+  init(wireValue: String) {
+    switch wireValue {
+    case "chat": self = .chat
+    case "scout": self = .scout
+    case "subagent": self = .subagent
+    case "automation": self = .automation
+    case "personal": self = .personal
+    default: self = .unknown
+    }
+  }
+}
+
 /// One row from `usage.getTurnUsageSummary` (`groupBy: "session"`).
 struct MobileAdeTurnUsageSummaryRow: Decodable, Equatable, Identifiable {
   var id: String { sessionId ?? "\(provider):\(model ?? "unknown"):\(turns):\(inputTokens):\(outputTokens)" }
@@ -10480,12 +10510,31 @@ struct MobileAdeTurnUsageSummaryRow: Decodable, Equatable, Identifiable {
   var isSubagent: Bool
   var longContextTurns: Int
   var shareOfTokens: Double?
+  /// Share of the window's API-equivalent dollars; rows are ranked by dollars, so this is the share to show.
+  var shareOfUsd: Double?
   var lastAt: String?
+  var parentSessionTitle: String?
+  /// Where the chat ran: its project's name, or the scouts' or personal chats' home.
+  var projectName: String?
+  /// Where the chat ran, or nil when the project is no longer listed.
+  var projectKind: ADETurnUsageProjectKind?
+  var botId: String?
+  /// What kind of chat it is (older brains leave it out).
+  var role: ADETurnUsageSessionRole?
+  var rootSessionId: String?
+  var rootSessionTitle: String?
+  /// Background helper calls (titles, suggestions, summaries) filed under this chat.
+  var helperCalls: Int
+  var helperUsd: Double?
+  /// The link that opens this chat or scout where it lives (a scout page, or an owned session link).
+  var link: String?
 
   private enum CodingKeys: String, CodingKey {
     case provider, model, turns, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens
     case apiEquivalentUsd, pricedTurns, sessionId, laneId, sessionTitle, inProject, surface
-    case identityKey, isSubagent, longContextTurns, shareOfTokens, lastAt
+    case identityKey, isSubagent, longContextTurns, shareOfTokens, shareOfUsd, lastAt
+    case parentSessionTitle, projectName, projectKind, botId, role, rootSessionId, rootSessionTitle
+    case helperCalls, helperUsd, link
   }
 
   init(from decoder: Decoder) throws {
@@ -10508,29 +10557,85 @@ struct MobileAdeTurnUsageSummaryRow: Decodable, Equatable, Identifiable {
     isSubagent = try container.decodeIfPresent(Bool.self, forKey: .isSubagent) ?? false
     longContextTurns = try container.decodeIfPresent(Int.self, forKey: .longContextTurns) ?? 0
     shareOfTokens = try container.decodeIfPresent(Double.self, forKey: .shareOfTokens)
+    shareOfUsd = try container.decodeIfPresent(Double.self, forKey: .shareOfUsd)
     lastAt = try container.decodeIfPresent(String.self, forKey: .lastAt)
+    parentSessionTitle = try container.decodeIfPresent(String.self, forKey: .parentSessionTitle)
+    projectName = try container.decodeIfPresent(String.self, forKey: .projectName)
+    projectKind = (try container.decodeIfPresent(String.self, forKey: .projectKind)).map(ADETurnUsageProjectKind.init(wireValue:))
+    botId = try container.decodeIfPresent(String.self, forKey: .botId)
+    role = (try container.decodeIfPresent(String.self, forKey: .role)).map(ADETurnUsageSessionRole.init(wireValue:))
+    rootSessionId = try container.decodeIfPresent(String.self, forKey: .rootSessionId)
+    rootSessionTitle = try container.decodeIfPresent(String.self, forKey: .rootSessionTitle)
+    helperCalls = try container.decodeIfPresent(Int.self, forKey: .helperCalls) ?? 0
+    helperUsd = try container.decodeIfPresent(Double.self, forKey: .helperUsd)
+    link = try container.decodeIfPresent(String.self, forKey: .link)
   }
 
   var totalTokens: Int {
     inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens
   }
 
+  /// New input, cache writes and output: the tokens that cost full price.
+  var freshTokens: Int { inputTokens + cacheWriteTokens + outputTokens }
+
+  /// The role the brain named, or one read from the older marks and where it ran.
+  var resolvedRole: ADETurnUsageSessionRole {
+    if let role, role != .unknown { return role }
+    if isSubagent { return .subagent }
+    if identityKey == "cto" || projectKind == .scouts { return .scout }
+    if surface == "automation" { return .automation }
+    if surface == "personal" || projectKind == .personal { return .personal }
+    return .chat
+  }
+
+  private var viaTitle: String? {
+    if let root = rootSessionTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !root.isEmpty { return root }
+    if let parent = parentSessionTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !parent.isEmpty { return parent }
+    return nil
+  }
+
+  private static var scoutWord: String { Brand.botNoun.prefix(1).uppercased() + Brand.botNoun.dropFirst() }
+
+  /// Mirrors `turnUsageSessionLabel` (desktop `shared/turnUsagePresentation.ts`).
   var displayTitle: String {
-    if let title = sessionTitle, !title.isEmpty { return title }
+    if let title = sessionTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty { return title }
+    let role = resolvedRole
+    if role == .subagent, let via = viaTitle { return "Subagent of \(via)" }
     let shortId = String((sessionId ?? "").prefix(8))
     let kind: String
-    if identityKey == "cto" {
-      kind = "CTO chat"
-    } else if isSubagent {
-      kind = "Subagent"
-    } else if surface == "automation" {
-      kind = "Automation run"
-    } else if inProject {
-      kind = "Untitled chat"
-    } else {
-      kind = "Chat in another project"
+    switch role {
+    case .scout: kind = "\(Self.scoutWord) chat"
+    case .subagent: kind = "Subagent"
+    case .automation: kind = "Automation run"
+    case .personal: kind = "Personal chat"
+    case .chat, .unknown: kind = "Untitled chat"
     }
     return shortId.isEmpty ? kind : "\(kind) · \(shortId)"
+  }
+
+  private var roleWord: String {
+    switch resolvedRole {
+    case .scout: return Self.scoutWord
+    case .subagent: return "Subagent"
+    case .automation: return "Automation"
+    case .personal: return "Personal chat"
+    case .chat, .unknown: return "Chat"
+    }
+  }
+
+  /// Mirrors `turnUsageSessionKind`: what the row is, then where it ran ("Subagent · acme-web").
+  var kindLine: String {
+    guard let projectName, !projectName.isEmpty, projectKind != .scouts else { return roleWord }
+    return "\(roleWord) · \(projectName)"
+  }
+
+  /// The chat that started a subagent, for its detail.
+  var startedFrom: String? { resolvedRole == .subagent ? viaTitle : nil }
+
+  /// The row's link as a URL the app's deeplink router opens.
+  var linkURL: URL? {
+    guard let link, !link.isEmpty else { return nil }
+    return URL(string: link)
   }
 
   var isLongContextHeavy: Bool {

@@ -5973,6 +5973,8 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
     requireService(args.agentChatService, "Agent chat service not available.").runScheduledWorkNow({
       sessionId: requireString(payload.sessionId, "chat.runScheduledWorkNow requires sessionId."),
       scheduleId: requireString(payload.scheduleId, "chat.runScheduledWorkNow requires scheduleId."),
+      // A paired phone or web client is the person.
+      requestedBy: "person",
     }));
   register("chat.getChatEventHistory", { viewerAllowed: true, observesAbort: true }, async (payload, context): Promise<AgentChatEventHistorySnapshot> => {
     const agentChatService = requireService(args.agentChatService, "Agent chat service not available.");

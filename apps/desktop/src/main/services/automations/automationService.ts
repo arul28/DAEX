@@ -41,6 +41,7 @@ import type {
   AutomationIngressStatus,
   AutomationWebhookGatewayStatus,
   AutomationManualTriggerRequest,
+  AutomationRunRequester,
   AutomationRule,
   AutomationRuleOrigin,
   AutomationRuleScope,
@@ -107,6 +108,8 @@ import type { createBudgetCapService } from "../usage/budgetCapService";
 import type { BudgetCapProvider } from "../../../shared/types/usage";
 import { buildClaudeReadOnlyWorkerAllowedTools } from "../ai/tools/workerSandboxDefaults";
 import { isRecord, matchesGlob, normalizeSet, nowIso, resolvePathWithinRoot, safeJsonParse } from "../shared/utils";
+import { spawnParentOfStoredMetadata } from "../sessions/sessionService";
+import { createPerKeyThrottle } from "../device/deviceMaintenance";
 import { terminateProcessTree } from "../shared/processExecution";
 import { getAppDefaultModelDescriptor, getDefaultModelDescriptor, getModelById, getModelDescriptorForPermissionMode, modelSupportsFastMode, resolveChatProviderForDescriptor, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
 import { isAdeFreeModelId } from "../../../shared/adeFreeModels";
@@ -124,6 +127,7 @@ import { isChatMoveInFlightError, isHeldForChatMove } from "../../../shared/cros
 import { markFeatureFound } from "../onboarding/featureFound";
 import { CROSS_MACHINE_CALLER_FIELDS } from "../../../shared/crossMachineHandoff";
 import { BRAND } from "../../../shared/brand";
+import { AUTOMATION_START_ACTIONS } from "../../../shared/adeActionAccess";
 import { ADE_CLI_COMMAND_NAMES } from "../../../shared/cliCommandNames";
 import { ADE_DIR_NAME_PATTERN, isUnderAdeDirRelative } from "../../../shared/adeDirNames";
 
@@ -394,6 +398,11 @@ export type TriggerContext = {
   run?: AutomationRunTemplateContext;
   /** Set on a test run. A safe test holds back outward steps; both kinds mark notifications "[Test]". */
   test?: AutomationTestRunInfo;
+  /**
+   * An agent, not a person, asked for this Run now or test: the runaway
+   * guards treat it as unattended (`automationRunawayGuard.ts`).
+   */
+  agentCaller?: { chatSessionId: string | null } | null;
   /**
    * Custom webhook request. Its fields read at the top of the placeholder
    * namespace: `{{trigger.body.*}}`, `{{trigger.headers.*}}`,
@@ -690,6 +699,9 @@ const CLI_TURN_ADE_ACTIONS: ReadonlySet<string> = new Set(["chat.launchCli", "pt
 /** `chat` actions whose `text` can go on to a chat that moved to another machine. */
 const MOVED_CHAT_MESSAGE_ACTIONS: ReadonlySet<string> = new Set(["messageSession", "sendMessage", "steer"]);
 
+/** Steps that write into an existing chat: that chat is the run's own, so its echo event is too. */
+const CHAT_WRITE_ADE_ACTIONS: ReadonlySet<string> = new Set(["chat.sendMessage", "chat.messageSession", "chat.steer"]);
+
 /** The terminal session an action started or prompted, from its result or its arguments. */
 function cliSessionIdOfActionResult(result: unknown, args: unknown): string | null {
   const fromRecord = (value: unknown): string | null => {
@@ -942,9 +954,18 @@ export function scopeAutomationAdeActionArgs(
   resolvedArgs: unknown,
   ruleId: string,
   action?: string,
+  /** The chat this run made or works in, when it has one yet. */
+  runChatSessionId?: string | null,
 ): void {
   const candidates = Array.isArray(resolvedArgs) ? resolvedArgs : [resolvedArgs];
-  if (domain === "chat") {
+  if (domain === "automations" && AUTOMATION_START_ACTIONS.has(action ?? "")) {
+    // A step that starts a rule is an agent asking, whatever its args say: a
+    // forged `{ by: "person" }` would skip the runaway guards and limits.
+    const requestedBy: AutomationRunRequester = { by: "agent", chatSessionId: runChatSessionId?.trim() || null };
+    for (const candidate of candidates) {
+      if (isRecord(candidate)) candidate.requestedBy = requestedBy;
+    }
+  } else if (domain === "chat") {
     for (const candidate of candidates) {
       // An unattended rule is never the person and has no chat of its own: a
       // move it starts is an agent's move of an unrelated chat, so it waits
@@ -958,6 +979,8 @@ export function scopeAutomationAdeActionArgs(
       // A send wait's prompt provenance is the host's to derive; an
       // unattended rule has no agent identity, so it gets none.
       if (isRecord(candidate)) delete candidate.sendMetadata;
+      // A rule's Run now of a chat's schedule is an agent's, never the person's.
+      if (action === "runScheduledWorkNow" && isRecord(candidate)) candidate.requestedBy = "agent";
       if (isRecord(candidate) && isRecord(candidate.metadata)) {
         stripHostAuthoredMessageProvenance(candidate.metadata);
       }
@@ -3476,11 +3499,32 @@ export function createAutomationService({
     }
   };
 
+  /** The chat that started a chat, from its saved session row; null when unknown. */
+  const parentLookupWarnThrottle = createPerKeyThrottle(10 * 60_000);
+  const parentSessionOf = (sessionId: string): string | null => {
+    try {
+      const row = db.get<{ resume_metadata_json: string | null }>(
+        `select resume_metadata_json from terminal_sessions where id = ? limit 1`,
+        [sessionId],
+      );
+      return spawnParentOfStoredMetadata(row?.resume_metadata_json);
+    } catch (error) {
+      if (parentLookupWarnThrottle.take("parent_session")) {
+        logger.warn("automations.parent_session_lookup_failed", {
+          sessionId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+      return null;
+    }
+  };
+
   // ── Runaway guards (`automationRunawayGuard.ts`) ──
   const {
     recordRunOrigin,
     openRunFootprint,
     noteRunFootprint,
+    closeRunFootprint,
     selfCausedReason,
     checkEventRunCeiling,
     recordEventRunSlot,
@@ -3494,7 +3538,68 @@ export function createAutomationService({
     recordHandoffOrigin,
     ruleCreatedSession,
     readOwnActorLogins: readOwnActorLogins ?? null,
+    parentSessionOf,
   });
+
+  /** Who asked, as the guards read it: null for a person, else the asking agent's chat. */
+  const agentCallerOf = (requestedBy: AutomationRunRequester | null | undefined): TriggerContext["agentCaller"] => {
+    if (requestedBy?.by === "person") return null;
+    const chatSessionId = requestedBy?.by === "agent" ? trimToNull(requestedBy.chatSessionId ?? null) : null;
+    return { chatSessionId };
+  };
+
+  /**
+   * Throws when an agent asking from `chatSessionId` may not start this rule
+   * (a webhook replay, a cloud-homed Run now): the same own-chat check as its
+   * Run now here.
+   */
+  const assertAgentMayStart = (args: { ruleId: string; requestedBy?: AutomationRunRequester | null }): void => {
+    const agentCaller = agentCallerOf(args.requestedBy);
+    if (!agentCaller) return;
+    const rule = findRule(args.ruleId.trim());
+    if (!rule) return;
+    const reason = selfCausedReason(rule, { triggerType: "manual", agentCaller });
+    if (reason) throw new AdeExpectedError(agentRefusalMessage(rule, reason), "user");
+  };
+
+  /** Why an agent's start of `rule` was turned away, in words for the agent to relay. */
+  const agentRefusalMessage = (rule: AutomationRule, reason: string): string => {
+    const tail = `${BRAND.NAME} refused so an automation cannot keep restarting itself; ask the person to press Run now.`;
+    if (reason === "own-chat") return `'${rule.name}' cannot be started from its own run's chat or a chat under it. ${tail}`;
+    if (reason === "own-lane" || reason === "own-branch") {
+      return `'${rule.name}' cannot be started on a lane or branch its own run made. ${tail}`;
+    }
+    if (reason === "queue-full") {
+      return `'${rule.name}' already has a run going and more waiting. ${BRAND.NAME} dropped this request instead of queueing it; try again after they finish.`;
+    }
+    if (reason === "busy") return `'${rule.name}' is still running. ${BRAND.NAME} skipped this request; try again after it finishes.`;
+    return `${BRAND.NAME} held back this run of '${rule.name}' (${reason}) so an automation cannot keep restarting itself; ask the person to press Run now.`;
+  };
+
+  /**
+   * Why an agent may not start this rule now, or null: the asking chat is one
+   * of the rule's own (a chat a run of it made or worked in, or one under
+   * those), or the rule is at an event ceiling. A person is never refused.
+   */
+  const agentStartRefusal = (rule: AutomationRule, trigger: TriggerContext): string | null => {
+    if (!trigger.agentCaller) return null;
+    const selfCaused = selfCausedReason(rule, trigger);
+    if (selfCaused) {
+      logger.warn("automations.trigger.suppressed", {
+        automationId: rule.id,
+        triggerType: trigger.triggerType,
+        reason: selfCaused,
+        agentCaller: true,
+      });
+      return agentRefusalMessage(rule, selfCaused);
+    }
+    const ceiling = checkEventRunCeiling(rule, trigger);
+    if (ceiling) {
+      recordSuppressedRun(rule, trigger, ceiling.reason, ceiling.message);
+      return ceiling.message;
+    }
+    return null;
+  };
 
   /** When a ceiling or brake last left a row in run history, per rule and reason: once an hour is enough to be seen. */
   const suppressedRunNoticeAt = new Map<string, number>();
@@ -3874,7 +3979,12 @@ export function createAutomationService({
     }
 
     try {
-      scopeAutomationAdeActionArgs(domain, resolvedArgs, ruleId, actionName);
+      scopeAutomationAdeActionArgs(domain, resolvedArgs, ruleId, actionName, trigger.run?.chatSessionId ?? null);
+      if (CHAT_WRITE_ADE_ACTIONS.has(`${domain}.${actionName}`)) {
+        // Object args, or the first positional arg (`args: [{ sessionId, text }]`).
+        const target = Array.isArray(resolvedArgs) ? resolvedArgs[0] : resolvedArgs;
+        if (isRecord(target) && typeof target.sessionId === "string") noteRunFootprint(trigger, { sessionId: target.sessionId });
+      }
       const callable = fn as (...a: unknown[]) => unknown;
       const result = Array.isArray(resolvedArgs)
         ? await callable(...resolvedArgs)
@@ -5288,6 +5398,13 @@ export function createAutomationService({
     const trigger = await testRuns.buildTestTrigger(rule, request.event, mode);
     const { problems } = testRuns.problemsAndWarnings(rule, trigger, mode);
     if (problems.length) throw new Error(problems.join(" "));
+    // A test an agent starts is held to the same bounds as its Run now.
+    trigger.agentCaller = agentCallerOf(request.requestedBy);
+    const refusal = agentStartRefusal(rule, trigger);
+    if (refusal) throw new AdeExpectedError(refusal, "user");
+    // Take the ceiling slot before the first await, so concurrent requests
+    // cannot all pass the check; the run's own record reuses this slot.
+    const releaseSlot = recordEventRunSlot(rule, trigger);
     try {
       if (mode === "safe") await testRuns.createSafeTestLane(rule, trigger);
       const ruleForTest = mode === "safe" ? safeTestRule(rule) : rule;
@@ -5318,8 +5435,9 @@ export function createAutomationService({
       return await Promise.race([started, finished]);
     } catch (error) {
       // The run never started (no row), so History has no Clean up for a lane
-      // the test already made: remove it here.
+      // the test already made: remove it here, and give back its slot.
       if (!trigger.run?.id) {
+        releaseSlot();
         for (const lane of trigger.test?.lanes ?? []) {
           await laneService.delete({ laneId: lane.id, deleteBranch: true, force: true }).catch(() => undefined);
         }
@@ -5391,6 +5509,9 @@ export function createAutomationService({
     const ceiling = checkEventRunCeiling(rule, trigger);
     if (ceiling) {
       recordSuppressedRun(rule, trigger, ceiling.reason, ceiling.message);
+      // An agent's Run now that lost a race for the last slot gets the real
+      // reason, not the "changed before it could run" a null answer becomes.
+      if (trigger.triggerType === "manual") throw new AdeExpectedError(ceiling.message, "user");
       return null;
     }
     const executionKind = resolveExecutionKind(rule);
@@ -5423,7 +5544,7 @@ export function createAutomationService({
     } finally {
       // A no-op once either path settled; a refund when nothing ran at all.
       budget.release();
-      if (footprint) footprint.endedAt = Date.now();
+      if (footprint) closeRunFootprint(rule.id, footprint);
     }
   };
 
@@ -5446,7 +5567,8 @@ export function createAutomationService({
     } = {},
   ): Promise<AutomationRun | null> => {
     const { claimStart, onSuppressed, ...runOptions } = options;
-    if (!runOptions.dryRun && trigger.triggerType !== "manual") {
+    // A person's Run now skips these; an agent's is an unattended trigger.
+    if (!runOptions.dryRun && (trigger.triggerType !== "manual" || trigger.agentCaller)) {
       const pending = runDepthByAutomationId.get(rule.id) ?? 0;
       // A schedule fire while the last one is still going (or waiting) is
       // skipped, not queued: a run slower than its cron would otherwise build
@@ -6675,24 +6797,53 @@ export function createAutomationService({
       if (!id) throw new Error("Automation id is required");
       const rule = findRule(id);
       if (!rule) throw new Error(`Automation not found: ${id}`);
-      // Run now for a rule homed on ADE Cloud: the server starts it on its own computer.
-      if (isAdeCloudHome(rule.home) && !args.dryRun && cloudHome) return await cloudHome.runNow(rule);
+      // Run now for a rule homed on ADE Cloud: the server starts it on its own
+      // computer. An agent still may not start it from the rule's own chats.
+      if (isAdeCloudHome(rule.home) && !args.dryRun && cloudHome) {
+        // The same own-chat check and hourly/daily ceilings as a local Run now,
+        // reserved before the await. The cloud API takes no requester, so the
+        // slot is counted here.
+        const cloudTrigger: TriggerContext = { triggerType: "manual", agentCaller: agentCallerOf(args.requestedBy) };
+        const refusal = agentStartRefusal(rule, cloudTrigger);
+        if (refusal) throw new AdeExpectedError(refusal, "user");
+        const releaseSlot = recordEventRunSlot(rule, cloudTrigger);
+        try {
+          return await cloudHome.runNow(rule);
+        } catch (error) {
+          releaseSlot();
+          throw error;
+        }
+      }
       if (!ruleRunsHere(rule) && !args.dryRun) throw new Error(notHomeMessage(rule));
       const laneId = typeof args.laneId === "string" && args.laneId.trim().length ? args.laneId.trim() : undefined;
       if (automationRunNeedsLane(rule) && !laneId) {
         throw new Error(missingTriggerLaneMessage({ triggerType: "manual" }));
       }
-      const run = await runRule(rule, {
+      const trigger: TriggerContext = {
         triggerType: "manual",
         laneId,
         reason: id,
         scheduledAt: nowIso(),
         reviewProfileOverride: args.reviewProfileOverride ?? null,
         verboseTrace: Boolean(args.verboseTrace),
-      }, { dryRun: Boolean(args.dryRun) });
+        agentCaller: agentCallerOf(args.requestedBy),
+      };
+      if (!args.dryRun) {
+        const refusal = agentStartRefusal(rule, trigger);
+        if (refusal) throw new AdeExpectedError(refusal, "user");
+      }
+      // A guard that turns an agent's request away says why, not "changed".
+      let suppressedReason: string | null = null;
+      const run = await runRule(rule, trigger, {
+        dryRun: Boolean(args.dryRun),
+        onSuppressed: (reason) => { suppressedReason = reason; },
+      });
+      if (!run && suppressedReason) throw new AdeExpectedError(agentRefusalMessage(rule, suppressedReason), "user");
       if (!run) throw new Error(`Automation '${id}' changed before it could run.`);
       return run;
     },
+
+    assertAgentMayStart,
 
     /** What a test of the rule will do, with this event's values. Changes nothing. */
     planTest(args: AutomationTestRequest): Promise<AutomationTestPlan> {

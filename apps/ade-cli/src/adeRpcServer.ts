@@ -132,7 +132,7 @@ import { runGit } from "../../desktop/src/main/services/git/git";
 import { parseDiffNameOnly, resolvePathWithinRoot } from "../../desktop/src/main/services/shared/utils";
 import { buildAdeCliInlineGuidance } from "../../desktop/src/shared/adeCliGuidance";
 import { cloudMacCliGuidance } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
-import { ctoIdentityPatchPersonOnlyFields, thisDesktopOnlyRefusal } from "../../desktop/src/shared/adeActionAccess";
+import { AUTOMATION_START_ACTIONS, ctoIdentityPatchPersonOnlyFields, thisDesktopOnlyRefusal } from "../../desktop/src/shared/adeActionAccess";
 import { isSceneParseFailure, parseSceneFence } from "../../desktop/src/shared/chatScene";
 import {
   SCENE_PREVIEW_MAX_SOURCE_BYTES,
@@ -6490,8 +6490,18 @@ async function callerLaneCreator(runtime: AdeRuntime, session: SessionState): Pr
  * (`daex lanes create` / `lane.create`). Closes the bypass where a CTO or
  * worker shell skips `ctoSpawnGuard` and fans out dozens of worktrees.
  * Never applies to the person (`person`) or an unbound human terminal (`cli`).
+ * One per project db, whose kv keeps the hourly times across a restart.
  */
-const agentLaneCreateGuard = createAgentLaneCreateGuard();
+const agentLaneCreateGuards = new WeakMap<object, ReturnType<typeof createAgentLaneCreateGuard>>();
+function agentLaneCreateGuardFor(runtime: AdeRuntime): ReturnType<typeof createAgentLaneCreateGuard> {
+  const scopeKey: object = runtime.db ?? runtime;
+  let guard = agentLaneCreateGuards.get(scopeKey);
+  if (!guard) {
+    guard = createAgentLaneCreateGuard({ db: runtime.db ?? null });
+    agentLaneCreateGuards.set(scopeKey, guard);
+  }
+  return guard;
+}
 type LaunchLaneAdmissionScope = {
   /** In-flight lane-create admission promises keyed by normalized launchId so overlapping agent requests await the same decision. */
   pending: Map<string, Promise<void>>;
@@ -6524,7 +6534,7 @@ async function reserveAgentLaneCreate(
   const nowMs = Date.now();
   const projectKey = runtime.projectRoot;
   const callerKey = `${projectKey}\0${creator.chatSessionId ?? "agent"}`;
-  const reserved = agentLaneCreateGuard.reserve({ projectKey, callerKey, nowMs });
+  const reserved = agentLaneCreateGuardFor(runtime).reserve({ projectKey, callerKey, nowMs });
   if (!reserved.ok) {
     runtime.logger.warn("rpc.agent_lane_guard.refused", {
       callerSessionId: creator.chatSessionId ?? null,
@@ -7656,6 +7666,34 @@ async function runTool(args: {
       }
       const { config: _ignoredDraftConfig, ...testArgs } = rawObjectArgs;
       scopedObjectArgs = testArgs;
+    }
+    // Who asked, for a Run now: only a person's own client with no chat is the
+    // person; anyone else (an agent's chat, a scout, a shell) is an agent.
+    const stampRequester = (): { byPerson: boolean; chatSessionId: string | null } => {
+      const chatSessionId = stampedChatSessionIdOf(session, callerCtx) ?? asOptionalTrimmedString(trustedChatSessionId) ?? null;
+      return { byPerson: mayUseUserOnlyActions(session) && !chatSessionId, chatSessionId };
+    };
+    if (domain === "automations" && AUTOMATION_START_ACTIONS.has(action)) {
+      // Stamped, never taken from the arguments: a person's Run now runs
+      // unguarded; an agent's is held to the event ceilings and refused from
+      // the rule's own chats.
+      if (argsList || hasScalarArg) {
+        throw new JsonRpcError(JsonRpcErrorCode.invalidParams, `automations.${action} requires object arguments.`);
+      }
+      const { requestedBy: _ignoredRequester, ...startArgs } = scopedObjectArgs;
+      const requester = stampRequester();
+      scopedObjectArgs = {
+        ...startArgs,
+        requestedBy: requester.byPerson ? { by: "person" } : { by: "agent", chatSessionId: requester.chatSessionId },
+      };
+    }
+    if (domain === "chat" && action === "runScheduledWorkNow") {
+      // A person's Run now never counts toward a scout's wake chain; an agent's does.
+      if (argsList || hasScalarArg) {
+        throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "chat.runScheduledWorkNow requires object arguments.");
+      }
+      const { requestedBy: _ignoredRequester, ...runArgs } = scopedObjectArgs;
+      scopedObjectArgs = { ...runArgs, requestedBy: stampRequester().byPerson ? "person" : "agent" };
     }
     if ((domain === "cloud" && CLOUD_APPROVED_ACTIONS.has(action)) || (domain === "cloud_phone" && CLOUD_PHONE_SPEND_ACTIONS.has(action))) {
       if (argsList || hasScalarArg) {

@@ -1496,17 +1496,19 @@ describe("run values and test runs", () => {
     ...extra,
   });
 
-  function safeTestService(projectRoot: string, rule: any) {
+  function safeTestService(projectRoot: string, rule: any, options: { createGate?: Promise<void> } = {}) {
     const lanes = new Map<string, { id: string; name: string; branchRef: string; laneType: string }>();
     const deleted: string[] = [];
+    const { db } = createInMemoryAdeDb();
     const service = createAutomationService({
-      db: createInMemoryAdeDb().db as any,
+      db: db as any,
       logger: createLogger(),
       projectId: "proj",
       projectRoot,
       laneService: {
         list: async () => [...lanes.values()],
         create: async (args: Record<string, unknown>) => {
+          await options.createGate;
           const lane = { id: `lane-test-${lanes.size + 1}`, name: String(args.name), branchRef: String(args.branchName), laneType: "worktree" };
           lanes.set(lane.id, lane);
           return lane;
@@ -1520,7 +1522,7 @@ describe("run values and test runs", () => {
       } as any,
       projectConfigService: { get: () => ({ trust: { sharedHash: "", localHash: "" }, effective: { automations: [rule], providerMode: "guest" } }) } as any,
     });
-    return { service, lanes, deleted };
+    return { service, lanes, deleted, db };
   }
 
   it.each([
@@ -1558,6 +1560,36 @@ describe("run values and test runs", () => {
       expect(deleted).toEqual(["lane-test-1"]);
       expect(lanes.size).toBe(0);
       expect(service.listRuns({ automationId: rule.id })).toEqual([]);
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it("holds concurrent agent tests to the hourly ceiling: the slot is taken before the lane await and given back when the test never starts", async () => {
+    const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-safe-race-"));
+    const rule = builtInRule("race", [{ type: "run-command", command: "echo hi", timeoutMs: 10_000 }]);
+    let openGate!: () => void;
+    const createGate = new Promise<void>((resolve) => { openGate = resolve; });
+    const { service, db } = safeTestService(projectRoot, rule, { createGate });
+    const marksKey = `automations.event-runs.v1:proj:${rule.id}`;
+    const marks = () => JSON.parse(db.get<{ value: string }>("select value from kv where key = ?", [marksKey])?.value ?? "[]") as unknown[];
+    // One slot left in the hour.
+    const now = Date.now();
+    db.run("insert into kv(key, value) values (?, ?)", [
+      marksKey,
+      JSON.stringify(Array.from({ length: EVENT_RULE_DEFAULT_RUNS_PER_HOUR - 1 }, () => ({ at: now, entity: null }))),
+    ]);
+    const asAgent = () => service.runTest({ id: rule.id, mode: "safe", requestedBy: { by: "agent", chatSessionId: "other-chat" } });
+    try {
+      const first = asAgent();
+      const firstSettled = first.catch((error: unknown) => error);
+      // The first holds the last slot while its lane is being made.
+      await vi.waitFor(() => expect(marks()).toHaveLength(EVENT_RULE_DEFAULT_RUNS_PER_HOUR));
+      await expect(asAgent()).rejects.toThrow(/last hour/);
+      openGate();
+      // Not a git repo, so the test never starts, and its slot comes back.
+      expect(String(await firstSettled)).toMatch(/Could not block pushes/);
+      expect(marks()).toHaveLength(EVENT_RULE_DEFAULT_RUNS_PER_HOUR - 1);
     } finally {
       service.dispose();
     }
@@ -1735,6 +1767,38 @@ describe("automation runaway guards", () => {
       service.dispose();
       db.close();
       fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("holds an agent's Run now to the own-chat check and the hourly ceiling, while a person's Run now stays unguarded", async () => {
+    const rule = guardRule({
+      id: "manual-rule",
+      name: "Manual rule",
+      triggers: [{ type: "manual" }],
+      trigger: { type: "manual" },
+      execution: { kind: "built-in", builtIn: { actions: [{ type: "predict-conflicts", condition: "false" }] } },
+    });
+    const { db, service, runs } = createGuardService(rule);
+    try {
+      // A run of the rule made chat-run; chat-grandchild descends from it.
+      db.run("create table terminal_sessions(id text primary key, resume_metadata_json text)");
+      db.run("insert into kv(key, value) values (?, ?)", [`automations.handoff-origin.v1:proj:chat-run`, rule.id]);
+      db.run("insert into terminal_sessions(id, resume_metadata_json) values (?, ?)", ["chat-child", JSON.stringify({ orchestrationParentSessionId: "chat-run" })]);
+      db.run("insert into terminal_sessions(id, resume_metadata_json) values (?, ?)", ["chat-grandchild", JSON.stringify({ launchedBySessionId: "chat-child" })]);
+      const asAgent = (chatSessionId: string) => service.triggerManually({ id: rule.id, requestedBy: { by: "agent", chatSessionId } });
+      const asPerson = () => service.triggerManually({ id: rule.id, requestedBy: { by: "person" } });
+
+      await expect(asAgent("chat-grandchild")).rejects.toThrow(/own run's chat/);
+      await expect(asPerson()).resolves.toMatchObject({ status: "succeeded" });
+
+      for (let index = 0; index < EVENT_RULE_DEFAULT_RUNS_PER_HOUR; index += 1) {
+        await asAgent("other-chat");
+      }
+      await expect(asAgent("other-chat")).rejects.toThrow(/last hour/);
+      await expect(asPerson()).resolves.toMatchObject({ status: "succeeded" });
+      expect(runs().filter((run) => run.status === "succeeded")).toHaveLength(EVENT_RULE_DEFAULT_RUNS_PER_HOUR + 2);
+    } finally {
+      service.dispose();
     }
   });
 

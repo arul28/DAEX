@@ -1248,6 +1248,12 @@ export function chatWriteDedupeId(
 }
 
 /**
+ * The `automations.*` actions that start a rule. Who asked is stamped by DAEX
+ * (the RPC server, an automation step), never taken from the caller's args.
+ */
+export const AUTOMATION_START_ACTIONS: ReadonlySet<string> = new Set(["triggerManually", "runTest", "webhookReplayDelivery"]);
+
+/**
  * The CTO identity fields only the person may set (a scout's too): the
  * cross-machine switch, and the instructions, persona and voice that reach
  * every CTO prompt. An agent that could write them would steer the CTO with
