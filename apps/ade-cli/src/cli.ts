@@ -49357,7 +49357,25 @@ async function runParsedCli(
           process.stderr.write(`${BRAND.NAME}: cli.daex_alias_failed ${JSON.stringify({ binaryPath: process.execPath, error: alias.error })}\n`);
         }
       }
-      const result = await runServe(plan.rest, parsed.options);
+      let result: Awaited<ReturnType<typeof runServe>>;
+      try {
+        result = await runServe(plan.rest, parsed.options);
+      } catch (error) {
+        const errorCode = (error as { code?: unknown } | null)?.code;
+        const isExpectedRefusal =
+          error instanceof CliUsageError
+          || errorCode === "socket_owned_by_other"
+          || errorCode === "EADDRINUSE";
+        if (!isExpectedRefusal) {
+          try {
+            (globalThis as { __daexBrainBoot?: { recordFailure?: (reason: string) => void } })
+              .__daexBrainBoot?.recordFailure?.("serve_startup_failed");
+          } catch {
+            // Preserve original serve startup error.
+          }
+        }
+        throw error;
+      }
       return {
         output:
           result == null ? "" : formatOutput(result, parsed.options, undefined),
