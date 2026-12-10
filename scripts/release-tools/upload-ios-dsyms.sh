@@ -10,7 +10,8 @@
 # SENTRY_AUTH_TOKEN, else (local runs only) ~/.sentryclirc; it must belong to
 # the ade-app org. PostHog: POSTHOG_PERSONAL_API_KEY (error tracking write)
 # and POSTHOG_PROJECT_ID from the environment, else (local runs only) the ADE
-# secret ADE_POSTHOG_FULL_ACCESS_ACCOUNT_TOKEN and project 510983.
+# secret ADE_POSTHOG_FULL_ACCESS_ACCOUNT_TOKEN (from the environment or
+# `secrets get`) and project 510983.
 #
 # Never fails the caller: a missing token prints one "skipping" line, a
 # missing archive or a failed upload one warning. Both keep one copy per debug
@@ -73,7 +74,9 @@ upload_sentry() {
 upload_posthog() {
   local key="${POSTHOG_PERSONAL_API_KEY:-}" project="${POSTHOG_PROJECT_ID:-}"
   if [ -z "$key" ] && [ "${GITHUB_ACTIONS:-}" != true ]; then
-    key="$(ade_secret ADE_POSTHOG_FULL_ACCESS_ACCOUNT_TOKEN)"
+    # An agent shell cannot `secrets get`; it passes the secret in with
+    # `daex secrets exec --env ADE_POSTHOG_FULL_ACCESS_ACCOUNT_TOKEN`.
+    key="${ADE_POSTHOG_FULL_ACCESS_ACCOUNT_TOKEN:-$(ade_secret ADE_POSTHOG_FULL_ACCESS_ACCOUNT_TOKEN)}"
     [ -z "$project" ] && project=510983
   fi
   if [ -z "$key" ] || [ -z "$project" ]; then
