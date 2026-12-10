@@ -45,7 +45,7 @@ import type { AdeCloudBridge } from "../../../shared/adeCloud/chatQueue";
 import { CLOUD_CHAT_MESSAGE_ID_PATTERN, droppedControlsAnswer, type CloudChatSendAnswer, type CloudChatSendRequest } from "../../../shared/adeCloudMachine";
 import { isCloudTierId } from "../../../shared/cloudTiers";
 import { CloudApiError } from "../../../shared/cloudApiClient";
-import { CLOUD_CHAT_MESSAGE_MAX_CHARS, CLOUD_LANE_METADATA, cloudChatMessageSettingsOf, isCloudRefusalCode } from "../../../../../account-directory/src/cloud/contract";
+import { CLOUD_CHAT_MESSAGE_MAX_CHARS, cloudChatMessageSettingsOf, isCloudRefusalCode } from "../../../../../account-directory/src/cloud/contract";
 import { BRAND } from "../../../shared/brand";
 import { WOKEN_MACHINE_STILL_STARTING, cloudComputerComingUp, wokenMachineConnectWaitMs } from "../../../shared/wokenMachine";
 import { isCloudMacInstanceId } from "../../../shared/cloudMac";
@@ -663,11 +663,11 @@ export function createFederatedWebAdapter({
   let restoreFailure: { projectName: string; message: string } | null = null;
 
   /**
-   * The machine key and server-known repo/name when this target is an ADE Cloud
+   * The machine key and server-known name when this target is an ADE Cloud
    * computer that the account server says is asleep or stopped and not connected
    * here; null otherwise. Asks only; never wakes it.
    */
-  const sleepingCloudTarget = async (targetId: string): Promise<{ machineKey: string; repoUrl: string | null; name: string | null } | null> => {
+  const sleepingCloudTarget = async (targetId: string): Promise<{ machineKey: string; name: string | null } | null> => {
     if (manager.getSnapshot().sessions.some((session) => session.targetId === targetId && session.state === "live")) return null;
     const deviceId = manager.listEnvironments().find((environment) => environment.envId === targetId)?.hostDeviceId;
     const machine = deviceId ? accountClient.getSnapshot().machines.find((entry) => entry.deviceId === deviceId) : null;
@@ -677,22 +677,21 @@ export function createFederatedWebAdapter({
     if (adeCloudLaneIndexKnown() && !isAdeCloudComputer({ machineKey: machine.machineKey })) return null;
     const computer = await sleepingServerComputer(machine.machineKey);
     if (!computer) return null;
-    const rawOrigin = computer.metadata?.[CLOUD_LANE_METADATA.projectOrigin];
-    const repoUrl = typeof rawOrigin === "string" && rawOrigin.trim() ? rawOrigin.trim() : null;
     const name = typeof computer.name === "string" && computer.name.trim() ? computer.name.trim() : null;
-    return { machineKey: machine.machineKey, repoUrl, name };
+    return { machineKey: machine.machineKey, name };
   };
 
   /**
    * The repository's ADE Cloud tab for a copy on a computer that rests: the
    * open ADE Cloud tab of that repository, else its account project, else the
-   * repository's address. Null for a folder with no repository.
+   * repository's address. Null for a folder with no known repository (never
+   * substitutes the computer's launch metadata, which may belong to another
+   * project on that machine).
    */
   const restingCopyAdeCloudTab = async (
     targetId: string,
     projectId: string,
     given: OpenProjectBinding | null | undefined,
-    fallbackRepoUrl?: string | null,
   ): Promise<RemoteBinding | null> => {
     const copy = (given?.kind === "remote" && given.targetId === targetId && given.projectId === projectId ? given : null)
       ?? workspace.openBindings.find((entry) => entry.key === bindingKey(targetId, projectId))
@@ -700,8 +699,7 @@ export function createFederatedWebAdapter({
         const project = manager.getSession(targetId)?.projects.find((entry) => entry.id === projectId);
         return project ? { displayName: project.displayName, gitOriginUrl: gitOriginUrl(project), iconDataUrl: project.iconDataUrl ?? null } : null;
       })();
-    const effectiveOriginUrl = copy?.gitOriginUrl ?? fallbackRepoUrl ?? null;
-    const origin = normalizeGitRemoteIdentity(effectiveOriginUrl);
+    const origin = normalizeGitRemoteIdentity(copy?.gitOriginUrl ?? null);
     if (!origin) return null;
     const open = workspace.openBindings.find((entry) => isAdeCloudBinding(entry) && sameRepositoryNow(normalizeGitRemoteIdentity(entry.gitOriginUrl ?? null), origin));
     if (open) return open;
@@ -719,7 +717,7 @@ export function createFederatedWebAdapter({
     return adeCloudBinding({
       accountProjectId,
       displayName: copy?.displayName ?? projectId,
-      gitOriginUrl: effectiveOriginUrl,
+      gitOriginUrl: copy?.gitOriginUrl ?? null,
       iconDataUrl: copy?.iconDataUrl ?? null,
     });
   };
@@ -796,7 +794,7 @@ export function createFederatedWebAdapter({
       // and project identity so saved chats and Wake actions still work.
       const sleeping = await sleepingCloudTarget(targetId);
       if (sleeping) {
-        const resting = await restingCopyAdeCloudTab(targetId, projectId, adeCloud, sleeping.repoUrl);
+        const resting = await restingCopyAdeCloudTab(targetId, projectId, adeCloud);
         if (resting) {
           if (seq !== openSeq) return resting;
           return openAdeCloudProject(resting.projectId, resting);

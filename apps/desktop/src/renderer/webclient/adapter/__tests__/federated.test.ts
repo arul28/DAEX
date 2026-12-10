@@ -1102,7 +1102,16 @@ describe("createFederatedWebAdapter", () => {
       connectAccountMachine,
     });
     const cloudApi = {
-      listComputers: vi.fn(async () => [{ id: "box-no-repo", status: "sleeping", metadata: { ade_machine_key: "cloud-no-repo" } }]),
+      listComputers: vi.fn(async () => [{
+        id: "box-no-repo",
+        status: "sleeping",
+        metadata: {
+          ade_machine_key: "cloud-no-repo",
+          // Computer's launch metadata belongs to another repo; opening a non-Git folder
+          // on this computer must keep its machine-scoped fallback, not open that repo.
+          ade_project_origin: "https://github.com/acme/launch-repo",
+        },
+      }]),
       wake: vi.fn(async () => undefined),
     };
     const cloudAccount = {
@@ -1126,9 +1135,10 @@ describe("createFederatedWebAdapter", () => {
     expect(cloudWake.wake).not.toHaveBeenCalled();
     expect(connectAccountMachine).not.toHaveBeenCalled();
     // Preserves both the sleeping computer's machineKey (via cloud-saved:<key>) and projectId
-    // so saved chats load by machineKey and Wake targets the exact resting computer.
+    // without borrowing the computer's launch repo metadata.
     expect(binding.targetId).toBe("cloud-saved:cloud-no-repo");
     expect(binding.projectId).toBe("project-machine-a");
+    expect(binding.gitOriginUrl).toBeNull();
     // Re-opening/restoring the resting machine-scoped binding stays resting with zero wakes.
     const reopened = await federated.openProject(binding.targetId, binding.projectId, binding);
     expect(reopened.targetId).toBe("cloud-saved:cloud-no-repo");
