@@ -1875,6 +1875,9 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// A PR description with a before/after pair, a picture and a video.
   case prMedia = "pr-media"
   case prChecks = "pr-checks"
+  /// The list and the detail while GitHub is rate limited (`githubRateLimitNoticeText`).
+  case prsListRateLimited = "prs-list-rate-limited"
+  case prDetailRateLimited = "pr-detail-rate-limited"
   /// The Activity surfaces on the four board columns. See
   /// `ActivityDrawerSheet.swift` (fixture screens).
   case activityHub = "activity-hub"
@@ -2154,6 +2157,10 @@ struct ADEPreviewScreenHost: View {
       PrDiffPreviewHost()
     case .prChecks:
       PrDetailPreviewHost(tab: .checks, state: "open")
+    case .prsListRateLimited:
+      PrsListPreviewHost(rateLimitNotice: PrFlatPreviewData.rateLimitNotice)
+    case .prDetailRateLimited:
+      PrDetailPreviewHost(tab: .overview, state: "open", rateLimitNotice: PrFlatPreviewData.rateLimitNotice)
     case .activityHub:
       ActivityHubPreviewHost()
     case .activityDrawer:

@@ -244,7 +244,20 @@ function openStore(dir: string, logger: Logger | null): ConditionalRequestStore 
 }
 
 let backing: ConditionalRequestStore | null = null;
-const shared: GithubConditionalRequestCache = createGithubConditionalRequestCache(200, undefined, () => backing);
+/** Where the file goes, until the first read that needs it opens it. */
+let pending: { dir: string; logger: Logger | null } | null = null;
+
+/** The file, opened on first use: a brain that never reads GitHub keeps no file open. */
+function openBacking(): ConditionalRequestStore | null {
+  if (pending) {
+    const { dir, logger } = pending;
+    pending = null;
+    backing = openStore(dir, logger);
+  }
+  return backing;
+}
+
+const shared: GithubConditionalRequestCache = createGithubConditionalRequestCache(200, undefined, openBacking);
 
 /** The one conditional-request cache of this process. */
 export function sharedGithubConditionalRequestCache(): GithubConditionalRequestCache {
@@ -261,13 +274,12 @@ export function forgetGithubConditionalRequestMemory(): void {
 
 /**
  * Called once by the brain at start: keep the cache in `dir` across starts.
- * False when the file could not be opened (the cache stays in memory).
- * `null` closes the file.
+ * The file opens on the first read that needs it. `null` closes the file.
  */
-export function keepGithubConditionalRequestsIn(dir: string | null, logger: Logger | null = null): boolean {
+export function keepGithubConditionalRequestsIn(dir: string | null, logger: Logger | null = null): void {
   backing?.close();
-  backing = dir ? openStore(dir, logger) : null;
-  return backing != null;
+  backing = null;
+  pending = dir ? { dir, logger } : null;
 }
 
 /**

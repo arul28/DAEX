@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { callerBackgroundCheck, callerSignal, currentCallerScope, isCallerStoppedWaiting, runInCallerScope } from "../runtime/callerScope";
+import { callerBackgroundCheck, callerSignal, callerStoppedWaitingError, currentCallerScope, isCallerStoppedWaiting, runInCallerScope } from "../runtime/callerScope";
 import type { GithubCredentialKeys } from "./githubCredentialHealth";
 import type { GitHubRateLimitError } from "./githubRateLimit";
 
@@ -107,10 +107,16 @@ function startSharedRead<T>(read: () => Promise<T>): { callers: SharedReadCaller
   const callers: SharedReadCallers = { controller: new AbortController(), cancellable: 0, pinned: false, waiting: new Set() };
   return {
     callers,
-    run: () => runInCallerScope(
-      { signal: callers.controller.signal, background: () => [...callers.waiting].every((background) => background()) },
-      () => watchGithubRead(read),
-    ),
+    run: async () => {
+      const watched = await runInCallerScope(
+        { signal: callers.controller.signal, background: () => [...callers.waiting].every((background) => background()) },
+        () => watchGithubRead(read),
+      );
+      // Every caller left mid-read: an inner helper may have turned the abort
+      // into a partial answer (no required checks), which must not be kept.
+      if (callers.controller.signal.aborted) throw callerStoppedWaitingError(callers.controller.signal.reason);
+      return watched;
+    },
   };
 }
 
@@ -176,9 +182,8 @@ export async function joinGithubRead<T>(
       if (callers) leave = joinSharedReadCallers(callers);
       if (callers?.controller.signal.aborted) {
         // Its last caller left and it was cancelled, but it has not unwound
-        // out of the cache yet. If it fails for that, this caller (still
-        // waiting) reads on its own instead of inheriting someone else's
-        // abort; if it finished anyway, its answer is good.
+        // out of the cache yet, so it fails as cancelled: this caller (still
+        // waiting) reads on its own instead of inheriting that abort.
         pending = shared.catch((error: unknown) => {
           if (!isCallerStoppedWaiting(error) || callerSignal()?.aborted) throw error;
           leave();
