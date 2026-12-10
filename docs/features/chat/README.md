@@ -138,8 +138,15 @@ files are listed in the provider docs; renderer chat files in
 - **Interrupt idempotency:** each adapter guards repeat `interrupt()`.
 - **Steer delivery:** `deliverNextQueuedSteer()` runs on every turn-end path;
   rows being dispatched sit in `dispatchingSteerIds` so a completing turn cannot
-  push them. Claude's `pendingSteers` persist (`MAX_PENDING_STEERS`), paths
-  re-resolved within the lane root.
+  push them. Every runtime that drains its own queue (all but OpenCode and
+  Copilot) persists `pendingSteers` (`MAX_PENDING_STEERS`), paths re-resolved
+  within the lane root. Claude's runtime reads them back when it is made; any
+  other chat moves them to its held queue at load, which the next turn start
+  puts back ahead of later messages. A brain shutdown (`forceDisposeAll`)
+  keeps every such queue; closing the chat cancels it. A cancelled message
+  leaves the saved queue too (a teardown that cancels saves once its runtime is
+  gone), and a load skips any entry the transcript already shows as sent or
+  cancelled.
 - **Auto-resume after a brain restart** retries only when its wake message is
   definitely absent and no turn started (60 s settling window).
 
@@ -2156,12 +2163,63 @@ written after, since the notice is the dedupe anchor.
   peer with one `spawn_parent_gone` notice.
 - **Delivery failure:** the outbox retries for 24 h before noting it on the
   child; every completion logs `agent_chat.spawn_completion_routed`.
+- **Through the account queue:** before a DAEX Cloud computer rests, reports
+  for another cloud computer go to the account's queue
+  (`handoffRemoteToCloudQueue`) carrying their give-up time (`wake.giveUpAt`).
+  The receiver takes each wake on its own, so one held for its child's
+  handshake never holds up the rest, and fails it unsent past that time (at
+  most a day after the account took it). The sender keeps it and asks again at
+  each later rest, and while awake at start and hourly
+  (`askAboutHandedOffWakes`; the same message id queues nothing new), for up to
+  7 days from first queue, while the account still keeps the row; one that
+  never arrived is noted on the child and the forwarding copy.
+- **Shared records:** `remote-children.json`, `moved-parent-grants.json` and
+  `external-chats.json` are shared by every brain on the home. Each write
+  merges the file first under a `<file>.lock` (`withSyncFileLock`, strict: a
+  lock it can't take, or a file it can't read, leaves the file as it is and the
+  save reports failure). One that reads but does not parse is kept as
+  `<file>.corrupt-<ms>` and this brain's records are written fresh. A wake no record here accepts reads the first two
+  again; an `external-chats.json` lookup that misses reads it again at most
+  every 5 s, and a deleted copy's route whenever the file changed.
 - **Changing the parent:** `chat.setParent` (`daex chat set-parent <session>
   --parent <chat> [--no-report]`, `--no-parent`), refusing self-parents and
   loops. An agent may move only its own chat, adopt an orphan, or release its
   own child (`actingAgentSessionId`).
 - **Cross-machine moves keep the tree:** the capsule carries the parent and
-  kind; the destination relinks local children of the moved chat.
+  kind; the destination relinks local children of the moved chat, on a move
+  back home too.
+- **Reports follow a moved chat:** reports, scout answers and "awaiting you"
+  notices reaching the old copy go on with the move's token
+  (`forwardToMovedParent`, accepted through the destination's moved-parent
+  grant). A forward counts only once the outbox saved it (`route` with
+  `durable`). The old copy's own notice (`spawnCompletionMovedAway`) never
+  counts as delivered. Deliveries wait while the move is `sending`. A forward
+  that never arrives leaves a warning with the report on the old copy. A
+  queued forward keeps the move's token on its outbox entry. A moved chat's own
+  remote child on its old machine tries its own token when the move's is
+  refused or held.
+  A moved tracked CLI forwards the same way: its capsule carries the token,
+  the destination records the grant, and the report is typed at the CLI's
+  prompt there. Deleting the old copy keeps its forwarding
+  (`rememberDeletedMovedCopy`): its children relink to the moved chat
+  (`remote:<machine>:<chat>`), and the brain passes on reports still headed
+  for the copy. On arrival, chats that reported to the copy the move left
+  relink to the arrived chat. Chats that reported to an earlier copy keep
+  that link: the copy may be live again ("Work here instead"), and when it is
+  not, its forwarding passes their reports on.
+- **Waits and automation steps follow a moved chat:** waits stay on the old
+  machine. One whose chat moved still fires and times out there, and its wake
+  goes on to the moved chat (`passMessageToMovedChat` in
+  `movedChatForwarding.ts`). It travels as a notice (`hostMessageWake`) under
+  `host.<reason>.<id>` with `hostReason` (`chat_wait`, `automation_message`),
+  so the destination labels it and delivers it once. Text longer than the wire
+  keeps is never cut: it stays whole on the old copy with a warning.
+  Every notice dedupes on arrival by the ids on its `hostContinuation`, so a
+  cloud queue replays notices after a restart. A wait target that moved never
+  reads as idle. Waits hold while a move is `sending`. An automation's
+  message step to a moved chat goes on the same way, and one sent while the move
+  is `sending` waits in the outbox until it ends; any other step on a moved
+  chat fails and says so. A message that can't go on is left on the old copy.
 
 #### Mission ownership decides the wake
 
@@ -2180,7 +2238,8 @@ is rejected. An `agentRelay` message reaches the model with one line naming the
 sending agent and chat (`agentRelaySenderNote`, `chat/agentRelayNote.ts`);
 slash commands get no note. The transcript never shows that note: it strips
 the note (`withoutMessageSourceNote`, `shared/messageSourceNote.ts`, only on
-a message whose metadata names another sender: `hasMessageSource`) and
+a message whose metadata names another sender, or one DAEX passed on to a
+moved chat, whose note travels in its text: `hasMessageSource`) and
 names the sender on the message's own row from the metadata instead (see the scouts
 doc, "Handoff rows and who sent a message"). `messageClearsAttentionMarkers(metadata)` is the one
 predicate for whether a send clears attention markers. iOS mirrors the key list

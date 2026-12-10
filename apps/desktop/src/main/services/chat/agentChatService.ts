@@ -34,7 +34,7 @@ import { claudeToolProfileOrNull, noteClaudeCodeInit } from "../ai/claudeCodeIni
 import { waitForClaudeAccountSkillSync } from "../ai/claudeAccountSkillSync";
 import { demoTrackRegistry } from "../demoVideo/demoTrackRegistry";
 import { withImportedTurnBoundaries } from "../../../shared/importedTurnBoundaries";
-import { foreignCallerSessionId, parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
+import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { compareTextInsensitive } from "../../../shared/formatting";
 import {
@@ -243,7 +243,7 @@ import {
 import { createCtoFallbackChainAdopt, type LegacyCtoFallbackPlace } from "./ctoFallbackChainAdopt";
 import { createCtoHistoryReader } from "../cto/ctoHistoryReader";
 import type { BotServiceRegistry } from "../cto/botServices";
-import { createBotAskRelay, foreignMachineSegment, parseBotAskChildSessionId, type BotAskOutcome, type BotAskRelay } from "./botAskRelay";
+import { createBotAskRelay, parseBotAskChildSessionId, type BotAskOutcome, type BotAskRelay } from "./botAskRelay";
 import {
   BOT_ASK_MAX_HOPS,
   BOT_ASK_MAX_TEXT_CHARS,
@@ -342,10 +342,15 @@ import {
   shouldCoalesceCodexCheckIn,
 } from "../../../shared/codexComposerCommands";
 import { readCodexIsBlocking } from "../../../shared/codexRequestUserInput";
-import { redactCommandLine } from "../../../shared/secretRedaction";
+import { oneLineRedacted, redactCommandLine } from "../../../shared/secretRedaction";
 import { codedError } from "../../../shared/codedError";
 import {
+  ChatMoveInFlightError,
+  crossMachineMoveHoldsDelivery,
   crossMachineMoveLock as readCrossMachineMoveLock,
+  crossMachineMoveSending,
+  isChatMoveInFlightError,
+  isHeldForChatMove,
   isMovedAwayChatError,
   MovedAwayChatError,
   type CrossMachineMoveLock,
@@ -523,20 +528,22 @@ import {
 } from "../../../shared/fastModePolicy";
 import type { ChatLaunchArgs } from "../../../shared/types/chatLaunch";
 import { applySteerOrder, moveSteerId, STEER_NO_LONGER_QUEUED_MESSAGE } from "../../../shared/steerOrder";
+import { foldsCase } from "../../../shared/pathCase";
 import { createParentWakeBatcher } from "./parentWakeBatcher";
 import { checkAgentSpawn, createAgentSpawnBurstTracker, isLiveSpawnChild } from "./agentSpawnGuard";
 import { boundChildReport, composeChildWakeText } from "./childReportText";
-import { createChildAncestry, relinkedReportNote, type LiveAncestor } from "./childAncestry";
+import { createChildAncestry, relinkedReportNote, type LiveAncestor, type RelinkTarget } from "./childAncestry";
 import {
   externalChatContext,
   getExternalParentRouter,
-  movedParentWakeToken,
-  rememberExternalChat,
-  rememberForwardedParentWakeToken,
+  movedChatOfDeletedCopy,
+  routePastDeletedCopy,
   spawnDeliveryKey,
   type ExternalParentWake,
   type ExternalWakeDeliveryResult,
+  type ExternalWakeUndeliveredReason,
 } from "./externalChats";
+import { createMovedChatForwarding, notPassedOnNoun } from "./movedChatForwarding";
 import { messageSourceNote } from "./agentRelayNote";
 import { withoutMessageSourceNote } from "../../../shared/messageSourceNote";
 import {
@@ -1345,6 +1352,8 @@ import {
   isSameHandoffRepository,
   type CrossMachineHandoffRecord,
 } from "./crossMachineHandoffDestination";
+import { createCrossMachineCarriedWork, createSettledMovedSteers, validateCrossMachineCarriedWork } from "./crossMachineCarriedWork";
+import type { QueuedSteer, ResolvedAgentChatFileRef } from "./queuedSteer";
 import {
   buildChatContextAttachmentPrompt,
   normalizeChatContextAttachments,
@@ -1683,6 +1692,7 @@ import {
   isDroppedSteerDeliveryState,
   isSettledSteerDeliveryState,
   parseAgentChatTranscript,
+  readSteerQueueStanding,
   steerReachedModel,
   type UserMessageChatEvent,
 } from "../../../shared/chatTranscript";
@@ -3369,7 +3379,11 @@ type PersistedChatState = {
   unprocessedMessageResolutionReceipts?: PersistedUnprocessedMessageResolutionReceipt[];
   /** Persisted "Allow for Session" tool approval overrides (Claude runtime). */
   approvalOverrides?: string[];
-  /** Queued mid-turn steers for the Claude runtime, restored on app restart. */
+  /**
+   * Queued mid-turn steers of a runtime that sends its own queue (all but
+   * OpenCode and Copilot), restored on app restart: Claude's runtime reads
+   * them back, any other chat moves them to `usageLimitHeldSteers` at load.
+   */
   pendingSteers?: PersistedPendingSteer[];
   /** `ManagedChatSession.usageLimitHeldSteers`, for every provider. */
   usageLimitHeldSteers?: PersistedPendingSteer[];
@@ -3954,22 +3968,6 @@ type CodexRuntime = {
   goalBudgetClearRetryAfterByThreadId: Map<string, number>;
   dynamicTools: Map<string, ExecutableTool>;
   dynamicToolSpecs: CodexDynamicToolSpec[];
-};
-
-type QueuedSteer = {
-  steerId: string;
-  uuid: string;
-  text: string;
-  displayText?: string;
-  attachments: AgentChatFileRef[];
-  contextAttachments: AgentChatContextAttachment[];
-  resolvedAttachments: ResolvedAgentChatFileRef[];
-  metadata?: AgentChatEventMetadata | null | undefined;
-  reasoningEffort?: string | null;
-  executionMode?: AgentChatExecutionMode | null;
-  interactionMode?: AgentChatInteractionMode | null;
-  /** `AgentChatSteerArgs.sentByUser`; Claude stamps a person's interrupt with it. */
-  sentByUser?: boolean;
 };
 
 /** The fields a steer's transcript row is built from (`emitSteerUserRow`). */
@@ -7103,11 +7101,20 @@ type ManagedChatSession = {
   /**
    * Queued messages a usage limit holds, kept on the session rather than a
    * runtime: a held runtime would read as busy for the whole reset window,
-   * and a switch away from the limit tears that runtime down. Persisted. The
-   * next turn start puts them back on its runtime's queue, ahead of anything
-   * queued since, so that turn's end sends them.
+   * and a switch away from the limit tears that runtime down. Also a
+   * non-Claude chat's queue restored after a restart (`restoreSavedQueueAtLoad`),
+   * with no limit involved. Persisted. The next turn start puts them back on
+   * its runtime's queue, ahead of anything queued since, so that turn's end
+   * sends them.
    */
   usageLimitHeldSteers?: QueuedSteer[];
+  /**
+   * Held messages taken off `usageLimitHeldSteers` to send on their own whose
+   * send the chat has not taken yet (`sendUsageLimitHeldSteer`). Saved with
+   * the held queue, ahead of it, until it does: a restart in between finds
+   * them queued again instead of losing them.
+   */
+  usageLimitHeldSteersSending?: QueuedSteer[];
   /**
    * One-shot: the next Cursor send may expire a still-active persisted run
    * (SDK `local.force`). Session-scoped rather than runtime-scoped, because the
@@ -7621,11 +7628,6 @@ function effectiveCursorRuntime(
 ): AgentChatRuntime {
   return runtime ?? managed.session.cursorRuntime ?? "local";
 }
-
-type ResolvedAgentChatFileRef = AgentChatFileRef & {
-  _resolvedPath: string;
-  _rootPath: string;
-};
 
 /**
  * Name every attachment in the prompt text, including any that could not be sent
@@ -10331,6 +10333,44 @@ function handoffProviderLabel(provider: AgentChatProvider): string {
   return providerDisplayLabel(provider, String(provider));
 }
 
+/**
+ * `text` with every spelling of the folder `root` this platform reads as that
+ * folder replaced: on Windows either separator (doubled too, as JSON writes
+ * it), and any case where the platform folds case (`foldsCase`). Elsewhere
+ * the root matches as written.
+ */
+function replacePathRootInText(
+  text: string,
+  root: string | null | undefined,
+  replacement: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (!root) return text;
+  const win32 = platform === "win32";
+  if (!win32 && !foldsCase(platform)) return text.split(root).join(replacement);
+  const escape = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const trimmed = win32 ? root.replace(/(?<=.)[\\/]+$/, "") : root;
+  const pattern = win32 ? trimmed.split(/[\\/]+/).map(escape).join("[\\\\/]+") : escape(trimmed);
+  return text.replace(new RegExp(pattern, foldsCase(platform) ? "gi" : "g"), () => replacement);
+}
+
+/**
+ * Text that leaves this machine with a move (a brief, a carried message, a
+ * title): secrets out, the lane's and the project's folders as `<repo>`, and
+ * home as `~`, in any spelling this machine reads as those folders.
+ */
+function portableHandoffText(value: string, roots: { worktreePath: string | null | undefined; projectRoot: string }): string {
+  let next = redactSecrets(value);
+  for (const [root, replacement] of [
+    [roots.worktreePath, "<repo>"],
+    [roots.projectRoot, "<repo>"],
+    [os.homedir(), "~"],
+  ] as const) {
+    next = replacePathRootInText(next, root, replacement);
+  }
+  return next;
+}
+
 // "Cursor cloud agent" is the placeholder ADE stamps on a freshly created cloud agent before
 // Cursor has named it. Treating it as a default keeps it from being adopted as a session title
 // (and from standing ADE's own auto-naming down behind a name that says nothing).
@@ -10444,19 +10484,28 @@ function claimSteerSettlement(managed: ManagedChatSession, steerId: string): boo
   return true;
 }
 
-/** Re-opens a steer for settlement after it has been put back on the queue. */
+/**
+ * Re-opens a steer for settlement after it has been put back on the queue.
+ * Back on the queue, it is no longer cancelled on disk either: a save that
+ * carries the saved queue forward keeps it again.
+ */
 function reopenSteerSettlement(managed: ManagedChatSession, steerId: string): void {
   settledSteerIds.get(managed)?.delete(steerId);
+  const cancelled = cancelledPersistedSteerIds.get(managed);
+  cancelled?.delete(steerId);
+  if (cancelled && !cancelled.size) cancelledPersistedSteerIds.delete(managed);
 }
 
 /**
- * Steers cancelled while the session had no runtime to cancel them on.
+ * Steers cancelled off the saved queue: on a session with no runtime to
+ * cancel them on, or by a runtime's own cancel (`settleCancelledQueuedSteers`),
+ * which may tear the runtime down before anything saves its emptied queue.
  *
  * `persistChatState` carries the previous file's `pendingSteers` forward
- * verbatim whenever the live runtime is not Claude, which includes "there is no
- * runtime". Without this set a cancel on a torn-down session clears the chip and
- * the next Claude runtime hydrates the steer straight back onto the queue, so
- * the cancel reads as a UI glitch and the message is still sent.
+ * verbatim whenever there is no runtime. Without this set a cancel on a
+ * torn-down session clears the chip and the next Claude runtime (or the next
+ * load) puts the steer straight back onto the queue, so the cancel reads as a
+ * UI glitch and the message is still sent.
  */
 const cancelledPersistedSteerIds = new WeakMap<ManagedChatSession, Set<string>>();
 
@@ -25665,8 +25714,11 @@ export function createAgentChatService(args: {
         : {}),
       ...(managed.usageLimitParkedUntil ? { usageLimitParkedUntil: managed.usageLimitParkedUntil } : {}),
       ...(managed.usageLimitResume ? { usageLimitResume: managed.usageLimitResume } : {}),
-      ...(managed.usageLimitHeldSteers?.length
-        ? { usageLimitHeldSteers: managed.usageLimitHeldSteers.map(toPersistedPendingSteer) }
+      ...(managed.usageLimitHeldSteers?.length || managed.usageLimitHeldSteersSending?.length
+        ? {
+          usageLimitHeldSteers: [...(managed.usageLimitHeldSteersSending ?? []), ...(managed.usageLimitHeldSteers ?? [])]
+            .map(toPersistedPendingSteer),
+        }
         : {}),
       ...(managed.claudeRetainedMedia ? { claudeRetainedMedia: managed.claudeRetainedMedia } : {}),
       ...(managed.claudeEnvelopeSpliceClean ? { claudeEnvelopeSpliceClean: true } : {}),
@@ -25855,7 +25907,11 @@ export function createAgentChatService(args: {
       ...(managed.runtime?.kind === "claude" && managed.runtime.approvalOverrides.size > 0
         ? { approvalOverrides: [...managed.runtime.approvalOverrides] }
         : prevPersisted?.approvalOverrides?.length ? { approvalOverrides: prevPersisted.approvalOverrides } : {}),
-      ...(managed.runtime?.kind === "claude"
+      // Every runtime whose turn end sends its own queue saves it, so a
+      // message queued mid-turn outlives a restart. Claude's runtime reads it
+      // back when it is made; any other chat takes it into its held queue at
+      // load (`restoreSavedQueueAtLoad`).
+      ...(managed.runtime && drainsOwnQueue(managed.runtime)
         ? managed.runtime.pendingSteers.length > 0
           ? {
               pendingSteers: managed.runtime.pendingSteers.map(toPersistedPendingSteer),
@@ -28709,8 +28765,8 @@ export function createAgentChatService(args: {
    * reading `accepted` (see `emitSteerUserRow`).
    *
    * That state only lasts while this process awaits the provider, so a crash
-   * in that window leaves the row "Steering…" forever: those providers do not
-   * persist their queue, so nothing in the next process owns the message. Runs
+   * in that window leaves the row "Steering…" forever: unless it is still on
+   * the saved queue, nothing in the next process owns the message. Runs
    * when the session is first loaded into this process, before any runtime of
    * this process could have shown a live `accepted` row. A steer on the
    * restored queue is skipped; it still has an owner. Codex is left alone: its
@@ -29114,8 +29170,24 @@ export function createAgentChatService(args: {
   };
 
   /**
-   * A message the limit held goes out as a send of its own. Its queued row
-   * reads as delivered, the way a turn boundary's delivery marks it.
+   * A held message leaves the held queue to be sent on its own; it stays
+   * saved with that queue (`usageLimitHeldSteersSending`) until the chat took
+   * the send, so saving its removal before the send starts loses nothing.
+   */
+  const beginHeldSteerSend = (managed: ManagedChatSession, steer: QueuedSteer): void => {
+    (managed.usageLimitHeldSteersSending ??= []).push(steer);
+  };
+
+  const endHeldSteerSend = (managed: ManagedChatSession, steer: QueuedSteer): void => {
+    const sending = managed.usageLimitHeldSteersSending?.filter((entry) => entry !== steer);
+    if (sending?.length) managed.usageLimitHeldSteersSending = sending;
+    else delete managed.usageLimitHeldSteersSending;
+  };
+
+  /**
+   * A message the limit held goes out as a send of its own (the caller began
+   * it with `beginHeldSteerSend` before saving it off the held queue). Its
+   * queued row reads as delivered, the way a turn boundary's delivery marks it.
    */
   const sendUsageLimitHeldSteer = async (
     managed: ManagedChatSession,
@@ -29152,6 +29224,7 @@ export function createAgentChatService(args: {
       // Never lost: this one and the rest not yet sent are queued again, in
       // order. Behind a turn that already took the held queue, that turn's
       // queue sends them; otherwise they wait on the session for the next one.
+      endHeldSteerSend(managed, steer);
       reopenSteerSettlement(managed, steer.steerId);
       const runtime = managed.runtime;
       if (runtime && runtimeMidTurn(managed) && !usageLimitHoldsQueue(managed) && drainsOwnQueue(runtime)) {
@@ -29164,6 +29237,9 @@ export function createAgentChatService(args: {
       persistChatState(managed);
       throw error;
     }
+    // The chat took it: it leaves the saved held queue only now.
+    endHeldSteerSend(managed, steer);
+    persistChatState(managed);
   };
 
   /**
@@ -29216,8 +29292,10 @@ export function createAgentChatService(args: {
       while (!managed.closed && managed.runtime === runtime && !usageLimitHoldsQueue(managed)) {
         const steer = managed.usageLimitHeldSteers?.shift();
         if (!steer) return;
+        beginHeldSteerSend(managed, steer);
         persistChatState(managed);
         if (!queuedSteerMayStart(managed, steer)) {
+          endHeldSteerSend(managed, steer);
           finalizeCancelledSteer(managed, steer.steerId, null, { removedSteer: steer });
           continue;
         }
@@ -29260,6 +29338,47 @@ export function createAgentChatService(args: {
         steer: { ...steer },
       });
     }
+  };
+
+  // Held messages a move settled away from a chat whose emptied queue may not
+  // be saved yet (`settleMovedHeldMessages`): a saved queue read back drops
+  // them (`hydratePersistedPendingSteers`). Made before any chat can load.
+  const settledMovedSteers = createSettledMovedSteers({ db: db ?? null, logger });
+
+  /**
+   * A loaded chat's saved queue (`pendingSteers`) on any provider but Claude,
+   * whose runtime reads its own back when it is made. It joins the held
+   * queue behind what was held (held messages always went ahead of the
+   * runtime's queue) and goes out the same way: the next turn start puts it
+   * back on the runtime's queue ahead of anything queued later
+   * (`restoreUsageLimitHeldSteers`), and that turn's end sends it. Saved
+   * under the held queue from then on, never under both. A queue a live
+   * sibling brain runs stays its own. An entry the transcript already
+   * settled (its latest row or notice says it was sent or cancelled) is
+   * dropped: a save that missed that end must not send it again.
+   */
+  const restoreSavedQueueAtLoad = (
+    managed: ManagedChatSession,
+    persisted: PersistedChatState | null,
+    transcriptEvents: readonly AgentChatEventEnvelope[],
+  ): void => {
+    const saved = persisted?.pendingSteers;
+    if (!saved?.length || managed.session.provider === "claude") return;
+    if (!chatRuntimeOwnershipDecision(persisted?.runtimeOwner ?? null).adoptable) return;
+    const held = new Set((managed.usageLimitHeldSteers ?? []).map((steer) => steer.steerId));
+    // A message the transcript says already left the queue is not restored.
+    const standing = readSteerQueueStanding(transcriptEvents.map((envelope) => envelope.event));
+    const joining = hydratePersistedPendingSteers(
+      saved.filter((steer) => !held.has(steer.steerId) && !standing.get(steer.steerId)?.left),
+      managed,
+    );
+    if (joining.length) managed.usageLimitHeldSteers = [...(managed.usageLimitHeldSteers ?? []), ...joining];
+    // The save below carries the old entries forward unless they are tombstoned.
+    for (const steer of saved) forgetPersistedSteer(managed, steer.steerId);
+    if (!persistChatState(managed, { sync: true })) return;
+    const tombstones = cancelledPersistedSteerIds.get(managed);
+    for (const steer of saved) tombstones?.delete(steer.steerId);
+    if (!tombstones?.size) cancelledPersistedSteerIds.delete(managed);
   };
 
   /** How long a switch waits for the user's own send before it starts the chat itself. */
@@ -29323,6 +29442,7 @@ export function createAgentChatService(args: {
     // A new limit came in first: the queue waits for that one.
     if (usageLimitHoldsQueue(managed)) return;
     const first = takeFirstStartableHeldSteer(managed);
+    if (first) beginHeldSteerSend(managed, first);
     persistChatState(managed);
     if (first) {
       // Its turn start puts the rest on the new runtime's queue.
@@ -29642,7 +29762,9 @@ export function createAgentChatService(args: {
     const sessionId = managed.session.id;
     const pending = pendingUsageLimitMoves.get(sessionId);
     if (!pending) return;
-    if (getCrossMachineMoveLock(sessionId, "usage_limit_resume")) {
+    // Moved away, or the move is being sent (its "Continue" would start a turn
+    // in this copy): checked again after the wait, and a failed move runs it.
+    if (chatMoveHoldsDeliveryLogged(sessionId, "usage_limit_resume")) {
       if (pending.fallbackTimer) clearTimeout(pending.fallbackTimer);
       pending.fallbackTimer = setTimeout(() => runPendingUsageLimitMove(managed), USAGE_LIMIT_MOVE_WAIT_MS);
       pending.fallbackTimer.unref?.();
@@ -29788,20 +29910,27 @@ export function createAgentChatService(args: {
     to.usageLimitHeldSteers = [...(to.usageLimitHeldSteers ?? []), ...moved];
     persistChatState(from);
     persistChatState(to);
-    // The continuation turn usually still runs: its queue sends them after
-    // it. When it already ended, the first goes now and its turn takes the rest.
+    sendArrivedHeldSteers(to, "usage_limit_account_handoff");
+    return moved.length;
+  };
+
+  /**
+   * Held messages that just joined a chat that continues the work. Its
+   * continuation turn usually still runs: its queue sends them after it.
+   * When it already ended, the first goes now and its turn takes the rest.
+   */
+  const sendArrivedHeldSteers = (to: ManagedChatSession, reason: string): void => {
     if (to.turnAcceptedAt || runtimeMidTurn(to) || to.session.status === "active") {
       restoreUsageLimitHeldSteers(to);
-    } else {
-      void kickUsageLimitRelease(to, null).catch((error) => {
-        logger.warn("agent_chat.usage_limit_release_failed", {
-          sessionId: to.session.id,
-          reason: "usage_limit_account_handoff",
-          error: getErrorMessage(error),
-        });
-      });
+      return;
     }
-    return moved.length;
+    void kickUsageLimitRelease(to, null).catch((error) => {
+      logger.warn("agent_chat.usage_limit_release_failed", {
+        sessionId: to.session.id,
+        reason,
+        error: getErrorMessage(error),
+      });
+    });
   };
 
   /**
@@ -36494,6 +36623,10 @@ export function createAgentChatService(args: {
       }
       return;
     }
+    // Read before any branch below cancels a queue (each cancel tombstones
+    // its steers), so the save at the end knows what this teardown cancelled.
+    const tornDown = managed.runtime;
+    const tombstonedBefore = new Set(cancelledPersistedSteerIds.get(managed) ?? []);
 
     const preserveProviderResumeState =
       (managed.runtime.kind === "claude" || managed.runtime.kind === "cursor" || managed.runtime.kind === "pi" || managed.runtime.kind === "copilot"
@@ -36779,7 +36912,9 @@ export function createAgentChatService(args: {
     if (managed.runtime?.kind === "pi") {
       const rt = managed.runtime;
       rt.interrupted = true;
-      cancelQueuedSteers(managed, rt, "interrupted");
+      // A shutdown keeps the queue, as Claude's, Cursor's and Droid's do: it
+      // is saved below, and goes out after the next turn once DAEX is back.
+      if (openCodeReason !== "shutdown") cancelQueuedSteers(managed, rt, "interrupted");
       settleOpenCards(managed, { reason: "teardown", runtime: rt });
       if (preserveProviderResumeState) persistChatState(managed);
       if (isPiSdkPooledAlive(rt.sdk)) {
@@ -36810,7 +36945,8 @@ export function createAgentChatService(args: {
           waiting: !rt.busy && options?.backgroundLossTurnImminent !== true,
         });
       }
-      cancelQueuedSteers(managed, rt, "interrupted");
+      // A shutdown keeps the queue (saved below), as Pi's does.
+      if (openCodeReason !== "shutdown") cancelQueuedSteers(managed, rt, "interrupted");
       settleOpenCards(managed, { reason: "teardown", runtime: rt });
       // Persist before detaching: the ACP session id is this chat's only handle
       // on the conversation, and a preserved teardown must not lose it.
@@ -36829,7 +36965,8 @@ export function createAgentChatService(args: {
     if (managed.runtime?.kind === "muse") {
       const rt = managed.runtime;
       rt.interrupted = true;
-      cancelQueuedSteers(managed, rt, "interrupted");
+      // A shutdown keeps the queue (saved below), as Pi's does.
+      if (openCodeReason !== "shutdown") cancelQueuedSteers(managed, rt, "interrupted");
       settleOpenCards(managed, { reason: "teardown", runtime: rt });
       // Persist before closing: the Muse session id is this chat's only handle
       // on the conversation, and a preserved teardown must not lose it.
@@ -36844,6 +36981,24 @@ export function createAgentChatService(args: {
         });
       });
       managed.runtime = null;
+    }
+    // A saved queue this teardown cancelled leaves the file now. The last
+    // save ran while the runtime still held it, and a closing chat may never
+    // save again, so the next load (or the next Claude runtime) would send
+    // it. Saved with the runtime gone and before the invalidation below, so
+    // the save carries the file forward (pointers and all) without the
+    // cancelled steers. Claude's branch saves right after its own cancel;
+    // OpenCode's and Copilot's queues are never saved.
+    const cancelledHere = [...(cancelledPersistedSteerIds.get(managed) ?? [])].filter((id) => !tombstonedBefore.has(id));
+    if (
+      cancelledHere.length
+      && drainsOwnQueue(tornDown)
+      && tornDown.kind !== "claude"
+      && persistChatState(managed, { sync: true })
+    ) {
+      const tombstones = cancelledPersistedSteerIds.get(managed);
+      for (const id of cancelledHere) tombstones?.delete(id);
+      if (tombstones && !tombstones.size) cancelledPersistedSteerIds.delete(managed);
     }
     managed.runtimeInvalidated = !preserveProviderResumeState;
     if (managed.runtimeInvalidated) restageIfThreadDropped();
@@ -37353,6 +37508,7 @@ export function createAgentChatService(args: {
     if (heldAtLoad.length) managed.usageLimitHeldSteers = heldAtLoad;
     managed.announcedModelKey = sessionModelKey(managed.session);
     managedSessions.set(sessionId, managed);
+    restoreSavedQueueAtLoad(managed, persisted, transcriptHydration.transcriptEvents);
     if (fastModeClampedOnLoad) persistChatState(managed);
     // Deferred until the scheduler has read its durable rows back: before that,
     // "no armed row" is indistinguishable from "not loaded yet", and healing on
@@ -52458,15 +52614,15 @@ export function createAgentChatService(args: {
         if (options.changesOnly && previous.has(processId)) continue;
         emitCodexBackgroundTaskUpdate(managed, processId, "running", terminal);
       }
-      const endedHeld: Array<{ processId: string; command: string }> = [];
+      const endedHeld: HeldCodexCompletion[] = [];
       for (const [processId, terminal] of previous) {
         if (next.has(processId)) continue;
         emitCodexBackgroundTaskUpdate(managed, processId, "stopped", terminal);
         if (heldCodexTerminals.get(managed.session.id)?.delete(processId)) {
-          endedHeld.push({ processId, command: terminal.command });
+          endedHeld.push({ id: processId, line: heldCompletionLine(terminal.command) });
         }
       }
-      if (endedHeld.length > 0) wakeForEndedHeldWork(managed.session.id, endedHeld.map((entry) => entry.command));
+      if (endedHeld.length > 0) wakeForEndedHeldWork(managed.session.id, endedHeld);
     } catch (error) {
       logger.warn("codex.background_terminals.list_failed", {
         sessionId: managed.session.id,
@@ -52482,35 +52638,106 @@ export function createAgentChatService(args: {
   // agent themselves when such a job finishes; Codex does not, so for Codex ADE
   // watches the terminals the agent holds and wakes it when one is gone.
   const heldCodexTerminals = new Map<string, Set<string>>();
-  const pendingHeldCodexTerminalCompletions = new Map<string, Set<string>>();
+  /** One finished command a wake owes: `id` is its terminal's process id, `line` what the wake shows (`heldCompletionLine`). */
+  type HeldCodexCompletion = { id: string; line: string };
+  /** Per chat, the finished commands a wake owes: process id to line, oldest first. */
+  const pendingHeldCodexTerminalCompletions = new Map<string, Map<string, string>>();
   let heldCodexTerminalTimer: ReturnType<typeof setInterval> | null = null;
-
-  const retainHeldCodexCompletion = (sessionId: string, commands: string[]): void => {
-    const pending = pendingHeldCodexTerminalCompletions.get(sessionId) ?? new Set<string>();
-    for (const command of commands) pending.add(command);
-    pendingHeldCodexTerminalCompletions.set(sessionId, pending);
+  /** Starts the 15 s poll of held terminals and held completions, once. */
+  const ensureHeldCodexPoll = (): void => {
+    if (heldCodexTerminalTimer || serviceDisposed) return;
+    heldCodexTerminalTimer = setInterval(pollHeldCodexTerminals, 15_000);
+    heldCodexTerminalTimer.unref?.();
   };
 
-  function wakeForEndedHeldWork(sessionId: string, commands: string[]): void {
-    if (getCrossMachineMoveLock(sessionId, "held_completion")) {
-      retainHeldCodexCompletion(sessionId, commands);
+  // Completions held for a chat that continues on another machine are kept in
+  // the project's kv store: after a restart, "Work here instead" still tells
+  // the agent its commands finished. Each is saved by its process id, so two
+  // commands whose lines read the same stay two.
+  const HELD_CODEX_COMPLETIONS_KV_KEY = "agent-chat:held-codex-completions:v1";
+  /** The most finished commands one chat keeps for its wake: the newest, in memory, on disk and after a restart alike. */
+  const HELD_CODEX_COMPLETIONS_PER_CHAT_MAX = 50;
+  const saveHeldCodexCompletions = (): void => {
+    if (!db?.setJson) return;
+    try {
+      db.setJson(
+        HELD_CODEX_COMPLETIONS_KV_KEY,
+        Object.fromEntries([...pendingHeldCodexTerminalCompletions].map(([sessionId, completions]) => [
+          sessionId,
+          [...completions].map(([id, line]): HeldCodexCompletion => ({ id, line })),
+        ])),
+      );
+    } catch (error) {
+      logger.warn("agent_chat.held_background_save_failed", { error: getErrorMessage(error) });
+    }
+  };
+
+  /**
+   * A finished command as its wake shows it, and as it is kept: one line,
+   * secrets out. Formatted once, when the command ends: a second pass can
+   * change a line (a quoted secret that spanned lines is only found once
+   * flattened), so a kept line would no longer match itself.
+   */
+  const heldCompletionLine = (command: string): string => oneLineRedacted(command, 200);
+  /**
+   * Keeps finished commands for a wake the chat can't take yet: each by its
+   * process id, with only the line the wake shows, since it is saved to disk.
+   * They stay saved until a wake that names them is accepted. Past the limit
+   * the oldest go.
+   */
+  const retainHeldCodexCompletion = (sessionId: string, completions: readonly HeldCodexCompletion[]): void => {
+    const pending = pendingHeldCodexTerminalCompletions.get(sessionId) ?? new Map<string, string>();
+    for (const { id, line } of completions) pending.set(id, line);
+    evictOldestEntries(pending, HELD_CODEX_COMPLETIONS_PER_CHAT_MAX);
+    pendingHeldCodexTerminalCompletions.set(sessionId, pending);
+    saveHeldCodexCompletions();
+    // The poll delivers it once the chat can take it. A refusal can come back
+    // after the poll that sent it stopped its timer, so start it again.
+    ensureHeldCodexPoll();
+  };
+  /** Held-completion wakes being sent now, per chat: the poll does not send one twice. */
+  const heldCodexWakesInFlight = new Map<string, number>();
+  /** Only the ids a wake named: a command that ended while it was sent stays owed. */
+  const forgetHeldCodexCompletions = (sessionId: string, completions: readonly HeldCodexCompletion[]): void => {
+    const pending = pendingHeldCodexTerminalCompletions.get(sessionId);
+    if (!pending) return;
+    for (const { id } of completions) pending.delete(id);
+    if (!pending.size) pendingHeldCodexTerminalCompletions.delete(sessionId);
+    saveHeldCodexCompletions();
+  };
+
+  function wakeForEndedHeldWork(sessionId: string, completions: readonly HeldCodexCompletion[]): void {
+    if (chatMoveHoldsDeliveryLogged(sessionId, "held_completion")) {
+      retainHeldCodexCompletion(sessionId, completions);
       return;
     }
-    const list = commands.map((command) => `- ${command.replace(/\s+/g, " ").slice(0, 200)}`).join("\n");
+    const lines = completions.map((completion) => completion.line);
+    heldCodexWakesInFlight.set(sessionId, (heldCodexWakesInFlight.get(sessionId) ?? 0) + 1);
     void messageSession({
       sessionId,
       kind: "wake",
-      text: `${commands.length === 1 ? "A background command you were waiting on has finished" : "Background commands you were waiting on have finished"}:\n${list}\nCheck its output and carry on.`,
+      text: `${lines.length === 1 ? "A background command you were waiting on has finished" : "Background commands you were waiting on have finished"}:\n${lines.map((line) => `- ${line}`).join("\n")}\nCheck its output and carry on.`,
       metadata: { hostContinuation: { reason: "background_work_ended" } },
-    }).catch((error) => {
-      if (isMovedAwayChatError(error)) {
-        retainHeldCodexCompletion(sessionId, commands);
+    }).then(() => {
+      // Accepted: what it named is no longer owed. A restart before this
+      // point sends the wake again rather than losing it.
+      forgetHeldCodexCompletions(sessionId, completions);
+    }, (error: unknown) => {
+      if (isHeldForChatMove(error)) {
+        retainHeldCodexCompletion(sessionId, completions);
         return;
       }
       logger.warn("agent_chat.held_background_wake_failed", {
         sessionId,
         error: error instanceof Error ? error.message : String(error),
       });
+      // Not a move: the chat can't take it at all (deleted, closed). Dropped,
+      // as before it was saved.
+      forgetHeldCodexCompletions(sessionId, completions);
+    }).finally(() => {
+      const left = (heldCodexWakesInFlight.get(sessionId) ?? 1) - 1;
+      if (left > 0) heldCodexWakesInFlight.set(sessionId, left);
+      else heldCodexWakesInFlight.delete(sessionId);
     });
   }
 
@@ -52526,9 +52753,9 @@ export function createAgentChatService(args: {
       } else {
         void refreshCodexBackgroundTerminals(managed, runtime, { changesOnly: true });
       }
-      if (pending?.size && !getCrossMachineMoveLock(sessionId, "held_completion")) {
-        pendingHeldCodexTerminalCompletions.delete(sessionId);
-        wakeForEndedHeldWork(sessionId, [...pending]);
+      // Kept saved until the wake is accepted (`wakeForEndedHeldWork`).
+      if (pending?.size && !heldCodexWakesInFlight.has(sessionId) && !chatMoveHoldsDeliveryLogged(sessionId, "held_completion")) {
+        wakeForEndedHeldWork(sessionId, [...pending].map(([id, line]) => ({ id, line })));
       }
     }
     if (heldCodexTerminals.size === 0 && pendingHeldCodexTerminalCompletions.size === 0 && heldCodexTerminalTimer) {
@@ -52536,6 +52763,28 @@ export function createAgentChatService(args: {
       heldCodexTerminalTimer = null;
     }
   };
+  if (db?.getJson) {
+    try {
+      const stored = db.getJson<Record<string, unknown>>(HELD_CODEX_COMPLETIONS_KV_KEY);
+      for (const [sessionId, entries] of Object.entries(stored && typeof stored === "object" ? stored : {})) {
+        const list = (Array.isArray(entries) ? entries : []).flatMap((entry: unknown): HeldCodexCompletion[] => {
+          // An older save kept bare lines: each line stands as its own id.
+          if (typeof entry === "string") return [{ id: entry, line: entry }];
+          const record = entry && typeof entry === "object" ? entry as Partial<Record<keyof HeldCodexCompletion, unknown>> : null;
+          return typeof record?.id === "string" && typeof record.line === "string" ? [{ id: record.id, line: record.line }] : [];
+        });
+        if (list.length) {
+          pendingHeldCodexTerminalCompletions.set(
+            sessionId,
+            new Map(list.slice(-HELD_CODEX_COMPLETIONS_PER_CHAT_MAX).map(({ id, line }): [string, string] => [id, line])),
+          );
+        }
+      }
+      if (pendingHeldCodexTerminalCompletions.size) ensureHeldCodexPoll();
+    } catch (error) {
+      logger.warn("agent_chat.held_background_load_failed", { error: getErrorMessage(error) });
+    }
+  }
 
   const holdBackgroundWork = async ({
     sessionId,
@@ -52567,10 +52816,7 @@ export function createAgentChatService(args: {
     const held = heldCodexTerminals.get(sessionId) ?? new Set<string>();
     for (const id of wanted) held.add(id);
     heldCodexTerminals.set(sessionId, held);
-    if (!heldCodexTerminalTimer) {
-      heldCodexTerminalTimer = setInterval(pollHeldCodexTerminals, 15_000);
-      heldCodexTerminalTimer.unref?.();
-    }
+    ensureHeldCodexPoll();
     return {
       held: wanted,
       nativeWake: false,
@@ -58227,6 +58473,11 @@ export function createAgentChatService(args: {
     const message = cancelReasons[reason];
 
     for (const steer of cancelled) {
+      // Off the saved queue too. A save with no runtime carries the last
+      // file's queue forward, and that file can still hold it (a teardown
+      // that cancels does not save while the runtime is attached), so a
+      // restart or the next Claude runtime would send it.
+      forgetPersistedSteer(managed, steer.steerId);
       if (!claimSteerSettlement(managed, steer.steerId)) continue;
       settleCancelledSteerRow(managed, steer);
       emitChatEvent(managed, {
@@ -59377,8 +59628,11 @@ export function createAgentChatService(args: {
     managed: ManagedChatSession,
   ): QueuedSteer[] => {
     if (!rows?.length) return [];
+    // Moved to another machine already, though the save that dropped them failed.
+    const movedAway = settledMovedSteers.read(managed.session.id);
     const out: QueuedSteer[] = [];
     for (const entry of rows) {
+      if (movedAway.has(entry.steerId)) continue;
       const text = entry.text;
       const attachments: AgentChatFileRef[] = Array.isArray(entry.attachments)
         ? entry.attachments.filter((a): a is AgentChatFileRef =>
@@ -60280,9 +60534,35 @@ export function createAgentChatService(args: {
    * Point a child whose parent is gone for good at its nearest live ancestor
    * (or the project's CTO), so this report and every later one go there. The
    * child stays a subagent and gets one quiet line saying where its reports
-   * go now. Null when nothing takes them.
+   * go now. Null when nothing takes them. `movedChat`: the gone parent was the
+   * old copy of a chat that moved to another machine, and the child reports
+   * to that chat there, its own parent still (no "is gone" note).
    */
-  const relinkToLiveAncestor = (child: ManagedChatSession, goneParentSessionId: string): LiveAncestor | null => {
+  const relinkToLiveAncestor = (
+    child: ManagedChatSession,
+    goneParentSessionId: string,
+  ): RelinkTarget | null => {
+    const moved = getExternalParentRouter() ? movedChatOfDeletedCopy(goneParentSessionId) : null;
+    if (moved && moved.movedChatId !== child.session.id) {
+      child.session.orchestrationParentSessionId = moved.movedChatId;
+      persistChatState(child);
+      emitSpawnKindMeta(child, { withParent: true });
+      // No `openSessionId`: the chat is on another machine, and a relink line
+      // without one adds no "is gone" note to the next report.
+      emitChatEvent(child, {
+        type: "system_notice",
+        noticeKind: "info",
+        status: "spawn_parent_relinked",
+        message: `The chat that started this one continues on ${moved.machineName?.trim() || "another machine"}. It reports there now.`,
+      });
+      logger.info("agent_chat.spawn_parent_relinked", {
+        childSessionId: child.session.id,
+        previousParentSessionId: goneParentSessionId,
+        parentSessionId: moved.movedChatId,
+        movedChat: true,
+      });
+      return { sessionId: moved.movedChatId, goneTitle: "", movedChat: true };
+    }
     relinkingChild = { childSessionId: child.session.id, goneParentSessionId };
     let ancestor: LiveAncestor | null;
     try {
@@ -60548,6 +60828,10 @@ export function createAgentChatService(args: {
     notifyParentOfCliChildSpawn: (terminalSessionId, options) => {
       notifyParentOfCliChildSpawn(terminalSessionId, options);
     },
+    assertNotHeldForMove: (sessionId) => {
+      assertChatNotMovedAway(sessionId, "subagent_report");
+      assertChatNotMovingAway(sessionId, "subagent_report");
+    },
     isDisposed: () => serviceDisposed,
   });
 
@@ -60646,6 +60930,11 @@ export function createAgentChatService(args: {
     },
     deliverWake: async (parentSessionId, text, lead) => {
       if (!parentChatStillExists(parentSessionId) && isTrackedAgentCliSession(parentSessionId)) {
+        // Moved away while the wake was held: each child's delivery passes
+        // its own report on (`deliverChildCompletionToParent`). Being sent:
+        // typing it would start the CLI the move stopped, so it is held.
+        assertChatNotMovedAway(parentSessionId, "subagent_report");
+        assertChatNotMovingAway(parentSessionId, "subagent_report");
         await wakeAgentCliParent(parentSessionId, text);
         return;
       }
@@ -61076,6 +61365,42 @@ export function createAgentChatService(args: {
   };
 
   /**
+   * A chat's events still in the live ring, then (for a check the ring alone
+   * may miss) its transcript tail, read off the main thread: the rows a
+   * delivery writes, and its retries seconds or minutes later look for, sit
+   * there. Null when the transcript could not be read (logged as `logEvent`).
+   */
+  const chatRingEnvelopes = (sessionId: string): AgentChatEventEnvelope[] =>
+    (eventHistoryBySession.get(sessionId) ?? []).filter((entry) => entry.sessionId === sessionId);
+  const readChatTranscriptTail = async (sessionId: string, logEvent: string): Promise<AgentChatEventEnvelope[] | null> => {
+    const read = await readTranscriptEnvelopesForSessionIdAsync(sessionId).catch((error: unknown) => {
+      logger.warn(logEvent, { sessionId, error: getErrorMessage(error) });
+      return null;
+    });
+    return read ? read.envelopes.filter((entry) => entry.sessionId === sessionId) : null;
+  };
+
+  // Passing things on to a chat that moved to another machine, from the copy
+  // it left here (`movedChatForwarding.ts`).
+  const {
+    forwardToMovedParent,
+    noteNotPassedOn,
+    passMessageToMovedChat,
+    keepForwardingForDeletedMovedCopy,
+  } = createMovedChatForwarding({
+    projectRoot,
+    logger,
+    moveLock: (sessionId, path) => getCrossMachineMoveLock(sessionId, path),
+    readMoveLock: (sessionId) => chatMoveLock(sessionId),
+    moveSending: (sessionId) => chatMoveSending(sessionId),
+    emitWarning: (sessionId, message, detail) => {
+      const managed = tryManagedSession(sessionId);
+      if (!managed || managed.deleted) return;
+      emitChatEvent(managed, { type: "system_notice", noticeKind: "warning", message, ...(detail ? { detail } : {}) });
+    },
+  });
+
+  /**
    * Route one child completion into its parent: the `subagent_result` that
    * closes the parent's card, then a wake (subagent), nothing more for a chat
    * that does not report back (`peer`), or the one-line CTO report. Shared by chat children (per finished turn) and
@@ -61097,6 +61422,36 @@ export function createAgentChatService(args: {
     const deliveryKey = spawnDeliveryKey(parentSessionId, childSessionId, childTurnId);
     if (spawnCompletionDeliveriesInFlight.has(deliveryKey)) return;
     const parentShouldWake = spawnKind === "subagent" && delivery.routeQuietly !== true;
+    // This turn's report as the outbox and a forward to a moved parent carry it.
+    const parentWake: ExternalParentWake = {
+      parentSessionId,
+      childSessionId,
+      childTitle,
+      childProvider: delivery.childProvider,
+      spawnKind,
+      resultStatus,
+      summary,
+      spawnCompletion,
+      wakeText: delivery.wakeText,
+      childProjectRoot: projectRoot,
+      ...(delivery.routeQuietly ? { routeQuietly: true } : {}),
+      ...(delivery.ctoPrNumber != null ? { ctoPrNumber: delivery.ctoPrNumber } : {}),
+    };
+    // The parent's move is being sent, so nothing is written into this copy.
+    // A caller with its own retry (`onHeldForMove`: the outbox) is told so.
+    // Any other (a tracked CLI child's report keeps no retry) is handed to
+    // the outbox, which holds it while the move runs, passes it on once the
+    // chat moved, and delivers it here if the move failed. False: no outbox,
+    // and the caller's own failure path runs.
+    const holdForMovingParent = (): boolean => {
+      if (delivery.onHeldForMove) {
+        delivery.onHeldForMove();
+        return true;
+      }
+      const queued = getExternalParentRouter()?.queueLocal?.(parentWake) === true;
+      if (queued) delivery.onDelivered?.();
+      return queued;
+    };
 
     // A tracked agent CLI parent has no transcript: no card to close and no
     // quiet line to leave. A subagent's finished turn is typed at its prompt
@@ -61115,6 +61470,33 @@ export function createAgentChatService(args: {
         delivery.onDelivered?.();
         return;
       }
+      // The CLI continues on another machine: typed here it would be refused
+      // ("continues on …"), so the report goes on there and is typed at its
+      // prompt (`forwardToMovedParent`), as for a moved chat. Not saved, or
+      // with no forwarding token: failed, which the child hears about.
+      const reportToMovedCli = (lock: CrossMachineMoveLock): void => {
+        const forwarded = forwardToMovedParent(parentSessionId, lock, parentWake);
+        logger.info("agent_chat.spawn_completion_routed", {
+          childSessionId,
+          parentSessionId,
+          childTurnId,
+          spawnKind,
+          status: resultStatus,
+          routedTo: `moved_cli_${forwarded}`,
+        });
+        if (forwarded === "forwarded") {
+          delivery.onDelivered?.();
+          return;
+        }
+        delivery.onDeliveryFailed(new Error(forwarded === "unsaved"
+          ? "The report to the moved CLI could not be saved."
+          : `This CLI continues on ${lock.targetMachineName}, and ${BRAND.NAME} couldn't pass the report on there.`));
+      };
+      const cliMoveLock = getCrossMachineMoveLock(parentSessionId, "subagent_report");
+      if (cliMoveLock) {
+        reportToMovedCli(cliMoveLock);
+        return;
+      }
       spawnCompletionDeliveriesInFlight.add(deliveryKey);
       void parentWakes.wake(parentSessionId, childSessionId, delivery.wakeText, spawnCompletion)
         .then(() => {
@@ -61129,6 +61511,15 @@ export function createAgentChatService(args: {
           delivery.onDelivered?.();
         })
         .catch((error: unknown) => {
+          // The CLI moved while the wake waited for its prompt.
+          const movedLock = getCrossMachineMoveLock(parentSessionId, "subagent_report");
+          if (movedLock) {
+            reportToMovedCli(movedLock);
+            return;
+          }
+          // Its move is being sent: held (`holdForMovingParent`), and passed
+          // on once it moved, or typed here if the move failed.
+          if (isChatMoveInFlightError(error) && holdForMovingParent()) return;
           logger.warn("agent_chat.spawn_completion_delivery_failed", {
             childSessionId,
             childTurnId,
@@ -61152,18 +61543,26 @@ export function createAgentChatService(args: {
     // transcript runs to many MB: a whole synchronous read and parse here froze
     // the brain, ADE-BRAIN-9K). The rows sought are written by this delivery
     // and its retries seconds apart, so they sit in the tail.
-    const parentDeliveryState = async (parent: ManagedChatSession): Promise<{ completion: boolean; ctoWake: boolean }> => {
-      const scan = (envelopes: readonly AgentChatEventEnvelope[]): { completion: boolean; ctoWake: boolean } => {
+    // `movedAwayNotice`: a completion row this copy wrote while the chat
+    // continued on another machine. It is kept apart from `completion`: the
+    // report went on to that machine, so after the chat comes back here the
+    // same report arriving again still wakes it.
+    type ParentDeliveryState = { completion: boolean; ctoWake: boolean; movedAwayNotice: boolean };
+    const parentDeliveryState = async (parent: ManagedChatSession): Promise<ParentDeliveryState> => {
+      const scan = (envelopes: readonly AgentChatEventEnvelope[]): ParentDeliveryState => {
         let completion = false;
         let ctoWake = false;
+        let movedAwayNotice = false;
         for (const envelope of envelopes) {
           const event = envelope.event;
-          const found = event.type === "user_message"
-            ? event.metadata?.spawnCompletion
-            : event.type === "system_notice"
-              ? (event.detail as { spawnCompletion?: AgentChatSpawnCompletion } | undefined)?.spawnCompletion
-              : undefined;
-          if (found?.childSessionId === childSessionId && found.childTurnId === childTurnId) completion = true;
+          const noticeDetail = event.type === "system_notice" && event.detail && typeof event.detail === "object"
+            ? event.detail
+            : undefined;
+          const found = event.type === "user_message" ? event.metadata?.spawnCompletion : noticeDetail?.spawnCompletion;
+          if (found?.childSessionId === childSessionId && found.childTurnId === childTurnId) {
+            if (noticeDetail?.spawnCompletionMovedAway === true) movedAwayNotice = true;
+            else completion = true;
+          }
           const continuation = event.type === "user_message" ? event.metadata?.hostContinuation : undefined;
           if (
             continuation?.reason === "cto_child_report"
@@ -61172,21 +61571,19 @@ export function createAgentChatService(args: {
           ) ctoWake = true;
           if (completion) break;
         }
-        return { completion, ctoWake };
+        return { completion, ctoWake, movedAwayNotice };
       };
-      const buffered = (eventHistoryBySession.get(parent.session.id) ?? []).filter((entry) => entry.sessionId === parent.session.id);
-      const found = scan(buffered);
+      const found = scan(chatRingEnvelopes(parent.session.id));
       if (found.completion) return found;
-      const read = await readTranscriptEnvelopesForSessionIdAsync(parent.session.id).catch((error: unknown) => {
-        logger.warn("agent_chat.parent_delivery_read_failed", { parentSessionId: parent.session.id, error: getErrorMessage(error) });
-        return null;
-      });
-      if (!read) return found;
-      const fromFile = scan(read.envelopes.filter((entry) => entry.sessionId === parent.session.id));
-      return { completion: found.completion || fromFile.completion, ctoWake: found.ctoWake || fromFile.ctoWake };
+      const tail = await readChatTranscriptTail(parent.session.id, "agent_chat.parent_delivery_read_failed");
+      if (!tail) return found;
+      const fromFile = scan(tail);
+      return {
+        completion: found.completion || fromFile.completion,
+        ctoWake: found.ctoWake || fromFile.ctoWake,
+        movedAwayNotice: found.movedAwayNotice || fromFile.movedAwayNotice,
+      };
     };
-    const parentAlreadyHasCompletion = async (parent: ManagedChatSession): Promise<boolean> =>
-      (await parentDeliveryState(parent)).completion;
 
     const emitSubagentResultCard = (parent: ManagedChatSession): void => {
       if (spawnResultCardsPosted.has(deliveryKey)) return;
@@ -61206,87 +61603,46 @@ export function createAgentChatService(args: {
       markSpawnResultCardPosted(deliveryKey);
     };
 
-    // The parent continues on another machine: close its inline card (when it
-    // was a spawned child), leave a completion notice for subagents, and wake
-    // nothing here.
-    const noteCompletionOnMovedAwayParent = (parent: ManagedChatSession, isBotAsk: boolean): void => {
-      if (!isBotAsk) emitSubagentResultCard(parent);
-      if (!isBotAsk && spawnKind !== "peer") {
+    // The parent continues on another machine. A report that wakes goes on
+    // there first; only then does the old copy here get its card closed (when
+    // it was a spawned child) and a completion notice, marked as this copy's
+    // (`spawnCompletionMovedAway`) so it never stands in for the report having
+    // reached the chat. A scout's answer has no card here, and gets a notice
+    // only when it could not be passed on, so the answer still reaches
+    // somewhere a person can read it. `noted`: an earlier try already wrote
+    // the notice (a retry forwards again; the destination dedupes). False:
+    // the forward could not be saved, nothing was written, and the caller
+    // tries again.
+    const reportToMovedAwayParent = (parent: ManagedChatSession, lock: CrossMachineMoveLock, noted: boolean): boolean => {
+      const isBotAsk = Boolean(parseBotAskChildSessionId(childSessionId));
+      const forwarded = parentShouldWake ? forwardToMovedParent(parentSessionId, lock, parentWake) : "not_forwardable";
+      if (forwarded === "unsaved") return false;
+      if (isBotAsk) {
+        if (forwarded === "not_forwardable" && !noted) {
+          noteNotPassedOn(parent.session.id, {
+            text: delivery.wakeText,
+            noun: notPassedOnNoun(parentWake),
+            machineName: lock.targetMachineName,
+            reason: "not_forwardable",
+            detail: { spawnCompletion, spawnCompletionMovedAway: true },
+          });
+        }
+        return true;
+      }
+      emitSubagentResultCard(parent);
+      if (spawnKind !== "peer" && !noted) {
         emitChatEvent(parent, {
           type: "system_notice",
           noticeKind: resultStatus === "failed" ? "warning" : "info",
           status: "spawn_completed",
           message: spawnCompletedNoticeMessage(childTitle),
-          detail: { spawnCompletion },
+          detail: { spawnCompletion, spawnCompletionMovedAway: true },
         });
       }
+      return true;
     };
-
-    // Forward a waking subagent completion to the parent's new machine/session
-    // when the move carried a verified destination wake token. Falls back to
-    // the quiet notice on the old copy alone when no wake token or router is
-    // available (older destination build, pre-upgrade move, or no brain router).
-    const forwardCompletionToMovedParent = (
-      lock: CrossMachineMoveLock,
-      isBotAsk: boolean,
-    ): void => {
-      if (!parentShouldWake || isBotAsk) return;
-      const targetMachineKey = lock.targetMachineKey?.trim() || "";
-      const targetSessionId = lock.targetSessionId?.trim() || "";
-      if (!targetMachineKey || !targetSessionId || targetSessionId === "unknown") {
-        logger.info("agent_chat.moved_parent_forward_skipped", {
-          parentSessionId,
-          childSessionId,
-          childTurnId,
-          reason: "missing_target",
-        });
-        return;
-      }
-      const wakeToken = movedParentWakeToken(parentSessionId, targetSessionId);
-      const router = getExternalParentRouter();
-      if (!wakeToken || !router) {
-        logger.info("agent_chat.moved_parent_forward_skipped", {
-          parentSessionId,
-          childSessionId,
-          childTurnId,
-          targetMachineKey,
-          targetSessionId,
-          reason: !wakeToken ? "missing_wake_token" : "no_router",
-        });
-        return;
-      }
-      const foreignTargetParentId = foreignCallerSessionId(foreignMachineSegment(targetMachineKey), targetSessionId);
-      if (!foreignTargetParentId) return;
-      rememberExternalChat(foreignTargetParentId, {
-        scope: null,
-        machineKey: targetMachineKey,
-        machineName: lock.targetMachineName,
-        permissionLevel: null,
-      });
-      rememberForwardedParentWakeToken(foreignTargetParentId, wakeToken);
-      const routed = router.route({
-        parentSessionId: foreignTargetParentId,
-        childSessionId,
-        childTitle,
-        childProvider: delivery.childProvider,
-        spawnKind,
-        resultStatus,
-        summary,
-        spawnCompletion,
-        wakeText: delivery.wakeText,
-        childProjectRoot: projectRoot,
-        ...(delivery.routeQuietly ? { routeQuietly: true } : {}),
-        ...(delivery.ctoPrNumber != null ? { ctoPrNumber: delivery.ctoPrNumber } : {}),
-      });
-      logger.info("agent_chat.moved_parent_forward_queued", {
-        parentSessionId,
-        childSessionId,
-        childTurnId,
-        targetMachineKey,
-        targetSessionId,
-        routed,
-      });
-    };
+    const forwardNotSavedError = (): Error =>
+      new Error("The report to the moved chat could not be saved; it is tried again.");
 
     spawnCompletionDeliveriesInFlight.add(deliveryKey);
     void (async () => {
@@ -61298,7 +61654,8 @@ export function createAgentChatService(args: {
         try {
           const parent = ensureManagedSession(parentSessionId);
           if (parent.deleted) throw new Error("Parent session was deleted.");
-          if (await parentAlreadyHasCompletion(parent)) {
+          const deliveryState = await parentDeliveryState(parent);
+          if (deliveryState.completion) {
             delivery.onDelivered?.();
             return;
           }
@@ -61306,11 +61663,18 @@ export function createAgentChatService(args: {
           const botAsk = parseBotAskChildSessionId(childSessionId);
           const moveLock = getCrossMachineMoveLock(parentSessionId, "subagent_report");
           if (moveLock) {
-            noteCompletionOnMovedAwayParent(parent, Boolean(botAsk));
-            forwardCompletionToMovedParent(moveLock, Boolean(botAsk));
+            // Not saved for the moved chat: the outbox keeps the queued report
+            // and tries again (forwarding needs the brain's router, so there
+            // always is one), rather than retrying a full disk here.
+            if (!reportToMovedAwayParent(parent, moveLock, deliveryState.movedAwayNotice)) {
+              delivery.onDeliveryFailed(forwardNotSavedError());
+              return;
+            }
             delivery.onDelivered?.();
             return;
           }
+          // Before the card or the wake: neither goes into a copy being moved.
+          if (chatMoveSending(parentSessionId) && holdForMovingParent()) return;
           // A scout's answer to an ask this chat made (`botAskRelay.ts`): one
           // message marked as that scout's, which wakes this chat's agent. No
           // subagent card (the chat never started a child) and no CTO report
@@ -61481,17 +61845,29 @@ export function createAgentChatService(args: {
           delivery.onDelivered?.();
           return;
         } catch (error) {
-          if (isMovedAwayChatError(error)) {
+          // The move committed while this delivery ran. Already back here
+          // ("Work here instead") by now: tried again below, like any failure.
+          const movedLock = isMovedAwayChatError(error)
+            ? getCrossMachineMoveLock(parentSessionId, "subagent_report")
+            : null;
+          if (movedLock) {
             const parent = ensureManagedSession(parentSessionId);
-            const isBotAsk = Boolean(parseBotAskChildSessionId(childSessionId));
-            if (!parent.deleted && !(await parentAlreadyHasCompletion(parent)) && !parent.deleted) {
-              noteCompletionOnMovedAwayParent(parent, isBotAsk);
-              const moveLock = getCrossMachineMoveLock(parentSessionId, "subagent_report");
-              if (moveLock) forwardCompletionToMovedParent(moveLock, isBotAsk);
+            const deliveryState = parent.deleted ? null : await parentDeliveryState(parent);
+            if (
+              deliveryState
+              && !deliveryState.completion
+              && !parent.deleted
+              && !reportToMovedAwayParent(parent, movedLock, deliveryState.movedAwayNotice)
+            ) {
+              delivery.onDeliveryFailed(forwardNotSavedError());
+              return;
             }
             delivery.onDelivered?.();
             return;
           }
+          // The parent's move started sending while this ran: the wake was
+          // refused, and the outbox tries again once the move settles.
+          if (isChatMoveInFlightError(error) && holdForMovingParent()) return;
           lastError = error;
           if (isMissingParentError(error, parentSessionId) || !parentChatStillExists(parentSessionId)) {
             delivery.onParentGone("parent_missing_during_delivery");
@@ -61573,6 +61949,13 @@ export function createAgentChatService(args: {
     }
     if (spawnKind !== "subagent") return;
     if (!parentChatStillExists(parentSessionId)) return;
+    // A parent moving, or moved, to another machine can't take the question
+    // here, and its agent there can't answer this card: it hears that the
+    // subagent waits on the person, passed on like that notice, not silence.
+    if (chatMoveHoldsDelivery(parentSessionId)) {
+      if (relayChildAwaitingUserToParent(child, parentSessionId, request, itemId)) rememberRelayed();
+      return;
+    }
     rememberRelayed();
     const childTitle = sessionService.get(child.session.id)?.title?.trim()
       || defaultChatSessionTitle(child.session.provider);
@@ -61636,7 +62019,43 @@ export function createAgentChatService(args: {
       "Only the user can answer this card; an agent cannot answer or decline it. The subagent stops until they do.",
       "Do not start another chat for the same work. Tell the user if it is urgent, then carry on with other work.",
     ].join(" ");
+    const router = getExternalParentRouter();
+    const notice: ExternalParentWake = {
+      parentSessionId,
+      childSessionId: child.session.id,
+      childTitle,
+      childProvider: child.session.provider,
+      spawnKind,
+      resultStatus: "completed",
+      summary,
+      spawnCompletion: {
+        childSessionId: child.session.id,
+        childTitle,
+        spawnKind,
+        childTurnId: `awaiting-user:${itemId}`,
+        status: "completed",
+        summary,
+      },
+      wakeText: text,
+      childProjectRoot: projectRoot,
+      notice: "awaiting_user",
+    };
     if (parentChatStillExists(parentSessionId)) {
+      // A parent moving, or moved, to another machine: through the outbox,
+      // which holds it while the move runs and passes it on after
+      // (`deliverExternalChildCompletion`). Sent here, it would be refused, so
+      // it counts as told only once the outbox saved it.
+      if (chatMoveHoldsDelivery(parentSessionId)) {
+        const queued = router?.queueLocal?.(notice) === true;
+        if (!queued) {
+          logger.warn("agent_chat.subagent_awaiting_user_relay_unsaved", {
+            childSessionId: child.session.id,
+            parentSessionId,
+            itemId,
+          });
+        }
+        return queued;
+      }
       void messageSession({
         sessionId: parentSessionId,
         kind: "wake",
@@ -61657,29 +62076,8 @@ export function createAgentChatService(args: {
         }));
       return true;
     }
-    const router = getExternalParentRouter();
     if (!router) return false;
-    const childTurnId = `awaiting-user:${itemId}`;
-    return router.route({
-      parentSessionId,
-      childSessionId: child.session.id,
-      childTitle,
-      childProvider: child.session.provider,
-      spawnKind,
-      resultStatus: "completed",
-      summary,
-      spawnCompletion: {
-        childSessionId: child.session.id,
-        childTitle,
-        spawnKind,
-        childTurnId,
-        status: "completed",
-        summary,
-      },
-      wakeText: text,
-      childProjectRoot: projectRoot,
-      notice: "awaiting_user",
-    });
+    return router.route(notice);
   };
 
   /**
@@ -61955,35 +62353,125 @@ export function createAgentChatService(args: {
     });
   };
 
+  /** Notices from elsewhere being written into a chat now, by `spawnDeliveryKey`. */
+  const externalNoticesInFlight = new Set<string>();
+  /**
+   * Whether the chat already has the message a notice from elsewhere carries
+   * (its ids on `hostContinuation`): in the live ring, else in the tail of the
+   * transcript, where a repeat minutes later still finds it (as
+   * `parentDeliveryState` reads a report's).
+   */
+  const chatHasExternalNotice = async (sessionId: string, childSessionId: string, childTurnId: string): Promise<boolean> => {
+    const has = (envelopes: readonly AgentChatEventEnvelope[]): boolean => envelopes.some((envelope) => {
+      if (envelope.sessionId !== sessionId || envelope.event.type !== "user_message") return false;
+      const continuation = envelope.event.metadata?.hostContinuation;
+      return continuation?.childSessionId === childSessionId && continuation.childTurnId === childTurnId;
+    });
+    if (has(chatRingEnvelopes(sessionId))) return true;
+    const tail = await readChatTranscriptTail(sessionId, "agent_chat.external_notice_read_failed");
+    return tail ? has(tail) : false;
+  };
+
+  // A tracked CLI parent has no transcript to find a notice in, so the
+  // notices typed at its prompt are kept (bounded) in the project's kv store:
+  // a repeat (the account queue replays one a restart cut short) is answered
+  // without typing it twice.
+  const CLI_NOTICES_TYPED_KV_KEY = "agent-chat:cli-notices-typed:v1";
+  const readCliNoticesTyped = (): string[] => {
+    try {
+      const stored = db?.getJson<unknown>(CLI_NOTICES_TYPED_KV_KEY);
+      return Array.isArray(stored) ? stored.filter((item): item is string => typeof item === "string") : [];
+    } catch (error) {
+      logger.warn("agent_chat.cli_notices_typed_read_failed", { error: getErrorMessage(error) });
+      return [];
+    }
+  };
+  const recordCliNoticeTyped = (key: string): void => {
+    if (!db?.setJson) return;
+    try {
+      db.setJson(CLI_NOTICES_TYPED_KV_KEY, [...readCliNoticesTyped().filter((item) => item !== key), key].slice(-200));
+    } catch (error) {
+      logger.warn("agent_chat.cli_notices_typed_save_failed", { error: getErrorMessage(error) });
+    }
+  };
+
   /**
    * Deliver a child completion whose child lives elsewhere (another project,
    * or another machine) into a parent in THIS service. The brain's router calls
    * it after locating the parent. Resolves with what happened so the router's
    * outbox can retry or give up; the parent transcript dedupes a repeat by
-   * `spawnCompletion.childTurnId`.
+   * `spawnCompletion.childTurnId`, and a notice by the ids on its message.
+   * `giveUpAt` (ms), when the sender set one: a notice still waiting to be
+   * typed at a CLI's prompt then is given up, never typed late.
    */
   const deliverExternalChildCompletion = (
-    wake: Omit<ExternalParentWake, "childProjectRoot">,
+    wake: Omit<ExternalParentWake, "childProjectRoot"> & { giveUpAt?: number | null },
   ): Promise<ExternalWakeDeliveryResult> => {
     if (serviceDisposed) return Promise.resolve("failed");
     // A tracked agent CLI on this machine can be a parent too: it started the
     // child on another machine with `ade chat create --machine …`.
     const cliParent = !parentChatStillExists(wake.parentSessionId) && isTrackedAgentCliSession(wake.parentSessionId);
-    if (!cliParent && !parentChatStillExists(wake.parentSessionId)) return Promise.resolve("parent_gone");
+    if (!cliParent && !parentChatStillExists(wake.parentSessionId)) {
+      // The old copy of a chat that moved away, deleted here: the report goes
+      // on to the chat, as the copy would have passed it on. The brain's
+      // router checks the same before it calls here; this is a delete landing
+      // in between. The child is elsewhere: its notice root is the copy's.
+      const router = getExternalParentRouter();
+      const routed = router ? routePastDeletedCopy(router, wake.parentSessionId, wake, null) : null;
+      return Promise.resolve(routed?.result ?? "parent_gone");
+    }
+    // The parent is moving to another machine right now: a report landing in
+    // this copy could miss the copy that goes, or make the move read the chat
+    // as changed. The outbox tries again: once moved it is passed on there
+    // (`reportToMovedAwayParent`), and if the move failed it lands here.
+    // `pending`, not `failed`: a sender on another machine must not take this
+    // machine for dark and hold back its other reports.
+    if (chatMoveSending(wake.parentSessionId)) {
+      logger.info("agent_chat.external_delivery_held_for_move", {
+        parentSessionId: wake.parentSessionId,
+        childSessionId: wake.childSessionId,
+        childTurnId: wake.spawnCompletion.childTurnId ?? null,
+      });
+      return Promise.resolve("pending");
+    }
     if (cliParent && wake.notice === "awaiting_user") {
       // Nobody waits for a chat that does not report back (`peer`), so its
       // notice is dropped; a subagent's is typed at its prompt.
       if (wake.spawnKind === "peer") return Promise.resolve("delivered");
-      return wakeAgentCliParent(wake.parentSessionId, wake.wakeText)
-        .then((): ExternalWakeDeliveryResult => "delivered")
+      // The CLI continues on another machine: the notice goes on there. One
+      // with nowhere to go is dropped (the CLI left here has no transcript to
+      // hold it, and typing it here would be refused); the report follows.
+      const cliMoveLock = getCrossMachineMoveLock(wake.parentSessionId, "subagent_report");
+      if (cliMoveLock) {
+        const forwarded = forwardToMovedParent(wake.parentSessionId, cliMoveLock, { ...wake, childProjectRoot: projectRoot });
+        return Promise.resolve(forwarded === "unsaved" ? "failed" : "delivered");
+      }
+      const noticeKey = spawnDeliveryKey(wake.parentSessionId, wake.childSessionId, wake.spawnCompletion.childTurnId);
+      if (readCliNoticesTyped().includes(noticeKey)) return Promise.resolve("delivered");
+      // Typing waits for the CLI's next turn boundary, which can outlast the
+      // sender's call: a repeat meanwhile must not start a second typing.
+      if (externalNoticesInFlight.has(noticeKey)) return Promise.resolve("pending");
+      externalNoticesInFlight.add(noticeKey);
+      // The sender's deadline bounds the wait too: one that passes it while
+      // the CLI is mid-turn is given up untyped, as the sender gives it up.
+      const giveUpAt = typeof wake.giveUpAt === "number" && Number.isFinite(wake.giveUpAt) ? wake.giveUpAt : null;
+      return wakeAgentCliParent(wake.parentSessionId, wake.wakeText, { giveUpAt })
+        .then((): ExternalWakeDeliveryResult => {
+          recordCliNoticeTyped(noticeKey);
+          return "delivered";
+        })
         .catch((error): ExternalWakeDeliveryResult => {
+          // The CLI's move began while the notice waited: nothing was typed.
+          // Held like the check above; once moved it goes on there.
+          if (isHeldForChatMove(error)) return "pending";
           logger.warn("agent_chat.external_awaiting_user_delivery_failed", {
             parentSessionId: wake.parentSessionId,
             childSessionId: wake.childSessionId,
             error: error instanceof Error ? error.message : String(error),
           });
           return "failed";
-        });
+        })
+        .finally(() => externalNoticesInFlight.delete(noticeKey));
     }
     // Not a finished turn: a child elsewhere waits on its user. A message, no
     // completion, so the parent's card for the child stays open. A chat that
@@ -61991,21 +62479,59 @@ export function createAgentChatService(args: {
     // tells its parent nothing: nobody waits for it.
     if (wake.notice === "awaiting_user") {
       if (wake.spawnKind === "peer") return Promise.resolve("delivered");
-      return messageSession({
-        sessionId: wake.parentSessionId,
-        kind: "wake",
-        text: wake.wakeText,
-        metadata: { hostContinuation: { reason: "subagent_awaiting_user" } },
-      }, { trustedSpawnCompletion: true })
+      // The parent continues on another machine: the notice goes on there.
+      const moveLock = getCrossMachineMoveLock(wake.parentSessionId, "subagent_report");
+      if (moveLock) {
+        const forwarded = forwardToMovedParent(wake.parentSessionId, moveLock, { ...wake, childProjectRoot: projectRoot });
+        if (forwarded === "unsaved") return Promise.resolve("failed");
+        if (forwarded === "not_forwardable") {
+          noteNotPassedOn(wake.parentSessionId, {
+            text: wake.wakeText,
+            noun: notPassedOnNoun(wake),
+            machineName: moveLock.targetMachineName,
+            reason: "not_forwardable",
+          });
+        }
+        return Promise.resolve("delivered");
+      }
+      // A notice sent again (its answer was lost, or a restart cut it short)
+      // lands once: the message carries the notice's ids and is found again
+      // in the chat's history. One still on its way in answers "not yet", so
+      // the sender asks again rather than it landing twice.
+      const childTurnId = wake.spawnCompletion.childTurnId;
+      const noticeKey = spawnDeliveryKey(wake.parentSessionId, wake.childSessionId, childTurnId);
+      if (externalNoticesInFlight.has(noticeKey)) return Promise.resolve("pending");
+      externalNoticesInFlight.add(noticeKey);
+      return (async () => {
+        if (childTurnId && await chatHasExternalNotice(wake.parentSessionId, wake.childSessionId, childTurnId)) return;
+        await messageSession({
+          sessionId: wake.parentSessionId,
+          kind: "wake",
+          text: wake.wakeText,
+          metadata: {
+            hostContinuation: {
+              // A message passed on to a moved chat keeps its own reason (a chat wait's, an automation's).
+              reason: wake.hostReason ?? "subagent_awaiting_user",
+              childSessionId: wake.childSessionId,
+              ...(childTurnId ? { childTurnId } : {}),
+            },
+          },
+          // A subagent's notice joins a running turn, as its report does; a
+          // passed-on message waits for the turn's end, as on the machine it came from.
+        }, wake.hostReason ? undefined : { trustedSpawnCompletion: true });
+      })()
         .then((): ExternalWakeDeliveryResult => "delivered")
         .catch((error): ExternalWakeDeliveryResult => {
+          // The move began sending meanwhile: held like the check above.
+          if (isChatMoveInFlightError(error)) return "pending";
           logger.warn("agent_chat.external_awaiting_user_delivery_failed", {
             parentSessionId: wake.parentSessionId,
             childSessionId: wake.childSessionId,
             error: error instanceof Error ? error.message : String(error),
           });
           return isMissingParentError(error, wake.parentSessionId) ? "parent_gone" : "failed";
-        });
+        })
+        .finally(() => externalNoticesInFlight.delete(noticeKey));
     }
     // The same turn already being delivered answers nothing; let the outbox
     // try again rather than wait on a callback that never comes.
@@ -62019,6 +62545,8 @@ export function createAgentChatService(args: {
         // teardown; the outbox keeps the report for the next start.
         onParentGone: () => resolve(serviceDisposed ? "failed" : "parent_gone"),
         onDeliveryFailed: () => resolve("failed"),
+        // As the hold above: the move began sending meanwhile.
+        onHeldForMove: () => resolve("pending"),
         onDelivered: () => resolve("delivered"),
       });
     });
@@ -64664,6 +65192,7 @@ export function createAgentChatService(args: {
         }
       }
     }
+    validateCrossMachineCarriedWork(capsule, assertPortableText);
     if (capsule.batchMove !== undefined) {
       requireHandoffId(capsule.batchMove.batchId);
       requireHandoffId(capsule.batchMove.laneImportId);
@@ -65251,17 +65780,10 @@ export function createAgentChatService(args: {
     // transcript replay onto a fresh destination thread -- the same primitive
     // local model rotations already use when a provider has no native fork. So
     // no provider (or provider change) is refused here.
-    const portableText = (value: string): string => {
-      let next = redactSecrets(value);
-      for (const [needle, replacement] of [
-        [lane.worktreePath, "<repo>"],
-        [projectRoot, "<repo>"],
-        [os.homedir(), "~"],
-      ] as const) {
-        if (needle) next = next.split(needle).join(replacement);
-      }
-      return next;
-    };
+    const portableText = (value: string): string =>
+      portableHandoffText(value, { worktreePath: lane.worktreePath, projectRoot });
+    // Checked before the brief is written: a queue that can't travel refuses.
+    const held = historyOnly ? null : crossMachineCarriedWork.crossMachineHeldMessages(managed, portableText);
     const snapshotCreatedAt = nowIso();
     const transcriptSourceEnvelopes = readTranscriptEnvelopes(managed);
     const briefEnvelopes = returnSuffix
@@ -65426,6 +65948,10 @@ export function createAgentChatService(args: {
       });
       if (carried.length) scheduledWork = carried;
     }
+    // Its live PR watches travel too, each PR by its GitHub coordinates. The
+    // destination starts the ones it can; the source stops exactly those and
+    // says which stay here. What a watch told rides along while it is small.
+    const prWatches = historyOnly ? [] : crossMachineCarriedWork.crossMachinePrWatches(sourceSessionId, portableText);
     // A new-chat move after a refused return makes this chat the return
     // address; the refused original is no longer one.
     const currentOrigin: AgentChatCrossMachineHandoffOrigin | undefined = (returnRefused ? undefined : storedOrigin)
@@ -65504,6 +66030,8 @@ export function createAgentChatService(args: {
       sourceLane: batchMove?.sourceLane ?? { laneId: lane.id, parentLaneId: null, name: sourceLaneName },
       ...(batchMove?.parentLink ? { parentLink: batchMove.parentLink } : {}),
       ...(scheduledWork ? { scheduledWork } : {}),
+      ...(prWatches.length ? { prWatches } : {}),
+      ...(held?.messages.length ? { heldMessages: held.messages } : {}),
       ...(currentOrigin ? { origin: currentOrigin } : {}),
       ...(returnTo ? { returnTo } : {}),
       ...(batchMove
@@ -65569,6 +66097,7 @@ export function createAgentChatService(args: {
     const sanitizedSensitiveContext = (mode === "brief"
       && capsule.brief !== cutTextAtCodePoint(generatedBrief.brief.trim(), 16_000))
       || continuationPrompt !== rawContinuationPrompt
+      || held?.sanitized === true
       || originUrl !== rawOriginUrl
       || sourceMachineName !== rawSourceMachineName
       || sourceModel !== managed.session.model
@@ -65883,17 +66412,8 @@ export function createAgentChatService(args: {
       }
     }
 
-    const portableText = (value: string): string => {
-      let next = redactSecrets(value);
-      for (const [needle, replacement] of [
-        [lane.worktreePath, "<repo>"],
-        [projectRoot, "<repo>"],
-        [os.homedir(), "~"],
-      ] as const) {
-        if (needle) next = next.split(needle).join(replacement);
-      }
-      return next;
-    };
+    const portableText = (value: string): string =>
+      portableHandoffText(value, { worktreePath: lane.worktreePath, projectRoot });
     const rawContinuationPrompt = typeof args.continuationPrompt === "string" ? args.continuationPrompt.trim() : "";
     if (rawContinuationPrompt.length > 4_000) throw new Error("Keep the continuation note under 4,000 characters.");
     const continuationPrompt = portableText(rawContinuationPrompt);
@@ -65963,6 +66483,9 @@ export function createAgentChatService(args: {
         ...(accountEmail ? { accountEmail } : {}),
         ...(goal ? { goal } : {}),
       },
+      // As for a chat: children still here report to the moved CLI through
+      // this token (an older destination ignores it, and nothing forwards).
+      ...(!historyOnly ? { childReportWakeToken: randomBytes(24).toString("base64url") } : {}),
     };
     return {
       capsule,
@@ -66304,6 +66827,7 @@ export function createAgentChatService(args: {
       gitBundleSupport: true,
       batchMoveSupport: 1,
       cliMoveSupport: 1,
+      heldMessageSupport: 1,
     };
   };
 
@@ -66941,8 +67465,12 @@ export function createAgentChatService(args: {
    * parent back when that parent is reachable here (often it lives here: a
    * child moved to its coordinator's machine). Chats here that reported to the
    * moved chat on the source machine (`remote:<source>:<id>`) now report to
-   * the new copy. Best effort: a link that cannot be made is logged, never
-   * allowed to fail the move.
+   * the new copy. Only that copy: the move locks it, while a copy before it
+   * may be live again ("Work here instead") with children of its own, and
+   * when it is not, its forwarding passes their reports on. Best effort: a
+   * link that cannot be made is logged, never allowed to fail the move. A
+   * moved CLI gets its own parent at launch, so only its children are
+   * relinked here.
    */
   const relinkAfterCrossMachineArrival = (
     capsule: AgentChatCrossMachineHandoffCapsule,
@@ -66961,7 +67489,7 @@ export function createAgentChatService(args: {
       }
     };
     const sourceParent = capsule.source.orchestrationParentSessionId?.trim();
-    if (!capsule.batchMove && sourceParent && !ensureManagedSession(arrivedSessionId).session.orchestrationParentSessionId) {
+    if (!capsule.batchMove && !capsule.cli && sourceParent && !ensureManagedSession(arrivedSessionId).session.orchestrationParentSessionId) {
       // `remote:<this machine>:<chat>` on the source is a plain chat id here.
       const localParent = parseForeignCallerSessionId(sourceParent)?.chatSessionId ?? sourceParent;
       const parent = parentChatStillExists(localParent)
@@ -66982,8 +67510,45 @@ export function createAgentChatService(args: {
     }
   };
 
-  /** What a moved CLI's accept answers: its row stands in for the chat a chat move returns. */
-  const cliArrivalResult = (args: {
+  /**
+   * The end of every arrival here (a first accept, a retried one, a moved
+   * CLI, a chat come home), run once its arrival turn was handed over, in one
+   * order: chats here that reported to the copy it left report to it, the
+   * move's forwarding grant is stored so that copy passes the rest on, and
+   * only then does what it carried start, so a PR watch links into the chat's
+   * tree here and a held message's turn reports to its parent here. A CLI
+   * carries no PR watches or held messages. Safe to repeat. `result` goes
+   * into the accept's answer; `record` comes back with the receipts of what
+   * started (`startCarriedArrivalWork`).
+   */
+  const finishCrossMachineArrival = async (
+    capsule: AgentChatCrossMachineHandoffCapsule,
+    sessionId: string,
+    record: CrossMachineHandoffRecord | null,
+  ): Promise<{
+    result: { prWatchIds: string[]; heldMessageIds: string[]; childReportForwardingSupported?: true };
+    record: CrossMachineHandoffRecord | null;
+  }> => {
+    relinkAfterCrossMachineArrival(capsule, sessionId);
+    const forwardingSupported = recordMovedParentGrantFor(capsule, sessionId, projectRoot);
+    const carried = capsule.cli
+      ? { prWatchIds: [], heldMessageIds: [], record }
+      : await crossMachineCarriedWork.startCarriedArrivalWork(capsule, sessionId, record);
+    return {
+      result: {
+        prWatchIds: carried.prWatchIds,
+        heldMessageIds: carried.heldMessageIds,
+        ...(forwardingSupported ? { childReportForwardingSupported: true as const } : {}),
+      },
+      record: carried.record,
+    };
+  };
+
+  /**
+   * A moved CLI's arrival ends (`finishCrossMachineArrival`), then its accept
+   * answers: its row stands in for the chat a chat move returns.
+   */
+  const finishCliArrival = async (args: {
     handoffId: string;
     laneId: string;
     sessionId: string;
@@ -66991,26 +67556,30 @@ export function createAgentChatService(args: {
     reusedLane: boolean;
     reusedSession: boolean;
     arrival: AgentChatCrossMachineCliArrival;
-  }): AgentChatAcceptCrossMachineHandoffResult => ({
-    handoffId: args.handoffId,
-    laneId: args.laneId,
-    session: {
-      id: args.sessionId,
+  }): Promise<AgentChatAcceptCrossMachineHandoffResult> => {
+    const finished = await finishCrossMachineArrival(args.capsule, args.sessionId, null);
+    return {
+      handoffId: args.handoffId,
       laneId: args.laneId,
-      provider: args.capsule.source.provider,
-      model: args.capsule.cli?.launch.model?.trim() || args.capsule.source.model,
-      modelId: args.capsule.target.targetModelId,
-      status: "idle",
-      surface: "work",
-      createdAt: nowIso(),
-      lastActivityAt: nowIso(),
-    } as unknown as AgentChatSession,
-    reusedLane: args.reusedLane,
-    reusedSession: args.reusedSession,
-    // A CLI's scheduled work stays on the source machine.
-    scheduledWorkIds: [],
-    cli: args.arrival,
-  });
+      session: {
+        id: args.sessionId,
+        laneId: args.laneId,
+        provider: args.capsule.source.provider,
+        model: args.capsule.cli?.launch.model?.trim() || args.capsule.source.model,
+        modelId: args.capsule.target.targetModelId,
+        status: "idle",
+        surface: "work",
+        createdAt: nowIso(),
+        lastActivityAt: nowIso(),
+      } as unknown as AgentChatSession,
+      reusedLane: args.reusedLane,
+      reusedSession: args.reusedSession,
+      // A CLI's scheduled work stays on the source machine.
+      scheduledWorkIds: [],
+      cli: args.arrival,
+      ...(finished.result.childReportForwardingSupported ? { childReportForwardingSupported: true } : {}),
+    };
+  };
 
   /**
    * The destination half of a CLI move, once its lane is ready here: the
@@ -67040,7 +67609,7 @@ export function createAgentChatService(args: {
         updatedAt: nowIso(),
         lastError: null,
       });
-      return cliArrivalResult({
+      return await finishCliArrival({
         handoffId,
         laneId: existing.laneId,
         sessionId,
@@ -67129,7 +67698,7 @@ export function createAgentChatService(args: {
       provider: cli.provider,
       continuation: launched.mode,
     });
-    return cliArrivalResult({
+    return await finishCliArrival({
       handoffId,
       laneId: destinationLane.id,
       sessionId,
@@ -67178,7 +67747,18 @@ export function createAgentChatService(args: {
       throw new Error("This handoff replay identifier is already bound to different content.");
     }
     if (capsule.returnTo) {
-      return await crossMachineDestination.acceptReturn(capsule, handoffId, expectedFingerprint, priorRecord);
+      const returned = await crossMachineDestination.acceptReturn(capsule, handoffId, expectedFingerprint, priorRecord);
+      // Home again, the original chat takes over what the copy it left was
+      // owed: chats here that reported to that copy report here, and the
+      // machine it left forwards the rest (its own children, and reports
+      // other machines still send it), as after any move. Its PR watches and
+      // held messages come home with it.
+      const finished = await finishCrossMachineArrival(
+        capsule,
+        returned.session.id,
+        crossMachineDestination.readHandoffRecord(handoffId),
+      );
+      return { ...returned, ...finished.result };
     }
     const batchLaneRecord = capsule.batchMove
       ? crossMachineDestination.readLaneImport(capsule.batchMove.laneImportId)
@@ -67197,7 +67777,7 @@ export function createAgentChatService(args: {
       && sessionService.get(priorRecord.sessionId)
     ) {
       const row = sessionService.get(priorRecord.sessionId)!;
-      return cliArrivalResult({
+      return await finishCliArrival({
         handoffId,
         laneId: priorRecord.laneId,
         sessionId: priorRecord.sessionId,
@@ -67214,13 +67794,13 @@ export function createAgentChatService(args: {
       && priorRecord.sessionId
     ) {
       const completedSession = ensureManagedSession(priorRecord.sessionId).session;
-      // A retry after a crash between dispatch and the relink still relinks;
-      // the relink only touches links that still point at the old chat.
-      relinkAfterCrossMachineArrival(capsule, priorRecord.sessionId);
-      const retryForwardingSupported = recordMovedParentGrantFor(capsule, priorRecord.sessionId, projectRoot);
+      // A retry after a crash between dispatch and the relink still relinks
+      // (the relink only touches links that still point at the old chat), and
+      // starts what it carried when the crash came before that.
+      const finished = await finishCrossMachineArrival(capsule, priorRecord.sessionId, priorRecord);
       if (priorRecord.state === "dispatched") {
         crossMachineDestination.persistHandoffRecord({
-          ...priorRecord,
+          ...(finished.record ?? priorRecord),
           state: "complete",
           updatedAt: nowIso(),
           lastError: null,
@@ -67234,7 +67814,7 @@ export function createAgentChatService(args: {
         reusedSession: true,
         // Recreated before this record could reach dispatched.
         scheduledWorkIds: crossMachineScheduledWorkIds(capsule),
-        ...(retryForwardingSupported ? { childReportForwardingSupported: true } : {}),
+        ...finished.result,
       };
     }
     const alreadyDispatched = priorRecord?.state === "dispatched" || priorRecord?.state === "complete";
@@ -67647,8 +68227,8 @@ export function createAgentChatService(args: {
         });
         persistChatState(destinationManaged);
       }
-      relinkAfterCrossMachineArrival(capsule, session.id);
-      const childReportForwardingSupported = recordMovedParentGrantFor(capsule, session.id, projectRoot);
+      const finished = await finishCrossMachineArrival(capsule, session.id, record);
+      record = finished.record ?? record;
       record = { ...record, state: "complete", updatedAt: nowIso(), lastError: null };
       crossMachineDestination.persistHandoffRecord(record);
       return {
@@ -67659,7 +68239,7 @@ export function createAgentChatService(args: {
         reusedSession,
         ...(capsule.batchMove && batchLaneRecord?.warnings.length ? { warnings: batchLaneRecord.warnings } : {}),
         scheduledWorkIds: crossMachineScheduledWorkIds(capsule),
-        ...(childReportForwardingSupported ? { childReportForwardingSupported: true } : {}),
+        ...finished.result,
       };
     } catch (error) {
       if (record.state !== "dispatched" && record.state !== "complete") {
@@ -67919,24 +68499,29 @@ export function createAgentChatService(args: {
   // sweep can find every move without opening every chat.
   const readCrossMachineMove = crossMachineSource.readMove;
 
-  const movedAwaySkipLogKeys = new Set<string>();
-  const getCrossMachineMoveLock = (sessionId: string, path: MovedAwayPath): CrossMachineMoveLock | null => {
-    const lock = readCrossMachineMoveLock(readCrossMachineMove(sessionId)?.record);
-    if (!lock) return null;
-    const key = `${sessionId}\0${path}\0${lock.handoffId}`;
-    if (!movedAwaySkipLogKeys.has(key)) {
-      movedAwaySkipLogKeys.add(key);
-      while (movedAwaySkipLogKeys.size > 512) {
-        const oldest = movedAwaySkipLogKeys.values().next().value;
-        if (oldest === undefined) break;
-        movedAwaySkipLogKeys.delete(oldest);
-      }
-      logger.info("agent_chat.moved_away_skip", {
-        sessionId,
-        path,
-        targetMachineName: lock.targetMachineName,
-      });
+  /** One log line per chat, path and move, however often a delivery is held. */
+  const moveHoldLogKeys = new Set<string>();
+  const logMoveHoldOnce = (key: string, log: () => void): void => {
+    if (moveHoldLogKeys.has(key)) return;
+    moveHoldLogKeys.add(key);
+    while (moveHoldLogKeys.size > 512) {
+      const oldest = moveHoldLogKeys.values().next().value;
+      if (oldest === undefined) break;
+      moveHoldLogKeys.delete(oldest);
     }
+    log();
+  };
+  /** Where the chat continues after a move, read quietly; null while it is here. */
+  const chatMoveLock = (sessionId: string): CrossMachineMoveLock | null =>
+    readCrossMachineMoveLock(readCrossMachineMove(sessionId)?.record);
+  const getCrossMachineMoveLock = (sessionId: string, path: MovedAwayPath): CrossMachineMoveLock | null => {
+    const lock = chatMoveLock(sessionId);
+    if (!lock) return null;
+    logMoveHoldOnce(`${sessionId}\0${path}\0${lock.handoffId}`, () => logger.info("agent_chat.moved_away_skip", {
+      sessionId,
+      path,
+      targetMachineName: lock.targetMachineName,
+    }));
     return lock;
   };
 
@@ -67944,6 +68529,33 @@ export function createAgentChatService(args: {
   const assertChatNotMovedAway = (sessionId: string, path: MovedAwayPath): void => {
     const lock = getCrossMachineMoveLock(sessionId, path);
     if (lock) throw new MovedAwayChatError(sessionId, lock);
+  };
+
+  /** The chat's move to another machine is being sent right now (read from disk, so it holds across a restart too). */
+  const chatMoveSending = (sessionId: string): boolean =>
+    crossMachineMoveSending(readCrossMachineMove(sessionId)?.record);
+
+  /** What DAEX delivers to this chat waits, or goes on: it is moving right now, or already continues elsewhere. */
+  const chatMoveHoldsDelivery = (sessionId: string): boolean =>
+    crossMachineMoveHoldsDelivery(readCrossMachineMove(sessionId)?.record);
+
+  /** Like `chatMoveHoldsDelivery`, noting a moved-away hold once per path. */
+  const chatMoveHoldsDeliveryLogged = (sessionId: string, path: MovedAwayPath): boolean =>
+    getCrossMachineMoveLock(sessionId, path) != null || chatMoveSending(sessionId);
+
+  /**
+   * Refuses (and notes once per path) a delivery DAEX itself makes while the
+   * chat's move is being sent (`ChatMoveInFlightError`). The caller holds it
+   * and tries again: once the move lands it meets the moved-away refusal
+   * above, and after a failed move it is delivered here.
+   */
+  const assertChatNotMovingAway = (sessionId: string, path: MovedAwayPath): void => {
+    const record = readCrossMachineMove(sessionId)?.record;
+    if (!record || !crossMachineMoveSending(record)) return;
+    const targetMachineName = record.targetMachineName?.trim() || "another machine";
+    logMoveHoldOnce(`${sessionId}\0${path}\0${record.handoffId}\0sending`, () =>
+      logger.info("agent_chat.move_in_flight_hold", { sessionId, path, targetMachineName }));
+    throw new ChatMoveInFlightError(sessionId, targetMachineName);
   };
 
   const writeCrossMachineMove = (sessionId: string, value: CrossMachineHandoffPersisted | null): void => {
@@ -67977,6 +68589,31 @@ export function createAgentChatService(args: {
     if (!crossMachineHandoff) throw new Error("Moving chats between machines isn't ready yet. Try again in a moment.");
     return crossMachineHandoff;
   };
+
+  /** The machine a chat continues on, for a notice on the copy it left. */
+  const movedToMachineName = (sessionId: string): string =>
+    chatMoveLock(sessionId)?.targetMachineName ?? "the other machine";
+
+  // A moved chat's PR watches and usage-limit-held messages: packed and
+  // settled on the source, started on the destination.
+  const crossMachineCarriedWork = createCrossMachineCarriedWork({
+    prService: prService ?? null,
+    logger,
+    ensureManagedSession,
+    tryManagedSession,
+    liftUsageLimitHeldSteers,
+    // With rows not yet on disk: what this process already sent or showed counts.
+    readTranscriptEnvelopes: (managed) => readTranscriptEnvelopes(managed, { includeBuffered: true }),
+    emitQueuedSteerRow: (managed, steer) => emitSteerUserRow(managed, steer, "queued", undefined),
+    sendArrivedHeldSteers,
+    claimSteerSettlement,
+    settleCancelledSteerRow: (managed, steer) => settleCancelledSteerRow(managed, steer),
+    emitChatEvent,
+    persistChatState,
+    persistHandoffRecord: (record) => crossMachineDestination.persistHandoffRecord(record),
+    movedToMachineName,
+    settledMovedSteers,
+  });
 
   crossMachineHandoff = createCrossMachineHandoffOrchestrator({
     transport: () => crossMachineHandoffTransport?.() ?? null,
@@ -68130,7 +68767,11 @@ export function createAgentChatService(args: {
           }
         }
       }
-      if (event.outcome === "continued") markFeatureFound("handoff");
+      if (event.outcome === "continued") {
+        crossMachineCarriedWork.settleMovedPrWatches(event.sessionId, event.carriedPrWatchIds);
+        crossMachineCarriedWork.settleMovedHeldMessages(event.sessionId, event.carriedHeldMessageIds ?? []);
+        markFeatureFound("handoff");
+      }
       onCrossMachineMoveOutcome?.({ sessionId: event.sessionId, handoffId: event.handoffId, outcome: event.outcome });
     },
     logger,
@@ -72630,10 +73271,11 @@ export function createAgentChatService(args: {
       cursorSdkForcedAgentRotation.set(managed, { previousAgentId: runtime.sdkAgentId });
       if (runtime.sdkAgentId) managed.cursorSdkPendingRotationPreviousAgentId = runtime.sdkAgentId;
     }
-    // Cursor steers live only on the runtime object and are not persisted, so
-    // the rebuilt runtime starts empty. Lift them off before teardown and hand
-    // them back, so a message the user typed during the outage is re-queued on
-    // the fresh runtime rather than dropped with its chip stuck on "queued".
+    // Cursor steers live on the runtime object (only a load reads the saved
+    // queue back), so the rebuilt runtime starts empty. Lift them off before
+    // teardown and hand them back, so a message the user typed during the
+    // outage is re-queued on the fresh runtime rather than dropped with its
+    // chip stuck on "queued".
     const carriedSteers = runtime.pendingSteers.splice(0);
     teardownRuntime(managed, "pool_compaction", {
       cursorPermissionWaiterReason:
@@ -81701,6 +82343,13 @@ export function createAgentChatService(args: {
     options?: { trustedSpawnCompletion?: boolean; sentByUser?: boolean },
   ): Promise<AgentChatMessageSessionResult> => {
     assertChatNotMovedAway(sessionId, movedAwayPathForMessage(metadata));
+    // A delivery DAEX makes (a scheduled wake, a watch, a report, a relay)
+    // waits out a move being sent: written here, it starts a turn the moved
+    // copy never sees, or makes the move read the chat as changed. The
+    // person's own messages and board drags are not held.
+    if (!metadata?.boardMove && !isPersonAuthoredUserMessage(metadata)) {
+      assertChatNotMovingAway(sessionId, movedAwayPathForMessage(metadata));
+    }
     const sentByUserField = options?.sentByUser === true ? { sentByUser: true } : {};
     // A guest's draft that the owner sends keeps its guest author: a plain
     // prompt on every route below, not only the ones that check it themselves.
@@ -82048,7 +82697,9 @@ export function createAgentChatService(args: {
     let removedSteer: QueuedSteer | undefined;
     const heldIndex = managed.usageLimitHeldSteers?.findIndex((steer) => steer.steerId === steerId) ?? -1;
     if (heldIndex !== -1) {
-      // Held by a usage limit, on the session: no runtime has it.
+      // Held by a usage limit, on the session: no runtime has it. It travels
+      // with a move being sent, so it stays as it is until the move ends.
+      assertChatNotMovingAway(sessionId, "steer");
       [removedSteer] = managed.usageLimitHeldSteers!.splice(heldIndex, 1);
       if (!managed.usageLimitHeldSteers!.length) delete managed.usageLimitHeldSteers;
       removed = true;
@@ -82183,7 +82834,9 @@ export function createAgentChatService(args: {
     const runtime = managed.runtime;
     const held = managed.usageLimitHeldSteers?.find((steer) => steer.steerId === steerId);
     if (held) {
-      // Held by a usage limit, on the session. An empty edit removes it.
+      // Held by a usage limit, on the session. An empty edit removes it. It
+      // travels with a move being sent, so it stays as it is until then.
+      assertChatNotMovingAway(sessionId, "steer");
       if (!trimmed.length) {
         await cancelSteerWithoutReview({ sessionId, steerId, requireQueued: true });
         return;
@@ -82743,7 +83396,9 @@ export function createAgentChatService(args: {
     const managed = ensureManagedSession(sessionId);
     const held = managed.usageLimitHeldSteers;
     if (held?.some((steer) => steer.steerId === steerId)) {
-      // Held by a usage limit, on the session, whatever the provider.
+      // Held by a usage limit, on the session, whatever the provider. It
+      // travels with a move being sent, so it stays as it is until then.
+      assertChatNotMovingAway(sessionId, "steer");
       const reordered = reorderedSteers(held, steerId, toIndex);
       if (!reordered) throw steerNoLongerQueued(managed, steerId);
       managed.usageLimitHeldSteers = reordered;
@@ -82910,6 +83565,11 @@ export function createAgentChatService(args: {
     if (hasLivePendingInput(managed)) {
       throw new Error(PENDING_INPUT_SEND_BLOCKED_MESSAGE);
     }
+    // A held message (a usage limit's, or a queue restored after a restart)
+    // is on no runtime's queue yet: the next turn start puts it there. Left
+    // where it is, as for a steer a runtime's queue does not hold; a refusal
+    // below would settle its chip while it still goes out after that turn.
+    if (managed.usageLimitHeldSteers?.some((steer) => steer.steerId === steerId)) return { dispatchedAt: null };
     const runtime = managed.runtime;
     if (!runtime) return { dispatchedAt: null };
     // OpenCode: "send now" turns a queued inbox item into a steer, which
@@ -86692,12 +87352,23 @@ export function createAgentChatService(args: {
       const summary = await getSessionSummary(sessionId);
       if (summary) return { ...summary };
       const cli = await getCliTurnStatus(sessionId);
-      return cli ? { ...cli } : null;
+      if (!cli) return null;
+      // A moved CLI stops here and reads idle: its move says it runs elsewhere.
+      const move = readCrossMachineMove(sessionId)?.record;
+      return { ...cli, ...(move ? { crossMachineHandoff: move } : {}) };
     },
     describeTarget: async (sessionId) => {
       const summary = await getSessionSummary(sessionId).catch(() => null);
       const row = sessionService.get(sessionId);
       const title = summary?.title?.trim() || row?.title?.trim() || sessionId;
+      // Moved to another machine: this copy's status stopped at the move.
+      const moved = getCrossMachineMoveLock(sessionId, "chat_wait");
+      if (moved) {
+        const readThere = moved.targetSessionId !== "unknown"
+          ? `; read it with: daex chat read ${moved.targetSessionId} --machine ${JSON.stringify(moved.targetMachineName)}`
+          : "";
+        return `- "${title}" (${sessionId}): continues on ${moved.targetMachineName}${readThere}`;
+      }
       // A tracked agent CLI has no chat summary: say where its turn is.
       const cliStatus = !summary && row?.tracked && isTrackedAgentCliToolType(row.toolType)
         ? (row.status !== "running" ? "ended"
@@ -86724,6 +87395,11 @@ export function createAgentChatService(args: {
     isAgentCliSession: (sessionId) => isTrackedAgentCliSession(sessionId),
     ownedByAnotherBrain: chatOwnedByAnotherBrain,
     getMovedAwayTarget: (sessionId) => getCrossMachineMoveLock(sessionId, "chat_wait"),
+    // A wait's chat that moved away took no waits along: what they say goes
+    // on to it there, or is left on this copy when it can't be.
+    passMessageToMovedChat: ({ sessionId, forwardId, text, metadata }) =>
+      passMessageToMovedChat({ sessionId, reason: "chat_wait", forwardId, text, metadata }),
+    moveSending: chatMoveSending,
     assertDeliverableHere: (sessionId) => {
       assertChatRuntimeOwnedHere(sessionId, "arm a wait that wakes");
       if (agentCliOwnedByAnotherRuntime(sessionId)) {
@@ -90538,7 +91214,7 @@ export function createAgentChatService(args: {
       return true;
     }
     try {
-      return readCrossMachineMoveLock(readCrossMachineMove(sessionId)?.record) != null;
+      return chatMoveLock(sessionId) != null;
     } catch {
       return false;
     }
@@ -93411,6 +94087,10 @@ export function createAgentChatService(args: {
     // Interrupt active codex turn before teardown
     if (managed.runtime?.kind === "codex") {
       const runtime = managed.runtime;
+      // DAEX's own staged queue first (Codex's queue on the app-server goes
+      // with the archived thread): the interrupted turn's end would send it,
+      // and the close's save would keep it for a reopen to send.
+      cancelQueuedSteers(managed, runtime, "disposed");
       try {
         if (managed.session.threadId && runtime.activeTurnId) {
           let interruptedTurnId = runtime.activeTurnId;
@@ -93499,6 +94179,10 @@ export function createAgentChatService(args: {
     } else if (managed.runtime?.kind === "muse") {
       cancelQueuedSteers(managed, managed.runtime, "disposed");
       if (managed.runtime.busy) await interruptMuseTurn(managed, managed.runtime);
+    } else if (managed.runtime?.kind === "pi" || managed.runtime?.kind === "acp") {
+      // Before the close saves the chat, which would keep the queue for a
+      // reopen to send.
+      cancelQueuedSteers(managed, managed.runtime, "disposed");
     }
     // Whatever runtime this chat has (or none), a queue a limit held ends with it.
     cancelUsageLimitHeldSteers(managed, "disposed");
@@ -93667,6 +94351,9 @@ export function createAgentChatService(args: {
       // Read now, as for a chat below: the row is gone once deleteCli returns.
       const deletedCliChat = trackedCliIdentity(existing);
       const deletedCli = await cliLifecycle.deleteCli(existing, { remember: deleteOptions.remember === true });
+      // A CLI that continues on another machine: chats here that reported to
+      // it report there (its move record outlives the row).
+      keepForwardingForDeletedMovedCopy(trimmedSessionId);
       releaseRemoteWorkOfEndedChat(trimmedSessionId, "deleted");
       forgetRemoteWork(trimmedSessionId);
       try {
@@ -93711,6 +94398,9 @@ export function createAgentChatService(args: {
     // chat that no longer exists, and its sent capsule has no one to retry it.
     const crossMachineMove = readCrossMachineMove(trimmedSessionId);
     if (crossMachineMove) {
+      // Read before the record goes: a copy the chat moved away from still
+      // passes its reports on.
+      keepForwardingForDeletedMovedCopy(trimmedSessionId);
       crossMachineSource.outbox.remove(crossMachineMove.record.handoffId);
       crossMachineSource.writeMove(trimmedSessionId, null);
     }
@@ -101222,6 +101912,10 @@ export function createAgentChatService(args: {
     },
     shouldDefer: (schedule) => {
       if (getCrossMachineMoveLock(schedule.sessionId, "scheduled_work")) return true;
+      // The chat's move is being sent: the row stays scheduled, so a job the
+      // destination recreated is cancelled here once it lands (`onMoveOutcome`)
+      // instead of running on both machines, and a failed move fires it here.
+      if (chatMoveSending(schedule.sessionId)) return true;
       // Continue chats after restarts fires every cut-off chat at startup;
       // each one starts a provider process. A few at a time: the rest wait
       // for the scheduler's next retry (the same quiet hold as a busy chat).
@@ -101377,7 +102071,9 @@ export function createAgentChatService(args: {
         && (firedAt == null || envelope.event.metadata.scheduledWake.firedAt === firedAt));
     },
     fire: async (schedule, context) => {
-      if (getCrossMachineMoveLock(schedule.sessionId, "scheduled_work")) return { retry: true };
+      if (chatMoveHoldsDeliveryLogged(schedule.sessionId, "scheduled_work")) {
+        return { retry: true };
+      }
       // Armed while the parent still wanted it; it may have been put away since.
       if (isAutoResumeScheduledWork(schedule) && !subagentParentStillWants(schedule.sessionId)) {
         return { complete: true, outcomeSummary: "Not resumed: the chat that started this one was put away." };
@@ -101491,7 +102187,7 @@ ${schedule.prompt}`
       } catch (error) {
         // The owner brain fires it at its own boundary: give the claim back.
         if (error instanceof ChatRuntimeOwnedElsewhereError) return { retry: true };
-        if (isMovedAwayChatError(error)) return { retry: true };
+        if (isHeldForChatMove(error)) return { retry: true };
         const reason = error instanceof Error ? error.message : String(error);
         logger.warn("agent_chat.scheduled_wake_refused", {
           sessionId: schedule.sessionId,
@@ -101637,6 +102333,9 @@ ${schedule.prompt}`
       // A guest's draft keeps its author, which makes it a plain prompt
       // (`isPlainPromptMessage`) even when the owner sends it.
       const guestAuthor = author?.kind === "guest" ? author : null;
+      // Even a draft the person wrote fires on its own, so it waits out a move
+      // being sent; the row stays armed (`deliverDraft`).
+      assertChatNotMovingAway(sessionId, "draft_delivery");
       const row = sessionService.get(sessionId);
       if (row && !isChatToolType(row.toolType)) {
         // A terminal row has no chat to message, and `messageSession` would
@@ -103285,6 +103984,27 @@ ${schedule.prompt}`
       return true;
     },
     deliverExternalChildCompletion,
+    passMessageToMovedChat,
+    /**
+     * Something this chat's copy passed on after the chat moved away (a
+     * report, a scout's answer, a notice, a message) never got there: the
+     * router gave up after a day, or the machine refused it or no longer has
+     * the chat. Said here with the thing itself, so it is not lost without a
+     * trace (a scout's answer or a message has no child chat to tell).
+     */
+    noteForwardUndelivered: (input: {
+      sessionId: string;
+      machineName: string | null;
+      wake: Pick<ExternalParentWake, "childSessionId" | "wakeText" | "notice" | "hostReason">;
+      reason: ExternalWakeUndeliveredReason;
+    }): void => {
+      noteNotPassedOn(input.sessionId, {
+        text: input.wake.wakeText,
+        noun: notPassedOnNoun(input.wake),
+        machineName: input.machineName,
+        reason: input.reason,
+      });
+    },
     /**
      * The brain's wake router could not reach this child's parent elsewhere:
      * it is gone, or every retry for a day failed. Leaves the same notice the
@@ -103296,7 +104016,7 @@ ${schedule.prompt}`
       /** The parent's machine, when it is another one; named in the notice. */
       parentMachineName?: string | null;
       childTurnId: string | null;
-      reason: "parent_gone" | "gave_up" | "refused";
+      reason: ExternalWakeUndeliveredReason;
       /** The undelivered report, when the parent was a chat here: it goes up to a live ancestor. */
       wake?: ExternalParentWake;
     }): void => {
@@ -103319,7 +104039,7 @@ ${schedule.prompt}`
         // new parent) gives this report to the chat it reports to now, rather
         // than dropping it.
         const current = child.session.orchestrationParentSessionId?.trim() || "";
-        const target: LiveAncestor | null = current === input.parentSessionId
+        const target: RelinkTarget | null = current === input.parentSessionId
           ? relinkToLiveAncestor(child, input.parentSessionId)
           : current && current !== child.session.id && ancestorTakesReports(current)
             ? { sessionId: current, goneTitle: childAncestry.goneTitleOf(input.parentSessionId) }
@@ -103334,7 +104054,8 @@ ${schedule.prompt}`
             wakeText: composeChildWakeText({
               childTitle: input.wake.childTitle,
               childSessionId: input.wake.childSessionId,
-              relinkNote: relinkedReportNote(target.goneTitle),
+              // The moved chat is still this child's own parent: nothing is gone for it.
+              relinkNote: target.movedChat ? null : relinkedReportNote(target.goneTitle),
               summary: input.wake.summary,
             }),
           }, () => mergeEnvelopeStreams(readTranscriptEnvelopes(child), eventHistoryBySession.get(child.session.id) ?? []));

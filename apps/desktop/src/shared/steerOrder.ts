@@ -27,6 +27,16 @@ export function steerNoticeResolvesSteer(message: string): boolean {
 }
 
 /**
+ * Whether a steer's notice says it moved off this chat ("Queued message moved
+ * to ..."), to another machine or a new chat: its chip goes, but it was not
+ * sent here, so it is no `steerNoticeResolvesSteer`. A later queued row for
+ * the same id (it came back) shows it again.
+ */
+export function steerNoticeMovesSteer(message: string): boolean {
+  return /^Queued message moved to\b/i.test(message.trim());
+}
+
+/**
  * `items` sorted to `order` (a list of ids). Items `order` does not name keep
  * their relative place after the named ones; ids with no item are skipped.
  */

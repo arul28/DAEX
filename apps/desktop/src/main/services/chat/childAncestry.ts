@@ -20,6 +20,13 @@ type DeletedParentLink = { parentSessionId: string; title: string; at: number };
 
 export type LiveAncestor = { sessionId: string; goneTitle: string };
 
+/**
+ * Where a child whose parent is gone reports now: a live ancestor, or, with
+ * `movedChat`, its own parent's chat on the machine it moved to (the copy that
+ * was deleted here was only the one it left).
+ */
+export type RelinkTarget = LiveAncestor & { movedChat?: true };
+
 export type ChildAncestryDeps = {
   /** The machine-local JSON file the links live in. */
   linksFilePath: string;
