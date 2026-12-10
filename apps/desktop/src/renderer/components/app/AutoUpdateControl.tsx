@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowSquareOut, ArrowsClockwise, CheckCircle, GithubLogo, WarningCircle } from "@phosphor-icons/react";
+import { ArrowSquareOut, ArrowsClockwise, CheckCircle, GithubLogo, Sparkle, WarningCircle, X } from "@phosphor-icons/react";
 import { updateVersionLabel } from "../../../shared/updateVersions";
 import type { AppInfo, AutoUpdateSnapshot } from "../../../shared/types";
 import { openExternalUrl } from "../../lib/openExternal";
@@ -25,7 +25,31 @@ const RUNTIME_SKEW_TITLE = `${BRAND.NAME} has an update. Update ${BRAND.NAME} be
 // A check that fails before it reaches the network ends in milliseconds. Keep
 // "Checking…" up long enough to read, so Check again never looks like a no-op.
 const MIN_RETRY_FEEDBACK_MS = 800;
+/** How long the quiet "Updated to vX · What's new" pill stays visible after an automatic update. */
+const AUTOMATIC_UPDATE_PILL_TTL_MS = 24 * 60 * 60_000;
 type RuntimeVersionSkew = NonNullable<AppInfo["localRuntime"]>["versionSkew"];
+
+function automaticNoticeRemainingMs(installedAt: string, nowMs: number = Date.now()): number {
+  const installedAtMs = Date.parse(installedAt);
+  if (!Number.isFinite(installedAtMs)) return AUTOMATIC_UPDATE_PILL_TTL_MS;
+  return Math.max(0, installedAtMs + AUTOMATIC_UPDATE_PILL_TTL_MS - nowMs);
+}
+
+function captureAutomaticWhatsNewAnalytics(
+  outcome: "suppressed" | "opened" | "dismissed",
+): void {
+  void window.ade.analytics?.capture({
+    event: "ade_feature_used",
+    properties: {
+      feature: "updates",
+      action: "automatic_whats_new",
+      mode: outcome === "suppressed" ? "automatic" : "manual",
+      outcome,
+    },
+    dedupeKey: `automatic_whats_new:${outcome}`,
+    minimumIntervalMs: 60 * 60_000,
+  }).catch(() => undefined);
+}
 
 function versionLabel(version: string | null): string {
   return updateVersionLabel(version, "the latest update");
@@ -80,10 +104,12 @@ export function AutoUpdateControl() {
     });
   }, []);
 
-  // An update this computer installed itself opens "What's new" (catalogue
-  // pages, then the release notes). One pressed on another machine stays
-  // quiet here: nobody at this computer asked for it. Its only notice is the
-  // chats it set to continue, when there are any.
+  // A manual update this computer installed opens "What's new" (catalogue
+  // pages, then the release notes). Automatic updates (True Idle, Install on
+  // Quit, closed-app quiet updates) stay quiet on launch and surface a
+  // dismissible "Updated to vX · What's new" pill for 24 hours instead. One
+  // pressed on another machine stays quiet here too, showing only resumed chats
+  // when there are any.
   const announcedInstallRef = useRef<string | null>(null);
   const announceInstalled = useCallback((next: AutoUpdateSnapshot) => {
     const installed = next.recentlyInstalled;
@@ -91,20 +117,30 @@ export function AutoUpdateControl() {
     const key = `${installed.version}:${installed.installedAt}`;
     if (announcedInstallRef.current === key) return;
     announcedInstallRef.current = key;
-    if (!installed.requestedRemotely) {
-      openWhatsNewAfterUpdate({
-        version: installed.version,
-        fromVersion: installed.fromVersion ?? null,
-        resumedChats: installed.resumedChats ?? [],
-        changelogUrl: installed.releaseNotesUrl,
-        githubReleaseUrl: installed.githubReleaseUrl,
-        onClose: dismissInstalledNotice,
-      });
-    } else if ((installed.resumedChats?.length ?? 0) > 0) {
-      setReleaseNotesOpen(true);
-    } else {
-      dismissInstalledNotice();
+    if (installed.requestedRemotely) {
+      if ((installed.resumedChats?.length ?? 0) > 0) {
+        setReleaseNotesOpen(true);
+      } else {
+        dismissInstalledNotice();
+      }
+      return;
     }
+    if (installed.automatic === true) {
+      if (automaticNoticeRemainingMs(installed.installedAt) <= 0) {
+        dismissInstalledNotice();
+        return;
+      }
+      captureAutomaticWhatsNewAnalytics("suppressed");
+      return;
+    }
+    openWhatsNewAfterUpdate({
+      version: installed.version,
+      fromVersion: installed.fromVersion ?? null,
+      resumedChats: installed.resumedChats ?? [],
+      changelogUrl: installed.releaseNotesUrl,
+      githubReleaseUrl: installed.githubReleaseUrl,
+      onClose: dismissInstalledNotice,
+    });
   }, [dismissInstalledNotice]);
 
   useEffect(() => {
@@ -193,6 +229,47 @@ export function AutoUpdateControl() {
     dismissInstalledNotice();
   }, [dismissInstalledNotice]);
 
+  const handleOpenAutomaticWhatsNew = useCallback(() => {
+    const installed = snapshotRef.current.recentlyInstalled;
+    if (!installed) return;
+    captureAutomaticWhatsNewAnalytics("opened");
+    openWhatsNewAfterUpdate({
+      version: installed.version,
+      fromVersion: installed.fromVersion ?? null,
+      resumedChats: installed.resumedChats ?? [],
+      changelogUrl: installed.releaseNotesUrl,
+      githubReleaseUrl: installed.githubReleaseUrl,
+      requestedByUser: true,
+      onClose: dismissInstalledNotice,
+    });
+  }, [dismissInstalledNotice]);
+
+  const handleDismissAutomaticPill = useCallback(() => {
+    captureAutomaticWhatsNewAnalytics("dismissed");
+    dismissInstalledNotice();
+  }, [dismissInstalledNotice]);
+
+  // Auto-expire the quiet automatic-update pill after 24 hours if the window
+  // stays open across the boundary.
+  const automaticInstalledAt =
+    snapshot.recentlyInstalled?.automatic === true && !snapshot.recentlyInstalled.requestedRemotely
+      ? snapshot.recentlyInstalled.installedAt
+      : null;
+  useEffect(() => {
+    if (!automaticInstalledAt) return undefined;
+    const remainingMs = automaticNoticeRemainingMs(automaticInstalledAt);
+    if (remainingMs <= 0) {
+      dismissInstalledNotice();
+      return undefined;
+    }
+    const timer = window.setTimeout(() => {
+      dismissInstalledNotice();
+    }, remainingMs);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [automaticInstalledAt, dismissInstalledNotice]);
+
   const handleRestartToInstall = useCallback(async () => {
     const started = await requestDownloadedUpdateInstall(
       snapshot,
@@ -264,6 +341,14 @@ export function AutoUpdateControl() {
   const resumedChats = snapshot.recentlyInstalled?.resumedChats ?? [];
   const runtimeRequiresDesktopUpdate = runtimeSkew?.state === "runtime_newer";
   const showRuntimeSkewIndicator = runtimeRequiresDesktopUpdate && !shouldShowIndicator && !showUpdateError;
+  const showQuietAutomaticInstalledPill = Boolean(
+    automaticInstalledAt
+    && installedVersion
+    && automaticNoticeRemainingMs(automaticInstalledAt) > 0
+    && !shouldShowIndicator
+    && !showUpdateError
+    && !showRuntimeSkewIndicator,
+  );
 
   // A previous attempt quit but came back on the old version. Saying so beats
   // re-offering the identical button as if nothing had happened.
@@ -385,6 +470,37 @@ export function AutoUpdateControl() {
             <span>{BRAND.NAME} will quit and reopen</span>
           ) : null}
         </button>
+      ) : null}
+
+      {showQuietAutomaticInstalledPill && installedVersion ? (
+        <div
+          className={cn(
+            "ade-shell-control shrink-0 inline-flex items-center rounded-md",
+            "border border-border/60 bg-card/90 text-[11px] font-medium text-muted-fg",
+            "transition-colors duration-150",
+          )}
+          style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
+          data-testid="auto-update-quiet-pill"
+        >
+          <button
+            type="button"
+            className="inline-flex items-center gap-1.5 rounded-l-md px-2.5 py-1 transition-colors duration-150 hover:text-fg"
+            onClick={handleOpenAutomaticWhatsNew}
+            title={`See what changed in ${versionLabel(installedVersion)}`}
+          >
+            <Sparkle size={12} weight="fill" className="text-emerald-400" aria-hidden="true" />
+            <span>Updated to {versionLabel(installedVersion)} · What's new</span>
+          </button>
+          <button
+            type="button"
+            className="inline-flex items-center justify-center rounded-r-md px-1.5 py-1 text-muted-fg/75 transition-colors duration-150 hover:text-fg"
+            onClick={handleDismissAutomaticPill}
+            aria-label="Dismiss update notice"
+            title="Dismiss"
+          >
+            <X size={11} weight="bold" aria-hidden="true" />
+          </button>
+        </div>
       ) : null}
       <AutoUpdateErrorDialog
         snapshot={snapshot.status === "error" ? snapshot : lastErrorSnapshotRef.current ?? snapshot}

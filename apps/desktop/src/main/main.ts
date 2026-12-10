@@ -330,7 +330,11 @@ import {
 import { resolveMobileProjectIconDataUrl } from "./services/projects/projectIconThumbnail";
 import { decodeProjectIconUpload, importProjectIconBytes } from "./services/projects/projectIconResolver";
 import { normalizeStartupProjectState, resolveStartupProject } from "./services/projects/startupProjectResolver";
-import { selectUpdateWorkspaceRestore } from "./services/updates/updateWorkspace";
+import {
+  buildUpdateWorkspaceWindowSnapshot,
+  selectUpdateWorkspaceRestore,
+  type UpdateWorkspaceWindowState,
+} from "./services/updates/updateWorkspace";
 import { createAdeProjectService } from "./services/projects/adeProjectService";
 import { createConfigReloadService } from "./services/projects/configReloadService";
 import { IPC } from "../shared/ipc";
@@ -3183,6 +3187,9 @@ app.whenReady().then(async () => {
     if (BrowserWindow.getFocusedWindow()?.id === windowId || openWindows.length === 1) {
       persistWindowRepositoryTabs(windowId);
     }
+    if (!shutdownRequested && !autoUpdateService.isInstallQuitArmed()) {
+      persistUpdateWorkspace();
+    }
   };
   const ipcWindowScope = new AsyncLocalStorage<number | null>();
   const rpcSocketCleanupByRoot = new Map<string, () => void>();
@@ -3388,6 +3395,20 @@ app.whenReady().then(async () => {
     // died with it. Set ADE_DEV_RUNTIME_SYNC=1 to opt a dev brain in on purpose.
     disableSync: !app.isPackaged && process.env.ADE_DEV_RUNTIME_SYNC !== "1",
     preferServiceRepair: shouldRepairRuntimeServiceOnFallback,
+    onBrainKickstartRestart: (outcome) => {
+      productAnalyticsService.captureInternal({
+        event: "ade_feature_used",
+        surface: "desktop",
+        properties: {
+          feature: "updates",
+          action: "brain_kickstart_restart",
+          mode: "automatic",
+          outcome,
+        },
+        dedupeKey: `brain_kickstart_restart:${outcome}`,
+        minimumIntervalMs: 60 * 60_000,
+      });
+    },
     onRuntimeStatusChange: (status) => {
       broadcast(IPC.appRuntimeStatusChanged, status);
       // A service manager that refused the brain is the fleet failure nobody
@@ -3666,6 +3687,12 @@ app.whenReady().then(async () => {
     writeGlobalState(globalStatePath, withUpdateWorkspace(readGlobalState(globalStatePath)));
   };
 
+  const sanitizeRemoteBindingForWorkspace = (value: unknown): RemoteOpenProjectBinding | null => {
+    const parsed = sanitizeRendererProjectBinding(value);
+    if (parsed?.kind !== "remote") return null;
+    return persistableRemoteProjectBinding({ ...parsed, iconDataUrl: null });
+  };
+
   const withUpdateWorkspace = (current: GlobalState): GlobalState => {
     const localRoots: string[] = [];
     let fallbackActiveRoot: string | null = null;
@@ -3679,11 +3706,64 @@ app.whenReady().then(async () => {
     const activeLocalRoot = activeProjectRoot && localRoots.some((root) => pathsEqual(root, activeProjectRoot))
       ? activeProjectRoot
       : fallbackActiveRoot;
+
+    const windows: UpdateWorkspaceWindowState[] = [];
+    try {
+      const focusedWindowId = BrowserWindow.getFocusedWindow()?.id ?? null;
+      const openWindows = adeWindows().filter((win) => !win.isDestroyed());
+      for (const win of openWindows) {
+        let windowState: MainWindowState | null = null;
+        try {
+          const fullScreen = win.isFullScreen();
+          windowState = parseMainWindowState({
+            bounds: win.getNormalBounds(),
+            ...(win.isMaximized() && !fullScreen ? { maximized: true } : {}),
+            ...(fullScreen ? { fullScreen: true } : {}),
+          });
+        } catch (error) {
+          updateLogger.warn("autoUpdate.workspace_snapshot_bounds_failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+          captureError(error, {
+            handled: true,
+            level: "warning",
+            tags: { area: "auto_update", step: "workspace_snapshot_window_bounds" },
+            fingerprint: ["auto_update", "workspace_snapshot_window_bounds_failed"],
+          });
+        }
+        const winRepoTabs = windowRepositoryTabs.get(win.id) ?? windowRestoreRepositoryTabs.get(win.id) ?? null;
+        const winLocalRoots = Array.from(windowProjectTabRoots.get(win.id) ?? []);
+        const winActiveLocal = windowProjectRoots.get(win.id) ?? null;
+        const winActiveRemote = windowProjectBindings.get(win.id) ?? null;
+        windows.push(buildUpdateWorkspaceWindowSnapshot({
+          windowState,
+          focused: focusedWindowId != null && win.id === focusedWindowId,
+          repositoryTabs: winRepoTabs,
+          localTabRoots: winLocalRoots,
+          activeLocalRoot: winActiveLocal,
+          activeRemoteBinding: winActiveRemote,
+          normalizeProjectPath: normalizeProjectRoot,
+          sanitizeRemoteBinding: sanitizeRemoteBindingForWorkspace,
+        }));
+      }
+    } catch (error) {
+      updateLogger.warn("autoUpdate.workspace_snapshot_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      captureError(error, {
+        handled: true,
+        level: "warning",
+        tags: { area: "auto_update", step: "workspace_snapshot" },
+        fingerprint: ["auto_update", "workspace_snapshot_failed"],
+      });
+    }
+
     return {
       ...current,
       updateWorkspace: {
         localRoots,
         activeLocalRoot,
+        ...(windows.length > 0 ? { windows } : {}),
       },
     };
   };
@@ -3995,6 +4075,9 @@ app.whenReady().then(async () => {
       windowProjectBindings.set(windowId, binding);
     }
     persistLastRemoteProjectBinding(binding);
+    if (!shutdownRequested && !autoUpdateService.isInstallQuitArmed()) {
+      persistUpdateWorkspace();
+    }
     // Binding this window to a remote project must not tear down local
     // foreground services that other windows depend on. Only drop the
     // foreground if no other window is still working in a local project.
@@ -11486,7 +11569,7 @@ app.whenReady().then(async () => {
         setForegroundProject(firstOpenWindowProjectRoot());
       }
       scheduleProjectContextRebalance();
-      if (!autoUpdateService.isInstallQuitArmed()) persistUpdateWorkspace();
+      if (!shutdownRequested && !autoUpdateService.isInstallQuitArmed()) persistUpdateWorkspace();
     });
   };
 
@@ -11558,6 +11641,12 @@ app.whenReady().then(async () => {
       /** Opens the window on a project that lives on another machine. */
       remoteBinding?: RemoteOpenProjectBinding | null;
       bounds?: { x: number; y: number; width: number; height: number };
+      /** Saved bounds + maximized/full-screen state (used for multi-window update restore). */
+      restoreState?: MainWindowState | null;
+      /** Full ordered repository tab strip to restore in this window. */
+      repositoryTabs?: SavedWindowRepositoryTabs | null;
+      /** Background local project tab roots to authorize on this window. */
+      localTabRoots?: readonly string[];
       /** Fires once the window exists, before its project loads. */
       onWindow?: (win: BrowserWindow) => void;
     } = {},
@@ -11576,11 +11665,16 @@ app.whenReady().then(async () => {
       ?? (args.projectRoot || openWindows.length > 0
         ? null
         : readLastRemoteProjectBinding());
+    const normalizedRequestedLocal = args.projectRoot ? normalizeProjectRoot(args.projectRoot) : null;
+    const prewarmedLocalRoot = normalizedRequestedLocal && projectForRoot(normalizedRequestedLocal)
+      ? normalizedRequestedLocal
+      : null;
     const win = await createWindow({
       logger: getActiveContext().logger,
       bounds: args.bounds,
-      // A second window opens at the default spot, not on top of the first.
-      restoreState: openWindows.length === 0 ? readSavedMainWindowState() : null,
+      // A second window opens at the default spot, not on top of the first,
+      // unless an explicit `restoreState` (update multi-window restore) places it.
+      restoreState: args.restoreState ?? (openWindows.length === 0 ? readSavedMainWindowState() : null),
       // A tab dragged out into its own window is not where ADE lives; only a
       // window opened the ordinary way records its place.
       onWindowStateChange: args.bounds ? undefined : saveMainWindowState,
@@ -11588,10 +11682,24 @@ app.whenReady().then(async () => {
       onRendererGaveUp: (kind, detail) => startupRecovery?.noteWindowFailed(kind, detail),
       onCreated: (createdWindow) => {
         attachWheelZoom(createdWindow);
-        registerWindowSession(createdWindow, null, restoredRemoteBinding);
-        // The first window after every window closed reopens the saved tabs,
-        // unless it was opened for one project.
-        if (openWindows.length === 0 && !args.projectRoot && !requestedRemote) {
+        registerWindowSession(createdWindow, prewarmedLocalRoot, restoredRemoteBinding);
+        if (args.localTabRoots && args.localTabRoots.length > 0) {
+          const authorizedRoots = new Set<string>(prewarmedLocalRoot ? [prewarmedLocalRoot] : []);
+          for (const root of args.localTabRoots) {
+            const normalized = normalizeProjectRoot(root);
+            if (!normalized || !projectForRoot(normalized)) continue;
+            authorizedRoots.add(normalized);
+            rememberWindowKnownLocalProjectRoot(createdWindow.id, normalized);
+          }
+          if (authorizedRoots.size > 0) {
+            windowProjectTabRoots.set(createdWindow.id, authorizedRoots);
+          }
+        }
+        if (args.repositoryTabs && args.repositoryTabs.tabs.length > 0) {
+          windowRestoreRepositoryTabs.set(createdWindow.id, args.repositoryTabs);
+        } else if (openWindows.length === 0 && !args.projectRoot && !requestedRemote) {
+          // The first window after every window closed reopens the saved tabs,
+          // unless it was opened for one project.
           markWindowRepositoryTabsRestore(createdWindow.id);
         }
         args.onWindow?.(createdWindow);
@@ -11599,10 +11707,21 @@ app.whenReady().then(async () => {
       onCloseRequested: handleMainWindowCloseRequested,
     });
     builtInBrowserService.attachToWindow(win);
-    if (args.projectRoot) {
+    if (prewarmedLocalRoot) {
+      bindWindowToProject(win.id, prewarmedLocalRoot, {
+        emit: true,
+        foreground: !args.restoreState,
+      });
+      if (args.localTabRoots && args.localTabRoots.length > 0) {
+        rememberWindowProjectTabs(win.id, [...args.localTabRoots]);
+      }
+    } else if (args.projectRoot) {
       await ipcWindowScope.run(win.id, async () => {
         await switchProjectFromDialog(args.projectRoot!);
       });
+      if (args.localTabRoots && args.localTabRoots.length > 0) {
+        rememberWindowProjectTabs(win.id, [...args.localTabRoots]);
+      }
     } else if (restoredRemoteBinding) {
       // Binding-changed alone drives the remote view and title; skip the
       // standalone projectChanged(null) precursor so the renderer never sees a
@@ -13079,6 +13198,16 @@ app.whenReady().then(async () => {
     saved: savedUpdateState.updateWorkspace,
     normalizeProjectPath: normalizeProjectRoot,
     isLikelyRepoRoot,
+    parseRemoteBinding: sanitizeRemoteBindingForWorkspace,
+    onParseWarning: (reason) => {
+      updateLogger.warn("autoUpdate.workspace_restore_parse_warning", { reason });
+      captureError(new Error(`Update workspace restore parse warning: ${reason}`), {
+        handled: true,
+        level: "warning",
+        tags: { area: "auto_update", step: "workspace_restore_parse", reason },
+        fingerprint: ["auto_update", "workspace_restore_parse_warning", reason],
+      });
+    },
   });
   if (savedUpdateState.restoreUpdateWorkspaceOnLaunch && !quitInstallLaunch) {
     const cleared = readGlobalState(globalStatePath);
@@ -13087,6 +13216,8 @@ app.whenReady().then(async () => {
       restoreUpdateWorkspaceOnLaunch: false,
     });
   }
+  const primaryRestoredWindow = updateWorkspaceRestore.windows[0] ?? null;
+  const secondaryRestoredWindows = updateWorkspaceRestore.windows.slice(1);
   // The launch that lands an install is the only one that arms a resume. The
   // previous process persisted the chats it interrupted into the pending
   // install, and reconcile has just moved them onto `recentlyInstalledUpdate`.
@@ -13095,13 +13226,14 @@ app.whenReady().then(async () => {
   const resumedAfterUpdate = savedUpdateState.recentlyInstalledUpdate?.resumedChats ?? [];
   // The parts of this launch that reach a project. The wait below and the blocks
   // it guards read the same names, so the two cannot drift apart.
-  const restoresUpdateWorkspace = updateWorkspaceRestore.localRoots.length > 0;
+  const restoresUpdateWorkspace = updateWorkspaceRestore.windows.length > 0;
+  const warmsUpdateWorkspaceLocalRoots = updateWorkspaceRestore.localRoots.length > 0;
   const armsResume = resumedAfterUpdate.length > 0;
   // The launch's projects open while the first window is already on screen:
   // its renderer shows the "Starting ADE" splash until they settle (its window
   // session waits on `startupProjectOpen`), so there is no welcome-screen
   // flash, and no launch without a window while a project opens.
-  const opensProjectsAtLaunch = shouldOpenStartupProject || restoresUpdateWorkspace || armsResume;
+  const opensProjectsAtLaunch = shouldOpenStartupProject || warmsUpdateWorkspaceLocalRoots || armsResume;
   const openLaunchProjects = async (): Promise<void> => {
     // The post-update transaction refuses every project while its update window is
     // open: opened during it, a project comes back as "ADE is applying an update"
@@ -13109,7 +13241,7 @@ app.whenReady().then(async () => {
     // resume with no project to ask — which is how a checked "resume chats" box
     // disappears without a trace. Only a launch that reaches a project waits; the
     // machine the transaction owns past the wait is one this launch cannot fix.
-    if (postUpdateTransactionDone && (shouldOpenStartupProject || restoresUpdateWorkspace || armsResume)) {
+    if (postUpdateTransactionDone && (shouldOpenStartupProject || warmsUpdateWorkspaceLocalRoots || armsResume)) {
       const transactionFinished = await settledWithin(
         postUpdateTransactionDone.then(() => true),
         POST_UPDATE_TRANSACTION_WAIT_MS,
@@ -13143,7 +13275,7 @@ app.whenReady().then(async () => {
       }
     }
 
-    if (restoresUpdateWorkspace) {
+    if (warmsUpdateWorkspaceLocalRoots) {
       const warmOrder = [
         ...updateWorkspaceRestore.localRoots.filter((root) => !pathsEqual(root, updateWorkspaceRestore.activeLocalRoot)),
         ...(updateWorkspaceRestore.activeLocalRoot ? [updateWorkspaceRestore.activeLocalRoot] : []),
@@ -13193,12 +13325,15 @@ app.whenReady().then(async () => {
 
   // Before the opens settle this is the saved remote binding when the launch
   // opens no local project; `bindLaunchWindow` corrects it afterwards.
-  const initialRemoteProjectBinding =
-    shouldOpenStartupProject || restoresUpdateWorkspace ? null : savedRemoteProjectBinding;
+  const initialRemoteProjectBinding = shouldOpenStartupProject
+    ? null
+    : restoresUpdateWorkspace
+      ? (primaryRestoredWindow?.activeRemoteBinding ?? null)
+      : savedRemoteProjectBinding;
   markMainBoot("firstWindowCreateMs");
   const initialWindowLoad = createWindow({
     logger: getActiveContext().logger,
-    restoreState: parseMainWindowState(saved.mainWindow),
+    restoreState: primaryRestoredWindow?.windowState ?? parseMainWindowState(saved.mainWindow),
     onWindowStateChange: saveMainWindowState,
     onRendererRecovery: reportRendererRecovery,
     onRendererGaveUp: (kind, detail) => startupRecovery?.noteWindowFailed(kind, detail),
@@ -13206,7 +13341,11 @@ app.whenReady().then(async () => {
       attachWheelZoom(createdWindow);
       registerWindowSession(createdWindow, null, initialRemoteProjectBinding);
       // Every launch reopens the saved repository tabs, after an update too.
-      markWindowRepositoryTabsRestore(createdWindow.id);
+      if (primaryRestoredWindow?.repositoryTabs && primaryRestoredWindow.repositoryTabs.tabs.length > 0) {
+        windowRestoreRepositoryTabs.set(createdWindow.id, primaryRestoredWindow.repositoryTabs);
+      } else {
+        markWindowRepositoryTabsRestore(createdWindow.id);
+      }
     },
     onCloseRequested: handleMainWindowCloseRequested,
     hidden: quitInstallLaunch,
@@ -13255,12 +13394,25 @@ app.whenReady().then(async () => {
   // Binds the first window to what the launch opened, as it was bound when it
   // was created after the opens.
   const bindLaunchWindow = (): void => {
-    const restoredLocalRoots = updateWorkspaceRestore.localRoots.filter((root) => projectForRoot(root) != null);
-    const restoredActiveRoot = restoredLocalRoots.find((root) => pathsEqual(root, updateWorkspaceRestore.activeLocalRoot))
-      ?? restoredLocalRoots[0]
-      ?? null;
-    const remoteBinding =
-      shouldOpenStartupProject || restoredLocalRoots.length > 0 ? null : savedRemoteProjectBinding;
+    const primaryLocalCandidates = primaryRestoredWindow?.localRoots ?? [];
+    const restoredLocalRoots = primaryLocalCandidates.filter((root) => projectForRoot(root) != null);
+    const primaryActiveRemote = primaryRestoredWindow?.activeRemoteBinding ?? null;
+    // Only bind a local project when the saved active tab was itself local.
+    // Leaving `restoredActiveRoot` null for an active cloud tab or Home lets
+    // TopBar activate the cloud tab (or stay on Home) from `repositoryTabs`.
+    const primaryActiveLocal = primaryRestoredWindow?.activeLocalRoot ?? null;
+    const restoredActiveRoot = primaryActiveRemote
+      ? null
+      : (
+          primaryActiveLocal
+            ? (restoredLocalRoots.find((root) => pathsEqual(root, primaryActiveLocal)) ?? restoredLocalRoots[0] ?? null)
+            : null
+        );
+    const remoteBinding = shouldOpenStartupProject
+      ? null
+      : restoresUpdateWorkspace
+        ? primaryActiveRemote
+        : (restoredLocalRoots.length > 0 ? null : savedRemoteProjectBinding);
     const windowProjectRoot = remoteBinding
       ? null
       : shouldOpenStartupProject ? activeProjectRoot : restoredActiveRoot;
@@ -13268,6 +13420,9 @@ app.whenReady().then(async () => {
     assignWindowSession(initialWindow.id, windowProjectRoot, remoteBinding);
     if (restoredLocalRoots.length > 0) {
       rememberWindowProjectTabs(initialWindow.id, restoredLocalRoots);
+    }
+    if (primaryRestoredWindow?.repositoryTabs && primaryRestoredWindow.repositoryTabs.tabs.length > 0) {
+      windowRestoreRepositoryTabs.set(initialWindow.id, primaryRestoredWindow.repositoryTabs);
     }
     // The opens made their project the foreground one already; this only
     // matters when another window's focus moved it meanwhile.
@@ -13302,6 +13457,57 @@ app.whenReady().then(async () => {
     } finally {
       startupProjectOpen = null;
       releaseStartupWindow();
+    }
+  } else if (restoresUpdateWorkspace) {
+    bindLaunchWindow();
+  }
+  if (!quitInstallLaunch && !shutdownRequested && secondaryRestoredWindows.length > 0) {
+    for (const secondary of secondaryRestoredWindows) {
+      if (shutdownRequested) break;
+      try {
+        const secondaryLocalRoots = secondary.localRoots.filter((root) => projectForRoot(root) != null);
+        // Only bind a local project when the saved active tab was itself local,
+        // leaving active cloud tabs or Home to `repositoryTabs`.
+        const secondaryActiveLocal = secondary.activeRemoteBinding
+          ? null
+          : (
+              secondary.activeLocalRoot
+                ? (secondaryLocalRoots.find((root) => pathsEqual(root, secondary.activeLocalRoot)) ?? secondaryLocalRoots[0] ?? null)
+                : null
+            );
+        await openAdeWindow({
+          projectRoot: secondaryActiveLocal,
+          remoteBinding: secondary.activeRemoteBinding,
+          restoreState: secondary.windowState,
+          repositoryTabs: secondary.repositoryTabs,
+          localTabRoots: secondaryLocalRoots,
+        });
+      } catch (error) {
+        updateLogger.warn("autoUpdate.workspace_restore_window_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+        captureError(error, {
+          handled: true,
+          level: "warning",
+          tags: { area: "auto_update", step: "workspace_restore_window" },
+          fingerprint: ["auto_update", "workspace_restore_window_failed"],
+        });
+      }
+    }
+    if (!initialWindow.isDestroyed()) {
+      // Secondary local windows that were not pre-warmed can shift
+      // `activeProjectRoot` via `switchProjectFromDialog`; restore the primary
+      // window's project as the foreground runtime as well as OS focus.
+      const primaryBoundRoot = windowProjectRoots.get(initialWindow.id) ?? null;
+      if (primaryBoundRoot && activeProjectRoot !== normalizeProjectRoot(primaryBoundRoot)) {
+        setForegroundProject(primaryBoundRoot, { persistRecent: false });
+      }
+      if (primaryRestoredWindow?.focused) {
+        initialWindow.focus();
+      }
+    }
+    if (!shutdownRequested && !autoUpdateService.isInstallQuitArmed()) {
+      persistUpdateWorkspace();
     }
   }
   builtInBrowserService.attachToWindow(initialWindow);

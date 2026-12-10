@@ -56,6 +56,8 @@ describe("serviceManagerOwnsRuntimeRecovery", () => {
 import {
   installLaunchdService,
   isLaunchdPrintRunning,
+  kickstartLaunchdServiceImmediate,
+  kickstartLaunchdServiceImmediateAsync,
   launchAgentPath,
   parseLaunchdPrintPid,
   renderLaunchdPlist,
@@ -1054,7 +1056,7 @@ describe("launchd service install", () => {
     let loadSeen = false;
     let printsAfterLoad = 0;
     const spawnSync: ServiceManagerSpawnSync = (command, args) => {
-      if (command === "launchctl" && args[0] === "bootstrap") {
+      if (command === "launchctl" && (args[0] === "bootstrap" || (args[0] === "kickstart" && args[1] === "-k"))) {
         loadSeen = true;
         return { status: 0, stdout: "", stderr: "" };
       }
@@ -1113,6 +1115,112 @@ describe("launchd service install", () => {
     expect(result.ok).toBe(true);
     expect(registered.get(ADE_RUNTIME_SERVICE_NAME)?.state).toBe("running");
     expect(registered.has(resolveWatchdogServiceName())).toBe(true);
+  });
+
+  it("uses launchctl kickstart -k to bypass ThrottleInterval on intentional restart when plist is unchanged", async () => {
+    const homeDir = makeTempHome("ade-launchd-kickstart-k-");
+    const servicePath = launchAgentPath(homeDir);
+    fs.mkdirSync(path.dirname(servicePath), { recursive: true });
+    const plist = renderLaunchdPlist(serviceCommand, homeDir);
+    // Crash-loop protection MUST stay at 10s in the plist.
+    expect(plist).toContain("<key>ThrottleInterval</key>\n  <integer>10</integer>");
+    fs.writeFileSync(servicePath, plist, "utf8");
+
+    const launchctlCalls: string[][] = [];
+    const killed: Array<{ pid: number; signal: NodeJS.Signals | number }> = [];
+    const { spawnSync: baseSpawnSync, registered } = fakeLaunchd({ initial: "running", pid: 1234 });
+    const spawnSync: ServiceManagerSpawnSync = (command, args, options) => {
+      if (command === "launchctl") launchctlCalls.push([...args]);
+      return baseSpawnSync(command, args, options);
+    };
+
+    const result = await install({
+      command: serviceCommand,
+      spawnSync,
+      homeDir,
+      env: { ...process.env, ADE_FORCE_RUNTIME_SERVICE_RESTART: "1" },
+      currentPid: 9999,
+      parentPid: () => null,
+      terminateDeps: { kill: (pid, signal) => killed.push({ pid, signal }), pidAlive: () => false },
+    });
+
+    expect(result).toMatchObject({
+      ok: true,
+      restarted: true,
+      kickstartMode: "kickstart_k",
+    });
+    // Graceful SIGTERM runs before kickstart -k so the old Brain writes its planned-stop recovery record.
+    expect(killed).toContainEqual({ pid: 1234, signal: "SIGTERM" });
+    expect(launchctlCalls).toContainEqual(["kickstart", "-k", currentLaunchdDomain()]);
+    // Fast kickstart -k path skips unload/bootstrap churn when the plist is unchanged.
+    expect(launchctlCalls.some((args) => args[0] === "unload" && args[1] === servicePath)).toBe(false);
+    expect(registered.get(ADE_RUNTIME_SERVICE_NAME)?.pid).not.toBe(1234);
+  });
+
+  it("falls back cleanly to unload/load when launchctl kickstart -k fails", async () => {
+    const homeDir = makeTempHome("ade-launchd-kickstart-k-fallback-");
+    const servicePath = launchAgentPath(homeDir);
+    fs.mkdirSync(path.dirname(servicePath), { recursive: true });
+    fs.writeFileSync(servicePath, renderLaunchdPlist(serviceCommand, homeDir), "utf8");
+
+    const launchctlCalls: string[][] = [];
+    const { spawnSync: baseSpawnSync, registered } = fakeLaunchd({ initial: "running", pid: 1234 });
+    const spawnSync: ServiceManagerSpawnSync = (command, args, options) => {
+      if (command === "launchctl") {
+        launchctlCalls.push([...args]);
+        if (args[0] === "kickstart" && args[1] === "-k") {
+          return { status: 113, stdout: "", stderr: "Could not find service" };
+        }
+      }
+      return baseSpawnSync(command, args, options);
+    };
+
+    const result = await install({
+      command: serviceCommand,
+      spawnSync,
+      homeDir,
+      env: { ...process.env, ADE_FORCE_RUNTIME_SERVICE_RESTART: "1" },
+      currentPid: 9999,
+      parentPid: () => null,
+      terminateDeps: { kill: () => {}, pidAlive: () => false },
+    });
+
+    expect(result).toMatchObject({
+      ok: true,
+      restarted: true,
+      kickstartMode: "kickstart_k_fallback",
+    });
+    expect(launchctlCalls.some((args) => args[0] === "kickstart" && args[1] === "-k")).toBe(true);
+    expect(launchctlCalls.some((args) => args[0] === "unload" && args[1] === servicePath)).toBe(true);
+    expect(launchctlCalls).toContainEqual(["kickstart", currentLaunchdDomain()]);
+    expect(registered.get(ADE_RUNTIME_SERVICE_NAME)?.state).toBe("running");
+  });
+
+  it("kickstartLaunchdServiceImmediate tries gui/<uid> then falls back to user/<uid>", async () => {
+    const seen: string[][] = [];
+    const run: ServiceManagerSpawnSync = (_command, args) => {
+      seen.push([...args]);
+      if (args[2]?.startsWith("gui/")) {
+        return { status: 113, stdout: "", stderr: "No gui domain" };
+      }
+      return { status: 0, stdout: "", stderr: "" };
+    };
+    const syncOutcome = kickstartLaunchdServiceImmediate(run);
+    expect(syncOutcome.ok).toBe(true);
+    expect(syncOutcome.domain).toMatch(/^user\/\d+$/);
+    expect(seen).toHaveLength(2);
+    expect(seen[0]?.[0]).toBe("kickstart");
+    expect(seen[0]?.[1]).toBe("-k");
+
+    const asyncOutcome = await kickstartLaunchdServiceImmediateAsync({
+      runAsync: async (_cmd, args) => ({
+        status: args[2]?.startsWith("gui/") ? 0 : 1,
+        stdout: "",
+        stderr: "",
+      }),
+    });
+    expect(asyncOutcome.ok).toBe(true);
+    expect(asyncOutcome.domain).toMatch(/^gui\/\d+$/);
   });
 
   it("reloads an unchanged launch agent when it is loaded but stopped", async () => {
@@ -1600,10 +1708,15 @@ function fakeLaunchd(options: {
       return result();
     }
     if (verb === "kickstart") {
-      const label = target.split("/").at(-1)!;
+      const hasKillFlag = args[1] === "-k";
+      const kickstartTarget = hasKillFlag ? args[2] : args[1];
+      const label = (kickstartTarget ?? "").split("/").at(-1)!;
       const entry = registered.get(label);
       if (!entry) return result(113, "", "Could not find service");
       entry.state = "running";
+      if (hasKillFlag) {
+        entry.pid = entry.pid === 7777 ? 7778 : 7777;
+      }
       return result();
     }
     return result();

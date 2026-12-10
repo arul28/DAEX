@@ -600,18 +600,30 @@ function cloneRecentlyInstalledUpdate(
   return update ? { ...update } : null;
 }
 
+/** How long a quiet automatic-update What's New pill remains eligible after install. */
+export const AUTOMATIC_INSTALLED_NOTICE_TTL_MS = 24 * 60 * 60_000;
+
 /**
  * Whether the installed notice should still be shown for a record.
  *
  * A record whose notice the user dismissed is kept in state for the one thing
  * it still owes: the continue rows it has not managed to arm yet. Two readers
  * need that same answer — the notice the launch reconciles, and the row it
- * consumes — so the record's owner answers it, in one place.
+ * consumes — so the record's owner answers it, in one place. Automatic updates
+ * also expire quietly after 24 hours so stale pills never linger across days.
  */
 export function shouldShowInstalledNotice(
   update: RecentlyInstalledUpdate | null | undefined,
+  nowMsValue: number = Date.now(),
 ): update is RecentlyInstalledUpdate {
-  return update != null && update.noticeDismissedAt == null;
+  if (update == null || update.noticeDismissedAt != null) return false;
+  if (update.automatic === true) {
+    const installedAtMs = Date.parse(update.installedAt);
+    if (Number.isFinite(installedAtMs) && nowMsValue - installedAtMs >= AUTOMATIC_INSTALLED_NOTICE_TTL_MS) {
+      return false;
+    }
+  }
+  return true;
 }
 
 // Backfill missing links and replace stale links from packages that did not
@@ -825,11 +837,13 @@ function reconcilePersistedUpdateState(args: {
   if (pendingInstall) {
     const installedTargetOrNewer = installLanded(args.currentVersion, pendingInstall.targetVersion);
     if (installedTargetOrNewer) {
+      const wasAutomatic = pendingInstall.automatic === true || pendingInstall.closeAfterInstall === true;
       nextState.recentlyInstalledUpdate = {
         version: args.currentVersion,
         installedAt: args.now,
         fromVersion: pendingInstall.fromVersion,
         ...(pendingInstall.requestedRemotely ? { requestedRemotely: true } : {}),
+        ...(wasAutomatic ? { automatic: true } : {}),
         releaseNotesUrl: buildReleaseNotesUrl(args.currentVersion, args.releaseNotesBaseUrl)
           ?? pendingInstall.releaseNotesUrl,
         githubReleaseUrl: buildGithubReleaseUrl(args.currentVersion, args.releaseRepository),
@@ -883,8 +897,10 @@ function reconcilePersistedUpdateState(args: {
   // A record the user dismissed is kept in state only for the continue rows it
   // still owes; it must not bring the notice back on the next launch.
   const installedUpdate = nextState.recentlyInstalledUpdate ?? null;
+  const reconcileNowMs = Date.parse(args.now);
+  const effectiveNowMs = Number.isFinite(reconcileNowMs) ? reconcileNowMs : Date.now();
   const recentlyInstalled = withGithubReleaseUrl(
-    cloneRecentlyInstalledUpdate(shouldShowInstalledNotice(installedUpdate) ? installedUpdate : null),
+    cloneRecentlyInstalledUpdate(shouldShowInstalledNotice(installedUpdate, effectiveNowMs) ? installedUpdate : null),
     args.releaseRepository,
   );
   if (
@@ -3449,6 +3465,7 @@ export function createAutoUpdateService({
           chats: droppedResumes.length,
         });
       }
+      const isAutomaticInstall = options.automaticInstall === true || options.closeAfterInstall === true;
       writeGlobalState(globalStatePath, {
         ...stateBeforeInstall,
         pendingInstallUpdate: {
@@ -3458,6 +3475,7 @@ export function createAutoUpdateService({
           requestedAt: now(),
           ...(options.requestedRemotely ? { requestedRemotely: true } : {}),
           ...(options.closeAfterInstall ? { closeAfterInstall: true } : {}),
+          ...(isAutomaticInstall ? { automatic: true } : {}),
           ...(resumedChats.length > 0 ? { resumedChats } : {}),
         },
         recentlyInstalledUpdate: undefined,

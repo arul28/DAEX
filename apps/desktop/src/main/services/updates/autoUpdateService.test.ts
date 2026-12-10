@@ -8,7 +8,11 @@ import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vite
 import { CancellationToken } from "builder-util-runtime";
 import { ElectronHttpExecutor } from "electron-updater/out/electronHttpExecutor";
 import { DebUpdater } from "electron-updater/out/DebUpdater";
-import { createAutoUpdateService } from "./autoUpdateService";
+import {
+  AUTOMATIC_INSTALLED_NOTICE_TTL_MS,
+  createAutoUpdateService,
+  shouldShowInstalledNotice,
+} from "./autoUpdateService";
 import { checkTrackSwitch } from "./trackSwitchGuard";
 import { deferToRunningWindowsInstall, takeWindowsInstallProgressReport, takeWindowsLaunchRequest } from "./windowsInstallProgress";
 import { switchUpdaterToNodeTransport } from "./updaterNetRecovery";
@@ -4423,6 +4427,94 @@ describe("Traffic Cop credential isolation & kill-switch contracts", () => {
     await service.refreshPolicy();
     expect(service.getSnapshot().track?.rolloutHalted).toBeUndefined();
     service.dispose();
+  });
+
+  it("propagates automatic=true from pendingInstallUpdate to recentlyInstalledUpdate for True Idle and Install-on-Quit and expires after 24h", async () => {
+    const statePath = makeStatePath();
+    const updaterCacheDir = makeUpdaterCacheDir();
+    const installedAt = "2026-12-09T10:00:00.000Z";
+    const installedAtMs = Date.parse(installedAt);
+
+    // 1. True Idle automatic install writes pendingInstallUpdate.automatic = true.
+    const updateInfo = { version: "1.2.150" };
+    const updater = Object.assign(new FakeAutoUpdater(), {
+      downloadUpdate: vi.fn(async () => {
+        updater.emit("update-downloaded", updateInfo);
+        return undefined;
+      }),
+    });
+    updater.checkForUpdates.mockImplementation(async () => {
+      updater.emit("checking-for-update");
+      updater.emit("update-available", updateInfo);
+      return { updateInfo };
+    });
+
+    const serviceBeforeQuit = createAutoUpdateService({
+      logger: makeLogger(),
+      currentVersion: "1.2.149",
+      globalStatePath: statePath,
+      updaterCacheDir,
+      getDiskSpace: () => ({ availableBytes: 8 * 1024 * 1024 * 1024, volumePath: "/Volumes/Test" }),
+      autoCheckEnabled: false,
+      now: () => installedAt,
+      updater,
+    });
+    await serviceBeforeQuit.checkForUpdates({ userInitiated: true });
+    await serviceBeforeQuit.quitAndInstall(false, { automaticInstall: true });
+    expect(readGlobalState(statePath).pendingInstallUpdate?.automatic).toBe(true);
+    serviceBeforeQuit.dispose();
+
+    // 2. Relaunch on 1.2.150 reconciles automatic=true onto recentlyInstalledUpdate.
+    const relaunched = createAutoUpdateService({
+      logger: makeLogger(),
+      currentVersion: "1.2.150",
+      globalStatePath: statePath,
+      updaterCacheDir,
+      autoCheckEnabled: false,
+      now: () => new Date(installedAtMs + 60_000).toISOString(),
+      updater: new FakeAutoUpdater(),
+    });
+    expect(relaunched.getSnapshot().recentlyInstalled).toMatchObject({
+      version: "1.2.150",
+      fromVersion: "1.2.149",
+      automatic: true,
+    });
+    relaunched.dispose();
+
+    // 3. Install-on-Quit (closeAfterInstall=true, even without explicit automatic field from an older build)
+    // also reconciles automatic=true, while manual installs omit automatic.
+    writeGlobalState(statePath, {
+      pendingInstallUpdate: {
+        fromVersion: "1.2.150",
+        targetVersion: "1.2.151",
+        releaseNotesUrl: null,
+        requestedAt: installedAt,
+        closeAfterInstall: true,
+      },
+    });
+    const quitLanded = createAutoUpdateService({
+      logger: makeLogger(),
+      currentVersion: "1.2.151",
+      globalStatePath: statePath,
+      updaterCacheDir,
+      autoCheckEnabled: false,
+      now: () => installedAt,
+      updater: new FakeAutoUpdater(),
+    });
+    expect(quitLanded.getSnapshot().recentlyInstalled?.automatic).toBe(true);
+    quitLanded.dispose();
+
+    // 4. 24-hour TTL expires automatic notices while manual notices stay unaffected.
+    const automaticNotice = {
+      version: "1.2.151",
+      installedAt,
+      automatic: true,
+      releaseNotesUrl: null,
+      githubReleaseUrl: null,
+    };
+    expect(shouldShowInstalledNotice(automaticNotice, installedAtMs + AUTOMATIC_INSTALLED_NOTICE_TTL_MS - 1)).toBe(true);
+    expect(shouldShowInstalledNotice(automaticNotice, installedAtMs + AUTOMATIC_INSTALLED_NOTICE_TTL_MS)).toBe(false);
+    expect(shouldShowInstalledNotice({ ...automaticNotice, automatic: undefined }, installedAtMs + AUTOMATIC_INSTALLED_NOTICE_TTL_MS * 2)).toBe(true);
   });
 });
 

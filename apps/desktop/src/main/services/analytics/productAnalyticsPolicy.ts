@@ -279,6 +279,11 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   "update_blocked",
   "account_track_switch",
   "brain_quiet_auto_update",
+  // Feature "updates": Chapter 3 Wave 1 macOS instant `launchctl kickstart -k`
+  // restart outcomes (`completed` | `fallback` | `failed`) and quiet automatic
+  // What's New pill (`suppressed` | `opened` | `dismissed`). Closed enums only.
+  "brain_kickstart_restart",
+  "automatic_whats_new",
   "scope_selected",
   // A peer settle-tuple write that had to be reconciled through the chokepoint.
   "settle_remote_write_reconciled",
@@ -908,6 +913,9 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     "crash_strike", "quarantined", "rolled_back", "rollback_failed",
     "revoked", "halted",
     "skipped_compat", "skipped_halted", "skipped_revoked",
+    // macOS `launchctl kickstart -k` intentional restart fallback (`brain_kickstart_restart`)
+    // and quiet automatic What's New pill suppression/dismissal (`automatic_whats_new`).
+    "fallback", "suppressed", "dismissed",
     // Repair ran and the credential store is readable, but nothing on this
     // computer can open what was set aside — the user has to sign in again.
     // Distinct from `failed`, which means the repair itself did not run: the

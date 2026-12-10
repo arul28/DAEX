@@ -158,6 +158,24 @@ export function AnnouncementsHost() {
     const openAfterUpdate = (event: Event) => {
       const detail = (event as CustomEvent<AfterUpdateDetail>).detail;
       if (!detail) return;
+      if (detail.requestedByUser) {
+        // Explicit user click on the quiet automatic-update pill: open at once
+        // without unasked rate-limiting, boot-splash delay, or quiet-input wait.
+        cancelArrival();
+        markAfterUpdateAnnounced(detail.version);
+        const pages = dueAnnouncements();
+        setShowing({
+          pages,
+          notes: {
+            digest: releaseNotesDigest(detail.version, detail.fromVersion),
+            resumedChats: detail.resumedChats,
+            changelogUrl: detail.changelogUrl,
+            githubReleaseUrl: detail.githubReleaseUrl,
+          },
+          onClose: detail.onClose,
+        });
+        return;
+      }
       // Enforce rollback guard, deduplication, and the Beta 24 h rate limit.
       // When skipped (e.g. rollback or Beta rate-limit), stay quiet and dismiss
       // the notice without advancing lastAnnouncedVersion so skipped notes roll up.

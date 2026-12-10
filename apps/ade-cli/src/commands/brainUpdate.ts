@@ -170,6 +170,8 @@ type BrainUpdateManifest = {
   nativeArchivePath: string;
   restartService: boolean;
   force?: boolean;
+  /** True when staged by an automatic closed-app quiet update. */
+  automatic?: boolean;
   createdAt: string;
 };
 
@@ -233,6 +235,8 @@ export type BrainUpdateDeps = {
    * without interrupting active work.
    */
   canApplyStaged?: () => Promise<{ allowed: boolean; reason?: string }>;
+  /** Marks the staged update as automatic (closed-app quiet update) for quiet What's New. */
+  automatic?: boolean;
   /** Lists local database files for `dbCompat` downgrade safety checks. Injected in tests. */
   listDatabasePaths?: () => Array<{ label: string; dbPath: string }>;
   /** Verifies post-restart brain health on the expected version. Injected in tests. */
@@ -1235,6 +1239,7 @@ export function requestBrainServiceRestart(
       env: {
         ...(args.env ?? process.env),
         ADE_ALLOW_RUNTIME_SERVICE_SELF_MUTATION: "1",
+        ADE_FORCE_RUNTIME_SERVICE_RESTART: "1",
       },
     },
   );
@@ -1643,6 +1648,7 @@ async function applyStagedBrainUpdate(
         },
         writeStatus,
         force: manifest.force,
+        automatic: manifest.automatic === true,
         verifyHealth: deps.verifyHealth,
       });
       if ("runtimeOnly" in mac) {
@@ -1676,6 +1682,7 @@ async function applyStagedBrainUpdate(
         },
         writeStatus,
         force: manifest.force,
+        automatic: manifest.automatic === true,
         verifyHealth: deps.verifyHealth,
       });
       if ("runtimeOnly" in windows) {
@@ -2010,6 +2017,7 @@ async function applyStagedBrainUpdate(
           source: "brain_update",
           verified: true,
           verifiedAt,
+          ...(manifest.automatic ? { automatic: true } : {}),
         },
         minCompatLevel: DB_COMPAT_LEVEL,
         env: policyEnv,
@@ -2791,6 +2799,7 @@ export async function runBrainUpdateCommand(
       nativeArchivePath,
       restartService: options.restartService,
       force: options.force,
+      ...(deps.automatic === true || Boolean(deps.canApplyStaged) ? { automatic: true } : {}),
       createdAt: nowIso(deps),
     };
     const manifestPath = path.join(tmpDir, "manifest.json");

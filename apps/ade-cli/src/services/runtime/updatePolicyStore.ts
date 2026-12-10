@@ -58,6 +58,8 @@ export type RecentlyInstalledMachineUpdate = {
   verified: boolean;
   /** ISO-8601 timestamp when verification succeeded. */
   verifiedAt?: string | null;
+  /** True when applied automatically (closed-app quiet Brain update). */
+  automatic?: boolean;
 };
 
 export type UpdatePolicy = {
@@ -155,6 +157,7 @@ function normalizeRecentlyInstalled(raw: unknown): RecentlyInstalledMachineUpdat
     source,
     verified,
     ...(verifiedAt ? { verifiedAt } : {}),
+    ...(raw.automatic === true ? { automatic: true } : {}),
   };
 }
 
@@ -757,6 +760,7 @@ function syncRecentlyInstalledToDesktopState(args: {
     version: args.update.version,
     installedAt: args.update.installedAt,
     ...(args.update.fromVersion ? { fromVersion: args.update.fromVersion } : {}),
+    ...(args.update.automatic ? { automatic: true } : {}),
     releaseNotesUrl: null,
     githubReleaseUrl: `https://github.com/${repo}/releases/tag/${tag}`,
     ...(args.update.verified && args.update.verifiedAt ? { serviceUpdatedAt: args.update.verifiedAt } : {}),

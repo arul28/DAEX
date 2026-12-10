@@ -310,6 +310,13 @@ export type RecentlyInstalledUpdate = {
    * asked for it, so this machine skips the after-update "What's new".
    */
   requestedRemotely?: boolean;
+  /**
+   * True when the update was applied automatically (True Idle auto-apply,
+   * Install-on-Quit, or closed-app quiet Brain update). Stays quiet on launch
+   * instead of auto-opening What's New, showing a dismissible top-bar pill for
+   * 24 hours so the user can open What's New on demand.
+   */
+  automatic?: boolean;
   releaseNotesUrl: string | null;
   githubReleaseUrl: string | null;
   /**

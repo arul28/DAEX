@@ -1,7 +1,17 @@
 import { spawnSync } from "node:child_process";
 import type { ServiceManagerResult, ServiceManagerSpawnSync, ServiceManagerStatusResult } from "./common";
 import { ADE_RUNTIME_SERVICE_NAME, isPidAlive } from "./common";
-import { getLaunchdServiceMainPid, getLaunchdServiceStatus, getLaunchdServiceStatusAsync, installLaunchdService, readLaunchdServiceHome, uninstallLaunchdService } from "./installLaunchd";
+import {
+  getLaunchdServiceMainPid,
+  getLaunchdServiceStatus,
+  getLaunchdServiceStatusAsync,
+  installLaunchdService,
+  kickstartLaunchdServiceImmediate,
+  kickstartLaunchdServiceImmediateAsync,
+  readLaunchdServiceHome,
+  uninstallLaunchdService,
+  type LaunchdKickstartRestartResult,
+} from "./installLaunchd";
 import { getSystemdServiceStatus, installSystemdService, readSystemdServiceHome, uninstallSystemdService } from "./installSystemd";
 import { readDetachedSupervisedBrainPid } from "./detachedSupervisor";
 import {
@@ -17,6 +27,23 @@ import { resolveMachineAdeDir } from "../services/projects/machineLayout";
 import { BRAND } from "../../../desktop/src/shared/brand";
 
 export type { ServiceManagerResult, ServiceManagerStatusResult } from "./common";
+export {
+  kickstartLaunchdServiceImmediate,
+  kickstartLaunchdServiceImmediateAsync,
+  type LaunchdKickstartRestartResult,
+};
+
+/**
+ * Intentionally restarts the macOS launchd runtime service immediately via
+ * `launchctl kickstart -k` without waiting for `ThrottleInterval`. No-op on
+ * non-macOS platforms.
+ */
+export async function kickstartRuntimeServiceImmediateAsync(): Promise<LaunchdKickstartRestartResult> {
+  if (process.platform !== "darwin") {
+    return { ok: false, domain: null, error: "unsupported_platform" };
+  }
+  return await kickstartLaunchdServiceImmediateAsync();
+}
 
 /** `systemctl` and `launchctl` answer at once; a hung one must not hold the caller (a brain's start). */
 const SERVICE_LOOKUP_TIMEOUT_MS = 2_000;

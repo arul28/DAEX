@@ -74,6 +74,8 @@ import type { Logger } from "../logging/logger";
 import {
   getRuntimeServiceStatus,
   getRuntimeServiceStatusAsync,
+  kickstartRuntimeServiceImmediateAsync,
+  type LaunchdKickstartRestartResult,
   type ServiceManagerStatusResult,
 } from "../../../../../ade-cli/src/serviceManager";
 import { ADE_RUNTIME_SERVICE_NAME as RUNTIME_SERVICE_NAME, isPidAlive } from "../../../../../ade-cli/src/serviceManager/common";
@@ -107,7 +109,8 @@ import {
   localRuntimeSourceCliStartupConnectMaxMs,
 } from "./localRuntimeTimeoutPolicy";
 import { callerReportsFailureParam, isInCapturedIpcCall } from "../../sentry/ipcCallScope";
-import { addSentryBreadcrumb } from "../../../shared/sentry/capture";
+import { addSentryBreadcrumb, captureError } from "../../../shared/sentry/capture";
+import { scrubFreeTextThenCut } from "../../../shared/sentry/scrub";
 import { forwardSignalToSentry } from "../../../shared/sentry/logBridge";
 import { BRAND } from "../../../shared/brand";
 import { defaultHomeSpellings } from "../../../shared/adeDirNames";
@@ -179,6 +182,8 @@ type RuntimeServiceManagerOutput = {
   restarted: boolean;
   /** The installer's typed failure stage; see `ServiceManagerResult.failureStep`. */
   failureStep: string | null;
+  /** macOS `launchctl kickstart -k` path outcome when applicable. */
+  kickstartMode?: "kickstart_k" | "kickstart_k_fallback" | null;
 };
 
 /**
@@ -213,6 +218,16 @@ type LocalRuntimeConnectionPoolOptions = {
    * "isolated" fires once per degradation, "primary" once per recovery.
    */
   onRuntimeModeChange?: (mode: "primary" | "isolated") => void;
+  /**
+   * Non-blocking macOS `launchctl kickstart -k` seam used after intentional
+   * takeover/retirement so launchd bypasses its 10s `ThrottleInterval`.
+   */
+  kickstartMacServiceAsync?: () => Promise<LaunchdKickstartRestartResult>;
+  /**
+   * Bounded telemetry callback for macOS intentional `launchctl kickstart -k`
+   * restarts (`completed`, `fallback`, or `failed`).
+   */
+  onBrainKickstartRestart?: (outcome: "completed" | "fallback" | "failed") => void;
 };
 
 /** Brain lifecycle steps an error report keeps (`diagnosticSnapshot().history`). */
@@ -1285,6 +1300,10 @@ export function parseRuntimeServiceManagerOutput(output: string): RuntimeService
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
   const record = parsed as Record<string, unknown>;
+  const kickstartMode =
+    record.kickstartMode === "kickstart_k" || record.kickstartMode === "kickstart_k_fallback"
+      ? record.kickstartMode
+      : null;
   return {
     ok: typeof record.ok === "boolean" ? record.ok : null,
     path: typeof record.path === "string" && record.path.trim() ? record.path.trim() : null,
@@ -1292,6 +1311,7 @@ export function parseRuntimeServiceManagerOutput(output: string): RuntimeService
     starting: record.starting === true,
     restarted: record.restarted === true,
     failureStep: typeof record.failureStep === "string" && record.failureStep.trim() ? record.failureStep.trim() : null,
+    ...(kickstartMode ? { kickstartMode } : {}),
   };
 }
 
@@ -2333,8 +2353,16 @@ export class LocalRuntimeConnectionPool {
       };
       this.logger.info(
         parsed?.starting ? "local_runtime.service_install_starting" : "local_runtime.service_install_succeeded",
-        payload,
+        {
+          ...payload,
+          ...(parsed?.kickstartMode ? { kickstartMode: parsed.kickstartMode } : {}),
+        },
       );
+      if (parsed?.kickstartMode) {
+        this.options.onBrainKickstartRestart?.(
+          parsed.kickstartMode === "kickstart_k" ? "completed" : "fallback",
+        );
+      }
       this.noteBrainHistory("install_succeeded", {
         restarted: parsed?.restarted === true,
         starting: parsed?.starting === true,
@@ -2352,6 +2380,9 @@ export class LocalRuntimeConnectionPool {
         failureStep: parsed?.failureStep ?? null,
       };
       this.logger.warn("local_runtime.service_install_failed", payload);
+      if (forceRestart && process.platform === "darwin") {
+        this.options.onBrainKickstartRestart?.("failed");
+      }
       this.noteBrainHistory("install_failed", {
         exitCode: code,
         failureStep: parsed?.failureStep ?? null,
@@ -4375,6 +4406,50 @@ export class LocalRuntimeConnectionPool {
     });
     if (!result.requested) return refuse(result.reason);
     this.logger.warn("local_runtime.older_brain_shutdown_requested", logFields);
+    // On macOS, launchd's plist keeps `ThrottleInterval 10` as crash-loop
+    // protection; letting KeepAlive respawn the service after an intentional
+    // older-brain takeover stalls handover for ~10s. Immediately invoke
+    // `launchctl kickstart -k` (non-blocking) to spawn the replacement now,
+    // falling back cleanly to KeepAlive/repair if kickstart fails.
+    if (process.platform === "darwin" || this.options.kickstartMacServiceAsync) {
+      const kickstart = this.options.kickstartMacServiceAsync ?? kickstartRuntimeServiceImmediateAsync;
+      try {
+        const kick = await kickstart();
+        if (kick.ok) {
+          this.logger.info("local_runtime.mac_kickstart_after_retire_succeeded", {
+            domain: kick.domain,
+            retiredPid: decision.pid,
+          });
+          this.options.onBrainKickstartRestart?.("completed");
+        } else {
+          const detail = scrubFreeTextThenCut(kick.error ?? "launchctl kickstart -k failed", 200);
+          this.logger.warn("local_runtime.mac_kickstart_after_retire_failed", {
+            retiredPid: decision.pid,
+            error: detail,
+          });
+          captureError(new Error(`macOS launchctl kickstart -k after retire failed: ${detail}`), {
+            handled: true,
+            level: "warning",
+            fingerprint: ["local_runtime", "mac_kickstart_after_retire_failed"],
+            tags: { area: "local_runtime", platform: "darwin", step: "retire_older_brain" },
+          });
+          this.options.onBrainKickstartRestart?.("fallback");
+        }
+      } catch (error) {
+        const detail = scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 200);
+        this.logger.warn("local_runtime.mac_kickstart_after_retire_failed", {
+          retiredPid: decision.pid,
+          error: detail,
+        });
+        captureError(error, {
+          handled: true,
+          level: "warning",
+          fingerprint: ["local_runtime", "mac_kickstart_after_retire_failed"],
+          tags: { area: "local_runtime", platform: "darwin", step: "retire_older_brain" },
+        });
+        this.options.onBrainKickstartRestart?.("fallback");
+      }
+    }
   }
 
   private async retryServiceInstallForIsolatedRecovery(): Promise<void> {

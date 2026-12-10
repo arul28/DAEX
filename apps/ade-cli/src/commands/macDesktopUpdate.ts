@@ -253,7 +253,12 @@ export function startMacAppService(
   run: MacCommandRunner,
 ): { ok: boolean; detail: string } {
   const result = run(app.executablePath, [app.cliPath, "brain", "start", "--json"], {
-    env: appCliEnv(app, env),
+    env: {
+      ...appCliEnv(app, env),
+      // Intentional restart onto the app's runtime: bypass launchd's 10s
+      // ThrottleInterval via `launchctl kickstart -k` instead of waiting.
+      ADE_FORCE_RUNTIME_SERVICE_RESTART: "1",
+    },
     timeout: APP_SERVICE_START_TIMEOUT_MS,
   });
   if (result.status === 0) return { ok: true, detail: "" };
@@ -325,6 +330,7 @@ async function installOverClosedApp(args: {
   downloadFile: (url: string, outPath: string) => Promise<void>;
   stopService: () => { ok: boolean; message: string } | Promise<{ ok: boolean; message: string }>;
   onStep: (message: string) => Promise<void>;
+  automatic?: boolean;
   verifyHealth?: MacBrainHealthVerifier;
 }): Promise<{ ok: boolean; applied: boolean; message: string }> {
   const { app, targetVersion, run } = args;
@@ -503,6 +509,7 @@ async function installOverClosedApp(args: {
         source: "mac_closed_app",
         verified: true,
         verifiedAt,
+        ...(args.automatic ? { automatic: true } : {}),
       },
       minCompatLevel: DB_COMPAT_LEVEL,
       env: args.env,
@@ -564,6 +571,8 @@ export type MacDesktopUpdateArgs = {
   writeStatus: (state: "applying" | "succeeded" | "failed", message: string, error?: string) => Promise<void>;
   /** Allows installing a version on `~/.ade/update-policy.json`'s skip list. */
   force?: boolean;
+  /** True when applied automatically by the closed-app quiet Brain updater. */
+  automatic?: boolean;
   /** Verifies the restarted brain answers on `targetVersion` cleanly. Injected in tests. */
   verifyHealth?: MacBrainHealthVerifier;
 };
@@ -659,6 +668,7 @@ export async function applyMacDesktopUpdate(args: MacDesktopUpdateArgs): Promise
       downloadFile: args.downloadFile,
       stopService: args.stopService,
       onStep: (message) => args.writeStatus("applying", message),
+      automatic: args.automatic === true,
       verifyHealth: args.verifyHealth,
     }));
   } catch (error) {
