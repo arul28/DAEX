@@ -10,6 +10,7 @@ import type {
 } from "../../../shared/types";
 import {
   githubRateLimitRetryAtMs,
+  isGithubPrimaryRateLimit,
   readGitHubRateLimitState,
 } from "./githubRateLimit";
 import { noteGithubCredentialAnswered, noteGithubCredentialRefused } from "./githubReadWatch";
@@ -302,12 +303,48 @@ function reconcileCooldown(
   };
 }
 
+/**
+ * A SECONDARY rate limit (too many requests too fast, content creation, abuse
+ * detection) is shared by REST and GraphQL, so it is recorded with no bucket:
+ * every bucket of the credential waits, and DAEX stops sending requests GitHub
+ * would refuse anyway (requests sent during a secondary limit can extend it).
+ * A PRIMARY limit (one bucket's hourly quota) keeps its bucket, so the other
+ * API still serves.
+ */
+function isSecondaryRateLimit(failure: GitHubAuthFailure, rateLimit: GitHubRateLimitState | null): boolean {
+  return failure.kind === "rate_limited" && !isGithubPrimaryRateLimit(failure.message, rateLimit);
+}
+
+function recordedRateLimit(failure: GitHubAuthFailure, rateLimit: GitHubRateLimitState | null): GitHubRateLimitState | null {
+  if (!rateLimit?.resource || !isSecondaryRateLimit(failure, rateLimit)) return rateLimit;
+  return { ...rateLimit, resource: null };
+}
+
+/**
+ * How long a rate-limited credential waits. A primary limit waits for its
+ * bucket's reset. A secondary one waits for GitHub's Retry-After, or one
+ * minute without it (GitHub's guidance): never for the hourly reset, which
+ * would park every bucket for up to an hour now that the wait is shared.
+ */
+function rateLimitCooldownUntilMs(
+  failure: GitHubAuthFailure,
+  rateLimit: GitHubRateLimitState | null,
+  now: number,
+): number {
+  const floor = now + SECONDARY_RATE_LIMIT_COOLDOWN_MS;
+  const retryAtMs = githubRateLimitRetryAtMs(failure, rateLimit);
+  if (!isSecondaryRateLimit(failure, rateLimit)) return Math.max(floor, retryAtMs ?? 0);
+  const fromHourlyReset = retryAtMs != null && retryAtMs === githubRateLimitRetryAtMs({ ...failure, retryAt: null }, rateLimit);
+  return Math.max(floor, fromHourlyReset ? 0 : retryAtMs ?? 0);
+}
+
 function recordGithubFailure(
   candidate: GithubCredentialCandidate,
   failure: GitHubAuthFailure,
   rateLimit: GitHubRateLimitState | null,
   cooldownUntilMs: number,
 ): void {
+  rateLimit = recordedRateLimit(failure, rateLimit);
   const digest = githubCredentialTokenDigest(candidate.token);
   const existing = healthByTokenDigest.get(digest);
   const userLogin = normalizedLogin(candidate.userLogin ?? existing?.userLogin);
@@ -356,10 +393,7 @@ export function recordGithubCredentialFailure(
 ): void {
   const now = Date.now();
   const cooldownUntilMs = failure.kind === "rate_limited"
-    ? Math.max(
-        now + SECONDARY_RATE_LIMIT_COOLDOWN_MS,
-        githubRateLimitRetryAtMs(failure, rateLimit) ?? 0,
-      )
+    ? rateLimitCooldownUntilMs(failure, rateLimit, now)
     : failure.kind === "invalid_token" || failure.kind === "permission_denied"
       ? now + FALLBACK_COOLDOWN_MS
       : 0;
@@ -373,10 +407,7 @@ export function recordGithubOperationFailure(
 ): void {
   const now = Date.now();
   const cooldownUntilMs = failure.kind === "rate_limited"
-    ? Math.max(
-        now + SECONDARY_RATE_LIMIT_COOLDOWN_MS,
-        githubRateLimitRetryAtMs(failure, rateLimit) ?? 0,
-      )
+    ? rateLimitCooldownUntilMs(failure, rateLimit, now)
     : failure.kind === "invalid_token"
       ? now + FALLBACK_COOLDOWN_MS
       : 0;
