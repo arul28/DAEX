@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
+  ArrowUUpLeft,
   Bug,
   Check,
   CheckCircle,
@@ -79,10 +80,6 @@ function subscribeActiveWorkGroupDrag(listener: () => void): () => void {
   };
 }
 
-function getNullServerSnapshot(): null {
-  return null;
-}
-
 function getHasDraggedGroupedSession(): boolean {
   return activeWorkGroupDrag?.currentGroupId != null;
 }
@@ -135,14 +132,6 @@ export function getActiveWorkGroupDrag(): ActiveWorkGroupDrag | null {
   return activeWorkGroupDrag;
 }
 
-export function useActiveWorkGroupDrag(): ActiveWorkGroupDrag | null {
-  return useSyncExternalStore(
-    subscribeActiveWorkGroupDrag,
-    getActiveWorkGroupDrag,
-    getNullServerSnapshot,
-  );
-}
-
 /** True only while a session or lane that already belongs to a group is being dragged. */
 export function useHasDraggedGroupedSession(): boolean {
   return useSyncExternalStore(
@@ -181,11 +170,14 @@ export function readWorkGroupDropPayload(dt: DataTransfer): ActiveWorkGroupDrag 
   if (laneRaw) {
     try {
       const parsed = JSON.parse(laneRaw) as WorkGroupLaneDragPayload;
-      if (Array.isArray(parsed?.sessionIds) && parsed.sessionIds.length > 0) {
-        return {
-          sessionIds: parsed.sessionIds.filter((id): id is string => typeof id === "string" && id.length > 0),
-          currentGroupId: parsed.currentGroupId ?? null,
-        };
+      if (Array.isArray(parsed?.sessionIds)) {
+        const sessionIds = parsed.sessionIds.filter((id): id is string => typeof id === "string" && id.length > 0);
+        if (sessionIds.length > 0) {
+          return {
+            sessionIds,
+            currentGroupId: parsed.currentGroupId ?? null,
+          };
+        }
       }
     } catch {
       // Ignore malformed external drag payload.
@@ -537,12 +529,14 @@ export function WorkGroupHeaderContextMenu({
   onClose,
   onEdit,
   onSettleGroup,
+  onUnsettleGroup,
   onDissolve,
 }: {
-  menu: { group: SessionWorkGroup; x: number; y: number; activeCount: number } | null;
+  menu: { group: SessionWorkGroup; x: number; y: number; activeCount: number; settledCount?: number } | null;
   onClose: () => void;
   onEdit: (group: SessionWorkGroup) => void;
   onSettleGroup: (group: SessionWorkGroup) => void;
+  onUnsettleGroup?: (group: SessionWorkGroup) => void;
   onDissolve: (group: SessionWorkGroup) => void;
 }) {
   const entries = useMemo<ContextMenuEntry[]>(() => {
@@ -564,6 +558,14 @@ export function WorkGroupHeaderContextMenu({
         icon: CheckCircle,
         onSelect: () => onSettleGroup(menu.group),
       });
+    } else if ((menu.settledCount ?? 0) > 0 && onUnsettleGroup) {
+      list.push({
+        kind: "item",
+        key: "unsettle-group",
+        label: `Unsettle group (${menu.settledCount})`,
+        icon: ArrowUUpLeft,
+        onSelect: () => onUnsettleGroup(menu.group),
+      });
     }
     list.push(
       { kind: "separator", key: "sep-dissolve" },
@@ -577,7 +579,7 @@ export function WorkGroupHeaderContextMenu({
       },
     );
     return list;
-  }, [menu, onDissolve, onEdit, onSettleGroup]);
+  }, [menu, onDissolve, onEdit, onSettleGroup, onUnsettleGroup]);
 
   return (
     <ContextMenu

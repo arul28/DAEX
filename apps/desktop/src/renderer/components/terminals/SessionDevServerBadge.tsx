@@ -1,5 +1,5 @@
 import React from "react";
-import { ArrowSquareOut, Globe } from "@phosphor-icons/react";
+import { ArrowSquareOut, HardDrives } from "@phosphor-icons/react";
 import type { DevServerRecord, OpenProjectBinding } from "../../../shared/types";
 import { useMachineLabelForBinding } from "../../state/adeCloudLaneIndex";
 import { refreshDevServersForMachine, useSessionDevServers } from "../../lib/laneDevServers";
@@ -123,7 +123,7 @@ export function SessionDevServerBadge({
         aria-label={title}
         title={title}
         disabled={disabled}
-        className="relative inline-flex shrink-0 items-center justify-center rounded-sm transition-opacity hover:opacity-100 disabled:opacity-40"
+        className="relative inline-flex shrink-0 items-center justify-center rounded-sm transition-opacity disabled:opacity-40"
         onClick={(event) => {
           event.preventDefault();
           event.stopPropagation();
@@ -131,7 +131,7 @@ export function SessionDevServerBadge({
         }}
         onContextMenu={keepFromRow}
       >
-        <Globe size={size} weight="bold" style={color ? { color } : undefined} aria-hidden />
+        <HardDrives size={size} weight="bold" style={color ? { color } : undefined} aria-hidden />
         <span
           aria-hidden
           className="pointer-events-none absolute -right-[2px] -top-[2px] h-[5px] w-[5px] rounded-full bg-emerald-400 ring-1 ring-black/40"
@@ -153,8 +153,8 @@ export function SessionDevServerBadge({
         onContextMenu={keepFromRow}
         onDoubleClick={keepFromRow}
       >
-        {/* The globe's tooltip already says who started these; a heading is
-            only worth its row when the servers are on another machine. */}
+        {/* The server icon's tooltip already says who started these; a heading
+            is only worth its row when the servers are on another machine. */}
         {!runsOnTab ? <div className={MENU_LABEL_CLASS}>{`On ${machine}`}</div> : null}
         {servers.map((server) => {
           const label = devServerLabel(server);

@@ -198,6 +198,14 @@ const EMPTY_SESSIONS: TerminalSessionSummary[] = [];
 const EMPTY_LANE_IDS: string[] = [];
 const EMPTY_FOCUS_BUCKETS: WorkFocusQueueBuckets = { urgent: [], done: [] };
 const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
+const EMPTY_SUBAGENTS_MAP: ReadonlyMap<string, TerminalSessionSummary[]> = new Map();
+const WORK_GROUP_DRAG_OVER_CLASS =
+  "bg-[color-mix(in_srgb,var(--color-accent)_10%,transparent)] ring-1 ring-[color-mix(in_srgb,var(--color-accent)_50%,transparent)]";
+const WORK_GROUP_MOVE_HERE_BADGE = (
+  <span className="shrink-0 rounded bg-[color-mix(in_srgb,var(--color-accent)_18%,transparent)] px-1.5 py-px text-[9.5px] font-medium text-[var(--color-accent)]">
+    Move here
+  </span>
+);
 
 function sameStringSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
   if (a === b) return true;
@@ -1226,7 +1234,7 @@ function reportSettleFailures(
     // Several DAEX Cloud computers are one "DAEX Cloud": each name once.
     title: `${action} failed on ${[...new Set(failedGroups.map((group) => group.machineName))].join(", ")}`,
     message: partialGroups.length > 0 && !failed.length
-      ? `${partialCount} chat${partialCount === 1 ? "" : "s"} couldn't be ${action === "Undo settle" ? "unsettled" : "settled"}; the rest were.`
+      ? `${partialCount} chat${partialCount === 1 ? "" : "s"} couldn't be ${action === "Settle" ? "settled" : "unsettled"}; the rest were.`
       : plainErrorText(firstError, `${BRAND.NAME} couldn't finish that.`),
     tone: "error",
   });
@@ -1784,6 +1792,7 @@ export const SessionListPane = React.memo(function SessionListPane({
     x: number;
     y: number;
     activeCount: number;
+    settledCount?: number;
   } | null>(null);
   const [editingWorkGroup, setEditingWorkGroup] = useState<SessionWorkGroup | null>(null);
   const [pendingNewGroupDraft, setPendingNewGroupDraft] = useState<{
@@ -2162,10 +2171,8 @@ export const SessionListPane = React.memo(function SessionListPane({
     rereadForeignMachines(settledGroups);
     reportSettleFailures("Settle", groups, results, partialFailures);
   }, [rereadForeignMachines, resolveSessionRuntimePin]);
-  const undoSettle = useCallback(async () => {
-    const groups = settleUndo?.groups ?? [];
+  const unsettleMachineGroups = useCallback(async (groups: SettleMachineGroup[], actionLabel: string) => {
     if (!groups.length) return;
-    setSettleUndo(null);
     const partialFailures: PartialSettleFailure[] = [];
     const results = await Promise.allSettled(groups.map((group) => withOptimisticLifecycle(
       group.ids,
@@ -2189,8 +2196,31 @@ export const SessionListPane = React.memo(function SessionListPane({
       { action: "unsettle", applied: (changed) => changed },
     )));
     rereadForeignMachines(groups);
-    reportSettleFailures("Undo settle", groups, results, partialFailures);
-  }, [rereadForeignMachines, settleUndo]);
+    reportSettleFailures(actionLabel, groups, results, partialFailures);
+  }, [rereadForeignMachines]);
+  const unsettleSessions = useCallback(async (sessions: readonly TerminalSessionSummary[]) => {
+    const { groups: byMachine, unrouted } = groupByMachine(sessions, resolveSessionRuntimePin);
+    if (unrouted.length > 0) {
+      console.warn("[SessionListPane] bulk unsettle skipped rows with no machine", { count: unrouted.length });
+      showToast({
+        title: "Could not unsettle chat",
+        message: "That computer is currently unreachable.",
+        tone: "error",
+      });
+    }
+    const groups: SettleMachineGroup[] = byMachine.map(({ pin, items }) => ({
+      pin,
+      machineName: settleMachineName(pin),
+      ids: items.map((session) => session.id),
+    }));
+    await unsettleMachineGroups(groups, "Unsettle");
+  }, [resolveSessionRuntimePin, unsettleMachineGroups]);
+  const undoSettle = useCallback(async () => {
+    const groups = settleUndo?.groups ?? [];
+    if (!groups.length) return;
+    setSettleUndo(null);
+    await unsettleMachineGroups(groups, "Undo settle");
+  }, [settleUndo, unsettleMachineGroups]);
   useEffect(() => {
     if (!settleUndo) return;
     const timeout = window.setTimeout(() => setSettleUndo(null), 8_000);
@@ -2443,7 +2473,7 @@ export const SessionListPane = React.memo(function SessionListPane({
           session,
           bucket,
           nesting?.excludedTopLevelIds ?? EMPTY_STRING_SET,
-          nesting?.subagentsByParentId ?? new Map(),
+          nesting?.subagentsByParentId ?? EMPTY_SUBAGENTS_MAP,
         );
       }
     }
@@ -2948,29 +2978,32 @@ export const SessionListPane = React.memo(function SessionListPane({
 
   /**
    * Lanes a same-branch sibling keeps in the inbox even though their own rows
-   * would shelve them (`inboxIdsKeptForSharedBranch`).
+   * would shelve them (`inboxIdsKeptForSharedBranch`). Stabilized with
+   * `sameStringSet` so downstream memos stay quiet across session ticks.
    */
-  const sharedBranchInboxKeepSignature = [...inboxIdsKeptForSharedBranch([
-    ...orderedLanes.map((lane) => ({
-      id: lane.id,
-      clusterKey: sharedBranchClusterKey({ branchRef: lane.branchRef, laneType: lane.laneType }),
-      shelf: laneShelfFor(lane.id),
-    })),
-    ...foreignLaneShelving.map((entry) => ({
-      id: entry.compositeLaneId,
-      clusterKey: sharedBranchClusterKey({
-        branchRef: entry.row.lane.branchRef,
-        laneType: entry.row.lane.laneType,
-      }),
-      shelf: entry.shelf,
-    })),
-  ])].sort().join("\n");
-  // Rebuilt from a signature: the foreign entries are new objects every render,
-  // and the visible-id walk below must not recompute on every session tick.
-  const sharedBranchInboxKeepIds = useMemo<ReadonlySet<string>>(
-    () => new Set(sharedBranchInboxKeepSignature ? sharedBranchInboxKeepSignature.split("\n") : []),
-    [sharedBranchInboxKeepSignature],
-  );
+  const prevSharedBranchInboxKeepIdsRef = useRef<ReadonlySet<string>>(EMPTY_STRING_SET);
+  const sharedBranchInboxKeepIds = useMemo<ReadonlySet<string>>(() => {
+    const next = inboxIdsKeptForSharedBranch([
+      ...orderedLanes.map((lane) => ({
+        id: lane.id,
+        clusterKey: sharedBranchClusterKey({ branchRef: lane.branchRef, laneType: lane.laneType }),
+        shelf: laneShelfFor(lane.id),
+      })),
+      ...foreignLaneShelving.map((entry) => ({
+        id: entry.compositeLaneId,
+        clusterKey: sharedBranchClusterKey({
+          branchRef: entry.row.lane.branchRef,
+          laneType: entry.row.lane.laneType,
+        }),
+        shelf: entry.shelf,
+      })),
+    ]);
+    if (sameStringSet(prevSharedBranchInboxKeepIdsRef.current, next)) {
+      return prevSharedBranchInboxKeepIdsRef.current;
+    }
+    prevSharedBranchInboxKeepIdsRef.current = next;
+    return next;
+  }, [foreignLaneShelving, laneShelfFor, orderedLanes]);
 
   /**
    * Lanes that render their group WITHOUT a divider — the singleton form.
@@ -3050,8 +3083,6 @@ export const SessionListPane = React.memo(function SessionListPane({
     unfilteredSessionsByLane,
     workLaneSortMode,
     workPinnedLaneIdSet,
-    nestSubagents,
-    foreignFilingNowMs,
     unfilteredNesting.excludedTopLevelIds,
     unfilteredForeignNestingByCompositeId,
   ]);
@@ -3646,22 +3677,23 @@ export const SessionListPane = React.memo(function SessionListPane({
     <Moon size={10} weight="fill" className="shrink-0 text-muted-fg/45" aria-hidden />
   );
 
-  /** Shared collapsible tail used for a lane folder's quiet snoozed/settled rows. */
-  const renderLaneQuietTail = (
+  /** Shared collapsible tail used for a lane folder's or workstream group's quiet rows. */
+  const renderQuietTail = (
     openMarker: string,
     icon: React.ReactNode,
     label: string,
-    list: TerminalSessionSummary[],
-    options?: RenderCardOptions,
+    count: number,
+    renderBody: () => React.ReactNode,
+    options?: { forceOpen?: boolean },
   ) => {
-    if (list.length === 0) return null;
-    // Quiet tails start collapsed without needing to persist one entry per lane.
-    // Presence of the open marker means the user explicitly expanded it.
-    const collapsed = !workCollapsedSectionIds.includes(openMarker);
+    if (count === 0) return null;
+    // Quiet tails start collapsed without needing to persist one entry per group.
+    // Presence of the open marker (or a filter matching only quiet rows) opens it.
+    const collapsed = !options?.forceOpen && !workCollapsedSectionIds.includes(openMarker);
     return (
-      // The in-lane tail is the quiet shelf's idiom one step down: same uppercase
-      // grey label with no rule, smaller, so "quiet" reads the same everywhere
-      // while staying subordinate inside its group.
+      // The in-lane / in-group tail is the quiet shelf's idiom one step down:
+      // same uppercase grey label with no rule, smaller, so "quiet" reads the
+      // same everywhere while staying subordinate inside its group.
       <div className="mt-1">
         <button
           type="button"
@@ -3679,13 +3711,21 @@ export const SessionListPane = React.memo(function SessionListPane({
           )}
           {icon}
           <span className="truncate">
-            {list.length} {label}
+            {count} {label}
           </span>
         </button>
-        {!collapsed ? <div className={cn(ROW_STACK_CLASS, "mt-1")}>{renderCards(list, options)}</div> : null}
+        {!collapsed ? <div className={cn(ROW_STACK_CLASS, "mt-1")}>{renderBody()}</div> : null}
       </div>
     );
   };
+
+  const renderLaneQuietTail = (
+    openMarker: string,
+    icon: React.ReactNode,
+    label: string,
+    list: TerminalSessionSummary[],
+    options?: RenderCardOptions,
+  ) => renderQuietTail(openMarker, icon, label, list.length, () => renderCards(list, options));
 
   /**
    * Lane folder body: active rows first, then quiet collapsible snoozed and
@@ -4269,8 +4309,12 @@ export const SessionListPane = React.memo(function SessionListPane({
       active: quiet.active.filter(
         (session) => !foreignExcluded.has(session.id) && !excludeSessionIds?.has(session.id),
       ),
-      snoozed: quiet.snoozed.filter((session) => !foreignExcluded.has(session.id)),
-      settled: quiet.settled.filter((session) => !foreignExcluded.has(session.id)),
+      snoozed: quiet.snoozed.filter(
+        (session) => !foreignExcluded.has(session.id) && !excludeSessionIds?.has(session.id),
+      ),
+      settled: quiet.settled.filter(
+        (session) => !foreignExcluded.has(session.id) && !excludeSessionIds?.has(session.id),
+      ),
     };
     // The lane menu would otherwise have no right-click target once the divider
     // is gone. Same rescue `renderLaneGroup` performs for a local singleton,
@@ -4438,19 +4482,28 @@ export const SessionListPane = React.memo(function SessionListPane({
   // A shelf counts threads, not lanes: the visible top-level rows (nested
   // subagents and attached shells ride on their parent's card) plus pending
   // handoffs. Filtered-out rows are not visible, so they do not count.
-  const shelfThreadCount = (laneList: LaneSummary[], foreignEntries: ForeignLaneEntry[]) => {
+  const shelfThreadCount = useCallback((
+    laneList: LaneSummary[],
+    foreignEntries: ForeignLaneEntry[],
+    excludeSessionIds?: ReadonlySet<string>,
+  ) => {
     let count = 0;
     for (const lane of laneList) {
-      count += countUnexcluded(sessionsGroupedByLane?.get(lane.id) ?? [], workNesting.excludedTopLevelIds)
+      const raw = sessionsGroupedByLane?.get(lane.id) ?? [];
+      const list = excludeSessionIds && excludeSessionIds.size > 0
+        ? raw.filter((s) => !excludeSessionIds.has(s.id))
+        : raw;
+      count += countUnexcluded(list, workNesting.excludedTopLevelIds)
         + (handoffJobsByLaneId.get(lane.id)?.length ?? 0);
     }
     for (const entry of foreignEntries) {
-      count += countUnexcluded(entry.row.sessions, entry.nesting.excludedTopLevelIds);
+      const list = excludeSessionIds && excludeSessionIds.size > 0
+        ? entry.row.sessions.filter((s) => !excludeSessionIds.has(s.id))
+        : entry.row.sessions;
+      count += countUnexcluded(list, entry.nesting.excludedTopLevelIds);
     }
     return count;
-  };
-  const snoozedShelfCount = shelfThreadCount(snoozedShelfLanes, snoozedShelfForeignRows);
-  const settledShelfCount = shelfThreadCount(settledShelfLanes, settledShelfForeignRows);
+  }, [handoffJobsByLaneId, sessionsGroupedByLane, workNesting.excludedTopLevelIds]);
   // Only the user opens or closes the Working shelf. The open lane folds into
   // it like any other busy lane: the chat stays open in the main pane, and its
   // card shows again when the user unfolds the shelf.
@@ -4478,7 +4531,7 @@ export const SessionListPane = React.memo(function SessionListPane({
     </div>
   );
 
-  const buildLaneItems = (
+  const buildLaneItems = useCallback((
     localLanes: LaneSummary[],
     foreignEntries: ForeignLaneEntry[],
   ): ClusterableLaneItem[] => [
@@ -4497,7 +4550,7 @@ export const SessionListPane = React.memo(function SessionListPane({
       kind: "foreign",
       entry,
     })),
-  ];
+  ], [handoffJobsByLaneId, sessionsGroupedByLane]);
 
   const stackPlacementForLaneItem = (item: ClusterableLaneItem) => {
     const lane = item.kind === "local" ? item.lane : item.entry.row.lane;
@@ -4540,11 +4593,6 @@ export const SessionListPane = React.memo(function SessionListPane({
     });
   };
 
-  const clusterLaneItems = (
-    localLanes: LaneSummary[],
-    foreignEntries: ForeignLaneEntry[],
-  ) => renderClusterItems(buildLaneItems(localLanes, foreignEntries));
-
   // A returned lane leads the active tier. Pins, the primary lane, and quiet
   // rows stay put, exactly as they do for the local-only order in
   // `orderedLanes`; foreign entries use the same rule keyed by their composite
@@ -4569,9 +4617,9 @@ export const SessionListPane = React.memo(function SessionListPane({
   );
 
   const clusteredShelfItems = (
-    localLanes: LaneSummary[],
-    foreignEntries: ForeignLaneEntry[],
-  ) => clusterLaneItems(localLanes, foreignEntries).map((item) => ({
+    items: ClusterableLaneItem[],
+    excludeSessionIds?: ReadonlySet<string>,
+  ) => renderClusterItems(items, excludeSessionIds).map((item) => ({
     ...item,
     node: shelfRow(
       item.id,
@@ -4670,6 +4718,8 @@ export const SessionListPane = React.memo(function SessionListPane({
     /** All raw `workGroup.id` values merged into this bucket (handles legacy cross-machine splits). */
     groupIds: string[];
     members: WorkGroupMember[];
+    snoozedMembers: WorkGroupMember[];
+    settledMembers: WorkGroupMember[];
     latestMs: number;
     allFoldedBusy: boolean;
     workingCount: number;
@@ -4681,15 +4731,52 @@ export const SessionListPane = React.memo(function SessionListPane({
     list: WorkGroupBucket[];
     activeList: WorkGroupBucket[];
     workingList: WorkGroupBucket[];
+    snoozedList: WorkGroupBucket[];
+    settledList: WorkGroupBucket[];
     groupedSessionIds: ReadonlySet<string>;
     workingSessionIds: ReadonlySet<string>;
   }>({
     list: [],
     activeList: [],
     workingList: [],
+    snoozedList: [],
+    settledList: [],
     groupedSessionIds: EMPTY_STRING_SET,
     workingSessionIds: EMPTY_STRING_SET,
   });
+
+  // Canonical group keys that have at least one active top-level chat in the
+  // unfiltered roster, so search/chip filters cannot teleport a mixed group
+  // into the collapsed Snoozed/Settled shelf mid-query.
+  const unfilteredActiveWorkGroupKeys = useMemo<ReadonlySet<string>>(() => {
+    if (allWorkGroups.length === 0) return EMPTY_STRING_SET;
+    const keys = new Set<string>();
+    for (const session of allSessionsUnfiltered) {
+      if (!session.workGroup) continue;
+      if (unfilteredNesting.excludedTopLevelIds.has(session.id)) continue;
+      if (unfilteredQuietBuckets.settled.has(session.id) || unfilteredQuietBuckets.snoozed.has(session.id)) continue;
+      keys.add(workGroupKey(session.workGroup));
+    }
+    for (const row of foreignRows) {
+      const compositeLaneId = `${row.machineId}:${row.lane.id}`;
+      const excluded = unfilteredForeignNestingByCompositeId.get(compositeLaneId)?.excludedTopLevelIds ?? EMPTY_STRING_SET;
+      const fullQuiet = partitionQuietSessions(row.sessions, filingBucketsForForeignSessions(row.sessions));
+      for (const session of fullQuiet.active) {
+        if (!session.workGroup || excluded.has(session.id)) continue;
+        keys.add(workGroupKey(session.workGroup));
+      }
+    }
+    return keys;
+  }, [
+    allSessionsUnfiltered,
+    allWorkGroups.length,
+    filingBucketsForForeignSessions,
+    foreignRows,
+    unfilteredForeignNestingByCompositeId,
+    unfilteredNesting.excludedTopLevelIds,
+    unfilteredQuietBuckets.settled,
+    unfilteredQuietBuckets.snoozed,
+  ]);
 
   const workGroupBuckets = useMemo(() => {
     if (allWorkGroups.length === 0) return emptyWorkGroupBucketsRef.current;
@@ -4699,6 +4786,8 @@ export const SessionListPane = React.memo(function SessionListPane({
       group: SessionWorkGroup;
       groupIdSet: Set<string>;
       members: WorkGroupMember[];
+      snoozedMembers: WorkGroupMember[];
+      settledMembers: WorkGroupMember[];
       latestMs: number;
     }>();
     const groupedSessionIds = new Set<string>();
@@ -4719,10 +4808,11 @@ export const SessionListPane = React.memo(function SessionListPane({
       return { isRunning, isFailed, isNeedsYou };
     };
 
-    const addMember = (member: WorkGroupMember) => {
+    const addMember = (member: WorkGroupMember, tier: "active" | "snoozed" | "settled") => {
       const g = member.session.workGroup;
       if (!g) return;
       if (member.nesting.excludedTopLevelIds.has(member.session.id)) return;
+      if (groupedSessionIds.has(member.session.id)) return;
       groupedSessionIds.add(member.session.id);
       const ts = Date.parse(member.session.lastActivityAt ?? member.session.startedAt) || 0;
       const key = workGroupKey(g);
@@ -4733,12 +4823,16 @@ export const SessionListPane = React.memo(function SessionListPane({
           group: allWorkGroups.find((candidate) => sameWorkGroup(candidate, g)) ?? g,
           groupIdSet: new Set<string>(),
           members: [],
+          snoozedMembers: [],
+          settledMembers: [],
           latestMs: ts,
         };
         groupsByKey.set(key, bucket);
       }
       bucket.groupIdSet.add(g.id);
-      bucket.members.push(member);
+      if (tier === "snoozed") bucket.snoozedMembers.push(member);
+      else if (tier === "settled") bucket.settledMembers.push(member);
+      else bucket.members.push(member);
       if (ts > bucket.latestMs) bucket.latestMs = ts;
     };
 
@@ -4750,9 +4844,15 @@ export const SessionListPane = React.memo(function SessionListPane({
         const machineMarker = markersByLaneId.get(lane.id) ?? null;
         for (const session of list) {
           if (!session.workGroup) continue;
-          if (unfilteredQuietBuckets.settled.has(session.id) || unfilteredQuietBuckets.snoozed.has(session.id)) continue;
+          const tier: "active" | "snoozed" | "settled" = unfilteredQuietBuckets.settled.has(session.id)
+            ? "settled"
+            : unfilteredQuietBuckets.snoozed.has(session.id)
+              ? "snoozed"
+              : "active";
           const bucket = sessionStatusBucket(session);
-          const status = classifyHeaderStatus(session, bucket);
+          const status = tier === "active"
+            ? classifyHeaderStatus(session, bucket)
+            : { isRunning: false, isFailed: false, isNeedsYou: false };
           addMember({
             session,
             laneKey: `local:${lane.id}`,
@@ -4764,7 +4864,7 @@ export const SessionListPane = React.memo(function SessionListPane({
             nesting: workNesting,
             markNesting: unfilteredNesting,
             ...status,
-          });
+          }, tier);
         }
       }
     };
@@ -4775,37 +4875,48 @@ export const SessionListPane = React.memo(function SessionListPane({
         const lanePrs = lanePrsForMachine(prsByLaneId, entry.row.machineId, lane.id);
         const primaryPr = selectPrimaryLanePr(lane, lanePrs);
         const machineMarker = markersByLaneId.get(entry.compositeLaneId) ?? null;
-        const foreignBuckets = filingBucketsForForeignSessions(entry.row.sessions);
-        for (const session of entry.row.sessions) {
-          if (!session.workGroup) continue;
-          const bucket = foreignBuckets.get(session.id) ?? sessionStatusBucket(session);
-          if (bucket === "settled" || bucket === "snoozed") continue;
-          const status = classifyHeaderStatus(session, bucket);
-          addMember({
-            session,
-            laneKey: entry.compositeLaneId,
-            laneName: laneDisplayName(lane),
-            laneAccent: lane.color ?? null,
-            foreignRow: entry.row,
-            lanePr: primaryPr,
-            lanePrs,
-            machineMarker,
-            nesting: entry.nesting,
-            markNesting: entry.fullNesting,
-            ...status,
-          });
-        }
+        const pushTier = (list: readonly TerminalSessionSummary[], tier: "active" | "snoozed" | "settled") => {
+          for (const session of list) {
+            if (!session.workGroup) continue;
+            const status = tier === "active"
+              ? classifyHeaderStatus(session, sessionStatusBucket(session))
+              : { isRunning: false, isFailed: false, isNeedsYou: false };
+            addMember({
+              session,
+              laneKey: entry.compositeLaneId,
+              laneName: laneDisplayName(lane),
+              laneAccent: lane.color ?? null,
+              foreignRow: entry.row,
+              lanePr: primaryPr,
+              lanePrs,
+              machineMarker,
+              nesting: entry.nesting,
+              markNesting: entry.fullNesting,
+              ...status,
+            }, tier);
+          }
+        };
+        // Read `entry.quiet` directly (derived from `fullRow.sessions` with
+        // `filesAsSettled`) so pinned+settled foreign chats and search-hidden
+        // settled parents stay consistent with lane shelving.
+        pushTier(entry.quiet.active, "active");
+        pushTier(entry.quiet.snoozed, "snoozed");
+        pushTier(entry.quiet.settled, "settled");
       }
     };
 
-    // Collect BOTH main and busy-folded lanes together so a Workstream Group is
-    // NEVER split across Active and Working. Folding is decided on the
-    // unfiltered rosters (`unfilteredWorkGroupFocus`) so search/chip filters
-    // never teleport a group mid-query.
+    // Collect all four lane tiers together so a Workstream Group is NEVER
+    // fragmented across Active, Working, Snoozed, and Settled. Partially quiet
+    // groups keep their settled/snoozed chats inside an in-group quiet tail;
+    // fully quiet groups move intact to the dominant quiet shelf.
     collectLocalLanes(mainLanes);
     collectLocalLanes(workingShelfLanes);
+    collectLocalLanes(snoozedShelfLanes);
+    collectLocalLanes(settledShelfLanes);
     collectForeignRows(mainForeignRows);
     collectForeignRows(workingShelfForeignRows);
+    collectForeignRows(snoozedShelfForeignRows);
+    collectForeignRows(settledShelfForeignRows);
 
     if (groupsByKey.size === 0) return emptyWorkGroupBucketsRef.current;
 
@@ -4824,6 +4935,8 @@ export const SessionListPane = React.memo(function SessionListPane({
           group: entry.group,
           groupIds: [...entry.groupIdSet],
           members: entry.members,
+          snoozedMembers: entry.snoozedMembers,
+          settledMembers: entry.settledMembers,
           latestMs: entry.latestMs,
           allFoldedBusy: unfilteredWorkGroupFocus.foldsByGroupKey.get(entry.canonicalKey) === true,
           workingCount,
@@ -4834,25 +4947,37 @@ export const SessionListPane = React.memo(function SessionListPane({
       .sort((a, b) => b.latestMs - a.latestMs);
     const activeList: WorkGroupBucket[] = [];
     const workingList: WorkGroupBucket[] = [];
+    const snoozedList: WorkGroupBucket[] = [];
+    const settledList: WorkGroupBucket[] = [];
     const workingSessionIds = new Set<string>();
     for (const bucket of allSorted) {
-      if (foldBusyLanesActive && bucket.allFoldedBusy && bucket.members.length > 0) {
-        workingList.push(bucket);
-        for (const member of bucket.members) workingSessionIds.add(member.session.id);
-      } else {
-        activeList.push(bucket);
+      if (bucket.members.length > 0 || unfilteredActiveWorkGroupKeys.has(bucket.canonicalKey)) {
+        if (foldBusyLanesActive && bucket.allFoldedBusy) {
+          workingList.push(bucket);
+          for (const member of bucket.members) workingSessionIds.add(member.session.id);
+        } else {
+          activeList.push(bucket);
+        }
+      } else if (bucket.settledMembers.length > bucket.snoozedMembers.length) {
+        settledList.push(bucket);
+      } else if (bucket.snoozedMembers.length + bucket.settledMembers.length > 0) {
+        snoozedList.push(bucket);
       }
     }
-    return { list: allSorted, activeList, workingList, groupedSessionIds, workingSessionIds };
+    return { list: allSorted, activeList, workingList, snoozedList, settledList, groupedSessionIds, workingSessionIds };
   }, [
     allWorkGroups,
-    filingBucketsForForeignSessions,
     foldBusyLanesActive,
     mainForeignRows,
     mainLanes,
     markersByLaneId,
     prsByLaneId,
     sessionsGroupedByLane,
+    settledShelfForeignRows,
+    settledShelfLanes,
+    snoozedShelfForeignRows,
+    snoozedShelfLanes,
+    unfilteredActiveWorkGroupKeys,
     unfilteredNesting,
     unfilteredQuietBuckets.settled,
     unfilteredQuietBuckets.snoozed,
@@ -4861,6 +4986,21 @@ export const SessionListPane = React.memo(function SessionListPane({
     workingShelfLanes,
     workNesting,
   ]);
+
+  // Discard explicit quiet-shelf expansion markers for Workstream Groups once
+  // they wake back up with active work, mirroring `lane-open:` above.
+  useEffect(() => {
+    const activeGroupKeys = new Set<string>();
+    for (const bucket of workGroupBuckets.activeList) activeGroupKeys.add(bucket.canonicalKey);
+    for (const bucket of workGroupBuckets.workingList) activeGroupKeys.add(bucket.canonicalKey);
+    for (const marker of workCollapsedSectionIds) {
+      if (!marker.startsWith("work-group-open:")) continue;
+      const key = marker.slice("work-group-open:".length);
+      if (activeGroupKeys.has(key)) {
+        toggleWorkSectionCollapsed(marker, { preserveDeeplink: true });
+      }
+    }
+  }, [toggleWorkSectionCollapsed, workCollapsedSectionIds, workGroupBuckets.activeList, workGroupBuckets.workingList]);
 
   const focusQueueCount = useWorkFocusQueueReport({
     active: foldBusyLanesActive,
@@ -4895,8 +5035,29 @@ export const SessionListPane = React.memo(function SessionListPane({
       };
       const walkWorkGroups = (buckets: readonly WorkGroupBucket[]) => {
         for (const bucket of buckets) {
-          if (workCollapsedSectionIds.includes(`work-group:${bucket.group.id}`)) continue;
+          const collapsed =
+            workCollapsedSectionIds.includes(`work-group:${bucket.canonicalKey}`)
+            || workCollapsedSectionIds.includes(`work-group:${bucket.group.id}`);
+          if (collapsed) continue;
           for (const member of bucket.members) {
+            pushIds(collectVisibleIdsFrom([member.session], member.nesting));
+          }
+          if (bucket.members.length === 0 || workCollapsedSectionIds.includes(`snoozed-open:work-group:${bucket.canonicalKey}`)) {
+            for (const member of bucket.snoozedMembers) {
+              pushIds(collectVisibleIdsFrom([member.session], member.nesting));
+            }
+          }
+          if (bucket.members.length === 0 || workCollapsedSectionIds.includes(`settled-open:work-group:${bucket.canonicalKey}`)) {
+            for (const member of bucket.settledMembers) {
+              pushIds(collectVisibleIdsFrom([member.session], member.nesting));
+            }
+          }
+        }
+      };
+      const walkQuietWorkGroups = (buckets: readonly WorkGroupBucket[]) => {
+        for (const bucket of buckets) {
+          if (!workCollapsedSectionIds.includes(`work-group-open:${bucket.canonicalKey}`)) continue;
+          for (const member of [...bucket.snoozedMembers, ...bucket.settledMembers]) {
             pushIds(collectVisibleIdsFrom([member.session], member.nesting));
           }
         }
@@ -4922,7 +5083,7 @@ export const SessionListPane = React.memo(function SessionListPane({
       );
       const walkLane = (lane: LaneSummary, shelf: WorkLaneShelf | null) => {
         const raw = sessionsGroupedByLane?.get(lane.id) ?? [];
-        const list = (shelf === null || shelf === "working") && workGroupBuckets.groupedSessionIds.size > 0
+        const list = workGroupBuckets.groupedSessionIds.size > 0
           ? raw.filter((session) => !workGroupBuckets.groupedSessionIds.has(session.id))
           : raw;
         if (list.length === 0) return;
@@ -4949,6 +5110,10 @@ export const SessionListPane = React.memo(function SessionListPane({
         if (collapsed) continue;
         if (shelf === "working") {
           walkWorkGroups(workGroupBuckets.workingList);
+        } else if (shelf === "snoozed") {
+          walkQuietWorkGroups(workGroupBuckets.snoozedList);
+        } else if (shelf === "settled") {
+          walkQuietWorkGroups(workGroupBuckets.settledList);
         }
         for (const lane of orderedLanes) {
           if (shelfOf(lane.id) !== shelf) continue;
@@ -5003,6 +5168,8 @@ export const SessionListPane = React.memo(function SessionListPane({
     workCollapsedSectionIds,
     workGroupBuckets.activeList,
     workGroupBuckets.groupedSessionIds,
+    workGroupBuckets.settledList,
+    workGroupBuckets.snoozedList,
     workGroupBuckets.workingList,
   ]);
 
@@ -5107,6 +5274,52 @@ export const SessionListPane = React.memo(function SessionListPane({
     assignWorkGroupTargets(payload.sessionIds, targetGroup);
   };
 
+  const renderGroupMemberCard = (member: WorkGroupMember, showLaneIdentity: boolean, compact?: boolean) => {
+    const subs = member.markNesting.subagentsByParentId.get(member.session.id);
+    const localLaneId = !member.foreignRow ? member.session.laneId : null;
+    return renderCardCore(member.session, {
+      foreignRow: member.foreignRow,
+      showLaneIdentity,
+      compact,
+      lanePr: member.lanePr,
+      lanePrs: member.lanePrs,
+      onOpenLanePrs: localLaneId
+        ? () => navigate(`/prs${buildPrsRouteSearch({
+            activeTab: "normal",
+            selectedPrId: null,
+            selectedLaneId: localLaneId,
+          })}`)
+        : undefined,
+      machineMarker: member.machineMarker,
+      nesting: member.nesting,
+      markNesting: member.markNesting,
+      subagentMark: subs?.length
+        ? stableSubagentMark(member.session.id, nestedSubagentMark(subs, foreignFilingNowMs))
+        : null,
+    });
+  };
+
+  const workGroupDropZoneProps = (
+    canonicalKey: string,
+    groupIds: readonly string[],
+    group: SessionWorkGroup,
+  ) => ({
+    onDragOver: (event: React.DragEvent) => {
+      if (!hasWorkGroupDragMime(event.dataTransfer)) return;
+      const activeDrag = getActiveWorkGroupDrag();
+      if (activeDrag?.currentGroupId && (activeDrag.currentGroupId === canonicalKey || groupIds.includes(activeDrag.currentGroupId))) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "move";
+      if (dragOverGroupId !== canonicalKey) setDragOverGroupId(canonicalKey);
+    },
+    onDragLeave: (event: React.DragEvent) => {
+      if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+        if (dragOverGroupId === canonicalKey) setDragOverGroupId(null);
+      }
+    },
+    onDrop: (event: React.DragEvent) => handleDropOnWorkGroup(event, group),
+  });
+
   const renderWorkGroups = (
     groups: readonly WorkGroupBucket[],
     testId = "work-stream-groups",
@@ -5114,7 +5327,7 @@ export const SessionListPane = React.memo(function SessionListPane({
     if (groups.length === 0) return null;
     return (
       <div className="flex flex-col gap-3" data-testid={testId}>
-        {groups.map(({ canonicalKey, group, groupIds, members, workingCount, needsYouCount, failedCount }) => {
+        {groups.map(({ canonicalKey, group, groupIds, members, snoozedMembers, settledMembers, workingCount, needsYouCount, failedCount }) => {
           const sectionKey = `work-group:${canonicalKey}`;
           const legacySectionKey = `work-group:${group.id}`;
           const collapsed =
@@ -5122,6 +5335,10 @@ export const SessionListPane = React.memo(function SessionListPane({
             || workCollapsedSectionIds.includes(legacySectionKey);
           const groupAccent = resolveWorkGroupAccentColor(group.color);
           const isDragOver = dragOverGroupId === canonicalKey;
+          const forceOpenQuietTails = members.length === 0;
+          const headerCount = members.length > 0
+            ? members.length
+            : snoozedMembers.length + settledMembers.length;
 
           // Cluster members inside the group by (machine, lane) so 1-chat lanes
           // stay 1 level deep and multi-chat lanes share a recessed lane cluster.
@@ -5142,44 +5359,12 @@ export const SessionListPane = React.memo(function SessionListPane({
             cluster.items.push(member);
           }
 
-          const renderGroupMemberCard = (member: WorkGroupMember, showLaneIdentity: boolean) => {
-            const subs = member.markNesting.subagentsByParentId.get(member.session.id);
-            return renderCardCore(member.session, {
-              foreignRow: member.foreignRow,
-              showLaneIdentity,
-              lanePr: member.lanePr,
-              lanePrs: member.lanePrs,
-              machineMarker: member.machineMarker,
-              nesting: member.nesting,
-              markNesting: member.markNesting,
-              subagentMark: subs?.length
-                ? stableSubagentMark(member.session.id, nestedSubagentMark(subs, foreignFilingNowMs))
-                : null,
-            });
-          };
-
           return (
             <div
               key={canonicalKey}
               data-testid={`work-group-${group.id}`}
-              className={cn(
-                "flex flex-col gap-1 rounded-lg transition-colors",
-                isDragOver && "bg-[color-mix(in_srgb,var(--color-accent)_10%,transparent)] ring-1 ring-[color-mix(in_srgb,var(--color-accent)_50%,transparent)]",
-              )}
-              onDragOver={(event) => {
-                if (!hasWorkGroupDragMime(event.dataTransfer)) return;
-                const activeDrag = getActiveWorkGroupDrag();
-                if (activeDrag?.currentGroupId && (activeDrag.currentGroupId === canonicalKey || groupIds.includes(activeDrag.currentGroupId))) return;
-                event.preventDefault();
-                event.dataTransfer.dropEffect = "move";
-                if (dragOverGroupId !== canonicalKey) setDragOverGroupId(canonicalKey);
-              }}
-              onDragLeave={(event) => {
-                if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
-                  if (dragOverGroupId === canonicalKey) setDragOverGroupId(null);
-                }
-              }}
-              onDrop={(event) => handleDropOnWorkGroup(event, group)}
+              className={cn("flex flex-col gap-1 rounded-lg transition-colors", isDragOver && WORK_GROUP_DRAG_OVER_CLASS)}
+              {...workGroupDropZoneProps(canonicalKey, groupIds, group)}
             >
               <button
                 type="button"
@@ -5200,6 +5385,7 @@ export const SessionListPane = React.memo(function SessionListPane({
                     x: event.clientX,
                     y: event.clientY,
                     activeCount: members.length,
+                    settledCount: settledMembers.length,
                   });
                 }}
               >
@@ -5210,11 +5396,7 @@ export const SessionListPane = React.memo(function SessionListPane({
                 )}
                 <WorkGroupGlyph icon={group.icon} color={group.color} size={13} />
                 <span className="min-w-0 flex-1 truncate">{group.name}</span>
-                {isDragOver ? (
-                  <span className="shrink-0 rounded bg-[color-mix(in_srgb,var(--color-accent)_18%,transparent)] px-1.5 py-px text-[9.5px] font-medium text-[var(--color-accent)]">
-                    Move here
-                  </span>
-                ) : collapsed ? (
+                {isDragOver ? WORK_GROUP_MOVE_HERE_BADGE : collapsed ? (
                   <span
                     className="inline-flex shrink-0 items-center gap-2 font-mono text-[10px] font-medium tabular-nums"
                     data-testid={`work-group-collapsed-status-${group.id}`}
@@ -5249,7 +5431,7 @@ export const SessionListPane = React.memo(function SessionListPane({
                   </span>
                 ) : null}
                 <span className="shrink-0 font-mono text-[10px] font-medium tabular-nums text-muted-fg/60">
-                  {members.length}
+                  {headerCount}
                 </span>
               </button>
 
@@ -5356,9 +5538,118 @@ export const SessionListPane = React.memo(function SessionListPane({
                     flushChunk();
                     return chunks;
                   })()}
+                  {renderQuietTail(
+                    `snoozed-open:work-group:${canonicalKey}`,
+                    snoozedSectionIcon,
+                    "snoozed",
+                    snoozedMembers.length,
+                    () => snoozedMembers.map((member) => renderGroupMemberCard(member, true, true)),
+                    { forceOpen: forceOpenQuietTails },
+                  )}
+                  {renderQuietTail(
+                    `settled-open:work-group:${canonicalKey}`,
+                    settledSectionIcon,
+                    "settled",
+                    settledMembers.length,
+                    () => settledMembers.map((member) => renderGroupMemberCard(member, true, true)),
+                    { forceOpen: forceOpenQuietTails },
+                  )}
                 </div>
               ) : null}
             </div>
+          );
+        })}
+      </div>
+    );
+  };
+
+  /**
+   * Fully quiet Workstream Groups inside the Snoozed or Settled shelves.
+   * Collapsed by default to one muted header row matching quiet lanes; expanding
+   * shows compact flat rows directly (no redundant inner Settled/Snoozed tail).
+   */
+  const renderQuietWorkGroups = (
+    groups: readonly WorkGroupBucket[],
+    testId: string,
+  ) => {
+    if (groups.length === 0) return null;
+    return (
+      <div className={SHELF_BODY_STACK_CLASS} data-testid={testId}>
+        {groups.map(({ canonicalKey, group, groupIds, snoozedMembers, settledMembers }) => {
+          const openMarker = `work-group-open:${canonicalKey}`;
+          const expanded = workCollapsedSectionIds.includes(openMarker);
+          const allQuiet = [...snoozedMembers, ...settledMembers];
+          const isDragOver = dragOverGroupId === canonicalKey;
+          const renderQuietCards = () => {
+            if (!virtualizeSessionList || allQuiet.length <= SESSION_LIST_VIRTUAL_CHUNK_SIZE) {
+              return allQuiet.map((member) => renderGroupMemberCard(member, true, true));
+            }
+            const chunks: React.ReactNode[] = [];
+            for (let start = 0; start < allQuiet.length; start += SESSION_LIST_VIRTUAL_CHUNK_SIZE) {
+              const slice = allQuiet.slice(start, start + SESSION_LIST_VIRTUAL_CHUNK_SIZE);
+              const ids = slice.map((m) => m.session.id);
+              const defaultMounted = remainingInitialMountBudget > 0;
+              if (defaultMounted) remainingInitialMountBudget -= ids.length;
+              const forceMounted = ids.some((id) => id === selectedSessionId || Boolean(selectedSessionIds?.has(id)));
+              chunks.push(
+                <VirtualizedSessionChunk
+                  key={`quiet-group-chunk:${group.id}:${ids[0]}:${ids.length}`}
+                  sessionIds={ids}
+                  estimatedRowHeightPx={32}
+                  forceMounted={forceMounted}
+                  defaultMounted={defaultMounted}
+                  render={() => slice.map((member) => renderGroupMemberCard(member, true, true))}
+                />,
+              );
+            }
+            return chunks;
+          };
+          return shelfRow(
+            `work-group:${canonicalKey}`,
+            expanded,
+            <div
+              data-testid={`work-group-quiet-${group.id}`}
+              className={cn("flex flex-col gap-1 rounded-lg transition-colors", isDragOver && WORK_GROUP_DRAG_OVER_CLASS)}
+              {...workGroupDropZoneProps(canonicalKey, groupIds, group)}
+            >
+              <button
+                type="button"
+                className="group/gh flex w-full items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-[11px] font-medium text-muted-fg/65 transition-colors hover:bg-fg/[0.03] hover:text-fg/85"
+                aria-expanded={expanded}
+                onClick={() => toggleWorkSectionCollapsed(openMarker)}
+                onContextMenu={(event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  setGroupContextMenu({
+                    group,
+                    x: event.clientX,
+                    y: event.clientY,
+                    activeCount: 0,
+                    settledCount: settledMembers.length,
+                  });
+                }}
+              >
+                {expanded ? (
+                  <CaretDown size={9} weight="bold" className="shrink-0 text-muted-fg/45" />
+                ) : (
+                  <CaretRight size={9} weight="bold" className="shrink-0 text-muted-fg/45" />
+                )}
+                <WorkGroupGlyph icon={group.icon} color={group.color} size={12} className="opacity-70" />
+                <span className="min-w-0 flex-1 truncate">{group.name}</span>
+                {isDragOver ? WORK_GROUP_MOVE_HERE_BADGE : null}
+                <span className="shrink-0 font-mono text-[10px] font-medium tabular-nums text-muted-fg/45">
+                  {allQuiet.length}
+                </span>
+              </button>
+              {expanded ? (
+                <div
+                  data-indented=""
+                  className={cn(ROW_STACK_CLASS, "ml-2.5 border-l border-fg/[0.08] pl-2")}
+                >
+                  {renderQuietCards()}
+                </div>
+              ) : null}
+            </div>,
           );
         })}
       </div>
@@ -5394,36 +5685,61 @@ export const SessionListPane = React.memo(function SessionListPane({
 
   const ungroupedWorkingLaneItems = useMemo(
     () => filterUngroupedLaneItems(buildLaneItems(workingShelfLanes, workingShelfForeignRows)),
-    [filterUngroupedLaneItems, workingShelfForeignRows, workingShelfLanes],
+    [buildLaneItems, filterUngroupedLaneItems, workingShelfForeignRows, workingShelfLanes],
   );
 
-  const effectiveWorkingShelfCount = useMemo(() => {
-    let count = 0;
-    for (const bucket of workGroupBuckets.workingList) {
-      count += bucket.members.length;
-    }
-    for (const item of ungroupedWorkingLaneItems) {
-      if (item.kind === "local") {
-        const list = (sessionsGroupedByLane?.get(item.lane.id) ?? []).filter(
-          (s) => !workGroupBuckets.groupedSessionIds.has(s.id),
-        );
-        count += countUnexcluded(list, workNesting.excludedTopLevelIds)
-          + (handoffJobsByLaneId.get(item.lane.id)?.length ?? 0);
-      } else {
-        const list = item.entry.row.sessions.filter(
-          (s) => !workGroupBuckets.groupedSessionIds.has(s.id),
-        );
-        count += countUnexcluded(list, item.entry.nesting.excludedTopLevelIds);
-      }
+  const ungroupedSnoozedLaneItems = useMemo(
+    () => filterUngroupedLaneItems(buildLaneItems(snoozedShelfLanes, snoozedShelfForeignRows)),
+    [buildLaneItems, filterUngroupedLaneItems, snoozedShelfForeignRows, snoozedShelfLanes],
+  );
+
+  const ungroupedSettledLaneItems = useMemo(
+    () => filterUngroupedLaneItems(buildLaneItems(settledShelfLanes, settledShelfForeignRows)),
+    [buildLaneItems, filterUngroupedLaneItems, settledShelfForeignRows, settledShelfLanes],
+  );
+
+  const effectiveSnoozedShelfCount = useMemo(() => {
+    let count = shelfThreadCount(snoozedShelfLanes, snoozedShelfForeignRows, workGroupBuckets.groupedSessionIds);
+    for (const bucket of workGroupBuckets.snoozedList) {
+      count += bucket.snoozedMembers.length + bucket.settledMembers.length;
     }
     return count;
   }, [
-    handoffJobsByLaneId,
-    sessionsGroupedByLane,
-    ungroupedWorkingLaneItems,
+    shelfThreadCount,
+    snoozedShelfForeignRows,
+    snoozedShelfLanes,
+    workGroupBuckets.groupedSessionIds,
+    workGroupBuckets.snoozedList,
+  ]);
+
+  const effectiveSettledShelfCount = useMemo(() => {
+    let count = shelfThreadCount(settledShelfLanes, settledShelfForeignRows, workGroupBuckets.groupedSessionIds);
+    for (const bucket of workGroupBuckets.settledList) {
+      count += bucket.snoozedMembers.length + bucket.settledMembers.length;
+    }
+    return count;
+  }, [
+    settledShelfForeignRows,
+    settledShelfLanes,
+    shelfThreadCount,
+    workGroupBuckets.groupedSessionIds,
+    workGroupBuckets.settledList,
+  ]);
+
+  const effectiveWorkingShelfCount = useMemo(() => {
+    let count = shelfThreadCount(workingShelfLanes, workingShelfForeignRows, workGroupBuckets.groupedSessionIds);
+    for (const bucket of workGroupBuckets.workingList) {
+      count += bucket.members.length > 0
+        ? bucket.members.length
+        : bucket.snoozedMembers.length + bucket.settledMembers.length;
+    }
+    return count;
+  }, [
+    shelfThreadCount,
     workGroupBuckets.groupedSessionIds,
     workGroupBuckets.workingList,
-    workNesting.excludedTopLevelIds,
+    workingShelfForeignRows,
+    workingShelfLanes,
   ]);
 
   const renderByLaneList = () => (
@@ -5592,7 +5908,7 @@ export const SessionListPane = React.memo(function SessionListPane({
           flattened; only its BODY goes flat, because the shelf above it has
           already said what tier every row in it is in. */}
       {renderQuietZone(
-        effectiveWorkingShelfCount + snoozedShelfCount + settledShelfCount > 0,
+        effectiveWorkingShelfCount + effectiveSnoozedShelfCount + effectiveSettledShelfCount > 0,
         (() => {
           const snoozedShelfCollapsed = isQuietShelfCollapsed(workCollapsedSectionIds, "lane-shelf:snoozed");
           const settledShelfCollapsed = isQuietShelfCollapsed(workCollapsedSectionIds, "lane-shelf:settled");
@@ -5627,7 +5943,7 @@ export const SessionListPane = React.memo(function SessionListPane({
                 variant="quiet-shelf"
                 tone="snoozed"
                 heading
-                count={snoozedShelfCount}
+                count={effectiveSnoozedShelfCount}
                 // Collapsed unless explicitly opened — see `quietShelfOpenMarker`.
                 collapsed={snoozedShelfCollapsed}
                 onToggleCollapsed={() => toggleWorkSectionCollapsed(quietShelfOpenMarker("lane-shelf:snoozed"))}
@@ -5638,8 +5954,9 @@ export const SessionListPane = React.memo(function SessionListPane({
                     sit together; otherwise local still reads before foreign. */}
                 {snoozedShelfCollapsed ? null : (
                   <div className={SHELF_BODY_STACK_CLASS} data-testid="shelf-body-snoozed">
+                    {renderQuietWorkGroups(workGroupBuckets.snoozedList, "work-stream-groups-snoozed")}
                     {renderSharedBranchClusters(
-                      clusteredShelfItems(snoozedShelfLanes, snoozedShelfForeignRows),
+                      clusteredShelfItems(ungroupedSnoozedLaneItems, workGroupBuckets.groupedSessionIds),
                       SHELF_BODY_STACK_CLASS,
                     )}
                   </div>
@@ -5652,14 +5969,15 @@ export const SessionListPane = React.memo(function SessionListPane({
                 variant="quiet-shelf"
                 tone="settled"
                 heading
-                count={settledShelfCount}
+                count={effectiveSettledShelfCount}
                 collapsed={settledShelfCollapsed}
                 onToggleCollapsed={() => toggleWorkSectionCollapsed(quietShelfOpenMarker("lane-shelf:settled"))}
               >
                 {settledShelfCollapsed ? null : (
                   <div className={SHELF_BODY_STACK_CLASS} data-testid="shelf-body-settled">
+                    {renderQuietWorkGroups(workGroupBuckets.settledList, "work-stream-groups-settled")}
                     {renderSharedBranchClusters(
-                      clusteredShelfItems(settledShelfLanes, settledShelfForeignRows),
+                      clusteredShelfItems(ungroupedSettledLaneItems, workGroupBuckets.groupedSessionIds),
                       SHELF_BODY_STACK_CLASS,
                     )}
                   </div>
@@ -6261,6 +6579,11 @@ export const SessionListPane = React.memo(function SessionListPane({
           const entry = workGroupBuckets.list.find((g) => sameWorkGroup(g.group, group));
           if (!entry?.members.length) return;
           void settleSessions(entry.members.map((m) => m.session));
+        }}
+        onUnsettleGroup={(group) => {
+          const entry = workGroupBuckets.list.find((g) => sameWorkGroup(g.group, group));
+          if (!entry?.settledMembers.length) return;
+          void unsettleSessions(entry.settledMembers.map((m) => m.session));
         }}
         onDissolve={(group) => {
           const allMatchingIds = new Set<string>([group.id]);

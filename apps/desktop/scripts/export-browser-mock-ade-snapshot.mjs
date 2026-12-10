@@ -609,6 +609,25 @@ function buildSessions(projectId) {
     resumeCommand: row.resume_command ?? null,
     resumeMetadata: safeJson(row.resume_metadata_json, null),
     chatSessionId: row.chat_session_id ?? null,
+    workGroup: (() => {
+      const parsed = safeJson(row.work_group_json, null);
+      if (
+        parsed
+        && typeof parsed === "object"
+        && !Array.isArray(parsed)
+        && typeof parsed.id === "string"
+        && parsed.id.trim().length > 0
+        && typeof parsed.name === "string"
+        && parsed.name.trim().length > 0
+      ) {
+        return parsed;
+      }
+      return null;
+    })(),
+    settledAt: row.settled_at ?? null,
+    snoozedUntil: row.snoozed_until ?? null,
+    statusNote: row.status_note ?? null,
+    lastActivityAt: row.last_output_at ?? row.ended_at ?? row.started_at ?? null,
   }));
 }
 
