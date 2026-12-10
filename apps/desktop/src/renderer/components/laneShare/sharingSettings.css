@@ -136,9 +136,13 @@
   border-radius: 999px;
   background: color-mix(in srgb, var(--color-fg) 5%, transparent);
   font-size: 11.5px;
+  color: var(--kit-text-2);
+}
+.ade-shr-pill-text {
+  min-width: 0;
+  overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
-  color: var(--kit-text-2);
 }
 .ade-shr-line-note { font-size: 12px; line-height: 1.45; color: var(--kit-text-2); }
 .ade-shr-line-note[data-tone="crit"] { color: var(--kit-crit); }

@@ -139,6 +139,7 @@ export function createLaneShareHostLinks(deps: LaneShareHostLinksDeps) {
   let pollDueAt = 0;
   /** The open request ids of the last read, so one answered elsewhere (another device, an invite) also refreshes the lists. */
   let lastOpen = new Set<string>();
+  let pollInFlight: Promise<LaneShareGiverRequestView[]> | null = null;
   let stopped = false;
   /**
    * Approvals run one at a time on this computer: a second answer to the same
@@ -190,40 +191,49 @@ export function createLaneShareHostLinks(deps: LaneShareHostLinksDeps) {
   };
 
   /**
-   * Reads the open requests. Any change to the open set (a new ask, or one
-   * answered elsewhere) tells the lists to refresh; a new ask is pushed to
-   * the phone and the desktop once, unless it is older than a restart's window.
+   * Reads the open requests. Coalesced so overlapping timer/panel reads share
+   * one roundtrip and cannot overwrite `lastOpen` out of order. Any change to
+   * the open set (a new ask, or one answered elsewhere) tells the lists to
+   * refresh; a new ask is pushed to the phone and the desktop once, unless it
+   * is older than a restart's window.
    */
-  const poll = async (): Promise<LaneShareGiverRequestView[]> => {
-    const requests = await ownRequests();
-    const fresh = requests.filter((request) => !announced.has(request.id));
-    const open = new Set(requests.map((request) => request.id));
-    const gone = [...lastOpen].filter((id) => !open.has(id));
-    lastOpen = open;
-    for (const request of requests) {
-      // Another computer's wake ask (its lane's computer is asleep) is
-      // announced and answered here, but does not set this computer's pace.
-      if (deps.store.laneState(request.laneId) !== "missing") knownLanes.add(request.laneId);
-      announced.add(request.id);
-    }
-    if (fresh.length || gone.length) {
-      emit({
-        type: "lane_share_requests_changed",
-        laneId: fresh.length === 1 && !gone.length ? fresh[0]!.laneId : null,
-        requestIds: [...fresh.map((request) => request.id), ...gone],
-      });
-    }
-    const announce = fresh.filter((request) => deps.now() - request.createdAt < ANNOUNCE_WINDOW_MS);
-    if (announce.length) {
-      for (const request of announce) {
-        try {
-          deps.notifyRequest?.(request);
-        } catch (error) {
-          deps.logger?.warn("lane_share.request_notify_failed", { error: error instanceof Error ? error.message : String(error) });
+  const poll = (): Promise<LaneShareGiverRequestView[]> => {
+    if (pollInFlight) return pollInFlight;
+    const run = (async () => {
+      const requests = await ownRequests();
+      const fresh = requests.filter((request) => !announced.has(request.id));
+      const open = new Set(requests.map((request) => request.id));
+      const gone = [...lastOpen].filter((id) => !open.has(id));
+      lastOpen = open;
+      for (const request of requests) {
+        // Another computer's wake ask (its lane's computer is asleep) is
+        // announced and answered here, but does not set this computer's pace.
+        if (deps.store.laneState(request.laneId) !== "missing") knownLanes.add(request.laneId);
+        announced.add(request.id);
+      }
+      if (fresh.length || gone.length) {
+        emit({
+          type: "lane_share_requests_changed",
+          laneId: fresh.length === 1 && !gone.length ? fresh[0]!.laneId : null,
+          requestIds: [...fresh.map((request) => request.id), ...gone],
+        });
+      }
+      const announce = fresh.filter((request) => deps.now() - request.createdAt < ANNOUNCE_WINDOW_MS);
+      if (announce.length) {
+        for (const request of announce) {
+          try {
+            deps.notifyRequest?.(request);
+          } catch (error) {
+            deps.logger?.warn("lane_share.request_notify_failed", { error: error instanceof Error ? error.message : String(error) });
+          }
         }
       }
-    }
-    return requests;
+      return requests;
+    })().finally(() => {
+      if (pollInFlight === run) pollInFlight = null;
+    });
+    pollInFlight = run;
+    return run;
   };
 
   const schedule = (delayMs?: number): void => {
@@ -278,6 +288,7 @@ export function createLaneShareHostLinks(deps: LaneShareHostLinksDeps) {
 
     if (request.kind === "wake") {
       const body = asRecord(await deps.request("POST", `/lane-shares/requests/${requestId}/approve`, { machineKey: machineKey() }));
+      lastOpen.delete(requestId);
       emit({ type: "lane_share_requests_changed", laneId: request.laneId, requestIds: [requestId] });
       return { request: { ...request, ...asRecord(body.request) } as LaneShareGiverRequestView, grantId: null, risk: null, wake: typeof body.wake === "string" ? body.wake : null };
     }
@@ -334,6 +345,7 @@ export function createLaneShareHostLinks(deps: LaneShareHostLinksDeps) {
     }
     deps.logger?.info("lane_share.request_approved", { kind: request.kind, risk: risk.level });
     deps.refresh();
+    lastOpen.delete(requestId);
     emit({ type: "lane_share_changed", grantId, laneId: request.laneId });
     emit({ type: "lane_share_requests_changed", laneId: request.laneId, requestIds: [requestId] });
     return { request: { ...request, ...asRecord(body.request) } as LaneShareGiverRequestView, grantId, risk, wake: null };
@@ -471,6 +483,7 @@ export function createLaneShareHostLinks(deps: LaneShareHostLinksDeps) {
       const requestId = typeof args.requestId === "string" && REQUEST_ID.test(args.requestId) ? args.requestId : null;
       if (!requestId) throw fail("invalid_args", "That request id is not valid.");
       await deps.request("POST", `/lane-shares/requests/${requestId}/deny`);
+      lastOpen.delete(requestId);
       emit({ type: "lane_share_requests_changed", laneId: null, requestIds: [requestId] });
       return { requestId };
     },

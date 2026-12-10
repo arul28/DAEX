@@ -367,12 +367,20 @@ async function handleAccept(env: LaneShareEnv, userId: string, id: string, now: 
   let changes: number;
   try {
     // One conditional write: of two accepts at once only one sees a pending row (unclaimed or bound to this user).
-    const result = await env.DB.prepare(`
-      update lane_shares set state = 'active', receiver_user_id = ?, receiver_label = ?, accepted_at = ?, updated_at = ?, version = version + 1
-      where id = ? and state = 'pending' and (receiver_user_id is null or receiver_user_id = ?) and giver_user_id <> ?
-        and invite_expires_at > ? and (ends_at is null or ends_at > ?)
-    `).bind(userId, boundedDisplayText(account.displayName, MAX_GIVER_LABEL), now, now, id, userId, userId, now, now).run();
-    changes = result.meta?.changes ?? 0;
+    // Also approve any open join ask from this user on the same lane so no stale knock remains.
+    const [result] = await env.DB.batch([
+      env.DB.prepare(`
+        update lane_shares set state = 'active', receiver_user_id = ?, receiver_label = ?, accepted_at = ?, updated_at = ?, version = version + 1
+        where id = ? and state = 'pending' and (receiver_user_id is null or receiver_user_id = ?) and giver_user_id <> ?
+          and invite_expires_at > ? and (ends_at is null or ends_at > ?)
+      `).bind(userId, boundedDisplayText(account.displayName, MAX_GIVER_LABEL), now, now, id, userId, userId, now, now),
+      env.DB.prepare(`
+        update lane_share_requests set state = 'approved', decided_at = ?, updated_at = ?, result_grant_id = ?
+        where giver_user_id = ? and lane_id = ? and requester_user_id = ? and kind = 'join' and state = 'pending'
+          and exists (select 1 from lane_shares where id = ? and state = 'active' and receiver_user_id = ?)
+      `).bind(now, now, id, row.giver_user_id, row.lane_id, userId, id, userId),
+    ]);
+    changes = result?.meta?.changes ?? 0;
   } catch (error) {
     if (!isUniqueViolation(error)) throw error;
     // This account already has an active grant on the lane through another invite.

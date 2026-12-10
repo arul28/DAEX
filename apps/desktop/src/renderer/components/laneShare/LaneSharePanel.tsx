@@ -15,7 +15,6 @@ import {
 import {
   laneShareRightsForHost,
   laneShareRiskLevel,
-  type LaneSharePresetName,
   type LaneShareRights,
 } from "../../../shared/laneShareRights";
 import type { LaneShareGivenEntry, LaneShareGiverRequestView, LaneShareLinksResult, LaneShareLaneSettings } from "../../../shared/types/laneShare";
@@ -55,6 +54,7 @@ import {
   LaneShareAvatar,
   laneSharePerson,
   laneSharePresenceText,
+  laneSharePresetOf,
   laneShareRequester,
   laneShareRoleLabel,
   laneShareRoleOf,
@@ -97,8 +97,6 @@ const ROLE_LINES: Record<LaneShareRole, string> = {
   collaborate: "Send messages and start chats, within your limits.",
 };
 
-const presetOf = (role: LaneShareRole): LaneSharePresetName => LANE_SHARE_ROLES.find((entry) => entry.role === role)?.preset ?? "suggest";
-
 /** A name short enough for a one-line row: the account name, else the address's local part. */
 function shortPersonName(person: LaneSharePerson): string {
   const name = person.name;
@@ -136,7 +134,7 @@ export function LaneSharePanel(props: LaneSharePanelProps) {
   const shares = React.useMemo(() => laneShares.filter((share) => !removing[share.grantId]), [laneShares, removing]);
   /** Removed a moment ago and still undoable: shown in place with Undo. */
   const removed = React.useMemo(() => laneShares.filter((share) => removing[share.grantId]), [laneShares, removing]);
-  const live = shares.filter(isLiveLaneShare);
+  const live = React.useMemo(() => shares.filter(isLiveLaneShare), [shares]);
   const atLimit = live.length >= LANE_SHARE_MAX_GUESTS;
   const cliTyping = entry?.cliTyping ?? null;
   const forHost = (rights: LaneShareRights) => laneShareRightsForHost(rights, cliTyping);
@@ -160,12 +158,84 @@ export function LaneSharePanel(props: LaneSharePanelProps) {
   const refresh = () => Promise.all([reloadLaneShares(key, pin), reloadLaneShareRequests(key, pin)]).then(() => undefined);
 
   const [links, setLinks] = React.useState<LaneShareLinksResult | null>(null);
+  const [linksStatus, setLinksStatus] = React.useState<"loading" | "ready" | "error">("loading");
+  const linksRef = React.useRef<LaneShareLinksResult | null>(null);
+  linksRef.current = links;
+  const linksLoadRef = React.useRef<Promise<LaneShareLinksResult | null> | null>(null);
+  const desiredKnockRoleRef = React.useRef<LaneShareRole | null>(null);
+  const syncingKnockRoleRef = React.useRef(false);
+  const mountedRef = React.useRef(true);
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
   const [laneSettings, setLaneSettings] = React.useState<LaneShareLaneSettings | null>(null);
   const pinKey = pin?.key ?? null;
+
+  const flushKnockRoleSync = React.useCallback(async () => {
+    if (syncingKnockRoleRef.current || !pin) return;
+    syncingKnockRoleRef.current = true;
+    try {
+      while (mountedRef.current && desiredKnockRoleRef.current != null) {
+        const target = desiredKnockRoleRef.current;
+        desiredKnockRoleRef.current = null;
+        const currentKnock = linksRef.current?.knock ?? null;
+        if (!currentKnock) break;
+        if (laneShareRoleOf(currentKnock.preset) === target && currentKnock.preset === laneSharePresetOf(target)) continue;
+        try {
+          await window.ade.laneShare.createLink({ laneId, kind: "knock", preset: laneSharePresetOf(target) }, pin);
+          if (!mountedRef.current) return;
+          const refreshed = await window.ade.laneShare.links({ laneId }, pin);
+          if (!mountedRef.current) return;
+          linksRef.current = refreshed;
+          setLinks(refreshed);
+          setLinksStatus("ready");
+        } catch (error) {
+          if (mountedRef.current) fail(error);
+          break;
+        }
+      }
+    } finally {
+      syncingKnockRoleRef.current = false;
+    }
+    // `pin` is read through its key.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [laneId, pinKey]);
+
+  const fetchLinks = React.useCallback((): Promise<LaneShareLinksResult | null> => {
+    if (!pin) return Promise.resolve(null);
+    const run = window.ade.laneShare.links({ laneId }, pin).then(
+      (result) => {
+        if (mountedRef.current) {
+          linksRef.current = result;
+          setLinks(result);
+          setLinksStatus("ready");
+        }
+        return result;
+      },
+      () => {
+        if (mountedRef.current) setLinksStatus("error");
+        return null;
+      },
+    ).finally(() => {
+      if (linksLoadRef.current === run) linksLoadRef.current = null;
+    });
+    linksLoadRef.current = run;
+    return run;
+    // `pin` is read through its key.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [laneId, pinKey]);
+
   React.useEffect(() => {
     if (!pin || blocked) return;
     let current = true;
-    void window.ade.laneShare.links({ laneId }, pin).then((result) => { if (current) setLinks(result); }, () => { if (current) setLinks({ knock: null, once: [] }); });
+    setLinksStatus("loading");
+    void fetchLinks().then((result) => {
+      if (!current || !result) return;
+      if (roleChosen.current && result.knock && desiredKnockRoleRef.current != null) {
+        void flushKnockRoleSync();
+      }
+    });
     if (onCloud) {
       void window.ade.laneShare.laneSettings({ laneId }, pin).then((result) => { if (current) setLaneSettings(result); }, () => undefined);
     }
@@ -177,7 +247,7 @@ export function LaneSharePanel(props: LaneSharePanelProps) {
   // Requests show the moment the panel opens, and stay fresh while it is open:
   // the event stream can miss one, and its fallback read is far slower.
   React.useEffect(() => {
-    if (!key || !pin) return;
+    if (!key || !pin || blocked) return;
     void reloadLaneShareRequests(key, pin);
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") void reloadLaneShareRequests(key, pin);
@@ -185,7 +255,7 @@ export function LaneSharePanel(props: LaneSharePanelProps) {
     return () => window.clearInterval(timer);
     // `pin` is read through its key.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key, pinKey]);
+  }, [key, pinKey, blocked]);
 
   // A lane that already has an ask-to-join link opens on that link's level,
   // so the level at the top is what the link gives.
@@ -197,32 +267,38 @@ export function LaneSharePanel(props: LaneSharePanelProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [knockId]);
 
-  const reloadLinks = async () => {
-    if (pin) setLinks(await window.ade.laneShare.links({ laneId }, pin));
-  };
+  const ensureLinks = React.useCallback(async (): Promise<LaneShareLinksResult | null> => {
+    if (linksLoadRef.current) return linksLoadRef.current;
+    if (linksStatus === "ready" && linksRef.current) return linksRef.current;
+    return fetchLinks();
+  }, [fetchLinks, linksStatus]);
 
   const chooseRole = (next: LaneShareRole) => {
     roleChosen.current = true;
     setRole(next);
     setLine(null);
-    // The live link follows the level (the directory updates it in place, same address).
-    const knock = links?.knock ?? null;
-    if (!knock || !pin || laneShareRoleOf(knock.preset) === next) return;
-    void window.ade.laneShare.createLink({ laneId, kind: "knock", preset: presetOf(next) }, pin)
-      .then(() => reloadLinks())
-      .catch(fail);
+    // Queue the update so rapid clicks or clicks before `links()` resolves
+    // always leave the live knock link matching the chosen level.
+    desiredKnockRoleRef.current = next;
+    if (linksRef.current?.knock) {
+      void flushKnockRoleSync();
+    } else if (linksStatus === "error" && pin) {
+      void fetchLinks().then((result) => {
+        if (result?.knock && desiredKnockRoleRef.current != null) void flushKnockRoleSync();
+      });
+    }
   };
 
   const suggestions = useLaneSharePeopleSuggestions({ pin, query, exclude: live });
   const defaultModels = useLaneShareDefaultModels(pin);
-  const roleRisk = laneShareRiskLevel(forHost(withLaneSharePreset(defaults.rights, presetOf(role), defaultModels))).level;
+  const roleRisk = laneShareRiskLevel(forHost(withLaneSharePreset(defaults.rights, laneSharePresetOf(role), defaultModels))).level;
 
   const invite = async (target: { email: string } | { github: { id: string; login: string } }) => {
     if (atLimit) {
       setLine({ text: `A lane can have ${LANE_SHARE_MAX_GUESTS} people. Remove someone to add another.`, tone: "crit" });
       return;
     }
-    const rights = forHost(withLaneSharePreset(defaults.rights, presetOf(role), defaultModels));
+    const rights = forHost(withLaneSharePreset(defaults.rights, laneSharePresetOf(role), defaultModels));
     const who = "email" in target ? target.email : `@${target.github.login}`;
     const high = laneShareRiskLevel(rights).level === "high";
     if (high && !(await confirmHighRiskShare(who, rights))) return;
@@ -237,10 +313,13 @@ export function LaneSharePanel(props: LaneSharePanelProps) {
         ...(high ? { confirmHighRisk: true } : {}),
       }, requirePin(pin, NO_PIN));
       setQuery("");
-      const note = "github" in target
-        ? `@${target.github.login} is invited. They see it when they sign in to ${BRAND.NAME} with that GitHub account.`
-        : laneShareEmailNote(result.directory) ?? `${who} is invited. The invite works for 24 hours.`;
-      setLine({ text: note, tone: null });
+      const activated = result.directory?.grant?.state === "active";
+      const note = activated
+        ? `${who} is in.`
+        : "github" in target
+          ? `@${target.github.login} is invited. They see it when they sign in to ${BRAND.NAME} with that GitHub account.`
+          : laneShareEmailNote(result.directory) ?? `${who} is invited. The invite works for 24 hours.`;
+      setLine({ text: note, tone: activated ? "ok" : null });
       await refresh();
     } catch (error) {
       fail(error);
@@ -280,8 +359,8 @@ export function LaneSharePanel(props: LaneSharePanelProps) {
   };
 
   const changeRole = async (share: LaneShareGivenEntry, next: LaneShareRole) => {
-    const preset = LANE_SHARE_ROLES.find((option) => option.role === next)?.preset;
-    if (!preset || !share.local) return;
+    if (!share.local) return;
+    const preset = laneSharePresetOf(next);
     const rights = forHost(withLaneSharePreset(share.rights ?? defaults.rights, preset, defaultModels));
     const high = laneShareRiskLevel(rights).level === "high";
     if (high && !(await confirmHighRiskShare(laneSharePerson(share).name, rights))) return;
@@ -325,7 +404,7 @@ export function LaneSharePanel(props: LaneSharePanelProps) {
     try {
       const p = requirePin(pin, NO_PIN);
       if (approve) {
-        const preset = chosen ? presetOf(chosen) : request.wantedPreset ?? undefined;
+        const preset = chosen ? laneSharePresetOf(chosen) : request.wantedPreset ?? undefined;
         await window.ade.laneShare.approveRequest({ requestId: request.id, ...(preset ? { preset } : {}) }, p);
       } else {
         await window.ade.laneShare.denyRequest({ requestId: request.id }, p);
@@ -444,8 +523,14 @@ export function LaneSharePanel(props: LaneSharePanelProps) {
         laneName={laneName}
         pin={pin}
         links={links}
-        onLinks={setLinks}
+        onLinks={(next) => {
+          linksRef.current = next;
+          setLinks(next);
+          setLinksStatus("ready");
+        }}
+        ensureLinks={ensureLinks}
         role={role}
+        roleChosen={roleChosen.current}
         disabled={controlsOff}
         onError={fail}
       />
@@ -786,24 +871,18 @@ function PersonRow({
   );
 }
 
-export function RequestRow({
+function RequestRow({
   request,
   disabled,
   busy,
   onApprove,
   onDeny,
-  context = null,
-  elsewhere = null,
 }: {
   request: LaneShareGiverRequestView;
   disabled: boolean;
   busy: boolean;
   onApprove: (role?: LaneShareRole) => void;
   onDeny: () => void;
-  /** Where the lane is, for a list of every lane's requests. */
-  context?: string | null;
-  /** Why this window can't answer it (the lane is on another computer). */
-  elsewhere?: string | null;
 }) {
   const person = laneShareRequester(request);
   const wanted = laneShareRoleOf(request.wantedPreset);
@@ -823,31 +902,26 @@ export function RequestRow({
         <div className="ade-ls-row-name" title={person.handle ? `${person.name} · ${person.handle}` : person.name}>
           <span className="ade-ls-row-name-text">{person.name}</span>
         </div>
-        {context ? <div className="ade-ls-row-sub ade-ls-row-context" title={context}>{context}</div> : null}
         <div className="ade-ls-row-sub"><span className="ade-ls-row-status">{ask}</span></div>
       </div>
-      {elsewhere ? (
-        <div className="ade-ls-request-elsewhere">{elsewhere}</div>
-      ) : (
-        <div className="ade-ls-request-actions">
-          {request.kind === "join" ? (
-            <RolePicker value={role} onChange={(next) => { if (next !== "custom") setRole(next); }} disabled={disabled} compact />
-          ) : null}
-          <button
-            type="button"
-            className="kit-btn kit-btn-primary ade-ls-request-approve"
-            data-size="sm"
-            disabled={disabled}
-            onClick={() => onApprove(request.kind === "join" ? role : undefined)}
-            aria-label={request.kind === "join" ? `Let ${person.name} in as ${laneShareRoleLabel(role)}` : undefined}
-          >
-            {approveLabel}
-          </button>
-          <button type="button" className="ade-ls-icon-btn ade-ls-request-deny" disabled={disabled} onClick={onDeny} aria-label={`Deny ${person.name}`} title="Deny">
-            <X size={13} weight="bold" />
-          </button>
-        </div>
-      )}
+      <div className="ade-ls-request-actions">
+        {request.kind === "join" ? (
+          <RolePicker value={role} onChange={(next) => { if (next !== "custom") setRole(next); }} disabled={disabled} compact />
+        ) : null}
+        <button
+          type="button"
+          className="kit-btn kit-btn-primary ade-ls-request-approve"
+          data-size="sm"
+          disabled={disabled}
+          onClick={() => onApprove(request.kind === "join" ? role : undefined)}
+          aria-label={request.kind === "join" ? `Let ${person.name} in as ${laneShareRoleLabel(role)}` : undefined}
+        >
+          {busy ? "…" : approveLabel}
+        </button>
+        <button type="button" className="ade-ls-icon-btn ade-ls-request-deny" disabled={disabled} onClick={onDeny} aria-label={`Deny ${person.name}`} title="Deny">
+          <X size={13} weight="bold" />
+        </button>
+      </div>
       {request.note ? <q className="ade-ls-request-note" title={request.note}>{request.note}</q> : null}
       {granted === "collaborate" ? (
         <div className="ade-ls-request-risk"><span className="kit-dot" data-state="warn" aria-hidden />Can message this lane's agents and start chats.</div>
@@ -866,7 +940,9 @@ function LinkBar({
   pin,
   links,
   onLinks,
+  ensureLinks,
   role,
+  roleChosen,
   disabled,
   onError,
 }: {
@@ -875,8 +951,11 @@ function LinkBar({
   pin: OpenProjectBinding | null;
   links: LaneShareLinksResult | null;
   onLinks: (links: LaneShareLinksResult) => void;
+  ensureLinks: () => Promise<LaneShareLinksResult | null>;
   /** The level at the top: what the link gives. */
   role: LaneShareRole;
+  /** Whether the user explicitly changed the level here. */
+  roleChosen: boolean;
   disabled: boolean;
   onError: (error: unknown) => void;
 }) {
@@ -905,19 +984,31 @@ function LinkBar({
     if (copiedTimer.current != null) window.clearTimeout(copiedTimer.current);
     copiedTimer.current = window.setTimeout(() => setCopied(false), COPIED_MS);
   };
-  /** The ask-to-join link at the level shown: made, or moved to that level in place (same address). */
+  /** The ask-to-join link at the level shown: reads first so a quick copy never rewrites an unread existing link. */
   const knockUrl = async (reset = false): Promise<string | null> => {
-    if (knock?.url && !reset && laneShareRoleOf(knock.preset) === role) return knock.url;
-    const made = await run(() => window.ade.laneShare.createLink({ laneId, kind: "knock", preset: presetOf(role), reset }, requirePin(pin, NO_PIN)));
+    if (!reset) {
+      const latest = await ensureLinks();
+      if (!latest && !roleChosen) {
+        onError(new Error("Could not read this lane's share link yet. Try again."));
+        return null;
+      }
+      const existing = latest?.knock ?? knock;
+      if (existing?.url && (!roleChosen || laneShareRoleOf(existing.preset) === role)) return existing.url;
+    }
+    const made = await run(() => window.ade.laneShare.createLink({ laneId, kind: "knock", preset: laneSharePresetOf(role), reset }, requirePin(pin, NO_PIN)));
     if (made) await reload().catch(() => undefined);
     return made?.url ?? null;
   };
+  const onceUrl = async (): Promise<string | null> => {
+    const made = await run(() => window.ade.laneShare.createLink({ laneId, kind: "once", preset: laneSharePresetOf(role) }, requirePin(pin, NO_PIN)));
+    if (!made) return null;
+    await reload().catch(() => undefined);
+    return made.url;
+  };
   const copy = async () => {
     if (mode === "once") {
-      const made = await run(() => window.ade.laneShare.createLink({ laneId, kind: "once", preset: presetOf(role) }, requirePin(pin, NO_PIN)));
-      if (!made) return;
-      if (await copyLink(made.url, `One-time link copied. The first person to open it gets ${laneShareRoleLabel(role)}, within 24 hours.`)) flashCopied();
-      await reload().catch(() => undefined);
+      const url = await onceUrl();
+      if (url && await copyLink(url, `One-time link copied. The first person to open it gets ${laneShareRoleLabel(role)}, within 24 hours.`)) flashCopied();
       return;
     }
     const url = await knockUrl();
@@ -936,12 +1027,17 @@ function LinkBar({
     }
   };
   const copyWithNote = async () => {
-    const url = await knockUrl();
-    if (!url || note == null) return;
+    if (note == null) return;
+    const url = mode === "once" ? await onceUrl() : await knockUrl();
+    if (!url) return;
     const text = note.trim() ? `${note.trim()}\n\n${url}` : url;
     const done = await copyTextToClipboard(text);
     if (!done) showToast({ tone: "error", title: "Couldn't copy", report: false });
-    else { setNote(null); flashCopied(); }
+    else {
+      if (mode === "once") showToast({ tone: "success", title: `One-time link copied. The first person to open it gets ${laneShareRoleLabel(role)}, within 24 hours.` });
+      setNote(null);
+      flashCopied();
+    }
   };
   const roleLabel = laneShareRoleLabel(role);
   const modeLabel = mode === "knock" ? "Ask to join" : "One-time";

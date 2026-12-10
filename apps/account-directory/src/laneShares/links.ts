@@ -54,6 +54,7 @@ import {
   GITHUB_RECEIVER_PREFIX,
   isSyntheticAccountEmail,
   isUniqueViolation,
+  LANE_SHARE_CLERK_VERIFY_TTL_MS,
   type LaneShareEnv,
   LIVE_STATES,
   loadRow,
@@ -343,34 +344,16 @@ async function openJoinRequests(env: LaneShareEnv, giverUserId: string, laneId: 
   return rows.results ?? [];
 }
 
-/**
- * The verified addresses `lane_share_clerk_cache` holds for some accounts,
- * written after `since`. No Clerk call: an account the cache doesn't know
- * matches by the address its ask recorded only.
- */
-async function cachedVerifiedEmails(env: LaneShareEnv, userIds: string[], since: number): Promise<Map<string, string[]>> {
-  const found = new Map<string, string[]>();
-  const ids = [...new Set(userIds)];
-  if (!ids.length) return found;
-  try {
-    const rows = await env.DB.prepare(`
-      select user_id, verified_emails_json from lane_share_clerk_cache where user_id in (${ids.map(() => "?").join(", ")}) and updated_at > ?
-    `).bind(...ids, since).all<{ user_id: string; verified_emails_json: string }>();
-    for (const row of rows.results ?? []) {
-      try {
-        const emails = JSON.parse(row.verified_emails_json) as unknown;
-        if (Array.isArray(emails)) found.set(row.user_id, emails.filter((entry): entry is string => typeof entry === "string"));
-      } catch {
-        // A row that doesn't parse matches nothing.
-      }
-    }
-  } catch {
-    // No cache table: the recorded addresses still match.
-  }
-  return found;
-}
+/** True when a grant's receiver address is a real direct email (neither synthetic nor GitHub-prefixed). */
+const isDirectEmailReceiver = (email: string): boolean =>
+  !isSyntheticAccountEmail(email) && !email.startsWith(GITHUB_RECEIVER_PREFIX);
 
-/** The open join ask of the person an invite names, if they already knocked on the lane. */
+/**
+ * The open join ask of the person an invite names, if they already knocked on the lane.
+ * Matches only identifiers already disclosed on the knock (never probing private secondary
+ * addresses) and re-verifies current Clerk ownership under the giver's hourly budget so a
+ * removed email or reassigned GitHub login cannot activate the wrong account.
+ */
 async function knockOfInvitee(env: LaneShareEnv, grant: ShareRow, match: InviteReceiverMatch, now: number): Promise<RequestRow | null> {
   const requests = (await openJoinRequests(env, grant.giver_user_id, grant.lane_id, now))
     .filter((request) => request.requester_user_id !== grant.giver_user_id);
@@ -378,18 +361,23 @@ async function knockOfInvitee(env: LaneShareEnv, grant: ShareRow, match: InviteR
   if (match.userId) return requests.find((request) => request.requester_user_id === match.userId) ?? null;
   if (match.email) {
     const email = match.email;
-    const recorded = requests.find((request) => request.requester_email === email);
-    if (recorded) return recorded;
-    // Another verified address of theirs, as fresh as the addresses asks record.
-    const cached = await cachedVerifiedEmails(env, requests.map((request) => request.requester_user_id), now - LANE_SHARE_REQUEST_TTL_MS);
-    return requests.find((request) => cached.get(request.requester_user_id)?.includes(email)) ?? null;
+    const candidate = requests.find((request) => request.requester_email === email);
+    if (!candidate) return null;
+    // Confirm the requester still owns this email in Clerk (fail closed to leaving the invite pending).
+    const account = await budgetedClerkAccount(env, candidate.requester_user_id, now, {
+      cacheTtlMs: LANE_SHARE_CLERK_VERIFY_TTL_MS,
+      budgetUserId: grant.giver_user_id,
+    });
+    return account && account !== "over_budget" && account.verifiedEmails.includes(email) ? candidate : null;
   }
   if (match.github) {
     const login = match.github.login.toLowerCase();
     const candidate = requests.find((request) => request.requester_github_login?.toLowerCase() === login);
     if (!candidate) return null;
     // A login can change hands: only the GitHub id Clerk verified for the requester counts.
-    const profile = await budgetedClerkProfile(env, candidate.requester_user_id, now);
+    const profile = await budgetedClerkProfile(env, candidate.requester_user_id, now, {
+      budgetUserId: grant.giver_user_id,
+    });
     return profile && profile !== "over_budget" && profile.githubIds.includes(match.github.id) ? candidate : null;
   }
   return null;
@@ -458,10 +446,12 @@ async function acceptInviteOnKnock(
   if (!pending.length) return null;
   let invite = pending.find((row) => row.receiver_user_id === userId) ?? null;
   let label: string | null = null;
-  const byAddress = pending.filter((row) => row.receiver_user_id === null && !isSyntheticAccountEmail(row.receiver_email)
-    && !row.receiver_email.startsWith(GITHUB_RECEIVER_PREFIX));
+  const byAddress = pending.filter((row) => row.receiver_user_id === null && isDirectEmailReceiver(row.receiver_email));
   if (!invite && byAddress.length) {
-    const account = await budgetedClerkAccount(env, userId, now);
+    const account = await budgetedClerkAccount(env, userId, now, {
+      cacheTtlMs: LANE_SHARE_CLERK_VERIFY_TTL_MS,
+      retryLiveIf: (cached) => !byAddress.some((row) => cached.verifiedEmails.includes(row.receiver_email)),
+    });
     if (account && account !== "over_budget") {
       invite = byAddress.find((row) => account.verifiedEmails.includes(row.receiver_email)) ?? null;
       label = account.displayName;
@@ -509,34 +499,42 @@ async function acceptInviteOnKnock(
  * The open asks a revoke closes with its grant, as statements for the
  * revoke's own batch: asks about the grant (an upgrade, a wake, a join
  * through it), the guest's other asks on the lane, and, for an invite nobody
- * accepted yet, the invitee's knock (by the address or GitHub login their ask
- * recorded, or a cached verified address). Each closes only when this batch's
- * revoke wrote `closed_at = now`, so a repeated revoke never closes a newer ask.
+ * accepted yet, the invitee's knock (matched by recorded address, or for a
+ * GitHub invite only after confirming the requester's verified GitHub numeric
+ * id matches the invite). Each closes only when this batch's revoke wrote
+ * `closed_at = now`, so a repeated revoke never closes a newer ask.
  */
 export async function laneShareRevokeRequestStatements(env: LaneShareEnv, grant: ShareRow, now: number): Promise<D1PreparedStatement[]> {
-  const address = grant.receiver_user_id === null && !isSyntheticAccountEmail(grant.receiver_email)
-    && !grant.receiver_email.startsWith(GITHUB_RECEIVER_PREFIX)
+  const address = grant.receiver_user_id === null && isDirectEmailReceiver(grant.receiver_email)
     ? grant.receiver_email
     : null;
-  const githubLogin = grant.receiver_user_id === null && grant.receiver_email.startsWith(GITHUB_RECEIVER_PREFIX)
-    ? grant.receiver_github_login
-    : null;
-  let cachedIds: string[] = [];
-  if (address) {
-    const requests = await openJoinRequests(env, grant.giver_user_id, grant.lane_id, now);
-    const cached = await cachedVerifiedEmails(env, requests.map((request) => request.requester_user_id), now - LANE_SHARE_REQUEST_TTL_MS);
-    cachedIds = requests.filter((request) => cached.get(request.requester_user_id)?.includes(address)).map((request) => request.id);
+  const verifiedGithubRequestIds: string[] = [];
+  if (grant.receiver_user_id === null && grant.receiver_email.startsWith(GITHUB_RECEIVER_PREFIX) && grant.receiver_github_login) {
+    const expectedGithubId = grant.receiver_email.slice(GITHUB_RECEIVER_PREFIX.length);
+    const login = grant.receiver_github_login.toLowerCase();
+    const candidates = (await openJoinRequests(env, grant.giver_user_id, grant.lane_id, now))
+      .filter((request) => request.requester_github_login?.toLowerCase() === login);
+    for (const candidate of candidates) {
+      const profile = await budgetedClerkProfile(env, candidate.requester_user_id, now, {
+        budgetUserId: grant.giver_user_id,
+      });
+      if (profile && profile !== "over_budget" && profile.githubIds.includes(expectedGithubId)) {
+        verifiedGithubRequestIds.push(candidate.id);
+      }
+    }
   }
-  const byCache = cachedIds.length ? ` or id in (${cachedIds.map(() => "?").join(", ")})` : "";
+  const byVerifiedGithub = verifiedGithubRequestIds.length
+    ? ` or id in (${verifiedGithubRequestIds.map(() => "?").join(", ")})`
+    : "";
   return [
     env.DB.prepare(`
       update lane_share_requests set state = 'denied', decided_at = ?, updated_at = ?
       where giver_user_id = ? and lane_id = ? and state = 'pending'
         and (grant_id = ? or requester_user_id = ?
-          or (kind = 'join' and (requester_email = ? or lower(requester_github_login) = lower(?)${byCache})))
+          or (kind = 'join' and (requester_email = ?${byVerifiedGithub})))
         and exists (select 1 from lane_shares where id = ? and state = 'revoked' and closed_at = ?)
     `).bind(
-      now, now, grant.giver_user_id, grant.lane_id, grant.id, grant.receiver_user_id, address, githubLogin, ...cachedIds, grant.id, now,
+      now, now, grant.giver_user_id, grant.lane_id, grant.id, grant.receiver_user_id, address, ...verifiedGithubRequestIds, grant.id, now,
     ),
   ];
 }

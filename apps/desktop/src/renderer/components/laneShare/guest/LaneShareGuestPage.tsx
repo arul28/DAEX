@@ -236,7 +236,7 @@ export function LaneShareGuestPage() {
 
   let main: React.ReactNode;
   if (linkToken) {
-    main = <LaneShareLinkLanding token={linkToken} />;
+    main = <LaneShareLinkLanding key={linkToken} token={linkToken} />;
   } else if (unavailable) {
     main = centered(
       <Banner

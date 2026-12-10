@@ -66,6 +66,7 @@ import {
   LaneShareAvatar,
   laneSharePerson,
   laneSharePresenceText,
+  laneSharePresetOf,
   laneShareRequester,
   laneShareRoleLabel,
   laneShareRoleOf,
@@ -727,7 +728,9 @@ function DefaultAccess() {
   };
   const pickPreset = (preset: LaneSharePresetName) => change({ preset, rights: laneSharePresetRights(preset) });
   const role = draft ? laneShareRoleOf(draft.preset) : null;
-  const roleHint = role && role !== "custom" ? LANE_SHARE_ROLES.find((entry) => entry.role === role)?.hint ?? null : null;
+  const roleHint = role && role !== "custom" && draft?.preset !== "comment"
+    ? LANE_SHARE_ROLES.find((entry) => entry.role === role)?.hint ?? null
+    : null;
   // The older fourth level, kept as saved until a role is picked.
   const legacy = draft?.preset === "comment"
     ? "Starts as the older Comment level: Feedback without drafts. Pick Feedback to include them."
@@ -850,35 +853,35 @@ function openTabPins(topology: RequestTopology): ReachablePin[] {
 }
 
 /**
- * A pin to the project of `request` on its computer when no open tab holds
- * it: this computer's copy of the project, or the project as a connected
- * computer lists it. Null when the computer is not reachable.
+ * Every copy of `request`'s project on its computer (main copy first) when no
+ * open tab holds it, or all matching copies on that machine when multiple
+ * checkouts exist so approve can fall back past a checkout that lacks the lane.
  */
-function pinForRequest(request: LaneShareGiverRequestView, topology: RequestTopology): ReachablePin | null {
+function pinsForRequest(request: LaneShareGiverRequestView, topology: RequestTopology): ReachablePin[] {
   const projects = topology.projects;
   const project = projects?.find((entry) => sameRepository(entry.repoKey, request.repoKey, projects)) ?? null;
   if (topology.thisMachineKey && sameMachineKey(request.machineKey, topology.thisMachineKey)) {
-    const copies = (project?.copies ?? []).filter((copy) => sameMachineKey(copy.machineKey, topology.thisMachineKey));
-    const copy = copies.find((entry) => entry.isMain) ?? copies[0] ?? null;
-    if (!copy) return null;
-    return {
+    const copies = (project?.copies ?? [])
+      .filter((copy) => sameMachineKey(copy.machineKey, topology.thisMachineKey))
+      .sort((a, b) => Number(Boolean(b.isMain)) - Number(Boolean(a.isMain)));
+    return copies.map((copy) => ({
       pin: localProjectBindingForRoot(copy.rootPath, project?.name ?? request.projectLabel ?? "Project"),
       machineKey: topology.thisMachineKey,
       repoKey: project?.repoKey ?? request.repoKey,
-    };
+    }));
   }
   const connection = connectionForMachine(topology.connections, request.machineKey);
-  if (connection?.state !== "connected") return null;
-  const candidates = connection.projects.filter((entry) => entry.exists !== false && (
-    (project != null && entry.accountProjectId === project.id)
-    || sameRepository(accountRepoScopeKey(entry.gitOriginUrl), request.repoKey, projects)
-  ));
-  const found = candidates.find((entry) => entry.isMain) ?? candidates[0] ?? null;
-  if (!found) return null;
+  if (connection?.state !== "connected") return [];
+  const candidates = connection.projects
+    .filter((entry) => entry.exists !== false && (
+      (project != null && entry.accountProjectId === project.id)
+      || sameRepository(accountRepoScopeKey(entry.gitOriginUrl), request.repoKey, projects)
+    ))
+    .sort((a, b) => Number(Boolean(b.isMain)) - Number(Boolean(a.isMain)));
   const target = connection.target;
-  return {
+  return candidates.map((found) => ({
     pin: {
-      kind: "remote",
+      kind: "remote" as const,
       key: remoteProjectBindingKey(target.id, found.projectId),
       targetId: target.id,
       runtimeName: target.name,
@@ -891,7 +894,7 @@ function pinForRequest(request: LaneShareGiverRequestView, topology: RequestTopo
     },
     machineKey: target.pairedMachine?.machineKey ?? request.machineKey,
     repoKey: accountRepoScopeKey(found.gitOriginUrl) ?? request.repoKey,
-  };
+  }));
 }
 
 /** The name of a computer of the account, for a sentence. */
@@ -917,7 +920,7 @@ function answerScore(request: LaneShareGiverRequestView, route: ReachablePin, pr
 }
 
 type RequestAnswer =
-  | { kind: "here"; pin: OpenProjectBinding }
+  | { kind: "here"; pins: readonly OpenProjectBinding[] }
   /** Its computer can't be reached: say which, and let a no go through any computer of the owner's. */
   | { kind: "away"; text: string; denyPin: OpenProjectBinding | null };
 
@@ -960,7 +963,7 @@ function RequestsForYou() {
   ].join("\n");
 
   const [requests, setRequests] = React.useState<LaneShareGiverRequestView[] | null>(null);
-  const [routes, setRoutes] = React.useState<ReadonlyMap<string, OpenProjectBinding>>(() => new Map());
+  const [routes, setRoutes] = React.useState<ReadonlyMap<string, readonly OpenProjectBinding[]>>(() => new Map());
   const [listened, setListened] = React.useState<readonly OpenProjectBinding[]>([]);
   const [busy, setBusy] = React.useState<string | null>(null);
   const [line, setLine] = React.useState<{ text: string; tone: "ok" | "crit" | null } | null>(null);
@@ -978,13 +981,13 @@ function RequestsForYou() {
     if (seq !== loadSeq.current) return;
     const pending = (account ?? []).filter((request) => request.state === "pending");
 
-    // Every project this window reaches, then this computer's and the
-    // connected computers' copies of a project a request names that no tab holds.
+    // Every project this window reaches, plus every copy of a request's repo
+    // on its computer so multiple checkouts on one machine can all be tried.
     const reachable = openTabPins(current);
     for (const request of pending) {
-      if (reachable.some((route) => answerScore(request, route, current.projects) >= 3)) continue;
-      const extra = pinForRequest(request, current);
-      if (extra && !reachable.some((route) => route.pin.key === extra.pin.key)) reachable.push(extra);
+      for (const extra of pinsForRequest(request, current)) {
+        if (!reachable.some((route) => route.pin.key === extra.pin.key)) reachable.push(extra);
+      }
     }
     // Ask the computers that hold a request (and the tab's own, which also
     // shows requests the account list missed). With no account list, ask the tabs.
@@ -999,24 +1002,33 @@ function RequestsForYou() {
 
     const byId = new Map<string, LaneShareGiverRequestView>();
     for (const request of pending) byId.set(request.id, request);
-    const best = new Map<string, { pin: OpenProjectBinding; score: number }>();
+    const candidatesById = new Map<string, Array<{ pin: OpenProjectBinding; score: number }>>();
+    const fulfilledPins: OpenProjectBinding[] = [];
     answers.forEach((answer, index) => {
       const route = asked[index]!;
       if (answer.status === "rejected") {
         logRendererDebugEvent("lane_share.requests_runtime_list_failed", { kind: route.pin.kind, error: errorText(answer.reason) });
         return;
       }
+      fulfilledPins.push(route.pin);
       for (const request of answer.value?.requests ?? []) {
         if (request.state !== "pending") continue;
         byId.set(request.id, request);
         // The computer listed it, so it is that computer's: its project scores by repository.
         const score = answerScore(request, { ...route, machineKey: route.machineKey ?? request.machineKey }, current.projects);
-        const held = best.get(request.id);
-        if (score > 0 && (!held || score > held.score)) best.set(request.id, { pin: route.pin, score });
+        if (score <= 0) continue;
+        const list = candidatesById.get(request.id) ?? [];
+        if (!list.some((entry) => entry.pin.key === route.pin.key)) list.push({ pin: route.pin, score });
+        candidatesById.set(request.id, list);
       }
     });
-    setRoutes(new Map([...best].map(([id, entry]) => [id, entry.pin])));
-    setListened(asked.map((route) => route.pin));
+    const nextRoutes = new Map<string, readonly OpenProjectBinding[]>();
+    for (const [id, list] of candidatesById) {
+      list.sort((a, b) => b.score - a.score);
+      nextRoutes.set(id, list.map((entry) => entry.pin));
+    }
+    setRoutes(nextRoutes);
+    setListened(fulfilledPins);
     setRequests([...byId.values()].sort((a, b) => b.createdAt - a.createdAt));
   }, []);
 
@@ -1030,13 +1042,20 @@ function RequestsForYou() {
   React.useEffect(() => {
     if (listened.length === 0) return undefined;
     let timer: ReturnType<typeof setTimeout> | null = null;
-    const offs = listened.map((target) => window.ade.laneShare.onEvent((event) => {
-      if (event.type !== "lane_share_requests_changed" || timer) return;
-      timer = setTimeout(() => {
-        timer = null;
-        void load();
-      }, 300);
-    }, target));
+    const offs: Array<() => void> = [];
+    for (const target of listened) {
+      try {
+        offs.push(window.ade.laneShare.onEvent((event) => {
+          if (event.type !== "lane_share_requests_changed" || timer) return;
+          timer = setTimeout(() => {
+            timer = null;
+            void load();
+          }, 300);
+        }, target));
+      } catch (error) {
+        logRendererDebugEvent("lane_share.requests_events_unavailable", { kind: target.kind, error: errorText(error) });
+      }
+    }
     return () => {
       for (const off of offs) off();
       if (timer) clearTimeout(timer);
@@ -1047,7 +1066,7 @@ function RequestsForYou() {
 
   const answerOf = (request: LaneShareGiverRequestView): RequestAnswer => {
     const routed = routes.get(request.id);
-    if (routed) return { kind: "here", pin: routed };
+    if (routed && routed.length > 0) return { kind: "here", pins: routed };
     const name = machineNameOf(request.machineKey, topology);
     const connection = connectionForMachine(topology.connections, request.machineKey);
     const reachable = name === THIS_MACHINE_NAME || connection?.state === "connected";
@@ -1055,37 +1074,69 @@ function RequestsForYou() {
       ? "No computer of yours is online to wake it"
       : reachable ? `Open ${request.projectLabel ?? "its project"} on ${name === THIS_MACHINE_NAME ? "this computer" : name} to answer`
         : `${name} is offline`;
-    // A no needs no lane: any computer of this account can send it. This
-    // computer's own copies share the account; a remote one may not.
-    const sameMachine = listened.find((entry) => entry.kind === "remote" && sameMachineKey(connectionOf(topology.connections, entry.targetId)?.target.pairedMachine?.machineKey, request.machineKey));
-    const denyPin = sameMachine ?? listened.find((entry) => entry.kind === "local") ?? null;
+    // A no needs no lane: any reachable computer of this account can send it.
+    const sameMachine = listened.find((entry) => {
+      if (entry.kind !== "remote") return false;
+      const conn = connectionOf(topology.connections, entry.targetId);
+      return conn?.state === "connected" && sameMachineKey(conn.target.pairedMachine?.machineKey, request.machineKey);
+    });
+    const localTab = openTabPins(topology).find((route) => route.pin.kind === "local")?.pin ?? null;
+    const denyPin = sameMachine ?? listened.find((entry) => entry.kind === "local") ?? localTab;
     return { kind: "away", text, denyPin };
   };
 
-  const decide = async (request: LaneShareGiverRequestView, approve: boolean, target: OpenProjectBinding, role?: LaneShareRole) => {
+  const decide = async (request: LaneShareGiverRequestView, approve: boolean, targets: readonly OpenProjectBinding[], role?: LaneShareRole) => {
+    const first = targets[0];
+    if (!first) return;
     setBusy(request.id);
     setLine(null);
+    let usedTarget = first;
     try {
       let wake: string | null = null;
       if (approve) {
-        const preset = role ? LANE_SHARE_ROLES.find((entry) => entry.role === role)?.preset : request.wantedPreset ?? undefined;
-        wake = (await window.ade.laneShare.approveRequest({ requestId: request.id, ...(preset ? { preset } : {}) }, target)).wake ?? null;
+        const preset = role ? laneSharePresetOf(role) : request.wantedPreset ?? undefined;
+        let lastError: unknown = null;
+        let approved = false;
+        // Multiple checkouts of the same repo on one machine can all list a request;
+        // if the first checkout doesn't hold the lane (`not_found`), try the next one.
+        for (let i = 0; i < targets.length; i += 1) {
+          const candidate = targets[i]!;
+          usedTarget = candidate;
+          try {
+            wake = (await window.ade.laneShare.approveRequest({ requestId: request.id, ...(preset ? { preset } : {}) }, candidate)).wake ?? null;
+            approved = true;
+            break;
+          } catch (error) {
+            lastError = error;
+            if (i + 1 < targets.length && laneShareProblem(error, { pin: candidate }).code === "not_found") continue;
+            throw error;
+          }
+        }
+        if (!approved && lastError) throw lastError;
       } else {
-        await window.ade.laneShare.denyRequest({ requestId: request.id }, target);
+        await window.ade.laneShare.denyRequest({ requestId: request.id }, first);
       }
-      forgetLaneShareRequest(laneShareListKey(target, boundKey), request.id);
-      if (target.key !== boundKey) forgetLaneShareRequest(laneShareListKey(pin, boundKey), request.id);
+      forgetLaneShareRequest(laneShareListKey(usedTarget, boundKey), request.id);
+      if (usedTarget.key !== boundKey) forgetLaneShareRequest(laneShareListKey(pin, boundKey), request.id);
       setRequests((current) => (current ?? []).filter((entry) => entry.id !== request.id));
       const who = laneShareRequester(request).name;
       if (approve && wake === "refused") {
         // The cloud said no (credits, the awake limit): the ask stays open to approve again.
         setLine({ text: `${BRAND.CLOUD_NAME} refused the wake (credits or the awake limit). The request stays open.`, tone: "crit" });
         void load();
+      } else if (approve) {
+        const upgradeRole = laneShareRoleOf(request.wantedPreset);
+        const text = request.kind === "wake"
+          ? `Waking the computer for ${who}.`
+          : request.kind === "upgrade"
+            ? `${who} now has ${laneShareRoleLabel(upgradeRole)}.`
+            : `${who} is in.`;
+        setLine({ text, tone: "ok" });
       } else {
-        setLine(approve ? { text: request.kind === "wake" ? `Waking the computer for ${who}.` : `${who} is in.`, tone: "ok" } : { text: `Denied. ${who} can ask again tomorrow.`, tone: null });
+        setLine({ text: `Denied. ${who} can ask again tomorrow.`, tone: null });
       }
     } catch (error) {
-      setLine({ text: laneShareProblem(error, { pin: target }).message, tone: "crit" });
+      setLine({ text: laneShareProblem(error, { pin: usedTarget }).message, tone: "crit" });
     } finally {
       setBusy(null);
     }
@@ -1109,7 +1160,7 @@ function RequestsForYou() {
               answer={answerOf(request)}
               disabled={busy != null}
               busy={busy === request.id}
-              onDecide={(approve, target, role) => { void decide(request, approve, target, role); }}
+              onDecide={(approve, targets, role) => { void decide(request, approve, targets, role); }}
             />
           ))}
         </ModernRows>
@@ -1124,7 +1175,7 @@ function RequestItem({ request, answer, disabled, busy, onDecide }: {
   answer: RequestAnswer;
   disabled: boolean;
   busy: boolean;
-  onDecide: (approve: boolean, target: OpenProjectBinding, role?: LaneShareRole) => void;
+  onDecide: (approve: boolean, targets: readonly OpenProjectBinding[], role?: LaneShareRole) => void;
 }) {
   const person = laneShareRequester(request);
   const wanted = laneShareRoleOf(request.wantedPreset);
@@ -1145,7 +1196,7 @@ function RequestItem({ request, answer, disabled, busy, onDecide }: {
           {person.handle ? <span className="ade-shr-handle" title={person.handle}>{person.handle}</span> : null}
         </div>
         <Facts parts={[ask, request.laneLabel ?? "A lane", request.projectLabel, formatAgo(request.createdAt, Date.now())]} />
-        {request.note ? <q className="ade-shr-note">{request.note}</q> : null}
+        {request.note ? <q className="ade-shr-note" title={request.note}>{request.note}</q> : null}
         {giving === "collaborate" && answer.kind === "here" ? (
           <span className="ade-shr-caution">Collaborate can send messages to this lane's agents and start chats.</span>
         ) : null}
@@ -1156,7 +1207,7 @@ function RequestItem({ request, answer, disabled, busy, onDecide }: {
             {request.kind === "join" ? (
               <RolePicker value={role} onChange={(next) => { if (next !== "custom") setRole(next); }} disabled={disabled} compact />
             ) : null}
-            <button type="button" className="ade-modern-btn ade-shr-quiet" data-variant="ghost" data-size="sm" disabled={disabled} onClick={() => onDecide(false, answer.pin)}>
+            <button type="button" className="ade-modern-btn ade-shr-quiet" data-variant="ghost" data-size="sm" disabled={disabled} onClick={() => onDecide(false, answer.pins)}>
               Deny
             </button>
             <button
@@ -1165,7 +1216,7 @@ function RequestItem({ request, answer, disabled, busy, onDecide }: {
               data-tone="primary"
               data-size="sm"
               disabled={disabled}
-              onClick={() => onDecide(true, answer.pin, request.kind === "join" ? role : undefined)}
+              onClick={() => onDecide(true, answer.pins, request.kind === "join" ? role : undefined)}
               aria-label={request.kind === "join" ? `Approve ${person.name} as ${laneShareRoleLabel(role)}` : undefined}
             >
               {busy ? "…" : approveLabel}
@@ -1173,12 +1224,12 @@ function RequestItem({ request, answer, disabled, busy, onDecide }: {
           </>
         ) : (
           <>
-            <span className="ade-shr-pill" title="Answer it there, or on your phone.">
+            <span className="ade-shr-pill" title={`${answer.text}. Answer it there, or on your phone.`}>
               <span className="kit-dot" aria-hidden />
-              {answer.text}
+              <span className="ade-shr-pill-text">{answer.text}</span>
             </span>
             {answer.denyPin ? (
-              <button type="button" className="ade-modern-btn ade-shr-quiet" data-variant="ghost" data-size="sm" disabled={disabled} onClick={() => onDecide(false, answer.denyPin!)}>
+              <button type="button" className="ade-modern-btn ade-shr-quiet" data-variant="ghost" data-size="sm" disabled={disabled} onClick={() => onDecide(false, [answer.denyPin!])}>
                 Deny
               </button>
             ) : null}

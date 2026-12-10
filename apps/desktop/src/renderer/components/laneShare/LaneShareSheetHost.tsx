@@ -48,15 +48,16 @@ export function LaneShareSheetHost() {
           style={{ zIndex: Z_LAYERS.popover, width: LANE_SHARE_SHEET_WIDTH }}
           data-testid="lane-share-sheet"
         >
-          <Suspense fallback={<div className="ade-ls-empty">Loading…</div>}>
+          <Suspense fallback={<div className="ade-ls-sheet-loading">Loading…</div>}>
             <LaneSharePanel
-              // A new lane or machine is a new panel, with fresh drafts.
-              key={`${request.listKey ?? ""}:${request.laneId}`}
+              // A new lane, machine, or focused person is a fresh panel state.
+              key={`${request.listKey ?? ""}:${request.laneId}:${request.grantId ?? ""}`}
               laneId={request.laneId}
               laneName={request.laneName}
               pin={request.pin}
               listKey={request.listKey}
               machineName={request.machineName}
+              focusGrantId={request.grantId ?? null}
               onClose={closeLaneShareSheet}
             />
           </Suspense>

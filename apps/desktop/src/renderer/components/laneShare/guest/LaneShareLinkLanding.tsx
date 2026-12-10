@@ -2,13 +2,16 @@ import React from "react";
 import { useNavigate } from "react-router-dom";
 import { ChatCircleText, Check, Eye, LinkBreak, SignIn, SlidersHorizontal, UsersThree } from "@phosphor-icons/react";
 import type { LaneShareLinkVisitResponse, LaneShareRequestView } from "../../../../shared/types/laneShare";
+import { sameMachineKey } from "../../../../shared/machineAddress";
 import { settingsRouteFor } from "../../../../shared/settingsManifest";
 import { BRAND } from "../../../../shared/brand";
 import { showToast } from "../../app/toast/toastStore";
 import { useAccountStatus } from "../../../lib/account";
 import { readOtherMachines } from "../../../lib/otherMachineNavigation";
 import { openLaneInLanesTabPath, openLaneOnMachinePath } from "../../../lib/laneNavigation";
-import { useAppStore, useRootAppStore } from "../../../state/appStore";
+import { localProjectBindingForRoot, rootAppStoreApi, useAppStore, useRootAppStore } from "../../../state/appStore";
+import { useThisMachineKeyRead } from "../../../state/accountProjectListStore";
+import { useRemoteConnectionSnapshot } from "../../../state/projectMachines";
 import { LaneShareAvatar, laneShareRoleGuestHint, laneShareRoleLabel, laneShareRoleOf, type LaneShareRole } from "../laneShareIdentity";
 import { laneShareGuestProblem, loadLaneShareReceived, openLaneShareTab, type LaneShareGuestProblem } from "./laneShareGuestStore";
 import { laneShareGuestPath } from "./laneShareGuestRoute";
@@ -36,8 +39,13 @@ const OWN_LANE_LOOKUP_MS = 4_000;
 
 /** The lane of the owner's own link, when the directory names it (newer directories do). */
 function ownerLaneOf(visit: LaneShareLinkVisitResponse): string | null {
-  const laneId = (visit as { ownerLaneId?: string | null }).ownerLaneId;
+  const laneId = visit.ownerLaneId;
   return typeof laneId === "string" && laneId.trim() ? laneId.trim() : null;
+}
+
+function ownerMachineOf(visit: LaneShareLinkVisitResponse): string | null {
+  const machineKey = visit.ownerMachineKey;
+  return typeof machineKey === "string" && machineKey.trim() ? machineKey.trim() : null;
 }
 
 /** "Arul" from "Arul Sharma"; an address or a handle stays whole. */
@@ -233,7 +241,9 @@ export function LaneShareLinkLanding({ token }: { token: string }) {
           </>
         ) : (
           <div className="ade-lsl-foot">
-            <span className="ade-lsl-as">One-time link: it lets in the first account that uses it.</span>
+            <span className="ade-lsl-as ade-lsl-as-wrap" title="One-time link: lets in the first account that uses it.">
+              One-time link · first account gets in.
+            </span>
             <button type="button" className="kit-btn kit-btn-primary ade-lsl-cta" disabled={busy} onClick={() => { void join(); }} data-testid="lane-share-link-join">
               <Check size={13} weight="bold" aria-hidden />{busy ? "Joining…" : "Join the lane"}
             </button>
@@ -246,28 +256,98 @@ export function LaneShareLinkLanding({ token }: { token: string }) {
 }
 
 /**
- * The owner opened their own link: open the lane where it lives, on this
- * window's project or on a connected computer. Only when neither holds it
- * (its project is not open here) does a card say where to go instead.
+ * The owner opened their own link: open the lane on the exact computer that
+ * owns it (`ownerMachineKey`), checking the active tab, other open local and
+ * remote project tabs, and connected computers. Only when none of those holds
+ * it does a compact card say where to go instead.
  */
 function OwnLinkJump({ visit }: { visit: LaneShareLinkVisitResponse }) {
   const navigate = useNavigate();
   const laneId = ownerLaneOf(visit);
+  const ownerMachineKey = ownerMachineOf(visit);
   const lanes = useAppStore((s) => s.lanes);
   const binding = useAppStore((s) => s.projectBinding);
   // Other computers' lanes fill in after the page opens; follow them.
   const otherLanes = useRootAppStore((s) => s.crossMachineLanesByMachineId);
+  const { machineKey: thisMachineKey, settled: thisMachineSettled } = useThisMachineKeyRead(ownerMachineKey != null);
+  const { snapshot: remoteSnapshot } = useRemoteConnectionSnapshot(ownerMachineKey != null);
   const [gaveUp, setGaveUp] = React.useState(laneId == null);
   const done = React.useRef(false);
+  const probedTabsRef = React.useRef(false);
 
   React.useEffect(() => {
     if (!laneId || done.current) return;
-    const here = lanes.some((lane) => lane.id === laneId);
-    const machineId = here ? null : readOtherMachines(binding, lanes).machineIdForLane(laneId);
-    if (!here && !machineId) return;
-    done.current = true;
-    navigate(machineId ? openLaneOnMachinePath(laneId, machineId) : openLaneInLanesTabPath(laneId), { replace: true });
-  }, [binding, laneId, lanes, navigate, otherLanes]);
+    if (ownerMachineKey && !thisMachineSettled) return;
+
+    const connections = remoteSnapshot?.connections ?? [];
+    const ownerIsThisMachine = !ownerMachineKey
+      || (thisMachineKey != null && sameMachineKey(ownerMachineKey, thisMachineKey));
+    const remoteConnection = ownerMachineKey && !ownerIsThisMachine
+      ? connections.find((entry) => sameMachineKey(entry.target.pairedMachine?.machineKey, ownerMachineKey)) ?? null
+      : null;
+
+    // 1. Check the active surface only when its binding matches the owning computer.
+    const activeMatchesOwner = !ownerMachineKey
+      || (binding?.kind === "local" && ownerIsThisMachine)
+      || (binding?.kind === "remote" && remoteConnection != null && binding.targetId === remoteConnection.target.id);
+    if (activeMatchesOwner && lanes.some((lane) => lane.id === laneId)) {
+      done.current = true;
+      navigate(openLaneInLanesTabPath(laneId), { replace: true });
+      return;
+    }
+
+    // 2. Check cross-machine union strictly for the owning computer (or any computer if legacy directory omitted ownerMachineKey).
+    if (!ownerMachineKey || remoteConnection) {
+      const targetMachineId = remoteConnection ? remoteConnection.target.id : undefined;
+      const machineId = readOtherMachines(binding, lanes).machineIdForLane(laneId, targetMachineId);
+      if (machineId) {
+        done.current = true;
+        navigate(openLaneOnMachinePath(laneId, machineId), { replace: true });
+        return;
+      }
+    }
+
+    // 3. Probe other open tabs on the owning computer (local tabs when owned here, or remote tabs on the owning machine).
+    if (probedTabsRef.current) return;
+    probedTabsRef.current = true;
+    const root = rootAppStoreApi.getState();
+    let cancelled = false;
+    void (async () => {
+      if (ownerIsThisMachine) {
+        const activeLocalRoot = binding?.kind === "local" ? binding.rootPath : null;
+        const otherRoots = root.openProjectTabRoots.filter((rootPath) => rootPath !== activeLocalRoot);
+        for (const rootPath of otherRoots) {
+          if (cancelled || done.current) return;
+          const info = root.projectInfoByRoot[rootPath];
+          const tabPin = localProjectBindingForRoot(rootPath, info?.displayName ?? rootPath.split(/[\\/]/).filter(Boolean).pop() ?? rootPath);
+          const tabLanes = await window.ade.lanes.list(undefined, tabPin).catch(() => null);
+          if (cancelled || done.current) return;
+          if (tabLanes?.some((lane) => lane.id === laneId)) {
+            done.current = true;
+            await rootAppStoreApi.getState().switchProjectToPath(rootPath, { skipWorktreeGate: true }).catch(() => undefined);
+            if (!cancelled) navigate(openLaneInLanesTabPath(laneId), { replace: true });
+            return;
+          }
+        }
+      } else if (remoteConnection?.state === "connected") {
+        const matchingTabs = root.openRemoteProjectTabs.filter((tab) =>
+          tab.targetId === remoteConnection.target.id && tab.key !== binding?.key,
+        );
+        for (const tabPin of matchingTabs) {
+          if (cancelled || done.current) return;
+          const tabLanes = await window.ade.lanes.list(undefined, tabPin).catch(() => null);
+          if (cancelled || done.current) return;
+          if (tabLanes?.some((lane) => lane.id === laneId)) {
+            done.current = true;
+            await rootAppStoreApi.getState().switchRemoteProject(tabPin.targetId, tabPin.projectId).catch(() => undefined);
+            if (!cancelled) navigate(openLaneInLanesTabPath(laneId), { replace: true });
+            return;
+          }
+        }
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [binding, laneId, lanes, navigate, otherLanes, ownerMachineKey, remoteSnapshot, thisMachineKey, thisMachineSettled]);
 
   React.useEffect(() => {
     if (!laneId) return undefined;

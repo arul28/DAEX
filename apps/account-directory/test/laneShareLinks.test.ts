@@ -295,4 +295,42 @@ describe("one person, one state per lane", () => {
     const visitor = await visit(KNOCKER);
     expect([visitor.isOwner, visitor.ownerLaneId ?? null, visitor.ownerMachineKey ?? null]).toEqual([false, null, null]);
   });
+
+  it("refuses to fulfill a knock with a removed email or probe a cached secondary email", async () => {
+    const link = await makeLink("knock");
+    expect((await send(KNOCKER, "POST", `/lane-shares/links/${tokenOf(link.url)}/join`, {})).status).toBe(201);
+    // Secondary address in cache must not be probed by the owner to activate or close the knock.
+    data.exec(
+      "insert into lane_share_clerk_cache (user_id, verified_emails_json, display_name, updated_at) values (?, ?, ?, ?)",
+      KNOCKER, JSON.stringify(["knocker@example.com", "private-alt@example.com"]), "Kim", NOW,
+    );
+    const secondary = await invite("private-alt@example.com");
+    expect([secondary.status, secondary.body.grant.state, secondary.body.grant.receiverUserId]).toEqual([201, "pending", null]);
+    expect((await openRequests()).map((request) => request.requesterUserId)).toEqual([KNOCKER]);
+
+    // If the knocker later removes their recorded email from Clerk, inviting that email stays pending (fail closed).
+    const original = USERS[KNOCKER]!.email;
+    USERS[KNOCKER]!.email = "moved@example.com";
+    clock = NOW + 2 * 60_000;
+    try {
+      const stale = await invite(original);
+      expect([stale.status, stale.body.grant.state, stale.body.grant.receiverUserId]).toEqual([201, "pending", null]);
+    } finally {
+      USERS[KNOCKER]!.email = original;
+    }
+  });
+
+  it("verifies GitHub numeric id before closing a knock on GitHub invite revoke", async () => {
+    const invited = await (await send(GIVER, "POST", "/lane-shares", {
+      receiverGithub: { id: "999", login: "kimk" }, ...LINK_BASE, preset: "comment", risk: "low",
+    })).json() as { grant: LaneShareGiverView };
+    expect(invited.grant.state).toBe("pending");
+    // KNOCKER currently has GitHub id 555 with login "kimk" — different numeric id than the invited 999.
+    data.exec(`insert into lane_share_requests (id, kind, giver_user_id, machine_key, repo_key, lane_id, requester_user_id,
+      requester_github_login, state, created_at, updated_at) values (?, 'join', ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+    `lr_${"c".repeat(32)}`, GIVER, MACHINE, LINK_BASE.repoKey, LANE, KNOCKER, "kimk", NOW, NOW);
+    expect((await send(GIVER, "POST", `/lane-shares/${invited.grant.id}/revoke`)).status).toBe(200);
+    // Different GitHub user must NOT be denied or put on 24h cooldown.
+    expect((await openRequests()).map((request) => request.requesterUserId)).toEqual([KNOCKER]);
+  });
 });
