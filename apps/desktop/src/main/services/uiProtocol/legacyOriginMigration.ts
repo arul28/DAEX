@@ -267,7 +267,7 @@ function removeStagedOriginMigratePage(
  * Removes `.daex-origin-migrate-*.html` copies left in `userData` by a run that
  * crashed or was killed before its own cleanup. Never throws.
  */
-export function removeStaleStagedOriginMigratePages(
+function removeStaleStagedOriginMigratePages(
   userDataDir: string,
   logger?: Pick<Logger, "info" | "warn">,
 ): void {
@@ -289,7 +289,7 @@ export function removeStaleStagedOriginMigratePages(
  * Copies the bundled `origin-migrate.html` (Node's `fs` reads it through
  * `app.asar`) to a new owner-only real file in `userData`, and returns its path.
  */
-export function stageOriginMigratePage(args: { rendererRoot: string; userDataDir: string }): string {
+function stageOriginMigratePage(args: { rendererRoot: string; userDataDir: string }): string {
   const sourcePath = path.join(args.rendererRoot, "origin-migrate.html");
   const stagedPath = path.join(
     args.userDataDir,
@@ -400,8 +400,8 @@ function createMigrationHiddenWindow(args: {
   // treats `file://` pages as an opaque ("null") origin under `webSecurity: true`,
   // causing `window.localStorage` to throw `SecurityError` during one-time legacy
   // export. Disable `webSecurity` strictly on the short-lived, hidden, sandboxed
-  // `file://` export window (the staged real-file copy of `origin-migrate.html`, with
-  // `Content-Security-Policy: default-src 'none'`, navigation locked to
+  // `file://` export window (the staged real-file copy of `origin-migrate.html`,
+  // with `Content-Security-Policy: default-src 'none'`, navigation locked to
   // `allowedUrl`, popups and webviews denied) so it can read legacy `file://`
   // `localStorage` + IndexedDB; keep `webSecurity: true` for `daex-ui://app/`.
   const win = new BrowserWindow({
@@ -447,11 +447,12 @@ function destroyWindowSafely(win: BrowserWindow | null): void {
 }
 
 /**
- * Default Electron implementation: runs a hidden sandboxed window on the
- * staged real-file `file:///<userData>/.daex-origin-migrate-<id>.html` to export `localStorage` + IndexedDB over
- * ephemeral `webContents.id`-scoped IPC channels, closes it, then opens a hidden
- * sandboxed window on `daex-ui://app/origin-migrate.html` to import and verify
- * every entry before returning.
+ * Default Electron implementation: runs a hidden sandboxed window on the staged
+ * real-file `file:///<userData>/.daex-origin-migrate-<id>.html` to export
+ * `localStorage` + IndexedDB over ephemeral `webContents.id`-scoped IPC
+ * channels, closes it, then opens a hidden sandboxed window on
+ * `daex-ui://app/origin-migrate.html` to import and verify every entry before
+ * returning.
  */
 export async function executeElectronOriginStorageTransfer(args: {
   legacyPageUrl: string;
