@@ -6370,6 +6370,12 @@ export type AgentChatCrossMachineHeldMessage = {
   displayText?: string;
   /** The message was a plain prompt (`isPlainPromptMessage`); it stays one. */
   plainPrompt?: true;
+  /**
+   * The message is the person's answer to this card (`pendingInputAnswer`);
+   * it stays hidden there. An older destination ignores it and shows the
+   * answer as a plain message, which still reaches the agent.
+   */
+  pendingInputAnswerItemId?: string;
 };
 
 export type AgentChatMarkCrossMachineHandoffArgs = {

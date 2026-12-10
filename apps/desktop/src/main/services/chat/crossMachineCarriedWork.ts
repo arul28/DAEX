@@ -45,8 +45,6 @@ const CROSS_MACHINE_HELD_MESSAGES_MAX_BYTES = 256 * 1024;
 const NOT_THE_PERSONS_MESSAGE_KEYS = [
   "laneShareGuestSend", "remoteMcp", "sentBy", "botReply", "spawnDispatch", "usageLimitResume",
   "boardMove", "ctoMidTask", "ctoResend", "ctoReactionAction", "sideChat",
-  // A card's answer: carried as plain text it would show as a bubble.
-  "pendingInputAnswer",
 ] as const;
 
 /**
@@ -123,6 +121,7 @@ export function validateCrossMachineCarriedWork(
         assertPortableText(message.displayText, CROSS_MACHINE_HELD_MESSAGES_MAX_BYTES, "queued message", { allowEmpty: true });
       }
       if (message.plainPrompt != null && message.plainPrompt !== true) throw new Error("The handoff capsule has an invalid queued message.");
+      if (message.pendingInputAnswerItemId != null) assertPortableText(message.pendingInputAnswerItemId, 200, "queued message card");
       heldBytes += Buffer.byteLength(message.text) + Buffer.byteLength(message.displayText ?? "");
     }
     if (heldBytes > CROSS_MACHINE_HELD_MESSAGES_MAX_BYTES) throw new Error("The handoff capsule's queued messages exceed their portable limit.");
@@ -270,7 +269,7 @@ export function createCrossMachineCarriedWork<TManaged extends CarriedWorkSessio
     if (!held.length) return null;
     if (!held.every(isPersonsOwnHeldMessage)) {
       throw new Error(
-        "Some of this chat's queued messages can't move to another machine: they have files, answer a card, or came from an agent, a scout or a guest. Remove them, or wait until they're sent, then move the chat.",
+        "Some of this chat's queued messages can't move to another machine: they have files, or came from an agent, a scout or a guest. Remove them, or wait until they're sent, then move the chat.",
       );
     }
     const bytes = held.reduce((total, steer) => total + Buffer.byteLength(steer.text) + Buffer.byteLength(steer.displayText ?? ""), 0);
@@ -287,6 +286,9 @@ export function createCrossMachineCarriedWork<TManaged extends CarriedWorkSessio
         text,
         ...(displayText !== undefined ? { displayText } : {}),
         ...(isPlainPromptMessage(steer.metadata) ? { plainPrompt: true as const } : {}),
+        ...(typeof steer.metadata?.pendingInputAnswer?.itemId === "string"
+          ? { pendingInputAnswerItemId: steer.metadata.pendingInputAnswer.itemId }
+          : {}),
       };
     });
     return { messages, sanitized };
@@ -326,7 +328,14 @@ export function createCrossMachineCarriedWork<TManaged extends CarriedWorkSessio
       attachments: [],
       contextAttachments: [],
       resolvedAttachments: [],
-      ...(message.plainPrompt ? { metadata: { plainPrompt: true as const } } : {}),
+      ...(message.plainPrompt || message.pendingInputAnswerItemId
+        ? {
+          metadata: {
+            ...(message.plainPrompt ? { plainPrompt: true as const } : {}),
+            ...(message.pendingInputAnswerItemId ? { pendingInputAnswer: { itemId: message.pendingInputAnswerItemId } } : {}),
+          },
+        }
+        : {}),
     }));
     for (const steer of steers) {
       const seen = standing.get(steer.steerId);

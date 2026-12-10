@@ -143,6 +143,8 @@ export type OpenCodeTurnMapper = {
   readonly toolName: (callId: string) => string | null;
   /** The input a tool call was made with, once `session.tool.called` arrived. */
   readonly toolInput: (callId: string) => unknown;
+  /** A `question` form reached the person as a card this turn (`onOpenCodeFormCreated`). */
+  readonly noteQuestionFormShown: () => void;
 };
 
 function textFromContent(content: unknown): string {
@@ -161,7 +163,8 @@ function textFromContent(content: unknown): string {
  * OpenCode's `question` tool. Its question reaches the person as a form
  * (`onOpenCodeFormCreated`), drawn as the question card, and the card keeps
  * the answer. So the live turn draws no tool row for it: a raw "Ask User"
- * call with its JSON beside the card was the same question twice. History
+ * call with its JSON beside the card was the same question twice. A call that
+ * fails before any card showed still draws its row, with the error. History
  * read back from OpenCode has no card, so that path still draws the row.
  */
 function isOpenCodeQuestionTool(name: string | undefined): boolean {
@@ -190,6 +193,9 @@ export function createOpenCodeTurnMapper(args: {
   let finalText = "";
   let servedModel: { providerID: string; modelID: string } | null = null;
   let lastStepError: OpenCodeStructuredError | null = null;
+  // A question card showed this turn, so a failed `question` call (a dismissed
+  // or interrupted question) needs no row of its own.
+  let questionFormShown = false;
   const emittedImageIds = new Set<string>();
 
   const activity = (kind: ActivityKind, detail: string): OpenCodeMappedEvent => ({
@@ -332,13 +338,16 @@ export function createOpenCodeTurnMapper(args: {
         if (toolFinished.has(data.id)) return [];
         toolFinished.add(data.id);
         const tool = toolNames.get(data.id) ?? "tool";
-        if (isOpenCodeQuestionTool(tool)) return [];
+        const question = isOpenCodeQuestionTool(tool);
+        if (question && questionFormShown) return [];
         const message = data.error?.message ?? "Tool failed";
         // The failed tool row is the whole report. A failed tool call does not
         // end the turn — the model reads the error and carries on — so a
         // chat-level `error` here drew a turn-failure card over a turn that
         // went on to finish (and over every tool a Stop interrupted).
         return [
+          // A question that failed before its card showed drew no call row.
+          ...(question ? [toolCall(data.id)] : []),
           {
             event: {
               type: "tool_result",
@@ -448,6 +457,9 @@ export function createOpenCodeTurnMapper(args: {
     callForChildSession: (childId) => callByChild.get(childId) ?? null,
     toolName: (callId) => toolNames.get(callId) ?? null,
     toolInput: (callId) => toolInputs.get(callId),
+    noteQuestionFormShown: () => {
+      questionFormShown = true;
+    },
   };
 }
 

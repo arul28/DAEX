@@ -6904,9 +6904,15 @@ type ManagedChatSession = {
    * (startup sweep, stale-row sweep, turn start), and never resumes past an
    * open question. Persists keep `awaitingInput` while it is set. It clears
    * when the card is answered or closed, the chat is settled, or a new turn
-   * starts (the card is then stale).
+   * starts (the card is then stale). Use `endLoadedWait` to clear it.
    */
   awaitingInputAtLoad?: boolean;
+  /**
+   * The card that `awaitingInputAtLoad` waits on, read from the transcript at
+   * load (the latest open card); null when none was found. Closing an older
+   * card leaves the wait on this one.
+   */
+  awaitingInputAtLoadItemId?: string | null;
   /**
    * When the user last sent a message, from the transcript, as restart
    * recovery found it. A message after the last automatic resume means the
@@ -32506,7 +32512,7 @@ export function createAgentChatService(args: {
     // A new turn moves the chat past a card a restart left open: that card is
     // stale now (`pendingInputIsLatestWork`), so the chat no longer waits on it.
     if (normalizedEvent.type === "status" && normalizedEvent.turnStatus === "started") {
-      managed.awaitingInputAtLoad = false;
+      endLoadedWait(managed);
     }
 
     if (normalizedEvent.type === "done") {
@@ -35604,6 +35610,17 @@ export function createAgentChatService(args: {
     });
   };
 
+  /**
+   * End the wait a restart left open (`awaitingInputAtLoad`). With `itemId`,
+   * only when that card is the one the chat waits on: closing an older card
+   * leaves a newer card's wait in place.
+   */
+  const endLoadedWait = (managed: ManagedChatSession, itemId?: string): void => {
+    if (itemId && managed.awaitingInputAtLoadItemId && managed.awaitingInputAtLoadItemId !== itemId) return;
+    managed.awaitingInputAtLoad = false;
+    managed.awaitingInputAtLoadItemId = null;
+  };
+
   const emitPendingInputResolved = (
     managed: ManagedChatSession,
     args: {
@@ -35654,8 +35671,8 @@ export function createAgentChatService(args: {
       ...(typeof args.turnId === "string" && args.turnId.trim().length ? { turnId: args.turnId.trim() } : {}),
     });
     managed.pendingInputSettlementResolvedIds?.add(args.itemId);
-    // Every card close ends a wait a restart left open (`awaitingInputAtLoad`).
-    managed.awaitingInputAtLoad = false;
+    // Closing the card a restart left open ends the chat's wait on it.
+    endLoadedWait(managed, args.itemId);
     clearWaitingOnYouAttention(managed);
     persistChatState(managed);
   };
@@ -37689,6 +37706,9 @@ export function createAgentChatService(args: {
     // sibling-owned chat that way, and recovering one closes the sibling's
     // in-flight turn as interrupted. Only the owner (or nobody) may recover.
     managed.awaitingInputAtLoad = persisted?.awaitingInput === true;
+    managed.awaitingInputAtLoadItemId = managed.awaitingInputAtLoad
+      ? latestPendingInputItemIdFromEvents(transcriptHydration.transcriptEvents)
+      : null;
     if (row.status === "detached") {
       runRestartRecoveryIfPending(managed, {
         reason: "load",
@@ -48425,6 +48445,8 @@ export function createAgentChatService(args: {
     form: { id: string; sessionID: string; fields: readonly OpenCodeFormField[] },
   ): void => {
     const questions = openCodeFormQuestions(form.fields);
+    // The card stands for the `question` call, so its tool row stays hidden.
+    runtime.activeTurn?.mapper.noteQuestionFormShown();
     const child = form.sessionID !== runtime.handle.sessionId ? runtime.subagents.get(form.sessionID) : undefined;
     runtime.pendingForms.set(form.id, { formId: form.id, sessionId: form.sessionID });
     const firstQuestion = questions[0];
@@ -92320,7 +92342,7 @@ export function createAgentChatService(args: {
       if (persisted?.awaitingInput === true) {
         rememberPendingItem(await latestPendingInputItemIdForSession(sessionId, managed));
       }
-      managed.awaitingInputAtLoad = false;
+      endLoadedWait(managed);
 
       if (runtime) {
         try {
@@ -92519,7 +92541,7 @@ export function createAgentChatService(args: {
       // receipt with a cancellation that reads as "unanswered", and must not
       // re-send the same answer as a message either.
       logger.info("agent_chat.pending_input_already_answered", { sessionId, itemId, decision });
-      managed.awaitingInputAtLoad = false;
+      endLoadedWait(managed, itemId);
       return;
     }
     const accepted = decision === "accept" || decision === "accept_for_session";
