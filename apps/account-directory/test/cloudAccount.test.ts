@@ -11000,7 +11000,12 @@ describe("ADE Free Models", () => {
       ["uncovered and Gravity's ads are down: the fallback answers", [UNCOVERED], () => { adsDown = true; }, { gravity: 1, cards: 1, fallback: 1, status: 200 }],
       ["uncovered, its minute of card requests used: the fallback answers", [UNCOVERED], () => { harness.insert("cloud_request_windows", { user_id: OWNER, bucket: "free_models_cover", window_start: Math.floor(NOW / 60_000) * 60_000, count: 6 }); }, { gravity: 1, cards: 0, fallback: 1, status: 200 }],
       ["uncovered with the fallback off: refused, never a loop", [UNCOVERED, UNCOVERED], () => { setting("free_models_fallback", "off"); }, { gravity: 2, cards: 1, fallback: 0, status: 424 }],
-      ["uncovered with every account's minute at Gravity used: no second call, the fallback answers", [UNCOVERED], () => { harness.insert("cloud_request_windows", { user_id: "*", bucket: "free_models_all", window_start: Math.floor(NOW / 60_000) * 60_000, count: 549 }); }, { gravity: 1, cards: 1, fallback: 1, status: 200 }],
+      ["uncovered with every account's minute at Gravity used: no card request, no second call, the fallback answers", [UNCOVERED], () => { harness.insert("cloud_request_windows", { user_id: "*", bucket: "free_models_all", window_start: Math.floor(NOW / 60_000) * 60_000, count: 549 }); }, { gravity: 1, cards: 0, fallback: 1, status: 200 }],
+      // At `only` the fallback goes first, but leaves an image turn to Gravity; when Gravity fails, the fallback takes it.
+      ["an image turn at `only` that Gravity fails: the fallback answers with a note for the image", [() => new Response("{}", { status: 503 })], () => {
+        (harness.env as unknown as Row).FREE_MODELS_FALLBACK = "only";
+        setting("free_models_fallback", "only");
+      }, { gravity: 1, cards: 0, fallback: 1, status: 200 }, IMAGE_TURN],
       ["Gravity fails with a 503: the fallback answers", [() => new Response("{}", { status: 503 })], () => undefined, { gravity: 1, cards: 0, fallback: 1, status: 200 }],
       ["Gravity's 424 (the model answered, its count failed): never the fallback", [() => new Response("{}", { status: 424 })], () => undefined, { gravity: 1, cards: 0, fallback: 0, status: 424 }],
       ["an image turn Gravity fails: the fallback answers with a note for the image", [() => new Response("{}", { status: 503 })], () => undefined, { gravity: 1, cards: 0, fallback: 1, status: 200 }, IMAGE_TURN],

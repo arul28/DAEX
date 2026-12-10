@@ -43,7 +43,7 @@ import { inferenceReaches, inferenceSwitch, type InferenceSwitch } from "./spons
 import { freeModelsHoldOf, freeModelsLockOf, settleForFreeModels, type FreeModelsLockFields } from "./freePlanGithub";
 import { markThrottle, meterCallStatement, meterTokensStatement, readFreeModelMeter, throttleOf } from "./freeModelsMeter";
 import { FALLBACK_STICKY_MS, callFallback, fallbackLimits, fallbackMode, type FallbackCall, type FallbackLimits } from "./freeModelsFallback";
-import { fitAttachments, lastUserText } from "./freeModelsContent";
+import { fitAttachments, lastUserText, textOnly } from "./freeModelsContent";
 import { readRefusal, relayHeaders, relayPlain, tokenCount, usageWatcher, type UpstreamRefusal } from "./freeModelsStream";
 import { loadAccount, logCloud, reportCloudFailure, takeRequest, type AccountRow } from "./store";
 
@@ -487,14 +487,17 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
       // The person stopped the turn: Gravity stops too.
       signal: request.signal,
     });
-  // A Gravity call that never reached the model may go to the fallback, once, already counted: only after
-  // Gravity was tried first (a fallback-first call that came here already found the fallback unable).
+  // A Gravity call that never reached the model may go to the fallback, once, already counted: after Gravity
+  // was tried first, or after a fallback-first call the fallback left to Gravity only for its attachments (it
+  // reads text only, and a failed Gravity lets them go as notes). Any other fallback-first call that came here
+  // already found the fallback unable.
+  const fallbackUntried = route === "gravity-first" || !textOnly(body.messages);
   const fallbackAfterGravity = async (gravity: "busy" | "failed"): Promise<Response | null> =>
-    route === "gravity-first" ? viaFallback(gravity, async () => undefined) : null;
+    fallbackUntried ? viaFallback(gravity, async () => undefined) : null;
 
   let upstream: Response;
   let refused: UpstreamRefusal | null = null;
-  // Covered, but every account's minute at Gravity had no room for the second call: busy, not failed.
+  // Uncovered, and every account's minute at Gravity has no room for a second call: busy, not failed.
   let minuteFull = false;
   try {
     upstream = await askGravityModel();
@@ -503,12 +506,11 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
     if (upstream.status === 403) {
       refused = await readRefusal(upstream);
       const watcher = { ip: viewer.ip, ua: viewer.ua, os: viewer.os, tracking: viewer.tracking };
-      if (isUncovered(refused) && (await coverCall(env, { userId, chatId, watcher, emailHash, text: lastUserText(body.messages), live: inference.live, settings }, now, waitUntil))) {
-        minuteFull = !(await takeRequest(env, ALL, "free_models_all", now));
-        if (!minuteFull) {
-          upstream = await askGravityModel();
-          refused = null;
-        }
+      // The minute first: with no room for the second call, no card request goes for it either.
+      if (isUncovered(refused)) minuteFull = !(await takeRequest(env, ALL, "free_models_all", now));
+      if (isUncovered(refused) && !minuteFull && (await coverCall(env, { userId, chatId, watcher, emailHash, text: lastUserText(body.messages), live: inference.live, settings }, now, waitUntil))) {
+        upstream = await askGravityModel();
+        refused = null;
       }
     }
   } catch (error) {
@@ -520,10 +522,11 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
     refused ??= await readRefusal(upstream);
     // A refusal that reached no model: Gravity's capacity (its retry-safe busy answer), a call still uncovered,
     // or Gravity's own failure (a 5xx). Never a 424: there the model answered and only Gravity's count failed.
-    if (minuteFull) return (await fallbackAfterGravity("busy")) ?? busyGivingBackDay();
-    const busy = refused.status === 429 && refused.code === "provider_rate_limited";
+    // Counted, as a call Gravity's capacity refused is: the 429 OpenCode waits out, as that one's.
+    if (minuteFull) return (await fallbackAfterGravity("busy")) ?? busy();
+    const atCapacity = refused.status === 429 && refused.code === "provider_rate_limited";
     const failed = isUncovered(refused) || refused.status >= 500;
-    if (busy || failed) {
+    if (atCapacity || failed) {
       const answer = await fallbackAfterGravity(failed ? "failed" : "busy");
       if (answer) return answer;
     }

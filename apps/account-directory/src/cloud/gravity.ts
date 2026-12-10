@@ -1767,6 +1767,7 @@ export async function askFreeModelCoverage(
     if (found?.state === "pending" && now - found.claimedAt < STALE_CLAIM_MS) {
       // Covered once that request is answered. Its no-card answer and its failure both let the row go, so the
       // two look the same here: a failed one costs this call one refused Gravity call before the fallback.
+      // The wait counts from the call's start, so the time the first Gravity call took comes off it.
       await turnWhenAnswered(env, userId, chatId, PREFETCH_LATEST_TURN_ID, placementId, format, now, now + ANSWER_BY_MS);
       return true;
     }
