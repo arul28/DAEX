@@ -13669,9 +13669,12 @@ app.whenReady().then(async () => {
   });
 
   app.on("before-quit", (event) => {
-    bootHandle?.reportCleanQuit();
-    if (shutdownFinalized) return;
+    if (shutdownFinalized) {
+      bootHandle?.reportCleanQuit();
+      return;
+    }
     if (autoUpdateService.isInstallQuitArmed()) {
+      bootHandle?.reportCleanQuit();
       // This quit goes ahead with no shutdown flow; a quit the user can still
       // cancel clears the retry in `requestAppShutdown` instead.
       clearUpdateResumeRetry();

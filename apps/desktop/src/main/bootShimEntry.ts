@@ -12,7 +12,11 @@ import { captureError } from "../shared/sentry/capture";
 import { scrubFreeTextThenCut } from "../shared/sentry/scrub";
 import type { Logger } from "./services/logging/logger";
 import { buildPackagedRuntimeNodeModulePaths } from "./services/runtime/packagedNodePath";
-import { resolveOsBootTimeMs, type BeginBootDecision } from "./services/updates/crashReferee";
+import {
+  createNodeCrashEvidenceScanner,
+  resolveOsBootTimeMs,
+  type BeginBootDecision,
+} from "./services/updates/crashReferee";
 import {
   createDesktopCrashReferee,
   type CrashRefereeTelemetryEvent,
@@ -121,8 +125,14 @@ export function bootDesktop(options: {
 
   const desktopHandle = result.handle as DesktopBootHandle;
 
-  // Ensure clean quits before first window render never count as JS layer crash strikes.
-  app.once("before-quit", () => {
+  // Ensure only genuine, non-cancelled quits before first window render mark
+  // `cleanQuit` (a cancelled `before-quit` must never clear crash strikes!).
+  app.on("will-quit", (event) => {
+    if (!event.defaultPrevented) {
+      desktopHandle.reportCleanQuit();
+    }
+  });
+  app.once("quit", () => {
     desktopHandle.reportCleanQuit();
   });
 
@@ -195,6 +205,66 @@ export function bootDesktop(options: {
         desktopReferee.markBootHealthy(process.pid);
       },
     });
+
+    // If Step 1 of the boot shim just quarantined the previous launch's layer
+    // before `beginUnifiedCrashReferee` ran, inspect native crash dumps for
+    // that failed launch so matching native crashes across 2+ distinct layers
+    // still escalate to full-shell rollback instead of being hidden by the
+    // replacement layer's marker key.
+    if (desktopHandle.priorQuarantinedBoot) {
+      const prior = desktopHandle.priorQuarantinedBoot;
+      try {
+        const scanner = createNodeCrashEvidenceScanner({
+          platform: process.platform,
+          crashpadDirs: args.crashDumpsDir ? [args.crashDumpsDir] : [],
+          appProcessNames: ["ADE", "DAEX"],
+          logger: args.logger,
+        });
+        const evidence = await scanner.scanSince(prior.startedAtMs);
+        if (evidence.length > 0) {
+          const crashSignature = evidence[0]?.kind
+            ? `${evidence[0].kind}:${evidence[0].processName ?? "main"}`
+            : "native_crash:main";
+          const { distinctLayerCount } = desktopHandle.store.recordNativeCrashSignature(
+            crashSignature,
+            prior.layerId,
+          );
+          if (distinctLayerCount >= 2) {
+            args.logger.warn("bootShim.prior_quarantined_layer_native_crash_escalating_to_shell_rollback", {
+              layerId: prior.layerId,
+              crashSignature,
+              distinctLayerCount,
+            });
+            const rollbackResult = await desktopReferee.externalRescue.executeRollback({
+              brokenVersion: desktopHandle.shellVersion,
+              fallbackVersion: args.previousVersion,
+              strikeCount: distinctLayerCount,
+              evidence,
+            });
+            return {
+              action: rollbackResult.rolledBack ? "rolled_back" : "rollback_failed",
+              evaluation: {
+                outcome: "threshold_reached",
+                previousMarker: null,
+                evaluatedVersion: desktopHandle.shellVersion,
+                strikes: distinctLayerCount,
+                threshold: 2,
+                evidence,
+                quarantined: true,
+                shouldRollback: true,
+              },
+              marker: null,
+              rollbackResult,
+            };
+          }
+        }
+      } catch (error) {
+        args.logger.warn("bootShim.prior_quarantined_layer_native_scan_failed", {
+          layerId: prior.layerId,
+          error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 200),
+        });
+      }
+    }
 
     const decision = await desktopReferee.beginBoot(process.pid);
     if (decision.action === "rolled_back" && decision.rollbackResult?.reason === "layer_quarantined_relaunch") {

@@ -584,6 +584,23 @@ async function applyElectronFuses(context, platform, appBundlePath, deps = {}) {
     throw new Error(`[afterPack] Unable to resolve Electron binary target for fuse flipping on platform "${platform}".`);
   }
   requireFile(targetPath, `Electron binary for fuse flipping (${platform})`);
+  // electron-builder >=26 embeds ElectronAsarIntegrity automatically during
+  // beforeCopyExtraFiles (Contents/Info.plist on macOS, ELECTRONASAR PE
+  // resource on Windows) unless explicitly disabled. Fail fast if disabled or
+  // missing from a real macOS bundle so EnableEmbeddedAsarIntegrityValidation
+  // can never ship without a matching embedded digest.
+  if (context?.packager?.config?.disableAsarIntegrity === true) {
+    throw new Error("[afterPack] disableAsarIntegrity must not be enabled when EnableEmbeddedAsarIntegrityValidation fuse is set.");
+  }
+  if (platform === "darwin" && appBundlePath) {
+    const infoPlistPath = path.join(appBundlePath, "Contents", "Info.plist");
+    if (fs.existsSync(infoPlistPath)) {
+      const plistXml = fs.readFileSync(infoPlistPath, "utf8");
+      if (!plistXml.includes("ElectronAsarIntegrity")) {
+        throw new Error(`[afterPack] Missing ElectronAsarIntegrity in ${infoPlistPath}; refusing to enable EnableEmbeddedAsarIntegrityValidation fuse.`);
+      }
+    }
+  }
   const fusesModule = deps.fusesModule ?? await import("@electron/fuses");
   const resetAdHocDarwinSignature = shouldResetAdHocDarwinSignature(context, platform);
   const fuseConfig = buildElectronFuseConfig(fusesModule.FuseVersion, fusesModule.FuseV1Options, {

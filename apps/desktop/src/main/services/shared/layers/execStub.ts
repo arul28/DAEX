@@ -9,6 +9,7 @@ import {
   type LayerEventSink,
   type LayerPublicKeySet,
   type LayerRuntimeEnv,
+  type VerifiedLayerReader,
 } from "./types";
 
 /**
@@ -37,6 +38,7 @@ export type RunEntryOptions = {
     layerId: string | null;
     effectiveVersion: string;
     layerDir: string | null;
+    reader: VerifiedLayerReader | null;
     /**
      * Explicit readiness callback for long-lived services (e.g. `daex serve`
      * after binding its RPC socket). Clears startup strikes and ratchets
@@ -92,6 +94,7 @@ export function runEntry(
       layerId: null,
       effectiveVersion: options.runtimeEnv.shellVersion,
       layerDir: null,
+      reader: null,
       markHealthy: noopMarkHealthy,
       recordFailure: noopRecordFailure,
     });
@@ -180,6 +183,7 @@ export function runEntry(
         layerId: resolved.layerId,
         effectiveVersion: resolved.manifest.version,
         layerDir: resolved.dir,
+        reader: resolved.reader,
         markHealthy,
         recordFailure,
       });
@@ -215,6 +219,7 @@ export function runEntry(
     layerId: null,
     effectiveVersion: options.runtimeEnv.shellVersion,
     layerDir: null,
+    reader: null,
     markHealthy: noopMarkHealthy,
     recordFailure: noopRecordFailure,
   });

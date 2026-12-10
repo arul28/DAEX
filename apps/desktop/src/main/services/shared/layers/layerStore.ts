@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 import {
@@ -70,6 +71,36 @@ function monotonicNowMs(): number {
   return Number(process.hrtime.bigint() / 1_000_000n);
 }
 
+const OS_BOOT_TOLERANCE_MS = 5_000;
+const STAGING_WRITER_PID_RE = /-(\d+)-[0-9a-f]+\.tmp$/i;
+
+function approxOsBootTimeMs(nowMs = Date.now()): number {
+  const uptimeMs = os.uptime() * 1000;
+  return Number.isFinite(uptimeMs) && uptimeMs >= 0 ? Math.floor(nowMs - uptimeMs) : 0;
+}
+
+/**
+ * On Linux, reads `/proc/<pid>/stat` field 22 (`starttime` in 100 Hz ticks since
+ * boot) synchronously with zero subprocesses to detect same-boot PID recycling.
+ * Returns `null` on non-Linux or if unreadable.
+ */
+function readLinuxProcessStartTimeMs(pid: number, currentBootMs: number): number | null {
+  if (process.platform !== "linux" || currentBootMs <= 0) return null;
+  try {
+    const raw = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    const closeParen = raw.lastIndexOf(")");
+    if (closeParen < 0) return null;
+    const fields = raw.slice(closeParen + 2).trim().split(/\s+/);
+    // Field 3 (state) is fields[0], so field 22 (starttime) is fields[19].
+    const startTicks = Number(fields[19]);
+    if (!Number.isFinite(startTicks) || startTicks < 0) return null;
+    // Linux USER_HZ is 100 ticks/sec (10 ms/tick) across standard x86_64/arm64 kernels.
+    return currentBootMs + startTicks * 10;
+  } catch {
+    return null;
+  }
+}
+
 function isLockHolderPidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
@@ -104,12 +135,33 @@ function inspectStaleLock(lockPath: string, currentRealMs: number): { stale: boo
   }
   const lines = trimmed.split(/\r?\n/);
   const holderPid = Number(lines[0]);
-  // Never reap a lock owned by the current process or any still-live PID.
-  const isDeadHolder = Number.isInteger(holderPid)
-    && holderPid > 0
-    && holderPid !== process.pid
-    && !isLockHolderPidAlive(holderPid);
-  return { stale: isDeadHolder, content: raw };
+  const stampedMs = Number(lines[1]);
+  const bootMs = approxOsBootTimeMs(currentRealMs);
+  // A lock created before the current OS boot cannot belong to a live owner
+  // (even if the PID was recycled after reboot).
+  const predatesCurrentBoot = Number.isFinite(stampedMs)
+    && stampedMs > 0
+    && bootMs > 0
+    && stampedMs < bootMs - OS_BOOT_TOLERANCE_MS;
+  if (predatesCurrentBoot) {
+    return { stale: true, content: raw };
+  }
+  // Never reap a lock owned by the current process or any still-live PID whose
+  // process start time is consistent with the lock timestamp.
+  if (!Number.isInteger(holderPid) || holderPid <= 0 || holderPid === process.pid) {
+    return { stale: false, content: raw };
+  }
+  if (!isLockHolderPidAlive(holderPid)) {
+    return { stale: true, content: raw };
+  }
+  // Same-boot PID recycle check on Linux via `/proc/<pid>/stat` starttime.
+  if (Number.isFinite(stampedMs) && stampedMs > 0) {
+    const procStartMs = readLinuxProcessStartTimeMs(holderPid, bootMs);
+    if (procStartMs !== null && procStartMs > stampedMs + OS_BOOT_TOLERANCE_MS) {
+      return { stale: true, content: raw };
+    }
+  }
+  return { stale: false, content: raw };
 }
 
 /**
@@ -1364,7 +1416,7 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
     const removedLayerDirs: string[] = [];
     const removedStagingEntries: string[] = [];
 
-    // Clean stale staging entries.
+    // Clean stale staging entries, skipping any temp dir owned by a live writer PID.
     if (fs.existsSync(stagingDir)) {
       let stagingEntries: fs.Dirent[] = [];
       try {
@@ -1373,6 +1425,13 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
         stagingEntries = [];
       }
       for (const entry of stagingEntries) {
+        const pidMatch = STAGING_WRITER_PID_RE.exec(entry.name);
+        if (pidMatch) {
+          const writerPid = Number(pidMatch[1]);
+          if (writerPid === process.pid || isLockHolderPidAlive(writerPid)) {
+            continue;
+          }
+        }
         const target = path.join(stagingDir, entry.name);
         try {
           retryWindowsSyncLock(() => fs.rmSync(target, { recursive: true, force: true }));

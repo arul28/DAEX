@@ -77,6 +77,18 @@ export type DaexBootHandle = {
   /** Resolved `<adeHome>/layers` root directory so forked workers use the parent's store even under filtered env. */
   layersRootDir?: string;
   /**
+   * Populated when Step 1 just quarantined the prior launch's layer before
+   * `beginUnifiedCrashReferee` ran, so the crash referee can still inspect
+   * native dumps for that failed launch and escalate matching crashes across 2+
+   * layers to shell rollback.
+   */
+  readonly priorQuarantinedBoot: {
+    layerId: string;
+    startedAtMs: number;
+    osBootTimeMs: number;
+    pid: number;
+  } | null;
+  /**
    * Handles a native crash recorded on the active boot key.
    * Quarantines a non-built-in layer first; returns `{ escalateToShellRollback: true }`
    * only for built-in crashes or matching crash signatures across 2+ distinct layers.
@@ -595,6 +607,28 @@ export function runBootShim(options: RunBootShimOptions): RunBootShimResult {
     onEvent: emitEvent,
   });
 
+  // Replay any early pre-window telemetry events (e.g. compile-time quarantine
+  // / relaunch) persisted by the previous launch before it exited.
+  const pendingEventsPath = path.join(store.componentDir, ".pending-boot-events.json");
+  try {
+    const rawPending = fs.readFileSync(pendingEventsPath, "utf8");
+    const parsedPending = JSON.parse(rawPending) as unknown;
+    if (Array.isArray(parsedPending)) {
+      for (const item of parsedPending) {
+        if (isPlainObject(item) && typeof item.kind === "string" && typeof item.reason === "string") {
+          bootEvents.push(item as LayerTelemetryEvent);
+        }
+      }
+    }
+    try {
+      fs.unlinkSync(pendingEventsPath);
+    } catch {
+      // Best-effort cleanup.
+    }
+  } catch {
+    // No pending events file or unreadable.
+  }
+
   const markerPath = path.join(store.componentDir, LAYER_LAUNCH_MARKER_FILENAME);
   const currentOsBootTimeMs = getOsBootTimeMs();
 
@@ -604,6 +638,7 @@ export function runBootShim(options: RunBootShimOptions): RunBootShimResult {
   // record a false strike and do NOT overwrite or clobber the primary's launch marker.
   let priorBootFallbackFrom: string | null = null;
   let priorBootFallbackReason: string | null = null;
+  let priorQuarantinedBoot: DaexBootHandle["priorQuarantinedBoot"] = null;
   const priorMarker = readLayerLaunchMarker(markerPath);
   const priorProcessStillAlive = Boolean(
     priorMarker
@@ -633,6 +668,12 @@ export function runBootShim(options: RunBootShimOptions): RunBootShimResult {
       if (strikeOutcome.quarantined) {
         priorBootFallbackFrom = priorMarker.layerId;
         priorBootFallbackReason = "pre_window_boot_failure";
+        priorQuarantinedBoot = {
+          layerId: priorMarker.layerId,
+          startedAtMs: priorMarker.startedAtMs,
+          osBootTimeMs: priorMarker.osBootTimeMs,
+          pid: priorMarker.pid,
+        };
         emitEvent({
           kind: "layer_boot_fallback",
           component,
@@ -766,6 +807,16 @@ export function runBootShim(options: RunBootShimOptions): RunBootShimResult {
         ? (nextCurrent ? "previous_good" : "builtin")
         : null,
     });
+    // Persist pending telemetry events (including compile-time quarantines)
+    // across relaunch so the recovered launch's `main.ts` delivers them to
+    // Sentry and PostHog.
+    if (bootEvents.length > 0) {
+      try {
+        writeFileAtomicDurableSync(pendingEventsPath, `${JSON.stringify(bootEvents.slice(-32))}\n`);
+      } catch {
+        // Best-effort telemetry persistence before exit.
+      }
+    }
     // NEVER fall back in the same process: ipcMain.handle and protocol.registerSchemesAsPrivileged are single-shot!
     options.relaunchAndExit({
       layerId: activeLayerId,
@@ -791,6 +842,7 @@ export function runBootShim(options: RunBootShimOptions): RunBootShimResult {
     layerExecPath: options.layerExecPath ?? null,
     builtinWorkerDirs: options.builtinWorkerDirs ?? [],
     layersRootDir: options.layersRootDir,
+    priorQuarantinedBoot,
     markHealthy(): void {
       const firstHealthyCall = !isHealthy;
       if (firstHealthyCall) {

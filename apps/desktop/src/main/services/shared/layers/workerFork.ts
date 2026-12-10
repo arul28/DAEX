@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import type { LayerComponent } from "./types";
+import type { LayerComponent, VerifiedLayerReader } from "./types";
 
 /**
  * Runtime metadata exposed by the permanent Brain boot stub
@@ -15,6 +15,7 @@ export type DaexBrainBootHandle = {
   readonly layerExecPath?: string | null;
   readonly builtinWorkerDirs?: readonly string[];
   readonly layersRootDir?: string | null;
+  getVerifiedReader?: (layerName?: string) => VerifiedLayerReader | null;
   markHealthy: () => void;
   recordFailure: (reason: string) => void;
 };
@@ -31,6 +32,7 @@ type BootContextCandidate = {
   layerExecPath: string | null;
   builtinWorkerDirs: readonly string[];
   layersRootDir?: string | null;
+  verifiedReader?: VerifiedLayerReader | null;
 };
 
 function readActiveBootContext(): BootContextCandidate | null {
@@ -43,6 +45,7 @@ function readActiveBootContext(): BootContextCandidate | null {
       layerExecPath?: string | null;
       builtinWorkerDirs?: readonly string[];
       layersRootDir?: string | null;
+      getVerifiedReader?: (layerName?: string) => VerifiedLayerReader | null;
     };
   };
 
@@ -53,6 +56,7 @@ function readActiveBootContext(): BootContextCandidate | null {
       layerExecPath: g.__daexBrainBoot.layerExecPath ?? null,
       builtinWorkerDirs: g.__daexBrainBoot.builtinWorkerDirs ?? [],
       layersRootDir: g.__daexBrainBoot.layersRootDir ?? null,
+      verifiedReader: g.__daexBrainBoot.getVerifiedReader?.() ?? null,
     };
   }
 
@@ -63,6 +67,7 @@ function readActiveBootContext(): BootContextCandidate | null {
       layerExecPath: g.__daexBoot.layerExecPath ?? null,
       builtinWorkerDirs: g.__daexBoot.builtinWorkerDirs ?? [],
       layersRootDir: g.__daexBoot.layersRootDir ?? null,
+      verifiedReader: g.__daexBoot.getVerifiedReader?.() ?? null,
     };
   }
 
@@ -143,4 +148,45 @@ export function resolveVerifiedWorkerForkTarget(options: {
     args: workerArgs,
     routedThroughLayerExec: false,
   };
+}
+
+/**
+ * Reads an inline worker bundle (such as `providerInlineImageWorker.cjs` run
+ * via `new Worker(source, { eval: true })`) safely:
+ * - In built-in mode (no active layer): reads `path.join(fallbackDir, entryName)`.
+ * - In an active signed layer: reads verified bytes through the active
+ *   `VerifiedLayerReader` (SHA-256 checked) if declared in the manifest, else
+ *   reads strictly from an immutable `builtinWorkerDirs` path — NEVER from the
+ *   writable layer directory!
+ */
+export function readVerifiedWorkerSourceSync(options: {
+  entryName: string;
+  fallbackDir: string | null;
+  bootContext?: BootContextCandidate | null;
+}): string | null {
+  const ctx = options.bootContext !== undefined ? options.bootContext : readActiveBootContext();
+  if (!ctx || !ctx.layerId) {
+    if (!options.fallbackDir) return null;
+    try {
+      return fs.readFileSync(path.join(options.fallbackDir, options.entryName), "utf8");
+    } catch {
+      return null;
+    }
+  }
+
+  if (ctx.verifiedReader && ctx.verifiedReader.hasFile(options.entryName)) {
+    try {
+      return ctx.verifiedReader.readFile(options.entryName).toString("utf8");
+    } catch {
+      // Fail closed to immutable built-in fallback below.
+    }
+  }
+
+  const builtinPath = resolveImmutableBuiltinWorkerPath(options.entryName, ctx.builtinWorkerDirs);
+  if (!builtinPath) return null;
+  try {
+    return fs.readFileSync(builtinPath, "utf8");
+  } catch {
+    return null;
+  }
 }
