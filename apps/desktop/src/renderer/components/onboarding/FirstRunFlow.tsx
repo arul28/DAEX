@@ -23,6 +23,7 @@ import { DAEX_IPHONE_APP_URL } from "../../../shared/productLinks";
 import { extractError, relativeWhen } from "../../lib/format";
 import { arePathsEqual } from "../../lib/pathUtils";
 import { RECENT_PROJECTS_CHANGED_EVENT } from "../../lib/recentProjectsEvents";
+import { rememberFirstRunPreferredProject } from "../../lib/homePromptHandoff";
 import { chatImportKey, queueChatImports } from "../../onboarding/pendingChatImports";
 import { requestAddProject } from "../../state/addProjectRequest";
 import { useAppStore } from "../../state/appStore";
@@ -137,16 +138,16 @@ type DiscoveryState =
   | { phase: "ready"; machineName: string; projects: OnboardingProjectCandidate[] }
   | { phase: "unavailable" };
 
-function pluralize(count: number, one: string, many: string): string {
+export function pluralize(count: number, one: string, many: string): string {
   return `${count} ${count === 1 ? one : many}`;
 }
 
-function folderName(folder: string): string {
+export function folderName(folder: string): string {
   return basenameCrossPlatform(folder) || folder;
 }
 
 /** A chosen folder as-is, where the app cannot resolve it to its project (the browser preview). */
-function folderCandidate(rootPath: string): OnboardingProjectCandidate {
+export function folderCandidate(rootPath: string): OnboardingProjectCandidate {
   return {
     rootPath,
     name: folderName(rootPath),
@@ -194,11 +195,11 @@ export async function addFirstRunProjects(
 }
 
 /**
- * Where setup lands. A first run opens the project worked on last, where the
- * guided tour starts with a first message ready to send; with none added it
- * stays on Home. A replay over an open project keeps it open and adds the new
- * ones as tabs beside it, unopened. "Open a project from GitHub" goes to Home
- * and its Add project window instead.
+ * Where setup lands. A first run stays directly on Chat-First Home with the
+ * top imported project pre-selected in the Project Picker (no abrupt project
+ * jump). A replay over an open project keeps it open and adds the new ones as
+ * tabs beside it, unopened. "Open a project from GitHub" goes to Home and its
+ * Add project window instead.
  */
 export function showFirstRunProjects(result: FirstRunResult): void {
   const store = useAppStore.getState();
@@ -209,9 +210,8 @@ export function showFirstRunProjects(result: FirstRunResult): void {
   }
   const first = result.rootPaths[0];
   if (!first) return;
-  if (!store.project) {
-    // A project that can't open says so itself; Home stays, with it in the list.
-    void store.switchProjectToPath(first).catch(() => undefined);
+  if (!store.project || store.showWelcome) {
+    rememberFirstRunPreferredProject(first);
     return;
   }
   store.setOpenProjectTabRoots((current) => [
@@ -534,7 +534,7 @@ export function FirstRunProjects({
 }
 
 /** The line over the projects list: still looking, none, all already in ADE, or how many are new. */
-function listHeadline(loading: boolean, found: number, addable: number, inAde: number): string {
+export function listHeadline(loading: boolean, found: number, addable: number, inAde: number): string {
   if (loading) return "Looking for your projects…";
   if (!found) return "No projects found yet";
   if (!addable) return inAde === 1 ? `Your project is already in ${BRAND.NAME}` : `All ${inAde} of your projects are already in ${BRAND.NAME}`;
@@ -548,7 +548,7 @@ function listHeadline(loading: boolean, found: number, addable: number, inAde: n
  * the list, discovery's count stands in; once read, the list is the truth
  * (it drops empty and ADE-made sessions discovery's quick count includes).
  */
-function importCounts(
+export function importCounts(
   project: OnboardingProjectCandidate,
   chatList: ChatListState | undefined,
   excluded: ReadonlySet<string> | undefined,
@@ -563,7 +563,7 @@ function importCounts(
   return { total: project.recentChatCount, included: project.recentChatCount - (excluded?.size ?? 0) };
 }
 
-function ProjectRow({
+export function ProjectRow({
   project,
   checked,
   importing,

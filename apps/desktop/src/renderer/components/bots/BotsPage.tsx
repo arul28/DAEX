@@ -6,6 +6,7 @@ import { PersonalChatsPage, type AdoptedChat, type MakeScoutRequest } from "../p
 import { machineScopedId } from "../../state/foreignMachineReads";
 import { BotRailCount, BotRailList } from "./BotRailList";
 import { forgetBotsTabPath, readBotsTabPath, rememberBotsTabPath } from "./botsTabMemory";
+import { peekHomePromptHandoff } from "../../lib/homePromptHandoff";
 import "./bots.css";
 
 const BotPage = React.lazy(() => import("./BotPage").then((m) => ({ default: m.BotPage })));
@@ -81,7 +82,8 @@ export function BotsPage({ standalone = false }: { standalone?: boolean }) {
   useLayoutEffect(() => {
     if (!enteredRef.current) {
       enteredRef.current = true;
-      const saved = readBotsTabPath();
+      const personalHandoff = peekHomePromptHandoff()?.target.kind === "personal";
+      const saved = personalHandoff ? null : readBotsTabPath();
       if (saved && location.pathname === "/bots" && !location.search) {
         const savedRoute = parseBotsRoute(saved.split("?", 1)[0] ?? "");
         const known = botsSnapshot();

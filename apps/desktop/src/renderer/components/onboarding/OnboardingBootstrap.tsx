@@ -88,7 +88,7 @@ export function OnboardingBootstrap({
     return () => window.removeEventListener(ADE_WELCOME_VIDEO_REPLAY_EVENT, replay);
   }, [autoReplay, restart, web]);
 
-  const open = !onSharedLanePage && (phase === "welcome" || phase === "agents" || phase === "projects");
+  const open = !onSharedLanePage && (phase === "welcome" || phase === "setup");
 
   // ADE Web: the welcome counts as given once it is on screen, not when it was found due.
   useEffect(() => {

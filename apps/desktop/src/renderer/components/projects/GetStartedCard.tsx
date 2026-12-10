@@ -21,8 +21,8 @@ import { BRAND } from "../../../shared/brand";
 
 const DONE_KEY = "ade.getStarted.done.v1";
 const INSTALL_CHIP_DISMISSED_KEY = "ade.getStarted.installChip.dismissed.v1";
-/** Where a person with no computer of their own gets ADE. */
-const ADE_DOWNLOAD_PAGE_URL = "https://daex.dev/";
+/** Where a person with no computer of their own gets DAEX. */
+export const ADE_DOWNLOAD_PAGE_URL = "https://daex.dev/download";
 
 function readFlag(key: string): boolean {
   try {

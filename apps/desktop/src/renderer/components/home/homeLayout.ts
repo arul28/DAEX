@@ -90,7 +90,14 @@ export type HomeApp = "appleMusic" | "spotify";
 
 export const HOME_APPS: readonly HomeApp[] = ["appleMusic", "spotify"];
 
+export type HomeMode = "chat" | "hybrid" | "dashboard";
+export type HomeChatMode = "chat" | "hybrid";
+
+export const HOME_MODES: readonly HomeMode[] = ["chat", "hybrid", "dashboard"];
+
 export type HomeLayout = {
+  /** Which home experience shows: Chat Focus, Prompt + Widgets, or Dashboard. */
+  mode: HomeMode;
   items: HomeLayoutItem[];
   columns: 3 | 4;
   appearance: HomeAppearance;
@@ -102,8 +109,17 @@ const WIDGET_TYPES = new Set<HomeWidgetType>([
   "projects", "running", "activity", "limits", "prs", "clock", "pomodoro", "clipboard", "machine", "heatmap", "shipped", "feed", "nowPlaying", "tips",
 ]);
 
-export function defaultHomeLayout(): HomeLayout {
+function normalizeHomeMode(value: unknown, fallback: HomeMode): HomeMode {
+  return HOME_MODES.includes(value as HomeMode) ? (value as HomeMode) : fallback;
+}
+
+function normalizeHomeChatMode(value: unknown): HomeChatMode {
+  return value === "hybrid" ? "hybrid" : "chat";
+}
+
+export function defaultHomeLayout(mode: HomeMode = "chat"): HomeLayout {
   return {
+    mode,
     items: [
       { id: "projects", type: "projects", size: "m" },
       { id: "running", type: "running", size: "s", stacked: true },
@@ -122,8 +138,8 @@ function clampOrNull(value: unknown, min: number, max: number): number | null {
   return Math.round(Math.min(max, Math.max(min, value)));
 }
 
-export function normalizeHomeLayout(value: unknown): HomeLayout {
-  const fallback = defaultHomeLayout();
+export function normalizeHomeLayout(value: unknown, fallbackMode: HomeMode = "dashboard"): HomeLayout {
+  const fallback = defaultHomeLayout(fallbackMode);
   if (!value || typeof value !== "object") return fallback;
   const raw = value as Record<string, unknown>;
   const seen = new Set<string>();
@@ -152,6 +168,7 @@ export function normalizeHomeLayout(value: unknown): HomeLayout {
   }
   const appearance = (raw.appearance && typeof raw.appearance === "object" ? raw.appearance : {}) as Record<string, unknown>;
   return {
+    mode: normalizeHomeMode(raw.mode, fallbackMode),
     items: Array.isArray(raw.items) ? items : fallback.items,
     columns: raw.columns === 4 ? 4 : 3,
     appearance: {
@@ -169,6 +186,8 @@ export type HomeLayouts = {
   /** The shipped default stack this store has already taken (see HOME_DEFAULT_STACK_VERSION). */
   defaultStack: number;
   activeId: string;
+  /** The chat-side mode the header's "Chat | Dashboard" switch returns to. */
+  lastChatMode?: HomeChatMode;
   presets: HomeLayoutPreset[];
 };
 
@@ -183,12 +202,13 @@ export const HOME_LAYOUT_PRESETS_MAX = 12;
 /** What a stored store may hold: the user's layouts, plus the shipped "Default". */
 export const HOME_LAYOUT_PRESETS_STORED_MAX = HOME_LAYOUT_PRESETS_MAX + 1;
 
-function defaultLayouts(): HomeLayouts {
+function defaultLayouts(mode: HomeMode = "chat"): HomeLayouts {
   return {
     version: 2,
     defaultStack: HOME_DEFAULT_STACK_VERSION,
     activeId: DEFAULT_PRESET_ID,
-    presets: [{ id: DEFAULT_PRESET_ID, name: "Default", layout: defaultHomeLayout() }],
+    lastChatMode: mode === "hybrid" ? "hybrid" : "chat",
+    presets: [{ id: DEFAULT_PRESET_ID, name: "Default", layout: defaultHomeLayout(mode) }],
   };
 }
 
@@ -200,10 +220,16 @@ function defaultLayouts(): HomeLayouts {
  * bound counts it, and every store this build writes has the "Default" among
  * its presets.
  */
-function withShippedDefaultStack(layouts: HomeLayouts): HomeLayouts {
+function withShippedDefaultStack(layouts: HomeLayouts, mode: HomeMode = "dashboard"): HomeLayouts {
   const others = layouts.presets.filter((preset) => preset.id !== DEFAULT_PRESET_ID);
-  const shipped: HomeLayoutPreset = { id: DEFAULT_PRESET_ID, name: uniqueName("Default", others), layout: defaultHomeLayout() };
-  return { version: 2, defaultStack: HOME_DEFAULT_STACK_VERSION, activeId: DEFAULT_PRESET_ID, presets: [shipped, ...others] };
+  const shipped: HomeLayoutPreset = { id: DEFAULT_PRESET_ID, name: uniqueName("Default", others), layout: defaultHomeLayout(mode) };
+  return {
+    version: 2,
+    defaultStack: HOME_DEFAULT_STACK_VERSION,
+    activeId: DEFAULT_PRESET_ID,
+    lastChatMode: layouts.lastChatMode ?? (mode === "hybrid" ? "hybrid" : "chat"),
+    presets: [shipped, ...others],
+  };
 }
 
 /** The layouts the user saved themselves: every preset but the shipped "Default" one. */
@@ -238,7 +264,7 @@ function storedDefaultStack(stored: unknown): number {
  */
 export function normalizeHomeLayouts(stored: unknown, legacy?: unknown): HomeLayouts {
   if (stored && typeof stored === "object" && Array.isArray((stored as { presets?: unknown }).presets)) {
-    const raw = stored as { activeId?: unknown; presets: unknown[] };
+    const raw = stored as { activeId?: unknown; lastChatMode?: unknown; presets: unknown[] };
     const seen = new Set<string>();
     const presets: HomeLayoutPreset[] = [];
     for (const entry of raw.presets) {
@@ -247,26 +273,36 @@ export function normalizeHomeLayouts(stored: unknown, legacy?: unknown): HomeLay
       const id = typeof preset.id === "string" && preset.id ? preset.id.slice(0, 64) : null;
       if (!id || seen.has(id)) continue;
       seen.add(id);
-      presets.push({ id, name: cleanPresetName(preset.name) ?? "Untitled", layout: normalizeHomeLayout(preset.layout) });
+      // Existing saved presets without an explicit `mode` stay on Dashboard (zero disruption).
+      presets.push({ id, name: cleanPresetName(preset.name) ?? "Untitled", layout: normalizeHomeLayout(preset.layout, "dashboard") });
     }
     if (presets.length > 0) {
       const activeId = typeof raw.activeId === "string" && seen.has(raw.activeId) ? raw.activeId : presets[0]!.id;
       const stack = storedDefaultStack(stored);
-      const layouts: HomeLayouts = { version: 2, defaultStack: Math.max(1, stack), activeId, presets };
-      return stack >= HOME_DEFAULT_STACK_VERSION ? layouts : withShippedDefaultStack(layouts);
+      const active = presets.find((preset) => preset.id === activeId)?.layout ?? presets[0]!.layout;
+      const lastChatMode: HomeChatMode = active.mode === "hybrid"
+        ? "hybrid"
+        : active.mode === "chat"
+          ? "chat"
+          : normalizeHomeChatMode(raw.lastChatMode);
+      const layouts: HomeLayouts = { version: 2, defaultStack: Math.max(1, stack), activeId, lastChatMode, presets };
+      return stack >= HOME_DEFAULT_STACK_VERSION ? layouts : withShippedDefaultStack(layouts, "dashboard");
     }
   }
   // Nothing usable in version 2. The version 1 layout is this computer's own
-  // arrangement: it becomes a preset, and the shipped stack opens the page.
+  // arrangement: it becomes a preset, and the shipped stack opens on Dashboard
+  // so existing users never lose their widget home unexpectedly.
   if (legacy != null) {
     return withShippedDefaultStack({
       version: 2,
       defaultStack: 1,
       activeId: DEFAULT_PRESET_ID,
-      presets: [{ id: "previous", name: "Previous layout", layout: normalizeHomeLayout(legacy) }],
-    });
+      lastChatMode: "chat",
+      presets: [{ id: "previous", name: "Previous layout", layout: normalizeHomeLayout(legacy, "dashboard") }],
+    }, "dashboard");
   }
-  return defaultLayouts();
+  // Brand-new users (no prior Home layout saved) default to Chat Focus.
+  return defaultLayouts("chat");
 }
 
 function parseStored(key: string): unknown {
@@ -444,8 +480,12 @@ type HomeLayoutStore = {
   layout: HomeLayout;
   presets: HomeLayoutPreset[];
   activeId: string;
+  /** The last chat-oriented mode ("chat" or "hybrid") for the header's Chat | Dashboard switch. */
+  lastChatMode: HomeChatMode;
   editing: boolean;
   setEditing: (editing: boolean) => void;
+  setMode: (mode: HomeMode) => void;
+  switchChatDashboard: (tab: "chat" | "dashboard") => void;
   moveCell: (fromId: string, toId: string, side: "before" | "after") => void;
   nudgeCell: (id: string, delta: -1 | 1) => void;
   resize: (id: string, size: HomeWidgetSize) => void;
@@ -476,23 +516,41 @@ type HomeLayoutStore = {
 };
 
 export const useHomeLayoutStore = create<HomeLayoutStore>((set, get) => {
-  const save = (presets: HomeLayoutPreset[], activeId: string) => {
-    const layouts: HomeLayouts = { version: 2, defaultStack: HOME_DEFAULT_STACK_VERSION, activeId, presets };
+  const save = (presets: HomeLayoutPreset[], activeId: string, nextLastChatMode?: HomeChatMode) => {
+    const active = (presets.find((preset) => preset.id === activeId) ?? presets[0]!).layout;
+    const lastChatMode: HomeChatMode = nextLastChatMode
+      ?? (active.mode === "chat" || active.mode === "hybrid" ? active.mode : get().lastChatMode);
+    const layouts: HomeLayouts = { version: 2, defaultStack: HOME_DEFAULT_STACK_VERSION, activeId, lastChatMode, presets };
     writeStoredLayouts(layouts);
-    set({ presets, activeId, layout: activeLayout(layouts) });
+    set({ presets, activeId, layout: active, lastChatMode });
   };
-  const commit = (layout: HomeLayout) => {
+  const commit = (layout: HomeLayout, nextLastChatMode?: HomeChatMode) => {
     const { presets, activeId } = get();
-    save(presets.map((preset) => (preset.id === activeId ? { ...preset, layout } : preset)), activeId);
+    save(presets.map((preset) => (preset.id === activeId ? { ...preset, layout } : preset)), activeId, nextLastChatMode);
   };
   const withItems = (items: HomeLayoutItem[]) => commit({ ...get().layout, items });
-  const initial = typeof window === "undefined" ? defaultLayouts() : readStoredLayouts();
+  const initial = typeof window === "undefined" ? defaultLayouts("chat") : readStoredLayouts();
+  const initialActive = activeLayout(initial);
+  const initialLastChatMode: HomeChatMode = initialActive.mode === "hybrid"
+    ? "hybrid"
+    : initialActive.mode === "chat"
+      ? "chat"
+      : normalizeHomeChatMode(initial.lastChatMode);
   return {
-    layout: activeLayout(initial),
+    layout: initialActive,
     presets: initial.presets,
     activeId: initial.activeId,
+    lastChatMode: initialLastChatMode,
     editing: false,
     setEditing: (editing) => set({ editing }),
+    setMode: (mode) => commit(
+      { ...get().layout, mode },
+      mode === "chat" || mode === "hybrid" ? mode : undefined,
+    ),
+    switchChatDashboard: (tab) => {
+      const target: HomeMode = tab === "dashboard" ? "dashboard" : get().lastChatMode;
+      commit({ ...get().layout, mode: target }, target === "chat" || target === "hybrid" ? target : undefined);
+    },
     moveCell: (fromId, toId, side) => withItems(moveCell(get().layout.items, fromId, toId, side)),
     nudgeCell: (id, delta) => withItems(nudgeCell(get().layout.items, id, delta)),
     resize: (id, size) => withItems(get().layout.items.map((item) => (item.id === id ? { ...item, size } : item))),
@@ -525,7 +583,13 @@ export const useHomeLayoutStore = create<HomeLayoutStore>((set, get) => {
       } else {
         items = [...items, added];
       }
-      withItems(items);
+      // Adding a widget while in pure Chat Focus reveals widgets below the prompt.
+      const currentLayout = get().layout;
+      if (currentLayout.mode === "chat") {
+        commit({ ...currentLayout, mode: "hybrid", items }, "hybrid");
+      } else {
+        withItems(items);
+      }
       captureHomeWidgetAdded(type);
       markFoundHere("home-widgets");
       return id;
@@ -556,7 +620,7 @@ export const useHomeLayoutStore = create<HomeLayoutStore>((set, get) => {
       const hidden = get().layout.hiddenApps.filter((entry) => entry !== app);
       commit({ ...get().layout, hiddenApps: shown ? hidden : [...hidden, app] });
     },
-    reset: () => commit(defaultHomeLayout()),
+    reset: () => commit(defaultHomeLayout(get().layout.mode)),
     switchPreset: (id) => {
       const { presets, activeId } = get();
       if (id !== activeId && presets.some((preset) => preset.id === id)) save(presets, id);
@@ -595,5 +659,15 @@ export const useHomeLayoutStore = create<HomeLayoutStore>((set, get) => {
 /** Another window saved layouts: show what it saved (edit mode stays as it is here). */
 export function reloadHomeLayoutsFromStorage(): void {
   const layouts = readStoredLayouts();
-  useHomeLayoutStore.setState({ presets: layouts.presets, activeId: layouts.activeId, layout: activeLayout(layouts) });
+  const active = activeLayout(layouts);
+  useHomeLayoutStore.setState({
+    presets: layouts.presets,
+    activeId: layouts.activeId,
+    layout: active,
+    lastChatMode: active.mode === "hybrid"
+      ? "hybrid"
+      : active.mode === "chat"
+        ? "chat"
+        : normalizeHomeChatMode(layouts.lastChatMode),
+  });
 }

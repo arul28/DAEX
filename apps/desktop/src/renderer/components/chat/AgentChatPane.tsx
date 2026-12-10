@@ -547,6 +547,7 @@ import { ComposerNoticeStack, ProviderSignInCardHolder, ProviderSignInStrip } fr
 import { CHAT_AUTH_RECOVERED_EVENT, CHAT_AUTH_RETRY_REJECTED_EVENT, CHAT_RETRY_AUTH_TURN_EVENT } from "./AgentCliAuthCard";
 import { rootAppStoreApi, selectActiveProjectRoot, selectActiveProjectStateKey, useAppStore, useRootAppStore, type WorkDraftCloudTarget } from "../../state/appStore";
 import { useWorkDraftLaneRequest } from "./useWorkDraftLaneRequest";
+import { useHomePromptHandoff } from "./useHomePromptHandoff";
 import { cancelWorkDraftLaneRequest, type WorkDraftModelRequest } from "../../lib/workDraft";
 import { reasoningModelIdForLaunchTarget, resolveHarnessLaunchTarget, type HarnessLaunchTarget } from "../settings/harnesses/harnessLaunchTarget";
 import { isDefaultProviderInstanceId } from "../../../shared/types/providerInstances";
@@ -24050,6 +24051,51 @@ export function AgentChatPane({
       && (selectedSession?.surface ?? "work") === "work",
   });
 
+  // Above the early return below: a hook must run on every render.
+  const hasComposerSurface = Boolean(laneId || chatScope || (forceDraftMode && adeCloudTabDraft && adeCloud.available));
+  const homeHandoffPersonal = hasComposerSurface && chatScope?.kind === "personal" && selectedSessionId == null && !lockSessionId;
+  const homeHandoffWork = hasComposerSurface && isWorkDraftComposer && selectedSessionId == null;
+  const homeHandoffSendBlockedReason = sendBlockedReason ?? signInSendBlockReason ?? adeCloudSignInBlockReason ?? adeCloudNotice?.message ?? deletedComputerFacts?.blocked?.message ?? draftMachineConnectingMessage ?? null;
+  const homeHandoffReady = hasComposerSurface
+    && preferencesReady
+    && !loading
+    && !projectTransitionBlocksChat
+    && !busy
+    && (!homeHandoffWork || (
+      hydratedComposerDraftStorageKey === composerDraftStorageKeyValue
+      && draftMachineSelectionReconciled
+    ))
+    && (!adeCloudMode || adeCloud.account != null || adeCloud.doBlock != null);
+  useHomePromptHandoff({
+    enabled: homeHandoffWork || homeHandoffPersonal,
+    ready: homeHandoffReady,
+    isPersonal: homeHandoffPersonal,
+    projectRoot,
+    bindingKey: projectBinding?.key ?? null,
+    accountProjectId: isAdeCloudBinding(projectBinding) ? projectBinding.projectId : null,
+    sendBlockedReason: homeHandoffSendBlockedReason,
+    isSendBlockedExempt: sendRunsWithoutSignIn,
+    busy: busy || projectTransitionBlocksChat || chatSelectionTransitioning,
+    attachmentTransferPending: draftAttachmentTransferPending,
+    applyModel: (nextModelId) => {
+      if (nextModelId && nextModelId !== modelId) personModelChangeRef.current?.(nextModelId);
+    },
+    applyDraft: (text) => {
+      setDraft(text);
+      rememberDraftText(draftsPerSessionRef.current, companionStateKey, text);
+    },
+    attachFiles: (incomingFiles) => {
+      if (incomingFiles.length === 0) return;
+      const transfer = new DataTransfer();
+      for (const file of incomingFiles) transfer.items.add(file);
+      chatPaneDropTargetRef.current?.handle(transfer);
+    },
+    focusComposer: () => setComposerFocusRequest((current) => current + 1),
+    submit: () => {
+      void submit();
+    },
+  });
+
   // A personal pane has no lane by design; everything below handles that.
   // A draft on an ADE Cloud tab needs none either: it starts or picks an ADE
   // Cloud lane (`adeCloudLaneId`).
@@ -25681,6 +25727,7 @@ export function AgentChatPane({
       ? inlineApprovalError.message
       : restoredPendingInputDraft(closingInputs, composerSessionId, itemId)?.errorMessage ?? null
   );
+
   const composerElement = (
       <LiveDraftComposer
             draftStore={draftStore}

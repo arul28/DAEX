@@ -1,11 +1,11 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, type RefObject } from "react";
-import { AppWindow, ArrowCounterClockwise, CaretDown, Check, Drop, FloppyDisk, PencilSimple, Plus, SquaresFour, Trash } from "@phosphor-icons/react";
+import { AppWindow, ArrowCounterClockwise, CaretDown, Check, Drop, FloppyDisk, PencilSimple, Plus, Rows, SquaresFour, SquareSplitVertical, Trash, type Icon } from "@phosphor-icons/react";
 import { confirmDialog, promptDialog } from "../ui/dialog";
 import { AnchoredMenu } from "../ui/AnchoredMenu";
 import { Z_LAYERS } from "../ui/zLayers";
 import { useAppStore } from "../../state/appStore";
 import { projectSidebarShortcutLabel } from "../app/projectSidebar/projectSidebarTabs";
-import { HOME_APPS, HOME_LAYOUT_KEYBINDING, HOME_LAYOUT_PRESETS_MAX, savedPresetCount, useHomeLayoutStore } from "./homeLayout";
+import { HOME_APPS, HOME_LAYOUT_KEYBINDING, HOME_LAYOUT_PRESETS_MAX, savedPresetCount, useHomeLayoutStore, type HomeMode } from "./homeLayout";
 import { HomeAppIcon, HOME_APP_LABELS } from "../music/musicApps";
 import { useHomeGridMetrics } from "./HomeWidgetGrid";
 import "./homeWidgets.css";
@@ -227,13 +227,88 @@ function LayoutsPopover({ anchorRef, onClose }: HomePopoverProps) {
   );
 }
 
+const HOME_MODE_OPTIONS: ReadonlyArray<{ id: HomeMode; label: string; icon: Icon }> = [
+  { id: "chat", label: "Chat Focus", icon: Rows },
+  { id: "hybrid", label: "Prompt + Widgets", icon: SquareSplitVertical },
+  { id: "dashboard", label: "Dashboard", icon: SquaresFour },
+];
+
+/** Small wireframe preview of each Home mode, matching NewChatPageSettings.tsx. */
+function HomeModeArt({ mode }: { mode: HomeMode }) {
+  const prompt = <span className="ade-home-mode-art-prompt" />;
+  const cards = (
+    <span className="ade-home-mode-art-cards">
+      <span className="ade-home-mode-art-card" data-tall="" />
+      <span className="ade-home-mode-art-card" />
+      <span className="ade-home-mode-art-card" />
+    </span>
+  );
+  return (
+    <div className="ade-home-mode-art" data-mode={mode} aria-hidden>
+      {mode === "chat" ? (
+        <>
+          <span className="ade-home-mode-art-mark" />
+          {prompt}
+        </>
+      ) : mode === "hybrid" ? (
+        <>
+          {prompt}
+          {cards}
+        </>
+      ) : (
+        cards
+      )}
+    </div>
+  );
+}
+
+function HomeModePopover({ anchorRef, onClose }: HomePopoverProps) {
+  const mode = useHomeLayoutStore((s) => s.layout.mode);
+  const setMode = useHomeLayoutStore((s) => s.setMode);
+  return (
+    <HomePopover anchorRef={anchorRef} onClose={onClose} className="kit-popover ade-home-look ade-home-mode-pop" label="Home view">
+      <div className="ade-home-mode-grid" role="radiogroup" aria-label="Home view">
+        {HOME_MODE_OPTIONS.map(({ id, label, icon: ModeIcon }) => {
+          const active = mode === id;
+          return (
+            <button
+              key={id}
+              type="button"
+              role="radio"
+              aria-checked={active}
+              className="ade-home-mode-choice"
+              data-active={active || undefined}
+              onClick={() => setMode(id)}
+            >
+              <HomeModeArt mode={id} />
+              <div className="ade-home-mode-foot">
+                <ModeIcon size={12} aria-hidden />
+                <span>{label}</span>
+                {active ? <Check size={11} weight="bold" className="ade-home-mode-check" aria-hidden /> : null}
+              </div>
+            </button>
+          );
+        })}
+      </div>
+      <div className="ade-home-look-foot">
+        <span>Switch anytime from the Chat | Dashboard toggle.</span>
+      </div>
+    </HomePopover>
+  );
+}
+
 export default function HomeEditTools({ onDone }: { onDone: () => void }) {
   const reset = useHomeLayoutStore((s) => s.reset);
+  const mode = useHomeLayoutStore((s) => s.layout.mode);
   const activeName = useHomeLayoutStore((s) => s.presets.find((preset) => preset.id === s.activeId)?.name ?? "Default");
+  const activeModeMeta = HOME_MODE_OPTIONS.find((option) => option.id === mode) ?? HOME_MODE_OPTIONS[0]!;
+  const ActiveModeIcon = activeModeMeta.icon;
   const [galleryOpen, setGalleryOpen] = useState(false);
+  const [modeOpen, setModeOpen] = useState(false);
   const [lookOpen, setLookOpen] = useState(false);
   const [layoutsOpen, setLayoutsOpen] = useState(false);
   const [appsOpen, setAppsOpen] = useState(false);
+  const modeButtonRef = useRef<HTMLButtonElement | null>(null);
   const layoutsButtonRef = useRef<HTMLButtonElement | null>(null);
   const lookButtonRef = useRef<HTMLButtonElement | null>(null);
   const appsButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -251,6 +326,27 @@ export default function HomeEditTools({ onDone }: { onDone: () => void }) {
     <div className="ade-home-edit-bar" data-onboarding-anchor="home-edit-tools">
       <div className="ade-home-look-anchor">
         <button
+          ref={modeButtonRef}
+          type="button"
+          className="ade-home-action"
+          aria-expanded={modeOpen}
+          aria-label={`Home view: ${activeModeMeta.label}`}
+          title="Home view"
+          onClick={() => {
+            setLayoutsOpen(false);
+            setLookOpen(false);
+            setAppsOpen(false);
+            setModeOpen((value) => !value);
+          }}
+        >
+          <ActiveModeIcon size={14} aria-hidden />
+          <span className="ade-home-action-label">{activeModeMeta.label}</span>
+          <CaretDown size={11} aria-hidden />
+        </button>
+        {modeOpen ? <HomeModePopover anchorRef={modeButtonRef} onClose={() => setModeOpen(false)} /> : null}
+      </div>
+      <div className="ade-home-look-anchor">
+        <button
           ref={layoutsButtonRef}
           type="button"
           className="ade-home-action"
@@ -258,6 +354,7 @@ export default function HomeEditTools({ onDone }: { onDone: () => void }) {
           aria-label={`Layout: ${activeName}`}
           title="Saved layouts"
           onClick={() => {
+            setModeOpen(false);
             setLookOpen(false);
             setAppsOpen(false);
             setLayoutsOpen((value) => !value);
@@ -280,6 +377,7 @@ export default function HomeEditTools({ onDone }: { onDone: () => void }) {
           className="ade-home-action"
           aria-expanded={lookOpen}
           onClick={() => {
+            setModeOpen(false);
             setLayoutsOpen(false);
             setAppsOpen(false);
             setLookOpen((value) => !value);
@@ -297,6 +395,7 @@ export default function HomeEditTools({ onDone }: { onDone: () => void }) {
           className="ade-home-action"
           aria-expanded={appsOpen}
           onClick={() => {
+            setModeOpen(false);
             setLayoutsOpen(false);
             setLookOpen(false);
             setAppsOpen((value) => !value);

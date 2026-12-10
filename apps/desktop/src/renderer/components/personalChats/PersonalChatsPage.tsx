@@ -59,6 +59,7 @@ import {
 } from "../../lib/openExternal";
 import { useAppStore } from "../../state/appStore";
 import { readLastOpenChat, rememberLastOpenChat } from "../../state/lastOpenChat";
+import { HOME_PROMPT_HANDOFF_EVENT, peekHomePromptHandoff } from "../../lib/homePromptHandoff";
 import { openChatInBrowserTab, openUrlInBrowserTab } from "../browser/browserTab";
 import { useAgentBrowserPresenceSince } from "../terminals/agentBrowserPresence";
 import { PersonalChatsShell } from "./PersonalChatsShell";
@@ -189,13 +190,27 @@ export function PersonalChatsPage({
   }, [adopted, listedSessions]);
   // The chat open in the pane, as its row id (machine and session). Leaving
   // the page (or the window) and coming back reopens the one you were in; only
-  // New chat starts a draft.
-  const [selectedId, setSelectedId] = useState<string | null>(() => readLastOpenChat(LAST_OPEN_SCOPE));
+  // New chat (or a personal chat sent from Home) starts a draft.
+  const [selectedId, setSelectedId] = useState<string | null>(() => (
+    peekHomePromptHandoff()?.target.kind === "personal" ? null : readLastOpenChat(LAST_OPEN_SCOPE)
+  ));
   const selectedIdRef = useRef(selectedId);
   selectedIdRef.current = selectedId;
   // Bumped only when the user navigates (picks a chat, starts a new one), so a
   // chat created by the pane's own first send keeps the same pane mounted.
   const [paneGeneration, setPaneGeneration] = useState(0);
+  useEffect(() => {
+    const onHandoff = () => {
+      if (peekHomePromptHandoff()?.target.kind !== "personal") return;
+      if (selectedIdRef.current != null) {
+        rememberLastOpenChat(LAST_OPEN_SCOPE, null);
+        setSelectedId(null);
+        setPaneGeneration((value) => value + 1);
+      }
+    };
+    window.addEventListener(HOME_PROMPT_HANDOFF_EVENT, onHandoff);
+    return () => window.removeEventListener(HOME_PROMPT_HANDOFF_EVENT, onHandoff);
+  }, []);
   const [query, setQuery] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [rowMenu, setRowMenu] = useState<RowMenuState>(null);

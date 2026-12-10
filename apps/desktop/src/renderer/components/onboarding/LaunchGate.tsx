@@ -6,7 +6,7 @@ import { WebSignInGate } from "./WebSignInGate";
 import { accountGateMode, accountSessionState, useAccountStatus } from "../../lib/account";
 import { isWebClientMode } from "../../lib/webClientMode";
 import type { FirstRunResult } from "./FirstRunFlow";
-import { showFirstRunProjects } from "./firstRunActions";
+import { prefetchOnboardingDiscovery, showFirstRunProjects } from "./firstRunActions";
 import { FirstRunStep, useFirstRunSteps, type FirstRunPhase, type FirstRunStepId } from "./FirstRunSteps";
 import "./launchGateGlass.css";
 import { captureOnboarding, onboardingCountBucket, type OnboardingAction } from "../../onboarding/onboardingAnalytics";
@@ -39,22 +39,24 @@ type GateStep = FirstRunStepId | "sign-in";
 const STEP_SHOWN: Record<GateStep, OnboardingAction> = {
   welcome: "onboarding_welcome_shown",
   "sign-in": "onboarding_sign_in_shown",
-  agents: "onboarding_agents_shown",
-  projects: "onboarding_projects_shown",
+  setup: "onboarding_projects_shown",
 };
 
-/** What the gate shows: the welcome before sign-in, then sign-in until signed in, then the rest of setup. */
+/**
+ * What the desktop gate shows (2 clean steps):
+ * 1. Welcome + Sign in (until signed in)
+ * 2. One combined "Ready your workspace" card (`setup`: agents + projects)
+ */
 function gateStep(checking: boolean, firstRun: FirstRunPhase, signedIn: boolean): GateStep | null {
   if (checking) return null;
-  if (firstRun === "welcome") return "welcome";
   if (!signedIn) return "sign-in";
-  return firstRun === "agents" || firstRun === "projects" ? firstRun : null;
+  return firstRun === "setup" ? "setup" : null;
 }
 
 /**
- * The desktop gate, in order: the welcome card (first run on this computer),
- * sign-in (until signed in), "Connect your agents" and "Bring your projects
- * in" (first run), then ADE.
+ * The desktop gate, in 2 steps:
+ * 1. Welcome + Sign in
+ * 2. Ready your workspace (auto-detected agents + recent git projects)
  * A computer that finished or skipped setup before only ever sees sign-in.
  */
 function DesktopLaunchGate({ children }: LaunchGateProps) {
@@ -71,8 +73,6 @@ function DesktopLaunchGate({ children }: LaunchGateProps) {
   const reportSkipped = useCallback(() => captureOnboarding("onboarding_skipped"), []);
   const steps = useFirstRunSteps({ enabled: !resolved, onFinish: keepSetupResult, onSkip: reportSkipped });
   const firstRun = steps.phase;
-  /** Whether this launch showed a first-run card: a computer set up before reports no onboarding. */
-  const firstRunSeenRef = useRef(false);
   const firstRunRef = useRef(firstRun);
   firstRunRef.current = firstRun;
 
@@ -120,10 +120,13 @@ function DesktopLaunchGate({ children }: LaunchGateProps) {
   useEffect(() => {
     if (!step || resolved) return;
     notifyDesktopWindowReady();
-    if (step !== "sign-in") firstRunSeenRef.current = true;
-    // Sign-in alone is a signed-out return, not first run.
-    if (step !== "sign-in" || firstRunSeenRef.current) captureOnboarding(STEP_SHOWN[step]);
-  }, [resolved, step]);
+    // Sign-in alone (firstRun === "done") is a signed-out return, not first run.
+    if (step !== "sign-in" || firstRun === "setup") captureOnboarding(STEP_SHOWN[step]);
+    // Warm project discovery while the user signs in so Step 2 opens ready.
+    if (step === "sign-in" && firstRun === "setup") {
+      void prefetchOnboardingDiscovery().catch(() => undefined);
+    }
+  }, [firstRun, resolved, step]);
 
   useEffect(() => {
     if (step !== "sign-in" || resolved) return;
@@ -160,8 +163,11 @@ function DesktopLaunchGate({ children }: LaunchGateProps) {
         <div className="ade-gate-stack" key="sign-in">
           <GlassSignInCard
             configured={status.configured !== false}
-            // During first run, signing in moves on to "Connect your agents";
-            // the gate opens when setup is done.
+            subtitle={firstRun === "setup"
+              ? "Claude, Codex, Cursor, and more — on your computer or in the cloud."
+              : undefined}
+            // During first run, signing in moves straight to "Ready your workspace";
+            // for returning users, the gate opens immediately.
             onSignedIn={() => {
               if (firstRunRef.current === "done") enterAde();
             }}
