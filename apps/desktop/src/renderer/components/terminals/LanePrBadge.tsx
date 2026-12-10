@@ -11,6 +11,7 @@ import {
 } from "../../lib/lanePrBadge";
 import { GitHubStackBadge } from "../prs/shared/GitHubStackBadge";
 import { getPrCiDotColor, getPrReviewDotColor } from "../prs/shared/prVisuals";
+import { GithubRateLimitLine } from "../prs/shared/GithubRateLimitNotice";
 import { HoverCard } from "../ui/HoverCard";
 import { PaneTooltip } from "../ui/PaneTooltip";
 import { rowHoverSuppressProps } from "../ui/rowHoverSuppress";
@@ -176,6 +177,7 @@ export function LanePrBadge({
           <span className="block px-2 pb-1.5 pt-1 text-[9px] font-semibold uppercase tracking-[0.12em] text-muted-fg/45">
             Pull requests · {allPrs.length}
           </span>
+          <GithubRateLimitLine pin={null} className="block px-2 pb-1.5 text-[11px] leading-snug" />
           {allPrs.map((candidate) => {
             const attention = lanePrAttention(candidate);
             return (

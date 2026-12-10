@@ -1,4 +1,4 @@
-// cd apps/ade-cli && npx tsx ../../scripts/perf/service/pr-github-requests.bench.mts [--json] [--scenario a,b,c,d,e,f] [--latency-ms 150]
+// cd apps/ade-cli && npx tsx ../../scripts/perf/service/pr-github-requests.bench.mts [--json] [--scenario a,b,c,d,e,f,g,h,i] [--latency-ms 150]
 // What the PR service sends to GitHub when the PRs page reads one PR's detail,
 // counted the way the brain counts it (`githubRequestAccounting`), against a
 // fake GitHub that answers ETags like GitHub does. It drives the real
@@ -19,6 +19,17 @@
 //      the same user (answered from saved, then nothing sent while cooling),
 //      then under another user every credential switched to (never answered
 //      with the first user's data). The run fails if any of that does not hold.
+//   g  8 PRs opened at once against a slow GitHub (600 ms), and the caller
+//      gives up after 2 s, as the desktop does after 30 s against minutes of
+//      queue: what is still sent after it gave up
+//   h  the same 6 reads made with each of three credentials of one GitHub user
+//      (the environment's token, `gh`'s, a pasted one), after a status check
+//   i  a background sweep over 10 cold PRs (the brain's own poller), with a
+//      person opening another PR 1 s in: what the sweep sends in its first
+//      8 s, and how long the person's open takes
+//
+// Scenarios g-i run against an older tree too (they read the caller scope and
+// the ETag store only when those modules exist), so `main` gives the before.
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -73,7 +84,10 @@ const PR_UPDATED_AT = "2026-11-28T12:00:00Z";
 // GitHub's own answer time. With it, overlapping reads queue behind the
 // process-wide 6-slot gate the way they do against the real API.
 const LATENCY_MS = Number(flag("--latency-ms") ?? 150);
-const fakeState = { rateLimited: false };
+const fakeState = { rateLimited: false, latencyMs: LATENCY_MS };
+/** When each request reached the fake GitHub, and how many are on the wire now. */
+const sendTimes: number[] = [];
+let onTheWire = 0;
 const unknownPaths = new Map<string, number>();
 const sentByCredential = new Map<string, number>();
 
@@ -146,7 +160,22 @@ async function fakeFetch(input: string | URL | Request, init: RequestInit = {}):
     throw new Error(`pr-github-requests bench: refused a real request to ${url.href}`);
   }
   const headers = new Headers(init.headers as HeadersInit | undefined);
-  if (LATENCY_MS > 0) await new Promise((resolve) => setTimeout(resolve, LATENCY_MS));
+  init.signal?.throwIfAborted();
+  sendTimes.push(performance.now());
+  onTheWire += 1;
+  try {
+    if (fakeState.latencyMs > 0) {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(resolve, fakeState.latencyMs);
+        init.signal?.addEventListener("abort", () => {
+          clearTimeout(timer);
+          reject(init.signal?.reason ?? new Error("aborted"));
+        }, { once: true });
+      });
+    }
+  } finally {
+    onTheWire -= 1;
+  }
   const token = (headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "");
   sentByCredential.set(token, (sentByCredential.get(token) ?? 0) + 1);
   const rateHeaders = { "x-ratelimit-limit": "5000", "x-ratelimit-resource": url.pathname === "/graphql" ? "graphql" : "core", "x-ratelimit-reset": String(resetAtSec) };
@@ -186,6 +215,15 @@ const { createGithubService } = await import("../../../apps/desktop/src/main/ser
 const { createPrService } = await import("../../../apps/desktop/src/main/services/prs/prService");
 const accounting = await import("../../../apps/desktop/src/main/services/github/githubRequestAccounting");
 const { clearGithubCredentialHealth } = await import("../../../apps/desktop/src/main/services/github/githubCredentialHealth");
+// Present from ADE-311 on; an older tree runs without them (its "before").
+const callerScope = await import("../../../apps/desktop/src/main/services/runtime/callerScope").catch(() => null);
+const etagStore = await import("../../../apps/desktop/src/main/services/github/githubConditionalRequestStore").catch(() => null);
+/** Runs `work` as a client's call with `signal`, and/or as background work. */
+function asCaller<T>(options: { signal?: AbortSignal; background?: boolean }, work: () => T): T {
+  if (!callerScope) return work();
+  return callerScope.runInCallerScope({ signal: options.signal ?? null, background: () => options.background === true }, work);
+}
+let storeDirs = 0;
 
 class MemoryStore {
   values = new Map<string, string>([["github.token.v1", "fake-pat-token"]]);
@@ -210,8 +248,16 @@ fs.mkdirSync(projectRoot, { recursive: true });
 /** The `gh` CLI's token; scenario f switches it to another user. */
 let ghToken = "fake-gh-token";
 
-/** A brain: a fresh PR service over a fresh GitHub service (fresh ETag and read caches). */
-function startBrain() {
+/**
+ * A brain: a fresh PR service over a fresh GitHub service (fresh ETag and read
+ * caches). `restart`: the same machine starting its brain again, so what the
+ * brain keeps on disk (the ETag store) is still there; otherwise a new machine.
+ */
+function startBrain(options: { restart?: boolean } = {}) {
+  if (etagStore) {
+    if (!options.restart) etagStore.keepGithubConditionalRequestsIn(path.join(home, `etag-store-${storeDirs++}`));
+    etagStore.forgetGithubConditionalRequestMemory();
+  }
   const githubService = createGithubService({
     logger: quiet,
     projectRoot,
@@ -310,7 +356,7 @@ async function measure(work: () => Promise<unknown>): Promise<Count> {
 const results: Record<string, Count> = {};
 const notes: string[] = [];
 const openMs: number[] = [];
-const wanted = new Set((flag("--scenario") ?? "a,b,c,d,e,f").split(","));
+const wanted = new Set((flag("--scenario") ?? "a,b,c,d,e,f,g,h,i").split(","));
 const PR = OPEN_PR_NUMBERS[0]!;
 
 if (wanted.has("a")) {
@@ -373,7 +419,7 @@ if (wanted.has("e")) {
   await sleep(6_000);
   results["e0: same brain, open again 6 s later (warm)"] = await measure(() => openDetail(warm, PR));
   clearGithubCredentialHealth(); // a new process starts with no credential health either
-  const restarted = startBrain();
+  const restarted = startBrain({ restart: true });
   results["e1: after a brain restart, one open"] = await measure(() => openDetail(restarted, PR));
 }
 
@@ -406,6 +452,78 @@ if (wanted.has("f")) {
   if (f2.total !== 0) expectationFailures.push(`f2: ${f2.total} requests went through a cooling credential`);
 }
 
+/** Until nothing has been on the wire for `quietMs`. */
+async function untilGithubIdle(quietMs: number): Promise<void> {
+  for (;;) {
+    const last = sendTimes.at(-1) ?? 0;
+    if (onTheWire === 0 && performance.now() - last >= quietMs) return;
+    await sleep(100);
+  }
+}
+
+if (wanted.has("g")) {
+  clearGithubCredentialHealth();
+  const brain = startBrain();
+  fakeState.latencyMs = 600;
+  const controller = new AbortController();
+  let gaveUpAt = 0;
+  results["g: 8 PRs at once, caller gives up after 2 s"] = await measure(async () => {
+    const opens = asCaller({ signal: controller.signal }, () =>
+      Promise.allSettled(OPEN_PR_NUMBERS.slice(0, 8).map((n) => openDetail(brain, n))));
+    await sleep(2_000);
+    gaveUpAt = performance.now();
+    controller.abort(new Error("the caller gave up"));
+    await opens;
+    await untilGithubIdle(2_000);
+  });
+  notes.push(`g: ${sendTimes.filter((at) => at > gaveUpAt).length} requests sent after the caller gave up`);
+  fakeState.latencyMs = LATENCY_MS;
+}
+
+if (wanted.has("h")) {
+  clearGithubCredentialHealth();
+  startBrain();
+  const githubService = lastGithubService!;
+  // Names each credential's GitHub user, as the brain's status checks do.
+  await githubService.getStatus();
+  const paths = [
+    `/repos/${OWNER}/${NAME}/pulls/${PR}`,
+    `/repos/${OWNER}/${NAME}/pulls/${PR}/files`,
+    `/repos/${OWNER}/${NAME}/pulls/${PR}/commits`,
+    `/repos/${OWNER}/${NAME}/pulls/${PR}/reviews`,
+    `/repos/${OWNER}/${NAME}/issues/${PR}/comments`,
+    `/repos/${OWNER}/${NAME}/commits/head${PR}/check-runs`,
+  ];
+  results["h: 6 reads x 3 credentials of one user"] = await measure(async () => {
+    for (const credentialSource of ["environment", "gh", "pat"] as const) {
+      for (const p of paths) await githubService.apiRequest({ method: "GET", path: p, credentialSource });
+    }
+  });
+}
+
+if (wanted.has("i")) {
+  clearGithubCredentialHealth();
+  const brain = startBrain();
+  const sweepController = new AbortController();
+  let personMs = 0;
+  let sweepStartedAt = 0;
+  // The gate's waits do not hold a process open (a brain is held by its server).
+  const keepAlive = setInterval(() => {}, 1_000);
+  results["i: background sweep of 10 PRs, first 8 s"] = await measure(async () => {
+    sweepStartedAt = performance.now();
+    void asCaller({ signal: sweepController.signal, background: true }, () =>
+      Promise.allSettled(OPEN_PR_NUMBERS.slice(1, 11).map((n) => openDetail(brain, n))));
+    await sleep(1_000);
+    const started = performance.now();
+    await openDetail(brain, PR);
+    personMs = performance.now() - started;
+    await sleep(Math.max(0, 8_000 - (performance.now() - sweepStartedAt)));
+  });
+  sweepController.abort(new Error("bench over"));
+  clearInterval(keepAlive);
+  notes.push(`i: the person's open took ${Math.round(personMs)} ms during the sweep`);
+}
+
 if (process.argv.includes("--json")) {
   console.log(JSON.stringify({ latencyMs: LATENCY_MS, results, notes, unknownPaths: Object.fromEntries(unknownPaths) }, null, 2));
 } else {
@@ -423,9 +541,10 @@ if (process.argv.includes("--json")) {
   }
   if (unknownPaths.size) console.log("fake GitHub 404ed:", JSON.stringify(Object.fromEntries(unknownPaths)));
 }
+etagStore?.keepGithubConditionalRequestsIn(null);
 fs.rmSync(home, { recursive: true, force: true });
 const unexpected = Object.entries(results)
-  .filter(([name]) => !name.startsWith("d") && !name.startsWith("f"))
+  .filter(([name]) => !name.startsWith("d") && !name.startsWith("f") && !name.startsWith("g") && !name.startsWith("i"))
   .flatMap(([name, r]) => Object.entries(r.reads).filter(([, o]) => o.failed > 0).map(([read, o]) => `${name}: ${read} failed ${o.failed}x`))
   .concat(expectationFailures);
 if (unexpected.length > 0) {

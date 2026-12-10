@@ -56,6 +56,7 @@ import {
 } from "./GitHubTabCreateLaneDialog";
 import { useCreateLaneFromPrBranch } from "./useCreateLaneFromPrBranch";
 import { GitHubTabView } from "./GitHubTabView";
+import { useGithubRateLimitNotice } from "../shared/GithubRateLimitNotice";
 import { normalizeGitHubTabSort, type GitHubTabSort } from "./prBlockedSort";
 import { useGitHubTabListModel } from "./useGitHubTabListModel";
 import { useGitHubTabListFilters } from "./useGitHubTabListFilters";
@@ -118,6 +119,7 @@ export function GitHubTab({
   } = usePrsList();
   const projectRoot = useAppStore(selectActiveProjectRoot);
   const readerPinKey = readerPin?.key ?? null;
+  const rateLimitNotice = useGithubRateLimitNotice(readerPin, active);
   const readerPinRef = React.useRef(readerPin);
   readerPinRef.current = readerPin;
   const refreshLanes = useAppStore((s) => s.refreshLanes);
@@ -947,7 +949,8 @@ export function GitHubTab({
           syncing,
           syncedAt: snapshot?.syncedAt ?? null,
           onSync: () => { void handleSync(); },
-          error,
+          // A failed read names its own state; a quiet one served from saved says so too.
+          error: error ?? (rateLimitNotice ? { kind: "rate_limited", text: rateLimitNotice } : null),
           onConnectGitHub: () => navigate(settingsRouteFor("integrations.github")),
           searchRowAction,
         }}

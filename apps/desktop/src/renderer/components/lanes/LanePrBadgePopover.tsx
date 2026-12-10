@@ -18,6 +18,7 @@ import { GitHubStackBadge } from "../prs/shared/GitHubStackBadge";
 import { NO_CI_REASON } from "../../../shared/prChecksRollup";
 import { lanePrAggregateAttention, lanePrAttention, lanePrAttentionColor, pickPrimaryPr } from "../../lib/lanePrBadge";
 import { HoverCard } from "../ui/HoverCard";
+import { GithubRateLimitLine } from "../prs/shared/GithubRateLimitNotice";
 
 /** Caption beneath the state badge: "PR opened / merged / draft / closed". */
 function prStateCaption(state: LaneTabPrTag["state"]): string {
@@ -112,6 +113,7 @@ export function LanePrBadgePopover({
             <div className="px-3 pb-1 pt-2.5 text-[10px] font-semibold uppercase tracking-[0.1em]" style={{ color: COLORS.textMuted }}>
               Pull requests ({allPrs.length})
             </div>
+            <GithubRateLimitLine pin={null} />
             {allPrs.map((candidate) => (
               <div
                 key={candidate.id}
@@ -207,6 +209,7 @@ export function LanePrBadgePopover({
             color: COLORS.textSecondary,
           }}
         >
+          <GithubRateLimitLine pin={null} />
           {/* Header: state badge + #number + caption */}
           <span className="flex items-center gap-2 px-3 py-2.5">
             <InlinePrBadge

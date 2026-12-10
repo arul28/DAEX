@@ -5403,7 +5403,7 @@ declare global {
         signOutAccountApp?: () => Promise<GitHubAccountAppSignOutResult>;
         // Optional: an older remote runtime does not implement the budget read.
         // Callers must feature-detect and fall back to their own local backoff.
-        getRequestBudget?: (pin: OpenProjectBinding) => Promise<GitHubRequestBudget>;
+        getRequestBudget?: (pin?: OpenProjectBinding | null) => Promise<GitHubRequestBudget>;
         // Optional for the same reason: an older runtime lacks the star check.
         isRepoStarred?: (pin: OpenProjectBinding) => Promise<GitHubRepoStarState>;
         detectRepo: (pin: OpenProjectBinding) => Promise<{ owner: string; name: string } | null>;
