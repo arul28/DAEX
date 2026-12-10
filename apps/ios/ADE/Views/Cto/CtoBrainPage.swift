@@ -449,6 +449,7 @@ struct CtoBrainPage: View {
 
     // Refused, too, when the CTO moved home while it saved: the chat update
     // below then never goes to another home than the preference.
+    let homeAtPick = store.homeToken
     guard await store.updateIdentity(patch, announcesSaved: false) else { return }
     if store.isFixture {
       applyFixtureMainPick(option, previousMainId: previousMainId)
@@ -487,6 +488,12 @@ struct CtoBrainPage: View {
       await store.reloadIdentity()
       // A model change removes the chain, a move to its backup clears the return: read it again.
       await store.loadFallbackChain()
+      // A move while the chat switched: the new home never got this pick.
+      guard store.isStillHome(homeAtPick) else {
+        store.errorText = "The CTO moved to another home while this saved. Check its model there."
+        ADEHaptics.error()
+        return
+      }
       if fastRejected {
         store.errorText = "Saved the thinking level. Fast can't change while the CTO runs on a backup."
         ADEHaptics.error()

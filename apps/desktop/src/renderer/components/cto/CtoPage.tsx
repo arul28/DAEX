@@ -445,13 +445,21 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
 
   /* ── Callbacks ── */
 
-  /** The session as the home has it now, after a write; null when the CTO moved home meanwhile. */
+  /**
+   * The session as the home has it now, after a write; null when the CTO
+   * moved home meanwhile. Another write from this page while it read (a
+   * chain save during an account change) is newer: the answer is returned
+   * but not shown.
+   */
   const refreshSession = useCallback(async () => {
     if (!window.ade?.cto || !primaryLaneId || !ctoPin) return null;
     const key = sessionCacheKey;
+    const writeVersion = sessionWriteVersionRef.current;
     const next = await window.ade.cto.ensureSession({}, ctoPin);
+    if (!isCurrentCto(key)) return null;
+    if (sessionWriteVersionRef.current !== writeVersion) return next;
     return applyWrittenSession(key, next) ? next : null;
-  }, [applyWrittenSession, ctoPin, primaryLaneId, sessionCacheKey]);
+  }, [applyWrittenSession, ctoPin, isCurrentCto, primaryLaneId, sessionCacheKey]);
 
   /**
    * Settings owns model selection for the CTO.

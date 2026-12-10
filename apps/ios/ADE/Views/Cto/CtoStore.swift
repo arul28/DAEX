@@ -953,13 +953,32 @@ final class CtoStore: ObservableObject {
     generation == homeGeneration && home == sync?.ctoHomeMachineKey
   }
 
+  /// The CTO's home as this store and sync know it now, for a caller with
+  /// several writes to keep on one home (`isStillHome`).
+  struct HomeToken: Equatable {
+    fileprivate let generation: Int
+    fileprivate let home: String?
+  }
+
+  var homeToken: HomeToken { HomeToken(generation: homeGeneration, home: sync?.ctoHomeMachineKey) }
+
+  func isStillHome(_ token: HomeToken) -> Bool { stillHome(token.generation, token.home) }
+
+  /// Identity saves still waiting for the home, and whether any of them
+  /// overlapped: overlapping saves answer out of order, so the last one to
+  /// end reads the identity again instead of trusting a single answer.
+  private var identityWritesInFlight = 0
+  private var identityWritesOverlapped = false
+
   /// Writes one identity change on the CTO's home. The look and the name
   /// show at once; the host's answer replaces them. A refused save puts the
-  /// identity back as it was (unless a newer answer replaced it meanwhile).
+  /// identity back as it was. After overlapping saves, or an answer from a
+  /// home the CTO left, the page reads the identity its home holds now.
   /// `announcesSaved: false` leaves the "Saved" to a caller with more to write.
   @discardableResult
   func updateIdentity(_ patch: CtoIdentityPatch, announcesSaved: Bool = true) async -> Bool {
     let before = snapshot
+    if identityWritesInFlight > 0 { identityWritesOverlapped = true }
     if var identity = snapshot?.identity {
       if let avatar = patch.avatar { identity.avatar = avatar }
       if let name = patch.name { identity.name = name }
@@ -973,27 +992,34 @@ final class CtoStore: ObservableObject {
       if announcesSaved { savedTick += 1 }
       return true
     }
-    let generation = homeGeneration
-    let home = sync.ctoHomeMachineKey
+    let token = homeToken
+    identityWritesInFlight += 1
+    let saved: Bool
     do {
-      let saved = try await sync.updateCtoIdentity(patch: patch)
-      // The old home's answer is not the new home's identity, and the edit
-      // shown at once was saved only there.
-      guard stillHome(generation, home) else {
-        if snapshot == optimistic { snapshot = before }
+      let answer = try await sync.updateCtoIdentity(patch: patch)
+      if !isStillHome(token) {
+        // Saved only on the home the CTO left.
         errorText = "The CTO moved to another home while this saved. Check it there."
         ADEHaptics.error()
-        return false
+        saved = false
+      } else {
+        if !identityWritesOverlapped { snapshot = answer }
+        if announcesSaved { savedTick += 1 }
+        saved = true
       }
-      snapshot = saved
-      if announcesSaved { savedTick += 1 }
-      return true
     } catch {
-      if snapshot == optimistic, stillHome(generation, home) { snapshot = before }
+      if !identityWritesOverlapped, snapshot == optimistic, isStillHome(token) { snapshot = before }
       errorText = ctoShortError(error, fallback: "Couldn't save")
       ADEHaptics.error()
-      return false
+      saved = false
     }
+    identityWritesInFlight -= 1
+    if identityWritesInFlight == 0 {
+      let reread = identityWritesOverlapped || !isStillHome(token)
+      identityWritesOverlapped = false
+      if reread { await reloadIdentity() }
+    }
+    return saved
   }
 
   func reloadIdentity() async {
