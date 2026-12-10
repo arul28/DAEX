@@ -325,10 +325,12 @@ jobs:
             release-assets/mac/*.zip
             release-assets/mac/latest-mac.yml
           )
-          # Cross-platform standalone runtime. These are notarized or signed by
-          # the build-runtime-binaries jobs of this same run, which is what keeps
-          # them byte-identical to the copies bundled inside the desktop
-          # installers published beside them.
+          # Cross-platform standalone runtime. These are built and signed or
+          # notarized by the build-runtime-binaries jobs of this same run.
+          # macOS, Windows, and Linux .deb desktop installers no longer bundle
+          # Resources/runtime/ and fetch these published assets on demand
+          # (verified against SHA256SUMS) when bootstrapping a remote machine
+          # over SSH; only the Linux AppImage still bundles its host runtime.
           runtime_files=(
             release-assets/runtime/install.sh
             release-assets/runtime/daex-darwin-*

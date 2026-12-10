@@ -71,8 +71,6 @@ const registerIpc = fs.readFileSync(
   "utf8",
 );
 
-const remoteTargets = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "win32-x64"];
-
 function jobBlock(workflow, jobName, nextJobName) {
   const start = workflow.indexOf(`\n  ${jobName}:\n`);
   assert.notEqual(start, -1, `Expected active ${jobName} workflow job`);
@@ -81,21 +79,15 @@ function jobBlock(workflow, jobName, nextJobName) {
   return workflow.slice(start, end);
 }
 
-// The Windows package used to carry all five remote runtime sidecars, which is
-// most of why the installer reached 1716 MB. It now carries win32-x64 only; the
-// other targets stay published as standalone release assets.
-test("Windows package carries only the win32-x64 remote runtime sidecar", () => {
+// Windows installers no longer carry any `resources/runtime` sidecar: local
+// runs use `ADE.exe` (`ELECTRON_RUN_AS_NODE`) + `resources/ade-cli/cli.cjs`,
+// and remote SSH bootstrap downloads standalone release assets on demand.
+test("Windows package does not bundle any remote runtime sidecar", () => {
   const runtimeResources = [
     ...(pkg.build.extraResources ?? []),
     ...pkg.build.win.extraResources,
-  ].filter((entry) => entry.to === "runtime");
-  const runtimeFilter = runtimeResources.flatMap((entry) => entry.filter);
-  assert.deepEqual(runtimeFilter, ["ade-win32-x64.exe", "ade-win32-x64.native.tar.gz"]);
-  for (const target of remoteTargets.filter((entry) => entry !== "win32-x64")) {
-    assert.equal(runtimeFilter.some((entry) => entry.startsWith(`ade-${target}`)), false, target);
-  }
-  // A shared top-level runtime entry would reach every platform's bundle again.
-  assert.equal((pkg.build.extraResources ?? []).some((entry) => entry.to === "runtime"), false);
+  ].filter((entry) => entry.to === "runtime" || entry.from === "resources/runtime");
+  assert.deepEqual(runtimeResources, []);
 });
 
 test("electron-builder owns packaged update metadata and preserves the upstream default", () => {
@@ -116,13 +108,12 @@ test("electron-builder owns packaged update metadata and preserves the upstream 
   assert.match(registerIpc, /buildGithubReleaseUrl\(version, releaseRepository\)/);
 });
 
-test("local Windows test builds omit only cross-platform runtime sidecars", () => {
+test("local Windows test builds relax optional host helpers while still forbidding bundled runtime sidecars", () => {
   assert.match(pkg.scripts["dist:win:test"], /run-windows-test-build\.mjs/);
-  assert.match(windowsTestBuild, /ADE_RUNTIME_RESOURCES_ALLOW_HOST_ONLY: "1"/);
   assert.match(windowsTestBuild, /ADE_WINDOWS_TEST_BUILD: "1"/);
   assert.match(windowsTestBuild, /npm\.cmd.*"run", "dist:win"/s);
   assert.match(runtimeValidator, /const runtimeTargetSet = resolveRuntimeTargets\(\);/);
-  assert.match(winArtifactValidator, /Local test build: skipping the remote runtime sidecar assertion/);
+  assert.match(winArtifactValidator, /await assertNoBundledRemoteRuntime\(resourcesPath\);/);
   assert.match(whisperValidator, /Local Windows test build: transcribe-cli is not bundled/);
   assert.match(electronBuilderWrapper, /windowsHide: process\.platform === "win32"/);
   // `@opencode/cli`'s postinstall copies the native binary into its own bin/ on
@@ -645,13 +636,11 @@ test("Windows builds fresh on the release tag with no approved-proof promotion",
   // a v* tag builds, signs, validates and publishes Windows in-run.
   assert.doesNotMatch(windowsRelease, /inputs\.publish == false/);
   assert.match(windowsRelease, /runs-on: windows-latest/);
-  // It starts with verify and waits for this run's own win32-x64 runtime
-  // artifact before downloading it, instead of needing every runtime build.
+  // It starts with verify and does not download or bundle any runtime binary
+  // into apps/desktop/resources/runtime (standalone runtime proof assets under
+  // inputs.windows_proof are staged separately in runner.temp).
   assert.match(windowsRelease, /needs:\s*\n\s+- verify\n/);
-  assert.match(
-    windowsRelease,
-    /wait-for-run-artifact\.sh ade-runtime-win32-x64 "build-runtime-binaries \(win32-x64,"[\s\S]*name: ade-runtime-win32-x64/,
-  );
+  assert.doesNotMatch(windowsRelease, /path: apps\/desktop\/resources\/runtime/);
   assert.match(windowsRelease, /name: Upload validated Windows release artifacts/);
   assert.match(windowsRelease, /name: ade-win-release-\$\{\{ inputs\.release_tag \}\}/);
   // The published artifact carries the installer set only; standalone runtime

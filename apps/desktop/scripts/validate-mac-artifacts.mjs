@@ -6,13 +6,10 @@ import { fileURLToPath } from "node:url";
 import asar from "@electron/asar";
 import { parse as parseYaml } from "yaml";
 import packagedAdeCliResourcesModule from "./packaged-ade-cli-resources.cjs";
-import runtimeResourceTargets from "./runtime-resource-targets.cjs";
 import { RUNTIME_FETCHED_TOOL_EXPLANATION } from "./runtime-fetched-tool-packages.mjs";
 import { createPackagedTreeAssertions, findNodePtyAddon } from "./validate-packaged-tree.mjs";
 import { isAppleNetworkError, retryTransient } from "./release-retry.mjs";
 import { assertMachOArchitectures } from "./validate-macho-arch.mjs";
-
-const { RUNTIME_TARGETS, runtimeBinaryNameForTarget } = runtimeResourceTargets;
 
 // Every failure in this validator is prefixed "[release:mac]". The shared
 // packaged-tree assertions report through this, so their messages read exactly
@@ -139,44 +136,14 @@ async function assertExecutable(targetPath, description) {
   }
 }
 
-async function assertRemoteRuntimeBundle(resourcesPath, description, expectedArch) {
-  const runtimeRoot = path.join(resourcesPath, "runtime");
-  // A macOS bundle carries ONLY its own darwin sidecar; universal carries both
-  // darwin arches. Every other target -- including win32-x64, which used to ride
-  // along and cost ~500 MB of the update zip -- must be absent.
-  const requiredTargets =
-    expectedArch === "universal" ? ["darwin-arm64", "darwin-x64"] : [`darwin-${expectedArch}`];
-  const excludedTargets = RUNTIME_TARGETS.filter((target) => !requiredTargets.includes(target));
-  await assertPathExists(runtimeRoot, `remote runtime bundle directory for ${description}`);
-  for (const requiredTarget of requiredTargets) {
-    const binaryPath = path.join(runtimeRoot, `ade-${requiredTarget}`);
-    const nativeArchivePath = path.join(runtimeRoot, `ade-${requiredTarget}.native.tar.gz`);
-    await assertPathExists(binaryPath, `remote runtime binary ${requiredTarget} for ${description}`);
-    await assertExecutable(binaryPath, `remote runtime binary ${requiredTarget}`);
-    await assertPathExists(nativeArchivePath, `remote runtime native dependency archive ${requiredTarget} for ${description}`);
-    const { stdout } = await execFileAsync("tar", ["-tzf", nativeArchivePath]);
-    const archiveEntries = stdout.split(/\r?\n/);
-    if (!archiveEntries.some((entry) => entry.startsWith("./node_modules/"))) {
-      throw new Error(`[release:mac] Remote runtime native archive for ${requiredTarget} does not contain ./node_modules/: ${nativeArchivePath}`);
-    }
-    if (!archiveEntries.includes(`./vendor/crsqlite/${requiredTarget}/crsqlite.dylib`)) {
-      throw new Error(`[release:mac] Remote runtime native archive for ${requiredTarget} does not contain cr-sqlite: ${nativeArchivePath}`);
-    }
-  }
-  for (const target of excludedTargets) {
-    await assertPathMissing(path.join(runtimeRoot, runtimeBinaryNameForTarget(target)), `non-target remote runtime binary ${target} for ${description}`);
-    await assertPathMissing(path.join(runtimeRoot, `ade-${target}.native.tar.gz`), `non-target remote runtime native archive ${target} for ${description}`);
-  }
-  const runtimeEntries = await fs.readdir(runtimeRoot, { withFileTypes: true });
-  const stagingDirectories = runtimeEntries
-    .filter((entry) => entry.isDirectory() && (entry.name === ".sea" || entry.name.endsWith(".native")))
-    .map((entry) => entry.name)
-    .sort();
-  if (stagingDirectories.length > 0) {
-    throw new Error(
-      `[release:mac] Remote runtime bundle for ${description} contains staging directories: ${stagingDirectories.join(", ")}`
-    );
-  }
+// macOS desktop bundles never carry `Contents/Resources/runtime/`: local runs
+// use `DAEX Brain` + `Resources/ade-cli/cli.cjs`, and remote SSH bootstrap
+// downloads standalone release sidecars on demand via `remoteSidecarCache.ts`.
+async function assertNoBundledRemoteRuntime(resourcesPath, description) {
+  await assertPathMissing(
+    path.join(resourcesPath, "runtime"),
+    `bundled remote runtime directory for ${description}`,
+  );
 }
 
 /**
@@ -538,7 +505,7 @@ async function validatePackagedRuntime(appPath, description, expectedArch, optio
   await assertBundledMusicHost(resourcesPath, description);
   await assertNoRuntimeFetchedToolPayload(nodeModulesPath, description);
   await assertBundledCrsqliteRuntime(unpackedPath, unpackedPaths, description, expectedArch);
-  await assertRemoteRuntimeBundle(resourcesPath, description, expectedArch);
+  await assertNoBundledRemoteRuntime(resourcesPath, description);
   await validatePackageHygiene(appPath, description, expectedArch);
 
   // Named prebuild directories rather than "whatever is under prebuilds/": a

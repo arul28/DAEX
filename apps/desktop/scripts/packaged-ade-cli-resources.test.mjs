@@ -8,6 +8,7 @@ import packagedAdeCliResourcesModule from "./packaged-ade-cli-resources.cjs";
 const {
   missingRequiredPackagedAdeCliPayloadPaths,
   packagedAdeCliPayloadFiles,
+  readDesktopPackageJson,
 } = packagedAdeCliResourcesModule;
 
 function createTempRoot() {
@@ -71,4 +72,17 @@ test("reports every missing runtime-critical ADE CLI payload", () => {
       "install-path.cmd",
     ],
   );
+});
+
+test("desktop package.json ships all required ade-cli files without bundling resources/runtime", () => {
+  const pkg = readDesktopPackageJson();
+  const payload = packagedAdeCliPayloadFiles({ packageJson: pkg, allowMissingSources: true });
+  assert.deepEqual(missingRequiredPackagedAdeCliPayloadPaths(payload), []);
+  const runtimeEntries = [
+    ...(pkg.build?.extraResources ?? []),
+    ...(pkg.build?.mac?.extraResources ?? []),
+    ...(pkg.build?.win?.extraResources ?? []),
+    ...(pkg.build?.linux?.extraResources ?? []),
+  ].filter((entry) => entry?.to === "runtime" || entry?.from === "resources/runtime");
+  assert.deepEqual(runtimeEntries, []);
 });

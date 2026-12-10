@@ -12,6 +12,7 @@ const {
   artifactNamesForTarget,
   diffRuntimeArtifacts,
   formatRuntimeArtifactDiff,
+  isRuntimeBinaryName,
 } = require("./runtime-resource-targets.cjs");
 const { createBrainCopy } = require("./mac-brain-copy.cjs");
 const { applyMacIconComposerIcon } = require("./mac-icon-composer.cjs");
@@ -230,45 +231,65 @@ function removeIfPresent(rootPath, relativePath) {
   return true;
 }
 
-// The remote-runtime sidecar set a packaged app is allowed to carry. macOS
-// per-arch builds carry only their own darwin sidecar; a universal build carries
-// both darwin arches; Windows carries only win32-x64. Everything else is
-// foreign-platform payload -- carrying all of it is what pushed the v1.2.52
-// macOS update zip to 1054 MB, past the 1 GB Squirrel.Mac CFData cliff.
-function packagedRuntimeTargetsForContext(context, platform) {
-  if (platform === "win32") return ["win32-x64"];
-  if (platform === "linux") return [linuxCrsqliteTargetForContext(context)];
-  if (platform !== "darwin") return [];
-  const appOutDir = String(context?.appOutDir || "");
-  if (/mac-universal/.test(appOutDir) || context?.arch === 4) return ["darwin-arm64", "darwin-x64"];
-  return [/arm64/.test(appOutDir) || context?.arch === 3 ? "darwin-arm64" : "darwin-x64"];
+// Only Linux AppImage bundles a local standalone runtime sidecar
+// (`appImageRuntime.ts` materializes it to `~/.ade/bin/ade` because the
+// AppImage mount path is temporary). macOS, Windows, and Linux `.deb` run
+// from their fixed install locations (`DAEX Brain` + `Resources/ade-cli/cli.cjs`)
+// and download remote-SSH runtime sidecars on demand via `remoteSidecarCache.ts`.
+function packagedRuntimeTargetsForContext(context, platform, env = process.env) {
+  if (platform === "linux" && env.ADE_LINUX_APPIMAGE_BUILD === "1") {
+    return [linuxCrsqliteTargetForContext(context)];
+  }
+  return [];
 }
 
-// electron-builder's extraResources filter resolves `${arch}` to "universal" on
-// a universal build, so neither darwin sidecar is copied. Stage both here from
-// the same source directory the filter reads.
-function stageMissingUniversalDarwinSidecars(runtimeDir, targets) {
-  if (targets.length < 2) return;
-  const sourceDir = path.join(appDir, "resources", "runtime");
+// Linux AppImage and `.deb` share `build.linux.extraResources`, so the runtime
+// sidecar is excluded from `package.json` (keeping `.deb` lean) and staged here
+// only during the AppImage build pass (`ADE_LINUX_APPIMAGE_BUILD=1`).
+function stageAppImageLinuxSidecars(runtimeDir, targets, sourceDir = path.join(appDir, "resources", "runtime")) {
+  if (targets.length === 0) return;
   for (const name of targets.flatMap((target) => artifactNamesForTarget(target))) {
     const destinationPath = path.join(runtimeDir, name);
     if (fs.existsSync(destinationPath)) continue;
     const sourcePath = path.join(sourceDir, name);
-    requireFile(sourcePath, `staged universal runtime sidecar ${name}`);
+    requireFile(sourcePath, `staged Linux AppImage runtime sidecar ${name}`);
     fs.mkdirSync(runtimeDir, { recursive: true });
     fs.copyFileSync(sourcePath, destinationPath);
-    console.log(`[afterPack] Staged universal runtime sidecar: ${name}`);
+    if (isRuntimeBinaryName(name)) {
+      fs.chmodSync(destinationPath, 0o755);
+    }
+    console.log(`[afterPack] Staged Linux AppImage runtime sidecar: ${name}`);
   }
 }
 
-// Hard gate rather than a prune: the extraResources filter is already scoped per
-// platform and arch, so anything unexpected here means that scoping regressed
-// and the build must fail instead of quietly shipping the extra payload.
-function assertPackagedRuntimeTargets(resourcesRoot, context, platform) {
-  const targets = packagedRuntimeTargetsForContext(context, platform);
-  if (targets.length === 0) return;
+// Hard gate rather than a prune: macOS, Windows, and Linux `.deb` must never
+// ship `Resources/runtime/`, while Linux AppImage must ship exactly its own
+// arch's standalone runtime sidecar.
+function assertPackagedRuntimeTargets(
+  resourcesRoot,
+  context,
+  platform,
+  options = {},
+) {
+  const env = options.env ?? process.env;
+  const sourceDir = options.sourceDir ?? path.join(appDir, "resources", "runtime");
+  const targets = packagedRuntimeTargetsForContext(context, platform, env);
   const runtimeDir = path.join(resourcesRoot, "runtime");
-  stageMissingUniversalDarwinSidecars(runtimeDir, targets);
+  if (targets.length === 0) {
+    if (fs.existsSync(runtimeDir)) {
+      const diff = diffRuntimeArtifacts(runtimeDir, []);
+      if (diff.unexpected.length > 0) {
+        throw new Error(`[afterPack] ${formatRuntimeArtifactDiff(runtimeDir, [], diff)}`);
+      }
+      throw new Error(
+        `[afterPack] Packaged ${platform} bundle must not include Resources/runtime (${runtimeDir}); `
+        + "only Linux AppImage bundles a standalone runtime sidecar.",
+      );
+    }
+    console.log(`[afterPack] Verified ${platform} bundle ships no Resources/runtime sidecar`);
+    return;
+  }
+  stageAppImageLinuxSidecars(runtimeDir, targets, sourceDir);
   const diff = diffRuntimeArtifacts(runtimeDir, targets);
   if (diff.missing.length > 0 || diff.unexpected.length > 0) {
     throw new Error(`[afterPack] ${formatRuntimeArtifactDiff(runtimeDir, targets, diff)}`);
@@ -483,9 +504,9 @@ const DARWIN_PER_ARCH_PACKAGES = [
 
 function pruneForeignDarwinArchPackages(runtimeRoot, context, platform) {
   if (platform !== "darwin") return;
-  const targets = packagedRuntimeTargetsForContext(context, platform);
-  if (targets.length !== 1) return;
-  const foreignArch = targets[0] === "darwin-arm64" ? "x64" : "arm64";
+  const packageArch = darwinPackageArchForContext(context);
+  if (!packageArch) return;
+  const foreignArch = packageArch === "darwin-arm64" ? "x64" : "arm64";
   for (const [scope, prefix] of DARWIN_PER_ARCH_PACKAGES) {
     const relativePath = path.join("node_modules", scope, `${prefix}${foreignArch}`);
     if (removeIfPresent(runtimeRoot, relativePath)) {
@@ -634,3 +655,5 @@ module.exports = async function afterPack(context) {
 // app.asar) cannot be reproduced by planting a directory in the unpacked tree,
 // so it needs to be reachable without running electron-builder.
 module.exports.assertNoRuntimeFetchedToolPackages = assertNoRuntimeFetchedToolPackages;
+module.exports.assertPackagedRuntimeTargets = assertPackagedRuntimeTargets;
+module.exports.packagedRuntimeTargetsForContext = packagedRuntimeTargetsForContext;

@@ -185,13 +185,10 @@ jobs:
           fi
 
   build-mac-release:
-    # Unlike build-win-release, this job does not start early and wait for its
-    # runtime artifact: macOS runners have a small account-wide concurrency
-    # limit, and a job holding one while it waits starved the macOS runtime
-    # builds it was waiting for (dry run on 2026-10-12 lost 8 minutes to it).
+    # macOS desktop installers do not bundle `Resources/runtime/`, so this job
+    # does not wait on `build-runtime-binaries`.
     needs:
       - verify
-      - build-runtime-binaries
     # One job per arch, in parallel, both on Apple Silicon. Each job signs,
     # notarizes and staples its own app; the per-arch updater manifests are
     # merged by the publish-release job in release-publish.yml.
@@ -212,11 +209,6 @@ jobs:
     concurrency:
       group: release-${{ inputs.release_tag }}-mac-${{ matrix.arch }}
       cancel-in-progress: true
-    # Job-scoped so every packaging step -- materialize, the pre-build gate, and
-    # the validators inside dist:mac:*:signed -- agrees on the single runtime
-    # target this job may bundle.
-    env:
-      ADE_RUNTIME_TARGET: darwin-${{ matrix.arch }}
     steps:
       # One commit is enough: nothing in this job reads git history. The
       # release notes step fetches main on its own, and the verify job, which
@@ -283,24 +275,6 @@ jobs:
           key: ${{ steps.cache-keys.outputs.native-helpers }}
           paths: ${{ steps.cache-keys.outputs.native-helper-paths }}
           flag: ADE_NATIVE_HELPERS_CACHED
-
-      # Only this job's own target. Downloading every ade-runtime-* artifact is
-      # what let foreign-platform payloads into the bundle in the first place.
-      - name: Download ADE runtime binaries
-        uses: actions/download-artifact@v4
-        with:
-          name: ade-runtime-darwin-${{ matrix.arch }}
-          path: apps/desktop/resources/runtime
-
-      - name: Materialize ADE runtime resources
-        env:
-          ADE_RUNTIME_ARTIFACTS_DIR: ${{ github.workspace }}/apps/desktop/resources/runtime
-        run: cd apps/desktop && npm run materialize:runtime-resources
-
-      # Seconds, not minutes: fail here rather than after a ~20 minute build if
-      # resources/runtime holds anything but this job's target.
-      - name: Gate runtime resources to darwin-${{ matrix.arch }}
-        run: cd apps/desktop && npm run assert:runtime-target
 
       - name: Stamp release version
         env:
@@ -425,10 +399,6 @@ jobs:
 
       - name: Build signed ${{ matrix.arch }} macOS release
         env:
-          # These archives were signed and notarized by their native
-          # build-runtime-binaries matrix jobs. Verify them here instead of
-          # re-signing and re-timestamping foreign-arch payloads.
-          ADE_RUNTIME_ARCHIVES_PRE_SIGNED: "1"
           CSC_LINK: ${{ secrets.CSC_LINK }}
           CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
@@ -667,17 +637,15 @@ jobs:
     # windows_proof input additionally builds Windows while the publication gate
     # is still off, so clean-host evidence can be collected deliberately.
     if: ${{ vars.ADE_WINDOWS_PUBLIC_RELEASE_ENABLED == '1' || inputs.windows_proof }}
-    # Waits for its own runtime artifact instead; see build-mac-release.
+    # Windows desktop installers do not bundle `resources/runtime/`; standalone
+    # runtime proof assets (when `inputs.windows_proof` is set) are downloaded
+    # into runner.temp outside the desktop tree.
     needs:
       - verify
     runs-on: windows-latest
     concurrency:
       group: release-${{ inputs.release_tag }}-win-x64
       cancel-in-progress: true
-    # Same job-scoped pin as build-mac-release: the Windows bundle may carry the
-    # win32-x64 runtime and nothing else.
-    env:
-      ADE_RUNTIME_TARGET: win32-x64
     steps:
       # One commit; see build-mac-release.
       - uses: actions/checkout@v4
@@ -740,27 +708,6 @@ jobs:
         with:
           key: ${{ steps.cache-keys.outputs.transcribe-win32 }}
           paths: apps/desktop/resources/whisper/transcribe-cli.exe
-
-      - name: Wait for the win32-x64 runtime binary
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: scripts/wait-for-run-artifact.sh ade-runtime-win32-x64 "build-runtime-binaries (win32-x64,"
-
-      # Only this job's own target; see the equivalent step in build-mac-release.
-      - name: Download ADE runtime binaries
-        uses: actions/download-artifact@v4
-        with:
-          name: ade-runtime-win32-x64
-          path: apps/desktop/resources/runtime
-
-      - name: Materialize ADE runtime resources
-        env:
-          ADE_RUNTIME_ARTIFACTS_DIR: ${{ github.workspace }}\apps\desktop\resources\runtime
-        run: cd apps/desktop && npm run materialize:runtime-resources
-
-      - name: Gate runtime resources to win32-x64
-        run: cd apps/desktop && npm run assert:runtime-target
 
       # Clean-host evidence still covers every published standalone runtime, so
       # the full artifact set is staged OUTSIDE resources/runtime, where it
@@ -1414,10 +1361,10 @@ jobs:
     # ade-cli-dist artifact), not from a second CLI install and build here.
     # It is also the one run of the darwin-x64 runtime on x64 hardware, since
     # build-runtime-binaries builds that runtime on Apple Silicon.
-    needs: build-mac-release
+    needs:
+      - build-mac-release
+      - build-runtime-binaries
     runs-on: macos-15-intel
-    env:
-      ADE_RUNTIME_TARGET: darwin-x64
     steps:
       - uses: actions/checkout@v4
         with:
@@ -1470,6 +1417,14 @@ jobs:
           name: ade-mac-release-${{ inputs.release_tag }}-x64
           path: apps/desktop/release
 
+      # Standalone darwin-x64 runtime built by build-runtime-binaries; macOS
+      # desktop bundles no longer carry Contents/Resources/runtime/.
+      - name: Download the standalone darwin-x64 runtime artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ade-runtime-darwin-x64
+          path: ${{ runner.temp }}/ade-runtime-darwin-x64
+
       - name: Unpack the x64 app from its updater zip
         run: |
           set -euo pipefail
@@ -1484,15 +1439,15 @@ jobs:
       # folder, and the last step reports all three.
       # - The last stable release makes a project database; this build's own
       #   brain must open it (T3 #25928, #25840). See the script header.
-      # - The app's darwin-x64 runtime sidecar, the same binary and native
-      #   archive the standalone install gets: its version, and cr-sqlite
-      #   loaded by an x64 Node.
+      # - The standalone darwin-x64 runtime artifact published alongside this
+      #   release: its version, and cr-sqlite loaded by an x64 Node.
       - name: Start the old-database and runtime checks
         env:
           GH_TOKEN: ${{ github.token }}
           DO_NOT_TRACK: "1"
         run: |
           app="apps/desktop/release/mac/ADE.app"
+          standalone_runtime_dir="${{ runner.temp }}/ade-runtime-darwin-x64"
           expected="$(sed -n 's/^version: *//p' apps/desktop/release/latest-mac.yml | tr -d "'\"")"
           # Detached so they outlive this step; the last step waits for them.
           # set +e: the step shell's -e would end the subshell before it
@@ -1502,14 +1457,15 @@ jobs:
           # shellcheck disable=SC2016 # $1 and $2 expand in the child shell.
           (set +e; nohup bash -c '
             set -euo pipefail
-            runtime="$1/Contents/Resources/runtime/ade-darwin-x64"
+            runtime="$1/ade-darwin-x64"
+            chmod +x "$runtime"
             actual="$("$runtime" --version)"
             actual="${actual#daex }"
             actual="${actual#ade }"
             echo "darwin-x64 runtime reports $actual; the release is $2"
             [ "$actual" = "$2" ]
             node apps/ade-cli/scripts/probe-runtime-crsqlite.mjs --archive "$runtime.native.tar.gz" --target darwin-x64
-          ' _ "$app" "$expected" > "$RUNNER_TEMP/runtime.log" 2>&1 < /dev/null
+          ' _ "$standalone_runtime_dir" "$expected" > "$RUNNER_TEMP/runtime.log" 2>&1 < /dev/null
             echo $? > "$RUNNER_TEMP/runtime.exit") &
 
       - name: Finish installing validator and smoke dependencies

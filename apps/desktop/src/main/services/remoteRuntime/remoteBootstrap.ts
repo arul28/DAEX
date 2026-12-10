@@ -37,6 +37,7 @@ import {
   type RemoteConnectIntent,
 } from "./remoteBrainStart";
 import { markExpected } from "../../../shared/expectedError";
+import { captureError } from "../../../shared/sentry/capture";
 import { RUNTIME_SERVICE_START_WAIT_MS } from "../../../../../ade-cli/src/serviceManager/runtimeServiceBudgets";
 import { connectSshWithRoute, execSsh, execSshWithInput, openSshRuntimeTransport, type ConnectedSshRoute, type OpenSshResolvedConfig } from "./sshTransport";
 import { routeKey } from "./routeUtils";
@@ -615,7 +616,7 @@ function shellQuote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
-function bundledRuntimePath(resourcesPath: string, archLabel: string): string | null {
+export function bundledRuntimePath(resourcesPath: string, archLabel: string): string | null {
   const binaryName = bundledRuntimeBinaryFileName(archLabel);
   const candidates = [
     path.join(resourcesPath, "runtime", binaryName),
@@ -631,7 +632,7 @@ function bundledRuntimePath(resourcesPath: string, archLabel: string): string | 
   }) ?? null;
 }
 
-function bundledNativeDepsPath(resourcesPath: string, archLabel: string): string | null {
+export function bundledNativeDepsPath(resourcesPath: string, archLabel: string): string | null {
   const archiveName = bundledRuntimeNativeArchiveFileName(archLabel);
   const candidates = [
     path.join(resourcesPath, "runtime", archiveName),
@@ -650,11 +651,13 @@ function bundledNativeDepsPath(resourcesPath: string, archLabel: string): string
 /**
  * The runtime binary + native dependency archive to install on the remote.
  *
- * Desktop bundles carry only their own build's sidecar, so provisioning a
- * machine of a different platform/arch falls back to this release's published
- * assets (verified against its SHA256SUMS, cached per version). A remote that
- * already runs a usable ADE never blocks on that fetch; a first-time
- * provisioning that cannot get bytes does.
+ * macOS, Windows, and Linux `.deb` desktop installers no longer bundle
+ * `Resources/runtime/` (only Linux AppImage bundles its host runtime, and local
+ * dev builds may stage `resources/runtime/`). When no bundled runtime is
+ * present, remote SSH setup seamlessly fetches this release's published assets
+ * (verified against its SHA256SUMS, cached per version). A remote that already
+ * runs a usable runtime never blocks on that fetch; a first-time provisioning
+ * that cannot reach the release surfaces a clear offline error.
  */
 export async function resolveBootstrapRuntimeSidecars(args: {
   resourcesPath: string;
@@ -683,12 +686,37 @@ export async function resolveBootstrapRuntimeSidecars(args: {
     return { binaryPath: resolved.binaryPath, nativeDepsPath: resolved.nativeDepsPath };
   } catch (error) {
     const fetchError = error instanceof RemoteSidecarFetchError ? error : null;
+    if (!fetchError) {
+      const code = error && typeof error === "object" && typeof (error as { code?: unknown }).code === "string"
+        ? String((error as { code: string }).code).toUpperCase()
+        : "UNKNOWN";
+      const scrubbed = new Error(`remote_runtime.sidecar_resolve_unexpected (${code})`);
+      if (error instanceof Error && error.stack) scrubbed.stack = error.stack;
+      captureError(scrubbed, {
+        tags: { area: "remote_runtime", stage: "sidecar_resolve", arch: args.archLabel, error_code: code },
+        extra: { appVersion: args.appVersion },
+        fingerprint: ["remote_runtime", "sidecar_resolve_unexpected", code],
+        level: "error",
+        handled: false,
+      });
+      throw error;
+    }
     // Checksum failures are never survivable: refuse rather than install bytes
     // that do not match what the release published.
-    const survivable = fetchError !== null
-      && fetchError.kind !== "checksum"
-      && (fetchError.kind === "unavailable" || Boolean(args.remoteRuntimeVersion));
-    if (!survivable) throw error;
+    if (fetchError.kind === "checksum") {
+      captureError(new Error(`remote_runtime.sidecar_checksum_mismatch (${args.archLabel})`), {
+        tags: { area: "remote_runtime", stage: "sidecar_checksum", arch: args.archLabel },
+        extra: { appVersion: args.appVersion },
+        fingerprint: ["remote_runtime", "sidecar_checksum_mismatch"],
+        level: "error",
+        handled: false,
+      });
+      throw fetchError;
+    }
+    const survivable = fetchError.kind === "unavailable" || Boolean(args.remoteRuntimeVersion);
+    if (!survivable) {
+      throw markExpected(fetchError, "network");
+    }
     console.warn("remote_runtime.sidecar_fetch_failed", {
       arch: args.archLabel,
       appVersion: args.appVersion,
@@ -700,7 +728,7 @@ export async function resolveBootstrapRuntimeSidecars(args: {
   }
 }
 
-function bundledPtyHostWorkerPath(resourcesPath: string, localBinaryPath: string | null): string | null {
+export function bundledPtyHostWorkerPath(resourcesPath: string, localBinaryPath: string | null): string | null {
   const candidates = [
     path.join(resourcesPath, "ade-cli", "ptyHostWorker.cjs"),
     path.join(resourcesPath, "app.asar.unpacked", "ade-cli", "ptyHostWorker.cjs"),
@@ -727,12 +755,11 @@ function bundledPtyHostWorkerPath(resourcesPath: string, localBinaryPath: string
 
 /**
  * A native macOS helper this app ships (`ade-desktop-driver`, `ade-media`,
- * `ade-sim-helper`),
- * from the same resources directory as the runtime binary it uploads
- * (`<resources>/runtime/<binary>` beside `<resources>/native/<name>`). Both are
- * universal macOS binaries, so one file serves an arm64 or x64 Mac.
+ * `ade-sim-helper`), resolved directly from `<resources>/native/<name>` (and,
+ * when a local dev runtime binary is staged, beside its parent directory).
+ * All three are universal macOS binaries, so one file serves arm64 or x64.
  */
-function bundledNativeHelperPath(resourcesPath: string, localBinaryPath: string | null, name: string): string | null {
+export function bundledNativeHelperPath(resourcesPath: string, localBinaryPath: string | null, name: string): string | null {
   const candidates = [path.join(resourcesPath, "native", name)];
   if (localBinaryPath) {
     candidates.push(path.join(path.dirname(path.dirname(localBinaryPath)), "native", name));
@@ -746,7 +773,7 @@ function bundledNativeHelperPath(resourcesPath: string, localBinaryPath: string 
   }) ?? null;
 }
 
-function bundledAgentSkillsPath(resourcesPath: string, localBinaryPath: string | null): string | null {
+export function bundledAgentSkillsPath(resourcesPath: string, localBinaryPath: string | null): string | null {
   const candidates = [
     path.join(resourcesPath, "agent-skills"),
     path.join(resourcesPath, "app.asar.unpacked", "agent-skills"),

@@ -12,7 +12,11 @@ import {
 } from "./runtime-fetched-tool-packages.mjs";
 
 const require = createRequire(import.meta.url);
-const { assertNoRuntimeFetchedToolPackages } = require("./after-pack-runtime-fixes.cjs");
+const {
+  assertNoRuntimeFetchedToolPackages,
+  assertPackagedRuntimeTargets,
+  packagedRuntimeTargetsForContext,
+} = require("./after-pack-runtime-fixes.cjs");
 
 function makeResources(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-afterpack-gate-"));
@@ -65,7 +69,7 @@ test("a native tool package left in the unpacked tree fails the build", async (t
   assert.throws(
     () => run(resourcesRoot, runtimeRoot),
     (error) => {
-      assert.match(error.message, /@openai\/codex-darwin-arm64/);
+      assert.match(error.message.replaceAll("\\", "/"), /@openai\/codex-darwin-arm64/);
       assert.match(error.message, /fetched into the machine tools cache at runtime/);
       return true;
     },
@@ -107,7 +111,7 @@ test("the gate scans per-arch sidecars a universal build leaves behind", async (
   assert.throws(
     () => run(resourcesRoot, runtimeRoot),
     (error) => {
-      assert.match(error.message, /app-x64\.asar\.unpacked.*@opencode\/cli-darwin-x64/s);
+      assert.match(error.message.replaceAll("\\", "/"), /app-x64\.asar\.unpacked.*@opencode\/cli-darwin-x64/s);
       return true;
     },
   );
@@ -155,4 +159,53 @@ test("build.files drops exactly the native tool packages and nothing else", () =
   ]) {
     assert.equal(ships(relativePath), true, `${relativePath} must keep shipping`);
   }
+});
+
+test("afterPack rejects Resources/runtime on macOS, Windows, and Linux deb while staging it for Linux AppImage", (t) => {
+  assert.deepEqual(packagedRuntimeTargetsForContext({ appOutDir: "/out/mac-arm64" }, "darwin", {}), []);
+  assert.deepEqual(packagedRuntimeTargetsForContext({ appOutDir: "/out/win-unpacked" }, "win32", {}), []);
+  assert.deepEqual(
+    packagedRuntimeTargetsForContext({ appOutDir: "/out/linux-unpacked" }, "linux", { ADE_LINUX_APPIMAGE_BUILD: "0" }),
+    [],
+  );
+  assert.deepEqual(
+    packagedRuntimeTargetsForContext({ appOutDir: "/out/linux-unpacked" }, "linux", { ADE_LINUX_APPIMAGE_BUILD: "1" }),
+    ["linux-x64"],
+  );
+  assert.deepEqual(
+    packagedRuntimeTargetsForContext({ appOutDir: "/out/linux-arm64-unpacked" }, "linux", { ADE_LINUX_APPIMAGE_BUILD: "1" }),
+    ["linux-arm64"],
+  );
+
+  // macOS, Windows, and Linux .deb pass without Resources/runtime and fail if any runtime payload sneaks in.
+  for (const [platform, appOutDir, env] of [
+    ["darwin", "/out/mac-arm64", {}],
+    ["win32", "/out/win-unpacked", {}],
+    ["linux", "/out/linux-unpacked", { ADE_LINUX_APPIMAGE_BUILD: "0" }],
+  ]) {
+    const { resourcesRoot } = makeResources(t);
+    assert.doesNotThrow(() => assertPackagedRuntimeTargets(resourcesRoot, { appOutDir }, platform, { env }));
+
+    fs.mkdirSync(path.join(resourcesRoot, "runtime"), { recursive: true });
+    fs.writeFileSync(path.join(resourcesRoot, "runtime", "ade-darwin-arm64"), "leak");
+    assert.throws(
+      () => assertPackagedRuntimeTargets(resourcesRoot, { appOutDir }, platform, { env }),
+      /Unexpected: ade-darwin-arm64/,
+    );
+  }
+
+  // Linux AppImage stages its host runtime sidecar from sourceDir and passes.
+  const { root, resourcesRoot } = makeResources(t);
+  const sourceDir = path.join(root, "staged-runtime");
+  fs.mkdirSync(sourceDir, { recursive: true });
+  fs.writeFileSync(path.join(sourceDir, "ade-linux-x64"), "elf-binary");
+  fs.writeFileSync(path.join(sourceDir, "ade-linux-x64.native.tar.gz"), "tarball");
+  assert.doesNotThrow(() => assertPackagedRuntimeTargets(
+    resourcesRoot,
+    { appOutDir: "/out/linux-unpacked" },
+    "linux",
+    { env: { ADE_LINUX_APPIMAGE_BUILD: "1" }, sourceDir },
+  ));
+  assert.equal(fs.readFileSync(path.join(resourcesRoot, "runtime", "ade-linux-x64"), "utf8"), "elf-binary");
+  assert.equal(fs.readFileSync(path.join(resourcesRoot, "runtime", "ade-linux-x64.native.tar.gz"), "utf8"), "tarball");
 });
