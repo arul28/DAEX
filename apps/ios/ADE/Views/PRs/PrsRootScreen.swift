@@ -337,8 +337,9 @@ struct PRsTabView: View, Equatable {
       guard prNavigationRequestKey != nil else { return }
       await handleRequestedPrNavigation()
     }
-    .task(id: isLive ? syncService.activeProjectId : nil) {
-      guard isLive else {
+    // Only while the list itself is showing: a pushed PR reads its own.
+    .task(id: isLive && path.isEmpty ? syncService.activeProjectId : nil) {
+      guard isLive, path.isEmpty else {
         githubRateLimitNotice = nil
         return
       }

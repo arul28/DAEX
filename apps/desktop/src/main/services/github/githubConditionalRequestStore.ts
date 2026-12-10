@@ -69,30 +69,41 @@ function openStore(dir: string, logger: Logger | null): ConditionalRequestStore 
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     const { DatabaseSync } = loadNodeSqlite();
     const opened = new DatabaseSync(file);
-    opened.exec("pragma busy_timeout = 2000");
-    opened.exec("pragma journal_mode = wal");
-    opened.exec("pragma synchronous = normal");
-    opened.exec(`
-      create table if not exists github_conditional_requests (
-        key text primary key,
-        resource text not null,
-        etag text not null,
-        link_header text,
-        body text not null,
-        bytes integer not null,
-        used_at integer not null
-      ) without rowid;
-      create index if not exists idx_github_conditional_requests_used_at
-        on github_conditional_requests(used_at);
-      create index if not exists idx_github_conditional_requests_resource
-        on github_conditional_requests(resource, used_at);
-    `);
+    try {
+      opened.exec("pragma busy_timeout = 2000");
+      opened.exec("pragma journal_mode = wal");
+      opened.exec("pragma synchronous = normal");
+      opened.exec(`
+        create table if not exists github_conditional_requests (
+          key text primary key,
+          resource text not null,
+          etag text not null,
+          link_header text,
+          body text not null,
+          bytes integer not null,
+          used_at integer not null
+        ) without rowid;
+        create index if not exists idx_github_conditional_requests_used_at
+          on github_conditional_requests(used_at);
+        create index if not exists idx_github_conditional_requests_resource
+          on github_conditional_requests(resource, used_at);
+      `);
+    } catch (error) {
+      // Closed first: on Windows an open file cannot be deleted and recreated.
+      try {
+        opened.close();
+      } catch {
+        // Failing already; the caller reports it.
+      }
+      throw error;
+    }
     return opened;
   };
+  const warn = (event: string, error: unknown): void => {
+    logger?.warn(event, { error: error instanceof Error ? error.message : String(error) });
+  };
   const unavailable = (error: unknown): null => {
-    logger?.warn("github.conditional_request_store_unavailable", {
-      error: error instanceof Error ? error.message : String(error),
-    });
+    warn("github.conditional_request_store_unavailable", error);
     return null;
   };
   try {
@@ -101,9 +112,7 @@ function openStore(dir: string, logger: Logger | null): ConditionalRequestStore 
     // Locked, busy, or no permission: leave the file alone and keep memory.
     if (!isDamagedDatabase(error)) return unavailable(error);
     // A damaged file is only a cache: start it again once.
-    logger?.warn("github.conditional_request_store_recreated", {
-      error: error instanceof Error ? error.message : String(error),
-    });
+    warn("github.conditional_request_store_recreated", error);
     try {
       for (const suffix of ["", "-wal", "-shm"]) fs.rmSync(`${file}${suffix}`, { force: true });
       db = open();

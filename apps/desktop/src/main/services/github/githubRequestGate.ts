@@ -166,7 +166,7 @@ function isGithubRead(input: string | URL, init: RequestInit): boolean {
   if (!pathname.endsWith("/graphql") || typeof init.body !== "string") return false;
   try {
     const query = (JSON.parse(init.body) as { query?: unknown }).query;
-    return typeof query === "string" && !/^\s*mutation/.test(query);
+    return typeof query === "string" && !/^\s*mutation\b/.test(query);
   } catch {
     return false;
   }
