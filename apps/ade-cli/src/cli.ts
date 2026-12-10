@@ -38670,9 +38670,12 @@ async function runServe(
     });
     const freshnessMonitor = createBrainFreshnessMonitor({
       filePath: preparedServiceCommand.filePath,
+      // Compare matching file-byte hash identities (never a Brain layer ID
+      // against computeRuntimeBuildHashAsync(filePath), which would trigger
+      // spurious restarts after timestamp-only file changes).
       runningHash:
-        process.env.ADE_RUNTIME_BUILD_HASH?.trim()
-        || preparedServiceCommand.buildHash,
+        computeRuntimeBuildHash(preparedServiceCommand.filePath)
+        ?? preparedServiceCommand.buildHash,
       isIdle: isBrainIdle,
       logger: {
         warn: (event, fields) =>

@@ -51,6 +51,19 @@ export type RunEntryOptions = {
   onEvent?: LayerEventSink;
   /** Number of entry compile/startup failures before quarantining the layer (defaults to 2). */
   strikeThreshold?: number;
+  /**
+   * Pin execution to a specific parent layer ID (used by `layer-exec.cjs` for
+   * forked workers so a worker stays bound to its parent process's release
+   * instead of silently loading a newer layer activated after parent boot).
+   */
+  expectedLayerId?: string | null;
+  /**
+   * Whether an entry evaluation error records a component startup strike.
+   * Defaults to `true` only when `entryName` is the layer's primary entry
+   * (`manifest.entry`, e.g. `cli.cjs`); auxiliary worker entries default to
+   * `false` so worker errors propagate without quarantining the whole Brain layer.
+   */
+  recordStartupStrike?: boolean;
 };
 
 export type RunEntryResult = {
@@ -97,10 +110,15 @@ export function runEntry(
     onEvent: options.onEvent,
   });
 
-  const resolved = store.resolveActive({
-    keySet: options.keySet,
-    runtimeEnv: options.runtimeEnv,
-  });
+  const resolved = options.expectedLayerId
+    ? store.resolveLayerById(options.expectedLayerId, {
+        keySet: options.keySet,
+        runtimeEnv: options.runtimeEnv,
+      })
+    : store.resolveActive({
+        keySet: options.keySet,
+        runtimeEnv: options.runtimeEnv,
+      });
 
   if (resolved.kind === "layer" && resolved.reader.hasFile(safeEntry)) {
     // Pre-verify entry buffer before emitting `onResolved` or compiling any layer
@@ -121,13 +139,15 @@ export function runEntry(
     }
     if (entryVerified) {
       let healthyMarked = false;
+      let floorPersisted = false;
       let failureRecorded = false;
       const strikeThreshold = Math.max(
         1,
         Math.trunc(options.strikeThreshold ?? DEFAULT_LAYER_STRIKE_THRESHOLD),
       );
+      const shouldRecordStartupStrike = options.recordStartupStrike ?? (safeEntry === resolved.manifest.entry);
       const recordFailure = (reason: string): void => {
-        if (healthyMarked || failureRecorded) return;
+        if (!shouldRecordStartupStrike || healthyMarked || failureRecorded) return;
         failureRecorded = true;
         try {
           const outcome = store.recordStrike(resolved.layerId, reason, { strikeThreshold });
@@ -146,12 +166,13 @@ export function runEntry(
         }
       };
       const markHealthy = (): void => {
-        if (healthyMarked) return;
         healthyMarked = true;
+        if (floorPersisted) return;
         try {
           store.markHealthy(resolved.layerId, resolved.manifest.seq, resolved.manifest.minSeq);
+          floorPersisted = true;
         } catch {
-          // Best-effort floor ratchet (e.g. read-only filesystem).
+          // Will retry if markHealthy() is invoked again after transient lock contention.
         }
       };
       options.onResolved?.({

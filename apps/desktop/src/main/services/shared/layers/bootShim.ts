@@ -74,6 +74,8 @@ export type DaexBootHandle = {
   layerExecPath?: string | null;
   /** Immutable built-in worker directories (outside any writable layer dir) for fallback execution. */
   builtinWorkerDirs?: readonly string[];
+  /** Resolved `<adeHome>/layers` root directory so forked workers use the parent's store even under filtered env. */
+  layersRootDir?: string;
   /**
    * Handles a native crash recorded on the active boot key.
    * Quarantines a non-built-in layer first; returns `{ escalateToShellRollback: true }`
@@ -142,6 +144,9 @@ function parseLaunchMarker(raw: string): LayerLaunchMarker | null {
       ? parsed.healthyAtMs
       : null,
     cleanQuit: parsed.cleanQuit,
+    ...(typeof parsed.launchId === "string" && parsed.launchId.trim()
+      ? { launchId: parsed.launchId.trim() }
+      : {}),
     strikeRecorded: parsed.strikeRecorded === true,
   };
 }
@@ -608,6 +613,7 @@ export function runBootShim(options: RunBootShimOptions): RunBootShimResult {
     && isPidAlive(priorMarker.pid),
   );
   const ownsLaunchMarker = !priorProcessStillAlive;
+  let skipLayerIdDueToStrikeFailure: string | null = null;
   if (
     ownsLaunchMarker
     && priorMarker
@@ -619,28 +625,54 @@ export function runBootShim(options: RunBootShimOptions): RunBootShimResult {
     && Number.isFinite(currentOsBootTimeMs)
     && priorMarker.startedAtMs >= currentOsBootTimeMs
   ) {
-    const strikeOutcome = store.recordStrike(priorMarker.layerId, "pre_window_boot_failure", {
-      strikeThreshold,
-    });
-    if (strikeOutcome.quarantined) {
+    try {
+      const strikeOutcome = store.recordStrike(priorMarker.layerId, "pre_window_boot_failure", {
+        strikeThreshold,
+        launchId: priorMarker.launchId ?? null,
+      });
+      if (strikeOutcome.quarantined) {
+        priorBootFallbackFrom = priorMarker.layerId;
+        priorBootFallbackReason = "pre_window_boot_failure";
+        emitEvent({
+          kind: "layer_boot_fallback",
+          component,
+          layerId: priorMarker.layerId,
+          reason: "pre_window_boot_failure",
+          strikes: strikeOutcome.strikes,
+          fallbackTarget: strikeOutcome.nextCurrent ? "previous_good" : "builtin",
+        });
+      }
+    } catch {
+      // If state.json is temporarily locked or unwritable, never abort boot
+      // selection — skip the failing layer for this launch so recovery falls
+      // back cleanly to builtin instead of crash-looping.
+      skipLayerIdDueToStrikeFailure = priorMarker.layerId;
       priorBootFallbackFrom = priorMarker.layerId;
-      priorBootFallbackReason = "pre_window_boot_failure";
+      priorBootFallbackReason = "strike_persist_failed";
       emitEvent({
         kind: "layer_boot_fallback",
         component,
         layerId: priorMarker.layerId,
-        reason: "pre_window_boot_failure",
-        strikes: strikeOutcome.strikes,
-        fallbackTarget: strikeOutcome.nextCurrent ? "previous_good" : "builtin",
+        reason: "strike_persist_failed",
+        fallbackTarget: "builtin",
       });
     }
   }
 
   // Step 2: Resolve active verified layer (fails closed to builtin when keys empty or verification fails).
-  const resolved = store.resolveActive({
+  const rawResolved = store.resolveActive({
     keySet: options.keySet,
     runtimeEnv: options.runtimeEnv,
   });
+  const resolved = skipLayerIdDueToStrikeFailure
+    && rawResolved.kind === "layer"
+    && rawResolved.layerId === skipLayerIdDueToStrikeFailure
+    ? {
+        kind: "builtin" as const,
+        reason: "strike_persist_failed",
+        fallbackFrom: skipLayerIdDueToStrikeFailure,
+      }
+    : rawResolved;
 
   const activeLayerId = resolved.kind === "layer" ? resolved.layerId : null;
   const activeLayerSeq = resolved.kind === "layer" ? resolved.manifest.seq : null;
@@ -665,6 +697,7 @@ export function runBootShim(options: RunBootShimOptions): RunBootShimResult {
     healthy: false,
     healthyAtMs: null,
     cleanQuit: false,
+    launchId: crypto.randomBytes(8).toString("hex"),
     strikeRecorded: false,
   };
   if (ownsLaunchMarker) {
@@ -677,6 +710,7 @@ export function runBootShim(options: RunBootShimOptions): RunBootShimResult {
 
   let runtimeHooks: BootRuntimeHooks = {};
   let isHealthy = false;
+  let floorPersisted = false;
   let relaunchTriggered = false;
   let earlyUncaughtListener: ((error: Error) => void) | null = null;
 
@@ -691,18 +725,35 @@ export function runBootShim(options: RunBootShimOptions): RunBootShimResult {
     if (relaunchTriggered || !activeLayerId) return;
     relaunchTriggered = true;
     detachEarlyUncaughtListener();
-    const outcome = store.recordStrike(activeLayerId, reason, { strikeThreshold });
-    // Mark strikeRecorded on the launch marker BEFORE relaunch so the next
-    // boot does not double-count this same crash in Step 1.
-    currentMarker = {
-      ...currentMarker,
-      strikeRecorded: true,
-    };
-    if (ownsLaunchMarker) {
-      try {
-        writeFileAtomicDurableSync(markerPath, `${JSON.stringify(currentMarker, null, 2)}\n`);
-      } catch {
-        // Best-effort marker update before exit.
+    let strikes = 1;
+    let quarantined = false;
+    let nextCurrent: string | null = null;
+    let strikeSaved = false;
+    try {
+      const outcome = store.recordStrike(activeLayerId, reason, {
+        strikeThreshold,
+        launchId: currentMarker.launchId ?? null,
+      });
+      strikes = outcome.strikes;
+      quarantined = outcome.quarantined;
+      nextCurrent = outcome.nextCurrent;
+      strikeSaved = true;
+    } catch {
+      // Preserve the original entry error and still relaunch; leave
+      // `strikeRecorded: false` on the marker so the next launch's Step 1
+      // records the strike (or skips the layer if persistence is still failing).
+    }
+    if (strikeSaved) {
+      currentMarker = {
+        ...currentMarker,
+        strikeRecorded: true,
+      };
+      if (ownsLaunchMarker) {
+        try {
+          writeFileAtomicDurableSync(markerPath, `${JSON.stringify(currentMarker, null, 2)}\n`);
+        } catch {
+          // Safe: `lastLaunchId` in `state.json` deduplicates if Step 1 replays this marker.
+        }
       }
     }
     emitEvent({
@@ -710,16 +761,16 @@ export function runBootShim(options: RunBootShimOptions): RunBootShimResult {
       component,
       layerId: activeLayerId,
       reason,
-      strikes: outcome.strikes,
-      fallbackTarget: outcome.quarantined
-        ? (outcome.nextCurrent ? "previous_good" : "builtin")
+      strikes,
+      fallbackTarget: quarantined
+        ? (nextCurrent ? "previous_good" : "builtin")
         : null,
     });
     // NEVER fall back in the same process: ipcMain.handle and protocol.registerSchemesAsPrivileged are single-shot!
     options.relaunchAndExit({
       layerId: activeLayerId,
-      strikes: outcome.strikes,
-      quarantined: outcome.quarantined,
+      strikes,
+      quarantined,
       error,
     });
   };
@@ -739,33 +790,41 @@ export function runBootShim(options: RunBootShimOptions): RunBootShimResult {
     externalRescue: null,
     layerExecPath: options.layerExecPath ?? null,
     builtinWorkerDirs: options.builtinWorkerDirs ?? [],
+    layersRootDir: options.layersRootDir,
     markHealthy(): void {
-      if (isHealthy) return;
-      isHealthy = true;
-      detachEarlyUncaughtListener();
-      currentMarker = {
-        ...currentMarker,
-        healthy: true,
-        healthyAtMs: nowMs(),
-      };
-      if (ownsLaunchMarker) {
-        try {
-          writeFileAtomicDurableSync(markerPath, `${JSON.stringify(currentMarker, null, 2)}\n`);
-        } catch {
-          // Best-effort marker update.
+      const firstHealthyCall = !isHealthy;
+      if (firstHealthyCall) {
+        isHealthy = true;
+        detachEarlyUncaughtListener();
+        currentMarker = {
+          ...currentMarker,
+          healthy: true,
+          healthyAtMs: nowMs(),
+        };
+        if (ownsLaunchMarker) {
+          try {
+            writeFileAtomicDurableSync(markerPath, `${JSON.stringify(currentMarker, null, 2)}\n`);
+          } catch {
+            // Best-effort marker update.
+          }
         }
       }
-      if (activeLayerId !== null && activeLayerSeq !== null) {
+      // Track floor persistence separately so a transient lock contention on
+      // the first healthy signal can be retried cleanly on subsequent calls.
+      if (!floorPersisted && activeLayerId !== null && activeLayerSeq !== null) {
         try {
           store.markHealthy(activeLayerId, activeLayerSeq, activeLayerMinSeq);
+          floorPersisted = true;
         } catch {
-          // Best-effort floor ratchet.
+          // Will retry if markHealthy() is called again.
         }
       }
-      try {
-        runtimeHooks.onMarkHealthy?.();
-      } catch {
-        // Hook errors must not crash healthy boot.
+      if (firstHealthyCall) {
+        try {
+          runtimeHooks.onMarkHealthy?.();
+        } catch {
+          // Hook errors must not crash healthy boot.
+        }
       }
     },
     reportCleanQuit(): void {
@@ -807,10 +866,13 @@ export function runBootShim(options: RunBootShimOptions): RunBootShimResult {
           reason: "builtin_native_crash",
         };
       }
-      // Non-built-in layer: quarantine the layer FIRST!
-      store.quarantine(layerId, "native_crash", { crashSignature });
-      if (crashSignature?.trim()) {
-        const { distinctLayerCount } = store.recordNativeCrashSignature(crashSignature.trim(), layerId);
+      // Non-built-in layer: quarantine the layer FIRST in a single locked
+      // transaction and read the committed crash-signature count from that
+      // exact state (no second lock acquisition that could time out).
+      const saved = store.quarantine(layerId, "native_crash", { crashSignature });
+      const normalizedSig = crashSignature?.trim();
+      if (normalizedSig) {
+        const distinctLayerCount = saved.nativeCrashSignatures[normalizedSig]?.length ?? 0;
         if (distinctLayerCount >= 2) {
           return {
             quarantinedLayerId: layerId,

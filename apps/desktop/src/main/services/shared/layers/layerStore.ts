@@ -37,14 +37,25 @@ import {
  */
 
 const STAGING_DIR_NAME = "staging";
-const STATE_LOCK_FILENAME = "state.lock";
-const STATE_LOCK_STALE_MS = 15_000;
+// Dot-prefixed coordination files sit permanently outside SAFE_DIR_NAME_RE
+// (which requires a leading ASCII letter or digit), preventing any signed
+// layer ID from colliding with lock paths on POSIX or case-insensitive Windows.
+const STATE_LOCK_FILENAME = ".state.lock";
+const STATE_LOCK_REAP_FILENAME = ".state.lock.reap";
 const STATE_LOCK_EMPTY_STALE_MS = 2_000;
 const STATE_LOCK_TIMEOUT_MS = 5_000;
 const STATE_LOCK_POLL_WAITS_MS = [2, 5, 10, 20, 35, 50] as const;
 const SAFE_DIR_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const RESERVED_STORE_NAMES = new Set([
+  "staging",
+  "state.json",
+  "state.json.lkg",
+  "state.lock",
+  "launch-marker.json",
+]);
 const WINDOWS_TRANSIENT_LOCK_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
 const WINDOWS_LOCK_RETRY_WAITS_MS = [0, 1, 2, 4, 8, 16, 32] as const;
+const FSYNC_UNSUPPORTED_CODES = new Set(["EINVAL", "ENOTSUP", "EOPNOTSUPP", "EROFS", "EBADF", "EPERM", "EISDIR"]);
 const MAX_PREVIOUS_GOOD = 8;
 const SYNC_SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
 
@@ -53,61 +64,114 @@ function syncSleepMs(ms: number): void {
   Atomics.wait(SYNC_SLEEP_BUFFER, 0, 0, ms);
 }
 
+function monotonicNowMs(): number {
+  return Number(process.hrtime.bigint() / 1_000_000n);
+}
+
 function isLockHolderPidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
     return true;
   } catch (error) {
+    // Only ESRCH confirms the owner is dead; EPERM or any other error means
+    // ownership is inconclusive and the lock must NOT be reclaimed.
     return errorCodeOf(error) !== "ESRCH";
   }
 }
 
-function tryReapStaleLock(lockPath: string, currentRealMs: number): boolean {
+function inspectStaleLock(lockPath: string, currentRealMs: number): { stale: boolean; content?: string } {
   let stat: fs.Stats;
   try {
     stat = fs.statSync(lockPath);
   } catch (error) {
-    // Already unlinked by the holder.
-    return errorCodeOf(error) === "ENOENT";
+    return { stale: errorCodeOf(error) === "ENOENT" };
   }
-  const ageMs = Math.max(0, currentRealMs - stat.mtimeMs);
-  let holderPid = 0;
-  let stampedMs = 0;
-  let hasContent = false;
+  let raw: string;
   try {
-    const raw = fs.readFileSync(lockPath, "utf8").trim();
-    if (raw.length > 0) {
-      hasContent = true;
-      const lines = raw.split(/\r?\n/);
-      holderPid = Number(lines[0]);
-      stampedMs = Number(lines[1]);
-    }
+    raw = fs.readFileSync(lockPath, "utf8");
   } catch (error) {
-    if (errorCodeOf(error) === "ENOENT") return true;
+    if (errorCodeOf(error) === "ENOENT") return { stale: true };
+    // Permissions / sharing / I/O error: inconclusive ownership — refuse to reap.
+    return { stale: false };
   }
-
-  const effectiveAgeMs = Number.isFinite(stampedMs) && stampedMs > 0
-    ? Math.max(0, currentRealMs - stampedMs)
-    : ageMs;
-
-  const isDeadHolder = hasContent
-    && Number.isInteger(holderPid)
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    const ageMs = Math.max(0, currentRealMs - stat.mtimeMs);
+    return { stale: ageMs > STATE_LOCK_EMPTY_STALE_MS, content: raw };
+  }
+  const lines = trimmed.split(/\r?\n/);
+  const holderPid = Number(lines[0]);
+  // Never reap a lock owned by the current process or any still-live PID.
+  const isDeadHolder = Number.isInteger(holderPid)
     && holderPid > 0
     && holderPid !== process.pid
     && !isLockHolderPidAlive(holderPid);
-  const isTooOld = effectiveAgeMs > STATE_LOCK_STALE_MS
-    || (!hasContent && ageMs > STATE_LOCK_EMPTY_STALE_MS);
+  return { stale: isDeadHolder, content: raw };
+}
 
-  if (!isDeadHolder && !isTooOld) {
+/**
+ * Serializes stale-lock reclamation through an exclusive `.state.lock.reap`
+ * guard so two contenders checking the same dead owner's lock can never race
+ * and unlink a live replacement lock acquired by the winning contender.
+ */
+function tryReapStaleLock(lockPath: string, reapLockPath: string, currentRealMs: number): boolean {
+  const initial = inspectStaleLock(lockPath, currentRealMs);
+  if (!initial.stale) return false;
+  if (initial.content === undefined) return true; // ENOENT
+
+  let reapFd: number | null = null;
+  try {
+    reapFd = fs.openSync(reapLockPath, "wx", 0o600);
+    fs.writeFileSync(reapFd, `${process.pid}\n${currentRealMs}\n`, "utf8");
+    fs.closeSync(reapFd);
+    reapFd = null;
+  } catch (error) {
+    if (reapFd !== null) {
+      try {
+        fs.closeSync(reapFd);
+      } catch {
+        // Ignore close error.
+      }
+      try {
+        fs.unlinkSync(reapLockPath);
+      } catch {
+        // Ignore cleanup error.
+      }
+    }
+    if (errorCodeOf(error) === "EEXIST") {
+      // Check if a crashed reaper left behind a dead-PID `.state.lock.reap`.
+      const reapCheck = inspectStaleLock(reapLockPath, currentRealMs);
+      if (reapCheck.stale && reapCheck.content !== undefined) {
+        try {
+          retryWindowsSyncLock(() => fs.unlinkSync(reapLockPath));
+        } catch {
+          // Another contender won.
+        }
+      }
+    }
     return false;
   }
 
   try {
-    retryWindowsSyncLock(() => fs.unlinkSync(lockPath));
-    return true;
-  } catch (error) {
-    return errorCodeOf(error) === "ENOENT";
+    // Re-read under `.state.lock.reap` and confirm the exact same dead/empty
+    // lock is still present before unlinking.
+    const verified = inspectStaleLock(lockPath, Date.now());
+    if (!verified.stale) return false;
+    if (verified.content === undefined) return true; // Already removed.
+    if (verified.content !== initial.content) return false; // Replaced by new owner.
+    try {
+      retryWindowsSyncLock(() => fs.unlinkSync(lockPath));
+      return true;
+    } catch (error) {
+      return errorCodeOf(error) === "ENOENT";
+    }
+  } finally {
+    try {
+      retryWindowsSyncLock(() => fs.unlinkSync(reapLockPath));
+    } catch {
+      // Ignore cleanup error.
+    }
   }
 }
 
@@ -149,8 +213,11 @@ function writeFileFsyncSync(filePath: string, data: Buffer | string, mode = 0o60
     }
     try {
       fs.fsyncSync(fd);
-    } catch {
-      // Best-effort fsync on filesystems that don't support it.
+    } catch (error) {
+      // Ignore only unsupported-fsync errors; propagate genuine I/O failures (EIO/ENOSPC).
+      if (!FSYNC_UNSUPPORTED_CODES.has(errorCodeOf(error))) {
+        throw error;
+      }
     }
   } finally {
     if (fd !== null) {
@@ -170,16 +237,23 @@ export function writeFileAtomicDurableSync(filePath: string, data: Buffer | stri
     dir,
     `.${path.basename(filePath)}.tmp-${process.pid}-${crypto.randomBytes(6).toString("hex")}`,
   );
+  let renamed = false;
   try {
     writeFileFsyncSync(tempPath, data, mode);
     retryWindowsSyncLock(() => fs.renameSync(tempPath, filePath));
+    renamed = true;
     if (process.platform !== "win32") {
       let dirFd: number | null = null;
       try {
         dirFd = fs.openSync(dir, "r");
         fs.fsyncSync(dirFd);
-      } catch {
-        // Best-effort directory fsync.
+      } catch (error) {
+        if (!FSYNC_UNSUPPORTED_CODES.has(errorCodeOf(error))) {
+          throw new Error(
+            `Atomic replacement succeeded for ${path.basename(filePath)}, but parent directory fsync failed (uncertain durability): ${errorCodeOf(error) || "IO_ERROR"}`,
+            { cause: error },
+          );
+        }
       } finally {
         if (dirFd !== null) {
           try {
@@ -191,10 +265,12 @@ export function writeFileAtomicDurableSync(filePath: string, data: Buffer | stri
       }
     }
   } catch (error) {
-    try {
-      fs.unlinkSync(tempPath);
-    } catch {
-      // Preserve original error.
+    if (!renamed) {
+      try {
+        fs.unlinkSync(tempPath);
+      } catch {
+        // Preserve original error.
+      }
     }
     throw error;
   }
@@ -220,7 +296,12 @@ function emptyLayerState(component: LayerComponent, nowMs: number): LayerState {
 }
 
 function isSafeLayerDirName(id: string): boolean {
-  return SAFE_DIR_NAME_RE.test(id) && id !== "." && id !== ".." && id !== STAGING_DIR_NAME;
+  return (
+    SAFE_DIR_NAME_RE.test(id)
+    && id !== "."
+    && id !== ".."
+    && !RESERVED_STORE_NAMES.has(id.toLowerCase())
+  );
 }
 
 function parseLayerState(raw: string, expectedComponent: LayerComponent, nowMs: number): LayerState | null {
@@ -265,6 +346,9 @@ function parseLayerState(raw: string, expectedComponent: LayerComponent, nowMs: 
           count: entry.count,
           lastStrikeAtMs: entry.lastStrikeAtMs,
           lastReason: typeof entry.lastReason === "string" ? entry.lastReason : "unknown",
+          ...(typeof entry.lastLaunchId === "string" && entry.lastLaunchId.trim()
+            ? { lastLaunchId: entry.lastLaunchId.trim() }
+            : {}),
         };
       }
     }
@@ -393,6 +477,8 @@ export type LayerStoreOptions = {
   component: LayerComponent;
   nowMs?: () => number;
   onEvent?: LayerEventSink;
+  /** Test seam invoked when `acquireStateLock` observes an existing `.state.lock`. */
+  onStateLockContended?: () => void;
 };
 
 export type LayerStore = {
@@ -408,7 +494,7 @@ export type LayerStore = {
   recordStrike: (
     layerId: string,
     reason: string,
-    options?: { strikeThreshold?: number; crashSignature?: string | null },
+    options?: { strikeThreshold?: number; crashSignature?: string | null; launchId?: string | null },
   ) => { strikes: number; quarantined: boolean; nextCurrent: string | null; state: LayerState };
   quarantine: (layerId: string, reason: string, options?: { strikeCount?: number; crashSignature?: string | null }) => LayerState;
   recordNativeCrashSignature: (signature: string, layerId: string) => { distinctLayerCount: number; state: LayerState };
@@ -419,6 +505,15 @@ export type LayerStore = {
     verifyAllFiles?: boolean;
     rejectUndeclaredFiles?: boolean;
   }) => ResolveActiveLayerResult;
+  resolveLayerById: (
+    layerId: string,
+    options: {
+      keySet: LayerPublicKeySet | null | undefined;
+      runtimeEnv: LayerRuntimeEnv;
+      verifyAllFiles?: boolean;
+      rejectUndeclaredFiles?: boolean;
+    },
+  ) => ResolveActiveLayerResult;
   gc: (keep?: number) => LayerGcResult;
 };
 
@@ -435,16 +530,19 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
   const statePath = path.join(componentDir, LAYER_STATE_FILENAME);
   const lkgStatePath = `${statePath}.lkg`;
   const stateLockPath = path.join(componentDir, STATE_LOCK_FILENAME);
+  const stateLockReapPath = path.join(componentDir, STATE_LOCK_REAP_FILENAME);
   let stateLockDepth = 0;
 
   const acquireStateLock = (): string => {
     const token = crypto.randomBytes(8).toString("hex");
-    const deadline = Date.now() + STATE_LOCK_TIMEOUT_MS;
+    const deadlineMs = monotonicNowMs() + STATE_LOCK_TIMEOUT_MS;
     fs.mkdirSync(componentDir, { recursive: true });
     for (let attempt = 0; ; attempt += 1) {
       let fd: number | null = null;
+      let createdClaim = false;
       try {
         fd = fs.openSync(stateLockPath, "wx", 0o600);
+        createdClaim = true;
         fs.writeFileSync(fd, `${process.pid}\n${Date.now()}\n${token}\n`, "utf8");
         fs.closeSync(fd);
         fd = null;
@@ -458,25 +556,41 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
           }
           fd = null;
         }
+        // If `openSync("wx")` created the claim before `writeFileSync` threw,
+        // remove our own claim cleanly and preserve the original error.
+        if (createdClaim) {
+          try {
+            retryWindowsSyncLock(() => fs.unlinkSync(stateLockPath));
+          } catch {
+            // Preserve original write error.
+          }
+          throw error;
+        }
         const code = errorCodeOf(error);
+        const remainingMs = deadlineMs - monotonicNowMs();
+        if (remainingMs <= 0) {
+          throw new Error(`Timed out acquiring layer state lock for ${component}.`);
+        }
         if (code === "ENOENT") {
           fs.mkdirSync(componentDir, { recursive: true });
           continue;
         }
         if (code === "EEXIST") {
-          if (tryReapStaleLock(stateLockPath, Date.now())) {
+          options.onStateLockContended?.();
+          if (tryReapStaleLock(stateLockPath, stateLockReapPath, Date.now())) {
             continue;
           }
         } else if (!WINDOWS_TRANSIENT_LOCK_CODES.has(code)) {
           throw error;
         }
-        if (Date.now() >= deadline) {
-          throw new Error(`Timed out acquiring layer state lock for ${component}.`);
-        }
-        const waitMs = STATE_LOCK_POLL_WAITS_MS[
+        const baseWaitMs = STATE_LOCK_POLL_WAITS_MS[
           Math.min(attempt, STATE_LOCK_POLL_WAITS_MS.length - 1)
         ]!;
-        syncSleepMs(waitMs);
+        const sleepMs = Math.min(baseWaitMs, Math.max(1, deadlineMs - monotonicNowMs()));
+        if (deadlineMs - monotonicNowMs() <= 0) {
+          throw new Error(`Timed out acquiring layer state lock for ${component}.`);
+        }
+        syncSleepMs(sleepMs);
       }
     }
   };
@@ -533,18 +647,20 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
       return { state: primary.state, recoveredFromCorrupt: false, safetyLimitsLost: false };
     }
 
-    if (primary.exists) {
+    // Check `.lkg` whenever primary is unreadable OR missing — a missing
+    // `state.json` beside an existing `.lkg` must NEVER silently reset the
+    // anti-downgrade floor to 0 or drop quarantine records.
+    const backup = tryParseFile(lkgStatePath);
+    if (primary.exists || backup.exists) {
       options.onEvent?.({
         kind: "store_corrupt",
         component,
-        reason: "state_json_corrupt",
+        reason: primary.exists ? "state_json_corrupt" : "state_json_missing",
       });
-      const backup = tryParseFile(lkgStatePath);
       if (backup.state) {
-        // Fail-closed on corrupt primary: preserve anti-downgrade floor and
-        // quarantine records from `.lkg` so corruption can never downgrade or
-        // un-quarantine a layer, while clearing `current` so active resolution
-        // falls back safely to the built-in bundle.
+        // Fail-closed on corrupt/missing primary: preserve anti-downgrade floor
+        // and quarantine records from `.lkg` while clearing `current` so active
+        // resolution falls back safely to the built-in bundle.
         return {
           state: { ...backup.state, current: null },
           recoveredFromCorrupt: true,
@@ -576,15 +692,11 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
     };
     const serialized = `${JSON.stringify(stamped, null, 2)}\n`;
     fs.mkdirSync(componentDir, { recursive: true });
-    // Two-copy durable write: atomically update primary `state.json` first,
-    // then immediately mirror the exact same latest state into `state.json.lkg`
-    // so recovery never lags one write behind on floor or quarantine limits.
+    // Two-copy durable commit: commit `state.json.lkg` BEFORE acknowledging
+    // `state.json`, and propagate errors on either copy so an acknowledged
+    // update can never leave an out-of-date backup with a lower floor.
+    writeFileAtomicDurableSync(lkgStatePath, serialized);
     writeFileAtomicDurableSync(statePath, serialized);
-    try {
-      writeFileAtomicDurableSync(lkgStatePath, serialized);
-    } catch {
-      // Best-effort mirror; primary already persisted durably.
-    }
     return stamped;
   };
 
@@ -702,13 +814,20 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
             verifyAllFiles: true,
           });
           if (existingCheck.ok) {
-            fs.rmSync(tmpDir, { recursive: true, force: true });
+            if (existingCheck.manifestSha256 === verified.manifestSha256) {
+              fs.rmSync(tmpDir, { recursive: true, force: true });
+              return {
+                ok: true,
+                layerId: dirName,
+                dir: existingCheck.dir,
+                manifest: existingCheck.manifest,
+                manifestSha256: existingCheck.manifestSha256,
+              };
+            }
             return {
-              ok: true,
-              layerId: dirName,
-              dir: existingCheck.dir,
-              manifest: existingCheck.manifest,
-              manifestSha256: existingCheck.manifestSha256,
+              ok: false,
+              reason: "stage_failed",
+              detail: `Layer ID ${dirName} already exists with a different signed manifest.`,
             };
           }
           // Replace broken/partial pre-existing directory atomically.
@@ -802,7 +921,11 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
   });
 
   const markHealthy = (layerId: string, seq: number, minSeq?: number): LayerState => withStateLock(() => {
-    const state = readState();
+    const { state, safetyLimitsLost } = readStateWithStatus();
+    if (safetyLimitsLost) {
+      // Refuse to overwrite corrupt primary+backup with an empty placeholder.
+      return state;
+    }
     const hadStrikes = Boolean(state.strikes[layerId]);
     const nextFloor = Number.isSafeInteger(seq) && seq > state.floor ? seq : state.floor;
     const nextAcceptedMinSeq = typeof minSeq === "number" && Number.isSafeInteger(minSeq) && minSeq > state.newestAcceptedMinSeq
@@ -827,8 +950,8 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
     reason: string,
     opts: { strikeCount?: number; crashSignature?: string | null } = {},
   ): LayerState => withStateLock(() => {
-    const state = readState();
-    if (!isSafeLayerDirName(layerId)) return state;
+    const { state, safetyLimitsLost } = readStateWithStatus();
+    if (safetyLimitsLost || !isSafeLayerDirName(layerId)) return state;
     const prevStrikes = state.strikes[layerId]?.count ?? 0;
     const strikeCount = opts.strikeCount ?? Math.max(1, prevStrikes);
     const nextQuarantined: Record<string, LayerQuarantineRecord> = {
@@ -879,14 +1002,35 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
   const recordStrike = (
     layerId: string,
     reason: string,
-    opts: { strikeThreshold?: number; crashSignature?: string | null } = {},
+    opts: { strikeThreshold?: number; crashSignature?: string | null; launchId?: string | null } = {},
   ): { strikes: number; quarantined: boolean; nextCurrent: string | null; state: LayerState } => withStateLock(() => {
     const threshold = Math.max(1, Math.trunc(opts.strikeThreshold ?? DEFAULT_LAYER_STRIKE_THRESHOLD));
-    const state = readState();
-    if (!isSafeLayerDirName(layerId)) {
+    const { state, safetyLimitsLost } = readStateWithStatus();
+    if (safetyLimitsLost || !isSafeLayerDirName(layerId)) {
       return { strikes: 0, quarantined: false, nextCurrent: state.current, state };
     }
-    const nextCount = (state.strikes[layerId]?.count ?? 0) + 1;
+    const launchId = typeof opts.launchId === "string" && opts.launchId.trim() ? opts.launchId.trim() : undefined;
+    const existingStrike = state.strikes[layerId];
+    // Idempotent deduplication by launchId: if this exact launch already
+    // recorded a strike (e.g. marker persistence failed after strike saved),
+    // do not double-count on the next boot's marker replay.
+    if (launchId && existingStrike?.lastLaunchId === launchId) {
+      return {
+        strikes: existingStrike.count,
+        quarantined: Boolean(state.quarantined[layerId]),
+        nextCurrent: state.current,
+        state,
+      };
+    }
+    if (state.quarantined[layerId]) {
+      return {
+        strikes: state.quarantined[layerId]!.strikeCount,
+        quarantined: true,
+        nextCurrent: state.current,
+        state,
+      };
+    }
+    const nextCount = (existingStrike?.count ?? 0) + 1;
     if (nextCount >= threshold) {
       const quarantinedState = quarantine(layerId, reason, {
         strikeCount: nextCount,
@@ -908,6 +1052,7 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
           count: nextCount,
           lastStrikeAtMs: nowMs(),
           lastReason: reason,
+          ...(launchId ? { lastLaunchId: launchId } : {}),
         },
       },
     });
@@ -931,8 +1076,8 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
     layerId: string,
   ): { distinctLayerCount: number; state: LayerState } => withStateLock(() => {
     const normalizedSig = signature.trim();
-    const state = readState();
-    if (!normalizedSig || !isSafeLayerDirName(layerId)) {
+    const { state, safetyLimitsLost } = readStateWithStatus();
+    if (safetyLimitsLost || !normalizedSig || !isSafeLayerDirName(layerId)) {
       return { distinctLayerCount: 0, state };
     }
     const existing = state.nativeCrashSignatures[normalizedSig] ?? [];
@@ -1059,9 +1204,80 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
     };
   };
 
+  const resolveLayerById = (
+    layerId: string,
+    opts: {
+      keySet: LayerPublicKeySet | null | undefined;
+      runtimeEnv: LayerRuntimeEnv;
+      verifyAllFiles?: boolean;
+      rejectUndeclaredFiles?: boolean;
+    },
+  ): ResolveActiveLayerResult => {
+    if (!hasConfiguredPublicKeys(opts.keySet)) {
+      return { kind: "builtin", reason: "no_keys_configured", fallbackFrom: layerId };
+    }
+    if (!isSafeLayerDirName(layerId)) {
+      return { kind: "builtin", reason: "path_traversal_refused", fallbackFrom: layerId };
+    }
+    try {
+      const compStat = fs.lstatSync(componentDir);
+      if (compStat.isSymbolicLink() || !compStat.isDirectory()) {
+        return { kind: "builtin", reason: "symlink_refused", fallbackFrom: layerId };
+      }
+    } catch (error) {
+      return {
+        kind: "builtin",
+        reason: errorCodeOf(error) === "ENOENT" ? "layer_not_found" : "io_error",
+        fallbackFrom: layerId,
+      };
+    }
+    const { state, recoveredFromCorrupt } = readStateWithStatus();
+    if (recoveredFromCorrupt) {
+      return { kind: "builtin", reason: "store_corrupt", fallbackFrom: layerId };
+    }
+    const revokedIds = new Set(Object.keys(state.quarantined));
+    if (revokedIds.has(layerId)) {
+      return { kind: "builtin", reason: "revoked", fallbackFrom: layerId };
+    }
+    const dir = path.join(componentDir, layerId);
+    const verified = verifyLayerDirectory({
+      dir,
+      keySet: opts.keySet,
+      runtimeEnv: opts.runtimeEnv,
+      expectedComponent: component,
+      storedFloor: state.floor,
+      newestAcceptedMinSeq: state.newestAcceptedMinSeq,
+      revokedIds,
+      verifyAllFiles: opts.verifyAllFiles,
+      rejectUndeclaredFiles: opts.rejectUndeclaredFiles,
+      onEvent: options.onEvent,
+    });
+    if (!verified.ok) {
+      return { kind: "builtin", reason: verified.reason, fallbackFrom: layerId };
+    }
+    return {
+      kind: "layer",
+      layerId,
+      dir: verified.dir,
+      manifest: verified.manifest,
+      reader: verified.reader,
+      source: state.current === layerId ? "current" : "previous_good",
+      fallbackFrom: null,
+    };
+  };
+
   const gc = (keep = DEFAULT_LAYER_GC_KEEP): LayerGcResult => withStateLock(() => {
     const keepCount = Math.max(0, Math.trunc(keep));
-    const state = readState();
+    const { state, recoveredFromCorrupt, safetyLimitsLost } = readStateWithStatus();
+    if (recoveredFromCorrupt || safetyLimitsLost) {
+      // Do not delete installed layer directories when retention state is
+      // unreadable; restoring the state files must still find those layers.
+      return {
+        removedLayerDirs: [],
+        removedStagingEntries: [],
+        keptLayerDirs: [],
+      };
+    }
     const keptSet = new Set<string>();
     if (state.current && !state.quarantined[state.current]) {
       keptSet.add(state.current);
@@ -1136,6 +1352,7 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
     recordNativeCrashSignature,
     previousGood,
     resolveActive,
+    resolveLayerById,
     gc,
   };
 }

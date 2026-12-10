@@ -549,10 +549,26 @@ function resolveElectronFuseTargetPath(context, platform, appBundlePath) {
  * - `resetAdHocDarwinSignature: false` leaves macOS signing/notarization to
  *   electron-builder and `after-sign-notarize.cjs`.
  */
-function buildElectronFuseConfig(FuseVersion, FuseV1Options) {
+/**
+ * Returns true for unsigned macOS builds (`mac.identity=null`, e.g. `dist:mac:dir`)
+ * where electron-builder will NOT run a subsequent `codesign` pass, so `@electron/fuses`
+ * must reset the ad-hoc Darwin signature for Apple Silicon launchability. Signed
+ * builds leave `resetAdHocDarwinSignature: false` so Developer ID signing &
+ * notarization sign the fused binary cleanly.
+ */
+function shouldResetAdHocDarwinSignature(context, platform) {
+  if (platform !== "darwin") return false;
+  const macIdentity = context?.packager?.platformSpecificBuildOptions?.identity;
+  if (macIdentity === null) return true;
+  if (macIdentity === undefined && context?.packager?.config?.mac?.identity === null) return true;
+  if (process.env.CSC_IDENTITY_AUTO_DISCOVERY === "false") return true;
+  return false;
+}
+
+function buildElectronFuseConfig(FuseVersion, FuseV1Options, options = {}) {
   return {
     version: FuseVersion.V1,
-    resetAdHocDarwinSignature: false,
+    resetAdHocDarwinSignature: Boolean(options.resetAdHocDarwinSignature),
     [FuseV1Options.RunAsNode]: true,
     [FuseV1Options.EnableEmbeddedAsarIntegrityValidation]: true,
     [FuseV1Options.OnlyLoadAppFromAsar]: true,
@@ -569,12 +585,15 @@ async function applyElectronFuses(context, platform, appBundlePath, deps = {}) {
   }
   requireFile(targetPath, `Electron binary for fuse flipping (${platform})`);
   const fusesModule = deps.fusesModule ?? await import("@electron/fuses");
-  const fuseConfig = buildElectronFuseConfig(fusesModule.FuseVersion, fusesModule.FuseV1Options);
+  const resetAdHocDarwinSignature = shouldResetAdHocDarwinSignature(context, platform);
+  const fuseConfig = buildElectronFuseConfig(fusesModule.FuseVersion, fusesModule.FuseV1Options, {
+    resetAdHocDarwinSignature,
+  });
   const flipFusesImpl = deps.flipFuses ?? fusesModule.flipFuses;
   const sentinelCount = await flipFusesImpl(targetPath, fuseConfig);
   console.log(
     `[afterPack] Flipped Electron tamper fuses on ${path.basename(targetPath)} `
-    + `(platform=${platform}, slices=${sentinelCount})`,
+    + `(platform=${platform}, slices=${sentinelCount}, resetAdHocDarwinSignature=${resetAdHocDarwinSignature})`,
   );
   return { targetPath, fuseConfig, sentinelCount };
 }

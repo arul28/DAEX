@@ -92,6 +92,7 @@ function runBrainStub(): void {
     runtimeEnv,
     allowedNodeModulesPaths: resolveLockedNodeModules(stubDir, packaged),
     builtinPath: builtinCliPath,
+    recordStartupStrike: true,
     onResolved: ({ kind, layerId, markHealthy, recordFailure }) => {
       // Expose explicit readiness & startup-failure hooks so `daex serve`
       // clears strikes and ratchets floor/minSeq ONLY once the RPC socket is
@@ -104,6 +105,7 @@ function runBrainStub(): void {
           layerId: string | null;
           layerExecPath: string;
           builtinWorkerDirs: readonly string[];
+          layersRootDir: string;
           markHealthy: () => void;
           recordFailure: (reason: string) => void;
         };
@@ -112,6 +114,7 @@ function runBrainStub(): void {
         layerId,
         layerExecPath: path.join(stubDir, "layer-exec.cjs"),
         builtinWorkerDirs: [stubDir],
+        layersRootDir,
         markHealthy,
         recordFailure,
       };

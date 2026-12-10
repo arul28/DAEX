@@ -660,7 +660,8 @@ describe("bootShim", () => {
     });
 
     // Active verified brain layer: NEVER forks the writable layer sibling; routes through layer-exec.cjs
-    // with the immutable built-in fallback path.
+    // pinned to the parent layer ID and parent layersRootDir with immutable built-in fallback.
+    const layersRootDir = path.join(root, "layers");
     const layerTarget = resolveVerifiedWorkerForkTarget({
       entryName: "droidSdkWorker.cjs",
       fallbackWorkerPath: writableLayerDroid,
@@ -670,11 +671,20 @@ describe("bootShim", () => {
         layerId: "5-brainlayer05",
         layerExecPath,
         builtinWorkerDirs: [resourcesCliDir],
+        layersRootDir,
       },
     });
     expect(layerTarget).toEqual({
       modulePath: layerExecPath,
-      args: ["brain", "droidSdkWorker.cjs", builtinDroid, "--owner", "123"],
+      args: [
+        "--layer-id=5-brainlayer05",
+        `--layers-root=${layersRootDir}`,
+        "brain",
+        "droidSdkWorker.cjs",
+        builtinDroid,
+        "--owner",
+        "123",
+      ],
       routedThroughLayerExec: true,
     });
 
@@ -695,6 +705,19 @@ describe("bootShim", () => {
       args: [],
       routedThroughLayerExec: false,
     });
+
+    // Missing trusted builtinWorkerDirs in a layered boot: refuses to fork writable sibling.
+    expect(() => resolveVerifiedWorkerForkTarget({
+      entryName: "droidSdkWorker.cjs",
+      fallbackWorkerPath: writableLayerDroid,
+      workerArgs: [],
+      bootContext: {
+        component: "brain",
+        layerId: "5-brainlayer05",
+        layerExecPath: null,
+        builtinWorkerDirs: [],
+      },
+    })).toThrow(/trusted immutable built-in worker directory/i);
   });
 
   it("resolves Alpha boot home from packaged metadata before main.ts applies channel defaults", () => {

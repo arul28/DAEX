@@ -155,6 +155,8 @@ export type LayerStrikeRecord = {
   count: number;
   lastStrikeAtMs: number;
   lastReason: string;
+  /** Launch identifier of the last recorded strike (prevents double-counting if marker persistence failed). */
+  lastLaunchId?: string;
 };
 
 export type LayerQuarantineRecord = {
@@ -193,6 +195,8 @@ export type LayerLaunchMarker = {
   healthy: boolean;
   healthyAtMs: number | null;
   cleanQuit: boolean;
+  /** Unique per-launch identifier used to deduplicate startup strike recording across relaunches. */
+  launchId?: string;
   /** True once a strike for this launch was already persisted (prevents double-counting across relaunch). */
   strikeRecorded?: boolean;
 };

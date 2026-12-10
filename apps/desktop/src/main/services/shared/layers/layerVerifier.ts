@@ -209,6 +209,23 @@ function decodeSignatureBytes(signatureBytes: Buffer): Buffer | null {
   return null;
 }
 
+const RESERVED_LAYER_IDS = new Set([
+  "staging",
+  "state.json",
+  "state.json.lkg",
+  "state.lock",
+  "launch-marker.json",
+]);
+
+function formatPrimitiveForDiagnostic(value: unknown): string {
+  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+    return String(value);
+  }
+  if (value === null) return "null";
+  if (value === undefined) return "undefined";
+  return typeof value;
+}
+
 function parseManifestObject(rawBytes: Buffer): { ok: true; manifest: LayerManifest } | { ok: false; detail: string } {
   if (rawBytes.length === 0 || rawBytes.length > MAX_MANIFEST_BYTES) {
     return { ok: false, detail: "Layer manifest is empty or exceeds size limit." };
@@ -221,14 +238,14 @@ function parseManifestObject(rawBytes: Buffer): { ok: true; manifest: LayerManif
   }
   if (!isPlainObject(parsed)) return { ok: false, detail: "Layer manifest must be a JSON object." };
   if (parsed.schema !== LAYER_MANIFEST_SCHEMA_VERSION) {
-    return { ok: false, detail: `Unsupported layer manifest schema: ${String(parsed.schema)}.` };
+    return { ok: false, detail: `Unsupported layer manifest schema: ${formatPrimitiveForDiagnostic(parsed.schema)}.` };
   }
   const component = parsed.component as LayerComponent;
   if (!VALID_COMPONENTS.has(component)) {
-    return { ok: false, detail: `Invalid layer component: ${String(parsed.component)}.` };
+    return { ok: false, detail: `Invalid layer component: ${formatPrimitiveForDiagnostic(parsed.component)}.` };
   }
   const id = nonEmptyString(parsed.id);
-  if (!id || !SAFE_LAYER_ID_RE.test(id)) {
+  if (!id || !SAFE_LAYER_ID_RE.test(id) || RESERVED_LAYER_IDS.has(id.toLowerCase())) {
     return { ok: false, detail: "Layer manifest has an invalid id." };
   }
   const version = nonEmptyString(parsed.version);
@@ -563,13 +580,41 @@ export function parseAndVerifyLayerManifest(input: VerifyLayerManifestInput): La
   };
 }
 
+function isPathStrictlyUnderRoot(candidatePath: string, canonicalRoot: string): boolean {
+  const normRoot = process.platform === "win32" || process.platform === "darwin"
+    ? canonicalRoot.toLowerCase()
+    : canonicalRoot;
+  const normCandidate = process.platform === "win32" || process.platform === "darwin"
+    ? candidatePath.toLowerCase()
+    : candidatePath;
+  const rel = path.relative(normRoot, normCandidate);
+  return Boolean(rel) && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
 /**
  * Walks every path segment beneath `rootDir` with `lstatSync` to guarantee no
- * symlink exists anywhere along the path, then opens the target file securely
- * (`O_NOFOLLOW` where available + `fstat` inode match) and returns its Buffer.
+ * symlink exists anywhere along the path, verifies root identity and canonical
+ * containment beneath `rootDir`, then opens the target file with `O_NOFOLLOW`
+ * and verifies `fstat` inode/device identity plus post-open ancestor/root
+ * containment before reading and returning its Buffer.
  */
 function readFileNoSymlinkNoToctou(rootDir: string, normalizedRelPath: string): Buffer {
+  let rootBeforeStat: fs.Stats;
+  try {
+    rootBeforeStat = fs.lstatSync(rootDir);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT") {
+      throw new LayerVerificationError("file_missing", `Layer root directory is missing: ${normalizedRelPath}`);
+    }
+    throw new LayerVerificationError("io_error", `Unable to stat layer root directory: ${normalizedRelPath}`);
+  }
+  if (rootBeforeStat.isSymbolicLink() || !rootBeforeStat.isDirectory()) {
+    throw new LayerVerificationError("symlink_refused", `Layer root directory is not a real directory: ${normalizedRelPath}`);
+  }
+
   const segments = normalizedRelPath.split("/");
+  const ancestorStats: Array<{ path: string; stat: fs.Stats }> = [];
   let cursor = rootDir;
   let lastStat: fs.Stats | null = null;
   for (let i = 0; i < segments.length; i += 1) {
@@ -595,6 +640,9 @@ function readFileNoSymlinkNoToctou(rootDir: string, normalizedRelPath: string): 
     if (isLast && !stat.isFile()) {
       throw new LayerVerificationError("file_missing", `Layer entry is not a regular file: ${normalizedRelPath}`);
     }
+    if (!isLast) {
+      ancestorStats.push({ path: cursor, stat });
+    }
     lastStat = stat;
   }
 
@@ -614,6 +662,33 @@ function readFileNoSymlinkNoToctou(rootDir: string, normalizedRelPath: string): 
       if (lastStat.dev !== 0 && fdStat.dev !== 0 && lastStat.dev !== fdStat.dev) {
         throw new LayerVerificationError("symlink_refused", `Layer file device changed during open: ${normalizedRelPath}`);
       }
+    }
+    // Post-open anchor check: confirm root and every traversed ancestor directory
+    // still have the exact same non-symlink inode and canonical realpath remains
+    // strictly inside `rootDir` (guards against concurrent ancestor swaps).
+    const rootAfterStat = fs.lstatSync(rootDir);
+    if (
+      rootAfterStat.isSymbolicLink()
+      || !rootAfterStat.isDirectory()
+      || rootAfterStat.ino !== rootBeforeStat.ino
+      || (rootBeforeStat.dev !== 0 && rootAfterStat.dev !== 0 && rootAfterStat.dev !== rootBeforeStat.dev)
+    ) {
+      throw new LayerVerificationError("symlink_refused", `Layer root directory changed during open: ${normalizedRelPath}`);
+    }
+    for (const ancestor of ancestorStats) {
+      const after = fs.lstatSync(ancestor.path);
+      if (
+        after.isSymbolicLink()
+        || !after.isDirectory()
+        || after.ino !== ancestor.stat.ino
+        || (ancestor.stat.dev !== 0 && after.dev !== 0 && after.dev !== ancestor.stat.dev)
+      ) {
+        throw new LayerVerificationError("symlink_refused", `Layer ancestor directory changed during open: ${normalizedRelPath}`);
+      }
+    }
+    const resolvedRealPath = fs.realpathSync(cursor);
+    if (!isPathStrictlyUnderRoot(resolvedRealPath, rootDir)) {
+      throw new LayerVerificationError("path_traversal_refused", `Layer file escaped root boundary: ${normalizedRelPath}`);
     }
     return fs.readFileSync(fd);
   } catch (error) {
@@ -816,7 +891,17 @@ export function verifyLayerDirectory(input: VerifyLayerDirectoryInput): LayerDir
   if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
     return { ok: false, reason: "symlink_refused", detail: "Layer directory cannot be a symlink." };
   }
-  const canonicalDir = fs.realpathSync(input.dir);
+  let canonicalDir: string;
+  try {
+    canonicalDir = fs.realpathSync(input.dir);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    return {
+      ok: false,
+      reason: code === "ENOENT" ? "manifest_missing" : "io_error",
+      detail: "Unable to resolve layer directory.",
+    };
+  }
 
   let manifestBytes: Buffer;
   try {

@@ -14,6 +14,7 @@ export type DaexBrainBootHandle = {
   readonly layerId: string | null;
   readonly layerExecPath?: string | null;
   readonly builtinWorkerDirs?: readonly string[];
+  readonly layersRootDir?: string | null;
   markHealthy: () => void;
   recordFailure: (reason: string) => void;
 };
@@ -29,6 +30,7 @@ type BootContextCandidate = {
   layerId: string | null;
   layerExecPath: string | null;
   builtinWorkerDirs: readonly string[];
+  layersRootDir?: string | null;
 };
 
 function readActiveBootContext(): BootContextCandidate | null {
@@ -40,6 +42,7 @@ function readActiveBootContext(): BootContextCandidate | null {
       isBuiltin?: boolean;
       layerExecPath?: string | null;
       builtinWorkerDirs?: readonly string[];
+      layersRootDir?: string | null;
     };
   };
 
@@ -49,6 +52,7 @@ function readActiveBootContext(): BootContextCandidate | null {
       layerId: g.__daexBrainBoot.layerId,
       layerExecPath: g.__daexBrainBoot.layerExecPath ?? null,
       builtinWorkerDirs: g.__daexBrainBoot.builtinWorkerDirs ?? [],
+      layersRootDir: g.__daexBrainBoot.layersRootDir ?? null,
     };
   }
 
@@ -58,6 +62,7 @@ function readActiveBootContext(): BootContextCandidate | null {
       layerId: g.__daexBoot.layerId,
       layerExecPath: g.__daexBoot.layerExecPath ?? null,
       builtinWorkerDirs: g.__daexBoot.builtinWorkerDirs ?? [],
+      layersRootDir: g.__daexBoot.layersRootDir ?? null,
     };
   }
 
@@ -67,8 +72,7 @@ function readActiveBootContext(): BootContextCandidate | null {
 function resolveImmutableBuiltinWorkerPath(
   entryName: string,
   builtinWorkerDirs: readonly string[],
-  fallbackWorkerPath: string,
-): string {
+): string | null {
   for (const dir of builtinWorkerDirs) {
     if (!dir) continue;
     const candidate = path.join(dir, entryName);
@@ -76,7 +80,7 @@ function resolveImmutableBuiltinWorkerPath(
   }
   const firstDir = builtinWorkerDirs.find((dir) => Boolean(dir));
   if (firstDir) return path.join(firstDir, entryName);
-  return fallbackWorkerPath;
+  return null;
 }
 
 /**
@@ -111,14 +115,22 @@ export function resolveVerifiedWorkerForkTarget(options: {
   const builtinPath = resolveImmutableBuiltinWorkerPath(
     options.entryName,
     ctx.builtinWorkerDirs,
-    options.fallbackWorkerPath,
   );
+  if (!builtinPath) {
+    throw new Error(
+      `Refusing to fork worker "${options.entryName}" in layered boot (${ctx.component}:${ctx.layerId}) without a trusted immutable built-in worker directory.`,
+    );
+  }
   const layerExecPath = ctx.layerExecPath?.trim() || null;
 
   if (layerExecPath && fs.existsSync(layerExecPath)) {
+    const runnerFlags: string[] = [`--layer-id=${ctx.layerId}`];
+    if (ctx.layersRootDir?.trim()) {
+      runnerFlags.push(`--layers-root=${ctx.layersRootDir.trim()}`);
+    }
     return {
       modulePath: layerExecPath,
-      args: [ctx.component, options.entryName, builtinPath, ...workerArgs],
+      args: [...runnerFlags, ctx.component, options.entryName, builtinPath, ...workerArgs],
       routedThroughLayerExec: true,
     };
   }
