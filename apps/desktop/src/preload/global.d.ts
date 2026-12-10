@@ -5452,7 +5452,7 @@ declare global {
         listRepoCollaborators: (args: {
           owner: string;
           name: string;
-        }, pin: OpenProjectBinding) => Promise<Array<{ login: string; avatarUrl?: string }>>;
+        }, pin: OpenProjectBinding) => Promise<Array<{ login: string; id?: number; avatarUrl?: string; avatar_url?: string }>>;
         listMyRepos: (
           input?: ListMyGitHubReposInput,
           pin?: OpenProjectBinding | null,

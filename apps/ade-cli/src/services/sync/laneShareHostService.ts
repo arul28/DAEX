@@ -78,6 +78,8 @@ const MAX_EMAIL_CHARS = 320;
 /** Shares an agent may make on this machine in one hour, on top of the directory's own limits. */
 export const AGENT_SHARES_PER_HOUR = 5;
 const HOUR_MS = 60 * 60 * 1000;
+/** How often shares set to end on a PR merge look at the lane's PR row. */
+const PR_MERGE_CHECK_MS = 2 * 60 * 1000;
 
 /** The agent share counter of one brain process: every project's host service takes from the same one. */
 export type LaneShareAgentRate = {
@@ -288,6 +290,12 @@ export function createLaneShareHostService(options: {
   subscribeGrants?: (listener: (snapshot: LaneShareGrantSnapshot) => void) => () => void;
   /** A new request for a lane of this machine: the phone's push (`handleSessionNotice`). */
   notifyRequest?: (request: LaneShareGiverRequestView) => void;
+  /**
+   * Whether the lane's pull request merged, from this machine's PR rows (they
+   * follow its PR checks). Null: no PR known. Shares set to end on merge stop
+   * at the first check that sees it merged.
+   */
+  prMergedForLane?: (laneId: string) => boolean | null;
   /** A fresh grant read, so a new or changed share reaches the host gates now. */
   refreshGrants?: () => Promise<unknown>;
   /** A share of this machine changed; the owner's lists read it again. */
@@ -499,7 +507,31 @@ export function createLaneShareHostService(options: {
   });
   options.subscribeGrants?.((snapshot) => links.adoptLinkGrants(snapshot.grants));
   links.startRequestWatch();
-  return {
+  // "End when the pull request merges": a quiet check on this machine's own
+  // PR rows; the revoke is the owner's own setting at work.
+  let prMergeCheckRunning = false;
+  const checkPrMerges = async (): Promise<void> => {
+    if (prMergeCheckRunning || !options.prMergedForLane) return;
+    prMergeCheckRunning = true;
+    try {
+      for (const record of options.store.listEndingOnPrMerge()) {
+        if (options.prMergedForLane(record.laneId) !== true) continue;
+        options.logger?.info("lane_share.host_pr_merged_end", { grantId: record.grantId, laneId: record.laneId });
+        try {
+          await service.revoke({ grantId: record.grantId }, "person");
+        } catch (error) {
+          options.logger?.warn("lane_share.host_pr_merged_end_failed", { grantId: record.grantId, error: error instanceof Error ? error.message : String(error) });
+        }
+      }
+    } finally {
+      prMergeCheckRunning = false;
+    }
+  };
+  if (options.prMergedForLane) {
+    const timer = setInterval(() => { void checkPrMerges(); }, PR_MERGE_CHECK_MS);
+    (timer as { unref?: () => void }).unref?.();
+  }
+  const service = {
     ...links,
     /**
      * A new share: the directory invite first (it also emails the guest),
@@ -663,6 +695,7 @@ export function createLaneShareHostService(options: {
           laneState: laneId ? options.store.laneState(laneId) : "unknown",
           createdBy: live && record ? record.createdBy : null,
           lastSeenAt: record?.lastSeenAt ?? null,
+          endsWhenPrMerges: record?.endsOnPrMerge === true,
         });
       }
       return { shares, cliTyping };
@@ -691,7 +724,7 @@ export function createLaneShareHostService(options: {
      * rights") gets these as its first rights. Only a person changes rights;
      * a share an agent made keeps that label when a person raises it.
      */
-    async updateRights(args: { grantId: unknown; rights: unknown; endsAt?: unknown; confirmHighRisk?: unknown }, caller: LaneShareCaller) {
+    async updateRights(args: { grantId: unknown; rights: unknown; endsAt?: unknown; confirmHighRisk?: unknown; endsWhenPrMerges?: unknown }, caller: LaneShareCaller) {
       requirePerson(caller);
       const grantId = cleanGrantId(args.grantId);
       const { rights: asked, risk } = checkedRights(args.rights, args.confirmHighRisk, cliTyping, caller);
@@ -710,6 +743,7 @@ export function createLaneShareHostService(options: {
         if (!grant) throw new LaneShareHostError("not_found", "This computer has no live lane share with that id.");
         record = options.store.put({ grantId, laneId: grant.laneId, receiverEmail: grant.receiverEmail, rights });
       }
+      if (typeof args.endsWhenPrMerges === "boolean") options.store.setEndsOnPrMerge(grantId, args.endsWhenPrMerges);
       const appliedConnections = options.getHost()?.applyLaneShareRights(grantId) ?? 0;
       let directorySynced = true;
       let directoryMessage: string | null = null;
@@ -875,4 +909,5 @@ export function createLaneShareHostService(options: {
       return ended;
     },
   };
+  return service;
 }

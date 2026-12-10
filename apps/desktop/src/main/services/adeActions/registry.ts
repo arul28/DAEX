@@ -901,6 +901,7 @@ function buildLaneShareDomainService(runtime: AdeRuntime): OpaqueService | null 
       rights: args?.rights,
       endsAt: args?.endsAt,
       confirmHighRisk: args?.confirmHighRisk,
+      endsWhenPrMerges: args?.endsWhenPrMerges,
     }, laneShareCallerOf(args))),
     revoke: (args?: Record<string, unknown>) => withLaneShareErrorCode(() => service.revoke({
       grantId: args?.grantId,

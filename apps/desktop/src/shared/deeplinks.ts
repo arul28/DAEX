@@ -1,4 +1,4 @@
-import { LANE_SHARE_GRANT_ID_PATTERN } from "./laneShareDirectory";
+import { LANE_SHARE_GRANT_ID_PATTERN, laneShareLinkTokenOf } from "./laneShareDirectory";
 import { isBotId } from "./types/bots";
 // ---------------------------------------------------------------------------
 // ADE deeplinks — URL builder + parser shared across main / renderer / CLI.
@@ -295,6 +295,17 @@ export type DeeplinkLaneShareTarget = {
   grantId: string;
 };
 
+/**
+ * A lane share link (`daex://lane-share-link/<token>`,
+ * `https://ade-app.dev/open?type=lane-share-link&id=<token>`): a knock link
+ * (anyone signed in asks the owner to join) or a one-time link. The token
+ * is the address; the account directory decides what it opens.
+ */
+export type DeeplinkLaneShareLinkTarget = {
+  kind: "lane-share-link";
+  token: string;
+};
+
 
 /**
  * One DAEX scout (`daex://bot/<id>`; `bot` in code). An address only: the
@@ -317,6 +328,7 @@ export type DeeplinkTarget =
   | DeeplinkSettingsTarget
   | DeeplinkBotTarget
   | DeeplinkLaneShareTarget
+  | DeeplinkLaneShareLinkTarget
   | DeeplinkOpenPlaceTarget
   | DeeplinkInviteTarget
   | DeeplinkLaneTarget
@@ -647,6 +659,8 @@ function buildAdeUrl(target: DeeplinkTarget): string {
     }
     case "lane-share":
       return `${ADE_DEEPLINK_SCHEME}://lane-share/${encodeURIComponent(target.grantId)}`;
+    case "lane-share-link":
+      return `${ADE_DEEPLINK_SCHEME}://lane-share-link/${encodeURIComponent(target.token)}`;
     case "bot":
       return `${ADE_DEEPLINK_SCHEME}://bot/${encodeURIComponent(target.botId)}`;
     case "open":
@@ -726,6 +740,10 @@ function buildHttpsUrl(target: Exclude<DeeplinkTarget, DeeplinkOpenPlaceTarget |
     case "lane-share":
       params.set("type", "lane-share");
       params.set("id", target.grantId);
+      break;
+    case "lane-share-link":
+      params.set("type", "lane-share-link");
+      params.set("id", target.token);
       break;
     case "bot":
       params.set("type", "bot");
@@ -883,6 +901,10 @@ function parseAdeUrl(url: URL, rawUrl: string): ParseResult {
     return buildLaneShareTarget(pathSegments.length === 1 ? safeDecode(pathSegments[0]) : "", rawUrl);
   }
 
+  if (host === "lane-share-link") {
+    return buildLaneShareLinkTarget(pathSegments.length === 1 ? safeDecode(pathSegments[0]) : "", rawUrl);
+  }
+
   if (host === "bot") {
     return buildBotTarget(pathSegments.length === 1 ? safeDecode(pathSegments[0]) : "", rawUrl);
   }
@@ -902,6 +924,12 @@ function buildBotTarget(botIdRaw: string, rawUrl: string): ParseResult {
   const botId = botIdRaw.trim();
   if (!isBotId(botId)) return { ok: false, error: { kind: "malformed", reason: "invalid scout id" }, rawUrl };
   return { ok: true, target: { kind: "bot", botId }, rawUrl };
+}
+
+function buildLaneShareLinkTarget(tokenRaw: string, rawUrl: string): ParseResult {
+  const token = laneShareLinkTokenOf(tokenRaw);
+  if (!token) return { ok: false, error: { kind: "malformed", reason: "invalid lane share link" }, rawUrl };
+  return { ok: true, target: { kind: "lane-share-link", token }, rawUrl };
 }
 
 function buildLaneShareTarget(grantIdRaw: string, rawUrl: string): ParseResult {
@@ -983,6 +1011,7 @@ function parseHttpsParams(url: URL, rawUrl: string): ParseResult {
   }
   if (type === "settings") return buildSettingsTarget(url.searchParams.get("id") ?? "", url.searchParams, rawUrl);
   if (type === "lane-share") return buildLaneShareTarget(url.searchParams.get("id") ?? "", rawUrl);
+  if (type === "lane-share-link") return buildLaneShareLinkTarget(url.searchParams.get("id") ?? "", rawUrl);
   if (type === "bot") return buildBotTarget(url.searchParams.get("id") ?? "", rawUrl);
   return { ok: false, error: { kind: "unknown_type", type }, rawUrl };
 }
@@ -1225,6 +1254,8 @@ export function describeTarget(target: DeeplinkTarget): string {
       return `${BRAND.NAME} setting`;
     case "lane-share":
       return "shared lane";
+    case "lane-share-link":
+      return "share link";
     case "bot":
       return BRAND.BOT_NOUN;
     case "open":
@@ -1318,6 +1349,9 @@ export function deeplinkToNavigationTarget(target: DeeplinkTarget): AppNavigatio
       return { kind: "settings", entryId: target.entryId, machineId: target.machineId ?? null };
     case "lane-share":
       return { kind: "lane-share", grantId: target.grantId };
+    case "lane-share-link":
+      // The shared lanes page asks the directory what the link is. No project needed.
+      return { kind: "route", route: `/shared?link=${encodeURIComponent(target.token)}` };
     case "bot":
       // The Scouts tab's page for one scout (W5's route). Account-level: no
       // project or machine to open first.

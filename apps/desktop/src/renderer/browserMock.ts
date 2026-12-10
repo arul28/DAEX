@@ -220,6 +220,7 @@ import { applyBrowserMockComputerSignIns } from "./browserMockComputerSignIns";
 import { browserMockCtoSpawnEvents } from "./browserMockCtoSpawns";
 import { browserMockScoutChatPolishEvents, browserMockScoutNotesEvents, browserMockScoutStallEvents } from "./browserMockScoutChatPolish";
 import { browserMockTeamBoard, browserMockTeamStartEvents } from "./browserMockTeamBoard";
+import { browserMockLaneShareEnabled, createBrowserMockLaneShare } from "./browserMockLaneShare";
 import type { TeamBoardArgs } from "../shared/types/teamBoard";
 
 import type { AdeAccountMachine, AdeAccountMachineWipe } from "../shared/types/account";
@@ -13624,6 +13625,8 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       givenRequests: async () => [],
       wake: async () => { throw new Error("Lane sharing isn't available in the browser preview."); },
     },
+    // `?mockLaneShare=1`: a shared lane with people, a request and a link (browserMockLaneShare.ts).
+    ...(browserMockLaneShareEnabled() ? createBrowserMockLaneShare(MOCK_LANES) : {}),
     remoteMcpCall: async <T,>(action: RemoteMcpAction, args?: Record<string, unknown>): Promise<T> =>
       (await browserMockRemoteMcp(action, args)) as T,
     keepAwakeGet: resolved(MOCK_KEEP_AWAKE_SNAPSHOT),

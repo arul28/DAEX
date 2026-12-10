@@ -761,6 +761,10 @@ export function createSyncService(args: SyncServiceArgs) {
     refreshGrants: () => laneShareGrants.refresh(),
     subscribeGrants: (listener) => laneShareGrants.subscribe(listener),
     notifyRequest: args.notifyLaneShareRequest,
+    prMergedForLane: (laneId) => {
+      const pr = args.prService.getForLane(laneId);
+      return pr ? pr.state === "merged" : null;
+    },
     onEvent: (event) => args.onLaneShareEvent?.(event),
     agentRate: brainLaneShareAgentRate,
     readDefaultRights: () => {

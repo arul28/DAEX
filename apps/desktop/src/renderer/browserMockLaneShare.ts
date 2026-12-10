@@ -1,0 +1,239 @@
+import { laneSharePresetRights, laneShareRiskLevel, type LaneSharePresetName, type LaneShareRights } from "../shared/laneShareRights";
+import type {
+  LaneShareGivenEntry,
+  LaneShareGiverRequestView,
+  LaneShareLinkView,
+  LaneShareLinksResult,
+} from "../shared/types/laneShare";
+
+/**
+ * Lane sharing in the browser preview with `?mockLaneShare=1`: the first
+ * worktree lane (or the first lane whose name contains the flag's
+ * value, `?mockLaneShare=phase 2`) is shared with three people (one connected now, one invite by
+ * GitHub still pending), someone asks to join through the link, and the lane
+ * has a knock link. Every action changes this in-memory state, so the Share
+ * panel can be clicked through. Without the flag the preview shares nothing.
+ */
+
+export function browserMockLaneShareEnabled(): boolean {
+  try {
+    return Boolean(new URLSearchParams(window.location.search).get("mockLaneShare"));
+  } catch {
+    return false;
+  }
+}
+
+function mockLaneShareLaneQuery(): string {
+  try {
+    const value = new URLSearchParams(window.location.search).get("mockLaneShare") ?? "";
+    return value === "1" ? "" : value.trim().toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+const HOUR = 3_600_000;
+const hex = (n: number) => Array.from({ length: n }, () => Math.floor(Math.random() * 16).toString(16)).join("");
+
+export function createBrowserMockLaneShare(lanes: ReadonlyArray<{ id: string; name?: string; laneType?: string }>) {
+  const query = mockLaneShareLaneQuery();
+  const lane = (query ? lanes.find((entry) => entry.laneType !== "primary" && (entry.name ?? "").toLowerCase().includes(query)) : null)
+    ?? lanes.find((entry) => entry.laneType !== "primary")
+    ?? lanes[0];
+  const laneId = lane?.id ?? "mock-lane";
+  const laneLabel = lane?.name ?? "checkout-redesign";
+  const now = Date.now();
+  const rightsOf = (preset: LaneSharePresetName): LaneShareRights => laneSharePresetRights(preset);
+  const entry = (patch: Partial<LaneShareGivenEntry> & { preset: LaneSharePresetName }): LaneShareGivenEntry => {
+    const rights = rightsOf(patch.preset);
+    return {
+      grantId: `ls_${hex(32)}`,
+      laneId,
+      receiverEmail: null,
+      state: "active",
+      endsAt: null,
+      createdAt: now - 3 * 24 * HOUR,
+      acceptedAt: now - 3 * 24 * HOUR,
+      inviteExpiresAt: null,
+      link: null,
+      repoKey: "github.com/acme/storefront",
+      projectLabel: "storefront",
+      laneLabel,
+      directoryRisk: laneShareRiskLevel(rights).level,
+      machineKey: "mock-machine",
+      local: true,
+      rights,
+      needsRights: false,
+      risk: laneShareRiskLevel(rights),
+      usage: { total: 14, today: 3, messagesLeftToday: rights.limits.messagesPerDay != null ? rights.limits.messagesPerDay - 3 : null, messagesLeftTotal: null, dailyResetAt: null },
+      connectedDevices: 0,
+      laneState: "active",
+      createdBy: "person",
+      receiverLabel: null,
+      receiverGithubLogin: null,
+      origin: "email",
+      lastSeenAt: null,
+      endsWhenPrMerges: false,
+      ...patch,
+    };
+  };
+  let shares: LaneShareGivenEntry[] = [
+    entry({ preset: "collaborate", receiverEmail: "maya@orbit.dev", receiverLabel: "Maya Okafor", connectedDevices: 1, lastSeenAt: now - 2 * 60_000 }),
+    entry({ preset: "suggest", receiverEmail: "theo@lindqvist.io", receiverLabel: "Theo Lindqvist", lastSeenAt: now - 3 * HOUR }),
+    entry({ preset: "watch", state: "pending", receiverGithubLogin: "priya-r", origin: "github", acceptedAt: null, inviteExpiresAt: now + 19 * HOUR, createdAt: now - 5 * HOUR }),
+  ];
+  const link = (kind: "knock" | "once", preset: LaneSharePresetName): LaneShareLinkView => {
+    const id = `lk_${hex(32)}`;
+    return {
+      id,
+      kind,
+      state: "open",
+      laneId,
+      machineKey: "mock-machine",
+      preset,
+      risk: laneShareRiskLevel(rightsOf(preset)).level,
+      endsAt: null,
+      expiresAt: kind === "once" ? Date.now() + 24 * HOUR : null,
+      createdAt: Date.now(),
+      claimedAt: null,
+      grantId: null,
+      url: kind === "knock" ? `https://ade-app.dev/open?type=lane-share-link&id=${id}` : null,
+    };
+  };
+  let links: LaneShareLinksResult = { knock: link("knock", "suggest"), once: [] };
+  let requests: LaneShareGiverRequestView[] = [{
+    id: `lr_${hex(32)}`,
+    kind: "join",
+    state: "pending",
+    laneId,
+    repoKey: "github.com/acme/storefront",
+    projectLabel: "storefront",
+    laneLabel,
+    giverLabel: "You",
+    grantId: null,
+    linkId: links.knock?.id ?? null,
+    wantedPreset: "suggest",
+    createdAt: now - 6 * 60_000,
+    decidedAt: null,
+    resultGrantId: null,
+    machineKey: "mock-machine",
+    requesterUserId: "user_jordan",
+    requesterLabel: "Jordan Avery",
+    requesterEmail: "jordan@avery.studio",
+    requesterGithubLogin: "javery",
+    note: "Reviewing the checkout flow before Friday's demo.",
+  }];
+  let guestWake = { laneId, guestWake: true, guestWakeMinutes: 120, usedMinutesToday: 35 };
+  const listeners = new Set<(event: { type: string; grantId?: string | null; laneId?: string | null; requestIds?: string[] }) => void>();
+  const emit = (event: { type: string; grantId?: string | null; laneId?: string | null; requestIds?: string[] }) => {
+    for (const listener of listeners) setTimeout(() => listener(event), 50);
+  };
+  const find = (grantId: unknown) => shares.find((share) => share.grantId === grantId);
+
+  const laneShare = {
+    list: async () => ({ shares, cliTyping: { available: true } as const }),
+    create: async (args: { laneId: string; receiverEmail?: string; receiverGithub?: { id: string; login: string }; rights: LaneShareRights }) => {
+      const created = entry({
+        preset: "watch",
+        laneId: args.laneId,
+        rights: args.rights,
+        risk: laneShareRiskLevel(args.rights),
+        state: "pending",
+        acceptedAt: null,
+        createdAt: Date.now(),
+        inviteExpiresAt: Date.now() + 24 * HOUR,
+        receiverEmail: args.receiverEmail ?? null,
+        receiverGithubLogin: args.receiverGithub?.login ?? null,
+        origin: args.receiverGithub ? "github" : "email",
+        link: `https://ade-app.dev/open?type=lane-share&id=${hex(8)}`,
+      });
+      shares = [...shares, created];
+      emit({ type: "lane_share_changed", grantId: created.grantId, laneId: created.laneId });
+      return { grantId: created.grantId, rights: args.rights, risk: laneShareRiskLevel(args.rights), directory: { emailSent: true, link: created.link ?? undefined } };
+    },
+    updateRights: async (args: { grantId: string; rights: LaneShareRights; endsAt?: number | null; endsWhenPrMerges?: boolean }) => {
+      shares = shares.map((share) => share.grantId === args.grantId
+        ? { ...share, rights: args.rights, risk: laneShareRiskLevel(args.rights), endsAt: args.endsAt !== undefined ? args.endsAt : share.endsAt, endsWhenPrMerges: args.endsWhenPrMerges ?? share.endsWhenPrMerges }
+        : share);
+      return { grantId: args.grantId, rights: args.rights, risk: laneShareRiskLevel(args.rights), appliedConnections: find(args.grantId)?.connectedDevices ?? 0, directorySynced: true, directoryMessage: null };
+    },
+    revoke: async (args: { grantId: string }) => {
+      shares = shares.filter((share) => share.grantId !== args.grantId);
+      return { grantId: args.grantId, closedConnections: 0, removedQueuedMessages: 0, runningTurnSessionIds: [], directoryRevoked: true, directoryMessage: null };
+    },
+    resendInvite: async (args: { grantId: string }) => ({ grantId: args.grantId, directory: { emailSent: true } }),
+    listReceived: async () => ({ shares: [], pendingInvitesUnavailable: false }),
+    leave: async (args: { grantId: string }) => ({ grantId: args.grantId, state: "left" }),
+    move: async () => { throw new Error("Moving chats isn't available in the browser preview."); },
+    links: async () => links,
+    createLink: async (args: { laneId: string; kind: "knock" | "once"; preset?: string; reset?: boolean }) => {
+      const preset = (args.preset ?? "suggest") as LaneSharePresetName;
+      const made = link(args.kind, preset);
+      if (args.kind === "knock") links = { ...links, knock: made };
+      else links = { ...links, once: [...links.once, made] };
+      const url = made.url ?? `https://ade-app.dev/open?type=lane-share-link&id=lo_${hex(43)}`;
+      return { link: made, url };
+    },
+    revokeLink: async (args: { linkId: string }) => {
+      if (links.knock?.id === args.linkId) links = { ...links, knock: null };
+      links = { ...links, once: links.once.filter((entry) => entry.id !== args.linkId) };
+      return { link: null };
+    },
+    listRequests: async () => ({ requests }),
+    approveRequest: async (args: { requestId: string; preset?: string }) => {
+      const request = requests.find((entry) => entry.id === args.requestId);
+      requests = requests.filter((entry) => entry.id !== args.requestId);
+      if (!request) throw new Error("That request was already answered.");
+      const preset = (args.preset ?? request.wantedPreset ?? "suggest") as LaneSharePresetName;
+      const joined = entry({ preset, receiverEmail: request.requesterEmail, receiverLabel: request.requesterLabel, origin: "request", createdAt: Date.now(), acceptedAt: Date.now() });
+      shares = [...shares, joined];
+      emit({ type: "lane_share_changed", grantId: joined.grantId, laneId: joined.laneId });
+      return { request: { ...request, state: "approved" as const }, grantId: joined.grantId, risk: joined.risk, wake: null };
+    },
+    denyRequest: async (args: { requestId: string }) => {
+      requests = requests.filter((entry) => entry.id !== args.requestId);
+      return { requestId: args.requestId };
+    },
+    laneSettings: async () => guestWake,
+    setLaneSettings: async (args: { laneId: string; guestWake: boolean; guestWakeMinutes?: number }) => {
+      guestWake = { ...guestWake, guestWake: args.guestWake, guestWakeMinutes: args.guestWakeMinutes ?? guestWake.guestWakeMinutes };
+      return guestWake;
+    },
+    onEvent: (cb: (event: never) => void) => {
+      const listener = cb as unknown as (event: { type: string }) => void;
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+  };
+
+  const laneShareGuest = {
+    listReceived: async () => ({ shares: [], pendingInvitesUnavailable: false }),
+    listGiven: async () => [
+      ...shares.map((share) => ({ ...share, local: false })),
+      entry({ preset: "watch", laneId: "other-lane", receiverEmail: "sam@northwind.co", receiverLabel: "Sam Rivera", state: "ended", local: false }),
+    ],
+    revokeGiven: async (args: { grantId: string }) => ({ grantId: args.grantId, state: "revoked" }),
+    open: async () => ({ role: "none" as const, grant: null }),
+    accept: async () => { throw new Error("Lane sharing isn't available in the browser preview."); },
+    leave: async (args: { grantId: string }) => ({ grantId: args.grantId, state: "left" }),
+    connect: async () => { throw new Error("Lane sharing isn't available in the browser preview."); },
+    openLink: async () => ({
+      kind: "knock" as const,
+      state: "open" as const,
+      isOwner: false,
+      giverLabel: "Arul",
+      projectLabel: "storefront",
+      laneLabel,
+      preset: "suggest" as const,
+      request: null,
+      grantId: null,
+    }),
+    joinLink: async () => ({ outcome: "requested" as const, request: { ...requests[0]!, state: "pending" as const } }),
+    knock: async () => ({ request: { ...requests[0]!, kind: "upgrade" as const } }),
+    myRequests: async () => [],
+    withdrawRequest: async () => ({ request: { ...requests[0]!, state: "withdrawn" as const } }),
+    givenRequests: async () => requests,
+    wake: async () => ({ outcome: "asked" as const, request: null, message: "Arul gets a note to wake it.", minutesLeftToday: null }),
+  };
+  return { laneShare, laneShareGuest };
+}

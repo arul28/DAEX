@@ -2989,6 +2989,9 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
                                                     More rights: the share sheet in the ${BRAND.NAME} app
     $ daex lanes share --lane <lane> --remove <email|grant id>
                                                     Stop a share of this lane
+    $ daex lanes share --lane <lane> --requests --text
+                                                    Open asks to join, for more access or to wake (read only)
+    $ daex lanes share --lane <lane> --link --text  The lane's share link, when it has one (read only)
     $ daex lanes actions --text                     List callable lane service methods
 `,
   git: `${ADE_BANNER}
@@ -8653,6 +8656,70 @@ function formatLaneShareEnd(endsAt: unknown): string {
 }
 
 /**
+ * `daex lanes share --requests`: open asks for the lane (join, more access,
+ * wake). Read only: approving and denying are a person's, in the app or on
+ * the phone.
+ */
+function buildLaneShareRequestsPlan(laneId: string): CliPlan {
+  return {
+    kind: "execute",
+    label: "lane share requests",
+    steps: [actionStep("result", "lane_share", "listRequests", {})],
+    shapeResult: (values) => {
+      const result = shareObject(unwrapActionEnvelope(values.result));
+      const requests = (Array.isArray(result.requests) ? result.requests : [])
+        .filter(isRecord)
+        .filter((request) => request.laneId === laneId)
+        .map((request) => ({
+          requestId: asString(request.id),
+          kind: asString(request.kind),
+          who: asString(request.requesterLabel) ?? asString(request.requesterEmail) ?? (asString(request.requesterGithubLogin) ? `@${asString(request.requesterGithubLogin)}` : null),
+          email: asString(request.requesterEmail),
+          wantedPreset: asString(request.wantedPreset),
+          note: asString(request.note),
+          createdAt: typeof request.createdAt === "number" ? request.createdAt : null,
+        }));
+      return { laneId, requests };
+    },
+    formatText: (value) => {
+      const requests = Array.isArray(shareObject(value).requests) ? (shareObject(value).requests as unknown[]).filter(isRecord) : [];
+      if (requests.length === 0) return "No open requests for this lane.";
+      const lines = requests.map((request) => {
+        const kind = request.kind === "wake" ? "asks to wake the computer" : request.kind === "upgrade" ? `asks for ${asString(request.wantedPreset) ?? "more access"}` : "asks to join";
+        const note = asString(request.note) ? ` "${asString(request.note)}"` : "";
+        return `${asString(request.who) ?? "Someone"} ${kind}.${note}`;
+      });
+      return [...lines, `Approve or deny in the ${BRAND.NAME} app or on your phone; agents can't.`].join("\n");
+    },
+  };
+}
+
+/** `daex lanes share --link`: the lane's knock link, when it has one. Agents never make links. */
+function buildLaneShareLinkPlan(laneId: string): CliPlan {
+  return {
+    kind: "execute",
+    label: "lane share link",
+    steps: [actionStep("result", "lane_share", "links", { laneId })],
+    shapeResult: (values) => {
+      const result = shareObject(unwrapActionEnvelope(values.result));
+      const knock = shareObject(result.knock);
+      return {
+        laneId,
+        link: asString(knock.url),
+        startsAs: asString(knock.preset),
+        oneTimeLinksOpen: Array.isArray(result.once) ? result.once.length : 0,
+      };
+    },
+    formatText: (value) => {
+      const result = shareObject(value);
+      const link = asString(result.link);
+      if (!link) return `This lane has no share link. Make one from the lane's Share button in the ${BRAND.NAME} app.`;
+      return [link, `Anyone signed in to ${BRAND.NAME} who opens it asks to join; the owner approves each person.`].join("\n");
+    },
+  };
+}
+
+/**
  * `ade lanes share`: the shares of one lane, a new Watch share (`--add`), or
  * stopping one (`--remove`). The machine that holds the lane decides: from
  * the CLI, an agent's shell or ADE MCP it makes only a Watch share, at most 5
@@ -8666,11 +8733,17 @@ function buildLaneSharePlan(args: string[]): CliPlan {
   const endsValue = readValue(args, ["--ends"]);
   const hideMachines = readFlag(args, ["--hide-machines"]);
   const hideModels = readFlag(args, ["--hide-models"]);
+  const requests = readFlag(args, ["--requests"]);
+  const linkOnly = readFlag(args, ["--link"]);
   // One flag per meaning: an unknown word is refused, never read as a list.
   const unknown = args.find((word) => !PARSED_SWITCHES.has(word));
   if (unknown !== undefined) {
-    throw new CliUsageError(`daex lanes share does not take ${unknown}. Use --lane, --add <email>, --remove <email|grant id>, --ends, --access watch, --hide-machines or --hide-models.`);
+    throw new CliUsageError(`daex lanes share does not take ${unknown}. Use --lane, --add <email>, --remove <email|grant id>, --ends, --access watch, --hide-machines, --hide-models, --requests or --link.`);
   }
+  if ((requests || linkOnly) && (add || remove)) throw new CliUsageError("--requests and --link only read; pass them without --add or --remove.");
+  if (requests && linkOnly) throw new CliUsageError("Pass --requests or --link, not both.");
+  if (requests) return buildLaneShareRequestsPlan(laneId);
+  if (linkOnly) return buildLaneShareLinkPlan(laneId);
   if (add && remove) throw new CliUsageError("Pass --add or --remove, not both.");
   if (!add && (preset != null || endsValue != null || hideMachines || hideModels)) {
     throw new CliUsageError("--access, --ends, --hide-machines and --hide-models go with --add <email>.");

@@ -249,10 +249,11 @@ export function laneShareEmailNote(directory: { emailSent?: boolean; emailNotSen
 
 /** A guest's display label when the owner views a share: name first, else email, else fallback. */
 export function laneShareGuestLabel(
-  entry: Pick<LaneShareGivenEntry, "receiverLabel" | "receiverEmail"> | null | undefined,
+  entry: (Pick<LaneShareGivenEntry, "receiverLabel" | "receiverEmail"> & { receiverGithubLogin?: string | null }) | null | undefined,
   fallback = "Guest",
 ): string {
-  return entry?.receiverLabel?.trim() || entry?.receiverEmail?.trim() || fallback;
+  const github = entry?.receiverGithubLogin?.trim();
+  return entry?.receiverLabel?.trim() || entry?.receiverEmail?.trim() || (github ? `@${github}` : "") || fallback;
 }
 
 /** Seeds `run.models` with `defaultModels` when `startChats` is on and no models are picked yet. */

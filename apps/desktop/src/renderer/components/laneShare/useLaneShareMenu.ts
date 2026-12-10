@@ -1,12 +1,9 @@
 import { useMemo } from "react";
 import type { LaneType, OpenProjectBinding } from "../../../shared/types";
-import { useAdeCloudLaneForBinding } from "../../state/adeCloudLaneIndex";
 import { stopSharingLaneWithAll } from "./laneShareActions";
 import { isLiveLaneShare } from "./laneShareModel";
 import { openLaneShareSheet, useLaneShareList } from "./laneShareStore";
-import { BRAND } from "../../../shared/brand";
 
-const CLOUD_REASON = { short: "Not for cloud lanes yet", detail: `Lanes on ${BRAND.CLOUD_NAME} can't be shared yet.` } as const;
 const PRIMARY_REASON = { short: "Main checkout", detail: "The main checkout can't be shared. Share a lane instead." } as const;
 
 /** The share entries a lane menu offers (`buildLaneMenuGroups`' `share`). */
@@ -36,10 +33,9 @@ export function useLaneShareMenu(args: {
   laneType?: LaneType | null;
 }): LaneMenuShareArgs | null {
   const { key, entry, pin } = useLaneShareList(args.pin, { enabled: !args.disabled && Boolean(args.laneId) });
-  // Sharing is for lanes on the person's own computers for now: a lane's ADE
-  // Cloud computer would wake and spend the owner's hours for a guest.
-  const onCloud = useAdeCloudLaneForBinding(args.pin ?? null) != null;
-  const disabledReason = onCloud ? CLOUD_REASON : args.laneType === "primary" ? PRIMARY_REASON : null;
+  // A cloud lane is shared too: guests get in while its computer is awake,
+  // and wake it only when the owner allows it (the lane's Share panel).
+  const disabledReason = args.laneType === "primary" ? PRIMARY_REASON : null;
   const pinKey = pin?.key ?? null;
   const shares = entry?.shares;
   return useMemo(() => {

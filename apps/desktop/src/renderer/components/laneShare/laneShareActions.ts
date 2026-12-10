@@ -3,7 +3,7 @@ import type { LaneShareGivenEntry } from "../../../shared/types/laneShare";
 import { showToast } from "../app/toast/toastStore";
 import { confirmDialog } from "../ui/dialog";
 import { laneShareGuestLabel, laneShareProblem } from "./laneShareModel";
-import { markLaneShareRevokePending, reloadLaneShares } from "./laneShareStore";
+import { markLaneShareRemoving, markLaneShareRevokePending, reloadLaneShares } from "./laneShareStore";
 import { requirePin } from "../../lib/requirePin";
 
 /** The one toast for revokes that failed (each line names the guest and why). */
@@ -113,4 +113,48 @@ export async function stopSharingLaneWithAll(args: {
   });
   if (!ok) return;
   await revokeLaneShares(args.shares, args.pin, args.listKey);
+}
+
+/** How long Remove can be undone before the share stops. */
+export const LANE_SHARE_UNDO_MS = 6_000;
+const pendingRemovals = new Map<string, ReturnType<typeof setTimeout>>();
+
+/**
+ * Remove with Undo: the person leaves the list now, and the share stops when
+ * the 6 seconds pass without an Undo. The guest keeps access during those
+ * seconds; nothing is told to the directory until then. The timer is the
+ * window's, so closing the popover does not cancel it.
+ */
+export function removeLaneShareWithUndo(args: {
+  entry: Pick<LaneShareGivenEntry, "grantId" | "receiverEmail">;
+  name: string;
+  pin: OpenProjectBinding | null;
+  listKey: string | null;
+}): void {
+  const { entry } = args;
+  if (pendingRemovals.has(entry.grantId)) return;
+  markLaneShareRemoving(entry.grantId, true);
+  const toastId = `lane-share-remove-${entry.grantId}`;
+  const timer = setTimeout(() => {
+    pendingRemovals.delete(entry.grantId);
+    void revokeLaneShares([entry], args.pin, args.listKey).finally(() => markLaneShareRemoving(entry.grantId, false));
+  }, LANE_SHARE_UNDO_MS);
+  pendingRemovals.set(entry.grantId, timer);
+  showToast({
+    id: toastId,
+    tone: "info",
+    title: `Removed ${args.name}`,
+    message: "They lose access in a few seconds.",
+    durationMs: LANE_SHARE_UNDO_MS,
+    actions: [{
+      label: "Undo",
+      onClick: () => {
+        const pending = pendingRemovals.get(entry.grantId);
+        if (!pending) return;
+        clearTimeout(pending);
+        pendingRemovals.delete(entry.grantId);
+        markLaneShareRemoving(entry.grantId, false);
+      },
+    }],
+  });
 }

@@ -5,6 +5,7 @@ import {
   directoryString as str,
   isLaneShareGrantRecord as isGrantRecord,
   LANE_SHARE_GRANT_ID_PATTERN,
+  LANE_SHARE_LINK_TOKEN_PATTERN,
   LANE_SHARE_TICKET_PATTERN as TICKET_PATTERN,
   laneShareDirectoryError as directoryError,
 } from "./laneShareDirectory";
@@ -42,7 +43,7 @@ import { BRAND } from "./brand";
 const RELAY_CONNECT_PATH = /^\/connect\/[A-Za-z0-9._:-]{1,256}$/;
 
 /** A knock link's id or a one-use link's secret (`linksContract.ts`). */
-const LINK_TOKEN = /^(?:lk_[0-9a-f]{32}|lo_[A-Za-z0-9_-]{43})$/;
+const LINK_TOKEN = LANE_SHARE_LINK_TOKEN_PATTERN;
 const REQUEST_ID = /^lr_[0-9a-f]{32}$/;
 const PRESETS = new Set(["watch", "comment", "suggest", "collaborate"]);
 

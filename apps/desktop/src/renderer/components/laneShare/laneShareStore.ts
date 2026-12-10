@@ -2,7 +2,7 @@ import { useEffect, useMemo } from "react";
 import { create } from "zustand";
 import type { OpenProjectBinding } from "../../../shared/types";
 import type { LaneShareCliTyping } from "../../../shared/laneShareRights";
-import type { LaneShareGivenEntry } from "../../../shared/types/laneShare";
+import type { LaneShareGivenEntry, LaneShareGiverRequestView } from "../../../shared/types/laneShare";
 import { useAppStore, useRootAppStore } from "../../state/appStore";
 import { laneShareProblem, type LaneShareProblem } from "./laneShareModel";
 import { logRendererDebugEvent } from "../../lib/debugLog";
@@ -40,6 +40,14 @@ export type LaneShareSheetRequest = {
   machineName: string | null;
   /** Open on this guest; omitted opens the invite form. */
   grantId?: string | null;
+  /** Where the panel opens from (a menu item's or a toast's position). Omitted: the top middle of the window. */
+  anchor?: { x: number; y: number } | null;
+};
+
+/** Open join, more-access and wake requests of one machine's lanes (`lane_share.listRequests`). */
+export type LaneShareRequestsEntry = {
+  status: "loading" | "ready" | "error";
+  requests: LaneShareGiverRequestView[];
 };
 
 type LaneShareStoreState = {
@@ -51,9 +59,13 @@ type LaneShareStoreState = {
    * finishes it.
    */
   revokePending: Record<string, true>;
+  /** Requests per list key (the same machine as the share list). */
+  requests: Record<string, LaneShareRequestsEntry>;
+  /** Shares removed in this window and waiting out their Undo: hidden from every list. */
+  removing: Record<string, true>;
 };
 
-export const useLaneShareStore = create<LaneShareStoreState>(() => ({ lists: {}, sheet: null, revokePending: {} }));
+export const useLaneShareStore = create<LaneShareStoreState>(() => ({ lists: {}, sheet: null, revokePending: {}, requests: {}, removing: {} }));
 
 const EMPTY: LaneShareGivenEntry[] = [];
 const inFlight = new Map<string, Promise<void>>();
@@ -152,6 +164,7 @@ function retainLaneShares(key: string, pin: OpenProjectBinding | null): () => vo
       unsubscribe = !pin ? null : window.ade?.laneShare?.onEvent((event) => {
         if (event.type === "lane_share_changed") scheduleReload(key, pin, CHANGE_RELOAD_MS);
         else if (event.type === "lane_share_presence_changed") scheduleReload(key, pin, PRESENCE_RELOAD_MS);
+        else if (event.type === "lane_share_requests_changed") void loadLaneShareRequests(key, pin, { announce: true });
       }, pin) ?? null;
     } catch (error) {
       // No event stream (an older runtime): the list is read on mount and on actions only.
@@ -164,6 +177,7 @@ function retainLaneShares(key: string, pin: OpenProjectBinding | null): () => vo
     // revoked at the account with that computer off). The cached rows show
     // until the read answers.
     void loadLaneShares(key, pin);
+    void loadLaneShareRequests(key, pin, { announce: false });
   }
   return () => {
     const holder = retained.get(key);
@@ -233,4 +247,80 @@ export function openLaneShareSheet(request: LaneShareSheetRequest): void {
 
 export function closeLaneShareSheet(): void {
   useLaneShareStore.setState({ sheet: null });
+}
+
+const requestsInFlight = new Map<string, Promise<void>>();
+const EMPTY_REQUESTS: LaneShareGiverRequestView[] = [];
+type RequestsListener = (key: string, pin: OpenProjectBinding | null, fresh: readonly LaneShareGiverRequestView[]) => void;
+const requestListeners = new Set<RequestsListener>();
+
+/** Runs with the requests a read found that this window had not seen (the sticky request toast). */
+export function onNewLaneShareRequests(listener: RequestsListener): () => void {
+  requestListeners.add(listener);
+  return () => {
+    requestListeners.delete(listener);
+  };
+}
+
+/**
+ * Reads the machine's open requests. `announce`: requests this window has not
+ * seen go to the request toast (an event, not the first read on mount, so a
+ * window that opens does not replay old asks as new).
+ */
+export function loadLaneShareRequests(key: string, pin: OpenProjectBinding | null, options: { announce: boolean }): Promise<void> {
+  const running = requestsInFlight.get(key);
+  if (running) return running;
+  const listRequests = window.ade?.laneShare?.listRequests;
+  if (!pin || typeof listRequests !== "function") return Promise.resolve();
+  const previous = useLaneShareStore.getState().requests[key];
+  const request = (async () => {
+    try {
+      const result = await listRequests(pin);
+      const requests = Array.isArray(result?.requests) ? result.requests : EMPTY_REQUESTS;
+      const known = new Set((previous?.requests ?? []).map((entry) => entry.id));
+      useLaneShareStore.setState((state) => ({ requests: { ...state.requests, [key]: { status: "ready", requests } } }));
+      const fresh = options.announce ? requests.filter((entry) => !known.has(entry.id)) : [];
+      if (fresh.length > 0) {
+        for (const listener of requestListeners) {
+          try {
+            listener(key, pin, fresh);
+          } catch (error) {
+            logRendererDebugEvent("lane_share.requests_listener_failed", { error: error instanceof Error ? error.message : String(error) });
+          }
+        }
+      }
+    } catch (error) {
+      // An older host has no requests: the popover simply shows none.
+      logRendererDebugEvent("lane_share.requests_read_failed", { error: error instanceof Error ? error.message : String(error) });
+      useLaneShareStore.setState((state) => ({ requests: { ...state.requests, [key]: { status: "error", requests: previous?.requests ?? EMPTY_REQUESTS } } }));
+    } finally {
+      requestsInFlight.delete(key);
+    }
+  })();
+  requestsInFlight.set(key, request);
+  return request;
+}
+
+/** One machine's open requests, read with its share list (`useLaneShareList` loads and listens). */
+export function useLaneShareRequests(key: string | null): LaneShareGiverRequestView[] {
+  return useLaneShareStore((s) => (key ? s.requests[key]?.requests ?? EMPTY_REQUESTS : EMPTY_REQUESTS));
+}
+
+/** Drops an answered request at once; the next read confirms it. */
+export function forgetLaneShareRequest(key: string | null, requestId: string): void {
+  if (!key) return;
+  useLaneShareStore.setState((state) => {
+    const entry = state.requests[key];
+    if (!entry) return {};
+    return { requests: { ...state.requests, [key]: { ...entry, requests: entry.requests.filter((request) => request.id !== requestId) } } };
+  });
+}
+
+export function markLaneShareRemoving(grantId: string, removing: boolean): void {
+  useLaneShareStore.setState((state) => {
+    const next = { ...state.removing };
+    if (removing) next[grantId] = true;
+    else delete next[grantId];
+    return { removing: next };
+  });
 }

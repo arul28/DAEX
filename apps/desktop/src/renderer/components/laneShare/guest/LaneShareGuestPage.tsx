@@ -2,7 +2,7 @@ import React from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { ArrowLeft, UsersThree } from "@phosphor-icons/react";
 import type { LaneShareOpenResult, LaneShareReceivedEntry } from "../../../../shared/types/laneShare";
-import { LANE_SHARE_GRANT_ID_PATTERN, LANE_SHARING_UNAVAILABLE, LANE_SHARING_UNAVAILABLE_MESSAGE } from "../../../../shared/laneShareDirectory";
+import { LANE_SHARE_GRANT_ID_PATTERN, LANE_SHARING_UNAVAILABLE, LANE_SHARING_UNAVAILABLE_MESSAGE, laneShareLinkTokenOf } from "../../../../shared/laneShareDirectory";
 import { Banner } from "../../ui/notice";
 import { cn } from "../../ui/cn";
 import { showToast } from "../../app/toast/toastStore";
@@ -24,6 +24,7 @@ import { LaneShareGuestView } from "./LaneShareGuestView";
 import { LaneShareMeta, LaneShareState } from "../laneShareUi";
 import { LANE_SHARE_GUEST_ROUTE, laneShareGuestPath } from "./laneShareGuestRoute";
 import { openLaneShare } from "./laneShareOpen";
+import { LaneShareLinkLanding, LaneShareRequestAsThisAccount } from "./LaneShareLinkLanding";
 import { BRAND } from "../../../../shared/brand";
 
 /**
@@ -149,6 +150,8 @@ export function LaneShareGuestPage() {
   const sessionId = grantId ? params.get("session") : null;
   /** `view=lane`: the lane's own page (start a chat), not its newest chat. */
   const laneView = params.get("view") === "lane";
+  /** `link=<token>`: a share link (`daex://lane-share-link/<token>`): ask to join, or take a one-time link. */
+  const linkToken = grantId ? null : laneShareLinkTokenOf(params.get("link"));
   const received = useLaneShareGuestStore((state) => state.received);
   const receivedStatus = useLaneShareGuestStore((state) => state.receivedStatus);
   const receivedProblem = useLaneShareGuestStore((state) => state.receivedProblem);
@@ -206,8 +209,8 @@ export function LaneShareGuestPage() {
   // "pick one" page.
   const first = active[0] ?? invites[0] ?? null;
   React.useEffect(() => {
-    if (!grantId && first) select(first.grantId, null, { replace: true });
-  }, [first, grantId, select]);
+    if (!grantId && !linkToken && first) select(first.grantId, null, { replace: true });
+  }, [first, grantId, linkToken, select]);
 
   // An open lane with no chat picked opens its newest chat.
   const sessions = useLaneShareGuestStore((state) => (listed?.state === "active" ? state.sessions[listed.grantId] : undefined));
@@ -232,7 +235,9 @@ export function LaneShareGuestPage() {
   const pendingListed = listed && (listed.state === "pending" || listed.state === "expired") ? listed : null;
 
   let main: React.ReactNode;
-  if (unavailable) {
+  if (linkToken) {
+    main = <LaneShareLinkLanding token={linkToken} />;
+  } else if (unavailable) {
     main = centered(
       <Banner
         layout="inline"
@@ -286,17 +291,20 @@ export function LaneShareGuestPage() {
       main = <OwnShareRedirect grantId={grantId} />;
     } else if (role === "none" || !grant) {
       main = centered(
-        <Banner
-          layout="inline"
-          model={{
-            id: "lane-share-not-yours",
-            tone: "warning",
-            title: "This invite is for another account",
-            detail: "Sign in with the account the invite went to, then open the link again.",
-            report: false,
-            actions: [{ label: "Switch account", onClick: () => navigate("/account") }],
-          }}
-        />,
+        <div className="flex flex-col gap-3">
+          <Banner
+            layout="inline"
+            model={{
+              id: "lane-share-not-yours",
+              tone: "warning",
+              title: "This invite is for another account",
+              detail: "Sign in with the account the invite went to, or ask the owner to let this account in.",
+              report: false,
+              actions: [{ label: "Switch account", onClick: () => navigate("/account") }],
+            }}
+          />
+          <LaneShareRequestAsThisAccount grantId={grantId} />
+        </div>,
       );
     } else if (grant.state === "pending" || grant.state === "expired") {
       main = <InviteStrip entry={grant} onAccepted={openAccepted} />;

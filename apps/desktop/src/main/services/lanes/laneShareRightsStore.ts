@@ -84,6 +84,9 @@ export function ensureLaneShareRightsSchema(db: Pick<AdeDb, "run" | "all">): voi
   if (!columns.some((column) => column.name === "last_seen_at")) {
     db.run(`alter table ${LANE_SHARE_RIGHTS_TABLE} add column last_seen_at integer`);
   }
+  if (!columns.some((column) => column.name === "ends_on_pr_merge")) {
+    db.run(`alter table ${LANE_SHARE_RIGHTS_TABLE} add column ends_on_pr_merge integer not null default 0`);
+  }
   db.run(`create index if not exists idx_${LANE_SHARE_RIGHTS_TABLE}_lane on ${LANE_SHARE_RIGHTS_TABLE}(lane_id)`);
   db.run(`
     create table if not exists ${LANE_SHARE_LINK_RIGHTS_TABLE} (
@@ -118,6 +121,7 @@ type RightsRow = {
   missing_since: number | null;
   created_by: string | null;
   last_seen_at?: number | null;
+  ends_on_pr_merge?: number | null;
 };
 
 export type LaneShareRightsRecord = {
@@ -133,6 +137,8 @@ export type LaneShareRightsRecord = {
   updatedAt: number;
   /** When a device of the guest last connected or left. Null: never connected. */
   lastSeenAt: number | null;
+  /** The share ends once the lane's pull request merges (the host checks). */
+  endsOnPrMerge: boolean;
 };
 
 export type LaneShareMessageClaim = { grantId: string; dayKey: string };
@@ -199,6 +205,7 @@ function toRecord(row: RightsRow): LaneShareRightsRecord {
     createdAt: Number(row.created_at) || 0,
     updatedAt: Number(row.updated_at) || 0,
     lastSeenAt: row.last_seen_at == null ? null : Number(row.last_seen_at) || null,
+    endsOnPrMerge: Number(row.ends_on_pr_merge) === 1,
   };
 }
 
@@ -287,6 +294,16 @@ export function createLaneShareRightsStore(options: {
       const record = toRecord(row(args.grantId)!);
       cacheRecord(args.grantId, record);
       return record;
+    },
+
+    /** End the share when the lane's pull request merges, or stop doing so. */
+    setEndsOnPrMerge(grantId: string, on: boolean): void {
+      db.run(`update ${LANE_SHARE_RIGHTS_TABLE} set ends_on_pr_merge = ?, updated_at = ? where grant_id = ?`, [on ? 1 : 0, now(), grantId]);
+    },
+
+    /** Shares that end when their lane's pull request merges. */
+    listEndingOnPrMerge(): LaneShareRightsRecord[] {
+      return db.all<RightsRow>(`select * from ${LANE_SHARE_RIGHTS_TABLE} where ends_on_pr_merge = 1`).map(toRecord);
     },
 
     /** A device of the guest connected or left: the owner's "seen" time. */

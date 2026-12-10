@@ -9639,6 +9639,7 @@ export function createSyncRemoteCommandService(args: SyncRemoteCommandServiceArg
       rights: payload.rights,
       endsAt: payload.endsAt,
       confirmHighRisk: payload.confirmHighRisk,
+      endsWhenPrMerges: payload.endsWhenPrMerges,
     }, "person")));
   register("laneShare.revoke", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) =>
     await laneShareCall((service) => service.revoke({

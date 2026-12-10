@@ -113,6 +113,8 @@ export type LaneShareGivenEntry = {
   origin?: string | null;
   /** When a device of the guest last connected to or left this machine (host clock). Null: never here. */
   lastSeenAt?: number | null;
+  /** The share ends once the lane's pull request merges (checked by this machine). */
+  endsWhenPrMerges?: boolean;
 };
 
 export type LaneShareListArgs = {
@@ -160,6 +162,8 @@ export type LaneShareUpdateRightsArgs = {
   grantId: string;
   rights: LaneShareRights;
   endsAt?: number | null;
+  /** Ends the share when the lane's pull request merges. Absent: unchanged. */
+  endsWhenPrMerges?: boolean;
   confirmHighRisk?: boolean;
 };
 

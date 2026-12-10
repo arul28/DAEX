@@ -238,6 +238,7 @@ export function LaneShareRightsPanel({
   detailsOpen: detailsOpenInitial = false,
   folded = false,
   runtimePin = null,
+  afterEnd = null,
 }: {
   rights: LaneShareRights;
   endsAt: number | null;
@@ -262,6 +263,8 @@ export function LaneShareRightsPanel({
   folded?: boolean;
   /** The lane's machine, whose models the Models picker lists. Null: this window's machine (the saved defaults). */
   runtimePin?: OpenProjectBinding | null;
+  /** A row right under "Ends": another way the share ends (a share's own). */
+  afterEnd?: React.ReactNode;
 }) {
   const set = <G extends "see" | "speak" | "run" | "decide" | "privacy">(group: G, patch: Partial<LaneShareRights[G]>) =>
     onChange({ ...rights, [group]: { ...rights[group], ...patch } });
@@ -323,6 +326,7 @@ export function LaneShareRightsPanel({
             )}
           />
         ) : null}
+        {showEnd ? afterEnd : null}
         <ToggleRow
           title="Hide my machines"
           hint="They see no machine name or kind." checked={rights.privacy.hideMachines} disabled={disabled} onChange={(hideMachines) => set("privacy", { hideMachines })} />
