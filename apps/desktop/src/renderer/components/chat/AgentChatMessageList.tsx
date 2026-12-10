@@ -6508,6 +6508,7 @@ export function estimateTranscriptRowHeight(
     case "plan":
     case "error":
     case "todo_update":
+      return 96;
     case "subagent_spawn_anchor":
     case "subagent_result_card":
       return 56;

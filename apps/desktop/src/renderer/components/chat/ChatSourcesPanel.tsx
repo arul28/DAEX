@@ -203,9 +203,12 @@ export function ChatSourcesPanel({
   const viewKey = turnSources ? `turn:${turnId}` : "all";
   const [collapsed, setCollapsed] = useState(false);
 
-  // Opened from a turn's chip: bring the section into view inside the drawer.
+  // Opened from a turn's chip: expand if collapsed and bring the section into view.
   useEffect(() => {
-    if (turnSources) rootRef.current?.scrollIntoView?.({ block: "start" });
+    if (turnSources) {
+      setCollapsed(false);
+      rootRef.current?.scrollIntoView?.({ block: "start" });
+    }
   }, [turnId, turnSources]);
 
   if (list.length === 0) return null;
@@ -233,7 +236,10 @@ export function ChatSourcesPanel({
         action={turnSources ? (
           <button
             type="button"
-            onClick={onShowAll}
+            onClick={() => {
+              setCollapsed(false);
+              onShowAll?.();
+            }}
             className="rounded px-1.5 py-0.5 font-sans text-[10.5px] text-fg/45 transition-colors hover:bg-fg/[0.04] hover:text-fg/75"
             data-testid="chat-sources-show-all"
           >

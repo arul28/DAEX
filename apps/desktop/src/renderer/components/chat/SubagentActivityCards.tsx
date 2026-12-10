@@ -176,6 +176,25 @@ const SUBAGENT_STATUS_WORD_TONE: Record<SubagentCardStatus, string> = {
  * tooltip. Fills its grid cell (`h-full`), so cards in one grid row are
  * equally tall.
  */
+const ANIMATED_SUBAGENT_KEYS = new Set<string>();
+const MAX_ANIMATED_SUBAGENT_KEYS = 500;
+
+/**
+ * Claim the one-shot spawn entrance for `agentKey` on first running mount.
+ * Returns `false` if this card already animated (e.g. virtualizer scroll remount
+ * or collapsing/re-expanding `SubagentRunGroup`) so it never flashes invisible.
+ */
+function claimSubagentSpawnAnimation(agentKey: string, status: SubagentCardStatus): boolean {
+  if (status !== "running") return false;
+  if (ANIMATED_SUBAGENT_KEYS.has(agentKey)) return false;
+  if (ANIMATED_SUBAGENT_KEYS.size >= MAX_ANIMATED_SUBAGENT_KEYS) {
+    const oldest = ANIMATED_SUBAGENT_KEYS.values().next().value;
+    if (oldest !== undefined) ANIMATED_SUBAGENT_KEYS.delete(oldest);
+  }
+  ANIMATED_SUBAGENT_KEYS.add(agentKey);
+  return true;
+}
+
 function SubagentCardFrame({
   agentKey,
   status,
@@ -219,9 +238,9 @@ function SubagentCardFrame({
   openTitle: string;
   testId?: string;
 }) {
-  // Play the one-shot spawn entrance only for cards born in the running state;
-  // settled cards scrolled into view from history stay still.
-  const [animateEnter] = useState(() => status === "running");
+  // Play the one-shot spawn entrance once per agentKey when born running;
+  // virtualizer remounts, group collapse/expand, and historical cards stay still.
+  const [animateEnter] = useState(() => claimSubagentSpawnAnimation(agentKey, status));
   const normalizedOverview = overview?.trim() || null;
   const glyphShowsProvider = !workflowName && subagentGlyphShowsProvider({
     id: agentKey,
@@ -283,6 +302,7 @@ function SubagentCardFrame({
             </span>
           ) : null}
           <span className="sr-only">{statusWord}</span>
+          {!normalizedOverview && !glyphShowsProvider ? <SubagentProviderMark provider={provider} size={12} /> : null}
           {metrics ? (
             <span
               className={cn(
@@ -592,12 +612,11 @@ export function SubagentResultCard({
 
 /**
  * Per-card span classes for the card grid. The grid has six tracks (the least
- * common multiple of 1, 2, and 3 columns), and each card spans `6 / columns`
- * of them, except in a short last row, whose cards share the full width
- * equally (`subagentCardGridSpan`). Which column count applies comes from a
- * container query on the grid's own width, at the same breakpoints as
- * `subagentCardGridColumns` (two columns from 472px, three from 712px). The
- * class strings are literal so Tailwind can see them.
+ * common multiple of 1, 2, and 3 columns): four cards form a balanced 2 × 2
+ * grid, a lone card stays half-width on wide panes, and a single trailing card
+ * keeps normal column width rather than stretching across all six tracks
+ * (`subagentCardGridSpan`). Breakpoints match `subagentCardGridColumns` (two
+ * columns from 472px, three from 712px). Literal strings keep Tailwind happy.
  */
 const SPAN_ONE_COLUMN = "col-span-6";
 const SPAN_AT_TWO_COLUMNS: Record<number, string> = {
@@ -701,7 +720,9 @@ export function SubagentRunHeader({
             ? "bg-[color:var(--color-accent-bright,#C4B5FD)] motion-safe:animate-pulse"
             : hasFailed
               ? "bg-rose-400/80"
-              : "bg-emerald-400/70",
+              : counts.stopped > 0 && counts.completed === 0
+                ? "bg-amber-400/70"
+                : "bg-emerald-400/70",
         )}
       />
       <span className={cn("min-w-0 truncate", SUBAGENT_RUN_HEADER_TEXT)}>

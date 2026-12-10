@@ -221,13 +221,14 @@ export function GoalFooterRow({
       onClick={() => {
         if (!busy) setEditing(true);
       }}
+      disabled={busy}
       testId="chat-goal-footer-row"
       title={locked
         ? `${providerLabel} takes goal changes between turns`
         : `Give ${providerLabel} a goal to keep working toward`}
       icon={<Target aria-hidden size={12} weight="bold" className="shrink-0 text-amber-300/75" />}
       label="Goal"
-      status={pending ? "Saving…" : "Set a goal"}
+      status={pending ? "Saving…" : locked ? "Between turns" : "Set a goal"}
     />
   );
 }

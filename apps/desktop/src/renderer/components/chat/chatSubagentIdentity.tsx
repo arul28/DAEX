@@ -61,16 +61,16 @@ export function chatSubagentColor(id: string): string {
 }
 
 const SUBAGENT_ROLE_ICONS: ReadonlyArray<{ pattern: RegExp; Icon: Icon }> = [
-  { pattern: /\b(explore|explor|research|search|find|grep|investigat|discover|scan)\b/i, Icon: MagnifyingGlass },
-  { pattern: /\b(plan|architect|design|spec|strateg|roadmap)\b/i, Icon: Compass },
-  { pattern: /\b(review|audit|secur|guard|quality|lint|inspect)\b/i, Icon: ShieldCheck },
-  { pattern: /\b(test|qa|verify|check|perf|bench|probe|eval)\b/i, Icon: Flask },
-  { pattern: /\b(bash|shell|terminal|cmd|exec|cli)\b/i, Icon: Terminal },
-  { pattern: /\b(browser|web|crawl|scrape|fetch|http|site)\b/i, Icon: Globe },
-  { pattern: /\b(db|database|sql|schema|migrat|data|analytics)\b/i, Icon: Database },
-  { pattern: /\b(git|pr|merge|branch|ship|release|deploy)\b/i, Icon: GitBranch },
-  { pattern: /\b(doc|docs|guide|readme|write|summar|note)\b/i, Icon: FileText },
-  { pattern: /\b(code|edit|implement|fix|build|dev|refactor|engineer|coder|debug)\b/i, Icon: Code },
+  { pattern: /\b(?:explor\w*|research\w*|search\w*|find\w*|grep|investigat\w*|discover\w*|scan\w*)\b/i, Icon: MagnifyingGlass },
+  { pattern: /\b(?:plan\w*|architect\w*|design\w*|spec|strateg\w*|roadmap)\b/i, Icon: Compass },
+  { pattern: /\b(?:review\w*|audit\w*|secur\w*|guard\w*|quality|lint\w*|inspect\w*)\b/i, Icon: ShieldCheck },
+  { pattern: /\b(?:test\w*|qa|verif\w*|check\w*|perf|bench\w*|probe|eval\w*)\b/i, Icon: Flask },
+  { pattern: /\b(?:bash|shell|terminal|cmd|exec\w*|cli)\b/i, Icon: Terminal },
+  { pattern: /\b(?:browser|web|crawl\w*|scrap\w*|fetch\w*|http|site)\b/i, Icon: Globe },
+  { pattern: /\b(?:db|database|sql|schema|migrat\w*|data|analytics)\b/i, Icon: Database },
+  { pattern: /\b(?:git|pr|merge|branch|ship|release|deploy\w*)\b/i, Icon: GitBranch },
+  { pattern: /\b(?:doc|docs|guide|readme|writ\w*|summar\w*|note\w*)\b/i, Icon: FileText },
+  { pattern: /\b(?:code\w*|edit\w*|implement\w*|fix\w*|build\w*|dev|refactor\w*|engineer\w*|debug\w*)\b/i, Icon: Code },
 ];
 
 const GENERIC_AGENT_TYPES = new Set([
@@ -105,17 +105,19 @@ export function subagentRoleIcon(agentType?: string | null): Icon | null {
   if (!raw) return null;
   const normalized = raw.toLowerCase().replace(/^.*[/\\:]/, "");
   if (!normalized || GENERIC_AGENT_TYPES.has(normalized)) return null;
+  // Normalize underscores/hyphens so names like `code_reviewer` or `repo-explorer` match word boundaries.
+  const words = normalized.replace(/[_-]+/g, " ");
   for (const entry of SUBAGENT_ROLE_ICONS) {
-    if (entry.pattern.test(normalized)) return entry.Icon;
+    if (entry.pattern.test(words)) return entry.Icon;
   }
   return null;
 }
 
 /**
- * Resolve a provider string (or chat tool type like `"claude-chat"`) to a
- * known provider with a real logo. Returns `null` for custom or unknown
- * providers so callers never fall back to `chatToolTypeForProvider`'s
- * `"opencode-chat"` default and draw the wrong provider's logo.
+ * Resolve a provider string (or chat/CLI tool type like `"claude-chat"`,
+ * `"cursor-cli"`, `"codex-orchestrated"`) to a known provider with a real logo.
+ * Returns `null` for custom or unknown providers so callers never fall back to
+ * `chatToolTypeForProvider`'s `"opencode-chat"` default and draw the wrong logo.
  */
 export function resolveKnownSubagentProvider(provider?: string | null): KnownChatProvider | null {
   const raw = provider?.trim().toLowerCase();
@@ -123,7 +125,15 @@ export function resolveKnownSubagentProvider(provider?: string | null): KnownCha
   if (Object.hasOwn(CHAT_TOOL_TYPE_BY_PROVIDER, raw)) {
     return raw as KnownChatProvider;
   }
-  return providerFromChatToolType(raw);
+  const fromTool = providerFromChatToolType(raw);
+  if (fromTool && Object.hasOwn(CHAT_TOOL_TYPE_BY_PROVIDER, fromTool)) {
+    return fromTool as KnownChatProvider;
+  }
+  const base = raw.replace(/-(?:cli|chat|orchestrated)$/, "");
+  if (base && Object.hasOwn(CHAT_TOOL_TYPE_BY_PROVIDER, base)) {
+    return base as KnownChatProvider;
+  }
+  return null;
 }
 
 /**

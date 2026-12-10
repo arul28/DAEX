@@ -7205,13 +7205,17 @@ button, [role="button"] {
 }
 
 .ade-subagent-spawn-ring {
+  opacity: 0;
   animation: ade-subagent-spawn-ring 520ms cubic-bezier(0.16, 1, 0.3, 1) 1 forwards;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .ade-tool-agent-dot,
-  .ade-subagent-card-enter,
+  .ade-subagent-card-enter {
+    animation: none;
+  }
   .ade-subagent-spawn-ring {
+    display: none;
     animation: none;
   }
 }

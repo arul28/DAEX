@@ -1099,16 +1099,20 @@ function SubagentRow({
   const name = isSpawnedChat
     ? (spawnedChatTitle?.trim() || snapshot.description?.trim() || chatSubagentDisplayName(snapshot))
     : chatSubagentDisplayName(snapshot);
-  const rowProvider = resolveKnownSubagentProvider(snapshot.provider)
-    ?? (isSpawnedChat
-      ? resolveKnownSubagentProvider(childProvider) ?? resolveKnownSubagentProvider(snapshot.agentType)
-      : null)
-    ?? resolveKnownSubagentProvider(sessionProvider);
+  // Keep a spawned child's own raw provider before checking for a known logo so
+  // a custom-provider child never falls through to the parent's logo.
+  const rawRowProvider = isSpawnedChat
+    ? (snapshot.provider?.trim() || childProvider?.trim() || snapshot.agentType?.trim() || null)
+    : (snapshot.provider?.trim() || sessionProvider?.trim() || null);
+  const rowProvider = resolveKnownSubagentProvider(rawRowProvider);
   // Suppress redundant provider/type chips when the glyph or row name already
   // carries that information (prevents "Claude chat [Claude] Cla...").
   const rawKindLabel = isSpawnedChat ? (snapshot.agentType?.trim() || null) : kindBadge(snapshot);
   const kindLabel = rawKindLabel && !(
-    (isSpawnedChat && rowProvider && rawKindLabel.toLowerCase() === rowProvider.toLowerCase())
+    (isSpawnedChat && rowProvider && (
+      rawKindLabel.toLowerCase() === rowProvider.toLowerCase()
+      || resolveKnownSubagentProvider(rawKindLabel) === rowProvider
+    ))
     || name.toLowerCase().includes(rawKindLabel.toLowerCase())
   )
     ? rawKindLabel

@@ -9631,10 +9631,16 @@ export function AgentChatPane({
     if (!parentId || parentId === selectedSession?.sessionId) return null;
     // The pane's list holds this lane's chats; the Work list's titles cover a
     // parent it has not loaded.
-    const parentTitle = sessions.find((s) => s.sessionId === parentId)?.title?.trim()
+    const parentSession = sessions.find((s) => s.sessionId === parentId);
+    const parentTitle = parentSession?.title?.trim()
       || sessionTitleById?.get(parentId)?.trim()
       || null;
-    return { parentId, parentTitle, spawnKind: selectedSession?.spawnKind ?? null };
+    return {
+      parentId,
+      parentTitle,
+      parentProvider: parentSession?.provider ?? null,
+      spawnKind: selectedSession?.spawnKind ?? null,
+    };
   }, [selectedSession?.orchestrationParentSessionId, selectedSession?.sessionId, selectedSession?.spawnKind, sessions, sessionTitleById]);
   // A spawned chat's actions pane leads with its parent's roster (this chat
   // and its siblings), the pane you clicked it in. The parent's own events
@@ -24597,6 +24603,7 @@ export function AgentChatPane({
           childChatStatuses={knownChatStatusesById}
           resolveSpawnedChatTitle={resolveSpawnedChatTitle}
           selectedChildSessionId={selectedSessionId}
+          sessionProvider={spawnLineage.parentProvider}
           onClearSelectedSubagent={backToSpawnParent}
           shellsPin={chatRuntimePin}
         />
@@ -24617,12 +24624,13 @@ export function AgentChatPane({
         onOpen={openSideChatFromActions}
       />
     ) : null;
-  const goalFooterRow = selectedGoalControls && selectedSessionId && !chatGoalIsLive(selectedChatGoal) ? (
+  const goalFooterRow = selectedGoalControls && selectedSession && selectedSession.sessionId === renderedSessionId && !chatGoalIsLive(selectedChatGoal) ? (
     <GoalFooterRow
-      providerLabel={providerDisplayLabel(selectedSession?.provider, "The agent")}
+      key={selectedSession.sessionId}
+      providerLabel={providerDisplayLabel(selectedSession.provider, "The agent")}
       locked={selectedGoalControls.betweenTurns && turnActive}
       pending={selectedGoalPending}
-      onSet={(objective) => { void runGoalAction(selectedSessionId, "set", objective); }}
+      onSet={(objective) => { void runGoalAction(selectedSession.sessionId, "set", objective); }}
     />
   ) : null;
   const chatActionsPanelContent = (
@@ -24648,6 +24656,7 @@ export function AgentChatPane({
           key: "sources",
           content: (
             <ChatSourcesPanel
+              key={selectedSessionId ?? "none"}
               sources={selectedChatSources}
               turnId={sourcesTurnFilter}
               onShowAll={clearSourcesTurnFilter}

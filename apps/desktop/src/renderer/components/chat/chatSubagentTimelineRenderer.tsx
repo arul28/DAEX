@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import type { OpenProjectBinding } from "../../../shared/types";
 import {
   SUBAGENT_RUN_HEADER_MIN,
   SubagentCardGrid,
@@ -18,7 +19,7 @@ import type {
 } from "./chatTranscriptRows";
 
 export type SpawnedChatProviderProps = {
-  runtimePin?: import("../../../shared/types").OpenProjectBinding | null;
+  runtimePin?: OpenProjectBinding | null;
   sessionProvider?: string | null;
   resolveSpawnedChatProvider?: (sessionId: string) => string | null;
 };
@@ -44,10 +45,14 @@ function subagentCardProvider(
 ): string | null {
   const declaredProvider = explicitProvider?.trim();
   if (declaredProvider) return declaredProvider;
-  const childProvider = childSessionId
-    ? options?.resolveSpawnedChatProvider?.(childSessionId) ?? resolveKnownSubagentProvider(agentType)
-    : null;
-  return childProvider ?? options?.sessionProvider ?? null;
+  // A spawned chat runs on its own provider (which may be a custom provider or
+  // on another machine); never misattribute the parent's `sessionProvider` to it.
+  if (childSessionId) {
+    return options?.resolveSpawnedChatProvider?.(childSessionId)?.trim()
+      || resolveKnownSubagentProvider(agentType)
+      || null;
+  }
+  return options?.sessionProvider ?? null;
 }
 
 function renderSubagentCard(

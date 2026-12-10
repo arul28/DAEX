@@ -17,7 +17,7 @@ import type {
 
 export const SUBAGENT_CARD_GRID_MAX_COLUMNS = 3;
 export const SUBAGENT_CARD_MIN_WIDTH_PX = 232;
-export const SUBAGENT_CARD_GRID_GAP_PX = 8;
+export const SUBAGENT_CARD_GRID_GAP_PX = 6;
 export const SUBAGENT_CARD_GRID_TRACKS = 6;
 
 export function subagentCardGridColumns(count: number, widthPx: number): number {

@@ -980,12 +980,13 @@ DAEX owns the record and the UI; the vendor's goal mechanism is the engine.
   the phone. The brain refuses an op the profile does not offer. `daex chat
   goal` uses them; `--status blocked|complete` stays Codex's
   `setCodexGoalStatus`.
-- **Card:** `GoalCard` in the actions drawer. The profile's `goals` row
-  (`GoalControls`: `edit`, `pauseResume`, `clear`, `markOutcome`,
-  `betweenTurns`, `status`) decides each control; no provider names. With no
-  goal set, a "Set a goal" row shows when the drawer has other content. A
-  `betweenTurns` provider's controls lock while a turn runs. A `status: "sent"`
-  provider shows what DAEX sent and says its status isn't reported.
+- **Card:** `GoalCard` at the top of the actions drawer while a goal is live,
+  and `GoalFooterRow` in the drawer footer beside Side chat and Fallback chain
+  when no goal is set. The profile's `goals` row (`GoalControls`: `edit`,
+  `pauseResume`, `clear`, `markOutcome`, `betweenTurns`, `status`) decides each
+  control; no provider names. A `betweenTurns` provider's controls lock while a
+  turn runs. A `status: "sent"` provider shows what DAEX sent and says its
+  status isn't reported.
 
 | Provider | Engine | Card |
 |---|---|---|
@@ -2267,7 +2268,7 @@ Stopped cards keep the host's stop source and cause.
 Every spawn surface routes through `navigateToSpawnedChat`
 (`spawnNavigation.ts`). `spawnKind` and the parent are projected onto
 `TerminalSessionSummary`; the Work sidebar shows a type pill, a live-children
-badge and a lineage identicon. A spawned chat's header has one back control to
+badge and a lineage glyph. A spawned chat's header has one back control to
 the parent; its actions pane leads with the parent's roster. Takeover controls:
 the composer banner (**Take over** / **Keep reporting**), the Work context menu,
 the iOS long-press menu.
