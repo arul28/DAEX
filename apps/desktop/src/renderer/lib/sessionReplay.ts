@@ -30,14 +30,18 @@
  */
 import type { PostHog, PostHogConfig } from "posthog-js/dist/module.slim.no-external";
 import { scrubFreeText } from "../../shared/sentry/scrub";
-import type { ProductAnalyticsReplayConfig } from "../../shared/types/productAnalytics";
+import { normalizeReplaySessionId, type ProductAnalyticsReplayConfig } from "../../shared/types/productAnalytics";
 import { productAnalyticsScreenForPathname } from "../components/app/AppShell";
 import { rootAppStoreApi, workViewStoreForProject, type AppState } from "../state/appStore";
 import { captureError } from "../../shared/sentry/capture";
 import { subscribeAccountStatus } from "./account";
 import { isWebClientMode } from "./webClientMode";
 import { noteSessionReplayActive } from "./rendererMemorySnapshot";
-import { getWebClientReplayConfig, onWebClientAnalyticsStateChange } from "../webclient/preConnectAnalytics";
+import {
+  getWebClientReplayConfig,
+  onWebClientAnalyticsStateChange,
+  setActiveWebReplaySessionId,
+} from "../webclient/preConnectAnalytics";
 
 /**
  * Subtrees rrweb does not record (a grey box of the same size in the replay).
@@ -312,6 +316,31 @@ let syncing: Promise<void> | null = null;
 let syncAgain = false;
 let recheckTimer: number | null = null;
 let started = false;
+let lastPublishedReplaySessionId: string | null = null;
+
+/**
+ * Returns PostHog's active replay `$session_id` only while replay is
+ * initialized and actively allowed/recording, else `null`.
+ */
+export function getActiveReplaySessionId(): string | null {
+  if (!client || !client.allowed.value) return null;
+  try {
+    return normalizeReplaySessionId(client.instance.get_session_id?.());
+  } catch {
+    return null;
+  }
+}
+
+function publishReplaySessionId(sessionId: string | null, force = false): void {
+  const normalized = normalizeReplaySessionId(sessionId);
+  if (!force && normalized === lastPublishedReplaySessionId) return;
+  lastPublishedReplaySessionId = normalized;
+  if (isWebClientMode()) {
+    setActiveWebReplaySessionId(normalized);
+    return;
+  }
+  void window.ade?.analytics?.setReplaySessionId?.(normalized)?.catch(() => undefined);
+}
 
 function replayBridge(): (() => Promise<ProductAnalyticsReplayConfig | null>) | null {
   if (typeof window === "undefined" || window.__adeBrowserMock) return null;
@@ -330,6 +359,7 @@ function setRechecking(on: boolean): void {
 
 function stopRecording(): void {
   setRechecking(false);
+  publishReplaySessionId(null);
   if (!client || !client.allowed.value) return;
   // Close the gate first so a buffer the recorder flushes while stopping is
   // dropped instead of sent.
@@ -353,11 +383,13 @@ function resumeRecording(current: ReplayClient, distinctId: string): void {
     current.distinctIdRef.value = distinctId;
     current.instance.reloadFeatureFlags?.();
   }
-  if (!current.allowed.value) {
+  const wasStopped = !current.allowed.value;
+  if (wasStopped) {
     current.allowed.value = true;
     noteSessionReplayActive(true);
     current.instance.startSessionRecording();
   }
+  publishReplaySessionId(getActiveReplaySessionId(), wasStopped);
   setRechecking(true);
 }
 
@@ -449,6 +481,9 @@ function buildConfig(
         properties.$process_person_profile = false;
       }
       properties.$geoip_disable = true;
+      if (typeof properties.$session_id === "string") {
+        publishReplaySessionId(properties.$session_id);
+      }
       return { ...event, properties };
     },
   };
@@ -480,7 +515,11 @@ async function createClient(config: ProductAnalyticsReplayConfig, endpointKey: s
   );
   if (!instance) return;
   client = { endpointKey, instance, allowed, distinctIdRef, distinctId: config.distinctId };
+  instance.onSessionId?.((sessionId) => {
+    if (allowed.value) publishReplaySessionId(sessionId);
+  });
   noteSessionReplayActive(true);
+  publishReplaySessionId(getActiveReplaySessionId());
   setRechecking(true);
 }
 

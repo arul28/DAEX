@@ -12,8 +12,15 @@
  */
 import type { PostHog, PostHogConfig } from "posthog-js/dist/module.slim.no-external";
 
-import { marketingCurrentUrl, withoutInviteCode } from "./marketingAnalytics";
-import { marketingReplayConfig } from "./marketingAnalyticsBrowser";
+import {
+  marketingCurrentUrl,
+  normalizeMarketingReplaySessionId,
+  withoutInviteCode,
+} from "./marketingAnalytics";
+import {
+  marketingReplayConfig,
+  setActiveMarketingReplaySessionId,
+} from "./marketingAnalyticsBrowser";
 
 /** Set on <html> while a page that shows link-carried data is open. */
 const MASK_ALL_TEXT_ATTRIBUTE = "data-ade-replay-mask";
@@ -29,6 +36,15 @@ type ReplayClient = {
 
 let client: ReplayClient | null = null;
 let loading: Promise<void> | null = null;
+
+function readActiveReplaySessionId(): string | null {
+  if (!client || !client.allowed.value) return null;
+  try {
+    return normalizeMarketingReplaySessionId(client.instance.get_session_id?.());
+  } catch {
+    return null;
+  }
+}
 
 function maskedPageUrl(href: string): string {
   return marketingCurrentUrl(href)?.url ?? window.location.origin;
@@ -141,6 +157,9 @@ function buildConfig(apiHost: string, distinctId: string, allowed: { value: bool
       }
       properties.$process_person_profile = false;
       properties.$geoip_disable = true;
+      if (event.event === "$snapshot" && typeof properties.$session_id === "string") {
+        setActiveMarketingReplaySessionId(properties.$session_id);
+      }
       return { ...event, properties };
     },
   };
@@ -175,10 +194,17 @@ async function createClient(config: { projectToken: string; apiHost: string; dis
     } as Partial<PostHogConfig>,
     "ade_marketing_replay",
   );
-  if (instance) client = { instance, allowed, distinctId: latest.distinctId };
+  if (instance) {
+    client = { instance, allowed, distinctId: latest.distinctId };
+    instance.onSessionId?.((sessionId) => {
+      if (allowed.value) setActiveMarketingReplaySessionId(sessionId);
+    });
+    setActiveMarketingReplaySessionId(readActiveReplaySessionId());
+  }
 }
 
 function stop(): void {
+  setActiveMarketingReplaySessionId(null);
   if (!client || !client.allowed.value) return;
   client.allowed.value = false;
   try {
@@ -221,4 +247,5 @@ export function syncMarketingReplay(): void {
     client.instance.set_config({ capture_heatmaps: true });
     client.instance.startSessionRecording();
   }
+  setActiveMarketingReplaySessionId(readActiveReplaySessionId());
 }

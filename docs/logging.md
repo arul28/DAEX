@@ -524,6 +524,12 @@ and `?ade_no_replay=1`) and routes through the web client's same-origin `/_t/*` 
 - Signed-out replays stay personless (`$process_person_profile: false`); signed-in
   replays (`ade_user_<hash>`) omit `$process_person_profile: false` so recordings
   attach to the identified person profile.
+- While a recording is active, Desktop (via `analytics.setReplaySessionId` IPC into
+  `productAnalyticsService.ts`), hosted web (`preConnectAnalytics.ts` and connected
+  `adapter/analytics.ts`), and `daex.dev` (`marketingReplay.ts` into
+  `marketingAnalyticsBrowser.ts`) attach the active PostHog `$session_id` to custom
+  events so recordings link to events; `$session_id` is omitted whenever replay is
+  off or opted out, and cleared immediately on opt-out or sign-out.
 - iOS (`apps/ios/ADE/Services/SessionReplay.swift`, main app only) records
   screenshot-based replay with every text, input and image masked.
 - The marketing site (`marketingReplay.ts`) keeps public page text and records

@@ -14,6 +14,7 @@ import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import type { ReleaseChannel } from "../../../shared/packageChannel";
 import { normalizeAdeUsageClientSurface } from "../../../shared/types/usage";
 import {
+  normalizeReplaySessionId,
   PRODUCT_ANALYTICS_EVENTS,
   type ProductAnalyticsCapture,
   type ProductAnalyticsCaptureResult,
@@ -714,6 +715,7 @@ export function createProductAnalyticsService(args: ProductAnalyticsServiceArgs)
   // state failures and fails closed without affecting ADE startup.
   let state = createInitialState(now());
   let client: ProductAnalyticsClient | null = null;
+  let activeReplaySessionId: string | null = null;
   let ingressTimestamps: number[] = [];
   let pendingIngressDrops = 0;
   const optOutMarkerPath = `${args.stateFilePath}.disabled`;
@@ -750,6 +752,7 @@ export function createProductAnalyticsService(args: ProductAnalyticsServiceArgs)
   const cancelClientForOptOut = (canRecoverFromPersistedOptIn = false): void => {
     volatileOptOut = true;
     optOutCanRecoverFromPersistedOptIn ||= canRecoverFromPersistedOptIn;
+    activeReplaySessionId = null;
     state = { ...state, enabled: false, enabledSinceMs: null };
     const current = client;
     client = null;
@@ -948,6 +951,7 @@ export function createProductAnalyticsService(args: ProductAnalyticsServiceArgs)
       // identify is then suppressed by a quota or transport failure, later
       // events remain anonymous instead of leaking into the prior account.
       if (state.identifiedUserHash && !sameAccount) {
+        activeReplaySessionId = null;
         state.anonymousId = `ade_${randomBytes(16).toString("hex")}`;
         state.identifiedUserHash = null;
         writeState(args.stateFilePath, state);
@@ -987,6 +991,7 @@ export function createProductAnalyticsService(args: ProductAnalyticsServiceArgs)
           event: "$identify",
           properties: {
             $anon_distinct_id: anonymousId,
+            ...(activeReplaySessionId ? { $session_id: activeReplaySessionId } : {}),
             // On the event, not on the person. A development sign-in is
             // internal here and still does not raise the person flag.
             ...telemetryProperties(),
@@ -1036,6 +1041,7 @@ export function createProductAnalyticsService(args: ProductAnalyticsServiceArgs)
   };
 
   const resetAccountIdentity = (): boolean => {
+    activeReplaySessionId = null;
     if (!fs.existsSync(args.stateFilePath)) return false;
     let release: (() => void) | null = null;
     try {
@@ -1214,6 +1220,10 @@ export function createProductAnalyticsService(args: ProductAnalyticsServiceArgs)
       const sessionId = opaqueId("session", input.sessionId);
       if (projectId) properties.project_id = projectId;
       if (sessionId) properties.session_id = sessionId;
+      const replaySessionId =
+        normalizeReplaySessionId(input.replaySessionId)
+        ?? (surface === "desktop" ? activeReplaySessionId : null);
+      if (replaySessionId) properties.$session_id = replaySessionId;
       // A chat is one trace: its turns group under the same salted session id.
       if (input.event === "$ai_generation" && sessionId) properties.$ai_trace_id = sessionId;
 
@@ -1439,7 +1449,16 @@ export function createProductAnalyticsService(args: ProductAnalyticsServiceArgs)
     }
   };
 
+  const setReplaySessionId = (sessionId: string | null): void => {
+    if (sessionId == null || !effective()) {
+      activeReplaySessionId = null;
+      return;
+    }
+    activeReplaySessionId = normalizeReplaySessionId(sessionId);
+  };
+
   const shutdown = async (): Promise<void> => {
+    activeReplaySessionId = null;
     stopOptOutWatcher();
     const current = client;
     client = null;
@@ -1461,6 +1480,7 @@ export function createProductAnalyticsService(args: ProductAnalyticsServiceArgs)
     flush,
     getStatus,
     setEnabled,
+    setReplaySessionId,
     shutdown,
     getExportConsentSince: (): string | null => {
       const status = getStatus();

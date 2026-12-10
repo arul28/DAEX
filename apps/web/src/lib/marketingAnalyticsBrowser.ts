@@ -7,6 +7,7 @@ import {
   marketingLandingProperties,
   readMarketingLanding,
   MARKETING_ERROR_KINDS,
+  normalizeMarketingReplaySessionId,
   type MarketingErrorKind,
   type MarketingFeature,
   type MarketingCtaLabel,
@@ -315,6 +316,23 @@ function landingContext(): (() => Record<string, string>) | undefined {
   };
 }
 
+let activeMarketingReplaySessionId: string | null = null;
+
+/** Updates the active `daex.dev` PostHog replay `$session_id`, or clears it when replay stops/opts out. */
+export function setActiveMarketingReplaySessionId(sessionId: string | null): void {
+  if (!safePreferenceRead() || replayOptedOut()) {
+    activeMarketingReplaySessionId = null;
+    return;
+  }
+  activeMarketingReplaySessionId = normalizeMarketingReplaySessionId(sessionId);
+}
+
+/** Active `daex.dev` PostHog replay `$session_id`, or null when replay is off/opted out. */
+export function getActiveMarketingReplaySessionId(): string | null {
+  if (!safePreferenceRead() || replayOptedOut()) return null;
+  return activeMarketingReplaySessionId;
+}
+
 const captureUrl = typeof window === "undefined" ? null : captureUrlFromEnv();
 const analyticsStorage = typeof window === "undefined" ? null : browserStorage();
 const analytics =
@@ -324,6 +342,7 @@ const analytics =
         storage: analyticsStorage,
         isEnabled: safePreferenceRead,
         context: landingContext(),
+        getReplaySessionId: getActiveMarketingReplaySessionId,
         heldUntil: isMarketingVisitorVerified,
         transport: (payload) => sendToPostHog(captureUrl, payload),
       })
@@ -383,6 +402,7 @@ export function setMarketingAnalyticsEnabled(enabled: boolean): void {
     preferenceOverride = enabled;
   }
   if (!enabled) {
+    activeMarketingReplaySessionId = null;
     analytics?.reset();
     arrivalUsed = true;
   }
@@ -410,6 +430,7 @@ export function installMarketingAnalyticsPreferenceApi(): void {
   preferenceApiInstalled = true;
   // An opt-out handed over from ade-app.dev (`index.html`) also drops the id this domain already had.
   if (!safePreferenceRead()) {
+    activeMarketingReplaySessionId = null;
     analytics?.reset();
     arrivalUsed = true;
   }
@@ -418,6 +439,7 @@ export function installMarketingAnalyticsPreferenceApi(): void {
     preferenceOverride = undefined;
     const enabled = safePreferenceRead();
     if (!enabled) {
+      activeMarketingReplaySessionId = null;
       analytics?.reset();
       arrivalUsed = true;
     }

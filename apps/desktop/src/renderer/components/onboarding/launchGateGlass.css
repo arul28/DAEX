@@ -430,6 +430,34 @@ html[data-motion="reduced"] .ade-gate *::after {
   cursor: not-allowed;
 }
 
+.ade-clerk-in-app-hint {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--gate-glass-edge);
+  background: var(--gate-chip-fill);
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--gate-text-2);
+}
+
+.ade-clerk-in-app-hint p {
+  margin: 0;
+}
+
+.ade-clerk-in-app-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+}
+
+.ade-clerk-in-app-actions a.ade-glass-link {
+  text-decoration: none;
+}
+
 .ade-clerk-divider {
   display: flex;
   align-items: center;
