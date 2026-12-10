@@ -113,6 +113,25 @@ export function callerBackgroundCheck(): () => boolean {
   return () => (liveScope(scope) ? scope.background() : unscopedIsBackground);
 }
 
+/**
+ * Starts work several callers share (a GitHub status lookup) in its own scope:
+ * no signal, so it runs to its end whoever stops waiting and an abandoned
+ * caller never caches a failure; background work only while every caller
+ * waiting on it is. `join` adds a later caller, so a person who joins a
+ * poller's lookup lifts it out of the background ceiling at its next request.
+ */
+export function startSharedWork<T>(work: () => Promise<T>): { promise: Promise<T>; join(): Promise<T> } {
+  const waiting = [callerBackgroundCheck()];
+  const promise = scopes.run({ signal: null, background: () => waiting.every((check) => check()) }, work);
+  return {
+    promise,
+    join: () => {
+      waiting.push(callerBackgroundCheck());
+      return promise;
+    },
+  };
+}
+
 /** True when no person waits on the work in progress. */
 export function callerIsBackground(): boolean {
   const scope = currentCallerScope();

@@ -89,7 +89,7 @@ import {
   type GithubRequestTokenSource,
 } from "../../desktop/src/main/services/github/githubRequestAccounting";
 import { admitGithubRequest } from "../../desktop/src/main/services/github/githubRequestGate";
-import { isCallerStoppedWaiting, runWithCaller } from "../../desktop/src/main/services/runtime/callerScope";
+import { isCallerStoppedWaiting, runWithCaller, startSharedWork } from "../../desktop/src/main/services/runtime/callerScope";
 import {
   GITHUB_REST_ISSUE_PR_LIST_MAX_PAGES,
   collectGithubRestPages,
@@ -1043,10 +1043,12 @@ export function createHeadlessGitHubService(
     generation: number;
     binding: string;
     promise: Promise<HeadlessGitHubStatus>;
+    join(): Promise<HeadlessGitHubStatus>;
   } | null = null;
   let forcedStatusLookupInFlight: {
     generation: number;
     promise: Promise<HeadlessGitHubStatus>;
+    join(): Promise<HeadlessGitHubStatus>;
   } | null = null;
 
   type AppCredentialLookup = {
@@ -2385,10 +2387,10 @@ export function createHeadlessGitHubService(
       && statusLookupInFlight?.generation === generation
       && statusLookupInFlight.binding === binding
     ) {
-      return await statusLookupInFlight.promise;
+      return await statusLookupInFlight.join();
     }
 
-    const lookup = (async (): Promise<HeadlessGitHubStatus> => {
+    const shared = startSharedWork(async (): Promise<HeadlessGitHubStatus> => {
       await noteAccountAppWriteGrant(inventory.candidates, repo);
       const readCandidates = githubOperationCredentialCandidates(inventory.candidates, "read");
       const writeCandidates = githubOperationCredentialCandidates(inventory.candidates, "write");
@@ -2578,9 +2580,10 @@ export function createHeadlessGitHubService(
         repoAccessError: null,
         connected: false,
       };
-    })();
+    });
+    const lookup = shared.promise;
     if (!forceRefresh) {
-      statusLookupInFlight = { generation, binding, promise: lookup };
+      statusLookupInFlight = { generation, binding, promise: lookup, join: shared.join };
     }
     try {
       const status = await lookup;
@@ -2600,10 +2603,10 @@ export function createHeadlessGitHubService(
   const resolveStatus = async (opts: { forceRefresh?: boolean }): Promise<GitHubStatus> => {
     const forceRefresh = opts.forceRefresh === true;
     if (forcedStatusLookupInFlight?.generation === statusLookupGeneration) {
-      return await forcedStatusLookupInFlight.promise;
+      return await forcedStatusLookupInFlight.join();
     }
     // Shared and cached: the lookup runs to its end whoever stopped waiting
-    // (`callerScope.ts`), so an abandoned caller never caches a failure.
+    // (`startSharedWork`), so an abandoned caller never caches a failure.
     if (!forceRefresh) {
       return await runWithCaller({ signal: null }, () => performStatusLookup(false, statusLookupGeneration));
     }
@@ -2611,8 +2614,9 @@ export function createHeadlessGitHubService(
     invalidateStatusCache();
     accountApp.clearNegative();
     const generation = statusLookupGeneration;
-    const lookup = runWithCaller({ signal: null }, () => performStatusLookup(true, generation));
-    forcedStatusLookupInFlight = { generation, promise: lookup };
+    const shared = startSharedWork(() => performStatusLookup(true, generation));
+    const lookup = shared.promise;
+    forcedStatusLookupInFlight = { generation, promise: lookup, join: shared.join };
     try {
       return await lookup;
     } finally {

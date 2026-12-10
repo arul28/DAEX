@@ -89,7 +89,7 @@ import {
 } from "./githubRequestAccounting";
 import { readGitTransportStatus, runGitWithGithubAuthFallback, setGitTransportTokenReader } from "../git/gitTransportAuth";
 import { admitGithubRequest } from "./githubRequestGate";
-import { isCallerStoppedWaiting, runWithCaller } from "../runtime/callerScope";
+import { isCallerStoppedWaiting, startSharedWork } from "../runtime/callerScope";
 import { attachGitHubServiceHealth } from "./githubStatusPage";
 import {
   classifyGitHubAuthFailure,
@@ -203,7 +203,7 @@ type ProcessGithubAuthState = {
   authCache: (GitHubCliAuthResult & { expiresAt: number }) | null;
   authInFlight: Promise<GitHubCliAuthResult> | null;
   statusCache: Map<string, { expiresAt: number; result: SharedGithubStatusProbeResult }>;
-  statusInFlight: Map<string, Promise<SharedGithubStatusProbeResult>>;
+  statusInFlight: Map<string, { promise: Promise<SharedGithubStatusProbeResult>; join(): Promise<SharedGithubStatusProbeResult> }>;
   credentialInventoryRevision: number;
   /** Spaces out `gh auth token` while it keeps failing; see readGhAuthToken. */
   authFailureBackoff: FailureBackoff;
@@ -1573,21 +1573,22 @@ export function createGithubService({
     const key = githubStatusProbeKey(candidate.token, repo);
     if (forceRefresh) {
       const existing = sharedGhAuth.statusInFlight.get(key);
-      if (existing) await existing.catch(() => {});
+      if (existing) await existing.join().catch(() => {});
       const newer = sharedGhAuth.statusInFlight.get(key);
-      if (newer && newer !== existing) return await newer;
+      if (newer && newer !== existing) return await newer.join();
       sharedGhAuth.statusCache.delete(key);
     } else {
       const cached = sharedGhAuth.statusCache.get(key);
       if (cached && cached.expiresAt > Date.now()) return cached.result;
       const inFlight = sharedGhAuth.statusInFlight.get(key);
-      if (inFlight) return await inFlight;
+      if (inFlight) return await inFlight.join();
     }
 
     // Shared and cached: it runs to its end whoever stopped waiting, so an
     // abandoned caller can never leave a cached "unreachable" behind.
-    const work = runWithCaller({ signal: null }, () => computeGithubStatusProbe(candidate, repo, forceRefresh));
-    sharedGhAuth.statusInFlight.set(key, work);
+    const shared = startSharedWork(() => computeGithubStatusProbe(candidate, repo, forceRefresh));
+    const work = shared.promise;
+    sharedGhAuth.statusInFlight.set(key, shared);
     try {
       const result = await work;
       let isNetworkFailure = false;
@@ -1615,7 +1616,7 @@ export function createGithubService({
       }
       return result;
     } finally {
-      if (sharedGhAuth.statusInFlight.get(key) === work) {
+      if (sharedGhAuth.statusInFlight.get(key) === shared) {
         sharedGhAuth.statusInFlight.delete(key);
       }
     }

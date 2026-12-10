@@ -45,14 +45,19 @@ export type GithubRequestSlotRelease = (outcome?: { uncounted?: boolean }) => vo
 
 let inFlight = 0;
 const waiting: Array<() => void> = [];
-/** When each counted background request of the last minute was sent, oldest first. */
-let backgroundSends: number[] = [];
+/**
+ * The counted background requests of the last minute, oldest first: each one
+ * from when it took its place, then from when it got its slot and was sent,
+ * so a request that queued for a slot still counts a full minute after it went.
+ */
+type BackgroundPlace = { at: number };
+let backgroundSends: BackgroundPlace[] = [];
 let now: () => number = Date.now;
 
 function pruneBackgroundSends(at: number): void {
   const cutoff = at - CEILING_WINDOW_MS;
   let drop = 0;
-  while (drop < backgroundSends.length && backgroundSends[drop]! <= cutoff) drop += 1;
+  while (drop < backgroundSends.length && backgroundSends[drop]!.at <= cutoff) drop += 1;
   if (drop > 0) backgroundSends = backgroundSends.slice(drop);
 }
 
@@ -61,14 +66,14 @@ function pruneBackgroundSends(at: number): void {
  * longer background). Resolves with the send's place in the window, or null
  * when it took none.
  */
-function awaitBackgroundPlace(signal: AbortSignal | null | undefined): Promise<{ at: number } | null> {
-  const tryTake = (): { at: number } | null | false => {
+function awaitBackgroundPlace(signal: AbortSignal | null | undefined): Promise<BackgroundPlace | null> {
+  const tryTake = (): BackgroundPlace | null | false => {
     if (!callerIsBackground()) return null;
     const at = now();
     pruneBackgroundSends(at);
     if (backgroundSends.length >= GITHUB_BACKGROUND_COUNTED_PER_MINUTE) return false;
     const place = { at };
-    backgroundSends.push(at);
+    backgroundSends.push(place);
     return place;
   };
   const first = tryTake();
@@ -81,7 +86,7 @@ function awaitBackgroundPlace(signal: AbortSignal | null | undefined): Promise<{
     };
     const wait = (): void => {
       const oldest = backgroundSends[0];
-      const untilFree = oldest == null ? CEILING_RECHECK_MS : oldest + CEILING_WINDOW_MS - now() + 1;
+      const untilFree = oldest == null ? CEILING_RECHECK_MS : oldest.at + CEILING_WINDOW_MS - now() + 1;
       timer = setTimeout(() => {
         timer = null;
         const taken = tryTake();
@@ -111,11 +116,18 @@ export async function acquireGithubRequestSlot(signal?: AbortSignal | null): Pro
   const place = await awaitBackgroundPlace(signal);
   const givePlaceBack = (): void => {
     if (!place) return;
-    const index = backgroundSends.indexOf(place.at);
+    const index = backgroundSends.indexOf(place);
     if (index >= 0) backgroundSends.splice(index, 1);
   };
   const grant = (): GithubRequestSlotRelease => {
     inFlight += 1;
+    // Sent now: its minute starts here, newest in the window (also when it
+    // queued so long its first stamp already left the window).
+    if (place) {
+      givePlaceBack();
+      place.at = now();
+      backgroundSends.push(place);
+    }
     let released = false;
     return (outcome) => {
       if (released) return;
