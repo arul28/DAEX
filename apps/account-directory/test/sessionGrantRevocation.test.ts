@@ -9,6 +9,7 @@ import { handleLaneShareRequest } from "../src/laneShares/routes";
 import { handleLatestReleasesRequest } from "../src/latestReleases";
 import {
   ACCOUNT_TOKEN_STALE_CODE,
+  checkGrantSessions,
   MACHINE_KEY_HEADER,
   MACHINE_SIGNED_OUT_CODE,
   runMachineGrantRevokes,
@@ -392,7 +393,7 @@ describe("session-linked grant cleanup and signed-out route enforcement", () => 
     expect(db.rows("select * from revoked_sessions")).toEqual([]);
   });
 
-  it("ends a device's grant on the minute cron once Clerk reports its session revoked, and leaves grants of open or ended sessions alone", async () => {
+  it("ends a device's grant on the session check once Clerk reports its session revoked, and leaves grants of open or ended sessions alone", async () => {
     const { db, env } = makeEnv();
     const now = Date.now();
     const accessToken = await mintToken({ sub: "user_1", audience: OAUTH_CLIENT_ID });
@@ -424,7 +425,7 @@ describe("session-linked grant cleanup and signed-out route enforcement", () => 
       throw new Error(`unexpected fetch ${url}`);
     }));
 
-    await runMachineGrantRevokes(env, now + 60_000);
+    await checkGrantSessions(env, now + 60_000);
     expect(sessionReads.sort()).toEqual(["sess_ended", "sess_gone", "sess_open"]);
     expect(revokedAtClerk).toEqual(["rt_gone"]);
     expect(db.rows("select machine_key from machine_grants order by machine_key")).toEqual([
@@ -449,10 +450,10 @@ describe("session-linked grant cleanup and signed-out route enforcement", () => 
 
     // Within the interval nothing is read again; after it only the open session is.
     sessionReads.length = 0;
-    await runMachineGrantRevokes(env, now + 2 * 60_000);
+    await checkGrantSessions(env, now + 2 * 60_000);
     expect(sessionReads).toEqual([]);
     sessionStatus.sess_open = "revoked";
-    await runMachineGrantRevokes(env, now + 60_000 + SESSION_CHECK_INTERVAL_MS + 1);
+    await checkGrantSessions(env, now + 60_000 + SESSION_CHECK_INTERVAL_MS + 1);
     expect(sessionReads).toEqual(["sess_open"]);
     expect(revokedAtClerk).toEqual(["rt_gone", "rt_open"]);
     expect(db.rows("select machine_key from machine_grants")).toEqual([{ machine_key: "machine-ended" }]);

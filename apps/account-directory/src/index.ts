@@ -30,7 +30,7 @@ import { sentryOptions, type SentryEnv } from "./sentry";
 import { scrubString } from "./sentryScrub";
 import { cleanupExpiredPairingGrants } from "./pairingGrants";
 import { signOutRelayMachine } from "./activityRelay";
-import { runMachineGrantRevokes, type MachineGrantEnv } from "./machineGrants";
+import { checkGrantSessions, runMachineGrantRevokes, type MachineGrantEnv, type PendingRelaySignOut } from "./machineGrants";
 import { cleanupExpiredDeviceAuthorizations } from "./deviceAuthorization";
 import {
   cleanupDiagnosticsUploadDays,
@@ -250,6 +250,17 @@ export default Sentry.withSentry(sentryOptions, {
     // flush. A tick that hangs never checks in and shows up as missed.
     const startedAt = Date.now();
     let status: "ok" | "error" = "ok";
+    const relaySignOut = env.ACTIVITY_RELAY && env.DIRECTORY_AUTH_SECRET?.trim() && env.PUSH_RELAY_URL?.trim()
+      ? {
+        syncRelaySignOut: async (entry: PendingRelaySignOut) => {
+          const relay = await signOutRelayMachine(env, entry.userId, entry.machineKey, {
+            upsert: true,
+            revokedAtMs: entry.revokedAtMs,
+          });
+          return relay.ok;
+        },
+      }
+      : {};
     try {
       await Promise.all([
         settle("device_authorizations", () => cleanupExpiredDeviceAuthorizations(env)),
@@ -257,19 +268,10 @@ export default Sentry.withSentry(sentryOptions, {
         // Sign-in grants of removed computers whose revoke at Clerk is due (a
         // failed call's retry, a deleted DAEX Cloud computer's, a re-sign-in's
         // old grant). One indexed read when none is due (`machineGrants.ts`).
-        settle("machine_grants", () => runMachineGrantRevokes(env, Date.now(), {
-          ...(env.ACTIVITY_RELAY && env.DIRECTORY_AUTH_SECRET?.trim() && env.PUSH_RELAY_URL?.trim()
-            ? {
-              syncRelaySignOut: async (entry) => {
-                const relay = await signOutRelayMachine(env, entry.userId, entry.machineKey, {
-                  upsert: true,
-                  revokedAtMs: entry.revokedAtMs,
-                });
-                return relay.ok;
-              },
-            }
-            : {}),
-        })),
+        settle("machine_grants", () => runMachineGrantRevokes(env, Date.now(), relaySignOut)),
+        // The Clerk sessions live device grants were made through, read once
+        // every 6 hours each while open; a revoked one ends its grants.
+        settle("clerk_session_checks", () => checkGrantSessions(env, Date.now(), relaySignOut)),
         // Only today's budget row is ever read; the rest is kept for a week so a
         // support question about a fleet-wide refusal still has a row to point at.
         settle("diagnostics_upload_days", () => cleanupDiagnosticsUploadDays(env)),

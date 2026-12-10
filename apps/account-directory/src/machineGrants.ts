@@ -60,8 +60,11 @@ const REVOKED_SESSION_RETENTION_MS = 7 * DAY_MS;
 export const SESSION_CHECK_INTERVAL_MS = 6 * 60 * 60_000;
 /** The wait after a read Clerk did not answer (unreachable, rate-limited, 5xx). */
 const SESSION_CHECK_RETRY_MS = 30 * 60_000;
-/** Sessions read per minute tick. */
-const SESSION_CHECK_BATCH = 10;
+/** Sessions read per minute tick, `SESSION_CHECK_PARALLEL` at a time: about 12,000 open sessions every 6 hours. */
+const SESSION_CHECK_BATCH = 30;
+const SESSION_CHECK_PARALLEL = 5;
+/** A claimed session is held this long, so overlapping ticks never read it twice. */
+const SESSION_CHECK_LEASE_MS = 2 * 60_000;
 /** Session states that end the grants made through the session: the same two events the webhook takes. */
 const ENDING_SESSION_STATUSES = new Set(["revoked", "removed"]);
 /**
@@ -807,14 +810,12 @@ export async function runMachineGrantRevokes(
   `)
     .bind(nowMs - REVOKED_SESSION_RETENTION_MS)
     .run();
-
-  await checkGrantSessions(env, nowMs, options);
 }
 
 type ClerkSessionRead =
   | { kind: "found"; status: string; userId: string | null }
   | { kind: "missing" }
-  | { kind: "unavailable"; status: number };
+  | { kind: "unavailable"; status: number; error?: string };
 
 /** One read of a Clerk session's state through the Backend API. */
 async function readClerkSession(env: MachineGrantRevokeEnv, sessionId: string): Promise<ClerkSessionRead> {
@@ -837,8 +838,8 @@ async function readClerkSession(env: MachineGrantRevokeEnv, sessionId: string): 
     const status = typeof body?.status === "string" ? body.status.trim().toLowerCase() : "";
     if (!status) return { kind: "unavailable", status: response.status };
     return { kind: "found", status, userId: typeof body?.user_id === "string" ? body.user_id : null };
-  } catch {
-    return { kind: "unavailable", status: 0 };
+  } catch (error) {
+    return { kind: "unavailable", status: 0, error: error instanceof Error ? error.name : "unknown" };
   }
 }
 
@@ -880,48 +881,85 @@ export async function checkGrantSessions(
      order by coalesce(min(c.next_check_at), 0)
      limit ?2
   `).bind(nowMs, SESSION_CHECK_BATCH).all<{ user_id: string; clerk_session_id: string }>()).results ?? [];
+  if (due.length === SESSION_CHECK_BATCH) logCloud("directory.session_check_backlog", { batch: SESSION_CHECK_BATCH });
 
-  const record = (row: { user_id: string; clerk_session_id: string }, nextCheckAt: number | null, status: string) =>
+  type DueSession = { user_id: string; clerk_session_id: string };
+  const record = (row: DueSession, nextCheckAt: number | null, status: string) =>
     env.DB.prepare(`
-      insert into clerk_session_checks (user_id, clerk_session_id, next_check_at, last_status, checked_at)
-      values (?1, ?2, ?3, ?4, ?5)
-      on conflict (user_id, clerk_session_id) do update set
-        next_check_at = excluded.next_check_at, last_status = excluded.last_status, checked_at = excluded.checked_at
+      update clerk_session_checks set next_check_at = ?3, last_status = ?4, checked_at = ?5
+       where user_id = ?1 and clerk_session_id = ?2
     `).bind(row.user_id, row.clerk_session_id, nextCheckAt, status, nowMs).run();
 
-  for (const row of due) {
+  // One statement per session: true when this tick holds it.
+  const claim = async (row: DueSession): Promise<boolean> => {
+    const claimed = await env.DB.prepare(`
+      insert into clerk_session_checks (user_id, clerk_session_id, next_check_at, last_status, checked_at)
+      values (?1, ?2, ?3, 'checking', ?4)
+      on conflict (user_id, clerk_session_id) do update set next_check_at = excluded.next_check_at
+       where clerk_session_checks.next_check_at is not null and clerk_session_checks.next_check_at <= ?4
+    `).bind(row.user_id, row.clerk_session_id, nowMs + SESSION_CHECK_LEASE_MS, nowMs).run();
+    return (claimed.meta?.changes ?? 0) === 1;
+  };
+
+  const check = async (row: DueSession): Promise<void> => {
+    if (!(await claim(row))) return;
     const read = await readClerkSession(env, row.clerk_session_id);
     if (read.kind === "unavailable") {
       await record(row, nowMs + SESSION_CHECK_RETRY_MS, "unavailable");
-      logCloud("directory.session_check_unavailable", { code: read.status === 0 ? "unreachable_or_unconfigured" : `http_${read.status}` });
-      continue;
+      const fields = {
+        code: read.status === 0 ? "unreachable" : `http_${read.status}`,
+        ...(read.error ? { error: read.error } : {}),
+      };
+      // A refused key never heals on a retry: someone has to fix the secret.
+      if (read.status === 401 || read.status === 403) {
+        reportCloudFailure("directory.session_check_refused", fields, "directory");
+      } else {
+        logCloud("directory.session_check_unavailable", fields);
+      }
+      return;
     }
     if (read.kind === "missing") {
+      // A deleted user's sessions read this way. Every session reading this way is a key for the wrong Clerk instance.
       await record(row, null, "missing");
-      continue;
+      logCloud("directory.session_check_missing", {});
+      return;
     }
     if (read.userId !== null && read.userId !== row.user_id) {
       // Never expected: the session was recorded from a verified id_token of this account.
       await record(row, null, "other_account");
       reportCloudFailure("directory.session_check_account_mismatch", { userId: row.user_id }, "directory");
-      continue;
+      return;
     }
     if (ENDING_SESSION_STATUSES.has(read.status)) {
+      // Final either way: the session's grants are now queued, and the grant,
+      // device sign-in and relay retries belong to `runMachineGrantRevokes`.
       const result = await revokeSessionGrants(env, {
         userId: row.user_id,
         sessionId: row.clerk_session_id,
         nowMs,
         ...(options?.syncRelaySignOut ? { syncRelaySignOut: options.syncRelaySignOut } : {}),
       });
-      await record(row, result.needsRetry ? nowMs + SESSION_CHECK_RETRY_MS : null, read.status);
+      await record(row, null, read.status);
       logCloud("directory.session_check_ended_grants", {
         status: read.status,
         grantsRevoked: result.revoked,
         grantsPending: result.pending,
         machinesSignedOut: result.signedOutMachineKeys.length,
       });
-      continue;
+      return;
     }
     await record(row, FINAL_SESSION_STATUSES.has(read.status) ? null : nowMs + SESSION_CHECK_INTERVAL_MS, read.status);
+  };
+
+  for (let index = 0; index < due.length; index += SESSION_CHECK_PARALLEL) {
+    const settled = await Promise.allSettled(due.slice(index, index + SESSION_CHECK_PARALLEL).map(check));
+    // A session whose check threw keeps its lease and is checked again once the lease runs out.
+    for (const outcome of settled) {
+      if (outcome.status === "rejected") {
+        reportCloudFailure("directory.session_check_failed", {
+          message: outcome.reason instanceof Error ? outcome.reason.message : "unknown",
+        }, "directory");
+      }
+    }
   }
 }
