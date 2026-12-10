@@ -717,7 +717,9 @@ func workTeamStartProvider(_ card: WorkToolCardModel) -> String? {
 /// whatever method it carries, and the scout router has no team board.
 @MainActor
 func workTeamBoardServed(sessionId: String) -> Bool {
+  #if DEBUG
   if WorkTeamBoardPreviewData.servedInPreview { return true }
+  #endif
   let service = SyncMenuSafePublisher.shared.service
   guard !service.chatActionName("chat.getTeamBoard", sessionId: sessionId).hasPrefix(botsCallPseudoActionPrefix) else {
     return false
