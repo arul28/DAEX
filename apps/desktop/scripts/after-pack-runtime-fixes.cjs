@@ -545,10 +545,12 @@ function resolveElectronFuseTargetPath(context, platform, appBundlePath) {
  * - `EnableNodeOptionsEnvironmentVariable: false` + `EnableNodeCliInspectArguments: false`
  *   block `NODE_OPTIONS` and `--inspect` injection into packaged Electron binaries.
  * - `GrantFileProtocolExtraPrivileges: false` locks down `file://` globally now
- *   that `daex-ui://app/` is live; the short-lived, hidden, sandboxed
- *   `file://.../origin-migrate.html` export window (`Content-Security-Policy:
- *   default-src 'none'`) uses `webSecurity: false` strictly during one-time
- *   legacy storage export so Chromium keeps `file://` `localStorage` readable.
+ *   that `daex-ui://app/` is live. With it off, `file://` URLs inside `app.asar`
+ *   fail (`ERR_FILE_NOT_FOUND`), so the short-lived, hidden, sandboxed export
+ *   window loads a real-file copy of `origin-migrate.html` in `userData`
+ *   (`Content-Security-Policy: default-src 'none'`) and uses
+ *   `webSecurity: false` strictly during one-time legacy storage export so
+ *   Chromium keeps `file://` `localStorage` readable.
  * - `resetAdHocDarwinSignature: false` leaves macOS signing/notarization to
  *   electron-builder and `after-sign-notarize.cjs`.
  */

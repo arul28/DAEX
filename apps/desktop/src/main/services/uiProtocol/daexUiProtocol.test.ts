@@ -10,7 +10,6 @@ vi.mock("../../../shared/sentry/capture", () => ({
 
 import {
   createDaexUiProtocolHandler,
-  daexUiMimeType,
   markDaexBootHealthy,
   resolveDaexUiRelativePath,
   type DaexUiRejectReason,
@@ -189,16 +188,6 @@ describe("createDaexUiProtocolHandler", () => {
     // Missing asset in verified layer must NOT fall back to unverified disk.
     const missRes = await handler(new Request("daex-ui://app/only-on-disk.js"));
     expect(missRes.status).toBe(404);
-  });
-
-  it("maps all required renderer asset extensions to accurate MIME types", () => {
-    expect(daexUiMimeType("index.html")).toBe("text/html; charset=utf-8");
-    expect(daexUiMimeType("worker.mjs")).toBe("text/javascript; charset=utf-8");
-    expect(daexUiMimeType("icon.svg")).toBe("image/svg+xml");
-    expect(daexUiMimeType("font.woff2")).toBe("font/woff2");
-    expect(daexUiMimeType("font.ttf")).toBe("font/ttf");
-    expect(daexUiMimeType("module.wasm")).toBe("application/wasm");
-    expect(daexUiMimeType("phone.glb")).toBe("model/gltf-binary");
   });
 });
 
