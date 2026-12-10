@@ -1,13 +1,13 @@
 import React from "react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
-import { ArrowUp, CaretDown, Check, Hourglass, Power } from "@phosphor-icons/react";
+import { ArrowUp, BellRinging, CaretDown, Check, Hourglass } from "@phosphor-icons/react";
 import type { LaneShareRights } from "../../../../shared/laneShareRights";
 import type { LaneShareReceivedEntry } from "../../../../shared/types/laneShare";
 import { logRendererDebugEvent } from "../../../lib/debugLog";
 import { MENU_CONTENT_CLASS, MENU_ITEM_CLASS } from "../../ui/paneMenuTokens";
 import { Z_LAYERS } from "../../ui/zLayers";
 import { laneShareRightsPreset } from "../laneShareModel";
-import { LANE_SHARE_ROLES, LaneShareAvatar, laneShareRoleLabel, laneShareRoleOf, type LaneShareRole } from "../laneShareIdentity";
+import { LANE_SHARE_ROLES, LaneShareAvatar, laneShareRoleGuestHint, laneShareRoleLabel, laneShareRoleOf, type LaneShareRole } from "../laneShareIdentity";
 import { laneShareGuestConnection, laneShareGuestProblem } from "./laneShareGuestStore";
 
 /**
@@ -167,7 +167,7 @@ export function LaneShareAskForMore({
               <DropdownMenu.Item key={option.role} className={MENU_ITEM_CLASS} onSelect={() => { void ask(option.role); }}>
                 <span className="flex min-w-0 flex-col py-0.5">
                   <span>Ask for {option.label}</span>
-                  <span className="text-[11px] leading-snug text-fg/55">{option.hint}</span>
+                  <span className="text-[11px] leading-snug text-fg/55">{laneShareRoleGuestHint(option.role, ownerLabel)}</span>
                 </span>
               </DropdownMenu.Item>
             ))}
@@ -218,12 +218,12 @@ export function LaneShareGuestWake({ grantId, ownerLabel }: { grantId: string; o
           className="kit-btn kit-btn-primary"
           data-size="sm"
           disabled={busy}
-          title={`Starts the lane's cloud computer if ${ownerLabel} lets guests wake it; otherwise asks ${ownerLabel}.`}
+          title={`Starts the lane's cloud computer right away if ${ownerLabel} lets guests wake it; otherwise asks ${ownerLabel} to.`}
           onClick={() => { void wake(); }}
           data-testid="lane-share-guest-wake"
         >
-          <Power size={13} />
-          {busy ? "Waking…" : "Wake"}
+          <BellRinging size={13} />
+          {busy ? "Asking…" : "Ask to wake"}
         </button>
       )}
     </>

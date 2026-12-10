@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Settings › Sharing on the phone: who is asking to join (every lane, newest
+/// Settings › Sharing on the phone: who is asking to join or for more access (every lane, newest
 /// first; the request push's Approve and its tap land here), then the lanes
 /// of the open project this account shares, read from every live computer
 /// with the project (each computer answers for its own lanes,
@@ -109,7 +109,7 @@ struct SettingsSharingPage: View {
           .adeSettingsListRow()
         }
       } header: {
-        ADESettingsHeader("Asking to join", hint: "Nobody gets in until you say so.")
+        ADESettingsHeader("Requests", hint: "Nothing changes until you say so.")
       }
       .id(Self.requestsAnchor)
     }

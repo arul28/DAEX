@@ -113,6 +113,16 @@ export const LANE_SHARE_ROLES: ReadonlyArray<{ role: LaneShareRole; preset: Lane
   { role: "collaborate", preset: "collaborate", label: "Collaborate", hint: "Sends messages and starts chats, within your limits." },
 ];
 
+/** What a role lets the GUEST do, in the guest's words (`owner` sends their drafts). */
+export function laneShareRoleGuestHint(role: LaneShareRole | "custom", owner: string): string | null {
+  switch (role) {
+    case "view": return "See the chats, terminals and changes. You can't type in it.";
+    case "feedback": return `Comment, and draft messages for ${owner} to send.`;
+    case "collaborate": return `Send messages and start chats, within ${owner}'s limits.`;
+    default: return null;
+  }
+}
+
 export function laneShareRoleOf(preset: LaneSharePresetName | "custom" | string | null | undefined): LaneShareRole | "custom" {
   switch (preset) {
     case "watch": return "view";

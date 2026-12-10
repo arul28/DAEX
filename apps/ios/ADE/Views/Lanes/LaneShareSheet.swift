@@ -480,8 +480,9 @@ struct LaneShareSheet: View {
             .listRowInsets(EdgeInsets())
           }
         }
-        inviteSection
+        // Requests first: they wait on the owner, and the half-height sheet shows them at once.
         requestsSection
+        inviteSection
         peopleSection
         linkSection
       }
@@ -492,7 +493,8 @@ struct LaneShareSheet: View {
       .navigationSubtitleIfAvailable("On \(model.target.machine.name)")
       .toolbar {
         ToolbarItem(placement: .cancellationAction) {
-          Button("Close") { close() }
+          // The system's × close button: compact in the sheet and in the side pane.
+          Button(role: .close) { close() }
         }
       }
       .navigationDestination(for: LaneSharePersonRoute.self) { route in
@@ -603,7 +605,7 @@ struct LaneShareSheet: View {
           .adeSettingsListRow()
         }
       } header: {
-        ADESettingsHeader("Asking to join", hint: "Nobody gets in until you say so.")
+        ADESettingsHeader("Requests", hint: "Nothing changes until you say so.")
       }
     }
   }
@@ -706,7 +708,7 @@ extension LaneShareSheet {
           .foregroundStyle(ADEColor.textPrimary)
           .lineLimit(oneLine ? 1 : nil)
           .fixedSize(horizontal: oneLine, vertical: !oneLine)
-        Text(knock != nil ? "You approve each person." : "People who open it ask you first.")
+        Text(knock.map { "People who open it ask for \((LaneShareRole(preset: $0.preset) ?? .feedback).title). You approve each person." } ?? "People who open it ask you first.")
           .font(.system(size: 12.5))
           .foregroundStyle(ADEColor.textSecondary)
           .lineLimit(oneLine ? 1 : nil)
@@ -747,9 +749,11 @@ extension LaneShareSheet {
         }
       } label: {
         Image(systemName: "ellipsis")
-          .font(.system(size: 15, weight: .semibold))
+          .font(.system(size: 14, weight: .semibold))
           .foregroundStyle(ADEColor.textSecondary)
-          .frame(width: 32, height: 32)
+          .frame(width: 34, height: 34)
+          .background(Circle().fill(ADEColor.textPrimary.opacity(0.06)))
+          .frame(width: 44, height: 44)
           .contentShape(Rectangle())
       }
       .accessibilityLabel("More link options")
@@ -858,6 +862,12 @@ struct LaneShareRequestRow: View {
             .font(.system(size: 12.5))
             .foregroundStyle(ADEColor.textSecondary)
           }
+          if offeredRole == .collaborate {
+            Text("Collaborate can send messages to this lane's agents and start chats.")
+              .font(.system(size: 12.5))
+              .foregroundStyle(ADEColor.warning)
+              .fixedSize(horizontal: false, vertical: true)
+          }
           if let note = request.note?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
             Text("“\(note)”")
               .font(.system(size: 13.5))
@@ -894,6 +904,15 @@ struct LaneShareRequestRow: View {
       .disabled(disabled)
     }
     .padding(.vertical, 2)
+  }
+
+  /// The role approving would give: the one picked for a join, the asked one for an upgrade.
+  private var offeredRole: LaneShareRole? {
+    switch request.kind {
+    case "join": return role
+    case "upgrade": return LaneShareRole(preset: request.wantedPreset)
+    default: return nil
+    }
   }
 
   /// An upgrade names what it gives; a wake says what happens.

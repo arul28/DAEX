@@ -968,7 +968,10 @@ struct LaneShareRequest: Decodable, Equatable, Identifiable {
   var ask: String {
     switch kind {
     case "wake": return "Asks you to wake the lane's computer"
-    case "upgrade": return "Asks for \(LaneShareRole(preset: wantedPreset)?.title ?? "more access")"
+    case "upgrade":
+      let wanted = "Asks for \(LaneShareRole(preset: wantedPreset)?.title ?? "more access")"
+      guard let createdAt else { return wanted }
+      return "\(wanted), \(Date(timeIntervalSince1970: createdAt / 1000).formatted(.relative(presentation: .named)))"
     default:
       guard let createdAt else { return "Asks to join" }
       return "Asked \(Date(timeIntervalSince1970: createdAt / 1000).formatted(.relative(presentation: .named)))"

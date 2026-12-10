@@ -5,7 +5,8 @@ import type { LaneShareLinkVisitResponse, LaneShareRequestView } from "../../../
 import { settingsRouteFor } from "../../../../shared/settingsManifest";
 import { BRAND } from "../../../../shared/brand";
 import { showToast } from "../../app/toast/toastStore";
-import { LaneShareAvatar, LANE_SHARE_ROLES, laneShareRoleLabel, laneShareRoleOf } from "../laneShareIdentity";
+import { useAccountStatus } from "../../../lib/account";
+import { LaneShareAvatar, laneShareRoleGuestHint, laneShareRoleLabel, laneShareRoleOf } from "../laneShareIdentity";
 import { laneShareGuestProblem, loadLaneShareReceived, openLaneShareTab, type LaneShareGuestProblem } from "./laneShareGuestStore";
 import { laneShareGuestPath } from "./laneShareGuestRoute";
 
@@ -26,6 +27,8 @@ const NOTE_MAX = 280;
 
 export function LaneShareLinkLanding({ token }: { token: string }) {
   const navigate = useNavigate();
+  // The account the ask goes out as, so someone with two accounts can tell.
+  const { status: account } = useAccountStatus();
   const [state, setState] = React.useState<State>({ kind: "loading" });
   const [note, setNote] = React.useState("");
   const [busy, setBusy] = React.useState(false);
@@ -99,7 +102,7 @@ export function LaneShareLinkLanding({ token }: { token: string }) {
   const owner = visit.giverLabel ?? "The owner";
   const lane = visit.laneLabel ?? "a lane";
   const role = laneShareRoleOf(visit.preset);
-  const roleHint = LANE_SHARE_ROLES.find((entry) => entry.role === role)?.hint ?? null;
+  const roleHint = laneShareRoleGuestHint(role, owner);
   if (visit.isOwner) {
     return (
       <LandingCard title="This is your own share link" detail="People who open it ask you to join. You see their asks in the lane's Share panel.">
@@ -150,7 +153,10 @@ export function LaneShareLinkLanding({ token }: { token: string }) {
               />
             </label>
             <div className="ade-ls-landing-actions">
-              <span className="ade-ls-landing-sub">{owner} approves each person.</span>
+              <span className="ade-ls-landing-sub">
+                {account.email ? <>Asking as <strong className="font-medium text-fg/80">{account.email}</strong>. </> : null}
+                {owner} approves each person.
+              </span>
               <button type="button" className="kit-btn kit-btn-primary" disabled={busy} onClick={() => { void join(); }} data-testid="lane-share-link-ask">
                 {busy ? "Asking…" : `Ask ${owner} to join`}
               </button>

@@ -333,7 +333,7 @@ export function LaneShareRightsPanel({
           hint="They see no machine name or kind." checked={rights.privacy.hideMachines} disabled={disabled} onChange={(hideMachines) => set("privacy", { hideMachines })} />
         <ToggleRow
           title="Hide my models"
-          hint="They see only the models you allow." checked={rights.privacy.hideModels} disabled={disabled} onChange={(hideModels) => set("privacy", { hideModels })} />
+          hint="They don't see which models run." checked={rights.privacy.hideModels} disabled={disabled} onChange={(hideModels) => set("privacy", { hideModels })} />
       </ModernRows>
 
       {folded ? null : disclosure("All rights", "lane-share-all-rights")}

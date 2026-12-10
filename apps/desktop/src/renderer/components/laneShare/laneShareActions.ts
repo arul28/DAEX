@@ -1,6 +1,6 @@
 import type { OpenProjectBinding } from "../../../shared/types";
 import type { LaneShareGivenEntry } from "../../../shared/types/laneShare";
-import { showToast } from "../app/toast/toastStore";
+import { dismissToast, showToast } from "../app/toast/toastStore";
 import { confirmDialog } from "../ui/dialog";
 import { laneShareGuestLabel, laneShareProblem } from "./laneShareModel";
 import { markLaneShareRemoving, markLaneShareRevokePending, reloadLaneShares } from "./laneShareStore";
@@ -144,17 +144,18 @@ export function removeLaneShareWithUndo(args: {
     id: toastId,
     tone: "info",
     title: `Removed ${args.name}`,
-    message: "They lose access in a few seconds.",
+    message: `They lose access in ${Math.round(LANE_SHARE_UNDO_MS / 1000)} seconds.`,
     durationMs: LANE_SHARE_UNDO_MS,
-    actions: [{
-      label: "Undo",
-      onClick: () => {
-        const pending = pendingRemovals.get(entry.grantId);
-        if (!pending) return;
-        clearTimeout(pending);
-        pendingRemovals.delete(entry.grantId);
-        markLaneShareRemoving(entry.grantId, false);
-      },
-    }],
+    actions: [{ label: "Undo", onClick: () => { undoLaneShareRemoval(entry.grantId); } }],
   });
+}
+
+/** Keeps a share `removeLaneShareWithUndo` was about to revoke (the toast's or the panel's Undo). */
+export function undoLaneShareRemoval(grantId: string): void {
+  const pending = pendingRemovals.get(grantId);
+  if (!pending) return;
+  clearTimeout(pending);
+  pendingRemovals.delete(grantId);
+  markLaneShareRemoving(grantId, false);
+  dismissToast(`lane-share-remove-${grantId}`);
 }

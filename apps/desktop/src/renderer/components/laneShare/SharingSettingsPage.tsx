@@ -52,7 +52,7 @@ import "./sharingSettings.css";
 /**
  * Settings › Sharing (account level), one page:
  *
- * - "Asking to join": open requests for your lanes (shown only when there are some).
+ * - "Requests": open asks for your lanes (to join, for more access, to wake), shown only when there are some.
  * - "Lanes you shared": every share the account gave, on any machine, grouped
  *   by project, one row per person. Rows of the machine and project this
  *   window is bound to carry rights and usage and can be changed; a share on
@@ -732,8 +732,8 @@ function RequestsForYou() {
     <ModernSection
       group="Sharing"
       anchor="sharing-requests"
-      title="Asking to join"
-      hint="People who opened a link to one of your lanes. Nobody gets in until you say so."
+      title="Requests"
+      hint="People asking to join one of your lanes, or for more access. Nothing changes until you say so."
     >
       <div className="ade-modern-stack" data-testid="sharing-requests">
         {line ? <div className="ade-ls-line" data-tone={line.tone ?? undefined} role={line.tone === "crit" ? "alert" : "status"}>{line.text}</div> : null}

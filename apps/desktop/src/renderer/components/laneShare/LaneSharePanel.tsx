@@ -32,7 +32,7 @@ import { BRAND } from "../../../shared/brand";
 import { SettingsToggle } from "../settings/primitives/SettingsControls";
 import { MENU_CONTENT_CLASS, MENU_ITEM_CLASS, MENU_SEPARATOR_CLASS } from "../ui/paneMenuTokens";
 import { confirmHighRiskShare, useLaneShareDefaults } from "./laneShareDefaults";
-import { removeLaneShareWithUndo, revokeGivenShares } from "./laneShareActions";
+import { LANE_SHARE_UNDO_MS, removeLaneShareWithUndo, revokeGivenShares, undoLaneShareRemoval } from "./laneShareActions";
 import {
   isLiveLaneShare,
   laneShareEmailNote,
@@ -106,10 +106,10 @@ export function LaneSharePanel(props: LaneSharePanelProps) {
   const onCloud = useAdeCloudLaneForBinding(props.pin ?? null) != null;
   const [now] = React.useState(() => Date.now());
 
-  const shares = React.useMemo(
-    () => laneSharesForLane(entry?.shares ?? [], laneId).filter((share) => !removing[share.grantId]),
-    [entry?.shares, laneId, removing],
-  );
+  const laneShares = React.useMemo(() => laneSharesForLane(entry?.shares ?? [], laneId), [entry?.shares, laneId]);
+  const shares = React.useMemo(() => laneShares.filter((share) => !removing[share.grantId]), [laneShares, removing]);
+  /** Removed a moment ago and still undoable: shown in place with Undo. */
+  const removed = React.useMemo(() => laneShares.filter((share) => removing[share.grantId]), [laneShares, removing]);
   const live = shares.filter(isLiveLaneShare);
   const atLimit = live.length >= LANE_SHARE_MAX_GUESTS;
   const cliTyping = entry?.cliTyping ?? null;
@@ -306,25 +306,10 @@ export function LaneSharePanel(props: LaneSharePanelProps) {
         <div className="ade-ls-line" data-tone={blocked ? "warn" : "crit"} role="alert">{problem.message}</div>
       ) : null}
 
-      <AddPeople
-        query={query}
-        onQuery={(value) => { setLine(null); setQuery(value); }}
-        role={inviteRole}
-        onRole={setInviteRole}
-        suggestions={suggestions}
-        disabled={blocked || loading || busy != null || atLimit}
-        busy={busy === "invite"}
-        atLimit={atLimit}
-        onSubmit={submitQuery}
-        onPick={pick}
-      />
-
-      {line ? <div className="ade-ls-line" data-tone={line.tone ?? undefined} role={line.tone === "crit" ? "alert" : "status"}>{line.text}</div> : null}
-
       {requests.length > 0 ? (
         <section className="ade-ls-section" aria-label="Requests" data-testid="lane-share-requests">
           <h3 className="ade-ls-section-title">
-            {requests.every((request) => request.kind === "join") ? "Asking to join" : "Requests"}
+            Requests
             <span className="ade-ls-count">{requests.length}</span>
           </h3>
           <ul className="ade-ls-rows">
@@ -342,10 +327,25 @@ export function LaneSharePanel(props: LaneSharePanelProps) {
         </section>
       ) : null}
 
+      <AddPeople
+        query={query}
+        onQuery={(value) => { setLine(null); setQuery(value); }}
+        role={inviteRole}
+        onRole={setInviteRole}
+        suggestions={suggestions}
+        disabled={blocked || loading || busy != null || atLimit}
+        busy={busy === "invite"}
+        atLimit={atLimit}
+        onSubmit={submitQuery}
+        onPick={pick}
+      />
+
+      {line ? <div className="ade-ls-line" data-tone={line.tone ?? undefined} role={line.tone === "crit" ? "alert" : "status"}>{line.text}</div> : null}
+
       <section className="ade-ls-section" aria-label="People with access" data-testid="lane-share-people">
         {loading ? (
           <div className="ade-ls-empty">Loading…</div>
-        ) : shares.length === 0 ? (
+        ) : shares.length === 0 && removed.length === 0 ? (
           <div className="ade-ls-empty-state">
             Only you can see this lane. Add someone above, or send them the link below.
           </div>
@@ -353,6 +353,13 @@ export function LaneSharePanel(props: LaneSharePanelProps) {
           <>
             <h3 className="ade-ls-section-title">People with access</h3>
             <ul className="ade-ls-rows">
+              {removed.map((share) => (
+                <li key={share.grantId} className="ade-ls-row ade-ls-undo" role="status" data-testid="lane-share-undo-row">
+                  <span className="ade-ls-row-text ade-ls-row-sub">Removed {laneSharePerson(share).name}. They lose access in a moment.</span>
+                  <button type="button" className="kit-btn" data-size="sm" onClick={() => undoLaneShareRemoval(share.grantId)}>Undo</button>
+                  <span className="ade-ls-undo-bar" style={{ animationDuration: `${LANE_SHARE_UNDO_MS}ms` }} aria-hidden />
+                </li>
+              ))}
               {shares.map((share) => (
                 <PersonRow
                   key={share.grantId}
@@ -692,7 +699,7 @@ export function RequestRow({
   const wanted = laneShareRoleOf(request.wantedPreset);
   const [role, setRole] = React.useState<LaneShareRole>(wanted === "custom" ? "feedback" : wanted);
   const ask = request.kind === "wake" ? "Asks you to wake this computer"
-    : request.kind === "upgrade" ? `Asks for ${laneShareRoleLabel(wanted)}`
+    : request.kind === "upgrade" ? `Asks for ${laneShareRoleLabel(wanted)}, ${formatAgo(request.createdAt, Date.now())}`
     : `Asked ${formatAgo(request.createdAt, Date.now())}`;
   return (
     <li className="ade-ls-row ade-ls-request" data-testid="lane-share-request-row">
@@ -705,10 +712,13 @@ export function RequestRow({
         {context ? <div className="ade-ls-row-sub ade-ls-row-context" title={context}>{context}</div> : null}
         <div className="ade-ls-row-sub">{ask}</div>
         {request.note ? <q className="ade-ls-request-note">{request.note}</q> : null}
+        {(request.kind === "join" ? role : request.kind === "upgrade" ? wanted : null) === "collaborate" ? (
+          <div className="ade-ls-row-sub ade-ls-request-risk">Collaborate can send messages to this lane's agents and start chats.</div>
+        ) : null}
       </div>
       {elsewhere ? <div className="ade-ls-request-actions ade-ls-row-sub">{elsewhere}</div> : (
       <div className="ade-ls-request-actions">
-        <button type="button" className="kit-btn kit-btn-ghost" data-size="sm" disabled={disabled} onClick={onDeny}>Deny</button>
+        <button type="button" className="kit-btn" data-size="sm" disabled={disabled} onClick={onDeny}>Deny</button>
         {request.kind === "join" ? (
           <>
             <RolePicker value={role} onChange={(next) => { if (next !== "custom") setRole(next); }} disabled={disabled} compact />
@@ -806,7 +816,9 @@ function LinkFooter({
         <div className="ade-ls-link-text">
           <span className="ade-ls-link-title">{knock ? "Anyone with the link can ask to join" : "Share a link"}</span>
           <span className="ade-ls-link-hint">
-            {knock ? "You approve each person." : "People who open it ask you first."}
+            {knock
+              ? `People who open it ask for ${laneShareRoleLabel(laneShareRoleOf(knock.preset ?? null))}. You approve each person.`
+              : "People who open it ask you first."}
             {onceCount > 0 ? ` ${onceCount} one-time link${onceCount === 1 ? "" : "s"} open.` : ""}
           </span>
         </div>
