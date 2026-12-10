@@ -11,7 +11,13 @@ import { createAccountVaultStore, type AccountVaultRelay } from "../account/acco
 import type { RemoteMcpHttpRequest } from "./remoteMcpHttp";
 import { createRunSlots } from "./remoteMcpRunSlots";
 import { createRemoteMcpService } from "./remoteMcpService";
-import { noteChatEventForMcp } from "./remoteMcpEventHub";
+import {
+  configureMcpEventHubStorage,
+  flushMcpEventHubToDisk,
+  mcpHubCovers,
+  noteChatEventForMcp,
+  readMcpHub,
+} from "./remoteMcpEventHub";
 
 /**
  * Signing an MCP app in with the person's ADE account, through the service's
@@ -647,6 +653,61 @@ describe("ADE MCP across the account's computers", () => {
 
     const cleared = studio.setConnectionWebhook({ id: connection.id, url: null });
     expect(cleared.webhook).toBeNull();
+
+    expect(() => studio.setConnectionWebhook({
+      id: connection.id,
+      url: "https://hooks.example.com/daex",
+      authMode: "bearer",
+      secret: "bad\r\nX-Injected: 1",
+    })).toThrow(/printable ASCII/i);
+    expect(() => studio.setConnectionWebhook({
+      id: connection.id,
+      url: "https://hooks.example.com/daex",
+      authMode: "bearer",
+      secret: "token with spaces",
+    })).toThrow(/printable ASCII/i);
+  });
+
+  it("persists hub events across clean restarts, flags gaps after unclean crashes, and isolates ADE homes", () => {
+    const dirA = fs.mkdtempSync(path.join(os.tmpdir(), "ade-mcp-hub-a-"));
+    const dirB = fs.mkdtempSync(path.join(os.tmpdir(), "ade-mcp-hub-b-"));
+    tempDirs.push(dirA, dirB);
+    const fileA = path.join(dirA, "events.json");
+    const fileB = path.join(dirB, "events.json");
+
+    try {
+      configureMcpEventHubStorage(fileA);
+      const startedAt = Date.now() - 10_000;
+      noteChatEventForMcp("proj_hub_a", {
+        sessionId: "sess_hub_a",
+        sequence: 1,
+        timestamp: new Date(startedAt + 2_000).toISOString(),
+        event: { type: "done", status: "completed", turnId: "t_a" },
+      });
+      flushMcpEventHubToDisk();
+
+      // Switching to home B isolates memory and does not leak home A's events.
+      configureMcpEventHubStorage(fileB);
+      const homeBEvents = readMcpHub({ after: { boot: "other", seq: 0 }, match: (e) => e.projectId === "proj_hub_a", max: 10 });
+      expect(homeBEvents.entries).toHaveLength(0);
+
+      // Reloading clean-shutdown home A preserves the event and keeps full coverage.
+      configureMcpEventHubStorage(fileA);
+      const cleanReload = readMcpHub({ after: { boot: "other", seq: 0 }, match: (e) => e.sessionId === "sess_hub_a", max: 10 });
+      expect(cleanReload.entries.length).toBeGreaterThanOrEqual(1);
+      expect(mcpHubCovers(Date.now())).toBe(true);
+
+      // Simulate an unclean crash (cleanShutdown: false) and reload: saved events still return, but coverage reports a gap.
+      const raw = JSON.parse(fs.readFileSync(fileA, "utf8")) as Record<string, unknown>;
+      fs.writeFileSync(fileA, JSON.stringify({ ...raw, cleanShutdown: false, savedAt: Date.now() + 500 }), "utf8");
+      configureMcpEventHubStorage(fileB);
+      configureMcpEventHubStorage(fileA);
+      const crashReload = readMcpHub({ after: { boot: "other", seq: 0 }, match: (e) => e.sessionId === "sess_hub_a", max: 10 });
+      expect(crashReload.entries.length).toBeGreaterThanOrEqual(1);
+      expect(mcpHubCovers(startedAt + 1_000)).toBe(false);
+    } finally {
+      configureMcpEventHubStorage(null);
+    }
   });
 });
 

@@ -196,7 +196,7 @@ function parsePersistedEntry(raw: unknown): McpHubEntry | null {
  * polls keep seeing recent events across brain restarts and auto-updates.
  */
 export function configureMcpEventHubStorage(
-  filePath: string,
+  filePath: string | null,
   logger?: { warn?: (event: string, data?: Record<string, unknown>) => void },
 ): void {
   if (persistPath === filePath) return;
@@ -207,6 +207,7 @@ export function configureMcpEventHubStorage(
   }
   persistPath = filePath;
   persistWarn = logger?.warn ? (event, data) => logger.warn?.(event, data) : null;
+  if (!filePath) return;
   if (!exitFlushRegistered) {
     exitFlushRegistered = true;
     process.on("exit", () => {

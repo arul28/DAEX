@@ -309,6 +309,7 @@ ade mcp status --text                     # ADE MCP: on/off, the server URL AI a
 ade mcp on | off                          # let AI apps (claude.ai, ChatGPT, Cursor) use this computer, or stop
 ade mcp token create --label Grok --read-only --text     # a bearer token for header-based apps (shown once); --read-only or --full-access is required
 ade mcp scope <connection-id> read|write  # change one app's or token's access
+ade mcp webhook <connection-id> --url https://… [--secret …] [--auth bearer|standard_webhooks|none] | --clear  # set or remove a connection's push webhook
 ade mcp remove <connection-id>            # disconnect an app or revoke a token
 ade mcp activity --text                   # what connected apps ran here
 ade mcp servers --text                    # the MCP servers your agents get, where each is on, which values are set

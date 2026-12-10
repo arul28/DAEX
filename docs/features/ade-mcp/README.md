@@ -22,7 +22,7 @@ All under `apps/ade-cli/src/services/remoteMcp/` unless noted.
 | Path | Role |
 |---|---|
 | `remoteMcpService.ts` | The server: HTTP router (stateless Streamable HTTP, JSON answers), token checks (`authenticate`), OAuth endpoints, Settings actions. |
-| `remoteMcpProtocol.ts` | MCP JSON-RPC: tools, the `daex://commands` resource, prompts, run limits. |
+| `remoteMcpProtocol.ts`, `remoteMcpCliArgs.ts` | MCP JSON-RPC: tools, the `daex://commands` resource, prompts, run limits; `daex` CLI argument inspection and `--machine` flag hoisting. |
 | `remoteMcpRunSlots.ts` | The run slots: the per-machine and per-connection caps and the line a call waits in for a slot. |
 | `remoteMcpCallCancel.ts` | Calls in progress by request id, so `notifications/cancelled` stops one. |
 | `remoteMcpOAuth.ts`, `remoteMcpOAuthRoutes.ts`, `remoteMcpKnownApps.ts` | Stateless registration, redirect rules, PKCE, pending sign-ins and codes, the pages; which app a sign-in is. |
@@ -32,7 +32,7 @@ All under `apps/ade-cli/src/services/remoteMcp/` unless noted.
 | `remoteMcpRunner.ts` | Runs the CLI as a child of the brain: no shell, role by access, timeout, output cap, tree kill. |
 | `remoteMcpStore.ts`, `remoteMcpAccount.ts`, `remoteMcpShared.ts` | Connections in the account vault (hashes only) and the legacy-file migration; the account secret and settings keys; the machine's one service instance. |
 | `remoteMcpForward.ts`, `remoteMcpHttp.ts`, `remoteMcpChatRouting.ts`, `remoteMcpProjects.ts` | The account's computers and forwarding; brain→relay requests, retry rules and the replay guard; chat-id routing; project resolution, and sending a call to a computer that holds the project. |
-| `remoteMcpEventHub.ts`, `remoteMcpEvents.ts`, `remoteMcpEventCatalog.ts`, `remoteMcpEventWebhooks.ts` | MCP Events: the in-memory hub, `events/*` and `events_poll`, types and cursor, webhooks, an app's callback address. |
+| `remoteMcpEventHub.ts`, `remoteMcpEvents.ts`, `remoteMcpEventCatalog.ts`, `remoteMcpEventWebhooks.ts`, `remoteMcpEventWebhookStore.ts` | MCP Events: the rolling persisted hub, `events/*` and `events_poll`, types and cursor, webhooks delivery loop, transport/vault store, and an app's callback address. |
 | `remoteMcpFollow.ts`, `remoteMcpEventSignals.ts`, `remoteMcpEventSummary.ts` | The `follow` tool and the follow-scoped `events_poll`; who started a turn and quiet endings; each event's one-line `summary`. |
 | `remoteMcpActivityLog.ts` | `<ade home>/remote-mcp/activity.jsonl` (512 KB, one rolled file). |
 | `remoteMcpApps.ts`, `remoteMcpApp/` | The MCP App HTML (`npm run mcp-app:build` writes `app.generated.ts`; `mcp-app:check` fails when stale). |
@@ -44,7 +44,7 @@ All under `apps/ade-cli/src/services/remoteMcp/` unless noted.
 | `apps/desktop/src/main/services/net/publicHttpsPost.ts` | Public-https-only POST (DNS pinned, no redirects) for chat and Events webhooks. |
 | `apps/desktop/src/main/services/adeActions/actionPolicy.ts`, `apps/desktop/src/shared/adeActionAccess.ts` | `remote_mcp` is CTO-only, writes user-only, `createToken` secret-bearing. |
 | `apps/desktop/src/shared/types/remoteMcp.ts` | Shared wire types. |
-| `apps/desktop/src/renderer/components/settings/AdeMcpPage.tsx` | The Settings page (calls this desktop's brain with no pin; only Activity is per-computer). |
+| `apps/desktop/src/renderer/components/settings/AdeMcpPage.tsx`, `adeMcp/WebhookDialog.tsx` | The Settings page (calls this desktop's brain with no pin; only Activity is per-computer) and per-connection push webhook dialog. |
 | `apps/desktop/resources/agent-skills/daex-mcp-client/SKILL.md` | The outside-bot walkthrough, served as an MCP prompt. |
 | `evals/ade-mcp/` | Eval of how models use the tools; run it when tool text changes. |
 
